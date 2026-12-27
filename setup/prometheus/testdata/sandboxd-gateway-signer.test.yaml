@@ -369,3 +369,244 @@ tests:
       - eval_time: 31m
         alertname: SandboxdGatewaySignerResetPending
         exp_alerts: []
+
+  # One failed scrape, and a gap in the scrapes of up to 15 minutes, do
+  # not page again (#2447). The counter is at 1 since long ago, with no
+  # new event. gw21 missed one scrape: Prometheus wrote a stale marker at
+  # 20m. gw22 missed 5 scrapes, and gw23 missed 14, so its samples are 15
+  # minutes apart. An instant lookup 15 minutes back paged gw21 at 35m,
+  # and gw22 and gw23 at 39m: it landed on the stale marker, or more than 5
+  # minutes after the last sample, and found no series.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw21:8080",job="sandboxd",key="wiped"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw22:8080",job="sandboxd",key="wiped"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw23:8080",job="sandboxd",key="wiped"}'
+        values: '1x19 _x14 1x60'
+      - series: 'aerolvm_gateway_keys_refused_total{instance="gw21:8080",job="sandboxd",key="unverified"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_gateway_keys_refused_total{instance="gw22:8080",job="sandboxd",key="unverified"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_gateway_keys_refused_total{instance="gw23:8080",job="sandboxd",key="unverified"}'
+        values: '1x19 _x14 1x60'
+      - series: 'aerolvm_token_record_refused_total{instance="gw21:8080",job="sandboxd",key="unsigned"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_token_record_refused_total{instance="gw22:8080",job="sandboxd",key="unsigned"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_token_record_refused_total{instance="gw23:8080",job="sandboxd",key="unsigned"}'
+        values: '1x19 _x14 1x60'
+      - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw21:8080",job="sandboxd",key="create_limit"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw22:8080",job="sandboxd",key="create_limit"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw23:8080",job="sandboxd",key="create_limit"}'
+        values: '1x19 _x14 1x60'
+      - series: 'aerolvm_gateway_token_revokes_refused_total{instance="gw21:8080",job="sandboxd",key="list_full"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_gateway_token_revokes_refused_total{instance="gw22:8080",job="sandboxd",key="list_full"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_gateway_token_revokes_refused_total{instance="gw23:8080",job="sandboxd",key="list_full"}'
+        values: '1x19 _x14 1x60'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+
+  # Samples more than 15 minutes apart page again, as before #2447: from 30
+  # minutes after the last sample until 15 minutes after they come back.
+  # gw26 has no sample from 20m to 40m (22 minutes between samples): it
+  # pages from 49m to 55m, late and short. gw27 has none from 20m to 50m
+  # (32 minutes, more than twice the window): the full 15 minutes again,
+  # from 51m to 65m.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw26:8080",job="sandboxd",key="wiped"}'
+        values: '1x19 _x21 1x40'
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw27:8080",job="sandboxd",key="wiped"}'
+        values: '1x19 _x31 1x40'
+    alert_rule_test:
+      - eval_time: 48m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw26:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw26:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 50m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw26:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw26:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 51m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw26:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw26:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+          - exp_labels:
+              component: key-custody
+              instance: "gw27:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw27:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 55m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw26:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw26:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+          - exp_labels:
+              component: key-custody
+              instance: "gw27:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw27:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 56m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw27:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw27:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 65m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw27:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw27:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 66m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []

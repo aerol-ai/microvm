@@ -1,3 +1,13 @@
+# A rule that pages on a counter's first event (a series born above 0,
+# where increase() sees no rise) uses the clause
+# "x unless max_over_time(x[W] offset W)": it fires while the series has
+# no sample in the W minutes before the last W. Never "x unless x offset
+# W". That reads one instant, and when a scrape fails,
+# Prometheus writes a stale marker for each of the node's series. W
+# minutes later the lookup lands on the marker, finds no series, and the
+# alert pages again for an event it already paged for (#2447). A gap in
+# the scrapes longer than W still pages again.
+# first_sample_clause_test.go holds every rule here and in the chart to it.
 groups:
   - name: sandboxd.control-plane
     interval: 30s
@@ -1049,7 +1059,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_gateway_signer_resets_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_gateway_signer_resets_total unless aerolvm_gateway_signer_resets_total offset 15m)
+          count by (instance, key) (aerolvm_gateway_signer_resets_total unless max_over_time(aerolvm_gateway_signer_resets_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1088,7 +1098,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_gateway_keys_refused_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_gateway_keys_refused_total unless aerolvm_gateway_keys_refused_total offset 15m)
+          count by (instance, key) (aerolvm_gateway_keys_refused_total unless max_over_time(aerolvm_gateway_keys_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1112,7 +1122,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"}[15m])) > 0
           or
-          count by (instance, key) (aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"} unless aerolvm_token_record_refused_total offset 15m)
+          count by (instance, key) (aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"} unless max_over_time(aerolvm_token_record_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1161,7 +1171,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"}[15m])) > 0
           or
-          count by (instance, key) (aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"} unless aerolvm_identity_approval_refused_total offset 15m)
+          count by (instance, key) (aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"} unless max_over_time(aerolvm_identity_approval_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1226,7 +1236,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_identity_floor_resets_total{key=~"done|failed"}[15m])) > 0
           or
-          count by (instance) (aerolvm_identity_floor_resets_total{key=~"done|failed"} unless aerolvm_identity_floor_resets_total{key=~"done|failed"} offset 15m)
+          count by (instance) (aerolvm_identity_floor_resets_total{key=~"done|failed"} unless max_over_time(aerolvm_identity_floor_resets_total{key=~"done|failed"}[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1252,7 +1262,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_identity_floor_file_errors_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_identity_floor_file_errors_total unless aerolvm_identity_floor_file_errors_total offset 15m)
+          count by (instance, key) (aerolvm_identity_floor_file_errors_total unless max_over_time(aerolvm_identity_floor_file_errors_total[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -1274,7 +1284,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_identity_helm_refused_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_identity_helm_refused_total unless aerolvm_identity_helm_refused_total offset 15m)
+          count by (instance, key) (aerolvm_identity_helm_refused_total unless max_over_time(aerolvm_identity_helm_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -1299,7 +1309,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m])) > 0
           or
-          count by (instance) (aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} unless aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} offset 15m)
+          count by (instance) (aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} unless max_over_time(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -1321,7 +1331,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_gateway_token_revokes_refused_total{key="list_full"}[15m])) > 0
           or
-          count by (instance) (aerolvm_gateway_token_revokes_refused_total{key="list_full"} unless aerolvm_gateway_token_revokes_refused_total{key="list_full"} offset 15m)
+          count by (instance) (aerolvm_gateway_token_revokes_refused_total{key="list_full"} unless max_over_time(aerolvm_gateway_token_revokes_refused_total{key="list_full"}[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1958,12 +1968,13 @@ groups:
       # passes, so a single refusal is drift between the two or someone
       # asking for root through a sandboxd they control. A series is born
       # at 1 on its first refusal, where increase() sees no rise, so the
-      # second clause fires on a series that did not exist 5 minutes ago.
+      # second clause fires on a series with no sample in the 5 minutes
+      # before the last 5 (see the top of this file).
       - alert: SandboxdRootHelperRefusal
         expr: |
           sum by (instance, key, key2) (increase(aerolvm_rootd_refusals_total[5m])) > 0
           or
-          count by (instance, key, key2) (aerolvm_rootd_refusals_total unless aerolvm_rootd_refusals_total offset 5m)
+          count by (instance, key, key2) (aerolvm_rootd_refusals_total unless max_over_time(aerolvm_rootd_refusals_total[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -2063,7 +2074,8 @@ groups:
   # counters move only with SB_CLUSTER_ORCHESTRATOR=remote (and the D5 one
   # only on a server with SB_CLUSTER_SERVE_SANDBOX_ROUTES=false). A refusal
   # series is born at 1, where increase() sees no rise, so the page-at-once
-  # rules also fire on a series that did not exist 5 minutes ago.
+  # rules also fire on a series with no sample in the 5 minutes before
+  # the last 5 (see the top of this file).
   - name: sandboxd.byoc-wall
     interval: 30s
     rules:
@@ -2071,7 +2083,7 @@ groups:
         expr: |
           sum by (instance, key2) (increase(aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"}[5m])) > 0
           or
-          count by (instance, key2) (aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"} unless aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"} offset 5m)
+          count by (instance, key2) (aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"} unless max_over_time(aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"}[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -2084,7 +2096,7 @@ groups:
         expr: |
           sum by (instance, key2) (increase(aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"}[5m])) > 0
           or
-          count by (instance, key2) (aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"} unless aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"} offset 5m)
+          count by (instance, key2) (aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"} unless max_over_time(aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"}[5m] offset 5m))
         for: 0m
         labels:
           severity: warning
@@ -2097,7 +2109,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"}[5m])) > 0
           or
-          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"} unless aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"} offset 5m)
+          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"} unless max_over_time(aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"}[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -2110,7 +2122,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_cluster_remote_forward_refusals_total{key="cell_target"}[5m])) > 0
           or
-          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key="cell_target"} unless aerolvm_cluster_remote_forward_refusals_total{key="cell_target"} offset 5m)
+          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key="cell_target"} unless max_over_time(aerolvm_cluster_remote_forward_refusals_total{key="cell_target"}[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -2223,7 +2235,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_cluster_generation_refused_total{key="old_id"}[5m])) > 0
           or
-          count by (instance) (aerolvm_cluster_generation_refused_total{key="old_id"} unless aerolvm_cluster_generation_refused_total{key="old_id"} offset 5m)
+          count by (instance) (aerolvm_cluster_generation_refused_total{key="old_id"} unless max_over_time(aerolvm_cluster_generation_refused_total{key="old_id"}[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -2249,7 +2261,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_cluster_generation_marker_skipped_total[1h])) > 0
           or
-          count by (instance, key) (aerolvm_cluster_generation_marker_skipped_total unless aerolvm_cluster_generation_marker_skipped_total offset 5m)
+          count by (instance, key) (aerolvm_cluster_generation_marker_skipped_total unless max_over_time(aerolvm_cluster_generation_marker_skipped_total[5m] offset 5m))
         for: 0m
         labels:
           severity: warning
@@ -2387,7 +2399,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_api_node_unforwarded_refused_total[5m])) > 0
           or
-          count by (instance, key) (aerolvm_api_node_unforwarded_refused_total unless aerolvm_api_node_unforwarded_refused_total offset 5m)
+          count by (instance, key) (aerolvm_api_node_unforwarded_refused_total unless max_over_time(aerolvm_api_node_unforwarded_refused_total[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -2400,7 +2412,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_api_node_unforwarded_observed_total[5m])) > 0
           or
-          count by (instance, key) (aerolvm_api_node_unforwarded_observed_total unless aerolvm_api_node_unforwarded_observed_total offset 5m)
+          count by (instance, key) (aerolvm_api_node_unforwarded_observed_total unless max_over_time(aerolvm_api_node_unforwarded_observed_total[5m] offset 5m))
         for: 0m
         labels:
           severity: warning
@@ -2423,7 +2435,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_cluster_node_unlisted_calls_total[5m])) > 0
           or
-          count by (instance, key) (aerolvm_cluster_node_unlisted_calls_total unless aerolvm_cluster_node_unlisted_calls_total offset 5m)
+          count by (instance, key) (aerolvm_cluster_node_unlisted_calls_total unless max_over_time(aerolvm_cluster_node_unlisted_calls_total[5m] offset 5m))
         for: 0m
         labels:
           severity: warning
