@@ -116,10 +116,11 @@ func withFound(t *testing.T, found []worker.FoundWorker, err error) {
 	oldFind, oldStop := findWorkers, stopProcess
 	t.Cleanup(func() { findWorkers, stopProcess = oldFind, oldStop })
 	findWorkers = func(*hostproc.Cgroup) ([]worker.FoundWorker, error) { return found, err }
-	stopProcess = func(p hostproc.Process) {
+	stopProcess = func(p hostproc.Process) bool {
 		if hp, ok := p.(*heldProc); ok {
 			hp.markStopped()
 		}
+		return false
 	}
 }
 
@@ -425,7 +426,7 @@ func TestClaimWorkerRefused(t *testing.T) {
 	p := &heldProc{pid: 1}
 	withFound(t, nil, nil)
 	d.pendingWorkers = map[string]worker.FoundWorker{"/s": {PID: 1, Socket: "/s", Proc: p}}
-	if d.claimWorker(instanceRecord{SandboxID: "a", Socket: "/s", WorkerKey: "a"}) {
+	if d.claimWorker("a", instanceRecord{SandboxID: "a", Socket: "/s", WorkerKey: "a"}) {
 		t.Fatal("claimed though the supervisor refused")
 	}
 	if !p.wasStopped() {

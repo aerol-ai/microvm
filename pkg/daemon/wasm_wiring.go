@@ -327,7 +327,9 @@ func wireWasmAuditCapabilities(driver wasmAuditCapabilities, svc *service.Servic
 // the started sandboxes they hold (service.AdoptWasmSandboxes). Time on the
 // boot path: one cgroup read, one local RPC per surviving worker and per
 // running WASM sandbox; a restore (worker gone, /work kept) costs one
-// instantiate.
+// instantiate. A worker no sandbox claimed is stopped (up to 3 s each);
+// one not on a sandbox's own socket (a warm slot) is first asked which
+// sandbox it held, for its mark (#2382), in at most 500 ms.
 func adoptRunningWasm(ctx context.Context, driver wasmBootAdopter, svc *service.Service, logger *slog.Logger) {
 	start := time.Now()
 	workers := driver.AdoptWorkers(ctx)

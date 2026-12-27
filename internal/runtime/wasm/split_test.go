@@ -70,10 +70,11 @@ func TestSplitAdoptWorkersThroughTheHelper(t *testing.T) {
 	resident := &heldProc{pid: 7}
 	oldStop := stopProcess
 	t.Cleanup(func() { stopProcess = oldStop })
-	stopProcess = func(p hostproc.Process) {
+	stopProcess = func(p hostproc.Process) bool {
 		if hp, ok := p.(*heldProc); ok {
 			hp.markStopped()
 		}
+		return false
 	}
 	d.SetWorkerLister(func(context.Context) ([]worker.FoundWorker, error) {
 		return []worker.FoundWorker{

@@ -119,6 +119,22 @@ has no mark, and the worker's log line is the only trace. A worker has no
 spill folder when making it failed, when its label was refused, or when
 `sandboxd` gives workers none (no spill root).
 
+After a restart, `sandboxd` also stops some workers itself instead of
+taking them over (#2382): a worker from a release that kept its socket in
+the guest's `/work`, a worker the supervisor cannot take, and the workers
+no running sandbox claims (log: `wasm adopt: stopping a worker no running
+sandbox claims`). Each of those stops is read the same way: a kill after
+3 s is a mark, the stop file says more, and the end is counted in
+`aerolvm_wasm_worker_ended_undrained_total`. The mark goes under the
+sandbox the worker served: the one its socket is named for, or, for a warm
+slot a sandbox took, the sandbox the worker says it held, but only when
+that sandbox's record names the worker's socket. A resident host that
+`sandboxd` will not take back is stopped with no mark yet.
+
+A sandbox deleted from a resident host can leave records in the host's
+queue: the host retries a failed write every 30 s at most. So if the host
+ends within a minute after the delete, that sandbox gets a mark too.
+
 `sandboxd` reads the stop file with care, as the worker owns it: only the
 three names, only an empty regular file, never following a link, never
 waiting on it. A worker could write `stop.done` and lie. That is no weaker

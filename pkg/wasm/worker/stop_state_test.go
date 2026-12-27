@@ -591,3 +591,47 @@ func TestStopFileThatCannotBeKept(t *testing.T) {
 		t.Fatalf("readStopState = %v, want unexpected (a folder under the name)", got)
 	}
 }
+
+// AdoptedWorkerEnd (#2382): a worker sandboxd adopted and stopped itself
+// is read from the kill and the stop file in the first of its candidate
+// folders that has one, counted when it is a possible gap, and its stop
+// file is gone after.
+func TestAdoptedWorkerEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		killed bool
+		// files: label -> stop file in that folder.
+		files map[string]string
+		want  WorkerEnd
+	}{
+		{name: "exited by itself, no stop file", want: ""},
+		{name: "killed, no stop file", killed: true, want: WorkerEndKilled},
+		{name: "killed after its last write landed", killed: true, files: map[string]string{"sb-a": auditlog.WorkerStopDone}, want: ""},
+		{name: "killed while writing", killed: true, files: map[string]string{"sb-a": auditlog.WorkerStopWriting}, want: WorkerEndKilledWriting},
+		{name: "exited while draining", files: map[string]string{"sb-a": auditlog.WorkerStopDraining}, want: WorkerEndUnwritten},
+		{name: "the second folder has it", killed: true, files: map[string]string{"w-slot": auditlog.WorkerStopDone}, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv(spillEnv, root)
+			for label, name := range tc.files {
+				if err := os.Mkdir(filepath.Join(root, label), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				emptyIn(t, filepath.Join(root, label), name)
+			}
+			before := endCount(tc.want)
+			if got := AdoptedWorkerEnd(tc.killed, "", "sb-a", "w-slot"); got != tc.want {
+				t.Fatalf("AdoptedWorkerEnd = %q, want %q", got, tc.want)
+			}
+			if tc.want != "" && endCount(tc.want)-before != 1 {
+				t.Fatalf("aerolvm_wasm_worker_ended_undrained_total{%s} +%d, want +1", tc.want, endCount(tc.want)-before)
+			}
+			for label := range tc.files {
+				if got := stopFilesIn(t, filepath.Join(root, label)); len(got) != 0 {
+					t.Fatalf("stop files left in %s: %v", label, got)
+				}
+			}
+		})
+	}
+}

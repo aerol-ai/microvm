@@ -62,10 +62,17 @@ func (d *Driver) observeWorkerEnds(s WorkerSupervisor) {
 // It reads the instance map under d.mu: the supervisor calls it before
 // Stop returns, and no driver path holds d.mu across a Stop.
 func (d *Driver) workerEnded(key string, end worker.WorkerEnd) {
+	d.markWorkerEnd(key, nil, end)
+}
+
+// markWorkerEnd is workerEnded for a worker that also served the sandboxes
+// in also: an adopted worker this driver stopped itself (#2382), whose
+// sandbox it read from the worker's record, not from a key it runs.
+func (d *Driver) markWorkerEnd(key string, also []string, end worker.WorkerEnd) {
 	now := workerGapClock()
 	d.mu.Lock()
 	note := d.workerGap
-	var served []string
+	served := append([]string(nil), also...)
 	if id := d.destroying[key]; id != "" {
 		served = append(served, id)
 	}
@@ -74,6 +81,7 @@ func (d *Driver) workerEnded(key string, end worker.WorkerEnd) {
 			served = append(served, id)
 		}
 	}
+	served = append(served, d.residentServedBy(key, now)...)
 	slices.Sort(served)
 	served = slices.Compact(served)
 	type gapMark struct {
@@ -334,4 +342,69 @@ func (d *Driver) beginDestroyStop(key, sandboxID string) (done func()) {
 		}
 		d.mu.Unlock()
 	}
+}
+
+// residentServedFor is how long a resident host still counts as serving a
+// sandbox Destroy took off it (#2382). Destroy only asks the host to drop
+// the instance: records of that sandbox the host could not write yet stay
+// in its queue, and it retries them with a backoff of at most 30 s
+// (workerEgressSpillBackoffMax in pkg/wasm/worker). If the host ends in
+// that time, those records may be lost, and the sandbox is no longer in
+// byID to be marked. Two backoffs: the retry that was due, and one more.
+const residentServedFor = 2 * 30 * time.Second
+
+// servedUntil is one sandbox a resident host served, and until when its
+// end still marks it.
+type servedUntil struct {
+	sandboxID string
+	until     time.Time
+}
+
+// rememberResidentServed has the resident host key mark sandboxID too,
+// for residentServedFor, when it ends. Under d.mu. Entries leave on the
+// host's next end or the next remember past their time, and the whole map
+// is swept at most once a window, so it holds only the sandboxes destroyed
+// in about the last two windows.
+func (d *Driver) rememberResidentServed(key, sandboxID string, now time.Time) {
+	if d.residentServed == nil {
+		d.residentServed = make(map[string][]servedUntil)
+	}
+	if now.Sub(d.residentServedSwept) >= residentServedFor {
+		for k := range d.residentServed {
+			d.liveResidentServed(k, now)
+		}
+		d.residentServedSwept = now
+	}
+	d.residentServed[key] = append(d.liveResidentServed(key, now), servedUntil{sandboxID: sandboxID, until: now.Add(residentServedFor)})
+}
+
+// residentServedBy lists the sandboxes Destroy took off the resident host
+// key within residentServedFor. Under d.mu.
+func (d *Driver) residentServedBy(key string, now time.Time) []string {
+	list := d.liveResidentServed(key, now)
+	ids := make([]string, 0, len(list))
+	for _, s := range list {
+		ids = append(ids, s.sandboxID)
+	}
+	return ids
+}
+
+// liveResidentServed drops key's entries past their time and returns the
+// rest. Entries are in time order, so the past ones are a prefix. Under
+// d.mu.
+func (d *Driver) liveResidentServed(key string, now time.Time) []servedUntil {
+	list := d.residentServed[key]
+	i := 0
+	for i < len(list) && !now.Before(list[i].until) {
+		i++
+	}
+	if i == len(list) {
+		delete(d.residentServed, key)
+		return nil
+	}
+	if i > 0 {
+		list = slices.Clone(list[i:])
+		d.residentServed[key] = list
+	}
+	return list
 }

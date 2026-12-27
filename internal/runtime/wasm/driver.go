@@ -108,6 +108,11 @@ type Driver struct {
 	// gapTrailing holds the mark each sandbox is owed for ends gapMarks
 	// skipped, with its timer (worker_gap.go, #2057). Under mu.
 	gapTrailing map[string]*trailingGapMark
+	// residentServed names, by resident host key, the sandboxes Destroy took
+	// off that host in the last residentServedFor: its end marks them too
+	// (#2382). residentServedSwept is when the map was last swept whole.
+	residentServed      map[string][]servedUntil
+	residentServedSwept time.Time
 
 	// codeRunPaths caches the resolved module path per code-run language
 	// (coderun.go); codeRunMu guards it.

@@ -275,13 +275,20 @@ func (p *fakeProcess) Close() error          { p.closed = true; return nil }
 
 func TestStopEscalates(t *testing.T) {
 	Stop(nil, time.Millisecond)
+	if StopKilled(nil, time.Millisecond) {
+		t.Fatal("StopKilled(nil) says it killed")
+	}
 	polite := &fakeProcess{done: make(chan struct{}), exitOn: syscall.SIGTERM}
-	Stop(polite, time.Second)
+	if StopKilled(polite, time.Second) {
+		t.Fatal("a process that exits on SIGTERM was reported killed")
+	}
 	if len(polite.signals) != 1 || !polite.closed {
 		t.Fatalf("polite stop: signals %v closed %v", polite.signals, polite.closed)
 	}
 	stubborn := &fakeProcess{done: make(chan struct{}), exitOn: syscall.SIGKILL}
-	Stop(stubborn, 10*time.Millisecond)
+	if !StopKilled(stubborn, 10*time.Millisecond) {
+		t.Fatal("a process that outlived the grace was not reported killed")
+	}
 	if len(stubborn.signals) != 2 || stubborn.signals[1] != syscall.SIGKILL || !stubborn.closed {
 		t.Fatalf("stubborn stop: signals %v closed %v", stubborn.signals, stubborn.closed)
 	}

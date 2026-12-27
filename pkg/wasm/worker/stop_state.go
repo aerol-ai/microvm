@@ -176,3 +176,26 @@ func stopEndOf(end WorkerEnd, state workerStopState, quarantined, killed bool) W
 	}
 	return end
 }
+
+// AdoptedWorkerEnd is the end of a worker a previous sandboxd started,
+// which this one stopped itself (hostproc.StopKilled) instead of through a
+// Supervisor: killed says the stop had to send SIGKILL (#2382). Its exit
+// status is not this sandboxd's to read, so it is read as Stop reads a
+// worker it did not start (workerEndOf), with the stop file the worker
+// left in the first of labels' spill folders that holds one. A worker that
+// ended without writing what it held is counted in
+// aerolvm_wasm_worker_ended_undrained_total, as Stop counts one; the
+// caller marks the sandboxes it served.
+func AdoptedWorkerEnd(killed bool, labels ...string) WorkerEnd {
+	state := stopStateNone
+	for _, label := range labels {
+		if state = readStopState(spillFolderPath(label)); state != stopStateNone {
+			break
+		}
+	}
+	end := stopEndOf(workerEndOf(workerExitStatus{}, false, true, killed), state, false, killed)
+	if end != "" {
+		workerEndedUndrained.Add(string(end), 1)
+	}
+	return end
+}
