@@ -56,11 +56,12 @@ func RemoteGatewayForTest(t *testing.T, workerAPI http.Handler) (gateway *Agent,
 
 // TwoServersOfARemoteCellForTest starts two servers of a remote cell over
 // real Raft, gossip and mTLS internal listeners, for
-// action_log_forward_e2e_test.go (pkg/api imports this package). Each
-// serves the link, as every server of a remote cell does, so each writes
-// the action log. s-1 leads and s-2 follows; both hold the PAT pat-token.
-// It returns once the action-log gate is open on both and s-2 knows its
-// leader.
+// action_log_forward_e2e_test.go (pkg/api imports this package) and
+// TestActionLogCallFromAFollower. Each serves the link, as every server of
+// a remote cell does, so each writes the action log. New builds the link
+// from the config before it starts the loops that read it. s-1 leads and
+// s-2 follows; both hold the PAT pat-token. It returns once the action-log
+// gate is open on both and s-2 knows its leader.
 func TwoServersOfARemoteCellForTest(t *testing.T) (leader, follower *Cluster, leaderCfg, followerCfg config.Config) {
 	t.Helper()
 	if testing.Short() {

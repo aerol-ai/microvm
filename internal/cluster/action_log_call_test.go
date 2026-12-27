@@ -288,35 +288,18 @@ func (s *sentApplies) take(t *testing.T) []command {
 // the servers' logs would differ. The test reads what the follower sends,
 // which is what such a leader would get.
 func TestActionLogCallFromAFollower(t *testing.T) {
-	if testing.Short() {
-		t.Skip("integration test: requires real raft sockets")
-	}
-	leader, cleanupLeader := newTestCluster(t, "al-leader", true, nil)
-	defer cleanupLeader()
-	waitForLeader(t, leader, 10*time.Second)
-	follower, cleanupFollower := newTestCluster(t, "al-follower", false, []string{leader.gossip.ml.LocalNode().Address()})
-	defer cleanupFollower()
-	// Every server of a remote cell serves the link.
-	for _, c := range []*Cluster{leader, follower} {
-		c.link = &orchestratorLink{server: &LinkServer{reg: newLinkRegistry()}}
-	}
-	defer func() { leader.link, follower.link = nil, nil }()
-	waitForVoter(t, leader, "al-follower", 10*time.Second)
-	deadline := time.Now().Add(10 * time.Second)
-	for leader.actionLogOn() != nil || follower.actionLogOn() != nil {
-		if time.Now().After(deadline) {
-			t.Fatalf("the gate never opened: %v, %v", leader.actionLogOn(), follower.actionLogOn())
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	waitForLeader(t, follower, 10*time.Second)
-	real := follower.ClientForPeer("al-leader")
+	// Every server of a remote cell serves the link. The harness has New
+	// build each server's link from its config, before New starts the
+	// loops that read c.link (the dead-owner loop's liveness judge). A
+	// link set on the *Cluster after New would race those reads.
+	leader, follower, _, _ := TwoServersOfARemoteCellForTest(t)
+	real := follower.ClientForPeer("s-1")
 	sent := &sentApplies{next: real.Transport}
-	follower.peerClients.m.Store("al-leader", &http.Client{Transport: sent, Timeout: real.Timeout})
+	follower.peerClients.m.Store("s-1", &http.Client{Transport: sent, Timeout: real.Timeout})
 
 	ctx := ContextWithActionLogCall(context.Background(), alCall(true))
 	place := func(id string) error {
-		return follower.applyCommand(ctx, command{Op: opPlace, SandboxID: id, OwnerNodeID: "al-follower", IncarnationID: "inc-" + id})
+		return follower.applyCommand(ctx, command{Op: opPlace, SandboxID: id, OwnerNodeID: "s-2", IncarnationID: "inc-" + id})
 	}
 	if err := writeAfterVoterJoins(t, follower, func() error { return place("sb-fwd") }); err != nil {
 		t.Fatal(err)
@@ -341,7 +324,7 @@ func TestActionLogCallFromAFollower(t *testing.T) {
 	}
 	// A command with a stamp of its own (the brake's release) loses it too.
 	own := &ActionLogEvent{Action: ActionLogBrakeRelease, Actor: "ravi"}
-	if err := follower.applyCommand(context.Background(), command{Op: opPlace, SandboxID: "sb-own", OwnerNodeID: "al-follower", IncarnationID: "inc-own", ActionLogStamp: own}); err != nil {
+	if err := follower.applyCommand(context.Background(), command{Op: opPlace, SandboxID: "sb-own", OwnerNodeID: "s-2", IncarnationID: "inc-own", ActionLogStamp: own}); err != nil {
 		t.Fatal(err)
 	}
 	if err := follower.AppendActionLog(ctx, ctxCall(t, ctx).Event(ActionLogPhaseOutcome)); !errors.Is(err, ErrClusterVersion) {
