@@ -9,10 +9,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/wasm/worker"
+	"golang.org/x/sys/unix"
 )
 
 // The total cap on the WASM workers' audit spill folders (#2336).
@@ -26,17 +28,28 @@ import (
 //
 //   - A folder no worker that keeps the rules could leave is broken: a
 //     spill file over the per-worker cap, or anything but the spill file
-//     and its empty lock. Its spill file over the cap is removed unread
-//     (one spill_too_large gap), what else is in it is removed, and its
-//     worker is quarantined (worker.QuarantineSpillFolder): killed, so it
-//     frees what it holds open, such as a file it unlinked and writes on,
-//     and its sandbox fails closed until it is started again. This
-//     happens whatever the total.
+//     and its empty lock. Its worker is quarantined first
+//     (worker.QuarantineSpillFolder): killed, so it writes no more and
+//     frees what it holds open, and its sandbox fails closed until it is
+//     started again. Then its spill file over the cap is removed unread
+//     (one spill_too_large gap), and what else is in it is removed, a
+//     bounded amount per pass. This happens whatever the total.
 //   - Past the node's total cap (SB_AUDIT_WASM_SPILL_MAX_BYTES), the
 //     largest spill files go unread, one spill_total_cap gap each, until
 //     the total is under workerSpillCapLowPercent of the cap. These are
 //     workers that kept the rules through a long outage of the ingest:
-//     none is stopped.
+//     none is stopped. This rule waits until the drain has read what the
+//     outage left (it once found nothing to read), or workerSpillCapGrace
+//     after the start, and never acts on the start pass: the drain takes
+//     one file a second when idle, and the files it would read soon are
+//     not to be dropped. While it waits, each worker's own cap holds.
+//
+// The pass at start runs before the daemon takes the running workers
+// over, so the worker of a folder it finds broken is often not known yet.
+// Such a folder is kept and its worker sought again on each pass, until
+// the daemon says the workers are taken over (one more pass then runs at
+// once) or workerSpillCapGrace has passed. A broken folder is logged when
+// it is found, worker or none.
 //
 // The walk sizes the folders with no lock held: on a node with thousands
 // of workers it is thousands of directory reads, and the audit writer
@@ -70,6 +83,19 @@ const (
 	// worker's spill file it removes unread because the node's folders
 	// are over SB_AUDIT_WASM_SPILL_MAX_BYTES.
 	secretAuditReasonSpillTotalCap = "spill_total_cap"
+	// workerSpillCapGrace bounds two waits after the start: for the drain
+	// to read what an outage left, before the total rule acts; and for the
+	// daemon to take the running workers over, while a broken folder's
+	// worker is sought again. At the drain's slowest, one file a second,
+	// it reads about 600 full files in that time.
+	workerSpillCapGrace = 10 * time.Minute
+	// workerSpillRemoveBudget bounds the entries one pass removes from
+	// broken folders, so a worker that keeps adding files cannot hold the
+	// pass (and Close) in one folder.
+	workerSpillRemoveBudget = 4096
+	// workerSpillPendingMax bounds the broken folders kept for a worker
+	// not found yet.
+	workerSpillPendingMax = 4096
 )
 
 var (
@@ -261,11 +287,32 @@ type spillCap struct {
 	// once each.
 	stuck map[string]struct{}
 	// quarantining names the folders whose quarantine is in flight.
+	// pending holds the broken folders whose quarantine found no worker
+	// yet (folder to why), sought again on each pass. settled holds the
+	// folders whose quarantine is done, a worker stopped or none found
+	// after adoption: no further call until the folder is clean again.
 	mu           sync.Mutex
 	quarantining map[string]bool
-	// every and wait are workerSpillCapEvery and workerSpillQuarantineWait
-	// (tests shorten them).
-	every, wait time.Duration
+	pending      map[string]string
+	settled      map[string]bool
+	// said holds the folders found broken and logged, until they are
+	// clean again (the cap goroutine's alone).
+	said map[string]bool
+	// adopted is closed once the daemon has taken the running workers
+	// over (spillCapWorkersAdopted).
+	adopted     chan struct{}
+	adoptedOnce sync.Once
+	// caughtUp is set once the drain finds nothing to read (drainSpill,
+	// on the writer goroutine).
+	caughtUp atomic.Bool
+	// started is when the cap was built, passes how many passes ran (the
+	// cap goroutine's alone).
+	started time.Time
+	passes  int
+	// every, wait and grace are workerSpillCapEvery,
+	// workerSpillQuarantineWait and workerSpillCapGrace (tests shorten
+	// them).
+	every, wait, grace time.Duration
 }
 
 // newSpillCap builds the cap for the workers' spill root; nil for no cap.
@@ -280,8 +327,53 @@ func newSpillCap(spillPath string, max int64, every time.Duration) *spillCap {
 		root: filepath.Dir(spillPath), max: max,
 		req: make(chan spillCapReq), stop: make(chan struct{}), done: make(chan struct{}),
 		stuck: map[string]struct{}{}, quarantining: map[string]bool{},
-		every: every, wait: workerSpillQuarantineWait,
+		pending: map[string]string{}, settled: map[string]bool{}, said: map[string]bool{},
+		adopted: make(chan struct{}), started: time.Now(),
+		every: every, wait: workerSpillQuarantineWait, grace: workerSpillCapGrace,
 	}
+}
+
+// spillCapWorkersAdopted tells the cap that the daemon has taken the
+// running WASM workers over: a broken folder's worker not found by now
+// is not running.
+func (s *fileAuditSink) spillCapWorkersAdopted() {
+	if s == nil || s.spillCap == nil {
+		return
+	}
+	c := s.spillCap
+	c.adoptedOnce.Do(func() { close(c.adopted) })
+}
+
+// spillCapWorkersAdopted is the sink's, for the Service's adoption.
+func (s *Service) spillCapWorkersAdopted() {
+	s.ensureSecretAuditSink()
+	if fs, ok := s.secretAudit.(*fileAuditSink); ok {
+		fs.spillCapWorkersAdopted()
+	}
+}
+
+// isAdopted reports whether the daemon has taken the workers over.
+func (c *spillCap) isAdopted() bool {
+	if c.adopted == nil {
+		return false
+	}
+	select {
+	case <-c.adopted:
+		return true
+	default:
+		return false
+	}
+}
+
+// pastGrace reports whether workerSpillCapGrace has passed since start.
+func (c *spillCap) pastGrace() bool {
+	return time.Since(c.started) >= c.grace
+}
+
+// totalCapOn reports whether this pass may cut at the total: never the
+// start pass, then once the drain has caught up or the grace has passed.
+func (c *spillCap) totalCapOn() bool {
+	return c.passes > 0 && (c.caughtUp.Load() || c.pastGrace())
 }
 
 // startSpillCap starts the cap goroutine, once the writer runs to take its
@@ -306,23 +398,37 @@ func (c *spillCap) run() {
 	defer close(c.done)
 	t := time.NewTicker(c.every)
 	defer t.Stop()
+	adopted := c.adopted
 	for {
 		c.pass()
 		select {
 		case <-t.C:
+		case <-adopted:
+			// The workers are taken over: seek a pending folder's worker
+			// at once, not on the next tick.
+			adopted = nil
 		case <-c.stop:
 			return
 		}
 	}
 }
 
-// pass sizes the folders, has the writer cut what planSpillCuts picks,
-// then removes what else a broken folder holds and quarantines its worker.
-// It has no handle on the sink: it cannot take spillMu or write a record
-// itself, only hand the writer its cuts on c.req.
+// pass sizes the folders and picks the cuts (planSpillCuts), stops the
+// worker of each broken folder, has the writer cut, then removes what else
+// a broken folder holds. It has no handle on the sink: it cannot take
+// spillMu or write a record itself, only hand the writer its cuts on
+// c.req.
 func (c *spillCap) pass() {
 	folders, total := sizeWorkerSpill(c.root)
-	cuts, _ := planSpillCuts(folders, total, c.max)
+	limit := int64(0)
+	if c.totalCapOn() {
+		limit = c.max
+	}
+	c.passes++
+	cuts, _ := planSpillCuts(folders, total, limit)
+	// The worker first: one that keeps writing must not keep the pass
+	// busy in its folder, nor write on while its folder is cut.
+	c.stopBroken(cuts)
 	if len(cuts) == 0 {
 		auditWorkerSpillBytes.Set(total)
 		return
@@ -339,24 +445,73 @@ func (c *spillCap) pass() {
 		return
 	}
 	removed := int64(0)
+	budget := removeBudget{left: workerSpillRemoveBudget, stop: c.stop}
 	for _, cut := range cuts {
 		if cut.broken == "" {
 			removed += cut.spill
 			continue
 		}
-		gone := c.removeForeign(cut)
+		gone := c.removeForeign(cut, &budget)
 		if cut.spill == 0 && gone > 0 {
 			// Only its other entries went: still a cut folder.
 			auditWorkerSpillCutTotal.Add(1)
 		}
 		removed += cut.spill + gone
-		label := cut.name
-		if label == "" || strings.HasPrefix(label, auditlog.WorkerSpillRetiredPrefix) {
-			continue
-		}
-		c.quarantine(label, "its audit spill folder holds "+cut.broken)
 	}
 	auditWorkerSpillBytes.Set(max(total-removed, 0))
+}
+
+// stopBroken logs each folder found broken, and quarantines the worker of
+// each one that is a live worker's own, with the folders still kept for a
+// worker not found yet. The calls run together, at most one per folder,
+// and the pass waits for them no longer than c.wait.
+func (c *spillCap) stopBroken(cuts []spillCut) {
+	why := map[string]string{}
+	broken := map[string]bool{}
+	for _, cut := range cuts {
+		if cut.broken == "" {
+			continue
+		}
+		broken[cut.name] = true
+		if !c.said[cut.name] {
+			slog.Warn("audit drain: a WASM worker spill folder breaks the spill rules",
+				"folder", cut.name, "sandbox", labelSandbox(cut.name), "why", cut.broken)
+		}
+		if cut.name == "" || strings.HasPrefix(cut.name, auditlog.WorkerSpillRetiredPrefix) {
+			continue
+		}
+		why[cut.name] = "its audit spill folder holds " + cut.broken
+	}
+	c.said = broken
+	c.mu.Lock()
+	for label := range c.settled {
+		if !broken[label] {
+			delete(c.settled, label)
+		}
+	}
+	for label, w := range c.pending {
+		if _, ok := why[label]; !ok {
+			why[label] = w
+		}
+	}
+	for label := range why {
+		if c.settled[label] {
+			delete(why, label)
+		}
+	}
+	c.mu.Unlock()
+	labels := make([]string, 0, len(why))
+	for label := range why {
+		labels = append(labels, label)
+	}
+	sort.Strings(labels)
+	var calls []<-chan struct{}
+	for _, label := range labels {
+		if done := c.startQuarantine(label, why[label]); done != nil {
+			calls = append(calls, done)
+		}
+	}
+	c.waitQuarantines(calls)
 }
 
 // spillCapReq is the writer's cap request channel; nil (no cap) blocks.
@@ -367,65 +522,138 @@ func (s *fileAuditSink) spillCapReq() chan spillCapReq {
 	return s.spillCap.req
 }
 
-// removeForeign removes what else a broken folder holds and returns its
-// size. os.RemoveAll follows no link and removes a link as a link. In
-// privilege mode split sandboxd cannot empty a folder the worker made and
-// shut: that is warned about once and tried again on the next pass.
-func (c *spillCap) removeForeign(cut spillCut) int64 {
+// removeForeign removes what else a broken folder holds, within budget
+// (removeAt), and returns its size once all of it is gone. In privilege
+// mode split sandboxd cannot empty a folder the worker made and shut:
+// that is warned about once and tried again on the next pass. What the
+// budget leaves is removed on the next passes.
+func (c *spillCap) removeForeign(cut spillCut, budget *removeBudget) int64 {
 	if len(cut.foreign) == 0 {
 		return 0
 	}
-	gone := cut.foreignBytes
+	dir := filepath.Join(c.root, cut.name)
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		c.sayStuck(dir, cut.name, "", err)
+		return 0
+	}
+	defer func() { _ = unix.Close(fd) }()
+	all := true
 	for _, name := range cut.foreign {
-		path := filepath.Join(c.root, cut.name, name)
-		if err := os.RemoveAll(path); err != nil {
-			gone = 0
-			if _, said := c.stuck[path]; !said {
-				c.stuck[path] = struct{}{}
-				auditWorkerSpillStuckTotal.Add(1)
-				slog.Warn("audit drain: an entry in a broken WASM worker spill folder cannot be removed; tried again on later passes",
-					"folder", cut.name, "sandbox", labelSandbox(cut.name), "entry", name, "error", err)
+		path := filepath.Join(dir, name)
+		done, err := removeAt(fd, name, budget)
+		switch {
+		case err != nil:
+			all = false
+			c.sayStuck(path, cut.name, name, err)
+		case !done:
+			all = false
+			if _, said := c.stuck[dir]; !said {
+				c.stuck[dir] = struct{}{}
+				slog.Warn("audit drain: removing what a broken WASM worker spill folder holds goes on next pass",
+					"folder", cut.name, "sandbox", labelSandbox(cut.name), "per_pass", workerSpillRemoveBudget)
 			}
-			continue
+		default:
+			delete(c.stuck, path)
 		}
-		delete(c.stuck, path)
 	}
-	if gone > 0 {
-		auditWorkerSpillCutBytesTotal.Add(gone)
+	if !all {
+		return 0
 	}
-	return gone
+	delete(c.stuck, dir)
+	auditWorkerSpillCutBytesTotal.Add(cut.foreignBytes)
+	return cut.foreignBytes
+}
+
+// sayStuck warns once about an entry of a broken folder that will not go.
+func (c *spillCap) sayStuck(path, folder, entry string, err error) {
+	if _, said := c.stuck[path]; said {
+		return
+	}
+	c.stuck[path] = struct{}{}
+	auditWorkerSpillStuckTotal.Add(1)
+	slog.Warn("audit drain: an entry in a broken WASM worker spill folder cannot be removed; tried again on later passes",
+		"folder", folder, "sandbox", labelSandbox(folder), "entry", entry, "error", err)
 }
 
 // quarantine quarantines the worker of the folder label off the writer, at
 // most one call per folder in flight, and waits for it no longer than
 // c.wait, or until the cap goroutine stops.
 func (c *spillCap) quarantine(label, why string) {
+	if done := c.startQuarantine(label, why); done != nil {
+		c.waitQuarantines([]<-chan struct{}{done})
+	}
+}
+
+// startQuarantine starts the quarantine call for label, nil when one is in
+// flight. A call that stops no worker keeps the folder pending, to be
+// sought again, until the workers are taken over or the grace has passed;
+// then the folder is settled with no worker stopped.
+func (c *spillCap) startQuarantine(label, why string) <-chan struct{} {
 	c.mu.Lock()
+	if c.quarantining == nil {
+		c.quarantining = map[string]bool{}
+	}
 	if c.quarantining[label] {
 		c.mu.Unlock()
-		return
+		return nil
 	}
 	c.quarantining[label] = true
 	c.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// Taken before the call: a worker adopted after it started may
+		// not be in the call's view.
+		final := c.isAdopted() || c.pastGrace()
 		n := quarantineSpillFolder(label, labelSandbox(label), why)
 		c.mu.Lock()
 		delete(c.quarantining, label)
+		if c.pending == nil {
+			c.pending, c.settled = map[string]string{}, map[string]bool{}
+		}
+		_, wasPending := c.pending[label]
+		switch {
+		case n > 0:
+			delete(c.pending, label)
+			c.settled[label] = true
+		case final:
+			delete(c.pending, label)
+			c.settled[label] = true
+		case wasPending || len(c.pending) < workerSpillPendingMax:
+			c.pending[label] = why
+		}
 		c.mu.Unlock()
-		if n > 0 {
+		switch {
+		case n > 0:
 			auditWorkerSpillQuarantinedTotal.Add(int64(n))
 			slog.Warn("audit drain: a WASM worker broke the spill rules; it is quarantined: stopped, and its sandbox fails closed until it is started again",
 				"folder", label, "sandbox", labelSandbox(label), "why", why)
+		case final:
+			slog.Warn("audit drain: no running WASM worker has this broken spill folder; none stopped",
+				"folder", label, "sandbox", labelSandbox(label), "why", why)
 		}
 	}()
-	select {
-	case <-done:
-	case <-time.After(c.wait):
-		slog.Warn("audit drain: quarantining a WASM worker for its spill folder is taking long; the next pass starts no second one",
-			"folder", label, "sandbox", labelSandbox(label), "waited", c.wait)
-	case <-c.stop:
+	return done
+}
+
+// waitQuarantines waits for the calls together, no longer than c.wait, or
+// until the cap goroutine stops.
+func (c *spillCap) waitQuarantines(calls []<-chan struct{}) {
+	if len(calls) == 0 {
+		return
+	}
+	timeout := time.After(c.wait)
+	for _, done := range calls {
+		select {
+		case <-done:
+		case <-timeout:
+			slog.Warn("audit drain: quarantining a WASM worker for its spill folder is taking long; the next pass starts no second one",
+				"waited", c.wait)
+			return
+		case <-c.stop:
+			return
+		}
 	}
 }
 

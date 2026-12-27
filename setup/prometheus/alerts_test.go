@@ -607,3 +607,90 @@ func TestIdentityFloorFileErrorsAlertFires(t *testing.T) {
 func TestAuditWasmSpillAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-audit-wasm-spill.test.yaml")
 }
+
+// TestAuditWasmSpillAlertRules lints the two spill alerts of #2336 the way
+// TestRootHelperRefusalAlertRule lints its own: each is in the secrets-audit
+// group with its severity and no wait, links to a heading that exists in
+// secrets-and-audit.md, queries only its own counter, which the Go tree
+// registers, and keeps the clause that fires on a series born above 0.
+// The runbooks that send readers to those headings must reach them too.
+func TestAuditWasmSpillAlertRules(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rules ruleFile
+	if err := yaml.Unmarshal(raw, &rules); err != nil {
+		t.Fatalf("sandboxd-alerts.yml does not parse: %v", err)
+	}
+	runbook, err := os.ReadFile(filepath.Join(root, "setup", "runbooks", "secrets-and-audit.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchors := map[string]bool{}
+	for _, line := range strings.Split(string(runbook), "\n") {
+		for _, prefix := range []string{"## ", "### "} {
+			if heading, ok := strings.CutPrefix(line, prefix); ok {
+				anchors[githubAnchor(heading)] = true
+			}
+		}
+	}
+	registered := goMetricLiterals(t, root)
+	metricRE := regexp.MustCompile(`aerolvm_[a-z0-9_]+`)
+	const runbookURL = "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#"
+	want := map[string]struct{ severity, metric string }{
+		"SandboxdAuditWasmSpillCut":          {"warning", "aerolvm_audit_worker_spill_cut_total"},
+		"SandboxdAuditWasmWorkerQuarantined": {"critical", "aerolvm_audit_worker_spill_quarantined_total"},
+	}
+	found := map[string]int{}
+	for _, g := range rules.Groups {
+		for _, r := range g.Rules {
+			w, ok := want[r.Alert]
+			if !ok {
+				continue
+			}
+			found[r.Alert]++
+			if g.Name != "sandboxd.secrets-audit" {
+				t.Errorf("%s is in group %q, want sandboxd.secrets-audit", r.Alert, g.Name)
+			}
+			if r.For != "0m" || r.Labels["severity"] != w.severity || r.Labels["component"] != "secrets-audit" ||
+				r.Annotations["summary"] == "" || r.Annotations["description"] == "" {
+				t.Errorf("%s: incomplete or delayed rule %+v", r.Alert, r)
+			}
+			anchor, ok := strings.CutPrefix(r.Annotations["runbook_url"], runbookURL)
+			if !ok || !anchors[anchor] {
+				t.Errorf("%s: runbook_url %q is not a heading of secrets-and-audit.md", r.Alert, r.Annotations["runbook_url"])
+			}
+			for _, name := range metricRE.FindAllString(r.Expr, -1) {
+				if name != w.metric || !registered[name] {
+					t.Errorf("%s queries %s; want %s, registered in the Go tree", r.Alert, name, w.metric)
+				}
+			}
+			if !strings.Contains(r.Expr, "unless "+w.metric+" offset 15m") {
+				t.Errorf("%s lost its clause for a series born above 0: %s", r.Alert, r.Expr)
+			}
+		}
+	}
+	for alert := range want {
+		if found[alert] != 1 {
+			t.Errorf("%s found %d times, want 1", alert, found[alert])
+		}
+	}
+	linkRE := regexp.MustCompile(`secrets-and-audit\.md#(wasm-[a-z0-9-]+)`)
+	for _, name := range []string{"kubernetes.md", "wasm-runtime-health.md"} {
+		raw, err := os.ReadFile(filepath.Join(root, "setup", "runbooks", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		links := linkRE.FindAllStringSubmatch(string(raw), -1)
+		if len(links) == 0 {
+			t.Errorf("%s no longer links to the WASM spill sections", name)
+		}
+		for _, m := range links {
+			if !anchors[m[1]] {
+				t.Errorf("%s links to #%s, which is not a heading of secrets-and-audit.md", name, m[1])
+			}
+		}
+	}
+}

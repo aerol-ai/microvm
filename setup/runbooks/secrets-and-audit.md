@@ -721,8 +721,9 @@ Two kinds of worker write such a file:
 
 The drain checks the cap when it takes a file. A worker that keeps its
 lock is never taken, so sandboxd also sizes every folder itself, at
-start and every 10 seconds, and cuts a file over the cap without the
-lock. It then stops that worker: see the next two sections. When a
+start and every 10 seconds, stops a worker whose folder breaks the
+rules, and cuts a file over the cap without the lock: see the next two
+sections. When a
 worker is gone, its folder is renamed `gone-<name>`, and the drain
 removes it with everything in it. In privilege mode `split`, sandboxd is
 not root. It cannot empty a folder inside that the worker made and shut.
@@ -740,14 +741,23 @@ with no lock held, and then acts on two rules:
 
 - **A folder that breaks the rules is cut, whatever the total.** A
   worker that keeps the rules writes only its spill file, up to 4 MiB,
-  and its empty lock. A spill file over 4 MiB is removed unread, with one
-  `spill_too_large` gap marker. Any other file or folder in it is
-  removed. The worker is then stopped (next section).
+  and its empty lock. sandboxd logs `a WASM worker spill folder breaks
+  the spill rules` with the folder, the sandbox and why. It stops the
+  folder's worker first, if one is running (next section). Then a spill
+  file over 4 MiB is removed unread, with one `spill_too_large` gap
+  marker, and any other file or folder in it is removed. A pass removes
+  at most 4,096 such entries, and the next pass goes on, so a folder
+  that keeps filling cannot hold the pass or sandboxd's shutdown.
 - **Past the total cap, the largest spill files go first.** They are
   removed unread, one at a time, until the total is under 90% of the
   cap. Each gets one gap marker, `"result":"gap","reason":"spill_total_cap"`,
   with `dropped` 1, which is a floor. These workers kept the rules, so
-  none is stopped.
+  none is stopped. This rule does not act on the pass at start. It waits
+  until the drain has read what was there (it once finds nothing left to
+  read), or 10 minutes after the start, whichever comes first: the drain
+  reads one file a second when sandboxd is idle, and the files it would
+  read soon are not dropped. Meanwhile each worker's own 4 MiB cap
+  holds.
 
 The gap markers are chained before any file is removed. A gap marker
 names no sandbox, because every sandbox's page shows node gaps. The log
@@ -774,8 +784,14 @@ folder, the sandbox, the size and the cap. Counters:
 - The pass runs only while sandboxd runs. WASM workers keep running when
   sandboxd stops (the next sandboxd takes them over), and they spill
   while it is down, because the ingest is sandboxd's. So during an
-  outage only each worker's own 4 MiB cap holds. The total is cut at the
-  next start.
+  outage only each worker's own 4 MiB cap holds. The total is cut after
+  the next start, once the drain has caught up or 10 minutes have
+  passed.
+- The cap counts named files only. A worker that broke out of its engine
+  can still fill the disk with a file it removed and keeps open, or one
+  it made with no name (`O_TMPFILE`): no pass sees those. sandboxd stops
+  such a worker only if its folder also breaks the rules some other way.
+  Watch the disk itself, too.
 - Workers kept root all spill into the top folder, `wasm-spill` itself.
   A file over the cap there is cut, but no worker is stopped: it is no
   one worker's file.
@@ -787,12 +803,22 @@ folder, the sandbox, the size and the cap. Counters:
 A worker that keeps the rules never writes more than 4 MiB to its spill
 file, and writes nothing else in its folder. A folder with either is a
 worker that broke the rules. Most likely its guest escaped the WASM
-engine. After the cut and its gap marker, sandboxd quarantines that
-worker. It stops it at once (in privilege mode `split`, through the root
-helper), and does not start it again until its sandbox is stopped or
-destroyed. Until then, requests to that sandbox fail: it fails closed.
-Stopping the worker also frees space it held open, such as a file it
-removed and kept writing to.
+engine. Before it cuts the folder, sandboxd quarantines that worker. It
+stops it at once (in privilege mode `split`, through the root helper),
+and does not start it again until its sandbox is stopped or destroyed.
+Until then, requests to that sandbox fail: it fails closed. Stopping the
+worker also ends its writes, and frees any file it removed and kept
+open.
+
+The pass at sandboxd's start runs before sandboxd has taken the running
+workers over, so it may not find the folder's worker yet. sandboxd then
+keeps the folder and looks for its worker again on every pass, even
+after the cut has cleaned the folder. Once the workers are taken over
+(seconds after the start), one more pass runs at once. If no running
+worker has the folder then, or after 10 minutes, sandboxd logs `no
+running WASM worker has this broken spill folder; none stopped` and
+stops looking. A sandbox started later gets a new worker, which is not
+stopped for the old folder.
 
 The log line `a WASM worker broke the spill rules; it is quarantined`
 names the folder, the sandbox and why. Counter:
@@ -815,8 +841,9 @@ also gets one `egress` record with `reason: worker_stopped` (see
 v0.8.0. sandboxd takes over the running workers at start, and a worker
 from an earlier release has no cap. If such a worker spilled more than
 4 MiB during a long ingest outage before the upgrade, it kept its own
-release's rules. But the first pass after the upgrade stops it, and its
-sandbox fails closed until it is started again. Its records past the cap
+release's rules. But once sandboxd has taken it over, seconds after the
+upgrade, sandboxd stops it, and its sandbox fails closed until it is
+started again. Its records past the cap
 are lost either way. To avoid the stop, let the spill drain before you
 upgrade: check that the audit ingest is reachable (sandboxd is running
 and serves), and that the spill folders are close to empty, for example

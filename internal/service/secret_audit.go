@@ -1597,6 +1597,10 @@ func (s *fileAuditSink) drainSpill() bool {
 		hasWork = claimed
 		return err
 	})
+	if err == nil && !hasWork && s.spillCap != nil {
+		// The drain has read all it could: the cap may cut at the total.
+		s.spillCap.caughtUp.Store(true)
+	}
 	if err != nil || !hasWork {
 		return false
 	}

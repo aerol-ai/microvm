@@ -65,6 +65,14 @@ func TestQuarantineSpillFolder(t *testing.T) {
 	}
 	sup.mu.Unlock()
 	t.Cleanup(func() {
+		// Supervisors are listed weakly: this one stays listed until it is
+		// collected, so with -count above 1 it must hold no slot a later
+		// run's call could match (it found two workers, by GC timing).
+		sup.mu.Lock()
+		for _, sl := range slots {
+			delete(sup.slots, sl.key)
+		}
+		sup.mu.Unlock()
 		for _, sl := range slots {
 			quarantined.Delete(filepath.Join(dir, sl.key+".sock"))
 		}

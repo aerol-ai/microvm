@@ -743,7 +743,7 @@ groups:
           component: secrets-audit
         annotations:
           summary: "WASM audit spill files were removed unread on this node"
-          description: "{{ $labels.instance }}: sandboxd removed WASM workers' audit spill files unread (aerolvm_audit_worker_spill_cut_total), with one gap marker each. Their egress records are lost. Reason spill_total_cap: the node's spill folders passed SB_AUDIT_WASM_SPILL_MAX_BYTES, because workers could not post to the audit ingest for a long time; fix the ingest. Reason spill_too_large, or other files in a folder: a worker broke its rules, and SandboxdAuditWasmWorkerQuarantined fires too. The log line names the folder and the sandbox."
+          description: "{{ $labels.instance }}: sandboxd removed WASM workers' audit spill files unread (aerolvm_audit_worker_spill_cut_total), with one gap marker each. Their egress records are lost. Reason spill_total_cap: the node's spill folders passed SB_AUDIT_WASM_SPILL_MAX_BYTES, because workers could not post to the audit ingest for a long time; fix the ingest. Reason spill_too_large, or other files in a folder: a worker broke its rules. sandboxd stops that worker if one runs, and SandboxdAuditWasmWorkerQuarantined fires; if none runs, the log says none was stopped. The log lines name the folder and the sandbox."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut"
       - alert: SandboxdAuditWasmWorkerQuarantined
         expr: |
