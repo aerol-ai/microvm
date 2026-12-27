@@ -115,6 +115,8 @@ func TestOperatorReportDue(t *testing.T) {
 		{name: "refused before any active version, the gate opened", ro: read("", gate), last: failed(9, 0), since: time.Second, want: true},
 		{name: "refused at no read, the gate opened", ro: read("", gate), last: failed(9, 0), since: 0, want: true},
 		{name: "failed at the gate, same read", ro: read("", gate), last: failed(9, gate), since: time.Minute},
+		{name: "a lower read is not a move", ro: read("", 0), last: failed(9, gate), since: time.Minute},
+		{name: "a lower read after a landed send is not a move", ro: read("v0.7.0", gate), last: took(gate + 1), since: time.Minute},
 		{name: "one failure, inside the first wait", ro: read("", gate), last: failed(1, gate), since: operatorReportFirstRetry - time.Second},
 		{name: "one failure, at the first wait", ro: read("", gate), last: failed(1, gate), since: operatorReportFirstRetry, want: true},
 		{name: "two failures, inside the doubled wait", ro: read("", gate), last: failed(2, gate), since: 2*operatorReportFirstRetry - time.Second},
@@ -154,6 +156,46 @@ func TestOperatorReportWait(t *testing.T) {
 		if got := operatorReportWait(tc.fails); got != tc.want {
 			t.Errorf("operatorReportWait(%d) = %s, want %s", tc.fails, got, tc.want)
 		}
+	}
+}
+
+// Reads from servers that trail can go back and forth between two active
+// versions. If each lower read reset what the operator saw, each higher
+// one would count as a move and send at once with the failures reset: a
+// send on every pass, 2880 a day per cell. Kept as the highest seen, the
+// wait holds: the first send, one more for the rise to the higher
+// version, then the usual waits of 30 s, 1, 2, 4 and 8 min, then 15 min.
+// A day of passes each 30 s with every send failing gives 101 sends,
+// against 96 a day at a flat 15 min.
+func TestReportOperatorVersionBackoffHoldsOnAlternatingReads(t *testing.T) {
+	old := operatorRelease
+	operatorRelease = "v0.8.0"
+	defer func() { operatorRelease = old }()
+	gate := upgradewire.OperatorVersionFSMOpsVersion
+	for _, tc := range []struct {
+		name string
+		fvs  [2]int // the even and the odd passes' active version
+		want int
+	}{
+		{name: "no active version, then the gate", fvs: [2]int{0, gate}, want: 101},
+		{name: "the gate, then one above", fvs: [2]int{gate, gate + 1}, want: 101},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+			c := bootstrapped(remoteCluster())
+			r, api, _ := clusterRig(t, c)
+			r.Now = func() time.Time { return now }
+			api.opReportErr = &aerolapi.Error{Status: http.StatusServiceUnavailable, Reason: "no leader"}
+			for i := 0; i < 2880; i++ {
+				ro := &upgradewire.Rollout{ID: "r1", State: upgradewire.StateFinalized, ActiveFSMOpsVersion: tc.fvs[i%2]}
+				r.reportOperatorVersion(context.Background(), c, api, ro)
+				drainRecorder(r)
+				now = now.Add(30 * time.Second)
+			}
+			if got := len(api.opReports); got != tc.want {
+				t.Fatalf("sends in a day = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
 

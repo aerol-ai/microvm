@@ -381,11 +381,12 @@ On the EKS stack, update the stack with that AerolVM version instead. The
 new operator reports its release by itself. Then start the rollout again.
 
 Below cluster version 33 the cell does not keep the release, so the
-operator does not send it. It sends on its first pass after the finalize
-that brings 33, which is within about 30 seconds. A send that fails goes
-again after 30 seconds, and the wait doubles up to 15 minutes. So a
-rollout refused as `unknown` right after that finalize can start again a
-minute later.
+operator does not send it. It sends on its first pass after the
+data-plane (or whole) rollout's finalize, which is within about 30
+seconds. A send that fails goes again after 30 seconds, and the wait
+doubles up to 15 minutes. So a rollout refused as `unknown` right after
+that finalize can start again a minute later.
+
 The metric `aerolvm_rollout_operator_skew_refusals_total` counts the
 refusals: key `skew` for an operator that is too old, key `unknown` for
 one that never reported.

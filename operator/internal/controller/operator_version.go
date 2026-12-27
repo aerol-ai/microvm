@@ -64,8 +64,11 @@ type operatorReport struct {
 	version string
 	at      time.Time
 	ok      bool
-	// fv is the active cluster version the rollout read showed at the
-	// send (0: no read, or no active version yet).
+	// fv is the highest active cluster version a rollout read showed at
+	// a send (0: none yet). The real version only rises, but reads from
+	// servers that trail can show a lower one. Kept as the highest, a
+	// lower read neither counts as a move later nor resets fails, so
+	// reads that go back and forth cannot defeat the wait.
 	fv int
 	// fails counts the failed sends in a row of this release at this fv.
 	fails int
@@ -95,8 +98,8 @@ func operatorReportDue(own string, ro *upgradewire.Rollout, last operatorReport,
 	case last.version != own:
 		return true
 	case fv > last.fv:
-		// The cell's active version moved since the last send: the
-		// finalize that lets it keep the record.
+		// The cell's active version rose past the highest a send saw:
+		// the finalize that lets it keep the record.
 		return true
 	case last.ok:
 		return ro != nil && now.Sub(last.at) >= operatorReportRetry
@@ -126,7 +129,7 @@ func (r *ClusterReconciler) reportOperatorVersion(ctx context.Context, c *v1.Aer
 		return
 	}
 	_, err := api.ReportOperatorVersion(ctx, own)
-	sent := operatorReport{version: own, at: r.now(), ok: err == nil, fv: readFV(ro)}
+	sent := operatorReport{version: own, at: r.now(), ok: err == nil, fv: max(readFV(ro), last.fv)}
 	if err != nil {
 		sent.fails = 1
 		if !last.ok && last.version == own && last.fv == sent.fv {
