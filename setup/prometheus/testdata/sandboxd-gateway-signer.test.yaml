@@ -237,6 +237,21 @@ tests:
       - eval_time: 10m
         alertname: SandboxdTokenRecordsUnchecked
         exp_alerts: []
+      # w10 has refused for 5 minutes and pages; w9's burst does not. A
+      # wider window holds w9's condition true past 10m30s, and it pages
+      # here (#2004 review).
+      - eval_time: 11m
+        alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w10:8080"
+              key: no_keys
+            exp_annotations:
+              summary: "a node cannot check API token records (no_keys)"
+              description: "w10:8080 refused API token records it could not check (no_keys): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
       - eval_time: 12m
         alertname: SandboxdTokenRecordsUnchecked
         exp_alerts:
