@@ -263,9 +263,20 @@ func TestRemoteGatewaySendsUserCallsOnlyToItsWorkers(t *testing.T) {
 	// The check above can still see a call: one that reaches the cell at a
 	// user's path (sent here by the gateway's own control-plane client) is
 	// recorded, and it has arrived once the call returns.
+	//
+	// That call is a node's own call to a route no node calls as itself, so
+	// DoPeer counts it (node_self_calls.go). It is sent on purpose: check it
+	// was counted once, then give that one back, so the TestMain still fails
+	// the run on any other.
+	const execRoute = "/v1/sandboxes/{id}/toolbox/{path...}"
+	counted := UnlistedNodeCalls()[execRoute]
 	if err := rc.gw.doControlPlaneBytes(context.Background(), http.MethodPost, exec, exec, []byte(`{"command":"id"}`), nil); err != nil {
 		t.Fatalf("a call to the cell: %v", err)
 	}
+	if got := UnlistedNodeCalls()[execRoute] - counted; got != 1 {
+		t.Fatalf("DoPeer counted the gateway's own call at a user's path %d times, want 1", got)
+	}
+	unlistedNodeCalls.Add(execRoute, -1)
 	select {
 	case got := <-rc.cellSeen:
 		if got.peer != "gw-1" || got.method != http.MethodPost || got.path != exec {

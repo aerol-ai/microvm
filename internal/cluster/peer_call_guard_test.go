@@ -176,7 +176,9 @@ func typeCheckGuardFiles(t *testing.T, fset *token.FileSet, path string, files [
 		}
 		return os.Open(file)
 	})}
-	info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
+	// Types holds each expression's constant value, which the self-call
+	// guard reads (node_self_calls_test.go).
+	info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}}
 	if _, err := conf.Check(path, fset, files, info); err != nil {
 		t.Fatalf("type-check %s: %v", path, err)
 	}

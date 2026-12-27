@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -92,6 +93,9 @@ func TestPATFreeNodeAuth(t *testing.T) {
 	operator := want{http.StatusOK, controlplane.PrincipalOperator, "operator"}
 	node := want{http.StatusOK, controlplane.PrincipalNode, "node:peer-test"}
 	refused := want{status: http.StatusUnauthorized}
+	// The node by its PAT or certificate, on whoami as itself: whoami is
+	// not a route nodes call that way (#2015), so its 403 names the node.
+	nodeSelf := want{http.StatusForbidden, controlplane.PrincipalNode, "node:peer-test"}
 	loopback, remote, peerAddr := "127.0.0.1:5555", "10.0.0.5:4000", "10.0.0.9:7002"
 	cases := []struct {
 		name string
@@ -102,7 +106,7 @@ func TestPATFreeNodeAuth(t *testing.T) {
 		// The operator PAT, by its hash.
 		{"the PAT from a remote caller", patFreeRequest{patScopeRequest: patScopeRequest{remote: remote, bearer: operatorPAT}}, operator, refused},
 		{"the PAT from a loopback caller", patFreeRequest{patScopeRequest: patScopeRequest{remote: loopback, bearer: operatorPAT}}, operator, operator},
-		{"the PAT from a peer acting for itself (an older node)", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true, bearer: operatorPAT}, internal: "peer-test"}, node, node},
+		{"the PAT from a peer acting for itself (an older node)", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true, bearer: operatorPAT}, internal: "peer-test"}, nodeSelf, nodeSelf},
 		{"a wrong token", patFreeRequest{patScopeRequest: patScopeRequest{remote: loopback, bearer: "nope"}}, refused, refused},
 		// The node's own token: a local tool only.
 		{"own token from a local tool", patFreeRequest{patScopeRequest: patScopeRequest{remote: loopback, bearer: nodeLocalToken}}, operator, operator},
@@ -117,7 +121,7 @@ func TestPATFreeNodeAuth(t *testing.T) {
 		{"own token from a peer", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true, bearer: nodeLocalToken}, internal: "peer-test"}, refused, refused},
 		{"own token in a forward", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true, forwarded: true, bearer: nodeLocalToken}, internal: "peer-test"}, refused, refused},
 		// A peer with no bearer.
-		{"a peer's cert alone, vouched for by the internal listener", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true}, internal: "peer-test"}, node, node},
+		{"a peer's cert alone, vouched for by the internal listener", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true}, internal: "peer-test"}, nodeSelf, nodeSelf},
 		{"a peer's cert alone, without the listener's mark", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true}}, refused, refused},
 		{"a mark that names another node than the cert", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true}, internal: "peer-other"}, refused, refused},
 		{"a mark with no cert", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr}, internal: "peer-test"}, refused, refused},
@@ -138,6 +142,9 @@ func TestPATFreeNodeAuth(t *testing.T) {
 				rec := tc.req.serve(srv)
 				if rec.Code != w.status {
 					t.Fatalf("status = %d, want %d; body %s", rec.Code, w.status, rec.Body.String())
+				}
+				if w == nodeSelf && (!strings.Contains(rec.Body.String(), w.id+" (role ") || !strings.Contains(rec.Body.String(), nodeSelfCallRefusal)) {
+					t.Fatalf("a peer's own call: %s, want the self-call 403 naming %s", rec.Body.String(), w.id)
 				}
 				if w.status != http.StatusOK {
 					return

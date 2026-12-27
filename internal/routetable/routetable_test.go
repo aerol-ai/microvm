@@ -1,6 +1,8 @@
 package routetable
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -197,5 +199,88 @@ func TestActionLogModes(t *testing.T) {
 	}
 	if r := outcomeOnly(enrolled(admin)); r.ActionLog != OutcomeOnly || !r.ActionLog.Logs() || !r.Allows(Enrollment) || !r.Allows(Customer) || r.Allows(FleetTicket) {
 		t.Fatalf("outcomeOnly changed more than the mode: %+v", r)
+	}
+}
+
+// The node self-call rows (#2015): the customer routes a node calls as
+// itself name Peer and keep every other column; the full list is pinned
+// in pkg/api's route test, against the routes and their grants.
+func TestSelfCallRows(t *testing.T) {
+	for pattern, want := range map[string]Row{
+		"GET /v1/capacity":                call,
+		"GET /v1/cluster/leader":          call,
+		"GET /v1/cluster/members":         enrolled(call),
+		"GET /v1/cluster/nodes/{id}":      enrolled(call),
+		"DELETE /v1/cluster/nodes/{id}":   steps(enrolled(aerolServerNode("server.delete"))),
+		"DELETE /v1/cluster/members/{id}": steps(aerolServerNode("server.remove")),
+	} {
+		want.Callers |= Peer
+		if row, ok := Lookup(API, pattern); !ok || row != want {
+			t.Errorf("%s = %+v, %v; want %+v", pattern, row, ok, want)
+		}
+	}
+	// A customer route next to them does not.
+	for _, pattern := range []string{"GET /v1/sandboxes/{id}", "POST /v1/cluster/nodes/{id}/gone", "GET /v1/cluster/nodes/{id}/audit-export", "POST /v1/sandboxes"} {
+		if row, ok := Lookup(API, pattern); !ok || row.Allows(Peer) {
+			t.Errorf("%s = %+v, %v; a node does not call it as itself", pattern, row, ok)
+		}
+	}
+	if r := selfCall(enrolled(admin)); r != (Row{Callers: Customer | Enrollment | Peer, ActionLog: InApply}) {
+		t.Fatalf("selfCall changed more than the callers: %+v", r)
+	}
+}
+
+// PeerReaches answers what the peer's muxes would: the internal
+// listener's own route first, then, through its catch-all, the API route
+// by the mux's precedence (a longer pattern wins, a method must fit). No
+// row is not ok, whatever the path.
+func TestPeerReaches(t *testing.T) {
+	if internalMux() == nil || apiMux() == nil {
+		t.Fatal("a listener's rows do not all register on one mux")
+	}
+	for _, tc := range []struct {
+		method, target string
+		listener       Listener
+		pattern        string
+		peer           bool
+	}{
+		{http.MethodPost, "/internal/apply", Internal, "POST /internal/apply", true},
+		{http.MethodGet, "/v1/cluster/members", API, "GET /v1/cluster/members", true},
+		{http.MethodHead, "/v1/cluster/members", API, "GET /v1/cluster/members", true},
+		{http.MethodDelete, "/v1/cluster/members/wkr-1", API, "DELETE /v1/cluster/members/{id}", true},
+		{http.MethodGet, "/v1/cluster/nodes/wkr-1", API, "GET /v1/cluster/nodes/{id}", true},
+		{http.MethodDelete, "/v1/cluster/nodes/wkr%2F1", API, "DELETE /v1/cluster/nodes/{id}", true},
+		{http.MethodGet, "/v1/capacity?x=1", API, "GET /v1/capacity", true},
+		{http.MethodGet, "/v1/cluster/leader", API, "GET /v1/cluster/leader", true},
+		// cluster.internal routes, under the prefix and outside it.
+		{http.MethodGet, "/v1/cluster/internal/placements", API, "GET /v1/cluster/internal/placements", true},
+		{http.MethodPost, "/v1/cluster/nodes/wkr-1/move", API, "POST /v1/cluster/nodes/{id}/move", true},
+		{http.MethodGet, "/v1/cluster/nodes/wkr-1/upgrade", API, "GET /v1/cluster/nodes/{id}/upgrade", true},
+		// Customer routes a node never calls as itself.
+		{http.MethodGet, "/v1/sandboxes/sb-1", API, "GET /v1/sandboxes/{id}", false},
+		{http.MethodPost, "/v1/sandboxes/sb-1/toolbox/process/execute", API, "/v1/sandboxes/{id}/toolbox/{path...}", false},
+		{http.MethodGet, "/v1/cluster/nodes/wkr-1/audit-export", API, "GET /v1/cluster/nodes/{id}/audit-export", false},
+		{http.MethodPost, "/v1/cluster/nodes/wkr-1/drain", API, "POST /v1/cluster/nodes/{id}/drain", false},
+		{http.MethodPost, "/daytona/sandbox", API, "POST /daytona/sandbox", false},
+		// No row: no route runs on the peer.
+		{http.MethodGet, "/v1/no-such-route", "", "", false},
+		{http.MethodPut, "/v1/cluster/members", "", "", false},
+		{http.MethodPost, "/v1/join", "", "", false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.target, nil)
+		l, pattern, row, ok := PeerReaches(req)
+		if l != tc.listener || pattern != tc.pattern || ok != (tc.listener != "") || row.Allows(Peer) != tc.peer {
+			t.Errorf("%s %s = %s %q %v (Peer %v), want %s %q (Peer %v)", tc.method, tc.target, l, pattern, ok, row.Allows(Peer), tc.listener, tc.pattern, tc.peer)
+		}
+	}
+	if _, _, _, ok := PeerReaches(nil); ok {
+		t.Fatal("PeerReaches(nil) matched")
+	}
+	if _, _, ok := matchRow(nil, apiRows, httptest.NewRequest(http.MethodGet, "/v1/capacity", nil)); ok {
+		t.Fatal("a nil mux matched")
+	}
+	// A pattern the mux cannot take leaves nothing to match, not a panic.
+	if rowMux(map[string]Row{"GET /a/{x}": call, "GET /a/{y}": call}) != nil {
+		t.Fatal("rowMux took two patterns that conflict")
 	}
 }

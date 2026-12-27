@@ -1913,6 +1913,40 @@ kubectl -n <namespace> get pod <pod> -o jsonpath='{.spec.containers[*].image}'
 kubectl -n <namespace> describe aerolcluster
 ```
 
+## SandboxdNodeSelfCallRefused
+
+**What it means.** A pod refused a call that another node of the cell
+made with its own certificate and no caller's request behind it, on a
+route no node calls that way. Nothing ran. It is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Node call refused](node-self-calls.md#node-call-refused-sandboxdnodeselfcallrefused).
+
+**Check.** The alert's `instance` is the pod that refused. Its log names
+the calling node:
+
+```bash
+kubectl -n <namespace> logs <pod> | grep "refused a node's call"
+```
+
+Then follow the runbook above.
+
+## SandboxdNodeSelfCallObserved
+
+A pod runs with `SB_NODE_SELF_CALLS=observe` and let through a node's
+own call that enforce refuses. See
+[the runbook](node-self-calls.md#node-call-let-through-sandboxdnodeselfcallobserved).
+
+## SandboxdNodeSelfCallsObserveOn
+
+A pod has run with `SB_NODE_SELF_CALLS=observe` for an hour. Remove
+`worker.extraEnv.SB_NODE_SELF_CALLS` once the fix is out. See
+[the runbook](node-self-calls.md#observe-mode-left-on-sandboxdnodeselfcallsobserveon).
+
+## SandboxdNodeUnlistedCallSent
+
+A pod sent a peer a call that peers on its release refuse. See
+[the runbook](node-self-calls.md#node-sends-a-call-peers-refuse-sandboxdnodeunlistedcallsent).
+
 ## SandboxdClusterNodeDeleted
 
 **What it means.** A pod's node was deleted from its cluster while the
