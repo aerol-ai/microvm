@@ -152,6 +152,8 @@ func (s State) addMade(id string, expires int64, now time.Time) (State, bool, er
 // changed is false when f changed nothing; then nothing is written, and a
 // prune alone waits for the next change.
 func (g *Signer) change(ctx context.Context, f func(st State, now time.Time) (State, bool, error)) (changed bool, err error) {
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for range syncTries {
