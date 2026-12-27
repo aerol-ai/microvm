@@ -1080,15 +1080,20 @@ days, or its records become gaps.
 ## Unknown ingest key (`SandboxdAuditIngestUnknownKey`)
 
 The alert fires when `aerolvm_audit_ingest_unknown_key_total` rose in
-the last 10 minutes, or is above 0 on a series that had no value 10
-minutes ago. The second case is a sandboxd that was down for more than
-10 minutes: at start, the spill drain refuses the spilled lines before
-the first scrape, so the count comes back already above 0. Either way,
-the ingest or the spill drain refused WASM egress records whose
-capability no key this node holds signed. Each such post
+the last 10 minutes: the ingest or the spill drain refused WASM egress
+records whose capability no key this node holds signed. Each such post
 gets `503`, so the worker spills it, and each spilled line becomes a gap
 with the reason `spill_unauthenticated`. Those records are lost as
 evidence.
+
+One case does not page. After sandboxd was down for more than 10
+minutes, the spill drain refuses spilled lines at start, before the
+first scrape. The count comes back already above 0 and does not rise,
+so the alert stays silent. Those refusals show only as
+`spill_unauthenticated` gaps in the audit log. `aerolvm access review`
+counts them under lost records. After a stop of more than 10 minutes,
+run `aerolvm audit search --kind gap` over the restart and look for
+that reason.
 
 - **Expected after a hard cut** ([rotate the audit ingest
   key](#rotate-the-audit-ingest-key), leak case), until old workers are

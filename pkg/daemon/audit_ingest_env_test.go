@@ -49,3 +49,25 @@ func TestRunDropsAuditIngestKeysRightAfterConfigLoad(t *testing.T) {
 		t.Fatalf("config.Load at %d, dropAuditIngestKeysFromEnv at %d, applyLogLevel at %d: the keys must leave the environment right after the load", load, drop, logLevel)
 	}
 }
+
+// Run's graceful shutdown stops the audit ingest before it closes the
+// audit writer: a post the ingest takes then meets a working writer, not a
+// shut sink that can only count the record lost. The deferred calls stay
+// for the early returns.
+func TestRunStopsAuditIngestBeforeClosingTheAuditWriter(t *testing.T) {
+	src, err := os.ReadFile("daemon.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	stopAt, closeAt := strings.LastIndex(text, "svc.StopAuditIngestServer()"), strings.LastIndex(text, "svc.CloseSecretAuditSink()")
+	if stopAt < 0 || closeAt < 0 {
+		t.Fatal("daemon.go stops no audit ingest or closes no audit writer")
+	}
+	if strings.HasSuffix(text[:stopAt], "defer ") || strings.HasSuffix(text[:closeAt], "defer ") {
+		t.Fatal("the shutdown path has no plain StopAuditIngestServer and CloseSecretAuditSink calls: only the deferred ones")
+	}
+	if stopAt > closeAt {
+		t.Fatalf("StopAuditIngestServer at %d comes after CloseSecretAuditSink at %d: the ingest must stop first", stopAt, closeAt)
+	}
+}

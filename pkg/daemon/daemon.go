@@ -1590,6 +1590,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// the last batch of route changes is not silently dropped. No-op on
 	// nodes that never started the coalescer.
 	svc.StopCaddyCoalescer()
+	// The audit ingest goes before the writer: its in-flight posts finish
+	// their durable writes, and no post meets a shut sink. A worker that
+	// posts later gets no answer and spills, as during any restart.
+	// Idempotent with the deferred stop.
+	svc.StopAuditIngestServer()
 	// Flush/stop the secret-audit writer after HTTP is down so in-flight
 	// request Emits have finished. Idempotent with the deferred close.
 	svc.CloseSecretAuditSink()

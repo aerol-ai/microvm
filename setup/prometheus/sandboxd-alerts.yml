@@ -571,22 +571,16 @@ groups:
       # are recreated; otherwise something on the node forges
       # capabilities. Each refused record becomes a gap (reason
       # spill_unauthenticated), which aerolvm_audit_events_dropped_total
-      # does not count, so this is the only alert that sees them. The
-      # second clause catches refusals made before the first scrape after
-      # sandboxd was down for more than 10 minutes: the boot drain refuses
-      # the spilled lines at once, so the series comes back already above
-      # 0 and increase() sees no rise.
+      # does not count, so this is the only alert that sees them.
       - alert: SandboxdAuditIngestUnknownKey
-        expr: |
-          increase(aerolvm_audit_ingest_unknown_key_total[10m]) > 0
-          or (aerolvm_audit_ingest_unknown_key_total > 0 unless aerolvm_audit_ingest_unknown_key_total offset 10m)
+        expr: increase(aerolvm_audit_ingest_unknown_key_total[10m]) > 0
         for: 0m
         labels:
           severity: critical
           component: secrets-audit
         annotations:
           summary: "WASM egress audit records signed by an unknown key on {{ $labels.instance }}"
-          description: "aerolvm_audit_ingest_unknown_key_total rose on {{ $labels.instance }} in the last 10 minutes, or came back above 0 after sandboxd was down: WASM egress records carry a capability no key this node holds signed. They are refused and become gaps in the audit log. Expected after a hard cut of the audit ingest key until old workers are recreated; otherwise a security incident."
+          description: "aerolvm_audit_ingest_unknown_key_total rose on {{ $labels.instance }} in the last 10 minutes: WASM egress records carry a capability no key this node holds signed. They are refused and become gaps in the audit log. Expected after a hard cut of the audit ingest key until old workers are recreated; otherwise a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#unknown-ingest-key-sandboxdauditingestunknownkey"
 
       # One sandbox is over its per-sandbox egress evidence budget. Not data

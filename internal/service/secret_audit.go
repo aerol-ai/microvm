@@ -769,6 +769,25 @@ var (
 	errSecretAuditSinkUnavailable = errors.New("secret audit sink unavailable")
 )
 
+// oweRefusedRecord owes an overflow gap for a durable write this shut sink
+// refused and the caller lost (a worker with no spill folder). The writer
+// is gone, so the count goes to the gap file, as a failed write's does
+// (writeEventBatch), and the next sink on this folder chains the gap at
+// open. It waits for the writer to end first: the writer's last flush
+// sets the file to what it still owes, and must not land after this one.
+// The add and the write share gapMu, so two refusals at once both count.
+func (s *fileAuditSink) oweRefusedRecord() {
+	if s == nil || !s.closed.Load() {
+		return
+	}
+	if s.done != nil {
+		<-s.done
+	}
+	s.gapMu.Lock()
+	defer s.gapMu.Unlock()
+	persistGapCount(s.gapPath, s.pendingGap.Add(1))
+}
+
 func (s *fileAuditSink) emitDurable(ev SecretAuditEvent, onceKey string, onceSent time.Time) error {
 	if s == nil {
 		return errSecretAuditSinkUnavailable
