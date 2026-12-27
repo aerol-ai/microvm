@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/cluster"
 )
 
 // TestMain keeps every Run in this package off the real
@@ -22,7 +25,14 @@ func TestMain(m *testing.M) {
 	if os.Getenv("SB_LIVENESS_SOCKET") == "" {
 		_ = os.Setenv("SB_LIVENESS_SOCKET", "off")
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	// A run in which a test sent a peer a call the peer refuses fails
+	// (internal/cluster node_self_calls.go, #2015).
+	if hits := cluster.UnlistedNodeCalls(); len(hits) > 0 && code == 0 {
+		fmt.Fprintf(os.Stderr, "FAIL: tests sent peers a node's own call to a customer route no node calls as itself: %v\n", hits)
+		code = 1
+	}
+	os.Exit(code)
 }
 
 // livezClient talks HTTP over the liveness socket, as the watchdog's

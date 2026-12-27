@@ -2128,6 +2128,13 @@ type Config struct {
 	// worker subprocesses.
 	// SB_AUDIT_INGEST_TOKEN.
 	AuditIngestToken string
+	// AuditIngestTokenPrevious is the ingest key before a rotation of
+	// SB_AUDIT_INGEST_TOKEN: worker capabilities it signed are still
+	// accepted for 24 hours after sandboxd starts, so a rotation loses no
+	// record while running workers move to the new key (#2059). Held in
+	// memory only, never written to disk. Empty is a hard cut: what the old
+	// key signed is refused. SB_AUDIT_INGEST_TOKEN_PREVIOUS.
+	AuditIngestTokenPrevious string
 	// SecretAuditExportURL, when set, enables periodic HTTP POST of new JSONL
 	// audit segments (off-node batch export). Empty means disk loss loses
 	// events that were never witnessed/exported. SB_SECRET_AUDIT_EXPORT_URL.
@@ -2358,6 +2365,12 @@ type Config struct {
 	// before) or PATScopeHost (a loopback TCP peer on the API listener and
 	// mTLS cluster peers only). SB_PAT_SCOPE.
 	PATScope string
+	// NodeSelfCalls is what the API does with a node's call, as itself
+	// and with no forward marker, to a customer route no node calls that
+	// way (#2015): NodeSelfCallsEnforce (the default) refuses it,
+	// NodeSelfCallsObserve counts and logs it and lets it through.
+	// SB_NODE_SELF_CALLS.
+	NodeSelfCalls string
 	// PublicAPISocket is the Unix socket sandboxd opens for Caddy under
 	// PATScopeHost: every request on it is public, so a PAT there is
 	// refused. Unused under PATScopeAny. SB_PUBLIC_API_SOCKET.
@@ -3243,6 +3256,7 @@ func load(keyTool bool) (Config, error) {
 		EgressAttributionEnabled:      getEnvBool("SB_EGRESS_ATTRIBUTION_ENABLED", true),
 		AuditIngestPort:               getEnvInt("SB_AUDIT_INGEST_PORT", 0),
 		AuditIngestToken:              strings.TrimSpace(os.Getenv("SB_AUDIT_INGEST_TOKEN")),
+		AuditIngestTokenPrevious:      strings.TrimSpace(os.Getenv("SB_AUDIT_INGEST_TOKEN_PREVIOUS")),
 		SecretAuditExportURL:          strings.TrimSpace(os.Getenv("SB_SECRET_AUDIT_EXPORT_URL")),
 		SecretAuditExportBearerToken:  strings.TrimSpace(os.Getenv("SB_SECRET_AUDIT_EXPORT_BEARER_TOKEN")),
 		AuditExportBackend:            strings.ToLower(strings.TrimSpace(os.Getenv("SB_AUDIT_EXPORT_BACKEND"))),
@@ -4294,6 +4308,9 @@ func load(keyTool bool) (Config, error) {
 	if err := cfg.loadPATScopeConfig(); err != nil {
 		return Config{}, err
 	}
+	if err := cfg.loadNodeSelfCallsConfig(); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.loadRemoteUpgradeConfig(); err != nil {
 		return Config{}, err
 	}
@@ -4364,6 +4381,9 @@ func load(keyTool bool) (Config, error) {
 		}
 		if token := strings.TrimSpace(cfg.AuditIngestToken); token != "" && len([]byte(token)) < minEnterpriseCredentialBytes {
 			return Config{}, fmt.Errorf("SB_AUDIT_INGEST_TOKEN must contain at least %d bytes when SB_ENTERPRISE_MODE=true", minEnterpriseCredentialBytes)
+		}
+		if token := cfg.AuditIngestTokenPrevious; token != "" && len([]byte(token)) < minEnterpriseCredentialBytes {
+			return Config{}, fmt.Errorf("SB_AUDIT_INGEST_TOKEN_PREVIOUS must contain at least %d bytes when SB_ENTERPRISE_MODE=true", minEnterpriseCredentialBytes)
 		}
 		if cfg.SecretAuditExportURL != "" && len([]byte(strings.TrimSpace(cfg.SecretAuditExportBearerToken))) < minEnterpriseCredentialBytes {
 			return Config{}, fmt.Errorf("SB_SECRET_AUDIT_EXPORT_BEARER_TOKEN must contain at least %d bytes when SB_ENTERPRISE_MODE=true", minEnterpriseCredentialBytes)

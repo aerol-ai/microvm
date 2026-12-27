@@ -126,7 +126,7 @@ A large cluster keeps 3, 5 or at most 7 server nodes, however many workers it ha
 
 - **Each node has a node certificate.** Node 1 makes the cluster's signing key when you run `init`. It signs a node certificate for each machine that joins. Nodes show their certificates to each other before they talk.
 - **A machine needs a join token to join.** You make join tokens on your computer with `aerolvm join-command`. A token works for one machine, for 2 hours, unless you choose otherwise.
-- **A deleted node stays out.** After `aerolvm delete node`, every other node refuses it. Its machine can come back only with a new token.
+- **A deleted node stays out.** After `aerolvm delete node`, every other node refuses it. Its machine can come back only with a new token. If that machine is still running, it stops its sandboxes within about 10 seconds, and keeps their disks (see [Remove a node](/cluster/nodes/#remove-a-node)).
 - **Certificates renew themselves.** A node certificate lasts 90 days. Each node renews its own certificate when two thirds of that time has passed.
 
 [Keep it safe](/cluster/security/) says which secret opens what.

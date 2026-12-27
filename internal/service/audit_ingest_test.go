@@ -109,6 +109,77 @@ func TestEnterpriseAuditIngestRejectsNonDurableSink(t *testing.T) {
 	}
 }
 
+// #2060: with SB_SECRET_AUDIT_STRICT_BOOT=false and an audit file it cannot
+// use, sandboxd runs on unavailableSecretAuditSink, which writes nothing. The
+// ingest must not answer 202 then, in any mode: a worker takes a 2xx as kept
+// and does not spill it. A 503 makes it spill the record, to be drained by a
+// sandboxd whose sink works. A record from a worker with no spill folder is
+// lost, and counted as dropped.
+func TestAuditIngestRefusesWhenTheSinkWritesNothing(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Create(t.Context(), &models.Sandbox{ID: "sb", Image: "wasm", Status: models.SandboxStatusStarted, AuditIncarnationID: "inc"}); err != nil {
+		t.Fatal(err)
+	}
+	// A data folder whose audit folder cannot be made: "audit" is a file.
+	blocked := t.TempDir()
+	if err := os.WriteFile(filepath.Join(blocked, "audit"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		enterprise bool
+		sink       SecretAuditSink // nil: the one the sink set-up picks for the blocked folder
+		spill      string          // the worker's X-Aerol-Audit-Spill
+		want       int
+		dropped    int64
+	}{
+		{name: "non-strict boot, the worker spills", spill: "1", want: http.StatusServiceUnavailable},
+		{name: "non-strict boot, the worker has no spill folder", spill: "0", want: http.StatusServiceUnavailable, dropped: 1},
+		{name: "enterprise, non-strict boot", enterprise: true, spill: "1", want: http.StatusServiceUnavailable},
+		{name: "enterprise, no spill folder", enterprise: true, spill: "0", want: http.StatusServiceUnavailable, dropped: 1},
+		{name: "a sink that writes still takes it", sink: &memSecretAuditSink{}, spill: "1", want: http.StatusAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &Service{cfg: config.Config{DBPath: filepath.Join(blocked, "state.db"), EnterpriseMode: tc.enterprise}, store: st, secretAudit: tc.sink}
+			if tc.sink == nil {
+				if _, ok := svc.secretAuditSink().(unavailableSecretAuditSink); !ok {
+					t.Fatalf("the blocked audit folder gave sink %T, want the unavailable one", svc.secretAudit)
+				}
+			}
+			ing := &auditIngestServer{svc: svc, token: "master-key"}
+			req := httptest.NewRequest(http.MethodPost, auditIngestPath, bytes.NewBufferString(`{"destination":"host:9"}`))
+			req.RemoteAddr = "127.0.0.1:1234"
+			req.Header.Set(auditIngestHeaderCap, scopedAuditCapability(t, "master-key", "sb", "inc"))
+			req.Header.Set(auditIngestHeaderSpill, tc.spill)
+			dropped, accepted, rejected := auditEventsDroppedTotal.Value(), auditIngestAcceptedTotal.Value(), auditIngestRejectedTotal.Value()
+			rec := httptest.NewRecorder()
+			ing.handleEgress(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+			}
+			if d := auditEventsDroppedTotal.Value() - dropped; d != tc.dropped {
+				t.Fatalf("dropped +%d, want +%d", d, tc.dropped)
+			}
+			if tc.want == http.StatusAccepted {
+				if auditIngestAcceptedTotal.Value()-accepted != 1 {
+					t.Fatal("a written record was not counted accepted")
+				}
+				return
+			}
+			if auditIngestAcceptedTotal.Value() != accepted || auditIngestRejectedTotal.Value()-rejected != 1 {
+				t.Fatal("a record nothing wrote was counted accepted, or not counted rejected")
+			}
+		})
+	}
+	if auditSinkWrites(nil) || auditSinkWrites(unavailableSecretAuditSink{}) || !auditSinkWrites(&memSecretAuditSink{}) {
+		t.Fatal("auditSinkWrites")
+	}
+}
+
 func TestAuditIngestRejectsCapabilityAfterSandboxDeletion(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {

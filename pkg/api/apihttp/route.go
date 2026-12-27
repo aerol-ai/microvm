@@ -39,6 +39,9 @@ const OperatorRequiredMessage = "operator authorization required"
 type Denial struct {
 	Permission controlplane.Permission
 	Access     controlplane.Access
+	// NodeSelfCall is a node's call that its role allowed, refused
+	// because no node calls the route as itself (node_self_calls.go).
+	NodeSelfCall bool
 }
 
 // Hint is the D9 hint for a token or OIDC caller ("role viewer on team
@@ -57,6 +60,8 @@ func (d Denial) Message() string {
 		return hint
 	}
 	switch {
+	case d.NodeSelfCall:
+		return nodeSelfCallMessage(d.Access)
 	case d.Access.NodeLimited() && d.Permission != controlplane.PermClusterInternal:
 		// Node certificates get only what their role needs. The text names
 		// the node and its role, which the peer already knows, and what to
@@ -271,11 +276,16 @@ func authorize(classify func(*http.Request) controlplane.Permission, grant NodeG
 		access, ok := controlplane.AccessFromContext(r.Context())
 		call := RouteCall{Permission: perm, Access: access, HasAccess: ok}
 		verdict := EnrollmentRefused
+		selfCall := false
 		if ok {
 			call.Allowed = access.Can(perm) || (grant != nil && access.NodeLimited() && grant(r, access))
 			if !call.Allowed && enroll != nil && access.Enrollment() {
 				verdict = enroll(r, access)
 				call.Allowed = verdict == EnrollmentAllowed
+			}
+			// After the role: this only narrows what a node's role allowed.
+			if call.Allowed && refuseNodeSelfCall(r, perm, access) {
+				call.Allowed, selfCall = false, true
 			}
 		} else {
 			call.Allowed = teamVerb(perm)
@@ -289,7 +299,7 @@ func authorize(classify func(*http.Request) controlplane.Permission, grant NodeG
 			case EnrollmentLeaderUnknown:
 				writeLeaderUnknown(w)
 			default:
-				deny(w, r, Denial{Permission: perm, Access: access})
+				deny(w, r, Denial{Permission: perm, Access: access, NodeSelfCall: selfCall})
 			}
 			if audit != nil {
 				audit(w, r, call, nil)

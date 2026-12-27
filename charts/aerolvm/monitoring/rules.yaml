@@ -272,6 +272,33 @@ groups:
           description: "Moves of failover.policy=recreate sandboxes off a decommissioning worker have failed again and again for 15 minutes. If they still fail at the deadline, those sandboxes are stopped instead of moved."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmdecommissionmovesfailing"
 
+      # A node the cell deleted while it still ran stopped its sandboxes
+      # and starts none (#2010). A copy of the setup rule, with its runbook
+      # link; 0 on every node the cell did not delete.
+      - alert: SandboxdClusterNodeDeleted
+        expr: aerolvm_cluster_self_deleted == 1
+        for: 1m
+        labels:
+          severity: critical
+          component: cluster
+        annotations:
+          summary: "a node the cluster deleted is still running; it stopped its sandboxes"
+          description: "{{ $labels.instance }} found that the cluster deleted it (aerolvm delete node) while it still ran. It stopped its sandboxes and starts or creates none; their disks and records stay on the machine. Pod-mode sandboxes, and confidential sandboxes whose disk key lives only in their guest, still run, because a stop would lose their files (aerolvm_cluster_self_deleted_kept_running). Turn the machine off, or reset it and join it again."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeleted"
+      # In pod mode a deleted worker stops no sandbox: a stop deletes the
+      # pod and its files, so it leaves them running and this note fires.
+      # A copy of the setup rule.
+      - alert: SandboxdClusterNodeDeletedKeptRunning
+        expr: aerolvm_cluster_self_deleted_kept_running > 0
+        for: 1m
+        labels:
+          severity: warning
+          component: cluster
+        annotations:
+          summary: "a deleted node left sandboxes running, because a stop would lose their files"
+          description: "{{ $labels.instance }} was deleted from the cluster and left {{ $value }} sandboxes running: pod-mode sandboxes, whose stop deletes the pod, and confidential sandboxes whose disk key lives only in the guest. No cell manages them now. Save what they hold, then turn the machine off."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeletedkeptrunning"
+
   # Node identity (C23, R2).
   - name: aerolvm.kubernetes.identity
     rules:
@@ -1125,6 +1152,62 @@ groups:
           summary: "a host's clock is more than 5 seconds off"
           description: "{{ $labels.instance }}'s clock has been {{ $value }} s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#clock-skew-sandboxdclockskew"
+
+  # A node's own calls (#2015). Copies of setup/prometheus/sandboxd-alerts.yml's
+  # sandboxd.node-self-calls group, name and runbook link included, like
+  # the root-helper group above. worker.extraEnv.SB_NODE_SELF_CALLS
+  # reaches every pod, so the observe alerts can fire on any of them.
+  - name: aerolvm.kubernetes.node-self-calls
+    rules:
+      - alert: SandboxdNodeSelfCallRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_api_node_unforwarded_refused_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_api_node_unforwarded_refused_total unless aerolvm_api_node_unforwarded_refused_total offset 5m)
+        for: 0m
+        labels:
+          severity: critical
+          component: node-self-calls
+        annotations:
+          summary: "a node called a route no node calls as itself"
+          description: "{{ $labels.instance }} refused a call on {{ $labels.key }} in the last 5 minutes. A cluster node made it with its own certificate and no caller's request behind it. Nothing ran. Either a node runs a release that makes a call this release does not list, or something other than sandboxd used a node's certificate. The node's log names the calling node."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-call-refused-sandboxdnodeselfcallrefused"
+      - alert: SandboxdNodeSelfCallObserved
+        expr: |
+          sum by (instance, key) (increase(aerolvm_api_node_unforwarded_observed_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_api_node_unforwarded_observed_total unless aerolvm_api_node_unforwarded_observed_total offset 5m)
+        for: 0m
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "observe mode let through a node call that enforce refuses"
+          description: "{{ $labels.instance }} runs with SB_NODE_SELF_CALLS=observe and let a node's own call on {{ $labels.key }} through in the last 5 minutes. Under enforce, the default, it would be refused. Find which release makes the call before you go back to enforce."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-call-let-through-sandboxdnodeselfcallobserved"
+      - alert: SandboxdNodeSelfCallsObserveOn
+        expr: max by (instance) (aerolvm_api_node_self_calls_observe) == 1
+        for: 1h
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "a node has run with SB_NODE_SELF_CALLS=observe for an hour"
+          description: "{{ $labels.instance }} lets every node call every customer route as itself, and only counts the calls it would refuse. Observe is a short fix-forward tool, not a setting to keep. Set SB_NODE_SELF_CALLS back to enforce once the release that needed it is fixed."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#observe-mode-left-on-sandboxdnodeselfcallsobserveon"
+      - alert: SandboxdNodeUnlistedCallSent
+        expr: |
+          sum by (instance, key) (increase(aerolvm_cluster_node_unlisted_calls_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_cluster_node_unlisted_calls_total unless aerolvm_cluster_node_unlisted_calls_total offset 5m)
+        for: 0m
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "a node sent a peer a call that peers refuse"
+          description: "{{ $labels.instance }} sent a peer {{ $labels.key }} as itself, with no caller's request behind it, in the last 5 minutes. Peers on this release refuse that call. Peers on an older release still serve it, so it starts to fail when they upgrade. It is a bug in the release: report it with the route."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-sends-a-call-peers-refuse-sandboxdnodeunlistedcallsent"
 
   # Per-team usage sums (C20), as in the "Usage per team" docs. Each adds
   # one counter across every worker and every incarnation, so a worker

@@ -1,9 +1,13 @@
 package firecracker
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/aerol-ai/microvm/internal/runtime/resolvconf"
 )
 
 // TestColdBootInjectFiles_PutsAgentInGuest is the regression guard for the
@@ -302,11 +306,58 @@ func TestColdBootInjectsTheHostResolvers(t *testing.T) {
 	}
 
 	// A host file that can't be read still leaves the guest a resolver.
-	oldPath := hostResolvConfPath
-	t.Cleanup(func() { hostResolvConfPath = oldPath })
-	hostResolvConfPath = t.TempDir() // a directory: opens, then fails to read
+	oldSrc := hostResolvSources
+	t.Cleanup(func() { hostResolvSources = oldSrc })
+	hostResolvSources = resolvconf.Sources{Host: t.TempDir()} // a directory: opens, then fails to read
 	if body := string(guestResolvConf()); body != "nameserver 8.8.8.8\n" {
 		t.Fatalf("guest resolv.conf from an unreadable host file = %q", body)
+	}
+}
+
+// TestHostResolvSourcesAreTheHosts: outside tests a guest's resolvers come
+// from both of the host's files, systemd-resolved's upstream list included
+// (#1945). The other DNS tests stand in fixtures, so only this one sees the
+// default.
+func TestHostResolvSourcesAreTheHosts(t *testing.T) {
+	if hostResolvSources != resolvconf.HostSources {
+		t.Fatalf("hostResolvSources = %+v, want %+v", hostResolvSources, resolvconf.HostSources)
+	}
+}
+
+// TestGuestResolvConfFromTheHostFiles is the #1945 guard for Firecracker: a
+// guest gets systemd-resolved's real servers when the host file names only
+// its stub, and never an IPv6 server, since the guest runs with IPv6 off.
+// The host files are fixtures, read through the real generator.
+func TestGuestResolvConfFromTheHostFiles(t *testing.T) {
+	const stub = "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n"
+	const upstream = "nameserver 10.0.0.2\nnameserver fd00:ec2::253\nsearch ec2.internal\n"
+	for _, tc := range []struct {
+		name, host, upstream, want string
+	}{
+		{"a systemd-resolved host", stub, upstream, "search ec2.internal\nnameserver 10.0.0.2\n"},
+		{"an IPv6-only host", "nameserver 2001:db8::1\n", "", "nameserver 8.8.8.8\n"},
+		{"a dual-stack host", "nameserver 2001:db8::1\nnameserver 192.0.2.1\n", "", "nameserver 192.0.2.1\n"},
+		{"a plain host", "nameserver 10.0.0.2\n", upstream, "nameserver 10.0.0.2\n"},
+		{"an Azure host: its resolver is the WireServer", stub, "nameserver 168.63.129.16\n", "nameserver 8.8.8.8\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := resolvconf.Sources{Host: filepath.Join(dir, "resolv.conf"), Upstream: filepath.Join(dir, "upstream.conf")}
+			if err := os.WriteFile(src.Host, []byte(tc.host), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.upstream != "" {
+				if err := os.WriteFile(src.Upstream, []byte(tc.upstream), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := hostResolvSources
+			t.Cleanup(func() { hostResolvSources = old })
+			hostResolvSources = src
+			if got := string(guestResolvConf()); got != tc.want {
+				t.Fatalf("guest resolv.conf = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -157,6 +157,15 @@ func (f *placementFSM) isNodeDenied(nodeID string) bool {
 	return set != nil && (*set)[nodeID]
 }
 
+// deniedRecord returns nodeID's deny record. It takes f.mu, so it is not
+// for the hot paths isNodeDenied serves.
+func (f *placementFSM) deniedRecord(nodeID string) (NodeDenyRecord, bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	rec, ok := f.deniedNodes[nodeID]
+	return rec, ok
+}
+
 // deniedNodesView returns every record, sorted by node ID, and the Raft index
 // of the last change to them (the cursor agents poll with).
 func (f *placementFSM) deniedNodesView() ([]NodeDenyRecord, uint64) {

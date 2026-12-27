@@ -1,0 +1,58 @@
+# promtool unit tests for SandboxdAuditIngestUnknownKey
+# (sandboxd-alerts.yml, #2059): a node whose ingest or spill drain refuses
+# WASM egress records signed by a key it does not hold fires at once, and
+# stops 10 minutes after the last refusal. A node with none, and a counter
+# that only resets at a restart, never fire. alerts_test.go runs them on
+# the setup file (the chart does not carry this alert).
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 30s
+
+tests:
+  - interval: 1m
+    input_series:
+      # Three refusals at 5m, then none.
+      - series: 'aerolvm_audit_ingest_unknown_key_total{job="sandboxd",instance="10.0.0.3:21212"}'
+        values: '0x4 3x25'
+      # Never.
+      - series: 'aerolvm_audit_ingest_unknown_key_total{job="sandboxd",instance="10.0.0.4:21212"}'
+        values: '0x30'
+      # sandboxd restarted at 5m: the counter starts again from 0.
+      - series: 'aerolvm_audit_ingest_unknown_key_total{job="sandboxd",instance="10.0.0.5:21212"}'
+        values: '7x4 0x25'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SandboxdAuditIngestUnknownKey
+        exp_alerts: []
+      # One minute after the refusals: firing, with no wait.
+      - eval_time: 6m
+        alertname: SandboxdAuditIngestUnknownKey
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: secrets-audit
+              job: sandboxd
+              instance: "10.0.0.3:21212"
+            exp_annotations:
+              summary: "WASM egress audit records signed by an unknown key on 10.0.0.3:21212"
+              description: "aerolvm_audit_ingest_unknown_key_total rose on 10.0.0.3:21212 in the last 10 minutes: WASM egress records carry a capability no key this node holds signed. They are refused and become gaps in the audit log. Expected after a hard cut of the audit ingest key until old workers are recreated; otherwise a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#unknown-ingest-key-sandboxdauditingestunknownkey"
+      # 8 minutes after the refusals: still firing. This and the next pin
+      # the [10m] window (a range is open at its start).
+      - eval_time: 13m
+        alertname: SandboxdAuditIngestUnknownKey
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: secrets-audit
+              job: sandboxd
+              instance: "10.0.0.3:21212"
+            exp_annotations:
+              summary: "WASM egress audit records signed by an unknown key on 10.0.0.3:21212"
+              description: "aerolvm_audit_ingest_unknown_key_total rose on 10.0.0.3:21212 in the last 10 minutes: WASM egress records carry a capability no key this node holds signed. They are refused and become gaps in the audit log. Expected after a hard cut of the audit ingest key until old workers are recreated; otherwise a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#unknown-ingest-key-sandboxdauditingestunknownkey"
+      # Over 10 minutes with no refusal: resolved.
+      - eval_time: 17m
+        alertname: SandboxdAuditIngestUnknownKey
+        exp_alerts: []

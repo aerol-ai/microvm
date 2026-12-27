@@ -165,7 +165,7 @@ setup_registry() {
     fi
   fi
   pip="$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' drills-faultproxy)"
-  kind load docker-image --name "$kind_cluster" public.ecr.aws/docker/library/python:3.12-slim >/dev/null
+  "$ROOT/scripts/kind-load-image.sh" "$kind_cluster" public.ecr.aws/docker/library/python:3.12-slim || exit 1
   registry_where="$pip"
 }
 

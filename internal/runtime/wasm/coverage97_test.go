@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/models"
 	wasmengine "github.com/aerol-ai/microvm/pkg/wasm"
@@ -150,7 +151,7 @@ func TestCoverage97RehydrateBranches(t *testing.T) {
 		d.SetModuleResolver(fakeResolver{path: filepath.Join(t.TempDir(), "m.wasm"), digest: "dig"})
 		d.SetWorkerSupervisor(&fakeSupervisor{})
 		d.SetWorkerClientFactory(func(string) WorkerClient { return &recordingWorkerClient{} })
-		d.SetAuditCapabilityIssuer(func(string) (string, string, error) {
+		d.SetAuditCapabilityIssuer(func(string, time.Duration) (string, string, error) {
 			return "", "", errors.New("issuer down")
 		})
 		dir := filepath.Join(t.TempDir(), "snap")
@@ -182,7 +183,7 @@ func TestCoverage97RehydrateBranches(t *testing.T) {
 		d.SetModuleResolver(fakeResolver{path: filepath.Join(t.TempDir(), "m.wasm"), digest: "dig"})
 		d.SetWorkerSupervisor(&fakeSupervisor{})
 		d.SetWorkerClientFactory(func(string) WorkerClient { return &recordingWorkerClient{} })
-		d.SetAuditCapabilityIssuer(func(string) (string, string, error) {
+		d.SetAuditCapabilityIssuer(func(string, time.Duration) (string, string, error) {
 			return "", "", errors.New("issuer down")
 		})
 		if _, err := d.Create(context.Background(), models.CreateSandboxRequest{ModuleRef: "demo.wasm"}, "sb-audit", "", nil); err == nil || !strings.Contains(err.Error(), "audit") {

@@ -72,6 +72,10 @@ type Cluster struct {
 	// raftMemberHook stands in for the raft configuration lookup in
 	// readiness tests (readiness.go). Always nil in production.
 	raftMemberHook func() bool
+	// reservationSweepBeforeReadHook runs between the reservation sweep's
+	// list of expired rows and its read of one, so a test can land a renew
+	// in that gap (reconcileReservations). Always nil in production.
+	reservationSweepBeforeReadHook func(sandboxID string)
 	// reservationSweepReadHook runs between the reservation sweep's read of
 	// an expired row and its cancel, so a test can land a renew in that
 	// gap (reconcileReservations). Always nil in production.
@@ -163,6 +167,11 @@ type Cluster struct {
 	// opReserve rows. Followers run no loop because every CancelReservation
 	// has to land via raft anyway. See dead_owner.go for the loop body.
 	reservationGCStop context.CancelFunc
+	// selfDelete latches once this server's own FSM says the cell deleted
+	// this lifetime of its node; selfDeleteStop ends the check's loop
+	// (self_deleted.go).
+	selfDelete     selfDeleteLatch
+	selfDeleteStop context.CancelFunc
 	// obligations batches owner storage-obligation reports on the leader;
 	// obligationBatcherStop ends its loop (storage_obligations.go).
 	obligations           obligationBatcher
@@ -434,11 +443,12 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 		// The FSM exists before the listener, so a deleted node is refused
 		// from the first request, boot window included.
 		is.SetPeerDenyCheck(c.refuseDeniedPeer)
+		is.SetPeerDeleteMark(c.DenyCoversPeerCert)
 		is.SetPeerKeyCheck(c.CheckPeerKey)
 		c.internalServer = is
 		c.internalURL = deriveInternalAdvertiseURL(cfg.ClusterInternalAdvertiseURL, cfg.ClusterInternalListenAddr, is.Addr())
 	}
-	link, err := c.newOrchestratorLink(cfg, clusterTLS, logger)
+	link, err := c.newOrchestratorLink(cfg, clusterTLS, logger, buildOptions(opts).linkWitness)
 	if err != nil {
 		if c.internalServer != nil {
 			_ = c.internalServer.Close()
@@ -542,6 +552,10 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 	// crashed mid-create or the forward never landed). Without this, dead
 	// reservations leak headroom from SelectPlacement scoring forever.
 	c.startReservationGCLoop()
+
+	// A server or mixed node the cell deleted stops its sandboxes: this
+	// loop reads its own deny record (self_deleted.go, #2010).
+	c.startSelfDeleteWatch()
 
 	// Storage-obligation batcher: folds owner reports into one raft entry per
 	// window on the leader (UC-160). Followers drop what they queue.
@@ -2743,6 +2757,9 @@ func (c *Cluster) Close() error {
 	}
 	if c.reservationGCStop != nil {
 		c.reservationGCStop()
+	}
+	if c.selfDeleteStop != nil {
+		c.selfDeleteStop()
 	}
 	if c.capacityLeaseStop != nil {
 		c.capacityLeaseStop()

@@ -82,12 +82,24 @@ type Option func(*options)
 
 type options struct {
 	genStore CellGenerationStore
+	// linkWitness is the orchestrator link's witness; nil builds a fresh
+	// one. Tests only (withLinkWitness).
+	linkWitness *linkWitness
 }
 
 // WithCellGenerationStore gives the node its database's confirmed id. A
 // node without one keeps the id in memory only and starts as "none".
 func WithCellGenerationStore(s CellGenerationStore) Option {
 	return func(o *options) { o.genStore = s }
+}
+
+// withLinkWitness has New build the orchestrator link (a config with
+// ClusterLinkListenAddr) around w, so a test owns the witness's clock.
+// The test sets w's fields before New: once New starts its loops they
+// read the witness, and its clock, with no lock. Unexported, so only this
+// package's tests can pass it; production never does.
+func withLinkWitness(w *linkWitness) Option {
+	return func(o *options) { o.linkWitness = w }
 }
 
 func buildOptions(opts []Option) options {

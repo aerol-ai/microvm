@@ -55,6 +55,12 @@ const (
 	// secretAuditReasonBindingNotChecked is the reason on an
 	// egress_unverified record (unverifiedEgressMarkers).
 	secretAuditReasonBindingNotChecked = "binding_not_checked"
+	// secretAuditReasonSpillUnauthenticated marks the gap the drain chains for
+	// a worker's spilled egress record whose capability no key this
+	// sandboxd holds verifies, or that has ended (#2059): after a hard cut
+	// of the ingest key, every record an old worker spilled. Not "overflow",
+	// which says the node dropped records under load.
+	secretAuditReasonSpillUnauthenticated = "spill_unauthenticated"
 	// secretAuditReasonSpillTooLarge marks the one gap the drain chains for
 	// a worker spill segment over auditlog.WorkerSpillMaxBytes, in place of
 	// its records, which it does not read (chainSpillTooLarge).
@@ -1908,7 +1914,9 @@ func (s *fileAuditSink) sanitizeSpillLine(rec auditlog.SpillRecord, now time.Tim
 		sandboxID, incarnationID, ok := s.spillCapabilitySandbox(rec.Capability, now, folderSandbox)
 		if !ok {
 			auditSpillUnauthenticatedTotal.Add(1)
-			return spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID)), spillGapCapability
+			gap := spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID))
+			gap.Reason = secretAuditReasonSpillUnauthenticated
+			return gap, spillGapCapability
 		}
 		destination := strings.TrimSpace(ev.Destination)
 		if len(destination) > secretAuditSpillDestMax {
@@ -3070,13 +3078,14 @@ func (s *Service) ensureSecretAuditSink() {
 			// scopes their ingest capabilities. Resolved per drain, not at
 			// construction: the sink drains at boot, before the ingest server
 			// starts, and the key must be the persisted one so records spilled
-			// across a restart still verify.
+			// across a restart still verify. After a rotation of the key, the
+			// previous one verifies them for a day (#2059).
 			spillVerify: func(capability string, now time.Time) (string, string, error) {
 				key, err := s.auditIngestSigningKey()
 				if err != nil {
 					return "", "", err
 				}
-				return auditlog.ParseAndVerifyEgressCapability(key, capability, now)
+				return s.verifyEgressCapability(key, capability, now)
 			},
 			spillActor: s.auditActor,
 			spillOwnerRef: func(sandboxID string) string {

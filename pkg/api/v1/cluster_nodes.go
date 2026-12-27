@@ -216,3 +216,13 @@ func peerDenied(d Deps, peerID string) bool {
 	}
 	return cluster.IsDeniedPeer(d.Service.Cluster(), peerID)
 }
+
+// peerDeleteCovered says whether a deleted peer's refusal is marked: this
+// server's deny record covers the cert the call presented, so the node
+// may act on it (internal/cluster/self_deleted.go).
+func peerDeleteCovered(d Deps, r *http.Request, peerID string) bool {
+	if d.Service == nil {
+		return false
+	}
+	return cluster.PeerDeleteCovered(d.Service.Cluster(), peerID, r)
+}

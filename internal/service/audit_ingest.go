@@ -68,7 +68,8 @@ var (
 	auditIngestThrottledTotal = expvar.NewInt("aerolvm_audit_ingest_throttled_total")
 	// auditIngestUnverifiedTotal counts events answered 503 because the
 	// binding check could not reach an answer (a failed placement or row
-	// read). In single privilege mode that is not a loss: the worker spills
+	// read, a read that crossed a lifecycle boundary, or a cluster node
+	// still starting). In single privilege mode that is not a loss: the worker spills
 	// them and the drain keeps them, with an egress_unverified record. A
 	// steady rise means the node cannot read its placements.
 	auditIngestUnverifiedTotal = expvar.NewInt("aerolvm_audit_ingest_unverified_total")
@@ -81,6 +82,24 @@ var (
 )
 
 var errAuditIngestBindingStale = errors.New("audit ingest capability no longer belongs to an active local sandbox")
+
+// errAuditIngestBindingRaced: a lifecycle boundary of the sandbox (a create
+// or a delete of its row) came while its binding was being read, so the
+// read's answer is the lifetime's before the boundary. That is no answer
+// for this record, either way. It is not errAuditIngestBindingStale: the
+// ingest answers it 503, so the worker spills the record and the drain keeps
+// it under its capability, as for a failed read (#2054). A 401 made the
+// worker drop a record of a dial made while its capability was good
+// (#2058).
+var errAuditIngestBindingRaced = errors.New("audit ingest binding read crossed a lifecycle boundary of the sandbox")
+
+// errAuditIngestClusterPending: cluster mode is on, but the daemon has not
+// attached its cluster client yet (it still has the Noop from New). The
+// ingest starts before the cluster does, and a Noop finds no placement: as
+// an answer that leased "not owned" for auditOwnershipLeaseTTL, and every
+// record of the sandbox in that time was answered 401 and dropped. As an
+// error it is a 503: the worker spills the record.
+var errAuditIngestClusterPending = errors.New("egress audit binding: the cluster client is not attached yet")
 
 // auditIngestServer is a loopback-only HTTP listener that accepts egress audit
 // events from wasm worker subprocesses. Workers must never write secrets.jsonl
@@ -200,6 +219,9 @@ func (s *Service) StartAuditIngestServer(ctx context.Context) error {
 			<-ctx.Done()
 			s.StopAuditIngestServer()
 		}()
+		// A previous key after a rotation is accepted for a day only
+		// (audit_ingest_keys.go): end it on time on an idle node too.
+		go s.watchPreviousAuditIngestKeys(ctx, token)
 	}
 	if s.logger != nil {
 		s.logger.Info("audit ingest listening", "addr", ln.Addr().String())
@@ -221,6 +243,18 @@ func unverifiedRecordLost(spill string, mode privmode.Mode) bool {
 		return true
 	}
 	return mode == privmode.Split
+}
+
+// auditSinkWrites reports whether sink writes the events it is given. It is
+// false for no sink, and for the sink a non-strict boot keeps when the audit
+// file cannot be used (unavailableSecretAuditSink): that one only counts
+// each event as dropped.
+func auditSinkWrites(sink SecretAuditSink) bool {
+	if sink == nil {
+		return false
+	}
+	_, down := sink.(unavailableSecretAuditSink)
+	return !down
 }
 
 // StopAuditIngestServer shuts down the loopback ingest listener.
@@ -412,9 +446,29 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "sandbox capability required", http.StatusUnauthorized)
 		return
 	}
-	sandboxID, incarnationID, err := auditlog.ParseAndVerifyEgressCapability(ing.token, capability, time.Now().UTC())
+	sandboxID, incarnationID, err := ing.svc.verifyEgressCapability(ing.token, capability, time.Now().UTC())
 	if err != nil {
 		auditIngestRejectedTotal.Add(1)
+		if errors.Is(err, auditlog.ErrCapabilityMismatch) {
+			// No key this sandboxd holds signed it: the ingest key changed
+			// with no previous key accepted (#2059), or it is forged. A 5xx,
+			// so the worker spills the record and the drain makes it a gap:
+			// the loss shows in the log, not only in a worker's counter.
+			// A worker with no spill folder is not counted as a loss here:
+			// that count pages, and anyone on the host can post a forged
+			// capability (auditIngestUnknownKeyTotal counts it).
+			http.Error(w, "capability signed by an unknown key", http.StatusServiceUnavailable)
+			return
+		}
+		if errors.Is(err, auditlog.ErrCapabilityExpired) {
+			// Signed by a held key, and ended (#2059): the refresh did not
+			// reach this worker in time. A 5xx for the same reason: a 401
+			// makes the worker drop the record with no gap in the log.
+			// Counted on auditIngestEndedCapabilityTotal.
+			http.Error(w, "capability ended", http.StatusServiceUnavailable)
+			return
+		}
+		// Malformed or missing: 401, and the worker drops it.
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -440,6 +494,9 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "stale sandbox capability", http.StatusUnauthorized)
 		} else {
 			// A 5xx, never a 4xx: a worker spills a 5xx and drops a 4xx.
+			// That covers a read that crossed a lifecycle boundary
+			// (errAuditIngestBindingRaced) and a cluster node still
+			// starting (errAuditIngestClusterPending): neither is an answer.
 			auditIngestUnverifiedTotal.Add(1)
 			if unverifiedRecordLost(r.Header.Get(auditIngestHeaderSpill), ing.svc.cfg.PrivilegeMode) {
 				auditIngestUnverifiedLostTotal.Add(1)
@@ -491,11 +548,21 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "audit persistence unavailable", http.StatusServiceUnavailable)
 			return
 		}
-	} else if ing.svc.cfg.EnterpriseMode {
+	} else if ing.svc.cfg.EnterpriseMode || !auditSinkWrites(sink) {
+		// No durable write. Enterprise mode accepts nothing less. In any
+		// mode, a sink that writes nothing (a non-strict boot whose audit
+		// file could not be opened, #2060) must not answer 202: the worker
+		// takes a 2xx as kept and does not spill. A 5xx makes a worker with
+		// a spill folder keep the record until a sandboxd with a working
+		// sink drains it.
 		auditIngestRejectedTotal.Add(1)
+		if unverifiedRecordLost(r.Header.Get(auditIngestHeaderSpill), ing.svc.cfg.PrivilegeMode) {
+			// The worker has no spill folder: the record is lost here.
+			auditEventsDroppedTotal.Add(1)
+		}
 		http.Error(w, "durable audit sink unavailable", http.StatusServiceUnavailable)
 		return
-	} else if sink != nil {
+	} else {
 		sink.Emit(event)
 	}
 	auditIngestAcceptedTotal.Add(1)

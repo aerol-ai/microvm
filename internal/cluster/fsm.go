@@ -4214,13 +4214,22 @@ func (f *placementFSM) expiredReservationIDs(now int64) []string {
 	out := make([]string, 0)
 	for id := range f.reservedIndex {
 		p, ok := f.placements[id]
-		if !ok || !p.IsReserved() || p.ExpiresUnix == 0 || now <= p.ExpiresUnix {
+		if !reservationExpiredAt(p, ok, now) {
 			continue
 		}
 		out = append(out, id)
 	}
 	sort.Strings(out)
 	return out
+}
+
+// reservationExpiredAt reports whether p (ok: the row exists) is a
+// reservation whose expiry has passed at now. A row expires the second
+// after ExpiresUnix, not at it. The leader's sweep lists rows by this rule
+// (expiredReservationIDs) and checks each again by it at its read
+// (reconcileReservations), so the two can never disagree on a row.
+func reservationExpiredAt(p Placement, ok bool, now int64) bool {
+	return ok && p.IsReserved() && p.ExpiresUnix != 0 && now > p.ExpiresUnix
 }
 
 func (f *placementFSM) expiredDeletingPlacements(now int64) []Placement {

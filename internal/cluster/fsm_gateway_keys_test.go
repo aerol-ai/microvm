@@ -287,24 +287,26 @@ func TestWriteGatewayKeys(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a raft node")
 	}
-	c, cleanup := newTestCluster(t, "gw-keys", true, nil)
-	defer cleanup()
-	waitForLeader(t, c, 10*time.Second)
 	ctx := context.Background()
 
 	// A flat cluster: refused before anything is proposed.
-	if _, err := c.WriteGatewayKeys(ctx, *gwKeys(1, "a")); !errors.Is(err, ErrGatewayKeysOff) {
+	flat, cleanupFlat := newTestCluster(t, "gw-keys-flat", true, nil)
+	defer cleanupFlat()
+	waitForLeader(t, flat, 10*time.Second)
+	if _, err := flat.WriteGatewayKeys(ctx, *gwKeys(1, "a")); !errors.Is(err, ErrGatewayKeysOff) {
 		t.Fatalf("a flat cluster = %v", err)
 	}
-	if n := gatewayKeyOpsInLog(t, c); n != 0 {
+	if n := gatewayKeyOpsInLog(t, flat); n != 0 {
 		t.Fatalf("a flat cluster proposed op 59 %d times", n)
 	}
-	if _, ok := c.GatewayKeys(); ok {
+	if _, ok := flat.GatewayKeys(); ok {
 		t.Fatal("a flat cluster holds a record")
 	}
 
-	c.link = &orchestratorLink{witness: newLinkWitness()}
-	defer func() { c.link = nil }() // Close would end a link server this test has none of
+	// A remote cell's server: New builds its link.
+	c, cleanup := newRemoteCellTestServer(t, "gw-keys", nil, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
 	rec, err := c.WriteGatewayKeys(ctx, *gwKeys(1, "b", "a"))
 	if err != nil || rec.Generation != 1 || !reflect.DeepEqual(entriesOf(rec), []string{"a", "b"}) {
 		t.Fatalf("first write = %+v %v", rec, err)

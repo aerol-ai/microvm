@@ -245,6 +245,9 @@ func (a *Agent) syncDenied(ctx context.Context) error {
 	since, epoch := a.deny.pollState()
 	path := PublicInternalDeniedNodesPath + "?since=" + strconv.FormatUint(since, 10)
 	body, err := a.fetchControlPlaneRaw(ctx, path)
+	// A refusal of this node as deleted is the only sign a worker gets
+	// that the cell deleted it (self_deleted.go, #2010).
+	a.noteSelfDeletedPoll(err, time.Now())
 	var resp DeniedNodesResponse
 	switch {
 	case isStatus(err, http.StatusNotModified) || isStatus(err, http.StatusNotFound):

@@ -417,6 +417,104 @@ func TestReservationSweepSkipsARowThatMovedAfterItsRead(t *testing.T) {
 	}
 }
 
+// The same, one step earlier: an entry lands after the sweep lists the
+// row expired and before it reads the row. A renew appended while the row
+// was live and applied after the list does this, as does a fresh reserve
+// of the same lifetime. The sweep's read finds the row live again, so it
+// sends no cancel. Before, the cancel named the new expiry it read, the
+// FSM matched it, and the sweep ended a row the create still held. A row
+// promoted in that gap is not a reservation any more, and is left too.
+func TestReservationSweepSkipsARowThatMovedBeforeItsRead(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newDeletedLifecycleTestCluster(t, "fence-sweep-list")
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// This test runs the sweep itself, at the moment it chooses.
+	c.reservationGCStop()
+	past, future := time.Now().Add(-5*time.Second).Unix(), time.Now().Add(time.Minute).Unix()
+	var atNow int64
+	c.reservationSweepBeforeReadHook = func(id string) {
+		switch id {
+		case "sb-moved":
+			rawApply(t, c, fenceReserve("sb-moved", c.nodeID, "inc-moved", future))
+		case "sb-promoted":
+			rawApply(t, c, fencePlace("sb-promoted", c.nodeID, "inc-promoted", true))
+		case "sb-at-now":
+			// The boundary: an expiry of this second, which the sweep
+			// read as its now just before (or one second before, at a
+			// second's edge). Not expired yet: it expires the second
+			// after (reservationExpiredAt).
+			atNow = time.Now().Unix()
+			rawApply(t, c, fenceReserve("sb-at-now", c.nodeID, "inc-at-now", atNow))
+		}
+	}
+	var read []string
+	c.reservationSweepReadHook = func(id string) { read = append(read, id) }
+	for _, id := range []string{"sb-at-now", "sb-moved", "sb-promoted", "sb-still"} {
+		rawApply(t, c, fenceReserve(id, c.nodeID, "inc-"+strings.TrimPrefix(id, "sb-"), past))
+	}
+	c.reconcileReservations(ctx)
+	if p, ok := c.fsm.get("sb-moved"); !ok || !p.IsReserved() || p.ExpiresUnix != future {
+		t.Fatalf("sb-moved = %+v (%v); want it kept, reserved until %d", p, ok, future)
+	}
+	if p, ok := c.fsm.get("sb-at-now"); !ok || !p.IsReserved() || p.ExpiresUnix != atNow {
+		t.Fatalf("sb-at-now = %+v (%v); want it kept, reserved until %d", p, ok, atNow)
+	}
+	if p, ok := c.fsm.get("sb-promoted"); !ok || p.IsReserved() || p.OwnerNodeID != c.nodeID {
+		t.Fatalf("sb-promoted = %+v (%v); want it kept, placed", p, ok)
+	}
+	if p, ok := c.fsm.get("sb-still"); ok {
+		t.Fatalf("the sweep left a row nothing moved: %+v", p)
+	}
+	// Only the row still expired at the sweep's read went on to the cancel.
+	if !reflect.DeepEqual(read, []string{"sb-still"}) {
+		t.Fatalf("the sweep went on past its read for %v; want only sb-still", read)
+	}
+}
+
+// TestReservationExpiredAt pins the one rule the sweep lists rows by and
+// checks them again by, at its boundary: a row expires the second after
+// its ExpiresUnix.
+func TestReservationExpiredAt(t *testing.T) {
+	const now = int64(1_000)
+	reserved := func(expires int64) Placement {
+		return Placement{SandboxID: "sb", State: PlacementStateReserved, ExpiresUnix: expires}
+	}
+	cases := []struct {
+		name string
+		p    Placement
+		ok   bool
+		want bool
+	}{
+		{"expired a second ago", reserved(now - 1), true, true},
+		{"expires this second", reserved(now), true, false},
+		{"expires next second", reserved(now + 1), true, false},
+		{"no expiry", reserved(0), true, false},
+		{"no row", Placement{}, false, false},
+		{"placed, with an old expiry", Placement{SandboxID: "sb", State: PlacementStatePlaced, ExpiresUnix: now - 1}, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := reservationExpiredAt(tc.p, tc.ok, now); got != tc.want {
+				t.Fatalf("reservationExpiredAt(%+v, %v, %d) = %v, want %v", tc.p, tc.ok, now, got, tc.want)
+			}
+		})
+	}
+	// The list uses the same rule, at the same boundary.
+	f := newPlacementFSM()
+	applyDenyLogAt(t, f, 1, fenceReserve("sb-at", "node-1", "inc-at", now))
+	applyDenyLogAt(t, f, 2, fenceReserve("sb-past", "node-1", "inc-past", now-1))
+	if got := f.expiredReservationIDs(now); !reflect.DeepEqual(got, []string{"sb-past"}) {
+		t.Fatalf("expiredReservationIDs(%d) = %v, want [sb-past]", now, got)
+	}
+	if got := f.expiredReservationIDs(now + 1); !reflect.DeepEqual(got, []string{"sb-at", "sb-past"}) {
+		t.Fatalf("expiredReservationIDs(%d) = %v, want both", now+1, got)
+	}
+}
+
 func errString(err error) string {
 	if err == nil {
 		return ""

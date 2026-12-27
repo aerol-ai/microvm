@@ -1944,6 +1944,66 @@ kubectl -n <namespace> get pod <pod> -o jsonpath='{.spec.containers[*].image}'
 kubectl -n <namespace> describe aerolcluster
 ```
 
+## SandboxdNodeSelfCallRefused
+
+**What it means.** A pod refused a call that another node of the cell
+made with its own certificate and no caller's request behind it, on a
+route no node calls that way. Nothing ran. It is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Node call refused](node-self-calls.md#node-call-refused-sandboxdnodeselfcallrefused).
+
+**Check.** The alert's `instance` is the pod that refused. Its log names
+the calling node:
+
+```bash
+kubectl -n <namespace> logs <pod> | grep "refused a node's call"
+```
+
+Then follow the runbook above.
+
+## SandboxdNodeSelfCallObserved
+
+A pod runs with `SB_NODE_SELF_CALLS=observe` and let through a node's
+own call that enforce refuses. See
+[the runbook](node-self-calls.md#node-call-let-through-sandboxdnodeselfcallobserved).
+
+## SandboxdNodeSelfCallsObserveOn
+
+A pod has run with `SB_NODE_SELF_CALLS=observe` for an hour. Remove
+`worker.extraEnv.SB_NODE_SELF_CALLS` once the fix is out. See
+[the runbook](node-self-calls.md#observe-mode-left-on-sandboxdnodeselfcallsobserveon).
+
+## SandboxdNodeUnlistedCallSent
+
+A pod sent a peer a call that peers on its release refuse. See
+[the runbook](node-self-calls.md#node-sends-a-call-peers-refuse-sandboxdnodeunlistedcallsent).
+
+## SandboxdClusterNodeDeleted
+
+**What it means.** A pod's node was deleted from its cluster while the
+pod still ran. It stopped the sandboxes it could stop without losing
+their files, and starts or creates none. It keeps their disks and
+records. In pod mode it stops none: see the next alert. It is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[SandboxdClusterNodeDeleted](cluster-node-deleted.md#sandboxdclusternodedeleted).
+
+**Check.** The alert's `instance` is the pod's address. Find the pod from
+it: `kubectl get pods -A -o wide | grep <address without the port>`. Find
+out who deleted its node, then follow the runbook above.
+
+## SandboxdClusterNodeDeletedKeptRunning
+
+**What it means.** That deleted node left sandboxes running, because a
+stop would lose their files. In pod mode this is every sandbox pod of
+the worker: a stop deletes the pod and its files. It is the same rule as
+in `setup/prometheus/sandboxd-alerts.yml`:
+[SandboxdClusterNodeDeletedKeptRunning](cluster-node-deleted.md#sandboxdclusternodedeletedkeptrunning).
+
+**Check.** Find the worker pod from `instance` as above, then its
+sandbox pods: `kubectl get pods -A -l aerolvm.io/node=<its node name>`.
+Follow the runbook above before you remove the worker.
+
 ## Data plane (BYOC) runbooks
 
 This part is for an install with `cluster.orchestrator.remote`: your

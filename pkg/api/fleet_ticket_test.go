@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -657,6 +658,13 @@ func TestAerolOnlyOnARemoteCell(t *testing.T) {
 					// A worker's certificate holds no fleet power anywhere.
 					if rec.Code != http.StatusForbidden {
 						t.Errorf("%s by %s: %d", pattern, c.name, rec.Code)
+					}
+				case c.name == "PAT from a server" && !slices.Contains(nodeSelfCallRoutes, pattern):
+					// The PAT over mTLS with no forward is the server acting
+					// for itself, and no node sends these routes that way: a
+					// server reaches them only as a forward (#2015).
+					if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), nodeSelfCallRefusal) {
+						t.Errorf("%s by %s (cell %v): %d %s, want the self-call 403", pattern, c.name, srv == cell, rec.Code, rec.Body.String())
 					}
 				default:
 					if rec.Code != http.StatusAccepted {

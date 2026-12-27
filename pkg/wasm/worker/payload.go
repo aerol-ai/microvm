@@ -134,6 +134,13 @@ type setCapabilityPayload struct {
 	Caps wasmengine.Capabilities `json:"caps"`
 }
 
+// setAuditBindingPayload is a sandbox's new egress audit capability
+// (MsgSetAuditBinding).
+type setAuditBindingPayload struct {
+	Capability    string `json:"capability"`
+	IncarnationID string `json:"incarnation_id"`
+}
+
 type netstatsResultPayload struct {
 	BytesIn  int64 `json:"bytes_in"`
 	BytesOut int64 `json:"bytes_out"`

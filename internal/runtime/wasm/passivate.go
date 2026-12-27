@@ -104,7 +104,7 @@ func (d *Driver) RehydrateSandbox(ctx context.Context, sandbox *models.Sandbox, 
 		Preopens:       preopensFromBinds(workDir, hostMounts),
 		WASIListenPort: wasmengine.WASIListenPortDisabled,
 	}, memoryMB, d.cfg.DefaultWallTimeout)
-	if err := d.bindAuditCapability(sandbox.ID, &caps); err != nil {
+	if err := d.bindAuditCapability(sandbox.ID, socketPath, &caps); err != nil {
 		return nil, err
 	}
 	d.bindNetworkBlocks(sandbox.ID, &caps)

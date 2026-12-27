@@ -195,6 +195,9 @@ func TestClassify(t *testing.T) {
 		{"leader does not see this node yet", fmt.Errorf("%w: leader-forward apply: %s", cluster.ErrMembershipPending, cluster.PeerNotInMembershipMessage), http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds, "", ErrKindOther},
 		{"placement view catching up", fmt.Errorf("destroy: %w", cluster.ErrNotCaughtUp), http.StatusServiceUnavailable, cluster.CatchUpRetryAfterSeconds, "", ErrKindOther},
 		{"ownership fenced", fmt.Errorf("start: %w", service.ErrOwnershipFenced), http.StatusServiceUnavailable, cluster.LeaderChangeRetryAfterSeconds, "", ErrKindOther},
+		// A node the cluster deleted (#2010): no Retry-After, it runs
+		// nothing until it joins again.
+		{"node deleted", fmt.Errorf("start: %w", service.ErrNodeDeleted), http.StatusServiceUnavailable, 0, "", ErrKindOther},
 		// A recreate-policy create that ended while it waited for an
 		// ownership read: the create handlers' answers for a create's own
 		// end (TestClassifyCreateEndedBeforeOwnershipRead checks the rest).

@@ -50,7 +50,9 @@ import (
 // running up to one poll behind the peer's, and the caller would get a 401
 // for a token that works. LookupAfterCatchUp polls once and looks again:
 //
-//	forwarded miss ─► join the catch-up poll in flight, or start one
+//	forwarded miss ─► this copy saw the id deleted within MaxStale
+//	              │   (a tombstone) ─► 401 now, no poll (#2044)
+//	              ─► join the catch-up poll in flight, or start one
 //	                  (at most one per CatchUpGap, single-flight per node)
 //	              ─► the same poll the loop runs (pollMu: one at a time,
 //	                 from the cursor, merged by the version rule)
@@ -156,6 +158,13 @@ const (
 	// the mirror's own request timeout (5 s), and small next to a create.
 	// After it the request is answered from the copy as it is, as before.
 	DefaultCatchUpWait = 2 * time.Second
+	// DefaultMaxTombstones caps the deleted ids a copy remembers (#2044,
+	// tombstoneLocked). One costs about 100 bytes (the map entry, the id,
+	// and its place in the expiry queue), so the cap is about 10 MB, and
+	// it holds 100,000 deletes within MaxStale. Past it the oldest goes
+	// first, and a forwarded miss on that id takes the catch-up poll, as
+	// it did before tombstones.
+	DefaultMaxTombstones = 100_000
 	// maxPollsPerSync bounds one Sync's "More" loop, so a server that keeps
 	// saying More cannot pin the loop; the next tick carries on.
 	maxPollsPerSync = 64
@@ -176,6 +185,7 @@ type MirrorConfig struct {
 	PageLimit        int
 	CatchUpGap       time.Duration
 	CatchUpWait      time.Duration
+	MaxTombstones    int
 	Logger           *slog.Logger
 	Now              func() time.Time
 	// Rand returns a uniform float in [0, 1).
@@ -217,6 +227,9 @@ func (c MirrorConfig) withDefaults() MirrorConfig {
 	if c.CatchUpWait <= 0 {
 		c.CatchUpWait = DefaultCatchUpWait
 	}
+	if c.MaxTombstones <= 0 {
+		c.MaxTombstones = DefaultMaxTombstones
+	}
 	if c.Now == nil {
 		c.Now = time.Now
 	}
@@ -253,6 +266,13 @@ type TokenMirror struct {
 	rows   map[string]TokenRecord
 	cursor uint64
 	synced bool
+	// tombs are the ids this copy saw deleted, each with when it saw the
+	// delete (unix nano), for MaxStale (#2044). tombQueue holds them in
+	// that order from tombHead on, for expiry and the cap; an entry whose
+	// time no longer matches tombs is spent. Both under mu.
+	tombs     map[string]int64
+	tombQueue []tombstone
+	tombHead  int
 	// The cell generation reset (mirror_reset.go), under mu: carried are
 	// the tokens refused after a restore whatever the list says;
 	// resetEpoch counts resets, so a walk begun before one is dropped;
@@ -323,7 +343,7 @@ type catchUpPoll struct {
 // Sync) completes its first page walk, and is never fresh before that.
 func NewTokenMirror(feed TokenFeed, cfg MirrorConfig) *TokenMirror {
 	cfg = cfg.withDefaults()
-	m := &TokenMirror{feed: feed, cfg: cfg, started: cfg.Now(), rows: map[string]TokenRecord{}, carried: map[string]struct{}{}, gate: newRecordGate(cfg.RecordKeys, cfg.Logger)}
+	m := &TokenMirror{feed: feed, cfg: cfg, started: cfg.Now(), rows: map[string]TokenRecord{}, tombs: map[string]int64{}, carried: map[string]struct{}{}, gate: newRecordGate(cfg.RecordKeys, cfg.Logger)}
 	m.needResync.Store(true)
 	m.resetWindow.Store(-1)
 	return m
@@ -484,6 +504,15 @@ type TokenCatchUp interface {
 // "unknown" would be a guess. Not fresh is a 503 the client can retry, and
 // it still refuses the call: nothing is ever taken because a poll failed.
 func (m *TokenMirror) LookupAfterCatchUp(ctx context.Context, id string) (TokenRecord, bool, bool) {
+	if m.tombstoned(id) {
+		// This copy applied the token's delete: the peer's copy is the one
+		// behind. Unknown, and fresh, is the 401 the token has on every
+		// copy that caught up. No poll: the server tier would only say the
+		// same, and a server that can't be reached would turn it into a
+		// 503 for a token that is revoked (#2044).
+		catchUpLookups.Add("tombstoned", 1)
+		return TokenRecord{}, false, true
+	}
 	arrived := m.cfg.Now()
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.CatchUpWait)
 	defer cancel()
@@ -590,6 +619,10 @@ func (m *TokenMirror) poll(ctx context.Context) error {
 		m.mu.RUnlock()
 		body, err := m.feed.FetchTokenChanges(ctx, since)
 		if errors.Is(err, ErrTokensUnchanged) {
+			// A quiet cell still lets its tombstones expire.
+			m.mu.Lock()
+			m.pruneTombstonesLocked(m.cfg.Now().UnixNano())
+			m.mu.Unlock()
 			m.markSynced()
 			return nil
 		}
@@ -606,12 +639,19 @@ func (m *TokenMirror) poll(ctx context.Context) error {
 		}
 		var gone []string
 		m.mu.Lock()
+		now := m.cfg.Now().UnixNano()
 		for _, ch := range resp.Changes {
 			mergeTokenChange(m.rows, ch)
 			if _, ok := m.rows[ch.ID]; !ok {
 				gone = append(gone, ch.ID)
+				if ch.Deleted {
+					m.tombstoneLocked(ch.ID, now)
+				}
+			} else {
+				delete(m.tombs, ch.ID)
 			}
 		}
+		m.pruneTombstonesLocked(now)
 		if resp.Next > m.cursor {
 			m.cursor = resp.Next
 		}
@@ -683,6 +723,7 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	// server, or read before a revoke landed, is corrected here, before
 	// the copy is ever used (finding 4.4).
 	cursor := low
+	var deleted []string
 	for i := 0; i < maxPollsPerSync; i++ {
 		body, err := m.feed.FetchTokenChanges(ctx, cursor)
 		if errors.Is(err, ErrTokensUnchanged) {
@@ -703,6 +744,9 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 		}
 		for _, ch := range resp.Changes {
 			mergeTokenChange(rows, ch)
+			if ch.Deleted {
+				deleted = append(deleted, ch.ID)
+			}
 		}
 		uncarry = newerUncarry(uncarry, resp.Uncarry)
 		if resp.Next > cursor {
@@ -721,6 +765,17 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// The deletes the catch-up replayed, and the ids the old copy held
+	// that the walk did not find: each was deleted since this copy last
+	// saw it (#2044). Read under the read lock, so lookups go on: this
+	// walk holds pollMu, so nothing else changes the rows meanwhile.
+	m.mu.RLock()
+	for id := range m.rows {
+		if _, ok := rows[id]; !ok {
+			deleted = append(deleted, id)
+		}
+	}
+	m.mu.RUnlock()
 	m.mu.Lock()
 	if carriedOK {
 		// Committed, so held whether or not this walk lands.
@@ -740,6 +795,18 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 			delete(m.carried, id)
 		}
 	}
+	now := m.cfg.Now().UnixNano()
+	for _, id := range deleted {
+		if _, ok := rows[id]; !ok {
+			m.tombstoneLocked(id, now)
+		}
+	}
+	for id := range m.tombs {
+		if _, ok := rows[id]; ok {
+			delete(m.tombs, id)
+		}
+	}
+	m.pruneTombstonesLocked(now)
 	m.rows = rows
 	m.cursor = cursor
 	m.copyCursor = cursor
@@ -780,6 +847,82 @@ func (m *TokenMirror) epochMoved(epoch uint64) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.resetEpoch != epoch
+}
+
+// tombstone is one entry of the expiry queue: an id and when this copy
+// saw its delete (unix nano).
+type tombstone struct {
+	id string
+	at int64
+}
+
+// A tombstone answers a forwarded miss (LookupAfterCatchUp) for an id this
+// copy saw deleted, so a revoked token gets 401 at once, not a catch-up
+// poll that a cut-off server tier turns into a 503 (#2044). It lasts
+// MaxStale from when this copy applied the delete. A peer forwards only a
+// token its own copy holds while that copy is fresh, so after MaxStale no
+// fresh peer can still hold a token deleted before then. Ids are never
+// reused (12 random characters, made by a server), so a tombstone never
+// refuses a token that exists; a row that comes back for the id (a restore
+// to before the delete) wins over it and clears it.
+
+// tombstoneLocked remembers that id was deleted at now. An id already
+// remembered keeps its first time, so a delete replayed again does not
+// stretch its life. At MaxTombstones the oldest goes first.
+func (m *TokenMirror) tombstoneLocked(id string, now int64) {
+	if _, ok := m.tombs[id]; ok {
+		return
+	}
+	for len(m.tombs) >= m.cfg.MaxTombstones && m.popTombstoneLocked() {
+		mirrorTombstonesEvicted.Add(1)
+	}
+	m.tombs[id] = now
+	m.tombQueue = append(m.tombQueue, tombstone{id: id, at: now})
+}
+
+// pruneTombstonesLocked drops the tombstones older than MaxStale.
+func (m *TokenMirror) pruneTombstonesLocked(now int64) {
+	cutoff := now - int64(m.maxStale())
+	for m.tombHead < len(m.tombQueue) && m.tombQueue[m.tombHead].at < cutoff {
+		m.popTombstoneLocked()
+	}
+}
+
+// popTombstoneLocked takes the oldest queue entry off, and its tombstone
+// with it unless the id was cleared since (a row came back). It reports
+// whether a tombstone went.
+func (m *TokenMirror) popTombstoneLocked() bool {
+	removed := false
+	for !removed && m.tombHead < len(m.tombQueue) {
+		e := m.tombQueue[m.tombHead]
+		m.tombQueue[m.tombHead] = tombstone{}
+		m.tombHead++
+		if at, ok := m.tombs[e.id]; ok && at == e.at {
+			delete(m.tombs, e.id)
+			removed = true
+		}
+	}
+	// Give the spent front back once it is most of the queue.
+	if m.tombHead > 1024 && m.tombHead*2 > len(m.tombQueue) {
+		m.tombQueue = append([]tombstone(nil), m.tombQueue[m.tombHead:]...)
+		m.tombHead = 0
+	}
+	return removed
+}
+
+// tombstoned reports whether this copy saw id deleted within MaxStale.
+func (m *TokenMirror) tombstoned(id string) bool {
+	m.mu.RLock()
+	at, ok := m.tombs[id]
+	m.mu.RUnlock()
+	return ok && m.cfg.Now().UnixNano()-at <= int64(m.maxStale())
+}
+
+// TombstoneLen is the number of deleted ids this copy remembers.
+func (m *TokenMirror) TombstoneLen() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.tombs)
 }
 
 // mergeTokenChange applies one change under the higher-version rule.
@@ -862,8 +1005,13 @@ var (
 	// found (the token came with the poll), unknown (it did not: the same
 	// 401 as before), unchecked (the poll failed or was skipped: 503) or
 	// timeout (no poll finished within CatchUpWait: 503). More lookups than
-	// polls is the single-flight sharing one poll.
+	// polls is the single-flight sharing one poll. tombstoned is a miss on
+	// an id this copy saw deleted: 401 with no poll at all (#2044).
 	catchUpLookups = expvar.NewMap("aerolvm_identity_mirror_catchup_lookups_total")
+	// mirrorTombstonesEvicted counts tombstones dropped at the cap
+	// (DefaultMaxTombstones) before their time: deletes came faster than
+	// MaxStale lets them expire. Such an id falls back to the catch-up.
+	mirrorTombstonesEvicted = expvar.NewInt("aerolvm_identity_mirror_tombstones_evicted_total")
 )
 
 func init() {
@@ -883,6 +1031,15 @@ func init() {
 	expvar.Publish("aerolvm_identity_mirror_max_stale_seconds", expvar.Func(func() any {
 		if m := activeMirror.Load(); m != nil {
 			return m.maxStale().Seconds()
+		}
+		return 0
+	}))
+	// aerolvm_identity_mirror_tombstones: the deleted ids this node's copy
+	// remembers (#2044), at most DefaultMaxTombstones. 0 on a node with no
+	// mirror.
+	expvar.Publish("aerolvm_identity_mirror_tombstones", expvar.Func(func() any {
+		if m := activeMirror.Load(); m != nil {
+			return m.TombstoneLen()
 		}
 		return 0
 	}))

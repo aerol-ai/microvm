@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -31,5 +32,19 @@ func TestMain(m *testing.M) {
 		c.PushPullInterval = time.Second
 		c.GossipToTheDeadTime = 2 * time.Second
 	}
-	os.Exit(m.Run())
+	os.Exit(failOnUnlistedNodeCalls(m.Run()))
+}
+
+// failOnUnlistedNodeCalls fails a passing run in which any test sent a
+// peer a node's own call to a customer route that no node calls as itself
+// (node_self_calls.go, #2015): the peer refuses it, so a new self-call is
+// caught where it is written. The other packages that reach DoPeer
+// (internal/service, pkg/api, pkg/daemon) do the same in their TestMain.
+func failOnUnlistedNodeCalls(code int) int {
+	if hits := UnlistedNodeCalls(); len(hits) > 0 && code == 0 {
+		fmt.Fprintf(os.Stderr, "FAIL: tests sent peers a node's own call to a customer route no node calls as itself: %v\n"+
+			"Forward the caller's request (StampForward), or add the route to the self-call rows in internal/routetable.\n", hits)
+		return 1
+	}
+	return code
 }

@@ -26,12 +26,11 @@ import (
 // gatewayCell is a remote cell of two gateways (ingress only) and two
 // workers, each worker owning one sandbox, whose members reach the
 // server's member index from the witness, as on an orchestrator node with
-// the link.
+// the link. New wires the witness into gossip (LinkMembers) when it
+// builds the link; setting it here would race the gossip refresh.
 func gatewayCell(t *testing.T) *brakeCell {
 	t.Helper()
-	b := newBrakeCell(t, 2, true, nil)
-	b.c.gossip.linkMembers = b.c.link.members
-	return b
+	return newBrakeCell(t, 2, true, nil)
 }
 
 // cellReport is one gateway's report: the gateways and workers its gossip

@@ -434,7 +434,8 @@ worker:
     key: ca.crt
   # Any other sandboxd setting, as SB_NAME: value. In cluster mode most
   # reach workers only; SB_LOG_LEVEL (debug, info, warn or error; info
-  # when unset) reaches the servers and gateways too.
+  # when unset) and SB_NODE_SELF_CALLS (enforce or observe; enforce when
+  # unset) reach the servers and gateways too.
   extraEnv: {}
 
   # containerd's images and every sandbox's writable layer. An emptyDir is

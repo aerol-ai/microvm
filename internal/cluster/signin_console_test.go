@@ -109,8 +109,10 @@ func TestProposeSignInFile(t *testing.T) {
 		t.Fatalf("no cluster = %v", err)
 	}
 
-	c.link = &orchestratorLink{witness: newLinkWitness()}
-	defer func() { c.link = nil }() // Close would end a link server this test has none of
+	// A remote cell's server: New builds its link before its loops start.
+	c, cleanupRemote := newRemoteCellTestServer(t, "signin-console-link", nil, nil)
+	defer cleanupRemote()
+	waitForLeader(t, c, 10*time.Second)
 
 	// Refused before the log: the file, and first its shape.
 	for _, tc := range []struct {

@@ -382,6 +382,8 @@ func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 				stop(f, why)
 				continue
 			}
+			// May predate set_audit_binding (audit_refresh.go).
+			d.noteAdoptedWorker(f.Socket)
 			report.ResidentHosts++
 		default:
 			if !strings.HasPrefix(f.Socket, filepath.Clean(d.socketsHome())+string(filepath.Separator)) {
@@ -394,6 +396,7 @@ func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 			}
 			d.pendingWorkers[f.Socket] = f
 			d.residentMu.Unlock()
+			d.noteAdoptedWorker(f.Socket)
 			report.Workers++
 		}
 	}
@@ -591,6 +594,9 @@ func (d *Driver) AdoptSandbox(ctx context.Context, sb *models.Sandbox, hostMount
 	d.mu.Lock()
 	d.byID[sb.ID] = inst
 	d.mu.Unlock()
+	// Its capability is of unknown age, maybe of the ingest key before a
+	// rotation: the boot pass hands it a new one (audit_refresh.go).
+	d.noteAdoptedWorker(inst.socketPath)
 	if legacy {
 		d.recordInstance(inst)
 	}
