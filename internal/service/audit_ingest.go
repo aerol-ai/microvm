@@ -59,6 +59,12 @@ type egressOnceSink interface {
 	EmitDurableOnce(ev SecretAuditEvent, id string, sent time.Time) error
 }
 
+// refusedRecordSink is a durable sink that owes a gap for a record it
+// refused once shut (fileAuditSink.oweRefusedRecord).
+type refusedRecordSink interface {
+	oweRefusedRecord()
+}
+
 var (
 	auditIngestAcceptedTotal = expvar.NewInt("aerolvm_audit_ingest_accepted_total")
 	auditIngestRejectedTotal = expvar.NewInt("aerolvm_audit_ingest_rejected_total")
@@ -545,6 +551,19 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			auditIngestRejectedTotal.Add(1)
+			if (errors.Is(err, errSecretAuditSinkClosed) || errors.Is(err, errSecretAuditSinkUnavailable)) &&
+				unverifiedRecordLost(r.Header.Get(auditIngestHeaderSpill), ing.svc.cfg.PrivilegeMode) {
+				// Refused before the writer (a shut sink at shutdown, or
+				// none): writeEventBatch, which counts a failed write as
+				// dropped, never saw it. A worker with no spill folder
+				// loses it here, as on the non-durable branch below. A
+				// shut sink also owes a gap for it, so the audit log
+				// itself shows the loss once the next sink opens.
+				auditEventsDroppedTotal.Add(1)
+				if owed, ok := sink.(refusedRecordSink); ok && errors.Is(err, errSecretAuditSinkClosed) {
+					owed.oweRefusedRecord()
+				}
+			}
 			http.Error(w, "audit persistence unavailable", http.StatusServiceUnavailable)
 			return
 		}

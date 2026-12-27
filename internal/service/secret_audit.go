@@ -760,15 +760,43 @@ func (s *fileAuditSink) EmitDurableOnce(ev SecretAuditEvent, id string, sent tim
 	return s.emitDurable(ev, egressSeenKey(ev.SandboxID, id), sent)
 }
 
+// errSecretAuditSinkClosed and errSecretAuditSinkUnavailable refuse a
+// durable write before it reaches the writer: the sink is shut, or there
+// is none. writeEventBatch, which counts a failed write as dropped, never
+// sees the record, so the caller counts it if it is lost.
+var (
+	errSecretAuditSinkClosed      = errors.New("secret audit sink closed")
+	errSecretAuditSinkUnavailable = errors.New("secret audit sink unavailable")
+)
+
+// oweRefusedRecord owes an overflow gap for a durable write this shut sink
+// refused and the caller lost (a worker with no spill folder). The writer
+// is gone, so the count goes to the gap file, as a failed write's does
+// (writeEventBatch), and the next sink on this folder chains the gap at
+// open. It waits for the writer to end first: the writer's last flush
+// sets the file to what it still owes, and must not land after this one.
+// The add and the write share gapMu, so two refusals at once both count.
+func (s *fileAuditSink) oweRefusedRecord() {
+	if s == nil || !s.closed.Load() {
+		return
+	}
+	if s.done != nil {
+		<-s.done
+	}
+	s.gapMu.Lock()
+	defer s.gapMu.Unlock()
+	persistGapCount(s.gapPath, s.pendingGap.Add(1))
+}
+
 func (s *fileAuditSink) emitDurable(ev SecretAuditEvent, onceKey string, onceSent time.Time) error {
 	if s == nil {
-		return errors.New("secret audit sink unavailable")
+		return errSecretAuditSinkUnavailable
 	}
 	done := make(chan error, 1)
 	s.sendMu.RLock()
 	if s.closed.Load() {
 		s.sendMu.RUnlock()
-		return errors.New("secret audit sink closed")
+		return errSecretAuditSinkClosed
 	}
 	// Durable means waiting for a slot when the writer is busy. The read side
 	// keeps Close from closing the channel mid-send without excluding Emit.
@@ -788,7 +816,7 @@ func (s *fileAuditSink) emitDurable(ev SecretAuditEvent, onceKey string, onceSen
 // to include spilled ones.
 func (s *fileAuditSink) EmitDurableBatch(events []SecretAuditEvent) ([]SecretAuditEvent, error) {
 	if s == nil {
-		return nil, errors.New("secret audit sink unavailable")
+		return nil, errSecretAuditSinkUnavailable
 	}
 	if len(events) == 0 {
 		return nil, errors.New("secret audit batch is empty")
@@ -797,7 +825,7 @@ func (s *fileAuditSink) EmitDurableBatch(events []SecretAuditEvent) ([]SecretAud
 	s.sendMu.RLock()
 	if s.closed.Load() {
 		s.sendMu.RUnlock()
-		return nil, errors.New("secret audit sink closed")
+		return nil, errSecretAuditSinkClosed
 	}
 	s.ch <- auditWriteReq{batch: append([]SecretAuditEvent(nil), events...), batchDone: done}
 	s.sendMu.RUnlock()

@@ -651,8 +651,15 @@ What to expect and check:
    WASM workers' egress records are kept: the ingest answers them 503, in
    every mode, so each worker keeps them in its spill folder, and the next
    sandboxd with a working writer adds them to the log (#2060). Each worker
-   keeps at most 4 MiB. A record from a worker with no spill folder is lost,
-   and counted in `aerolvm_audit_events_dropped_total`.
+   keeps at most 4 MiB. Past that, the worker holds new records back and
+   counts them as lost (`aerolvm_wasm_egress_audit_spill_full_total` on the
+   worker, one per batch held back). Once a working writer has drained the
+   file, the drain writes one loss record for each sandbox, with the count
+   (item 6). The folders of workers that ended (`gone-<label>`) stay too,
+   until a working writer drains them. While the writer is down, nothing
+   caps their total: each holds up to 4 MiB, and they pile up as sandboxes
+   come and go. Watch the data disk. A record from a worker with no spill
+   folder is lost, and counted in `aerolvm_audit_events_dropped_total`.
 
 4. Mitigate: free disk, reduce decrypt storms, restart only after capturing the
    current JSONL for evidence.
@@ -1078,6 +1085,15 @@ records whose capability no key this node holds signed. Each such post
 gets `503`, so the worker spills it, and each spilled line becomes a gap
 with the reason `spill_unauthenticated`. Those records are lost as
 evidence.
+
+One case does not page. After sandboxd was down for more than 10
+minutes, the spill drain refuses spilled lines at start, before the
+first scrape. The count comes back already above 0 and does not rise,
+so the alert stays silent. Those refusals show only as
+`spill_unauthenticated` gaps in the audit log. `aerolvm access review`
+counts them under lost records. After a stop of more than 10 minutes,
+run `aerolvm audit search --kind gap` over the restart and look for
+that reason.
 
 - **Expected after a hard cut** ([rotate the audit ingest
   key](#rotate-the-audit-ingest-key), leak case), until old workers are

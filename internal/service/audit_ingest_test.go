@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,6 +178,280 @@ func TestAuditIngestRefusesWhenTheSinkWritesNothing(t *testing.T) {
 	}
 	if auditSinkWrites(nil) || auditSinkWrites(unavailableSecretAuditSink{}) || !auditSinkWrites(&memSecretAuditSink{}) {
 		t.Fatal("auditSinkWrites")
+	}
+}
+
+// auditIngestTestStore is a store with one started WASM sandbox, "sb",
+// of incarnation "inc".
+func auditIngestTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Create(t.Context(), &models.Sandbox{ID: "sb", Image: "wasm", Status: models.SandboxStatusStarted, AuditIncarnationID: "inc"}); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// A durable sink that refuses a record before its writer (shut at
+// shutdown, or none) answers 503 as a failed write does. writeEventBatch
+// never sees the record, so the ingest counts it as dropped when the
+// worker has no spill folder to keep it, and not when it spills. A shut
+// sink also owes a gap for the lost record in its gap file, which the
+// next sink on the folder chains.
+func TestAuditIngestCountsARecordAShutSinkLoses(t *testing.T) {
+	st := auditIngestTestStore(t)
+	for _, tc := range []struct {
+		name    string
+		shut    bool
+		spill   string
+		dropped int64
+	}{
+		{name: "shut sink, the worker spills", shut: true, spill: "1"},
+		{name: "shut sink, no spill folder", shut: true, spill: "0", dropped: 1},
+		{name: "no sink, no spill folder", spill: "0", dropped: 1},
+		{name: "no sink, the worker spills", spill: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sink SecretAuditSink = (*fileAuditSink)(nil)
+			dir := t.TempDir()
+			if tc.shut {
+				fs, err := newFileAuditSink(dir, 16)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fs.Close()
+				sink = fs
+			}
+			svc := &Service{store: st, secretAudit: sink}
+			svc.secretAuditOnce.Do(func() {})
+			ing := &auditIngestServer{svc: svc, token: "master-key"}
+			dropped, rejected := auditEventsDroppedTotal.Value(), auditIngestRejectedTotal.Value()
+			rec := postEgressRecordSpill(t, ing, scopedAuditCapability(t, "master-key", "sb", "inc"), tc.spill)
+			if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "audit persistence unavailable") {
+				t.Fatalf("status = %d (%q), want 503 audit persistence unavailable", rec.Code, rec.Body.String())
+			}
+			if d := auditEventsDroppedTotal.Value() - dropped; d != tc.dropped {
+				t.Fatalf("dropped +%d, want +%d", d, tc.dropped)
+			}
+			if auditIngestRejectedTotal.Value()-rejected != 1 {
+				t.Fatal("the refused record was not counted rejected")
+			}
+			if !tc.shut {
+				return
+			}
+			if owed := loadGapCount(filepath.Join(dir, "secrets.gap")); owed != tc.dropped {
+				t.Fatalf("gap file owes %d, want %d", owed, tc.dropped)
+			}
+			next, err := newFileAuditSink(dir, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer next.Close()
+			if owed := next.pendingGap.Load(); owed != tc.dropped {
+				t.Fatalf("the next sink owes a gap of %d, want %d", owed, tc.dropped)
+			}
+		})
+	}
+}
+
+// Two records lost to the same shut sink at once both count in its gap
+// file: the add and the write share gapMu.
+func TestAuditIngestShutSinkOwesEveryLostRecord(t *testing.T) {
+	st := auditIngestTestStore(t)
+	dir := t.TempDir()
+	fs, err := newFileAuditSink(dir, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.Close()
+	svc := &Service{store: st, secretAudit: fs}
+	svc.secretAuditOnce.Do(func() {})
+	ing := &auditIngestServer{svc: svc, token: "master-key"}
+	capability := scopedAuditCapability(t, "master-key", "sb", "inc")
+	const posts = 32
+	var wg sync.WaitGroup
+	for range posts {
+		wg.Go(func() {
+			if rec := postEgressRecordSpill(t, ing, capability, "0"); rec.Code != http.StatusServiceUnavailable {
+				t.Errorf("status = %d, want 503", rec.Code)
+			}
+		})
+	}
+	wg.Wait()
+	if owed := loadGapCount(filepath.Join(dir, "secrets.gap")); owed != posts {
+		t.Fatalf("gap file owes %d, want %d", owed, posts)
+	}
+}
+
+// oweRefusedRecord owes nothing for a sink that is not shut: an open sink
+// writes its own records, and none is no sink at all.
+func TestOweRefusedRecordOnlyOnAShutSink(t *testing.T) {
+	(*fileAuditSink)(nil).oweRefusedRecord()
+	dir := t.TempDir()
+	open, err := newFileAuditSink(dir, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+	// An open sink's writer runs on: a call that waited for it to end
+	// would never return.
+	returned := make(chan struct{})
+	go func() {
+		open.oweRefusedRecord()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("oweRefusedRecord on an open sink waits for its writer to end")
+	}
+	if owed := open.pendingGap.Load(); owed != 0 {
+		t.Fatalf("an open sink owes %d, want 0", owed)
+	}
+	if owed := loadGapCount(filepath.Join(dir, "secrets.gap")); owed != 0 {
+		t.Fatalf("an open sink's gap file owes %d, want 0", owed)
+	}
+	// A shut sink with no writer and no gap file still counts the record.
+	shut := &fileAuditSink{}
+	shut.closed.Store(true)
+	shut.oweRefusedRecord()
+	if owed := shut.pendingGap.Load(); owed != 1 {
+		t.Fatalf("a shut sink owes %d, want 1", owed)
+	}
+}
+
+// oweRefusedRecord waits for the writer's last flush. While the writer
+// is held in its exit flushGap (a gap of 3), a refusal must not touch the
+// owed count: a flush that ends after it would set the gap file to what
+// the flush still owes, without the refused record. Once the writer ends,
+// the log holds the flush's gap of 3, and the gap file owes the 1 refused
+// record, which the next sink takes on.
+func TestOweRefusedRecordWaitsForTheWritersLastFlush(t *testing.T) {
+	dir := t.TempDir()
+	sink, err := newFileAuditSink(dir, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, held := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	sink.writeHook = func() {
+		once.Do(func() { close(held) })
+		<-hold
+	}
+	sink.pendingGap.Store(3)
+	closed := make(chan struct{})
+	go func() {
+		sink.Close()
+		close(closed)
+	}()
+	<-held
+	for !sink.closed.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	owed := make(chan struct{})
+	go func() {
+		sink.oweRefusedRecord()
+		close(owed)
+	}()
+	release := func() {
+		close(hold)
+		<-closed
+		<-owed
+	}
+	for deadline := time.Now().Add(300 * time.Millisecond); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if got := sink.pendingGap.Load(); got != 3 {
+			release()
+			t.Fatalf("the owed count moved to %d while the writer's last flush ran", got)
+		}
+	}
+	release()
+	if got := loadGapCount(filepath.Join(dir, "secrets.gap")); got != 1 {
+		t.Fatalf("gap file owes %d after the writer ended, want 1", got)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, secretAuditFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged int64
+	for _, line := range nonEmptyLines(string(raw)) {
+		var ev SecretAuditEvent
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.Kind == secretAuditKindGap {
+			logged += ev.Dropped
+		}
+	}
+	if logged != 3 {
+		t.Fatalf("the log's gap records drop %d, want 3", logged)
+	}
+	next, err := newFileAuditSink(dir, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer next.Close()
+	if got := next.pendingGap.Load(); got != 1 {
+		t.Fatalf("the next sink owes %d, want 1", got)
+	}
+}
+
+// oweRefusedRecord adds under gapMu: while gapMu is held, a refusal on a
+// shut sink cannot move the count. An add outside the lock would let two
+// refusals write their counts out of order and leave the file one short.
+func TestOweRefusedRecordAddsUnderGapMu(t *testing.T) {
+	dir := t.TempDir()
+	sink, err := newFileAuditSink(dir, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink.Close()
+	sink.gapMu.Lock()
+	returned := make(chan struct{})
+	go func() {
+		sink.oweRefusedRecord()
+		close(returned)
+	}()
+	for deadline := time.Now().Add(300 * time.Millisecond); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if got := sink.pendingGap.Load(); got != 0 {
+			sink.gapMu.Unlock()
+			<-returned
+			t.Fatalf("the owed count moved to %d while gapMu was held: the add is outside the lock", got)
+		}
+	}
+	sink.gapMu.Unlock()
+	<-returned
+	if got := loadGapCount(filepath.Join(dir, "secrets.gap")); got != 1 {
+		t.Fatalf("gap file owes %d, want 1", got)
+	}
+}
+
+// A write the writer itself fails is counted dropped once, by
+// writeEventBatch (with its own owed gap), and not again by the ingest:
+// only a refusal before the writer is the ingest's to count.
+func TestAuditIngestCountsAFailedWriteOnce(t *testing.T) {
+	st := auditIngestTestStore(t)
+	sink, err := newFileAuditSink(t.TempDir(), 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	sink.chainMu.Lock()
+	sink.writePoison = errors.New("injected")
+	sink.chainMu.Unlock()
+	svc := &Service{store: st, secretAudit: sink}
+	svc.secretAuditOnce.Do(func() {})
+	ing := &auditIngestServer{svc: svc, token: "master-key"}
+	dropped, owed := auditEventsDroppedTotal.Value(), sink.pendingGap.Load()
+	rec := postEgressRecordSpill(t, ing, scopedAuditCapability(t, "master-key", "sb", "inc"), "0")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", rec.Code)
+	}
+	if d := auditEventsDroppedTotal.Value() - dropped; d != 1 {
+		t.Fatalf("dropped +%d, want +1: the failed write is counted once", d)
+	}
+	if g := sink.pendingGap.Load() - owed; g != 1 {
+		t.Fatalf("owed gap +%d, want +1", g)
 	}
 }
 
