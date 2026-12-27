@@ -2015,18 +2015,26 @@ revoke. It is counted but not paged. A record the node could not check yet
 
 `SandboxdTokenRecordsUnchecked`: a gateway or worker of a remote cell has
 refused API token records for five minutes because it could not check
-them. Callers with API tokens get 401 on that node. The node logs each
-refused record once, under "could not check yet". The reasons:
+them. Callers with API tokens get 503 on that node, with Retry-After: the
+token may be good, so the node never answers with the 401 of a bad one.
+A token that is bad in a way the node can see without a key (no
+signature), or that a list it holds revokes, still gets 401. The node
+logs each refused record once, under "could not check yet". The reasons:
 
 - `no_keys`: the node has read no approval key from the gateways since it
-  started.
-- `no_revoked_list`: it has read no revoked-token list that the data ring
-  signed. Until it has, it cannot tell "nothing revoked" from "not read
-  yet", so it refuses rather than let a revoked token through.
+  started, or its mount of the root ConfigMap holds no root yet (see
+  [Gateway root missing](#gateway-root-missing)).
+- `no_revoked_list`: it has read no revoked-token list that the gateways'
+  root signed. Until it has, it cannot tell "nothing revoked" from "not
+  read yet", so it refuses rather than let a revoked token through.
 
 A healthy cell never refuses for these: a lookup on a node that just
-started waits for its first read (up to about 4 s). So the gateways' key
-feed does not reach this node.
+started waits for its first read (up to about 4 s). One case is the
+exception, and clears by itself: a new cell's workers. Their mount of the
+root ConfigMap holds the root only after the kubelet's next refresh (up
+to about 2 minutes after the gateways publish it), so a call with an API
+token in that window gets 503 and this alert may fire once. Otherwise the
+gateways' key feed does not reach this node.
 
 1. Check that at least one gateway signs: `aerolvm_gateway_signer{key="ready"}`
    is 1 on a gateway. `SandboxdGatewaySignerNotReady` fires when it is not;

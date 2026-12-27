@@ -1170,12 +1170,16 @@ groups:
       # A gateway or worker of a remote cell refused API token records it
       # could not check (internal/identity record_gate.go): it has read no
       # approval key (no_keys) or no signed revoked-token list
-      # (no_revoked_list) from the gateways since it started. It fails
-      # closed, since "nothing revoked" and "not read yet" look the same, so
-      # callers with API tokens get 401 on that node. This is an outage of
-      # the gateways' key feed, not a sign of a bad cell: a healthy cell
-      # never refuses for these after its first read, which a lookup waits
-      # for. Five minutes rides out a gateway restart.
+      # (no_revoked_list) from the gateways since it started, or its mount
+      # of the gateway root ConfigMap holds no root yet (#2004). It fails
+      # closed, since "nothing revoked" and "not read yet" look the same,
+      # but as a retry: callers with API tokens get 503 on that node, never
+      # the 401 of a bad token. This is an outage of the gateways' key feed,
+      # not a sign of a bad cell: a healthy cell never refuses for these
+      # after its first read, which a lookup waits for. Five minutes rides
+      # out a gateway restart. A new cell's workers refuse until the
+      # kubelet refreshes their mount (up to about 2 minutes), so a token
+      # call in that window can page once; it clears by itself.
       - alert: SandboxdTokenRecordsUnchecked
         expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[10m])) > 0
         for: 5m
@@ -1184,7 +1188,7 @@ groups:
           component: key-custody
         annotations:
           summary: "a node cannot check API token records ({{ $labels.key }})"
-          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
       # A gateway or worker of a remote cell refused an identity file a

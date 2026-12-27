@@ -199,7 +199,7 @@ tests:
               key: no_revoked_list
             exp_annotations:
               summary: "a node cannot check API token records (no_revoked_list)"
-              description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+              description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
           - exp_labels:
               severity: critical
@@ -208,7 +208,7 @@ tests:
               key: no_keys
             exp_annotations:
               summary: "a node cannot check API token records (no_keys)"
-              description: "w7:8080 refused API token records it could not check (no_keys): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+              description: "w7:8080 refused API token records it could not check (no_keys): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
       - eval_time: 30m
         alertname: SandboxdTokenRecordsUnchecked
@@ -220,7 +220,7 @@ tests:
               key: no_revoked_list
             exp_annotations:
               summary: "a node cannot check API token records (no_revoked_list)"
-              description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+              description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
   # The first create refused at the limit on a gateway fires at once, and

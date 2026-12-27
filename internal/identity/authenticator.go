@@ -19,6 +19,8 @@ import (
 //
 //	avm_… ─► checksum ── bad ──────────────────────────► 401 malformed (no lookup)
 //	        └► lookup (memory) ── stale, route ≠ metrics.read ─► 503 stale
+//	                           ── stale, token not held ─────► 503 stale
+//	                              (a record the gate could not check is stale)
 //	           └► SHA-256(secret) vs stored hash ── miss ──────► 401 unknown_or_revoked
 //	              └► expiry ── past ─────────────────────────► 401 expired
 //	                 └► Access{token principal, role, team}
@@ -96,8 +98,10 @@ func (a *TokenAuthenticator) Authenticate(r *http.Request, bearer string) (contr
 		// A mirror that cannot sync might still hold a revoked token.
 		// Only a route that needs nothing but metrics.read is served from
 		// it, so worker metrics keep flowing through a server-tier outage;
-		// every other permission fails closed (D16).
-		if perm, ok := controlplane.RoutePermissionFromContext(r.Context()); !ok || perm != controlplane.PermMetricsRead {
+		// every other permission fails closed (D16). A token the copy does
+		// not hold, or holds but could not check (record_gate.go), is 503
+		// there too: the copy cannot say it is bad.
+		if perm, ok := controlplane.RoutePermissionFromContext(r.Context()); !found || !ok || perm != controlplane.PermMetricsRead {
 			return controlplane.Access{}, true, controlplane.ErrIdentityStale
 		}
 		staleAccept = true

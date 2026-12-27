@@ -358,7 +358,8 @@ func NewTokenMirror(feed TokenFeed, cfg MirrorConfig) *TokenMirror {
 // and once the copy is older than MaxStale (or StaleFloor, if longer). On
 // a split cell a record the customer's gateways did not sign as it stands,
 // one they revoked, or one this node cannot check yet is not found
-// (record_gate.go), on a stale copy too.
+// (record_gate.go), on a stale copy too; one it cannot check yet is also
+// not fresh, so the caller answers 503 and the client retries.
 //
 // A carried token (refused after a restore, mirror_reset.go) is not found,
 // whatever the restored list says.
@@ -371,8 +372,13 @@ func (m *TokenMirror) LookupToken(id string) (TokenRecord, bool, bool) {
 	synced := m.synced
 	m.mu.RUnlock()
 	fresh := synced && m.age() <= m.maxStale()
-	if ok && m.gate != nil && !m.gate.allow(rec) {
-		return TokenRecord{}, false, fresh
+	if ok && m.gate != nil {
+		if pass, unchecked := m.gate.allow(rec); !pass {
+			// A record the gate could not check is not fresh: 503, never
+			// the 401 of a bad token (a remote worker before its mount
+			// holds the gateways' root, #2004).
+			return TokenRecord{}, false, fresh && !unchecked
+		}
 	}
 	return rec, ok, fresh
 }
@@ -512,10 +518,13 @@ type TokenCatchUp interface {
 // The one exception is an id this copy saw deleted within its max-stale
 // (tombstoned): then the peer's copy is the one behind, and unknown, fresh,
 // is the 401 the token has on every copy that caught up (#2044). The
-// tombstone turns only that "no word" answer into a 401. The poll still
-// runs first, because an id can come back: a renewal successor's id comes
-// from its parent's (identitywire.RenewalTokenID), so one revoked unused
-// is made again under the same id, and the poll brings that row (#2025).
+// tombstone turns only that "no word" answer into a 401, and only when
+// its id cannot come back: a renewal successor's tombstone, or one for a
+// row this copy never held, still gets the 503 (tombMark's renewed). The
+// poll still runs first, because an id can come back: a renewal
+// successor's id comes from its parent's (identitywire.RenewalTokenID),
+// so one revoked unused is made again under the same id, and the poll
+// brings that row (#2025).
 func (m *TokenMirror) LookupAfterCatchUp(ctx context.Context, id string) (TokenRecord, bool, bool) {
 	arrived := m.cfg.Now()
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.CatchUpWait)
@@ -532,7 +541,10 @@ func (m *TokenMirror) LookupAfterCatchUp(ctx context.Context, id string) (TokenR
 			catchUpLookups.Add("found", 1)
 			return rec, found, fresh
 		}
-		if p.skipped || p.err != nil {
+		// The poll brought a record the gate could not check (record_gate
+		// uncheckedReason), or the copy went stale: no word, as for a poll
+		// that failed, not the 401 below.
+		if p.skipped || p.err != nil || !fresh {
 			return m.lookupUnchecked(id, "unchecked")
 		}
 		if !p.start.Before(arrived) {
@@ -1091,7 +1103,8 @@ var (
 	catchUpPolls = expvar.NewMap("aerolvm_identity_mirror_catchup_polls_total")
 	// catchUpLookups counts forwarded misses by what the catch-up gave:
 	// found (the token came with the poll), unknown (it did not: the same
-	// 401 as before), unchecked (the poll failed or was skipped: 503) or
+	// 401 as before), unchecked (the poll failed or was skipped, or it
+	// brought a record the record gate could not check yet: 503) or
 	// timeout (no poll finished within CatchUpWait: 503). More lookups than
 	// polls is the single-flight sharing one poll. tombstoned is a miss
 	// the server tier could not confirm (it would have been unchecked or

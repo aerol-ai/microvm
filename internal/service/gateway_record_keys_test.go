@@ -3,8 +3,12 @@ package service
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -495,6 +499,127 @@ func TestGatewayRecordKeysEndToEnd(t *testing.T) {
 	rc.worker.gatewayMirror().refresh()
 	if !revokedBy(k, rec.ID) || !revokedBy(k, other) {
 		t.Fatal("a restored Secret undid a revocation on the worker")
+	}
+}
+
+// tokenPageFeed is the cell's token list as one page: what a mirror walks
+// at its first sync, and no change after.
+type tokenPageFeed struct{ recs []identity.TokenRecord }
+
+func (f tokenPageFeed) FetchTokenChanges(context.Context, uint64) ([]byte, error) {
+	return nil, identity.ErrTokensUnchanged
+}
+
+func (f tokenPageFeed) FetchTokenPage(context.Context, string, int) ([]byte, error) {
+	return json.Marshal(identity.TokenPage{Tokens: f.recs, Version: uint64(len(f.recs))})
+}
+
+// #2004 lab, retry 1, end to end: on a new remote cell the gateways
+// publish the root at once, but a worker's mount of the root ConfigMap
+// catches up only at the kubelet's next refresh (a minute or two). Until
+// then the worker reads no approval key, so it cannot check any token
+// record. A good API token gets 503 (retry), on a direct call and on a
+// call a gateway forwarded, never the 401 of a bad token, and the refusal
+// is still counted for SandboxdTokenRecordsUnchecked. So is a record the
+// cell changed: without a key nothing can tell it from a good one. An
+// unsigned record is bad without any key: 401. Once the mount holds the
+// root, the next read takes the keys: the good token is taken and the
+// changed record gets 401.
+func TestWorkerTokenRecordsBeforeTheRootAreRetryable(t *testing.T) {
+	rc := newRemoteCell(t)
+	rc.worker.AttachCluster(&cellIDView{cellView: &cellView{Noop: cluster.NewNoop("wkr-1", "http://wkr-1", ""), st: rc.st}, cells: []string{"cell-a"}})
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	rc.workerRoots.set(func(f *rootConfigMap) { f.lag = true }) // the kubelet has not refreshed the worker's mount
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	if got := rc.workerRoots.roots(t); len(got) != 1 {
+		t.Fatalf("the workers' ConfigMap lists %d roots", len(got))
+	}
+	_, approval, err := gw.gatewaySigner().ApprovalSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := sandboxTokenNow().Truncate(time.Second)
+	mk := func(name string, sign bool) (string, identity.TokenRecord) {
+		t.Helper()
+		tok, err := identitywire.NewAPIToken(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := tok.SecretHash()
+		rec := identity.TokenRecord{ID: tok.ID, Name: name, Role: controlplane.RoleRunner, CreatedBy: "operator",
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour), SecretHash: hash[:]}
+		if sign {
+			if rec.Signed, err = identity.SignTokenRecord(approval, "cell-a", rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return tok.Plaintext(), rec
+	}
+	good, goodRec := mk("ci", true)
+	changed, changedRec := mk("raised", true)
+	changedRec.Role = controlplane.RoleAdmin // the cell raised it after the gateway signed
+	unsigned, unsignedRec := mk("plain", false)
+	for i, rec := range []*identity.TokenRecord{&goodRec, &changedRec, &unsignedRec} {
+		rec.Version = uint64(i + 1)
+	}
+	m := identity.NewTokenMirror(tokenPageFeed{recs: []identity.TokenRecord{goodRec, changedRec, unsignedRec}},
+		identity.MirrorConfig{Now: sandboxTokenNow, RecordKeys: rc.worker.tokenRecordKeys()})
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a := identity.NewTokenAuthenticator(m, nil).CatchUpOnForward(func(r *http.Request) bool { return r.Header.Get("X-Test-Forwarded") == "1" })
+	call := func(bearer string, forwarded bool) error {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
+		r = r.WithContext(controlplane.ContextWithRoutePermission(r.Context(), controlplane.PermSandboxWrite))
+		if forwarded {
+			r.Header.Set("X-Test-Forwarded", "1")
+		}
+		_, matched, err := a.Authenticate(r, bearer)
+		if !matched {
+			t.Fatal("an avm_ bearer is always matched")
+		}
+		return err
+	}
+	refused := expvar.Get("aerolvm_token_record_refused_total").(*expvar.Map)
+	unchecked := mapCount(refused, identity.RecordRefusedNoKeys)
+	for _, tc := range []struct {
+		name      string
+		bearer    string
+		forwarded bool
+		stale     bool
+	}{
+		{"a good token", good, false, true},
+		{"a good token a gateway forwarded", good, true, true},
+		{"a record the cell changed", changed, false, true},
+		{"an unsigned record", unsigned, false, false},
+	} {
+		err := call(tc.bearer, tc.forwarded)
+		if got := errors.Is(err, controlplane.ErrIdentityStale); got != tc.stale {
+			t.Fatalf("before the mount holds the root, %s: err = %v, want 503 %v", tc.name, err, tc.stale)
+		}
+		if !tc.stale {
+			if ce, ok := controlplane.AsCredentialError(err); !ok || ce.Reason != controlplane.RejectUnknownOrRevoked {
+				t.Fatalf("%s: err = %v, want 401 unknown_or_revoked", tc.name, err)
+			}
+		}
+	}
+	if got := mapCount(refused, identity.RecordRefusedNoKeys) - unchecked; got < 3 {
+		t.Fatalf("no_keys counted %d times, want one per refused lookup (the alert reads it)", got)
+	}
+
+	rc.workerRoots.sync() // the kubelet's refresh
+	rc.worker.gatewayMirror().refresh()
+	if err := call(good, false); err != nil {
+		t.Fatalf("the good token once the mount holds the root: %v", err)
+	}
+	if err := call(good, true); err != nil {
+		t.Fatalf("the forwarded good token once the mount holds the root: %v", err)
+	}
+	if ce, ok := controlplane.AsCredentialError(call(changed, false)); !ok || ce.Reason != controlplane.RejectUnknownOrRevoked {
+		t.Fatal("the changed record was not refused as bad once the node could check it")
 	}
 }
 
