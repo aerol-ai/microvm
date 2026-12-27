@@ -11,6 +11,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // #2058: a binding read that a lifecycle boundary crossed is no answer for
@@ -171,4 +172,47 @@ func TestEgressAuditBindingWaitsForTheClusterClient(t *testing.T) {
 	if n := len(sink.Events()); n != 1 {
 		t.Fatalf("%d records written after the cluster was attached, want 1", n)
 	}
+}
+
+// TestEgressAuditBindingPendingClusterKeepsItsChecks pins where the Noop
+// check of #2058 sits in resolveAuditBinding (#2409 review):
+//   - cluster on, still the Noop: a sandbox with an open cut-off journal
+//     row is bound by the row, which is read first; without a row the
+//     record is pending (503) in every error window, never leased "not
+//     owned" (401);
+//   - cluster off: the Noop is the real client, the store answers, and
+//     nothing is pending: a live row is accepted, no row is stale.
+func TestEgressAuditBindingPendingClusterKeepsItsChecks(t *testing.T) {
+	ctx := context.Background()
+	t.Run("cluster on, a journal row under the Noop", func(t *testing.T) {
+		svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+		svc.cfg.EnableCluster = true
+		svc.AttachCluster(cluster.NewNoop("node-a", "http://node-a", ""))
+		holdID(t, st, "sb-cut", "inc-cut")
+		if err := svc.validateEgressAuditBinding(ctx, "sb-cut", "inc-cut"); err != nil {
+			t.Fatalf("an open journal row: err = %v, want the record accepted (the journal is read first)", err)
+		}
+		for round := range 3 {
+			if err := svc.validateEgressAuditBinding(ctx, "sb-other", "inc-1"); !errors.Is(err, errAuditIngestClusterPending) || errors.Is(err, errAuditIngestBindingStale) {
+				t.Fatalf("no journal row, round %d: err = %v, want errAuditIngestClusterPending", round, err)
+			}
+			endReadErrorWindow(svc, "sb-other")
+		}
+	})
+	t.Run("cluster off, the Noop attached", func(t *testing.T) {
+		svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+		svc.cfg.EnableCluster = false
+		svc.AttachCluster(cluster.NewNoop("standalone", "", ""))
+		if err := st.Create(ctx, &models.Sandbox{
+			ID: "sb-local", Image: "wasm", Status: models.SandboxStatusStarted, AuditIncarnationID: "inc-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.validateEgressAuditBinding(ctx, "sb-local", "inc-1"); err != nil {
+			t.Fatalf("a live row: err = %v, want the record accepted", err)
+		}
+		if err := svc.validateEgressAuditBinding(ctx, "sb-missing", "inc-1"); !errors.Is(err, errAuditIngestBindingStale) {
+			t.Fatalf("no row: err = %v, want errAuditIngestBindingStale (401), never pending", err)
+		}
+	})
 }
