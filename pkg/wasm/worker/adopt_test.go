@@ -197,14 +197,16 @@ func TestSupervisorStartsInItsCgroup(t *testing.T) {
 
 // TestFindWorkers reads modes and sockets off command lines and holds each
 // process; processes that are gone are left out, and a non-worker is a
-// stray with no socket.
+// stray with no socket. A socket counts only when the process is the one
+// listening on it: one named by a process that is not (a rewritten command
+// line), or that does not answer, is only Claimed.
 func TestFindWorkers(t *testing.T) {
 	root := t.TempDir()
 	cgDir := filepath.Join(root, "aerolvm-wasm")
 	if err := os.MkdirAll(cgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cgDir, "cgroup.procs"), []byte("10\n11\n12\n13\n14\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(cgDir, "cgroup.procs"), []byte("10\n11\n12\n13\n14\n15\n16\n17\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cmdlines := map[int][]string{
@@ -213,9 +215,24 @@ func TestFindWorkers(t *testing.T) {
 		12: {"/bin/sh"},
 		// 13 has no cmdline (exited); 14 cannot be opened.
 		14: {"/usr/local/bin/sandboxd", WorkerFlag, "/run/x.sock"},
+		// 15 and 16 name sockets 10 and 11 listen on; 17 names one no
+		// process answers on.
+		15: {"/usr/local/bin/sandboxd", WorkerFlag, "/run/sandboxd/wasm/sb-a/worker.sock"},
+		16: {"/usr/local/bin/sandboxd", ResidentHostFlag, "/run/sandboxd/wasm/resident/abc-256mb.sock"},
+		17: {"/usr/local/bin/sandboxd", WorkerFlag, "/run/sandboxd/wasm/sb-gone/worker.sock"},
 	}
-	oldCmd, oldOpen := workerCmdline, openWorkerPID
-	t.Cleanup(func() { workerCmdline, openWorkerPID = oldCmd, oldOpen })
+	listeners := map[string]int{
+		"/run/sandboxd/wasm/sb-a/worker.sock":        10,
+		"/run/sandboxd/wasm/resident/abc-256mb.sock": 11,
+	}
+	oldCmd, oldOpen, oldListener := workerCmdline, openWorkerPID, socketListener
+	t.Cleanup(func() { workerCmdline, openWorkerPID, socketListener = oldCmd, oldOpen, oldListener })
+	socketListener = func(socket string) (int, error) {
+		if pid, ok := listeners[socket]; ok {
+			return pid, nil
+		}
+		return 0, syscall.ECONNREFUSED
+	}
 	workerCmdline = func(pid int) ([]string, error) {
 		if argv, ok := cmdlines[pid]; ok {
 			return argv, nil
@@ -232,8 +249,8 @@ func TestFindWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(found) != 3 {
-		t.Fatalf("found %d, want 3: %+v", len(found), found)
+	if len(found) != 6 {
+		t.Fatalf("found %d, want 6: %+v", len(found), found)
 	}
 	byPID := map[int]FoundWorker{}
 	for _, f := range found {
@@ -245,8 +262,22 @@ func TestFindWorkers(t *testing.T) {
 	if w := byPID[11]; !w.Resident || w.Socket != "/run/sandboxd/wasm/resident/abc-256mb.sock" {
 		t.Fatalf("resident host = %+v", w)
 	}
-	if w := byPID[12]; w.Socket != "" || w.Proc == nil {
+	if w := byPID[12]; w.Socket != "" || w.Claimed != "" || w.Proc == nil {
 		t.Fatalf("stray = %+v", w)
+	}
+	for _, pid := range []int{10, 11} {
+		if w := byPID[pid]; w.Claimed != "" {
+			t.Fatalf("a worker on its own socket = %+v", w)
+		}
+	}
+	for pid, claimed := range map[int]string{
+		15: "/run/sandboxd/wasm/sb-a/worker.sock",
+		16: "/run/sandboxd/wasm/resident/abc-256mb.sock",
+		17: "/run/sandboxd/wasm/sb-gone/worker.sock",
+	} {
+		if w := byPID[pid]; w.Socket != "" || w.Resident || w.Claimed != claimed || w.Proc == nil {
+			t.Fatalf("pid %d names %s, which it does not listen on: found %+v, want it only Claimed", pid, claimed, w)
+		}
 	}
 	// An unreadable cgroup is an error, not an empty list.
 	if err := os.Remove(filepath.Join(cgDir, "cgroup.procs")); err != nil {

@@ -377,13 +377,21 @@ func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 		report.Stopped++
 		// A worker with no socket, or one outside the driver's dirs, ran no
 		// sandbox of this node's: no mark. A resident host this driver will
-		// not take back did.
-		if f.Resident {
+		// not take back did, and so may a process that names a socket it
+		// does not listen on.
+		switch {
+		case f.Resident:
 			d.refusedResidentHostStopped(f.Socket, killed)
+		case f.Claimed != "":
+			d.unprovenWorkerStopped(f.Claimed, killed)
 		}
 	}
 	for _, f := range found {
 		switch {
+		case f.Claimed != "":
+			// Never taken back on the socket it names: that socket's real
+			// worker, found too, is (worker.FoundWorker.Claimed).
+			stop(f, "it does not listen on the socket its command line names")
 		case f.Socket == "":
 			stop(f, "not a worker")
 		case f.Resident:
@@ -988,7 +996,25 @@ func firstNonEmpty(values ...string) string {
 // driver adopted and stopped itself (worker.AdoptedWorkerEnd), in the spill
 // folder a resident host has, the one named for its socket.
 func (d *Driver) refusedResidentHostStopped(socket string, killed bool) {
-	end := worker.AdoptedWorkerEnd(killed, worker.SpillLabel(context.Background(), socket))
+	d.nodeWorkerEnd(worker.AdoptedWorkerEnd(killed, worker.SpillLabel(context.Background(), socket)),
+		"wasm adopt: a resident host not taken back ended without writing the egress records it held; records of this node's sandboxes may be missing", socket)
+}
+
+// unprovenWorkerStopped marks the end of a process boot adoption stopped
+// because its command line names a socket it does not listen on
+// (worker.FoundWorker.Claimed). That socket is another worker's, or none,
+// so nothing says which sandboxes the process served: a loss is the
+// node's gap, as a refused resident host's is. Its end is read from the
+// kill alone; the stop file in the folder the socket names is that
+// socket's worker's, not this process's, and is left alone.
+func (d *Driver) unprovenWorkerStopped(claimed string, killed bool) {
+	d.nodeWorkerEnd(worker.AdoptedWorkerEnd(killed),
+		"wasm adopt: a process in the workers' group that does not listen on the socket it names was killed; records of this node's sandboxes may be missing", claimed)
+}
+
+// nodeWorkerEnd writes a worker's end as the node's gap (no sandbox), when
+// it is one.
+func (d *Driver) nodeWorkerEnd(end worker.WorkerEnd, msg, socket string) {
 	if end == "" {
 		return
 	}
@@ -996,8 +1022,7 @@ func (d *Driver) refusedResidentHostStopped(socket string, killed bool) {
 	note := d.workerGap
 	d.mu.Unlock()
 	if d.logger != nil {
-		d.logger.Warn("wasm adopt: a resident host not taken back ended without writing the egress records it held; records of this node's sandboxes may be missing",
-			"socket", socket, "cause", string(end))
+		d.logger.Warn(msg, "socket", socket, "cause", string(end))
 	}
 	if note != nil {
 		note("", string(end))

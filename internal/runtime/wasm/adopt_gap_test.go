@@ -356,15 +356,19 @@ func TestAdoptedWorkerGetsTheSpecItStartedWith(t *testing.T) {
 // kill, or its stop file) the node gets one mark with no sandbox: the
 // sandboxes it served are only in their records, read later. A worker that
 // ran no sandbox of this node's (no socket, or one outside the run dir)
-// gets none, nor does a host whose last write landed.
+// gets none, nor does a host whose last write landed. A process that names
+// a socket it does not listen on is taken back as nothing, and its kill is
+// the node's mark too.
 func TestRefusedResidentHostIsANodeGap(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		killed   bool
-		stopFile string
-		resident bool
-		outside  bool
-		want     []string
+		name       string
+		killed     bool
+		stopFile   string
+		resident   bool
+		outside    bool
+		claimed    bool // found only as Claimed
+		perSandbox bool
+		want       []string
 	}{
 		{name: "a refused resident host, killed", resident: true, killed: true, want: []string{":killed"}},
 		{name: "a refused resident host, killed in its last write", resident: true, killed: true, stopFile: auditlog.WorkerStopWriting, want: []string{":killed_writing"}},
@@ -372,15 +376,25 @@ func TestRefusedResidentHostIsANodeGap(t *testing.T) {
 		{name: "a refused resident host whose last write landed", resident: true, killed: true, stopFile: auditlog.WorkerStopDone},
 		{name: "a refused resident host that exited by itself", resident: true},
 		{name: "a worker outside the run dir, killed", outside: true, killed: true},
+		// A process that names a socket it does not listen on
+		// (worker.FoundWorker.Claimed) served sandboxes nothing says. Its
+		// end is read from the kill alone: the stop file in the folder the
+		// socket names is the real host's, and stays for its own stop.
+		{name: "a process naming a resident host's socket it does not listen on, killed", claimed: true, killed: true, stopFile: auditlog.WorkerStopWriting, want: []string{":killed"}},
+		{name: "a process naming a resident host's socket it does not listen on, exited by itself", claimed: true, stopFile: auditlog.WorkerStopDraining},
+		{name: "a process naming a sandbox's socket it does not listen on, killed", claimed: true, perSandbox: true, killed: true, want: []string{":killed"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spill := t.TempDir()
 			t.Setenv("SB_AUDIT_SPILL_DIR", spill)
-			d, _, res, clients := adoptDriver(t, true)
+			d, per, res, clients := adoptDriver(t, true)
 			res.refuse = true
 			sock := d.residentSocketPath(residentBucketID("", "dig", 128), 0)
 			if tc.outside {
 				sock = filepath.Join(t.TempDir(), "elsewhere.sock")
+			}
+			if tc.perSandbox {
+				sock = d.workerSocketPath("sb-b")
 			}
 			clients[sock] = &socketClient{loaded: map[string]bool{"": true}}
 			if tc.stopFile != "" {
@@ -392,15 +406,24 @@ func TestRefusedResidentHostIsANodeGap(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			withFound(t, []worker.FoundWorker{{PID: 9, Resident: tc.resident, Socket: sock, Proc: &heldProc{pid: 9}}}, nil)
+			f := worker.FoundWorker{PID: 9, Resident: tc.resident, Socket: sock, Proc: &heldProc{pid: 9}}
+			if tc.claimed {
+				f = worker.FoundWorker{PID: 9, Claimed: sock, Proc: &heldProc{pid: 9}}
+			}
+			withFound(t, []worker.FoundWorker{f}, nil)
 			stopsKilling(t, tc.killed)
 			marks := &gapMarks{}
 			d.SetWorkerGapRecorder(marks.note)
-			if r := d.AdoptWorkers(context.Background()); r.Stopped != 1 {
-				t.Fatalf("AdoptWorkers = %+v", r)
+			if r := d.AdoptWorkers(context.Background()); r.Stopped != 1 || r.ResidentHosts != 0 || r.Workers != 0 || len(res.adopted) != 0 || len(per.adopted) != 0 {
+				t.Fatalf("AdoptWorkers = %+v (resident hosts taken %v, workers %v)", r, res.adopted, per.adopted)
 			}
 			if got := marks.list(); !slices.Equal(got, tc.want) {
 				t.Fatalf("marks %v, want %v", got, tc.want)
+			}
+			if tc.claimed && tc.stopFile != "" {
+				if _, err := os.Lstat(filepath.Join(spill, worker.SpillLabel(context.Background(), sock), tc.stopFile)); err != nil {
+					t.Fatalf("the real host's stop file was read away: %v", err)
+				}
 			}
 		})
 	}
