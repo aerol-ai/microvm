@@ -151,18 +151,9 @@ func endSupervisor(t *testing.T, modes ...string) (*Supervisor, *endNotes, strin
 		t.Fatal(err)
 	}
 	// A child that ends by itself right after it says it is ready
-	// ("selfkill", "panic") can lose that byte: its watch closes the ready
-	// pipe when it sees the exit, which can come before the poller hands
-	// the byte to the waiting read, and the read then fails. So the first
-	// child's end stands in for its ready: done closes only after the
-	// watch noted the end.
-	sup.mu.Lock()
-	first := sup.slots["sb-end"]
-	sup.mu.Unlock()
-	select {
-	case <-first.ready:
-	case <-first.done:
-	case <-time.After(20 * time.Second):
+	// ("selfkill", "panic") still gets its ready read: the watch waits for
+	// the byte ahead of the pipe's end (awaitReadyWatch).
+	if !readyWithin(sup.Ready("sb-end"), 20*time.Second) {
 		t.Fatalf("the %s child never said it was ready", modes[0])
 	}
 	return sup, notes, sock
@@ -329,5 +320,201 @@ func TestSupervisorStopWaitsForTheWatchsNote(t *testing.T) {
 	}
 	if n := notes.Load(); n != 1 {
 		t.Fatalf("noted %d times, want once", n)
+	}
+}
+
+// TestSupervisorNotesNoEndBeforeReady (#2379 review): a worker that ends
+// before it says it serves held nothing, so its end is not noted, however
+// often the respawn loop repeats it. One that says it serves and then
+// ends is noted every time, even when it exits right after the byte: the
+// watch reads the byte ahead of the pipe's end. A worker Stop has to kill
+// before it serves is not noted either.
+func TestSupervisorNotesNoEndBeforeReady(t *testing.T) {
+	const starts = 50
+	for _, tc := range []struct {
+		name   string
+		script string
+		served bool
+		// stop: Stop it once it runs, rather than let it loop.
+		stop bool
+	}{
+		{name: "fails at its start", script: "exit 1"},
+		{name: "says it serves, then fails", script: `printf x >&"$` + ReadyFDEnv + `"; exit 1`, served: true},
+		{name: "ignores SIGTERM before it serves; Stop kills it", script: "trap '' TERM; while :; do sleep 0.05; done", stop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var spawns atomic.Int64
+			sup := NewSupervisor(func(ctx context.Context, socketPath string) (*exec.Cmd, error) {
+				spawns.Add(1)
+				return exec.Command("/bin/sh", "-c", tc.script), nil
+			})
+			var notes, crashed atomic.Int64
+			sup.SetEndObserver(func(_ string, end WorkerEnd) {
+				notes.Add(1)
+				if end == WorkerEndCrashed {
+					crashed.Add(1)
+				}
+			})
+			if err := sup.Ensure(context.Background(), "sb-loop", shortTempDir(t)+"/s.sock"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.stop {
+				time.Sleep(100 * time.Millisecond)
+				killed := workerStopKilled.Value()
+				if err := sup.Stop("sb-loop"); err != nil {
+					t.Fatalf("Stop: %v", err)
+				}
+				if workerStopKilled.Value() == killed {
+					t.Fatal("Stop did not have to kill the shell")
+				}
+				if n := notes.Load(); n != 0 {
+					t.Fatalf("a worker killed before it served gave %d notes, want 0", n)
+				}
+				return
+			}
+			// exited respawns at once: let it start this many workers.
+			deadline := time.Now().Add(20 * time.Second)
+			for spawns.Load() < starts && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if err := sup.Stop("sb-loop"); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			n, s := notes.Load(), spawns.Load()
+			if s < starts {
+				t.Fatalf("only %d starts in 20s", s)
+			}
+			if !tc.served {
+				if n != 0 {
+					t.Fatalf("%d starts that never served gave %d notes, want 0", s, n)
+				}
+				return
+			}
+			// Every end is noted but the last, which Stop's SIGTERM may end
+			// before the shell exits by itself (sh dies of it: no mark).
+			if n < s-1 || n > s || crashed.Load() != n {
+				t.Fatalf("%d starts that served gave %d notes (%d crashed), want %d or %d, all crashed", s, n, crashed.Load(), s-1, s)
+			}
+		})
+	}
+}
+
+// TestSupervisorKeepsAReadyByteReadLate: a worker that says it serves and
+// dies at once can be reaped before its ready watcher reads the byte. The
+// byte must still count: dropped, the crash of a worker that served would
+// read as an end before it served, with no mark. The watcher here starts
+// its read only once the worker is reaped.
+func TestSupervisorKeepsAReadyByteReadLate(t *testing.T) {
+	prevWatcher, prevWait := readyWatcher, readyEOFWait
+	// Only the late read is under test: no bound may fire on a slow box.
+	readyEOFWait = 10 * time.Second
+	t.Cleanup(func() { readyWatcher, readyEOFWait = prevWatcher, prevWait })
+	started := make(chan *exec.Cmd, 64)
+	readyWatcher = func(r *os.File, ready chan struct{}) {
+		cmd := <-started
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+			if syscall.Kill(cmd.Process.Pid, 0) == syscall.ESRCH {
+				break
+			}
+		}
+		// The watch reaps, then acts on the pipe at once: give it time to.
+		time.Sleep(50 * time.Millisecond)
+		watchReady(r, ready)
+	}
+	sup := NewSupervisor(func(ctx context.Context, socketPath string) (*exec.Cmd, error) {
+		cmd := exec.Command("/bin/sh", "-c", `printf x >&"$`+ReadyFDEnv+`"; exit 1`)
+		started <- cmd
+		return cmd, nil
+	})
+	notes := make(chan WorkerEnd, 64)
+	sup.SetEndObserver(func(_ string, end WorkerEnd) { notes <- end })
+	if err := sup.Ensure(context.Background(), "sb-late", shortTempDir(t)+"/s.sock"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sup.Stop("sb-late") }()
+	select {
+	case end := <-notes:
+		if end != WorkerEndCrashed {
+			t.Fatalf("noted %q, want %q", end, WorkerEndCrashed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a worker that wrote its ready byte, then crashed, was not noted: its byte was lost")
+	}
+}
+
+// TestAwaitReadyWatch: the watch waits for the ready watcher to read up to
+// the pipe's end, so a byte written before the end counts, and a pipe some
+// other process keeps open holds the watch for readyEOFWait at most.
+func TestAwaitReadyWatch(t *testing.T) {
+	if readyEOFWait != time.Second {
+		t.Fatalf("readyEOFWait = %v, want 1s: a Stop of a worker that handed its pipe on waits this long", readyEOFWait)
+	}
+	prev := readyEOFWait
+	readyEOFWait = 100 * time.Millisecond
+	t.Cleanup(func() { readyEOFWait = prev })
+	for _, tc := range []struct {
+		name        string
+		act         func(w *os.File)
+		neverServed bool
+		atLeast     time.Duration
+	}{
+		{name: "a byte, then the end", act: func(w *os.File) { _, _ = w.Write([]byte{1}); _ = w.Close() }},
+		{name: "the end alone", act: func(w *os.File) { _ = w.Close() }, neverServed: true},
+		{name: "a pipe still held", act: func(*os.File) {}, neverServed: true, atLeast: 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			st := &slotState{readyR: r, ready: make(chan struct{}), readyDone: make(chan struct{})}
+			go func() {
+				watchReady(r, st.ready)
+				close(st.readyDone)
+			}()
+			tc.act(w)
+			start := time.Now()
+			back := make(chan struct{})
+			go func() {
+				st.awaitReadyWatch()
+				close(back)
+			}()
+			select {
+			case <-back:
+			case <-time.After(5 * time.Second):
+				_ = r.Close() // let the watcher go
+				t.Fatal("awaitReadyWatch did not return within 5s")
+			}
+			if took := time.Since(start); took < tc.atLeast {
+				t.Fatalf("awaitReadyWatch took %v, want at least %v", took, tc.atLeast)
+			}
+			if got := st.neverServed(); got != tc.neverServed {
+				t.Fatalf("neverServed = %v, want %v", got, tc.neverServed)
+			}
+		})
+	}
+	if got := (&slotState{}).neverServed(); got {
+		t.Fatal("a worker with no ready pipe read as never served")
+	}
+}
+
+// TestStopNotesAQuarantineItTookTheSlotOf: the reaper marks a slot
+// quarantined before it kills the worker. A Stop that takes the slot in
+// between notes the end itself, and still as "quarantined".
+func TestStopNotesAQuarantineItTookTheSlotOf(t *testing.T) {
+	sup, notes, _ := endSupervisor(t, "ignore")
+	sup.mu.Lock()
+	sup.slots["sb-end"].quarantined = true
+	sup.mu.Unlock()
+	before := endCount(WorkerEndQuarantined)
+	if err := sup.Stop("sb-end"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, got := notes.list(); len(got) != 1 || got[0] != WorkerEndQuarantined {
+		t.Fatalf("noted %v, want [quarantined]", got)
+	}
+	if got := endCount(WorkerEndQuarantined) - before; got != 1 {
+		t.Fatalf("quarantined count rose by %d, want 1", got)
 	}
 }

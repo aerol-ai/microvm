@@ -152,8 +152,10 @@ func nodeNotes(n reviewNode, witnessed bool) string {
 		notes = append(notes, fmt.Sprintf("%d re-sent or overlapping %s", n.UnreachedBatches, plural(int64(n.UnreachedBatches), "batch", "batches")))
 	}
 	if n.PossibleGaps > 0 {
-		notes = append(notes, fmt.Sprintf("%d WASM %s ended without writing the egress records %s held: records may be missing, count unknown",
-			n.PossibleGaps, plural(n.PossibleGaps, "worker", "workers"), plural(n.PossibleGaps, "it", "they")))
+		// One mark per sandbox a worker served, at most one a minute: a
+		// count of marks, not of workers.
+		notes = append(notes, fmt.Sprintf("%d worker_stopped %s: a WASM worker ended without writing the egress records it held; records may be missing, count unknown",
+			n.PossibleGaps, plural(n.PossibleGaps, "mark", "marks")))
 	}
 	for _, w := range n.Warnings {
 		// The no-witness caveat is said once, in the header.

@@ -857,6 +857,10 @@ func TestReviewCountsLostRecords(t *testing.T) {
 			if has := strings.Contains(notes, "count unknown"); has != (tc.possible > 0) {
 				t.Fatalf("notes %q: a possible-gap note %v, want %v", notes, has, tc.possible > 0)
 			}
+			// It counts marks (one per sandbox a worker served), not workers.
+			if tc.possible > 0 && !strings.Contains(notes, fmt.Sprintf("%d worker_stopped mark", tc.possible)) {
+				t.Fatalf("notes %q do not count %d worker_stopped marks", notes, tc.possible)
+			}
 			var csv bytes.Buffer
 			writeAccessReviewCSV(&csv, r)
 			if has := strings.Contains(csv.String(), fmt.Sprintf("possible_gaps=%d", tc.possible)); has != (tc.possible > 0) {
