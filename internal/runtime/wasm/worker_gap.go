@@ -26,7 +26,7 @@ var workerGapMarksSkipped = expvar.NewInt("aerolvm_wasm_worker_gap_marks_skipped
 var workerGapClock = time.Now
 
 // workerGapPruneAt is how many sandboxes or workers the mark limit keeps
-// before it drops the ones past workerGapMarkEvery.
+// before it first drops the ones past workerGapMarkEvery.
 const workerGapPruneAt = 1024
 
 // workerEndObserver is the part of worker.Supervisor that reports a worker
@@ -80,14 +80,17 @@ func (d *Driver) workerEnded(key string, end worker.WorkerEnd) {
 	skipped := 0
 	if note != nil {
 		for _, id := range served {
-			if !d.gapMarks.take(id, now) {
+			if !d.gapMarks.take(id, now, nil) {
 				skipped++
 				continue
 			}
 			mark = append(mark, id)
 		}
 	}
-	logIt := d.gapLogs.take(key, now)
+	// A worker's count of ends not logged goes with its log entry, so a
+	// node whose workers come and go keeps none for a worker that is gone.
+	// Those ends are still in aerolvm_wasm_worker_ended_undrained_total.
+	logIt := d.gapLogs.take(key, now, d.forgetUnlogged)
 	var unlogged int
 	if logIt {
 		unlogged = d.gapUnlogged[key]
@@ -110,28 +113,50 @@ func (d *Driver) workerEnded(key string, end worker.WorkerEnd) {
 	}
 }
 
+// forgetUnlogged drops a worker's count of ends not logged. Under d.mu.
+func (d *Driver) forgetUnlogged(key string) {
+	delete(d.gapUnlogged, key)
+}
+
 // gapLimit lets one event through per name per workerGapMarkEvery. Under
 // the driver's mu.
-type gapLimit map[string]time.Time
+type gapLimit struct {
+	last map[string]time.Time
+	// A prune scans the whole map under d.mu. Once a mass crash put more
+	// fresh names in it than workerGapPruneAt, a prune on every take made
+	// n takes cost O(n²). So take prunes when the map has doubled since the
+	// last prune (pruneAt), which costs O(1) a take amortised, or when a
+	// window has passed since it (lastPrune), so names past it do not stay
+	// long once the crashes stop: at most one full scan a minute.
+	pruneAt   int
+	lastPrune time.Time
+	// scanned counts the names prunes visited; a test bounds it.
+	scanned int
+}
 
 // take reports whether name may have an event at now, and if so counts
-// it. Names past the window are dropped once the map grows, so it holds
-// about as many names as had an event in the last minute.
-func (l *gapLimit) take(name string, now time.Time) bool {
-	if *l == nil {
-		*l = make(gapLimit)
+// it. A prune drops the names past their window and calls dropped, when
+// set, with each, so the caller can drop what it keeps under that name.
+func (l *gapLimit) take(name string, now time.Time, dropped func(name string)) bool {
+	if l.last == nil {
+		l.last = make(map[string]time.Time)
 	}
-	if last, ok := (*l)[name]; ok && now.Sub(last) < workerGapMarkEvery {
+	if last, ok := l.last[name]; ok && now.Sub(last) < workerGapMarkEvery {
 		return false
 	}
-	if len(*l) >= workerGapPruneAt {
-		for n, last := range *l {
+	if len(l.last) >= workerGapPruneAt && (len(l.last) >= l.pruneAt || now.Sub(l.lastPrune) >= workerGapMarkEvery) {
+		for n, last := range l.last {
+			l.scanned++
 			if now.Sub(last) >= workerGapMarkEvery {
-				delete(*l, n)
+				delete(l.last, n)
+				if dropped != nil {
+					dropped(n)
+				}
 			}
 		}
+		l.pruneAt, l.lastPrune = 2*len(l.last), now
 	}
-	(*l)[name] = now
+	l.last[name] = now
 	return true
 }
 

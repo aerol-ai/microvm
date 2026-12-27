@@ -83,7 +83,8 @@ type Driver struct {
 	// worker key, the sandbox Destroy is stopping that worker for
 	// (worker_gap.go, #2335). gapMarks and gapLogs hold when each sandbox
 	// last got a mark and each worker a log line, and gapUnlogged the
-	// ends since a worker's last line (one per minute each). All under mu.
+	// ends since a worker's last line (one per minute each); gapUnlogged
+	// keeps only workers gapLogs holds. All under mu.
 	workerGap   func(sandboxID, cause string)
 	destroying  map[string]string
 	gapMarks    gapLimit

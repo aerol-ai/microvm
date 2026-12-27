@@ -406,8 +406,8 @@ func osThreads() int {
 // file on a FUSE mount whose server never answers FLUSH. sandboxd closing
 // it on the request's thread would wait for good, one thread per request,
 // and each stuck request would keep its in-flight slot. Every call returns
-// at once, sandboxd's thread count stays flat, and the worker is
-// quarantined.
+// at once, only the reaper's one close waits at the server, and the worker
+// is quarantined.
 func TestFuseFileFromWorkerHoldsNoSandboxdThread(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to mount FUSE")
@@ -440,6 +440,13 @@ func TestFuseFileFromWorkerHoldsNoSandboxdThread(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ul.Close()
+	const n = 60
+	// The worker holds its answers until all n requests are in. Every call
+	// has then passed the quarantine check and gets the file, so a thread
+	// held per file would show n times, not only for the few calls that
+	// beat the quarantine.
+	var arrived atomic.Int32
+	allIn := make(chan struct{})
 	go func() {
 		for {
 			c, err := ul.Accept()
@@ -453,6 +460,13 @@ func TestFuseFileFromWorkerHoldsNoSandboxdThread(t *testing.T) {
 				} else {
 					closeFiles(files)
 				}
+				if arrived.Add(1) == n {
+					close(allIn)
+				}
+				select {
+				case <-allIn:
+				case <-time.After(5 * time.Second):
+				}
 				body, _ := encodePayload(guestListenerResult{Host: workerfence.GuestListenHost, Port: 1})
 				_ = writeFrameFiles(c, Envelope{Type: MsgOK, Payload: body, FDPaths: []string{guestListenerFDName}}, []*os.File{file})
 				_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
@@ -461,7 +475,6 @@ func TestFuseFileFromWorkerHoldsNoSandboxdThread(t *testing.T) {
 		}
 	}()
 	before := osThreads()
-	const n = 30
 	done := make(chan error, n)
 	for range n {
 		go func() {
@@ -482,22 +495,24 @@ wait:
 			break wait
 		}
 	}
+	// Give a close started on a goroutine of its own time to reach the
+	// server before counting.
+	time.Sleep(200 * time.Millisecond)
+	waiting := flushes.Load()
 	after := osThreads()
-	t.Logf("%d/%d calls returned (%d refused as quarantined); FLUSH waiting at the stalled server: %d; threads %d -> %d", returned, n, quarantine, flushes.Load(), before, after)
+	t.Logf("%d/%d calls returned (%d refused as quarantined); FLUSH waiting at the stalled server: %d; threads %d -> %d", returned, n, quarantine, waiting, before, after)
 	abort()
 	if returned != n {
 		t.Fatalf("%d of %d calls never returned", n-returned, n)
 	}
-	// A thread held per call would add one per call (n). The race
-	// detector's runtime starts more threads of its own on a busy machine
-	// (11 -> 28 seen with every call returned), so it gets more room, still
-	// short of n.
-	slack := 8
-	if raceEnabled {
-		slack = 24
-	}
-	if after > before+slack {
-		t.Fatalf("threads went from %d to %d", before, after)
+	// Every close of the file waits at the server, one FLUSH each, so the
+	// FLUSHes waiting are the threads sandboxd holds in a close: the
+	// reaper's one, whatever the number of calls. The process's thread
+	// count is no measure: the Go runtime starts threads by itself when
+	// goroutines block in system calls on a busy box, and keeps them, up
+	// to 30 for these calls (#2393). It is logged above only.
+	if waiting > 1 {
+		t.Fatalf("%d threads wait in a close of the file at the stalled FUSE server, want at most 1 (the reaper's): sandboxd holds a thread per file", waiting)
 	}
 	err = NewClient(sock).ProxyHTTPDialed("sb", 8080, workerfence.GuestListenHost, []int{1}, new(atomic.Int64), new(atomic.Int64), httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
 	if err == nil || !strings.Contains(err.Error(), "quarantined") {
