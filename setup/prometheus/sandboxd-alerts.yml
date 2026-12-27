@@ -1271,6 +1271,39 @@ groups:
           description: "aerolvm_cluster_topology_ok has been 0 for 5 minutes on {{ $labels.instance }}. Either more than 10 live ingress nodes without a declared shard-aware router, or mixed/hybrid roles above 10 live nodes. See /health cluster_topology for the exact reason."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-ingress-topology.md"
 
+  # A node the cell deleted (aerolvm delete node) while it still ran
+  # (internal/cluster/self_deleted.go, #2010). It stopped its sandboxes,
+  # keeps their disks and starts none. Paged: whoever deleted it may not
+  # know it was still running, and its sandboxes are down.
+  - name: sandboxd.cluster-node-deleted
+    interval: 30s
+    rules:
+      - alert: SandboxdClusterNodeDeleted
+        expr: aerolvm_cluster_self_deleted == 1
+        for: 1m
+        labels:
+          severity: critical
+          component: cluster
+        annotations:
+          summary: "a node the cluster deleted is still running; it stopped its sandboxes"
+          description: "{{ $labels.instance }} found that the cluster deleted it (aerolvm delete node) while it still ran. It stopped its sandboxes and starts or creates none; their disks and records stay on the machine. Pod-mode sandboxes, and confidential sandboxes whose disk key lives only in their guest, still run, because a stop would lose their files (aerolvm_cluster_self_deleted_kept_running). Turn the machine off, or reset it and join it again."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeleted"
+      # The note beside that page: the deleted node left sandboxes running
+      # because a stop would lose their files (pod-mode sandboxes, and
+      # confidential ones whose disk key lives only in the guest). No cell
+      # manages them now; someone has to save what they hold before the
+      # machine goes. The gauge is set only on a deleted node.
+      - alert: SandboxdClusterNodeDeletedKeptRunning
+        expr: aerolvm_cluster_self_deleted_kept_running > 0
+        for: 1m
+        labels:
+          severity: warning
+          component: cluster
+        annotations:
+          summary: "a deleted node left sandboxes running, because a stop would lose their files"
+          description: "{{ $labels.instance }} was deleted from the cluster and left {{ $value }} sandboxes running: pod-mode sandboxes, whose stop deletes the pod, and confidential sandboxes whose disk key lives only in the guest. No cell manages them now. Save what they hold, then turn the machine off."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeletedkeptrunning"
+
   # The mass-death brake and the gateways' liveness reports
   # (internal/cluster/brake.go, liveness.go).
   - name: sandboxd.cluster-brake
