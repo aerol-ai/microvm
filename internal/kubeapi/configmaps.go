@@ -72,15 +72,36 @@ func (c *ConfigMap) Value(key string) (string, bool, error) {
 	return v, true, nil
 }
 
-// SetValue puts value under key. The object is sent only by
-// UpdateConfigMap.
-func (c *ConfigMap) SetValue(key, value string) {
+// OnlyKey reports whether key is the one key the ConfigMap may hold: no
+// other key under data, and nothing under binaryData. A pod's mount of the
+// ConfigMap shows a file for each key of both, so a key beside it, or a
+// binaryData one of the same name, is something its writer did not put
+// there.
+func (c *ConfigMap) OnlyKey(key string) bool {
 	data, _ := c.obj["data"].(map[string]any)
-	if data == nil {
-		data = map[string]any{}
-		c.obj["data"] = data
+	for k := range data {
+		if k != key {
+			return false
+		}
 	}
-	data[key] = value
+	binary, _ := c.obj["binaryData"].(map[string]any)
+	return len(binary) == 0
+}
+
+// Immutable reports whether the ConfigMap is marked immutable: the API
+// server then refuses every update of its data, and the mark cannot be
+// taken off.
+func (c *ConfigMap) Immutable() bool {
+	v, _ := c.obj["immutable"].(bool)
+	return v
+}
+
+// SetOnly makes value under key the ConfigMap's whole content: every other
+// data key and all binaryData go. The object is sent only by
+// UpdateConfigMap.
+func (c *ConfigMap) SetOnly(key, value string) {
+	c.obj["data"] = map[string]any{key: value}
+	delete(c.obj, "binaryData")
 }
 
 func configMapPath(namespace, name string) (string, error) {

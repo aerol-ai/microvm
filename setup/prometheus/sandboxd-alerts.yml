@@ -1100,25 +1100,29 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
 
       # The gateways' root (#2004) changed: a signer gateway wrote over a
-      # root ConfigMap that listed anything but the root its signer Secret
-      # holds. Nothing in normal running does that: the root changes only
-      # when the Secret lost it (wiped, or put back from before the root),
-      # or when someone other than the gateways wrote the ConfigMap. Only
-      # "replaced" pages: "first" is a new install's first root. A series is
-      # born at 1, where increase() sees no rise, so the second clause fires
-      # on a new series. Paged at once.
+      # root ConfigMap that held anything but the root its signer Secret
+      # holds, or found one like that and could not write it back (the
+      # foreign gauge: made immutable, say). Nothing in normal running does
+      # either: the root changes only when the Secret lost it (wiped, or put
+      # back from before the root), or when someone other than the gateways
+      # wrote the ConfigMap. Only "replaced" pages: "first" is a new
+      # install's first root. A series is born at 1, where increase() sees
+      # no rise, so the second clause fires on a new series. The foreign
+      # gauge pages for as long as it is up. Paged at once.
       - alert: SandboxdGatewayRootChanged
         expr: |
           sum by (instance) (increase(aerolvm_gateway_root_changes_total{key="replaced"}[15m])) > 0
           or
           count by (instance) (aerolvm_gateway_root_changes_total{key="replaced"} unless aerolvm_gateway_root_changes_total{key="replaced"} offset 15m)
+          or
+          max by (instance) (aerolvm_gateway_roots{key="foreign"}) > 0
         for: 0m
         labels:
           severity: critical
           component: key-custody
         annotations:
           summary: "the gateways' root changed"
-          description: "{{ $labels.instance }} wrote over a root ConfigMap that listed something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote a root into the ConfigMap. Nodes take keys the new root signed once their mount holds it, and none the old root signed. Find who changed the Secret or the ConfigMap."
+          description: "{{ $labels.instance }} found a root ConfigMap that held something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote the ConfigMap. If the gateway wrote it back, each node drops every key a root no longer listed signed, and takes the new root's, once its mount holds the new list (up to about 2 minutes). If it could not (aerolvm_gateway_roots{key=\"foreign\"} is above 0: the ConfigMap is immutable, or the gateways may no longer update it), the list stands, and every node that mounts it takes keys any root it lists signed. Find who changed the Secret or the ConfigMap."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
 
       # A gateway or worker of a remote cell pins no gateway root: its root

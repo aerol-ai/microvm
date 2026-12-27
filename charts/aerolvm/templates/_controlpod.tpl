@@ -199,7 +199,7 @@ containers:
       them refuses a token the workers take. Never the admin token on a
       gateway: that stays a server's alone (above). */}}
       {{- with include "aerolvm.identityEnv" $root }}{{ . | nindent 6 }}{{ end }}
-      {{- with include "aerolvm.gatewayRootEnv" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with and $gateway (include "aerolvm.gatewayRootEnv" $root) }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- range $k, $v := $root.Values.worker.extraEnv }}
       {{- /* A server makes a platform volume's record, from the same
@@ -263,7 +263,7 @@ containers:
       - { name: gateway-api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
       {{- end }}
       {{- with include "aerolvm.identityFileMount" $root }}{{ . | nindent 6 }}{{ end }}
-      {{- with include "aerolvm.gatewayRootMount" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with and $gateway (include "aerolvm.gatewayRootMount" $root) }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditMount" $root }}{{ . | nindent 6 }}{{ end }}
   {{- if $edge }}
   - name: edge
@@ -291,7 +291,7 @@ containers:
   {{- end }}
 volumes:
   {{- with include "aerolvm.identityFileVolume" $root }}{{ . | nindent 2 }}{{ end }}
-  {{- with include "aerolvm.gatewayRootVolume" $root }}{{ . | nindent 2 }}{{ end }}
+  {{- with and $gateway (include "aerolvm.gatewayRootVolume" $root) }}{{ . | nindent 2 }}{{ end }}
   {{- with include "aerolvm.auditVolume" $root }}{{ . | nindent 2 }}{{ end }}
   - { name: etc, emptyDir: {} }
   - { name: state, emptyDir: {} }

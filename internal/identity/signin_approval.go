@@ -138,7 +138,7 @@ func SignSignInApproval(key crypto.Signer, a SignInApproval) ([]byte, error) {
 // VerifySignInApproval checks that signed is a sign-in approval by a key
 // in keys, made for cell (the reader's own), and returns it with the id of
 // the key that signed it. keys must hold only approval keys whose entries
-// the data ring signed. Whether the approval follows the version a reader
+// the gateways' root signed. Whether the approval follows the version a reader
 // holds (base and base hash), and whether the file's bytes match
 // ContentSHA256, are the reader's to check.
 func VerifySignInApproval(keys signing.KeySet, cell string, signed []byte) (SignInApproval, string, error) {

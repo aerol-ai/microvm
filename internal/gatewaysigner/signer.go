@@ -70,7 +70,7 @@ import (
 // rotation passes it, so until then tokens of the new keys fail on them
 // too; at a generation they hold, a reused id with a new key is refused
 // as a conflict (SandboxdGatewayKeysRefused). Both keys are gateway keys
-// the data ring signed: this costs tokens, never trust (#2033).
+// a root the workers pin signed: this costs tokens, never trust (#2033).
 
 // FreshFor is how long a gateway signs with a state after its last good
 // read of the Secret, while reads fail: a short API-server outage does not

@@ -92,9 +92,9 @@ type GuestReleaseResponse struct {
 
 // IdentityTokenSignResponse is the signed token and its claims, which the
 // owner records in its audit log. A remote cell's gateway also sends
-// KeyEntry: the signing key's entry, signed by the data ring
-// (pkg/signedkey), which the worker checks the token with. A server sends
-// none.
+// KeyEntry: the signing key's entry, signed by the gateways' root
+// (pkg/signedkey, #2004), which the worker checks the token with. A
+// server sends none.
 type IdentityTokenSignResponse struct {
 	Token    string               `json:"token"`
 	KeyID    string               `json:"key_id"`

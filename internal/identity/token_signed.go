@@ -106,8 +106,8 @@ func SignTokenRecord(key crypto.Signer, cell string, r TokenRecord) ([]byte, err
 // VerifyTokenRecord checks that signed is a token-record signature by a
 // key in keys over exactly the fields of r, made for cell (the reader's
 // own), and returns the id of the key that signed it (signing.KeyID's
-// form). keys must hold only approval keys whose entries the data ring
-// signed.
+// form). keys must hold only approval keys whose entries the gateways'
+// root signed.
 func VerifyTokenRecord(keys signing.KeySet, cell string, r TokenRecord, signed []byte) (string, error) {
 	if len(signed) == 0 {
 		return "", ErrTokenRecordUnsigned

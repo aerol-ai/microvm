@@ -677,6 +677,47 @@ func TestGatewayMirrorSkipsOtherUses(t *testing.T) {
 	}
 }
 
+// #2004 review: the held keys go with any root that signed one of them.
+// Two roots sign one generation: the mirror keeps both roots' keys, and
+// when either root leaves the pinned list, every held key goes, the other
+// root's too, and the next offer starts from nothing, a lower generation
+// included. A read that brings no entry drops them as well.
+func TestMirrorDropsKeysWhenTheirRootLeaves(t *testing.T) {
+	ringA, ringB := newTestCipher(t), newTestCipher(t)
+	now := time.Unix(1_900_000_000, 0)
+	pinned := []ed25519.PublicKey{testRoot(ringA).Public().(ed25519.PublicKey), testRoot(ringB).Public().(ed25519.PublicKey)}
+	m := &gatewayKeyMirror{roots: func() []ed25519.PublicKey { return pinned }, now: func() time.Time { return now }, triedAt: now}
+	offer := func(entries ...[]byte) uint64 { m.mu.Lock(); defer m.mu.Unlock(); return m.offerLocked(entries) }
+	has := func(k otherKey) bool { _, ok := m.key(k.kid); return ok }
+	a, b, c := newOtherKey(signedkey.GatewayKeyIDBit|1), newOtherKey(signedkey.GatewayKeyIDBit|2), newOtherKey(signedkey.GatewayKeyIDBit|3)
+
+	// Generation 5 in two answers, one per root: the second adds its
+	// key and its root to the held set.
+	offer(entryFor(t, testRoot(ringA), a, 5))
+	offer(entryFor(t, testRoot(ringB), b, 5))
+	if !has(a) || !has(b) {
+		t.Fatal("generation 5 of two roots was not held whole")
+	}
+	dropped := gatewayKeysDropped.Value()
+	pinned = pinned[:1] // root B leaves
+	if got := offer(entryFor(t, testRoot(ringA), c, 2)); got != 2 || !has(c) || has(a) || has(b) {
+		t.Fatalf("after root B left: offer %d, a %v b %v c %v", got, has(a), has(b), has(c))
+	}
+	if gatewayKeysDropped.Value() != dropped+1 {
+		t.Fatal("the drop was not counted")
+	}
+	// A read with no source answering: the check still runs.
+	pinned = nil
+	m.refresh()
+	if gen, _ := m.highest(); gen != 0 || has(c) || gatewayKeysDropped.Value() != dropped+2 {
+		t.Fatalf("a read with no entries kept generation %d", gen)
+	}
+	m.refresh()
+	if gatewayKeysDropped.Value() != dropped+2 {
+		t.Fatal("an empty mirror counted a drop")
+	}
+}
+
 // A customer rotation: the data ring is promoted on the gateways and the
 // workers; the next pass rotates the token key and publishes it. The old
 // key signs for SignLead (gatewaysigner); a worker that read the entries

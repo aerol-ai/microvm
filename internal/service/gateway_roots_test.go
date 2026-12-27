@@ -64,6 +64,9 @@ type rootConfigMap struct {
 	lag     bool
 	mount   string
 	writes  int
+	// immutable is the API server's immutable mark: every update answers
+	// 422, and the gateways cannot take it off.
+	immutable bool
 }
 
 func newRootConfigMap(t *testing.T, ns string) *rootConfigMap {
@@ -94,8 +97,9 @@ func (f *rootConfigMap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	obj := func() map[string]any {
 		return map[string]any{
-			"metadata": map[string]any{"name": "c-gateway-root", "namespace": f.ns, "resourceVersion": strconv.Itoa(f.version)},
-			"data":     map[string]any{gatewaysigner.RootMapKey: f.value},
+			"metadata":  map[string]any{"name": "c-gateway-root", "namespace": f.ns, "resourceVersion": strconv.Itoa(f.version)},
+			"data":      map[string]any{gatewaysigner.RootMapKey: f.value},
+			"immutable": f.immutable,
 		}
 	}
 	switch {
@@ -103,6 +107,8 @@ func (f *rootConfigMap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "down", http.StatusServiceUnavailable)
 	case r.Method == http.MethodGet:
 		_ = json.NewEncoder(w).Encode(obj())
+	case r.Method == http.MethodPut && f.immutable:
+		http.Error(w, `{"kind":"Status","code":422}`, http.StatusUnprocessableEntity)
 	case r.Method == http.MethodPut:
 		var in map[string]any
 		body, _ := io.ReadAll(r.Body)
@@ -309,7 +315,13 @@ func TestRootPublishedOnThePass(t *testing.T) {
 	if mapCount(gatewayRootChanges, "replaced") != replaced+3 {
 		t.Fatal("the root change was not counted once per ConfigMap")
 	}
-	rc.worker.gatewaySigning.mirror = nil
+	// The worker's own mirror, not a fresh one: its next read drops the
+	// set the old root signed and takes the new root's.
+	dropped := gatewayKeysDropped.Value()
+	rc.worker.gatewayMirror().refresh()
+	if gatewayKeysDropped.Value() != dropped+1 {
+		t.Fatal("the worker kept the keys the old root signed")
+	}
 	tok := rc.mustIssue()
 	if _, err := rc.worker.VerifySandboxToken(tok.Token); err != nil {
 		t.Fatalf("a token of the new root's key: %v", err)
@@ -324,6 +336,160 @@ func TestRootPublishedOnThePass(t *testing.T) {
 	gw2.gatewaySigningPass(ctx)
 	if roots := gw2.gatewayRoots(); len(roots) != 1 || !roots[0].Equal(next) {
 		t.Fatalf("the second gateway pins %d roots", len(roots))
+	}
+}
+
+// #2004 review (b): a worker pins every root its ConfigMap lists, up to
+// MaxRoots. Someone who can write the workers' ConfigMap adds their own
+// root F beside the gateways', and the cell serves entries F signed, at a
+// generation far above the gateways'. Until the gateways write their root
+// back, the worker takes F's keys: that is the window the alert pages on.
+// After it, the worker drops every key F signed at its next read, and
+// takes the gateways' lower generation again; it does not keep F's set
+// until a restart, refusing every later generation of the gateways'.
+func TestHeldKeysLeaveWithTheirRoot(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	good := rc.mustIssue()
+	root := rc.cellRoot().Public().(ed25519.PublicKey)
+
+	foreign := testRoot(newTestCipher(t))
+	added := newOtherKey(signedkey.GatewayKeyIDBit | 77)
+	rc.st.setRecord(cluster.GatewayKeys{Generation: 1000, Entries: [][]byte{entryFor(t, foreign, added, 1000)}})
+	rc.workerRoots.set(func(f *rootConfigMap) {
+		f.value = gatewaysigner.FormatRoots([]ed25519.PublicKey{root, foreign.Public().(ed25519.PublicKey)})
+		f.version++
+		f.syncLocked()
+	})
+	addedToken, _, err := sandboxtoken.Sign(added, tokenClaims())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := rc.worker.gatewayMirror()
+	m.refresh()
+	if gen, _ := m.highest(); gen != 1000 {
+		t.Fatalf("with the foreign root listed the worker is at %d, want its 1000", gen)
+	}
+	if _, err := rc.worker.VerifySandboxToken(addedToken); err != nil {
+		t.Fatalf("the window the alert pages on: %v", err)
+	}
+
+	// The gateways write their root back; the worker's mount catches up.
+	gw.gatewaySigningPass(ctx)
+	if got := rc.workerRoots.roots(t); len(got) != 1 || !got[0].Equal(root) {
+		t.Fatal("the gateway did not write its root back")
+	}
+	dropped := gatewayKeysDropped.Value()
+	m.refresh()
+	if gatewayKeysDropped.Value() != dropped+1 {
+		t.Fatal("the keys the foreign root signed were not dropped")
+	}
+	if _, err := rc.worker.VerifySandboxToken(addedToken); !errors.Is(err, sandboxtoken.ErrInvalidSignature) {
+		t.Fatalf("a token of the foreign root's key after its root left: %v", err)
+	}
+	if gen, _ := m.highest(); gen != 1 {
+		t.Fatalf("the worker is at %d, want the gateways' 1 again", gen)
+	}
+	if _, err := rc.worker.VerifySandboxToken(good.Token); err != nil {
+		t.Fatalf("the gateways' token after the drop: %v", err)
+	}
+	// A read with the roots unchanged drops nothing.
+	m.refresh()
+	if gatewayKeysDropped.Value() != dropped+1 {
+		t.Fatal("a read with the same roots dropped the keys again")
+	}
+	// No root at all: every held key goes, and nothing is taken.
+	rc.workerRoots.set(func(f *rootConfigMap) { f.value = ""; f.syncLocked() })
+	m.refresh()
+	if gen, _ := m.highest(); gen != 0 || gatewayKeysDropped.Value() != dropped+2 {
+		t.Fatalf("with no root the worker is at %d", gen)
+	}
+}
+
+// #2004 review (a): a ConfigMap someone made immutable over a foreign list
+// cannot be written back. The gateway reports it from what it read, not
+// from what it wrote: aerolvm_gateway_roots{key="foreign"} stays up while
+// the list stands, a read that fails keeps it, and nothing is counted as
+// replaced until a write lands.
+func TestForeignRootMapReported(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	var logs bytes.Buffer
+	gw.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	if v := mapCount(gatewayRootsGauge, "foreign"); v != 0 {
+		t.Fatalf("foreign = %d on a clean install", v)
+	}
+	root := rc.cellRoot().Public().(ed25519.PublicKey)
+	other := testRoot(newTestCipher(t)).Public().(ed25519.PublicKey)
+	rc.workerRoots.set(func(f *rootConfigMap) {
+		f.value = gatewaysigner.FormatRoots([]ed25519.PublicKey{root, other})
+		f.version++
+		f.immutable = true
+		f.syncLocked()
+	})
+	replaced := mapCount(gatewayRootChanges, "replaced")
+	gw.gatewaySigningPass(ctx)
+	if v := mapCount(gatewayRootsGauge, "foreign"); v != 1 {
+		t.Fatalf("foreign = %d with the list standing", v)
+	}
+	if mapCount(gatewayRootChanges, "replaced") != replaced {
+		t.Fatal("a write that failed was counted as replaced")
+	}
+	if !strings.Contains(logs.String(), "holds something other than this gateway's root") {
+		t.Fatalf("the log does not say the list stands:\n%s", logs.String())
+	}
+	// A read that fails says nothing new: the gauge stays up.
+	rc.workerRoots.set(func(f *rootConfigMap) { f.down = true })
+	gw.gatewaySigningPass(ctx)
+	if v := mapCount(gatewayRootsGauge, "foreign"); v != 1 {
+		t.Fatalf("foreign = %d after a failed read", v)
+	}
+	// The operator makes the ConfigMap again: the next pass writes the
+	// root, counts it, and the gauge comes down.
+	rc.workerRoots.set(func(f *rootConfigMap) { f.down, f.immutable = false, false })
+	gw.gatewaySigningPass(ctx)
+	if v := mapCount(gatewayRootsGauge, "foreign"); v != 0 || mapCount(gatewayRootChanges, "replaced") != replaced+1 {
+		t.Fatalf("foreign = %d after the write, replaced %d", v, mapCount(gatewayRootChanges, "replaced")-replaced)
+	}
+}
+
+// #2004 review: a gateway whose Secret read fails signs on with the state
+// it read last for a while, but publishes no root from it: after a wipe
+// another gateway wrote a new root, and writing the old one back would
+// make the root flap at every pass.
+func TestNoRootPublishWithoutASecretRead(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	other := testRoot(newTestCipher(t)).Public().(ed25519.PublicKey)
+	for _, f := range []*rootConfigMap{rc.roots, rc.workerRoots} {
+		f.set(func(f *rootConfigMap) {
+			f.value = gatewaysigner.FormatRoots([]ed25519.PublicKey{other})
+			f.version++
+			f.syncLocked()
+		})
+	}
+	writes := rc.roots.writes + rc.workerRoots.writes
+	rc.secret.set(func(f *signerSecret) { f.down = true })
+	gw.gatewaySigningPass(ctx)
+	if rc.roots.writes+rc.workerRoots.writes != writes {
+		t.Fatal("a gateway that could not read its Secret wrote its old root")
+	}
+	rc.secret.set(func(f *signerSecret) { f.down = false })
+	gw.gatewaySigningPass(ctx)
+	root := rc.cellRoot().Public().(ed25519.PublicKey)
+	for _, f := range []*rootConfigMap{rc.roots, rc.workerRoots} {
+		if got := f.roots(t); len(got) != 1 || !got[0].Equal(root) {
+			t.Fatalf("the ConfigMap in %s was not written once the read worked", f.ns)
+		}
 	}
 }
 

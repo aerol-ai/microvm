@@ -27,12 +27,15 @@ import (
 // a worker's account has none to these ConfigMaps.
 //
 // The gateways write exactly one root: the one the Secret holds. Every
-// pass makes the list that and nothing else, so a root someone else added
-// lasts one pass. The root changes only when the Secret loses it (wiped,
-// or put back from before the root existed); the old root is then dropped
-// at once, never kept beside the new one: the keys it signed went with
-// the Secret, and may be why the Secret was wiped. Each change is counted
-// (the service's aerolvm_gateway_root_changes_total), and its alert pages:
+// pass makes the ConfigMap that and nothing else, so a root someone else
+// added lasts one pass, if the gateways can write the ConfigMap. The root
+// changes only when the Secret loses it (wiped, or put back from before
+// the root existed); the old root is then dropped at once, never kept
+// beside the new one: the keys it signed went with the Secret, and may be
+// why the Secret was wiped. Each change is counted (the service's
+// aerolvm_gateway_root_changes_total), and so is a ConfigMap that holds
+// anything else and that the gateways could not write back (made
+// immutable, say): aerolvm_gateway_roots{key="foreign"}. Either pages:
 // any change nobody can explain is a security incident.
 //
 // A reader takes a list of up to MaxRoots. This release never writes two;
@@ -154,18 +157,25 @@ func (m *RootMap) String() string { return m.namespace + "/" + m.name }
 
 // RootPublish is what one Publish found and did.
 type RootPublish struct {
-	// Wrote: this call wrote the list.
+	// Read: the ConfigMap was read, so Foreign says what it held.
+	Read bool
+	// Foreign: the ConfigMap as read held something other than root alone
+	// or nothing: another root beside it or in its place, a list no node
+	// can read, another key, any binaryData, or the immutable mark (which
+	// keeps every later root change out). Nothing in normal running does
+	// any of these: a wiped Secret, a Secret put back from before the
+	// root, or a write from someone other than the gateways. It is decided
+	// from the read, not the write, so it is set when the write then
+	// fails too: the ConfigMap then still holds it, and every node that
+	// mounts it takes what a root it lists signed (#2004 review).
+	Foreign bool
+	// Wrote: this call wrote the ConfigMap.
 	Wrote bool
-	// Replaced: the list it wrote over named a root, or was one no node
-	// could read. Nothing in normal running does either: a wiped Secret,
-	// a Secret put back from before the root, or a write from someone
-	// other than the gateways.
-	Replaced bool
 }
 
-// Publish makes the ConfigMap list root and nothing else. A list that is
-// exactly root is left alone; any other is written over, one no node can
-// read included.
+// Publish makes the ConfigMap's whole content root, listed alone. A
+// ConfigMap that holds exactly that is left alone; any other is written
+// over, one no node can read included.
 func (m *RootMap) Publish(ctx context.Context, root ed25519.PublicKey) (RootPublish, error) {
 	if len(root) != ed25519.PublicKeySize {
 		return RootPublish{}, fmt.Errorf("%w: a root of %d bytes", ErrBadRoots, len(root))
@@ -179,15 +189,18 @@ func (m *RootMap) Publish(ctx context.Context, root ed25519.PublicKey) (RootPubl
 	if err == nil {
 		listed, err = ParseRoots(text)
 	}
-	unreadable := err != nil
-	if !unreadable && len(listed) == 1 && listed[0].Equal(root) {
-		return RootPublish{}, nil
+	exact := err == nil && len(listed) == 1 && listed[0].Equal(root)
+	res := RootPublish{Read: true}
+	res.Foreign = err != nil || len(listed) > 0 && !exact || !cm.OnlyKey(RootMapKey) || cm.Immutable()
+	if exact && !res.Foreign {
+		return res, nil
 	}
-	cm.SetValue(RootMapKey, FormatRoots([]ed25519.PublicKey{root}))
+	cm.SetOnly(RootMapKey, FormatRoots([]ed25519.PublicKey{root}))
 	if _, err := m.api.UpdateConfigMap(ctx, m.namespace, m.name, cm); err != nil {
-		return RootPublish{}, classifyRootMap(err)
+		return res, classifyRootMap(err)
 	}
-	return RootPublish{Wrote: true, Replaced: unreadable || len(listed) > 0}, nil
+	res.Wrote = true
+	return res, nil
 }
 
 func classifyRootMap(err error) error {

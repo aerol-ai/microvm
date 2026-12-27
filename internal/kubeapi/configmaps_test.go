@@ -93,7 +93,7 @@ func TestConfigMapReadAndUpdate(t *testing.T) {
 	if v, ok, err := c.Value("roots"); ok || v != "" || err != nil {
 		t.Fatalf("an empty ConfigMap has roots: %q %v %v", v, ok, err)
 	}
-	c.SetValue("roots", "ed25519:AAAA\n")
+	c.SetOnly("roots", "ed25519:AAAA\n")
 	written, err := k.UpdateConfigMap(ctx, "aerolvm", "c-gateway-root", c)
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +105,7 @@ func TestConfigMapReadAndUpdate(t *testing.T) {
 	if md["annotations"].(map[string]any)["helm.sh/resource-policy"] != "keep" || md["labels"] == nil {
 		t.Fatalf("the update dropped the chart's metadata: %v", md)
 	}
-	c.SetValue("roots", "ed25519:BBBB\n")
+	c.SetOnly("roots", "ed25519:BBBB\n")
 	if _, err := k.UpdateConfigMap(ctx, "aerolvm", "c-gateway-root", c); APIErrorCode(err) != http.StatusConflict {
 		t.Fatalf("a stale update = %v, want 409", err)
 	}
@@ -156,5 +156,37 @@ func TestConfigMapErrors(t *testing.T) {
 	}
 	if _, ok, err := c.Value("null"); ok || err != nil {
 		t.Fatal("a null read as a value")
+	}
+}
+
+// #2004 review: a root ConfigMap that holds anything beside its one key, or
+// is immutable, is not what the gateways wrote. SetOnly makes the one key
+// the whole content and keeps the rest of the object.
+func TestConfigMapOnlyKey(t *testing.T) {
+	for name, tc := range map[string]struct {
+		obj       map[string]any
+		only, imm bool
+	}{
+		"no data":                  {obj: map[string]any{}, only: true},
+		"the key alone":            {obj: map[string]any{"data": map[string]any{"roots": "x"}}, only: true},
+		"another key":              {obj: map[string]any{"data": map[string]any{"roots": "x", "more": "y"}}},
+		"another key alone":        {obj: map[string]any{"data": map[string]any{"more": "y"}}},
+		"binaryData of the key":    {obj: map[string]any{"binaryData": map[string]any{"roots": "eA=="}}},
+		"binaryData beside it":     {obj: map[string]any{"data": map[string]any{"roots": "x"}, "binaryData": map[string]any{"b": "eA=="}}},
+		"an empty binaryData":      {obj: map[string]any{"data": map[string]any{"roots": "x"}, "binaryData": map[string]any{}}, only: true},
+		"immutable":                {obj: map[string]any{"data": map[string]any{"roots": "x"}, "immutable": true}, only: true, imm: true},
+		"immutable false":          {obj: map[string]any{"immutable": false}, only: true},
+		"immutable, not a boolean": {obj: map[string]any{"immutable": "true"}, only: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := &ConfigMap{obj: tc.obj}
+			if c.OnlyKey("roots") != tc.only || c.Immutable() != tc.imm {
+				t.Fatalf("OnlyKey = %v, Immutable = %v", c.OnlyKey("roots"), c.Immutable())
+			}
+			c.SetOnly("roots", "z")
+			if v, ok, err := c.Value("roots"); !ok || v != "z" || err != nil || !c.OnlyKey("roots") || c.Immutable() != tc.imm {
+				t.Fatalf("after SetOnly: %q %v %v, only %v", v, ok, err, c.OnlyKey("roots"))
+			}
+		})
 	}
 }

@@ -1831,10 +1831,19 @@ it read-only at `/etc/aerolvm/gateway-root` and takes only keys that a root
 it lists signed. A node that finds no root takes no key. It never falls
 back to anything else.
 
-The gateways write exactly one root, the Secret's. If the ConfigMap lists
-anything else (another root added, an old root, or text that does not
-read), the next gateway pass writes the Secret's root over it, and that
-pages ([Gateway root changed](#gateway-root-changed)).
+The chart gives no one else a right to write it. But anyone your cluster
+lets update ConfigMaps in either namespace (a cluster admin, a CI account
+bound to `edit`) can write it too, and so can add a root of their own:
+nodes then take keys that root signed, until the gateways write theirs
+back. Keep that list short.
+
+The gateways write exactly one root, the Secret's. If the ConfigMap holds
+anything else (another root added, an old root, text that does not read,
+another key, or `binaryData`), the next gateway pass writes the Secret's
+root over it, and that pages ([Gateway root changed](#gateway-root-changed)).
+If the gateways cannot write it back (the ConfigMap was made `immutable`,
+or their right to update it was taken away), the alert stays up until it
+is fixed.
 
 **A new install.** The chart makes the ConfigMap empty, so pods start, but
 they hold no root yet. The first gateway pass writes it within 30 seconds
@@ -1866,7 +1875,8 @@ back from a backup taken before the root changed.
    over both ConfigMaps
    ([Gateway root changed](#gateway-root-changed) fires, as expected).
 3. Nodes take the new keys once kubelet updates their mount (up to about
-   2 minutes). Until then they refuse them, and
+   2 minutes), and drop every key the old root signed at the same time.
+   Until then they refuse the new keys, and
    [Gateway keys refused](#gateway-keys-refused) with `unverified` may
    fire for that window. Every token signed before stops working, as after
    any `wiped` reset. Clients ask for new ones.
@@ -1901,24 +1911,48 @@ their own keys with the root in their Secret.
 
 ### Gateway root changed
 
-`SandboxdGatewayRootChanged`: a signer gateway wrote over a root ConfigMap
-that listed something other than the root its signer Secret holds. In
-normal running the root never changes, so one of two things happened:
+`SandboxdGatewayRootChanged`: a signer gateway found a root ConfigMap that
+held something other than the root its signer Secret holds: another root,
+a list it cannot read, another key, `binaryData`, or the `immutable` mark.
+In normal running the root never changes, so one of two things happened:
 
 - The signer Secret lost its root: it was wiped, or put back from a backup
   taken before the root changed. [Gateway signer reset](#gateway-signer-reset)
   fires too. Follow [If the root is lost](#if-the-root-is-lost).
 - Someone other than the gateways wrote the ConfigMap: they added a root,
-  or put in another one. The gateways wrote it back within one pass, but
-  treat this as a security incident. Find who wrote it in the API
-  server's audit log (on EKS you turn audit logging on yourself), and check
-  every Role and ClusterRole that can update ConfigMaps in the gateways'
-  and the workers' namespaces. `aerolvm k8s verify` checks the gateways'
-  own rights.
+  or put in another one. Treat this as a security incident. Until the
+  ConfigMap is right again and each node's mount holds it, every node
+  that mounts it takes keys that any root it lists signed. Find who wrote
+  it in the API server's audit log (on EKS you turn audit logging on
+  yourself), and check every Role and ClusterRole that can update
+  ConfigMaps in the gateways' and the workers' namespaces.
+  `aerolvm k8s verify` checks only the gateways' own rights, and that no
+  other pod of the install holds a Kubernetes API token; it does not
+  check people or other workloads in your cluster.
+
+Then check whether the gateways wrote it back. On a gateway, read
+`aerolvm_gateway_roots{key="foreign"}`:
+
+- 0: the gateway wrote its root back. Once a node's mount holds the new
+  list (up to about 2 minutes), the node drops every key that a root no
+  longer listed signed, and takes the gateways' keys again.
+  `aerolvm_gateway_keys_dropped_total` goes up by one on each node then.
+- Above 0: the gateway could not write it back, so the list stands and the
+  alert stays up. The gateway's log says `the root ConfigMap was not
+  updated` and `holds something other than this gateway's root`. The
+  ConfigMap was made `immutable` (the API server then refuses every
+  update, and the mark cannot be taken off), or the gateways' right to
+  update it was taken away. Delete the ConfigMap and run `helm upgrade`
+  to make it again (for the `immutable` case), or put the chart's Role
+  back. The next gateway pass writes the root, within 30 seconds. If you
+  cannot fix it at once, consider the
+  [emergency stop](#emergency-stop): it stops every node taking gateway
+  keys, so no root in the list is trusted.
 
 Read the ConfigMap with
 `kubectl -n <namespace> get configmap <cluster name>-gateway-root -o yaml`
-in both namespaces. Each must list one line, `ed25519:` and the root.
+in both namespaces. Each must hold one key, `roots`, with one line:
+`ed25519:` and the root.
 
 ### Gateway root missing
 

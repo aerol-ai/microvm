@@ -508,6 +508,11 @@ func TestChartGatewayRoot(t *testing.T) {
 			if env["SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP"] != rootMap || env["SB_CLUSTER_GATEWAY_ROOT_NAMESPACES"] != workerNS {
 				t.Fatalf("gateway root settings %q in %q", env["SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP"], env["SB_CLUSTER_GATEWAY_ROOT_NAMESPACES"])
 			}
+			// A server checks no gateway key: the control-pod template
+			// gives the root to its gateways alone.
+			if spec := podTemplate(t, out, "server"); hasEnv(spec, "SB_GATEWAY_ROOT_FILE") || volumeOf(spec, rootVolume) != nil || len(containersMounting(spec, rootVolume)) > 0 {
+				t.Fatal("the server pod template carries the gateway root")
+			}
 			for _, role := range []string{"gateway", "worker"} {
 				spec := podTemplate(t, out, role)
 				vol := volumeOf(spec, rootVolume)
@@ -561,13 +566,13 @@ var builtinClusterRoles = map[string]map[string]any{
 }
 
 // #2004: the pin is only as strong as the weakest right to write the root
-// ConfigMap. In the workers' namespace, no subject the chart binds may
-// create, update, patch or delete a ConfigMap but the gateways' account
-// (that one name) and the operator's. The operator is trusted already: it
-// writes every pod spec, so it could point a worker at any file, and it
-// holds the data ring's copy. A worker, a sandbox pod, or any other
-// account gets none, in host mode and in pod mode, and no cluster-wide
-// binding gives one.
+// ConfigMap. In the workers' namespace and in the gateways' own, no
+// subject the chart binds may create, update, patch or delete a ConfigMap
+// but the gateways' account (that one name) and the operator's. The
+// operator is trusted already: it writes every pod spec, so it could point
+// a worker at any file, and it holds the data ring's copy. A worker, a
+// sandbox pod, a server, or any other account gets none, in host mode and
+// in pod mode, and no cluster-wide binding gives one.
 func TestChartGatewayRootOnlyGatewaysWrite(t *testing.T) {
 	helm := chartHelm(t)
 	operatorAcct := "t-operator"
@@ -599,46 +604,56 @@ func TestChartGatewayRootOnlyGatewaysWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			docs := chartDocs(t, out)
-			checked := 0
-			for _, kind := range []string{"RoleBinding", "ClusterRoleBinding"} {
-				for _, b := range chartKinds(docs, kind) {
-					if kind == "RoleBinding" && dig(b, "metadata")["namespace"] != workerNS {
-						continue
-					}
-					ref := dig(b, "roleRef")
-					role := chartObject(docs, fmt.Sprint(ref["kind"]), fmt.Sprint(ref["name"]))
-					if builtin, ok := builtinClusterRoles[fmt.Sprint(ref["name"])]; ok && ref["kind"] == "ClusterRole" {
-						role = builtin
-					}
-					if role == nil {
-						t.Fatalf("%s %v binds %s %s, which the chart does not make: its rights cannot be checked", kind, dig(b, "metadata")["name"], ref["kind"], ref["name"])
-					}
-					rules, _ := role["rules"].([]any)
-					subjects, _ := b["subjects"].([]any)
-					for _, r := range rules {
-						rule := r.(map[string]any)
-						if !writes(rule) {
-							continue
-						}
-						for _, s := range subjects {
-							sub := s.(map[string]any)
-							checked++
-							switch {
-							case sub["kind"] == "ServiceAccount" && sub["name"] == operatorAcct && sub["namespace"] == "aerolvm-system":
-							case sub["kind"] == "ServiceAccount" && sub["name"] == gatewayAcct && sub["namespace"] == "aerolvm-system" &&
-								reflect.DeepEqual(rule["resourceNames"], []any{rootMap}) && reflect.DeepEqual(rule["verbs"], []any{"get", "update"}):
-							default:
-								t.Errorf("%s %v lets %v write ConfigMaps in the workers' namespace: %v", kind, dig(b, "metadata")["name"], sub, rule)
-							}
-						}
+			for _, ns := range []string{"aerolvm-system", workerNS} {
+				onlyGatewaysWrite(t, docs, ns, writes, operatorAcct)
+			}
+		})
+	}
+}
+
+// onlyGatewaysWrite fails t unless exactly the gateways' account (get and
+// update on the root ConfigMap alone) and operatorAcct may write a
+// ConfigMap in ns, through a RoleBinding there or a ClusterRoleBinding.
+func onlyGatewaysWrite(t *testing.T, docs []map[string]any, ns string, writes func(map[string]any) bool, operatorAcct string) {
+	t.Helper()
+	checked := 0
+	for _, kind := range []string{"RoleBinding", "ClusterRoleBinding"} {
+		for _, b := range chartKinds(docs, kind) {
+			if kind == "RoleBinding" && dig(b, "metadata")["namespace"] != ns {
+				continue
+			}
+			ref := dig(b, "roleRef")
+			role := chartObject(docs, fmt.Sprint(ref["kind"]), fmt.Sprint(ref["name"]))
+			if builtin, ok := builtinClusterRoles[fmt.Sprint(ref["name"])]; ok && ref["kind"] == "ClusterRole" {
+				role = builtin
+			}
+			if role == nil {
+				t.Fatalf("%s %v binds %s %s, which the chart does not make: its rights cannot be checked", kind, dig(b, "metadata")["name"], ref["kind"], ref["name"])
+			}
+			rules, _ := role["rules"].([]any)
+			subjects, _ := b["subjects"].([]any)
+			for _, r := range rules {
+				rule := r.(map[string]any)
+				if !writes(rule) {
+					continue
+				}
+				for _, s := range subjects {
+					sub := s.(map[string]any)
+					checked++
+					switch {
+					case sub["kind"] == "ServiceAccount" && sub["name"] == operatorAcct && sub["namespace"] == "aerolvm-system":
+					case sub["kind"] == "ServiceAccount" && sub["name"] == gatewayAcct && sub["namespace"] == "aerolvm-system" &&
+						reflect.DeepEqual(rule["resourceNames"], []any{rootMap}) && reflect.DeepEqual(rule["verbs"], []any{"get", "update"}):
+					default:
+						t.Errorf("%s %v lets %v write ConfigMaps in %s: %v", kind, dig(b, "metadata")["name"], sub, ns, rule)
 					}
 				}
 			}
-			// The two writers above, and nothing hid them from the check.
-			if checked != 2 {
-				t.Fatalf("%d subjects may write the root ConfigMap, want the gateways' and the operator's", checked)
-			}
-		})
+		}
+	}
+	// The two writers above, and nothing hid them from the check.
+	if checked != 2 {
+		t.Fatalf("%d subjects may write the root ConfigMap in %s, want the gateways' and the operator's", checked, ns)
 	}
 }
 

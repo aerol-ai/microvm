@@ -18,7 +18,7 @@ import (
 // record only when:
 //
 //	signed        its signature checks under a live approval key that the
-//	              data ring vouches for (RecordKeys.ApprovalKeys)
+//	              gateways' root vouches for (RecordKeys.ApprovalKeys)
 //	unchanged     the signature covers exactly the fields it holds
 //	this cell     it names one of this node's own cell ids
 //	not revoked   the customer's gateways have not revoked its id: asked

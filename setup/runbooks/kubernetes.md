@@ -1696,10 +1696,12 @@ ConfigMap `<cluster.name>-gateway-root` in the gateways' namespace.
 
 ## SandboxdGatewayRootChanged
 
-**What it means.** A signer gateway wrote over a root ConfigMap
-(`<cluster.name>-gateway-root`) that listed something other than the root
-in its signer Secret: the Secret lost its root, or someone else wrote the
-ConfigMap. This alert is the same rule as in
+**What it means.** A signer gateway found a root ConfigMap
+(`<cluster.name>-gateway-root`) that held something other than the root in
+its signer Secret: the Secret lost its root, or someone else wrote the
+ConfigMap. Either the gateway wrote it back, or it could not, and
+`aerolvm_gateway_roots{key="foreign"}` stays above 0 while the ConfigMap
+stands. This alert is the same rule as in
 `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
 runbook: [Gateway root changed](secrets-and-audit.md#gateway-root-changed).
 

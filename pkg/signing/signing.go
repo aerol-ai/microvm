@@ -106,7 +106,7 @@ const (
 	KindFleetTicket = "fleet-ticket"
 	// KindSigningKey is one entry of a split cell's key sets: a public key
 	// the data plane allows to sign sandbox tokens or cloud-identity
-	// tokens, signed by the data ring (pkg/signedkey;
+	// tokens, signed by the gateways' root (pkg/signedkey, #2004;
 	// plans/managed-sandbox-plane.md Phase 4b).
 	KindSigningKey = "signing-key"
 	// KindTokenRecord is an API token record a split cell's gateway made:
@@ -119,8 +119,8 @@ const (
 	KindSignInApproval = "signin-approval"
 	// KindRevokedTokens is a split cell's list of API tokens the customer's
 	// gateways revoked, whole or as the changes between two of its
-	// versions, signed by the data ring so a worker takes it from no one
-	// else (internal/gatewaysigner SignRevoked; Phase 4i).
+	// versions, signed by the gateways' root so a worker takes it from no
+	// one else (internal/gatewaysigner SignRevoked; Phase 4i).
 	KindRevokedTokens = "revoked-tokens"
 )
 

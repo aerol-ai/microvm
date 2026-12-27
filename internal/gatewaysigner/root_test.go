@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -54,7 +55,9 @@ func TestNoKeySetSignedByTheRing(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			for _, name := range []string{"RingSigningKey(", "RingVerifyKeys("} {
+			// The bare names: a method value (c.RingSigningKey passed as a
+			// func) signs as much as a call does.
+			for _, name := range []string{"RingSigningKey", "RingVerifyKeys"} {
 				if bytes.Contains(src, []byte(name)) {
 					found = append(found, rel+": "+name)
 				}
@@ -162,15 +165,19 @@ func TestRootKeySet(t *testing.T) {
 }
 
 // fakeRootMap is the root ConfigMap's two routes, with the API server's
-// resourceVersion rule.
+// resourceVersion rule, its immutable rule (an update answers 422), and its
+// rule that data and binaryData share no key (422).
 type fakeRootMap struct {
-	mu      sync.Mutex
-	value   any // the "roots" value; nil: no data
-	version int
-	code    int // every call answers it
-	putCode int // every PUT answers it
-	onPut   func()
-	puts    int
+	mu        sync.Mutex
+	value     any            // the "roots" value; nil: no data
+	other     map[string]any // data keys beside it
+	binary    map[string]any // binaryData
+	immutable bool
+	version   int
+	code      int // every call answers it
+	putCode   int // every PUT answers it
+	onPut     func()
+	puts      int
 }
 
 func (f *fakeRootMap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -187,8 +194,21 @@ func (f *fakeRootMap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	obj := func() map[string]any {
 		o := map[string]any{"metadata": map[string]any{"name": "t-gateway-root", "resourceVersion": strings.Repeat("1", f.version+1)}}
+		data := maps.Clone(f.other)
 		if f.value != nil {
-			o["data"] = map[string]any{RootMapKey: f.value}
+			if data == nil {
+				data = map[string]any{}
+			}
+			data[RootMapKey] = f.value
+		}
+		if data != nil {
+			o["data"] = data
+		}
+		if f.binary != nil {
+			o["binaryData"] = f.binary
+		}
+		if f.immutable {
+			o["immutable"] = true
 		}
 		return o
 	}
@@ -214,7 +234,23 @@ func (f *fakeRootMap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		data, _ := in["data"].(map[string]any)
+		binary, _ := in["binaryData"].(map[string]any)
+		for k := range binary {
+			if _, dup := data[k]; dup {
+				http.Error(w, `{"kind":"Status","code":422}`, http.StatusUnprocessableEntity)
+				return
+			}
+		}
+		if f.immutable {
+			http.Error(w, `{"kind":"Status","code":422}`, http.StatusUnprocessableEntity)
+			return
+		}
 		f.value, f.version = data[RootMapKey], f.version+1
+		delete(data, RootMapKey)
+		f.other, f.binary = nil, binary
+		if len(data) > 0 {
+			f.other = data
+		}
 		f.puts++
 	default:
 		http.Error(w, "no method", http.StatusMethodNotAllowed)
@@ -261,47 +297,92 @@ func sameRoots(got, want []ed25519.PublicKey) bool {
 	return true
 }
 
-// #2004: a gateway makes the list its root and nothing else. A list that
-// is exactly that writes nothing: no change, no alert. A root someone else
-// added beside it, the root before it, and a list no node can read are all
-// written over and counted as replaced: the old root's keys went with the
-// Secret, and a root the gateways did not write is not theirs.
+// #2004: a gateway makes the ConfigMap its root, listed alone, and nothing
+// else. One that holds exactly that writes nothing: no change, no alert. A
+// root someone else added beside it, the root before it, a list no node can
+// read, another key and any binaryData are all written over and found
+// foreign: the old root's keys went with the Secret, and what the gateways
+// did not write is not theirs.
 func TestRootMapPublish(t *testing.T) {
 	a, b, c := rootOf(41), rootOf(42), rootOf(43)
 	for name, tc := range map[string]struct {
 		before  any
+		other   map[string]any
+		binary  map[string]any
 		root    ed25519.PublicKey
 		wrote   bool
-		replace bool
+		foreign bool
 	}{
 		"the chart's empty map":        {before: nil, root: a, wrote: true},
 		"an empty value":               {before: "", root: a, wrote: true},
 		"the same root":                {before: rootLine(a), root: a},
-		"another root added after it":  {before: rootLine(a) + rootLine(b), root: a, wrote: true, replace: true},
-		"another root added before it": {before: rootLine(b) + rootLine(a), root: a, wrote: true, replace: true},
-		"a new root":                   {before: rootLine(a), root: b, wrote: true, replace: true},
-		"a new root over two":          {before: rootLine(b) + rootLine(a), root: c, wrote: true, replace: true},
-		"a list it cannot read":        {before: "garbage", root: a, wrote: true, replace: true},
-		"a list of more than MaxRoots": {before: rootLine(a) + rootLine(b) + rootLine(c), root: a, wrote: true, replace: true},
-		"a value that is not text":     {before: 7.0, root: a, wrote: true, replace: true},
+		"another root added after it":  {before: rootLine(a) + rootLine(b), root: a, wrote: true, foreign: true},
+		"another root added before it": {before: rootLine(b) + rootLine(a), root: a, wrote: true, foreign: true},
+		"a new root":                   {before: rootLine(a), root: b, wrote: true, foreign: true},
+		"a new root over two":          {before: rootLine(b) + rootLine(a), root: c, wrote: true, foreign: true},
+		"a list it cannot read":        {before: "garbage", root: a, wrote: true, foreign: true},
+		"a list of more than MaxRoots": {before: rootLine(a) + rootLine(b) + rootLine(c), root: a, wrote: true, foreign: true},
+		"a value that is not text":     {before: 7.0, root: a, wrote: true, foreign: true},
+		"another key beside the root":  {before: rootLine(a), other: map[string]any{"more": "x"}, root: a, wrote: true, foreign: true},
+		"another key alone":            {other: map[string]any{"more": "x"}, root: a, wrote: true, foreign: true},
+		"binaryData beside the root":   {before: rootLine(a), binary: map[string]any{"more": "eA=="}, root: a, wrote: true, foreign: true},
+		// The mount shows binaryData's "roots" as the roots file: a list
+		// the data key does not hold.
+		"binaryData roots": {binary: map[string]any{RootMapKey: base64.StdEncoding.EncodeToString([]byte(rootLine(b)))}, root: a, wrote: true, foreign: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := &fakeRootMap{value: tc.before}
+			f := &fakeRootMap{value: tc.before, other: tc.other, binary: tc.binary}
 			got, err := rootMapOn(t, f).Publish(context.Background(), tc.root)
-			if err != nil || got.Wrote != tc.wrote || got.Replaced != tc.replace {
+			if err != nil || got != (RootPublish{Read: true, Wrote: tc.wrote, Foreign: tc.foreign}) {
 				t.Fatalf("Publish = %+v, %v", got, err)
 			}
 			if tc.wrote != (f.puts == 1) {
 				t.Fatalf("%d writes", f.puts)
 			}
-			if !sameRoots(f.roots(t), []ed25519.PublicKey{tc.root}) {
-				t.Fatal("the ConfigMap does not list the root alone")
+			if !sameRoots(f.roots(t), []ed25519.PublicKey{tc.root}) || f.other != nil || f.binary != nil {
+				t.Fatalf("the ConfigMap holds more than the root: %v, binaryData %v", f.other, f.binary)
 			}
 		})
 	}
 	m := rootMapOn(t, &fakeRootMap{})
 	if m.String() != "aerolvm/t-gateway-root" {
 		t.Fatalf("String = %q", m.String())
+	}
+}
+
+// #2004 review: what Publish found is reported when its write fails too.
+// A ConfigMap made immutable over a foreign list cannot be written back:
+// Publish says Foreign, so the service keeps the alert raised while every
+// node that mounts it takes what the foreign root signed. One made
+// immutable over the right root is foreign too: no later root change could
+// be written. A write that fails over the right list, or an empty one,
+// reports nothing foreign.
+func TestRootMapForeignWhenTheWriteFails(t *testing.T) {
+	a, b := rootOf(41), rootOf(42)
+	for name, tc := range map[string]struct {
+		f       *fakeRootMap
+		foreign bool
+		want    error
+	}{
+		"immutable over a foreign list":    {f: &fakeRootMap{value: rootLine(a) + rootLine(b), immutable: true}, foreign: true},
+		"immutable over the root":          {f: &fakeRootMap{value: rootLine(a), immutable: true}, foreign: true},
+		"immutable and empty":              {f: &fakeRootMap{immutable: true}, foreign: true},
+		"a write denied over a new root":   {f: &fakeRootMap{value: rootLine(b), putCode: http.StatusForbidden}, foreign: true, want: ErrRootMapDenied},
+		"a lost race over a foreign list":  {f: &fakeRootMap{value: rootLine(a) + rootLine(b), putCode: http.StatusConflict}, foreign: true, want: ErrRootMapConflict},
+		"a failed write over an empty map": {f: &fakeRootMap{putCode: http.StatusServiceUnavailable}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := rootMapOn(t, tc.f).Publish(context.Background(), a)
+			if err == nil || got != (RootPublish{Read: true, Foreign: tc.foreign}) {
+				t.Fatalf("Publish = %+v, %v", got, err)
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("Publish = %v, want %v", err, tc.want)
+			}
+			if tc.f.puts != 0 {
+				t.Fatal("a refused write landed")
+			}
+		})
 	}
 }
 
@@ -322,7 +403,9 @@ func TestRootMapErrors(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := &fakeRootMap{code: tc.code, putCode: tc.putCode}
 			got, err := rootMapOn(t, f).Publish(ctx, rootOf(41))
-			if err == nil || got != (RootPublish{}) {
+			// A read that failed reports nothing; a write that failed
+			// reports the read, here the chart's empty map.
+			if err == nil || got != (RootPublish{Read: tc.code == 0}) {
 				t.Fatalf("Publish = %+v, %v", got, err)
 			}
 			if tc.want != nil && !errors.Is(err, tc.want) {

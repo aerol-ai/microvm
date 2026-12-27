@@ -43,13 +43,16 @@ var (
 	// SandboxdGatewayRootMissing: 0 for 10 minutes). 0 is "no root yet"
 	// or a list no node can read; a root that does not match is
 	// aerolvm_gateway_keys_refused_total{key="unverified"} instead.
+	// key="foreign", on a signer gateway only, is how many root ConfigMaps
+	// hold something other than its root that it could not write back
+	// (noteForeignRootMap).
 	gatewayRootsGauge = expvar.NewMap("aerolvm_gateway_roots")
 	// gatewayRootChanges is aerolvm_gateway_root_changes_total{key}: a
 	// signer gateway's writes of a root ConfigMap. "first" is a root
 	// written to an empty list (a new install, or a list someone emptied);
-	// "replaced" is a root written over a list that was anything but that
-	// root alone (a wiped Secret, a Secret put back from before the root,
-	// or a root someone else wrote). Every "replaced" pages
+	// "replaced" is a root written over a ConfigMap that held anything but
+	// that root alone (a wiped Secret, a Secret put back from before the
+	// root, or something someone else wrote). Every "replaced" pages
 	// (SandboxdGatewayRootChanged): nothing in normal running changes the
 	// root.
 	gatewayRootChanges = expvar.NewMap("aerolvm_gateway_root_changes_total")
@@ -68,6 +71,10 @@ type gatewayRootState struct {
 	// rootMaps are the root ConfigMaps' writers on a signer gateway
 	// (UseGatewayRootMap), one per namespace; none elsewhere.
 	rootMaps []*gatewaysigner.RootMap
+	// foreign is, per root ConfigMap (namespace/name), whether its last
+	// read found it foreign and the write did not land
+	// (noteForeignRootMap).
+	foreign map[string]bool
 	// fileErr, publishErr and their times throttle the log lines.
 	fileErr       string
 	fileLogged    time.Time
@@ -219,7 +226,11 @@ func (s *Service) publishGatewayRoot(ctx context.Context, g *gatewaysigner.Signe
 	var errs []error
 	for _, m := range maps {
 		res, err := m.Publish(ctx, root)
+		s.noteForeignRootMap(m.String(), res)
 		if err != nil {
+			if res.Foreign {
+				err = fmt.Errorf("it holds something other than this gateway's root, and nodes that mount it take what that signed until it is written back: %w", err)
+			}
 			errs = append(errs, fmt.Errorf("%s: %w", m, err))
 			continue
 		}
@@ -227,7 +238,7 @@ func (s *Service) publishGatewayRoot(ctx context.Context, g *gatewaysigner.Signe
 			continue
 		}
 		kind := "first"
-		if res.Replaced {
+		if res.Foreign {
 			kind = "replaced"
 		}
 		gatewayRootChanges.Add(kind, 1)
@@ -238,10 +249,40 @@ func (s *Service) publishGatewayRoot(ctx context.Context, g *gatewaysigner.Signe
 			s.logger.Info("gateway root: published the root to the root ConfigMap", "configmap", m.String(), "root_key_id", rootKeyID(root))
 			continue
 		}
-		s.logger.Warn("gateway root: the root ConfigMap listed something other than this root, and was written over; nodes that mount it take entries the new root signed once their mount holds it. Find why: a wiped or restored signer Secret, or a root someone else wrote",
+		s.logger.Warn("gateway root: the root ConfigMap held something other than this root, and was written over; once a node's mount holds it, the node drops every key a root no longer listed signed and takes this root's. Find why: a wiped or restored signer Secret, or a write by someone other than the gateways",
 			"configmap", m.String(), "root_key_id", rootKeyID(root))
 	}
 	s.notePublishRoot(errors.Join(errs...))
+}
+
+// noteForeignRootMap keeps aerolvm_gateway_roots{key="foreign"}: how many
+// of this gateway's root ConfigMaps its last read found holding anything
+// but its root alone, and that it could not write back (made immutable,
+// say, or the gateways' update right taken away). The list then stands,
+// and every node that mounts it takes what a root it lists signed, so the
+// gauge stays raised until a read finds the ConfigMap right or a write
+// lands (SandboxdGatewayRootChanged). A read that failed says nothing:
+// the ConfigMap keeps the verdict of its last read.
+func (s *Service) noteForeignRootMap(name string, res gatewaysigner.RootPublish) {
+	r := &s.gatewayRoot
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !res.Read {
+		return
+	}
+	if r.foreign == nil {
+		r.foreign = map[string]bool{}
+	}
+	r.foreign[name] = res.Foreign && !res.Wrote
+	n := 0
+	for _, bad := range r.foreign {
+		if bad {
+			n++
+		}
+	}
+	v := new(expvar.Int)
+	v.Set(int64(n))
+	gatewayRootsGauge.Set("foreign", v)
 }
 
 // notePublishRoot logs a failing root publish, on a new error and then
