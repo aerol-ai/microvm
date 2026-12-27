@@ -382,11 +382,13 @@ func TestRootHelperRefusalAlertRule(t *testing.T) {
 // later one and one after a sandboxd restart each fire, and a flat counter
 // does not. One failed scrape, or a gap of up to 5 minutes, does not page
 // again; a restart that brings a counter of 1 back to 1 within 5 minutes
-// does not page either, the cost of skipping stale markers (#2447). It
-// runs them on the setup file and again on the chart's copy, whose group
-// has no 30s interval of its own. It needs promtool on PATH (or PROMTOOL),
-// and skips without it unless AEROLVM_CHART_TOOLS=require; the go-tests CI
-// job installs promtool and requires it.
+// does not page either, the cost of skipping stale markers (#2447). Samples
+// 5 to 10 minutes apart page again late and short, and more than 10 apart
+// for the full 5 minutes. It runs them on the setup file and again on the
+// chart's copy, whose group has no 30s interval of its own. It needs
+// promtool on PATH (or PROMTOOL), and skips without it unless
+// AEROLVM_CHART_TOOLS=require; the go-tests CI job installs promtool and
+// requires it.
 func TestRootHelperRefusalAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-rootd-refusals.test.yaml")
 }
@@ -404,9 +406,10 @@ func TestKeyRevokedAlertFires(t *testing.T) {
 // (testdata/sandboxd-gateway-signer.test.yaml): a node's first reset or
 // refusal fires through the clause for a new series, a later one through
 // increase(), and a flat counter does not. One failed scrape, or a gap of
-// up to 15 minutes, does not page again (#2447). A pending reset fires
-// while its gauge is above 0. Same tools rule as
-// TestRootHelperRefusalAlertFires.
+// up to 15 minutes, does not page again (#2447). Samples 15 to 30 minutes
+// apart page again late and short, and more than 30 apart for the full 15
+// minutes. A pending reset fires while its gauge is above 0. Same tools
+// rule as TestRootHelperRefusalAlertFires.
 func TestGatewaySignerAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-gateway-signer.test.yaml")
 }

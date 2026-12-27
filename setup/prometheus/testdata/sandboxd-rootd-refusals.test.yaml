@@ -135,3 +135,65 @@ tests:
       - eval_time: 18m
         alertname: SandboxdRootHelperRefusal
         exp_alerts: []
+
+  # Samples more than 5 minutes apart page again, as before #2447: from 10
+  # minutes after the last sample until 5 minutes after they come back. w6
+  # has no sample from 20m to 24m (6 minutes between samples, for example
+  # Prometheus down): a 1-minute repeat at 29m, late and short. w7 has none
+  # from 20m to 30m (12 minutes, more than twice the window): the full 5
+  # minutes again, from 31m to 35m.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_rootd_refusals_total{instance="w6:21212",job="sandboxd",key="Containers.Create",key2="mount"}'
+        values: '1x19 _x5 1x40'
+      - series: 'aerolvm_rootd_refusals_total{instance="w7:21212",job="sandboxd",key="Containers.Create",key2="mount"}'
+        values: '1x19 _x11 1x40'
+    alert_rule_test:
+      - eval_time: 28m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts:
+          - exp_labels:
+              component: root-helper
+              instance: "w6:21212"
+              key: Containers.Create
+              key2: mount
+              severity: critical
+            exp_annotations:
+              summary: "the root helper refused a call from sandboxd"
+              description: "w6:21212: the root helper refused Containers.Create (mount) in the last 5 minutes. sandboxd only sends what its own code built, so this is drift between sandboxd and the helper, or a compromised sandboxd. The create failed with a 500. Treat it as a security incident until drift is ruled out."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#root-helper-refusal-sandboxdroothelperrefusal"
+      - eval_time: 30m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts:
+          - exp_labels:
+              component: root-helper
+              instance: "w7:21212"
+              key: Containers.Create
+              key2: mount
+              severity: critical
+            exp_annotations:
+              summary: "the root helper refused a call from sandboxd"
+              description: "w7:21212: the root helper refused Containers.Create (mount) in the last 5 minutes. sandboxd only sends what its own code built, so this is drift between sandboxd and the helper, or a compromised sandboxd. The create failed with a 500. Treat it as a security incident until drift is ruled out."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#root-helper-refusal-sandboxdroothelperrefusal"
+      - eval_time: 35m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts:
+          - exp_labels:
+              component: root-helper
+              instance: "w7:21212"
+              key: Containers.Create
+              key2: mount
+              severity: critical
+            exp_annotations:
+              summary: "the root helper refused a call from sandboxd"
+              description: "w7:21212: the root helper refused Containers.Create (mount) in the last 5 minutes. sandboxd only sends what its own code built, so this is drift between sandboxd and the helper, or a compromised sandboxd. The create failed with a 500. Treat it as a security incident until drift is ruled out."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#root-helper-refusal-sandboxdroothelperrefusal"
+      - eval_time: 36m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []
