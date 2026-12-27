@@ -990,7 +990,7 @@ Client settings, read by every SDK and the CLI:
 
 ### Monitoring
 
-- **Metrics:** `aerolvm_auth_requests_total` (by credential kind and origin), `aerolvm_auth_failures_total` (by reason), `aerolvm_identity_mirror_age_seconds`, `aerolvm_identity_mirror_catchup_polls_total` and `aerolvm_identity_mirror_catchup_lookups_total` (by result), `aerolvm_identity_mirror_tombstones` and `aerolvm_identity_mirror_tombstones_evicted_total`, `aerolvm_identity_jwks_fetch_total`, `aerolvm_identity_file_info`, `aerolvm_identity_file_load_errors_total`, `aerolvm_api_tokens` (by role), `aerolvm_pat_scope_drift` and `aerolvm_auth_client_ip_dropped_total`.
+- **Metrics:** `aerolvm_auth_requests_total` (by credential kind and origin), `aerolvm_auth_failures_total` (by reason), `aerolvm_identity_mirror_age_seconds`, `aerolvm_identity_mirror_catchup_polls_total` and `aerolvm_identity_mirror_catchup_lookups_total` (by result), `aerolvm_identity_mirror_tombstones` and `aerolvm_identity_mirror_tombstone_evictions_total`, `aerolvm_identity_jwks_fetch_total`, `aerolvm_identity_file_info`, `aerolvm_identity_file_load_errors_total`, `aerolvm_api_tokens` (by role), `aerolvm_pat_scope_drift` and `aerolvm_auth_client_ip_dropped_total`.
 - **Alerts:** they are in [`setup/prometheus/sandboxd-alerts.yml`](https://github.com/aerol-ai/microvm/blob/main/setup/prometheus/sandboxd-alerts.yml). They fire when:
   - the server token is used from outside;
   - servers have different `SB_PAT_SCOPE` settings;
