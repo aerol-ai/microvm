@@ -65,6 +65,7 @@ func waitSelfDeleteStatus(t *testing.T, st *storepkg.Store, id string, want mode
 // TestSelfDeleteFenceStopsAndRefuses is #2010: once the cluster side says
 // the cell deleted this node, every running sandbox stops (its disk and row
 // kept), and nothing starts again: no start, create or failover recreate.
+// The stop is a manual one, so it arms no serverless sandbox's wake.
 // A confidential sandbox whose disk key lives only in its guest is left
 // running, since a stop would lose its disk.
 func TestSelfDeleteFenceStopsAndRefuses(t *testing.T) {
@@ -73,9 +74,17 @@ func TestSelfDeleteFenceStopsAndRefuses(t *testing.T) {
 	svc, st, _ := newServiceRuntimeHarness(t, rt)
 	svc.firecracker = confidentialRecording{&recordingRuntime{}}
 	svc.cfg.EnableCluster = true
+	svc.cfg.EnableServerless = true
 	c := &selfDeleteCluster{Noop: &cluster.Noop{}, done: make(chan struct{})}
 	svc.cluster = c
 	seedSelfDeleteRow(t, st, "sb-run", models.SandboxStatusStarted, models.RuntimeDocker)
+	// A serverless sandbox open to public traffic: a lifecycle stop would
+	// arm its wake.
+	seedSelfDeleteRow(t, st, "sb-wake", models.SandboxStatusStarted, models.RuntimeDocker, func(sb *models.Sandbox) {
+		public := true
+		sb.AllowPublicTraffic = &public
+		sb.Lifecycle.Serverless = true
+	})
 	seedSelfDeleteRow(t, st, "sb-down", models.SandboxStatusStopped, models.RuntimeDocker)
 	seedSelfDeleteRow(t, st, "sb-conf", models.SandboxStatusStarted, models.RuntimeFirecracker)
 	seedSelfDeleteRow(t, st, "sb-pod", models.SandboxStatusStarted, models.RuntimeDocker, func(sb *models.Sandbox) {
@@ -103,8 +112,19 @@ func TestSelfDeleteFenceStopsAndRefuses(t *testing.T) {
 	if got.StatusReason != statusReasonNodeDeleted || got.WakeArmed {
 		t.Fatalf("sb-run: reason %q, wake %v; want %q and no wake", got.StatusReason, got.WakeArmed, statusReasonNodeDeleted)
 	}
-	if !slices.Contains(rt.stopRefs, "ctr-sb-run") || len(rt.destroyIDs) != 0 {
-		t.Fatalf("stops %v, destroys %v; want sb-run stopped and nothing destroyed", rt.stopRefs, rt.destroyIDs)
+	// The fence's stop is a manual one, like an operator's stop. A
+	// lifecycle stop would arm the serverless sandbox's wake: its route
+	// would say it is asleep, and each HTTP request would try a start
+	// that the fence then refuses.
+	wake := waitSelfDeleteStatus(t, st, "sb-wake", models.SandboxStatusStopped)
+	if wake.StatusReason != statusReasonNodeDeleted || wake.WakeArmed {
+		t.Fatalf("sb-wake: reason %q, wake %v; want %q and no wake", wake.StatusReason, wake.WakeArmed, statusReasonNodeDeleted)
+	}
+	if mode, reason := svc.consumeExpectedStopReason("sb-wake"); mode != stopModeManual || reason != statusReasonNodeDeleted {
+		t.Fatalf("sb-wake: recorded stop mode %v, reason %q; want manual, %q", mode, reason, statusReasonNodeDeleted)
+	}
+	if !slices.Contains(rt.stopRefs, "ctr-sb-run") || !slices.Contains(rt.stopRefs, "ctr-sb-wake") || len(rt.destroyIDs) != 0 {
+		t.Fatalf("stops %v, destroys %v; want sb-run and sb-wake stopped and nothing destroyed", rt.stopRefs, rt.destroyIDs)
 	}
 	// A stop would lose these two sandboxes' files: the confidential one's
 	// disk key lives only in its guest, and the pod's stop deletes the pod.
@@ -119,8 +139,8 @@ func TestSelfDeleteFenceStopsAndRefuses(t *testing.T) {
 	if n := selfDeleteKeptRunning.Value(); n != 2 {
 		t.Fatalf("kept running = %d, want 2", n)
 	}
-	if d := mapCount(selfDeleteStops, "stopped") - stopped; d != 1 {
-		t.Fatalf("stopped counted %d, want 1", d)
+	if d := mapCount(selfDeleteStops, "stopped") - stopped; d != 2 {
+		t.Fatalf("stopped counted %d, want 2", d)
 	}
 
 	// The fence: nothing comes up again on this node.
