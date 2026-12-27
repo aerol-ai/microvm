@@ -4193,6 +4193,8 @@ def _from_api_whoami(payload: Dict[str, Any]) -> WhoAmI:
         result["team"] = str(payload["team"])
     if payload.get("expires_at"):
         result["expiresAt"] = str(payload["expires_at"])
+    if payload.get("created_at"):
+        result["createdAt"] = str(payload["created_at"])
     return result
 
 

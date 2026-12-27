@@ -10,12 +10,14 @@ implicitly.
 
 ## Where the pin lives
 
-`scripts/install.sh`, top of file:
+`scripts/install.sh`, top of file, and `packaging/images/versions.env`
+(`WORKERD_VERSION`, `WORKERD_SHA256_AMD64`, `WORKERD_SHA256_ARM64`: the agent
+image's copy; `TestWorkerdPinMatchesInstallScript` checks the two agree):
 
 ```bash
-WORKERD_VERSION="v1.20260717.1"
-WORKERD_SHA256_LINUX_64="7ff61e05…"
-WORKERD_SHA256_LINUX_ARM64="3ef71b4a…"
+WORKERD_VERSION="v1.20261223.1"
+WORKERD_SHA256_LINUX_64="2e748c9b…"
+WORKERD_SHA256_LINUX_ARM64="6c6e3152…"
 ```
 
 The three values move together. The hashes are the release assets'
@@ -32,7 +34,18 @@ checksum sidecar, so the pin in the script is the trust anchor.
    `digest`), or download the assets and hash them locally from two
    independent networks.
 3. Update `WORKERD_VERSION` + both `WORKERD_SHA256_LINUX_*` values in
-   `scripts/install.sh` in one commit.
+   `scripts/install.sh`, the same three in `packaging/images/versions.env`,
+   and the `deps/workerd/<version>/` key in
+   `integration-tests/safety/mirror_sync_test.go`, in one commit.
+   Before it merges, the owner uploads the two assets to the download
+   mirror (`scripts/mirror-sync.sh --deps`): installs try GitHub first and
+   fall back to the mirror, so a node that cannot reach GitHub needs them
+   there.
+   Then run the isolate integration tests on the new binary
+   (`SB_ISOLATE_WORKERD_PATH=<it> go test -tags integration ./pkg/isolate/
+   ./internal/runtime/isolate/`, as root on Linux for the jail tests). A
+   new workerd can make a syscall the jail's filter does not allow; the
+   audit-mode procedure in `isolate-jail.md` finds it.
 4. Roll node-by-node, worker nodes first, one at a time:
    - drain the node (`Ansible/playbooks/` drain flow),
    - re-run the workerd install step (or `install.sh --with-isolate` on a

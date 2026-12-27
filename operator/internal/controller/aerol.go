@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
@@ -42,6 +43,10 @@ type AerolAPI interface {
 	ListTokens(ctx context.Context) ([]aerolapi.APIToken, error)
 	RevokeToken(ctx context.Context, id string) error
 	WhoAmI(ctx context.Context) error
+	// Self and RenewToken are the enrollment credential's own
+	// (credential_renewal.go): its times, and its successor.
+	Self(ctx context.Context) (models.WhoAmI, error)
+	RenewToken(ctx context.Context) (aerolapi.CreatedAPIToken, error)
 }
 
 var _ AerolAPI = (*aerolapi.Client)(nil)

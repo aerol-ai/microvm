@@ -598,7 +598,18 @@ func TestRecordGateCacheComparesEveryField(t *testing.T) {
 		m.mu.Lock()
 		m.rows[rec.ID] = changed
 		m.mu.Unlock()
-		if _, found, _ := m.LookupToken(rec.ID); found {
+		_, found, _ := m.LookupToken(rec.ID)
+		if f.Name == "FirstUsedAt" {
+			// The cell writes the first use after the gateway signed
+			// (#2309), so it is not in the signature: the record is
+			// checked again, and passes.
+			m.gate.mu.Lock()
+			checked := m.gate.verdicts[rec.ID].rec
+			m.gate.mu.Unlock()
+			if !found || !checked.FirstUsedAt.Equal(changed.FirstUsedAt) {
+				t.Errorf("a record with another first use: found %v, checked again %v", found, checked.FirstUsedAt.Equal(changed.FirstUsedAt))
+			}
+		} else if found {
 			t.Errorf("a record with another %s under its version took the cached verdict", f.Name)
 		}
 		m.mu.Lock()

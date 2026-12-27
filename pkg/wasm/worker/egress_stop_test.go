@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1256,6 +1257,34 @@ func TestStopDrainStartsAfterEveryPostOut(t *testing.T) {
 		}
 		if len(saw) == 0 || !saw[0] {
 			t.Fatalf("the drain read its start with draining %v, want set", saw)
+		}
+	})
+	t.Run("the post carries the send time read before the check", func(t *testing.T) {
+		stopDrainState(t)
+		workerEgressIngestDown.Store(nil)
+		got := make(chan string, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got <- r.Header.Get(workerEgressSentHdr)
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer srv.Close()
+		spill := newWorkerEgressSpiller(t.TempDir(), "n-clock")
+		workerEgressSpill.Store(spill)
+		// The first read is the send time; any later read is an hour on.
+		t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+		var reads atomic.Int32
+		prev := workerStopClock
+		workerStopClock = func() time.Time { return t0.Add(time.Duration(reads.Add(1)-1) * time.Hour) }
+		t.Cleanup(func() { workerStopClock = prev })
+		postOrSpillWorkerEgress(egressAuditJob{port: strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), capability: "cap", node: "n-clock",
+			spill: spill, sandboxID: "sb-clock", network: "tcp", address: "d.example:443"})
+		select {
+		case h := <-got:
+			if want := strconv.FormatInt(t0.UnixMicro(), 10); h != want {
+				t.Fatalf("the post's sent header is %q, want %q: the time read before the draining check", h, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("no post reached the ingest")
 		}
 	})
 }

@@ -54,6 +54,7 @@ func TestJailedWorkerdIsNotDumpable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	probeBin := copyForAnyUser(t, self)
 	base := filepath.Join(t.TempDir(), "jail")
 	if err := PrepareJailBase(base, workerd); err != nil {
 		t.Fatalf("PrepareJailBase: %v", err)
@@ -144,7 +145,7 @@ func TestJailedWorkerdIsNotDumpable(t *testing.T) {
 				t.Errorf("/proc/%s/environ is owned by %d, want %d", pid, pst.Uid, wantOwner)
 			}
 
-			probe := exec.Command(self, dumpableProbeFlag, pid)
+			probe := exec.Command(probeBin, dumpableProbeFlag, pid)
 			probe.Env = []string{}
 			probe.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: jailDumpableID, Gid: jailDumpableID, Groups: []uint32{}}}
 			out, err := probe.CombinedOutput()
@@ -171,4 +172,44 @@ func TestJailedWorkerdIsNotDumpable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// copyForAnyUser copies the test binary into a new folder under the
+// system temp folder that any user may pass through, for the probe: it
+// runs as the jail user, outside the jail. `sudo go test` builds the
+// binary in go's work folder, which is root's and 0700, so the jail user
+// cannot exec it there; a binary built with -c and run from a folder like
+// /usr/local/bin can, which is why a hand run never saw it.
+func copyForAnyUser(t *testing.T, bin string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "isolate-probe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	in, err := os.Open(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	dst := filepath.Join(dir, filepath.Base(bin))
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The umask may have taken bits off the mode OpenFile asked for.
+	if err := os.Chmod(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dst
 }

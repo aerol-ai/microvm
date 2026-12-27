@@ -1,0 +1,279 @@
+package wasm
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/wasm/worker"
+)
+
+// endingSupervisor reports undrained ends as worker.Supervisor does: a
+// Stop's before Stop returns (stopEnds), a crash's from its watch (end).
+type endingSupervisor struct {
+	fakeSupervisor
+	obs      func(string, worker.WorkerEnd)
+	stopEnds map[string]worker.WorkerEnd
+}
+
+func (s *endingSupervisor) SetEndObserver(obs func(string, worker.WorkerEnd)) { s.obs = obs }
+
+func (s *endingSupervisor) Stop(key string) error {
+	if end := s.stopEnds[key]; end != "" {
+		s.obs(key, end)
+	}
+	return s.fakeSupervisor.Stop(key)
+}
+
+func (s *endingSupervisor) end(key string, end worker.WorkerEnd) { s.obs(key, end) }
+
+// gapMarks records the marks the driver files, as "sandbox:cause".
+type gapMarks struct {
+	mu  sync.Mutex
+	got []string
+}
+
+func (g *gapMarks) note(sandboxID, cause string) {
+	g.mu.Lock()
+	g.got = append(g.got, sandboxID+":"+cause)
+	g.mu.Unlock()
+}
+
+func (g *gapMarks) list() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := append([]string(nil), g.got...)
+	slices.Sort(out)
+	return out
+}
+
+func gapDriver(t *testing.T, log *bytes.Buffer) (*Driver, *endingSupervisor, *gapMarks) {
+	t.Helper()
+	d := New(Config{RunDir: t.TempDir()}, slog.New(slog.NewTextHandler(log, nil)))
+	sup := &endingSupervisor{stopEnds: map[string]worker.WorkerEnd{}}
+	marks := &gapMarks{}
+	d.SetWorkerGapRecorder(marks.note)
+	d.SetWorkerSupervisor(sup)
+	d.SetWorkerClientFactory(func(string) WorkerClient { return &recordingWorkerClient{} })
+	return d, sup, marks
+}
+
+// TestWorkerEndMarksTheSandboxesItServed (#2335): a worker's undrained end
+// is marked under each sandbox the driver runs on it, and under no other.
+func TestWorkerEndMarksTheSandboxesItServed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// insts: sandbox -> the worker key it runs on ("" for its own).
+		insts map[string]string
+		key   string
+		want  []string
+	}{
+		{name: "a sandbox's own worker", insts: map[string]string{"sb-1": "", "sb-2": ""}, key: "sb-1", want: []string{"sb-1:crashed"}},
+		{name: "a claimed warm slot", insts: map[string]string{"sb-2": "warm-7"}, key: "warm-7", want: []string{"sb-2:crashed"}},
+		{name: "a warm slot no sandbox claimed", insts: map[string]string{"sb-2": "warm-7"}, key: "warm-8"},
+		{name: "a resident host runs many", insts: map[string]string{"sb-3": "rh-a-0", "sb-4": "rh-a-0", "sb-5": "rh-b-0"}, key: "rh-a-0",
+			want: []string{"sb-3:crashed", "sb-4:crashed"}},
+		{name: "a resident host reaped idle", key: "rh-a-0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var log bytes.Buffer
+			d, sup, marks := gapDriver(t, &log)
+			for id, key := range tc.insts {
+				d.byID[id] = &sandboxInstance{sandboxID: id, workerKey: key}
+			}
+			sup.end(tc.key, worker.WorkerEndCrashed)
+			if got := marks.list(); !slices.Equal(got, tc.want) {
+				t.Fatalf("marks %v, want %v", got, tc.want)
+			}
+			if !strings.Contains(log.String(), "records may be missing") || !strings.Contains(log.String(), "worker="+tc.key) {
+				t.Fatalf("no log line for the end of %s:\n%s", tc.key, log.String())
+			}
+		})
+	}
+}
+
+// TestDestroyMarksItsWorkersEnd: Destroy takes the sandbox off the driver's
+// list before it stops the worker, and the worker's end is still marked
+// under it; a drained end and a resident host's sandbox leave none.
+func TestDestroyMarksItsWorkersEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		inst     *sandboxInstance
+		stopEnds map[string]worker.WorkerEnd
+		want     []string
+	}{
+		{name: "its own worker, killed", inst: &sandboxInstance{sandboxID: "sb-1"},
+			stopEnds: map[string]worker.WorkerEnd{"sb-1": worker.WorkerEndKilled}, want: []string{"sb-1:killed"}},
+		{name: "a warm slot it claimed, unwritten", inst: &sandboxInstance{sandboxID: "sb-1", workerKey: "warm-3", fromWarmPool: true},
+			stopEnds: map[string]worker.WorkerEnd{"warm-3": worker.WorkerEndUnwritten}, want: []string{"sb-1:unwritten"}},
+		{name: "a sandbox the driver does not list", stopEnds: map[string]worker.WorkerEnd{"sb-1": worker.WorkerEndKilled}, want: []string{"sb-1:killed"}},
+		{name: "its own worker, drained", inst: &sandboxInstance{sandboxID: "sb-1"}},
+		{name: "a resident host's sandbox", inst: &sandboxInstance{sandboxID: "sb-1", workerKey: "rh-a-0", fromResidentHost: true},
+			stopEnds: map[string]worker.WorkerEnd{"rh-a-0": worker.WorkerEndKilled}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, sup, marks := gapDriver(t, new(bytes.Buffer))
+			sup.stopEnds = tc.stopEnds
+			if tc.inst != nil {
+				d.byID["sb-1"] = tc.inst
+			}
+			if err := d.Destroy(context.Background(), &models.Sandbox{ID: "sb-1"}); err != nil {
+				t.Fatalf("Destroy: %v", err)
+			}
+			if got := marks.list(); !slices.Equal(got, tc.want) {
+				t.Fatalf("marks %v, want %v", got, tc.want)
+			}
+			d.mu.Lock()
+			left := len(d.destroying)
+			d.mu.Unlock()
+			if left != 0 {
+				t.Fatalf("Destroy left %d workers named for it", left)
+			}
+		})
+	}
+}
+
+// TestWorkerEndWiring: both supervisors report to the driver; one that
+// cannot (a test fake) is still taken; no recorder means the log alone.
+func TestWorkerEndWiring(t *testing.T) {
+	var log bytes.Buffer
+	d := New(Config{RunDir: t.TempDir()}, slog.New(slog.NewTextHandler(&log, nil)))
+	resident := &endingSupervisor{}
+	d.SetResidentHostSupervisor(resident)
+	d.SetWorkerSupervisor(&fakeSupervisor{})
+	if resident.obs == nil {
+		t.Fatal("the resident-host supervisor reports no ends to the driver")
+	}
+	d.byID["sb-9"] = &sandboxInstance{sandboxID: "sb-9", workerKey: "rh-a-0", fromResidentHost: true}
+	resident.end("rh-a-0", worker.WorkerEndCrashed)
+	if !strings.Contains(log.String(), "sandboxes=1") {
+		t.Fatalf("log:\n%s", log.String())
+	}
+	marks := &gapMarks{}
+	d.SetWorkerGapRecorder(marks.note)
+	resident.end("rh-a-0", worker.WorkerEndQuarantined)
+	if got := marks.list(); !slices.Equal(got, []string{"sb-9:quarantined"}) {
+		t.Fatalf("marks %v", got)
+	}
+}
+
+// TestWorkerGapMarksOncePerMinute (#2379 review): a mark is written past
+// the sandbox's audit budget, so a worker that serves and then crashes in
+// a loop gets at most one mark per sandbox per minute, and one log line
+// per minute; the rest are counted.
+func TestWorkerGapMarksOncePerMinute(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	now := t0
+	prev := workerGapClock
+	workerGapClock = func() time.Time { return now }
+	t.Cleanup(func() { workerGapClock = prev })
+	var log bytes.Buffer
+	d, sup, marks := gapDriver(t, &log)
+	d.byID["sb-3"] = &sandboxInstance{sandboxID: "sb-3", workerKey: "rh-a-0"}
+	d.byID["sb-4"] = &sandboxInstance{sandboxID: "sb-4", workerKey: "rh-a-0"}
+	d.byID["sb-5"] = &sandboxInstance{sandboxID: "sb-5", workerKey: "rh-b-0"}
+	skipped0 := workerGapMarksSkipped.Value()
+	for _, step := range []struct {
+		at        time.Duration
+		key       string
+		wantMarks []string // all marks so far
+		wantLines int      // log lines so far
+		wantSkip  int64    // marks skipped so far
+	}{
+		{at: 0, key: "rh-a-0", wantMarks: []string{"sb-3:crashed", "sb-4:crashed"}, wantLines: 1},
+		{at: time.Second, key: "rh-a-0", wantMarks: []string{"sb-3:crashed", "sb-4:crashed"}, wantLines: 1, wantSkip: 2},
+		{at: 2 * time.Second, key: "rh-b-0", wantMarks: []string{"sb-3:crashed", "sb-4:crashed", "sb-5:crashed"}, wantLines: 2, wantSkip: 2},
+		{at: 59 * time.Second, key: "rh-a-0", wantMarks: []string{"sb-3:crashed", "sb-4:crashed", "sb-5:crashed"}, wantLines: 2, wantSkip: 4},
+		{at: time.Minute, key: "rh-a-0", wantMarks: []string{"sb-3:crashed", "sb-3:crashed", "sb-4:crashed", "sb-4:crashed", "sb-5:crashed"}, wantLines: 3, wantSkip: 4},
+	} {
+		now = t0.Add(step.at)
+		sup.end(step.key, worker.WorkerEndCrashed)
+		if got := marks.list(); !slices.Equal(got, step.wantMarks) {
+			t.Fatalf("at %v: marks %v, want %v", step.at, got, step.wantMarks)
+		}
+		if got := strings.Count(log.String(), "records may be missing"); got != step.wantLines {
+			t.Fatalf("at %v: %d log lines, want %d:\n%s", step.at, got, step.wantLines, log.String())
+		}
+		if got := workerGapMarksSkipped.Value() - skipped0; got != step.wantSkip {
+			t.Fatalf("at %v: %d marks skipped, want %d", step.at, got, step.wantSkip)
+		}
+	}
+	// The line a minute on says how many ends the quiet minute hid.
+	if !strings.Contains(log.String(), "ends_not_logged=2") {
+		t.Fatalf("the next line does not count the ends it did not log:\n%s", log.String())
+	}
+}
+
+// TestGapLimitPrunes: the limit forgets names past the window once it
+// holds workerGapPruneAt of them, and keeps the ones inside it.
+func TestGapLimitPrunes(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	var l gapLimit
+	for i := 0; i < workerGapPruneAt-1; i++ {
+		l.take(fmt.Sprintf("old-%d", i), t0)
+	}
+	l.take("recent", t0.Add(30*time.Second))
+	if !l.take("new", t0.Add(time.Minute)) {
+		t.Fatal("a new name was refused")
+	}
+	if len(l) != 2 || l["recent"].IsZero() || l["new"].IsZero() {
+		t.Fatalf("after the prune the limit holds %d names, want recent and new", len(l))
+	}
+	if l.take("recent", t0.Add(time.Minute)) {
+		t.Fatal("a name inside its window was let through")
+	}
+}
+
+// TestWorkerCrashLoopMarksOnce: a real supervisor whose worker says it
+// serves and then fails, respawned at once in a loop for half a second,
+// leaves one mark under its sandbox. A worker that fails before it serves
+// leaves none.
+func TestWorkerCrashLoopMarksOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		script string
+		want   []string
+	}{
+		{name: "fails at its start", script: "exit 1"},
+		{name: "serves, then fails", script: `printf x >&"$` + worker.ReadyFDEnv + `"; exit 1`, want: []string{"sb-loop:crashed"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := New(Config{RunDir: t.TempDir()}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			var spawns atomic.Int64
+			sup := worker.NewSupervisor(func(context.Context, string) (*exec.Cmd, error) {
+				spawns.Add(1)
+				return exec.Command("/bin/sh", "-c", tc.script), nil
+			})
+			marks := &gapMarks{}
+			d.SetWorkerGapRecorder(marks.note)
+			d.SetWorkerSupervisor(sup)
+			d.byID["sb-loop"] = &sandboxInstance{sandboxID: "sb-loop"}
+			// The shell never listens: the path only names the slot.
+			sock := filepath.Join(t.TempDir(), "s.sock")
+			if err := sup.Ensure(context.Background(), "sb-loop", sock); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(500 * time.Millisecond)
+			if err := sup.Stop("sb-loop"); err != nil {
+				t.Fatal(err)
+			}
+			if s := spawns.Load(); s < 5 {
+				t.Fatalf("only %d starts: the loop did not run", s)
+			}
+			if got := marks.list(); !slices.Equal(got, tc.want) {
+				t.Fatalf("%d starts left marks %v, want %v", spawns.Load(), got, tc.want)
+			}
+		})
+	}
+}

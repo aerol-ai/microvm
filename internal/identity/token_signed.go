@@ -162,6 +162,12 @@ func tokenRecordPayload(cell string, r TokenRecord) ([]byte, error) {
 		// signs one, so no data node honours one.
 		return nil, fmt.Errorf("%w: an enrollment token is never signed", ErrInvalidTokenRecord)
 	}
+	if r.RenewedFrom != "" {
+		// Only the enrollment credential renews itself (#2300), so no
+		// gateway signs a successor. A signed record that names one is
+		// not a gateway's: no data node honours it.
+		return nil, fmt.Errorf("%w: a renewed token is never signed", ErrInvalidTokenRecord)
+	}
 	created, err := signedSeconds("created_at", r.CreatedAt)
 	if err != nil {
 		return nil, err

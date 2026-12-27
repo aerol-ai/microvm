@@ -251,6 +251,34 @@ func TestFormatAuditRecordEgressUnverified(t *testing.T) {
 	}
 }
 
+// TestFormatAuditRecordWorkerGap: the node's mark of a WASM worker that
+// ended without writing what it held (#2335) has no count; the line says
+// so, and a worker's own worker_stopped count reads as before.
+func TestFormatAuditRecordWorkerGap(t *testing.T) {
+	at := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		dropped int64
+		want    string
+		notWant string
+	}{
+		{name: "the node's mark", want: "dropped=unknown"},
+		{name: "a worker's own count", dropped: 3, want: "dropped=3", notWant: "dropped=unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatAuditRecord("node-a", auditlog.Event{Time: at, Kind: auditKindEgress, Result: "success",
+				SandboxID: "sb-1", Reason: auditlog.LossWorkerStopped, Dropped: tc.dropped})
+			if !strings.Contains(got, tc.want) || tc.notWant != "" && strings.Contains(got, tc.notWant) {
+				t.Fatalf("line = %s; want %q and not %q", got, tc.want, tc.notWant)
+			}
+		})
+	}
+	other := formatAuditRecord("node-a", auditlog.Event{Time: at, Kind: auditKindEgress, Result: "success", SandboxID: "sb-1", Destination: "example.com:443"})
+	if strings.Contains(other, "dropped=") {
+		t.Fatalf("a dial's line = %s; want no dropped=", other)
+	}
+}
+
 // TestAuditSearchIncompleteAndLocal: a witnessed head newer than the
 // evidence past --max-lag makes the search INCOMPLETE (exit 3), as audit
 // verify does; a local log copy supplies the records not exported yet.

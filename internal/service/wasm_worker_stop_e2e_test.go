@@ -118,6 +118,12 @@ func TestStoppedWasmWorkerRecordsReachTheChain(t *testing.T) {
 		cmd.Stderr = os.Stderr
 		return cmd, nil
 	})
+	// The worker drains and exits 0, so its end leaves no node mark
+	// (#2335): its own records are in the spill, and a mark would count
+	// the same end twice.
+	sup.SetEndObserver(func(key string, end worker.WorkerEnd) {
+		t.Errorf("the drained worker %s was noted as ended undrained (%s)", key, end)
+	})
 	t.Cleanup(func() { _ = sup.Stop("alpha") })
 	if err := sup.Ensure(context.Background(), "alpha", sock); err != nil {
 		t.Fatal(err)

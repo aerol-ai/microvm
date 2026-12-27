@@ -113,6 +113,13 @@ func (a *app) formatWhoAmI(conn connection, who models.WhoAmI) string {
 	row("role", dash(who.Role))
 	row("team", teamLabel(who.Team))
 	row("via", viaLabel(conn, who))
+	// How old the credential is, which an operator checks here first when
+	// a renewal alert fires (#2300). Only an API token has a creation
+	// time, and a sandboxd older than the field sends none: then there is
+	// no row, rather than a row that guesses.
+	if who.CreatedAt != nil {
+		row("created", createdLabel(a.clock(), *who.CreatedAt))
+	}
 	row("expires", expiresLabel(a.clock(), who.ExpiresAt))
 	return b.String()
 }
@@ -163,6 +170,21 @@ func expiresLabel(now time.Time, at *time.Time) string {
 		return "in " + shortDuration(left) + " (" + at.UTC().Format("15:04 UTC") + ")"
 	}
 	return inDays(left) + " (" + at.UTC().Format(time.DateOnly) + ")"
+}
+
+// createdLabel is "54m ago (13:16 UTC)" within a day and "83 days ago
+// (2026-07-26)" beyond. A creation time after now (the two clocks
+// disagree) reads as just made.
+func createdLabel(now, at time.Time) string {
+	age := max(now.Sub(at), 0)
+	if age < 24*time.Hour {
+		return shortDuration(age) + " ago (" + at.UTC().Format("15:04 UTC") + ")"
+	}
+	days, unit := int(age/(24*time.Hour)), " days ago ("
+	if days == 1 {
+		unit = " day ago ("
+	}
+	return strconv.Itoa(days) + unit + at.UTC().Format(time.DateOnly) + ")"
 }
 
 // shortDuration is "3h12m", "54m" or "40s".

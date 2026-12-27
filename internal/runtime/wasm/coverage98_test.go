@@ -47,26 +47,30 @@ func TestCoverage98WorkerFSAndSeams(t *testing.T) {
 	}
 	// Chown to another uid fails for a non-root test, which is the branch
 	// that aborts the walk at the tree root.
-	tree := t.TempDir()
-	if err := os.WriteFile(filepath.Join(tree, "f"), []byte("a"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("f", filepath.Join(tree, "link")); err != nil {
-		t.Fatal(err)
-	}
-	if err := chownTree(tree, 1, 1); err == nil {
-		t.Fatal("chownTree to another uid")
-	}
+	refusedUnlessRoot(t, "chownTree to another uid", func(t *testing.T) {
+		tree := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tree, "f"), []byte("a"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("f", filepath.Join(tree, "link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := chownTree(tree, 1, 1); err == nil {
+			t.Fatal("chownTree to another uid")
+		}
+	})
 
 	log := slog.New(slog.DiscardHandler)
 	owned := New(Config{Worker: worker.Confinement{UID: 1, GID: 1}, RunDir: t.TempDir()}, log)
-	work := filepath.Join(t.TempDir(), "work")
-	if err := os.Mkdir(work, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := owned.ensureWorkDir(work); err == nil {
-		t.Fatal("ensureWorkDir handed a tree to another uid")
-	}
+	refusedUnlessRoot(t, "ensureWorkDir to another uid", func(t *testing.T) {
+		work := filepath.Join(t.TempDir(), "work")
+		if err := os.Mkdir(work, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := owned.ensureWorkDir(work); err == nil {
+			t.Fatal("ensureWorkDir handed a tree to another uid")
+		}
+	})
 
 	parentFile := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(parentFile, []byte("x"), 0o644); err != nil {
@@ -79,9 +83,11 @@ func TestCoverage98WorkerFSAndSeams(t *testing.T) {
 	if err != nil || staged == "" {
 		t.Fatal(err)
 	}
-	if _, err := owned.stageCheckpoint(filepath.Join(t.TempDir(), "owned", "mem.snap")); err == nil {
-		t.Fatal("stageCheckpoint chown")
-	}
+	refusedUnlessRoot(t, "stageCheckpoint chown", func(t *testing.T) {
+		if _, err := owned.stageCheckpoint(filepath.Join(t.TempDir(), "owned", "mem.snap")); err == nil {
+			t.Fatal("stageCheckpoint chown")
+		}
+	})
 	if err := owned.promoteCheckpoint(filepath.Join(t.TempDir(), "gone", "mem.snap"), filepath.Join(t.TempDir(), "out")); err == nil {
 		t.Fatal("promoteCheckpoint of a missing stage")
 	}
@@ -112,9 +118,11 @@ func TestCoverage98WorkerFSAndSeams(t *testing.T) {
 	if got := slotOK.SlotCompileCache(slotDir); got != "" {
 		t.Fatalf("SlotCompileCache with a directory marker = %q", got)
 	}
-	if got := owned.prepareCompileCache(filepath.Join(t.TempDir(), "prep")); got != "" {
-		t.Fatalf("prepareCompileCache = %q", got)
-	}
+	refusedUnlessRoot(t, "prepareCompileCache to another uid", func(t *testing.T) {
+		if got := owned.prepareCompileCache(filepath.Join(t.TempDir(), "prep")); got != "" {
+			t.Fatalf("prepareCompileCache = %q", got)
+		}
+	})
 
 	_ = wazeroVersion()
 	var nilD *Driver
@@ -171,13 +179,15 @@ func TestCoverage98CopyAndRemove(t *testing.T) {
 	}
 	// Owner cannot read a 000 directory, so the copy fails at the listing
 	// after the destination exists.
-	if err := os.Chmod(src, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(src, 0o700) })
-	if err := copyDir(src, filepath.Join(t.TempDir(), "dst")); err == nil {
-		t.Fatal("copyDir of an unreadable tree")
-	}
+	refusedUnlessRoot(t, "copyDir of an unreadable tree", func(t *testing.T) {
+		if err := os.Chmod(src, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(src, 0o700) })
+		if err := copyDir(src, filepath.Join(t.TempDir(), "dst")); err == nil {
+			t.Fatal("copyDir of an unreadable tree")
+		}
+	})
 	if err := os.Chmod(src, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -255,9 +265,11 @@ func TestCoverage98SharedAndCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	// v1 is mode 0, so listing it fails and the publish records the error.
-	if err := publishShared(stage, realShared); err == nil {
-		t.Fatal("publishShared unreadable version")
-	}
+	refusedUnlessRoot(t, "publishShared unreadable version", func(t *testing.T) {
+		if err := publishShared(stage, realShared); err == nil {
+			t.Fatal("publishShared unreadable version")
+		}
+	})
 	if err := os.Chmod(ver, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -290,15 +302,19 @@ func TestCoverage98SharedAndCheckpoint(t *testing.T) {
 	if err := plain.sharedLinkInto(src, filepath.Join(t.TempDir(), "no-owner"), "v"); err == nil {
 		t.Fatal("sharedLinkInto missing owner")
 	}
-	split := New(Config{HelperSockets: t.TempDir(), Worker: worker.Confinement{UID: 1, GID: 1}}, log)
-	if err := split.sharedLinkInto(src, owner, "v"); err == nil {
-		t.Fatal("shareAt to another gid")
-	}
+	refusedUnlessRoot(t, "shareAt to another gid", func(t *testing.T) {
+		split := New(Config{HelperSockets: t.TempDir(), Worker: worker.Confinement{UID: 1, GID: 1}}, log)
+		if err := split.sharedLinkInto(src, owner, "v"); err == nil {
+			t.Fatal("shareAt to another gid")
+		}
+	})
 	_ = os.RemoveAll(filepath.Join(owner, "v"))
-	owned := New(Config{Worker: worker.Confinement{UID: 1, GID: 1}}, log)
-	if err := owned.sharedLinkInto(src, owner, "w"); err == nil {
-		t.Fatal("fchownat to another uid")
-	}
+	refusedUnlessRoot(t, "fchownat to another uid", func(t *testing.T) {
+		owned := New(Config{Worker: worker.Confinement{UID: 1, GID: 1}}, log)
+		if err := owned.sharedLinkInto(src, owner, "w"); err == nil {
+			t.Fatal("fchownat to another uid")
+		}
+	})
 	// A file where the version folder should be is not EEXIST.
 	if err := os.WriteFile(filepath.Join(owner, "filever"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
@@ -306,13 +322,15 @@ func TestCoverage98SharedAndCheckpoint(t *testing.T) {
 	if err := plain.sharedLinkInto(src, owner, "filever"); err == nil {
 		t.Fatal("mkdirat onto a file")
 	}
-	ro := t.TempDir()
-	if err := os.Mkdir(filepath.Join(ro, "v"), 0o500); err != nil {
-		t.Fatal(err)
-	}
-	if err := plain.sharedLinkInto(src, ro, "v"); err == nil {
-		t.Fatal("link into a read-only version folder")
-	}
+	refusedUnlessRoot(t, "link into a read-only version folder", func(t *testing.T) {
+		ro := t.TempDir()
+		if err := os.Mkdir(filepath.Join(ro, "v"), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		if err := plain.sharedLinkInto(src, ro, "v"); err == nil {
+			t.Fatal("link into a read-only version folder")
+		}
+	})
 
 	mod := t.TempDir()
 	cd := New(Config{ModulesDir: mod, Worker: worker.Confinement{UID: os.Geteuid(), GID: os.Getegid()}}, log)

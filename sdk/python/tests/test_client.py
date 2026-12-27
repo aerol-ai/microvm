@@ -3039,6 +3039,7 @@ _WHOAMI_BODY = {
     "role": "runner",
     "team": "payments",
     "expires_at": "2027-01-02T03:04:05Z",
+    "created_at": "2026-10-04T03:04:05Z",
 }
 
 _TOKEN_BODY = {
@@ -3099,6 +3100,7 @@ class IdentityTests(unittest.TestCase):
                 "role": "runner",
                 "team": "payments",
                 "expiresAt": "2027-01-02T03:04:05Z",
+                "createdAt": "2026-10-04T03:04:05Z",
             },
         )
         self.server.routes[("GET", "/v1/whoami")] = (200, {"principal": {"kind": "operator", "id": "operator"}, "role": "admin"})

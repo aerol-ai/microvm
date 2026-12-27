@@ -7847,7 +7847,8 @@ mod tests {
                     "principal": {"kind": "token", "id": "tok_abc123def456", "name": "ci"},
                     "role": "runner",
                     "team": "payments",
-                    "expires_at": "2027-01-02T03:04:05Z"
+                    "expires_at": "2027-01-02T03:04:05Z",
+                    "created_at": "2026-10-04T03:04:05Z"
                 })
                 .to_string(),
             ),
@@ -7864,6 +7865,12 @@ mod tests {
         assert_eq!(who.role, "runner");
         assert_eq!(who.team.as_deref(), Some("payments"));
         assert_eq!(who.expires_at.as_deref(), Some("2027-01-02T03:04:05Z"));
+        assert_eq!(who.created_at.as_deref(), Some("2026-10-04T03:04:05Z"));
+        // The operator token has no creation time: the field stays None.
+        let operator: WhoAmI =
+            serde_json::from_value(serde_json::json!({"principal": {"kind": "operator", "id": "operator"}, "role": "admin"}))
+                .expect("an operator's whoami should decode");
+        assert_eq!(operator.created_at, None);
 
         let made = client
             .tokens()

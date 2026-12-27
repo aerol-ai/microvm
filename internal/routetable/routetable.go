@@ -302,6 +302,13 @@ const (
 	EnrollmentCredentialRevokeAction = controlplane.TicketRevokeEnrollmentCredential
 )
 
+// EnrollmentCredentialStatusAction is the action a fleet ticket names to
+// read one enrollment token (GET /v1/tokens/{id}): its first use tells the
+// fleet manager a replacement has worked. The handler checks the token's
+// role again, apart from the row: a ticket reads an enrollment token and
+// no other.
+const EnrollmentCredentialStatusAction = controlplane.TicketReadEnrollmentCredential
+
 // enrolled is r for a route the enrollment credential may call too.
 func enrolled(r Row) Row {
 	r.Callers |= Enrollment
@@ -472,7 +479,9 @@ var apiRows = map[string]Row{
 	// ticket may make or revoke the enrollment credential only; the
 	// handlers refuse it any other token (EnrollmentCredentialAction).
 	"GET /v1/tokens":                  call,
+	"GET /v1/tokens/{id}":             ticketRead(EnrollmentCredentialStatusAction), // the fleet manager reads an enrollment credential's first use (#2309)
 	"POST /v1/tokens":                 fleet(EnrollmentCredentialAction),
+	"POST /v1/tokens/renew":           enrolled(admin), // the customer's operator renews its own credential (#2300); the handler takes the enrollment credential only
 	"DELETE /v1/tokens/{id}":          fleet(EnrollmentCredentialRevokeAction),
 	"GET /v1/identity/roles":          call,
 	"PUT /v1/identity/roles/{tag}":    admin,

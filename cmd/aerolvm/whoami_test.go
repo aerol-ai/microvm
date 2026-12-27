@@ -209,9 +209,28 @@ func TestWhoAmILayouts(t *testing.T) {
 	if code := h.run("whoami"); code != exitOK {
 		t.Fatalf("whoami = %d %q", code, h.stderr.String())
 	}
+	// A sandboxd older than created_at: no created row, nothing guessed.
 	checkGolden(t, "whoami-token.golden", h.stdout.String())
 	if code := h.run("whoami", "--explain"); code != exitOK || !strings.HasSuffix(h.stdout.String(), "\nWhy:\n  an API token carries its own role and team; no binding is involved.\n") {
 		t.Fatalf("whoami --explain for a token = %q", h.stdout.String())
+	}
+
+	// A sandboxd that says when the token was made: the created row, and
+	// created_at in --json (sandboxd's answer as it came).
+	enroll, enrollID := w.apiToken(t, "cell-1-enrollment", day0.Add(29*24*time.Hour))
+	made := day0.Add(-61 * 24 * time.Hour)
+	w.server.set(func(s *fakeSandboxd) {
+		who := s.tokens[enroll]
+		who.Role, who.Team, who.CreatedAt = "enrollment", "*", &made
+		s.tokens[enroll] = who
+	})
+	h.env["SB_PAT_TOKEN"] = enroll
+	if code := h.run("whoami"); code != exitOK {
+		t.Fatalf("whoami = %d %q", code, h.stderr.String())
+	}
+	checkGolden(t, "whoami-token-created.golden", h.stdout.String())
+	if code := h.run("whoami", "--json"); code != exitOK || !strings.Contains(h.stdout.String(), `"created_at": "2026-08-17T14:10:00Z"`) || !strings.Contains(h.stdout.String(), enrollID) {
+		t.Fatalf("whoami --json with a creation time = %d %s", code, h.stdout.String())
 	}
 
 	h.env["SB_PAT_TOKEN"] = agenttoolstest.Token
@@ -378,6 +397,20 @@ func TestWhoAmIFormatting(t *testing.T) {
 	} {
 		if got := expiresLabel(now, tc.at); got != tc.want {
 			t.Errorf("expiresLabel(%v) = %q, want %q", tc.at, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		at   time.Duration
+		want string
+	}{
+		{-54 * time.Minute, "54m ago (13:16 UTC)"},
+		{-(3*time.Hour + 12*time.Minute), "3h12m ago (10:58 UTC)"},
+		{time.Minute, "0s ago (14:11 UTC)"}, // the clocks disagree: just made
+		{-25 * time.Hour, "1 day ago (2026-10-16)"},
+		{-83 * 24 * time.Hour, "83 days ago (2026-07-26)"},
+	} {
+		if got := createdLabel(now, now.Add(tc.at)); got != tc.want {
+			t.Errorf("createdLabel(%v) = %q, want %q", tc.at, got, tc.want)
 		}
 	}
 	for _, tc := range []struct {

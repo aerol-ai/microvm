@@ -826,26 +826,52 @@ func TestReviewCountsLostRecords(t *testing.T) {
 		name string
 		evs  []auditlog.Event
 		want int64
+		// possible: the node's marks of a worker that ended undrained
+		// (#2335), which no count can hold.
+		possible int64
 	}{
-		{"a node gap", []auditlog.Event{gap(5)}, 5},
-		{"a worker's queue overflow", []auditlog.Event{egress(auditlog.LossOverflow, 5)}, 5},
-		{"a worker's failed spill write", []auditlog.Event{egress(auditlog.LossSpillWriteFailed, 5)}, 5},
-		{"a stopping worker's unwritten records", []auditlog.Event{egress(auditlog.LossWorkerStopped, 4)}, 4},
-		{"every kind on one node", []auditlog.Event{gap(5), egress(auditlog.LossOverflow, 3), egress(auditlog.LossSpillWriteFailed, 2), egress(auditlog.LossWorkerStopped, 1)}, 11},
-		{"a rate_limited record is not a loss", []auditlog.Event{egress(auditlog.ReasonRateLimited, 5)}, 0},
-		{"an egress record with no reason is not a loss", []auditlog.Event{egress("", 0)}, 0},
+		{"a node gap", []auditlog.Event{gap(5)}, 5, 0},
+		{"a worker's queue overflow", []auditlog.Event{egress(auditlog.LossOverflow, 5)}, 5, 0},
+		{"a worker's failed spill write", []auditlog.Event{egress(auditlog.LossSpillWriteFailed, 5)}, 5, 0},
+		{"a stopping worker's unwritten records", []auditlog.Event{egress(auditlog.LossWorkerStopped, 4)}, 4, 0},
+		{"every kind on one node", []auditlog.Event{gap(5), egress(auditlog.LossOverflow, 3), egress(auditlog.LossSpillWriteFailed, 2), egress(auditlog.LossWorkerStopped, 1)}, 11, 0},
+		{"a rate_limited record is not a loss", []auditlog.Event{egress(auditlog.ReasonRateLimited, 5)}, 0, 0},
+		{"an egress record with no reason is not a loss", []auditlog.Event{egress("", 0)}, 0, 0},
+		{"the node's marks of undrained workers count apart", []auditlog.Event{egress(auditlog.LossWorkerStopped, 0), egress(auditlog.LossWorkerStopped, 0)}, 0, 2},
+		{"a worker's own count and a node mark", []auditlog.Event{egress(auditlog.LossWorkerStopped, 3), egress(auditlog.LossWorkerStopped, 0)}, 3, 1},
+		{"an overflow with no count is no mark", []auditlog.Event{egress(auditlog.LossOverflow, 0)}, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newReviewShare("node-a")
 			for _, ev := range tc.evs {
 				s.observe(ev)
 			}
-			if s.lost != tc.want {
-				t.Fatalf("lost %d, want %d", s.lost, tc.want)
+			if s.lost != tc.want || s.possibleGaps != tc.possible {
+				t.Fatalf("lost %d, possible gaps %d; want %d, %d", s.lost, s.possibleGaps, tc.want, tc.possible)
 			}
 			r := buildAccessReview(nil, []*reviewShare{s}, t0.Add(-time.Hour), reviewNow, false)
-			if len(r.Nodes) != 1 || r.Nodes[0].Lost != tc.want {
-				t.Fatalf("the report's records_lost: %+v, want %d", r.Nodes, tc.want)
+			if len(r.Nodes) != 1 || r.Nodes[0].Lost != tc.want || r.Nodes[0].PossibleGaps != tc.possible {
+				t.Fatalf("the report's records_lost and possible_gaps: %+v, want %d, %d", r.Nodes, tc.want, tc.possible)
+			}
+			notes := nodeNotes(r.Nodes[0], false)
+			if has := strings.Contains(notes, "count unknown"); has != (tc.possible > 0) {
+				t.Fatalf("notes %q: a possible-gap note %v, want %v", notes, has, tc.possible > 0)
+			}
+			// It counts marks (one per sandbox a worker served), not workers.
+			if tc.possible > 0 && !strings.Contains(notes, fmt.Sprintf("%d worker_stopped mark", tc.possible)) {
+				t.Fatalf("notes %q do not count %d worker_stopped marks", notes, tc.possible)
+			}
+			var csv bytes.Buffer
+			writeAccessReviewCSV(&csv, r)
+			if has := strings.Contains(csv.String(), fmt.Sprintf("possible_gaps=%d", tc.possible)); has != (tc.possible > 0) {
+				t.Fatalf("CSV possible_gaps=%d: %v, want %v\n%s", tc.possible, has, tc.possible > 0, csv.String())
+			}
+			raw, err := json.Marshal(r.Nodes[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if has := strings.Contains(string(raw), `"possible_gaps"`); has != (tc.possible > 0) {
+				t.Fatalf("JSON %s: possible_gaps %v, want %v", raw, has, tc.possible > 0)
 			}
 		})
 	}
