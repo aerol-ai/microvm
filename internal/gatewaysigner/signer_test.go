@@ -617,14 +617,23 @@ func TestSignerTwoGatewaysOneReset(t *testing.T) {
 // #2033: a rolled-back reset puts back the revokes made after the backup
 // that the gateway verified (Published.Revoked), so a gateway that starts
 // after the restore serves them too. With none verified, the backup's
-// list is all the Secret holds.
+// list is all the Secret holds. A wiped Secret puts nothing back, even
+// with a union: its new approval key ends every earlier API token.
 func TestSignerRolledBackKeepsRevokes(t *testing.T) {
+	before, after := testID(1), testID(2)
 	for _, tc := range []struct {
 		name     string
 		verified bool
+		// wipe empties the Secret where the others restore the backup.
+		wipe      bool
+		wantReset Reset
+		wantBack  int
+		// listed is what a gateway started after the reset serves.
+		listed []string
 	}{
-		{"the gateway verified the revoke", true},
-		{"nothing verified", false},
+		{"restored: the gateway verified the revoke", true, false, ResetRolledBack, 1, []string{before, after}},
+		{"restored: nothing verified", false, false, ResetRolledBack, 0, []string{before}},
+		{"wiped: the gateway verified both revokes", true, true, ResetWiped, 0, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ring, f, clock := dataRing(t), emptySecret(), newClock()
@@ -632,7 +641,6 @@ func TestSignerRolledBackKeepsRevokes(t *testing.T) {
 			ctx := context.Background()
 			mustSync(t, g, 0, true) // generation 1
 			exp := clock.now().Unix() + 3600
-			before, after := testID(1), testID(2)
 			revoke := func(id string) {
 				t.Helper()
 				if changed, err := g.Revoke(ctx, map[string]int64{id: exp}); err != nil || !changed {
@@ -647,24 +655,71 @@ func TestSignerRolledBackKeepsRevokes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			f.set(func(f *fakeAPI) { f.data = backup })
+			if tc.wipe {
+				f.set(func(f *fakeAPI) { f.data = nil })
+			} else {
+				f.set(func(f *fakeAPI) { f.data = backup })
+			}
 
 			p := Published{Generation: 3, Known: true}
-			want := 0
 			if tc.verified {
-				p.Revoked, want = l.Revoked, 1
+				p.Revoked = l.Revoked
 			}
 			st, err := g.SyncPublished(ctx, p)
-			if err != nil || st.Reset != ResetRolledBack || st.Generation != 4 || st.RevokedPutBack != want || st.RevokedLost != 0 {
+			if err != nil || st.Reset != tc.wantReset || st.Generation != 4 || st.RevokedPutBack != tc.wantBack || st.RevokedLost != 0 {
 				t.Fatalf("pass = %+v, %v", st, err)
 			}
 			fresh := signerOn(t, f, ring, clock)
 			mustSync(t, fresh, 4, true)
 			got, err := fresh.RevokedSince(nil)
-			if err != nil || got.Signed == nil || got.Revoked[before] != exp || (got.Revoked[after] == exp) != tc.verified {
-				t.Fatalf("a gateway started after the restore lists %v, %v", got.Revoked, err)
+			want := map[string]int64{}
+			for _, id := range tc.listed {
+				want[id] = exp
+			}
+			if err != nil || got.Signed == nil || len(got.Revoked) != len(want) {
+				t.Fatalf("a gateway started after the reset lists %v, %v; want %v", got.Revoked, err, want)
+			}
+			for id, e := range want {
+				if got.Revoked[id] != e {
+					t.Fatalf("a gateway started after the reset lists %v; want %v", got.Revoked, want)
+				}
 			}
 		})
+	}
+}
+
+// A reset's counts are its own: a wipe after a rolled-back reset that left
+// revokes out (the list was full) reports 0 put back and 0 lost, not the
+// earlier reset's numbers.
+func TestSignerWipeAfterALossyResetCountsNothing(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	st := goodState()
+	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 3, Seed: key(10), Created: 1_800_000_000}}
+	st.Revoked = map[string]int64{}
+	exp := clock.now().Unix() + 3600
+	for i := range MaxListed {
+		st.Revoked[testID(i)] = exp
+	}
+	sealed, _, err := Seal(ring, "aerolvm/t-gateway-signer", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+	mustSync(t, g, 4, true) // generation 4, the list full
+
+	// The cell published generation 6: the Secret is rolled back, and the
+	// union's one extra revoke does not fit.
+	p := Published{Generation: 6, Known: true, Revoked: map[string]int64{testID(MaxListed): exp}}
+	rb, err := g.SyncPublished(context.Background(), p)
+	if err != nil || rb.Reset != ResetRolledBack || rb.Generation != 7 || rb.RevokedPutBack != 0 || rb.RevokedLost != 1 {
+		t.Fatalf("the rolled-back reset: %+v, %v", rb, err)
+	}
+	clock.add(time.Second)
+	f.set(func(f *fakeAPI) { f.data = nil })
+	wiped := mustSync(t, g, 7, true)
+	if wiped.Reset != ResetWiped || wiped.Generation != 8 || wiped.RevokedPutBack != 0 || wiped.RevokedLost != 0 {
+		t.Fatalf("the wipe after it: %+v", wiped)
 	}
 }
 
