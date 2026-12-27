@@ -31,6 +31,7 @@ import (
 	cntr "github.com/aerol-ai/microvm/internal/runtime/containerd"
 	fcruntime "github.com/aerol-ai/microvm/internal/runtime/firecracker"
 	isolateruntime "github.com/aerol-ai/microvm/internal/runtime/isolate"
+	"github.com/aerol-ai/microvm/internal/runtime/resolvconf"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/internal/version"
@@ -260,6 +261,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		netrules.WarnIfLegacyIptables(cfg.NetrulesBackend, logger)
 	}
 	logNetworkPolicyEnforcement(logger, cfg, rules.Enabled() || (split && cfg.EnableNetworkRules))
+	logSandboxDNS(logger, resolvconf.HostSources)
 	if prepareBlockSets(rules, netrules.ChainDockerUser, logger) {
 		defer startBlockSetReassert(ctx, rules, logger)()
 	}

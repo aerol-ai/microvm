@@ -117,12 +117,14 @@ func toolboxEnvFile(toolboxToken string, slot *TapSlot) string {
 // upstream resolvers, as a container gets them. A container runtime mounts
 // one in; a VM has only what its disk holds, and stock images (alpine)
 // ship none, so musl asked 127.0.0.1 and no lookup left the guest, not even
-// to the egress gateway's DNS redirect on the TAP (UC-204). Variables so
-// tests can stand in a host.
+// to the egress gateway's DNS redirect on the TAP (UC-204). The guest runs
+// with IPv6 off (guestNoIPv6Arg), and on a systemd-resolved host the
+// servers come from systemd's upstream list (resolvconf.Read, #1945).
+// Variables so tests can stand in a host.
 var (
-	hostResolvConfPath = resolvconf.HostPath
-	guestResolvConf    = func() []byte {
-		body, err := resolvconf.Generate(hostResolvConfPath)
+	hostResolvSources = resolvconf.HostSources
+	guestResolvConf   = func() []byte {
+		body, err := resolvconf.Generate(hostResolvSources)
 		if err != nil {
 			return []byte(resolvconf.Fallback)
 		}
