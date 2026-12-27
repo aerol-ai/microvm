@@ -546,6 +546,45 @@ groups:
           description: "aerolvm_audit_ingest_unverified_lost_total increased in the last 5 minutes. The node could not read a WASM sandbox's placement to check its egress records, and the worker that sent them has no audit spill folder, so it dropped them. No gap marker is written. The loss stops when placement reads succeed again: fix the link to the cell or the placement reads (aerolvm_audit_ingest_unverified_total rises with them). The runbook says which workers have no spill folder."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#egress-records-lost-sandboxdauditegressrecordslost"
 
+      # WASM workers' audit spill folders, sized by sandboxd's audit drain
+      # every 10 s and at its start (#2336). Past the node's total cap
+      # (SB_AUDIT_WASM_SPILL_MAX_BYTES), or for one worker's folder that
+      # breaks the rules, the drain removes spill files unread, one gap
+      # marker each. sandboxd seeds both counters at 0, but the pass at
+      # start can count before the first scrape, so a series first seen
+      # above 0 fires too.
+      - alert: SandboxdAuditWasmSpillCut
+        expr: |
+          sum by (instance) (increase(aerolvm_audit_worker_spill_cut_total[15m])) > 0
+          or
+          count by (instance) (aerolvm_audit_worker_spill_cut_total > 0 unless aerolvm_audit_worker_spill_cut_total offset 15m)
+        for: 0m
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "WASM audit spill files were removed unread on this node"
+          description: "{{ $labels.instance }}: sandboxd removed WASM workers' audit spill files unread (aerolvm_audit_worker_spill_cut_total), with one gap marker each. Their egress records are lost. Reason spill_total_cap: the node's spill folders passed SB_AUDIT_WASM_SPILL_MAX_BYTES, because workers could not post to the audit ingest for a long time; fix the ingest. Reason spill_too_large, or other files in a folder: a worker broke its rules, and SandboxdAuditWasmWorkerQuarantined fires too. The log line names the folder and the sandbox."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut"
+
+      # A worker whose spill folder breaks the rules is quarantined: stopped,
+      # and its sandbox fails closed until it is started again. Only a
+      # worker that broke out of its engine, or one from a release before
+      # the 4 MiB cap, leaves such a folder.
+      - alert: SandboxdAuditWasmWorkerQuarantined
+        expr: |
+          sum by (instance) (increase(aerolvm_audit_worker_spill_quarantined_total[15m])) > 0
+          or
+          count by (instance) (aerolvm_audit_worker_spill_quarantined_total > 0 unless aerolvm_audit_worker_spill_quarantined_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: secrets-audit
+        annotations:
+          summary: "a WASM worker broke its audit spill rules and was stopped"
+          description: "{{ $labels.instance }}: sandboxd found a WASM worker's audit spill folder that no worker keeping the rules writes (a spill file over 4 MiB, or other files), and quarantined the worker (aerolvm_audit_worker_spill_quarantined_total). It is stopped, and its sandbox fails closed until it is started again. Treat it as a security event: the guest may have escaped the WASM engine. The log line names the folder and the sandbox; keep the logs before you start or destroy the sandbox. Right after an upgrade from v0.7.x, it can also be a worker from before the cap: see the runbook."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined"
+
       # One sandbox is over its per-sandbox egress evidence budget. Not data
       # loss in the gap sense — the refusals are recorded as that sandbox's own
       # rate_limited record — but sustained firing means a tenant is flooding

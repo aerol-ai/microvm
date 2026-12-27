@@ -596,3 +596,14 @@ func TestIdentityFloorResetAlertFires(t *testing.T) {
 func TestIdentityFloorFileErrorsAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-identity-floor-file-errors.test.yaml")
 }
+
+// TestAuditWasmSpillAlertsFire runs promtool's unit tests for
+// SandboxdAuditWasmSpillCut and SandboxdAuditWasmWorkerQuarantined
+// (testdata/sandboxd-audit-wasm-spill.test.yaml, #2336), on the setup rules
+// and on the chart's copies: a cut or a quarantine fires, the first one
+// too when the pass at sandboxd's start counted before the first scrape (a
+// series born above 0), a counter that stays 0 never fires, and a restart
+// that drops it does not. Same tools rule as TestRootHelperRefusalAlertFires.
+func TestAuditWasmSpillAlertsFire(t *testing.T) {
+	promtoolOnSetupAndChart(t, "sandboxd-audit-wasm-spill.test.yaml")
+}

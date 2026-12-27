@@ -1573,6 +1573,37 @@ so it keeps that name and its runbook:
 pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
 Then check that pod's link to the cell, and follow the runbook above.
 
+## SandboxdAuditWasmSpillCut
+
+**What it means.** A worker pod removed WASM workers' audit spill files
+unread, one gap marker each. The spill folders are in the pod's `state`
+volume, beside the database. All of them share one cap,
+`SB_AUDIT_WASM_SPILL_MAX_BYTES` (1 GiB by default), and each worker's
+file has its own cap of 4 MiB
+([#2336](https://github.com/aerol-ai/microvm/issues/2336)). This alert is
+the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps
+that name and its runbook:
+[WASM spill over the total cap](secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut).
+
+**Check.** The alert's `instance` is the worker pod's address. Find the
+pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
+Its log names each folder and sandbox it cut. To raise the cap, set
+`worker.extraEnv.SB_AUDIT_WASM_SPILL_MAX_BYTES`, only if the `state`
+volume has room.
+
+## SandboxdAuditWasmWorkerQuarantined
+
+**What it means.** A worker pod found a WASM worker's audit spill folder
+that no worker keeping the rules writes, and stopped that worker. Its
+sandbox fails closed until it is started again. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[WASM worker stopped for its spill folder](secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined).
+
+**Check.** Find the pod as above. Its log line
+`a WASM worker broke the spill rules` names the folder and the sandbox.
+Keep the pod's logs before you start or destroy that sandbox.
+
 ## SandboxdDataRingRewrapNeeded
 
 **What it means.** A gateway or worker of a remote cell starts its data

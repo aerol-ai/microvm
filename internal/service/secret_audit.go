@@ -320,6 +320,9 @@ type fileAuditSink struct {
 	spillVerify   func(capability string, now time.Time) (sandboxID, incarnationID string, err error)
 	spillActor    func() string
 	spillOwnerRef func(sandboxID string) string
+	// spillCap sizes the workers' folders and cuts them to the node's
+	// total cap (secret_audit_spill_cap.go); nil when there is no cap.
+	spillCap *spillCap
 }
 
 // fileAuditSinkOptions configures newFileAuditSinkFrom. Zero values keep the
@@ -349,6 +352,12 @@ type fileAuditSinkOptions struct {
 	// on an authenticated line, mirroring auditIngestServer.handleEgress.
 	spillActor    func() string
 	spillOwnerRef func(sandboxID string) string
+	// wasmSpillMax caps all WASM worker spill folders together
+	// (SB_AUDIT_WASM_SPILL_MAX_BYTES); 0 sizes and cuts nothing.
+	wasmSpillMax int64
+	// wasmSpillEvery is the time between size passes; 0 is
+	// workerSpillCapEvery. Tests shorten it.
+	wasmSpillEvery time.Duration
 }
 
 func newFileAuditSink(auditDir string, buffer int) (*fileAuditSink, error) {
@@ -416,7 +425,11 @@ func newFileAuditSinkFrom(auditDir string, opts fileAuditSinkOptions) (*fileAudi
 	if err := s.withAuditFileLock(s.openLocked); err != nil {
 		return nil, err
 	}
+	// The writer reads spillCap on every turn of its loop: it is set
+	// before the writer starts and never again.
+	s.spillCap = newSpillCap(s.workerSpillPath, opts.wasmSpillMax, opts.wasmSpillEvery)
 	go s.loop()
+	s.startSpillCap()
 	return s, nil
 }
 
@@ -839,6 +852,9 @@ func (s *fileAuditSink) Close() {
 	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return
 	}
+	// The cap pass hands its cuts to the writer: it stops first, while
+	// the writer still runs.
+	s.stopSpillCap()
 	s.sendMu.Lock()
 	close(s.ch)
 	close(s.spillCh)
@@ -1057,6 +1073,8 @@ func (s *fileAuditSink) loop() {
 					_ = s.writeEventBatch(merged, false, true)
 				}
 			}
+		case req := <-s.spillCapReq():
+			req.done <- s.cutWorkerSpill(req.cuts)
 		case <-ticker.C:
 			s.flushEgressQuotaMarkers(false)
 			s.flushAPIFlood(false)
@@ -3061,6 +3079,7 @@ func (s *Service) ensureSecretAuditSink() {
 				_, ownerRef := s.auditIdentityFor(sandboxID)
 				return ownerRef
 			},
+			wasmSpillMax: s.cfg.AuditWasmSpillMaxBytes,
 		})
 		if err != nil {
 			s.secretAuditInitErr = err

@@ -732,6 +732,32 @@ groups:
           summary: "WASM egress audit records are being lost on this node"
           description: "aerolvm_audit_ingest_unverified_lost_total increased in the last 5 minutes. The node could not read a WASM sandbox's placement to check its egress records, and the worker that sent them has no audit spill folder, so it dropped them. No gap marker is written. The loss stops when placement reads succeed again: fix the link to the cell or the placement reads (aerolvm_audit_ingest_unverified_total rises with them). The runbook says which workers have no spill folder."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#egress-records-lost-sandboxdauditegressrecordslost"
+      - alert: SandboxdAuditWasmSpillCut
+        expr: |
+          sum by (instance) (increase(aerolvm_audit_worker_spill_cut_total[15m])) > 0
+          or
+          count by (instance) (aerolvm_audit_worker_spill_cut_total > 0 unless aerolvm_audit_worker_spill_cut_total offset 15m)
+        for: 0m
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "WASM audit spill files were removed unread on this node"
+          description: "{{ $labels.instance }}: sandboxd removed WASM workers' audit spill files unread (aerolvm_audit_worker_spill_cut_total), with one gap marker each. Their egress records are lost. Reason spill_total_cap: the node's spill folders passed SB_AUDIT_WASM_SPILL_MAX_BYTES, because workers could not post to the audit ingest for a long time; fix the ingest. Reason spill_too_large, or other files in a folder: a worker broke its rules, and SandboxdAuditWasmWorkerQuarantined fires too. The log line names the folder and the sandbox."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut"
+      - alert: SandboxdAuditWasmWorkerQuarantined
+        expr: |
+          sum by (instance) (increase(aerolvm_audit_worker_spill_quarantined_total[15m])) > 0
+          or
+          count by (instance) (aerolvm_audit_worker_spill_quarantined_total > 0 unless aerolvm_audit_worker_spill_quarantined_total offset 15m)
+        for: 0m
+        labels:
+          severity: critical
+          component: secrets-audit
+        annotations:
+          summary: "a WASM worker broke its audit spill rules and was stopped"
+          description: "{{ $labels.instance }}: sandboxd found a WASM worker's audit spill folder that no worker keeping the rules writes (a spill file over 4 MiB, or other files), and quarantined the worker (aerolvm_audit_worker_spill_quarantined_total). It is stopped, and its sandbox fails closed until it is started again. Treat it as a security event: the guest may have escaped the WASM engine. The log line names the folder and the sandbox; keep the logs before you start or destroy the sandbox. Right after an upgrade from v0.7.x, it can also be a worker from before the cap: see the runbook."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined"
 
   # The data ring of a remote cell (BYOC Phase 4a.1). Copies of
   # setup/prometheus/sandboxd-alerts.yml like the group above. Only the
