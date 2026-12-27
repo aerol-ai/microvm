@@ -82,6 +82,8 @@ var k8sAlerts = map[string]string{
 var chartSetupAlerts = map[string]bool{
 	"SandboxdRootHelperRefusal":             true,
 	"SandboxdAuditEgressRecordsLost":        true,
+	"SandboxdAuditWasmSpillCut":             true,
+	"SandboxdAuditWasmWorkerQuarantined":    true,
 	"SandboxdDataRingRewrapNeeded":          true,
 	"SandboxdDataRingCopyRefused":           true,
 	"SandboxdKeyRevoked":                    true,

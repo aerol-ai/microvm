@@ -51,6 +51,10 @@ type WasmAdoptReport struct {
 // re-established first, which adopts their helpers, so the instance sees
 // the same binds it had.
 func (s *Service) AdoptWasmSandboxes(ctx context.Context) WasmAdoptReport {
+	// Last, after FinishAdoption: the audit spill cap seeks the worker of a
+	// broken spill folder it found before the workers were taken over, and
+	// stops seeking once they are (#2336).
+	defer s.spillCapWorkersAdopted()
 	var report WasmAdoptReport
 	if s.wasm == nil || !s.cfg.EnableWasm {
 		return report

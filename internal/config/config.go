@@ -22,6 +22,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/internal/hostuser"
 	"github.com/aerol-ai/microvm/pkg/auditexport"
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/auditwitness"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
@@ -43,6 +44,11 @@ const (
 	defaultToolboxPort           = 2280
 	minEnterpriseCredentialBytes = 32
 )
+
+// DefaultAuditWasmSpillMaxBytes is SB_AUDIT_WASM_SPILL_MAX_BYTES's
+// default: 1 GiB, room for 256 WASM workers each at its own 4 MiB cap
+// (auditlog.WorkerSpillMaxBytes) while the audit ingest is out of reach.
+const DefaultAuditWasmSpillMaxBytes int64 = 1 << 30
 
 // DefaultContainerdRunDir is the single source of truth for the containerd
 // per-sandbox host-file workdir default (resolv.conf, hosts, task logs).
@@ -2183,6 +2189,14 @@ type Config struct {
 	// SB_AUDIT_EGRESS_SANDBOX_BURST.
 	AuditEgressSandboxRate  float64
 	AuditEgressSandboxBurst int
+	// AuditWasmSpillMaxBytes caps all WASM worker audit spill folders on
+	// the node together (<data dir>/audit/wasm-spill). Each worker keeps
+	// its own file under auditlog.WorkerSpillMaxBytes; nothing else bounds
+	// how many there are. sandboxd's audit drain sizes them every few
+	// seconds and, past this, removes the largest unread, one gap each
+	// (#2336). It cannot be below one worker's cap. Default 1 GiB.
+	// SB_AUDIT_WASM_SPILL_MAX_BYTES.
+	AuditWasmSpillMaxBytes int64
 	// AuditExportFilePath is the file backend target ("-" = stdout).
 	// SB_AUDIT_EXPORT_FILE_PATH.
 	AuditExportFilePath string
@@ -3253,6 +3267,7 @@ func load(keyTool bool) (Config, error) {
 		AuditQueueMax:                 getEnvInt("SB_AUDIT_QUEUE_MAX", 0),
 		AuditEgressSandboxRate:        getEnvFloat("SB_AUDIT_EGRESS_SANDBOX_RATE", 25),
 		AuditEgressSandboxBurst:       getEnvInt("SB_AUDIT_EGRESS_SANDBOX_BURST", 250),
+		AuditWasmSpillMaxBytes:        getEnvInt64("SB_AUDIT_WASM_SPILL_MAX_BYTES", DefaultAuditWasmSpillMaxBytes),
 		AuditOverflowPolicy:           strings.ToLower(strings.TrimSpace(os.Getenv("SB_AUDIT_OVERFLOW_POLICY"))),
 		AuditExportFilePath:           strings.TrimSpace(os.Getenv("SB_AUDIT_EXPORT_FILE_PATH")),
 		AuditExportWebhookHMACKey:     strings.TrimSpace(os.Getenv("SB_AUDIT_EXPORT_WEBHOOK_HMAC_KEY")),
@@ -4212,6 +4227,17 @@ func load(keyTool bool) (Config, error) {
 	}
 	if cfg.AuditEgressSandboxBurst < 1 {
 		return Config{}, errors.New("SB_AUDIT_EGRESS_SANDBOX_BURST must be >= 1")
+	}
+	// A value that does not parse refuses the boot, as a value too small
+	// does: keeping the default for "512MB" would hide that the operator's
+	// cap is not the one in force.
+	if raw := strings.TrimSpace(os.Getenv("SB_AUDIT_WASM_SPILL_MAX_BYTES")); raw != "" {
+		if _, err := strconv.ParseInt(raw, 10, 64); err != nil {
+			return Config{}, fmt.Errorf("SB_AUDIT_WASM_SPILL_MAX_BYTES must be a whole number of bytes, got %q", raw)
+		}
+	}
+	if cfg.AuditWasmSpillMaxBytes < auditlog.WorkerSpillMaxBytes {
+		return Config{}, fmt.Errorf("SB_AUDIT_WASM_SPILL_MAX_BYTES must be at least %d, one WASM worker's own spill cap: got %d", auditlog.WorkerSpillMaxBytes, cfg.AuditWasmSpillMaxBytes)
 	}
 	if cfg.AuditQueueMax < 0 {
 		return Config{}, errors.New("SB_AUDIT_QUEUE_MAX must be >= 0")
