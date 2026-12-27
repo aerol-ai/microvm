@@ -220,13 +220,16 @@ type k8sBinding struct {
 
 // k8sRole is the part of a Role or ClusterRole verify reads.
 type k8sRole struct {
-	Rules []struct {
-		APIGroups       []string `json:"apiGroups"`
-		Resources       []string `json:"resources"`
-		ResourceNames   []string `json:"resourceNames"`
-		Verbs           []string `json:"verbs"`
-		NonResourceURLs []string `json:"nonResourceURLs"`
-	} `json:"rules"`
+	Rules []k8sRule `json:"rules"`
+}
+
+// k8sRule is one rule of a Role or ClusterRole.
+type k8sRule struct {
+	APIGroups       []string `json:"apiGroups"`
+	Resources       []string `json:"resources"`
+	ResourceNames   []string `json:"resourceNames"`
+	Verbs           []string `json:"verbs"`
+	NonResourceURLs []string `json:"nonResourceURLs"`
 }
 
 // beyond names the first right the role gives that a pod-mode worker must
