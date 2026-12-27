@@ -136,6 +136,9 @@ func wireWasmRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger
 		driver.SetWorkerCgroup(workerCgroup)
 	}
 	driver.SetModuleResolver(resolver)
+	// A worker that ends without writing the egress records it held leaves
+	// a mark under each sandbox it served (#2335).
+	driver.SetWorkerGapRecorder(svc.NoteWasmWorkerGap)
 	driver.SetWorkerSupervisor(supervisor)
 	driver.SetAuditCapabilityIssuer(func(sandboxID string) (string, string, error) {
 		return svc.IssueEgressAuditCapabilityForSandbox(sandboxID, workerAuditCapabilityTTL)
@@ -277,6 +280,9 @@ func wireWasmRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger
 	if wasmWiringTestHook != nil {
 		wasmWiringTestHook(resolver)
 	}
+	if wasmDriverTestHook != nil {
+		wasmDriverTestHook(driver)
+	}
 	return pool
 }
 
@@ -333,6 +339,11 @@ func effectiveWasmCompileCacheDir(cfg config.Config) string {
 // wasmWiringTestHook is invoked at the end of wireWasmRuntime so tests can
 // exercise the wired resolver without exporting it from service.
 var wasmWiringTestHook func(*wasmmod.ModuleResolver)
+
+// wasmDriverTestHook is invoked with the wired driver, so a test can check
+// what only this wiring sets: where a worker's undrained end is marked
+// (#2335). Nothing else would notice that line gone.
+var wasmDriverTestHook func(*wasmruntime.Driver)
 
 // seedStandardModules resolves each reserved keyword to its content digest +
 // path and registers it as a warm-pool refill target, so the standard runtimes

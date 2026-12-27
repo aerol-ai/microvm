@@ -83,6 +83,19 @@ On `SIGTERM` the worker:
 5. Exits. If that write failed, it logs `wasm worker stop: the last
    egress audit write failed` and exits with status 4.
 
+A worker can also end without that write (#2335): it crashes, it is
+killed after the 250 ms, it is quarantined, or its last write fails. Then
+`sandboxd` writes one `egress` record with `reason: worker_stopped` and no
+`dropped` count under each sandbox the worker ran. It says records may be
+missing; the count is unknown. `sandboxd` tells the ends apart by the
+worker's exit status: only a worker whose last write landed exits 0, so
+that end gets no mark and is never counted twice. A worker that sandboxd
+did not start itself (adopted after a restart, or started by the root
+helper in privilege mode split) has no status sandboxd can read. Then a
+kill, a quarantine or an exit nobody asked for gets a mark, and an exit
+within the 250 ms does not, even one with status 4. The worker's log line
+above is the only trace of that case.
+
 What to watch:
 
 | Signal | Meaning | What to do |
@@ -90,3 +103,6 @@ What to watch:
 | `aerolvm_wasm_worker_stop_killed_total` rises (sandboxd expvar) | A worker did not exit within 250 ms of `SIGTERM` and was killed. Records it still held may be missing, with no count. | Check the node's disk: the last write is one fsync. Look for `wasm worker stop` lines in the worker's log |
 | Log line `wasm worker stop: the last egress audit write failed` | The spill disk refused the last write. If the line says the records are counted in loss markers, the loss is on disk with its count; otherwise it is not | Free or fix the disk under the audit folder |
 | `gap` records with `reason: worker_stopped` | A stopping worker had records it could not tie to a sandbox: a send just taken off its queue was not handed on within 50 ms, or a connection attempt it cut did not come back within 20 ms. The `dropped` count is how many | Expected to be rare: the hand-on is a few instructions, and a cut attempt comes back in well under a millisecond. Many of them mean the worker's process was starved of CPU while it stopped |
+| `egress` records with `reason: worker_stopped` and no `dropped` | The worker ended without writing what it held. Records may be missing, count unknown. At most one a minute per sandbox; a worker that ended before it served leaves none | Look at `aerolvm_wasm_worker_ended_undrained_total` for the cause, and at the `wasm worker ended without writing` line in sandboxd's log |
+| `aerolvm_wasm_worker_gap_marks_skipped_total` rises (sandboxd expvar) | A worker ended again within a minute of its sandbox's last mark, so no new mark was written. The log line is once a minute too, with `ends_not_logged` | A worker that serves, then crashes, in a loop: read its log for the cause |
+| `aerolvm_wasm_worker_ended_undrained_total` rises (sandboxd expvar, by `killed`, `quarantined`, `unwritten`, `crashed`) | Workers ended without writing the records they held, and each sandbox they ran got the mark above (one a minute at most) | `killed`: as for `aerolvm_wasm_worker_stop_killed_total` above. `unwritten`: fix the disk under the audit folder. `crashed`: read the worker's log for a panic, and the kernel log for an OOM kill. `quarantined`: find the `wasm worker broke the protocol` line in sandboxd's log |

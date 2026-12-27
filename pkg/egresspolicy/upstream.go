@@ -124,6 +124,11 @@ func (u *Upstream) ProxyHeader() http.Header {
 	return http.Header{"Proxy-Authorization": {u.auth}}
 }
 
+// connectAnswered runs once DialConnect has read the proxy's 200. It does
+// nothing; a test cancels there, to land a cancel with the answer, which
+// no timing can do for sure.
+var connectAnswered = func() {}
+
 // DialConnect opens a tunnel to addr (name:port) through the upstream.
 func (u *Upstream) DialConnect(ctx context.Context, addr string) (net.Conn, error) {
 	d := net.Dialer{Timeout: u.timeout}
@@ -165,6 +170,7 @@ func (u *Upstream) DialConnect(ctx context.Context, addr string) (net.Conn, erro
 	if resp.StatusCode != http.StatusOK {
 		return fail(fmt.Errorf("CONNECT %s answered %s", addr, resp.Status))
 	}
+	connectAnswered()
 	if !cut() {
 		// The cancel came with the answer: the deadline is in the past.
 		return fail(ctx.Err())

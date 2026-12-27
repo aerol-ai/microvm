@@ -658,7 +658,10 @@ What to expect and check:
    a failed write (or queued behind one), and `worker_stopped` for records
    a stopping worker could not hand to its last write in time. Those it
    cannot tie to a sandbox, so their marker is a `gap` (see "Stop" in
-   `setup/runbooks/wasm-runtime-health.md`). A marker carries its sandbox's
+   `setup/runbooks/wasm-runtime-health.md`). A worker that ends without
+   its last write (a crash, a kill, a failed write) leaves no marker;
+   `sandboxd` writes a `worker_stopped` record with no `dropped` count
+   under each of its sandboxes instead (#2335). A marker carries its sandbox's
    capability, and the drain files it as that sandbox's `egress` record with
    the reason and a `dropped` count, so only that sandbox's page shows it.
    A marker whose capability does not verify, or names another sandbox than
