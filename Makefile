@@ -2,7 +2,7 @@ GO ?= go
 BIN_DIR ?= bin
 
 .PHONY: fmt install-git-hooks test test-acme-e2e test-ingress-reload-e2e build build-sandboxd build-toolboxd build-rootd sign-rootd rootd-proto rootd-proto-check images k8s-dev k8s-dev-down docs-install docs-dev docs-build clean \
-	integration-local integration-single integration-single-containerd integration-single-wasm integration-single-isolate integration-single-private-cloud integration-cluster-mixed integration-cluster-mixed-lb integration-cluster-mixed-docker integration-cluster-mixed-containerd integration-cluster-mixed-wasm \
+	integration-local integration-single integration-single-containerd integration-single-wasm integration-single-isolate integration-single-isolate-jail integration-single-isolate-jail-jitless integration-single-private-cloud integration-cluster-mixed integration-cluster-mixed-lb integration-cluster-mixed-docker integration-cluster-mixed-containerd integration-cluster-mixed-wasm \
 	integration-cluster-mixed-fc integration-cluster-mixed-gvisor integration-cluster-hetero integration-cluster-hetero-safe \
 	integration-cluster-mixed-obs integration-cluster-mixed-obs-only \
 	integration-cluster-hetero-obs integration-cluster-hetero-obs-only integration-obs-snapshot \
@@ -364,6 +364,14 @@ integration-single-private-cloud:
 # trusting the jail with untrusted tenant code (setup/runbooks/isolate-jail.md).
 integration-single-isolate-jail:
 	integration-tests/run.sh single-node-isolate-jail $(RUN_FLAGS)
+
+# The same box with V8 in jitless mode (SB_ISOLATE_JITLESS=true): the jitless
+# seccomp profile, which refuses executable anonymous memory, and V8 with no
+# WebAssembly. UC-109 checks the group really runs jitless. Run it with
+# integration-single-isolate-jail when a workerd bump or a seccomp change
+# lands: the two modes use different filters.
+integration-single-isolate-jail-jitless:
+	integration-tests/run.sh single-node-isolate-jail-jitless $(RUN_FLAGS)
 
 integration-cluster-mixed:
 	integration-tests/run.sh cluster-3-mixed $(RUN_FLAGS)

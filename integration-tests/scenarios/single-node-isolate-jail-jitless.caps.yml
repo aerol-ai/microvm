@@ -1,0 +1,10 @@
+# single-node-isolate-jail with SB_ISOLATE_JITLESS=true: the same capabilities,
+# so UC-103..105 and UC-109 run against jailed groups whose V8 runs with
+# --jitless under the jitless seccomp profile. UC-109 checks the mode itself
+# (no WebAssembly global under --jitless), so no extra capability is needed.
+name: single-node-isolate-jail-jitless
+capabilities:
+  - docker
+  - isolate
+  - isolate-jail
+  - domain

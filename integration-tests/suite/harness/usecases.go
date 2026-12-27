@@ -43,9 +43,10 @@ const (
 	CapPrivateCloud Capability = "private-cloud"
 	// CapIsolateJail gates UC-109: the node runs isolate with
 	// SB_ISOLATE_USE_JAIL=true (the default) and the suite may SSH in to
-	// inspect the workerd process. Only single-node-isolate-jail advertises it;
-	// the other isolate scenarios still run jail-off, so their UC-103..105
-	// coverage is unaffected by a jail regression and vice versa.
+	// inspect the workerd process. single-node-isolate-jail advertises it, and
+	// single-node-isolate-jail-jitless for the same box with
+	// SB_ISOLATE_JITLESS=true; single-node-isolate still runs jail-off, so its
+	// UC-103..105 coverage is unaffected by a jail regression and vice versa.
 	CapIsolateJail Capability = "isolate-jail"
 	// CapIngressProxyRouting: every node runs SB_INGRESS_PROXY_ROUTING
 	// (plans/ingress-proxy-routing.md). Caddy has static routes only,

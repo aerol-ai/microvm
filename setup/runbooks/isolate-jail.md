@@ -49,7 +49,9 @@ fail with `workerd exited during startup`.
 3. Add the names to `seccompBaseAllow` (or the JIT group if V8-only), run
    `go test ./internal/runtime/isolate/` (the never-allow list must stay
    disjoint), redeploy, set the mode back to `enforce`.
-4. Confirm with `make integration-single-isolate-jail` (UC-109).
+4. Confirm with `make integration-single-isolate-jail` (UC-109), and with
+   `make integration-single-isolate-jail-jitless`, which runs the same checks
+   with `SB_ISOLATE_JITLESS=true`: jitless mode has its own allowlist.
 
 `SB_ISOLATE_SECCOMP_MODE=off` installs no filter; use it only to rule the
 filter in or out when a group misbehaves, never as a steady state.
