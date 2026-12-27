@@ -234,6 +234,111 @@ func TestStopFileFollowsTheLastWrite(t *testing.T) {
 	}
 }
 
+// The stop file says writing while the last write's append is still under
+// way, not only after it (#2057 review, R12): a worker killed there may
+// have put some records in the log, so sandboxd must read
+// worker_killed_writing, not killed. The test holds the spill file's lock,
+// so the append waits on it, and reads the stop file then. Before the
+// release nothing is in the spill file; after it the stop file says done.
+func TestStopFileSaysWritingDuringTheAppend(t *testing.T) {
+	stopDrainState(t)
+	standInWorkerExit(t)
+	standInOwnFolder(t, true)
+	dir := t.TempDir()
+	s := newWorkerEgressSpiller(dir, "n-stopfile")
+	workerEgressSpill.Store(s)
+	s.enqueueRecord(workerEgressSpillRecord{Event: workerEgressAuditEvent{Kind: "egress", SandboxID: "sb-a", Destination: "d:443"}, Capability: "cap-sb-a"})
+	locked, release := make(chan struct{}), make(chan struct{})
+	lockDone := make(chan error, 1)
+	go func() {
+		lockDone <- auditlog.WithFileLock(s.file.LockPath, func() error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+	done := make(chan error, 1)
+	go func() { done <- drainWorkerEgress() }()
+	released := false
+	free := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	t.Cleanup(free)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if got := stopFilesIn(t, dir); equalNames(got, []string{auditlog.WorkerStopWriting}) {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the drain ended (%v) with the spill file's lock held", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			got := stopFilesIn(t, dir)
+			free()
+			<-done
+			t.Fatalf("stop files while the last write waits on its append = %v, want %v", got, []string{auditlog.WorkerStopWriting})
+		}
+	}
+	if st, err := os.Stat(s.file.Path); err == nil && st.Size() > 0 {
+		t.Fatalf("the spill file has %d bytes with its lock held", st.Size())
+	}
+	free()
+	if err := <-done; err != nil {
+		t.Fatalf("drainWorkerEgress = %v", err)
+	}
+	if err := <-lockDone; err != nil {
+		t.Fatal(err)
+	}
+	if got := stopFilesIn(t, dir); !equalNames(got, []string{auditlog.WorkerStopDone}) {
+		t.Fatalf("stop files after the drain = %v, want %v", got, []string{auditlog.WorkerStopDone})
+	}
+}
+
+// A confined worker's own folder in privilege mode single (privateSpill)
+// loses the stop files an earlier worker of the same label left (#2057
+// review, R16). Left there, the new worker's O_EXCL create of
+// stop.draining fails, and sandboxd reads the old file as this worker's:
+// a stale stop.draining with an exit by itself is a false "unwritten"
+// mark. Only the fixed names go: the records in the folder stay for the
+// drain.
+func TestPrivateSpillClearsAnOldStopFile(t *testing.T) {
+	root := t.TempDir()
+	const label = "w-again"
+	dir := filepath.Join(root, label)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range stopFiles {
+		if err := os.WriteFile(filepath.Join(dir, f.name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	records := filepath.Join(dir, auditlog.SpillFileName)
+	if err := os.WriteFile(records, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The worker's user; root gives the folder to another, as in production.
+	c := Confinement{UID: os.Getuid(), GID: os.Getgid()}
+	if c.UID == 0 {
+		c = Confinement{UID: 1000, GID: 1000}
+	}
+	env := privateSpill([]string{"A=1", spillEnv + "=" + root}, label, c)
+	if want := []string{"A=1", spillEnv + "=" + dir}; !equalNames(env, want) {
+		t.Fatalf("privateSpill env = %v, want %v", env, want)
+	}
+	if got := stopFilesIn(t, dir); len(got) != 0 {
+		t.Fatalf("a new worker's own folder still has %v", got)
+	}
+	if _, err := os.Stat(records); err != nil {
+		t.Fatalf("the folder's records went with the stop files: %v", err)
+	}
+}
+
 func equalNames(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
