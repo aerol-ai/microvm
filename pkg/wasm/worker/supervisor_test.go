@@ -123,6 +123,7 @@ func TestDefaultResidentSpawner(t *testing.T) {
 func TestDefaultSpawnerDoesNotInheritDaemonSecrets(t *testing.T) {
 	t.Setenv("SB_PAT_TOKEN", "fleet-secret")
 	t.Setenv("SB_AUDIT_INGEST_TOKEN", "audit-master")
+	t.Setenv("SB_AUDIT_INGEST_TOKEN_PREVIOUS", "audit-master-before-rotation")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
 	t.Setenv("SB_AUDIT_INGEST_PORT", "32123")
 	t.Setenv("SB_AUDIT_SPILL_DIR", "/var/lib/sandboxd/audit")
@@ -131,7 +132,7 @@ func TestDefaultSpawnerDoesNotInheritDaemonSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(cmd.Env, "\n")
-	for _, secretName := range []string{"SB_PAT_TOKEN=", "SB_AUDIT_INGEST_TOKEN=", "AWS_SECRET_ACCESS_KEY="} {
+	for _, secretName := range []string{"SB_PAT_TOKEN=", "SB_AUDIT_INGEST_TOKEN=", "SB_AUDIT_INGEST_TOKEN_PREVIOUS=", "audit-master", "AWS_SECRET_ACCESS_KEY="} {
 		if strings.Contains(joined, secretName) {
 			t.Fatalf("worker inherited %s", secretName)
 		}
