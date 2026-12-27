@@ -98,11 +98,23 @@ func symlinkTo(t *testing.T, target, path string) {
 	}
 }
 
+// parentOutside makes path's parent folder a symlink to outside, and
+// returns a check that nothing was written there.
+func parentOutside(t *testing.T, path, outside string) func(*testing.T) {
+	symlinkTo(t, outside, filepath.Dir(path))
+	return func(t *testing.T) {
+		if _, err := os.Lstat(filepath.Join(outside, filepath.Base(path))); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("a file was written outside the rootfs (%v)", err)
+		}
+	}
+}
+
 // TestInjectFiles_NonRegularAtEachInjectedPath (#1944): a tenant image can
 // put anything at a path the build writes. At each path a cold boot writes,
 // and for each shape an image can have there, the build ends at once. A
-// path written in place refuses anything but a regular file, and leaves the
-// image's entry as it was; /etc/resolv.conf replaces it with the new file.
+// path written in place refuses anything but a regular file with one name
+// (a hard link's other name would change too), and leaves the image's entry
+// as it was; /etc/resolv.conf replaces it with the new file.
 // Before, a FIFO at the agent, init or env path hung the build for good,
 // and with it the create's TAP and admission slots.
 func TestInjectFiles_NonRegularAtEachInjectedPath(t *testing.T) {
@@ -110,11 +122,19 @@ func TestInjectFiles_NonRegularAtEachInjectedPath(t *testing.T) {
 	shapes := []struct {
 		name string
 		kind string // what a refusal calls it
-		make func(t *testing.T, path, outside string)
+		// refusal is what the error says; empty is kind + ", not a
+		// regular file".
+		refusal string
+		make    func(t *testing.T, path, outside string)
 		// full: a directory that is not empty, which a replacing write
 		// refuses too.
 		full bool
 	}{
+		{name: "a hard link to a host file", refusal: "is a hard link (2 names), not a file of its own", make: func(t *testing.T, path, outside string) {
+			if err := os.Link(filepath.Join(outside, "host-file"), path); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{name: "a FIFO", kind: "a named pipe (FIFO)", make: func(t *testing.T, path, _ string) {
 			if err := syscall.Mkfifo(path, 0o644); err != nil {
 				t.Fatal(err)
@@ -179,6 +199,9 @@ func TestInjectFiles_NonRegularAtEachInjectedPath(t *testing.T) {
 					assertInjectedResolvConf(t, path, body)
 				default:
 					want := sh.kind + ", not a regular file"
+					if sh.refusal != "" {
+						want = sh.refusal
+					}
 					if err == nil || !strings.Contains(err.Error(), want) {
 						t.Fatalf("injectFiles = %v, want an error saying %q", err, want)
 					}
@@ -199,20 +222,60 @@ func TestInjectFiles_NonRegularAtEachInjectedPath(t *testing.T) {
 	}
 }
 
-// TestWriteInjectFile_OpenGuards: the open itself never waits, never follows
-// a symlink, and writes only a regular file, even on a path
-// prepareInjectDestination did not vet first (#1944).
+// TestWriteInjectFile_OpenGuards: the open itself never leaves the rootfs,
+// never waits, never follows a symlink, and writes only a regular file with
+// one name, even on a path prepareInjectDestination did not vet first
+// (#1944). The rootfs is base/rootfs; outside is base/outside.
 func TestWriteInjectFile_OpenGuards(t *testing.T) {
 	const body = "new\n"
 	for _, tc := range []struct {
 		name  string
+		rel   string // under the rootfs; empty is "toolboxd"
 		fresh bool
-		// make puts the entry at path and returns a check run after the
-		// write, or nil.
+		// make puts the entry at path (the rootfs and rel) and returns a
+		// check run after the write, or nil.
 		make      func(t *testing.T, path, outside string) func(t *testing.T)
 		wantErrIs error  // the open's own error
 		wantErr   string // or the type check's
 	}{
+		{name: "a parent folder that is a symlink out of the rootfs", rel: "lib/toolboxd", wantErr: "escapes from parent", make: parentOutside},
+		{name: "a parent folder that is a symlink out of the rootfs, fresh", rel: "lib/toolboxd", fresh: true, wantErr: "escapes from parent", make: parentOutside},
+		{name: "a symlink to another file of the image", wantErr: "is a symlink, not a regular file", make: func(t *testing.T, path, _ string) func(*testing.T) {
+			other := filepath.Join(filepath.Dir(path), "sh")
+			if err := os.WriteFile(other, []byte("image shell\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			symlinkTo(t, "sh", path)
+			return func(t *testing.T) { assertRegular(t, other, "image shell\n", 0o755) }
+		}},
+		{name: "a symlink to a missing file of the image", wantErr: "is a symlink, not a regular file", make: func(t *testing.T, path, _ string) func(*testing.T) {
+			symlinkTo(t, "missing", path)
+			return func(t *testing.T) {
+				if _, err := os.Lstat(filepath.Join(filepath.Dir(path), "missing")); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("the open made the symlink's target (%v)", err)
+				}
+			}
+		}},
+		{name: "a hard link to another file of the image", wantErr: "is a hard link (2 names), not a file of its own", make: func(t *testing.T, path, _ string) func(*testing.T) {
+			other := filepath.Join(filepath.Dir(path), "sh")
+			if err := os.WriteFile(other, []byte("image shell\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(other, path); err != nil {
+				t.Fatal(err)
+			}
+			return func(t *testing.T) { assertRegular(t, other, "image shell\n", 0o755) }
+		}},
+		{name: "a hard link to a file outside the rootfs", wantErr: "is a hard link (2 names), not a file of its own", make: func(t *testing.T, path, outside string) func(*testing.T) {
+			host := filepath.Join(outside, "host-file")
+			if err := os.WriteFile(host, []byte("host\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(host, path); err != nil {
+				t.Fatal(err)
+			}
+			return func(t *testing.T) { assertRegular(t, host, "host\n", 0o600) }
+		}},
 		{name: "a FIFO with no reader", wantErrIs: syscall.ENXIO, make: func(t *testing.T, path, _ string) func(*testing.T) {
 			if err := syscall.Mkfifo(path, 0o644); err != nil {
 				t.Fatal(err)
@@ -236,7 +299,7 @@ func TestWriteInjectFile_OpenGuards(t *testing.T) {
 				}
 			}
 		}},
-		{name: "a symlink to a host file", wantErrIs: syscall.ELOOP, make: func(t *testing.T, path, outside string) func(*testing.T) {
+		{name: "a symlink to a host file", wantErr: "is a symlink, not a regular file", make: func(t *testing.T, path, outside string) func(*testing.T) {
 			host := filepath.Join(outside, "host-file")
 			if err := os.WriteFile(host, []byte("host\n"), 0o644); err != nil {
 				t.Fatal(err)
@@ -268,13 +331,24 @@ func TestWriteInjectFile_OpenGuards(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			base := t.TempDir()
 			outside := filepath.Join(base, "outside")
-			if err := os.Mkdir(outside, 0o755); err != nil {
+			rootfs := filepath.Join(base, "rootfs")
+			for _, dir := range []string{outside, rootfs} {
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rel := tc.rel
+			if rel == "" {
+				rel = "toolboxd"
+			}
+			after := tc.make(t, filepath.Join(rootfs, rel), outside)
+			root, err := os.OpenRoot(rootfs)
+			if err != nil {
 				t.Fatal(err)
 			}
-			path := filepath.Join(base, "toolboxd")
-			after := tc.make(t, path, outside)
-			err := within(t, "writeInjectFile", func() error {
-				return writeInjectFile(path, []byte(body), 0o755, tc.fresh)
+			defer root.Close()
+			err = within(t, "writeInjectFile", func() error {
+				return writeInjectFile(root, rel, []byte(body), 0o755, tc.fresh)
 			})
 			switch {
 			case tc.wantErrIs != nil:
@@ -292,6 +366,50 @@ func TestWriteInjectFile_OpenGuards(t *testing.T) {
 				after(t)
 			}
 		})
+	}
+}
+
+// noStatInfo is a FileInfo with no Stat_t behind it, as a file system
+// that is not the host's might give.
+type noStatInfo struct{ os.FileInfo }
+
+func (noStatInfo) Sys() any { return nil }
+
+// TestInjectLinks: the count of names comes from Stat_t. A FileInfo with
+// none counts as one name, so it is not refused as a hard link.
+func TestInjectLinks(t *testing.T) {
+	dir := t.TempDir()
+	one := filepath.Join(dir, "one")
+	if err := os.WriteFile(one, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	two := filepath.Join(dir, "two")
+	if err := os.WriteFile(two, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(two, filepath.Join(dir, "two-again")); err != nil {
+		t.Fatal(err)
+	}
+	stat := func(path string) os.FileInfo {
+		t.Helper()
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+	for _, tc := range []struct {
+		name string
+		info os.FileInfo
+		want uint64
+	}{
+		{"a file of its own", stat(one), 1},
+		{"a file with a second name", stat(two), 2},
+		{"no Stat_t", noStatInfo{stat(two)}, 1},
+	} {
+		if got := injectLinks(tc.info); got != tc.want {
+			t.Errorf("%s: injectLinks = %d, want %d", tc.name, got, tc.want)
+		}
 	}
 }
 
