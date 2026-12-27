@@ -5081,12 +5081,13 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// again, and the row only records the failure. Reconcile, which finds
 	// the run, takes it back as started.
 	//
-	// The stop and the steps after it each have their own context, bounded
-	// as a create's rollback is: the caller's may be what ended (a wake's
-	// budget, a client gone), and a cancelled one fails the stop and leaves
-	// the run going; a slow stop (a VM writing a large snapshot) must not
-	// eat the budget of the route deletes and the row write. Failure paths
-	// only: a start that succeeds never calls it.
+	// The stop, the steps after it, and the row write each have their own
+	// context, bounded as a create's rollback is: the caller's may be what
+	// ended (a wake's budget, a client gone), and a cancelled one fails the
+	// stop and leaves the run going; a slow stop (a VM writing a large
+	// snapshot) must not eat the budget of the route deletes, nor slow
+	// route deletes that of the row write. Failure paths only: a start that
+	// succeeds never calls it.
 	var egressIn, routesIn bool
 	undoStart := func(startErr error, markFailed bool) {
 		stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), createRollbackTimeout)
@@ -5136,7 +5137,16 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 			}
 		}
 		if markFailed {
-			_ = s.store.UpdateStatus(cctx, id, s.rolledBackStatus(sandbox, failStatus, cause), startErr.Error())
+			// Its own budget, not cctx's (#2442): slow route deletes (a
+			// Caddy that answers late, likely when a route write is what
+			// failed the start) can use all of cctx, and a row write that
+			// fails leaves the row as it was, with no sign of the failed
+			// start except the caller's error. Logged, never dropped.
+			wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), createRollbackTimeout)
+			if err := s.store.UpdateStatus(wctx, id, s.rolledBackStatus(sandbox, failStatus, cause), startErr.Error()); err != nil {
+				s.logger.Warn("start: the failed start is not recorded on the row", "sandbox_id", id, "start_error", startErr, "error", err)
+			}
+			wcancel()
 		}
 		s.invalidateWarm(id)
 	}
