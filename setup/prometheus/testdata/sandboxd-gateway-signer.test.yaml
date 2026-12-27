@@ -516,6 +516,39 @@ tests:
               description: "w2:8080 has pinned no gateway root for 10 minutes: its mount of the root ConfigMap is empty or unreadable. It takes none of the gateways' signed keys, so sandbox tokens and cloud-identity tokens fail on it. Check that a signer gateway is ready (SandboxdGatewaySignerNotReady) and may update the root ConfigMap in this node's namespace."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-missing"
 
+  # #2004 under #2447: a replaced root paged long ago does not page again
+  # after one failed scrape (gw31: a stale marker at 20m) or a gap in the
+  # scrapes of up to 15 minutes (gw32: 5 missed, gw33: 14 missed). The
+  # instant form, "x unless x offset 15m", paged gw31 at 35m and gw32 and
+  # gw33 at 39m.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw31:8080",job="sandboxd",key="replaced"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw32:8080",job="sandboxd",key="replaced"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw33:8080",job="sandboxd",key="replaced"}'
+        values: '1x19 _x14 1x60'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+
   # One failed scrape, and a gap in the scrapes of up to 15 minutes, do
   # not page again (#2447). The counter is at 1 since long ago, with no
   # new event. gw21 missed one scrape: Prometheus wrote a stale marker at

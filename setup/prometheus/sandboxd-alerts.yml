@@ -1117,13 +1117,14 @@ groups:
       # back from before the root), or when someone other than the gateways
       # wrote the ConfigMap. Only "replaced" pages: "first" is a new
       # install's first root. A series is born at 1, where increase() sees
-      # no rise, so the second clause fires on a new series. The foreign
-      # gauge pages for as long as it is up. Paged at once.
+      # no rise, so the second clause fires on a series with no sample in
+      # the 15 minutes before the last 15 (see the top of this file). The
+      # foreign gauge pages for as long as it is up. Paged at once.
       - alert: SandboxdGatewayRootChanged
         expr: |
           sum by (instance) (increase(aerolvm_gateway_root_changes_total{key="replaced"}[15m])) > 0
           or
-          count by (instance) (aerolvm_gateway_root_changes_total{key="replaced"} unless aerolvm_gateway_root_changes_total{key="replaced"} offset 15m)
+          count by (instance) (aerolvm_gateway_root_changes_total{key="replaced"} unless max_over_time(aerolvm_gateway_root_changes_total{key="replaced"}[15m] offset 15m))
           or
           max by (instance) (aerolvm_gateway_roots{key="foreign"}) > 0
         for: 0m

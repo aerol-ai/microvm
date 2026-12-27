@@ -90,12 +90,13 @@ func TestFirstSampleClausesLookBackOverAWindow(t *testing.T) {
 	root := repoRoot(t)
 	for _, f := range []struct {
 		name, path string
-		// The windows the file has: 19 alerts (#2447) and the two WASM
-		// spill alerts (#2446) in setup, 13 and 2 in the chart.
+		// The windows the file has: 19 alerts (#2447), the two WASM
+		// spill alerts (#2446) and SandboxdGatewayRootChanged (#2004) in
+		// setup, 13, 2 and 1 in the chart.
 		windows int
 	}{
-		{"setup/prometheus/sandboxd-alerts.yml", filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"), 21},
-		{"charts/aerolvm/monitoring/rules.yaml", chartRulesPath(root), 15},
+		{"setup/prometheus/sandboxd-alerts.yml", filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"), 22},
+		{"charts/aerolvm/monitoring/rules.yaml", chartRulesPath(root), 16},
 	} {
 		windows := 0
 		for name, r := range alertsByName(t, f.path) {

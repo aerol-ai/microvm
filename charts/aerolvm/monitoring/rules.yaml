@@ -891,7 +891,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_gateway_root_changes_total{key="replaced"}[15m])) > 0
           or
-          count by (instance) (aerolvm_gateway_root_changes_total{key="replaced"} unless aerolvm_gateway_root_changes_total{key="replaced"} offset 15m)
+          count by (instance) (aerolvm_gateway_root_changes_total{key="replaced"} unless max_over_time(aerolvm_gateway_root_changes_total{key="replaced"}[15m] offset 15m))
           or
           max by (instance) (aerolvm_gateway_roots{key="foreign"}) > 0
         for: 0m
