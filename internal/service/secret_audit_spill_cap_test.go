@@ -1203,6 +1203,44 @@ func TestSpillCapDrainCatchesUp(t *testing.T) {
 	spillCapWait(t, "the drain to find nothing", s.spillCap.caughtUp.Load)
 }
 
+// #2397 review (F12): only a drain that found nothing to read, and failed
+// at nothing, marks the cap caught up: not one that errs, and not one
+// that had a segment to drain.
+func TestSpillCapCaughtUpOnlyWhenTheDrainIsDone(t *testing.T) {
+	t.Run("the drain fails", func(t *testing.T) {
+		dir := t.TempDir()
+		blocker := filepath.Join(dir, "blocker")
+		cov96aWrite(t, blocker, []byte("x"))
+		s := &fileAuditSink{spillPath: filepath.Join(blocker, auditlog.SpillFileName), lockPath: filepath.Join(dir, "lock"), spillCap: &spillCap{}}
+		s.drainSpill()
+		if s.spillCap.caughtUp.Load() {
+			t.Fatal("a drain that failed marked the cap caught up")
+		}
+	})
+
+	t.Run("a segment to drain, then none", func(t *testing.T) {
+		s := cov96aManualSink(t)
+		s.spillCap = &spillCap{}
+		line, err := json.Marshal(auditlog.SpillRecord{Event: SecretAuditEvent{EventID: "g", Kind: secretAuditKindGap, Result: secretAuditResultGap, Dropped: 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cov96aWrite(t, s.spillPath, append(line, '\n'))
+		if !s.drainSpill() {
+			t.Fatal("the segment was not drained")
+		}
+		if s.spillCap.caughtUp.Load() {
+			t.Fatal("a drain that had a segment marked the cap caught up")
+		}
+		if s.drainSpill() {
+			t.Fatal("a second segment drained from nothing")
+		}
+		if !s.spillCap.caughtUp.Load() {
+			t.Fatal("a drain that found nothing did not mark the cap caught up")
+		}
+	})
+}
+
 // #2397 review (P3-1, S04): a worker that keeps the rules stops at exactly
 // its cap, so a file of that size is honest, to the pass and to the
 // writer's second look.
