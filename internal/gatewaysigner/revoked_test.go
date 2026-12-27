@@ -331,6 +331,10 @@ func TestKeepRevoked(t *testing.T) {
 			verified: map[string]int64{testID(0): exp, testID(5): exp}, added: map[string]int64{testID(5): exp}},
 		{name: "a made token moves to the list at its made expiry", backup: base, tag: tag, gone: []string{testID(2)},
 			verified: map[string]int64{testID(1): exp}, added: map[string]int64{testID(1): exp + 100}},
+		// The made expiry counts before the expired check: a revoke whose
+		// own expiry has passed still ends a token made to live longer.
+		{name: "a made token goes back when only its revoke has expired", backup: base, tag: tag, gone: []string{testID(2)},
+			verified: map[string]int64{testID(1): now.Unix() - 1}, added: map[string]int64{testID(1): exp + 100}},
 		{name: "a listed token goes back with its later expiry", backup: base, tag: tag, gone: []string{testID(2)},
 			verified: map[string]int64{testID(0): exp + 50}, added: map[string]int64{testID(0): exp + 50}},
 		{name: "left out: expired, not a token id, past the bound", backup: base, tag: noTag, gone: []string{testID(2)},
