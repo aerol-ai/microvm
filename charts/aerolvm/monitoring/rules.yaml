@@ -763,7 +763,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_audit_worker_spill_cut_total[15m])) > 0
           or
-          count by (instance) (aerolvm_audit_worker_spill_cut_total > 0 unless aerolvm_audit_worker_spill_cut_total offset 15m)
+          count by (instance) (aerolvm_audit_worker_spill_cut_total > 0 unless max_over_time(aerolvm_audit_worker_spill_cut_total[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -776,7 +776,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_audit_worker_spill_quarantined_total[15m])) > 0
           or
-          count by (instance) (aerolvm_audit_worker_spill_quarantined_total > 0 unless aerolvm_audit_worker_spill_quarantined_total offset 15m)
+          count by (instance) (aerolvm_audit_worker_spill_quarantined_total > 0 unless max_over_time(aerolvm_audit_worker_spill_quarantined_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical

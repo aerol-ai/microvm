@@ -552,12 +552,18 @@ groups:
       # breaks the rules, the drain removes spill files unread, one gap
       # marker each. sandboxd seeds both counters at 0, but the pass at
       # start can count before the first scrape, so a series first seen
-      # above 0 fires too.
+      # above 0 fires too. "First seen" asks for no sample in the 15
+      # minutes before the last 15, not for none at the instant 15 minutes
+      # ago: a failed scrape writes a stale marker, and an instant lookup
+      # that lands on it, or more than 5 minutes after the last sample,
+      # finds no series. That paged again for the same event, critical for
+      # a quarantine, 15 minutes after one failed scrape. Now only a gap
+      # over 15 minutes does.
       - alert: SandboxdAuditWasmSpillCut
         expr: |
           sum by (instance) (increase(aerolvm_audit_worker_spill_cut_total[15m])) > 0
           or
-          count by (instance) (aerolvm_audit_worker_spill_cut_total > 0 unless aerolvm_audit_worker_spill_cut_total offset 15m)
+          count by (instance) (aerolvm_audit_worker_spill_cut_total > 0 unless max_over_time(aerolvm_audit_worker_spill_cut_total[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -575,7 +581,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_audit_worker_spill_quarantined_total[15m])) > 0
           or
-          count by (instance) (aerolvm_audit_worker_spill_quarantined_total > 0 unless aerolvm_audit_worker_spill_quarantined_total offset 15m)
+          count by (instance) (aerolvm_audit_worker_spill_quarantined_total > 0 unless max_over_time(aerolvm_audit_worker_spill_quarantined_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
