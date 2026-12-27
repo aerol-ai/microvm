@@ -417,6 +417,53 @@ func TestReservationSweepSkipsARowThatMovedAfterItsRead(t *testing.T) {
 	}
 }
 
+// The same, one step earlier: an entry lands after the sweep lists the
+// row expired and before it reads the row. A renew appended while the row
+// was live and applied after the list does this, as does a fresh reserve
+// of the same lifetime. The sweep's read finds the row live again, so it
+// sends no cancel. Before, the cancel named the new expiry it read, the
+// FSM matched it, and the sweep ended a row the create still held. A row
+// promoted in that gap is not a reservation any more, and is left too.
+func TestReservationSweepSkipsARowThatMovedBeforeItsRead(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newDeletedLifecycleTestCluster(t, "fence-sweep-list")
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// This test runs the sweep itself, at the moment it chooses.
+	c.reservationGCStop()
+	past, future := time.Now().Add(-5*time.Second).Unix(), time.Now().Add(time.Minute).Unix()
+	c.reservationSweepBeforeReadHook = func(id string) {
+		switch id {
+		case "sb-moved":
+			rawApply(t, c, fenceReserve("sb-moved", c.nodeID, "inc-moved", future))
+		case "sb-promoted":
+			rawApply(t, c, fencePlace("sb-promoted", c.nodeID, "inc-promoted", true))
+		}
+	}
+	var read []string
+	c.reservationSweepReadHook = func(id string) { read = append(read, id) }
+	for _, id := range []string{"sb-moved", "sb-promoted", "sb-still"} {
+		rawApply(t, c, fenceReserve(id, c.nodeID, "inc-"+strings.TrimPrefix(id, "sb-"), past))
+	}
+	c.reconcileReservations(ctx)
+	if p, ok := c.fsm.get("sb-moved"); !ok || !p.IsReserved() || p.ExpiresUnix != future {
+		t.Fatalf("sb-moved = %+v (%v); want it kept, reserved until %d", p, ok, future)
+	}
+	if p, ok := c.fsm.get("sb-promoted"); !ok || p.IsReserved() || p.OwnerNodeID != c.nodeID {
+		t.Fatalf("sb-promoted = %+v (%v); want it kept, placed", p, ok)
+	}
+	if p, ok := c.fsm.get("sb-still"); ok {
+		t.Fatalf("the sweep left a row nothing moved: %+v", p)
+	}
+	// Only the row still expired at the sweep's read went on to the cancel.
+	if !reflect.DeepEqual(read, []string{"sb-still"}) {
+		t.Fatalf("the sweep went on past its read for %v; want only sb-still", read)
+	}
+}
+
 func errString(err error) string {
 	if err == nil {
 		return ""
