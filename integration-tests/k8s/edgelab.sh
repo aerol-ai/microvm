@@ -508,26 +508,53 @@ routing_state() {
     END { print (s == "" ? "no ingress proxy routing line" : s) }' "$1"
 }
 
-# gateways_missing <running gateway pods>: nothing when at least the
-# AerolCluster's gateways.minReplicas run, else what is short. The checks
-# read only Running pods, so without this a gateway stuck in Pending would
-# pass by being left out.
+# gateways_wanted: how many gateways the AerolCluster keeps, counted as
+# the operator counts them (wantedGateways in
+# operator/internal/controller/cluster_controller.go): gateways.minReplicas,
+# and at least one per zone. An unset minReplicas is 0, as it is to the
+# operator. Nothing when the AerolCluster cannot be read.
+gateways_wanted() {
+  local out min zones
+  out="$(kc -n "$ns" get aerolcluster "$cluster" -o jsonpath='{.spec.gateways.minReplicas}|{.spec.zones[*]}' 2>/dev/null)" || return 0
+  min="${out%%|*}" min="${min:-0}"
+  zones="$(wc -w <<<"${out#*|}" | tr -d ' ')"
+  [[ "$min" =~ ^[0-9]+$ ]] || return 0
+  echo $((min > zones ? min : zones))
+}
+
+# running_gateways <wanted>: the Running gateway pods, read again every 5 s
+# for up to 2 minutes until at least <wanted> run. A gateway that is still
+# starting (a failover step just deleted one) gets time to come up; one
+# stuck in Pending is then named by gateways_missing.
+running_gateways() {
+  local running end=$((SECONDS + 120))
+  running="$(gateways)"
+  while [[ "$1" =~ ^[0-9]+$ ]] && (($(wc -w <<<"$running") < $1)) && ((SECONDS < end)); do
+    sleep 5
+    running="$(gateways)"
+  done
+  printf '%s' "$running"
+}
+
+# gateways_missing <wanted> <running gateway pods>: nothing when at least
+# <wanted> run, else what is short. The checks read only Running pods, so
+# without this a gateway stuck in Pending would pass by being left out.
 gateways_missing() {
-  local want have
-  want="$(kc -n "$ns" get aerolcluster "$cluster" -o jsonpath='{.spec.gateways.minReplicas}' 2>/dev/null || true)"
-  have="$(wc -w <<<"$1" | tr -d ' ')"
-  if [[ ! "$want" =~ ^[0-9]+$ ]]; then
-    printf ' the AerolCluster'"'"'s gateways.minReplicas could not be read (%s);' "${want:-nothing}"
-  elif ((have < want)); then
-    printf ' %d of %d gateway pods run;' "$have" "$want"
+  local have
+  have="$(wc -w <<<"$2" | tr -d ' ')"
+  if [[ ! "$1" =~ ^[0-9]+$ ]]; then
+    printf ' the AerolCluster'"'"'s gateway count (gateways.minReplicas, zones) could not be read;'
+  elif ((have < $1)); then
+    printf ' %d of %d gateway pods run;' "$have" "$1"
   fi
 }
 
 # routing_engaged: each gateway's sandboxd log (evidence/routing-<pod>.log)
 # ends on committed, and every gateway the AerolCluster wants runs.
 routing_engaged() {
-  local pod state bad=0 states="" running short
-  running="$(gateways)"
+  local pod state bad=0 states="" want running short
+  want="$(gateways_wanted)"
+  running="$(running_gateways "$want")"
   for pod in $running; do
     kc -n "$ns" logs "$pod" -c agent > "$sd/evidence/routing-$pod.log" 2>&1 || true
     state="$(routing_state "$sd/evidence/routing-$pod.log")"
@@ -535,7 +562,7 @@ routing_engaged() {
     states="$states $pod: $state;"
   done
   [[ -n "$states" ]] || { bad=1; states=" no gateway pod runs"; }
-  short="$(gateways_missing "$running")"
+  short="$(gateways_missing "$want" "$running")"
   [[ -z "$short" ]] || { bad=1; states="$states$short"; }
   check gateway-routing-engaged "$bad" "each gateway's sandboxd engaged ingress proxy routing with ingress_index=true ingress_dial=aerolvm_route, and committed it with route_lookup=aerolvm_route:$states"
 }
@@ -665,7 +692,7 @@ link_verdict() {
 # pod's address (link_verdict), with each edge's config kept in
 # evidence/routing-<pod>.caddy.json. The sandbox goes at the end.
 routing_link() {
-  local out body id url host pod ip before after answer why end bad=0 detail="" running short
+  local out body id url host pod ip before after answer why end bad=0 detail="" want running short
   if ! fetcher_up; then
     check gateway-routing-link 1 "no fetcher pod in namespace $lab"
     return 0
@@ -686,7 +713,8 @@ routing_link() {
     drop_link_sandbox
     return 0
   fi
-  running="$(gateways)"
+  want="$(gateways_wanted)"
+  running="$(running_gateways "$want")"
   for pod in $running; do
     ip="$(kc -n "$ns" get pod "$pod" -o jsonpath='{.status.podIP}' 2>/dev/null || true)"
     before="$(lookups "$(edge_get "$pod" /aerolvm/l4-route || true)")"
@@ -704,7 +732,7 @@ routing_link() {
     detail="$detail $pod at ${ip:-no address}: ${why:-$answer, lookups $before -> $after, no route of its own};"
   done
   [[ -n "$detail" ]] || { bad=1; detail=" no gateway pod runs"; }
-  short="$(gateways_missing "$running")"
+  short="$(gateways_missing "$want" "$running")"
   [[ -z "$short" ]] || { bad=1; detail="$detail$short"; }
   check gateway-routing-link "$bad" "sandbox $id's link $host answers from a pod in $lab at each gateway pod's address, through the edge's aerolvm_route handler, and no gateway's Caddy config names the sandbox:$detail"
   drop_link_sandbox

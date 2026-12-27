@@ -276,9 +276,11 @@ func TestEdgelabRoutingLinesMatchTheDaemon(t *testing.T) {
 }
 
 // routingStubs is edgelabStubs with a kubectl that lists the gateway pods
-// in $GATEWAYS, prints $LOGS/<pod> as a pod's agent log (an error when
-// there is none), and gives $WANT as the AerolCluster's
-// gateways.minReplicas (the number of gateways, unless a test sets WANT).
+// in $GATEWAYS (or, from the second read on, $GATEWAYS_LATER when set),
+// writing a line to $STUB_LOG.reads for each read. It prints $LOGS/<pod> as
+// a pod's agent log (an error when there is none), and gives $WANT and
+// $ZONES as the AerolCluster's gateways.minReplicas and zones (WANT is the
+// number of gateways, unless a test sets it).
 func routingStubs(t *testing.T, gateways string, logs map[string]string) []string {
 	t.Helper()
 	dir := t.TempDir()
@@ -294,8 +296,12 @@ func routingStubs(t *testing.T, gateways string, logs map[string]string) []strin
 	for name, body := range map[string]string{
 		"kubectl": `echo "kubectl $*" >> "$STUB_LOG"
 case "$*" in
-  *"get pods -l app.kubernetes.io/component=gateway --field-selector=status.phase=Running"*) printf '%s' "$GATEWAYS" ;;
-  *" get aerolcluster aerolvm -o jsonpath={.spec.gateways.minReplicas}") printf '%s' "$WANT" ;;
+  *"get pods -l app.kubernetes.io/component=gateway --field-selector=status.phase=Running"*)
+    if [ -n "${GATEWAYS_LATER:-}" ] && [ -s "$STUB_LOG.reads" ]; then printf '%s' "$GATEWAYS_LATER"; else printf '%s' "$GATEWAYS"; fi
+    echo read >> "$STUB_LOG.reads" ;;
+  *" get aerolcluster aerolvm -o jsonpath={.spec.gateways.minReplicas}|{.spec.zones[*]}")
+    [ -n "${AEROLCLUSTER_FAILS:-}" ] && { echo "Error from server (NotFound): aerolclusters.aerolvm.io \"aerolvm\" not found" >&2; exit 1; }
+    printf '%s|%s' "$WANT" "${ZONES:-}" ;;
   *" logs "*" -c agent"*)
     next=""
     for a; do
@@ -318,8 +324,10 @@ esac`,
 // ends on committed, and names each gateway's state. A gateway with the
 // chart's routing env off logs no routing line at all: that is a FAIL, not
 // a pass by silence. Only Running pods are read, so fewer of them than the
-// AerolCluster's gateways.minReplicas is a FAIL too: a gateway stuck in
-// Pending must not pass by being left out.
+// AerolCluster keeps (gateways.minReplicas, and one per zone, as the
+// operator counts) is a FAIL too, after up to 2 minutes of reading again:
+// a gateway stuck in Pending must not pass by being left out, and one
+// still starting gets the time to come up.
 func TestEdgelabRoutingEngaged(t *testing.T) {
 	script := filepath.Join(integrationDir(t), "k8s", "edgelab.sh")
 	ok := otherLine + routingEngaged + routingCommitted
@@ -331,28 +339,59 @@ func TestEdgelabRoutingEngaged(t *testing.T) {
 		pass           bool
 		want           string
 		env            []string
+		reads          string // how many times the gateways were listed: "1", "2", "many" (more than 2); "" skips the check
 	}{
 		{"every gateway committed", "gw-a gw-b gw-c", map[string]string{"gw-a": ok, "gw-b": ok, "gw-c": ok}, true,
-			"gw-a: committed; gw-b: committed; gw-c: committed;", nil},
+			"gw-a: committed; gw-b: committed; gw-c: committed;", nil, "1"},
 		{"routing env off on one gateway", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": otherLine}, false,
-			"gw-a: committed; gw-b: no ingress proxy routing line;", nil},
+			"gw-a: committed; gw-b: no ingress proxy routing line;", nil, ""},
 		{"refused on kube-dns, as #1997 reported", "gw-a gw-b", map[string]string{"gw-a": routingRefused, "gw-b": ok}, false,
-			"gw-a: refused; gw-b: committed;", nil},
-		{"a log kubectl cannot read", "gw-a gw-b", map[string]string{"gw-a": ok}, false, "gw-b: no ingress proxy routing line;", nil},
-		{"no gateway runs", "", nil, false, "no gateway pod runs", nil},
+			"gw-a: refused; gw-b: committed;", nil, ""},
+		{"a log kubectl cannot read", "gw-a gw-b", map[string]string{"gw-a": ok}, false, "gw-b: no ingress proxy routing line;", nil, ""},
+		{"no gateway runs", "", nil, false, "no gateway pod runs", nil, "1"},
 		{"one gateway committed with Caddy's stock lookup", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": stock}, false,
-			"gw-a: committed; gw-b: committed with Caddy stock lookup;", nil},
-		{"two of three gateways run", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": ok}, false,
-			"gw-a: committed; gw-b: committed; 2 of 3 gateway pods run;", []string{"WANT=3"}},
+			"gw-a: committed; gw-b: committed with Caddy stock lookup;", nil, ""},
+		{"two of three gateways run, after 2 minutes of reading again", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": ok}, false,
+			"gw-a: committed; gw-b: committed; 2 of 3 gateway pods run;", []string{"WANT=3"}, "many"},
+		{"a third gateway comes up while it reads again", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": ok, "gw-c": ok}, true,
+			"gw-a: committed; gw-b: committed; gw-c: committed;", []string{"WANT=3", "GATEWAYS_LATER=gw-a gw-b gw-c"}, "2"},
 		{"more gateways run than the minimum", "gw-a gw-b gw-c", map[string]string{"gw-a": ok, "gw-b": ok, "gw-c": ok}, true,
-			"gw-a: committed; gw-b: committed; gw-c: committed;", []string{"WANT=2"}},
-		{"the minimum cannot be read", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": ok}, false,
-			"the AerolCluster's gateways.minReplicas could not be read (nothing);", []string{"WANT="}},
+			"gw-a: committed; gw-b: committed; gw-c: committed;", []string{"WANT=2"}, "1"},
+		// The operator keeps one gateway per zone even above minReplicas
+		// (wantedGateways).
+		{"three zones need three gateways, though the minimum is two", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": ok}, false,
+			"2 of 3 gateway pods run;", []string{"WANT=2", "ZONES=zone-a zone-b zone-c"}, "many"},
+		{"fewer zones than the minimum: the minimum counts", "gw-a gw-b gw-c", map[string]string{"gw-a": ok, "gw-b": ok, "gw-c": ok}, true,
+			"gw-c: committed;", []string{"WANT=3", "ZONES=zone-a"}, "1"},
+		{"minReplicas unset: one per zone counts", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": ok}, false,
+			"2 of 3 gateway pods run;", []string{"WANT=", "ZONES=zone-a zone-b zone-c"}, "many"},
+		{"a minimum that is not a number", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": ok}, false,
+			"the AerolCluster's gateway count (gateways.minReplicas, zones) could not be read;", []string{"WANT=two"}, "1"},
+		{"the AerolCluster cannot be read", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": ok}, false,
+			"the AerolCluster's gateway count (gateways.minReplicas, zones) could not be read;", []string{"AEROLCLUSTER_FAILS=1"}, "1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sd := t.TempDir()
-			cmd := exec.Command("bash", "-c", `source "$0" "$1"; routing_engaged; echo "failed=$failed"`, script, sd)
-			cmd.Env = append(routingStubs(t, tc.gateways, tc.logs), tc.env...)
+			// A sleep moves the script's clock on instead of waiting, so
+			// the 2 minutes of reading again cost no real time.
+			cmd := exec.Command("bash", "-c", `source "$0" "$1"; sleep() { SECONDS=$((SECONDS + $1)); }; routing_engaged; echo "failed=$failed"`, script, sd)
+			env := routingStubs(t, tc.gateways, tc.logs)
+			cmd.Env = append(env, tc.env...)
+			defer func() {
+				if tc.reads == "" {
+					return
+				}
+				var stubLog string
+				for _, kv := range env {
+					if v, ok := strings.CutPrefix(kv, "STUB_LOG="); ok {
+						stubLog = v
+					}
+				}
+				got := strings.Count(readLog(t, stubLog+".reads"), "read\n")
+				if (tc.reads == "many" && got <= 2) || (tc.reads != "many" && strconv.Itoa(got) != tc.reads) {
+					t.Errorf("listed the gateways %d times, want %s", got, tc.reads)
+				}
+			}()
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%v: %s", err, out)
@@ -455,6 +494,9 @@ func TestEdgelabLookups(t *testing.T) {
 // 200 edgelab-routing only at a gateway pod's address, $STATE/ip-<pod>,
 // and add one to that pod's lookup count, $STATE/lookups-<pod>, which the
 // pod's edge reports on /aerolvm/l4-route. Its edge's config is $CONFIG.
+// The AerolCluster's gateways.minReplicas and zones are $WANT and $ZONES.
+// The gateway pods are $GATEWAYS, or, from the second read on (each read
+// is a line in $STATE/reads), $GATEWAYS_LATER when it is set.
 func routingLinkStubs(t *testing.T, gateways string, ips map[string]string, counts map[string]int) ([]string, string) {
 	t.Helper()
 	dir, state := t.TempDir(), t.TempDir()
@@ -478,8 +520,10 @@ case "$1 $2" in
   "edgelab-fetch jsonpath={.status.phase}") echo Running ;;
   *" jsonpath={.status.podIP}") cat "$STATE/ip-$3" 2>/dev/null ;;
   esac ;;
-"get pods") printf '%s' "$GATEWAYS" ;;
-"get aerolcluster") printf '%s' "$WANT" ;;
+"get pods")
+  if [ -n "${GATEWAYS_LATER:-}" ] && [ -s "$STATE/reads" ]; then printf '%s' "$GATEWAYS_LATER"; else printf '%s' "$GATEWAYS"; fi
+  echo read >> "$STATE/reads" ;;
+"get aerolcluster") printf '%s|%s' "$WANT" "${ZONES:-}" ;;
 "exec edgelab-fetch")
   shift 7
   case "$1" in
@@ -492,7 +536,7 @@ case "$1 $2" in
   DELETE) echo "$2" >> "$STATE/deleted"; echo '204 ' ;;
   *)
     echo "$1 $2" >> "$STATE/fetched"
-    for g in $GATEWAYS; do
+    for g in $GATEWAYS ${GATEWAYS_LATER:-}; do
       if [ -s "$STATE/ip-$g" ] && [ "$(cat "$STATE/ip-$g")" = "$2" ]; then
         echo $(($(cat "$STATE/lookups-$g") + 1)) > "$STATE/lookups-$g"
         echo '200 edgelab-routing'
@@ -525,13 +569,14 @@ exit 0`,
 // gateway-routing-link fetches the link at each gateway pod's own address
 // and reads that pod's own lookup count before and after: two gateways
 // with different addresses and counts must each show their own. With no
-// gateway, or fewer than the AerolCluster wants, it fails, and the sandbox
-// goes either way.
+// gateway, or fewer than the AerolCluster wants after 2 minutes of reading
+// again, it fails, and the sandbox goes either way.
 func TestEdgelabRoutingLink(t *testing.T) {
 	script := filepath.Join(integrationDir(t), "k8s", "edgelab.sh")
 	const host = "8080-sb-link.aerolvm.test"
 	two := map[string]string{"gw-a": "10.244.1.5", "gw-b": "10.244.2.7"}
-	counts := map[string]int{"gw-a": 3, "gw-b": 40}
+	three := map[string]string{"gw-a": "10.244.1.5", "gw-b": "10.244.2.7", "gw-c": "10.244.3.9"}
+	counts := map[string]int{"gw-a": 3, "gw-b": 40, "gw-c": 7}
 	for _, tc := range []struct {
 		name, gateways string
 		ips            map[string]string
@@ -554,6 +599,13 @@ func TestEdgelabRoutingLink(t *testing.T) {
 		{name: "no gateway runs", gateways: "", want: []string{" no gateway pod runs"}, fetched: ""},
 		{name: "two of three gateways run", gateways: "gw-a gw-b", ips: two, env: []string{"WANT=3"},
 			want: []string{"lookups 40 -> 41, no route of its own; 2 of 3 gateway pods run;"}},
+		{name: "three zones need three gateways, though the minimum is two", gateways: "gw-a gw-b", ips: two,
+			env:  []string{"WANT=2", "ZONES=zone-a zone-b zone-c"},
+			want: []string{"lookups 40 -> 41, no route of its own; 2 of 3 gateway pods run;"}},
+		{name: "a third gateway comes up while it reads again", gateways: "gw-a gw-b", ips: three, pass: true,
+			env:     []string{"WANT=3", "GATEWAYS_LATER=gw-a gw-b gw-c"},
+			want:    []string{"gw-c at 10.244.3.9: 200 edgelab-routing, lookups 7 -> 8, no route of its own;"},
+			fetched: host + " 10.244.1.5\n" + host + " 10.244.2.7\n" + host + " 10.244.3.9\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sd := t.TempDir()
