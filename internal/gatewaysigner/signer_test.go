@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	cryptorand "crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -720,6 +721,349 @@ func TestSignerWipeAfterALossyResetCountsNothing(t *testing.T) {
 	wiped := mustSync(t, g, 7, true)
 	if wiped.Reset != ResetWiped || wiped.Generation != 8 || wiped.RevokedPutBack != 0 || wiped.RevokedLost != 0 {
 		t.Fatalf("the wipe after it: %+v", wiped)
+	}
+}
+
+// #2425: a gateway that started after the restore wrote the rolled-back
+// reset, from a union with none of the revokes made after the backup. A
+// gateway that ran across the restore holds them in its union, and adds
+// the ones the list lacks at its next pass, while the reset is pending:
+// a gateway that starts after that serves them too. Creates still wait
+// for the operator. Once the operator acknowledged the reset, a pass adds
+// nothing (only an approval-key rotation or an acknowledgement clears it).
+func TestSignerPendingResetTakesAnOlderGatewaysRevokes(t *testing.T) {
+	type pass struct {
+		gw int // which older gateway
+		// union is its revokes made after the backup (testID numbers).
+		union []int
+		// putBack is its PendingPutBack after the pass.
+		putBack int
+	}
+	for _, tc := range []struct {
+		name    string
+		passes  []pass
+		acked   bool
+		promote bool // a ring promote before the passes: each is a rotation
+		// listed is the revokes made after the backup that a gateway
+		// started at the end serves.
+		listed []int
+	}{
+		{"an older gateway adds what the reset left out", []pass{{0, []int{2}, 1}}, false, false, []int{2}},
+		{"a second older gateway adds only what is still missing", []pass{{0, []int{2}, 1}, {1, []int{2, 3}, 1}}, false, false, []int{2, 3}},
+		{"a gateway's passes add up", []pass{{0, []int{2}, 1}, {0, []int{2, 3}, 2}}, false, false, []int{2, 3}},
+		{"in a ring promote's rotation too", []pass{{0, []int{2, 3}, 2}}, false, true, []int{2, 3}},
+		{"nothing after the operator acknowledged the reset", []pass{{0, []int{2, 3}, 0}}, true, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ring, f, clock := dataRing(t), emptySecret(), newClock()
+			ctx := context.Background()
+			first := signerOn(t, f, ring, clock)
+			mustSync(t, first, 0, true) // generation 1
+			exp := clock.now().Unix() + 3600
+			ids := func(ns ...int) map[string]int64 {
+				m := map[string]int64{testID(1): exp} // revoked before the backup
+				for _, n := range ns {
+					m[testID(n)] = exp
+				}
+				return m
+			}
+			if changed, err := first.Revoke(ctx, ids()); err != nil || !changed {
+				t.Fatalf("Revoke = %v, %v", changed, err)
+			}
+			var backup map[string]any // generation 2
+			f.set(func(f *fakeAPI) { backup = f.data })
+			if changed, err := first.Revoke(ctx, ids(2, 3)); err != nil || !changed {
+				t.Fatalf("Revoke = %v, %v", changed, err)
+			}
+			// The older gateways read generation 3 before the restore.
+			var older []*Signer
+			for _, ps := range tc.passes {
+				for len(older) <= ps.gw {
+					g := signerOn(t, f, ring, clock)
+					if st := mustSync(t, g, 3, true); st.Generation != 3 {
+						t.Fatalf("older gateway %d: %+v", len(older), st)
+					}
+					older = append(older, g)
+				}
+			}
+			f.set(func(f *fakeAPI) { f.data = backup })
+
+			// The newer gateway knows only the backup's list.
+			newer := signerOn(t, f, ring, clock)
+			rb, err := newer.SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: ids()})
+			if err != nil || rb.Reset != ResetRolledBack || rb.Generation != 4 || rb.RevokedPutBack != 0 || rb.ResetPending != 4 {
+				t.Fatalf("the newer gateway's reset: %+v, %v", rb, err)
+			}
+			wantPending := uint64(4)
+			if tc.acked {
+				if ack, err := newer.AckReset(ctx, 4); err != nil || !ack.Acked {
+					t.Fatalf("AckReset = %+v, %v", ack, err)
+				}
+				wantPending = 0
+			}
+			if tc.promote {
+				if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, ps := range tc.passes {
+				w := f.writes()
+				st, err := older[ps.gw].SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: ids(ps.union...)})
+				if err != nil || st.Reset != "" || st.ResetPending != wantPending || st.PendingPutBack != ps.putBack || st.PendingLost != 0 {
+					t.Fatalf("pass %d, older gateway %d: %+v, %v", i, ps.gw, st, err)
+				}
+				if tc.promote && older[ps.gw].loaded.RingKeyID != 1 {
+					t.Fatalf("pass %d: no rotation (ring key %d, %d writes)", i, older[ps.gw].loaded.RingKeyID, f.writes()-w)
+				}
+			}
+			// A pass that finds nothing missing writes nothing.
+			w := f.writes()
+			if _, err := older[0].SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: ids(tc.listed...)}); err != nil || f.writes() != w {
+				t.Fatalf("a pass with nothing missing: %v, %d writes", err, f.writes()-w)
+			}
+
+			last := signerOn(t, f, ring, clock)
+			if st := mustSync(t, last, 3, true); st.ResetPending != wantPending {
+				t.Fatalf("a gateway started at the end: %+v; want the reset pending at %d", st, wantPending)
+			}
+			got, err := last.RevokedSince(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := ids(tc.listed...); !reflect.DeepEqual(got.Revoked, want) {
+				t.Fatalf("a gateway started at the end lists %v, want %v", got.Revoked, want)
+			}
+			if err := last.AddMade(ctx, testID(9), exp); tc.acked == errors.Is(err, ErrResetPending) {
+				t.Fatalf("a create at the end: %v; the reset acknowledged %v", err, tc.acked)
+			}
+		})
+	}
+}
+
+// #2425: when the list is full, a pass while the reset is pending puts
+// back nothing and counts what it left out (PendingLost). The counts
+// belong to that reset: once it is acknowledged, they start again at 0.
+func TestSignerPendingResetListFull(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	ctx := context.Background()
+	st := goodState()
+	st.ApprovalKeys = []ApprovalKey{{ID: TokenKeyIDBit | 3, Seed: key(10), Created: 1_800_000_000}}
+	st.ResetPending = st.Generation
+	st.Revoked = map[string]int64{}
+	exp := clock.now().Unix() + 3600
+	for i := range MaxListed {
+		st.Revoked[testID(i)] = exp
+	}
+	sealed, _, err := Seal(ring, "aerolvm/t-gateway-signer", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+	p := Published{Generation: st.Generation, Known: true, Revoked: map[string]int64{testID(MaxListed): exp}}
+	got, err := g.SyncPublished(ctx, p)
+	if err != nil || got.ResetPending != st.Generation || got.PendingPutBack != 0 || got.PendingLost != 1 {
+		t.Fatalf("a pass with a full list: %+v, %v", got, err)
+	}
+	if l, err := g.RevokedSince(nil); err != nil || len(l.Revoked) != MaxListed {
+		t.Fatalf("the list holds %d (%v), want %d", len(l.Revoked), err, MaxListed)
+	}
+	if ack, err := g.AckReset(ctx, got.ResetPending); err != nil || !ack.Acked {
+		t.Fatalf("AckReset = %+v, %v", ack, err)
+	}
+	if got := g.Status(); got.ResetPending != 0 || got.PendingPutBack != 0 || got.PendingLost != 0 {
+		t.Fatalf("after the acknowledgement: %+v", got)
+	}
+}
+
+// pendingCell is a cell right after a restore (#2425): testID(1) was
+// revoked before the backup (generation 2), testID(2) and testID(3) after
+// it (generation 3), which the older gateways read. Then the backup is
+// restored, and a newer gateway that read none of it writes the reset,
+// pending at generation 4.
+type pendingCell struct {
+	f     *fakeAPI
+	ring  *secrets.Cipher
+	clock *testClock
+	newer *Signer
+	older []*Signer
+	exp   int64
+}
+
+func newPendingCell(t *testing.T, older int) pendingCell {
+	t.Helper()
+	c := pendingCell{ring: dataRing(t), f: emptySecret(), clock: newClock()}
+	ctx := context.Background()
+	first := signerOn(t, c.f, c.ring, c.clock)
+	mustSync(t, first, 0, true)
+	c.exp = c.clock.now().Unix() + 3600
+	if changed, err := first.Revoke(ctx, c.ids()); err != nil || !changed {
+		t.Fatalf("Revoke = %v, %v", changed, err)
+	}
+	var backup map[string]any
+	c.f.set(func(f *fakeAPI) { backup = f.data })
+	if changed, err := first.Revoke(ctx, c.ids(2, 3)); err != nil || !changed {
+		t.Fatalf("Revoke = %v, %v", changed, err)
+	}
+	for range older {
+		g := signerOn(t, c.f, c.ring, c.clock)
+		if st := mustSync(t, g, 3, true); st.Generation != 3 {
+			t.Fatalf("an older gateway: %+v", st)
+		}
+		c.older = append(c.older, g)
+	}
+	c.f.set(func(f *fakeAPI) { f.data = backup })
+	c.newer = signerOn(t, c.f, c.ring, c.clock)
+	rb, err := c.newer.SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: c.ids()})
+	if err != nil || rb.Reset != ResetRolledBack || rb.ResetPending != 4 {
+		t.Fatalf("the newer gateway's reset: %+v, %v", rb, err)
+	}
+	return c
+}
+
+// ids is testID(1), revoked before the backup, and testID(n) for each n.
+func (c pendingCell) ids(ns ...int) map[string]int64 {
+	m := map[string]int64{testID(1): c.exp}
+	for _, n := range ns {
+		m[testID(n)] = c.exp
+	}
+	return m
+}
+
+// listed is what a gateway started now serves, and the reset it finds
+// pending.
+func (c pendingCell) listed(t *testing.T) (map[string]int64, uint64) {
+	t.Helper()
+	last := signerOn(t, c.f, c.ring, c.clock)
+	st := mustSync(t, last, 3, true)
+	got, err := last.RevokedSince(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got.Revoked, st.ResetPending
+}
+
+// beforeFirstPut runs fn once, just before the next PUT reaches the API:
+// a write that lands between a pass's read and its own write.
+func (c pendingCell) beforeFirstPut(fn func()) {
+	var fired atomic.Bool
+	c.f.set(func(f *fakeAPI) {
+		f.onCall = func(method string) {
+			if method == http.MethodPut && fired.CompareAndSwap(false, true) {
+				fn()
+			}
+		}
+	})
+}
+
+// #2425: a pass while the reset is pending only adds. A revoke made at the
+// newer gateway after the reset, and the one from before the backup, are
+// both missing from this gateway's union, and both stay listed.
+func TestSignerPendingResetKeepsWhatTheUnionLacks(t *testing.T) {
+	c := newPendingCell(t, 1)
+	ctx := context.Background()
+	if changed, err := c.newer.Revoke(ctx, c.ids(5)); err != nil || !changed {
+		t.Fatalf("a revoke after the reset = %v, %v", changed, err)
+	}
+	st, err := c.older[0].SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: map[string]int64{testID(2): c.exp}})
+	if err != nil || st.PendingPutBack != 1 {
+		t.Fatalf("the older gateway's pass: %+v, %v", st, err)
+	}
+	if got, pending := c.listed(t); pending != 4 || !reflect.DeepEqual(got, c.ids(2, 5)) {
+		t.Fatalf("a gateway started at the end: reset pending %d, lists %v; want 4 and %v", pending, got, c.ids(2, 5))
+	}
+}
+
+// #2425: two older gateways pass at once. The second one's whole pass
+// lands between the first one's read and its write, so the first one's
+// write conflicts: it reads again and adds only what is still missing. No
+// revoke is lost, and each gateway counts only the one it put back.
+func TestSignerPendingResetTwoGatewaysAtOnce(t *testing.T) {
+	c := newPendingCell(t, 2)
+	ctx := context.Background()
+	var inner Status
+	var innerErr error
+	c.beforeFirstPut(func() {
+		inner, innerErr = c.older[1].SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: c.ids(3)})
+	})
+	outer, err := c.older[0].SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: c.ids(2)})
+	c.f.set(func(f *fakeAPI) { f.onCall = nil })
+	if innerErr != nil || inner.PendingPutBack != 1 {
+		t.Fatalf("the pass in between: %+v, %v", inner, innerErr)
+	}
+	if err != nil || outer.PendingPutBack != 1 {
+		t.Fatalf("the pass whose write conflicted: %+v, %v; want 1 put back", outer, err)
+	}
+	if got, pending := c.listed(t); pending != 4 || !reflect.DeepEqual(got, c.ids(2, 3)) {
+		t.Fatalf("a gateway started at the end: reset pending %d, lists %v; want 4 and %v", pending, got, c.ids(2, 3))
+	}
+}
+
+// noTagReader is random, except that it fails the 8-byte read a revoked
+// list's tag takes (revokedTag), and only that one.
+type noTagReader struct{}
+
+var errNoTag = errors.New("no tag")
+
+func (noTagReader) Read(p []byte) (int, error) {
+	if len(p) == 8 {
+		return 0, errNoTag
+	}
+	return cryptorand.Read(p)
+}
+
+// #2425: when the tag for the revokes a pass puts back cannot be drawn,
+// the pass fails and writes nothing, on each path that puts them back: a
+// pending reset's approval-key path, its ring promote's rotation, and the
+// rolled-back reset itself. The next pass tries again.
+func TestSignerPutBackTagFails(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reset bool // the failing gateway writes the reset itself
+		// promote: a ring promote before the failing pass.
+		promote bool
+	}{
+		{"a pending reset's approval-key path", false, false},
+		{"a pending reset's ring promote", false, true},
+		{"the rolled-back reset", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ring, f, clock := dataRing(t), emptySecret(), newClock()
+			ctx := context.Background()
+			first := signerOn(t, f, ring, clock)
+			mustSync(t, first, 0, true) // generation 1
+			exp := clock.now().Unix() + 3600
+			var backup map[string]any
+			f.set(func(f *fakeAPI) { backup = f.data })
+			if changed, err := first.Revoke(ctx, map[string]int64{testID(2): exp}); err != nil || !changed {
+				t.Fatalf("Revoke = %v, %v", changed, err)
+			}
+			older := signerOn(t, f, ring, clock)
+			mustSync(t, older, 2, true)
+			f.set(func(f *fakeAPI) { f.data = backup })
+			p := Published{Generation: 2, Known: true, Revoked: map[string]int64{testID(2): exp}}
+			if !tc.reset {
+				newer := signerOn(t, f, ring, clock)
+				if rb, err := newer.SyncPublished(ctx, Published{Generation: 2, Known: true}); err != nil || rb.Reset != ResetRolledBack || rb.ResetPending == 0 {
+					t.Fatalf("the newer gateway's reset: %+v, %v", rb, err)
+				}
+			}
+			if tc.promote {
+				if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w := f.writes()
+			older.rand = noTagReader{}
+			if st, err := older.SyncPublished(ctx, p); !errors.Is(err, errNoTag) || st.Phase == PhaseReady || st.PendingPutBack != 0 || f.writes() != w {
+				t.Fatalf("the pass with no tag: %+v, %v, %d writes", st, err, f.writes()-w)
+			}
+			older.rand = nil
+			st, err := older.SyncPublished(ctx, p)
+			if err != nil || st.Phase != PhaseReady || st.RevokedPutBack+st.PendingPutBack != 1 {
+				t.Fatalf("the next pass: %+v, %v", st, err)
+			}
+		})
 	}
 }
 

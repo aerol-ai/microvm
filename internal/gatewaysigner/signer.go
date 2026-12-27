@@ -151,6 +151,12 @@ type Status struct {
 	// ones; a node that starts later does not. Both are 0 after a wipe,
 	// whose new approval key ends every earlier API token.
 	RevokedPutBack, RevokedLost int
+	// PendingPutBack and PendingLost are this gateway's passes while the
+	// state's rolled-back reset is pending (ResetPending): the revoked API
+	// tokens of its own Published.Revoked it put back in the list since
+	// that reset, and the ones its last pass could not, because the list
+	// was full (#2425). Both start again at 0 when ResetPending changes.
+	PendingPutBack, PendingLost int
 	// Err says why the phase is not ready.
 	Err string
 }
@@ -324,11 +330,13 @@ func (g *Signer) SyncPublished(ctx context.Context, p Published) (Status, error)
 
 // syncPlan is what a pass's read leaves to do: write next over the read,
 // a reset when reset is set. putBack and lost are a rolled-back reset's
-// revoked tokens (Status.RevokedPutBack, Status.RevokedLost).
+// revoked tokens (Status.RevokedPutBack, Status.RevokedLost), or, with
+// pending, a pass's while that reset is pending (Status.PendingPutBack).
 type syncPlan struct {
 	write         bool
 	next          State
 	reset         Reset
+	pending       bool
 	putBack, lost int
 }
 
@@ -349,10 +357,49 @@ func (g *Signer) syncOnce(ctx context.Context, p Published) (retry bool, err err
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	retry, err = g.wroteLocked(w, err, plan.reset)
-	if err == nil && plan.reset != "" {
+	switch {
+	case err != nil:
+	case plan.reset != "":
 		g.status.RevokedPutBack, g.status.RevokedLost = plan.putBack, plan.lost
+	case plan.pending:
+		g.status.PendingPutBack += plan.putBack
 	}
 	return retry, err
+}
+
+// pendingRevokedLocked puts the revoked API tokens of p's union that
+// next's list lacks into it, while next's rolled-back reset is pending
+// (#2425). The gateway that wrote the reset put back its own union, but
+// another gateway may have run across the restore and verified revokes
+// that one never read: it started after the restore, or it won the race
+// to write the reset. Those revokes are in no list until this gateway
+// adds them, and a node that starts later would take the tokens.
+//
+// Only while the reset is pending: a pending reset means no approval-key
+// rotation ran since the restore (a rotation clears it, and so does a
+// wipe, whose new approval key ends every earlier token), and only a
+// rotation drops tokens from the list on purpose (droppedRetired). So a
+// token in the union and not in the list is one the restore lost, or one
+// a rotation from before the backup dropped (droppedRetired, maybe in
+// this same pass). Putting that one back holds room until it expires,
+// and is needed when the backup is older than the rotation (keepRevoked).
+// Once an operator rotates or acknowledges, nothing is added any more.
+//
+// It changes next only when it adds a token; lost is counted either way
+// (Status.PendingLost).
+func (g *Signer) pendingRevokedLocked(next State, p Published, now time.Time) (State, int, error) {
+	if next.ResetPending == 0 {
+		return next, 0, nil
+	}
+	kept, putBack, lost, err := keepRevoked(next, p.Revoked, now, g.revokedTag)
+	if err != nil {
+		return next, 0, err
+	}
+	g.status.PendingLost = lost
+	if putBack == 0 {
+		return next, 0, nil
+	}
+	return kept, putBack, nil
 }
 
 // floorLocked is the generation the Secret must not be below: the
@@ -433,11 +480,15 @@ func (g *Signer) planLocked(l Loaded, err error, p Published) (syncPlan, error) 
 				return syncPlan{}, g.failWrite(err)
 			}
 			next, dropped := next.droppedRetired(now)
-			if !changed && !dropped {
+			next, putBack, err := g.pendingRevokedLocked(next, p, now)
+			if err != nil {
+				return syncPlan{}, g.failWrite(err)
+			}
+			if !changed && !dropped && putBack == 0 {
 				return syncPlan{}, nil
 			}
 			next.Version, next.Generation = StateVersion, l.State.Generation+1
-			return syncPlan{write: true, next: next}, nil
+			return syncPlan{write: true, next: next, pending: next.ResetPending != 0, putBack: putBack}, nil
 		}
 		// A state with no approval key (a build before Phase 4i wrote it)
 		// gets one by a rotation, the Secret first, as a ring promote
@@ -468,7 +519,11 @@ func (g *Signer) planLocked(l Loaded, err error, p Published) (syncPlan, error) 
 	if err != nil {
 		return syncPlan{}, g.failWrite(err)
 	}
-	return syncPlan{write: true, next: next}, nil
+	next, putBack, err := g.pendingRevokedLocked(next, p, now)
+	if err != nil {
+		return syncPlan{}, g.failWrite(err)
+	}
+	return syncPlan{write: true, next: next, pending: next.ResetPending != 0, putBack: putBack}, nil
 }
 
 // boundRestored gives each token key of a rolled-back state (restored at
@@ -567,6 +622,9 @@ func (g *Signer) take(l Loaded, now time.Time) {
 	g.loaded, g.have, g.readAt = l, true, now
 	g.high = max(g.high, l.State.Generation)
 	g.status.Phase, g.status.Err, g.status.Generation = PhaseReady, "", l.State.Generation
+	if g.status.ResetPending != l.State.ResetPending {
+		g.status.PendingPutBack, g.status.PendingLost = 0, 0
+	}
 	g.status.ResetPending = l.State.ResetPending
 }
 
