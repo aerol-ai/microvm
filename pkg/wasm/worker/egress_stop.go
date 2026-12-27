@@ -3,6 +3,8 @@ package worker
 import (
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,6 +46,16 @@ import (
 //     record.
 //
 // Then it exits. A worker with nothing to write writes nothing.
+//
+// All along, a worker with a spill folder of its own keeps one empty stop
+// file in it (markStop, #2057): auditlog.WorkerStopDraining from the
+// start, WorkerStopWriting from the first append of step 5, and
+// WorkerStopDone once the last write landed. sandboxd reads it when the
+// worker has exited, so a worker it had to kill after its last write
+// landed gets no mark, and one it killed during that write gets
+// worker_killed_writing (Supervisor.Stop). A worker with no spill folder
+// that drops records in the drain exits workerStopUnwritten, so sandboxd
+// marks it too.
 
 // workerEgressDraining is set when the worker stops: records go straight to
 // the spill writer, and no new post goes out.
@@ -239,6 +251,11 @@ func spillWorkerEgressJob(job egressAuditJob, posted bool) {
 // neither the records nor their loss count on disk.
 func drainWorkerEgress() error {
 	spill := workerEgressSpill.Load()
+	spill.markStop(auditlog.WorkerStopDraining)
+	// A worker with no spill folder drops what it holds here. It has no
+	// file to count the loss in, so it says so with its exit status
+	// (#2057): sandboxd marks a gap for it.
+	droppedBefore := workerEgressDropped.Load()
 	// The writer holds its batches from here, so the last write takes
 	// everything.
 	spill.hold()
@@ -301,7 +318,63 @@ func drainWorkerEgress() error {
 	// Still out: spilled, marked posted. A poster's answer after this
 	// finds its job gone (release) and does nothing more.
 	spillHeldWorkerEgress(true)
-	return spill.finish()
+	if err := spill.finish(); err != nil {
+		return err
+	}
+	if spill == nil && workerEgressDropped.Load() > droppedBefore {
+		return errStopDropped
+	}
+	// Only now: every append of the last write landed, so sandboxd needs
+	// no mark for this worker, even if it kills it before it exits.
+	spill.markStop(auditlog.WorkerStopDone)
+	return nil
+}
+
+// errStopDropped: the worker had no spill folder, and dropped records it
+// held when it stopped.
+var errStopDropped = errors.New("no spill folder: records held at the stop were dropped")
+
+// workerOwnsSpillFolder reports whether the spill folder is this worker's
+// alone, which a stop file needs: sandboxd reads one per folder. A worker
+// that dropped its privileges got one (privateSpill, or the root helper's
+// in privilege mode split); one kept root spills into the folder all such
+// workers share. A var so tests can stand in a dropped worker.
+var workerOwnsSpillFolder = workerConfined
+
+// markStop moves the worker's stop file on to name: it makes the file at
+// the first step and renames it after. Best effort: a step that fails
+// leaves sandboxd an earlier step or none, and stops the later ones. An
+// earlier step can only add a mark (sandboxd's stopEndOf), and none is
+// read as a worker from before the stop file, as it was then.
+func (s *workerEgressSpiller) markStop(name string) {
+	if s == nil || s.dir == "" || !workerOwnsSpillFolder() {
+		return
+	}
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	if s.stopBroken || s.stopAt == name {
+		return
+	}
+	to := filepath.Join(s.dir, name)
+	var err error
+	if s.stopAt == "" {
+		mode := s.file.Mode
+		if mode == 0 {
+			mode = 0o600
+		}
+		var f *os.File
+		if f, err = os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode); err == nil {
+			err = f.Close()
+		}
+	} else {
+		err = os.Rename(filepath.Join(s.dir, s.stopAt), to)
+	}
+	if err != nil {
+		s.stopBroken = true
+		slog.Warn("wasm worker stop: could not keep the stop file; sandboxd reads an earlier step", "file", name, "err", err)
+		return
+	}
+	s.stopAt = name
 }
 
 // hold makes the writer stop writing batches of its own: what reaches its
@@ -383,6 +456,7 @@ func (s *workerEgressSpiller) writeFinal() error {
 			owed = s.takeOwed()
 		}
 		n := min(len(recs), workerEgressFinalChunk)
+		s.markStop(auditlog.WorkerStopWriting)
 		if err := s.file.AppendRecords(append(s.lossMarkers(owed, time.Now().UTC(), n), recs[:n]...)); err != nil {
 			s.failedAppend(err, owed, recs)
 			failed, lost = err, len(recs)
@@ -399,6 +473,7 @@ func (s *workerEgressSpiller) writeFinal() error {
 		if round == workerStopFinalRounds {
 			return errors.Join(failed, errStillOwed)
 		}
+		s.markStop(auditlog.WorkerStopWriting)
 		if err := s.file.AppendRecords(s.lossMarkers(owed, time.Now().UTC(), 0)); err != nil {
 			s.failedAppend(err, owed, nil)
 			return errors.Join(failed, err)

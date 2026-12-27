@@ -89,12 +89,73 @@ killed after the 250 ms, it is quarantined, or its last write fails. Then
 `dropped` count under each sandbox the worker ran. It says records may be
 missing; the count is unknown. `sandboxd` tells the ends apart by the
 worker's exit status: only a worker whose last write landed exits 0, so
-that end gets no mark and is never counted twice. A worker that sandboxd
-did not start itself (adopted after a restart, or started by the root
-helper in privilege mode split) has no status sandboxd can read. Then a
-kill, a quarantine or an exit nobody asked for gets a mark, and an exit
-within the 250 ms does not, even one with status 4. The worker's log line
-above is the only trace of that case.
+that end gets no mark and is never counted twice.
+
+A worker with a spill folder of its own (every worker that drops its
+privileges) also leaves a stop file there (#2057). It is an empty file:
+`stop.draining` from `SIGTERM`, renamed `stop.writing` before the last
+write's first append, and `stop.done` once that write landed. After the
+worker exits, `sandboxd` reads which one is there and removes it:
+
+| Stop file | Killed after 250 ms | Exited by itself |
+|---|---|---|
+| `stop.done` | no mark: the write had landed | no mark |
+| `stop.writing` | mark with `reason: worker_killed_writing`: some records may be in the log | `worker_stopped` mark (`unwritten`) |
+| `stop.draining` | `worker_stopped` mark (`killed`) | `worker_stopped` mark (`unwritten`) |
+| none, or anything else | as by the exit status alone | as by the exit status alone |
+
+So a worker that sandboxd did not start itself (started by the root
+helper in privilege mode split, whose status sandboxd cannot read) gets a
+mark for a failed last write too. So does a worker that a restarted
+sandboxd took over: sandboxd keeps the spill folder the worker was
+started with, and reads its stop file there (#2382). Its exit status
+cannot be read, though. A worker with no spill folder that drops records
+in its stop exits with status 4. It is marked where `sandboxd` sees that
+status: privilege mode single, a worker it started itself. In privilege
+mode split, or for a worker taken over after a restart, there is no
+status to see and no stop file to read (no folder), so only a kill marks
+that end, and the worker's log line above is the only trace of the rest.
+The same holds for a taken-over worker from a release before the stop
+file. A worker has no spill folder when making it failed, when its label
+was refused, or when `sandboxd` gives workers none (no spill root).
+
+After a restart, `sandboxd` also stops some workers itself instead of
+taking them over (#2382): a worker the supervisor cannot take, and the
+workers no running sandbox claims (log: `wasm adopt: stopping a worker no running
+sandbox claims`). Each of those stops is read the same way: a kill after
+3 s is a mark, the stop file says more, and the end is counted in
+`aerolvm_wasm_worker_ended_undrained_total`. The mark goes under the
+sandbox the worker served: the one its socket is named for, or, for a warm
+slot a sandbox took, the sandbox the worker says it held, but only when
+that sandbox's record names the worker's socket.
+
+A resident host that `sandboxd` will not take back (resident hosts are
+turned off, or it does not answer) is stopped and read the same way, in
+the folder named for its socket. Which sandboxes it ran is not known at
+that point, so its mark is one `gap` record for the node, with the same
+reason and no count, shown on every sandbox's view (log: `wasm adopt: a
+resident host not taken back ended without writing the egress records it
+held`).
+
+A process whose command line names a socket it is not shown to listen on
+is stopped too. Its end is also one node `gap` record, read from the kill
+alone (log: `wasm adopt: a process in the workers' group not shown to
+listen on the socket it names was killed`). To check, `sandboxd` connects
+to the socket and asks the kernel which process listens there. It
+connects only to its own worker sockets under the run dir (`.sockets/`,
+`resident/`, and a warm slot's folder in `pool/`), and never through a
+link. So a worker from a release that kept its socket in the guest's
+`/work` is stopped this way, and its sandbox starts again over its files.
+
+A sandbox deleted from a resident host can leave records in the host's
+queue: the host retries a failed write every 30 s at most. So if the host
+ends within a minute after the delete, that sandbox gets a mark too.
+
+`sandboxd` reads the stop file with care, as the worker owns it: only the
+three names, only an empty regular file, never following a link, never
+waiting on it. A worker could write `stop.done` and lie. That is no weaker
+than before: it could already keep records back, as it holds them. The
+marks are for the failures of a worker that tells the truth.
 
 What to watch:
 
@@ -103,6 +164,6 @@ What to watch:
 | `aerolvm_wasm_worker_stop_killed_total` rises (sandboxd expvar) | A worker did not exit within 250 ms of `SIGTERM` and was killed. Records it still held may be missing, with no count. | Check the node's disk: the last write is one fsync. Look for `wasm worker stop` lines in the worker's log |
 | Log line `wasm worker stop: the last egress audit write failed` | The spill disk refused the last write. If the line says the records are counted in loss markers, the loss is on disk with its count; otherwise it is not | Free or fix the disk under the audit folder |
 | `gap` records with `reason: worker_stopped` | A stopping worker had records it could not tie to a sandbox: a send just taken off its queue was not handed on within 50 ms, or a connection attempt it cut did not come back within 20 ms. The `dropped` count is how many | Expected to be rare: the hand-on is a few instructions, and a cut attempt comes back in well under a millisecond. Many of them mean the worker's process was starved of CPU while it stopped |
-| `egress` records with `reason: worker_stopped` and no `dropped` | The worker ended without writing what it held. Records may be missing, count unknown. At most one a minute per sandbox; a worker that ended before it served leaves none | Look at `aerolvm_wasm_worker_ended_undrained_total` for the cause, and at the `wasm worker ended without writing` line in sandboxd's log |
-| `aerolvm_wasm_worker_gap_marks_skipped_total` rises (sandboxd expvar) | A worker ended again within a minute of its sandbox's last mark, so no new mark was written. The log line is once a minute too, with `ends_not_logged` | A worker that serves, then crashes, in a loop: read its log for the cause |
-| `aerolvm_wasm_worker_ended_undrained_total` rises (sandboxd expvar, by `killed`, `quarantined`, `unwritten`, `crashed`) | Workers ended without writing the records they held, and each sandbox they ran got the mark above (one a minute at most) | `killed`: as for `aerolvm_wasm_worker_stop_killed_total` above. `unwritten`: fix the disk under the audit folder. `crashed`: read the worker's log for a panic, and the kernel log for an OOM kill. `quarantined`: find the `wasm worker broke the protocol` line in sandboxd's log. If its `why` names the audit spill folder, see [WASM worker stopped for its spill folder](secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined) |
+| `egress` records with `reason: worker_stopped` or `worker_killed_writing` and no `dropped` | The worker ended without writing what it held (`worker_killed_writing`: it was killed while writing it, so some may be in the log). Records may be missing, count unknown. At most one a minute per sandbox, plus one when the sandbox is deleted; an end in between gets a trailing mark when the minute is up. A worker that ended before it served leaves none | Look at `aerolvm_wasm_worker_ended_undrained_total` for the cause, and at the `wasm worker ended without writing` line in sandboxd's log |
+| `aerolvm_wasm_worker_gap_marks_skipped_total` rises (sandboxd expvar) | A worker ended again within a minute of its sandbox's last mark, so it got no mark of its own. The sandbox gets one trailing mark for those ends when the minute is up, counted on `aerolvm_wasm_worker_gap_marks_trailing_total`. The log line is once a minute too, with `ends_not_logged` | A worker that serves, then crashes, in a loop: read its log for the cause |
+| `aerolvm_wasm_worker_ended_undrained_total` rises (sandboxd expvar, by `killed`, `killed_writing`, `quarantined`, `unwritten`, `crashed`) | Workers ended without writing the records they held, and each sandbox they ran got the mark above | `killed`, `killed_writing`: as for `aerolvm_wasm_worker_stop_killed_total` above. `unwritten`: fix the disk under the audit folder. `crashed`: read the worker's log for a panic, and the kernel log for an OOM kill. `quarantined`: find the `wasm worker broke the protocol` line in sandboxd's log. If its `why` names the audit spill folder, see [WASM worker stopped for its spill folder](secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined) |

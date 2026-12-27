@@ -234,7 +234,7 @@ func TestSupervisorNotesAdoptedEnds(t *testing.T) {
 			proc := newAdoptedProc(4242)
 			proc.ignoreTerm = tc.ignoreTerm
 			sock := filepath.Join(t.TempDir(), "w.sock")
-			if !s.Adopt("sb-ad", sock, proc) {
+			if !s.Adopt(context.Background(), "sb-ad", sock, proc) {
 				t.Fatal("Adopt refused")
 			}
 			switch tc.how {
@@ -292,7 +292,7 @@ func TestSupervisorStopWaitsForTheWatchsNote(t *testing.T) {
 		}
 	})
 	proc := newAdoptedProc(31)
-	if !s.Adopt("sb-w", filepath.Join(t.TempDir(), "w.sock"), proc) {
+	if !s.Adopt(context.Background(), "sb-w", filepath.Join(t.TempDir(), "w.sock"), proc) {
 		t.Fatal("Adopt refused")
 	}
 	proc.exit()

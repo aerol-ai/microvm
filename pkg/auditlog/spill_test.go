@@ -220,6 +220,7 @@ func TestLossMarker(t *testing.T) {
 		{"a full queue", "sb-1", LossOverflow, "overflow"},
 		{"a failed spill write", "sb-1", LossSpillWriteFailed, "spill_write_failed"},
 		{"a stopping worker", "sb-1", LossWorkerStopped, "worker_stopped"},
+		{"a worker killed in its last write", "sb-1", LossWorkerKilledWriting, "worker_killed_writing"},
 		{"no reason", "", "", "overflow"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -230,6 +231,32 @@ func TestLossMarker(t *testing.T) {
 				t.Fatalf("LossMarker = %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+// The stop file names are part of the protocol between a worker and
+// sandboxd, which may be of different versions, and the spill cap lets
+// only these names stay in a worker's folder: they never change.
+func TestIsWorkerStopFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"stop.draining", true},
+		{"stop.writing", true},
+		{"stop.done", true},
+		{WorkerStopDraining, true},
+		{"stop", false},
+		{"stop.", false},
+		{"stop.done.tmp", false},
+		{"STOP.DONE", false},
+		{SpillFileName, false},
+		{LockFileName, false},
+		{"", false},
+	} {
+		if got := IsWorkerStopFile(tc.name); got != tc.want {
+			t.Errorf("IsWorkerStopFile(%q) = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

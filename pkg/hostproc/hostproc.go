@@ -354,18 +354,25 @@ func OpenPID(pid int) (Process, uint64, error) {
 
 // Stop ends p: SIGTERM, then SIGKILL after grace. It waits for the exit and
 // releases p.
-func Stop(p Process, grace time.Duration) {
+func Stop(p Process, grace time.Duration) { StopKilled(p, grace) }
+
+// StopKilled is Stop, and reports whether p outlived grace and was sent
+// SIGKILL: a process whose exit status is not this one's to read (one it
+// adopted) says no more about how it ended.
+func StopKilled(p Process, grace time.Duration) (killed bool) {
 	if p == nil {
-		return
+		return false
 	}
 	_ = p.Signal(syscall.SIGTERM)
 	select {
 	case <-p.Done():
 	case <-time.After(grace):
 		_ = p.Signal(syscall.SIGKILL)
+		killed = true
 		<-p.Done()
 	}
 	_ = p.Close()
+	return killed
 }
 
 // OwnsPIDNamespace reports whether the container this process runs in owns

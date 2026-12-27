@@ -454,6 +454,15 @@ func (s *Supervisor) ended(st *slotState, exit workerExitStatus) {
 
 // exited respawns a slot whose worker ended while it was still wanted.
 func (s *Supervisor) exited(st *slotState) {
+	// A cache made only at a start (an adopted worker's, #2382) is made
+	// here, before the lock: making it links the shared cache in, and
+	// s.mu is every worker's (each Start's Ensure waits on it). A normal
+	// start makes its cache before Ensure too (the driver's
+	// workerStartCtx). st.spec is set once, when the slot is made. The
+	// start keeps the made folder in its spec, so the next respawn makes
+	// nothing. A slot a Stop took meanwhile is not started: the cache
+	// stays made, as for any start.
+	spec := st.spec.readyToStart()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.slots[st.sandboxID]
@@ -461,7 +470,7 @@ func (s *Supervisor) exited(st *slotState) {
 		return
 	}
 	// Auto-respawn once after a crash — enough for D10; Phase 2 adds durability policy.
-	_ = s.startLocked(withSpec(context.Background(), st.spec), st.sandboxID, st.socketPath)
+	_ = s.startLocked(withSpec(context.Background(), spec), st.sandboxID, st.socketPath)
 }
 
 // Adopt takes over a running worker a previous sandboxd started (found at
@@ -469,7 +478,13 @@ func (s *Supervisor) exited(st *slotState) {
 // it alive, Stop ends it, and a crash respawns it. It counts as the slot's
 // first spawn. A slot that already has a live worker keeps it and Adopt
 // returns false; proc is then still the caller's.
-func (s *Supervisor) Adopt(sandboxID, socketPath string, proc hostproc.Process) bool {
+//
+// ctx carries the spec the worker was started with (WithSpillLabel,
+// WithCompileCache, WithoutConfinement), as Ensure's does: Stop reads the
+// worker's stop file in its own spill folder, and a crash respawns it the
+// way it was started (#2382). Without it, both used the folder named for
+// the socket, where a sandbox's own worker writes nothing.
+func (s *Supervisor) Adopt(ctx context.Context, sandboxID, socketPath string, proc hostproc.Process) bool {
 	if proc == nil {
 		return false
 	}
@@ -481,6 +496,7 @@ func (s *Supervisor) Adopt(sandboxID, socketPath string, proc hostproc.Process) 
 	st := &slotState{
 		sandboxID:  sandboxID,
 		socketPath: socketPath,
+		spec:       specFrom(ctx),
 		proc:       proc,
 		spawnCount: 1,
 		done:       make(chan struct{}),
@@ -570,8 +586,15 @@ func (s *Supervisor) Stop(sandboxID string) error {
 	if err != nil {
 		return err
 	}
+	// Read, and removed, after the exit and before the folder is retired:
+	// the worker can no longer change it, and it must not travel with the
+	// folder to the drain.
+	stop := readStopState(st.spillFolder())
+	if seen := stopStateRead; seen != nil {
+		seen(sandboxID, stop)
+	}
 	if !st.selfEnded && !st.neverServed() {
-		s.noteEnd(sandboxID, workerEndOf(st.exit, quarantinedSlot, true, killed))
+		s.noteEnd(sandboxID, stopEndOf(workerEndOf(st.exit, quarantinedSlot, true, killed), stop, quarantinedSlot, killed))
 	}
 	st.removeSpill()
 	return nil
@@ -635,13 +658,21 @@ func (s *Supervisor) quarantine(path string) {
 
 // removeSpill removes the stopped worker's own spill folder, so warm-pool
 // slots and resident hosts do not each leave one behind. An adopted
-// worker's spec is not known: its folder is the one named for its socket
-// (a warm slot's, a resident host's); a sandbox's own is removed with the
-// sandbox.
+// worker's is the one its spec names (Adopt), as for a worker this
+// supervisor started.
 func (st *slotState) removeSpill() {
 	if !st.spec.rootOnly {
 		RemoveSpillFolder(spillLabel(st.spec, st.socketPath))
 	}
+}
+
+// spillFolder is the path of the worker's own spill folder; "" for a
+// worker kept root, which spills into the folder such workers share.
+func (st *slotState) spillFolder() string {
+	if st.spec.rootOnly {
+		return ""
+	}
+	return spillFolderPath(spillLabel(st.spec, st.socketPath))
 }
 
 // RunCLI is the `--wasm-worker <socket>` entrypoint shared by sandboxd and tests.

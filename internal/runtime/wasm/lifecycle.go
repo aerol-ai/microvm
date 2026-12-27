@@ -245,6 +245,12 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 		// on is still this sandbox's (#2335).
 		stopped = d.beginDestroyStop(workerKey, sandboxID)
 	}
+	if inst != nil && inst.fromResidentHost {
+		// The host keeps running, and may still hold records of this
+		// sandbox it has not written: if it ends soon, they are this
+		// sandbox's loss (#2382). In the same hold as the delete, as above.
+		d.rememberResidentServed(workerKey, sandboxID, workerGapClock())
+	}
 	d.mu.Unlock()
 
 	if d.net != nil {
@@ -261,6 +267,9 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 		_ = d.supervisor.Stop(workerKey)
 	}
 	stopped()
+	// After the stop, whose end may have added to it: a sandbox that is
+	// gone keeps no owed mark, and no timer.
+	d.flushTrailingMark(sandboxID)
 	if inst != nil && inst.fromWarmPool && inst.socketPath != "" {
 		if dir := d.warmSlotFolder(inst); dir != "" {
 			_ = os.RemoveAll(dir)

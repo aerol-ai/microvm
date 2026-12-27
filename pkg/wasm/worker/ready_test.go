@@ -274,7 +274,7 @@ func TestSupervisorReadyNeverWritten(t *testing.T) {
 // wait on, and it is polled.
 func TestSupervisorReadyAdopted(t *testing.T) {
 	sup := NewSupervisor(nil)
-	if !sup.Adopt("sb-adopted", "/x.sock", blockedProc{}) {
+	if !sup.Adopt(context.Background(), "sb-adopted", "/x.sock", blockedProc{}) {
 		t.Fatal("not adopted")
 	}
 	if sup.Ready("sb-adopted") != nil {

@@ -318,7 +318,7 @@ func TestCoverage98MoreBranches(t *testing.T) {
 		t.Fatal("close an immutable run dir")
 	}
 
-	if !(&Driver{}).claimWorker(instanceRecord{}) {
+	if !(&Driver{}).claimWorker(context.Background(), "", instanceRecord{}) {
 		// not in the pending set
 	} else {
 		t.Fatal("claimed a worker that was not pending")
