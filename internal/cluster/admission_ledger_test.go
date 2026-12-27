@@ -525,17 +525,25 @@ func TestAdmissionLedgerConcurrentReservesThroughRaft(t *testing.T) {
 	if err := bc.leader.raft.raft.Barrier(10 * time.Second).Error(); err != nil {
 		t.Fatal(err)
 	}
-	want := bc.leader.raft.raft.AppliedIndex()
+	// Wait on what each FSM holds, not on its AppliedIndex: hashicorp/raft
+	// (processLogs) hands a batch to the FSM goroutine and sets the applied
+	// index without waiting for it, so a follower's index can be ahead of
+	// its rows. A row count above capacityK ends the wait at once.
 	for i, f := range bc.fsms {
-		deadline := time.Now().Add(10 * time.Second)
-		for bc.nodes[i].AppliedIndex() < want && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		reserved := 0
-		for _, p := range f.snapshot() {
-			if p.IsReserved() && p.OwnerNodeID == bc.target.NodeID {
-				reserved++
+		reservedOnTarget := func() int {
+			n := 0
+			for _, p := range f.snapshot() {
+				if p.IsReserved() && p.OwnerNodeID == bc.target.NodeID {
+					n++
+				}
 			}
+			return n
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		reserved := reservedOnTarget()
+		for reserved < capacityK && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+			reserved = reservedOnTarget()
 		}
 		if reserved != capacityK {
 			t.Errorf("%s holds %d reservations, want %d", bc.ids[i], reserved, capacityK)

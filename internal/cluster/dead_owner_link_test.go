@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,7 +23,14 @@ func TestReconcileDeadOwnersSparesAnUnheardLinkCell(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
 	}
-	c, cleanup := newTestClusterWithCfg(t, "ldr-link", true, nil, func(cfg *config.Config) {
+	// The test owns the witness's clock. New builds the link around this
+	// witness before it starts the loops that read it; the clock is atomic
+	// because those loops read it while the test moves it.
+	var clock atomic.Int64
+	clock.Store(time.Unix(1_000_000, 0).UnixNano())
+	w := newLinkWitness()
+	w.now = func() time.Time { return time.Unix(0, clock.Load()) }
+	c, cleanup := newRemoteCellTestServer(t, "ldr-link", w, func(cfg *config.Config) {
 		cfg.ClusterDeadOwnerGrace = time.Hour
 	})
 	defer cleanup()
@@ -46,12 +54,6 @@ func TestReconcileDeadOwnersSparesAnUnheardLinkCell(t *testing.T) {
 		// A worker of the orchestrator's own network, dead in gossip.
 		{NodeID: "flat-w", Alive: false, Role: config.NodeRoleWorker, InternalURL: "https://10.0.0.9:7002"},
 	})
-
-	now := time.Unix(1_000_000, 0)
-	w := newLinkWitness()
-	w.now = func() time.Time { return now }
-	c.link = &orchestratorLink{witness: w}
-	defer func() { c.link = nil }() // Close would end a link server this test has none of
 
 	want := func(step string, unheard map[string]bool) {
 		t.Helper()
@@ -87,7 +89,7 @@ func TestReconcileDeadOwnersSparesAnUnheardLinkCell(t *testing.T) {
 		t.Fatal("a worker a gateway names is still marked")
 	}
 	for range int((linkEvidenceWindow + linkConfirmAfter) / linkSyncEvery) {
-		now = now.Add(linkSyncEvery)
+		clock.Add(int64(linkSyncEvery))
 		gw()
 	}
 	c.reconcileDeadOwners(context.Background())
@@ -96,7 +98,7 @@ func TestReconcileDeadOwnersSparesAnUnheardLinkCell(t *testing.T) {
 	// The witness forgets linked-w after linkForgetAfter: forgetting is no
 	// evidence, so its mark turns unheard again (#1960 P1).
 	for range int(linkForgetAfter/linkSyncEvery) + 1 {
-		now = now.Add(linkSyncEvery)
+		clock.Add(int64(linkSyncEvery))
 		gw()
 	}
 	if w.holds("linked-w") {

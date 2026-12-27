@@ -510,8 +510,17 @@ func TestSetCreateControlOnALeader(t *testing.T) {
 	if _, err := c.SetCreateControl(ctx, by, CreateControlChange{Version: st.Version, Paused: true, PauseReason: "db migration", Grant: grant}); !errors.Is(err, ErrCreateControlNoLink) {
 		t.Fatalf("a grant with no link = %v", err)
 	}
-	c.link = &orchestratorLink{}
-	defer func() { c.link = nil }() // runs before cleanup: Close would end a link server this test has none of
+	// The rest runs on a remote cell's server, paused as the first one
+	// was. A second cluster, because New builds the link before its loops
+	// start, and they read c.link with no lock.
+	c, cleanupLink := newRemoteCellTestServer(t, "ldr-create-control-link", nil, nil)
+	defer cleanupLink()
+	waitForLeader(t, c, 10*time.Second)
+	rec = &ccRecorder{}
+	c.AttachRecreator(rec)
+	if st, err = c.SetCreateControl(ctx, by, CreateControlChange{Paused: true, PauseReason: "db migration"}); err != nil || !st.Paused || !st.Link {
+		t.Fatalf("pause on a server with the link = %+v, %v", st, err)
+	}
 	st2, err := c.SetCreateControl(ctx, by, CreateControlChange{Version: st.Version, Grant: grant})
 	if err != nil || st2.Paused || st2.Grant == nil || st2.GrantID != st2.Version || !st2.Link {
 		t.Fatalf("resume with a grant = %+v, %v", st2, err)

@@ -340,10 +340,10 @@ func TestAgentLinkViews(t *testing.T) {
 func TestStartLinkRefusals(t *testing.T) {
 	// Each end needs cluster TLS.
 	c := &Cluster{}
-	if l, err := c.newOrchestratorLink(config.Config{}, nil, nil); l != nil || err != nil {
+	if l, err := c.newOrchestratorLink(config.Config{}, nil, nil, nil); l != nil || err != nil {
 		t.Fatalf("link off = %v, %v", l, err)
 	}
-	if _, err := c.newOrchestratorLink(config.Config{ClusterLinkListenAddr: "127.0.0.1:0"}, nil, nil); err == nil {
+	if _, err := c.newOrchestratorLink(config.Config{ClusterLinkListenAddr: "127.0.0.1:0"}, nil, nil, nil); err == nil {
 		t.Fatal("orchestrator link without TLS")
 	}
 	if err := c.listenLink("127.0.0.1:0"); err != nil {

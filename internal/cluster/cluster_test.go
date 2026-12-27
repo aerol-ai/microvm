@@ -374,19 +374,19 @@ func testClusterConfig(t *testing.T, nodeID string, bootstrap bool, gossipPeers 
 
 // newTestClusterFromConfig starts a real *Cluster from cfg and returns it
 // with a cleanup that closes it.
-func newTestClusterFromConfig(t *testing.T, cfg config.Config) (*Cluster, func()) {
+func newTestClusterFromConfig(t *testing.T, cfg config.Config, opts ...Option) (*Cluster, func()) {
 	t.Helper()
-	return newTestClusterWithLogger(t, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return newTestClusterWithLogger(t, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), opts...)
 }
 
 // newTestClusterWithLogger is newTestClusterFromConfig with the cluster's
 // logger, which Raft's log goes to as well.
-func newTestClusterWithLogger(t *testing.T, cfg config.Config, logger *slog.Logger) (*Cluster, func()) {
+func newTestClusterWithLogger(t *testing.T, cfg config.Config, logger *slog.Logger, opts ...Option) (*Cluster, func()) {
 	t.Helper()
 	skipRealRaftUnderSkew(t)
 	nodeID := cfg.NodeID
 	testClusterMu.Lock()
-	c, err := New(cfg, logger, nil)
+	c, err := New(cfg, logger, nil, opts...)
 	testClusterMu.Unlock()
 	if err != nil {
 		t.Fatalf("cluster.New(%s): %v", nodeID, err)
