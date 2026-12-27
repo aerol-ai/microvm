@@ -111,7 +111,13 @@ over to run one sandbox is still read by its exit alone: a kill, a
 quarantine or an exit nobody asked for gets a mark, and an exit within the
 250 ms does not, even one with status 4. The worker's log line above is
 the only trace of that case. A worker with no spill folder that drops
-records in its stop exits with status 4, so it is marked too.
+records in its stop exits with status 4. It is marked where `sandboxd`
+sees that status: privilege mode single, a worker it started itself. In
+privilege mode split, or for a worker taken over after a restart, there is
+no status to see and no stop file to read (no folder), so that end still
+has no mark, and the worker's log line is the only trace. A worker has no
+spill folder when making it failed, when its label was refused, or when
+`sandboxd` gives workers none (no spill root).
 
 `sandboxd` reads the stop file with care, as the worker owns it: only the
 three names, only an empty regular file, never following a link, never
