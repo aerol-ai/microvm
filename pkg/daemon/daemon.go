@@ -1159,6 +1159,10 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// cannot confirm it still owns them (ownership_lease.go). A no-op
 		// outside cluster mode.
 		svc.StartOwnershipLease(ctx)
+		// Stops this worker's sandboxes and refuses new ones once the
+		// cell deleted the node (self_delete_fence.go, #2010). A no-op
+		// outside cluster mode.
+		svc.StartSelfDeleteFence(ctx)
 		// Ends the restore holds a reset of the cell id put on this
 		// worker's sandboxes, once the restored cell is proved to still
 		// place each one here (restore_holds.go). A no-op outside cluster

@@ -213,6 +213,19 @@ aerolvm delete node wrk-1
 - **Move the sandboxes that have [failover](/cluster/#your-code-does-not-change) on.** Delete the node with `--force`: `aerolvm delete node wrk-1 --force`. Sandboxes with failover on are rebuilt on other workers. They start fresh from their image. Sandboxes without failover are lost.
 - **Delete them all first,** with `aerolvm drain wrk-1 --delete-sandboxes`. Then delete the node.
 
+**If the deleted machine is still running,** it notices within about 10 seconds that the cluster refuses it. It then stops every sandbox it still runs, and it starts or creates no more. Their disks and records stay on the machine, so a delete by mistake costs a restart, not data. They stay there, stopped, until the machine joins the cluster again or you wipe it. When it joins again, the cluster settles each one, as it does for a node that was cut off. On such a machine `aerolvm_cluster_self_deleted` is `1`, and `aerolvm_cluster_self_deleted_stops_total` counts the stops.
+
+The machine destroys nothing, so idle and age timers stop on it too. Two kinds of sandbox keep running, because a stop would lose their files:
+
+- a confidential sandbox on a node without a KMS key: its disk key lives only inside it;
+- a sandbox on a Kubernetes pod-mode node: a stop deletes its pod, and the pod's files with it.
+
+`aerolvm_cluster_self_deleted_kept_running` counts these. Save what they hold, then stop the machine.
+
+The machine stops only when the cluster's records cover its own certificate. A server that is behind, and still refuses a node that has joined again since, does not stop it.
+
+A deleted server or mixed node does the same, if its own copy of the cluster's records got the delete before the cluster removed it. A node that was cut off at that moment never learns of the delete, and runs on as before.
+
 The machine itself keeps AerolVM installed. To use it again, first clear its cluster files. Then join it again with a new join command:
 
 ```bash title="On the removed machine"

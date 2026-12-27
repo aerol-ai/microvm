@@ -842,6 +842,9 @@ type Service struct {
 	// ownership is the worker's ownership lease and fence
 	// (ownership_lease.go). Zero value: not begun, fences nothing.
 	ownership ownershipLease
+	// selfDelete is the fence on a node the cell deleted
+	// (self_delete_fence.go). Zero value: not deleted, fences nothing.
+	selfDelete selfDeleteFence
 	// moves holds the sandboxes released for a decommission move (C9,
 	// decommission.go); OwnershipFenced folds them in.
 	moves moveFences
@@ -2213,6 +2216,11 @@ func (s *Service) RecreateSandbox(ctx context.Context, id string, spec models.Cr
 // tokens_not_before is raised to the takeover instead
 // (raiseTokensNotBeforeToTakeover).
 func (s *Service) RecreateSandboxReport(ctx context.Context, id string, spec models.CreateSandboxRequest, secrets cluster.PlacementSecrets, exposedPorts map[int]cluster.ExposedPortRoute, ownerSinceUnixNano int64) (bool, error) {
+	// A node the cell deleted brings nothing up, a WASM rehydrate of a
+	// kept row included (self_delete_fence.go).
+	if s.selfDelete.deleted.Load() {
+		return false, ErrNodeDeleted
+	}
 	// The owner watcher calls this for a placement that failed over to us;
 	// no request is behind it. A gVisor move's target calls it too, after
 	// the swap (C21), and is logged as the move it is.
@@ -2682,6 +2690,11 @@ func gpuVendorForCapacity(req *models.GPURequest) string {
 }
 
 func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxRequest, idOverride string) (resp *models.CreateSandboxResponse, err error) {
+	// A node the cell deleted creates nothing (self_delete_fence.go).
+	// Boot path: one atomic load.
+	if s.selfDelete.deleted.Load() {
+		return nil, ErrNodeDeleted
+	}
 	// The work before the runtime driver, as back-to-back Server-Timing
 	// stages (svc_validate, svc_quota, svc_policy, then on the container
 	// path svc_keygen, svc_admit, svc_pre_driver), so none of it is time no
@@ -4790,6 +4803,11 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// (ownership_lease.go).
 	if s.OwnershipFenced(id) {
 		return nil, ErrOwnershipFenced
+	}
+	// A node the cell deleted starts nothing again, of any kind
+	// (self_delete_fence.go).
+	if s.selfDelete.deleted.Load() {
+		return nil, ErrNodeDeleted
 	}
 	// A started sandbox gets a fresh identity token at once, a restart on
 	// failure included (no-op for one without an identity, or a deployment
@@ -8951,6 +8969,12 @@ func (s *Service) runLifecycleSweep(ctx context.Context) {
 // carries that exit, so it is not deleted for it (review 2 finding 10). A
 // row that is gone, or no longer due, is nothing to do.
 func (s *Service) runLifecycleAction(ctx context.Context, id string, now time.Time, globalIdle time.Duration, netstatsFallback bool) error {
+	// A node the cell deleted keeps every disk (self_delete_fence.go). The
+	// fence's stops make its sandboxes look idle, and an idle, age or
+	// exit timer here would destroy them on a cell that still answers.
+	if s.selfDelete.deleted.Load() {
+		return nil
+	}
 	unlock, err := s.lifecycleLocks.lockCtx(ctx, id)
 	if err != nil {
 		return err
