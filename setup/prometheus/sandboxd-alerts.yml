@@ -1176,12 +1176,22 @@ groups:
       # but as a retry: callers with API tokens get 503 on that node, never
       # the 401 of a bad token. This is an outage of the gateways' key feed,
       # not a sign of a bad cell: a healthy cell never refuses for these
-      # after its first read, which a lookup waits for. Five minutes rides
-      # out a gateway restart. A new cell's workers refuse until the
-      # kubelet refreshes their mount (up to about 2 minutes), so a token
-      # call in that window can page once; it clears by itself.
+      # after its first read, which a lookup waits for. It pages only for
+      # refusals that keep coming: some in every 2-minute window, for five
+      # minutes. A new cell's workers refuse until the kubelet refreshes
+      # their mount (up to about 2 minutes) and then stop; that burst must
+      # not page on every new cell, or people learn to ignore this alert.
+      # The math, at the chart's 30 s scrape: increase over 2m stays above
+      # 0 for about 1.5 minutes after the last refusal (1 minute at a 1m
+      # scrape). A burst of up to 3 minutes is then true for at most about
+      # 4.5 minutes, under the 5-minute for, so it stays silent. A real
+      # outage keeps refusing: the SDKs retry a 503 every few seconds, and
+      # one caller every 90 s keeps it true (every 60 s at a 1m scrape).
+      # A 3m window would leave about 30 s of margin over a new cell's
+      # window, which can reach about 2.5 minutes (one gateway pass, then
+      # one kubelet refresh). Five minutes also rides out a gateway restart.
       - alert: SandboxdTokenRecordsUnchecked
-        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[10m])) > 0
+        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[2m])) > 0
         for: 5m
         labels:
           severity: critical

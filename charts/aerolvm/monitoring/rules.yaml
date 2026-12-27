@@ -927,7 +927,7 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-refused"
 
       - alert: SandboxdTokenRecordsUnchecked
-        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[10m])) > 0
+        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[2m])) > 0
         for: 5m
         labels:
           severity: critical

@@ -1734,13 +1734,15 @@ names the token id and the reason.
 
 ## SandboxdTokenRecordsUnchecked
 
-**What it means.** A gateway or worker of a remote cell has refused API
-token records for five minutes because it could not check them: it has
-read no approval key, or no signed revoked-token list, from the gateways
-since it started. It fails closed, so API tokens get 401 on that pod. This
-is an outage of the gateways' key feed, not a security incident. This
-alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
-keeps that name and its runbook:
+**What it means.** A gateway or worker of a remote cell has kept refusing
+API token records it could not check for five minutes: it has read no
+approval key, or no signed revoked-token list, from the gateways since it
+started, or its mount of the gateway root ConfigMap holds no root yet. It
+fails closed, so API tokens get 503 on that pod, with Retry-After. This
+is an outage of the gateways' key feed, not a security incident. A new
+cell's short burst before the kubelet refreshes the mount does not page.
+This alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`,
+so it keeps that name and its runbook:
 [Token records unchecked](secrets-and-audit.md#token-records-unchecked).
 
 **Check.** Check that a gateway pod's signer is ready
