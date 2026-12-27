@@ -1,0 +1,35 @@
+# edgelab.sh's routing step: a pod in the lab namespace that makes the
+# step's API calls to a gateway, as the admin, and fetches the sandbox link
+# at each gateway pod's own address, as a load balancer's connection
+# arrives. The admin token is the verify-token Secret, mounted, so it is on
+# no command line. Python from ECR Public, which the kit loads into kind:
+# the node pulls nothing. edgelab.sh fills in @...@.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: edgelab-fetch
+  namespace: edgelab
+  labels: { aerolvm.io/lab: edgelab }
+spec:
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    fsGroup: 65534
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: fetch
+      image: @PYTHON_IMAGE@
+      imagePullPolicy: Never
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+      command: [python3, -c, "import time; time.sleep(86400)"]
+      env:
+        # A gateway's API port, as verify's Job uses it: the <cluster>-api
+        # Service's servers take only AerolVM's own pods.
+        - { name: EDGELAB_API, value: "@API@" }
+      volumeMounts:
+        - { name: token, mountPath: /var/run/edgelab, readOnly: true }
+  volumes:
+    - name: token
+      secret: { secretName: verify-token, defaultMode: 0440 }
