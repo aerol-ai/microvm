@@ -82,10 +82,15 @@ func TestChartNodeSelfCallsReachEveryNode(t *testing.T) {
 }
 
 // Run applies SB_NODE_SELF_CALLS before the API serves: a node started
-// with observe reports it on the gauge from its first request on.
+// with observe reports it on the gauge from its first request on. This
+// node is a single node (setBaseRunEnv has no cluster), and the gauge
+// still reads 1: observe there changes nothing, but it was set, so
+// SandboxdNodeSelfCallsObserveOn fires on it too, as its group comment in
+// setup/prometheus/sandboxd-alerts.yml says.
 func TestRunAppliesNodeSelfCalls(t *testing.T) {
 	t.Cleanup(func() { apihttp.SetNodeSelfCalls(false, nil) })
 	setBaseRunEnv(t)
+	t.Setenv("SB_ENABLE_CLUSTER", "false")
 	t.Setenv("SB_NODE_SELF_CALLS", "observe")
 	gauge := ""
 	served, err := runUntilServing(t, 120*time.Millisecond, nil, func() error {

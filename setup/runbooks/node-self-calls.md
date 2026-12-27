@@ -22,8 +22,9 @@ uses it in two ways:
 Every other customer route refuses a node's call that has no forward
 marker: `403` with "may not make this call as itself" (#2015). Nothing on
 the route runs. The cluster's internal routes (`/v1/cluster/internal/...`)
-are not changed. A single node has no node callers, so none of this applies
-there. The list is the rows marked `selfCall` in
+are not changed. A single node has no node callers, so it refuses nothing
+(only the [observe-mode alert](#observe-mode-left-on-sandboxdnodeselfcallsobserveon)
+can fire there). The list is the rows marked `selfCall` in
 `internal/routetable/routetable.go`.
 
 The refusal happens after the route's own role check, so it only ever
@@ -53,8 +54,11 @@ the node that got the call refused it.
    ```
 
    `node` is the node that made the call.
-2. Read `aerolvm_cluster_node_unlisted_calls_total` on that node (its
-   `/debug/vars`, or the `SandboxdNodeUnlistedCallSent` alert):
+2. Read `aerolvm_cluster_node_unlisted_calls_total` for that node in
+   Prometheus, over the time of the refusal (or look for a
+   `SandboxdNodeUnlistedCallSent` alert then). Do not read only its
+   `/debug/vars` now: the counter lives in the process, and a restart since
+   the refusal set it back to zero.
    - **It counted the same route.** sandboxd's own code made the call. It is
      a bug in that release. If a feature is broken now, use
      [observe mode](#turn-on-observe-mode-fix-forward) as a short fix
@@ -69,6 +73,13 @@ the node that got the call refused it.
      to call it. Finish the upgrade; if a feature is broken until then, use
      observe mode.
 
+This alert catches a node certificate used for the node's own calls only.
+Someone who holds a node's certificate and also sends the forward headers
+(`X-Cluster-Forwarded: 1` with `X-Cluster-Caller: node`) gets the node's
+access: the rule skips every call with the forward marker, so this alert
+never sees that call. Limiting that path is a later change (#2406). So a
+quiet alert does not show that no certificate has leaked.
+
 ## Node call let through (`SandboxdNodeSelfCallObserved`)
 
 The node runs with `SB_NODE_SELF_CALLS=observe` and let a node's own call
@@ -82,9 +93,14 @@ stayed quiet across the flows that needed observe.
 ## Observe mode left on (`SandboxdNodeSelfCallsObserveOn`)
 
 The node has run with `SB_NODE_SELF_CALLS=observe` for an hour. In this
-mode every node can call every customer route as itself. It is a short
+mode another node can call, as itself, any customer route its role allows,
+not only the six on the list. The role checks still run. It is a short
 fix-forward tool, not a setting to keep. Fix the release that needed it,
 then go [back to enforce](#back-to-enforce).
+
+On a single node (no cluster mode) this alert fires too. There observe
+changes nothing, because no other node calls it, but the setting is still
+on: take it out.
 
 ## Node sends a call peers refuse (`SandboxdNodeUnlistedCallSent`)
 

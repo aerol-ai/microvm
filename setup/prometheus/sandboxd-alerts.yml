@@ -2261,7 +2261,10 @@ groups:
   # node record, and a delete a follower sends on to the leader. Every
   # other customer route refuses a node that brings no caller's request
   # (apihttp node_self_calls.go). Single-node installs have no node
-  # callers, so none of these ever fires there.
+  # callers, so the three call alerts never fire there.
+  # SandboxdNodeSelfCallsObserveOn does: it says only that
+  # SB_NODE_SELF_CALLS=observe was set and left on, which on a single node
+  # changes nothing but is still a setting to take back out.
   - name: sandboxd.node-self-calls
     interval: 30s
     rules:
