@@ -645,7 +645,7 @@ func (c *Cluster) reconcileReservations(ctx context.Context) {
 		// after the list above: its row has a new expiry, and a cancel
 		// that named it would end a row the create still holds.
 		p, ok := c.fsm.get(id)
-		if !ok || !p.IsReserved() || p.ExpiresUnix == 0 || now <= p.ExpiresUnix {
+		if !reservationExpiredAt(p, ok, now) {
 			continue
 		}
 		if c.reservationSweepReadHook != nil {

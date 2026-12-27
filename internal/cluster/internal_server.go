@@ -60,6 +60,10 @@ type internalServer struct {
 	// peerAuth so a deleted node is told it was deleted rather than "not
 	// in membership", which a restarting node reads as "retry".
 	peerDenied atomic.Pointer[internalPeerAuthorizer]
+	// peerDeleteMark says whether that refusal gets HeaderPeerDeletedCert:
+	// the deny record covers the cert the call presented
+	// (self_deleted.go). A server sets it; nil marks nothing.
+	peerDeleteMark atomic.Pointer[peerDeleteCovers]
 	// peerKey refuses a cert key that is tombstoned, or that is not the one
 	// admitted for its node ID (join_peer.go), after the deny check.
 	peerKey atomic.Pointer[peerKeyCheck]
@@ -259,7 +263,8 @@ func (s *internalServer) authorizePeerRequest(w http.ResponseWriter, r *http.Req
 		return "", false
 	}
 	if denied := s.peerDenied.Load(); denied != nil && (*denied)(peerID) {
-		http.Error(w, ErrPeerDeleted.Error(), http.StatusForbidden)
+		mark := s.peerDeleteMark.Load()
+		WritePeerDeleted(w, mark != nil && (*mark)(peerID, r.TLS.PeerCertificates[0]))
 		return "", false
 	}
 	if check := s.peerKey.Load(); check != nil {
@@ -308,6 +313,22 @@ func (s *internalServer) SetPeerDenyCheck(fn internalPeerAuthorizer) {
 		return
 	}
 	s.peerDenied.Store(&fn)
+}
+
+// peerDeleteCovers reports whether the deny record of nodeID covers leaf.
+type peerDeleteCovers func(nodeID string, leaf *x509.Certificate) bool
+
+// SetPeerDeleteMark installs the rule that marks a deleted-node refusal;
+// nil removes it.
+func (s *internalServer) SetPeerDeleteMark(fn peerDeleteCovers) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.peerDeleteMark.Store(nil)
+		return
+	}
+	s.peerDeleteMark.Store(&fn)
 }
 
 // SetExtraHandler installs the http.Handler used for every non-/internal/apply

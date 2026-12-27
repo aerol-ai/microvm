@@ -561,7 +561,7 @@ func withInternalMTLS(d Deps, next http.Handler) http.Handler {
 			return
 		}
 		if peerDenied(d, peerID) {
-			http.Error(w, cluster.ErrPeerDeleted.Error(), http.StatusForbidden)
+			cluster.WritePeerDeleted(w, peerDeleteCovered(d, r, peerID))
 			return
 		}
 		if err := peerKeyRefused(d, r, peerID); err != nil {

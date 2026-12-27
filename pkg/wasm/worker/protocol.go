@@ -31,6 +31,12 @@ const (
 	MsgProxyHTTP        MessageType = "proxy_http"
 	MsgProxyHTTPResult  MessageType = "proxy_http_result"
 
+	// MsgSetAuditBinding hands a running sandbox a new egress audit
+	// capability, and nothing else: unlike set_capability it does not
+	// instantiate the guest again (#2059). sandboxd sends it before the
+	// sandbox's capability runs out, and after the ingest key changes.
+	MsgSetAuditBinding MessageType = "set_audit_binding"
+
 	// Streaming exec (issue #535). One connection carries one run: the
 	// client sends exec_start and gets exec_started (or an error); then the
 	// worker streams exec_chunk frames and ends with exec_exit, while the

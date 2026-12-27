@@ -126,6 +126,17 @@ func (a workerClientAdapter) SetNetworkBlocks(sandboxID string, blockIngress, bl
 	return a.client.SetNetworkBlocks(sandboxID, blockIngress, blockEgress)
 }
 
+// SetAuditBinding hands a running sandbox a new egress audit capability
+// (auditBindingSetter, audit_refresh.go).
+func (a workerClientAdapter) SetAuditBinding(ctx context.Context, sandboxID, capability, incarnationID string) error {
+	return a.client.SetAuditBinding(ctx, sandboxID, capability, incarnationID)
+}
+
+// SupportsAuditBinding asks a worker whether it takes set_audit_binding.
+func (a workerClientAdapter) SupportsAuditBinding(ctx context.Context) (bool, error) {
+	return a.client.SupportsAuditBinding(ctx)
+}
+
 // SetEgressPolicy is the optional live-update hook (egressPolicySetter).
 func (a workerClientAdapter) SetEgressPolicy(sandboxID string, allowOut, denyOut []string, learn bool) error {
 	return a.client.SetEgressPolicy(sandboxID, allowOut, denyOut, learn)

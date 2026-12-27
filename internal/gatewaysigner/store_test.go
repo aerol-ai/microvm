@@ -27,6 +27,9 @@ type fakeAPI struct {
 	code    int // when set, every call answers it
 	putCode int // when set, every PUT answers it
 	onPut   func()
+	// onCall runs first on every call, outside mu, so it may block (a
+	// hung API server) without holding up the test's own f.set.
+	onCall func(method string)
 }
 
 func (f *fakeAPI) object() map[string]any {
@@ -44,6 +47,12 @@ func (f *fakeAPI) object() map[string]any {
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	onCall := f.onCall
+	f.mu.Unlock()
+	if onCall != nil {
+		onCall(r.Method)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {

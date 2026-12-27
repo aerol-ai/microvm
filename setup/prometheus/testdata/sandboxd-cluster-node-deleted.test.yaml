@@ -1,0 +1,103 @@
+# promtool unit tests for SandboxdClusterNodeDeleted and
+# SandboxdClusterNodeDeletedKeptRunning (sandboxd-alerts.yml): a node whose
+# latch is set (the cell deleted it while it still ran) pages after 1
+# minute and stays paged until its sandboxd restarts under a new identity,
+# which reports 0; a node the cell never deleted does not page. A deleted
+# node that left sandboxes running raises the note too, for as long as
+# they run. alerts_test.go's promtoolOnSetupAndChart runs them on this file
+# and again on the chart's copy of the rules.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 30s
+
+tests:
+  - interval: 30s
+    input_series:
+      # A VM worker: latched at 1m; reset and joined again at 5m.
+      - series: 'aerolvm_cluster_self_deleted{job="sandboxd",instance="10.0.0.3:21212"}'
+        values: '0 0 1 1 1 1 1 1 1 1 0 0'
+      # A chart worker, latched at 1m: its pod labels reach the alert.
+      - series: 'aerolvm_cluster_self_deleted{namespace="dp",aerolvm_cluster="dp",aerolvm_component="worker",pod="dp-worker-0",instance="10.0.0.4:21212"}'
+        values: '0 0 1 1 1 1 1 1 1 1 1 1'
+      # Never deleted.
+      - series: 'aerolvm_cluster_self_deleted{job="sandboxd",instance="10.0.0.5:21212"}'
+        values: '0x11'
+      # Kept running: the VM worker kept none; the chart worker, in pod
+      # mode, kept its 3 pods from its first sweep at 1m; the node never
+      # deleted reports 0.
+      - series: 'aerolvm_cluster_self_deleted_kept_running{job="sandboxd",instance="10.0.0.3:21212"}'
+        values: '0x11'
+      - series: 'aerolvm_cluster_self_deleted_kept_running{namespace="dp",aerolvm_cluster="dp",aerolvm_component="worker",pod="dp-worker-0",instance="10.0.0.4:21212"}'
+        values: '0 0 3 3 3 3 3 3 3 3 3 3'
+      - series: 'aerolvm_cluster_self_deleted_kept_running{job="sandboxd",instance="10.0.0.5:21212"}'
+        values: '0x11'
+    alert_rule_test:
+      # Kept running for 30 seconds: still pending.
+      - eval_time: 1m30s
+        alertname: SandboxdClusterNodeDeletedKeptRunning
+        exp_alerts: []
+      # For 1 minute: the note fires for the chart worker only, with the
+      # count. This pins `for: 1m` and `> 0`.
+      - eval_time: 2m
+        alertname: SandboxdClusterNodeDeletedKeptRunning
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: cluster
+              namespace: dp
+              aerolvm_cluster: dp
+              aerolvm_component: worker
+              pod: dp-worker-0
+              instance: "10.0.0.4:21212"
+            exp_annotations:
+              summary: "a deleted node left sandboxes running, because a stop would lose their files"
+              description: "10.0.0.4:21212 was deleted from the cluster and left 3 sandboxes running: pod-mode sandboxes, whose stop deletes the pod, and confidential sandboxes whose disk key lives only in the guest. No cell manages them now. Save what they hold, then turn the machine off."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeletedkeptrunning"
+      # Latched 30 seconds ago: still pending.
+      - eval_time: 1m30s
+        alertname: SandboxdClusterNodeDeleted
+        exp_alerts: []
+      # Latched for 1 minute: fires now. This pins `for: 1m`; a longer
+      # `for:` is still pending here and fails this case.
+      - eval_time: 2m
+        alertname: SandboxdClusterNodeDeleted
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: cluster
+              job: sandboxd
+              instance: "10.0.0.3:21212"
+            exp_annotations:
+              summary: "a node the cluster deleted is still running; it stopped its sandboxes"
+              description: "10.0.0.3:21212 found that the cluster deleted it (aerolvm delete node) while it still ran. It stopped its sandboxes and starts or creates none; their disks and records stay on the machine. Pod-mode sandboxes, and confidential sandboxes whose disk key lives only in their guest, still run, because a stop would lose their files (aerolvm_cluster_self_deleted_kept_running). Turn the machine off, or reset it and join it again."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeleted"
+          - exp_labels:
+              severity: critical
+              component: cluster
+              namespace: dp
+              aerolvm_cluster: dp
+              aerolvm_component: worker
+              pod: dp-worker-0
+              instance: "10.0.0.4:21212"
+            exp_annotations:
+              summary: "a node the cluster deleted is still running; it stopped its sandboxes"
+              description: "10.0.0.4:21212 found that the cluster deleted it (aerolvm delete node) while it still ran. It stopped its sandboxes and starts or creates none; their disks and records stay on the machine. Pod-mode sandboxes, and confidential sandboxes whose disk key lives only in their guest, still run, because a stop would lose their files (aerolvm_cluster_self_deleted_kept_running). Turn the machine off, or reset it and join it again."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeleted"
+      # The VM worker joined again under a new identity: only the chart
+      # worker still pages.
+      - eval_time: 5m30s
+        alertname: SandboxdClusterNodeDeleted
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: cluster
+              namespace: dp
+              aerolvm_cluster: dp
+              aerolvm_component: worker
+              pod: dp-worker-0
+              instance: "10.0.0.4:21212"
+            exp_annotations:
+              summary: "a node the cluster deleted is still running; it stopped its sandboxes"
+              description: "10.0.0.4:21212 found that the cluster deleted it (aerolvm delete node) while it still ran. It stopped its sandboxes and starts or creates none; their disks and records stay on the machine. Pod-mode sandboxes, and confidential sandboxes whose disk key lives only in their guest, still run, because a stop would lose their files (aerolvm_cluster_self_deleted_kept_running). Turn the machine off, or reset it and join it again."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeleted"

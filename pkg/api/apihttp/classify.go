@@ -737,6 +737,10 @@ func Classify(err error) Classification {
 	// it or learned where it moved.
 	case errors.Is(err, service.ErrOwnershipFenced):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.LeaderChangeRetryAfterSeconds, Message: "this sandbox's node has lost contact with the cluster, so the sandbox is paused; retry shortly"}
+	// A create or start on a node the cluster deleted (#2010). Not a retry
+	// here: the node runs nothing until it joins again.
+	case errors.Is(err, service.ErrNodeDeleted):
+		return Classification{Status: http.StatusServiceUnavailable, Message: "this node was deleted from the cluster, so it runs no sandboxes"}
 	// A recreate-policy create whose own context ended while it waited for
 	// an ownership read: its client went away, or its create timeout ran
 	// out. The same answer the v1 and Daytona create handlers give a

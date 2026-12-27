@@ -240,6 +240,9 @@ type Agent struct {
 	// (agent_deny_mirror.go); denyMirrorStop ends its poll.
 	deny           agentDenyMirror
 	denyMirrorStop context.CancelFunc
+	// selfDelete latches once the servers refuse this node as deleted
+	// (self_deleted.go); the deny poll feeds it.
+	selfDelete selfDeleteLatch
 	// certRenewStop ends the node cert renewal loop (cert_renew.go).
 	certRenewStop context.CancelFunc
 	// caPinsStop ends the role-pins file poll (ca_pins.go), nil without it.
@@ -2397,7 +2400,7 @@ func (a *Agent) doPeerHTTP(ctx context.Context, client *http.Client, endpoint, m
 		if resp.StatusCode == http.StatusConflict && strings.Contains(message, ErrLastVoter.Error()) {
 			return ErrLastVoter
 		}
-		return statusError{status: resp.StatusCode, message: message}
+		return statusError{status: resp.StatusCode, message: message, deletedCert: resp.Header.Get(HeaderPeerDeletedCert) != ""}
 	}
 	if out == nil {
 		io.Copy(io.Discard, resp.Body)
@@ -2495,6 +2498,9 @@ func placementShardFilterCacheKey(filter PlacementShardFilter) string {
 type statusError struct {
 	status  int
 	message string
+	// deletedCert is HeaderPeerDeletedCert on the answer: the server's
+	// deny record covers this process's own cert (self_deleted.go).
+	deletedCert bool
 }
 
 func (e statusError) Error() string {

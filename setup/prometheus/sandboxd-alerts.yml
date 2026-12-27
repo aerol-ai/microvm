@@ -546,6 +546,43 @@ groups:
           description: "aerolvm_audit_ingest_unverified_lost_total increased in the last 5 minutes. The node could not read a WASM sandbox's placement to check its egress records, and the worker that sent them has no audit spill folder, so it dropped them. No gap marker is written. The loss stops when placement reads succeed again: fix the link to the cell or the placement reads (aerolvm_audit_ingest_unverified_total rises with them). The runbook says which workers have no spill folder."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#egress-records-lost-sandboxdauditegressrecordslost"
 
+      # A running WASM sandbox's egress audit capability runs out within a
+      # week, or it holds none this sandboxd handed it (#2059). A
+      # capability lasts 30 days and the daily refresh renews it with 15
+      # left, so the first means a week of failed refreshes. The second is
+      # a sandbox adopted at start whose hand-over keeps failing (retried
+      # every 5 to 10 minutes): its capability may be of a key no longer
+      # accepted. An ended capability's records are answered 503, spilled,
+      # and become gaps.
+      - alert: SandboxdWasmAuditCapabilityExpiring
+        expr: aerolvm_wasm_audit_capability_expiring > 0
+        for: 1h
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "WASM egress audit capabilities on {{ $labels.instance }} run out within a week"
+          description: "{{ $value }} running WASM sandbox(es) on {{ $labels.instance }} hold an egress audit capability that runs out within 7 days, or none this sandboxd handed them: the hand-over keeps failing (aerolvm_wasm_audit_capability_refresh_failed_total rises with it). Once a capability has ended, that sandbox's egress records are refused and become gaps in the audit log (aerolvm_audit_ingest_ended_capability_total). sandboxd's log names each sandbox and the error."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-audit-capabilities-sandboxdwasmauditcapabilityexpiring"
+
+      # The ingest or the spill drain refused WASM egress records whose
+      # capability no key this node holds signed (#2059). Expected after a
+      # hard cut of the audit ingest key, until workers from before #2059
+      # are recreated; otherwise something on the node forges
+      # capabilities. Each refused record becomes a gap (reason
+      # spill_unauthenticated), which aerolvm_audit_events_dropped_total
+      # does not count, so this is the only alert that sees them.
+      - alert: SandboxdAuditIngestUnknownKey
+        expr: increase(aerolvm_audit_ingest_unknown_key_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: secrets-audit
+        annotations:
+          summary: "WASM egress audit records signed by an unknown key on {{ $labels.instance }}"
+          description: "aerolvm_audit_ingest_unknown_key_total rose on {{ $labels.instance }} in the last 10 minutes: WASM egress records carry a capability no key this node holds signed. They are refused and become gaps in the audit log. Expected after a hard cut of the audit ingest key until old workers are recreated; otherwise a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#unknown-ingest-key-sandboxdauditingestunknownkey"
+
       # One sandbox is over its per-sandbox egress evidence budget. Not data
       # loss in the gap sense — the refusals are recorded as that sandbox's own
       # rate_limited record — but sustained firing means a tenant is flooding
@@ -1270,6 +1307,39 @@ groups:
           summary: "sandboxd cluster topology violation; ingress may not be serving"
           description: "aerolvm_cluster_topology_ok has been 0 for 5 minutes on {{ $labels.instance }}. Either more than 10 live ingress nodes without a declared shard-aware router, or mixed/hybrid roles above 10 live nodes. See /health cluster_topology for the exact reason."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-ingress-topology.md"
+
+  # A node the cell deleted (aerolvm delete node) while it still ran
+  # (internal/cluster/self_deleted.go, #2010). It stopped its sandboxes,
+  # keeps their disks and starts none. Paged: whoever deleted it may not
+  # know it was still running, and its sandboxes are down.
+  - name: sandboxd.cluster-node-deleted
+    interval: 30s
+    rules:
+      - alert: SandboxdClusterNodeDeleted
+        expr: aerolvm_cluster_self_deleted == 1
+        for: 1m
+        labels:
+          severity: critical
+          component: cluster
+        annotations:
+          summary: "a node the cluster deleted is still running; it stopped its sandboxes"
+          description: "{{ $labels.instance }} found that the cluster deleted it (aerolvm delete node) while it still ran. It stopped its sandboxes and starts or creates none; their disks and records stay on the machine. Pod-mode sandboxes, and confidential sandboxes whose disk key lives only in their guest, still run, because a stop would lose their files (aerolvm_cluster_self_deleted_kept_running). Turn the machine off, or reset it and join it again."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeleted"
+      # The note beside that page: the deleted node left sandboxes running
+      # because a stop would lose their files (pod-mode sandboxes, and
+      # confidential ones whose disk key lives only in the guest). No cell
+      # manages them now; someone has to save what they hold before the
+      # machine goes. The gauge is set only on a deleted node.
+      - alert: SandboxdClusterNodeDeletedKeptRunning
+        expr: aerolvm_cluster_self_deleted_kept_running > 0
+        for: 1m
+        labels:
+          severity: warning
+          component: cluster
+        annotations:
+          summary: "a deleted node left sandboxes running, because a stop would lose their files"
+          description: "{{ $labels.instance }} was deleted from the cluster and left {{ $value }} sandboxes running: pod-mode sandboxes, whose stop deletes the pod, and confidential sandboxes whose disk key lives only in the guest. No cell manages them now. Save what they hold, then turn the machine off."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeletedkeptrunning"
 
   # The mass-death brake and the gateways' liveness reports
   # (internal/cluster/brake.go, liveness.go).

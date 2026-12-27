@@ -12,6 +12,8 @@ metadata:
   labels: { aerolvm.io/lab: edgelab }
 spec:
   restartPolicy: Never
+  # It calls no Kubernetes API: the token it mounts is AerolVM's admin token.
+  automountServiceAccountToken: false
   securityContext:
     runAsNonRoot: true
     runAsUser: 65534

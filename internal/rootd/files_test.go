@@ -209,7 +209,7 @@ func TestHostFilesMatchResolvconf(t *testing.T) {
 			if err := os.WriteFile(host, []byte(body), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			parsed, err := resolvconf.Parse(host)
+			parsed, err := resolvconf.Parse(resolvconf.Sources{Host: host})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -220,7 +220,7 @@ func TestHostFilesMatchResolvconf(t *testing.T) {
 			if err != nil {
 				t.Fatalf("the helper refused a host's resolv.conf the driver copies: %v", err)
 			}
-			want, err := resolvconf.Generate(host)
+			want, err := resolvconf.Generate(resolvconf.Sources{Host: host})
 			if err != nil {
 				t.Fatal(err)
 			}

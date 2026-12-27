@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -502,6 +503,108 @@ func TestGatewayRecordKeysEndToEnd(t *testing.T) {
 	rc.worker.gatewayMirror().refresh()
 	if !revokedBy(k, rec.ID) || !revokedBy(k, other) {
 		t.Fatal("a restored Secret undid a revocation on the worker")
+	}
+}
+
+// #2033 end to end: an API token revoked after the signer Secret's backup
+// stays refused once that backup is restored, on a gateway and a worker
+// that both start after the restore. They know only what the Secret
+// holds, and the backup's list lacks the revoke: the gateway that ran
+// across the restore puts it back at the reset, from the lists it read.
+// The token's record still checks under the approval key the restore
+// kept, so the revoked list is all that refuses it.
+func TestGatewayRestoreKeepsTheRevokes(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	_, priv, err := gw.gatewaySigner().ApprovalSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := sandboxTokenNow().Truncate(time.Second)
+	record := func(n int) (identity.TokenRecord, []byte) {
+		t.Helper()
+		rec := identity.TokenRecord{ID: testTokenID(n), Name: "ci", Role: controlplane.RoleRunner, CreatedBy: "operator",
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour), SecretHash: make([]byte, 32)}
+		signed, err := identity.SignTokenRecord(priv, "cell-a", rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec, signed
+	}
+	revoked, revokedSig := record(1)
+	kept, keptSig := record(2)
+
+	var backup map[string]any
+	rc.secret.set(func(f *signerSecret) { backup = f.data })
+	if changed, err := gw.gatewaySigner().Revoke(ctx, map[string]int64{revoked.ID: revoked.ExpiresAt.Unix()}); err != nil || !changed {
+		t.Fatalf("Revoke = %v, %v", changed, err)
+	}
+	gw.gatewaySigningPass(ctx) // the cell takes the revoke's generation
+	rc.secret.set(func(f *signerSecret) { f.data = backup })
+	gw.gatewaySigningPass(ctx)
+	if st := gw.gatewaySigner().Status(); st.Reset != gatewaysigner.ResetRolledBack || st.RevokedPutBack != 1 {
+		t.Fatalf("the restore's pass: %+v", st)
+	}
+	if _, ok := rc.secretState().Revoked[revoked.ID]; !ok {
+		t.Fatal("the reset did not put the revoke back in the Secret")
+	}
+
+	// gw-1 goes away; a gateway and a worker start.
+	gw2 := rc.gateway("gw-2")
+	rc.st.setGateways(gw2)
+	gw2.gatewaySigningPass(ctx)
+	worker, _, _ := testTokenService(t, time.Hour)
+	worker.cfg = dataRingCfg()
+	worker.cipher = rc.ring
+	worker.AttachCluster(&cellIDView{cellView: &cellView{Noop: cluster.NewNoop("wkr-2", "http://wkr-2", ""), st: rc.st}, cells: []string{"cell-a"}})
+	for name, k := range map[string]identity.RecordKeys{"gateway": gw2.tokenRecordKeys(), "worker": worker.tokenRecordKeys()} {
+		k.RefreshApprovalKeys()
+		ks, _, ok := k.ApprovalKeys()
+		if !ok {
+			t.Fatalf("the new %s holds no approval key", name)
+		}
+		for _, tc := range []struct {
+			rec    identity.TokenRecord
+			signed []byte
+			want   bool
+		}{{revoked, revokedSig, true}, {kept, keptSig, false}} {
+			if _, err := identity.VerifyTokenRecord(ks, "cell-a", tc.rec, tc.signed); err != nil {
+				t.Fatalf("the new %s: %s's record: %v", name, tc.rec.ID, err)
+			}
+			if r, read := k.Revoked(tc.rec.ID); r != tc.want || !read {
+				t.Errorf("the new %s: %s revoked %v (a list read %v), want %v", name, tc.rec.ID, r, read, tc.want)
+			}
+		}
+	}
+}
+
+// A reset's warning says how many revokes went back; an error names the
+// ones a full list left out, and only then.
+func TestGatewayResetLogsTheRevokesPutBack(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		putBack, lost int
+		wantError     bool
+	}{
+		{"all went back", 3, 0, false},
+		{"the list was full", 3, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, logs := testTokenService(t, time.Hour)
+			s.noteGatewaySigner(gatewaysigner.Status{Phase: gatewaysigner.PhaseReady, Signing: true, Generation: 4,
+				Reset: gatewaysigner.ResetRolledBack, ResetAt: time.Now(), RevokedPutBack: tc.putBack, RevokedLost: tc.lost})
+			out := logs.String()
+			if !strings.Contains(out, fmt.Sprintf("revoked_put_back=%d", tc.putBack)) {
+				t.Fatalf("the reset's warning has no revoked_put_back=%d:\n%s", tc.putBack, out)
+			}
+			gotError := strings.Contains(out, "level=ERROR") && strings.Contains(out, fmt.Sprintf("not_put_back=%d", tc.lost))
+			if gotError != tc.wantError || strings.Contains(out, "level=ERROR") != tc.wantError {
+				t.Fatalf("an error with not_put_back=%d: %v, want %v:\n%s", tc.lost, gotError, tc.wantError, out)
+			}
+		})
 	}
 }
 

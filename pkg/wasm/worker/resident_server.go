@@ -390,6 +390,11 @@ func (s *ResidentServer) Serve(conn net.Conn) error {
 			if err := replyOK(env.SandboxID); err != nil {
 				return err
 			}
+		case MsgSetAuditBinding:
+			// The binding only: the instance keeps running (#2059).
+			if err := serveSetAuditBinding(env, s.swapAuditBinding, replyOK, replyErr); err != nil {
+				return err
+			}
 		case MsgSetEgressPolicy:
 			var p setEgressPolicyPayload
 			if err := decodePayload(env.Payload, &p); err != nil {
