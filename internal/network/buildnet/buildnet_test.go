@@ -89,6 +89,41 @@ func TestUpBuildsTheNamespace(t *testing.T) {
 	}
 }
 
+// TestWriteResolvConfFromTheHostFiles is the #1945 guard for image builds:
+// a build step gets systemd-resolved's real servers when the host file
+// names only its stub, and no IPv6 server, since the build namespace has
+// IPv6 off, as a sandbox does.
+func TestWriteResolvConfFromTheHostFiles(t *testing.T) {
+	const stub = "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n"
+	for _, tc := range []struct {
+		name, host, upstream, want string
+	}{
+		{"a systemd-resolved host", stub, "nameserver 10.0.0.2\nnameserver fd00:ec2::253\nsearch ec2.internal\n", "search ec2.internal\nnameserver 10.0.0.2\n"},
+		{"an IPv6-only host", "nameserver 2001:db8::1\n", "", "nameserver 8.8.8.8\n"},
+		{"a dual-stack host", "nameserver 2001:db8::1\nnameserver 192.0.2.1\n", "", "nameserver 192.0.2.1\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := Config{HostResolvConf: filepath.Join(dir, "host.conf"), HostResolvUpstream: filepath.Join(dir, "upstream.conf"),
+				ResolvConf: filepath.Join(dir, "out", "resolv.conf")}
+			if err := os.WriteFile(cfg.HostResolvConf, []byte(tc.host), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.upstream != "" {
+				if err := os.WriteFile(cfg.HostResolvUpstream, []byte(tc.upstream), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := writeResolvConf(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if body, err := os.ReadFile(cfg.ResolvConf); err != nil || string(body) != tc.want {
+				t.Fatalf("resolv.conf = %q (%v), want %q", body, err, tc.want)
+			}
+		})
+	}
+}
+
 // A namespace already there with an address in range is kept: a running
 // buildkitd is in it.
 func TestUpKeepsAHealthyNamespace(t *testing.T) {

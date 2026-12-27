@@ -46,7 +46,7 @@ func TestGenerate(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			got, err := Generate(path)
+			got, err := Generate(Sources{Host: path})
 			if err != nil {
 				t.Fatalf("Generate() error = %v", err)
 			}
@@ -69,23 +69,105 @@ func TestGenerateSkipsShortLines(t *testing.T) {
 	if err := os.WriteFile(path, []byte("nameserver\nnameserver 1.1.1.1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	body, err := Generate(path)
+	body, err := Generate(Sources{Host: path})
 	if err != nil || body != "nameserver 1.1.1.1\n" {
 		t.Fatalf("body=%q err=%v", body, err)
 	}
 }
 
 func TestGenerateUnreadableSource(t *testing.T) {
-	if _, err := Generate(t.TempDir()); err == nil {
+	if _, err := Generate(Sources{Host: t.TempDir()}); err == nil {
 		t.Fatal("want a read error for a directory path")
 	}
 }
 
-func TestIsLoopback(t *testing.T) {
-	for ip, want := range map[string]bool{"127.0.0.1": true, "127.0.0.53": true, "::1": true, "8.8.8.8": false, "not-an-ip": false} {
-		if got := isLoopback(ip); got != want {
-			t.Errorf("isLoopback(%q) = %v, want %v", ip, got, want)
-		}
+// TestRead is the #1945 table: which host file a sandbox's resolvers come
+// from, which are left out, and when it gets the fallback. Host and
+// Upstream are fixture files; "-" is a file that is not there, and "dir"
+// a directory (opens, then fails to read).
+func TestRead(t *testing.T) {
+	const stub = "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n"
+	const upstream = "# This is /run/systemd/resolve/resolv.conf managed by man:systemd-resolved(8).\n" +
+		"nameserver 10.0.0.2\nnameserver fd00:ec2::253\nsearch ec2.internal\n"
+	for _, tc := range []struct {
+		name, host, upstream string
+		want                 string // Render
+		from                 string // "host", "upstream" or ""
+		dropped              string
+		fallback             bool
+	}{
+		{name: "a systemd-resolved host", host: stub, upstream: upstream,
+			want: "search ec2.internal\nnameserver 10.0.0.2\n", from: "upstream", dropped: "127.0.0.53,fd00:ec2::253"},
+		{name: "the stub twice", host: "nameserver 127.0.0.53\nnameserver 127.0.0.53\n", upstream: "nameserver 10.0.0.2\n",
+			want: "nameserver 10.0.0.2\n", from: "upstream", dropped: "127.0.0.53,127.0.0.53"},
+		{name: "the stub, and its upstream list names only IPv6", host: stub, upstream: "nameserver 2001:db8::53\n",
+			want: "nameserver 8.8.8.8\n", dropped: "127.0.0.53,2001:db8::53", fallback: true},
+		{name: "the stub, with no upstream list", host: stub, upstream: "-",
+			want: "search .\noptions edns0 trust-ad\nnameserver 8.8.8.8\n", dropped: "127.0.0.53", fallback: true},
+		{name: "the stub, with an empty upstream list", host: stub, upstream: "# nothing yet\n",
+			want: "search .\noptions edns0 trust-ad\nnameserver 8.8.8.8\n", dropped: "127.0.0.53", fallback: true},
+		{name: "the stub, with an unreadable upstream list", host: stub, upstream: "dir",
+			want: "search .\noptions edns0 trust-ad\nnameserver 8.8.8.8\n", dropped: "127.0.0.53", fallback: true},
+		{name: "the stub, and Upstream unset", host: stub,
+			want: "search .\noptions edns0 trust-ad\nnameserver 8.8.8.8\n", dropped: "127.0.0.53", fallback: true},
+		{name: "the stub beside a real server", host: "nameserver 127.0.0.53\nnameserver 10.0.0.9\n", upstream: upstream,
+			want: "nameserver 10.0.0.9\n", from: "host", dropped: "127.0.0.53"},
+		{name: "another loopback server is not systemd's", host: "nameserver 127.0.0.1\n", upstream: upstream,
+			want: "nameserver 8.8.8.8\n", dropped: "127.0.0.1", fallback: true},
+		{name: "an IPv6-only host", host: "nameserver 2001:db8::1\nnameserver fe80::1%eth0\nnameserver ::1\n", upstream: upstream,
+			want: "nameserver 8.8.8.8\n", dropped: "2001:db8::1,fe80::1%eth0,::1", fallback: true},
+		{name: "a dual-stack host", host: "nameserver 2001:db8::1\nnameserver 192.0.2.1\n",
+			want: "nameserver 192.0.2.1\n", from: "host", dropped: "2001:db8::1"},
+		{name: "IPv4-mapped is IPv4", host: "nameserver ::ffff:10.0.0.2\n",
+			want: "nameserver 10.0.0.2\n", from: "host"},
+		{name: "0.0.0.0 is the sandbox itself", host: "nameserver 0.0.0.0\nnameserver 10.0.0.2\n",
+			want: "nameserver 10.0.0.2\n", from: "host", dropped: "0.0.0.0"},
+		{name: "no host file", host: "-", upstream: upstream,
+			want: "nameserver 8.8.8.8\n", fallback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src := Sources{Host: filepath.Join(dir, "resolv.conf")}
+			write := func(path, body string) {
+				switch body {
+				case "-":
+				case "dir":
+					if err := os.Mkdir(path, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			write(src.Host, tc.host)
+			if tc.upstream != "" {
+				src.Upstream = filepath.Join(dir, "upstream.conf")
+				write(src.Upstream, tc.upstream)
+			}
+			c, rep, err := Read(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.Render(); got != tc.want {
+				t.Errorf("Render = %q, want %q", got, tc.want)
+			}
+			from := map[string]string{"host": src.Host, "upstream": src.Upstream}[tc.from]
+			if rep.From != from || strings.Join(rep.Dropped, ",") != tc.dropped || rep.Fallback != tc.fallback {
+				t.Errorf("Report = %+v, want From %q Dropped %q Fallback %v", rep, from, tc.dropped, tc.fallback)
+			}
+			if gen, err := Generate(src); err != nil || gen != tc.want {
+				t.Errorf("Generate = %q, %v", gen, err)
+			}
+		})
+	}
+}
+
+// TestHostSources: every runtime reads this host's two files.
+func TestHostSources(t *testing.T) {
+	if HostSources.Host != HostPath || HostSources.Upstream != SystemdUpstreamPath {
+		t.Fatalf("HostSources = %+v", HostSources)
 	}
 }
 
@@ -113,31 +195,31 @@ func TestParseRender(t *testing.T) {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	c, err := Parse(path)
+	c, err := Parse(Sources{Host: path})
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Config{Nameservers: []string{"10.0.0.1", "fd00::2"}, Search: []string{"a.example", "b.example"}, Options: []string{"ndots:2", "edns0"}}
+	want := Config{Nameservers: []string{"10.0.0.1"}, Search: []string{"a.example", "b.example"}, Options: []string{"ndots:2", "edns0"}}
 	if strings.Join(c.Nameservers, ",") != strings.Join(want.Nameservers, ",") ||
 		strings.Join(c.Search, ",") != strings.Join(want.Search, ",") ||
 		strings.Join(c.Options, ",") != strings.Join(want.Options, ",") {
 		t.Fatalf("Parse = %+v, want %+v", c, want)
 	}
-	gen, err := Generate(path)
+	gen, err := Generate(Sources{Host: path})
 	if err != nil || c.Render() != gen {
 		t.Fatalf("Render %q, Generate %q (%v)", c.Render(), gen, err)
 	}
-	if gen != "search a.example b.example\noptions ndots:2 edns0\nnameserver 10.0.0.1\nnameserver fd00::2\n" {
+	if gen != "search a.example b.example\noptions ndots:2 edns0\nnameserver 10.0.0.1\n" {
 		t.Fatalf("Generate = %q", gen)
 	}
 	if (Config{}).Render() != "" {
 		t.Fatal("an empty config renders as nothing")
 	}
-	missing, err := Parse(filepath.Join(t.TempDir(), "missing"))
+	missing, err := Parse(Sources{Host: filepath.Join(t.TempDir(), "missing")})
 	if err != nil || missing.Render() != Fallback {
 		t.Fatalf("missing file: %+v %v", missing, err)
 	}
-	if _, err := Parse(t.TempDir()); err == nil {
+	if _, err := Parse(Sources{Host: t.TempDir()}); err == nil {
 		t.Fatal("want a read error for a directory path")
 	}
 }

@@ -36,12 +36,19 @@ func hostFilesDir(runDir, containerID string) string {
 	return filepath.Join(runDir, "hosts", containerID)
 }
 
+// hostResolvSources are the host files a sandbox's resolv.conf is made
+// from: /etc/resolv.conf, or systemd-resolved's upstream list on a host
+// whose /etc/resolv.conf names only its stub (#1945). Both the agent's own
+// host files and single mode's helper values read them. A var so tests
+// can stand in a host.
+var hostResolvSources = resolvconf.HostSources
+
 func prepareSandboxHostFiles(runDir, sandboxID string) (*sandboxHostFiles, error) {
 	dir := hostFilesDir(runDir, sandboxID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	resolvBody, err := resolvconf.Generate(resolvconf.HostPath)
+	resolvBody, err := resolvconf.Generate(hostResolvSources)
 	if err != nil {
 		return nil, err
 	}

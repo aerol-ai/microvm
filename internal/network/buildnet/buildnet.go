@@ -58,10 +58,13 @@ type Config struct {
 	// NetnsRoot is the netns folder; empty is /run/netns.
 	NetnsRoot string
 	// ResolvConf is where Up writes the namespace's resolv.conf; empty is
-	// DefaultResolvConf. HostResolvConf is the host file it is made from;
-	// empty is resolvconf.HostPath.
-	ResolvConf     string
-	HostResolvConf string
+	// DefaultResolvConf. HostResolvConf and HostResolvUpstream are the host
+	// files it is made from (resolvconf.Sources); an empty HostResolvConf
+	// is this host's (resolvconf.HostSources). The namespace has IPv6 off
+	// (GuardConfig.IPv6), as a sandbox has.
+	ResolvConf         string
+	HostResolvConf     string
+	HostResolvUpstream string
 	// exists reports whether a path is there; nil is os.Lstat.
 	exists func(string) bool
 }
@@ -164,9 +167,9 @@ func inRange(addrs []string, subnet netip.Prefix) (netip.Addr, bool) {
 // whole or not at all (a temp file renamed into place), world-readable:
 // the build user reads it through the unit's bind mount.
 func writeResolvConf(cfg Config) error {
-	src := cfg.HostResolvConf
-	if src == "" {
-		src = resolvconf.HostPath
+	src := resolvconf.HostSources
+	if cfg.HostResolvConf != "" {
+		src = resolvconf.Sources{Host: cfg.HostResolvConf, Upstream: cfg.HostResolvUpstream}
 	}
 	dst := cfg.ResolvConf
 	if dst == "" {
