@@ -603,7 +603,9 @@ func TestIdentityFloorFileErrorsAlertFires(t *testing.T) {
 // and on the chart's copies: a cut or a quarantine fires, the first one
 // too when the pass at sandboxd's start counted before the first scrape (a
 // series born above 0), a counter that stays 0 never fires, and a restart
-// that drops it does not. Same tools rule as TestRootHelperRefusalAlertFires.
+// that drops it does not. On a node whose counter is above 0, a gap in the
+// scrapes of more than 15 minutes pages again, and a shorter one, or one
+// failed scrape, does not. Same tools rule as TestRootHelperRefusalAlertFires.
 func TestAuditWasmSpillAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-audit-wasm-spill.test.yaml")
 }
@@ -667,7 +669,9 @@ func TestAuditWasmSpillAlertRules(t *testing.T) {
 					t.Errorf("%s queries %s; want %s, registered in the Go tree", r.Alert, name, w.metric)
 				}
 			}
-			if !strings.Contains(r.Expr, "unless "+w.metric+" offset 15m") {
+			// The window, not an instant offset: a failed scrape's stale
+			// marker must not page again (sandboxd-alerts.yml).
+			if !strings.Contains(r.Expr, "unless max_over_time("+w.metric+"[15m] offset 15m)") {
 				t.Errorf("%s lost its clause for a series born above 0: %s", r.Alert, r.Expr)
 			}
 		}
