@@ -1025,6 +1025,104 @@ check_go_version /fake/caddy 1.26.12`
 	}
 }
 
+// After the build, each patched module must be in the binary at the version
+// the manifest names, replaced by its patched version and hash (#1958: the
+// patches are what keep one refused certificate from wedging every
+// gateway's TLS). check_build_info reads that from go version -m. A Caddy
+// built from the unpatched module, or from a patched zip with other content,
+// must not reach --output.
+func TestCaddyCheckBuildInfo(t *testing.T) {
+	type module struct{ path, ver, pver, psum string }
+	var mods []module
+	seen := map[string]bool{}
+	for _, line := range strings.Split(readRepoFile(t, "caddymod", "patches", "manifest.txt"), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || strings.HasPrefix(f[0], "#") || seen[f[0]] {
+			continue
+		}
+		if len(f) != 7 {
+			t.Fatalf("manifest line %q: want 7 fields", line)
+		}
+		seen[f[0]] = true
+		mods = append(mods, module{f[0], f[1], f[5], f[6]})
+	}
+	if len(mods) < 2 {
+		t.Fatalf("the manifest names %d patched modules; this test needs two to tell the first from the rest", len(mods))
+	}
+	first := mods[0]
+	const build = "\tbuild\t-buildmode=exe\n"
+	// info prints go version -m's answer for a binary built with every
+	// patched module, after edit changes the first module's two lines.
+	info := func(edit func(dep, rep string) string) string {
+		var b strings.Builder
+		b.WriteString("/fake/caddy: go1.26.12\n\tpath\tgithub.com/caddyserver/caddy/v2/cmd/caddy\n\tmod\tcaddy\t(devel)\t\n")
+		b.WriteString("\tdep\tgithub.com/aerol-ai/microvm/caddymod\tv0.0.0\th1:AAAA=\n")
+		for i, m := range mods {
+			dep := "\tdep\t" + m.path + "\t" + m.ver + "\t\n"
+			rep := "\t=>\t" + m.path + "\t" + m.pver + "\t" + m.psum + "\n"
+			if i == 0 {
+				b.WriteString(edit(dep, rep))
+				continue
+			}
+			b.WriteString(dep + rep)
+		}
+		b.WriteString(build)
+		return b.String()
+	}
+	patched := func(dep, rep string) string { return dep + rep }
+	gone := func(dep, rep string) string { return "" }
+	refusal := func(m module, problem string) string { return m.path + " in /fake/caddy: " + problem }
+	notIt := "It is not " + first.path + " " + first.pver + " " + first.psum + "."
+	otherVer := "the build selected " + first.ver + "9, not " + first.ver + "."
+	cases := []struct {
+		name, info string // info empty: go version -m fails
+		stderr     string // empty: the binary passes
+	}{
+		{name: "every patched module at its patched version and hash", info: info(patched)},
+		{name: "go version -m fails", stderr: "go version -m /fake/caddy failed"},
+		{name: "a patched module is not in the binary", info: info(gone),
+			stderr: refusal(first, "it is not in the binary")},
+		{name: "the build selected another version", stderr: refusal(first, otherVer),
+			info: info(func(dep, rep string) string { return strings.Replace(dep, first.ver, first.ver+"9", 1) + rep })},
+		{name: "the unpatched module: no replace line", stderr: refusal(first, notIt),
+			info: info(func(dep, rep string) string { return dep })},
+		{name: "the unpatched module as the answer's last line", stderr: refusal(first, notIt),
+			info: strings.TrimSuffix(info(gone), build) + "\tdep\t" + first.path + "\t" + first.ver + "\t\n"},
+		{name: "a patched zip with other content", stderr: refusal(first, notIt),
+			info: info(func(dep, rep string) string { return dep + strings.Replace(rep, first.psum, "h1:other=", 1) })},
+		{name: "another patched version", stderr: refusal(first, notIt),
+			info: info(func(dep, rep string) string { return dep + strings.Replace(rep, first.pver, first.pver+"0", 1) })},
+		{name: "replaced by another module", stderr: refusal(first, notIt),
+			info: info(func(dep, rep string) string { return dep + strings.Replace(rep, first.path, first.path+"x", 1) })},
+		{name: "the next line names the patched version and hash but is not a replace", stderr: refusal(first, notIt),
+			info: info(func(dep, rep string) string { return dep + strings.Replace(rep, "\t=>\t", "\tdep\t", 1) })},
+		{name: "another version and no replace line: both said", stderr: refusal(first, otherVer+" "+notIt),
+			info: info(func(dep, rep string) string { return strings.Replace(dep, first.ver, first.ver+"9", 1) })},
+		{name: "a later module from a zip with other content",
+			stderr: refusal(mods[1], "It is not "+mods[1].path+" "+mods[1].pver+" "+mods[1].psum+"."),
+			info:   strings.Replace(info(patched), "\t"+mods[1].psum+"\n", "\th1:other=\n", 1)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			infoFile := filepath.Join(dir, "info")
+			if err := os.WriteFile(infoFile, []byte(tc.info), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			script := `host_go() { [[ "$1" == version && "$2" == -m && "$3" == /fake/caddy && -s '` + infoFile + `' ]] || return 1; cat '` + infoFile + `'; }
+check_build_info /fake/caddy`
+			code, stderr := runBuildCaddyFuncs(t, dir, script)
+			want := 0
+			if tc.stderr != "" {
+				want = 1
+			}
+			if code != want || !strings.Contains(stderr, tc.stderr) || (want == 0 && stderr != "") {
+				t.Fatalf("exit %d, stderr %q: want exit %d and %q", code, stderr, want, tc.stderr)
+			}
+		})
+	}
+}
+
 // Every command applies the patches with git apply. Without git, the build
 // says so before it downloads anything (R4-P3-1), instead of reporting a
 // patch that does not apply.
