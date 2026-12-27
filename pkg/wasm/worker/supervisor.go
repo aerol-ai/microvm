@@ -522,8 +522,12 @@ func (s *Supervisor) SpawnCount(sandboxID string) int {
 // stuck worker's stop, and every caller waiting on it (a delete, a
 // checkpoint's stop, the warm pool), short. A worker that has not exited
 // by then is killed as before, and its unwritten records are the gap
-// #2335 marks.
-const workerStopGrace = 250 * time.Millisecond
+// #2335 marks. That includes a worker whose fsync waits behind other
+// writes to a busy disk, which can take seconds.
+//
+// A var only so a test that checks something other than the grace can
+// make it longer (TestSupervisorStopRetiresTheSpillAfterTheLastWrite).
+var workerStopGrace = 250 * time.Millisecond
 
 // workerStopKilled counts stops that had to SIGKILL a worker after the
 // grace: each may have lost records the worker still held.
