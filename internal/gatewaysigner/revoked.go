@@ -233,12 +233,13 @@ func (s State) addRevoked(add map[string]int64, tag uint64) (next State, changed
 	return next, true, nil
 }
 
-// keepRevoked is a rolled-back reset's revoked list (#2033): st, with the
-// tokens of verified it lacks added as one change of the list, under a tag
-// from tag. verified is what the gateway verified in lists the data ring
-// signed (Published.Revoked), so its tokens were revoked on this cell; the
-// backup's list lacks those revoked after it. A token that has expired, or
-// that no state could hold, is left out. putBack counts the tokens added.
+// keepRevoked is a rolled-back Secret's revoked list (#2033, #2425): st,
+// with the tokens of verified it lacks added as one change of the list,
+// under a tag from tag. verified is what the gateway verified in lists
+// the data ring signed (Published.Revoked), so its tokens were revoked on
+// this cell; the backup's list lacks those revoked after it. A token that
+// has expired, or that no state could hold, is left out. putBack counts
+// the tokens added.
 // st's tokens that expired PruneGrace ago leave first, as at any write.
 //
 // The list is bounded (MaxListed). A token already in st's made list
@@ -247,10 +248,13 @@ func (s State) addRevoked(add map[string]int64, tag uint64) (next State, changed
 // lost counts the rest. Running nodes still refuse those: each keeps the
 // union of the lists it read.
 //
-// Only a rolled-back reset calls it. At any other write the union may
-// hold more than the Secret for a good reason: an approval-key rotation
-// drops the old key's tokens from the list (droppedRetired), and the union
-// keeps them. A reset puts those back too. That is needed when the backup
+// Only a rolled-back reset calls it, and then each pass while that reset
+// is pending (Signer.pendingRevokedLocked): no approval-key rotation has
+// run since the restore then. At any other write the union may hold more
+// than the Secret for a good reason: an approval-key rotation drops the
+// old key's tokens from the list (droppedRetired), and the union keeps
+// them. A reset, or a pass while it is pending, puts back the ones a
+// rotation from before the backup dropped. That is needed when the backup
 // is older than the rotation, since it brings the old key back; else
 // their records fail anyway, and they only hold room until they expire.
 func keepRevoked(st State, verified map[string]int64, now time.Time, tag func() (uint64, error)) (next State, putBack, lost int, err error) {

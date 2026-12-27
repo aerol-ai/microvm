@@ -876,6 +876,129 @@ func TestSignerPendingResetListFull(t *testing.T) {
 	}
 }
 
+// pendingCell is a cell right after a restore (#2425): testID(1) was
+// revoked before the backup (generation 2), testID(2) and testID(3) after
+// it (generation 3), which the older gateways read. Then the backup is
+// restored, and a newer gateway that read none of it writes the reset,
+// pending at generation 4.
+type pendingCell struct {
+	f     *fakeAPI
+	ring  *secrets.Cipher
+	clock *testClock
+	newer *Signer
+	older []*Signer
+	exp   int64
+}
+
+func newPendingCell(t *testing.T, older int) pendingCell {
+	t.Helper()
+	c := pendingCell{ring: dataRing(t), f: emptySecret(), clock: newClock()}
+	ctx := context.Background()
+	first := signerOn(t, c.f, c.ring, c.clock)
+	mustSync(t, first, 0, true)
+	c.exp = c.clock.now().Unix() + 3600
+	if changed, err := first.Revoke(ctx, c.ids()); err != nil || !changed {
+		t.Fatalf("Revoke = %v, %v", changed, err)
+	}
+	var backup map[string]any
+	c.f.set(func(f *fakeAPI) { backup = f.data })
+	if changed, err := first.Revoke(ctx, c.ids(2, 3)); err != nil || !changed {
+		t.Fatalf("Revoke = %v, %v", changed, err)
+	}
+	for range older {
+		g := signerOn(t, c.f, c.ring, c.clock)
+		if st := mustSync(t, g, 3, true); st.Generation != 3 {
+			t.Fatalf("an older gateway: %+v", st)
+		}
+		c.older = append(c.older, g)
+	}
+	c.f.set(func(f *fakeAPI) { f.data = backup })
+	c.newer = signerOn(t, c.f, c.ring, c.clock)
+	rb, err := c.newer.SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: c.ids()})
+	if err != nil || rb.Reset != ResetRolledBack || rb.ResetPending != 4 {
+		t.Fatalf("the newer gateway's reset: %+v, %v", rb, err)
+	}
+	return c
+}
+
+// ids is testID(1), revoked before the backup, and testID(n) for each n.
+func (c pendingCell) ids(ns ...int) map[string]int64 {
+	m := map[string]int64{testID(1): c.exp}
+	for _, n := range ns {
+		m[testID(n)] = c.exp
+	}
+	return m
+}
+
+// listed is what a gateway started now serves, and the reset it finds
+// pending.
+func (c pendingCell) listed(t *testing.T) (map[string]int64, uint64) {
+	t.Helper()
+	last := signerOn(t, c.f, c.ring, c.clock)
+	st := mustSync(t, last, 3, true)
+	got, err := last.RevokedSince(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got.Revoked, st.ResetPending
+}
+
+// beforeFirstPut runs fn once, just before the next PUT reaches the API:
+// a write that lands between a pass's read and its own write.
+func (c pendingCell) beforeFirstPut(fn func()) {
+	var fired atomic.Bool
+	c.f.set(func(f *fakeAPI) {
+		f.onCall = func(method string) {
+			if method == http.MethodPut && fired.CompareAndSwap(false, true) {
+				fn()
+			}
+		}
+	})
+}
+
+// #2425: a pass while the reset is pending only adds. A revoke made at the
+// newer gateway after the reset, and the one from before the backup, are
+// both missing from this gateway's union, and both stay listed.
+func TestSignerPendingResetKeepsWhatTheUnionLacks(t *testing.T) {
+	c := newPendingCell(t, 1)
+	ctx := context.Background()
+	if changed, err := c.newer.Revoke(ctx, c.ids(5)); err != nil || !changed {
+		t.Fatalf("a revoke after the reset = %v, %v", changed, err)
+	}
+	st, err := c.older[0].SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: map[string]int64{testID(2): c.exp}})
+	if err != nil || st.PendingPutBack != 1 {
+		t.Fatalf("the older gateway's pass: %+v, %v", st, err)
+	}
+	if got, pending := c.listed(t); pending != 4 || !reflect.DeepEqual(got, c.ids(2, 5)) {
+		t.Fatalf("a gateway started at the end: reset pending %d, lists %v; want 4 and %v", pending, got, c.ids(2, 5))
+	}
+}
+
+// #2425: two older gateways pass at once. The second one's whole pass
+// lands between the first one's read and its write, so the first one's
+// write conflicts: it reads again and adds only what is still missing. No
+// revoke is lost, and each gateway counts only the one it put back.
+func TestSignerPendingResetTwoGatewaysAtOnce(t *testing.T) {
+	c := newPendingCell(t, 2)
+	ctx := context.Background()
+	var inner Status
+	var innerErr error
+	c.beforeFirstPut(func() {
+		inner, innerErr = c.older[1].SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: c.ids(3)})
+	})
+	outer, err := c.older[0].SyncPublished(ctx, Published{Generation: 3, Known: true, Revoked: c.ids(2)})
+	c.f.set(func(f *fakeAPI) { f.onCall = nil })
+	if innerErr != nil || inner.PendingPutBack != 1 {
+		t.Fatalf("the pass in between: %+v, %v", inner, innerErr)
+	}
+	if err != nil || outer.PendingPutBack != 1 {
+		t.Fatalf("the pass whose write conflicted: %+v, %v; want 1 put back", outer, err)
+	}
+	if got, pending := c.listed(t); pending != 4 || !reflect.DeepEqual(got, c.ids(2, 3)) {
+		t.Fatalf("a gateway started at the end: reset pending %d, lists %v; want 4 and %v", pending, got, c.ids(2, 3))
+	}
+}
+
 // noTagReader is random, except that it fails the 8-byte read a revoked
 // list's tag takes (revokedTag), and only that one.
 type noTagReader struct{}

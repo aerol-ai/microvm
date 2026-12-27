@@ -376,10 +376,14 @@ func (g *Signer) syncOnce(ctx context.Context, p Published) (retry bool, err err
 // adds them, and a node that starts later would take the tokens.
 //
 // Only while the reset is pending: a pending reset means no approval-key
-// rotation ran since the restore (a rotation clears it), and only a
+// rotation ran since the restore (a rotation clears it, and so does a
+// wipe, whose new approval key ends every earlier token), and only a
 // rotation drops tokens from the list on purpose (droppedRetired). So a
-// token in the union and not in the list is one the restore lost. Once an
-// operator rotates or acknowledges, nothing is added any more.
+// token in the union and not in the list is one the restore lost, or one
+// a rotation from before the backup dropped (droppedRetired, maybe in
+// this same pass). Putting that one back holds room until it expires,
+// and is needed when the backup is older than the rotation (keepRevoked).
+// Once an operator rotates or acknowledges, nothing is added any more.
 //
 // It changes next only when it adds a token; lost is counted either way
 // (Status.PendingLost).
