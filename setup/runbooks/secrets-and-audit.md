@@ -893,6 +893,22 @@ read per 2 seconds, not one per record. The first record after the window
 reads again. A server that restarted and has not caught up answers the
 same way.
 
+Two more cases get the same `503`:
+
+- **A read that a lifecycle step crossed.** The sandbox was created or
+  deleted while its binding read was out, so the answer is for the
+  lifetime before that step. It is no answer for the records waiting on
+  it: their connections may have been made before the step, under a good
+  capability. The next record reads again. Before, these records were
+  answered `401` and the worker dropped them.
+- **A cluster node that is still starting.** The ingest starts before the
+  daemon joins the cluster. Until it has, the node cannot read
+  placements. Before, it took the missing placement as "not owned" and
+  answered `401` for 15 seconds per sandbox.
+
+A `401` is still the answer when the check settles that this node does not
+own the sandbox, or owns a newer incarnation of it.
+
 What happens to the record next depends on the privilege mode:
 
 - **Single mode.** The worker writes the record to its spill folder, and
