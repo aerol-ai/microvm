@@ -89,11 +89,15 @@ every B pod's and A server's log since the step began, and `lab.txt`
 notes each pod's WARN and ERROR lines. Tokens (API, sandbox, fleet
 ticket, Bearer values, JWTs) are blanked out of everything kept.
 
+A create in any step that gets 503 with Retry-After is sent again after
+the wait it asks for (30 s at most), up to 3 times, as the SDKs do. Each
+retry is a NOTE in `lab.txt`.
+
 ## What each step checks
 
 | Step | Passes when |
 |---|---|
-| `up` | Every node of both cells looks up names through its DNS once B's firewall is on (else `up` stops with an `ENV:` message). Both cells say Ready. B's operator reached A only through the API forwarder, with an enrollment token made on A. B's nodes run with B's identity file, which names Dex. |
+| `up` | Every node of both cells looks up names through its DNS once B's firewall is on (else `up` stops with an `ENV:` message). Both cells say Ready. B's operator reached A only through the API forwarder, with an enrollment token made on A. B's nodes run with B's identity file, which names Dex. B's admin makes B's first API token at a B gateway. Then every B node pins the gateways' root and has its first answer on the approved identity file (it needs an approval key for that) within `BYOC_LAB_ROOT_WAIT` (240 s). The PASS line gives the seconds that took: on a new remote cell, until then a call with an API token can get 503 with Retry-After. A node that never gets there fails, by name. |
 | `only443` | A pod in B reaches A's link, join and API through the forwarders on 443, and reaches none of A's own ports. The link forwarder logged the gateways' connections. |
 | `members` | A lists every B gateway and worker as alive. |
 | `create-exec` | A sandbox made through a B gateway runs a command. |
