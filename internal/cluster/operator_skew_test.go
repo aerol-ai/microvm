@@ -34,6 +34,17 @@ func TestOperatorSkewRefusalsSeeded(t *testing.T) {
 	}
 }
 
+// The customer's operator reads upgradewire's copy of the gate: it sends
+// nothing while the rollout read's active version is under it, and sends
+// on the first read at or above it. A renumbered gate must move both, or
+// the operator stays quiet past the finalize and its rollouts are refused
+// as "unknown".
+func TestOperatorSkewVersionMatchesTheWire(t *testing.T) {
+	if got, want := upgradewire.OperatorVersionFSMOpsVersion, operatorSkewFSMOpsVersion; got != want {
+		t.Fatalf("upgradewire.OperatorVersionFSMOpsVersion = %d, operatorSkewFSMOpsVersion = %d", got, want)
+	}
+}
+
 // The line: a target may lead the operator by one minor release. A newer
 // major is always too far; an operator ahead of the target is fine.
 func TestOperatorSkewVerdict(t *testing.T) {
