@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"expvar"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,7 +22,11 @@ import (
 // pass hands each running sandbox a new one when under 15 days are left,
 // by set_audit_binding: the binding changes, the guest keeps running. The
 // first pass runs at boot, right after adoption: an adopted worker's
-// capability is of unknown age and maybe of the key before a rotation.
+// capability is of unknown age and maybe of the key before a rotation, so
+// it must not wait a day for the next pass after a failed push. While a
+// sandbox still lacks a capability it can keep, a pass runs again 5 to 10
+// minutes on, and after the first pass such a sandbox counts as expiring
+// (AuditCapabilityCounts), so the alert sees a push that keeps failing.
 //
 // A worker from before set_audit_binding cannot take a new capability. It
 // keeps the one it has, and gets the old 365-day lifetime on any later
@@ -41,6 +46,10 @@ const (
 	auditCapabilityRenewBefore = 15 * 24 * time.Hour
 	// auditCapabilityRefreshEvery is how often the pass runs.
 	auditCapabilityRefreshEvery = 24 * time.Hour
+	// auditCapabilityRetryEvery is the least wait before a pass runs again
+	// for sandboxes whose push failed; a random part as long again spreads
+	// nodes that booted together. The previous key's window is a day.
+	auditCapabilityRetryEvery = 5 * time.Minute
 	// auditCapabilityExpiringWithin is when a capability counts as
 	// expiring (AuditCapabilityCounts, the SandboxdWasmAuditCapabilityExpiring
 	// alert): after a week of failed passes.
@@ -89,6 +98,10 @@ type AuditRefreshReport struct {
 	Refreshed int // sandboxes handed a new capability
 	Failed    int // sandboxes still running whose new capability did not reach them
 	Legacy    int // sandboxes on workers that cannot take one
+	// Pending is the running sandboxes, on workers not known to be too
+	// old, that still need a new capability after the pass: the run loop
+	// runs another within minutes.
+	Pending int
 }
 
 func (d *Driver) auditClock() time.Time {
@@ -153,6 +166,13 @@ type auditTarget struct {
 // worker is adopted or was too old before (asked again: it may have been
 // replaced). A failed push leaves the worker the capability it has.
 func (d *Driver) RefreshAuditCapabilities(ctx context.Context) AuditRefreshReport {
+	return d.refreshAuditCapabilities(ctx, false)
+}
+
+// refreshAuditCapabilities is one pass. A retry pass leaves out workers
+// known to be too old: asking one mints a capability it cannot take, and
+// the daily pass asks them again.
+func (d *Driver) refreshAuditCapabilities(ctx context.Context, retry bool) AuditRefreshReport {
 	var report AuditRefreshReport
 	if d == nil || d.auditCapabilityIssuer == nil {
 		return report
@@ -176,13 +196,10 @@ func (d *Driver) RefreshAuditCapabilities(ctx context.Context) AuditRefreshRepor
 	inUse := make(map[string]bool, len(targets))
 	for _, t := range targets {
 		inUse[t.socket] = true
-		st, ok := d.auditCaps[t.sandboxID]
-		left := st.expiry.Sub(now)
-		switch state := d.auditSockets[t.socket]; {
-		case !ok || st.socket != t.socket,
-			state == auditSocketAdopted || state == auditSocketLegacy,
-			left < auditCapabilityRenewBefore,
-			left > AuditCapabilityTTL+time.Hour:
+		if retry && d.auditSockets[t.socket] == auditSocketLegacy {
+			continue
+		}
+		if d.auditDueLocked(t, now) {
 			due = append(due, t)
 		}
 	}
@@ -228,7 +245,41 @@ func (d *Driver) RefreshAuditCapabilities(ctx context.Context) AuditRefreshRepor
 	report.Refreshed, report.Failed, report.Legacy = int(refreshed.Load()), int(failed.Load()), int(legacy.Load())
 	auditCapabilityRefreshed.Add(int64(report.Refreshed))
 	auditCapabilityRefreshFailed.Add(int64(report.Failed))
+	if ctx.Err() == nil {
+		report.Pending = d.auditPending(now)
+		d.auditFirstPass.Store(true)
+	}
 	return report
+}
+
+// auditDueLocked is whether t needs a new capability: it has none this
+// sandboxd handed it, its worker is adopted or was too old, it has less
+// than auditCapabilityRenewBefore left, or it outlives AuditCapabilityTTL
+// (handed while its worker was not yet known to take a new one). Called
+// with auditMu held.
+func (d *Driver) auditDueLocked(t auditTarget, now time.Time) bool {
+	st, ok := d.auditCaps[t.sandboxID]
+	left := st.expiry.Sub(now)
+	state := d.auditSockets[t.socket]
+	return !ok || st.socket != t.socket ||
+		state == auditSocketAdopted || state == auditSocketLegacy ||
+		left < auditCapabilityRenewBefore ||
+		left > AuditCapabilityTTL+time.Hour
+}
+
+// auditPending is how many running sandboxes, on workers not known to be
+// too old, still need a new capability.
+func (d *Driver) auditPending(now time.Time) int {
+	targets, _, _ := d.auditTargets()
+	d.auditMu.Lock()
+	defer d.auditMu.Unlock()
+	pending := 0
+	for _, t := range targets {
+		if d.auditSockets[t.socket] != auditSocketLegacy && d.auditDueLocked(t, now) {
+			pending++
+		}
+	}
+	return pending
 }
 
 // auditTargets returns the running sandboxes and their workers, every
@@ -298,6 +349,10 @@ func (d *Driver) pushAuditCapability(ctx context.Context, t auditTarget) auditPu
 		return auditPushDone
 	case errors.Is(err, worker.ErrAuditBindingUnsupported):
 		return d.markAuditLegacy(t)
+	case errors.Is(err, worker.ErrAuditBindingStale):
+		// A restore or recreate bound a new incarnation while the push was
+		// out, with a capability of its own: nothing to refresh.
+		return auditPushGone
 	case !d.stillRunningOn(t):
 		// Stopped or moved while the push was out: nothing to refresh.
 		return auditPushGone
@@ -357,20 +412,33 @@ func (d *Driver) stillRunningOn(t auditTarget) bool {
 
 // AuditCapabilityCounts is how many running sandboxes have a capability
 // that runs out within auditCapabilityExpiringWithin (or has run out), and
-// how many are on workers that cannot take a new one.
+// how many are on workers that cannot take a new one. After the first
+// pass, a running sandbox on a worker not known to be too old that holds
+// no capability this sandboxd handed it counts as expiring too: an adopted
+// sandbox whose push keeps failing, whose capability may be of a key no
+// longer accepted. It walks every running sandbox under auditMu, once per
+// metrics scrape.
 func (d *Driver) AuditCapabilityCounts() (expiring, legacy int) {
 	if d == nil {
 		return 0, 0
 	}
 	now := d.auditClock()
+	firstPassDone := d.auditFirstPass.Load()
 	targets, _, _ := d.auditTargets()
 	d.auditMu.Lock()
 	defer d.auditMu.Unlock()
 	for _, t := range targets {
-		if d.auditSockets[t.socket] == auditSocketLegacy {
+		state := d.auditSockets[t.socket]
+		if state == auditSocketLegacy {
 			legacy++
 		}
-		if st, ok := d.auditCaps[t.sandboxID]; ok && st.socket == t.socket && st.expiry.Sub(now) < auditCapabilityExpiringWithin {
+		st, ok := d.auditCaps[t.sandboxID]
+		switch {
+		case ok && st.socket == t.socket:
+			if st.expiry.Sub(now) < auditCapabilityExpiringWithin {
+				expiring++
+			}
+		case firstPassDone && state != auditSocketLegacy:
 			expiring++
 		}
 	}
@@ -378,7 +446,8 @@ func (d *Driver) AuditCapabilityCounts() (expiring, legacy int) {
 }
 
 // RunAuditCapabilityRefresh runs a pass now, then every day, until ctx
-// ends. Call it once, after adoption.
+// ends; while a pass leaves sandboxes pending, a retry pass runs 5 to 10
+// minutes on. Call it once, after adoption.
 func (d *Driver) RunAuditCapabilityRefresh(ctx context.Context) {
 	if d == nil || d.auditCapabilityIssuer == nil {
 		return
@@ -387,18 +456,34 @@ func (d *Driver) RunAuditCapabilityRefresh(ctx context.Context) {
 	if every <= 0 {
 		every = auditCapabilityRefreshEvery
 	}
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
+	retryEvery := d.auditRetryEvery
+	if retryEvery <= 0 {
+		retryEvery = auditCapabilityRetryEvery
+	}
+	full := true
+	var nextFull time.Time
 	for {
-		report := d.RefreshAuditCapabilities(ctx)
-		if d.logger != nil && report != (AuditRefreshReport{}) {
-			d.logger.Info("wasm: egress audit capabilities refreshed", "refreshed", report.Refreshed,
-				"failed", report.Failed, "legacy_workers", report.Legacy)
+		report := d.refreshAuditCapabilities(ctx, !full)
+		if full {
+			nextFull = time.Now().Add(every)
 		}
+		if d.logger != nil && (report.Refreshed != 0 || report.Failed != 0 || report.Legacy != 0) {
+			d.logger.Info("wasm: egress audit capabilities refreshed", "refreshed", report.Refreshed,
+				"failed", report.Failed, "legacy_workers", report.Legacy, "pending", report.Pending, "retry_pass", !full)
+		}
+		wait := time.Until(nextFull)
+		full = true
+		if report.Pending > 0 {
+			if retryWait := retryEvery + rand.N(retryEvery); retryWait < wait {
+				wait, full = retryWait, false
+			}
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-timer.C:
 		}
 	}
 }

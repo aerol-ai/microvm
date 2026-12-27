@@ -37,14 +37,18 @@ type Driver struct {
 	// The egress audit capabilities handed to workers (audit_refresh.go):
 	// auditCaps is each sandbox's last one, auditSockets what is known of a
 	// worker's support for a new one while it runs. auditMu guards both;
-	// auditRefreshMu runs one refresh pass at a time. auditNow and
-	// auditRefreshEvery stand in for the clock and the day in tests.
+	// auditRefreshMu runs one refresh pass at a time; auditFirstPass is set
+	// when the first has run. auditNow, auditRefreshEvery and
+	// auditRetryEvery stand in for the clock, the day and the retry wait in
+	// tests.
 	auditMu           sync.Mutex
 	auditCaps         map[string]auditCapState
 	auditSockets      map[string]auditSocketState
 	auditRefreshMu    sync.Mutex
+	auditFirstPass    atomic.Bool
 	auditNow          func() time.Time
 	auditRefreshEvery time.Duration
+	auditRetryEvery   time.Duration
 	// waitListenReady overrides guest TCP readiness polling (tests).
 	waitListenReady func(host string, port int) error
 

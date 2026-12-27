@@ -304,8 +304,10 @@ type wasmAuditCapabilities interface {
 func wireWasmAuditCapabilities(driver wasmAuditCapabilities, svc *service.Service) {
 	driver.SetAuditCapabilityIssuer(svc.IssueEgressAuditCapabilityForSandbox)
 	if expvar.Get("aerolvm_wasm_audit_capability_expiring") == nil {
-		// Running sandboxes whose capability runs out within a week: the
-		// daily refresh has failed for a week (SandboxdWasmAuditCapabilityExpiring).
+		// Running sandboxes whose capability runs out within a week (the
+		// daily refresh has failed for a week), or that hold none this
+		// sandboxd handed them after its first pass (an adopted sandbox
+		// whose hand-over keeps failing). SandboxdWasmAuditCapabilityExpiring.
 		expvar.Publish("aerolvm_wasm_audit_capability_expiring", expvar.Func(func() any {
 			expiring, _ := driver.AuditCapabilityCounts()
 			return expiring

@@ -55,6 +55,12 @@ const (
 	// secretAuditReasonBindingNotChecked is the reason on an
 	// egress_unverified record (unverifiedEgressMarkers).
 	secretAuditReasonBindingNotChecked = "binding_not_checked"
+	// secretAuditReasonSpillUnauthenticated marks the gap the drain chains for
+	// a worker's spilled egress record whose capability no key this
+	// sandboxd holds verifies, or that has ended (#2059): after a hard cut
+	// of the ingest key, every record an old worker spilled. Not "overflow",
+	// which says the node dropped records under load.
+	secretAuditReasonSpillUnauthenticated = "spill_unauthenticated"
 	// secretAuditReasonSpillTooLarge marks the one gap the drain chains for
 	// a worker spill segment over auditlog.WorkerSpillMaxBytes, in place of
 	// its records, which it does not read (chainSpillTooLarge).
@@ -1886,7 +1892,9 @@ func (s *fileAuditSink) sanitizeSpillLine(rec auditlog.SpillRecord, now time.Tim
 		sandboxID, incarnationID, ok := s.spillCapabilitySandbox(rec.Capability, now, folderSandbox)
 		if !ok {
 			auditSpillUnauthenticatedTotal.Add(1)
-			return spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID)), spillGapCapability
+			gap := spillMalformedGap([]byte(ev.EventID + kind + ev.SandboxID))
+			gap.Reason = secretAuditReasonSpillUnauthenticated
+			return gap, spillGapCapability
 		}
 		destination := strings.TrimSpace(ev.Destination)
 		if len(destination) > secretAuditSpillDestMax {

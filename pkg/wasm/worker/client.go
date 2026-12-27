@@ -405,6 +405,9 @@ func (c *Client) SetAuditBinding(ctx context.Context, sandboxID, capability, inc
 		if strings.Contains(p.Message, residentUnsupportedReply) {
 			return ErrAuditBindingUnsupported
 		}
+		if p.Message == auditBindingRefusal+auditBindingStaleReply {
+			return ErrAuditBindingStale
+		}
 		return fmt.Errorf("%s", p.Message)
 	}
 	return c.expectOK(reply)

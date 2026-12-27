@@ -429,6 +429,15 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "capability signed by an unknown key", http.StatusServiceUnavailable)
 			return
 		}
+		if errors.Is(err, auditlog.ErrCapabilityExpired) {
+			// Signed by a held key, and ended (#2059): the refresh did not
+			// reach this worker in time. A 5xx for the same reason: a 401
+			// makes the worker drop the record with no gap in the log.
+			// Counted on auditIngestEndedCapabilityTotal.
+			http.Error(w, "capability ended", http.StatusServiceUnavailable)
+			return
+		}
+		// Malformed or missing: 401, and the worker drops it.
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

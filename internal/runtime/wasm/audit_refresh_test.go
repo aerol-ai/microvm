@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,7 +20,7 @@ import (
 
 // auditFakeWorker is a worker for the refresh pass. mode: "capable" takes
 // a new capability, "legacy" is a worker from before set_audit_binding,
-// "refuse" refuses it.
+// "refuse" refuses it, "stale" runs another incarnation.
 type auditFakeWorker struct {
 	recordingWorkerClient
 	mu       sync.Mutex
@@ -41,6 +42,8 @@ func (w *auditFakeWorker) SetAuditBinding(_ context.Context, _, capability, _ st
 		return worker.ErrAuditBindingUnsupported
 	case "refuse":
 		return errors.New("set_audit_binding: no running sandbox here")
+	case "stale":
+		return worker.ErrAuditBindingStale
 	}
 	w.pushes = append(w.pushes, capability)
 	return nil
@@ -62,18 +65,38 @@ func (w *auditFakeWorker) pushed() []string {
 	return append([]string(nil), w.pushes...)
 }
 
+// auditRefreshLogs is the rig's log. RunAuditCapabilityRefresh logs from
+// its own goroutine, so a test may read the log while a pass still writes
+// it.
+type auditRefreshLogs struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *auditRefreshLogs) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *auditRefreshLogs) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 type auditRefreshRig struct {
 	d       *Driver
 	now     time.Time
 	workers map[string]*auditFakeWorker
-	logs    *bytes.Buffer
+	logs    *auditRefreshLogs
 	mu      sync.Mutex
 	ttls    map[string][]time.Duration
 }
 
 func newAuditRefreshRig(t *testing.T) *auditRefreshRig {
 	t.Helper()
-	r := &auditRefreshRig{now: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), workers: map[string]*auditFakeWorker{}, logs: &bytes.Buffer{}, ttls: map[string][]time.Duration{}}
+	r := &auditRefreshRig{now: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC), workers: map[string]*auditFakeWorker{}, logs: &auditRefreshLogs{}, ttls: map[string][]time.Duration{}}
 	r.d = New(Config{ModulesDir: t.TempDir()}, slog.New(slog.NewTextHandler(r.logs, nil)))
 	r.d.auditNow = func() time.Time { return r.now }
 	r.d.SetWorkerClientFactory(func(socket string) WorkerClient {
@@ -271,8 +294,8 @@ func TestRefreshAuditCapabilitiesFailureKeepsTheOldCapability(t *testing.T) {
 	before := r.expiry("sb-refuse")
 	failed := auditCapabilityRefreshFailed.Value()
 	report := r.d.RefreshAuditCapabilities(context.Background())
-	if report.Failed != 2 || report.Refreshed != 0 {
-		t.Fatalf("report = %+v, want 2 failed", report)
+	if report.Failed != 2 || report.Refreshed != 0 || report.Pending != 2 {
+		t.Fatalf("report = %+v, want 2 failed, 2 pending", report)
 	}
 	if got := auditCapabilityRefreshFailed.Value() - failed; got != 2 {
 		t.Fatalf("failed metric +%d, want +2", got)
@@ -286,12 +309,14 @@ func TestRefreshAuditCapabilitiesFailureKeepsTheOldCapability(t *testing.T) {
 	if !strings.Contains(r.logs.String(), "keeps the one it has") {
 		t.Fatalf("no line for the failed push: %s", r.logs.String())
 	}
-	if expiring, _ := r.d.AuditCapabilityCounts(); expiring != 0 {
-		t.Fatalf("expiring = %d with 10 days left, want 0", expiring)
+	// sb-no-key never got a capability from this sandboxd: expiring from
+	// the first pass on. sb-refuse has 10 days left: not yet.
+	if expiring, _ := r.d.AuditCapabilityCounts(); expiring != 1 {
+		t.Fatalf("expiring = %d with 10 days left, want 1 (the one with none)", expiring)
 	}
 	r.now = r.now.Add(4 * 24 * time.Hour) // 6 days left
-	if expiring, _ := r.d.AuditCapabilityCounts(); expiring != 1 {
-		t.Fatalf("expiring = %d with 6 days left, want 1", expiring)
+	if expiring, _ := r.d.AuditCapabilityCounts(); expiring != 2 {
+		t.Fatalf("expiring = %d with 6 days left, want 2", expiring)
 	}
 
 	// Stopped while the push was out: not a failure.
@@ -500,5 +525,100 @@ func TestRefreshAuditCapabilitiesStopsWithItsContextAndRunsDaily(t *testing.T) {
 	}
 	if !strings.Contains(r.logs.String(), "egress audit capabilities refreshed") {
 		t.Fatalf("no pass line: %s", r.logs.String())
+	}
+}
+
+// #2059 P2-1: an adopted sandbox whose boot push fails does not wait a day.
+// The pass runs again within minutes until the push lands, and until then
+// the sandbox counts as expiring, so the alert sees it. A retry pass does
+// not ask a worker known to be too old again; the daily pass does. Once no
+// sandbox is pending, the retries stop.
+func TestRunAuditCapabilityRefreshRetriesAFailedBootPushWithinMinutes(t *testing.T) {
+	r := newAuditRefreshRig(t)
+	adopted := r.run("sb-adopted", "/run/adopted.sock", "refuse")
+	r.d.noteAdoptedWorker("/run/adopted.sock")
+	var adoptedTries atomic.Int32
+	adopted.onPush = func() { adoptedTries.Add(1) }
+	old := r.run("sb-old", "/run/old.sock", "legacy")
+	r.d.noteAdoptedWorker("/run/old.sock")
+	var oldTries atomic.Int32
+	old.onPush = func() { oldTries.Add(1) }
+	// Before the first pass: an adopted sandbox is not yet counted.
+	if expiring, _ := r.d.AuditCapabilityCounts(); expiring != 0 {
+		t.Fatalf("expiring before the first pass = %d, want 0", expiring)
+	}
+
+	r.d.auditRefreshEvery = time.Hour
+	r.d.auditRetryEvery = 5 * time.Millisecond
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { r.d.RunAuditCapabilityRefresh(ctx); close(done) }()
+	t.Cleanup(func() { stop(); <-done })
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+	waitFor("a retry of the failed push", func() bool { return adoptedTries.Load() >= 3 })
+	if expiring, legacy := r.d.AuditCapabilityCounts(); expiring != 1 || legacy != 1 {
+		t.Fatalf("counts while the push fails = %d expiring, %d legacy; want 1, 1", expiring, legacy)
+	}
+	if n := oldTries.Load(); n != 1 {
+		t.Fatalf("the too-old worker was asked %d times, want once (retry passes leave it out)", n)
+	}
+
+	adopted.mu.Lock()
+	adopted.mode = "capable"
+	adopted.mu.Unlock()
+	waitFor("the retried push to land", func() bool {
+		expiring, _ := r.d.AuditCapabilityCounts()
+		return len(adopted.pushed()) == 1 && expiring == 0
+	})
+	if got := r.socketState("/run/adopted.sock"); got != auditSocketCapable {
+		t.Fatalf("adopted worker state = %v, want capable", got)
+	}
+	tries := adoptedTries.Load()
+	time.Sleep(100 * time.Millisecond) // twenty retry waits
+	if n := adoptedTries.Load(); n != tries {
+		t.Fatalf("pushes went on after the last pending sandbox got its capability: %d, then %d", tries, n)
+	}
+	if !strings.Contains(r.logs.String(), "retry_pass=true") {
+		t.Fatalf("no line for a retry pass: %s", r.logs.String())
+	}
+}
+
+// P3-1: a push for an incarnation the worker no longer runs is refused by
+// the worker. A restore or recreate bound a new one with its own
+// capability: the driver does not count the refusal as a failure.
+func TestRefreshAuditCapabilitiesTreatsAStaleIncarnationAsGone(t *testing.T) {
+	r := newAuditRefreshRig(t)
+	w := r.run("sb-restored", "/run/restored.sock", "stale")
+	r.d.noteAdoptedWorker("/run/restored.sock")
+	failed := auditCapabilityRefreshFailed.Value()
+	report := r.d.RefreshAuditCapabilities(context.Background())
+	if report.Failed != 0 || report.Refreshed != 0 || auditCapabilityRefreshFailed.Value() != failed {
+		t.Fatalf("report = %+v, failed metric +%d; want no failure", report, auditCapabilityRefreshFailed.Value()-failed)
+	}
+	if len(w.pushed()) != 0 || strings.Contains(r.logs.String(), "keeps the one it has") {
+		t.Fatalf("a stale push was taken or logged as failed: %d pushes, log %s", len(w.pushed()), r.logs.String())
+	}
+	// The restore's own bind is the sandbox's capability from here on (on
+	// a worker known to take a new one: 30 days).
+	r.d.auditMu.Lock()
+	r.d.auditSockets["/run/restored.sock"] = auditSocketCapable
+	r.d.auditMu.Unlock()
+	if err := r.d.bindAuditCapability("sb-restored", "/run/restored.sock", &wasmengine.Capabilities{}); err != nil {
+		t.Fatal(err)
+	}
+	if expiring, _ := r.d.AuditCapabilityCounts(); expiring != 0 {
+		t.Fatalf("expiring after the restore's bind = %d, want 0", expiring)
+	}
+	if report := r.d.RefreshAuditCapabilities(context.Background()); report != (AuditRefreshReport{}) {
+		t.Fatalf("pass after the restore's bind = %+v, want nothing to do", report)
 	}
 }

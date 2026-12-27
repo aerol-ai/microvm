@@ -25,6 +25,16 @@ const residentUnsupportedReply = "not supported in resident-host mode"
 // worker that knows it (SupportsAuditBinding reads it).
 const auditBindingRefusal = "set_audit_binding: "
 
+// auditBindingStaleReply is the refusal of a push for another incarnation
+// than the one running (replaceAuditBinding). The client reads it as
+// ErrAuditBindingStale.
+const auditBindingStaleReply = "the running sandbox is another incarnation"
+
+// ErrAuditBindingStale is a push for an incarnation the worker no longer
+// runs: minted before a restore or recreate bound a new one. The worker
+// keeps the binding it has; nothing is left to refresh.
+var ErrAuditBindingStale = errors.New("audit capability is for another incarnation than the one running")
+
 // checkAuditBindingSwap refuses a capability that is empty, or that names
 // another sandbox or incarnation than the message: a mixed-up push must
 // not file one sandbox's records under another.
@@ -46,10 +56,18 @@ func checkAuditBindingSwap(sandboxID string, p setAuditBindingPayload) error {
 // replaceAuditBinding replaces sandboxID's binding in bindings, under the
 // caller's lock. It never adds one: a sandbox with no binding is not
 // running here, and a push must not bring a stopped sandbox's records back.
+// Nor does it change the incarnation: a push minted before a restore or a
+// recreate that lands after it would file the new lifetime's records
+// under the old one. Start, restore and recreate bind the incarnation;
+// a push only renews its capability.
 func replaceAuditBinding(bindings map[string]egressAuditBinding, sandboxID string, p setAuditBindingPayload) error {
 	sandboxID = strings.TrimSpace(sandboxID)
-	if _, ok := bindings[sandboxID]; !ok {
+	cur, ok := bindings[sandboxID]
+	if !ok {
 		return errors.New(auditBindingRefusal + "no running sandbox " + sandboxID + " here")
+	}
+	if cur.incarnationID != strings.TrimSpace(p.IncarnationID) {
+		return errors.New(auditBindingRefusal + auditBindingStaleReply)
 	}
 	bindings[sandboxID] = egressAuditBinding{capability: strings.TrimSpace(p.Capability), incarnationID: strings.TrimSpace(p.IncarnationID)}
 	return nil

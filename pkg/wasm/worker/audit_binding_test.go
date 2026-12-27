@@ -147,14 +147,18 @@ func TestSetAuditBindingRefusalKeepsTheBinding(t *testing.T) {
 	}
 	cases := []struct {
 		name, sandboxID, capability, incarnation string
+		stale                                    bool
 	}{
-		{"empty capability", id, "", "inc-1"},
-		{"malformed capability", id, "not|a|capability", "inc-1"},
-		{"another sandbox's capability", id, auditTestCapability(t, "sb-other", "inc-1"), "inc-1"},
-		{"another incarnation", id, auditTestCapability(t, id, "inc-2"), "inc-1"},
-		{"incarnation not the capability's", id, auditTestCapability(t, id, "inc-1"), "inc-2"},
-		{"no sandbox named", "", auditTestCapability(t, id, "inc-1"), "inc-1"},
-		{"a sandbox not running here", "sb-absent", auditTestCapability(t, "sb-absent", "inc-1"), "inc-1"},
+		{"empty capability", id, "", "inc-1", false},
+		{"malformed capability", id, "not|a|capability", "inc-1", false},
+		{"another sandbox's capability", id, auditTestCapability(t, "sb-other", "inc-1"), "inc-1", false},
+		{"another incarnation", id, auditTestCapability(t, id, "inc-2"), "inc-1", false},
+		{"incarnation not the capability's", id, auditTestCapability(t, id, "inc-1"), "inc-2", false},
+		{"no sandbox named", "", auditTestCapability(t, id, "inc-1"), "inc-1", false},
+		{"a sandbox not running here", "sb-absent", auditTestCapability(t, "sb-absent", "inc-1"), "inc-1", false},
+		// P3-1: a push minted for the lifetime before a restore, landing
+		// after it bound inc-1, must not put the old lifetime back.
+		{"a push for the incarnation before", id, auditTestCapability(t, id, "inc-0"), "inc-0", true},
 	}
 	for kind, mk := range servers {
 		for _, tc := range cases {
@@ -162,7 +166,12 @@ func TestSetAuditBindingRefusalKeepsTheBinding(t *testing.T) {
 				srv, binding := mk()
 				client, _ := serveAuditTest(t, srv)
 				err := client.SetAuditBinding(context.Background(), tc.sandboxID, tc.capability, tc.incarnation)
-				if err == nil || !strings.HasPrefix(err.Error(), auditBindingRefusal) || errors.Is(err, ErrAuditBindingUnsupported) {
+				switch {
+				case tc.stale:
+					if !errors.Is(err, ErrAuditBindingStale) {
+						t.Fatalf("SetAuditBinding = %v, want ErrAuditBindingStale", err)
+					}
+				case err == nil || !strings.HasPrefix(err.Error(), auditBindingRefusal) || errors.Is(err, ErrAuditBindingUnsupported) || errors.Is(err, ErrAuditBindingStale):
 					t.Fatalf("SetAuditBinding = %v, want a set_audit_binding refusal", err)
 				}
 				if b, ok := binding(id); !ok || b.capability != kept || b.incarnationID != "inc-1" {
