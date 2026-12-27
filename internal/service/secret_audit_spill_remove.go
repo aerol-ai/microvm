@@ -63,9 +63,10 @@ func (b *removeBudget) take() bool {
 // it reached is moved up into the folder removeAt was called on, under a
 // new name (removeMovedName). The part above goes on the way back, or on
 // the next pass, and the next pass starts the moved part from its top.
-// stopBroken runs first, so the folder's worker, if one runs, is stopped.
-// Every step is by descriptor inside the folder, so a worker that still
-// raced it could only make a move fail, and the next pass tries again.
+// A move can run while the folder's worker still runs: stopBroken waits
+// for a quarantine no longer than its limit, and finds no worker it has
+// not taken over yet. Every step is by descriptor inside the folder, so a
+// racing worker can only make a move fail, and the next pass tries again.
 // A var so a test can lower it.
 var removeDepth = 1024
 

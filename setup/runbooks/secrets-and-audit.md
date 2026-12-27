@@ -794,6 +794,14 @@ folder, the sandbox, the size and the cap. Counters:
 `aerolvm_audit_worker_spill_cut_bytes_total` (their bytes). The gauge
 `aerolvm_audit_worker_spill_bytes` is the total after the last pass.
 
+**A page again after an outage.** On a node whose
+`aerolvm_audit_worker_spill_cut_total` is above 0, an outage of more
+than 15 minutes pages again for the same event: Prometheus was down, or
+it could not scrape the node. The page comes within 15 minutes after the
+scrapes come back. A shorter gap, even one failed scrape, does not page.
+Before you treat it as a new cut, check the log for a new `spill file
+removed unread` or `breaks the spill rules` line.
+
 **What to do.**
 
 1. For `spill_total_cap`: a worker spills only when it cannot post to
@@ -856,6 +864,14 @@ package logs `wasm worker broke the protocol` with the same reason. A
 worker stopped this way writes nothing it still held, so its sandbox
 also gets one `egress` record with `reason: worker_stopped` (see
 `setup/runbooks/wasm-runtime-health.md`).
+
+**A page again after an outage.** On a node whose
+`aerolvm_audit_worker_spill_quarantined_total` is above 0, an outage of
+more than 15 minutes pages again for the same event: Prometheus was
+down, or it could not scrape the node. The page comes within 15 minutes
+after the scrapes come back. A shorter gap, even one failed scrape, does
+not page. Before you treat it as a new quarantine, check the log for a
+new `it is quarantined` line.
 
 **What to do.**
 

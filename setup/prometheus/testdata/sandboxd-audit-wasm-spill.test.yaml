@@ -4,7 +4,9 @@
 # increase(). Its size pass also runs as sandboxd starts, so a series can
 # be born above 0, where increase() sees no rise: that fires too. A node
 # whose counter stays 0 never fires, and a restart that drops the counter
-# does not fire. alerts_test.go runs them on this file and again on the
+# does not fire. On a node whose counter is above 0, a gap in the scrapes
+# of more than 15 minutes pages again; one failed scrape, or a shorter
+# gap, does not. alerts_test.go runs them on this file and again on the
 # chart's copy of the rules.
 rule_files:
   - ../sandboxd-alerts.yml
@@ -44,6 +46,17 @@ tests:
         values: '2x40'
     alert_rule_test:
       - eval_time: 0m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "w2:8080"
+            exp_annotations:
+              summary: "WASM audit spill files were removed unread on this node"
+              description: "w2:8080: sandboxd removed WASM workers' audit spill files unread (aerolvm_audit_worker_spill_cut_total), with one gap marker each. Their egress records are lost. Reason spill_total_cap: the node's spill folders passed SB_AUDIT_WASM_SPILL_MAX_BYTES, because workers could not post to the audit ingest for a long time; fix the ingest. Reason spill_too_large, or other files in a folder: a worker broke its rules. sandboxd stops that worker if one runs, and SandboxdAuditWasmWorkerQuarantined fires; if none runs, the log says none was stopped. The log lines name the folder and the sandbox."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut"
+      - eval_time: 14m
         alertname: SandboxdAuditWasmSpillCut
         exp_alerts:
           - exp_labels:
@@ -116,5 +129,174 @@ tests:
               description: "w2:8080: sandboxd found a WASM worker's audit spill folder that no worker keeping the rules writes (a spill file over 4 MiB, or other files), and quarantined the worker (aerolvm_audit_worker_spill_quarantined_total). It is stopped, and its sandbox fails closed until it is started again. Treat it as a security event: the guest may have escaped the WASM engine. The log line names the folder and the sandbox; keep the logs before you start or destroy the sandbox. Right after an upgrade from v0.7.x, it can also be a worker from before the cap: see the runbook."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined"
       - eval_time: 57m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts: []
+
+  # Counters at 1 since long ago, with no new event. Then 18 minutes with
+  # no sample (from 20m to 36m): w5's scrapes failed, and Prometheus wrote
+  # a stale marker at the first; for w6 Prometheus itself was down, and
+  # wrote none. Both page again for the same event, within 15 minutes
+  # after the scrapes come back. The runbook says so: check the log for a
+  # new line before you treat it as new.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_audit_worker_spill_cut_total{instance="w5:8080",job="sandboxd"}'
+        values: '1x19 stale _x16 1x40'
+      - series: 'aerolvm_audit_worker_spill_cut_total{instance="w6:8080",job="sandboxd"}'
+        values: '1x19 _x17 1x40'
+      - series: 'aerolvm_audit_worker_spill_quarantined_total{instance="w5:8080",job="sandboxd"}'
+        values: '1x19 stale _x16 1x40'
+      - series: 'aerolvm_audit_worker_spill_quarantined_total{instance="w6:8080",job="sandboxd"}'
+        values: '1x19 _x17 1x40'
+    alert_rule_test:
+      - eval_time: 37m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts: []
+      - eval_time: 37m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts: []
+      - eval_time: 48m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts: []
+      - eval_time: 48m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "w5:8080"
+            exp_annotations:
+              summary: "WASM audit spill files were removed unread on this node"
+              description: "w5:8080: sandboxd removed WASM workers' audit spill files unread (aerolvm_audit_worker_spill_cut_total), with one gap marker each. Their egress records are lost. Reason spill_total_cap: the node's spill folders passed SB_AUDIT_WASM_SPILL_MAX_BYTES, because workers could not post to the audit ingest for a long time; fix the ingest. Reason spill_too_large, or other files in a folder: a worker broke its rules. sandboxd stops that worker if one runs, and SandboxdAuditWasmWorkerQuarantined fires; if none runs, the log says none was stopped. The log lines name the folder and the sandbox."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut"
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "w6:8080"
+            exp_annotations:
+              summary: "WASM audit spill files were removed unread on this node"
+              description: "w6:8080: sandboxd removed WASM workers' audit spill files unread (aerolvm_audit_worker_spill_cut_total), with one gap marker each. Their egress records are lost. Reason spill_total_cap: the node's spill folders passed SB_AUDIT_WASM_SPILL_MAX_BYTES, because workers could not post to the audit ingest for a long time; fix the ingest. Reason spill_too_large, or other files in a folder: a worker broke its rules. sandboxd stops that worker if one runs, and SandboxdAuditWasmWorkerQuarantined fires; if none runs, the log says none was stopped. The log lines name the folder and the sandbox."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut"
+      - eval_time: 49m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: secrets-audit
+              instance: "w5:8080"
+            exp_annotations:
+              summary: "a WASM worker broke its audit spill rules and was stopped"
+              description: "w5:8080: sandboxd found a WASM worker's audit spill folder that no worker keeping the rules writes (a spill file over 4 MiB, or other files), and quarantined the worker (aerolvm_audit_worker_spill_quarantined_total). It is stopped, and its sandbox fails closed until it is started again. Treat it as a security event: the guest may have escaped the WASM engine. The log line names the folder and the sandbox; keep the logs before you start or destroy the sandbox. Right after an upgrade from v0.7.x, it can also be a worker from before the cap: see the runbook."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined"
+          - exp_labels:
+              severity: critical
+              component: secrets-audit
+              instance: "w6:8080"
+            exp_annotations:
+              summary: "a WASM worker broke its audit spill rules and was stopped"
+              description: "w6:8080: sandboxd found a WASM worker's audit spill folder that no worker keeping the rules writes (a spill file over 4 MiB, or other files), and quarantined the worker (aerolvm_audit_worker_spill_quarantined_total). It is stopped, and its sandbox fails closed until it is started again. Treat it as a security event: the guest may have escaped the WASM engine. The log line names the folder and the sandbox; keep the logs before you start or destroy the sandbox. Right after an upgrade from v0.7.x, it can also be a worker from before the cap: see the runbook."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined"
+      - eval_time: 51m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "w5:8080"
+            exp_annotations:
+              summary: "WASM audit spill files were removed unread on this node"
+              description: "w5:8080: sandboxd removed WASM workers' audit spill files unread (aerolvm_audit_worker_spill_cut_total), with one gap marker each. Their egress records are lost. Reason spill_total_cap: the node's spill folders passed SB_AUDIT_WASM_SPILL_MAX_BYTES, because workers could not post to the audit ingest for a long time; fix the ingest. Reason spill_too_large, or other files in a folder: a worker broke its rules. sandboxd stops that worker if one runs, and SandboxdAuditWasmWorkerQuarantined fires; if none runs, the log says none was stopped. The log lines name the folder and the sandbox."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut"
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "w6:8080"
+            exp_annotations:
+              summary: "WASM audit spill files were removed unread on this node"
+              description: "w6:8080: sandboxd removed WASM workers' audit spill files unread (aerolvm_audit_worker_spill_cut_total), with one gap marker each. Their egress records are lost. Reason spill_total_cap: the node's spill folders passed SB_AUDIT_WASM_SPILL_MAX_BYTES, because workers could not post to the audit ingest for a long time; fix the ingest. Reason spill_too_large, or other files in a folder: a worker broke its rules. sandboxd stops that worker if one runs, and SandboxdAuditWasmWorkerQuarantined fires; if none runs, the log says none was stopped. The log lines name the folder and the sandbox."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut"
+      - eval_time: 51m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: secrets-audit
+              instance: "w5:8080"
+            exp_annotations:
+              summary: "a WASM worker broke its audit spill rules and was stopped"
+              description: "w5:8080: sandboxd found a WASM worker's audit spill folder that no worker keeping the rules writes (a spill file over 4 MiB, or other files), and quarantined the worker (aerolvm_audit_worker_spill_quarantined_total). It is stopped, and its sandbox fails closed until it is started again. Treat it as a security event: the guest may have escaped the WASM engine. The log line names the folder and the sandbox; keep the logs before you start or destroy the sandbox. Right after an upgrade from v0.7.x, it can also be a worker from before the cap: see the runbook."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined"
+          - exp_labels:
+              severity: critical
+              component: secrets-audit
+              instance: "w6:8080"
+            exp_annotations:
+              summary: "a WASM worker broke its audit spill rules and was stopped"
+              description: "w6:8080: sandboxd found a WASM worker's audit spill folder that no worker keeping the rules writes (a spill file over 4 MiB, or other files), and quarantined the worker (aerolvm_audit_worker_spill_quarantined_total). It is stopped, and its sandbox fails closed until it is started again. Treat it as a security event: the guest may have escaped the WASM engine. The log line names the folder and the sandbox; keep the logs before you start or destroy the sandbox. Right after an upgrade from v0.7.x, it can also be a worker from before the cap: see the runbook."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined"
+      - eval_time: 52m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts: []
+      - eval_time: 52m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts: []
+
+  # Counters at 1, with no new event, and shorter gaps, which do not page
+  # again: w7 missed one scrape (a stale marker at 20m), w8 had no sample
+  # for 6 minutes, w9 for 15. An instant lookup 15 minutes back paged w7
+  # at 35m and w8 and w9 at 39m: that lookup lands on the stale marker,
+  # or more than 5 minutes after the last sample, and finds no series.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_audit_worker_spill_cut_total{instance="w7:8080",job="sandboxd"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_audit_worker_spill_cut_total{instance="w8:8080",job="sandboxd"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_audit_worker_spill_cut_total{instance="w9:8080",job="sandboxd"}'
+        values: '1x19 _x14 1x60'
+      - series: 'aerolvm_audit_worker_spill_quarantined_total{instance="w7:8080",job="sandboxd"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_audit_worker_spill_quarantined_total{instance="w8:8080",job="sandboxd"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_audit_worker_spill_quarantined_total{instance="w9:8080",job="sandboxd"}'
+        values: '1x19 _x14 1x60'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts: []
+      - eval_time: 48m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts: []
+      - eval_time: 48m
+        alertname: SandboxdAuditWasmWorkerQuarantined
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdAuditWasmSpillCut
+        exp_alerts: []
+      - eval_time: 50m
         alertname: SandboxdAuditWasmWorkerQuarantined
         exp_alerts: []
