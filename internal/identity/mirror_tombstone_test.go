@@ -23,16 +23,21 @@ import (
 // TestTokenAuthenticatorTombstone is the window from #2044. The token is
 // revoked. The first node, still behind the revoke, takes it and forwards
 // the call here. This copy already applied the delete, and the server tier
-// cannot be reached for the catch-up. The answer is 401, not 503. Every
-// other answer is the one it was before.
+// cannot be reached for the catch-up. The answer is 401, not 503. A
+// delete of a row this copy never held may be a renewal successor's, whose
+// id can come back, so that one stays 503. Every other answer is the one
+// it was before.
 func TestTokenAuthenticatorTombstone(t *testing.T) {
 	cases := []struct {
 		name string
 		// seen: this copy applied the delete. never: the token was never
-		// made at all.
-		seen, never bool
-		forwarded   bool
-		down        bool
+		// made at all. between: made and revoked between two polls, so
+		// this copy applied a delete of a row it never held.
+		seen, never, between bool
+		forwarded            bool
+		down                 bool
+		// skipped: a page walk is due, so the catch-up poll is skipped.
+		skipped bool
 		// expired: MaxStale passed since this copy applied the delete,
 		// and later polls kept the copy fresh.
 		expired   bool
@@ -43,7 +48,9 @@ func TestTokenAuthenticatorTombstone(t *testing.T) {
 		{name: "the #2044 window: revoked, applied here, the server tier down: 401, not 503", seen: true, forwarded: true, down: true, polls: 1, want: catchUpCounts{errs: 1, tombstoned: 1}},
 		{name: "revoked, applied here, the server tier up: the poll, then the same 401", seen: true, forwarded: true, polls: 1, want: catchUpCounts{ok: 1, unknown: 1}},
 		{name: "revoked, applied here, a direct call: the same 401 as before", seen: true},
+		{name: "revoked, applied here, the poll skipped for a page walk: the same 401", seen: true, forwarded: true, skipped: true, want: catchUpCounts{skipped: 1, tombstoned: 1}},
 		{name: "never made, the server tier down: still 503 to retry", never: true, forwarded: true, down: true, wantStale: true, polls: 1, want: catchUpCounts{errs: 1, unchecked: 1}},
+		{name: "never held here (made and revoked between two polls), the server tier down: 503, as it may be a renewal successor", between: true, forwarded: true, down: true, wantStale: true, polls: 1, want: catchUpCounts{errs: 1, unchecked: 1}},
 		{name: "a tombstone past MaxStale is gone: the catch-up as before", seen: true, forwarded: true, down: true, expired: true, wantStale: true, polls: 1, want: catchUpCounts{errs: 1, unchecked: 1}},
 	}
 	for _, tc := range cases {
@@ -53,7 +60,15 @@ func TestTokenAuthenticatorTombstone(t *testing.T) {
 			feed.put(seed)
 			m, clock := newCatchUpMirror(t, feed, time.Second)
 			tok, rec := mint(t, "ci", "payments", controlplane.RoleRunner)
-			if !tc.never {
+			switch {
+			case tc.between:
+				feed.put(rec)
+				feed.del(rec.ID)
+				mustSync(t, m)
+				if !m.tombstoned(rec.ID) {
+					t.Fatal("setup: no tombstone for the delete of a row never held")
+				}
+			case !tc.never:
 				feed.put(rec)
 				mustSync(t, m)
 				feed.del(rec.ID)
@@ -65,6 +80,9 @@ func TestTokenAuthenticatorTombstone(t *testing.T) {
 			}
 			if tc.down {
 				feed.changesErr = errors.New("down")
+			}
+			if tc.skipped {
+				m.needResync.Store(true)
 			}
 			a := NewTokenAuthenticator(m, nil)
 			a.now = clock.Now
@@ -152,7 +170,7 @@ func TestTokenMirrorTombstones(t *testing.T) {
 		mustSync(t, m)
 		clock.advance(DefaultMaxStale - time.Second)
 		m.mu.Lock()
-		m.tombstoneLocked(ids[0], clock.Now().UnixNano())
+		m.tombstoneLocked(ids[0], clock.Now().UnixNano(), false)
 		m.mu.Unlock()
 		clock.advance(2 * time.Second)
 		if m.tombstoned(ids[0]) {
@@ -334,6 +352,59 @@ func TestTokenMirrorTombstones(t *testing.T) {
 			t.Fatal("no tombstone for the delete the catch-up replayed")
 		}
 	})
+
+	// A walk must not clear the tombstones made before it (review of
+	// #2427, P3-1).
+	t.Run("a page walk keeps the tombstones made before it of ids it did not find", func(t *testing.T) {
+		feed := newFakeFeed()
+		ids := put(t, feed, "a", "b")
+		m, _ := newMirror(t, feed, 0)
+		feed.del(ids[0])
+		mustSync(t, m)
+		put(t, feed, "c") // a change this copy has not seen...
+		feed.overflow()   // ...that the ring lost: only a walk sees it
+		if err := m.Sync(t.Context()); !errors.Is(err, errResnapshot) {
+			t.Fatalf("Sync = %v, want a resnapshot", err)
+		}
+		mustSync(t, m)
+		if !m.tombstoned(ids[0]) {
+			t.Fatal("a page walk dropped the tombstone of an id it did not find")
+		}
+	})
+
+	// The evictions counter counts live tombstones only, never the spent
+	// entries the cap walks past (review of #2427, P3-2).
+	t.Run("the evictions counter skips the spent entries", func(t *testing.T) {
+		feed := newFakeFeed()
+		_, a := mint(t, "a", "payments", controlplane.RoleRunner)
+		a = feed.put(a)
+		o := put(t, feed, "b", "c", "d", "e")
+		m, clock := newMirror(t, feed, 3)
+		del := func(id string) {
+			t.Helper()
+			feed.del(id)
+			mustSync(t, m)
+			clock.advance(time.Millisecond)
+		}
+		evicted := mirrorTombstoneEvictions.Value()
+		del(o[0])   // b
+		del(a.ID)   // a's first entry
+		feed.put(a) // a comes back: that entry is spent, behind b's
+		mustSync(t, m)
+		del(o[1]) // c
+		del(a.ID) // a's second entry; the cap of 3 is full (b, c, a)
+		// One poll brings both deletes, so no prune runs between them: d
+		// evicts b, and a's spent entry is then the front when e evicts c.
+		feed.del(o[2])
+		feed.del(o[3])
+		mustSync(t, m)
+		if m.tombstoned(o[0]) || m.tombstoned(o[1]) || !m.tombstoned(a.ID) || m.TombstoneLen() != 3 {
+			t.Fatalf("setup: b %v, c %v, a %v, %d tombstones", m.tombstoned(o[0]), m.tombstoned(o[1]), m.tombstoned(a.ID), m.TombstoneLen())
+		}
+		if got := mirrorTombstoneEvictions.Value() - evicted; got != 2 {
+			t.Fatalf("evicted = %d, want 2: a spent entry is not an eviction", got)
+		}
+	})
 }
 
 // The tombstones gauge is the node's own copy: 0 with no mirror. The
@@ -378,22 +449,8 @@ func TestTombstoneLetsARenewedSuccessorBack(t *testing.T) {
 	m, clock := newCatchUpMirror(t, feed, time.Second)
 	_, parent := mint(t, "operator", controlplane.FleetTeam, controlplane.RoleEnrollment)
 	feed.put(parent)
-	succID, ok := identitywire.RenewalTokenID(parent.ID)
-	if !ok {
-		t.Fatal("no successor id")
-	}
-	successor := func(fill byte, at time.Time) (identitywire.APIToken, TokenRecord) {
-		tok, err := identitywire.RenewedAPIToken(succID, bytes.Repeat([]byte{fill}, 32))
-		if err != nil {
-			t.Fatal(err)
-		}
-		h := tok.SecretHash()
-		return tok, TokenRecord{
-			ID: succID, Name: identitywire.RenewalTokenName(parent.Name, succID), Role: parent.Role, OwnerRef: parent.OwnerRef,
-			CreatedBy: parent.ID, CreatedAt: at, ExpiresAt: at.Add(12 * time.Hour), SecretHash: h[:], RenewedFrom: parent.ID,
-		}
-	}
-	_, first := successor(1, testNow)
+	_, first := renewalSuccessor(t, parent, 1, testNow)
+	succID := first.ID
 	feed.put(first)
 	mustSync(t, m)
 	feed.del(succID) // an admin revokes the unused successor
@@ -401,7 +458,7 @@ func TestTombstoneLetsARenewedSuccessorBack(t *testing.T) {
 	if !m.tombstoned(succID) {
 		t.Fatal("setup: the revoked successor has no tombstone")
 	}
-	second, rec := successor(2, testNow.Add(time.Second))
+	second, rec := renewalSuccessor(t, parent, 2, testNow.Add(time.Second))
 	feed.put(rec) // the operator renews again: the same id, a new secret
 	a := NewTokenAuthenticator(m, nil)
 	a.now = clock.Now
@@ -416,6 +473,225 @@ func TestTombstoneLetsARenewedSuccessorBack(t *testing.T) {
 	}
 	if m.tombstoned(succID) {
 		t.Fatal("the row came back but its tombstone stayed")
+	}
+}
+
+// renewalSuccessor is parent's renewal successor. Its id comes from
+// parent's (identitywire.RenewalTokenID) and fill makes its secret, so the
+// same id can be made again with a new secret.
+func renewalSuccessor(t *testing.T, parent TokenRecord, fill byte, at time.Time) (identitywire.APIToken, TokenRecord) {
+	t.Helper()
+	id, ok := identitywire.RenewalTokenID(parent.ID)
+	if !ok {
+		t.Fatal("no successor id")
+	}
+	tok, err := identitywire.RenewedAPIToken(id, bytes.Repeat([]byte{fill}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := tok.SecretHash()
+	return tok, TokenRecord{
+		ID: id, Name: identitywire.RenewalTokenName(parent.Name, id), Role: parent.Role, OwnerRef: parent.OwnerRef,
+		CreatedBy: parent.ID, CreatedAt: at, ExpiresAt: at.Add(12 * time.Hour), SecretHash: h[:], RenewedFrom: parent.ID,
+	}
+}
+
+// TestTombstoneOfARenewalSuccessorAsksForARetry: a tombstone answers 401
+// only for an id that cannot come back (review of #2427, P2-1). A renewal
+// successor's id can: revoked unused, it is made again with a new secret.
+// A peer that has the new row forwards a call, and the catch-up gives no
+// word: the poll fails, is skipped for a page walk, or runs out of time.
+// This copy cannot check the token, so the answer is 503 to retry, never
+// 401, for the new secret and the revoked one alike. A plain token's id is
+// random and never made again, so its tombstone still answers 401.
+func TestTombstoneOfARenewalSuccessorAsksForARetry(t *testing.T) {
+	cases := []struct {
+		name string
+		// token: "plain" (revoked), "successor" (revoked unused) or "made
+		// again" (a successor revoked unused, then renewed again: the new
+		// secret is forwarded).
+		token string
+		// noWord is how the catch-up gives no word: "error", "skipped"
+		// (a page walk is due) or "timeout".
+		noWord    string
+		wantStale bool
+		want      catchUpCounts
+	}{
+		{name: "plain, the poll failed: 401", token: "plain", noWord: "error", want: catchUpCounts{errs: 1, tombstoned: 1}},
+		{name: "plain, the poll skipped: 401", token: "plain", noWord: "skipped", want: catchUpCounts{skipped: 1, tombstoned: 1}},
+		{name: "plain, out of time: 401", token: "plain", noWord: "timeout", want: catchUpCounts{tombstoned: 1}},
+		{name: "successor, the poll failed: 503", token: "successor", noWord: "error", wantStale: true, want: catchUpCounts{errs: 1, unchecked: 1}},
+		{name: "successor, the poll skipped: 503", token: "successor", noWord: "skipped", wantStale: true, want: catchUpCounts{skipped: 1, unchecked: 1}},
+		{name: "successor, out of time: 503", token: "successor", noWord: "timeout", wantStale: true, want: catchUpCounts{timeout: 1}},
+		{name: "made again, the poll failed: 503", token: "made again", noWord: "error", wantStale: true, want: catchUpCounts{errs: 1, unchecked: 1}},
+		{name: "made again, the poll skipped: 503", token: "made again", noWord: "skipped", wantStale: true, want: catchUpCounts{skipped: 1, unchecked: 1}},
+		{name: "made again, out of time: 503", token: "made again", noWord: "timeout", wantStale: true, want: catchUpCounts{timeout: 1}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gf := newGatedFeed()
+			feed := gf.fakeFeed
+			var tf TokenFeed = feed
+			wait := time.Second
+			if tc.noWord == "timeout" {
+				tf, wait = gf, 50*time.Millisecond
+			}
+			_, seed := mint(t, "seed", "payments", controlplane.RoleRunner)
+			feed.put(seed)
+			m, clock := newCatchUpMirror(t, tf, wait)
+			tok, rec := mint(t, "ci", "payments", controlplane.RoleRunner)
+			_, parent := mint(t, "operator", controlplane.FleetTeam, controlplane.RoleEnrollment)
+			if tc.token != "plain" {
+				feed.put(parent)
+				tok, rec = renewalSuccessor(t, parent, 1, testNow)
+			}
+			feed.put(rec)
+			mustSync(t, m)
+			feed.del(rec.ID) // an admin revokes it
+			mustSync(t, m)   // this copy applies the revoke
+			if !m.tombstoned(rec.ID) {
+				t.Fatal("setup: no tombstone")
+			}
+			if tc.token == "made again" {
+				var again TokenRecord
+				tok, again = renewalSuccessor(t, parent, 2, testNow.Add(time.Second))
+				feed.put(again) // the operator renews again: the same id, a new secret
+			}
+			switch tc.noWord {
+			case "error":
+				feed.changesErr = errors.New("down")
+			case "skipped":
+				m.needResync.Store(true)
+			case "timeout":
+				gf.hold.Store(true) // held past the wait; opened at the end
+			}
+			a := NewTokenAuthenticator(m, nil)
+			a.now = clock.Now
+			a.CatchUpOnForward(testForwarded)
+			before := readCatchUpCounts()
+			_, _, err := a.Authenticate(tokenRequest(true), tok.Plaintext())
+			got := readCatchUpCounts().minus(before)
+			if tc.noWord == "timeout" {
+				// Let the held poll end before the next test reads the counts.
+				close(gf.gate)
+				waitCount(t, before, func(c catchUpCounts) bool { return c.ok == 1 })
+			}
+			if tc.wantStale {
+				if !errors.Is(err, controlplane.ErrIdentityStale) {
+					t.Fatalf("err = %v, want ErrIdentityStale (503, retry)", err)
+				}
+			} else {
+				wantReason(t, err, controlplane.RejectUnknownOrRevoked)
+			}
+			if got != tc.want {
+				t.Fatalf("catch-up metrics moved by %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// afterPageFeed runs after once a page is read: a revoke that lands while
+// a page walk runs, after the walk read the row.
+type afterPageFeed struct {
+	*fakeFeed
+	after func()
+}
+
+func (f *afterPageFeed) FetchTokenPage(ctx context.Context, after string, limit int) ([]byte, error) {
+	body, err := f.fakeFeed.FetchTokenPage(ctx, after, limit)
+	if f.after != nil {
+		f.after()
+		f.after = nil
+	}
+	return body, err
+}
+
+// TestTombstoneKnowsWhetherItsIDCanComeBack: each path that leaves a
+// tombstone reads RenewedFrom from the row the delete dropped, before the
+// merge drops it. A delete of a row this copy never held cannot tell, so
+// its id may come back (review of #2427, P2-1).
+func TestTombstoneKnowsWhetherItsIDCanComeBack(t *testing.T) {
+	cases := []struct {
+		name      string
+		successor bool
+		// via is how this copy learns of the delete:
+		//   poll: a poll, of a row this copy held;
+		//   poll, never held: a poll, of a row made and revoked between two;
+		//   walk, old copy held: a page walk that does not find a row the
+		//     old copy held;
+		//   replay, walk held: a delete the walk's catch-up replays, of a
+		//     row the walk read;
+		//   replay, never held: the same, of a row neither the walk nor
+		//     the old copy held.
+		via         string
+		wantRenewed bool
+	}{
+		{name: "polled, held: a plain token cannot come back", via: "poll"},
+		{name: "polled, held: a successor can", via: "poll", successor: true, wantRenewed: true},
+		{name: "polled, never held: it may", via: "poll, never held", wantRenewed: true},
+		{name: "walked past, the old copy held it: a plain token cannot", via: "walk, old copy held"},
+		{name: "walked past, the old copy held it: a successor can", via: "walk, old copy held", successor: true, wantRenewed: true},
+		{name: "replayed, the walk held it: a plain token cannot", via: "replay, walk held"},
+		{name: "replayed, the walk held it: a successor can", via: "replay, walk held", successor: true, wantRenewed: true},
+		{name: "replayed, never held: it may", via: "replay, never held", wantRenewed: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			feed := &afterPageFeed{fakeFeed: newFakeFeed()}
+			_, seed := mint(t, "seed", "payments", controlplane.RoleRunner)
+			feed.put(seed)
+			_, rec := mint(t, "ci", "payments", controlplane.RoleRunner)
+			if tc.successor {
+				_, parent := mint(t, "operator", controlplane.FleetTeam, controlplane.RoleEnrollment)
+				feed.put(parent)
+				_, rec = renewalSuccessor(t, parent, 1, testNow)
+			}
+			// The first sync of a new copy is a page walk.
+			m := NewTokenMirror(feed, MirrorConfig{Now: (&mirrorClock{now: testNow}).Now})
+			switch tc.via {
+			case "poll":
+				feed.put(rec)
+				mustSync(t, m)
+				feed.del(rec.ID)
+				mustSync(t, m)
+			case "poll, never held":
+				mustSync(t, m)
+				feed.put(rec)
+				feed.del(rec.ID)
+				mustSync(t, m)
+			case "walk, old copy held":
+				feed.put(rec)
+				mustSync(t, m)
+				feed.del(rec.ID)
+				feed.overflow() // the ring lost the delete: only a walk sees it
+				if err := m.Sync(t.Context()); !errors.Is(err, errResnapshot) {
+					t.Fatalf("Sync = %v, want a resnapshot", err)
+				}
+				mustSync(t, m)
+			case "replay, walk held":
+				feed.put(rec)
+				feed.after = func() { feed.del(rec.ID) }
+				mustSync(t, m)
+			case "replay, never held":
+				feed.put(rec)
+				// The page is read at a version before the delete, as a
+				// lagging server would serve it; the catch-up replays it.
+				feed.pageVersionLag = map[int]uint64{0: 1}
+				feed.beforePage = func(n int) {
+					if n == 0 {
+						feed.del(rec.ID)
+					}
+				}
+				mustSync(t, m)
+			}
+			if found, _ := lookupState(m, rec.ID); found {
+				t.Fatal("setup: the copy kept the revoked row")
+			}
+			live, renewed := m.tombstoneOf(rec.ID)
+			if !live || renewed != tc.wantRenewed {
+				t.Fatalf("tombstone live=%v renewed=%v, want live with renewed=%v", live, renewed, tc.wantRenewed)
+			}
+		})
 	}
 }
 
@@ -598,7 +874,7 @@ func TestTokenMirrorTombstoneQueueCompacts(t *testing.T) {
 		t.Fatal("an empty queue gave up a tombstone")
 	}
 	for i := range 5000 {
-		m.tombstoneLocked(fmt.Sprintf("tok_%012d", i), int64(i))
+		m.tombstoneLocked(fmt.Sprintf("tok_%012d", i), int64(i), false)
 	}
 	if len(m.tombs) != 10 {
 		t.Fatalf("tombstones = %d, want 10", len(m.tombs))
