@@ -45,6 +45,11 @@ const (
 	// it could not hand to its last write as it stopped
 	// (auditlog.LossWorkerStopped, #2315).
 	secretAuditReasonWorkerStopped = auditlog.LossWorkerStopped
+	// secretAuditReasonWorkerKilledWriting is the node's mark of a WASM
+	// worker it killed in its last write (auditlog.LossWorkerKilledWriting,
+	// NoteWasmWorkerGap, #2057). Never a worker's own: spillLossReason
+	// reads it from a spill file as overflow.
+	secretAuditReasonWorkerKilledWriting = auditlog.LossWorkerKilledWriting
 	// secretAuditReasonRateLimited marks the coalesced egress record that
 	// stands for Dropped connections the sandbox's evidence budget refused
 	// (see secret_audit_quota.go).
@@ -3285,6 +3290,31 @@ func (s *Service) auditActor() string {
 	return ""
 }
 
+// BeforeAuditSinkClose has fn run once, just before the audit writer closes
+// (CloseSecretAuditSink): for a part of sandboxd that holds records it
+// still owes the log, such as the WASM driver's owed gap marks (#2057).
+// fn may Emit; it must not wait for anything a shutdown holds.
+func (s *Service) BeforeAuditSinkClose(fn func()) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.auditCloseMu.Lock()
+	s.auditCloseHooks = append(s.auditCloseHooks, fn)
+	s.auditCloseMu.Unlock()
+}
+
+// runAuditCloseHooks runs and forgets the BeforeAuditSinkClose hooks, so a
+// second close runs none.
+func (s *Service) runAuditCloseHooks() {
+	s.auditCloseMu.Lock()
+	hooks := s.auditCloseHooks
+	s.auditCloseHooks = nil
+	s.auditCloseMu.Unlock()
+	for _, fn := range hooks {
+		fn()
+	}
+}
+
 // CloseSecretAuditSink flushes and stops the file writer. Idempotent.
 // Stops retention first and awaits it so Prune cannot race Close's channel close.
 func (s *Service) CloseSecretAuditSink() {
@@ -3304,6 +3334,7 @@ func (s *Service) CloseSecretAuditSink() {
 	}
 	// Before the writer: the evaluator may still emit a mode-change record.
 	s.stopAPIFloodEvaluator()
+	s.runAuditCloseHooks()
 	if f := s.secretAuditFile; f != nil {
 		f.Close()
 	}

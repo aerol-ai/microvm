@@ -136,3 +136,70 @@ tests:
       - eval_time: 20m
         alertname: SandboxdNodeUnlistedCallSent
         exp_alerts: []
+
+  # One failed scrape, and a gap in the scrapes of up to 5 minutes, do
+  # not page again (#2447). The counter is at 1 since long ago, with no
+  # new event. s21 missed one scrape: Prometheus wrote a stale marker at
+  # 20m. An instant lookup 5 minutes back landed on it at 25m, found no
+  # series, and paged again. s22 missed 4 scrapes, so its samples are 5
+  # minutes apart.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_api_node_unforwarded_refused_total{instance="s21:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_api_node_unforwarded_refused_total{instance="s22:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x19 _x4 1x40'
+      - series: 'aerolvm_api_node_unforwarded_observed_total{instance="s21:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_api_node_unforwarded_observed_total{instance="s22:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x19 _x4 1x40'
+      - series: 'aerolvm_cluster_node_unlisted_calls_total{instance="s21:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_cluster_node_unlisted_calls_total{instance="s22:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x19 _x4 1x40'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdNodeSelfCallRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdNodeSelfCallObserved
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdNodeUnlistedCallSent
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdNodeSelfCallRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdNodeSelfCallObserved
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdNodeUnlistedCallSent
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdNodeSelfCallRefused
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdNodeSelfCallObserved
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdNodeUnlistedCallSent
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdNodeSelfCallRefused
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdNodeSelfCallObserved
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdNodeUnlistedCallSent
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdNodeSelfCallRefused
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdNodeSelfCallObserved
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdNodeUnlistedCallSent
+        exp_alerts: []

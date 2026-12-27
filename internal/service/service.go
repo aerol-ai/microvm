@@ -237,9 +237,13 @@ type Service struct {
 	peerTokenWriteDenials peerDenialLimiter
 	// apiFlood is the api record flood control and its shared-node
 	// evaluator (api_audit.go, api_audit_flood.go).
-	apiFlood               apiFloodState
-	secretAuditPruneStop   chan struct{}
-	secretAuditPruneDone   sync.WaitGroup
+	apiFlood             apiFloodState
+	secretAuditPruneStop chan struct{}
+	secretAuditPruneDone sync.WaitGroup
+	// auditCloseHooks run once, before the audit writer closes
+	// (BeforeAuditSinkClose). Under auditCloseMu.
+	auditCloseMu           sync.Mutex
+	auditCloseHooks        []func()
 	auditWitnessMu         sync.Mutex
 	auditWitness           controlplane.Witness
 	auditWitnessShipMu     sync.Mutex // serializes ship + receipt rewrite

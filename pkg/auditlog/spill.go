@@ -249,7 +249,37 @@ const (
 	// worker counts them in that last write, under no sandbox (it cannot
 	// tell theirs), so the drain files the marker as a gap.
 	LossWorkerStopped = "worker_stopped"
+	// LossWorkerKilledWriting is never a worker's: it is sandboxd's mark
+	// of a stopping WASM worker it had to kill in its last write (#2057).
+	// The worker had begun to append what it held to its spill file: some
+	// of those records may be in the file, the rest are lost, and nobody
+	// knows how many. Like the worker_stopped mark, it has no count.
+	LossWorkerKilledWriting = "worker_killed_writing"
 )
+
+// A stopping WASM worker's account of its last write, for sandboxd: one
+// empty file in its own spill folder, renamed from step to step. The
+// worker makes WorkerStopDraining when it takes SIGTERM, renames it
+// WorkerStopWriting before the first append of its last write, and
+// WorkerStopDone once every append of that write landed. sandboxd reads
+// which one is there after the worker exits, then removes it: done needs
+// no mark, writing gets worker_killed_writing when sandboxd had to kill
+// the worker (#2057). A worker with no folder of its own (kept root) makes
+// none.
+const (
+	WorkerStopDraining = "stop.draining"
+	WorkerStopWriting  = "stop.writing"
+	WorkerStopDone     = "stop.done"
+)
+
+// IsWorkerStopFile reports whether name is one of a worker's stop files.
+func IsWorkerStopFile(name string) bool {
+	switch name {
+	case WorkerStopDraining, WorkerStopWriting, WorkerStopDone:
+		return true
+	}
+	return false
+}
 
 // GapMarker is the record that stands in for dropped events: one marker
 // per flush, carrying the count, so overflow costs the writer one line

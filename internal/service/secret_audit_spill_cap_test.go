@@ -123,6 +123,20 @@ func TestSizeWorkerSpill(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(notFile, auditlog.SpillFileName), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// #2057: a stopping worker's stop file is its own while it is an
+	// empty plain file. Anything else under the three names is foreign.
+	stopping := spillCapFolder(t, root, "sb-stopping", 9)
+	cov96aWrite(t, filepath.Join(stopping, auditlog.WorkerStopWriting), nil)
+	stopData := spillCapFolder(t, root, "sb-stopdata", 4)
+	cov96aWrite(t, filepath.Join(stopData, auditlog.WorkerStopDone), []byte("x"))
+	stopLink := spillCapFolder(t, root, "sb-stoplink", 3)
+	if err := os.Symlink("/etc/passwd", filepath.Join(stopLink, auditlog.WorkerStopDraining)); err != nil {
+		t.Fatal(err)
+	}
+	stopDir := spillCapFolder(t, root, "sb-stopdir", 2)
+	if err := os.Mkdir(filepath.Join(stopDir, auditlog.WorkerStopDone), 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	folders, total := sizeWorkerSpill(root)
 	byName := map[string]spillFolder{}
@@ -149,6 +163,10 @@ func TestSizeWorkerSpill(t *testing.T) {
 		{name: "sb-lockdata", spill: 5, foreign: []string{auditlog.LockFileName}, broken: true},
 		{name: "sb-linked", foreign: []string{auditlog.SpillFileName}, broken: true},
 		{name: "sb-spilldir", foreign: []string{auditlog.SpillFileName}, broken: true},
+		{name: "sb-stopping", spill: 9},
+		{name: "sb-stopdata", spill: 4, foreign: []string{auditlog.WorkerStopDone}, broken: true},
+		{name: "sb-stoplink", spill: 3, foreign: []string{auditlog.WorkerStopDraining}, broken: true},
+		{name: "sb-stopdir", spill: 2, foreign: []string{auditlog.WorkerStopDone}, broken: true},
 	} {
 		f, ok := byName[tc.name]
 		if !ok {
@@ -547,6 +565,41 @@ func TestSpillCapPass(t *testing.T) {
 	}
 	if g := auditWorkerSpillBytes.Value(); g > 10*mib {
 		t.Fatalf("the gauge says %d bytes after the cut", g)
+	}
+}
+
+// #2057 on #2336 (the #2414 review's RV6): a stopping worker keeps one
+// empty stop file in its folder until Supervisor.Stop reads and removes
+// it. A pass in that window leaves the worker and the file alone: read as
+// foreign, the worker would be stopped in its last write and the file
+// Stop reads removed. A stop file with bytes in it is still foreign.
+func TestSpillCapLeavesAStoppingWorkersStopFile(t *testing.T) {
+	q := recordQuarantines(t)
+	names := []string{auditlog.WorkerStopDraining, auditlog.WorkerStopWriting, auditlog.WorkerStopDone}
+	folder := func(name string) string { return "sb-" + strings.TrimPrefix(name, "stop.") }
+	s, root := capSink(t, func(root string) {
+		spillCapFolder(t, root, "", -1)
+		for _, name := range names {
+			cov96aWrite(t, filepath.Join(spillCapFolder(t, root, folder(name), 10), name), nil)
+		}
+		cov96aWrite(t, filepath.Join(spillCapFolder(t, root, "sb-data", 10), auditlog.WorkerStopDone), []byte("x"))
+		holdSpillLocks(t, root)
+	}, 1<<30)
+	spillCapWait(t, "the cut of the stop file with bytes", func() bool {
+		_, err := os.Lstat(filepath.Join(root, "sb-data", auditlog.WorkerStopDone))
+		return os.IsNotExist(err) && len(q.list()) > 0
+	})
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	s.Close() // the pass has ended: every cut it planned is made
+	for _, name := range names {
+		if _, err := os.Lstat(filepath.Join(root, folder(name), name)); err != nil {
+			t.Errorf("the pass removed %s/%s before Stop read it: %v", folder(name), name, err)
+		}
+	}
+	if got := q.list(); !slices.Equal(got, []string{"sb-data/data"}) {
+		t.Fatalf("quarantined %v, want only the folder whose stop file has bytes", got)
 	}
 }
 

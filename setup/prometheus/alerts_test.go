@@ -370,7 +370,7 @@ func TestRootHelperRefusalAlertRule(t *testing.T) {
 			// increase() sees no rise on a series' first sample, and a
 			// refusal's series is born at 1: without this clause the first
 			// refusal on a node, usually the only one, never fires.
-			if !strings.Contains(r.Expr, "unless aerolvm_rootd_refusals_total offset 5m") {
+			if !strings.Contains(r.Expr, "unless max_over_time(aerolvm_rootd_refusals_total[5m] offset 5m)") {
 				t.Errorf("the expression lost its first-refusal clause: %s", r.Expr)
 			}
 		}
@@ -383,10 +383,15 @@ func TestRootHelperRefusalAlertRule(t *testing.T) {
 // TestRootHelperRefusalAlertFires runs promtool's unit tests for the alert
 // (testdata/sandboxd-rootd-refusals.test.yaml): a node's first refusal, a
 // later one and one after a sandboxd restart each fire, and a flat counter
-// does not. It runs them on the setup file and again on the chart's copy,
-// whose group has no 30s interval of its own. It needs promtool on PATH (or
-// PROMTOOL), and skips without it unless AEROLVM_CHART_TOOLS=require; the
-// go-tests CI job installs promtool and requires it.
+// does not. One failed scrape, or a gap of up to 5 minutes, does not page
+// again; a restart that brings a counter of 1 back to 1 within 5 minutes
+// does not page either, the cost of skipping stale markers (#2447). Samples
+// 5 to 10 minutes apart page again late and short, and more than 10 apart
+// for the full 5 minutes. It runs them on the setup file and again on the
+// chart's copy, whose group has no 30s interval of its own. It needs
+// promtool on PATH (or PROMTOOL), and skips without it unless
+// AEROLVM_CHART_TOOLS=require; the go-tests CI job installs promtool and
+// requires it.
 func TestRootHelperRefusalAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-rootd-refusals.test.yaml")
 }
@@ -402,10 +407,12 @@ func TestKeyRevokedAlertFires(t *testing.T) {
 // TestGatewaySignerAlertsFire runs promtool's unit tests for the two
 // counter alerts of the gateway signer
 // (testdata/sandboxd-gateway-signer.test.yaml): a node's first reset or
-// refusal fires through the "unless ... offset 15m" branch, a later one
-// through increase(), and a flat counter does not. A pending reset fires
-// while its gauge is above 0. Same tools rule as
-// TestRootHelperRefusalAlertFires.
+// refusal fires through the clause for a new series, a later one through
+// increase(), and a flat counter does not. One failed scrape, or a gap of
+// up to 15 minutes, does not page again (#2447). Samples 15 to 30 minutes
+// apart page again late and short, and more than 30 apart for the full 15
+// minutes. A pending reset fires while its gauge is above 0. Same tools
+// rule as TestRootHelperRefusalAlertFires.
 func TestGatewaySignerAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-gateway-signer.test.yaml")
 }
@@ -414,7 +421,8 @@ func TestGatewaySignerAlertsFire(t *testing.T) {
 // approved identity file's alerts (testdata/sandboxd-identity-approval.test.yaml,
 // #2168): a refusal fires through either branch, the reasons that mean
 // "could not check yet" never page, and a long wait for the first answer
-// warns. Same tools rule as TestRootHelperRefusalAlertFires.
+// warns. One failed scrape, or a gap of up to 15 minutes, does not page
+// a refusal again (#2447). Same tools rule as TestRootHelperRefusalAlertFires.
 func TestIdentityApprovalAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-identity-approval.test.yaml")
 }
@@ -585,7 +593,8 @@ func githubAnchor(heading string) string {
 // #2228), on the setup rule and on the chart's copy: every reset an
 // operator makes pages, the first one on a node too (a series born at 1),
 // a refused reset never does, and a restart that drops the counter does
-// not fire. Same tools rule as TestRootHelperRefusalAlertFires.
+// not fire. One failed scrape, or a gap of up to 15 minutes, does not
+// page again (#2447). Same tools rule as TestRootHelperRefusalAlertFires.
 func TestIdentityFloorResetAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-identity-floor-reset.test.yaml")
 }
@@ -595,7 +604,8 @@ func TestIdentityFloorResetAlertFires(t *testing.T) {
 // #2326), on the setup rule and on the chart's copy: a worker's first
 // floor file error fires (a series born at 1), a later one fires again,
 // each key on its own, and a restart that drops the counter does not
-// fire. Same tools rule as TestRootHelperRefusalAlertFires.
+// fire. One failed scrape, or a gap of up to 15 minutes, does not page
+// again (#2447). Same tools rule as TestRootHelperRefusalAlertFires.
 func TestIdentityFloorFileErrorsAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-identity-floor-file-errors.test.yaml")
 }

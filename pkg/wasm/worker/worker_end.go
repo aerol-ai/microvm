@@ -29,6 +29,11 @@ const (
 	// kill, its syscall filter). For a worker whose exit status sandboxd
 	// cannot see, any end Stop did not ask for.
 	WorkerEndCrashed WorkerEnd = "crashed"
+	// WorkerEndKilledWriting: Stop had to SIGKILL the worker while its
+	// stop file said it was in its last write (auditlog.WorkerStopWriting,
+	// #2057). Some of what it held may be in the spill file; sandboxd's
+	// mark has its own reason, auditlog.LossWorkerKilledWriting.
+	WorkerEndKilledWriting WorkerEnd = "killed_writing"
 )
 
 // workerEndedUndrained counts the worker ends that may have lost records,

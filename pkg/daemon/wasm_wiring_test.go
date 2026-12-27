@@ -288,6 +288,26 @@ func TestWireWasmRuntime_WorkerEndReachesTheGapSink(t *testing.T) {
 	if m := marks[0]; m.SandboxID != "sb-gap" || m.Kind != "egress" || m.Reason != "worker_stopped" || m.Dropped != 0 {
 		t.Fatalf("mark = %+v", m)
 	}
+	// The wiring also has the marks the driver still owes written before
+	// the log closes (#2057), once, with this service and this driver.
+	// Destroy wrote this sandbox's already, so none is owed.
+	closes := 0
+	prevAtClose := wasmGapMarksAtClose
+	wasmGapMarksAtClose = func(s *service.Service, d *wasmruntime.Driver) {
+		closes++
+		if s != svc || d != driver {
+			t.Errorf("the close hook got another service or driver")
+		}
+		prevAtClose(s, d)
+	}
+	t.Cleanup(func() { wasmGapMarksAtClose = prevAtClose })
+	svc.CloseSecretAuditSink()
+	if closes != 1 {
+		t.Fatalf("the close hook ran %d times, want 1: the marks owed at a close would be lost", closes)
+	}
+	if n := len(sink.list()); n != 1 {
+		t.Fatalf("%d audit records after the close, want the 1 mark: none was owed", n)
+	}
 }
 
 // gapAuditSink keeps the audit records the service writes.

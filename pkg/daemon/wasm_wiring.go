@@ -133,6 +133,9 @@ func wireWasmRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger
 	// A worker that ends without writing the egress records it held leaves
 	// a mark under each sandbox it served (#2335).
 	driver.SetWorkerGapRecorder(svc.NoteWasmWorkerGap)
+	// The marks owed for ends the limit skipped are written before the
+	// log closes, not lost with the daemon (#2057).
+	svc.BeforeAuditSinkClose(func() { wasmGapMarksAtClose(svc, driver) })
 	driver.SetWorkerSupervisor(supervisor)
 	wireWasmAuditCapabilities(driver, svc)
 	// Resident-module host (compile-once/instantiate-many): opt-in, default off.
@@ -324,7 +327,9 @@ func wireWasmAuditCapabilities(driver wasmAuditCapabilities, svc *service.Servic
 // the started sandboxes they hold (service.AdoptWasmSandboxes). Time on the
 // boot path: one cgroup read, one local RPC per surviving worker and per
 // running WASM sandbox; a restore (worker gone, /work kept) costs one
-// instantiate.
+// instantiate. A worker no sandbox claimed is stopped (up to 3 s each);
+// one not on a sandbox's own socket (a warm slot) is first asked which
+// sandbox it held, for its mark (#2382), in at most 500 ms.
 func adoptRunningWasm(ctx context.Context, driver wasmBootAdopter, svc *service.Service, logger *slog.Logger) {
 	start := time.Now()
 	workers := driver.AdoptWorkers(ctx)
@@ -369,6 +374,14 @@ func effectiveWasmCompileCacheDir(cfg config.Config) string {
 // wasmWiringTestHook is invoked at the end of wireWasmRuntime so tests can
 // exercise the wired resolver without exporting it from service.
 var wasmWiringTestHook func(*wasmmod.ModuleResolver)
+
+// wasmGapMarksAtClose writes the marks the driver still owes, in durable
+// batches (service.Service.NoteWasmWorkerGaps). A var so a test can see the
+// close hook run: nothing else would notice the hook gone, as only the
+// marks owed at the close would be lost.
+var wasmGapMarksAtClose = func(svc *service.Service, driver *wasmruntime.Driver) {
+	svc.NoteWasmWorkerGaps(driver.TakeWorkerGapMarks())
+}
 
 // wasmDriverTestHook is invoked with the wired driver, so a test can check
 // what only this wiring sets: where a worker's undrained end is marked

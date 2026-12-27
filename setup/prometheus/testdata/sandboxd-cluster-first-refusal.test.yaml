@@ -1,0 +1,581 @@
+# promtool unit tests for the cluster alerts that page on a counter's
+# first refusal (sandboxd-alerts.yml, #2447): SandboxdOrchestratorCallRefused,
+# SandboxdPeerCertificateWithoutRole, SandboxdRemoteForwardRefused and
+# SandboxdRemoteForwardToCell (the BYOC wall), and
+# SandboxdCellGenerationWentBack and SandboxdCellGenerationMarkerSkipped.
+# A refusal's series is born at 1, where increase() sees no rise, so each
+# rule also fires on a series with no sample in the 5 minutes before the
+# last 5. A later refusal, and one after a restart, fire through
+# increase(). One failed scrape, or a gap of up to 5 minutes, does not
+# page again. These alerts are not in the chart, so
+# first_sample_clause_test.go runs this file on the setup rules only.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # A node's first refusal at 5m: the series is born at 1. It fires at once,
+  # and clears once the series is 5 minutes old.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cluster_orchestrator_calls_refused_total{instance="c1:21212",job="sandboxd",key="orchestrator",key2="GET /v1/sandboxes/{id}"}'
+        values: '_x5 1x20'
+      - series: 'aerolvm_cluster_orchestrator_calls_refused_total{instance="c2:21212",job="sandboxd",key="no_role",key2="GET /v1/cluster/members"}'
+        values: '_x5 1x20'
+      - series: 'aerolvm_cluster_remote_forward_refusals_total{instance="c3:21212",job="sandboxd",key="address"}'
+        values: '_x5 1x20'
+      - series: 'aerolvm_cluster_remote_forward_refusals_total{instance="c4:21212",job="sandboxd",key="cell_target"}'
+        values: '_x5 1x20'
+      - series: 'aerolvm_cluster_generation_refused_total{instance="c5:21212",job="sandboxd",key="old_id"}'
+        values: '_x5 1x20'
+      - series: 'aerolvm_cluster_generation_marker_skipped_total{instance="c6:21212",job="sandboxd",key="live_quorum"}'
+        values: '_x5 1x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "c1:21212"
+              key2: "GET /v1/sandboxes/{id}"
+              severity: critical
+            exp_annotations:
+              summary: "an orchestrator node called a route the data-route wall refuses"
+              description: "c1:21212 refused a call on GET /v1/sandboxes/{id} from an orchestrator node in the last 5 minutes. The cell may call a customer node only on the allow-listed commands; nothing reached the route. Find which cell node and why before anything else."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#orchestrator-call-refused-sandboxdorchestratorcallrefused"
+      - eval_time: 5m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "c2:21212"
+              key2: "GET /v1/cluster/members"
+              severity: warning
+            exp_annotations:
+              summary: "a peer whose certificate names no node role was walled"
+              description: "c2:21212 refused a peer call on GET /v1/cluster/members: the certificate names no node role. It is most often one of your own nodes with a certificate from an external CA that left out the aerolvm-role URI; its calls to this node fail until it has one."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#peer-certificate-without-role-sandboxdpeercertificatewithoutrole"
+      - eval_time: 5m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "c3:21212"
+              key: address
+              severity: critical
+            exp_annotations:
+              summary: "the orchestrator pointed a user's call at a node that is not one of this network's workers"
+              description: "c3:21212 would not send a user's call or create where the orchestrator pointed (address): a node that is not a worker, or an address that is not the worker's own. Nothing was sent; the caller got a 502. An honest cell never does this."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-refused-sandboxdremoteforwardrefused"
+      - eval_time: 5m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "c4:21212"
+              key: cell_target
+              severity: critical
+            exp_annotations:
+              summary: "the orchestrator named one of its own nodes as the place for a sandbox's data"
+              description: "c4:21212 would not send a user's call or create to an orchestrator node that the orchestrator named as a sandbox's owner or a create's target. Nothing was sent; the caller got a 501. An honest cell never does this: its nodes run no sandboxes."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-to-the-orchestrator-sandboxdremoteforwardtocell"
+      - eval_time: 5m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts:
+          - exp_labels:
+              component: cell-generation
+              instance: "c5:21212"
+              severity: critical
+            exp_annotations:
+              summary: "the cell answered with a generation id this node held before"
+              description: "c5:21212 got a cell generation id it held before. A cell's history only moves forward, so the servers this node reaches are not the ones it confirmed with: two cells answering (split brain), or servers restored without the restore command. The node keeps its id and takes nothing from the cell until it is fixed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#generation-went-back-sandboxdcellgenerationwentback"
+      - eval_time: 5m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts:
+          - exp_labels:
+              component: cell-generation
+              instance: "c6:21212"
+              key: live_quorum
+              severity: warning
+            exp_annotations:
+              summary: "a restore or quorum recovery gave the cell no new generation id"
+              description: "c6:21212 wrote no new cell generation id (live_quorum). live_quorum or multi_voter: the restored or recovered configuration lists more than one voter, or not this server alone. stale: a marker was dropped because the history it names is no longer kept. Nodes cannot tell the restored history from the one they saw. Follow the steps for this key in the runbook."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#marker-skipped-sandboxdcellgenerationmarkerskipped"
+      - eval_time: 9m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "c1:21212"
+              key2: "GET /v1/sandboxes/{id}"
+              severity: critical
+            exp_annotations:
+              summary: "an orchestrator node called a route the data-route wall refuses"
+              description: "c1:21212 refused a call on GET /v1/sandboxes/{id} from an orchestrator node in the last 5 minutes. The cell may call a customer node only on the allow-listed commands; nothing reached the route. Find which cell node and why before anything else."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#orchestrator-call-refused-sandboxdorchestratorcallrefused"
+      - eval_time: 9m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "c2:21212"
+              key2: "GET /v1/cluster/members"
+              severity: warning
+            exp_annotations:
+              summary: "a peer whose certificate names no node role was walled"
+              description: "c2:21212 refused a peer call on GET /v1/cluster/members: the certificate names no node role. It is most often one of your own nodes with a certificate from an external CA that left out the aerolvm-role URI; its calls to this node fail until it has one."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#peer-certificate-without-role-sandboxdpeercertificatewithoutrole"
+      - eval_time: 9m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "c3:21212"
+              key: address
+              severity: critical
+            exp_annotations:
+              summary: "the orchestrator pointed a user's call at a node that is not one of this network's workers"
+              description: "c3:21212 would not send a user's call or create where the orchestrator pointed (address): a node that is not a worker, or an address that is not the worker's own. Nothing was sent; the caller got a 502. An honest cell never does this."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-refused-sandboxdremoteforwardrefused"
+      - eval_time: 9m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "c4:21212"
+              key: cell_target
+              severity: critical
+            exp_annotations:
+              summary: "the orchestrator named one of its own nodes as the place for a sandbox's data"
+              description: "c4:21212 would not send a user's call or create to an orchestrator node that the orchestrator named as a sandbox's owner or a create's target. Nothing was sent; the caller got a 501. An honest cell never does this: its nodes run no sandboxes."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-to-the-orchestrator-sandboxdremoteforwardtocell"
+      - eval_time: 9m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts:
+          - exp_labels:
+              component: cell-generation
+              instance: "c5:21212"
+              severity: critical
+            exp_annotations:
+              summary: "the cell answered with a generation id this node held before"
+              description: "c5:21212 got a cell generation id it held before. A cell's history only moves forward, so the servers this node reaches are not the ones it confirmed with: two cells answering (split brain), or servers restored without the restore command. The node keeps its id and takes nothing from the cell until it is fixed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#generation-went-back-sandboxdcellgenerationwentback"
+      - eval_time: 9m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts:
+          - exp_labels:
+              component: cell-generation
+              instance: "c6:21212"
+              key: live_quorum
+              severity: warning
+            exp_annotations:
+              summary: "a restore or quorum recovery gave the cell no new generation id"
+              description: "c6:21212 wrote no new cell generation id (live_quorum). live_quorum or multi_voter: the restored or recovered configuration lists more than one voter, or not this server alone. stale: a marker was dropped because the history it names is no longer kept. Nodes cannot tell the restored history from the one they saw. Follow the steps for this key in the runbook."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#marker-skipped-sandboxdcellgenerationmarkerskipped"
+      - eval_time: 10m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts: []
+
+  # A later refusal, at 21m, fires through increase(); the flat counter
+  # before it does not. Marker skips look back an hour.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cluster_orchestrator_calls_refused_total{instance="d1:21212",job="sandboxd",key="orchestrator",key2="GET /v1/sandboxes/{id}"}'
+        values: '1x20 2x20'
+      - series: 'aerolvm_cluster_orchestrator_calls_refused_total{instance="d2:21212",job="sandboxd",key="no_role",key2="GET /v1/cluster/members"}'
+        values: '1x20 2x20'
+      - series: 'aerolvm_cluster_remote_forward_refusals_total{instance="d3:21212",job="sandboxd",key="address"}'
+        values: '1x20 2x20'
+      - series: 'aerolvm_cluster_remote_forward_refusals_total{instance="d4:21212",job="sandboxd",key="cell_target"}'
+        values: '1x20 2x20'
+      - series: 'aerolvm_cluster_generation_refused_total{instance="d5:21212",job="sandboxd",key="old_id"}'
+        values: '1x20 2x20'
+      - series: 'aerolvm_cluster_generation_marker_skipped_total{instance="d6:21212",job="sandboxd",key="live_quorum"}'
+        values: '1x20 2x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "d1:21212"
+              key2: "GET /v1/sandboxes/{id}"
+              severity: critical
+            exp_annotations:
+              summary: "an orchestrator node called a route the data-route wall refuses"
+              description: "d1:21212 refused a call on GET /v1/sandboxes/{id} from an orchestrator node in the last 5 minutes. The cell may call a customer node only on the allow-listed commands; nothing reached the route. Find which cell node and why before anything else."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#orchestrator-call-refused-sandboxdorchestratorcallrefused"
+      - eval_time: 22m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "d2:21212"
+              key2: "GET /v1/cluster/members"
+              severity: warning
+            exp_annotations:
+              summary: "a peer whose certificate names no node role was walled"
+              description: "d2:21212 refused a peer call on GET /v1/cluster/members: the certificate names no node role. It is most often one of your own nodes with a certificate from an external CA that left out the aerolvm-role URI; its calls to this node fail until it has one."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#peer-certificate-without-role-sandboxdpeercertificatewithoutrole"
+      - eval_time: 22m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "d3:21212"
+              key: address
+              severity: critical
+            exp_annotations:
+              summary: "the orchestrator pointed a user's call at a node that is not one of this network's workers"
+              description: "d3:21212 would not send a user's call or create where the orchestrator pointed (address): a node that is not a worker, or an address that is not the worker's own. Nothing was sent; the caller got a 502. An honest cell never does this."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-refused-sandboxdremoteforwardrefused"
+      - eval_time: 22m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "d4:21212"
+              key: cell_target
+              severity: critical
+            exp_annotations:
+              summary: "the orchestrator named one of its own nodes as the place for a sandbox's data"
+              description: "d4:21212 would not send a user's call or create to an orchestrator node that the orchestrator named as a sandbox's owner or a create's target. Nothing was sent; the caller got a 501. An honest cell never does this: its nodes run no sandboxes."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-to-the-orchestrator-sandboxdremoteforwardtocell"
+      - eval_time: 22m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts:
+          - exp_labels:
+              component: cell-generation
+              instance: "d5:21212"
+              severity: critical
+            exp_annotations:
+              summary: "the cell answered with a generation id this node held before"
+              description: "d5:21212 got a cell generation id it held before. A cell's history only moves forward, so the servers this node reaches are not the ones it confirmed with: two cells answering (split brain), or servers restored without the restore command. The node keeps its id and takes nothing from the cell until it is fixed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#generation-went-back-sandboxdcellgenerationwentback"
+      - eval_time: 22m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts:
+          - exp_labels:
+              component: cell-generation
+              instance: "d6:21212"
+              key: live_quorum
+              severity: warning
+            exp_annotations:
+              summary: "a restore or quorum recovery gave the cell no new generation id"
+              description: "d6:21212 wrote no new cell generation id (live_quorum). live_quorum or multi_voter: the restored or recovered configuration lists more than one voter, or not this server alone. stale: a marker was dropped because the history it names is no longer kept. Nodes cannot tell the restored history from the one they saw. Follow the steps for this key in the runbook."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#marker-skipped-sandboxdcellgenerationmarkerskipped"
+      - eval_time: 30m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts:
+          - exp_labels:
+              component: cell-generation
+              instance: "d6:21212"
+              key: live_quorum
+              severity: warning
+            exp_annotations:
+              summary: "a restore or quorum recovery gave the cell no new generation id"
+              description: "d6:21212 wrote no new cell generation id (live_quorum). live_quorum or multi_voter: the restored or recovered configuration lists more than one voter, or not this server alone. stale: a marker was dropped because the history it names is no longer kept. Nodes cannot tell the restored history from the one they saw. Follow the steps for this key in the runbook."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#marker-skipped-sandboxdcellgenerationmarkerskipped"
+
+  # sandboxd restarts at 11m (a stale marker; its counters start again) and
+  # refuses again at 13m: the drop from 3 to 1 counts as a rise.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cluster_orchestrator_calls_refused_total{instance="e1:21212",job="sandboxd",key="orchestrator",key2="GET /v1/sandboxes/{id}"}'
+        values: '3x10 stale _ 1x20'
+      - series: 'aerolvm_cluster_orchestrator_calls_refused_total{instance="e2:21212",job="sandboxd",key="no_role",key2="GET /v1/cluster/members"}'
+        values: '3x10 stale _ 1x20'
+      - series: 'aerolvm_cluster_remote_forward_refusals_total{instance="e3:21212",job="sandboxd",key="address"}'
+        values: '3x10 stale _ 1x20'
+      - series: 'aerolvm_cluster_remote_forward_refusals_total{instance="e4:21212",job="sandboxd",key="cell_target"}'
+        values: '3x10 stale _ 1x20'
+      - series: 'aerolvm_cluster_generation_refused_total{instance="e5:21212",job="sandboxd",key="old_id"}'
+        values: '3x10 stale _ 1x20'
+      - series: 'aerolvm_cluster_generation_marker_skipped_total{instance="e6:21212",job="sandboxd",key="live_quorum"}'
+        values: '3x10 stale _ 1x20'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "e1:21212"
+              key2: "GET /v1/sandboxes/{id}"
+              severity: critical
+            exp_annotations:
+              summary: "an orchestrator node called a route the data-route wall refuses"
+              description: "e1:21212 refused a call on GET /v1/sandboxes/{id} from an orchestrator node in the last 5 minutes. The cell may call a customer node only on the allow-listed commands; nothing reached the route. Find which cell node and why before anything else."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#orchestrator-call-refused-sandboxdorchestratorcallrefused"
+      - eval_time: 14m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "e2:21212"
+              key2: "GET /v1/cluster/members"
+              severity: warning
+            exp_annotations:
+              summary: "a peer whose certificate names no node role was walled"
+              description: "e2:21212 refused a peer call on GET /v1/cluster/members: the certificate names no node role. It is most often one of your own nodes with a certificate from an external CA that left out the aerolvm-role URI; its calls to this node fail until it has one."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#peer-certificate-without-role-sandboxdpeercertificatewithoutrole"
+      - eval_time: 14m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "e3:21212"
+              key: address
+              severity: critical
+            exp_annotations:
+              summary: "the orchestrator pointed a user's call at a node that is not one of this network's workers"
+              description: "e3:21212 would not send a user's call or create where the orchestrator pointed (address): a node that is not a worker, or an address that is not the worker's own. Nothing was sent; the caller got a 502. An honest cell never does this."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-refused-sandboxdremoteforwardrefused"
+      - eval_time: 14m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "e4:21212"
+              key: cell_target
+              severity: critical
+            exp_annotations:
+              summary: "the orchestrator named one of its own nodes as the place for a sandbox's data"
+              description: "e4:21212 would not send a user's call or create to an orchestrator node that the orchestrator named as a sandbox's owner or a create's target. Nothing was sent; the caller got a 501. An honest cell never does this: its nodes run no sandboxes."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-to-the-orchestrator-sandboxdremoteforwardtocell"
+      - eval_time: 14m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts:
+          - exp_labels:
+              component: cell-generation
+              instance: "e5:21212"
+              severity: critical
+            exp_annotations:
+              summary: "the cell answered with a generation id this node held before"
+              description: "e5:21212 got a cell generation id it held before. A cell's history only moves forward, so the servers this node reaches are not the ones it confirmed with: two cells answering (split brain), or servers restored without the restore command. The node keeps its id and takes nothing from the cell until it is fixed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#generation-went-back-sandboxdcellgenerationwentback"
+      - eval_time: 14m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts:
+          - exp_labels:
+              component: cell-generation
+              instance: "e6:21212"
+              key: live_quorum
+              severity: warning
+            exp_annotations:
+              summary: "a restore or quorum recovery gave the cell no new generation id"
+              description: "e6:21212 wrote no new cell generation id (live_quorum). live_quorum or multi_voter: the restored or recovered configuration lists more than one voter, or not this server alone. stale: a marker was dropped because the history it names is no longer kept. Nodes cannot tell the restored history from the one they saw. Follow the steps for this key in the runbook."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#marker-skipped-sandboxdcellgenerationmarkerskipped"
+
+  # One failed scrape does not page again. The counter is at 1 since long
+  # ago, with no new event, and Prometheus wrote a stale marker at 20m. An
+  # instant lookup 5 minutes back landed on it at 25m, found no series, and
+  # paged again.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cluster_orchestrator_calls_refused_total{instance="f1:21212",job="sandboxd",key="orchestrator",key2="GET /v1/sandboxes/{id}"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_cluster_orchestrator_calls_refused_total{instance="f2:21212",job="sandboxd",key="no_role",key2="GET /v1/cluster/members"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_cluster_remote_forward_refusals_total{instance="f3:21212",job="sandboxd",key="address"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_cluster_remote_forward_refusals_total{instance="f4:21212",job="sandboxd",key="cell_target"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_cluster_generation_refused_total{instance="f5:21212",job="sandboxd",key="old_id"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_cluster_generation_marker_skipped_total{instance="f6:21212",job="sandboxd",key="live_quorum"}'
+        values: '1x19 stale 1x40'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts: []
+
+  # A gap of up to 5 minutes does not page again: 4 missed scrapes, so the
+  # samples are 5 minutes apart.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cluster_orchestrator_calls_refused_total{instance="g1:21212",job="sandboxd",key="orchestrator",key2="GET /v1/sandboxes/{id}"}'
+        values: '1x19 _x4 1x40'
+      - series: 'aerolvm_cluster_orchestrator_calls_refused_total{instance="g2:21212",job="sandboxd",key="no_role",key2="GET /v1/cluster/members"}'
+        values: '1x19 _x4 1x40'
+      - series: 'aerolvm_cluster_remote_forward_refusals_total{instance="g3:21212",job="sandboxd",key="address"}'
+        values: '1x19 _x4 1x40'
+      - series: 'aerolvm_cluster_remote_forward_refusals_total{instance="g4:21212",job="sandboxd",key="cell_target"}'
+        values: '1x19 _x4 1x40'
+      - series: 'aerolvm_cluster_generation_refused_total{instance="g5:21212",job="sandboxd",key="old_id"}'
+        values: '1x19 _x4 1x40'
+      - series: 'aerolvm_cluster_generation_marker_skipped_total{instance="g6:21212",job="sandboxd",key="live_quorum"}'
+        values: '1x19 _x4 1x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdOrchestratorCallRefused
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdPeerCertificateWithoutRole
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdRemoteForwardRefused
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdRemoteForwardToCell
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdCellGenerationWentBack
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdCellGenerationMarkerSkipped
+        exp_alerts: []
