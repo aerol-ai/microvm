@@ -83,7 +83,12 @@ itself.
    sandboxd.
 2. In one server pod, run the recovery. Follow
    [lost-quorum-recovery.md](lost-quorum-recovery.md) for which server to
-   pick and what the command does:
+   pick and what the command does, with one rule first: if server 0
+   (`<cluster>-server-0`) is left, recover on server 0, even when another
+   server has newer Raft state. Server 0 started the cell, so its
+   `cluster.env` sets `SB_CLUSTER_BOOTSTRAP=true` and names no peers.
+   `recover-quorum --rejoin` refuses on it, so it cannot rejoin a cell
+   that another server leads (issue #2469).
 
    ```bash
    kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum
@@ -108,6 +113,9 @@ itself.
    kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum --rejoin
    kubectl annotate aerolnode <server> aerolvm.io/maintenance-
    ```
+
+   Before the next server, wait until `aerolvm describe node <server>`
+   shows `Status: Ready` and `Voter: true`.
 
 5. Check that a leader is back with `aerolvm cluster-info`. The operator
    then starts new servers in place of the lost ones.

@@ -55,8 +55,15 @@ sudo find /var/lib/sandboxd/raft -maxdepth 2 -type f -printf '%TY-%Tm-%Td %TH:%T
   | sort | tail -20
 ```
 
-Choose the node with the most recent Raft state. Record why it was chosen in
-the incident log.
+Choose the node with the most recent Raft state, with one rule first: if
+the seed server is left, choose the seed, even when another server has newer
+Raft state. The seed is the server `sandboxd init` set up. Its
+`/etc/sandboxd/cluster.env` sets `SB_CLUSTER_BOOTSTRAP=true` and no
+`SB_BOOTSTRAP_PEERS`, so it cannot rejoin a cell that another server leads:
+`recover-quorum --rejoin` refuses on it, and with
+`SB_CLUSTER_BOOTSTRAP=false` sandboxd refuses to start without
+`SB_BOOTSTRAP_PEERS` (issue #2469). Record why the node was chosen in the
+incident log.
 
 ## Recovery Procedure
 
@@ -152,7 +159,9 @@ sudo sandboxd recover-quorum --rejoin --start
 and starts sandboxd; the node finds the cluster through gossip and the leader
 adds it as a voter. It refuses on a node with `SB_CLUSTER_BOOTSTRAP=true` (the
 seed): with an empty Raft log that node would start a new cluster of its own.
-Set `SB_CLUSTER_BOOTSTRAP=false` in its `cluster.env` first.
+Setting `SB_CLUSTER_BOOTSTRAP=false` is not enough: sandboxd then refuses to
+start without `SB_BOOTSTRAP_PEERS` (issue #2469). That is why the seed, when it
+is left, is the node you recover ([Pick the Recovery Node](#pick-the-recovery-node)).
 
 If the node also lost its cluster settings or certificates, join it again
 instead. From your laptop, delete the old member and make a server token:

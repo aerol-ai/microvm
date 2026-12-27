@@ -235,7 +235,7 @@ func TestRecoverQuorumStartInAPodChangesNothing(t *testing.T) {
 		{name: "pod, rejoin, --start", pod: true, rejoin: true, start: true, refused: true,
 			want: []string{"nothing was changed", "Run `sandboxd recover-quorum --rejoin` without --start", "aerolvm.io/maintenance-"}},
 		{name: "pod, survivor", pod: true, wantWork: true,
-			want:  []string{"aerolvm.io/maintenance- (this server only", "kubectl exec <server pod> -- sandboxd recover-quorum --rejoin"},
+			want:  []string{"aerolvm.io/maintenance- (this server only", "one at a time and only once this node leads", "kubectl exec <server pod> -- sandboxd recover-quorum --rejoin"},
 			never: []string{"systemctl", "start sandboxd on this node only"}},
 		{name: "pod, rejoin", pod: true, rejoin: true, wantWork: true,
 			want:  []string{"aerolvm.io/maintenance-; it rejoins through gossip"},
@@ -245,7 +245,7 @@ func TestRecoverQuorumStartInAPodChangesNothing(t *testing.T) {
 		{name: "machine, rejoin, --start", rejoin: true, start: true, wantStart: true, wantWork: true,
 			want: []string{"sandboxd is up"}, never: []string{"kubectl"}},
 		{name: "machine, survivor", wantWork: true,
-			want: []string{"start sandboxd on this node only", "sudo systemctl stop sandboxd"}, never: []string{"kubectl"}},
+			want: []string{"start sandboxd on this node only", "one at a time and only once this node leads", "sudo systemctl stop sandboxd"}, never: []string{"kubectl"}},
 		{name: "machine, rejoin", rejoin: true, wantWork: true,
 			want: []string{"start sandboxd: it rejoins"}, never: []string{"kubectl"}},
 	} {
@@ -343,6 +343,16 @@ func TestRestoreStartInAPodChangesNothing(t *testing.T) {
 			o := RestoreOptions{Input: archive, TargetRoot: target, liveRoot: root, Start: tc.start, Host: machine, healthPoll: time.Millisecond}
 			if tc.pod {
 				o.Host = maintenancePod(t)
+			}
+			if tc.refused {
+				// The archive's copy is a temporary file the restore
+				// removes again, so the tree below cannot show it: the
+				// hook does. The refusal comes before the copy.
+				setRestoreHook(t, func(stage, _ string) {
+					if stage == "copied" {
+						t.Errorf("a refused --start copied the archive first")
+					}
+				})
 			}
 			before := treeOf(t, root)
 			_, out, err := restore(t, o)
