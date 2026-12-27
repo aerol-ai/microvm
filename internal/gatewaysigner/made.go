@@ -152,6 +152,8 @@ func (s State) addMade(id string, expires int64, now time.Time) (State, bool, er
 // changed is false when f changed nothing; then nothing is written, and a
 // prune alone waits for the next change.
 func (g *Signer) change(ctx context.Context, f func(st State, now time.Time) (State, bool, error)) (changed bool, err error) {
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for range syncTries {
@@ -209,6 +211,11 @@ func (g *Signer) changeLocked(ctx context.Context, f func(State, time.Time) (Sta
 	st, _ := l.State.pruned(now).droppedRetired(now)
 	next, changed, err := f(st, now)
 	if err != nil || !changed {
+		return false, false, err
+	}
+	// Every version 5 state has a root: a change to a state an older build
+	// wrote gives it one, so a revoke never waits for a pass.
+	if next, _, err = next.withRoot(now, g.random()); err != nil {
 		return false, false, err
 	}
 	next.Version, next.Generation = StateVersion, l.State.Generation+1

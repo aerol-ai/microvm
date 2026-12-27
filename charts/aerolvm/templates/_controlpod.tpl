@@ -171,6 +171,10 @@ containers:
       {{- end }}
       {{- if $signer }}
       - { name: SB_CLUSTER_GATEWAY_SIGNER_SECRET, value: {{ include "aerolvm.gatewaySignerSecret" $root | quote }} }
+      # The root ConfigMap it publishes the gateways' root to (#2004),
+      # here and in the workers' namespace, where the workers mount it.
+      - { name: SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP, value: {{ include "aerolvm.gatewayRootConfigMap" $root | quote }} }
+      - { name: SB_CLUSTER_GATEWAY_ROOT_NAMESPACES, value: {{ $root.Values.cluster.workerNamespace | quote }} }
       {{- if include "aerolvm.identityFileOn" $root }}
       - { name: SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP, value: {{ include "aerolvm.identityFileConfigMap" $root | quote }} }
       {{- end }}
@@ -195,6 +199,7 @@ containers:
       them refuses a token the workers take. Never the admin token on a
       gateway: that stays a server's alone (above). */}}
       {{- with include "aerolvm.identityEnv" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with and $gateway (include "aerolvm.gatewayRootEnv" $root) }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- range $k, $v := $root.Values.worker.extraEnv }}
       {{- /* A server makes a platform volume's record, from the same
@@ -212,8 +217,13 @@ containers:
       (SB_CONFIDENTIAL_ENV_KEY_ARN, SB_CONFIDENTIAL_ENV_PUBLIC_KEY) must be
       the gateway's too. Neither runs a guest: the settings make no node a
       confidential host (pkg/daemon confidentialHost needs
-      firecracker-nitro). */}}
-      {{- if or (hasPrefix "SB_CLUSTER_" $k) (eq $k "SB_DEAD_OWNER_GRACE") (hasPrefix "SB_CONFIDENTIAL_" $k) (and (not $gateway) (hasPrefix "SB_PLATFORM_VOLUMES_" $k)) }}
+      firecracker-nitro). SB_LOG_LEVEL goes to every node, so debug can
+      be turned on where a runbook looks: a gateway's 421 lines, for one
+      (setup/runbooks/byoc-route-wall.md). SB_NODE_SELF_CALLS goes to
+      every node too: a node's own call can land on a node of any role,
+      so its observe mode must reach them all
+      (setup/runbooks/node-self-calls.md). */}}
+      {{- if or (hasPrefix "SB_CLUSTER_" $k) (eq $k "SB_DEAD_OWNER_GRACE") (eq $k "SB_LOG_LEVEL") (eq $k "SB_NODE_SELF_CALLS") (hasPrefix "SB_CONFIDENTIAL_" $k) (and (not $gateway) (hasPrefix "SB_PLATFORM_VOLUMES_" $k)) }}
       - { name: {{ $k }}, value: {{ $v | quote }} }
       {{- end }}
       {{- end }}
@@ -253,6 +263,7 @@ containers:
       - { name: gateway-api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
       {{- end }}
       {{- with include "aerolvm.identityFileMount" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with and $gateway (include "aerolvm.gatewayRootMount" $root) }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditMount" $root }}{{ . | nindent 6 }}{{ end }}
   {{- if $edge }}
   - name: edge
@@ -280,6 +291,7 @@ containers:
   {{- end }}
 volumes:
   {{- with include "aerolvm.identityFileVolume" $root }}{{ . | nindent 2 }}{{ end }}
+  {{- with and $gateway (include "aerolvm.gatewayRootVolume" $root) }}{{ . | nindent 2 }}{{ end }}
   {{- with include "aerolvm.auditVolume" $root }}{{ . | nindent 2 }}{{ end }}
   - { name: etc, emptyDir: {} }
   - { name: state, emptyDir: {} }

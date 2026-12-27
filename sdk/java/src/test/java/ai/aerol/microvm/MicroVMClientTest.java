@@ -2159,7 +2159,8 @@ class MicroVMClientTest {
                 "principal", mapOf("kind", "token", "id", "tok_abc123def456", "name", "ci"),
                 "role", "runner",
                 "team", "payments",
-                "expires_at", "2027-01-02T03:04:05Z"
+                "expires_at", "2027-01-02T03:04:05Z",
+                "created_at", "2026-10-04T03:04:05Z"
             ));
         });
         try {
@@ -2170,6 +2171,7 @@ class MicroVMClientTest {
             assertEquals("runner", who.role);
             assertEquals("payments", who.team);
             assertEquals("2027-01-02T03:04:05Z", who.expiresAt);
+            assertEquals("2026-10-04T03:04:05Z", who.createdAt);
         } finally {
             server.stop(0);
         }

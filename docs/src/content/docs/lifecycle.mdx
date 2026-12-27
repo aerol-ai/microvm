@@ -475,6 +475,7 @@ Each record's `ref` says what happened, and `reason` says why, using the same wo
 | `SYSTEM lifecycle.auto_stop` | `system:lifecycle` | A stop timer ran out. `reason` is `idle` or `max_age`. |
 | `SYSTEM lifecycle.auto_delete` | `system:lifecycle` | A delete timer ran out. `reason` is `idle`, `max_age` (this includes `destroyAt`) or `program_exited`. |
 | `SYSTEM lifecycle.disk_limit_stop` | `system:lifecycle` | The sandbox wrote more than its disk size. |
+| `SYSTEM lifecycle.node_deleted_stop` | `system:lifecycle` | The cluster deleted the sandbox's node (`aerolvm delete node`) while the node still ran it, so the node stopped it and kept its disk. `reason` is `node_deleted`. From then on no timer on that node deletes it. A pod-mode sandbox, or a confidential one without a KMS key, is not stopped (a stop would lose its files) and gets no record. |
 | `SYSTEM lifecycle.restart_on_failure` | `system:lifecycle` | `restartOnFailure` started it again. `reason` is the crash: `crashed` or `out_of_memory`. |
 | `SYSTEM runtime.exited` | `system:runtime` | The sandbox went down without anyone asking. `reason` is `crashed`, `out_of_memory`, `program_exited` or, in pod mode, `ownership_lease_expired`. |
 | `SYSTEM runtime.removed` | `system:runtime` | The sandbox's container was removed outside the server. |

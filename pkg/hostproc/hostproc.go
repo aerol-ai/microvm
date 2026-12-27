@@ -354,18 +354,25 @@ func OpenPID(pid int) (Process, uint64, error) {
 
 // Stop ends p: SIGTERM, then SIGKILL after grace. It waits for the exit and
 // releases p.
-func Stop(p Process, grace time.Duration) {
+func Stop(p Process, grace time.Duration) { StopKilled(p, grace) }
+
+// StopKilled is Stop, and reports whether p outlived grace and was sent
+// SIGKILL: a process whose exit status is not this one's to read (one it
+// adopted) says no more about how it ended.
+func StopKilled(p Process, grace time.Duration) (killed bool) {
 	if p == nil {
-		return
+		return false
 	}
 	_ = p.Signal(syscall.SIGTERM)
 	select {
 	case <-p.Done():
 	case <-time.After(grace):
 		_ = p.Signal(syscall.SIGKILL)
+		killed = true
 		<-p.Done()
 	}
 	_ = p.Close()
+	return killed
 }
 
 // OwnsPIDNamespace reports whether the container this process runs in owns
@@ -390,6 +397,19 @@ func OwnsPIDNamespace() (bool, error) {
 		return false, nil
 	}
 	return first == self || strings.HasPrefix(first, strings.TrimSuffix(self, "/")+"/"), nil
+}
+
+// PIDCgroup is pid's cgroup v2 path, as /proc/<pid>/cgroup names it:
+// relative to the cgroup mount, from this process's cgroup namespace.
+func PIDCgroup(pid int) (string, error) {
+	return cgroupV2Path(filepath.Join(ProcRoot, strconv.Itoa(pid), "cgroup"))
+}
+
+// Exe is the file pid runs, as /proc/<pid>/exe names it. A file removed
+// or replaced since the start (an upgrade) has " (deleted)" after its
+// name.
+func Exe(pid int) (string, error) {
+	return os.Readlink(filepath.Join(ProcRoot, strconv.Itoa(pid), "exe"))
 }
 
 // cgroupV2Path is the path on the "0::" line of a /proc/<pid>/cgroup file.

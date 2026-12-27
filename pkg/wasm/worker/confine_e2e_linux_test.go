@@ -241,6 +241,13 @@ func TestConfinedWorkerEndToEnd(t *testing.T) {
 	if ns := strings.Fields(status["NSpid"]); len(ns) != 2 || ns[1] != "1" {
 		t.Fatalf("worker NSpid = %q: want its own PID namespace, where it is 1", status["NSpid"])
 	}
+	// A restarted sandboxd takes a found worker's socket only from the
+	// process that listens on it (FindWorkers, #2382). The worker is 1 in
+	// its own namespace; the kernel must give sandboxd its outer pid, the
+	// one cgroup.procs lists, or every restart would stop every worker.
+	if got, err := listenerPID(sock); err != nil || got != pid {
+		t.Fatalf("listenerPID(worker socket) = %d, %v; want the worker's pid %d as sandboxd sees it", got, err, pid)
+	}
 	if st, err := os.Stat(sock); err != nil || st.Sys().(*syscall.Stat_t).Uid != 0 {
 		t.Fatalf("socket = %v, %v: want root's (bound before the drop)", st, err)
 	}

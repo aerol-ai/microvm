@@ -230,19 +230,34 @@ func TestRenderedSplitHostsWorkerTemplate(t *testing.T) {
 			t.Errorf("%s runs as the agent's uid 65531, which the agent image puts in the WASM workers' group", ctr.Name)
 		}
 	}
+	// spill-root (#2273) makes the WASM spill root as the agent, after
+	// split-folders gave the agent the state volume's top.
 	ic := pod.Spec.InitContainers
-	if len(ic) != 4 || ic[0].Name != PreflightContainer || ic[1].Name != "split-folders" || ic[2].Name != "workerd" || ic[3].Name != SetupContainer {
+	if len(ic) != 5 || ic[0].Name != PreflightContainer || ic[1].Name != "split-folders" || ic[2].Name != "spill-root" ||
+		ic[3].Name != "workerd" || ic[4].Name != SetupContainer {
 		t.Fatalf("split worker init containers = %v", ic)
 	}
-	if ic[2].Image != "registry.example/aerol/aerolvm:v0.7.2" {
-		t.Errorf("workerd's copy comes from %s, want the release's agent image", ic[2].Image)
+	spill := ic[2]
+	if spill.Image != "registry.example/aerol/aerolvm:v0.7.2" || !slices.Equal(spill.Command, []string{"sandboxd", "spill-root", "/var/lib/sandboxd"}) {
+		t.Errorf("spill-root runs %v from %s, want sandboxd spill-root from the release's agent image", spill.Command, spill.Image)
 	}
-	if sc := ic[2].SecurityContext; sc == nil || (sc.Privileged != nil && *sc.Privileged) || sc.Capabilities == nil ||
+	if sc := spill.SecurityContext; sc == nil || sc.RunAsUser == nil || *sc.RunAsUser != 65531 || (sc.Privileged != nil && *sc.Privileged) ||
+		sc.Capabilities == nil || len(sc.Capabilities.Drop) != 1 || sc.Capabilities.Drop[0] != "ALL" || len(sc.Capabilities.Add) != 0 ||
+		sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation || sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+		t.Errorf("spill-root security = %+v, want the agent's uid with no rights", sc)
+	}
+	if m := spill.VolumeMounts; len(m) != 1 || m[0].Name != "state" || m[0].MountPath != "/var/lib/sandboxd" || m[0].SubPath != "" || m[0].ReadOnly {
+		t.Errorf("spill-root mounts %+v, want the agent's state volume alone", m)
+	}
+	if ic[3].Image != "registry.example/aerol/aerolvm:v0.7.2" {
+		t.Errorf("workerd's copy comes from %s, want the release's agent image", ic[3].Image)
+	}
+	if sc := ic[3].SecurityContext; sc == nil || (sc.Privileged != nil && *sc.Privileged) || sc.Capabilities == nil ||
 		len(sc.Capabilities.Drop) != 1 || sc.Capabilities.Drop[0] != "ALL" || len(sc.Capabilities.Add) != 0 ||
 		sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation || sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
 		t.Errorf("workerd init security = %+v", sc)
 	}
-	if m := ic[2].VolumeMounts; len(m) != 1 || m[0].Name != "workerd" {
+	if m := ic[3].VolumeMounts; len(m) != 1 || m[0].Name != "workerd" {
 		t.Errorf("workerd init mounts %+v, want its own volume alone", m)
 	}
 	agent := pod.Spec.Containers[containerIndex(pod.Spec.Containers, AgentContainer)]
@@ -261,6 +276,18 @@ func TestRenderedSplitHostsWorkerTemplate(t *testing.T) {
 				t.Errorf("the agent mounts the V8 jail as %+v, want read only, HostToContainer", m)
 			}
 		}
+	}
+	// The runtime container mounts one folder of the agent's state volume,
+	// the spill root, where the helper hands each worker its own folder.
+	var state []corev1.VolumeMount
+	for _, m := range runtime.VolumeMounts {
+		if m.Name == "state" {
+			state = append(state, m)
+		}
+	}
+	if len(state) != 1 || state[0].SubPath != "audit/wasm-spill" || state[0].MountPath != "/var/lib/sandboxd/audit/wasm-spill" || state[0].ReadOnly ||
+		state[0].MountPropagation != nil {
+		t.Errorf("the runtime container mounts the state volume as %+v, want only audit/wasm-spill at the path sandboxd uses", state)
 	}
 	if envValue(runtime.Env, "SB_ENABLE_WASM") != "true" || envValue(runtime.Env, "SB_ENABLE_ISOLATE") != "true" {
 		t.Error("the runtime container's helper does not run WASM and V8 hosts")

@@ -172,10 +172,14 @@ func TestRefusalMetricExports(t *testing.T) {
 }
 
 // TestConcurrentFirstRefusals: many first refusals of one call at once
-// lose no count (the inner map is made once).
+// lose no count (the inner map is made once). The count is process-wide
+// and nothing resets it, so the check is on how much it grew: with
+// -count=N the earlier rounds' refusals are still in it (#2373). Only the
+// first round makes the inner map; a later one checks the plain count.
 func TestConcurrentFirstRefusals(t *testing.T) {
 	c := &Client{}
 	const n = 64
+	before := refusalCount("Concurrent.First", "race")
 	var wg sync.WaitGroup
 	for range n {
 		wg.Add(1)
@@ -185,8 +189,8 @@ func TestConcurrentFirstRefusals(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if got := refusalCount("Concurrent.First", "race"); got != n {
-		t.Fatalf("count %d, want %d", got, n)
+	if got := refusalCount("Concurrent.First", "race"); got != before+n {
+		t.Fatalf("count %d, want %d: %d before the %d refusals", got, before+n, before, n)
 	}
 }
 

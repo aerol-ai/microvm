@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"os"
 	"path/filepath"
 	"strings"
@@ -248,6 +249,42 @@ func TestFormatAuditRecordEgressUnverified(t *testing.T) {
 	got := formatAuditRecord("node-a", ev)
 	if !strings.Contains(got, "count=3") || strings.Contains(got, "dropped=") {
 		t.Fatalf("line = %s; want count=3 and no dropped=", got)
+	}
+}
+
+// TestFormatAuditRecordWorkerGap: the node's mark of a WASM worker that
+// ended without writing what it held (#2335) has no count; the line says
+// so, and a worker's own worker_stopped count reads as before.
+func TestFormatAuditRecordWorkerGap(t *testing.T) {
+	at := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		reason  string
+		dropped int64
+		kind    string
+		want    string
+		notWant string
+	}{
+		{name: "the node's mark", reason: auditlog.LossWorkerStopped, want: "dropped=unknown"},
+		{name: "the node's mark of a worker killed in its last write (#2057)", reason: auditlog.LossWorkerKilledWriting, want: "dropped=unknown"},
+		{name: "a worker's own count", reason: auditlog.LossWorkerStopped, dropped: 3, want: "dropped=3", notWant: "dropped=unknown"},
+		{name: "an overflow with no count is no mark", reason: auditlog.LossOverflow, want: "egress", notWant: "dropped=unknown"},
+		// #2382: the node's mark of a worker whose sandboxes it cannot name.
+		{name: "the node's gap of a worker", kind: auditKindGap, reason: auditlog.LossWorkerStopped, want: "dropped=unknown"},
+		{name: "a node overflow gap with no count is no mark", kind: auditKindGap, reason: auditlog.LossOverflow, want: "gap", notWant: "dropped=unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kind := cmp.Or(tc.kind, auditKindEgress)
+			got := formatAuditRecord("node-a", auditlog.Event{Time: at, Kind: kind, Result: "success",
+				SandboxID: "sb-1", Reason: tc.reason, Dropped: tc.dropped})
+			if !strings.Contains(got, tc.want) || tc.notWant != "" && strings.Contains(got, tc.notWant) {
+				t.Fatalf("line = %s; want %q and not %q", got, tc.want, tc.notWant)
+			}
+		})
+	}
+	other := formatAuditRecord("node-a", auditlog.Event{Time: at, Kind: auditKindEgress, Result: "success", SandboxID: "sb-1", Destination: "example.com:443"})
+	if strings.Contains(other, "dropped=") {
+		t.Fatalf("a dial's line = %s; want no dropped=", other)
 	}
 }
 

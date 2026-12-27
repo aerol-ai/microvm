@@ -1,7 +1,7 @@
 // Package hostuser decides whether the uid and gid a sandbox process will
-// run as are a system user of their own: not root, no login shell, and in
-// no group that gives root rights. The V8 jail (internal/config,
-// internal/rootd) and the Firecracker jailer
+// run as are a system user of their own: not root, no login shell, in no
+// group that gives root rights, and no group of a user who can log in. The
+// V8 jail (internal/config, internal/rootd) and the Firecracker jailer
 // (internal/runtime/firecracker) use these same rules.
 //
 // All sandboxes of one runtime on a node share that user. Linux lets any
@@ -21,8 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -34,15 +36,24 @@ const (
 )
 
 // AdminGroups are the groups whose members can become root, or do as much
-// through a daemon (docker, lxd): sudo on Debian and Ubuntu, wheel on
-// Amazon Linux and Fedora, admin on older Ubuntu.
-var AdminGroups = map[string]bool{"root": true, "sudo": true, "wheel": true, "admin": true, "docker": true, "lxd": true}
+// through a daemon or a device: sudo on Debian and Ubuntu, wheel on Amazon
+// Linux and Fedora, admin on older Ubuntu; docker, lxd, libvirt and
+// incus-admin start a container or VM with the host's disks in it; disk
+// writes the host's block devices, so it can change any file.
+var AdminGroups = map[string]bool{
+	"root": true, "sudo": true, "wheel": true, "admin": true,
+	"docker": true, "lxd": true, "libvirt": true, "incus-admin": true, "disk": true,
+}
 
 // AdminGroupList names AdminGroups for an error message.
-const AdminGroupList = "root, sudo, wheel, admin, docker, lxd"
+const AdminGroupList = "root, sudo, wheel, admin, docker, lxd, libvirt, incus-admin, disk"
 
-// noLoginShells are the shells that refuse a login (by base name).
-var noLoginShells = map[string]bool{"nologin": true, "false": true, "true": true}
+// noLoginShells are the shells that refuse a login (by base name). sync,
+// halt and shutdown are the "shells" of the system accounts that Debian
+// (sync:x:4:65534:…:/bin/sync) and Red Hat (halt, shutdown) ship: a login
+// as them runs the command and ends, so they are no login users, and
+// their groups (65534, nogroup, for sync) are no login user's group.
+var noLoginShells = map[string]bool{"nologin": true, "false": true, "true": true, "sync": true, "halt": true, "shutdown": true}
 
 // Files names the user and group files to read.
 type Files struct {
@@ -87,11 +98,11 @@ func Read(f Files) (DB, error) {
 }
 
 // Problems lists why uid and gid are not a system user of their own:
-// root's ids, a gid that is an admin group, and for each user with that
-// uid, each admin group it is in (by its primary gid or as a member) and a
-// login shell. An empty shell is one: login(1) then runs /bin/sh. None
-// when they are a user of their own. A uid with no entry is one (the
-// Kubernetes chart's ids are).
+// root's ids, a gid that is an admin group or a login user's group, and
+// for each user with that uid, each admin group it is in (by its primary
+// gid or as a member) and a login shell. An empty shell is one: login(1)
+// then runs /bin/sh. None when they are a user of their own. A uid with no
+// entry is one (the Kubernetes chart's ids are).
 func (db DB) Problems(uid, gid int) []string {
 	var why []string
 	if uid == 0 {
@@ -100,10 +111,15 @@ func (db DB) Problems(uid, gid int) []string {
 	if gid == 0 {
 		why = append(why, "gid 0 is root's group")
 	}
+	adminGID := false
 	for _, g := range db.Groups {
 		if AdminGroups[g.Name] && g.GID == gid && gid != 0 {
 			why = append(why, fmt.Sprintf("gid %d is the %s group", gid, g.Name))
+			adminGID = true
 		}
+	}
+	if gid != 0 && !adminGID {
+		why = append(why, db.loginUsersOfGID(uid, gid)...)
 	}
 	for _, u := range db.Users {
 		if u.UID != uid || uid == 0 {
@@ -114,15 +130,146 @@ func (db DB) Problems(uid, gid int) []string {
 				why = append(why, fmt.Sprintf("uid %d is the user %s, in the %s group", uid, u.Name, g.Name))
 			}
 		}
-		if !noLoginShells[filepath.Base(u.Shell)] {
-			shell := u.Shell
-			if shell == "" {
-				shell = "/bin/sh (no shell set)"
-			}
-			why = append(why, fmt.Sprintf("uid %d is the user %s, with the login shell %s", uid, u.Name, shell))
+		if loginShell(u.Shell) {
+			why = append(why, fmt.Sprintf("uid %d is the user %s, with the login shell %s", uid, u.Name, shellName(u.Shell)))
 		}
 	}
 	return why
+}
+
+// loginUsersOfGID lists each user with a login shell, other than uid's own
+// (Problems names those), whose group gid is, by its primary gid or as a
+// member. A process with that gid reads and writes the files the user
+// keeps open to its group, and the user those it makes.
+func (db DB) loginUsersOfGID(uid, gid int) []string {
+	var why []string
+	for _, u := range db.Users {
+		if u.UID == uid || !loginShell(u.Shell) {
+			continue
+		}
+		if u.GID == gid {
+			why = append(why, fmt.Sprintf("gid %d is the group of the user %s, with the login shell %s", gid, u.Name, shellName(u.Shell)))
+			continue
+		}
+		for _, g := range db.Groups {
+			if g.GID == gid && g.Members[u.Name] {
+				why = append(why, fmt.Sprintf("gid %d is the %s group, which the user %s is in, with the login shell %s", gid, g.Name, u.Name, shellName(u.Shell)))
+				break
+			}
+		}
+	}
+	return why
+}
+
+// loginShell reports a shell that lets its user log in: anything but
+// nologin, false and true, the empty shell included.
+func loginShell(shell string) bool { return !noLoginShells[filepath.Base(shell)] }
+
+// shellName is shell for a message: login(1) runs /bin/sh for no shell.
+func shellName(shell string) string {
+	if shell == "" {
+		return "/bin/sh (no shell set)"
+	}
+	return shell
+}
+
+// V8JailName is the user and the group install.sh --with-isolate makes for
+// the V8 jail (scripts/install.sh, ISOLATE_JAIL_USER).
+const V8JailName = "sandboxd-isolate"
+
+// OtherNames lists who else on this host has uid or gid, by a name that is
+// not own: each user at uid, each group at gid, each user whose primary
+// group is gid, and each user the group at gid lists (#2363). Such an id is
+// something else's, such as the egress gateway's aerolvm-egress or the
+// mount tools' user, even when Problems finds nothing wrong with it. A
+// process that escapes as that uid could signal and trace that user's
+// processes; one in that gid could read the group's files, and the group's
+// users could open what is shared with gid. byUID says a user at uid is
+// among them. No entry, or own's, is none.
+func (db DB) OtherNames(uid, gid int, own string) (why []string, byUID bool) {
+	named := map[string]bool{own: true}
+	for _, u := range db.Users {
+		if u.UID == uid && !named[u.Name] {
+			why = append(why, fmt.Sprintf("uid %d is the user %s", uid, u.Name))
+			named[u.Name], byUID = true, true
+		}
+	}
+	for _, g := range db.Groups {
+		if g.GID == gid && g.Name != own {
+			why = append(why, fmt.Sprintf("gid %d is the %s group", gid, g.Name))
+		}
+	}
+	for _, u := range db.Users {
+		if u.GID == gid && !named[u.Name] {
+			why = append(why, fmt.Sprintf("gid %d is the primary group of the user %s", gid, u.Name))
+			named[u.Name] = true
+		}
+	}
+	for _, g := range db.Groups {
+		if g.GID != gid {
+			continue
+		}
+		for _, m := range slices.Sorted(maps.Keys(g.Members)) {
+			if !named[m] {
+				why = append(why, fmt.Sprintf("the %s group (gid %d) lists the user %s", g.Name, gid, m))
+				named[m] = true
+			}
+		}
+	}
+	return why, byUID
+}
+
+// OtherNamesHarm says what an escape could reach through the ids
+// OtherNames found: signal and trace only through a uid (byUID).
+func OtherNamesHarm(byUID bool) string {
+	if byUID {
+		return "An escaped workerd would run as that user or group, and could signal and trace its processes and read its files."
+	}
+	return "An escaped workerd would run in that group and could read its group's files, and that group's users could open every V8 group's run folder."
+}
+
+// Membership is how a user is in a group.
+type Membership struct {
+	// Words name the group and how, for a message: "the aerolvm group,
+	// which the user sandboxd is in".
+	Words string
+	// User is the user's name, Group the group's ("" when the gid has no
+	// group entry).
+	User, Group string
+	// Listed says the group lists the user by name; otherwise it is the
+	// user's primary group.
+	Listed bool
+}
+
+// GroupsOf maps each gid that a user at uid is in, by its primary gid or as
+// a member, to how (Membership). A process with one of these gids reads
+// what that user keeps readable to the group. A primary group is named
+// before a listing of the same gid. uid is a uid_t, as the root helper
+// reads sandboxd's: compared as int64, a uid past MaxInt32 never wraps
+// onto another user on a 32-bit build.
+func (db DB) GroupsOf(uid uint32) map[int]Membership {
+	in := map[int]Membership{}
+	for _, u := range db.Users {
+		if int64(u.UID) != int64(uid) {
+			continue
+		}
+		if _, ok := in[u.GID]; !ok {
+			m := Membership{Words: fmt.Sprintf("gid %d, the primary group of the user %s", u.GID, u.Name), User: u.Name}
+			for _, g := range db.Groups {
+				if g.GID == u.GID {
+					m.Words, m.Group = fmt.Sprintf("the %s group, the primary group of the user %s", g.Name, u.Name), g.Name
+					break
+				}
+			}
+			in[u.GID] = m
+		}
+		for _, g := range db.Groups {
+			if _, ok := in[g.GID]; !ok && g.Members[u.Name] {
+				in[g.GID] = Membership{Words: fmt.Sprintf("the %s group, which the user %s is in", g.Name, u.Name), User: u.Name, Group: g.Name, Listed: true}
+			}
+		}
+	}
+	return in
 }
 
 // FindUser is the user named name.

@@ -275,13 +275,20 @@ func (p *fakeProcess) Close() error          { p.closed = true; return nil }
 
 func TestStopEscalates(t *testing.T) {
 	Stop(nil, time.Millisecond)
+	if StopKilled(nil, time.Millisecond) {
+		t.Fatal("StopKilled(nil) says it killed")
+	}
 	polite := &fakeProcess{done: make(chan struct{}), exitOn: syscall.SIGTERM}
-	Stop(polite, time.Second)
+	if StopKilled(polite, time.Second) {
+		t.Fatal("a process that exits on SIGTERM was reported killed")
+	}
 	if len(polite.signals) != 1 || !polite.closed {
 		t.Fatalf("polite stop: signals %v closed %v", polite.signals, polite.closed)
 	}
 	stubborn := &fakeProcess{done: make(chan struct{}), exitOn: syscall.SIGKILL}
-	Stop(stubborn, 10*time.Millisecond)
+	if !StopKilled(stubborn, 10*time.Millisecond) {
+		t.Fatal("a process that outlived the grace was not reported killed")
+	}
 	if len(stubborn.signals) != 2 || stubborn.signals[1] != syscall.SIGKILL || !stubborn.closed {
 		t.Fatalf("stubborn stop: signals %v closed %v", stubborn.signals, stubborn.closed)
 	}
@@ -441,5 +448,36 @@ func TestRedirectOwnOutputForAStartElsewhere(t *testing.T) {
 	f, ok := cmd.Stdout.(*os.File)
 	if !ok || f.Name() != logPath || cmd.Stderr != cmd.Stdout {
 		t.Fatalf("stdout %v, stderr %v; want the log file", cmd.Stdout, cmd.Stderr)
+	}
+}
+
+// PIDCgroup and Exe read one process's cgroup v2 line and its exe link
+// (#2341: the stop of the WASM workers privilege mode single left).
+func TestPIDCgroupAndExe(t *testing.T) {
+	root := t.TempDir()
+	old := ProcRoot
+	ProcRoot = root
+	t.Cleanup(func() { ProcRoot = old })
+	dir := filepath.Join(root, "42")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cgroup"), []byte("1:name=systemd:/x\n0::/aerolvm-wasm\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/usr/local/bin/sandboxd (deleted)", filepath.Join(dir, "exe")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := PIDCgroup(42); err != nil || got != "/aerolvm-wasm" {
+		t.Fatalf("PIDCgroup = %q, %v", got, err)
+	}
+	if got, err := Exe(42); err != nil || got != "/usr/local/bin/sandboxd (deleted)" {
+		t.Fatalf("Exe = %q, %v", got, err)
+	}
+	if _, err := PIDCgroup(43); err == nil {
+		t.Fatal("PIDCgroup of a process that is not there")
+	}
+	if _, err := Exe(43); err == nil {
+		t.Fatal("Exe of a process that is not there")
 	}
 }

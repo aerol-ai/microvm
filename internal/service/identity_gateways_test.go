@@ -3,11 +3,13 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -176,7 +178,7 @@ func TestRemoteCellIdentity(t *testing.T) {
 	}
 	rec := c.st.published()
 	ids := 0
-	ks, _ := gw.dataRingKeySet()
+	ks, _ := gw.gatewayRootKeySet()
 	for _, raw := range rec.Entries {
 		if _, _, err := signedkey.Verify(ks, signedkey.UseCloudIdentity, raw); err == nil {
 			ids++
@@ -334,7 +336,7 @@ func TestCellAddedIdentityKeyRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, _ := cellRoot.RingSigningKey()
+	root := testRoot(cellRoot)
 	addedEntry, err := signedkey.Sign(root, signedkey.Entry{Use: signedkey.UseCloudIdentity, KeyID: rec.ID, Generation: 9, Public: &added.PublicKey})
 	if err != nil {
 		t.Fatal(err)
@@ -379,7 +381,7 @@ func TestSignIdentityAtGatewayChecksTheAnswer(t *testing.T) {
 	}
 	l, _ := c.secretIdentity()
 	pending, _ := l.State.IdentityKeys.Pending()
-	root, _ := c.ring.RingSigningKey()
+	root := c.cellRoot()
 	pendingPub, err := pending.PublicKey()
 	if err != nil {
 		t.Fatal(err)
@@ -454,13 +456,22 @@ func TestSignIdentityAtGatewayChecksTheAnswer(t *testing.T) {
 		t.Fatalf("the gateway's own answer: %+v, %v", again, err)
 	}
 
-	// A worker with no data ring checks nothing, so pushes nothing.
-	ring := c.worker.cipher
-	c.worker.cipher = nil
-	if _, err := c.sign(); !errors.Is(err, errIdentitySign) {
-		t.Fatalf("no data ring: %v", err)
+	// A worker that pins no root checks nothing, so pushes nothing
+	// (#2004): its data ring is no way around that.
+	file := c.worker.cfg.GatewayRootFile
+	c.worker.cfg.GatewayRootFile = ""
+	if _, err := c.sign(); !errors.Is(err, errIdentitySign) || !strings.Contains(err.Error(), errNoGatewayRoot.Error()) {
+		t.Fatalf("no root pinned: %v", err)
 	}
-	c.worker.cipher = ring
+	// Nor does a root file that lists another root.
+	if err := os.WriteFile(file+".other", []byte(gatewaysigner.FormatRoots([]ed25519.PublicKey{testRoot(newTestCipher(t)).Public().(ed25519.PublicKey)})), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.worker.cfg.GatewayRootFile = file + ".other"
+	if _, err := c.sign(); !errors.Is(err, errIdentitySign) || !strings.Contains(err.Error(), "key entry") {
+		t.Fatalf("another root pinned: %v", err)
+	}
+	c.worker.cfg.GatewayRootFile = file
 	// No way to a gateway at all.
 	c.worker.AttachCluster(cluster.NewNoop("wkr-1", "http://wkr-1", ""))
 	if _, err := c.sign(); !errors.Is(err, errIdentitySign) || !errors.Is(err, errGatewayIdentityOff) {
@@ -528,12 +539,6 @@ func TestSignIdentityTokenAtGatewayRefusals(t *testing.T) {
 	if _, err := bare.SignIdentityTokenAtGatewayFor(ctx, "wkr-1", cluster.JoinRoleWorker, req("sb-1")); !errors.Is(err, errGatewayIdentityOff) {
 		t.Fatalf("a signer that has read nothing: %v", err)
 	}
-	ring := gw.cipher
-	gw.cipher = nil
-	if _, err := gw.SignIdentityTokenAtGatewayFor(ctx, "wkr-1", cluster.JoinRoleWorker, req("sb-1")); !errors.Is(err, errGatewayIdentityOff) {
-		t.Fatalf("no data ring for the entry: %v", err)
-	}
-	gw.cipher = ring
 	// The entry sent is the named key's, never the first one listed, and
 	// a key with no entry has none.
 	set, err := gw.gatewaySigner().IdentityKeys()
@@ -541,10 +546,18 @@ func TestSignIdentityTokenAtGatewayRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	next, _ := set.Pending()
-	ks, err := gw.dataRingKeySet()
+	ks, err := gw.gatewayRootKeySet()
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A node that pins no root names no entry (#2004): never one the data
+	// ring would check.
+	file := c.worker.cfg.GatewayRootFile
+	c.worker.cfg.GatewayRootFile = ""
+	if _, err := c.worker.identityKeyEntry(gw.gatewaySigner(), next.ID); !errors.Is(err, errNoGatewayRoot) {
+		t.Fatalf("an entry with no root pinned: %v", err)
+	}
+	c.worker.cfg.GatewayRootFile = file
 	raw, err := gw.identityKeyEntry(gw.gatewaySigner(), next.ID)
 	if err != nil {
 		t.Fatal(err)

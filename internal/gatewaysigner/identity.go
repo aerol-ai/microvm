@@ -106,6 +106,8 @@ func publicIdentity(set cloudidentity.KeySet) cloudidentity.KeySet {
 // and the pass handles it within a pass interval. Keys owed a rekey wait
 // for a gateway that keeps them, or for room under the key bound.
 func (g *Signer) RotateIdentity(ctx context.Context, ifActive string) (set cloudidentity.KeySet, rotated bool, err error) {
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.identityLead == 0 {
@@ -183,6 +185,10 @@ func (g *Signer) rotateIdentityLocked(ctx context.Context, want *string) (cloudi
 		return cloudidentity.KeySet{}, false, false, fmt.Errorf("gateway signer: identity rotation: %w", err)
 	}
 	st.IdentityKeys = &set
+	// Every version 5 state has a root (made.go change).
+	if st, _, err = st.withRoot(now, g.random()); err != nil {
+		return cloudidentity.KeySet{}, false, false, err
+	}
 	st.Version, st.Generation = StateVersion, l.State.Generation+1
 	if retry, err := g.write(ctx, l, st, ""); err != nil {
 		return cloudidentity.KeySet{}, false, retry, err

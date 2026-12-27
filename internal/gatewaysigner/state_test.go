@@ -47,6 +47,7 @@ func goodState() State {
 			{ID: TokenKeyIDBit | 1, Seed: key(7), Created: 1_800_000_000, NotAfter: 1_800_090_000},
 			{ID: TokenKeyIDBit | 2, Seed: key(8), Created: 1_800_080_000},
 		},
+		Root: &RootKey{Seed: key(40), Created: 1_800_000_000},
 	}
 }
 
@@ -177,7 +178,7 @@ func TestOpenRefuses(t *testing.T) {
 // what this build knows, so it can sign; never sealed again by this build.
 func TestNewerState(t *testing.T) {
 	ring := dataRing(t)
-	plain := fmt.Sprintf(`{"version":%d,"generation":3,"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"future":{"keys":[]}}`, StateVersion+1)
+	plain := fmt.Sprintf(`{"version":%d,"generation":3,"root":{"seed":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg=","created":1800000000},"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"future":{"keys":[]}}`, StateVersion+1)
 	sealed, err := ring.EncryptWithAAD([]byte(plain), stateAAD(testWhere))
 	if err != nil {
 		t.Fatal(err)
@@ -243,7 +244,7 @@ func TestOpenKnownAnswer(t *testing.T) {
 	}
 	got, keyID, err := Open(dataRing(t), testWhere, sealed)
 	want := goodState()
-	want.Version = 1
+	want.Version, want.Root = 1, nil
 	if err != nil || keyID != 0 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Open(known answer) = %+v, %d, %v", got, keyID, err)
 	}
@@ -430,7 +431,7 @@ func TestValidateRefusesVersion2(t *testing.T) {
 func TestVersion1StateOpens(t *testing.T) {
 	ring := dataRing(t)
 	v1 := goodState()
-	v1.Version = 1
+	v1.Version, v1.Root = 1, nil
 	plain, err := json.Marshal(v1)
 	if err != nil {
 		t.Fatal(err)
@@ -446,7 +447,16 @@ func TestVersion1StateOpens(t *testing.T) {
 	if _, _, err := Seal(ring, testWhere, got); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("Seal of version 1 = %v, want ErrInvalid", err)
 	}
+	// This build's version needs a root (#2004): every write adds one
+	// (State.withRoot).
 	got.Version = StateVersion
+	if _, _, err := Seal(ring, testWhere, got); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Seal as version %d with no root = %v, want ErrInvalid", StateVersion, err)
+	}
+	got, added, err := got.withRoot(time.Unix(1_800_000_000, 0), bytes.NewReader(key(40)))
+	if err != nil || !added {
+		t.Fatalf("withRoot = %v, %v", added, err)
+	}
 	if _, _, err := Seal(ring, testWhere, got); err != nil {
 		t.Fatalf("Seal as version %d: %v", StateVersion, err)
 	}
@@ -542,9 +552,9 @@ func TestOpenGoldenJSON(t *testing.T) {
 		`"approval":"c2lnbmVkIGFwcHJvdmFs","helm_sha256":"DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw="},` +
 		`"revoked":{"tok_0123456789ab":1810000000,"tok_ba9876543210":1820000000}}`
 	wantV1 := goodState()
-	wantV1.Version = 1
+	wantV1.Version, wantV1.Root = 1, nil
 	wantV2 := goodStateV2()
-	wantV2.Version = 2
+	wantV2.Version, wantV2.Root = 2, nil
 	// Version 4 adds the revoked list's log, the made list, a rolled-back
 	// Secret's reset and the last approval-key rotation; v3's fields have
 	// their own literal (identity_test.go).
@@ -553,7 +563,7 @@ func TestOpenGoldenJSON(t *testing.T) {
 		`"approval_rotated":{"generation":3,"at":1800050000,"revoked":{"version":7,"tag":77}}`
 	v4 := `{"version":4,` + strings.TrimSuffix(strings.TrimPrefix(v2, `{"version":2,`), `}`) + `,` + log + `}`
 	wantV4 := goodStateV2()
-	wantV4.Version = 4
+	wantV4.Version, wantV4.Root = 4, nil
 	wantV4.RevokedLog = []RevokedChange{
 		{RevokedMark: RevokedMark{Version: 7, Tag: 77}},
 		{RevokedMark: RevokedMark{Version: 8, Tag: 88}, IDs: []string{"tok_ba9876543210"}},
@@ -561,11 +571,16 @@ func TestOpenGoldenJSON(t *testing.T) {
 	wantV4.Made = map[string]int64{"tok_00000000000a": 1_830_000_000}
 	wantV4.ResetPending = 4
 	wantV4.ApprovalRotated = &ApprovalRotated{Generation: 3, At: 1_800_050_000, Revoked: RevokedMark{Version: 7, Tag: 77}}
+	// Version 5 adds the root (#2004).
+	const root = `"root":{"seed":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg=","created":1800000000}`
+	v5 := `{"version":5,` + strings.TrimSuffix(strings.TrimPrefix(v4, `{"version":4,`), `}`) + `,` + root + `}`
+	wantV5 := wantV4.clone()
+	wantV5.Version, wantV5.Root = 5, &RootKey{Seed: key(40), Created: 1_800_000_000}
 	ring := dataRing(t)
 	for name, tc := range map[string]struct {
 		plain string
 		want  State
-	}{"version 1": {v1, wantV1}, "version 2": {v2, wantV2}, "version 4": {v4, wantV4}} {
+	}{"version 1": {v1, wantV1}, "version 2": {v2, wantV2}, "version 4": {v4, wantV4}, "version 5": {v5, wantV5}} {
 		sealed, err := ring.EncryptWithAAD([]byte(tc.plain), stateAAD(testWhere))
 		if err != nil {
 			t.Fatal(err)
@@ -576,22 +591,22 @@ func TestOpenGoldenJSON(t *testing.T) {
 		}
 	}
 	// And this build writes those names: a state sealed here is the
-	// version 2 literal under this build's version, field for field (the
-	// later version's fields are empty, so none is written).
+	// version 2 literal and the root under this build's version, field for
+	// field (version 4's fields are empty, so none is written).
 	sealed, _, err := Seal(ring, testWhere, goodStateV2())
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := fmt.Sprintf(`{"version":%d,`, StateVersion) + strings.TrimPrefix(v2, `{"version":2,`)
+	want := fmt.Sprintf(`{"version":%d,`, StateVersion) + strings.TrimSuffix(strings.TrimPrefix(v2, `{"version":2,`), `}`) + `,` + root + `}`
 	plain, _, err := ring.OpenWithKeyID(sealed, stateAAD(testWhere))
 	if err != nil || string(plain) != want {
 		t.Fatalf("Seal wrote:\n%s\nwant:\n%s\n(%v)", plain, want, err)
 	}
-	// The log and the made list, written: the version 4 literal.
-	if sealed, _, err = Seal(ring, testWhere, wantV4); err != nil {
+	// The log, the made list and the root, written: the version 5 literal.
+	if sealed, _, err = Seal(ring, testWhere, wantV5); err != nil {
 		t.Fatal(err)
 	}
-	if plain, _, err = ring.OpenWithKeyID(sealed, stateAAD(testWhere)); err != nil || string(plain) != v4 {
-		t.Fatalf("Seal wrote:\n%s\nwant:\n%s\n(%v)", plain, v4, err)
+	if plain, _, err = ring.OpenWithKeyID(sealed, stateAAD(testWhere)); err != nil || string(plain) != v5 {
+		t.Fatalf("Seal wrote:\n%s\nwant:\n%s\n(%v)", plain, v5, err)
 	}
 }

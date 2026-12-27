@@ -37,6 +37,7 @@ var reviewedDestroySandboxCallers = map[string]scopeUse{
 	"pkg/api/clustercreate/clustercreate.go RollbackLocalCreate":          {1, whyCreateUndo + ": the cluster create's rollback"},
 	"pkg/api/clustercreate/overlap.go retractReservedCreate":              {1, whyCreateUndo + ": an overlap create's retract"},
 	"pkg/api/clustercreate/overlap.go retractFailedPromote":               {1, whyCreateUndo + ": an overlap create's retract after a failed promote"},
+	"pkg/api/clustercreate/reservation_renew.go retractLostReservation":   {1, whyCreateUndo + ": an overlap create's retract after the leader refused its renew"},
 }
 
 // TestDestroySandboxCallersAreLocalDecisions is the round-4 review's

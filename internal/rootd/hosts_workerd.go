@@ -11,6 +11,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/rootd/rootdpb"
 	"github.com/aerol-ai/microvm/internal/rootpolicy"
+	"github.com/aerol-ai/microvm/pkg/hostproc"
 	"github.com/aerol-ai/microvm/pkg/isolate"
 )
 
@@ -46,10 +47,13 @@ type workerdHosts struct {
 	// groups lists the jails there are (the jail's Groups); tests stand
 	// one in.
 	groups func() ([]string, error)
+	// dropSafe is hostproc.CheckDropSafe; tests stand it in.
+	dropSafe func() error
 }
 
 func newWorkerdHosts(c *WorkerdHostsConfig, logPath string) *workerdHosts {
-	w := &workerdHosts{jail: c.Jail, pidsMax: c.PidsMax, logPath: logPath, maxJails: c.MaxJails, making: map[string]bool{}}
+	w := &workerdHosts{jail: c.Jail, pidsMax: c.PidsMax, logPath: logPath, maxJails: c.MaxJails, making: map[string]bool{},
+		dropSafe: hostproc.CheckDropSafe}
 	w.groups = w.jail.Groups
 	w.prepareBase = w.jail.PrepareBase
 	w.checkBase = func(dir string) error {
@@ -147,6 +151,13 @@ func (w *workerdHosts) reserveJail(id string) (done func(), err error) {
 }
 
 func (w *workerdHosts) command(_ context.Context, id string, _ *rootdpb.SpawnHostRequest) (*exec.Cmd, func(), error) {
+	// A jailed workerd takes fs.suid_dumpable as its dumpability for its
+	// whole life (pkg/isolate jailWorkerdMode). The shim reads it too, but
+	// asked here the create gets the reason, not a workerd that exited;
+	// sandboxd's boot check may be from before a change.
+	if err := w.dropSafe(); err != nil {
+		return nil, nil, &fileError{code: codes.FailedPrecondition, msg: "root helper: no V8 group starts: " + err.Error()}
+	}
 	if !w.jail.Prepared(id) {
 		return nil, nil, &fileError{code: codes.FailedPrecondition,
 			msg: fmt.Sprintf("root helper: V8 group %s has no jail; PrepareHost first", id)}

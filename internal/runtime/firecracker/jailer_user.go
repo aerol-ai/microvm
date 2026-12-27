@@ -49,8 +49,8 @@ const JailerUserFix = "make a system user for it and point sandboxd at that user
 	"install.sh --with-firecracker and Ansible's configure-ops.yml do this for you"
 
 // CheckJailerUser refuses a jailer user that is not one of its own: root or
-// root's group, sandboxd's own user, a user with a login shell, or a user
-// or group that is (or is in) an admin group. A uid with no entry in the
+// root's group, sandboxd's own user, a user with a login shell, a user or
+// group that is (or is in) an admin group, or a login user's group. A uid with no entry in the
 // user file is a user of its own (the Kubernetes chart's 990 is one). The
 // error names the settings and how to fix them. sandboxd runs it in split,
 // where it makes no user; in single it runs EnsureJailerUser.
@@ -141,6 +141,6 @@ func jailerUserProblems(c JailerUserCheck, db hostuser.DB) []string {
 func jailerUserRefusal(c JailerUserCheck, why []string) error {
 	return fmt.Errorf("firecracker: SB_JAILER_UID=%d SB_JAILER_GID=%d: %s. The jailer runs every VM as this user, "+
 		"so it must be a system user of its own: not root or sandboxd's user, no login shell, "+
-		"and not in a group that gives root rights (%s). To fix it, %s",
+		"not in a group that gives root rights (%s), and no group of a user who can log in. To fix it, %s",
 		c.UID, c.GID, strings.Join(why, "; "), hostuser.AdminGroupList, JailerUserFix)
 }

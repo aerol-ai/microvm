@@ -290,24 +290,30 @@ func TestEKSBankShardAndAdmitVerdicts(t *testing.T) {
 }
 
 // realHelm is a Helm of 3.8 or later, by absolute path (the stubs put a
-// fake helm first on PATH), or the test is skipped.
+// fake helm first on PATH), or the test is skipped. With
+// AEROLVM_CHART_TOOLS=require (a CI step that installs Helm) a missing or
+// old Helm fails the test instead, so the step cannot pass on a skip.
 func realHelm(t *testing.T) string {
 	t.Helper()
+	skip := t.Skipf
+	if os.Getenv("AEROLVM_CHART_TOOLS") == "require" {
+		skip = t.Fatalf
+	}
 	h := os.Getenv("HELM")
 	if h == "" {
 		h = "helm"
 	}
 	p, err := exec.LookPath(h)
 	if err != nil {
-		t.Skip("helm not available (set HELM)")
+		skip("helm not available (set HELM)")
 	}
 	out, _ := exec.Command(p, "version", "--short").Output()
 	m := regexp.MustCompile(`v3\.(\d+)`).FindSubmatch(out)
 	if m == nil {
-		t.Skipf("helm %q is not 3.x", out)
+		skip("helm %q is not 3.x", out)
 	}
 	if n, _ := strconv.Atoi(string(m[1])); n < 8 {
-		t.Skipf("helm %s is older than 3.8", out)
+		skip("helm %s is older than 3.8", out)
 	}
 	p, _ = filepath.Abs(p)
 	return p

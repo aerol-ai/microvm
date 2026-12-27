@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ed25519"
+	"errors"
 	"log/slog"
 	"net/http/httptest"
 	"reflect"
@@ -529,6 +530,146 @@ func TestRecordGateFailsClosedUntilItCanCheck(t *testing.T) {
 	}
 }
 
+// "Could not check" never reads as "this token is bad" (#2004 lab, retry
+// 1: a new remote cell's worker, its mount not yet holding the gateways'
+// root, answered 401 to a good token for about a minute). A record the
+// gate could not check (no_keys, no_revoked_list) is refused as stale:
+// 503, retry, on every route and on a forwarded call's catch-up. It is
+// still refused and still counted, so SandboxdTokenRecordsUnchecked still
+// fires. A record that is bad, or revoked by a list the node holds, keeps
+// its 401. Once the node can check, a good token is taken and a token the
+// first list revokes gets 401: in the window it is 503, never 200.
+func TestRecordGateUncheckedIsRetryable(t *testing.T) {
+	key := approvalKey(1)
+	const (
+		taken = iota
+		stale
+		refused
+	)
+	cases := []struct {
+		name string
+		// haveKeys: an approval key read. noList: no revoked list read.
+		// revokedHeld: the list read names the token.
+		haveKeys, noList, revokedHeld bool
+		record                        string // "", "unsigned" or "broken"
+		perm                          controlplane.Permission
+		// forwarded: a peer forwarded the call. late: the record reaches
+		// the copy only with the catch-up poll.
+		forwarded, late bool
+		want            int
+		reason          string // the refusal counted
+		catchUp         catchUpCounts
+		// then: the node can check (a key and a list read; with
+		// listRevokes the list names the token), and the next call gets
+		// thenWant.
+		listRevokes bool
+		thenWant    int
+	}{
+		{name: "no approval key: a good token is 503", noList: true, want: stale, reason: RecordRefusedNoKeys, thenWant: taken},
+		{name: "a key but no revoked list: a good token is 503", haveKeys: true, noList: true, want: stale, reason: RecordRefusedNoRevokedList, thenWant: taken},
+		{name: "no revoked list yet, a token the first list revokes: 503, then 401, never 200", haveKeys: true, noList: true, want: stale, reason: RecordRefusedNoRevokedList, listRevokes: true, thenWant: refused},
+		{name: "no approval key, a list that revokes it: 401", revokedHeld: true, want: refused, reason: RecordRefusedRevoked},
+		{name: "no approval key, an unsigned record: 401", noList: true, record: "unsigned", want: refused, reason: RecordRefusedUnsigned},
+		{name: "a key and a list: a broken signature is 401", haveKeys: true, record: "broken", want: refused, reason: RecordRefusedSignature},
+		{name: "metrics.read, no approval key: 503, not a stale accept", noList: true, perm: controlplane.PermMetricsRead, want: stale, reason: RecordRefusedNoKeys, thenWant: taken},
+		{name: "forwarded, held but not checkable: 503 with no poll", noList: true, forwarded: true, want: stale, reason: RecordRefusedNoKeys, thenWant: taken},
+		{name: "forwarded, the record comes with the catch-up poll and cannot be checked: 503", noList: true, forwarded: true, late: true, want: stale, reason: RecordRefusedNoKeys,
+			catchUp: catchUpCounts{ok: 1, unchecked: 1}, thenWant: taken},
+		{name: "forwarded, a broken record comes with the catch-up poll: 401", haveKeys: true, record: "broken", forwarded: true, late: true, want: refused, reason: RecordRefusedSignature,
+			catchUp: catchUpCounts{ok: 1, unknown: 1}},
+		{name: "a key and a list: a good token is taken", haveKeys: true, want: taken},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := &fakeRecordKeys{cells: []string{testCell}, noList: tc.noList}
+			if tc.haveKeys {
+				keys.setKeys(t, 1, key.Public())
+			}
+			tok, rec := signedMint(t, key, testCell, "ci")
+			switch tc.record {
+			case "unsigned":
+				tok, rec = mint(t, "plain", "payments", controlplane.RoleRunner)
+			case "broken":
+				rec.Signed = bytes.Clone(rec.Signed)
+				rec.Signed[len(rec.Signed)-1] ^= 1
+			}
+			if tc.revokedHeld {
+				keys.revoke(rec.ID)
+			}
+			feed := newFakeFeed()
+			if !tc.late {
+				rec = feed.put(rec)
+			}
+			clock := &sleepClock{mirrorClock: mirrorClock{now: testNow}}
+			var logs bytes.Buffer
+			m := NewTokenMirror(feed, MirrorConfig{Now: clock.Now, Sleep: clock.Sleep, CatchUpWait: time.Second, RecordKeys: keys,
+				Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			mustSync(t, m)
+			if tc.late {
+				feed.put(rec)
+			}
+			a := NewTokenAuthenticator(m, nil).CatchUpOnForward(testForwarded)
+			a.now = clock.Now
+			perm := tc.perm
+			if perm == "" {
+				perm = controlplane.PermSandboxWrite
+			}
+			call := func() error {
+				r := httptest.NewRequest("POST", "/v1/sandboxes", nil)
+				r = r.WithContext(controlplane.ContextWithRoutePermission(r.Context(), perm))
+				if tc.forwarded {
+					r.Header.Set(testForwardHeader, "1")
+				}
+				_, matched, err := a.Authenticate(r, tok.Plaintext())
+				if !matched {
+					t.Fatal("an avm_ bearer is always matched")
+				}
+				return err
+			}
+			check := func(when string, err error, want int) {
+				t.Helper()
+				switch want {
+				case taken:
+					if err != nil {
+						t.Fatalf("%s: err = %v, want the token taken", when, err)
+					}
+				case stale:
+					if !errors.Is(err, controlplane.ErrIdentityStale) {
+						t.Fatalf("%s: err = %v, want ErrIdentityStale (503)", when, err)
+					}
+				default:
+					wantReason(t, err, controlplane.RejectUnknownOrRevoked)
+				}
+			}
+			before, counts := refusedCount(tc.reason), readCatchUpCounts()
+			check("first call", call(), tc.want)
+			if got := refusedCount(tc.reason) - before; tc.reason != "" && got < 1 {
+				t.Fatalf("%s counted %d times, want at least once (the alert reads it)", tc.reason, got)
+			}
+			if got := readCatchUpCounts().minus(counts); got != tc.catchUp {
+				t.Fatalf("catch-up metrics moved by %+v, want %+v", got, tc.catchUp)
+			}
+			if outage := uncheckedReason(tc.reason); outage && !strings.Contains(logs.String(), "SandboxdTokenRecordsUnchecked") {
+				t.Fatalf("no outage log line:\n%s", logs.String())
+			}
+			if tc.want != stale {
+				return
+			}
+			keys.setKeys(t, 2, key.Public())
+			keys.mu.Lock()
+			keys.noList = false
+			keys.mu.Unlock()
+			if tc.listRevokes {
+				keys.revoke(rec.ID)
+			}
+			if tc.late {
+				mustSync(t, m)
+			}
+			check("once the node can check", call(), tc.thenWant)
+		})
+	}
+}
+
 // A stale copy still answers (a stale metrics read takes it), so the gate
 // runs on it too: an unsigned record is not found there either (review
 // P3-33).
@@ -598,7 +739,18 @@ func TestRecordGateCacheComparesEveryField(t *testing.T) {
 		m.mu.Lock()
 		m.rows[rec.ID] = changed
 		m.mu.Unlock()
-		if _, found, _ := m.LookupToken(rec.ID); found {
+		_, found, _ := m.LookupToken(rec.ID)
+		if f.Name == "FirstUsedAt" {
+			// The cell writes the first use after the gateway signed
+			// (#2309), so it is not in the signature: the record is
+			// checked again, and passes.
+			m.gate.mu.Lock()
+			checked := m.gate.verdicts[rec.ID].rec
+			m.gate.mu.Unlock()
+			if !found || !checked.FirstUsedAt.Equal(changed.FirstUsedAt) {
+				t.Errorf("a record with another first use: found %v, checked again %v", found, checked.FirstUsedAt.Equal(changed.FirstUsedAt))
+			}
+		} else if found {
 			t.Errorf("a record with another %s under its version took the cached verdict", f.Name)
 		}
 		m.mu.Lock()

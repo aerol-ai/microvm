@@ -71,6 +71,14 @@ func TestApplyVerdictCarriesReservationAndNameConflicts(t *testing.T) {
 			sentinel: ErrRestoredRowFrozen,
 		},
 		{
+			// A renew the leader holds back until every server applies it
+			// (gateFenceFields): the target keeps its create running.
+			name:     "reservation renew unavailable",
+			err:      ErrReservationRenewUnavailable,
+			wantCode: http.StatusConflict,
+			sentinel: ErrReservationRenewUnavailable,
+		},
+		{
 			name:     "superseded still carried",
 			err:      fmt.Errorf("%w: template/worker-a", ErrArtifactCatalogSuperseded),
 			wantCode: http.StatusConflict,
@@ -134,6 +142,8 @@ func TestAgentControlPlaneCarriesReservationAndNameConflicts(t *testing.T) {
 		{"spec version", "cluster: fsm apply: " + ErrSpecVersionConflict.Error() + ": sb-x is at version 12, the write was based on 9", ErrSpecVersionConflict},
 		// A worker's forward of a move of a row a restore froze.
 		{"restored row frozen", "cluster: fsm apply: " + ErrRestoredRowFrozen.Error() + ": sb-x", ErrRestoredRowFrozen},
+		// A worker's renew that the leader holds back (gateFenceFields).
+		{"reservation renew unavailable", ErrReservationRenewUnavailable.Error(), ErrReservationRenewUnavailable},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

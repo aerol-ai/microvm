@@ -5,15 +5,18 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
 	wasmpool "github.com/aerol-ai/microvm/internal/pool/wasm"
+	wasmruntime "github.com/aerol-ai/microvm/internal/runtime/wasm"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/wasm/worker"
 	"github.com/aerol-ai/microvm/pkg/wasmmod"
 )
 
@@ -253,6 +256,88 @@ func TestWireWasmRuntime_RegistrationNotesWarmPool(t *testing.T) {
 		}
 	}
 	t.Fatalf("registered module missing from pool targets %v", pool.ListTargets())
+}
+
+// TestWireWasmRuntime_WorkerEndReachesTheGapSink (#2379 review): the
+// wiring is the only place the driver learns where to mark a worker's
+// undrained end. A worker Destroy had to kill leaves one worker_stopped
+// mark, with no count, in the service's audit log.
+func TestWireWasmRuntime_WorkerEndReachesTheGapSink(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	svc := service.New(config.Config{EgressAttributionEnabled: true}, testLogger(), st, nil, nil, nil, nil, nil, nil)
+	sink := &gapAuditSink{}
+	svc.UseAuditSinkForTest(sink)
+	var driver *wasmruntime.Driver
+	wasmDriverTestHook = func(d *wasmruntime.Driver) { driver = d }
+	t.Cleanup(func() { wasmDriverTestHook = nil })
+	_ = wireWasmRuntime(ctx, config.Config{WasmRunDir: t.TempDir(), WasmModulesDir: t.TempDir()}, testLogger(), svc, st, nil)
+	if driver == nil {
+		t.Fatal("wireWasmRuntime never handed over its driver")
+	}
+	// The wired supervisor starts real workers; this one only ends them,
+	// the way Stop ends a worker that outlived the grace.
+	driver.SetWorkerSupervisor(&killingSupervisor{})
+	if err := driver.Destroy(ctx, &models.Sandbox{ID: "sb-gap"}); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+	marks := sink.list()
+	if len(marks) != 1 {
+		t.Fatalf("audit records %+v, want one worker_stopped mark", marks)
+	}
+	if m := marks[0]; m.SandboxID != "sb-gap" || m.Kind != "egress" || m.Reason != "worker_stopped" || m.Dropped != 0 {
+		t.Fatalf("mark = %+v", m)
+	}
+	// The wiring also has the marks the driver still owes written before
+	// the log closes (#2057), once, with this service and this driver.
+	// Destroy wrote this sandbox's already, so none is owed.
+	closes := 0
+	prevAtClose := wasmGapMarksAtClose
+	wasmGapMarksAtClose = func(s *service.Service, d *wasmruntime.Driver) {
+		closes++
+		if s != svc || d != driver {
+			t.Errorf("the close hook got another service or driver")
+		}
+		prevAtClose(s, d)
+	}
+	t.Cleanup(func() { wasmGapMarksAtClose = prevAtClose })
+	svc.CloseSecretAuditSink()
+	if closes != 1 {
+		t.Fatalf("the close hook ran %d times, want 1: the marks owed at a close would be lost", closes)
+	}
+	if n := len(sink.list()); n != 1 {
+		t.Fatalf("%d audit records after the close, want the 1 mark: none was owed", n)
+	}
+}
+
+// gapAuditSink keeps the audit records the service writes.
+type gapAuditSink struct {
+	mu     sync.Mutex
+	events []service.SecretAuditEvent
+}
+
+func (s *gapAuditSink) Emit(ev service.SecretAuditEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, ev)
+}
+
+func (s *gapAuditSink) list() []service.SecretAuditEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]service.SecretAuditEvent(nil), s.events...)
+}
+
+// killingSupervisor reports every Stop as a worker it had to kill.
+type killingSupervisor struct {
+	observe func(key string, end worker.WorkerEnd)
+}
+
+func (k *killingSupervisor) SetEndObserver(f func(key string, end worker.WorkerEnd)) { k.observe = f }
+func (k *killingSupervisor) Ensure(context.Context, string, string) error            { return nil }
+func (k *killingSupervisor) Stop(key string) error {
+	k.observe(key, worker.WorkerEndKilled)
+	return nil
 }
 
 func TestWireWasmRuntime_NilStoreSkipsCatalogue(t *testing.T) {

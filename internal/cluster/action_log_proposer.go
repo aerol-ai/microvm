@@ -43,7 +43,9 @@ type changeOrigin struct {
 // proposerOp reports whether op is a delete the change feeds serve with
 // its proposer.
 func proposerOp(op opCode) bool {
-	return op == opDelete || op == opBeginDelete || op == opDeleteAPIToken
+	// A token's first use deletes a renewal's old token
+	// (fsm_token_first_use.go).
+	return op == opDelete || op == opBeginDelete || op == opDeleteAPIToken || op == opMarkAPITokenFirstUse
 }
 
 // changeOriginOf is the origin the change rings keep for cmd, applied at

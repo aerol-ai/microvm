@@ -151,6 +151,12 @@ func nodeNotes(n reviewNode, witnessed bool) string {
 	if n.UnreachedBatches > 0 {
 		notes = append(notes, fmt.Sprintf("%d re-sent or overlapping %s", n.UnreachedBatches, plural(int64(n.UnreachedBatches), "batch", "batches")))
 	}
+	if n.PossibleGaps > 0 {
+		// One mark per sandbox a worker served, at most one a minute: a
+		// count of marks, not of workers.
+		notes = append(notes, fmt.Sprintf("%d worker_stopped or worker_killed_writing %s: a WASM worker ended without writing all the egress records it held; records may be missing, count unknown",
+			n.PossibleGaps, plural(n.PossibleGaps, "mark", "marks")))
+	}
 	for _, w := range n.Warnings {
 		// The no-witness caveat is said once, in the header.
 		if !witnessed && strings.HasPrefix(w, "no witness given") {
@@ -365,6 +371,9 @@ func writeAccessReviewCSV(w io.Writer, r accessReview) {
 	for _, n := range r.Nodes {
 		detail := fmt.Sprintf("result=%s; evidence_from=%s; evidence_to=%s; batches=%d; api_read_records=%s; records_lost=%d",
 			n.Result, stamp(n.EvidenceFrom), stamp(n.EvidenceTo), n.ExportBatches, n.ReadRecords, n.Lost)
+		if n.PossibleGaps > 0 {
+			detail += "; possible_gaps=" + strconv.FormatInt(n.PossibleGaps, 10)
+		}
 		if n.IdentityHash != "" {
 			detail += "; identity_file_hash=" + n.IdentityHash
 		}

@@ -143,14 +143,18 @@ type orchestratorLink struct {
 // newOrchestratorLink builds the orchestrator end before gossip starts, so
 // the member index merges the witness from its first refresh. It listens
 // in listenLink, once New has set everything a stream handler reads.
-func (c *Cluster) newOrchestratorLink(cfg config.Config, ct *ClusterTLS, logger *slog.Logger) (*orchestratorLink, error) {
+// witness is nil except in tests (withLinkWitness).
+func (c *Cluster) newOrchestratorLink(cfg config.Config, ct *ClusterTLS, logger *slog.Logger, witness *linkWitness) (*orchestratorLink, error) {
 	if cfg.ClusterLinkListenAddr == "" {
 		return nil, nil
 	}
 	if ct == nil || c.internalServer == nil || c.internalClient == nil {
 		return nil, errors.New("SB_CLUSTER_LINK_LISTEN needs cluster TLS (SB_CLUSTER_TLS_DIR)")
 	}
-	l := &orchestratorLink{witness: newLinkWitness()}
+	if witness == nil {
+		witness = newLinkWitness()
+	}
+	l := &orchestratorLink{witness: witness}
 	l.witness.removed = c.nodeRemoved
 	srv, err := NewLinkServer(LinkServerConfig{
 		TLS:       ct,

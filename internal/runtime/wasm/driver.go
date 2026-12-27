@@ -33,7 +33,22 @@ type Driver struct {
 	net                   *networkGateway
 	warmPool              WarmPool
 	stateKV               statekv.Store
-	auditCapabilityIssuer func(sandboxID string) (capability, incarnationID string, err error)
+	auditCapabilityIssuer func(sandboxID string, ttl time.Duration) (capability, incarnationID string, err error)
+	// The egress audit capabilities handed to workers (audit_refresh.go):
+	// auditCaps is each sandbox's last one, auditSockets what is known of a
+	// worker's support for a new one while it runs. auditMu guards both;
+	// auditRefreshMu runs one refresh pass at a time; auditFirstPass is set
+	// when the first has run. auditNow, auditRefreshEvery and
+	// auditRetryEvery stand in for the clock, the day and the retry wait in
+	// tests.
+	auditMu           sync.Mutex
+	auditCaps         map[string]auditCapState
+	auditSockets      map[string]auditSocketState
+	auditRefreshMu    sync.Mutex
+	auditFirstPass    atomic.Bool
+	auditNow          func() time.Time
+	auditRefreshEvery time.Duration
+	auditRetryEvery   time.Duration
 	// waitListenReady overrides guest TCP readiness polling (tests).
 	waitListenReady func(host string, port int) error
 
@@ -78,6 +93,26 @@ type Driver struct {
 
 	mu   sync.Mutex
 	byID map[string]*sandboxInstance
+	// workerGap marks a possible gap under a sandbox whose worker ended
+	// without writing the egress records it held; destroying names, by
+	// worker key, the sandbox Destroy is stopping that worker for
+	// (worker_gap.go, #2335). gapMarks and gapLogs hold when each sandbox
+	// last got a mark and each worker a log line, and gapUnlogged the
+	// ends since a worker's last line (one per minute each); gapUnlogged
+	// keeps only workers gapLogs holds. All under mu.
+	workerGap   func(sandboxID, cause string)
+	destroying  map[string]string
+	gapMarks    gapLimit
+	gapLogs     gapLimit
+	gapUnlogged map[string]int
+	// gapTrailing holds the mark each sandbox is owed for ends gapMarks
+	// skipped, with its timer (worker_gap.go, #2057). Under mu.
+	gapTrailing map[string]*trailingGapMark
+	// residentServed names, by resident host key, the sandboxes Destroy took
+	// off that host in the last residentServedFor: its end marks them too
+	// (#2382). residentServedSwept is when the map was last swept whole.
+	residentServed      map[string][]servedUntil
+	residentServedSwept time.Time
 
 	// codeRunPaths caches the resolved module path per code-run language
 	// (coderun.go); codeRunMu guards it.
@@ -117,6 +152,7 @@ func (d *Driver) SetModuleResolver(r ModuleResolver) {
 // SetWorkerSupervisor injects the worker subprocess supervisor.
 func (d *Driver) SetWorkerSupervisor(s WorkerSupervisor) {
 	d.supervisor = s
+	d.observeWorkerEnds(s)
 }
 
 // SetWorkerClientFactory overrides worker IPC for tests.
@@ -131,6 +167,7 @@ func (d *Driver) SetWorkerClientFactory(f WorkerClientFactory) {
 // default) keeps every create on the per-sandbox worker path.
 func (d *Driver) SetResidentHostSupervisor(s WorkerSupervisor) {
 	d.residentSupervisor = s
+	d.observeWorkerEnds(s)
 }
 
 // SetStateKV wires the durable host-KV store (§4.6).
@@ -140,20 +177,24 @@ func (d *Driver) SetStateKV(kv statekv.Store) {
 
 // SetAuditCapabilityIssuer installs the daemon-owned capability mint. Workers
 // receive only a sandbox-scoped token; they never inherit the master key.
-func (d *Driver) SetAuditCapabilityIssuer(issuer func(string) (string, string, error)) {
+// The driver picks each capability's lifetime (audit_refresh.go).
+func (d *Driver) SetAuditCapabilityIssuer(issuer func(sandboxID string, ttl time.Duration) (string, string, error)) {
 	d.auditCapabilityIssuer = issuer
 }
 
-func (d *Driver) bindAuditCapability(sandboxID string, caps *wasmengine.Capabilities) error {
+// bindAuditCapability puts sandboxID's capability into caps, for the worker
+// on socket to instantiate it with.
+func (d *Driver) bindAuditCapability(sandboxID, socket string, caps *wasmengine.Capabilities) error {
 	if d == nil || caps == nil || d.auditCapabilityIssuer == nil {
 		return nil
 	}
-	capability, incarnationID, err := d.auditCapabilityIssuer(sandboxID)
+	capability, incarnationID, err := d.auditCapabilityIssuer(sandboxID, d.auditTTLFor(socket))
 	if err != nil {
 		return fmt.Errorf("issue egress audit capability: %w", err)
 	}
 	caps.AuditCapability = capability
 	caps.AuditIncarnation = incarnationID
+	d.noteAuditCapability(sandboxID, socket, capability)
 	return nil
 }
 

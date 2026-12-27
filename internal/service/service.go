@@ -237,9 +237,13 @@ type Service struct {
 	peerTokenWriteDenials peerDenialLimiter
 	// apiFlood is the api record flood control and its shared-node
 	// evaluator (api_audit.go, api_audit_flood.go).
-	apiFlood               apiFloodState
-	secretAuditPruneStop   chan struct{}
-	secretAuditPruneDone   sync.WaitGroup
+	apiFlood             apiFloodState
+	secretAuditPruneStop chan struct{}
+	secretAuditPruneDone sync.WaitGroup
+	// auditCloseHooks run once, before the audit writer closes
+	// (BeforeAuditSinkClose). Under auditCloseMu.
+	auditCloseMu           sync.Mutex
+	auditCloseHooks        []func()
 	auditWitnessMu         sync.Mutex
 	auditWitness           controlplane.Witness
 	auditWitnessShipMu     sync.Mutex // serializes ship + receipt rewrite
@@ -306,6 +310,13 @@ type Service struct {
 	// auditIngestKey caches the resolved capability signing key (see
 	// auditIngestSigningKey); guarded by auditIngestMu.
 	auditIngestKey string
+	// auditIngestPrev is the ingest key before a rotation and until when it
+	// is accepted (audit_ingest_keys.go, #2059); guarded by auditIngestMu.
+	// auditIngestUnknownKeys counts capabilities no held key signed since
+	// start, and auditIngestUnknownLogAt is when that was last logged.
+	auditIngestPrev         auditIngestPrevious
+	auditIngestUnknownKeys  atomic.Int64
+	auditIngestUnknownLogAt atomic.Int64
 	// auditLeases answers the per-event egress audit binding check from a
 	// short-lived, lifecycle-fenced lease instead of a control-plane read per
 	// record. See internal/service/audit_ownership_lease.go.
@@ -724,6 +735,10 @@ type Service struct {
 	// tokens: the gateway signer and the mirror of its entries
 	// (gateway_signing.go).
 	gatewaySigning gatewaySigningState
+	// gatewayRoot is the roots a remote cell's data node checks the
+	// gateways' entries with, and a signer gateway's root publish
+	// (gateway_roots.go).
+	gatewayRoot gatewayRootState
 
 	// Warm-pool entries (warm_pools.go). warmPoolStore replaces the backend
 	// in tests; nil picks the store or the cluster. warmPoolTargets are this
@@ -753,6 +768,15 @@ type Service struct {
 	apiTokenMirror  *identity.TokenMirror
 	apiTokenEntropy io.Reader
 	apiTokenClock   func() time.Time
+	// apiTokenFirstUses is the single flight of each token's first-use
+	// mark, and credentialRenewal the control plane's say on a renewal
+	// (api_token_renewal.go); nil allows every renewal.
+	apiTokenFirstUses apiTokenFirstUses
+	credentialRenewal controlplane.CredentialRenewal
+	// apiTokenLocalWrites orders a single node's token writes: each is a
+	// SQLite write and then the set, and a revoke between a mark's two
+	// steps must not be undone in the set.
+	apiTokenLocalWrites sync.Mutex
 
 	// netstatsReady latches the lazy bootstrap of the per-sandbox network
 	// byte-counter poller. Same pattern as l4Ready: atomic fast-path on the
@@ -833,6 +857,9 @@ type Service struct {
 	// ownership is the worker's ownership lease and fence
 	// (ownership_lease.go). Zero value: not begun, fences nothing.
 	ownership ownershipLease
+	// selfDelete is the fence on a node the cell deleted
+	// (self_delete_fence.go). Zero value: not deleted, fences nothing.
+	selfDelete selfDeleteFence
 	// moves holds the sandboxes released for a decommission move (C9,
 	// decommission.go); OwnershipFenced folds them in.
 	moves moveFences
@@ -2204,6 +2231,11 @@ func (s *Service) RecreateSandbox(ctx context.Context, id string, spec models.Cr
 // tokens_not_before is raised to the takeover instead
 // (raiseTokensNotBeforeToTakeover).
 func (s *Service) RecreateSandboxReport(ctx context.Context, id string, spec models.CreateSandboxRequest, secrets cluster.PlacementSecrets, exposedPorts map[int]cluster.ExposedPortRoute, ownerSinceUnixNano int64) (bool, error) {
+	// A node the cell deleted brings nothing up, a WASM rehydrate of a
+	// kept row included (self_delete_fence.go).
+	if s.selfDelete.deleted.Load() {
+		return false, ErrNodeDeleted
+	}
 	// The owner watcher calls this for a placement that failed over to us;
 	// no request is behind it. A gVisor move's target calls it too, after
 	// the swap (C21), and is logged as the move it is.
@@ -2673,6 +2705,11 @@ func gpuVendorForCapacity(req *models.GPURequest) string {
 }
 
 func (s *Service) createSandbox(ctx context.Context, req models.CreateSandboxRequest, idOverride string) (resp *models.CreateSandboxResponse, err error) {
+	// A node the cell deleted creates nothing (self_delete_fence.go).
+	// Boot path: one atomic load.
+	if s.selfDelete.deleted.Load() {
+		return nil, ErrNodeDeleted
+	}
 	// The work before the runtime driver, as back-to-back Server-Timing
 	// stages (svc_validate, svc_quota, svc_policy, then on the container
 	// path svc_keygen, svc_admit, svc_pre_driver), so none of it is time no
@@ -4782,6 +4819,11 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	if s.OwnershipFenced(id) {
 		return nil, ErrOwnershipFenced
 	}
+	// A node the cell deleted starts nothing again, of any kind
+	// (self_delete_fence.go).
+	if s.selfDelete.deleted.Load() {
+		return nil, ErrNodeDeleted
+	}
 	// A started sandbox gets a fresh identity token at once, a restart on
 	// failure included (no-op for one without an identity, or a deployment
 	// that is not an issuer).
@@ -5047,12 +5089,13 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 	// again, and the row only records the failure. Reconcile, which finds
 	// the run, takes it back as started.
 	//
-	// The stop and the steps after it each have their own context, bounded
-	// as a create's rollback is: the caller's may be what ended (a wake's
-	// budget, a client gone), and a cancelled one fails the stop and leaves
-	// the run going; a slow stop (a VM writing a large snapshot) must not
-	// eat the budget of the route deletes and the row write. Failure paths
-	// only: a start that succeeds never calls it.
+	// The stop, the steps after it, and the row write each have their own
+	// context, bounded as a create's rollback is: the caller's may be what
+	// ended (a wake's budget, a client gone), and a cancelled one fails the
+	// stop and leaves the run going; a slow stop (a VM writing a large
+	// snapshot) must not eat the budget of the route deletes, nor slow
+	// route deletes that of the row write. Failure paths only: a start that
+	// succeeds never calls it.
 	var egressIn, routesIn bool
 	undoStart := func(startErr error, markFailed bool) {
 		stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), createRollbackTimeout)
@@ -5102,7 +5145,16 @@ func (s *Service) startSandboxLocked(ctx context.Context, id string, cause start
 			}
 		}
 		if markFailed {
-			_ = s.store.UpdateStatus(cctx, id, s.rolledBackStatus(sandbox, failStatus, cause), startErr.Error())
+			// Its own budget, not cctx's (#2442): slow route deletes (a
+			// Caddy that answers late, likely when a route write is what
+			// failed the start) can use all of cctx, and a row write that
+			// fails leaves the row as it was, with no sign of the failed
+			// start except the caller's error. Logged, never dropped.
+			wctx, wcancel := context.WithTimeout(context.WithoutCancel(ctx), createRollbackTimeout)
+			if err := s.store.UpdateStatus(wctx, id, s.rolledBackStatus(sandbox, failStatus, cause), startErr.Error()); err != nil {
+				s.logger.Warn("start: the failed start is not recorded on the row", "sandbox_id", id, "start_error", startErr, "error", err)
+			}
+			wcancel()
 		}
 		s.invalidateWarm(id)
 	}
@@ -8942,6 +8994,12 @@ func (s *Service) runLifecycleSweep(ctx context.Context) {
 // carries that exit, so it is not deleted for it (review 2 finding 10). A
 // row that is gone, or no longer due, is nothing to do.
 func (s *Service) runLifecycleAction(ctx context.Context, id string, now time.Time, globalIdle time.Duration, netstatsFallback bool) error {
+	// A node the cell deleted keeps every disk (self_delete_fence.go). The
+	// fence's stops make its sandboxes look idle, and an idle, age or
+	// exit timer here would destroy them on a cell that still answers.
+	if s.selfDelete.deleted.Load() {
+		return nil
+	}
 	unlock, err := s.lifecycleLocks.lockCtx(ctx, id)
 	if err != nil {
 		return err

@@ -118,3 +118,38 @@ tests:
       - eval_time: 42m
         alertname: SandboxdIdentityFloorReset
         exp_alerts: []
+
+  # One failed scrape, and a gap in the scrapes of up to 15 minutes, do
+  # not page again (#2447). The counter is at 1 since long ago, with no
+  # new event. gw21 missed one scrape: Prometheus wrote a stale marker at
+  # 20m. gw22 missed 5 scrapes, and gw23 missed 14, so its samples are 15
+  # minutes apart. An instant lookup 15 minutes back paged gw21 at 35m,
+  # and gw22 and gw23 at 39m: it landed on the stale marker, or more than 5
+  # minutes after the last sample, and found no series.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_floor_resets_total{instance="gw21:8080",job="sandboxd",key="done"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_identity_floor_resets_total{instance="gw22:8080",job="sandboxd",key="done"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_identity_floor_resets_total{instance="gw23:8080",job="sandboxd",key="done"}'
+        values: '1x19 _x14 1x60'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdIdentityFloorReset
+        exp_alerts: []

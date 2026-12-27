@@ -6,6 +6,7 @@ import (
 	"expvar"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -75,7 +76,9 @@ const apiTokenIDAttempts = 3
 type apiTokenBackend interface {
 	put(ctx context.Context, rec identity.TokenRecord) (identity.TokenRecord, error)
 	list(ctx context.Context) ([]identity.TokenRecord, error)
-	remove(ctx context.Context, id string) error
+	// remove revokes id, and ends its renewal chain still pending: ended
+	// names the unused successors it removed with it, in chain order.
+	remove(ctx context.Context, id string) (ended []string, err error)
 }
 
 // apiTokenCluster is the replicated store: the Raft FSM on a server
@@ -94,7 +97,7 @@ func (s *Service) apiTokenBackend() apiTokenBackend {
 		// A node's own SQLite would give each node its own tokens.
 		return noClusterAPITokens{}
 	}
-	return localAPITokens{store: s.store, set: &s.apiTokenSet}
+	return localAPITokens{store: s.store, set: &s.apiTokenSet, mu: &s.apiTokenLocalWrites}
 }
 
 func (s *Service) apiTokenNow() time.Time {
@@ -298,26 +301,34 @@ func (s *Service) RevokeAPIToken(ctx context.Context, id string) error {
 	if err := s.takesAPITokenWrites(); err != nil {
 		return err
 	}
-	if err := s.apiTokenBackend().remove(ctx, id); err != nil {
+	ended, err := s.apiTokenBackend().remove(ctx, id)
+	if err != nil {
 		return err
 	}
+	s.recordAPITokenRenewEnded(ctx, id, ended)
 	if s.logger != nil {
-		s.logger.Info("API token revoked", "token_id", id, "actor", apiTokenCreator(ctx))
+		s.logger.Info("API token revoked", "token_id", id, "ended_renewals", ended, "actor", apiTokenCreator(ctx))
 	}
 	return nil
 }
 
 func apiTokenView(rec identity.TokenRecord, now time.Time) models.APIToken {
-	return models.APIToken{
-		ID:        rec.ID,
-		Name:      rec.Name,
-		Role:      string(rec.Role),
-		Team:      rec.Team(),
-		CreatedBy: rec.CreatedBy,
-		CreatedAt: rec.CreatedAt.UTC(),
-		ExpiresAt: rec.ExpiresAt.UTC(),
-		Expired:   rec.Expired(now),
+	view := models.APIToken{
+		ID:          rec.ID,
+		Name:        rec.Name,
+		Role:        string(rec.Role),
+		Team:        rec.Team(),
+		CreatedBy:   rec.CreatedBy,
+		CreatedAt:   rec.CreatedAt.UTC(),
+		ExpiresAt:   rec.ExpiresAt.UTC(),
+		Expired:     rec.Expired(now),
+		RenewedFrom: rec.RenewedFrom,
 	}
+	if !rec.FirstUsedAt.IsZero() {
+		first := rec.FirstUsedAt.UTC()
+		view.FirstUsedAt = &first
+	}
+	return view
 }
 
 // APITokenLookup is the token index the apiToken authenticator reads: the
@@ -484,10 +495,12 @@ func (s *Service) SweepExpiredAPITokens(ctx context.Context) int {
 		}
 	} else {
 		var ids []string
+		s.apiTokenLocalWrites.Lock()
 		ids, err = s.store.DeleteAPITokensExpiredBefore(ctx, cutoff)
 		for _, id := range ids {
 			s.apiTokenSet.Delete(id)
 		}
+		s.apiTokenLocalWrites.Unlock()
 		n = len(ids)
 	}
 	if err != nil && s.logger != nil {
@@ -506,9 +519,12 @@ var errAPITokenIDCollision = errors.New("API token id collision")
 type localAPITokens struct {
 	store *store.Store
 	set   *identity.TokenSet
+	mu    *sync.Mutex // Service.apiTokenLocalWrites
 }
 
 func (b localAPITokens) put(ctx context.Context, rec identity.TokenRecord) (identity.TokenRecord, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	err := b.store.InsertAPIToken(ctx, rec)
 	switch {
 	case errors.Is(err, store.ErrAPITokenIDTaken):
@@ -526,12 +542,18 @@ func (b localAPITokens) list(ctx context.Context) ([]identity.TokenRecord, error
 	return b.store.ListAPITokens(ctx)
 }
 
-func (b localAPITokens) remove(ctx context.Context, id string) error {
-	if _, err := b.store.DeleteAPIToken(ctx, id); err != nil {
-		return err
+func (b localAPITokens) remove(ctx context.Context, id string) ([]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ended, err := b.store.DeleteAPIToken(ctx, id)
+	if err != nil {
+		return nil, err
 	}
 	b.set.Delete(id)
-	return nil
+	for _, next := range ended {
+		b.set.Delete(next)
+	}
+	return ended, nil
 }
 
 // clusterAPITokens adapts the replicated store to apiTokenBackend.
@@ -553,11 +575,12 @@ func (b clusterAPITokens) list(ctx context.Context) ([]identity.TokenRecord, err
 	return recs, nil
 }
 
-func (b clusterAPITokens) remove(ctx context.Context, id string) error {
-	if _, err := b.c.WriteAPIToken(ctx, cluster.APITokenWriteRequest{Delete: true, ID: id}); err != nil {
-		return clusterAPITokenError(err)
+func (b clusterAPITokens) remove(ctx context.Context, id string) ([]string, error) {
+	resp, err := b.c.WriteAPIToken(ctx, cluster.APITokenWriteRequest{Delete: true, ID: id})
+	if err != nil {
+		return nil, clusterAPITokenError(err)
 	}
-	return nil
+	return resp.EndedRenewals, nil
 }
 
 // clusterAPITokenError maps the cluster's verdicts onto the service's: the
@@ -600,4 +623,6 @@ func (noClusterAPITokens) list(context.Context) ([]identity.TokenRecord, error) 
 	return nil, errNoClusterAPITokens
 }
 
-func (noClusterAPITokens) remove(context.Context, string) error { return errNoClusterAPITokens }
+func (noClusterAPITokens) remove(context.Context, string) ([]string, error) {
+	return nil, errNoClusterAPITokens
+}

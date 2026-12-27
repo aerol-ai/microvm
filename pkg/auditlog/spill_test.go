@@ -219,6 +219,8 @@ func TestLossMarker(t *testing.T) {
 	}{
 		{"a full queue", "sb-1", LossOverflow, "overflow"},
 		{"a failed spill write", "sb-1", LossSpillWriteFailed, "spill_write_failed"},
+		{"a stopping worker", "sb-1", LossWorkerStopped, "worker_stopped"},
+		{"a worker killed in its last write", "sb-1", LossWorkerKilledWriting, "worker_killed_writing"},
 		{"no reason", "", "", "overflow"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -229,6 +231,32 @@ func TestLossMarker(t *testing.T) {
 				t.Fatalf("LossMarker = %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+// The stop file names are part of the protocol between a worker and
+// sandboxd, which may be of different versions, and the spill cap lets
+// only these names stay in a worker's folder: they never change.
+func TestIsWorkerStopFile(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"stop.draining", true},
+		{"stop.writing", true},
+		{"stop.done", true},
+		{WorkerStopDraining, true},
+		{"stop", false},
+		{"stop.", false},
+		{"stop.done.tmp", false},
+		{"STOP.DONE", false},
+		{SpillFileName, false},
+		{LockFileName, false},
+		{"", false},
+	} {
+		if got := IsWorkerStopFile(tc.name); got != tc.want {
+			t.Errorf("IsWorkerStopFile(%q) = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -287,6 +315,38 @@ func TestSpillFileMaxBytes(t *testing.T) {
 			}
 		})
 	}
+	t.Run("the sync is the file's own", func(t *testing.T) {
+		// A no-op would pass every other test here and lose the last
+		// write of a stopping worker to a crash.
+		f, err := os.CreateTemp(t.TempDir(), "sync")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		if syncSpill(f) == nil {
+			t.Fatal("syncSpill on a closed file returned nil: it does not sync")
+		}
+	})
+	t.Run("an append is synced before it returns", func(t *testing.T) {
+		s := SpillFileIn(t.TempDir())
+		var synced []string
+		syncSpill = func(f *os.File) error {
+			synced = append(synced, f.Name())
+			return f.Sync()
+		}
+		t.Cleanup(func() { syncSpill = (*os.File).Sync })
+		if err := s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())}); err != nil {
+			t.Fatal(err)
+		}
+		if len(synced) != 1 || synced[0] != s.Path {
+			t.Fatalf("synced %v, want the spill file once", synced)
+		}
+		bad := errors.New("sync failed")
+		syncSpill = func(*os.File) error { return bad }
+		if err := s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())}); !errors.Is(err, bad) {
+			t.Fatalf("err = %v, want the sync error", err)
+		}
+	})
 	t.Run("a file it cannot size is not written", func(t *testing.T) {
 		s := SpillFileIn(t.TempDir())
 		s.MaxBytes = 1 << 20

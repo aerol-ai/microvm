@@ -393,6 +393,11 @@ func formatAuditRecord(nodeID string, ev auditlog.Event) string {
 		}
 		parts = append(parts, label+strconv.FormatInt(ev.Dropped, 10))
 	}
+	if workerGapMark(ev) {
+		// The node's mark of a worker that ended without writing what it
+		// held (#2335): records may be missing, and nobody knows how many.
+		parts = append(parts, "dropped=unknown")
+	}
 	if r := ev.Request; r != nil {
 		if r.Status != 0 {
 			parts = append(parts, "status="+strconv.Itoa(r.Status))

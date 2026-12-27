@@ -574,6 +574,8 @@ expires  in 54m (15:04 UTC)
 
 `team` reads `all teams` for a credential bound to every team. `via` says how you signed in: a provider's name, `API token "<name>"`, or `server token`.
 
+For an API token, a `created` row says when it was made, such as `created  61 days ago (2026-08-17)`. A server older than this row sends no creation time, and then the row is left out.
+
 Add `--explain` to see which rule (binding) gave you this role, and the claims of your own sign-in it was matched against:
 
 ```text

@@ -72,6 +72,14 @@ type Cluster struct {
 	// raftMemberHook stands in for the raft configuration lookup in
 	// readiness tests (readiness.go). Always nil in production.
 	raftMemberHook func() bool
+	// reservationSweepBeforeReadHook runs between the reservation sweep's
+	// list of expired rows and its read of one, so a test can land a renew
+	// in that gap (reconcileReservations). Always nil in production.
+	reservationSweepBeforeReadHook func(sandboxID string)
+	// reservationSweepReadHook runs between the reservation sweep's read of
+	// an expired row and its cancel, so a test can land a renew in that
+	// gap (reconcileReservations). Always nil in production.
+	reservationSweepReadHook func(sandboxID string)
 
 	// patToken is the bearer this node's own peer calls carry:
 	// cfg.ClusterPeerPAT(), the operator PAT when the node holds it. A node
@@ -159,6 +167,11 @@ type Cluster struct {
 	// opReserve rows. Followers run no loop because every CancelReservation
 	// has to land via raft anyway. See dead_owner.go for the loop body.
 	reservationGCStop context.CancelFunc
+	// selfDelete latches once this server's own FSM says the cell deleted
+	// this lifetime of its node; selfDeleteStop ends the check's loop
+	// (self_deleted.go).
+	selfDelete     selfDeleteLatch
+	selfDeleteStop context.CancelFunc
 	// obligations batches owner storage-obligation reports on the leader;
 	// obligationBatcherStop ends its loop (storage_obligations.go).
 	obligations           obligationBatcher
@@ -430,11 +443,12 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 		// The FSM exists before the listener, so a deleted node is refused
 		// from the first request, boot window included.
 		is.SetPeerDenyCheck(c.refuseDeniedPeer)
+		is.SetPeerDeleteMark(c.DenyCoversPeerCert)
 		is.SetPeerKeyCheck(c.CheckPeerKey)
 		c.internalServer = is
 		c.internalURL = deriveInternalAdvertiseURL(cfg.ClusterInternalAdvertiseURL, cfg.ClusterInternalListenAddr, is.Addr())
 	}
-	link, err := c.newOrchestratorLink(cfg, clusterTLS, logger)
+	link, err := c.newOrchestratorLink(cfg, clusterTLS, logger, buildOptions(opts).linkWitness)
 	if err != nil {
 		if c.internalServer != nil {
 			_ = c.internalServer.Close()
@@ -538,6 +552,10 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 	// crashed mid-create or the forward never landed). Without this, dead
 	// reservations leak headroom from SelectPlacement scoring forever.
 	c.startReservationGCLoop()
+
+	// A server or mixed node the cell deleted stops its sandboxes: this
+	// loop reads its own deny record (self_deleted.go, #2010).
+	c.startSelfDeleteWatch()
 
 	// Storage-obligation batcher: folds owner reports into one raft entry per
 	// window on the leader (UC-160). Followers drop what they queue.
@@ -842,6 +860,9 @@ func (c *Cluster) RecordPlacement(ctx context.Context, sandboxID string, spec *m
 		// No caller may place a lifetime the cluster deleted; see
 		// deleted_lifecycle.go for why this is gated on server versions.
 		RefuseDeletedLifecycle: c.deletedLifecycleFenceReplicated(),
+		// Nor take back a reservation a reassign moved to another node
+		// (reservation_owner_fence.go).
+		RefuseOtherOwnerReservation: c.reservationOwnerFenceReplicated(),
 	}
 	return c.applyCommand(ctx, cmd)
 }
@@ -1834,6 +1855,10 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 	if err := validateCommandLifecycle(cmd); err != nil {
 		return err
 	}
+	cmd, _, err := c.gateFenceFields(cmd)
+	if err != nil {
+		return err
+	}
 	cmd = markQuotaAdmit(ctx, cmd)
 	cmd = c.outgoingActionLogStamp(ctx, cmd)
 	payload, err := encodeCommand(cmd)
@@ -1875,7 +1900,7 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		if err := c.admitDestroyedConfirm(cmd); err != nil {
 			return err
 		}
-		if cmd.Op == opReserve || cmd.Op == opReserveBatch {
+		if takesReservationAdmission(cmd) {
 			return c.applyReservationEncodedLocal(ctx, payload, cmd)
 		}
 		if c.takesTeamQuotaAdmission(cmd) || c.takesCellLimitAdmission(cmd) {
@@ -1903,6 +1928,18 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 	}
 	if err := validateCommandLifecycle(cmd); err != nil {
 		return err
+	}
+	// The sender judged the fence fields from its own view of the servers;
+	// this leader's Raft configuration decides (gateFenceFields).
+	gated, changed, err := c.gateFenceFields(cmd)
+	if err != nil {
+		return err
+	}
+	if changed {
+		if payload, err = encodeCommand(gated); err != nil {
+			return fmt.Errorf("cluster: encode gated command: %w", err)
+		}
+		cmd = gated
 	}
 	if cmd.Op == opDenyNode {
 		// Only this leader's node-delete path writes a deny record, after
@@ -1969,6 +2006,17 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 		// checked the caller and the link; a raw forward would skip both.
 		return errSignInNotForwardable
 	}
+	if cmd.Op == opMarkAPITokenFirstUse {
+		// Only the token write path proposes it, after its upgrade gate
+		// (Cluster.WriteAPIToken); a raw forward could skip the gate.
+		return errAPITokenFirstUseNotForwardable
+	}
+	if cmd.Op == opDeleteAPIToken && cmd.APITokenExpired {
+		// Only the leader's own expiry sweep marks a delete expired
+		// (SweepExpiredAPITokens); a forwarded one could revoke a token
+		// and leave its pending renewal working.
+		return errAPITokenExpiredNotForwardable
+	}
 	if cmd.Op == opUncarryAPITokens {
 		// Only the leader's uncarry path proposes it, after its upgrade
 		// gate and with the current generation (writeTokenUncarry); a raw
@@ -2013,7 +2061,7 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 	if err := c.admitDestroyedConfirm(cmd); err != nil {
 		return err
 	}
-	if cmd.Op == opReserve || cmd.Op == opReserveBatch {
+	if takesReservationAdmission(cmd) {
 		return c.applyReservationEncodedLocal(ctx, payload, cmd)
 	}
 	if c.takesTeamQuotaAdmission(cmd) || c.takesCellLimitAdmission(cmd) {
@@ -2709,6 +2757,9 @@ func (c *Cluster) Close() error {
 	}
 	if c.reservationGCStop != nil {
 		c.reservationGCStop()
+	}
+	if c.selfDeleteStop != nil {
+		c.selfDeleteStop()
 	}
 	if c.capacityLeaseStop != nil {
 		c.capacityLeaseStop()

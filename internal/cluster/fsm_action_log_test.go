@@ -1082,10 +1082,9 @@ func TestActionLogOnReadsTheActiveVersion(t *testing.T) {
 			}
 		})
 	}
-	link := c.link
-	c.link = nil
-	defer func() { c.link = link }()
-	if err := c.actionLogOn(); !errors.Is(err, ErrActionLogOff) {
+	// A flat cluster, with no link. Not c with its link cleared: its loops
+	// read c.link with no lock.
+	if err := (&Cluster{}).actionLogOn(); !errors.Is(err, ErrActionLogOff) {
 		t.Fatalf("a flat cluster: actionLogOn = %v, want ErrActionLogOff", err)
 	}
 }

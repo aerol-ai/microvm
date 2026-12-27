@@ -3,6 +3,7 @@ package buildnet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/network/netns"
+	"github.com/aerol-ai/microvm/internal/runtime/resolvconf"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -86,6 +88,63 @@ func TestUpBuildsTheNamespace(t *testing.T) {
 	}
 	if info, err := os.Stat(cfg.ResolvConf); err != nil || info.Mode().Perm() != 0o644 {
 		t.Fatalf("resolv.conf mode %v, %v; the build user must read it", info.Mode(), err)
+	}
+}
+
+// TestWriteResolvConfFromTheHostFiles is the #1945 guard for image builds:
+// a build step gets systemd-resolved's real servers when the host file
+// names only its stub, and no IPv6 server, since the build namespace has
+// IPv6 off, as a sandbox does. Each row is read both ways: from the files
+// Config names, and from this host's files (hostResolvSources) when it
+// names none, as in production.
+func TestWriteResolvConfFromTheHostFiles(t *testing.T) {
+	const stub = "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n"
+	for _, tc := range []struct {
+		name, host, upstream, want string
+	}{
+		{"a systemd-resolved host", stub, "nameserver 10.0.0.2\nnameserver fd00:ec2::253\nsearch ec2.internal\n", "search ec2.internal\nnameserver 10.0.0.2\n"},
+		{"an IPv6-only host", "nameserver 2001:db8::1\n", "", "nameserver 8.8.8.8\n"},
+		{"a dual-stack host", "nameserver 2001:db8::1\nnameserver 192.0.2.1\n", "", "nameserver 192.0.2.1\n"},
+		{"a GCP host: its resolver is the metadata address", stub, "nameserver 169.254.169.254\n", "nameserver 8.8.8.8\n"},
+	} {
+		for _, fromConfig := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/from config %v", tc.name, fromConfig), func(t *testing.T) {
+				dir := t.TempDir()
+				src := resolvconf.Sources{Host: filepath.Join(dir, "host.conf"), Upstream: filepath.Join(dir, "upstream.conf")}
+				cfg := Config{ResolvConf: filepath.Join(dir, "out", "resolv.conf")}
+				if fromConfig {
+					cfg.HostResolvConf, cfg.HostResolvUpstream = src.Host, src.Upstream
+				} else {
+					old := hostResolvSources
+					t.Cleanup(func() { hostResolvSources = old })
+					hostResolvSources = src
+				}
+				if err := os.WriteFile(src.Host, []byte(tc.host), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if tc.upstream != "" {
+					if err := os.WriteFile(src.Upstream, []byte(tc.upstream), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := writeResolvConf(cfg); err != nil {
+					t.Fatal(err)
+				}
+				if body, err := os.ReadFile(cfg.ResolvConf); err != nil || string(body) != tc.want {
+					t.Fatalf("resolv.conf = %q (%v), want %q", body, err, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// TestHostResolvSourcesAreTheHosts: outside tests the namespace's
+// resolvers come from both of the host's files, systemd-resolved's
+// upstream list included (#1945). The other tests stand in fixtures, so
+// only this one sees the default.
+func TestHostResolvSourcesAreTheHosts(t *testing.T) {
+	if hostResolvSources != resolvconf.HostSources {
+		t.Fatalf("hostResolvSources = %+v, want %+v", hostResolvSources, resolvconf.HostSources)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/pkg/sandboxtoken"
+	"github.com/aerol-ai/microvm/pkg/secrets"
 	"github.com/aerol-ai/microvm/pkg/signedkey"
 )
 
@@ -36,7 +37,9 @@ import (
 //	older than published  a rotation above it (a reset): the Secret was
 //	                      rolled back, and workers keep the newer set.
 //	                      What this gateway read or wrote counts as
-//	                      published here (floorLocked)
+//	                      published here (floorLocked). The new key signs
+//	                      at once; each restored key keeps at most the
+//	                      end the published set gives it (boundRestored)
 //	sealed by an old      a rotation: a new token key, the state sealed
 //	ring key              again by the ring's new current key
 //	otherwise             sign with what was read
@@ -67,7 +70,7 @@ import (
 // rotation passes it, so until then tokens of the new keys fail on them
 // too; at a generation they hold, a reused id with a new key is refused
 // as a conflict (SandboxdGatewayKeysRefused). Both keys are gateway keys
-// the data ring signed: this costs tokens, never trust (#2033).
+// a root the workers pin signed: this costs tokens, never trust (#2033).
 
 // FreshFor is how long a gateway signs with a state after its last good
 // read of the Secret, while reads fail: a short API-server outage does not
@@ -90,6 +93,10 @@ const syncTries = 3
 
 // ErrNotSigning is a sign call on a gateway with no state to sign with.
 var ErrNotSigning = errors.New("gateway signer: this gateway holds no signing state it may use")
+
+// ErrNoRoot is a key-set signature asked of a state with no root (#2004): a
+// build before the root wrote it, and the next pass adds one.
+var ErrNoRoot = errors.New("gateway signer: the signing state holds no root yet")
 
 // The cloud-identity refusals.
 var (
@@ -142,8 +149,49 @@ type Status struct {
 	// ResetPending is the state's State.ResetPending: creates stop while
 	// it is not 0.
 	ResetPending uint64
+	// RevokedPutBack and RevokedLost are the last reset's revoked API
+	// tokens: the ones a rolled-back reset put back in the list from
+	// Published.Revoked, and the ones it could not, because the list was
+	// full (MaxListed). Nodes that were running still refuse the lost
+	// ones; a node that starts later does not. Both are 0 after a wipe,
+	// whose new approval key ends every earlier API token.
+	RevokedPutBack, RevokedLost int
+	// PendingPutBack and PendingLost are this gateway's passes while the
+	// state's rolled-back reset is pending (ResetPending): the revoked API
+	// tokens of its own Published.Revoked it put back in the list since
+	// that reset, and the ones its last pass could not, because the list
+	// was full (#2425). Both start again at 0 when ResetPending changes.
+	PendingPutBack, PendingLost int
 	// Err says why the phase is not ready.
 	Err string
+}
+
+// Published is what a gateway verified of the key set the cell published,
+// the set every worker holds: its generation, whether there was any word
+// of it, and that generation's sandbox-token keys.
+type Published struct {
+	// Generation is the highest generation verified, from the cell or
+	// another gateway.
+	Generation uint64
+	// Known: the cell answered, or some generation verified.
+	Known bool
+	// TokenKeys is Generation's sandbox-token keys by key id. nil when the
+	// gateway holds no verified set. A rolled-back Secret's keys are
+	// bounded by it (boundRestored).
+	TokenKeys map[uint32]PublishedKey
+	// Revoked is every revoked API token the gateway verified in a list
+	// a pinned root signed, by its expiry: what its own signer and the
+	// other gateways served it, kept even after a list named fewer. A
+	// rolled-back Secret's reset puts back the ones the backup's list
+	// lacks (keepRevoked, #2033).
+	Revoked map[string]int64
+}
+
+// PublishedKey is one sandbox-token key of a published set.
+type PublishedKey struct {
+	Public ed25519.PublicKey
+	// NotAfter is the key's end; zero for the current key, which has none.
+	NotAfter time.Time
 }
 
 // Signer signs with the cell's state.
@@ -154,6 +202,14 @@ type Signer struct {
 	now    func() time.Time
 	rand   io.Reader
 	newRSA func() (*rsa.PrivateKey, error)
+
+	// writeMu lets one write path run at a time: a pass, a change (made.go)
+	// or an identity rotation. It is held across their Kubernetes calls,
+	// so no write path reads the Secret while another one writes it. A
+	// pass holds mu only to read or swap the state in memory, never while
+	// a call runs, so signing does not wait on the API server (#2033).
+	// Order: writeMu, then mu.
+	writeMu sync.Mutex
 
 	mu      sync.Mutex
 	loaded  Loaded
@@ -188,10 +244,9 @@ type Signer struct {
 }
 
 type entryCache struct {
-	gen     uint64
-	ringKey uint32
-	live    int
-	signed  [][]byte
+	gen    uint64
+	live   int
+	signed [][]byte
 }
 
 // NewSigner is a signer over store. maxTTL is the longest a sandbox token
@@ -254,18 +309,101 @@ func (g *Signer) signingLocked() bool {
 // Sync is one pass (see the top of this file). published is the highest
 // generation this gateway has verified from the cell or another gateway,
 // and known says whether it has any word on it at all: the cell answered,
-// or some generation was verified.
+// or some generation was verified. It knows none of the published keys:
+// a rolled-back Secret's restored keys all end at once (SyncPublished).
 func (g *Signer) Sync(ctx context.Context, published uint64, known bool) (Status, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	return g.SyncPublished(ctx, Published{Generation: published, Known: known})
+}
+
+// SyncPublished is Sync with the published set's keys, which bound the
+// keys of a rolled-back Secret (boundRestored).
+func (g *Signer) SyncPublished(ctx context.Context, p Published) (Status, error) {
+	g.writeMu.Lock()
+	defer g.writeMu.Unlock()
 	var err error
 	for range syncTries {
 		var retry bool
-		if retry, err = g.syncLocked(ctx, published, known); !retry {
+		if retry, err = g.syncOnce(ctx, p); !retry {
 			break
 		}
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	return g.statusLocked(), err
+}
+
+// syncPlan is what a pass's read leaves to do: write next over the read,
+// a reset when reset is set. putBack and lost are a rolled-back reset's
+// revoked tokens (Status.RevokedPutBack, Status.RevokedLost), or, with
+// pending, a pass's while that reset is pending (Status.PendingPutBack).
+type syncPlan struct {
+	write         bool
+	next          State
+	reset         Reset
+	pending       bool
+	putBack, lost int
+}
+
+// syncOnce reads once and writes at most once. retry is a lost race. The
+// two Kubernetes calls run without mu: signing goes on with the state
+// held while they wait, and the caller's writeMu keeps every other write
+// out. mu is taken to apply the read (planLocked) and the write
+// (wroteLocked), each a swap in memory.
+func (g *Signer) syncOnce(ctx context.Context, p Published) (retry bool, err error) {
+	l, err := g.store.Load(ctx)
+	g.mu.Lock()
+	plan, err := g.planLocked(l, err, p)
+	g.mu.Unlock()
+	if err != nil || !plan.write {
+		return false, err
+	}
+	w, err := g.store.Save(ctx, l, plan.next)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	retry, err = g.wroteLocked(w, err, plan.reset)
+	switch {
+	case err != nil:
+	case plan.reset != "":
+		g.status.RevokedPutBack, g.status.RevokedLost = plan.putBack, plan.lost
+	case plan.pending:
+		g.status.PendingPutBack += plan.putBack
+	}
+	return retry, err
+}
+
+// pendingRevokedLocked puts the revoked API tokens of p's union that
+// next's list lacks into it, while next's rolled-back reset is pending
+// (#2425). The gateway that wrote the reset put back its own union, but
+// another gateway may have run across the restore and verified revokes
+// that one never read: it started after the restore, or it won the race
+// to write the reset. Those revokes are in no list until this gateway
+// adds them, and a node that starts later would take the tokens.
+//
+// Only while the reset is pending: a pending reset means no approval-key
+// rotation ran since the restore (a rotation clears it, and so does a
+// wipe, whose new approval key ends every earlier token), and only a
+// rotation drops tokens from the list on purpose (droppedRetired). So a
+// token in the union and not in the list is one the restore lost, or one
+// a rotation from before the backup dropped (droppedRetired, maybe in
+// this same pass). Putting that one back holds room until it expires,
+// and is needed when the backup is older than the rotation (keepRevoked).
+// Once an operator rotates or acknowledges, nothing is added any more.
+//
+// It changes next only when it adds a token; lost is counted either way
+// (Status.PendingLost).
+func (g *Signer) pendingRevokedLocked(next State, p Published, now time.Time) (State, int, error) {
+	if next.ResetPending == 0 {
+		return next, 0, nil
+	}
+	kept, putBack, lost, err := keepRevoked(next, p.Revoked, now, g.revokedTag)
+	if err != nil {
+		return next, 0, err
+	}
+	g.status.PendingLost = lost
+	if putBack == 0 {
+		return next, 0, nil
+	}
+	return kept, putBack, nil
 }
 
 // floorLocked is the generation the Secret must not be below: the
@@ -275,47 +413,62 @@ func (g *Signer) floorLocked() uint64 {
 	return max(g.published, g.high)
 }
 
-// syncLocked reads once and writes at most once. retry is a lost race.
-func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (retry bool, err error) {
-	l, err := g.store.Load(ctx)
+// planLocked applies a pass's read (l, or the error that ended it) and
+// says what to write. Signing follows the read at once: an empty or older
+// Secret drops the state held, the Secret's own state is taken.
+func (g *Signer) planLocked(l Loaded, err error, p Published) (syncPlan, error) {
 	if err != nil {
 		g.status.Phase, g.status.Err = phaseOf(err), err.Error()
-		return false, err
+		return syncPlan{}, err
 	}
 	now := g.clock()
-	g.published, g.cellKnown = published, known
+	g.published, g.cellKnown = p.Generation, p.Known
 	floor := g.floorLocked()
 	switch {
 	case l.Empty:
 		g.drop()
-		if !known && published == 0 {
+		if !p.Known && p.Generation == 0 {
 			g.status.Phase = PhaseWaitingForCell
 			g.status.Err = "the signer Secret is empty and the cell has not said which generation it holds"
-			return false, nil
+			return syncPlan{}, nil
 		}
 		next, err := firstState(floor+1, now, g.random())
 		if err == nil {
 			next, _, err = g.upkeepIdentity(next, now)
 		}
 		if err != nil {
-			return false, g.failWrite(err)
+			return syncPlan{}, g.failWrite(err)
 		}
 		reset := Reset("")
 		if floor > 0 {
 			reset = ResetWiped
 		}
-		return g.write(ctx, l, next, reset)
+		return syncPlan{write: true, next: next, reset: reset}, nil
 	case l.State.Generation < floor:
 		g.drop()
-		next, err := g.rotate(l.State, floor+1, now)
+		// The restored keys may be ones the cell had rotated away from
+		// (#2033): none signs again, and none lives past the end the
+		// published set gives it.
+		restored := l.State.clone()
+		restored.TokenKeys = boundRestored(restored.TokenKeys, p, l.State.Generation, now, g.maxTTL)
+		next, err := g.rotate(restored, floor+1, now)
 		if err != nil {
-			return false, g.failWrite(err)
+			return syncPlan{}, g.failWrite(err)
+		}
+		signsAtOnce(next.TokenKeys, now)
+		// The backup's revoked list lacks every revoke made after it, and
+		// the approval key that signed those tokens goes forward. The ones
+		// this gateway verified go back in, so a node that starts after the
+		// restore refuses them too (#2033).
+		next, putBack, lost, err := keepRevoked(next, p.Revoked, now, g.revokedTag)
+		if err != nil {
+			return syncPlan{}, g.failWrite(err)
 		}
 		// The approval key goes forward, so the tokens made after the
 		// backup still work and neither list counts them: creates wait for
 		// the operator (State.ResetPending).
 		next.ResetPending = next.Generation
-		return g.write(ctx, l, next, ResetRolledBack)
+		return syncPlan{write: true, next: next, reset: ResetRolledBack, putBack: putBack, lost: lost}, nil
 	}
 	// The Secret's own state: sign with it now, even before a rotation
 	// below is written.
@@ -328,14 +481,24 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 			// generation with the same token keys.
 			next, changed, err := g.upkeepIdentity(l.State.clone(), now)
 			if err != nil {
-				return false, g.failWrite(err)
+				return syncPlan{}, g.failWrite(err)
 			}
 			next, dropped := next.droppedRetired(now)
-			if !changed && !dropped {
-				return false, nil
+			// A state with no root (a build before #2004 wrote it) gets
+			// one, with the same keys: entries wait for it (ErrNoRoot).
+			next, rooted, err := next.withRoot(now, g.random())
+			if err != nil {
+				return syncPlan{}, g.failWrite(err)
+			}
+			next, putBack, err := g.pendingRevokedLocked(next, p, now)
+			if err != nil {
+				return syncPlan{}, g.failWrite(err)
+			}
+			if !changed && !dropped && !rooted && putBack == 0 {
+				return syncPlan{}, nil
 			}
 			next.Version, next.Generation = StateVersion, l.State.Generation+1
-			return g.write(ctx, l, next, "")
+			return syncPlan{write: true, next: next, pending: next.ResetPending != 0, putBack: putBack}, nil
 		}
 		// A state with no approval key (a build before Phase 4i wrote it)
 		// gets one by a rotation, the Secret first, as a ring promote
@@ -346,9 +509,9 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 			next, _, err = g.upkeepIdentity(next, now)
 		}
 		if err != nil {
-			return false, g.failWrite(err)
+			return syncPlan{}, g.failWrite(err)
 		}
-		return g.write(ctx, l, next, "")
+		return syncPlan{write: true, next: next}, nil
 	}
 	if l.State.Version > StateVersion || l.RingKeyID > cur {
 		// A newer build's state is that build's to rotate (Store.Save
@@ -360,13 +523,66 @@ func (g *Signer) syncLocked(ctx context.Context, published uint64, known bool) (
 		// pass, and each rotation drops the oldest key that signed live
 		// tokens. A ring's current key id never goes lower, so the
 		// later seal is the one to keep.
-		return false, nil
+		return syncPlan{}, nil
 	}
 	next, err := g.rotate(l.State, l.State.Generation+1, now)
 	if err != nil {
-		return false, g.failWrite(err)
+		return syncPlan{}, g.failWrite(err)
 	}
-	return g.write(ctx, l, next, "")
+	next, putBack, err := g.pendingRevokedLocked(next, p, now)
+	if err != nil {
+		return syncPlan{}, g.failWrite(err)
+	}
+	return syncPlan{write: true, next: next, pending: next.ResetPending != 0, putBack: putBack}, nil
+}
+
+// boundRestored gives each token key of a rolled-back state (restored at
+// generation restoredGen) the end it may keep (#2033). The Secret may hold
+// a key the cell had rotated away from, even one that leaked, so no
+// restored key gets a lifetime the published set, which every worker
+// holds, did not give it:
+//
+//	in the set with an end      that end
+//	in the set with none        now + maxTTL + ClockSkew: the last token
+//	                            a gateway could have signed with it; no
+//	                            SignLead, since it signs no more
+//	not in the set, another     now, so it is dropped: the cell had ended
+//	key under its id, or no     it, or nothing says it had not. Its
+//	set newer than restoredGen  tokens fail, as the lost keys' do
+//
+// A key's own end, when it has one, is kept if it is earlier.
+func boundRestored(keys []TokenKey, p Published, restoredGen uint64, now time.Time, maxTTL time.Duration) []TokenKey {
+	newer := p.TokenKeys != nil && p.Generation > restoredGen
+	out := make([]TokenKey, 0, len(keys))
+	for _, k := range keys {
+		end := now.Unix()
+		if pk, ok := p.TokenKeys[k.ID]; newer && ok && len(k.Seed) == ed25519.SeedSize &&
+			pk.Public.Equal(ed25519.NewKeyFromSeed(k.Seed).Public()) {
+			end = pk.NotAfter.Unix()
+			if pk.NotAfter.IsZero() {
+				end = now.Add(maxTTL + sandboxtoken.ClockSkew).Unix()
+			}
+		}
+		if k.NotAfter != 0 {
+			end = min(end, k.NotAfter)
+		}
+		k.NotAfter = end
+		out = append(out, k)
+	}
+	return out
+}
+
+// signsAtOnce dates the current token key of keys back by SignLead and
+// ClockSkew, so it signs at once (signingKeyOf), even on a gateway whose
+// clock is a little behind: after a rollback no restored key signs again
+// in the lead. Created is the field every build reads for the lead, so an
+// older gateway reading the state signs with the new key too.
+func signsAtOnce(keys []TokenKey, now time.Time) {
+	for i := range keys {
+		if keys[i].NotAfter == 0 {
+			keys[i].Created = now.Add(-SignLead - sandboxtoken.ClockSkew).Unix()
+		}
+	}
 }
 
 // rotate is rotate with the identity keys' part of a ring promote or a
@@ -380,9 +596,15 @@ func (g *Signer) rotate(st State, gen uint64, now time.Time) (State, error) {
 }
 
 // write saves next over l and signs with it once it is stored, never
-// before (condition 3: the Secret first, then signing and publishing).
+// before (condition 3: the Secret first, then signing and publishing). It
+// holds mu across the call: a pass uses syncOnce instead.
 func (g *Signer) write(ctx context.Context, l Loaded, next State, reset Reset) (bool, error) {
 	w, err := g.store.Save(ctx, l, next)
+	return g.wroteLocked(w, err, reset)
+}
+
+// wroteLocked applies a write's result: w, as stored, or the error.
+func (g *Signer) wroteLocked(w Loaded, err error, reset Reset) (bool, error) {
 	if errors.Is(err, ErrConflict) {
 		return true, err
 	}
@@ -410,6 +632,9 @@ func (g *Signer) take(l Loaded, now time.Time) {
 	g.loaded, g.have, g.readAt = l, true, now
 	g.high = max(g.high, l.State.Generation)
 	g.status.Phase, g.status.Err, g.status.Generation = PhaseReady, "", l.State.Generation
+	if g.status.ResetPending != l.State.ResetPending {
+		g.status.PendingPutBack, g.status.PendingLost = 0, 0
+	}
 	g.status.ResetPending = l.State.ResetPending
 }
 
@@ -467,6 +692,20 @@ func (g *Signer) SandboxTokenSigner() (uint32, ed25519.PrivateKey, error) {
 	return k.ID, ed25519.NewKeyFromSeed(k.Seed), nil
 }
 
+// Root is the public half of the root of the state this gateway holds,
+// the one its entries are signed with (Entries): what the pass publishes
+// to the root ConfigMap (RootMap), and what this gateway's own mirror
+// checks its entries with. false while it holds no state, or one with no
+// root yet.
+func (g *Signer) Root() (ed25519.PublicKey, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.have || g.loaded.State.Root == nil {
+		return nil, false
+	}
+	return g.loaded.State.Root.Public(), true
+}
+
 // signingKey is the token key that signs at now (signingKeyOf).
 func signingKey(st State, now time.Time) (TokenKey, bool) {
 	return signingKeyOf(st.TokenKeys, now)
@@ -518,8 +757,9 @@ func (g *Signer) Sign(c sandboxtoken.Claims) (string, sandboxtoken.Claims, error
 // Entries returns the generation this gateway signs with and one entry per
 // key of it that has not ended, token keys first, then approval keys
 // (Phase 4i), then one per identity key the JWKS lists, each signed by the
-// data ring's current signing key (pkg/signedkey) under its own use. They
-// are public. ErrNotSigning while the gateway holds no state.
+// state's root (RootKey, pkg/signedkey) under its own use. They are
+// public. ErrNotSigning while the gateway holds no state; ErrNoRoot while
+// it holds one a build before #2004 wrote.
 func (g *Signer) Entries() (uint64, [][]byte, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -570,15 +810,24 @@ func (g *Signer) entriesLocked() (uint64, [][]byte, error) {
 	if st.IdentityKeys != nil {
 		identity = st.IdentityKeys.Published(now)
 	}
-	ringKey := g.store.ring.CurrentKeyID()
-	// Within one generation keys only leave, so the count names the set.
-	if c := g.entries; c.signed != nil && c.gen == st.Generation && c.ringKey == ringKey && c.live == len(live)+len(identity) {
-		return st.Generation, cloneEntries(c.signed), nil
-	}
-	root, err := g.store.ring.RingSigningKey()
-	if err != nil {
+	// The ring no longer signs entries, but a customer who revokes their
+	// key store still stops the cell's gateways publishing (eng D12), as
+	// they did when the ring signed.
+	if err := g.ringRevoked(); err != nil {
 		return 0, nil, err
 	}
+	// Within one generation keys only leave, so the count names the set;
+	// the root is the state's, so one generation has one root.
+	if c := g.entries; c.signed != nil && c.gen == st.Generation && c.live == len(live)+len(identity) {
+		return st.Generation, cloneEntries(c.signed), nil
+	}
+	if st.Root == nil {
+		// A state a build before #2004 wrote: the pass gives it a root
+		// at its next write (withRoot). Until then there is nothing a
+		// worker could check, so nothing is published.
+		return 0, nil, ErrNoRoot
+	}
+	root := st.Root.signer()
 	out := make([][]byte, 0, len(live))
 	for _, uk := range live {
 		k := uk.key
@@ -616,8 +865,16 @@ func (g *Signer) entriesLocked() (uint64, [][]byte, error) {
 		}
 		out = append(out, signed)
 	}
-	g.entries = entryCache{gen: st.Generation, ringKey: ringKey, live: len(out), signed: out}
+	g.entries = entryCache{gen: st.Generation, live: len(out), signed: out}
 	return st.Generation, cloneEntries(out), nil
+}
+
+// ringRevoked is secrets.ErrKeyRevoked while the data ring is revoked.
+func (g *Signer) ringRevoked() error {
+	if g.store.ring.Revoked() {
+		return fmt.Errorf("gateway signer: %w", secrets.ErrKeyRevoked)
+	}
+	return nil
 }
 
 func cloneEntries(in [][]byte) [][]byte {
@@ -648,9 +905,11 @@ func newKey(gen uint64, now time.Time, r io.Reader) (TokenKey, error) {
 	return TokenKey{ID: id, Seed: seed, Created: now.Unix()}, nil
 }
 
-// firstState is a state with one new token key and one new approval key,
-// at generation gen. Both keys take the id the write of gen makes: they
-// are filed by use (pkg/signedkey), so the two never meet in one set.
+// firstState is a state with one new token key, one new approval key and a
+// new root, at generation gen. Both keys take the id the write of gen
+// makes: they are filed by use (pkg/signedkey), so the two never meet in
+// one set. A wiped Secret's first state has a new root too: the old one
+// went with the Secret, and the pass publishes the new one (RootMap).
 func firstState(gen uint64, now time.Time, r io.Reader) (State, error) {
 	k, err := newKey(gen, now, r)
 	if err != nil {
@@ -660,7 +919,11 @@ func firstState(gen uint64, now time.Time, r io.Reader) (State, error) {
 	if err != nil {
 		return State{}, err
 	}
-	s := State{Version: StateVersion, Generation: gen, TokenKeys: []TokenKey{k}, ApprovalKeys: []ApprovalKey{a}}
+	root, err := newRoot(now, r)
+	if err != nil {
+		return State{}, err
+	}
+	s := State{Version: StateVersion, Generation: gen, TokenKeys: []TokenKey{k}, ApprovalKeys: []ApprovalKey{a}, Root: root}
 	return s, s.Validate()
 }
 
@@ -672,9 +935,10 @@ func firstState(gen uint64, now time.Time, r io.Reader) (State, error) {
 // Everything else in st is the customer's, not the ring's, and goes
 // forward as it was: the approval keys (records and approvals they signed
 // must keep checking), the identity floor, the revoked-token list and the
-// identity keys (Signer.rotate rekeys those after it). A state with no
-// current approval key (a build before Phase 4i wrote it) gets one here,
-// under the same id rule as the token key.
+// identity keys (Signer.rotate rekeys those after it) and the root. A
+// state with no current approval key (a build before Phase 4i wrote it)
+// gets one here, under the same id rule as the token key, and one with no
+// root (before #2004) gets one.
 func rotate(st State, gen uint64, now time.Time, maxTTL time.Duration, r io.Reader) (State, error) {
 	k, err := newKey(gen, now, r)
 	if err != nil {
@@ -710,6 +974,12 @@ func rotate(st State, gen uint64, now time.Time, maxTTL time.Duration, r io.Read
 			return State{}, err
 		}
 		next.ApprovalKeys = append(next.ApprovalKeys, a)
+	}
+	// The root goes forward as it is: a rotation is of the token keys. A
+	// state a build before #2004 wrote gets its first root here.
+	next, _, err = next.withRoot(now, r)
+	if err != nil {
+		return State{}, err
 	}
 	return next, next.Validate()
 }

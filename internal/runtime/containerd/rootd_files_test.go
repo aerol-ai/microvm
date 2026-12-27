@@ -74,17 +74,22 @@ func readString(t *testing.T, p string) string {
 // TestHelperHostFilesMatchTheDriver: the host files the root helper
 // writes from typed values are the ones this driver writes today
 // (prepareSandboxHostFiles), byte for byte, given what the driver reads
-// from the host: the resolver settings in resolvconf.HostPath, the
-// localhost lines, and the container ID as hostname. T4 sends exactly
-// these values in split mode.
+// from the host: the resolver settings (here a systemd-resolved host's,
+// so its upstream list), the localhost lines, and the container ID as
+// hostname. T4 sends exactly these values in split mode (hostNaming).
 func TestHelperHostFilesMatchTheDriver(t *testing.T) {
+	useHostResolvFiles(t, "nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch .\n",
+		"nameserver 10.0.0.2\nnameserver fd00:ec2::253\nsearch ec2.internal\n")
 	own, err := prepareSandboxHostFiles(t.TempDir(), "sb-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	dns, err := resolvconf.Parse(resolvconf.HostPath)
+	dns, err := hostNaming("sb-1")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := readString(t, own.ResolvConf); got != "search ec2.internal\nnameserver 10.0.0.2\n" {
+		t.Fatalf("resolv.conf = %q", got)
 	}
 	helper, err := startHelper(t).EnsureHostFiles(context.Background(), &rootdpb.EnsureHostFilesRequest{
 		ContainerId: "sb-1", Hostname: "sb-1",
@@ -92,7 +97,7 @@ func TestHelperHostFilesMatchTheDriver(t *testing.T) {
 			{Address: "127.0.0.1", Names: []string{"localhost"}},
 			{Address: "::1", Names: []string{"localhost", "ip6-localhost", "ip6-loopback"}},
 		},
-		Nameservers: dns.Nameservers, Search: dns.Search, DnsOptions: dns.Options,
+		Nameservers: dns.GetNameservers(), Search: dns.GetSearch(), DnsOptions: dns.GetDnsOptions(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -133,11 +138,11 @@ func TestHelperResolvConfShapes(t *testing.T) {
 			if err := os.WriteFile(host, []byte(body), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			driver, err := resolvconf.Generate(host)
+			driver, err := resolvconf.Generate(resolvconf.Sources{Host: host})
 			if err != nil {
 				t.Fatal(err)
 			}
-			dns, err := resolvconf.Parse(host)
+			dns, err := resolvconf.Parse(resolvconf.Sources{Host: host})
 			if err != nil {
 				t.Fatal(err)
 			}

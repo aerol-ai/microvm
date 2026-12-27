@@ -106,8 +106,8 @@ func SignTokenRecord(key crypto.Signer, cell string, r TokenRecord) ([]byte, err
 // VerifyTokenRecord checks that signed is a token-record signature by a
 // key in keys over exactly the fields of r, made for cell (the reader's
 // own), and returns the id of the key that signed it (signing.KeyID's
-// form). keys must hold only approval keys whose entries the data ring
-// signed.
+// form). keys must hold only approval keys whose entries the gateways'
+// root signed.
 func VerifyTokenRecord(keys signing.KeySet, cell string, r TokenRecord, signed []byte) (string, error) {
 	if len(signed) == 0 {
 		return "", ErrTokenRecordUnsigned
@@ -161,6 +161,12 @@ func tokenRecordPayload(cell string, r TokenRecord) ([]byte, error) {
 		// Enrollment tokens are made and used on the cell only: no gateway
 		// signs one, so no data node honours one.
 		return nil, fmt.Errorf("%w: an enrollment token is never signed", ErrInvalidTokenRecord)
+	}
+	if r.RenewedFrom != "" {
+		// Only the enrollment credential renews itself (#2300), so no
+		// gateway signs a successor. A signed record that names one is
+		// not a gateway's: no data node honours it.
+		return nil, fmt.Errorf("%w: a renewed token is never signed", ErrInvalidTokenRecord)
 	}
 	created, err := signedSeconds("created_at", r.CreatedAt)
 	if err != nil {

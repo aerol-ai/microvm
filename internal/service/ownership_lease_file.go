@@ -50,7 +50,7 @@ func (s *Service) ownershipLeaseFileOn() bool {
 
 // recordOwnershipRead takes the read sent at sent: rows are the local
 // recreate-policy sandboxes the read asked about, placements what the
-// leader answered for them. It writes the file before confirmOwnership
+// leader answered for them. It writes the file before readOwnershipLocked
 // thaws anything.
 func (s *Service) recordOwnershipRead(ctx context.Context, sent time.Time, rows []*models.Sandbox, placements map[string]cluster.Placement, self string) {
 	if !s.ownershipLeaseFileOn() {
@@ -111,7 +111,7 @@ func (s *Service) publishOwnershipFence(ctx context.Context) error {
 	confirmed := !f.confirmed.IsZero()
 	f.mu.Unlock()
 	if !confirmed {
-		if err := s.confirmOwnership(ctx, time.Now()); err != nil {
+		if err := s.confirmOwnershipNow(ctx); err != nil {
 			return fmt.Errorf("fence the new sandbox: this node's first ownership read failed (%v): %w", err, ErrOwnershipFenced)
 		}
 	}

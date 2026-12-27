@@ -449,7 +449,7 @@ func TestMirrorSyncDepsPlanCoversTheMirrorLayout(t *testing.T) {
 		"deps/buildkit/v0.34.2/buildkit-v0.34.2.linux-arm64.tar.gz (sha256 a4ad483a33b2f1544c5ccce1c5956c559e1a6e84b8bf6cedd847d695885237a3)",
 		"deps/rootlesskit/v3.3.0/rootlesskit-x86_64.tar.gz (sha256 0e757c8f80510d764df8c9a5f169805580b48d02329f0a200900e261ecec27ed)",
 		"deps/rootlesskit/v3.3.0/rootlesskit-aarch64.tar.gz (sha256 7a159e79ef3e65e1f2702ab89537bb79de67b433428328b9626cf75786dbe43a)",
-		"deps/workerd/v1.20260717.1/workerd-linux-64.gz",
+		"deps/workerd/v1.20261223.1/workerd-linux-64.gz",
 		// x86_64 on v1.18.0 with the 6.18.65 kernel, aarch64 and x86_64's
 		// rollback release on v1.15.1 (plans/firecracker-v1.18-kvm.md D8, D14).
 		"deps/firecracker/v1.18.0/firecracker-v1.18.0-x86_64.tgz",

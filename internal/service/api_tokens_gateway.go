@@ -285,7 +285,8 @@ func (s *Service) revokeAPITokenAtGateway(ctx context.Context, id string) error 
 		gatewayTokenRevokesRefused.Add("signer", 1)
 		return fmt.Errorf("%w: %v", ErrAPITokenRevokeUnavailable, err)
 	}
-	if err := s.apiTokenBackend().remove(ctx, id); err != nil {
+	ended, err := s.apiTokenBackend().remove(ctx, id)
+	if err != nil {
 		switch {
 		case errors.Is(err, ErrAPITokenRevokeCellOnly):
 			gatewayTokenRevokesRefused.Add("cell_only", 1)
@@ -307,6 +308,7 @@ func (s *Service) revokeAPITokenAtGateway(ctx context.Context, id string) error 
 		}
 		return err
 	}
+	s.recordAPITokenRenewEnded(ctx, id, ended)
 	if full {
 		return ErrAPITokenRevokedListFull
 	}
@@ -326,7 +328,8 @@ func (s *Service) revokeAPITokenAtGateway(ctx context.Context, id string) error 
 // checked says a 0 means "no such record": the mirror's copy is current,
 // and the gate could check a record, which it does with the keys and the
 // revoked list of g's own state. A gateway that just started has neither
-// yet; the gate then refuses every record, so a lost token reads as none.
+// yet; the gate then refuses every record as one it could not check, which
+// the mirror answers not fresh, so checked is false.
 func (s *Service) liveSignedTokenExpiry(g *gatewaysigner.Signer, id string) (expiry int64, checked bool) {
 	rec, found, fresh := s.APITokenLookup().LookupToken(id)
 	checked = fresh && g.Status().Signing

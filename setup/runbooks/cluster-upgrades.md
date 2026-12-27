@@ -253,8 +253,14 @@ shows `servers only` or `data-plane only` under Settings):
    cell's `spec.version` moves. The customer's gateways and workers stay
    on their release. The fleet manager sets
    `spec.orchestrator.controlOnly.upgradeFromMin` in the same update: the
-   new version's `upgrade_from_min`. If it is empty, no upgrade starts,
-   and the operator says why in an `UpgradeNotStarted` Warning event.
+   new version's `upgrade_from_min`. From the first release after v0.8.0,
+   a `helm upgrade` to the new release's published chart sets it when
+   `cluster.version` is empty or names that release: the chart carries its
+   own release's value. v0.8.0's chart does not, so set it by hand there.
+   Remove a floor you set by hand when you move to a chart after v0.8.0.
+   Until you do, the chart uses the later of yours and its own.
+   If it is empty, no upgrade starts, and the operator says why in an
+   `UpgradeNotStarted` Warning event.
 2. Later, in the customer's window, Aerol's fleet manager moves the data
    plane (`scope: data-plane`) through `POST /v1/cluster/upgrade`. The
    customer's operator follows it and swaps each node's image.
@@ -298,6 +304,16 @@ What the cell holds to:
   servers back below a release they finalized. Move the data plane first.
 - An apply with another scope than the rollout in flight is refused with
   `rollout_conflict`. Wait until it is finalized.
+- **An apply with `start_only` never restarts a rollout.** When the
+  rollout to the same target was stopped, failed or rolled back, such an
+  apply answers `rollout_ended` (409) and writes nothing: a person decides
+  what happens next. An apply without `start_only` restarts a stopped or
+  failed rollout, as before. To try a rolled-back target again with
+  `start_only`, add `retry_of` with that rollout's id. Automation should
+  send `start_only`, so it never restarts a rollout a person stopped. The
+  leader decides this, and a leader from before `start_only` ignores the
+  field. The AerolCluster's `status.rollout.scope` says which nodes a
+  rollout moves: `servers`, `data-plane` or `all`.
 - **A trial cell has one server** (`spec.orchestrator.controlOnly.trial`).
   No majority stays up while it restarts, so the operator applies its
   rollout with `allow_downtime`. New sandboxes get `503` for the few
@@ -383,10 +399,10 @@ A gate reads one or two groups of nodes:
 
 - Every gate reads the orchestrator nodes (the servers). A remote cell
   reads them through the cell link.
-- Most gates also read every live node of the node's own cell. Four
+- Most gates also read every live node of the node's own cell. Five
   gates read only the servers: `RestoredConfirmSupported`,
-  `RestoreHoldReportSupported`, `moveHandoffReplicated` and
-  `deleteProofReadServed`.
+  `RestoreHoldReportSupported`, `moveHandoffReplicated`,
+  `deleteProofReadServed` and `reservationOwnerFenceReplicated`.
 
 Each gateway and worker exports these series for its gates:
 

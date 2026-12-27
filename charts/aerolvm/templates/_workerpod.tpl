@@ -222,6 +222,36 @@ initContainers:
       {{- if $isolate }}
       - { name: isolate-jail, mountPath: {{ $jailBase }} }
       {{- end }}
+  {{- if $wasm }}
+  # The WASM workers' audit spill root (#2273): sandboxd's audit folder and
+  # its wasm-spill folder, each the agent's alone (0700), as sandboxd makes
+  # them. The runtime container mounts that one folder, where the root
+  # helper hands each worker its own spill folder; made here first, as the
+  # agent, since the kubelet would make a missing one as root. It follows
+  # no link, and a folder there that is not the agent's alone stops the pod
+  # with what is wrong (sandboxd spill-root). As the agent, with no rights,
+  # after split-folders gave the agent the volume's top.
+  - name: spill-root
+    image: {{ include "aerolvm.image" (dict "root" $root "name" "aerolvm") }}
+    imagePullPolicy: {{ $root.Values.image.pullPolicy }}
+    command: ["sandboxd", "spill-root", "/var/lib/sandboxd"]
+    terminationMessagePolicy: FallbackToLogsOnError
+    securityContext:
+      runAsUser: 65531
+      runAsGroup: 65531
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+      seccompProfile:
+        type: RuntimeDefault
+    resources:
+      requests: { cpu: 100m, memory: 64Mi }
+      limits: { cpu: 100m, memory: 64Mi }
+    volumeMounts:
+      - { name: state, mountPath: /var/lib/sandboxd }
+  {{- end }}
   {{- if $isolate }}
   # workerd for the V8 jail, from this release's agent image, into a folder
   # of root's that only the runtime container mounts, read only: the root
@@ -357,8 +387,8 @@ containers:
       - { name: SB_ENABLE_ISOLATE, value: "true" }
       - { name: SB_ISOLATE_USE_JAIL, value: "true" }
       - { name: SB_ISOLATE_JAIL_CHROOT_BASE, value: {{ $jailBase }} }
-      - { name: SB_ISOLATE_JAIL_UID, value: {{ $root.Values.worker.isolate.jailUID | quote }} }
-      - { name: SB_ISOLATE_JAIL_GID, value: {{ $root.Values.worker.isolate.jailUID | quote }} }
+      - { name: SB_ISOLATE_JAIL_UID, value: {{ include "aerolvm.isolateJailUID" $root | quote }} }
+      - { name: SB_ISOLATE_JAIL_GID, value: {{ include "aerolvm.isolateJailUID" $root | quote }} }
       - { name: SB_ISOLATE_WORKERD_PATH, value: /opt/aerolvm-workerd/workerd }
       {{- end }}
       {{- if $root.Values.edge.enabled }}
@@ -419,6 +449,17 @@ containers:
       # a restart of this container, which forgets the rest, and ends with
       # the pod (internal/rootswap floor.go).
       - { name: supervisor-state, mountPath: /var/lib/aerolvm-supervisor }
+      {{- if $wasm }}
+      # The WASM workers' audit spill root, the one folder of the agent's
+      # state volume mounted here (#2273), at the path sandboxd uses: the
+      # helper opens each worker's folder in it with no link followed, and
+      # only while the root is the agent's alone and the folder the
+      # agent's, in the workers' group (internal/rootd openSpillFolder).
+      # The drain then moves a segment into the audit folder with one
+      # rename, on the agent's side, where both are one volume. The
+      # spill-root init container made it, as the agent.
+      - { name: state, mountPath: /var/lib/sandboxd/audit/wasm-spill, subPath: audit/wasm-spill }
+      {{- end }}
       {{- else }}
       # The network namespaces the agent makes, where containerd starts
       # sandboxes in them. Bidirectional, so the supervisor's unmount
@@ -662,8 +703,8 @@ containers:
       - { name: SB_ISOLATE_JAIL_CHROOT_BASE, value: {{ $jailBase }} }
       # The user each jailed workerd runs as; adoption at a restart stops a
       # group recorded with another.
-      - { name: SB_ISOLATE_JAIL_UID, value: {{ $root.Values.worker.isolate.jailUID | quote }} }
-      - { name: SB_ISOLATE_JAIL_GID, value: {{ $root.Values.worker.isolate.jailUID | quote }} }
+      - { name: SB_ISOLATE_JAIL_UID, value: {{ include "aerolvm.isolateJailUID" $root | quote }} }
+      - { name: SB_ISOLATE_JAIL_GID, value: {{ include "aerolvm.isolateJailUID" $root | quote }} }
       {{- end }}
       {{- if $root.Values.worker.firecracker.enabled }}
       # The image's guest kernel; the templates, the jailer's chroots and
@@ -697,8 +738,9 @@ containers:
       {{- end }}
       {{- end }}
       - { name: SB_JAILER_CHROOT_BASE, value: /var/lib/sandboxd/jailer }
-      - { name: SB_JAILER_UID, value: {{ $root.Values.worker.firecracker.jailerUID | quote }} }
-      - { name: SB_JAILER_GID, value: {{ $root.Values.worker.firecracker.jailerUID | quote }} }
+      {{- include "aerolvm.checkJailerUID" $root }}
+      - { name: SB_JAILER_UID, value: {{ include "aerolvm.jailerUID" $root | quote }} }
+      - { name: SB_JAILER_GID, value: {{ include "aerolvm.jailerUID" $root | quote }} }
       {{- end }}
       {{- with include "aerolvm.firecrackerWarmPoolEnv" $root }}{{ . | nindent 6 }}{{ end }}
       # The runtime image's aerolvm-runsc restores a moved gVisor sandbox.
@@ -745,6 +787,7 @@ containers:
       - { name: SB_ENABLE_CADDY, value: "false" }
       {{- end }}
       {{- with include "aerolvm.identityEnv" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.gatewayRootEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- range $k, $v := $root.Values.worker.extraEnv }}
       - { name: {{ $k }}, value: {{ $v | quote }} }
@@ -784,6 +827,7 @@ containers:
       - { name: etc, mountPath: /etc/sandboxd }
       {{- end }}
       {{- with include "aerolvm.identityFileMount" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.gatewayRootMount" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditMount" $root }}{{ . | nindent 6 }}{{ end }}
       {{- if $split }}
       # The folder sandboxd shares with the root helper (the helper's
@@ -930,6 +974,7 @@ containers:
       - { name: egress-state, mountPath: /var/lib/aerolvm-egress }
 volumes:
   {{- with include "aerolvm.identityFileVolume" $root }}{{ . | nindent 2 }}{{ end }}
+  {{- with include "aerolvm.gatewayRootVolume" $root }}{{ . | nindent 2 }}{{ end }}
   {{- with include "aerolvm.auditVolume" $root }}{{ . | nindent 2 }}{{ end }}
   - name: containerd
     {{- toYaml $root.Values.worker.containerdVolume | nindent 4 }}

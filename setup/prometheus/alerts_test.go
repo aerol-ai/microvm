@@ -233,8 +233,11 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		// A rollback's reset that waits for the operator (part 3b-4b).
 		"SandboxdGatewaySignerResetPending": "warning",
 		"SandboxdGatewayKeysRefused":        "critical",
-		"SandboxdTokenRecordRefused":        "critical",
-		"SandboxdTokenRecordsUnchecked":     "critical",
+		// The gateways' root (#2004).
+		"SandboxdGatewayRootChanged":    "critical",
+		"SandboxdGatewayRootMissing":    "critical",
+		"SandboxdTokenRecordRefused":    "critical",
+		"SandboxdTokenRecordsUnchecked": "critical",
 		// The approved identity file on a remote cell's data nodes (#2168).
 		"SandboxdIdentityApprovalRefused":     "critical",
 		"SandboxdIdentityWaiting":             "warning",
@@ -367,7 +370,7 @@ func TestRootHelperRefusalAlertRule(t *testing.T) {
 			// increase() sees no rise on a series' first sample, and a
 			// refusal's series is born at 1: without this clause the first
 			// refusal on a node, usually the only one, never fires.
-			if !strings.Contains(r.Expr, "unless aerolvm_rootd_refusals_total offset 5m") {
+			if !strings.Contains(r.Expr, "unless max_over_time(aerolvm_rootd_refusals_total[5m] offset 5m)") {
 				t.Errorf("the expression lost its first-refusal clause: %s", r.Expr)
 			}
 		}
@@ -380,10 +383,15 @@ func TestRootHelperRefusalAlertRule(t *testing.T) {
 // TestRootHelperRefusalAlertFires runs promtool's unit tests for the alert
 // (testdata/sandboxd-rootd-refusals.test.yaml): a node's first refusal, a
 // later one and one after a sandboxd restart each fire, and a flat counter
-// does not. It runs them on the setup file and again on the chart's copy,
-// whose group has no 30s interval of its own. It needs promtool on PATH (or
-// PROMTOOL), and skips without it unless AEROLVM_CHART_TOOLS=require; the
-// go-tests CI job installs promtool and requires it.
+// does not. One failed scrape, or a gap of up to 5 minutes, does not page
+// again; a restart that brings a counter of 1 back to 1 within 5 minutes
+// does not page either, the cost of skipping stale markers (#2447). Samples
+// 5 to 10 minutes apart page again late and short, and more than 10 apart
+// for the full 5 minutes. It runs them on the setup file and again on the
+// chart's copy, whose group has no 30s interval of its own. It needs
+// promtool on PATH (or PROMTOOL), and skips without it unless
+// AEROLVM_CHART_TOOLS=require; the go-tests CI job installs promtool and
+// requires it.
 func TestRootHelperRefusalAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-rootd-refusals.test.yaml")
 }
@@ -399,10 +407,12 @@ func TestKeyRevokedAlertFires(t *testing.T) {
 // TestGatewaySignerAlertsFire runs promtool's unit tests for the two
 // counter alerts of the gateway signer
 // (testdata/sandboxd-gateway-signer.test.yaml): a node's first reset or
-// refusal fires through the "unless ... offset 15m" branch, a later one
-// through increase(), and a flat counter does not. A pending reset fires
-// while its gauge is above 0. Same tools rule as
-// TestRootHelperRefusalAlertFires.
+// refusal fires through the clause for a new series, a later one through
+// increase(), and a flat counter does not. One failed scrape, or a gap of
+// up to 15 minutes, does not page again (#2447). Samples 15 to 30 minutes
+// apart page again late and short, and more than 30 apart for the full 15
+// minutes. A pending reset fires while its gauge is above 0. Same tools
+// rule as TestRootHelperRefusalAlertFires.
 func TestGatewaySignerAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-gateway-signer.test.yaml")
 }
@@ -411,7 +421,8 @@ func TestGatewaySignerAlertsFire(t *testing.T) {
 // approved identity file's alerts (testdata/sandboxd-identity-approval.test.yaml,
 // #2168): a refusal fires through either branch, the reasons that mean
 // "could not check yet" never page, and a long wait for the first answer
-// warns. Same tools rule as TestRootHelperRefusalAlertFires.
+// warns. One failed scrape, or a gap of up to 15 minutes, does not page
+// a refusal again (#2447). Same tools rule as TestRootHelperRefusalAlertFires.
 func TestIdentityApprovalAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-identity-approval.test.yaml")
 }
@@ -582,7 +593,8 @@ func githubAnchor(heading string) string {
 // #2228), on the setup rule and on the chart's copy: every reset an
 // operator makes pages, the first one on a node too (a series born at 1),
 // a refused reset never does, and a restart that drops the counter does
-// not fire. Same tools rule as TestRootHelperRefusalAlertFires.
+// not fire. One failed scrape, or a gap of up to 15 minutes, does not
+// page again (#2447). Same tools rule as TestRootHelperRefusalAlertFires.
 func TestIdentityFloorResetAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-identity-floor-reset.test.yaml")
 }
@@ -592,7 +604,110 @@ func TestIdentityFloorResetAlertFires(t *testing.T) {
 // #2326), on the setup rule and on the chart's copy: a worker's first
 // floor file error fires (a series born at 1), a later one fires again,
 // each key on its own, and a restart that drops the counter does not
-// fire. Same tools rule as TestRootHelperRefusalAlertFires.
+// fire. One failed scrape, or a gap of up to 15 minutes, does not page
+// again (#2447). Same tools rule as TestRootHelperRefusalAlertFires.
 func TestIdentityFloorFileErrorsAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-identity-floor-file-errors.test.yaml")
+}
+
+// TestAuditWasmSpillAlertsFire runs promtool's unit tests for
+// SandboxdAuditWasmSpillCut and SandboxdAuditWasmWorkerQuarantined
+// (testdata/sandboxd-audit-wasm-spill.test.yaml, #2336), on the setup rules
+// and on the chart's copies: a cut or a quarantine fires, the first one
+// too when the pass at sandboxd's start counted before the first scrape (a
+// series born above 0), a counter that stays 0 never fires, and a restart
+// that drops it does not. On a node whose counter is above 0, a gap in the
+// scrapes of more than 15 minutes pages again, and a shorter one, or one
+// failed scrape, does not. Same tools rule as TestRootHelperRefusalAlertFires.
+func TestAuditWasmSpillAlertsFire(t *testing.T) {
+	promtoolOnSetupAndChart(t, "sandboxd-audit-wasm-spill.test.yaml")
+}
+
+// TestAuditWasmSpillAlertRules lints the two spill alerts of #2336 the way
+// TestRootHelperRefusalAlertRule lints its own: each is in the secrets-audit
+// group with its severity and no wait, links to a heading that exists in
+// secrets-and-audit.md, queries only its own counter, which the Go tree
+// registers, and keeps the clause that fires on a series born above 0.
+// The runbooks that send readers to those headings must reach them too.
+func TestAuditWasmSpillAlertRules(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rules ruleFile
+	if err := yaml.Unmarshal(raw, &rules); err != nil {
+		t.Fatalf("sandboxd-alerts.yml does not parse: %v", err)
+	}
+	runbook, err := os.ReadFile(filepath.Join(root, "setup", "runbooks", "secrets-and-audit.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchors := map[string]bool{}
+	for _, line := range strings.Split(string(runbook), "\n") {
+		for _, prefix := range []string{"## ", "### "} {
+			if heading, ok := strings.CutPrefix(line, prefix); ok {
+				anchors[githubAnchor(heading)] = true
+			}
+		}
+	}
+	registered := goMetricLiterals(t, root)
+	metricRE := regexp.MustCompile(`aerolvm_[a-z0-9_]+`)
+	const runbookURL = "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#"
+	want := map[string]struct{ severity, metric string }{
+		"SandboxdAuditWasmSpillCut":          {"warning", "aerolvm_audit_worker_spill_cut_total"},
+		"SandboxdAuditWasmWorkerQuarantined": {"critical", "aerolvm_audit_worker_spill_quarantined_total"},
+	}
+	found := map[string]int{}
+	for _, g := range rules.Groups {
+		for _, r := range g.Rules {
+			w, ok := want[r.Alert]
+			if !ok {
+				continue
+			}
+			found[r.Alert]++
+			if g.Name != "sandboxd.secrets-audit" {
+				t.Errorf("%s is in group %q, want sandboxd.secrets-audit", r.Alert, g.Name)
+			}
+			if r.For != "0m" || r.Labels["severity"] != w.severity || r.Labels["component"] != "secrets-audit" ||
+				r.Annotations["summary"] == "" || r.Annotations["description"] == "" {
+				t.Errorf("%s: incomplete or delayed rule %+v", r.Alert, r)
+			}
+			anchor, ok := strings.CutPrefix(r.Annotations["runbook_url"], runbookURL)
+			if !ok || !anchors[anchor] {
+				t.Errorf("%s: runbook_url %q is not a heading of secrets-and-audit.md", r.Alert, r.Annotations["runbook_url"])
+			}
+			for _, name := range metricRE.FindAllString(r.Expr, -1) {
+				if name != w.metric || !registered[name] {
+					t.Errorf("%s queries %s; want %s, registered in the Go tree", r.Alert, name, w.metric)
+				}
+			}
+			// The window, not an instant offset: a failed scrape's stale
+			// marker must not page again (sandboxd-alerts.yml).
+			if !strings.Contains(r.Expr, "unless max_over_time("+w.metric+"[15m] offset 15m)") {
+				t.Errorf("%s lost its clause for a series born above 0: %s", r.Alert, r.Expr)
+			}
+		}
+	}
+	for alert := range want {
+		if found[alert] != 1 {
+			t.Errorf("%s found %d times, want 1", alert, found[alert])
+		}
+	}
+	linkRE := regexp.MustCompile(`secrets-and-audit\.md#(wasm-[a-z0-9-]+)`)
+	for _, name := range []string{"kubernetes.md", "wasm-runtime-health.md"} {
+		raw, err := os.ReadFile(filepath.Join(root, "setup", "runbooks", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		links := linkRE.FindAllStringSubmatch(string(raw), -1)
+		if len(links) == 0 {
+			t.Errorf("%s no longer links to the WASM spill sections", name)
+		}
+		for _, m := range links {
+			if !anchors[m[1]] {
+				t.Errorf("%s links to #%s, which is not a heading of secrets-and-audit.md", name, m[1])
+			}
+		}
+	}
 }

@@ -21,9 +21,9 @@ import (
 // with the data plane's approval key. So a gateway or worker takes a
 // version only when:
 //
-//	signed        the approval checks under a live approval key the data
-//	              ring vouches for (RecordKeys.ApprovalKeys), for this
-//	              node's own cell
+//	signed        the approval checks under a live approval key the
+//	              gateways' root vouches for (RecordKeys.ApprovalKeys),
+//	              for this node's own cell
 //	this file     the approval names this version and the SHA-256 of
 //	              these bytes
 //	newer         it is above the version this node uses, not below the

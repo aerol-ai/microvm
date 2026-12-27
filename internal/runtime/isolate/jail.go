@@ -54,8 +54,8 @@ type JailSpec struct {
 	// PidsMax bounds pids.max on the group cgroup (fork/thread bomb
 	// containment). Zero = unlimited; enterprise mode refuses that.
 	PidsMax int
-	// Jitless selects the reduced seccomp profile (and --jitless on the V8
-	// command line when the spawner realizes the spec).
+	// Jitless selects the reduced seccomp profile, and --jitless in the
+	// group's workerd config (pkg/isolate capnpConfig).
 	Jitless bool
 	// CgroupRoot is the parent cgroup; empty means pkg/isolate's default.
 	CgroupRoot string

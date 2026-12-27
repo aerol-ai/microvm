@@ -79,7 +79,8 @@ const (
 	// (restore_holds.go); 73 is opRegisterCutoff (fsm_cutoff_register.go);
 	// 74 is opReportRestoreHolds (restore_hold_reports.go; a placeholder);
 	// 75 is opAdminEndFreeze (unplaced_decide.go; a placeholder); 76 is
-	// opConfirmDestroyed (delete_proof_await.go; a placeholder).
+	// opConfirmDestroyed (delete_proof_await.go; a placeholder); 77 is
+	// opMarkAPITokenFirstUse (fsm_token_first_use.go; a placeholder).
 	opRegisterSnapshotNode opCode = 29 // record which node holds a snapshot's image (name → node, cluster-wide)
 	opForgetSnapshotNode   opCode = 30 // drop a snapshot's name → node entry (on delete / node death)
 )
@@ -281,6 +282,17 @@ type command struct {
 	// (fsm_tokens.go).
 	APIToken   *identity.TokenRecord `json:"api_token,omitempty"`
 	APITokenID string                `json:"api_token_id,omitempty"`
+	// APITokenExpired, on opDeleteAPIToken, marks the expiry sweep's
+	// delete: it leaves the token's pending renewal, which a revoke ends
+	// (fsm_tokens.go). Only the leader's own sweep sets it
+	// (SweepExpiredAPITokens); the raw forward refuses it.
+	APITokenExpired bool `json:"api_token_expired,omitempty"`
+	// APITokenReplaceHash, on an opPutAPIToken of a renewal's successor,
+	// is the secret hash of the stored successor the record may replace
+	// while it is unused; APITokenFirstUse carries opMarkAPITokenFirstUse
+	// (fsm_token_first_use.go).
+	APITokenReplaceHash []byte            `json:"api_token_replace_hash,omitempty"`
+	APITokenFirstUse    *APITokenFirstUse `json:"api_token_first_use,omitempty"`
 	// WarmPool carries the entry for opPutWarmPool, and its image for
 	// opDeleteWarmPool (fsm_warm_pools.go).
 	WarmPool *WarmPoolRecord `json:"warm_pool,omitempty"`
@@ -325,6 +337,25 @@ type command struct {
 	// (deletedLifecycleFenceFSMOpsVersion), so a mixed-version server tier
 	// never splits on one entry.
 	RefuseDeletedLifecycle bool `json:"refuse_deleted_lifecycle,omitempty"`
+	// RenewOnly makes an opReserve the renewal its own target sends while a
+	// long create runs (renewReservationLocked): it moves a live Reserved
+	// row's expiry forward when the owner and incarnation match, and refuses
+	// anything else without a write. RefuseOtherOwnerReservation asks opPlace
+	// to refuse a Reserved row another node owns, so a promote never moves a
+	// reassigned reservation back. Entries written before the fence carry
+	// false and apply as they did. A proposer sets either only once every
+	// server applies it (reservationOwnerFenceFSMOpsVersion in
+	// reservation_owner_fence.go).
+	RenewOnly                   bool `json:"renew_only,omitempty"`
+	RefuseOtherOwnerReservation bool `json:"refuse_other_owner_reservation,omitempty"`
+	// RenewTTLSeconds is a renew's hold. The FSM moves the expiry to the
+	// entry's own time plus it, capped at MaxReservationRenewTTL, so the
+	// proposer's clock never decides the expiry. ExpectedExpiresUnix, on the
+	// reservation sweep's opCancelReserve, is the expiry the sweep saw: a
+	// row whose expiry moved since (a renew landed) is left alone. Same
+	// gate as RenewOnly; zero on every other entry.
+	RenewTTLSeconds     int64 `json:"renew_ttl_seconds,omitempty"`
+	ExpectedExpiresUnix int64 `json:"expected_expires_unix,omitempty"`
 	// NodeDeny carries the deleted node for opDenyNode (fsm_node_deny.go).
 	NodeDeny *NodeDenyRecord `json:"node_deny,omitempty"`
 	// JoinToken carries opPutJoinToken, JoinTokenID opDeleteJoinToken,
@@ -1443,6 +1474,9 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		if exists && !existing.IsReserved() && existing.OwnerNodeID != "" && existing.OwnerNodeID != cmd.OwnerNodeID {
 			return reservationConflictPlaced(cmd.SandboxID)
 		}
+		if exists && cmd.RefuseOtherOwnerReservation && existing.IsReserved() && existing.OwnerNodeID != "" && existing.OwnerNodeID != cmd.OwnerNodeID {
+			return reservedForAnotherNode(cmd.SandboxID, existing.OwnerNodeID)
+		}
 		// Cluster-wide name uniqueness. Without this, two concurrent creates
 		// with the same Name landing on different owners would both succeed
 		// (each owner's local SQLite is a separate name namespace) and any
@@ -1594,6 +1628,9 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		// TTL-expired-then-reclaimed reservation can be promoted by a future
 		// re-attempt without re-sealing. The FSM-side name uniqueness check
 		// uses the redacted spec's Name.
+		if cmd.RenewOnly {
+			return f.renewReservationLocked(cmd, now)
+		}
 		if err := f.reservePlacementLocked(cmd, now); err != nil {
 			return err
 		}
@@ -1630,6 +1667,11 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		if strings.TrimSpace(existing.IncarnationID) != expectedIncarnationID {
 			// A delayed rollback for an older reuse of this ID is already
 			// satisfied and must not cancel the current reservation.
+			return nil
+		}
+		if cmd.ExpectedExpiresUnix != 0 && existing.ExpiresUnix != cmd.ExpectedExpiresUnix {
+			// The sweep read the row expired, and a renew moved it before
+			// this entry: the create still runs and holds it.
 			return nil
 		}
 		f.releaseNameLocked(cmd.SandboxID, placementName(existing))
@@ -2401,10 +2443,17 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		}
 		return result
 	case opDeleteAPIToken:
-		if err := f.applyDeleteAPITokenLocked(cmd); err != nil {
+		result, err := f.applyDeleteAPITokenLocked(cmd)
+		if err != nil {
 			return err
 		}
-		return nil
+		return result
+	case opMarkAPITokenFirstUse:
+		result, err := f.applyMarkAPITokenFirstUseLocked(cmd)
+		if err != nil {
+			return err
+		}
+		return result
 	case opPutWarmPool:
 		result, err := f.applyPutWarmPoolLocked(cmd)
 		if err != nil {
@@ -4165,13 +4214,22 @@ func (f *placementFSM) expiredReservationIDs(now int64) []string {
 	out := make([]string, 0)
 	for id := range f.reservedIndex {
 		p, ok := f.placements[id]
-		if !ok || !p.IsReserved() || p.ExpiresUnix == 0 || now <= p.ExpiresUnix {
+		if !reservationExpiredAt(p, ok, now) {
 			continue
 		}
 		out = append(out, id)
 	}
 	sort.Strings(out)
 	return out
+}
+
+// reservationExpiredAt reports whether p (ok: the row exists) is a
+// reservation whose expiry has passed at now. A row expires the second
+// after ExpiresUnix, not at it. The leader's sweep lists rows by this rule
+// (expiredReservationIDs) and checks each again by it at its read
+// (reconcileReservations), so the two can never disagree on a row.
+func reservationExpiredAt(p Placement, ok bool, now int64) bool {
+	return ok && p.IsReserved() && p.ExpiresUnix != 0 && now > p.ExpiresUnix
 }
 
 func (f *placementFSM) expiredDeletingPlacements(now int64) []Placement {

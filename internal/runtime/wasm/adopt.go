@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	wasmpool "github.com/aerol-ai/microvm/internal/pool/wasm"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/mounts"
@@ -84,12 +86,15 @@ var ErrNotAdopted = errors.New("wasm: no running instance to adopt")
 // Host seams, replaced in tests.
 var (
 	findWorkers = worker.FindWorkers
-	stopProcess = func(p hostproc.Process) { hostproc.Stop(p, 3*time.Second) }
+	// stopProcess reports whether it had to kill (#2382).
+	stopProcess = func(p hostproc.Process) bool { return hostproc.StopKilled(p, 3*time.Second) }
 )
 
 // workerAdopter is the supervisor half of adoption (worker.Supervisor).
 type workerAdopter interface {
-	Adopt(key, socketPath string, proc hostproc.Process) bool
+	// Adopt's ctx carries the spec the worker was started with
+	// (worker.Supervisor.Adopt).
+	Adopt(ctx context.Context, key, socketPath string, proc hostproc.Process) bool
 }
 
 // workerSurvivor reports whether a supervisor's workers outlive sandboxd
@@ -174,14 +179,59 @@ func (d *Driver) readInstanceRecord(sandboxID string) (rec instanceRecord, legac
 	if errors.Is(err, fs.ErrNotExist) {
 		return d.readLegacyInstanceRecord(sandboxID)
 	}
-	if err == nil && json.Unmarshal(raw, &rec) == nil && rec.SandboxID == sandboxID && d.recordRoutesValid(sandboxID, rec, false) {
-		return rec, false, true
+	if err == nil && json.Unmarshal(raw, &rec) == nil && rec.SandboxID == sandboxID {
+		if d.startedBySingle(rec) {
+			d.refuseModeChanged(path, rec)
+			return instanceRecord{}, false, false
+		}
+		if d.recordRoutesValid(sandboxID, rec, false) {
+			return rec, false, true
+		}
 	}
 	if d.logger != nil {
 		d.logger.Warn("wasm adopt: unusable instance record; the sandbox is restored instead",
 			"sandbox_id", sandboxID, "path", path, "error", err)
 	}
 	return instanceRecord{}, false, false
+}
+
+// adoptModeChangedTotal counts the sandboxes a sandboxd in privilege mode
+// split did not take over because privilege mode single started their
+// worker (startedBySingle): each one is started again in split.
+var adoptModeChangedTotal = expvar.NewInt("aerolvm_wasm_adopt_mode_changed_total")
+
+// startedBySingle reports whether rec, read by a sandboxd in privilege
+// mode split, names a worker privilege mode single started (#2341). Single
+// serves every worker, resident host and warm slot on a socket in the run
+// dir; split's are the helper's, in its own folder (rootpolicy
+// WasmHostSocket). So the socket alone tells them apart, and a record split
+// wrote, by any release, with or without anything else in it, is never
+// taken for one. Such a worker runs as a user this sandboxd cannot signal,
+// with the file modes single gave it: aerolvm-rootd agent-folders stops it
+// before this sandboxd starts, and the sandbox is started again in split.
+func (d *Driver) startedBySingle(rec instanceRecord) bool {
+	if !d.split() || rec.Socket == "" || d.cfg.RunDir == "" {
+		return false
+	}
+	sock := filepath.Clean(rec.Socket)
+	sep := string(filepath.Separator)
+	return !strings.HasPrefix(sock, filepath.Clean(d.cfg.HelperSockets)+sep) && strings.HasPrefix(sock, filepath.Clean(d.cfg.RunDir)+sep)
+}
+
+// refuseModeChanged drops the record at path of a worker privilege mode
+// single started, and says so: the caller restores the sandbox in split,
+// over its /work. The record goes, so a later restart does not count it
+// again.
+func (d *Driver) refuseModeChanged(path string, rec instanceRecord) {
+	adoptModeChangedTotal.Add(1)
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) && d.logger != nil {
+		d.logger.Warn("wasm adopt: the record of a worker privilege mode single started was not removed",
+			"sandbox_id", rec.SandboxID, "path", path, "error", err)
+	}
+	if d.logger != nil {
+		d.logger.Warn("wasm adopt refused: the privilege mode changed; privilege mode single started this sandbox's worker, and it is started again in split, with its /work files and without its memory",
+			"sandbox_id", rec.SandboxID, "socket", rec.Socket, "resident", rec.Resident, "warm_pool", rec.WarmPool)
+	}
 }
 
 func (d *Driver) readLegacyInstanceRecord(sandboxID string) (instanceRecord, bool, bool) {
@@ -306,7 +356,7 @@ type AdoptReport struct {
 // manage it.
 func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 	var report AdoptReport
-	find := func() ([]worker.FoundWorker, error) { return findWorkers(d.workerCgroup) }
+	find := func() ([]worker.FoundWorker, error) { return findWorkers(d.workerCgroup, d.dialableWorkerSocket) }
 	switch {
 	case d.workerLister != nil:
 		find = func() ([]worker.FoundWorker, error) { return d.workerLister(ctx) }
@@ -324,11 +374,25 @@ func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 		if d.logger != nil {
 			d.logger.Info("wasm adopt: stopping a leftover worker", "pid", f.PID, "socket", f.Socket, "reason", why)
 		}
-		stopProcess(f.Proc)
+		killed := stopProcess(f.Proc)
 		report.Stopped++
+		// A worker with no socket, or one outside the driver's dirs, ran no
+		// sandbox of this node's: no mark. A resident host this driver will
+		// not take back did, and so may a process that names a socket it
+		// does not listen on.
+		switch {
+		case f.Resident:
+			d.refusedResidentHostStopped(f.Socket, killed)
+		case f.Claimed != "":
+			d.unprovenWorkerStopped(f.Claimed, killed)
+		}
 	}
 	for _, f := range found {
 		switch {
+		case f.Claimed != "":
+			// Never taken back on the socket it names: that socket's real
+			// worker, found too, is (worker.FoundWorker.Claimed).
+			stop(f, "it is not shown to listen on the socket its command line names")
 		case f.Socket == "":
 			stop(f, "not a worker")
 		case f.Resident:
@@ -336,6 +400,8 @@ func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 				stop(f, why)
 				continue
 			}
+			// May predate set_audit_binding (audit_refresh.go).
+			d.noteAdoptedWorker(f.Socket)
 			report.ResidentHosts++
 		default:
 			if !strings.HasPrefix(f.Socket, filepath.Clean(d.socketsHome())+string(filepath.Separator)) {
@@ -348,6 +414,7 @@ func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 			}
 			d.pendingWorkers[f.Socket] = f
 			d.residentMu.Unlock()
+			d.noteAdoptedWorker(f.Socket)
 			report.Workers++
 		}
 	}
@@ -356,6 +423,73 @@ func (d *Driver) AdoptWorkers(ctx context.Context) AdoptReport {
 			"workers", report.Workers, "stopped", report.Stopped)
 	}
 	return report
+}
+
+// dialableWorkerSocket says whether boot adoption may connect to socket to
+// learn who listens on it (worker.FindWorkers). The name comes from a
+// process's command line, which the process can rewrite to any path on the
+// host, and the connect is made as root, so the answer is yes only for a
+// socket this driver names a worker's in privilege mode single:
+//
+//   - a sandbox's worker: .sockets/<sandbox id>.sock (workerSocketPath);
+//   - a resident host: resident/<bucket>[-<n>].sock (residentSocketPath);
+//   - a warm slot: pool/<digest prefix>/<slot id>/worker.sock (the pool's
+//     WarmOne).
+//
+// These are folders the driver makes under the run dir, which only root
+// writes. And no link may be on the way to it below the run dir, with the
+// last name a socket, checked with lstat. The run dir itself is the
+// operator's setting and is taken as given.
+//
+// Anything else is never connected to. That includes the socket a worker
+// from a release before .sockets listened on, in its sandbox's dir: the
+// guest's /work, where the guest can swap it for a link to any socket on
+// the host (legacyWorkerSocketName). Such a worker is only Claimed, so it
+// is stopped here.
+func (d *Driver) dialableWorkerSocket(socket string) bool {
+	runDir := filepath.Clean(d.cfg.RunDir)
+	if d.cfg.RunDir == "" || filepath.Clean(socket) != socket {
+		return false
+	}
+	var ok bool
+	switch dir, name := filepath.Split(socket); filepath.Clean(dir) {
+	case filepath.Join(runDir, socketsDirName):
+		id, isSocket := strings.CutSuffix(name, ".sock")
+		ok = isSocket && models.ValidateSandboxID(id) == nil
+	case filepath.Join(runDir, "resident"):
+		_, _, ok = parseResidentSocket(runDir, socket)
+	default:
+		_, ok = wasmpool.SlotFromSocket(runDir, socket)
+	}
+	return ok && socketWithNoLinkBelow(runDir, socket)
+}
+
+// socketWithNoLinkBelow reports whether socket is a socket file under base
+// with no link at any name below base: each folder on the way is a real
+// folder and the last name is a socket, all seen with lstat. The folders
+// are the driver's own and only root writes them, so nothing can swap a
+// name for a link between this check and the connect.
+func socketWithNoLinkBelow(base, socket string) bool {
+	rel, err := filepath.Rel(base, socket)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	names := strings.Split(rel, string(filepath.Separator))
+	path := base
+	for i, name := range names {
+		path = filepath.Join(path, name)
+		st, err := os.Lstat(path)
+		if err != nil {
+			return false
+		}
+		if i == len(names)-1 {
+			return st.Mode().Type() == fs.ModeSocket
+		}
+		if !st.IsDir() {
+			return false
+		}
+	}
+	return false
 }
 
 // adoptResidentHost registers a running resident host in its bucket. It
@@ -375,7 +509,7 @@ func (d *Driver) adoptResidentHost(ctx context.Context, f worker.FoundWorker) st
 		return fmt.Sprintf("does not answer with its module loaded (loaded=%v, err=%v)", loaded, err)
 	}
 	adopter, ok := d.residentSupervisor.(workerAdopter)
-	if !ok || !adopter.Adopt(d.residentHostKey(bucketID, index), f.Socket, f.Proc) {
+	if !ok || !adopter.Adopt(worker.WithCompileCacheOnStart(ctx, func() string { return d.compileCacheNamed(residentCacheName(bucketID)) }), d.residentHostKey(bucketID, index), f.Socket, f.Proc) {
 		return "resident supervisor cannot adopt it"
 	}
 	now := time.Now()
@@ -469,6 +603,7 @@ func (d *Driver) AdoptSandbox(ctx context.Context, sb *models.Sandbox, hostMount
 		modulePath, moduleSize = resolved.Path, resolved.SizeBytes
 		moduleDigest = firstNonEmpty(sb.ModuleDigest, resolved.Digest)
 	}
+	legacyRoot := d.legacyRoot(sb.ID, hostMounts)
 	var host *residentHost
 	var bucket *residentBucket
 	if rec.Resident {
@@ -479,7 +614,7 @@ func (d *Driver) AdoptSandbox(ctx context.Context, sb *models.Sandbox, hostMount
 		if err != nil || !st.Loaded || st.Foreign(sb.ID) {
 			return nil, ErrNotAdopted
 		}
-	} else if !d.adoptOwnWorker(ctx, sb.ID, rec) {
+	} else if !d.adoptOwnWorker(ctx, d.adoptedStartCtx(ctx, sb, rec, legacyRoot), sb.ID, rec) {
 		return nil, ErrNotAdopted
 	}
 	listen := guestListenState{primary: rec.ListenPort, ports: rec.ListenPorts, engine: rec.ListenEngine}
@@ -498,7 +633,7 @@ func (d *Driver) AdoptSandbox(ctx context.Context, sb *models.Sandbox, hostMount
 	inst := &sandboxInstance{
 		sandboxID:          sb.ID,
 		ownerRef:           sb.OwnerRef,
-		legacyRoot:         d.legacyRoot(sb.ID, hostMounts),
+		legacyRoot:         legacyRoot,
 		moduleRef:          firstNonEmpty(rec.ModuleRef, sb.ModuleRef, sb.Image),
 		modulePath:         modulePath,
 		moduleSize:         moduleSize,
@@ -545,6 +680,9 @@ func (d *Driver) AdoptSandbox(ctx context.Context, sb *models.Sandbox, hostMount
 	d.mu.Lock()
 	d.byID[sb.ID] = inst
 	d.mu.Unlock()
+	// Its capability is of unknown age, maybe of the ingest key before a
+	// rotation: the boot pass hands it a new one (audit_refresh.go).
+	d.noteAdoptedWorker(inst.socketPath)
 	if legacy {
 		d.recordInstance(inst)
 	}
@@ -607,10 +745,13 @@ func (d *Driver) workerInWorkDir(sandboxID string, rec instanceRecord) bool {
 // (SO_PEERCRED, LOCAL_PEERPID) would have to follow the worker through
 // every respawn, which would listen in /work again, and every dial path
 // (requests, streams, kills, the proxy); not dialing there at all closes
-// it for good. The worker to stop is found by its own command line
-// (FindWorkers), never through the path, so the one stopped is this
-// sandbox's. The cost is one fresh start, on the upgrade, for sandboxes
-// still on such a worker: their files stay, their memory does not.
+// it for good. Boot adoption does not connect there either
+// (dialableWorkerSocket): such a worker is found only as Claimed, and
+// AdoptWorkers has stopped it already, its end the node's gap. So what is
+// held here is a worker a worker lister reported on that socket, never one
+// found through the path. The cost is one fresh start, on the upgrade, for
+// sandboxes still on such a worker: their files stay, their memory does
+// not.
 func (d *Driver) retireWorkDirWorker(sandboxID string, rec instanceRecord, legacy bool) {
 	d.residentMu.Lock()
 	f, found := d.pendingWorkers[rec.Socket]
@@ -619,7 +760,7 @@ func (d *Driver) retireWorkDirWorker(sandboxID string, rec instanceRecord, legac
 	}
 	d.residentMu.Unlock()
 	if found {
-		stopProcess(f.Proc)
+		d.adoptedWorkerStopped(rec.Socket, sandboxID, stopProcess(f.Proc))
 	}
 	if legacy {
 		// It is ours (it passed the checks); it does not stay in /work.
@@ -638,8 +779,9 @@ func (d *Driver) retireWorkDirWorker(sandboxID string, rec instanceRecord, legac
 }
 
 // adoptOwnWorker takes over the per-sandbox (or warm-slot) worker rec
-// names, once that worker answers for sandboxID.
-func (d *Driver) adoptOwnWorker(ctx context.Context, sandboxID string, rec instanceRecord) bool {
+// names, once that worker answers for sandboxID. start is the spec it was
+// started with (adoptedStartCtx).
+func (d *Driver) adoptOwnWorker(ctx, start context.Context, sandboxID string, rec instanceRecord) bool {
 	if !d.hasPendingWorker(rec.Socket) {
 		return false
 	}
@@ -654,7 +796,7 @@ func (d *Driver) adoptOwnWorker(ctx context.Context, sandboxID string, rec insta
 		}
 		return false
 	}
-	if !d.claimWorker(rec) {
+	if !d.claimWorker(start, sandboxID, rec) {
 		return false
 	}
 	if err != nil || !st.Loaded {
@@ -710,9 +852,31 @@ func (d *Driver) residentHostBySocket(socket string) (*residentBucket, *resident
 	return nil, nil
 }
 
+// adoptedStartCtx is the spec a sandbox's adopted worker was started with
+// (#2382), handed to the supervisor with it, so the supervisor's Stop
+// reads the worker's stop file where it wrote it, and a crash respawns it
+// as it was started. A sandbox's own worker started with workerStartCtx:
+// its spill folder, its owner's compile cache, and root only for a
+// legacy-root sandbox. The cache is made only if the supervisor starts it
+// again (WithCompileCacheOnStart): boot adoption does no cache work.
+// legacyRoot comes from the sandbox's own mounts (Driver.legacyRoot), never
+// from the worker: a worker cannot ask to be respawned as root. A warm slot
+// a sandbox took was started by the pool, confined, with the spill folder
+// named for its socket: it keeps that (no spec).
+func (d *Driver) adoptedStartCtx(ctx context.Context, sb *models.Sandbox, rec instanceRecord, legacyRoot bool) context.Context {
+	if rec.WarmPool {
+		return ctx
+	}
+	ownerRef := sb.OwnerRef
+	ctx = worker.WithCompileCacheOnStart(ctx, func() string { return d.compileCacheFor(ownerRef) })
+	return sandboxWorkerSpec(ctx, sb.ID, legacyRoot)
+}
+
 // claimWorker hands the per-sandbox worker a record names to the
-// supervisor, under the record's key.
-func (d *Driver) claimWorker(rec instanceRecord) bool {
+// supervisor, under the record's key, with start, the spec it was started
+// with (adoptedStartCtx). One the supervisor cannot take is stopped here,
+// and its end marked under sandboxID (#2382).
+func (d *Driver) claimWorker(start context.Context, sandboxID string, rec instanceRecord) bool {
 	d.residentMu.Lock()
 	f, ok := d.pendingWorkers[rec.Socket]
 	if ok {
@@ -723,8 +887,8 @@ func (d *Driver) claimWorker(rec instanceRecord) bool {
 		return false
 	}
 	adopter, isAdopter := d.supervisor.(workerAdopter)
-	if !isAdopter || rec.WorkerKey == "" || !adopter.Adopt(rec.WorkerKey, rec.Socket, f.Proc) {
-		stopProcess(f.Proc)
+	if !isAdopter || rec.WorkerKey == "" || !adopter.Adopt(start, rec.WorkerKey, rec.Socket, f.Proc) {
+		d.adoptedWorkerStopped(rec.Socket, sandboxID, stopProcess(f.Proc))
 		return false
 	}
 	return true
@@ -739,12 +903,65 @@ func (d *Driver) FinishAdoption() int {
 	d.pendingWorkers = nil
 	d.residentMu.Unlock()
 	for _, f := range left {
+		id := d.leftoverWorkerSandbox(f.Socket)
 		if d.logger != nil {
-			d.logger.Info("wasm adopt: stopping a worker no running sandbox claims", "pid", f.PID, "socket", f.Socket)
+			d.logger.Info("wasm adopt: stopping a worker no running sandbox claims", "pid", f.PID, "socket", f.Socket, "sandbox_id", id)
 		}
-		stopProcess(f.Proc)
+		d.adoptedWorkerStopped(f.Socket, id, stopProcess(f.Proc))
 	}
 	return len(left)
+}
+
+// leftoverStatusWait bounds the question FinishAdoption asks a leftover
+// worker that is not on a sandbox's own socket (a warm slot): which
+// sandbox it holds. It runs at boot, once per such worker, before a stop
+// that may take 3 s anyway.
+const leftoverStatusWait = 500 * time.Millisecond
+
+// leftoverWorkerSandbox names the sandbox a worker no running sandbox
+// claimed was serving, or "" for none it can prove (#2382). A worker on a
+// sandbox's own socket served that sandbox: the socket is named for it,
+// by sandboxd. Any other (a warm slot that a sandbox took) is asked which
+// sandbox it holds, and its answer counts only when that sandbox's record
+// names this socket: a worker that lied would otherwise mark another
+// tenant's sandbox.
+func (d *Driver) leftoverWorkerSandbox(socket string) string {
+	if _, slot := d.slotFromSocket(socket); !slot {
+		name := strings.TrimSuffix(filepath.Base(socket), ".sock")
+		for _, id := range []string{name, strings.TrimPrefix(name, "w-")} {
+			if models.ValidateSandboxID(id) == nil && d.workerSocketPath(id) == socket {
+				return id
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), leftoverStatusWait)
+	defer cancel()
+	st, err := d.instanceStatus(ctx, socket, "")
+	if err != nil || !st.Checked || st.SandboxID == "" {
+		return ""
+	}
+	if rec, legacy, ok := d.readInstanceRecord(st.SandboxID); ok && !legacy && rec.Socket == socket {
+		return st.SandboxID
+	}
+	return ""
+}
+
+// adoptedWorkerStopped marks the end of a worker a previous sandboxd
+// started, which this driver stopped itself (#2382): no supervisor ran it,
+// so no end observer hears of it. killed says the stop had to send
+// SIGKILL. Its spill folder is its sandbox's own, or the one named for its
+// socket (a warm slot's). sandboxID is "" when it served none known: the
+// end is still counted and logged, under no sandbox.
+func (d *Driver) adoptedWorkerStopped(socket, sandboxID string, killed bool) {
+	labels := []string{worker.SpillLabel(context.Background(), socket)}
+	var served []string
+	if sandboxID != "" {
+		labels = append([]string{sandboxSpillLabel(sandboxID)}, labels...)
+		served = []string{sandboxID}
+	}
+	if end := worker.AdoptedWorkerEnd(killed, labels...); end != "" {
+		d.markWorkerEnd(socket, served, end)
+	}
 }
 
 // HasWorkDir reports whether the sandbox's work dir (its /work) is still
@@ -839,4 +1056,47 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// refusedResidentHostStopped marks the end of a resident host that boot
+// adoption would not take back and stopped (#2382), when it may have lost
+// records: killed, or its stop file says so. Which sandboxes it served is
+// only in their records, read later, one sandbox at a time, so the mark is
+// one for the node (the recorder's sandbox ""), with no count: records of
+// any sandbox on this node may be missing. It is read like any worker this
+// driver adopted and stopped itself (worker.AdoptedWorkerEnd), in the spill
+// folder a resident host has, the one named for its socket.
+func (d *Driver) refusedResidentHostStopped(socket string, killed bool) {
+	d.nodeWorkerEnd(worker.AdoptedWorkerEnd(killed, worker.SpillLabel(context.Background(), socket)),
+		"wasm adopt: a resident host not taken back ended without writing the egress records it held; records of this node's sandboxes may be missing", socket)
+}
+
+// unprovenWorkerStopped marks the end of a process boot adoption stopped
+// because its command line names a socket it was not shown to listen on
+// (worker.FoundWorker.Claimed). That socket is another worker's, none, or
+// one boot adoption does not connect to (dialableWorkerSocket), so nothing
+// says which sandboxes the process served: a loss is the
+// node's gap, as a refused resident host's is. Its end is read from the
+// kill alone; the stop file in the folder the socket names is that
+// socket's worker's, not this process's, and is left alone.
+func (d *Driver) unprovenWorkerStopped(claimed string, killed bool) {
+	d.nodeWorkerEnd(worker.AdoptedWorkerEnd(killed),
+		"wasm adopt: a process in the workers' group not shown to listen on the socket it names was killed; records of this node's sandboxes may be missing", claimed)
+}
+
+// nodeWorkerEnd writes a worker's end as the node's gap (no sandbox), when
+// it is one.
+func (d *Driver) nodeWorkerEnd(end worker.WorkerEnd, msg, socket string) {
+	if end == "" {
+		return
+	}
+	d.mu.Lock()
+	note := d.workerGap
+	d.mu.Unlock()
+	if d.logger != nil {
+		d.logger.Warn(msg, "socket", socket, "cause", string(end))
+	}
+	if note != nil {
+		note("", string(end))
+	}
 }

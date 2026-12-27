@@ -1,0 +1,40 @@
+# promtool unit tests for SandboxdWasmAuditCapabilityExpiring
+# (sandboxd-alerts.yml, #2059): a node whose running WASM sandboxes hold
+# egress audit capabilities that run out within a week, or none this
+# sandboxd handed them, fires after an hour; a short blip and a node
+# with none never fire. alerts_test.go runs them on the setup file (the
+# chart does not carry this alert).
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 30s
+
+tests:
+  - interval: 5m
+    input_series:
+      # The daily refresh has failed for a week: 2 sandboxes from 10m on.
+      - series: 'aerolvm_wasm_audit_capability_expiring{job="sandboxd",instance="10.0.0.3:21212"}'
+        values: '0 0 2x20'
+      # One sandbox for 30 minutes, then renewed.
+      - series: 'aerolvm_wasm_audit_capability_expiring{job="sandboxd",instance="10.0.0.4:21212"}'
+        values: '0 0 1 1 1 1 1 1 0x14'
+      # Never.
+      - series: 'aerolvm_wasm_audit_capability_expiring{job="sandboxd",instance="10.0.0.5:21212"}'
+        values: '0x22'
+    alert_rule_test:
+      # 55 minutes in: still pending. This pins `for: 1h`.
+      - eval_time: 65m
+        alertname: SandboxdWasmAuditCapabilityExpiring
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: SandboxdWasmAuditCapabilityExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              job: sandboxd
+              instance: "10.0.0.3:21212"
+            exp_annotations:
+              summary: "WASM egress audit capabilities on 10.0.0.3:21212 run out within a week"
+              description: "2 running WASM sandbox(es) on 10.0.0.3:21212 hold an egress audit capability that runs out within 7 days, or none this sandboxd handed them: the hand-over keeps failing (aerolvm_wasm_audit_capability_refresh_failed_total rises with it). Once a capability has ended, that sandbox's egress records are refused and become gaps in the audit log (aerolvm_audit_ingest_ended_capability_total). sandboxd's log names each sandbox and the error."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-audit-capabilities-sandboxdwasmauditcapabilityexpiring"

@@ -1387,6 +1387,119 @@ cert-manager to sign each server's certificate again, on the same key (a
 check that each server's certificate Secret holds the new one; to move one
 by hand: `cmctl renew -n <namespace> <server>-cert`.
 
+## AerolVMEnrollmentCredentialRenewalLate
+
+*BYOC remote cells (`cluster.orchestrator.remote`).*
+
+**What it means.** A remote cell's operator calls the control cell with
+its enrollment credential. That is an API token in the Secret
+`cluster.orchestrator.remote.enrollmentSecret`, or in
+`<cluster>-enrollment` once an enrollment token was traded for it. The
+credential ends. The operator renews it by itself once two thirds of its
+life have gone:
+
+1. It asks the control cell for the credential's successor. A retry gets
+   the same successor, so a crash or a failed write costs nothing.
+2. It writes the successor under the key `token`, and keeps each Secret's
+   other keys. With `enrollmentSecret`, it writes it first in a Secret of
+   its own, `<cluster>-credential`, then in your Secret too. With a traded
+   token, it writes it in `<cluster>-enrollment`.
+3. It uses the successor from its next pass. That first call makes the
+   control cell revoke the old credential.
+
+It takes the credential's times from the control cell, never from its own
+clock. This alert fires when the renewal is more than an hour overdue: the
+renewal is failing. An operator that restarts over and over still fires
+it, because the alert reads the last 30 minutes, not only the last value.
+
+**Check.** The AerolCluster's `EnrollmentCredential` condition says why:
+`kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.conditions[?(@.type=="EnrollmentCredential")]}'`.
+The alert's `aerolcluster_namespace` and `aerolcluster` name the cluster.
+The condition and the events name the credential by its id (`tok_...`)
+only, never the token.
+
+| Reason | What it means | Fix |
+|---|---|---|
+| `RenewalRefused` | The control plane refused the renewal (`credential_renewal_refused`), or the credential is not one that may renew (`enrollment_credential_only`). The message has the code. The operator asks again at most once an hour. | Ask Aerol: the account may be closed or suspended. |
+| `RenewalFailing` | The call or the Secret write failed. The message has the error and the time of the next try (it waits 1 minute after a failure, doubling up to an hour). | Fix what the error names: the control cell out of reach, or the operator not allowed to write the Secret. |
+| `RenewalFailing`, "the credential Secret changed during the renewal" | Someone wrote another credential in the Secret, or in `<cluster>-credential`, while the renewal ran. The operator does not write over a credential it did not write. At its next pass it uses the new one. | Nothing, if the new credential is the one you want. |
+| `RenewalFailing`, "is not the operator's" | A Secret named `<cluster>-credential` exists, and the AerolCluster does not own it. The operator keeps its copy of the credential there. | Rename or delete that Secret. The operator makes its own at the next renewal. |
+| `Refused` | The control cell no longer takes the credential. | See [AerolVMEnrollmentCredentialExpiring](#aerolvmenrollmentcredentialexpiring). |
+| `CannotRenew` (status Unknown) | The control cell does not say when the credential was made (it is older than this operator), so the operator cannot renew it. Only the page fires for it. | Upgrade the control cell, or ask Aerol for a new credential before this one ends. |
+
+Events on the AerolCluster: `EnrollmentCredentialRenewed`,
+`EnrollmentCredentialRenewalFailed`, `EnrollmentCredentialRenewalRefused`
+and `EnrollmentCredentialRefused`, each sent once for each state. With
+`enrollmentSecret` there are four more, also sent once:
+
+- `EnrollmentCredentialSecretBehind` (Normal): your Secret holds an old
+  credential, one the operator has renewed since, or one the control cell
+  refuses. The operator uses the current one, from `<cluster>-credential`.
+  See the GitOps note below.
+- `EnrollmentCredentialAdopted` (Normal): your Secret holds a new
+  credential, and the control cell takes it, so a person put it there.
+  The operator copies it to `<cluster>-credential` and uses it from its
+  next pass. Before that it checks the credential with one call: a
+  credential the control cell refuses is never used. It checks a refused
+  one again after 1 minute, then 2, 4 and so on, up to once an hour.
+- `EnrollmentCredentialRejected` (Warning): your Secret holds a credential
+  the control cell takes, but not as an enrollment credential that ends,
+  such as an admin or read-only token. The event names its kind and role,
+  never the token. The operator keeps the current credential, from
+  `<cluster>-credential`. Put an enrollment credential in your Secret, and
+  keep other tokens out of git.
+- `EnrollmentCredentialMirrorFailed` (Warning): the renewal wrote the
+  successor in `<cluster>-credential`, but not in your Secret. The event
+  has the error. The operator goes on from `<cluster>-credential`. Fix the
+  error if you want your Secret to hold the current credential.
+
+**GitOps.** A tool such as Argo CD, Flux or External Secrets may manage
+the Secret that `enrollmentSecret` names. After each renewal it puts back
+the credential that git holds, which no longer works. That is safe: the
+operator keeps the current credential in `<cluster>-credential` and uses
+that one. The Secret belongs to the AerolCluster, so it goes when the
+AerolCluster goes: back it up with your other Secrets, again after each
+renewal. **Do not delete `<cluster>-credential`.** Without it,
+the operator reads your Secret again, and the old credential there is
+refused. To give the cell a new credential, put it in your Secret (or in
+git): the operator takes it once the control cell does. An old credential
+the tool puts back is refused there, so the operator never takes it, however
+many renewals ago it was replaced.
+
+## AerolVMEnrollmentCredentialExpiring
+
+*BYOC remote cells (`cluster.orchestrator.remote`).*
+
+**What it means.** The remote cell's enrollment credential ends within 7
+days, or the control cell already refused it. (Then the operator shows the
+time of the refusal as the credential's end.) Once the credential ends,
+the operator can no longer call the control cell: no upgrades, no
+certificate renewals and no new nodes, and every reconcile fails. A
+credential with a life under 21 days does not page while its renewal is
+still ahead. A refusal pages about 20 minutes after it starts: the alert
+waits until the last 15 minutes hold only the refusal, then 5 minutes more.
+The operator reads a refused credential again after 1 minute (then 2, 4, 8
+and 10), so a refusal that clears does not page.
+
+**Check.** The `EnrollmentCredential` condition, as in
+[AerolVMEnrollmentCredentialRenewalLate](#aerolvmenrollmentcredentialrenewallate).
+
+**Fix.**
+
+- **`RenewalRefused` or `RenewalFailing`.** Fix the cause as above. The
+  operator renews at its next try.
+- **`Refused`, or the credential has ended.** The control cell revoked
+  the credential, it ended, or another holder of a copy used its
+  successor first. Ask Aerol for a new enrollment credential. Put it in
+  the Secret the condition names, under the key `token`:
+  `kubectl -n <namespace> create secret generic <secret> --from-literal=token=<credential> --dry-run=client -o yaml | kubectl apply -f -`.
+  If the Secret has other keys (`<cluster>-enrollment` can hold
+  `ca.crt`), use `kubectl edit` instead and change `token` only. The
+  operator reads it at its next pass, and the condition goes back to
+  `Valid`. With `enrollmentSecret`, the operator first checks it with the
+  control cell, then copies it to `<cluster>-credential` (an
+  `EnrollmentCredentialAdopted` event) and uses it from its next pass.
+
 ## SandboxdEdgeCertExpiring
 
 The per-instance version of
@@ -1446,11 +1559,12 @@ Then follow the runbook above.
 
 **What it means.** A worker pod could not read a WASM sandbox's placement
 to check its egress audit records. The WASM worker that sent them has no
-spill folder, so it dropped those records. On Kubernetes that is every
-WASM worker in privilege mode `split`: the root helper's container cannot
-see the audit folder
-([#2273](https://github.com/aerol-ai/microvm/issues/2273)). In privilege
-mode `single` workers have a spill folder, and those records are kept.
+spill folder, so it dropped those records. A worker with a spill folder
+keeps them, and sandboxd adds them to the log later. On Kubernetes, WASM
+workers have a spill folder in both privilege modes. In `split`, the
+`spill-root` init container makes the spill root before the pod's other
+containers start, and the `runtime` container mounts it
+([#2273](https://github.com/aerol-ai/microvm/issues/2273)).
 This alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`,
 so it keeps that name and its runbook:
 [Egress records lost](secrets-and-audit.md#egress-records-lost-sandboxdauditegressrecordslost).
@@ -1458,6 +1572,37 @@ so it keeps that name and its runbook:
 **Check.** The alert's `instance` is the worker pod's address. Find the
 pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
 Then check that pod's link to the cell, and follow the runbook above.
+
+## SandboxdAuditWasmSpillCut
+
+**What it means.** A worker pod removed WASM workers' audit spill files
+unread, one gap marker each. The spill folders are in the pod's `state`
+volume, beside the database. All of them share one cap,
+`SB_AUDIT_WASM_SPILL_MAX_BYTES` (1 GiB by default), and each worker's
+file has its own cap of 4 MiB
+([#2336](https://github.com/aerol-ai/microvm/issues/2336)). This alert is
+the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps
+that name and its runbook:
+[WASM spill over the total cap](secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut).
+
+**Check.** The alert's `instance` is the worker pod's address. Find the
+pod from it: `kubectl get pods -A -o wide | grep <address without the port>`.
+Its log names each folder and sandbox it cut. To raise the cap, set
+`worker.extraEnv.SB_AUDIT_WASM_SPILL_MAX_BYTES`, only if the `state`
+volume has room.
+
+## SandboxdAuditWasmWorkerQuarantined
+
+**What it means.** A worker pod found a WASM worker's audit spill folder
+that no worker keeping the rules writes, and stopped that worker. Its
+sandbox fails closed until it is started again. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[WASM worker stopped for its spill folder](secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined).
+
+**Check.** Find the pod as above. Its log line
+`a WASM worker broke the spill rules` names the folder and the sandbox.
+Keep the pod's logs before you start or destroy that sandbox.
 
 ## SandboxdDataRingRewrapNeeded
 
@@ -1539,13 +1684,42 @@ runbook:
 ## SandboxdGatewayKeysRefused
 
 **What it means.** A gateway or worker refused signed key entries or a
-revoked-token list the data ring did not sign, two keys under one key id,
-or dropped revocations from a full list. This alert is the same rule as
-in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
-runbook: [Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
+revoked-token list that no gateway root it pins signed, two keys under one
+key id, or dropped revocations from a full list. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
 
-**Check.** Read the node's ring with `sandboxd key status` and compare it
-with the gateways'.
+**Check.** Compare the node's mounted root,
+`/etc/aerolvm/gateway-root/roots` in its `agent` container, with the
+ConfigMap `<cluster.name>-gateway-root` in the gateways' namespace.
+
+## SandboxdGatewayRootChanged
+
+**What it means.** A signer gateway found a root ConfigMap
+(`<cluster.name>-gateway-root`) that held something other than the root in
+its signer Secret: the Secret lost its root, or someone else wrote the
+ConfigMap. Either the gateway wrote it back, or it could not, and
+`aerolvm_gateway_roots{key="foreign"}` stays above 0 while the ConfigMap
+stands. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway root changed](secrets-and-audit.md#gateway-root-changed).
+
+**Check.** Read the gateways' log for `gateway root:`, and the API
+server's audit log for writes to the ConfigMap in the gateways' and the
+workers' namespaces.
+
+## SandboxdGatewayRootMissing
+
+**What it means.** A gateway or worker of a remote cell has had no gateway
+root for 10 minutes, so it takes no gateway key and gateway-signed tokens
+fail on it. A new install has no root for only a few minutes, so it does
+not page. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway root missing](secrets-and-audit.md#gateway-root-missing).
+
+**Check.** `kubectl -n <namespace> get configmap <cluster.name>-gateway-root -o yaml`
+in the node's namespace: it must list one `ed25519:` line.
 
 ## SandboxdTokenRecordRefused
 
@@ -1560,13 +1734,15 @@ names the token id and the reason.
 
 ## SandboxdTokenRecordsUnchecked
 
-**What it means.** A gateway or worker of a remote cell has refused API
-token records for five minutes because it could not check them: it has
-read no approval key, or no signed revoked-token list, from the gateways
-since it started. It fails closed, so API tokens get 401 on that pod. This
-is an outage of the gateways' key feed, not a security incident. This
-alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
-keeps that name and its runbook:
+**What it means.** A gateway or worker of a remote cell has kept refusing
+API token records it could not check for five minutes: it has read no
+approval key, or no signed revoked-token list, from the gateways since it
+started, or its mount of the gateway root ConfigMap holds no root yet. It
+fails closed, so API tokens get 503 on that pod, with Retry-After. This
+is an outage of the gateways' key feed, not a security incident. A new
+cell's short burst before the kubelet refreshes the mount does not page.
+This alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`,
+so it keeps that name and its runbook:
 [Token records unchecked](secrets-and-audit.md#token-records-unchecked).
 
 **Check.** Check that a gateway pod's signer is ready
@@ -1798,6 +1974,66 @@ Otherwise find why the pod is still on its old image:
 kubectl -n <namespace> get pod <pod> -o jsonpath='{.spec.containers[*].image}'
 kubectl -n <namespace> describe aerolcluster
 ```
+
+## SandboxdNodeSelfCallRefused
+
+**What it means.** A pod refused a call that another node of the cell
+made with its own certificate and no caller's request behind it, on a
+route no node calls that way. Nothing ran. It is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Node call refused](node-self-calls.md#node-call-refused-sandboxdnodeselfcallrefused).
+
+**Check.** The alert's `instance` is the pod that refused. Its log names
+the calling node:
+
+```bash
+kubectl -n <namespace> logs <pod> | grep "refused a node's call"
+```
+
+Then follow the runbook above.
+
+## SandboxdNodeSelfCallObserved
+
+A pod runs with `SB_NODE_SELF_CALLS=observe` and let through a node's
+own call that enforce refuses. See
+[the runbook](node-self-calls.md#node-call-let-through-sandboxdnodeselfcallobserved).
+
+## SandboxdNodeSelfCallsObserveOn
+
+A pod has run with `SB_NODE_SELF_CALLS=observe` for an hour. Remove
+`worker.extraEnv.SB_NODE_SELF_CALLS` once the fix is out. See
+[the runbook](node-self-calls.md#observe-mode-left-on-sandboxdnodeselfcallsobserveon).
+
+## SandboxdNodeUnlistedCallSent
+
+A pod sent a peer a call that peers on its release refuse. See
+[the runbook](node-self-calls.md#node-sends-a-call-peers-refuse-sandboxdnodeunlistedcallsent).
+
+## SandboxdClusterNodeDeleted
+
+**What it means.** A pod's node was deleted from its cluster while the
+pod still ran. It stopped the sandboxes it could stop without losing
+their files, and starts or creates none. It keeps their disks and
+records. In pod mode it stops none: see the next alert. It is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[SandboxdClusterNodeDeleted](cluster-node-deleted.md#sandboxdclusternodedeleted).
+
+**Check.** The alert's `instance` is the pod's address. Find the pod from
+it: `kubectl get pods -A -o wide | grep <address without the port>`. Find
+out who deleted its node, then follow the runbook above.
+
+## SandboxdClusterNodeDeletedKeptRunning
+
+**What it means.** That deleted node left sandboxes running, because a
+stop would lose their files. In pod mode this is every sandbox pod of
+the worker: a stop deletes the pod and its files. It is the same rule as
+in `setup/prometheus/sandboxd-alerts.yml`:
+[SandboxdClusterNodeDeletedKeptRunning](cluster-node-deleted.md#sandboxdclusternodedeletedkeptrunning).
+
+**Check.** Find the worker pod from `instance` as above, then its
+sandbox pods: `kubectl get pods -A -l aerolvm.io/node=<its node name>`.
+Follow the runbook above before you remove the worker.
 
 ## Data plane (BYOC) runbooks
 

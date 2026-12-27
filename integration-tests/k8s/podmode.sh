@@ -70,21 +70,18 @@ now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 # The image (podmode-image.sh).
 # shellcheck source=integration-tests/k8s/podmode-image.sh
 source "$HERE/podmode-image.sh"
-# The sandbox image, loaded when Docker can hand it over. Docker's
-# containerd image store keeps one platform of a pulled multi-platform
-# image, and kind's import of all its platforms then fails (CI's runner):
-# the node pulls it from the registry instead. An ECR Public image comes
-# from its mirror when ECR Public refuses (scripts/pull-image.sh), and the
-# node then pulls the mirror's name too.
+# The sandbox images, in the kind node before any pod wants them. The node
+# never pulls one: on GitHub's runners its pull goes to registries that
+# refuse their shared addresses (ECR Public: "429, Data limit exceeded").
+# scripts/kind-load-image.sh loads the node's platform only, and stops here
+# when it cannot. An ECR Public image comes from its mirror when ECR Public
+# refuses (scripts/pull-image.sh), and the pods then name the mirror's.
 if [[ "$sandbox_image" == public.ecr.aws/docker/library/* ]]; then
   sandbox_image="$("$ROOT/scripts/pull-image.sh" "$sandbox_image")" || exit 1
   sandbox_image="${sandbox_image%@*}"
-else
-  docker image inspect "$sandbox_image" >/dev/null 2>&1 || docker pull -q "$sandbox_image" >/dev/null
 fi
-if ! kind load docker-image --name "$cluster" "$sandbox_image" >/dev/null 2>&1; then
-  echo "podmode.sh: kind could not load $sandbox_image; the node pulls it"
-fi
+"$ROOT/scripts/kind-load-image.sh" "$cluster" "$sandbox_image" || exit 1
+"$ROOT/scripts/kind-load-image.sh" "$cluster" "$curl_image" || exit 1
 
 failed=0
 # step <exit code> <name> [why]: one check's result. The exit code comes
@@ -351,6 +348,7 @@ spec:
   containers:
     - name: probe
       image: $sandbox_image
+      imagePullPolicy: Never
       command: [wget, -q, -T, "3", -O-, "http://$worker_ip:21212/ready"]
       securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
 EOF
@@ -368,9 +366,7 @@ spec="$(k -n "$sns" get pod "$pod" -o json)"
 dns="$(python3 -c 'import json,sys; s=json.load(sys.stdin)["spec"]; print(s.get("dnsPolicy"), s.get("dnsConfig",{}).get("nameservers"))' <<<"$spec")"
 [[ "$dns" == "None ['$gw_ip']" ]]; step $? "the pod spec names the gateway, and nothing secret ($dns)" "$dns"
 
-# A sandbox with egress rules, in an image with curl.
-docker image inspect "$curl_image" >/dev/null 2>&1 || docker pull -q "$curl_image" >/dev/null
-kind load docker-image --name "$cluster" "$curl_image" >/dev/null 2>&1 || echo "podmode.sh: kind could not load $curl_image; the node pulls it"
+# A sandbox with egress rules, in an image with curl (loaded at the top).
 out="$(create '{"image":"'"$curl_image"'","cpu":0.25,"memory_mb":128,"container_command":["sleep","3600"],"network_allow_out":["'"$allowed_host"'"]}')"
 fid="$(j "d['id']" <<<"$out" 2>/dev/null || true)"
 [[ -n "$fid" ]]; step $? "create with egress rules (allow $allowed_host): $fid" "$out"

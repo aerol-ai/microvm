@@ -3,10 +3,15 @@ package service
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,13 +28,9 @@ import (
 )
 
 // approvalEntryFor is k's approval entry at gen, ending at notAfter (zero
-// for none), signed by ring's root.
-func approvalEntryFor(t *testing.T, ring *secrets.Cipher, k otherKey, gen uint64, notAfter time.Time) []byte {
+// for none), signed by root.
+func approvalEntryFor(t *testing.T, root ed25519.PrivateKey, k otherKey, gen uint64, notAfter time.Time) []byte {
 	t.Helper()
-	root, err := ring.RingSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
 	raw, err := signedkey.Sign(root, signedkey.Entry{Use: signedkey.UseApproval, KeyID: strconv.FormatUint(uint64(k.kid), 10),
 		Generation: gen, Public: k.priv.Public(), NotAfter: notAfter})
 	if err != nil {
@@ -57,7 +58,7 @@ func checksUnder(t *testing.T, ks signing.KeySet, priv ed25519.PrivateKey) bool 
 func TestGatewayMirrorApprovalKeys(t *testing.T) {
 	ring := newTestCipher(t)
 	now := time.Unix(1_900_000_000, 0)
-	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }, triedAt: now}
+	m := &gatewayKeyMirror{roots: rootsOf(ring), now: func() time.Time { return now }, triedAt: now}
 	offer := func(entries ...[]byte) uint64 { m.mu.Lock(); defer m.mu.Unlock(); return m.offerLocked(entries) }
 
 	if _, gen, ok := m.approvalKeys(); ok || gen != 0 {
@@ -66,7 +67,7 @@ func TestGatewayMirrorApprovalKeys(t *testing.T) {
 	tok := newOtherKey(signedkey.GatewayKeyIDBit | 1)
 	ap := newOtherKey(tok.kid)
 	conflicts := refusedCount("conflict")
-	if got := offer(entryFor(t, ring, tok, 2), approvalEntryFor(t, ring, ap, 2, now.Add(time.Hour))); got != 2 {
+	if got := offer(entryFor(t, testRoot(ring), tok, 2), approvalEntryFor(t, testRoot(ring), ap, 2, now.Add(time.Hour))); got != 2 {
 		t.Fatalf("offer = %d", got)
 	}
 	if refusedCount("conflict") != conflicts {
@@ -77,14 +78,14 @@ func TestGatewayMirrorApprovalKeys(t *testing.T) {
 	}
 	// The same approval entry again (from the cell and from a gateway) is
 	// no conflict: both uses carry Ed25519 keys, compared whole.
-	offer(approvalEntryFor(t, ring, ap, 2, now.Add(time.Hour)))
+	offer(approvalEntryFor(t, testRoot(ring), ap, 2, now.Add(time.Hour)))
 	if refusedCount("conflict") != conflicts {
 		t.Fatal("the same approval entry offered twice was counted as a conflict")
 	}
 	// A key id held only as an approval key is no sandbox-token key: a
 	// sandbox token under it is refused, whoever signed it.
 	onlyAp := newOtherKey(signedkey.GatewayKeyIDBit | 7)
-	offer(approvalEntryFor(t, ring, onlyAp, 2, time.Time{}))
+	offer(approvalEntryFor(t, testRoot(ring), onlyAp, 2, time.Time{}))
 	if _, ok := m.key(onlyAp.kid); ok {
 		t.Fatal("an approval key answered as a sandbox-token key")
 	}
@@ -97,14 +98,14 @@ func TestGatewayMirrorApprovalKeys(t *testing.T) {
 	}
 
 	ap2 := newOtherKey(signedkey.GatewayKeyIDBit | 2)
-	offer(approvalEntryFor(t, ring, ap2, 2, time.Time{}))
+	offer(approvalEntryFor(t, testRoot(ring), ap2, 2, time.Time{}))
 	ks, g2, _ := m.approvalKeys()
 	if g2 == g1 || !checksUnder(t, ks, ap.priv) || !checksUnder(t, ks, ap2.priv) {
 		t.Fatalf("a key added: generation %d then %d", g1, g2)
 	}
 	// Another public key under ap2's id, in the same generation: refused,
 	// and the set keeps ap2.
-	offer(approvalEntryFor(t, ring, newOtherKey(ap2.kid), 2, time.Time{}))
+	offer(approvalEntryFor(t, testRoot(ring), newOtherKey(ap2.kid), 2, time.Time{}))
 	if refusedCount("conflict") != conflicts+1 {
 		t.Fatal("an approval key conflict was not counted")
 	}
@@ -120,14 +121,14 @@ func TestGatewayMirrorApprovalKeys(t *testing.T) {
 	// A newer generation with approval keys only is no state's (a state
 	// always holds a current sandbox-token key): not taken, so the token
 	// keys stay.
-	if got := offer(approvalEntryFor(t, ring, ap2, 3, time.Time{})); got != 0 {
+	if got := offer(approvalEntryFor(t, testRoot(ring), ap2, 3, time.Time{})); got != 0 {
 		t.Fatalf("a generation with approval keys only = %d, want not taken", got)
 	}
 	if _, ok := m.key(tok.kid); !ok {
 		t.Fatal("a generation with approval keys only dropped the token keys")
 	}
 	// A generation with no approval key: the set is empty.
-	offer(entryFor(t, ring, tok, 3))
+	offer(entryFor(t, testRoot(ring), tok, 3))
 	if ks, g4, ok := m.approvalKeys(); ok || g4 == g3 || checksUnder(t, ks, ap2.priv) {
 		t.Fatalf("no approval key: ok %v, generation %d then %d", ok, g3, g4)
 	}
@@ -171,13 +172,9 @@ func (f *revokedFeed) lastAfter() string {
 	return f.afters[len(f.afters)-1]
 }
 
-// signRevoked is list signed as a by ring's root.
-func signRevoked(t *testing.T, ring *secrets.Cipher, a gatewaysigner.RevokedAnswer, list map[string]int64) []byte {
+// signRevoked is list signed as a by root.
+func signRevoked(t *testing.T, root ed25519.PrivateKey, a gatewaysigner.RevokedAnswer, list map[string]int64) []byte {
 	t.Helper()
-	root, err := ring.RingSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
 	signed, err := gatewaysigner.SignRevoked(root, a, list)
 	if err != nil {
 		t.Fatal(err)
@@ -210,7 +207,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	}
 	now := time.Unix(1_900_000_000, 0)
 	feed := &revokedFeed{}
-	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }, gateways: feed.fetch}
+	m := &gatewayKeyMirror{roots: rootsOf(ring), now: func() time.Time { return now }, gateways: feed.fetch}
 	a, b, c, d, e, f := testTokenID(1), testTokenID(2), testTokenID(3), testTokenID(4), testTokenID(5), testTokenID(6)
 	exp := func(d time.Duration) int64 { return now.Add(d).Unix() }
 	revoked := func(ids ...string) bool {
@@ -225,7 +222,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	h3 := mark(3, 33)
 
 	list := map[string]int64{a: exp(time.Hour), b: exp(2 * time.Hour)}
-	feed.set(h3, list, signRevoked(t, ring, fullAt(3, 33), list))
+	feed.set(h3, list, signRevoked(t, testRoot(ring), fullAt(3, 33), list))
 	m.refresh()
 	if !revoked(a, b) || feed.lastAfter() != "" {
 		t.Fatalf("the first list: a %v b %v, revoked_mark %q", revokedIn(m, a), revokedIn(m, b), feed.lastAfter())
@@ -239,17 +236,17 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	// version does not move.
 	unverified := refusedCount("unverified")
 	forged := map[string]int64{c: exp(time.Hour)}
-	feed.set(mark(9, 99), forged, signRevoked(t, other, fullAt(9, 99), forged))
+	feed.set(mark(9, 99), forged, signRevoked(t, testRoot(other), fullAt(9, 99), forged))
 	m.refresh()
 	// The data ring's signature over a longer list, sent with one id
 	// left out: refused too.
 	full := map[string]int64{c: exp(time.Hour), d: exp(time.Hour)}
-	feed.set(mark(9, 99), map[string]int64{c: exp(time.Hour)}, signRevoked(t, ring, fullAt(9, 99), full))
+	feed.set(mark(9, 99), map[string]int64{c: exp(time.Hour)}, signRevoked(t, testRoot(ring), fullAt(9, 99), full))
 	m.refresh()
 	// Changes the data ring signed, from a version this node never held:
 	// taking them would claim the revokes between 3 and 4 it never got.
 	gap := map[string]int64{c: exp(time.Hour)}
-	feed.set(mark(5, 55), gap, signRevoked(t, ring, changes(mark(4, 44), mark(5, 55)), gap))
+	feed.set(mark(5, 55), gap, signRevoked(t, testRoot(ring), changes(mark(4, 44), mark(5, 55)), gap))
 	m.refresh()
 	if revokedIn(m, c) || refusedCount("unverified") != unverified+3 {
 		t.Fatalf("a forged list: c %v, refused %d", revokedIn(m, c), refusedCount("unverified")-unverified)
@@ -261,7 +258,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	unverified = refusedCount("unverified")
 
 	// The changes from the version it holds: taken, and it moves on.
-	feed.set(mark(5, 55), gap, signRevoked(t, ring, changes(h3, mark(5, 55)), gap))
+	feed.set(mark(5, 55), gap, signRevoked(t, testRoot(ring), changes(h3, mark(5, 55)), gap))
 	m.refresh()
 	m.refresh()
 	if !revoked(a, b, c) || feed.lastAfter() != "5.55" {
@@ -272,7 +269,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	// 5 again on another line, naming b alone. The full list comes, and a
 	// and c stay revoked here.
 	restored := map[string]int64{b: exp(2 * time.Hour)}
-	feed.set(mark(5, 66), restored, signRevoked(t, ring, fullAt(5, 66), restored))
+	feed.set(mark(5, 66), restored, signRevoked(t, testRoot(ring), fullAt(5, 66), restored))
 	m.refresh()
 	m.refresh()
 	if !revoked(a, b, c) || feed.lastAfter() != "5.66" {
@@ -280,7 +277,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 	}
 	// A token already past its expiry is not added.
 	stale := map[string]int64{f: exp(-time.Second)}
-	feed.set(mark(6, 6), stale, signRevoked(t, ring, fullAt(6, 6), stale))
+	feed.set(mark(6, 6), stale, signRevoked(t, testRoot(ring), fullAt(6, 6), stale))
 	m.refresh()
 	m.mu.Lock()
 	_, held := m.revoked[f]
@@ -299,7 +296,7 @@ func TestGatewayMirrorRevokedUnion(t *testing.T) {
 			return 0, nil, gatewaysigner.RevokedList{}, nil
 		}
 		return 0, nil, gatewaysigner.RevokedList{RevokedAnswer: changes(mark(6, 6), mark(7, 77)), Revoked: own,
-			Signed: signRevoked(t, ring, changes(mark(6, 6), mark(7, 77)), own)}, nil
+			Signed: signRevoked(t, testRoot(ring), changes(mark(6, 6), mark(7, 77)), own)}, nil
 	}
 	m.refresh()
 	if !revokedIn(m, e) || !slices.Equal(asked, []string{"6.6"}) {
@@ -346,7 +343,7 @@ func key32(b byte) []byte {
 func TestGatewayMirrorRevokedCap(t *testing.T) {
 	ring := newTestCipher(t)
 	now := time.Unix(1_900_000_000, 0)
-	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }}
+	m := &gatewayKeyMirror{roots: rootsOf(ring), now: func() time.Time { return now }}
 	half := gatewaysigner.MaxListed
 	list := func(from, n int, d time.Duration) map[string]int64 {
 		out := make(map[string]int64, n)
@@ -356,7 +353,7 @@ func TestGatewayMirrorRevokedCap(t *testing.T) {
 		return out
 	}
 	offer := func(gen uint64, l map[string]int64) {
-		signed := signRevoked(t, ring, fullAt(gen, gen), l)
+		signed := signRevoked(t, testRoot(ring), fullAt(gen, gen), l)
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.offerRevokedLocked(l, signed, nil)
@@ -505,6 +502,360 @@ func TestGatewayRecordKeysEndToEnd(t *testing.T) {
 	}
 }
 
+// tokenPageFeed is the cell's token list as one page: what a mirror walks
+// at its first sync, and no change after.
+type tokenPageFeed struct{ recs []identity.TokenRecord }
+
+func (f tokenPageFeed) FetchTokenChanges(context.Context, uint64) ([]byte, error) {
+	return nil, identity.ErrTokensUnchanged
+}
+
+func (f tokenPageFeed) FetchTokenPage(context.Context, string, int) ([]byte, error) {
+	return json.Marshal(identity.TokenPage{Tokens: f.recs, Version: uint64(len(f.recs))})
+}
+
+// #2004 lab, retry 1, end to end: on a new remote cell the gateways
+// publish the root at once, but a worker's mount of the root ConfigMap
+// catches up only at the kubelet's next refresh (a minute or two). Until
+// then the worker reads no approval key, so it cannot check any token
+// record. A good API token gets 503 (retry), on a direct call and on a
+// call a gateway forwarded, never the 401 of a bad token, and the refusal
+// is still counted for SandboxdTokenRecordsUnchecked. So is a record the
+// cell changed: without a key nothing can tell it from a good one. An
+// unsigned record is bad without any key: 401. Once the mount holds the
+// root, the next read takes the keys: the good token is taken and the
+// changed record gets 401.
+func TestWorkerTokenRecordsBeforeTheRootAreRetryable(t *testing.T) {
+	rc := newRemoteCell(t)
+	rc.worker.AttachCluster(&cellIDView{cellView: &cellView{Noop: cluster.NewNoop("wkr-1", "http://wkr-1", ""), st: rc.st}, cells: []string{"cell-a"}})
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	rc.workerRoots.set(func(f *rootConfigMap) { f.lag = true }) // the kubelet has not refreshed the worker's mount
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	if got := rc.workerRoots.roots(t); len(got) != 1 {
+		t.Fatalf("the workers' ConfigMap lists %d roots", len(got))
+	}
+	_, approval, err := gw.gatewaySigner().ApprovalSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := sandboxTokenNow().Truncate(time.Second)
+	mk := func(name string, sign bool) (string, identity.TokenRecord) {
+		t.Helper()
+		tok, err := identitywire.NewAPIToken(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := tok.SecretHash()
+		rec := identity.TokenRecord{ID: tok.ID, Name: name, Role: controlplane.RoleRunner, CreatedBy: "operator",
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour), SecretHash: hash[:]}
+		if sign {
+			if rec.Signed, err = identity.SignTokenRecord(approval, "cell-a", rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return tok.Plaintext(), rec
+	}
+	good, goodRec := mk("ci", true)
+	changed, changedRec := mk("raised", true)
+	changedRec.Role = controlplane.RoleAdmin // the cell raised it after the gateway signed
+	unsigned, unsignedRec := mk("plain", false)
+	for i, rec := range []*identity.TokenRecord{&goodRec, &changedRec, &unsignedRec} {
+		rec.Version = uint64(i + 1)
+	}
+	m := identity.NewTokenMirror(tokenPageFeed{recs: []identity.TokenRecord{goodRec, changedRec, unsignedRec}},
+		identity.MirrorConfig{Now: sandboxTokenNow, RecordKeys: rc.worker.tokenRecordKeys()})
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a := identity.NewTokenAuthenticator(m, nil).CatchUpOnForward(func(r *http.Request) bool { return r.Header.Get("X-Test-Forwarded") == "1" })
+	call := func(bearer string, forwarded bool) error {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/v1/sandboxes", nil)
+		r = r.WithContext(controlplane.ContextWithRoutePermission(r.Context(), controlplane.PermSandboxWrite))
+		if forwarded {
+			r.Header.Set("X-Test-Forwarded", "1")
+		}
+		_, matched, err := a.Authenticate(r, bearer)
+		if !matched {
+			t.Fatal("an avm_ bearer is always matched")
+		}
+		return err
+	}
+	refused := expvar.Get("aerolvm_token_record_refused_total").(*expvar.Map)
+	unchecked := mapCount(refused, identity.RecordRefusedNoKeys)
+	for _, tc := range []struct {
+		name      string
+		bearer    string
+		forwarded bool
+		stale     bool
+	}{
+		{"a good token", good, false, true},
+		{"a good token a gateway forwarded", good, true, true},
+		{"a record the cell changed", changed, false, true},
+		{"an unsigned record", unsigned, false, false},
+	} {
+		err := call(tc.bearer, tc.forwarded)
+		if got := errors.Is(err, controlplane.ErrIdentityStale); got != tc.stale {
+			t.Fatalf("before the mount holds the root, %s: err = %v, want 503 %v", tc.name, err, tc.stale)
+		}
+		if !tc.stale {
+			if ce, ok := controlplane.AsCredentialError(err); !ok || ce.Reason != controlplane.RejectUnknownOrRevoked {
+				t.Fatalf("%s: err = %v, want 401 unknown_or_revoked", tc.name, err)
+			}
+		}
+	}
+	if got := mapCount(refused, identity.RecordRefusedNoKeys) - unchecked; got < 3 {
+		t.Fatalf("no_keys counted %d times, want one per refused lookup (the alert reads it)", got)
+	}
+
+	rc.workerRoots.sync() // the kubelet's refresh
+	rc.worker.gatewayMirror().refresh()
+	if err := call(good, false); err != nil {
+		t.Fatalf("the good token once the mount holds the root: %v", err)
+	}
+	if err := call(good, true); err != nil {
+		t.Fatalf("the forwarded good token once the mount holds the root: %v", err)
+	}
+	if ce, ok := controlplane.AsCredentialError(call(changed, false)); !ok || ce.Reason != controlplane.RejectUnknownOrRevoked {
+		t.Fatal("the changed record was not refused as bad once the node could check it")
+	}
+}
+
+// #2033 end to end: an API token revoked after the signer Secret's backup
+// stays refused once that backup is restored, on a gateway and a worker
+// that both start after the restore. They know only what the Secret
+// holds, and the backup's list lacks the revoke: the gateway that ran
+// across the restore puts it back at the reset, from the lists it read.
+// The token's record still checks under the approval key the restore
+// kept, so the revoked list is all that refuses it.
+func TestGatewayRestoreKeepsTheRevokes(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	_, priv, err := gw.gatewaySigner().ApprovalSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := sandboxTokenNow().Truncate(time.Second)
+	record := func(n int) (identity.TokenRecord, []byte) {
+		t.Helper()
+		rec := identity.TokenRecord{ID: testTokenID(n), Name: "ci", Role: controlplane.RoleRunner, CreatedBy: "operator",
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour), SecretHash: make([]byte, 32)}
+		signed, err := identity.SignTokenRecord(priv, "cell-a", rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec, signed
+	}
+	revoked, revokedSig := record(1)
+	kept, keptSig := record(2)
+
+	var backup map[string]any
+	rc.secret.set(func(f *signerSecret) { backup = f.data })
+	if changed, err := gw.gatewaySigner().Revoke(ctx, map[string]int64{revoked.ID: revoked.ExpiresAt.Unix()}); err != nil || !changed {
+		t.Fatalf("Revoke = %v, %v", changed, err)
+	}
+	gw.gatewaySigningPass(ctx) // the cell takes the revoke's generation
+	rc.secret.set(func(f *signerSecret) { f.data = backup })
+	gw.gatewaySigningPass(ctx)
+	if st := gw.gatewaySigner().Status(); st.Reset != gatewaysigner.ResetRolledBack || st.RevokedPutBack != 1 {
+		t.Fatalf("the restore's pass: %+v", st)
+	}
+	if _, ok := rc.secretState().Revoked[revoked.ID]; !ok {
+		t.Fatal("the reset did not put the revoke back in the Secret")
+	}
+
+	// gw-1 goes away; a gateway and a worker start.
+	gw2 := rc.gateway("gw-2")
+	rc.st.setGateways(gw2)
+	gw2.gatewaySigningPass(ctx)
+	worker, _, _ := testTokenService(t, time.Hour)
+	worker.cfg = dataRingCfg()
+	worker.cfg.GatewayRootFile = rc.workerRoots.mount // the worker pins the gateways' root (#2004)
+	worker.cipher = rc.ring
+	worker.AttachCluster(&cellIDView{cellView: &cellView{Noop: cluster.NewNoop("wkr-2", "http://wkr-2", ""), st: rc.st}, cells: []string{"cell-a"}})
+	for name, k := range map[string]identity.RecordKeys{"gateway": gw2.tokenRecordKeys(), "worker": worker.tokenRecordKeys()} {
+		k.RefreshApprovalKeys()
+		ks, _, ok := k.ApprovalKeys()
+		if !ok {
+			t.Fatalf("the new %s holds no approval key", name)
+		}
+		for _, tc := range []struct {
+			rec    identity.TokenRecord
+			signed []byte
+			want   bool
+		}{{revoked, revokedSig, true}, {kept, keptSig, false}} {
+			if _, err := identity.VerifyTokenRecord(ks, "cell-a", tc.rec, tc.signed); err != nil {
+				t.Fatalf("the new %s: %s's record: %v", name, tc.rec.ID, err)
+			}
+			if r, read := k.Revoked(tc.rec.ID); r != tc.want || !read {
+				t.Errorf("the new %s: %s revoked %v (a list read %v), want %v", name, tc.rec.ID, r, read, tc.want)
+			}
+		}
+	}
+}
+
+// #2425 end to end: the gateway that writes the reset started after the
+// restore, so it never read the revoke made after the backup. A gateway
+// that ran across the restore puts it back at its next pass, while the
+// reset is pending. A gateway and a worker that start after that refuse
+// the token; the other token still works, and creates still wait.
+func TestGatewayPendingResetTakesAnOlderGatewaysRevokes(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw1 := rc.gateway("gw-1")
+	rc.st.setGateways(gw1)
+	ctx := context.Background()
+	gw1.gatewaySigningPass(ctx)
+	_, priv, err := gw1.gatewaySigner().ApprovalSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := sandboxTokenNow().Truncate(time.Second)
+	record := func(n int) (identity.TokenRecord, []byte) {
+		t.Helper()
+		rec := identity.TokenRecord{ID: testTokenID(n), Name: "ci", Role: controlplane.RoleRunner, CreatedBy: "operator",
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour), SecretHash: make([]byte, 32)}
+		signed, err := identity.SignTokenRecord(priv, "cell-a", rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec, signed
+	}
+	revoked, revokedSig := record(1)
+	kept, keptSig := record(2)
+
+	var backup map[string]any
+	rc.secret.set(func(f *signerSecret) { backup = f.data })
+	if changed, err := gw1.gatewaySigner().Revoke(ctx, map[string]int64{revoked.ID: revoked.ExpiresAt.Unix()}); err != nil || !changed {
+		t.Fatalf("Revoke = %v, %v", changed, err)
+	}
+	gw1.gatewaySigningPass(ctx) // the cell takes the revoke's generation
+	rc.secret.set(func(f *signerSecret) { f.data = backup })
+
+	// gw-2 starts after the restore and passes first: its reset has no
+	// revoke to put back.
+	gw2 := rc.gateway("gw-2")
+	rc.st.setGateways(gw2)
+	gw2.gatewaySigningPass(ctx)
+	if st := gw2.gatewaySigner().Status(); st.Reset != gatewaysigner.ResetRolledBack || st.RevokedPutBack != 0 || st.ResetPending == 0 {
+		t.Fatalf("gw-2's reset: %+v", st)
+	}
+	if _, ok := rc.secretState().Revoked[revoked.ID]; ok {
+		t.Fatal("gw-2's reset put back a revoke it never read")
+	}
+	rc.st.setGateways(gw1, gw2)
+	gw1.gatewaySigningPass(ctx)
+	if st := gw1.gatewaySigner().Status(); st.Reset != "" || st.PendingPutBack != 1 || st.ResetPending == 0 {
+		t.Fatalf("gw-1's pass after the reset: %+v", st)
+	}
+	if st := rc.secretState(); st.Revoked[revoked.ID] == 0 || st.ResetPending == 0 {
+		t.Fatalf("after gw-1's pass the Secret lists %v, reset pending %d", st.Revoked, st.ResetPending)
+	}
+
+	// gw-1 and gw-2 go away; a gateway and a worker start.
+	gw3 := rc.gateway("gw-3")
+	rc.st.setGateways(gw3)
+	gw3.gatewaySigningPass(ctx)
+	if err := gw3.gatewaySigner().AddMade(ctx, testTokenID(3), now.Add(time.Hour).Unix()); !errors.Is(err, gatewaysigner.ErrResetPending) {
+		t.Fatalf("a create on gw-3: %v; want the reset still pending", err)
+	}
+	worker, _, _ := testTokenService(t, time.Hour)
+	worker.cfg = dataRingCfg()
+	worker.cfg.GatewayRootFile = rc.workerRoots.mount // the worker pins the gateways' root (#2004)
+	worker.cipher = rc.ring
+	worker.AttachCluster(&cellIDView{cellView: &cellView{Noop: cluster.NewNoop("wkr-2", "http://wkr-2", ""), st: rc.st}, cells: []string{"cell-a"}})
+	for name, k := range map[string]identity.RecordKeys{"gateway": gw3.tokenRecordKeys(), "worker": worker.tokenRecordKeys()} {
+		k.RefreshApprovalKeys()
+		ks, _, ok := k.ApprovalKeys()
+		if !ok {
+			t.Fatalf("the new %s holds no approval key", name)
+		}
+		for _, tc := range []struct {
+			rec    identity.TokenRecord
+			signed []byte
+			want   bool
+		}{{revoked, revokedSig, true}, {kept, keptSig, false}} {
+			if _, err := identity.VerifyTokenRecord(ks, "cell-a", tc.rec, tc.signed); err != nil {
+				t.Fatalf("the new %s: %s's record: %v", name, tc.rec.ID, err)
+			}
+			if r, read := k.Revoked(tc.rec.ID); r != tc.want || !read {
+				t.Errorf("the new %s: %s revoked %v (a list read %v), want %v", name, tc.rec.ID, r, read, tc.want)
+			}
+		}
+	}
+}
+
+// #2425: a pass while a reset is pending logs the revokes it put back,
+// once each, and an error when a full list left some out, once per
+// count. A new reset starts its counts again.
+func TestGatewayPendingResetLogs(t *testing.T) {
+	type step struct {
+		pending, putBack, lost int
+		// info and error are the put-back count and the left-out count
+		// the step logs; 0 for no line.
+		info, error int
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"one pass puts back", []step{{4, 2, 0, 2, 0}, {4, 2, 0, 0, 0}}},
+		{"a later pass puts back more", []step{{4, 2, 0, 2, 0}, {4, 5, 0, 3, 0}}},
+		{"the list is full", []step{{4, 0, 3, 0, 3}, {4, 0, 3, 0, 0}, {4, 0, 1, 0, 1}}},
+		{"a new reset starts again", []step{{4, 5, 0, 5, 0}, {7, 1, 0, 1, 0}}},
+		{"an acknowledged reset logs nothing", []step{{4, 2, 0, 2, 0}, {0, 0, 0, 0, 0}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, logs := testTokenService(t, time.Hour)
+			for i, sp := range tc.steps {
+				logs.Reset()
+				s.noteGatewaySigner(gatewaysigner.Status{Phase: gatewaysigner.PhaseReady, Signing: true, Generation: 9,
+					ResetPending: uint64(sp.pending), PendingPutBack: sp.putBack, PendingLost: sp.lost})
+				out := logs.String()
+				info := strings.Contains(out, "level=INFO") && strings.Contains(out, fmt.Sprintf("revoked_put_back=%d ", sp.info))
+				if strings.Contains(out, "put back API tokens") != (sp.info > 0) || sp.info > 0 && !info {
+					t.Fatalf("step %d: want a put-back line with %d:\n%s", i, sp.info, out)
+				}
+				gotError := strings.Contains(out, fmt.Sprintf("not_put_back=%d ", sp.error))
+				if strings.Contains(out, "level=ERROR") != (sp.error > 0) || sp.error > 0 && !gotError {
+					t.Fatalf("step %d: want an error with not_put_back=%d:\n%s", i, sp.error, out)
+				}
+			}
+		})
+	}
+}
+
+// A reset's warning says how many revokes went back; an error names the
+// ones a full list left out, and only then.
+func TestGatewayResetLogsTheRevokesPutBack(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		putBack, lost int
+		wantError     bool
+	}{
+		{"all went back", 3, 0, false},
+		{"the list was full", 3, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, logs := testTokenService(t, time.Hour)
+			s.noteGatewaySigner(gatewaysigner.Status{Phase: gatewaysigner.PhaseReady, Signing: true, Generation: 4,
+				Reset: gatewaysigner.ResetRolledBack, ResetAt: time.Now(), RevokedPutBack: tc.putBack, RevokedLost: tc.lost})
+			out := logs.String()
+			if !strings.Contains(out, fmt.Sprintf("revoked_put_back=%d", tc.putBack)) {
+				t.Fatalf("the reset's warning has no revoked_put_back=%d:\n%s", tc.putBack, out)
+			}
+			gotError := strings.Contains(out, "level=ERROR") && strings.Contains(out, fmt.Sprintf("not_put_back=%d", tc.lost))
+			if gotError != tc.wantError || strings.Contains(out, "level=ERROR") != tc.wantError {
+				t.Fatalf("an error with not_put_back=%d: %v, want %v:\n%s", tc.lost, gotError, tc.wantError, out)
+			}
+		})
+	}
+}
+
 // A node has read a revoked list only once one the data ring signed came
 // in, even an empty one: before that, and after only a list it could not
 // verify, the record gate fails closed (no_revoked_list).
@@ -516,13 +867,13 @@ func TestGatewayMirrorListRead(t *testing.T) {
 	}
 	now := time.Unix(1_900_000_000, 0)
 	feed := &revokedFeed{}
-	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }, gateways: feed.fetch}
+	m := &gatewayKeyMirror{roots: rootsOf(ring), now: func() time.Time { return now }, gateways: feed.fetch}
 	id := testTokenID(1)
 	if r, read := m.isRevoked(id); r || read {
 		t.Fatalf("before any read: revoked %v, read %v", r, read)
 	}
 	forged := map[string]int64{id: now.Add(time.Hour).Unix()}
-	feed.set(gatewaysigner.RevokedMark{Version: 2, Tag: 2}, forged, signRevoked(t, other, fullAt(2, 2), forged))
+	feed.set(gatewaysigner.RevokedMark{Version: 2, Tag: 2}, forged, signRevoked(t, testRoot(other), fullAt(2, 2), forged))
 	m.refresh()
 	if r, read := m.isRevoked(id); r || read {
 		t.Fatalf("after a list it could not verify: revoked %v, read %v", r, read)
@@ -532,12 +883,12 @@ func TestGatewayMirrorListRead(t *testing.T) {
 	// and the node still holds no list.
 	unverified := refusedCount("unverified")
 	from, to := gatewaysigner.RevokedMark{Version: 1, Tag: 1}, gatewaysigner.RevokedMark{Version: 2, Tag: 2}
-	feed.set(to, forged, signRevoked(t, ring, changes(from, to), forged))
+	feed.set(to, forged, signRevoked(t, testRoot(ring), changes(from, to), forged))
 	m.refresh()
 	if r, read := m.isRevoked(id); r || read || refusedCount("unverified") != unverified+1 {
 		t.Fatalf("changes with no mark asked: revoked %v, read %v, %d unverified", r, read, refusedCount("unverified")-unverified)
 	}
-	feed.set(gatewaysigner.RevokedMark{Version: 3, Tag: 3}, map[string]int64{}, signRevoked(t, ring, fullAt(3, 3), map[string]int64{}))
+	feed.set(gatewaysigner.RevokedMark{Version: 3, Tag: 3}, map[string]int64{}, signRevoked(t, testRoot(ring), fullAt(3, 3), map[string]int64{}))
 	m.refresh()
 	if r, read := m.isRevoked(id); r || !read {
 		t.Fatalf("after an empty signed list: revoked %v, read %v", r, read)
@@ -557,7 +908,7 @@ func TestGatewayMirrorListAfterRefusedGatewayReads(t *testing.T) {
 	ring := newTestCipher(t)
 	now := time.Unix(1_900_000_000, 0)
 	feed := &revokedFeed{err: fmt.Errorf("%w: answer not taken", cluster.ErrNotLeader)}
-	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }, gateways: feed.fetch}
+	m := &gatewayKeyMirror{roots: rootsOf(ring), now: func() time.Time { return now }, gateways: feed.fetch}
 	k := gatewayRecordKeys{m: m}
 	a, b := testTokenID(1), testTokenID(2)
 	exp := now.Add(time.Hour).Unix()
@@ -583,7 +934,7 @@ func TestGatewayMirrorListAfterRefusedGatewayReads(t *testing.T) {
 	feed.mu.Lock()
 	feed.err = nil
 	feed.mu.Unlock()
-	feed.set(mark(5, 55), list, signRevoked(t, ring, fullAt(5, 55), list))
+	feed.set(mark(5, 55), list, signRevoked(t, testRoot(ring), fullAt(5, 55), list))
 	k.RefreshApprovalKeys()
 	if _, read := k.Revoked(a); read || reads() != 1 {
 		t.Fatalf("within the wait: read %v, %d reads", read, reads())
@@ -600,7 +951,7 @@ func TestGatewayMirrorListAfterRefusedGatewayReads(t *testing.T) {
 	// A lagging gateway: a full list the data ring signed at an older
 	// version, from before a was revoked.
 	older := map[string]int64{b: exp}
-	feed.set(mark(3, 33), older, signRevoked(t, ring, fullAt(3, 33), older))
+	feed.set(mark(3, 33), older, signRevoked(t, testRoot(ring), fullAt(3, 33), older))
 	m.refresh()
 	if !revokedIn(m, a) || !revokedIn(m, b) {
 		t.Fatalf("a lagging gateway's list: a %v b %v, want both revoked", revokedIn(m, a), revokedIn(m, b))
@@ -667,7 +1018,7 @@ func TestGatewayOldKeyDropOnTheNodes(t *testing.T) {
 		}
 	}
 	node := func(cut bool) *gatewayKeyMirror {
-		return &gatewayKeyMirror{ring: func() *secrets.Cipher { return rc.ring }, now: time.Now, gateways: fetch(cut)}
+		return &gatewayKeyMirror{roots: rc.worker.gatewayRoots, now: time.Now, gateways: fetch(cut)}
 	}
 	type token struct {
 		rec    identity.TokenRecord

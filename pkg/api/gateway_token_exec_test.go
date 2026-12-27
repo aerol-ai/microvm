@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -155,12 +156,22 @@ func TestAddedKeyTokenCannotExec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The worker's mount of the root ConfigMap: the gateways' root (#2004).
+	root, ok := g.Root()
+	if !ok {
+		t.Fatal("the gateway holds no root")
+	}
+	rootFile := filepath.Join(t.TempDir(), "roots")
+	if err := os.WriteFile(rootFile, []byte(gatewaysigner.FormatRoots([]ed25519.PublicKey{root})), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cell.gateway = gw
 	cell.record = cluster.GatewayKeys{Generation: gen, Entries: entries}
 
 	// The worker that owns sb-a, behind the full API server.
 	st := storeWith(t, "exec")
-	wkCfg := config.Config{EnableCluster: true, NodeRole: config.NodeRoleWorker, ClusterOrchestratorRemote: true, ToolboxPort: port, SandboxTokenMaxTTL: time.Hour}
+	wkCfg := config.Config{EnableCluster: true, NodeRole: config.NodeRoleWorker, ClusterOrchestratorRemote: true, ToolboxPort: port, SandboxTokenMaxTTL: time.Hour,
+		GatewayRootFile: rootFile}
 	wk := service.New(wkCfg, discardLogger(), st, nil, nil, nil, ring, nil, nil)
 	if err := st.Create(context.Background(), sb); err != nil {
 		t.Fatal(err)
@@ -173,24 +184,21 @@ func TestAddedKeyTokenCannotExec(t *testing.T) {
 			accept: map[string]controlplane.Access{"avm_runner": tokenAccess("payments", controlplane.RoleRunner)},
 		}))
 
-	// The cell adds a key of its own: an entry signed by a root that is
-	// not the data ring's, at a higher generation, so it would win if
-	// anything took it. It is added before the worker reads the cell's
-	// copy at all (a mint reads it too), so the forged exec below is the
-	// worker's first read and is refused for the entry's root, not only
-	// for an unknown key id (review F2: added after a read, the worker's
-	// 5 s wait between reads hid the entry).
+	// A key is added that no gateway made: an entry signed with the data
+	// ring's key, which every worker holds (#2004: before the root, every
+	// node took it), at a higher generation, so it would win if anything
+	// took it. It is added before the worker reads the cell's copy at all
+	// (a mint reads it too), so the forged exec below is the worker's
+	// first read and is refused for the entry's signer, not only for an
+	// unknown key id (review F2: added after a read, the worker's 5 s wait
+	// between reads hid the entry).
 	_, added, _ := ed25519.GenerateKey(rand.Reader)
 	addedID := signedkey.GatewayKeyIDBit | 9
-	cellRoot, err := secrets.NewCipher("", filepath.Join(t.TempDir(), "cell-key"))
+	ringKey, err := ring.RingSigningKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := cellRoot.RingSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry, err := signedkey.Sign(root, signedkey.Entry{Use: signedkey.UseSandboxToken, KeyID: strconv.FormatUint(uint64(addedID), 10), Generation: gen + 1, Public: added.Public()})
+	entry, err := signedkey.Sign(ringKey, signedkey.Entry{Use: signedkey.UseSandboxToken, KeyID: strconv.FormatUint(uint64(addedID), 10), Generation: gen + 1, Public: added.Public()})
 	if err != nil {
 		t.Fatal(err)
 	}

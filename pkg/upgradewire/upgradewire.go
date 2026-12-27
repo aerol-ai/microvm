@@ -90,6 +90,7 @@ const (
 	ErrCodeClusterMode           = "cluster_mode"            // single-node route called on a cluster
 	ErrCodeNotClusterMode        = "not_cluster_mode"        // cluster route called on a single node
 	ErrCodeRolloutConflict       = "rollout_conflict"        // the current rollout's state refuses the command
+	ErrCodeRolloutEnded          = "rollout_ended"           // a start_only apply met a stopped, failed or rolled-back rollout of its target
 	ErrCodeSkew                  = "version_skew"            // target below upgrade_from_min, or a downgrade
 	ErrCodeRemoteUpgradeDisabled = "remote_upgrade_disabled" // SB_REMOTE_UPGRADE=false on the node
 	ErrCodeOperatorDriven        = "operator_driven"         // SB_UPGRADE_DRIVER=operator on the node: the operator swaps its image
@@ -207,6 +208,21 @@ type ApplyRequest struct {
 	// that never learned the floor cannot leave the data plane below it.
 	// Other scopes take none: it would be checked nowhere.
 	UpgradeFromMin string `json:"upgrade_from_min,omitempty"`
+	// StartOnly makes the apply start a rollout or answer the live one of
+	// its target, and nothing more (issue #2356). Without it, an apply to
+	// a stopped or failed rollout's target restages that rollout, and one
+	// to a rolled-back rollout's target starts a new one: that is how a
+	// person goes on after a stop ("apply again"). Automation sets it, so
+	// a retry that read the rollout before a person stopped it cannot
+	// undo the stop; the leader answers 409 ErrCodeRolloutEnded instead.
+	// A leader from before the field ignores it.
+	StartOnly bool `json:"start_only,omitempty"`
+	// RetryOf is the id of a rolled-back rollout a person chose to retry.
+	// It implies StartOnly, with one exception: the current rollout is
+	// that id and rolled back, so the apply starts a new rollout to the
+	// target. A stopped or failed rollout cannot be named here: a restage
+	// keeps its id, so the id would not tell a second stop from the first.
+	RetryOf string `json:"retry_of,omitempty"`
 }
 
 // CheckScope accepts the three scopes and nothing else.
@@ -372,7 +388,9 @@ type Rollout struct {
 	// When false, it keeps only the cordons that were on when the rollout
 	// began, and takes off one added later when it is done with the node.
 	KeepsOperatorCordons bool `json:"keeps_operator_cordons,omitempty"`
-	// Scope is the nodes the rollout moves: ScopeAll, or ScopeServers.
+	// Scope is the nodes the rollout moves: ScopeAll (no value),
+	// ScopeServers or ScopeDataPlane. The apply's answer carries it too, so
+	// a caller tells a servers-only rollout from the data plane's.
 	Scope string `json:"scope,omitempty"`
 	// OperatorVersion is the release the customer's operator last
 	// reported on ClusterUpgradeOperatorPath; empty when none did. A

@@ -191,7 +191,7 @@ func (d *Driver) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 		Preopens:       append([]wasmengine.Preopen(nil), inst.preopens...),
 		WASIListenPort: wasmengine.WASIListenPortDisabled,
 	}, memoryMB, d.cfg.DefaultWallTimeout)
-	if err := d.bindAuditCapability(sandboxID, &caps); err != nil {
+	if err := d.bindAuditCapability(sandboxID, socketPath, &caps); err != nil {
 		cleanup()
 		return nil, err
 	}

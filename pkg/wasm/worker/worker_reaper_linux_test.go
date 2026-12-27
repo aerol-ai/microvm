@@ -354,7 +354,7 @@ func TestQuarantineStopsTheWorker(t *testing.T) {
 	}
 	// An adopted worker in a quarantined slot is not taken over either.
 	sup.quarantine(sock)
-	if sup.Adopt("sb-q", sock, fakeProc{}) {
+	if sup.Adopt(context.Background(), "sb-q", sock, fakeProc{}) {
 		t.Fatal("a quarantined slot adopted a worker")
 	}
 }

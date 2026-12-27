@@ -18,8 +18,8 @@ const PublicInternalGatewayKeysPath = "/v1/cluster/internal/gateway-keys"
 // entries and, when the reader does not hold its revoked list's version
 // (RevokedMarkParam), the revoked API tokens it needs (Phase 4i: token
 // id to the token's expiry, Unix seconds): the full list, or the ones
-// added since the version the reader names. The data ring signs them with
-// both versions (internal/gatewaysigner SignRevoked). A server answers
+// added since the version the reader names. The gateways' root signs them
+// with both versions (internal/gatewaysigner SignRevoked). A server answers
 // GatewayKeys alone: the revoked list never enters the FSM record, so the
 // cell, which Aerol runs, neither holds nor serves it.
 type GatewayKeysAnswer struct {

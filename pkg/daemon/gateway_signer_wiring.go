@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/config"
@@ -57,7 +58,34 @@ func wireGatewaySigner(cfg config.Config, svc *service.Service) error {
 		}
 		useIdentityConfigMap(svc, identityConfigMapRead(cms, ns, cm, filepath.Base(cfg.IdentityFile)))
 	}
+	if cm := cfg.ClusterGatewayRootConfigMap; cm != "" {
+		// The root ConfigMaps (#2004), updated through the same client: the
+		// chart grants get and update on this one name, in the gateways'
+		// namespace and in each of SB_CLUSTER_GATEWAY_ROOT_NAMESPACES (the
+		// workers').
+		rm, ok := api.(gatewaysigner.ConfigMapAPI)
+		if !ok {
+			return fmt.Errorf("gateway signer: SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP is set, but this client updates no ConfigMap")
+		}
+		if err := svc.UseGatewayRootMap(rm, cm, gatewayRootNamespaces(ns, cfg.ClusterGatewayRootNamespaces)...); err != nil {
+			return fmt.Errorf("gateway signer: %w", err)
+		}
+	}
 	return nil
+}
+
+// gatewayRootNamespaces is where the root ConfigMap is written: the
+// gateways' own namespace first, then each other one the setting lists
+// (the workers'), each once. A worker mounts only its own namespace's
+// copy, so one left out is a namespace whose workers never get the root.
+func gatewayRootNamespaces(own string, others []string) []string {
+	out := []string{own}
+	for _, ns := range others {
+		if !slices.Contains(out, ns) {
+			out = append(out, ns)
+		}
+	}
+	return out
 }
 
 // identityConfigMapRead reads key of the ConfigMap name in ns.

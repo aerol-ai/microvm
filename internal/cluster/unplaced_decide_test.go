@@ -258,6 +258,8 @@ func TestDecideUnplaced(t *testing.T) {
 	// node's config sets it.
 	cfg := testClusterConfig(t, "ud-a", true, nil, fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t)), t.TempDir())
 	cfg.AuditDeletedGrace = time.Hour
+	// A remote cell's server: New builds its link before its loops start.
+	cfg.ClusterLinkListenAddr = "127.0.0.1:0"
 	c, cleanup := newTestClusterFromConfig(t, cfg)
 	defer cleanup()
 	waitForLeader(t, c, 10*time.Second)
@@ -271,8 +273,6 @@ func TestDecideUnplaced(t *testing.T) {
 	applyRaftCommand(t, c, command{Op: opPlace, SandboxID: "sb-there", OwnerNodeID: "wkr-2", OwnerAPIURL: "http://wkr-2", IncarnationID: "inc-sb-there", OwnerRef: "acct-1"})
 	gen := freezeCellRows(t, c)
 	raiseActiveVersion(t, c, adminEndFreezeFSMOpsVersion)
-	c.link = &orchestratorLink{}
-	defer func() { c.link = nil }() // runs before cleanup: Close would end a link server this test has none of
 
 	held := func(id, inc, reason string) RestoreHoldRow {
 		return RestoreHoldRow{SandboxID: id, IncarnationID: inc, OwnerRef: "acct-1", Reason: reason, HeldUnix: 1}

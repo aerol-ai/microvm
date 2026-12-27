@@ -31,9 +31,31 @@ func TestMain(m *testing.M) {
 			}
 		case "serve":
 			os.Exit(fakeWorkerd(os.Args[len(os.Args)-1]))
+		case dumpableProbeFlag:
+			os.Exit(dumpableProbe(os.Args[2]))
 		}
 	}
 	os.Exit(m.Run())
+}
+
+// dumpableProbeFlag re-execs this test binary as dumpableProbe, as
+// another process of the jail user (TestJailedWorkerdIsNotDumpable).
+const dumpableProbeFlag = "--isolate-dumpable-probe"
+
+// dumpableProbe tries what a process of workerd's uid and gid can do to a
+// dumpable workerd, and prints what it got: "fd=ok" or "fd=<error>", then
+// the same for environ.
+func dumpableProbe(pid string) int {
+	_, fdErr := os.ReadDir("/proc/" + pid + "/fd")
+	_, envErr := os.ReadFile("/proc/" + pid + "/environ")
+	word := func(err error) string {
+		if err == nil {
+			return "ok"
+		}
+		return err.Error()
+	}
+	fmt.Printf("fd=%s\nenviron=%s\n", word(fdErr), word(envErr))
+	return 0
 }
 
 var fakeControlAddr = regexp.MustCompile(`name = "control", address = "unix:([^"]+)"`)

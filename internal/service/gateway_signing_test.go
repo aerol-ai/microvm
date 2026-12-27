@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
@@ -293,6 +294,13 @@ type remoteCell struct {
 	wstore *store.Store
 	// kube reaches the Secret, as every gateway of the cell does.
 	kube *kubeapi.KubeClient
+	// roots and workerRoots are the root ConfigMaps every signer gateway
+	// publishes to (#2004): roots in the gateways' namespace, which the
+	// gateways mount, and workerRoots in the workers', which the workers
+	// mount. rootKube reaches both.
+	roots       *rootConfigMap
+	workerRoots *rootConfigMap
+	rootKube    *kubeapi.KubeClient
 }
 
 func newRemoteCell(t *testing.T) *remoteCell {
@@ -308,8 +316,13 @@ func newRemoteCell(t *testing.T) *remoteCell {
 	secret := &signerSecret{}
 	srv := httptest.NewServer(secret)
 	t.Cleanup(srv.Close)
+	roots, workerRoots := newRootConfigMap(t, "aerolvm"), newRootConfigMap(t, "aerolvm-workers")
+	rootSrv := httptest.NewServer(rootConfigMaps{roots, workerRoots})
+	t.Cleanup(rootSrv.Close)
+	worker.cfg.GatewayRootFile = workerRoots.mount
 	return &remoteCell{t: t, st: st, secret: secret, ring: worker.cipher, worker: worker, wstore: wst,
-		kube: &kubeapi.KubeClient{Host: srv.URL, Client: srv.Client()}}
+		kube: &kubeapi.KubeClient{Host: srv.URL, Client: srv.Client()}, roots: roots, workerRoots: workerRoots,
+		rootKube: &kubeapi.KubeClient{Host: rootSrv.URL, Client: rootSrv.Client()}}
 }
 
 // gateway starts a signer gateway on the cell's Secret, and lists it as
@@ -318,7 +331,8 @@ func (rc *remoteCell) gateway(id string) *Service {
 	rc.t.Helper()
 	g, _, _ := testTokenService(rc.t, time.Hour)
 	g.cipher = rc.ring
-	g.cfg = config.Config{EnableCluster: true, NodeRole: config.NodeRoleIngress, ClusterOrchestratorRemote: true, SandboxTokenMaxTTL: time.Hour}
+	g.cfg = config.Config{EnableCluster: true, NodeRole: config.NodeRoleIngress, ClusterOrchestratorRemote: true, SandboxTokenMaxTTL: time.Hour,
+		GatewayRootFile: rc.roots.mount}
 	g.AttachCluster(&cellView{Noop: cluster.NewNoop(id, "http://"+id, ""), st: rc.st})
 	store, err := gatewaysigner.NewStore(rc.kube, "aerolvm", "c-gateway-signer", rc.ring)
 	if err != nil {
@@ -329,22 +343,32 @@ func (rc *remoteCell) gateway(id string) *Service {
 		rc.t.Fatal(err)
 	}
 	g.SetGatewaySigner(signer)
+	if err := g.UseGatewayRootMap(rc.rootKube, "c-gateway-root", "aerolvm", "aerolvm-workers"); err != nil {
+		rc.t.Fatal(err)
+	}
 	return g
 }
 
-// secretKey is the token key id from the Secret, read as a gateway reads
-// it: to sign a token with a key before the gateway does.
-func (rc *remoteCell) secretKey(id uint32) otherKey {
+// cellRoot is the root the cell's Secret holds, read as a gateway reads
+// it: what every entry of the cell is signed with.
+func (rc *remoteCell) cellRoot() ed25519.PrivateKey {
 	rc.t.Helper()
 	st, err := gatewaysigner.NewStore(rc.kube, "aerolvm", "c-gateway-signer", rc.ring)
 	if err != nil {
 		rc.t.Fatal(err)
 	}
 	l, err := st.Load(context.Background())
-	if err != nil {
-		rc.t.Fatal(err)
+	if err != nil || l.State.Root == nil {
+		rc.t.Fatalf("the Secret holds no root: %v", err)
 	}
-	for _, k := range l.State.TokenKeys {
+	return ed25519.NewKeyFromSeed(l.State.Root.Seed)
+}
+
+// secretKey is the token key id from the Secret, read as a gateway reads
+// it: to sign a token with a key before the gateway does.
+func (rc *remoteCell) secretKey(id uint32) otherKey {
+	rc.t.Helper()
+	for _, k := range rc.secretState().TokenKeys {
 		if k.ID == id {
 			return otherKey{kid: id, priv: ed25519.NewKeyFromSeed(k.Seed)}
 		}
@@ -388,13 +412,9 @@ func newOtherKey(kid uint32) otherKey {
 	return otherKey{kid: kid, priv: priv}
 }
 
-// entryFor is kid's entry at gen, signed by ring's root.
-func entryFor(t *testing.T, ring *secrets.Cipher, k otherKey, gen uint64) []byte {
+// entryFor is kid's entry at gen, signed by root.
+func entryFor(t *testing.T, root ed25519.PrivateKey, k otherKey, gen uint64) []byte {
 	t.Helper()
-	root, err := ring.RingSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
 	raw, err := signedkey.Sign(root, signedkey.Entry{Use: signedkey.UseSandboxToken, KeyID: strconv.FormatUint(uint64(k.kid), 10), Generation: gen, Public: k.priv.Public()})
 	if err != nil {
 		t.Fatal(err)
@@ -402,11 +422,10 @@ func entryFor(t *testing.T, ring *secrets.Cipher, k otherKey, gen uint64) []byte
 	return raw
 }
 
-// entryUses is the use of each entry of rec, in order, checked under the
-// ring's keys.
-func entryUses(t *testing.T, ring *secrets.Cipher, rec cluster.GatewayKeys) []signedkey.Use {
+// entryUses is the use of each entry of rec, in order, checked under root.
+func entryUses(t *testing.T, root crypto.PublicKey, rec cluster.GatewayKeys) []signedkey.Use {
 	t.Helper()
-	keys, err := signing.NewKeySet(ring.RingVerifyKeys()...)
+	keys, err := signing.NewKeySet(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,8 +460,8 @@ func TestRemoteCellTokens(t *testing.T) {
 	rc.st.setGateways(gw)
 	ctx := context.Background()
 	gw.gatewaySigningPass(ctx)
-	if rec := rc.st.published(); rec.Generation != 1 || !slices.Equal(entryUses(t, rc.ring, rec), []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseApproval}) {
-		t.Fatalf("published %v at %d", entryUses(t, rc.ring, rec), rec.Generation)
+	if rec := rc.st.published(); rec.Generation != 1 || !slices.Equal(entryUses(t, rc.cellRoot().Public(), rec), []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseApproval}) {
+		t.Fatalf("published %v at %d", entryUses(t, rc.cellRoot().Public(), rec), rec.Generation)
 	}
 	if gw.GatewaySignerPhase() != string(gatewaysigner.PhaseReady) || rc.worker.GatewaySignerPhase() != "" {
 		t.Fatalf("phases %q %q", gw.GatewaySignerPhase(), rc.worker.GatewaySignerPhase())
@@ -519,7 +538,7 @@ func TestCellAddedKeyRefused(t *testing.T) {
 	// The cell adds its key: signed by a root of its own, and as bare
 	// bytes. Its generation is above the gateways', so it would win if
 	// anything took it.
-	rc.st.setRecord(cluster.GatewayKeys{Generation: 2, Entries: append(rec.Entries, entryFor(t, cellRoot, added, 2), []byte("not an entry"))})
+	rc.st.setRecord(cluster.GatewayKeys{Generation: 2, Entries: append(rec.Entries, entryFor(t, testRoot(cellRoot), added, 2), []byte("not an entry"))})
 	before := refusedCount("unverified")
 	addedToken, _, err := sandboxtoken.Sign(added, tokenClaims())
 	if err != nil {
@@ -548,39 +567,39 @@ func TestCellAddedKeyRefused(t *testing.T) {
 func TestGatewayMirrorGenerations(t *testing.T) {
 	ring := newTestCipher(t)
 	now := time.Unix(1_900_000_000, 0)
-	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }, triedAt: now}
+	m := &gatewayKeyMirror{roots: rootsOf(ring), now: func() time.Time { return now }, triedAt: now}
 	a, b, c := newOtherKey(signedkey.GatewayKeyIDBit|1), newOtherKey(signedkey.GatewayKeyIDBit|2), newOtherKey(signedkey.GatewayKeyIDBit|3)
 	offer := func(entries ...[]byte) uint64 { m.mu.Lock(); defer m.mu.Unlock(); return m.offerLocked(entries) }
 	has := func(k otherKey) bool { _, ok := m.key(k.kid); return ok }
 
-	if got := offer(entryFor(t, ring, a, 2)); got != 2 || !has(a) {
+	if got := offer(entryFor(t, testRoot(ring), a, 2)); got != 2 || !has(a) {
 		t.Fatalf("first offer: %d", got)
 	}
-	if got := offer(entryFor(t, ring, b, 1)); got != 1 || has(b) || !has(a) {
+	if got := offer(entryFor(t, testRoot(ring), b, 1)); got != 1 || has(b) || !has(a) {
 		t.Fatal("an older generation was taken")
 	}
-	if offer(entryFor(t, ring, b, 2)); !has(a) || !has(b) {
+	if offer(entryFor(t, testRoot(ring), b, 2)); !has(a) || !has(b) {
 		t.Fatal("the same generation did not add its key")
 	}
 	before := refusedCount("conflict")
 	other := newOtherKey(b.kid)
-	if offer(entryFor(t, ring, other, 2)); !has(b) {
+	if offer(entryFor(t, testRoot(ring), other, 2)); !has(b) {
 		t.Fatal("a conflicting key replaced one")
 	}
 	if pub, _ := m.key(b.kid); !pub.Equal(b.priv.Public()) {
 		t.Fatal("the key changed")
 	}
-	if got := offer(entryFor(t, ring, c, 3), entryFor(t, ring, newOtherKey(c.kid), 3)); got != 0 || has(c) {
+	if got := offer(entryFor(t, testRoot(ring), c, 3), entryFor(t, testRoot(ring), newOtherKey(c.kid), 3)); got != 0 || has(c) {
 		t.Fatal("a generation with two keys under one id was taken")
 	}
 	if refusedCount("conflict") < before+2 {
 		t.Fatal("the conflicts were not counted")
 	}
-	if offer(entryFor(t, ring, c, 3)); !has(c) || has(a) || has(b) {
+	if offer(entryFor(t, testRoot(ring), c, 3)); !has(c) || has(a) || has(b) {
 		t.Fatal("a newer generation did not replace the keys")
 	}
 	// A retiring key ends.
-	root, _ := ring.RingSigningKey()
+	root := testRoot(ring)
 	ending, _ := signedkey.Sign(root, signedkey.Entry{Use: signedkey.UseSandboxToken, KeyID: strconv.FormatUint(uint64(a.kid), 10), Generation: 3, NotAfter: now.Add(time.Minute), Public: a.priv.Public()})
 	if offer(ending); !has(a) {
 		t.Fatal("a retiring key before its end")
@@ -593,9 +612,9 @@ func TestGatewayMirrorGenerations(t *testing.T) {
 	if got := offer(nil); got != 0 {
 		t.Fatal("nothing offered")
 	}
-	m.ring = func() *secrets.Cipher { return nil }
-	if got := offer(entryFor(t, ring, newOtherKey(signedkey.GatewayKeyIDBit|8), 9)); got != 0 {
-		t.Fatal("an offer with no ring")
+	m.roots = func() []ed25519.PublicKey { return nil }
+	if got := offer(entryFor(t, testRoot(ring), newOtherKey(signedkey.GatewayKeyIDBit|8), 9)); got != 0 {
+		t.Fatal("an offer with no root")
 	}
 }
 
@@ -608,23 +627,16 @@ func TestGatewayMirrorGenerations(t *testing.T) {
 func TestGatewayMirrorSkipsOtherUses(t *testing.T) {
 	ring := newTestCipher(t)
 	now := time.Unix(1_900_000_000, 0)
-	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, now: func() time.Time { return now }, triedAt: now}
+	m := &gatewayKeyMirror{roots: rootsOf(ring), now: func() time.Time { return now }, triedAt: now}
 	offer := func(entries ...[]byte) uint64 { m.mu.Lock(); defer m.mu.Unlock(); return m.offerLocked(entries) }
-	root, err := ring.RingSigningKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	root := testRoot(ring)
 	idKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
 	identity := func(signer *secrets.Cipher, gen uint64) []byte {
 		t.Helper()
-		r, err := signer.RingSigningKey()
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, err := signedkey.Sign(r, signedkey.Entry{Use: signedkey.UseCloudIdentity, KeyID: "id-key_1", Generation: gen, Public: &idKey.PublicKey})
+		raw, err := signedkey.Sign(testRoot(signer), signedkey.Entry{Use: signedkey.UseCloudIdentity, KeyID: "id-key_1", Generation: gen, Public: &idKey.PublicKey})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -644,13 +656,13 @@ func TestGatewayMirrorSkipsOtherUses(t *testing.T) {
 
 	unverified, conflict := refusedCount("unverified"), refusedCount("conflict")
 	a, b := newOtherKey(signedkey.GatewayKeyIDBit|1), newOtherKey(signedkey.GatewayKeyIDBit|2)
-	if got := offer(entryFor(t, ring, a, 2), identity(ring, 2), future); got != 2 {
+	if got := offer(entryFor(t, testRoot(ring), a, 2), identity(ring, 2), future); got != 2 {
 		t.Fatalf("generation 2 with other uses: %d", got)
 	}
 	if _, ok := m.key(a.kid); !ok {
 		t.Fatal("the token key of generation 2 was not taken")
 	}
-	if got := offer(entryFor(t, ring, b, 3), identity(ring, 3)); got != 3 {
+	if got := offer(entryFor(t, testRoot(ring), b, 3), identity(ring, 3)); got != 3 {
 		t.Fatalf("generation 3 with an identity entry: %d", got)
 	}
 	if _, ok := m.key(b.kid); !ok {
@@ -662,6 +674,47 @@ func TestGatewayMirrorSkipsOtherUses(t *testing.T) {
 	// Another use is no way around the root check.
 	if offer(identity(newTestCipher(t), 4)); refusedCount("unverified") != unverified+1 {
 		t.Fatal("an identity entry the ring did not sign was not refused")
+	}
+}
+
+// #2004 review: the held keys go with any root that signed one of them.
+// Two roots sign one generation: the mirror keeps both roots' keys, and
+// when either root leaves the pinned list, every held key goes, the other
+// root's too, and the next offer starts from nothing, a lower generation
+// included. A read that brings no entry drops them as well.
+func TestMirrorDropsKeysWhenTheirRootLeaves(t *testing.T) {
+	ringA, ringB := newTestCipher(t), newTestCipher(t)
+	now := time.Unix(1_900_000_000, 0)
+	pinned := []ed25519.PublicKey{testRoot(ringA).Public().(ed25519.PublicKey), testRoot(ringB).Public().(ed25519.PublicKey)}
+	m := &gatewayKeyMirror{roots: func() []ed25519.PublicKey { return pinned }, now: func() time.Time { return now }, triedAt: now}
+	offer := func(entries ...[]byte) uint64 { m.mu.Lock(); defer m.mu.Unlock(); return m.offerLocked(entries) }
+	has := func(k otherKey) bool { _, ok := m.key(k.kid); return ok }
+	a, b, c := newOtherKey(signedkey.GatewayKeyIDBit|1), newOtherKey(signedkey.GatewayKeyIDBit|2), newOtherKey(signedkey.GatewayKeyIDBit|3)
+
+	// Generation 5 in two answers, one per root: the second adds its
+	// key and its root to the held set.
+	offer(entryFor(t, testRoot(ringA), a, 5))
+	offer(entryFor(t, testRoot(ringB), b, 5))
+	if !has(a) || !has(b) {
+		t.Fatal("generation 5 of two roots was not held whole")
+	}
+	dropped := gatewayKeysDropped.Value()
+	pinned = pinned[:1] // root B leaves
+	if got := offer(entryFor(t, testRoot(ringA), c, 2)); got != 2 || !has(c) || has(a) || has(b) {
+		t.Fatalf("after root B left: offer %d, a %v b %v c %v", got, has(a), has(b), has(c))
+	}
+	if gatewayKeysDropped.Value() != dropped+1 {
+		t.Fatal("the drop was not counted")
+	}
+	// A read with no source answering: the check still runs.
+	pinned = nil
+	m.refresh()
+	if gen, _ := m.highest(); gen != 0 || has(c) || gatewayKeysDropped.Value() != dropped+2 {
+		t.Fatalf("a read with no entries kept generation %d", gen)
+	}
+	m.refresh()
+	if gatewayKeysDropped.Value() != dropped+2 {
+		t.Fatal("an empty mirror counted a drop")
 	}
 }
 
@@ -686,8 +739,8 @@ func TestCustomerRotation(t *testing.T) {
 	gw.gatewaySigningPass(ctx)
 	// Both token keys, then the approval key: a ring promote leaves the
 	// approval key as it is (gatewaysigner rotate).
-	if rec := rc.st.published(); rec.Generation != 2 || !slices.Equal(entryUses(t, rc.ring, rec), []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseSandboxToken, signedkey.UseApproval}) {
-		t.Fatalf("after the rotation the cell holds %v at %d", entryUses(t, rc.ring, rec), rec.Generation)
+	if rec := rc.st.published(); rec.Generation != 2 || !slices.Equal(entryUses(t, rc.cellRoot().Public(), rec), []signedkey.Use{signedkey.UseSandboxToken, signedkey.UseSandboxToken, signedkey.UseApproval}) {
+		t.Fatalf("after the rotation the cell holds %v at %d", entryUses(t, rc.cellRoot().Public(), rec), rec.Generation)
 	}
 	fresh := rc.mustIssue()
 	if c, err := rc.worker.VerifySandboxToken(fresh.Token); err != nil || c.KeyID != signedkey.GatewayKeyIDBit|1 {
@@ -713,7 +766,7 @@ func TestCustomerRotation(t *testing.T) {
 	if err := rc.ring.SetRing([]secrets.RingKey{{ID: ids[0] + 1, Current: true}}); err != nil {
 		t.Fatal(err)
 	}
-	fresh2 := &gatewayKeyMirror{ring: rc.worker.dataRing, cell: (&cellView{st: rc.st}).FetchGatewayKeys}
+	fresh2 := &gatewayKeyMirror{roots: rc.worker.gatewayRoots, cell: (&cellView{st: rc.st}).FetchGatewayKeys}
 	fresh2.refresh()
 	if gen, _ := fresh2.highest(); gen != 2 {
 		t.Fatalf("after the retire a fresh worker verified generation %d", gen)
@@ -811,13 +864,121 @@ func TestGatewayPassResets(t *testing.T) {
 	// has not seen yet): the publish is refused, and the gateway rotates
 	// above the cell's generation.
 	k := newOtherKey(signedkey.GatewayKeyIDBit | 5)
-	rc.st.setRecord(cluster.GatewayKeys{Generation: 5, Entries: [][]byte{entryFor(t, rc.ring, k, 5)}})
+	rc.st.setRecord(cluster.GatewayKeys{Generation: 5, Entries: [][]byte{entryFor(t, rc.cellRoot(), k, 5)}})
 	gw.gatewaySigning.mirror.mu.Lock()
 	gw.gatewaySigning.mirror.cellGen = 0 // the gateway has not read the cell since
 	gw.gatewaySigning.mirror.mu.Unlock()
 	gw.gatewaySigningPass(ctx)
 	if rec := rc.st.published(); rec.Generation != 6 {
 		t.Fatalf("after the stale publish the cell holds %d", rec.Generation)
+	}
+}
+
+// #2033 through the pass: a rolled-back Secret's restored key ends as the
+// set the cell published says, which the pass reads from the mirror. Still
+// current there, its tokens keep working, though it signs no more; absent
+// there (the cell had rotated it away), its tokens stop. Either way the
+// new key signs at once.
+func TestGatewayPassRolledBackKeyEndsAsPublished(t *testing.T) {
+	key1 := signedkey.GatewayKeyIDBit | 1
+	// tailEnd is key 1's end in the published set of the tail case.
+	var tailEnd time.Time
+	cases := []struct {
+		name string
+		// rollBack moves the cell past the Secret and returns the
+		// generation the reset writes.
+		rollBack func(t *testing.T, rc *remoteCell, gw *Service) uint64
+		oldWorks bool
+		// check, when set, runs on the Secret the reset wrote.
+		check func(t *testing.T, st gatewaysigner.State)
+	}{
+		// #2411 review R8: the published set holds key 1 in its tail,
+		// with an end; the backup holds it current, with none. The
+		// restored key 1 ends where the published set says, which the
+		// pass reads from the mirror: not the end of a key that signed
+		// until the reset.
+		{"in its tail in the published set, current in the backup", func(t *testing.T, rc *remoteCell, gw *Service) uint64 {
+			var backup map[string]any
+			rc.secret.set(func(f *signerSecret) { backup = f.data })
+			ids := rc.ring.KeyIDs()
+			if err := rc.ring.SetRing([]secrets.RingKey{{ID: ids[0]}, {ID: ids[0] + 1, Key: bytes.Repeat([]byte{4}, 32), Current: true}}); err != nil {
+				t.Fatal(err)
+			}
+			gw.gatewaySigningPass(context.Background()) // generation 2: key 2, key 1 in its tail
+			if rec := rc.st.published(); rec.Generation != 2 {
+				t.Fatalf("the cell holds %d", rec.Generation)
+			}
+			pk, ok := gw.gatewayMirror().publishedSet().TokenKeys[key1]
+			if !ok || pk.NotAfter.IsZero() {
+				t.Fatalf("key 1 in the published set: %+v, %v", pk, ok)
+			}
+			tailEnd = pk.NotAfter
+			rc.secret.set(func(f *signerSecret) { f.data = backup })
+			return 3
+		}, true, func(t *testing.T, st gatewaysigner.State) {
+			for _, k := range st.TokenKeys {
+				if k.ID == key1 && k.NotAfter != tailEnd.Unix() {
+					t.Fatalf("key 1 ends at %d, want the published end %d", k.NotAfter, tailEnd.Unix())
+				}
+				if k.ID == key1 {
+					return
+				}
+			}
+			t.Fatal("the reset dropped key 1, which the published set still holds")
+		}},
+		{"still current in the published set", func(t *testing.T, rc *remoteCell, gw *Service) uint64 {
+			var backup map[string]any
+			rc.secret.set(func(f *signerSecret) { backup = f.data })
+			// Generation 2 changes no token key, and the cell gets it.
+			if _, err := gw.gatewaySigner().Revoke(context.Background(), map[string]int64{"tok_000000000001": time.Now().Add(time.Hour).Unix()}); err != nil {
+				t.Fatal(err)
+			}
+			gw.gatewaySigningPass(context.Background())
+			if rec := rc.st.published(); rec.Generation != 2 {
+				t.Fatalf("the cell holds %d", rec.Generation)
+			}
+			rc.secret.set(func(f *signerSecret) { f.data = backup })
+			return 3
+		}, true, nil},
+		{"rotated away: not in the published set", func(t *testing.T, rc *remoteCell, gw *Service) uint64 {
+			k := newOtherKey(signedkey.GatewayKeyIDBit | 5)
+			rc.st.setRecord(cluster.GatewayKeys{Generation: 5, Entries: [][]byte{entryFor(t, rc.cellRoot(), k, 5)}})
+			gw.gatewaySigning.mirror.mu.Lock()
+			gw.gatewaySigning.mirror.cellGen = 0
+			gw.gatewaySigning.mirror.mu.Unlock()
+			return 6
+		}, false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := newRemoteCell(t)
+			gw := rc.gateway("gw-1")
+			rc.st.setGateways(gw)
+			ctx := context.Background()
+			gw.gatewaySigningPass(ctx) // generation 1: key 1
+			old := rc.mustIssue()
+			if c, _ := rc.worker.VerifySandboxToken(old.Token); c.KeyID != key1 {
+				t.Fatalf("the old token's key %d", c.KeyID)
+			}
+
+			gen := tc.rollBack(t, rc, gw)
+			gw.gatewaySigningPass(ctx)
+			if st := gw.gatewaySigner().Status(); st.Reset != gatewaysigner.ResetRolledBack || st.Generation != gen {
+				t.Fatalf("after the rollback: %+v", st)
+			}
+			if tc.check != nil {
+				tc.check(t, rc.secretState())
+			}
+			rc.worker.gatewaySigning.mirror = nil // the worker reads the new set
+			_, err := rc.worker.VerifySandboxToken(old.Token)
+			if works := err == nil; works != tc.oldWorks {
+				t.Fatalf("the token key 1 signed before the rollback: works %v (%v), want %v", works, err, tc.oldWorks)
+			}
+			tok := rc.mustIssue()
+			if c, _ := rc.worker.VerifySandboxToken(tok.Token); c.KeyID != signedkey.GatewayKeyIDBit|uint32(gen) {
+				t.Fatalf("right after the rollback a new token has key %d, want the new key %d", c.KeyID, signedkey.GatewayKeyIDBit|uint32(gen))
+			}
+		})
 	}
 }
 
@@ -1065,7 +1226,7 @@ func TestGatewayPassAfterAStalePublish(t *testing.T) {
 	k := newOtherKey(signedkey.GatewayKeyIDBit | 5)
 	rc.st.mu.Lock()
 	rc.st.record = cluster.GatewayKeys{}
-	rc.st.racer = &cluster.GatewayKeys{Generation: 5, Entries: [][]byte{entryFor(t, rc.ring, k, 5)}}
+	rc.st.racer = &cluster.GatewayKeys{Generation: 5, Entries: [][]byte{entryFor(t, rc.cellRoot(), k, 5)}}
 	rc.st.mu.Unlock()
 	gw.gatewaySigningPass(ctx)
 	if rec := rc.st.published(); rec.Generation != 6 {
@@ -1128,7 +1289,7 @@ func TestGatewayMirrorSharesARead(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	var mu sync.Mutex
 	reads := 0
-	m := &gatewayKeyMirror{ring: func() *secrets.Cipher { return ring }, cell: func(context.Context) (cluster.GatewayKeys, error) {
+	m := &gatewayKeyMirror{roots: rootsOf(ring), cell: func(context.Context) (cluster.GatewayKeys, error) {
 		mu.Lock()
 		reads++
 		first := reads == 1

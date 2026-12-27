@@ -4,7 +4,7 @@
 // may call it, whether it writes an action-log event, and whether it is a
 // sandbox data route.
 //
-// Four checks read it, so there is one list to keep, not four:
+// Five checks read it, so there is one list to keep, not five:
 //
 //	check                  plan             built  column
 //	the data-route wall    Phase 4 d        yes    Callers: Orchestrator
@@ -13,6 +13,17 @@
 //	                                               Ticket, AerolOnRemoteCell,
 //	                                               AerolOnServerNode
 //	the enrollment grants  Phase 5 item 3   yes    Callers: Enrollment
+//	the node self-call     #2015            yes    Callers: Peer
+//	check
+//
+// The node self-call check. A node calls a few of the customer's API
+// routes as itself, with its own certificate and no forward marker:
+// membership, the leader, an owner's capacity, and leaving or reading
+// itself (selfCall). On every other customer route a node only carries a
+// forward, which has the marker. So pkg/api/apihttp refuses a node with
+// no marker on a customer route whose row does not name Peer, and DoPeer
+// (internal/cluster) counts a call this node sends that a peer would
+// refuse that way (PeerReaches).
 //
 // The fleet-ticket check. Aerol's fleet manager keeps no standing token
 // for any cell: each call carries a ticket that names one cell, one
@@ -63,7 +74,9 @@
 package routetable
 
 import (
+	"net/http"
 	"sort"
+	"sync"
 
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/fleetticket"
@@ -101,7 +114,9 @@ const (
 	FleetTicket
 	// Peer is a cluster node calling as itself over mTLS: node to node in
 	// a flat cluster, and the customer's gateways and workers to each
-	// other or to the cell in remote mode.
+	// other or to the cell in remote mode. A customer row names it only
+	// for a call a node makes as itself (selfCall); a node that calls
+	// any other customer route with no forward marker is refused.
 	Peer
 	// Orchestrator is an orchestrator node calling a remote-mode node:
 	// the 4 d allow-list.
@@ -194,6 +209,57 @@ func (r Row) Allows(c Caller) bool { return r.Callers&c != 0 }
 func Lookup(l Listener, pattern string) (Row, bool) {
 	row, ok := tables[l][pattern]
 	return row, ok
+}
+
+// PeerReaches finds the row a request reaches when a node sends it to
+// another node's internal listener: that listener's own route, or,
+// through its catch-all ("/"), the API route the API mux picks for the
+// method and path, by the mux's own rules. A sender has no r.Pattern to
+// read (only the mux that serves a request sets it), so DoPeer asks this
+// before a call goes. ok is false when no row matches: the peer answers
+// 404 or 405 there, and no route runs.
+func PeerReaches(r *http.Request) (l Listener, pattern string, row Row, ok bool) {
+	if pattern, row, ok = matchRow(internalMux(), internalRows, r); ok && pattern != "/" {
+		return Internal, pattern, row, true
+	}
+	if pattern, row, ok = matchRow(apiMux(), apiRows, r); ok {
+		return API, pattern, row, true
+	}
+	return "", "", Row{}, false
+}
+
+// internalMux and apiMux hold the internal and API rows' patterns, only to
+// match a request against them; their handlers never run.
+var (
+	internalMux = sync.OnceValue(func() *http.ServeMux { return rowMux(internalRows) })
+	apiMux      = sync.OnceValue(func() *http.ServeMux { return rowMux(apiRows) })
+)
+
+// rowMux is a mux with every pattern of rows. ServeMux panics on a pattern
+// it cannot take; the route test registers each row's pattern on the real
+// mux, so that is a broken table, and the answer is nil (nothing matches)
+// rather than a panic in every peer call. TestPeerReaches fails on it.
+func rowMux(rows map[string]Row) (mux *http.ServeMux) {
+	defer func() {
+		if recover() != nil {
+			mux = nil
+		}
+	}()
+	mux = http.NewServeMux()
+	for p := range rows {
+		mux.Handle(p, http.NotFoundHandler())
+	}
+	return mux
+}
+
+// matchRow is the row of the pattern mux picks for r.
+func matchRow(mux *http.ServeMux, rows map[string]Row, r *http.Request) (string, Row, bool) {
+	if mux == nil || r == nil || r.URL == nil {
+		return "", Row{}, false
+	}
+	_, pattern := mux.Handler(r)
+	row, ok := rows[pattern]
+	return pattern, row, ok
 }
 
 // Patterns lists l's rows, sorted, for the route test.
@@ -302,9 +368,26 @@ const (
 	EnrollmentCredentialRevokeAction = controlplane.TicketRevokeEnrollmentCredential
 )
 
+// EnrollmentCredentialStatusAction is the action a fleet ticket names to
+// read one enrollment token (GET /v1/tokens/{id}): its first use tells the
+// fleet manager a replacement has worked. The handler checks the token's
+// role again, apart from the row: a ticket reads an enrollment token and
+// no other.
+const EnrollmentCredentialStatusAction = controlplane.TicketReadEnrollmentCredential
+
 // enrolled is r for a route the enrollment credential may call too.
 func enrolled(r Row) Row {
 	r.Callers |= Enrollment
+	return r
+}
+
+// selfCall is r for a customer route that a node also calls as itself,
+// with its certificate and no forward marker (#2015). The grants in
+// pkg/api/v1 still decide what each node role may do there. Adding a row
+// here lets every node reach the route that way: name the call that needs
+// it.
+func selfCall(r Row) Row {
+	r.Callers |= Peer
 	return r
 }
 
@@ -415,7 +498,7 @@ var apiRows = map[string]Row{
 	"PUT /v1/egress-profiles/{name}":                      call,
 	"DELETE /v1/egress-profiles/{name}":                   call,
 	"GET /v1/runtimes":                                    call,
-	"GET /v1/capacity":                                    call,
+	"GET /v1/capacity":                                    selfCall(call), // a server's capacity-lease loop reads each owner's capacity
 	"GET /v1/confidential":                                call,
 	"GET /v1/metrics":                                     call,
 
@@ -472,7 +555,9 @@ var apiRows = map[string]Row{
 	// ticket may make or revoke the enrollment credential only; the
 	// handlers refuse it any other token (EnrollmentCredentialAction).
 	"GET /v1/tokens":                  call,
+	"GET /v1/tokens/{id}":             ticketRead(EnrollmentCredentialStatusAction), // the fleet manager reads an enrollment credential's first use (#2309)
 	"POST /v1/tokens":                 fleet(EnrollmentCredentialAction),
+	"POST /v1/tokens/renew":           enrolled(admin), // the customer's operator renews its own credential (#2300); the handler takes the enrollment credential only
 	"DELETE /v1/tokens/{id}":          fleet(EnrollmentCredentialRevokeAction),
 	"GET /v1/identity/roles":          call,
 	"PUT /v1/identity/roles/{tag}":    admin,
@@ -506,12 +591,12 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/unplaced/keep":                steps(admin),
 	"POST /v1/cluster/unplaced/delete":              steps(admin),
 	"GET /v1/cluster/create-control":                call,
-	"GET /v1/cluster/edge-state":                    ticketRead(fleetticket.ActionEdgeState), // the fleet manager reads it to point an Aerol name at the edge
-	"GET /v1/cluster/leader":                        call,
+	"GET /v1/cluster/edge-state":                    ticketRead(fleetticket.ActionEdgeState),  // the fleet manager reads it to point an Aerol name at the edge
+	"GET /v1/cluster/leader":                        selfCall(call),                           // Agent.Leader
 	"GET /v1/cluster/link-status":                   ticketRead(fleetticket.ActionLinkStatus), // the enrollment service reads that the new data plane linked (Phase 5 Q7)
-	"GET /v1/cluster/members":                       enrolled(call),
+	"GET /v1/cluster/members":                       selfCall(enrolled(call)),                 // Agent.Members
 	"GET /v1/cluster/join-tokens":                   call,
-	"GET /v1/cluster/nodes/{id}":                    enrolled(call),
+	"GET /v1/cluster/nodes/{id}":                    selfCall(enrolled(call)), // Agent.NodeDetail, its own id
 	"GET /v1/cluster/nodes/{id}/audit-export":       enrolled(call),
 	"GET /v1/cluster/nodes/{id}/upgrade-prepare":    enrolled(call),
 	"GET /v1/cluster/placements/{id}":               call,
@@ -577,9 +662,12 @@ var apiRows = map[string]Row{
 	// a ticket acts on a server only. Anywhere else the customer's admin
 	// keeps them for every node. The customer's own kill switch is the
 	// link itself (outbound 443), which they always hold.
-	"DELETE /v1/cluster/nodes/{id}":    steps(enrolled(aerolServerNode("server.delete"))),
+	// A follower sends the two deletes on to the leader as itself
+	// (forwardDeleteNodeToLeader, forwardRemoveMemberToLeader), and a
+	// node removes itself (Agent.RemoveMember): selfCall.
+	"DELETE /v1/cluster/nodes/{id}":    selfCall(steps(enrolled(aerolServerNode("server.delete")))),
 	"POST /v1/cluster/nodes/{id}/gone": steps(enrolled(aerolServerNode("server.gone"))),
-	"DELETE /v1/cluster/members/{id}":  steps(aerolServerNode("server.remove")),
+	"DELETE /v1/cluster/members/{id}":  selfCall(steps(aerolServerNode("server.remove"))),
 	// The brake release (D23): the customer's admin, or the fleet manager
 	// with a ticket for cluster.brake-release. It frees only the nodes held
 	// at that moment, by ID, and is audited with its caller.

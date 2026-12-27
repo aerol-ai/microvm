@@ -124,7 +124,7 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) (*models.SandboxRu
 		Args:           append([]string(nil), inst.baseArgs...),
 		WASIListenPort: wasmengine.WASIListenPortDisabled,
 	}, inst.memoryMB, d.cfg.DefaultWallTimeout)
-	if err := d.bindAuditCapability(sandboxID, &caps); err != nil {
+	if err := d.bindAuditCapability(sandboxID, inst.socketPath, &caps); err != nil {
 		return nil, err
 	}
 	d.bindNetworkBlocks(sandboxID, &caps)
@@ -238,6 +238,19 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 	d.mu.Lock()
 	inst := d.byID[sandboxID]
 	delete(d.byID, sandboxID)
+	workerKey := d.workerKeyForInstance(sandboxID, inst)
+	stopped := func() {}
+	if d.supervisor != nil && (inst == nil || !inst.fromResidentHost) {
+		// In the same hold as the delete, so a worker that ends from here
+		// on is still this sandbox's (#2335).
+		stopped = d.beginDestroyStop(workerKey, sandboxID)
+	}
+	if inst != nil && inst.fromResidentHost {
+		// The host keeps running, and may still hold records of this
+		// sandbox it has not written: if it ends soon, they are this
+		// sandbox's loss (#2382). In the same hold as the delete, as above.
+		d.rememberResidentServed(workerKey, sandboxID, workerGapClock())
+	}
 	d.mu.Unlock()
 
 	if d.net != nil {
@@ -251,12 +264,12 @@ func (d *Driver) Destroy(ctx context.Context, sandbox *models.Sandbox) error {
 		_ = d.newWorkerClient(inst.socketPath).StopInstance(sandboxID)
 		d.releaseResidentSlotFor(inst)
 	} else if d.supervisor != nil {
-		workerKey := sandboxID
-		if inst != nil && inst.workerKey != "" {
-			workerKey = inst.workerKey
-		}
 		_ = d.supervisor.Stop(workerKey)
 	}
+	stopped()
+	// After the stop, whose end may have added to it: a sandbox that is
+	// gone keeps no owed mark, and no timer.
+	d.flushTrailingMark(sandboxID)
 	if inst != nil && inst.fromWarmPool && inst.socketPath != "" {
 		if dir := d.warmSlotFolder(inst); dir != "" {
 			_ = os.RemoveAll(dir)

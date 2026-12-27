@@ -835,8 +835,8 @@ func setupHasFailed(pod *corev1.Pod) bool {
 // setupFailing names why the pod cannot start, past failAfter: an init
 // container keeps failing, or an image cannot be pulled. Any init
 // container: the setup container, and in privilege mode split the
-// split-folders and workerd containers, which run before the runtime
-// container, so the pod never starts while one fails. A crash loop in a
+// split-folders, spill-root and workerd containers, which run before the
+// runtime container, so the pod never starts while one fails. A crash loop in a
 // main container is not setup; agentReady sees it.
 func setupFailing(pod *corev1.Pod, now time.Time) string {
 	if now.Sub(pod.CreationTimestamp.Time) < failAfter {

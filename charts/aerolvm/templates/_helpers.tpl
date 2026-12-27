@@ -579,6 +579,130 @@ worker that leaves it at 0 renders as before. */ -}}
 {{- end }}
 {{- end -}}
 
+{{- /* worker.isolate.jailUID, the uid and gid each jailed workerd runs as.
+In a pod sandboxd checks the image's user file, not the machine's, so it
+cannot see that an id is a login user on the machine: the chart refuses
+the ids machine images give login users, 1000 to 60000 (UID_MIN and
+UID_MAX in /etc/login.defs on Debian, Ubuntu, Amazon Linux and Fedora),
+and root's 0. It also refuses an id another process in the pod or on the
+node runs as: the WASM workers' 61000 (config.DefaultWasmWorkerID, which
+sandboxd refuses even with WASM off), sandboxd's own 65531 in privilege
+mode split (rootd.DefaultAgentUID; the root helper refuses it too, and
+the chart refuses it in every mode so a change of mode cannot make it
+clash), Kubernetes' nonroot 65532 and nobody's 65534 (other pods run as
+them), and worker.firecracker.jailerUID
+when Firecracker is on (every VM runs as it). And an id no process can
+have: past 4294967294 ((uid_t)-1 is "leave the id"). The id is read as
+aerolvm.wholeID reads it, and anything that is not a whole number is
+refused. */ -}}
+{{- define "aerolvm.isolateJailUID" -}}
+{{- $v := .Values.worker.isolate.jailUID }}
+{{- $s := include "aerolvm.wholeID" $v }}
+{{- if not (regexMatch "^[0-9]{1,10}$" $s) }}
+{{- fail (printf "worker.isolate.jailUID is a whole number, got %q" (include "aerolvm.idText" $v)) }}
+{{- end }}
+{{- $n := int64 $s }}
+{{- if eq $n 0 }}
+{{- fail "worker.isolate.jailUID cannot be 0: every V8 sandbox's workerd would run as root" }}
+{{- end }}
+{{- if gt $n 4294967294 }}
+{{- fail (printf "worker.isolate.jailUID %s is past 4294967294, the largest id a process can have: every V8 group would fail to start" $s) }}
+{{- end }}
+{{- if and (ge $n 1000) (le $n 60000) }}
+{{- fail (printf "worker.isolate.jailUID %s is in 1000 to 60000, the ids machine images give login users: whoever logs in as it on the node could read every V8 sandbox's open files and memory. Use an id above 60000 that no one on the node uses, such as the default 61001" $s) }}
+{{- end }}
+{{- if eq $n 61000 }}
+{{- fail "worker.isolate.jailUID 61000 is the WASM workers' uid, which sandboxd refuses for the V8 jail even with WASM off: an escape from either runtime could read the other's processes. Use another id, such as the default 61001" }}
+{{- end }}
+{{- if eq $n 65531 }}
+{{- fail "worker.isolate.jailUID 65531 is the user sandboxd runs as in privilege mode split: an escaped workerd would run as sandboxd, and could read every file it keeps. Use another id, such as the default 61001" }}
+{{- end }}
+{{- if or (eq $n 65532) (eq $n 65534) }}
+{{- fail (printf "worker.isolate.jailUID %s is %s, which other pods' processes run as: they could read every V8 sandbox's open files. Use an id no one on the node uses, such as the default 61001" $s (ternary "Kubernetes' nonroot user" "nobody" (eq $n 65532))) }}
+{{- end }}
+{{- if .Values.worker.firecracker.enabled }}
+{{- if eq (include "aerolvm.jailerUID" .) $s }}
+{{- fail (printf "worker.isolate.jailUID %s is worker.firecracker.jailerUID, the user every Firecracker VM runs as: an escape from a V8 sandbox or a VM could signal the other's processes and read their files. Use another id, such as the default 61001" $s) }}
+{{- end }}
+{{- end }}
+{{- $s }}
+{{- end -}}
+
+{{- /* An id from values or worker.extraEnv as sandboxd reads it (getEnvInt:
+strconv.Atoi, base 10), printed whole, or nothing when it is not a whole
+number. A number from a values file is a float64 to Helm, which toString
+prints as 4e+06 from a million up: it is printed whole first. Leading
+zeros are dropped: sandboxd reads 061000 as 61000, but Helm's int64 reads
+it as octal, and a text compare as another id. */ -}}
+{{- define "aerolvm.wholeID" -}}
+{{- $s := trim (include "aerolvm.idText" .) }}
+{{- if regexMatch "^[0-9]+$" $s }}{{ regexReplaceAll "^0+([0-9])" $s "${1}" }}{{ end }}
+{{- end -}}
+
+{{- /* An id as the user wrote it, for an error: a whole float64 printed
+whole, anything else as toString prints it. */ -}}
+{{- define "aerolvm.idText" -}}
+{{- $s := toString . }}
+{{- if kindIs "float64" . }}
+{{- $whole := printf "%.0f" . }}
+{{- if eq (float64 $whole) . }}{{ $s = $whole }}{{ end }}
+{{- end }}
+{{- $s }}
+{{- end -}}
+
+{{- /* worker.firecracker.jailerUID, the uid and the gid every Firecracker VM
+runs as, printed whole (aerolvm.wholeID). Anything that is not a whole
+number is refused: sandboxd would not read it, and would run every VM as
+its default 1000, a login user's id on most machine images. */ -}}
+{{- define "aerolvm.jailerUID" -}}
+{{- $v := .Values.worker.firecracker.jailerUID }}
+{{- $s := include "aerolvm.wholeID" $v }}
+{{- if not (regexMatch "^[0-9]{1,10}$" $s) }}
+{{- fail (printf "worker.firecracker.jailerUID is a whole number, got %q" (include "aerolvm.idText" $v)) }}
+{{- end }}
+{{- $s }}
+{{- end -}}
+
+{{- /* The id sandboxd reads for .key: worker.extraEnv's when it sets one
+(it comes last in the agent's env and wins), or .def when it sets none.
+getEnvInt falls back to sandboxd's default (.fallback) for a value it
+cannot read. Takes a dict: root, key, def, fallback. */ -}}
+{{- define "aerolvm.envID" -}}
+{{- $x := .root.Values.worker.extraEnv | default dict }}
+{{- if hasKey $x .key }}{{ include "aerolvm.wholeID" (index $x .key) | default .fallback }}{{ else }}{{ .def }}{{ end }}
+{{- end -}}
+
+{{- /* The jailer shares no uid and no gid with the WASM workers when they
+drop privileges (sandboxd's CheckWasmWorkerPeers, #2364): the root helper
+shares each VM's files with the jailer's group, so a worker in it could
+read them, and sandboxd refuses that at start. Refused here, at install,
+instead of a pod that never starts. The chart sets no WASM worker ids, so
+they are sandboxd's 61000 (config.DefaultWasmWorkerID). Each setting is
+read as sandboxd reads it: worker.extraEnv may turn WASM on
+(SB_ENABLE_WASM), stop the drop (SB_WASM_WORKER_DROP_PRIVS), or set either
+side's ids, and wins over the chart. Prints nothing. */ -}}
+{{- define "aerolvm.checkJailerUID" -}}
+{{- $x := .Values.worker.extraEnv | default dict }}
+{{- $wasm := .Values.worker.wasm.enabled }}
+{{- if hasKey $x "SB_ENABLE_WASM" }}{{ $wasm = has (trim (toString (index $x "SB_ENABLE_WASM"))) (list "1" "t" "T" "TRUE" "true" "True") }}{{ end }}
+{{- $drop := not (has (trim (toString (index $x "SB_WASM_WORKER_DROP_PRIVS"))) (list "0" "f" "F" "FALSE" "false" "False")) }}
+{{- if and $wasm $drop }}
+{{- $j := include "aerolvm.jailerUID" . }}
+{{- range $side := list "UID" "GID" }}
+{{- $jKey := printf "SB_JAILER_%s" $side }}
+{{- $wKey := printf "SB_WASM_WORKER_%s" $side }}
+{{- $jailer := include "aerolvm.envID" (dict "root" $ "key" $jKey "def" $j "fallback" "1000") }}
+{{- $worker := include "aerolvm.envID" (dict "root" $ "key" $wKey "def" "61000" "fallback" "61000") }}
+{{- if eq $jailer $worker }}
+{{- $jFrom := ternary (printf "worker.extraEnv.%s" $jKey) "worker.firecracker.jailerUID" (hasKey $x $jKey) }}
+{{- $wFrom := ternary (printf "worker.extraEnv.%s" $wKey) "sandboxd's default" (hasKey $x $wKey) }}
+{{- $harm := ternary "an escape from a VM or a WASM sandbox could signal the other's processes and read their files" "a WASM worker in the jailer's group could read every VM's files" (eq $side "UID") }}
+{{- fail (printf "the Firecracker jailer's %s (%s) and the WASM workers' %s (%s) are both %s: %s, and sandboxd refuses it at start. Change one of them; the jailer's default is 990" (lower $side) $jFrom (lower $side) $wFrom $jailer $harm) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{- /* The database's WAL size limit (worker.database.walSizeLimit): the
 agent's SB_DB_WAL_SIZE_LIMIT, or nothing when it is empty, so a worker that
 leaves it alone renders as before. 0 is a value (cut the WAL back after
@@ -621,4 +745,40 @@ its gateways and workers, with the orchestrator elsewhere. */ -}}
 in (gateway-signer.yaml). */ -}}
 {{- define "aerolvm.gatewaySignerSecret" -}}
 {{ .Values.cluster.name }}-gateway-signer
+{{- end -}}
+
+{{- /* The ConfigMap a remote cell's gateways publish their root to
+(#2004, gateway-signer.yaml), in their namespace and the workers'. */ -}}
+{{- define "aerolvm.gatewayRootConfigMap" -}}
+{{ .Values.cluster.name }}-gateway-root
+{{- end -}}
+
+{{- /* "true" when a remote cell's gateways and workers mount the root
+ConfigMap and check every key the gateways hand them with it alone
+(cluster.orchestrator.remote.gatewayRootPin, on by default). Off, they
+take no gateway key at all: the emergency stop, never a way to run. */ -}}
+{{- define "aerolvm.gatewayRootPinned" -}}
+{{- if and (include "aerolvm.remoteCell" .) (ne (toString (.Values.cluster.orchestrator.remote | default dict).gatewayRootPin) "false") }}true{{ end -}}
+{{- end -}}
+
+{{- define "aerolvm.gatewayRootEnv" -}}
+{{- if include "aerolvm.gatewayRootPinned" . }}
+- { name: SB_GATEWAY_ROOT_FILE, value: /etc/aerolvm/gateway-root/roots }
+{{- end }}
+{{- end -}}
+
+{{- /* The whole ConfigMap as a folder, not a subPath: kubelet updates a
+folder mount when the gateways write a new root, and never a subPath. */ -}}
+{{- define "aerolvm.gatewayRootMount" -}}
+{{- if include "aerolvm.gatewayRootPinned" . }}
+- { name: gateway-root, mountPath: /etc/aerolvm/gateway-root, readOnly: true }
+{{- end }}
+{{- end -}}
+
+{{- define "aerolvm.gatewayRootVolume" -}}
+{{- if include "aerolvm.gatewayRootPinned" . }}
+- name: gateway-root
+  configMap:
+    name: {{ include "aerolvm.gatewayRootConfigMap" . }}
+{{- end }}
 {{- end -}}

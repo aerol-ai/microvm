@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,9 +91,13 @@ func ticketProbe(s *Server) (http.Handler, func() []probeCall) {
 }
 
 // ticketRoutePermission is the permission pkg/api/v1 gives a ticket
-// route: token.write on the token routes, fleet.admin on the rest.
+// route: token.read on the token read, token.write on the token writes,
+// fleet.admin on the rest.
 func ticketRoutePermission(pattern string) controlplane.Permission {
-	if strings.HasSuffix(pattern, " /v1/tokens") || strings.HasSuffix(pattern, " /v1/tokens/{id}") {
+	switch {
+	case pattern == "GET /v1/tokens/{id}":
+		return controlplane.PermTokenRead
+	case strings.HasSuffix(pattern, " /v1/tokens") || strings.HasSuffix(pattern, " /v1/tokens/{id}"):
 		return controlplane.PermTokenWrite
 	}
 	return controlplane.PermFleetAdmin
@@ -188,6 +193,7 @@ func TestFleetTicketTaken(t *testing.T) {
 		"POST /v1/cluster/join-tokens":                {"/v1/cluster/join-tokens", `{"role":"server","ttl":"10m0s"}`},
 		"POST /v1/tokens":                             {"/v1/tokens", `{"name":"enroll-acme","role":"enrollment","team":"*","expires_in":"720h"}`},
 		"DELETE /v1/tokens/{id}":                      {"/v1/tokens/tok_aaaaaaaaaaaa", ""},
+		"GET /v1/tokens/{id}":                         {"/v1/tokens/tok_aaaaaaaaaaaa", ""},
 		"DELETE /v1/cluster/nodes/{id}":               {"/v1/cluster/nodes/s-2", ""},
 		"POST /v1/cluster/nodes/{id}/gone":            {"/v1/cluster/nodes/s-2/gone", ""},
 		"DELETE /v1/cluster/members/{id}":             {"/v1/cluster/members/s-2", ""},
@@ -652,6 +658,13 @@ func TestAerolOnlyOnARemoteCell(t *testing.T) {
 					// A worker's certificate holds no fleet power anywhere.
 					if rec.Code != http.StatusForbidden {
 						t.Errorf("%s by %s: %d", pattern, c.name, rec.Code)
+					}
+				case c.name == "PAT from a server" && !slices.Contains(nodeSelfCallRoutes, pattern):
+					// The PAT over mTLS with no forward is the server acting
+					// for itself, and no node sends these routes that way: a
+					// server reaches them only as a forward (#2015).
+					if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), nodeSelfCallRefusal) {
+						t.Errorf("%s by %s (cell %v): %d %s, want the self-call 403", pattern, c.name, srv == cell, rec.Code, rec.Body.String())
 					}
 				default:
 					if rec.Code != http.StatusAccepted {

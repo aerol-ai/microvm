@@ -44,7 +44,7 @@ nothing else.
 | Pod | Runs as | Rights | Kubernetes API |
 |---|---|---|---|
 | Server | user 65532, not root | No capabilities, no privilege escalation, read-only root disk, `RuntimeDefault` seccomp | None: no service account token for the API is mounted. Its `setup` container alone gets a 10-minute token for the operator's audience, which the API refuses (section 3) |
-| Gateway | user 65532, not root | Same as a server. With the edge on, its Caddy container is also user 65532 with no capabilities; port 443 opens through the namespaced `ip_unprivileged_port_start` sysctl, which `restricted` allows | None. In a remote cell (`cluster.orchestrator.remote`), its `agent` container alone gets a token that may only get and update one Secret by name, `<cluster>-gateway-signer`, where the gateways keep the keys that sign sandbox tokens (`templates/gateway-signer.yaml`). Workers never get it |
+| Gateway | user 65532, not root | Same as a server. With the edge on, its Caddy container is also user 65532 with no capabilities; port 443 opens through the namespaced `ip_unprivileged_port_start` sysctl, which `restricted` allows | None. In a remote cell (`cluster.orchestrator.remote`), its `agent` container alone gets a token that may only get and update one Secret by name, `<cluster>-gateway-signer`, where the gateways keep the keys that sign sandbox tokens, and one ConfigMap by name, `<cluster>-gateway-root`, in its own and the workers' namespace, where they publish the root that signs those keys (`templates/gateway-signer.yaml`). Workers never get it; they mount the root read-only |
 | Operator | user 65532, not root | No capabilities, no privilege escalation, read-only root disk, `RuntimeDefault` seccomp | See below |
 | CRD upgrade Job (during a `helm upgrade` only) | user 65532, not root | Same as the operator | Get and update two CustomResourceDefinitions, by name: `aerolclusters.aerolvm.io` and `aerolnodes.aerolvm.io`. Nothing else, and it cannot create one. Its ClusterRole, binding and service account are Helm hooks, deleted when it succeeds (`templates/crd-upgrade.yaml`). Off with `cluster.operator.upgradeCRDs: false` |
 
@@ -143,6 +143,7 @@ the helper.
 | Folders root writes | n/a | none the `agent` can write: see below |
 | `split-folders` (first) | absent | root with `CAP_CHOWN` only; sets five folders' owners (six with V8 isolates), then exits |
 | `workerd` (first, V8 isolates only) | absent | root with no capability; copies `workerd` from the `aerolvm` image into a volume of its own, then exits |
+| `spill-root` (first, WASM only) | absent | user 65531, the agent's, with no capability; makes the WASM workers' audit spill root the agent's alone (0700), or stops the pod if it is a link or not the agent's alone, then exits |
 
 **Folders shared with the `agent` in split.** No root process writes in a
 folder the `agent` can write. Three containers start as root: `runtime`,
@@ -150,11 +151,14 @@ folder the `agent` can write. Three containers start as root: `runtime`,
 isolates on, a fourth, `workerd`. A test in the
 AerolVM repository renders the pod and fails if any of them writes a
 volume the `agent` writes, other than the two named below, or if another
-container starts as root.
+container starts as root. With WASM on, `runtime` also mounts one folder
+of the `state` volume, the WASM spill root, read-write: the same test
+pins that mount's folder and path, and that no other container or mode
+gets it.
 
 | Volume | `agent` | Root containers | What they do there |
 |---|---|---|---|
-| `state` (sandboxd's data) | writes | `split-folders` writes; `runtime` and `egress`: not mounted | `split-folders` gives the volume's top folder to the agent, before the agent starts |
+| `state` (sandboxd's data) | writes | `split-folders` writes; with WASM on, `runtime` mounts one folder of it, `audit/wasm-spill`, and writes nothing there; `egress`: not mounted | `split-folders` gives the volume's top folder to the agent, before the agent starts. With WASM on, `spill-root` makes `audit/wasm-spill` first, as the agent. The helper opens each WASM worker's folder there, following no link, only while the spill root is the agent's alone and the folder is the agent's, in the workers' group, closed to others. It hands the open folder to the worker, which writes its spill file in it. The kubelet checks the folder is inside the volume, with links resolved, when it mounts it |
 | `run-aerolvm` (`/run/aerolvm`) | writes (ownership lease, its own sockets) | `runtime` and `egress`: read only | the supervisor reads the lease: no link followed, regular files only, size bound; the gateway dials sandboxd's lookup socket |
 | `run-runtime` (`/run/aerolvm-runtime`) | read only | `runtime` writes | the supervisor writes the cgroup parent; temporary file by `O_EXCL`, then rename |
 | `run-egress` (`/run/aerolvm-egress`) | read only | `split-folders` and `egress` write | `split-folders` gives the folder to the gateway's user (65532, 0755); the gateway makes its control socket there, and refuses a folder another user can write |
@@ -920,7 +924,7 @@ failed dial. On a cell made from Aerol's console, it reads the
 - images signed by the AerolVM release workflow
 - no folders mounted from the machine, except a split agent's read-only cgroup tree
 - no Kubernetes API credential in the pods
-- a remote cell's gateways may only read and update their signing Secret
+- a remote cell's gateways may only read and update their signing Secret and root ConfigMap
 - a remote cell's gateways hold the link to the control cell
 - no DNS provider token in the pods
 - privileged containers only in the worker pods' runtime and agent

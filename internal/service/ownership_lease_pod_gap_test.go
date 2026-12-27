@@ -333,6 +333,20 @@ func TestPodReadRunLog(t *testing.T) {
 	if !strings.Contains(buf.String(), "failed=5") {
 		t.Fatalf("the recovery line does not count the run's 5 failures:\n%s", buf.String())
 	}
+	// How long each run had failed, from its first failed read (review of
+	// #2350, P3-1: with the run's start lost, these printed 292 years).
+	var logged []string
+	for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		for _, f := range strings.Fields(l) {
+			if strings.HasPrefix(f, "failing_for=") || strings.HasPrefix(f, "failed_for=") {
+				logged = append(logged, f)
+			}
+		}
+	}
+	want := []string{"failing_for=0s", "failing_for=1m0s", "failed_for=1m10s", "failing_for=0s"}
+	if strings.Join(logged, " ") != strings.Join(want, " ") {
+		t.Fatalf("durations logged %v, want %v:\n%s", logged, want, buf.String())
+	}
 	var none podReadRun
 	none.note(nil, t0, t0, true, failed) // no logger: no panic
 }

@@ -380,6 +380,55 @@ func (c *Client) SetCapability(sandboxID string, caps wasmengine.Capabilities) e
 	return c.expectOK(reply)
 }
 
+// SetAuditBinding hands a running sandbox a new egress audit capability.
+// The guest keeps running. A refusal leaves the sandbox the capability it
+// had. ErrAuditBindingUnsupported is a worker from before the message:
+// it answers what it answers any message it does not know.
+func (c *Client) SetAuditBinding(ctx context.Context, sandboxID, capability, incarnationID string) error {
+	body, err := encodePayload(setAuditBindingPayload{Capability: capability, IncarnationID: incarnationID})
+	if err != nil {
+		return err
+	}
+	reply, err := c.roundTripContext(ctx, Envelope{Type: MsgSetAuditBinding, SandboxID: sandboxID, Payload: body})
+	if err != nil {
+		return err
+	}
+	switch reply.Type {
+	case MsgInvokeResult:
+		// A per-sandbox worker's answer to a message it does not know.
+		return ErrAuditBindingUnsupported
+	case MsgError:
+		var p errorPayload
+		if err := decodePayload(reply.Payload, &p); err != nil {
+			return err
+		}
+		if strings.Contains(p.Message, residentUnsupportedReply) {
+			return ErrAuditBindingUnsupported
+		}
+		if p.Message == auditBindingRefusal+auditBindingStaleReply {
+			return ErrAuditBindingStale
+		}
+		return fmt.Errorf("%s", p.Message)
+	}
+	return c.expectOK(reply)
+}
+
+// SupportsAuditBinding asks whether the worker takes set_audit_binding,
+// with a message that names no sandbox: a current worker refuses it as
+// such, an older one as a message it does not know. It changes nothing.
+func (c *Client) SupportsAuditBinding(ctx context.Context) (bool, error) {
+	err := c.SetAuditBinding(ctx, "", "", "")
+	switch {
+	case errors.Is(err, ErrAuditBindingUnsupported):
+		return false, nil
+	case err != nil && strings.HasPrefix(err.Error(), auditBindingRefusal):
+		return true, nil
+	case err == nil:
+		return false, errors.New("worker took an audit capability that names no sandbox")
+	}
+	return false, err
+}
+
 // StopInstance tears down the active instance inside the worker.
 func (c *Client) StopInstance(sandboxID string) error {
 	reply, err := c.roundTrip(Envelope{Type: MsgStopInstance, SandboxID: sandboxID})

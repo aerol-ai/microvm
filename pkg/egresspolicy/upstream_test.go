@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeConnectProxy accepts CONNECT, checks the credentials when want is set,
@@ -222,5 +223,110 @@ func TestDialConnect(t *testing.T) {
 	cancel()
 	if _, err := up.DialConnect(ctx, target); !errors.Is(err, ErrUpstreamProxy) {
 		t.Fatalf("cancelled: %v", err)
+	}
+}
+
+// TestDialConnectCancelEndsTheExchange: a cancel while the proxy has not
+// answered the CONNECT ends it at once, not at the timeout (#2315: a
+// stopping WASM worker cuts the dials it has under way).
+func TestDialConnectCancelEndsTheExchange(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	asked := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = bufio.NewReader(c).ReadString('\n')
+		asked <- c // never answered
+	}()
+	up, err := NewUpstream("http://"+ln.Addr().String(), "", nil, nil, synthetic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	res := make(chan error, 1)
+	go func() {
+		c, err := up.DialConnect(ctx, "pypi.org:443")
+		if c != nil {
+			_ = c.Close()
+		}
+		res <- err
+	}()
+	var held net.Conn
+	select {
+	case held = <-asked:
+		defer held.Close()
+	case <-time.After(10 * time.Second):
+		t.Fatal("the CONNECT never reached the proxy")
+	}
+	cancel()
+	select {
+	case err := <-res:
+		if !errors.Is(err, ErrUpstreamProxy) || !strings.Contains(err.Error(), context.Canceled.Error()) {
+			t.Fatalf("cancelled CONNECT = %v, want ErrUpstreamProxy for the cancel", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a cancel did not end the CONNECT exchange")
+	}
+}
+
+// TestDialConnectCancelWithTheAnswer: a cancel that lands as the proxy's
+// 200 is read has already set the connection's deadline in the past.
+// DialConnect must not hand that connection out: it fails for the cancel
+// and closes it.
+func TestDialConnectCancelWithTheAnswer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	closed := make(chan struct{})
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		br := bufio.NewReader(c)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if line == "\r\n" {
+				break
+			}
+		}
+		_, _ = c.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+		// DialConnect closes its end: the read sees it.
+		_, _ = br.ReadByte()
+		close(closed)
+	}()
+	up, err := NewUpstream("http://"+ln.Addr().String(), "", nil, nil, synthetic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	prev := connectAnswered
+	connectAnswered = cancel
+	t.Cleanup(func() { connectAnswered = prev })
+	c, err := up.DialConnect(ctx, "pypi.org:443")
+	if c != nil {
+		_ = c.Close()
+		t.Fatal("a connection cancelled with the answer was handed out")
+	}
+	if !errors.Is(err, ErrUpstreamProxy) || !strings.Contains(err.Error(), context.Canceled.Error()) {
+		t.Fatalf("DialConnect = %v, want ErrUpstreamProxy for the cancel", err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the proxy's connection was left open")
 	}
 }

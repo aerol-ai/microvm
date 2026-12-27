@@ -36,8 +36,11 @@ On the open-source build:
   of new JSONL segments (`Content-Type: application/x-ndjson`). A custom
   `controlplane.AuditExporter` is also supported. In enterprise mode the bearer
   token must contain at least 32 bytes. A configured
-  `SB_AUDIT_INGEST_TOKEN` has the same minimum; leave it empty to mint a random
-  per-boot 256-bit signing key.
+  `SB_AUDIT_INGEST_TOKEN` has the same minimum, and so does
+  `SB_AUDIT_INGEST_TOKEN_PREVIOUS`; leave the token empty and sandboxd
+  makes a 256-bit signing key and keeps it in `audit-ingest.key` beside
+  the state DB. To change it, see
+  [Rotate the audit ingest key](#rotate-the-audit-ingest-key).
   Receivers must honor `Idempotency-Key`; it includes the node, byte offset,
   and a payload digest so retries deduplicate without colliding after retention
   rewrites reset the local byte offset.
@@ -94,6 +97,8 @@ only `ca.crt`, `node.crt`, and `node.key`.
 | `SandboxdKeyVersionRetiredInUse` | Rows are on a key version the key store no longer decrypts | [Re-enable the version](#retired-key-version-in-use) |
 | `SandboxdKeyStoreThrottling` | The key store throttles over 5% of calls | [Raise its limit](#key-store-throttling) |
 | `SandboxdRootHelperRefusal` | The root helper refused a call from sandboxd: drift between the two, or a compromised sandboxd asking for root | Read the helper's own log on that node, then compare versions: [root helper refusal](#root-helper-refusal-sandboxdroothelperrefusal) |
+| `SandboxdWasmAuditCapabilityExpiring` | Running WASM sandboxes hold an egress audit capability that runs out within a week, or none this sandboxd handed them: the hand-over keeps failing | [WASM audit capabilities](#wasm-audit-capabilities-sandboxdwasmauditcapabilityexpiring) |
+| `SandboxdAuditIngestUnknownKey` | The ingest or the spill drain refused WASM egress records signed by a key this node does not hold | Expected after a hard cut until old workers are recreated; otherwise a security incident: [unknown ingest key](#unknown-ingest-key-sandboxdauditingestunknownkey) |
 
 ## Raft peer certificates
 
@@ -641,6 +646,20 @@ What to expect and check:
    The default `SB_SECRET_AUDIT_STRICT_BOOT=true` refuses daemon startup when
    the writer cannot be opened. Setting it false is an emergency recovery mode;
    attempted events remain counted as dropped and the critical alert remains.
+   What the opt-out costs: sandboxd runs, but writes no audit record until
+   it starts again with a writer that opens. Its own records are lost.
+   WASM workers' egress records are kept: the ingest answers them 503, in
+   every mode, so each worker keeps them in its spill folder, and the next
+   sandboxd with a working writer adds them to the log (#2060). Each worker
+   keeps at most 4 MiB. Past that, the worker holds new records back and
+   counts them as lost (`aerolvm_wasm_egress_audit_spill_full_total` on the
+   worker, one per batch held back). Once a working writer has drained the
+   file, the drain writes one loss record for each sandbox, with the count
+   (item 6). The folders of workers that ended (`gone-<label>`) stay too,
+   until a working writer drains them. While the writer is down, nothing
+   caps their total: each holds up to 4 MiB, and they pile up as sandboxes
+   come and go. Watch the data disk. A record from a worker with no spill
+   folder is lost, and counted in `aerolvm_audit_events_dropped_total`.
 
 4. Mitigate: free disk, reduce decrypt storms, restart only after capturing the
    current JSONL for evidence.
@@ -654,8 +673,16 @@ What to expect and check:
    and is reported by one marker per sandbox and reason. If the spill disk
    fails the worker backs off (1s doubling to 30s, one log line per backoff)
    and keeps the loss owed until the next marker lands. The reason is
-   `overflow` for a full queue and `spill_write_failed` for records lost to
-   a failed write (or queued behind one). A marker carries its sandbox's
+   `overflow` for a full queue, `spill_write_failed` for records lost to
+   a failed write (or queued behind one), and `worker_stopped` for records
+   a stopping worker could not hand to its last write in time. Those it
+   cannot tie to a sandbox, so their marker is a `gap` (see "Stop" in
+   `setup/runbooks/wasm-runtime-health.md`). A worker that ends without
+   its last write (a crash, a kill, a failed write) leaves no marker;
+   `sandboxd` writes a `worker_stopped` record with no `dropped` count
+   under each of its sandboxes instead (#2335), or a `worker_killed_writing`
+   one for a worker it killed while that write was under way (#2057; see
+   the stop file in `setup/runbooks/wasm-runtime-health.md`). A marker carries its sandbox's
    capability, and the drain files it as that sandbox's `egress` record with
    the reason and a `dropped` count, so only that sandbox's page shows it.
    A marker whose capability does not verify, or names another sandbox than
@@ -680,7 +707,10 @@ What to expect and check:
 7. When the drain reads a spill file, it chains back-to-back gap lines of
    one cause and one reason as one gap marker. The causes are: a line
    that is not a record (or is too long), an egress record whose
-   capability does not verify, and a gap marker. Node gap markers of two
+   capability does not verify (reason `spill_unauthenticated`: an ended
+   capability, or one signed by a key the node does not hold; see
+   [WASM audit capabilities](#wasm-audit-capabilities-sandboxdwasmauditcapabilityexpiring)),
+   and a gap marker. Node gap markers of two
    reasons (`overflow`, `spill_write_failed`) stay two gaps, and a marker
    filed under its sandbox (item 5) is an egress record, not a gap. The
    marker has the first line's time and
@@ -713,14 +743,210 @@ Two kinds of worker write such a file:
   event: find the sandbox from the folder name (`sb-<id>`), and keep its
   logs before you destroy it.
 
-The cap limits what the drain reads, not what a worker can write. A
-worker can write other files in its own folder, and the folder has no
-disk quota. When the worker is gone, its folder is renamed `gone-<name>`,
-and the drain removes it with everything in it. In privilege mode
-`split`, sandboxd is not root. It cannot empty a folder inside that the
-worker made and shut. It then logs `cannot be removed` once for that
-folder, counts it on `aerolvm_audit_worker_spill_stuck_total`, and tries
-again on later scans. Remove the folder as root.
+The drain checks the cap when it takes a file. A worker that keeps its
+lock is never taken, so sandboxd also sizes every folder itself, at
+start and every 10 seconds, stops a worker whose folder breaks the
+rules, and cuts a file over the cap without the lock: see the next two
+sections. When a
+worker is gone, its folder is renamed `gone-<name>`, and the drain
+removes it with everything in it. In privilege mode `split`, sandboxd is
+not root. It cannot empty a folder inside that the worker made and shut.
+It then logs `cannot be removed` once for that folder, counts it on
+`aerolvm_audit_worker_spill_stuck_total`, and tries again on later
+scans. Remove the folder as root.
+
+### WASM spill over the total cap (`SandboxdAuditWasmSpillCut`)
+
+All the WASM workers' spill folders on a node share one cap,
+`SB_AUDIT_WASM_SPILL_MAX_BYTES`. The default is 1 GiB, room for 256
+workers each at its own 4 MiB. sandboxd refuses to start with a value
+below 4 MiB. sandboxd sizes the folders at start and every 10 seconds,
+with no lock held, and then acts on two rules:
+
+- **A folder that breaks the rules is cut, whatever the total.** A
+  worker that keeps the rules writes only its spill file, up to 4 MiB,
+  its empty lock, and, while it stops, one empty stop file
+  (`stop.draining`, `stop.writing` or `stop.done`, read and removed when
+  it exits; see [wasm-runtime-health.md](wasm-runtime-health.md)). A
+  stop file with anything in it is a break. sandboxd logs `a WASM worker spill folder breaks
+  the spill rules` with the folder, the sandbox and why. It stops the
+  folder's worker first, if one is running (next section). Then a spill
+  file over 4 MiB is removed unread, with one `spill_too_large` gap
+  marker, and any other file or folder in it is removed. A pass removes
+  at most 4,096 such entries, and the next pass goes on, so a folder
+  that keeps filling cannot hold the pass or sandboxd's shutdown.
+- **Past the total cap, the largest spill files go first.** They are
+  removed unread, one at a time, until the total is under 90% of the
+  cap. Each gets one gap marker, `"result":"gap","reason":"spill_total_cap"`,
+  with `dropped` 1, which is a floor. These workers kept the rules, so
+  none is stopped. This rule does not act on the pass at start. It waits
+  until the drain has read what was there (it once finds nothing left to
+  read), or 10 minutes after the start, whichever comes first: the drain
+  reads one file a second when sandboxd is idle, and the files it would
+  read soon are not dropped. Meanwhile each worker's own 4 MiB cap
+  holds.
+
+The gap markers are chained before any file is removed. A gap marker
+names no sandbox, because every sandbox's page shows node gaps. The log
+line `spill file removed unread, one gap chained` names the reason, the
+folder, the sandbox, the size and the cap. Counters:
+`aerolvm_audit_worker_spill_cut_total` (folders cut) and
+`aerolvm_audit_worker_spill_cut_bytes_total` (their bytes). The gauge
+`aerolvm_audit_worker_spill_bytes` is the total after the last pass.
+
+**A page again after an outage.** On a node whose
+`aerolvm_audit_worker_spill_cut_total` is above 0, an outage of more
+than 15 minutes pages again for the same event: Prometheus was down, or
+it could not scrape the node. The page comes within 15 minutes after the
+scrapes come back. A shorter gap, even one failed scrape, does not page.
+Before you treat it as a new cut, check the log for a new `spill file
+removed unread` or `breaks the spill rules` line.
+
+**What to do.**
+
+1. For `spill_total_cap`: a worker spills only when it cannot post to
+   sandboxd's audit ingest. Many full folders mean the ingest was out of
+   reach for a long time, most often because sandboxd was down or
+   restarting. Find out why, and fix it.
+2. Raise the cap only when the disk has room. On a VM the folders share
+   the data disk with the database. On Kubernetes they share the worker
+   pod's `state` volume with it.
+3. For `spill_too_large`, or other files in a folder: see the next
+   section.
+
+**Limits.**
+
+- The pass runs only while sandboxd runs. WASM workers keep running when
+  sandboxd stops (the next sandboxd takes them over), and they spill
+  while it is down, because the ingest is sandboxd's. So during an
+  outage only each worker's own 4 MiB cap holds. The total is cut after
+  the next start, once the drain has caught up or 10 minutes have
+  passed.
+- The cap counts named files only. A worker that broke out of its engine
+  can still fill the disk with a file it removed and keeps open, or one
+  it made with no name (`O_TMPFILE`): no pass sees those. sandboxd stops
+  such a worker only if its folder also breaks the rules some other way.
+  Watch the disk itself, too.
+- Workers kept root all spill into the top folder, `wasm-spill` itself.
+  A file over the cap there is cut, but no worker is stopped: it is no
+  one worker's file.
+- A retired folder (`gone-<name>`) belongs to a worker that is already
+  stopped. It is cut only.
+
+### WASM worker stopped for its spill folder (`SandboxdAuditWasmWorkerQuarantined`)
+
+A worker that keeps the rules never writes more than 4 MiB to its spill
+file, and writes nothing else in its folder but its empty lock and, while
+it stops, one empty stop file. A folder with either is a
+worker that broke the rules. Most likely its guest escaped the WASM
+engine. Before it cuts the folder, sandboxd quarantines that worker. It
+stops it at once (in privilege mode `split`, through the root helper),
+and does not start it again until its sandbox is stopped or destroyed.
+Until then, requests to that sandbox fail: it fails closed. Stopping the
+worker also ends its writes, and frees any file it removed and kept
+open.
+
+The pass at sandboxd's start runs before sandboxd has taken the running
+workers over, so it may not find the folder's worker yet. sandboxd then
+keeps the folder and looks for its worker again on every pass, even
+after the cut has cleaned the folder. Once the workers are taken over
+(seconds after the start), one more pass runs at once. If no running
+worker has the folder then, or after 10 minutes, sandboxd logs `no
+running WASM worker has this broken spill folder; none stopped` and
+stops looking. A sandbox started later gets a new worker, which is not
+stopped for the old folder.
+
+The log line `a WASM worker broke the spill rules; it is quarantined`
+names the folder, the sandbox and why. Counter:
+`aerolvm_audit_worker_spill_quarantined_total`. The worker is also
+counted on `aerolvm_wasm_worker_quarantined_total`, and the worker
+package logs `wasm worker broke the protocol` with the same reason. A
+worker stopped this way writes nothing it still held, so its sandbox
+also gets one `egress` record with `reason: worker_stopped` (see
+`setup/runbooks/wasm-runtime-health.md`).
+
+**A page again after an outage.** On a node whose
+`aerolvm_audit_worker_spill_quarantined_total` is above 0, an outage of
+more than 15 minutes pages again for the same event: Prometheus was
+down, or it could not scrape the node. The page comes within 15 minutes
+after the scrapes come back. A shorter gap, even one failed scrape, does
+not page. Before you treat it as a new quarantine, check the log for a
+new `it is quarantined` line.
+
+**What to do.**
+
+1. Treat it as a security event. Find the sandbox in the log line, or
+   from the folder name (`sb-<id>`).
+2. Keep sandboxd's logs, and the folder if anything is left in it,
+   before you act.
+3. Stop or destroy the sandbox. Starting it again starts a new worker.
+
+**After an upgrade from v0.7.x.** The 4 MiB per-worker cap is new in
+v0.8.0. sandboxd takes over the running workers at start, and a worker
+from an earlier release has no cap. If such a worker spilled more than
+4 MiB during a long ingest outage before the upgrade, it kept its own
+release's rules. But once sandboxd has taken it over, seconds after the
+upgrade, sandboxd stops it, and its sandbox fails closed until it is
+started again. Its records past the cap
+are lost either way. To avoid the stop, let the spill drain before you
+upgrade: check that the audit ingest is reachable (sandboxd is running
+and serves), and that the spill folders are close to empty, for example
+`sudo du -sh /var/lib/sandboxd/audit/wasm-spill` (the folder is beside
+`SB_DB_PATH`). The gauge `aerolvm_audit_worker_spill_bytes` is new in
+v0.8.0, so on v0.7.x check the folder itself.
+
+### Worker spill the drain cannot open (`"reason":"spill_unreadable"`)
+
+In privilege mode `split`, sandboxd is not root. It reads a worker's
+spill folder, spill file and lock through the workers' group, which
+`split` gives them (folder 0770, files 0640). It cannot open one without
+that.
+
+- **A spill file it cannot open.** The drain writes one gap marker
+  (`"result":"gap","reason":"spill_unreadable"`, `dropped` 1, which is a
+  floor), removes the file unread, and logs `spill segment cannot be
+  opened` with the folder, the sandbox and the path. The records in it
+  are lost. Before
+  [#2274](https://github.com/aerol-ai/microvm/issues/2274) the drain
+  stopped at such a file with nothing said, and no spill file after it
+  was drained.
+- **A folder it cannot search.** This is a folder `single` made: the
+  worker's alone (0700). The drain leaves it and goes on to the others.
+  It logs `spill folder cannot be searched` once for the folder, with the
+  sandbox and the path. The records wait in the folder.
+  `aerolvm-rootd agent-folders` gives such a folder the layout `split`
+  uses before each sandboxd start. When it cannot, it logs `left a WASM
+  audit spill folder privilege mode single made` with the reason
+  (`journalctl -u sandboxd`). Fix the reason and restart sandboxd. The
+  records then drain.
+- **A lock it cannot open, in a folder it can search.** The drain leaves
+  that folder and goes on to the others. It logs `spill lock cannot be
+  opened` once for the folder, with the sandbox and the path. The records
+  wait in the folder. A restart does not help here: the folder already
+  has the layout `split` uses, and `aerolvm-rootd agent-folders` leaves
+  such a folder alone. As root, give the lock and the spill file beside
+  it read for the workers' group, with the folder from the log:
+  `chmod g+r <folder>/secrets.jsonl.lock <folder>/secrets.spill.jsonl`.
+  The drain takes the records at its next pass.
+
+`aerolvm_audit_spill_unreadable_total` counts all three. It counts a
+folder or a lock once for each sandboxd start.
+
+Two kinds of worker make such a file:
+
+- a WASM worker that `single` started and that was still running after
+  the node switched to `split`. It makes its files for `single`. Since
+  [#2341](https://github.com/aerol-ai/microvm/issues/2341),
+  `aerolvm-rootd agent-folders` stops such workers before sandboxd
+  starts, and sandboxd starts their sandboxes again in `split` (see
+  [WASM runtime health](wasm-runtime-health.md)). It logs `may still
+  run` for one it could not stop. End that process as root. It is in
+  `/sys/fs/cgroup/aerolvm-wasm/cgroup.procs`, the group's own list. The
+  groups below it are `split`'s: leave them. Then restart sandboxd. On a
+  node switched before #2341, a lock such a worker made stays shut after
+  the restart: fix it as the lock item above says.
+- a worker whose guest escaped the WASM engine and shut its own files.
+  Treat it as a security event, as for a file over the cap.
 
 ### Torn tail at boot (`"reason":"torn_tail"`)
 
@@ -827,6 +1053,22 @@ read per 2 seconds, not one per record. The first record after the window
 reads again. A server that restarted and has not caught up answers the
 same way.
 
+Two more cases get the same `503`:
+
+- **A read that a lifecycle step crossed.** The sandbox was created or
+  deleted while its binding read was out, so the answer is for the
+  lifetime before that step. It is no answer for the records waiting on
+  it: their connections may have been made before the step, under a good
+  capability. The next record reads again. Before, these records were
+  answered `401` and the worker dropped them.
+- **A cluster node that is still starting.** The ingest starts before the
+  daemon joins the cluster. Until it has, the node cannot read
+  placements. Before, it took the missing placement as "not owned" and
+  answered `401` for 15 seconds per sandbox.
+
+A `401` is still the answer when the check settles that this node does not
+own the sandbox, or owns a newer incarnation of it.
+
 What happens to the record next depends on the privilege mode:
 
 - **Single mode.** The worker writes the record to its spill folder, and
@@ -851,6 +1093,168 @@ own incarnation, so it never mixes into a later lifetime's history. The
 owner check. It uses only existing fields, so the chain format and older
 verifiers are unchanged.
 
+## WASM audit capabilities (`SandboxdWasmAuditCapabilityExpiring`)
+
+Each WASM worker posts a sandbox's egress records with a capability:
+the sandbox, its incarnation and an end time, signed by the node's audit
+ingest key (`SB_AUDIT_INGEST_TOKEN`, or the generated `audit-ingest.key`
+beside the state DB). The ingest and the spill drain refuse a record
+whose capability has ended or was signed by a key they do not hold.
+Such a post is answered `503`, so the worker keeps it in its spill
+folder, and the drain makes it a gap with the reason
+`spill_unauthenticated`. The ingest itself writes no gap for it: only
+the drain does, from a worker's own spill. A bad signature looks the
+same as a key the node does not hold, so it gets `503` too. A post with
+no capability, or one that is not well formed, is answered `401`, and
+the worker drops it.
+`aerolvm_audit_ingest_ended_capability_total` counts ended capabilities
+and `aerolvm_audit_ingest_unknown_key_total` unknown keys, posts and
+spilled lines alike.
+
+Since [#2059](https://github.com/aerol-ai/microvm/issues/2059):
+
+- A capability lasts 30 days. Once a day sandboxd gives every running
+  sandbox whose capability has 15 days or fewer left a new one, with
+  the current key. It also does this once right after each start, so a
+  key change reaches running sandboxes within seconds. The new
+  capability replaces the old one in the worker. The guest keeps
+  running: nothing restarts.
+- A failed hand-over leaves the sandbox its old capability, logs
+  `new egress audit capability not handed to a running sandbox; it keeps
+  the one it has` with the sandbox and the error, and counts
+  `aerolvm_wasm_audit_capability_refresh_failed_total`. The pass runs
+  again 5 to 10 minutes later, and again after that, until every such
+  sandbox has its new capability.
+  `aerolvm_wasm_audit_capability_refreshed_total` counts the hand-overs
+  that worked.
+- `aerolvm_wasm_audit_capability_expiring` counts running sandboxes
+  whose capability ends within 7 days. With a 30-day capability renewed
+  at 15 days left, that is a week of failed passes. From the first pass
+  after a start, it also counts running sandboxes that hold no
+  capability this sandboxd handed them: a sandbox the last sandboxd
+  started, whose hand-over keeps failing. Its capability may be of a key
+  no longer accepted. The alert fires when the gauge stays above 0 for
+  an hour.
+- A worker from a release before #2059 cannot take a new capability.
+  sandboxd logs `a worker from before this sandboxd cannot take a new
+  egress audit capability` once for it and gives its sandboxes the
+  365-day capability they always had.
+  `aerolvm_wasm_audit_capability_legacy_workers` counts the running
+  sandboxes on such workers. Recreate a sandbox to move it to a current
+  worker: a stop and start can reuse the same worker process.
+
+When the alert fires:
+
+1. Search sandboxd's log for `not handed to a running sandbox` to find
+   the sandboxes and the error. Common reasons: the worker does not
+   answer (see [wasm-runtime-health.md](wasm-runtime-health.md)), or
+   the key could not be read (check the state DB folder and
+   `audit-ingest.key`).
+2. Fix the reason. The next pass, within 10 minutes, or a sandboxd
+   restart, hands the new capabilities. A restart leaves WASM workers
+   running.
+3. If a capability runs out before that, stop and start the sandbox to
+   give it a new one. Records posted after the capability ended are
+   answered `503`, and the worker spills them. The drain makes them a
+   gap with the reason `spill_unauthenticated`, and
+   `aerolvm_audit_ingest_ended_capability_total` counts them. A worker
+   with no spill folder drops them instead, with no gap. Record that
+   window as an evidence gap for the sandbox.
+
+### Rotate the audit ingest key
+
+A rotation changes the key every capability is signed with. Records
+signed with the old key keep coming for a while: from running workers
+until they get a new capability, and from spill files written while
+sandboxd was down. sandboxd can accept the old key for **24 hours**,
+with no knob for the length. Then it ignores the old key and logs
+`previous audit ingest key no longer accepted`.
+`aerolvm_audit_ingest_previous_key_accepted_total` counts records the old
+key verified. The 24 hours start:
+
+- For `audit-ingest.key.previous`, at the first start that reads it.
+  sandboxd writes the end time, and a tag of the key (not the key), to
+  `audit-ingest.key.previous.until` beside it (0600). A restart keeps
+  that end time. A second rotation within the day puts another key in
+  the file, and that key gets a full 24 hours of its own. When the end
+  time passes, sandboxd takes both files away.
+- For `SB_AUDIT_INGEST_TOKEN_PREVIOUS`, at each start. sandboxd writes
+  nothing about it to disk, so a restart with it still set opens another
+  24 hours.
+
+Pick the recipe by the reason for the rotation:
+
+- **Hygiene (no loss).** The old key was not exposed. Keep it accepted
+  for the overlap.
+  - Generated key: stop sandboxd, then
+    `mv audit-ingest.key audit-ingest.key.previous` in the state DB
+    folder, then start sandboxd. It makes a new key and reads the
+    previous file. The file must be 0600, as the key is: sandboxd makes
+    it 0600 if it is not, or logs a warning when it cannot. After 24
+    hours it takes the previous file away itself.
+  - `SB_AUDIT_INGEST_TOKEN`: set it to the new key and set
+    `SB_AUDIT_INGEST_TOKEN_PREVIOUS` to the old one, then restart
+    sandboxd. sandboxd holds the previous key in memory only and never
+    writes it to disk. After the log line says it is no longer accepted,
+    take `SB_AUDIT_INGEST_TOKEN_PREVIOUS` out of the environment. A
+    start with it still set accepts it for another 24 hours.
+- **Leak (hard cut).** The old key may be known to someone else. Do not
+  accept it. Stop sandboxd. Change the key: move `audit-ingest.key` out
+  of the state DB folder (not to `audit-ingest.key.previous`), or set a
+  new `SB_AUDIT_INGEST_TOKEN`. Check that `SB_AUDIT_INGEST_TOKEN_PREVIOUS`
+  is not set and that no `audit-ingest.key.previous` file is in the
+  folder. Then start sandboxd.
+  Records signed with the old key are refused: a post gets `503`, the
+  worker spills it, and the drain makes it a gap with the reason
+  `spill_unauthenticated` (a worker with no spill folder drops it).
+  `SandboxdAuditIngestUnknownKey` fires. sandboxd logs
+  `egress audit records refused: their capability is signed by a key
+  this sandboxd does not hold` at most once a minute, with the count
+  since start, and counts `aerolvm_audit_ingest_unknown_key_total`.
+  Running sandboxes on current workers get a new capability within
+  seconds of the start, so the gaps are the records in flight and the
+  spill files. Sandboxes on workers from before #2059 keep the old
+  capability, and all their records are gaps until they are recreated:
+  recreate them.
+
+Downgrade: a sandboxd from before #2059 never renews a capability. The
+30-day ones a newer release handed out end 30 days after they were
+handed. After a downgrade, restart each running WASM sandbox within 30
+days, or its records become gaps.
+
+## Unknown ingest key (`SandboxdAuditIngestUnknownKey`)
+
+The alert fires when `aerolvm_audit_ingest_unknown_key_total` rose in
+the last 10 minutes: the ingest or the spill drain refused WASM egress
+records whose capability no key this node holds signed. Each such post
+gets `503`, so the worker spills it, and each spilled line becomes a gap
+with the reason `spill_unauthenticated`. Those records are lost as
+evidence.
+
+One case does not page. After sandboxd was down for more than 10
+minutes, the spill drain refuses spilled lines at start, before the
+first scrape. The count comes back already above 0 and does not rise,
+so the alert stays silent. Those refusals show only as
+`spill_unauthenticated` gaps in the audit log. `aerolvm access review`
+counts them under lost records. After a stop of more than 10 minutes,
+run `aerolvm audit search --kind gap` over the restart and look for
+that reason.
+
+- **Expected after a hard cut** ([rotate the audit ingest
+  key](#rotate-the-audit-ingest-key), leak case), until old workers are
+  recreated. Running sandboxes on current workers get a capability of
+  the new key within minutes of the start; the alert then stops by
+  itself. While it keeps firing, look for
+  `aerolvm_wasm_audit_capability_legacy_workers` above 0: sandboxes on
+  workers from before #2059 keep the old key's capability. Recreate
+  them.
+- **Otherwise, a security incident.** With no key change, something on
+  the node posts or spills records with a capability this node never
+  signed. Capture sandboxd's log (`egress audit records refused: their
+  capability is signed by a key this sandboxd does not hold`, at most
+  once a minute with the count since start) and the spill folders
+  before anything else, then raise it.
+
 ## One egress record, not two
 
 A WASM worker posts each egress record to the ingest with a 2-second
@@ -863,9 +1267,19 @@ too, and the log held the record twice.
 Now the worker gives the post and the spill line the same id, and sends
 the time it sent the post. The node's audit writer keeps the sandbox and
 id of each record that may have a copy, and does not write a copy that
-comes later. A record may have a copy when its post was written a second
-or more after the worker sent it, or when its spill line says the post got
-no answer. Other records keep no key, so the set stays small.
+comes later. A record may have a copy when its post was written 50 ms or
+more after the worker sent it, or when its spill line says the post got no
+answer. Other records keep no key, so the set stays small: on a healthy
+ingest a post is written in a few ms.
+
+The 50 ms is for a stopping worker. It gives the posts it has out 100 ms
+to finish, then spills the ones still out, marked as maybe sent. Such a
+post was sent before the stop and had no answer 100 ms later, so the
+writer wrote it 50 ms or more after it was sent (the answer still has to
+travel back), and kept its key. The one exception is a post whose answer
+took more than 50 ms to travel back: it is written twice, never lost.
+Before, the bound was a second, and every busy sandbox's delete wrote a
+few records twice.
 
 - `aerolvm_audit_egress_duplicate_total` counts the copies it skipped. A
   skipped copy leaves no record in the chain: this counter is the only
@@ -895,7 +1309,12 @@ at most 4,096 of one sandbox.
 - Past 65,536 keys the oldest goes first. Each worker that loses the
   ingest keys only the posts it had in flight (at most 8), then spills
   without posting for 5 seconds, so this covers a stall across about 8,000
-  workers.
+  workers. An ingest that is slow but answers (50 ms or more a post) keys
+  every post: at most 8 a post time per worker, so up to 160 a second
+  each at 50 ms. Then the set turns over faster than its hour, and the
+  share below drops each sandbox's oldest keys first. The keys a stop
+  needs are the newest, so they stay; a copy whose key went is written
+  twice, never lost.
 - Past 4,096 keys of one sandbox, that sandbox's oldest goes first, even
   when the whole set is full. So a sandbox whose worker marks every record
   as maybe copied holds at most 4,096 keys. Once it holds them, it pushes
@@ -920,21 +1339,39 @@ it has a spill folder, and the ingest counts the records it drops on
 `aerolvm_audit_ingest_unverified_lost_total`. This alert reads that
 counter.
 
-Since [#2056](https://github.com/aerol-ai/microvm/issues/2056), workers on a VM have a spill folder in both
-privilege modes. A worker has none when:
+Workers have a spill folder in both privilege modes: on a VM since
+[#2056](https://github.com/aerol-ai/microvm/issues/2056), and on
+Kubernetes since [#2273](https://github.com/aerol-ai/microvm/issues/2273).
+A worker has none when:
 
-- it runs on Kubernetes in privilege mode `split`. The root helper's
-  container cannot see the audit folder
-  ([#2273](https://github.com/aerol-ai/microvm/issues/2273)).
-- privilege mode `single` left its folder before the node switched to
-  `split`. sandboxd does not take that folder over
-  ([#2274](https://github.com/aerol-ai/microvm/issues/2274)). Recreate
-  the sandbox.
+- privilege mode `single` left its folder before a VM switched to
+  `split`, and `aerolvm-rootd agent-folders` could not change it.
+  That step runs as root before each sandboxd start. Since
+  [#2274](https://github.com/aerol-ai/microvm/issues/2274) it gives such
+  a folder the layout `split` uses: the folder belongs to the agent, in
+  the workers' group, and the worker keeps its files. When it cannot, it
+  logs `left a WASM audit spill folder privilege mode single made`, with
+  the reason, and tries again at the next start. Fix the reason and
+  restart sandboxd.
+- a WASM worker that `single` started was still running after the
+  switch. Its worker chose its file modes when it started, so a spill
+  file it makes then is one the agent cannot read: see
+  [Worker spill the drain cannot open](#worker-spill-the-drain-cannot-open-reasonspill_unreadable).
+  Since [#2341](https://github.com/aerol-ai/microvm/issues/2341)
+  `aerolvm-rootd agent-folders` stops those workers before sandboxd
+  starts, and sandboxd starts their sandboxes again in `split`. It logs
+  `may still run` for one it could not stop: end that process as that
+  section says, and restart sandboxd.
 - sandboxd could not make its folder, or the root helper could not open
   it. Both log a warning that says `has no audit spill folder`, with the
   reason. The root helper warns only for the first worker it could not
   open a folder for since it started, so that a node where it can open
-  none (Kubernetes, above) does not log one line per worker.
+  none does not log one line per worker.
+- on Kubernetes in `split`, the spill root is a link, or does not belong
+  to the agent alone. Then the worker pod does not start: its
+  `spill-root` init container stops it and prints the reason
+  (`kubectl logs <pod> -c spill-root`; in cluster mode the AerolNode
+  shows it too). Fix the folder on the state volume as the message says.
 - a root helper from before #2056 started it, in privilege mode `split`.
   It keeps having none until it starts again: when the sandbox stops and
   starts, or is recreated.
@@ -1274,9 +1711,12 @@ good read. A gateway that never read the Secret never signs.
 wrote new keys above the published ones. After `wiped`, every sandbox token
 signed before stops working, and so does every API token: the old approval
 key signed its record, so nodes refuse it (`SandboxdTokenRecordRefused`
-with `unknown_key`). After `rolled-back`, sandbox tokens signed with the
-keys the Secret still holds keep working, and only sandbox tokens signed
-with keys made after it stop. Clients must ask for new ones. Only the
+with `unknown_key`). After `rolled-back`, a new key signs at once and no
+restored key signs again. Sandbox tokens signed with a restored key that
+the cell's published set still holds keep working until the end that set
+gives the key. Sandbox tokens signed with a restored key the cell had
+already replaced and ended stop, and so do those signed with keys made
+after the backup. Clients must ask for new ones. Only the
 gateways write that Secret, so find who changed it: the API server's audit
 log names the user, if audit logging is on (on EKS you turn it on
 yourself). A backup put back on purpose is the common cause; any change
@@ -1314,7 +1754,10 @@ Sandbox tokens are not affected.
      API token the gateways made stops working, and the customer makes new
      ones. The rotation ends the reset.
    - Those tokens may keep working: acknowledge the reset in one gateway
-     pod:
+     pod. Wait at least a minute after the reset first: until then, a
+     gateway that ran across the restore may still put back API token
+     revokes the reset left out, and after the acknowledgement none does
+     ([API tokens after a Secret restore](#api-tokens-after-a-secret-restore)):
      `kubectl -n <namespace> exec <gateway pod> -c agent -- sandboxd gateway-signer ack-reset --yes`.
      It prints `acknowledging the reset of generation <G>`, then
      `reset of generation <G> acknowledged`. Creates work again. The
@@ -1340,15 +1783,18 @@ so every API token made before already stopped working.
 ### Gateway keys refused
 
 `SandboxdGatewayKeysRefused`: a gateway or worker refused signed key
-entries, or a list of revoked API tokens. `unverified` means the data ring
-did not sign an entry or a list, so it did not come from the gateways:
-nothing else holds the ring's signing key. `conflict` means two keys claim
-one key id. The node keeps the keys and lists it verified and checks no
-token with a refused key, so tokens keep working.
+entries, or a list of revoked API tokens. `unverified` means no gateway
+root the node pins signed an entry or a list, so it did not come from the
+gateways: nothing else holds the root's private key
+([Gateway root](#gateway-root)). `conflict` means two keys claim one key
+id. The node keeps the keys and lists it verified and checks no token with
+a refused key, so tokens keep working.
 
-1. Rule out a ring rotation step done out of order: a key promoted on a
-   gateway before every node staged it. Finish the rotation; the alert
-   stops when every node holds the key.
+1. Rule out a root change the node's mount has not caught up with. After
+   [Gateway root changed](#gateway-root-changed), a node refuses the new
+   root's entries until kubelet updates its mount of the root ConfigMap
+   (up to about 2 minutes). It takes them at its next read after that,
+   and the alert clears 15 minutes later.
 2. Otherwise treat it as a security incident: someone added a key or a
    list to what the node reads. Tell Aerol support at once. If the gateways
    also log `the cell did not take the signed key entries` with the error
@@ -1371,6 +1817,172 @@ node takes such a token again only if the cell serves its record again.
    that time: that is the only way a removed record comes back.
 4. If it was, [rotate the approval key](#rotate-the-approval-key): no node
    takes a record the old key signed.
+
+### Gateway root
+
+In a remote cell, the gateways sign every key they hand the nodes (the
+sandbox-token keys, the cloud-identity keys and the API token approval
+key) and the list of revoked API tokens with one root key. The root's
+private half is in the signer Secret, `<cluster name>-gateway-signer`, so
+only the gateways hold it. The orchestrator and the workers never do. A
+worker cannot sign a key that another node takes.
+
+The gateways write the root's public half to the ConfigMap
+`<cluster name>-gateway-root`, under the key `roots`. The chart makes it in
+two namespaces: the gateways' and the workers' (`cluster.workerNamespace`),
+since a pod can mount only a ConfigMap of its own namespace. Only the
+gateways' service account may change it: the chart's Role gives it get and
+update on that one name in each namespace. Every gateway and worker mounts
+it read-only at `/etc/aerolvm/gateway-root` and takes only keys that a root
+it lists signed. A node that finds no root takes no key. It never falls
+back to anything else.
+
+The chart gives no one else a right to write it. But anyone your cluster
+lets update ConfigMaps in either namespace (a cluster admin, a CI account
+bound to `edit`) can write it too, and so can add a root of their own:
+nodes then take keys that root signed, until the gateways write theirs
+back. Keep that list short.
+
+The gateways write exactly one root, the Secret's. If the ConfigMap holds
+anything else (another root added, an old root, text that does not read,
+another key, or `binaryData`), the next gateway pass writes the Secret's
+root over it, and that pages ([Gateway root changed](#gateway-root-changed)).
+If the gateways cannot write it back (the ConfigMap was made `immutable`,
+or their right to update it was taken away), the alert stays up until it
+is fixed.
+
+**A new install.** The chart makes the ConfigMap empty, so pods start, but
+they hold no root yet. The first gateway pass writes it within 30 seconds
+of a gateway being ready. kubelet then updates each pod's mount, which
+takes up to about 2 minutes. Until then, sandbox tokens and cloud-identity
+tokens the gateways signed do not work on that node. Each such node logs
+`gateway root: no gateway root yet` at info level. That is not an error,
+and [Gateway root missing](#gateway-root-missing) waits 10 minutes, so a new
+install does not page. A root that does not match counts as `unverified`
+under [Gateway keys refused](#gateway-keys-refused), which is a different
+alert.
+
+**Not on Kubernetes.** A remote cell whose nodes run as machine installs
+(systemd) has no gateway signer, so it has no root and no ConfigMap. Its
+nodes set no `aerolvm_gateway_roots` gauge, and nothing here pages.
+
+#### If the root is lost
+
+The root is lost with the signer Secret: it was deleted, emptied, or put
+back from a backup taken before the root changed.
+
+1. If you have a backup of the Secret from after the last root change, put
+   it back, same name and namespace
+   ([Gateway signer not ready](#gateway-signer-not-ready), `no-secret`).
+2. Otherwise let the gateways make a new root. If the Secret is gone, run
+   `helm upgrade`: the chart makes it again, empty. The gateways then write
+   new keys and a new root (a `wiped` reset,
+   [Gateway signer reset](#gateway-signer-reset)), and write the new root
+   over both ConfigMaps
+   ([Gateway root changed](#gateway-root-changed) fires, as expected).
+3. Nodes take the new keys once kubelet updates their mount (up to about
+   2 minutes), and drop every key the old root signed at the same time.
+   Until then they refuse the new keys, and
+   [Gateway keys refused](#gateway-keys-refused) with `unverified` may
+   fire for that window. Every token signed before stops working, as after
+   any `wiped` reset. Clients ask for new ones.
+
+If the ConfigMap is lost instead, gateways and workers that run keep the
+root they mounted. A new pod does not start until the ConfigMap is back,
+because it mounts it. Run `helm upgrade`: the chart makes it again, empty,
+and the next gateway pass writes the root.
+
+#### Emergency stop
+
+Use this only when you suspect a gateway is compromised. Set
+`cluster.orchestrator.remote.gatewayRootPin=false` and run `helm upgrade`.
+Every gateway and worker restarts without the root mount. While it is off,
+the workers take no gateway key at all, so **every token the gateways
+signed stops working on the workers**: sandbox tokens, cloud-identity
+tokens, and API tokens a worker checks. Nothing a gateway signs works on a
+worker again until you set it back to `true`. The gateways keep checking
+their own keys with the root in their Secret.
+
+1. Turn the pin off, as above.
+2. Find the compromised gateway and replace it: new pod, new node if the
+   node itself is in doubt.
+3. Make new keys and a new root: delete the signer Secret and run
+   `helm upgrade`, which makes it again, empty
+   ([If the root is lost](#if-the-root-is-lost), step 2). The old root
+   then signs nothing any node takes.
+4. Set `gatewayRootPin` back to `true` and run `helm upgrade`. Workers
+   mount the new root and take the new keys. Clients ask for new tokens,
+   and API token holders make new API tokens, since the approval key
+   changed too.
+
+### Gateway root changed
+
+`SandboxdGatewayRootChanged`: a signer gateway found a root ConfigMap that
+held something other than the root its signer Secret holds: another root,
+a list it cannot read, another key, `binaryData`, or the `immutable` mark.
+In normal running the root never changes, so one of two things happened:
+
+- The signer Secret lost its root: it was wiped, or put back from a backup
+  taken before the root changed. [Gateway signer reset](#gateway-signer-reset)
+  fires too. Follow [If the root is lost](#if-the-root-is-lost).
+- Someone other than the gateways wrote the ConfigMap: they added a root,
+  or put in another one. Treat this as a security incident. Until the
+  ConfigMap is right again and each node's mount holds it, every node
+  that mounts it takes keys that any root it lists signed. Find who wrote
+  it in the API server's audit log (on EKS you turn audit logging on
+  yourself), and check every Role and ClusterRole that can update
+  ConfigMaps in the gateways' and the workers' namespaces.
+  `aerolvm k8s verify` checks only the gateways' own rights, and that no
+  other pod of the install holds a Kubernetes API token; it does not
+  check people or other workloads in your cluster.
+
+Then check whether the gateways wrote it back. On a gateway, read
+`aerolvm_gateway_roots{key="foreign"}`:
+
+- 0: the gateway wrote its root back. Once a node's mount holds the new
+  list (up to about 2 minutes), the node drops every key that a root no
+  longer listed signed, and takes the gateways' keys again.
+  `aerolvm_gateway_keys_dropped_total` goes up by one on each node then.
+- Above 0: the gateway could not write it back, so the list stands and the
+  alert stays up. The gateway's log says `the root ConfigMap was not
+  updated` and `holds something other than this gateway's root`. The
+  ConfigMap was made `immutable` (the API server then refuses every
+  update, and the mark cannot be taken off), or the gateways' right to
+  update it was taken away. Delete the ConfigMap and run `helm upgrade`
+  to make it again (for the `immutable` case), or put the chart's Role
+  back. The next gateway pass writes the root, within 30 seconds. If you
+  cannot fix it at once, consider the
+  [emergency stop](#emergency-stop): it stops every node taking gateway
+  keys, so no root in the list is trusted.
+
+Read the ConfigMap with
+`kubectl -n <namespace> get configmap <cluster name>-gateway-root -o yaml`
+in both namespaces. Each must hold one key, `roots`, with one line:
+`ed25519:` and the root.
+
+### Gateway root missing
+
+`SandboxdGatewayRootMissing`: a gateway or worker of a remote cell has had
+no gateway root for 10 minutes. Its mount of the root ConfigMap is empty or
+does not read. It takes no gateway key, so sandbox tokens and
+cloud-identity tokens fail on it. A new install waits only a few minutes
+([Gateway root](#gateway-root)), so this is not that.
+
+1. Check that a gateway is ready
+   ([Gateway signer not ready](#gateway-signer-not-ready)): only a gateway
+   that has read its signer Secret writes the root.
+2. Read the gateways' log for `the root ConfigMap was not updated`. The
+   error names the ConfigMap (`<namespace>/<name>`). With
+   `not allowed to use the root ConfigMap`, the gateways' service account
+   may not update it in that namespace: check the chart's Role
+   `<cluster name>-gateway-root` and its RoleBinding in the workers'
+   namespace, or the gateway signer's Role in the gateways' namespace.
+   With `the root ConfigMap does not exist`, it is gone: run
+   `helm upgrade`.
+3. Read the node's log for `gateway root:`. `the root file is not
+   readable` means the ConfigMap holds text that does not read. The next
+   gateway pass writes it back, and
+   [Gateway root changed](#gateway-root-changed) fires.
 
 ### Token record refused
 
@@ -1408,19 +2020,40 @@ revoke. It is counted but not paged. A record the node could not check yet
 ### Token records unchecked
 
 `SandboxdTokenRecordsUnchecked`: a gateway or worker of a remote cell has
-refused API token records for five minutes because it could not check
-them. Callers with API tokens get 401 on that node. The node logs each
-refused record once, under "could not check yet". The reasons:
+kept refusing API token records it could not check for five minutes,
+with no gap of 2 minutes or more between refusals. Callers with API
+tokens get 503 on that node, with Retry-After: the token may be good, so
+the node never answers with the 401 of a bad one.
+A token that is bad in a way the node can see without a key (no
+signature), or that a list it holds revokes, still gets 401. The node
+logs each refused record once, under "could not check yet". The reasons:
 
 - `no_keys`: the node has read no approval key from the gateways since it
-  started.
-- `no_revoked_list`: it has read no revoked-token list that the data ring
-  signed. Until it has, it cannot tell "nothing revoked" from "not read
-  yet", so it refuses rather than let a revoked token through.
+  started, or its mount of the root ConfigMap holds no root yet (see
+  [Gateway root missing](#gateway-root-missing)).
+- `no_revoked_list`: it has read no revoked-token list that the gateways'
+  root signed. Until it has, it cannot tell "nothing revoked" from "not
+  read yet", so it refuses rather than let a revoked token through.
 
 A healthy cell never refuses for these: a lookup on a node that just
-started waits for its first read (up to about 4 s). So the gateways' key
-feed does not reach this node.
+started waits for its first read (up to about 4 s). One case is the
+exception, and clears by itself: a new cell's workers. Their mount of the
+root ConfigMap holds the root only after the kubelet's next refresh (up
+to about 2 minutes after the gateways publish it), so a call with an API
+token in that window gets 503. The refusals stop once the mount catches
+up, and a burst of up to about 3 minutes does not page. So when this
+alert fires, the refusals kept going: the gateways' key feed does not
+reach this node.
+
+A wiped signer Secret (see [Gateway signer reset](#gateway-signer-reset))
+has a short window too, which also clears by itself. Until a worker's
+mount lists the new root (up to about 2 minutes), the worker keeps the old
+approval key. A new API token is signed with the new key, so on that
+worker it gets 401, counted as `unknown_key`, not as a record it could
+not check: a record signed by a key no gateway made looks the same. Once
+the mount lists the new root, the worker drops the old keys; a call gets
+503 until it reads the new ones, then works. Tokens made before the wipe
+stop working: make new ones.
 
 1. Check that at least one gateway signs: `aerolvm_gateway_signer{key="ready"}`
    is 1 on a gateway. `SandboxdGatewaySignerNotReady` fires when it is not;
@@ -2027,16 +2660,41 @@ means the Secret was restored, more than once or long after its backup.
 A restore of the gateways' signer Secret from a backup keeps the approval
 key, so every API token keeps working: the ones made before the backup and
 the ones made after it. The gateways' two token lists go back to the
-backup's:
+backup's, with one exception:
 
-- **Tokens revoked after the backup** leave the revoked list. A revoke
-  that answered 204 removed the token's record from the cell, and every
-  gateway and worker that was running keeps the revocations it read until
-  the tokens expire. A node that starts or restarts after the restore does
-  not know them, so it relies on the cell alone: it takes such a token
-  only if the cell's token list was also put back from a backup. A revoke
-  that did not answer 204 may have left the record, and the restored list
-  no longer names the token, so that token may work again.
+- **Tokens revoked after the backup** stay revoked. The gateway that
+  writes the `rolled-back` reset puts them back in the revoked list, from
+  the revoked lists it read before the restore. So a node that starts or
+  restarts after the restore refuses them too. The reset's warning names
+  how many went back (`revoked_put_back`). The gateway that wrote the
+  reset may have started after the restore, so it read none of them. Then
+  each gateway that ran across the restore puts back the ones it read, at
+  its next pass (every 30 seconds), until the reset is acknowledged or the
+  approval key rotated. Its log line "put back API tokens revoked after
+  the backup that the reset left out" says how many (`revoked_put_back`).
+  Two cases lose some of them:
+  - Every gateway started after the restore (all restarted, or the whole
+    namespace was restored). None read those revokes, so none can put
+    them back.
+  - The revoked list was full. A gateway puts back the tokens that expire
+    last, and logs the error "the revoked list is full, so some API
+    tokens revoked after the backup are not in it again", with
+    `not_put_back`.
+
+  In both cases the nodes that kept running still refuse the left-out
+  tokens until they expire. A node that starts later relies on the cell
+  alone: it takes such a token only if the cell's token list was also put
+  back from a backup. A revoke that did not answer 204 may have failed
+  before any gateway read it, so no gateway can put it back, and that
+  token may work again.
+
+  The reset, or a pass while it is pending, can also put back tokens that
+  a rotation of the approval key had already taken off the list, when the
+  gateway still held them. If the backup is older than that rotation, this
+  keeps them refused, since the restore brought back the key that signed
+  them. If not, their records no longer check, and they only take room in
+  the list until they expire. If creates then stop at the list's limit (503
+  `token_create_limit`), [rotate the approval key](#rotate-the-approval-key).
 - **Tokens made after the backup** leave the made list, so the gateways do
   not count them, and the cell may hold that many live tokens past the
   create limit. They keep working. A revoke of one still lists it, at the
@@ -2051,11 +2709,18 @@ After a restore:
    ([Gateway signer reset](#gateway-signer-reset)).
 2. Ask the customer to run again every API token revoke that did not
    answer 204 since the backup was taken.
-3. Ask Aerol whether the cell's token list was put back from a backup at
-   the same time. If it was, or if the tokens made after the backup must
-   stop, [rotate the approval key](#rotate-the-approval-key). If not,
-   acknowledge the reset so creates work again
-   ([Gateway signer reset pending](#gateway-signer-reset-pending)).
+3. Check the gateways' logs. If every gateway started after the restore,
+   or any gateway logged the error with `not_put_back`, some revokes did
+   not go back. Then ask Aerol whether the cell's token list was put back
+   from a backup at the same time. If it was,
+   [rotate the approval key](#rotate-the-approval-key). This is the only
+   fix when every gateway restarted: the revokes they read are gone.
+4. If the tokens made after the backup must stop,
+   [rotate the approval key](#rotate-the-approval-key). If not, and step 3
+   did not rotate it, acknowledge the reset so creates work again
+   ([Gateway signer reset pending](#gateway-signer-reset-pending)). Wait
+   at least a minute after the reset first, so each gateway that ran
+   across the restore has run a pass and put back what it read.
 
 Right after a gateway starts, it answers 503 (Retry-After) to a revoke of
 a token neither list holds until it has read the cell's token list: it

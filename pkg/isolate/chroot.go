@@ -29,6 +29,35 @@ import (
 // jailBaseName is the shared read-only tree under the chroot base.
 const jailBaseName = ".base"
 
+// jailWorkerdMode is the staged workerd's mode: the jail user may run it
+// but not read it. The shim's DropPrivileges marks it not dumpable, but
+// execve sets dumpability again (begin_new_exec, fs/exec.c): to 1, dumpable
+// by its own user, when uid == euid and gid == egid, as after the drop.
+// That would let every other process of the jail uid and gid open
+// workerd's /proc/<pid>/fd and environ (ptrace_may_access in READ mode,
+// which Yama does not limit), and with Yama's ptrace_scope at 0 its mem.
+// A binary the new process cannot read sets BINPRM_FLAGS_ENFORCE_NONDUMP
+// (would_dump), and exec then takes fs.suid_dumpable instead, which
+// sandboxd refuses to boot on when it is 1 (hostproc.CheckDropSafe). The
+// kernel maps the binary itself and the loader never opens it, so workerd
+// still runs. workerd does try to open its own binary at startup, to look
+// for a config compiled into it. At 0711 that open fails, and every group
+// start logs this one line, which is expected and harmless because sandboxd
+// always passes a config file:
+//
+//	Unable to find and open the program executable, so unable to determine if there is a compiled-in config file. Proceeding on the assumption that there is not.
+//
+// Letting the jail user read the binary to quiet that line would undo the
+// point: a readable binary is what makes exec leave workerd dumpable. Its
+// shared libraries stay 0755: the loader opens those. The
+// file is root's (the daemon in single mode and the root helper in split
+// mode build the base, both root), never the jail user's, so the owner
+// bits do not let it read.
+const jailWorkerdMode os.FileMode = 0o711
+
+// linkFile is os.Link; tests make it fail to reach the copy fallback.
+var linkFile = os.Link
+
 // lddCommand runs ldd; tests replace it with canned output.
 var lddCommand = func(binary string) ([]byte, error) {
 	return exec.Command("ldd", binary).CombinedOutput()
@@ -59,7 +88,7 @@ func PrepareJailBase(chrootBase, workerdPath string) error {
 	if err := os.MkdirAll(staging, 0o755); err != nil {
 		return fmt.Errorf("isolate jail: mkdir base: %w", err)
 	}
-	if err := copyFileMode(workerdPath, filepath.Join(staging, JailWorkerdPath), 0o755); err != nil {
+	if err := copyFileMode(workerdPath, filepath.Join(staging, JailWorkerdPath), jailWorkerdMode); err != nil {
 		_ = os.RemoveAll(staging)
 		return fmt.Errorf("isolate jail: stage workerd: %w", err)
 	}
@@ -150,7 +179,7 @@ func linkGroupJail(chrootBase, groupDir string, runUID, runGID int) error {
 			return os.Chmod(dst, info.Mode().Perm())
 		case info.Mode().IsRegular():
 			_ = os.Remove(dst)
-			if err := os.Link(path, dst); err != nil {
+			if err := linkFile(path, dst); err != nil {
 				// Different filesystem or a link-restricted mount: fall back
 				// to a copy so the jail still works, only slower.
 				return copyFileMode(path, dst, info.Mode().Perm())

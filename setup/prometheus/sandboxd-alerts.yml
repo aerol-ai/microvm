@@ -1,3 +1,13 @@
+# A rule that pages on a counter's first event (a series born above 0,
+# where increase() sees no rise) uses the clause
+# "x unless max_over_time(x[W] offset W)": it fires while the series has
+# no sample in the W minutes before the last W. Never "x unless x offset
+# W". That reads one instant, and when a scrape fails,
+# Prometheus writes a stale marker for each of the node's series. W
+# minutes later the lookup lands on the marker, finds no series, and the
+# alert pages again for an event it already paged for (#2447). A gap in
+# the scrapes longer than W still pages again.
+# first_sample_clause_test.go holds every rule here and in the chart to it.
 groups:
   - name: sandboxd.control-plane
     interval: 30s
@@ -546,6 +556,88 @@ groups:
           description: "aerolvm_audit_ingest_unverified_lost_total increased in the last 5 minutes. The node could not read a WASM sandbox's placement to check its egress records, and the worker that sent them has no audit spill folder, so it dropped them. No gap marker is written. The loss stops when placement reads succeed again: fix the link to the cell or the placement reads (aerolvm_audit_ingest_unverified_total rises with them). The runbook says which workers have no spill folder."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#egress-records-lost-sandboxdauditegressrecordslost"
 
+      # WASM workers' audit spill folders, sized by sandboxd's audit drain
+      # every 10 s and at its start (#2336). Past the node's total cap
+      # (SB_AUDIT_WASM_SPILL_MAX_BYTES), or for one worker's folder that
+      # breaks the rules, the drain removes spill files unread, one gap
+      # marker each. sandboxd seeds both counters at 0, but the pass at
+      # start can count before the first scrape, so a series first seen
+      # above 0 fires too. "First seen" asks for no sample in the 15
+      # minutes before the last 15, not for none at the instant 15 minutes
+      # ago: a failed scrape writes a stale marker, and an instant lookup
+      # that lands on it, or more than 5 minutes after the last sample,
+      # finds no series. That paged again for the same event, critical for
+      # a quarantine, 15 minutes after one failed scrape. Now only a gap
+      # over 15 minutes does.
+      - alert: SandboxdAuditWasmSpillCut
+        expr: |
+          sum by (instance) (increase(aerolvm_audit_worker_spill_cut_total[15m])) > 0
+          or
+          count by (instance) (aerolvm_audit_worker_spill_cut_total > 0 unless max_over_time(aerolvm_audit_worker_spill_cut_total[15m] offset 15m))
+        for: 0m
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "WASM audit spill files were removed unread on this node"
+          description: "{{ $labels.instance }}: sandboxd removed WASM workers' audit spill files unread (aerolvm_audit_worker_spill_cut_total), with one gap marker each. Their egress records are lost. Reason spill_total_cap: the node's spill folders passed SB_AUDIT_WASM_SPILL_MAX_BYTES, because workers could not post to the audit ingest for a long time; fix the ingest. Reason spill_too_large, or other files in a folder: a worker broke its rules. sandboxd stops that worker if one runs, and SandboxdAuditWasmWorkerQuarantined fires; if none runs, the log says none was stopped. The log lines name the folder and the sandbox."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-spill-over-the-total-cap-sandboxdauditwasmspillcut"
+
+      # A worker whose spill folder breaks the rules is quarantined: stopped,
+      # and its sandbox fails closed until it is started again. Only a
+      # worker that broke out of its engine, or one from a release before
+      # the 4 MiB cap, leaves such a folder.
+      - alert: SandboxdAuditWasmWorkerQuarantined
+        expr: |
+          sum by (instance) (increase(aerolvm_audit_worker_spill_quarantined_total[15m])) > 0
+          or
+          count by (instance) (aerolvm_audit_worker_spill_quarantined_total > 0 unless max_over_time(aerolvm_audit_worker_spill_quarantined_total[15m] offset 15m))
+        for: 0m
+        labels:
+          severity: critical
+          component: secrets-audit
+        annotations:
+          summary: "a WASM worker broke its audit spill rules and was stopped"
+          description: "{{ $labels.instance }}: sandboxd found a WASM worker's audit spill folder that no worker keeping the rules writes (a spill file over 4 MiB, or other files), and quarantined the worker (aerolvm_audit_worker_spill_quarantined_total). It is stopped, and its sandbox fails closed until it is started again. Treat it as a security event: the guest may have escaped the WASM engine. The log line names the folder and the sandbox; keep the logs before you start or destroy the sandbox. Right after an upgrade from v0.7.x, it can also be a worker from before the cap: see the runbook."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined"
+
+      # A running WASM sandbox's egress audit capability runs out within a
+      # week, or it holds none this sandboxd handed it (#2059). A
+      # capability lasts 30 days and the daily refresh renews it with 15
+      # left, so the first means a week of failed refreshes. The second is
+      # a sandbox adopted at start whose hand-over keeps failing (retried
+      # every 5 to 10 minutes): its capability may be of a key no longer
+      # accepted. An ended capability's records are answered 503, spilled,
+      # and become gaps.
+      - alert: SandboxdWasmAuditCapabilityExpiring
+        expr: aerolvm_wasm_audit_capability_expiring > 0
+        for: 1h
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "WASM egress audit capabilities on {{ $labels.instance }} run out within a week"
+          description: "{{ $value }} running WASM sandbox(es) on {{ $labels.instance }} hold an egress audit capability that runs out within 7 days, or none this sandboxd handed them: the hand-over keeps failing (aerolvm_wasm_audit_capability_refresh_failed_total rises with it). Once a capability has ended, that sandbox's egress records are refused and become gaps in the audit log (aerolvm_audit_ingest_ended_capability_total). sandboxd's log names each sandbox and the error."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-audit-capabilities-sandboxdwasmauditcapabilityexpiring"
+
+      # The ingest or the spill drain refused WASM egress records whose
+      # capability no key this node holds signed (#2059). Expected after a
+      # hard cut of the audit ingest key, until workers from before #2059
+      # are recreated; otherwise something on the node forges
+      # capabilities. Each refused record becomes a gap (reason
+      # spill_unauthenticated), which aerolvm_audit_events_dropped_total
+      # does not count, so this is the only alert that sees them.
+      - alert: SandboxdAuditIngestUnknownKey
+        expr: increase(aerolvm_audit_ingest_unknown_key_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: secrets-audit
+        annotations:
+          summary: "WASM egress audit records signed by an unknown key on {{ $labels.instance }}"
+          description: "aerolvm_audit_ingest_unknown_key_total rose on {{ $labels.instance }} in the last 10 minutes: WASM egress records carry a capability no key this node holds signed. They are refused and become gaps in the audit log. Expected after a hard cut of the audit ingest key until old workers are recreated; otherwise a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#unknown-ingest-key-sandboxdauditingestunknownkey"
+
       # One sandbox is over its per-sandbox egress evidence budget. Not data
       # loss in the gap sense — the refusals are recorded as that sandbox's own
       # rate_limited record — but sustained firing means a tenant is flooding
@@ -967,7 +1059,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_gateway_signer_resets_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_gateway_signer_resets_total unless aerolvm_gateway_signer_resets_total offset 15m)
+          count by (instance, key) (aerolvm_gateway_signer_resets_total unless max_over_time(aerolvm_gateway_signer_resets_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -995,26 +1087,72 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset-pending"
 
       # A gateway or worker of a remote cell refused signed key entries or
-      # a revoked-token list: one the data ring did not sign (a key added by
-      # anyone but the gateways, or one signed by a ring key this node does
-      # not hold), or two keys under one key id. The node keeps the keys it
-      # verified and checks no token with the refused one. Or its revoked
-      # list was full and it dropped revocations (revoked_overflow), which
-      # only many Secret wipes or restores within the tokens' lifetimes do.
-      # Paged at once.
+      # a revoked-token list: one no root this node pins signed (a key
+      # added by anyone but the gateways, a worker's forgery, or one signed
+      # by a root this node's mount does not hold yet), or two keys under
+      # one key id. The node keeps the keys it verified and checks no token
+      # with the refused one. Or its revoked list was full and it dropped
+      # revocations (revoked_overflow), which only many Secret wipes or
+      # restores within the tokens' lifetimes do. A node that pins no root
+      # yet counts nothing here (SandboxdGatewayRootMissing). Paged at once.
       - alert: SandboxdGatewayKeysRefused
         expr: |
           sum by (instance, key) (increase(aerolvm_gateway_keys_refused_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_gateway_keys_refused_total unless aerolvm_gateway_keys_refused_total offset 15m)
+          count by (instance, key) (aerolvm_gateway_keys_refused_total unless max_over_time(aerolvm_gateway_keys_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
           component: key-custody
         annotations:
           summary: "a node refused the gateways' signed keys ({{ $labels.key }})"
-          description: "{{ $labels.instance }} refused the gateways' signed key entries or revoked-token list ({{ $labels.key }}). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
+          description: "{{ $labels.instance }} refused the gateways' signed key entries or revoked-token list ({{ $labels.key }}). unverified: no gateway root this node pins signed them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a root change (SandboxdGatewayRootChanged) that the node's mount has not caught up with is ruled out."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
+
+      # The gateways' root (#2004) changed: a signer gateway wrote over a
+      # root ConfigMap that held anything but the root its signer Secret
+      # holds, or found one like that and could not write it back (the
+      # foreign gauge: made immutable, say). Nothing in normal running does
+      # either: the root changes only when the Secret lost it (wiped, or put
+      # back from before the root), or when someone other than the gateways
+      # wrote the ConfigMap. Only "replaced" pages: "first" is a new
+      # install's first root. A series is born at 1, where increase() sees
+      # no rise, so the second clause fires on a series with no sample in
+      # the 15 minutes before the last 15 (see the top of this file). The
+      # foreign gauge pages for as long as it is up. Paged at once.
+      - alert: SandboxdGatewayRootChanged
+        expr: |
+          sum by (instance) (increase(aerolvm_gateway_root_changes_total{key="replaced"}[15m])) > 0
+          or
+          count by (instance) (aerolvm_gateway_root_changes_total{key="replaced"} unless max_over_time(aerolvm_gateway_root_changes_total{key="replaced"}[15m] offset 15m))
+          or
+          max by (instance) (aerolvm_gateway_roots{key="foreign"}) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "the gateways' root changed"
+          description: "{{ $labels.instance }} found a root ConfigMap that held something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote the ConfigMap. If the gateway wrote it back, each node drops every key a root no longer listed signed, and takes the new root's, once its mount holds the new list (up to about 2 minutes). If it could not (aerolvm_gateway_roots{key=\"foreign\"} is above 0: the ConfigMap is immutable, or the gateways may no longer update it), the list stands, and every node that mounts it takes keys any root it lists signed. Find who changed the Secret or the ConfigMap."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
+
+      # A gateway or worker of a remote cell pins no gateway root: its root
+      # ConfigMap is empty or unreadable, or its mount has not caught up.
+      # It takes no gateway key, so sandbox tokens fail on it. A new
+      # install has no root for one gateway pass and one kubelet refresh
+      # (about 2 minutes), so this waits 10. Only a node that mounts the
+      # root (or signs) sets the gauge: a cell with the pin off, or not on
+      # Kubernetes, has no series.
+      - alert: SandboxdGatewayRootMissing
+        expr: aerolvm_gateway_roots{key="pinned"} == 0
+        for: 10m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node pins no gateway root, so it takes no gateway key"
+          description: "{{ $labels.instance }} has pinned no gateway root for 10 minutes: its mount of the root ConfigMap is empty or unreadable. It takes none of the gateways' signed keys, so sandbox tokens and cloud-identity tokens fail on it. Check that a signer gateway is ready (SandboxdGatewaySignerNotReady) and may update the root ConfigMap in this node's namespace."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-missing"
 
       # A gateway or worker of a remote cell refused an API token record the
       # cell served (internal/identity record_gate.go): no gateway signed it
@@ -1030,7 +1168,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"}[15m])) > 0
           or
-          count by (instance, key) (aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"} unless aerolvm_token_record_refused_total offset 15m)
+          count by (instance, key) (aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"} unless max_over_time(aerolvm_token_record_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1043,21 +1181,35 @@ groups:
       # A gateway or worker of a remote cell refused API token records it
       # could not check (internal/identity record_gate.go): it has read no
       # approval key (no_keys) or no signed revoked-token list
-      # (no_revoked_list) from the gateways since it started. It fails
-      # closed, since "nothing revoked" and "not read yet" look the same, so
-      # callers with API tokens get 401 on that node. This is an outage of
-      # the gateways' key feed, not a sign of a bad cell: a healthy cell
-      # never refuses for these after its first read, which a lookup waits
-      # for. Five minutes rides out a gateway restart.
+      # (no_revoked_list) from the gateways since it started, or its mount
+      # of the gateway root ConfigMap holds no root yet (#2004). It fails
+      # closed, since "nothing revoked" and "not read yet" look the same,
+      # but as a retry: callers with API tokens get 503 on that node, never
+      # the 401 of a bad token. This is an outage of the gateways' key feed,
+      # not a sign of a bad cell: a healthy cell never refuses for these
+      # after its first read, which a lookup waits for. It pages only for
+      # refusals that keep coming: some in every 2-minute window, for five
+      # minutes. A new cell's workers refuse until the kubelet refreshes
+      # their mount (up to about 2 minutes) and then stop; that burst must
+      # not page on every new cell, or people learn to ignore this alert.
+      # The math, at the chart's 30 s scrape: increase over 2m stays above
+      # 0 for about 1.5 minutes after the last refusal (1 minute at a 1m
+      # scrape). A burst of up to 3 minutes is then true for at most about
+      # 4.5 minutes, under the 5-minute for, so it stays silent. A real
+      # outage keeps refusing: the SDKs retry a 503 every few seconds, and
+      # one caller every 90 s keeps it true (every 60 s at a 1m scrape).
+      # A 3m window would leave about 30 s of margin over a new cell's
+      # window, which can reach about 2.5 minutes (one gateway pass, then
+      # one kubelet refresh). Five minutes also rides out a gateway restart.
       - alert: SandboxdTokenRecordsUnchecked
-        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[10m])) > 0
+        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[2m])) > 0
         for: 5m
         labels:
           severity: critical
           component: key-custody
         annotations:
           summary: "a node cannot check API token records ({{ $labels.key }})"
-          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
       # A gateway or worker of a remote cell refused an identity file a
@@ -1079,7 +1231,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"}[15m])) > 0
           or
-          count by (instance, key) (aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"} unless aerolvm_identity_approval_refused_total offset 15m)
+          count by (instance, key) (aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"} unless max_over_time(aerolvm_identity_approval_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1144,7 +1296,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_identity_floor_resets_total{key=~"done|failed"}[15m])) > 0
           or
-          count by (instance) (aerolvm_identity_floor_resets_total{key=~"done|failed"} unless aerolvm_identity_floor_resets_total{key=~"done|failed"} offset 15m)
+          count by (instance) (aerolvm_identity_floor_resets_total{key=~"done|failed"} unless max_over_time(aerolvm_identity_floor_resets_total{key=~"done|failed"}[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1170,7 +1322,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_identity_floor_file_errors_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_identity_floor_file_errors_total unless aerolvm_identity_floor_file_errors_total offset 15m)
+          count by (instance, key) (aerolvm_identity_floor_file_errors_total unless max_over_time(aerolvm_identity_floor_file_errors_total[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -1192,7 +1344,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_identity_helm_refused_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_identity_helm_refused_total unless aerolvm_identity_helm_refused_total offset 15m)
+          count by (instance, key) (aerolvm_identity_helm_refused_total unless max_over_time(aerolvm_identity_helm_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -1217,7 +1369,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m])) > 0
           or
-          count by (instance) (aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} unless aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} offset 15m)
+          count by (instance) (aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} unless max_over_time(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -1239,7 +1391,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_gateway_token_revokes_refused_total{key="list_full"}[15m])) > 0
           or
-          count by (instance) (aerolvm_gateway_token_revokes_refused_total{key="list_full"} unless aerolvm_gateway_token_revokes_refused_total{key="list_full"} offset 15m)
+          count by (instance) (aerolvm_gateway_token_revokes_refused_total{key="list_full"} unless max_over_time(aerolvm_gateway_token_revokes_refused_total{key="list_full"}[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1270,6 +1422,39 @@ groups:
           summary: "sandboxd cluster topology violation; ingress may not be serving"
           description: "aerolvm_cluster_topology_ok has been 0 for 5 minutes on {{ $labels.instance }}. Either more than 10 live ingress nodes without a declared shard-aware router, or mixed/hybrid roles above 10 live nodes. See /health cluster_topology for the exact reason."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-ingress-topology.md"
+
+  # A node the cell deleted (aerolvm delete node) while it still ran
+  # (internal/cluster/self_deleted.go, #2010). It stopped its sandboxes,
+  # keeps their disks and starts none. Paged: whoever deleted it may not
+  # know it was still running, and its sandboxes are down.
+  - name: sandboxd.cluster-node-deleted
+    interval: 30s
+    rules:
+      - alert: SandboxdClusterNodeDeleted
+        expr: aerolvm_cluster_self_deleted == 1
+        for: 1m
+        labels:
+          severity: critical
+          component: cluster
+        annotations:
+          summary: "a node the cluster deleted is still running; it stopped its sandboxes"
+          description: "{{ $labels.instance }} found that the cluster deleted it (aerolvm delete node) while it still ran. It stopped its sandboxes and starts or creates none; their disks and records stay on the machine. Pod-mode sandboxes, and confidential sandboxes whose disk key lives only in their guest, still run, because a stop would lose their files (aerolvm_cluster_self_deleted_kept_running). Turn the machine off, or reset it and join it again."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeleted"
+      # The note beside that page: the deleted node left sandboxes running
+      # because a stop would lose their files (pod-mode sandboxes, and
+      # confidential ones whose disk key lives only in the guest). No cell
+      # manages them now; someone has to save what they hold before the
+      # machine goes. The gauge is set only on a deleted node.
+      - alert: SandboxdClusterNodeDeletedKeptRunning
+        expr: aerolvm_cluster_self_deleted_kept_running > 0
+        for: 1m
+        labels:
+          severity: warning
+          component: cluster
+        annotations:
+          summary: "a deleted node left sandboxes running, because a stop would lose their files"
+          description: "{{ $labels.instance }} was deleted from the cluster and left {{ $value }} sandboxes running: pod-mode sandboxes, whose stop deletes the pod, and confidential sandboxes whose disk key lives only in the guest. No cell manages them now. Save what they hold, then turn the machine off."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-node-deleted.md#sandboxdclusternodedeletedkeptrunning"
 
   # The mass-death brake and the gateways' liveness reports
   # (internal/cluster/brake.go, liveness.go).
@@ -1843,12 +2028,13 @@ groups:
       # passes, so a single refusal is drift between the two or someone
       # asking for root through a sandboxd they control. A series is born
       # at 1 on its first refusal, where increase() sees no rise, so the
-      # second clause fires on a series that did not exist 5 minutes ago.
+      # second clause fires on a series with no sample in the 5 minutes
+      # before the last 5 (see the top of this file).
       - alert: SandboxdRootHelperRefusal
         expr: |
           sum by (instance, key, key2) (increase(aerolvm_rootd_refusals_total[5m])) > 0
           or
-          count by (instance, key, key2) (aerolvm_rootd_refusals_total unless aerolvm_rootd_refusals_total offset 5m)
+          count by (instance, key, key2) (aerolvm_rootd_refusals_total unless max_over_time(aerolvm_rootd_refusals_total[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -1948,7 +2134,8 @@ groups:
   # counters move only with SB_CLUSTER_ORCHESTRATOR=remote (and the D5 one
   # only on a server with SB_CLUSTER_SERVE_SANDBOX_ROUTES=false). A refusal
   # series is born at 1, where increase() sees no rise, so the page-at-once
-  # rules also fire on a series that did not exist 5 minutes ago.
+  # rules also fire on a series with no sample in the 5 minutes before
+  # the last 5 (see the top of this file).
   - name: sandboxd.byoc-wall
     interval: 30s
     rules:
@@ -1956,7 +2143,7 @@ groups:
         expr: |
           sum by (instance, key2) (increase(aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"}[5m])) > 0
           or
-          count by (instance, key2) (aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"} unless aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"} offset 5m)
+          count by (instance, key2) (aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"} unless max_over_time(aerolvm_cluster_orchestrator_calls_refused_total{key="orchestrator"}[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -1969,7 +2156,7 @@ groups:
         expr: |
           sum by (instance, key2) (increase(aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"}[5m])) > 0
           or
-          count by (instance, key2) (aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"} unless aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"} offset 5m)
+          count by (instance, key2) (aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"} unless max_over_time(aerolvm_cluster_orchestrator_calls_refused_total{key="no_role"}[5m] offset 5m))
         for: 0m
         labels:
           severity: warning
@@ -1982,7 +2169,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"}[5m])) > 0
           or
-          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"} unless aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"} offset 5m)
+          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"} unless max_over_time(aerolvm_cluster_remote_forward_refusals_total{key=~"role|address"}[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -1995,7 +2182,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_cluster_remote_forward_refusals_total{key="cell_target"}[5m])) > 0
           or
-          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key="cell_target"} unless aerolvm_cluster_remote_forward_refusals_total{key="cell_target"} offset 5m)
+          count by (instance, key) (aerolvm_cluster_remote_forward_refusals_total{key="cell_target"} unless max_over_time(aerolvm_cluster_remote_forward_refusals_total{key="cell_target"}[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -2108,7 +2295,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_cluster_generation_refused_total{key="old_id"}[5m])) > 0
           or
-          count by (instance) (aerolvm_cluster_generation_refused_total{key="old_id"} unless aerolvm_cluster_generation_refused_total{key="old_id"} offset 5m)
+          count by (instance) (aerolvm_cluster_generation_refused_total{key="old_id"} unless max_over_time(aerolvm_cluster_generation_refused_total{key="old_id"}[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -2134,7 +2321,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_cluster_generation_marker_skipped_total[1h])) > 0
           or
-          count by (instance, key) (aerolvm_cluster_generation_marker_skipped_total unless aerolvm_cluster_generation_marker_skipped_total offset 5m)
+          count by (instance, key) (aerolvm_cluster_generation_marker_skipped_total unless max_over_time(aerolvm_cluster_generation_marker_skipped_total[5m] offset 5m))
         for: 0m
         labels:
           severity: warning
@@ -2255,3 +2442,65 @@ groups:
           summary: "a node cannot tell the cell which deleted sandboxes it no longer has"
           description: "{{ $labels.instance }} has failed to read or confirm its delete records for over an hour. Nothing is lost: the records keep waiting and the node destroys deleted sandboxes as before. But they keep counting toward the cap (SB_AUDIT_DELETED_AWAIT_MAX) until the node confirms. The node's log says why (cluster: could not tell the cell which deleted sandboxes this node no longer holds)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#delete-confirm-failing-sandboxddeleteproofconfirmfailing"
+
+  # A node calls customer routes as itself only on a short list (#2015):
+  # its membership and leader reads, a server's capacity reads, its own
+  # node record, and a delete a follower sends on to the leader. Every
+  # other customer route refuses a node that brings no caller's request
+  # (apihttp node_self_calls.go). Single-node installs have no node
+  # callers, so the three call alerts never fire there.
+  # SandboxdNodeSelfCallsObserveOn does: it says only that
+  # SB_NODE_SELF_CALLS=observe was set and left on, which on a single node
+  # changes nothing but is still a setting to take back out.
+  - name: sandboxd.node-self-calls
+    interval: 30s
+    rules:
+      - alert: SandboxdNodeSelfCallRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_api_node_unforwarded_refused_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_api_node_unforwarded_refused_total unless max_over_time(aerolvm_api_node_unforwarded_refused_total[5m] offset 5m))
+        for: 0m
+        labels:
+          severity: critical
+          component: node-self-calls
+        annotations:
+          summary: "a node called a route no node calls as itself"
+          description: "{{ $labels.instance }} refused a call on {{ $labels.key }} in the last 5 minutes. A cluster node made it with its own certificate and no caller's request behind it. Nothing ran. Either a node runs a release that makes a call this release does not list, or something other than sandboxd used a node's certificate. The node's log names the calling node."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-call-refused-sandboxdnodeselfcallrefused"
+      - alert: SandboxdNodeSelfCallObserved
+        expr: |
+          sum by (instance, key) (increase(aerolvm_api_node_unforwarded_observed_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_api_node_unforwarded_observed_total unless max_over_time(aerolvm_api_node_unforwarded_observed_total[5m] offset 5m))
+        for: 0m
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "observe mode let through a node call that enforce refuses"
+          description: "{{ $labels.instance }} runs with SB_NODE_SELF_CALLS=observe and let a node's own call on {{ $labels.key }} through in the last 5 minutes. Under enforce, the default, it would be refused. Find which release makes the call before you go back to enforce."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-call-let-through-sandboxdnodeselfcallobserved"
+      - alert: SandboxdNodeSelfCallsObserveOn
+        expr: max by (instance) (aerolvm_api_node_self_calls_observe) == 1
+        for: 1h
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "a node has run with SB_NODE_SELF_CALLS=observe for an hour"
+          description: "{{ $labels.instance }} lets every node call every customer route as itself, and only counts the calls it would refuse. Observe is a short fix-forward tool, not a setting to keep. Set SB_NODE_SELF_CALLS back to enforce once the release that needed it is fixed."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#observe-mode-left-on-sandboxdnodeselfcallsobserveon"
+      - alert: SandboxdNodeUnlistedCallSent
+        expr: |
+          sum by (instance, key) (increase(aerolvm_cluster_node_unlisted_calls_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_cluster_node_unlisted_calls_total unless max_over_time(aerolvm_cluster_node_unlisted_calls_total[5m] offset 5m))
+        for: 0m
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "a node sent a peer a call that peers refuse"
+          description: "{{ $labels.instance }} sent a peer {{ $labels.key }} as itself, with no caller's request behind it, in the last 5 minutes. Peers on this release refuse that call. Peers on an older release still serve it, so it starts to fail when they upgrade. It is a bug in the release: report it with the route."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-sends-a-call-peers-refuse-sandboxdnodeunlistedcallsent"

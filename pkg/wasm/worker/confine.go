@@ -140,6 +140,9 @@ func SetConfineGate(gate func() error) {
 type spawnSpec struct {
 	// cacheDir is the owner's compile cache (WithCompileCache).
 	cacheDir string
+	// cacheOnStart makes the compile cache when the supervisor next starts
+	// the worker (WithCompileCacheOnStart); nil once it is made.
+	cacheOnStart *cacheOnStart
 	// spillLabel names the worker's audit spill folder (WithSpillLabel).
 	spillLabel string
 	// rootOnly keeps the worker root (WithoutConfinement).
@@ -171,7 +174,39 @@ func withSpec(ctx context.Context, s spawnSpec) context.Context {
 func WithCompileCache(ctx context.Context, dir string) context.Context {
 	s := specFrom(ctx)
 	s.cacheDir = strings.TrimSpace(dir)
+	s.cacheOnStart = nil
 	return withSpec(ctx, s)
+}
+
+// cacheOnStart is a compile cache made only when the worker is started
+// (WithCompileCacheOnStart). A pointer, so a spec stays comparable.
+type cacheOnStart struct{ prepare func() string }
+
+// WithCompileCacheOnStart is WithCompileCache for a worker that already
+// runs and may never be started again: one boot adoption takes over
+// (Supervisor.Adopt, #2382). prepare makes the cache and returns its
+// folder, "" when it cannot. The supervisor calls it only when it starts
+// the worker again (a crash respawn), just before the start and outside
+// its lock, so taking over a node's workers at boot does no cache work
+// for any of them.
+func WithCompileCacheOnStart(ctx context.Context, prepare func() string) context.Context {
+	s := specFrom(ctx)
+	s.cacheDir, s.cacheOnStart = "", nil
+	if prepare != nil {
+		s.cacheOnStart = &cacheOnStart{prepare: prepare}
+	}
+	return withSpec(ctx, s)
+}
+
+// readyToStart makes the compile cache of a spec that has it made at the
+// start (WithCompileCacheOnStart), so the start, and the spec kept for
+// the next one, name the folder.
+func (s spawnSpec) readyToStart() spawnSpec {
+	if s.cacheOnStart != nil {
+		s.cacheDir = strings.TrimSpace(s.cacheOnStart.prepare())
+		s.cacheOnStart = nil
+	}
+	return s
 }
 
 // WithSpillLabel names the audit spill folder of the worker started under
@@ -260,6 +295,8 @@ func privateSpill(env []string, label string, c Confinement) []string {
 	if err := os.Lchown(dir, c.UID, c.GID); err != nil {
 		return out
 	}
+	// A stop file an earlier worker left must not be read as this one's.
+	clearWorkerStopFiles(dir)
 	return append(out, spillEnv+"="+dir)
 }
 
@@ -289,9 +326,10 @@ var ErrNoSpillRoot = errors.New("no worker audit spill folder (SB_AUDIT_SPILL_DI
 // and cannot open the one above. (Workers are also not dumpable, so none
 // can take another's descriptors through /proc.)
 //
-// A folder there that is not this sandboxd's, such as one privilege mode
-// single gave the worker's user before the node switched to split, is
-// refused, never taken over (#2274).
+// A folder there that is not this sandboxd's is refused, never taken
+// over. Privilege mode single gives each folder to the worker's user; on a
+// VM switched to split, the agent-folders walk gives such a folder this
+// layout before sandboxd starts (internal/rootd shareWasmSpill, #2274).
 func SharedSpillFolder(label string, gid int) error {
 	root := strings.TrimSpace(os.Getenv(spillEnv))
 	if root == "" {
@@ -320,6 +358,8 @@ func SharedSpillFolder(label string, gid int) error {
 	if err := os.Lchown(dir, -1, gid); err != nil {
 		return err
 	}
+	// A stop file an earlier worker left must not be read as this one's.
+	clearWorkerStopFiles(dir)
 	return os.Chmod(dir, 0o770)
 }
 
@@ -336,6 +376,9 @@ func RemoveSpillFolder(label string) {
 	}
 	dir := filepath.Join(root, label)
 	retired := filepath.Join(root, auditlog.WorkerSpillRetiredPrefix+label)
+	// Stop read the stop file already, if it was the worker's to read
+	// (readStopState); the fixed names only, never a walk.
+	clearWorkerStopFiles(dir)
 	if _, err := os.Lstat(filepath.Join(dir, auditlog.SpillFileName)); err == nil {
 		_ = os.Rename(dir, retired)
 		return
@@ -401,6 +444,9 @@ type workerServer interface {
 	// prepare builds what the worker reads before it drops: the dial
 	// mediator, which reads the operator file and its credentials.
 	prepare()
+	// refuseEgress makes the mediator refuse every new connection: the
+	// worker is stopping (stop.go).
+	refuseEgress()
 }
 
 func (s *Server) prepare() {
@@ -439,6 +485,7 @@ func runWorker(socketPath string, srv workerServer) error {
 	defer srv.close()
 	openWorkerDirs()
 	srv.prepare()
+	defer watchStopSignal(srv)()
 	if err := confineFromEnv(); err != nil {
 		return err
 	}

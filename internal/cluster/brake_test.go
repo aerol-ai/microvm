@@ -66,20 +66,34 @@ func newBrakeCell(t *testing.T, workers int, link bool, mutate func(*config.Conf
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
 	}
+	b := &brakeCell{t: t, rec: &brakeTestRecorder{}}
+	var opts []Option
+	if link {
+		// The witness runs on the test's clock. New builds the link around
+		// it before it starts the loops that read it (c.link and the
+		// witness's clock have no lock).
+		b.at.Store(brakeT0.UnixNano())
+		b.w = newLinkWitness()
+		b.w.now = func() time.Time { return time.Unix(0, b.at.Load()) }
+		opts = append(opts, withLinkWitness(b.w))
+	}
 	c, cleanup := newTestClusterWithCfg(t, fmt.Sprintf("ldr-brake-%d", time.Now().UnixNano()%1e6), true, nil, func(cfg *config.Config) {
 		cfg.ClusterDeadOwnerGrace = brakeTestGrace
 		cfg.ClusterBrake = link // as config.Load sets it on an orchestrator node with the link
 		cfg.ClusterBrakeWindow = time.Hour
+		if link {
+			cfg.ClusterLinkListenAddr = "127.0.0.1:0"
+		}
 		if mutate != nil {
 			mutate(cfg)
 		}
-	})
+	}, opts...)
 	t.Cleanup(cleanup)
+	b.c = c
 	waitForLeader(t, c, 10*time.Second)
 	if c.deadOwnerLoopStop != nil {
 		c.deadOwnerLoopStop() // the test drives each tick
 	}
-	b := &brakeCell{t: t, c: c, rec: &brakeTestRecorder{}}
 	c.AttachRecreator(b.rec)
 
 	self, _ := c.gossip.lookupMember(c.nodeID)
@@ -101,13 +115,7 @@ func newBrakeCell(t *testing.T, workers int, link bool, mutate func(*config.Conf
 	index := c.gossip.currentMemberIndex()
 	index.selfID, index.denied = c.nodeID, c.fsm.isNodeDenied
 	if link {
-		b.at.Store(brakeT0.UnixNano())
-		b.w = newLinkWitness()
-		b.w.now = func() time.Time { return time.Unix(0, b.at.Load()) }
-		b.w.removed = c.nodeRemoved // as newOrchestratorLink wires it
 		// No gateway links to this server: a delete ends no session.
-		c.link = &orchestratorLink{witness: b.w, server: &LinkServer{reg: newLinkRegistry()}}
-		t.Cleanup(func() { c.link = nil }) // runs before cleanup: Close would close a link server that never served
 		// A remote cell writes action-log events from its first active
 		// version on (#2182).
 		writeActiveVersionForTest(t, c)

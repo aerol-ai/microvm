@@ -74,9 +74,8 @@ type wasmHosts struct {
 	// dropSafe is hostproc.CheckDropSafe; tests stand it in.
 	dropSafe func() error
 	// spillWarned keeps "no audit spill folder" to one warning per helper
-	// process. Where the helper can never see the folders (a Kubernetes
-	// split pod, #2273) every worker start would log it again; later ones
-	// log at debug level. The loss itself is counted by the ingest
+	// process. Where it can open none (a spill root it refuses) every
+	// worker start would log it again; later ones log at debug level. The loss itself is counted by the ingest
 	// (SandboxdAuditEgressRecordsLost), not by this log.
 	spillWarned atomic.Bool
 	// logger is slog.Default() unless a test sets it.

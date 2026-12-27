@@ -23,6 +23,9 @@ type fakeSecretAPI struct {
 	puts    []map[string]any
 	code    int // when set, every call answers it
 	auth    []string
+	// path is the object's path; empty: the signer Secret's. The gateway
+	// root ConfigMap's tests use the same fake (configmaps_test.go).
+	path string
 }
 
 func (f *fakeSecretAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -33,7 +36,11 @@ func (f *fakeSecretAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"kind":"Status","code":`+strconv.Itoa(f.code)+`}`, f.code)
 		return
 	}
-	if r.URL.EscapedPath() != "/api/v1/namespaces/aerolvm/secrets/t-gateway-signer" {
+	path := f.path
+	if path == "" {
+		path = "/api/v1/namespaces/aerolvm/secrets/t-gateway-signer"
+	}
+	if r.URL.EscapedPath() != path {
 		http.Error(w, "no route", http.StatusNotFound)
 		return
 	}

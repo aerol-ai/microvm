@@ -23,12 +23,6 @@ import (
 	"github.com/aerol-ai/microvm/pkg/wasmmod"
 )
 
-// workerAuditCapabilityTTL spans long-lived and passivated WASM sandboxes.
-// Capabilities remain bound to one sandbox and are invalidated fleet-wide on
-// daemon restart because the signing key is generated per daemon boot unless
-// an operator explicitly supplies one.
-const workerAuditCapabilityTTL = 365 * 24 * time.Hour
-
 // wireWasmRuntime constructs the WASM driver and optional warm pool. The returned
 // pool is non-nil only when SB_WASM_POOL_ENABLED=true; the caller should Close
 // it on daemon shutdown.
@@ -136,10 +130,14 @@ func wireWasmRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger
 		driver.SetWorkerCgroup(workerCgroup)
 	}
 	driver.SetModuleResolver(resolver)
+	// A worker that ends without writing the egress records it held leaves
+	// a mark under each sandbox it served (#2335).
+	driver.SetWorkerGapRecorder(svc.NoteWasmWorkerGap)
+	// The marks owed for ends the limit skipped are written before the
+	// log closes, not lost with the daemon (#2057).
+	svc.BeforeAuditSinkClose(func() { wasmGapMarksAtClose(svc, driver) })
 	driver.SetWorkerSupervisor(supervisor)
-	driver.SetAuditCapabilityIssuer(func(sandboxID string) (string, string, error) {
-		return svc.IssueEgressAuditCapabilityForSandbox(sandboxID, workerAuditCapabilityTTL)
-	})
+	wireWasmAuditCapabilities(driver, svc)
 	// Resident-module host (compile-once/instantiate-many): opt-in, default off.
 	// A second supervisor owns the shared host processes so their lifecycle is
 	// independent of per-sandbox workers. Wired only when enabled — otherwise the
@@ -277,6 +275,9 @@ func wireWasmRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger
 	if wasmWiringTestHook != nil {
 		wasmWiringTestHook(resolver)
 	}
+	if wasmDriverTestHook != nil {
+		wasmDriverTestHook(driver)
+	}
 	return pool
 }
 
@@ -287,13 +288,48 @@ const wasmWorkerCgroup = "aerolvm-wasm"
 // wasmBootAdopter is what boot adoption needs from the WASM driver.
 type wasmBootAdopter interface {
 	AdoptWorkers(ctx context.Context) wasmruntime.AdoptReport
+	RunAuditCapabilityRefresh(ctx context.Context)
+}
+
+// wasmAuditCapabilities is what the egress audit capability wiring needs
+// from the WASM driver.
+type wasmAuditCapabilities interface {
+	SetAuditCapabilityIssuer(func(sandboxID string, ttl time.Duration) (string, string, error))
+	AuditCapabilityCounts() (expiring, legacy int)
+}
+
+// wireWasmAuditCapabilities hands the driver the capability mint. Each
+// worker's egress audit capability is bound to its sandbox and signed by
+// the node's ingest key, which survives a restart (beside the state DB, or
+// SB_AUDIT_INGEST_TOKEN). The driver picks its lifetime, 30 days, and
+// hands running sandboxes a new one before it runs out and after the key
+// changes (internal/runtime/wasm audit_refresh.go, #2059).
+func wireWasmAuditCapabilities(driver wasmAuditCapabilities, svc *service.Service) {
+	driver.SetAuditCapabilityIssuer(svc.IssueEgressAuditCapabilityForSandbox)
+	if expvar.Get("aerolvm_wasm_audit_capability_expiring") == nil {
+		// Running sandboxes whose capability runs out within a week (the
+		// daily refresh has failed for a week), or that hold none this
+		// sandboxd handed them after its first pass (an adopted sandbox
+		// whose hand-over keeps failing). SandboxdWasmAuditCapabilityExpiring.
+		expvar.Publish("aerolvm_wasm_audit_capability_expiring", expvar.Func(func() any {
+			expiring, _ := driver.AuditCapabilityCounts()
+			return expiring
+		}))
+		// Running sandboxes on workers from before set_audit_binding.
+		expvar.Publish("aerolvm_wasm_audit_capability_legacy_workers", expvar.Func(func() any {
+			_, legacy := driver.AuditCapabilityCounts()
+			return legacy
+		}))
+	}
 }
 
 // adoptRunningWasm takes over the workers left in the workers' cgroup, then
 // the started sandboxes they hold (service.AdoptWasmSandboxes). Time on the
 // boot path: one cgroup read, one local RPC per surviving worker and per
 // running WASM sandbox; a restore (worker gone, /work kept) costs one
-// instantiate.
+// instantiate. A worker no sandbox claimed is stopped (up to 3 s each);
+// one not on a sandbox's own socket (a warm slot) is first asked which
+// sandbox it held, for its mark (#2382), in at most 500 ms.
 func adoptRunningWasm(ctx context.Context, driver wasmBootAdopter, svc *service.Service, logger *slog.Logger) {
 	start := time.Now()
 	workers := driver.AdoptWorkers(ctx)
@@ -304,6 +340,11 @@ func adoptRunningWasm(ctx context.Context, driver wasmBootAdopter, svc *service.
 			"adopted", sandboxes.Adopted, "restored", sandboxes.Restored, "lost", sandboxes.Lost,
 			"took", time.Since(start).String())
 	}
+	// After adoption: the first pass hands each adopted sandbox a capability
+	// of the current ingest key and lifetime, and learns which workers
+	// predate set_audit_binding (#2059). In the background, so boot does
+	// not wait on workers; nothing the pass does restarts a guest.
+	go driver.RunAuditCapabilityRefresh(ctx)
 }
 
 // warmPoolEffectivelyEnabled reports whether the per-sandbox WASM warm pool
@@ -333,6 +374,19 @@ func effectiveWasmCompileCacheDir(cfg config.Config) string {
 // wasmWiringTestHook is invoked at the end of wireWasmRuntime so tests can
 // exercise the wired resolver without exporting it from service.
 var wasmWiringTestHook func(*wasmmod.ModuleResolver)
+
+// wasmGapMarksAtClose writes the marks the driver still owes, in durable
+// batches (service.Service.NoteWasmWorkerGaps). A var so a test can see the
+// close hook run: nothing else would notice the hook gone, as only the
+// marks owed at the close would be lost.
+var wasmGapMarksAtClose = func(svc *service.Service, driver *wasmruntime.Driver) {
+	svc.NoteWasmWorkerGaps(driver.TakeWorkerGapMarks())
+}
+
+// wasmDriverTestHook is invoked with the wired driver, so a test can check
+// what only this wiring sets: where a worker's undrained end is marked
+// (#2335). Nothing else would notice that line gone.
+var wasmDriverTestHook func(*wasmruntime.Driver)
 
 // seedStandardModules resolves each reserved keyword to its content digest +
 // path and registers it as a warm-pool refill target, so the standard runtimes

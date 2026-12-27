@@ -456,6 +456,9 @@ func TestInjectFiles_ReplaceExisting(t *testing.T) {
 	})
 
 	t.Run("a link that cannot be removed fails the build", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root may remove an entry from a read-only folder")
+		}
 		root := t.TempDir()
 		etc := filepath.Join(root, "etc")
 		if err := os.MkdirAll(etc, 0o755); err != nil {
@@ -683,6 +686,17 @@ func TestInjectFiles_ValidationAndDefaults(t *testing.T) {
 	if err := injectFiles(root, []InjectFile{{HostPath: missing, GuestPath: "/bin/missing", Mode: 0o755}}); err == nil {
 		t.Fatal("expected error for unreadable HostPath")
 	}
+
+	// The writes go through the rootfs opened as an os.Root, so a rootfs
+	// that is not there fails at once; with nothing to write it is never
+	// opened.
+	noRoot := filepath.Join(t.TempDir(), "no-rootfs")
+	if err := injectFiles(noRoot, []InjectFile{{Content: []byte("x"), GuestPath: "/etc/x"}}); err == nil || !strings.Contains(err.Error(), "oci: inject rootfs "+noRoot) {
+		t.Fatalf("injectFiles on a missing rootfs = %v, want an inject rootfs error", err)
+	}
+	if err := injectFiles(noRoot, nil); err != nil {
+		t.Fatalf("injectFiles with nothing to write = %v", err)
+	}
 }
 
 func TestInjectFiles_ParentNotDirectory(t *testing.T) {
@@ -711,6 +725,27 @@ func TestInjectFiles_DestinationIsDirectory(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error when destination path is a directory")
+	}
+}
+
+// TestEntryKind: the refusal names what the image had at the path, devices
+// included (a test cannot make a device node without root).
+func TestEntryKind(t *testing.T) {
+	for _, tc := range []struct {
+		mode os.FileMode
+		want string
+	}{
+		{os.ModeSymlink | 0o777, "a symlink"},
+		{os.ModeDir | 0o755, "a directory"},
+		{os.ModeNamedPipe | 0o644, "a named pipe (FIFO)"},
+		{os.ModeSocket | 0o755, "a socket"},
+		{os.ModeDevice | os.ModeCharDevice | 0o666, "a character device"},
+		{os.ModeDevice | 0o660, "a block device"},
+		{os.ModeIrregular, "an irregular file"},
+	} {
+		if got := entryKind(tc.mode); got != tc.want {
+			t.Errorf("entryKind(%v) = %q, want %q", tc.mode, got, tc.want)
+		}
 	}
 }
 
@@ -749,6 +784,9 @@ func TestBuild_WorkDirErrors(t *testing.T) {
 	})
 
 	t.Run("mkdtemp fails", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root may make a folder in a read-only folder")
+		}
 		work := filepath.Join(t.TempDir(), "nowrite")
 		if err := os.Mkdir(work, 0o555); err != nil {
 			t.Fatal(err)
@@ -774,6 +812,9 @@ func TestRunMkfs_MissingRootfs(t *testing.T) {
 }
 
 func TestExt4SizeMiB_WalkError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may read a folder with no permissions")
+	}
 	src := filepath.Join(t.TempDir(), "root")
 	sub := filepath.Join(src, "blocked")
 	if err := os.MkdirAll(sub, 0o755); err != nil {

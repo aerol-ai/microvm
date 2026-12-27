@@ -134,6 +134,7 @@ var fleetTicketRoutes = map[string]string{
 	"POST /v1/cluster/join-tokens":                "cluster.server-join-token",
 	"POST /v1/tokens":                             "cluster.enrollment-credential",
 	"DELETE /v1/tokens/{id}":                      "cluster.enrollment-credential-revoke",
+	"GET /v1/tokens/{id}":                         "cluster.enrollment-credential-status",
 	"DELETE /v1/cluster/nodes/{id}":               "server.delete",
 	"POST /v1/cluster/nodes/{id}/gone":            "server.gone",
 	"DELETE /v1/cluster/members/{id}":             "server.remove",
@@ -191,6 +192,11 @@ var ticketReadRoutes = []string{
 	// customer approved stays at their gateways.
 	"GET /v1/cluster/signin/proposals",
 	"GET /v1/cluster/signin/file",
+	// One enrollment credential's times, its first use above all, so the
+	// fleet manager revokes an old credential only once its replacement
+	// worked (#2309). Never a secret or a hash, and never another role's
+	// token: the handler checks the role again.
+	"GET /v1/tokens/{id}",
 }
 
 // enrollmentRoutes are the routes a remote cell's operator calls with the
@@ -222,6 +228,83 @@ var enrollmentRoutes = []string{
 	"POST /v1/cluster/nodes/{id}/upgrade-prepare",
 	"POST /v1/cluster/sub-ca-renewal/certificate",
 	"POST /v1/cluster/upgrade/operator",
+	// Its own successor and nothing else (#2300): same role and team, no
+	// longer a life.
+	"POST /v1/tokens/renew",
+}
+
+// nodeSelfCallRoutes are the customer routes a node calls as itself, with
+// its certificate and no forward marker (#2015): the rows that name Peer
+// next to Customer (routetable selfCall). A node with no marker is refused
+// every other customer route (apihttp node_self_calls.go), so adding to
+// this list lets every node's certificate reach the route that way, after
+// its role's grant: a decision a reviewer must see here, with the call that
+// needs it. internal/cluster's TestNodeSelfCallPathsGuard ties each entry
+// to a path the cluster's code sends.
+var nodeSelfCallRoutes = []string{
+	"DELETE /v1/cluster/members/{id}", // Agent.RemoveMember (its own id); a follower to the leader
+	"DELETE /v1/cluster/nodes/{id}",   // a follower sends the delete to the leader (forwardDeleteNodeToLeader)
+	"GET /v1/capacity",                // a server's capacity-lease loop reads each owner
+	"GET /v1/cluster/leader",          // Agent.Leader
+	"GET /v1/cluster/members",         // Agent.Members
+	"GET /v1/cluster/nodes/{id}",      // Agent.NodeDetail (its own id)
+}
+
+// nodeGrantForwardsOnly are the routes whose node grant serves a call that
+// always reaches the route as a forward, with the marker, so they are not
+// on nodeSelfCallRoutes. Every route with a node grant is on one list or
+// the other.
+var nodeGrantForwardsOnly = map[string]string{
+	"GET /v1/sandboxes/{id}":                "the SSH gateway reads the row through its own node's API, which forwards it to the owner (pkg/sshgateway forward.go)",
+	"/v1/sandboxes/{id}/sessions":           "SSH-bridged sessions, forwarded to the owner with the gateway's marker",
+	"/v1/sandboxes/{id}/sessions/{path...}": "SSH-bridged sessions, forwarded to the owner with the gateway's marker",
+}
+
+// The self-call list (#2015): the customer rows that name Peer are exactly
+// nodeSelfCallRoutes, each a registered route that is not cluster.internal,
+// and every route that grants node certificates something is on it or is
+// reached only by a forward.
+func TestNodeSelfCallRoutes(t *testing.T) {
+	perms := map[string]string{}
+	grants := map[string]bool{}
+	for _, s := range routeTableConfigs() {
+		for pattern, h := range registeredRoutes(t, s) {
+			if rh, ok := apihttp.RouteOf(h); ok {
+				perms[pattern] = rh.PermissionTag()
+				if rh.NodeGrant() != nil {
+					grants[pattern] = true
+				}
+			}
+		}
+	}
+	var got []string
+	for _, p := range routetable.Patterns(routetable.API) {
+		if row, _ := routetable.Lookup(routetable.API, p); row.Allows(routetable.Peer) && row.Allows(routetable.Customer) {
+			got = append(got, p)
+		}
+	}
+	if !slices.Equal(got, nodeSelfCallRoutes) {
+		t.Errorf("self-call rows = %v, want %v", got, nodeSelfCallRoutes)
+	}
+	for _, p := range nodeSelfCallRoutes {
+		switch perm, ok := perms[p]; {
+		case !ok:
+			t.Errorf("self-call %s is not a registered Route", p)
+		case perm == string(controlplane.PermClusterInternal) || perm == "public":
+			t.Errorf("self-call %s is %s: the list holds customer routes only", p, perm)
+		}
+	}
+	for p := range grants {
+		_, forwards := nodeGrantForwardsOnly[p]
+		if listed := slices.Contains(nodeSelfCallRoutes, p); listed == forwards {
+			t.Errorf("%s grants node certificates: put it on nodeSelfCallRoutes (a node calls it as itself) or nodeGrantForwardsOnly (only a forward reaches it), one of them", p)
+		}
+	}
+	for p, why := range nodeGrantForwardsOnly {
+		if !grants[p] || why == "" {
+			t.Errorf("nodeGrantForwardsOnly names %s, which grants node certificates nothing, or says nothing", p)
+		}
+	}
 }
 
 // TestRouteTableRules holds the columns to the rules the plan sets, read
@@ -369,8 +452,10 @@ func TestRouteTableRules(t *testing.T) {
 				t.Errorf("%q (cluster.internal) is a peer route: Peer, and Orchestrator only on the allow-list", pattern)
 			}
 		default:
-			if row.Allows(routetable.Anyone|routetable.Peer|routetable.Orchestrator) || !row.Allows(routetable.Customer) {
-				t.Errorf("%q (%s) is the customer's: its row's callers are Customer, maybe with FleetTicket", pattern, perm)
+			// Peer too only where a node calls it as itself (#2015).
+			if row.Allows(routetable.Anyone|routetable.Orchestrator) || !row.Allows(routetable.Customer) ||
+				row.Allows(routetable.Peer) != slices.Contains(nodeSelfCallRoutes, pattern) {
+				t.Errorf("%q (%s) is the customer's: its row's callers are Customer, maybe with FleetTicket, and Peer only on nodeSelfCallRoutes", pattern, perm)
 			}
 		}
 		// Exec, files, sessions, env and audit events are sandbox data by

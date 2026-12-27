@@ -27,6 +27,9 @@ type fakeAPI struct {
 	code    int // when set, every call answers it
 	putCode int // when set, every PUT answers it
 	onPut   func()
+	// onCall runs first on every call, outside mu, so it may block (a
+	// hung API server) without holding up the test's own f.set.
+	onCall func(method string)
 }
 
 func (f *fakeAPI) object() map[string]any {
@@ -44,6 +47,12 @@ func (f *fakeAPI) object() map[string]any {
 }
 
 func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	onCall := f.onCall
+	f.mu.Unlock()
+	if onCall != nil {
+		onCall(r.Method)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch {
@@ -207,7 +216,7 @@ func TestStoreNeverReadsUnreadableAsEmpty(t *testing.T) {
 func TestStoreNewerState(t *testing.T) {
 	ctx := context.Background()
 	ring := dataRing(t)
-	plain := fmt.Sprintf(`{"version":%d,"generation":3,"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"future":{}}`, StateVersion+1)
+	plain := fmt.Sprintf(`{"version":%d,"generation":3,"root":{"seed":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg=","created":1800000000},"token_keys":[{"id":1073741826,"seed":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=","created":1800000000}],"future":{}}`, StateVersion+1)
 	sealed, err := ring.EncryptWithAAD([]byte(plain), stateAAD("aerolvm/t-gateway-signer"))
 	if err != nil {
 		t.Fatal(err)

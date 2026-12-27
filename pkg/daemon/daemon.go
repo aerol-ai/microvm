@@ -31,6 +31,7 @@ import (
 	cntr "github.com/aerol-ai/microvm/internal/runtime/containerd"
 	fcruntime "github.com/aerol-ai/microvm/internal/runtime/firecracker"
 	isolateruntime "github.com/aerol-ai/microvm/internal/runtime/isolate"
+	"github.com/aerol-ai/microvm/internal/runtime/resolvconf"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/internal/version"
@@ -101,6 +102,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	dropAuditIngestKeysFromEnv()
+	// Before the first line that may be DEBUG (log_level.go).
+	applyLogLevel(cfg.LogLevel, logger)
+	// Before the API serves (node_self_calls_wiring.go).
+	applyNodeSelfCalls(cfg, logger)
 	// First, before any slow boot step: the watchdog reads "booting" from
 	// here on instead of "connection refused" (liveness.go).
 	live := startLiveness(cfg.LivenessSocket, logger)
@@ -258,6 +264,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		netrules.WarnIfLegacyIptables(cfg.NetrulesBackend, logger)
 	}
 	logNetworkPolicyEnforcement(logger, cfg, rules.Enabled() || (split && cfg.EnableNetworkRules))
+	logSandboxDNS(logger, resolvconf.HostSources)
 	if prepareBlockSets(rules, netrules.ChainDockerUser, logger) {
 		defer startBlockSetReassert(ctx, rules, logger)()
 	}
@@ -513,6 +520,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// Wire the managed create-gate. Under Noop() this is the allow-all admitter,
 	// so the open-source build never gates a create.
 	svc.SetFleetAdmitter(cp.Admitter)
+	// The enrollment credential's renewal seam (#2300). Under Noop() it
+	// allows every renewal.
+	svc.SetCredentialRenewal(cp.CredentialRenewal)
 	dockerWarmPool := wireDockerWarmPool(ctx, cfg, logger, dockerClient, admitter)
 	if dockerWarmPool != nil {
 		defer func() { drainDockerWarmPool(dockerWarmPool, logger) }()
@@ -1154,6 +1164,10 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// cannot confirm it still owns them (ownership_lease.go). A no-op
 		// outside cluster mode.
 		svc.StartOwnershipLease(ctx)
+		// Stops this worker's sandboxes and refuses new ones once the
+		// cell deleted the node (self_delete_fence.go, #2010). A no-op
+		// outside cluster mode.
+		svc.StartSelfDeleteFence(ctx)
 		// Ends the restore holds a reset of the cell id put on this
 		// worker's sandboxes, once the restored cell is proved to still
 		// place each one here (restore_holds.go). A no-op outside cluster
@@ -1578,6 +1592,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// the last batch of route changes is not silently dropped. No-op on
 	// nodes that never started the coalescer.
 	svc.StopCaddyCoalescer()
+	// The audit ingest goes before the writer: its in-flight posts finish
+	// their durable writes, and no post meets a shut sink. A worker that
+	// posts later gets no answer and spills, as during any restart.
+	// Idempotent with the deferred stop.
+	svc.StopAuditIngestServer()
 	// Flush/stop the secret-audit writer after HTTP is down so in-flight
 	// request Emits have finished. Idempotent with the deferred close.
 	svc.CloseSecretAuditSink()

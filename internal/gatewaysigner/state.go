@@ -7,7 +7,7 @@
 // sandbox tokens must not: whoever holds them can call exec in any
 // sandbox. So the gateways make the keys and keep them here. Nothing in
 // this state ever crosses the link, not even sealed; only the public
-// halves do, each signed by the data ring (pkg/signedkey).
+// halves do, each signed by the gateways' root (RootKey, pkg/signedkey).
 //
 // The Secret alone would put the keys in reach of anyone who can read
 // Secrets in that namespace, so the state is also sealed by the data ring:
@@ -33,6 +33,10 @@
 // account trusts through the JWKS. Whoever holds them can act as any
 // sandbox in that account, so they move off the orchestrator too.
 //
+// Version 5 adds the root (#2004): the key that signs the key sets'
+// entries and the revoked-token lists. Before it the data ring signed
+// them, and every worker holds the data ring.
+//
 // Version 4 adds the revoked list's change log (Phase 4i part 3b). Each
 // write that adds to the list gives it a new version, so a data node
 // asks only for the tokens added since the version it holds, and a
@@ -48,12 +52,15 @@ package gatewaysigner
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cloudidentity"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
@@ -65,8 +72,8 @@ import (
 // StateVersion is the state layout this build writes. A newer build may
 // add fields under a higher version; this build still reads that state and
 // signs with it, but never writes over it (Store.Save), so it cannot drop
-// what it does not know. A version 1, 2 or 3 state is read as it is and
-// written back as version 4.
+// what it does not know. A version 1 to 4 state is read as it is and
+// written back as version 5, with a root.
 //
 // That holds only while a later version never loosens a rule Validate runs
 // here (more approval keys, a longer list): this build checks a newer
@@ -74,7 +81,7 @@ import (
 // which also stops this gateway signing sandbox tokens until it is
 // upgraded. So a later version adds fields and tightens rules, never
 // loosens one.
-const StateVersion = 4
+const StateVersion = 5
 
 // IdentitySeal is the Seal of every identity key record in a state. The
 // record's SealedPrivate is the key's PKCS#8 DER with no seal of its own:
@@ -185,6 +192,62 @@ type TokenKey struct {
 	NotAfter int64 `json:"not_after,omitempty"`
 }
 
+// RootKey is the key that signs the cell's key sets: every published
+// entry (pkg/signedkey) and every revoked-token list (#2004). Only the
+// gateways hold it: it lives in this Secret, which only their account may
+// read. Workers check entries with its public half, which the gateways
+// publish to the root ConfigMap (RootMap) and the workers mount. Before
+// #2004 the data ring signed them, and every node that holds the ring
+// (every worker) could make a key-set entry of its own.
+type RootKey struct {
+	// Seed is the Ed25519 seed: the private key.
+	Seed []byte `json:"seed"`
+	// Created is when it was made, Unix seconds.
+	Created int64 `json:"created"`
+}
+
+// String is the root without its seed.
+func (k RootKey) String() string { return fmt.Sprintf("{created:%d}", k.Created) }
+
+// GoString is String, for %#v.
+func (k RootKey) GoString() string { return k.String() }
+
+// LogValue is the root without its seed.
+func (k RootKey) LogValue() slog.Value {
+	return slog.GroupValue(slog.Int64("created", k.Created))
+}
+
+// signer is the root's private key.
+func (k RootKey) signer() ed25519.PrivateKey { return ed25519.NewKeyFromSeed(k.Seed) }
+
+// Public is the root's public half: what the root ConfigMap lists.
+func (k RootKey) Public() ed25519.PublicKey {
+	return k.signer().Public().(ed25519.PublicKey)
+}
+
+// newRoot is a new root, made at now.
+func newRoot(now time.Time, r io.Reader) (*RootKey, error) {
+	seed := make([]byte, ed25519.SeedSize)
+	if _, err := io.ReadFull(r, seed); err != nil {
+		return nil, fmt.Errorf("gateway signer: new root: %w", err)
+	}
+	return &RootKey{Seed: seed, Created: now.Unix()}, nil
+}
+
+// withRoot is s with a root: s itself when it has one, else a new one
+// (a state a build before #2004 wrote). added says which.
+func (s State) withRoot(now time.Time, r io.Reader) (State, bool, error) {
+	if s.Root != nil {
+		return s, false, nil
+	}
+	root, err := newRoot(now, r)
+	if err != nil {
+		return State{}, false, err
+	}
+	s.Root = root
+	return s, true, nil
+}
+
 // ApprovalKey is the key that signs API token records and identity-file
 // approvals (pkg/signedkey UseApproval). It has a token key's fields and
 // rules, its id in the same gateways' range, but it is never derived from
@@ -285,6 +348,9 @@ type State struct {
 	// ApprovalRotated is the last approval-key rotation, until the revoked
 	// tokens listed before it leave the list (droppedRetired). Version 4.
 	ApprovalRotated *ApprovalRotated `json:"approval_rotated,omitempty"`
+	// Root signs the key sets (RootKey). Every version 5 state has one; an
+	// older state gets one at its next write. Version 5.
+	Root *RootKey `json:"root,omitempty"`
 }
 
 // ApprovalRotated marks an approval-key rotation (approval.go). Every
@@ -367,7 +433,7 @@ func (s State) LogValue() slog.Value {
 	return slog.GroupValue(slog.Int("version", s.Version), slog.Any("generation", s.Generation),
 		slog.Any("token_key_ids", ids(s.TokenKeys)), slog.Any("approval_key_ids", ids(s.ApprovalKeys)), slog.Int("revoked", len(s.Revoked)),
 		slog.Any("revoked_version", s.RevokedHead().Version), slog.Int("made", len(s.Made)),
-		slog.Any("identity_key_ids", identity), slog.Bool("identity_rekey", s.IdentityRekey))
+		slog.Any("identity_key_ids", identity), slog.Bool("identity_rekey", s.IdentityRekey), slog.Bool("root", s.Root != nil))
 }
 
 // clone is a copy of s that shares nothing a caller may change: the key
@@ -392,6 +458,10 @@ func (s State) clone() State {
 	if s.IdentityKeys != nil {
 		k := s.IdentityKeys.Clone()
 		out.IdentityKeys = &k
+	}
+	if s.Root != nil {
+		r := *s.Root
+		out.Root = &r
 	}
 	return out
 }
@@ -434,6 +504,9 @@ func (s State) Validate() error {
 	}
 	if s.Version < 4 && (len(s.RevokedLog) > 0 || len(s.Made) > 0 || s.ResetPending != 0 || s.ApprovalRotated != nil) {
 		return fmt.Errorf("%w: a version %d state holds version 4 fields", ErrInvalid, s.Version)
+	}
+	if err := s.validateRoot(); err != nil {
+		return err
 	}
 	if err := s.validateIdentity(); err != nil {
 		return err
@@ -494,6 +567,29 @@ func (s State) Validate() error {
 		return fmt.Errorf("%w: an approval-key rotation at generation %d, time %d, in a state at %d", ErrInvalid, r.Generation, r.At, s.Generation)
 	}
 	return validateRevokedLog(s.RevokedLog)
+}
+
+// validateRoot checks the root: none before version 5, one from it on, a
+// seed of the right size that no other key of the state repeats (a root
+// that is also a token key would let a token key's holder sign key-set
+// entries).
+func (s State) validateRoot() error {
+	switch {
+	case s.Version < 5 && s.Root != nil:
+		return fmt.Errorf("%w: a version %d state holds a root", ErrInvalid, s.Version)
+	case s.Version >= 5 && s.Root == nil:
+		return fmt.Errorf("%w: a version %d state with no root", ErrInvalid, s.Version)
+	case s.Root == nil:
+		return nil
+	case len(s.Root.Seed) != ed25519.SeedSize || s.Root.Created <= 0:
+		return fmt.Errorf("%w: a root of %d bytes made at %d", ErrInvalid, len(s.Root.Seed), s.Root.Created)
+	}
+	for _, k := range append(slices.Clone(s.TokenKeys), s.ApprovalKeys...) {
+		if bytes.Equal(k.Seed, s.Root.Seed) {
+			return fmt.Errorf("%w: the root repeats key %d's seed", ErrInvalid, k.ID)
+		}
+	}
+	return nil
 }
 
 // validateMade checks the made list: good ids and expiries, none of them

@@ -5,7 +5,9 @@
 # on a node fires within 15 minutes, though its series is born at 1 where
 # increase() sees no rise; a later one fires through increase(); a flat
 # counter does not. And the gauge alert SandboxdGatewaySignerResetPending
-# (Phase 4i part 3b-4b). alerts_test.go runs them when promtool is on PATH.
+# (Phase 4i part 3b-4b). And SandboxdGatewayRootChanged and
+# SandboxdGatewayRootMissing (#2004). alerts_test.go runs them when
+# promtool is on PATH.
 rule_files:
   - ../sandboxd-alerts.yml
 
@@ -81,7 +83,7 @@ tests:
               key: unverified
             exp_annotations:
               summary: "a node refused the gateways' signed keys (unverified)"
-              description: "w1:8080 refused the gateways' signed key entries or revoked-token list (unverified). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
+              description: "w1:8080 refused the gateways' signed key entries or revoked-token list (unverified). unverified: no gateway root this node pins signed them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a root change (SandboxdGatewayRootChanged) that the node's mount has not caught up with is ruled out."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
       - eval_time: 30m
         alertname: SandboxdGatewayKeysRefused
@@ -106,7 +108,7 @@ tests:
               key: conflict
             exp_annotations:
               summary: "a node refused the gateways' signed keys (conflict)"
-              description: "w2:8080 refused the gateways' signed key entries or revoked-token list (conflict). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
+              description: "w2:8080 refused the gateways' signed key entries or revoked-token list (conflict). unverified: no gateway root this node pins signed them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a root change (SandboxdGatewayRootChanged) that the node's mount has not caught up with is ruled out."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
 
   # SandboxdTokenRecordRefused (Phase 4i). The first refused record on a
@@ -173,7 +175,8 @@ tests:
 
   # SandboxdTokenRecordsUnchecked: a node that has read no approval key or
   # no signed revoked list refuses as an outage. It never pages as a bad
-  # record, and fires only once refusals last five minutes.
+  # record, and fires only for refusals that keep coming for five minutes.
+  # One refusal that is not followed by more (w7) never pages.
   - interval: 1m
     input_series:
       - series: 'aerolvm_token_record_refused_total{instance="w6:8080",job="sandboxd",key="no_revoked_list"}'
@@ -197,16 +200,7 @@ tests:
               key: no_revoked_list
             exp_annotations:
               summary: "a node cannot check API token records (no_revoked_list)"
-              description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
-              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
-          - exp_labels:
-              severity: critical
-              component: key-custody
-              instance: "w7:8080"
-              key: no_keys
-            exp_annotations:
-              summary: "a node cannot check API token records (no_keys)"
-              description: "w7:8080 refused API token records it could not check (no_keys): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+              description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
       - eval_time: 30m
         alertname: SandboxdTokenRecordsUnchecked
@@ -218,8 +212,70 @@ tests:
               key: no_revoked_list
             exp_annotations:
               summary: "a node cannot check API token records (no_revoked_list)"
-              description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+              description: "w6:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+
+  # SandboxdTokenRecordsUnchecked at the chart's 30 s scrape: a new cell's
+  # worker refuses until the kubelet refreshes its mount, then stops. Its
+  # counter is born at the first refusal. A 2-minute burst (w8) and a
+  # 3-minute one (w9) never page. Refusals that keep coming for 7 minutes
+  # (w10) page, and so do a caller's every 90 s (w11), as in an outage.
+  - interval: 30s
+    input_series:
+      - series: 'aerolvm_token_record_refused_total{instance="w8:8080",job="sandboxd",key="no_keys"}'
+        values: '_x10 1+1x4 5x40'
+      - series: 'aerolvm_token_record_refused_total{instance="w9:8080",job="sandboxd",key="no_keys"}'
+        values: '_x10 1+1x6 7x40'
+      - series: 'aerolvm_token_record_refused_total{instance="w10:8080",job="sandboxd",key="no_keys"}'
+        values: '_x10 1+1x14 15x40'
+      - series: 'aerolvm_token_record_refused_total{instance="w11:8080",job="sandboxd",key="no_revoked_list"}'
+        values: '_x10 1 1 1 2 2 2 3 3 3 4 4 4 5 5 5 6 6 6 7x30'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts: []
+      # w10 has refused for 5 minutes and pages; w9's burst does not. A
+      # wider window holds w9's condition true past 10m30s, and it pages
+      # here (#2004 review).
+      - eval_time: 11m
+        alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w10:8080"
+              key: no_keys
+            exp_annotations:
+              summary: "a node cannot check API token records (no_keys)"
+              description: "w10:8080 refused API token records it could not check (no_keys): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+      - eval_time: 12m
+        alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w10:8080"
+              key: no_keys
+            exp_annotations:
+              summary: "a node cannot check API token records (no_keys)"
+              description: "w10:8080 refused API token records it could not check (no_keys): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w11:8080"
+              key: no_revoked_list
+            exp_annotations:
+              summary: "a node cannot check API token records (no_revoked_list)"
+              description: "w11:8080 refused API token records it could not check (no_revoked_list): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+      - eval_time: 20m
+        alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts: []
 
   # The first create refused at the limit on a gateway fires at once, and
   # clears once the series is 15 minutes old. Creates refused for another
@@ -368,4 +424,383 @@ tests:
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset-pending"
       - eval_time: 31m
         alertname: SandboxdGatewaySignerResetPending
+        exp_alerts: []
+
+  # #2004: the first replaced root on a gateway. Its series is born at 1;
+  # it fires at once and clears once the series is 15 minutes old. A
+  # new install's "first" root never fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw1:8080",job="sandboxd",key="replaced"}'
+        values: '_x9 1x30'
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw2:8080",job="sandboxd",key="first"}'
+        values: '_x9 1x30 2x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw1:8080"
+            exp_annotations:
+              summary: "the gateways' root changed"
+              description: "gw1:8080 found a root ConfigMap that held something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote the ConfigMap. If the gateway wrote it back, each node drops every key a root no longer listed signed, and takes the new root's, once its mount holds the new list (up to about 2 minutes). If it could not (aerolvm_gateway_roots{key=\"foreign\"} is above 0: the ConfigMap is immutable, or the gateways may no longer update it), the list stands, and every node that mounts it takes keys any root it lists signed. Find who changed the Secret or the ConfigMap."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
+      - eval_time: 30m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+
+  # A later replaced root fires through increase(); a flat counter does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw3:8080",job="sandboxd",key="replaced"}'
+        values: '1x30 2x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw3:8080"
+            exp_annotations:
+              summary: "the gateways' root changed"
+              description: "gw3:8080 found a root ConfigMap that held something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote the ConfigMap. If the gateway wrote it back, each node drops every key a root no longer listed signed, and takes the new root's, once its mount holds the new list (up to about 2 minutes). If it could not (aerolvm_gateway_roots{key=\"foreign\"} is above 0: the ConfigMap is immutable, or the gateways may no longer update it), the list stands, and every node that mounts it takes keys any root it lists signed. Find who changed the Secret or the ConfigMap."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
+
+  # #2004 review: a root ConfigMap the gateway found foreign and could not
+  # write back pages for as long as the gauge is up, with no write
+  # counted. A gateway whose ConfigMaps are right (0) never fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_roots{instance="gw4:8080",job="sandboxd",key="foreign"}'
+        values: '0x5 1x10 0x20'
+      - series: 'aerolvm_gateway_roots{instance="gw5:8080",job="sandboxd",key="foreign"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw4:8080"
+            exp_annotations:
+              summary: "the gateways' root changed"
+              description: "gw4:8080 found a root ConfigMap that held something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote the ConfigMap. If the gateway wrote it back, each node drops every key a root no longer listed signed, and takes the new root's, once its mount holds the new list (up to about 2 minutes). If it could not (aerolvm_gateway_roots{key=\"foreign\"} is above 0: the ConfigMap is immutable, or the gateways may no longer update it), the list stands, and every node that mounts it takes keys any root it lists signed. Find who changed the Secret or the ConfigMap."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
+      - eval_time: 20m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+
+  # No root pinned: a new install's few minutes do not page; 10 minutes do.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_roots{instance="w1:8080",job="sandboxd",key="pinned"}'
+        values: '0x3 1x40'
+      - series: 'aerolvm_gateway_roots{instance="w2:8080",job="sandboxd",key="pinned"}'
+        values: '1x5 0x30'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SandboxdGatewayRootMissing
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SandboxdGatewayRootMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w2:8080"
+              job: sandboxd
+              key: pinned
+            exp_annotations:
+              summary: "a node pins no gateway root, so it takes no gateway key"
+              description: "w2:8080 has pinned no gateway root for 10 minutes: its mount of the root ConfigMap is empty or unreadable. It takes none of the gateways' signed keys, so sandbox tokens and cloud-identity tokens fail on it. Check that a signer gateway is ready (SandboxdGatewaySignerNotReady) and may update the root ConfigMap in this node's namespace."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-missing"
+
+  # #2004 under #2447: a replaced root paged long ago does not page again
+  # after one failed scrape (gw31: a stale marker at 20m) or a gap in the
+  # scrapes of up to 15 minutes (gw32: 5 missed, gw33: 14 missed). The
+  # instant form, "x unless x offset 15m", paged gw31 at 35m and gw32 and
+  # gw33 at 39m.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw31:8080",job="sandboxd",key="replaced"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw32:8080",job="sandboxd",key="replaced"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_gateway_root_changes_total{instance="gw33:8080",job="sandboxd",key="replaced"}'
+        values: '1x19 _x14 1x60'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+
+  # One failed scrape, and a gap in the scrapes of up to 15 minutes, do
+  # not page again (#2447). The counter is at 1 since long ago, with no
+  # new event. gw21 missed one scrape: Prometheus wrote a stale marker at
+  # 20m. gw22 missed 5 scrapes, and gw23 missed 14, so its samples are 15
+  # minutes apart. An instant lookup 15 minutes back paged gw21 at 35m,
+  # and gw22 and gw23 at 39m: it landed on the stale marker, or more than 5
+  # minutes after the last sample, and found no series.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw21:8080",job="sandboxd",key="wiped"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw22:8080",job="sandboxd",key="wiped"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw23:8080",job="sandboxd",key="wiped"}'
+        values: '1x19 _x14 1x60'
+      - series: 'aerolvm_gateway_keys_refused_total{instance="gw21:8080",job="sandboxd",key="unverified"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_gateway_keys_refused_total{instance="gw22:8080",job="sandboxd",key="unverified"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_gateway_keys_refused_total{instance="gw23:8080",job="sandboxd",key="unverified"}'
+        values: '1x19 _x14 1x60'
+      - series: 'aerolvm_token_record_refused_total{instance="gw21:8080",job="sandboxd",key="unsigned"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_token_record_refused_total{instance="gw22:8080",job="sandboxd",key="unsigned"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_token_record_refused_total{instance="gw23:8080",job="sandboxd",key="unsigned"}'
+        values: '1x19 _x14 1x60'
+      - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw21:8080",job="sandboxd",key="create_limit"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw22:8080",job="sandboxd",key="create_limit"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_gateway_token_creates_refused_total{instance="gw23:8080",job="sandboxd",key="create_limit"}'
+        values: '1x19 _x14 1x60'
+      - series: 'aerolvm_gateway_token_revokes_refused_total{instance="gw21:8080",job="sandboxd",key="list_full"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_gateway_token_revokes_refused_total{instance="gw22:8080",job="sandboxd",key="list_full"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_gateway_token_revokes_refused_total{instance="gw23:8080",job="sandboxd",key="list_full"}'
+        values: '1x19 _x14 1x60'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdGatewayKeysRefused
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdTokenRecordRefused
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdGatewayTokenCreateLimit
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdGatewayRevokedListFull
+        exp_alerts: []
+
+  # Samples more than 15 minutes apart page again, as before #2447: from 30
+  # minutes after the last sample until 15 minutes after they come back.
+  # gw26 has no sample from 20m to 40m (22 minutes between samples): it
+  # pages from 49m to 55m, late and short. gw27 has none from 20m to 50m
+  # (32 minutes, more than twice the window): the full 15 minutes again,
+  # from 51m to 65m.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw26:8080",job="sandboxd",key="wiped"}'
+        values: '1x19 _x21 1x40'
+      - series: 'aerolvm_gateway_signer_resets_total{instance="gw27:8080",job="sandboxd",key="wiped"}'
+        values: '1x19 _x31 1x40'
+    alert_rule_test:
+      - eval_time: 48m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw26:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw26:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 50m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw26:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw26:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 51m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw26:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw26:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+          - exp_labels:
+              component: key-custody
+              instance: "gw27:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw27:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 55m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw26:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw26:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+          - exp_labels:
+              component: key-custody
+              instance: "gw27:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw27:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 56m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw27:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw27:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 65m
+        alertname: SandboxdGatewaySignerReset
+        exp_alerts:
+          - exp_labels:
+              component: key-custody
+              instance: "gw27:8080"
+              key: wiped
+              severity: critical
+            exp_annotations:
+              summary: "a gateway found its signer Secret wiped"
+              description: "gw27:8080 found the gateways' signer Secret wiped: it held less than the keys the cell published. The gateway wrote new keys above them, so sandbox tokens signed before stop working. Only the gateways write that Secret: find who changed it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset"
+      - eval_time: 66m
+        alertname: SandboxdGatewaySignerReset
         exp_alerts: []

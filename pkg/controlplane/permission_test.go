@@ -298,7 +298,8 @@ func TestFleetTicketCanOnlyFleetAdmin(t *testing.T) {
 		t.Fatalf("FleetTicketAccess = %+v", a)
 	}
 	// The one verb each action holds: token.write for the enrollment
-	// credential's two actions, fleet.admin for every other.
+	// credential's make and revoke, token.read for its read, fleet.admin
+	// for every other.
 	for _, tc := range []struct {
 		action string
 		want   Permission
@@ -308,6 +309,7 @@ func TestFleetTicketCanOnlyFleetAdmin(t *testing.T) {
 		{"", PermFleetAdmin},
 		{TicketMakeEnrollmentCredential, PermTokenWrite},
 		{TicketRevokeEnrollmentCredential, PermTokenWrite},
+		{TicketReadEnrollmentCredential, PermTokenRead},
 		{"cluster.enrollment-credential.other", PermFleetAdmin},
 	} {
 		withAction := call

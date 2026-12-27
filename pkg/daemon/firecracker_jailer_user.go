@@ -35,7 +35,9 @@ var (
 // 1000 on a node an older installer set up) is replaced by sandboxd-jailer,
 // made here if the host has none (fcruntime.EnsureJailerUser). One line
 // says so at each start until the env file names that user; the env file
-// is left as it is.
+// is left as it is. Either way the user must share no uid or gid with the
+// V8 jail's or the WASM workers' (checkJailerPeers): config.Load compared
+// only the ids as set, before any pick.
 func ensureFirecrackerJailerUser(ctx context.Context, cfg *config.Config, split bool, logger *slog.Logger) error {
 	if !cfg.UseJailer && !split {
 		return nil
@@ -45,14 +47,23 @@ func ensureFirecrackerJailerUser(ctx context.Context, cfg *config.Config, split 
 		UsersFile: jailerUserFiles.users, GroupsFile: jailerUserFiles.groups,
 	}
 	if split {
-		return fcruntime.CheckJailerUser(check)
+		if err := fcruntime.CheckJailerUser(check); err != nil {
+			return err
+		}
+		return checkJailerPeers(*cfg, split, false)
 	}
 	u, err := fcruntime.EnsureJailerUser(check, func(groupExists bool) error { return addJailerUser(ctx, groupExists) })
 	if err != nil {
 		return err
 	}
 	if len(u.Replaced) == 0 {
-		return nil
+		return checkJailerPeers(*cfg, split, false)
+	}
+	// Checked before the line below says VMs run as the pick.
+	picked := *cfg
+	picked.JailerUID, picked.JailerGID = u.UID, u.GID
+	if err := checkJailerPeers(picked, split, true); err != nil {
+		return err
 	}
 	logger.Warn("firecracker: new VMs run as the system user "+fcruntime.JailerUserName+", not the configured SB_JAILER_UID/SB_JAILER_GID; "+
 		"VMs already running keep their user until they stop. To make this the setting, run Ansible's configure-ops.yml, "+
@@ -60,6 +71,33 @@ func ensureFirecrackerJailerUser(ctx context.Context, cfg *config.Config, split 
 		"configured_uid", cfg.JailerUID, "configured_gid", cfg.JailerGID,
 		"uid", u.UID, "gid", u.GID, "made_user", u.Made, "why", strings.Join(u.Replaced, "; "))
 	cfg.JailerUID, cfg.JailerGID = u.UID, u.GID
+	return nil
+}
+
+// checkJailerPeers refuses a jailer user that the V8 jail or the WASM
+// workers run as too, by uid or by gid (config.CheckIsolateJailPeers,
+// config.CheckWasmWorkerPeers): an escape from either side would reach the
+// other. picked says the ids are sandboxd-jailer's, which single mode took
+// in place of the ones set. Each only when its runtime drops to its user:
+// V8 groups with SB_ISOLATE_USE_JAIL and WASM workers with
+// SB_WASM_WORKER_DROP_PRIVS in single mode, and both always in split,
+// whose root helper runs every V8 group in its jail and every WASM worker
+// as its user.
+func checkJailerPeers(cfg config.Config, split, picked bool) error {
+	peer := config.FirecrackerJailerPeer(cfg)
+	if picked {
+		peer.Source = fcruntime.JailerUserName + ", which sandboxd runs every VM as in place of SB_JAILER_UID/SB_JAILER_GID"
+		peer.MoveUID = "give the " + fcruntime.JailerUserName + " user another uid (usermod -u)"
+		peer.MoveGID = "give the " + fcruntime.JailerUserName + " group another gid (groupmod -g)"
+	}
+	if cfg.EnableIsolate && (cfg.IsolateUseJail || split) {
+		if err := config.CheckIsolateJailPeers(cfg.IsolateJailUID, cfg.IsolateJailGID, peer); err != nil {
+			return err
+		}
+	}
+	if cfg.EnableWasm && (cfg.WasmWorkerDropPrivs || split) {
+		return config.CheckWasmWorkerPeers(cfg.WasmWorkerUID, cfg.WasmWorkerGID, peer)
+	}
 	return nil
 }
 

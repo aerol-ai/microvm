@@ -199,12 +199,20 @@ func TestAgentActiveVersionFailureWaitsTheTTL(t *testing.T) {
 // can count what the step said.
 func activeVersionCluster(t *testing.T) (*Cluster, func() string) {
 	t.Helper()
+	return activeVersionClusterWith(t, nil)
+}
+
+// activeVersionClusterWith is activeVersionCluster with edit applied to
+// the config before New: a test of a remote cell sets
+// ClusterLinkListenAddr, so New builds the link before its loops start.
+func activeVersionClusterWith(t *testing.T, edit func(*config.Config)) (*Cluster, func() string) {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("starts a raft node")
 	}
 	var logs strings.Builder
 	lw := &lockedWriter{w: &logs}
-	c, cleanup := newTestClusterLogged(t, "srv-a", config.NodeRoleServer, true, nil, nil, lw)
+	c, cleanup := newTestClusterLogged(t, "srv-a", config.NodeRoleServer, true, nil, edit, lw)
 	t.Cleanup(cleanup)
 	waitForLeader(t, c, 10*time.Second)
 	c.rolloutStop()
@@ -479,12 +487,11 @@ func TestReconcileActiveVersionSplitsUnseenFromNoVersion(t *testing.T) {
 // itself, before that report reaches the member list; and it moves once
 // the data plane runs the new build.
 func TestReconcileActiveVersionWaitsForTheDataPlaneOverTheLink(t *testing.T) {
-	c, logs := activeVersionCluster(t)
+	// A remote cell's server: New builds its link before its loops start.
+	c, logs := activeVersionClusterWith(t, func(cfg *config.Config) { cfg.ClusterLinkListenAddr = "127.0.0.1:0" })
 	oldFV := fsmOpsVersion - 1
 	setActive(t, c, 1, oldFV, 0, "")
 	seedGossipView(t, c, []Member{c.gossip.selfMember()})
-	c.link = &orchestratorLink{witness: newLinkWitness()}
-	defer func() { c.link = nil }() // Close would end a link server this test has none of
 	ctx := context.Background()
 	for range 3 {
 		c.reconcileActiveVersion(ctx)

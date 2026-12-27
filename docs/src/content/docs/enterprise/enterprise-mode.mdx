@@ -96,7 +96,7 @@ The server checks these rules when it starts. If one is missing, it refuses to s
 
 | Rule | What the server needs |
 |---|---|
-| Strong tokens | An `SB_PAT_TOKEN` of at least 32 bytes. `SB_AUDIT_INGEST_TOKEN`, the webhook export token and `SB_PAT_TOKEN_PREVIOUS` need 32 bytes too, when you set them. |
+| Strong tokens | An `SB_PAT_TOKEN` of at least 32 bytes. `SB_AUDIT_INGEST_TOKEN`, `SB_AUDIT_INGEST_TOKEN_PREVIOUS`, the webhook export token and `SB_PAT_TOKEN_PREVIOUS` need 32 bytes too, when you set them. |
 | Named credentials | `SB_IDENTITY_ENABLED=true` and `SB_PAT_SCOPE=host`. People and services sign in with SSO or a scoped API token. The shared server token works only on the server itself and between cluster servers. SSO is not required: tokens-only mode, with no identity file, works on air-gapped networks. See [SSO](/enterprise/sso/). |
 | Tokens that expire | API tokens last at most 90 days (`SB_TOKEN_MAX_TTL`). |
 | Every change recorded | API action records stay on (`SB_AUDIT_API_RECORDS` is not `off`). Token create, token revoke and sandbox delete wait until their record is on disk (`SB_AUDIT_API_DURABLE`). |

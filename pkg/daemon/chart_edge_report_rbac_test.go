@@ -52,8 +52,14 @@ func TestChartOnlyTheOperatorWritesTheEdgeReport(t *testing.T) {
 			}
 			return false
 		}
+		// A rule that names its ConfigMaps writes the report only if it
+		// names the report's. The gateways update their root ConfigMap by
+		// name (#2004): that is not the report, and a rule naming it does
+		// not let them write the report.
+		named, _ := rule["resourceNames"].([]any)
 		return has("apiGroups", "", "*") && has("resources", "configmaps", "*") &&
-			has("verbs", "create", "update", "patch", "delete", "deletecollection", "*")
+			has("verbs", "create", "update", "patch", "delete", "deletecollection", "*") &&
+			(len(named) == 0 || has("resourceNames", "aerolvm-edge-report"))
 	}
 	var writers []string
 	for account := range subjects {

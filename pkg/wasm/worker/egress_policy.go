@@ -27,6 +27,10 @@ const (
 	reasonIPNotAllowed   = "ip_not_allowed"
 	reasonBlockedIP      = "blocked_ip"
 	reasonSNIMismatch    = "sni_mismatch"
+	// reasonWorkerStopping: the worker was told to stop (SIGTERM) and
+	// refuses every new connection, so none goes out after its last audit
+	// write (#2315).
+	reasonWorkerStopping = "worker_stopping"
 )
 
 // SetPolicy installs (or, with nil, removes) a sandbox's egress policy. With
@@ -501,7 +505,7 @@ func (m *NetMediator) openDial(ctx context.Context, network, address string) (ne
 	}
 	g := m.dialGuard()
 	d := net.Dialer{Timeout: 30 * time.Second,
-		Control: egresspolicy.ControlHook(func(ap netip.AddrPort) error { return openCheck(g, dest.name, ap) })}
+		Control: m.stopControl(egresspolicy.ControlHook(func(ap netip.AddrPort) error { return openCheck(g, dest.name, ap) }))}
 	conn, err := d.DialContext(ctx, network, address)
 	if err != nil {
 		if errors.Is(err, egresspolicy.ErrDialRefused) {
@@ -542,7 +546,7 @@ func (m *NetMediator) policyDial(ctx context.Context, sandboxID string, p *egres
 		conn, err = up.DialConnect(ctx, address)
 		dest.tunneled = true
 	} else {
-		d := net.Dialer{Timeout: 30 * time.Second, Control: m.dialGuard().Control(p, dest.name, rule != "")}
+		d := net.Dialer{Timeout: 30 * time.Second, Control: m.stopControl(m.dialGuard().Control(p, dest.name, rule != ""))}
 		conn, err = d.DialContext(ctx, network, address)
 	}
 	if err != nil {

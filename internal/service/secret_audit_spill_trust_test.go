@@ -215,6 +215,11 @@ func TestDrainSpillBindsEgressIdentityToVerifiedCapability(t *testing.T) {
 	if len(gaps) != 1 || gaps[0].Dropped != 4 || !strings.HasPrefix(gaps[0].EventID, "ae-spill-malformed-") {
 		t.Fatalf("unauthenticated lines chained as %+v, want one gap for 4", gaps)
 	}
+	// Its own reason, not "overflow" (#2059): after a hard cut of the
+	// ingest key these are an old worker's records, not a node under load.
+	if gaps[0].Reason != secretAuditReasonSpillUnauthenticated {
+		t.Fatalf("unauthenticated lines' gap reason = %q, want %q", gaps[0].Reason, secretAuditReasonSpillUnauthenticated)
+	}
 	if delta := auditSpillUnauthenticatedTotal.Value() - unauthBefore; delta != 4 {
 		t.Fatalf("aerolvm_audit_spill_unauthenticated_total delta = %d, want 4", delta)
 	}

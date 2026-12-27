@@ -37,16 +37,22 @@ import (
 //     not restart it, and its slot stays refused until it is stopped (a
 //     sandbox stop or destroy).
 //
+// The audit drain quarantines a worker the same way when its spill folder
+// shows what no worker that keeps the rules writes (QuarantineSpillFolder,
+// #2336).
+//
 // What a worker can leave with the reaper is bounded by what was in flight
 // with it when it broke the protocol: one connection per exchange, plus the
 // one descriptor a guest_listener reply takes. A reaper stalled for good
 // fills its queue; what comes after is kept open, never closed on a
 // request's goroutine, and counted (aerolvm_wasm_worker_reaper_held_total).
 
-// ErrWorkerQuarantined: the worker sent sandboxd a descriptor outside the
-// protocol, so sandboxd talks to it no more and its slot is not restarted
-// until it is stopped.
-var ErrWorkerQuarantined = errors.New("wasm worker quarantined: it sent sandboxd a descriptor outside the protocol")
+// ErrWorkerQuarantined: the worker broke the protocol, so sandboxd talks to
+// it no more and its slot is not restarted until it is stopped. What it did
+// is wrapped with it (workerQuarantined): it sent sandboxd a descriptor
+// outside the protocol, or wrote its audit spill folder past the rules
+// (QuarantineSpillFolder).
+var ErrWorkerQuarantined = errors.New("wasm worker quarantined: it broke the protocol")
 
 // errWorkerSentFDs fails an exchange whose reply carried descriptors it
 // may not carry.
@@ -100,16 +106,18 @@ func (fd fdCloser) Close() error { return syscall.Close(int(fd)) }
 var quarantined sync.Map
 
 // quarantineWorker quarantines the worker at path (see the top of this
-// file): every supervisor that runs it kills it and keeps it down.
-func quarantineWorker(path, why string) {
+// file): every supervisor that runs it kills it and keeps it down. It
+// reports whether the worker was not quarantined already.
+func quarantineWorker(path, why string) bool {
 	if _, loaded := quarantined.LoadOrStore(path, why); loaded {
-		return
+		return false
 	}
 	workerQuarantines.Add(1)
 	slog.Warn("wasm worker broke the protocol: sandboxd stops talking to it and stops it", "socket", path, "why", why)
 	for _, s := range liveSupervisors() {
 		s.quarantine(path)
 	}
+	return true
 }
 
 // workerQuarantined is ErrWorkerQuarantined for a quarantined path.
@@ -154,4 +162,50 @@ func liveLocked(out *[]*Supervisor) []weak.Pointer[Supervisor] {
 		}
 	}
 	return kept
+}
+
+// QuarantineSpillFolder quarantines the worker that spills into the folder
+// named label, as one that sent a descriptor is: every supervisor that runs
+// it kills it and keeps its slot refused until it is stopped. The audit
+// drain calls it for a folder no worker that keeps the rules could leave: a
+// spill file past auditlog.WorkerSpillMaxBytes, or a file a worker never
+// writes (#2336). Killing it frees what it still holds open, such as a file
+// it unlinked and writes on.
+//
+// The worker is the slot started with that folder (WithSpillLabel, or the
+// one named for its socket), or, when sandboxID is set, the slot of that
+// sandbox: a worker a previous sandboxd started is adopted with no spec, so
+// its folder name is not known here. It returns how many workers it
+// quarantined that were not already: a second call for the same folder,
+// such as the next pass of the drain, counts none.
+//
+// In privilege mode split the kill is a call to the root helper, bounded by
+// that client's network timeout, so the caller should not run it where it
+// must not wait.
+func QuarantineSpillFolder(label, sandboxID, why string) int {
+	var paths []string
+	for _, s := range liveSupervisors() {
+		paths = append(paths, s.spillFolderSockets(label, sandboxID)...)
+	}
+	n := 0
+	for _, path := range paths {
+		if quarantineWorker(path, why) {
+			n++
+		}
+	}
+	return n
+}
+
+// spillFolderSockets lists the sockets of the slots QuarantineSpillFolder
+// takes.
+func (s *Supervisor) spillFolderSockets(label, sandboxID string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for key, st := range s.slots {
+		if spillLabel(st.spec, st.socketPath) == label || (sandboxID != "" && key == sandboxID) {
+			out = append(out, st.socketPath)
+		}
+	}
+	return out
 }

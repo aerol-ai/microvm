@@ -25,7 +25,7 @@ const (
   {"metadata":{"name":"other","namespace":"aerolvm-system"},"roleRef":{"kind":"Role","name":"other"},"subjects":[{"kind":"ServiceAccount","name":"other-app"}]}]}`
 	k8sSignerClusterBindings = `{"items":[
   {"metadata":{"name":"system:basic-user"},"roleRef":{"kind":"ClusterRole","name":"system:basic-user"},"subjects":[{"kind":"Group","name":"system:authenticated"}]}]}`
-	k8sSignerRole = `{"rules":[{"apiGroups":[""],"resources":["secrets"],"resourceNames":["prod-gateway-signer"],"verbs":["get","update"]}]}`
+	k8sSignerRole = `{"rules":[{"apiGroups":[""],"resources":["secrets"],"resourceNames":["prod-gateway-signer"],"verbs":["get","update"]},{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["prod-gateway-root"],"verbs":["get","update"]}]}`
 	k8sAdminRole  = `{"rules":[{"apiGroups":["*"],"resources":["*"],"verbs":["*"]},{"nonResourceURLs":["*"],"verbs":["*"]}]}`
 )
 
@@ -117,6 +117,41 @@ func TestK8sVerifyRemoteCellRefuses(t *testing.T) {
 		}, k8sRuleSignerRights, "aerolvm-system/prod-gateway-abc keeps its keys in data-ring-wrapped, not prod-gateway-signer"},
 		{"ConfigMaps", role(`{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["prod-gateway-signer"],"verbs":["get"]}`),
 			k8sRuleSignerRights, "gives get configmaps"},
+		// #2004: the root ConfigMap, read and updated by name, here and in
+		// the workers' namespace, as the chart gives.
+		{"the root ConfigMap", role(k8sSignerRoleRule + `,` + k8sRootRule), k8sRuleSignerRights, ""},
+		{"the root ConfigMap in the workers' namespace", func(f *fakeK8s) {
+			f.roleBindings = strings.Replace(f.roleBindings, `{"items":[`, `{"items":[
+  {"metadata":{"name":"prod-gateway-root","namespace":"aerolvm-workers"},"roleRef":{"kind":"Role","name":"prod-gateway-root"},"subjects":[{"kind":"ServiceAccount","name":"prod-gateway","namespace":"aerolvm-system"}]},`, 1)
+			f.roles["aerolvm-workers/prod-gateway-root"] = `{"rules":[` + k8sRootRule + `]}`
+		}, k8sRuleSignerRights, ""},
+		{"the root ConfigMap patched too", role(`{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["prod-gateway-root"],"verbs":["get","update","patch"]}`),
+			k8sRuleSignerRights, "gives get,update,patch configmaps on ConfigMap prod-gateway-root"},
+		{"another cluster's root ConfigMap", role(`{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["dev-gateway-root"],"verbs":["get","update"]}`),
+			k8sRuleSignerRights, "on ConfigMap dev-gateway-root"},
+		{"every ConfigMap", role(`{"apiGroups":[""],"resources":["configmaps"],"verbs":["get"]}`),
+			k8sRuleSignerRights, "gives get configmaps on every ConfigMap"},
+		{"a Secret in the workers' namespace", func(f *fakeK8s) {
+			f.roleBindings = strings.Replace(f.roleBindings, `{"items":[`, `{"items":[
+  {"metadata":{"name":"prod-gateway-root","namespace":"aerolvm-workers"},"roleRef":{"kind":"Role","name":"prod-gateway-root"},"subjects":[{"kind":"ServiceAccount","name":"prod-gateway","namespace":"aerolvm-system"}]},`, 1)
+			f.roles["aerolvm-workers/prod-gateway-root"] = `{"rules":[` + k8sRootRule + `,` + k8sSignerRoleRule + `]}`
+		}, k8sRuleSignerRights, "RoleBinding aerolvm-workers/prod-gateway-root gives get,update secrets"},
+		// #2168: the identity file's ConfigMap, read only, by the name the
+		// gateway's setting gives.
+		{"the identity ConfigMap, read only", func(f *fakeK8s) {
+			gateway(f, `"env":[{"name":"SB_CLUSTER_GATEWAY_SIGNER_SECRET","value":"prod-gateway-signer"}]`,
+				`"env":[{"name":"SB_CLUSTER_GATEWAY_SIGNER_SECRET","value":"prod-gateway-signer"},{"name":"SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP","value":"corp-identity"}]`)
+			role(k8sSignerRoleRule + `,` + k8sRootRule + `,{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["corp-identity"],"verbs":["get"]}`)(f)
+		}, k8sRuleSignerRights, ""},
+		{"the identity ConfigMap written", func(f *fakeK8s) {
+			gateway(f, `"env":[{"name":"SB_CLUSTER_GATEWAY_SIGNER_SECRET","value":"prod-gateway-signer"}]`,
+				`"env":[{"name":"SB_CLUSTER_GATEWAY_SIGNER_SECRET","value":"prod-gateway-signer"},{"name":"SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP","value":"corp-identity"}]`)
+			role(`{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["corp-identity"],"verbs":["get","update"]}`)(f)
+		}, k8sRuleSignerRights, "gives get,update configmaps on ConfigMap corp-identity"},
+		{"an identity ConfigMap the gateway does not name", role(`{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["corp-identity"],"verbs":["get"]}`),
+			k8sRuleSignerRights, "on ConfigMap corp-identity"},
+		{"pods", role(`{"apiGroups":[""],"resources":["pods"],"verbs":["get"]}`),
+			k8sRuleSignerRights, "gives get pods in API groups"},
 		{"another API group", role(`{"apiGroups":["apps"],"resources":["secrets"],"resourceNames":["prod-gateway-signer"],"verbs":["get"]}`),
 			k8sRuleSignerRights, "in API groups apps"},
 		{"URLs in a RoleBinding give nothing", role(k8sSignerRoleRule + `,{"nonResourceURLs":["/metrics"],"verbs":["get"]}`), k8sRuleSignerRights, ""},
@@ -130,6 +165,14 @@ func TestK8sVerifyRemoteCellRefuses(t *testing.T) {
 				`"name":"gw"},"roleRef":{"kind":"ClusterRole","name":"gw"},"subjects":[{"kind":"ServiceAccount","name":"prod-gateway","namespace":"aerolvm-system"}]`, 1)
 			f.roles["gw"] = k8sSignerRole
 		}, k8sRuleSignerRights, "ClusterRoleBinding gw gives get,update secrets (ClusterRole gw)"},
+		// The root ConfigMap's rule is allowed in any one namespace, but
+		// never cluster-wide: in every namespace it is a write nothing
+		// needs.
+		{"the root ConfigMap cluster-wide", func(f *fakeK8s) {
+			f.clusterRoleBindings = strings.Replace(f.clusterRoleBindings, `"name":"system:basic-user"},"roleRef":{"kind":"ClusterRole","name":"system:basic-user"},"subjects":[{"kind":"Group","name":"system:authenticated"}]`,
+				`"name":"gw"},"roleRef":{"kind":"ClusterRole","name":"gw"},"subjects":[{"kind":"ServiceAccount","name":"prod-gateway","namespace":"aerolvm-system"}]`, 1)
+			f.roles["gw"] = `{"rules":[` + k8sRootRule + `]}`
+		}, k8sRuleSignerRights, "ClusterRoleBinding gw gives get,update configmaps (ClusterRole gw)"},
 		{"URLs cluster-wide", func(f *fakeK8s) {
 			f.clusterRoleBindings = strings.Replace(f.clusterRoleBindings, `{"kind":"Group","name":"system:authenticated"}`, `{"kind":"User","name":"system:serviceaccount:aerolvm-system:prod-gateway"}`, 1)
 			f.roles["system:basic-user"] = `{"rules":[{"nonResourceURLs":["/metrics"],"verbs":["get"]}]}`
@@ -159,4 +202,7 @@ func TestK8sVerifyRemoteCellRefuses(t *testing.T) {
 	}
 }
 
-const k8sSignerRoleRule = `{"apiGroups":[""],"resources":["secrets"],"resourceNames":["prod-gateway-signer"],"verbs":["get","update"]}`
+const (
+	k8sSignerRoleRule = `{"apiGroups":[""],"resources":["secrets"],"resourceNames":["prod-gateway-signer"],"verbs":["get","update"]}`
+	k8sRootRule       = `{"apiGroups":[""],"resources":["configmaps"],"resourceNames":["prod-gateway-root"],"verbs":["get","update"]}`
+)

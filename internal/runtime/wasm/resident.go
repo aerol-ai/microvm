@@ -432,7 +432,7 @@ func (d *Driver) createOnResidentHost(ctx context.Context, req models.CreateSand
 		Preopens:       append([]wasmengine.Preopen(nil), inst.preopens...),
 		WASIListenPort: wasmengine.WASIListenPortDisabled,
 	}, memoryMB, d.cfg.DefaultWallTimeout)
-	if err := d.bindAuditCapability(sandboxID, &caps); err != nil {
+	if err := d.bindAuditCapability(sandboxID, host.socket, &caps); err != nil {
 		return nil, err
 	}
 	d.bindNetworkBlocks(sandboxID, &caps)
@@ -510,7 +510,7 @@ func (d *Driver) migrateResidentToCold(ctx context.Context, inst *sandboxInstanc
 		Preopens:       append([]wasmengine.Preopen(nil), inst.preopens...),
 		WASIListenPort: wasmengine.WASIListenPortDisabled,
 	}, inst.memoryMB, d.cfg.DefaultWallTimeout)
-	if err := d.bindAuditCapability(inst.sandboxID, &caps); err != nil {
+	if err := d.bindAuditCapability(inst.sandboxID, coldSocket, &caps); err != nil {
 		return err
 	}
 	d.bindNetworkBlocks(inst.sandboxID, &caps)

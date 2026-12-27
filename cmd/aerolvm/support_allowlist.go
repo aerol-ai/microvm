@@ -116,7 +116,7 @@ var supportSettings = map[string]settingRule{
 	"SB_CONTAINER_PRIVILEGED":    isBool,
 	"SB_NODE_ROLE":               listOf("server", "worker", "ingress", "mixed"),
 	"SB_PRIVILEGE_MODE":          oneOf("single", "split"),
-	"SB_LOG_LEVEL":               isSet, // read into a field nothing uses; any word goes
+	"SB_LOG_LEVEL":               isSet, // any word boots (an unknown one logs at info), so a wrong one may be anything pasted
 	"SB_NETRULES_BACKEND":        oneOf("netlink", "exec"),
 	"SB_UPGRADE_DRIVER":          oneOf("operator"),
 	"SB_REMOTE_UPGRADE":          isBool,
@@ -204,6 +204,7 @@ var supportSettings = map[string]settingRule{
 
 	// Security choices (the choice, never the key or its path).
 	"SB_PAT_SCOPE":                    oneOf("any", "host"),
+	"SB_NODE_SELF_CALLS":              oneOf("enforce", "observe"),
 	"SB_CREDENTIAL_KEY_CUSTODY":       oneOf("file", "wrapped"),
 	"SB_SECRET_PROVIDER":              oneOf("local", "awskms", "vault", "pkcs11"),
 	"SB_TLS_ISSUER":                   oneOf("acme", "internal"),
@@ -451,6 +452,11 @@ var supportEventReasons = supportWords(
 	"SubCARenewalRefused", "SubCARenewalRequested", "SubCARenewalSigned", "SubCARenewalWaits", "SubCARenewed",
 	// The sub-CA's first issue on a control-only cell (subca_issue.go).
 	"SubCAIssueByHand", "SubCAIssueCSRPublished", "SubCAIssueKeyMade", "SubCAIssueRefused", "SubCAIssueWaits", "SubCAIssued",
+	// The enrollment credential's renewal (credential_renewal.go), and the
+	// operator's copy of it (credential_copy.go).
+	"EnrollmentCredentialRenewed", "EnrollmentCredentialRenewalFailed", "EnrollmentCredentialRenewalRefused",
+	"EnrollmentCredentialRefused", "EnrollmentCredentialSecretBehind", "EnrollmentCredentialAdopted",
+	"EnrollmentCredentialMirrorFailed", "EnrollmentCredentialRejected",
 	// The enrollment token's trade (enroll.go).
 	"EnrollmentFailing", "EnrollmentRefused", "EnrollmentTokenIgnored", "SubCAEnrollmentNeedsSigning",
 	"SubCAEnrollmentSigned", "SubCAEnrollmentWaits",

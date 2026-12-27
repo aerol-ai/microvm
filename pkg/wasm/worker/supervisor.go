@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"expvar"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
@@ -127,6 +129,9 @@ type Supervisor struct {
 	// launcher starts workers in another process instead of spawn
 	// (SetLauncher).
 	launcher HostLauncher
+	// onEnd hears of each worker that ended without writing the egress
+	// records it held (SetEndObserver).
+	onEnd func(key string, end WorkerEnd)
 }
 
 // HostLauncher starts a worker in another process: the root helper, in
@@ -166,15 +171,76 @@ type slotState struct {
 	// and is not restarted; the slot refuses Ensure until Stop.
 	quarantined bool
 	// ready closes once the worker said it serves; readyR is the pipe it
-	// says so on (ready.go). Both nil for an adopted worker.
-	ready  chan struct{}
-	readyR *os.File
+	// says so on (ready.go), and readyDone closes once its watcher
+	// returned. All nil for an adopted worker; a launched one has ready
+	// closed from the start.
+	ready     chan struct{}
+	readyR    *os.File
+	readyDone chan struct{}
+	// exit is the worker's exit status, and selfEnded says it ended while
+	// its slot was still wanted (a crash, a quarantine's kill), so its
+	// watch noted the end and Stop does not note it again. Both are set by
+	// the watch, under the supervisor's lock, before done closes; Stop
+	// reads them after done.
+	exit      workerExitStatus
+	selfEnded bool
 }
 
 // closeReady ends the slot's ready watcher, if it still waits.
 func (st *slotState) closeReady() {
 	if st.readyR != nil {
 		_ = st.readyR.Close()
+	}
+}
+
+// readyEOFWait bounds how long a watch waits, after its worker exited, for
+// the ready watcher to see the pipe's end. The worker's exit closes the
+// only write end at once (it is close-on-exec in sandboxd and in the
+// worker), so this wait is only ever reached by a worker that handed the
+// pipe to a process that outlives it.
+var readyEOFWait = time.Second
+
+// readyWatcher is watchReady, as a var so a test can start the read only
+// after the worker is gone. That is the order in which a close at the exit
+// used to drop the byte; the scheduler gives it only now and then.
+var readyWatcher = watchReady
+
+// awaitReadyWatch waits for the ready watcher to return, once the worker
+// exited. A ready byte the worker wrote before it ended is in the pipe
+// ahead of its end, so the watcher reads it first: an end can then be
+// told from an end before the worker served (neverServed). Closing the
+// pipe on the exit instead, as before, could drop a byte the poller had
+// not handed over yet.
+func (st *slotState) awaitReadyWatch() {
+	if st.readyDone == nil {
+		return
+	}
+	t := time.NewTimer(readyEOFWait)
+	defer t.Stop()
+	select {
+	case <-st.readyDone:
+		return
+	case <-t.C:
+	}
+	st.closeReady()
+	<-st.readyDone
+}
+
+// neverServed reports whether the worker ended before it said it serves:
+// it was started with a ready pipe and its byte never came. Such a worker
+// had not accepted a connection, so it held no egress record, and its end
+// is not a possible gap (#2335). A worker with no pipe (adopted, or one
+// the pipe could not be made for) may have served. Read once its watch
+// awaited the ready watcher.
+func (st *slotState) neverServed() bool {
+	if st.readyDone == nil {
+		return false
+	}
+	select {
+	case <-st.ready:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -313,8 +379,11 @@ func (s *Supervisor) startLocked(ctx context.Context, sandboxID, socketPath stri
 		done:       make(chan struct{}),
 	}
 	if readyR != nil {
-		st.readyR, st.ready = readyR, make(chan struct{})
-		go watchReady(readyR, st.ready)
+		st.readyR, st.ready, st.readyDone = readyR, make(chan struct{}), make(chan struct{})
+		go func(ready, done chan struct{}) {
+			readyWatcher(readyR, ready)
+			close(done)
+		}(st.ready, st.readyDone)
 	}
 	if prev, ok := s.slots[sandboxID]; ok {
 		st.spawnCount = prev.spawnCount + 1
@@ -347,9 +416,8 @@ func (s *Supervisor) launchLocked(ctx context.Context, key, socketPath string) e
 
 func (s *Supervisor) watch(st *slotState) {
 	_ = st.cmd.Wait()
-	st.closeReady()
-	close(st.done)
-	s.exited(st)
+	st.awaitReadyWatch()
+	s.ended(st, exitStatusOf(st.cmd.ProcessState))
 }
 
 // watchAdopted is watch for an adopted worker: its exit comes from its
@@ -357,12 +425,44 @@ func (s *Supervisor) watch(st *slotState) {
 func (s *Supervisor) watchAdopted(st *slotState) {
 	<-st.proc.Done()
 	_ = st.proc.Close()
+	s.ended(st, workerExitStatus{})
+}
+
+// ended is the end of a watch. A worker whose slot is still wanted ended
+// by itself or by a quarantine: the watch notes that end (#2335), before
+// done closes, so a Stop that comes in meanwhile returns only once it is
+// noted. A worker Stop took the slot of is Stop's to note: only Stop knows
+// whether it had to kill it. A worker that never said it serves is not
+// noted at all: it held nothing, and a worker that fails at its start is
+// respawned at once, so noting it would file a mark per sandbox per
+// respawn.
+func (s *Supervisor) ended(st *slotState, exit workerExitStatus) {
+	var end WorkerEnd
+	s.mu.Lock()
+	st.exit = exit
+	if cur, ok := s.slots[st.sandboxID]; ok && cur == st {
+		st.selfEnded = true
+		if !st.neverServed() {
+			end = workerEndOf(exit, st.quarantined, false, false)
+		}
+	}
+	s.mu.Unlock()
+	s.noteEnd(st.sandboxID, end)
 	close(st.done)
 	s.exited(st)
 }
 
 // exited respawns a slot whose worker ended while it was still wanted.
 func (s *Supervisor) exited(st *slotState) {
+	// A cache made only at a start (an adopted worker's, #2382) is made
+	// here, before the lock: making it links the shared cache in, and
+	// s.mu is every worker's (each Start's Ensure waits on it). A normal
+	// start makes its cache before Ensure too (the driver's
+	// workerStartCtx). st.spec is set once, when the slot is made. The
+	// start keeps the made folder in its spec, so the next respawn makes
+	// nothing. A slot a Stop took meanwhile is not started: the cache
+	// stays made, as for any start.
+	spec := st.spec.readyToStart()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cur, ok := s.slots[st.sandboxID]
@@ -370,7 +470,7 @@ func (s *Supervisor) exited(st *slotState) {
 		return
 	}
 	// Auto-respawn once after a crash — enough for D10; Phase 2 adds durability policy.
-	_ = s.startLocked(withSpec(context.Background(), st.spec), st.sandboxID, st.socketPath)
+	_ = s.startLocked(withSpec(context.Background(), spec), st.sandboxID, st.socketPath)
 }
 
 // Adopt takes over a running worker a previous sandboxd started (found at
@@ -378,7 +478,13 @@ func (s *Supervisor) exited(st *slotState) {
 // it alive, Stop ends it, and a crash respawns it. It counts as the slot's
 // first spawn. A slot that already has a live worker keeps it and Adopt
 // returns false; proc is then still the caller's.
-func (s *Supervisor) Adopt(sandboxID, socketPath string, proc hostproc.Process) bool {
+//
+// ctx carries the spec the worker was started with (WithSpillLabel,
+// WithCompileCache, WithoutConfinement), as Ensure's does: Stop reads the
+// worker's stop file in its own spill folder, and a crash respawns it the
+// way it was started (#2382). Without it, both used the folder named for
+// the socket, where a sandbox's own worker writes nothing.
+func (s *Supervisor) Adopt(ctx context.Context, sandboxID, socketPath string, proc hostproc.Process) bool {
 	if proc == nil {
 		return false
 	}
@@ -390,6 +496,7 @@ func (s *Supervisor) Adopt(sandboxID, socketPath string, proc hostproc.Process) 
 	st := &slotState{
 		sandboxID:  sandboxID,
 		socketPath: socketPath,
+		spec:       specFrom(ctx),
 		proc:       proc,
 		spawnCount: 1,
 		done:       make(chan struct{}),
@@ -423,38 +530,107 @@ func (s *Supervisor) SpawnCount(sandboxID string) int {
 	return st.spawnCount
 }
 
-// Stop terminates the worker for sandboxID. It also ends a quarantine:
-// the next Ensure starts a new worker.
+// workerStopGrace is how long Stop lets a worker drain after SIGTERM
+// before SIGKILL (#2315). The drain is one append and one fsync of what
+// the worker holds in memory: at most its spill queue (4096 records,
+// about 3 MB), a few milliseconds on a working disk. It never waits on
+// the network. 250 ms covers that with room for a slow fsync, and keeps a
+// stuck worker's stop, and every caller waiting on it (a delete, a
+// checkpoint's stop, the warm pool), short. A worker that has not exited
+// by then is killed as before, and its unwritten records are the gap
+// #2335 marks. That includes a worker whose fsync waits behind other
+// writes to a busy disk, which can take seconds.
+//
+// A var only so a test that checks something other than the grace can
+// make it longer (TestSupervisorStopRetiresTheSpillAfterTheLastWrite).
+var workerStopGrace = 250 * time.Millisecond
+
+// workerStopKilled counts stops that had to SIGKILL a worker after the
+// grace: each may have lost records the worker still held.
+var workerStopKilled = expvar.NewInt("aerolvm_wasm_worker_stop_killed_total")
+
+// Stop terminates the worker for sandboxID: SIGTERM, so it can write the
+// egress records it holds, then SIGKILL after workerStopGrace. A
+// quarantined worker is killed at once: it broke the protocol and gets no
+// grace. Stop also ends a quarantine: the next Ensure starts a new worker.
+// A worker that ended without writing the records it held is noted to the
+// end observer before Stop returns (#2335).
 func (s *Supervisor) Stop(sandboxID string) error {
 	s.mu.Lock()
 	st, ok := s.slots[sandboxID]
+	grace := workerStopGrace
+	quarantinedSlot := false
 	if ok {
 		delete(s.slots, sandboxID)
+		if quarantinedSlot = st.quarantined; quarantinedSlot {
+			grace = 0
+		}
 	}
 	s.mu.Unlock()
 	if !ok {
 		return nil
 	}
 	defer quarantined.Delete(st.socketPath)
-	st.closeReady()
-	if st.proc != nil {
-		if err := st.proc.Signal(syscall.SIGKILL); err != nil && !errors.Is(err, hostproc.ErrGone) {
-			return err
-		}
-		<-st.done
-		st.removeSpill()
+	// The ready watcher is left to end with the worker (awaitReadyWatch),
+	// so a byte the worker already wrote still counts below.
+	var signal func(syscall.Signal) error
+	switch {
+	case st.proc != nil:
+		signal = st.proc.Signal
+	case st.cmd != nil && st.cmd.Process != nil:
+		signal = func(sig syscall.Signal) error { return st.cmd.Process.Signal(sig) }
+	default:
 		return nil
 	}
-	if st.cmd == nil || st.cmd.Process == nil {
-		return nil
-	}
-	// Already gone (a quarantine killed it): wait for its watch all the same.
-	if err := st.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	killed, err := endWorker(signal, st.done, grace)
+	if err != nil {
 		return err
 	}
-	<-st.done
+	// Read, and removed, after the exit and before the folder is retired:
+	// the worker can no longer change it, and it must not travel with the
+	// folder to the drain.
+	stop := readStopState(st.spillFolder())
+	if seen := stopStateRead; seen != nil {
+		seen(sandboxID, stop)
+	}
+	if !st.selfEnded && !st.neverServed() {
+		s.noteEnd(sandboxID, stopEndOf(workerEndOf(st.exit, quarantinedSlot, true, killed), stop, quarantinedSlot, killed))
+	}
 	st.removeSpill()
 	return nil
+}
+
+// endWorker sends SIGTERM, waits up to grace for the worker to exit, then
+// sends SIGKILL; it returns once the worker's watch has seen the exit. A
+// worker already gone (a quarantine killed it) is waited for all the same.
+// With no grace it sends SIGKILL alone. killed says it sent SIGKILL.
+func endWorker(signal func(syscall.Signal) error, done <-chan struct{}, grace time.Duration) (killed bool, err error) {
+	if grace > 0 {
+		err := signal(syscall.SIGTERM)
+		if err == nil || workerGone(err) {
+			t := time.NewTimer(grace)
+			defer t.Stop()
+			select {
+			case <-done:
+				return false, nil
+			case <-t.C:
+			}
+			workerStopKilled.Add(1)
+		}
+		// A SIGTERM that could not be sent falls through to SIGKILL, which
+		// reports the error if it fails too.
+	}
+	if err := signal(syscall.SIGKILL); err != nil && !workerGone(err) {
+		return true, err
+	}
+	<-done
+	return true, nil
+}
+
+// workerGone reports whether a signal failed only because the worker had
+// already exited.
+func workerGone(err error) bool {
+	return errors.Is(err, hostproc.ErrGone) || errors.Is(err, os.ErrProcessDone)
 }
 
 // quarantine kills the worker at path, if this supervisor runs it, and
@@ -482,13 +658,21 @@ func (s *Supervisor) quarantine(path string) {
 
 // removeSpill removes the stopped worker's own spill folder, so warm-pool
 // slots and resident hosts do not each leave one behind. An adopted
-// worker's spec is not known: its folder is the one named for its socket
-// (a warm slot's, a resident host's); a sandbox's own is removed with the
-// sandbox.
+// worker's is the one its spec names (Adopt), as for a worker this
+// supervisor started.
 func (st *slotState) removeSpill() {
 	if !st.spec.rootOnly {
 		RemoveSpillFolder(spillLabel(st.spec, st.socketPath))
 	}
+}
+
+// spillFolder is the path of the worker's own spill folder; "" for a
+// worker kept root, which spills into the folder such workers share.
+func (st *slotState) spillFolder() string {
+	if st.spec.rootOnly {
+		return ""
+	}
+	return spillFolderPath(spillLabel(st.spec, st.socketPath))
 }
 
 // RunCLI is the `--wasm-worker <socket>` entrypoint shared by sandboxd and tests.

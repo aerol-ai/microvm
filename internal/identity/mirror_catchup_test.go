@@ -93,17 +93,18 @@ func mapCount(m *expvar.Map, key string) int64 {
 }
 
 // catchUpCounts reads both catch-up metrics, so a test can check deltas.
-type catchUpCounts struct{ ok, errs, skipped, found, unknown, unchecked, timeout int64 }
+type catchUpCounts struct{ ok, errs, skipped, found, unknown, unchecked, timeout, tombstoned int64 }
 
 func readCatchUpCounts() catchUpCounts {
 	return catchUpCounts{
 		ok: mapCount(catchUpPolls, "ok"), errs: mapCount(catchUpPolls, "error"), skipped: mapCount(catchUpPolls, "skipped"),
 		found: mapCount(catchUpLookups, "found"), unknown: mapCount(catchUpLookups, "unknown"), unchecked: mapCount(catchUpLookups, "unchecked"), timeout: mapCount(catchUpLookups, "timeout"),
+		tombstoned: mapCount(catchUpLookups, "tombstoned"),
 	}
 }
 
 func (c catchUpCounts) minus(b catchUpCounts) catchUpCounts {
-	return catchUpCounts{c.ok - b.ok, c.errs - b.errs, c.skipped - b.skipped, c.found - b.found, c.unknown - b.unknown, c.unchecked - b.unchecked, c.timeout - b.timeout}
+	return catchUpCounts{c.ok - b.ok, c.errs - b.errs, c.skipped - b.skipped, c.found - b.found, c.unknown - b.unknown, c.unchecked - b.unchecked, c.timeout - b.timeout, c.tombstoned - b.tombstoned}
 }
 
 const testForwardHeader = "X-Test-Peer-Forward"
@@ -381,10 +382,10 @@ func TestCatchUpTimeoutKeepsAHit(t *testing.T) {
 	_, rec := mint(t, "ci", "payments", controlplane.RoleRunner)
 	feed.put(rec)
 	m, _ := newCatchUpMirror(t, feed, time.Second)
-	if got, found, fresh := m.lookupUnchecked(rec.ID); !found || !fresh || got.ID != rec.ID {
+	if got, found, fresh := m.lookupUnchecked(rec.ID, "timeout"); !found || !fresh || got.ID != rec.ID {
 		t.Fatalf("held token: found=%v fresh=%v, want it as it stands", found, fresh)
 	}
-	if _, found, fresh := m.lookupUnchecked("tok_unknown0000"); found || fresh {
+	if _, found, fresh := m.lookupUnchecked("tok_unknown0000", "timeout"); found || fresh {
 		t.Fatalf("unknown id: found=%v fresh=%v, want a miss that is not fresh", found, fresh)
 	}
 }

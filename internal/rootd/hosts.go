@@ -108,6 +108,9 @@ type hostCalls struct {
 	reaping sync.WaitGroup
 	// fence is the WASM worker user's fence; nil without WASM hosts.
 	fence *wasmFence
+	// jitless is the V8 jails' SB_ISOLATE_JITLESS, which picks their
+	// seccomp filter; nil without workerd hosts.
+	jitless *bool
 }
 
 // close stops what the host calls run in the background.
@@ -124,6 +127,17 @@ func (h *hostCalls) firecracker() *firecrackerHosts {
 	}
 	f, _ := h.launcher[rootpolicy.HostFirecracker].(*firecrackerHosts)
 	return f
+}
+
+// isolateJitless is the V8 jails' SB_ISOLATE_JITLESS; nil when the
+// helper starts no workerd. Version says it, so the agent can check that
+// it writes the same mode into each group's config.
+func (h *hostCalls) isolateJitless() *bool {
+	if h == nil || h.jitless == nil {
+		return nil
+	}
+	jitless := *h.jitless
+	return &jitless
 }
 
 // hostKindOf maps the wire's kind onto the rules', "" for one this build
@@ -485,6 +499,8 @@ func newHostCalls(cfg Config, opts Options, locks *keyedLocks, log *slog.Logger)
 	h := &hostCalls{kernel: kernel, locks: locks, log: log, node: cfg.Policy.Limits, launcher: map[rootpolicy.HostKind]hostLauncher{}}
 	if w := cfg.Hosts.Workerd; w != nil {
 		h.launcher[rootpolicy.HostWorkerd] = newWorkerdHosts(w, cfg.Hosts.LogPath)
+		jitless := w.Jail.Jitless
+		h.jitless = &jitless
 	}
 	if w := cfg.Hosts.Wasm; w != nil {
 		be := opts.WorkerFence

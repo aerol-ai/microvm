@@ -18,7 +18,7 @@ import (
 // record only when:
 //
 //	signed        its signature checks under a live approval key that the
-//	              data ring vouches for (RecordKeys.ApprovalKeys)
+//	              gateways' root vouches for (RecordKeys.ApprovalKeys)
 //	unchanged     the signature covers exactly the fields it holds
 //	this cell     it names one of this node's own cell ids
 //	not revoked   the customer's gateways have not revoked its id: asked
@@ -30,9 +30,14 @@ import (
 //	              from "not read yet", so it refuses (fails closed)
 //
 // A record that fails is not found: the caller gets 401 unknown_or_revoked,
-// as for a token that does not exist. A signature verdict is kept per
-// token id until the record, or the key set, changes, so a lookup costs a
-// signature check only once per record and key set.
+// as for a token that does not exist. A record the node could not check
+// (no_keys, no_revoked_list: no approval key or no revoked list read yet,
+// as on a remote cell's worker whose mount holds no gateway root yet) is
+// not found and not fresh: the caller gets 503 and retries. It is still
+// refused, but a token that may be good never reads as a bad one. A
+// signature verdict is kept per token id until the record, or the key
+// set, changes, so a lookup costs a signature check only once per record
+// and key set.
 //
 // With no RecordKeys (a single node, a flat cluster, a Raft server) the
 // mirror checks nothing and nothing changes.
@@ -123,14 +128,15 @@ func newRecordGate(keys RecordKeys, logger *slog.Logger) *recordGate {
 }
 
 // allow reports whether rec may be used now, counting and logging a
-// refusal.
+// refusal. unchecked says a refusal is one the node could not check
+// (uncheckedReason), not a verdict on the record.
 //
 // The revoked list is asked last, after any read the signature check
 // made: one read brings the approval keys and the gateways' signed list
 // together, so a node that just started, asked first, would take a
 // revoked token's first lookup on keys that read just brought. A revoked
 // record counts as revoked whatever else is wrong with it.
-func (g *recordGate) allow(rec TokenRecord) bool {
+func (g *recordGate) allow(rec TokenRecord) (ok, unchecked bool) {
 	reason, err := g.verdict(rec)
 	revoked, listRead := g.keys.Revoked(rec.ID)
 	if reason == "" && !revoked && !listRead {
@@ -146,10 +152,18 @@ func (g *recordGate) allow(rec TokenRecord) bool {
 	case reason == "" && !listRead:
 		reason, err = RecordRefusedNoRevokedList, errNoRevokedList
 	case reason == "":
-		return true
+		return true, false
 	}
 	g.refuse(rec, reason, err)
-	return false
+	return false, uncheckedReason(reason)
+}
+
+// uncheckedReason reports whether a refusal reason says the node could not
+// check the record (no approval key, or no revoked list, read yet) rather
+// than that the record is bad. Such a lookup is answered not fresh (503,
+// retry): the token may be good, and in a minute the node can tell.
+func uncheckedReason(reason string) bool {
+	return reason == RecordRefusedNoKeys || reason == RecordRefusedNoRevokedList
 }
 
 // verdict is rec's signature verdict, "" for a good record: the cached one
@@ -237,9 +251,9 @@ func (g *recordGate) refuse(rec TokenRecord, reason string, err error) {
 	case RecordRefusedRevoked:
 		g.logger.Info("identity: refused a revoked API token that the cell still serves", "token_id", rec.ID, "version", rec.Version)
 	case RecordRefusedNoKeys, RecordRefusedNoRevokedList:
-		g.logger.Warn("identity: refused an API token record this node could not check yet",
+		g.logger.Warn("identity: refused an API token record this node could not check yet; the caller gets 503 and may retry",
 			"token_id", rec.ID, "version", rec.Version, "reason", reason, "error", err,
-			"hint", "no gateway key feed has answered since this node started; see the SandboxdTokenRecordsUnchecked runbook")
+			"hint", "no gateway key feed has answered since this node started, or its mount of the gateway root ConfigMap holds no root yet; see the SandboxdTokenRecordsUnchecked runbook")
 	default:
 		g.logger.Warn("identity: refused an API token record the customer's gateways did not sign as it stands",
 			"token_id", rec.ID, "version", rec.Version, "reason", reason, "error", err,
@@ -287,5 +301,6 @@ func (g *recordGate) retain(rows map[string]TokenRecord) {
 func sameRecord(a, b TokenRecord) bool {
 	return a.ID == b.ID && a.Name == b.Name && a.Role == b.Role && a.OwnerRef == b.OwnerRef &&
 		a.CreatedBy == b.CreatedBy && a.CreatedAt.Equal(b.CreatedAt) && a.ExpiresAt.Equal(b.ExpiresAt) &&
-		a.Version == b.Version && bytes.Equal(a.SecretHash, b.SecretHash) && bytes.Equal(a.Signed, b.Signed)
+		a.Version == b.Version && bytes.Equal(a.SecretHash, b.SecretHash) && bytes.Equal(a.Signed, b.Signed) &&
+		a.FirstUsedAt.Equal(b.FirstUsedAt) && a.RenewedFrom == b.RenewedFrom
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
@@ -52,6 +53,19 @@ func TestWhoAmI(t *testing.T) {
 			body:   `{"principal":{"kind":"token","id":"tok_7Hq2","name":"ci-deploy"},"role":"viewer","team":"payments","expires_at":"2027-03-04T04:06:07Z"}`,
 		},
 		{
+			// The enrollment credential reads its own life (#2300).
+			name: "token with its creation time, in UTC",
+			access: &controlplane.Access{
+				Fleet:     true,
+				Role:      controlplane.RoleEnrollment,
+				Principal: controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_7Hq2", Name: "cell-1"},
+				ExpiresAt: expires,
+				IssuedAt:  expires.Add(-90 * 24 * time.Hour),
+			},
+			status: http.StatusOK,
+			body:   `{"principal":{"kind":"token","id":"tok_7Hq2","name":"cell-1"},"role":"enrollment","team":"*","expires_at":"2027-03-04T04:06:07Z","created_at":"2026-12-04T04:06:07Z"}`,
+		},
+		{
 			name: "no Access never answers as the fleet", status: http.StatusUnauthorized,
 			body: `{"error":"unauthorized"}`,
 		},
@@ -71,7 +85,9 @@ func TestWhoAmI(t *testing.T) {
 				},
 			})
 			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/whoami", nil))
+			req := httptest.NewRequest(http.MethodGet, "/v1/whoami", nil)
+			markNodeForward(req, tc.access)
+			mux.ServeHTTP(rec, req)
 			if rec.Code != tc.status || strings.TrimSpace(rec.Body.String()) != tc.body {
 				t.Fatalf("got %d %s, want %d %s", rec.Code, rec.Body.String(), tc.status, tc.body)
 			}
@@ -140,6 +156,7 @@ func TestWhoAmIExplain(t *testing.T) {
 			})
 			req := httptest.NewRequest(http.MethodGet, "/v1/whoami?"+tc.query, nil)
 			req.Header.Set("Authorization", "Bearer "+bearer)
+			markNodeForward(req, &tc.access)
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)
 			plain, _ := json.Marshal(whoAmIFrom(tc.access))
@@ -171,3 +188,14 @@ func TestWhoAmIIsAuthenticated(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+// markNodeForward marks a node's request as a forward that names the node
+// (cluster.HeaderCaller): a node's own whoami, unmarked, is refused before
+// the handler (#2015), so this is the only way the node answer is served
+// outside observe mode.
+func markNodeForward(req *http.Request, access *controlplane.Access) {
+	if access != nil && access.Principal.Kind == controlplane.PrincipalNode {
+		req.Header.Set(cluster.HeaderForwarded, "1")
+		req.Header.Set(cluster.HeaderCaller, cluster.CallerNode)
+	}
+}

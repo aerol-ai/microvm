@@ -359,6 +359,278 @@ tests:
               description: "The CA your root signed for the orchestrator of AerolCluster cells/prod runs out in 24d 22h 59m 0s (a negative time has run out). When it does, every node refuses the orchestrator's servers, and the gateways and workers lose the cell. The AerolCluster's events say where the renewal stands: SubCARenewalWaits (an approval), SubCARenewalNeedsSigning (a person must sign), SubCARenewalRefused or SubCARenewalByHand (why the operator cannot finish it)."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsubcaexpiressoon"
 
+  # The enrollment credential (#2300). Late: the renewal over an hour
+  # overdue fires, once per cluster; of two operator pods with different
+  # values (an old leader's still in the window) the later one counts. An
+  # operator in a crash loop, its series gone between restarts, still
+  # pages: the window bridges the gaps. One that is not due yet does not,
+  # nor one renewed before the alert fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="late",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '2589000x70'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="late",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-5187000x70'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="late",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-1"}'
+        values: '3456000x70'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="late",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-1"}'
+        values: '-4320000x70'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="crashloop",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '2589000x9 _x15 2589000x9 _x15 2589000x9 _x10'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="crashloop",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-5187000x9 _x15 -5187000x9 _x15 -5187000x9 _x10'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="fresh",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '3456000x70'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="fresh",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-4320000x70'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="renewed",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '2589000x11 7777800x59'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="renewed",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-5187000x11 1800x59'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: AerolVMEnrollmentCredentialRenewalLate
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: AerolVMEnrollmentCredentialRenewalLate
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: crashloop
+            exp_annotations:
+              summary: "crashloop's enrollment credential is past its renewal time and not renewed"
+              description: "The enrollment credential the operator of AerolCluster cells/crashloop calls the control cell with was due for renewal 1h 8m 0s ago: the operator renews it once two thirds of its life have gone. The AerolCluster's EnrollmentCredential condition says why the renewal has not happened: RenewalRefused (the control plane refused it, with the code), RenewalFailing (the error), or Refused (the cell no longer takes the credential)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialrenewallate"
+          - exp_labels:
+              severity: warning
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: late
+            exp_annotations:
+              summary: "late's enrollment credential is past its renewal time and not renewed"
+              description: "The enrollment credential the operator of AerolCluster cells/late calls the control cell with was due for renewal 1h 8m 0s ago: the operator renews it once two thirds of its life have gone. The AerolCluster's EnrollmentCredential condition says why the renewal has not happened: RenewalRefused (the control plane refused it, with the code), RenewalFailing (the error), or Refused (the cell no longer takes the credential)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialrenewallate"
+
+  # Expiring: the page, once the end in the window is under 7 days for
+  # 5 minutes. A refusal waits out the 15-minute window; a refusal of one
+  # minute (the operator reads it again and the cell takes it) never pages;
+  # of two pods the earlier end counts; a crash loop's gaps do not reset
+  # it.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="soon",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '518400x30'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="soon",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-7257600x30'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="week",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '691200x30'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="week",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-7084800x30'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="refused",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-3600x30'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="refused",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-3456000x30'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="nocreated",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '518400x30'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="short",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '518400x30'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="short",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-777600x30'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="refusing",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '3456000x4 240x25'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="refusing",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-4320000x30'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="blip",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '3456000x4 240 3456000x24'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="blip",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-4320000x30'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="twopods",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-3600x30'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="twopods",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-3456000x30'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="twopods",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-1"}'
+        values: '3456000x30'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="twopods",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-1"}'
+        values: '-4320000x30'
+      - series: 'aerolvm_enrollment_credential_expires_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="flapping",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '518400x4 _x9 518400x4'
+      - series: 'aerolvm_enrollment_credential_created_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="flapping",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-7257600x4 _x9 -7257600x4'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: AerolVMEnrollmentCredentialExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: flapping
+            exp_annotations:
+              summary: "flapping's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/flapping calls the control cell with ends in 5d 23h 48m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: nocreated
+            exp_annotations:
+              summary: "nocreated's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/nocreated calls the control cell with ends in 5d 23h 48m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: refused
+            exp_annotations:
+              summary: "refused's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/refused calls the control cell with ends in -1h 12m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: soon
+            exp_annotations:
+              summary: "soon's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/soon calls the control cell with ends in 5d 23h 48m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: twopods
+            exp_annotations:
+              summary: "twopods's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/twopods calls the control cell with ends in -1h 12m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+      - eval_time: 23m
+        alertname: AerolVMEnrollmentCredentialExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: flapping
+            exp_annotations:
+              summary: "flapping's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/flapping calls the control cell with ends in 5d 23h 37m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: nocreated
+            exp_annotations:
+              summary: "nocreated's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/nocreated calls the control cell with ends in 5d 23h 37m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: refused
+            exp_annotations:
+              summary: "refused's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/refused calls the control cell with ends in -1h 23m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: soon
+            exp_annotations:
+              summary: "soon's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/soon calls the control cell with ends in 5d 23h 37m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: twopods
+            exp_annotations:
+              summary: "twopods's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/twopods calls the control cell with ends in -1h 23m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+      - eval_time: 26m
+        alertname: AerolVMEnrollmentCredentialExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: flapping
+            exp_annotations:
+              summary: "flapping's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/flapping calls the control cell with ends in 5d 23h 34m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: nocreated
+            exp_annotations:
+              summary: "nocreated's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/nocreated calls the control cell with ends in 5d 23h 34m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: refused
+            exp_annotations:
+              summary: "refused's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/refused calls the control cell with ends in -1h 26m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: refusing
+            exp_annotations:
+              summary: "refusing's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/refusing calls the control cell with ends in -22m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: soon
+            exp_annotations:
+              summary: "soon's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/soon calls the control cell with ends in 5d 23h 34m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+          - exp_labels:
+              severity: critical
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: twopods
+            exp_annotations:
+              summary: "twopods's enrollment credential ends within 7 days"
+              description: "The enrollment credential the operator of AerolCluster cells/twopods calls the control cell with ends in -1h 26m 0s (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+
   # The edge's records (ER15): 0 for 15 minutes fires; a record fixed in
   # time (back to 1) and a check that cannot tell (the series gone) do not.
   # Two cells of one name in two namespaces are two alerts (review of
