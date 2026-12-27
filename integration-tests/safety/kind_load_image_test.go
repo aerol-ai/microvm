@@ -232,8 +232,13 @@ func TestKindLoadImageLoadsTheNodesPlatformOrStops(t *testing.T) {
 			wantErr: []string{"loaded " + busybox + " (linux/amd64) into podmode"}},
 		{name: "an arm64 Docker saves arm64", image: busybox, have: true, env: []string{"FAKE_ARCH=aarch64"}, wantAsked: both,
 			wantSave: "docker save --platform linux/arm64 " + busybox, wantLoad: true, wantVerify: both},
-		{name: "AEROL_KIND_PLATFORM wins", image: busybox, have: true, env: []string{"AEROL_KIND_PLATFORM=linux/arm64/v8"}, wantAsked: both,
+		// With AEROL_KIND_PLATFORM set no node is asked for the image's ID:
+		// the ID cannot say which platform a node holds.
+		{name: "AEROL_KIND_PLATFORM wins", image: busybox, have: true, env: []string{"AEROL_KIND_PLATFORM=linux/arm64/v8"},
 			wantSave: "docker save --platform linux/arm64/v8 " + busybox, wantLoad: true, wantVerify: both},
+		{name: "AEROL_KIND_PLATFORM set and every node holds Docker's ID: it loads", image: busybox, have: true,
+			env:      []string{"AEROL_KIND_PLATFORM=linux/amd64", "FAKE_PRELOADED=" + fakeImageID},
+			wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both},
 		{name: "an image Docker lacks is pulled for the node's platform", image: curl, wantPulls: 1,
 			wantSave: "docker save --platform linux/amd64 " + curl, wantLoad: true, wantVerify: both},
 		{name: "a pull refused twice: waits 5 s, then 15 s, and the third pull loads", image: busybox, env: []string{"FAKE_PULL_FAILS=2"},
@@ -272,6 +277,11 @@ func TestKindLoadImageLoadsTheNodesPlatformOrStops(t *testing.T) {
 			wantAsked: both, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both},
 		{name: "one node lacks it: it loads, and every node is checked", image: busybox, have: true,
 			env:       []string{"FAKE_PRELOADED=" + fakeImageID, "FAKE_NODE_STALE=podmode-worker"},
+			wantAsked: both, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both},
+		// The first node too: a node that holds it later must not hide one
+		// that lacks it before.
+		{name: "the first node lacks it: it loads", image: busybox, have: true,
+			env:       []string{"FAKE_PRELOADED=" + fakeImageID, "FAKE_NODE_STALE=podmode-control-plane"},
 			wantAsked: both, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both},
 		// kind get nodes lists an HA cluster's load balancer too, a haproxy
 		// container with no crictl, which kind load skips.
@@ -523,8 +533,9 @@ func TestPulledImagesReachKindThroughTheLoader(t *testing.T) {
 		}
 	}
 	// lab.sh loads the probe image before each probe pod and the fetch
-	// pod, so twice.
-	if n := strings.Count(readRepoFile(t, "integration-tests", "byoc-lab", "lab.sh"), `"$ROOT/scripts/kind-load-image.sh" "$B" "$python_image"`); n != 2 {
-		t.Errorf("lab.sh loads $python_image through the loader %d times, want 2 (probe and fetcher_up)", n)
+	// pod, so twice, and each load stops the lab when it fails: the whole
+	// line is counted, so one load that only warns is caught too.
+	if n := strings.Count(readRepoFile(t, "integration-tests", "byoc-lab", "lab.sh"), `"$ROOT/scripts/kind-load-image.sh" "$B" "$python_image" || die "loading $python_image into $B"`); n != 2 {
+		t.Errorf("lab.sh loads $python_image through the loader, stopping when it fails, %d times; want 2 (probe and fetcher_up)", n)
 	}
 }
