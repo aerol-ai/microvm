@@ -165,6 +165,14 @@ func TestK8sVerifyRemoteCellRefuses(t *testing.T) {
 				`"name":"gw"},"roleRef":{"kind":"ClusterRole","name":"gw"},"subjects":[{"kind":"ServiceAccount","name":"prod-gateway","namespace":"aerolvm-system"}]`, 1)
 			f.roles["gw"] = k8sSignerRole
 		}, k8sRuleSignerRights, "ClusterRoleBinding gw gives get,update secrets (ClusterRole gw)"},
+		// The root ConfigMap's rule is allowed in any one namespace, but
+		// never cluster-wide: in every namespace it is a write nothing
+		// needs.
+		{"the root ConfigMap cluster-wide", func(f *fakeK8s) {
+			f.clusterRoleBindings = strings.Replace(f.clusterRoleBindings, `"name":"system:basic-user"},"roleRef":{"kind":"ClusterRole","name":"system:basic-user"},"subjects":[{"kind":"Group","name":"system:authenticated"}]`,
+				`"name":"gw"},"roleRef":{"kind":"ClusterRole","name":"gw"},"subjects":[{"kind":"ServiceAccount","name":"prod-gateway","namespace":"aerolvm-system"}]`, 1)
+			f.roles["gw"] = `{"rules":[` + k8sRootRule + `]}`
+		}, k8sRuleSignerRights, "ClusterRoleBinding gw gives get,update configmaps (ClusterRole gw)"},
 		{"URLs cluster-wide", func(f *fakeK8s) {
 			f.clusterRoleBindings = strings.Replace(f.clusterRoleBindings, `{"kind":"Group","name":"system:authenticated"}`, `{"kind":"User","name":"system:serviceaccount:aerolvm-system:prod-gateway"}`, 1)
 			f.roles["system:basic-user"] = `{"rules":[{"nonResourceURLs":["/metrics"],"verbs":["get"]}]}`
