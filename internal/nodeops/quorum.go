@@ -199,10 +199,17 @@ func rejoin(ctx context.Context, o QuorumOptions, node Node) (QuorumResult, erro
 		// With an empty Raft directory and the bootstrap flag, sandboxd
 		// starts a new one-server cluster of its own: a second leader. The
 		// flag alone cannot be turned off: the seed's cluster.env names no
-		// SB_BOOTSTRAP_PEERS, which config load then requires (#2469). So
-		// the seed is the server to recover, as the runbook says, but only
-		// while no other server leads: a second recovery is a second cell.
-		return res, fmt.Errorf("this is the seed server (SB_CLUSTER_BOOTSTRAP=true in %s), and it cannot rejoin a cell another server leads (#2469): with its Raft log moved aside it would start a cell of its own, and with SB_CLUSTER_BOOTSTRAP=false sandboxd does not start without SB_BOOTSTRAP_PEERS. Recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not: that makes a second cell", node.ConfigDir)
+		// SB_BOOTSTRAP_PEERS, which config load then requires (#2469).
+		// Recovering it is right only while no other server leads: a
+		// second recovery is a second cell. Once another leads, the way
+		// out differs. A machine joins again from nothing (reset, then a
+		// server join line). A pod has no tested way yet, so it stays in
+		// maintenance mode: that keeps sandboxd off its old Raft log, and
+		// it holds the operator back from making new servers. A new server
+		// keeps a lost one's ID and DNS name, and with an empty Raft
+		// configuration it grants its vote, so the old seed could win its
+		// old majority and lead a second cell.
+		return res, fmt.Errorf("this is the seed server (SB_CLUSTER_BOOTSTRAP=true in %s), and it cannot rejoin a cell another server leads (#2469): with its Raft log moved aside it would start a cell of its own, and with SB_CLUSTER_BOOTSTRAP=false sandboxd does not start without SB_BOOTSTRAP_PEERS. %s", node.ConfigDir, seedWayOut(o.Host))
 	}
 	if o.Host.UnitActive(ctx, sandboxdUnit) {
 		return res, fmt.Errorf("sandboxd is running here; stop it first (%s)", stopHint(o.Host))
@@ -263,6 +270,16 @@ func rejoin(ctx context.Context, o QuorumOptions, node Node) (QuorumResult, erro
 	}
 	_, err = startAndWait(ctx, o.Host, o.Out, node.HealthURL, o.Timeout, o.poll)
 	return res, err
+}
+
+// seedWayOut is what a refused seed does instead: recover only while no
+// server leads, else join again (a machine) or wait in maintenance mode (a
+// pod, #2469).
+func seedWayOut(h Host) string {
+	if inPodHost(h) {
+		return "If no server leads yet, recover on this server instead (kubernetes.md, \"Recover from lost servers\"). If another server already leads, do not recover here: that makes a second cell, and there is no tested way yet to join this server again (#2469). Leave it in maintenance mode; the operator replaces no lost server until it leaves. Out of maintenance mode sandboxd starts on its old Raft log, and a new server can vote it in as a second leader"
+	}
+	return "If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not recover here: that makes a second cell. Join this server again instead (lost-quorum-recovery.md, \"Rejoin Other Nodes\": aerolvm delete node, sandboxd reset --yes, a new server join line)"
 }
 
 func printRejoinSteps(out io.Writer, h Host) {

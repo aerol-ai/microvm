@@ -14,7 +14,12 @@ exposure changes, and recovery writes cannot commit until quorum returns.
 - Stop sandboxd on every surviving server-role node before writing
   `peers.json`.
 - Pick exactly one survivor as the recovery source.
-- Prefer the survivor with the highest Raft log index.
+- Prefer the survivor with the highest Raft log index. One exception, on
+  Kubernetes only: if the seed server is left, recover on it, even when
+  another server is newer. Writes that only the newer server had are then
+  lost. A seed pod has no tested way yet to join a cell another server
+  leads (issue #2469); see "Recover from lost servers" in
+  [kubernetes.md](kubernetes.md).
 - Do not delete old Raft data from other survivors until the recovered leader
   is healthy and backed up.
 
@@ -55,15 +60,22 @@ sudo find /var/lib/sandboxd/raft -maxdepth 2 -type f -printf '%TY-%Tm-%Td %TH:%T
   | sort | tail -20
 ```
 
-Choose the node with the most recent Raft state, with one rule first: if
-the seed server is left, choose the seed, even when another server has newer
-Raft state. The seed is the server `sandboxd init` set up. Its
-`/etc/sandboxd/cluster.env` sets `SB_CLUSTER_BOOTSTRAP=true` and no
-`SB_BOOTSTRAP_PEERS`, so it cannot rejoin a cell that another server leads:
-`recover-quorum --rejoin` refuses on it, and with
-`SB_CLUSTER_BOOTSTRAP=false` sandboxd refuses to start without
-`SB_BOOTSTRAP_PEERS` (issue #2469). Record why the node was chosen in the
-incident log.
+Choose the node with the most recent Raft state. Record why the node was
+chosen in the incident log.
+
+Also find the seed server, if it is left. The seed is the server that
+`sandboxd init` set up. It is the only server whose cluster settings set
+`SB_CLUSTER_BOOTSTRAP=true`:
+
+```bash
+sudo grep SB_CLUSTER_BOOTSTRAP /etc/sandboxd/cluster.env
+```
+
+The seed cannot rejoin with `recover-quorum --rejoin` (issue #2469). If the
+seed is the newest, recover on it. If another server is newer, recover on
+that server anyway, and then join the seed again from nothing, as
+[Rejoin Other Nodes](#rejoin-other-nodes) shows. Picking the seed over a
+newer server would lose the writes only the newer server had.
 
 ## Recovery Procedure
 
@@ -160,23 +172,38 @@ and starts sandboxd; the node finds the cluster through gossip and the leader
 adds it as a voter. It refuses on a node with `SB_CLUSTER_BOOTSTRAP=true` (the
 seed): with an empty Raft log that node would start a new cluster of its own.
 Setting `SB_CLUSTER_BOOTSTRAP=false` is not enough: sandboxd then refuses to
-start without `SB_BOOTSTRAP_PEERS` (issue #2469). That is why the seed, when it
-is left, is the node you recover ([Pick the Recovery Node](#pick-the-recovery-node)).
-If another server already leads, do not recover the seed as well: that makes a
-second cell. The refusal says the same.
+start without `SB_BOOTSTRAP_PEERS` (issue #2469). Do not recover the seed as
+well: that makes a second cell. Join it again instead, as below. The refusal
+says the same.
 
-If the node also lost its cluster settings or certificates, join it again
-instead. From your laptop, delete the old member and make a server token:
+Join a node again from nothing when it is the seed, or when it lost its
+cluster settings or certificates. From your laptop, delete the old member and
+make a server token:
 
 ```bash
 aerolvm delete node <node-id> --force
 aerolvm join-command --role server
 ```
 
-Then on the node:
+Before you reset the seed, check that the new leader holds the cluster's CA
+key. The reset removes the seed's copy, and without one on the leader no node
+can join and no certificate is renewed. On the leader:
 
 ```bash
-sudo sandboxd reset --yes      # removes the old cluster files and Raft data
+sudo test -s /etc/sandboxd/cluster-ca/ca.key && echo "the leader has the CA key"
+```
+
+A server that joined with `sandboxd join`, or ran `sandboxd adopt`, has it. A
+server added by the older join scripts does not: they keep `ca.key` on the
+seed only. Then copy the seed's `/etc/sandboxd/cluster-ca/ca.key` to the
+leader and run `sudo sandboxd adopt --ca-key <file>` there first. The seed
+gets the key back with its server join.
+
+Then on the node, back it up first: the reset deletes its Raft data.
+
+```bash
+sudo sandboxd backup --output /var/lib/sandboxd/backups/pre-reset-$(hostname).tar.gz
+sudo sandboxd reset --yes      # removes cluster.env, the certs, the CA store and Raft data
 # run the printed join line here, with --node-id <node-id> at the end
 ```
 

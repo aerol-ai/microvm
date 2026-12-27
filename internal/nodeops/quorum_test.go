@@ -270,24 +270,36 @@ func TestRecoverQuorumRejoin(t *testing.T) {
 			t.Fatalf("res %+v err %v", res, err)
 		}
 	})
+	const seed = "SB_CLUSTER_BOOTSTRAP=true\n"
 	for name, tc := range map[string]struct {
 		env     string
 		o       QuorumOptions
-		host    *fakeHost
+		host    Host
 		notRaft bool
 		want    string
+		never   string // not in the error
 	}{
-		"the seed":    {env: "SB_CLUSTER_BOOTSTRAP=true\n", want: "this is the seed server (SB_CLUSTER_BOOTSTRAP=true in "},
+		"the seed":    {env: seed, want: "this is the seed server (SB_CLUSTER_BOOTSTRAP=true in "},
 		"the seed, 1": {env: "SB_CLUSTER_BOOTSTRAP=1\n", want: "this is the seed server"},
 		// #2469: the old hint (turn the flag off) left a server that does
 		// not start; the refusal now names the issue and the runbook's way.
-		"the seed: why":   {env: "SB_CLUSTER_BOOTSTRAP=true\n", want: "it cannot rejoin a cell another server leads (#2469)"},
-		"the seed: what":  {env: "SB_CLUSTER_BOOTSTRAP=true\n", want: `Recover on this server instead (lost-quorum-recovery.md, "Pick the Recovery Node")`},
-		"the seed: when":  {env: "SB_CLUSTER_BOOTSTRAP=true\n", want: "If another server already leads, do not: that makes a second cell"},
-		"running":         {host: &fakeHost{active: true}, want: "sandboxd is running"},
-		"a worker":        {env: "SB_NODE_ROLE=worker\n", want: "only a server"},
-		"not a raft dir":  {notRaft: true, want: "holds no Raft data"},
-		"a failing start": {host: &fakeHost{startErr: errors.New("unit failed")}, o: QuorumOptions{Start: true}, want: "unit failed"},
+		"the seed: why": {env: seed, want: "it cannot rejoin a cell another server leads (#2469)"},
+		// A machine recovers the newest server, so the seed only when it
+		// is the newest; once another leads, the seed joins again.
+		"the seed: what": {env: seed, want: `If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, "Pick the Recovery Node")`},
+		"the seed: when": {env: seed, want: "If another server already leads, do not recover here: that makes a second cell"},
+		"the seed: then": {env: seed, want: `Join this server again instead (lost-quorum-recovery.md, "Rejoin Other Nodes": aerolvm delete node, sandboxd reset --yes, a new server join line)`, never: "maintenance mode"},
+		// A pod has no tested way to join again: it waits in maintenance
+		// mode, which also stops the operator making the new servers that
+		// could vote its old log in.
+		"the seed in a pod: what": {env: seed, host: maintenancePod(t), want: `If no server leads yet, recover on this server instead (kubernetes.md, "Recover from lost servers")`, never: "sandboxd reset"},
+		"the seed in a pod: when": {env: seed, host: maintenancePod(t), want: "If another server already leads, do not recover here: that makes a second cell, and there is no tested way yet to join this server again (#2469)"},
+		"the seed in a pod: then": {env: seed, host: maintenancePod(t), want: "Leave it in maintenance mode; the operator replaces no lost server until it leaves", never: "lost-quorum-recovery.md"},
+		"the seed in a pod: why":  {env: seed, host: maintenancePod(t), want: "Out of maintenance mode sandboxd starts on its old Raft log, and a new server can vote it in as a second leader"},
+		"running":                 {host: &fakeHost{active: true}, want: "sandboxd is running"},
+		"a worker":                {env: "SB_NODE_ROLE=worker\n", want: "only a server"},
+		"not a raft dir":          {notRaft: true, want: "holds no Raft data"},
+		"a failing start":         {host: &fakeHost{startErr: errors.New("unit failed")}, o: QuorumOptions{Start: true}, want: "unit failed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := survivor(t, tc.env)
@@ -301,6 +313,9 @@ func TestRecoverQuorumRejoin(t *testing.T) {
 			_, _, err := recoverQuorum(t, n, tc.o)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if tc.never != "" && strings.Contains(err.Error(), tc.never) {
+				t.Fatalf("err = %v, has %q", err, tc.never)
 			}
 			if tc.want != "unit failed" && !exists(filepath.Join(n.lib, "raft", "raft-stable.bolt")) {
 				t.Fatal("a refused rejoin moved the Raft log")
