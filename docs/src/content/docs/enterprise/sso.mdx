@@ -121,7 +121,7 @@ Any credential can ask the server who it is. Run this first when a call is refus
     let me = client.whoami()?;
     println!("{} {}", me.principal.id, me.principal.name);
     println!("{} {:?} {:?}", me.role, me.team, me.expires_at);
-    println!("made {:?}", me.created_at);
+    println!("made {}", me.created_at.as_deref().unwrap_or("(unknown)"));
     ```
   </TabItem>
   <TabItem label="Java">
@@ -134,7 +134,7 @@ Any credential can ask the server who it is. Run this first when a call is refus
     WhoAmI me = client.whoami();
     System.out.println(me.principal.id + " " + me.principal.name);
     System.out.println(me.role + " " + me.team + " " + me.expiresAt);
-    System.out.println("made " + me.createdAt);
+    System.out.println("made " + (me.createdAt != null ? me.createdAt : "(unknown)"));
     ```
   </TabItem>
 </Tabs>
