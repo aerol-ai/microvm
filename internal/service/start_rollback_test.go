@@ -29,12 +29,14 @@ import (
 // or containerd call does, and the stop-time clears of an address are
 // recorded, in order with the stop (calls). applyPolicyErr fails the
 // start's egress apply, and clearErr the address's rule clear. A slowStop
-// takes all the time its context gives it, and then stops.
+// takes all the time its context gives it, and then stops; afterSlowStop,
+// if set, runs as it ends.
 type rollbackRuntime struct {
 	*recordingRuntime
 	applyPolicyErr error
 	clearErr       error
 	slowStop       bool
+	afterSlowStop  func()
 	ruleClears     []string
 	policyClears   []string
 	calls          []string // "stop", "rules:<ip>", "policy:<ip>"
@@ -43,6 +45,9 @@ type rollbackRuntime struct {
 func (r *rollbackRuntime) Stop(ctx context.Context, ref string) error {
 	if r.slowStop {
 		<-ctx.Done()
+		if r.afterSlowStop != nil {
+			r.afterSlowStop()
+		}
 	} else if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -88,18 +93,27 @@ func (r *rollbackRuntime) clearedAfterStop(ip string) bool {
 
 // rollbackCaddy is routeAdminCaddyFake with one route's writes and deletes
 // refused (500) while failID is set; onFail runs as it refuses a write.
-// A read of the config (reconcile's route GC) finds it empty.
+// While hangDeletes is set, every other route delete gets no answer until
+// its caller gives up. A read of the config (reconcile's route GC) finds
+// it empty.
 type rollbackCaddy struct {
 	*routeAdminCaddyFake
-	mu     sync.Mutex
-	failID string
-	onFail func()
+	mu          sync.Mutex
+	failID      string
+	onFail      func()
+	hangDeletes bool
 }
 
 func (c *rollbackCaddy) setFail(id string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.failID = id
+}
+
+func (c *rollbackCaddy) setHangDeletes(hang bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hangDeletes = hang
 }
 
 // seedRoute puts an HTTP route in place, as an earlier start or stop left it.
@@ -113,13 +127,17 @@ func (c *rollbackCaddy) handler(t *testing.T) http.Handler {
 	inner := c.routeAdminCaddyFake.handler(t)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c.mu.Lock()
-		fail, onFail := c.failID, c.onFail
+		fail, onFail, hang := c.failID, c.onFail, c.hangDeletes
 		c.mu.Unlock()
 		if fail != "" && r.URL.Path == "/id/"+fail && (r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
 			if onFail != nil && r.Method == http.MethodPatch {
 				onFail()
 			}
 			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		if hang && r.Method == http.MethodDelete {
+			<-r.Context().Done()
 			return
 		}
 		if r.Method == http.MethodGet {
@@ -162,6 +180,27 @@ func refuseStarted(t *testing.T, dbPath, id string) (heal func()) {
 	}
 }
 
+// refuseFailed makes the store refuse to write id's failure (status
+// error), until heal.
+func refuseFailed(t *testing.T, dbPath, id string) (heal func()) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", sqliteDSNForTest(dbPath))
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`CREATE TRIGGER refuse_failed BEFORE UPDATE OF status ON sandboxes
+		WHEN NEW.id = '` + id + `' AND NEW.status = 'error'
+		BEGIN SELECT RAISE(ABORT, 'failure write refused'); END;`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	return func() {
+		if _, err := db.Exec(`DROP TRIGGER refuse_failed`); err != nil {
+			t.Fatalf("drop trigger: %v", err)
+		}
+	}
+}
+
 // A start that fails after its runtime started the sandbox stops it again
 // and gives back all it took: the run, the egress on its new address, the
 // routes it published, its mounts and its admission. The row records the
@@ -196,6 +235,12 @@ func TestStartFailureAfterRuntimeStartRollsBack(t *testing.T) {
 		stopFails bool
 		// serverless: the row is an armed serverless sandbox.
 		serverless bool
+		// routesKept: the rollback's route deletes get no answer, so the
+		// routes they were to remove stay.
+		routesKept bool
+		// rowRefused: the store refuses the row's failure write, so the
+		// row stays as it was and the rollback logs the failed write.
+		rowRefused bool
 	}{
 		{
 			name: "egress apply fails",
@@ -260,18 +305,53 @@ func TestStartFailureAfterRuntimeStartRollsBack(t *testing.T) {
 		{
 			// A stop that takes its whole budget (a VM writing a large
 			// snapshot) leaves the route deletes and the row write their
-			// own.
+			// own. The stop's budget is cut short; when it ends, the
+			// normal budget is back for the contexts made after the stop,
+			// so the steps after it do not have to fit in a short one
+			// under load (#2442).
 			name: "a slow stop",
 			plant: func(t *testing.T, a plantArgs) func() {
 				restore := createRollbackTimeout
-				createRollbackTimeout = 500 * time.Millisecond
+				createRollbackTimeout = 200 * time.Millisecond
 				t.Cleanup(func() { createRollbackTimeout = restore })
 				a.fake.setFail(caddy.PortRouteID(a.id, port))
 				a.rt.slowStop = true
+				a.rt.afterSlowStop = func() { createRollbackTimeout = restore }
 				return func() { a.fake.setFail(""); a.rt.slowStop = false }
 			},
 			wantErr:  "patch caddy route failed: 500",
 			routesIn: true,
+		},
+		{
+			// Route deletes that get no answer (a Caddy that is
+			// struggling, likely when a route write is what failed the
+			// start) use all the steps' budget. The row write has its own,
+			// and still records the failed start (#2442).
+			name: "slow route deletes",
+			plant: func(t *testing.T, a plantArgs) func() {
+				restore := createRollbackTimeout
+				createRollbackTimeout = 800 * time.Millisecond
+				t.Cleanup(func() { createRollbackTimeout = restore })
+				a.fake.setFail(caddy.PortRouteID(a.id, port))
+				a.fake.setHangDeletes(true)
+				return func() { a.fake.setFail(""); a.fake.setHangDeletes(false) }
+			},
+			wantErr:    "patch caddy route failed: 500",
+			routesIn:   true,
+			routesKept: true,
+		},
+		{
+			// The store refuses the failure write: the row stays as it
+			// was, and the rollback says so in the log (#2442).
+			name: "the row write is refused too",
+			plant: func(t *testing.T, a plantArgs) func() {
+				a.fake.setFail(caddy.SandboxRouteID(a.id))
+				healRow := refuseFailed(t, a.dbPath, a.id)
+				return func() { a.fake.setFail(""); healRow() }
+			},
+			wantErr:    "patch caddy route failed: 500",
+			routesIn:   true,
+			rowRefused: true,
 		},
 		{
 			// Its stop left a wake route, which the start's route replaced:
@@ -292,6 +372,8 @@ func TestStartFailureAfterRuntimeStartRollsBack(t *testing.T) {
 			base := &recordingRuntime{startState: &models.SandboxRuntimeState{SandboxID: id, ContainerID: "ctr-new", ContainerIP: newIP, Status: models.SandboxStatusStarted}}
 			rt := &rollbackRuntime{recordingRuntime: base}
 			svc, st, _ := newServiceRuntimeHarnessAtPath(t, dbPath, rt)
+			logs := &syncWriter{}
+			svc.logger = slog.New(slog.NewTextHandler(logs, nil))
 			fake := withRollbackCaddy(t, svc, tc.serverless)
 			// A mount leaves the sandbox's mount folder; the rollback's
 			// unmount is what removes it.
@@ -350,7 +432,14 @@ func TestStartFailureAfterRuntimeStartRollsBack(t *testing.T) {
 			if err != nil {
 				t.Fatalf("store.Get: %v", err)
 			}
-			if got.Status != models.SandboxStatusError || got.LastError == "" || !strings.Contains(got.LastError, tc.wantErr) {
+			if tc.rowRefused {
+				if got.Status != models.SandboxStatusStopped || got.LastError != "" {
+					t.Fatalf("row after a refused failure write: status %q, last_error %q; want it as it was", got.Status, got.LastError)
+				}
+				if out := logs.String(); !strings.Contains(out, "start: the failed start is not recorded on the row") || !strings.Contains(out, "failure write refused") {
+					t.Fatalf("the refused row write is not in the log:\n%s", out)
+				}
+			} else if got.Status != models.SandboxStatusError || got.LastError == "" || !strings.Contains(got.LastError, tc.wantErr) {
 				t.Fatalf("row after the failed start: status %q, last_error %q; want error with %q", got.Status, got.LastError, tc.wantErr)
 			}
 			if svc.warmCacheHit(id) {
@@ -385,9 +474,9 @@ func TestStartFailureAfterRuntimeStartRollsBack(t *testing.T) {
 					t.Fatalf("mount folder after the failed start: %v; want it unmounted and removed", mountErr)
 				case active != 0:
 					t.Fatalf("active sandboxes after the failed start = %d, want the admission released", active)
-				case fake.hasHTTPRoute(caddy.SandboxRouteID(id)) || fake.hasHTTPRoute(caddy.PortRouteID(id, port)):
+				case !tc.routesKept && (fake.hasHTTPRoute(caddy.SandboxRouteID(id)) || fake.hasHTTPRoute(caddy.PortRouteID(id, port))):
 					t.Fatal("a route of the failed start is left, dialing a stopped sandbox")
-				case tc.routesIn && fake.hasHTTPRoute(customRoute):
+				case tc.routesIn && !tc.routesKept && fake.hasHTTPRoute(customRoute):
 					t.Fatal("the custom domain's route is left, dialing a stopped sandbox")
 				case tc.serverless && !fake.hasHTTPRoute(caddy.WakePortRouteID(id, port)):
 					t.Fatal("the armed sandbox lost its wake route: the next request cannot wake it")
