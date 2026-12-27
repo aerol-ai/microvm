@@ -592,6 +592,30 @@ func TestRunAuditCapabilityRefreshRetriesAFailedBootPushWithinMinutes(t *testing
 	}
 }
 
+// The retry pass runs 5 to 10 minutes after a pass that left a sandbox
+// pending (the runbook: "The pass runs again 5 to 10 minutes later"): not the
+// daily pass's wait, and spread so nodes that booted together do not
+// retry together.
+func TestAuditRetryWaitIsFiveToTenMinutes(t *testing.T) {
+	d := &Driver{}
+	seen := map[time.Duration]bool{}
+	for range 200 {
+		w := d.auditRetryWait()
+		if w < 5*time.Minute || w >= 10*time.Minute {
+			t.Fatalf("retry wait %v, want 5 to 10 minutes", w)
+		}
+		seen[w] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("200 retry waits were all %v: no random part", d.auditRetryWait())
+	}
+	// A test's shorter wait stands in for the default, with the same spread.
+	d.auditRetryEvery = time.Second
+	if w := d.auditRetryWait(); w < time.Second || w >= 2*time.Second {
+		t.Fatalf("retry wait with auditRetryEvery 1s = %v, want 1 to 2 s", w)
+	}
+}
+
 // P3-1: a push for an incarnation the worker no longer runs is refused by
 // the worker. A restore or recreate bound a new one with its own
 // capability: the driver does not count the refusal as a failure.

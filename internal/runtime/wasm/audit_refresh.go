@@ -445,6 +445,17 @@ func (d *Driver) AuditCapabilityCounts() (expiring, legacy int) {
 	return expiring, legacy
 }
 
+// auditRetryWait is the wait before a retry pass: auditCapabilityRetryEvery
+// (or the test's auditRetryEvery), plus a random part up to as long again,
+// so nodes that booted together do not retry together.
+func (d *Driver) auditRetryWait() time.Duration {
+	base := d.auditRetryEvery
+	if base <= 0 {
+		base = auditCapabilityRetryEvery
+	}
+	return base + rand.N(base)
+}
+
 // RunAuditCapabilityRefresh runs a pass now, then every day, until ctx
 // ends; while a pass leaves sandboxes pending, a retry pass runs 5 to 10
 // minutes on. Call it once, after adoption.
@@ -455,10 +466,6 @@ func (d *Driver) RunAuditCapabilityRefresh(ctx context.Context) {
 	every := d.auditRefreshEvery
 	if every <= 0 {
 		every = auditCapabilityRefreshEvery
-	}
-	retryEvery := d.auditRetryEvery
-	if retryEvery <= 0 {
-		retryEvery = auditCapabilityRetryEvery
 	}
 	full := true
 	var nextFull time.Time
@@ -474,7 +481,7 @@ func (d *Driver) RunAuditCapabilityRefresh(ctx context.Context) {
 		wait := time.Until(nextFull)
 		full = true
 		if report.Pending > 0 {
-			if retryWait := retryEvery + rand.N(retryEvery); retryWait < wait {
+			if retryWait := d.auditRetryWait(); retryWait < wait {
 				wait, full = retryWait, false
 			}
 		}

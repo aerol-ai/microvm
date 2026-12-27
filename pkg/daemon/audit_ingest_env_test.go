@@ -23,7 +23,9 @@ func TestDropAuditIngestKeysFromEnvKeepsThemInConfigOnly(t *testing.T) {
 	if cfg.AuditIngestToken != "current-ingest-key" || cfg.AuditIngestTokenPrevious != "previous-ingest-key" {
 		t.Fatalf("config lost the keys: %q %q", cfg.AuditIngestToken, cfg.AuditIngestTokenPrevious)
 	}
-	for _, k := range auditIngestKeyEnv {
+	// The names are spelled out, not read from auditIngestKeyEnv: a list
+	// that loses one must fail here.
+	for _, k := range []string{"SB_AUDIT_INGEST_TOKEN", "SB_AUDIT_INGEST_TOKEN_PREVIOUS"} {
 		if v, ok := os.LookupEnv(k); ok {
 			t.Fatalf("%s still in the environment: %q", k, v)
 		}
