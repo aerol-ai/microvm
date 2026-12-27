@@ -765,7 +765,10 @@ with no lock held, and then acts on two rules:
 
 - **A folder that breaks the rules is cut, whatever the total.** A
   worker that keeps the rules writes only its spill file, up to 4 MiB,
-  and its empty lock. sandboxd logs `a WASM worker spill folder breaks
+  its empty lock, and, while it stops, one empty stop file
+  (`stop.draining`, `stop.writing` or `stop.done`, read and removed when
+  it exits; see [wasm-runtime-health.md](wasm-runtime-health.md)). A
+  stop file with anything in it is a break. sandboxd logs `a WASM worker spill folder breaks
   the spill rules` with the folder, the sandbox and why. It stops the
   folder's worker first, if one is running (next section). Then a spill
   file over 4 MiB is removed unread, with one `spill_too_large` gap
@@ -825,7 +828,8 @@ folder, the sandbox, the size and the cap. Counters:
 ### WASM worker stopped for its spill folder (`SandboxdAuditWasmWorkerQuarantined`)
 
 A worker that keeps the rules never writes more than 4 MiB to its spill
-file, and writes nothing else in its folder. A folder with either is a
+file, and writes nothing else in its folder but its empty lock and, while
+it stops, one empty stop file. A folder with either is a
 worker that broke the rules. Most likely its guest escaped the WASM
 engine. Before it cuts the folder, sandboxd quarantines that worker. It
 stops it at once (in privilege mode `split`, through the root helper),

@@ -180,8 +180,9 @@ func sizeSpillFolder(dir, name string) (spillFolder, bool) {
 }
 
 // sizeSpillEntry adds one entry of f. In a worker's folder anything but a
-// plain spill file and an empty plain lock is foreign. In the root folder,
-// sandboxd's own, a file that is neither is counted but left alone.
+// plain spill file, an empty plain lock and an empty plain stop file is
+// foreign. In the root folder, sandboxd's own, a file that is none of
+// these is counted but left alone.
 func sizeSpillEntry(f *spillFolder, e os.DirEntry, worker bool) {
 	st, err := e.Info()
 	if err != nil {
@@ -196,6 +197,16 @@ func sizeSpillEntry(f *spillFolder, e os.DirEntry, worker bool) {
 		}
 	case auditlog.LockFileName:
 		if plainSpillFile(st) && st.Size() == 0 {
+			return
+		}
+	default:
+		// A stopping worker keeps one empty stop file here (#2057) until
+		// Supervisor.Stop reads and removes it, after the worker exits.
+		// Read as foreign, a pass in that window would quarantine the
+		// worker in its last write and remove the file Stop reads. Only
+		// the three names, and only empty: a stop file with bytes in it,
+		// a link or a folder stays foreign.
+		if auditlog.IsWorkerStopFile(e.Name()) && plainSpillFile(st) && st.Size() == 0 {
 			return
 		}
 	}
