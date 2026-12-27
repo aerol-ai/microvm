@@ -124,7 +124,7 @@ func (d *Driver) Start(ctx context.Context, sandboxID string) (*models.SandboxRu
 		Args:           append([]string(nil), inst.baseArgs...),
 		WASIListenPort: wasmengine.WASIListenPortDisabled,
 	}, inst.memoryMB, d.cfg.DefaultWallTimeout)
-	if err := d.bindAuditCapability(sandboxID, &caps); err != nil {
+	if err := d.bindAuditCapability(sandboxID, inst.socketPath, &caps); err != nil {
 		return nil, err
 	}
 	d.bindNetworkBlocks(sandboxID, &caps)

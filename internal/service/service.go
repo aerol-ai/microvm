@@ -306,6 +306,13 @@ type Service struct {
 	// auditIngestKey caches the resolved capability signing key (see
 	// auditIngestSigningKey); guarded by auditIngestMu.
 	auditIngestKey string
+	// auditIngestPrev is the ingest key before a rotation and until when it
+	// is accepted (audit_ingest_keys.go, #2059); guarded by auditIngestMu.
+	// auditIngestUnknownKeys counts capabilities no held key signed since
+	// start, and auditIngestUnknownLogAt is when that was last logged.
+	auditIngestPrev         auditIngestPrevious
+	auditIngestUnknownKeys  atomic.Int64
+	auditIngestUnknownLogAt atomic.Int64
 	// auditLeases answers the per-event egress audit binding check from a
 	// short-lived, lifecycle-fenced lease instead of a control-plane read per
 	// record. See internal/service/audit_ownership_lease.go.

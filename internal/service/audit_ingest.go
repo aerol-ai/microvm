@@ -200,6 +200,9 @@ func (s *Service) StartAuditIngestServer(ctx context.Context) error {
 			<-ctx.Done()
 			s.StopAuditIngestServer()
 		}()
+		// A previous key after a rotation is accepted for a day only
+		// (audit_ingest_keys.go): end it on time on an idle node too.
+		go s.watchPreviousAuditIngestKeys(ctx, token)
 	}
 	if s.logger != nil {
 		s.logger.Info("audit ingest listening", "addr", ln.Addr().String())
@@ -412,9 +415,20 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "sandbox capability required", http.StatusUnauthorized)
 		return
 	}
-	sandboxID, incarnationID, err := auditlog.ParseAndVerifyEgressCapability(ing.token, capability, time.Now().UTC())
+	sandboxID, incarnationID, err := ing.svc.verifyEgressCapability(ing.token, capability, time.Now().UTC())
 	if err != nil {
 		auditIngestRejectedTotal.Add(1)
+		if errors.Is(err, auditlog.ErrCapabilityMismatch) {
+			// No key this sandboxd holds signed it: the ingest key changed
+			// with no previous key accepted (#2059), or it is forged. A 5xx,
+			// so the worker spills the record and the drain makes it a gap:
+			// the loss shows in the log, not only in a worker's counter.
+			// A worker with no spill folder is not counted as a loss here:
+			// that count pages, and anyone on the host can post a forged
+			// capability (auditIngestUnknownKeyTotal counts it).
+			http.Error(w, "capability signed by an unknown key", http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

@@ -546,6 +546,22 @@ groups:
           description: "aerolvm_audit_ingest_unverified_lost_total increased in the last 5 minutes. The node could not read a WASM sandbox's placement to check its egress records, and the worker that sent them has no audit spill folder, so it dropped them. No gap marker is written. The loss stops when placement reads succeed again: fix the link to the cell or the placement reads (aerolvm_audit_ingest_unverified_total rises with them). The runbook says which workers have no spill folder."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#egress-records-lost-sandboxdauditegressrecordslost"
 
+      # A running WASM sandbox's egress audit capability runs out within a
+      # week (#2059). A capability lasts 30 days and the daily refresh
+      # renews it with 15 left, so this means a week of failed refreshes.
+      # When it runs out, the ingest refuses the sandbox's egress records
+      # and its worker drops them, with no gap in the audit log.
+      - alert: SandboxdWasmAuditCapabilityExpiring
+        expr: aerolvm_wasm_audit_capability_expiring > 0
+        for: 1h
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "WASM egress audit capabilities on {{ $labels.instance }} run out within a week"
+          description: "{{ $value }} running WASM sandbox(es) on {{ $labels.instance }} hold an egress audit capability that runs out within 7 days: the daily refresh has failed for a week (aerolvm_wasm_audit_capability_refresh_failed_total rises with it). When a capability runs out, that sandbox's egress records are refused and lost, with no gap in the audit log. sandboxd's log names each sandbox and the error."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-audit-capabilities-sandboxdwasmauditcapabilityexpiring"
+
       # One sandbox is over its per-sandbox egress evidence budget. Not data
       # loss in the gap sense — the refusals are recorded as that sandbox's own
       # rate_limited record — but sustained firing means a tenant is flooding

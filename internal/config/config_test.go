@@ -2017,10 +2017,20 @@ func TestEnterpriseModeRequiresStrongPAT(t *testing.T) {
 		t.Fatalf("Load error = %v, want weak ingest token rejection", err)
 	}
 	t.Setenv("SB_AUDIT_INGEST_TOKEN", strings.Repeat("i", minEnterpriseCredentialBytes))
+	// The previous ingest key of a rotation (#2059) is held to the same
+	// strength: a weak one would sign records for 24 hours after each start.
+	t.Setenv("SB_AUDIT_INGEST_TOKEN_PREVIOUS", "weak-previous-ingest-token")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_AUDIT_INGEST_TOKEN_PREVIOUS") {
+		t.Fatalf("Load error = %v, want weak previous ingest token rejection", err)
+	}
+	t.Setenv("SB_AUDIT_INGEST_TOKEN_PREVIOUS", " "+strings.Repeat("p", minEnterpriseCredentialBytes)+" ")
 	t.Setenv("SB_SECRET_AUDIT_WITNESS_INTERVAL", "15s")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load with witness interval: %v", err)
+	}
+	if cfg.AuditIngestTokenPrevious != strings.Repeat("p", minEnterpriseCredentialBytes) {
+		t.Fatalf("AuditIngestTokenPrevious = %q, want the trimmed token", cfg.AuditIngestTokenPrevious)
 	}
 	if cfg.SecretAuditWitnessInterval != 15*time.Second {
 		t.Fatalf("SecretAuditWitnessInterval = %v, want 15s", cfg.SecretAuditWitnessInterval)

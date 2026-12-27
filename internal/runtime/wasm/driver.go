@@ -33,7 +33,18 @@ type Driver struct {
 	net                   *networkGateway
 	warmPool              WarmPool
 	stateKV               statekv.Store
-	auditCapabilityIssuer func(sandboxID string) (capability, incarnationID string, err error)
+	auditCapabilityIssuer func(sandboxID string, ttl time.Duration) (capability, incarnationID string, err error)
+	// The egress audit capabilities handed to workers (audit_refresh.go):
+	// auditCaps is each sandbox's last one, auditSockets what is known of a
+	// worker's support for a new one while it runs. auditMu guards both;
+	// auditRefreshMu runs one refresh pass at a time. auditNow and
+	// auditRefreshEvery stand in for the clock and the day in tests.
+	auditMu           sync.Mutex
+	auditCaps         map[string]auditCapState
+	auditSockets      map[string]auditSocketState
+	auditRefreshMu    sync.Mutex
+	auditNow          func() time.Time
+	auditRefreshEvery time.Duration
 	// waitListenReady overrides guest TCP readiness polling (tests).
 	waitListenReady func(host string, port int) error
 
@@ -154,20 +165,24 @@ func (d *Driver) SetStateKV(kv statekv.Store) {
 
 // SetAuditCapabilityIssuer installs the daemon-owned capability mint. Workers
 // receive only a sandbox-scoped token; they never inherit the master key.
-func (d *Driver) SetAuditCapabilityIssuer(issuer func(string) (string, string, error)) {
+// The driver picks each capability's lifetime (audit_refresh.go).
+func (d *Driver) SetAuditCapabilityIssuer(issuer func(sandboxID string, ttl time.Duration) (string, string, error)) {
 	d.auditCapabilityIssuer = issuer
 }
 
-func (d *Driver) bindAuditCapability(sandboxID string, caps *wasmengine.Capabilities) error {
+// bindAuditCapability puts sandboxID's capability into caps, for the worker
+// on socket to instantiate it with.
+func (d *Driver) bindAuditCapability(sandboxID, socket string, caps *wasmengine.Capabilities) error {
 	if d == nil || caps == nil || d.auditCapabilityIssuer == nil {
 		return nil
 	}
-	capability, incarnationID, err := d.auditCapabilityIssuer(sandboxID)
+	capability, incarnationID, err := d.auditCapabilityIssuer(sandboxID, d.auditTTLFor(socket))
 	if err != nil {
 		return fmt.Errorf("issue egress audit capability: %w", err)
 	}
 	caps.AuditCapability = capability
 	caps.AuditIncarnation = incarnationID
+	d.noteAuditCapability(sandboxID, socket, capability)
 	return nil
 }
 

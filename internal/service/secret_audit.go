@@ -3048,13 +3048,14 @@ func (s *Service) ensureSecretAuditSink() {
 			// scopes their ingest capabilities. Resolved per drain, not at
 			// construction: the sink drains at boot, before the ingest server
 			// starts, and the key must be the persisted one so records spilled
-			// across a restart still verify.
+			// across a restart still verify. After a rotation of the key, the
+			// previous one verifies them for a day (#2059).
 			spillVerify: func(capability string, now time.Time) (string, string, error) {
 				key, err := s.auditIngestSigningKey()
 				if err != nil {
 					return "", "", err
 				}
-				return auditlog.ParseAndVerifyEgressCapability(key, capability, now)
+				return s.verifyEgressCapability(key, capability, now)
 			},
 			spillActor: s.auditActor,
 			spillOwnerRef: func(sandboxID string) string {
