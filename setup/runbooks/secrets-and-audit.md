@@ -646,8 +646,15 @@ What to expect and check:
    WASM workers' egress records are kept: the ingest answers them 503, in
    every mode, so each worker keeps them in its spill folder, and the next
    sandboxd with a working writer adds them to the log (#2060). Each worker
-   keeps at most 4 MiB. A record from a worker with no spill folder is lost,
-   and counted in `aerolvm_audit_events_dropped_total`.
+   keeps at most 4 MiB. Past that, the worker holds new records back and
+   counts them as lost (`aerolvm_wasm_egress_audit_spill_full_total` on the
+   worker, one per batch held back). Once a working writer has drained the
+   file, the drain writes one loss record for each sandbox, with the count
+   (item 6). The folders of workers that ended (`gone-<label>`) stay too,
+   until a working writer drains them. While the writer is down, nothing
+   caps their total: each holds up to 4 MiB, and they pile up as sandboxes
+   come and go. Watch the data disk. A record from a worker with no spill
+   folder is lost, and counted in `aerolvm_audit_events_dropped_total`.
 
 4. Mitigate: free disk, reduce decrypt storms, restart only after capturing the
    current JSONL for evidence.

@@ -522,6 +522,14 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			auditIngestRejectedTotal.Add(1)
+			if (errors.Is(err, errSecretAuditSinkClosed) || errors.Is(err, errSecretAuditSinkUnavailable)) &&
+				unverifiedRecordLost(r.Header.Get(auditIngestHeaderSpill), ing.svc.cfg.PrivilegeMode) {
+				// Refused before the writer (a shut sink at shutdown, or
+				// none): writeEventBatch, which counts a failed write as
+				// dropped, never saw it. A worker with no spill folder
+				// loses it here, as on the non-durable branch below.
+				auditEventsDroppedTotal.Add(1)
+			}
 			http.Error(w, "audit persistence unavailable", http.StatusServiceUnavailable)
 			return
 		}

@@ -180,6 +180,51 @@ func TestAuditIngestRefusesWhenTheSinkWritesNothing(t *testing.T) {
 	}
 }
 
+// A durable sink that refuses a record before its writer (shut at
+// shutdown, or none) answers 503 as a failed write does. writeEventBatch
+// never sees the record, so the ingest counts it as dropped when the
+// worker has no spill folder to keep it, and not when it spills.
+func TestAuditIngestCountsARecordAShutSinkLoses(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Create(t.Context(), &models.Sandbox{ID: "sb", Image: "wasm", Status: models.SandboxStatusStarted, AuditIncarnationID: "inc"}); err != nil {
+		t.Fatal(err)
+	}
+	shut := &fileAuditSink{}
+	shut.closed.Store(true)
+	for _, tc := range []struct {
+		name    string
+		sink    SecretAuditSink
+		spill   string
+		dropped int64
+	}{
+		{name: "shut sink, the worker spills", sink: shut, spill: "1"},
+		{name: "shut sink, no spill folder", sink: shut, spill: "0", dropped: 1},
+		{name: "no sink, no spill folder", sink: (*fileAuditSink)(nil), spill: "0", dropped: 1},
+		{name: "no sink, the worker spills", sink: (*fileAuditSink)(nil), spill: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &Service{store: st, secretAudit: tc.sink}
+			svc.secretAuditOnce.Do(func() {})
+			ing := &auditIngestServer{svc: svc, token: "master-key"}
+			dropped, rejected := auditEventsDroppedTotal.Value(), auditIngestRejectedTotal.Value()
+			rec := postEgressRecordSpill(t, ing, scopedAuditCapability(t, "master-key", "sb", "inc"), tc.spill)
+			if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "audit persistence unavailable") {
+				t.Fatalf("status = %d (%q), want 503 audit persistence unavailable", rec.Code, rec.Body.String())
+			}
+			if d := auditEventsDroppedTotal.Value() - dropped; d != tc.dropped {
+				t.Fatalf("dropped +%d, want +%d", d, tc.dropped)
+			}
+			if auditIngestRejectedTotal.Value()-rejected != 1 {
+				t.Fatal("the refused record was not counted rejected")
+			}
+		})
+	}
+}
+
 func TestAuditIngestRejectsCapabilityAfterSandboxDeletion(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
