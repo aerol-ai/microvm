@@ -565,18 +565,12 @@ func TestSignerNoRootSignsNoKeySet(t *testing.T) {
 	if _, _, err := g.Entries(); err != nil {
 		t.Fatalf("after the root's write: %v", err)
 	}
-	// No randomness for the root: the pass fails, and writes nothing.
-	put(t, f, ring, old)
-	w := f.writes()
-	g.rand = bytes.NewReader(nil)
-	if _, err := g.Sync(context.Background(), old.Generation, true); err == nil || f.writes() != w {
-		t.Fatalf("a root from no randomness: %v, %d writes", err, f.writes()-w)
-	}
 }
 
 // A change (a revoke) to a state with no root gives it one in the same
 // write: a revoke never waits for a pass (made.go). An identity rotation
-// does the same (identity.go).
+// does the same (identity.go); TestEveryWriteGivesARootOrNone covers both
+// paths, and the passes'.
 func TestChangeGivesAnOlderStateARoot(t *testing.T) {
 	ctx := context.Background()
 	ring, f, clock := dataRing(t), emptySecret(), newClock()
@@ -594,9 +588,92 @@ func TestChangeGivesAnOlderStateARoot(t *testing.T) {
 	if st := stored(t, f, ring); st.Root == nil || st.Version != StateVersion || st.Generation != old.Generation+1 {
 		t.Fatalf("the revoke's write: %v", st.LogValue())
 	}
-	put(t, f, ring, old)
-	g.rand = bytes.NewReader(make([]byte, 8)) // the tag, then no root
-	if changed, err := g.Revoke(ctx, map[string]int64{testID(2): exp}); err == nil || changed {
-		t.Fatalf("a revoke with no root to give: %v, %v", changed, err)
+}
+
+// Every path that writes a state with no root (an empty Secret, or one an
+// older build wrote) makes the root in that same write. With no randomness
+// left for the root, it fails on the root itself and writes nothing, so no
+// version 5 state without a root ever reaches the Secret. The same path
+// with randomness then writes the root. bytes is what each path reads
+// before the root (keys, the revoke's tag), so the failure is the root's
+// and not an earlier read's, or a floor's refusal.
+func TestEveryWriteGivesARootOrNone(t *testing.T) {
+	ctx := context.Background()
+	// rootless puts back what the Secret holds as a build before #2004
+	// wrote it, a generation above, so no floor refuses it.
+	rootless := func(t *testing.T, f *fakeAPI, ring *secrets.Cipher) {
+		t.Helper()
+		st := stored(t, f, ring)
+		st.Version, st.Root, st.Generation = 4, nil, st.Generation+1
+		put(t, f, ring, st)
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, g *Signer, f *fakeAPI, ring *secrets.Cipher, clock *testClock)
+		bytes int
+		act   func(g *Signer) error
+	}{
+		{"the first state of an empty Secret (firstState)",
+			func(*testing.T, *Signer, *fakeAPI, *secrets.Cipher, *testClock) {},
+			2 * SeedSize, // the token key, the approval key
+			func(g *Signer) error { _, err := g.Sync(ctx, 0, true); return err }},
+		{"a pass over an older build's state (planLocked)",
+			func(t *testing.T, _ *Signer, f *fakeAPI, ring *secrets.Cipher, _ *testClock) {
+				old := goodStateV2()
+				old.Version, old.Root = 4, nil
+				put(t, f, ring, old)
+			},
+			0,
+			func(g *Signer) error { _, err := g.Sync(ctx, goodState().Generation, true); return err }},
+		{"a pass that gives a state its first approval key (rotate)",
+			func(t *testing.T, _ *Signer, f *fakeAPI, ring *secrets.Cipher, _ *testClock) {
+				old := goodState()
+				old.Version, old.Root = 1, nil
+				put(t, f, ring, old)
+			},
+			2 * SeedSize, // the token key, the approval key
+			func(g *Signer) error { _, err := g.Sync(ctx, goodState().Generation, true); return err }},
+		{"a revoke (changeLocked)",
+			func(t *testing.T, g *Signer, f *fakeAPI, ring *secrets.Cipher, _ *testClock) {
+				mustSync(t, g, 0, true)
+				rootless(t, f, ring)
+			},
+			8, // the revoked list's tag
+			func(g *Signer) error {
+				_, err := g.Revoke(ctx, map[string]int64{testID(1): g.clock().Unix() + 3600})
+				return err
+			}},
+		{"an identity rotation (rotateIdentityLocked)",
+			func(t *testing.T, g *Signer, f *fakeAPI, ring *secrets.Cipher, clock *testClock) {
+				identityOn(t, g) // its RSA keys come from the pool, not g.rand
+				mustSync(t, g, 0, true)
+				rootless(t, f, ring)
+				clock.add(testLead)
+			},
+			0,
+			func(g *Signer) error { _, _, err := g.RotateIdentity(ctx, ""); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ring, f, clock := dataRing(t), emptySecret(), newClock()
+			g := signerOn(t, f, ring, clock)
+			tc.setup(t, g, f, ring, clock)
+			w := f.writes()
+			seq := make([]byte, tc.bytes)
+			for i := range seq {
+				seq[i] = byte(i + 1)
+			}
+			g.rand = bytes.NewReader(seq)
+			err := tc.act(g)
+			if !errors.Is(err, io.EOF) || !strings.Contains(err.Error(), "new root") || f.writes() != w {
+				t.Fatalf("no randomness for the root: %v, %d writes; want the root's io.EOF and no write", err, f.writes()-w)
+			}
+			g.rand = nil
+			if err := tc.act(g); err != nil {
+				t.Fatalf("with randomness: %v", err)
+			}
+			if st := stored(t, f, ring); f.writes() == w || st.Root == nil || st.Version != StateVersion {
+				t.Fatalf("with randomness the write has no root: %d writes, %v", f.writes()-w, st.LogValue())
+			}
+		})
 	}
 }

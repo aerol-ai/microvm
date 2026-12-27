@@ -630,7 +630,10 @@ func TestSignerTwoGatewaysOneReset(t *testing.T) {
 // that the gateway verified (Published.Revoked), so a gateway that starts
 // after the restore serves them too. With none verified, the backup's
 // list is all the Secret holds. A wiped Secret puts nothing back, even
-// with a union: its new approval key ends every earlier API token.
+// with a union: its new approval key ends every earlier API token. The
+// list is signed with the root the Secret holds after the reset: the
+// backup's, which is the root from before, or the wipe's new one, which
+// the old root does not check (#2004).
 func TestSignerRolledBackKeepsRevokes(t *testing.T) {
 	before, after := testID(1), testID(2)
 	for _, tc := range []struct {
@@ -652,6 +655,10 @@ func TestSignerRolledBackKeepsRevokes(t *testing.T) {
 			g := signerOn(t, f, ring, clock)
 			ctx := context.Background()
 			mustSync(t, g, 0, true) // generation 1
+			oldRoot, ok := g.Root()
+			if !ok {
+				t.Fatal("no root after the first pass")
+			}
 			exp := clock.now().Unix() + 3600
 			revoke := func(id string) {
 				t.Helper()
@@ -694,6 +701,23 @@ func TestSignerRolledBackKeepsRevokes(t *testing.T) {
 			for id, e := range want {
 				if got.Revoked[id] != e {
 					t.Fatalf("a gateway started after the reset lists %v; want %v", got.Revoked, want)
+				}
+			}
+			newRoot, ok := fresh.Root()
+			if !ok || newRoot.Equal(oldRoot) == tc.wipe {
+				t.Fatalf("the root after the reset: held %v, the same as before %v; wiped %v", ok, newRoot.Equal(oldRoot), tc.wipe)
+			}
+			for _, k := range []struct {
+				name  string
+				root  ed25519.PublicKey
+				check bool
+			}{{"the root after the reset", newRoot, true}, {"the root before it", oldRoot, !tc.wipe}} {
+				ks, err := signing.NewKeySet(k.root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := VerifyRevoked(ks, got.Revoked, got.Signed); (err == nil) != k.check {
+					t.Fatalf("%s checks the list: %v, want %v", k.name, err, k.check)
 				}
 			}
 		})
