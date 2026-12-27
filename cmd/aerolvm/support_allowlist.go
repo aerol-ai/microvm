@@ -451,6 +451,11 @@ var supportEventReasons = supportWords(
 	"SubCARenewalRefused", "SubCARenewalRequested", "SubCARenewalSigned", "SubCARenewalWaits", "SubCARenewed",
 	// The sub-CA's first issue on a control-only cell (subca_issue.go).
 	"SubCAIssueByHand", "SubCAIssueCSRPublished", "SubCAIssueKeyMade", "SubCAIssueRefused", "SubCAIssueWaits", "SubCAIssued",
+	// The enrollment credential's renewal (credential_renewal.go), and the
+	// operator's copy of it (credential_copy.go).
+	"EnrollmentCredentialRenewed", "EnrollmentCredentialRenewalFailed", "EnrollmentCredentialRenewalRefused",
+	"EnrollmentCredentialRefused", "EnrollmentCredentialSecretBehind", "EnrollmentCredentialAdopted",
+	"EnrollmentCredentialMirrorFailed", "EnrollmentCredentialRejected",
 	// The enrollment token's trade (enroll.go).
 	"EnrollmentFailing", "EnrollmentRefused", "EnrollmentTokenIgnored", "SubCAEnrollmentNeedsSigning",
 	"SubCAEnrollmentSigned", "SubCAEnrollmentWaits",

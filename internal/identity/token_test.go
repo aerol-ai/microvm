@@ -50,6 +50,11 @@ func TestTokenRecordValidate(t *testing.T) {
 		{"signed", func(r *TokenRecord) { r.Signed = []byte("sig") }, true},
 		{"a signature at the bound", func(r *TokenRecord) { r.Signed = make([]byte, signing.MaxSignedSize) }, true},
 		{"a signature over the bound", func(r *TokenRecord) { r.Signed = make([]byte, signing.MaxSignedSize+1) }, false},
+		// A renewal successor (#2300) names the token it renews.
+		{"renews a token", func(r *TokenRecord) { r.RenewedFrom = "tok_abcdefghijkl" }, true},
+		{"renews a bad id", func(r *TokenRecord) { r.RenewedFrom = "tok_x" }, false},
+		{"renews itself", func(r *TokenRecord) { r.RenewedFrom = r.ID }, false},
+		{"first used", func(r *TokenRecord) { r.FirstUsedAt = testNow }, true},
 	}
 	for _, tc := range cases {
 		rec := good.Clone()
@@ -78,7 +83,8 @@ func TestTokenRecordViews(t *testing.T) {
 	}
 	a := team.Access()
 	if a.Principal.Kind != controlplane.PrincipalToken || a.Principal.ID != team.ID || a.Principal.Name != "ci" ||
-		a.Role != controlplane.RoleRunner || a.Fleet || a.Identity.OwnerRef != "team:payments" || !a.ExpiresAt.Equal(team.ExpiresAt) {
+		a.Role != controlplane.RoleRunner || a.Fleet || a.Identity.OwnerRef != "team:payments" || !a.ExpiresAt.Equal(team.ExpiresAt) ||
+		a.IssuedAt.IsZero() || !a.IssuedAt.Equal(team.CreatedAt) {
 		t.Fatalf("team access = %+v", a)
 	}
 	if fa := fleet.Access(); !fa.Fleet || fa.Identity.OwnerRef != "" || fa.Team() != controlplane.FleetTeam {

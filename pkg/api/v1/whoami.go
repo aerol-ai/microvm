@@ -52,6 +52,10 @@ func whoAmIFrom(access controlplane.Access) models.WhoAmI {
 		expires := access.ExpiresAt.UTC()
 		out.ExpiresAt = &expires
 	}
+	if !access.IssuedAt.IsZero() {
+		created := access.IssuedAt.UTC()
+		out.CreatedAt = &created
+	}
 	return out
 }
 

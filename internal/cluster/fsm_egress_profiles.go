@@ -31,7 +31,7 @@ const (
 // it once per release that adds such a feature, and give the feature its
 // own constant naming the version that introduced it.
 const (
-	fsmOpsVersion              = 50
+	fsmOpsVersion              = 51
 	egressProfileFSMOpsVersion = 1 // opPutEgressProfile, opDeleteEgressProfile
 	// auditCallerFSMOpsVersion: audit records carry a hash-covered caller
 	// field (AuditCallerWritesAllowed).
@@ -139,7 +139,10 @@ const (
 // in unplaced_decide.go; a placeholder too); 50 is a delete's record that
 // waits for the nodes that may hold a copy, opDelete's AwaitOwnerConfirm
 // and opConfirmDestroyed (deleteProofAwaitFSMOpsVersion in
-// delete_proof_await.go; a placeholder too).
+// delete_proof_await.go; a placeholder too); 51 is a token's first use,
+// opMarkAPITokenFirstUse, and a renewal's successor on opPutAPIToken
+// (apiTokenFirstUseFSMOpsVersion in fsm_token_first_use.go; a placeholder
+// too).
 // Versions
 // 6 to 8 are the gates in the block above.
 

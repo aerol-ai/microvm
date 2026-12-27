@@ -37,10 +37,20 @@ type APIToken struct {
 	// Expired tokens no longer authenticate. They stay listed until the
 	// expiry sweep removes them 30 days after they expire.
 	Expired bool `json:"expired"`
+	// FirstUsedAt is when a call the token authenticated was first taken
+	// by a node that holds the token store (a single node, or a cluster's
+	// servers); left out while it has none.
+	FirstUsedAt *time.Time `json:"first_used_at,omitempty"`
+	// RenewedFrom is, on an enrollment credential's renewal (POST
+	// /v1/tokens/renew), the token it renews. That token is revoked at the
+	// renewal's first use.
+	RenewedFrom string `json:"renewed_from,omitempty"`
 }
 
 // CreatedAPIToken is the 201 body of POST /v1/tokens: the stored token plus
-// its plaintext, which the server shows this once and never stores.
+// its plaintext, which the server shows this once and never stores. It is
+// also the 200 body of POST /v1/tokens/renew, whose plaintext the cell
+// works out again for a retry and never stores either.
 type CreatedAPIToken struct {
 	APIToken
 	Token string `json:"token"`

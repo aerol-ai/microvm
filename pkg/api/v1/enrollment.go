@@ -30,6 +30,7 @@ import (
 //	POST   /v1/cluster/upgrade/operator             its own release (internal/cluster operator_skew.go)
 //	POST   /v1/cluster/edge-state                   the edge state, its only caller (edge_state.go)
 //	POST   /v1/cluster/join-tokens                  worker and gateway tokens only
+//	POST   /v1/tokens/renew                         its own successor, nothing else (tokens.go renewToken)
 //	GET    /v1/cluster/nodes/{id}                   any node but a server (enrollOwnNode), no sandbox IDs
 //	GET    /v1/cluster/nodes/{id}/audit-export      "
 //	GET    /v1/cluster/nodes/{id}/upgrade-prepare   "
@@ -40,8 +41,9 @@ import (
 //	POST   /v1/cluster/nodes/{id}/upgrade-prepare   "
 //
 // Never a rollout start, stop, resume, finalize or rollback, never a
-// placement or a sandbox, never a token, a server join token or the cell's
-// secrets, and never a server node (cluster.EnrollmentNodeChecker).
+// placement or a sandbox, never a token but its own successor, a server
+// join token or the cell's secrets, and never a server node
+// (cluster.EnrollmentNodeChecker).
 //
 // What a leaked one can do: take the customer's own gateways and workers
 // out of service (cordon, evacuate, mark as gone, delete). Evacuate moves
@@ -56,6 +58,11 @@ import (
 // That reach is one customer's data plane only, because each
 // customer has a control cell of their own (plans/managed-sandbox-plane.md
 // D2); the grants check no owner.
+//
+// Its renewal (internal/service api_token_renewal.go) adds no reach: the
+// successor has the same role and team and no longer a life, and a leaked
+// credential that renews itself holds what it held, for as long as the
+// fleet manager or an admin lets it.
 //
 // The sub-CA renewal (internal/cluster subca_renewal.go) adds no reach: a
 // certificate is taken only when it is on the key the cell already uses,

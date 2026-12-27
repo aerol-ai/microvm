@@ -253,15 +253,24 @@ func (s *Service) RecordInternalTokenWrite(ctx context.Context, peerID string, r
 	}
 	call := APICall{Method: http.MethodPost, Route: cluster.PublicInternalAPITokenWritePath, Status: status,
 		Target: req.ID, Denied: denied}
-	if !req.Delete {
+	switch {
+	case req.FirstUse != nil:
+		call.Target = req.FirstUse.ID
+	case !req.Delete:
 		call.Target = req.Token.ID
 		call.Grant = &auditlog.Grant{Role: string(req.Token.Role), Team: req.Token.Team()}
 	}
 	ev := s.apiEvent(ctx, call)
 	ev.Kind = KindAPITokenPeerWrite
-	if req.Delete {
+	switch {
+	case req.Delete:
 		ev.Reason = "revoke"
-	} else {
+	case req.FirstUse != nil:
+		// A successor's first use revokes the token it renews.
+		ev.Reason = "first_use"
+	case req.Token.RenewedFrom != "":
+		ev.Reason = "renewal of " + req.Token.RenewedFrom
+	default:
 		ev.Reason = "created_by=" + strings.TrimSpace(req.Token.CreatedBy)
 	}
 	ev.Caller = &auditlog.Caller{Kind: string(controlplane.PrincipalNode), ID: "node:" + peerID}

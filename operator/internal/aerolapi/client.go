@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
@@ -555,4 +556,38 @@ func (c *Client) RevokeToken(ctx context.Context, id string) error {
 // server takes it.
 func (c *Client) WhoAmI(ctx context.Context) error {
 	return c.do(ctx, http.MethodGet, "/v1/whoami", nil, nil)
+}
+
+// Self reads what the server knows of the client's own credential (GET
+// /v1/whoami): its principal and role, and for an API token when it was
+// made and when it ends. It calls with Token only, never Fallback: the
+// answer must describe Token.
+func (c *Client) Self(ctx context.Context) (models.WhoAmI, error) {
+	var out models.WhoAmI
+	err := c.doToken(ctx, http.MethodGet, "/v1/whoami", &out)
+	return out, err
+}
+
+// RenewToken asks the server for the successor of the client's own
+// enrollment credential (POST /v1/tokens/renew, #2300). Until the
+// successor's first call, the same call with the same credential gets the
+// same successor back. It calls with Token only: a Fallback sent on a 401
+// would renew another credential.
+func (c *Client) RenewToken(ctx context.Context) (CreatedAPIToken, error) {
+	var out CreatedAPIToken
+	err := c.doToken(ctx, http.MethodPost, identitywire.RenewPath, &out)
+	if err == nil && (out.Token == "" || out.ID == "") {
+		err = errors.New("aerolvm: a renewed credential came back without its id or secret")
+	}
+	return out, err
+}
+
+// doToken is do with Token alone and no body.
+func (c *Client) doToken(ctx context.Context, method, path string, out any) error {
+	if c.CallTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.CallTimeout)
+		defer cancel()
+	}
+	return c.send(ctx, method, path, nil, false, out, c.Token)
 }

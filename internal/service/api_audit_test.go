@@ -767,6 +767,15 @@ func TestRecordInternalTokenWrite(t *testing.T) {
 		rev.Request.Target != "tok_bbbbbbbbbbbb" || rev.Request.Grant != nil || rev.Reason != "revoke" {
 		t.Fatalf("revoke: %+v request %+v", rev, rev.Request)
 	}
+	// A first use names its token; a renewal's successor the token it
+	// renews (#2309, #2300).
+	s.RecordInternalTokenWrite(context.Background(), "srv-2", cluster.APITokenWriteRequest{FirstUse: &cluster.APITokenFirstUse{ID: "tok_cccccccccccc", AtUnixNano: 1}}, http.StatusOK, false)
+	s.RecordInternalTokenWrite(context.Background(), "srv-2", cluster.APITokenWriteRequest{Token: identity.TokenRecord{ID: "tok_dddddddddddd",
+		Role: controlplane.RoleEnrollment, RenewedFrom: "tok_cccccccccccc"}}, http.StatusOK, false)
+	if evs := sink.Events(); len(evs) != 4 || evs[2].Request.Target != "tok_cccccccccccc" || evs[2].Reason != "first_use" || evs[2].Request.Grant != nil ||
+		evs[3].Request.Target != "tok_dddddddddddd" || evs[3].Reason != "renewal of tok_cccccccccccc" {
+		t.Fatalf("first use and renewal: %+v", evs[2:])
+	}
 	off, offSink := apiAuditService(t, config.Config{AuditAPIRecords: config.AuditAPIRecordsOff})
 	off.RecordInternalTokenWrite(context.Background(), "gw-1", create, http.StatusOK, false)
 	if n := len(offSink.Events()); n != 0 {
