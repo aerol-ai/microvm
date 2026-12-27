@@ -85,3 +85,53 @@ tests:
       - eval_time: 25m
         alertname: SandboxdRootHelperRefusal
         exp_alerts: []
+
+  # One failed scrape, and a gap in the scrapes of up to 5 minutes, do
+  # not page again (#2447). The counter is at 1 since long ago, with no
+  # new event. w21 missed one scrape: Prometheus wrote a stale marker at
+  # 20m. An instant lookup 5 minutes back landed on it at 25m, found no
+  # series, and paged again. w22 missed 4 scrapes, so its samples are 5
+  # minutes apart.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_rootd_refusals_total{instance="w21:21212",job="sandboxd",key="Containers.Create",key2="mount"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_rootd_refusals_total{instance="w22:21212",job="sandboxd",key="Containers.Create",key2="mount"}'
+        values: '1x19 _x4 1x40'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []
+
+  # What the window gives up (#2447): sandboxd restarts, and the same
+  # call is refused again 3 minutes later. The counter was 1 and is 1
+  # again, so increase() sees no rise, and the window still holds the
+  # samples before the restart: no page. The first refusal paged. An
+  # instant lookup paged again at 16m, but only through the stale
+  # marker the restart left, which one failed scrape leaves too.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_rootd_refusals_total{instance="w4:21212",job="sandboxd",key="Containers.Create",key2="mount"}'
+        values: '1x10 stale _x2 1x20'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: SandboxdRootHelperRefusal
+        exp_alerts: []

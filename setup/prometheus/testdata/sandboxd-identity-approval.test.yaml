@@ -206,3 +206,62 @@ tests:
       - eval_time: 50m
         alertname: SandboxdIdentityHelmChangeRefused
         exp_alerts: []
+
+  # One failed scrape, and a gap in the scrapes of up to 15 minutes, do
+  # not page again (#2447). The counter is at 1 since long ago, with no
+  # new event. w21 missed one scrape: Prometheus wrote a stale marker at
+  # 20m. w22 missed 5 scrapes, and w23 missed 14, so its samples are 15
+  # minutes apart. An instant lookup 15 minutes back paged w21 at 35m,
+  # and w22 and w23 at 39m: it landed on the stale marker, or more than 5
+  # minutes after the last sample, and found no series.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_approval_refused_total{instance="w21:8080",job="sandboxd",key="unknown_key"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_identity_approval_refused_total{instance="w22:8080",job="sandboxd",key="unknown_key"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_identity_approval_refused_total{instance="w23:8080",job="sandboxd",key="unknown_key"}'
+        values: '1x19 _x14 1x60'
+      - series: 'aerolvm_identity_helm_refused_total{instance="w21:8080",job="sandboxd",key="hidden"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_identity_helm_refused_total{instance="w22:8080",job="sandboxd",key="hidden"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_identity_helm_refused_total{instance="w23:8080",job="sandboxd",key="hidden"}'
+        values: '1x19 _x14 1x60'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+      - eval_time: 49m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdIdentityApprovalRefused
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdIdentityHelmChangeRefused
+        exp_alerts: []

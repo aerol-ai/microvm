@@ -122,8 +122,9 @@ func TestNodeSelfCallAlertRules(t *testing.T) {
 // (testdata/sandboxd-node-self-calls.test.yaml), on the setup rules and on
 // the chart's copies: a node's first refusal fires at once and a later
 // one fires again, each route on its own; a restart that drops the
-// counter does not fire; observe mode fires after an hour on, and not
-// before. Same tools rule as TestRootHelperRefusalAlertFires.
+// counter does not fire; one failed scrape, or a gap of up to 5
+// minutes, does not page again (#2447); observe mode fires after an hour
+// on, and not before. Same tools rule as TestRootHelperRefusalAlertFires.
 func TestNodeSelfCallAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-node-self-calls.test.yaml")
 }

@@ -19,6 +19,8 @@
 # name in setup/runbooks/kubernetes.md. The Sandboxd* alerts near the end
 # are copies of setup/prometheus/sandboxd-alerts.yml and keep that file's
 # runbook links.
+# Their first-event clauses look back over a window, never at an instant:
+# the top of setup/prometheus/sandboxd-alerts.yml says why (#2447).
 groups:
   # Pods. Three of these read pod status from kube-state-metrics, joined to
   # AerolVM's own scrape targets so they only see AerolVM pods.
@@ -740,7 +742,7 @@ groups:
         expr: |
           sum by (instance, key, key2) (increase(aerolvm_rootd_refusals_total[5m])) > 0
           or
-          count by (instance, key, key2) (aerolvm_rootd_refusals_total unless aerolvm_rootd_refusals_total offset 5m)
+          count by (instance, key, key2) (aerolvm_rootd_refusals_total unless max_over_time(aerolvm_rootd_refusals_total[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -849,7 +851,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_gateway_signer_resets_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_gateway_signer_resets_total unless aerolvm_gateway_signer_resets_total offset 15m)
+          count by (instance, key) (aerolvm_gateway_signer_resets_total unless max_over_time(aerolvm_gateway_signer_resets_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -874,7 +876,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_gateway_keys_refused_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_gateway_keys_refused_total unless aerolvm_gateway_keys_refused_total offset 15m)
+          count by (instance, key) (aerolvm_gateway_keys_refused_total unless max_over_time(aerolvm_gateway_keys_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -888,7 +890,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"}[15m])) > 0
           or
-          count by (instance, key) (aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"} unless aerolvm_token_record_refused_total offset 15m)
+          count by (instance, key) (aerolvm_token_record_refused_total{key!~"revoked|no_keys|no_revoked_list"} unless max_over_time(aerolvm_token_record_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -913,7 +915,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"}[15m])) > 0
           or
-          count by (instance, key) (aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"} unless aerolvm_identity_approval_refused_total offset 15m)
+          count by (instance, key) (aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"} unless max_over_time(aerolvm_identity_approval_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -949,7 +951,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_identity_floor_resets_total{key=~"done|failed"}[15m])) > 0
           or
-          count by (instance) (aerolvm_identity_floor_resets_total{key=~"done|failed"} unless aerolvm_identity_floor_resets_total{key=~"done|failed"} offset 15m)
+          count by (instance) (aerolvm_identity_floor_resets_total{key=~"done|failed"} unless max_over_time(aerolvm_identity_floor_resets_total{key=~"done|failed"}[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -963,7 +965,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_identity_floor_file_errors_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_identity_floor_file_errors_total unless aerolvm_identity_floor_file_errors_total offset 15m)
+          count by (instance, key) (aerolvm_identity_floor_file_errors_total unless max_over_time(aerolvm_identity_floor_file_errors_total[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -977,7 +979,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_identity_helm_refused_total[15m])) > 0
           or
-          count by (instance, key) (aerolvm_identity_helm_refused_total unless aerolvm_identity_helm_refused_total offset 15m)
+          count by (instance, key) (aerolvm_identity_helm_refused_total unless max_over_time(aerolvm_identity_helm_refused_total[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -991,7 +993,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m])) > 0
           or
-          count by (instance) (aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} unless aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} offset 15m)
+          count by (instance) (aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"} unless max_over_time(aerolvm_gateway_token_creates_refused_total{key=~"create_limit|cell_limit"}[15m] offset 15m))
         for: 0m
         labels:
           severity: warning
@@ -1005,7 +1007,7 @@ groups:
         expr: |
           sum by (instance) (increase(aerolvm_gateway_token_revokes_refused_total{key="list_full"}[15m])) > 0
           or
-          count by (instance) (aerolvm_gateway_token_revokes_refused_total{key="list_full"} unless aerolvm_gateway_token_revokes_refused_total{key="list_full"} offset 15m)
+          count by (instance) (aerolvm_gateway_token_revokes_refused_total{key="list_full"} unless max_over_time(aerolvm_gateway_token_revokes_refused_total{key="list_full"}[15m] offset 15m))
         for: 0m
         labels:
           severity: critical
@@ -1163,7 +1165,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_api_node_unforwarded_refused_total[5m])) > 0
           or
-          count by (instance, key) (aerolvm_api_node_unforwarded_refused_total unless aerolvm_api_node_unforwarded_refused_total offset 5m)
+          count by (instance, key) (aerolvm_api_node_unforwarded_refused_total unless max_over_time(aerolvm_api_node_unforwarded_refused_total[5m] offset 5m))
         for: 0m
         labels:
           severity: critical
@@ -1176,7 +1178,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_api_node_unforwarded_observed_total[5m])) > 0
           or
-          count by (instance, key) (aerolvm_api_node_unforwarded_observed_total unless aerolvm_api_node_unforwarded_observed_total offset 5m)
+          count by (instance, key) (aerolvm_api_node_unforwarded_observed_total unless max_over_time(aerolvm_api_node_unforwarded_observed_total[5m] offset 5m))
         for: 0m
         labels:
           severity: warning
@@ -1199,7 +1201,7 @@ groups:
         expr: |
           sum by (instance, key) (increase(aerolvm_cluster_node_unlisted_calls_total[5m])) > 0
           or
-          count by (instance, key) (aerolvm_cluster_node_unlisted_calls_total unless aerolvm_cluster_node_unlisted_calls_total offset 5m)
+          count by (instance, key) (aerolvm_cluster_node_unlisted_calls_total unless max_over_time(aerolvm_cluster_node_unlisted_calls_total[5m] offset 5m))
         for: 0m
         labels:
           severity: warning
