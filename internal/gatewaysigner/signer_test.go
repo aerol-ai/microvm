@@ -409,6 +409,14 @@ func TestSignerRolledBackKeysKeepTheirPublishedEnd(t *testing.T) {
 			if err != nil || st.Reset != ResetRolledBack || st.Generation != wantGen || !st.Signing {
 				t.Fatalf("pass = %+v, %v", st, err)
 			}
+			// A second gateway whose clock is ClockSkew behind reads the
+			// reset and signs with the new key too, not a restored one in
+			// what its clock still sees as the lead (#2411 review R4).
+			behind := signerOn(t, f, ring, &testClock{t: now.Add(-sandboxtoken.ClockSkew)})
+			mustSync(t, behind, wantGen, true)
+			if kid := currentID(t, behind); kid != TokenKeyIDBit|uint32(wantGen) {
+				t.Fatalf("a gateway %s behind signs with key %d", sandboxtoken.ClockSkew, kid)
+			}
 			// The new key signs at once and through what would be its lead.
 			for _, d := range []time.Duration{0, SignLead / 2, SignLead} {
 				if kid := currentID(t, g); kid != TokenKeyIDBit|uint32(wantGen) {
@@ -426,6 +434,183 @@ func TestSignerRolledBackKeysKeepTheirPublishedEnd(t *testing.T) {
 				t.Fatalf("key 1 ends at %d, want %d (0: dropped)", got1, want)
 			}
 		})
+	}
+}
+
+// #2411 review: a restored key keeps the earlier of its own end and the
+// published end. A published end later than its own never moves it later;
+// an earlier one cuts it. The key current in both the backup and the set
+// gets its last token's end.
+func TestSignerRestoredKeyNeverEndsLater(t *testing.T) {
+	key1, key2 := TokenKeyIDBit|1, TokenKeyIDBit|2
+	for _, tc := range []struct {
+		name  string
+		pubAt func(now time.Time) time.Time // key 1's published end
+		want  func(own int64, now time.Time) int64
+	}{
+		{"published end later than its own: its own", func(now time.Time) time.Time { return now.Add(48 * time.Hour) },
+			func(own int64, _ time.Time) int64 { return own }},
+		{"published end earlier than its own: the published one", func(now time.Time) time.Time { return now.Add(time.Minute) },
+			func(_ int64, now time.Time) int64 { return now.Add(time.Minute).Unix() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ring, f, clock := dataRing(t), emptySecret(), newClock()
+			g := signerOn(t, f, ring, clock)
+			mustSync(t, g, 0, true) // generation 1: key 1
+			if err := ring.SetRing([]secrets.RingKey{{ID: 0, Key: key(1)}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+				t.Fatal(err)
+			}
+			mustSync(t, g, 1, true) // generation 2: key 2, key 1 on its way out
+			var own1 int64
+			var pub1, pub2 ed25519.PublicKey
+			for _, k := range g.loaded.State.TokenKeys {
+				pub := ed25519.NewKeyFromSeed(k.Seed).Public().(ed25519.PublicKey)
+				switch k.ID {
+				case key1:
+					own1, pub1 = k.NotAfter, pub
+				case key2:
+					pub2 = pub
+				}
+			}
+			if own1 == 0 {
+				t.Fatal("key 1 has no end at generation 2")
+			}
+			var backup map[string]any
+			f.set(func(f *fakeAPI) { backup = f.data })
+			if _, err := g.Revoke(context.Background(), map[string]int64{testID(2): clock.now().Add(time.Hour).Unix()}); err != nil {
+				t.Fatal(err)
+			}
+			clock.add(time.Minute)
+			f.set(func(f *fakeAPI) { f.data = backup })
+			now := clock.now()
+			p := Published{Generation: 5, Known: true, TokenKeys: map[uint32]PublishedKey{
+				key1: {Public: pub1, NotAfter: tc.pubAt(now)},
+				key2: {Public: pub2},
+			}}
+			st, err := g.SyncPublished(context.Background(), p)
+			if err != nil || st.Reset != ResetRolledBack || st.Generation != 6 {
+				t.Fatalf("pass = %+v, %v", st, err)
+			}
+			got := map[uint32]int64{}
+			for _, k := range g.loaded.State.TokenKeys {
+				got[k.ID] = k.NotAfter
+			}
+			if want := tc.want(own1, now); got[key1] != want {
+				t.Fatalf("key 1 ends at %d, want %d (own %d)", got[key1], want, own1)
+			}
+			if want := now.Add(testMaxTTL + sandboxtoken.ClockSkew).Unix(); got[key2] != want {
+				t.Fatalf("key 2 (current in the backup and the set) ends at %d, want %d", got[key2], want)
+			}
+			if kid := currentID(t, g); kid != TokenKeyIDBit|6 {
+				t.Fatalf("signing key %d", kid)
+			}
+		})
+	}
+}
+
+// hangFirst hangs the first call of method on f until release is closed,
+// and closes entered when it starts.
+func hangFirst(f *fakeAPI, method string) (entered, release chan struct{}) {
+	entered, release = make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	f.set(func(f *fakeAPI) {
+		f.onCall = func(m string) {
+			if m == method && first.CompareAndSwap(false, true) {
+				close(entered)
+				<-release
+			}
+		}
+	})
+	return entered, release
+}
+
+// #2411 review: two gateways. A's pass writes (its first identity key)
+// and its PUT hangs; B revokes meanwhile and wins. A's PUT gets 409, A
+// reads B's state again and writes on top of it: the revoke is kept, A's
+// write lands once, and nobody reports a reset.
+func TestSignerTwoGatewaysAPassLosesToARevoke(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	b := signerOn(t, f, ring, clock)
+	mustSync(t, b, 0, true) // generation 1, no identity keys
+	a := identityOn(t, signerOn(t, f, ring, clock))
+
+	entered, release := hangFirst(f, http.MethodPut)
+	done := make(chan error, 1)
+	var st Status
+	go func() {
+		var err error
+		st, err = a.Sync(context.Background(), 1, true)
+		done <- err
+	}()
+	<-entered
+	if changed, err := b.Revoke(context.Background(), map[string]int64{testID(7): clock.now().Add(time.Hour).Unix()}); err != nil || !changed {
+		close(release)
+		t.Fatalf("B's revoke while A's write waits: %v, %v", changed, err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("A's pass: %v", err)
+	}
+	if st.Generation != 3 || st.Reset != "" || !st.Signing {
+		t.Fatalf("A after the race: %+v, want generation 3, no reset", st)
+	}
+	if got := f.writes(); got != 3 {
+		t.Fatalf("writes = %d, want 3 (generation 1, B's revoke, A's write)", got)
+	}
+	a.mu.Lock()
+	held := a.loaded.State
+	a.mu.Unlock()
+	if _, ok := held.Revoked[testID(7)]; !ok || held.IdentityKeys == nil {
+		t.Fatalf("A's written state lost B's revoke or its own identity key: revoked %v, identity %v", held.Revoked, held.IdentityKeys != nil)
+	}
+	// B's next pass takes A's state as it is.
+	if bs := mustSync(t, b, 3, true); bs.Generation != 3 || bs.Reset != "" {
+		t.Fatalf("B after: %+v", bs)
+	}
+}
+
+// #2411 review: two gateways find the same rolled-back Secret. A's reset
+// write hangs; B writes its reset first. A's PUT gets 409, and A takes
+// B's reset as it is: one reset, not two, and both sign with B's new key.
+func TestSignerTwoGatewaysOneReset(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	a := signerOn(t, f, ring, clock)
+	mustSync(t, a, 0, true) // generation 1
+	var backup map[string]any
+	f.set(func(f *fakeAPI) { backup = f.data })
+	if _, err := a.Revoke(context.Background(), map[string]int64{testID(1): clock.now().Add(time.Hour).Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	b := signerOn(t, f, ring, clock)
+	mustSync(t, b, 2, true) // B reads generation 2
+	mustSync(t, a, 2, true)
+	f.set(func(f *fakeAPI) { f.data = backup })
+
+	entered, release := hangFirst(f, http.MethodPut)
+	done := make(chan error, 1)
+	var st Status
+	go func() {
+		var err error
+		st, err = a.Sync(context.Background(), 2, true)
+		done <- err
+	}()
+	<-entered
+	bs := mustSync(t, b, 2, true)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("A's pass: %v", err)
+	}
+	if bs.Reset != ResetRolledBack || bs.Generation != 3 {
+		t.Fatalf("B: %+v", bs)
+	}
+	if st.Generation != 3 || st.Reset != "" || !st.Signing {
+		t.Fatalf("A after losing the race: %+v, want B's generation 3 and no reset of its own", st)
+	}
+	if ka, kb := currentID(t, a), currentID(t, b); ka != kb || ka != TokenKeyIDBit|3 {
+		t.Fatalf("A signs with %d, B with %d", ka, kb)
+	}
+	if got := f.writes(); got != 3 {
+		t.Fatalf("writes = %d, want 3 (generation 1, the revoke, B's reset): A wrote a second reset", got)
 	}
 }
 

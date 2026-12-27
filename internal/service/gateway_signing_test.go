@@ -336,15 +336,7 @@ func (rc *remoteCell) gateway(id string) *Service {
 // it: to sign a token with a key before the gateway does.
 func (rc *remoteCell) secretKey(id uint32) otherKey {
 	rc.t.Helper()
-	st, err := gatewaysigner.NewStore(rc.kube, "aerolvm", "c-gateway-signer", rc.ring)
-	if err != nil {
-		rc.t.Fatal(err)
-	}
-	l, err := st.Load(context.Background())
-	if err != nil {
-		rc.t.Fatal(err)
-	}
-	for _, k := range l.State.TokenKeys {
+	for _, k := range rc.secretState().TokenKeys {
 		if k.ID == id {
 			return otherKey{kid: id, priv: ed25519.NewKeyFromSeed(k.Seed)}
 		}
@@ -828,13 +820,51 @@ func TestGatewayPassResets(t *testing.T) {
 // new key signs at once.
 func TestGatewayPassRolledBackKeyEndsAsPublished(t *testing.T) {
 	key1 := signedkey.GatewayKeyIDBit | 1
+	// tailEnd is key 1's end in the published set of the tail case.
+	var tailEnd time.Time
 	cases := []struct {
 		name string
 		// rollBack moves the cell past the Secret and returns the
 		// generation the reset writes.
 		rollBack func(t *testing.T, rc *remoteCell, gw *Service) uint64
 		oldWorks bool
+		// check, when set, runs on the Secret the reset wrote.
+		check func(t *testing.T, st gatewaysigner.State)
 	}{
+		// #2411 review R8: the published set holds key 1 in its tail,
+		// with an end; the backup holds it current, with none. The
+		// restored key 1 ends where the published set says, which the
+		// pass reads from the mirror: not the end of a key that signed
+		// until the reset.
+		{"in its tail in the published set, current in the backup", func(t *testing.T, rc *remoteCell, gw *Service) uint64 {
+			var backup map[string]any
+			rc.secret.set(func(f *signerSecret) { backup = f.data })
+			ids := rc.ring.KeyIDs()
+			if err := rc.ring.SetRing([]secrets.RingKey{{ID: ids[0]}, {ID: ids[0] + 1, Key: bytes.Repeat([]byte{4}, 32), Current: true}}); err != nil {
+				t.Fatal(err)
+			}
+			gw.gatewaySigningPass(context.Background()) // generation 2: key 2, key 1 in its tail
+			if rec := rc.st.published(); rec.Generation != 2 {
+				t.Fatalf("the cell holds %d", rec.Generation)
+			}
+			pk, ok := gw.gatewayMirror().publishedSet().TokenKeys[key1]
+			if !ok || pk.NotAfter.IsZero() {
+				t.Fatalf("key 1 in the published set: %+v, %v", pk, ok)
+			}
+			tailEnd = pk.NotAfter
+			rc.secret.set(func(f *signerSecret) { f.data = backup })
+			return 3
+		}, true, func(t *testing.T, st gatewaysigner.State) {
+			for _, k := range st.TokenKeys {
+				if k.ID == key1 && k.NotAfter != tailEnd.Unix() {
+					t.Fatalf("key 1 ends at %d, want the published end %d", k.NotAfter, tailEnd.Unix())
+				}
+				if k.ID == key1 {
+					return
+				}
+			}
+			t.Fatal("the reset dropped key 1, which the published set still holds")
+		}},
 		{"still current in the published set", func(t *testing.T, rc *remoteCell, gw *Service) uint64 {
 			var backup map[string]any
 			rc.secret.set(func(f *signerSecret) { backup = f.data })
@@ -848,7 +878,7 @@ func TestGatewayPassRolledBackKeyEndsAsPublished(t *testing.T) {
 			}
 			rc.secret.set(func(f *signerSecret) { f.data = backup })
 			return 3
-		}, true},
+		}, true, nil},
 		{"rotated away: not in the published set", func(t *testing.T, rc *remoteCell, gw *Service) uint64 {
 			k := newOtherKey(signedkey.GatewayKeyIDBit | 5)
 			rc.st.setRecord(cluster.GatewayKeys{Generation: 5, Entries: [][]byte{entryFor(t, rc.ring, k, 5)}})
@@ -856,7 +886,7 @@ func TestGatewayPassRolledBackKeyEndsAsPublished(t *testing.T) {
 			gw.gatewaySigning.mirror.cellGen = 0
 			gw.gatewaySigning.mirror.mu.Unlock()
 			return 6
-		}, false},
+		}, false, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -874,6 +904,9 @@ func TestGatewayPassRolledBackKeyEndsAsPublished(t *testing.T) {
 			gw.gatewaySigningPass(ctx)
 			if st := gw.gatewaySigner().Status(); st.Reset != gatewaysigner.ResetRolledBack || st.Generation != gen {
 				t.Fatalf("after the rollback: %+v", st)
+			}
+			if tc.check != nil {
+				tc.check(t, rc.secretState())
 			}
 			rc.worker.gatewaySigning.mirror = nil // the worker reads the new set
 			_, err := rc.worker.VerifySandboxToken(old.Token)
