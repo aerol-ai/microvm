@@ -158,6 +158,64 @@ func TestTrailingGapMark(t *testing.T) {
 	}
 }
 
+// TestGapMarkForSeveralEndsSaysTheWorse (#2057): a mark that covers two
+// ends says the worse cause. worker_killed_writing says some records may
+// be in the spill file; any other cause says they are lost, so it is the
+// worse, and of two such the first stands. That holds where a skipped end
+// folds into the owed mark, and where a mark the limit lets through covers
+// the owed one: it is written at once, the owed one never.
+func TestGapMarkForSeveralEndsSaysTheWorse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// owed is skipped in the minute; then is skipped too (fold), or
+		// comes when the minute is up and gets through (through).
+		owed, then worker.WorkerEnd
+		through    bool
+		want       worker.WorkerEnd
+	}{
+		{name: "fold: a loss, then killed in the last write", owed: worker.WorkerEndCrashed, then: worker.WorkerEndKilledWriting, want: worker.WorkerEndCrashed},
+		{name: "fold: killed in the last write, then a loss", owed: worker.WorkerEndKilledWriting, then: worker.WorkerEndKilled, want: worker.WorkerEndKilled},
+		{name: "fold: killed in the last write twice", owed: worker.WorkerEndKilledWriting, then: worker.WorkerEndKilledWriting, want: worker.WorkerEndKilledWriting},
+		{name: "fold: two losses, the first stands", owed: worker.WorkerEndKilled, then: worker.WorkerEndCrashed, want: worker.WorkerEndKilled},
+		{name: "through: a loss owed, then killed in the last write", owed: worker.WorkerEndCrashed, then: worker.WorkerEndKilledWriting, through: true, want: worker.WorkerEndCrashed},
+		{name: "through: killed in the last write owed, then a loss", owed: worker.WorkerEndKilledWriting, then: worker.WorkerEndCrashed, through: true, want: worker.WorkerEndCrashed},
+		{name: "through: killed in the last write twice", owed: worker.WorkerEndKilledWriting, then: worker.WorkerEndKilledWriting, through: true, want: worker.WorkerEndKilledWriting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+			now := t0
+			prev := workerGapClock
+			workerGapClock = func() time.Time { return now }
+			t.Cleanup(func() { workerGapClock = prev })
+			timers := standInGapTimers(t)
+			d, sup, marks := gapDriver(t, new(bytes.Buffer))
+			d.byID["sb-3"] = &sandboxInstance{sandboxID: "sb-3", workerKey: "rh-a-0"}
+			sup.end("rh-a-0", worker.WorkerEndKilledWriting) // the minute's mark
+			now = t0.Add(time.Second)
+			sup.end("rh-a-0", tc.owed)
+			if tc.through {
+				// The minute is up and the timer has not run yet: it waits
+				// on d.mu, or on the scheduler.
+				now = t0.Add(time.Minute)
+				sup.end("rh-a-0", tc.then)
+			} else {
+				now = t0.Add(2 * time.Second)
+				sup.end("rh-a-0", tc.then)
+				now = t0.Add(time.Minute)
+				timers.last().fire()
+			}
+			want := []string{"sb-3:" + string(worker.WorkerEndKilledWriting), "sb-3:" + string(tc.want)}
+			slices.Sort(want)
+			if got := marks.list(); !slices.Equal(got, want) {
+				t.Fatalf("marks %v, want %v", got, want)
+			}
+			if n := timers.armed(); n != 0 {
+				t.Fatalf("%d timers still armed", n)
+			}
+		})
+	}
+}
+
 // TestTrailingGapMarksAreBoundedAt100kSandboxes (#2057): one resident host
 // serving 100,000 sandboxes ends three times in a minute. The first end
 // marks each sandbox; the second has each owed one mark, with one timer

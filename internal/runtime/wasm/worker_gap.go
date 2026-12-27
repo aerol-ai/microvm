@@ -76,7 +76,11 @@ func (d *Driver) workerEnded(key string, end worker.WorkerEnd) {
 	}
 	slices.Sort(served)
 	served = slices.Compact(served)
-	var mark []string
+	type gapMark struct {
+		id    string
+		cause worker.WorkerEnd
+	}
+	var mark []gapMark
 	skipped := 0
 	if note != nil {
 		for _, id := range served {
@@ -85,9 +89,13 @@ func (d *Driver) workerEnded(key string, end worker.WorkerEnd) {
 				d.oweTrailingMark(id, end)
 				continue
 			}
-			// This mark covers an end the limit skipped before it.
-			d.dropTrailingMark(id)
-			mark = append(mark, id)
+			// This mark covers an end the limit skipped before it, so it
+			// says the worse of the two causes.
+			cause := end
+			if owed := d.dropTrailingMark(id); owed != nil {
+				cause = worseEnd(owed.cause, end)
+			}
+			mark = append(mark, gapMark{id, cause})
 		}
 	}
 	// A worker's count of ends not logged goes with its log entry, so a
@@ -111,8 +119,8 @@ func (d *Driver) workerEnded(key string, end worker.WorkerEnd) {
 			"worker", key, "cause", string(end), "sandboxes", len(served), "marks_skipped", skipped,
 			"ends_not_logged", unlogged)
 	}
-	for _, id := range mark {
-		note(id, string(end))
+	for _, m := range mark {
+		note(m.id, string(m.cause))
 	}
 }
 
@@ -155,12 +163,7 @@ type trailingGapMark struct {
 // skipped. Under d.mu.
 func (d *Driver) oweTrailingMark(id string, end worker.WorkerEnd) {
 	if m := d.gapTrailing[id]; m != nil {
-		// worker_killed_writing says some records may be in the spill
-		// file; any other cause says they are lost. A mark for several
-		// ends says the worse.
-		if m.cause == worker.WorkerEndKilledWriting {
-			m.cause = end
-		}
+		m.cause = worseEnd(m.cause, end)
 		return
 	}
 	if d.gapTrailing == nil {
@@ -173,6 +176,17 @@ func (d *Driver) oweTrailingMark(id string, end worker.WorkerEnd) {
 	m := &trailingGapMark{cause: end}
 	m.timer = workerGapAfter(wait, func() { d.writeTrailingMark(id, m) })
 	d.gapTrailing[id] = m
+}
+
+// worseEnd is the cause a mark for two ends says.
+// worker_killed_writing says some records may be in the spill file; any
+// other cause says they are lost, so it is the worse, and of two such the
+// first stands.
+func worseEnd(a, b worker.WorkerEnd) worker.WorkerEnd {
+	if a == worker.WorkerEndKilledWriting {
+		return b
+	}
+	return a
 }
 
 // dropTrailingMark stops and forgets the sandbox's owed mark. Under d.mu.
