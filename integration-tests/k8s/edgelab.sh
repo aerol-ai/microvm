@@ -9,6 +9,7 @@
 #     HELM=<helm 3.8 or later> scripts/k8s-dev.sh
 #   KUBECTL_CONTEXT=kind-aerolvm-edgelab HELM=<helm> PROMTOOL=<promtool> \
 #     integration-tests/k8s/edgelab.sh <state-dir> setup run
+#   integration-tests/k8s/edgelab.sh <state-dir> routing
 #   integration-tests/k8s/edgelab.sh <state-dir> teardown
 #
 # It refuses any kubectl context but a local kind cluster's (kind-<name>,
@@ -20,7 +21,10 @@
 # and promtool on this machine. No image comes from Docker Hub: acme-dns
 # (v2.0.2) and Pebble (v2.10.3) are built here from pinned commits, with
 # the aerolvm CLI and the kind node's own kubectl, into one image FROM
-# scratch that kind loads; CoreDNS is the image kind already runs.
+# scratch that kind loads; CoreDNS is the image kind already runs. The
+# routing checks' fetcher pod runs python from ECR Public, which
+# scripts/kind-load-image.sh loads, and their sandbox is alpine from ECR
+# Public, as verify's probe sandbox is.
 #
 # Steps (each prints PASS or FAIL lines into <state-dir>/edgelab.txt):
 #   setup     the lab image; edgelab/lab.yaml and edgelab/apps.yaml; an
@@ -44,6 +48,12 @@
 #             verify-ok: aerolvm k8s verify passes (its probe sandbox, of
 #               public.ecr.aws/docker/library/alpine, too), and says the
 #               edge serves the Secret's certificate.
+#             gateway-routing (the routing step, #1997): every gateway's
+#               sandboxd engaged ingress proxy routing with the edge's
+#               aerolvm_route handler and committed it; a sandbox link
+#               answers from a pod in the lab namespace at each gateway
+#               pod's own address, through that gateway's handler, and no
+#               gateway's Caddy config names the sandbox.
 #             p2-1: with cert-manager stopped, a certificate whose key is
 #               not the Secret's: every gateway refuses it (reload
 #               failures rise), keeps serving the one it had, and its
@@ -53,6 +63,8 @@
 #               (WrongAddress), aerolvm_edge_dns_ok 0, the alert fires on
 #               that series (promtool), verify fails the DNS rule. Then the
 #               records are put back and EdgeDNS is True again.
+#   routing   the gateway-routing checks alone, on a cluster k8s-dev.sh
+#             made (setup is not needed).
 #   teardown  the edgelab namespace and its ClusterRoleBinding, cert-manager
 #             as it was (the kind cluster goes with
 #             `AEROL_KIND_CLUSTER=aerolvm-edgelab scripts/k8s-dev.sh down`)
@@ -90,6 +102,8 @@ wrong_ip=203.0.113.10
 acme_dns_commit=4e5a69e5fb742dde4f755b7f56aee2aea76e19bf # v2.0.2
 pebble_commit=5caaab384f267491d407b1ecaf2286cb69078fc4   # v2.10.3
 pf_port_base="${EDGELAB_PORT_BASE:-17400}"
+python_image=public.ecr.aws/docker/library/python:3.12-slim
+link_image=public.ecr.aws/docker/library/alpine:3.20
 
 report="$sd/edgelab.txt"
 touch "$report"
@@ -109,10 +123,13 @@ stop_pfs() {
 # p21_saved (the Secret's certificate, saved) while cert-manager is stopped
 # and the Secret holds another certificate; dns-wrong sets zone_moved (the
 # challenge CNAME's target) while the records point off the edge. Both
-# steps end by calling it; the EXIT trap calls it when a step dies.
+# steps end by calling it; the EXIT trap calls it when a step dies. The
+# routing step's sandbox (link_sandbox) goes too.
 p21_saved=""
 zone_moved=""
+link_sandbox=""
 put_back() {
+  drop_link_sandbox
   if [[ -n "$p21_saved" ]]; then
     printf '{"data":{"tls.crt":"%s"}}' "$(cat "$p21_saved")" > "$sd/putback.json"
     kc -n "$ns" patch secret "$release-edge-tls" --type=merge --patch-file "$sd/putback.json" >/dev/null || true
@@ -300,11 +317,7 @@ verify() {
   local name out="$sd/evidence/$1"
   name="verify-$1-$(date +%s)"
   : > "$out.edge"
-  kc -n "$ns" get secret aerolvm-admin -o json | python3 -c '
-import json, sys
-s = json.load(sys.stdin)
-print(json.dumps({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "verify-token", "namespace": sys.argv[1]},
-                  "data": {"token": s["data"]["token"]}}))' "$lab" | kc apply -f - >/dev/null
+  copy_token
   sed -e "s|@NAME@|$name|" -e "s|@LAB_IMAGE@|$lab_image|" -e "s|@NS@|$ns|g" -e "s|@WORKER_NS@|$(worker_ns)|" \
     -e "s|@CLUSTER@|$cluster|g" -e "s|@EDGE_DNS_IP@|$(svc_ip "$lab" edge-dns)|" "$L/verify.yaml" | kc apply -f - >/dev/null
   wait_for 600 job_done "$name" || { say "verify $1: the Job did not finish"; return 0; }
@@ -326,6 +339,16 @@ others = [c["result"].upper() + " " + c["name"] for c in doc["checks"] if c["res
 print("verify ok=%s: %s; not passed, apart from the edge rules: %s" % (doc["ok"], ", ".join("%d %s" % (n, r) for r, n in sorted(count.items())),
       "; ".join(others) or "none"))' "$out.log" "$out.json" > "$out.edge" || echo "verify $1: no JSON in its log" > "$out.edge"
   sed 's/^/  /' "$out.edge" | tee -a "$report"
+}
+# copy_token: the admin token into the lab namespace (Secret verify-token),
+# for verify's Job and the routing step's fetcher pod. Through a pipe, so
+# it is on no command line.
+copy_token() {
+  kc -n "$ns" get secret aerolvm-admin -o json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print(json.dumps({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "verify-token", "namespace": sys.argv[1]},
+                  "data": {"token": s["data"]["token"]}}))' "$lab" | kc apply -f - >/dev/null
 }
 job_done() { [[ -n "$(kc -n "$lab" get job "$1" -o jsonpath='{.status.succeeded}{.status.failed}')" ]]; }
 edge_rule() { grep -q "^$2 the $3" "$sd/evidence/$1.edge"; } # tag RESULT rule-start
@@ -452,6 +475,226 @@ verify_ok() {
     grep -q "^verify ok=True" "$sd/evidence/verify-ok.edge"
 }
 
+# --- ingress proxy routing on the gateways (#1997) ------------------------------
+# The chart turns routing on for gateways, and a gateway that cannot use it
+# falls back to per-sandbox Caddy routes. Links still work then, so only
+# these checks notice: each gateway's own log, a link fetched at each
+# gateway pod's address, the edge's aerolvm_route lookups and the edge's
+# config.
+
+# routing_state <sandboxd log>: how the log's last ingress proxy routing
+# decision ended. committed means engaged with the ingress index and the
+# edge's aerolvm_route handler, then committed with the plugin's lookup,
+# and nothing undone after. A later boot's lines replace an earlier one's.
+# The messages and keys are internal/service/ingress_routing.go's and
+# pkg/daemon/ingress_routing_wiring.go's (slog text).
+routing_state() {
+  awk '
+    / msg="ingress proxy routing engaged"/ {
+      l = $0 " "
+      s = (l ~ / ingress_index=true / && l ~ / ingress_dial=aerolvm_route /) ? "engaged" : "engaged without the index or the aerolvm_route handler"
+      next
+    }
+    / msg="ingress proxy routing committed"/ {
+      l = $0 " "
+      if (s == "engaged") s = (l ~ / route_lookup=aerolvm_route / && l ~ / ingress_dial=aerolvm_route /) ? "committed" : "committed without the aerolvm_route handler"
+      next
+    }
+    / msg="ingress proxy routing committed with / { s = "committed with Caddy stock lookup"; next }
+    / msg="ingress proxy routing refused/ { s = "refused"; next }
+    / msg="ingress proxy routing commit failed/ { s = "commit failed, rolled back"; next }
+    / msg="ingress proxy routing turned off/ { s = "turned off"; next }
+    / msg="ingress proxy routing rolled back/ { s = "rolled back"; next }
+    END { print (s == "" ? "no ingress proxy routing line" : s) }' "$1"
+}
+
+# routing_engaged: each gateway's sandboxd log (evidence/routing-<pod>.log)
+# ends on committed.
+routing_engaged() {
+  local pod state bad=0 states=""
+  for pod in $(gateways); do
+    kc -n "$ns" logs "$pod" -c agent > "$sd/evidence/routing-$pod.log" 2>&1 || true
+    state="$(routing_state "$sd/evidence/routing-$pod.log")"
+    [[ "$state" == committed ]] || bad=1
+    states="$states $pod: $state;"
+  done
+  [[ -n "$states" ]] || { bad=1; states=" no gateway pod runs"; }
+  check gateway-routing-engaged "$bad" "each gateway's sandboxd engaged ingress proxy routing with ingress_index=true ingress_dial=aerolvm_route, and committed it with route_lookup=aerolvm_route:$states"
+}
+
+# The fetcher pod's API call: <method> <path> [<json>] to a gateway's API as
+# the admin, printed as "<code> <body on one line>". The token is read from
+# the mounted Secret in the pod.
+api_py='import json, os, sys, urllib.error, urllib.request
+data = sys.argv[3].encode() if len(sys.argv) > 3 else None
+with open("/var/run/edgelab/token") as f:
+    token = f.read().strip()
+req = urllib.request.Request(os.environ["EDGELAB_API"] + "/v1" + sys.argv[2], data=data, method=sys.argv[1],
+                             headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+try:
+    with urllib.request.urlopen(req, timeout=300) as r:
+        code, body = r.status, r.read()
+except urllib.error.HTTPError as e:
+    code, body = e.code, e.read()
+except (OSError, ValueError) as e:
+    code, body = 0, str(e).encode()
+print("%03d %s" % (code, " ".join(body.decode("utf-8", "replace").split())))'
+
+# The fetcher pod's fetch: https://<host>/ at <address>:443, with <host> as
+# the TLS name and the Host, printed as "<code> <body>" or "000 <error>".
+fetch_py='import socket, ssl, sys
+host, addr = sys.argv[1], sys.argv[2]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+data = b""
+try:
+    with socket.create_connection((addr, 443), 10) as raw:
+        with ctx.wrap_socket(raw, server_hostname=host) as s:
+            s.settimeout(10)
+            s.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % host).encode())
+            while len(data) < 65536:
+                c = s.recv(65536)
+                if not c:
+                    break
+                data += c
+except (OSError, ValueError) as e:
+    if not data:
+        print("000 %s: %s" % (type(e).__name__, str(e)[:150]))
+        sys.exit(0)
+head, _, body = data.partition(b"\r\n\r\n")
+parts = head.decode("latin-1").split("\r\n")[0].split(" ")
+code = parts[1] if len(parts) > 1 and parts[1].isdigit() else "000"
+print(code + " " + " ".join(body.decode("utf-8", "replace").split())[:200])'
+
+# caddy_get_pl GETs a path from the edge's admin API, in the gateway's agent
+# container (SB_CADDY_ADMIN_URL, the admin socket on the chart's pods; the
+# agent image has perl but no curl), and prints the body.
+# shellcheck disable=SC2016
+caddy_get_pl='use strict; use IO::Socket::INET; use IO::Socket::UNIX;
+my $u = $ENV{SB_CADDY_ADMIN_URL} || "http://127.0.0.1:2019"; my $s;
+if ($u =~ m{^unix://(.+)$}) { $s = IO::Socket::UNIX->new(Peer => $1) }
+elsif ($u =~ m{^https?://([^/]+)}) { $s = IO::Socket::INET->new(PeerAddr => $1) }
+$s or die "no Caddy admin API at $u\n";
+alarm 30;
+print $s "GET $ARGV[0] HTTP/1.0\r\nHost: localhost\r\n\r\n";
+local $/; my $r = <$s> // ""; my ($h, $b) = split /\r\n\r\n/, $r, 2;
+die "Caddy admin: no 200 answer\n" unless $h =~ m{^HTTP/1\.\d 200 };
+print $b;'
+
+# fetcher_up: the fetcher pod (edgelab/fetch.yaml) in the lab namespace. A
+# link must be fetched from a pod: a port-forward arrives on the gateway's
+# loopback, which the edge's first route keeps on that node's own server
+# (421 in routing mode), and no load balancer reaches the pod's address
+# from this machine.
+fetcher_up() {
+  [[ "$(kc -n "$lab" get pod edgelab-fetch -o jsonpath='{.status.phase}' 2>/dev/null || true)" == Running ]] && return 0
+  "$ROOT/scripts/kind-load-image.sh" "$kind_cluster" "$python_image" || return 1
+  kc get namespace "$lab" >/dev/null 2>&1 || kc create namespace "$lab" >/dev/null || return 1
+  copy_token || return 1
+  kc -n "$lab" delete pod edgelab-fetch --ignore-not-found --wait=true >/dev/null || return 1
+  sed -e "s|@PYTHON_IMAGE@|$python_image|" -e "s|@API@|http://$cluster-gateways.$ns.svc:21212|" "$L/fetch.yaml" |
+    kc apply -f - >/dev/null || return 1
+  kc -n "$lab" wait --for=condition=Ready pod/edgelab-fetch --timeout=3m >/dev/null
+}
+lab_api() { kc -n "$lab" exec edgelab-fetch -- python3 -I -c "$api_py" "$@" 2>&1 | tail -n 1 || true; }
+# fetch_at <host> <address>: fetch_py's answer; kubectl's own error is no
+# answer either.
+fetch_at() {
+  local out
+  out="$(kc -n "$lab" exec edgelab-fetch -- python3 -I -c "$fetch_py" "$1" "$2" 2>&1 | tail -n 1)" || true
+  [[ "$out" =~ ^[0-9]{3}( |$) ]] || out="000 $(cut -c1-150 <<<"$out")"
+  printf '%s' "$out"
+}
+edge_get() { kc -n "$ns" exec "$1" -c agent -- perl -e "$caddy_get_pl" "$2" 2>/dev/null; }
+# answer_field <name> "<code> <json>": the JSON's top-level field.
+answer_field() {
+  python3 -I -c 'import json, sys; print(json.loads(sys.argv[2].split(" ", 1)[1])[sys.argv[1]])' "$1" "$2" 2>/dev/null
+}
+# lookups <status JSON>: the aerolvm_route handler's lookup count
+# (caddymod L4AdminPath).
+lookups() { sed -n 's/.*"lookups":\([0-9][0-9]*\).*/\1/p' <<<"$1"; }
+drop_link_sandbox() {
+  [[ -n "$link_sandbox" ]] || return 0
+  lab_api DELETE "/sandboxes/$link_sandbox" >/dev/null
+  link_sandbox=""
+}
+
+# link_verdict <answer> <lookups before> <lookups after> <config file>
+# <sandbox id>: nothing when the gateway answered the link with the
+# sandbox's own page, its aerolvm_route handler looked the host up, and its
+# Caddy config names no route of the sandbox's own; else what was wrong. A
+# gateway on per-sandbox routes answers the link too, but through a route
+# that names the sandbox, with no lookup.
+link_verdict() {
+  local why=""
+  [[ "$1" == "200 edgelab-routing" ]] || why="$why the link answered \"$(cut -c1-100 <<<"$1")\";"
+  if [[ ! "$2" =~ ^[0-9]+$ || ! "$3" =~ ^[0-9]+$ ]]; then
+    why="$why no aerolvm_route lookup count (${2:-none} -> ${3:-none});"
+  elif (($3 <= $2)); then
+    why="$why the aerolvm_route handler did no lookup ($2 -> $3);"
+  fi
+  if [[ ! -s "$4" ]]; then
+    why="$why its Caddy config could not be read;"
+  elif grep -qF "$5" "$4"; then
+    why="$why its Caddy config names the sandbox;"
+  fi
+  printf '%s' "${why# }"
+}
+
+# routing_link: an alpine sandbox whose busybox nc answers "edgelab-routing"
+# on 8080, exposed; its link fetched from the fetcher pod at each gateway
+# pod's address (link_verdict), with each edge's config kept in
+# evidence/routing-<pod>.caddy.json. The sandbox goes at the end.
+routing_link() {
+  local out body id url host pod ip before after answer why end bad=0 detail=""
+  if ! fetcher_up; then
+    check gateway-routing-link 1 "no fetcher pod in namespace $lab"
+    return 0
+  fi
+  body="$(python3 -I -c 'import json, sys; print(json.dumps({"image": sys.argv[1], "runtime": "docker", "container_command": ["sh", "-c",
+    "while :; do printf \"HTTP/1.1 200 OK\\r\\nContent-Length: 15\\r\\nConnection: close\\r\\n\\r\\nedgelab-routing\" | nc -l -p 8080; done"]}))' "$link_image")"
+  out="$(lab_api POST /sandboxes "$body")"
+  if ! id="$(answer_field id "$out")" || [[ -z "$id" ]]; then
+    check gateway-routing-link 1 "a sandbox for the link: $(cut -c1-200 <<<"$out")"
+    return 0
+  fi
+  link_sandbox="$id"
+  out="$(lab_api POST "/sandboxes/$id/ports/8080" '{}')"
+  url="$(answer_field public_url "$out")" || url=""
+  host="${url#*://}" host="${host%%/*}" host="${host%%:*}"
+  if [[ "$host" != *".$domain" ]]; then
+    check gateway-routing-link 1 "sandbox $id's port 8080 exposed with a URL on $domain: ${url:-$(cut -c1-200 <<<"$out")}"
+    drop_link_sandbox
+    return 0
+  fi
+  for pod in $(gateways); do
+    ip="$(kc -n "$ns" get pod "$pod" -o jsonpath='{.status.podIP}' 2>/dev/null || true)"
+    before="$(lookups "$(edge_get "$pod" /aerolvm/l4-route || true)")"
+    # The first gateway waits for the sandbox's server to start.
+    end=$((SECONDS + 120))
+    answer="$(fetch_at "$host" "${ip:-none}")"
+    while [[ "$answer" != "200 edgelab-routing" ]] && ((SECONDS < end)); do
+      sleep 5
+      answer="$(fetch_at "$host" "${ip:-none}")"
+    done
+    after="$(lookups "$(edge_get "$pod" /aerolvm/l4-route || true)")"
+    edge_get "$pod" /config/ > "$sd/evidence/routing-$pod.caddy.json" || : > "$sd/evidence/routing-$pod.caddy.json"
+    why="$(link_verdict "$answer" "$before" "$after" "$sd/evidence/routing-$pod.caddy.json" "$id")"
+    [[ -z "$why" ]] || bad=1
+    detail="$detail $pod at ${ip:-no address}: ${why:-$answer, lookups $before -> $after, no route of its own};"
+  done
+  [[ -n "$detail" ]] || { bad=1; detail=" no gateway pod runs"; }
+  check gateway-routing-link "$bad" "sandbox $id's link $host answers from a pod in $lab at each gateway pod's address, through the edge's aerolvm_route handler, and no gateway's Caddy config names the sandbox:$detail"
+  drop_link_sandbox
+}
+
+step_routing() {
+  echo "== routing"
+  routing_engaged
+  routing_link
+}
+
 step_run() {
   local expiry f series rc
   lab_image="$(cat "$sd/lab-image")"
@@ -489,6 +732,9 @@ step_run() {
   # and verify still passes (review of #1940, P3-R2-6).
   ok edge_rule verify-ok WARN "edge certificate's chain"
   check verify-chain-warns "$rc" "the chain rule warns about Pebble's root, which the verify Job does not trust, and verify still passes"
+
+  # gateway-routing, before p2-1 and dns-wrong change the edge.
+  step_routing
 
   # p2-1
   step_p21 "$expiry"
@@ -585,7 +831,7 @@ step_teardown() {
 # Sourced with no step (the safety tests): the functions and the trap only.
 if [[ $# -eq 0 ]]; then
   (return 0 2>/dev/null) && return 0
-  echo "usage: edgelab.sh <state-dir> setup|run|teardown ..." >&2
+  echo "usage: edgelab.sh <state-dir> setup|run|routing|teardown ..." >&2
   exit 2
 fi
 say "== $(date -u +%Y-%m-%dT%H:%M:%SZ) edgelab.sh $* (aerolvm at $(git -C "$ROOT" rev-parse HEAD))"
@@ -593,7 +839,12 @@ for s in "$@"; do
   case "$s" in
     setup) step_setup ;;
     run) step_run ;;
+    routing)
+      step_routing
+      say "== $failed failed"
+      [[ "$failed" == 0 ]]
+      ;;
     teardown) step_teardown ;;
-    *) echo "edgelab.sh: unknown step $s (setup, run, teardown)" >&2; exit 2 ;;
+    *) echo "edgelab.sh: unknown step $s (setup, run, routing, teardown)" >&2; exit 2 ;;
   esac
 done
