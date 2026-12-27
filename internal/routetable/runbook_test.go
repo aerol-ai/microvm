@@ -20,7 +20,9 @@ var runbookRoute = regexp.MustCompile("^\\s*\\| `([A-Z]+ /[^`]+)` \\|")
 // Orchestrator), which the rule skips with the rest of the cluster's
 // internal routes. The SB_NODE_SELF_CALLS row of setup/config-defaults.md
 // names the commands outside /v1/cluster/internal/, where a reader would
-// not look for an internal route.
+// not look for an internal route. Any other row a node reaches as itself
+// sits under /v1/cluster/internal/: one outside it would be a third kind
+// the runbook does not name.
 func TestNodeSelfCallsRunbookListsTheRows(t *testing.T) {
 	var selfCalls, commands []string
 	for _, p := range Patterns(API) {
@@ -33,6 +35,8 @@ func TestNodeSelfCallsRunbookListsTheRows(t *testing.T) {
 				t.Errorf("%s names Orchestrator but is not a command row: %+v", p, row)
 			}
 			commands = append(commands, p)
+		case row.Allows(Peer) && !strings.HasPrefix(routePath(p), "/v1/cluster/internal/"):
+			t.Errorf("%s lets a node in as itself outside /v1/cluster/internal/, but it is neither a self-call row (with Customer) nor a command row (with Orchestrator): node-self-calls.md does not cover it", p)
 		}
 	}
 	if len(selfCalls) == 0 || len(commands) == 0 {
@@ -89,8 +93,16 @@ func TestNodeSelfCallsRunbookListsTheRows(t *testing.T) {
 		t.Fatal("config-defaults.md has no SB_NODE_SELF_CALLS row")
 	}
 	for _, p := range commands {
-		if _, path, _ := strings.Cut(p, " "); !strings.HasPrefix(path, "/v1/cluster/internal/") && !strings.Contains(row, "`"+p+"`") {
+		if !strings.HasPrefix(routePath(p), "/v1/cluster/internal/") && !strings.Contains(row, "`"+p+"`") {
 			t.Errorf("config-defaults.md's SB_NODE_SELF_CALLS row does not name `%s`, a command the rule skips outside /v1/cluster/internal/", p)
 		}
 	}
+}
+
+// routePath is a pattern's path, without its method.
+func routePath(p string) string {
+	if _, path, ok := strings.Cut(p, " "); ok {
+		return path
+	}
+	return p
 }

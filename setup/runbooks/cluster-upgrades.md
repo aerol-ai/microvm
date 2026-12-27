@@ -258,7 +258,8 @@ shows `servers only` or `data-plane only` under Settings):
    empty or names that release: the chart carries its own release's value.
    Set it by hand only when `cluster.version` names another release, or
    for a chart from a checkout, which carries no value. If you set one and
-   the chart carries one too, the chart uses the later of the two.
+   `cluster.version` is empty or names the chart's release, the chart uses
+   the later of the two.
    Remove a floor you set by hand once you no longer need it:
    `helm upgrade --reuse-values` keeps it.
    If it is empty, no upgrade starts, and the operator says why in an
