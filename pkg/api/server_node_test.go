@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -126,11 +127,19 @@ func TestServerNodeRule(t *testing.T) {
 				before, ran := serverNodeFailures(c.kind), len(cell.ran["s-1"]())
 				rec := serveReq(h, req)
 				refused := c.customer && cell.roles[id]
+				// The PAT over mTLS with no forward is the server acting for
+				// itself: only the routes a node calls that way let it in
+				// (#2015); a server reaches the rest as a forward.
+				selfRefused := c.kind == "node" && !slices.Contains(nodeSelfCallRoutes, pattern)
 				switch {
 				case refused:
 					if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "servers are Aerol's") ||
 						serverNodeFailures(c.kind)-before != 1 || len(cell.ran["s-1"]()) != ran {
 						t.Errorf("%s on %s by %s: %d %s, want a counted 403", pattern, id, c.name, rec.Code, rec.Body.String())
+					}
+				case selfRefused:
+					if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), nodeSelfCallRefusal) || len(cell.ran["s-1"]()) != ran {
+						t.Errorf("%s on %s by %s: %d %s, want the self-call 403", pattern, id, c.name, rec.Code, rec.Body.String())
 					}
 				case rec.Code != http.StatusAccepted || len(cell.ran["s-1"]()) != ran+1:
 					t.Errorf("%s on %s by %s: %d %s, want 202", pattern, id, c.name, rec.Code, rec.Body.String())

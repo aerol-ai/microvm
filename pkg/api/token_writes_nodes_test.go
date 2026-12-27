@@ -67,7 +67,11 @@ func TestTokenWritesComeOnlyFromServers(t *testing.T) {
 		{"worker forwarding an operator's PAT: create", http.MethodPost, "/v1/tokens", create, "wkr-1", "operator-pat-token", true, http.StatusCreated},
 		{"worker forwarding an operator's PAT: revoke", http.MethodDelete, "/v1/tokens/tok_aaaaaaaaaaaa", "", "wkr-1", "operator-pat-token", true, http.StatusNoContent},
 		{"gateway cert: create", http.MethodPost, "/v1/tokens", create, "gw-1", "", false, http.StatusForbidden},
-		{"server cert: create", http.MethodPost, "/v1/tokens", create, "srv-1", "", false, http.StatusCreated},
+		// No server sends a token write as itself (#2015). The forward that
+		// speaks for the server's certificate (a link forward, its PAT
+		// dropped: cluster.HeaderCaller) still writes.
+		{"server cert, for itself: create", http.MethodPost, "/v1/tokens", create, "srv-1", "", false, http.StatusForbidden},
+		{"server cert, a forward it speaks for: create", http.MethodPost, "/v1/tokens", create, "srv-1", "", true, http.StatusCreated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cl.mu.Lock()
@@ -82,6 +86,9 @@ func TestTokenWritesComeOnlyFromServers(t *testing.T) {
 			}
 			if tc.forwarded {
 				req.Header.Set(cluster.HeaderForwarded, "1")
+				if tc.bearer == "" {
+					req.Header.Set(cluster.HeaderCaller, cluster.CallerNode)
+				}
 			}
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
@@ -96,7 +103,8 @@ func TestTokenWritesComeOnlyFromServers(t *testing.T) {
 			}
 			// A local tool using the node's own token learns what to use.
 			if tc.want == http.StatusForbidden && !strings.Contains(rec.Body.String(), "use an operator token or a user token") &&
-				!strings.Contains(rec.Body.String(), "with an operator token or a user token") {
+				!strings.Contains(rec.Body.String(), "with an operator token or a user token") &&
+				(tc.peer != "srv-1" || !strings.Contains(rec.Body.String(), nodeSelfCallRefusal)) {
 				t.Fatalf("the refusal does not say what to use instead: %s", rec.Body.String())
 			}
 		})

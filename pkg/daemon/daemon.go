@@ -103,6 +103,8 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	}
 	// Before the first line that may be DEBUG (log_level.go).
 	applyLogLevel(cfg.LogLevel, logger)
+	// Before the API serves (node_self_calls_wiring.go).
+	applyNodeSelfCalls(cfg, logger)
 	// First, before any slow boot step: the watchdog reads "booting" from
 	// here on instead of "connection refused" (liveness.go).
 	live := startLiveness(cfg.LivenessSocket, logger)

@@ -53,7 +53,7 @@ import (
 var enrollmentScopeRows = map[string]string{
 	"/daytona/toolbox/{id}":                                    "---YY",
 	"/daytona/toolbox/{id}/{path...}":                          "---YY",
-	"/mcp":                                                     "-YYYY",
+	"/mcp":                                                     "---YY",
 	"/runloop/v1/devboxes":                                     "---YY",
 	"/runloop/v1/devboxes/":                                    "---YY",
 	"/v1/sandboxes/{id}/sessions":                              "-ssYY",
@@ -192,7 +192,7 @@ var enrollmentScopeRows = map[string]string{
 	"GET /v1/warm-pools/{image...}":                           "---YY",
 	"GET /v1/wasm-modules":                                    "---YY",
 	"GET /v1/wasm-modules/{id}":                               "---YY",
-	"GET /v1/whoami":                                          "YYYYY",
+	"GET /v1/whoami":                                          "Y--YY",
 	"HEAD /v1/cluster/internal/secrets/{sandboxID}":           "-YY--",
 	"HEAD /v1/cluster/upgrade/files/{sha256}":                 "---YY",
 	"HEAD /v1/node/upgrade/files/{sha256}":                    "---YY",
@@ -396,6 +396,15 @@ func enrollmentScopeRequests(pattern, caller string) []*http.Request {
 		for _, body := range []string{`{"role":"worker"}`, `{"role":"ingress"}`, `{"role":"server"}`} {
 			reqs = append(reqs, httptest.NewRequest(method, path, strings.NewReader(body)))
 		}
+	}
+	if pattern == "GET /v1/sandboxes/{id}" && (caller == "W" || caller == "G") {
+		// The SSH gateway's read of a sandbox's row: its own node forwards
+		// it to the owner, with the marker. As itself a node may not read
+		// it (#2015), so this is the request the grant serves.
+		fwd := sampleRequests(pattern)[0]
+		fwd.Header.Set(cluster.HeaderForwarded, "1")
+		fwd.Header.Set(cluster.HeaderCaller, cluster.CallerNode)
+		reqs = append(reqs, fwd)
 	}
 	if strings.HasPrefix(path, "/v1/sandboxes/{id}/sessions") && (caller == "W" || caller == "G") {
 		// A session the SSH gateway bridged for this sandbox's key holder.

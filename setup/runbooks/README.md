@@ -25,6 +25,7 @@ Use them during incidents and during scheduled drills:
 | [cluster-upgrades.md](cluster-upgrades.md) | A `SandboxdRollout*`, `SandboxdMemberBelowActiveVersion`, `SandboxdAgentVersionGateStuckOff` or `SandboxdAgentVersionGatesHeldByCell` alert fires; a rollout failed, is stuck, or waits on a manual or skipped node; a node keeps a feature off after its servers moved on. |
 | [edge-certificate-reload.md](edge-certificate-reload.md) | Every TLS handshake to Caddy hangs, some time after Caddy refused a certificate reload. |
 | [byoc-route-wall.md](byoc-route-wall.md) | A `SandboxdOrchestratorCallRefused`, `SandboxdPeerCertificateWithoutRole`, `SandboxdRemoteForward*`, `SandboxdLinkRelayRefused` or `SandboxdSandboxRouteRefused` alert fires on a BYOC remote-mode node or an orchestrator node. |
+| [node-self-calls.md](node-self-calls.md) | A `SandboxdNodeSelfCallRefused`, `SandboxdNodeSelfCallObserved`, `SandboxdNodeSelfCallsObserveOn` or `SandboxdNodeUnlistedCallSent` alert fires: a cluster node called a customer route as itself, outside the short list nodes call for themselves; turning `SB_NODE_SELF_CALLS=observe` on and off. |
 | [kubernetes.md](kubernetes.md) | An `AerolVM*` alert from the Helm chart fires, or a pod, machine, zone or the operator fails on a Kubernetes install. |
 
 ## Incident Roles

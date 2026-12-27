@@ -58,6 +58,8 @@ var (
 // as reached, though the peer saw nothing: that errs toward "may have
 // run", the side that never makes a create twice.
 func DoPeer(client *http.Client, req *http.Request) (*http.Response, error) {
+	// Counts, never stops, a call the peer refuses (node_self_calls.go).
+	noteNodeSelfCall(req)
 	var gotConn atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) }}
 	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))

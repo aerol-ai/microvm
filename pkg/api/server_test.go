@@ -265,8 +265,12 @@ func TestClusterControlHeadersAllowLiveAuthenticatedPeer(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer pat-token")
 	request.Header.Set("X-Cluster-Create-Target", "node-a")
 	request.Header.Set(cluster.PeerNodeIDHeader, "peer-test")
-	// A server peer: a create is a fleet power, which a server's
-	// certificate keeps (node certificates get only what their role needs).
+	// The create target comes only on a forward (clustercreate sends it
+	// with ForwardHTTP, whose proxy sets the marker): a node's own create
+	// is refused before the handler (#2015).
+	request.Header.Set(cluster.HeaderForwarded, "1")
+	// A server peer's connection, carrying the caller's PAT: the header
+	// is honoured because a live, authenticated peer sent it.
 	cert := &x509.Certificate{DNSNames: []string{"node:peer-test", "role:server"}}
 	request.TLS = &tls.ConnectionState{
 		PeerCertificates: []*x509.Certificate{cert},

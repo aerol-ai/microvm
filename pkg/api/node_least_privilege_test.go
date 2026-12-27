@@ -150,6 +150,10 @@ var fleetCalls = []struct{ method, path, body string }{
 
 const nodeRefusal = "may not make this call as itself"
 
+// nodeSelfCallRefusal is the self-call rule's own 403 (#2015): a node, as
+// itself, on a customer route no node calls that way.
+const nodeSelfCallRefusal = "no node calls this route for itself"
+
 // serverNodeHandler is a server node's API with a store, whose cluster is
 // nodeRoleCluster.
 func serverNodeHandler(t *testing.T, cfg config.Config) http.Handler {
@@ -180,12 +184,17 @@ func serveRecover(h http.Handler, req *http.Request) (rec *httptest.ResponseReco
 
 // The end-to-end table: each role's certificate, no bearer, on a server's
 // API through the internal listener's mark. A worker and a gateway are
-// refused every fleet call with the node's 403 and nothing runs; a server
-// gets past the role check on every one (its handler then answers as it
-// always did). A certificate whose role cannot be read is a worker.
+// refused every fleet call with the node's 403 and nothing runs. A server
+// is refused, and nothing runs, on every call but the two a server makes
+// as itself (a delete it sends on to the leader, #2015), where it gets past
+// the role check; and the same calls a server forwards for a local tool
+// (the marker, X-Cluster-Caller: node) get past it on every one, as
+// before (its handler then answers as it always did). A certificate whose
+// role cannot be read is a worker.
 func TestNodeCertificateFleetCallsByRole(t *testing.T) {
 	cfg := config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, PATToken: "operator-pat-token", IdentityEnabled: true}
 	h := serverNodeHandler(t, cfg)
+	serverSelfCalls := map[string]bool{"DELETE /v1/cluster/nodes/n9": true, "DELETE /v1/cluster/members/n9": true}
 	for _, peer := range []struct{ id, role string }{
 		{"srv-2", controlplane.NodeRoleServer}, {"wkr-1", controlplane.NodeRoleWorker},
 		{"gw-1", controlplane.NodeRoleIngress}, {"old-1", ""},
@@ -199,10 +208,21 @@ func TestNodeCertificateFleetCallsByRole(t *testing.T) {
 			if peer.role == controlplane.NodeRoleServer {
 				// Past the role check the handler runs as it always did; in
 				// this harness some have no engine and stop there (panicked).
-				if strings.Contains(body, nodeRefusal) || rec.Code == http.StatusUnauthorized {
-					t.Errorf("%s: a server's certificate was refused: %d %s", name, rec.Code, body)
+				if serverSelfCalls[call.method+" "+call.path] {
+					if strings.Contains(body, nodeRefusal) || rec.Code == http.StatusUnauthorized {
+						t.Errorf("%s: a server's own call was refused: %d %s", name, rec.Code, body)
+					}
+				} else if panicked || rec.Code != http.StatusForbidden || !strings.Contains(body, nodeSelfCallRefusal) {
+					t.Errorf("%s: %d %s (a handler ran: %v), want the self-call 403", name, rec.Code, body, panicked)
 				}
-				_ = panicked
+				fwd := asNode(httptest.NewRequest(call.method, call.path, strings.NewReader(call.body)), peer.id, peer.role)
+				fwd.RemoteAddr = "10.0.0.9:7002"
+				fwd.Header.Set(cluster.HeaderForwarded, "1")
+				fwd.Header.Set(cluster.HeaderCaller, cluster.CallerNode)
+				rec, _ = serveRecover(h, fwd)
+				if body := rec.Body.String(); strings.Contains(body, nodeRefusal) || rec.Code == http.StatusUnauthorized {
+					t.Errorf("%s forwarded: a server's certificate was refused: %d %s", name, rec.Code, body)
+				}
 				continue
 			}
 			if panicked {
@@ -222,12 +242,17 @@ func TestNodeCertificateFleetCallsByRole(t *testing.T) {
 // session, and leaving or reading itself. Each gets past the role check
 // (its handler answers as it always did); the same call about another
 // node, a row with its env, or a session without the gateway's marker is
-// refused.
+// refused. The SSH gateway's row read reaches the owner as a forward from
+// the gateway's own node, so the same read as itself, with no marker, is
+// refused too (#2015).
 func TestNodeCertificateGrantedCalls(t *testing.T) {
 	h := serverNodeHandler(t, config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, PATToken: "operator-pat-token"})
-	bridge := func(r *http.Request) {
+	forward := func(r *http.Request) {
 		r.Header.Set(cluster.HeaderForwarded, "1")
 		r.Header.Set(cluster.HeaderCaller, cluster.CallerNode)
+	}
+	bridge := func(r *http.Request) {
+		forward(r)
 		r.Header.Set(cluster.HeaderSSHGateway, auditlog.SSHGatewayCall{SandboxID: "sb-1"}.Encode())
 	}
 	for _, tc := range []struct {
@@ -238,7 +263,9 @@ func TestNodeCertificateGrantedCalls(t *testing.T) {
 		{http.MethodGet, "/v1/cluster/members", nil, true},
 		{http.MethodGet, "/v1/cluster/leader", nil, true},
 		{http.MethodGet, "/v1/capacity", nil, true},
-		{http.MethodGet, "/v1/sandboxes/sb-1", nil, true},
+		{http.MethodGet, "/v1/sandboxes/sb-1", forward, true},
+		{http.MethodGet, "/v1/sandboxes/sb-1", nil, false},
+		{http.MethodGet, "/v1/sandboxes/sb-1?include_env=true", forward, false},
 		{http.MethodGet, "/v1/sandboxes/sb-1?include_env=true", nil, false},
 		{http.MethodPost, "/v1/sandboxes/sb-1/sessions", bridge, true},
 		{http.MethodGet, "/v1/sandboxes/sb-1/sessions/s1/attach", bridge, true},

@@ -529,6 +529,14 @@ func (f *placementFSM) deniedNodeSet() map[string]bool {
 
 // DeleteNode sends the delete to the server tier; any server takes it and
 // forwards it to the leader.
+//
+// No call reaches it today: on a worker or gateway the route forwards the
+// caller's request to a server first (pkg/api/v1 viaServers), marker and
+// all. If one did, it would go out as the node itself, which the route
+// names as a self-call (routetable selfCall, #2015) for a server's sake,
+// and the route's grant still refuses a worker's or gateway's certificate.
+// It stays as it is rather than being removed so the NodeDeleter seam
+// keeps one shape on every role.
 func (a *Agent) DeleteNode(ctx context.Context, nodeID string, force bool) (NodeDeleteResult, error) {
 	nodeID = strings.TrimSpace(nodeID)
 	if nodeID == "" {

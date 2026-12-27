@@ -2344,6 +2344,12 @@ type Config struct {
 	// before) or PATScopeHost (a loopback TCP peer on the API listener and
 	// mTLS cluster peers only). SB_PAT_SCOPE.
 	PATScope string
+	// NodeSelfCalls is what the API does with a node's call, as itself
+	// and with no forward marker, to a customer route no node calls that
+	// way (#2015): NodeSelfCallsEnforce (the default) refuses it,
+	// NodeSelfCallsObserve counts and logs it and lets it through.
+	// SB_NODE_SELF_CALLS.
+	NodeSelfCalls string
 	// PublicAPISocket is the Unix socket sandboxd opens for Caddy under
 	// PATScopeHost: every request on it is public, so a PAT there is
 	// refused. Unused under PATScopeAny. SB_PUBLIC_API_SOCKET.
@@ -4266,6 +4272,9 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, err
 	}
 	if err := cfg.loadPATScopeConfig(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.loadNodeSelfCallsConfig(); err != nil {
 		return Config{}, err
 	}
 	if err := cfg.loadRemoteUpgradeConfig(); err != nil {
