@@ -279,16 +279,26 @@ func TestEndWorkerSignalErrors(t *testing.T) {
 // before it would be made again by the write (the worker's own, 0700 in
 // privilege mode split), under the live name, and its records would wait
 // there for a worker that never comes.
+//
+// The test gives the worker a 10 s grace, not 250 ms. It checks the
+// order of the exit and the retire, not the grace (TestSupervisorStopGrace
+// does that). The last write ends in an fsync, and on a disk busy with
+// other writes one fsync can take longer than 250 ms. Stop then kills
+// the worker in the fsync, as it should, and this test failed with
+// "exited -1" (#2375's arm64 run).
 func TestSupervisorStopRetiresTheSpillAfterTheLastWrite(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(spillEnv, root)
+	grace := workerStopGrace
+	workerStopGrace = 10 * time.Second
+	t.Cleanup(func() { workerStopGrace = grace })
 	sup, st := stopSupervisor(t, "spill")
 	label := spillLabel(st.spec, st.socketPath)
 	if err := sup.Stop("sb-stop"); err != nil {
 		t.Fatal(err)
 	}
 	if code := st.cmd.ProcessState.ExitCode(); code != 0 {
-		t.Fatalf("the worker exited %d, want 0", code)
+		t.Fatalf("the worker exited %d (%v), want 0", code, st.cmd.ProcessState)
 	}
 	if _, err := os.Lstat(filepath.Join(root, label)); !os.IsNotExist(err) {
 		t.Fatalf("the worker's live folder is there after Stop (%v): its last write landed after the folder was retired", err)
