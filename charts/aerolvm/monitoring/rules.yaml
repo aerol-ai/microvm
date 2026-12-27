@@ -1127,6 +1127,62 @@ groups:
           description: "{{ $labels.instance }}'s clock has been {{ $value }} s from the Prometheus server's clock for 2 minutes. On a cell server this matters for fleet tickets: the replay fence holds while the servers' clocks are within 10 seconds of each other. Fix the time source. If the skew passed 10 seconds, treat tickets taken around a leader election in that time as possibly run twice."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-fleet-tickets.md#clock-skew-sandboxdclockskew"
 
+  # A node's own calls (#2015). Copies of setup/prometheus/sandboxd-alerts.yml's
+  # sandboxd.node-self-calls group, name and runbook link included, like
+  # the root-helper group above. worker.extraEnv.SB_NODE_SELF_CALLS
+  # reaches every pod, so the observe alerts can fire on any of them.
+  - name: aerolvm.kubernetes.node-self-calls
+    rules:
+      - alert: SandboxdNodeSelfCallRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_api_node_unforwarded_refused_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_api_node_unforwarded_refused_total unless aerolvm_api_node_unforwarded_refused_total offset 5m)
+        for: 0m
+        labels:
+          severity: critical
+          component: node-self-calls
+        annotations:
+          summary: "a node called a route no node calls as itself"
+          description: "{{ $labels.instance }} refused a call on {{ $labels.key }} in the last 5 minutes. A cluster node made it with its own certificate and no caller's request behind it. Nothing ran. Either a node runs a release that makes a call this release does not list, or something other than sandboxd used a node's certificate. The node's log names the calling node."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-call-refused-sandboxdnodeselfcallrefused"
+      - alert: SandboxdNodeSelfCallObserved
+        expr: |
+          sum by (instance, key) (increase(aerolvm_api_node_unforwarded_observed_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_api_node_unforwarded_observed_total unless aerolvm_api_node_unforwarded_observed_total offset 5m)
+        for: 0m
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "observe mode let through a node call that enforce refuses"
+          description: "{{ $labels.instance }} runs with SB_NODE_SELF_CALLS=observe and let a node's own call on {{ $labels.key }} through in the last 5 minutes. Under enforce, the default, it would be refused. Find which release makes the call before you go back to enforce."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-call-let-through-sandboxdnodeselfcallobserved"
+      - alert: SandboxdNodeSelfCallsObserveOn
+        expr: max by (instance) (aerolvm_api_node_self_calls_observe) == 1
+        for: 1h
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "a node has run with SB_NODE_SELF_CALLS=observe for an hour"
+          description: "{{ $labels.instance }} lets every node call every customer route as itself, and only counts the calls it would refuse. Observe is a short fix-forward tool, not a setting to keep. Set SB_NODE_SELF_CALLS back to enforce once the release that needed it is fixed."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#observe-mode-left-on-sandboxdnodeselfcallsobserveon"
+      - alert: SandboxdNodeUnlistedCallSent
+        expr: |
+          sum by (instance, key) (increase(aerolvm_cluster_node_unlisted_calls_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_cluster_node_unlisted_calls_total unless aerolvm_cluster_node_unlisted_calls_total offset 5m)
+        for: 0m
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "a node sent a peer a call that peers refuse"
+          description: "{{ $labels.instance }} sent a peer {{ $labels.key }} as itself, with no caller's request behind it, in the last 5 minutes. Peers on this release refuse that call. Peers on an older release still serve it, so it starts to fail when they upgrade. It is a bug in the release: report it with the route."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-sends-a-call-peers-refuse-sandboxdnodeunlistedcallsent"
+
   # Per-team usage sums (C20), as in the "Usage per team" docs. Each adds
   # one counter across every worker and every incarnation, so a worker
   # restart, a worker that leaves or a leader change loses or

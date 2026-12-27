@@ -432,7 +432,12 @@ func TestClusterSelfDeleteCheck(t *testing.T) {
 // Close ends it; a node that was not deleted is not latched.
 func TestClusterSelfDeleteWatchStartsAndStops(t *testing.T) {
 	c, cleanup := newTestCluster(t, "srv-watch", true, nil)
-	defer cleanup()
+	closed := false
+	defer func() {
+		if !closed {
+			cleanup()
+		}
+	}()
 	if c.selfDeleteStop == nil {
 		t.Fatal("New did not start the check")
 	}
@@ -444,5 +449,20 @@ func TestClusterSelfDeleteWatchStartsAndStops(t *testing.T) {
 	var nilTLS *ClusterTLS
 	if _, err := tlsLeaf(nilTLS); err == nil {
 		t.Fatal("tlsLeaf with no TLS")
+	}
+
+	// Close must end the loop. Nothing else would: a loop left running
+	// is a goroutine that reads the closed node's FSM every
+	// denyMirrorInterval for the rest of the process. The wrapper still
+	// calls the real stop, so the loop really ends here.
+	stop, stopped := c.selfDeleteStop, false
+	c.selfDeleteStop = func() {
+		stopped = true
+		stop()
+	}
+	closed = true
+	cleanup()
+	if !stopped {
+		t.Fatal("Close did not stop the self-delete check")
 	}
 }

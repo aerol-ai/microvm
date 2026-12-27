@@ -276,7 +276,10 @@ func TestWriteInjectFile_OpenGuards(t *testing.T) {
 			}
 			return func(t *testing.T) { assertRegular(t, host, "host\n", 0o600) }
 		}},
-		{name: "a FIFO with no reader", wantErrIs: syscall.ENXIO, make: func(t *testing.T, path, _ string) func(*testing.T) {
+		// A FIFO is refused unopened, reader or not. The open's own FIFO
+		// guards (O_NONBLOCK, the type check) are in
+		// TestWriteInjectFile_ChangedBeforeTheOpen.
+		{name: "a FIFO with no reader", wantErr: "a named pipe (FIFO), not a regular file", make: func(t *testing.T, path, _ string) func(*testing.T) {
 			if err := syscall.Mkfifo(path, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -286,8 +289,6 @@ func TestWriteInjectFile_OpenGuards(t *testing.T) {
 			if err := syscall.Mkfifo(path, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			// With a reader the open succeeds, so the type check is what
-			// refuses it.
 			fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -364,6 +365,264 @@ func TestWriteInjectFile_OpenGuards(t *testing.T) {
 			}
 			if after != nil {
 				after(t)
+			}
+		})
+	}
+}
+
+// beforeAct runs fn at the named act of the inject code
+// (injectBeforeAct), once, for the rest of the test.
+func beforeAct(t *testing.T, act, rel string, fn func()) {
+	t.Helper()
+	done := false
+	injectBeforeAct = func(a, r string) {
+		if a == act && r == rel && !done {
+			done = true
+			fn()
+		}
+	}
+	t.Cleanup(func() { injectBeforeAct = nil })
+}
+
+// TestWriteInjectFile_ChangedBeforeTheOpen (#2433): the tree changes
+// between writeInjectFile's Lstat and its open, as another writer on the
+// host could make it. The open must not write through what was put there:
+// not into another file of the image, not outside the rootfs, and it must
+// not make a file the Lstat did not see. The rootfs is base/rootfs, with
+// the image's own file sh; outside is base/outside, with host-file.
+func TestWriteInjectFile_ChangedBeforeTheOpen(t *testing.T) {
+	const body = "new\n"
+	// swap puts entry at path in one rename, as a racing writer would.
+	swap := func(t *testing.T, path string, entry func(tmp string)) {
+		tmp := path + ".swap"
+		entry(tmp)
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unchanged := func(path, want string) func(*testing.T) {
+		return func(t *testing.T) {
+			if got, err := os.ReadFile(path); err != nil || string(got) != want {
+				t.Fatalf("%s = %q (%v), want it unchanged: %q", path, got, err, want)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// regular: the Lstat sees the image's regular file at toolboxd;
+		// otherwise it sees nothing there.
+		regular bool
+		// change runs between the Lstat and the open, and returns the
+		// check run after the write.
+		change    func(t *testing.T, path, sh, host string) func(*testing.T)
+		wantErrIs error
+		wantErr   string
+	}{
+		{name: "nothing there, then a symlink to another file of the image", wantErrIs: fs.ErrExist,
+			change: func(t *testing.T, path, sh, _ string) func(*testing.T) {
+				symlinkTo(t, "sh", path)
+				return unchanged(sh, "image shell\n")
+			}},
+		{name: "nothing there, then a file another writer made", wantErrIs: fs.ErrExist,
+			change: func(t *testing.T, path, _, _ string) func(*testing.T) {
+				if err := os.WriteFile(path, []byte("theirs\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return unchanged(path, "theirs\n")
+			}},
+		{name: "a file, then a symlink to another file of the image", regular: true, wantErr: "changed between its check and its open",
+			change: func(t *testing.T, path, sh, _ string) func(*testing.T) {
+				swap(t, path, func(tmp string) { symlinkTo(t, "sh", tmp) })
+				return unchanged(sh, "image shell\n")
+			}},
+		{name: "a file, then another file", regular: true, wantErr: "changed between its check and its open",
+			change: func(t *testing.T, path, _, _ string) func(*testing.T) {
+				swap(t, path, func(tmp string) {
+					if err := os.WriteFile(tmp, []byte("theirs\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				})
+				return unchanged(path, "theirs\n")
+			}},
+		{name: "a file, then a hard link to a host file", regular: true, wantErr: "changed between its check and its open",
+			change: func(t *testing.T, path, _, host string) func(*testing.T) {
+				swap(t, path, func(tmp string) {
+					if err := os.Link(host, tmp); err != nil {
+						t.Fatal(err)
+					}
+				})
+				return unchanged(host, "host\n")
+			}},
+		{name: "a file, then a symlink to a host file", regular: true, wantErr: "escapes from parent",
+			change: func(t *testing.T, path, _, host string) func(*testing.T) {
+				swap(t, path, func(tmp string) { symlinkTo(t, host, tmp) })
+				return unchanged(host, "host\n")
+			}},
+		{name: "a file, then nothing", regular: true, wantErrIs: fs.ErrNotExist,
+			change: func(t *testing.T, path, _, _ string) func(*testing.T) {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				return func(t *testing.T) {
+					if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+						t.Fatalf("the open made a file the Lstat did not see (%v)", err)
+					}
+				}
+			}},
+		{name: "a file, then a FIFO with no reader", regular: true, wantErrIs: syscall.ENXIO,
+			change: func(t *testing.T, path, _, _ string) func(*testing.T) {
+				swap(t, path, func(tmp string) {
+					if err := syscall.Mkfifo(tmp, 0o644); err != nil {
+						t.Fatal(err)
+					}
+				})
+				return nil
+			}},
+		{name: "a file, then a FIFO with a reader", regular: true, wantErr: "a named pipe (FIFO), not a regular file",
+			change: func(t *testing.T, path, _, _ string) func(*testing.T) {
+				swap(t, path, func(tmp string) {
+					if err := syscall.Mkfifo(tmp, 0o644); err != nil {
+						t.Fatal(err)
+					}
+				})
+				fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = syscall.Close(fd) })
+				return func(t *testing.T) {
+					if n, _ := syscall.Read(fd, make([]byte, 64)); n > 0 {
+						t.Fatalf("the reader got %d bytes: the write went into the FIFO", n)
+					}
+				}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			outside, rootfs := filepath.Join(base, "outside"), filepath.Join(base, "rootfs")
+			for _, dir := range []string{outside, rootfs} {
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sh, host := filepath.Join(rootfs, "sh"), filepath.Join(outside, "host-file")
+			if err := os.WriteFile(sh, []byte("image shell\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(host, []byte("host\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(rootfs, "toolboxd")
+			if tc.regular {
+				if err := os.WriteFile(path, []byte("old\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var after func(*testing.T)
+			ran := false
+			beforeAct(t, "open", "toolboxd", func() { ran, after = true, tc.change(t, path, sh, host) })
+			root, err := os.OpenRoot(rootfs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			err = within(t, "writeInjectFile", func() error {
+				return writeInjectFile(root, "toolboxd", []byte(body), 0o755, false)
+			})
+			if !ran {
+				t.Fatal("writeInjectFile never reached its open")
+			}
+			switch {
+			case tc.wantErrIs != nil:
+				if !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("writeInjectFile = %v, want %v", err, tc.wantErrIs)
+				}
+			case err == nil || !strings.Contains(err.Error(), tc.wantErr):
+				t.Fatalf("writeInjectFile = %v, want an error saying %q", err, tc.wantErr)
+			}
+			if after != nil {
+				after(t)
+			}
+			if got, _ := os.ReadFile(sh); string(got) != "image shell\n" {
+				t.Fatalf("the image's sh = %q: the write went into it", got)
+			}
+		})
+	}
+}
+
+// TestInjectFiles_WalkChangedBeforeItActs (#2433): a parent folder is
+// swapped for a symlink out of the rootfs after the walk checked it, just
+// before the walk makes a folder under it or removes the entry it replaces.
+// Neither may happen outside the rootfs.
+func TestInjectFiles_WalkChangedBeforeItActs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// have is the image's tree, under the rootfs.
+		have    map[string]string
+		file    InjectFile
+		act     string
+		rel     string // the entry the act is for
+		parent  string // the folder swapped for a symlink to outside
+		outside map[string]string
+		// gone must still be missing outside after the build, kept still
+		// there with its content.
+		gone, kept string
+	}{
+		{name: "a parent folder, before the walk makes a folder under it",
+			have: map[string]string{"usr/.keep": ""}, file: InjectFile{GuestPath: "/usr/local/bin/toolboxd", Content: []byte("agent\n")},
+			act: "mkdir", rel: "usr/local", parent: "usr", gone: "local"},
+		{name: "a parent folder, before the walk removes the entry it replaces",
+			have: map[string]string{"etc/resolv.conf": "image\n"},
+			file: InjectFile{GuestPath: "/etc/resolv.conf", Content: []byte("nameserver 10.0.0.2\n"), ReplaceExisting: true},
+			act:  "remove", rel: "etc/resolv.conf", parent: "etc",
+			outside: map[string]string{"resolv.conf": "host\n"}, kept: "resolv.conf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			outside, rootfs := filepath.Join(base, "outside"), filepath.Join(base, "rootfs")
+			for _, dir := range []string{outside, rootfs} {
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func(dir string, files map[string]string) {
+				for rel, content := range files {
+					p := filepath.Join(dir, rel)
+					if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			write(rootfs, tc.have)
+			write(outside, tc.outside)
+			ran := false
+			beforeAct(t, tc.act, tc.rel, func() {
+				ran = true
+				p := filepath.Join(rootfs, tc.parent)
+				if err := os.Rename(p, filepath.Join(base, "moved")); err != nil {
+					t.Fatal(err)
+				}
+				symlinkTo(t, outside, p)
+			})
+			err := injectFiles(rootfs, []InjectFile{tc.file})
+			if !ran {
+				t.Fatalf("the walk never reached its %s of %s", tc.act, tc.rel)
+			}
+			if err == nil || !strings.Contains(err.Error(), "escapes from parent") {
+				t.Fatalf("injectFiles = %v, want it refused (escapes from parent)", err)
+			}
+			if tc.gone != "" {
+				if _, err := os.Lstat(filepath.Join(outside, tc.gone)); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("the walk made %s outside the rootfs (%v)", tc.gone, err)
+				}
+			}
+			if tc.kept != "" {
+				if got, err := os.ReadFile(filepath.Join(outside, tc.kept)); err != nil || string(got) != tc.outside[tc.kept] {
+					t.Fatalf("outside %s = %q (%v): the walk removed or changed it", tc.kept, got, err)
+				}
 			}
 		})
 	}

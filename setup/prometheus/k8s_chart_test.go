@@ -109,6 +109,10 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdClockSkew":                     true,
 	"SandboxdAgentVersionGateStuckOff":      true,
 	"SandboxdAgentVersionGatesHeldByCell":   true,
+	"SandboxdNodeSelfCallRefused":           true,
+	"SandboxdNodeSelfCallObserved":          true,
+	"SandboxdNodeSelfCallsObserveOn":        true,
+	"SandboxdNodeUnlistedCallSent":          true,
 	"SandboxdClusterNodeDeleted":            true,
 	"SandboxdClusterNodeDeletedKeptRunning": true,
 }

@@ -223,11 +223,21 @@ func TestJoinTokenCreatorFromRelayingNode(t *testing.T) {
 	stub := newJoinStub()
 	node := controlplane.Access{Role: controlplane.RoleAdmin, Principal: controlplane.Principal{Kind: controlplane.PrincipalNode, ID: "node:wkr-1"}, Fleet: true}
 	mux := joinRoutesMux(t, stub, node)
-	serveBody(mux, http.MethodPost, "/v1/cluster/join-tokens", `{"role":"worker","created_by":"operator:bob"}`)
+	// The relay is a forward: viaServers sends it on with
+	// Agent.ForwardToServer, whose proxy sets the marker. A node's own
+	// create, unmarked, is refused before the handler (#2015).
+	if rr := serveBody(mux, http.MethodPost, "/v1/cluster/join-tokens", `{"role":"worker","created_by":"operator:bob"}`); rr.Code != http.StatusForbidden || stub.createReq.CreatedBy != "" {
+		t.Fatalf("a node's own create = %d %s, creator %q", rr.Code, rr.Body.String(), stub.createReq.CreatedBy)
+	}
+	relayed := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set(cluster.HeaderForwarded, "1")
+		mux.ServeHTTP(w, r)
+	})
+	serveBody(relayed, http.MethodPost, "/v1/cluster/join-tokens", `{"role":"worker","created_by":"operator:bob"}`)
 	if stub.createReq.CreatedBy != "operator:bob" {
 		t.Fatalf("relayed creator = %q", stub.createReq.CreatedBy)
 	}
-	serveBody(mux, http.MethodPost, "/v1/cluster/join-tokens", `{"role":"worker"}`)
+	serveBody(relayed, http.MethodPost, "/v1/cluster/join-tokens", `{"role":"worker"}`)
 	if stub.createReq.CreatedBy != "node:wkr-1" {
 		t.Fatalf("node without a claim = %q", stub.createReq.CreatedBy)
 	}

@@ -382,10 +382,10 @@ func TestCatchUpTimeoutKeepsAHit(t *testing.T) {
 	_, rec := mint(t, "ci", "payments", controlplane.RoleRunner)
 	feed.put(rec)
 	m, _ := newCatchUpMirror(t, feed, time.Second)
-	if got, found, fresh := m.lookupUnchecked(rec.ID); !found || !fresh || got.ID != rec.ID {
+	if got, found, fresh := m.lookupUnchecked(rec.ID, "timeout"); !found || !fresh || got.ID != rec.ID {
 		t.Fatalf("held token: found=%v fresh=%v, want it as it stands", found, fresh)
 	}
-	if _, found, fresh := m.lookupUnchecked("tok_unknown0000"); found || fresh {
+	if _, found, fresh := m.lookupUnchecked("tok_unknown0000", "timeout"); found || fresh {
 		t.Fatalf("unknown id: found=%v fresh=%v, want a miss that is not fresh", found, fresh)
 	}
 }

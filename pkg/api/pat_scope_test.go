@@ -83,6 +83,9 @@ func TestPATScopeListenerSplit(t *testing.T) {
 	}
 	ok := func(kind controlplane.PrincipalKind) want { return want{http.StatusOK, kind} }
 	refused := want{status: http.StatusUnauthorized}
+	// A peer's PAT on its own behalf is the node, which whoami does not
+	// serve as itself (#2015): its 403 names the node.
+	nodeSelf := want{http.StatusForbidden, controlplane.PrincipalNode}
 	cases := []struct {
 		name     string
 		req      patScopeRequest
@@ -109,7 +112,7 @@ func TestPATScopeListenerSplit(t *testing.T) {
 			req:  patScopeRequest{remote: "127.0.0.1:5555", clientIP: "203.0.113.9", bearer: "pat-token"},
 			host: ok(controlplane.PrincipalOperator), any: ok(controlplane.PrincipalOperator)},
 		{name: "PAT from an mTLS peer on its own behalf", req: patScopeRequest{remote: "10.0.0.9:7002", peer: true, bearer: "pat-token"},
-			host: ok(controlplane.PrincipalNode), any: ok(controlplane.PrincipalNode)},
+			host: nodeSelf, any: nodeSelf},
 		{name: "PAT a peer forwarded from a host origin", req: patScopeRequest{remote: "10.0.0.9:7002", peer: true, forwarded: true, origin: "host", bearer: "pat-token"},
 			host: ok(controlplane.PrincipalOperator), any: ok(controlplane.PrincipalOperator)},
 		{name: "PAT a peer forwarded from a public origin", req: patScopeRequest{remote: "10.0.0.9:7002", peer: true, forwarded: true, origin: "public", bearer: "pat-token"},
@@ -149,6 +152,9 @@ func TestPATScopeListenerSplit(t *testing.T) {
 				rec := tc.req.serve(srv)
 				if rec.Code != w.status {
 					t.Fatalf("status = %d, want %d; body %s", rec.Code, w.status, rec.Body.String())
+				}
+				if w == nodeSelf && (!strings.Contains(rec.Body.String(), "node:peer-test (role ") || !strings.Contains(rec.Body.String(), nodeSelfCallRefusal)) {
+					t.Fatalf("a peer's own call: %s, want the self-call 403 naming the node", rec.Body.String())
 				}
 				if w.status != http.StatusOK {
 					return

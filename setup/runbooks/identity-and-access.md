@@ -59,9 +59,9 @@ have positional labels: `key`, then `key2`.
 | `aerolvm_pat_scope_drift` | Live members whose `SB_PAT_SCOPE` differs from this node's. |
 | `aerolvm_identity_mirror_age_seconds` | Age of this node's token list (0 on Raft servers and single nodes). |
 | `aerolvm_identity_mirror_catchup_polls_total{key=<result>}` | Extra polls for a forwarded call whose token the copy did not have: ok, error, skipped (a full reload was due). At most one a second per node. |
-| `aerolvm_identity_mirror_catchup_lookups_total{key=<result>}` | Forwarded calls that waited for such a poll: found, unknown (the server tier does not have it: 401), unchecked (the poll failed or was skipped: 503, retry) or timeout (no answer within 2 s: 503, retry). A 503 here also counts as `stale` in `aerolvm_auth_failures_total`. More lookups than polls means calls shared a poll. `tombstoned` is a forwarded call for a token this node saw revoked: 401 at once, with no poll. |
-| `aerolvm_identity_mirror_tombstones` | Revoked token ids this node remembers, so a forwarded call with one gets 401 at once. Each lasts `SB_IDENTITY_MAX_STALE` from when this node saw the revoke. At most 100,000 (about 10 MB). |
-| `aerolvm_identity_mirror_tombstones_evicted_total` | Remembered revokes dropped at the 100,000 cap before their time. A forwarded call with such a token takes the extra poll, as before. Rising means revokes came faster than `SB_IDENTITY_MAX_STALE` lets them go. |
+| `aerolvm_identity_mirror_catchup_lookups_total{key=<result>}` | Forwarded calls that waited for such a poll: found, unknown (the server tier does not have it: 401), unchecked (the poll failed or was skipped: 503, retry) or timeout (no answer within 2 s: 503, retry). A 503 here also counts as `stale` in `aerolvm_auth_failures_total`. More lookups than polls means calls shared a poll. `tombstoned` is a forwarded call for a token this node saw revoked, whose poll failed, was skipped, or ran out of time: 401, not 503. A renewal successor is the exception: renewing again makes its id again with a new secret, so its call gets the 503 (`unchecked` or `timeout`). So does a token this node never held before its revoke. |
+| `aerolvm_identity_mirror_tombstones` | Revoked token ids this node remembers, so a forwarded call with one gets 401 even when its poll cannot reach a server. A renewal successor's id is counted too, but its call still gets the 503. Each lasts this node's own limit, `aerolvm_identity_mirror_max_stale_seconds` (`SB_IDENTITY_MAX_STALE`, or 6 hours on a node whose control cell is remote), from when this node saw the revoke. At most 100,000 (about 12 MB). |
+| `aerolvm_identity_mirror_tombstone_evictions_total` | Remembered revokes dropped at the 100,000 cap before their time. A forwarded call with such a token gets the 503 again when its poll cannot reach a server. Rising means revokes came faster than `aerolvm_identity_mirror_max_stale_seconds` lets them go. |
 | `aerolvm_identity_stale_accept_total` | Metrics scrapes accepted from a stale token list (by design). |
 | `aerolvm_identity_jwks_fetch_total{key=<issuer>,key2=<result>}` | Signing-key fetches: ok, error, too_large. |
 | `aerolvm_identity_jwks_last_success_timestamp{key=<issuer>}` | Unix time of the last good fetch. |
@@ -110,8 +110,9 @@ metrics scrapes, which keep working. SSO and the PAT are not affected.
 Before that, a call another node passed on with a token this list does not
 have yet also gets that 503 when the node cannot ask a server
 (`aerolvm_identity_mirror_catchup_lookups_total`, `unchecked` or `timeout`).
-A token this list saw revoked gets 401 instead, at once, without asking a
-server (`tombstoned`).
+A token this list saw revoked gets 401 instead (`tombstoned`), unless it is a
+renewal successor: renewing again makes the same id with a new secret, so that
+call still gets the 503 and the client retries.
 
 On a node whose control cell is remote (`SB_CLUSTER_ORCHESTRATOR=remote`),
 the limit is 6 hours, so API tokens keep working through a link cut. A token

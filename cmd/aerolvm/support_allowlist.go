@@ -204,6 +204,7 @@ var supportSettings = map[string]settingRule{
 
 	// Security choices (the choice, never the key or its path).
 	"SB_PAT_SCOPE":                    oneOf("any", "host"),
+	"SB_NODE_SELF_CALLS":              oneOf("enforce", "observe"),
 	"SB_CREDENTIAL_KEY_CUSTODY":       oneOf("file", "wrapped"),
 	"SB_SECRET_PROVIDER":              oneOf("local", "awskms", "vault", "pkcs11"),
 	"SB_TLS_ISSUER":                   oneOf("acme", "internal"),

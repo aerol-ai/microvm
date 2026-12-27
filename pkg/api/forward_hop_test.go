@@ -111,8 +111,15 @@ func sendThroughPeerProxy(t *testing.T, target *httptest.Server, rt hopRoute, be
 func TestForwardWithoutItsCredentialIsUnauthenticated(t *testing.T) {
 	_, target := hopTarget(t)
 	// Control: the target serves a call from edge-1's certificate alone as
-	// the edge node, so a 401 below is the forward's doing.
-	resp, err := target.Client().Get(target.URL + "/v1/whoami")
+	// the edge node, so a 401 below is the forward's doing. A node reaches
+	// whoami only on a forward it speaks for (#2015), so the control is one.
+	ctl, err := http.NewRequest(http.MethodGet, target.URL+"/v1/whoami", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl.Header.Set(cluster.HeaderForwarded, "1")
+	ctl.Header.Set(cluster.HeaderCaller, cluster.CallerNode)
+	resp, err := target.Client().Do(ctl)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +240,9 @@ func TestConnectionHeaderGuardOnARealListener(t *testing.T) {
 }
 
 // At the node that runs it, a create from a node acting as itself is refused
-// on every create surface, and so is a create target with no forward.
+// on every create surface, and so is a create target with no forward. The
+// route's self-call rule refuses the node first (#2015); clustercreate's
+// own check behind it is the second fence (clustercreate forward_rules_test.go).
 func TestNodeCreatesOnlyOnAForward(t *testing.T) {
 	srv, _ := hopTarget(t)
 	for _, path := range []string{"/v1/sandboxes", "/daytona/sandbox", "/e2b/sandboxes", "/e2b/v2/sandboxes", "/runloop/v1/devboxes"} {
@@ -250,8 +259,8 @@ func TestNodeCreatesOnlyOnAForward(t *testing.T) {
 			status int
 			says   string
 		}{
-			{"a node as itself", "", nil, http.StatusForbidden, "a node does not create sandboxes as itself"},
-			{"a node as itself with a create target", "", createTarget, http.StatusForbidden, "a node does not create sandboxes as itself"},
+			{"a node as itself", "", nil, http.StatusForbidden, nodeSelfCallRefusal},
+			{"a node as itself with a create target", "", createTarget, http.StatusForbidden, nodeSelfCallRefusal},
 			{"a user's create target with no forward", "avm_payments", createTarget, http.StatusBadRequest, "a create target is taken only from a forwarded create"},
 		} {
 			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))

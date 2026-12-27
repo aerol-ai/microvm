@@ -130,6 +130,10 @@ type gatewaySigningState struct {
 	resetAt       time.Time
 	publishErr    string
 	publishLogged time.Time
+	// pendingReset, pendingPutBack and pendingLost are the pending reset
+	// and its Status counts the last pass reported (#2425).
+	pendingReset                uint64
+	pendingPutBack, pendingLost int
 	// approved is the approved identity file's side, nil until
 	// UseApprovedIdentityFiles (approved_identity.go).
 	approved atomic.Pointer[approvedIdentity]
@@ -478,7 +482,24 @@ func (s *Service) noteGatewaySigner(st gatewaysigner.Status) {
 	if reset {
 		gs.resetAt = st.ResetAt
 	}
+	// A pass while a reset is pending may put back revokes that the
+	// reset left out (#2425). The counts are that reset's: they start
+	// again at 0 with each one.
+	if st.ResetPending != gs.pendingReset {
+		gs.pendingReset, gs.pendingPutBack, gs.pendingLost = st.ResetPending, 0, 0
+	}
+	putBack := st.PendingPutBack - gs.pendingPutBack
+	lost := st.PendingLost > 0 && st.PendingLost != gs.pendingLost
+	gs.pendingPutBack, gs.pendingLost = st.PendingPutBack, st.PendingLost
 	gs.mu.Unlock()
+	if s.logger != nil && putBack > 0 {
+		s.logger.Info("gateway signer: put back API tokens revoked after the backup that the reset left out, from this gateway's revoked lists",
+			"revoked_put_back", putBack, "reset_generation", st.ResetPending)
+	}
+	if s.logger != nil && lost {
+		s.logger.Error("gateway signer: the revoked list is full, so some API tokens revoked after the backup are not in it again; nodes that were running still refuse them, a node that starts later does not (runbook: API tokens after a Secret restore)",
+			"not_put_back", st.PendingLost, "reset_generation", st.ResetPending)
+	}
 	if reset {
 		gatewaySignerResets.Add(string(st.Reset), 1)
 		if s.logger != nil {

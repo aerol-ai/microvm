@@ -1609,7 +1609,10 @@ Sandbox tokens are not affected.
      API token the gateways made stops working, and the customer makes new
      ones. The rotation ends the reset.
    - Those tokens may keep working: acknowledge the reset in one gateway
-     pod:
+     pod. Wait at least a minute after the reset first: until then, a
+     gateway that ran across the restore may still put back API token
+     revokes the reset left out, and after the acknowledgement none does
+     ([API tokens after a Secret restore](#api-tokens-after-a-secret-restore)):
      `kubectl -n <namespace> exec <gateway pod> -c agent -- sandboxd gateway-signer ack-reset --yes`.
      It prints `acknowledging the reset of generation <G>`, then
      `reset of generation <G> acknowledged`. Creates work again. The
@@ -2328,28 +2331,34 @@ backup's, with one exception:
   writes the `rolled-back` reset puts them back in the revoked list, from
   the revoked lists it read before the restore. So a node that starts or
   restarts after the restore refuses them too. The reset's warning names
-  how many went back (`revoked_put_back`). Two cases lose some of them:
-  - The gateway that wrote the reset started after the restore (every
-    gateway restarted, or the whole namespace was restored). It never read
-    those revokes, so it cannot put them back.
-  - The revoked list was full. The reset puts back the tokens that expire
+  how many went back (`revoked_put_back`). The gateway that wrote the
+  reset may have started after the restore, so it read none of them. Then
+  each gateway that ran across the restore puts back the ones it read, at
+  its next pass (every 30 seconds), until the reset is acknowledged or the
+  approval key rotated. Its log line "put back API tokens revoked after
+  the backup that the reset left out" says how many (`revoked_put_back`).
+  Two cases lose some of them:
+  - Every gateway started after the restore (all restarted, or the whole
+    namespace was restored). None read those revokes, so none can put
+    them back.
+  - The revoked list was full. A gateway puts back the tokens that expire
     last, and logs the error "the revoked list is full, so some API
     tokens revoked after the backup are not in it again", with
     `not_put_back`.
 
-  In both cases the gateways and workers that kept running still refuse
-  the left-out tokens until they expire. A node that starts later relies
-  on the cell alone: it takes such a token only if the cell's token list
-  was also put back from a backup. A revoke that did not answer 204 may
-  have failed before any gateway read it, so the reset cannot put it back,
-  and that token may work again.
+  In both cases the nodes that kept running still refuse the left-out
+  tokens until they expire. A node that starts later relies on the cell
+  alone: it takes such a token only if the cell's token list was also put
+  back from a backup. A revoke that did not answer 204 may have failed
+  before any gateway read it, so no gateway can put it back, and that
+  token may work again.
 
-  The reset can also put back tokens that a rotation of the approval key
-  had already taken off the list, when the gateway still held them. If
-  the backup is older than that rotation, this keeps them refused, since
-  the restore brought back the key that signed them. If not, their
-  records no longer check, and they only take room in the list until they
-  expire. If creates then stop at the list's limit (503
+  The reset, or a pass while it is pending, can also put back tokens that
+  a rotation of the approval key had already taken off the list, when the
+  gateway still held them. If the backup is older than that rotation, this
+  keeps them refused, since the restore brought back the key that signed
+  them. If not, their records no longer check, and they only take room in
+  the list until they expire. If creates then stop at the list's limit (503
   `token_create_limit`), [rotate the approval key](#rotate-the-approval-key).
 - **Tokens made after the backup** leave the made list, so the gateways do
   not count them, and the cell may hold that many live tokens past the
@@ -2365,15 +2374,18 @@ After a restore:
    ([Gateway signer reset](#gateway-signer-reset)).
 2. Ask the customer to run again every API token revoke that did not
    answer 204 since the backup was taken.
-3. Check the reset's warning in the log of the gateway that wrote it. If
-   that gateway started after the restore, or the error with
-   `not_put_back` is there, some revokes did not go back. Then ask Aerol
-   whether the cell's token list was put back from a backup at the same
-   time. If it was, [rotate the approval key](#rotate-the-approval-key).
+3. Check the gateways' logs. If every gateway started after the restore,
+   or any gateway logged the error with `not_put_back`, some revokes did
+   not go back. Then ask Aerol whether the cell's token list was put back
+   from a backup at the same time. If it was,
+   [rotate the approval key](#rotate-the-approval-key). This is the only
+   fix when every gateway restarted: the revokes they read are gone.
 4. If the tokens made after the backup must stop,
    [rotate the approval key](#rotate-the-approval-key). If not, and step 3
    did not rotate it, acknowledge the reset so creates work again
-   ([Gateway signer reset pending](#gateway-signer-reset-pending)).
+   ([Gateway signer reset pending](#gateway-signer-reset-pending)). Wait
+   at least a minute after the reset first, so each gateway that ran
+   across the restore has run a pass and put back what it read.
 
 Right after a gateway starts, it answers 503 (Retry-After) to a revoke of
 a token neither list holds until it has read the cell's token list: it
