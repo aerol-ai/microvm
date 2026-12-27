@@ -1446,10 +1446,15 @@ func (c *Cluster) adoptRole(m Member) (role, why string) {
 
 // currentLeaf is this node's cert as served.
 func (c *Cluster) currentLeaf() (*x509.Certificate, error) {
-	if c.tls == nil {
+	return tlsLeaf(c.tls)
+}
+
+// tlsLeaf is the cert ct serves.
+func tlsLeaf(ct *ClusterTLS) (*x509.Certificate, error) {
+	if ct == nil {
 		return nil, errors.New("no cluster TLS")
 	}
-	cert, err := c.tls.certificateForHandshake()
+	cert, err := ct.certificateForHandshake()
 	if err != nil {
 		return nil, err
 	}
