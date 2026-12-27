@@ -5,9 +5,9 @@
 # memory. A jitless node is its own row because it is a different filter
 # and a different V8: a workerd build can pass the JIT row and still die
 # at start here (workerd before v1.20261025.1 aborted under --jitless,
-# #2358). UC-109 reads SB_ISOLATE_JITLESS from the node and checks that the
-# jailed group really runs in that mode, so this row fails if the setting
-# never reaches V8.
+# #2358). The caps file declares isolate-jitless, so UC-109 wants jitless
+# mode here: the row fails if the setting below does not land in
+# sandboxd.env, or if it never reaches V8.
 #
 # AWS access (aws_profile, aws_region, ssh_key_name, ...) is INHERITED from the
 # operator's config/terraform.tfvars, which run.sh chains as the first

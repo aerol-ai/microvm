@@ -4,8 +4,8 @@ package suite
 
 import (
 	"context"
+	"fmt"
 	"net/url"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -114,13 +114,23 @@ func newIsolateSandbox(t *testing.T, c *harness.Client, moduleRef, tenant string
 // body as stdout. Returns the stdout.
 func execFetch(t *testing.T, sb *microvm.Sandbox, urlPath string) string {
 	t.Helper()
+	out, err := execFetchErr(sb, urlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// execFetchErr is execFetch that hands the error back, for a check that
+// decides the verdict itself (UC-109's V8 mode check).
+func execFetchErr(sb *microvm.Sandbox, urlPath string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	res, err := sb.ExecCommand(ctx, urlPath)
 	if err != nil {
-		t.Fatalf("exec-fetch %q on %s: %v", urlPath, sb.ID, err)
+		return "", fmt.Errorf("exec-fetch %q on %s: %w", urlPath, sb.ID, err)
 	}
-	return res.Stdout
+	return res.Stdout, nil
 }
 
 // UC-103 — an isolate sandbox runs end-to-end: upload a bundle, create a
@@ -345,15 +355,12 @@ grep -E '^SB_ISOLATE_(JAIL_UID|JAIL_CHROOT_BASE|JAIL_CGROUP_ROOT|SECCOMP_MODE|US
 
 	// The setting reaches V8 only through the group's config (v8Flags), and
 	// in #2358 it never did: a node set to jitless ran its groups with the
-	// JIT. So ask the jailed group itself. As for sandboxd, the last line
-	// in sandboxd.env wins, and a value strconv.ParseBool cannot read means
-	// the default, false (ParseBool's own answer on an error).
-	jitless, _ := strconv.ParseBool(env["SB_ISOLATE_JITLESS"])
-	wantWasm := "object"
-	if jitless {
-		wantWasm = "undefined"
-	}
-	if got := execFetch(t, sb, "/wasm"); got != wantWasm {
-		t.Errorf("typeof WebAssembly in the jailed group = %q, want %q (SB_ISOLATE_JITLESS=%q on the node)", got, wantWasm, env["SB_ISOLATE_JITLESS"])
+	// JIT. So ask the jailed group itself. The mode to want comes from the
+	// scenario, not the node, so a setting that never landed fails the
+	// jitless row instead of passing it as a second JIT row. As for
+	// sandboxd, the last line in sandboxd.env wins (env keeps the last).
+	answer, fetchErr := execFetchErr(sb, "/wasm")
+	if err := harness.CheckIsolateJitMode(sc.Has(harness.CapIsolateJitless), env["SB_ISOLATE_JITLESS"], answer, fetchErr); err != nil {
+		t.Errorf("V8 mode of the jailed group: %v", err)
 	}
 }

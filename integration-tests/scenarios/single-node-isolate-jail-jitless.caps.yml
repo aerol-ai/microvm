@@ -1,10 +1,13 @@
 # single-node-isolate-jail with SB_ISOLATE_JITLESS=true: the same capabilities,
 # so UC-103..105 and UC-109 run against jailed groups whose V8 runs with
-# --jitless under the jitless seccomp profile. UC-109 checks the mode itself
-# (no WebAssembly global under --jitless), so no extra capability is needed.
+# --jitless under the jitless seccomp profile. isolate-jitless tells UC-109
+# to want jitless mode: it fails when the node's setting did not land, and
+# when the group still has a WebAssembly global (V8 on the JIT).
+# TestJitlessScenariosSetTheFlag keeps it and the tfvars line together.
 name: single-node-isolate-jail-jitless
 capabilities:
   - docker
   - isolate
   - isolate-jail
+  - isolate-jitless
   - domain
