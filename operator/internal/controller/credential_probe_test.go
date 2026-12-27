@@ -208,10 +208,28 @@ type failSelf struct {
 
 func (f failSelf) Self(context.Context) (models.WhoAmI, error) { return models.WhoAmI{}, f.err }
 
-// A whoami that fails but for a 401 (the cell down) says nothing of the
-// credential: nothing is told or written, and it is asked again at the
-// next pass, not after a wait.
-func TestCredentialAskFailsButForARefusal(t *testing.T) {
+// clientAsksAt runs a pass every 30 seconds for d and answers when, from
+// the start, a client was made with tok: each is one ask, while the copy
+// does not hold tok.
+func (g *credRig) clientAsksAt(ctx context.Context, tok string, d time.Duration) []time.Duration {
+	g.t.Helper()
+	var at []time.Duration
+	start, n := g.now, g.clientsWith(tok)
+	for g.now.Sub(start) <= d {
+		g.pass(ctx, false)
+		for ; n < g.clientsWith(tok); n++ {
+			at = append(at, g.now.Sub(start))
+		}
+		g.now = g.now.Add(30 * time.Second)
+	}
+	return at
+}
+
+// P3-B of a56fb80's review: a whoami that fails but for a 401 (the cell
+// down, a timeout) says nothing of the credential. Nothing is told or
+// written, and the cell is asked again after the same wait as for a
+// refusal, not at every pass.
+func TestCredentialAskFailsWaitsToo(t *testing.T) {
 	ctx := context.Background()
 	created := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	g := newCredRig(t, created, interceptor.Funcs{})
@@ -227,21 +245,76 @@ func TestCredentialAskFailsButForARefusal(t *testing.T) {
 		}
 		return a
 	}
-	for range 3 {
-		g.now = g.now.Add(30 * time.Second)
-		g.pass(ctx, false)
-	}
-	if g.clientsWith(fresh) != 3 || g.copied() != next {
-		t.Fatalf("asked %d times in 3 passes; the copy took it %v", g.clientsWith(fresh), g.copied() == fresh)
+	m := time.Minute
+	if at := g.clientAsksAt(ctx, fresh, 4*m); !equalDurations(at, []time.Duration{0, m, 3 * m}) || g.copied() != next {
+		t.Fatalf("with the cell down: asked at %v; the copy took it %v", at, g.copied() == fresh)
 	}
 	if ev := g.events(); len(ev) != 0 {
 		t.Fatalf("events %q; want none", ev)
 	}
 	down = false
-	g.now = g.now.Add(30 * time.Second)
-	g.pass(ctx, false)
-	if g.copied() != fresh {
-		t.Fatal("not taken once the cell answered")
+	if at := g.clientAsksAt(ctx, fresh, 3*m); len(at) == 0 || at[0] != 2*m+30*time.Second || g.copied() != fresh {
+		t.Fatalf("once the cell answers: asked at %v; the copy took it %v", at, g.copied() == fresh)
+	}
+}
+
+// P3-A of a56fb80's review: a credential the cell takes, but not as an
+// enrollment API token that ends (an admin or read-only token pasted in
+// git, a token of no end, a whoami of another principal, another kind of
+// principal), is not what the operator renews. The copy keeps the
+// enrollment credential; one Warning names the kind and the role, never
+// the token; and the cell is asked again only after the wait.
+func TestCredentialAnotherKindNotTaken(t *testing.T) {
+	ctx := context.Background()
+	created := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		role   string
+		change func(*models.WhoAmI)
+		want   []string
+	}{
+		"an admin token":     {role: "admin", want: []string{"kind token", "role admin", "and it ends"}},
+		"a read-only token":  {role: "viewer", want: []string{"kind token", "role viewer"}},
+		"a token of no end":  {role: "enrollment", change: func(w *models.WhoAmI) { w.ExpiresAt = nil }, want: []string{"role enrollment", "it never ends"}},
+		"another principal":  {role: "enrollment", change: func(w *models.WhoAmI) { w.Principal.ID = "tok_another00000" }, want: []string{"principal tok_another00000"}},
+		"the server's token": {role: "admin", change: func(w *models.WhoAmI) { w.Principal.Kind, w.Principal.ID = "operator", "operator" }, want: []string{"kind operator"}},
+		"a person's sign-in": {role: "enrollment", change: func(w *models.WhoAmI) { w.Principal.Kind = "oidc" }, want: []string{"kind oidc"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := newCredRig(t, created, interceptor.Funcs{})
+			t.Cleanup(func() { g.r.forgetCredential(prodName) })
+			next, rec := g.renewOnce(ctx)
+			other := g.cell.add(tc.role, g.now)
+			if tc.change != nil {
+				g.r.API = func(base string, cred Credentials) AerolAPI {
+					a := g.api.factory(base, cred)
+					if cred.Token == other {
+						return badSelf{AerolAPI: a, change: tc.change}
+					}
+					return a
+				}
+			}
+			g.put("enroll", other)
+			m := time.Minute
+			if at := g.clientAsksAt(ctx, other, 4*m); !equalDurations(at, []time.Duration{0, m, 3 * m}) {
+				t.Fatalf("asked at %v", at)
+			}
+			if g.copied() != next || g.secret() != other {
+				t.Fatalf("the copy took it %v; the person's Secret left %v", g.copied() == other, g.secret() == other)
+			}
+			if c := g.cond(); c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, rec.tok.ID) {
+				t.Fatalf("condition %+v", c)
+			}
+			ev := g.events()
+			if len(ev) != 1 || !strings.Contains(ev[0], "Warning "+eventCredentialRejected) || !strings.Contains(ev[0], idOf(other)) {
+				t.Fatalf("events %q; want one %s", ev, eventCredentialRejected)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(ev[0], w) {
+					t.Fatalf("event %q; want %q in it", ev[0], w)
+				}
+			}
+			noTokens(t, ev, other, next)
+		})
 	}
 }
 

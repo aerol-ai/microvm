@@ -104,6 +104,7 @@ const (
 	eventCredentialSecretBehind = "EnrollmentCredentialSecretBehind"
 	eventCredentialAdopted      = "EnrollmentCredentialAdopted"
 	eventCredentialMirrorFailed = "EnrollmentCredentialMirrorFailed"
+	eventCredentialRejected     = "EnrollmentCredentialRejected"
 )
 
 // refusedRenewal are the codes of a renewal the cell will not make until a
@@ -268,8 +269,7 @@ func (r *ClusterReconciler) readCredential(ctx context.Context, api AerolAPI, m 
 	}
 	m.checked = now
 	m.refusedAt = time.Time{}
-	if me.Principal.Kind != string(controlplane.PrincipalToken) || me.Principal.ID != m.id ||
-		me.Role != string(controlplane.RoleEnrollment) || me.ExpiresAt == nil {
+	if !renewableAnswer(me, m.id) {
 		m.skip = true
 		return
 	}
@@ -283,6 +283,15 @@ func (r *ClusterReconciler) readCredential(ctx context.Context, api AerolAPI, m 
 // refused notes a 401 for m's credential at now: it is read again after
 // credentialRecheckMin, then twice as long each time, up to
 // credentialCheckEvery.
+// renewableAnswer says whether the cell's whoami answer, for the
+// credential with id id, is what the renewal step renews: an API token of
+// role enrollment that ends. The operator's copy takes nothing else from
+// a person's Secret either (tryCredential).
+func renewableAnswer(me models.WhoAmI, id string) bool {
+	return me.Principal.Kind == string(controlplane.PrincipalToken) && me.Principal.ID == id &&
+		me.Role == string(controlplane.RoleEnrollment) && me.ExpiresAt != nil
+}
+
 func (m *credMemory) refused(now time.Time) {
 	m.checked = now
 	if m.refusedAt.IsZero() {
@@ -343,11 +352,15 @@ func (r *ClusterReconciler) renewCredential(ctx context.Context, c *v1.AerolClus
 
 // tryCredential asks the cell about the credential a person put in their
 // Secret (src.candidate), with one whoami of its own, and makes the copy
-// take it if the cell does. The pass goes on with the copy's credential
-// (cred): the person's is used from the next pass, once the copy
-// holds it. A credential the cell refuses is told once and asked about
-// again after credentialRecheckMin, then twice as long each time, up to
-// credentialProbeMax; any other failure, at the next pass.
+// take it if the cell takes it as an enrollment credential that ends
+// (renewableAnswer). The pass goes on with the copy's credential (cred):
+// the person's is used from the next pass, once the copy holds it.
+// Anything else (a 401, another kind or role of credential, a failed
+// call) leaves the copy as it is, and the cell is asked again after
+// credentialRecheckMin, then twice as long each time, up to
+// credentialProbeMax. A refusal and another kind are told once; an admin
+// token pasted in git must not take the place of the enrollment
+// credential.
 //
 // The whoami is the only use of the person's credential before the copy
 // holds it. It is what a renewal's successor needs to take over, so a
@@ -366,30 +379,40 @@ func (r *ClusterReconciler) tryCredential(ctx context.Context, c *v1.AerolCluste
 	if name == "" {
 		name = "(not an API token)"
 	}
-	_, err := r.API(apiURL(c), Credentials{Token: theirs, CABundle: cred.CABundle}).Self(ctx)
+	me, err := r.API(apiURL(c), Credentials{Token: theirs, CABundle: cred.CABundle}).Self(ctx)
+	if err == nil && renewableAnswer(me, src.userID) {
+		if err := r.adoptCredential(ctx, c, theirs, src.copyHash); err != nil {
+			log.FromContext(ctx).Info("the operator's copy could not take the person's enrollment credential; retrying", "token_id", name, "err", err.Error())
+			return
+		}
+		eventOnce(r, c, &m.secretEvent, "adopted:"+name, corev1.EventTypeNormal, eventCredentialAdopted, fmt.Sprintf(
+			"Secret %s holds enrollment credential %s, which is neither the one in Secret %s nor one that was renewed into it, and the cell takes it: a person put it there. The operator uses %s from its next pass, and Secret %s holds it too",
+			user, name, own, name, own))
+		return
+	}
+	if m.probed != src.userHash {
+		m.probed, m.probeWait = src.userHash, credentialRecheckMin
+	} else {
+		m.probeWait = min(2*m.probeWait, credentialProbeMax)
+	}
+	m.probeAt = now.Add(m.probeWait)
 	switch {
 	case aerolapi.IsStatus(err, http.StatusUnauthorized):
-		if m.probed != src.userHash {
-			m.probed, m.probeWait = src.userHash, credentialRecheckMin
-		} else {
-			m.probeWait = min(2*m.probeWait, credentialProbeMax)
-		}
-		m.probeAt = now.Add(m.probeWait)
 		eventOnce(r, c, &m.secretEvent, "refused:"+name, corev1.EventTypeNormal, eventCredentialSecretBehind, fmt.Sprintf(
 			"Secret %s holds enrollment credential %s, which the cell refuses: an old credential, renewed since, or one that was revoked. The operator goes on with the one in Secret %s, and leaves Secret %s as it is. A GitOps tool (Argo CD, Flux, External Secrets) that manages Secret %s puts the credential git holds back at each sync: that is safe while Secret %s is there, so do not delete it",
 			user, name, own, user, user, own))
 		return
 	case err != nil:
-		log.FromContext(ctx).Info("asking the cell about the enrollment credential in the person's Secret failed; retrying", "token_id", name, "err", err.Error())
-		return
+		log.FromContext(ctx).Info("asking the cell about the enrollment credential in the person's Secret failed; retrying after a wait", "token_id", name, "wait", m.probeWait.String(), "err", err.Error())
+	default:
+		end := "it ends"
+		if me.ExpiresAt == nil {
+			end = "it never ends"
+		}
+		eventOnce(r, c, &m.secretEvent, "rejected:"+name+":"+me.Principal.Kind+":"+me.Role, corev1.EventTypeWarning, eventCredentialRejected, fmt.Sprintf(
+			"Secret %s holds credential %s, which the cell takes as principal %s of kind %s with role %s, and %s: not an enrollment API token that ends, so not one the operator renews. The operator goes on with the enrollment credential in Secret %s, and leaves Secret %s as it is. Put an enrollment credential there, and keep any other token out of git",
+			user, name, me.Principal.ID, me.Principal.Kind, me.Role, end, own, user))
 	}
-	if err := r.adoptCredential(ctx, c, theirs, src.copyHash); err != nil {
-		log.FromContext(ctx).Info("the operator's copy could not take the person's enrollment credential; retrying", "token_id", name, "err", err.Error())
-		return
-	}
-	eventOnce(r, c, &m.secretEvent, "adopted:"+name, corev1.EventTypeNormal, eventCredentialAdopted, fmt.Sprintf(
-		"Secret %s holds enrollment credential %s, which is neither the one in Secret %s nor one that was renewed into it, and the cell takes it: a person put it there. The operator uses %s from its next pass, and Secret %s holds it too",
-		user, name, own, name, own))
 }
 
 // successorSecret is where a renewal writes the successor first: the

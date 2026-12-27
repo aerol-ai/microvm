@@ -453,7 +453,7 @@ var supportEventReasons = supportWords(
 	// operator's copy of it (credential_copy.go).
 	"EnrollmentCredentialRenewed", "EnrollmentCredentialRenewalFailed", "EnrollmentCredentialRenewalRefused",
 	"EnrollmentCredentialRefused", "EnrollmentCredentialSecretBehind", "EnrollmentCredentialAdopted",
-	"EnrollmentCredentialMirrorFailed",
+	"EnrollmentCredentialMirrorFailed", "EnrollmentCredentialRejected",
 	// The enrollment token's trade (enroll.go).
 	"EnrollmentFailing", "EnrollmentRefused", "EnrollmentTokenIgnored", "SubCAEnrollmentNeedsSigning",
 	"SubCAEnrollmentSigned", "SubCAEnrollmentWaits",

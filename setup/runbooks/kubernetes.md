@@ -1430,7 +1430,7 @@ only, never the token.
 Events on the AerolCluster: `EnrollmentCredentialRenewed`,
 `EnrollmentCredentialRenewalFailed`, `EnrollmentCredentialRenewalRefused`
 and `EnrollmentCredentialRefused`, each sent once for each state. With
-`enrollmentSecret` there are three more, also sent once:
+`enrollmentSecret` there are four more, also sent once:
 
 - `EnrollmentCredentialSecretBehind` (Normal): your Secret holds an old
   credential, one the operator has renewed since, or one the control cell
@@ -1442,6 +1442,12 @@ and `EnrollmentCredentialRefused`, each sent once for each state. With
   next pass. Before that it checks the credential with one call: a
   credential the control cell refuses is never used. It checks a refused
   one again after 1 minute, then 2, 4 and so on, up to once an hour.
+- `EnrollmentCredentialRejected` (Warning): your Secret holds a credential
+  the control cell takes, but not as an enrollment credential that ends,
+  such as an admin or read-only token. The event names its kind and role,
+  never the token. The operator keeps the current credential, from
+  `<cluster>-credential`. Put an enrollment credential in your Secret, and
+  keep other tokens out of git.
 - `EnrollmentCredentialMirrorFailed` (Warning): the renewal wrote the
   successor in `<cluster>-credential`, but not in your Secret. The event
   has the error. The operator goes on from `<cluster>-credential`. Fix the
@@ -1452,7 +1458,8 @@ the Secret that `enrollmentSecret` names. After each renewal it puts back
 the credential that git holds, which no longer works. That is safe: the
 operator keeps the current credential in `<cluster>-credential` and uses
 that one. The Secret belongs to the AerolCluster, so it goes when the
-AerolCluster goes. **Do not delete `<cluster>-credential`.** Without it,
+AerolCluster goes: back it up with your other Secrets, again after each
+renewal. **Do not delete `<cluster>-credential`.** Without it,
 the operator reads your Secret again, and the old credential there is
 refused. To give the cell a new credential, put it in your Secret (or in
 git): the operator takes it once the control cell does. An old credential
