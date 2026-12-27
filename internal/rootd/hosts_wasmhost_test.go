@@ -546,6 +546,11 @@ func TestWasmHostsThroughTheServer(t *testing.T) {
 	if err != nil || !slices.Equal(resp.GetHosts(), []string{"wasm_worker", "wasm_resident"}) {
 		t.Fatalf("hosts %v, %v", resp.GetHosts(), err)
 	}
+	// It starts no workerd, so it has no V8 mode to say: the agent must
+	// not read one into it.
+	if resp.IsolateJitless != nil {
+		t.Fatalf("a helper without workerd says isolate_jitless=%v", *resp.IsolateJitless)
+	}
 	// The fake kernel's stand-in never says it serves: the start fails and
 	// the group is killed.
 	_, err = hostClient(r).SpawnHost(callCtx(t), &rootdpb.SpawnHostRequest{Kind: rootdpb.HostKind_HOST_KIND_WASM_WORKER, Id: "sb-1",
@@ -565,5 +570,17 @@ func TestWasmHostsDropSafeIsHostprocs(t *testing.T) {
 	w := newWasmHosts(testWasmHostsConfig(t, shortDir(t)), rootpolicy.HostWasmWorker, nil, "")
 	if w.dropSafe == nil || reflect.ValueOf(w.dropSafe).Pointer() != reflect.ValueOf(hostproc.CheckDropSafe).Pointer() {
 		t.Fatal("the WASM hosts' dropSafe is not hostproc.CheckDropSafe")
+	}
+}
+
+// The root helper opens a worker's spill folder with openSpillFolder, which
+// checks the folder before it hands it over. A nil here would panic the
+// helper on the first spill request; anything else would skip the checks.
+func TestWasmHostsOpenSpillIsOpenSpillFolder(t *testing.T) {
+	for _, kind := range []rootpolicy.HostKind{rootpolicy.HostWasmWorker, rootpolicy.HostWasmResident} {
+		w := newWasmHosts(testWasmHostsConfig(t, shortDir(t)), kind, nil, "")
+		if w.openSpill == nil || reflect.ValueOf(w.openSpill).Pointer() != reflect.ValueOf(openSpillFolder).Pointer() {
+			t.Fatalf("%v: the WASM hosts' openSpill is not openSpillFolder", kind)
+		}
 	}
 }

@@ -61,7 +61,12 @@ func (d *Driver) ensureWorkDir(dir string) error {
 		return err
 	}
 	if d.split() {
-		// sandboxd made it: the worker's group may already have it.
+		// sandboxd made it: the worker's group may already have it. One
+		// privilege mode single made gets split's layout first, and then
+		// the mark that it has it (workdir_single.go, #2341).
+		if err := d.shareSingleWorkDir(dir); err != nil {
+			return err
+		}
 		return d.handToWorker(dir)
 	}
 	st, err := os.Lstat(dir)

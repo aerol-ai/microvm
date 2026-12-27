@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"io/fs"
@@ -174,14 +175,59 @@ func (d *Driver) readInstanceRecord(sandboxID string) (rec instanceRecord, legac
 	if errors.Is(err, fs.ErrNotExist) {
 		return d.readLegacyInstanceRecord(sandboxID)
 	}
-	if err == nil && json.Unmarshal(raw, &rec) == nil && rec.SandboxID == sandboxID && d.recordRoutesValid(sandboxID, rec, false) {
-		return rec, false, true
+	if err == nil && json.Unmarshal(raw, &rec) == nil && rec.SandboxID == sandboxID {
+		if d.startedBySingle(rec) {
+			d.refuseModeChanged(path, rec)
+			return instanceRecord{}, false, false
+		}
+		if d.recordRoutesValid(sandboxID, rec, false) {
+			return rec, false, true
+		}
 	}
 	if d.logger != nil {
 		d.logger.Warn("wasm adopt: unusable instance record; the sandbox is restored instead",
 			"sandbox_id", sandboxID, "path", path, "error", err)
 	}
 	return instanceRecord{}, false, false
+}
+
+// adoptModeChangedTotal counts the sandboxes a sandboxd in privilege mode
+// split did not take over because privilege mode single started their
+// worker (startedBySingle): each one is started again in split.
+var adoptModeChangedTotal = expvar.NewInt("aerolvm_wasm_adopt_mode_changed_total")
+
+// startedBySingle reports whether rec, read by a sandboxd in privilege
+// mode split, names a worker privilege mode single started (#2341). Single
+// serves every worker, resident host and warm slot on a socket in the run
+// dir; split's are the helper's, in its own folder (rootpolicy
+// WasmHostSocket). So the socket alone tells them apart, and a record split
+// wrote, by any release, with or without anything else in it, is never
+// taken for one. Such a worker runs as a user this sandboxd cannot signal,
+// with the file modes single gave it: aerolvm-rootd agent-folders stops it
+// before this sandboxd starts, and the sandbox is started again in split.
+func (d *Driver) startedBySingle(rec instanceRecord) bool {
+	if !d.split() || rec.Socket == "" || d.cfg.RunDir == "" {
+		return false
+	}
+	sock := filepath.Clean(rec.Socket)
+	sep := string(filepath.Separator)
+	return !strings.HasPrefix(sock, filepath.Clean(d.cfg.HelperSockets)+sep) && strings.HasPrefix(sock, filepath.Clean(d.cfg.RunDir)+sep)
+}
+
+// refuseModeChanged drops the record at path of a worker privilege mode
+// single started, and says so: the caller restores the sandbox in split,
+// over its /work. The record goes, so a later restart does not count it
+// again.
+func (d *Driver) refuseModeChanged(path string, rec instanceRecord) {
+	adoptModeChangedTotal.Add(1)
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) && d.logger != nil {
+		d.logger.Warn("wasm adopt: the record of a worker privilege mode single started was not removed",
+			"sandbox_id", rec.SandboxID, "path", path, "error", err)
+	}
+	if d.logger != nil {
+		d.logger.Warn("wasm adopt refused: the privilege mode changed; privilege mode single started this sandbox's worker, and it is started again in split, with its /work files and without its memory",
+			"sandbox_id", rec.SandboxID, "socket", rec.Socket, "resident", rec.Resident, "warm_pool", rec.WarmPool)
+	}
 }
 
 func (d *Driver) readLegacyInstanceRecord(sandboxID string) (instanceRecord, bool, bool) {

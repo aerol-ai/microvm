@@ -450,7 +450,7 @@ func (s *internalServer) serveEdgeReport(w http.ResponseWriter, r *http.Request,
 	case errors.Is(err, ErrNotLeader):
 		writeEdgeReportError(w, edgeNotLeader())
 	case err != nil:
-		writeEdgeReportError(w, &edgeReportError{http.StatusInternalServerError, "internal", err.Error()})
+		writeEdgeReportError(w, &edgeReportError{http.StatusInternalServerError, edgeCodeInternal, err.Error()})
 	default:
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(st)
@@ -466,7 +466,7 @@ func writeEdgeReportError(w http.ResponseWriter, e *edgeReportError) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(e.status)
-	_ = json.NewEncoder(w).Encode(edgedns.ErrorBody{Error: e.code, Reason: e.reason})
+	_ = json.NewEncoder(w).Encode(edgeRefusal{ErrorBody: edgedns.ErrorBody{Error: e.code, Reason: e.reason}, Route: InternalEdgeStatePath})
 }
 
 func (s *internalServer) Addr() string { return s.listener.Addr().String() }

@@ -650,14 +650,133 @@ What to expect and check:
    lock, through the same writer the daemon uses (`auditlog.SpillFile`): one
    goroutine per worker, one flock and one fsync per batch, and the daemon's
    drain folds the file into the chain. A sandbox's dial only ever does a
-   non-blocking queue send; a full queue costs two atomics and is reported by
-   one coalesced `reason=overflow` marker. If the spill disk fails the worker
-   backs off (1s doubling to 30s, one log line per backoff) and keeps the loss
-   owed until the next marker lands. Counters (worker expvar):
+   non-blocking queue send; a full queue costs a counter and one short lock,
+   and is reported by one marker per sandbox and reason. If the spill disk
+   fails the worker backs off (1s doubling to 30s, one log line per backoff)
+   and keeps the loss owed until the next marker lands. The reason is
+   `overflow` for a full queue, `spill_write_failed` for records lost to
+   a failed write (or queued behind one), and `worker_stopped` for records
+   a stopping worker could not hand to its last write in time. Those it
+   cannot tie to a sandbox, so their marker is a `gap` (see "Stop" in
+   `setup/runbooks/wasm-runtime-health.md`). A marker carries its sandbox's
+   capability, and the drain files it as that sandbox's `egress` record with
+   the reason and a `dropped` count, so only that sandbox's page shows it.
+   A marker whose capability does not verify, or names another sandbox than
+   the worker's folder, stays a node `gap` (with the reason), counted on
+   `aerolvm_audit_spill_unauthenticated_total`. Counters (worker expvar):
    `aerolvm_wasm_egress_audit_ipc_fail_total`,
    `aerolvm_wasm_egress_audit_spill_batches_total`,
    `aerolvm_wasm_egress_audit_spill_fail_total`,
    `aerolvm_wasm_egress_audit_gap_markers_total`.
+
+6. A worker's spill file is capped at 4 MiB. At the cap the worker stops
+   writing to it. It counts the records it holds back as dropped and owes
+   them like a failed write's (item 5): one `spill_write_failed` marker
+   per sandbox, written once the drain has taken the file. The counter
+   below, not the reason, tells a full file from a failed write. The
+   drain looks for worker files about once a second. A full
+   file is not a disk failure: the worker tries again every second and
+   logs `spill file is full` once each time the file fills. Counter
+   (worker expvar): `aerolvm_wasm_egress_audit_spill_full_total`, one per
+   batch held back.
+
+7. When the drain reads a spill file, it chains back-to-back gap lines of
+   one cause and one reason as one gap marker. The causes are: a line
+   that is not a record (or is too long), an egress record whose
+   capability does not verify, and a gap marker. Node gap markers of two
+   reasons (`overflow`, `spill_write_failed`) stay two gaps, and a marker
+   filed under its sandbox (item 5) is an egress record, not a gap. The
+   marker has the first line's time and
+   event id, and `dropped` is the sum. So a worker cannot grow the log
+   faster than its own records, which are under the egress budget. The
+   chain does not record how many lines were merged, or the last line's
+   time: a new field would change the hash of every record, which needs
+   the cluster write gate. The count is on
+   `aerolvm_audit_spill_gaps_merged_total` (lines merged into the gap
+   before them). The cause, the count and both times are in a Debug log
+   line, `chained as one gap`.
+
+### Worker spill over the cap (`"reason":"spill_too_large"`)
+
+A worker that keeps to the cap never writes more than 4 MiB. The drain
+does not read a worker file over the cap. It writes one gap marker
+(`"result":"gap","reason":"spill_too_large"`, `dropped` 1, which is a
+floor), removes the file unread, and logs `spill segment is over the cap`
+with the worker's folder name and the file's size.
+`aerolvm_audit_spill_too_large_total` counts these files, and
+`aerolvm_audit_spill_too_large_bytes_total` counts their bytes. The size
+is in the counter and the log, not in the record.
+
+Two kinds of worker write such a file:
+
+- a worker started by a release before the cap, which spilled for a long
+  time. Its file is real records, and they are lost. The gap marker shows
+  where.
+- a worker whose guest escaped the WASM engine. Treat it as a security
+  event: find the sandbox from the folder name (`sb-<id>`), and keep its
+  logs before you destroy it.
+
+The cap limits what the drain reads, not what a worker can write. A
+worker can write other files in its own folder, and the folder has no
+disk quota. When the worker is gone, its folder is renamed `gone-<name>`,
+and the drain removes it with everything in it. In privilege mode
+`split`, sandboxd is not root. It cannot empty a folder inside that the
+worker made and shut. It then logs `cannot be removed` once for that
+folder, counts it on `aerolvm_audit_worker_spill_stuck_total`, and tries
+again on later scans. Remove the folder as root.
+
+### Worker spill the drain cannot open (`"reason":"spill_unreadable"`)
+
+In privilege mode `split`, sandboxd is not root. It reads a worker's
+spill folder, spill file and lock through the workers' group, which
+`split` gives them (folder 0770, files 0640). It cannot open one without
+that.
+
+- **A spill file it cannot open.** The drain writes one gap marker
+  (`"result":"gap","reason":"spill_unreadable"`, `dropped` 1, which is a
+  floor), removes the file unread, and logs `spill segment cannot be
+  opened` with the folder, the sandbox and the path. The records in it
+  are lost. Before
+  [#2274](https://github.com/aerol-ai/microvm/issues/2274) the drain
+  stopped at such a file with nothing said, and no spill file after it
+  was drained.
+- **A folder it cannot search.** This is a folder `single` made: the
+  worker's alone (0700). The drain leaves it and goes on to the others.
+  It logs `spill folder cannot be searched` once for the folder, with the
+  sandbox and the path. The records wait in the folder.
+  `aerolvm-rootd agent-folders` gives such a folder the layout `split`
+  uses before each sandboxd start. When it cannot, it logs `left a WASM
+  audit spill folder privilege mode single made` with the reason
+  (`journalctl -u sandboxd`). Fix the reason and restart sandboxd. The
+  records then drain.
+- **A lock it cannot open, in a folder it can search.** The drain leaves
+  that folder and goes on to the others. It logs `spill lock cannot be
+  opened` once for the folder, with the sandbox and the path. The records
+  wait in the folder. A restart does not help here: the folder already
+  has the layout `split` uses, and `aerolvm-rootd agent-folders` leaves
+  such a folder alone. As root, give the lock and the spill file beside
+  it read for the workers' group, with the folder from the log:
+  `chmod g+r <folder>/secrets.jsonl.lock <folder>/secrets.spill.jsonl`.
+  The drain takes the records at its next pass.
+
+`aerolvm_audit_spill_unreadable_total` counts all three. It counts a
+folder or a lock once for each sandboxd start.
+
+Two kinds of worker make such a file:
+
+- a WASM worker that `single` started and that was still running after
+  the node switched to `split`. It makes its files for `single`. Since
+  [#2341](https://github.com/aerol-ai/microvm/issues/2341),
+  `aerolvm-rootd agent-folders` stops such workers before sandboxd
+  starts, and sandboxd starts their sandboxes again in `split` (see
+  [WASM runtime health](wasm-runtime-health.md)). It logs `may still
+  run` for one it could not stop. End that process as root. It is in
+  `/sys/fs/cgroup/aerolvm-wasm/cgroup.procs`, the group's own list. The
+  groups below it are `split`'s: leave them. Then restart sandboxd. On a
+  node switched before #2341, a lock such a worker made stays shut after
+  the restart: fix it as the lock item above says.
+- a worker whose guest escaped the WASM engine and shut its own files.
+  Treat it as a security event, as for a file over the cap.
 
 ### Torn tail at boot (`"reason":"torn_tail"`)
 
@@ -800,9 +919,19 @@ too, and the log held the record twice.
 Now the worker gives the post and the spill line the same id, and sends
 the time it sent the post. The node's audit writer keeps the sandbox and
 id of each record that may have a copy, and does not write a copy that
-comes later. A record may have a copy when its post was written a second
-or more after the worker sent it, or when its spill line says the post got
-no answer. Other records keep no key, so the set stays small.
+comes later. A record may have a copy when its post was written 50 ms or
+more after the worker sent it, or when its spill line says the post got no
+answer. Other records keep no key, so the set stays small: on a healthy
+ingest a post is written in a few ms.
+
+The 50 ms is for a stopping worker. It gives the posts it has out 100 ms
+to finish, then spills the ones still out, marked as maybe sent. Such a
+post was sent before the stop and had no answer 100 ms later, so the
+writer wrote it 50 ms or more after it was sent (the answer still has to
+travel back), and kept its key. The one exception is a post whose answer
+took more than 50 ms to travel back: it is written twice, never lost.
+Before, the bound was a second, and every busy sandbox's delete wrote a
+few records twice.
 
 - `aerolvm_audit_egress_duplicate_total` counts the copies it skipped. A
   skipped copy leaves no record in the chain: this counter is the only
@@ -817,7 +946,8 @@ no answer. Other records keep no key, so the set stays small.
 - A worker from before this change sends no id. Its copies are written, as
   before.
 
-Limits. The keys live in memory, for an hour, at most 65,536 of them.
+Limits. The keys live in memory, for an hour, at most 65,536 of them, and
+at most 4,096 of one sandbox.
 
 - A sandboxd restart between the two copies lets the second one through.
 - So does a copy that comes more than an hour after the first. The drain
@@ -831,6 +961,22 @@ Limits. The keys live in memory, for an hour, at most 65,536 of them.
 - Past 65,536 keys the oldest goes first. Each worker that loses the
   ingest keys only the posts it had in flight (at most 8), then spills
   without posting for 5 seconds, so this covers a stall across about 8,000
+  workers. An ingest that is slow but answers (50 ms or more a post) keys
+  every post: at most 8 a post time per worker, so up to 160 a second
+  each at 50 ms. Then the set turns over faster than its hour, and the
+  share below drops each sandbox's oldest keys first. The keys a stop
+  needs are the newest, so they stay; a copy whose key went is written
+  twice, never lost.
+- Past 4,096 keys of one sandbox, that sandbox's oldest goes first, even
+  when the whole set is full. So a sandbox whose worker marks every record
+  as maybe copied holds at most 4,096 keys. Once it holds them, it pushes
+  out only its own keys, never another sandbox's. It takes 16 sandboxes at
+  their share to fill the set.
+- A full set: `aerolvm_audit_egress_seen_full_total` counts the keys that
+  went early because the set, or their sandbox's share, was full. A late
+  copy of such a record is written again. That is a duplicate in the
+  chain, never a lost record. If it rises, look for a sandbox with many
+  `egress` records sent while the ingest was slow, or a stall across many
   workers.
 
 ## Egress records lost (`SandboxdAuditEgressRecordsLost`)
@@ -845,21 +991,39 @@ it has a spill folder, and the ingest counts the records it drops on
 `aerolvm_audit_ingest_unverified_lost_total`. This alert reads that
 counter.
 
-Since [#2056](https://github.com/aerol-ai/microvm/issues/2056), workers on a VM have a spill folder in both
-privilege modes. A worker has none when:
+Workers have a spill folder in both privilege modes: on a VM since
+[#2056](https://github.com/aerol-ai/microvm/issues/2056), and on
+Kubernetes since [#2273](https://github.com/aerol-ai/microvm/issues/2273).
+A worker has none when:
 
-- it runs on Kubernetes in privilege mode `split`. The root helper's
-  container cannot see the audit folder
-  ([#2273](https://github.com/aerol-ai/microvm/issues/2273)).
-- privilege mode `single` left its folder before the node switched to
-  `split`. sandboxd does not take that folder over
-  ([#2274](https://github.com/aerol-ai/microvm/issues/2274)). Recreate
-  the sandbox.
+- privilege mode `single` left its folder before a VM switched to
+  `split`, and `aerolvm-rootd agent-folders` could not change it.
+  That step runs as root before each sandboxd start. Since
+  [#2274](https://github.com/aerol-ai/microvm/issues/2274) it gives such
+  a folder the layout `split` uses: the folder belongs to the agent, in
+  the workers' group, and the worker keeps its files. When it cannot, it
+  logs `left a WASM audit spill folder privilege mode single made`, with
+  the reason, and tries again at the next start. Fix the reason and
+  restart sandboxd.
+- a WASM worker that `single` started was still running after the
+  switch. Its worker chose its file modes when it started, so a spill
+  file it makes then is one the agent cannot read: see
+  [Worker spill the drain cannot open](#worker-spill-the-drain-cannot-open-reasonspill_unreadable).
+  Since [#2341](https://github.com/aerol-ai/microvm/issues/2341)
+  `aerolvm-rootd agent-folders` stops those workers before sandboxd
+  starts, and sandboxd starts their sandboxes again in `split`. It logs
+  `may still run` for one it could not stop: end that process as that
+  section says, and restart sandboxd.
 - sandboxd could not make its folder, or the root helper could not open
   it. Both log a warning that says `has no audit spill folder`, with the
   reason. The root helper warns only for the first worker it could not
   open a folder for since it started, so that a node where it can open
-  none (Kubernetes, above) does not log one line per worker.
+  none does not log one line per worker.
+- on Kubernetes in `split`, the spill root is a link, or does not belong
+  to the agent alone. Then the worker pod does not start: its
+  `spill-root` init container stops it and prints the reason
+  (`kubectl logs <pod> -c spill-root`; in cluster mode the AerolNode
+  shows it too). Fix the folder on the state volume as the message says.
 - a root helper from before #2056 started it, in privilege mode `split`.
   It keeps having none until it starts again: when the sandbox stops and
   starts, or is recreated.
@@ -1533,6 +1697,8 @@ with `source` (what it asks) and `last_error` (why the last ask failed).
      floor file the worker could not write. The worker keeps the version
      it uses, but after a restart it starts from the file as it was.
      Check the disk that holds `SB_DB_PATH`.
+   - Both keys fire `SandboxdIdentityFloorFileErrors`: see
+     [Identity floor file errors](#identity-floor-file-errors).
    - A new worker has no file, and takes "none" as before. So does a
      worker pod on the chart's default `emptyDir` state volume after its
      pod was replaced; a container restart keeps the file.
@@ -1550,6 +1716,39 @@ with `source` (what it asks) and `last_error` (why the last ask failed).
 
 No restart is needed: the node asks every 5 s and stops waiting on the
 first answer.
+
+### Identity floor file errors
+
+`SandboxdIdentityFloorFileErrors` (warning) fires when a worker of a
+remote cell fails on its floor file, `identity-approved-floor.json` in
+the folder of `SB_DB_PATH` (see step 4 of
+[Identity waiting](#identity-waiting)). The file keeps the worker from
+taking an older identity file after a restart. The `key` label says
+which step failed, and `aerolvm_identity_floor_file_errors_total{key}`
+counts each failure.
+
+- `key="write"`: the worker could not write the file, or wrote it but
+  could not sync its folder. Its log says "could not write this worker's
+  approved identity floor file", "could not sync its folder", or "still
+  cannot sync the folder". The floor in memory is right, and the worker
+  keeps the version it uses. But if the node crashes before the disk
+  catches up, the file may come back one version behind. Check the disk
+  under `SB_DB_PATH`: is it full, read-only, or are there I/O errors in
+  the kernel log? Fix the disk; no restart is needed:
+  - after a folder sync that failed, the worker syncs the folder again
+    on every pass (every 60 s, or every 5 s while it waits), and logs
+    "the file is durable" when a sync works;
+  - after a write that failed, the next version it takes writes the
+    file again.
+- `key="read"`: the worker cannot read or parse the file. Until it
+  can, it refuses the answer that the cell holds no approved file. Follow
+  step 4 of [Identity waiting](#identity-waiting): fix the file or
+  remove it.
+
+The counter rises on every pass while the disk keeps failing, so the
+alert stays on. It clears 15 minutes after the last failure. Its
+severity is warning: one failed write is a disk problem, and the floor
+in memory stays right. The key-custody owners may raise it.
 
 ### Identity file after a Secret restore
 
@@ -1744,12 +1943,16 @@ The answer names the guard:
 | `secret` | The signer Secret changed while the reset ran | Run `show` again. |
 | `rate limit` | A reset ran on this node less than an hour ago | Wait until the time it prints. The same reset again is allowed. |
 | `rate limit file` | The node cannot read `identity-floor-reset.json` | See below. |
-| `floor file` | The worker cannot read its floor file | See step 4 of [Identity waiting](#identity-waiting). |
+| `floor file` | The worker cannot read its floor file, or could not start writing it (nothing was written) | See step 4 of [Identity waiting](#identity-waiting). For a write, check that the folder of `SB_DB_PATH` is writable and not full, then send the same reset again. |
 | `caller` | The call did not come from the node's operator | Run `sandboxd identity-floor` in the node's pod. |
 
-The reset answers 503 when the gateway's write of its signer Secret did
-not finish. The write may have landed anyway, its answer lost: run
-`show`. If the floor moved, the reset is done. If not, send the same
+The reset answers 503 when its write did not finish but may have
+landed. On a gateway, that is the write of its signer Secret, whose
+answer may have been lost. On a worker, the floor file was put in place,
+but the sync of its folder to disk failed: the file holds the new floor,
+and only a crash before the disk catches up could bring back the old
+one. Run `show`. If the floor moved, the reset is done; on a worker,
+also check the node's disk, which failed a sync. If not, send the same
 reset again (the rate limit allows it). The reset counts under
 `aerolvm_identity_floor_resets_total{key="failed"}`, and pages like a
 reset that was done: it may have landed.
@@ -1770,10 +1973,11 @@ When the alert fires:
 
 1. Find the ticket. The node's log line "the operator reset this node's
    identity floor" names it, and so does the `identity_approval` record
-   with the reason `floor:reset`. A reset whose signer Secret
-   write did not finish logs "the reset may have been written" and has
-   the reason `failed:floor reset`: run `show` to see whether the floor
-   moved, and handle it as a reset either way.
+   with the reason `floor:reset`. A reset whose write did not finish
+   (a gateway's signer Secret, or a worker's floor file) logs "the reset
+   may have been written" and has the reason `failed:floor reset`: run
+   `show` to see whether the floor moved, and handle it as a reset
+   either way.
 2. Match it to a planned restore. A reset with no ticket you know is a
    security incident: someone with exec into the node's pod weakened
    the guard. On a gateway, the reset alone puts no file in use: tell

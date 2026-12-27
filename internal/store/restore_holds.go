@@ -274,11 +274,45 @@ func queryStrings(ctx context.Context, q stringQuerier, query string, args ...an
 	return out, rows.Err()
 }
 
+// The release of one hold. ReleaseRestoreHoldsHeldAs adds the reason the
+// hold must still carry.
+const (
+	restoreHoldReleaseSQL       = `UPDATE restore_holds SET state = 'released', close_reason = ?, closed_at = ? WHERE sandbox_id = ? AND state = 'open' AND generation_to = ?`
+	restoreHoldReleaseHeldAsSQL = restoreHoldReleaseSQL + ` AND reason = ?`
+)
+
 // ReleaseRestoreHolds ends the holds the release pass proved, id to its
 // release reason. Only a hold opened for generation is released: a proof
 // read under one id never ends a hold a later reset opened again. It
 // returns how many it released.
+//
+// It ends a hold whatever its reason. The release pass decides holds it
+// read as pending, and the admin's keep ends a hold whatever it is held
+// for: its proof is the admin's decision and a strict read that the cell
+// places this copy here, not why the hold is open.
 func (s *Store) ReleaseRestoreHolds(ctx context.Context, generation string, release map[string]string) (int, error) {
+	return s.releaseRestoreHolds(ctx, generation, "", release)
+}
+
+// ReleaseRestoreHoldsHeldAs is ReleaseRestoreHolds for holds that still
+// carry the reason heldAs (#2296). It is for a caller whose proof rests on
+// that reason: the unproven-hold recheck ends only an unproven hold. If a
+// hold's reason changed after the caller read it, the release ends
+// nothing. In sandboxd nothing changes an open hold's reason under the
+// same generation: SetRestoreHoldReasons writes only on pending holds
+// (#2324), and the cluster never confirms the id it holds again. So this
+// match is a backstop. ConfirmCellGenerationReset called again with the
+// same id, as the tests do, is the one way to reach it.
+func (s *Store) ReleaseRestoreHoldsHeldAs(ctx context.Context, generation, heldAs string, release map[string]string) (int, error) {
+	if strings.TrimSpace(heldAs) == "" {
+		return 0, errors.New("release restore holds: the reason the holds must carry is required")
+	}
+	return s.releaseRestoreHolds(ctx, generation, heldAs, release)
+}
+
+// releaseRestoreHolds releases each hold in release that is open under
+// generation, and also carries heldAs when heldAs is not "".
+func (s *Store) releaseRestoreHolds(ctx context.Context, generation, heldAs string, release map[string]string) (int, error) {
 	if len(release) == 0 {
 		return 0, nil
 	}
@@ -290,8 +324,11 @@ func (s *Store) ReleaseRestoreHolds(ctx context.Context, generation string, rele
 	now := time.Now().UTC()
 	var done []string
 	for id, reason := range release {
-		res, err := tx.ExecContext(ctx, `UPDATE restore_holds SET state = 'released', close_reason = ?, closed_at = ?
-			WHERE sandbox_id = ? AND state = 'open' AND generation_to = ?`, reason, now, strings.TrimSpace(id), generation)
+		query, args := restoreHoldReleaseSQL, []any{reason, now, strings.TrimSpace(id), generation}
+		if heldAs != "" {
+			query, args = restoreHoldReleaseHeldAsSQL, append(args, heldAs)
+		}
+		res, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
 			return 0, fmt.Errorf("release restore holds: %w", err)
 		}
@@ -310,8 +347,20 @@ func (s *Store) ReleaseRestoreHolds(ctx context.Context, generation string, rele
 	return len(done), nil
 }
 
+// restoreHoldReasonSQL is the release pass's reason write: a claim on a
+// hold still open and pending under the pass's cell id, in one statement
+// with no read before it.
+const restoreHoldReasonSQL = `UPDATE restore_holds SET reason = ? WHERE sandbox_id = ? AND generation_to = ? AND state = 'open' AND reason = 'pending'`
+
 // SetRestoreHoldReasons records why each hold stays, for holds opened for
-// generation.
+// generation that are still pending: the release pass decides only the
+// holds it read as pending. A hold that has changed since the pass read
+// it keeps what it has now (#2324). The admin's keep or a local decision
+// may have closed it and HoldUnprovenCopy opened it again as unproven
+// under the same id, and the unproven-hold recheck owns that hold. A
+// reason written on it would stop the recheck's release
+// (ReleaseRestoreHoldsHeldAs) from ever ending it, and it would wait for
+// the admin or the next reset.
 func (s *Store) SetRestoreHoldReasons(ctx context.Context, generation string, reasons map[string]string) error {
 	if len(reasons) == 0 {
 		return nil
@@ -322,8 +371,7 @@ func (s *Store) SetRestoreHoldReasons(ctx context.Context, generation string, re
 	}
 	defer tx.Rollback()
 	for id, reason := range reasons {
-		if _, err := tx.ExecContext(ctx, `UPDATE restore_holds SET reason = ? WHERE sandbox_id = ? AND state = 'open' AND generation_to = ?`,
-			reason, strings.TrimSpace(id), generation); err != nil {
+		if _, err := tx.ExecContext(ctx, restoreHoldReasonSQL, reason, strings.TrimSpace(id), generation); err != nil {
 			return fmt.Errorf("set restore hold reasons: %w", err)
 		}
 	}

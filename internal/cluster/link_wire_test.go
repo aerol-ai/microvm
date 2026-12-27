@@ -385,16 +385,33 @@ func TestStartLinkRefusals(t *testing.T) {
 	}
 }
 
-// linkWaitLong is linkWait for the cell test, where gossip, the link and
-// the entry's info each take a tick or two.
+// linkLongWait bounds each wait in the cell test, where gossip, the link
+// and the entry's info each take a tick or two.
+const linkLongWait = 30 * time.Second
+
+// linkWaitLong is linkWait for the cell test.
 func linkWaitLong(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(linkLongWait)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// linkSeen reads the next caller a handler saw. A call that never came
+// fails the test within linkLongWait and says which, instead of hanging
+// it until the package timeout.
+func linkSeen(t *testing.T, seen <-chan string, what string) string {
+	t.Helper()
+	select {
+	case got := <-seen:
+		return got
+	case <-time.After(linkLongWait):
+		t.Fatalf("timed out waiting for %s", what)
+		return ""
 	}
 }
 
@@ -434,13 +451,30 @@ func TestLinkRemoteCell(t *testing.T) {
 	}
 	orchSeen := make(chan string, 16)
 	var gwDenyPolls atomic.Int32
+	// Only the gateway and the worker call the orchestrator in this test.
+	// A call from any other peer is kept and fails the test at its end:
+	// the handler runs off the test's goroutine, so it cannot stop it.
+	var strangersMu sync.Mutex
+	var strangers []string
+	t.Cleanup(func() {
+		strangersMu.Lock()
+		defer strangersMu.Unlock()
+		if len(strangers) > 0 {
+			t.Errorf("the orchestrator served calls from unexpected peers: %q", strangers)
+		}
+	})
 	orch.internalServer.SetExtraHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer, _ := InternalPeerFromContext(r.Context())
+		if peer != "w-1" && peer != "gw-1" {
+			strangersMu.Lock()
+			strangers = append(strangers, fmt.Sprintf("%q %s %s", peer, r.Method, r.URL.Path))
+			strangersMu.Unlock()
+		}
 		if placementFeedPath(r.URL.Path) {
 			// The gateway's own placement feed: not a call this test counts.
 			http.NotFound(w, r)
 			return
 		}
-		peer, _ := InternalPeerFromContext(r.Context())
 		switch r.URL.Path {
 		case "/v1/cluster/probe":
 			// Only the probes count. Each agent's background calls reach
@@ -554,7 +588,7 @@ func TestLinkRemoteCell(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s call to the orchestrator: %v", a.nodeID, err)
 		}
-		if got := <-orchSeen; got != a.nodeID {
+		if got := linkSeen(t, orchSeen, a.nodeID+"'s probe on the orchestrator"); got != a.nodeID {
 			t.Fatalf("orchestrator saw %q, want %q", got, a.nodeID)
 		}
 	}
@@ -615,7 +649,7 @@ func TestLinkRemoteCell(t *testing.T) {
 	if gwResp.StatusCode != http.StatusOK || string(gwBody) != "w-1 here" {
 		t.Fatalf("worker answered the gateway %d %q", gwResp.StatusCode, gwBody)
 	}
-	if got := <-workerSeen; got != "gw-1" {
+	if got := linkSeen(t, workerSeen, "the gateway's call on the worker"); got != "gw-1" {
 		t.Fatalf("worker saw %q, want the gateway itself", got)
 	}
 
@@ -631,7 +665,7 @@ func TestLinkRemoteCell(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != "w-1 here" {
 		t.Fatalf("worker answered %d %q", resp.StatusCode, body)
 	}
-	if got := <-workerSeen; got != "orch-1" {
+	if got := linkSeen(t, workerSeen, "the orchestrator's call on the worker"); got != "orch-1" {
 		t.Fatalf("worker saw %q", got)
 	}
 	// The same relay to the worker's own Raft-apply route: a remote-mode

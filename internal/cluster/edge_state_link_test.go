@@ -137,6 +137,9 @@ func TestTakeEdgeReport(t *testing.T) {
 			if !errors.As(err, &re) || re.status != tc.status || re.code != tc.code {
 				t.Fatalf("err = %v, want %d %s", err, tc.status, tc.code)
 			}
+			if !edgeCellCodes[re.code] {
+				t.Fatalf("code %q is not in edgeCellCodes: a gateway would not show it", re.code)
+			}
 			if edgeReportRefused.Value() != refused+1 {
 				t.Fatal("the refusal was not counted")
 			}
@@ -148,6 +151,35 @@ func TestTakeEdgeReport(t *testing.T) {
 				t.Fatalf("warned = %v, want %v: %s", got, tc.warned, cell.logs.String())
 			}
 		})
+	}
+}
+
+// A gateway whose file is behind the operator's last change: the leader
+// answers 409 stale_report, keeps the newer report, counts a refusal and
+// logs nothing at Warn, for a ConfigMap swap is the normal path (#2311).
+func TestTakeEdgeReportStale(t *testing.T) {
+	cell := newEdgeLinkCell(t, true)
+	newer := edgeReport("34.120.7.11")
+	newer.Domain, newer.Generation = edgeLinkDomain, 6
+	if _, err := cell.c.takeEdgeReport(edgeLinkReq(true), "gw-1", cell.leaves["gw-1"], newer); err != nil {
+		t.Fatal(err)
+	}
+	older := edgeReport("34.120.7.10")
+	older.Domain, older.Generation = edgeLinkDomain, 5
+	refused := edgeReportRefused.Value()
+	_, err := cell.c.takeEdgeReport(edgeLinkReq(true), "gw-2", cell.leaves["gw-2"], older)
+	var re *edgeReportError
+	if !errors.As(err, &re) || re.status != http.StatusConflict || re.code != edgedns.ErrCodeStaleReport || !edgeCellCodes[re.code] {
+		t.Fatalf("err = %v, want 409 %s", err, edgedns.ErrCodeStaleReport)
+	}
+	if edgeReportRefused.Value() != refused+1 {
+		t.Fatal("the stale report was not counted")
+	}
+	if kept, _ := cell.c.EdgeState(); kept.Report == nil || !slices.Equal(kept.Report.Addresses, []string{"34.120.7.11"}) || kept.Report.Generation != 6 {
+		t.Fatalf("the leader holds %+v, want the newer report", kept.Report)
+	}
+	if strings.Contains(cell.logs.String(), "refused a gateway's edge state report") {
+		t.Fatalf("a stale report was logged at Warn: %s", cell.logs.String())
 	}
 }
 
@@ -268,7 +300,7 @@ func TestInternalServerEdgeReport(t *testing.T) {
 		{"two values", good + good},
 		{"over the cap", `{"domain":"` + strings.Repeat("a", edgedns.MaxReportFileBytes) + `"}`},
 	} {
-		if resp, eb, raw := post(tc.body); resp.StatusCode != http.StatusBadRequest || eb.Error != edgedns.ErrCodeInvalidReport {
+		if resp, eb, raw := post(tc.body); resp.StatusCode != http.StatusBadRequest || eb.Error != edgedns.ErrCodeInvalidReport || !edgeCellCodes[eb.Error] {
 			t.Fatalf("%s: %d %s", tc.name, resp.StatusCode, raw)
 		}
 	}
@@ -296,12 +328,18 @@ func TestInternalServerEdgeReport(t *testing.T) {
 		{"rate limited", &edgeReportError{http.StatusTooManyRequests, edgedns.ErrCodeRateLimited, "x"}, http.StatusTooManyRequests, edgedns.ErrCodeRateLimited, "10"},
 		{"a follower", edgeNotLeader(), http.StatusServiceUnavailable, edgedns.ErrCodeNotLeader, "1"},
 		{"lost the lead after the put", ErrNotLeader, http.StatusServiceUnavailable, edgedns.ErrCodeNotLeader, "1"},
-		{"anything else", errors.New("disk on fire"), http.StatusInternalServerError, "internal", ""},
+		{"stale", &edgeReportError{http.StatusConflict, edgedns.ErrCodeStaleReport, "x"}, http.StatusConflict, edgedns.ErrCodeStaleReport, ""},
+		{"anything else", errors.New("disk on fire"), http.StatusInternalServerError, edgeCodeInternal, ""},
 	} {
 		answer = tc.err
 		resp, eb, raw := post(good)
-		if resp.StatusCode != tc.status || eb.Error != tc.code || resp.Header.Get("Retry-After") != tc.retryAfter {
+		if resp.StatusCode != tc.status || eb.Error != tc.code || !edgeCellCodes[eb.Error] || resp.Header.Get("Retry-After") != tc.retryAfter {
 			t.Fatalf("%s: %d %s Retry-After %q", tc.name, resp.StatusCode, raw, resp.Header.Get("Retry-After"))
+		}
+		// Every refusal carries the route's mark (#2321).
+		var mark edgeRefusal
+		if json.Unmarshal([]byte(raw), &mark) != nil || mark.Route != InternalEdgeStatePath {
+			t.Fatalf("%s: no route mark: %s", tc.name, raw)
 		}
 	}
 	srv.SetEdgeReportHandler(nil)
@@ -327,6 +365,73 @@ func TestEdgeNotLeaderReadsAsErrNotLeader(t *testing.T) {
 	if !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("err = %v, want ErrNotLeader", err)
 	}
+}
+
+// A code added after a gateway was built (#2321): the route's answer, read
+// through the gateway's peer client, shows that code on /health, and its
+// status says how soon the same report goes again. The same body from
+// anything but the route, with no mark, shows only the status.
+func TestEdgeReportNewerCellCodeReachesHealth(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		e     *edgeReportError
+		state string
+		wait  time.Duration
+	}{
+		{"a refusal", &edgeReportError{http.StatusConflict, "a_newer_refusal", "x"}, edgedns.GatewayReportRefused, edgeReportEvery},
+		{"not now", &edgeReportError{http.StatusServiceUnavailable, "draining", "x"}, edgedns.GatewayReportFailed, edgeReportRetry},
+	} {
+		rr := httptest.NewRecorder()
+		writeEdgeReportError(rr, tc.e)
+		var unmarked edgedns.ErrorBody
+		if err := json.Unmarshal(rr.Body.Bytes(), &unmarked); err != nil {
+			t.Fatal(err)
+		}
+		hop, _ := json.Marshal(unmarked)
+		for _, ans := range []struct {
+			body        []byte
+			state, code string
+			wait        time.Duration
+		}{
+			{rr.Body.Bytes(), tc.state, tc.e.code, tc.wait},
+			{hop, edgedns.GatewayReportFailed, fmt.Sprintf("http_%d", tc.e.status), edgeReportRetry},
+		} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(rr.Code)
+				_, _ = w.Write(ans.body)
+			}))
+			a := &Agent{nodeID: "gw-1"}
+			err := a.doHTTPRequest(context.Background(), srv.Client(), srv.URL, http.MethodPost, []byte("{}"), nil)
+			srv.Close()
+			if state, code, wait := edgeReportOutcome(err); state != ans.state || code != ans.code || wait != ans.wait {
+				t.Fatalf("%s, %s: %s %s %v, want %s %s %v", tc.name, ans.body, state, code, wait, ans.state, ans.code, ans.wait)
+			}
+		}
+	}
+}
+
+// The refusal's wire form, written out (#2337). Gateways and cells of
+// different builds talk through these bytes, so a renamed JSON field must
+// fail here even when both sides of one build agree on the new name.
+// The cell writes exactly this body, and a gateway reads a refusal in
+// this form, from a cell of any later build, as the route's own.
+func TestEdgeRefusalWireForm(t *testing.T) {
+	const wire = `{"error":"a_newer_refusal","reason":"why","route":"/internal/edge-state"}`
+	t.Run("the cell writes", func(t *testing.T) {
+		rr := httptest.NewRecorder()
+		writeEdgeReportError(rr, &edgeReportError{http.StatusConflict, "a_newer_refusal", "why"})
+		// The whole body, so "error" and "reason", which gateways from
+		// before the mark read, are pinned with "route".
+		if got := rr.Body.String(); got != wire+"\n" {
+			t.Fatalf("the route wrote %q, want %q", got, wire+"\n")
+		}
+	})
+	t.Run("the gateway reads", func(t *testing.T) {
+		state, code, wait := edgeReportOutcome(statusError{status: http.StatusConflict, message: wire})
+		if state != edgedns.GatewayReportRefused || code != "a_newer_refusal" || wait != edgeReportEvery {
+			t.Fatalf("the gateway read %s as %s %s %v", wire, state, code, wait)
+		}
+	})
 }
 
 // End to end, under role pins: a real cell server with the link, and a
@@ -453,6 +558,25 @@ func TestEdgeReportOverTheLink(t *testing.T) {
 		if kept, _ := orch.EdgeState(); !slices.Equal(kept.Report.Addresses, want) {
 			t.Fatalf("a refused report naming %s replaced the kept one: %+v", addr, kept.Report)
 		}
+	}
+
+	// The gateway's view carries the leader's term, which a new term of
+	// the same leader changes (#2311).
+	if _, term := orch.leaderTerm(); term == 0 || gw.link.view().LeaderTerm != term {
+		t.Fatalf("the gateway's view has term %d, the leader is in %d", gw.link.view().LeaderTerm, term)
+	}
+
+	// The operator's numbered reports: a newer one is taken; an older one,
+	// a gateway the kubelet has not swapped yet, is stale and changes
+	// nothing (#2311).
+	d = write(`{"domain":"` + edgeLinkDomain + `","addresses":["34.120.7.11"],"dns":{"status":"True"},"generation":6}`)
+	linkWaitLong(t, "generation 6 taken", func() bool { return status() == edgedns.GatewayReportTaken+"//"+d })
+	d = write(`{"domain":"` + edgeLinkDomain + `","addresses":["34.120.7.10"],"dns":{"status":"True"},"generation":5}`)
+	linkWaitLong(t, "generation 5 stale", func() bool {
+		return status() == edgedns.GatewayReportFailed+"/"+edgedns.ErrCodeStaleReport+"/"+d
+	})
+	if kept, _ := orch.EdgeState(); kept.Report == nil || !slices.Equal(kept.Report.Addresses, []string{"34.120.7.11"}) || kept.Report.Generation != 6 {
+		t.Fatalf("a stale report replaced the kept one: %+v", kept.Report)
 	}
 
 	d = write(`not json`)

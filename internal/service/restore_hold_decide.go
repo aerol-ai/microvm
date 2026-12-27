@@ -150,6 +150,11 @@ func (s *Service) restoreHoldKept(ctx context.Context, a cluster.RestoreHoldActi
 		return cluster.RestoreHoldActionResult{Outcome: cluster.RestoreHoldNotPlaced}, nil
 	}
 	done := s.beginSystemAction(ctx, a.SandboxID, systemActionUnplacedKeep)
+	// Any reason, not ReleaseRestoreHoldsHeldAs (#2296): the keep rests on
+	// the admin's decision and the strict read above, not on why the hold
+	// is open, so a reason the release pass writes in between changes
+	// nothing it rests on. A reset in between moves the hold's cell id,
+	// which this release matches.
 	_, err = s.store.ReleaseRestoreHolds(ctx, h.GenerationTo, map[string]string{a.SandboxID: store.RestoreHoldReleasedAdminKeep})
 	done(err)
 	if err != nil {

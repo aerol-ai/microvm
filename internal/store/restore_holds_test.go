@@ -516,6 +516,144 @@ func TestHoldUnprovenCopy(t *testing.T) {
 	}
 }
 
+// setHoldReason writes id's reason, whatever it is now. The release
+// pass's write takes only a pending hold (SetRestoreHoldReasons, #2324),
+// and sandboxd never confirms the cell id it holds again (#2345), so no
+// path in sandboxd changes an open hold's reason under the same cell id.
+// A test that needs that writes it here.
+func setHoldReason(t *testing.T, st *Store, id, reason string) {
+	t.Helper()
+	if _, err := st.db.ExecContext(context.Background(), `UPDATE restore_holds SET reason = ? WHERE sandbox_id = ?`, reason, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ReleaseRestoreHoldsHeldAs (#2296) ends a hold only while it carries the
+// reason the caller read: a reason written since (here by setHoldReason;
+// in sandboxd no path does, so the match is a backstop) leaves the hold
+// open, held, with its new reason.
+// ReleaseRestoreHolds, the release pass's and the admin keep's, still ends
+// a hold whatever its reason.
+func TestReleaseRestoreHoldsHeldAs(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	if opened, err := st.HoldUnprovenCopy(ctx, "sb-live", "inc-sb-live", "gen-a", time.Now()); !opened || err != nil {
+		t.Fatalf("hold = %v, %v", opened, err)
+	}
+	placed := map[string]string{"sb-live": RestoreHoldReleasedPlaced}
+	requireOpen := func(t *testing.T, reason string) {
+		t.Helper()
+		h, found, err := st.RestoreHoldFor(ctx, "sb-live")
+		if err != nil || !found || h.State != RestoreHoldOpen || h.Reason != reason || h.CloseReason != "" || !st.CellHeld("sb-live") || st.holds.maybe.Load() != 1 {
+			t.Fatalf("hold = %+v found=%v err=%v held=%v counter=%d; want open as %s", h, found, err, st.CellHeld("sb-live"), st.holds.maybe.Load(), reason)
+		}
+	}
+
+	for _, bad := range []string{"", "  "} {
+		if n, err := st.ReleaseRestoreHoldsHeldAs(ctx, "gen-a", bad, placed); err == nil || n != 0 {
+			t.Fatalf("held as %q = %d, %v; want an error", bad, n, err)
+		}
+	}
+	if n, err := st.ReleaseRestoreHoldsHeldAs(ctx, "gen-a", RestoreHoldUnproven, nil); err != nil || n != 0 {
+		t.Fatalf("an empty release = %d, %v", n, err)
+	}
+	// The reason changed after the caller read it: nothing ends.
+	setHoldReason(t, st, "sb-live", RestoreHoldPending)
+	if n, err := st.ReleaseRestoreHoldsHeldAs(ctx, "gen-a", RestoreHoldUnproven, placed); err != nil || n != 0 {
+		t.Fatalf("a release of a hold that is now pending = %d, %v", n, err)
+	}
+	requireOpen(t, RestoreHoldPending)
+	// The reason matches, but the cell id does not: still nothing.
+	setHoldReason(t, st, "sb-live", RestoreHoldUnproven)
+	if n, err := st.ReleaseRestoreHoldsHeldAs(ctx, "gen-b", RestoreHoldUnproven, placed); err != nil || n != 0 {
+		t.Fatalf("a release under another cell id = %d, %v", n, err)
+	}
+	requireOpen(t, RestoreHoldUnproven)
+	// The reason and the cell id match: the hold ends, as a release does.
+	if n, err := st.ReleaseRestoreHoldsHeldAs(ctx, "gen-a", RestoreHoldUnproven, map[string]string{" sb-live ": RestoreHoldReleasedPlaced, "sb-none": RestoreHoldReleasedPlaced}); err != nil || n != 1 {
+		t.Fatalf("the release = %d, %v", n, err)
+	}
+	h, found, err := st.RestoreHoldFor(ctx, "sb-live")
+	if err != nil || !found || h.State != RestoreHoldReleased || h.CloseReason != RestoreHoldReleasedPlaced || h.ClosedAt.IsZero() ||
+		st.CellHeld("sb-live") || st.holds.maybe.Load() != 0 {
+		t.Fatalf("released hold = %+v found=%v err=%v held=%v counter=%d", h, found, err, st.CellHeld("sb-live"), st.holds.maybe.Load())
+	}
+
+	// ReleaseRestoreHolds ends a hold whatever its reason.
+	sb := sampleSandbox("sb-other")
+	sb.AuditIncarnationID = "inc-sb-other"
+	if err := st.Create(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	if opened, err := st.HoldUnprovenCopy(ctx, "sb-other", "inc-sb-other", "gen-a", time.Now()); !opened || err != nil {
+		t.Fatalf("hold = %v, %v", opened, err)
+	}
+	setHoldReason(t, st, "sb-other", RestoreHoldUnplaced)
+	if n, err := st.ReleaseRestoreHolds(ctx, "gen-a", map[string]string{"sb-other": RestoreHoldReleasedAdminKeep}); err != nil || n != 1 {
+		t.Fatalf("a release of an unplaced hold = %d, %v", n, err)
+	}
+	if h, _, _ := st.RestoreHoldFor(ctx, "sb-other"); h.State != RestoreHoldReleased || h.CloseReason != RestoreHoldReleasedAdminKeep {
+		t.Fatalf("released hold = %+v", h)
+	}
+}
+
+// TestSetRestoreHoldReasonsRacesAReopen is #2324: the release pass writes
+// reasons for the holds it read as pending, with no lifecycle lock. Its
+// write lands only on a hold still open and pending under its cell id. A
+// hold the admin's keep ended keeps its reason. A hold HoldUnprovenCopy
+// opened again as unproven under the same id stays unproven, so the
+// unproven-hold recheck still ends it, and it does not wait for the admin.
+func TestSetRestoreHoldReasonsRacesAReopen(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	two := sampleSandbox("sb-two")
+	two.AuditIncarnationID = "inc-sb-two"
+	if err := st.Create(ctx, two); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ConfirmCellGenerationReset(ctx, "gen-b", "7", time.Now(), CellGenerationReset{Hold: true}); err != nil {
+		t.Fatal(err)
+	}
+	requireHold := func(id, state, reason string) {
+		t.Helper()
+		h, found, err := st.RestoreHoldFor(ctx, id)
+		if err != nil || !found || h.State != state || h.Reason != reason {
+			t.Fatalf("hold of %s = %+v found=%v err=%v; want %s as %s", id, h, found, err, state, reason)
+		}
+	}
+	// The pass reads both holds as pending. The admin's keep then ends
+	// sb-live's before the pass writes its reasons.
+	if n, err := st.ReleaseRestoreHolds(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldReleasedAdminKeep}); err != nil || n != 1 {
+		t.Fatalf("the keep = %d, %v", n, err)
+	}
+	if err := st.SetRestoreHoldReasons(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldUnplaced, " sb-two ": RestoreHoldUnplaced}); err != nil {
+		t.Fatal(err)
+	}
+	requireHold("sb-two", RestoreHoldOpen, RestoreHoldUnplaced)
+	requireHold("sb-live", RestoreHoldReleased, RestoreHoldPending)
+	// The recheck's replay finds sb-live with nothing to prove it live or
+	// deleted, and holds it again, as unproven, under the same cell id.
+	if opened, err := st.HoldUnprovenCopy(ctx, "sb-live", "inc-sb-live", "gen-b", time.Now()); !opened || err != nil {
+		t.Fatalf("the reopen = %v, %v", opened, err)
+	}
+	// A pass that read sb-live as pending before the keep writes now.
+	if err := st.SetRestoreHoldReasons(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldPlacedElsewhere}); err != nil {
+		t.Fatal(err)
+	}
+	requireHold("sb-live", RestoreHoldOpen, RestoreHoldUnproven)
+	if !st.CellHeld("sb-live") {
+		t.Fatal("the reopened hold does not hold the row")
+	}
+	// The recheck: the cell places this copy here, and the hold ends.
+	if n, err := st.ReleaseRestoreHoldsHeldAs(ctx, "gen-b", RestoreHoldUnproven, map[string]string{"sb-live": RestoreHoldReleasedPlaced}); err != nil || n != 1 {
+		t.Fatalf("the recheck's release = %d, %v", n, err)
+	}
+	if h, _, _ := st.RestoreHoldFor(ctx, "sb-live"); h.State != RestoreHoldReleased || h.CloseReason != RestoreHoldReleasedPlaced || st.CellHeld("sb-live") {
+		t.Fatalf("after the recheck: %+v held=%v", h, st.CellHeld("sb-live"))
+	}
+	requireHold("sb-two", RestoreHoldOpen, RestoreHoldUnplaced)
+}
+
 func TestRestoreHoldsWithoutTheTable(t *testing.T) {
 	ctx := context.Background()
 	st := restoreHoldStore(t)
@@ -558,6 +696,9 @@ func TestRestoreHoldReadErrors(t *testing.T) {
 	}
 	if _, err := st.ReleaseRestoreHolds(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldReleasedPlaced}); err == nil {
 		t.Fatal("a closed store released a hold")
+	}
+	if _, err := st.ReleaseRestoreHoldsHeldAs(ctx, "gen-b", RestoreHoldUnproven, map[string]string{"sb-live": RestoreHoldReleasedPlaced}); err == nil {
+		t.Fatal("a closed store released a hold held as unproven")
 	}
 	if err := st.SetRestoreHoldReasons(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldUnplaced}); err == nil {
 		t.Fatal("a closed store set a reason")

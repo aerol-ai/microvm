@@ -640,6 +640,8 @@ func TestJailGateRm(t *testing.T) {
 	if JailRealizable() && os.Geteuid() == 0 {
 		t.Skip("root on linux can realize the jail")
 	}
+	// This tests the realize gate, not this host's fs.suid_dumpable.
+	stubJailDropSafe(t, nil)
 	chroot := filepath.Join(t.TempDir(), "g")
 	run := filepath.Join(chroot, JailRunDirName)
 	if len(filepath.Join(run, egressDenySocketName)) > 100 {

@@ -95,7 +95,6 @@ func (c *recheckCluster) placeBoth(p cluster.Placement) {
 // each of ids, opened under genB for the copy inc-<id>.
 func newRecheckHarness(t *testing.T, ids ...string) (*Service, *store.Store, *recordingRuntime, *recheckCluster) {
 	t.Helper()
-	ctx := context.Background()
 	rt := &recordingRuntime{}
 	svc, st, _ := newServiceRuntimeHarness(t, rt)
 	svc.cfg.EnableCluster = true
@@ -103,13 +102,21 @@ func newRecheckHarness(t *testing.T, ids ...string) (*Service, *store.Store, *re
 	svc.cfg.AuditDeletedGrace = time.Hour
 	c := newRecheckCluster()
 	svc.AttachCluster(c)
+	holdUnprovenRows(t, st, ids...)
+	return svc, st, rt, c
+}
+
+// holdUnprovenRows seeds a row for each id, older than the grace, and
+// holds it as unproven under genB. A restore hold (holdAfterReset) goes
+// first: a reset writes every open hold as pending.
+func holdUnprovenRows(t *testing.T, st *store.Store, ids ...string) {
+	t.Helper()
 	for _, id := range ids {
 		seedReplayRow(t, st, id, "inc-"+id, time.Now().Add(-2*time.Hour))
-		if opened, err := st.HoldUnprovenCopy(ctx, id, "inc-"+id, genB, time.Now()); !opened || err != nil {
+		if opened, err := st.HoldUnprovenCopy(context.Background(), id, "inc-"+id, genB, time.Now()); !opened || err != nil {
 			t.Fatalf("hold %s = %v, %v", id, opened, err)
 		}
 	}
-	return svc, st, rt, c
 }
 
 func copyOf(id, node, incarnationID string) cluster.Placement {
@@ -172,7 +179,13 @@ func TestRecheckUnprovenHoldsOutcomes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			svc, st, rt, c := newRecheckHarness(t, id)
+			// A restore hold is opened by a reset, and the release pass
+			// writes its reason only while it is pending (#2324).
+			held := []string{id}
+			if tc.reason != "" {
+				held = nil
+			}
+			svc, st, rt, c := newRecheckHarness(t, held...)
 			if tc.hint != nil {
 				c.hint[id] = *tc.hint
 			}
@@ -191,6 +204,7 @@ func TestRecheckUnprovenHoldsOutcomes(t *testing.T) {
 			wantReason := store.RestoreHoldUnproven
 			if tc.reason != "" {
 				wantReason = tc.reason
+				holdAfterReset(t, st, map[string]string{id: "inc-" + id})
 				if err := st.SetRestoreHoldReasons(ctx, genB, map[string]string{id: tc.reason}); err != nil {
 					t.Fatal(err)
 				}
@@ -281,10 +295,10 @@ func TestReconcileOwnershipRechecksUnprovenHolds(t *testing.T) {
 // counted once.
 func TestClosePlacedUnprovenHoldRechecksUnderTheLock(t *testing.T) {
 	ctx := context.Background()
-	svc, st, _, c := newRecheckHarness(t, "sb-1", "sb-2", "sb-3", "sb-4")
-	if err := st.SetRestoreHoldReasons(ctx, genB, map[string]string{"sb-4": store.RestoreHoldPending}); err != nil {
-		t.Fatal(err)
-	}
+	svc, st, _, c := newRecheckHarness(t)
+	// sb-4 is a restore hold, still pending, as a reset leaves it.
+	holdAfterReset(t, st, map[string]string{"sb-4": "inc-sb-4"})
+	holdUnprovenRows(t, st, "sb-1", "sb-2", "sb-3")
 	hold := func(id, incarnationID string) store.RestoreHold {
 		return store.RestoreHold{SandboxID: id, IncarnationID: incarnationID}
 	}
@@ -367,26 +381,113 @@ func TestClosePlacedUnprovenHoldRechecksUnderTheLock(t *testing.T) {
 	}
 }
 
+// TestClosePlacedUnprovenHoldLeavesAHoldGivenAnotherReason is #2296's
+// backstop: the close's release matches the reason. sandboxd never changes
+// an open hold's reason under the same cell id (#2345), so the test does
+// it by calling the store's ConfirmCellGenerationReset again under that
+// id, which writes every open hold as pending. A write that lands after
+// the close's re-read under the lock and before its release leaves the
+// hold open, held, with the new reason, and counts no
+// placed_same_incarnation release. The next close leaves it too: it is no
+// longer an unproven hold.
+func TestClosePlacedUnprovenHoldLeavesAHoldGivenAnotherReason(t *testing.T) {
+	ctx := context.Background()
+	svc, st, rt, c := newRecheckHarness(t, "sb-1")
+	hold := store.RestoreHold{SandboxID: "sb-1", IncarnationID: "inc-sb-1"}
+	here := copyOf("sb-1", "self", "inc-sb-1")
+	before := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced)
+	c.onSelf = func() {
+		if _, err := st.ConfirmCellGenerationReset(ctx, genB, "none", time.Now(), store.CellGenerationReset{Hold: true}); err != nil {
+			t.Error(err)
+		}
+	}
+	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold, here); done || err != nil {
+		t.Fatalf("a reason written after the re-read: done=%v err=%v", done, err)
+	}
+	c.onSelf = nil
+	requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldPending)
+	if !st.CellHeld("sb-1") {
+		t.Fatal("the hold is open, but the guard lets the row go")
+	}
+	if got := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced) - before; got != 0 {
+		t.Fatalf("a close that ended nothing counted %d", got)
+	}
+	if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold, here); done || err != nil {
+		t.Fatalf("the next close: done=%v err=%v", done, err)
+	}
+	requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldPending)
+	if _, err := st.Get(ctx, "sb-1"); err != nil || len(rt.destroyIDs) != 0 {
+		t.Fatalf("the close destroyed: row %v, runtime %v", err, rt.destroyIDs)
+	}
+}
+
+// TestClosePlacedUnprovenHoldEndsThoughTheReleasePassWrites is #2324: the
+// release pass writes reasons with no lifecycle lock, for holds it read as
+// pending. Its write that lands after the close's re-read and before its
+// release finds no pending hold, so the unproven hold keeps its reason
+// and the close ends it, counted once. Before #2324 the write landed, and
+// the hold then waited for the admin or the next reset.
+func TestClosePlacedUnprovenHoldEndsThoughTheReleasePassWrites(t *testing.T) {
+	for _, reason := range []string{store.RestoreHoldUnplaced, store.RestoreHoldPlacedElsewhere} {
+		t.Run(reason, func(t *testing.T) {
+			ctx := context.Background()
+			svc, st, rt, c := newRecheckHarness(t, "sb-1")
+			hold := store.RestoreHold{SandboxID: "sb-1", IncarnationID: "inc-sb-1"}
+			here := copyOf("sb-1", "self", "inc-sb-1")
+			before := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced)
+			c.onSelf = func() {
+				if err := st.SetRestoreHoldReasons(ctx, genB, map[string]string{"sb-1": reason}); err != nil {
+					t.Error(err)
+				}
+			}
+			if done, err := svc.closePlacedUnprovenHold(ctx, genB, hold, here); !done || err != nil {
+				t.Fatalf("a reason write after the re-read: done=%v err=%v", done, err)
+			}
+			c.onSelf = nil
+			requireHold(t, st, "sb-1", store.RestoreHoldReleased, store.RestoreHoldReleasedPlaced)
+			if st.CellHeld("sb-1") {
+				t.Fatal("the hold ended, but the guard still holds the row")
+			}
+			if got := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced) - before; got != 1 {
+				t.Fatalf("the close counted %d, want 1", got)
+			}
+			if _, err := st.Get(ctx, "sb-1"); err != nil || len(rt.destroyIDs) != 0 {
+				t.Fatalf("the close destroyed: row %v, runtime %v", err, rt.destroyIDs)
+			}
+		})
+	}
+}
+
 // TestRecheckUnprovenHoldsRereadsAfterTheStrictRead is why the strict read
 // may run before the lock (#2271): a step that lands after the batch's
 // strict read and before the close takes the lock leaves the hold as that
-// step made it. The re-read under the lock sees the change; the release
-// alone would not, since it matches only the sandbox id and the cell id.
-// The other hold in the batch still closes, and nothing is destroyed.
+// step made it. The re-read under the lock sees the change. The release
+// alone would not see every one: it matches the sandbox id, the cell id
+// and the reason (#2296), but not the lifetime, so a new lifetime of the
+// id, held again as unproven, would pass it.
+// The other hold in the batch still closes, unless the step changed it too
+// (a reset's confirm writes every open hold), and nothing is destroyed.
 func TestRecheckUnprovenHoldsRereadsAfterTheStrictRead(t *testing.T) {
 	cases := []struct {
 		name  string
 		step  func(ctx context.Context, st *store.Store) error
 		check func(t *testing.T, ctx context.Context, st *store.Store)
+		// both: the step changes sb-2's hold too, so it does not close.
+		both bool
 	}{
 		{
+			// The store's confirm called again under the same cell id, a
+			// test-only path (#2345): it writes every open hold.
 			name: "a reset's confirm writes it as pending",
 			step: func(ctx context.Context, st *store.Store) error {
-				return st.SetRestoreHoldReasons(ctx, genB, map[string]string{"sb-1": store.RestoreHoldPending})
+				_, err := st.ConfirmCellGenerationReset(ctx, genB, "none", time.Now(), store.CellGenerationReset{Hold: true})
+				return err
 			},
 			check: func(t *testing.T, _ context.Context, st *store.Store) {
 				requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldPending)
+				requireHold(t, st, "sb-2", store.RestoreHoldOpen, store.RestoreHoldPending)
 			},
+			both: true,
 		},
 		{
 			name: "the admin's keep",
@@ -449,9 +550,14 @@ func TestRecheckUnprovenHoldsRereadsAfterTheStrictRead(t *testing.T) {
 				t.Fatalf("%d strict reads, want 1", c.strictReads)
 			}
 			tc.check(t, ctx, st)
-			requireHold(t, st, "sb-2", store.RestoreHoldReleased, store.RestoreHoldReleasedPlaced)
-			if got := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced) - before; got != 1 {
-				t.Fatalf("released counted %d, want 1 (sb-2 only)", got)
+			want := int64(1)
+			if tc.both {
+				want = 0
+			} else {
+				requireHold(t, st, "sb-2", store.RestoreHoldReleased, store.RestoreHoldReleasedPlaced)
+			}
+			if got := expvarMapValue(restoreHoldsReleased, store.RestoreHoldReleasedPlaced) - before; got != want {
+				t.Fatalf("released counted %d, want %d (sb-2 only, unless the step changed it too)", got, want)
 			}
 			if len(rt.destroyIDs) != 0 {
 				t.Fatalf("the recheck destroyed %v", rt.destroyIDs)

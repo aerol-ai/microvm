@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"expvar"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/aerol-ai/microvm/pkg/egresspolicy"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
@@ -423,13 +425,34 @@ func (s *Supervisor) SpawnCount(sandboxID string) int {
 	return st.spawnCount
 }
 
-// Stop terminates the worker for sandboxID. It also ends a quarantine:
-// the next Ensure starts a new worker.
+// workerStopGrace is how long Stop lets a worker drain after SIGTERM
+// before SIGKILL (#2315). The drain is one append and one fsync of what
+// the worker holds in memory: at most its spill queue (4096 records,
+// about 3 MB), a few milliseconds on a working disk. It never waits on
+// the network. 250 ms covers that with room for a slow fsync, and keeps a
+// stuck worker's stop, and every caller waiting on it (a delete, a
+// checkpoint's stop, the warm pool), short. A worker that has not exited
+// by then is killed as before, and its unwritten records are the gap
+// #2335 marks.
+const workerStopGrace = 250 * time.Millisecond
+
+// workerStopKilled counts stops that had to SIGKILL a worker after the
+// grace: each may have lost records the worker still held.
+var workerStopKilled = expvar.NewInt("aerolvm_wasm_worker_stop_killed_total")
+
+// Stop terminates the worker for sandboxID: SIGTERM, so it can write the
+// egress records it holds, then SIGKILL after workerStopGrace. A
+// quarantined worker is killed at once: it broke the protocol and gets no
+// grace. Stop also ends a quarantine: the next Ensure starts a new worker.
 func (s *Supervisor) Stop(sandboxID string) error {
 	s.mu.Lock()
 	st, ok := s.slots[sandboxID]
+	grace := workerStopGrace
 	if ok {
 		delete(s.slots, sandboxID)
+		if st.quarantined {
+			grace = 0
+		}
 	}
 	s.mu.Unlock()
 	if !ok {
@@ -437,24 +460,53 @@ func (s *Supervisor) Stop(sandboxID string) error {
 	}
 	defer quarantined.Delete(st.socketPath)
 	st.closeReady()
-	if st.proc != nil {
-		if err := st.proc.Signal(syscall.SIGKILL); err != nil && !errors.Is(err, hostproc.ErrGone) {
-			return err
-		}
-		<-st.done
-		st.removeSpill()
+	var signal func(syscall.Signal) error
+	switch {
+	case st.proc != nil:
+		signal = st.proc.Signal
+	case st.cmd != nil && st.cmd.Process != nil:
+		signal = func(sig syscall.Signal) error { return st.cmd.Process.Signal(sig) }
+	default:
 		return nil
 	}
-	if st.cmd == nil || st.cmd.Process == nil {
-		return nil
-	}
-	// Already gone (a quarantine killed it): wait for its watch all the same.
-	if err := st.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	if err := endWorker(signal, st.done, grace); err != nil {
 		return err
 	}
-	<-st.done
 	st.removeSpill()
 	return nil
+}
+
+// endWorker sends SIGTERM, waits up to grace for the worker to exit, then
+// sends SIGKILL; it returns once the worker's watch has seen the exit. A
+// worker already gone (a quarantine killed it) is waited for all the same.
+// With no grace it sends SIGKILL alone.
+func endWorker(signal func(syscall.Signal) error, done <-chan struct{}, grace time.Duration) error {
+	if grace > 0 {
+		err := signal(syscall.SIGTERM)
+		if err == nil || workerGone(err) {
+			t := time.NewTimer(grace)
+			defer t.Stop()
+			select {
+			case <-done:
+				return nil
+			case <-t.C:
+			}
+			workerStopKilled.Add(1)
+		}
+		// A SIGTERM that could not be sent falls through to SIGKILL, which
+		// reports the error if it fails too.
+	}
+	if err := signal(syscall.SIGKILL); err != nil && !workerGone(err) {
+		return err
+	}
+	<-done
+	return nil
+}
+
+// workerGone reports whether a signal failed only because the worker had
+// already exited.
+func workerGone(err error) bool {
+	return errors.Is(err, hostproc.ErrGone) || errors.Is(err, os.ErrProcessDone)
 }
 
 // quarantine kills the worker at path, if this supervisor runs it, and

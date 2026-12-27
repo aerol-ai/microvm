@@ -116,7 +116,7 @@ var supportSettings = map[string]settingRule{
 	"SB_CONTAINER_PRIVILEGED":    isBool,
 	"SB_NODE_ROLE":               listOf("server", "worker", "ingress", "mixed"),
 	"SB_PRIVILEGE_MODE":          oneOf("single", "split"),
-	"SB_LOG_LEVEL":               isSet, // read into a field nothing uses; any word goes
+	"SB_LOG_LEVEL":               isSet, // any word boots (an unknown one logs at info), so a wrong one may be anything pasted
 	"SB_NETRULES_BACKEND":        oneOf("netlink", "exec"),
 	"SB_UPGRADE_DRIVER":          oneOf("operator"),
 	"SB_REMOTE_UPGRADE":          isBool,
@@ -449,6 +449,8 @@ var supportEventReasons = supportWords(
 	// The orchestrator sub-CA's renewal (subca_renewal.go).
 	"SubCANodeCertsReissued", "SubCARenewalByHand", "SubCARenewalMoved", "SubCARenewalNeedsSigning", "SubCARenewalOvertaken",
 	"SubCARenewalRefused", "SubCARenewalRequested", "SubCARenewalSigned", "SubCARenewalWaits", "SubCARenewed",
+	// The sub-CA's first issue on a control-only cell (subca_issue.go).
+	"SubCAIssueByHand", "SubCAIssueCSRPublished", "SubCAIssueKeyMade", "SubCAIssueRefused", "SubCAIssueWaits", "SubCAIssued",
 	// The enrollment credential's renewal (credential_renewal.go), and the
 	// operator's copy of it (credential_copy.go).
 	"EnrollmentCredentialRenewed", "EnrollmentCredentialRenewalFailed", "EnrollmentCredentialRenewalRefused",

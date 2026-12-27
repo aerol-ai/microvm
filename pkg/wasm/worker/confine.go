@@ -289,9 +289,10 @@ var ErrNoSpillRoot = errors.New("no worker audit spill folder (SB_AUDIT_SPILL_DI
 // and cannot open the one above. (Workers are also not dumpable, so none
 // can take another's descriptors through /proc.)
 //
-// A folder there that is not this sandboxd's, such as one privilege mode
-// single gave the worker's user before the node switched to split, is
-// refused, never taken over (#2274).
+// A folder there that is not this sandboxd's is refused, never taken
+// over. Privilege mode single gives each folder to the worker's user; on a
+// VM switched to split, the agent-folders walk gives such a folder this
+// layout before sandboxd starts (internal/rootd shareWasmSpill, #2274).
 func SharedSpillFolder(label string, gid int) error {
 	root := strings.TrimSpace(os.Getenv(spillEnv))
 	if root == "" {
@@ -325,21 +326,27 @@ func SharedSpillFolder(label string, gid int) error {
 
 // RemoveSpillFolder removes a worker's own spill folder once the worker is
 // gone. Records still in it stay for the drain: the folder is renamed
-// (auditlog.WorkerSpillRetiredPrefix) and the drain removes it after.
+// (auditlog.WorkerSpillRetiredPrefix) and the drain removes it after. So is
+// a folder that holds anything else the worker left: the drain empties it
+// (internal/service removeRetiredSpill), and this never walks a folder the
+// worker wrote.
 func RemoveSpillFolder(label string) {
 	root := strings.TrimSpace(os.Getenv(spillEnv))
 	if root == "" || !validSpillLabel(label) {
 		return
 	}
 	dir := filepath.Join(root, label)
+	retired := filepath.Join(root, auditlog.WorkerSpillRetiredPrefix+label)
 	if _, err := os.Lstat(filepath.Join(dir, auditlog.SpillFileName)); err == nil {
-		_ = os.Rename(dir, filepath.Join(root, auditlog.WorkerSpillRetiredPrefix+label))
+		_ = os.Rename(dir, retired)
 		return
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return
 	}
 	_ = os.Remove(filepath.Join(dir, auditlog.LockFileName))
-	_ = os.Remove(dir)
+	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		_ = os.Rename(dir, retired)
+	}
 }
 
 // PrecompileFlag runs sandboxd as the trusted compile step
@@ -395,6 +402,9 @@ type workerServer interface {
 	// prepare builds what the worker reads before it drops: the dial
 	// mediator, which reads the operator file and its credentials.
 	prepare()
+	// refuseEgress makes the mediator refuse every new connection: the
+	// worker is stopping (stop.go).
+	refuseEgress()
 }
 
 func (s *Server) prepare() {
@@ -433,6 +443,7 @@ func runWorker(socketPath string, srv workerServer) error {
 	defer srv.close()
 	openWorkerDirs()
 	srv.prepare()
+	defer watchStopSignal(srv)()
 	if err := confineFromEnv(); err != nil {
 		return err
 	}

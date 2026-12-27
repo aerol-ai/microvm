@@ -43,10 +43,15 @@ func TestEdgeReportLoadBalancerAddresses(t *testing.T) {
 		// lookups, when set, is how many lookups the DNS answered.
 		lookups int
 	}{
-		// Azure and GKE publish IP addresses: they go as they are, and
-		// nothing is looked up.
+		// Azure and GKE publish IP addresses: they go in their plain
+		// form, and nothing is looked up.
 		{name: "GKE: an IP", ingress: []corev1.LoadBalancerIngress{{IP: "34.120.7.10"}}, ok: true, want: []string{"34.120.7.10"}},
 		{name: "Azure: IPv4 and IPv6", ingress: []corev1.LoadBalancerIngress{{IP: "20.51.1.2"}, {IP: "2603:1030::7"}, {IP: "20.51.1.2"}}, ok: true, want: []string{"20.51.1.2", "2603:1030::7"}},
+		// One address written two ways takes one slot, as on the NLB
+		// path (#2311).
+		{name: "one address written two ways", ingress: []corev1.LoadBalancerIngress{{IP: "3.4.5.6"}, {IP: "::ffff:3.4.5.6"}}, ok: true, want: []string{"3.4.5.6"}},
+		{name: "IPv6 in capitals and in long form", ingress: []corev1.LoadBalancerIngress{{IP: "2603:1030::A"}, {IP: "2603:1030:0:0::a"}}, ok: true, want: []string{"2603:1030::a"}},
+		{name: "an IP that does not parse", ingress: []corev1.LoadBalancerIngress{{IP: "3.4.5"}}, ok: true, want: []string{"3.4.5"}},
 		{name: "a name under no AWS domain", ingress: []corev1.LoadBalancerIngress{{Hostname: "lb.example.net"}}, ok: true, want: []string{"lb.example.net"}},
 		// A host name goes after the addresses, even one that string
 		// order puts first (#2234).

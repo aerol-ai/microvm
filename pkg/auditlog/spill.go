@@ -36,7 +36,28 @@ const (
 	// gone but its records are not drained yet: the drain removes the
 	// folder when it has taken them, and no new worker gets that name.
 	WorkerSpillRetiredPrefix = "gone-"
+	// WorkerSpillMaxBytes caps one WASM worker's spill file. A worker spills
+	// only while it cannot post to sandboxd's ingest, and nothing else bounds
+	// the file on the data disk. The worker stops appending at the cap and
+	// counts what it holds back as drops, owed as one gap marker once the
+	// drain has taken the file (SpillFile.MaxBytes). The drain does not read
+	// a worker segment over the cap, so a worker that ignores it gets one
+	// gap, not its records chained. At a few hundred bytes a record this is
+	// thousands of records, well past what the per-sandbox egress budget
+	// keeps of one segment (it admits a burst, then the rate).
+	WorkerSpillMaxBytes = 4 << 20
 )
+
+// ErrSpillFull: the batch would take the spill file past SpillFile.MaxBytes.
+// Nothing of it was written.
+var ErrSpillFull = errors.New("audit spill file is full")
+
+// statSpill sizes the open spill file for the cap (a test makes it fail).
+var statSpill = (*os.File).Stat
+
+// syncSpill makes an append durable before it returns: a WASM worker's
+// last write before its exit relies on it (#2315). A test counts it.
+var syncSpill = (*os.File).Sync
 
 // ErrNoSpillPath reports a SpillFile with no destination.
 var ErrNoSpillPath = errors.New("audit spill path is unset")
@@ -105,6 +126,11 @@ type SpillFile struct {
 	// runs as sandboxd, which is not the worker's user but is in its
 	// group, and must read both (pkg/wasm/worker newWorkerEgressSpiller).
 	Mode fs.FileMode
+	// MaxBytes, when above zero, is how large the file may grow: a batch
+	// that would take it past is refused whole with ErrSpillFull. Checked
+	// under the lock the drain takes to move the file, so the size is the
+	// file's, not a stale one. The daemon's own spill has no cap.
+	MaxBytes int64
 }
 
 // mode is the mode new files get.
@@ -184,17 +210,46 @@ func (s SpillFile) AppendRecords(records []SpillRecord) error {
 		if err != nil {
 			return err
 		}
+		if s.MaxBytes > 0 {
+			// A file it cannot size is not written to: the cap would be a
+			// guess.
+			st, err := statSpill(f)
+			if err != nil {
+				_ = f.Close()
+				return err
+			}
+			if st.Size()+int64(len(buf)) > s.MaxBytes {
+				_ = f.Close()
+				return ErrSpillFull
+			}
+		}
 		if _, err := f.Write(buf); err != nil {
 			_ = f.Close()
 			return err
 		}
-		if err := f.Sync(); err != nil {
+		if err := syncSpill(f); err != nil {
 			_ = f.Close()
 			return err
 		}
 		return f.Close()
 	})
 }
+
+// Why records were lost, on a gap marker. A reader of the chain sees one of
+// these as the marker's reason.
+const (
+	// LossOverflow: a queue was full.
+	LossOverflow = "overflow"
+	// LossSpillWriteFailed: the spill file could not be written, or records
+	// queued for it while it could not (#2290).
+	LossSpillWriteFailed = "spill_write_failed"
+	// LossWorkerStopped: records a stopping WASM worker could not hand to
+	// its last write in time (#2315): a poster had taken them off its
+	// queue but not handed them on when the drain stopped waiting. The
+	// worker counts them in that last write, under no sandbox (it cannot
+	// tell theirs), so the drain files the marker as a gap.
+	LossWorkerStopped = "worker_stopped"
+)
 
 // GapMarker is the record that stands in for dropped events: one marker
 // per flush, carrying the count, so overflow costs the writer one line
@@ -204,9 +259,22 @@ func GapMarker(node string, dropped int64, now time.Time) Event {
 		Time:    now,
 		Actor:   node,
 		Result:  "gap",
-		Reason:  "overflow",
+		Reason:  LossOverflow,
 		NodeID:  node,
 		Kind:    "gap",
 		Dropped: dropped,
 	}
+}
+
+// LossMarker is GapMarker with the reason, and the sandbox the lost records
+// were for when they named one. On a spill line it goes with that
+// sandbox's capability: the drain trusts the capability, not this name,
+// and files the loss under the sandbox only when the capability verifies.
+func LossMarker(node, sandboxID, reason string, dropped int64, now time.Time) Event {
+	ev := GapMarker(node, dropped, now)
+	ev.SandboxID = sandboxID
+	if reason != "" {
+		ev.Reason = reason
+	}
+	return ev
 }

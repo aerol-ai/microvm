@@ -26,6 +26,13 @@ func edgeAnswer(status int, code string) error {
 	return statusError{status: status, message: string(b)}
 }
 
+// markedAnswer is an answer with route as the route's mark: the route
+// writes InternalEdgeStatePath.
+func markedAnswer(status int, code, route string) error {
+	b, _ := json.Marshal(edgeRefusal{ErrorBody: edgedns.ErrorBody{Error: code, Reason: "why"}, Route: route})
+	return statusError{status: status, message: string(b)}
+}
+
 // The gateway's loop: it sends when the file changes, when the view names
 // a new leader, and when its wait is over; it sends to the leader only,
 // the report alone; and /health shows each outcome for the file it read.
@@ -33,13 +40,14 @@ func TestEdgeReporterStep(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "report.json")
 	var (
 		leader = ""
+		term   uint64
 		answer error
 		sent   []string
 		logs   bytes.Buffer
 	)
 	r := &edgeReporter{
 		path:   path,
-		leader: func() string { return leader },
+		leader: func() (string, uint64) { return leader, term },
 		servers: func() []Member {
 			return []Member{{NodeID: "orch-1", InternalURL: linkInternalURL("orch-1")}, {NodeID: "orch-2", InternalURL: linkInternalURL("orch-2")}}
 		},
@@ -73,6 +81,17 @@ func TestEdgeReporterStep(t *testing.T) {
 		{name: "a leader the view does not list", advance: time.Second, edit: func() { leader = "orch-9" }, state: edgedns.GatewayReportFailed, code: edgedns.GatewayCodeNoLeader, report: gwReport},
 		{name: "the leader in view", advance: time.Second, edit: func() { leader = "orch-1" }, to: "orch-1", state: edgedns.GatewayReportTaken, report: gwReport},
 		{name: "unchanged, a poll later", advance: 5 * time.Second, state: edgedns.GatewayReportTaken, report: gwReport},
+		// The same server leading in a new term holds no report (#2311).
+		{name: "the same leader, a new term", advance: time.Second, edit: func() { term = 7 }, to: "orch-1", state: edgedns.GatewayReportTaken, report: gwReport},
+		{name: "the same term, a poll later", advance: 5 * time.Second, state: edgedns.GatewayReportTaken, report: gwReport},
+		// An answer without the term (a server from before) is no new term,
+		// and neither is the term seen before it.
+		{name: "an answer without the term", advance: 5 * time.Second, edit: func() { term = 0 }, state: edgedns.GatewayReportTaken, report: gwReport},
+		{name: "the term again", advance: 5 * time.Second, edit: func() { term = 7 }, state: edgedns.GatewayReportTaken, report: gwReport},
+		{name: "the next term", advance: time.Second, edit: func() { term = 8 }, to: "orch-1", state: edgedns.GatewayReportTaken, report: gwReport},
+		// A cell restored from a backup can come back in a lower term: any
+		// other term holds no report either.
+		{name: "a lower term, after a restore", advance: time.Second, edit: func() { term = 3 }, to: "orch-1", state: edgedns.GatewayReportTaken, report: gwReport},
 		// The leader blinks out of view: the outcome stays, nothing goes.
 		{name: "no leader for a moment", advance: time.Second, edit: func() { leader = "" }, state: edgedns.GatewayReportTaken, report: gwReport},
 		{name: "unchanged, edgeReportEvery later", advance: edgeReportEvery, edit: func() { leader = "orch-1" }, to: "orch-1", state: edgedns.GatewayReportTaken, report: gwReport},
@@ -93,6 +112,12 @@ func TestEdgeReporterStep(t *testing.T) {
 			state: edgedns.GatewayReportFailed, code: edgedns.GatewayCodeNoRoute, report: other},
 		{name: "no route: not again before edgeReportIdle", advance: edgeReportEvery, state: edgedns.GatewayReportFailed, code: edgedns.GatewayCodeNoRoute, report: other},
 		{name: "no route: again after it", advance: edgeReportIdle, to: "orch-1", state: edgedns.GatewayReportTaken, report: other},
+		// A file from before the operator's last change (#2311): the same
+		// file waits edgeReportEvery, and the new one goes at once.
+		{name: "stale", advance: time.Second, edit: func() { write(gwReport) }, answer: edgeAnswer(http.StatusConflict, edgedns.ErrCodeStaleReport), to: "orch-1",
+			state: edgedns.GatewayReportFailed, code: edgedns.ErrCodeStaleReport, report: gwReport},
+		{name: "stale: not again after edgeReportRetry", advance: edgeReportRetry, state: edgedns.GatewayReportFailed, code: edgedns.ErrCodeStaleReport, report: gwReport},
+		{name: "stale: the new file at once", advance: time.Second, edit: func() { write(other) }, to: "orch-1", state: edgedns.GatewayReportTaken, report: other},
 		{name: "a file that is not a report", advance: time.Second, edit: func() { write("{") }, state: edgedns.GatewayReportBadFile, code: edgedns.GatewayCodeNotAReport, report: "{"},
 		{name: "a file over the cap", advance: time.Second, edit: func() { write(strings.Repeat(" ", edgedns.MaxReportFileBytes+1)) },
 			state: edgedns.GatewayReportBadFile, code: edgedns.GatewayCodeTooLarge, report: strings.Repeat(" ", edgedns.MaxReportFileBytes+1)},
@@ -149,7 +174,7 @@ func TestEdgeReporterQuietPaths(t *testing.T) {
 	}
 	var logs bytes.Buffer
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &edgeReporter{path: path, leader: func() string { return "orch-1" },
+	r := &edgeReporter{path: path, leader: func() (string, uint64) { return "orch-1", 0 },
 		servers: func() []Member { return []Member{{NodeID: "orch-1"}} },
 		send: func(context.Context, Member, []byte) error {
 			cancel()
@@ -199,9 +224,37 @@ func TestEdgeReportOutcome(t *testing.T) {
 		{"invalid", edgeAnswer(http.StatusBadRequest, edgedns.ErrCodeInvalidReport), edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, edgeReportEvery},
 		{"rate limited", edgeAnswer(http.StatusTooManyRequests, edgedns.ErrCodeRateLimited), edgedns.GatewayReportFailed, edgedns.ErrCodeRateLimited, edgeReportRetry},
 		{"the cell's own failure", edgeAnswer(http.StatusInternalServerError, "internal"), edgedns.GatewayReportFailed, "internal", edgeReportRetry},
+		// The leader holds a newer report: this gateway's file is behind.
+		{"stale", edgeAnswer(http.StatusConflict, edgedns.ErrCodeStaleReport), edgedns.GatewayReportFailed, edgedns.ErrCodeStaleReport, edgeReportEvery},
+		// A hop's JSON "error" in words, not one of the route's codes: only
+		// the status shows (#2311).
+		{"a hop's words, 4xx", edgeAnswer(http.StatusForbidden, "the gateway is not allowed here"), edgedns.GatewayReportFailed, "http_403", edgeReportRetry},
+		{"a hop's words, 5xx", edgeAnswer(http.StatusBadGateway, "upstream connect error"), edgedns.GatewayReportFailed, "http_502", edgeReportRetry},
 		// The peer check's words, not the route's: only the status shows.
 		{"the peer check", statusError{status: http.StatusForbidden, message: "cluster peer not in membership"}, edgedns.GatewayReportFailed, "http_403", edgeReportRetry},
 		{"wrapped", fmt.Errorf("hop: %w", edgeAnswer(http.StatusBadRequest, edgedns.ErrCodeInvalidReport)), edgedns.GatewayReportRefused, edgedns.ErrCodeInvalidReport, edgeReportEvery},
+		// A code this gateway does not know, from the route's own answer:
+		// a newer cell's. It shows, and its status says how soon it goes
+		// again (#2321).
+		{"a newer cell's refusal", markedAnswer(http.StatusConflict, "a_newer_refusal", InternalEdgeStatePath), edgedns.GatewayReportRefused, "a_newer_refusal", edgeReportEvery},
+		{"a newer cell's 4xx", markedAnswer(http.StatusForbidden, "not_this_cell", InternalEdgeStatePath), edgedns.GatewayReportRefused, "not_this_cell", edgeReportEvery},
+		{"a newer cell's 429", markedAnswer(http.StatusTooManyRequests, "busy", InternalEdgeStatePath), edgedns.GatewayReportFailed, "busy", edgeReportRetry},
+		{"a newer cell's 503", markedAnswer(http.StatusServiceUnavailable, "draining", InternalEdgeStatePath), edgedns.GatewayReportFailed, "draining", edgeReportRetry},
+		{"marked, the longest", markedAnswer(http.StatusConflict, strings.Repeat("a_z", edgeCodeMax/3)+"az", InternalEdgeStatePath), edgedns.GatewayReportRefused, strings.Repeat("a_z", edgeCodeMax/3) + "az", edgeReportEvery},
+		{"marked, one letter", markedAnswer(http.StatusConflict, "z", InternalEdgeStatePath), edgedns.GatewayReportRefused, "z", edgeReportEvery},
+		{"a known code, marked", markedAnswer(http.StatusConflict, edgedns.ErrCodeNoRecordedDomain, InternalEdgeStatePath), edgedns.GatewayReportRefused, edgedns.ErrCodeNoRecordedDomain, edgeReportIdle},
+		// The mark shows a code, never words.
+		{"marked, too long", markedAnswer(http.StatusConflict, strings.Repeat("a", edgeCodeMax+1), InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, words", markedAnswer(http.StatusConflict, "the gateway is not allowed", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, upper case", markedAnswer(http.StatusConflict, "Not_Allowed", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, a dash", markedAnswer(http.StatusConflict, "not-allowed", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, a digit", markedAnswer(http.StatusConflict, "code1", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, the byte before a", markedAnswer(http.StatusConflict, "a`b", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, the byte after z", markedAnswer(http.StatusConflict, "a{b", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"marked, no code", markedAnswer(http.StatusConflict, "", InternalEdgeStatePath), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		// Another route's mark, or none, is not the route's answer.
+		{"another route's mark", markedAnswer(http.StatusConflict, "a_newer_refusal", "/internal/other"), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
+		{"no mark", edgeAnswer(http.StatusConflict, "a_newer_refusal"), edgedns.GatewayReportFailed, "http_409", edgeReportRetry},
 	} {
 		state, code, wait := edgeReportOutcome(tc.err)
 		if state != tc.state || code != tc.code || wait != tc.wait {
@@ -251,7 +304,7 @@ func TestEdgeReporterRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	sends := make(chan struct{}, 16)
-	r := &edgeReporter{path: path, leader: func() string { return "orch-1" },
+	r := &edgeReporter{path: path, leader: func() (string, uint64) { return "orch-1", 0 },
 		servers: func() []Member { return []Member{{NodeID: "orch-1"}} },
 		send: func(context.Context, Member, []byte) error {
 			sends <- struct{}{}

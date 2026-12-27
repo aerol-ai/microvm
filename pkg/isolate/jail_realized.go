@@ -3,7 +3,17 @@ package isolate
 import (
 	"errors"
 	"syscall"
+
+	"github.com/aerol-ai/microvm/pkg/hostproc"
 )
+
+// jailDropSafe is hostproc.CheckDropSafe; tests stand one in. A jailed
+// workerd takes fs.suid_dumpable as its dumpability for its whole life
+// (jailWorkerdMode), so the sysctl is read at each spawn, not only at
+// sandboxd's boot: Host.Start reads it before it builds anything, so a
+// refused start names the fix, and the shim reads it again just before its
+// chroot hides /proc/sys.
+var jailDropSafe = hostproc.CheckDropSafe
 
 // jailRealized is what applyJail set up for one group process and what Stop
 // must undo once the process is gone.

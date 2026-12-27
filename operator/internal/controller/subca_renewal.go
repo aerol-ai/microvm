@@ -599,8 +599,19 @@ func (r *ClusterReconciler) reissue(ctx context.Context, c *v1.AerolCluster, nam
 // name, path length and key usages. It copies name limits too, should the
 // sub-CA have any: none in BYOC (option A), but the renewal never widens.
 func renewalCSR(sub *x509.Certificate, key crypto.Signer) (string, error) {
-	tmpl := &x509.CertificateRequest{RawSubject: sub.RawSubject}
-	for _, ext := range sub.Extensions {
+	return subCACSR(sub, key)
+}
+
+// subCACSR is the one builder of the orchestrator sub-CA's CSRs: every
+// renewal's, and the first issue's (subca_issue.go). The CSR is on key and
+// asks for shape's name and the limits shape carries (subCACopiedExtensions),
+// byte for byte, and nothing else. A renewal's shape is the current sub-CA,
+// so it never asks for more than that one has. The first issue's is
+// firstSubCAShape, so a renewal of a sub-CA signed as asked asks for what
+// the first CSR asked.
+func subCACSR(shape *x509.Certificate, key crypto.Signer) (string, error) {
+	tmpl := &x509.CertificateRequest{RawSubject: shape.RawSubject}
+	for _, ext := range shape.Extensions {
 		for _, id := range subCACopiedExtensions {
 			if ext.Id.Equal(id) {
 				tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, ext)
@@ -609,7 +620,7 @@ func renewalCSR(sub *x509.Certificate, key crypto.Signer) (string, error) {
 	}
 	der, err := x509.CreateCertificateRequest(rand.Reader, tmpl, key)
 	if err != nil {
-		return "", fmt.Errorf("make the renewal CSR: %w", err)
+		return "", fmt.Errorf("make the sub-CA's CSR: %w", err)
 	}
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})), nil
 }

@@ -440,6 +440,34 @@ func TestConfinePrivateSpillFolder(t *testing.T) {
 	if _, err := os.Stat(want); !os.IsNotExist(err) {
 		t.Fatalf("drained folder kept: %v", err)
 	}
+	// Anything else the worker left keeps the folder from emptying: it is
+	// retired all the same, for the drain to empty, never walked here.
+	beta := filepath.Join(root, "sb-beta")
+	if err := os.MkdirAll(filepath.Join(beta, "left"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(beta, "secrets.jsonl.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	RemoveSpillFolder("sb-beta")
+	if _, err := os.Stat(filepath.Join(root, "gone-sb-beta", "left")); err != nil {
+		t.Fatalf("a folder with leftovers was not retired: %v", err)
+	}
+	if _, err := os.Stat(beta); !os.IsNotExist(err) {
+		t.Fatalf("the live name stayed: %v", err)
+	}
+	// A name that is not a folder there is left alone.
+	notFolder := filepath.Join(root, "sb-gamma")
+	if err := os.WriteFile(notFolder, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	RemoveSpillFolder("sb-gamma")
+	if _, err := os.Stat(notFolder); err != nil {
+		t.Fatalf("a file under a folder's name was touched: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "gone-sb-gamma")); !os.IsNotExist(err) {
+		t.Fatalf("a file under a folder's name was retired: %v", err)
+	}
 	t.Setenv(spillEnv, "")
 	RemoveSpillFolder("sb-alpha") // no spill root: nothing to do
 }

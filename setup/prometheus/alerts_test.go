@@ -242,6 +242,9 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdIdentityHelmChangeRefused":   "warning",
 		// An operator's break-glass reset of a node's identity floor (#2228).
 		"SandboxdIdentityFloorReset": "critical",
+		// A worker's floor file it could not read or write (#2326). The
+		// key-custody owners may raise it.
+		"SandboxdIdentityFloorFileErrors": "warning",
 		// Tokens made at a gateway (Phase 4i part 3b).
 		"SandboxdGatewayTokenCreateLimit": "warning",
 		"SandboxdGatewayRevokedListFull":  "critical",
@@ -582,4 +585,14 @@ func githubAnchor(heading string) string {
 // not fire. Same tools rule as TestRootHelperRefusalAlertFires.
 func TestIdentityFloorResetAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-identity-floor-reset.test.yaml")
+}
+
+// TestIdentityFloorFileErrorsAlertFires runs promtool's unit tests for
+// SandboxdIdentityFloorFileErrors (testdata/sandboxd-identity-floor-file-errors.test.yaml,
+// #2326), on the setup rule and on the chart's copy: a worker's first
+// floor file error fires (a series born at 1), a later one fires again,
+// each key on its own, and a restart that drops the counter does not
+// fire. Same tools rule as TestRootHelperRefusalAlertFires.
+func TestIdentityFloorFileErrorsAlertFires(t *testing.T) {
+	promtoolOnSetupAndChart(t, "sandboxd-identity-floor-file-errors.test.yaml")
 }

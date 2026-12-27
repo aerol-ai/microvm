@@ -665,3 +665,88 @@ func nonEmptyLines(s string) []string {
 	}
 	return out
 }
+
+// A durable write that fails tells whether its rename landed (#2299):
+// before the rename the file is as it was and no temp file is left; after
+// it, the file holds the new bytes and the error wraps
+// errRenamedNotSynced and its cause.
+func TestWriteFileAtomicDurableTellsTheRenameApart(t *testing.T) {
+	cause := errors.New("the folder's fsync failed")
+	for _, tc := range []struct {
+		name string
+		// setup makes the folder and returns the file's path in it, and
+		// what undoes it before the checks.
+		setup   func(t *testing.T) (string, func())
+		syncDir func(*os.File) error
+		renamed bool // the file holds the new bytes
+		err     error
+	}{
+		{name: "written", setup: oldFile, renamed: true},
+		{name: "the folder's fsync fails", setup: oldFile, syncDir: func(*os.File) error { return cause }, renamed: true, err: cause},
+		{name: "the folder cannot be opened after the rename", setup: func(t *testing.T) (string, func()) {
+			if os.Geteuid() == 0 {
+				t.Skip("root opens a folder it may not read")
+			}
+			path, _ := oldFile(t)
+			dir := filepath.Dir(path)
+			// Write and search, no read: the temp file and the rename
+			// work, the open of the folder for its fsync does not.
+			if err := os.Chmod(dir, 0o300); err != nil {
+				t.Fatal(err)
+			}
+			undo := func() { _ = os.Chmod(dir, 0o700) }
+			t.Cleanup(undo)
+			return path, undo
+		}, renamed: true, err: os.ErrPermission},
+		{name: "the temp file cannot be made", setup: func(t *testing.T) (string, func()) {
+			return filepath.Join(t.TempDir(), "gone", "floor.json"), func() {}
+		}, err: os.ErrNotExist},
+		{name: "the rename fails", setup: func(t *testing.T) (string, func()) {
+			// A folder that is not empty at the path: no rename over it.
+			path := filepath.Join(t.TempDir(), "floor.json")
+			if err := os.MkdirAll(filepath.Join(path, "in"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			return path, func() {}
+		}, syncDir: func(*os.File) error { return cause }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, undo := tc.setup(t)
+			err := writeFileAtomicDurableSync(path, []byte("new\n"), 0o600, tc.syncDir)
+			undo()
+			if tc.err == nil && !tc.renamed {
+				tc.err = errors.New("any")
+			}
+			switch {
+			case tc.err == nil && err != nil:
+				t.Fatalf("err = %v", err)
+			case tc.err != nil && err == nil:
+				t.Fatal("no error")
+			case errors.Is(err, errRenamedNotSynced) != (tc.renamed && tc.err != nil):
+				t.Fatalf("err = %v: after the rename %v, want %v", err, errors.Is(err, errRenamedNotSynced), tc.renamed && tc.err != nil)
+			case tc.renamed && tc.err != nil && !errors.Is(err, tc.err):
+				t.Fatalf("err = %v does not wrap %v", err, tc.err)
+			}
+			raw, _ := os.ReadFile(path)
+			if got := string(raw) == "new\n"; got != tc.renamed {
+				t.Fatalf("the file holds %q", raw)
+			}
+			if ents, _ := os.ReadDir(filepath.Dir(path)); len(ents) > 1 {
+				t.Fatalf("left in the folder: %v", ents)
+			}
+		})
+	}
+	if err := writeFileAtomicDurable(filepath.Join(t.TempDir(), "plain"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("the plain write: %v", err)
+	}
+}
+
+// oldFile is a file holding "old\n" in a folder of its own.
+func oldFile(t *testing.T) (string, func()) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "floor.json")
+	if err := os.WriteFile(path, []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path, func() {}
+}

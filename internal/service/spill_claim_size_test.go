@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"strconv"
 	"strings"
@@ -10,14 +11,26 @@ import (
 	"time"
 )
 
-// auditLines counts the records chained into the audit log.
-func auditLines(t *testing.T, s *fileAuditSink) int {
+// spillLinesChained is how many spill lines the records in the audit log
+// stand for. These tests spill only gap lines of dropped 1, and back-to-back
+// gap lines are chained as one gap whose dropped is their sum
+// (spillGapRun), so the sum of dropped counts the lines the drain read; a
+// line cut at the claim's end is one malformed gap of dropped 1.
+func spillLinesChained(t *testing.T, s *fileAuditSink) int {
 	t.Helper()
 	out, err := os.ReadFile(s.path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return strings.Count(string(out), "\n")
+	n := 0
+	for _, line := range nonEmptyLines(string(out)) {
+		var ev SecretAuditEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatal(err)
+		}
+		n += int(ev.Dropped)
+	}
+	return n
 }
 
 // A worker that kept its handle on its spill segment can still write to it
@@ -105,8 +118,8 @@ func TestDrainStopsAtClaimedSize(t *testing.T) {
 	}
 	// +1: a line cut by the claim's end is chained as one gap record.
 	limit := 2000 + int(inClaim/int64(len(lateLine))) + 1
-	if got := auditLines(t, s); got < 2000 || got > limit {
-		t.Fatalf("%d records chained, want 2000 to %d: the drain chained past the size kept at the claim (claim %d bytes, %d MiB written after the rename, drain took %v)",
+	if got := spillLinesChained(t, s); got < 2000 || got > limit {
+		t.Fatalf("%d lines chained, want 2000 to %d: the drain chained past the size kept at the claim (claim %d bytes, %d MiB written after the rename, drain took %v)",
 			got, limit, claimed.Load(), late.Load()>>20, took)
 	}
 	// The writer wrote far more than the claim holds: had the drain read
@@ -126,8 +139,8 @@ func TestDrainResumesWithinClaimedSize(t *testing.T) {
 	cov96aWrite(t, working+".size", []byte(strconv.Itoa(len(two))+"\n"))
 	for s.drainSpill() {
 	}
-	if got := auditLines(t, s); got != 2 {
-		t.Fatalf("%d records chained, want the 2 inside the claim", got)
+	if got := spillLinesChained(t, s); got != 2 {
+		t.Fatalf("%d lines chained, want the 2 inside the claim", got)
 	}
 	for _, p := range []string{working, working + ".size"} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {

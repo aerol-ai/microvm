@@ -38,6 +38,13 @@ const (
 	// ErrCodeNoRolePins (403): the cell has no role pins, so a gateway's
 	// certificate does not prove it is the data plane's.
 	ErrCodeNoRolePins = "no_role_pins"
+	// ErrCodeStaleReport (409): the report's Generation is older than the
+	// one the leader holds, which it took less than a few minutes ago. The
+	// kubelet swaps a changed ConfigMap into each gateway at its own time,
+	// so a gateway can still have the report before the last. The gateway
+	// shows it as failed and tries again in 30 seconds; by then the
+	// kubelet has most likely swapped the new file in.
+	ErrCodeStaleReport = "stale_report"
 )
 
 // MaxReportFileBytes caps the report file a gateway reads, and the body

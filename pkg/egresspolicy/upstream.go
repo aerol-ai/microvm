@@ -136,23 +136,38 @@ func (u *Upstream) DialConnect(ctx context.Context, addr string) (net.Conn, erro
 	} else {
 		_ = c.SetDeadline(time.Now().Add(u.timeout))
 	}
+	// A cancel ends the CONNECT exchange too, not only the dial to the
+	// proxy: a stopping WASM worker cuts the dials it has under way
+	// (#2315), and a proxy slow to answer would otherwise open the tunnel
+	// after the worker's last audit write. Set after the deadline above,
+	// so that deadline does not undo it.
+	cut := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Unix(1, 0)) })
+	fail := func(err error) (net.Conn, error) {
+		cut()
+		_ = c.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+		return nil, fmt.Errorf("%w: %v", ErrUpstreamProxy, err)
+	}
 	req := "CONNECT " + addr + " HTTP/1.1\r\nHost: " + addr + "\r\n"
 	if u.auth != "" {
 		req += "Proxy-Authorization: " + u.auth + "\r\n"
 	}
 	if _, err := c.Write([]byte(req + "\r\n")); err != nil {
-		_ = c.Close()
-		return nil, fmt.Errorf("%w: %v", ErrUpstreamProxy, err)
+		return fail(err)
 	}
 	br := bufio.NewReader(c)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
-		_ = c.Close()
-		return nil, fmt.Errorf("%w: %v", ErrUpstreamProxy, err)
+		return fail(err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		_ = c.Close()
-		return nil, fmt.Errorf("%w: CONNECT %s answered %s", ErrUpstreamProxy, addr, resp.Status)
+		return fail(fmt.Errorf("CONNECT %s answered %s", addr, resp.Status))
+	}
+	if !cut() {
+		// The cancel came with the answer: the deadline is in the past.
+		return fail(ctx.Err())
 	}
 	_ = c.SetDeadline(time.Time{})
 	if br.Buffered() > 0 {

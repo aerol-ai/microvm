@@ -200,9 +200,16 @@ type LinkReport struct {
 
 // LinkInfo is what an orchestrator node answers.
 type LinkInfo struct {
-	NodeID   string       `json:"node_id"`
-	LeaderID string       `json:"leader_id,omitempty"`
-	Servers  []LinkMember `json:"servers"`
+	NodeID   string `json:"node_id"`
+	LeaderID string `json:"leader_id,omitempty"`
+	// LeaderTerm is the Raft term the answering node is in, which is
+	// LeaderID's term once that leader's first entry reached it. A
+	// gateway sends its edge state report again when it changes, though
+	// LeaderID does not: a server that leads again, or a 1-server cell
+	// that restarted, holds no report in its new term (#2311). 0 from a
+	// node from before it.
+	LeaderTerm uint64       `json:"leader_term,omitempty"`
+	Servers    []LinkMember `json:"servers"`
 	// Lanes is how many sessions the answering node takes from each
 	// gateway (link.go, lanes). A node without lanes sends none, and a
 	// gateway then keeps one session to it.
@@ -1011,7 +1018,8 @@ func (b *linkInfoBook) mergeLocked(now time.Time) (LinkInfo, bool) {
 			continue
 		}
 		if e.info.LeaderID != "" && e.at.After(leaderAt) {
-			out.LeaderID, leaderAt = e.info.LeaderID, e.at
+			// The term with the leader, from the same answer.
+			out.LeaderID, out.LeaderTerm, leaderAt = e.info.LeaderID, e.info.LeaderTerm, e.at
 		}
 		for _, s := range e.info.Servers {
 			if cur, ok := servers[s.NodeID]; !ok || e.at.After(cur.at) {

@@ -16,7 +16,10 @@ package cluster
 //   - this server leads now: a follower answers 503 not_leader and the
 //     gateway sends again to the leader its link sync names. There is no
 //     forward, so nothing has to vouch for a hop;
-//   - the report passes Report.Check against the cell's rules.
+//   - the report passes Report.Check against the cell's rules;
+//   - it is not older than the report this leader took in the last few
+//     minutes (edgeStaleGrace, 409 stale_report): a gateway the kubelet
+//     has not given the operator's new file yet (#2311).
 //
 // Without the link the route is not installed and answers 404. A cell
 // with the link but no SB_CLUSTER_EDGE_DOMAIN answers 409
@@ -45,6 +48,62 @@ type edgeReportError struct {
 
 func (e *edgeReportError) Error() string { return e.code + ": " + e.reason }
 
+// edgeCodeInternal is the route's answer to a failure of its own (500).
+const edgeCodeInternal = "internal"
+
+// edgeCellCodes are every code the route answers with. A gateway shows
+// these on /health (edgeReportOutcome), and a code it does not know only
+// from an answer with the route's mark (edgeRefusal). An answer with any
+// other "error" came from something between, whose words may be
+// anything, and they stay in the gateway's log (#2311).
+var edgeCellCodes = map[string]bool{
+	edgedns.ErrCodeNotGateway:       true,
+	edgedns.ErrCodeNoRolePins:       true,
+	edgedns.ErrCodeNoRecordedDomain: true,
+	edgedns.ErrCodeInvalidReport:    true,
+	edgedns.ErrCodeRateLimited:      true,
+	edgedns.ErrCodeNotLeader:        true,
+	edgedns.ErrCodeStaleReport:      true,
+	edgeCodeInternal:                true,
+}
+
+// edgeRefusal is the route's refusal on the wire: edgedns.ErrorBody and
+// the route's mark. The route writes Route = InternalEdgeStatePath on
+// every refusal, and no other answer has it, not even the internal
+// server's peer checks. So a gateway can show a code added after it was
+// built, from a newer cell, and still keep any other answer's words off
+// /health (#2321). A gateway from before the mark reads the same body and
+// skips the field.
+type edgeRefusal struct {
+	edgedns.ErrorBody
+	Route string `json:"route,omitempty"`
+}
+
+// edgeCodeMax is the longest code a gateway shows from the mark alone.
+const edgeCodeMax = 32
+
+// edgeShownCode is the code /health may show for an answer: one the route
+// writes today (edgeCellCodes), or, from an answer with the route's mark,
+// any code of 1 to edgeCodeMax lower-case letters and "_". Anything else
+// is "". /health needs no token, so the shape check stays even for a
+// marked answer.
+func edgeShownCode(body edgeRefusal) string {
+	code := body.Error
+	if edgeCellCodes[code] {
+		return code
+	}
+	// "" passes the loop below, and is "" anyway.
+	if body.Route != InternalEdgeStatePath || len(code) > edgeCodeMax {
+		return ""
+	}
+	for i := 0; i < len(code); i++ {
+		if c := code[i]; c != '_' && (c < 'a' || c > 'z') {
+			return ""
+		}
+	}
+	return code
+}
+
 // edgeReportFunc is the internal server's hook: r is the call (its
 // context says whether it came over the link), leaf the sender's verified
 // certificate.
@@ -56,8 +115,9 @@ func (c *Cluster) takeEdgeReport(r *http.Request, peerID string, leaf *x509.Cert
 	if err != nil {
 		edgeReportRefused.Add(1)
 		var re *edgeReportError
-		// A follower's answer is the normal path after a leader change.
-		if !errors.As(err, &re) || re.code != edgedns.ErrCodeNotLeader {
+		// A follower's answer is the normal path after a leader change, and
+		// a stale report the normal path in a ConfigMap swap.
+		if !errors.As(err, &re) || (re.code != edgedns.ErrCodeNotLeader && re.code != edgedns.ErrCodeStaleReport) {
 			c.edgeLog.Warn(c.logger, peerID, "cluster: refused a gateway's edge state report", "node_id", peerID, "error", err)
 		}
 	}
@@ -95,6 +155,8 @@ func (c *Cluster) checkEdgeReport(r *http.Request, peerID string, leaf *x509.Cer
 	switch {
 	case errors.Is(err, ErrNotLeader):
 		return edgedns.ReportState{}, edgeNotLeader()
+	case errors.Is(err, ErrEdgeReportStale):
+		return edgedns.ReportState{}, &edgeReportError{http.StatusConflict, edgedns.ErrCodeStaleReport, err.Error()}
 	case errors.Is(err, ErrEdgeStateRateLimited):
 		return edgedns.ReportState{}, &edgeReportError{http.StatusTooManyRequests, edgedns.ErrCodeRateLimited, err.Error()}
 	case err != nil:

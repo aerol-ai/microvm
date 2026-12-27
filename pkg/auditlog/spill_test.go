@@ -209,3 +209,128 @@ func TestSpillFileAppendAndLockErrors(t *testing.T) {
 		t.Fatalf("lock did not run fn or propagate its error: ran=%v err=%v", ran, err)
 	}
 }
+
+// A loss marker is a gap marker that also says why, and for which sandbox
+// (#2290). An empty reason is the old "overflow".
+func TestLossMarker(t *testing.T) {
+	fixed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name, sandboxID, reason, wantReason string
+	}{
+		{"a full queue", "sb-1", LossOverflow, "overflow"},
+		{"a failed spill write", "sb-1", LossSpillWriteFailed, "spill_write_failed"},
+		{"a stopping worker", "sb-1", LossWorkerStopped, "worker_stopped"},
+		{"no reason", "", "", "overflow"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := LossMarker("node-x", tc.sandboxID, tc.reason, 3, fixed)
+			want := GapMarker("node-x", 3, fixed)
+			want.SandboxID, want.Reason = tc.sandboxID, tc.wantReason
+			if got != want {
+				t.Fatalf("LossMarker = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// A capped spill file takes a batch only whole and only while it fits; a
+// refused batch leaves the file as it was. No cap is no limit.
+func TestSpillFileMaxBytes(t *testing.T) {
+	line := func(t *testing.T, s SpillFile) int64 {
+		t.Helper()
+		if err := s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())}); err != nil {
+			t.Fatal(err)
+		}
+		st, err := os.Stat(s.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Size()
+	}
+	one := line(t, SpillFileIn(t.TempDir()))
+	for _, tc := range []struct {
+		name    string
+		max     int64
+		batches int
+		want    error
+	}{
+		{"no cap", 0, 5, nil},
+		{"fits exactly", 3 * one, 3, nil},
+		{"one past the cap", 3*one - 1, 3, ErrSpillFull},
+		{"one line over an empty file", one - 1, 1, ErrSpillFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := SpillFileIn(t.TempDir())
+			s.MaxBytes = tc.max
+			var err error
+			var before int64
+			for i := 0; i < tc.batches; i++ {
+				if st, serr := os.Stat(s.Path); serr == nil {
+					before = st.Size()
+				}
+				err = s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())})
+				if err != nil {
+					break
+				}
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			}
+			st, serr := os.Stat(s.Path)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			if tc.want != nil && st.Size() != before {
+				t.Fatalf("a refused batch changed the file: %d -> %d", before, st.Size())
+			}
+			if tc.max > 0 && st.Size() > tc.max {
+				t.Fatalf("file %d bytes is past the cap %d", st.Size(), tc.max)
+			}
+		})
+	}
+	t.Run("the sync is the file's own", func(t *testing.T) {
+		// A no-op would pass every other test here and lose the last
+		// write of a stopping worker to a crash.
+		f, err := os.CreateTemp(t.TempDir(), "sync")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		if syncSpill(f) == nil {
+			t.Fatal("syncSpill on a closed file returned nil: it does not sync")
+		}
+	})
+	t.Run("an append is synced before it returns", func(t *testing.T) {
+		s := SpillFileIn(t.TempDir())
+		var synced []string
+		syncSpill = func(f *os.File) error {
+			synced = append(synced, f.Name())
+			return f.Sync()
+		}
+		t.Cleanup(func() { syncSpill = (*os.File).Sync })
+		if err := s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())}); err != nil {
+			t.Fatal(err)
+		}
+		if len(synced) != 1 || synced[0] != s.Path {
+			t.Fatalf("synced %v, want the spill file once", synced)
+		}
+		bad := errors.New("sync failed")
+		syncSpill = func(*os.File) error { return bad }
+		if err := s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())}); !errors.Is(err, bad) {
+			t.Fatalf("err = %v, want the sync error", err)
+		}
+	})
+	t.Run("a file it cannot size is not written", func(t *testing.T) {
+		s := SpillFileIn(t.TempDir())
+		s.MaxBytes = 1 << 20
+		bad := errors.New("stat failed")
+		statSpill = func(*os.File) (os.FileInfo, error) { return nil, bad }
+		t.Cleanup(func() { statSpill = (*os.File).Stat })
+		if err := s.Append([]Event{GapMarker("n", 1, time.Unix(1, 0).UTC())}); !errors.Is(err, bad) {
+			t.Fatalf("err = %v, want the stat error", err)
+		}
+		if st, err := os.Stat(s.Path); err != nil || st.Size() != 0 {
+			t.Fatalf("a file it could not size was written: %v, %v", st, err)
+		}
+	})
+}

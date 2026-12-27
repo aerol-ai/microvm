@@ -67,6 +67,15 @@ const (
 // lost before they reached the chain.
 const auditKindGap = "gap"
 
+// auditKindEgress is an egress record (internal/service's
+// secretAuditKindEgress). One with reason auditlog.LossOverflow,
+// auditlog.LossSpillWriteFailed or auditlog.LossWorkerStopped (#2315) is a
+// WASM worker's loss record: Dropped of
+// the sandbox's records were lost. It is filed under the sandbox (#2313),
+// where it was a gap before. A rate_limited one is not a loss: the budget
+// refused those records (reviewPrincipal.add counts them as calls).
+const auditKindEgress = "egress"
+
 // Read-record settings the review infers per node from the records
 // themselves: sandboxd reports SB_AUDIT_API_RECORDS nowhere else.
 const (
@@ -204,7 +213,8 @@ type reviewNode struct {
 	auditlog.NodeReport
 	ReadRecords string `json:"api_read_records"`
 	APIRecords  int64  `json:"api_records"`
-	// Lost is how many records the node's writer dropped (gap markers).
+	// Lost is how many records the node lost: its writer's gap markers,
+	// and the loss records of its WASM workers (auditKindEgress).
 	Lost int64 `json:"records_lost"`
 	// IdentityHash is the file the node's newest identity_config record in
 	// the window names; empty when it wrote none.
@@ -502,6 +512,11 @@ func (s *reviewShare) observe(ev auditlog.Event) {
 	case auditKindGap:
 		s.lost += ev.Dropped
 		return
+	case auditKindEgress:
+		switch ev.Reason {
+		case auditlog.LossOverflow, auditlog.LossSpillWriteFailed, auditlog.LossWorkerStopped:
+			s.lost += ev.Dropped
+		}
 	case auditlog.KindAuthDenied:
 		s.refusal(ev)
 		return
