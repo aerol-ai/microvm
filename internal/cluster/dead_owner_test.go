@@ -539,14 +539,29 @@ func TestEvictDeadOwnerStopsWhenTheNodeRejoins(t *testing.T) {
 // generated config before it's handed to New. Used by tests that need to
 // shorten time-based knobs. It must run before New: the started cluster's
 // loops read c.cfg with no lock (guardClusterConfig).
-func newTestClusterWithCfg(t *testing.T, nodeID string, bootstrap bool, gossipPeers []string, mutate func(*config.Config)) (*Cluster, func()) {
+func newTestClusterWithCfg(t *testing.T, nodeID string, bootstrap bool, gossipPeers []string, mutate func(*config.Config), opts ...Option) (*Cluster, func()) {
 	t.Helper()
 	apiURL := fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t))
 	cfg := testClusterConfig(t, nodeID, bootstrap, gossipPeers, apiURL, t.TempDir())
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	return newTestClusterFromConfig(t, cfg)
+	return newTestClusterFromConfig(t, cfg, opts...)
+}
+
+// newRemoteCellTestServer is newTestClusterWithCfg for one server of a
+// remote cell: New builds its link (ClusterLinkListenAddr) before it
+// starts the loops that read c.link, around w when w is not nil. A test
+// must not set c.link on a started cluster: those loops read it with no
+// lock.
+func newRemoteCellTestServer(t *testing.T, nodeID string, w *linkWitness, mutate func(*config.Config)) (*Cluster, func()) {
+	t.Helper()
+	return newTestClusterWithCfg(t, nodeID, true, nil, func(cfg *config.Config) {
+		cfg.ClusterLinkListenAddr = "127.0.0.1:0"
+		if mutate != nil {
+			mutate(cfg)
+		}
+	}, withLinkWitness(w))
 }
 
 func seedSelfFailoverCapacity(c *Cluster) {

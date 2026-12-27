@@ -434,7 +434,7 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 		c.internalServer = is
 		c.internalURL = deriveInternalAdvertiseURL(cfg.ClusterInternalAdvertiseURL, cfg.ClusterInternalListenAddr, is.Addr())
 	}
-	link, err := c.newOrchestratorLink(cfg, clusterTLS, logger)
+	link, err := c.newOrchestratorLink(cfg, clusterTLS, logger, buildOptions(opts).linkWitness)
 	if err != nil {
 		if c.internalServer != nil {
 			_ = c.internalServer.Close()

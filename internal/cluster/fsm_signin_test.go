@@ -540,12 +540,12 @@ func TestWriteSignIn(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a raft node")
 	}
-	c, cleanup := newTestCluster(t, "signin", true, nil)
-	defer cleanup()
-	waitForLeader(t, c, 10*time.Second)
 	ctx := context.Background()
 	p1 := SignInProposalWrite{ID: "p1", Content: []byte("file-p1"), Proposer: "console:alice"}
 	a1 := SignInApproveWrite{ProposalID: "p1", Version: 1, ContentSHA256: sha([]byte("file-p1")), Approval: []byte("sig-1")}
+	c, cleanup := newTestCluster(t, "signin-flat", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
 
 	// A flat cluster: refused before anything is proposed, and the sweep
 	// does nothing.
@@ -562,8 +562,10 @@ func TestWriteSignIn(t *testing.T) {
 		t.Fatalf("a flat cluster proposed ops 60/61 %d times", n)
 	}
 
-	c.link = &orchestratorLink{witness: newLinkWitness()}
-	defer func() { c.link = nil }() // Close would end a link server this test has none of
+	// A remote cell's server: New builds its link.
+	c, cleanupRemote := newRemoteCellTestServer(t, "signin", nil, nil)
+	defer cleanupRemote()
+	waitForLeader(t, c, 10*time.Second)
 	got, err := c.ProposeSignIn(ctx, p1)
 	if err != nil || got.ID != "p1" || got.ExpiresUnixNano-got.CreatedUnixNano != int64(SignInProposalTTL) {
 		t.Fatalf("a proposal = %+v %v", got, err)
