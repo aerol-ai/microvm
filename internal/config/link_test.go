@@ -296,6 +296,38 @@ func TestValidateLinkConfig(t *testing.T) {
 		{name: "identity ConfigMap that is no ConfigMap name",
 			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", IdentityFile: "/etc/aerolvm/identity/sso.yaml", ClusterGatewayIdentityConfigMap: "Aerol_Identity"},
 			wantErr: "must be a Kubernetes ConfigMap name"},
+		// #2004: a signer gateway publishes the root; every remote
+		// gateway and worker mounts it.
+		{name: "root ConfigMap and file on a signer gateway",
+			cfg: Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", ClusterGatewayRootConfigMap: "cell-1-gateway-root", GatewayRootFile: "/etc/aerolvm/gateway-root/roots"}},
+		{name: "root file on a remote worker",
+			cfg: Config{EnableCluster: true, NodeRole: NodeRoleWorker, ClusterOrchestratorRemote: true, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, GatewayRootFile: "/etc/aerolvm/gateway-root/roots"}},
+		{name: "root ConfigMap with no signer Secret",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewayRootConfigMap: "cell-1-gateway-root"},
+			wantErr: "SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP is for a remote cell's signer gateway"},
+		{name: "root ConfigMap that is no ConfigMap name",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", ClusterGatewayRootConfigMap: "Root/Map"},
+			wantErr: "SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP must be a Kubernetes ConfigMap name"},
+		{name: "root ConfigMap in the workers' namespace too",
+			cfg: Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", ClusterGatewayRootConfigMap: "cell-1-gateway-root", ClusterGatewayRootNamespaces: []string{"aerolvm-workers"}}},
+		{name: "root namespaces with no root ConfigMap",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", ClusterGatewayRootNamespaces: []string{"aerolvm-workers"}},
+			wantErr: "SB_CLUSTER_GATEWAY_ROOT_NAMESPACES needs SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP"},
+		{name: "a root namespace with a dot",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", ClusterGatewayRootConfigMap: "cell-1-gateway-root", ClusterGatewayRootNamespaces: []string{"aerolvm.workers"}},
+			wantErr: "must list Kubernetes namespace names"},
+		{name: "a root namespace too long",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", ClusterGatewayRootConfigMap: "cell-1-gateway-root", ClusterGatewayRootNamespaces: []string{strings.Repeat("a", 64)}},
+			wantErr: "must list Kubernetes namespace names"},
+		{name: "a root namespace twice",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleIngress, ClusterOrchestratorRemote: true, ClusterOrchestratorFile: good, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, ClusterGatewaySignerSecret: "cell-1-gateway-signer", ClusterGatewayRootConfigMap: "cell-1-gateway-root", ClusterGatewayRootNamespaces: []string{"aerolvm-workers", "aerolvm-workers"}},
+			wantErr: "lists \"aerolvm-workers\" twice"},
+		{name: "root file off a remote cell",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleWorker, GatewayRootFile: "/etc/aerolvm/gateway-root/roots"},
+			wantErr: "SB_GATEWAY_ROOT_FILE is for a remote cell's gateway or worker"},
+		{name: "root file that is no absolute path",
+			cfg:     Config{EnableCluster: true, NodeRole: NodeRoleWorker, ClusterOrchestratorRemote: true, ClusterLinkEntryListenAddr: DefaultLinkEntryListenAddr, GatewayRootFile: "roots"},
+			wantErr: "SB_GATEWAY_ROOT_FILE must be an absolute path"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -362,8 +394,26 @@ func TestGatewaySignerSecretName(t *testing.T) {
 	t.Setenv("SB_PAT_TOKEN", "pat-token")
 	t.Setenv("SB_CLUSTER_GATEWAY_SIGNER_SECRET", " cell-1-gateway-signer ")
 	t.Setenv("SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP", " aerolvm-identity ")
+	t.Setenv("SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP", " cell-1-gateway-root ")
+	t.Setenv("SB_GATEWAY_ROOT_FILE", " /etc/aerolvm/gateway-root/roots ")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "is for a remote cell's gateway") {
 		t.Fatalf("on a single node = %v", err)
+	}
+	t.Setenv("SB_CLUSTER_GATEWAY_SIGNER_SECRET", "")
+	t.Setenv("SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP", "")
+	t.Setenv("SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP", "")
+	t.Setenv("SB_CLUSTER_GATEWAY_ROOT_NAMESPACES", " aerolvm-workers , ,other ")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_GATEWAY_ROOT_NAMESPACES needs SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP") {
+		t.Fatalf("root namespaces alone = %v", err)
+	}
+	// Read before it is checked: trimmed, the empty item dropped.
+	var cfg Config
+	if err := cfg.loadLinkConfig(); err == nil || !slices.Equal(cfg.ClusterGatewayRootNamespaces, []string{"aerolvm-workers", "other"}) {
+		t.Fatalf("root namespaces = %q, %v", cfg.ClusterGatewayRootNamespaces, err)
+	}
+	t.Setenv("SB_CLUSTER_GATEWAY_ROOT_NAMESPACES", "")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_GATEWAY_ROOT_FILE is for a remote cell's gateway or worker") {
+		t.Fatalf("a root file on a single node = %v", err)
 	}
 	for name, ok := range map[string]bool{
 		"cell-1-gateway-signer": true, "a": true, "a.b-c.d0": true, strings.Repeat("a", 253): true,

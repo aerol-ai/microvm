@@ -135,7 +135,7 @@ func TestSignerRotateApprovalKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := entriesOf(t, ring, entries, signedkey.UseApproval); len(got) != 1 || got[out.KeyID].Generation != out.Generation {
+	if got := entriesOf(t, g, entries, signedkey.UseApproval); len(got) != 1 || got[out.KeyID].Generation != out.Generation {
 		t.Fatalf("approval entries %v", got)
 	}
 	// A retry, and a second gateway, name the old key: nothing to do.

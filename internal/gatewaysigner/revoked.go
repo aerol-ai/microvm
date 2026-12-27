@@ -40,7 +40,7 @@ import (
 // A prune sends nothing either: a reader drops each token at its expiry
 // by its own clock, so a removal carries nothing it needs.
 //
-// Every list the gateway sends is signed by the data ring. A node that
+// Every list the gateway sends is signed by its root (RootKey). A node that
 // only claims to be a gateway must not be able to move a reader to a mark
 // it never got the tokens for: the reader then asks only for what came
 // after that mark, and every revocation before it would stay hidden. The
@@ -89,7 +89,7 @@ type RevokedAnswer struct {
 }
 
 // RevokedList is a signer gateway's answer to one reader: the tokens, and
-// the data ring's signature over them and the RevokedAnswer. Signed is nil
+// the root's signature over them and the RevokedAnswer. Signed is nil
 // when the reader holds the head already, and nothing is sent.
 type RevokedList struct {
 	RevokedAnswer
@@ -113,8 +113,8 @@ func ParseRevokedMark(s string) (RevokedMark, error) {
 	return RevokedMark{Version: version, Tag: tag}, nil
 }
 
-// SignRevoked signs list as answer a with root, the data ring's signing
-// key. It refuses a list or marks no state could hold.
+// SignRevoked signs list as answer a with root, the gateways' root
+// (RootKey). It refuses a list or marks no state could hold.
 func SignRevoked(root crypto.Signer, a RevokedAnswer, list map[string]int64) ([]byte, error) {
 	p, err := revokedPayload(a, list)
 	if err != nil {
@@ -123,10 +123,11 @@ func SignRevoked(root crypto.Signer, a RevokedAnswer, list map[string]int64) ([]
 	return signing.Sign(root, signing.KindRevokedTokens, p)
 }
 
-// VerifyRevoked checks that signed is the data ring's signature over list
-// and returns the answer it names. ring holds the ring's verify keys.
-func VerifyRevoked(ring signing.KeySet, list map[string]int64, signed []byte) (RevokedAnswer, error) {
-	got, _, err := signing.Verify(ring, signing.KindRevokedTokens, signed)
+// VerifyRevoked checks that signed is the gateways' root's signature over
+// list and returns the answer it names. roots holds the root public keys
+// this node pins (RootMap).
+func VerifyRevoked(roots signing.KeySet, list map[string]int64, signed []byte) (RevokedAnswer, error) {
+	got, _, err := signing.Verify(roots, signing.KindRevokedTokens, signed)
 	if err != nil {
 		return RevokedAnswer{}, fmt.Errorf("gateway signer: revoked list: %w", err)
 	}
@@ -235,8 +236,8 @@ func (s State) addRevoked(add map[string]int64, tag uint64) (next State, changed
 
 // keepRevoked is a rolled-back Secret's revoked list (#2033, #2425): st,
 // with the tokens of verified it lacks added as one change of the list,
-// under a tag from tag. verified is what the gateway verified in lists
-// the data ring signed (Published.Revoked), so its tokens were revoked on
+// under a tag from tag. verified is what the gateway verified in lists a
+// pinned root signed (Published.Revoked), so its tokens were revoked on
 // this cell; the backup's list lacks those revoked after it. A token that
 // has expired, or that no state could hold, is left out. putBack counts
 // the tokens added.
@@ -366,8 +367,8 @@ func (s State) revokedSince(after *RevokedMark) (a RevokedAnswer, list map[strin
 }
 
 // RevokedSince is this gateway's answer to a reader that holds the mark
-// after (nil: none), from the state it last read, signed by the data
-// ring's current key. Signatures are kept per generation and ring key, so
+// after (nil: none), from the state it last read, signed by the state's
+// root. Signatures are kept per generation, so
 // the readers that ask after one revoke cost one signature. Unlike
 // signing it outlives FreshFor: a list read before an outage still names
 // tokens the customer revoked. ErrNotSigning while the gateway holds no
@@ -395,18 +396,21 @@ func (g *Signer) revokedSinceLocked(after *RevokedMark) (RevokedList, error) {
 	if !send || !g.signingLocked() && after != nil && after.Version > a.To.Version {
 		return RevokedList{}, nil
 	}
-	ringKey := g.store.ring.CurrentKeyID()
+	if err := g.ringRevoked(); err != nil {
+		return RevokedList{}, err
+	}
+	// The root is the state's, so one generation has one root.
 	c := &g.revoked
-	if c.signed == nil || c.gen != st.Generation || c.ringKey != ringKey {
-		*c = revokedCache{gen: st.Generation, ringKey: ringKey, signed: map[RevokedAnswer][]byte{}}
+	if c.signed == nil || c.gen != st.Generation {
+		*c = revokedCache{gen: st.Generation, signed: map[RevokedAnswer][]byte{}}
 	}
 	signed, ok := c.signed[a]
 	if !ok {
-		root, err := g.store.ring.RingSigningKey()
-		if err != nil {
-			return RevokedList{}, err
+		if st.Root == nil {
+			return RevokedList{}, ErrNoRoot
 		}
-		if signed, err = SignRevoked(root, a, list); err != nil {
+		var err error
+		if signed, err = SignRevoked(st.Root.signer(), a, list); err != nil {
 			return RevokedList{}, err
 		}
 		if len(c.signed) >= maxRevokedSignatures {
@@ -449,10 +453,8 @@ func (g *Signer) revokedTag() (uint64, error) {
 	return binary.BigEndian.Uint64(b[:]) | 1, nil
 }
 
-// revokedCache is the RevokedSince signatures of one generation and ring
-// key.
+// revokedCache is the RevokedSince signatures of one generation.
 type revokedCache struct {
-	gen     uint64
-	ringKey uint32
-	signed  map[RevokedAnswer][]byte
+	gen    uint64
+	signed map[RevokedAnswer][]byte
 }

@@ -883,8 +883,36 @@ groups:
           component: key-custody
         annotations:
           summary: "a node refused the gateways' signed keys ({{ $labels.key }})"
-          description: "{{ $labels.instance }} refused the gateways' signed key entries or revoked-token list ({{ $labels.key }}). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
+          description: "{{ $labels.instance }} refused the gateways' signed key entries or revoked-token list ({{ $labels.key }}). unverified: no gateway root this node pins signed them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a root change (SandboxdGatewayRootChanged) that the node's mount has not caught up with is ruled out."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
+
+      # The gateways' root (#2004): copies of the setup rules.
+      - alert: SandboxdGatewayRootChanged
+        expr: |
+          sum by (instance) (increase(aerolvm_gateway_root_changes_total{key="replaced"}[15m])) > 0
+          or
+          count by (instance) (aerolvm_gateway_root_changes_total{key="replaced"} unless max_over_time(aerolvm_gateway_root_changes_total{key="replaced"}[15m] offset 15m))
+          or
+          max by (instance) (aerolvm_gateway_roots{key="foreign"}) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "the gateways' root changed"
+          description: "{{ $labels.instance }} found a root ConfigMap that held something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote the ConfigMap. If the gateway wrote it back, each node drops every key a root no longer listed signed, and takes the new root's, once its mount holds the new list (up to about 2 minutes). If it could not (aerolvm_gateway_roots{key=\"foreign\"} is above 0: the ConfigMap is immutable, or the gateways may no longer update it), the list stands, and every node that mounts it takes keys any root it lists signed. Find who changed the Secret or the ConfigMap."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
+
+      - alert: SandboxdGatewayRootMissing
+        expr: aerolvm_gateway_roots{key="pinned"} == 0
+        for: 10m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node pins no gateway root, so it takes no gateway key"
+          description: "{{ $labels.instance }} has pinned no gateway root for 10 minutes: its mount of the root ConfigMap is empty or unreadable. It takes none of the gateways' signed keys, so sandbox tokens and cloud-identity tokens fail on it. Check that a signer gateway is ready (SandboxdGatewaySignerNotReady) and may update the root ConfigMap in this node's namespace."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-missing"
 
       - alert: SandboxdTokenRecordRefused
         expr: |
@@ -901,14 +929,14 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-refused"
 
       - alert: SandboxdTokenRecordsUnchecked
-        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[10m])) > 0
+        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[2m])) > 0
         for: 5m
         labels:
           severity: critical
           component: key-custody
         annotations:
           summary: "a node cannot check API token records ({{ $labels.key }})"
-          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
       - alert: SandboxdIdentityApprovalRefused

@@ -1,17 +1,21 @@
 // Package signedkey is one entry of a split cell's key sets: a public key
 // the data plane allows to sign sandbox tokens, cloud-identity tokens, or
 // the customer's approvals (API token records and identity-file versions),
-// signed by the data ring (plans/managed-sandbox-plane.md Phases 4b and 4i,
-// O1).
+// signed by the gateways' root (plans/managed-sandbox-plane.md Phases 4b
+// and 4i, O1; #2004).
 //
 // In a cell split between Aerol's orchestrator and a customer's data plane,
 // the keys that sign tokens are made and held by the customer's gateways.
 // Their public halves travel through the orchestrator to the workers. The
 // orchestrator could add a key of its own on the way, so each public key
-// travels as an entry signed by the data ring's signing key
-// (secrets.Cipher.RingSigningKey). A worker derives that key's public half
-// from its own ring and takes only entries that check under it: no root of
-// trust comes from the orchestrator.
+// travels as an entry signed by the gateways' root
+// (internal/gatewaysigner RootKey), an Ed25519 key only the gateways hold.
+// A worker takes only entries that check under the root it pins: the
+// root's public half, which the gateways publish to a ConfigMap in the
+// customer's cluster and every pod mounts read-only. No root of trust
+// comes from the orchestrator, and none from another worker: before
+// #2004 the data ring signed entries, and every worker holds the data
+// ring.
 //
 // # Generations
 //
@@ -23,8 +27,8 @@
 // out carries a NotAfter, which ends it even if no newer set arrives. A
 // live key has none: an end on a live key would only add a way to fail.
 //
-// An entry is bound to its cell by the data ring. Each cell has its own
-// ring, so an entry from one cell does not check in another.
+// An entry is bound to its cell by the root. Each cell's gateways keep
+// their own root, so an entry from one cell does not check in another.
 //
 // # Wire form
 //
@@ -144,7 +148,7 @@ const (
 var (
 	// ErrMalformed: a payload this version does not make.
 	ErrMalformed = errors.New("signed key: malformed entry")
-	// ErrWrongUse: a valid entry, signed by the ring, for another use. Its
+	// ErrWrongUse: a valid entry, signed by a root, for another use. Its
 	// signature is checked first, so this is never noise: a real entry was
 	// offered in the wrong place (an attack or a bug).
 	ErrWrongUse = errors.New("signed key: entry is for another use")
@@ -257,29 +261,29 @@ func Decode(p []byte) (Entry, error) {
 	return e, nil
 }
 
-// Sign returns e signed by the ring's signing key.
-func Sign(ring crypto.Signer, e Entry) ([]byte, error) {
+// Sign returns e signed by root, the gateways' root (#2004).
+func Sign(root crypto.Signer, e Entry) ([]byte, error) {
 	p, err := Encode(e)
 	if err != nil {
 		return nil, err
 	}
-	return signing.Sign(ring, signing.KindSigningKey, p)
+	return signing.Sign(root, signing.KindSigningKey, p)
 }
 
-// Verify checks signed under the ring's verify keys and returns the entry
-// and the id of the ring key that signed it (signing.KeyID's form). It
+// Verify checks signed under roots, the roots a node pins, and returns the entry
+// and the id of the root that signed it (signing.KeyID's form). It
 // refuses an entry for any use but use. It checks no generation and no
 // NotAfter: those are the reader's, which holds the set.
-func Verify(ring signing.KeySet, use Use, signed []byte) (Entry, string, error) {
-	return VerifyFor(ring, []Use{use}, signed)
+func Verify(roots signing.KeySet, use Use, signed []byte) (Entry, string, error) {
+	return VerifyFor(roots, []Use{use}, signed)
 }
 
 // VerifyFor is Verify for a reader that files entries of more than one use
 // apart (a data node holds sandbox-token and approval keys from one
 // answer): one signature check, and an entry whose use is not in uses is
 // refused, as Verify refuses one.
-func VerifyFor(ring signing.KeySet, uses []Use, signed []byte) (Entry, string, error) {
-	p, root, err := signing.Verify(ring, signing.KindSigningKey, signed)
+func VerifyFor(roots signing.KeySet, uses []Use, signed []byte) (Entry, string, error) {
+	p, root, err := signing.Verify(roots, signing.KindSigningKey, signed)
 	if err != nil {
 		return Entry{}, "", fmt.Errorf("signed key: %w", err)
 	}

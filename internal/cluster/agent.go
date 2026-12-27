@@ -2236,7 +2236,7 @@ const (
 	// (doGatewayJSON). A gateway holds no Raft state and stamps no id: it
 	// answers from its signer Secret, whose state has its own generation
 	// and its own reset check, and its revoked list carries its own version
-	// and the data ring's signature, which the reader checks. Under the
+	// and the gateways' root's signature, which the reader checks. Under the
 	// node rule a node that had confirmed an id refused every gateway
 	// answer, so its sandboxes got no token signed and, if it had read no
 	// revoked list before, it refused every API token for good.

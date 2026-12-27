@@ -1087,13 +1087,14 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-signer-reset-pending"
 
       # A gateway or worker of a remote cell refused signed key entries or
-      # a revoked-token list: one the data ring did not sign (a key added by
-      # anyone but the gateways, or one signed by a ring key this node does
-      # not hold), or two keys under one key id. The node keeps the keys it
-      # verified and checks no token with the refused one. Or its revoked
-      # list was full and it dropped revocations (revoked_overflow), which
-      # only many Secret wipes or restores within the tokens' lifetimes do.
-      # Paged at once.
+      # a revoked-token list: one no root this node pins signed (a key
+      # added by anyone but the gateways, a worker's forgery, or one signed
+      # by a root this node's mount does not hold yet), or two keys under
+      # one key id. The node keeps the keys it verified and checks no token
+      # with the refused one. Or its revoked list was full and it dropped
+      # revocations (revoked_overflow), which only many Secret wipes or
+      # restores within the tokens' lifetimes do. A node that pins no root
+      # yet counts nothing here (SandboxdGatewayRootMissing). Paged at once.
       - alert: SandboxdGatewayKeysRefused
         expr: |
           sum by (instance, key) (increase(aerolvm_gateway_keys_refused_total[15m])) > 0
@@ -1105,8 +1106,53 @@ groups:
           component: key-custody
         annotations:
           summary: "a node refused the gateways' signed keys ({{ $labels.key }})"
-          description: "{{ $labels.instance }} refused the gateways' signed key entries or revoked-token list ({{ $labels.key }}). unverified: the data ring did not sign them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a ring rotation step done out of order is ruled out."
+          description: "{{ $labels.instance }} refused the gateways' signed key entries or revoked-token list ({{ $labels.key }}). unverified: no gateway root this node pins signed them. conflict: two keys share one key id. revoked_overflow: its list of revoked API tokens was full, so it dropped the ones that expire soonest, and those tokens work on this node again. Nobody but the gateways can sign an entry or a list that verifies, so treat an unverified one as a security incident until a root change (SandboxdGatewayRootChanged) that the node's mount has not caught up with is ruled out."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-keys-refused"
+
+      # The gateways' root (#2004) changed: a signer gateway wrote over a
+      # root ConfigMap that held anything but the root its signer Secret
+      # holds, or found one like that and could not write it back (the
+      # foreign gauge: made immutable, say). Nothing in normal running does
+      # either: the root changes only when the Secret lost it (wiped, or put
+      # back from before the root), or when someone other than the gateways
+      # wrote the ConfigMap. Only "replaced" pages: "first" is a new
+      # install's first root. A series is born at 1, where increase() sees
+      # no rise, so the second clause fires on a series with no sample in
+      # the 15 minutes before the last 15 (see the top of this file). The
+      # foreign gauge pages for as long as it is up. Paged at once.
+      - alert: SandboxdGatewayRootChanged
+        expr: |
+          sum by (instance) (increase(aerolvm_gateway_root_changes_total{key="replaced"}[15m])) > 0
+          or
+          count by (instance) (aerolvm_gateway_root_changes_total{key="replaced"} unless max_over_time(aerolvm_gateway_root_changes_total{key="replaced"}[15m] offset 15m))
+          or
+          max by (instance) (aerolvm_gateway_roots{key="foreign"}) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "the gateways' root changed"
+          description: "{{ $labels.instance }} found a root ConfigMap that held something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote the ConfigMap. If the gateway wrote it back, each node drops every key a root no longer listed signed, and takes the new root's, once its mount holds the new list (up to about 2 minutes). If it could not (aerolvm_gateway_roots{key=\"foreign\"} is above 0: the ConfigMap is immutable, or the gateways may no longer update it), the list stands, and every node that mounts it takes keys any root it lists signed. Find who changed the Secret or the ConfigMap."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
+
+      # A gateway or worker of a remote cell pins no gateway root: its root
+      # ConfigMap is empty or unreadable, or its mount has not caught up.
+      # It takes no gateway key, so sandbox tokens fail on it. A new
+      # install has no root for one gateway pass and one kubelet refresh
+      # (about 2 minutes), so this waits 10. Only a node that mounts the
+      # root (or signs) sets the gauge: a cell with the pin off, or not on
+      # Kubernetes, has no series.
+      - alert: SandboxdGatewayRootMissing
+        expr: aerolvm_gateway_roots{key="pinned"} == 0
+        for: 10m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node pins no gateway root, so it takes no gateway key"
+          description: "{{ $labels.instance }} has pinned no gateway root for 10 minutes: its mount of the root ConfigMap is empty or unreadable. It takes none of the gateways' signed keys, so sandbox tokens and cloud-identity tokens fail on it. Check that a signer gateway is ready (SandboxdGatewaySignerNotReady) and may update the root ConfigMap in this node's namespace."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-missing"
 
       # A gateway or worker of a remote cell refused an API token record the
       # cell served (internal/identity record_gate.go): no gateway signed it
@@ -1135,21 +1181,35 @@ groups:
       # A gateway or worker of a remote cell refused API token records it
       # could not check (internal/identity record_gate.go): it has read no
       # approval key (no_keys) or no signed revoked-token list
-      # (no_revoked_list) from the gateways since it started. It fails
-      # closed, since "nothing revoked" and "not read yet" look the same, so
-      # callers with API tokens get 401 on that node. This is an outage of
-      # the gateways' key feed, not a sign of a bad cell: a healthy cell
-      # never refuses for these after its first read, which a lookup waits
-      # for. Five minutes rides out a gateway restart.
+      # (no_revoked_list) from the gateways since it started, or its mount
+      # of the gateway root ConfigMap holds no root yet (#2004). It fails
+      # closed, since "nothing revoked" and "not read yet" look the same,
+      # but as a retry: callers with API tokens get 503 on that node, never
+      # the 401 of a bad token. This is an outage of the gateways' key feed,
+      # not a sign of a bad cell: a healthy cell never refuses for these
+      # after its first read, which a lookup waits for. It pages only for
+      # refusals that keep coming: some in every 2-minute window, for five
+      # minutes. A new cell's workers refuse until the kubelet refreshes
+      # their mount (up to about 2 minutes) and then stop; that burst must
+      # not page on every new cell, or people learn to ignore this alert.
+      # The math, at the chart's 30 s scrape: increase over 2m stays above
+      # 0 for about 1.5 minutes after the last refusal (1 minute at a 1m
+      # scrape). A burst of up to 3 minutes is then true for at most about
+      # 4.5 minutes, under the 5-minute for, so it stays silent. A real
+      # outage keeps refusing: the SDKs retry a 503 every few seconds, and
+      # one caller every 90 s keeps it true (every 60 s at a 1m scrape).
+      # A 3m window would leave about 30 s of margin over a new cell's
+      # window, which can reach about 2.5 minutes (one gateway pass, then
+      # one kubelet refresh). Five minutes also rides out a gateway restart.
       - alert: SandboxdTokenRecordsUnchecked
-        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[10m])) > 0
+        expr: sum by (instance, key) (increase(aerolvm_token_record_refused_total{key=~"no_keys|no_revoked_list"}[2m])) > 0
         for: 5m
         labels:
           severity: critical
           component: key-custody
         annotations:
           summary: "a node cannot check API token records ({{ $labels.key }})"
-          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started. It fails closed, so callers with API tokens get 401 on this node until a gateway answers it. This is an outage, not a security incident."
+          description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
       # A gateway or worker of a remote cell refused an identity file a

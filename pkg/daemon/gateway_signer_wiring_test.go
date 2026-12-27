@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -105,6 +106,38 @@ func TestWireGatewaySigner(t *testing.T) {
 	newSignerSecretAPI = func() (gatewaysigner.SecretAPI, error) { return secretOnly{}, nil }
 	if err := wireGatewaySigner(withCM, newSvc()); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP") {
 		t.Fatalf("a client that reads no ConfigMap: %v", err)
+	}
+
+	// The root ConfigMap (#2004): through the same client, which must
+	// update ConfigMaps.
+	withRoot := cfg
+	withRoot.ClusterGatewayRootConfigMap = "c-gateway-root"
+	newSignerSecretAPI = func() (gatewaysigner.SecretAPI, error) { return &kubeapi.KubeClient{Host: "http://unused"}, nil }
+	if err := wireGatewaySigner(withRoot, newSvc()); err != nil {
+		t.Fatalf("with the root ConfigMap: %v", err)
+	}
+	newSignerSecretAPI = func() (gatewaysigner.SecretAPI, error) { return secretOnly{}, nil }
+	if err := wireGatewaySigner(withRoot, newSvc()); err == nil || !strings.Contains(err.Error(), "SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP") {
+		t.Fatalf("a client that updates no ConfigMap: %v", err)
+	}
+}
+
+// The root ConfigMap goes to the gateways' namespace and to each the
+// setting lists (the workers'), each once: a namespace left out is one
+// whose workers never get the root and take no gateway key (#2004).
+func TestGatewayRootNamespaces(t *testing.T) {
+	for name, tc := range map[string]struct {
+		others []string
+		want   []string
+	}{
+		"own only":         {nil, []string{"aerolvm"}},
+		"and the workers'": {[]string{"aerolvm-workers"}, []string{"aerolvm", "aerolvm-workers"}},
+		"own listed too":   {[]string{"aerolvm", "aerolvm-workers"}, []string{"aerolvm", "aerolvm-workers"}},
+		"two others":       {[]string{"w1", "w2", "w1"}, []string{"aerolvm", "w1", "w2"}},
+	} {
+		if got := gatewayRootNamespaces("aerolvm", tc.others); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
 	}
 }
 

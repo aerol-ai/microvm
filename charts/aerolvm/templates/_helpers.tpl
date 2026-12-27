@@ -746,3 +746,39 @@ in (gateway-signer.yaml). */ -}}
 {{- define "aerolvm.gatewaySignerSecret" -}}
 {{ .Values.cluster.name }}-gateway-signer
 {{- end -}}
+
+{{- /* The ConfigMap a remote cell's gateways publish their root to
+(#2004, gateway-signer.yaml), in their namespace and the workers'. */ -}}
+{{- define "aerolvm.gatewayRootConfigMap" -}}
+{{ .Values.cluster.name }}-gateway-root
+{{- end -}}
+
+{{- /* "true" when a remote cell's gateways and workers mount the root
+ConfigMap and check every key the gateways hand them with it alone
+(cluster.orchestrator.remote.gatewayRootPin, on by default). Off, they
+take no gateway key at all: the emergency stop, never a way to run. */ -}}
+{{- define "aerolvm.gatewayRootPinned" -}}
+{{- if and (include "aerolvm.remoteCell" .) (ne (toString (.Values.cluster.orchestrator.remote | default dict).gatewayRootPin) "false") }}true{{ end -}}
+{{- end -}}
+
+{{- define "aerolvm.gatewayRootEnv" -}}
+{{- if include "aerolvm.gatewayRootPinned" . }}
+- { name: SB_GATEWAY_ROOT_FILE, value: /etc/aerolvm/gateway-root/roots }
+{{- end }}
+{{- end -}}
+
+{{- /* The whole ConfigMap as a folder, not a subPath: kubelet updates a
+folder mount when the gateways write a new root, and never a subPath. */ -}}
+{{- define "aerolvm.gatewayRootMount" -}}
+{{- if include "aerolvm.gatewayRootPinned" . }}
+- { name: gateway-root, mountPath: /etc/aerolvm/gateway-root, readOnly: true }
+{{- end }}
+{{- end -}}
+
+{{- define "aerolvm.gatewayRootVolume" -}}
+{{- if include "aerolvm.gatewayRootPinned" . }}
+- name: gateway-root
+  configMap:
+    name: {{ include "aerolvm.gatewayRootConfigMap" . }}
+{{- end }}
+{{- end -}}

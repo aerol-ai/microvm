@@ -1684,13 +1684,42 @@ runbook:
 ## SandboxdGatewayKeysRefused
 
 **What it means.** A gateway or worker refused signed key entries or a
-revoked-token list the data ring did not sign, two keys under one key id,
-or dropped revocations from a full list. This alert is the same rule as
-in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
-runbook: [Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
+revoked-token list that no gateway root it pins signed, two keys under one
+key id, or dropped revocations from a full list. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[Gateway keys refused](secrets-and-audit.md#gateway-keys-refused).
 
-**Check.** Read the node's ring with `sandboxd key status` and compare it
-with the gateways'.
+**Check.** Compare the node's mounted root,
+`/etc/aerolvm/gateway-root/roots` in its `agent` container, with the
+ConfigMap `<cluster.name>-gateway-root` in the gateways' namespace.
+
+## SandboxdGatewayRootChanged
+
+**What it means.** A signer gateway found a root ConfigMap
+(`<cluster.name>-gateway-root`) that held something other than the root in
+its signer Secret: the Secret lost its root, or someone else wrote the
+ConfigMap. Either the gateway wrote it back, or it could not, and
+`aerolvm_gateway_roots{key="foreign"}` stays above 0 while the ConfigMap
+stands. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway root changed](secrets-and-audit.md#gateway-root-changed).
+
+**Check.** Read the gateways' log for `gateway root:`, and the API
+server's audit log for writes to the ConfigMap in the gateways' and the
+workers' namespaces.
+
+## SandboxdGatewayRootMissing
+
+**What it means.** A gateway or worker of a remote cell has had no gateway
+root for 10 minutes, so it takes no gateway key and gateway-signed tokens
+fail on it. A new install has no root for only a few minutes, so it does
+not page. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Gateway root missing](secrets-and-audit.md#gateway-root-missing).
+
+**Check.** `kubectl -n <namespace> get configmap <cluster.name>-gateway-root -o yaml`
+in the node's namespace: it must list one `ed25519:` line.
 
 ## SandboxdTokenRecordRefused
 
@@ -1705,13 +1734,15 @@ names the token id and the reason.
 
 ## SandboxdTokenRecordsUnchecked
 
-**What it means.** A gateway or worker of a remote cell has refused API
-token records for five minutes because it could not check them: it has
-read no approval key, or no signed revoked-token list, from the gateways
-since it started. It fails closed, so API tokens get 401 on that pod. This
-is an outage of the gateways' key feed, not a security incident. This
-alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
-keeps that name and its runbook:
+**What it means.** A gateway or worker of a remote cell has kept refusing
+API token records it could not check for five minutes: it has read no
+approval key, or no signed revoked-token list, from the gateways since it
+started, or its mount of the gateway root ConfigMap holds no root yet. It
+fails closed, so API tokens get 503 on that pod, with Retry-After. This
+is an outage of the gateways' key feed, not a security incident. A new
+cell's short burst before the kubelet refreshes the mount does not page.
+This alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`,
+so it keeps that name and its runbook:
 [Token records unchecked](secrets-and-audit.md#token-records-unchecked).
 
 **Check.** Check that a gateway pod's signer is ready

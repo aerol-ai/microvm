@@ -2512,6 +2512,21 @@ type Config struct {
 	// through the Kubernetes API, under the key SB_IDENTITY_FILE names, and
 	// signs each change as the next approved version (Phase 4i, #2168).
 	ClusterGatewayIdentityConfigMap string
+	// ClusterGatewayRootConfigMap is the ConfigMap, in the gateway's own
+	// namespace, that a signer gateway publishes the gateways' root to
+	// (#2004, gatewaysigner RootMap), SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP.
+	// The chart makes it and lets only the gateways update it.
+	ClusterGatewayRootConfigMap string
+	// ClusterGatewayRootNamespaces are the other namespaces the signer
+	// gateway writes the same ConfigMap in, SB_CLUSTER_GATEWAY_ROOT_NAMESPACES
+	// (a comma list): the workers' namespace. A pod mounts a ConfigMap of
+	// its own namespace only, and the workers run in another one.
+	ClusterGatewayRootNamespaces []string
+	// GatewayRootFile is that ConfigMap's roots key as a remote cell's
+	// gateway or worker mounts it, read-only, SB_GATEWAY_ROOT_FILE. It is
+	// the only root a worker checks key-set entries with: with none, a
+	// worker takes no entry and so checks no sandbox token.
+	GatewayRootFile string
 	// ClusterLinkLanes, SB_CLUSTER_LINK_LANES on an orchestrator node, is
 	// how many link sessions one gateway may hold to it (1 to
 	// MaxLinkLanes); 0 means the cluster package's default, 4.

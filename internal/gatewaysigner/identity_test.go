@@ -21,7 +21,6 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/pkg/secrets"
 	"github.com/aerol-ai/microvm/pkg/signedkey"
-	"github.com/aerol-ai/microvm/pkg/signing"
 )
 
 const testLead = 15 * time.Minute
@@ -130,12 +129,9 @@ func exponent3Key(t *testing.T) *rsa.PrivateKey {
 
 // identityEntries checks entries as a worker does and returns the
 // cloud-identity ones by kid. Token entries are counted, not returned.
-func identityEntries(t *testing.T, ring *secrets.Cipher, gen uint64, entries [][]byte) (map[string]signedkey.Entry, int) {
+func identityEntries(t *testing.T, g *Signer, gen uint64, entries [][]byte) (map[string]signedkey.Entry, int) {
 	t.Helper()
-	ks, err := signing.NewKeySet(ring.RingVerifyKeys()...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ks := rootSet(t, g)
 	out, tokens := map[string]signedkey.Entry{}, 0
 	for _, raw := range entries {
 		if _, _, err := signedkey.Verify(ks, signedkey.UseSandboxToken, raw); err == nil {
@@ -251,7 +247,7 @@ func TestIdentityFirstKeys(t *testing.T) {
 	if err != nil || gen != 1 {
 		t.Fatalf("Entries = %d, %v", gen, err)
 	}
-	ids, tokens := identityEntries(t, ring, gen, entries)
+	ids, tokens := identityEntries(t, g, gen, entries)
 	if tokens != 1 || len(ids) != 2 {
 		t.Fatalf("entries: %d token, %d identity", tokens, len(ids))
 	}
@@ -291,7 +287,7 @@ func TestIdentityFirstKeys(t *testing.T) {
 // holds no identity key.
 func TestIdentityLeavesANewerState(t *testing.T) {
 	ring, f, clock := dataRing(t), emptySecret(), newClock()
-	plain := fmt.Sprintf(`{"version":%d,"generation":4,"token_keys":[{"id":1073741826,"seed":"CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=","created":1800080000}]}`, StateVersion+1)
+	plain := fmt.Sprintf(`{"version":%d,"generation":4,"root":{"seed":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg=","created":1800000000},"token_keys":[{"id":1073741826,"seed":"CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAg=","created":1800080000}]}`, StateVersion+1)
 	sealed, err := ring.EncryptWithAAD([]byte(plain), stateAAD("aerolvm/t-gateway-signer"))
 	if err != nil {
 		t.Fatal(err)
@@ -379,12 +375,12 @@ func TestIdentityOff(t *testing.T) {
 
 // A version 2 state, sealed under the current ring key: a gateway that
 // keeps the identity keys adds them in one write at the next generation,
-// and the token keys and everything else stay as they were. No token key
-// rotates for it.
+// with the root (#2004) that version lacks, and the token keys and
+// everything else stay as they were. No token key rotates for it.
 func TestIdentityAddedToAnOlderState(t *testing.T) {
 	ring, f, clock := dataRing(t), emptySecret(), newClock()
 	old := goodStateV2()
-	old.Version = 2
+	old.Version, old.Root = 2, nil
 	put(t, f, ring, old)
 	g := identityOn(t, signerOn(t, f, ring, clock))
 	before := f.writes()
@@ -396,8 +392,8 @@ func TestIdentityAddedToAnOlderState(t *testing.T) {
 		t.Fatalf("stored = %v", got.LogValue())
 	}
 	want := old.clone()
-	want.Version, want.Generation, want.IdentityKeys = StateVersion, old.Generation+1, got.IdentityKeys
-	if fmt.Sprint(got.LogValue()) != fmt.Sprint(want.LogValue()) || !bytes.Equal(got.TokenKeys[1].Seed, old.TokenKeys[1].Seed) ||
+	want.Version, want.Generation, want.IdentityKeys, want.Root = StateVersion, old.Generation+1, got.IdentityKeys, got.Root
+	if fmt.Sprint(got.LogValue()) != fmt.Sprint(want.LogValue()) || got.Root == nil || !bytes.Equal(got.TokenKeys[1].Seed, old.TokenKeys[1].Seed) ||
 		got.Identity.Version != old.Identity.Version || len(got.Revoked) != len(old.Revoked) {
 		t.Fatalf("the write changed more than the identity keys: %v", got.LogValue())
 	}
@@ -408,7 +404,7 @@ func TestIdentityAddedToAnOlderState(t *testing.T) {
 func TestIdentityAddedAtARingPromote(t *testing.T) {
 	ring, f, clock := dataRing(t), emptySecret(), newClock()
 	old := goodStateV2()
-	old.Version = 2
+	old.Version, old.Root = 2, nil
 	put(t, f, ring, old)
 	if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
 		t.Fatal(err)
@@ -439,7 +435,7 @@ func TestApprovalKeyAddedWithIdentity(t *testing.T) {
 		return st
 	}
 	v1 := goodState()
-	v1.Version = 1
+	v1.Version, v1.Root = 1, nil
 	for _, tc := range []struct {
 		name string
 		old  State
@@ -578,7 +574,7 @@ func TestIdentityRingPromote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids, _ := identityEntries(t, ring, gen, entries)
+	ids, _ := identityEntries(t, g, gen, entries)
 	retired := ids[oldActive.ID]
 	if len(ids) != 3 || !retired.NotAfter.Equal(clock.now().Add(cloudidentity.RetiredKeyPublishedFor).Truncate(time.Second)) {
 		t.Fatalf("entries: %d, retired key ends %s", len(ids), retired.NotAfter)
@@ -586,7 +582,7 @@ func TestIdentityRingPromote(t *testing.T) {
 	// The retired key leaves the entries when its window ends.
 	clock.add(cloudidentity.RetiredKeyPublishedFor)
 	gen, entries, _ = g.Entries()
-	if ids, _ := identityEntries(t, ring, gen, entries); len(ids) != 2 || ids[oldActive.ID].KeyID != "" {
+	if ids, _ := identityEntries(t, g, gen, entries); len(ids) != 2 || ids[oldActive.ID].KeyID != "" {
 		t.Fatalf("entries after the window: %d", len(ids))
 	}
 }

@@ -13,7 +13,6 @@ import (
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/signedkey"
-	"github.com/aerol-ai/microvm/pkg/signing"
 )
 
 // Cloud identity in a remote cell (plans/managed-sandbox-plane.md Phase 4b
@@ -24,10 +23,10 @@ import (
 //	signer gateway   keeps the keys on each pass; serves the JWKS from its
 //	                 last read of the Secret; signs a sandbox's token for
 //	                 the worker that owns it (the owner read from the
-//	                 leader), with the key's ring-signed entry; serves the
+//	                 leader), with the key's root-signed entry; serves the
 //	                 customer's rotate route
 //	worker           has a gateway sign its sandboxes' tokens, and pushes
-//	                 one only once it checks with a key the data ring
+//	                 one only once it checks with a key the gateways' root
 //	                 signed and is this sandbox's
 //	remote server    keeps no key, signs nothing, rotates nothing (403),
 //	                 and serves no JWKS
@@ -123,7 +122,7 @@ func (s *Service) rotateIdentityKeyAtGateway(ctx context.Context, ifActive strin
 // /v1/cluster/internal/identity/sign in a remote cell). As for sandbox
 // tokens (SignSandboxTokenAtGatewayFor), only a worker asks, and the owner
 // is read from the leader. The answer carries the signing key's entry the
-// data ring signed, which the worker checks the token with.
+// gateways' root signed (#2004), which the worker checks the token with.
 func (s *Service) SignIdentityTokenAtGatewayFor(ctx context.Context, peerID, peerRole string, req cluster.IdentityTokenSignRequest) (cluster.IdentityTokenSignResponse, error) {
 	if !s.IdentityEnabled() {
 		// Not ErrIdentityDisabled (404): the worker would stop at this
@@ -171,14 +170,15 @@ func (s *Service) SignIdentityTokenAtGatewayFor(ctx context.Context, peerID, pee
 	return resp, nil
 }
 
-// identityKeyEntry is kid's entry among the signer's own, as the data ring
-// signed it.
+// identityKeyEntry is kid's entry among the signer's own, as the gateways'
+// root signed it, checked under the roots this gateway pins: the worker
+// checks it the same way (checkGatewayIdentityToken).
 func (s *Service) identityKeyEntry(g *gatewaysigner.Signer, kid string) ([]byte, error) {
 	_, entries, err := g.Entries()
 	if err != nil {
 		return nil, err
 	}
-	ks, err := s.dataRingKeySet()
+	ks, err := s.gatewayRootKeySet()
 	if err != nil {
 		return nil, err
 	}
@@ -190,16 +190,6 @@ func (s *Service) identityKeyEntry(g *gatewaysigner.Signer, kid string) ([]byte,
 	return nil, fmt.Errorf("no signed entry for identity key %s", kid)
 }
 
-// dataRingKeySet is the data ring's verify keys. A node with no data ring
-// has none, and signing.NewKeySet refuses an empty set.
-func (s *Service) dataRingKeySet() (signing.KeySet, error) {
-	ks, err := signing.NewKeySet(s.dataRing().RingVerifyKeys()...)
-	if err != nil {
-		return ks, fmt.Errorf("the data ring's keys: %w", err)
-	}
-	return ks, nil
-}
-
 // gatewayIdentityCluster is a remote worker's way to the gateways.
 type gatewayIdentityCluster interface {
 	SignIdentityTokenAtGateway(context.Context, cluster.IdentityTokenSignRequest) (cluster.IdentityTokenSignResponse, error)
@@ -207,7 +197,7 @@ type gatewayIdentityCluster interface {
 
 // signIdentityTokenAtGateway has a gateway sign sb's token, on a remote
 // worker, and checks what comes back before it is pushed: signed with a
-// key whose entry the data ring signed, live now, and a token for this
+// key whose entry the gateways' root signed, live now, and a token for this
 // sandbox, its owner and its identity, from this issuer. The cloud checks
 // the signature again against the gateways' JWKS; this check is what keeps
 // a token signed with another key, or for another sandbox or role, out of
@@ -234,7 +224,7 @@ func (s *Service) signIdentityTokenAtGateway(ctx context.Context, sb *models.San
 // checkGatewayIdentityToken checks a gateway's answer (see
 // signIdentityTokenAtGateway) and returns the token's own claims.
 func (s *Service) checkGatewayIdentityToken(resp cluster.IdentityTokenSignResponse, sb *models.Sandbox, row store.SandboxIdentity) (cloudidentity.Claims, error) {
-	ks, err := s.dataRingKeySet()
+	ks, err := s.gatewayRootKeySet()
 	if err != nil {
 		return cloudidentity.Claims{}, err
 	}

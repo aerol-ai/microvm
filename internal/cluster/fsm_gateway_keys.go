@@ -13,10 +13,10 @@ import (
 // 4b). In a remote cell the customer's gateways hold the keys that sign
 // sandbox tokens and cloud-identity tokens, in a Kubernetes Secret only
 // they can read (internal/gatewaysigner). The rest of the cell needs only
-// the public halves: one entry per key, each signed by the data ring's
-// root key (pkg/signedkey). The gateways publish the entries here, so
-// every node can read them from the cell, and a worker checks each one
-// before it trusts the key.
+// the public halves: one entry per key, each signed by the gateways' root,
+// a key in that Secret alone (pkg/signedkey, #2004). The gateways publish
+// the entries here, so every node can read them from the cell, and a
+// worker checks each one before it trusts the key.
 //
 //	gateway ─► writes its Secret (compare-and-set), generation N
 //	        ─► signs one entry per key, with generation N
@@ -26,10 +26,11 @@ import (
 //	workers ◄─ GET gateway-keys ◄─ any server
 //
 // The apply keeps the entries opaque, on purpose. The cell's servers do
-// not hold the data ring, so they cannot check a signature; the workers
-// do, and that check is what stops a key the cell adds. A rule on the
-// entries' contents inside the apply would also bind every later build to
-// replay old log entries under it. So the apply checks only their shape:
+// not pin the gateways' root, so they cannot check a signature; the
+// workers do, and that check is what stops a key the cell adds. A rule on
+// the entries' contents inside the apply would also bind every later
+// build to replay old log entries under it. So the apply checks only
+// their shape:
 // 1 to maxGatewayKeyEntries entries, none empty, none longer than
 // maxGatewayKeyEntrySize, no two the same. Raising a bound later is safe for
 // replay; lowering one is not. It stores the entries sorted, so two

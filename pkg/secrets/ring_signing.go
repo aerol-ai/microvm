@@ -30,6 +30,13 @@ import (
 // every key the ring holds verifies, so a set signed before a promote still
 // checks until the old ring key is retired, and nothing it signed checks
 // after that.
+//
+// Nothing signs or checks with it any more (#2004). Every worker holds the
+// data ring, so every worker could sign a key set every other node took.
+// The gateway key sets are signed by the gateways' root instead
+// (internal/gatewaysigner RootKey), which only the gateways hold. The key
+// stays derived until its code is removed; internal/gatewaysigner
+// TestNoKeySetSignedByTheRing fails on any new use outside this package.
 const ringSigningKeyInfo = "aerolvm-ring-signing/v1"
 
 func deriveRingSigningKey(key []byte) (ed25519.PrivateKey, error) {

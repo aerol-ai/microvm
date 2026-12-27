@@ -307,7 +307,7 @@ func TestFeedNeverServesTheOldKeyWithoutItsList(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", step.name, err)
 		}
-		_, oldKey := entriesOf(t, ring, entries, signedkey.UseApproval)[old]
+		_, oldKey := entriesOf(t, g, entries, signedkey.UseApproval)[old]
 		_, oldListed := l.Revoked[testID(1)]
 		_, newListed := l.Revoked[testID(4)]
 		if oldKey && !oldListed {

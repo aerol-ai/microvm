@@ -735,6 +735,10 @@ type Service struct {
 	// tokens: the gateway signer and the mirror of its entries
 	// (gateway_signing.go).
 	gatewaySigning gatewaySigningState
+	// gatewayRoot is the roots a remote cell's data node checks the
+	// gateways' entries with, and a signer gateway's root publish
+	// (gateway_roots.go).
+	gatewayRoot gatewayRootState
 
 	// Warm-pool entries (warm_pools.go). warmPoolStore replaces the backend
 	// in tests; nil picks the store or the cluster. warmPoolTargets are this

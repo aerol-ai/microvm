@@ -171,6 +171,10 @@ containers:
       {{- end }}
       {{- if $signer }}
       - { name: SB_CLUSTER_GATEWAY_SIGNER_SECRET, value: {{ include "aerolvm.gatewaySignerSecret" $root | quote }} }
+      # The root ConfigMap it publishes the gateways' root to (#2004),
+      # here and in the workers' namespace, where the workers mount it.
+      - { name: SB_CLUSTER_GATEWAY_ROOT_CONFIGMAP, value: {{ include "aerolvm.gatewayRootConfigMap" $root | quote }} }
+      - { name: SB_CLUSTER_GATEWAY_ROOT_NAMESPACES, value: {{ $root.Values.cluster.workerNamespace | quote }} }
       {{- if include "aerolvm.identityFileOn" $root }}
       - { name: SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP, value: {{ include "aerolvm.identityFileConfigMap" $root | quote }} }
       {{- end }}
@@ -195,6 +199,7 @@ containers:
       them refuses a token the workers take. Never the admin token on a
       gateway: that stays a server's alone (above). */}}
       {{- with include "aerolvm.identityEnv" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with and $gateway (include "aerolvm.gatewayRootEnv" $root) }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- range $k, $v := $root.Values.worker.extraEnv }}
       {{- /* A server makes a platform volume's record, from the same
@@ -258,6 +263,7 @@ containers:
       - { name: gateway-api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
       {{- end }}
       {{- with include "aerolvm.identityFileMount" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with and $gateway (include "aerolvm.gatewayRootMount" $root) }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditMount" $root }}{{ . | nindent 6 }}{{ end }}
   {{- if $edge }}
   - name: edge
@@ -285,6 +291,7 @@ containers:
   {{- end }}
 volumes:
   {{- with include "aerolvm.identityFileVolume" $root }}{{ . | nindent 2 }}{{ end }}
+  {{- with and $gateway (include "aerolvm.gatewayRootVolume" $root) }}{{ . | nindent 2 }}{{ end }}
   {{- with include "aerolvm.auditVolume" $root }}{{ . | nindent 2 }}{{ end }}
   - { name: etc, emptyDir: {} }
   - { name: state, emptyDir: {} }

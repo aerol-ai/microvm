@@ -787,6 +787,7 @@ containers:
       - { name: SB_ENABLE_CADDY, value: "false" }
       {{- end }}
       {{- with include "aerolvm.identityEnv" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.gatewayRootEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- range $k, $v := $root.Values.worker.extraEnv }}
       - { name: {{ $k }}, value: {{ $v | quote }} }
@@ -826,6 +827,7 @@ containers:
       - { name: etc, mountPath: /etc/sandboxd }
       {{- end }}
       {{- with include "aerolvm.identityFileMount" $root }}{{ . | nindent 6 }}{{ end }}
+      {{- with include "aerolvm.gatewayRootMount" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditMount" $root }}{{ . | nindent 6 }}{{ end }}
       {{- if $split }}
       # The folder sandboxd shares with the root helper (the helper's
@@ -972,6 +974,7 @@ containers:
       - { name: egress-state, mountPath: /var/lib/aerolvm-egress }
 volumes:
   {{- with include "aerolvm.identityFileVolume" $root }}{{ . | nindent 2 }}{{ end }}
+  {{- with include "aerolvm.gatewayRootVolume" $root }}{{ . | nindent 2 }}{{ end }}
   {{- with include "aerolvm.auditVolume" $root }}{{ . | nindent 2 }}{{ end }}
   - name: containerd
     {{- toYaml $root.Values.worker.containerdVolume | nindent 4 }}

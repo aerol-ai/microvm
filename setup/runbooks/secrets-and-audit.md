@@ -1783,15 +1783,18 @@ so every API token made before already stopped working.
 ### Gateway keys refused
 
 `SandboxdGatewayKeysRefused`: a gateway or worker refused signed key
-entries, or a list of revoked API tokens. `unverified` means the data ring
-did not sign an entry or a list, so it did not come from the gateways:
-nothing else holds the ring's signing key. `conflict` means two keys claim
-one key id. The node keeps the keys and lists it verified and checks no
-token with a refused key, so tokens keep working.
+entries, or a list of revoked API tokens. `unverified` means no gateway
+root the node pins signed an entry or a list, so it did not come from the
+gateways: nothing else holds the root's private key
+([Gateway root](#gateway-root)). `conflict` means two keys claim one key
+id. The node keeps the keys and lists it verified and checks no token with
+a refused key, so tokens keep working.
 
-1. Rule out a ring rotation step done out of order: a key promoted on a
-   gateway before every node staged it. Finish the rotation; the alert
-   stops when every node holds the key.
+1. Rule out a root change the node's mount has not caught up with. After
+   [Gateway root changed](#gateway-root-changed), a node refuses the new
+   root's entries until kubelet updates its mount of the root ConfigMap
+   (up to about 2 minutes). It takes them at its next read after that,
+   and the alert clears 15 minutes later.
 2. Otherwise treat it as a security incident: someone added a key or a
    list to what the node reads. Tell Aerol support at once. If the gateways
    also log `the cell did not take the signed key entries` with the error
@@ -1814,6 +1817,172 @@ node takes such a token again only if the cell serves its record again.
    that time: that is the only way a removed record comes back.
 4. If it was, [rotate the approval key](#rotate-the-approval-key): no node
    takes a record the old key signed.
+
+### Gateway root
+
+In a remote cell, the gateways sign every key they hand the nodes (the
+sandbox-token keys, the cloud-identity keys and the API token approval
+key) and the list of revoked API tokens with one root key. The root's
+private half is in the signer Secret, `<cluster name>-gateway-signer`, so
+only the gateways hold it. The orchestrator and the workers never do. A
+worker cannot sign a key that another node takes.
+
+The gateways write the root's public half to the ConfigMap
+`<cluster name>-gateway-root`, under the key `roots`. The chart makes it in
+two namespaces: the gateways' and the workers' (`cluster.workerNamespace`),
+since a pod can mount only a ConfigMap of its own namespace. Only the
+gateways' service account may change it: the chart's Role gives it get and
+update on that one name in each namespace. Every gateway and worker mounts
+it read-only at `/etc/aerolvm/gateway-root` and takes only keys that a root
+it lists signed. A node that finds no root takes no key. It never falls
+back to anything else.
+
+The chart gives no one else a right to write it. But anyone your cluster
+lets update ConfigMaps in either namespace (a cluster admin, a CI account
+bound to `edit`) can write it too, and so can add a root of their own:
+nodes then take keys that root signed, until the gateways write theirs
+back. Keep that list short.
+
+The gateways write exactly one root, the Secret's. If the ConfigMap holds
+anything else (another root added, an old root, text that does not read,
+another key, or `binaryData`), the next gateway pass writes the Secret's
+root over it, and that pages ([Gateway root changed](#gateway-root-changed)).
+If the gateways cannot write it back (the ConfigMap was made `immutable`,
+or their right to update it was taken away), the alert stays up until it
+is fixed.
+
+**A new install.** The chart makes the ConfigMap empty, so pods start, but
+they hold no root yet. The first gateway pass writes it within 30 seconds
+of a gateway being ready. kubelet then updates each pod's mount, which
+takes up to about 2 minutes. Until then, sandbox tokens and cloud-identity
+tokens the gateways signed do not work on that node. Each such node logs
+`gateway root: no gateway root yet` at info level. That is not an error,
+and [Gateway root missing](#gateway-root-missing) waits 10 minutes, so a new
+install does not page. A root that does not match counts as `unverified`
+under [Gateway keys refused](#gateway-keys-refused), which is a different
+alert.
+
+**Not on Kubernetes.** A remote cell whose nodes run as machine installs
+(systemd) has no gateway signer, so it has no root and no ConfigMap. Its
+nodes set no `aerolvm_gateway_roots` gauge, and nothing here pages.
+
+#### If the root is lost
+
+The root is lost with the signer Secret: it was deleted, emptied, or put
+back from a backup taken before the root changed.
+
+1. If you have a backup of the Secret from after the last root change, put
+   it back, same name and namespace
+   ([Gateway signer not ready](#gateway-signer-not-ready), `no-secret`).
+2. Otherwise let the gateways make a new root. If the Secret is gone, run
+   `helm upgrade`: the chart makes it again, empty. The gateways then write
+   new keys and a new root (a `wiped` reset,
+   [Gateway signer reset](#gateway-signer-reset)), and write the new root
+   over both ConfigMaps
+   ([Gateway root changed](#gateway-root-changed) fires, as expected).
+3. Nodes take the new keys once kubelet updates their mount (up to about
+   2 minutes), and drop every key the old root signed at the same time.
+   Until then they refuse the new keys, and
+   [Gateway keys refused](#gateway-keys-refused) with `unverified` may
+   fire for that window. Every token signed before stops working, as after
+   any `wiped` reset. Clients ask for new ones.
+
+If the ConfigMap is lost instead, gateways and workers that run keep the
+root they mounted. A new pod does not start until the ConfigMap is back,
+because it mounts it. Run `helm upgrade`: the chart makes it again, empty,
+and the next gateway pass writes the root.
+
+#### Emergency stop
+
+Use this only when you suspect a gateway is compromised. Set
+`cluster.orchestrator.remote.gatewayRootPin=false` and run `helm upgrade`.
+Every gateway and worker restarts without the root mount. While it is off,
+the workers take no gateway key at all, so **every token the gateways
+signed stops working on the workers**: sandbox tokens, cloud-identity
+tokens, and API tokens a worker checks. Nothing a gateway signs works on a
+worker again until you set it back to `true`. The gateways keep checking
+their own keys with the root in their Secret.
+
+1. Turn the pin off, as above.
+2. Find the compromised gateway and replace it: new pod, new node if the
+   node itself is in doubt.
+3. Make new keys and a new root: delete the signer Secret and run
+   `helm upgrade`, which makes it again, empty
+   ([If the root is lost](#if-the-root-is-lost), step 2). The old root
+   then signs nothing any node takes.
+4. Set `gatewayRootPin` back to `true` and run `helm upgrade`. Workers
+   mount the new root and take the new keys. Clients ask for new tokens,
+   and API token holders make new API tokens, since the approval key
+   changed too.
+
+### Gateway root changed
+
+`SandboxdGatewayRootChanged`: a signer gateway found a root ConfigMap that
+held something other than the root its signer Secret holds: another root,
+a list it cannot read, another key, `binaryData`, or the `immutable` mark.
+In normal running the root never changes, so one of two things happened:
+
+- The signer Secret lost its root: it was wiped, or put back from a backup
+  taken before the root changed. [Gateway signer reset](#gateway-signer-reset)
+  fires too. Follow [If the root is lost](#if-the-root-is-lost).
+- Someone other than the gateways wrote the ConfigMap: they added a root,
+  or put in another one. Treat this as a security incident. Until the
+  ConfigMap is right again and each node's mount holds it, every node
+  that mounts it takes keys that any root it lists signed. Find who wrote
+  it in the API server's audit log (on EKS you turn audit logging on
+  yourself), and check every Role and ClusterRole that can update
+  ConfigMaps in the gateways' and the workers' namespaces.
+  `aerolvm k8s verify` checks only the gateways' own rights, and that no
+  other pod of the install holds a Kubernetes API token; it does not
+  check people or other workloads in your cluster.
+
+Then check whether the gateways wrote it back. On a gateway, read
+`aerolvm_gateway_roots{key="foreign"}`:
+
+- 0: the gateway wrote its root back. Once a node's mount holds the new
+  list (up to about 2 minutes), the node drops every key that a root no
+  longer listed signed, and takes the gateways' keys again.
+  `aerolvm_gateway_keys_dropped_total` goes up by one on each node then.
+- Above 0: the gateway could not write it back, so the list stands and the
+  alert stays up. The gateway's log says `the root ConfigMap was not
+  updated` and `holds something other than this gateway's root`. The
+  ConfigMap was made `immutable` (the API server then refuses every
+  update, and the mark cannot be taken off), or the gateways' right to
+  update it was taken away. Delete the ConfigMap and run `helm upgrade`
+  to make it again (for the `immutable` case), or put the chart's Role
+  back. The next gateway pass writes the root, within 30 seconds. If you
+  cannot fix it at once, consider the
+  [emergency stop](#emergency-stop): it stops every node taking gateway
+  keys, so no root in the list is trusted.
+
+Read the ConfigMap with
+`kubectl -n <namespace> get configmap <cluster name>-gateway-root -o yaml`
+in both namespaces. Each must hold one key, `roots`, with one line:
+`ed25519:` and the root.
+
+### Gateway root missing
+
+`SandboxdGatewayRootMissing`: a gateway or worker of a remote cell has had
+no gateway root for 10 minutes. Its mount of the root ConfigMap is empty or
+does not read. It takes no gateway key, so sandbox tokens and
+cloud-identity tokens fail on it. A new install waits only a few minutes
+([Gateway root](#gateway-root)), so this is not that.
+
+1. Check that a gateway is ready
+   ([Gateway signer not ready](#gateway-signer-not-ready)): only a gateway
+   that has read its signer Secret writes the root.
+2. Read the gateways' log for `the root ConfigMap was not updated`. The
+   error names the ConfigMap (`<namespace>/<name>`). With
+   `not allowed to use the root ConfigMap`, the gateways' service account
+   may not update it in that namespace: check the chart's Role
+   `<cluster name>-gateway-root` and its RoleBinding in the workers'
+   namespace, or the gateway signer's Role in the gateways' namespace.
+   With `the root ConfigMap does not exist`, it is gone: run
+   `helm upgrade`.
+3. Read the node's log for `gateway root:`. `the root file is not
+   readable` means the ConfigMap holds text that does not read. The next
+   gateway pass writes it back, and
+   [Gateway root changed](#gateway-root-changed) fires.
 
 ### Token record refused
 
@@ -1851,19 +2020,40 @@ revoke. It is counted but not paged. A record the node could not check yet
 ### Token records unchecked
 
 `SandboxdTokenRecordsUnchecked`: a gateway or worker of a remote cell has
-refused API token records for five minutes because it could not check
-them. Callers with API tokens get 401 on that node. The node logs each
-refused record once, under "could not check yet". The reasons:
+kept refusing API token records it could not check for five minutes,
+with no gap of 2 minutes or more between refusals. Callers with API
+tokens get 503 on that node, with Retry-After: the token may be good, so
+the node never answers with the 401 of a bad one.
+A token that is bad in a way the node can see without a key (no
+signature), or that a list it holds revokes, still gets 401. The node
+logs each refused record once, under "could not check yet". The reasons:
 
 - `no_keys`: the node has read no approval key from the gateways since it
-  started.
-- `no_revoked_list`: it has read no revoked-token list that the data ring
-  signed. Until it has, it cannot tell "nothing revoked" from "not read
-  yet", so it refuses rather than let a revoked token through.
+  started, or its mount of the root ConfigMap holds no root yet (see
+  [Gateway root missing](#gateway-root-missing)).
+- `no_revoked_list`: it has read no revoked-token list that the gateways'
+  root signed. Until it has, it cannot tell "nothing revoked" from "not
+  read yet", so it refuses rather than let a revoked token through.
 
 A healthy cell never refuses for these: a lookup on a node that just
-started waits for its first read (up to about 4 s). So the gateways' key
-feed does not reach this node.
+started waits for its first read (up to about 4 s). One case is the
+exception, and clears by itself: a new cell's workers. Their mount of the
+root ConfigMap holds the root only after the kubelet's next refresh (up
+to about 2 minutes after the gateways publish it), so a call with an API
+token in that window gets 503. The refusals stop once the mount catches
+up, and a burst of up to about 3 minutes does not page. So when this
+alert fires, the refusals kept going: the gateways' key feed does not
+reach this node.
+
+A wiped signer Secret (see [Gateway signer reset](#gateway-signer-reset))
+has a short window too, which also clears by itself. Until a worker's
+mount lists the new root (up to about 2 minutes), the worker keeps the old
+approval key. A new API token is signed with the new key, so on that
+worker it gets 401, counted as `unknown_key`, not as a record it could
+not check: a record signed by a key no gateway made looks the same. Once
+the mount lists the new root, the worker drops the old keys; a call gets
+503 until it reads the new ones, then works. Tokens made before the wipe
+stop working: make new ones.
 
 1. Check that at least one gateway signs: `aerolvm_gateway_signer{key="ready"}`
    is 1 on a gateway. `SandboxdGatewaySignerNotReady` fires when it is not;
