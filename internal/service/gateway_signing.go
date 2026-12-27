@@ -433,8 +433,7 @@ func (s *Service) gatewayKeysPass(ctx context.Context) {
 
 // syncGatewaySigner is the signer's part of the pass, reported.
 func (s *Service) syncGatewaySigner(ctx context.Context, g *gatewaysigner.Signer, m *gatewayKeyMirror) gatewaysigner.Status {
-	published, known := m.highest()
-	st, _ := g.Sync(ctx, published, known)
+	st, _ := g.SyncPublished(ctx, m.publishedSet())
 	s.noteGatewaySigner(st)
 	if st.Signing {
 		m.offerOwn()
@@ -932,6 +931,26 @@ func (m *gatewayKeyMirror) highest() (uint64, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.gen, m.cellAnswered || m.gen > 0
+}
+
+// publishedSet is highest with that generation's sandbox-token keys. A
+// signer that finds its Secret rolled back ends each restored key by this
+// set, which every worker holds (gatewaysigner boundRestored, #2033).
+func (m *gatewayKeyMirror) publishedSet() gatewaysigner.Published {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := gatewaysigner.Published{Generation: m.gen, Known: m.cellAnswered || m.gen > 0}
+	for ref, e := range m.keys {
+		pub, ok := e.Public.(ed25519.PublicKey)
+		if ref.use != signedkey.UseSandboxToken || !ok {
+			continue
+		}
+		if p.TokenKeys == nil {
+			p.TokenKeys = map[uint32]gatewaysigner.PublishedKey{}
+		}
+		p.TokenKeys[ref.kid] = gatewaysigner.PublishedKey{Public: pub, NotAfter: e.NotAfter}
+	}
+	return p
 }
 
 // cellBehind reports whether the cell's last answer is below gen, or there

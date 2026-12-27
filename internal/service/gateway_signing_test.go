@@ -821,6 +821,73 @@ func TestGatewayPassResets(t *testing.T) {
 	}
 }
 
+// #2033 through the pass: a rolled-back Secret's restored key ends as the
+// set the cell published says, which the pass reads from the mirror. Still
+// current there, its tokens keep working, though it signs no more; absent
+// there (the cell had rotated it away), its tokens stop. Either way the
+// new key signs at once.
+func TestGatewayPassRolledBackKeyEndsAsPublished(t *testing.T) {
+	key1 := signedkey.GatewayKeyIDBit | 1
+	cases := []struct {
+		name string
+		// rollBack moves the cell past the Secret and returns the
+		// generation the reset writes.
+		rollBack func(t *testing.T, rc *remoteCell, gw *Service) uint64
+		oldWorks bool
+	}{
+		{"still current in the published set", func(t *testing.T, rc *remoteCell, gw *Service) uint64 {
+			var backup map[string]any
+			rc.secret.set(func(f *signerSecret) { backup = f.data })
+			// Generation 2 changes no token key, and the cell gets it.
+			if _, err := gw.gatewaySigner().Revoke(context.Background(), map[string]int64{"tok_000000000001": time.Now().Add(time.Hour).Unix()}); err != nil {
+				t.Fatal(err)
+			}
+			gw.gatewaySigningPass(context.Background())
+			if rec := rc.st.published(); rec.Generation != 2 {
+				t.Fatalf("the cell holds %d", rec.Generation)
+			}
+			rc.secret.set(func(f *signerSecret) { f.data = backup })
+			return 3
+		}, true},
+		{"rotated away: not in the published set", func(t *testing.T, rc *remoteCell, gw *Service) uint64 {
+			k := newOtherKey(signedkey.GatewayKeyIDBit | 5)
+			rc.st.setRecord(cluster.GatewayKeys{Generation: 5, Entries: [][]byte{entryFor(t, rc.ring, k, 5)}})
+			gw.gatewaySigning.mirror.mu.Lock()
+			gw.gatewaySigning.mirror.cellGen = 0
+			gw.gatewaySigning.mirror.mu.Unlock()
+			return 6
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := newRemoteCell(t)
+			gw := rc.gateway("gw-1")
+			rc.st.setGateways(gw)
+			ctx := context.Background()
+			gw.gatewaySigningPass(ctx) // generation 1: key 1
+			old := rc.mustIssue()
+			if c, _ := rc.worker.VerifySandboxToken(old.Token); c.KeyID != key1 {
+				t.Fatalf("the old token's key %d", c.KeyID)
+			}
+
+			gen := tc.rollBack(t, rc, gw)
+			gw.gatewaySigningPass(ctx)
+			if st := gw.gatewaySigner().Status(); st.Reset != gatewaysigner.ResetRolledBack || st.Generation != gen {
+				t.Fatalf("after the rollback: %+v", st)
+			}
+			rc.worker.gatewaySigning.mirror = nil // the worker reads the new set
+			_, err := rc.worker.VerifySandboxToken(old.Token)
+			if works := err == nil; works != tc.oldWorks {
+				t.Fatalf("the token key 1 signed before the rollback: works %v (%v), want %v", works, err, tc.oldWorks)
+			}
+			tok := rc.mustIssue()
+			if c, _ := rc.worker.VerifySandboxToken(tok.Token); c.KeyID != signedkey.GatewayKeyIDBit|uint32(gen) {
+				t.Fatalf("right after the rollback a new token has key %d, want the new key %d", c.KeyID, signedkey.GatewayKeyIDBit|uint32(gen))
+			}
+		})
+	}
+}
+
 // The sign route on a gateway (condition 1): only the sandbox's owner, a
 // worker, has a token signed; a server or another gateway is refused,
 // and so is a worker that does not own it.
