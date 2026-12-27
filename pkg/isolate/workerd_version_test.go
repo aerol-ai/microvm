@@ -20,7 +20,7 @@ func TestWorkerdVersion(t *testing.T) {
 		want    string
 		wantErr string
 	}{
-		{"pinned", "workerd 2026-07-17\n", nil, "2026-07-17", ""},
+		{"v1.20260717.1", "workerd 2026-07-17\n", nil, "2026-07-17", ""},
 		{"with V8's line", "workerd 2026-12-23\nv8 16.1.169.4\n", nil, "2026-12-23", ""},
 		{"no newline", "workerd 2026-10-25", nil, "2026-10-25", ""},
 		{"not workerd", "something 1.2.3\n", nil, "", "not \"workerd <date>\""},
@@ -66,7 +66,7 @@ func TestWorkerdVersionRunsTheBinary(t *testing.T) {
 
 func TestWorkerdRunsJitless(t *testing.T) {
 	for date, want := range map[string]bool{
-		"2026-07-17": false, // the pin before #2358
+		"2026-07-17": false, // v1.20260717.1, the pin before #2358
 		"2026-10-24": false,
 		"2026-10-25": true, // JitlessMinWorkerd
 		"2026-12-23": true,
