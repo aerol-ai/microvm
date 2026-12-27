@@ -672,7 +672,19 @@ type RolloutStatus struct {
 	ID     string `json:"id,omitempty"`
 	State  string `json:"state,omitempty"`
 	Target string `json:"target,omitempty"`
+	// Scope is the nodes the rollout moves: "servers" (the servers only),
+	// "data-plane" (the gateways and workers only) or "all" (every node).
+	// Without it, a second servers-only rollout to the data plane's target
+	// reads the same as the data plane's own (issue #2356). It is empty
+	// only in a status an operator from before the field wrote.
+	// +optional
+	Scope string `json:"scope,omitempty"`
 }
+
+// RolloutScopeAll is RolloutStatus.Scope for a rollout of every node. The
+// leader's record names that scope with no value (upgradewire.ScopeAll),
+// and an empty status field already means an operator from before Scope.
+const RolloutScopeAll = "all"
 
 // AerolCluster is one AerolVM cell.
 //

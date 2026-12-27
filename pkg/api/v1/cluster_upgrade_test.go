@@ -189,6 +189,28 @@ func TestClusterUpgradeErrorMapping(t *testing.T) {
 	}
 }
 
+// Issue #2356: the apply route hands start_only and retry_of to the
+// leader, answers its refusal of an ended rollout as a 409 with its own
+// code (the fleet fails the upgrade on it, where it tries a
+// rollout_conflict again later), and answers the rollout's scope.
+func TestClusterApplyUpgradeStartOnly(t *testing.T) {
+	stub := newUpgradeStub()
+	mux := joinRoutesMux(t, stub, joinOperator())
+	stub.rollout = &upgradewire.Rollout{ID: "r1", State: upgradewire.StateStaging, TargetVersion: "v2", Scope: upgradewire.ScopeDataPlane}
+	rr := serveBody(mux, http.MethodPost, upgradewire.ClusterUpgradePath+"?driver=operator", `{"version":"v2","scope":"data-plane","start_only":true,"retry_of":"r0"}`)
+	if rr.Code != http.StatusOK || !stub.applyReq.StartOnly || stub.applyReq.RetryOf != "r0" || !strings.Contains(rr.Body.String(), `"scope":"data-plane"`) {
+		t.Fatalf("apply = %d %s, request %+v", rr.Code, rr.Body.String(), stub.applyReq)
+	}
+	if rr := serveBody(mux, http.MethodPost, upgradewire.ClusterUpgradePath, `{"version":"v2"}`); rr.Code != http.StatusOK || stub.applyReq.StartOnly || stub.applyReq.RetryOf != "" {
+		t.Fatalf("plain apply = %d, request %+v", rr.Code, stub.applyReq)
+	}
+	stub.err = &cluster.RolloutError{Status: http.StatusConflict, Body: upgradewire.ErrorResponse{Error: upgradewire.ErrCodeRolloutEnded, Reason: "rollout r1 to v2 is stopped"}}
+	rr = serveBody(mux, http.MethodPost, upgradewire.ClusterUpgradePath, `{"version":"v2","start_only":true}`)
+	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), `"error":"rollout_ended"`) || !strings.Contains(rr.Body.String(), "is stopped") {
+		t.Fatalf("refused apply = %d %s", rr.Code, rr.Body.String())
+	}
+}
+
 func TestClusterUpgradeForwardsToLeader(t *testing.T) {
 	stub := newUpgradeStub()
 	stub.leader = "srv-2"
