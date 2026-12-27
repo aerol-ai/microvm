@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# kind-load-image.sh <cluster> <image>: put an image into every node of
+# kind cluster <cluster>, so that no pod there pulls it from the internet.
+#
+# kind load docker-image failed on GitHub's runners for every pulled image
+# (#2392's kubernetes job, run 52073728147). Docker's containerd image
+# store keeps only the runner's platform of a multi-platform image, while
+# its export still names every platform, and kind's import of the export
+# then fails. The pod-mode scripts let the node pull the image instead,
+# from registries that refuse GitHub's shared addresses: ECR Public
+# answered "429 Too Many Requests: Data limit exceeded", and every sandbox
+# step failed on ErrImagePull.
+#
+# So this exports the node's platform only (docker save --platform, from
+# Docker 28), loads that archive (kind load image-archive), and checks
+# that each node lists the image (crictl inspecti). If any of these fails,
+# it says which and exits 1, and the caller stops. Nothing falls back to a
+# pull on the node.
+#
+# Docker pulls an image it does not hold, for the node's platform: up to
+# three tries, AEROL_KIND_PULL_WAIT seconds apart (default 5), then three
+# times that. Pull Docker's official images from ECR Public with
+# scripts/pull-image.sh first: it falls back to mirror.gcr.io.
+#
+# AEROL_KIND_PLATFORM sets the platform (default linux/<Docker's arch>).
+set -euo pipefail
+
+me=kind-load-image.sh
+cluster="${1:-}" image="${2:-}"
+if [[ $# != 2 || -z "$cluster" || -z "$image" || "$image" == *[[:space:]]* ]]; then
+  echo "$me: usage: $me <kind cluster> <image>" >&2
+  exit 2
+fi
+fail() {
+  echo "$me: could not load $image into kind cluster $cluster: $*" >&2
+  echo "$me: the node would pull it from the internet instead, so this stops here" >&2
+  exit 1
+}
+# The last lines of a command's output, on one line, for a message.
+tail_of() { tail -n 3 <<<"$1" | tr '\n' ' '; }
+
+nodes="$(kind get nodes --name "$cluster" 2>/dev/null)" || true
+[[ -n "$nodes" ]] || fail "kind lists no nodes for it"
+
+platform="${AEROL_KIND_PLATFORM:-}"
+if [[ -z "$platform" ]]; then
+  case "$(docker info --format '{{.Architecture}}' 2>/dev/null)" in
+    aarch64 | arm64) platform=linux/arm64 ;;
+    x86_64 | amd64) platform=linux/amd64 ;;
+    *) fail "Docker's architecture is not amd64 or arm64" ;;
+  esac
+fi
+
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  wait_s="${AEROL_KIND_PULL_WAIT:-5}"
+  for try in 1 2 3; do
+    if out="$(docker pull -q --platform "$platform" "$image" 2>&1)"; then
+      break
+    fi
+    [[ "$try" == 3 ]] && fail "docker pull --platform $platform failed 3 times; the last said: $(tail_of "$out")"
+    w=$((try == 1 ? wait_s : 3 * wait_s))
+    echo "$me: docker pull $image failed (try $try of 3), again in ${w}s: $(tail_of "$out")" >&2
+    sleep "$w"
+  done
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+archive="$tmp/image.tar"
+# Read whole, not piped to grep -q: under pipefail, docker's SIGPIPE when
+# grep stops early would read as "no --platform".
+save_help="$(docker save --help 2>&1 || true)"
+if [[ "$save_help" == *--platform* ]]; then
+  out="$(docker save --platform "$platform" -o "$archive" "$image" 2>&1)" ||
+    fail "docker save --platform $platform failed: $(tail_of "$out")"
+else
+  # A Docker from before 28. Its classic image store holds one platform
+  # of an image, which kind imports; its containerd store would not.
+  out="$(docker save -o "$archive" "$image" 2>&1)" || fail "docker save failed: $(tail_of "$out")"
+fi
+out="$(kind load image-archive --name "$cluster" "$archive" 2>&1)" ||
+  fail "kind load image-archive failed: $(tail_of "$out")"
+for node in $nodes; do
+  docker exec "$node" crictl inspecti -q "$image" >/dev/null 2>&1 ||
+    fail "node $node does not list it after the load (crictl inspecti)"
+done
+echo "$me: loaded $image ($platform) into $cluster" >&2

@@ -260,6 +260,7 @@ jobs:
               - 'scripts/k8s-dev.sh'
               - 'scripts/k8s-smoke.sh'
               - 'scripts/pull-image.sh'
+              - 'scripts/kind-load-image.sh'
               - 'scripts/go-cache-trim.sh'
               - 'integration-tests/k8s/split.sh'
               - 'integration-tests/k8s/minio-store.sh'

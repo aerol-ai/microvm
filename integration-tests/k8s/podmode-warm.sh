@@ -64,10 +64,9 @@ now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 
 # shellcheck source=integration-tests/k8s/podmode-image.sh
 source "$HERE/podmode-image.sh"
-docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null
-if ! kind load docker-image --name "$cluster" "$image" >/dev/null 2>&1; then
-  echo "podmode-warm.sh: kind could not load $image; the node pulls it"
-fi
+# In the kind node before the pool parks a pod of it; the node never
+# pulls it (podmode.sh says why).
+"$ROOT/scripts/kind-load-image.sh" "$cluster" "$image" || exit 1
 
 failed=0
 # step <exit code> <name> [why]: as podmode.sh's. The exit code comes

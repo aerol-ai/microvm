@@ -234,8 +234,8 @@ echo "== the install"
 if [[ "$eks" == 1 ]]; then
   echo "   EKS cluster $cluster: its machines pull $image themselves"
 else
-  docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null
-  kind load docker-image --name "$cluster" "$image" >/dev/null 2>&1 || echo "podmode-cluster.sh: kind could not load $image; the nodes pull it"
+  # In every kind node first; a node never pulls it (podmode.sh says why).
+  "$(dirname "${BASH_SOURCE[0]}")/../../scripts/kind-load-image.sh" "$cluster" "$image" || exit 1
 fi
 phase=""
 for _ in $(seq 1 60); do
