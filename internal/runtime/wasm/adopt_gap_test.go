@@ -3,11 +3,15 @@ package wasm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"expvar"
 	"fmt"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -15,6 +19,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
 	"github.com/aerol-ai/microvm/pkg/models"
+	"github.com/aerol-ai/microvm/pkg/mounts"
 	"github.com/aerol-ai/microvm/pkg/wasm/worker"
 )
 
@@ -82,7 +87,7 @@ func TestAdoptionStopsMarkTheirEnds(t *testing.T) {
 				sock := d.workerSocketPath("sb-2")
 				d.pendingWorkers = map[string]worker.FoundWorker{sock: {PID: 8, Socket: sock, Proc: &heldProc{pid: 8}}}
 				d.supervisor.(*adoptingSupervisor).refuse = true
-				if d.claimWorker("sb-2", instanceRecord{SandboxID: "sb-2", Socket: sock, WorkerKey: "sb-2"}) {
+				if d.claimWorker(context.Background(), "sb-2", instanceRecord{SandboxID: "sb-2", Socket: sock, WorkerKey: "sb-2"}) {
 					t.Fatal("a refused worker was claimed")
 				}
 			},
@@ -96,7 +101,7 @@ func TestAdoptionStopsMarkTheirEnds(t *testing.T) {
 				d.supervisor.(*adoptingSupervisor).refuse = true
 				// Through the adoption of the sandbox's own worker, which asks it
 				// first, then hands it to the supervisor.
-				if d.adoptOwnWorker(context.Background(), "sb-2", instanceRecord{SandboxID: "sb-2", Socket: sock, WorkerKey: "sb-2"}) {
+				if d.adoptOwnWorker(context.Background(), context.Background(), "sb-2", instanceRecord{SandboxID: "sb-2", Socket: sock, WorkerKey: "sb-2"}) {
 					t.Fatal("a refused worker was adopted")
 				}
 			},
@@ -277,5 +282,212 @@ func warmSlotSocket(d *Driver, slotID string) string {
 func TestStopProcessReportsTheKill(t *testing.T) {
 	if stopProcess(nil) {
 		t.Fatal("stopProcess(nil) says it killed")
+	}
+}
+
+// TestAdoptedWorkerGetsTheSpecItStartedWith (#2382): boot adoption hands
+// the supervisor the spec a worker was started with, so the supervisor's
+// Stop reads its stop file where it wrote it and a crash respawns it the
+// same way. A sandbox's own worker gets its spill folder, and root only
+// for a legacy-root sandbox: one whose own mounts let only root in, with
+// workers that drop. The worker answers the same in every case: nothing it
+// says makes a respawn root. A warm slot a sandbox took keeps the pool's
+// way: confined, in the folder named for its socket.
+func TestAdoptedWorkerGetsTheSpecItStartedWith(t *testing.T) {
+	rootOnly := []mounts.ContainerBind{{HostPath: "/h", ContainerPath: "/data", RootOnly: true}}
+	plain := []mounts.ContainerBind{{HostPath: "/h", ContainerPath: "/data"}}
+	for _, tc := range []struct {
+		name   string
+		owns   bool // workers drop to their own uid
+		warm   bool
+		mounts []mounts.ContainerBind
+		root   bool
+	}{
+		{name: "a sandbox's own worker", owns: true, mounts: plain},
+		{name: "a legacy-root sandbox's own worker", owns: true, mounts: rootOnly, root: true},
+		{name: "root-only mounts, but workers do not drop", mounts: rootOnly},
+		{name: "a warm slot the sandbox took", owns: true, warm: true, mounts: rootOnly},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, per, _, clients := adoptDriver(t, false)
+			if tc.owns {
+				d.cfg.Worker = worker.Confinement{UID: 1, GID: 1}
+			}
+			key, sock := "sb-a", d.workerSocketPath("sb-a")
+			if tc.warm {
+				key = "pool-00000000000000b1"
+				sock = warmSlotSocket(d, key)
+			}
+			clients[sock] = &socketClient{loaded: map[string]bool{"sb-a": true}}
+			withFound(t, []worker.FoundWorker{{PID: 5, Socket: sock, Proc: &heldProc{pid: 5}}}, nil)
+			d.AdoptWorkers(context.Background())
+			if err := os.MkdirAll(d.sandboxDir("sb-a"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			d.recordInstance(&sandboxInstance{sandboxID: "sb-a", socketPath: sock, workerKey: key, fromWarmPool: tc.warm})
+			if _, err := d.AdoptSandbox(context.Background(), &models.Sandbox{ID: "sb-a", OwnerRef: "acme"}, tc.mounts); err != nil {
+				t.Fatalf("AdoptSandbox: %v", err)
+			}
+			start := per.starts[key]
+			if start == nil {
+				t.Fatalf("the supervisor adopted %v, not %s", per.adopted, key)
+			}
+			wantLabel := worker.SpillLabel(context.Background(), sock)
+			if !tc.warm {
+				wantLabel = "sb-sb-a"
+			}
+			if got := worker.SpillLabel(start, sock); got != wantLabel {
+				t.Fatalf("spill folder %q, want %q", got, wantLabel)
+			}
+			if got := worker.KeepsRoot(start); got != tc.root {
+				t.Fatalf("respawned as root: %v, want %v", got, tc.root)
+			}
+			// The instance's flag is the sandbox's (its next Start); only a warm
+			// slot's adopted worker stays confined.
+			if inst, _ := d.instance("sb-a"); !tc.warm && inst.legacyRoot != tc.root {
+				t.Fatalf("instance legacyRoot %v, want %v", inst.legacyRoot, tc.root)
+			}
+		})
+	}
+}
+
+// TestRefusedResidentHostIsANodeGap (#2382): a resident host boot adoption
+// will not take back is stopped, and when it may have lost records (a
+// kill, or its stop file) the node gets one mark with no sandbox: the
+// sandboxes it served are only in their records, read later. A worker that
+// ran no sandbox of this node's (no socket, or one outside the run dir)
+// gets none, nor does a host whose last write landed.
+func TestRefusedResidentHostIsANodeGap(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		killed   bool
+		stopFile string
+		resident bool
+		outside  bool
+		want     []string
+	}{
+		{name: "a refused resident host, killed", resident: true, killed: true, want: []string{":killed"}},
+		{name: "a refused resident host, killed in its last write", resident: true, killed: true, stopFile: auditlog.WorkerStopWriting, want: []string{":killed_writing"}},
+		{name: "a refused resident host that left records unwritten", resident: true, stopFile: auditlog.WorkerStopDraining, want: []string{":unwritten"}},
+		{name: "a refused resident host whose last write landed", resident: true, killed: true, stopFile: auditlog.WorkerStopDone},
+		{name: "a refused resident host that exited by itself", resident: true},
+		{name: "a worker outside the run dir, killed", outside: true, killed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spill := t.TempDir()
+			t.Setenv("SB_AUDIT_SPILL_DIR", spill)
+			d, _, res, clients := adoptDriver(t, true)
+			res.refuse = true
+			sock := d.residentSocketPath(residentBucketID("", "dig", 128), 0)
+			if tc.outside {
+				sock = filepath.Join(t.TempDir(), "elsewhere.sock")
+			}
+			clients[sock] = &socketClient{loaded: map[string]bool{"": true}}
+			if tc.stopFile != "" {
+				dir := filepath.Join(spill, worker.SpillLabel(context.Background(), sock))
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, tc.stopFile), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			withFound(t, []worker.FoundWorker{{PID: 9, Resident: tc.resident, Socket: sock, Proc: &heldProc{pid: 9}}}, nil)
+			stopsKilling(t, tc.killed)
+			marks := &gapMarks{}
+			d.SetWorkerGapRecorder(marks.note)
+			if r := d.AdoptWorkers(context.Background()); r.Stopped != 1 {
+				t.Fatalf("AdoptWorkers = %+v", r)
+			}
+			if got := marks.list(); !slices.Equal(got, tc.want) {
+				t.Fatalf("marks %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// crashProc is an adopted worker process a test ends by closing done.
+type crashProc struct{ done chan struct{} }
+
+func (p *crashProc) Pid() int                    { return 4242 }
+func (p *crashProc) Signal(syscall.Signal) error { return nil }
+func (p *crashProc) Done() <-chan struct{}       { return p.done }
+func (p *crashProc) Close() error                { return nil }
+
+// TestAdoptionMakesNoCacheUntilARespawn (#2382): boot adoption hands a
+// sandbox's own worker, and a resident host, the compile cache it was
+// started with, to be made only if the supervisor starts it again. So a
+// node's restart does no cache work for the workers it takes over: a link
+// pass per worker would slow every restart, for a crash that may never
+// come. A respawn makes it, and starts the worker with it.
+func TestAdoptionMakesNoCacheUntilARespawn(t *testing.T) {
+	d, per, res, clients := adoptDriver(t, true)
+	d.cfg.CompileCacheDir = t.TempDir()
+	sock := d.workerSocketPath("sb-a")
+	clients[sock] = &socketClient{loaded: map[string]bool{"sb-a": true}}
+	bucket := residentBucketID("", "dig", 128)
+	rsock := d.residentSocketPath(bucket, 0)
+	clients[rsock] = &socketClient{loaded: map[string]bool{"": true}}
+	withFound(t, []worker.FoundWorker{
+		{PID: 5, Socket: sock, Proc: &heldProc{pid: 5}},
+		{PID: 6, Resident: true, Socket: rsock, Proc: &heldProc{pid: 6}},
+	}, nil)
+	if r := d.AdoptWorkers(context.Background()); r.ResidentHosts != 1 || r.Workers != 1 {
+		t.Fatalf("AdoptWorkers = %+v", r)
+	}
+	if err := os.MkdirAll(d.sandboxDir("sb-a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d.recordInstance(&sandboxInstance{sandboxID: "sb-a", socketPath: sock, workerKey: "sb-a"})
+	if _, err := d.AdoptSandbox(context.Background(), &models.Sandbox{ID: "sb-a", OwnerRef: "acme"}, nil); err != nil {
+		t.Fatalf("AdoptSandbox: %v", err)
+	}
+	owners := filepath.Join(d.cfg.CompileCacheDir, "owners")
+	if _, err := os.Lstat(owners); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("boot adoption made compile caches (%s: %v)", owners, err)
+	}
+	for _, tc := range []struct {
+		name  string
+		start context.Context
+		want  string
+	}{
+		{"the sandbox's own worker", per.starts["sb-a"], filepath.Join(owners, "owner-"+shortHash("acme"))},
+		{"the resident host", res.starts[d.residentHostKey(bucket, 0)], filepath.Join(owners, residentCacheName(bucket))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.start == nil {
+				t.Fatal("not adopted")
+			}
+			if got := worker.CompileCacheOf(tc.start); got != "" {
+				t.Fatalf("adopted with the cache %q made already", got)
+			}
+			// A real supervisor takes the worker over with that spec, and
+			// respawns it when it crashes.
+			caches := make(chan string, 4)
+			sup := worker.NewSupervisor(func(ctx context.Context, _ string) (*exec.Cmd, error) {
+				caches <- worker.CompileCacheOf(ctx)
+				return exec.CommandContext(ctx, "sleep", "10"), nil
+			})
+			proc := &crashProc{done: make(chan struct{})}
+			if !sup.Adopt(tc.start, "k", filepath.Join(t.TempDir(), "w.sock"), proc) {
+				t.Fatal("Adopt refused")
+			}
+			t.Cleanup(func() { _ = sup.Stop("k") })
+			if _, err := os.Lstat(tc.want); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("the cache was made before any respawn (%v)", err)
+			}
+			close(proc.done)
+			select {
+			case got := <-caches:
+				if got != tc.want {
+					t.Fatalf("respawned with the cache %q, want %q", got, tc.want)
+				}
+				if st, err := os.Stat(got); err != nil || !st.IsDir() {
+					t.Fatalf("the respawn's cache was not made: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the crash was never respawned")
+			}
+		})
 	}
 }

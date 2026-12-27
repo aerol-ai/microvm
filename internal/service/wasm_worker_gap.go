@@ -30,12 +30,17 @@ import (
 // Some of what it held may be in its spill file, so a reviewer looks there
 // before counting those records lost. Every other cause is worker_stopped.
 //
-// Filed under the sandbox like spillLossRecord, never as a node gap, which
-// every sandbox's page would show. Emit, not EmitDurable: the caller is
-// inside a worker stop, which must not wait on the log's fsync.
+// Filed under the sandbox like spillLossRecord, not as a node gap, which
+// every sandbox's page would show. A sandbox "" is the one exception: a
+// worker that served sandboxes the node cannot name (a resident host a
+// restarted sandboxd did not take back, #2382). Its mark is a node gap,
+// with the same reason and no count: records of any sandbox on the node
+// may be missing. The worker's own spilled gaps count at least 1 too, so
+// no count is still the node's alone. Emit, not EmitDurable: the caller
+// is inside a worker stop, which must not wait on the log's fsync.
 func (s *Service) NoteWasmWorkerGap(sandboxID, cause string) {
 	sandboxID = strings.TrimSpace(sandboxID)
-	if s == nil || sandboxID == "" || !s.cfg.EgressAttributionEnabled {
+	if s == nil || !s.cfg.EgressAttributionEnabled {
 		// With attribution off a worker holds no records to lose.
 		return
 	}
@@ -58,6 +63,8 @@ const workerGapCloseBatch = 1000
 // may wait, so they go to the log file in durable batches
 // (EmitDurableBatch), past the queue and in sandbox order. A batch the file
 // refuses goes the Emit way, where a mark that is not queued is counted.
+// A blank sandbox is skipped: the driver owes marks only to sandboxes, and
+// writes a node's mark (NoteWasmWorkerGap with "") at once.
 func (s *Service) NoteWasmWorkerGaps(marks map[string]string) {
 	if s == nil || len(marks) == 0 || !s.cfg.EgressAttributionEnabled {
 		return
@@ -92,11 +99,17 @@ func (s *Service) NoteWasmWorkerGaps(marks map[string]string) {
 	}
 }
 
-// workerGapEvent is the mark NoteWasmWorkerGap files for sandboxID.
+// workerGapEvent is the mark NoteWasmWorkerGap files for sandboxID: a
+// node gap when sandboxID is "".
 func (s *Service) workerGapEvent(sandboxID, cause string) SecretAuditEvent {
 	reason := secretAuditReasonWorkerStopped
 	if cause == string(worker.WorkerEndKilledWriting) {
 		reason = secretAuditReasonWorkerKilledWriting
+	}
+	if sandboxID == "" {
+		ev := SecretAuditEvent{Time: time.Now().UTC(), Result: secretAuditResultGap, Reason: reason, Kind: secretAuditKindGap}
+		ensureSecretAuditEventID(&ev)
+		return ev
 	}
 	actor := s.auditActor()
 	incarnationID, ownerRef := s.auditIdentityFor(sandboxID)

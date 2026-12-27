@@ -83,9 +83,11 @@ const auditKindEgress = "egress"
 
 // workerGapMark reports whether ev is the node's mark of a WASM worker that
 // ended without writing all it held: records may be missing, count
-// unknown.
+// unknown. Filed under its sandbox (egress), or, for a worker that served
+// sandboxes the node cannot name (a resident host a restarted server did
+// not take back, #2382), as a gap of the node's with no count.
 func workerGapMark(ev auditlog.Event) bool {
-	return ev.Kind == auditKindEgress && ev.Dropped == 0 &&
+	return (ev.Kind == auditKindEgress || ev.Kind == auditKindGap) && ev.Dropped == 0 &&
 		(ev.Reason == auditlog.LossWorkerStopped || ev.Reason == auditlog.LossWorkerKilledWriting)
 }
 
@@ -531,6 +533,9 @@ func (s *reviewShare) observe(ev auditlog.Event) {
 	switch ev.Kind {
 	case auditKindGap:
 		s.lost += ev.Dropped
+		if workerGapMark(ev) {
+			s.possibleGaps++
+		}
 		return
 	case auditKindEgress:
 		switch ev.Reason {

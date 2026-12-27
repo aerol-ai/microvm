@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"os"
 	"path/filepath"
 	"strings"
@@ -260,6 +261,7 @@ func TestFormatAuditRecordWorkerGap(t *testing.T) {
 		name    string
 		reason  string
 		dropped int64
+		kind    string
 		want    string
 		notWant string
 	}{
@@ -267,9 +269,13 @@ func TestFormatAuditRecordWorkerGap(t *testing.T) {
 		{name: "the node's mark of a worker killed in its last write (#2057)", reason: auditlog.LossWorkerKilledWriting, want: "dropped=unknown"},
 		{name: "a worker's own count", reason: auditlog.LossWorkerStopped, dropped: 3, want: "dropped=3", notWant: "dropped=unknown"},
 		{name: "an overflow with no count is no mark", reason: auditlog.LossOverflow, want: "egress", notWant: "dropped=unknown"},
+		// #2382: the node's mark of a worker whose sandboxes it cannot name.
+		{name: "the node's gap of a worker", kind: auditKindGap, reason: auditlog.LossWorkerStopped, want: "dropped=unknown"},
+		{name: "a node overflow gap with no count is no mark", kind: auditKindGap, reason: auditlog.LossOverflow, want: "gap", notWant: "dropped=unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := formatAuditRecord("node-a", auditlog.Event{Time: at, Kind: auditKindEgress, Result: "success",
+			kind := cmp.Or(tc.kind, auditKindEgress)
+			got := formatAuditRecord("node-a", auditlog.Event{Time: at, Kind: kind, Result: "success",
 				SandboxID: "sb-1", Reason: tc.reason, Dropped: tc.dropped})
 			if !strings.Contains(got, tc.want) || tc.notWant != "" && strings.Contains(got, tc.notWant) {
 				t.Fatalf("line = %s; want %q and not %q", got, tc.want, tc.notWant)

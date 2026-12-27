@@ -7,10 +7,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
 )
 
@@ -69,11 +71,11 @@ func TestSupervisorAdoptsARunningWorker(t *testing.T) {
 		spawned++
 		return exec.CommandContext(ctx, "sleep", "10"), nil
 	})
-	if s.Adopt("sb-1", "/tmp/a.sock", nil) {
+	if s.Adopt(context.Background(), "sb-1", "/tmp/a.sock", nil) {
 		t.Fatal("adopted a nil process")
 	}
 	proc := newAdoptedProc(4242)
-	if !s.Adopt("sb-1", "/tmp/a.sock", proc) {
+	if !s.Adopt(context.Background(), "sb-1", "/tmp/a.sock", proc) {
 		t.Fatal("Adopt refused a free slot")
 	}
 	if err := s.Ensure(context.Background(), "sb-1", "/tmp/a.sock"); err != nil {
@@ -83,7 +85,7 @@ func TestSupervisorAdoptsARunningWorker(t *testing.T) {
 		t.Fatalf("spawned %d, spawn count %d; want the adopted worker kept", spawned, s.SpawnCount("sb-1"))
 	}
 	// A second adopt of a live slot is refused: the first worker stays.
-	if s.Adopt("sb-1", "/tmp/a.sock", newAdoptedProc(1)) {
+	if s.Adopt(context.Background(), "sb-1", "/tmp/a.sock", newAdoptedProc(1)) {
 		t.Fatal("Adopt replaced a live worker")
 	}
 	if err := s.Stop("sb-1"); err != nil {
@@ -99,7 +101,7 @@ func TestSupervisorAdoptsARunningWorker(t *testing.T) {
 	// One that does not exit is killed by its pidfd after the grace.
 	stuck := newAdoptedProc(4343)
 	stuck.ignoreTerm = true
-	s.Adopt("sb-1", "/tmp/a.sock", stuck)
+	s.Adopt(context.Background(), "sb-1", "/tmp/a.sock", stuck)
 	killed := workerStopKilled.Value()
 	if err := s.Stop("sb-1"); err != nil {
 		t.Fatal(err)
@@ -119,7 +121,7 @@ func TestSupervisorRespawnsACrashedAdoptedWorker(t *testing.T) {
 	})
 	proc := newAdoptedProc(77)
 	sock := filepath.Join(t.TempDir(), "w.sock")
-	s.Adopt("sb-2", sock, proc)
+	s.Adopt(context.Background(), "sb-2", sock, proc)
 	proc.exit()
 	select {
 	case got := <-respawned:
@@ -151,13 +153,13 @@ func TestSupervisorStopAdoptedSignalError(t *testing.T) {
 	s := NewSupervisor(mockSpawnerSleep)
 	proc := newAdoptedProc(5)
 	proc.sigErr = errors.New("operation not permitted")
-	s.Adopt("sb-3", "/tmp/c.sock", proc)
+	s.Adopt(context.Background(), "sb-3", "/tmp/c.sock", proc)
 	if err := s.Stop("sb-3"); err == nil {
 		t.Fatal("Stop hid a failed kill")
 	}
 	gone := newAdoptedProc(6)
 	gone.sigErr = hostproc.ErrGone
-	s.Adopt("sb-4", "/tmp/d.sock", gone)
+	s.Adopt(context.Background(), "sb-4", "/tmp/d.sock", gone)
 	gone.exit()
 	if err := s.Stop("sb-4"); err != nil {
 		t.Fatalf("Stop of a gone worker = %v", err)
@@ -277,5 +279,168 @@ func TestSlotAlive(t *testing.T) {
 	s.slots["empty"] = &slotState{done: make(chan struct{})}
 	if err := s.Stop("empty"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestAdoptedWorkerKeepsItsSpec (#2382): Adopt keeps the spec its ctx
+// carries, so a crash respawns the worker the way the previous sandboxd
+// started it: in the sandbox's own spill folder, with its owner's compile
+// cache, and root only when the ctx says so. With no spec (a warm slot),
+// the respawn gets none, confined, as before.
+func TestAdoptedWorkerKeepsItsSpec(t *testing.T) {
+	bg := context.Background()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want spawnSpec
+	}{
+		{"a sandbox's own worker", WithSpillLabel(WithCompileCache(bg, "/cache/acme"), "sb-x"), spawnSpec{cacheDir: "/cache/acme", spillLabel: "sb-x"}},
+		{"a legacy-root sandbox's worker", WithoutConfinement(WithSpillLabel(bg, "sb-x")), spawnSpec{spillLabel: "sb-x", rootOnly: true}},
+		{"no spec: confined, the folder named for the socket", bg, spawnSpec{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			specs := make(chan spawnSpec, 4)
+			s := NewSupervisor(func(ctx context.Context, sock string) (*exec.Cmd, error) {
+				specs <- specFrom(ctx)
+				return exec.CommandContext(ctx, "sleep", "10"), nil
+			})
+			proc := newAdoptedProc(77)
+			if !s.Adopt(tc.ctx, "sb-x", filepath.Join(t.TempDir(), "w.sock"), proc) {
+				t.Fatal("Adopt refused")
+			}
+			t.Cleanup(func() { _ = s.Stop("sb-x") })
+			proc.exit()
+			select {
+			case got := <-specs:
+				if got != tc.want {
+					t.Fatalf("the crash respawn got spec %+v, want %+v", got, tc.want)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the adopted worker's crash was never respawned")
+			}
+		})
+	}
+}
+
+// TestAdoptedWorkerStopReadsItsOwnFolder (#2382): Stop reads an adopted
+// worker's stop file in the spill folder Adopt's ctx names, where the
+// worker wrote it, and clears it. With no spec it looks in the folder named
+// for the socket, so a sandbox's own worker killed in its last write read
+// as a plain kill, and one whose last write failed and that then exited by
+// itself got no mark at all (an adopted worker's exit status is never
+// known): a loss with no mark of it, for every sandbox's own worker at
+// each sandboxd restart.
+func TestAdoptedWorkerStopReadsItsOwnFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		// exits: the worker ends on SIGTERM, within the grace. Otherwise
+		// it is stuck in its last write and is killed.
+		exits bool
+		want  WorkerEnd // "" is no mark
+	}{
+		{"the sandbox's folder, killed", WithSpillLabel(context.Background(), "sb-x"), false, WorkerEndKilledWriting},
+		{"the sandbox's folder, exits by itself", WithSpillLabel(context.Background(), "sb-x"), true, WorkerEndUnwritten},
+		{"no spec, killed", context.Background(), false, WorkerEndKilled},
+		{"no spec, exits by itself", context.Background(), true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv(spillEnv, root)
+			if err := os.Mkdir(filepath.Join(root, "sb-x"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "sb-x", auditlog.WorkerStopWriting), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s := NewSupervisor(mockSpawnerSleep)
+			notes := observeEnds(s)
+			proc := newAdoptedProc(78)
+			proc.ignoreTerm = !tc.exits
+			if !s.Adopt(tc.ctx, "sb-x", filepath.Join(t.TempDir(), "w.sock"), proc) {
+				t.Fatal("Adopt refused")
+			}
+			if err := s.Stop("sb-x"); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			_, ends := notes.list()
+			switch {
+			case tc.want == "" && len(ends) != 0:
+				t.Fatalf("noted %v, want no mark", ends)
+			case tc.want != "" && (len(ends) != 1 || ends[0] != tc.want):
+				t.Fatalf("noted %v, want one %q", ends, tc.want)
+			}
+			// Read is cleared: the next worker in the folder starts clean.
+			_, err := os.Lstat(filepath.Join(root, "sb-x", auditlog.WorkerStopWriting))
+			if read := SpillLabel(tc.ctx, "") == "sb-x"; errors.Is(err, os.ErrNotExist) != read {
+				t.Fatalf("the stop file after Stop: %v; want it cleared only where Stop reads it (%v)", err, read)
+			}
+		})
+	}
+}
+
+// TestCacheMadeOnStartIsMadeAtTheRespawn (#2382): a compile cache given
+// with WithCompileCacheOnStart is not made when the worker is adopted. The
+// supervisor makes it once, when it starts the worker again, starts the
+// worker with its folder, and keeps that folder for the next start. It
+// makes it outside its lock: the lock is every worker's, and making a
+// cache links the shared one in, so under it one respawn would hold up
+// every sandbox's Start and Stop on the node.
+func TestCacheMadeOnStartIsMadeAtTheRespawn(t *testing.T) {
+	var made atomic.Int32
+	var underLock atomic.Bool
+	var s *Supervisor
+	ctx := WithCompileCacheOnStart(WithSpillLabel(context.Background(), "sb-x"), func() string {
+		made.Add(1)
+		if s.mu.TryLock() {
+			s.mu.Unlock()
+		} else {
+			underLock.Store(true)
+		}
+		return "/cache/acme"
+	})
+	if got := CompileCacheOf(ctx); got != "" {
+		t.Fatalf("the cache %q is named before any start", got)
+	}
+	specs := make(chan spawnSpec, 4)
+	s = NewSupervisor(func(ctx context.Context, sock string) (*exec.Cmd, error) {
+		specs <- specFrom(ctx)
+		return exec.CommandContext(ctx, "sleep", "10"), nil
+	})
+	proc := newAdoptedProc(79)
+	if !s.Adopt(ctx, "sb-x", filepath.Join(t.TempDir(), "w.sock"), proc) {
+		t.Fatal("Adopt refused")
+	}
+	t.Cleanup(func() { _ = s.Stop("sb-x") })
+	if n := made.Load(); n != 0 {
+		t.Fatalf("Adopt made the cache %d times", n)
+	}
+	proc.exit()
+	select {
+	case got := <-specs:
+		if want := (spawnSpec{cacheDir: "/cache/acme", spillLabel: "sb-x"}); got != want {
+			t.Fatalf("respawned with %+v, want %+v", got, want)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the adopted worker's crash was never respawned")
+	}
+	if n := made.Load(); n != 1 {
+		t.Fatalf("the respawn made the cache %d times, want 1", n)
+	}
+	if underLock.Load() {
+		t.Fatal("the respawn made the cache under the supervisor's lock")
+	}
+	s.mu.Lock()
+	kept := s.slots["sb-x"].spec
+	s.mu.Unlock()
+	if kept.cacheDir != "/cache/acme" || kept.cacheOnStart != nil {
+		t.Fatalf("the next start would use %+v", kept)
+	}
+	// WithCompileCache names a folder made already: it drops one to make.
+	if c := WithCompileCache(ctx, "/cache/made"); specFrom(c).cacheOnStart != nil || CompileCacheOf(c) != "/cache/made" {
+		t.Fatalf("WithCompileCache after WithCompileCacheOnStart = %+v", specFrom(c))
+	}
+	if c := WithCompileCacheOnStart(WithCompileCache(context.Background(), "/cache/made"), nil); specFrom(c) != (spawnSpec{}) {
+		t.Fatalf("WithCompileCacheOnStart(nil) = %+v, want no cache", specFrom(c))
 	}
 }

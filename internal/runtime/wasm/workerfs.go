@@ -373,7 +373,12 @@ func (d *Driver) withCompileCache(ctx context.Context, ownerRef string) context.
 // its records with that sandbox), and, for a sandbox whose s3/rclone mounts
 // were started for root before workers dropped, a root worker.
 func (d *Driver) workerStartCtx(ctx context.Context, sandboxID, ownerRef string, legacyRoot bool) context.Context {
-	ctx = d.withCompileCache(ctx, ownerRef)
+	return sandboxWorkerSpec(d.withCompileCache(ctx, ownerRef), sandboxID, legacyRoot)
+}
+
+// sandboxWorkerSpec is workerStartCtx without the compile cache: the spill
+// folder named for the sandbox, and root for a legacy-root sandbox.
+func sandboxWorkerSpec(ctx context.Context, sandboxID string, legacyRoot bool) context.Context {
 	ctx = worker.WithSpillLabel(ctx, sandboxSpillLabel(sandboxID))
 	if legacyRoot {
 		ctx = worker.WithoutConfinement(ctx)

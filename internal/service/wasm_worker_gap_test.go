@@ -10,8 +10,10 @@ import (
 
 // TestNoteWasmWorkerGap (#2335): the node's mark of a worker that ended
 // undrained is the sandbox's egress record with reason worker_stopped and
-// no count, stamped with the sandbox's lifetime and owner. Nothing is
-// written with attribution off, for a blank sandbox, or with no sink.
+// no count, stamped with the sandbox's lifetime and owner. A blank sandbox
+// (a worker whose sandboxes the node cannot name, #2382) gets a node gap
+// with the same reason and no count, which names no sandbox. Nothing is
+// written with attribution off, or with no sink.
 func TestNoteWasmWorkerGap(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -20,6 +22,7 @@ func TestNoteWasmWorkerGap(t *testing.T) {
 		cause       string
 		want        int
 		wantReason  string
+		nodeGap     bool
 	}{
 		{name: "a mark", attribution: true, sandboxID: " sb-1 ", cause: "killed", want: 1, wantReason: secretAuditReasonWorkerStopped},
 		// #2057: a worker killed in its last write has a reason of its own;
@@ -27,7 +30,9 @@ func TestNoteWasmWorkerGap(t *testing.T) {
 		{name: "a worker killed in its last write", attribution: true, sandboxID: "sb-1", cause: "killed_writing", want: 1, wantReason: secretAuditReasonWorkerKilledWriting},
 		{name: "a worker whose last write failed", attribution: true, sandboxID: "sb-1", cause: "unwritten", want: 1, wantReason: secretAuditReasonWorkerStopped},
 		{name: "attribution off", sandboxID: "sb-1", cause: "killed"},
-		{name: "no sandbox", attribution: true, sandboxID: "  ", cause: "killed"},
+		{name: "no sandbox: a node gap", attribution: true, sandboxID: "  ", cause: "killed", want: 1, wantReason: secretAuditReasonWorkerStopped, nodeGap: true},
+		{name: "no sandbox, killed in its last write", attribution: true, sandboxID: "", cause: "killed_writing", want: 1, wantReason: secretAuditReasonWorkerKilledWriting, nodeGap: true},
+		{name: "no sandbox, attribution off", sandboxID: "", cause: "killed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sink := &cb96Sink{}
@@ -44,6 +49,13 @@ func TestNoteWasmWorkerGap(t *testing.T) {
 				return
 			}
 			ev := sink.events[0]
+			if tc.nodeGap {
+				if ev.Kind != secretAuditKindGap || ev.Result != secretAuditResultGap || ev.Reason != tc.wantReason ||
+					ev.Dropped != 0 || ev.SandboxID != "" || ev.IncarnationID != "" || ev.OwnerRef != "" || ev.EventID == "" {
+					t.Fatalf("node gap = %+v", ev)
+				}
+				return
+			}
 			if ev.Kind != secretAuditKindEgress || ev.Reason != tc.wantReason || ev.Result != secretAuditResultSuccess ||
 				ev.Dropped != 0 || ev.SandboxID != "sb-1" || ev.IncarnationID != "inc-1" || ev.OwnerRef != "acct-1" ||
 				ev.EventID == "" || ev.Destination != "" {

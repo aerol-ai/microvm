@@ -140,6 +140,9 @@ func SetConfineGate(gate func() error) {
 type spawnSpec struct {
 	// cacheDir is the owner's compile cache (WithCompileCache).
 	cacheDir string
+	// cacheOnStart makes the compile cache when the supervisor next starts
+	// the worker (WithCompileCacheOnStart); nil once it is made.
+	cacheOnStart *cacheOnStart
 	// spillLabel names the worker's audit spill folder (WithSpillLabel).
 	spillLabel string
 	// rootOnly keeps the worker root (WithoutConfinement).
@@ -171,7 +174,39 @@ func withSpec(ctx context.Context, s spawnSpec) context.Context {
 func WithCompileCache(ctx context.Context, dir string) context.Context {
 	s := specFrom(ctx)
 	s.cacheDir = strings.TrimSpace(dir)
+	s.cacheOnStart = nil
 	return withSpec(ctx, s)
+}
+
+// cacheOnStart is a compile cache made only when the worker is started
+// (WithCompileCacheOnStart). A pointer, so a spec stays comparable.
+type cacheOnStart struct{ prepare func() string }
+
+// WithCompileCacheOnStart is WithCompileCache for a worker that already
+// runs and may never be started again: one boot adoption takes over
+// (Supervisor.Adopt, #2382). prepare makes the cache and returns its
+// folder, "" when it cannot. The supervisor calls it only when it starts
+// the worker again (a crash respawn), just before the start and outside
+// its lock, so taking over a node's workers at boot does no cache work
+// for any of them.
+func WithCompileCacheOnStart(ctx context.Context, prepare func() string) context.Context {
+	s := specFrom(ctx)
+	s.cacheDir, s.cacheOnStart = "", nil
+	if prepare != nil {
+		s.cacheOnStart = &cacheOnStart{prepare: prepare}
+	}
+	return withSpec(ctx, s)
+}
+
+// readyToStart makes the compile cache of a spec that has it made at the
+// start (WithCompileCacheOnStart), so the start, and the spec kept for
+// the next one, name the folder.
+func (s spawnSpec) readyToStart() spawnSpec {
+	if s.cacheOnStart != nil {
+		s.cacheDir = strings.TrimSpace(s.cacheOnStart.prepare())
+		s.cacheOnStart = nil
+	}
+	return s
 }
 
 // WithSpillLabel names the audit spill folder of the worker started under

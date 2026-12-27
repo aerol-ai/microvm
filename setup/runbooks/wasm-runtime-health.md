@@ -106,18 +106,18 @@ worker exits, `sandboxd` reads which one is there and removes it:
 
 So a worker that sandboxd did not start itself (started by the root
 helper in privilege mode split, whose status sandboxd cannot read) gets a
-mark for a failed last write too. A worker that a restarted sandboxd took
-over to run one sandbox is still read by its exit alone: a kill, a
-quarantine or an exit nobody asked for gets a mark, and an exit within the
-250 ms does not, even one with status 4. The worker's log line above is
-the only trace of that case. A worker with no spill folder that drops
-records in its stop exits with status 4. It is marked where `sandboxd`
-sees that status: privilege mode single, a worker it started itself. In
-privilege mode split, or for a worker taken over after a restart, there is
-no status to see and no stop file to read (no folder), so that end still
-has no mark, and the worker's log line is the only trace. A worker has no
-spill folder when making it failed, when its label was refused, or when
-`sandboxd` gives workers none (no spill root).
+mark for a failed last write too. So does a worker that a restarted
+sandboxd took over: sandboxd keeps the spill folder the worker was
+started with, and reads its stop file there (#2382). Its exit status
+cannot be read, though. A worker with no spill folder that drops records
+in its stop exits with status 4. It is marked where `sandboxd` sees that
+status: privilege mode single, a worker it started itself. In privilege
+mode split, or for a worker taken over after a restart, there is no
+status to see and no stop file to read (no folder), so only a kill marks
+that end, and the worker's log line above is the only trace of the rest.
+The same holds for a taken-over worker from a release before the stop
+file. A worker has no spill folder when making it failed, when its label
+was refused, or when `sandboxd` gives workers none (no spill root).
 
 After a restart, `sandboxd` also stops some workers itself instead of
 taking them over (#2382): a worker from a release that kept its socket in
@@ -128,8 +128,15 @@ sandbox claims`). Each of those stops is read the same way: a kill after
 `aerolvm_wasm_worker_ended_undrained_total`. The mark goes under the
 sandbox the worker served: the one its socket is named for, or, for a warm
 slot a sandbox took, the sandbox the worker says it held, but only when
-that sandbox's record names the worker's socket. A resident host that
-`sandboxd` will not take back is stopped with no mark yet.
+that sandbox's record names the worker's socket.
+
+A resident host that `sandboxd` will not take back (resident hosts are
+turned off, or it does not answer) is stopped and read the same way, in
+the folder named for its socket. Which sandboxes it ran is not known at
+that point, so its mark is one `gap` record for the node, with the same
+reason and no count, shown on every sandbox's view (log: `wasm adopt: a
+resident host not taken back ended without writing the egress records it
+held`).
 
 A sandbox deleted from a resident host can leave records in the host's
 queue: the host retries a failed write every 30 s at most. So if the host

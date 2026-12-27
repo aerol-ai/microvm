@@ -44,18 +44,21 @@ type adoptingSupervisor struct {
 	fakeSupervisor
 	survives  bool
 	refuse    bool
-	adopted   map[string]string // key -> socket
+	adopted   map[string]string          // key -> socket
+	starts    map[string]context.Context // key -> the ctx Adopt was given
 	stoppedKs []string
 }
 
-func (s *adoptingSupervisor) Adopt(key, socket string, _ hostproc.Process) bool {
+func (s *adoptingSupervisor) Adopt(ctx context.Context, key, socket string, _ hostproc.Process) bool {
 	if s.refuse {
 		return false
 	}
 	if s.adopted == nil {
 		s.adopted = map[string]string{}
+		s.starts = map[string]context.Context{}
 	}
 	s.adopted[key] = socket
+	s.starts[key] = ctx
 	return true
 }
 func (s *adoptingSupervisor) Survives() bool { return s.survives }
@@ -426,7 +429,7 @@ func TestClaimWorkerRefused(t *testing.T) {
 	p := &heldProc{pid: 1}
 	withFound(t, nil, nil)
 	d.pendingWorkers = map[string]worker.FoundWorker{"/s": {PID: 1, Socket: "/s", Proc: p}}
-	if d.claimWorker("a", instanceRecord{SandboxID: "a", Socket: "/s", WorkerKey: "a"}) {
+	if d.claimWorker(context.Background(), "a", instanceRecord{SandboxID: "a", Socket: "/s", WorkerKey: "a"}) {
 		t.Fatal("claimed though the supervisor refused")
 	}
 	if !p.wasStopped() {
