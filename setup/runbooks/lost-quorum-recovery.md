@@ -224,10 +224,12 @@ When the control cell loses quorum:
   [Recover from lost servers](kubernetes.md#recover-from-lost-servers),
   with this runbook for which server to pick. Inside a pod, run
   `sandboxd recover-quorum` without `--start`: the pod stops and starts
-  through maintenance mode instead. With `--start` it writes `peers.json`
-  and only then fails, without the next steps (issue #2055). Without
-  `--start`, it prints the steps for each other server that is left, one
-  at a time and only once the recovered server leads:
+  through maintenance mode instead. `--start` is refused there before
+  anything changes (no backup, no `peers.json`), with exit status 2.
+  Without `--start`, it takes the backup, writes `peers.json`, and says
+  to take only this server out of maintenance mode. Then it prints the
+  steps for each other server that is left, one at a time and only once
+  the recovered server leads:
 
   ```bash
   kubectl annotate aerolnode <server> aerolvm.io/maintenance=true

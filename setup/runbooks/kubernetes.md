@@ -89,13 +89,27 @@ itself.
    kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum
    ```
 
-3. Take every server out of maintenance mode:
+   Do not add `--start`. In a pod, maintenance mode starts sandboxd, so
+   the command refuses `--start` before it changes anything.
+
+3. Take only that server out of maintenance mode. sandboxd starts, applies
+   `peers.json` and leads alone:
 
    ```bash
+   kubectl annotate aerolnode <that server> aerolvm.io/maintenance-
+   ```
+
+4. Once `aerolvm cluster-info` shows it as the leader, bring back every
+   other server that is left, one at a time. Never take one out of
+   maintenance mode with its old Raft folder: it still counts the lost
+   servers as voters.
+
+   ```bash
+   kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum --rejoin
    kubectl annotate aerolnode <server> aerolvm.io/maintenance-
    ```
 
-4. Check that a leader is back with `aerolvm cluster-info`. The operator
+5. Check that a leader is back with `aerolvm cluster-info`. The operator
    then starts new servers in place of the lost ones.
 
 ### Every gateway of a remote cell is gone

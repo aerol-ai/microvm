@@ -91,6 +91,17 @@ type peer struct {
 func RecoverQuorum(ctx context.Context, o QuorumOptions) (QuorumResult, error) {
 	o.defaults()
 	var res QuorumResult
+	if o.Start {
+		// First of all: in a pod, --start would fail only after the backup
+		// and peers.json, or the rejoin's move (refuseStartInPod).
+		cmd := "sandboxd recover-quorum"
+		if o.Rejoin {
+			cmd += " --rejoin"
+		}
+		if err := refuseStartInPod(o.Host, cmd); err != nil {
+			return res, err
+		}
+	}
 	node, err := ReadNode(o.ConfigDir)
 	if err != nil {
 		return res, err
@@ -156,7 +167,11 @@ func RecoverQuorum(ctx context.Context, o QuorumOptions) (QuorumResult, error) {
 	res.PeersFile = peers
 	fmt.Fprintf(o.Out, "wrote %s: %s at %s is the only voter\n", peers, o.NodeID, o.RaftAddress)
 	if !o.Start {
-		fmt.Fprintln(o.Out, "start sandboxd on this node only; successful recovery renames the file to peers.json.applied.<unix>")
+		if inPodHost(o.Host) {
+			fmt.Fprintln(o.Out, "now "+podStartHint+" (this server only; every other server stays in maintenance mode); successful recovery renames the file to peers.json.applied.<unix>")
+		} else {
+			fmt.Fprintln(o.Out, "start sandboxd on this node only; successful recovery renames the file to peers.json.applied.<unix>")
+		}
 		printRejoinSteps(o.Out, o.Host)
 		return res, nil
 	}
@@ -235,7 +250,11 @@ func rejoin(ctx context.Context, o QuorumOptions, node Node) (QuorumResult, erro
 		fmt.Fprintf(o.Out, "%s does not exist; nothing to move aside\n", o.RaftDir)
 	}
 	if !o.Start {
-		fmt.Fprintln(o.Out, "start sandboxd: it rejoins through gossip and the leader adds it as a voter")
+		if inPodHost(o.Host) {
+			fmt.Fprintln(o.Out, "now "+podStartHint+"; it rejoins through gossip and the leader adds it as a voter")
+		} else {
+			fmt.Fprintln(o.Out, "start sandboxd: it rejoins through gossip and the leader adds it as a voter")
+		}
 		return res, nil
 	}
 	_, err = startAndWait(ctx, o.Host, o.Out, node.HealthURL, o.Timeout, o.poll)
@@ -243,7 +262,7 @@ func rejoin(ctx context.Context, o QuorumOptions, node Node) (QuorumResult, erro
 }
 
 func printRejoinSteps(out io.Writer, h Host) {
-	if _, pod := h.(*PodHost); pod {
+	if inPodHost(h) {
 		fmt.Fprintln(out, `next, on every other server, one at a time and only once this node leads:
   kubectl annotate aerolnode <server> aerolvm.io/maintenance=true
   kubectl exec <server pod> -- sandboxd recover-quorum --rejoin

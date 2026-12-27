@@ -200,6 +200,29 @@ func TestMainRoutesOpsCommands(t *testing.T) {
 	}
 }
 
+// #2055: in a pod, `recover-quorum --start` is a usage error (exit 2) that
+// names the run that works, and it leaves the node as it was: no backup,
+// no peers.json. Before, it wrote both and then failed (exit 1) at the
+// start.
+func TestRecoverQuorumStartInAPodIsAUsageError(t *testing.T) {
+	etc, lib, _ := opsNode(t)
+	newOpsHost = func() nodeops.Host { return &nodeops.PodHost{ProcRoot: t.TempDir()} }
+	var stderr bytes.Buffer
+	code := runRecoverQuorumCLI([]string{"--config-dir", etc, "--start"}, io.Discard, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "without --start") || !strings.Contains(stderr.String(), "usage: sandboxd recover-quorum") {
+		t.Fatalf("exit %d, want 2 with the way out:\n%s", code, stderr.String())
+	}
+	for _, p := range []string{filepath.Join(lib, "raft", "peers.json"), filepath.Join(lib, "backups")} {
+		if _, err := os.Stat(p); err == nil {
+			t.Fatalf("a refused --start wrote %s", p)
+		}
+	}
+	// Without --start the same pod runs it.
+	if code := runRecoverQuorumCLI([]string{"--config-dir", etc, "--no-backup"}, io.Discard, &stderr); code != 0 {
+		t.Fatalf("without --start: exit %d\n%s", code, stderr.String())
+	}
+}
+
 // In a pod (no systemd) the tools look for the daemon's process (C22).
 func TestOpsHostForPod(t *testing.T) {
 	if _, ok := opsHostFor(true).(*nodeops.PodHost); !ok {

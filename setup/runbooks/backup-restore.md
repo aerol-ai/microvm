@@ -129,7 +129,9 @@ Set `SB_RAFT_WAL_DIR` to the log's folder if they refuse yours.
    backup layout, is refused with the node untouched. If a write fails part
    way, what it moved aside is moved back. Add `--start` to start sandboxd
    afterwards and wait for `/health` (skip it with wrapped custody until
-   `sandboxd key verify` passes).
+   `sandboxd key verify` passes). In a Kubernetes server pod, `--start`
+   is refused before anything changes: there, take the server out of
+   maintenance mode after the restore instead.
 
    It reads the archive once, into a private copy in `/var/lib/sandboxd`,
    and checks and restores only that copy. The copy goes when the restore

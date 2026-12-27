@@ -149,7 +149,7 @@ kubectl -n aerolvm-system cp aerolvm-server-0:/var/lib/sandboxd/backup.tgz ./aer
 kubectl -n aerolvm-system annotate aerolnode aerolvm-server-0 aerolvm.io/maintenance-
 ```
 
-`sandboxd restore` and `sandboxd recover-quorum` run the same way. To recover after losing most servers, put **every** surviving server in maintenance mode first. `recover-quorum` refuses while the AerolVM server runs on any of them. And the operator replaces no lost server while one is in maintenance. The [runbooks](/operational-runbooks/) walk through it.
+`sandboxd restore` and `sandboxd recover-quorum` run the same way. Leave out `--start` in a pod: taking the server out of maintenance mode starts it. Both commands refuse `--start` there before they change anything. To recover after losing most servers, put **every** surviving server in maintenance mode first. `recover-quorum` refuses while the AerolVM server runs on any of them. And the operator replaces no lost server while one is in maintenance. The [runbooks](/operational-runbooks/) walk through it.
 
 ## GitOps with Argo CD
 
