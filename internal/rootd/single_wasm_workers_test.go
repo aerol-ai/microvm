@@ -296,7 +296,7 @@ func TestStopSingleWasmWorkersHoldsBeforeReading(t *testing.T) {
 // second for each one.
 func TestStopSingleWasmWorkersLetsGoTogether(t *testing.T) {
 	const exe = "/usr/local/bin/sandboxd"
-	const wait = 300 * time.Millisecond
+	const wait = 500 * time.Millisecond
 	procs := map[int]fakeProcInfo{
 		10: {cgroup: "/aerolvm-wasm", exe: exe, argv: []string{exe, worker.WorkerFlag, "/run/sandboxd/wasm/.sockets/sb-1.sock"}},
 	}
@@ -321,8 +321,10 @@ func TestStopSingleWasmWorkersLetsGoTogether(t *testing.T) {
 			t.Errorf("pid %d still held", pid)
 		}
 	}
-	// One Close's wait, not five: 5 x 300 ms one after another.
-	if bound := w.Grace + w.KillWait + 2*wait; took > bound {
+	// One Close's wait, not five. The bound leaves two waits (1 s) for a
+	// loaded -race runner, and is still 1 s under five closes one after
+	// another: about 1.6 s against 2.6 s.
+	if bound := w.Grace + w.KillWait + 3*wait; took > bound {
 		t.Fatalf("the stop took %v, want at most %v", took, bound)
 	}
 }

@@ -22,6 +22,21 @@ func selfWorker() worker.Confinement {
 	return worker.Confinement{UID: os.Getuid(), GID: os.Getgid()}
 }
 
+// refusedUnlessRoot runs check as a subtest that needs the kernel to
+// refuse the test process: a chown to another uid, or a read or write its
+// file mode forbids. Root has CAP_CHOWN and CAP_DAC_OVERRIDE, so for root
+// nothing is refused and the subtest is skipped (#2376). A normal user, as
+// in CI, runs it.
+func refusedUnlessRoot(t *testing.T, name string, check func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root has CAP_CHOWN and CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+		}
+		check(t)
+	})
+}
+
 func ownerOf(t *testing.T, path string) int {
 	t.Helper()
 	st, err := os.Lstat(path)

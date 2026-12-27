@@ -102,25 +102,29 @@ func TestCoverage98ErrorBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	src := t.TempDir()
-	sub := filepath.Join(src, "sub")
-	if err := os.Mkdir(sub, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
-	if err := copyDir(src, filepath.Join(t.TempDir(), "dst")); err == nil {
-		t.Fatal("copy of an unreadable child")
-	}
+	refusedUnlessRoot(t, "copy of an unreadable child", func(t *testing.T) {
+		src := t.TempDir()
+		sub := filepath.Join(src, "sub")
+		if err := os.Mkdir(sub, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+		if err := copyDir(src, filepath.Join(t.TempDir(), "dst")); err == nil {
+			t.Fatal("copy of an unreadable child")
+		}
+	})
 
 	parent := t.TempDir()
-	if err := os.Chmod(parent, 0o555); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { _ = os.Chmod(parent, 0o755) })
 	// The parent exists but cannot take a new directory.
-	if _, err := d.stageCheckpoint(filepath.Join(parent, "out")); err == nil {
-		t.Fatal("stage in a read-only parent")
-	}
+	refusedUnlessRoot(t, "stage in a read-only parent", func(t *testing.T) {
+		if err := os.Chmod(parent, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.stageCheckpoint(filepath.Join(parent, "out")); err == nil {
+			t.Fatal("stage in a read-only parent")
+		}
+	})
 	if err := os.Chmod(parent, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -175,8 +179,13 @@ func TestCoverage98ErrorBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unix.Close(dfd)
-	// The file is ours, and neither the worker uid nor the passed euid is.
-	if err := owned.copyCheckpointFile(dfd, "one", filepath.Join(t.TempDir(), "out"), 0); err == nil {
+	// The file is ours, and neither the worker uid nor the passed euid is:
+	// 0 is not ours unless the test runs as root, and then 2 is not.
+	notOurs := 0
+	if os.Geteuid() == 0 {
+		notOurs = 2
+	}
+	if err := owned.copyCheckpointFile(dfd, "one", filepath.Join(t.TempDir(), "out"), notOurs); err == nil {
 		t.Fatal("checkpoint owner")
 	}
 
@@ -203,9 +212,11 @@ func TestCoverage98ErrorBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(ver, 0o755) })
-	if err := publishShared(stage, t.TempDir()); err == nil {
-		t.Fatal("publish unreadable version")
-	}
+	refusedUnlessRoot(t, "publish unreadable version", func(t *testing.T) {
+		if err := publishShared(stage, t.TempDir()); err == nil {
+			t.Fatal("publish unreadable version")
+		}
+	})
 
 	mods := t.TempDir()
 	ref := strings.Repeat("ab", 32)
