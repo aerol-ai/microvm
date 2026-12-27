@@ -204,6 +204,11 @@ func TestEdgelabRoutingState(t *testing.T) {
 		{"engaged with no ingress index",
 			slogLine(slog.LevelInfo, "ingress proxy routing engaged", "ingress_index", false, "ingress_dial", "none", "redirect_port", 0) + routingCommitted,
 			"engaged without the index or the aerolvm_route handler"},
+		// Both are needed, ingress_index=true and the aerolvm_route
+		// handler: the handler alone does not count.
+		{"engaged with the aerolvm_route handler but no ingress index",
+			slogLine(slog.LevelInfo, "ingress proxy routing engaged", "ingress_index", false, "ingress_dial", "aerolvm_route", "redirect_port", 0) + routingCommitted,
+			"engaged without the index or the aerolvm_route handler"},
 		{"committed with the owner route's stock lookup",
 			routingEngaged + slogLine(slog.LevelInfo, "ingress proxy routing committed", "caddy_entries_removed", 0, "route_lookup", "a", "ingress_dial", "aerolvm_route"),
 			"committed without the aerolvm_route handler"},
@@ -271,8 +276,9 @@ func TestEdgelabRoutingLinesMatchTheDaemon(t *testing.T) {
 }
 
 // routingStubs is edgelabStubs with a kubectl that lists the gateway pods
-// in $GATEWAYS and prints $LOGS/<pod> as a pod's agent log (an error when
-// there is none).
+// in $GATEWAYS, prints $LOGS/<pod> as a pod's agent log (an error when
+// there is none), and gives $WANT as the AerolCluster's
+// gateways.minReplicas (the number of gateways, unless a test sets WANT).
 func routingStubs(t *testing.T, gateways string, logs map[string]string) []string {
 	t.Helper()
 	dir := t.TempDir()
@@ -289,6 +295,7 @@ func routingStubs(t *testing.T, gateways string, logs map[string]string) []strin
 		"kubectl": `echo "kubectl $*" >> "$STUB_LOG"
 case "$*" in
   *"get pods -l app.kubernetes.io/component=gateway --field-selector=status.phase=Running"*) printf '%s' "$GATEWAYS" ;;
+  *" get aerolcluster aerolvm -o jsonpath={.spec.gateways.minReplicas}") printf '%s' "$WANT" ;;
   *" logs "*" -c agent"*)
     next=""
     for a; do
@@ -303,35 +310,49 @@ esac`,
 		}
 	}
 	return append(cleanEnviron(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"STUB_LOG="+filepath.Join(dir, "calls.log"), "GATEWAYS="+gateways, "LOGS="+logDir, "KUBECTL_CONTEXT=kind-aerolvm-edgelab")
+		"STUB_LOG="+filepath.Join(dir, "calls.log"), "GATEWAYS="+gateways, "LOGS="+logDir, "KUBECTL_CONTEXT=kind-aerolvm-edgelab",
+		"WANT="+strconv.Itoa(len(strings.Fields(gateways))))
 }
 
 // gateway-routing-engaged passes only when every running gateway's log
 // ends on committed, and names each gateway's state. A gateway with the
 // chart's routing env off logs no routing line at all: that is a FAIL, not
-// a pass by silence.
+// a pass by silence. Only Running pods are read, so fewer of them than the
+// AerolCluster's gateways.minReplicas is a FAIL too: a gateway stuck in
+// Pending must not pass by being left out.
 func TestEdgelabRoutingEngaged(t *testing.T) {
 	script := filepath.Join(integrationDir(t), "k8s", "edgelab.sh")
 	ok := otherLine + routingEngaged + routingCommitted
+	stock := routingEngaged + slogLine(slog.LevelWarn, "ingress proxy routing committed with Caddy's stock lookup; install the release Caddy for the aerolvm_route plugin",
+		"caddy_entries_removed", 0, "route_lookup", "a", "ingress_dial", "aerolvm_route")
 	for _, tc := range []struct {
 		name, gateways string
 		logs           map[string]string
 		pass           bool
 		want           string
+		env            []string
 	}{
 		{"every gateway committed", "gw-a gw-b gw-c", map[string]string{"gw-a": ok, "gw-b": ok, "gw-c": ok}, true,
-			"gw-a: committed; gw-b: committed; gw-c: committed;"},
+			"gw-a: committed; gw-b: committed; gw-c: committed;", nil},
 		{"routing env off on one gateway", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": otherLine}, false,
-			"gw-a: committed; gw-b: no ingress proxy routing line;"},
+			"gw-a: committed; gw-b: no ingress proxy routing line;", nil},
 		{"refused on kube-dns, as #1997 reported", "gw-a gw-b", map[string]string{"gw-a": routingRefused, "gw-b": ok}, false,
-			"gw-a: refused; gw-b: committed;"},
-		{"a log kubectl cannot read", "gw-a gw-b", map[string]string{"gw-a": ok}, false, "gw-b: no ingress proxy routing line;"},
-		{"no gateway runs", "", nil, false, "no gateway pod runs"},
+			"gw-a: refused; gw-b: committed;", nil},
+		{"a log kubectl cannot read", "gw-a gw-b", map[string]string{"gw-a": ok}, false, "gw-b: no ingress proxy routing line;", nil},
+		{"no gateway runs", "", nil, false, "no gateway pod runs", nil},
+		{"one gateway committed with Caddy's stock lookup", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": stock}, false,
+			"gw-a: committed; gw-b: committed with Caddy stock lookup;", nil},
+		{"two of three gateways run", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": ok}, false,
+			"gw-a: committed; gw-b: committed; 2 of 3 gateway pods run;", []string{"WANT=3"}},
+		{"more gateways run than the minimum", "gw-a gw-b gw-c", map[string]string{"gw-a": ok, "gw-b": ok, "gw-c": ok}, true,
+			"gw-a: committed; gw-b: committed; gw-c: committed;", []string{"WANT=2"}},
+		{"the minimum cannot be read", "gw-a gw-b", map[string]string{"gw-a": ok, "gw-b": ok}, false,
+			"the AerolCluster's gateways.minReplicas could not be read (nothing);", []string{"WANT="}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sd := t.TempDir()
 			cmd := exec.Command("bash", "-c", `source "$0" "$1"; routing_engaged; echo "failed=$failed"`, script, sd)
-			cmd.Env = routingStubs(t, tc.gateways, tc.logs)
+			cmd.Env = append(routingStubs(t, tc.gateways, tc.logs), tc.env...)
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%v: %s", err, out)
@@ -370,6 +391,9 @@ func TestEdgelabLinkVerdict(t *testing.T) {
 		{"through a port-forward: the loopback route answers 421", "421 Misdirected Request", "3", "3", static,
 			[]string{`the link answered "421 Misdirected Request"`, "did no lookup"}},
 		{"no answer", "000 TimeoutError: timed out", "0", "1", static, []string{`the link answered "000 TimeoutError`}},
+		// A 200 is not enough: it must be the sandbox's own page.
+		{"another page answers 200", "200 <html>Welcome to nginx!</html>", "3", "4", static,
+			[]string{`the link answered "200 <html>Welcome to nginx!</html>"`}},
 		{"an edge without the handler has no counters", "200 edgelab-routing", "", "", static, []string{"no aerolvm_route lookup count (none -> none)"}},
 		{"the config could not be read", "200 edgelab-routing", "0", "1", "", []string{"could not be read"}},
 	} {
@@ -394,6 +418,178 @@ func TestEdgelabLinkVerdict(t *testing.T) {
 				if !strings.Contains(got, w) {
 					t.Errorf("link_verdict = %q, want it to say %q", got, w)
 				}
+			}
+		})
+	}
+}
+
+// lookups reads the aerolvm_route handler's lookup count from its status
+// JSON (caddymod L4AdminPath), not the hits or entries next to it.
+func TestEdgelabLookups(t *testing.T) {
+	script := filepath.Join(integrationDir(t), "k8s", "edgelab.sh")
+	for _, tc := range []struct{ name, status, want string }{
+		{"the handler's status", `{"entries":1,"hits":9,"lookups":2,"misses":7}`, "2"},
+		{"lookups first", `{"lookups":12,"hits":3}`, "12"},
+		{"no lookups field", `{"entries":1,"hits":9}`, ""},
+		{"no answer", ``, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _ := edgelabStubs(t)
+			cmd := exec.Command("bash", "-c", `source "$0" "$1"; lookups "$2"`, script, t.TempDir(), tc.status)
+			cmd.Env = append(env, "KUBECTL_CONTEXT=kind-aerolvm-edgelab")
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			if got := strings.TrimSpace(string(out)); got != tc.want {
+				t.Errorf("lookups(%s) = %q, want %q", tc.status, got, tc.want)
+			}
+		})
+	}
+}
+
+// routingLinkStubs is edgelabStubs with a kubectl for routing_link. The
+// fetcher pod runs. Its API calls make sandbox sb-link, expose port 8080
+// at 8080-sb-link.aerolvm.test, and delete it (written to $STATE/deleted).
+// Its fetches (written to $STATE/fetched as "<host> <address>") answer
+// 200 edgelab-routing only at a gateway pod's address, $STATE/ip-<pod>,
+// and add one to that pod's lookup count, $STATE/lookups-<pod>, which the
+// pod's edge reports on /aerolvm/l4-route. Its edge's config is $CONFIG.
+func routingLinkStubs(t *testing.T, gateways string, ips map[string]string, counts map[string]int) ([]string, string) {
+	t.Helper()
+	dir, state := t.TempDir(), t.TempDir()
+	for pod, ip := range ips {
+		if err := os.WriteFile(filepath.Join(state, "ip-"+pod), []byte(ip), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for pod, n := range counts {
+		if err := os.WriteFile(filepath.Join(state, "lookups-"+pod), []byte(strconv.Itoa(n)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, body := range map[string]string{
+		"kubectl": `echo "kubectl $*" >> "$STUB_LOG"
+[ "$1" = --context ] && shift 2
+[ "$1" = -n ] && shift 2
+case "$1 $2" in
+"get pod")
+  case "$3 $5" in
+  "edgelab-fetch jsonpath={.status.phase}") echo Running ;;
+  *" jsonpath={.status.podIP}") cat "$STATE/ip-$3" 2>/dev/null ;;
+  esac ;;
+"get pods") printf '%s' "$GATEWAYS" ;;
+"get aerolcluster") printf '%s' "$WANT" ;;
+"exec edgelab-fetch")
+  shift 7
+  case "$1" in
+  POST)
+    case "$2" in
+    /sandboxes) echo '201 {"id": "sb-link"}' ;;
+    /sandboxes/sb-link/ports/8080) echo '200 {"public_url": "https://8080-sb-link.aerolvm.test"}' ;;
+    *) echo '404 {}' ;;
+    esac ;;
+  DELETE) echo "$2" >> "$STATE/deleted"; echo '204 ' ;;
+  *)
+    echo "$1 $2" >> "$STATE/fetched"
+    for g in $GATEWAYS; do
+      if [ -s "$STATE/ip-$g" ] && [ "$(cat "$STATE/ip-$g")" = "$2" ]; then
+        echo $(($(cat "$STATE/lookups-$g") + 1)) > "$STATE/lookups-$g"
+        echo '200 edgelab-routing'
+        exit 0
+      fi
+    done
+    echo "000 ConnectionRefusedError: nothing listens at $2" ;;
+  esac ;;
+"exec "*)
+  pod="$2"
+  shift 8
+  case "$1" in
+  /aerolvm/l4-route) printf '{"entries":1,"hits":9,"lookups":%s,"misses":0}' "$(cat "$STATE/lookups-$pod")" ;;
+  /config/) printf '%s' "$CONFIG" ;;
+  esac ;;
+esac
+exit 0`,
+		"kind": `[ "$1 $2" = "get clusters" ] && echo aerolvm-edgelab; exit 0`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := `{"apps":{"layer4":{"servers":{"tls-mux":{"routes":[{"@id":"sandbox-sni-route","handle":[{"handler":"aerolvm_route"},{"handler":"proxy"}]}]}}}}}`
+	return append(cleanEnviron(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"STUB_LOG="+filepath.Join(dir, "calls.log"), "STATE="+state, "GATEWAYS="+gateways, "CONFIG="+config,
+		"KUBECTL_CONTEXT=kind-aerolvm-edgelab", "WANT="+strconv.Itoa(len(strings.Fields(gateways)))), state
+}
+
+// gateway-routing-link fetches the link at each gateway pod's own address
+// and reads that pod's own lookup count before and after: two gateways
+// with different addresses and counts must each show their own. With no
+// gateway, or fewer than the AerolCluster wants, it fails, and the sandbox
+// goes either way.
+func TestEdgelabRoutingLink(t *testing.T) {
+	script := filepath.Join(integrationDir(t), "k8s", "edgelab.sh")
+	const host = "8080-sb-link.aerolvm.test"
+	two := map[string]string{"gw-a": "10.244.1.5", "gw-b": "10.244.2.7"}
+	counts := map[string]int{"gw-a": 3, "gw-b": 40}
+	for _, tc := range []struct {
+		name, gateways string
+		ips            map[string]string
+		env            []string
+		pass           bool
+		want           []string // each in the report line
+		fetched        string   // "<host> <address>" lines, in order; "" skips the check
+	}{
+		{name: "two gateways, each fetched at its own address and read for its own count", gateways: "gw-a gw-b", ips: two, pass: true,
+			want: []string{
+				"gw-a at 10.244.1.5: 200 edgelab-routing, lookups 3 -> 4, no route of its own;",
+				"gw-b at 10.244.2.7: 200 edgelab-routing, lookups 40 -> 41, no route of its own;",
+			},
+			fetched: host + " 10.244.1.5\n" + host + " 10.244.2.7\n"},
+		{name: "a gateway with no address fails, the other passes", gateways: "gw-a gw-b", ips: map[string]string{"gw-a": "10.244.1.5"},
+			want: []string{
+				"gw-a at 10.244.1.5: 200 edgelab-routing, lookups 3 -> 4, no route of its own;",
+				`gw-b at no address: the link answered "000 ConnectionRefusedError: nothing listens at none"; the aerolvm_route handler did no lookup (40 -> 40);`,
+			}},
+		{name: "no gateway runs", gateways: "", want: []string{" no gateway pod runs"}, fetched: ""},
+		{name: "two of three gateways run", gateways: "gw-a gw-b", ips: two, env: []string{"WANT=3"},
+			want: []string{"lookups 40 -> 41, no route of its own; 2 of 3 gateway pods run;"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := t.TempDir()
+			env, state := routingLinkStubs(t, tc.gateways, tc.ips, counts)
+			// A sleep moves the script's clock on instead of waiting, so
+			// a gateway that never answers costs no real time.
+			cmd := exec.Command("bash", "-c", `source "$0" "$1"; sleep() { SECONDS=$((SECONDS + $1)); }; routing_link; echo "failed=$failed"`, script, sd)
+			cmd.Env = append(env, tc.env...)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			report := readLog(t, filepath.Join(sd, "edgelab.txt"))
+			verdict, failed := "FAIL", "failed=1"
+			if tc.pass {
+				verdict, failed = "PASS", "failed=0"
+			}
+			if !strings.HasPrefix(report, verdict+" gateway-routing-link: sandbox sb-link's link "+host+" answers") {
+				t.Errorf("report:\n%s\nwant %s for sandbox sb-link", report, verdict)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(report, w) {
+					t.Errorf("report:\n%s\nwant it to say %q", report, w)
+				}
+			}
+			if !strings.Contains(string(out), failed) {
+				t.Errorf("output %s, want %s", out, failed)
+			}
+			if tc.fetched != "" || tc.gateways == "" {
+				got, _ := os.ReadFile(filepath.Join(state, "fetched"))
+				if string(got) != tc.fetched {
+					t.Errorf("fetched %q, want %q", got, tc.fetched)
+				}
+			}
+			if got, _ := os.ReadFile(filepath.Join(state, "deleted")); string(got) != "/sandboxes/sb-link\n" {
+				t.Errorf("deleted %q, want the link's sandbox once", got)
 			}
 		})
 	}
@@ -437,5 +633,9 @@ func TestEdgelabRunChecksGatewayRouting(t *testing.T) {
 	pod := readRepoFile(t, "integration-tests", "k8s", "edgelab", "fetch.yaml")
 	if !strings.Contains(pod, "image: @PYTHON_IMAGE@\n      imagePullPolicy: Never\n") {
 		t.Error("fetch.yaml's pod may pull its image")
+	}
+	// It calls no Kubernetes API, so it holds no service account token.
+	if !strings.Contains(pod, "\nspec:\n  restartPolicy: Never\n") || !strings.Contains(pod, "\n  automountServiceAccountToken: false\n") {
+		t.Error("fetch.yaml's pod mounts a service account token")
 	}
 }
