@@ -78,6 +78,9 @@ func TestChartV8JailUserRefusesLoginIDs(t *testing.T) {
 		// with WASM off; the row is built from that default so the two
 		// cannot drift.
 		{"the WASM workers' uid", strconv.Itoa(config.DefaultWasmWorkerID), fmt.Sprintf("worker.isolate.jailUID %d is the WASM workers' uid", config.DefaultWasmWorkerID)},
+		// sandboxd reads ids in base 10; Helm's int64 would read 061000 as
+		// octal, 25088, and name the login ids instead.
+		{"the WASM workers' uid with a leading zero", "0" + strconv.Itoa(config.DefaultWasmWorkerID), fmt.Sprintf("worker.isolate.jailUID %d is the WASM workers' uid", config.DefaultWasmWorkerID)},
 		// The split agent's uid, which the root helper refuses for the jail;
 		// built from its default so the two cannot drift (#2357).
 		{"sandboxd's own in split", strconv.Itoa(rootd.DefaultAgentUID), fmt.Sprintf("worker.isolate.jailUID %d is the user sandboxd runs as in privilege mode split", rootd.DefaultAgentUID)},
@@ -117,6 +120,14 @@ func TestChartV8JailUserRefusesLoginIDs(t *testing.T) {
 	if got := workerEnv(t, out, "agent")["SB_ISOLATE_JAIL_UID"]; got != "62000" {
 		t.Fatalf("from a values file: SB_ISOLATE_JAIL_UID %q, want 62000", got)
 	}
+	// A leading zero renders as sandboxd reads it, in base 10.
+	out, err = renderChart(helm, "--set", "worker.isolate.enabled=true", "--set", "worker.isolate.jailUID=062000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workerEnv(t, out, "agent")["SB_ISOLATE_JAIL_UID"]; got != "62000" {
+		t.Fatalf("062000: SB_ISOLATE_JAIL_UID %q, want 62000", got)
+	}
 	// Off, the value is not read.
 	if _, err := renderChart(helm, "--set", "worker.isolate.jailUID=1000"); err != nil {
 		t.Fatalf("V8 isolates off, a login id still refused: %v", err)
@@ -132,6 +143,8 @@ func TestChartV8JailUserRefusesLoginIDs(t *testing.T) {
 		{"the default jailer uid", []string{"worker.firecracker.enabled=true", "worker.isolate.jailUID=990"}, "worker.isolate.jailUID 990 is worker.firecracker.jailerUID"},
 		{"a jailer uid set beside it", []string{"worker.firecracker.enabled=true", "worker.firecracker.jailerUID=62000", "worker.isolate.jailUID=62000"}, "worker.isolate.jailUID 62000 is worker.firecracker.jailerUID"},
 		{"another jailer uid", []string{"worker.firecracker.enabled=true", "worker.firecracker.jailerUID=62000", "worker.isolate.jailUID=62001"}, ""},
+		{"a jailer uid with a leading zero", []string{"worker.firecracker.enabled=true", "worker.firecracker.jailerUID=062000", "worker.isolate.jailUID=62000"}, "worker.isolate.jailUID 62000 is worker.firecracker.jailerUID"},
+		{"a jail uid with a leading zero", []string{"worker.firecracker.enabled=true", "worker.firecracker.jailerUID=62000", "worker.isolate.jailUID=062000"}, "worker.isolate.jailUID 62000 is worker.firecracker.jailerUID"},
 		{"Firecracker off", []string{"worker.firecracker.jailerUID=62000", "worker.isolate.jailUID=62000"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
