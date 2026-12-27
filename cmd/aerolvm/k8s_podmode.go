@@ -45,20 +45,23 @@ var k8sIssuerDiscoveryURLs = map[string]bool{
 	"/openid/v1/jwks": true, "/openid/v1/jwks/": true,
 }
 
-// agentEnv is the value the worker pod's agent container sets for name, or
-// "" when it sets none.
+// agentEnv is the value the pod's agent container sets for name, or ""
+// when it sets none. A list that names it twice gives the container the
+// last value (the kubelet builds the environment in order, a later entry
+// over an earlier one), so that is the one read here.
 func (p k8sPod) agentEnv(name string) string {
+	v := ""
 	for _, c := range p.Spec.Containers {
 		if c.Name != "agent" {
 			continue
 		}
 		for _, e := range c.Env {
 			if e.Name == name {
-				return e.Value
+				v = e.Value
 			}
 		}
 	}
-	return ""
+	return v
 }
 
 // k8sPodRuntimeClasses is the AerolVM runtimes a pod-mode worker offers,

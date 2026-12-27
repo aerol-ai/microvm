@@ -42,6 +42,15 @@ func k8sGatewayBinding(name, ns, roleKind, role string) string {
 	return `{"metadata":{` + meta + `},"roleRef":{"kind":"` + roleKind + `","name":"` + role + `"},` + k8sGatewaySubj + `}`
 }
 
+// withSubject is binding with one more subject after the gateways' account.
+func withSubject(binding, subject string) string {
+	const end = `"namespace":"aerolvm-system"}]`
+	if strings.Count(binding, end) != 1 {
+		panic("binding has no single gateway subject: " + binding)
+	}
+	return strings.Replace(binding, end, `"namespace":"aerolvm-system"},`+subject+`]`, 1)
+}
+
 // agentSandboxK8s is remoteCellK8s with the agent-sandbox API on, as the
 // chart makes it: the gateway's setting, and the API's three bindings.
 func agentSandboxK8s() *fakeK8s {
@@ -116,7 +125,7 @@ func TestK8sVerifyAgentSandboxAPIBindings(t *testing.T) {
 		{"the chart's rules in another order", both(
 			role("system:auth-delegator", accessReview+`,`+tokenReviews),
 			role("prod-gateway-store", `{"apiGroups":["k8s.aerolvm.io"],"resources":["sandboxwarmpools","sandboxtemplates"],"verbs":["delete","patch","update","create","watch","list","get","get"]}`)), ""},
-		{"a role with fewer of the chart's rules", role("system:auth-delegator", tokenReviews), ""},
+		{"a role with fewer whole rules of the chart's", role("system:auth-delegator", tokenReviews), ""},
 		{"a rule that gives nothing", role("prod-gateway-store", storeRule+`,{"apiGroups":[""],"verbs":["get"]}`), ""},
 		{"URLs in the kube-system RoleBinding give nothing", role("kube-system/extension-apiserver-authentication-reader", readerRule+`,{"nonResourceURLs":["/metrics"],"verbs":["get"]}`), ""},
 
@@ -124,6 +133,10 @@ func TestK8sVerifyAgentSandboxAPIBindings(t *testing.T) {
 		// the API holds none of its bindings.
 		{"the API off", setting(`"value":"false"`), "ClusterRoleBinding prod-gateway-auth-delegator gives create tokenreviews (ClusterRole system:auth-delegator)"},
 		{"a setting sandboxd reads as off", setting(`"value":"yes"`), "ClusterRoleBinding prod-gateway-store gives get,list,watch,create,update,patch,delete sandboxtemplates,sandboxwarmpools (ClusterRole prod-gateway-store)"},
+		// A list that names it twice runs with the last value.
+		{"the setting twice, off last", setting(`"value":"true"},{"name":"SB_AGENT_SANDBOX_API","value":"false"`),
+			"ClusterRoleBinding prod-gateway-auth-delegator gives create tokenreviews (ClusterRole system:auth-delegator)"},
+		{"the setting twice, on last", setting(`"value":"false"},{"name":"SB_AGENT_SANDBOX_API","value":"true"`), ""},
 		{"no setting", func(f *fakeK8s) { f.pods = strings.Replace(f.pods, k8sAgentAPIOn, k8sSignerEnv, 1) },
 			"RoleBinding kube-system/prod-gateway-auth-reader gives get,list,watch configmaps on ConfigMap extension-apiserver-authentication"},
 
@@ -132,6 +145,21 @@ func TestK8sVerifyAgentSandboxAPIBindings(t *testing.T) {
 			"ClusterRoleBinding prod-gateway-extra gives create tokenreviews (ClusterRole system:auth-delegator)"},
 		{"another cluster's names", both(addCRB(k8sGatewayBinding("dev-gateway-store", "", "ClusterRole", "dev-gateway-store")), role("dev-gateway-store", storeRule)),
 			"ClusterRoleBinding dev-gateway-store gives get,list,watch,create,update,patch,delete sandboxtemplates,sandboxwarmpools (ClusterRole dev-gateway-store)"},
+		{"dev's delegator name on prod's gateways", addCRB(k8sGatewayBinding("dev-gateway-auth-delegator", "", "ClusterRole", "system:auth-delegator")),
+			"ClusterRoleBinding dev-gateway-auth-delegator gives create tokenreviews (ClusterRole system:auth-delegator)"},
+
+		// The chart's binding with one subject more: whoever it names gets
+		// the gateways' rights too, so it is judged as any other binding.
+		{"the store for every signed-in user too", replace(store, withSubject(store, `{"kind":"Group","name":"system:authenticated","apiGroup":"rbac.authorization.k8s.io"}`)),
+			"ClusterRoleBinding prod-gateway-store gives get,list,watch,create,update,patch,delete sandboxtemplates,sandboxwarmpools (ClusterRole prod-gateway-store)"},
+		{"the store for anonymous callers too", replace(store, withSubject(store, `{"kind":"Group","name":"system:unauthenticated","apiGroup":"rbac.authorization.k8s.io"}`)),
+			"ClusterRoleBinding prod-gateway-store gives get,list,watch,create,update,patch,delete sandboxtemplates,sandboxwarmpools (ClusterRole prod-gateway-store)"},
+		{"the store for every account of the namespace too", replace(store, withSubject(store, `{"kind":"Group","name":"system:serviceaccounts:aerolvm-system","apiGroup":"rbac.authorization.k8s.io"}`)),
+			"ClusterRoleBinding prod-gateway-store gives get,list,watch,create,update,patch,delete sandboxtemplates,sandboxwarmpools (ClusterRole prod-gateway-store)"},
+		{"the delegator for the anonymous user too", replace(delegator, withSubject(delegator, `{"kind":"User","name":"system:anonymous","apiGroup":"rbac.authorization.k8s.io"}`)),
+			"ClusterRoleBinding prod-gateway-auth-delegator gives create tokenreviews (ClusterRole system:auth-delegator)"},
+		{"the reader for another account too", replace(k8sAuthReaderRB, withSubject(k8sAuthReaderRB, `{"kind":"ServiceAccount","name":"default","namespace":"aerolvm-system"}`)),
+			"RoleBinding kube-system/prod-gateway-auth-reader gives get,list,watch configmaps on ConfigMap extension-apiserver-authentication"},
 		{"the chart's names for every account of the namespace", replace(store,
 			`{"metadata":{"name":"prod-gateway-store"},"roleRef":{"kind":"ClusterRole","name":"prod-gateway-store"},"subjects":[{"kind":"Group","name":"system:serviceaccounts:aerolvm-system"}]}`),
 			"ClusterRoleBinding prod-gateway-store gives get,list,watch,create,update,patch,delete sandboxtemplates"},
@@ -196,6 +224,76 @@ func TestK8sVerifyAgentSandboxAPIBindings(t *testing.T) {
 		"RoleBinding aerolvm-system/prod-gateway-signer, RoleBinding kube-system/prod-gateway-auth-reader"
 	if got != want {
 		t.Fatalf("%s = %q, want %q", k8sRuleSignerRights, got, want)
+	}
+}
+
+// TestK8sAgentSandboxGrantOfSubjects: a binding is one of the chart's only
+// when every subject is a gateway account with the API on, all of one
+// cluster, and its kind, place and names are the chart's for that
+// cluster. Anything else is judged as any other binding.
+func TestK8sAgentSandboxGrantOfSubjects(t *testing.T) {
+	apiAccounts := map[k8sAccount]string{
+		{"aerolvm-system", "prod-gateway"}:   "prod",
+		{"aerolvm-system", "prod-gateway-b"}: "prod",
+		{"aerolvm-dev", "dev-gateway"}:       "dev",
+		{"aerolvm-system", "blank-gateway"}:  "",
+	}
+	const (
+		prod  = `{"kind":"ServiceAccount","name":"prod-gateway","namespace":"aerolvm-system"}`
+		prodB = `{"kind":"ServiceAccount","name":"prod-gateway-b","namespace":"aerolvm-system"}`
+		dev   = `{"kind":"ServiceAccount","name":"dev-gateway","namespace":"aerolvm-dev"}`
+	)
+	binding := func(name, ns, roleKind, role string, subjects ...string) k8sBinding {
+		meta := `"name":"` + name + `"`
+		if ns != "" {
+			meta += `,"namespace":"` + ns + `"`
+		}
+		var b k8sBinding
+		raw := `{"metadata":{` + meta + `},"roleRef":{"kind":"` + roleKind + `","name":"` + role + `"},"subjects":[` + strings.Join(subjects, ",") + `]}`
+		if err := json.Unmarshal([]byte(raw), &b); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	for _, tc := range []struct {
+		name        string
+		b           k8sBinding
+		clusterWide bool
+		want        string // the grant's name, or "" for none
+	}{
+		{"the store", binding("prod-gateway-store", "", "ClusterRole", "prod-gateway-store", prod), true, "gateway-store"},
+		{"the store for both of prod's gateway accounts", binding("prod-gateway-store", "", "ClusterRole", "prod-gateway-store", prod, prodB), true, "gateway-store"},
+		{"the reader", binding("prod-gateway-auth-reader", "kube-system", "Role", "extension-apiserver-authentication-reader", prod), false, "gateway-auth-reader"},
+		{"the store for prod's and dev's gateways", binding("prod-gateway-store", "", "ClusterRole", "prod-gateway-store", prod, dev), true, ""},
+		{"prod's store for dev's gateways, then prod's", binding("prod-gateway-store", "", "ClusterRole", "prod-gateway-store", dev, prod), true, ""},
+		{"no subject", binding("prod-gateway-store", "", "ClusterRole", "prod-gateway-store"), true, ""},
+		{"a user named like the account", binding("prod-gateway-store", "", "ClusterRole", "prod-gateway-store", `{"kind":"User","name":"prod-gateway","namespace":"aerolvm-system"}`), true, ""},
+		{"a gateway with no cluster label", binding("-gateway-store", "", "ClusterRole", "-gateway-store", `{"kind":"ServiceAccount","name":"blank-gateway","namespace":"aerolvm-system"}`), true, ""},
+		{"a gateway with no cluster label, then prod's", binding("prod-gateway-store", "", "ClusterRole", "prod-gateway-store", `{"kind":"ServiceAccount","name":"blank-gateway","namespace":"aerolvm-system"}`, prod), true, ""},
+		{"the reader's Role from a ClusterRoleBinding", binding("prod-gateway-auth-reader", "", "Role", "extension-apiserver-authentication-reader", prod), true, ""},
+		{"dev's delegator name for prod", binding("dev-gateway-auth-delegator", "", "ClusterRole", "system:auth-delegator", prod), true, ""},
+	} {
+		g, ok := k8sAgentSandboxGrantOf(tc.b, tc.clusterWide, apiAccounts)
+		if ok != (tc.want != "") || g.name != tc.want {
+			t.Errorf("%s: grant %q (%v), want %q", tc.name, g.name, ok, tc.want)
+		}
+	}
+}
+
+// TestK8sPodAgentEnvLastWins: the agent container's last entry for a name
+// is the value it runs with, and no other container's counts.
+func TestK8sPodAgentEnvLastWins(t *testing.T) {
+	var p k8sPod
+	raw := `{"spec":{"containers":[` +
+		`{"name":"sidecar","env":[{"name":"SB_ZONE","value":"sidecar"}]},` +
+		`{"name":"agent","env":[{"name":"SB_ZONE","value":"a"},{"name":"SB_OTHER","value":"x"},{"name":"SB_ZONE","value":"b"}]}]}}`
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"SB_ZONE": "b", "SB_OTHER": "x", "SB_NONE": ""} {
+		if got := p.agentEnv(name); got != want {
+			t.Errorf("agentEnv(%s) = %q, want %q", name, got, want)
+		}
 	}
 }
 

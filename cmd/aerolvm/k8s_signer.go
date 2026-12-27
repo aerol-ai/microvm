@@ -235,9 +235,9 @@ var k8sAgentSandboxGrants = []k8sAgentSandboxGrant{
 // for a gateway account whose agent-sandbox API is on (apiAccounts, the
 // account's cluster): the binding's kind, name and namespace, and the
 // kind and name of its role, all the chart's. When it is, why names the
-// first rule of r beyond the chart's, or is "". A role with fewer of the
-// chart's rules gives less, so it passes. When b is not one, the caller
-// judges it as any other binding.
+// first rule of r beyond the chart's, or is "". A role with fewer whole
+// rules of the chart's gives less, so it passes. When b is not one, the
+// caller judges it as any other binding.
 func k8sAgentSandboxRights(b k8sBinding, r k8sRole, clusterWide bool, apiAccounts map[k8sAccount]string) (why string, ok bool) {
 	g, ok := k8sAgentSandboxGrantOf(b, clusterWide, apiAccounts)
 	if !ok {
@@ -254,28 +254,37 @@ func k8sAgentSandboxRights(b k8sBinding, r k8sRole, clusterWide bool, apiAccount
 	return "", true
 }
 
-// k8sAgentSandboxGrantOf finds the grant b is, matched on a subject that
-// is a gateway account with the API on, so a binding named for one
-// cluster gives nothing to another cluster's gateways.
+// k8sAgentSandboxGrantOf finds the grant b is. Every subject must be a
+// gateway account with the API on, all of one cluster: any other subject
+// (another account, a group such as system:authenticated, a user) gets
+// the same rights, so such a binding is not the chart's, and the caller
+// judges it as any other binding. The binding's name carries that
+// cluster's prefix, so a binding named for one cluster gives nothing to
+// another cluster's gateways.
 func k8sAgentSandboxGrantOf(b k8sBinding, clusterWide bool, apiAccounts map[k8sAccount]string) (k8sAgentSandboxGrant, bool) {
+	cluster := ""
 	for _, s := range b.Subjects {
-		if s.Kind != "ServiceAccount" {
-			continue
+		c, on := "", false
+		if s.Kind == "ServiceAccount" {
+			c, on = apiAccounts[k8sAccount{cmp.Or(s.Namespace, b.Metadata.Namespace), s.Name}]
 		}
-		cluster, on := apiAccounts[k8sAccount{cmp.Or(s.Namespace, b.Metadata.Namespace), s.Name}]
-		if !on {
-			continue
+		if !on || c == "" || (cluster != "" && c != cluster) {
+			return k8sAgentSandboxGrant{}, false
 		}
-		for _, g := range k8sAgentSandboxGrants {
-			role := g.role
-			if g.own {
-				role = cluster + "-" + role
-			}
-			if b.Metadata.Name == cluster+"-"+g.name && clusterWide == (g.namespace == "") &&
-				(clusterWide || b.Metadata.Namespace == g.namespace) &&
-				b.RoleRef.Kind == g.roleKind && b.RoleRef.Name == role {
-				return g, true
-			}
+		cluster = c
+	}
+	if cluster == "" {
+		return k8sAgentSandboxGrant{}, false
+	}
+	for _, g := range k8sAgentSandboxGrants {
+		role := g.role
+		if g.own {
+			role = cluster + "-" + role
+		}
+		if b.Metadata.Name == cluster+"-"+g.name && clusterWide == (g.namespace == "") &&
+			(clusterWide || b.Metadata.Namespace == g.namespace) &&
+			b.RoleRef.Kind == g.roleKind && b.RoleRef.Name == role {
+			return g, true
 		}
 	}
 	return k8sAgentSandboxGrant{}, false
