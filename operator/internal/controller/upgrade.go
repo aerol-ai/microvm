@@ -42,6 +42,15 @@ func rolloutVersion(ro *upgradewire.Rollout) string {
 	return ro.TargetVersion
 }
 
+// statusScope is a rollout's scope as status.rollout shows it: "all" for a
+// rollout of every node, whose scope the leader leaves empty.
+func statusScope(scope string) string {
+	if scope == upgradewire.ScopeAll {
+		return v1.RolloutScopeAll
+	}
+	return scope
+}
+
 // reconcileUpgrade starts, carries out or rolls back the rollout that
 // takes the cluster to spec.version.
 func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolCluster, api AerolAPI, nodes []v1.AerolNode) error {
@@ -73,7 +82,7 @@ func (r *ClusterReconciler) reconcileUpgrade(ctx context.Context, c *v1.AerolClu
 		ro = nil
 	}
 	if ro != nil {
-		c.Status.Rollout = &v1.RolloutStatus{ID: ro.ID, State: ro.State, Target: rolloutVersion(ro)}
+		c.Status.Rollout = &v1.RolloutStatus{ID: ro.ID, State: ro.State, Target: rolloutVersion(ro), Scope: statusScope(ro.Scope)}
 	}
 	want := c.Spec.Version
 	if ro != nil && rolloutActive(ro.State) {
