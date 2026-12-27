@@ -641,6 +641,13 @@ What to expect and check:
    The default `SB_SECRET_AUDIT_STRICT_BOOT=true` refuses daemon startup when
    the writer cannot be opened. Setting it false is an emergency recovery mode;
    attempted events remain counted as dropped and the critical alert remains.
+   What the opt-out costs: sandboxd runs, but writes no audit record until
+   it starts again with a writer that opens. Its own records are lost.
+   WASM workers' egress records are kept: the ingest answers them 503, in
+   every mode, so each worker keeps them in its spill folder, and the next
+   sandboxd with a working writer adds them to the log (#2060). Each worker
+   keeps at most 4 MiB. A record from a worker with no spill folder is lost,
+   and counted in `aerolvm_audit_events_dropped_total`.
 
 4. Mitigate: free disk, reduce decrypt storms, restart only after capturing the
    current JSONL for evidence.
