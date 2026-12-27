@@ -135,7 +135,7 @@ func wireWasmRuntime(ctx context.Context, cfg config.Config, logger *slog.Logger
 	driver.SetWorkerGapRecorder(svc.NoteWasmWorkerGap)
 	// The marks owed for ends the limit skipped are written before the
 	// log closes, not lost with the daemon (#2057).
-	svc.BeforeAuditSinkClose(func() { driver.FlushWorkerGapMarks() })
+	svc.BeforeAuditSinkClose(func() { wasmGapMarksAtClose(svc, driver) })
 	driver.SetWorkerSupervisor(supervisor)
 	wireWasmAuditCapabilities(driver, svc)
 	// Resident-module host (compile-once/instantiate-many): opt-in, default off.
@@ -372,6 +372,14 @@ func effectiveWasmCompileCacheDir(cfg config.Config) string {
 // wasmWiringTestHook is invoked at the end of wireWasmRuntime so tests can
 // exercise the wired resolver without exporting it from service.
 var wasmWiringTestHook func(*wasmmod.ModuleResolver)
+
+// wasmGapMarksAtClose writes the marks the driver still owes, in durable
+// batches (service.Service.NoteWasmWorkerGaps). A var so a test can see the
+// close hook run: nothing else would notice the hook gone, as only the
+// marks owed at the close would be lost.
+var wasmGapMarksAtClose = func(svc *service.Service, driver *wasmruntime.Driver) {
+	svc.NoteWasmWorkerGaps(driver.TakeWorkerGapMarks())
+}
 
 // wasmDriverTestHook is invoked with the wired driver, so a test can check
 // what only this wiring sets: where a worker's undrained end is marked

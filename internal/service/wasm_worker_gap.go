@@ -1,6 +1,7 @@
 package service
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -42,6 +43,57 @@ func (s *Service) NoteWasmWorkerGap(sandboxID, cause string) {
 	if sink == nil {
 		return
 	}
+	sink.Emit(s.workerGapEvent(sandboxID, cause))
+}
+
+// workerGapCloseBatch is how many owed marks NoteWasmWorkerGaps writes in
+// one batch: one fsync each, and one batch in memory at a time.
+const workerGapCloseBatch = 1000
+
+// NoteWasmWorkerGaps files the marks a WASM driver still owes when the
+// audit log closes (wasm.Driver.TakeWorkerGapMarks), sandbox to cause, each
+// as NoteWasmWorkerGap would. There can be one per running sandbox. One
+// Emit each, back to back, ran past the log's queue, where a mark is kept
+// only as a count in the node's overflow gap, with no sandbox. The close
+// may wait, so they go to the log file in durable batches
+// (EmitDurableBatch), past the queue and in sandbox order. A batch the file
+// refuses goes the Emit way, where a mark that is not queued is counted.
+func (s *Service) NoteWasmWorkerGaps(marks map[string]string) {
+	if s == nil || len(marks) == 0 || !s.cfg.EgressAttributionEnabled {
+		return
+	}
+	sink := s.secretAuditSink()
+	if sink == nil {
+		return
+	}
+	ids := make([]string, 0, len(marks))
+	for id := range marks {
+		if strings.TrimSpace(id) != "" {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	file, _ := sink.(*fileAuditSink)
+	for len(ids) > 0 {
+		n := min(len(ids), workerGapCloseBatch)
+		batch := make([]SecretAuditEvent, 0, n)
+		for _, id := range ids[:n] {
+			batch = append(batch, s.workerGapEvent(strings.TrimSpace(id), marks[id]))
+		}
+		ids = ids[n:]
+		if file != nil {
+			if _, err := file.EmitDurableBatch(batch); err == nil {
+				continue
+			}
+		}
+		for _, ev := range batch {
+			sink.Emit(ev)
+		}
+	}
+}
+
+// workerGapEvent is the mark NoteWasmWorkerGap files for sandboxID.
+func (s *Service) workerGapEvent(sandboxID, cause string) SecretAuditEvent {
 	reason := secretAuditReasonWorkerStopped
 	if cause == string(worker.WorkerEndKilledWriting) {
 		reason = secretAuditReasonWorkerKilledWriting
@@ -60,5 +112,5 @@ func (s *Service) NoteWasmWorkerGap(sandboxID, cause string) {
 		Kind:          secretAuditKindEgress,
 	}
 	ensureSecretAuditEventID(&ev)
-	sink.Emit(ev)
+	return ev
 }

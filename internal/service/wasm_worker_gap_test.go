@@ -1,6 +1,7 @@
 package service
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -133,4 +134,97 @@ func TestBeforeAuditSinkCloseRunsOnce(t *testing.T) {
 	if marks != 1 {
 		t.Fatalf("%d marks in the log, want the hook's 1", marks)
 	}
+}
+
+// TestNoteWasmWorkerGapsAtCloseKeepsEachUnderItsSandbox (#2057 review): the
+// marks a WASM driver owes at close, one per running sandbox at most, are
+// each written under their sandbox. One Emit each ran past the log's queue
+// (1024 by default, no spill): at 10,000 owed, about 81% were kept only as
+// a count in the node's overflow gap. Durable batches skip the queue, so
+// none is. The count is above two batches, so the last is a short one.
+func TestNoteWasmWorkerGapsAtCloseKeepsEachUnderItsSandbox(t *testing.T) {
+	const n = 10_001
+	sink, err := newFileAuditSinkFrom(t.TempDir(), fileAuditSinkOptions{buffer: defaultSecretAuditBuffer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{logger: cov98Logger(), cfg: config.Config{EgressAttributionEnabled: true}}
+	svc.UseAuditSinkForTest(sink)
+	svc.secretAuditFile = sink
+	marks := make(map[string]string, n+1)
+	for i := range n {
+		cause := "killed"
+		if i%2 == 1 {
+			cause = "killed_writing"
+		}
+		marks[fmt.Sprintf("sb-%06d", i)] = cause
+	}
+	marks["  "] = "killed" // no sandbox: no mark
+	svc.BeforeAuditSinkClose(func() { svc.NoteWasmWorkerGaps(marks) })
+	svc.CloseSecretAuditSink()
+	seen := map[string]string{}
+	var counted int64
+	for _, ev := range readChain(t, sink.path) {
+		switch {
+		case ev.Reason == secretAuditReasonWorkerStopped || ev.Reason == secretAuditReasonWorkerKilledWriting:
+			seen[ev.SandboxID] = ev.Reason
+		case ev.Kind == secretAuditKindGap:
+			counted += ev.Dropped
+		}
+	}
+	if len(seen) != n || counted != 0 {
+		t.Fatalf("%d marks under their sandbox and %d only counted, want all %d under their sandbox", len(seen), counted, n)
+	}
+	if seen["sb-000000"] != secretAuditReasonWorkerStopped || seen["sb-000001"] != secretAuditReasonWorkerKilledWriting {
+		t.Fatalf("causes lost: sb-000000 %q, sb-000001 %q", seen["sb-000000"], seen["sb-000001"])
+	}
+}
+
+// TestNoteWasmWorkerGapsOtherwise: with attribution off, nothing owed, or
+// no sink, nothing is written. A sink that is not the log file gets each
+// mark by Emit, and so does a batch the file refuses (here, a closed one),
+// where a mark that cannot be queued is counted, not lost unseen.
+func TestNoteWasmWorkerGapsOtherwise(t *testing.T) {
+	marks := map[string]string{"sb-1": "killed", "sb-2": "killed_writing"}
+	for _, tc := range []struct {
+		name        string
+		attribution bool
+		marks       map[string]string
+		want        int
+	}{
+		{name: "a sink that is not the file", attribution: true, marks: marks, want: 2},
+		{name: "attribution off", marks: marks},
+		{name: "nothing owed", attribution: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &cb96Sink{}
+			svc := &Service{logger: cov98Logger(), cfg: config.Config{EgressAttributionEnabled: tc.attribution}}
+			svc.UseAuditSinkForTest(sink)
+			svc.NoteWasmWorkerGaps(tc.marks)
+			sink.mu.Lock()
+			defer sink.mu.Unlock()
+			if len(sink.events) != tc.want {
+				t.Fatalf("wrote %d records, want %d: %+v", len(sink.events), tc.want, sink.events)
+			}
+			for i, id := range []string{"sb-1", "sb-2"}[:tc.want] {
+				if ev := sink.events[i]; ev.SandboxID != id || ev.Dropped != 0 {
+					t.Fatalf("record %d = %+v, want %s's mark", i, ev, id)
+				}
+			}
+		})
+	}
+	var nilSvc *Service
+	nilSvc.NoteWasmWorkerGaps(marks)
+	noSink := &Service{logger: cov98Logger(), cfg: config.Config{EgressAttributionEnabled: true}}
+	noSink.UseAuditSinkForTest(nil)
+	noSink.NoteWasmWorkerGaps(marks)
+
+	file, err := newFileAuditSinkFrom(t.TempDir(), fileAuditSinkOptions{buffer: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := &Service{logger: cov98Logger(), cfg: config.Config{EgressAttributionEnabled: true}}
+	closed.UseAuditSinkForTest(file)
+	file.Close()
+	closed.NoteWasmWorkerGaps(marks) // refused, then Emit on a closed log: no panic
 }

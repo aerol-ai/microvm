@@ -353,8 +353,10 @@ func TestWorkerCrashLoopMarksOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 			// The loop's later ends owe the sandbox one trailing mark
-			// (#2057), written here as before the log closes.
-			d.FlushWorkerGapMarks()
+			// (#2057), taken here as before the log closes.
+			for id, cause := range d.TakeWorkerGapMarks() {
+				marks.note(id, cause)
+			}
 			if s := spawns.Load(); s < 5 {
 				t.Fatalf("only %d starts: the loop did not run", s)
 			}

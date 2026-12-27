@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"runtime"
 	"slices"
 	"sync"
@@ -77,7 +78,8 @@ func (f *fakeGapTimers) last() *fakeGapTimer {
 // TestTrailingGapMark (#2057): an end the once-a-minute limit skips is not
 // left without a mark. The sandbox is owed one, written when its minute is
 // up, with the worse cause of the ends it covers; a mark that gets through
-// first covers it; Destroy and FlushWorkerGapMarks write it at once. One
+// first covers it; Destroy writes it at once, and TakeWorkerGapMarks hands
+// it over. One
 // timer per owed mark, never more, and none once it is written.
 func TestTrailingGapMark(t *testing.T) {
 	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
@@ -153,8 +155,8 @@ func TestTrailingGapMark(t *testing.T) {
 		t.Fatalf("aerolvm_wasm_worker_gap_marks_trailing_total +%d, want +2", got)
 	}
 	d.flushTrailingMark("sb-3")
-	if n := d.FlushWorkerGapMarks(); n != 0 {
-		t.Fatalf("FlushWorkerGapMarks wrote %d with none owed", n)
+	if owed := d.TakeWorkerGapMarks(); len(owed) != 0 {
+		t.Fatalf("TakeWorkerGapMarks handed over %v with none owed", owed)
 	}
 }
 
@@ -219,8 +221,9 @@ func TestGapMarkForSeveralEndsSaysTheWorse(t *testing.T) {
 // TestTrailingGapMarksAreBoundedAt100kSandboxes (#2057): one resident host
 // serving 100,000 sandboxes ends three times in a minute. The first end
 // marks each sandbox; the second has each owed one mark, with one timer
-// each; the third adds none. FlushWorkerGapMarks, which sandboxd runs
-// before its audit log closes, writes all of them and stops every timer.
+// each; the third adds none. TakeWorkerGapMarks, which sandboxd runs
+// before its audit log closes, hands all of them over and stops every
+// timer.
 // With real timers it logs what the owed marks cost in memory.
 func TestTrailingGapMarksAreBoundedAt100kSandboxes(t *testing.T) {
 	if testing.Short() {
@@ -259,20 +262,21 @@ func TestTrailingGapMarksAreBoundedAt100kSandboxes(t *testing.T) {
 	}
 	t.Logf("%d owed marks: %.0f bytes of heap each, %.1f MiB in all", sandboxes,
 		float64(after.HeapAlloc-before.HeapAlloc)/sandboxes, float64(after.HeapAlloc-before.HeapAlloc)/(1<<20))
-	if n := d.FlushWorkerGapMarks(); n != sandboxes {
-		t.Fatalf("FlushWorkerGapMarks wrote %d, want %d", n, sandboxes)
+	taken := d.TakeWorkerGapMarks()
+	if len(taken) != sandboxes {
+		t.Fatalf("TakeWorkerGapMarks handed over %d, want %d", len(taken), sandboxes)
 	}
 	if got := stopped.n(); got != sandboxes {
-		t.Fatalf("%d of %d timers stopped by the flush", got, sandboxes)
+		t.Fatalf("%d of %d timers stopped by the take", got, sandboxes)
 	}
 	d.mu.Lock()
 	owed := len(d.gapTrailing)
 	d.mu.Unlock()
 	if owed != 0 {
-		t.Fatalf("%d marks still owed after the flush", owed)
+		t.Fatalf("%d marks still owed after the take", owed)
 	}
-	if got := len(marks.list()); got != 2*sandboxes {
-		t.Fatalf("%d marks, want %d: one per sandbox, then one trailing each", got, 2*sandboxes)
+	if got := len(marks.list()); got != sandboxes {
+		t.Fatalf("%d marks written, want %d: one per sandbox, the trailing ones handed over", got, sandboxes)
 	}
 }
 
@@ -306,20 +310,39 @@ func (t countedTimer) Stop() bool {
 	return false
 }
 
-// A flush on a driver that has no recorder and no mark yet (its limit's
-// map never made) stops the timer and writes nothing, without a panic.
-func TestTrailingGapMarkFlushWithNoRecorder(t *testing.T) {
-	d := New(Config{RunDir: t.TempDir()}, nil)
+// TestTakeWorkerGapMarks (#2057): the take hands over each owed mark with
+// its cause and stops its timer, on a driver with no mark yet (its limit's
+// map never made) without a panic, and starts each sandbox's next minute:
+// an end right after it is owed a mark again, not let through. A second
+// take hands over nothing.
+func TestTakeWorkerGapMarks(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	prev := workerGapClock
+	workerGapClock = func() time.Time { return t0 }
+	t.Cleanup(func() { workerGapClock = prev })
+	timers := standInGapTimers(t)
+	d, sup, marks := gapDriver(t, new(bytes.Buffer))
+	d.byID["sb-1"] = &sandboxInstance{sandboxID: "sb-1", workerKey: "rh-a-0"}
 	tm := &fakeGapTimer{}
 	d.gapTrailing = map[string]*trailingGapMark{"sb-1": {cause: worker.WorkerEndKilled, timer: tm}}
 	trailing0 := workerGapMarksTrailing.Value()
-	if n := d.FlushWorkerGapMarks(); n != 1 {
-		t.Fatalf("FlushWorkerGapMarks = %d, want the 1 owed", n)
+	if got := d.TakeWorkerGapMarks(); !maps.Equal(got, map[string]string{"sb-1": "killed"}) {
+		t.Fatalf("TakeWorkerGapMarks = %v, want sb-1's killed", got)
 	}
 	if !tm.stopped || len(d.gapTrailing) != 0 {
 		t.Fatalf("timer stopped %v, %d still owed", tm.stopped, len(d.gapTrailing))
 	}
-	if got := workerGapMarksTrailing.Value() - trailing0; got != 0 {
-		t.Fatalf("aerolvm_wasm_worker_gap_marks_trailing_total +%d with no recorder, want +0", got)
+	if got := workerGapMarksTrailing.Value() - trailing0; got != 1 {
+		t.Fatalf("aerolvm_wasm_worker_gap_marks_trailing_total +%d, want +1", got)
+	}
+	sup.end("rh-a-0", worker.WorkerEndCrashed)
+	if got := marks.list(); len(got) != 0 || timers.armed() != 1 {
+		t.Fatalf("an end in the minute the take started: marks %v, %d timers; want it owed", got, timers.armed())
+	}
+	d.mu.Lock()
+	d.dropTrailingMark("sb-1")
+	d.mu.Unlock()
+	if got := d.TakeWorkerGapMarks(); got != nil {
+		t.Fatalf("a take with none owed = %v", got)
 	}
 }

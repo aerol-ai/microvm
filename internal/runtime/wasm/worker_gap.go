@@ -136,7 +136,7 @@ func (d *Driver) workerEnded(key string, end worker.WorkerEnd) {
 // only while it is owed. A sandbox is owed one only after a mark in the
 // last minute and another end since. Destroy writes a sandbox's owed mark
 // at once and stops its timer, so a sandbox that is gone holds none, and
-// FlushWorkerGapMarks does the same for all of them before the audit log
+// TakeWorkerGapMarks does the same for all of them before the audit log
 // closes. So the timers are bounded by the sandboxes that run, each at
 // most one, and at 100,000 sandboxes whose workers all ended twice in one
 // minute that is 100,000 short timers for at most a minute
@@ -248,28 +248,27 @@ func (d *Driver) flushTrailingMark(id string) {
 	}
 }
 
-// FlushWorkerGapMarks writes every owed mark now and stops their timers.
-// sandboxd calls it before its audit log closes
-// (service.Service.BeforeAuditSinkClose): the workers' ends happened, and
-// a timer after the close would write into a closed log.
-func (d *Driver) FlushWorkerGapMarks() int {
+// TakeWorkerGapMarks hands over every owed mark, sandbox to cause, and
+// stops their timers. sandboxd takes them before its audit log closes
+// (service.Service.BeforeAuditSinkClose) and writes them itself
+// (service.Service.NoteWasmWorkerGaps): the workers' ends happened, a
+// timer after the close would write into a closed log, and so many marks
+// at once must not go one Emit each, where a burst past the log's queue
+// is kept only as a count. Each sandbox's next minute starts at the take,
+// as at a written mark.
+func (d *Driver) TakeWorkerGapMarks() map[string]string {
 	d.mu.Lock()
-	ids := make([]string, 0, len(d.gapTrailing))
-	for id := range d.gapTrailing {
-		ids = append(ids, id)
+	defer d.mu.Unlock()
+	if len(d.gapTrailing) == 0 {
+		return nil
 	}
-	slices.Sort(ids)
-	owed := make([]*trailingGapMark, 0, len(ids))
-	for _, id := range ids {
-		owed = append(owed, d.dropTrailingMark(id))
+	owed := make(map[string]string, len(d.gapTrailing))
+	for id := range d.gapTrailing {
+		owed[id] = string(d.dropTrailingMark(id).cause)
 		d.trailingMarkTaken(id)
 	}
-	note := d.workerGap
-	d.mu.Unlock()
-	for i, id := range ids {
-		d.noteTrailing(note, id, owed[i].cause)
-	}
-	return len(ids)
+	workerGapMarksTrailing.Add(int64(len(owed)))
+	return owed
 }
 
 // forgetUnlogged drops a worker's count of ends not logged. Under d.mu.
