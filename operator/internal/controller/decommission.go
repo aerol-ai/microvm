@@ -593,6 +593,12 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 				return res, nil
 			}
 		}
+		// The delete also fences the worker (#2010): if its pod still runs
+		// a few seconds later, it stops what is left on it and writes those
+		// stops' audit records, after the export wait above has ended. Its
+		// shutdown drain makes one bounded try to ship them; what that
+		// misses goes with the pod's disk. Those sandboxes were already
+		// orphaned and their owners told.
 		if err := api.DeleteNode(ctx, n.Name, true); err != nil {
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}

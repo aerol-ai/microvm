@@ -68,7 +68,8 @@ var (
 	auditIngestThrottledTotal = expvar.NewInt("aerolvm_audit_ingest_throttled_total")
 	// auditIngestUnverifiedTotal counts events answered 503 because the
 	// binding check could not reach an answer (a failed placement or row
-	// read). In single privilege mode that is not a loss: the worker spills
+	// read, a read that crossed a lifecycle boundary, or a cluster node
+	// still starting). In single privilege mode that is not a loss: the worker spills
 	// them and the drain keeps them, with an egress_unverified record. A
 	// steady rise means the node cannot read its placements.
 	auditIngestUnverifiedTotal = expvar.NewInt("aerolvm_audit_ingest_unverified_total")
@@ -81,6 +82,24 @@ var (
 )
 
 var errAuditIngestBindingStale = errors.New("audit ingest capability no longer belongs to an active local sandbox")
+
+// errAuditIngestBindingRaced: a lifecycle boundary of the sandbox (a create
+// or a delete of its row) came while its binding was being read, so the
+// read's answer is the lifetime's before the boundary. That is no answer
+// for this record, either way. It is not errAuditIngestBindingStale: the
+// ingest answers it 503, so the worker spills the record and the drain keeps
+// it under its capability, as for a failed read (#2054). A 401 made the
+// worker drop a record of a dial made while its capability was good
+// (#2058).
+var errAuditIngestBindingRaced = errors.New("audit ingest binding read crossed a lifecycle boundary of the sandbox")
+
+// errAuditIngestClusterPending: cluster mode is on, but the daemon has not
+// attached its cluster client yet (it still has the Noop from New). The
+// ingest starts before the cluster does, and a Noop finds no placement: as
+// an answer that leased "not owned" for auditOwnershipLeaseTTL, and every
+// record of the sandbox in that time was answered 401 and dropped. As an
+// error it is a 503: the worker spills the record.
+var errAuditIngestClusterPending = errors.New("egress audit binding: the cluster client is not attached yet")
 
 // auditIngestServer is a loopback-only HTTP listener that accepts egress audit
 // events from wasm worker subprocesses. Workers must never write secrets.jsonl
@@ -452,6 +471,9 @@ func (ing *auditIngestServer) handleEgress(w http.ResponseWriter, r *http.Reques
 			http.Error(w, "stale sandbox capability", http.StatusUnauthorized)
 		} else {
 			// A 5xx, never a 4xx: a worker spills a 5xx and drops a 4xx.
+			// That covers a read that crossed a lifecycle boundary
+			// (errAuditIngestBindingRaced) and a cluster node still
+			// starting (errAuditIngestClusterPending): neither is an answer.
 			auditIngestUnverifiedTotal.Add(1)
 			if unverifiedRecordLost(r.Header.Get(auditIngestHeaderSpill), ing.svc.cfg.PrivilegeMode) {
 				auditIngestUnverifiedLostTotal.Add(1)

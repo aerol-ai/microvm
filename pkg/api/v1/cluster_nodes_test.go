@@ -38,6 +38,7 @@ type nodeStubCluster struct {
 	deniedNews  bool
 	deniedSince uint64
 	deniedIDs   map[string]bool
+	coveredIDs  map[string]bool
 	members     []cluster.Member
 	roles       cluster.RaftRoles
 	activeFV    int
@@ -61,6 +62,12 @@ func (c *nodeStubCluster) DeniedNodes(since uint64) (cluster.DeniedNodesResponse
 }
 
 func (c *nodeStubCluster) IsNodeDenied(id string) bool { return c.deniedIDs[id] }
+
+// DenyCoversPeerCert: coveredIDs are the denied nodes whose deny covers
+// the cert they present.
+func (c *nodeStubCluster) DenyCoversPeerCert(id string, leaf *x509.Certificate) bool {
+	return leaf != nil && c.coveredIDs[id]
+}
 
 func (c *nodeStubCluster) RemoveMember(context.Context, string, bool) error {
 	return cluster.ErrUnknownMember
@@ -244,7 +251,10 @@ func TestInternalDeniedNodesRoute(t *testing.T) {
 // routes refuse it with the "deleted" 403, before the membership check.
 func TestWithInternalMTLSRefusesDeletedPeer(t *testing.T) {
 	stub := newNodeStub()
-	stub.deniedIDs = map[string]bool{"wkr-gone": true}
+	stub.deniedIDs = map[string]bool{"wkr-gone": true, "wkr-rejoined": true}
+	// wkr-rejoined: this server still denies the ID, but the node joined
+	// again since, so the deny does not cover its cert (#2010).
+	stub.coveredIDs = map[string]bool{"wkr-gone": true}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
 	svc.AttachCluster(stub)
@@ -253,23 +263,35 @@ func TestWithInternalMTLSRefusesDeletedPeer(t *testing.T) {
 		calls++
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	for id, want := range map[string]int{"wkr-gone": http.StatusForbidden, "wkr-ok": http.StatusNoContent} {
+	cases := []struct {
+		id     string
+		want   int
+		marked bool
+	}{
+		{"wkr-gone", http.StatusForbidden, true},
+		{"wkr-rejoined", http.StatusForbidden, false},
+		{"wkr-ok", http.StatusNoContent, false},
+	}
+	for _, tc := range cases {
 		req := httptest.NewRequest(http.MethodGet, "https://internal/v1/cluster/internal/secrets", nil)
-		addVerifiedClientCertificate(req, &x509.Certificate{DNSNames: []string{"node:" + id}})
+		addVerifiedClientCertificate(req, &x509.Certificate{DNSNames: []string{"node:" + tc.id}})
 		rr := httptest.NewRecorder()
 		guarded.ServeHTTP(rr, req)
-		if rr.Code != want {
-			t.Fatalf("%s = %d, want %d", id, rr.Code, want)
+		if rr.Code != tc.want {
+			t.Fatalf("%s = %d, want %d", tc.id, rr.Code, tc.want)
 		}
-		if want == http.StatusForbidden && !strings.Contains(rr.Body.String(), "was deleted") {
+		if tc.want == http.StatusForbidden && !strings.Contains(rr.Body.String(), "was deleted") {
 			t.Fatalf("deleted peer body = %q", rr.Body.String())
+		}
+		if marked := rr.Header().Get(cluster.HeaderPeerDeletedCert) != ""; marked != tc.marked {
+			t.Fatalf("%s: marked %v, want %v", tc.id, marked, tc.marked)
 		}
 	}
 	if calls != 1 {
 		t.Fatalf("handler calls = %d, want only the live peer", calls)
 	}
-	if peerDenied(Deps{}, "wkr-gone") {
-		t.Fatal("no service denied a peer")
+	if peerDenied(Deps{}, "wkr-gone") || peerDeleteCovered(Deps{}, httptest.NewRequest(http.MethodGet, "/", nil), "wkr-gone") {
+		t.Fatal("no service denied or marked a peer")
 	}
 }
 

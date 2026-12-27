@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
@@ -126,6 +127,24 @@ func TestInternalServerRefusesDeniedPeer(t *testing.T) {
 	if code != http.StatusForbidden || !strings.Contains(body, "was deleted") {
 		t.Fatalf("deleted peer = %d %q", code, body)
 	}
+	// The mark (#2010): only when the deny covers the cert presented.
+	for _, covers := range []bool{false, true} {
+		srv.SetPeerDeleteMark(func(id string, leaf *x509.Certificate) bool {
+			return covers && id == "worker-1" && leaf != nil
+		})
+		req, _ := http.NewRequest(http.MethodPost, "https://"+srv.Addr()+InternalAPIPath, strings.NewReader("{}"))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if marked := resp.Header.Get(HeaderPeerDeletedCert) != ""; resp.StatusCode != http.StatusForbidden || marked != covers {
+			t.Fatalf("covers %v: %d, marked %v", covers, resp.StatusCode, marked)
+		}
+	}
+	srv.SetPeerDeleteMark(nil)
+	var nilMark *internalServer
+	nilMark.SetPeerDeleteMark(nil)
 	// A deleted node is told it was deleted: never the "not in membership"
 	// wording a restarting node reads as "retry".
 	if errors.Is(statusError{status: code, message: body}, ErrMembershipPending) {

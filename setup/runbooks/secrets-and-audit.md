@@ -893,6 +893,22 @@ read per 2 seconds, not one per record. The first record after the window
 reads again. A server that restarted and has not caught up answers the
 same way.
 
+Two more cases get the same `503`:
+
+- **A read that a lifecycle step crossed.** The sandbox was created or
+  deleted while its binding read was out, so the answer is for the
+  lifetime before that step. It is no answer for the records waiting on
+  it: their connections may have been made before the step, under a good
+  capability. The next record reads again. Before, these records were
+  answered `401` and the worker dropped them.
+- **A cluster node that is still starting.** The ingest starts before the
+  daemon joins the cluster. Until it has, the node cannot read
+  placements. Before, it took the missing placement as "not owned" and
+  answered `401` for 15 seconds per sandbox.
+
+A `401` is still the answer when the check settles that this node does not
+own the sandbox, or owns a newer incarnation of it.
+
 What happens to the record next depends on the privilege mode:
 
 - **Single mode.** The worker writes the record to its spill folder, and
@@ -1373,9 +1389,12 @@ good read. A gateway that never read the Secret never signs.
 wrote new keys above the published ones. After `wiped`, every sandbox token
 signed before stops working, and so does every API token: the old approval
 key signed its record, so nodes refuse it (`SandboxdTokenRecordRefused`
-with `unknown_key`). After `rolled-back`, sandbox tokens signed with the
-keys the Secret still holds keep working, and only sandbox tokens signed
-with keys made after it stop. Clients must ask for new ones. Only the
+with `unknown_key`). After `rolled-back`, a new key signs at once and no
+restored key signs again. Sandbox tokens signed with a restored key that
+the cell's published set still holds keep working until the end that set
+gives the key. Sandbox tokens signed with a restored key the cell had
+already replaced and ended stop, and so do those signed with keys made
+after the backup. Clients must ask for new ones. Only the
 gateways write that Secret, so find who changed it: the API server's audit
 log names the user, if audit logging is on (on EKS you turn it on
 yourself). A backup put back on purpose is the common cause; any change
@@ -2126,16 +2145,35 @@ means the Secret was restored, more than once or long after its backup.
 A restore of the gateways' signer Secret from a backup keeps the approval
 key, so every API token keeps working: the ones made before the backup and
 the ones made after it. The gateways' two token lists go back to the
-backup's:
+backup's, with one exception:
 
-- **Tokens revoked after the backup** leave the revoked list. A revoke
-  that answered 204 removed the token's record from the cell, and every
-  gateway and worker that was running keeps the revocations it read until
-  the tokens expire. A node that starts or restarts after the restore does
-  not know them, so it relies on the cell alone: it takes such a token
-  only if the cell's token list was also put back from a backup. A revoke
-  that did not answer 204 may have left the record, and the restored list
-  no longer names the token, so that token may work again.
+- **Tokens revoked after the backup** stay revoked. The gateway that
+  writes the `rolled-back` reset puts them back in the revoked list, from
+  the revoked lists it read before the restore. So a node that starts or
+  restarts after the restore refuses them too. The reset's warning names
+  how many went back (`revoked_put_back`). Two cases lose some of them:
+  - The gateway that wrote the reset started after the restore (every
+    gateway restarted, or the whole namespace was restored). It never read
+    those revokes, so it cannot put them back.
+  - The revoked list was full. The reset puts back the tokens that expire
+    last, and logs the error "the revoked list is full, so some API
+    tokens revoked after the backup are not in it again", with
+    `not_put_back`.
+
+  In both cases the gateways and workers that kept running still refuse
+  the left-out tokens until they expire. A node that starts later relies
+  on the cell alone: it takes such a token only if the cell's token list
+  was also put back from a backup. A revoke that did not answer 204 may
+  have failed before any gateway read it, so the reset cannot put it back,
+  and that token may work again.
+
+  The reset can also put back tokens that a rotation of the approval key
+  had already taken off the list, when the gateway still held them. If
+  the backup is older than that rotation, this keeps them refused, since
+  the restore brought back the key that signed them. If not, their
+  records no longer check, and they only take room in the list until they
+  expire. If creates then stop at the list's limit (503
+  `token_create_limit`), [rotate the approval key](#rotate-the-approval-key).
 - **Tokens made after the backup** leave the made list, so the gateways do
   not count them, and the cell may hold that many live tokens past the
   create limit. They keep working. A revoke of one still lists it, at the
@@ -2150,10 +2188,14 @@ After a restore:
    ([Gateway signer reset](#gateway-signer-reset)).
 2. Ask the customer to run again every API token revoke that did not
    answer 204 since the backup was taken.
-3. Ask Aerol whether the cell's token list was put back from a backup at
-   the same time. If it was, or if the tokens made after the backup must
-   stop, [rotate the approval key](#rotate-the-approval-key). If not,
-   acknowledge the reset so creates work again
+3. Check the reset's warning in the log of the gateway that wrote it. If
+   that gateway started after the restore, or the error with
+   `not_put_back` is there, some revokes did not go back. Then ask Aerol
+   whether the cell's token list was put back from a backup at the same
+   time. If it was, [rotate the approval key](#rotate-the-approval-key).
+4. If the tokens made after the backup must stop,
+   [rotate the approval key](#rotate-the-approval-key). If not, and step 3
+   did not rotate it, acknowledge the reset so creates work again
    ([Gateway signer reset pending](#gateway-signer-reset-pending)).
 
 Right after a gateway starts, it answers 503 (Retry-After) to a revoke of

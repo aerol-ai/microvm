@@ -2,6 +2,7 @@ package gatewaysigner
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/sha256"
@@ -230,6 +231,67 @@ func (s State) addRevoked(add map[string]int64, tag uint64) (next State, changed
 	log[0] = RevokedChange{RevokedMark: log[0].RevokedMark}
 	next.RevokedLog = slices.Clone(log)
 	return next, true, nil
+}
+
+// keepRevoked is a rolled-back reset's revoked list (#2033): st, with the
+// tokens of verified it lacks added as one change of the list, under a tag
+// from tag. verified is what the gateway verified in lists the data ring
+// signed (Published.Revoked), so its tokens were revoked on this cell; the
+// backup's list lacks those revoked after it. A token that has expired, or
+// that no state could hold, is left out. putBack counts the tokens added.
+// st's tokens that expired PruneGrace ago leave first, as at any write.
+//
+// The list is bounded (MaxListed). A token already in st's made list
+// moves to the revoked list and takes no room. When the others do not all
+// fit, the ones that expire last go in, since they would work longest;
+// lost counts the rest. Running nodes still refuse those: each keeps the
+// union of the lists it read.
+//
+// Only a rolled-back reset calls it. At any other write the union may
+// hold more than the Secret for a good reason: an approval-key rotation
+// drops the old key's tokens from the list (droppedRetired), and the union
+// keeps them. A reset puts those back too. That is needed when the backup
+// is older than the rotation, since it brings the old key back; else
+// their records fail anyway, and they only hold room until they expire.
+func keepRevoked(st State, verified map[string]int64, now time.Time, tag func() (uint64, error)) (next State, putBack, lost int, err error) {
+	st = st.pruned(now)
+	add := map[string]int64{}
+	var room []string // tokens that need a place of their own in the list
+	for id, exp := range verified {
+		exp = max(exp, st.Made[id])
+		if exp <= now.Unix() || exp >= MaxRevokedExpiry || !identitywire.ValidAPITokenID(id) || st.Revoked[id] >= exp {
+			continue
+		}
+		add[id] = exp
+		if _, listed := st.Revoked[id]; !listed {
+			if _, made := st.Made[id]; !made {
+				room = append(room, id)
+			}
+		}
+	}
+	if free := max(MaxListed-len(st.Revoked)-len(st.Made), 0); len(room) > free {
+		// Latest expiry first; the id breaks a tie, so map order never
+		// picks.
+		slices.SortFunc(room, func(a, b string) int {
+			return cmp.Or(cmp.Compare(add[b], add[a]), strings.Compare(a, b))
+		})
+		for _, id := range room[free:] {
+			delete(add, id)
+		}
+		lost = len(room) - free
+	}
+	if len(add) == 0 {
+		return st, 0, lost, nil
+	}
+	t, err := tag()
+	if err != nil {
+		return st, 0, 0, err
+	}
+	next, _, err = st.addRevoked(add, t)
+	if err != nil {
+		return st, 0, 0, err
+	}
+	return next, len(add), lost, nil
 }
 
 // PruneGrace is how long after its expiry a token stays in the revoked

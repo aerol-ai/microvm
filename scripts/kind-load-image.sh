@@ -23,7 +23,8 @@
 # ID Docker gives it, is not loaded again (kind load docker-image's own
 # check): lab.sh loads its probe image before every probe pod. Docker's
 # containerd store gives a pulled image its index's ID, which no node
-# shows, so there it loads each time.
+# shows, so there it loads each time. With AEROL_KIND_PLATFORM set it
+# loads each time too: the ID cannot tell which platform a node holds.
 #
 # Docker pulls an image it does not hold, for the node's platform: up to
 # three tries, AEROL_KIND_PULL_WAIT seconds apart (default 5), then three
@@ -68,10 +69,16 @@ fi
 
 if id="$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null)"; then
   missing=""
-  for node in $nodes; do
-    held="$(docker exec "$node" crictl inspecti -o go-template --template '{{.status.id}}' "$image" 2>/dev/null)" || held=""
-    [[ "$held" == "$id" ]] || missing+="$node "
-  done
+  if [[ -n "${AEROL_KIND_PLATFORM:-}" ]]; then
+    # The ID does not say which platform a node's copy is for. The caller
+    # asked for one, so a node holding this ID proves nothing: load it.
+    missing="every node (AEROL_KIND_PLATFORM=$platform)"
+  else
+    for node in $nodes; do
+      held="$(docker exec "$node" crictl inspecti -o go-template --template '{{.status.id}}' "$image" 2>/dev/null)" || held=""
+      [[ "$held" == "$id" ]] || missing+="$node "
+    done
+  fi
   if [[ -z "$missing" ]]; then
     echo "$me: $image is already in every node of $cluster (ID $id)" >&2
     exit 0

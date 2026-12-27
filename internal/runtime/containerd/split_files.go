@@ -52,7 +52,7 @@ var localhostEntries = []*rootdpb.HostEntry{
 // resolver settings, read as resolvconf.Generate reads them. The helper
 // renders the same bytes (TestHelperHostFilesMatchTheDriver).
 func hostNaming(containerID string) (*rootdpb.HostNaming, error) {
-	dns, err := resolvconf.Parse(resolvconf.HostPath)
+	dns, err := resolvconf.Parse(hostResolvSources)
 	if err != nil {
 		return nil, err
 	}

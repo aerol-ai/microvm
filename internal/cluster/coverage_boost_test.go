@@ -769,6 +769,11 @@ func TestClusterBootstrapWithTLSInternalServer(t *testing.T) {
 	if c.internalClient == nil || c.internalURL == "" || c.internalServer == nil {
 		t.Fatalf("tls cluster missing internal wiring: client=%v url=%q server=%v", c.internalClient, c.internalURL, c.internalServer)
 	}
+	// A server marks a deleted node's refusal when its deny covers the
+	// cert (#2010); without the rule its workers could never latch.
+	if c.internalServer.peerDenied.Load() == nil || c.internalServer.peerDeleteMark.Load() == nil {
+		t.Fatal("the server's internal listener has no deny check or no delete mark")
+	}
 	if got := c.LeaderAPIURL(); got != c.apiURL {
 		t.Fatalf("LeaderAPIURL(self) = %q, want %q", got, c.apiURL)
 	}
@@ -788,6 +793,11 @@ func TestNewAgentWithTLSInternalServer(t *testing.T) {
 	defer cleanupAgent()
 	if agent.internalClient == nil || agent.internalURL == "" || agent.internalServer == nil {
 		t.Fatalf("tls agent missing internal wiring")
+	}
+	// A worker holds no deny records, only their mirror: it refuses a
+	// deleted peer but never marks the refusal.
+	if agent.internalServer.peerDenied.Load() == nil || agent.internalServer.peerDeleteMark.Load() != nil {
+		t.Fatal("the worker's internal listener: want a deny check and no delete mark")
 	}
 	agent.AttachInternalHandler(http.NotFoundHandler())
 }

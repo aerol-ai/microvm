@@ -161,7 +161,9 @@ type InjectFile struct {
 	// read-only file (a rootless build could not open it for writing), a
 	// FIFO or device (opening one could block the build) and an empty
 	// directory. A directory that is not empty fails the build. Without
-	// it, a symlink there fails the build and a file is written in place.
+	// it, a regular file there is written in place, and anything else (a
+	// symlink, a FIFO, a socket, a device, a directory) fails the build
+	// without being opened (#1944).
 	// For /etc/resolv.conf, which images ship as a link to a stub resolver
 	// the guest never runs, as a file of their own, or not at all.
 	ReplaceExisting bool
@@ -327,11 +329,19 @@ func (b *Builder) runUmoci(ctx context.Context, ociDir, tag, bundleDir string) e
 // destination path are rejected so an untrusted image cannot redirect an
 // injected host file outside the unpacked rootfs tree.
 func injectFiles(rootfsSrc string, files []InjectFile) error {
+	if len(files) == 0 {
+		return nil
+	}
+	root, err := os.OpenRoot(rootfsSrc)
+	if err != nil {
+		return fmt.Errorf("oci: inject rootfs %s: %w", rootfsSrc, err)
+	}
+	defer root.Close()
 	for _, f := range files {
 		if f.GuestPath == "" {
 			return errors.New("oci: inject file with empty GuestPath")
 		}
-		dst, err := prepareInjectDestination(rootfsSrc, f.GuestPath, f.ReplaceExisting)
+		dst, rel, err := prepareInjectDestination(rootfsSrc, f.GuestPath, f.ReplaceExisting)
 		if err != nil {
 			return err
 		}
@@ -349,21 +359,24 @@ func injectFiles(rootfsSrc string, files []InjectFile) error {
 		} else {
 			data = f.Content
 		}
-		if err := writeInjectFile(dst, data, mode, f.ReplaceExisting); err != nil {
+		if err := writeInjectFile(root, rel, data, mode, f.ReplaceExisting); err != nil {
 			return fmt.Errorf("oci: inject write %s: %w", dst, err)
 		}
 	}
 	return nil
 }
 
-func prepareInjectDestination(rootfsSrc, guestPath string, replaceExisting bool) (string, error) {
+// prepareInjectDestination vets guestPath's place in the rootfs and returns
+// it twice: dst, the full path, for errors and the Lstat walk, and rel, the
+// path under the rootfs, for writeInjectFile's open through an os.Root.
+func prepareInjectDestination(rootfsSrc, guestPath string, replaceExisting bool) (string, string, error) {
 	root, err := filepath.Abs(rootfsSrc)
 	if err != nil {
-		return "", fmt.Errorf("oci: inject rootfs path %s: %w", rootfsSrc, err)
+		return "", "", fmt.Errorf("oci: inject rootfs path %s: %w", rootfsSrc, err)
 	}
 	rel := strings.TrimPrefix(filepath.Clean("/"+guestPath), "/")
 	if rel == "." || rel == "" {
-		return "", fmt.Errorf("oci: inject path %q resolves to rootfs root", guestPath)
+		return "", "", fmt.Errorf("oci: inject path %q resolves to rootfs root", guestPath)
 	}
 	parts := strings.Split(rel, string(os.PathSeparator))
 	dir := root
@@ -373,17 +386,17 @@ func prepareInjectDestination(rootfsSrc, guestPath string, replaceExisting bool)
 		switch {
 		case err == nil:
 			if info.Mode()&os.ModeSymlink != 0 {
-				return "", fmt.Errorf("oci: inject parent %s is a symlink", dir)
+				return "", "", fmt.Errorf("oci: inject parent %s is a symlink", dir)
 			}
 			if !info.IsDir() {
-				return "", fmt.Errorf("oci: inject parent %s is not a directory", dir)
+				return "", "", fmt.Errorf("oci: inject parent %s is not a directory", dir)
 			}
 		case os.IsNotExist(err):
 			if err := os.Mkdir(dir, 0o755); err != nil && !os.IsExist(err) {
-				return "", fmt.Errorf("oci: inject mkdir %s: %w", dir, err)
+				return "", "", fmt.Errorf("oci: inject mkdir %s: %w", dir, err)
 			}
 		default:
-			return "", fmt.Errorf("oci: inject stat %s: %w", dir, err)
+			return "", "", fmt.Errorf("oci: inject stat %s: %w", dir, err)
 		}
 	}
 	dst := filepath.Join(root, rel)
@@ -391,45 +404,103 @@ func prepareInjectDestination(rootfsSrc, guestPath string, replaceExisting bool)
 	switch {
 	case os.IsNotExist(err):
 	case err != nil:
-		return "", fmt.Errorf("oci: inject stat %s: %w", dst, err)
+		return "", "", fmt.Errorf("oci: inject stat %s: %w", dst, err)
 	case replaceExisting:
 		// Remove removes the entry itself, never a link's target, and
 		// removes a directory only when it is empty.
 		if err := os.Remove(dst); err != nil {
 			if info.IsDir() {
-				return "", fmt.Errorf("oci: inject %s: the image has a directory there that is not empty", dst)
+				return "", "", fmt.Errorf("oci: inject %s: the image has a directory there that is not empty", dst)
 			}
-			return "", fmt.Errorf("oci: inject replace %s: %w", dst, err)
+			return "", "", fmt.Errorf("oci: inject replace %s: %w", dst, err)
 		}
-	case info.Mode()&os.ModeSymlink != 0:
-		return "", fmt.Errorf("oci: inject destination %s is a symlink", dst)
+	case !info.Mode().IsRegular():
+		// Written in place, so only over a regular file. Anything else is
+		// refused without being opened (#1944): an open for writing waits
+		// on a FIFO until a reader comes, which in a build is never, and
+		// the create would hold its TAP and admission slots for good; a
+		// device node can name one of the host's own devices; a symlink
+		// could point the write out of the rootfs.
+		return "", "", fmt.Errorf("oci: inject destination %s is %s, not a regular file", dst, entryKind(info.Mode()))
 	}
-	return dst, nil
+	return dst, rel, nil
 }
 
-// writeInjectFile writes data to dst. fresh: prepareInjectDestination
-// removed whatever was there, so the file is created new; O_EXCL with
-// O_CREATE fails on anything at dst, a symlink included, and never follows
-// one.
-func writeInjectFile(dst string, data []byte, mode os.FileMode, fresh bool) error {
-	flags := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	if fresh {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_EXCL
+// entryKind names what an image has at a path, for the error that refuses
+// it.
+func entryKind(m os.FileMode) string {
+	switch {
+	case m&os.ModeSymlink != 0:
+		return "a symlink"
+	case m.IsDir():
+		return "a directory"
+	case m&os.ModeNamedPipe != 0:
+		return "a named pipe (FIFO)"
+	case m&os.ModeSocket != 0:
+		return "a socket"
+	case m&os.ModeCharDevice != 0:
+		return "a character device"
+	case m&os.ModeDevice != 0:
+		return "a block device"
 	}
-	file, err := os.OpenFile(dst, flags, mode)
+	return "an irregular file"
+}
+
+// writeInjectFile writes data to rel under root, the unpacked rootfs. fresh:
+// prepareInjectDestination removed whatever was there, so the file is
+// created new, and O_EXCL fails on anything at rel. Otherwise rel is a
+// regular file of the image's, or nothing.
+//
+// The open goes through root, so no name on the way, a parent folder that
+// is a symlink included, can take it out of the rootfs. It never waits
+// (injectOpenFlags: a FIFO with no reader fails at once instead of
+// blocking). It never follows a symlink at rel: O_EXCL never does, and
+// os.Root follows one that stays inside it whatever the flags say, so for
+// an in-place write a symlink at rel is refused first, unopened. What it
+// opened must be a regular file with one name before it is cut short or
+// written: a hard link shares its content with another name in the image,
+// or with a file outside it, and an in-place write would change that too.
+// Nothing in the image can change between prepareInjectDestination's Lstat
+// and this open, since nothing runs in it during a build, so these are a
+// second line of defence for the day a caller skips the first.
+func writeInjectFile(root *os.Root, rel string, data []byte, mode os.FileMode, fresh bool) error {
+	flags := os.O_WRONLY | os.O_CREATE | injectOpenFlags
+	if fresh {
+		flags |= os.O_EXCL
+	} else if info, err := root.Lstat(rel); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		// Any other Lstat error, nothing there included, is the open's.
+		return fmt.Errorf("%s is a symlink, not a regular file", rel)
+	}
+	file, err := root.OpenFile(rel, flags, mode)
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
-		return err
+	info, err := file.Stat()
+	switch {
+	case err != nil:
+	case !info.Mode().IsRegular():
+		err = fmt.Errorf("%s is %s, not a regular file", rel, entryKind(info.Mode()))
+	case injectLinks(info) > 1:
+		err = fmt.Errorf("%s is a hard link (%d names), not a file of its own", rel, injectLinks(info))
 	}
-	if err := file.Close(); err != nil {
-		return err
+	// Truncated here, not with O_TRUNC at the open: that would act before
+	// the check above.
+	if err == nil {
+		err = file.Truncate(0)
 	}
-	// OpenFile honors umask; force the requested mode (the agent must
-	// be executable regardless of the daemon's umask).
-	return os.Chmod(dst, mode)
+	if err == nil {
+		_, err = file.Write(data)
+	}
+	// OpenFile honors umask; force the requested mode (the agent must be
+	// executable regardless of the daemon's umask). Through the open file,
+	// so the path is not looked up again.
+	if err == nil {
+		err = file.Chmod(mode)
+	}
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // runMkfs wraps stage 3. -d copies a directory in as the initial
