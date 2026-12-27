@@ -719,7 +719,7 @@ dex_up() {
     docker pull -q "${dex_image%:*}@$dex_digest" >/dev/null || die "pulling $dex_image"
     docker tag "${dex_image%:*}@$dex_digest" "$dex_image"
   fi
-  kind load docker-image --name "$B" "$dex_image" >/dev/null
+  "$ROOT/scripts/kind-load-image.sh" "$B" "$dex_image" || die "loading $dex_image into $B"
   if [[ ! -s "$sd/$n-config.yaml" ]]; then
     (
       umask 077
@@ -879,8 +879,10 @@ install_b() {
     # lab run that pull failed: the node's DNS lookup of the registry got
     # "write: operation not permitted". Load the image, as the lab does
     # Dex's and the probe's, and the pod's IfNotPresent takes it.
-    docker image inspect "$sandbox_image" >/dev/null 2>&1 || docker pull -q "$sandbox_image" >/dev/null || die "pulling $sandbox_image"
-    kind load docker-image --name "$B" "$sandbox_image" >/dev/null || die "loading $sandbox_image into $B"
+    # scripts/kind-load-image.sh pulls it when Docker lacks it and loads
+    # only the node's platform: kind load docker-image cannot import a
+    # pulled image from Docker 29's containerd image store.
+    "$ROOT/scripts/kind-load-image.sh" "$B" "$sandbox_image" || die "loading $sandbox_image into $B"
     mode_vals="install:
   mode: pod
 podMode:
@@ -1009,7 +1011,7 @@ up() {
 probe() {
   local out
   kb -n "$NS" delete pod byoc-lab-probe --ignore-not-found --wait=true >/dev/null
-  kind load docker-image --name "$B" "$python_image" >/dev/null
+  "$ROOT/scripts/kind-load-image.sh" "$B" "$python_image" || die "loading $python_image into $B"
   kb -n "$NS" apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
@@ -1543,7 +1545,7 @@ edge_preview() {
 fetcher_up() {
   [[ "$(kb -n "$NS" get pod byoc-lab-fetch -o jsonpath='{.status.phase}' 2>/dev/null || true)" == Running ]] && return 0
   kb -n "$NS" delete pod byoc-lab-fetch --ignore-not-found --wait=true >/dev/null
-  kind load docker-image --name "$B" "$python_image" >/dev/null
+  "$ROOT/scripts/kind-load-image.sh" "$B" "$python_image" || die "loading $python_image into $B"
   kb -n "$NS" apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod

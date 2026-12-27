@@ -17,6 +17,14 @@
 # it says which and exits 1, and the caller stops. Nothing falls back to a
 # pull on the node.
 #
+# The nodes are kind's own: an HA cluster's load balancer (a haproxy
+# container, label io.x-k8s.kind.role=external-load-balancer) is not one,
+# as kind load skips it too. An image every node already holds, with the
+# ID Docker gives it, is not loaded again (kind load docker-image's own
+# check): lab.sh loads its probe image before every probe pod. Docker's
+# containerd store gives a pulled image its index's ID, which no node
+# shows, so there it loads each time.
+#
 # Docker pulls an image it does not hold, for the node's platform: up to
 # three tries, AEROL_KIND_PULL_WAIT seconds apart (default 5), then three
 # times that. Pull Docker's official images from ECR Public with
@@ -39,8 +47,15 @@ fail() {
 # The last lines of a command's output, on one line, for a message.
 tail_of() { tail -n 3 <<<"$1" | tr '\n' ' '; }
 
-nodes="$(kind get nodes --name "$cluster" 2>/dev/null)" || true
-[[ -n "$nodes" ]] || fail "kind lists no nodes for it"
+listed="$(kind get nodes --name "$cluster" 2>/dev/null)" || true
+[[ -n "$listed" ]] || fail "kind lists no nodes for it"
+nodes=""
+for node in $listed; do
+  role="$(docker inspect -f '{{index .Config.Labels "io.x-k8s.kind.role"}}' "$node" 2>&1)" ||
+    fail "docker inspect cannot read node $node's role: $(tail_of "$role")"
+  [[ "$role" == external-load-balancer ]] || nodes+="$node "
+done
+[[ -n "$nodes" ]] || fail "kind lists only its load balancer, no node"
 
 platform="${AEROL_KIND_PLATFORM:-}"
 if [[ -z "$platform" ]]; then
@@ -51,7 +66,17 @@ if [[ -z "$platform" ]]; then
   esac
 fi
 
-if ! docker image inspect "$image" >/dev/null 2>&1; then
+if id="$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null)"; then
+  missing=""
+  for node in $nodes; do
+    held="$(docker exec "$node" crictl inspecti -o go-template --template '{{.status.id}}' "$image" 2>/dev/null)" || held=""
+    [[ "$held" == "$id" ]] || missing+="$node "
+  done
+  if [[ -z "$missing" ]]; then
+    echo "$me: $image is already in every node of $cluster (ID $id)" >&2
+    exit 0
+  fi
+else
   wait_s="${AEROL_KIND_PULL_WAIT:-5}"
   for try in 1 2 3; do
     if out="$(docker pull -q --platform "$platform" "$image" 2>&1)"; then
