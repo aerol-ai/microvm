@@ -1366,9 +1366,12 @@ good read. A gateway that never read the Secret never signs.
 wrote new keys above the published ones. After `wiped`, every sandbox token
 signed before stops working, and so does every API token: the old approval
 key signed its record, so nodes refuse it (`SandboxdTokenRecordRefused`
-with `unknown_key`). After `rolled-back`, sandbox tokens signed with the
-keys the Secret still holds keep working, and only sandbox tokens signed
-with keys made after it stop. Clients must ask for new ones. Only the
+with `unknown_key`). After `rolled-back`, a new key signs at once and no
+restored key signs again. Sandbox tokens signed with a restored key that
+the cell's published set still holds keep working until the end that set
+gives the key. Sandbox tokens signed with a restored key the cell had
+already replaced and ended stop, and so do those signed with keys made
+after the backup. Clients must ask for new ones. Only the
 gateways write that Secret, so find who changed it: the API server's audit
 log names the user, if audit logging is on (on EKS you turn it on
 yourself). A backup put back on purpose is the common cause; any change
