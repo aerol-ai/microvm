@@ -337,6 +337,25 @@ type command struct {
 	// (deletedLifecycleFenceFSMOpsVersion), so a mixed-version server tier
 	// never splits on one entry.
 	RefuseDeletedLifecycle bool `json:"refuse_deleted_lifecycle,omitempty"`
+	// RenewOnly makes an opReserve the renewal its own target sends while a
+	// long create runs (renewReservationLocked): it moves a live Reserved
+	// row's expiry forward when the owner and incarnation match, and refuses
+	// anything else without a write. RefuseOtherOwnerReservation asks opPlace
+	// to refuse a Reserved row another node owns, so a promote never moves a
+	// reassigned reservation back. Entries written before the fence carry
+	// false and apply as they did. A proposer sets either only once every
+	// server applies it (reservationOwnerFenceFSMOpsVersion in
+	// reservation_owner_fence.go).
+	RenewOnly                   bool `json:"renew_only,omitempty"`
+	RefuseOtherOwnerReservation bool `json:"refuse_other_owner_reservation,omitempty"`
+	// RenewTTLSeconds is a renew's hold. The FSM moves the expiry to the
+	// entry's own time plus it, capped at MaxReservationRenewTTL, so the
+	// proposer's clock never decides the expiry. ExpectedExpiresUnix, on the
+	// reservation sweep's opCancelReserve, is the expiry the sweep saw: a
+	// row whose expiry moved since (a renew landed) is left alone. Same
+	// gate as RenewOnly; zero on every other entry.
+	RenewTTLSeconds     int64 `json:"renew_ttl_seconds,omitempty"`
+	ExpectedExpiresUnix int64 `json:"expected_expires_unix,omitempty"`
 	// NodeDeny carries the deleted node for opDenyNode (fsm_node_deny.go).
 	NodeDeny *NodeDenyRecord `json:"node_deny,omitempty"`
 	// JoinToken carries opPutJoinToken, JoinTokenID opDeleteJoinToken,
@@ -1455,6 +1474,9 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		if exists && !existing.IsReserved() && existing.OwnerNodeID != "" && existing.OwnerNodeID != cmd.OwnerNodeID {
 			return reservationConflictPlaced(cmd.SandboxID)
 		}
+		if exists && cmd.RefuseOtherOwnerReservation && existing.IsReserved() && existing.OwnerNodeID != "" && existing.OwnerNodeID != cmd.OwnerNodeID {
+			return reservedForAnotherNode(cmd.SandboxID, existing.OwnerNodeID)
+		}
 		// Cluster-wide name uniqueness. Without this, two concurrent creates
 		// with the same Name landing on different owners would both succeed
 		// (each owner's local SQLite is a separate name namespace) and any
@@ -1606,6 +1628,9 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		// TTL-expired-then-reclaimed reservation can be promoted by a future
 		// re-attempt without re-sealing. The FSM-side name uniqueness check
 		// uses the redacted spec's Name.
+		if cmd.RenewOnly {
+			return f.renewReservationLocked(cmd, now)
+		}
 		if err := f.reservePlacementLocked(cmd, now); err != nil {
 			return err
 		}
@@ -1642,6 +1667,11 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		if strings.TrimSpace(existing.IncarnationID) != expectedIncarnationID {
 			// A delayed rollback for an older reuse of this ID is already
 			// satisfied and must not cancel the current reservation.
+			return nil
+		}
+		if cmd.ExpectedExpiresUnix != 0 && existing.ExpiresUnix != cmd.ExpectedExpiresUnix {
+			// The sweep read the row expired, and a renew moved it before
+			// this entry: the create still runs and holds it.
 			return nil
 		}
 		f.releaseNameLocked(cmd.SandboxID, placementName(existing))

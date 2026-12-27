@@ -304,6 +304,16 @@ What the cell holds to:
   servers back below a release they finalized. Move the data plane first.
 - An apply with another scope than the rollout in flight is refused with
   `rollout_conflict`. Wait until it is finalized.
+- **An apply with `start_only` never restarts a rollout.** When the
+  rollout to the same target was stopped, failed or rolled back, such an
+  apply answers `rollout_ended` (409) and writes nothing: a person decides
+  what happens next. An apply without `start_only` restarts a stopped or
+  failed rollout, as before. To try a rolled-back target again with
+  `start_only`, add `retry_of` with that rollout's id. Automation should
+  send `start_only`, so it never restarts a rollout a person stopped. The
+  leader decides this, and a leader from before `start_only` ignores the
+  field. The AerolCluster's `status.rollout.scope` says which nodes a
+  rollout moves: `servers`, `data-plane` or `all`.
 - **A trial cell has one server** (`spec.orchestrator.controlOnly.trial`).
   No majority stays up while it restarts, so the operator applies its
   rollout with `allow_downtime`. New sandboxes get `503` for the few
@@ -389,10 +399,10 @@ A gate reads one or two groups of nodes:
 
 - Every gate reads the orchestrator nodes (the servers). A remote cell
   reads them through the cell link.
-- Most gates also read every live node of the node's own cell. Four
+- Most gates also read every live node of the node's own cell. Five
   gates read only the servers: `RestoredConfirmSupported`,
-  `RestoreHoldReportSupported`, `moveHandoffReplicated` and
-  `deleteProofReadServed`.
+  `RestoreHoldReportSupported`, `moveHandoffReplicated`,
+  `deleteProofReadServed` and `reservationOwnerFenceReplicated`.
 
 Each gateway and worker exports these series for its gates:
 

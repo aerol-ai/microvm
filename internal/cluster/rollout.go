@@ -118,6 +118,9 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 	}
 	cur, active := c.fsm.rolloutView()
 	v := decideRollout(cur, rolloutEvent{Kind: evApply, Target: spec.TargetVersion, Scope: spec.Scope})
+	if err := refuseEndedRollout(cur, v, spec.TargetVersion, req); err != nil {
+		return nil, false, err
+	}
 	forward := false
 	switch v.Outcome {
 	case outcomeRefused:

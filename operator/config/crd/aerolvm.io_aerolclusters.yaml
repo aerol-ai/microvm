@@ -1763,6 +1763,14 @@ spec:
                 properties:
                   id:
                     type: string
+                  scope:
+                    description: |-
+                      Scope is the nodes the rollout moves: "servers" (the servers only),
+                      "data-plane" (the gateways and workers only) or "all" (every node).
+                      Without it, a second servers-only rollout to the data plane's target
+                      reads the same as the data plane's own (issue #2356). It is empty
+                      only in a status an operator from before the field wrote.
+                    type: string
                   state:
                     type: string
                   target:

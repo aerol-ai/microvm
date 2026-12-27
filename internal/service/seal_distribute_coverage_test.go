@@ -156,6 +156,17 @@ func TestReservedSecretBindingGuardsAndSuccess(t *testing.T) {
 	if err != nil || got.IncarnationID != "inc-res" || len(got.Recipients) != 2 {
 		t.Fatalf("success binding = %+v err=%v", got, err)
 	}
+	// The renew loop starts from the row's own expiry.
+	expires := time.Now().Add(time.Minute).Unix()
+	live := cl.placements["sb-res"]
+	live.ExpiresUnix = expires
+	cl.placements["sb-res"] = live
+	if got, gotExpires, err := svc.ReservedSecretBindingAndExpiry(ctx, "sb-res"); err != nil || got.IncarnationID != "inc-res" || gotExpires != expires {
+		t.Fatalf("binding and expiry = %+v, %d, %v; want inc-res until %d", got, gotExpires, err, expires)
+	}
+	if _, gotExpires, err := (&Service{}).ReservedSecretBindingAndExpiry(ctx, "sb-res"); err == nil || gotExpires != 0 {
+		t.Fatalf("a refused binding gave expiry %d, %v", gotExpires, err)
+	}
 
 	cl.placements["sb-res"] = cluster.Placement{
 		SandboxID: "sb-res", OwnerNodeID: "node-a", IncarnationID: "inc-empty",

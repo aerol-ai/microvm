@@ -107,6 +107,12 @@ func ApplyErrorStatus(err error) int {
 		// for its owner or the admin (restored_frozen.go). A user move
 		// through a follower or a worker answers 409, as on the leader.
 		return http.StatusConflict
+	case errors.Is(err, ErrReservationRenewUnavailable):
+		// The leader holds a renew back until every server applies it
+		// (gateFenceFields). The target must read it as that, and keep its
+		// create running as before renews; as a 500 it would retry, and
+		// stop the create once the row could have expired.
+		return http.StatusConflict
 	default:
 		return http.StatusInternalServerError
 	}
@@ -187,6 +193,8 @@ func forwardApplyStatus(status int, message string) error {
 			return fmt.Errorf("%w: %s", ErrMoveHandoffAborted, message)
 		case strings.Contains(message, ErrRestoredRowFrozen.Error()):
 			return fmt.Errorf("%w: %s", ErrRestoredRowFrozen, message)
+		case strings.Contains(message, ErrReservationRenewUnavailable.Error()):
+			return fmt.Errorf("%w: %s", ErrReservationRenewUnavailable, message)
 		}
 	case http.StatusForbidden:
 		// The leader's peer check does not see this node alive in gossip

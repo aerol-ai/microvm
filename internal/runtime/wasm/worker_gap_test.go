@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -216,22 +217,104 @@ func TestWorkerGapMarksOncePerMinute(t *testing.T) {
 }
 
 // TestGapLimitPrunes: the limit forgets names past the window once it
-// holds workerGapPruneAt of them, and keeps the ones inside it.
+// holds workerGapPruneAt of them, keeps the ones inside it, and names each
+// one it forgets.
 func TestGapLimitPrunes(t *testing.T) {
 	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	var l gapLimit
+	var dropped []string
+	drop := func(n string) { dropped = append(dropped, n) }
 	for i := 0; i < workerGapPruneAt-1; i++ {
-		l.take(fmt.Sprintf("old-%d", i), t0)
+		l.take(fmt.Sprintf("old-%d", i), t0, drop)
 	}
-	l.take("recent", t0.Add(30*time.Second))
-	if !l.take("new", t0.Add(time.Minute)) {
+	l.take("recent", t0.Add(30*time.Second), drop)
+	if !l.take("new", t0.Add(time.Minute), drop) {
 		t.Fatal("a new name was refused")
 	}
-	if len(l) != 2 || l["recent"].IsZero() || l["new"].IsZero() {
-		t.Fatalf("after the prune the limit holds %d names, want recent and new", len(l))
+	if len(l.last) != 2 || l.last["recent"].IsZero() || l.last["new"].IsZero() {
+		t.Fatalf("after the prune the limit holds %d names, want recent and new", len(l.last))
 	}
-	if l.take("recent", t0.Add(time.Minute)) {
+	if len(dropped) != workerGapPruneAt-1 || slices.Contains(dropped, "recent") {
+		t.Fatalf("the prune named %d dropped names (recent among them: %v), want the %d old ones",
+			len(dropped), slices.Contains(dropped, "recent"), workerGapPruneAt-1)
+	}
+	if l.take("recent", t0.Add(time.Minute), drop) {
 		t.Fatal("a name inside its window was let through")
+	}
+}
+
+// TestGapLimitPrunesInLinearTime (#2379 review): a mass crash puts more
+// fresh names in the limit than workerGapPruneAt. A take must not then
+// scan the whole map each time, which made n takes O(n²) under d.mu: the
+// prunes over n takes visit at most 2n names. A minute on, the names
+// past their window go at the next take.
+func TestGapLimitPrunesInLinearTime(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	var l gapLimit
+	const n = 5000
+	for i := 0; i < n; i++ {
+		if !l.take(fmt.Sprintf("sb-%d", i), t0.Add(time.Duration(i)*time.Millisecond), nil) {
+			t.Fatalf("take %d refused a new name", i)
+		}
+	}
+	if len(l.last) != n {
+		t.Fatalf("the limit holds %d names, want all %d: each is inside its minute", len(l.last), n)
+	}
+	if l.scanned > 2*n {
+		t.Fatalf("the prunes visited %d names over %d takes, want at most %d", l.scanned, n, 2*n)
+	}
+	late := t0.Add(2 * time.Minute)
+	if !l.take("sb-late", late, nil) {
+		t.Fatal("a new name was refused")
+	}
+	if len(l.last) != 1 {
+		t.Fatalf("a minute after the crashes the limit still holds %d names, want 1", len(l.last))
+	}
+	if !l.take("sb-0", late.Add(time.Second), nil) {
+		t.Fatal("a name past its window was refused")
+	}
+}
+
+// TestWorkerGapForgetsUnloggedEnds (#2379 review): a worker's count of
+// ends not logged goes when its entry in the log limit goes, so a node
+// whose workers come and go keeps no count for a worker that is gone. A
+// worker still inside its minute keeps its count.
+func TestWorkerGapForgetsUnloggedEnds(t *testing.T) {
+	t0 := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	now := t0
+	prev := workerGapClock
+	workerGapClock = func() time.Time { return now }
+	t.Cleanup(func() { workerGapClock = prev })
+	d, sup, _ := gapDriver(t, &bytes.Buffer{})
+	for i := 0; i < workerGapPruneAt; i++ {
+		sup.end(fmt.Sprintf("w-%d", i), worker.WorkerEndCrashed)
+	}
+	// w-0 ends again inside its minute: not logged, counted.
+	sup.end("w-0", worker.WorkerEndCrashed)
+	// A prune that finds nothing past its window yet; the next comes a
+	// minute after it.
+	now = t0.Add(30 * time.Second)
+	sup.end("w-tick", worker.WorkerEndCrashed)
+	now = t0.Add(60 * time.Second)
+	sup.end("w-fresh", worker.WorkerEndCrashed)
+	now = t0.Add(61 * time.Second)
+	sup.end("w-fresh", worker.WorkerEndCrashed)
+	d.mu.Lock()
+	before := maps.Clone(d.gapUnlogged)
+	d.mu.Unlock()
+	if !maps.Equal(before, map[string]int{"w-0": 1, "w-fresh": 1}) {
+		t.Fatalf("ends not logged %v, want w-0 and w-fresh at 1", before)
+	}
+	// The w-* and w-tick are past their minute; w-fresh is not.
+	now = t0.Add(95 * time.Second)
+	sup.end("w-new", worker.WorkerEndCrashed)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !maps.Equal(d.gapUnlogged, map[string]int{"w-fresh": 1}) {
+		t.Fatalf("after the prune, ends not logged %v, want only w-fresh at 1", d.gapUnlogged)
+	}
+	if len(d.gapLogs.last) != 2 {
+		t.Fatalf("the log limit holds %d workers, want w-fresh and w-new", len(d.gapLogs.last))
 	}
 }
 

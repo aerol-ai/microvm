@@ -444,7 +444,10 @@ func TestSupervisorKeepsAReadyByteReadLate(t *testing.T) {
 
 // TestAwaitReadyWatch: the watch waits for the ready watcher to read up to
 // the pipe's end, so a byte written before the end counts, and a pipe some
-// other process keeps open holds the watch for readyEOFWait at most.
+// other process keeps open holds the watch for readyEOFWait at most. On
+// every path the watcher has returned by then: neverServed reads ready
+// only after (#2379 review). The watcher here lags before it says so, so a
+// wait that ends early shows.
 func TestAwaitReadyWatch(t *testing.T) {
 	if readyEOFWait != time.Second {
 		t.Fatalf("readyEOFWait = %v, want 1s: a Stop of a worker that handed its pipe on waits this long", readyEOFWait)
@@ -471,6 +474,7 @@ func TestAwaitReadyWatch(t *testing.T) {
 			st := &slotState{readyR: r, ready: make(chan struct{}), readyDone: make(chan struct{})}
 			go func() {
 				watchReady(r, st.ready)
+				time.Sleep(20 * time.Millisecond)
 				close(st.readyDone)
 			}()
 			tc.act(w)
@@ -488,6 +492,11 @@ func TestAwaitReadyWatch(t *testing.T) {
 			}
 			if took := time.Since(start); took < tc.atLeast {
 				t.Fatalf("awaitReadyWatch took %v, want at least %v", took, tc.atLeast)
+			}
+			select {
+			case <-st.readyDone:
+			default:
+				t.Fatal("awaitReadyWatch returned before the ready watcher did")
 			}
 			if got := st.neverServed(); got != tc.neverServed {
 				t.Fatalf("neverServed = %v, want %v", got, tc.neverServed)
