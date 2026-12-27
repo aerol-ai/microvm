@@ -91,8 +91,11 @@ printf 'FROM scratch\nCOPY toolboxd /toolboxd\n' >"$work/toolbox/Dockerfile"
 printf 'FROM scratch\nCOPY kubepod.test /kubepod.test\n' >"$work/test/Dockerfile"
 docker build -q -t "$toolbox_image" "$work/toolbox" >/dev/null
 docker build -q -t "$test_image" "$work/test" >/dev/null
-docker image inspect "$sandbox_image" >/dev/null 2>&1 || docker pull -q "$sandbox_image" >/dev/null
-kind load docker-image --name "$cluster" "$toolbox_image" "$test_image" "$sandbox_image" >/dev/null
+# Into the node before any pod wants them; the node never pulls one
+# (scripts/kind-load-image.sh says why).
+for img in "$toolbox_image" "$test_image" "$sandbox_image"; do
+  "$ROOT/scripts/kind-load-image.sh" "$cluster" "$img" || exit 1
+done
 
 echo "== namespaces, RuntimeClass, the worker's Role"
 # RuntimeClass is cluster-wide: one named runc that was already there is

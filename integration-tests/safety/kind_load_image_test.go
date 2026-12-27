@@ -3,10 +3,13 @@ package safety
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,18 +27,30 @@ import (
 // scripts going through it.
 
 // fakeKindDocker is a docker for kind-load-image.sh. Info prints
-// FAKE_ARCH. An image is in Docker once pulled, or when the test lists it
-// in have. A pull fails FAKE_PULL_FAILS times first. Save's help names
-// --platform unless FAKE_OLD_DOCKER is set; save writes the archive, or
-// fails with FAKE_SAVE_FAILS. Exec runs crictl inspecti in a node: it
-// fails for the node named in FAKE_NODE_LACKS.
+// FAKE_ARCH. Inspect gives a node's kind role: external-load-balancer for
+// the node named in FAKE_LB, control-plane for any other, and fails for
+// the one in FAKE_INSPECT_FAILS. An image is in Docker once pulled, or
+// when the test lists it in have, with ID FAKE_ID. A pull fails
+// FAKE_PULL_FAILS times first. Save's help names --platform unless
+// FAKE_OLD_DOCKER is set; save writes the archive, or fails with
+// FAKE_SAVE_FAILS. Exec runs crictl inspecti in a node, which fails for
+// the node named in FAKE_NODE_LACKS. Asked for the image's ID, a node
+// gives FAKE_PRELOADED, or nothing when unset or it is FAKE_NODE_STALE.
 const fakeKindDocker = `#!/bin/sh
 s="$FAKE_STATE"
 printf 'docker %s\n' "$*" >> "$s/calls"
 case "$1" in
 info) echo "$FAKE_ARCH"; exit 0 ;;
+inspect)
+  for a; do node="$a"; done
+  [ "$node" = "${FAKE_INSPECT_FAILS:-}" ] && { echo "Error: No such object: $node" >&2; exit 1; }
+  [ "$node" = "${FAKE_LB:-}" ] && { echo external-load-balancer; exit 0; }
+  echo control-plane
+  exit 0 ;;
 image)
-  grep -qxF "$3" "$s/have" 2>/dev/null || { echo "Error: No such image: $3" >&2; exit 1; }
+  for a; do ref="$a"; done
+  grep -qxF "$ref" "$s/have" 2>/dev/null || { echo "Error: No such image: $ref" >&2; exit 1; }
+  echo "$FAKE_ID"
   exit 0 ;;
 pull)
   for a; do ref="$a"; done
@@ -67,6 +82,10 @@ save)
   exit 0 ;;
 exec)
   [ "$2" = "${FAKE_NODE_LACKS:-}" ] && { echo "no such image" >&2; exit 1; }
+  case "$*" in *go-template*)
+    if [ -z "${FAKE_PRELOADED:-}" ] || [ "$2" = "${FAKE_NODE_STALE:-}" ]; then echo "no such image" >&2; exit 1; fi
+    echo "$FAKE_PRELOADED" ;;
+  esac
   exit 0 ;;
 esac
 exit 4
@@ -132,7 +151,7 @@ func runKindLoadImage(t *testing.T, args []string, have []string, env ...string)
 	cmd.Env = append(m4Environ(), append([]string{
 		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + t.TempDir(), "TMPDIR=" + t.TempDir(), "FAKE_STATE=" + state,
-		"FAKE_ARCH=x86_64", "FAKE_CLUSTER=podmode", "FAKE_NODES=podmode-control-plane podmode-worker",
+		"FAKE_ARCH=x86_64", "FAKE_CLUSTER=podmode", "FAKE_NODES=podmode-control-plane podmode-worker", "FAKE_ID=" + fakeImageID,
 	}, env...)...)
 	cmd.WaitDelay = 5 * time.Second
 	var errOut strings.Builder
@@ -161,6 +180,9 @@ func runKindLoadImage(t *testing.T, args []string, have []string, env ...string)
 	return r
 }
 
+// fakeImageID is the ID fakeKindDocker gives every image it holds.
+const fakeImageID = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
 // matching is every call that starts with prefix.
 func (r kindLoadRun) matching(prefix string) []string {
 	var m []string
@@ -172,15 +194,25 @@ func (r kindLoadRun) matching(prefix string) []string {
 	return m
 }
 
+// execNodes is the node of every docker exec whose command holds what.
+func (r kindLoadRun) execNodes(what string) []string {
+	var n []string
+	for _, c := range r.matching("docker exec ") {
+		if strings.Contains(c, what) {
+			n = append(n, strings.Fields(c)[2])
+		}
+	}
+	return n
+}
+
 func TestKindLoadImageLoadsTheNodesPlatformOrStops(t *testing.T) {
 	const (
 		busybox = "public.ecr.aws/docker/library/busybox:1.36.1"
 		curl    = "mirror.gcr.io/curlimages/curl:8.11.1"
 	)
-	verify := []string{
-		"docker exec podmode-control-plane crictl inspecti -q " + busybox,
-		"docker exec podmode-worker crictl inspecti -q " + busybox,
-	}
+	both := []string{"podmode-control-plane", "podmode-worker"}
+	ha := []string{"FAKE_NODES=podmode-external-load-balancer podmode-control-plane podmode-control-plane2", "FAKE_LB=podmode-external-load-balancer"}
+	haNodes := []string{"podmode-control-plane", "podmode-control-plane2"}
 	for _, tc := range []struct {
 		name       string
 		image      string
@@ -188,49 +220,70 @@ func TestKindLoadImageLoadsTheNodesPlatformOrStops(t *testing.T) {
 		env        []string
 		wantCode   int
 		wantPulls  int
-		wantSave   string // the docker save call, without its -o argument
-		wantLoad   bool   // kind load image-archive ran
-		wantVerify []string
+		wantAsked  []string // nodes asked for the image's ID before a load
+		wantSave   string   // the docker save call, without its -o argument
+		wantLoad   bool     // kind load image-archive ran
+		wantVerify []string // nodes checked with crictl inspecti -q after it
 		wantSleeps []string
 		wantErr    []string // each in stderr
 	}{
-		{name: "an image Docker holds: its amd64 archive, checked in each node", image: busybox, have: true,
-			wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: verify,
+		{name: "an image Docker holds: its amd64 archive, checked in each node", image: busybox, have: true, wantAsked: both,
+			wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both,
 			wantErr: []string{"loaded " + busybox + " (linux/amd64) into podmode"}},
-		{name: "an arm64 Docker saves arm64", image: busybox, have: true, env: []string{"FAKE_ARCH=aarch64"},
-			wantSave: "docker save --platform linux/arm64 " + busybox, wantLoad: true, wantVerify: verify},
-		{name: "AEROL_KIND_PLATFORM wins", image: busybox, have: true, env: []string{"AEROL_KIND_PLATFORM=linux/arm64/v8"},
-			wantSave: "docker save --platform linux/arm64/v8 " + busybox, wantLoad: true, wantVerify: verify},
+		{name: "an arm64 Docker saves arm64", image: busybox, have: true, env: []string{"FAKE_ARCH=aarch64"}, wantAsked: both,
+			wantSave: "docker save --platform linux/arm64 " + busybox, wantLoad: true, wantVerify: both},
+		{name: "AEROL_KIND_PLATFORM wins", image: busybox, have: true, env: []string{"AEROL_KIND_PLATFORM=linux/arm64/v8"}, wantAsked: both,
+			wantSave: "docker save --platform linux/arm64/v8 " + busybox, wantLoad: true, wantVerify: both},
 		{name: "an image Docker lacks is pulled for the node's platform", image: curl, wantPulls: 1,
-			wantSave: "docker save --platform linux/amd64 " + curl, wantLoad: true,
-			wantVerify: []string{"docker exec podmode-control-plane crictl inspecti -q " + curl, "docker exec podmode-worker crictl inspecti -q " + curl}},
+			wantSave: "docker save --platform linux/amd64 " + curl, wantLoad: true, wantVerify: both},
 		{name: "a pull refused twice: waits 5 s, then 15 s, and the third pull loads", image: busybox, env: []string{"FAKE_PULL_FAILS=2"},
-			wantPulls: 3, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: verify,
+			wantPulls: 3, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both,
 			wantSleeps: []string{"5", "15"},
 			wantErr: []string{"docker pull " + busybox + " failed (try 1 of 3), again in 5s: Error response from daemon: toomanyrequests: Data limit exceeded (try 1)",
 				"failed (try 2 of 3), again in 15s"}},
 		{name: "AEROL_KIND_PULL_WAIT sets the waits", image: busybox, env: []string{"FAKE_PULL_FAILS=2", "AEROL_KIND_PULL_WAIT=2"},
-			wantPulls: 3, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: verify,
+			wantPulls: 3, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both,
 			wantSleeps: []string{"2", "6"}},
 		{name: "a pull refused three times stops, and says the node would pull it", image: busybox, env: []string{"FAKE_PULL_FAILS=3"},
 			wantCode: 1, wantPulls: 3, wantSleeps: []string{"5", "15"},
 			wantErr: []string{"could not load " + busybox + " into kind cluster podmode: docker pull --platform linux/amd64 failed 3 times; the last said: Error response from daemon: toomanyrequests: Data limit exceeded (try 3)",
 				"the node would pull it from the internet instead, so this stops here"}},
-		{name: "a Docker without save --platform saves the image whole", image: busybox, have: true, env: []string{"FAKE_OLD_DOCKER=1"},
-			wantSave: "docker save " + busybox, wantLoad: true, wantVerify: verify},
-		{name: "a failed save stops", image: busybox, have: true, env: []string{"FAKE_SAVE_FAILS=no match for platform in manifest"},
+		{name: "a Docker without save --platform saves the image whole", image: busybox, have: true, env: []string{"FAKE_OLD_DOCKER=1"}, wantAsked: both,
+			wantSave: "docker save " + busybox, wantLoad: true, wantVerify: both},
+		{name: "a failed save stops", image: busybox, have: true, env: []string{"FAKE_SAVE_FAILS=no match for platform in manifest"}, wantAsked: both,
 			wantCode: 1, wantSave: "docker save --platform linux/amd64 " + busybox,
 			wantErr: []string{"could not load " + busybox + " into kind cluster podmode: docker save --platform linux/amd64 failed: Error response from daemon: no match for platform in manifest"}},
-		{name: "a failed kind load stops, with kind's own words", image: busybox, have: true, env: []string{"FAKE_KIND_LOAD_FAILS=content digest sha256:abc: not found"},
+		{name: "a failed kind load stops, with kind's own words", image: busybox, have: true, env: []string{"FAKE_KIND_LOAD_FAILS=content digest sha256:abc: not found"}, wantAsked: both,
 			wantCode: 1, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true,
 			wantErr: []string{"could not load " + busybox + " into kind cluster podmode: kind load image-archive failed:", "ctr: content digest sha256:abc: not found"}},
-		{name: "a node that does not list the image stops", image: busybox, have: true, env: []string{"FAKE_NODE_LACKS=podmode-worker"},
-			wantCode: 1, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: verify,
+		{name: "a node that does not list the image stops", image: busybox, have: true, env: []string{"FAKE_NODE_LACKS=podmode-worker"}, wantAsked: both,
+			wantCode: 1, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both,
 			wantErr: []string{"node podmode-worker does not list it after the load (crictl inspecti)"}},
 		{name: "a cluster kind does not know stops before docker", image: busybox, have: true, env: []string{"FAKE_CLUSTER=other"},
 			wantCode: 1, wantErr: []string{"could not load " + busybox + " into kind cluster podmode: kind lists no nodes for it"}},
 		{name: "an architecture kind has no node for stops", image: busybox, have: true, env: []string{"FAKE_ARCH=s390x"},
 			wantCode: 1, wantErr: []string{"Docker's architecture is not amd64 or arm64"}},
+		// An image every node holds, with the ID Docker gives it, is not
+		// loaded again: lab.sh loads its probe image before every probe pod.
+		{name: "every node holds it with Docker's ID: nothing loads", image: busybox, have: true, env: []string{"FAKE_PRELOADED=" + fakeImageID},
+			wantAsked: both, wantErr: []string{busybox + " is already in every node of podmode (ID " + fakeImageID + ")"}},
+		{name: "the nodes hold another ID under its name: it loads", image: busybox, have: true,
+			env:       []string{"FAKE_PRELOADED=sha256:2222222222222222222222222222222222222222222222222222222222222222"},
+			wantAsked: both, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both},
+		{name: "one node lacks it: it loads, and every node is checked", image: busybox, have: true,
+			env:       []string{"FAKE_PRELOADED=" + fakeImageID, "FAKE_NODE_STALE=podmode-worker"},
+			wantAsked: both, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both},
+		// kind get nodes lists an HA cluster's load balancer too, a haproxy
+		// container with no crictl, which kind load skips.
+		{name: "an HA cluster's load balancer is not a node", image: busybox, have: true, env: ha,
+			wantAsked: haNodes, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: haNodes},
+		{name: "an HA cluster whose nodes hold it: nothing loads", image: busybox, have: true, env: append([]string{"FAKE_PRELOADED=" + fakeImageID}, ha...),
+			wantAsked: haNodes, wantErr: []string{"is already in every node of podmode"}},
+		{name: "only a load balancer stops", image: busybox, have: true,
+			env:      []string{"FAKE_NODES=podmode-external-load-balancer", "FAKE_LB=podmode-external-load-balancer"},
+			wantCode: 1, wantErr: []string{"into kind cluster podmode: kind lists only its load balancer, no node"}},
+		{name: "a node whose role Docker cannot read stops", image: busybox, have: true, env: []string{"FAKE_INSPECT_FAILS=podmode-worker"},
+			wantCode: 1, wantErr: []string{"into kind cluster podmode: docker inspect cannot read node podmode-worker's role: Error: No such object: podmode-worker"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var have []string
@@ -271,8 +324,19 @@ func TestKindLoadImageLoadsTheNodesPlatformOrStops(t *testing.T) {
 			if !tc.wantLoad && len(loads) != 0 {
 				t.Errorf("kind loads %q, want none", loads)
 			}
-			if got := r.matching("docker exec "); strings.Join(got, "|") != strings.Join(tc.wantVerify, "|") {
-				t.Errorf("node checks %q, want %q", got, tc.wantVerify)
+			if got := r.execNodes(" crictl inspecti -o go-template --template {{.status.id}} " + tc.image); strings.Join(got, " ") != strings.Join(tc.wantAsked, " ") {
+				t.Errorf("nodes asked for the image's ID %q, want %q", got, tc.wantAsked)
+			}
+			if got := r.execNodes(" crictl inspecti -q " + tc.image); strings.Join(got, " ") != strings.Join(tc.wantVerify, " ") {
+				t.Errorf("nodes checked after the load %q, want %q", got, tc.wantVerify)
+			}
+			// Nothing else runs in a node, and nothing at all in the load
+			// balancer.
+			if got := r.execNodes(""); len(got) != len(tc.wantAsked)+len(tc.wantVerify) {
+				t.Errorf("docker exec ran in %q: more than the ID asks and the checks", got)
+			}
+			if strings.Contains(strings.Join(r.execNodes(""), " "), "load-balancer") {
+				t.Errorf("docker exec ran in the load balancer: %q", r.matching("docker exec "))
 			}
 			if strings.Join(r.sleeps, " ") != strings.Join(tc.wantSleeps, " ") {
 				t.Errorf("waited %q, want %q", r.sleeps, tc.wantSleeps)
@@ -301,26 +365,82 @@ func TestKindLoadImageRefusesBadArguments(t *testing.T) {
 
 // The pod-mode scripts load every image a sandbox or probe pod runs
 // through the script, and stop when it fails: none lets the node pull.
-// kind load docker-image stays only for the aerolvm image they build
-// (one platform, all of it in Docker).
+// Each load runs before anything hands its image to a pod or to sandboxd,
+// and before the chart's install (the warm pool parks pods of its image
+// as soon as the worker starts). In the CI scripts it runs on every path,
+// at the top level. kind load docker-image stays only for the aerolvm
+// image they build (one platform, all of it in Docker).
 func TestPodModeScriptsNeverLetTheNodePull(t *testing.T) {
-	for script, loads := range map[string][]string{
-		"podmode.sh":         {`"$ROOT/scripts/kind-load-image.sh" "$cluster" "$sandbox_image" || exit 1`, `"$ROOT/scripts/kind-load-image.sh" "$cluster" "$curl_image" || exit 1`},
-		"podmode-warm.sh":    {`"$ROOT/scripts/kind-load-image.sh" "$cluster" "$image" || exit 1`},
-		"podmode-cluster.sh": {`/../../scripts/kind-load-image.sh" "$cluster" "$image" || exit 1`},
+	const load = `"$ROOT/scripts/kind-load-image.sh" "$cluster" "$%s" || exit 1`
+	for _, sc := range []struct {
+		script   string
+		load     string   // the load line, %s for the image variable
+		vars     []string // the image variables a pod runs
+		topLevel bool     // the load is not inside a branch
+	}{
+		{"podmode.sh", load, []string{"sandbox_image", "curl_image"}, true},
+		{"podmode-warm.sh", load, []string{"image"}, true},
+		// Not in CI. An EKS run's machines pull for themselves.
+		{"podmode-cluster.sh", `"$(dirname "${BASH_SOURCE[0]}")/../../scripts/kind-load-image.sh" "$cluster" "$%s" || exit 1`, []string{"image"}, false},
 	} {
-		body := readRepoFile(t, "integration-tests", "k8s", script)
-		for _, want := range loads {
-			if !strings.Contains(body, want) {
-				t.Errorf("%s does not load an image with %s", script, want)
+		lines := strings.Split(readRepoFile(t, "integration-tests", "k8s", sc.script), "\n")
+		isCode := func(l string) bool { l = strings.TrimSpace(l); return l != "" && !strings.HasPrefix(l, "#") }
+		install := -1
+		for i, l := range lines {
+			if isCode(l) && strings.Contains(l, "upgrade --install") {
+				install = i
+				break
 			}
 		}
-		for n, l := range strings.Split(body, "\n") {
-			if strings.HasPrefix(strings.TrimSpace(l), "#") {
+		for _, v := range sc.vars {
+			want := fmt.Sprintf(sc.load, v)
+			var at []int
+			for i, l := range lines {
+				if strings.TrimSpace(l) == want {
+					at = append(at, i)
+				}
+			}
+			if len(at) != 1 {
+				t.Errorf("%s loads $%s %d times, want once: %s", sc.script, v, len(at), want)
 				continue
 			}
+			li := at[0]
+			if sc.topLevel && lines[li] != want {
+				t.Errorf("%s:%d loads $%s inside a branch, so not on every path: %q", sc.script, li+1, v, lines[li])
+			}
+			// The first line that hands the image to a pod or to sandboxd:
+			// a create body, a pod's image:, a printf'd image: or the warm
+			// pool's images.
+			use := regexp.MustCompile(`"image":"'"\$` + v + `"'"|image: \$` + v + `\b|image: %s.*"\$` + v + `"|images=\{\$` + v + `\}`)
+			first := -1
+			for i, l := range lines {
+				if isCode(l) && use.MatchString(l) {
+					first = i
+					break
+				}
+			}
+			if first < 0 {
+				t.Errorf("%s never hands $%s to a pod; this check reads the wrong variable", sc.script, v)
+			} else if li > first {
+				t.Errorf("%s:%d loads $%s after line %d already uses it: %s", sc.script, li+1, v, first+1, lines[first])
+			}
+			if install >= 0 && li > install {
+				t.Errorf("%s:%d loads $%s after the install at line %d", sc.script, li+1, v, install+1)
+			}
+		}
+		// Every create body names one of the images loaded above.
+		body := regexp.MustCompile(`"image":"(?:'"\$\{?(\w+)\}?"')?`)
+		for i, l := range lines {
+			if !isCode(l) {
+				continue
+			}
+			for _, m := range body.FindAllStringSubmatch(l, -1) {
+				if m[1] == "" || !slices.Contains(sc.vars, m[1]) {
+					t.Errorf("%s:%d creates a sandbox of an image it does not load: %s", sc.script, i+1, strings.TrimSpace(l))
+				}
+			}
 			if strings.Contains(l, "kind load docker-image") || regexp.MustCompile(`nodes? pulls?`).MatchString(l) {
-				t.Errorf("%s:%d still loads with kind load docker-image or lets the node pull: %s", script, n+1, l)
+				t.Errorf("%s:%d still loads with kind load docker-image or lets the node pull: %s", sc.script, i+1, l)
 			}
 		}
 	}
@@ -335,5 +455,76 @@ func TestPodModeScriptsNeverLetTheNodePull(t *testing.T) {
 	}
 	if !strings.Contains(readRepoFile(t, ".github", "workflows", "test.yml"), "\n              - 'scripts/kind-load-image.sh'\n") {
 		t.Error("test.yml's kubernetes filter does not list scripts/kind-load-image.sh, so a change to it would not run the job")
+	}
+}
+
+// kind load docker-image fails for a pulled image on Docker 29's
+// containerd image store, so a script hands kind a pulled image only
+// through scripts/kind-load-image.sh. kind load docker-image stays for
+// the images the scripts build themselves (one platform, all of it in
+// Docker), listed here.
+func TestPulledImagesReachKindThroughTheLoader(t *testing.T) {
+	built := []string{
+		`kind load docker-image --name "$cluster" "$registry/aerolvm:$tag"`,             // podmode-image.sh
+		`kind load docker-image --name "$1" "ghcr.io/aerol-ai/aerolvm:$2"`,              // byoc-lab/lab.sh load_images
+		`kind load docker-image "$lab_image" --name "$kind_cluster"`,                    // edgelab.sh, FROM scratch
+		`kind load docker-image --name "$cluster" $(printf "ghcr.io/aerol-ai/%s:$tag "`, // k8s-dev.sh
+	}
+	root := filepath.Join("..", "..")
+	seen := 0
+	for _, dir := range []string{"integration-tests", "scripts"} {
+		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".sh") {
+				return err
+			}
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			rel, _ := filepath.Rel(root, path)
+			for n, l := range strings.Split(string(b), "\n") {
+				if !strings.Contains(l, "kind load docker-image") || strings.HasPrefix(strings.TrimSpace(l), "#") {
+					continue
+				}
+				seen++
+				if !slices.ContainsFunc(built, func(b string) bool { return strings.Contains(l, b) }) {
+					t.Errorf("%s:%d hands kind an image with kind load docker-image; a pulled image goes through scripts/kind-load-image.sh: %s", rel, n+1, strings.TrimSpace(l))
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if seen < len(built) {
+		t.Errorf("read %d kind load docker-image lines, fewer than the %d built-image ones listed: is the walk reading the scripts?", seen, len(built))
+	}
+	// The pulled images these scripts run, each loaded through the loader
+	// and stopping the script when it fails.
+	for file, loads := range map[string][]string{
+		"integration-tests/byoc-lab/lab.sh": {
+			`"$ROOT/scripts/kind-load-image.sh" "$B" "$dex_image" || die "loading $dex_image into $B"`,
+			`"$ROOT/scripts/kind-load-image.sh" "$B" "$sandbox_image" || die "loading $sandbox_image into $B"`,
+			`"$ROOT/scripts/kind-load-image.sh" "$B" "$python_image" || die "loading $python_image into $B"`,
+		},
+		"integration-tests/k8s/kubepod-driver.sh": {
+			"for img in \"$toolbox_image\" \"$test_image\" \"$sandbox_image\"; do\n  \"$ROOT/scripts/kind-load-image.sh\" \"$cluster\" \"$img\" || exit 1\ndone",
+		},
+		"integration-tests/k8s/drills-local.sh": {
+			`"$ROOT/scripts/kind-load-image.sh" "$kind_cluster" public.ecr.aws/docker/library/python:3.12-slim || exit 1`,
+		},
+	} {
+		body := readRepoFile(t, strings.Split(file, "/")...)
+		for _, want := range loads {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s does not load through the loader: %s", file, want)
+			}
+		}
+	}
+	// lab.sh loads the probe image before each probe pod and the fetch
+	// pod, so twice.
+	if n := strings.Count(readRepoFile(t, "integration-tests", "byoc-lab", "lab.sh"), `"$ROOT/scripts/kind-load-image.sh" "$B" "$python_image"`); n != 2 {
+		t.Errorf("lab.sh loads $python_image through the loader %d times, want 2 (probe and fetcher_up)", n)
 	}
 }
