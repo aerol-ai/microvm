@@ -235,7 +235,7 @@ cluster:
 - `enrollmentTokenSecret` is a Secret whose key `token` is the token. Use it in place of `enrollmentSecret`, never with it.
 - `enrollURL` is where the operator trades the token. The operator trusts it by the system roots.
 - `dataPlaneCASecret` is a Secret whose key `ca.crt` holds your data-plane CA first, then any CA above it, and your root last. The first one must be on `rolePins.dataPlane`. The operator sends them to the cell, so the cell trusts your gateways and workers.
-- `rolePins.orchestrator` may be empty. The operator adds the sub-CA your root signed. `rolePins.dataPlane` is still required.
+- `rolePins.orchestrator` may be empty. The operator adds the sub-CA your root signed. `rolePins.dataPlane` is still required. Only a cell with `enrollmentTokenSecret` may leave `orchestrator` empty. For any other cell, `kubectl apply` refuses an `AerolCluster` whose `orchestrator` list is empty.
 - `subCAIssuerRef` must be an issuer of its own for your root, beside your data-plane CA. Never use `externalCA.issuerRef` for it. If your data-plane CA signed the sub-CA, every node certificate the orchestrator signs would pass as a gateway's or a worker's.
 
 Check these before you install, and again once the cell runs:

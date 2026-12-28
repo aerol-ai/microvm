@@ -265,6 +265,7 @@ jobs:
               - 'scripts/go-cache-trim.sh'
               - 'integration-tests/k8s/split.sh'
               - 'integration-tests/k8s/minio-store.sh'
+              - 'integration-tests/k8s/crd-rules.sh'
               - 'cmd/aerolvm/k8s*.go'
               - 'cmd/aerolvm-supervisor/**'
               - 'internal/supervisor/**'
@@ -2011,6 +2012,13 @@ jobs:
 
       - name: Smoke test
         run: scripts/k8s-smoke.sh
+
+      # The AerolCluster CRD's CEL rules, in the API server the install
+      # put the chart's CRDs in (#2167): server-side dry runs of the
+      # chart's remote cells, which must be admitted, and of cells the
+      # operator refuses, which must be refused at apply.
+      - name: AerolCluster CRD rules
+        run: integration-tests/k8s/crd-rules.sh
 
       # The same install with the edge (C25): Caddy, cert-manager, HTTPS
       # sandbox links and a certificate renewal.
