@@ -203,11 +203,23 @@ type k8sProbeSet struct {
 // warn prints a warning about a probe sandbox. After Ctrl-C it waits for
 // the "stopping" note first, so the notes keep their order.
 func (s *k8sProbeSet) warn(a *app, format string, args ...any) {
+	s.noteFirst()
+	a.note(format, args...)
+}
+
+// noteFirst returns once the "stopping" note is out when a signal came,
+// and at once when none did (settled).
+func (s *k8sProbeSet) noteFirst() {
 	if s.settled != nil {
 		s.settled()
 	}
-	a.note(format, args...)
 }
+
+// Tests only, nil in a run: k8sProbeSetChanged runs after drop or
+// mayAppear changed a probe set, and k8sStoppingNoteHook in the "stopping"
+// note's goroutine before it counts the probe sandboxes (runK8s). A test
+// holds the note there to start it late (#2478).
+var k8sProbeSetChanged, k8sStoppingNoteHook func()
 
 func (s *k8sProbeSet) add(name string) {
 	s.mu.Lock()
@@ -218,21 +230,37 @@ func (s *k8sProbeSet) add(name string) {
 	s.names[name] = true
 }
 
+// drop forgets a probe sandbox that is gone. After Ctrl-C it waits for
+// the "stopping" note first. The note counts the probe sandboxes held when
+// Ctrl-C came, and runs in a goroutine of its own (runK8s); the probe's
+// delete, which the same Ctrl-C set off, can finish before that goroutine
+// starts, and must not empty the set under it (#2478). Only this
+// bookkeeping waits: the delete has already run.
 func (s *k8sProbeSet) drop(name string) {
+	s.noteFirst()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	delete(s.names, name)
+	s.mu.Unlock()
+	if k8sProbeSetChanged != nil {
+		k8sProbeSetChanged()
+	}
 }
 
 // mayAppear moves name from left to the ones the server may still make.
+// After Ctrl-C it waits for the "stopping" note first, as drop does: a
+// create that Ctrl-C cut short can get here before the note counts it.
 func (s *k8sProbeSet) mayAppear(name string) {
+	s.noteFirst()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	delete(s.names, name)
 	if s.later == nil {
 		s.later = map[string]bool{}
 	}
 	s.later[name] = true
+	s.mu.Unlock()
+	if k8sProbeSetChanged != nil {
+		k8sProbeSetChanged()
+	}
 }
 
 // left is the names not yet deleted, sorted; none for a nil set.
@@ -2019,9 +2047,15 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 			}
 		}
 	}
+	// The note counts the probe sandboxes left. A probe gone after Ctrl-C
+	// waits for this note before it leaves the set (k8sProbeSet.drop), so
+	// the count is the one at Ctrl-C however late this goroutine starts.
 	stopping := context.AfterFunc(ctx, func() {
 		defer close(noted)
 		sig := received()
+		if k8sStoppingNoteHook != nil {
+			k8sStoppingNoteHook()
+		}
 		switch n := len(env.probes.left()); {
 		case sig == nil:
 		case n == 0:
