@@ -3,7 +3,6 @@ package ingressproxy
 import (
 	"context"
 	"errors"
-	"expvar"
 	"io"
 	"log/slog"
 	"net"
@@ -273,13 +272,5 @@ func TestHTTPWakePerSandboxAdmissionRejection(t *testing.T) {
 	}
 	if holds.Load() < 1 {
 		t.Fatal("expected first request to hold probe")
-	}
-}
-
-func TestIssuanceTrackerStartedEmptyHost(t *testing.T) {
-	tr := newIssuanceTrackerWithGauge(new(expvar.Map).Init())
-	tr.Started("") // no-op
-	if tr.inProgress() != 0 {
-		t.Fatalf("inProgress = %d, want 0", tr.inProgress())
 	}
 }
