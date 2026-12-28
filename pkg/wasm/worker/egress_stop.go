@@ -238,6 +238,14 @@ func awaitWorkerEgressPosts(deadline time.Time) {
 // pending read and the take (tests: a poster that holds its job there).
 var workerStopDrainStep func()
 
+// workerStopPostsAwaited, when set, runs once the drain's wait for the
+// posts out (step 4) is over, before the last take and the last write
+// (tests). StopPostWait and workerStopSettle bound the drain up to here.
+// Nothing bounds the last write's fsync but the rest of the grace, so a
+// test that timed the whole drain also timed the disk, and failed on a
+// busy runner (#2450).
+var workerStopPostsAwaited func()
+
 // spillWorkerEgressJob hands job to its spill writer without a post.
 func spillWorkerEgressJob(job egressAuditJob, posted bool) {
 	if !prepareWorkerEgressJob(&job) {
@@ -315,6 +323,9 @@ func drainWorkerEgress() error {
 		time.Sleep(50 * time.Microsecond)
 	}
 	awaitWorkerEgressPosts(start.Add(StopPostWait))
+	if done := workerStopPostsAwaited; done != nil {
+		done()
+	}
 	// Still out: spilled, marked posted. A poster's answer after this
 	// finds its job gone (release) and does nothing more.
 	spillHeldWorkerEgress(true)
