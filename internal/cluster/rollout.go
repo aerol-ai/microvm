@@ -339,39 +339,89 @@ func (c *Cluster) proposeRolloutNode(ctx context.Context, u RolloutNodeUpdate) (
 	return res, nil
 }
 
+// raftTransferTimeout is the error text hashicorp/raft (v1.7.3) answers a
+// leadership transfer with when the target has not taken over within one
+// election timeout. raft does not export it, so it is matched by text.
+const raftTransferTimeout = "leadership transfer timeout"
+
+// leaderTransferGrace is how long past the commit timeout a transfer waits
+// for the new leader to show.
+const leaderTransferGrace = 5 * time.Second
+
+// transferRaft is the part of raft a leadership transfer uses. *raft.Raft
+// is one; transfer tests stand in a fake (transferRaftHook).
+type transferRaft interface {
+	State() raft.RaftState
+	LeadershipTransfer() raft.Future
+	LeadershipTransferToServer(id raft.ServerID, address raft.ServerAddress) raft.Future
+	LeaderWithID() (raft.ServerAddress, raft.ServerID)
+	CurrentTerm() uint64
+}
+
+// transferRaft is this server's raft for a leadership transfer, or nil
+// when it runs none.
+func (c *Cluster) transferRaft() transferRaft {
+	switch {
+	case c == nil:
+		return nil
+	case c.transferRaftHook != nil:
+		return c.transferRaftHook
+	case c.raft == nil || c.raft.raft == nil:
+		return nil
+	}
+	return c.raft.raft
+}
+
 // TransferLeadership hands Raft leadership to another voter (to, or the
 // most up-to-date one when empty) and waits for the new leader.
 func (c *Cluster) TransferLeadership(ctx context.Context, to string) (upgradewire.LeaderTransferResponse, error) {
-	if !c.IsLeader() {
+	r := c.transferRaft()
+	if r == nil || r.State() != raft.Leader {
 		return upgradewire.LeaderTransferResponse{}, ErrNotLeader
 	}
 	to = strings.TrimSpace(to)
 	var f raft.Future
 	if to == "" {
-		f = c.raft.raft.LeadershipTransfer()
+		f = r.LeadershipTransfer()
 	} else {
 		if to == c.nodeID {
-			return upgradewire.LeaderTransferResponse{Leader: c.nodeID, Term: c.raft.raft.CurrentTerm()}, nil
+			return upgradewire.LeaderTransferResponse{Leader: c.nodeID, Term: r.CurrentTerm()}, nil
 		}
 		srv, ok := c.configuredServer(to)
 		if !ok || srv.Suffrage != raft.Voter {
 			return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusBadRequest, "bad_request", to+" is not a Raft voter", "")
 		}
-		f = c.raft.raft.LeadershipTransferToServer(srv.ID, srv.Address)
+		f = r.LeadershipTransferToServer(srv.ID, srv.Address)
 	}
-	if err := f.Error(); err != nil {
-		return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusConflict, "transfer_failed", err.Error(), "")
+	// raft gives up on a transfer after one election timeout, but the
+	// target can still win a moment later: its election syncs several
+	// BoltDB writes, which are slow on a busy disk (#2542). Answering
+	// transfer_failed then told a rollout, the operator or `sandboxd
+	// upgrade` that leadership stayed while it moved. So that one error
+	// waits for a new leader like a transfer that worked, and fails only if
+	// this server still leads at the deadline. Every other error answers
+	// at once, as before.
+	futureErr := f.Error()
+	if futureErr != nil && futureErr.Error() != raftTransferTimeout {
+		return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusConflict, "transfer_failed", futureErr.Error(), "")
 	}
-	deadline := time.Now().Add(c.commitTimeout + 5*time.Second)
+	grace := leaderTransferGrace
+	if c.transferGraceHook > 0 {
+		grace = c.transferGraceHook
+	}
+	deadline := time.Now().Add(c.commitTimeout + grace)
 	for {
-		_, id := c.raft.raft.LeaderWithID()
+		_, id := r.LeaderWithID()
 		if leader := string(id); leader != "" && leader != c.nodeID {
 			if c.logger != nil {
-				c.logger.Info("cluster: leadership transferred", "from", c.nodeID, "to", leader)
+				c.logger.Info("cluster: leadership transferred", "from", c.nodeID, "to", leader, "after_raft_timeout", futureErr != nil)
 			}
-			return upgradewire.LeaderTransferResponse{Leader: leader, Term: c.raft.raft.CurrentTerm()}, nil
+			return upgradewire.LeaderTransferResponse{Leader: leader, Term: r.CurrentTerm()}, nil
 		}
 		if time.Now().After(deadline) {
+			if futureErr != nil && r.State() == raft.Leader {
+				return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusConflict, "transfer_failed", futureErr.Error(), "")
+			}
 			return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusServiceUnavailable, "transfer_failed", "no new leader was elected in time", "")
 		}
 		select {
