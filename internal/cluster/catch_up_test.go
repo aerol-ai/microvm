@@ -350,7 +350,7 @@ func TestNonVoterWaitsForTheLeadersMarker(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 	waitCellGeneration(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-nv-marker", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-nv-marker", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForServerSuffrage(t, leader, follower.nodeID, raft.Nonvoter, 20*time.Second)
 	waitPlacementCaughtUp(t, follower, 20*time.Second)
@@ -397,7 +397,7 @@ func TestUpgradeFencePassesWhileAMarkerWaitsOnAClosedGate(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 	waitCellGeneration(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-fence-marker", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-fence-marker", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForServerSuffrage(t, leader, follower.nodeID, raft.Nonvoter, 20*time.Second)
 	waitPlacementCaughtUp(t, follower, 20*time.Second)
@@ -589,7 +589,7 @@ func TestFollowerCatchesUpOnlyWithEveryCommittedPlacement(t *testing.T) {
 		}
 	}
 
-	follower, cleanupFollower := newTestCluster(t, "cu-follower", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "cu-follower", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	joined := time.Now()
 

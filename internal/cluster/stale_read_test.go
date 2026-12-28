@@ -25,7 +25,7 @@ func TestFollowerCutOffFromLeaderReportsStaleView(t *testing.T) {
 	}()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "stale-follower", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "stale-follower", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, "stale-follower", 10*time.Second)
 	waitForFollowerToReachLeader(t, follower, "stale-leader", 10*time.Second)

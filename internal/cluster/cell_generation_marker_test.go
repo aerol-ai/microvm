@@ -467,7 +467,7 @@ func TestMarkerHoldsMembership(t *testing.T) {
 		t.Fatalf("join status = %d", s)
 	}
 
-	_, cleanupFollower := newTestCluster(t, "fol-gen-hold", false, []string{leader.gossip.ml.LocalNode().Address()})
+	_, cleanupFollower := newTestCluster(t, "fol-gen-hold", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	// Past the join event and one full reconcile tick.
 	until := time.Now().Add(6 * time.Second)

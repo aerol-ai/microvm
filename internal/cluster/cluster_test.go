@@ -76,7 +76,7 @@ func TestClusterTwoNodeReplication(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 
 	// Follower joins the gossip ring via the leader's gossip address.
-	follower, cleanupFollower := newTestCluster(t, "follower", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "follower", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 
 	// Wait for the leader to auto-promote the follower as a raft voter. This
@@ -144,7 +144,7 @@ func TestFollowerWriteForwardsToLeader(t *testing.T) {
 	srv := startInternalApplyServer(t, leader, apiListener)
 	defer srv.Close()
 
-	follower, cleanupFollower := newTestCluster(t, "follower-fw", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "follower-fw", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, "follower-fw", 10*time.Second)
 

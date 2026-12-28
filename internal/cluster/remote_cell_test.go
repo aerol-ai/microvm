@@ -140,7 +140,7 @@ func startRemoteCell(t *testing.T, workerAPI http.Handler) *remoteCell {
 	}
 	rc.gw = start("gw-1", config.NodeRoleIngress, "127.0.0.1", nil, orchFile)
 	// A worker never dials the orchestrator: it has no orchestrator file.
-	rc.w = start("w-1", config.NodeRoleWorker, "::1", []string{rc.gw.gossip.ml.LocalNode().Address()}, "")
+	rc.w = start("w-1", config.NodeRoleWorker, "::1", []string{rc.gw.gossip.selfGossipAddr}, "")
 	rc.w.AttachInternalHandler(workerAPI)
 	linkWaitLong(t, "gateway linked, worker reported", func() bool {
 		m, ok := orch.LookupMember("w-1")

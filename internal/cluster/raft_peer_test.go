@@ -241,7 +241,7 @@ func TestRaftTransportRequiresAServerCertificate(t *testing.T) {
 	leader, cleanupL := newTestClusterWithTLSDir(t, "rs-ldr", true, nil, ca.dir("rs-ldr", JoinRoleServer))
 	defer cleanupL()
 	waitForLeader(t, leader, 15*time.Second)
-	gossip := []string{leader.gossip.ml.LocalNode().Address()}
+	gossip := []string{leader.gossip.selfGossipAddr}
 	fol1, cleanupF1 := newTestClusterWithTLSDir(t, "rs-fol1", false, gossip, ca.dir("rs-fol1", JoinRoleServer))
 	defer cleanupF1()
 	fol2, cleanupF2 := newTestClusterWithTLSDir(t, "rs-fol2", false, gossip, ca.dir("rs-fol2", JoinRoleServer))
@@ -306,7 +306,7 @@ func TestRaftTransportTakesLegacyServerCertificates(t *testing.T) {
 	leader, cleanupL := newTestClusterWithTLSDir(t, "rl-ldr", true, nil, ca.dir("rl-ldr", ""))
 	defer cleanupL()
 	waitForLeader(t, leader, 15*time.Second)
-	gossip := []string{leader.gossip.ml.LocalNode().Address()}
+	gossip := []string{leader.gossip.selfGossipAddr}
 	fol, cleanupF := newTestClusterWithTLSDir(t, "rl-fol", false, gossip, ca.dir("rl-fol", JoinRoleServer))
 	defer cleanupF()
 	waitForVoter(t, leader, "rl-fol", 25*time.Second)
@@ -349,7 +349,7 @@ func TestRaftTransportTakesALeaderWhoseKeyTheFollowerHasNotSeen(t *testing.T) {
 	leader, cleanupL := newTestClusterWithTLSDir(t, "rk-ldr", true, nil, ca.dir("rk-ldr", JoinRoleServer))
 	defer cleanupL()
 	waitForLeader(t, leader, 15*time.Second)
-	gossip := []string{leader.gossip.ml.LocalNode().Address()}
+	gossip := []string{leader.gossip.selfGossipAddr}
 	fol, cleanupF := newTestClusterWithTLSDir(t, "rk-fol", false, gossip, ca.dir("rk-fol", JoinRoleServer))
 	defer cleanupF()
 	waitForVoter(t, leader, "rk-fol", 25*time.Second)
@@ -414,7 +414,7 @@ func TestRaftPromotedWorkerReachesRaft(t *testing.T) {
 			}
 			defer cleanupA()
 			waitForLeader(t, first, 15*time.Second)
-			gossip := []string{first.gossip.ml.LocalNode().Address()}
+			gossip := []string{first.gossip.selfGossipAddr}
 			second, cleanupB, err := newTestClusterWithTLSDirCfg(t, p+"b", false, gossip, ca.dir(p+"b", JoinRoleServer), mutate)
 			if err != nil {
 				t.Fatal(err)
