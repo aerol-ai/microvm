@@ -79,6 +79,12 @@ func (n *restartGossipNode) seesAlive(ids []string) bool {
 // agents only by dialling the members it remembered (syncRememberedPeers).
 // Without that it never sees them here; live, it saw them after up to 58 s,
 // when an agent's full sync came round.
+//
+// A remembered agent hands over only the members it knows, so the agents
+// must know each other before the crash, as full syncs make them live. A
+// server remembers 3 of the 4 agents, and may learn the 4th only from them
+// (#2494): its startup sync skips agents another restarted server already
+// showed it, and gossip tells it of a new member only a few times.
 func TestEveryServerSeesTheAgentsRightAfterAllServersRestart(t *testing.T) {
 	if testing.Short() {
 		t.Skip("multi-node gossip restart test")
@@ -98,9 +104,10 @@ func TestEveryServerSeesTheAgentsRightAfterAllServersRestart(t *testing.T) {
 
 	// With the full sync off, gossip alone may miss a node at first start,
 	// so every node joins, and is joined by, the ones it must see directly:
-	// each server the servers before it, each agent every server.
+	// each server the servers before it, each agent every server and the
+	// agents before it.
 	var servers, agents, all []*restartGossipNode
-	var serverAddrs []string
+	var serverAddrs, agentAddrs []string
 	for i := 1; i <= 3; i++ {
 		n := &restartGossipNode{id: fmt.Sprintf("server-%d", i), role: config.NodeRoleServer,
 			addr: fmt.Sprintf("127.0.0.1:%d", freeGossipPort(t)), cacheDir: t.TempDir(), refresh: 50 * time.Millisecond,
@@ -109,16 +116,16 @@ func TestEveryServerSeesTheAgentsRightAfterAllServersRestart(t *testing.T) {
 		servers = append(servers, n)
 	}
 	for i, role := range []string{config.NodeRoleIngress, config.NodeRoleWorker, config.NodeRoleWorker, config.NodeRoleWorker} {
-		agents = append(agents, &restartGossipNode{id: fmt.Sprintf("agent-%d", i+1), role: role,
-			addr: fmt.Sprintf("127.0.0.1:%d", freeGossipPort(t)), cacheDir: t.TempDir(), peers: serverAddrs, refresh: time.Hour})
+		n := &restartGossipNode{id: fmt.Sprintf("agent-%d", i+1), role: role,
+			addr: fmt.Sprintf("127.0.0.1:%d", freeGossipPort(t)), cacheDir: t.TempDir(), refresh: time.Hour,
+			peers: append(append([]string(nil), serverAddrs...), agentAddrs...)}
+		agentAddrs = append(agentAddrs, n.addr)
+		agents = append(agents, n)
 	}
 	all = append(append(all, servers...), agents...)
-	var allIDs, serverIDs, agentIDs []string
+	var allIDs, agentIDs []string
 	for _, n := range all {
 		allIDs = append(allIDs, n.id)
-	}
-	for _, n := range servers {
-		serverIDs = append(serverIDs, n.id)
 	}
 	for _, n := range agents {
 		agentIDs = append(agentIDs, n.id)
@@ -131,14 +138,9 @@ func TestEveryServerSeesTheAgentsRightAfterAllServersRestart(t *testing.T) {
 	for _, n := range all {
 		n.start(t, key)
 	}
-	waitFor(t, 10*time.Second, "every server to see every node, and every agent every server", func() bool {
-		for _, s := range servers {
-			if !s.seesAlive(allIDs) {
-				return false
-			}
-		}
-		for _, a := range agents {
-			if !a.seesAlive(serverIDs) {
+	waitFor(t, 10*time.Second, "every node to see every node", func() bool {
+		for _, n := range all {
+			if !n.seesAlive(allIDs) {
 				return false
 			}
 		}
