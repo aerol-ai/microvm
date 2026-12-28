@@ -141,7 +141,7 @@ func TestCellGenerationLeaderWakeAndHistory(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 	first := waitCellGeneration(t, leader, 10*time.Second)
-	follower, cleanupFollower := newTestCluster(t, "fol-gen-wake", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-gen-wake", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 	waitCellGeneration(t, follower, 10*time.Second)

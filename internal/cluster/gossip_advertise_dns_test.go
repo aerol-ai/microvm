@@ -100,9 +100,10 @@ func TestSetupGossipAdvertisesResolvedName(t *testing.T) {
 		t.Fatalf("setupGossip with a DNS advertise name: %v", err)
 	}
 	t.Cleanup(func() { _ = gn.Close() })
-	self := gn.ml.LocalNode()
-	if self.Addr.String() != "127.0.0.1" && self.Addr.String() != "::1" {
-		t.Fatalf("advertised %s, want localhost's IP", self.Addr)
+	// Read from gossip's own copy: memberlist rewrites its live node in
+	// place on every announce (gossip_node_table.go).
+	if host, _, err := net.SplitHostPort(gn.selfGossipAddr); err != nil || (host != "127.0.0.1" && host != "::1") {
+		t.Fatalf("advertised %q, want localhost's IP", gn.selfGossipAddr)
 	}
 	real, wait := lookupGossipIP, gossipResolveWait
 	t.Cleanup(func() { lookupGossipIP, gossipResolveWait = real, wait })

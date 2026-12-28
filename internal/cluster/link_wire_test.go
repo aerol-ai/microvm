@@ -534,7 +534,7 @@ func TestLinkRemoteCell(t *testing.T) {
 		return a, closeOnce
 	}
 	gw, closeGateway := newAgent(agentCfg("gw-1", config.NodeRoleIngress, "127.0.0.1", nil))
-	wcfg := agentCfg("w-1", config.NodeRoleWorker, "::1", []string{gw.gossip.ml.LocalNode().Address()})
+	wcfg := agentCfg("w-1", config.NodeRoleWorker, "::1", []string{gw.gossip.selfGossipAddr})
 	wcfg.ClusterOrchestratorFile = "" // a worker never dials the orchestrator
 	w, _ := newAgent(wcfg)
 	workerSeen := make(chan string, 16)

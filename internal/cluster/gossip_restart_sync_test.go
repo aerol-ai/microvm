@@ -57,7 +57,9 @@ func (n *restartGossipNode) seesAlive(ids []string) bool {
 		return false
 	}
 	alive := map[string]bool{}
-	for _, m := range n.gn.ml.Members() {
+	// gossip's own copies, not ml.Members(): memberlist rewrites the nodes
+	// those point to while it runs (gossip_node_table.go).
+	for _, m := range n.gn.nodes.snapshot() {
 		if m.State == memberlist.StateAlive {
 			alive[m.Name] = true
 		}

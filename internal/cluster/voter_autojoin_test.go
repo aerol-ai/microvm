@@ -42,7 +42,7 @@ func TestVoterAutoJoinPromotesFollower(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	_, cleanupFollower := newTestCluster(t, "fol", false, []string{leader.gossip.ml.LocalNode().Address()})
+	_, cleanupFollower := newTestCluster(t, "fol", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 
 	waitForVoter(t, leader, "fol", 10*time.Second)
@@ -57,7 +57,7 @@ func TestVoterAutoJoinAddsNonvoterAfterCap(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	_, cleanupFollower := newTestCluster(t, "nonvoter", false, []string{leader.gossip.ml.LocalNode().Address()})
+	_, cleanupFollower := newTestCluster(t, "nonvoter", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 
 	waitForServerSuffrage(t, leader, "nonvoter", raft.Nonvoter, 10*time.Second)
