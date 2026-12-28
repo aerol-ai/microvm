@@ -552,6 +552,28 @@ resource "aws_s3_object" "joiner_identity" {
   content                = "${var.cluster_name}-${each.value.name}"
   content_type           = "text/plain"
   server_side_encryption = "AES256"
+
+  # The seed signs as soon as this object is there, so the role must be
+  # there first, or the cert would name no role.
+  depends_on = [aws_s3_object.joiner_role]
+}
+
+# The join role the seed stamps in each joiner's certificate
+# (cluster-sign-node.sh --role, DNS:role:<role>), the same role the
+# one-line join's token carries (local.node_join_role, as sandboxd join's
+# joinRoleOf maps SB_NODE_ROLE). From an object only Terraform writes, as
+# the node id is: a role taken from the CSR or the uploader would let a
+# worker ask for a server certificate, which the Raft port takes (#2017).
+# A separate object, not a second line in nodes/<ident>: a seed whose
+# signer predates this reads that object whole as the node id.
+resource "aws_s3_object" "joiner_role" {
+  for_each = local.joiner_nodes
+
+  bucket                 = aws_s3_bucket.bundle.bucket
+  key                    = "node-roles/${aws_iam_role.joiner.unique_id}:${aws_instance.joiner[each.key].id}"
+  content                = local.node_join_role[each.key]
+  content_type           = "text/plain"
+  server_side_encryption = "AES256"
 }
 
 # Convenience: every node, keyed by name, for downstream resources (dns, outputs).

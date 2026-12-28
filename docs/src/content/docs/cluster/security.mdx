@@ -45,7 +45,7 @@ A node's certificate gets only what its role needs:
 
 Upgrade every worker and ingress node. The checks between nodes apply in full once all nodes run this release. A reservation (the hold a create puts on a node) that an earlier leader made does not record which node made it, so that node cannot cancel it early: it waits out its time limit, about 120 seconds.
 
-In a cluster built the old way, with `cluster-sign-node.sh` (Terraform's `one_line_join = false`), node certificates name no role. A worker or ingress node there cannot pass those calls on to a server, so send them to a server yourself.
+A node certificate that `cluster-sign-node.sh` signed without `--role` names no role (see [Certificates with no role](#certificates-with-no-role)). A worker or ingress node with such a certificate cannot pass those calls on to a server, so send them to a server yourself.
 
 There is one exception. While any node still runs a release before v0.7.0, every new worker and ingress node gets the admin token. Once every node runs v0.7.0 or later, fix those nodes. On each one, run `sudo sandboxd reset --yes`, then join it again with a new join command. It then holds the fingerprint of the admin token, not the token.
 
@@ -155,7 +155,9 @@ Never open ports `7000` to `7003` to the internet. They are for the nodes only.
 
 ### Certificates with no role
 
-Certificates from `cluster-sign-node.sh` (Terraform's `one_line_join = false`) name no role. A server takes such a certificate on port `7000` unless the cluster admitted that node as a worker or ingress node, so these clusters keep working after an upgrade. When the cluster has no record of the node at all, each such connection adds 1 to `aerolvm_cluster_raft_legacy_cert_handshakes_total` and logs a warning, and the `SandboxdClusterRaftLegacyCertificates` alert fires.
+`cluster-sign-node.sh` stamps a role only when it is given `--role server`, `--role worker` or `--role ingress`. Without it, the certificate names no role, and the script warns. Terraform's signer (`one_line_join = false`) passes each node's role once both the Terraform module and the `cluster-sign-node.sh` it downloads come from a release that has `--role`: `server` for a node whose role includes `server` or is `mixed`, else `worker` if it includes `worker`, else `ingress`. That is the role a join command gives the node. Certificates signed before that, or by hand without `--role`, name no role.
+
+A server takes a certificate with no role on port `7000` unless the cluster admitted that node as a worker or ingress node, so clusters with such certificates keep working after an upgrade. When the cluster has no record of the node at all, each such connection adds 1 to `aerolvm_cluster_raft_legacy_cert_handshakes_total` and logs a warning, and the `SandboxdClusterRaftLegacyCertificates` alert fires.
 
 To stop that:
 

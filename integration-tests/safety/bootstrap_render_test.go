@@ -130,6 +130,9 @@ func TestBootstrapTemplateRenders(t *testing.T) {
 					// The id must come from the Terraform-written mapping,
 					// never from the uploader's path or CSR.
 					"nodes/$ident",
+					// So must the role the cert names (#2017).
+					"node-roles/$ident",
+					`set -- --role "$role"`,
 				},
 				"joiner_audit_s3": {
 					"SB_AUDIT_EXPORT_BACKEND=s3",

@@ -9,9 +9,18 @@
 #   sudo ./cluster-sign-node.sh \
 #       --csr /tmp/node.csr \
 #       --node-id worker-2 \
+#       --role worker \
 #       --out /tmp/node.crt
 #
 # Then copy node.crt back to the joiner's /etc/sandboxd/tls/node.crt.
+#
+# --role stamps DNS:role:<role>, as the certificates the cluster signs
+# itself do (join, adopt, renewal). The Raft port takes only a server
+# certificate, and with SB_CLUSTER_RAFT_REQUIRE_ROLE=true it refuses one
+# that names no role (#2017). The role is the node's join role: server for
+# a node whose role has server (or is mixed), else worker if it has worker,
+# else ingress. Without --role the cert names no role, as before, with a
+# warning; that form goes with this script.
 #
 # Deprecated (plans/kubectl-style-cluster-ops.md D2): with one-line joins the
 # servers sign every joiner's cert themselves (`sandboxd join`), so there is
@@ -28,6 +37,7 @@ esac
 
 CSR=""
 NODE_ID=""
+ROLE=""
 OUT=""
 CA_DIR="/etc/sandboxd/cluster-ca"
 CLUSTER_SAN="aerolvm-cluster-node"
@@ -52,6 +62,10 @@ Required:
   --out <path>       Where to write the signed node.crt.
 
 Optional:
+  --role <role>      The node's join role: server, worker or ingress; minted
+                     as DNS SAN role:<role>. Without it the cert names no
+                     role, which a server with SB_CLUSTER_RAFT_REQUIRE_ROLE=true
+                     refuses on the Raft port.
   --ca-dir <path>    Directory with ca.crt + ca.key. Default: /etc/sandboxd/cluster-ca
   --days <n>         Certificate lifetime in days. Default: CERT_DAYS or 90
   --help             Show this help.
@@ -62,6 +76,7 @@ while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--csr)      CSR="$2"; shift 2 ;;
 		--node-id)  NODE_ID="$2"; shift 2 ;;
+		--role)     ROLE="$2"; shift 2 ;;
 		--out)      OUT="$2"; shift 2 ;;
 		--ca-dir)   CA_DIR="$2"; shift 2 ;;
 		--days)     DAYS="$2"; shift 2 ;;
@@ -78,6 +93,13 @@ fi
 if [[ ! "$NODE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
 	echo "--node-id must start with an alphanumeric and contain only alphanumerics, dot, underscore, or hyphen (max 128 characters)" >&2
 	exit 1
+fi
+case "$ROLE" in
+	server | worker | ingress | "") ;;
+	*) echo "--role must be server, worker or ingress (the node's join role), not '$ROLE'" >&2; exit 1 ;;
+esac
+if [[ -z "$ROLE" ]]; then
+	echo "cluster-sign-node.sh: no --role: the cert for node:$NODE_ID names no role, and a server with SB_CLUSTER_RAFT_REQUIRE_ROLE=true refuses it; pass --role server|worker|ingress" >&2
 fi
 if [[ ! "$DAYS" =~ ^[1-9][0-9]*$ ]]; then
 	echo "--days must be a positive integer" >&2
@@ -99,7 +121,7 @@ fi
 EXT="$(mktemp)"
 trap 'rm -f "$EXT"' EXIT
 cat > "$EXT" <<EOF
-subjectAltName = DNS:$CLUSTER_SAN,DNS:node:${NODE_ID}
+subjectAltName = DNS:$CLUSTER_SAN,DNS:node:${NODE_ID}${ROLE:+,DNS:role:$ROLE}
 extendedKeyUsage = serverAuth, clientAuth
 EOF
 
@@ -110,4 +132,4 @@ openssl x509 -req -in "$CSR" \
 
 chmod 0644 "$OUT"
 rm -f "$CA_DIR/ca.srl" 2>/dev/null || true
-echo "Signed node cert for node:$NODE_ID -> $OUT"
+echo "Signed node cert for node:$NODE_ID${ROLE:+ (role:$ROLE)} -> $OUT"
