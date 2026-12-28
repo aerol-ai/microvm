@@ -174,7 +174,12 @@ func readCarryBase(ctx context.Context, q rowQuerier, generationID string) (Cell
 // another id (a newer reset confirmed while this walk ran) is
 // ErrCarryBaseGone, and nothing is committed. Past MaxCellGenerationCarry
 // the first ids are kept; skipped is how many were not.
-func (s *Store) CommitCellGenerationCarry(ctx context.Context, generationID string, ids []string, now time.Time) (skipped int, err error) {
+//
+// held, when set, says which carried ids the walk's list still holds.
+// Each carried id it reports false for is dropped first, in the same
+// transaction, so it does not count against the bound (#2122): its revoke
+// was applied again, and the list refuses it anyway.
+func (s *Store) CommitCellGenerationCarry(ctx context.Context, generationID string, ids []string, held func(id string) bool, now time.Time) (skipped int, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("commit cell generation carry: %w", err)
@@ -186,8 +191,13 @@ func (s *Store) CommitCellGenerationCarry(ctx context.Context, generationID stri
 	} else if !ok || generationID == "" {
 		return 0, ErrCarryBaseGone
 	}
-	var held int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM cell_generation_carry`).Scan(&held); err != nil {
+	if held != nil {
+		if err := dropUnheldCarry(ctx, tx, held); err != nil {
+			return 0, fmt.Errorf("commit cell generation carry: %w", err)
+		}
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM cell_generation_carry`).Scan(&count); err != nil {
 		return 0, fmt.Errorf("commit cell generation carry: %w", err)
 	}
 	for _, id := range ids {
@@ -195,7 +205,7 @@ func (s *Store) CommitCellGenerationCarry(ctx context.Context, generationID stri
 		if id == "" {
 			continue
 		}
-		if held >= maxCellGenerationCarry {
+		if count >= maxCellGenerationCarry {
 			skipped++
 			continue
 		}
@@ -205,13 +215,47 @@ func (s *Store) CommitCellGenerationCarry(ctx context.Context, generationID stri
 			return 0, fmt.Errorf("commit cell generation carry: %w", err)
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
-			held++
+			count++
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit cell generation carry: %w", err)
 	}
 	return skipped, nil
+}
+
+// dropUnheldCarry deletes, in tx, each carried id held reports false for.
+// It reads the carry (at most maxCellGenerationCarry ids, once per reset)
+// before it deletes, so the read is done before the first write.
+func dropUnheldCarry(ctx context.Context, tx *sql.Tx, held func(string) bool) error {
+	rows, err := tx.QueryContext(ctx, `SELECT token_id FROM cell_generation_carry`)
+	if err != nil {
+		return err
+	}
+	var gone []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		if !held(id) {
+			gone = append(gone, id)
+		}
+	}
+	err = rows.Err()
+	if cerr := rows.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	for _, id := range gone {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM cell_generation_carry WHERE token_id = ?`, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DropCellGenerationCarryBase drops the base of generationID once its walk

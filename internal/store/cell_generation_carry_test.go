@@ -185,7 +185,7 @@ func TestCommitCellGenerationCarry(t *testing.T) {
 	}
 	// A walk of an older reset lands after a newer one was confirmed.
 	for _, gen := range []string{"a", ""} {
-		if _, err := st.CommitCellGenerationCarry(ctx, gen, []string{"tok_1"}, now); !errors.Is(err, ErrCarryBaseGone) {
+		if _, err := st.CommitCellGenerationCarry(ctx, gen, []string{"tok_1"}, nil, now); !errors.Is(err, ErrCarryBaseGone) {
 			t.Fatalf("commit for %q = %v, want ErrCarryBaseGone", gen, err)
 		}
 	}
@@ -201,7 +201,7 @@ func TestCommitCellGenerationCarry(t *testing.T) {
 	saved := maxCellGenerationCarry
 	maxCellGenerationCarry = 3
 	t.Cleanup(func() { maxCellGenerationCarry = saved })
-	skipped, err := st.CommitCellGenerationCarry(ctx, "b", []string{"tok_1", "tok_2", " ", "tok_3", "tok_4"}, now)
+	skipped, err := st.CommitCellGenerationCarry(ctx, "b", []string{"tok_1", "tok_2", " ", "tok_3", "tok_4"}, nil, now)
 	if err != nil || skipped != 1 {
 		t.Fatalf("commit = %d skipped, %v; want 1 past the bound", skipped, err)
 	}
@@ -243,6 +243,76 @@ func TestCommitCellGenerationCarry(t *testing.T) {
 }
 
 // TestMinCarryCut: the smaller index, and anything not an index is unknown.
+// TestCommitCellGenerationCarryDropsUnheldFirst (#2122): with held set, a
+// commit drops the carried ids the walk's list no longer holds before it
+// adds, in the same transaction, so they free their room under the bound.
+// Without held (the old commit), they keep it and the new ids are skipped.
+// A commit refused for its base, or one whose drop fails, drops nothing.
+func TestCommitCellGenerationCarryDropsUnheldFirst(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	saved := maxCellGenerationCarry
+	maxCellGenerationCarry = 3
+	t.Cleanup(func() { maxCellGenerationCarry = saved })
+	listed := func(id string) bool { return id == "tok_keep" || strings.HasPrefix(id, "tok_new") }
+	// setup carries three ids (the bound) under "a", then confirms "b".
+	setup := func(t *testing.T) *Store {
+		st := newTestStore(t)
+		if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "a", "none", now, &CellGenerationCarryBase{Cut: "3"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CommitCellGenerationCarry(ctx, "a", []string{"tok_old1", "tok_old2", "tok_keep"}, nil, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "b", "none", now, &CellGenerationCarryBase{Cut: "3"}); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	all := []string{"tok_keep", "tok_old1", "tok_old2"}
+	for _, tc := range []struct {
+		name    string
+		gen     string
+		held    func(string) bool
+		plant   string
+		skipped int
+		want    []string
+		wantErr bool
+	}{
+		{name: "held: the gone ids leave first", gen: "b", held: listed, want: []string{"tok_keep", "tok_new1", "tok_new2"}},
+		{name: "no held: they keep their room", gen: "b", skipped: 2, want: all},
+		{name: "everything still listed", gen: "b", held: func(string) bool { return true }, skipped: 2, want: all},
+		{name: "refused for its base: nothing dropped", gen: "a", held: listed, want: all, wantErr: true},
+		{name: "a failed drop: nothing dropped", gen: "b", held: listed, want: all, wantErr: true,
+			plant: `CREATE TRIGGER planted_drop BEFORE DELETE ON cell_generation_carry BEGIN SELECT RAISE(ABORT, 'planted'); END`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := setup(t)
+			if tc.plant != "" {
+				if _, err := st.db.ExecContext(ctx, tc.plant); err != nil {
+					t.Fatal(err)
+				}
+			}
+			skipped, err := st.CommitCellGenerationCarry(ctx, tc.gen, []string{"tok_new1", "tok_new2"}, tc.held, now)
+			if (err != nil) != tc.wantErr || skipped != tc.skipped {
+				t.Fatalf("commit = %d skipped, %v", skipped, err)
+			}
+			if ids, err := st.CellGenerationCarry(ctx); err != nil || !reflect.DeepEqual(ids, tc.want) {
+				t.Fatalf("carry = %v, %v; want %v", ids, err, tc.want)
+			}
+		})
+	}
+	t.Run("a carry row with no id fails the commit", func(t *testing.T) {
+		st := setup(t)
+		if _, err := st.db.ExecContext(ctx, `INSERT INTO cell_generation_carry (token_id, generation_id, added_at) VALUES (NULL, 'a', ?)`, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.CommitCellGenerationCarry(ctx, "b", []string{"tok_new1"}, listed, now); err == nil {
+			t.Fatal("a commit over a carry row with no id went ahead")
+		}
+	})
+}
+
 func TestMinCarryCut(t *testing.T) {
 	for _, tc := range []struct{ a, b, want string }{
 		{"30", "50", "30"},
@@ -291,7 +361,7 @@ func TestCellGenerationCarryWriteErrors(t *testing.T) {
 			if _, err := st.db.ExecContext(ctx, sabotage); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := st.CommitCellGenerationCarry(ctx, "a", []string{"tok_1"}, now); err == nil || errors.Is(err, ErrCarryBaseGone) {
+			if _, err := st.CommitCellGenerationCarry(ctx, "a", []string{"tok_1"}, nil, now); err == nil || errors.Is(err, ErrCarryBaseGone) {
 				t.Fatalf("a failed carry write = %v", err)
 			}
 			if _, ok, err := st.CellGenerationCarryBase(ctx, "a"); err != nil || !ok {
@@ -314,7 +384,7 @@ func TestCellGenerationCarryErrors(t *testing.T) {
 	if _, _, err := st.CellGenerationCarryBase(ctx, "a"); err == nil {
 		t.Fatal("a corrupt base read as fine")
 	}
-	if _, err := st.CommitCellGenerationCarry(ctx, "a", []string{"tok_1"}, now); err == nil || errors.Is(err, ErrCarryBaseGone) {
+	if _, err := st.CommitCellGenerationCarry(ctx, "a", []string{"tok_1"}, nil, now); err == nil || errors.Is(err, ErrCarryBaseGone) {
 		t.Fatalf("a commit over a corrupt base = %v", err)
 	}
 	if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "b", "none", now, &CellGenerationCarryBase{Cut: "3"}); err == nil {
@@ -362,7 +432,7 @@ func TestCellGenerationCarryErrors(t *testing.T) {
 	if _, err := st.CellGenerationCarry(ctx); err == nil {
 		t.Fatal("a closed store read the carry")
 	}
-	if _, err := st.CommitCellGenerationCarry(ctx, "a", []string{"tok_1"}, now); err == nil {
+	if _, err := st.CommitCellGenerationCarry(ctx, "a", []string{"tok_1"}, nil, now); err == nil {
 		t.Fatal("a closed store committed a carry")
 	}
 	if err := st.ReleaseCellGenerationCarry(ctx, []string{"tok_1"}, false); err == nil {
