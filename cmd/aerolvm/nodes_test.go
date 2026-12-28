@@ -509,6 +509,13 @@ func TestDescribeNode(t *testing.T) {
 	}
 }
 
+// unknownCAKey is the row for a server that sends no ck. That is an older
+// build, or a record cut to fit gossip's 512 bytes, where ck goes first:
+// at the operator's name bound a server's record is 558 bytes whole and
+// 506 sent without node_name and ck. So the row never blames the build
+// alone.
+const unknownCAKey = "unknown (an older build, or its gossip record is too long to carry it)"
+
 // TestDescribeNodeCAKey: the "CA key:" row (#2473) says whether a server
 // holds the cluster CA key, and how to fix one that does not.
 func TestDescribeNodeCAKey(t *testing.T) {
@@ -521,9 +528,10 @@ func TestDescribeNodeCAKey(t *testing.T) {
 		{"server holds it", nodeRecord{Role: "server", CAKeyHeld: &yes}, "held"},
 		{"server lacks it", nodeRecord{Role: "server", CAKeyHeld: &no}, "missing (run sudo sandboxd adopt on this server)"},
 		{"server and worker lacks it", nodeRecord{Role: "server,worker", CAKeyHeld: &no}, "missing (run sudo sandboxd adopt on this server)"},
-		{"server says nothing", nodeRecord{Role: "server"}, "unknown (an older build)"},
-		{"server and worker says nothing", nodeRecord{Role: "worker,server"}, "unknown (an older build)"},
-		{"older build: no role", nodeRecord{Alive: true}, "unknown (an older build)"},
+		{"server says nothing", nodeRecord{Role: "server"}, unknownCAKey},
+		{"server and worker says nothing", nodeRecord{Role: "worker,server"}, unknownCAKey},
+		{"older build: no role", nodeRecord{Alive: true}, unknownCAKey},
+		{"new server, ck cut for size", nodeRecord{Role: "server", Version: "v0.8.0"}, unknownCAKey},
 		// External CA: by design, on every node, a worker's included.
 		{"external-CA server", nodeRecord{Role: "server", ExternalCA: true}, "none: an external CA signs (no node holds a key)"},
 		{"external-CA worker", nodeRecord{Role: "worker", ExternalCA: true}, "none: an external CA signs (no node holds a key)"},

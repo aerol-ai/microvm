@@ -18,7 +18,9 @@ const caKeyAlert = "SandboxdClusterCAKeyOnTooFewServers"
 // cluster per job in the setup Prometheus), counting a holder for 30
 // minutes after its last report so a restart or a down machine is not a
 // page here, and held quiet by its count on a one-server cluster. It reads a level, so it has no first-event clause. Its runbook
-// section gives the check and both fixes. The chart does not carry it:
+// section gives the check and both fixes, says who is at risk by how
+// they joined, and what to do with several clusters in one job; its
+// description points at the --ca-key fix for when no holder is left. The chart does not carry it:
 // Kubernetes servers join with tokens, which hand over the key.
 func TestCAKeyHolderAlertRule(t *testing.T) {
 	root := repoRoot(t)
@@ -52,7 +54,8 @@ func TestCAKeyHolderAlertRule(t *testing.T) {
 			}
 			found++
 			if g.Name != "sandboxd.secrets-audit" || r.For != "30m" || r.Labels["severity"] != "warning" || r.Labels["component"] != "cluster-mtls" ||
-				r.Annotations["summary"] == "" || !strings.Contains(r.Annotations["description"], "sudo sandboxd adopt") {
+				r.Annotations["summary"] == "" || !strings.Contains(r.Annotations["description"], "sudo sandboxd adopt") ||
+				!strings.Contains(r.Annotations["description"], "sudo sandboxd adopt --ca-key") {
 				t.Errorf("incomplete rule in group %s: %+v", g.Name, r)
 			}
 			if got := strings.Join(strings.Fields(r.Expr), " "); got != wantExpr {
@@ -72,6 +75,10 @@ func TestCAKeyHolderAlertRule(t *testing.T) {
 			for _, want := range []string{
 				"sudo test -s /etc/sandboxd/cluster-ca/ca.key", "sudo sandboxd adopt\n", "sudo sandboxd adopt --ca-key",
 				"one_line_join = false", "Terraform/root", "external CA", "aerolvm describe node",
+				// Who is at risk is how a server joined, not a version.
+				"two-pass\n`cluster-join.sh`, on any version",
+				// One job per cluster, or a cluster label in its place.
+				"group by\nyour cluster label",
 			} {
 				if !strings.Contains(body, want) {
 					t.Errorf("the #%s section lacks %q", anchor, want)

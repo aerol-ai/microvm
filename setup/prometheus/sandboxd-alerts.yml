@@ -882,17 +882,21 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
       # Who holds the cluster CA key (#2473). Every join and renewal is
-      # signed with it. A server that joined the old CSR way never got it,
-      # so on such a cluster the seed can be the only holder; lose that
-      # machine and no node can join, and in 90 days Raft stops as the
-      # certificates run out. Each server with the cluster's own CA says 1
-      # or 0; gateways, workers and external-CA clusters say nothing, so
-      # this cannot fire there. Grouped by job: one cluster per job in the
-      # setup Prometheus (setup/obs). max_over_time keeps a holder counted
-      # for 30 minutes after its last report, so a restart or a down
-      # machine is not a page here (other alerts cover those); a holder
-      # gone longer stops counting. The count keeps a one-server cluster
-      # quiet: it has no second server to hold a copy.
+      # signed with it. Servers that joined with the old two-pass
+      # cluster-join.sh, on any version, never got it (the seed signed their
+      # CSR and kept the key), so on such a cluster the seed can be the only
+      # holder; lose that machine and no node can join, and in 90 days Raft
+      # stops as the certificates run out. Each server with the cluster's
+      # own CA says 1 or 0; gateways, workers and external-CA clusters say
+      # nothing, so this cannot fire there. Grouped by job: one cluster per
+      # job in the setup Prometheus (setup/obs). If you scrape several
+      # clusters under one job (the docs' dashboard page shows a single
+      # "sandboxd" job), group by your cluster label instead, or they count
+      # as one cluster. max_over_time keeps a holder counted for 30 minutes
+      # after its last report, so a restart or a down machine is not a page
+      # here (other alerts cover those); a holder gone longer stops
+      # counting. The count keeps a one-server cluster quiet: it has no
+      # second server to hold a copy.
       - alert: SandboxdClusterCAKeyOnTooFewServers
         expr: sum by (job) (max_over_time(aerolvm_cluster_ca_key_held[30m])) < 2 and count by (job) (max_over_time(aerolvm_cluster_ca_key_held[30m])) >= 2
         for: 30m
@@ -901,7 +905,7 @@ groups:
           component: cluster-mtls
         annotations:
           summary: "Fewer than two servers report holding the cluster CA key"
-          description: "Only {{ $value }} server(s) of {{ $labels.job }} report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+          description: "Only {{ $value }} server(s) of {{ $labels.job }} report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing). With none left, plain adopt can't work: see the runbook (`sudo sandboxd adopt --ca-key` from a saved copy)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
 
       # One-line joins failing in bulk: a bad token in an autoscaling
