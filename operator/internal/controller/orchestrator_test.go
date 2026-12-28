@@ -751,10 +751,13 @@ func TestRemoteCredentials(t *testing.T) {
 	}
 	// The real client trusts only that bundle.
 	api, ok := DefaultAPIFactory(apiURL(withCA()), cred).(*aerolapi.Client)
-	if !ok || api.BaseURL != "https://api.cell-1.example" || api.HTTP.Transport == nil {
+	plain := DefaultAPIFactory("https://x", Credentials{Token: "t"}).(*aerolapi.Client)
+	if !ok || api.BaseURL != "https://api.cell-1.example" || api.HTTP.Transport == nil || api.HTTP.Transport == plain.HTTP.Transport {
 		t.Fatalf("client = %+v", api)
 	}
-	if plain := DefaultAPIFactory("https://x", Credentials{Token: "t"}).(*aerolapi.Client); plain.HTTP.Transport != nil {
+	// Clients with no bundle share one transport (it takes the proxy,
+	// #2128), so a client made per reconcile reuses its connections.
+	if again := DefaultAPIFactory("https://y", Credentials{Token: "t"}).(*aerolapi.Client); again.HTTP.Transport != plain.HTTP.Transport {
 		t.Fatal("a client with no bundle got a transport of its own")
 	}
 }
