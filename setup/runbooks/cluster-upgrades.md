@@ -62,7 +62,7 @@ failed rollout three times or more, and the rollout still fails.
 The operator retries a failed rollout when `spec.upgrade.retryFailed` is
 true (the chart's `cluster.upgrade.retryFailed`, true by default). It
 waits 1 minute after the failure, then 2, 4, 8 and 16, then 30 minutes
-between tries, with no limit on the count. Each retry sends the rollout
+between retries, with no limit on the count. Each retry sends the rollout
 on from where it failed, under the same rollout id. So
 `SandboxdRolloutFailed` resolves at each retry and fires again after the
 next failure. This alert keeps firing until about 10 minutes after the
@@ -101,8 +101,16 @@ rollout finishes, or after you hold it (below).
   that lands just as the operator sends its apply can be restarted once.
   If the rollout runs again, run `aerolvm upgrade stop` again.
 
-Either way, no retry is to come, so this alert ends about 10 minutes
-later. `status.rolloutRetry` keeps the count for when retries start again.
+Either way, no new retry starts, and this alert ends about 10 minutes
+after the running retry ends. A stop ends that retry at once. With
+`retryFailed` false, a retry that already runs goes on until it fails or
+finishes, and the alert stays until then. If no retry runs, the alert
+ends about 10 minutes after the change. `status.rolloutRetry` keeps the
+count for when retries start again.
+
+Say you set `retryFailed` to false while a retry waits, and back to true
+after its due time (`nextTry`). The operator then sends that retry at its
+next pass. It does not wait again.
 
 **To restart it** once the cause is fixed, name the rollout id (from
 `status.rollout.id` or the `RolloutHeld` condition) in an annotation:
