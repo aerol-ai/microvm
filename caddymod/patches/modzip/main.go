@@ -12,7 +12,7 @@
 // local folder records it in the binary as a path with no version and no
 // hash, and vulnerability scanners that read Go build info (govulncheck,
 // Trivy, Grype) then skip it. Served as github.com/caddyserver/certmagic
-// v0.25.7-0.0.aerolvm.1, a version that sorts just after v0.25.6, it is
+// v0.25.7-0.0.aerolvm.2, a version that sorts just after v0.25.6, it is
 // matched by the same advisories as v0.25.6 (scripts/build-caddy.sh,
 // check_manifest, has the naming rule and why).
 //

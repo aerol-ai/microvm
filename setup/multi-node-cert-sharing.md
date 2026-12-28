@@ -283,9 +283,13 @@ at once and locks nothing. What that costs:
   to 34 hours. To avoid it, start one node first. Wait until its
   certificates are in the bucket (`aws s3 ls s3://<bucket>/<prefix>/
   --recursive`), then start the rest.
-- **A cold start with an expired certificate in the bucket.** Nodes that
-  start together reach their first renewal check together. The first
-  replacement is free; each extra node's order counts toward the 5.
+- **A cold start with an expired certificate in the bucket.** Each node
+  checks once 30 to 60 seconds after its Caddy starts, at a random moment
+  in that window, and then every 10 minutes. Nodes that start together
+  (after a power cut) mostly find the new certificate in the bucket, but a
+  node whose check falls within another node's order (10 to 60 seconds)
+  orders too. The first replacement is free; each extra order counts
+  toward the 5.
 - **Renewals on a running cluster.** See [Renewals](#renewals): rare.
 - **A mixed-up key and certificate (rare, not seen).** certmagic saves the
   key, the certificate and its metadata as three writes. If two nodes save

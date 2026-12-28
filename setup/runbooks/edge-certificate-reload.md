@@ -51,8 +51,8 @@ after `=>`, with an `-aerolvm.<n>` version, for example
 `v2.11.8-0.20261106223313-31f9f0cb9949 => github.com/caddyserver/caddy/v2@v2.11.8-0.20261106223313-31f9f0cb9949-aerolvm.1 h1:A3l0rCGlVyqxGjhmOQaxAeMIvHkGE07+jlBoyfqDLMk=`.
 A version with no `=>` part is a stock build and has the bug.
 `go version -m caddy` shows the patched certmagic the same
-way: `=> github.com/caddyserver/certmagic v0.25.7-0.0.aerolvm.1`. That
-version is certmagic v0.25.6 with the patch; it is not certmagic v0.25.7.
+way: `=> github.com/caddyserver/certmagic v0.25.7-0.0.aerolvm.2`. That
+version is certmagic v0.25.6 with the patches; it is not certmagic v0.25.7.
 
 If you build Caddy yourself, build it with `scripts/build-caddy.sh build`.
 A plain xcaddy build, or a Caddy from Caddy's download service, does not

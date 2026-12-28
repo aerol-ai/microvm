@@ -19,8 +19,8 @@
 #       GOTOOLCHAIN=auto (the default) the go command downloads that Go.
 #       GOARM is passed on; CGO_ENABLED defaults to 0. Needs go and git.
 #   scripts/build-caddy.sh test [go test flags]
-#       Runs the patches' regression tests (caddymod/patches/wedgetest and
-#       locktest) against the patched modules.
+#       Runs the patches' regression tests (caddymod/patches/wedgetest,
+#       locktest and renewtest) against the patched modules.
 #   scripts/build-caddy.sh sources <dir>
 #       Writes the patched module sources to <dir>, to read or diff them.
 #
@@ -35,7 +35,7 @@
 # The patched module is then served from a module proxy in a local folder
 # (GOPROXY=file://...) under a version of its own that sorts just after the
 # upstream version, for example github.com/caddyserver/certmagic
-# v0.25.7-0.0.aerolvm.1 for v0.25.6 (patched_prefix has the rule), and the
+# v0.25.7-0.0.aerolvm.2 for v0.25.6 (patched_prefix has the rule), and the
 # build replaces the upstream module with that version. Its h1: hash is
 # pinned in the manifest and written into the build's go.sum, so the go
 # command refuses any other content. The binary's build info then names the

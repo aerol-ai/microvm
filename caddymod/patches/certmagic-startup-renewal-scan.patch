@@ -1,0 +1,85 @@
+Run one extra renewal scan soon after certificate maintenance starts
+
+AerolVM carries this patch on the certmagic it builds Caddy with
+(scripts/build-caddy.sh). Why, and when to drop it:
+caddymod/patches/README.md.
+
+A certificate already expired in storage when Caddy starts is renewed by
+the job ManageAsync queues, under the context of the config that queued
+it. A config reload cancels that context, and the new config's
+ManageAsync sees the certificate already managed and queues nothing
+(caddyserver/certmagic#464). The expired certificate was then served
+until the first renewal scan, up to RenewCheckInterval (10 minutes)
+after the start. This adds one scan, under maintenance's own context, at
+a twentieth of the interval (at most 30 seconds) plus a random part up to
+as long again. It applies on top of
+certmagic-release-scan-read-lock.patch. Not upstream.
+
+diff --git a/maintain.go b/maintain.go
+index 4b67dc6..a92e101 100644
+--- a/maintain.go
++++ b/maintain.go
+@@ -22,6 +22,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"io/fs"
++	weakrand "math/rand/v2"
+ 	"path"
+ 	"runtime"
+ 	"strings"
+@@ -58,6 +59,7 @@ func (certCache *Cache) maintainAssets(panicCount int) {
+ 	certCache.optionsMu.RLock()
+ 	renewalTicker := time.NewTicker(certCache.options.RenewCheckInterval)
+ 	ocspTicker := time.NewTicker(certCache.options.OCSPCheckInterval)
++	startupRenewal := startupRenewalTimer(certCache.options.RenewCheckInterval, panicCount)
+ 	certCache.optionsMu.RUnlock()
+ 
+ 	log.Info("started background certificate maintenance")
+@@ -72,11 +74,18 @@ func (certCache *Cache) maintainAssets(panicCount int) {
+ 			if err != nil {
+ 				log.Error("renewing managed certificates", zap.Error(err))
+ 			}
++		case <-startupRenewal.C:
++			log.Info("start-up renewal scan")
++			err := certCache.RenewManagedCertificates(ctx)
++			if err != nil {
++				log.Error("renewing managed certificates", zap.Error(err))
++			}
+ 		case <-ocspTicker.C:
+ 			certCache.updateOCSPStaples(ctx)
+ 		case <-certCache.stopChan:
+ 			renewalTicker.Stop()
+ 			ocspTicker.Stop()
++			startupRenewal.Stop()
+ 			log.Info("stopped background certificate maintenance")
+ 			close(certCache.doneChan)
+ 			return
+@@ -84,6 +93,28 @@ func (certCache *Cache) maintainAssets(panicCount int) {
+ 	}
+ }
+ 
++// startupRenewalTimer fires once, soon after maintenance starts, for one
++// extra renewal scan. A certificate that was already expired in storage is
++// renewed by the job ManageAsync queues, but that job runs under the
++// context of the config that queued it, and Caddy cancels that context
++// when a reload replaces the config. The new config's ManageAsync finds the
++// certificate managed already and queues nothing, so only the renewal
++// scan, which runs under maintenance's own context, tries again: up to
++// RenewCheckInterval (10 minutes in Caddy) after the start. This scan comes
++// after a twentieth of the interval, at most 30 seconds, plus a random part
++// up to as long again, so that nodes which start at the same moment (after
++// a power cut) do not all order a shared certificate at once. A restart of
++// maintenance after a panic (panicCount > 0) does not run it again.
++func startupRenewalTimer(interval time.Duration, panicCount int) *time.Timer {
++	base := min(interval/20, 30*time.Second)
++	if panicCount > 0 || base <= 0 {
++		t := time.NewTimer(time.Hour)
++		t.Stop() // a stopped timer never fires
++		return t
++	}
++	return time.NewTimer(base + weakrand.N(base))
++}
++
+ // RenewManagedCertificates renews managed certificates,
+ // including ones loaded on-demand. Note that this is done
+ // automatically on a regular basis; normally you will not
