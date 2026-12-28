@@ -713,9 +713,9 @@ the fsyncs. So on a slow disk, a move's wait grows with its fsyncs times
 the number of moves ahead of it.
 
 In a test where each record write took 250 ms and each witness call
-10 ms, a burst of 64 KVM moves pinned only 27 of them. A gVisor move has 60 s for the whole move, so a
-disk slow enough to queue a minute of writes makes it fail. The cluster
-then tries it again.
+10 ms, a burst of 64 KVM moves pinned only 27 of them. A gVisor move has
+60 s for the whole move, so a disk slow enough to queue a minute of
+writes makes it fail. The cluster then tries it again.
 
 **What to check.**
 
@@ -729,7 +729,9 @@ then tries it again.
    wait in memory. At the cap, records no one waits for are spilled or
    dropped.
 4. `aerolvm_audit_write_seconds_bucket`. If writes are slow but fsyncs are
-   not, something else holds the log's lock, such as a long audit read.
+   not, the writer waits for the log's lock. The audit export reads new
+   records under it, and the witness's check of the chain reads the whole
+   log under it.
 
 ### Handoffs not pinned (`SandboxdAuditMoveHandoffUnpinned`)
 
