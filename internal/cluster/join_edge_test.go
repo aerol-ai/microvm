@@ -329,6 +329,7 @@ func TestRenewAndCAKeyEdges(t *testing.T) {
 }
 
 func TestAdoptAndStartEdges(t *testing.T) {
+	keepCAKeyHeldSource(t) // startJoinService and adopt point the gauge here
 	ctx := context.Background()
 	if _, err := (&Cluster{}).Adopt(ctx, AdoptRequest{}); err == nil {
 		t.Fatal("adopt without TLS")
@@ -351,15 +352,22 @@ func TestAdoptAndStartEdges(t *testing.T) {
 	_ = os.Remove(filepath.Join(c.cfg.ClusterCADir, caStoreCertFile))
 	c.startJoinService()
 	c.certRenewStop()
-	// This cluster's CA in the store: adopt reads it from there.
+	// This cluster's CA in the store: adopt reads it from there, and the
+	// node's gossip record says at once that it holds the key (#2473), not
+	// only after a restart.
 	if err := SaveClusterCA(c.cfg.ClusterCADir, mustSharedCA(t)); err != nil {
 		t.Fatal(err)
 	}
+	c.gossip = &gossipNode{delegate: newGossipDelegate("edge-3", "", "http://edge-3", "", "10.0.0.3:7000", "https://edge-3:7002", config.NodeRoleServer, "", nil)}
 	src, imported, err := c.ensureCAKey(ctx, c.tls.caPEM, "")
 	if err != nil || src != "ca_store" || imported {
 		t.Fatalf("ensureCAKey from the store = %s %v %v", src, imported, err)
 	}
+	if held := c.gossip.selfMember().CAKeyHeld; held == nil || !*held {
+		t.Fatalf("after the key came from the CA store, selfMember CAKeyHeld = %s, want true", ptrString(held))
+	}
 	// No gossip: no members to collect, adopt writes nothing and succeeds.
+	c.gossip = nil
 	res, err := c.Adopt(ctx, AdoptRequest{})
 	if err != nil || len(res.Admitted) != 0 {
 		t.Fatalf("adopt with no members = %+v %v", res, err)

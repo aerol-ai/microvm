@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,10 +30,18 @@ import (
 //
 // The control half is the bug itself: a pause made as before the fix (no
 // DNS servers of its own) still resolves while blocked, because dockerd
-// sends its queries from the host. Docker 28 and later do that for every
-// server in the host's resolver file. Docker 27 and earlier do it only for
-// a loopback server there (and IPv6 or zoned ones), so on those the
-// control runs only when the host's file names a loopback server.
+// sends its queries from the host. Which servers dockerd reaches from the
+// host is moby's choice (TransformForIntNS in its resolvconf package):
+// servers given to the container or to dockerd itself (--dns, or the dns
+// list in daemon.json) never; servers from the host's resolver file all of
+// them from Docker 28 on, only loopback (or IPv6 or zoned) ones before.
+// dockerd writes its choice into the container's resolver file, as
+// "# ExtServers: [host(10.0.0.2) 10.0.0.3]", where host() marks a server it
+// reaches from the host. Both halves read that line: the fixed pause must
+// have no host() server, and the control runs only when its pause has one.
+// GitHub's hosted runners differ. Some set a dns list in daemon.json
+// (seen on Azure westus2), and there the control skips. Others set none
+// (seen on Azure eastus and AWS us-east-1), and there it runs.
 
 const (
 	e2eDNSBusybox = "busybox:1.36"
@@ -127,6 +134,28 @@ func TestE2EUserNetworkDNSLeavesFromTheSandbox(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = rules.ClearBlockAllEgress(ip) })
 	}
+	// extServers returns the "# ExtServers:" line dockerd wrote into slot's
+	// resolver file, or "" when there is none (no servers, or a Docker
+	// that writes no such line).
+	extServers := func(t *testing.T, slot netnsSlot) string {
+		t.Helper()
+		var inspect struct {
+			ResolvConfPath string `json:"ResolvConfPath"`
+		}
+		if err := c.doJSON(ctx, http.MethodGet, "/containers/"+slot.containerID+"/json", nil, nil, nil, &inspect); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(inspect.ResolvConfPath)
+		if err != nil {
+			t.Fatalf("read the pause's resolver file: %v", err)
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if rest, ok := strings.CutPrefix(line, "# ExtServers:"); ok {
+				return strings.TrimSpace(rest)
+			}
+		}
+		return ""
+	}
 
 	t.Run("fixed: a blocked sandbox resolves nothing", func(t *testing.T) {
 		slot := pause(t, "aerolvm-e2e-dns-fixed-"+tag)
@@ -136,6 +165,9 @@ func TestE2EUserNetworkDNSLeavesFromTheSandbox(t *testing.T) {
 		}
 		if want := c.dns.servers(); len(want) == 0 || !slices.Equal(inspect.HostConfig.Dns, want) {
 			t.Errorf("pause HostConfig.Dns = %q, want %q", inspect.HostConfig.Dns, want)
+		}
+		if ext := extServers(t, slot); strings.Contains(ext, "host(") {
+			t.Errorf("dockerd reaches a server of the fixed pause from the host (ExtServers: %s)", ext)
 		}
 		if !lookup(t, slot) {
 			t.Fatalf("an open sandbox resolved nothing (servers %q): this host's containers have no DNS", inspect.HostConfig.Dns)
@@ -152,17 +184,21 @@ func TestE2EUserNetworkDNSLeavesFromTheSandbox(t *testing.T) {
 		if err := c.doJSON(ctx, http.MethodGet, "/version", nil, nil, nil, &v); err != nil {
 			t.Fatal(err)
 		}
-		major, _, _ := strings.Cut(v.Version, ".")
-		if n, err := strconv.Atoi(major); err == nil && n < 28 {
-			t.Skipf("dockerd %s sends lookups for non-loopback host servers from the container; the leak shows from Docker 28 on", v.Version)
-		}
 		fixed := c.dns
 		c.dns = sandboxDNS{}
 		slot := pause(t, "aerolvm-e2e-dns-old-"+tag)
 		c.dns = fixed
+		ext := extServers(t, slot)
+		if ext == "" {
+			t.Skipf("dockerd %s wrote no ExtServers line for a pause made as before the fix, so which servers it reaches from the host is unknown", v.Version)
+		}
+		if !strings.Contains(ext, "host(") {
+			t.Skipf("dockerd %s reaches every server of a pause made as before the fix from the pause's own network (ExtServers: %s), so this host has no leak to show. "+
+				"It reaches from the host only servers from the host's resolver file, and only when dockerd has no dns list of its own (daemon.json or --dns): all of them from Docker 28 on, only loopback ones before", v.Version, ext)
+		}
 		block(t, slot.ip)
 		if !lookup(t, slot) {
-			t.Fatal("a pause made as before the fix resolved nothing while blocked: this dockerd does not send from the host, so the check above proves nothing here")
+			t.Fatalf("dockerd %s reaches a server of a pause made as before the fix from the host (ExtServers: %s), yet the pause resolved nothing while blocked: the check above proves nothing here", v.Version, ext)
 		}
 	})
 }
