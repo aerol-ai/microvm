@@ -33,11 +33,23 @@ import (
 
 const fakeSystemctl = `#!/usr/bin/env bash
 printf 'systemctl %s\n' "$*" >>"$FAKE_LOG"
+unit="$FAKE_UNIT"
+enabled="${FAKE_ENABLED:-enabled}"
+# FAKE_DIR/operator: the operator's disable --now sandboxd has landed (see
+# fakeLogger). From then on the unit reads disabled and inactive, and a
+# reset-failed, start or restart after it is marked: it undid that stop.
+if [[ -f "$FAKE_DIR/operator" ]]; then
+  unit=inactive
+  enabled=disabled
+  case " $* " in
+    *" reset-failed "* | *" start "* | *" restart "*) printf 'ACTED AFTER THE OPERATOR DISABLED IT: systemctl %s\n' "$*" >>"$FAKE_LOG" ;;
+  esac
+fi
 case "$1" in
-  is-failed) [[ "$FAKE_UNIT" == failed ]] ;;
+  is-failed) [[ "$unit" == failed ]] ;;
   show)
     case "$3" in
-      ActiveState) printf '%s\n' "$FAKE_UNIT" ;;
+      ActiveState) printf '%s\n' "$unit" ;;
       ExecMainStatus) printf '%s\n' "${FAKE_EXIT_STATUS:-1}" ;;
       MainPID) printf '4242\n' ;;
       InvocationID)
@@ -53,8 +65,8 @@ case "$1" in
     esac ;;
   list-jobs) [[ -z "${FAKE_JOBS:-}" ]] || printf '%s\n' "$FAKE_JOBS" ;;
   is-enabled)
-    printf '%s\n' "${FAKE_ENABLED:-enabled}"
-    case "${FAKE_ENABLED:-enabled}" in disabled|masked|masked-runtime) exit 1 ;; esac ;;
+    printf '%s\n' "$enabled"
+    case "$enabled" in disabled|masked|masked-runtime) exit 1 ;; esac ;;
   *) exit 0 ;;
 esac
 `
@@ -69,6 +81,11 @@ esac
 
 const fakeLogger = `#!/usr/bin/env bash
 printf 'logger %s\n' "$*" >>"$FAKE_LOG"
+# FAKE_DISABLE_ON_LOG=1: the operator's systemctl disable --now sandboxd
+# lands while this call waits on the journal, as on a live box.
+if [[ "${FAKE_DISABLE_ON_LOG:-}" == 1 ]]; then
+  : >"$FAKE_DIR/operator"
+fi
 `
 
 // fakeRunuser logs the user and runs the command, as runuser -u USER -- does.
@@ -234,7 +251,7 @@ func TestHealthcheckRestartsAFailedUnitOnly(t *testing.T) {
 		want, never []string
 	}{
 		{name: "failed past the start limit is started again", tk: tick{unit: "failed"},
-			want: []string{"systemctl reset-failed sandboxd.service", "systemctl start sandboxd.service"}, never: []string{"curl ", "restart"}},
+			want: []string{"systemctl reset-failed sandboxd.service", "systemctl start sandboxd.service", "was failed; reset it and started it again"}, never: []string{"curl ", "restart"}},
 		{name: "failed and enabled is started again", tk: tick{unit: "failed", enabled: "enabled"},
 			want: []string{"systemctl is-enabled sandboxd.service", "systemctl reset-failed sandboxd.service", "systemctl start sandboxd.service"}, never: []string{"curl ", "restart"}},
 		// An operator's disable or mask keeps it down: lost-quorum recovery
@@ -267,8 +284,61 @@ func TestHealthcheckRestartsAFailedUnitOnly(t *testing.T) {
 			if i, j := strings.Index(calls, "systemctl is-enabled"), strings.Index(calls, "systemctl reset-failed"); j >= 0 && (i < 0 || i > j) {
 				t.Errorf("reset-failed without a look at is-enabled first; calls:\n%s", calls)
 			}
+			if strings.Contains(calls, "systemctl start sandboxd.service") {
+				nothingBetweenLookAndAct(t, calls, "systemctl is-enabled", "systemctl start sandboxd.service")
+			}
 		})
 	}
+}
+
+// nothingBetweenLookAndAct fails if a log call sits between the act and the
+// last look before it. logger can wait on the journal, and an operator's
+// stop that lands in that wait is undone by the act.
+func nothingBetweenLookAndAct(t *testing.T, calls, look, act string) {
+	t.Helper()
+	j := strings.Index(calls, act)
+	if j < 0 {
+		t.Errorf("no %q; calls:\n%s", act, calls)
+		return
+	}
+	i := strings.LastIndex(calls[:j], look)
+	if i < 0 {
+		t.Errorf("%q without %q before it; calls:\n%s", act, look, calls)
+		return
+	}
+	if strings.Contains(calls[i:j], "logger ") {
+		t.Errorf("a log call between %q and %q; calls:\n%s", look, act, calls)
+	}
+}
+
+// On a live systemd 255 box, logger waited on the journal, the operator's
+// disable --now sandboxd landed in that wait, and the start that came after
+// the log started sandboxd again, 3 times of 3. Here the operator's disable
+// lands in the run's first log call: no reset-failed, start or restart may
+// come after it. The act comes right after its last look, and the log after
+// the act, so a disable landing in the log stops what was just started.
+func TestHealthcheckActsRightAfterItsLastLook(t *testing.T) {
+	disable := []string{"FAKE_DISABLE_ON_LOG=1"}
+	t.Run("a failed unit", func(t *testing.T) {
+		rig := newWatchdogRig(t)
+		rig.withSocket()
+		calls := rig.tick(tick{unit: "failed", env: disable})
+		mustCall(t, calls, "systemctl start sandboxd.service", "was failed; reset it and started it again")
+		mustNotCall(t, calls, "ACTED AFTER")
+		nothingBetweenLookAndAct(t, calls, "systemctl is-enabled", "systemctl reset-failed sandboxd.service")
+		nothingBetweenLookAndAct(t, calls, "systemctl is-enabled", "systemctl start sandboxd.service")
+	})
+	t.Run("a restart after a streak", func(t *testing.T) {
+		rig := newWatchdogRig(t)
+		rig.withSocket()
+		for _, now := range []int{1000, 1030, 1060} {
+			rig.tick(tick{unit: "active", now: now})
+		}
+		calls := rig.tick(tick{unit: "active", now: 1090, env: disable})
+		mustCall(t, calls, restartCall, "restarting sandboxd.service")
+		mustNotCall(t, calls, "ACTED AFTER")
+		nothingBetweenLookAndAct(t, calls, "systemctl show -p ActiveState", restartCall)
+	})
 }
 
 // A cluster server whose build is below the cluster's active version exits

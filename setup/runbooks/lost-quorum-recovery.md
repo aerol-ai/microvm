@@ -229,9 +229,12 @@ systemctl list-timers sandboxd-healthcheck.timer          # NEXT shows a time
 ```
 
 The first line changes nothing on a server that step 1 already stopped.
-The `&&` turns sandboxd and its health timer back on, and starts the
-watchdog's cycle, only once `--rejoin` has the server running on its new
-Raft log. On the seed `--rejoin` refuses, so both stay off.
+There it may print `Unit sandboxd.service not loaded` and return 1; that
+is harmless: it comes from `reset-failed`, the line's last command, after
+the stops ran, and the second line checks the result. The `&&` turns
+sandboxd and its health timer back on, and starts the watchdog's cycle,
+only once `--rejoin` has the server running on its new Raft log. On the
+seed `--rejoin` refuses, so both stay off.
 
 `--rejoin` moves `/var/lib/sandboxd/raft` aside as
 `raft.pre-rejoin.<unix>` (keep it until the cluster is healthy and backed up)
