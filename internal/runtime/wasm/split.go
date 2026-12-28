@@ -92,17 +92,24 @@ func (d *Driver) slotFromSocket(socket string) (string, bool) {
 // its id and the module's digest (wasmpool SlotDirIn). "" when the socket
 // names no slot.
 func (d *Driver) warmSlotFolder(inst *sandboxInstance) string {
+	return d.warmSlotDir(inst.socketPath, inst.moduleDigest)
+}
+
+// warmSlotDir is warmSlotFolder for a slot's socket and its module's
+// digest: the folder the pool warmed the slot in (wasmpool slotDirFrom),
+// which keys the slot's compile cache (SlotCompileCache).
+func (d *Driver) warmSlotDir(socket, moduleDigest string) string {
 	if !d.split() {
-		return filepath.Dir(inst.socketPath)
+		return filepath.Dir(socket)
 	}
-	id, ok := d.slotFromSocket(inst.socketPath)
-	if !ok || inst.moduleDigest == "" {
+	id, ok := d.slotFromSocket(socket)
+	if !ok || moduleDigest == "" {
 		return ""
 	}
 	// The digest is the record's: cleaned and seen to stay in the pool's
 	// folder before anything is removed.
 	pool := filepath.Join(filepath.Clean(d.cfg.RunDir), "pool") + string(filepath.Separator)
-	dir := filepath.Clean(wasmpool.SlotDirIn(d.cfg.RunDir, inst.moduleDigest, id))
+	dir := filepath.Clean(wasmpool.SlotDirIn(d.cfg.RunDir, moduleDigest, id))
 	if !strings.HasPrefix(dir, pool) {
 		return ""
 	}
