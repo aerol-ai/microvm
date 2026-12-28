@@ -39,9 +39,9 @@ import (
 // "# ExtServers: [host(10.0.0.2) 10.0.0.3]", where host() marks a server it
 // reaches from the host. Both halves read that line: the fixed pause must
 // have no host() server, and the control runs only when its pause has one.
-// GitHub's hosted runners differ by cloud. Those on Azure set a dns list
-// in daemon.json, so there the control skips; those on AWS set none, so
-// there it runs.
+// GitHub's hosted runners differ. Some set a dns list in daemon.json
+// (seen on Azure westus2), and there the control skips. Others set none
+// (seen on Azure eastus and AWS us-east-1), and there it runs.
 
 const (
 	e2eDNSBusybox = "busybox:1.36"
