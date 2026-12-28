@@ -1623,6 +1623,27 @@ groups:
           description: "{{ $labels.aerolvm_cluster }}: {{ $value }} server(s) in a cell with remote workers do not set SB_CLUSTER_LINK_LISTEN. While one of them leads, no worker behind the link fails over. Set SB_CLUSTER_LINK_LISTEN on every server."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlinkserversmissing"
 
+  # The cut-off window's tombstone filter (#2111). While the window is
+  # open, each delete past the first 250,000 goes into a fixed 8 MiB Bloom
+  # filter that never grows. Its false-positive rate, estimated from its
+  # fill, is 1 % at about 7 million ids. Each false positive holds one
+  # cut-off copy for an admin: safe, but past 1 % the filter holds copies
+  # it should let through. Every server of the cell applies the same
+  # deletes and reports the same value, so the rule takes one per cell.
+  - name: sandboxd.cutoff
+    interval: 30s
+    rules:
+      - alert: SandboxdCutoffTombstoneFilterFilling
+        expr: max by (aerolvm_cluster) (aerolvm_cutoff_filter_false_positive_ppm) >= 10000
+        for: 5m
+        labels:
+          severity: warning
+          component: cluster
+        annotations:
+          summary: "The cut-off window's tombstone filter holds 1 in 100 registering copies by mistake"
+          description: "{{ $labels.aerolvm_cluster }}: the cut-off window has been open long enough that its tombstone filter now matches {{ $value }} ids per million that were never deleted. Each match holds one cut-off copy for an admin instead of registering it. The filter only empties when the window closes."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcutofftombstonefilterfilling"
+
   # A remote-mode node's link to its control cell (plans/managed-sandbox-
   # plane.md Phase 7 item 8). aerolvm_cluster_cell_link_up{key=<cell>} is 1
   # while the link is up: on a gateway, it holds a session to the cell and
