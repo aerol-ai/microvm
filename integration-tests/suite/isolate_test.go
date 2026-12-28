@@ -300,7 +300,7 @@ for pid in $pids; do
   echo "CGROUP $(sudo cat /proc/$pid/cgroup)"
   echo "CWD $(sudo readlink /proc/$pid/cwd)"
 done
-grep -E '^SB_ISOLATE_(JAIL_UID|JAIL_CHROOT_BASE|JAIL_CGROUP_ROOT|SECCOMP_MODE|USE_JAIL|JITLESS)=' /etc/sandboxd/sandboxd.env || true`
+` + harness.IsolateJailEnvScript
 	out, err := harness.SSHRun(t, target, script)
 	if err != nil {
 		t.Fatalf("inspect workerd on %s: %v\n%s", target, err, out)
@@ -308,11 +308,12 @@ grep -E '^SB_ISOLATE_(JAIL_UID|JAIL_CHROOT_BASE|JAIL_CGROUP_ROOT|SECCOMP_MODE|US
 	if strings.Contains(out, "NO_WORKERD") {
 		t.Fatalf("no workerd process on the node after a successful isolate create:\n%s", out)
 	}
-	env := map[string]string{}
-	for _, line := range strings.Split(out, "\n") {
-		if k, v, ok := strings.Cut(line, "="); ok && strings.HasPrefix(k, "SB_ISOLATE_") {
-			env[k] = strings.TrimSpace(v)
-		}
+	// Both checks below judge the node on these values: the jail uid, and
+	// the V8 mode SB_ISOLATE_JITLESS asks for. A read that failed must stop
+	// the test with that reason, or it reads as "not set".
+	env, err := harness.ParseIsolateJailEnv(out)
+	if err != nil {
+		t.Fatalf("read the node's isolate settings: %v\n%s", err, out)
 	}
 	jailUID := env["SB_ISOLATE_JAIL_UID"]
 	chrootBase := env["SB_ISOLATE_JAIL_CHROOT_BASE"]
