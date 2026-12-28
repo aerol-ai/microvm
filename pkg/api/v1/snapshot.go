@@ -1,7 +1,6 @@
 package v1
 
 import (
-	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,7 +10,6 @@ import (
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/api/clusterlist"
 	"github.com/aerol-ai/microvm/pkg/api/clusterroute"
-	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -168,40 +166,20 @@ func (h *handlers) listSnapshots(w http.ResponseWriter, r *http.Request) {
 }
 
 // clusterSnapshotPage merges this node's page with the rows of the nodes
-// that hold the page's snapshots. A tenant reads its own index entries; the
-// fleet token, which sees every owner's snapshots, reads every owner's.
-// When the index cannot be read, or may be short (a replica catching up),
-// the page is what this node and the nodes it knows of have, marked
-// partial: a short list must never look whole.
+// that hold the page's snapshots (clusterlist.CallerSnapshotPage). When the
+// index cannot be read, or may be short (a replica catching up), the page is
+// what this node and the nodes it knows of have, marked partial: a short
+// list must never look whole.
 func (h *handlers) clusterSnapshotPage(r *http.Request, c cluster.Client, local []*models.SandboxSnapshot, localHasMore bool, after string, limit int) clusterlist.SnapshotPage {
-	ctx := r.Context()
-	access, ok := controlplane.AccessFromContext(ctx)
-	scoped := ok && !access.Fleet
-	owner := ""
-	if scoped {
-		owner = strings.TrimSpace(access.Identity.OwnerRef)
-	}
-	warn := func(msg, peer string, peerErr error) {
-		h.deps.Logger.Warn(msg, "peer", peer, "error", peerErr)
-	}
-	return clusterlist.ListSnapshotPage(ctx, local, clusterlist.SnapshotListOptions{
-		SnapshotPageOptions: clusterlist.SnapshotPageOptions{
-			Path:         PathPrefix + "/snapshots",
-			After:        after,
-			Limit:        limit,
-			LocalHasMore: localHasMore,
-			Scoped:       scoped,
-			// v1 reads only the bearer token (X-API-KEY is the E2B surface's).
-			AuthHeader: r.Header.Get("Authorization"),
-			Transport:  clusterlist.TransportFromCluster(c),
-			SelfNodeID: c.SelfNodeID(),
-			Warn:       warn,
-		},
-		Index: func(ctx context.Context, after string, window int) ([]cluster.SnapshotIndexEntry, bool, error) {
-			return c.SnapshotIndexPage(ctx, owner, !scoped, after, window)
-		},
-		Peers: func(nodes []string) ([]cluster.Member, []string) {
-			return clusterlist.SnapshotPeers(c, nodes)
+	return clusterlist.CallerSnapshotPage(r.Context(), c, local, clusterlist.SnapshotPageOptions{
+		Path:         PathPrefix + "/snapshots",
+		After:        after,
+		Limit:        limit,
+		LocalHasMore: localHasMore,
+		// v1 reads only the bearer token (X-API-KEY is the E2B surface's).
+		AuthHeader: r.Header.Get("Authorization"),
+		Warn: func(msg, peer string, peerErr error) {
+			h.deps.Logger.Warn(msg, "peer", peer, "error", peerErr)
 		},
 	})
 }
