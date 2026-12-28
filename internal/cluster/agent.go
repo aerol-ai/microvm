@@ -298,6 +298,9 @@ type Agent struct {
 	// peer's certificate (IngressClientForPeer): the calls only a remote
 	// cell's gateways answer (gateway_calls.go).
 	gatewayClients peerClientCache
+	// gatewayKeyReads holds the last full answers of the gateway key feed,
+	// for its conditional read (gateway_keys.go).
+	gatewayKeyReads gatewayKeyReads
 	// dataPlane binds a dial to a worker or a gateway to that role in the
 	// peer's certificate (peer_dial.go); nil without role pins.
 	dataPlane *dataPlanePeers
