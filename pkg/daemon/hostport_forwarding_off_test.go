@@ -158,17 +158,23 @@ func (s *orderService) RollbackIngressProxyRouting(_ context.Context, fwd servic
 func flagOffNode(t *testing.T, netAdmin bool, backend hostport.Backend, backendErr error) *int {
 	t.Helper()
 	built := 0
-	oldCap, oldBackend, oldFlush := processHasNetAdmin, newIPTablesBackend, flushConntrack
+	oldCap, oldBackend, oldFlush, oldStale := processHasNetAdmin, newIPTablesBackend, flushConntrack, flushConntrackStale
 	processHasNetAdmin = func() bool { return netAdmin }
 	newIPTablesBackend = func() (hostport.Backend, error) { built++; return backend, backendErr }
 	flushConntrack = func(hp int) error {
 		t.Errorf("flushed conntrack for %d with no kernel stand-in", hp)
 		return errors.New("no conntrack stand-in")
 	}
+	flushConntrackStale = func(hp int, _ []hostport.Target) error {
+		t.Errorf("flushed stale conntrack flows for %d with no kernel stand-in", hp)
+		return errors.New("no conntrack stand-in")
+	}
 	if k, ok := backend.(*kernelRules); ok {
 		flushConntrack = k.flushConntrack
 	}
-	t.Cleanup(func() { processHasNetAdmin, newIPTablesBackend, flushConntrack = oldCap, oldBackend, oldFlush })
+	t.Cleanup(func() {
+		processHasNetAdmin, newIPTablesBackend, flushConntrack, flushConntrackStale = oldCap, oldBackend, oldFlush, oldStale
+	})
 	return &built
 }
 
