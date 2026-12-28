@@ -557,17 +557,17 @@ func TestDiscoverAndPostJoinEdges(t *testing.T) {
 	// Unreadable JSON from cluster-info and from a join.
 	garbage := newFakeJoinServer(t)
 	garbage.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("{not json")) })
-	if _, err := discover(ctx, insecureClient(), garbage.url, tok, ""); !errors.Is(err, ErrDiscovery) {
+	if _, err := discover(ctx, insecureClient(false), garbage.url, tok, ""); !errors.Is(err, ErrDiscovery) {
 		t.Fatalf("garbage cluster-info = %v", err)
 	}
 	var out cluster.JoinResponse
-	if err := postJoin(ctx, insecureClient(), garbage.url, cluster.JoinPath, struct{}{}, &out); err == nil {
+	if err := postJoin(ctx, insecureClient(false), garbage.url, cluster.JoinPath, struct{}{}, &out); err == nil {
 		t.Fatal("garbage join answer decoded")
 	}
-	if err := postJoin(ctx, insecureClient(), f.url, cluster.JoinPath, make(chan int), &out); err == nil {
+	if err := postJoin(ctx, insecureClient(false), f.url, cluster.JoinPath, make(chan int), &out); err == nil {
 		t.Fatal("an unencodable body was sent")
 	}
-	if err := postJoin(ctx, insecureClient(), "https://127.0.0.1:1", cluster.JoinPath, struct{}{}, &out); err == nil {
+	if err := postJoin(ctx, insecureClient(false), "https://127.0.0.1:1", cluster.JoinPath, struct{}{}, &out); err == nil {
 		t.Fatal("an unreachable join port answered")
 	}
 	// A cluster-info whose CA is not a cert fails its own check.
@@ -579,7 +579,7 @@ func TestDiscoverAndPostJoinEdges(t *testing.T) {
 		info.InfoMAC = b64(cluster.JoinDiscoveryMAC(key, cluster.ClusterInfoSigningBytes(info)))
 		_ = json.NewEncoder(w).Encode(info)
 	})
-	if _, err := discover(ctx, insecureClient(), broken.url, tok, ""); !errors.Is(err, ErrDiscovery) {
+	if _, err := discover(ctx, insecureClient(false), broken.url, tok, ""); !errors.Is(err, ErrDiscovery) {
 		t.Fatalf("a non-cert CA = %v", err)
 	}
 	if shortHash("sha256:0123456789abcdef0123") == "sha256:0123456789abcdef0123" || shortHash("short") != "short" {

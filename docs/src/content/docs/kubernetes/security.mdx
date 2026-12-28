@@ -317,6 +317,35 @@ The operator runs the same checks on it. If one fails, a `SubCARenewalRefused` e
 
 Both operators show the end date as `aerolvm_sub_ca_not_after_seconds`. On the orchestrator's side, the operator reads it from the copy each server sends, so it shows even where the operator cannot renew the sub-CA, such as with a `ClusterIssuer`. The chart's alert `AerolVMSubCAExpiresSoon` fires at 30 days left; [its runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsubcaexpiressoon) lists each event and what to do.
 
+## Go out through a proxy
+
+Many networks let traffic out only through an HTTP proxy. A remote cell can use one. Set `cluster.orchestrator.remote.proxy.url` to the proxy's address:
+
+```yaml title="aerolvm-cluster.yaml"
+cluster:
+  orchestrator:
+    remote:
+      proxy:
+        url: http://proxy.bank.example:3128
+        noProxy: kms.bank.example
+```
+
+These calls then go through the proxy:
+
+- each gateway's link to the orchestrator (`endpoints`);
+- each gateway's and worker's join (`joinURL`);
+- the operator's calls to the orchestrator's API (`apiURL`) and to the enrollment service (`enrollURL`).
+
+Each call asks the proxy for a tunnel to the host and port (HTTP `CONNECT`). Its own TLS then runs inside the tunnel, from your pod to the orchestrator. So the proxy sees only the host name, and the link's mutual TLS still checks both ends.
+
+**A proxy that inspects TLS breaks these calls.** Such a proxy shows its own certificate, and the gateways, the joins and the operator refuse it. That is on purpose: the link trusts only your root and the orchestrator's sub-CA. Exempt the hosts of `endpoints`, `joinURL`, `apiURL` and `enrollURL` from TLS inspection. When a link fails this way, the gateway's log says so and names the host.
+
+The chart sets the proxy as `HTTPS_PROXY` on the gateways, the workers and the operator. So any other HTTPS call these pods make out of the cluster takes it too, such as a call to a key store or an identity provider. Put the hosts that must go direct in `noProxy`, separated by commas. The cluster's own names (`.svc`, `.cluster.local`), the Kubernetes API and `localhost` always go direct. Traffic inside the cell never takes the proxy. With `networkPolicy.enabled`, a proxy at a private address must also be in `networkPolicy.extraEgressCIDRs`, or the workers cannot reach it.
+
+`aerolvm k8s preflight` dials the same way: its probes take the proxy you set. A proxy that refuses the tunnel fails the row, with the fix. A proxy that inspects TLS fails the API row. On the link and join rows it only warns that a device may be ending TLS, because before the trade nothing on your side holds the cell's CA to check against.
+
+On a machine install, put `HTTPS_PROXY` (and `NO_PROXY`, if you need it) in `/etc/sandboxd/sandboxd.env` on each gateway, for the link. For the join, set `HTTPS_PROXY` in the shell that runs `sandboxd join --remote`, on every node: the join reads its own environment, not that file. A join to an orchestrator inside your own network never takes the proxy.
+
 ## Signed images
 
 All five images and the chart itself are signed keyless by AerolVM's release workflow, with build provenance; the images also carry an SBOM. [`RELEASE-VERIFICATION.md`](https://github.com/aerol-ai/microvm/blob/main/RELEASE-VERIFICATION.md) shows the `cosign verify` command and the identity to expect. In production, run images by digest.

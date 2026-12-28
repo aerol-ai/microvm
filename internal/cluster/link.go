@@ -56,6 +56,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"sort"
@@ -66,6 +67,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"github.com/aerol-ai/microvm/internal/proxydial"
 )
 
 const (
@@ -1138,7 +1141,9 @@ type LinkClientConfig struct {
 	// sends no cut-off part. Only the sync loop hands it an answer (S1).
 	cutoff *cutoffHolder
 
-	// Dial opens the TCP connection; nil uses the internal-channel dialer.
+	// Dial opens the TCP connection; nil uses the internal-channel dialer,
+	// through the HTTP CONNECT proxy HTTPS_PROXY names for the endpoint
+	// (NO_PROXY honored), else straight to it (#2128).
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// sleep and jitter are swapped by tests.
 	sleep  func(ctx context.Context, d time.Duration) error
@@ -1207,7 +1212,12 @@ func NewLinkClient(cfg LinkClientConfig) (*LinkClient, error) {
 		cfg.MaxStreams = DefaultLinkMaxStreams
 	}
 	if cfg.Dial == nil {
-		cfg.Dial = newInternalDialer().DialContext
+		// The link is the one dial out of a customer's network to Aerol's
+		// side, and many such networks let it out only through a proxy.
+		// The link's mutual TLS runs inside the tunnel, end to end. The
+		// cell's own traffic (gossip, Raft, the internal channel, the link
+		// entry) keeps its direct dialers.
+		cfg.Dial = proxydial.Dialer{Dial: newInternalDialer().DialContext, Proxy: linkProxy}.DialContext
 	}
 	if cfg.sleep == nil {
 		cfg.sleep = sleepCtx
@@ -1611,24 +1621,7 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 	conn := c.cfg.TLS.clientConnTo(raw, tlsCfg, endpoint)
 	if err := conn.HandshakeContext(dialCtx); err != nil {
 		_ = conn.Close()
-		// A pin refusal is no aim miss: the node is who it says, and its
-		// CA may not sign its role. The redial backs off as for any
-		// failure.
-		if errors.Is(err, ErrCAPinRefused) {
-			return nil, fmt.Errorf("tls handshake: %w", err)
-		}
-		if errors.Is(err, errLinkLaneUnconfirmed) {
-			linkLanesUnconfirmed.Add(1)
-			c.infos.endLanes(target.id)
-			return nil, err
-		}
-		if errors.Is(err, errLinkAimMissed) {
-			return nil, err
-		}
-		if alpn != "" {
-			return nil, fmt.Errorf("%w: aimed at %q: tls handshake: %v", errLinkAimMissed, target.id, err)
-		}
-		return nil, fmt.Errorf("tls handshake: %w", err)
+		return nil, linkThroughProxy(c.handshakeFailed(err, alpn, target), raw, endpoint)
 	}
 	leaf := conn.ConnectionState().PeerCertificates[0]
 	peerID := ExtractPeerNodeID(leaf)
@@ -1653,9 +1646,49 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 	c.reg.put(sess)
 	c.noteUnlinked()
 	if c.cfg.Logger != nil {
-		c.cfg.Logger.Info("cluster link: linked to orchestrator", "endpoint", endpoint, "orchestrator", peerID, "lane", target.lane)
+		c.cfg.Logger.Info("cluster link: linked to orchestrator", "endpoint", endpoint, "orchestrator", peerID, "lane", target.lane, "proxy", proxydial.Via(raw))
 	}
 	return sess, nil
+}
+
+// handshakeFailed is dial's error for a failed handshake, of the kind the
+// dial loop acts on.
+func (c *LinkClient) handshakeFailed(err error, alpn string, target linkTarget) error {
+	// A pin refusal is no aim miss: the node is who it says, and its CA
+	// may not sign its role. The redial backs off as for any failure.
+	if errors.Is(err, ErrCAPinRefused) {
+		return fmt.Errorf("tls handshake: %w", err)
+	}
+	if errors.Is(err, errLinkLaneUnconfirmed) {
+		linkLanesUnconfirmed.Add(1)
+		c.infos.endLanes(target.id)
+		return err
+	}
+	if errors.Is(err, errLinkAimMissed) {
+		return err
+	}
+	if alpn != "" {
+		return fmt.Errorf("%w: aimed at %q: tls handshake: %v", errLinkAimMissed, target.id, err)
+	}
+	return fmt.Errorf("tls handshake: %w", err)
+}
+
+// linkProxy picks the proxy for the link's dials (NewLinkClient's default
+// Dial): HTTPS_PROXY and NO_PROXY. Tests swap it.
+var linkProxy = http.ProxyFromEnvironment
+
+// linkThroughProxy adds to a handshake that failed on a connection through
+// a proxy what a proxy that inspects TLS does to the link: it shows a
+// certificate of its own, which the link refuses by design. The fix is to
+// exempt the endpoint's host from inspection, which the error names. The
+// error keeps its kind (errors.Is), so the dial loop acts on it as before.
+func linkThroughProxy(err error, raw net.Conn, endpoint string) error {
+	via := proxydial.Via(raw)
+	if via == "" {
+		return err
+	}
+	host, _, _ := net.SplitHostPort(endpoint)
+	return fmt.Errorf("%w (through the proxy %s: a proxy that inspects TLS breaks the link's mutual TLS by design; exempt %s from TLS inspection)", err, via, host)
 }
 
 // Open starts a stream of kind to the orchestrator node serverID.
