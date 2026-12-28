@@ -747,7 +747,8 @@ runbook: [Rollout retrying](cluster-upgrades.md#rollout-retrying).
 
 **Fix.** Hold it with `cluster.upgrade.retryFailed: false`, or with
 `aerolvm upgrade stop` while a retry runs. Either hold ends this alert
-about 10 minutes later. Fix the cause, then restart it with the
+about 10 minutes after the running try ends; a stop ends that try at
+once. Fix the cause, then restart it with the
 `aerolvm.io/restart-rollout` annotation, or set `cluster.version` back.
 The runbook above has the steps, with the full `helm upgrade` line.
 

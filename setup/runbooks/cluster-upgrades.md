@@ -101,8 +101,15 @@ rollout finishes, or after you hold it (below).
   that lands just as the operator sends its apply can be restarted once.
   If the rollout runs again, run `aerolvm upgrade stop` again.
 
-Either way, no retry is to come, so this alert ends about 10 minutes
-later. `status.rolloutRetry` keeps the count for when retries start again.
+Either way, no new retry starts, and this alert ends about 10 minutes
+after the running try ends. A stop ends that try at once. With
+`retryFailed` false, a try that already runs goes on until it fails or
+finishes, and the alert stays until then. If no try runs, the alert ends
+about 10 minutes after the change. `status.rolloutRetry` keeps the count
+for when retries start again. If you set `retryFailed` to false while a
+retry is scheduled, and back to true after the time it was due
+(`nextTry`), the operator sends that retry at its next pass, with no new
+wait.
 
 **To restart it** once the cause is fixed, name the rollout id (from
 `status.rollout.id` or the `RolloutHeld` condition) in an annotation:
