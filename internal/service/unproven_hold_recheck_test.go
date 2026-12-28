@@ -28,8 +28,13 @@ type recheckCluster struct {
 	strictIDs   [][]string
 	unconfirmed bool
 	auditErr    error
-	onHint      func()
-	onStrict    func()
+	auditReads  int
+	// auditOtherLifetime answers every record read with a record that
+	// names another lifetime, as a server that ignored the incarnation
+	// would.
+	auditOtherLifetime bool
+	onHint             func()
+	onStrict           func()
 	// onSelf runs on each SelfNodeID call. The close asks for the node id
 	// after it reads the hold and the row again and before it releases, so
 	// a test can land a step there.
@@ -70,8 +75,12 @@ func (c *recheckCluster) AuthoritativePlacementsByIDs(ctx context.Context, ids [
 }
 
 func (c *recheckCluster) AuditACLForSandbox(ctx context.Context, id, incarnationID string) (cluster.AuditACL, bool, error) {
+	c.auditReads++
 	if c.auditErr != nil {
 		return cluster.AuditACL{}, false, c.auditErr
+	}
+	if c.auditOtherLifetime {
+		return cluster.AuditACL{SandboxID: id, IncarnationID: "inc-other"}, true, nil
 	}
 	return c.deletedLifecycleCluster.AuditACLForSandbox(ctx, id, incarnationID)
 }
@@ -155,7 +164,9 @@ func TestRecheckUnprovenHoldsOutcomes(t *testing.T) {
 		{name: "placed here, same lifetime", hint: ptr(here), strict: ptr(here), wantClosed: true, wantHint: 1, wantStrict: 1},
 		{name: "placed elsewhere", hint: ptr(copyOf(id, "node-z", "inc-"+id)), strict: ptr(copyOf(id, "node-z", "inc-"+id)), wantHint: 1},
 		{name: "placed here, another lifetime", hint: ptr(copyOf(id, "self", "inc-later")), strict: ptr(copyOf(id, "self", "inc-later")), wantHint: 1},
-		{name: "a delete record for this lifetime", deleted: true, wantHint: 1},
+		// The hold stays open; the copy is stopped after one strict read
+		// (#2272, TestStopDeletedUnprovenCopiesOutcomes).
+		{name: "a delete record for this lifetime", deleted: true, wantHint: 1, wantStrict: 1},
 		{name: "no placement", wantHint: 1},
 		{name: "the hint read fails", hintFails: true, strict: ptr(here), wantHint: 1, wantFailure: true},
 		{name: "the strict read fails", hint: ptr(here), strictErr: errors.New("no leader"), wantHint: 1, wantStrict: 1, wantFailure: true},
