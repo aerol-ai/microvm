@@ -659,7 +659,7 @@ func TestK8sVerifyFailures(t *testing.T) {
 const (
 	k8sClusterPods = `{"items":[
  {"metadata":{"name":"aerolvm-operator-7d9","labels":{"app.kubernetes.io/name":"aerolvm","app.kubernetes.io/instance":"aerolvm","app.kubernetes.io/component":"operator"}},
-  "spec":{"containers":[{"name":"operator","image":"ghcr.io/aerol-ai/aerolvm-operator:v1"}]},"status":{"podIP":"10.244.1.2"}},
+  "spec":{"serviceAccountName":"aerolvm-operator","containers":[{"name":"operator","image":"ghcr.io/aerol-ai/aerolvm-operator:v1"}]},"status":{"podIP":"10.244.1.2"}},
  {"metadata":{"name":"prod-server-0","labels":{"app.kubernetes.io/name":"aerolvm","aerolvm.io/cluster":"prod","app.kubernetes.io/component":"server"}},
   "spec":{"automountServiceAccountToken":false,"containers":[{"name":"server","image":"ghcr.io/aerol-ai/aerolvm:v1","ports":[{"containerPort":7946}],"securityContext":{"privileged":false}}]},"status":{"podIP":"10.244.1.3"}},
  {"metadata":{"name":"prod-gateway-abc","labels":{"app.kubernetes.io/name":"aerolvm","aerolvm.io/cluster":"prod","app.kubernetes.io/component":"gateway"}},
@@ -719,6 +719,7 @@ func k8sRouteJSON(name, parent, hostnames, conditions string) string {
 // clusterK8s is a clean cluster-mode install behind the bank's Gateway.
 func clusterK8s() *fakeK8s {
 	f := goodK8s()
+	f.roleBindings, f.clusterRoleBindings, f.roles = k8sOperatorBindings, k8sOperatorClusterBindings, k8sOperatorRoles()
 	f.pods, f.workerPods, f.workerPolicy = k8sClusterPods, k8sClusterWorkers, k8sClusterWorkerPolicy
 	f.policies = k8sClusterReleasePolicy
 	f.namespaces = map[string]string{"aerolvm-system": k8sNamespaceLabelled("restricted"), k8sWorkerNS: k8sNamespaceLabelled("privileged")}
@@ -745,7 +746,7 @@ func TestK8sVerifyClusterModePasses(t *testing.T) {
 		}
 	}
 	got := k8sResults(checks)
-	if len(checks) != 18 || got[k8sReleaseNSCheck] == "" || got[k8sRoutesAccepted] == "" || got[k8sLinksPassthrough] == "" {
+	if len(checks) != 19 || got[k8sReleaseNSCheck] == "" || got[k8sRoutesAccepted] == "" || got[k8sLinksPassthrough] == "" {
 		t.Fatalf("%d checks: %+v", len(checks), checks)
 	}
 	for check, want := range map[string]string{

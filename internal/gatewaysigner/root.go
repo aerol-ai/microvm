@@ -20,8 +20,8 @@ import (
 // nor another worker can write, or the root would add nothing: the
 // orchestrator could hand it a root of its own. So the gateways publish
 // it to a ConfigMap in the customer's cluster, which the chart makes and
-// lets the gateways' account update (the operator's Role covers every
-// ConfigMap there too), and every gateway and worker pod mounts it
+// lets the gateways' account update (the operator's Role may only make it
+// when it is missing, #2463), and every gateway and worker pod mounts it
 // read-only. A pod mounts a ConfigMap of its own namespace only, so the
 // gateways write one in their namespace and one in the workers'. The
 // orchestrator has no access to the customer's cluster, and a worker's

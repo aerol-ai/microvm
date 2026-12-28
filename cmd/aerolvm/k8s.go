@@ -99,7 +99,7 @@ const (
 // pod-mode rules (k8s_podmode.go) take the place of the worker namespace's
 // privileged label and the worker egress policy in a pod-mode install.
 var k8sVerifyRules = []string{
-	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleSignerRights, k8sRuleCellLink, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
+	k8sRuleFound, k8sRuleSigned, k8sRuleNoHostMounts, k8sRuleNoAPI, k8sRuleOperatorRights, k8sRuleSignerRights, k8sRuleCellLink, k8sRuleNoDNSToken, k8sRulePrivileged, k8sRulePrivilegeMode, k8sRuleRuntimes,
 	k8sRuleWorkerNS, k8sRulePodWorkerNS, k8sRuleReleaseNS, k8sRuleEgress, k8sRuleSandboxNS, k8sRulePodRights, k8sRuleSandboxPolicy,
 	k8sRuleGatewayPolicy, k8sRuleCrossGateway, k8sRuleRuntimeClasses, k8sRuleIngress, k8sRuleServerIngress, k8sRuleIMDS, k8sRoutesAccepted,
 	k8sLinksPassthrough, k8sRuleEdgeDNS, k8sRuleEdgeCert, k8sRuleEdgeChain, k8sRuleEdgeChallenge, k8sRuleProbe,
@@ -675,6 +675,7 @@ func k8sVerify(ctx context.Context, env k8sEnv, o k8sVerifyOptions) []k8sCheck {
 	}
 	checks = append(checks, k8sImagesSigned(ctx, env, pods, o.skipSignatures))
 	checks = append(checks, k8sNoHostMounts(pods), k8sNoAPIRights(pods, o.namespace))
+	checks = append(checks, k8sOperatorRights(ctx, env, pods, o.namespace)...)
 	checks = append(checks, k8sSignerRights(ctx, env, pods)...)
 	checks = append(checks, k8sCellLink(ctx, env, pods, o)...)
 	checks = append(checks, k8sNoDNSToken(pods))

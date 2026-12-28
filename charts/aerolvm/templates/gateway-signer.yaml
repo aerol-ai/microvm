@@ -35,10 +35,11 @@ type: Opaque
 # namespace since a pod mounts only its own namespace's, and takes only
 # what that root signed. Helm writes no data: an upgrade keeps what the
 # gateways wrote, and the keep policy leaves it on uninstall. The gateways'
-# Role below may update it, and so may the operator's, which covers every
-# ConfigMap in both namespaces; a worker's account may not. A signer
-# gateway writes its root back over anything else it finds here, and that
-# pages (SandboxdGatewayRootChanged).
+# Role below may update it. The operator's may only make it when it is
+# missing: it updates its own ConfigMaps alone, by name (#2463). A
+# worker's account may not write it. A signer gateway writes its root back
+# over anything else it finds here, and that pages
+# (SandboxdGatewayRootChanged).
 apiVersion: v1
 kind: ConfigMap
 metadata:
