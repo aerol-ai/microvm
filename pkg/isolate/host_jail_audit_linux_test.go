@@ -12,11 +12,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/hostproc"
+	"golang.org/x/sys/unix"
 )
 
 // auditPassEnv turns TestJailedWorkerdAuditPass on. It reads the kernel
@@ -37,26 +37,34 @@ var auditFields = regexp.MustCompile(`\b(uid|syscall|code)=(\S+)`)
 // readSeccompAudit answers the seccomp audit records in the kernel log
 // (/dev/kmsg) after sequence number after, and the last sequence number
 // it read. Each kmsg read is one record: "prio,seq,usec,flags;message".
+//
+// It reads the fd with raw syscalls, not an *os.File: Go registers a
+// non-blocking character device with its poller, and then a Read at the
+// end of the log waits for the next record instead of answering EAGAIN,
+// so the loop would never end (CI run 52354451266).
 func readSeccompAudit(t *testing.T, after uint64) ([]auditRecord, uint64) {
 	t.Helper()
-	f, err := os.OpenFile("/dev/kmsg", os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	fd, err := unix.Open("/dev/kmsg", unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("the kernel log: %v", err)
 	}
-	defer f.Close()
+	defer unix.Close(fd)
 	last := after
 	var out []auditRecord
 	buf := make([]byte, 16<<10)
 	for {
-		n, err := f.Read(buf)
-		if errors.Is(err, syscall.EAGAIN) {
+		n, err := unix.Read(fd, buf)
+		if errors.Is(err, unix.EAGAIN) {
 			return out, last
 		}
-		if errors.Is(err, syscall.EPIPE) {
-			continue // records overwritten under the reader: go on with the next
+		if errors.Is(err, unix.EPIPE) || errors.Is(err, unix.EINTR) {
+			continue // records overwritten under the reader, or a signal: go on
 		}
 		if err != nil {
 			t.Fatalf("read the kernel log: %v", err)
+		}
+		if n <= 0 {
+			return out, last
 		}
 		head, msg, ok := strings.Cut(string(buf[:n]), ";")
 		fields := strings.Split(head, ",")
