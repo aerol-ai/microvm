@@ -445,6 +445,9 @@ var supportEventReasons = supportWords(
 	// CRD from a newer release.
 	"CRDKept",
 	"PrePull", "PrePullFailing", "PrePullRefused", "PrePullSkipped", "Rollback", "Upgrade",
+	// A stopped or failed rollout held, retried or restarted (upgrade_hold.go).
+	"RollbackNotStarted", "RolloutFailed", "RolloutRestartFailed", "RolloutRestartRefused", "RolloutRestarted",
+	"RolloutRetry", "RolloutRetryScheduled", "RolloutStopped",
 	"UpgradeIsRemote", "UpgradeNotStarted", "UpgradePrepare", "UpgradePrepared", "UpgradePrepareSkipped",
 	"Upgrading", "VersionBehind", "VersionWaits",
 	// The orchestrator sub-CA's renewal (subca_renewal.go).

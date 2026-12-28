@@ -814,6 +814,15 @@ cluster:
   # The AerolVM release the cluster runs. Empty: the chart's appVersion.
   # Changing it upgrades the cluster in order; setting it back rolls back.
   version: ""
+  # What the operator does when its rollout to version fails. A rollout a
+  # person stopped (aerolvm upgrade stop) always stays stopped.
+  upgrade:
+    # true: retry a failed rollout after 1 minute, then 2, 4 and so on, up
+    # to 30 minutes between tries, with no limit on how many. false: leave
+    # it failed until a person restarts it, with
+    #   kubectl annotate aerolcluster <name> aerolvm.io/restart-rollout=<id>
+    # (the id is in status.rollout), or sets version back.
+    retryFailed: true
   # This cluster's number, 1 to 255, in every new sandbox ID (C12).
   cell: 1
   # This cell as one of several (C16; docs: Many cells). The SDKs reach a

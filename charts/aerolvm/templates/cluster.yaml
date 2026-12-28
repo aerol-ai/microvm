@@ -360,6 +360,10 @@ metadata:
   {{- end }}
 spec:
   version: {{ .Values.cluster.version | default .Chart.AppVersion | quote }}
+  {{- /* dig: values kept from an older release (--reuse-values) have no
+  cluster.upgrade, and unset is true. */}}
+  upgrade:
+    retryFailed: {{ dig "upgrade" "retryFailed" true .Values.cluster }}
   cell: {{ .Values.cluster.cell }}
   zones:
     {{- toYaml .Values.cluster.zones | nindent 4 }}

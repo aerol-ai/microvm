@@ -95,6 +95,15 @@ var (
 		Name: "aerolvm_enrollment_credential_created_seconds",
 		Help: "When the remote cell's enrollment credential was made, in Unix seconds, as the cell says; absent when the cell does not say (#2300).",
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// status.rolloutRetry.attempts (upgrade_hold.go, #2385), labelled like
+	// the sub-CA's. A rollout that keeps failing flips failed, staging,
+	// running and failed again at each retry, so an alert on the failed
+	// state resolves at every retry; this count only grows until the
+	// rollout ends, so SandboxdRolloutRetrying stays firing.
+	rolloutRetries = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_operator_rollout_retries",
+		Help: "Retries the operator has sent for its own failed rollout, which is still not done (spec.upgrade.retryFailed). Absent when it retries none.",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
 	// One per AerolVM CRD (crd_release.go).
 	crdsBehind = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "aerolvm_operator_crd_behind",
@@ -105,5 +114,5 @@ var (
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
-		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter, crdsBehind, credentialExpires, credentialCreated)
+		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries)
 }

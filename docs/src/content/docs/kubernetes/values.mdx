@@ -181,6 +181,7 @@ Everything under `cluster` applies when `mode: cluster`.
 | `cluster.workerNamespace` | Where worker pods run. Must not be the release namespace. | `aerolvm-workers` |
 | `cluster.createWorkerNamespace` | Make the worker namespace and label it `privileged`. Set `false` to make and label it yourself. | `true` |
 | `cluster.version` | The AerolVM release every node runs. Change it to [upgrade](/kubernetes/operations/#upgrade); set it back to roll back. Keep it equal to `image.tag` if you pin either. | The chart's `appVersion` |
+| `cluster.upgrade.retryFailed` | What the operator does when its upgrade fails. `true`: it tries again after 1 minute, then 2, 4 and so on, up to 30 minutes between tries. `false`: the upgrade stays failed until you [restart it](/kubernetes/operations/#stop-retry-and-restart-an-upgrade) or set `cluster.version` back. An upgrade you stopped with `aerolvm upgrade stop` always stays stopped. | `true` |
 | `cluster.zones` | The zones to spread over. Servers go one per zone. | none (required) |
 | `cluster.servers.count` | 3 or 5. 1 only for a trial (`cluster.orchestrator.controlOnly.trial`). | `3` |
 | `cluster.servers.storage` | Each server's disk: `size` and `storageClassName` (`WaitForFirstConsumer`). For a busy cluster (about 1,000 creates a second), use a fast class: on EKS, gp3 with 16,000 IOPS and 1,000 MB/s. | `20Gi`, the default class |

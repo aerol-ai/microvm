@@ -11,7 +11,7 @@ import (
 )
 
 // TestRolloutAlertRules lints the rollout alert group
-// (plans/kubectl-style-cluster-ops.md §10.1): the eight alerts exist with
+// (plans/kubectl-style-cluster-ops.md §10.1): the nine alerts exist with
 // their severities, every rule is complete, every metric it queries is
 // registered in the Go tree, labels are the positional key an expvar map
 // exports, and every runbook_url lands on a heading of
@@ -38,6 +38,7 @@ func TestRolloutAlertRules(t *testing.T) {
 	}
 	want := map[string]string{
 		"SandboxdRolloutFailed":               "critical",
+		"SandboxdRolloutRetrying":             "critical",
 		"SandboxdRolloutStuck":                "warning",
 		"SandboxdRolloutNodeWaiting":          "warning",
 		"SandboxdMemberBelowActiveVersion":    "warning",
@@ -47,6 +48,11 @@ func TestRolloutAlertRules(t *testing.T) {
 		"SandboxdAgentVersionGatesHeldByCell": "warning",
 	}
 	registered := goMetricLiterals(t, root)
+	// SandboxdRolloutRetrying reads the operator's retry count, which
+	// TestKubernetesChartOperatorMetricsRegistered finds in operator/.
+	for _, name := range operatorMetrics {
+		registered[name] = true
+	}
 	metricRE := regexp.MustCompile(`aerolvm_[a-z0-9_]+`)
 	labelRE := regexp.MustCompile(`\{([a-z_0-9]+)=`)
 	const runbookURL = "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#"
@@ -97,4 +103,14 @@ func TestRolloutAlertRules(t *testing.T) {
 // no link fires neither. It needs promtool, and go-tests CI requires it.
 func TestAgentVersionGateStuckOffAlertFires(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-agent-version-gate.test.yaml")
+}
+
+// TestRolloutRetryingAlertFires runs promtool's unit tests for
+// SandboxdRolloutRetrying (testdata/sandboxd-rollout-retrying.test.yaml),
+// on the setup rules and on the chart's copy. The operator's third retry
+// of its failed rollout pages; a failed scrape and an operator restart
+// do not end the page or send another; two retries and a rollout that
+// finishes never page. It needs promtool, and go-tests CI requires it.
+func TestRolloutRetryingAlertFires(t *testing.T) {
+	promtoolOnSetupAndChart(t, "sandboxd-rollout-retrying.test.yaml")
 }
