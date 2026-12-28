@@ -194,6 +194,9 @@ need() { command -v "$1" >/dev/null || die "needs $1 on PATH"; }
 # up, not by this run's environment.
 install_mode="${BYOC_LAB_INSTALL:-default}"
 case "$install_mode" in default | pod) ;; *) die "BYOC_LAB_INSTALL is default or pod, got $install_mode" ;; esac
+# Here, not at root_wait: "4m" would stop up in bash's arithmetic, after
+# both cells were made.
+[[ "$root_wait_max" =~ ^[1-9][0-9]*$ ]] || die "BYOC_LAB_ROOT_WAIT is a whole number of seconds, got $root_wait_max"
 b_mode() { cat "$sd/install-mode" 2>/dev/null || echo default; }
 # B's sandbox pods in pod mode (podMode.sandboxNamespace, the chart's default).
 SNS=aerolvm-sandboxes
@@ -1024,29 +1027,46 @@ up() {
 # seconds that took: the window a new cell's admin sees after the first
 # API token. A node that does not get there within root_wait_max seconds
 # is a FAIL that names it, with the two values it last showed.
+#
+# Each poll asks every node again: a pod that restarts after it was ready
+# starts with an empty root again. A poll passes only when every node it
+# lists is ready and it lists as many nodes as the most any poll listed:
+# b_nodes swallows kubectl's errors, so one short list (no workers in it)
+# must not pass on the gateways alone. A node's NOTE comes once, the first
+# time it is ready. The cap holds inside a poll too: a poll still asking
+# when the time is up ends there and does not count.
 root_wait() {
-  local t0=$SECONDS end=$((SECONDS + root_wait_max)) p pod state ready="" left
+  local t0=$SECONDS end=$((SECONDS + root_wait_max)) p pod state noted=" " left listed most=0 why=""
   while :; do
-    left=""
+    left="" listed=0
     for p in $(b_nodes); do
+      if ((SECONDS >= end)); then
+        why="${why:- the time ran out before a poll asked every B node}"
+        break 2
+      fi
       p="${p#b:}" pod="${p#*/}"
-      [[ " $ready " == *" $pod "* ]] && continue
+      listed=$((listed + 1))
       state="$(pod_vars "${p%%/*}" "$pod" | root_ready 2>/dev/null || true)"
-      if [[ "$state" == yes ]]; then
-        ready="$ready $pod"
-        note "up: $pod pins the gateways' root and has its identity file answer, $((SECONDS - t0)) s after the first API token"
-      else
+      if [[ "$state" != yes ]]; then
         left="$left $pod (${state:-no expvar answer})"
+      elif [[ "$noted" != *" $pod "* ]]; then
+        noted="$noted$pod "
+        note "up: $pod pins the gateways' root and has its identity file answer, $((SECONDS - t0)) s after the first API token"
       fi
     done
-    if [[ -n "$ready" && -z "$left" ]] || ((SECONDS >= end)); then break; fi
+    ((listed > most)) && most=$listed
+    if ((listed > 0 && listed == most)) && [[ -z "$left" ]]; then
+      step 0 "up: every B node pins the gateways' root and has its identity file answer, $((SECONDS - t0)) s after the first API token"
+      return 0
+    fi
+    why="$left"
+    if [[ -z "$why" ]] && ((most > 0)); then
+      why=" the last poll listed $listed of the $most B nodes"
+    fi
+    ((SECONDS >= end)) && break
     sleep 5
   done
-  if [[ -z "$ready" || -n "$left" ]]; then
-    step 1 "up: every B node pins the gateways' root and has its identity file answer within $root_wait_max s" "not yet:${left:- no B node found}"
-    return 0
-  fi
-  step 0 "up: every B node pins the gateways' root and has its identity file answer, $((SECONDS - t0)) s after the first API token"
+  step 1 "up: every B node pins the gateways' root and has its identity file answer within $root_wait_max s" "not yet:${why:- no B node found}"
 }
 
 # root_ready: a B node's expvar JSON on stdin. Prints yes when the node
@@ -1327,13 +1347,18 @@ check_members() {
 # MaxRetryAfterMs 30000, sdk/go/internal/apiclient/client.go). A B node
 # answers so before it can check the API token (root_wait, #2451); a 503
 # is a refusal before any work, so a second send makes no second sandbox.
-# Each retry is a NOTE on stderr: $(create) gets only the id.
+# Each retry is a NOTE on stderr: $(create) gets only the id. Each create
+# has one Idempotency-Key, the same on its retries, as the SDKs send it
+# (newIdempotencyKey in sdk/go/internal/apiclient/idempotency.go): should
+# a send the client saw fail have made the sandbox, its retry gets that
+# sandbox back, not a second one.
 create() {
-  local port out="" code after retry
+  local port out="" code after retry key
+  key="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
   for retry in 0 1 2 3; do
     port="$(reach b)" || break
     : >"$sd/create-headers"
-    out="$(curl -s -D "$sd/create-headers" -w '\n%{http_code}' --max-time "${api_max:-120}" -H "@$sd/auth-b" -H 'Content-Type: application/json' \
+    out="$(curl -s -D "$sd/create-headers" -w '\n%{http_code}' --max-time "${api_max:-120}" -H "@$sd/auth-b" -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
       -X POST "http://127.0.0.1:$port/v1/sandboxes" -d '{"image":"'"$sandbox_image"'","runtime":"docker","container_command":["sleep","36000"]'"${1:-}"'}' || true)"
     code="${out##*$'\n'}" out="${out%$'\n'*}"
     after="$(retry_after "$sd/create-headers" || true)"

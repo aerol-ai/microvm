@@ -39,6 +39,8 @@ func TestByocLabRootReady(t *testing.T) {
 		// The two workers of the failed gate run, at create-exec.
 		{"a worker before its root", `{"aerolvm_gateway_roots": {"pinned": 0}, "aerolvm_identity_waiting": 1}`, "pinned 0, waiting 1"},
 		{"pinned, still waiting", `{"aerolvm_gateway_roots": {"pinned": 1}, "aerolvm_identity_waiting": 1}`, "pinned 1, waiting 1"},
+		// No waiting series is not "waiting 0": the node has not said.
+		{"pinned, no waiting series", `{"aerolvm_gateway_roots": {"pinned": 1}}`, "pinned 1, waiting none"},
 		{"the wait over, no root", `{"aerolvm_gateway_roots": {"pinned": 0}, "aerolvm_identity_waiting": 0}`, "pinned 0, waiting 0"},
 		{"no key read yet", `{"aerolvm_gateway_roots": {}, "aerolvm_identity_waiting": 0}`, "pinned none, waiting 0"},
 		{"neither series", `{"memstats": {}}`, "pinned none, waiting none"},
@@ -52,17 +54,27 @@ func TestByocLabRootReady(t *testing.T) {
 	}
 }
 
-// rootWaitStubs: b_nodes lists $nodes; pod_vars prints the next line of
+// rootWaitStubs: b_nodes lists $nodes, or for its n-th call the pods in
+// $sd/list-<n> when that file is there (kubectl's errors, which b_nodes
+// swallows, give a short list); pod_vars prints the next line of
 // $sd/vars-<pod> (its last line once they run out, nothing when there is
-// no file) and counts the calls in $sd/vars-<pod>.n; sleep adds its
-// seconds to SECONDS and to $sd/slept.
+// no file), counts the calls in $sd/vars-<pod>.n, and first really sleeps
+// $sd/slow seconds when that file is there; sleep adds its seconds to
+// SECONDS and to $sd/slept.
 const rootWaitStubs = `
 nodes="$2"
-b_nodes() { local p; for p in $nodes; do echo "b:$p"; done; }
+b_nodes() {
+  local p n
+  n=$(( $(cat "$sd/lists" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" >"$sd/lists"
+  if [[ -e "$sd/list-$n" ]]; then cat "$sd/list-$n"; return 0; fi
+  for p in $nodes; do echo "b:$p"; done
+}
 pod_vars() {
   local f="$sd/vars-$2" n
   n=$(( $(cat "$f.n" 2>/dev/null || echo 0) + 1 ))
   echo "$n" >"$f.n"
+  [[ ! -e "$sd/slow" ]] || command sleep "$(cat "$sd/slow")"
   [[ -e "$f" ]] || return 0
   if [[ -n "$(sed -n "${n}p" "$f")" ]]; then sed -n "${n}p" "$f"; else tail -n 1 "$f"; fi
 }
@@ -77,48 +89,114 @@ func TestByocLabRootWait(t *testing.T) {
 		notYet   = `{"aerolvm_gateway_roots": {"pinned": 0}, "aerolvm_identity_waiting": 1}`
 		allNodes = "aerolvm-system/gw-1 aerolvm-workers/wk-1 aerolvm-workers/wk-2"
 	)
+	// gwOnly is a poll whose kubectl call for the workers failed.
+	const gwOnly = "b:aerolvm-system/gw-1\n"
+	shortFrom2 := map[int]string{}
+	for n := 2; n <= 60; n++ {
+		shortFrom2[n] = gwOnly
+	}
 	for _, tc := range []struct {
 		name  string
 		max   string // BYOC_LAB_ROOT_WAIT; empty for the default
 		nodes string
+		lists map[int]string      // b_nodes call: the pods it lists, when not nodes
 		vars  map[string][]string // pod: its answers, one per poll
+		slow  string              // seconds each pod_vars really takes
 		pass  bool
 		// want matches the PASS or FAIL line. SECONDS counts whole
 		// seconds of the real clock too, so a second may be added.
 		want  string
 		polls map[string]int // pod: pod_vars calls
+		notes int            // NOTE lines; for a PASS, one per node
+		// maxSlept bounds the seconds root_wait slept: its cap, plus the
+		// one poll that may start just before it.
+		maxSlept int
 	}{
 		{
 			name: "every node at once", nodes: allNodes, pass: true,
-			vars: map[string][]string{"gw-1": {ready}, "wk-1": {ready}, "wk-2": {ready}},
-			want: `^PASS up: every B node pins the gateways' root and has its identity file answer, [01] s after the first API token$`,
-			// A node that is ready is not asked again.
+			vars:  map[string][]string{"gw-1": {ready}, "wk-1": {ready}, "wk-2": {ready}},
+			want:  `^PASS up: every B node pins the gateways' root and has its identity file answer, [01] s after the first API token$`,
 			polls: map[string]int{"gw-1": 1, "wk-1": 1, "wk-2": 1},
 		},
 		{
 			name: "a worker pins on the third poll", nodes: allNodes, pass: true,
-			vars:  map[string][]string{"gw-1": {ready}, "wk-1": {ready}, "wk-2": {notYet, notYet, ready}},
+			vars: map[string][]string{"gw-1": {ready}, "wk-1": {ready}, "wk-2": {notYet, notYet, ready}},
+			want: `^PASS up: every B node pins the gateways' root and has its identity file answer, 1[01] s after the first API token$`,
+			// Every poll asks every node again, the ready ones too.
+			polls: map[string]int{"gw-1": 3, "wk-1": 3, "wk-2": 3},
+		},
+		{
+			// A pod that restarts starts with an empty root again. Asked
+			// once, as before, gw-1 would pass at 5 s.
+			name: "a node that was ready restarts", nodes: allNodes, pass: true,
+			vars:  map[string][]string{"gw-1": {ready, notYet, ready}, "wk-1": {notYet, ready}, "wk-2": {ready}},
 			want:  `^PASS up: every B node pins the gateways' root and has its identity file answer, 1[01] s after the first API token$`,
-			polls: map[string]int{"gw-1": 1, "wk-1": 1, "wk-2": 3},
+			polls: map[string]int{"gw-1": 3, "wk-1": 3, "wk-2": 3},
+		},
+		{
+			name: "a node that was ready restarts and stays so", max: "20", nodes: allNodes,
+			vars:     map[string][]string{"gw-1": {ready, notYet}, "wk-1": {notYet, ready}, "wk-2": {ready}},
+			want:     `^FAIL .* within 20 s \| not yet: gw-1 \(pinned 0, waiting 1\)$`,
+			notes:    3,
+			maxSlept: 25,
+		},
+		{
+			// The second poll lists the ready gateway alone: it does not
+			// pass, as it did when a ready node was not asked again.
+			name: "one short list", nodes: allNodes, pass: true,
+			lists: map[int]string{2: gwOnly},
+			vars:  map[string][]string{"gw-1": {ready}, "wk-1": {notYet, ready}, "wk-2": {ready}},
+			want:  `^PASS up: every B node pins the gateways' root and has its identity file answer, 1[01] s after the first API token$`,
+			polls: map[string]int{"gw-1": 3, "wk-1": 2, "wk-2": 2},
+		},
+		{
+			name: "one empty list", nodes: allNodes, pass: true,
+			lists: map[int]string{2: ""},
+			vars:  map[string][]string{"gw-1": {ready}, "wk-1": {notYet, ready}, "wk-2": {ready}},
+			want:  `^PASS up: every B node pins the gateways' root and has its identity file answer, 1[01] s after the first API token$`,
+			polls: map[string]int{"gw-1": 2, "wk-1": 2, "wk-2": 2},
+		},
+		{
+			name: "the list stays short", max: "20", nodes: allNodes,
+			lists:    shortFrom2,
+			vars:     map[string][]string{"gw-1": {ready}, "wk-1": {notYet}, "wk-2": {ready}},
+			want:     `^FAIL .* within 20 s \| not yet: the last poll listed 1 of the 3 B nodes$`,
+			notes:    2,
+			maxSlept: 25,
 		},
 		{
 			name: "a worker never pins", max: "20", nodes: allNodes,
-			vars: map[string][]string{"gw-1": {ready}, "wk-1": {ready}, "wk-2": {notYet}},
-			want: `^FAIL up: every B node pins the gateways' root and has its identity file answer within 20 s \| not yet: wk-2 \(pinned 0, waiting 1\)$`,
+			vars:     map[string][]string{"gw-1": {ready}, "wk-1": {ready}, "wk-2": {notYet}},
+			want:     `^FAIL up: every B node pins the gateways' root and has its identity file answer within 20 s \| not yet: wk-2 \(pinned 0, waiting 1\)$`,
+			notes:    2,
+			maxSlept: 25,
 		},
 		{
 			name: "the default cap is 240 s", nodes: allNodes,
-			vars: map[string][]string{"gw-1": {ready}, "wk-1": {ready}, "wk-2": {notYet}},
-			want: `^FAIL up: every B node pins the gateways' root and has its identity file answer within 240 s \| not yet: wk-2 \(pinned 0, waiting 1\)$`,
+			vars:     map[string][]string{"gw-1": {ready}, "wk-1": {ready}, "wk-2": {notYet}},
+			want:     `^FAIL up: every B node pins the gateways' root and has its identity file answer within 240 s \| not yet: wk-2 \(pinned 0, waiting 1\)$`,
+			notes:    2,
+			maxSlept: 245,
 		},
 		{
 			name: "a node with no expvar answer", max: "10", nodes: allNodes,
-			vars: map[string][]string{"gw-1": {ready}, "wk-2": {ready}},
-			want: `^FAIL .* within 10 s \| not yet: wk-1 \(no expvar answer\)$`,
+			vars:     map[string][]string{"gw-1": {ready}, "wk-2": {ready}},
+			want:     `^FAIL .* within 10 s \| not yet: wk-1 \(no expvar answer\)$`,
+			notes:    2,
+			maxSlept: 15,
 		},
 		{
 			name: "no B node", max: "10", nodes: "",
-			want: `^FAIL .* within 10 s \| not yet: no B node found$`,
+			want:     `^FAIL .* within 10 s \| not yet: no B node found$`,
+			maxSlept: 15,
+		},
+		{
+			// Each pod takes a real second, so the time is up before the
+			// first poll asks wk-2: the poll ends there and does not count.
+			name: "the cap ends a poll", max: "2", nodes: allNodes, slow: "1",
+			vars:  map[string][]string{"gw-1": {notYet}, "wk-1": {notYet}, "wk-2": {ready}},
+			want:  `^FAIL .* within 2 s \| not yet: the time ran out before a poll asked every B node$`,
+			polls: map[string]int{"gw-1": 1, "wk-2": 0},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -128,8 +206,18 @@ func TestByocLabRootWait(t *testing.T) {
 			}
 			env, _ := byocLabEnv(t, extra...)
 			sd := t.TempDir()
+			files := map[string]string{}
 			for pod, answers := range tc.vars {
-				if err := os.WriteFile(filepath.Join(sd, "vars-"+pod), []byte(strings.Join(answers, "\n")+"\n"), 0o644); err != nil {
+				files["vars-"+pod] = strings.Join(answers, "\n") + "\n"
+			}
+			for n, pods := range tc.lists {
+				files["list-"+strconv.Itoa(n)] = pods
+			}
+			if tc.slow != "" {
+				files["slow"] = tc.slow
+			}
+			for name, v := range files {
+				if err := os.WriteFile(filepath.Join(sd, name), []byte(v), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -154,15 +242,31 @@ func TestByocLabRootWait(t *testing.T) {
 				t.Errorf("want %s:\n%s", wantFailed, out)
 			}
 			for pod, want := range tc.polls {
-				n, _ := strconv.Atoi(strings.TrimSpace(readLog(t, filepath.Join(sd, "vars-"+pod+".n"))))
+				// No file: pod_vars never asked the pod.
+				raw, _ := os.ReadFile(filepath.Join(sd, "vars-"+pod+".n"))
+				n, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
 				if n != want {
 					t.Errorf("pod_vars asked %s %d times, want %d", pod, n, want)
 				}
 			}
+			// Each node that got there is one NOTE with its own seconds,
+			// however many polls found it ready.
+			notes := tc.notes
 			if tc.pass {
-				// Each node that got there is a NOTE with its own seconds.
-				if got := strings.Count(report, "NOTE up: "); got != len(tc.vars) {
-					t.Errorf("%d NOTE lines, want one per node (%d):\n%s", got, len(tc.vars), report)
+				notes = len(tc.vars)
+			}
+			if got := strings.Count(report, "NOTE up: "); got != notes {
+				t.Errorf("%d NOTE lines, want %d:\n%s", got, notes, report)
+			}
+			if tc.maxSlept > 0 {
+				raw, _ := os.ReadFile(filepath.Join(sd, "slept"))
+				slept := 0
+				for _, s := range strings.Fields(string(raw)) {
+					v, _ := strconv.Atoi(s)
+					slept += v
+				}
+				if slept > tc.maxSlept {
+					t.Errorf("root_wait slept %d s, want %d at most", slept, tc.maxSlept)
 				}
 			}
 		})
@@ -180,15 +284,48 @@ func TestByocLabUpWaitsForTheRoot(t *testing.T) {
 	}
 }
 
+// BYOC_LAB_ROOT_WAIT is checked when lab.sh starts, as BYOC_LAB_INSTALL
+// is: "4m" stopped up in bash's arithmetic at root_wait, after both cells
+// were made.
+func TestByocLabRootWaitSetting(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		ok    bool
+	}{
+		{"90", true}, {"1", true}, {"4m", false}, {"0", false}, {"-5", false}, {"060", false}, {"1.5", false}, {"", true},
+	} {
+		t.Run("BYOC_LAB_ROOT_WAIT="+tc.value, func(t *testing.T) {
+			env, _ := byocLabEnv(t, "BYOC_LAB_ROOT_WAIT="+tc.value)
+			out, code := byocLab(t, env, t.TempDir(), `echo "max=$root_wait_max"`)
+			want := "lab.sh: BYOC_LAB_ROOT_WAIT is a whole number of seconds, got " + tc.value
+			if tc.ok {
+				if code != 0 || strings.Contains(out, "BYOC_LAB_ROOT_WAIT is") {
+					t.Fatalf("exit %d:\n%s", code, out)
+				}
+				return
+			}
+			if code == 0 || !strings.Contains(out, want) {
+				t.Fatalf("exit %d, want a refusal %q:\n%s", code, want, out)
+			}
+		})
+	}
+}
+
 // createStubs: reach gives a port; curl answers from $sd/resp-<n>.code,
 // .hdr and .body for its n-th call (counted in $sd/calls), writing the
-// headers where -D asks, and answers nothing (000) past the last; sleep
-// writes its seconds to $sd/slept.
+// headers where -D asks and each call's Idempotency-Key to $sd/keys, and
+// answers nothing (000) past the last; sleep writes its seconds to
+// $sd/slept.
 const createStubs = `
 reach() { echo 1; }
 curl() {
-  local hf="" n
-  while (($#)); do [[ "$1" == -D ]] && hf="$2"; shift; done
+  local hf="" n key=none
+  while (($#)); do
+    [[ "$1" == -D ]] && hf="$2"
+    [[ "$1" == -H && "$2" == "Idempotency-Key: "* ]] && key="${2#Idempotency-Key: }"
+    shift
+  done
+  echo "$key" >>"$sd/keys"
   n=$(( $(cat "$sd/calls" 2>/dev/null || echo 0) + 1 ))
   echo "$n" >"$sd/calls"
   [[ -e "$sd/resp-$n.code" ]] || { printf '\n000'; return 7; }
@@ -271,6 +408,39 @@ func TestByocLabCreateRetries503(t *testing.T) {
 			if got := strings.Count(report, "NOTE create: 503 with Retry-After "); got != tc.retries {
 				t.Errorf("%d retry NOTEs, want %d:\n%s", got, tc.retries, report)
 			}
+			// One Idempotency-Key, 128 random bits in hex as the SDKs
+			// make it, on every send of this create.
+			keys := strings.Fields(readLog(t, filepath.Join(sd, "keys")))
+			if len(keys) != tc.calls || !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(keys[0]) {
+				t.Fatalf("Idempotency-Keys %q, want one 32-hex key on each of %d sends", keys, tc.calls)
+			}
+			for _, k := range keys[1:] {
+				if k != keys[0] {
+					t.Errorf("a retry changed the Idempotency-Key: %q", keys)
+				}
+			}
 		})
+	}
+}
+
+// Each create has a key of its own: two creates are two sandboxes.
+func TestByocLabCreatesHaveTheirOwnKey(t *testing.T) {
+	env, _ := byocLabEnv(t)
+	sd := t.TempDir()
+	for _, n := range []string{"1", "2"} {
+		for ext, v := range map[string]string{"code": "201", "hdr": "HTTP/1.1 201 X\r\n\r\n", "body": `{"id":"sbx-` + n + `"}`} {
+			if err := os.WriteFile(filepath.Join(sd, "resp-"+n+"."+ext), []byte(v), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	body := strings.Replace(createStubs, `id="$(create)" || rc=$?`, `id="$(create)" || rc=$?; id="$id $(create)" || rc=$?`, 1)
+	out, code := byocLab(t, env, sd, body)
+	if code != 0 || !strings.Contains(out, "rc=0 id=sbx-1 sbx-2.") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	keys := strings.Fields(readLog(t, filepath.Join(sd, "keys")))
+	if len(keys) != 2 || keys[0] == keys[1] {
+		t.Fatalf("Idempotency-Keys %q, want two different keys", keys)
 	}
 }
