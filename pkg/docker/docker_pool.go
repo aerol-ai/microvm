@@ -304,6 +304,7 @@ func (c *Client) parkContainer(ctx context.Context, slotID string, key dockerpoo
 		hostConfig["NetworkMode"] = c.network
 	}
 	setSandboxIPv6Off(hostConfig, c.network)
+	c.setSandboxDNS(hostConfig)
 	if ociRuntime != "" {
 		hostConfig["Runtime"] = ociRuntime
 	}
