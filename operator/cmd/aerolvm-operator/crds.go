@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -38,7 +39,8 @@ import (
 // (plans/managed-sandbox-plane.md Phase 5 item 2, ER19 and ER20). So a CRD
 // from a newer release is kept: an older chart's copy, or one that names
 // no release, never replaces it (controller.CRDMayReplace). The hook then
-// writes a Warning event about the CRD (warnKept) and still exits 0, so
+// writes a Warning event about the CRD (warnKept), marks the CRD with this
+// chart's release and the time (markKept), and still exits 0, so
 // the older cell's upgrade goes on: the newer CRD's fields are additive,
 // and an older operator never writes them.
 func applyCRDs(ctx context.Context, c client.Client, dir string, out io.Writer) error {
@@ -96,6 +98,7 @@ func applyCRDs(ctx context.Context, c client.Client, dir string, out io.Writer) 
 			msg := keptMessage(kept, crd)
 			fmt.Fprintln(out, msg)
 			warnKept(ctx, c, kept, msg, out)
+			markKept(ctx, c, crd, out)
 		default:
 			fmt.Fprintf(out, "updated %s\n", crd.Name)
 		}
@@ -143,6 +146,39 @@ func warnKept(ctx context.Context, c client.Client, crd *apiextensionsv1.CustomR
 	if err := c.Create(ctx, ev); err != nil {
 		fmt.Fprintf(out, "could not write the Warning event: %v\n", err)
 	}
+}
+
+// markKept writes the lasting mark of a keep on the kept CRD
+// (v1.AnnotationKeptOver): want's release, and now. The event and the
+// hook's log are gone within the hour, and the AerolVMCRDsBehind alert
+// fires only for a CRD older than an operator, not for an older operator
+// under a newer CRD (#2075). Only the two annotations change: the kept
+// CRD's spec and its own release stay. Best effort, as the event is: the
+// keep is already the safe outcome, so a failed write is said in the
+// output and the upgrade goes on.
+func markKept(ctx context.Context, c client.Client, want apiextensionsv1.CustomResourceDefinition, out io.Writer) {
+	release := want.Annotations[v1.AnnotationRelease]
+	if release == "" {
+		release = "none"
+	}
+	at := time.Now().UTC().Format(time.RFC3339)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var have apiextensionsv1.CustomResourceDefinition
+		if err := c.Get(ctx, client.ObjectKey{Name: want.Name}, &have); err != nil {
+			return err
+		}
+		if have.Annotations == nil {
+			have.Annotations = map[string]string{}
+		}
+		have.Annotations[v1.AnnotationKeptOver] = release
+		have.Annotations[v1.AnnotationKeptOverAt] = at
+		return c.Update(ctx, &have)
+	})
+	if err != nil {
+		fmt.Fprintf(out, "could not mark %s as kept (%s): %v\n", want.Name, v1.AnnotationKeptOver, err)
+		return
+	}
+	fmt.Fprintf(out, "marked %s: %s=%s, %s=%s\n", want.Name, v1.AnnotationKeptOver, release, v1.AnnotationKeptOverAt, at)
 }
 
 // crdScheme knows the CustomResourceDefinition and Event types, for

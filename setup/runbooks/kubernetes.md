@@ -520,6 +520,13 @@ writes the newer fields. The events are in the `default` namespace (the
 only one Kubernetes takes an event about a CRD in), and last about an hour:
 `kubectl get events -n default --field-selector reason=CRDKept`, or
 `kubectl describe crd aerolnodes.aerolvm.io`.
+The hook also marks the kept CRD, and the mark stays after the event is
+gone: `aerolvm.io/kept-over` names the older chart's release (`none` when
+its copy names none), and `aerolvm.io/kept-over-at` says when. Each keep
+writes it again; a newer chart's hook leaves it. So it names the last keep:
+`kubectl get crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io -o custom-columns=NAME:.metadata.name,RELEASE:.metadata.annotations.aerolvm\.io/release,KEPT-OVER:.metadata.annotations.aerolvm\.io/kept-over,AT:.metadata.annotations.aerolvm\.io/kept-over-at`.
+Once every install runs the CRDs' release, you can take the mark off:
+`kubectl annotate crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io aerolvm.io/kept-over- aerolvm.io/kept-over-at-`.
 
 ## AerolVMHeadroomLow
 
