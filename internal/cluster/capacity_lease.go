@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/capacity"
@@ -146,6 +147,9 @@ type capacityLeaseCache struct {
 	// pushEpoch names this cache's unreported-load counter in the marks a
 	// pushing node gets back (capacity_push.go). Set once, never changed.
 	pushEpoch string
+	// pushAnswers numbers the answers to pushes (CapacityPushMark.Answer),
+	// from 1.
+	pushAnswers atomic.Uint64
 	// pushSeen is the newest push taken from each pushing node's process
 	// (pushOrder). Guarded by mu.
 	pushSeen map[string]pushPos

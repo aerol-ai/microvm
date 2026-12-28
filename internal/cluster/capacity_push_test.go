@@ -269,6 +269,98 @@ func TestTakePushDropsALatePush(t *testing.T) {
 	}
 }
 
+// TestTakePushDropsALatePushFromAnEarlierProcess is the regression test for
+// #1946 item 3: a node's process sends a push, the node restarts, its new
+// process pushes, and the old process's push reaches the server last. It
+// must not replace the new process's lease: it is older, though its boot is
+// not the current one. It carries an answer from before the restart, and
+// that tells it apart.
+func TestTakePushDropsALatePushFromAnEarlierProcess(t *testing.T) {
+	const node = "w-1"
+	cores := func(c *capacityLeaseCache) int {
+		return c.apply([]Member{{NodeID: node, Alive: true, Role: config.NodeRoleWorker}}, time.Now())[0].Capacity.HostCPUCores
+	}
+	before := pushesFromAnEarlierProcess.Value()
+	c := newCapacityLeaseCache("orch-1", nil, 5*time.Second, nil)
+	// The old process, b-1, pushes twice and is answered.
+	m1 := c.takePush(node, CapacityPush{Snapshot: pushTestSnap(8), Boot: "b-1", Count: 1}, time.Now())
+	m2 := c.takePush(node, CapacityPush{Snapshot: pushTestSnap(8), Mark: m1, Boot: "b-1", Count: 2}, time.Now())
+	if m1.Answer == 0 || m2.Answer <= m1.Answer {
+		t.Fatalf("answers not numbered in order: %d then %d", m1.Answer, m2.Answer)
+	}
+	// Its third push (7 cores, carrying m2) is in flight when the node
+	// restarts. The new process, b-2, pushes.
+	n1 := c.takePush(node, CapacityPush{Snapshot: pushTestSnap(11), Boot: "b-2", Count: 1}, time.Now())
+	if cores(c) != 11 {
+		t.Fatalf("the restarted process's first push: %d cores, want 11", cores(c))
+	}
+	// The old process's push arrives now.
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(7), Mark: m2, Boot: "b-1", Count: 3}, time.Now())
+	if cores(c) != 11 {
+		t.Fatalf("a late push from the old process replaced the lease: %d cores, want 11", cores(c))
+	}
+	if got := pushesFromAnEarlierProcess.Value() - before; got != 1 {
+		t.Fatalf("earlier-process drops counted %d, want 1", got)
+	}
+	// The new process goes on as before.
+	c.takePush(node, CapacityPush{Snapshot: pushTestSnap(12), Mark: n1, Boot: "b-2", Count: 2}, time.Now())
+	if cores(c) != 12 {
+		t.Fatalf("the new process's next push: %d cores, want 12", cores(c))
+	}
+
+	// A late push with no answer to go by (from a process this server never
+	// answered, or another epoch's) is still taken as a restart. Then the
+	// current process loses one push, and the one after is taken.
+	c2 := newCapacityLeaseCache("orch-1", nil, 5*time.Second, nil)
+	// Other nodes' pushes first, so this node's answers are past 1: the
+	// other epoch's answer 1 below would read as older if it counted.
+	for i := range 2 {
+		c2.takePush("other-node", CapacityPush{Snapshot: pushTestSnap(1), Boot: "o-1", Count: uint64(i + 1)}, time.Now())
+	}
+	a1 := c2.takePush(node, CapacityPush{Snapshot: pushTestSnap(11), Boot: "b-2", Count: 1}, time.Now())
+	c2.takePush(node, CapacityPush{Snapshot: pushTestSnap(7), Mark: CapacityPushMark{Epoch: "other-server", Answer: 1}, Boot: "b-1", Count: 9}, time.Now())
+	if cores(c2) != 7 {
+		t.Fatalf("a push with no order to go by: %d cores, want 7 (taken as a restart)", cores(c2))
+	}
+	a2 := c2.takePush(node, CapacityPush{Snapshot: pushTestSnap(12), Mark: a1, Boot: "b-2", Count: 2}, time.Now())
+	if cores(c2) != 7 {
+		t.Fatalf("the push right after: %d cores, want 7 (dropped once)", cores(c2))
+	}
+	c2.takePush(node, CapacityPush{Snapshot: pushTestSnap(13), Mark: a2, Boot: "b-2", Count: 3}, time.Now())
+	if cores(c2) != 13 {
+		t.Fatalf("the current process's next push: %d cores, want 13", cores(c2))
+	}
+}
+
+// TestCapacityPushMarkAnswerOnTheWire: an older node echoes a mark without
+// Answer, which reads as 0 (no order), and a new node echoes it whole.
+func TestCapacityPushMarkAnswerOnTheWire(t *testing.T) {
+	raw, err := json.Marshal(CapacityPush{Mark: CapacityPushMark{Epoch: "e", Seq: 3, Answer: 7}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"answer":7`) {
+		t.Fatalf("mark on the wire: %s", raw)
+	}
+	var old struct {
+		Mark struct {
+			Epoch string `json:"epoch,omitempty"`
+			Seq   uint64 `json:"seq,omitempty"`
+		} `json:"mark"`
+	}
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	echoed, _ := json.Marshal(CapacityPush{Mark: CapacityPushMark{Epoch: old.Mark.Epoch, Seq: old.Mark.Seq}})
+	var back CapacityPush
+	if err := json.Unmarshal(echoed, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Mark.Answer != 0 || back.Mark.Seq != 3 {
+		t.Fatalf("an older node's echo: %+v", back.Mark)
+	}
+}
+
 // TestTakePushOrderAndWriteAreOne is the regression test for BYOC M1
 // review r3: two pushes of one process are in flight at once (the node
 // gave up on the first and sent the next). The newer one arrives right
