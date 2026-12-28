@@ -200,19 +200,16 @@ steps for older builds say.
 15 minutes. The node holds the cell's id, and it takes a server's answer
 only when the answer names that id. The node sends the call to the next
 server, so calls still work while one good server answers. An answer with
-no id has three causes:
+no id has two causes:
 
 - **A server outside the cell's Raft:** an old server that was never
   removed, or a server restored without `sandboxd restore`.
 - **A server rolled back to a build from before cell generation ids**
   (v0.7.x) after the cell took its id. That build stamps no answer.
-- **A node that runs ahead of its servers** in an upgrade between two
-  builds that both have ids. A server answers a route it does not know
-  with `404`, and that answer carries no id. Upgrade the servers before
-  the gateways and workers. `aerolvm upgrade apply` and the Kubernetes
-  operator already do: servers first, then gateways, then workers.
-  [#2223](https://github.com/aerol-ai/microvm/issues/2223) tracks putting
-  the id on those answers too, which ends this cause.
+
+A server in the cell that is ready puts its id on every answer, also on a
+`404` for a route it does not know. So a node that runs ahead of its
+servers in an upgrade is not a cause.
 
 An upgrade from a build before ids does not fire this alert. The cell
 takes its first id only when every server runs a build that stamps it,

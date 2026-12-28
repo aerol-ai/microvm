@@ -122,7 +122,7 @@ func startInternalServer(bindAddr string, ct *ClusterTLS, applyHandler func(cont
 	}
 
 	srv := &http.Server{
-		Handler: mux,
+		Handler: is.withCellGeneration(mux),
 		// Match the public API listener (pkg/daemon/daemon.go): ReadHeaderTimeout
 		// bounds slowloris, IdleTimeout reaps keep-alives between requests.
 		// Do not set ReadTimeout/WriteTimeout — every forwarded exec, log
@@ -147,25 +147,36 @@ func startInternalServer(bindAddr string, ct *ClusterTLS, applyHandler func(cont
 	return is, nil
 }
 
+// withCellGeneration stamps the cell generation id (cell_generation_wire.go)
+// on every answer of the listener, outside the mux: a route's answer, a
+// refusal, and what the mux answers itself, such as the redirect for a
+// path it cleans (#2223). So a node that holds the id takes no answer of a
+// server in its cell for one from a server outside it (no_header). Not
+// from a server that is not ready (rule 0): its id may be the history
+// being put back, or behind, and a node that read it on a peer-check
+// refusal would arm its hold and probe for nothing (review P3-6 on #2079).
+// Only http.Server's own refusals (a malformed request, headers over
+// MaxHeaderBytes) go out before it, with no id.
+func (s *internalServer) withCellGeneration(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if gate := s.cellGenerationGate(); gate != nil {
+			if cur, _, ready := gate.CellGenerationServing(); ready {
+				stampCellGeneration(w, cur.ID)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // registerRoutes mounts the listener's routes on mux. Every route runs the
 // peer checks first, then the data-route wall (route_wall.go) when it is on.
-// The route-table test lists the patterns through here, with a nil
+// The cell generation stamp is outside the mux (withCellGeneration). The
+// route-table test lists the patterns through here, with a nil
 // applyHandler that it never calls.
 func (s *internalServer) registerRoutes(mux routeMux, applyHandler func(context.Context, []byte) error) {
 	route := func(pattern string, serve func(w http.ResponseWriter, r *http.Request, peerID string)) {
 		mux.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// The cell generation (cell_generation_wire.go) is outermost:
-			// every answer, a refusal included, carries the id. Not from
-			// a server that is not ready (rule 0): its id may be the
-			// history being put back, or behind, and a node that read it
-			// on a peer-check refusal would arm its hold and probe for
-			// nothing (review P3-6 on #2079).
 			gate := s.cellGenerationGate()
-			if gate != nil {
-				if cur, _, ready := gate.CellGenerationServing(); ready {
-					stampCellGeneration(w, cur.ID)
-				}
-			}
 			peerID, ok := s.authorizePeerRequest(w, r)
 			if !ok || s.walls(w, r, pattern) {
 				return

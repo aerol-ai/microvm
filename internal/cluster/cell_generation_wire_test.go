@@ -82,6 +82,84 @@ func TestInternalServerOuterStamp(t *testing.T) {
 	}
 }
 
+// TestInternalServerStampsEveryAnswer (#2223): a ready server stamps its
+// id on every answer of the listener, also those no route of its own
+// gives: a path no route knows (the delegated API's 404), a method a route
+// does not take, and the redirect the mux answers itself for a path it
+// cleans. A node that holds the id takes such an answer as its cell's and
+// counts no no_header. A server that is not ready stamps none of them.
+func TestInternalServerStampsEveryAnswer(t *testing.T) {
+	pool, tlsCert, err := generateTestCertForNode("node-every-stamp")
+	if err != nil {
+		t.Fatalf("cert gen: %v", err)
+	}
+	ct := &ClusterTLS{nodeCert: tlsCert, caPool: pool}
+	srv, err := startInternalServer("127.0.0.1:0", ct, func(context.Context, []byte) error { return nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer srv.Close()
+	srv.SetPeerAuthorizer(func(string) bool { return true })
+	srv.SetExtraHandler(http.NotFoundHandler())
+	client := &http.Client{
+		Transport:     &http.Transport{TLSClientConfig: ct.clientConfig()},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	a := genID('a')
+	hist := []CellGeneration{{ID: a, Reason: CellGenerationBootstrap, Index: 5}}
+	node, err := loadNodeCellGeneration(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := node.confirm(context.Background(), a, "none", false, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// A server that is not ready refuses a node's request at its route
+	// (rule 0: 503, unstamped); the mux's own redirect runs no route.
+	for _, tc := range []struct {
+		name, method, path     string
+		status, notReadyStatus int
+	}{
+		{"a path no route knows", http.MethodGet, "/v1/cluster/internal/not-yet-a-route", http.StatusNotFound, http.StatusServiceUnavailable},
+		{"a method the route does not take", http.MethodDelete, InternalReadIndexPath, http.StatusNotFound, http.StatusServiceUnavailable},
+		{"a path the mux cleans", http.MethodGet, "/v1//sandboxes", http.StatusTemporaryRedirect, http.StatusTemporaryRedirect},
+	} {
+		for _, ready := range []bool{true, false} {
+			srv.SetCellGenerationGate(&fakeGenGate{hist: hist, ready: ready})
+			req, err := http.NewRequest(tc.method, "https://"+srv.Addr()+tc.path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(HeaderCellGenerationSeen, a)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			got := resp.Header.Get(HeaderCellGeneration)
+			want, wantStatus := "", tc.notReadyStatus
+			if ready {
+				want, wantStatus = a, tc.status
+			}
+			if resp.StatusCode != wantStatus || got != want {
+				t.Errorf("%s, ready %v: status %d stamp %q, want %d stamped %q", tc.name, ready, resp.StatusCode, got, wantStatus, want)
+			}
+			if !ready {
+				continue
+			}
+			before := expvarMapValue(cellGenerationNodeRefused, "no_header")
+			if _, err := node.checkAnswer(resp.StatusCode, a, got); err != nil {
+				t.Errorf("%s: the node refused its cell's answer: %v", tc.name, err)
+			}
+			if expvarMapValue(cellGenerationNodeRefused, "no_header") != before {
+				t.Errorf("%s: the node counted its cell's answer as no_header", tc.name)
+			}
+		}
+	}
+}
+
 // TestAdmitCellGeneration pins rules 0 to 5 (design note 2.2): which
 // requests reach the handler, and that every mismatch, none included, is a
 // stamped 503 that ran nothing (P2-1).
