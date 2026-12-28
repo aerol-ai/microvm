@@ -129,26 +129,30 @@ func (s *Service) restoreHoldReportTick(ctx context.Context, c restoreHoldReport
 
 // restoreHoldReport builds the list: every hold counted, the first
 // cluster.MaxRestoreHoldReportRows listed (holds come by sandbox id), each
-// with what the node knows of the sandbox.
+// with what the node knows of the sandbox. It reads the listed sandboxes
+// only: every tick with a hold open builds the list, since a sandbox that
+// starts or stops changes it, and reading every row on the node each time
+// cost a whole-table read for a handful of holds (#2213).
 func (s *Service) restoreHoldReport(ctx context.Context, gen string, holds []store.RestoreHold, now time.Time) (cluster.RestoreHoldReport, error) {
 	report := cluster.RestoreHoldReport{Generation: gen, Total: len(holds), ReportedUnixNano: now.UnixNano()}
 	if len(holds) == 0 {
 		return report, nil
 	}
-	local, err := s.store.List(ctx)
+	listed := holds[:min(len(holds), cluster.MaxRestoreHoldReportRows)]
+	ids := make([]string, len(listed))
+	for i, h := range listed {
+		ids[i] = h.SandboxID
+	}
+	local, err := s.store.HeldSandboxes(ctx, ids)
 	if err != nil {
 		return report, err
 	}
-	byID := make(map[string]*models.Sandbox, len(local))
-	for _, sb := range local {
-		byID[sb.ID] = sb
-	}
-	for _, h := range holds[:min(len(holds), cluster.MaxRestoreHoldReportRows)] {
+	for _, h := range listed {
 		row := cluster.RestoreHoldRow{
 			SandboxID: h.SandboxID, IncarnationID: fitHoldField(h.IncarnationID), Reason: h.Reason,
 			GenerationFrom: fitHoldField(h.GenerationFrom), HeldUnix: h.HeldAt.Unix(),
 		}
-		if sb := byID[h.SandboxID]; sb != nil {
+		if sb, ok := local[h.SandboxID]; ok {
 			row.OwnerRef = fitHoldField(sb.OwnerRef)
 			row.CreatedUnix = sb.CreatedAt.Unix()
 			row.Running = sb.Status == models.SandboxStatusStarted
