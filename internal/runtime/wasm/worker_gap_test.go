@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -368,5 +369,83 @@ func TestWorkerCrashLoopMarksOnce(t *testing.T) {
 				t.Fatalf("%d starts left marks %v, want %v", spawns.Load(), got, tc.want)
 			}
 		})
+	}
+}
+
+// residentServedBytesPerDelete streams deletes on one resident host at rate
+// a window (residentServedFor), past a full window first, so each remember
+// drops about one entry as it adds one. It returns the bytes allocated per
+// remember.
+func residentServedBytesPerDelete(t *testing.T, rate int) float64 {
+	t.Helper()
+	d := New(Config{RunDir: t.TempDir()}, nil)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ids := make([]string, 2*rate)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("sb-%d", i)
+	}
+	gap := residentServedFor / time.Duration(rate)
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	for i := range rate {
+		d.rememberResidentServed("rh-0-0", ids[i], now)
+		now = now.Add(gap)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := range rate {
+		d.rememberResidentServed("rh-0-0", ids[rate+i], now)
+		now = now.Add(gap)
+	}
+	runtime.ReadMemStats(&after)
+	if n := len(d.residentServed["rh-0-0"]); n < rate-1 || n > rate+1 {
+		t.Fatalf("the host lists %d sandboxes, want about %d: the stream is not steady", n, rate)
+	}
+	return float64(after.TotalAlloc-before.TotalAlloc) / float64(rate)
+}
+
+// TestResidentServedCostIsFlat (#2449): with a steady stream of deletes on
+// one resident host, a remember costs about the same at 20,000 deletes a
+// window as at 1,000. Before, each one that dropped an entry copied the
+// whole list: 20 times the bytes, and the stream the square of it, under
+// d.mu.
+func TestResidentServedCostIsFlat(t *testing.T) {
+	small := residentServedBytesPerDelete(t, 1_000)
+	large := residentServedBytesPerDelete(t, 20_000)
+	t.Logf("%.0f bytes a delete at 1,000 deletes a window, %.0f at 20,000", small, large)
+	if large > 3*small+256 {
+		t.Fatalf("%.0f bytes a delete at 20,000 a window, %.0f at 1,000: the cost grows with the list", large, small)
+	}
+}
+
+// TestResidentServedGivesBackABurst (#2449): once a burst's entries pass
+// their time, the few left are copied out of the burst's array, so it can
+// go. A drop that leaves most of an array in use copies nothing.
+func TestResidentServedGivesBackABurst(t *testing.T) {
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	d := New(Config{RunDir: t.TempDir()}, nil)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	const burst = 10_000
+	for i := range burst {
+		d.rememberResidentServed("rh-0-0", fmt.Sprintf("sb-%d", i), t0.Add(time.Duration(i)*time.Millisecond))
+	}
+	all := d.residentServed["rh-0-0"]
+	// Entry i is kept until t0+i ms+residentServedFor, and an entry at its
+	// time is past it: this is the time of the 11th from last.
+	now := t0.Add(residentServedFor + (burst-11)*time.Millisecond)
+	left := d.liveResidentServed("rh-0-0", now)
+	if len(left) != 10 || left[0].sandboxID != fmt.Sprintf("sb-%d", burst-10) {
+		t.Fatalf("%d left, first %+v: want the burst's last 10", len(left), left[0])
+	}
+	if &left[0] == &all[burst-10] {
+		t.Fatal("the 10 left are still in the burst's array: its memory is held")
+	}
+	if all[0].sandboxID != "" {
+		t.Fatalf("a dropped entry still names %q in the old array", all[0].sandboxID)
+	}
+	next := d.liveResidentServed("rh-0-0", now.Add(time.Millisecond))
+	if len(next) != 9 || &next[0] != &left[1] {
+		t.Fatal("dropping one of 10 copied the other 9")
 	}
 }
