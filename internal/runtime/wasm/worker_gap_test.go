@@ -319,10 +319,10 @@ func TestWorkerGapForgetsUnloggedEnds(t *testing.T) {
 }
 
 // TestWorkerCrashLoopMarksOnce: a real supervisor whose worker says it
-// serves and then fails, respawned at once in a loop for half a second,
-// leaves one mark under its sandbox, and one trailing mark for the ends
-// the limit skipped (#2057). A worker that fails before it serves leaves
-// none.
+// serves and then fails, respawned in a loop (after a short wait that
+// doubles, #2381) until it has started 5 times, leaves one mark under its
+// sandbox, and one trailing mark for the ends the limit skipped (#2057). A
+// worker that fails before it serves leaves none.
 func TestWorkerCrashLoopMarksOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -348,7 +348,11 @@ func TestWorkerCrashLoopMarksOnce(t *testing.T) {
 			if err := sup.Ensure(context.Background(), "sb-loop", sock); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(500 * time.Millisecond)
+			// The waits before the 5th start add up to 1.5 s.
+			deadline := time.Now().Add(20 * time.Second)
+			for spawns.Load() < 5 && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
 			if err := sup.Stop("sb-loop"); err != nil {
 				t.Fatal(err)
 			}
