@@ -114,7 +114,9 @@ func (n nodeRecord) status() string {
 // that joined the old CSR way never got it; `sudo sandboxd adopt` on that
 // server fetches it from one that has it. Under an external CA no node
 // holds a key, by design. A server that says nothing otherwise runs an
-// older build.
+// older build, or sends a record too long for gossip: ck is the first
+// field cut to fit (pkg/gossipwire cutDowns), which a long node name or
+// URL can need.
 func (n nodeRecord) caKey() string {
 	switch {
 	case n.ExternalCA:
@@ -126,7 +128,7 @@ func (n nodeRecord) caKey() string {
 	}
 	for _, r := range strings.Split(n.role(), ",") {
 		if r == "server" || r == "mixed" {
-			return "unknown (an older build)"
+			return "unknown (an older build, or its gossip record is too long to carry it)"
 		}
 	}
 	return "-"

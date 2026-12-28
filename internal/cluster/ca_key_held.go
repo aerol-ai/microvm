@@ -82,10 +82,13 @@ func (c *Cluster) publishCAKeyHeld() {
 		return
 	}
 	caKeyHeldSource.Store(c)
-	changed := c.gossip.setCAKeyHeld(held)
+	g := c.gossip
+	changed := g.setCAKeyHeld(held)
 	c.caKeyMu.Unlock()
 	if changed {
-		go func() { _ = c.gossip.announce(caKeyAnnounceTimeout) }()
+		// g, read once here: the send goes through the node whose record
+		// just changed, never through a later read of the field.
+		go func() { _ = g.announce(caKeyAnnounceTimeout) }()
 	}
 }
 

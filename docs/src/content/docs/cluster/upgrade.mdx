@@ -232,14 +232,14 @@ curl -fsSL https://aerolvm.aerol.ai | sudo bash
 
 The installer keeps the node's settings and its admin token. Before you move to the next node, wait until `aerolvm get nodes` shows this one `Ready` on the new version. After this first upgrade, use `aerolvm upgrade` for every later release.
 
-### Let an older cluster use join commands
+## Let an older cluster use join commands
 
-Some clusters keep their signing key (the cluster CA key) on their first server node only:
+Some clusters keep their signing key (the cluster CA key) on their first server node only. That is any cluster with servers that joined with the old two-pass `cluster-join.sh`, on any version. For example:
 
 - a cluster built with `cluster-init.sh` and `cluster-join.sh`;
 - a cluster built by Terraform with `one_line_join = false`. That is the default in `Terraform/root`, so it is every cluster built from a checkout with `scripts/terraform.sh` that did not set it to `true`.
 
-Their nodes cannot renew their own node certificates. And if that one server is lost, no node can join or renew. After the first upgrade, run this once:
+Their nodes cannot renew their own node certificates. And if that one server is lost, no node can join or renew. On v0.7.0 or later, run this once:
 
 1. On the first server node, run `sudo sandboxd adopt`.
 2. Then on every other server node, run `sudo sandboxd adopt`. This copies the CA key to each server, so more than one server holds it.
@@ -247,7 +247,7 @@ Their nodes cannot renew their own node certificates. And if that one server is 
 
 From then on, `aerolvm join-command` works, and every node renews its own node certificate. `adopt` is safe to run again.
 
-To check a server, run `sudo test -s /etc/sandboxd/cluster-ca/ca.key && echo held || echo missing` on it, or `aerolvm describe node <server>` from anywhere. The `SandboxdClusterCAKeyOnTooFewServers` alert fires while fewer than two servers hold the key.
+To check a server, run `sudo test -s /etc/sandboxd/cluster-ca/ca.key && echo held || echo missing` on it, or `aerolvm describe node <server>` from anywhere. The `SandboxdClusterCAKeyOnTooFewServers` alert fires while fewer than two servers hold the key. It fires only on a cluster with two or more servers, and only if your Prometheus loads the rules in `setup/prometheus/sandboxd-alerts.yml`.
 
 ## If something goes wrong
 

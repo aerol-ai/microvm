@@ -74,7 +74,7 @@ tests:
               job: none
             exp_annotations:
               summary: "Fewer than two servers report holding the cluster CA key"
-              description: "Only 0 server(s) of none report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              description: "Only 0 server(s) of none report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing). With none left, plain adopt can't work: see the runbook (`sudo sandboxd adopt --ca-key` from a saved copy)."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
           - exp_labels:
               severity: warning
@@ -82,7 +82,7 @@ tests:
               job: old
             exp_annotations:
               summary: "Fewer than two servers report holding the cluster CA key"
-              description: "Only 1 server(s) of old report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              description: "Only 1 server(s) of old report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing). With none left, plain adopt can't work: see the runbook (`sudo sandboxd adopt --ca-key` from a saved copy)."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
       - eval_time: 64m
         alertname: SandboxdClusterCAKeyOnTooFewServers
@@ -93,7 +93,7 @@ tests:
               job: none
             exp_annotations:
               summary: "Fewer than two servers report holding the cluster CA key"
-              description: "Only 0 server(s) of none report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              description: "Only 0 server(s) of none report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing). With none left, plain adopt can't work: see the runbook (`sudo sandboxd adopt --ca-key` from a saved copy)."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
           - exp_labels:
               severity: warning
@@ -101,7 +101,7 @@ tests:
               job: old
             exp_annotations:
               summary: "Fewer than two servers report holding the cluster CA key"
-              description: "Only 1 server(s) of old report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              description: "Only 1 server(s) of old report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing). With none left, plain adopt can't work: see the runbook (`sudo sandboxd adopt --ca-key` from a saved copy)."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
       - eval_time: 69m
         alertname: SandboxdClusterCAKeyOnTooFewServers
@@ -112,7 +112,7 @@ tests:
               job: down
             exp_annotations:
               summary: "Fewer than two servers report holding the cluster CA key"
-              description: "Only 1 server(s) of down report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              description: "Only 1 server(s) of down report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing). With none left, plain adopt can't work: see the runbook (`sudo sandboxd adopt --ca-key` from a saved copy)."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
           - exp_labels:
               severity: warning
@@ -120,7 +120,7 @@ tests:
               job: none
             exp_annotations:
               summary: "Fewer than two servers report holding the cluster CA key"
-              description: "Only 0 server(s) of none report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              description: "Only 0 server(s) of none report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing). With none left, plain adopt can't work: see the runbook (`sudo sandboxd adopt --ca-key` from a saved copy)."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
           - exp_labels:
               severity: warning
@@ -128,5 +128,5 @@ tests:
               job: old
             exp_annotations:
               summary: "Fewer than two servers report holding the cluster CA key"
-              description: "Only 1 server(s) of old report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              description: "Only 1 server(s) of old report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing). With none left, plain adopt can't work: see the runbook (`sudo sandboxd adopt --ca-key` from a saved copy)."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"

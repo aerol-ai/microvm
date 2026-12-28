@@ -144,13 +144,21 @@ counts refusals by reason (`key`); the server's log names the peer:
 `SandboxdClusterCAKeyOnTooFewServers` fires when fewer than two servers of a
 cluster hold the cluster CA key for 30 minutes. Each server says 1 or 0 in
 `aerolvm_cluster_ca_key_held`. The key signs every join and every node
-certificate renewal.
+certificate renewal. It stays quiet on a one-server cluster, which has no
+second server to hold a copy.
+
+The rule counts servers per Prometheus job, so it expects one job per
+cluster, as in the setup Prometheus. If you scrape several clusters under
+one job (the docs' dashboard page shows a single `sandboxd` job), group by
+your cluster label instead: change `by (job)` in both halves of the rule.
+Otherwise the clusters count as one.
 
 Why a server can lack it: a server that joined with a join token got the key
-in the join answer. A server that joined the old way (`cluster-join.sh` with
-`cluster-sign-node.sh`) did not. That is:
+in the join answer. Servers that joined with the old two-pass
+`cluster-join.sh`, on any version, did not: the seed signed their CSR with
+`cluster-sign-node.sh` and kept the key. Such servers are in:
 
-- a cluster built before v0.7.0 with `cluster-init.sh` and `cluster-join.sh`;
+- a cluster built with `cluster-init.sh` and `cluster-join.sh`;
 - a cluster built by the Terraform module with `one_line_join = false`. That
   is the default in `Terraform/root`, so it is every cluster built from a
   checkout with `scripts/terraform.sh` that did not set it to true, and
