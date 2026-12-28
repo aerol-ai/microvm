@@ -186,7 +186,9 @@ func TestSignedTokenCountReplay(t *testing.T) {
 	log := []command{
 		{Op: opSetActiveVersion, ActiveVersion: &ActiveVersionCommand{FV: signedTokensFSMOpsVersion - 1}},
 		{Op: opPutAPIToken, APIToken: &a}, // refused: below the version
-		{Op: opSetActiveVersion, ActiveVersion: &ActiveVersionCommand{FV: apiTokenFirstUseFSMOpsVersion}},
+		// The active version moves by compare-and-set: ExpectFV is the one
+		// before, or the write is refused and every later put with it.
+		{Op: opSetActiveVersion, ActiveVersion: &ActiveVersionCommand{FV: apiTokenFirstUseFSMOpsVersion, ExpectFV: signedTokensFSMOpsVersion - 1}},
 		{Op: opPutAPIToken, APIToken: &a},
 		{Op: opPutAPIToken, APIToken: &a}, // a retry
 		{Op: opPutAPIToken, APIToken: &b},
