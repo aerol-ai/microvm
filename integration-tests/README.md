@@ -48,9 +48,9 @@ make integration-arm64-cluster            # cluster-arm64 (homogeneous arm64)
 make integration-reap                   # terminate any leaked itest instances past ttl
 ```
 
-**The nodes' cost guard.** Every node of a run turns itself off at its
-scenario's `ttl` tag (hours), the age `make integration-reap` terminates
-at. The first line of its bootstrap is `shutdown -h +<minutes>`
+**The nodes' cost guard.** Every node of a run, the observability node
+too, turns itself off at its scenario's `ttl` tag (hours), the age
+`make integration-reap` terminates at. The first line of its bootstrap is `shutdown -h +<minutes>`
 (Terraform `default_early_user_data`), and `run.sh` sets the nodes'
 `instance_initiated_shutdown_behavior` to `terminate`. So a node stops
 billing even if the runner dies and its bootstrap then fails. Set

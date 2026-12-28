@@ -2,6 +2,7 @@ package safety
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -185,5 +186,79 @@ func TestHarnessSetsTheNodeGuard(t *testing.T) {
 		if !ttl.Match(raw) {
 			t.Errorf("%s has no ttl tag: its nodes' guard falls back to 4 hours", filepath.Base(s))
 		}
+	}
+}
+
+// The observability node runs the same guard (#2395): a leaked obs node
+// costs money like any other. Its template writes nothing for an empty
+// value, so an obs node that sets nothing keeps its user data byte for byte
+// and is not replaced (user_data_replace_on_change).
+func TestObsBootstrapEarlyUserData(t *testing.T) {
+	tf, err := exec.LookPath("terraform")
+	if err != nil {
+		t.Skip("terraform not on PATH")
+	}
+	tplPath, err := filepath.Abs(filepath.Join("..", "..", "Terraform", "templates", "obs-bootstrap.sh.tftpl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl, err := os.ReadFile(tplPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const block = "%{ if early_user_data != \"\" ~}\n${early_user_data}\n%{ endif ~}\n"
+	if !strings.Contains(string(tpl), "exec > /var/log/aerolvm-obs-bootstrap.log 2>&1\n"+block) {
+		t.Fatalf("obs-bootstrap.sh.tftpl must render early_user_data, and only a non-empty one, right after the log redirect")
+	}
+	dir := t.TempDir()
+	// The template as it was before #2395: the same file without the block.
+	before := filepath.Join(dir, "before.tftpl")
+	if err := os.WriteFile(before, []byte(strings.Replace(string(tpl), block, "", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	main := `locals {
+  base = { docker_compose = "services: {}", prometheus_yml_b64 = "eA==", grafana_datasource_yml = "d", grafana_dashboards_yml = "b",
+    dashboard_files = { "one.json" = "{}" }, grafana_admin_password = "p" }
+}
+output "before" { value = templatefile("` + before + `", local.base) }
+output "empty" { value = templatefile("` + tplPath + `", merge(local.base, { early_user_data = "" })) }
+output "guard" { value = templatefile("` + tplPath + `", merge(local.base, { early_user_data = "shutdown -h +240" })) }
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.tf"), []byte(main), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(tf, args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "TF_IN_AUTOMATION=1", "CHECKPOINT_DISABLE=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("terraform %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(out)
+	}
+	run("init", "-backend=false", "-input=false")
+	run("apply", "-auto-approve", "-input=false")
+	r := map[string]string{}
+	for _, o := range []string{"before", "empty", "guard"} {
+		r[o] = run("output", "-raw", o)
+	}
+	if r["empty"] != r["before"] {
+		t.Error("an empty early_user_data changes the obs node's user data: every obs node would be replaced")
+	}
+	added, ok := insertedLines(r["before"], r["guard"])
+	if !ok || !slices.Equal(added, []string{"shutdown -h +240"}) {
+		t.Fatalf("the guard render must be the old one plus exactly the guard line; added %q (contiguous=%v)", added, ok)
+	}
+	lines := strings.Split(r["guard"], "\n")
+	if at := slices.Index(lines, "shutdown -h +240"); at < 1 || lines[at-1] != "exec > /var/log/aerolvm-obs-bootstrap.log 2>&1" ||
+		at > slices.IndexFunc(lines, func(l string) bool { return strings.Contains(l, "apt-get") }) {
+		t.Error("the guard must come right after the obs bootstrap's log redirect, before any apt-get")
+	}
+	obs := hclBlock(readRepoFile(t, "Terraform", "obs.tf"), `resource "aws_instance" "obs"`)
+	if !regexp.MustCompile(`\n\s*instance_initiated_shutdown_behavior = var\.instance_initiated_shutdown_behavior\n`).MatchString(obs) ||
+		!regexp.MustCompile(`\n\s*early_user_data = var\.default_early_user_data\n`).MatchString(obs) {
+		t.Error("aws_instance.obs must render default_early_user_data and set instance_initiated_shutdown_behavior from the variable")
 	}
 }

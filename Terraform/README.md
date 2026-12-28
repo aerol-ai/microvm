@@ -245,10 +245,13 @@ the first error. So a line there that must always run, such as a cost
 guard (`shutdown -h +<minutes>`), does not run on a node whose bootstrap
 fails early. `early_user_data` (and `default_early_user_data` for every
 node) runs first: right after the bootstrap starts its log, before
-anything that can fail, on blank nodes too. Empty, it renders the same
-user data as before, so no node is replaced.
-`instance_initiated_shutdown_behavior` says what a node does when its own
-OS shuts down: `stop` or `terminate`. The default, `null`, leaves AWS's
+anything that can fail, on blank nodes too. The observability node
+(`deploy_obs`) runs `default_early_user_data` the same way, first in its
+own bootstrap. Empty, it renders the same user data as before, so no
+node is replaced.
+`instance_initiated_shutdown_behavior` says what a node, and the
+observability node, does when its own OS shuts down: `stop` or
+`terminate`. The default, `null`, leaves AWS's
 default (`stop`) and plans no change. The integration harness sets both:
 a guard at the scenario's `ttl`, and `terminate`, so a node whose guard
 fires is gone, not stopped with its volume.
