@@ -183,8 +183,11 @@ func TestSupervisorNotesUndrainedEnds(t *testing.T) {
 		{name: "a quarantined worker, then its Stop", modes: []string{"ignore"}, how: "quarantine", want: WorkerEndQuarantined},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sup, notes, sock := endSupervisor(t, tc.modes...)
+			// Read before the worker starts: a "self" worker ends right
+			// after it says it is ready, so its watch may count the end
+			// before endSupervisor returns.
 			before := endCount(tc.want)
+			sup, notes, sock := endSupervisor(t, tc.modes...)
 			switch tc.how {
 			case "self":
 				notes.wait(t)
