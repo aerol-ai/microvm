@@ -68,6 +68,24 @@ func TestChartJailerUIDNotTheWasmWorkers(t *testing.T) {
 		// sandboxd would read neither, and run every VM as its default 1000.
 		{"a jailer uid that is not a number", []string{"worker.firecracker.jailerUID=abc"}, "", `worker.firecracker.jailerUID is a whole number, got "abc"`},
 		{"a jailer uid with a leading zero renders whole", []string{"worker.firecracker.jailerUID=0990"}, "990", ""},
+		// Without the jailer there is no jailer user: sandboxd compares
+		// nothing, and the pod starts (#2390 F24).
+		{"WASM on, the jailer turned off in extraEnv", []string{"worker.wasm.enabled=true", "worker.extraEnv.SB_FIRECRACKER_USE_JAILER=false", "worker.firecracker.jailerUID=61000"}, "61000", ""},
+		// sandboxd reads a setting it cannot parse as its default, on.
+		{"WASM on, a jailer setting sandboxd cannot read", []string{"worker.wasm.enabled=true", "worker.extraEnv.SB_FIRECRACKER_USE_JAILER=no", "worker.firecracker.jailerUID=61000"}, "", uidClash},
+		// The ids sandboxd refuses at start with the jailer on (#2390): 0,
+		// root, and past the largest id a process can have.
+		{"a jailer uid of 0", []string{"worker.firecracker.jailerUID=0"}, "", "worker.firecracker.jailerUID cannot be 0: every Firecracker VM would run as root"},
+		{"the largest id", []string{"worker.firecracker.jailerUID=" + strconv.FormatInt(config.MaxUnixID, 10)}, "4294967294", ""},
+		{"(uid_t)-1", []string{"worker.firecracker.jailerUID=4294967295"}, "", "worker.firecracker.jailerUID 4294967295 is past 4294967294"},
+		{"ten digits past 32 bits", []string{"worker.firecracker.jailerUID=9999999999"}, "", "worker.firecracker.jailerUID 9999999999 is past 4294967294"},
+		{"a gid of 0 in extraEnv", []string{"worker.extraEnv.SB_JAILER_GID=0"}, "", "worker.extraEnv.SB_JAILER_GID cannot be 0"},
+		{"(uid_t)-1 in extraEnv", []string{"worker.extraEnv.SB_JAILER_UID=4294967295"}, "", "worker.extraEnv.SB_JAILER_UID 4294967295 is past 4294967294"},
+		// Without the jailer no privilege is dropped, and sandboxd takes 0.
+		{"0 with the jailer off", []string{"worker.extraEnv.SB_FIRECRACKER_USE_JAILER=false", "worker.firecracker.jailerUID=0"}, "0", ""},
+		// extraEnv comes last in the agent's env and wins: sandboxd never
+		// reads the 0.
+		{"0 in values, other ids in extraEnv", []string{"worker.firecracker.jailerUID=0", "worker.extraEnv.SB_JAILER_UID=62000", "worker.extraEnv.SB_JAILER_GID=62000"}, "62000", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := []string{"--set", "worker.firecracker.enabled=true"}
@@ -75,6 +93,35 @@ func TestChartJailerUIDNotTheWasmWorkers(t *testing.T) {
 				args = append(args, "--set", kv)
 			}
 			out, err := renderChart(helm, args...)
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("render: %v, want a refusal saying %q", err, tc.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if env := workerEnv(t, out, "agent"); env["SB_JAILER_UID"] != tc.jail || env["SB_JAILER_GID"] != tc.jail {
+				t.Errorf("SB_JAILER_UID/GID %q/%q, want %s", env["SB_JAILER_UID"], env["SB_JAILER_GID"], tc.jail)
+			}
+		})
+	}
+	// A leading + is a number to sandboxd (strconv.Atoi): +61000 is 61000
+	// (#2390 F08). --set would read it as a number and drop the +, so
+	// these keep it with --set-string.
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		jail, want string
+	}{
+		{"a jailer uid with a leading +", []string{"--set", "worker.wasm.enabled=true", "--set-string", "worker.firecracker.jailerUID=+61000"}, "", uidClash},
+		{"a jailer uid with a leading + renders whole", []string{"--set-string", "worker.firecracker.jailerUID=+0990"}, "990", ""},
+		{"a jailer uid in extraEnv with a leading +", []string{"--set", "worker.wasm.enabled=true", "--set-string", "worker.extraEnv.SB_JAILER_UID=+61000"}, "",
+			"the Firecracker jailer's uid (worker.extraEnv.SB_JAILER_UID) and the WASM workers' uid (sandboxd's default) are both 61000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderChart(helm, append([]string{"--set", "worker.firecracker.enabled=true"}, tc.args...)...)
 			if tc.want != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("render: %v, want a refusal saying %q", err, tc.want)

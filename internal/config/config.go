@@ -3826,6 +3826,12 @@ func load(keyTool bool) (Config, error) {
 				return Config{}, fmt.Errorf("SB_JAILER_UID/SB_JAILER_GID must not be 0, root (got %d/%d): every VM runs as this user; "+
 					"use a system user of its own, such as the sandboxd-jailer user install.sh --with-firecracker makes", cfg.JailerUID, cfg.JailerGID)
 			}
+			// Ids are 32 bits, and (uid_t)-1 means "leave the id": the
+			// jailer's setuid refuses it with EINVAL. Loaded, it would start
+			// sandboxd and fail every VM create.
+			if int64(cfg.JailerUID) > MaxUnixID || int64(cfg.JailerGID) > MaxUnixID {
+				return Config{}, fmt.Errorf("SB_JAILER_UID/SB_JAILER_GID must be at most %d (got %d/%d): no process can have a bigger id, so every VM would fail to start", MaxUnixID, cfg.JailerUID, cfg.JailerGID)
+			}
 		}
 		if cfg.FirecrackerTapBaseCIDR == "" {
 			return Config{}, errors.New("SB_FIRECRACKER_TAP_BASE_CIDR is required when SB_ENABLE_FIRECRACKER=true")

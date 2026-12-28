@@ -528,6 +528,23 @@ func TestLoad_ValidationErrors(t *testing.T) {
 			},
 			want: "SB_JAILER_UID/SB_JAILER_GID must not be 0, root (got 996/0)",
 		},
+		{
+			name: "firecracker under the jailer refuses (uid_t)-1 as its uid",
+			env: map[string]string{
+				"SB_ENABLE_FIRECRACKER": "true",
+				"SB_JAILER_UID":         "4294967295",
+			},
+			want: "SB_JAILER_UID/SB_JAILER_GID must be at most 4294967294 (got 4294967295/1000)",
+		},
+		{
+			name: "firecracker under the jailer refuses a gid past 32 bits",
+			env: map[string]string{
+				"SB_ENABLE_FIRECRACKER": "true",
+				"SB_JAILER_UID":         "996",
+				"SB_JAILER_GID":         "4294967296",
+			},
+			want: "SB_JAILER_UID/SB_JAILER_GID must be at most 4294967294 (got 996/4294967296)",
+		},
 	}
 
 	for _, tc := range cases {
@@ -895,6 +912,13 @@ func TestLoad_JailerIDs(t *testing.T) {
 	t.Setenv("SB_JAILER_GID", "996")
 	if cfg, err = Load(); err != nil || cfg.JailerUID != 996 || cfg.JailerGID != 996 {
 		t.Fatalf("set: jailer %d:%d, err = %v", cfg.JailerUID, cfg.JailerGID, err)
+	}
+	// The largest id a process can have loads; one more is refused
+	// (TestLoad_ValidationErrors).
+	t.Setenv("SB_JAILER_UID", "4294967294")
+	t.Setenv("SB_JAILER_GID", "4294967294")
+	if cfg, err = Load(); err != nil || cfg.JailerUID != 4294967294 || cfg.JailerGID != 4294967294 {
+		t.Fatalf("largest ids: jailer %d:%d, err = %v", cfg.JailerUID, cfg.JailerGID, err)
 	}
 	t.Setenv("SB_FIRECRACKER_USE_JAILER", "false")
 	t.Setenv("SB_JAILER_UID", "0")
