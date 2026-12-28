@@ -5,6 +5,8 @@ import (
 	"encoding/gob"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"reflect"
 	"testing"
 	"time"
@@ -279,18 +281,112 @@ func TestCutoffTombstoneFilter(t *testing.T) {
 		!match(restored, cutoffTombstoneExactCap+5) || match(restored, 20_000_005) {
 		t.Fatal("the restored window differs from the snapshot")
 	}
+	// The set-bit count is derived, not stored: a restore counts it again.
+	if got, want := restored.cutoff.window.filter.set, csPopcount(kept); got != want {
+		t.Fatalf("restored filter counts %d set bits, its bits hold %d", got, want)
+	}
 
-	// Bits of another size match every id.
+	// Bits of another size match every id, and say so on the gauge.
 	odd := newPlacementFSM()
 	odd.restoreCutoffWindowLocked(cutoffWindowSnapshot{Open: true, FilterBits: make([]uint64, 3), FilterCount: 3})
 	if !match(odd, 42) {
 		t.Fatal("a filter of the wrong size let an id through")
+	}
+	if got := odd.cutoff.window.filter.falsePositivePPM(); got != 1_000_000 {
+		t.Fatalf("a filter of the wrong size reads %d ppm false positives, want 1,000,000", got)
 	}
 	// A closed window in a snapshot restores closed and empty.
 	odd.restoreCutoffWindowLocked(cutoffWindowSnapshot{Tombstones: []CutoffTombstone{{SandboxID: "sb"}}})
 	if odd.cutoff.window.open || odd.cutoff.window.byID != nil || odd.cutoff.window.filter != nil {
 		t.Fatalf("a closed window restored as %+v", odd.cutoff.window)
 	}
+}
+
+// csPopcount counts the bits set in a filter's words.
+func csPopcount(words []uint64) int64 {
+	var n int64
+	for _, w := range words {
+		n += int64(bits.OnesCount64(w))
+	}
+	return n
+}
+
+// cutoffFilterAlertPPM is where SandboxdCutoffTombstoneFilterFilling fires
+// (setup/prometheus/sandboxd-alerts.yml): a 1 % false-positive rate.
+const cutoffFilterAlertPPM = 10_000
+
+// TestCutoffFilterFillGauge (#2111): the gauge reads the filter's
+// false-positive rate from its fill, kept as each add sets bits.
+//
+//   - Adds count the bits they set: the count equals the bits' popcount,
+//     and the gauge follows the textbook rate for that many ids.
+//   - At the fill where the alert fires, the gauge reads 10,000 ppm, a bit
+//     less reads under it, and ids that were never added really match
+//     about 1 % of the time. So the alert fires when 1 in 100 cut-off
+//     copies that register would be held for an admin by mistake.
+func TestCutoffFilterFillGauge(t *testing.T) {
+	m := float64(cutoffFilterBits)
+	t.Run("adds count the bits they set", func(t *testing.T) {
+		f := newPlacementFSM()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.cutoff.window = cutoffWindow{open: true, sawCut: true, openedIndex: 1}
+		if f.setCutoffWindowGaugesLocked(); cutoffFilterFalsePositivePPM.Value() != 0 {
+			t.Fatalf("no filter reads %d ppm", cutoffFilterFalsePositivePPM.Value())
+		}
+		if got := (&cutoffFilter{}).falsePositivePPM(); got != 0 {
+			t.Fatalf("a filter with no bits reads %d ppm", got)
+		}
+		fl := newCutoffFilter()
+		f.cutoff.window.filter = fl
+		const n = 3_000_000
+		for i := 0; i < n; i++ {
+			fl.add(fmt.Sprintf("sb-%016x", i))
+		}
+		fl.add("sb-0000000000000007") // a second add of an id sets no new bit
+		if want := csPopcount(fl.bits); fl.set != want {
+			t.Fatalf("the filter counts %d set bits, its bits hold %d", fl.set, want)
+		}
+		f.setCutoffWindowGaugesLocked()
+		theory := math.Pow(1-math.Exp(-float64(cutoffFilterHashes)*n/m), cutoffFilterHashes) * 1e6
+		if got := float64(cutoffFilterFalsePositivePPM.Value()); math.Abs(got-theory) > theory*0.05 {
+			t.Fatalf("at %d ids the gauge reads %.0f ppm, the textbook rate is %.0f", n, got, theory)
+		}
+	})
+	t.Run("the alert's fill", func(t *testing.T) {
+		// The fewest set bits at which the gauge reads the alert's value.
+		alertSet := int64(math.Ceil(m * math.Pow(float64(cutoffFilterAlertPPM-0.5)/1e6, 1.0/cutoffFilterHashes)))
+		fl := newCutoffFilter()
+		// Spread the bits: i*c mod 2^26 with c odd visits every position
+		// once, so the first alertSet of them are distinct and even.
+		const c = 0x9E3779B1
+		for i := int64(0); i < alertSet; i++ {
+			bit := uint64(i) * c & (cutoffFilterBits - 1)
+			fl.bits[bit/64] |= 1 << (bit % 64)
+		}
+		fl.countSet()
+		if fl.set != alertSet {
+			t.Fatalf("set %d bits, want %d", fl.set, alertSet)
+		}
+		if got := fl.falsePositivePPM(); got != cutoffFilterAlertPPM {
+			t.Fatalf("at the alert's fill the gauge reads %d ppm, want %d", got, cutoffFilterAlertPPM)
+		}
+		below := &cutoffFilter{bits: fl.bits, set: alertSet - 2000}
+		if got := below.falsePositivePPM(); got >= cutoffFilterAlertPPM {
+			t.Fatalf("2,000 bits under the alert's fill the gauge reads %d ppm", got)
+		}
+		const probes = 200_000
+		hits := 0
+		for i := 0; i < probes; i++ {
+			if fl.has(fmt.Sprintf("never-added-%d", i)) {
+				hits++
+			}
+		}
+		if rate := float64(hits) / probes; rate < 0.008 || rate > 0.012 {
+			t.Fatalf("at the alert's fill %d of %d ids never added match (%.2f %%), want about 1 %%", hits, probes, rate*100)
+		}
+		t.Logf("alert fill: %d of %d bits set (%.2f %%); %d of %d ids never added match", alertSet, cutoffFilterBits, float64(alertSet)*100/m, hits, probes)
+	})
 }
 
 // persistFSMSnapshot persists a snapshot already taken.

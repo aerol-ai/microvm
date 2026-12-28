@@ -1375,6 +1375,42 @@ gateway only, follow
 on workers only, their gateways are the place to look: a worker reaches
 the cell through them.
 
+## SandboxdCutoffTombstoneFilterFilling
+
+*Cut-off creates. The window opens only in a cell with a cut-off grant
+(set by Aerol's fleet manager), when a gateway that holds a share is cut
+off from the cell. Without a grant this alert never fires.*
+
+**What it means.** While the cell's cut-off window is open, every
+sandbox delete is written down, so a copy of that sandbox made while the
+link was cut does not come back when its gateway reconnects. The first
+250,000 deletes are kept exactly. The rest go into a fixed-size filter
+(8 MiB). The filter never grows, so the longer the window stays open,
+the more ids it matches by mistake. This alert fires when 1 in 100 ids
+the cell never deleted would match. Each such match holds one cut-off
+copy for an admin instead of letting it register. Nothing is lost: the
+copy keeps its disk. But the admin has more copies to look at.
+
+The value is the same on every server of the cell, so you get one alert
+per cell.
+
+**What to do.**
+
+1. Run `aerolvm create-control`. Its `cut-off shares` line says how many
+   shares are out, how many expired with their spend unknown, and how
+   many cut-off creates are not settled yet. Its `cut-off window` line
+   says how many deletes the window holds.
+2. The window closes, and the filter empties, only when nothing is
+   unsettled and no spend is unknown, and the leader has heard from the
+   gateways and workers that were cut off. So bring back the link of each
+   gateway and worker that was cut off (see
+   [AerolVMGatewayCellLinkDown](#aerolvmgatewaycelllinkdown) and
+   [SandboxdCellLinkDown](#sandboxdcelllinkdown)). Their cut-off creates
+   then register, and the counts go down.
+3. If every link is back and the window stays open, keep the
+   `aerolvm create-control` output for the incident. Each copy the
+   filter held by mistake still waits for an admin, with its disk.
+
 ## AerolVMSubCAExpiresSoon
 
 *BYOC with an external CA (`cluster.orchestrator.remote` or
@@ -2150,6 +2186,7 @@ item 8):
 | `AerolVMCellUnreachable` | No gateway has reached the control cell for 5 minutes. | [Entry](#aerolvmcellunreachable) |
 | `AerolVMGatewayCellLinkDown` | One gateway has not reached the cell for 5 minutes, while other gateways have. | [Entry](#aerolvmgatewaycelllinkdown) |
 | `SandboxdCellLinkDown` | One node's link to the cell has been down for 5 minutes (setup rules). | [Entry](#sandboxdcelllinkdown) |
+| `SandboxdCutoffTombstoneFilterFilling` | The cut-off window's delete filter now holds 1 in 100 cut-off copies by mistake. It fires where the cell's servers are scraped. It needs a cut-off grant. | [Entry](#sandboxdcutofftombstonefilterfilling) |
 | `SandboxdClusterBrakeHeld` | The cell's leader holds the failover of nodes it cannot call dead. It fires where the cell's servers are scraped. | [Entry](#sandboxdclusterbrakeheld) |
 | `AerolVMClusterCAExpiring` | The CA the nodes trust expires within 30 days. | [Entry](#aerolvmclustercaexpiring) |
 | `SandboxdClusterCertExpiring` | The same, or a node's own certificate within 14 days (setup rules). | [secrets-and-audit.md](secrets-and-audit.md#alerts) |
