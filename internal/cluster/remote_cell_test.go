@@ -269,6 +269,14 @@ func TestRemoteGatewaySendsUserCallsOnlyToItsWorkers(t *testing.T) {
 	// was counted once, then give that one back, so the TestMain still fails
 	// the run on any other.
 	const execRoute = "/v1/sandboxes/{id}/toolbox/{path...}"
+	// A gateway with no cell id yet has its call refused before any
+	// handler runs (leader_503), takes the id and sends it again, so
+	// DoPeer counts 2 (#2485). Another of its calls usually takes the id
+	// first; in a fast run this call can be the first.
+	linkWaitLong(t, "the gateway holds the cell's id", func() bool {
+		cur, ok := rc.orch.fsm.cellGenerationCurrent()
+		return ok && rc.gw.cellGen.current().ID == cur.ID
+	})
 	counted := UnlistedNodeCalls()[execRoute]
 	if err := rc.gw.doControlPlaneBytes(context.Background(), http.MethodPost, exec, exec, []byte(`{"command":"id"}`), nil); err != nil {
 		t.Fatalf("a call to the cell: %v", err)
@@ -284,6 +292,73 @@ func TestRemoteGatewaySendsUserCallsOnlyToItsWorkers(t *testing.T) {
 		}
 	default:
 		t.Fatal("a call that reached the cell was not recorded")
+	}
+}
+
+// A call that goes out with no cell generation id, to a cell that has one,
+// is sent twice and runs once (#2485). The cell refuses the first send
+// with a stamped leader_503 before any handler runs (design note 2.2 rule
+// 5); the gateway takes the id from the probe and sends once more. That
+// is why the re-send in doControlPlaneBytes is safe for a call that is not
+// idempotent.
+func TestNoIDCallIsRefusedBeforeTheHandlerAndRunsOnce(t *testing.T) {
+	rc := startRemoteCell(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	cellID := func() string { cur, _ := rc.orch.fsm.cellGenerationCurrent(); return cur.ID }
+	linkWaitLong(t, "the cell has an id", func() bool { return cellID() != "" })
+	linkWaitLong(t, "the gateway holds the cell's id", func() bool { return rc.gw.cellGen.current().ID == cellID() })
+	for drained := false; !drained; {
+		select {
+		case <-rc.cellSeen:
+		default:
+			drained = true
+		}
+	}
+	// A gateway that has not taken the id yet. The call below reads it
+	// right after, so it goes out with none.
+	rc.gw.cellGen.mu.Lock()
+	rc.gw.cellGen.rec = CellGenerationRecord{}
+	rc.gw.cellGen.mu.Unlock()
+
+	const exec = "/v1/sandboxes/sb-1/toolbox/process/execute"
+	const execRoute = "/v1/sandboxes/{id}/toolbox/{path...}"
+	sends0 := UnlistedNodeCalls()[execRoute]
+	refused0 := expvarMapValue(cellGenerationMismatch, "leader_503")
+	mismatch0 := expvarMapValue(cellGenerationNodeRefused, "mismatch")
+	err := rc.gw.doControlPlaneBytes(context.Background(), http.MethodPost, exec, exec, []byte(`{"command":"id"}`), nil)
+	// Only this call sends at the exec route; give its sends back so the
+	// TestMain still fails the run on any other.
+	sends := UnlistedNodeCalls()[execRoute] - sends0
+	unlistedNodeCalls.Add(execRoute, -sends)
+	if err != nil {
+		t.Fatalf("the call after the refusal: %v", err)
+	}
+	if sends != 2 {
+		t.Fatalf("DoPeer sent the call %d times, want 2 (refused, then sent with the id)", sends)
+	}
+	// The gateway's own polls may also go out with none in these few
+	// milliseconds and be refused too, so these are at least one.
+	if got := expvarMapValue(cellGenerationMismatch, "leader_503") - refused0; got < 1 {
+		t.Fatalf("the cell refused %d calls with leader_503, want the first send refused", got)
+	}
+	if got := expvarMapValue(cellGenerationNodeRefused, "mismatch") - mismatch0; got < 1 {
+		t.Fatalf("the gateway saw %d mismatches, want the first send's", got)
+	}
+	ran := 0
+	for drained := false; !drained; {
+		select {
+		case c := <-rc.cellSeen:
+			if c.path == exec {
+				ran++
+			}
+		default:
+			drained = true
+		}
+	}
+	if ran != 1 {
+		t.Fatalf("the cell's handler ran the call %d times, want 1", ran)
+	}
+	if got := rc.gw.cellGen.current().ID; got != cellID() {
+		t.Fatalf("the gateway holds id %q after the call, want the cell's %q", got, cellID())
 	}
 }
 
