@@ -431,6 +431,9 @@ func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 		keptID       string // the event id the one record of sb-a has; "" skips
 		keptNotID    string // an event id it must not have
 		keptDialTime bool   // the kept sb-a record has the dial time
+		// limited: records counted in rate_limited entries, all sandboxes.
+		// A refused record's copy is not counted again (#2365).
+		limited int64
 	}{
 		{
 			name:  "the drain takes it, then the late post comes",
@@ -529,12 +532,37 @@ func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 				{how: "spill", sandbox: "sb-a", id: x},
 				{how: "post", sandbox: "sb-a", id: x},
 				{how: "post", sandbox: "sb-a", id: "ae-11111111111111111111111111111111"},
-				{how: "post", sandbox: "sb-a", id: "ae-22222222222222222222222222222222", code: http.StatusTooManyRequests},
-				// A refused post is not kept: sent again, it is refused
+				{how: "post", sandbox: "sb-a", id: "ae-22222222222222222222222222222222", sent: "now", code: http.StatusTooManyRequests},
+				// A post refused in time is not kept: its worker got the
+				// 429 and spilled nothing, so sent again it is refused
 				// again, not taken for a copy.
-				{how: "post", sandbox: "sb-a", id: "ae-22222222222222222222222222222222", code: http.StatusTooManyRequests},
+				{how: "post", sandbox: "sb-a", id: "ae-22222222222222222222222222222222", sent: "now", code: http.StatusTooManyRequests},
 			},
-			want: map[string]int{"sb-a": 2}, dups: 1, markers: 1,
+			want: map[string]int{"sb-a": 2}, dups: 1, markers: 1, limited: 2,
+		},
+		{
+			// #2365: a stopping worker spills, marked posted, a post still
+			// out worker.StopPostWait after the stop began. The budget
+			// refused it, so it is counted in rate_limited already, and the
+			// spilled copy is not counted again. Before, the post kept no
+			// key and the copy was refused (or written) a second time.
+			name: "a post refused through a stop's wait keeps its key", rate: 0.001, burst: 1,
+			steps: []egressDupStep{
+				{how: "post", sandbox: "sb-a", id: "ae-11111111111111111111111111111111", sent: "now"},
+				{how: "post", sandbox: "sb-a", id: x, sent: "stop", code: http.StatusTooManyRequests},
+				{how: "spill", sandbox: "sb-a", id: x},
+			},
+			want: map[string]int{"sb-a": 1}, dups: 1, limited: 1,
+		},
+		{
+			// No send time counts as late, as for a written post.
+			name: "a refused post with no send time keeps its key", rate: 0.001, burst: 1,
+			steps: []egressDupStep{
+				{how: "post", sandbox: "sb-a", id: "ae-11111111111111111111111111111111", sent: "now"},
+				{how: "post", sandbox: "sb-a", id: x, code: http.StatusTooManyRequests},
+				{how: "spill", sandbox: "sb-a", id: x},
+			},
+			want: map[string]int{"sb-a": 1}, dups: 1, limited: 1,
 		},
 		{
 			// Burst 1: the first drained record takes the token, and the
@@ -546,7 +574,7 @@ func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 				{how: "spill", sandbox: "sb-a", id: x},
 				{how: "post", sandbox: "sb-a", id: x, code: http.StatusTooManyRequests},
 			},
-			want: map[string]int{"sb-a": 1}, markers: 1,
+			want: map[string]int{"sb-a": 1}, markers: 1, limited: 2,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -654,6 +682,7 @@ func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 			}
 			got := map[string]int{}
 			markers := 0
+			var limited int64
 			var kept []SecretAuditEvent
 			for _, line := range nonEmptyLines(string(raw)) {
 				var ev SecretAuditEvent
@@ -662,6 +691,7 @@ func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 				}
 				switch {
 				case ev.Kind == secretAuditKindEgress && ev.Reason == secretAuditReasonRateLimited:
+					limited += ev.Dropped
 				case ev.Kind == secretAuditKindEgress:
 					got[ev.SandboxID]++
 					if ev.SandboxID == "sb-a" {
@@ -682,8 +712,9 @@ func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 			if markers != tc.markers {
 				t.Fatalf("egress_unverified records = %d, want %d:\n%s", markers, tc.markers, raw)
 			}
-			if d := auditEgressDuplicateTotal.Value() - dupsBefore; d != tc.dups {
-				t.Fatalf("aerolvm_audit_egress_duplicate_total +%d, want +%d", d, tc.dups)
+			if d := auditEgressDuplicateTotal.Value() - dupsBefore; d != tc.dups || limited != tc.limited {
+				t.Fatalf("aerolvm_audit_egress_duplicate_total +%d and rate_limited entries counting %d records, want +%d and %d:\n%s",
+					d, limited, tc.dups, tc.limited, raw)
 			}
 			if tc.keptID != "" && (len(kept) != 1 || kept[0].EventID != tc.keptID) {
 				t.Fatalf("kept %+v, want the one record with id %s", kept, tc.keptID)

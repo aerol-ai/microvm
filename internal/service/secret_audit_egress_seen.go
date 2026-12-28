@@ -32,6 +32,12 @@ import (
 // StopPostWait later, so it is written egressPostLate (half that) or more
 // after its send, and keeps its key here.
 //
+// A post the budget refuses (429) is not written but counted in its
+// sandbox's rate_limited record, and its worker neither spills nor
+// retries it. It keeps its key on the same terms as a written post: a
+// stopping worker may have spilled it, marked posted, before the 429 came
+// back, and that copy must not be counted a second time (#2365).
+//
 // The sandbox in the key is the one the capability names, after the ingest
 // or the drain verified it, never the one a worker wrote. So a worker can
 // only skip records of its own sandbox, which it could already leave
