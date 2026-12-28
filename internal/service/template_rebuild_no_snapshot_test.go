@@ -395,6 +395,47 @@ func TestRebuildNoSnapshotTemplate_LoserOfTheCAS(t *testing.T) {
 	}
 }
 
+// TestRebuildNoSnapshotTemplate_StoreErrors: the store's error comes back
+// as it is, and nothing is kicked, when the CAS fails, or when a CAS that
+// changed nothing finds no row on the re-read (a delete between the
+// request's read and the CAS: a 404, not a 412).
+func TestRebuildNoSnapshotTemplate_StoreErrors(t *testing.T) {
+	t.Run("the CAS fails", func(t *testing.T) {
+		svc, st, dir := newNoSnapshotRebuildHarness(t)
+		tpl := seedNoSnapshotTemplate(t, st, dir, "tpl-nosnap-cas-error", models.TemplateStatusReadyNoSnapshot)
+		snap := &fakeTemplateSnapshotter{}
+		svc.SetTemplateSnapshotter(snap)
+		svc.SetTemplateCIDAllocator(&fakeCIDAllocator{cid: 42})
+		if err := st.Close(); err != nil {
+			t.Fatalf("store.Close: %v", err)
+		}
+		gaugeBefore := intValue(templateUnhealthyGauge)
+		err := svc.rebuildNoSnapshotTemplate(context.Background(), tpl)
+		if err == nil || errors.Is(err, models.ErrTemplateNotRebuildable) {
+			t.Fatalf("err = %v, want the store's error", err)
+		}
+		svc.WaitForTemplateRebuilds(5 * time.Second)
+		snap.mu.Lock()
+		calls := snap.calls
+		snap.mu.Unlock()
+		if calls != 0 {
+			t.Errorf("snapshotter calls = %d, want 0", calls)
+		}
+		if g := intValue(templateUnhealthyGauge); g != gaugeBefore {
+			t.Errorf("unhealthy gauge = %d, want %d", g, gaugeBefore)
+		}
+	})
+	t.Run("the row is gone", func(t *testing.T) {
+		svc, _, _ := newNoSnapshotRebuildHarness(t)
+		svc.SetTemplateSnapshotter(&fakeTemplateSnapshotter{})
+		svc.SetTemplateCIDAllocator(&fakeCIDAllocator{cid: 42})
+		gone := &models.Template{ID: "tpl-nosnap-gone", Status: models.TemplateStatusReadyNoSnapshot, RootfsPath: "/nonexistent/rootfs.ext4"}
+		if err := svc.rebuildNoSnapshotTemplate(context.Background(), gone); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("err = %v, want not found", err)
+		}
+	})
+}
+
 // TestRebuildTemplateSnapshot_PushesTheNewSnapshot: on a node that pushes
 // templates, a rebuild marks the template for a push and wakes the push
 // worker, as a build and a re-save do. Without it the registry kept the old
