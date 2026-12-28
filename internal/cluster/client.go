@@ -76,6 +76,10 @@ type Cluster struct {
 	// list of expired rows and its read of one, so a test can land a renew
 	// in that gap (reconcileReservations). Always nil in production.
 	reservationSweepBeforeReadHook func(sandboxID string)
+	// reservationSweepNowHook stands in for the clock the reservation sweep
+	// reads its now from, so a test can put a row's expiry exactly on that
+	// second (reconcileReservations, #2435). Always nil in production.
+	reservationSweepNowHook func() int64
 	// reservationSweepReadHook runs between the reservation sweep's read of
 	// an expired row and its cancel, so a test can land a renew in that
 	// gap (reconcileReservations). Always nil in production.

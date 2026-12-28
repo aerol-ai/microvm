@@ -671,7 +671,7 @@ func TestCov98PureBranches(t *testing.T) {
 	if err := validateCommandLifecycle(command{
 		Op: opReserveBatch,
 		Reservations: []reservationCommand{{
-			SandboxID: "sb", IncarnationID: "inc", SecretRef: "not-a-ref",
+			SandboxID: "sb", IncarnationID: "inc", SecretRef: "not-a-ref", ExpiresUnix: 1,
 		}},
 	}); err == nil {
 		t.Fatal("bad secret handle")

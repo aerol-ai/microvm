@@ -636,6 +636,9 @@ func (c *Cluster) reconcileReservations(ctx context.Context) {
 		return
 	}
 	now := time.Now().Unix()
+	if c.reservationSweepNowHook != nil {
+		now = c.reservationSweepNowHook()
+	}
 	for _, id := range c.fsm.expiredReservationIDs(now) {
 		if c.reservationSweepBeforeReadHook != nil {
 			c.reservationSweepBeforeReadHook(id)
