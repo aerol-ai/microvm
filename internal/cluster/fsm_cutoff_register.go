@@ -581,6 +581,7 @@ func (f *placementFSM) settleCutoffRecordLocked(r CutoffRegisterRow) {
 		spent := r.Amount.min(s.Amount)
 		s.Amount = s.Amount.sub(spent)
 		l.unknown[r.ShareSeq] = s
+		l.unknownSandboxes -= spent.Sandboxes
 		l.outstanding = l.outstanding.sub(spent)
 	}
 }
