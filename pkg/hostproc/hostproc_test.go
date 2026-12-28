@@ -451,8 +451,9 @@ func TestRedirectOwnOutputForAStartElsewhere(t *testing.T) {
 	}
 }
 
-// PIDCgroup and Exe read one process's cgroup v2 line and its exe link
-// (#2341: the stop of the WASM workers privilege mode single left).
+// PIDCgroup, Exe and Root read one process's cgroup v2 line, its exe link
+// and its root link (#2341 and #2367: the stops of the WASM workers and
+// V8 groups privilege mode single left).
 func TestPIDCgroupAndExe(t *testing.T) {
 	root := t.TempDir()
 	old := ProcRoot
@@ -468,6 +469,9 @@ func TestPIDCgroupAndExe(t *testing.T) {
 	if err := os.Symlink("/usr/local/bin/sandboxd (deleted)", filepath.Join(dir, "exe")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink("/srv/isolate-jail/t1 (deleted)", filepath.Join(dir, "root")); err != nil {
+		t.Fatal(err)
+	}
 	if got, err := PIDCgroup(42); err != nil || got != "/aerolvm-wasm" {
 		t.Fatalf("PIDCgroup = %q, %v", got, err)
 	}
@@ -479,5 +483,11 @@ func TestPIDCgroupAndExe(t *testing.T) {
 	}
 	if _, err := Exe(43); err == nil {
 		t.Fatal("Exe of a process that is not there")
+	}
+	if got, err := Root(42); err != nil || got != "/srv/isolate-jail/t1 (deleted)" {
+		t.Fatalf("Root = %q, %v", got, err)
+	}
+	if _, err := Root(43); err == nil {
+		t.Fatal("Root of a process that is not there")
 	}
 }
