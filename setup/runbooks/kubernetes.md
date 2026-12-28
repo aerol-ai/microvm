@@ -81,33 +81,21 @@ itself.
 
    The operator restarts that server's pod with its disk but without
    sandboxd.
-2. In one server pod, run the recovery. Follow
-   [lost-quorum-recovery.md](lost-quorum-recovery.md) for which server to
-   pick and what the command does, with one rule first: if the seed server
-   is left, recover on the seed, even when another server has newer Raft
-   state. This has a cost: writes that only the newer server had are lost.
-   The seed's `cluster.env` sets `SB_CLUSTER_BOOTSTRAP=true` and names no
-   peers, so `recover-quorum --rejoin` refuses on it, and a pod has no
-   tested way yet to join it again (issue #2469). Left in maintenance mode
-   instead, it stops the operator from replacing the lost servers.
-
-   The seed is usually server 0 (`<cluster>-server-0`), but check its file.
-   If server 0 lost its disk after the cell started, the operator made it
-   again with a join, and then no server is the seed. Only the seed prints
-   `SB_CLUSTER_BOOTSTRAP=true`:
-
-   ```bash
-   kubectl -n <namespace> exec <server pod> -- grep SB_CLUSTER_BOOTSTRAP /etc/sandboxd/cluster.env
-   ```
-
-   With no seed left, recover on the server with the newest Raft state.
+2. In one server pod, run the recovery. Pick the server with the newest
+   Raft state, as
+   [lost-quorum-recovery.md](lost-quorum-recovery.md#pick-the-recovery-node)
+   shows; that page also says what the command does. The seed server is no
+   exception: it can rejoin like any other server (step 4).
 
    ```bash
    kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum
    ```
 
    Do not add `--start`. In a pod, maintenance mode starts sandboxd, so
-   the command refuses `--start` before it changes anything.
+   the command refuses `--start` before it changes anything. The steps it
+   prints for the other servers name this server's gossip address in
+   `--peers`: its stable name and port, like
+   `<cluster>-server-1.<cluster>-servers.<namespace>.svc:7001`.
 
 3. Take only that server out of maintenance mode. sandboxd starts, applies
    `peers.json` and leads alone:
@@ -122,19 +110,25 @@ itself.
    servers as voters.
 
    ```bash
-   kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum --rejoin
+   kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum --rejoin --peers <leader>.<cluster>-servers.<namespace>.svc:7001
    kubectl annotate aerolnode <server> aerolvm.io/maintenance-
    ```
 
+   `--peers` names the server that leads now. `--rejoin` writes it into
+   the server's `cluster.env` as `SB_BOOTSTRAP_PEERS`, so the server finds
+   the cell through gossip. Give it on every server: the peers a server
+   got when it joined are pod IPs, and a pod gets a new IP when it
+   restarts.
+
+   On the seed, `--rejoin` also sets `SB_CLUSTER_BOOTSTRAP=false`. The seed
+   is the server whose `cluster.env` has `SB_CLUSTER_BOOTSTRAP=true`,
+   usually server 0. Without `--peers`, the seed's `--rejoin` refuses and
+   changes nothing. With its Raft log moved aside and that flag still on,
+   it would start a second cell. Do not run `recover-quorum` without
+   `--rejoin` on the seed either: that also makes a second cell.
+
    Before the next server, wait until, in `aerolvm describe node <server>`,
    Status shows Ready and `Voter: true`.
-
-   If another server already leads and the seed is still left, the seed's
-   `--rejoin` refuses. Do not recover it as well: that makes a second
-   cell. Leave it in maintenance mode until issue #2469 gives it a way
-   back. The operator replaces no lost server until it leaves. Out of
-   maintenance mode, sandboxd would start on its old Raft log, and a new
-   server could vote it in as a second leader.
 
 5. Check that a leader is back with `aerolvm cluster-info`. The operator
    then starts new servers in place of the lost ones.

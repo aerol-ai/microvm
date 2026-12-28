@@ -1375,7 +1375,8 @@ In short:
    ```
 
    It moves the stale Raft directory aside so the server rejoins as a new
-   voter.
+   voter. Do the seed first, and add `--peers <leader address>:7001` there:
+   the seed's `cluster.env` names no peers.
 4. Delete the servers that are gone for good (`aerolvm delete node <id>`)
    and add new ones with `aerolvm join-command --role server`.
 
