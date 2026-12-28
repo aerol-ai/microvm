@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"go/ast"
-	"go/constant"
 	"go/parser"
 	"go/token"
-	"go/types"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +14,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -110,231 +107,279 @@ func TestDoPeerCountsUnlistedNodeCalls(t *testing.T) {
 	}
 }
 
-// selfCallPath is one constant path in the packages that call DoPeer.
-type selfCallPath struct {
-	// self is the self-call rows a node reaches with this path as itself;
-	// each must be a customer row that names Peer (routetable selfCall).
-	self []string
-	// why says what the path is; for a path with no self, why it is not
-	// a node's own call.
-	why string
+// unresolvedPeerCalls is each place the guard stops reading a DoPeer
+// call's method or path (peer_call_paths_test.go), with why the call
+// reaches a route a node may call as itself. The key is the stop the
+// guard prints: "function: expression", or "function: why its callers
+// are not known". A new stop fails the guard until a reviewer adds it, or
+// makes the path constant; an entry that no longer stops anything fails
+// too.
+var unresolvedPeerCalls = map[string]string{
+	// The fan-out keeps each peer's client and endpoint in a
+	// secretPushTarget; the one place that sets endpoint, in the same
+	// function, is the peer's base plus PublicInternalSecretPath.
+	"cluster.pushSecretBlobToPeersLookupDialUntil: target.endpoint": "POST " + PublicInternalSecretPath + ": the internal route that stores a sandbox's sealed secret blob on a recipient node",
 }
 
-// selfCallPaths is every constant "/v1/" path, other than the
-// cluster-internal ones, in the non-test code of the packages that call
-// DoPeer (this package, and pkg/api's that do), with what it is. A peer
-// refuses a node's own call to a customer route whose row does not name
-// Peer, so a new path fails the guard until a reviewer decides which it
-// is. An entry no code uses fails too.
-var selfCallPaths = map[string]selfCallPath{
-	"/v1/cluster/members":  {self: []string{"GET /v1/cluster/members"}, why: "Agent.Members"},
-	"/v1/cluster/members/": {self: []string{"DELETE /v1/cluster/members/{id}"}, why: "Agent.RemoveMember (its own id), and a follower's forwardRemoveMemberToLeader"},
-	"/v1/cluster/leader":   {self: []string{"GET /v1/cluster/leader"}, why: "Agent.Leader"},
-	"/v1/capacity":         {self: []string{"GET /v1/capacity"}, why: "a server's capacity-lease loop reads each owner (fetchCapacitySnapshot)"},
-	"/v1/cluster/nodes/": {self: []string{"GET /v1/cluster/nodes/{id}", "DELETE /v1/cluster/nodes/{id}"},
-		why: "Agent.NodeDetail (its own id) and a follower's forwardDeleteNodeToLeader; also the prefix of the leader's commands to a node (/move, /upgrade, /restore-holds), which are cluster.internal"},
-	"/v1/join":                                   {why: "the join listener's route, not the API's: a joining machine sends it with a join token"},
-	"/v1/join/cluster-info":                      {why: "the join listener's route, not the API's"},
-	"/v1/join/preflight":                         {why: "the join listener's route, not the API's"},
-	"/v1/join/by-certificate":                    {why: "the join listener's route, not the API's"},
-	"/v1/cluster/join-tokens":                    {why: "internal/nodejoin calls it on its own node's API with the node-local token: an operator's call, not a node's"},
-	"/v1/cluster/adopt":                          {why: "internal/nodejoin calls it on its own node's API with the node-local token: an operator's call, not a node's"},
-	"/v1/cluster/wasm-migrate":                   {why: "the operator's route; this package only names it"},
-	"/v1/sandboxes":                              {why: "the list fan-out sends the caller's request on, with StampForward's marker"},
-	"/v1/snapshots":                              {why: "the snapshot list fan-out sends the caller's request on, with StampForward's marker"},
-	"/v1/sandboxes/{id}/sessions":                {why: "a mux pattern pkg/api/v1 registers"},
-	"/v1/sandboxes/{id}/sessions/{path...}":      {why: "a mux pattern pkg/api/v1 registers"},
-	"/v1/sandboxes/{id}/toolbox":                 {why: "a mux pattern pkg/api/v1 registers"},
-	"/v1/sandboxes/{id}/toolbox/{path...}":       {why: "a mux pattern pkg/api/v1 registers"},
-	"/v1/cluster/upgrade/signing/start":          {why: "a path the handler reads off its own request (server_signing.go)"},
-	"/v1/cluster/upgrade/signing/end-old-tokens": {why: "a path the handler reads off its own request (server_signing.go)"},
-}
+const (
+	doPeerFullName       = clusterImportPath + ".DoPeer"
+	stampForwardFullName = clusterImportPath + ".StampForward"
+)
 
-const doPeerFullName = "github.com/aerol-ai/microvm/internal/cluster.DoPeer"
-
-// The static half of the self-call rule (#2015): every constant path the
-// DoPeer packages hold is on selfCallPaths, each self-call it names is a
-// customer row that names Peer, and every such row is named by a path, so
-// the call sites and the list agree both ways. It reads types, so a path
-// built from constants ("/v1" + "/capacity", a named constant) counts as
-// its value.
+// The static half of the self-call rule (#2015, #2420): the guard reads
+// the method and path of every DoPeer call in the packages that hold a
+// peer client (peerClientPackages), through wrappers and helpers, and
+// checks each against the route table the peer uses (routetable
+// PeerReaches): a node's own call must reach a row that names Peer. A
+// forward (the request goes through StampForward) carries the caller's
+// own request and is the receiver's to check (#2406). Every self-call row
+// (a customer row that names Peer) must be reached by a call, so the call
+// sites and the table agree both ways.
 func TestNodeSelfCallPathsGuard(t *testing.T) {
-	pkgs := typeCheckForGuard(t, ".", "../../pkg/api/...")
-	found, scanned := peerPathConstants(pkgs, doPeerFullName)
-	root, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var dirs []string
-	for _, dir := range scanned {
-		rel, err := filepath.Rel(root, dir)
-		if err != nil {
-			t.Fatal(err)
+	pkgs := peerClientPackages(t)
+	r := newPeerCallResolver(pkgs)
+	sites := r.callers[doPeerFullName]
+	calls, stops, forwards := r.peerCalls(doPeerFullName, stampForwardFullName)
+	for _, want := range []string{clusterImportPath, apiImportPath + "/clusterlist", apiImportPath + "/v1"} {
+		found := false
+		for _, site := range sites {
+			found = found || site.pkg.path == want
 		}
-		dirs = append(dirs, filepath.ToSlash(rel))
-	}
-	for _, want := range []string{"internal/cluster", "pkg/api/clusterlist", "pkg/api/v1"} {
-		if !slices.Contains(dirs, want) {
-			t.Errorf("the guard did not scan %s, which calls DoPeer (scanned %v)", want, dirs)
+		if !found {
+			t.Errorf("the guard found no DoPeer call in %s, which makes them (read %d packages)", want, len(pkgs))
 		}
 	}
-	for path, at := range found {
-		if _, ok := selfCallPaths[path]; !ok {
-			t.Errorf("%s: %q is a /v1/ path in a package that calls DoPeer; add it to selfCallPaths: a self-call row it reaches as a node, or why it is not a node's own call", strings.Join(at, ", "), path)
-		}
+	if len(calls) == 0 || forwards == 0 {
+		t.Fatalf("read %d calls and %d forwards from %d DoPeer calls: the reader is broken", len(calls), forwards, len(sites))
 	}
 	named := map[string]bool{}
-	for path, entry := range selfCallPaths {
-		if _, ok := found[path]; !ok {
-			t.Errorf("selfCallPaths names %q, which no code in the DoPeer packages holds: remove it", path)
+	for _, c := range calls {
+		req := httptest.NewRequest(c.method, "https://peer.invalid"+c.path, nil)
+		l, pattern, row, ok := routetable.PeerReaches(req)
+		switch {
+		case !ok:
+			t.Errorf("%s: %s %s reaches no route on a peer's internal listener: a typo, or a route that moved", c.at, c.method, c.path)
+		case !row.Allows(routetable.Peer):
+			t.Errorf("%s: %s %s reaches %s (%s), whose row does not name Peer: the peer refuses a node's own call there", c.at, c.method, c.path, pattern, l)
+		case l == routetable.API && row.Allows(routetable.Customer):
+			named[pattern] = true
 		}
-		if entry.why == "" {
-			t.Errorf("selfCallPaths %q says nothing", path)
+		if testing.Verbose() {
+			t.Logf("%s: %s %s -> %s %s", c.at, c.method, c.path, l, pattern)
 		}
-		for _, p := range entry.self {
-			named[p] = true
-			row, ok := routetable.Lookup(routetable.API, p)
-			if !ok || !row.Allows(routetable.Peer) || !row.Allows(routetable.Customer) {
-				t.Errorf("selfCallPaths %q reaches %s, which is not a customer row that names Peer (routetable selfCall): the peer refuses it", path, p)
-			}
-			if !strings.HasPrefix(strings.SplitN(p, " ", 2)[1], strings.TrimSuffix(path, "/")) {
-				t.Errorf("selfCallPaths %q names %s, which it is not a path of", path, p)
-			}
+	}
+	for stop, at := range stops {
+		if _, ok := unresolvedPeerCalls[stop]; !ok {
+			t.Errorf("%s: the guard cannot read this peer call's method or path past %q; make it constant, or add it to unresolvedPeerCalls with why the call reaches a route a node may call", strings.Join(at, ", "), stop)
+		}
+	}
+	for stop, why := range unresolvedPeerCalls {
+		if _, ok := stops[stop]; !ok {
+			t.Errorf("unresolvedPeerCalls names %q, where no read stops now: remove it", stop)
+		}
+		if strings.TrimSpace(why) == "" {
+			t.Errorf("unresolvedPeerCalls %q says nothing", stop)
 		}
 	}
 	for _, p := range routetable.Patterns(routetable.API) {
 		row, _ := routetable.Lookup(routetable.API, p)
 		if row.Allows(routetable.Peer) && row.Allows(routetable.Customer) && !named[p] {
-			t.Errorf("%s is a self-call row, but no path in the DoPeer packages reaches it: drop selfCall from its row", p)
+			t.Errorf("%s is a self-call row, but no DoPeer call reaches it: drop selfCall from its row", p)
 		}
 	}
+	t.Logf("%d DoPeer calls: %d method and path pairs, %d forwards, %d reviewed stops", len(sites), len(calls), forwards, len(stops))
 }
 
-// peerPathConstants lists, by value, where each constant string that is a
-// "/v1/" path outside /v1/cluster/internal/ appears in the packages of pkgs
-// that use the function doPeer names, and which packages it read. A
-// constant expression counts once, at its widest: "/v1" + "/x" is
-// "/v1/x", not its parts.
-func peerPathConstants(pkgs []guardPackage, doPeer string) (found map[string][]string, scanned []string) {
-	found = map[string][]string{}
-	for _, pkg := range pkgs {
-		calls := false
-		for _, obj := range pkg.info.Uses {
-			if f, ok := obj.(*types.Func); ok && f.FullName() == doPeer {
-				calls = true
-				break
-			}
-		}
-		if !calls {
-			continue
-		}
-		scanned = append(scanned, pkg.dir)
-		for _, file := range pkg.files {
-			ast.Inspect(file, func(n ast.Node) bool {
-				e, ok := n.(ast.Expr)
-				if !ok {
-					return true
-				}
-				tv, ok := pkg.info.Types[e]
-				if !ok || tv.Value == nil || tv.Value.Kind() != constant.String {
-					return true
-				}
-				if s := constant.StringVal(tv.Value); strings.HasPrefix(s, "/v1/") && !strings.HasPrefix(s, "/v1/cluster/internal/") {
-					pos := pkg.fset.Position(e.Pos())
-					found[s] = append(found[s], filepath.Base(pos.Filename)+":"+strconv.Itoa(pos.Line))
-				}
-				return false
-			})
-		}
-	}
-	for _, at := range found {
-		sort.Strings(at)
-	}
-	sort.Strings(scanned)
-	return found, scanned
-}
+// The reader itself, on a fixture: it reads a literal, a folded constant,
+// fmt.Sprintf, a helper's return with its += query, a wrapper's
+// parameters through two calls, and skips a forward; it stops at a
+// request's own path, a field, an exported wrapper, a wrapper used as a
+// value, a request passed in, and a method it cannot read.
+func TestPeerCallResolver(t *testing.T) {
+	src := `package x
 
-// The scanner itself: it finds a literal, a named constant, a constant
-// folded from parts and a format string, each at its widest, skips the
-// cluster-internal prefix and other roots, and reads only a package that
-// uses DoPeer.
-func TestPeerPathConstantsScanner(t *testing.T) {
-	dir := t.TempDir()
-	files := map[string]string{
-		"x/calls.go": `package x
-
-import "fmt"
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+)
 
 const prefix = "/v1"
 
-const named = "/v1/named"
+const nodesPath = prefix + "/nodes/"
 
-func DoPeer(string) {}
+func DoPeer(*http.Client, *http.Request) (*http.Response, error) { return nil, nil }
 
-func calls(id string) {
-	DoPeer("/v1/literal")
-	DoPeer(prefix + "/folded")
-	DoPeer(prefix + "/folded/" + id)
-	DoPeer(named)
-	DoPeer(fmt.Sprintf("/v1/format/%s", id))
-	DoPeer("/v1/cluster/internal/skipped")
-	DoPeer("/v2/skipped")
-	DoPeer(prefix)
+func StampForward(*http.Request) {}
+
+type member struct{ InternalURL string }
+
+func literal(m member) {
+	req, _ := http.NewRequest(http.MethodGet, strings.TrimRight(m.InternalURL, "/")+"/v1/literal?x=1", nil)
+	DoPeer(nil, req)
 }
-`,
-		"y/other.go": `package y
 
-func other() string { return "/v1/not-a-dopeer-package" }
-`,
+func folded(base, id string) {
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, base+nodesPath+url.PathEscape(id)+"/move", nil)
+	DoPeer(nil, req)
+}
+
+func sprintf(base, id string) {
+	req, _ := http.NewRequest("DELETE", fmt.Sprintf("%s/v1/sprintf/%s", base, id), nil)
+	DoPeer(nil, req)
+}
+
+func nodePath(id string, force bool) string {
+	p := nodesPath + url.PathEscape(id)
+	if force {
+		p += "?force=true"
+	}
+	return p
+}
+
+func wrapper(base, method, path string) {
+	req, _ := http.NewRequest(method, base+path, nil)
+	DoPeer(nil, req)
+}
+
+func outer(base, path string) { wrapper(base, http.MethodGet, path) }
+
+func callers(base, id string) {
+	wrapper(base, http.MethodDelete, nodePath(id, true))
+	outer(base, prefix+"/outer")
+}
+
+func forward(base string, in *http.Request) {
+	req, _ := http.NewRequest(in.Method, base+in.URL.RequestURI(), nil)
+	StampForward(req)
+	DoPeer(nil, req)
+}
+
+func fromRequest(base string, in *http.Request) {
+	req, _ := http.NewRequest(http.MethodGet, base+in.URL.RequestURI(), nil)
+	DoPeer(nil, req)
+}
+
+type target struct{ endpoint string }
+
+func field(t target) {
+	req, _ := http.NewRequest(http.MethodGet, t.endpoint, nil)
+	DoPeer(nil, req)
+}
+
+func Exported(base, path string) {
+	req, _ := http.NewRequest(http.MethodGet, base+path, nil)
+	DoPeer(nil, req)
+}
+
+func asValue(base, path string) {
+	req, _ := http.NewRequest(http.MethodGet, base+path, nil)
+	DoPeer(nil, req)
+}
+
+var _ = asValue
+
+func passed(req *http.Request) { DoPeer(nil, req) }
+
+func methodHole(base string, in *http.Request) {
+	req, _ := http.NewRequest(in.Method, base+"/v1/m", nil)
+	DoPeer(nil, req)
+}
+
+func use() { Exported("", "/v1/e") }
+`
+	dir := t.TempDir()
+	path := filepath.Join(dir, "x.go")
+	if err := os.WriteFile(path, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	gobin, err := exec.LookPath("go")
 	if err != nil {
 		t.Fatalf("the go command is needed to read export data: %v", err)
 	}
-	out, err := exec.Command(gobin, "list", "-export", "-deps", "-f", "{{.ImportPath}}\t{{.Export}}", "fmt").Output()
+	out, err := exec.Command(gobin, "list", "-export", "-deps", "-f", "{{.ImportPath}}\t{{.Export}}", "context", "fmt", "net/http", "net/url", "strings").Output()
 	if err != nil {
 		t.Fatalf("go list -export: %v", err)
 	}
 	exports := map[string]string{}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if path, file, ok := strings.Cut(line, "\t"); ok && file != "" {
-			exports[path] = file
+		if p, file, ok := strings.Cut(line, "\t"); ok && file != "" {
+			exports[p] = file
 		}
 	}
-	var pkgs []guardPackage
-	for _, name := range []string{"x/calls.go", "y/other.go"} {
-		path := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(files[name]), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		fset := token.NewFileSet()
-		f, err := parser.ParseFile(fset, path, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		importPath := "example.com/" + filepath.Dir(name)
-		pkgs = append(pkgs, guardPackage{dir: filepath.Dir(path), fset: fset, files: []*ast.File{f}, info: typeCheckGuardFiles(t, fset, importPath, []*ast.File{f}, exports)})
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	found, scanned := peerPathConstants(pkgs, "example.com/x.DoPeer")
+	pkg := guardPackage{path: "example.com/x", dir: dir, fset: fset, files: []*ast.File{f}, info: typeCheckGuardFiles(t, fset, "example.com/x", []*ast.File{f}, exports)}
+	r := newPeerCallResolver([]guardPackage{pkg})
+	calls, stops, forwards := r.peerCalls("example.com/x.DoPeer", "example.com/x.StampForward")
 	var got []string
-	for path, at := range found {
-		got = append(got, path+"@"+strings.Join(at, ","))
+	for _, c := range calls {
+		got = append(got, c.at+" "+c.method+" "+c.path)
+	}
+	want := []string{
+		"x.go:23 GET /v1/literal",
+		"x.go:28 POST /v1/nodes/x/move",
+		"x.go:33 DELETE /v1/sprintf/x",
+		"x.go:46 via x.go:49 via x.go:53 GET /v1/outer",
+		"x.go:46 via x.go:52 DELETE /v1/nodes/x",
 	}
 	sort.Strings(got)
-	want := []string{
-		"/v1/folded/@calls.go:14",
-		"/v1/folded@calls.go:13",
-		"/v1/format/%s@calls.go:16",
-		"/v1/literal@calls.go:12",
-		"/v1/named@calls.go:15,calls.go:7",
-	}
 	if !slices.Equal(got, want) {
-		t.Fatalf("found %v, want %v", got, want)
+		t.Errorf("calls:\n got %q\nwant %q", got, want)
 	}
-	if len(scanned) != 1 || filepath.Base(scanned[0]) != "x" {
-		t.Fatalf("scanned %v, want only the package that uses DoPeer", scanned)
+	if forwards != 1 {
+		t.Errorf("forwards = %d, want 1", forwards)
+	}
+	var gotStops []string
+	for stop, at := range stops {
+		gotStops = append(gotStops, strings.Join(at, ",")+" "+stop)
+	}
+	sort.Strings(gotStops)
+	wantStops := []string{
+		"x.go:64 x.fromRequest: in.URL.RequestURI()",
+		"x.go:71 x.field: t.endpoint",
+		"x.go:76 x.Exported: path (exported, so its callers may be outside the packages read)",
+		"x.go:81 x.asValue: path (used as a value, so its callers are not known)",
+		"x.go:86 x.passed: req (not a local request)",
+		"x.go:90 x.methodHole: in.Method",
+	}
+	if !slices.Equal(gotStops, wantStops) {
+		t.Errorf("stops:\n got %q\nwant %q", gotStops, wantStops)
+	}
+}
+
+// peerURLPath reads the path out of a URL's shape, and stops where the
+// path starts on a hole.
+func TestPeerURLPath(t *testing.T) {
+	h := func(at string) peerPart { return peerPart{hole: true, at: at} }
+	c := func(s string) peerPart { return peerPart{text: s} }
+	for _, tc := range []struct {
+		shape      peerShape
+		path, stop string
+	}{
+		{shape: peerShape{h("base"), c("/v1/a?b=c")}, path: "/v1/a"},
+		{shape: peerShape{c("https://"), h("host"), c(":7002/v1/a/"), h("id"), c("/b#f")}, path: "/v1/a/x/b"},
+		{shape: peerShape{c("/v1/a")}, path: "/v1/a"},
+		{shape: peerShape{c("https://peer:7002/v1/a")}, path: "/v1/a"},
+		{shape: peerShape{h("base"), h("path")}, stop: "path"},
+		{shape: peerShape{h("base"), h("path"), c("/move")}, stop: "path"},
+		{shape: peerShape{h("endpoint")}, stop: "endpoint"},
+		{shape: peerShape{c("peer")}, stop: "a URL with no path: peer"},
+	} {
+		path, stop := peerURLPath(tc.shape)
+		if path != tc.path || stop != tc.stop {
+			t.Errorf("peerURLPath(%s) = %q, %q; want %q, %q", tc.shape, path, stop, tc.path, tc.stop)
+		}
+	}
+	if m, stop := peerMethod(peerShape{c("GE"), c("T")}); m != "GET" || stop != "" {
+		t.Errorf("peerMethod = %q, %q", m, stop)
+	}
+	if m, stop := peerMethod(peerShape{}); m != "" || stop != "an empty method" {
+		t.Errorf("peerMethod(empty) = %q, %q", m, stop)
 	}
 }

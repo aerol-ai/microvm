@@ -448,7 +448,7 @@ func (c *Cluster) checkSignedTokenCap(rec identity.TokenRecord, now time.Time) e
 	if _, ok := tokens.lookup(rec.ID); ok {
 		return nil
 	}
-	if n := tokens.countLiveSigned(now); n >= MaxLiveSignedTokens {
+	if n, full := tokens.liveSignedAtCap(now, MaxLiveSignedTokens); full {
 		return fmt.Errorf("%w: %d live, the cap is %d", ErrAPITokenSignedLimit, n, MaxLiveSignedTokens)
 	}
 	return nil

@@ -296,6 +296,12 @@ type TokenMirror struct {
 	// another's.
 	uncarryIndex      uint64
 	uncarryGeneration string
+	// uncarryRetry is an uncarry record the store could not release, kept
+	// to try again at uncarryRetryAt, on the sync backoff (releaseUncarry,
+	// #2122). Under pollMu.
+	uncarryRetry   *TokenUncarry
+	uncarryRetryAt time.Time
+	uncarryBackoff time.Duration
 	// resetWindow is the next walk's wait after a reset (nanos; -1 for
 	// none); resetting is true from a reset until its walk lands.
 	resetWindow atomic.Int64
@@ -485,10 +491,16 @@ func (m *TokenMirror) pollDelay() time.Duration {
 func (m *TokenMirror) Sync(ctx context.Context) error {
 	m.pollMu.Lock()
 	defer m.pollMu.Unlock()
+	var err error
 	if m.needResync.Load() {
-		return m.resync(ctx)
+		err = m.resync(ctx)
+	} else {
+		err = m.poll(ctx)
 	}
-	return m.poll(ctx)
+	// A quiet cell answers no change, so the poll above may not have
+	// reached its release: try a kept one here once it is due.
+	m.releaseUncarry(ctx, nil)
+	return err
 }
 
 // TokenCatchUp is a token index that can catch up before it answers a
@@ -687,11 +699,7 @@ func (m *TokenMirror) poll(ctx context.Context) error {
 		}
 		m.mu.Unlock()
 		m.gate.forget(gone...)
-		if err := m.applyUncarry(ctx, resp.Uncarry); err != nil {
-			// The cursor moved past the record: walk again to see it.
-			m.needResync.Store(true)
-			return err
-		}
+		m.releaseUncarry(ctx, resp.Uncarry)
 		if !resp.More {
 			m.markSynced()
 			return nil
@@ -881,11 +889,8 @@ func (m *TokenMirror) resync(ctx context.Context) error {
 	}
 	// After the carry, so an uncarry of this generation lifts what the
 	// walk just carried. A failure leaves the ids refused, the safe side,
-	// and the next walk tries again.
-	if err := m.applyUncarry(ctx, uncarry); err != nil {
-		m.needResync.Store(true)
-		m.logWarn("identity: token uncarry not applied; the next walk retries", "err", err)
-	}
+	// and keeps the record for a retry.
+	m.releaseUncarry(ctx, uncarry)
 	m.logInfo("identity: token mirror synced from a full page walk", "tokens", len(rows), "cursor", cursor, "pages", pages)
 	return nil
 }

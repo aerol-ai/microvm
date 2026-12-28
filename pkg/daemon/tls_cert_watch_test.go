@@ -731,6 +731,98 @@ func TestEdgeCertReloaderWaitsLongerAfterEachMiss(t *testing.T) {
 	}
 }
 
+// A Secret put back while the edge could not be read (#2014 item 4). The
+// edge serves A; the file becomes B while the handshake fails (no :443), so
+// Caddy takes B at the reload and B stays pending; then the file goes back
+// to A. Before, every check saw the file equal to the loaded A and returned,
+// and the edge served B until it restarted or the Secret changed again.
+// Now the check looks at the edge while B is pending: it reloads A when the
+// edge serves another certificate, takes A with no reload when the edge
+// still serves it, and waits while the edge is unread.
+func TestEdgeCertReloaderRevertWhileUnread(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// tookB: the reload while unread made the edge serve B.
+		tookB bool
+		// downAfter: checks after the revert with the handshake still failing.
+		downAfter   int
+		wantReloads int
+	}{
+		{"the edge took B: A is reloaded", true, 0, 1},
+		{"the edge kept A: taken with no reload", false, 0, 0},
+		{"the edge unread for a while, then on B: one reload once it answers", true, 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cert := filepath.Join(dir, "tls.crt")
+			write := func(c *x509.Certificate) {
+				replaceFile(t, cert, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})))
+			}
+			a, _, _ := testCert(t, time.Now().Add(80*24*time.Hour))
+			b, _, _ := testCert(t, time.Now().Add(90*24*time.Hour))
+			write(a)
+			var serving atomic.Pointer[x509.Certificate]
+			var down atomic.Bool
+			var reloads atomic.Int32
+			takeB := tc.tookB
+			r := &edgeCertReloader{
+				path: cert,
+				reload: func(context.Context) (bool, error) {
+					reloads.Add(1)
+					leaf, err := fileLeaf(cert)
+					if err != nil {
+						return false, err
+					}
+					if !down.Load() || takeB {
+						serving.Store(leaf) // Caddy reads its files again
+					}
+					return true, nil
+				},
+				served: func(context.Context) (*x509.Certificate, error) {
+					if down.Load() {
+						return nil, errors.New("connection refused")
+					}
+					return serving.Load(), nil
+				},
+				logger: slog.New(slog.NewTextHandler(&syncBuf{}, nil)),
+			}
+			ctx := context.Background()
+			r.check(ctx) // boot: the edge serves A
+			if !bytes.Equal(serving.Load().Raw, a.Raw) || r.loaded == ([32]byte{}) {
+				t.Fatal("harness: A is not loaded at boot")
+			}
+
+			down.Store(true)
+			write(b)
+			r.check(ctx) // Caddy reloads; the handshake fails, so B is pending
+			if r.pending == ([32]byte{}) {
+				t.Fatal("harness: B is not pending")
+			}
+			write(a)
+			before := reloads.Load()
+			for range tc.downAfter {
+				r.check(ctx)
+			}
+			if got := reloads.Load() - before; got != 0 {
+				t.Fatalf("%d reloads while the edge was unread, want 0", got)
+			}
+			down.Store(false)
+			for range 20 {
+				r.check(ctx)
+			}
+			if got := reloads.Load() - before; got != int32(tc.wantReloads) {
+				t.Fatalf("%d reloads after the revert, want %d", got, tc.wantReloads)
+			}
+			if !bytes.Equal(serving.Load().Raw, a.Raw) {
+				t.Fatal("after 20 checks the edge still serves B, the certificate the Secret no longer holds")
+			}
+			if r.pending != ([32]byte{}) || r.loaded == ([32]byte{}) {
+				t.Fatalf("pending %x, loaded %x: want A loaded and nothing pending", r.pending, r.loaded)
+			}
+		})
+	}
+}
+
 // The file removed between the digest and the parse (the kubelet swapping
 // the link): the read fails and nothing changes.
 func TestLeafNotAfterMissingFile(t *testing.T) {

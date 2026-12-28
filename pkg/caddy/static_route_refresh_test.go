@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -317,5 +318,201 @@ func TestStaticSandboxRouteFixture(t *testing.T) {
 		if !sameJSON(route, want[form]) {
 			t.Fatalf("%s owner route differs from %s (record it again with AEROLVM_ROUTE_FIXTURE_RECORD=1):\n%s", form, path, route)
 		}
+	}
+}
+
+// ingressRoutesJSON is the three tls-mux routes commit writes, in order,
+// with the SNI route in the plugin's layer4 form or the resolver dial.
+func ingressRoutesJSON(t *testing.T, c *Client, l4 bool) []string {
+	t.Helper()
+	spec := testSpec
+	spec.L4Route = l4
+	var out []string
+	for _, r := range c.StaticIngressRoutes(spec) {
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, string(raw))
+	}
+	return out
+}
+
+// selfDialRanges is the self-dial route's range list, whatever it holds.
+var selfDialRanges = regexp.MustCompile(`"ranges":\[[^\]]*\]`)
+
+// olderIngressRoutes are the tls-mux routes as an older sandboxd wrote
+// them: the self-dial route on LocalIP alone (before it took all of
+// loopback), and the SNI route with an older dial (layer4 form: a slower
+// refresh; resolver form: no rt.internal zone).
+func olderIngressRoutes(t *testing.T, c *Client, l4 bool) []string {
+	t.Helper()
+	routes := ingressRoutesJSON(t, c, l4)
+	older := []string{
+		selfDialRanges.ReplaceAllString(routes[0], `"ranges":["127.0.0.1/32"]`),
+		routes[1],
+		strings.Replace(routes[2], `"refresh":"1s"`, `"refresh":"5s"`, 1),
+	}
+	if !l4 {
+		older[2] = strings.Replace(routes[2], "{l4.tls.server_name}."+RouteDNSZone+":443", "{l4.tls.server_name}:443", 1)
+	}
+	for i := range routes {
+		if i != 1 && older[i] == routes[i] {
+			t.Fatalf("route %d: the older form is the current one (fixture broken)", i)
+		}
+	}
+	return older
+}
+
+func configWithIngressRoutes(routes ...string) string {
+	all := append(append([]string(nil), routes...), `{"handle":[{"handler":"proxy","upstreams":[{"dial":["127.0.0.1:8443"]}]}]}`)
+	return `{"apps":{"http":{"servers":{"srv0":{"routes":[{"@id":"api","match":[{"host":["d.test"]}]}]}}},
+	  "layer4":{"servers":{"tls-mux":{"listen":[":443"],"routes":[` + strings.Join(all, ",") + `]}}}}}`
+}
+
+// #2080: the tls-mux routes are brought up to date in place, each in the
+// form it loaded with, and only those that differ; a current set is left
+// alone; and nothing is inserted before commit.
+func TestRefreshStaticIngressRoutes(t *testing.T) {
+	ctx := context.Background()
+	_, shape := newFullCaddy(t, dynamicConfig)
+	l4, stock := ingressRoutesJSON(t, shape, true), ingressRoutesJSON(t, shape, false)
+	oldL4, oldStock := olderIngressRoutes(t, shape, true), olderIngressRoutes(t, shape, false)
+	for _, tc := range []struct {
+		name      string
+		cfg       string
+		want      []string // the tls-mux routes after, in order; nil: none
+		wantWrote int
+	}{
+		{"older routes, layer4 form: brought up to date in place", configWithIngressRoutes(oldL4...), l4, 2},
+		{"older routes, resolver form: brought up to date in place", configWithIngressRoutes(oldStock...), stock, 2},
+		{"only the self-dial route is older", configWithIngressRoutes(oldL4[0], l4[1], l4[2]), l4, 1},
+		{"current routes, layer4 form: left alone", configWithIngressRoutes(l4...), l4, 0},
+		{"current routes, resolver form: left alone", configWithIngressRoutes(stock...), stock, 0},
+		{"no routes: nothing is added before commit", configWithIngressRoutes(), nil, 0},
+		{"one route only: the others are not added", configWithIngressRoutes(oldL4[2]), []string{l4[2]}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c := newFullCaddy(t, tc.cfg)
+			wrote, err := c.RefreshStaticIngressRoutes(ctx, testSpec)
+			if err != nil || wrote != tc.wantWrote {
+				t.Fatalf("refresh = %d, %v; want %d", wrote, err, tc.wantWrote)
+			}
+			if loads, writes := f.counts(); loads != 0 || writes != tc.wantWrote {
+				t.Fatalf("loads=%d writes=%d, want %d writes", loads, writes, tc.wantWrote)
+			}
+			f.mu.Lock()
+			got, _ := lookup(f.emu.root, splitPath("/apps/layer4/servers/tls-mux/routes"))
+			f.mu.Unlock()
+			routes := got.([]any)
+			if len(routes) != len(tc.want)+1 {
+				t.Fatalf("%d tls-mux routes, want %d and the fallback", len(routes), len(tc.want))
+			}
+			for i, want := range tc.want {
+				raw, _ := json.Marshal(routes[i])
+				if !sameJSON(raw, []byte(want)) {
+					t.Fatalf("route %d after refresh:\n%s\nwant\n%s", i, raw, want)
+				}
+			}
+			// A second boot writes nothing.
+			if wrote, err := c.RefreshStaticIngressRoutes(ctx, testSpec); err != nil || wrote != 0 {
+				t.Fatalf("second refresh = %d, %v", wrote, err)
+			}
+		})
+	}
+}
+
+// Off where commit gives no tls-mux routes, quiet with no Caddy listening,
+// an error when Caddy answers badly, tried again on a dropped connection.
+func TestRefreshStaticIngressRoutesEdges(t *testing.T) {
+	ctx := context.Background()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	withTLS := func(url string) config.Config {
+		cfg := adminRefreshConfig(url)
+		cfg.L4TLSListen, cfg.L4TLSFallback = ":443", "127.0.0.1:8443"
+		return cfg
+	}
+	for _, cfg := range []config.Config{
+		withTLS("http://" + addr),                                                // Caddy not listening
+		adminRefreshConfig("http://" + addr),                                     // no tls-mux listener
+		{CaddyAdminURL: "http://" + addr, Domain: "d.test", L4TLSListen: ":443"}, // Caddy off
+	} {
+		if wrote, err := New(cfg).RefreshStaticIngressRoutes(ctx, testSpec); err != nil || wrote != 0 {
+			t.Fatalf("refresh on %+v = %d, %v; want nothing", cfg, wrote, err)
+		}
+	}
+
+	defer func(n int, w time.Duration) { refreshAttempts, refreshRetryWait = n, w }(refreshAttempts, refreshRetryWait)
+	refreshAttempts, refreshRetryWait = 3, 10*time.Millisecond
+	shape := New(withTLS("http://127.0.0.1:1"))
+	old := olderIngressRoutes(t, shape, true)
+	for _, tc := range []struct {
+		name    string
+		get     int
+		drops   int32
+		edit    int
+		wantErr string
+		wrote   int
+	}{
+		{name: "the read fails", get: http.StatusInternalServerError, wantErr: "get static route " + StaticLoopbackRouteID},
+		{name: "the write fails", edit: http.StatusBadRequest, wantErr: "refresh static route " + StaticLoopbackRouteID},
+		{name: "dropped once, then written", drops: 1, wrote: 2},
+		{name: "always dropped", drops: 100, wantErr: "get static route"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seen atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if seen.Add(1) <= tc.drops {
+					if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+						_ = conn.Close()
+					}
+					return
+				}
+				switch {
+				case r.Method == http.MethodGet && tc.get != 0:
+					w.WriteHeader(tc.get)
+				case r.Method == http.MethodGet:
+					for i, id := range []string{StaticLoopbackRouteID, StaticApexSNIRouteID, StaticSNIRouteID} {
+						if r.URL.Path == "/id/"+id {
+							_, _ = w.Write([]byte(old[i]))
+						}
+					}
+				case tc.edit != 0:
+					w.WriteHeader(tc.edit)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			wrote, err := New(withTLS(srv.URL)).RefreshStaticIngressRoutes(ctx, testSpec)
+			if tc.wantErr == "" {
+				if err != nil || wrote != tc.wrote {
+					t.Fatalf("refresh = %d, %v; want %d", wrote, err, tc.wrote)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("refresh error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestUsesL4Route(t *testing.T) {
+	c := New(adminRefreshConfig("http://127.0.0.1:1"))
+	sni := func(l4 bool) []byte {
+		spec := testSpec
+		spec.L4Route = l4
+		raw, _ := json.Marshal(c.StaticIngressRoutes(spec)[2])
+		return raw
+	}
+	if !usesL4Route(sni(true)) || usesL4Route(sni(false)) {
+		t.Fatal("usesL4Route does not tell the layer4 form from the resolver dial")
+	}
+	if usesL4Route([]byte(`not json`)) || usesL4Route([]byte(`{"match":[{"handler":"aerolvm_route"}]}`)) {
+		t.Fatal("usesL4Route matched outside the route's handlers")
 	}
 }

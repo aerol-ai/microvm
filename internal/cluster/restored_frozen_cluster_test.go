@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -101,6 +102,8 @@ func TestEvictDeadOwnerLeavesAFrozenRecreateRow(t *testing.T) {
 // would count the node dead for as long as an admin takes to decide them.
 // A node that never owned more than frozen rows is never marked; one with
 // a row to move is evicted once, and the brake forgets it after its window.
+// A deleted (denied) node is marked by its own loop, which follows the same
+// rule (#2213, N3).
 func TestDeadOwnerLoopFinishesAFrozenOnlyNode(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
@@ -109,10 +112,13 @@ func TestDeadOwnerLoopFinishesAFrozenOnlyNode(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		withNew   bool // a row placed after the restore, which fails over
+		denied    bool // the node was deleted: a deny record names it
 		evictions int
 	}{
 		{name: "frozen-only", withNew: false, evictions: 0},
 		{name: "frozen-and-new", withNew: true, evictions: 1},
+		{name: "denied-frozen-only", withNew: false, denied: true, evictions: 0},
+		{name: "denied-frozen-and-new", withNew: true, denied: true, evictions: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, cleanup := newEvictFenceClusterCfg(t, "fz-loop-"+tc.name, func(cfg *config.Config) {
@@ -132,6 +138,9 @@ func TestDeadOwnerLoopFinishesAFrozenOnlyNode(t *testing.T) {
 			freezeCellRows(t, c)
 			if tc.withNew {
 				placeOn(t, c, "sb-new", "gone-node", recreateSpec())
+			}
+			if tc.denied {
+				denyNodeForTest(t, c, "gone-node")
 			}
 			var mu sync.Mutex
 			orphans := 0
@@ -307,6 +316,53 @@ func TestEvictDeadOwnerRacedByARestore(t *testing.T) {
 	}
 }
 
+// TestOrphanRetryRacedByARestore (#2213, F12): the restore lands between
+// the orphan retry's check and its move. Apply refuses the move. The retry
+// leaves that row, as for a lost race, and the pass goes on to the next
+// row: a frozen row is not a failure that ends the pass.
+func TestOrphanRetryRacedByARestore(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newEvictFenceCluster(t, "fz-orphan-raced")
+	defer cleanup()
+	quietOrphanLoop(c)
+	ctx := context.Background()
+	for _, id := range []string{"sb-raced-a", "sb-raced-b"} {
+		placeOn(t, c, id, "gone-node", recreateSpec())
+	}
+	applyRaftCommand(t, c, command{Op: opOrphanOwner, NodeID: "gone-node"})
+	if got := orphanedRecoveryIDs(c.fsm); !slices.Equal(got, []string{"sb-raced-a", "sb-raced-b"}) {
+		t.Fatalf("backlog = %v", got)
+	}
+	var tried []string
+	c.orphanRetryBeforeApply = func(id string) {
+		tried = append(tried, id)
+		if id != "sb-raced-a" {
+			return
+		}
+		// The restore freezes both rows. b's spec update is a write in
+		// the new history, which ends its freeze, so the pass can still
+		// move b if it goes on.
+		freezeCellRows(t, c)
+		if err := c.UpsertSpec(ctx, "sb-raced-b", recreateSpec(), PlacementSecrets{}); err != nil {
+			t.Fatalf("spec update: %v", err)
+		}
+	}
+	if moved := c.retryOrphanedRecoveries(ctx); moved != 1 || !slices.Equal(tried, []string{"sb-raced-a", "sb-raced-b"}) {
+		t.Fatalf("pass moved %d after trying %v, want 1 after a and b: the raced freeze ended the pass", moved, tried)
+	}
+	if p, _ := c.fsm.get("sb-raced-a"); !p.IsOrphaned() || !c.fsm.restoredFrozen(p) {
+		t.Fatalf("the raced row moved or thawed: %+v", p)
+	}
+	if p, _ := c.fsm.get("sb-raced-b"); p.OwnerNodeID != c.nodeID {
+		t.Fatalf("the next row was not moved: %+v", p)
+	}
+	if c.orphanRetry.after != (orphanKey{}) {
+		t.Fatalf("the pass stopped at %+v, want the end of the backlog", c.orphanRetry.after)
+	}
+}
+
 // TestFrozenRowInAMixedVersionCell: while a server still runs the build
 // before the freeze (an active version below the gate), the leader still
 // does not move a frozen row itself, but its orphan write carries no check,
@@ -458,42 +514,58 @@ func TestOwnerWatchersLeaveAFrozenRow(t *testing.T) {
 
 // TestEvacuateNodeLeavesFrozenRows: a decommission pass does not move a
 // frozen row (its move releases the source's copy first), does not notice
-// or stop it, counts it apart, and is not done while it is there.
+// or stop it, counts it apart, and is not done while it is there. While a
+// restore's marker is pending its cut is not written, so the FSM calls no
+// row frozen, yet every row is from the backup: the pass's final count
+// still counts them frozen (#2213, N11).
 func TestEvacuateNodeLeavesFrozenRows(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
 	}
-	c, cleanup := newTestClusterWithCfg(t, "fz-ev", true, nil, func(cfg *config.Config) {
-		cfg.NodeRole = config.NodeRoleMixed
-	})
-	defer cleanup()
-	waitForLeader(t, c, 10*time.Second)
-	ctx := context.Background()
-	moves := &fakeMoves{}
-	c.AttachMoveHandler(moves)
-	room := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true}
-	self, _ := c.gossip.lookupMember(c.nodeID)
-	self.Role = config.NodeRoleMixed
-	seedGossipView(t, c, []Member{self, {NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Capacity: room}})
+	for _, tc := range []struct {
+		name   string
+		freeze func(t *testing.T, c *Cluster)
+	}{
+		{"cut written", func(t *testing.T, c *Cluster) { freezeCellRows(t, c) }},
+		{"marker pending", func(t *testing.T, c *Cluster) {
+			c.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('m'), CutIndex: c.raft.raft.LastIndex(), Reason: CellGenerationRestore})
+			t.Cleanup(func() { c.cellGen.marker.Store(nil) })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, cleanup := newTestClusterWithCfg(t, "fz-ev-"+strings.ReplaceAll(tc.name, " ", "-"), true, nil, func(cfg *config.Config) {
+				cfg.NodeRole = config.NodeRoleMixed
+			})
+			defer cleanup()
+			waitForLeader(t, c, 10*time.Second)
+			ctx := context.Background()
+			moves := &fakeMoves{}
+			c.AttachMoveHandler(moves)
+			room := capacity.Snapshot{HostCPUCores: 8, HostMemoryTotalMB: 16384, CPUBudget: 8, MemoryBudgetMB: 16384, CanAdmit: true}
+			self, _ := c.gossip.lookupMember(c.nodeID)
+			self.Role = config.NodeRoleMixed
+			seedGossipView(t, c, []Member{self, {NodeID: "wkr-b", Alive: true, Role: config.NodeRoleWorker, APIURL: "http://wkr-b", Capacity: room}})
 
-	placeFailoverPlacement(t, c, "sb-frozen", c.nodeID)
-	placeOn(t, c, "sb-frozen-stay", c.nodeID, nil)
-	freezeCellRows(t, c)
-	applyDrain(t, c, c.nodeID)
+			placeFailoverPlacement(t, c, "sb-frozen", c.nodeID)
+			placeOn(t, c, "sb-frozen-stay", c.nodeID, nil)
+			applyDrain(t, c, c.nodeID)
+			tc.freeze(t, c)
 
-	res, err := c.EvacuateNode(ctx, c.nodeID, EvacuateRequest{StopRemaining: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Moved) != 0 || res.Frozen != 2 || res.Remaining != 0 || res.RemainingMovable != 0 || res.Done {
-		t.Fatalf("pass = %+v", res)
-	}
-	// Counted, not listed one by one: the drain shows the count.
-	if len(res.Failed) != 0 {
-		t.Fatalf("frozen rows listed as failed: %v", res.Failed)
-	}
-	if len(moves.released) != 0 || len(moves.noticed) != 0 || len(moves.stopped) != 0 {
-		t.Fatalf("a frozen row was touched: released %v noticed %v stopped %v", moves.released, moves.noticed, moves.stopped)
+			res, err := c.EvacuateNode(ctx, c.nodeID, EvacuateRequest{StopRemaining: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Moved) != 0 || res.Frozen != 2 || res.Remaining != 0 || res.RemainingMovable != 0 || res.Done {
+				t.Fatalf("pass = %+v", res)
+			}
+			// Counted, not listed one by one: the drain shows the count.
+			if len(res.Failed) != 0 {
+				t.Fatalf("frozen rows listed as failed: %v", res.Failed)
+			}
+			if len(moves.released) != 0 || len(moves.noticed) != 0 || len(moves.stopped) != 0 {
+				t.Fatalf("a frozen row was touched: released %v noticed %v stopped %v", moves.released, moves.noticed, moves.stopped)
+			}
+		})
 	}
 }
 

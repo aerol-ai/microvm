@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"strings"
@@ -694,5 +695,84 @@ func TestFSMReservationConflictNamesNoOwner(t *testing.T) {
 				t.Fatalf("err = %q: want the sandbox named and the owner not", err)
 			}
 		})
+	}
+}
+
+// A reservation must expire. The FSM reads ExpiresUnix 0 three ways (the
+// sweep keeps the row forever, a new reserve overwrites it as expired, a
+// renew is refused as expired), so a proposal with no expiry is refused
+// before it enters Raft, where the apply side never sees it (#2435). A
+// renew and a place carry no expiry and pass.
+func TestValidateCommandLifecycleRefusesAReservationWithNoExpiry(t *testing.T) {
+	reserve := func(id string, expires int64) command {
+		return command{Op: opReserve, SandboxID: id, OwnerNodeID: "wkr-1", IncarnationID: "inc-" + id, ExpiresUnix: expires}
+	}
+	batch := func(items ...command) command {
+		cmd := command{Op: opReserveBatch}
+		for _, it := range items {
+			cmd.Reservations = append(cmd.Reservations, reservationFromCommand(it))
+		}
+		return cmd
+	}
+	for _, tc := range []struct {
+		name    string
+		cmd     command
+		refused bool
+	}{
+		{"a reserve with no expiry", reserve("sb-a", 0), true},
+		{"a reserve with an expiry below zero", reserve("sb-a", -5), true},
+		{"a reserve with an expiry", reserve("sb-a", 1), false},
+		{"a renew carries a hold, not an expiry", command{Op: opReserve, RenewOnly: true, SandboxID: "sb-a", OwnerNodeID: "wkr-1",
+			IncarnationID: "inc-sb-a", RenewTTLSeconds: 60}, false},
+		{"a place carries no expiry", command{Op: opPlace, SandboxID: "sb-a", OwnerNodeID: "wkr-1", IncarnationID: "inc-sb-a"}, false},
+		{"a batch with one item with no expiry", batch(reserve("sb-a", 1), reserve("sb-b", 0)), true},
+		{"a batch where every item expires", batch(reserve("sb-a", 1), reserve("sb-b", 2)), false},
+	} {
+		err := validateCommandLifecycle(tc.cmd)
+		if tc.refused != (err != nil) || err != nil && !strings.Contains(err.Error(), "has no expiry") {
+			t.Fatalf("%s: validateCommandLifecycle = %v, want refused %v", tc.name, err, tc.refused)
+		}
+	}
+}
+
+// The same on the leader, on both ways a reservation reaches it: its own
+// proposal and a server's forward. The refusal comes before Raft, so no
+// row is written.
+func TestReserveWithNoExpiryNeverEntersTheLog(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newDeletedLifecycleTestCluster(t, "no-expiry")
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	server := ContextWithApplyPeer(context.Background(), c.nodeID, roleCert(c.nodeID, ""))
+	spec := &models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 64}
+	reserve := func(id string) command {
+		return command{Op: opReserve, SandboxID: id, OwnerNodeID: c.nodeID, IncarnationID: "inc-" + id, Spec: spec}
+	}
+	for _, tc := range []struct {
+		name string
+		id   string
+		send func(cmd command) error
+	}{
+		{"the leader's own reserve", "sb-own", func(cmd command) error { return c.applyCommand(ctx, cmd) }},
+		{"a server's forward", "sb-forward", func(cmd command) error {
+			raw, err := encodeCommand(cmd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return c.ApplyEncoded(server, raw)
+		}},
+		{"a batch", "sb-batch", func(cmd command) error {
+			return c.applyCommand(ctx, command{Op: opReserveBatch, Reservations: []reservationCommand{reservationFromCommand(cmd)}})
+		}},
+	} {
+		if err := tc.send(reserve(tc.id)); err == nil || !strings.Contains(err.Error(), "has no expiry") {
+			t.Fatalf("%s: %v, want the no-expiry refusal", tc.name, err)
+		}
+		if p, ok := c.fsm.get(tc.id); ok {
+			t.Fatalf("%s: a row was written: %+v", tc.name, p)
+		}
 	}
 }

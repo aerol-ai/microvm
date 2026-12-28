@@ -13,12 +13,19 @@ package hostport
 // a crash in between, leaves it owed, and the next call, the retry loop
 // (owed_retry.go) or the next boot flushes it again.
 //
-// A port that gets a target again leaves the set without a flush. Its old
-// flows do not move to the new target: a conntrack entry keeps the DNAT it
-// was made with, so they still reach the old one. But a flush by original
-// destination port would cut the new target's flows too, and a port that
-// is still wanted was never flushed (Reconcile never flushed one). Flushing
-// only the old target's flows (by reply source) is left for later.
+// A port that gets a target again before its flush works still owes one
+// (#2137). Its old flows do not move to the new target: a conntrack entry
+// keeps the DNAT it was made with, so they still reach the old one, and
+// the unexpose that owed the flush did not cut them. A flush by original
+// destination port would cut the new target's flows too. So the debt
+// narrows: the flush cuts only the port's flows that reach none of the
+// targets it has had since it got one again (owedKeep), told by their
+// reply source, and runs at once (Ensure, Set) or at the end of the
+// Reconcile. Every target since is kept, not only the last: a sandbox wake
+// moves the port from Redirect to DNAT, and the connection that woke it
+// stays (Ensure). When the port's rules go again the debt is the whole
+// port once more. A forwarder with no StaleFlowFlusher drops the debt as
+// it always did.
 //
 // The set outlives the process only through PersistOwed. The file exists
 // only while something is owed: a removal writes it before the delete and
@@ -109,7 +116,11 @@ func (f *Forwarder) owedLocked() []int {
 // flush, and reports whether it was not owed yet. With no flusher nothing
 // is ever owed.
 func (f *Forwarder) oweLocked(hp int) bool {
-	if f.flush == nil || f.owed[hp] {
+	if f.flush == nil {
+		return false
+	}
+	delete(f.owedKeep, hp) // its rules go: every flow of the port is cut
+	if f.owed[hp] {
 		return false
 	}
 	f.owed[hp] = true
@@ -138,11 +149,32 @@ func (f *Forwarder) oweAheadLocked(ports ...int) {
 func (f *Forwarder) flushOwedLocked() error {
 	defer f.settleOwedLocked()
 	for _, hp := range f.owedLocked() {
-		if err := f.flush(hp); err != nil {
-			return f.flushFailedLocked(hp, err)
+		if err := f.flushOwedPortLocked(hp); err != nil {
+			return err
 		}
-		delete(f.owed, hp)
 	}
+	return nil
+}
+
+// flushOwedPortLocked runs hp's owed flush, the whole port or only its
+// stale flows (owedKeep), and settles the debt. The caller settles the
+// gauge and the file.
+func (f *Forwarder) flushOwedPortLocked(hp int) error {
+	var err error
+	switch keep := f.owedKeep[hp]; {
+	case len(keep) == 0:
+		err = f.flush(hp)
+	case f.flushStale != nil:
+		err = f.flushStale(hp, keep)
+	default:
+		// The stale-flow flusher was taken away: a flush by port would cut
+		// the targets' flows, so the debt goes as it did before #2137.
+	}
+	if err != nil {
+		return f.flushFailedLocked(hp, err)
+	}
+	delete(f.owed, hp)
+	delete(f.owedKeep, hp)
 	return nil
 }
 
@@ -157,6 +189,7 @@ func (f *Forwarder) flushPort(hp int) error {
 		return f.flushFailedLocked(hp, err)
 	}
 	delete(f.owed, hp)
+	delete(f.owedKeep, hp)
 	return nil
 }
 
@@ -170,13 +203,37 @@ func (f *Forwarder) flushFailedLocked(hp int, err error) error {
 	return fmt.Errorf("hostport: flush conntrack hp=%d: %w", hp, err)
 }
 
-// unoweLocked: hp has a target again, so it is not flushed (see the file
-// comment: its old flows keep their old DNAT).
-func (f *Forwarder) unoweLocked(hp int) {
-	if f.owed[hp] {
-		delete(f.owed, hp)
-		f.settleOwedLocked()
+// keepOwedLocked: owed hp has target t again. With a StaleFlowFlusher its
+// debt narrows to the flows that reach none of its targets since, t among
+// them; without one it is dropped (see the file comment). It reports
+// whether a narrowed flush is owed. The caller settles.
+func (f *Forwarder) keepOwedLocked(hp int, t Target) bool {
+	if !f.owed[hp] {
+		return false
 	}
+	if f.flushStale == nil {
+		delete(f.owed, hp)
+		return false
+	}
+	if !slices.Contains(f.owedKeep[hp], t) {
+		f.owedKeep[hp] = append(f.owedKeep[hp], t)
+	}
+	return true
+}
+
+// retargetOwedLocked is keepOwedLocked for Ensure and Set, which flush the
+// narrowed debt at once: the old flows should have been cut when the port
+// lost its rules. Only a port that owes a flush pays the conntrack dump.
+// A failure is logged and left owed for the retry loop: the rules are
+// right, so the call that set them does not fail.
+func (f *Forwarder) retargetOwedLocked(hp int, t Target) {
+	if !f.owed[hp] {
+		return
+	}
+	if f.keepOwedLocked(hp, t) {
+		_ = f.flushOwedPortLocked(hp)
+	}
+	f.settleOwedLocked()
 }
 
 // settleOwedLocked brings the gauge and the file in line with the set,

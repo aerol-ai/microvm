@@ -30,8 +30,8 @@ func TestRecordCutoffOutcome(t *testing.T) {
 		DecidedUnix: decided.Unix()}
 	svc.RecordCutoffOutcome(row)
 	svc.RecordCutoffOutcome(row) // re-sent
-	// Re-sent after a leader change: another server writes the record, so
-	// it differs in the node and only the id and time match.
+	// Re-sent after a leader change: another server writes the record. It
+	// differs in the writer (Actor) and keeps the worker's node.
 	leader2 := &Service{
 		cfg:         config.Config{},
 		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -54,14 +54,14 @@ func TestRecordCutoffOutcome(t *testing.T) {
 	first, again, moved, keep := got[0], got[1], got[2], got[3]
 	if first.EventID != cutoffOutcomeEventID("sb-a", "inc-a", cluster.CutoffOutcomeNameDropped) || !strings.HasPrefix(first.EventID, "co-") ||
 		!first.Time.Equal(decided) || first.Reason != cluster.CutoffOutcomeNameDropped || first.SandboxID != "sb-a" ||
-		first.IncarnationID != "inc-a" || first.OwnerRef != "team:risk" || first.NodeID != "srv-1" ||
+		first.IncarnationID != "inc-a" || first.OwnerRef != "team:risk" || first.NodeID != "w1" || first.Actor != "srv-1" ||
 		first.Destination != "source=register name_dropped=true over_quota=true" || first.Caller != nil {
 		t.Fatalf("row record = %+v", first)
 	}
 	if again.EventID != first.EventID || !again.Time.Equal(first.Time) {
 		t.Fatalf("a re-sent row's record = %+v", again)
 	}
-	if moved.EventID != first.EventID || !moved.Time.Equal(first.Time) || moved.NodeID != "srv-2" {
+	if moved.EventID != first.EventID || !moved.Time.Equal(first.Time) || moved.NodeID != "w1" || moved.Actor != "srv-2" {
 		t.Fatalf("a row re-sent to another leader = %+v", moved)
 	}
 	if n := len(dedupeSecretAuditEvents(got)); n != 2 {
@@ -72,7 +72,7 @@ func TestRecordCutoffOutcome(t *testing.T) {
 		t.Fatal("event ids collide")
 	}
 	if strings.HasPrefix(keep.EventID, "co-") || keep.Reason != cluster.CutoffKeepKept || keep.Destination != "source=admin_keep" ||
-		keep.Time.IsZero() || keep.OwnerRef != "team:risk" {
+		keep.Time.IsZero() || keep.OwnerRef != "team:risk" || keep.NodeID != "w2" || keep.Actor != "srv-1" {
 		t.Fatalf("keep record = %+v", keep)
 	}
 	if c := keep.Caller; c == nil || c.ID != "user:alice" {
@@ -83,6 +83,13 @@ func TestRecordCutoffOutcome(t *testing.T) {
 	other := []SecretAuditEvent{{Time: decided, EventID: "x", Kind: "secret.open", Reason: "a"}, {Time: decided, EventID: "x", Kind: "secret.open", Reason: "b"}}
 	if n := len(dedupeSecretAuditEvents(other)); n != 2 {
 		t.Fatalf("other kinds deduped to %d", n)
+	}
+	// An event that names no node is the writer's, as before.
+	svc.RecordCutoffOutcome(cluster.CutoffOutcomeEvent{Source: cluster.CutoffSourceRegister, SandboxID: "sb-c", IncarnationID: "inc-c",
+		NodeID: "  ", Outcome: cluster.CutoffOutcomeRegistered})
+	events := audit.Events()
+	if last := events[len(events)-1]; last.SandboxID != "sb-c" || last.NodeID != "srv-1" {
+		t.Fatalf("a record with no node = %+v", last)
 	}
 	var nilSvc *Service
 	nilSvc.RecordCutoffOutcome(row)

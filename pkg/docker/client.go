@@ -121,6 +121,9 @@ type imagePullFailure struct {
 	// transient is TransientPullFailure(err), decided when it failed: a
 	// refusal in the backoff is a 503 only if this is.
 	transient bool
+	// streak counts the failures in a row this one ends (NextPullStreak):
+	// the entry outlives its backoff so the next failure can read it.
+	streak int
 }
 
 func New(logger *slog.Logger, cfg config.Config, rules *netrules.Manager) (*Client, error) {
@@ -1429,8 +1432,14 @@ func (c *Client) firePullObserver(ctx context.Context, rewrite MirrorRewrite, au
 
 func (c *Client) pullImageDedup(ctx context.Context, imageRef string, auth *models.RegistryAuth) (retErr error) {
 	// A registry failure that passes is a 503 with Retry-After for the
-	// caller, not the catch-all 400 (TransientPullError).
-	defer func() { retErr = TransientPullError(retErr, c.pullBackoff) }()
+	// caller, not the catch-all 400 (TransientPullError). Retry-After is
+	// the backoff this failure started, which may be far below the limit.
+	var key string
+	defer func() {
+		if retErr != nil {
+			retErr = TransientPullError(retErr, c.pullRetryAfter(key))
+		}
+	}()
 	finishMetric := beginImagePullMetric()
 	var resultErr error
 	defer func() { finishMetric(resultErr) }()
@@ -1447,7 +1456,7 @@ func (c *Client) pullImageDedup(ctx context.Context, imageRef string, auth *mode
 		auth = c.resolveAOCRPullAuth(imageRef)
 	}
 
-	key := imagePullKey(imageRef, auth)
+	key = imagePullKey(imageRef, auth)
 	c.pullMu.Lock()
 	if inFlight := c.pulls[key]; inFlight != nil {
 		recordImagePullDedupWaiter()
@@ -1510,8 +1519,24 @@ func (c *Client) pullBackoffFailureLocked(key string, now time.Time) (imagePullF
 	if now.Before(failure.retryAt) {
 		return failure, true
 	}
-	delete(c.pullFailures, key)
+	// Run out, but kept for its streak until it is forgotten.
+	if PullFailureForgotten(failure.retryAt, now, c.pullBackoff) {
+		delete(c.pullFailures, key)
+	}
 	return imagePullFailure{}, false
+}
+
+// pullRetryAfter is the Retry-After of a pull of key that just failed:
+// what is left of the backoff it started, else the limit.
+func (c *Client) pullRetryAfter(key string) time.Duration {
+	c.pullMu.Lock()
+	defer c.pullMu.Unlock()
+	if failure, ok := c.pullFailures[key]; ok {
+		if left := time.Until(failure.retryAt); left > 0 {
+			return left
+		}
+	}
+	return c.pullBackoff
 }
 
 func (c *Client) recordPullFailureLocked(key string, err error) {
@@ -1519,26 +1544,32 @@ func (c *Client) recordPullFailureLocked(key string, err error) {
 		c.pullFailures = make(map[string]imagePullFailure)
 	}
 	if err == nil || c.pullBackoff <= 0 {
+		// A pull that worked ends the streak.
 		delete(c.pullFailures, key)
 		return
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		delete(c.pullFailures, key)
+		// A caller that left says nothing about the registry: the streak,
+		// if any, stays as it was.
 		return
 	}
 	now := time.Now()
+	prev, ok := c.pullFailures[key]
+	streak := NextPullStreak(prev.streak, prev.retryAt, ok, now, c.pullBackoff)
+	transient := TransientPullFailure(err)
 	c.pullFailures[key] = imagePullFailure{
 		err:       err,
 		createdAt: now,
-		retryAt:   now.Add(c.pullBackoff),
-		transient: TransientPullFailure(err),
+		retryAt:   now.Add(PullBackoff(c.pullBackoff, streak, PullBackoffStartsShort(err))),
+		transient: transient,
+		streak:    streak,
 	}
-	// Opportunistically prune entries whose backoff window has already
-	// elapsed: they would normally be deleted lazily on the next pull of the
+	// Opportunistically prune entries that no longer count toward a
+	// streak: they would normally be deleted lazily on the next pull of the
 	// same key, but a unique image/auth combination that fails once and is
 	// never retried would otherwise sit in the map forever. We bound the
 	// per-call work so the lock stays cheap even with a large map.
-	pruneExpiredPullFailuresLocked(c.pullFailures, now, pullFailureMaxPrunePerCall)
+	pruneExpiredPullFailuresLocked(c.pullFailures, now, c.pullBackoff, pullFailureMaxPrunePerCall)
 }
 
 // pullFailureMaxPrunePerCall caps how many expired entries a single
@@ -1546,7 +1577,7 @@ func (c *Client) recordPullFailureLocked(key string, err error) {
 // short under pull-storm conditions; subsequent calls keep draining the map.
 const pullFailureMaxPrunePerCall = 32
 
-func pruneExpiredPullFailuresLocked(failures map[string]imagePullFailure, now time.Time, budget int) {
+func pruneExpiredPullFailuresLocked(failures map[string]imagePullFailure, now time.Time, limit time.Duration, budget int) {
 	if budget <= 0 || len(failures) == 0 {
 		return
 	}
@@ -1554,7 +1585,7 @@ func pruneExpiredPullFailuresLocked(failures map[string]imagePullFailure, now ti
 		if budget == 0 {
 			return
 		}
-		if !now.Before(failure.retryAt) {
+		if PullFailureForgotten(failure.retryAt, now, limit) {
 			delete(failures, key)
 			budget--
 		}

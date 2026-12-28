@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -678,6 +679,50 @@ func TestRestoreHoldsWithoutTheTable(t *testing.T) {
 	}
 }
 
+// TestHeldSandboxes: the held list's read returns the asked rows only,
+// with the three columns it shows, and leaves out an id with no row
+// (#2213). A full list of ids (the list's row cap) fits in one query.
+func TestHeldSandboxes(t *testing.T) {
+	ctx := context.Background()
+	st := restoreHoldStore(t)
+	owned := sampleSandbox("sb-owned")
+	owned.OwnerRef = "acct-1"
+	owned.CreatedAt = time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	if err := st.Create(ctx, owned); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.HeldSandboxes(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("no ids = %v, %v", got, err)
+	}
+	got, err := st.HeldSandboxes(ctx, []string{"sb-owned", "sb-gone", "sb-missing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("rows = %v, want sb-owned and sb-gone only", got)
+	}
+	if sb := got["sb-owned"]; sb.OwnerRef != "acct-1" || !sb.CreatedAt.Equal(owned.CreatedAt) || sb.Status != models.SandboxStatusStarted {
+		t.Fatalf("sb-owned = %+v", sb)
+	}
+	if sb := got["sb-gone"]; sb.OwnerRef != "" || sb.Status != models.SandboxStatusDestroyed {
+		t.Fatalf("sb-gone = %+v", sb)
+	}
+	ids := []string{"sb-live"}
+	for i := range 999 {
+		ids = append(ids, fmt.Sprintf("sb-none-%d", i))
+	}
+	if got, err := st.HeldSandboxes(ctx, ids); err != nil || len(got) != 1 {
+		t.Fatalf("%d ids = %d rows, %v", len(ids), len(got), err)
+	}
+	// A row the read cannot scan fails the read, not the caller.
+	if _, err := st.db.ExecContext(ctx, `UPDATE sandboxes SET created_at = X'00' WHERE id = 'sb-owned'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.HeldSandboxes(ctx, []string{"sb-owned"}); err == nil {
+		t.Fatal("a row with a bad time scanned")
+	}
+}
+
 func TestRestoreHoldReadErrors(t *testing.T) {
 	ctx := context.Background()
 	st := restoreHoldStore(t)
@@ -693,6 +738,9 @@ func TestRestoreHoldReadErrors(t *testing.T) {
 	}
 	if _, _, err := st.RestoreHoldFor(ctx, "sb-live"); err == nil {
 		t.Fatal("a closed store read a hold")
+	}
+	if _, err := st.HeldSandboxes(ctx, []string{"sb-live"}); err == nil {
+		t.Fatal("a closed store read held sandboxes")
 	}
 	if _, err := st.ReleaseRestoreHolds(ctx, "gen-b", map[string]string{"sb-live": RestoreHoldReleasedPlaced}); err == nil {
 		t.Fatal("a closed store released a hold")

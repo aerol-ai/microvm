@@ -424,6 +424,8 @@ func TestReservationSweepSkipsARowThatMovedAfterItsRead(t *testing.T) {
 // sends no cancel. Before, the cancel named the new expiry it read, the
 // FSM matched it, and the sweep ended a row the create still held. A row
 // promoted in that gap is not a reservation any more, and is left too.
+// The sweep's clock is fixed, so the boundary rows sit exactly on its
+// now and one second before it in every run (#2435).
 func TestReservationSweepSkipsARowThatMovedBeforeItsRead(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test: requires real raft socket")
@@ -434,8 +436,9 @@ func TestReservationSweepSkipsARowThatMovedBeforeItsRead(t *testing.T) {
 	defer cancel()
 	// This test runs the sweep itself, at the moment it chooses.
 	c.reservationGCStop()
-	past, future := time.Now().Add(-5*time.Second).Unix(), time.Now().Add(time.Minute).Unix()
-	var atNow int64
+	sweepNow := time.Now().Unix()
+	c.reservationSweepNowHook = func() int64 { return sweepNow }
+	past, future := sweepNow-5, sweepNow+60
 	c.reservationSweepBeforeReadHook = func(id string) {
 		switch id {
 		case "sb-moved":
@@ -443,25 +446,30 @@ func TestReservationSweepSkipsARowThatMovedBeforeItsRead(t *testing.T) {
 		case "sb-promoted":
 			rawApply(t, c, fencePlace("sb-promoted", c.nodeID, "inc-promoted", true))
 		case "sb-at-now":
-			// The boundary: an expiry of this second, which the sweep
-			// read as its now just before (or one second before, at a
-			// second's edge). Not expired yet: it expires the second
-			// after (reservationExpiredAt).
-			atNow = time.Now().Unix()
-			rawApply(t, c, fenceReserve("sb-at-now", c.nodeID, "inc-at-now", atNow))
+			// The boundary: an expiry of the sweep's own second. Not
+			// expired yet: it expires the second after
+			// (reservationExpiredAt).
+			rawApply(t, c, fenceReserve("sb-at-now", c.nodeID, "inc-at-now", sweepNow))
+		case "sb-second-past":
+			// The other side: expired one second ago, so it goes on to
+			// the cancel.
+			rawApply(t, c, fenceReserve("sb-second-past", c.nodeID, "inc-second-past", sweepNow-1))
 		}
 	}
 	var read []string
 	c.reservationSweepReadHook = func(id string) { read = append(read, id) }
-	for _, id := range []string{"sb-at-now", "sb-moved", "sb-promoted", "sb-still"} {
+	for _, id := range []string{"sb-at-now", "sb-moved", "sb-promoted", "sb-second-past", "sb-still"} {
 		rawApply(t, c, fenceReserve(id, c.nodeID, "inc-"+strings.TrimPrefix(id, "sb-"), past))
 	}
 	c.reconcileReservations(ctx)
 	if p, ok := c.fsm.get("sb-moved"); !ok || !p.IsReserved() || p.ExpiresUnix != future {
 		t.Fatalf("sb-moved = %+v (%v); want it kept, reserved until %d", p, ok, future)
 	}
-	if p, ok := c.fsm.get("sb-at-now"); !ok || !p.IsReserved() || p.ExpiresUnix != atNow {
-		t.Fatalf("sb-at-now = %+v (%v); want it kept, reserved until %d", p, ok, atNow)
+	if p, ok := c.fsm.get("sb-at-now"); !ok || !p.IsReserved() || p.ExpiresUnix != sweepNow {
+		t.Fatalf("sb-at-now = %+v (%v); want it kept, reserved until %d", p, ok, sweepNow)
+	}
+	if p, ok := c.fsm.get("sb-second-past"); ok {
+		t.Fatalf("the sweep left a row that expired a second before its now: %+v", p)
 	}
 	if p, ok := c.fsm.get("sb-promoted"); !ok || p.IsReserved() || p.OwnerNodeID != c.nodeID {
 		t.Fatalf("sb-promoted = %+v (%v); want it kept, placed", p, ok)
@@ -469,9 +477,9 @@ func TestReservationSweepSkipsARowThatMovedBeforeItsRead(t *testing.T) {
 	if p, ok := c.fsm.get("sb-still"); ok {
 		t.Fatalf("the sweep left a row nothing moved: %+v", p)
 	}
-	// Only the row still expired at the sweep's read went on to the cancel.
-	if !reflect.DeepEqual(read, []string{"sb-still"}) {
-		t.Fatalf("the sweep went on past its read for %v; want only sb-still", read)
+	// Only the rows still expired at the sweep's read went on to the cancel.
+	if !reflect.DeepEqual(read, []string{"sb-second-past", "sb-still"}) {
+		t.Fatalf("the sweep went on past its read for %v; want sb-second-past and sb-still", read)
 	}
 }
 

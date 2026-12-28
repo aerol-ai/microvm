@@ -50,8 +50,8 @@ func (c tokenCarryStore) CarryBase(ctx context.Context, generationID string) (id
 	return identity.CarryBase{GenerationID: b.GenerationID, Cursor: b.Cursor, Cut: b.Cut, TokenIDs: b.TokenIDs}, ok, err
 }
 
-func (c tokenCarryStore) CommitCarry(ctx context.Context, generationID string, ids []string) (int, error) {
-	n, err := c.db.CommitCellGenerationCarry(ctx, generationID, ids, c.now())
+func (c tokenCarryStore) CommitCarry(ctx context.Context, generationID string, ids []string, held func(string) bool) (int, error) {
+	n, err := c.db.CommitCellGenerationCarry(ctx, generationID, ids, held, c.now())
 	if errors.Is(err, store.ErrCarryBaseGone) {
 		return 0, identity.ErrCarryBaseGone
 	}

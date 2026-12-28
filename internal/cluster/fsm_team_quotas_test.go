@@ -309,7 +309,7 @@ func TestTeamQuotaConcurrentReservationsAcrossNodes(t *testing.T) {
 	leader, cleanupLeader := newTestCluster(t, "quota-ldr", true, nil)
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
-	follower, cleanupFollower := newTestCluster(t, "quota-fol", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "quota-fol", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 	// Every write below goes through the follower first; until its Raft has

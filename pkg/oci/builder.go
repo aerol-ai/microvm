@@ -338,96 +338,119 @@ func injectFiles(rootfsSrc string, files []InjectFile) error {
 	}
 	defer root.Close()
 	for _, f := range files {
-		if f.GuestPath == "" {
-			return errors.New("oci: inject file with empty GuestPath")
-		}
-		dst, rel, err := prepareInjectDestination(root, rootfsSrc, f.GuestPath, f.ReplaceExisting)
-		if err != nil {
+		if err := injectFile(root, rootfsSrc, f); err != nil {
 			return err
-		}
-		mode := f.Mode
-		if mode == 0 {
-			mode = 0o644
-		}
-		var data []byte
-		if f.HostPath != "" {
-			b, err := os.ReadFile(f.HostPath)
-			if err != nil {
-				return fmt.Errorf("oci: inject read %s: %w", f.HostPath, err)
-			}
-			data = b
-		} else {
-			data = f.Content
-		}
-		if err := writeInjectFile(root, rel, data, mode, f.ReplaceExisting); err != nil {
-			return fmt.Errorf("oci: inject write %s: %w", dst, err)
 		}
 	}
 	return nil
 }
 
+// injectFile writes one requested file. The folder it goes in stays open
+// from the walk's check of it to the write, and every act goes through it.
+func injectFile(root *os.Root, rootfsSrc string, f InjectFile) error {
+	if f.GuestPath == "" {
+		return errors.New("oci: inject file with empty GuestPath")
+	}
+	dst, dir, name, err := prepareInjectDestination(root, rootfsSrc, f.GuestPath, f.ReplaceExisting)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	mode := f.Mode
+	if mode == 0 {
+		mode = 0o644
+	}
+	var data []byte
+	if f.HostPath != "" {
+		b, err := os.ReadFile(f.HostPath)
+		if err != nil {
+			return fmt.Errorf("oci: inject read %s: %w", f.HostPath, err)
+		}
+		data = b
+	} else {
+		data = f.Content
+	}
+	if err := writeInjectFile(dir, name, data, mode, f.ReplaceExisting); err != nil {
+		return fmt.Errorf("oci: inject write %s: %w", dst, err)
+	}
+	return nil
+}
+
 // injectBeforeAct, set only by tests, runs between a check and the act it
-// guards: before a parent folder is made ("mkdir"), an entry is removed
-// ("remove"), or a file is opened for writing ("open"). A test uses it to
-// change the tree at that moment.
+// guards, and before each check of the walk: before an Lstat ("lstat"), a
+// parent folder is made ("mkdir") or opened ("openroot"), an entry is
+// removed ("remove"), or a file is opened for writing ("open"). rel is the
+// path under the rootfs, except for "open", where it is the name
+// writeInjectFile was given. A test uses it to change the tree at that
+// moment.
 var injectBeforeAct func(act, rel string)
 
-// prepareInjectDestination vets guestPath's place in the rootfs and returns
-// it twice: dst, the full path, for errors, and rel, the path under the
-// rootfs, for writeInjectFile. Every look-up, mkdir and remove goes through
-// root, so a parent folder swapped for a symlink after the walk checked it
-// cannot lead one of them out of the rootfs (#2433).
-func prepareInjectDestination(root *os.Root, rootfsSrc, guestPath string, replaceExisting bool) (string, string, error) {
+func beforeInjectAct(act, rel string) {
+	if injectBeforeAct != nil {
+		injectBeforeAct(act, rel)
+	}
+}
+
+// prepareInjectDestination vets guestPath's place in the rootfs. It returns
+// dst, the full path, for errors; dir, the entry's parent folder, held
+// open, which the caller closes; and name, the entry's name in dir, for
+// writeInjectFile.
+//
+// The walk goes one folder at a time from root, and acts only through the
+// folder it holds: each parent is checked with an Lstat in the folder above
+// it, made there if missing, then opened (an os.Root on it) and compared
+// with what the Lstat saw. So a folder swapped after its check changes
+// nothing the walk does (#2438): the Lstats, the mkdir, the remove and the
+// write all land in the folders that were checked. Everything goes through
+// an os.Root, so nothing the walk does can leave the rootfs either (#2433).
+func prepareInjectDestination(root *os.Root, rootfsSrc, guestPath string, replaceExisting bool) (dst string, dir *os.Root, name string, err error) {
 	abs, err := filepath.Abs(rootfsSrc)
 	if err != nil {
-		return "", "", fmt.Errorf("oci: inject rootfs path %s: %w", rootfsSrc, err)
+		return "", nil, "", fmt.Errorf("oci: inject rootfs path %s: %w", rootfsSrc, err)
 	}
 	rel := strings.TrimPrefix(filepath.Clean("/"+guestPath), "/")
 	if rel == "." || rel == "" {
-		return "", "", fmt.Errorf("oci: inject path %q resolves to rootfs root", guestPath)
+		return "", nil, "", fmt.Errorf("oci: inject path %q resolves to rootfs root", guestPath)
 	}
+	// The walk's own handle on the rootfs, so the caller closes dir
+	// whatever depth the entry is at.
+	cur, err := root.OpenRoot(".")
+	if err != nil {
+		return "", nil, "", fmt.Errorf("oci: inject rootfs %s: %w", abs, err)
+	}
+	defer func() {
+		if err != nil {
+			cur.Close()
+		}
+	}()
 	parts := strings.Split(rel, string(os.PathSeparator))
 	relDir := ""
 	for _, part := range parts[:len(parts)-1] {
 		relDir = filepath.Join(relDir, part)
-		dir := filepath.Join(abs, relDir)
-		info, err := root.Lstat(relDir)
-		switch {
-		case err == nil:
-			if info.Mode()&os.ModeSymlink != 0 {
-				return "", "", fmt.Errorf("oci: inject parent %s is a symlink", dir)
-			}
-			if !info.IsDir() {
-				return "", "", fmt.Errorf("oci: inject parent %s is not a directory", dir)
-			}
-		case os.IsNotExist(err):
-			if injectBeforeAct != nil {
-				injectBeforeAct("mkdir", relDir)
-			}
-			if err := root.Mkdir(relDir, 0o755); err != nil && !os.IsExist(err) {
-				return "", "", fmt.Errorf("oci: inject mkdir %s: %w", dir, err)
-			}
-		default:
-			return "", "", fmt.Errorf("oci: inject stat %s: %w", dir, err)
+		next, err := openInjectParent(cur, part, relDir, filepath.Join(abs, relDir))
+		if err != nil {
+			return "", nil, "", err
 		}
+		cur.Close()
+		cur = next
 	}
-	dst := filepath.Join(abs, rel)
-	info, err := root.Lstat(rel)
+	dst = filepath.Join(abs, rel)
+	name = parts[len(parts)-1]
+	beforeInjectAct("lstat", rel)
+	info, err := cur.Lstat(name)
 	switch {
 	case os.IsNotExist(err):
 	case err != nil:
-		return "", "", fmt.Errorf("oci: inject stat %s: %w", dst, err)
+		return "", nil, "", fmt.Errorf("oci: inject stat %s: %w", dst, err)
 	case replaceExisting:
 		// Remove removes the entry itself, never a link's target, and
 		// removes a directory only when it is empty.
-		if injectBeforeAct != nil {
-			injectBeforeAct("remove", rel)
-		}
-		if err := root.Remove(rel); err != nil {
+		beforeInjectAct("remove", rel)
+		if err = cur.Remove(name); err != nil {
 			if info.IsDir() {
-				return "", "", fmt.Errorf("oci: inject %s: the image has a directory there that is not empty", dst)
+				return "", nil, "", fmt.Errorf("oci: inject %s: the image has a directory there that is not empty", dst)
 			}
-			return "", "", fmt.Errorf("oci: inject replace %s: %w", dst, err)
+			return "", nil, "", fmt.Errorf("oci: inject replace %s: %w", dst, err)
 		}
 	case !info.Mode().IsRegular():
 		// Written in place, so only over a regular file. Anything else is
@@ -436,9 +459,51 @@ func prepareInjectDestination(root *os.Root, rootfsSrc, guestPath string, replac
 		// the create would hold its TAP and admission slots for good; a
 		// device node can name one of the host's own devices; a symlink
 		// could point the write out of the rootfs.
-		return "", "", fmt.Errorf("oci: inject destination %s is %s, not a regular file", dst, entryKind(info.Mode()))
+		return "", nil, "", fmt.Errorf("oci: inject destination %s is %s, not a regular file", dst, entryKind(info.Mode()))
 	}
-	return dst, rel, nil
+	return dst, cur, name, nil
+}
+
+// openInjectParent opens the folder part in cur, making it when it is
+// missing, and returns it held open. Only a real folder is taken: a symlink
+// or anything else at the name is refused, whether the image had it there
+// or it came after the Lstat (a mkdir that finds something there looks
+// again, #2438). The folder opened must be the one the Lstat saw: OpenRoot
+// follows a symlink that stays inside cur, so a swap between the two would
+// otherwise move the walk to another folder.
+func openInjectParent(cur *os.Root, part, relDir, dir string) (*os.Root, error) {
+	beforeInjectAct("lstat", relDir)
+	info, err := cur.Lstat(part)
+	if os.IsNotExist(err) {
+		beforeInjectAct("mkdir", relDir)
+		if err := cur.Mkdir(part, 0o755); err != nil && !os.IsExist(err) {
+			return nil, fmt.Errorf("oci: inject mkdir %s: %w", dir, err)
+		}
+		beforeInjectAct("lstat", relDir)
+		info, err = cur.Lstat(part)
+	}
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("oci: inject stat %s: %w", dir, err)
+	case info.Mode()&os.ModeSymlink != 0:
+		return nil, fmt.Errorf("oci: inject parent %s is a symlink", dir)
+	case !info.IsDir():
+		return nil, fmt.Errorf("oci: inject parent %s is not a directory", dir)
+	}
+	beforeInjectAct("openroot", relDir)
+	next, err := cur.OpenRoot(part)
+	if err != nil {
+		return nil, fmt.Errorf("oci: inject open %s: %w", dir, err)
+	}
+	got, err := next.Stat(".")
+	if err == nil && !os.SameFile(info, got) {
+		err = errors.New("changed between its check and its open")
+	}
+	if err != nil {
+		next.Close()
+		return nil, fmt.Errorf("oci: inject parent %s: %w", dir, err)
+	}
+	return next, nil
 }
 
 // entryKind names what an image has at a path, for the error that refuses
@@ -461,7 +526,8 @@ func entryKind(m os.FileMode) string {
 	return "an irregular file"
 }
 
-// writeInjectFile writes data to rel under root, the unpacked rootfs. fresh:
+// writeInjectFile writes data to rel under root: in a build, the folder the
+// walk holds open and the entry's name in it. fresh:
 // prepareInjectDestination removed whatever was there, so the file is
 // created new, and O_EXCL fails on anything at rel. Otherwise rel is a
 // regular file of the image's, or nothing.
@@ -501,9 +567,7 @@ func writeInjectFile(root *os.Root, rel string, data []byte, mode os.FileMode, f
 			seen = info
 		}
 	}
-	if injectBeforeAct != nil {
-		injectBeforeAct("open", rel)
-	}
+	beforeInjectAct("open", rel)
 	file, err := root.OpenFile(rel, flags, mode)
 	if err != nil {
 		return err

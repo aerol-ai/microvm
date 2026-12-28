@@ -81,6 +81,13 @@ const auditKindGap = "gap"
 // records (reviewPrincipal.add counts them as calls).
 const auditKindEgress = "egress"
 
+// auditKindEgressUnverified is the note the node's spill drain writes beside
+// the egress records it kept without the binding check (internal/service's
+// secretAuditKindEgressUnverified, #2054): one per sandbox and incarnation in
+// a batch, with Dropped holding how many records it covers. It is neither a
+// call nor a loss.
+const auditKindEgressUnverified = "egress_unverified"
+
 // workerGapMark reports whether ev is the node's mark of a WASM worker that
 // ended without writing all it held: records may be missing, count
 // unknown. Filed under its sandbox (egress), or, for a worker that served
@@ -536,6 +543,11 @@ func (s *reviewShare) observe(ev auditlog.Event) {
 		if workerGapMark(ev) {
 			s.possibleGaps++
 		}
+		return
+	case auditKindEgressUnverified:
+		// Not a call, so no principal's count (#2076). The drain writes it
+		// with no caller today, which already kept it out below; this keeps
+		// it out if a caller is ever stamped on it.
 		return
 	case auditKindEgress:
 		switch ev.Reason {

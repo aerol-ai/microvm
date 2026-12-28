@@ -36,7 +36,7 @@ func TestRemoveMemberLocalLastVoterAndForce(t *testing.T) {
 		t.Fatalf("remove self last voter=%v", err)
 	}
 
-	follower, cleanupFollower := newTestCluster(t, "fol-rm", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-rm", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 	// Both removes below read the leader's view of the follower, and the
@@ -156,7 +156,7 @@ func TestRemoveMemberLocalExpiredDeadline(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-rm2", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-rm2", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 

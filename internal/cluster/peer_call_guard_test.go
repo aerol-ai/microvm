@@ -11,8 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -30,11 +33,17 @@ var directHTTPCallers = map[string]string{
 // Every HTTP call a node makes to another node goes through DoPeer, so
 // none returns net/http's raw error, with the peer's URL and address, and
 // every reply's body fails the same way (peerReplyBody). The guard reads
-// this package and all of pkg/api, and fails on a request sent outside
+// this package, all of pkg/api, and every other package that holds a peer
+// client (peerClientPackages), and fails on a request sent outside
 // DoPeer. It reads types, not names: what a call reaches, whatever its
 // receiver, field or import is called (sendsHTTPRequest).
 func TestPeerCallsGoThroughDoPeer(t *testing.T) {
-	pkgs := typeCheckForGuard(t, ".", "../../pkg/api/...")
+	pkgs := peerClientPackages(t)
+	for _, pkg := range pkgs {
+		for _, pos := range pkg.ignoredSends {
+			t.Errorf("%s: this file is left out on this platform, so the guard cannot read its types here; keep HTTP calls out of it", pos)
+		}
+	}
 	// The scope is checked apart from the patterns above: every folder of
 	// Go code here and under pkg/api must have been read, so a narrower
 	// pattern fails here rather than skipping a package unseen.
@@ -85,10 +94,241 @@ func TestPeerCallsGoThroughDoPeer(t *testing.T) {
 
 // guardPackage is one package's non-test files, type-checked.
 type guardPackage struct {
+	path  string
 	dir   string
 	fset  *token.FileSet
 	files []*ast.File
 	info  *types.Info
+	// ignoredSends is where a file a build constraint leaves out here
+	// names a method that could send a request; the guard that reads
+	// sends fails on it.
+	ignoredSends []string
+}
+
+const (
+	clusterImportPath = "github.com/aerol-ai/microvm/internal/cluster"
+	apiImportPath     = "github.com/aerol-ai/microvm/pkg/api"
+)
+
+// peerClientPkgs keeps what peerClientPackages read for the tests after
+// the first: type-checking pkg/api from source is not free.
+var peerClientPkgs struct {
+	sync.Mutex
+	pkgs []guardPackage
+}
+
+// peerClientPackages is what the peer-call guards read: this package, all
+// of pkg/api, and every other package of cmd, internal and pkg that
+// imports this one and holds a peer client (holdsPeerClient), so a peer
+// call written outside the two trees is read too (#2420). The others are
+// picked by name first (a peerClientSources name in their source), and only those
+// are type-checked, to confirm it by type.
+func peerClientPackages(t *testing.T) []guardPackage {
+	t.Helper()
+	peerClientPkgs.Lock()
+	defer peerClientPkgs.Unlock()
+	if peerClientPkgs.pkgs != nil {
+		return peerClientPkgs.pkgs
+	}
+	pkgs := typeCheckForGuard(t, ".", "../../pkg/api/...")
+	var self *guardPackage
+	for i := range pkgs {
+		if pkgs[i].path == clusterImportPath {
+			self = &pkgs[i]
+		}
+	}
+	if self == nil {
+		t.Fatalf("the guard did not read %s", clusterImportPath)
+	}
+	sources := peerClientSources(self)
+	var names []string
+	for _, f := range sources {
+		names = append(names, f.Name())
+	}
+	named := regexp.MustCompile(`\b(` + strings.Join(names, "|") + `)\b`)
+	var more []string
+	for _, c := range clusterImporters(t) {
+		if c.path == apiImportPath || strings.HasPrefix(c.path, apiImportPath+"/") {
+			continue
+		}
+		for _, name := range c.files {
+			raw, err := os.ReadFile(filepath.Join(c.dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if named.Match(raw) {
+				more = append(more, c.path)
+				break
+			}
+		}
+	}
+	if len(more) > 0 {
+		for _, pkg := range typeCheckForGuard(t, more...) {
+			if holdsPeerClient(pkg, sources) {
+				pkgs = append(pkgs, pkg)
+			}
+		}
+	}
+	peerClientPkgs.pkgs = pkgs
+	return pkgs
+}
+
+// peerClientSources is this package's exported functions and methods
+// that hand out a peer client (givesPeerTransport: PeerInternalHTTPClient,
+// ClientForPeer, PeerDialMember and the like), and DoPeer, which sends
+// with one.
+func peerClientSources(self *guardPackage) map[string]*types.Func {
+	out := map[string]*types.Func{}
+	for _, obj := range self.info.Defs {
+		f, ok := obj.(*types.Func)
+		if !ok || !f.Exported() || (f.Name() != "DoPeer" && !givesPeerTransport(f.Type().(*types.Signature))) {
+			continue
+		}
+		if recv := f.Type().(*types.Signature).Recv(); recv != nil {
+			named, ok := derefNamed(recv.Type())
+			if !ok || !named.Obj().Exported() {
+				continue
+			}
+		}
+		out[f.FullName()] = f
+	}
+	return out
+}
+
+// holdsPeerClient reports whether pkg uses one of sources, or a method of
+// an interface named and shaped like one.
+func holdsPeerClient(pkg guardPackage, sources map[string]*types.Func) bool {
+	names := map[string]bool{}
+	for _, f := range sources {
+		names[f.Name()] = true
+	}
+	for _, obj := range pkg.info.Uses {
+		f, ok := obj.(*types.Func)
+		if !ok {
+			continue
+		}
+		if _, ok := sources[f.FullName()]; ok {
+			return true
+		}
+		if sig := f.Type().(*types.Signature); sig.Recv() != nil && types.IsInterface(sig.Recv().Type()) && names[f.Name()] && givesPeerTransport(sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// givesPeerTransport reports whether a function hands out a transport: a
+// result with an *http.Client, an http.RoundTripper or an *http.Transport
+// in it, or a *tls.Config that it does not take. A function that takes a
+// *tls.Config and returns one (EndpointSNI) only adjusts the caller's own
+// config: the join flow (internal/nodejoin) uses it to reach the join
+// port, which is not a peer call.
+func givesPeerTransport(sig *types.Signature) bool {
+	takesTLS := false
+	for i := 0; i < sig.Params().Len(); i++ {
+		if isTLSConfig(sig.Params().At(i).Type()) {
+			takesTLS = true
+		}
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		r := sig.Results().At(i).Type()
+		if isTLSConfig(r) {
+			if !takesTLS {
+				return true
+			}
+			continue
+		}
+		if mentionsPeerTransport(r, 0) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTLSConfig(t types.Type) bool {
+	named, ok := derefNamed(t)
+	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "crypto/tls" && named.Obj().Name() == "Config"
+}
+
+// mentionsPeerTransport reports whether t is, or holds in a signature,
+// slice, map, pointer or channel, an *http.Client, an http.RoundTripper,
+// an *http.Transport or a *tls.Config.
+func mentionsPeerTransport(t types.Type, depth int) bool {
+	if depth > 4 {
+		return false
+	}
+	if isNetHTTP(t, "Client") || isNetHTTP(t, "Transport") || isNetHTTP(t, "RoundTripper") {
+		return true
+	}
+	if isTLSConfig(t) {
+		return true
+	}
+	switch u := t.(type) {
+	case *types.Signature:
+		for _, tuple := range []*types.Tuple{u.Params(), u.Results()} {
+			for i := 0; i < tuple.Len(); i++ {
+				if mentionsPeerTransport(tuple.At(i).Type(), depth+1) {
+					return true
+				}
+			}
+		}
+	case *types.Pointer:
+		return mentionsPeerTransport(u.Elem(), depth+1)
+	case *types.Slice:
+		return mentionsPeerTransport(u.Elem(), depth+1)
+	case *types.Map:
+		return mentionsPeerTransport(u.Elem(), depth+1)
+	case *types.Chan:
+		return mentionsPeerTransport(u.Elem(), depth+1)
+	case *types.Named:
+		if sig, ok := u.Underlying().(*types.Signature); ok {
+			return mentionsPeerTransport(sig, depth+1)
+		}
+	}
+	return false
+}
+
+func derefNamed(t types.Type) (*types.Named, bool) {
+	if p, ok := t.(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	named, ok := t.(*types.Named)
+	return named, ok
+}
+
+// clusterImporter is a package of cmd, internal or pkg that imports this
+// one, with its non-test files.
+type clusterImporter struct {
+	path, dir string
+	files     []string
+}
+
+func clusterImporters(t *testing.T) []clusterImporter {
+	t.Helper()
+	gobin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("the go command is needed to list packages: %v", err)
+	}
+	cmd := exec.Command(gobin, "list", "-e", "-f", "{{.ImportPath}}\t{{.Dir}}\t{{join .GoFiles \",\"}}\t{{join .Imports \",\"}}", "../../cmd/...", "../../internal/...", "../../pkg/...")
+	out, err := cmd.Output()
+	if err != nil {
+		var stderr string
+		if ee, ok := err.(*exec.ExitError); ok {
+			stderr = string(ee.Stderr)
+		}
+		t.Fatalf("go list: %v\n%s", err, stderr)
+	}
+	var got []clusterImporter
+	for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
+		fields := strings.Split(line, "\t")
+		if len(fields) != 4 {
+			t.Fatalf("go list line %q", line)
+		}
+		if slices.Contains(splitNonEmpty(fields[3]), clusterImportPath) {
+			got = append(got, clusterImporter{path: fields[0], dir: fields[1], files: splitNonEmpty(fields[2])})
+		}
+	}
+	return got
 }
 
 // typeCheckForGuard type-checks the non-test files of the packages that
@@ -136,6 +376,7 @@ func typeCheckForGuard(t *testing.T, patterns ...string) []guardPackage {
 			t.Fatalf("%s has cgo files (%s); the guard cannot type-check them", path, fields[4])
 		}
 		fset := token.NewFileSet()
+		var ignoredSends []string
 		for _, name := range splitNonEmpty(fields[3]) {
 			if strings.HasSuffix(name, "_test.go") {
 				continue
@@ -146,8 +387,7 @@ func typeCheckForGuard(t *testing.T, patterns ...string) []guardPackage {
 			}
 			ast.Inspect(f, func(n ast.Node) bool {
 				if sel, ok := n.(*ast.SelectorExpr); ok && mayNameASend(sel.Sel.Name) {
-					t.Errorf("%s: %s is left out on this platform, so the guard cannot read its types here; keep HTTP calls out of it",
-						fset.Position(sel.Sel.Pos()), name)
+					ignoredSends = append(ignoredSends, fset.Position(sel.Sel.Pos()).String())
 				}
 				return true
 			})
@@ -160,7 +400,7 @@ func typeCheckForGuard(t *testing.T, patterns ...string) []guardPackage {
 			}
 			files = append(files, f)
 		}
-		pkgs = append(pkgs, guardPackage{dir: pkgDir, fset: fset, files: files, info: typeCheckGuardFiles(t, fset, path, files, exports)})
+		pkgs = append(pkgs, guardPackage{path: path, dir: pkgDir, fset: fset, files: files, info: typeCheckGuardFiles(t, fset, path, files, exports), ignoredSends: ignoredSends})
 	}
 	return pkgs
 }

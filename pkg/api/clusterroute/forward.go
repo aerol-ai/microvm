@@ -182,8 +182,12 @@ func (rt *router) serve() {
 		rt.route(false)
 		return
 	}
-	if turnedDown || rt.route(false) {
-		cluster.RecordRouteLeaderReroute()
+	cause := cluster.RerouteCacheNotHere
+	if !turnedDown {
+		cause = rt.route(false)
+	}
+	if cause != "" {
+		cluster.RecordRouteLeaderReroute(cause)
 		rt.route(true)
 	}
 }
@@ -353,6 +357,7 @@ func (rt *router) leaderNamesSelf(byName bool) (id string, owner cluster.OwnerIn
 	}
 	ctx := rt.r.Context()
 	rt.countLookup()
+	cluster.RecordRouteOwnerLeaderRead()
 	id = rt.id
 	var err error
 	if byName {
@@ -367,12 +372,13 @@ func (rt *router) leaderNamesSelf(byName bool) (id string, owner cluster.OwnerIn
 }
 
 // route routes the call from one reading of the placement: any server's copy
-// on the first pass, the leader's with fromLeader. It reports again when the
-// call must be routed once more from the leader's copy: its forward came
-// back "not here" (the target ran nothing and nothing was written), this
-// edge, named as the owner, holds no row, or the reading does not know the
-// id a delete names. A pass fromLeader never does.
-func (rt *router) route(fromLeader bool) (again bool) {
+// on the first pass, the leader's with fromLeader. It returns why the call
+// must be routed once more from the leader's copy, or "" when it was
+// answered: its forward came back "not here" (the target ran nothing and
+// nothing was written), this edge, named as the owner, holds no row, or the
+// reading does not know the id a delete names. A pass fromLeader never asks
+// again.
+func (rt *router) route(fromLeader bool) (again cluster.RouteRerouteCause) {
 	w, r, c, opts := rt.w, rt.r, rt.c, rt.opts
 	write := opts.WriteError
 	rd := rt.readsFor(fromLeader)
@@ -393,10 +399,10 @@ func (rt *router) route(fromLeader bool) (again bool) {
 				// The edge's route named the wrong tenant: let the edge's
 				// own lookup give the 404.
 				writeNotOwner(w, r, rt.hint, write)
-				return false
+				return ""
 			}
 			rt.local.ServeHTTP(w, r)
-			return false
+			return ""
 		}
 		ownerRef, ownerRefKnown = callerOwner, ok
 	}
@@ -442,7 +448,7 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		switch rt.hop {
 		case cluster.RouteHopOwner:
 			if rt.serveOwnStoreInACut(localID) {
-				return false
+				return ""
 			}
 		case cluster.RouteHopEdge:
 			if cutOwner, ok := rt.cutOwner(); ok {
@@ -460,7 +466,7 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		// forward with no token, so a passing control-plane error never
 		// sends the edge to the leader and the call out a second time.
 		writeNotOwner(w, r, rt.hint, write)
-		return false
+		return ""
 	}
 	if rt.cacheRouted() && rt.forwardEpoch != 0 && owner.Epoch > rt.forwardEpoch {
 		// The edge's entry predates an owner change: the sandbox moved
@@ -469,7 +475,7 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		// edge drops the entry and routes once more, so its next entry
 		// carries the current epoch.
 		writeNotOwner(w, r, rt.hint, write)
-		return false
+		return ""
 	}
 	switch {
 	case errors.Is(err, cluster.ErrUnknownSandbox):
@@ -487,7 +493,7 @@ func (rt *router) route(fromLeader bool) (again bool) {
 			// ids that do not exist gets this reading's 404, as before
 			// F7, instead of loading the leader.
 			if unknownDeleteLeaderReads.Allow() {
-				return true
+				return cluster.RerouteUnknownIDDelete
 			}
 			cluster.RecordRouteLeaderReadLimited()
 		}
@@ -495,24 +501,24 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		// the edge says so, and only once its placement view has
 		// caught up: before that, "unknown" is a guess.
 		if rt.hop == cluster.RouteHopEdge && cluster.CaughtUp(c) && redirectToCell(rt.svc, rt.id, w, r, write) {
-			return false
+			return ""
 		}
 		rt.serveLocal(localID)
-		return false
+		return ""
 	case errors.Is(err, cluster.ErrOrphaned):
 		// The owner died and was evicted; the placement points nowhere.
 		rt.cache.Forget(rt.id)
 		if opts.Destroy && destroyAbandoned(c, localID, w, r, write, rt.serveLocal) {
-			return false
+			return ""
 		}
 		write(w, http.StatusGone, "sandbox owner died; placement orphaned (manual recovery required)")
-		return false
+		return ""
 	case err != nil:
 		// A transient lookup failure: retryable, so 503 (v1 used to
 		// return 500 here). Fixed words: the error can name a server's
 		// internal URL.
 		WriteLookupFailedCode(w, write, opts.WriteErrorCode, opts.Logger, OwnerLookup, rt.id, err)
-		return false
+		return ""
 	}
 	if owner.IsSelf {
 		rt.cache.Forget(rt.id)
@@ -531,12 +537,12 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		if !fromLeader && !rt.single && checkRow && !rt.svc.HasLocalSandbox(r.Context(), localID) {
 			if rt.hint != "" {
 				writeNotOwner(w, r, rt.hint, write)
-				return false
+				return ""
 			}
-			return true
+			return cluster.RerouteSelfNoRow
 		}
 		rt.serveLocal(localID)
-		return false
+		return ""
 	}
 	if cluster.NodeDeleted(c, owner.NodeID) {
 		// The placement still names a node an operator deleted: the
@@ -544,30 +550,33 @@ func (rt *router) route(fromLeader bool) (again bool) {
 		// the call, so it is never forwarded (abandoned.go).
 		rt.cache.Forget(rt.id)
 		if opts.Destroy && destroyAbandoned(c, localID, w, r, write, rt.serveLocal) {
-			return false
+			return ""
 		}
 		writeOwnerDeleted(w, write)
-		return false
+		return ""
 	}
 	if owner.APIURL == "" && owner.InternalURL == "" {
 		// Placement says a peer owns it, but no forwarding URL has
 		// surfaced yet (gossip lag, peer mid-boot).
 		WriteOwnerAddressUnknown(w, write, opts.Logger, rt.id, owner.NodeID)
-		return false
+		return ""
 	}
 	if r.Header.Get("X-Cluster-Forwarded") == "1" {
 		// Already forwarded once and landed here again: a loop, not a
 		// second hop.
 		cluster.RecordOwnerForwardStale()
 		write(w, http.StatusMisdirectedRequest, "cluster: forwarding loop detected")
-		return false
+		return ""
 	}
 	if !byName {
 		// Only id lookups are cached: a name is per tenant and can be
 		// reused, and the owner re-checks every entry anyway.
 		rt.cache.Put(rt.id, owner, ownerRef, ownerRefKnown)
 	}
-	return rt.forward(owner, fromLeader)
+	if rt.forward(owner, fromLeader) {
+		return cluster.RerouteLookupNotHere
+	}
+	return ""
 }
 
 // forward sends the call to owner. A forward that may be sent once more (not

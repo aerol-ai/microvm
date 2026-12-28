@@ -81,6 +81,36 @@ func newerUncarry(cur, next *TokenUncarry) *TokenUncarry {
 	return next
 }
 
+// releaseUncarry applies the uncarry record u, or keeps it to try again
+// when the store cannot release its ids (#2122). The ids stay refused
+// meanwhile, the safe side. The copy is good, so the retry is the release
+// alone, on the sync backoff. Before #2122 a failure forced a page walk to
+// see the record again, every sync interval, for as long as the store
+// failed. A newer record of one generation holds every id of the one
+// before (the FSM merges them), so the newer one is kept; a record of
+// another generation replaces it, as in the FSM. With u nil, or the kept
+// record again, it tries the kept record once it is due. The caller holds
+// pollMu.
+func (m *TokenMirror) releaseUncarry(ctx context.Context, u *TokenUncarry) {
+	if p := m.uncarryRetry; p != nil && (u == nil || u.GenerationID == p.GenerationID && u.Index <= p.Index) {
+		if m.cfg.Now().Before(m.uncarryRetryAt) {
+			return
+		}
+		u = p
+	}
+	if u == nil {
+		return
+	}
+	if err := m.applyUncarry(ctx, u); err != nil {
+		m.uncarryBackoff = min(max(2*m.uncarryBackoff, m.cfg.SyncInterval), maxSyncBackoff)
+		m.uncarryRetry, m.uncarryRetryAt = u, m.cfg.Now().Add(m.uncarryBackoff)
+		m.logWarn("identity: token uncarry not applied; the tokens stay refused until a retry releases them",
+			"err", err, "retry_in", m.uncarryBackoff)
+		return
+	}
+	m.uncarryRetry, m.uncarryBackoff = nil, 0
+}
+
 // applyUncarry releases the carried ids an uncarry of this node's cell
 // generation names. A record of another generation is not this node's
 // carry: a node that has not confirmed it yet, or one confirmed since,

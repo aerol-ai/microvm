@@ -34,7 +34,7 @@ func TestAgentDelegatesVolumeReadWriteToServerControlPlane(t *testing.T) {
 	defer srv.Close()
 
 	agent, cleanupAgent := newTestAgentWithRole(t, "wkr-agent-vol", config.NodeRoleWorker,
-		[]string{server.gossip.ml.LocalNode().Address()})
+		[]string{server.gossip.selfGossipAddr})
 	defer cleanupAgent()
 	waitForGossipMember(t, server, "wkr-agent-vol", 10*time.Second)
 

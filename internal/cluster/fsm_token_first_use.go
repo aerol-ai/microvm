@@ -111,6 +111,7 @@ func (f *placementFSM) applyMarkAPITokenFirstUseLocked(cmd command) (any, error)
 	next.FirstUsedAt = time.Unix(0, mark.AtUnixNano).UTC()
 	next.Version = f.version
 	s.bytes += int64(apiTokenEncodedSize(&next) - apiTokenEncodedSize(cur))
+	s.signed += signedCount(&next) - signedCount(cur)
 	s.byID[next.ID] = &next
 	s.ring.record(f.version, next.ID, false, cmd.StampUnixNano, nil)
 	if old, ok := s.byID[next.RenewedFrom]; ok && next.RenewedFrom != "" {
@@ -130,6 +131,7 @@ func (s *apiTokenState) removeLocked(rec *identity.TokenRecord) {
 		delete(s.byName, rec.NameKey())
 	}
 	s.bytes -= int64(apiTokenEncodedSize(rec))
+	s.signed -= signedCount(rec)
 }
 
 // applyPutRenewedAPITokenLocked is opPutAPIToken for a renewal's successor
@@ -178,6 +180,7 @@ func (f *placementFSM) applyPutRenewedAPITokenLocked(cmd command, in *identity.T
 	s.byID[rec.ID] = &rec
 	s.byName[rec.NameKey()] = rec.ID
 	s.bytes += int64(apiTokenEncodedSize(&rec))
+	s.signed += signedCount(&rec)
 	s.ring.record(f.version, rec.ID, false, cmd.StampUnixNano, nil)
 	s.last = f.version
 	return apiTokenApplyResult{Token: rec.Clone()}, nil
@@ -194,6 +197,7 @@ func (s *apiTokenState) insertLocked(version uint64, stamp int64, in *identity.T
 	s.byID[rec.ID] = &rec
 	s.byName[rec.NameKey()] = rec.ID
 	s.bytes += int64(apiTokenEncodedSize(&rec))
+	s.signed += signedCount(&rec)
 	s.ring.record(version, rec.ID, false, stamp, nil)
 	s.last = version
 	s.sorted.Store(nil)

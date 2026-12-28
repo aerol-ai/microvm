@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"expvar"
 	"fmt"
 	"log/slog"
 	"math/big"
@@ -228,6 +229,19 @@ func placeOnLeader(t *testing.T, leader *Cluster, sandboxID string) {
 	}
 }
 
+// Every refusal series exists before any refusal, at 0 (#2074), so
+// Prometheus sees a node's first refusal as a rise from 0
+// (SandboxdClusterRaftPeerRefused; promtool case in
+// setup/prometheus/testdata/sandboxd-cluster-sustained-refusal.test.yaml).
+// Run alone, no refusal has made a key yet.
+func TestRaftPeerRefusalsSeeded(t *testing.T) {
+	for _, reason := range []string{"not_server", "no_node_id", "record_not_server", "no_role", "tombstoned", "wrong_node"} {
+		if _, ok := raftPeerRefusals.Get(reason).(*expvar.Int); !ok {
+			t.Errorf("no %q series before a refusal", reason)
+		}
+	}
+}
+
 // A worker's or an ingress node's certificate, from the cluster's own CA,
 // gets no Raft call through to a server: not a heartbeat, an entry, a
 // snapshot or a vote. The server's log, FSM and term stay as they were,
@@ -241,7 +255,7 @@ func TestRaftTransportRequiresAServerCertificate(t *testing.T) {
 	leader, cleanupL := newTestClusterWithTLSDir(t, "rs-ldr", true, nil, ca.dir("rs-ldr", JoinRoleServer))
 	defer cleanupL()
 	waitForLeader(t, leader, 15*time.Second)
-	gossip := []string{leader.gossip.ml.LocalNode().Address()}
+	gossip := []string{leader.gossip.selfGossipAddr}
 	fol1, cleanupF1 := newTestClusterWithTLSDir(t, "rs-fol1", false, gossip, ca.dir("rs-fol1", JoinRoleServer))
 	defer cleanupF1()
 	fol2, cleanupF2 := newTestClusterWithTLSDir(t, "rs-fol2", false, gossip, ca.dir("rs-fol2", JoinRoleServer))
@@ -306,7 +320,7 @@ func TestRaftTransportTakesLegacyServerCertificates(t *testing.T) {
 	leader, cleanupL := newTestClusterWithTLSDir(t, "rl-ldr", true, nil, ca.dir("rl-ldr", ""))
 	defer cleanupL()
 	waitForLeader(t, leader, 15*time.Second)
-	gossip := []string{leader.gossip.ml.LocalNode().Address()}
+	gossip := []string{leader.gossip.selfGossipAddr}
 	fol, cleanupF := newTestClusterWithTLSDir(t, "rl-fol", false, gossip, ca.dir("rl-fol", JoinRoleServer))
 	defer cleanupF()
 	waitForVoter(t, leader, "rl-fol", 25*time.Second)
@@ -349,7 +363,7 @@ func TestRaftTransportTakesALeaderWhoseKeyTheFollowerHasNotSeen(t *testing.T) {
 	leader, cleanupL := newTestClusterWithTLSDir(t, "rk-ldr", true, nil, ca.dir("rk-ldr", JoinRoleServer))
 	defer cleanupL()
 	waitForLeader(t, leader, 15*time.Second)
-	gossip := []string{leader.gossip.ml.LocalNode().Address()}
+	gossip := []string{leader.gossip.selfGossipAddr}
 	fol, cleanupF := newTestClusterWithTLSDir(t, "rk-fol", false, gossip, ca.dir("rk-fol", JoinRoleServer))
 	defer cleanupF()
 	waitForVoter(t, leader, "rk-fol", 25*time.Second)
@@ -414,7 +428,7 @@ func TestRaftPromotedWorkerReachesRaft(t *testing.T) {
 			}
 			defer cleanupA()
 			waitForLeader(t, first, 15*time.Second)
-			gossip := []string{first.gossip.ml.LocalNode().Address()}
+			gossip := []string{first.gossip.selfGossipAddr}
 			second, cleanupB, err := newTestClusterWithTLSDirCfg(t, p+"b", false, gossip, ca.dir(p+"b", JoinRoleServer), mutate)
 			if err != nil {
 				t.Fatal(err)
@@ -442,7 +456,9 @@ func TestRaftPromotedWorkerReachesRaft(t *testing.T) {
 			// The promotion, then a leader change before the node starts.
 			applyOnLeader(t, first, admitCmd(serverTok.ID, promo, JoinRoleServer, keyHash, now+1))
 			waitForAdmittedRole(t, second, promo, JoinRoleServer)
-			if err := first.raft.raft.LeadershipTransfer().Error(); err != nil {
+			// Accept a late win of a transfer raft timed out (#2123).
+			if err := transferAwaitingWin(transferLateWinWait, func() error { return first.raft.raft.LeadershipTransfer().Error() },
+				func() bool { return second.raft.raft.State() == raft.Leader }, t.Logf); err != nil {
 				t.Fatalf("leadership transfer: %v", err)
 			}
 			for deadline := time.Now().Add(15 * time.Second); second.raft.raft.State() != raft.Leader; time.Sleep(20 * time.Millisecond) {

@@ -350,7 +350,7 @@ func TestNonVoterWaitsForTheLeadersMarker(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 	waitCellGeneration(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-nv-marker", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-nv-marker", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForServerSuffrage(t, leader, follower.nodeID, raft.Nonvoter, 20*time.Second)
 	waitPlacementCaughtUp(t, follower, 20*time.Second)
@@ -397,7 +397,7 @@ func TestUpgradeFencePassesWhileAMarkerWaitsOnAClosedGate(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 	waitCellGeneration(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-fence-marker", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-fence-marker", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForServerSuffrage(t, leader, follower.nodeID, raft.Nonvoter, 20*time.Second)
 	waitPlacementCaughtUp(t, follower, 20*time.Second)
@@ -589,7 +589,7 @@ func TestFollowerCatchesUpOnlyWithEveryCommittedPlacement(t *testing.T) {
 		}
 	}
 
-	follower, cleanupFollower := newTestCluster(t, "cu-follower", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "cu-follower", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	joined := time.Now()
 
@@ -600,7 +600,13 @@ func TestFollowerCatchesUpOnlyWithEveryCommittedPlacement(t *testing.T) {
 			t.Fatal("follower never caught up")
 		}
 		sawCatchingUp = true
-		if page := follower.PlacementPage(PlacementPageRequest{Limit: MaxPlacementPageLimit}); page.Authoritative {
+		// The page reads the flag itself, so read the flag again only after
+		// the page (#2086): catch-up may end between the loop's read and
+		// the page's, and then an authoritative page is right. The flag
+		// only goes from catching up to caught up, so one that still says
+		// catching up after an authoritative page means the page broke
+		// the rule.
+		if page := follower.PlacementPage(PlacementPageRequest{Limit: MaxPlacementPageLimit}); page.Authoritative && !follower.PlacementViewCaughtUp() {
 			t.Fatal("authoritative page while catching up")
 		}
 		time.Sleep(2 * time.Millisecond)

@@ -72,6 +72,57 @@ func CanonicalSnapshotImageTag(ref string) (string, bool) {
 	return reference.FamiliarString(reference.TagNameOnly(named)), true
 }
 
+// snapshotImageRefPrefixes are the only ways a ref in the snapshot namespace
+// can start. parseSnapshotImageRef wants the docker.io domain and a path
+// under SnapshotImageNamespace. The reference grammar is case-sensitive, and
+// the domain is docker.io only when it is written so, written as the legacy
+// index.docker.io, or left out, in which case the whole ref is the path.
+var snapshotImageRefPrefixes = [...]string{
+	SnapshotImageNamespace + "/",
+	"docker.io/" + SnapshotImageNamespace + "/",
+	"index.docker.io/" + SnapshotImageNamespace + "/",
+}
+
+// IsSnapshotImageRefQuick answers IsSnapshotImageRef without parsing the two
+// shapes it meets most: a ref with none of the namespace's prefixes is not
+// in it, and the exact tag SnapshotImageTagForOwner writes
+// ("aerolvm-snapshot/<32 hex>:latest") is. Every other ref is parsed. It is
+// for a caller that sorts many keys at once while it holds a lock (the
+// cluster's snapshot-home index, rebuilt on every restore): the parse is a
+// few microseconds, which a million keys turn into seconds.
+func IsSnapshotImageRefQuick(ref string) bool {
+	if isSnapshotImageTagForm(ref) {
+		return true
+	}
+	trimmed := strings.TrimSpace(ref)
+	for _, prefix := range snapshotImageRefPrefixes {
+		if strings.HasPrefix(trimmed, prefix) {
+			return IsSnapshotImageRef(ref)
+		}
+	}
+	return false
+}
+
+// isSnapshotImageTagForm reports whether ref is spelled exactly as
+// SnapshotImageTagForOwner writes a tag. Such a ref always parses into the
+// snapshot namespace: its one path component past the namespace is hex.
+func isSnapshotImageTagForm(ref string) bool {
+	const (
+		prefix = SnapshotImageNamespace + "/"
+		suffix = ":" + DefaultImageTag
+		hexLen = 32
+	)
+	if len(ref) != len(prefix)+hexLen+len(suffix) || !strings.HasPrefix(ref, prefix) || !strings.HasSuffix(ref, suffix) {
+		return false
+	}
+	for _, c := range ref[len(prefix) : len(prefix)+hexLen] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func parseSnapshotImageRef(ref string) (reference.Named, bool) {
 	named, err := reference.ParseNormalizedNamed(strings.TrimSpace(ref))
 	if err != nil {

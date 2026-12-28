@@ -460,6 +460,10 @@ type linkSession struct {
 	// leaf is the certificate the gateway presented (nil on the
 	// gateway's end): Authorize runs on it again (LinkServer.recheck).
 	leaf *x509.Certificate
+	// ownKey is the key hash of the certificate this gateway presented
+	// ("" on the orchestrator's end): the lane moves once the gateway's
+	// key is another (link_rekey.go).
+	ownKey string
 	// rtt is the last keepalive round trip in nanoseconds, 0 before the
 	// first (the gateway's end only, link_rtt.go).
 	rtt atomic.Int64
@@ -1146,6 +1150,11 @@ type LinkClientConfig struct {
 	// sleep and jitter are swapped by tests.
 	sleep  func(ctx context.Context, d time.Duration) error
 	jitter func(n int64) int64
+	// ownKeyCheck, rekeyMoveSpread and rekeyProven pace a lane's move to
+	// a new key (link_rekey.go); 0 is the default. Tests shorten them.
+	ownKeyCheck     time.Duration
+	rekeyMoveSpread time.Duration
+	rekeyProven     time.Duration
 	// keepAlive is how often a session pings its orchestrator node
 	// (link_rtt.go); 0 is linkKeepAliveInterval. Tests shorten it.
 	keepAlive time.Duration
@@ -1187,6 +1196,10 @@ type LinkClient struct {
 	coverRunning map[int]bool
 	// aiming holds the node lanes a dial in flight aims at.
 	aiming map[linkTarget]bool
+	// rekeyFirst is the new key a lane was ended to try first
+	// (link_rekey.go); the others wait until a session shows the cell
+	// takes it.
+	rekeyFirst string
 
 	// rttMu orders publishRTT's reads and writes of linkRTT (link_rtt.go).
 	rttMu sync.Mutex
@@ -1223,6 +1236,15 @@ func NewLinkClient(cfg LinkClientConfig) (*LinkClient, error) {
 	}
 	if cfg.jitter == nil {
 		cfg.jitter = rand.Int64N
+	}
+	if cfg.ownKeyCheck <= 0 {
+		cfg.ownKeyCheck = defaultLinkOwnKeyCheck
+	}
+	if cfg.rekeyMoveSpread <= 0 {
+		cfg.rekeyMoveSpread = defaultLinkRekeyMoveSpread
+	}
+	if cfg.rekeyProven <= 0 {
+		cfg.rekeyProven = defaultLinkRekeyProven
 	}
 	if cfg.keepAlive <= 0 {
 		cfg.keepAlive = linkKeepAliveInterval
@@ -1515,6 +1537,9 @@ func (c *LinkClient) run(ctx context.Context, endpoint string, cover int) {
 		missed := false
 		if err == nil {
 			last, misses = linkTarget{id: sess.peerID, lane: sess.lane}, 0
+			// Ends sess after a renewal changed this gateway's key, so
+			// its lanes do not all end together at the grace's end.
+			go c.moveOffOldKey(ctx, sess)
 			// Only lane 0 syncs: one report and one answer per node.
 			syncDone := make(chan struct{})
 			if sess.lane == 0 {
@@ -1587,6 +1612,18 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 		return nil, err
 	}
 	tlsCfg := c.cfg.TLS.clientConfig()
+	// The key this session presents, for moveOffOldKey. The handshake
+	// calls this on this goroutine, before HandshakeContext returns.
+	var ownKey string
+	if get := tlsCfg.GetClientCertificate; get != nil {
+		tlsCfg.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := get(info)
+			if err == nil {
+				ownKey = tlsCertKeyHash(cert)
+			}
+			return cert, err
+		}
+	}
 	alpn := linkAimALPN(target.id)
 	if alpn != "" {
 		tlsCfg.NextProtos = []string{alpn}
@@ -1662,7 +1699,7 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 		_ = conn.Close()
 		return nil, err
 	}
-	sess := &linkSession{peerID: peerID, lane: target.lane, mux: mux, started: time.Now(), endpoint: endpoint}
+	sess := &linkSession{peerID: peerID, lane: target.lane, mux: mux, started: time.Now(), endpoint: endpoint, ownKey: ownKey}
 	c.reg.put(sess)
 	go c.keepAlive(sess)
 	c.noteUnlinked()

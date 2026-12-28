@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/hashicorp/raft"
 )
 
 // TestCellGenerationLoopMarker drives the leader's loop pass by hand on a
@@ -141,7 +143,7 @@ func TestCellGenerationLeaderWakeAndHistory(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 	first := waitCellGeneration(t, leader, 10*time.Second)
-	follower, cleanupFollower := newTestCluster(t, "fol-gen-wake", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-gen-wake", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 	waitCellGeneration(t, follower, 10*time.Second)
@@ -166,7 +168,11 @@ func TestCellGenerationLeaderWakeAndHistory(t *testing.T) {
 	// The follower holds a marker, then wins leadership. Its loop wakes on
 	// the leadership event and names the history.
 	follower.cellGen.marker.Store(&cellGenerationMarker{Nonce: genID('w'), CutIndex: follower.fsm.currentVersion(), Reason: CellGenerationRestore})
-	if err := leader.raft.raft.LeadershipTransfer().Error(); err != nil {
+	// A transfer raft timed out may still be won by the follower (#2123):
+	// wait for that win before trying again.
+	if err := transferAwaitingWin(transferLateWinWait, func() error {
+		return leader.raft.raft.LeadershipTransferToServer(raft.ServerID(follower.nodeID), follower.raft.transport.LocalAddr()).Error()
+	}, func() bool { return follower.raft.raft.State() == raft.Leader }, t.Logf); err != nil {
 		t.Fatalf("leadership transfer: %v", err)
 	}
 	deadline := time.Now().Add(10 * time.Second)

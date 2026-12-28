@@ -619,7 +619,9 @@ them, one line each, with the node that has the sandbox and why it waits:
   not_held             the cell names a live node that does not run it
   unproven             not from a restore: in a remote cell, the node came
                        back with it, and the cell has no record of it or
-                       of its delete
+                       of its delete. If a record of its delete shows up
+                       later, the node stops it and keeps its disk
+                       (RUNNING no); keep then answers lifetime_deleted
 
 FROM is who reported it: "node" (the node has the sandbox) or "cell" (only
 the cell's record has it). --node and --reason narrow the list. Past 1,000
