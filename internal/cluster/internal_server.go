@@ -60,9 +60,10 @@ type internalServer struct {
 	// peerAuth so a deleted node is told it was deleted rather than "not
 	// in membership", which a restarting node reads as "retry".
 	peerDenied atomic.Pointer[internalPeerAuthorizer]
-	// peerDeleteMark says whether that refusal gets HeaderPeerDeletedCert:
-	// the deny record covers the cert the call presented
-	// (self_deleted.go). A server sets it; nil marks nothing.
+	// peerDeleteMark says whether that refusal, or a peerKey refusal for a
+	// revoked key, gets HeaderPeerDeletedCert: a delete of the node covers
+	// the cert the call presented (self_deleted.go). A server sets it; nil
+	// marks nothing.
 	peerDeleteMark atomic.Pointer[peerDeleteCovers]
 	// peerKey refuses a cert key that is tombstoned, or that is not the one
 	// admitted for its node ID (join_peer.go), after the deny check.
@@ -268,8 +269,12 @@ func (s *internalServer) authorizePeerRequest(w http.ResponseWriter, r *http.Req
 		return "", false
 	}
 	if check := s.peerKey.Load(); check != nil {
-		if err := (*check)(peerID, r.TLS.PeerCertificates[0]); err != nil {
-			http.Error(w, err.Error(), http.StatusForbidden)
+		leaf := r.TLS.PeerCertificates[0]
+		if err := (*check)(peerID, leaf); err != nil {
+			// After a fresh join of the ID an old process is refused here,
+			// not as deleted: the same mark tells it (self_deleted.go).
+			mark := s.peerDeleteMark.Load()
+			WritePeerKeyRefused(w, err, mark != nil && errors.Is(err, ErrPeerKeyRevoked) && (*mark)(peerID, leaf))
 			return "", false
 		}
 	}

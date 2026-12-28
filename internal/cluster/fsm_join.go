@@ -314,6 +314,10 @@ type JoinRekeyCommand struct {
 type peerTrustView struct {
 	admitted map[string]AdmittedNode
 	revoked  map[string]int64 // key hash -> expires (unix nano)
+	// revokedNode is the node each key tombstone was written for, by key
+	// hash: a refusal by key ends that node's lifetime only
+	// (lifetimeEnded, #2403).
+	revokedNode map[string]string
 	// cutoffs are the by-identity tombstones, by node ID.
 	cutoffs map[string]certCutoff
 }
@@ -697,9 +701,10 @@ func (f *placementFSM) tombstoneNodeCertsLocked(nodeID string, stamp, expires in
 // cheap: these change on a join, an adopt, a rekey or a delete.
 func (f *placementFSM) publishPeerTrustLocked() {
 	view := &peerTrustView{
-		admitted: make(map[string]AdmittedNode, len(f.admitted)),
-		revoked:  make(map[string]int64, len(f.revokedKeys)),
-		cutoffs:  map[string]certCutoff{},
+		admitted:    make(map[string]AdmittedNode, len(f.admitted)),
+		revoked:     make(map[string]int64, len(f.revokedKeys)),
+		revokedNode: make(map[string]string, len(f.revokedKeys)),
+		cutoffs:     map[string]certCutoff{},
 	}
 	for id, rec := range f.admitted {
 		view.admitted[id] = rec
@@ -710,6 +715,7 @@ func (f *placementFSM) publishPeerTrustLocked() {
 			continue
 		}
 		view.revoked[k] = rec.ExpiresUnixNano
+		view.revokedNode[k] = rec.NodeID
 	}
 	f.peerTrust.Store(view)
 }

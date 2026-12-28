@@ -2,6 +2,7 @@ package v1
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -565,7 +566,9 @@ func withInternalMTLS(d Deps, next http.Handler) http.Handler {
 			return
 		}
 		if err := peerKeyRefused(d, r, peerID); err != nil {
-			http.Error(w, err.Error(), http.StatusForbidden)
+			// A fresh join of the ID ended an old process's lifetime: it is
+			// refused for its cert, marked like a deleted node (#2403).
+			cluster.WritePeerKeyRefused(w, err, errors.Is(err, cluster.ErrPeerKeyRevoked) && peerDeleteCovered(d, r, peerID))
 			return
 		}
 		if !peerMemberAlive(d, peerID) {
