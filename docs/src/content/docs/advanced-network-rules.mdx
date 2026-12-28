@@ -1564,7 +1564,7 @@ AerolVM sets these servers when it creates a sandbox, and Docker cannot change t
 
 The sandbox's DNS servers come from the first of these that names one:
 
-1. The `dns` list in `/etc/docker/daemon.json`. AerolVM reads it once, when sandboxd starts, so restart sandboxd after you change it. You do not need to restart dockerd.
+1. The `dns` list in `/etc/docker/daemon.json`. AerolVM reads it once, when sandboxd starts, so restart sandboxd after you change it. For sandboxes on your network, you do not need to restart dockerd.
 2. The server's `/etc/resolv.conf`, read at each create. On a server that uses systemd-resolved, its list of upstream servers in `/run/systemd/resolve/resolv.conf`.
 3. `8.8.8.8`, the same as on the default bridge.
 
