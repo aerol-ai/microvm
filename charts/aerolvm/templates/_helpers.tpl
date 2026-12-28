@@ -628,7 +628,7 @@ jailer on: sandboxd compares the two only then. */}}
 {{- $x := .Values.worker.extraEnv | default dict }}
 {{- range $side := list "UID" "GID" }}
 {{- $key := printf "SB_JAILER_%s" $side }}
-{{- if eq (include "aerolvm.envID" (dict "root" $ "key" $key "def" $j "fallback" "1000")) $s }}
+{{- if eq (include "aerolvm.envID" (dict "root" $ "key" $key "def" $j "fallback" "61002")) $s }}
 {{- $from := ternary (printf "worker.extraEnv.%s" $key) "worker.firecracker.jailerUID" (hasKey $x $key) }}
 {{- $harm := ternary "an escape from a V8 sandbox or a VM could signal the other's processes and read their files" "an escape from a V8 sandbox could read every VM's group-readable files" (eq $side "UID") }}
 {{- fail (printf "worker.isolate.jailUID %s is %s, the %s every Firecracker VM runs as: %s. Use another id, such as the default 61001" $s $from (ternary "user" "group" (eq $side "UID")) $harm) }}
@@ -676,7 +676,7 @@ whole, anything else as toString prints it. */ -}}
 {{- /* worker.firecracker.jailerUID, the uid and the gid every Firecracker VM
 runs as, printed whole (aerolvm.wholeID). Anything that is not a whole
 number is refused: sandboxd would not read it, and would run every VM as
-its default 1000, a login user's id on most machine images. With the
+its default 61002 (config.DefaultJailerID), not the id asked for. With the
 jailer on, the ids sandboxd reads (worker.extraEnv's SB_JAILER_UID/GID
 win) are refused as sandboxd refuses them at start: 0, root, and past
 4294967294, the largest id a process can have ((uid_t)-1 is "leave the
@@ -692,7 +692,7 @@ jailer's ids feed no securityContext. */ -}}
 {{- $x := .Values.worker.extraEnv | default dict }}
 {{- range $side := list "UID" "GID" }}
 {{- $key := printf "SB_JAILER_%s" $side }}
-{{- $id := include "aerolvm.envID" (dict "root" $ "key" $key "def" $s "fallback" "1000") }}
+{{- $id := include "aerolvm.envID" (dict "root" $ "key" $key "def" $s "fallback" "61002") }}
 {{- $from := ternary (printf "worker.extraEnv.%s" $key) "worker.firecracker.jailerUID" (hasKey $x $key) }}
 {{- if eq $id "0" }}
 {{- fail (printf "%s cannot be 0: every Firecracker VM would run as root, and sandboxd refuses it at start. Use a system user of its own, such as the default 990" $from) }}
@@ -735,7 +735,7 @@ nothing. */}}
 {{- range $side := list "UID" "GID" }}
 {{- $jKey := printf "SB_JAILER_%s" $side }}
 {{- $wKey := printf "SB_WASM_WORKER_%s" $side }}
-{{- $jailer := include "aerolvm.envID" (dict "root" $ "key" $jKey "def" $j "fallback" "1000") }}
+{{- $jailer := include "aerolvm.envID" (dict "root" $ "key" $jKey "def" $j "fallback" "61002") }}
 {{- $worker := include "aerolvm.envID" (dict "root" $ "key" $wKey "def" "61000" "fallback" "61000") }}
 {{- if eq $jailer $worker }}
 {{- $jFrom := ternary (printf "worker.extraEnv.%s" $jKey) "worker.firecracker.jailerUID" (hasKey $x $jKey) }}

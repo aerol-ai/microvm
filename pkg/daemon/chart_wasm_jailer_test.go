@@ -24,6 +24,11 @@ func TestChartJailerUIDNotTheWasmWorkers(t *testing.T) {
 	if wasm != "61000" {
 		t.Fatalf("sandboxd's WASM worker default is %s; the chart's check names 61000", wasm)
 	}
+	// The chart's envID fallback for SB_JAILER_UID/GID is sandboxd's
+	// default, as the rows below that set an unreadable id expect.
+	if j := strconv.Itoa(config.DefaultJailerID); j != "61002" {
+		t.Fatalf("sandboxd's jailer default is %s; the chart's fallback names 61002", j)
+	}
 	const (
 		// Each with its harm: a shared uid lets either signal the other, a
 		// shared gid lets a worker read the VMs' group-readable files.
@@ -55,9 +60,10 @@ func TestChartJailerUIDNotTheWasmWorkers(t *testing.T) {
 			"the Firecracker jailer's uid (worker.firecracker.jailerUID) and the WASM workers' uid (worker.extraEnv.SB_WASM_WORKER_UID) are both 61000"},
 		{"the WASM workers' gid set to the jailer's", []string{"worker.wasm.enabled=true", "worker.extraEnv.SB_WASM_WORKER_GID=990"}, "",
 			"the Firecracker jailer's gid (worker.firecracker.jailerUID) and the WASM workers' gid (worker.extraEnv.SB_WASM_WORKER_GID) are both 990"},
-		// sandboxd reads a jailer uid it cannot parse as its default, 1000.
-		{"a jailer uid in extraEnv sandboxd cannot read", []string{"worker.wasm.enabled=true", "worker.extraEnv.SB_JAILER_UID=abc", "worker.extraEnv.SB_WASM_WORKER_UID=1000"}, "",
-			"the Firecracker jailer's uid (worker.extraEnv.SB_JAILER_UID) and the WASM workers' uid (worker.extraEnv.SB_WASM_WORKER_UID) are both 1000"},
+		// sandboxd reads a jailer uid it cannot parse as its default,
+		// 61002 (config.DefaultJailerID; 1000 before #2460).
+		{"a jailer uid in extraEnv sandboxd cannot read", []string{"worker.wasm.enabled=true", "worker.extraEnv.SB_JAILER_UID=abc", "worker.extraEnv.SB_WASM_WORKER_UID=61002"}, "",
+			"the Firecracker jailer's uid (worker.extraEnv.SB_JAILER_UID) and the WASM workers' uid (worker.extraEnv.SB_WASM_WORKER_UID) are both 61002"},
 		{"the jailer's uid set in extraEnv", []string{"worker.wasm.enabled=true", "worker.extraEnv.SB_JAILER_UID=61000"}, "",
 			"the Firecracker jailer's uid (worker.extraEnv.SB_JAILER_UID) and the WASM workers' uid (sandboxd's default) are both 61000"},
 		{"the jailer's gid set in extraEnv", []string{"worker.wasm.enabled=true", "worker.extraEnv.SB_JAILER_GID=061000"}, "",
@@ -65,7 +71,7 @@ func TestChartJailerUIDNotTheWasmWorkers(t *testing.T) {
 		// sandboxd trims the value before it reads it (getEnvInt).
 		{"a jailer uid in extraEnv with spaces", []string{"worker.wasm.enabled=true", "worker.extraEnv.SB_JAILER_UID= 61000 "}, "",
 			"the Firecracker jailer's uid (worker.extraEnv.SB_JAILER_UID) and the WASM workers' uid (sandboxd's default) are both 61000"},
-		// sandboxd would read neither, and run every VM as its default 1000.
+		// sandboxd would read neither, and run every VM as its default 61002.
 		{"a jailer uid that is not a number", []string{"worker.firecracker.jailerUID=abc"}, "", `worker.firecracker.jailerUID is a whole number, got "abc"`},
 		{"a jailer uid with a leading zero renders whole", []string{"worker.firecracker.jailerUID=0990"}, "990", ""},
 		// Without the jailer there is no jailer user: sandboxd compares

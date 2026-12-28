@@ -258,7 +258,7 @@ func TestCoverage98FirecrackerEdges(t *testing.T) {
 
 	f, _ := newTestFirecracker(t)
 	f.cfg.AgentUID = math.MaxUint32
-	if _, _, err := f.openJail("sb-1", false); err == nil {
+	if _, _, _, err := f.openJail("sb-1", false); err == nil {
 		t.Fatal("agent uid past int32")
 	}
 	f.cfg.AgentUID = uint32(os.Getuid())
@@ -295,7 +295,7 @@ func TestCoverage98FirecrackerEdges(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = unix.Close(rfd) })
 	f.fchown = func(int, int, int) error { return errors.New("chown") }
-	if err := f.stageDisk(sfd, rfd, "disk.ext4"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "disk.ext4", f.cfg.UID); err == nil {
 		t.Fatal("stageDisk chown")
 	}
 	f.fchown = func(fd, _, _ int) error {
@@ -305,7 +305,7 @@ func TestCoverage98FirecrackerEdges(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stage, "disk.ext4"), []byte("disk"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.stageDisk(sfd, rfd, "disk.ext4"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "disk.ext4", f.cfg.UID); err == nil {
 		t.Fatal("stageDisk chmod after a closed fd")
 	}
 

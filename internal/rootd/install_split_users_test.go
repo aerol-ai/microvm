@@ -14,8 +14,8 @@ import (
 // ensure_split_users on a fake passwd and group database. The root helper
 // lets one uid in, sandboxd's, so sandboxd must not have a uid that other
 // processes run as: root, the first login user, the WASM workers, the V8
-// jail, Caddy's 65532 or nobody. A uid it would make that another user has
-// is refused too.
+// jail, the jailer's default, Caddy's 65532 or nobody. A uid it would make
+// that another user has is refused too.
 func TestInstallShEnsureSplitUsersRefusesSharedUIDs(t *testing.T) {
 	bash, err := exec.LookPath("bash")
 	if err != nil {
@@ -27,7 +27,7 @@ func TestInstallShEnsureSplitUsersRefusesSharedUIDs(t *testing.T) {
 	}
 	src := string(raw)
 	settings := installShSettings(src)
-	for _, want := range []string{`SANDBOXD_UID="65531"`, `WASM_WORKER_GID="61000"`, `ISOLATE_JAIL_ID="61001"`} {
+	for _, want := range []string{`SANDBOXD_UID="65531"`, `WASM_WORKER_GID="61000"`, `ISOLATE_JAIL_ID="61001"`, `JAILER_DEFAULT_ID="61002"`} {
 		if !strings.Contains(settings, want) {
 			t.Fatalf("install.sh's settings lack %s; the rows below assume it", want)
 		}
@@ -57,6 +57,7 @@ echo "uid=$SANDBOXD_UID"
 		{name: "sandboxd at the V8 jail's uid", passwd: sandboxdAt("61001"), want: "has uid 61001, " + shared},
 		{name: "sandboxd at the WASM workers' uid", passwd: sandboxdAt("61000"), want: "has uid 61000, " + shared},
 		{name: "sandboxd at the first login user's uid", passwd: sandboxdAt("1000"), want: "has uid 1000, " + shared},
+		{name: "sandboxd at the jailer's default uid", passwd: sandboxdAt("61002"), want: "has uid 61002, " + shared},
 		{name: "sandboxd at root's uid", passwd: sandboxdAt("0"), want: "has uid 0, " + shared},
 		{name: "sandboxd at Caddy's uid", passwd: sandboxdAt("65532"), want: "has uid 65532, " + shared},
 		{name: "sandboxd at nobody's uid", passwd: sandboxdAt("65534"), want: "has uid 65534, " + shared},
