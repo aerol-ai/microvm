@@ -79,6 +79,24 @@ func TestExitStatusOf(t *testing.T) {
 	}
 }
 
+// TestWorkerExitStatusString: ErrWorkerKeepsEnding's message says how the
+// last worker ended, so each kind of status reads as itself.
+func TestWorkerExitStatusString(t *testing.T) {
+	for _, tc := range []struct {
+		exit workerExitStatus
+		want string
+	}{
+		{workerExitStatus{}, "an unknown exit status"},
+		{workerExitStatus{known: true, code: 3}, "exit status 3"},
+		// The signal's name differs by OS ("killed" on Linux).
+		{workerExitStatus{known: true, code: -1, signal: syscall.SIGKILL}, "signal " + syscall.SIGKILL.String()},
+	} {
+		if got := tc.exit.String(); got != tc.want {
+			t.Errorf("%+v reads %q, want %q", tc.exit, got, tc.want)
+		}
+	}
+}
+
 // endNotes collects what an end observer hears.
 type endNotes struct {
 	mu    sync.Mutex
