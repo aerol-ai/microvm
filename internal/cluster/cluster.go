@@ -676,6 +676,10 @@ type Member struct {
 	CellLinked bool `json:"cell_linked,omitempty"`
 	// LinkServer says the node serves the BYOC link ("lk"): a remote cell.
 	LinkServer bool `json:"link_server,omitempty"`
+	// CAKeyHeld says whether a server holds the cluster CA key ("ck",
+	// #2473). Nil on a gateway or worker, in external-CA mode, on a peer
+	// on an older build, and when its record had to be cut to fit.
+	CAKeyHeld *bool `json:"ca_key_held,omitempty"`
 	// Voter and Leader come from the Raft configuration and leadership, not
 	// gossip, so only a Raft server can fill them in (AnnotateRaftRoles).
 	// Both stay false for workers, ingress nodes and any member listed

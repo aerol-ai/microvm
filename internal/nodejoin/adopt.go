@@ -89,7 +89,11 @@ func (a *Adopter) Run(ctx context.Context, o AdoptOptions) (cluster.AdoptRespons
 		}
 		a.printf("note: a skipped node keeps working; run adopt again once it is reachable, or re-join it with a token\n")
 	}
-	a.printf("next: run `sudo sandboxd adopt` on every other server, then add nodes with `aerolvm join-command`\n")
+	// Every server, not the seed alone: on a cluster joined the old CSR way
+	// only the seed got ca.key, and losing that one machine stops every
+	// join and certificate renewal (#2473).
+	a.printf("next: run `sudo sandboxd adopt` on every other server that lacks the CA key (check with `sudo test -s %s`), "+
+		"so more than one server holds it; then add nodes with `aerolvm join-command`\n", filepath.Join(env.caDir(a.Paths), "ca.key"))
 	return res, nil
 }
 

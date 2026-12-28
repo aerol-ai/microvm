@@ -85,7 +85,13 @@ func (r *certRenewer) tick(ctx context.Context) (*x509.Certificate, error) {
 		// still fires 14 days out.
 		certRenewSkipped.Add(1)
 		if r.logger != nil {
-			r.logger.Warn("cluster: node cert is due for renewal but this cluster has not been adopted; run `sandboxd adopt` on the seed", "not_after", leaf.NotAfter)
+			// Adopt runs first on a server that holds ca.key (the seed, on
+			// a cluster joined the old CSR way), and then on every server
+			// without it: a cluster whose seed alone holds the key loses
+			// all joins and renewals with that one machine (#2473).
+			r.logger.Warn("cluster: node cert is due for renewal but this cluster has not been adopted; "+
+				"run `sudo sandboxd adopt` on a server that holds the CA key (the seed), then on every server that lacks it, "+
+				"so more than one server holds it", "not_after", leaf.NotAfter)
 		}
 		return leaf, nil
 	}
