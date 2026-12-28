@@ -76,6 +76,10 @@ func TestBrakeExpectOverTheCap(t *testing.T) {
 	if ids, ok := b.heldNodesIf(all[:maxBrakeReleaseNodes]); ok || len(ids) != len(all) {
 		t.Fatalf("the cut less its last two: %d nodes, %v", len(ids), ok)
 	}
+	// The 409 names a long hold's first ten nodes and a count.
+	if got, want := brakeNodeList(all[:12]), strings.Join(all[:10], ", ")+" and 2 more"; got != want {
+		t.Fatalf("a long hold's list: %q, want %q", got, want)
+	}
 	var none *massDeathBrake
 	if ids, ok := none.heldNodesIf(nil); ids != nil || !ok {
 		t.Fatal("no brake")

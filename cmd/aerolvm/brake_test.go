@@ -153,6 +153,11 @@ func TestBrakeVerb(t *testing.T) {
 	if code := h.run("brake"); code != exitError || !strings.Contains(h.stderr.String(), "could not read the brake status") {
 		t.Fatal(h.transcript(code))
 	}
+	// A release reads the held nodes first: when it cannot, it sends
+	// nothing, so it never frees nodes it did not name.
+	if code := h.run("brake", "release", "--reason", "x"); code != exitError || len(f.releases) != 1 || len(f.expects) != 2 {
+		t.Fatalf("a release with no readable status: %v %v\n%s", f.releases, f.expects, h.transcript(code))
+	}
 	f.garbled = false
 
 	// Nothing held: the release is refused, exit 1; the status says free.
