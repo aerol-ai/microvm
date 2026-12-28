@@ -870,8 +870,9 @@ func (g *gossipNode) rejoinPeers() []string {
 }
 
 // syncRememberedPeers runs once, in the background, when gossip starts: it
-// dials every remembered peer this node cannot see yet, so one push/pull
-// with a member that did not restart hands over the whole membership.
+// dials every remembered server this node cannot see yet, and every
+// remembered member, so one push/pull with a member that did not restart
+// hands over the whole membership.
 //
 // Why: memberlist keeps nothing across a restart, so a restarted node knows
 // only what its bootstrap join returned. When every server restarts at once
@@ -885,6 +886,17 @@ func (g *gossipNode) rejoinPeers() []string {
 // refusing the ingress with "not in membership": 58 s in a live run, against
 // UC-481's 55 s budget. Dialling is never on the boot path: a remembered
 // host that is gone costs a TCP timeout here, in the background.
+//
+// A remembered member is dialled even when this node can already see it
+// (#2557). Seeing it says only that some node named it to this one, not
+// that this node holds what it knows. When every server restarts, the
+// bootstrap join reaches other restarted servers, which may be partway
+// through their own sync and hand over part of the membership. An agent
+// none of them knows then reaches this node only by gossip, which passes a
+// new member on a few times and stops, so it could stay missing until the
+// next full sync. A push/pull with the member itself hands over all it
+// knows. That costs at most maxCachedMemberPeers push/pulls per start, each
+// the size of the member list, like the bootstrap join.
 func (g *gossipNode) syncRememberedPeers() {
 	if g == nil || g.joinBootstrapPeers == nil {
 		return
@@ -895,9 +907,10 @@ func (g *gossipNode) syncRememberedPeers() {
 			visible[n.Address()] = true
 		}
 	}
+	members := g.memberCache.snapshot()
 	var peers []string
-	for _, p := range mergeRejoinPeers(nil, append(g.peerCache.snapshot(), g.memberCache.snapshot()...), g.selfGossipAddr) {
-		if !visible[p] {
+	for _, p := range mergeRejoinPeers(nil, append(g.peerCache.snapshot(), members...), g.selfGossipAddr) {
+		if !visible[p] || slices.Contains(members, p) {
 			peers = append(peers, p)
 		}
 	}
