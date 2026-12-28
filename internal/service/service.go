@@ -6874,12 +6874,7 @@ func (s *Service) exposePortLocked(ctx context.Context, id string, port int, pro
 					return models.ExposePortResponse{}, err
 				}
 				s.touchAllowedPorts(ctx, id)
-				return models.ExposePortResponse{
-					Protocol:  canonicalProto,
-					PublicURL: existing.PublicURL,
-					Host:      s.caddy.PublicHost(),
-					HostPort:  existing.HostPort,
-				}, nil
+				return s.tcpExposeAnswer(existing.PublicURL, existing.HostPort), nil
 			}
 		}
 		hostPort, publicURL, reused, err := s.allocateHostPort(ctx, id, port, now, preferredHostPort)
@@ -6908,12 +6903,7 @@ func (s *Service) exposePortLocked(ctx context.Context, id string, port int, pro
 			return models.ExposePortResponse{}, err
 		}
 		s.touchAllowedPorts(ctx, id)
-		return models.ExposePortResponse{
-			Protocol:  canonicalProto,
-			PublicURL: publicURL,
-			Host:      s.caddy.PublicHost(),
-			HostPort:  hostPort,
-		}, nil
+		return s.tcpExposeAnswer(publicURL, hostPort), nil
 
 	case models.ExposedPortProtocolTLS:
 		sniHost := s.caddy.SNIHost(id, port)

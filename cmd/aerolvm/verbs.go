@@ -419,6 +419,13 @@ func runExpose(ctx context.Context, a *app, args []string) int {
 		fmt.Fprintf(a.stdout, "%s:%d\n", res.Host, res.HostPort)
 		return exitOK
 	}
+	if tcp && res.PublicURL == "" && res.HostPort > 0 {
+		// An install that publishes no address for raw TCP (the Helm chart
+		// with edge.exposeTCP, #2072): the port is on the pod's address.
+		fmt.Fprintf(a.stdout, "%d\n", res.HostPort)
+		fmt.Fprintf(a.stderr, "aerolvm: this install gives raw TCP ports no public address; from inside the cluster, connect to the pod's address on port %d\n", res.HostPort)
+		return exitOK
+	}
 	fmt.Fprintln(a.stdout, res.PublicURL)
 	return exitOK
 }

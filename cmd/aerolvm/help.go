@@ -268,7 +268,8 @@ const exposeHelp = `Publish a sandbox port and print its URL. Repeating it retur
 
 Usage: aerolvm expose <sandbox> <port> [--tcp]
 
-  --tcp    raw TCP instead of HTTP; prints host:port
+  --tcp    raw TCP instead of HTTP; prints host:port (the port alone where
+           the install gives raw TCP no public address)
   --json   print {"protocol","public_url","host","host_port"}
 
 Example:
