@@ -526,6 +526,39 @@ func TestParsePeers(t *testing.T) {
 // A log SB_RAFT_WAL_DIR put on a disk of its own goes aside with its Raft
 // directory, under the same name; if the directory cannot move, the log is
 // put back, so the node never keeps a Raft directory without its log.
+// An env file sandboxd cannot read stops the rejoin before anything is
+// written. RecoverQuorum reads sandboxd.env and cluster.env first (the
+// node's own settings), so these run on the helpers directly.
+func TestRejoinSettingsUnreadableFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name, dir string // dir is the file made a folder
+		write     bool   // writeRejoinSettings, not rejoinEnv
+	}{
+		{name: "sandboxd.env unreadable", dir: "sandboxd.env"},
+		{name: "cluster.env unreadable", dir: "cluster.env"},
+		{name: "local.env unreadable", dir: "local.env"},
+		{name: "cluster.env unreadable on write", dir: "cluster.env", write: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := t.TempDir()
+			if err := os.Mkdir(filepath.Join(cfg, tc.dir), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if tc.write {
+				path, err := writeRejoinSettings(cfg, nil, true, "a:7001")
+				if err == nil || path != "" {
+					t.Fatalf("writeRejoinSettings = %q, %v; want an error", path, err)
+				}
+				return
+			}
+			env, local, err := rejoinEnv(cfg)
+			if err == nil || env != nil || local != nil {
+				t.Fatalf("rejoinEnv = %v, %v, %v; want an error", env, local, err)
+			}
+		})
+	}
+}
+
 func TestRecoverQuorumRejoinMovesALogOnItsOwnDisk(t *testing.T) {
 	setup := func(t *testing.T) (node, string) {
 		own := filepath.Join(t.TempDir(), "disk", "raft-wal")
