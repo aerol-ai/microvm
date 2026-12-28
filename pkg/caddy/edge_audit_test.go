@@ -179,6 +179,11 @@ func TestTLSMuxListening(t *testing.T) {
 	if _, err := c.MissingEdgeConfig(context.Background(), true, nil); err == nil || !strings.Contains(err.Error(), "edge audit") {
 		t.Fatalf("MissingEdgeConfig with a Caddy that does not answer: %v", err)
 	}
+	// An admin URL no request can be made from.
+	bad := &Client{enabled: true, baseURL: "http://bad\x7f", httpClient: http.DefaultClient, l4TLSListen: ":443"}
+	if got, err := bad.tlsMuxListening(context.Background()); got || err == nil {
+		t.Fatalf("tlsMuxListening with a bad admin URL = %v, %v; want false and an error", got, err)
+	}
 }
 
 // A Caddy that does not answer is an error, never "missing"; a disabled
