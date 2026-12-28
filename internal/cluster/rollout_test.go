@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -469,6 +470,133 @@ func TestActiveVersionFirstWriteAndGate(t *testing.T) {
 	}
 	if _, err := c.TransferLeadership(ctx, ""); err == nil {
 		t.Fatal("a one-voter cluster handed off leadership")
+	}
+}
+
+// fakeTransferRaft is raft as a leadership transfer sees it (#2542). Its
+// transfer future answers err at once. From its won-th leader read on, the
+// target has won: it reports winner as the leader, in term 8, and this
+// server is a follower. won 0 never hands over; lost makes this server,
+// once asked to transfer, a follower that knows no leader, as in an
+// election with no winner yet.
+type fakeTransferRaft struct {
+	mu     sync.Mutex
+	err    error
+	winner string
+	won    int
+	lost   bool
+	asked  bool
+	reads  int
+}
+
+type transferFuture struct{ err error }
+
+func (f transferFuture) Error() error { return f.err }
+
+func (f *fakeTransferRaft) hasWon() bool { return f.won > 0 && f.reads >= f.won }
+
+func (f *fakeTransferRaft) hasLost() bool { return f.lost && f.asked }
+
+func (f *fakeTransferRaft) transfer() raft.Future {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asked = true
+	return transferFuture{f.err}
+}
+
+func (f *fakeTransferRaft) State() raft.RaftState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hasLost() || f.hasWon() {
+		return raft.Follower
+	}
+	return raft.Leader
+}
+
+func (f *fakeTransferRaft) LeadershipTransfer() raft.Future { return f.transfer() }
+
+func (f *fakeTransferRaft) LeadershipTransferToServer(raft.ServerID, raft.ServerAddress) raft.Future {
+	return f.transfer()
+}
+
+func (f *fakeTransferRaft) LeaderWithID() (raft.ServerAddress, raft.ServerID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads++
+	switch {
+	case f.hasWon():
+		return "10.0.0.2:7000", raft.ServerID(f.winner)
+	case f.hasLost():
+		return "", ""
+	}
+	return "10.0.0.1:7000", "srv-a"
+}
+
+func (f *fakeTransferRaft) CurrentTerm() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hasWon() {
+		return 8
+	}
+	return 7
+}
+
+// #2542: raft gives up on a transfer after one election timeout, but the
+// target can still win after it. The call waits for that, up to its
+// deadline, and fails only if this server still leads then. Any other
+// error answers at once, as before.
+func TestTransferLeadershipWaitsPastRaftsTimeout(t *testing.T) {
+	timeout := errors.New(raftTransferTimeout)
+	const grace = 300 * time.Millisecond
+	for _, tc := range []struct {
+		name       string
+		raft       *fakeTransferRaft
+		wantLeader string
+		wantStatus int
+		wantReason string
+		waits      bool // until the deadline
+		reads      int  // leader reads before the answer; -1 skips the check
+	}{
+		{name: "the transfer works", raft: &fakeTransferRaft{winner: "srv-b", won: 1}, wantLeader: "srv-b", reads: 1},
+		{name: "the target wins after raft's timeout", raft: &fakeTransferRaft{err: timeout, winner: "srv-b", won: 3}, wantLeader: "srv-b", reads: 3},
+		{name: "the target never wins", raft: &fakeTransferRaft{err: timeout}, wantStatus: http.StatusConflict, wantReason: raftTransferTimeout, waits: true, reads: -1},
+		{name: "no leader at the deadline after raft's timeout", raft: &fakeTransferRaft{err: timeout, lost: true}, wantStatus: http.StatusServiceUnavailable, wantReason: "no new leader was elected in time", waits: true, reads: -1},
+		{name: "another error answers at once", raft: &fakeTransferRaft{err: errors.New("cannot find peer"), winner: "srv-b", won: 1}, wantStatus: http.StatusConflict, wantReason: "cannot find peer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Cluster{nodeID: "srv-a", transferRaftHook: tc.raft, transferGraceHook: grace}
+			start := time.Now()
+			out, err := c.TransferLeadership(context.Background(), "")
+			took := time.Since(start)
+			if tc.wantLeader != "" {
+				if err != nil || out.Leader != tc.wantLeader || out.Term != 8 {
+					t.Fatalf("transfer = %+v %v, want %s in term 8", out, err, tc.wantLeader)
+				}
+			} else {
+				var re *RolloutError
+				if !errors.As(err, &re) || re.Status != tc.wantStatus || re.Body.Error != "transfer_failed" || re.Body.Reason != tc.wantReason {
+					t.Fatalf("transfer = %+v %v, want %d transfer_failed %q", out, err, tc.wantStatus, tc.wantReason)
+				}
+			}
+			// The read count shows an early answer; only the wait has a
+			// time bound, a lower one.
+			if tc.waits && took < grace {
+				t.Fatalf("answered after %s, before the %s deadline", took, grace)
+			}
+			tc.raft.mu.Lock()
+			reads := tc.raft.reads
+			tc.raft.mu.Unlock()
+			if tc.reads >= 0 && reads != tc.reads {
+				t.Fatalf("%d leader reads, want %d", reads, tc.reads)
+			}
+		})
+	}
+	// The caller's context still ends the wait.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c := &Cluster{nodeID: "srv-a", transferRaftHook: &fakeTransferRaft{err: timeout}, transferGraceHook: time.Hour}
+	if _, err := c.TransferLeadership(ctx, ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled wait after raft's timeout = %v", err)
 	}
 }
 

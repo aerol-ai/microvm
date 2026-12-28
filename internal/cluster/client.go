@@ -243,6 +243,11 @@ type Cluster struct {
 	// barrierHook stands in for verifyLeaderAndBarrier in tests. Always nil
 	// in production.
 	barrierHook func(timeout time.Duration) error
+	// transferRaftHook and transferGraceHook stand in for raft and
+	// leaderTransferGrace in leadership transfer tests (TransferLeadership).
+	// Always nil and 0 in production.
+	transferRaftHook  transferRaft
+	transferGraceHook time.Duration
 	// leaderReadTerm is the leader term whose barrier has returned, so this
 	// server's copy may answer leader reads in it (LeaderReadReady).
 	leaderReadTerm atomic.Uint64
