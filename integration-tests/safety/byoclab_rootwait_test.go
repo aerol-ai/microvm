@@ -165,6 +165,19 @@ func TestByocLabRootWait(t *testing.T) {
 			maxSlept: 25,
 		},
 		{
+			// The second poll leaves out wk-1, the one node not ready,
+			// and still lists a gateway and a worker, both ready. Only
+			// the rule that a poll lists as many nodes as the most any
+			// poll listed stops a PASS at 5 s.
+			name: "one list without the node not ready", max: "20", nodes: allNodes,
+			lists:    map[int]string{2: "b:aerolvm-system/gw-1\nb:aerolvm-workers/wk-2\n"},
+			vars:     map[string][]string{"gw-1": {ready}, "wk-1": {notYet}, "wk-2": {ready}},
+			want:     `^FAIL .* within 20 s \| not yet: wk-1 \(pinned 0, waiting 1\)$`,
+			polls:    map[string]int{"gw-1": 4, "wk-1": 3, "wk-2": 4},
+			notes:    2,
+			maxSlept: 25,
+		},
+		{
 			// The first poll's call for the workers failed: it lists the
 			// gateway alone, which is ready. No poll before it was
 			// longer, so only the rule that a poll lists a gateway and a
