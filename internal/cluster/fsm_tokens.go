@@ -96,6 +96,12 @@ type apiTokenState struct {
 	// token walk's spread (cellGenerationTokenWalkSpread) without a pass
 	// over the table.
 	bytes int64
+	// signed is how many stored records a gateway signed, live or expired,
+	// kept as records come and go and counted again on restore. It is never
+	// below the live count, so the leader's cap check scans the table only
+	// when it reaches the cap (liveSignedAtCap, #2162). Derived, like
+	// bytes: never in a snapshot.
+	signed int
 	// uncarry is the token uncarry record of the current cell generation
 	// (fsm_token_uncarry.go); nil when none was written.
 	uncarry *identity.TokenUncarry
@@ -287,18 +293,35 @@ func (s *apiTokenState) countLive(now time.Time) map[controlplane.Role]int {
 	return out
 }
 
-// countLiveSigned counts the unexpired records a gateway signed, without
-// copying records: the leader's cap on a new one (checkSignedTokenCap).
-func (s *apiTokenState) countLiveSigned(now time.Time) int {
+// liveSignedAtCap reports whether the unexpired records a gateway signed
+// number max or more, and how many there are: the leader's cap on a new
+// one (checkSignedTokenCap). Below max stored signed records it reads the
+// running count and nothing else. Only at the cap does it count the live
+// ones, since some may have expired and not been swept yet. Before #2162
+// every signed create walked every record, under the lock token applies
+// wait for.
+func (s *apiTokenState) liveSignedAtCap(now time.Time, max int) (int, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.signed < max {
+		return s.signed, false
+	}
 	n := 0
 	for _, rec := range s.byID {
 		if len(rec.Signed) > 0 && !rec.Expired(now) {
 			n++
 		}
 	}
-	return n
+	return n, n >= max
+}
+
+// signedCount is 1 for a record a gateway signed: what it adds to
+// apiTokenState.signed.
+func signedCount(rec *identity.TokenRecord) int {
+	if len(rec.Signed) > 0 {
+		return 1
+	}
+	return 0
 }
 
 // expiredBefore returns the ids of tokens that expired before cutoff.
@@ -491,9 +514,10 @@ func (s *apiTokenState) restore(records []identity.TokenRecord, version uint64) 
 		s.byID[rec.ID] = &rec
 		s.byName[rec.NameKey()] = rec.ID
 	}
-	s.bytes = 0
+	s.bytes, s.signed = 0, 0
 	for _, rec := range s.byID {
 		s.bytes += int64(apiTokenEncodedSize(rec))
+		s.signed += signedCount(rec)
 	}
 	s.ring.reset(version)
 	s.last = version
