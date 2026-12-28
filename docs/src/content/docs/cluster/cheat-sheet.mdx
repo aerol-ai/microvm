@@ -109,13 +109,15 @@ sudo sandboxd restore --input <file.tar.gz> --force --start
 ```
 
 ```bash title="Most server nodes died: on every survivor, then the chosen one, then each other survivor"
-# on every survivor: stop sandboxd and its health timer
-sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
-sudo systemctl reset-failed sandboxd
+# on every survivor: stop the health timer, a check in progress, then sandboxd
+sudo systemctl disable --now sandboxd-healthcheck.timer && sudo systemctl stop sandboxd-healthcheck.service && sudo systemctl disable --now sandboxd && sudo systemctl reset-failed sandboxd
+systemctl is-active sandboxd sandboxd-healthcheck.timer   # inactive, twice
 # on the chosen survivor
-sudo sandboxd recover-quorum --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
+sudo sandboxd recover-quorum --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service
 # on each other survivor, one at a time (the seed joins again from nothing instead)
-sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
+sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service
+# on each, once it runs again: NEXT shows a time
+systemctl list-timers sandboxd-healthcheck.timer
 ```
 
 See [Back up and recover](/cluster/backup/).

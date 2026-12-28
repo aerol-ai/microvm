@@ -52,7 +52,7 @@ func TestInstallConfigOnlyRendersConfigAndTouchesNothingElse(t *testing.T) {
 				"caddy/Caddyfile":                               {":80 {"},
 				"systemd/system/sandboxd.service":               {"ExecStart=PREFIX/sandboxd"},
 				"systemd/system/aerolvm-egress-gateway.service": {"ExecStart=PREFIX/sandboxd egress-gateway"},
-				"systemd/system/sandboxd-healthcheck.timer":     {"OnUnitActiveSec=30s"},
+				"systemd/system/sandboxd-healthcheck.timer":     {"OnUnitActiveSec=30s", "OnActiveSec=30s"},
 				"systemd/network/10-aerolvm-rt.network":         {"Domains=~rt.internal"},
 				"sandboxd/node.json":                            {`"node_name": "edge-1"`, `"with_gvisor": true`},
 			},

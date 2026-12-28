@@ -91,12 +91,11 @@ The surviving node's records become the cluster's records. Changes that only the
 On every server or mixed node that is still alive, stop `sandboxd` and its health timer, then check that both are down:
 
 ```bash title="On every surviving server node"
-sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
-sudo systemctl reset-failed sandboxd
+sudo systemctl disable --now sandboxd-healthcheck.timer && sudo systemctl stop sandboxd-healthcheck.service && sudo systemctl disable --now sandboxd && sudo systemctl reset-failed sandboxd
 systemctl is-active sandboxd sandboxd-healthcheck.timer
 ```
 
-The last line must print `inactive` twice. A plain `systemctl stop` is not enough. The health timer starts a failed `sandboxd` again within 30 seconds. Started with its old records, a node can make a second leader with another old node.
+The last line must print `inactive` twice. A plain `systemctl stop` is not enough. The health timer starts a failed `sandboxd` again within 30 seconds, and a health check already running can too, so the line stops the timer, then that check, then `sandboxd`. Started with its old records, a node can make a second leader with another old node.
 
 ### Step 2: Choose one survivor and recover it
 
@@ -108,21 +107,25 @@ sudo sandboxd recover-quorum --start
 
 It backs the node up first. Then it makes this node the only voter, and starts `sandboxd`. It waits until the node leads the cluster.
 
-Then turn `sandboxd` and its health timer back on, on this node only:
+Then turn `sandboxd` and its health timer back on, on this node only, and check that the timer runs:
 
 ```bash title="On the chosen node"
-sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
+sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service
+systemctl list-timers sandboxd-healthcheck.timer
 ```
+
+The last line must show a time under `NEXT`. A timer that was off for a while can come back with no next run. The `start` runs the health check once, which starts the timer's cycle again. It cannot restart `sandboxd`: the check never restarts one in its first 120 seconds.
 
 ### Step 3: Bring back the other survivors
 
 On each other surviving server node, one at a time:
 
 ```bash title="On each other survivor, one at a time"
-sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
+sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service
+systemctl list-timers sandboxd-healthcheck.timer
 ```
 
-`--rejoin` moves the node's old cluster records aside, and starts `sandboxd`. The node then joins the recovered cluster as a new voter. Only if that worked, the rest of the line turns `sandboxd` and its health timer back on. Wait until `aerolvm get nodes` shows it `Ready` before the next one.
+`--rejoin` moves the node's old cluster records aside, and starts `sandboxd`. The node then joins the recovered cluster as a new voter. Only if that worked, the rest of the line turns `sandboxd` and its health timer back on, and starts the timer's cycle. The last line must show a time under `NEXT`. Wait until `aerolvm get nodes` shows it `Ready` before the next one.
 
 If the node is the seed (the one where you ran `init`), `--rejoin` refuses, and `sandboxd` and its health timer stay off. Join it again from nothing, before any other survivor; the [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/lost-quorum-recovery.md#rejoin-other-nodes) shows how.
 

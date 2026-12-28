@@ -83,18 +83,22 @@ newer server would lose the writes only the newer server had.
    check that both are down:
 
    ```bash
-   sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
-   sudo systemctl reset-failed sandboxd
+   sudo systemctl disable --now sandboxd-healthcheck.timer && sudo systemctl stop sandboxd-healthcheck.service && sudo systemctl disable --now sandboxd && sudo systemctl reset-failed sandboxd
    systemctl is-active sandboxd sandboxd-healthcheck.timer
    ```
 
-   The last line must print `inactive` twice. If it does not, run the two
-   `sudo` lines again. A plain `systemctl stop` is not enough. The health
-   timer runs every 30 seconds and starts sandboxd again when its unit is
-   `failed` (after too many quick restarts, or a stop that timed out).
-   `stop` leaves a failed unit failed, and `disable` does not block a
-   start. Started on its old Raft log, a server can elect a second leader
-   with another old server. Each server stays down until it runs on a new
+   The last line must print `inactive` twice. If it does not, run the first
+   line again. A plain `systemctl stop` is not enough. The health timer runs
+   every 30 seconds and starts sandboxd again when its unit is `failed`
+   (after too many quick restarts, or a stop that timed out). `stop` leaves
+   a failed unit failed, and `disable` does not block a start. Stopping the
+   timer does not stop a watchdog run already in progress, which may be
+   about to start sandboxd, so the line stops that run before it stops
+   sandboxd. Started on its old Raft log, a server can elect a second leader
+   with another old server. A node whose watchdog comes from this release's
+   install.sh leaves a disabled or masked sandboxd alone, but a node keeps
+   an older watchdog until install.sh runs there again, so run the whole
+   line everywhere. Each server stays down until it runs on a new
    Raft log: the recovery node in step 2, the others as in
    [Rejoin Other Nodes](#rejoin-other-nodes).
 
@@ -129,11 +133,22 @@ newer server would lose the writes only the newer server had.
 Expected: `peers.json.applied.<unix>` exists and plain `peers.json` is gone.
 
 4. On the recovered node only, turn sandboxd and its health timer back on,
-   so a reboot or a crash brings it back:
+   so a reboot or a crash brings it back, and check that the timer runs:
 
    ```bash
-   sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
+   sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service
+   systemctl list-timers sandboxd-healthcheck.timer
    ```
+
+   The last line must show a time under `NEXT`. A timer that was off for a
+   while can come back with no next run (systemd marks it `elapsed`), and
+   then the watchdog never runs again. One run of the service by hand, the
+   `start` above, starts its cycle again. That run comes in sandboxd's first
+   120 seconds, so it cannot restart sandboxd: the watchdog never restarts
+   a daemon that young, and at most it notes a failed probe. A node
+   installed or re-run with this release's install.sh has a timer that
+   starts its cycle on any start (`OnActiveSec`), but the `start` is safe
+   either way.
 
 ### sandboxd refuses to start (exit status 78)
 
@@ -189,32 +204,34 @@ health timer stopped and disabled on the seed until its reset (step 1 did
 this; check it):
 
 ```bash
-sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
-sudo systemctl reset-failed sandboxd
+sudo systemctl disable --now sandboxd-healthcheck.timer && sudo systemctl stop sandboxd-healthcheck.service && sudo systemctl disable --now sandboxd && sudo systemctl reset-failed sandboxd
 systemctl is-active sandboxd sandboxd-healthcheck.timer   # inactive, twice
 ```
 
 A reboot, a manual start or the health timer would bring it up on its old
 Raft log. The timer starts a `failed` sandboxd again within 30 seconds, and
-neither `stop` nor `disable` prevents that. A server in the middle of
+neither `stop` nor `disable` prevents that; a watchdog run already in
+progress can too, which is why the line stops it. A server in the middle of
 `--rejoin` has an empty Raft configuration and grants its vote to anyone who
 asks, so the old seed could win its old majority and become a second
 leader. Join the seed again from nothing, as below, before any other server
 rejoins. Its join line's installer turns sandboxd and the health timer back
-on.
+on. Then run the two lines after the join line below: they start the
+watchdog's cycle and check it, as in step 4 of the Recovery Procedure.
 
 Do the seed first (below); then, for each other server:
 
 ```bash
-sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
-sudo systemctl reset-failed sandboxd
-sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
+sudo systemctl disable --now sandboxd-healthcheck.timer && sudo systemctl stop sandboxd-healthcheck.service && sudo systemctl disable --now sandboxd && sudo systemctl reset-failed sandboxd
+systemctl is-active sandboxd sandboxd-healthcheck.timer   # inactive, twice
+sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service
+systemctl list-timers sandboxd-healthcheck.timer          # NEXT shows a time
 ```
 
-The first two lines change nothing on a server that step 1 already
-stopped. The `&&` turns sandboxd and its health timer back on only once
-`--rejoin` has the server running on its new Raft log. On the seed
-`--rejoin` refuses, so both stay off.
+The first line changes nothing on a server that step 1 already stopped.
+The `&&` turns sandboxd and its health timer back on, and starts the
+watchdog's cycle, only once `--rejoin` has the server running on its new
+Raft log. On the seed `--rejoin` refuses, so both stay off.
 
 `--rejoin` moves `/var/lib/sandboxd/raft` aside as
 `raft.pre-rejoin.<unix>` (keep it until the cluster is healthy and backed up)
@@ -263,6 +280,8 @@ Then on the node, back it up first: the reset deletes its Raft data.
 sudo sandboxd backup --output /var/lib/sandboxd/backups/pre-reset-$(hostname).tar.gz
 sudo sandboxd reset --yes      # removes cluster.env, the certs, the CA store and Raft data
 # run the printed join line here, with --node-id <node-id> at the end
+sudo systemctl start sandboxd-healthcheck.service   # after the join line: starts the watchdog's cycle
+systemctl list-timers sandboxd-healthcheck.timer    # NEXT shows a time
 ```
 
 Rejoin one server at a time. Wait for membership and health before the next.

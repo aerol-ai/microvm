@@ -133,7 +133,7 @@ func RecoverQuorum(ctx context.Context, o QuorumOptions) (QuorumResult, error) {
 		return res, fmt.Errorf("no Raft data in %s; is this the right --raft-dir?", o.RaftDir)
 	}
 	if o.Host.UnitActive(ctx, sandboxdUnit) {
-		return res, fmt.Errorf("sandboxd is running here; stop sandboxd on every surviving server first (%s)", stopHint(o.Host))
+		return res, fmt.Errorf("sandboxd is running here; stop sandboxd on every surviving server first (%s)", quorumStopHint(o.Host))
 	}
 	peers := filepath.Join(o.RaftDir, peersFile)
 	if exists(peers) && !o.Force {
@@ -212,7 +212,7 @@ func rejoin(ctx context.Context, o QuorumOptions, node Node) (QuorumResult, erro
 		return res, fmt.Errorf("this is the seed server (SB_CLUSTER_BOOTSTRAP=true in %s), and it cannot rejoin a cell another server leads (#2469): with its Raft log moved aside it would start a cell of its own, and with SB_CLUSTER_BOOTSTRAP=false sandboxd does not start without SB_BOOTSTRAP_PEERS. %s", node.ConfigDir, seedWayOut(o.Host))
 	}
 	if o.Host.UnitActive(ctx, sandboxdUnit) {
-		return res, fmt.Errorf("sandboxd is running here; stop it first (%s)", stopHint(o.Host))
+		return res, fmt.Errorf("sandboxd is running here; stop it first (%s)", quorumStopHint(o.Host))
 	}
 	if exists(o.RaftDir) && !hasRaftState(o.RaftDir) && !emptyDir(o.RaftDir) {
 		// A wrong --raft-dir (the state directory itself) must never be
@@ -272,6 +272,40 @@ func rejoin(ctx context.Context, o QuorumOptions, node Node) (QuorumResult, erro
 	return res, err
 }
 
+// On a machine, an old server must stay down until it runs on a new Raft
+// log, and install.sh's health watchdog works against that: its timer
+// starts a failed sandboxd again every 30 s, disabled or not. So these are
+// the lines lost-quorum-recovery.md gives, in this order:
+//   - the timer first, then a watchdog run already in progress (stopping
+//     the timer does not stop it, and it may be about to start sandboxd),
+//     then sandboxd, then the failed state the watchdog acts on;
+//   - a check that both are inactive;
+//   - back on only once the server runs on its new log. A timer that was
+//     off for a while can come back "elapsed", with no next run (systemd
+//     255: its Persistent stamp counts OnBootSec as fired, and
+//     OnUnitActiveSec has no base), so one run of the service by hand
+//     starts its cycle again. That run lands in sandboxd's first 120 s,
+//     where the watchdog only records a failed probe and never restarts.
+//     install.sh's timer now has OnActiveSec for this, but a node keeps an
+//     older install.sh's timer until install.sh runs there again.
+const (
+	machineStopLine    = "sudo systemctl disable --now sandboxd-healthcheck.timer && sudo systemctl stop sandboxd-healthcheck.service && sudo systemctl disable --now sandboxd && sudo systemctl reset-failed sandboxd"
+	machineStoppedLine = "systemctl is-active sandboxd sandboxd-healthcheck.timer"
+	machineStartLine   = "sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service"
+	machineTimerLine   = "systemctl list-timers sandboxd-healthcheck.timer"
+)
+
+// quorumStopHint is how recover-quorum says to stop sandboxd: on a machine,
+// lost-quorum-recovery.md's step 1, which also keeps the watchdog from
+// starting it again; in a pod, maintenance mode. backup and restore keep
+// the plain stop (stopHint): they run on a cluster that still leads.
+func quorumStopHint(h Host) string {
+	if _, ok := h.(interface{ StopHint() string }); ok {
+		return stopHint(h)
+	}
+	return machineStopLine + "; then " + machineStoppedLine + " must print inactive twice"
+}
+
 // seedWayOut is what a refused seed does instead: recover only while no
 // server leads, else join again (a machine) or wait in maintenance mode (a
 // pod, #2469).
@@ -279,7 +313,7 @@ func seedWayOut(h Host) string {
 	if inPodHost(h) {
 		return "If no server leads yet, recover on this server instead (kubernetes.md, \"Recover from lost servers\"). If another server already leads, do not recover here: that makes a second cell, and there is no tested way yet to join this server again (#2469). Leave it in maintenance mode; the operator replaces no lost server until it leaves. Out of maintenance mode sandboxd starts on its old Raft log, and a new server can vote it in as a second leader"
 	}
-	return "If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not recover here: that makes a second cell. Join this server again instead (lost-quorum-recovery.md, \"Rejoin Other Nodes\": aerolvm delete node, sandboxd reset --yes, a new server join line), before any other server rejoins. Keep sandboxd and its health timer stopped and disabled on this server until its reset (sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd; sudo systemctl reset-failed sandboxd; then systemctl is-active sandboxd sandboxd-healthcheck.timer prints inactive twice): started on its old Raft log, it can win its old majority from servers that are rejoining. The health timer starts a failed sandboxd again within 30 seconds, and neither stop nor disable prevents that. The join line turns both back on"
+	return "If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not recover here: that makes a second cell. Join this server again instead (lost-quorum-recovery.md, \"Rejoin Other Nodes\": aerolvm delete node, sandboxd reset --yes, a new server join line), before any other server rejoins. Keep sandboxd and its health timer stopped and disabled on this server until its reset (" + machineStopLine + "; then " + machineStoppedLine + " must print inactive twice): started on its old Raft log, it can win its old majority from servers that are rejoining. The health timer starts a failed sandboxd again within 30 seconds, and neither stop nor disable prevents that. The join line turns both back on; after it, run sudo systemctl start sandboxd-healthcheck.service, and check that " + machineTimerLine + " shows a NEXT time"
 }
 
 func printRejoinSteps(out io.Writer, h Host) {
@@ -291,15 +325,15 @@ func printRejoinSteps(out io.Writer, h Host) {
 never start another server with its old Raft directory: it still counts the lost servers as voters`)
 		return
 	}
-	// Not a plain stop: the health timer starts a failed sandboxd again
-	// within 30 s, on its old Raft log. Both go back on only after --rejoin
-	// worked (&&): on the seed it refuses, and an enable --now there would
-	// start the old log anyway.
-	fmt.Fprintln(out, `next, on every other server, one at a time and only once this node leads:
-  sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
-  sudo systemctl reset-failed sandboxd
-  sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
-never start another server with its old Raft directory: it still counts the lost servers as voters`)
+	// Not a plain stop: see machineStopLine. Both go back on only after
+	// --rejoin worked (&&): on the seed it refuses, and an enable --now
+	// there would start the old log anyway.
+	fmt.Fprintln(out, "next, on every other server, one at a time and only once this node leads:\n"+
+		"  "+machineStopLine+"\n"+
+		"  "+machineStoppedLine+"   # inactive, twice\n"+
+		"  sudo sandboxd recover-quorum --rejoin --start && "+machineStartLine+"\n"+
+		"  "+machineTimerLine+"   # NEXT shows a time\n"+
+		"never start another server with its old Raft directory: it still counts the lost servers as voters")
 }
 
 func (o *QuorumOptions) defaults() {

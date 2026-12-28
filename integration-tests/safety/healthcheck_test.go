@@ -17,7 +17,8 @@ import (
 //     server-key custody, plans/customer-key-custody.md §3) fails its starts
 //     past systemd's StartLimitBurst and is then never restarted by systemd
 //     again. The script must start a FAILED unit again, and must leave alone
-//     a unit an operator stopped (inactive).
+//     a unit an operator stopped (inactive), disabled or masked: lost-quorum
+//     recovery keeps an old server off its old Raft log that way.
 //   - The bank flagship ramp (2026-11-01): one /health probe that timed out
 //     under a list storm restarted an alive, busy node; the restart's stop
 //     ran into SIGKILL, and the next timer run — due at once — saw the new
@@ -51,6 +52,9 @@ case "$1" in
         fi ;;
     esac ;;
   list-jobs) [[ -z "${FAKE_JOBS:-}" ]] || printf '%s\n' "$FAKE_JOBS" ;;
+  is-enabled)
+    printf '%s\n' "${FAKE_ENABLED:-enabled}"
+    case "${FAKE_ENABLED:-enabled}" in disabled|masked|masked-runtime) exit 1 ;; esac ;;
   *) exit 0 ;;
 esac
 `
@@ -164,6 +168,7 @@ type tick struct {
 	later      string // InvocationID on every read after the first
 	jobs       string // queued jobs on the unit
 	exitStatus string // the unit's ExecMainStatus ("" reads 1)
+	enabled    string // systemctl is-enabled ("" reads enabled)
 	env        []string
 }
 
@@ -192,7 +197,7 @@ func (r *watchdogRig) tick(tk tick) string {
 		"FAKE_UNIT="+tk.unit, "FAKE_LIVE="+b(tk.live), "FAKE_HEALTHY="+b(tk.healthy),
 		"FAKE_NOW="+strconv.Itoa(tk.now), "FAKE_AGE="+strconv.Itoa(tk.age),
 		"FAKE_INVOCATION="+tk.invocation, "FAKE_INVOCATION_LATER="+tk.later, "FAKE_JOBS="+tk.jobs,
-		"FAKE_EXIT_STATUS="+tk.exitStatus,
+		"FAKE_EXIT_STATUS="+tk.exitStatus, "FAKE_ENABLED="+tk.enabled,
 	)
 	cmd.Env = append(cmd.Env, tk.env...)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -230,6 +235,16 @@ func TestHealthcheckRestartsAFailedUnitOnly(t *testing.T) {
 	}{
 		{name: "failed past the start limit is started again", tk: tick{unit: "failed"},
 			want: []string{"systemctl reset-failed sandboxd.service", "systemctl start sandboxd.service"}, never: []string{"curl ", "restart"}},
+		{name: "failed and enabled is started again", tk: tick{unit: "failed", enabled: "enabled"},
+			want: []string{"systemctl is-enabled sandboxd.service", "systemctl reset-failed sandboxd.service", "systemctl start sandboxd.service"}, never: []string{"curl ", "restart"}},
+		// An operator's disable or mask keeps it down: lost-quorum recovery
+		// keeps an old server off its old Raft log this way.
+		{name: "failed and disabled is left alone", tk: tick{unit: "failed", enabled: "disabled"},
+			want: []string{"systemctl is-enabled sandboxd.service", "is failed and disabled, so it is left stopped"}, never: []string{"reset-failed", "systemctl start", "restart", "curl "}},
+		{name: "failed and masked is left alone", tk: tick{unit: "failed", enabled: "masked"},
+			want: []string{"is failed and masked, so it is left stopped"}, never: []string{"reset-failed", "systemctl start", "restart", "curl "}},
+		{name: "failed and masked for this boot is left alone", tk: tick{unit: "failed", enabled: "masked-runtime"},
+			want: []string{"is failed and masked-runtime, so it is left stopped"}, never: []string{"reset-failed", "systemctl start", "restart", "curl "}},
 		{name: "stopped by an operator is left alone", tk: tick{unit: "inactive"},
 			never: []string{"reset-failed", "systemctl start", "restart", "curl "}},
 		{name: "a start under way is left alone", tk: tick{unit: "activating"},
@@ -248,6 +263,10 @@ func TestHealthcheckRestartsAFailedUnitOnly(t *testing.T) {
 			calls := rig.tick(tc.tk)
 			mustCall(t, calls, tc.want...)
 			mustNotCall(t, calls, tc.never...)
+			// The last look comes right before acting.
+			if i, j := strings.Index(calls, "systemctl is-enabled"), strings.Index(calls, "systemctl reset-failed"); j >= 0 && (i < 0 || i > j) {
+				t.Errorf("reset-failed without a look at is-enabled first; calls:\n%s", calls)
+			}
 		})
 	}
 }
@@ -399,4 +418,50 @@ func TestHealthcheckProbesAsSandboxdInSplit(t *testing.T) {
 	calls = single.tick(tick{unit: "active", live: true, now: 1000})
 	mustCall(t, calls, "curl -fsS --max-time 10 --unix-socket "+single.socket)
 	mustNotCall(t, calls, "runuser")
+}
+
+// healthcheckTimer is the sandboxd-healthcheck.timer unit install.sh writes.
+func healthcheckTimer(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "scripts", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body, ok := strings.Cut(string(raw), "cat > /etc/systemd/system/sandboxd-healthcheck.timer <<EOF\n")
+	if !ok {
+		t.Fatal("install.sh no longer writes sandboxd-healthcheck.timer from a heredoc")
+	}
+	body, _, ok = strings.Cut(body, "\nEOF\n")
+	if !ok {
+		t.Fatal("the sandboxd-healthcheck.timer heredoc has no end")
+	}
+	return body + "\n"
+}
+
+// lost-quorum-recovery.md turns the timer off and on again. On systemd 255
+// a timer that was off for a while came back "elapsed" with no next run
+// (its Persistent stamp counted OnBootSec as fired, and OnUnitActiveSec had
+// no base), so the watchdog never ran again. OnActiveSec starts the cycle
+// on every start of the timer, the join line's included. That first run
+// can come early in sandboxd's life: there the watchdog only records a
+// failed probe, and never restarts.
+func TestHealthcheckTimerStartsItsCycleOnAnyStart(t *testing.T) {
+	unit := healthcheckTimer(t)
+	for _, line := range []string{"OnActiveSec=30s", "OnUnitActiveSec=30s", "OnBootSec=45s", "Persistent=true", "Unit=sandboxd-healthcheck.service", "WantedBy=timers.target"} {
+		if !strings.Contains(unit, "\n"+line+"\n") {
+			t.Errorf("sandboxd-healthcheck.timer has no %q line:\n%s", line, unit)
+		}
+	}
+
+	// The run 30 s after a start of the timer, with sandboxd 30 s old and
+	// not answering: recorded, not restarted.
+	rig := newWatchdogRig(t)
+	rig.withSocket()
+	calls := rig.tick(tick{unit: "active", now: 1000, age: 30, invocation: "inv-new"})
+	mustCall(t, calls, "never restarted")
+	mustNotCall(t, calls, "restart sandboxd", "start sandboxd")
+	streak, err := os.ReadFile(filepath.Join(rig.dir, "state", "streak"))
+	if err != nil || string(streak) != "inv-new 1 1000\n" {
+		t.Fatalf("streak = %q, %v; want the failed probe recorded", streak, err)
+	}
 }

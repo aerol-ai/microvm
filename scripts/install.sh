@@ -4165,8 +4165,21 @@ fi
 # every run of this timer. A unit an operator stopped is inactive, not
 # failed, and is left alone.
 if systemctl is-failed --quiet "$UNIT"; then
-	log "sandboxd.service is failed; resetting it and starting it again"
 	clear_streak
+	# Last look before acting, like the restart path's below: a unit an
+	# operator disabled or masked is not ours to start. Lost-quorum
+	# recovery keeps an old server down that way, and started on its old
+	# Raft log it could elect a second leader. Read here, right before
+	# reset-failed and start, so a disable that came while this run was
+	# under way still counts. install.sh itself always enables sandboxd.
+	enabled="$(systemctl is-enabled "$UNIT" 2>/dev/null || true)"
+	case "$enabled" in
+	disabled | masked | masked-runtime)
+		log "sandboxd.service is failed and $enabled, so it is left stopped; systemctl enable --now sandboxd starts it"
+		exit 0
+		;;
+	esac
+	log "sandboxd.service is failed; resetting it and starting it again"
 	systemctl reset-failed "$UNIT"
 	systemctl start "$UNIT" || true
 	exit 0
@@ -4264,12 +4277,20 @@ Type=oneshot
 ExecStart=$INSTALL_PREFIX/sandboxd-healthcheck
 EOF
 
+	# OnActiveSec: every start of the timer begins the cycle, not only a
+	# boot. Without it, a timer that was off for a while and is started
+	# again (lost-quorum-recovery.md turns it off and on) comes back
+	# "elapsed" with no next run: its Persistent stamp counts OnBootSec as
+	# fired, and OnUnitActiveSec has no base until the service runs once
+	# (seen on systemd 255). That first run can come in sandboxd's first
+	# BOOT_GRACE_SECONDS, where the watchdog only records a failed probe.
 	cat > /etc/systemd/system/sandboxd-healthcheck.timer <<EOF
 [Unit]
 Description=Run AerolVM health watchdog
 
 [Timer]
 OnBootSec=45s
+OnActiveSec=30s
 OnUnitActiveSec=30s
 AccuracySec=5s
 Persistent=true
