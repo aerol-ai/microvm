@@ -642,6 +642,9 @@ func (c *Cluster) buildRollout(caller string, spec *RolloutRecord, req upgradewi
 		return nil, rolloutErr(http.StatusConflict, upgradewire.ErrCodeNeedsDowntime, reason,
 			"apply again with allow_downtime (aerolvm upgrade apply --allow-downtime)")
 	}
+	if err := c.scopedApplyWaitsForTheDataPlane(spec.Scope); err != nil {
+		return nil, err
+	}
 	denied := c.fsm.deniedNodeSet()
 	drained := c.fsm.drainedNodesSnapshot()
 	isVoter := map[string]bool{}
@@ -660,6 +663,16 @@ func (c *Cluster) buildRollout(caller string, spec *RolloutRecord, req upgradewi
 	}
 	for _, m := range c.LocalMembers() {
 		add(m)
+	}
+	if c.link != nil {
+		// The witness too, as the version step reads it
+		// (lowestLiveMemberFV): a gateway's report lands in the witness
+		// first and in the member list a moment later (recordLinkReport).
+		// An apply in between would pass the wait above and still see no
+		// data plane. Gossip's own entry wins (add skips a repeat).
+		for _, m := range c.link.witness.members(linkInternalURL) {
+			add(m)
+		}
 	}
 	for id := range configured {
 		if !seen[id] {
@@ -1002,6 +1015,30 @@ func checkScopeVersions(spec *RolloutRecord, members []rolloutMember, prev *Roll
 		}
 	}
 	return nil
+}
+
+// scopedApplyWaitsForTheDataPlane holds a scoped apply on a cell that
+// takes links until this server has heard its first gateway report
+// (#2065). A remote data plane is in the member list only once a gateway
+// reports it (link_sync.go), and a server that just started has no
+// report yet. Before one, checkScopeVersions sees no data-plane node: a
+// servers-only apply would skip its upgrade_from_min check, and a
+// data-plane apply would find no node to move. The version step waits
+// for the same report (reconcileActiveVersion). Gateways report every
+// linkSyncEvery, so after a restart the wait is a few seconds. A cell
+// whose data plane never linked waits for its first link: until then
+// nothing tells this server which build the data plane runs.
+//
+// A rollout of every node is not held: scopes need one full wave first
+// (rolloutScopeFSMOpsVersion), and that wave must not wait on a cell
+// whose data plane has not linked yet. A cell with no link never waits.
+func (c *Cluster) scopedApplyWaitsForTheDataPlane(scope string) error {
+	if scope == upgradewire.ScopeAll || c.link == nil || c.link.witness.everHeard() {
+		return nil
+	}
+	return rolloutErr(http.StatusServiceUnavailable, "retry",
+		fmt.Sprintf("this server has had no report from the cell's gateways since it started, so it does not know the data plane's nodes and builds yet, and a %s rollout needs them", scopeName(scope)),
+		fmt.Sprintf("apply again in a few seconds: the gateways report every %s. If this lasts, no gateway reaches this server; a cell whose data plane never linked waits for its first link", linkSyncEvery))
 }
 
 // leaderReleaseMeta reads the target's release.json from the leader's
