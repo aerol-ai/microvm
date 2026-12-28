@@ -233,6 +233,7 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		// A rollback's reset that waits for the operator (part 3b-4b).
 		"SandboxdGatewaySignerResetPending": "warning",
 		"SandboxdGatewayKeysRefused":        "critical",
+		"SandboxdGatewayRootPublishDenied":  "critical", // refused on a root ConfigMap (#2440)
 		// The gateways' root (#2004).
 		"SandboxdGatewayRootChanged":    "critical",
 		"SandboxdGatewayRootMissing":    "critical",

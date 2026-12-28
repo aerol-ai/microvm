@@ -2035,6 +2035,40 @@ Read the ConfigMap with
 in both namespaces. Each must hold one key, `roots`, with one line:
 `ed25519:` and the root.
 
+### Gateway root publish denied
+
+`SandboxdGatewayRootPublishDenied`: for 10 minutes, the API server has
+refused (401 or 403) a signer gateway's publish of its root to a root
+ConfigMap. The gateways' service account may no longer read the
+ConfigMap, or may no longer update one that needs a write. The chart
+gives the gateways exactly these rights, so someone with RBAC admin
+rights in the cluster changed them.
+
+The cell keeps working: every node keeps the root its mount holds. But
+the gateways no longer check that ConfigMap. A root someone else writes
+there is not written back, and while the read is refused,
+[Gateway root changed](#gateway-root-changed) does not fire for it.
+
+1. Read the gateways' log for `not allowed to use the root ConfigMap`.
+   The error names the ConfigMap (`<namespace>/<name>`).
+2. Put the chart's rights back: run `helm upgrade`, or restore the Role
+   `<cluster name>-gateway-root` and its RoleBinding in the workers'
+   namespace, or the gateway signer's Role in the gateways' namespace.
+   `aerolvm k8s verify` checks that the gateways hold them. The alert
+   clears at the next gateway pass, within 30 seconds.
+3. Find who changed them in the API server's audit log (on EKS you turn
+   audit logging on yourself). Then check that each root ConfigMap still
+   lists only the gateways' root:
+   `kubectl -n <namespace> get configmap <cluster name>-gateway-root -o yaml`
+   in both namespaces. If one lists anything else, follow
+   [Gateway root changed](#gateway-root-changed).
+
+`aerolvm_gateway_roots{key="denied"}` on a gateway is how many root
+ConfigMaps its last publish was refused on. An update right taken alone
+does not show while the ConfigMap holds the root, since the gateway
+writes only to correct it. It shows once a write is needed, and then
+[Gateway root changed](#gateway-root-changed) fires too.
+
 ### Gateway root missing
 
 `SandboxdGatewayRootMissing`: a gateway or worker of a remote cell has had
