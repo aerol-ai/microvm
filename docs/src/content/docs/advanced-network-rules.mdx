@@ -1556,7 +1556,7 @@ A server cannot check names, and answers `501`, in these cases:
 |---|---|---|
 | `SB_DOCKER_NETWORK` | The Docker network that Docker sandboxes join. `bridge` is Docker's default bridge (`docker0`). Any other name is a network you made with `docker network create`. `host` puts sandboxes on the server's own network, with no isolation. | `bridge` |
 
-On a network you made, Docker answers a sandbox's name lookups itself, at `127.0.0.11`, and passes them on to real DNS servers. A container without DNS servers of its own uses dockerd's own servers, set in the `dns` list in `/etc/docker/daemon.json` or with the `--dns` flag. Docker sends lookups to those from the container. When dockerd has no servers of its own either, the container uses the servers in the server's `/etc/resolv.conf`. Docker 28 and later pass those lookups on from the server itself, so the sandbox's rules never see them. Docker 27 and earlier did this only for loopback servers, such as a local dnsmasq, and for IPv6 servers on a network without IPv6.
+On a network you made, Docker answers a sandbox's name lookups itself, at `127.0.0.11`, and passes them on to real DNS servers. A container without DNS servers of its own uses dockerd's own servers, set in the `dns` list in `/etc/docker/daemon.json` or with the `--dns` flag. Docker sends lookups to those from the container. When dockerd has no servers of its own either, the container uses the servers in the server's `/etc/resolv.conf`. Docker 28 and later pass those lookups on from the server itself, so the sandbox's rules never see them. Docker 27 and earlier did this only for loopback servers, such as a local dnsmasq, for IPv6 servers on a network without IPv6, and for IPv6 servers with a zone, such as `fe80::1%eth0`.
 
 So AerolVM gives each sandbox on that network its own DNS servers. Docker then sends each lookup from the sandbox's own address, so the sandbox's rules cover its lookups too. A sandbox with `networkBlockAll` cannot look up names. A sandbox with a list of website names has its lookups checked by the filter service. Names of other containers on the network still resolve.
 
@@ -1579,7 +1579,7 @@ Servers a sandbox cannot reach are left out: loopback addresses, IPv6 addresses 
 On a GCP or Azure server that uses its cloud's resolver, sandboxes created after an upgrade resolve differently from before:
 
 - With no `dns` list for dockerd, on Docker 28 and later, Docker reached the cloud's resolver from the server itself. Sandboxes now get `8.8.8.8`, so names in the cloud's private zones stop resolving.
-- With the cloud's resolver in dockerd's `dns` list, or on Docker 27 and earlier, sandboxes resolved no names. Docker sent their lookups from the sandbox, and AerolVM blocks the cloud's metadata addresses for every sandbox. Sandboxes now get `8.8.8.8`, so public names start resolving.
+- With the cloud's resolver in dockerd's `dns` list, or on Docker 27 and earlier, sandboxes resolved no names. Docker sent their lookups from the sandbox, and AerolVM blocks the cloud's metadata addresses for every sandbox. Sandboxes now get `8.8.8.8`, so public names start resolving where the network reaches `8.8.8.8`. On a private network with no public DNS, nothing changes.
 
 To keep private-zone names, put a resolver the sandboxes may reach, such as a DNS forwarder on your network, in the `dns` list.
 
