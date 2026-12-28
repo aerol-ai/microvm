@@ -42,15 +42,52 @@ func (c *Client) RefreshStaticSandboxRoute(ctx context.Context, spec StaticRoute
 		return false, nil
 	}
 	var wrote bool
-	err := c.withAdminLock(ctx, func(ctx context.Context) error {
+	err := c.refreshWithRetries(ctx, func(ctx context.Context) error {
+		var err error
+		wrote, err = c.refreshSandboxRouteLocked(ctx, spec)
+		return err
+	}, func() { wrote = false })
+	return wrote, err
+}
+
+// RefreshStaticIngressRoutes is RefreshStaticSandboxRoute for the three
+// tls-mux routes of an ingress node (StaticIngressRoutes), and reports how
+// many it wrote (#2080). The same rules: a route Caddy does not hold is
+// left for commit to insert, a Caddy that is not listening holds none, and
+// any other failure is an error after a few tries.
+//
+// WHY: a Caddy that kept running across a sandboxd upgrade holds the
+// tls-mux routes the older sandboxd wrote. Without this, TLS connections
+// took that older form from the responder's start until commit, which
+// waits for the boot probes (up to a minute on an ingress node).
+//
+// Three GETs per boot; writes happen only on the first boot after an
+// upgrade, or a config change, that changed a route.
+func (c *Client) RefreshStaticIngressRoutes(ctx context.Context, spec StaticRouteSpec) (int, error) {
+	if !c.enabled || c.domain == "" || c.l4TLSListen == "" {
+		return 0, nil
+	}
+	var wrote int
+	err := c.refreshWithRetries(ctx, func(ctx context.Context) error {
+		var err error
+		wrote, err = c.refreshIngressRoutesLocked(ctx, spec)
+		return err
+	}, func() { wrote = 0 })
+	return wrote, err
+}
+
+// refreshWithRetries runs one refresh under the admin lock, tried again on
+// a dropped connection. A Caddy not listening is no error: notListening
+// resets what the refresh reported.
+func (c *Client) refreshWithRetries(ctx context.Context, refresh func(context.Context) error, notListening func()) error {
+	return c.withAdminLock(ctx, func(ctx context.Context) error {
 		for attempt := 1; ; attempt++ {
-			var err error
-			wrote, err = c.refreshSandboxRouteLocked(ctx, spec)
+			err := refresh(ctx)
 			switch {
 			case err == nil:
 				return nil
 			case adminNotListening(err):
-				wrote = false
+				notListening()
 				return nil
 			case !IsTransientAdminError(err) || attempt >= refreshAttempts:
 				return err
@@ -62,7 +99,6 @@ func (c *Client) RefreshStaticSandboxRoute(ctx context.Context, spec StaticRoute
 			}
 		}
 	})
-	return wrote, err
 }
 
 // refreshSandboxRouteLocked compares the owner route Caddy holds with the
@@ -73,7 +109,40 @@ func (c *Client) RefreshStaticSandboxRoute(ctx context.Context, spec StaticRoute
 // which every Caddy runs; commit moves it to the plugin's when it can.
 // Comparing in the other form would rewrite a current route on every boot.
 func (c *Client) refreshSandboxRouteLocked(ctx context.Context, spec StaticRouteSpec) (bool, error) {
-	id := StaticSandboxRouteID
+	return c.refreshRouteLocked(ctx, StaticSandboxRouteID, func(cur []byte) any {
+		spec.RouteUpstream = usesRouteUpstream(cur)
+		return c.StaticSandboxRoute(spec)
+	})
+}
+
+// refreshIngressRoutesLocked refreshes each tls-mux route in turn. The SNI
+// route is compared in the dial form it loaded with, as the owner route
+// is: a route on the plugin's layer4 handler loaded, so this Caddy has the
+// handler. Commit picks the form from the boot probe and moves the route
+// when that differs. The other two routes have one form.
+func (c *Client) refreshIngressRoutesLocked(ctx context.Context, spec StaticRouteSpec) (int, error) {
+	wrote := 0
+	for i, route := range c.StaticIngressRoutes(spec) {
+		id := route["@id"].(string)
+		ok, err := c.refreshRouteLocked(ctx, id, func(cur []byte) any {
+			s := spec
+			s.L4Route = usesL4Route(cur)
+			return c.StaticIngressRoutes(s)[i]
+		})
+		if err != nil {
+			return wrote, err
+		}
+		if ok {
+			wrote++
+		}
+	}
+	return wrote, nil
+}
+
+// refreshRouteLocked reads route id and, when Caddy holds it and it is not
+// what want(the route Caddy holds) is, PATCHes it to that. It never
+// inserts a route.
+func (c *Client) refreshRouteLocked(ctx context.Context, id string, want func(cur []byte) any) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/id/"+id, nil)
 	if err != nil {
 		return false, err
@@ -93,15 +162,14 @@ func (c *Client) refreshSandboxRouteLocked(ctx context.Context, spec StaticRoute
 	if err != nil {
 		return false, fmt.Errorf("read static route %s: %w", id, err)
 	}
-	spec.RouteUpstream = usesRouteUpstream(cur)
-	want, err := json.Marshal(c.StaticSandboxRoute(spec))
+	body, err := json.Marshal(want(cur))
 	if err != nil {
 		return false, fmt.Errorf("marshal static route %s: %w", id, err)
 	}
-	if sameJSON(cur, want) {
+	if sameJSON(cur, body) {
 		return false, nil
 	}
-	status, err := c.sendJSON(ctx, http.MethodPatch, c.baseURL+"/id/"+id, want)
+	status, err := c.sendJSON(ctx, http.MethodPatch, c.baseURL+"/id/"+id, body)
 	if err != nil {
 		return false, err
 	}
@@ -112,6 +180,25 @@ func (c *Client) refreshSandboxRouteLocked(ctx context.Context, spec StaticRoute
 		return false, fmt.Errorf("refresh static route %s failed: %d", id, status)
 	}
 	return true, nil
+}
+
+// usesL4Route reports whether a tls-mux route hands the connection to the
+// plugin's layer4 handler.
+func usesL4Route(route []byte) bool {
+	var r struct {
+		Handle []struct {
+			Handler string `json:"handler"`
+		} `json:"handle"`
+	}
+	if json.Unmarshal(route, &r) != nil {
+		return false
+	}
+	for _, h := range r.Handle {
+		if h.Handler == routeUpstreamSource {
+			return true
+		}
+	}
+	return false
 }
 
 // usesRouteUpstream reports whether a route's dynamic upstreams use the
