@@ -21,7 +21,7 @@ Every timer is optional, and a timer you leave out is off.
 | `destroyAt` | Delete the sandbox at a set clock time. See [below](#delete-at-a-set-time). |
 | `serverless` | Start the sandbox again by itself when a request reaches it. Needs `stopIfIdleFor`. See [Ghost sandboxes](/ghost-sandboxes/). |
 
-Activity means anything that reaches the sandbox: a command, a file read or write, a terminal or SSH session, or traffic to its public URL.
+Activity means anything that reaches the sandbox: a command, a file read or write, a terminal or SSH session, or traffic to its public URL. On a server with direct routes on, an open TCP connection also counts, even when no data moves. See [Open connections keep a sandbox awake](/ghost-sandboxes/#open-connections-keep-a-sandbox-awake).
 
 A stopped sandbox keeps its files. Start it again with `start`. A deleted sandbox is gone for good.
 
