@@ -391,7 +391,7 @@ groups:
           component: rollout
         annotations:
           summary: "the operator keeps retrying a failed rollout"
-          description: "The operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} has retried its failed rollout {{ $value }} times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout, and status.rolloutRetry, which says when the next try is; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs; this alert then ends about 10 minutes later."
+          description: "The operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} has retried its failed rollout {{ $value }} times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout, and status.rolloutRetry, which says when the next try is; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs, which ends that retry at once. This alert then ends about 10 minutes after the running retry ends, or after the change if none runs."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#rollout-retrying"
 
       # §19: a rollout step stuck past its deadline. On Kubernetes the
