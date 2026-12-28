@@ -154,6 +154,12 @@ var (
 	// ErrOutOfScope is a valid token used for a request it does not cover.
 	// ScopeError says which part.
 	ErrOutOfScope = errors.New("sandbox token: does not cover this request")
+	// ErrUnchecked is a token the node could not check: it holds no key of
+	// the kind the token names yet, such as a remote cell's worker before
+	// its mount holds the gateways' root. Verify never returns it; the node
+	// that knows it holds no key does. The token may be good, so it is a
+	// 503 the client retries, never the 401 of a bad signature.
+	ErrUnchecked = errors.New("sandbox token: this node has no key to check it with yet")
 )
 
 // Scope parts a ScopeError names.

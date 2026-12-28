@@ -1748,6 +1748,22 @@ so it keeps that name and its runbook:
 **Check.** Check that a gateway pod's signer is ready
 (`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
 
+## SandboxdSandboxTokensUnchecked
+
+**What it means.** A gateway or worker of a remote cell has kept answering
+sandbox tokens with 503 for five minutes, because it holds no live gateway
+key to check them with: its mount of the gateway root ConfigMap holds no
+root yet, or the gateways' key feed does not reach it. Callers retry; the
+node never answers a token it could not check with 401. This is an outage
+of the gateways' key feed, not a security incident. A new cell's short
+burst before the kubelet refreshes the mount does not page. This alert is
+the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps
+that name and its runbook:
+[Sandbox tokens unchecked](secrets-and-audit.md#sandbox-tokens-unchecked).
+
+**Check.** Check that a gateway pod's signer is ready
+(`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
+
 ## SandboxdIdentityApprovalRefused
 
 **What it means.** A gateway or worker pod of a remote cell refused an

@@ -1212,6 +1212,28 @@ groups:
           description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
+      # A remote cell's gateway or worker answered sandbox tokens with 503
+      # because it holds no live gateway key to check them with
+      # (internal/service VerifySandboxToken, aerolvm_sandbox_tokens_unchecked_total).
+      # The same rule as SandboxdTokenRecordsUnchecked, for sandbox tokens:
+      # some in every 2-minute window, for five minutes. A new cell's
+      # workers answer 503 until the kubelet refreshes their mount, and
+      # that burst must not page, so there is no first-event clause: a
+      # first event is the normal case on every new cell. No root at all
+      # pages as SandboxdGatewayRootMissing too; this one also covers a
+      # node that pins the root but whose key feed does not reach it, when
+      # only sandbox tokens are used there.
+      - alert: SandboxdSandboxTokensUnchecked
+        expr: sum by (instance, key) (increase(aerolvm_sandbox_tokens_unchecked_total[2m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node cannot check sandbox tokens ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused sandbox tokens it could not check ({{ $labels.key }}): it holds no live gateway key, because its mount of the gateway root ConfigMap holds no root yet or the gateways' key feed has not reached it since it started. It fails closed: callers with sandbox tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#sandbox-tokens-unchecked"
+
       # A gateway or worker of a remote cell refused an identity file a
       # source served (internal/identity approved_file.go, #2168): the
       # approval did not check under the customer's approval keys

@@ -184,6 +184,7 @@ A token is refused for anything outside its limits. Nothing reaches the sandbox.
 | An expired token | `401` with reason `expired` |
 | A token made before a [revoke](#revoke-tokens) | `401` that says `revoked` |
 | A changed or damaged token, or one from another server | `401` with reason `invalid_signature` or `malformed` |
+| A token, on a node of a new [remote cell](/kubernetes/remote-cell-keys/) that cannot check tokens yet | `503` with `Retry-After`. Try again: the token may be good |
 
 Because a token can never make another token, a token can never be stretched past its limits or its expiry.
 
