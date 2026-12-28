@@ -314,6 +314,15 @@ type Cluster struct {
 	// caKeyMu orders publishCAKeyHeld's reads of ca with the "ck" it
 	// gossips (ca_key_held.go).
 	caKeyMu sync.Mutex
+	// caKeyReady latches once this server holds the CA key; caKeyFetchMu
+	// lets one fetch or install of it run at a time; caKeyFetchStop ends
+	// the background fetch, nil when none runs (ca_key_fetch.go).
+	caKeyReady     atomic.Bool
+	caKeyFetchMu   sync.Mutex
+	caKeyFetchStop context.CancelFunc
+	// caKeyFetchAfter paces the fetch: time.After, or a test's clock
+	// (withCAKeyFetchAfter).
+	caKeyFetchAfter func(time.Duration) <-chan time.Time
 	// caPinsStop ends the role-pins file poll (ca_pins.go), nil without it.
 	caPinsStop context.CancelFunc
 
@@ -422,6 +431,7 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 		_ = rn.Close()
 		return nil, fmt.Errorf("cluster.New: %w", err)
 	}
+	c.caKeyFetchAfter = buildOptions(opts).caKeyFetchAfter
 	if c.cellNode, err = loadNodeCellGeneration(context.Background(), buildOptions(opts).genStore); err != nil {
 		_ = rn.Close()
 		return nil, fmt.Errorf("cluster.New: %w", err)
@@ -634,6 +644,7 @@ func (c *Cluster) recordUpgradeAudit(ev UpgradeAuditEvent) {
 // the ones it has, so problems are logged loudly instead.
 func (c *Cluster) startJoinService() {
 	joinTokenSource.Store(c.fsm)
+	noKey := false
 	if ca, err := LoadClusterCA(c.cfg.ClusterCADir); err != nil {
 		c.logger.Error("cluster: CA store unreadable; joins and renewals signed here are off until it is fixed", "dir", c.cfg.ClusterCADir, "err", err)
 	} else if ca != nil {
@@ -641,7 +652,10 @@ func (c *Cluster) startJoinService() {
 			c.logger.Error("cluster: the CA store holds another cluster's CA; not signing with it", "dir", c.cfg.ClusterCADir)
 		} else {
 			c.ca.set(ca)
+			c.caKeyReady.Store(true)
 		}
+	} else {
+		noKey = strings.TrimSpace(c.cfg.ClusterCADir) != ""
 	}
 	// Held or not, every server says so (#2473): the alert counts holders.
 	c.publishCAKeyHeld()
@@ -663,6 +677,11 @@ func (c *Cluster) startJoinService() {
 	// can sign one; tls.go reloads the renewed file per handshake.
 	if !c.cfg.ClusterExternalCA {
 		c.certRenewStop = startCertRenewer(&certRenewer{tls: c.tls, nodeID: c.nodeID, logger: c.logger, renew: c.renewViaServers})
+		// #2473: a server that joined the old CSR way has no key; it
+		// fetches one in the background (ca_key_fetch.go).
+		if noKey {
+			c.caKeyFetchStop = c.startCAKeyFetch()
+		}
 	}
 	c.caPinsStop = c.tls.startPinsWatch()
 }
@@ -2732,6 +2751,9 @@ func (c *Cluster) Close() error {
 	c.cutoffLink.close()
 	if c.certRenewStop != nil {
 		c.certRenewStop()
+	}
+	if c.caKeyFetchStop != nil {
+		c.caKeyFetchStop()
 	}
 	if c.caPinsStop != nil {
 		c.caPinsStop()
