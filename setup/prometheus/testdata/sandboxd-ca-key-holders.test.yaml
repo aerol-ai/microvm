@@ -1,0 +1,132 @@
+# promtool unit tests for SandboxdClusterCAKeyOnTooFewServers
+# (sandboxd-alerts.yml, #2473). Each job is one cluster. A cluster where
+# one server of three holds the CA key fires after 30 minutes, and so does
+# one where none does. Two holders do not fire; a one-server cluster does
+# not; a holder that restarts or misses scrapes still counts; a cluster
+# adopted on a second server inside 30 minutes never fires; and a holder
+# that stops reporting counts for 30 minutes after its last report, so
+# its cluster fires 30 minutes after that, not before.
+# ca_key_alerts_test.go runs them when promtool is on PATH.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      # Joined the old CSR way: only the seed holds the key.
+      - series: 'aerolvm_cluster_ca_key_held{instance="s1:21212",job="old"}'
+        values: '1x70'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s2:21212",job="old"}'
+        values: '0x70'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s3:21212",job="old"}'
+        values: '0x70'
+      # The seed's key was moved to a vault: no server holds it.
+      - series: 'aerolvm_cluster_ca_key_held{instance="s1:21212",job="none"}'
+        values: '0x70'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s2:21212",job="none"}'
+        values: '0x70'
+      # Two holders of three.
+      - series: 'aerolvm_cluster_ca_key_held{instance="s1:21212",job="two"}'
+        values: '1x70'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s2:21212",job="two"}'
+        values: '1x70'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s3:21212",job="two"}'
+        values: '0x70'
+      # One server: no second server to hold a copy.
+      - series: 'aerolvm_cluster_ca_key_held{instance="s1:21212",job="single"}'
+        values: '0x70'
+      # Two holders; one restarts (a failed scrape, then 5 minutes with
+      # no series) and comes back.
+      - series: 'aerolvm_cluster_ca_key_held{instance="s1:21212",job="restart"}'
+        values: '1x70'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s2:21212",job="restart"}'
+        values: '1x10 stale _x5 1x53'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s3:21212",job="restart"}'
+        values: '0x70'
+      # One holder until `sandboxd adopt` on s2 at 20 minutes.
+      - series: 'aerolvm_cluster_ca_key_held{instance="s1:21212",job="adopted"}'
+        values: '1x70'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s2:21212",job="adopted"}'
+        values: '0x19 1x50'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s3:21212",job="adopted"}'
+        values: '0x70'
+      # Two holders; s2's machine goes down at 5 minutes and stays down.
+      # It counts until 35 minutes, so the alert is pending from 35 and
+      # fires at 65.
+      - series: 'aerolvm_cluster_ca_key_held{instance="s1:21212",job="down"}'
+        values: '1x70'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s2:21212",job="down"}'
+        values: '1x5'
+      - series: 'aerolvm_cluster_ca_key_held{instance="s3:21212",job="down"}'
+        values: '0x70'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: SandboxdClusterCAKeyOnTooFewServers
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: SandboxdClusterCAKeyOnTooFewServers
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: cluster-mtls
+              job: none
+            exp_annotations:
+              summary: "Fewer than two servers report holding the cluster CA key"
+              description: "Only 0 server(s) of none report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
+          - exp_labels:
+              severity: warning
+              component: cluster-mtls
+              job: old
+            exp_annotations:
+              summary: "Fewer than two servers report holding the cluster CA key"
+              description: "Only 1 server(s) of old report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
+      - eval_time: 64m
+        alertname: SandboxdClusterCAKeyOnTooFewServers
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: cluster-mtls
+              job: none
+            exp_annotations:
+              summary: "Fewer than two servers report holding the cluster CA key"
+              description: "Only 0 server(s) of none report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
+          - exp_labels:
+              severity: warning
+              component: cluster-mtls
+              job: old
+            exp_annotations:
+              summary: "Fewer than two servers report holding the cluster CA key"
+              description: "Only 1 server(s) of old report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
+      - eval_time: 69m
+        alertname: SandboxdClusterCAKeyOnTooFewServers
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: cluster-mtls
+              job: down
+            exp_annotations:
+              summary: "Fewer than two servers report holding the cluster CA key"
+              description: "Only 1 server(s) of down report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
+          - exp_labels:
+              severity: warning
+              component: cluster-mtls
+              job: none
+            exp_annotations:
+              summary: "Fewer than two servers report holding the cluster CA key"
+              description: "Only 0 server(s) of none report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
+          - exp_labels:
+              severity: warning
+              component: cluster-mtls
+              job: old
+            exp_annotations:
+              summary: "Fewer than two servers report holding the cluster CA key"
+              description: "Only 1 server(s) of old report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"

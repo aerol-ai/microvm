@@ -7,6 +7,7 @@ Status:             Ready,SchedulingDisabled
 Version:            v0.6.12
 Voter:              false
 Leader:             false
+CA key:             -
 Cordoned:           true
 API URL:            https://wkr-1:21212
 Internal URL:       https://wkr-1:7002
