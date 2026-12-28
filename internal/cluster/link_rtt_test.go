@@ -147,20 +147,77 @@ func TestLinkKeepAliveEndsADeadSession(t *testing.T) {
 }
 
 // TestLinkClientMuxConfig: a gateway's session runs one keepalive, its
-// own, at the interval yamux's had; the orchestrator's end keeps yamux's.
+// own, with the two numbers that set when yamux's closed a dead link: the
+// interval between pings and the time a ping may take
+// (ConnectionWriteTimeout). The orchestrator's end keeps yamux's.
 func TestLinkClientMuxConfig(t *testing.T) {
-	if linkClientMuxConfig(nil).EnableKeepAlive {
+	gw, orch := linkClientMuxConfig(nil), linkMuxConfig(nil)
+	if gw.EnableKeepAlive {
 		t.Fatal("a gateway's session runs yamux's keepalive too: two pings a second")
 	}
-	if !linkMuxConfig(nil).EnableKeepAlive {
+	if !orch.EnableKeepAlive {
 		t.Fatal("the orchestrator's end lost yamux's keepalive")
+	}
+	if gw.ConnectionWriteTimeout != orch.ConnectionWriteTimeout || orch.ConnectionWriteTimeout != linkWriteTimeout {
+		t.Fatalf("a ping may take %v on a gateway, %v on a server, want %v", gw.ConnectionWriteTimeout, orch.ConnectionWriteTimeout, linkWriteTimeout)
 	}
 	c, err := NewLinkClient(LinkClientConfig{TLS: &ClusterTLS{}, Endpoints: []string{"127.0.0.1:1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	if c.cfg.keepAlive != linkKeepAliveInterval {
-		t.Fatalf("keepalive every %v, want %v", c.cfg.keepAlive, linkKeepAliveInterval)
+	if c.cfg.keepAlive != orch.KeepAliveInterval || orch.KeepAliveInterval != linkKeepAliveInterval {
+		t.Fatalf("keepalive every %v, yamux's every %v, want %v", c.cfg.keepAlive, orch.KeepAliveInterval, linkKeepAliveInterval)
+	}
+}
+
+// TestLinkKeepAliveClosesWhenYamuxsDid pins the dead-link close time
+// (#2050): with the same interval and ping timeout, the gateway's own
+// keepalive ends a session whose far end went silent when yamux's
+// keepalive did. Both run at once, each on a pipe whose far end never
+// reads: neither may close before one interval and one timeout have
+// passed (a link that stalls for less is never dropped), and ours may not
+// close much later than yamux's (a dead link is noticed as fast as before).
+func TestLinkKeepAliveClosesWhenYamuxsDid(t *testing.T) {
+	// The interval is the larger part, so a keepalive that waits twice
+	// it, or not at all, lands outside the bounds below.
+	const interval, timeout, slack = 500 * time.Millisecond, 250 * time.Millisecond, 250 * time.Millisecond
+	deadPipe := func(cfg *yamux.Config) *yamux.Session {
+		a, b := net.Pipe()
+		t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+		cfg.KeepAliveInterval, cfg.ConnectionWriteTimeout = interval, timeout
+		mux, err := yamux.Client(a, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mux
+	}
+	closedAfter := func(mux *yamux.Session, start time.Time, out chan<- time.Duration) {
+		select {
+		case <-mux.CloseChan():
+			out <- time.Since(start)
+		case <-time.After(10 * time.Second):
+			out <- -1
+		}
+	}
+	yamuxDone, oursDone := make(chan time.Duration, 1), make(chan time.Duration, 1)
+
+	start := time.Now()
+	old := deadPipe(linkMuxConfig(nil)) // yamux's keepalive, as before #2050
+	go closedAfter(old, start, yamuxDone)
+	mux := deadPipe(linkClientMuxConfig(nil))
+	c := &LinkClient{reg: newLinkRegistry(), cfg: LinkClientConfig{keepAlive: interval}}
+	go c.keepAlive(&linkSession{peerID: "orch-rtt-close", mux: mux, started: start})
+	go closedAfter(mux, start, oursDone)
+
+	theirs, ours := <-yamuxDone, <-oursDone
+	if theirs < 0 || ours < 0 {
+		t.Fatalf("a dead session stayed open: yamux %v, ours %v", theirs, ours)
+	}
+	if ours < interval+timeout || theirs < interval+timeout {
+		t.Fatalf("closed before one interval and one ping timeout (%v): yamux %v, ours %v", interval+timeout, theirs, ours)
+	}
+	if ours > theirs+slack {
+		t.Fatalf("ours closed a dead link at %v, yamux's at %v", ours, theirs)
 	}
 }
