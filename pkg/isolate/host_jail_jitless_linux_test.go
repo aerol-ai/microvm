@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,6 +74,71 @@ func invokeProbe(t *testing.T, h *Host) string {
 		t.Fatalf("Invoke = %d %q, want 200", resp.StatusCode, body)
 	}
 	return string(body)
+}
+
+// withoutSyscall answers a copy of allow without name.
+func withoutSyscall(allow []string, name string) []string {
+	out := make([]string, 0, len(allow))
+	for _, n := range allow {
+		if n != name {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// drainsCleanly sends workerd SIGTERM and requires that it drain and exit
+// by itself, not by a signal. workerd tears V8 down before it exits
+// (V8System's destructor deletes the platform). On x86-64, when the CPU
+// has memory protection keys, the platform's DefaultThreadIsolatedAllocator
+// holds one and then calls pkey_free: a filter without pkey_free kills it
+// here with SIGSYS (#2490). AerolVM's own stop paths send SIGKILL, so
+// without this check nothing would see that. A SIGTERM still reaches
+// workerd at host shutdown or from an operator.
+func drainsCleanly(t *testing.T, proc *os.Process, done <-chan struct{}, exitErr func() error) {
+	t.Helper()
+	if err := proc.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("SIGTERM workerd: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("workerd did not exit within 30 s of SIGTERM")
+	}
+	err := exitErr()
+	if err == nil {
+		t.Log("workerd drained on SIGTERM and exited 0")
+		return
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("workerd exit after SIGTERM = %v", err)
+	}
+	if ws, ok := exit.Sys().(syscall.WaitStatus); !ok || !ws.Exited() {
+		t.Fatalf("workerd exit after SIGTERM = %v; want a normal exit (a filter without pkey_free kills it with SIGSYS on x86-64, #2490)", err)
+	}
+	t.Logf("workerd drained on SIGTERM and exited with %v", err)
+}
+
+// cpuHasPKU reports whether this CPU has memory protection keys and the
+// kernel turned them on (the pku and ospke flags in /proc/cpuinfo). Only
+// then does V8 on x86-64 make JIT code executable with pkey_mprotect; V8
+// on arm64 has no such code, and arm64 lists neither flag.
+func cpuHasPKU(t *testing.T) bool {
+	t.Helper()
+	raw, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		name, flags, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(name) != "flags" {
+			continue
+		}
+		f := strings.Fields(flags)
+		return slices.Contains(f, "pku") && slices.Contains(f, "ospke")
+	}
+	return false
 }
 
 // jitlessWorkerd reports whether this workerd starts under --jitless
@@ -150,13 +216,22 @@ func startCatchingStderr(t *testing.T, ctx context.Context, h *Host) (string, er
 // its config, V8 never makes a page executable, so it serves under the
 // jitless filter, which refuses PROT_EXEC on mprotect and on anonymous
 // mmap. Without the flag V8 compiles code, and the same filter kills it;
-// the JIT allowlist with only the PROT_EXEC rules added kills it too, so
-// those rules are what stop a JIT. The JIT profile is the control: it
+// the JIT allowlist with the PROT_EXEC rules added, less pkey_mprotect,
+// kills it too, so those rules and that name are what stop a JIT. On an
+// x86-64 CPU with memory protection keys (cpuHasPKU), V8 makes code pages
+// executable with pkey_mprotect, which the rules do not cover: there the
+// JIT allowlist with the rules alone lets it run (CI run 52265078441), so
+// pkey_mprotect must stay out of the jitless allowlist. Elsewhere V8 uses
+// mprotect, and the rules kill it. The JIT profile is the control: it
 // serves, with WebAssembly. A workerd older than JitlessMinWorkerd cannot
 // run jitless at all; with one, the jitless row checks that it fails
 // closed.
 //
-// Needs root, cgroup v2 and a real workerd (SB_ISOLATE_WORKERD_PATH).
+// On x86-64, workerd calls pkey_alloc as it starts, even with --jitless,
+// so the jitless row is also the regression test for #2490.
+//
+// Needs root, cgroup v2 and a real workerd (SB_ISOLATE_WORKERD_PATH). CI
+// runs it on x86-64 (test.yml isolate-jail-x86).
 func TestJitlessWorkerdUnderTheFilter(t *testing.T) {
 	workerd := realWorkerd(t)
 	canJitless := jitlessWorkerd(t, workerd)
@@ -169,6 +244,13 @@ func TestJitlessWorkerdUnderTheFilter(t *testing.T) {
 	if err := PrepareJailBase(base, workerd); err != nil {
 		t.Fatalf("PrepareJailBase: %v", err)
 	}
+	// With memory protection keys, the PROT_EXEC rules alone do not stop
+	// V8's JIT: it serves, with WebAssembly.
+	rulesAloneServe := ""
+	if cpuHasPKU(t) {
+		rulesAloneServe = "object"
+	}
+	t.Logf("CPU has memory protection keys: %v", rulesAloneServe != "")
 	for _, tc := range []struct {
 		name     string
 		jitless  bool // --jitless in workerd's config
@@ -178,7 +260,8 @@ func TestJitlessWorkerdUnderTheFilter(t *testing.T) {
 	}{
 		{"jitless, the jitless filter", true, SeccompAllowlist(true), SeccompArgRules(true), "undefined"},
 		{"JIT, the jitless filter", false, SeccompAllowlist(true), SeccompArgRules(true), ""},
-		{"JIT, the JIT filter and the PROT_EXEC rules", false, SeccompAllowlist(false), SeccompArgRules(true), ""},
+		{"JIT, the JIT filter less pkey_mprotect, and the PROT_EXEC rules", false, withoutSyscall(SeccompAllowlist(false), "pkey_mprotect"), SeccompArgRules(true), ""},
+		{"JIT, the JIT filter and the PROT_EXEC rules", false, SeccompAllowlist(false), SeccompArgRules(true), rulesAloneServe},
 		{"JIT, the JIT filter", false, SeccompAllowlist(false), SeccompArgRules(false), "object"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -233,6 +316,14 @@ func TestJitlessWorkerdUnderTheFilter(t *testing.T) {
 			if got, want := invokeProbe(t, h), jitlessProbeWant(tc.wantWasm); got != want {
 				t.Fatalf("probe = %q, want %q", got, want)
 			}
+			h.mu.Lock()
+			cmd, exited := h.cmd, h.exited
+			h.mu.Unlock()
+			drainsCleanly(t, cmd.Process, exited, func() error {
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				return h.exitErr
+			})
 		})
 	}
 }
@@ -407,6 +498,10 @@ func TestJitlessWorkerdSplit(t *testing.T) {
 			if got, want := invokeProbe(t, h), jitlessProbeWant("undefined"); got != want {
 				t.Fatalf("probe = %q, want %q", got, want)
 			}
+			l.mu.Lock()
+			p := l.procs[group]
+			l.mu.Unlock()
+			drainsCleanly(t, p.cmd.Process, p.done, func() error { return p.err })
 		})
 	}
 }

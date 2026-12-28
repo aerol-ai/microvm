@@ -1,6 +1,7 @@
 package isolate
 
 import (
+	"sort"
 	"strings"
 	"testing"
 
@@ -214,12 +215,37 @@ func TestSeccompProfileInvariants(t *testing.T) {
 	// The JIT group is exactly what jitless removes by name: present by
 	// default, absent under --jitless. (mprotect stays in both — the loader
 	// needs it — and is narrowed by argument instead; see TestBuildJailSpec.)
-	for _, jit := range []string{"memfd_create", "pkey_alloc", "pkey_mprotect", "pkey_free", "process_madvise"} {
+	// pkey_mprotect can set PROT_EXEC with no argument rule, so it is JIT-only.
+	jitGroup := []string{"memfd_create", "pkey_mprotect", "process_madvise"}
+	for _, jit := range jitGroup {
 		if _, ok := defaultSet[jit]; !ok {
 			t.Fatalf("JIT syscall %q missing from default profile (V8 with a JIT cannot run)", jit)
 		}
 		if _, ok := jitlessSet[jit]; ok {
 			t.Fatalf("JIT syscall %q present in jitless profile (defeats --jitless)", jit)
+		}
+	}
+	var removed []string
+	for name := range defaultSet {
+		if _, ok := jitlessSet[name]; !ok {
+			removed = append(removed, name)
+		}
+	}
+	sort.Strings(removed)
+	if strings.Join(removed, ",") != strings.Join(jitGroup, ",") {
+		t.Fatalf("jitless removes %v from the default profile, want exactly %v", removed, jitGroup)
+	}
+
+	// pkey_alloc and pkey_free are in both. On x86-64, V8's platform calls
+	// pkey_alloc as workerd starts, before it reads --jitless, and pkey_free
+	// as it exits; under a filter without them every jitless workerd died
+	// of SIGSYS (#2490). They change no page's protection.
+	for _, key := range []string{"pkey_alloc", "pkey_free"} {
+		if _, ok := jitlessSet[key]; !ok {
+			t.Fatalf("%s missing from the jitless profile (V8 calls it at start on x86-64, #2490)", key)
+		}
+		if _, ok := defaultSet[key]; !ok {
+			t.Fatalf("%s missing from the default profile", key)
 		}
 	}
 

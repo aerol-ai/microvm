@@ -67,6 +67,7 @@ jobs:
       kubernetes: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && steps.filter.outputs.kubernetes || 'false' }}
       operator: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && steps.filter.outputs.operator || 'false' }}
       kubeapi_clientgo: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && steps.filter.outputs.kubeapi_clientgo || 'false' }}
+      isolate_jail: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main') && steps.filter.outputs.isolate_jail || 'false' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -306,6 +307,16 @@ jobs:
               - 'internal/cluster/agent_placement_feed*.go'
               - 'go.mod'
               - 'go.sum'
+              - '.github/workflows/test.yml'
+            # The real workerd in the isolate jail: the jail and its seccomp
+            # profiles (pkg/isolate), the driver that picks the profile
+            # (internal/runtime/isolate), the filter builder (pkg/hostproc)
+            # and the workerd pin (scripts/install.sh).
+            isolate_jail:
+              - 'pkg/isolate/**'
+              - 'internal/runtime/isolate/**'
+              - 'pkg/hostproc/**'
+              - 'scripts/install.sh'
               - '.github/workflows/test.yml'
 
   # go-tests and go-race each run as two jobs. "cluster-service" runs
@@ -897,6 +908,92 @@ jobs:
               --id "$(printf %s "$L" | od -An -tx1 | tr -d ' \n')" --pin "$PIN" >/dev/null
           done
           CGO_ENABLED=1 go test -count=1 -tags integration -run TestPKCS11Live -v ./pkg/secrets/pkcs11/
+
+  isolate-jail-x86:
+    # The real workerd in the isolate jail, as root, under each seccomp
+    # profile, enforced (pkg/isolate host_jail_jitless_linux_test.go), on
+    # x86-64. Jail plus jitless had run only on arm64. On x86-64, V8 calls
+    # pkey_alloc as workerd starts, even with --jitless, and the jitless
+    # filter killed every jitless create (#2490). The tests need root,
+    # cgroup v2 and the pinned workerd, so they are behind the integration
+    # tag and stay out of make test. Advisory, like the other suites. It
+    # took 24 s with a warm Go cache (run 52265078441); a cold cache adds
+    # about a minute of build.
+    needs: paths
+    if: needs.paths.outputs.isolate_jail == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # The release --with-isolate installs: the version and SHA-256 pinned
+      # in scripts/install.sh, from the same GitHub release. The pin is
+      # read from the script, so a bump runs this job against the new one.
+      - name: Install the pinned amd64 workerd
+        run: |
+          version="$(sed -n 's/^WORKERD_VERSION="\(v[0-9.]*\)"$/\1/p' scripts/install.sh)"
+          sum="$(sed -n 's/^WORKERD_SHA256_LINUX_64="\([0-9a-f]\{64\}\)"$/\1/p' scripts/install.sh)"
+          if [[ -z "$version" || -z "$sum" ]]; then
+            echo "::error::scripts/install.sh has no WORKERD_VERSION or WORKERD_SHA256_LINUX_64 pin"
+            exit 1
+          fi
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 -o "$RUNNER_TEMP/workerd.gz" \
+            "https://github.com/cloudflare/workerd/releases/download/${version}/workerd-linux-64.gz"
+          echo "$sum  $RUNNER_TEMP/workerd.gz" | sha256sum -c -
+          gunzip -f "$RUNNER_TEMP/workerd.gz"
+          sudo install -m 0755 "$RUNNER_TEMP/workerd" /usr/local/bin/workerd
+          /usr/local/bin/workerd --version
+          echo "kernel $(uname -r) on $(uname -m); CPU has PKU: $(grep -qw pku /proc/cpuinfo && echo yes || echo no)"
+
+      # Built as the runner user, so the Go cache stays the runner's, and
+      # run as root from the package folder, as go test would.
+      - name: Build the isolate integration tests
+        run: go test -c -tags integration -o "$RUNNER_TEMP/isolate.test" ./pkg/isolate/
+
+      # The tests skip without root, cgroup v2 or workerd, and a skip
+      # passes. So the step fails on any skip, and unless every row passed
+      # by name and the pinned workerd runs jitless.
+      - name: Real workerd in the jail under each seccomp profile, as root
+        working-directory: pkg/isolate
+        run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/isolate-jail.out"
+          sudo env SB_ISOLATE_WORKERD_PATH=/usr/local/bin/workerd \
+            "$RUNNER_TEMP/isolate.test" -test.count=1 -test.timeout=3m -test.v \
+            -test.run '^(TestJitlessWorkerdUnderTheFilter|TestJitlessWorkerdSplit)$' | tee "$out"
+          if grep -F -- '--- SKIP' "$out"; then
+            echo "::error::a jail test skipped, so it proved nothing"
+            exit 1
+          fi
+          grep -qF 'runs jitless: true' "$out" || { echo "::error::the pinned workerd does not run jitless"; exit 1; }
+          for row in \
+            'TestJitlessWorkerdUnderTheFilter/jitless,_the_jitless_filter' \
+            'TestJitlessWorkerdUnderTheFilter/JIT,_the_jitless_filter' \
+            'TestJitlessWorkerdUnderTheFilter/JIT,_the_JIT_filter_less_pkey_mprotect,_and_the_PROT_EXEC_rules' \
+            'TestJitlessWorkerdUnderTheFilter/JIT,_the_JIT_filter_and_the_PROT_EXEC_rules' \
+            'TestJitlessWorkerdUnderTheFilter/JIT,_the_JIT_filter' \
+            'TestJitlessWorkerdSplit/both_jitless' \
+            'TestJitlessWorkerdSplit/agent_JIT,_helper_jitless'; do
+            grep -qF -- "--- PASS: $row (" "$out" || { echo "::error::$row did not pass"; exit 1; }
+          done
+          # GitHub's x86-64 runners differ in this. Without memory protection
+          # keys V8 holds no key, so two branches did not run here.
+          if ! { grep -qw pku /proc/cpuinfo && grep -qw ospke /proc/cpuinfo; }; then
+            echo "::notice::this runner's CPU has no memory protection keys (pku, ospke), so two branches did not run: pkey_free as V8 tears down (the SIGTERM clean-exit check) and the PKU case of the row 'JIT, the JIT filter and the PROT_EXEC rules'. TestSeccompProfileInvariants still pins pkey_free by name."
+          fi
+
+      # A process the filter kills leaves an audit line in the kernel log:
+      # its syscall number says which call the filter refused.
+      - name: Syscalls the seccomp filter refused
+        if: ${{ !cancelled() }}
+        run: sudo dmesg | grep -E 'type=1326' | tail -n 40 || true
 
   go-sdk-tests:
     needs: paths
