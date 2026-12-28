@@ -79,6 +79,24 @@ func (f *fakeRuntime) wait(block chan struct{}) {
 	<-block
 }
 
+// waitCtx is wait for a call that honours its context, as a real runtime
+// does: a context that ended by the time the block opens ends the call with
+// its error. Checking after the select, not in it, keeps the answer the
+// same when both are ready at once.
+func (f *fakeRuntime) waitCtx(ctx context.Context, block chan struct{}) error {
+	f.mu.Lock()
+	fn := f.onBlock
+	f.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	select {
+	case <-block:
+	case <-ctx.Done():
+	}
+	return ctx.Err()
+}
+
 func (f *fakeRuntime) Create(_ context.Context, req models.CreateSandboxRequest, sandboxID, _ string, _ []mounts.ContainerBind) (*models.SandboxRuntimeState, error) {
 	if f.blockCreate != nil {
 		f.wait(f.blockCreate)
@@ -137,12 +155,17 @@ func (f *fakeRuntime) Destroy(_ context.Context, sandbox *models.Sandbox) error 
 	return nil
 }
 
-func (f *fakeRuntime) CreateSnapshot(_ context.Context, _ string, imageRef string) (string, error) {
+// CreateSnapshot reads its context: a snapshot run on a context that the
+// client's leaving cancels fails here, so a test can tell it from a detached
+// one (TestSnapshotRequestCancelled).
+func (f *fakeRuntime) CreateSnapshot(ctx context.Context, _ string, imageRef string) (string, error) {
 	f.mu.Lock()
 	block := f.blockSnapshot
 	f.mu.Unlock()
 	if block != nil {
-		f.wait(block)
+		if err := f.waitCtx(ctx, block); err != nil {
+			return "", err
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
