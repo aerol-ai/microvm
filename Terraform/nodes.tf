@@ -169,6 +169,7 @@ resource "aws_instance" "seed" {
     audit_receiver_token                     = local.audit_receiver_token_value
     audit_receiver_hmac_key                  = local.audit_receiver_hmac_value
     seed_wait_max_seconds                    = var.seed_wait_max_seconds
+    sign_node_role                           = var.sign_node_role
     otel_metrics_enabled                     = local.cluster_ops.otel.metrics_enabled || local.cluster_ops.otel.metrics_endpoint != ""
     otel_metrics_endpoint                    = local.cluster_ops.otel.metrics_endpoint
     otel_metrics_interval                    = local.cluster_ops.otel.metrics_interval
@@ -433,6 +434,7 @@ resource "aws_instance" "joiner" {
     audit_receiver_token         = local.audit_receiver_token_value
     audit_receiver_hmac_key      = local.audit_receiver_hmac_value
     seed_wait_max_seconds        = var.seed_wait_max_seconds
+    sign_node_role               = var.sign_node_role
     otel_metrics_enabled         = local.cluster_ops.otel.metrics_enabled || local.cluster_ops.otel.metrics_endpoint != ""
     otel_metrics_endpoint        = local.cluster_ops.otel.metrics_endpoint
     otel_metrics_interval        = local.cluster_ops.otel.metrics_interval
@@ -566,8 +568,10 @@ resource "aws_s3_object" "joiner_identity" {
 # worker ask for a server certificate, which the Raft port takes (#2017).
 # A separate object, not a second line in nodes/<ident>: a seed whose
 # signer predates this reads that object whole as the node id.
+# Only with sign_node_role and the old join, the one case whose signer reads
+# it, so a cluster that leaves it off plans no change.
 resource "aws_s3_object" "joiner_role" {
-  for_each = local.joiner_nodes
+  for_each = var.sign_node_role && !var.one_line_join ? local.joiner_nodes : {}
 
   bucket                 = aws_s3_bucket.bundle.bucket
   key                    = "node-roles/${aws_iam_role.joiner.unique_id}:${aws_instance.joiner[each.key].id}"

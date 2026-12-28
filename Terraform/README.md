@@ -94,6 +94,14 @@ certificate-signing loop on the seed, through `cluster-init.sh` and
 goes away when those scripts leave the release. A cluster with no domain
 still needs it: `install.sh --local` never joins.
 
+`sign_node_role = true` makes the seed's signing loop stamp each node's
+join role in its certificate (`DNS:role:<role>`), so the cluster can set
+`SB_CLUSTER_RAFT_REQUIRE_ROLE`. It defaults to `false`, and
+`config/terraform.tfvars.example` sets it for new clusters. Never turn it
+on for a running cluster: it changes the seed's user data, which replaces
+the seed and every other node (see below). The loop runs only while the
+cluster is first built, so a running cluster gains nothing from it.
+
 **Replacing the seed on the old path.** With `one_line_join = false` the
 seed hands the other nodes its CA, gossip key and credential key as three
 files at fixed names in the cluster's S3 bucket, and those files outlive the

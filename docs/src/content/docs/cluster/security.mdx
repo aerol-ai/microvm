@@ -155,7 +155,11 @@ Never open ports `7000` to `7003` to the internet. They are for the nodes only.
 
 ### Certificates with no role
 
-`cluster-sign-node.sh` stamps a role only when it is given `--role server`, `--role worker` or `--role ingress`. Without it, the certificate names no role, and the script warns. Terraform's signer (`one_line_join = false`) passes each node's role once both the Terraform module and the `cluster-sign-node.sh` it downloads come from a release that has `--role`: `server` for a node whose role includes `server` or is `mixed`, else `worker` if it includes `worker`, else `ingress`. That is the role a join command gives the node. Certificates signed before that, or by hand without `--role`, name no role.
+`cluster-sign-node.sh` stamps a role only when it is given `--role server`, `--role worker` or `--role ingress`. Without it, the certificate names no role, and the script warns.
+
+Terraform's signer (`one_line_join = false`) passes each node's role when `sign_node_role = true`, and when the Terraform module and the `cluster-sign-node.sh` it downloads both come from a release that has `--role`. The role is `server` for a node whose role includes `server` or is `mixed`, else `worker` if it includes `worker`, else `ingress`. That is the role a join command gives the node. `config/terraform.tfvars.example` sets `sign_node_role = true`, so a new cluster copied from it gets roles. The default is `false`.
+
+Set `sign_node_role` only on a new cluster. On a running cluster it changes the seed's user data, so the next `terraform apply` replaces the seed and every other node. The signer runs only while the cluster is first built, so a running cluster gains nothing from it. Certificates signed with it off, or by hand without `--role`, name no role.
 
 A server takes a certificate with no role on port `7000` unless the cluster admitted that node as a worker or ingress node, so clusters with such certificates keep working after an upgrade. When the cluster has no record of the node at all, each such connection adds 1 to `aerolvm_cluster_raft_legacy_cert_handshakes_total` and logs a warning, and the `SandboxdClusterRaftLegacyCertificates` alert fires.
 

@@ -16,6 +16,13 @@
 # nodes were built with the old join, and changing it replaces every node.
 # one_line_join = true
 
+# A NEW cluster on the old join: the seed stamps each node's join role in
+# its certificate, so the cluster can set SB_CLUSTER_RAFT_REQUIRE_ROLE.
+# A cluster built from this checkout before: leave this out (false). It
+# changes the seed's user data, and that replaces the seed and every node.
+# No effect with one_line_join = true.
+sign_node_role = true
+
 # --- Required ---------------------------------------------------------------
 #
 # All cluster-wide secrets live in the shared SoT at ../config/secrets.yml:

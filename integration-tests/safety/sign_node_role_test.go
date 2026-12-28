@@ -5,13 +5,16 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -79,16 +82,18 @@ func TestClusterSignNodeStampsTheRole(t *testing.T) {
 	}
 }
 
-// The seed's CSR signer loop (Terraform/templates/bootstrap.sh.tftpl) takes
-// the role from node-roles/<ident>, an object only Terraform writes, as it
-// takes the node id from nodes/<ident>, and passes it as --role (#2017).
-// Run here with a stand-in aws CLI over a folder and a stand-in
-// cluster-sign-node.sh that records its arguments.
+// With sign_node_role, the seed's CSR signer loop
+// (Terraform/templates/bootstrap.sh.tftpl) takes the role from
+// node-roles/<ident>, an object only Terraform writes, as it takes the node
+// id from nodes/<ident>, and passes it as --role (#2017). Run here with a
+// stand-in aws CLI over a folder and a stand-in cluster-sign-node.sh that
+// records its arguments.
 func TestCSRSignerPassesTheTerraformRole(t *testing.T) {
-	signer := signerLoop(t)
 	const ident = "AROAEXAMPLE:i-0abc"
 	for _, tc := range []struct {
 		name string
+		// off renders the signer with sign_node_role = false.
+		off bool
 		// role is node-roles/<ident>'s content; "" writes no such object.
 		role string
 		// oldScript stands in for a cluster-sign-node.sh from before --role.
@@ -98,8 +103,9 @@ func TestCSRSignerPassesTheTerraformRole(t *testing.T) {
 	}{
 		{name: "the role Terraform wrote", role: "worker\n", wantArgs: "--csr CSR --node-id c-w1 --role worker --out CRT", wantLog: "signed node:c-w1 --role worker for " + ident},
 		{name: "a server", role: "server", wantArgs: "--csr CSR --node-id c-w1 --role server --out CRT", wantLog: "signed node:c-w1 --role server for " + ident},
-		{name: "a module from before #2017 writes no role", wantArgs: "--csr CSR --node-id c-w1 --out CRT", wantLog: "no node-roles/" + ident + "; node:c-w1 gets a cert with no role"},
+		{name: "no node-roles object", wantArgs: "--csr CSR --node-id c-w1 --out CRT", wantLog: "no node-roles/" + ident + "; node:c-w1 gets a cert with no role"},
 		{name: "a script from before --role", role: "worker", oldScript: true, wantArgs: "--csr CSR --node-id c-w1 --out CRT", wantLog: "cluster-sign-node.sh takes no --role"},
+		{name: "sign_node_role off: as before", off: true, role: "worker", wantArgs: "--csr CSR --node-id c-w1 --out CRT", wantLog: "signed node:c-w1 for " + ident},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -155,7 +161,7 @@ args="${args//$out/CRT}"
 echo "$args" >> "$FAKE_ARGS"
 echo signed > "$out"
 `, 0o755)
-			body := strings.ReplaceAll(signer, "/usr/local/bin/cluster-sign-node.sh", script)
+			body := strings.ReplaceAll(signerLoop(t, !tc.off), "/usr/local/bin/cluster-sign-node.sh", script)
 			loop := filepath.Join(dir, "signer.sh")
 			writeSignFile(t, loop, body, 0o755)
 
@@ -178,6 +184,9 @@ echo signed > "$out"
 			if !strings.Contains(string(log), tc.wantLog) {
 				t.Fatalf("log missing %q:\n%s", tc.wantLog, log)
 			}
+			if tc.off && strings.Contains(string(log), "role") {
+				t.Fatalf("with sign_node_role off the signer still speaks of a role:\n%s", log)
+			}
 			if _, err := os.Stat(filepath.Join(bucket, "crt", ident+".crt")); err != nil {
 				t.Fatalf("no crt/%s.crt uploaded: %v", ident, err)
 			}
@@ -185,9 +194,11 @@ echo signed > "$out"
 	}
 }
 
-// Terraform writes each joiner's role in node-roles/<ident>, from the same
-// join role its one-line join token carries, and writes it before
-// nodes/<ident>: the seed signs as soon as nodes/<ident> is there.
+// With sign_node_role and the old join, Terraform writes each joiner's role
+// in node-roles/<ident>, from the same join role its one-line join token
+// carries, and writes it before nodes/<ident>: the seed signs as soon as
+// nodes/<ident> is there. Off, it writes nothing, so an existing cluster
+// plans no change.
 func TestTerraformWritesTheJoinerRoleFirst(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "Terraform", "nodes.tf"))
 	if err != nil {
@@ -205,7 +216,7 @@ func TestTerraformWritesTheJoinerRoleFirst(t *testing.T) {
 	}
 	role := block("joiner_role")
 	for _, want := range []string{
-		`for_each = local.joiner_nodes`,
+		`for_each = var.sign_node_role && !var.one_line_join ? local.joiner_nodes : {}`,
 		`"node-roles/${aws_iam_role.joiner.unique_id}:${aws_instance.joiner[each.key].id}"`,
 		`content                = local.node_join_role[each.key]`,
 	} {
@@ -261,10 +272,15 @@ func TestClusterJoinPrintsTheSignRole(t *testing.T) {
 	}
 }
 
+// signNodeRoleIf matches the template's only directive in the signer:
+// %{ if sign_node_role }...%{ endif }, with no strip markers.
+var signNodeRoleIf = regexp.MustCompile(`(?s)%\{ if sign_node_role \}(.*?)%\{ endif \}`)
+
 // signerLoop is the seed's CSR signer script, as the template embeds it in
-// a quoted heredoc. It has no template interpolation, so the template's
-// text is what Terraform renders; the test checks that stays true.
-func signerLoop(t *testing.T) string {
+// a quoted heredoc, rendered for sign_node_role as Terraform would: its one
+// directive is the only template syntax there, which the test checks, so no
+// terraform is needed.
+func signerLoop(t *testing.T, signNodeRole bool) string {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "Terraform", "templates", "bootstrap.sh.tftpl"))
 	if err != nil {
@@ -278,10 +294,73 @@ func signerLoop(t *testing.T) string {
 	if !ok {
 		t.Fatal("the SIGNER heredoc does not end")
 	}
+	keep := ""
+	if signNodeRole {
+		keep = "$1"
+	}
+	body = signNodeRoleIf.ReplaceAllString(body, keep)
 	if strings.Contains(body, "${") || strings.Contains(body, "%{") {
-		t.Fatal("the signer has template interpolation now: render it with terraform instead of reading the template")
+		t.Fatal("the signer has other template syntax now: render it with terraform instead of reading the template")
 	}
 	return body + "\n"
+}
+
+// oldSigner is the SHA-256 of the seed's CSR signer before #2017, the same
+// in every release from v0.6.13 to v0.7.14:
+//
+//	git show v0.7.14:Terraform/templates/bootstrap.sh.tftpl |
+//	  awk "/<<'SIGNER'\$/{f=1;next} /^SIGNER\$/{f=0} f" | shasum -a 256
+//
+// Never recompute it from today's template. Off, sign_node_role must leave it byte for byte the
+// same: the seed's whole rendered script is its user_data, and
+// user_data_replace_on_change replaces the seed on any change, and every
+// joiner with it (replace_triggered_by). TestBootstrapOldJoinPathRendersLikeV0613
+// pins the whole render, but needs terraform; this needs nothing.
+const oldSigner = "aee5f1406a3d7520d1f6866f3285424bdfdf654b7fed126c287dd6840f120948"
+
+func TestCSRSignerRendersAsBeforeWithoutSignNodeRole(t *testing.T) {
+	sum := sha256.Sum256([]byte(signerLoop(t, false)))
+	if got := hex.EncodeToString(sum[:]); got != oldSigner {
+		t.Fatalf("with sign_node_role = false the CSR signer renders differently (sha256 %s, want %s): "+
+			"the next apply would replace the seed and every joiner of an old-join cluster. "+
+			"Put the change behind %%{ if sign_node_role } at a line end, as the role lines are", got, oldSigner)
+	}
+}
+
+// Terraform renders the seed's signer as signerLoop does, for both values of
+// sign_node_role, so the tests above run what a seed would; on, the signer
+// is still valid bash. The output is added here, not in the fixture: the
+// fixture's renders are pinned to main's template
+// (TestBootstrapSingleRendersArePinned).
+func TestCSRSignerRendersTheRoleWithSignNodeRole(t *testing.T) {
+	const extra = `
+output "seed_sign_node_role" {
+  value = templatefile("__TEMPLATE__", merge(local.base, { is_seed = true, sign_node_role = true }))
+}
+`
+	rendered := renderBootstrapWith(t, bootstrapTemplatePath(t), extra, "seed", "seed_sign_node_role")
+	for output, on := range map[string]bool{"seed": false, "seed_sign_node_role": true} {
+		signer, ok := embeddedHeredocs(rendered[output])["SIGNER"]
+		if !ok {
+			t.Fatalf("%s: no SIGNER heredoc in the render", output)
+		}
+		if signer+"\n" != signerLoop(t, on) {
+			t.Errorf("%s: terraform renders the signer differently from signerLoop(%v):\n%s", output, on, signer)
+		}
+		file := filepath.Join(t.TempDir(), "signer.sh")
+		writeSignFile(t, file, signer+"\n", 0o644)
+		if lint, err := exec.Command("bash", "-n", file).CombinedOutput(); err != nil {
+			t.Errorf("%s: the signer is not valid bash: %v\n%s", output, err, lint)
+		}
+	}
+	for _, want := range []string{"node-roles/$ident", `set -- --role "$role"`, `--node-id "$node_id" "$@" --out`} {
+		if !strings.Contains(rendered["seed_sign_node_role"], want) {
+			t.Errorf("with sign_node_role the seed's render is missing %q", want)
+		}
+	}
+	if strings.Contains(rendered["seed"], "node-roles/") {
+		t.Error("with sign_node_role off the seed's render reads node-roles/")
+	}
 }
 
 // signingFixture writes a seed CA (ca.crt, ca.key) and a node CSR, as the
