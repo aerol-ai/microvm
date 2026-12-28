@@ -1032,13 +1032,16 @@ up() {
 # starts with an empty root again. A poll passes only when every node it
 # lists is ready and it lists as many nodes as the most any poll listed:
 # b_nodes swallows kubectl's errors, so one short list (no workers in it)
-# must not pass on the gateways alone. A node's NOTE comes once, the first
+# must not pass on the gateways alone. The most any poll listed knows only
+# the polls before, so a poll must also list a gateway and a worker: on the
+# first poll, a failed call for the workers would otherwise pass on the
+# gateways, which are ready first. A node's NOTE comes once, the first
 # time it is ready. The cap holds inside a poll too: a poll still asking
 # when the time is up ends there and does not count.
 root_wait() {
-  local t0=$SECONDS end=$((SECONDS + root_wait_max)) p pod state noted=" " left listed most=0 why=""
+  local t0=$SECONDS end=$((SECONDS + root_wait_max)) p pod state noted=" " left listed most=0 why="" gw wk
   while :; do
-    left="" listed=0
+    left="" listed=0 gw=0 wk=0
     for p in $(b_nodes); do
       if ((SECONDS >= end)); then
         why="${why:- the time ran out before a poll asked every B node}"
@@ -1046,6 +1049,7 @@ root_wait() {
       fi
       p="${p#b:}" pod="${p#*/}"
       listed=$((listed + 1))
+      case "${p%%/*}" in "$NS") gw=1 ;; "$WNS") wk=1 ;; esac
       state="$(pod_vars "${p%%/*}" "$pod" | root_ready 2>/dev/null || true)"
       if [[ "$state" != yes ]]; then
         left="$left $pod (${state:-no expvar answer})"
@@ -1055,13 +1059,15 @@ root_wait() {
       fi
     done
     ((listed > most)) && most=$listed
-    if ((listed > 0 && listed == most)) && [[ -z "$left" ]]; then
+    if ((listed > 0 && listed == most && gw && wk)) && [[ -z "$left" ]]; then
       step 0 "up: every B node pins the gateways' root and has its identity file answer, $((SECONDS - t0)) s after the first API token"
       return 0
     fi
     why="$left"
-    if [[ -z "$why" ]] && ((most > 0)); then
+    if [[ -z "$why" ]] && ((listed < most)); then
       why=" the last poll listed $listed of the $most B nodes"
+    elif [[ -z "$why" ]] && ((listed > 0)); then
+      why=" the last poll listed no gateway or no worker"
     fi
     ((SECONDS >= end)) && break
     sleep 5

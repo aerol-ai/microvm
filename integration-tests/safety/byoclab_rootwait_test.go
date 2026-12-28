@@ -165,6 +165,33 @@ func TestByocLabRootWait(t *testing.T) {
 			maxSlept: 25,
 		},
 		{
+			// The first poll's call for the workers failed: it lists the
+			// gateway alone, which is ready. No poll before it was
+			// longer, so only the rule that a poll lists a gateway and a
+			// worker stops a PASS at 0 s, with wk-1 never asked.
+			name: "the first list has no worker", max: "20", nodes: "aerolvm-system/gw-1 aerolvm-workers/wk-1",
+			lists:    map[int]string{1: gwOnly},
+			vars:     map[string][]string{"gw-1": {ready}, "wk-1": {notYet}},
+			want:     `^FAIL .* within 20 s \| not yet: wk-1 \(pinned 0, waiting 1\)$`,
+			polls:    map[string]int{"gw-1": 4, "wk-1": 3},
+			notes:    1,
+			maxSlept: 25,
+		},
+		{
+			name: "the gateways alone", max: "10", nodes: "aerolvm-system/gw-1 aerolvm-system/gw-2",
+			vars:     map[string][]string{"gw-1": {ready}, "gw-2": {ready}},
+			want:     `^FAIL .* within 10 s \| not yet: the last poll listed no gateway or no worker$`,
+			notes:    2,
+			maxSlept: 15,
+		},
+		{
+			name: "the workers alone", max: "10", nodes: "aerolvm-workers/wk-1 aerolvm-workers/wk-2",
+			vars:     map[string][]string{"wk-1": {ready}, "wk-2": {ready}},
+			want:     `^FAIL .* within 10 s \| not yet: the last poll listed no gateway or no worker$`,
+			notes:    2,
+			maxSlept: 15,
+		},
+		{
 			name: "a worker never pins", max: "20", nodes: allNodes,
 			vars:     map[string][]string{"gw-1": {ready}, "wk-1": {ready}, "wk-2": {notYet}},
 			want:     `^FAIL up: every B node pins the gateways' root and has its identity file answer within 20 s \| not yet: wk-2 \(pinned 0, waiting 1\)$`,
