@@ -3,7 +3,6 @@ package prometheus_test
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -46,11 +45,12 @@ func TestCutoffFilterAlertRule(t *testing.T) {
 			if got := strings.Join(strings.Fields(r.Expr), " "); got != want {
 				t.Errorf("expr %q, want %q", got, want)
 			}
-			registered := goMetricLiterals(t, root)
-			for _, m := range regexp.MustCompile(`aerolvm_[a-z0-9_]+`).FindAllString(r.Expr, -1) {
-				if !registered[m] {
-					t.Errorf("queries %s, which no Go code registers", m)
-				}
+			// The expression is pinned above, so its one metric is the
+			// gauge; aerolvm_cluster in it is the external label, not a
+			// metric, so a scan of every aerolvm_ name would flag it.
+			const gauge = "aerolvm_cutoff_filter_false_positive_ppm"
+			if !goMetricLiterals(t, root)[gauge] {
+				t.Errorf("queries %s, which no Go code registers", gauge)
 			}
 			runbook, err := os.ReadFile(filepath.Join(root, "setup", "runbooks", "kubernetes.md"))
 			if err != nil {

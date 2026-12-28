@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"math/rand/v2"
 	"reflect"
 	"testing"
 	"time"
@@ -357,12 +358,18 @@ func TestCutoffFilterFillGauge(t *testing.T) {
 		// The fewest set bits at which the gauge reads the alert's value.
 		alertSet := int64(math.Ceil(m * math.Pow(float64(cutoffFilterAlertPPM-0.5)/1e6, 1.0/cutoffFilterHashes)))
 		fl := newCutoffFilter()
-		// Spread the bits: i*c mod 2^26 with c odd visits every position
-		// once, so the first alertSet of them are distinct and even.
-		const c = 0x9E3779B1
-		for i := int64(0); i < alertSet; i++ {
-			bit := uint64(i) * c & (cutoffFilterBits - 1)
-			fl.bits[bit/64] |= 1 << (bit % 64)
+		// Set alertSet distinct bits at random (a fixed seed, so every run
+		// sets the same ones). Not an even stride: the filter probes
+		// h1 + i*h2, and a strided fill lines up with those probes, so ids
+		// never added matched 4.5 % of the time, not the 1 % a real fill
+		// of this many bits gives.
+		r := rand.New(rand.NewPCG(2111, 1))
+		for n := int64(0); n < alertSet; {
+			bit := r.Uint64N(cutoffFilterBits)
+			if w, b := bit/64, uint64(1)<<(bit%64); fl.bits[w]&b == 0 {
+				fl.bits[w] |= b
+				n++
+			}
 		}
 		fl.countSet()
 		if fl.set != alertSet {
