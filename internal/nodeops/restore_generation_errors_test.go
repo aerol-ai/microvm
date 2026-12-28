@@ -148,3 +148,29 @@ func TestNewestSnapshotVotersNoFolder(t *testing.T) {
 		t.Fatalf("voters = %v, %v", got, ok)
 	}
 }
+
+// TestSnapshotVotersAtListingFails: a listing of the snapshots folder that
+// fails part way gives no answer, even when the names it read hold a
+// snapshot: a newer one may be among the names it did not read.
+func TestSnapshotVotersAtListingFails(t *testing.T) {
+	dir := t.TempDir()
+	writeSnapshotMeta(t, dir, 9, "node-a")
+	saved := readDirNames
+	t.Cleanup(func() { readDirNames = saved })
+	readDirNames = func(f *os.File, n int) ([]string, error) {
+		names, err := saved(f, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return names, errors.New("readdirent: input/output error")
+	}
+	if got, ok := newestSnapshotVoters(dir); ok || got != nil {
+		t.Fatalf("a failed listing gave voters %v, %v", got, ok)
+	}
+	// The same folder, listed whole, has the snapshot: the answer above is
+	// the failed listing's.
+	readDirNames = saved
+	if got, ok := newestSnapshotVoters(dir); !ok || strings.Join(got, ",") != "node-a" {
+		t.Fatalf("voters = %v, %v", got, ok)
+	}
+}
