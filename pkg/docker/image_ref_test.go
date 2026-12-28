@@ -1,6 +1,7 @@
 package docker
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -144,4 +145,100 @@ func TestCanonicalSnapshotImageTag(t *testing.T) {
 			t.Errorf("CanonicalSnapshotImageTag(%q) ok=%v disagrees with IsSnapshotImageRef", tc.ref, ok)
 		}
 	}
+}
+
+// snapshotRefSeeds are refs on both sides of every shortcut
+// IsSnapshotImageRefQuick takes: the exact tag form, each namespace prefix,
+// look-alikes one character off, and plain snapshot names.
+func snapshotRefSeeds() []string {
+	tag := SnapshotImageTagForOwner("tenant-a", "demo")
+	hex := strings.TrimSuffix(strings.TrimPrefix(tag, SnapshotImageNamespace+"/"), ":latest")
+	return []string{
+		tag,
+		SnapshotImageTag("ops-base"),
+		strings.TrimSuffix(tag, ":latest"),
+		tag + " ",
+		" " + tag,
+		strings.ToUpper(tag),
+		SnapshotImageNamespace + "/" + strings.ToUpper(hex) + ":latest",
+		SnapshotImageNamespace + "/" + hex[:31] + "g:latest",
+		SnapshotImageNamespace + "/" + hex + ":v1",
+		SnapshotImageNamespace + "/" + hex + "0:latest",
+		SnapshotImageNamespace + "/" + hex + "/x:latest",
+		SnapshotImageNamespace + "/UPPER",
+		SnapshotImageNamespace + "/",
+		"docker.io/" + tag,
+		"index.docker.io/" + tag,
+		" index.docker.io/" + SnapshotImageNamespace + "/abc ",
+		"DOCKER.IO/" + tag,
+		"registry-1.docker.io/" + tag,
+		"ghcr.io/" + tag,
+		"localhost/" + tag,
+		"library/" + tag,
+		"aerolvm-snapshots/abc:latest",
+		"aerolvm-snapshot",
+		"aerolvm-snapshot:latest",
+		"snapshots/demo:v1",
+		"ops-base",
+		"python:3.12",
+		"Not A Ref",
+		strings.Repeat("a", 64),
+		"",
+	}
+}
+
+// The quick check must give IsSnapshotImageRef's answer for every ref, on
+// both sides of each shortcut it takes: the cluster's snapshot index sorts
+// tag keys from name keys with it, so one wrong answer lists a tag as a
+// snapshot, or hides a snapshot.
+func TestIsSnapshotImageRefQuickMatchesTheParse(t *testing.T) {
+	for _, ref := range snapshotRefSeeds() {
+		if got, want := IsSnapshotImageRefQuick(ref), IsSnapshotImageRef(ref); got != want {
+			t.Errorf("IsSnapshotImageRefQuick(%q) = %v, IsSnapshotImageRef says %v", ref, got, want)
+		}
+	}
+	for i := range 200 {
+		for _, name := range []string{fmt.Sprintf("snap-%d", i), fmt.Sprintf("snapshots/demo-%d:v1", i)} {
+			for _, ref := range []string{SnapshotImageTagForOwner(fmt.Sprintf("tenant-%d", i), name), name} {
+				if got, want := IsSnapshotImageRefQuick(ref), IsSnapshotImageRef(ref); got != want {
+					t.Errorf("IsSnapshotImageRefQuick(%q) = %v, IsSnapshotImageRef says %v", ref, got, want)
+				}
+			}
+		}
+	}
+}
+
+// The shortcut must actually be taken for the two shapes a restore sorts by
+// the million: a tag as SnapshotImageTagForOwner writes it, and a plain name.
+func TestIsSnapshotImageRefQuickSkipsTheParse(t *testing.T) {
+	for _, tc := range []struct {
+		ref  string
+		want bool
+	}{
+		{ref: SnapshotImageTagForOwner("tenant-a", "demo"), want: true},
+		{ref: SnapshotImageTag("ops-base"), want: true},
+		{ref: "ops-base", want: false},
+		{ref: "snapshots/demo:v1", want: false},
+	} {
+		allocs := testing.AllocsPerRun(100, func() {
+			if IsSnapshotImageRefQuick(tc.ref) != tc.want {
+				t.Fatalf("IsSnapshotImageRefQuick(%q) != %v", tc.ref, tc.want)
+			}
+		})
+		// The parse allocates on every call; the shortcut never does.
+		if allocs != 0 {
+			t.Errorf("IsSnapshotImageRefQuick(%q) made %.0f allocations; it parsed a ref the shortcut covers", tc.ref, allocs)
+		}
+	}
+}
+
+func FuzzIsSnapshotImageRefQuick(f *testing.F) {
+	for _, ref := range snapshotRefSeeds() {
+		f.Add(ref)
+	}
+	f.Fuzz(func(t *testing.T, ref string) {
+		if got, want := IsSnapshotImageRefQuick(ref), IsSnapshotImageRef(ref); got != want {
+			t.Fatalf("IsSnapshotImageRefQuick(%q) = %v, IsSnapshotImageRef says %v", ref, got, want)
+		}
+	})
 }

@@ -110,9 +110,12 @@ func snapshotNameKey(key string) (owner, name string, ok bool) {
 		}
 		return key[:i], key[i+1:], true
 	}
-	if _, isTag := docker.CanonicalSnapshotImageTag(key); isTag {
+	if docker.IsSnapshotImageRefQuick(key) {
 		// The service refuses a snapshot name inside the tag namespace, so a
-		// key there is a tag key.
+		// key there is a tag key. The quick check gives the parse's answer
+		// with no parse for a plain name or a tag as SnapshotImageHomeKey
+		// writes it: a restore sorts every key here while it holds the FSM
+		// write lock, and a million parses add seconds to it (#1856).
 		return "", "", false
 	}
 	// An owner-less name key: an operator's snapshot, or one registered
