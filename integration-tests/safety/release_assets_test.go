@@ -222,7 +222,7 @@ func TestReleaseWorkflowShipsTheFirecrackerFiles(t *testing.T) {
 	// release.json's firecracker_files line is what `aerolvm upgrade`
 	// trusts to carry the files, so releasemeta checks they are there
 	// first: after the step that writes them, with -firecracker-dir dist.
-	meta := strings.Index(wf, "go run ./cmd/releasemeta")
+	meta := strings.Index(wf, releaseJSONStep)
 	if meta < 0 {
 		t.Fatal("release.yml never runs ./cmd/releasemeta")
 	}
@@ -248,7 +248,7 @@ func TestReleaseWorkflowGeneratesReleaseJSON(t *testing.T) {
 		t.Fatalf("read release.yml: %v", err)
 	}
 	wf := string(raw)
-	gen := strings.Index(wf, "go run ./cmd/releasemeta")
+	gen := strings.Index(wf, releaseJSONStep)
 	if gen < 0 {
 		t.Fatal("release.yml never runs ./cmd/releasemeta, so no release ships release.json")
 	}

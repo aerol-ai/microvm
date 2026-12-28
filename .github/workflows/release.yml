@@ -87,6 +87,32 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # A managed cell may pin its data plane for up to 2 releases that change
+      # cluster state (an fsm_ops_version bump). This release's
+      # upgrade_from_min must not be above the release two such releases
+      # back, or the leader refuses the servers-only upgrade of a cell still
+      # inside its pin (#2036; cmd/releasemeta checkPinFloor). The earlier
+      # releases' own release.json files say which releases bumped it. A
+      # release from before v0.7.0 ships none and is skipped; a release that
+      # has one and fails to download fails the step. First, before the long
+      # test run: a floor that breaks the pin is a one-line fix in policy.go.
+      - name: Check upgrade_from_min keeps pinned data planes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p prior-releases
+          gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName --jq '.[].tagName' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "$VERSION" > prior-tags.txt
+          while read -r tag; do
+            # Not in a pipe: a failed read must fail the step, not skip the tag.
+            assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+            if grep -qxF release.json <<<"$assets"; then
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern release.json --dir "prior-releases/$tag"
+            fi
+          done < prior-tags.txt
+          go run ./cmd/releasemeta -version "$VERSION" -prior-releases prior-releases -o /dev/null
+
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
