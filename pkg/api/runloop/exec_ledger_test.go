@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -154,6 +156,109 @@ func TestCleanupWaitsForAStoppedDevbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the watcher to stop", func() bool { return !watcherAlive(env.h.execs, resultKey(devbox.ID, gone)) })
+}
+
+// A watcher never wakes a serverless devbox that stopped while it still owed
+// work. A toolbox call wakes such a devbox (that is what serverless means),
+// so only the watcher's own read of the sandbox row keeps it asleep: while
+// the command still runs (watchExecution), and while the finished command's
+// session waits to be deleted (finishPlain). The test above cannot see that
+// read: its devbox is not serverless, and the service refuses a toolbox call
+// to a stopped one of those, so a watcher that skipped the read would still
+// reach nothing.
+//
+// The devbox is stopped and armed for wake before the work starts, so no
+// toolbox call from before the stop can still be on its way; anything that
+// reaches the toolbox afterwards came from a watcher that ignored the stop.
+func TestWatcherLeavesAStoppedServerlessDevboxAsleep(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// finished: the command exited before the stop, so its session is
+		// the cleanup owed (finishPlain); otherwise it still runs
+		// (watchExecution).
+		finished bool
+	}{
+		{"command still running", false},
+		{"cleanup owed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnvWithConfig(t, func(c *config.Config) { c.EnableServerless = true })
+			shorten(t, &watchMinBackoff, 10*time.Millisecond)
+			shorten(t, &watchMaxBackoff, 10*time.Millisecond)
+			shorten(t, &watchIdleBackoff, 10*time.Millisecond)
+			ctx := context.Background()
+			devbox := env.mustCreate(t, "")
+			if _, err := env.svc.UpdateLifecycle(ctx, devbox.ID, models.Lifecycle{Serverless: true, StopIfIdleFor: time.Hour}); err != nil {
+				t.Fatal(err)
+			}
+			ref, cmd := runningCommand(t, env, devbox.ID, "asleep", "out\n", "")
+			exit := func() {
+				env.toolbox.mu.Lock()
+				code := int32(0)
+				cmd.exitCode = &code
+				env.toolbox.mu.Unlock()
+			}
+			var state execState
+			if tc.finished {
+				exit()
+				var err error
+				if state, err = env.h.readLiveState(ctx, devbox.ID, ref); err != nil || !state.completed {
+					t.Fatalf("read the finished command: %+v, %v", state, err)
+				}
+			}
+
+			// Stopped the way an idle stop leaves it: down, with wake armed,
+			// so the next toolbox call starts it. The idle sweep runs on a
+			// minute's tick, so the test arms the row itself.
+			expectStatus(t, env.do(t, http.MethodPost, "/"+devbox.ID+"/suspend", nil, nil), http.StatusOK)
+			if err := env.store.SetWakeArmed(ctx, devbox.ID, true); err != nil {
+				t.Fatal(err)
+			}
+			var reached atomic.Int32
+			env.toolbox.setBeforeServe(func(r *http.Request) {
+				if strings.Contains(r.URL.Path, ref.session) {
+					reached.Add(1)
+				}
+			})
+
+			done := make(chan struct{})
+			if tc.finished {
+				go func() {
+					defer close(done)
+					env.h.finishPlain(ctx, devbox.ID, ref, state, watchPace{min: watchMinBackoff, max: watchMaxBackoff, idle: watchIdleBackoff})
+				}()
+			} else {
+				env.h.startWatcher(ctx, devbox.ID, ref, true)
+				go func() {
+					defer close(done)
+					for watcherAlive(env.h.execs, resultKey(devbox.ID, ref.id())) {
+						time.Sleep(5 * time.Millisecond)
+					}
+				}()
+			}
+			time.Sleep(100 * time.Millisecond) // about 10 watcher rounds: every wait is 10 ms here
+			sandbox, err := env.svc.GetSandbox(ctx, devbox.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sandbox.Status != models.SandboxStatusStopped || reached.Load() != 0 {
+				t.Fatalf("the watcher woke the stopped devbox: status %s, %d toolbox calls for its session", sandbox.Status, reached.Load())
+			}
+
+			if !tc.finished {
+				exit()
+			}
+			expectStatus(t, env.do(t, http.MethodPost, "/"+devbox.ID+"/resume", nil, nil), http.StatusOK)
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the work owed did not finish once the devbox ran again")
+			}
+			if env.toolbox.sessionCount() != 0 {
+				t.Fatal("the finished command's session was not deleted after the resume")
+			}
+		})
+	}
 }
 
 // watcherAlive reports whether a watcher goroutine still holds key.
