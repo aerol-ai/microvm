@@ -235,6 +235,40 @@ roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }} }
 subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ $.Release.Namespace }} }
 {{- end }}
+{{- with .Values.cluster.gateways.gatewayRef }}
+{{- if .readAddresses }}
+{{- $gwName := required "cluster.gateways.gatewayRef.readAddresses needs cluster.gateways.gatewayRef.name: the Gateway to read" .name }}
+{{- $gwNS := .namespace | default $.Release.Namespace }}
+---
+# Behind the bank's own Gateway, with readAddresses on (#2173): the
+# operator reads that one Gateway's status.addresses for the edge report
+# (edge.records: aerol). get only, by name, in the Gateway's namespace: no
+# list or watch, so it sees no other Gateway, and none of its routes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $op }}-gateway-addresses
+  namespace: {{ $gwNS }}
+  labels:
+    {{- include "aerolvm.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gateways]
+    resourceNames: [{{ $gwName | quote }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $op }}-gateway-addresses
+  namespace: {{ $gwNS }}
+  labels:
+    {{- include "aerolvm.labels" $ | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }}-gateway-addresses }
+subjects:
+  - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ $.Release.Namespace }} }
+{{- end }}
+{{- end }}
 {{- if eq (include "aerolvm.installMode" .) "pod" }}
 ---
 # Pod mode (M4 PR 10): in the sandbox namespace the operator publishes the

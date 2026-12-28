@@ -260,6 +260,14 @@ type GatewayRef struct {
 	Name string `json:"name"`
 	// +optional
 	Namespace string `json:"namespace,omitempty"`
+	// ReadAddresses lets the operator read this Gateway's status.addresses
+	// and report them as the edge's (edge.records: aerol), so Aerol points
+	// the cell's name at them. Off: the report names no address,
+	// and the records are added by hand (edge.records: manual). On needs
+	// the right to get this one Gateway in its namespace, which the chart
+	// grants only then.
+	// +optional
+	ReadAddresses bool `json:"readAddresses,omitempty"`
 }
 
 // WorkerPoolSpec is one kind of worker machine.

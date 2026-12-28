@@ -16,8 +16,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -202,10 +205,19 @@ func TestCheckEdgeDNS(t *testing.T) {
 	lbIP := corev1.LoadBalancerIngress{Hostname: edgeLB}
 	onEdge := map[string][]string{edgeLB: {"198.51.100.10", "198.51.100.11"}, edgeDomain: {"198.51.100.10"}, "*." + edgeDomain: {"198.51.100.11"}}
 	private := map[string][]string{edgeLB: {"198.51.100.10"}, edgeDomain: {"10.0.12.34"}, "*." + edgeDomain: {"10.0.12.34"}}
+	// Behind the bank's Gateway with readAddresses on (#2173): the records
+	// are checked against the Gateway's addresses.
+	readGW := func(c *v1.AerolCluster) {
+		c.Spec.Gateways.GatewayRef = &v1.GatewayRef{Name: "bank-gw", Namespace: "gateways", ReadAddresses: true}
+	}
+	gwOnEdge := map[string][]string{edgeDomain: {"34.120.7.10"}, "*." + edgeDomain: {"34.120.7.10"}}
 	for _, tc := range []struct {
 		name      string
 		edit      func(c *v1.AerolCluster)
 		svc       *corev1.Service
+		gw        *unstructured.Unstructured
+		gwErr     error // the Gateway read fails with it
+		waits     bool  // the condition stays as it was, for the next pass
 		dns       *dnsAnswers
 		status    metav1.ConditionStatus // "" = no condition
 		reason    string
@@ -267,9 +279,25 @@ func TestCheckEdgeDNS(t *testing.T) {
 		{name: "behind the bank's own Gateway", edit: func(c *v1.AerolCluster) { c.Spec.Gateways.GatewayRef = &v1.GatewayRef{Name: "bank-gw"} },
 			svc: gatewayService(corev1.ServiceTypeClusterIP), dns: &dnsAnswers{},
 			status: metav1.ConditionUnknown, reason: "BehindGateway", msg: "behind Gateway bank-gw", noLookups: true},
+		{name: "readAddresses on: records on the Gateway's address", edit: readGW, svc: gatewayService(corev1.ServiceTypeClusterIP),
+			gw:  bankGateway("gateways", "bank-gw", gwAddr("IPAddress", "34.120.7.10")),
+			dns: &dnsAnswers{hosts: gwOnEdge}, status: metav1.ConditionTrue, reason: "OnEdge", metric: 1, hasMetr: true},
+		{name: "readAddresses on: a record elsewhere", edit: readGW, svc: gatewayService(corev1.ServiceTypeClusterIP),
+			gw:     bankGateway("gateways", "bank-gw", gwAddr("IPAddress", "34.120.7.10")),
+			dns:    &dnsAnswers{hosts: map[string][]string{edgeDomain: {"203.0.113.9"}, "*." + edgeDomain: {"34.120.7.10"}}},
+			status: metav1.ConditionFalse, reason: "WrongAddress", msg: edgeDomain + " resolves to 203.0.113.9", metric: 0, hasMetr: true},
+		{name: "readAddresses on: the Gateway has no address yet", edit: readGW,
+			gw:  bankGateway("gateways", "bank-gw"),
+			dns: &dnsAnswers{}, status: metav1.ConditionUnknown, reason: "NoEdgeAddress"},
+		{name: "readAddresses on: the Gateway is not there", edit: readGW, dns: &dnsAnswers{hosts: gwOnEdge},
+			status: metav1.ConditionUnknown, reason: "GatewayAddressUnknown", msg: "gateways/bank-gw that gatewayRef names is not there", noLookups: true},
+		{name: "readAddresses on: the read is forbidden", edit: readGW,
+			gw:    bankGateway("gateways", "bank-gw", gwAddr("IPAddress", "34.120.7.10")),
+			gwErr: apierrors.NewForbidden(schema.GroupResource{Group: gatewayGVK.Group, Resource: "gateways"}, "bank-gw", errors.New("no right")),
+			dns:   &dnsAnswers{hosts: gwOnEdge}, waits: true, noLookups: true},
 		{name: "no edge", edit: func(c *v1.AerolCluster) { c.Spec.Edge.Domain = "" },
 			svc: gatewayService(corev1.ServiceTypeLoadBalancer, lbIP), dns: &dnsAnswers{hosts: onEdge}, noLookups: true},
-		{name: "the gateways' Service is not there yet", dns: &dnsAnswers{hosts: onEdge}, noLookups: true},
+		{name: "the gateways' Service is not there yet", dns: &dnsAnswers{hosts: onEdge}, waits: true, noLookups: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testCluster()
@@ -287,7 +315,13 @@ func TestCheckEdgeDNS(t *testing.T) {
 			if tc.svc != nil {
 				objs = append(objs, tc.svc)
 			}
+			if tc.gw != nil {
+				objs = append(objs, tc.gw)
+			}
 			r.Client = newFakeClient(t, objs...)
+			if tc.gwErr != nil {
+				r.Reader = gatewayReadFails{r.Client, tc.gwErr}
+			}
 			settled(r, func() { r.checkEdgeDNS(context.Background(), c) })
 
 			cond := meta.FindStatusCondition(c.Status.Conditions, CondEdgeDNS)
@@ -295,7 +329,7 @@ func TestCheckEdgeDNS(t *testing.T) {
 				t.Fatalf("%d lookups, want none", tc.dns.count())
 			}
 			switch {
-			case tc.name == "the gateways' Service is not there yet":
+			case tc.waits:
 				// Nothing to compare with: the condition waits for the next pass.
 				if cond == nil || cond.Reason != "Stale" {
 					t.Fatalf("condition %+v", cond)
