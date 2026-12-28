@@ -5,6 +5,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
@@ -184,6 +185,25 @@ type slotState struct {
 	// reads them after done.
 	exit      workerExitStatus
 	selfEnded bool
+	// startedAt is when the worker started, or was adopted. quick counts
+	// the slot's workers in a row that ended sooner than
+	// workerRespawnSettled after it, and wait is how long the last respawn
+	// waited (#2381). A start carries both over from the slot it replaces.
+	startedAt time.Time
+	quick     int
+	wait      time.Duration
+	// respawn is a respawn that waits; Stop and the next start stop it.
+	// gaveUp is set once quick reached workerRespawnMaxQuick: the slot is
+	// not restarted, and the next Ensure answers with it.
+	respawn *time.Timer
+	gaveUp  error
+}
+
+// stopRespawn stops a respawn that waits. Under the supervisor's lock.
+func (st *slotState) stopRespawn() {
+	if st.respawn != nil {
+		st.respawn.Stop()
+	}
 }
 
 // closeReady ends the slot's ready watcher, if it still waits.
@@ -298,6 +318,13 @@ func (s *Supervisor) Ensure(ctx context.Context, sandboxID, socketPath string) e
 		if st.alive() {
 			return nil
 		}
+		if err := st.gaveUp; err != nil {
+			// Answered once. The caller's next Ensure is a new try, with
+			// the count of quick ends reset: a sandbox's start is not
+			// refused for good.
+			st.gaveUp, st.quick, st.wait = nil, 0, 0
+			return err
+		}
 	}
 	// No worker, or it crashed: start one.
 	return s.startLocked(ctx, sandboxID, socketPath)
@@ -385,14 +412,23 @@ func (s *Supervisor) startLocked(ctx context.Context, sandboxID, socketPath stri
 			close(done)
 		}(st.ready, st.readyDone)
 	}
-	if prev, ok := s.slots[sandboxID]; ok {
-		st.spawnCount = prev.spawnCount + 1
-	} else {
-		st.spawnCount = 1
-	}
+	st.carryFrom(s.slots[sandboxID])
 	s.slots[sandboxID] = st
 	go s.watch(st)
 	return nil
+}
+
+// carryFrom makes st the next start of the slot prev held (nil: none),
+// and stops prev's respawn if it still waits. Under the supervisor's lock.
+func (st *slotState) carryFrom(prev *slotState) {
+	st.startedAt = time.Now()
+	st.spawnCount = 1
+	if prev == nil {
+		return
+	}
+	st.spawnCount = prev.spawnCount + 1
+	st.quick, st.wait = prev.quick, prev.wait
+	prev.stopRespawn()
 }
 
 // launchLocked is startLocked through the launcher.
@@ -405,10 +441,8 @@ func (s *Supervisor) launchLocked(ctx context.Context, key, socketPath string) e
 	// The launcher answers once the worker serves: ping it now.
 	ready := make(chan struct{})
 	close(ready)
-	st := &slotState{sandboxID: key, socketPath: socketPath, spec: spec, proc: proc, done: make(chan struct{}), ready: ready, spawnCount: 1}
-	if prev, ok := s.slots[key]; ok {
-		st.spawnCount = prev.spawnCount + 1
-	}
+	st := &slotState{sandboxID: key, socketPath: socketPath, spec: spec, proc: proc, done: make(chan struct{}), ready: ready}
+	st.carryFrom(s.slots[key])
 	s.slots[key] = st
 	go s.watchAdopted(st)
 	return nil
@@ -452,8 +486,78 @@ func (s *Supervisor) ended(st *slotState, exit workerExitStatus) {
 	s.exited(st)
 }
 
-// exited respawns a slot whose worker ended while it was still wanted.
+// A worker that ends soon after its start (a broken module cache, a
+// missing file) would end again at once: restarted at once each time, one
+// sandbox's slot started about 175 workers a second, for as long as the
+// sandbox lived (#2381). So a respawn after a quick end waits, and the slot
+// gives up after a few in a row. Vars for tests.
+var (
+	// workerRespawnSettled: a worker that ran this long is restarted at
+	// once, as before, and its slot's count of quick ends starts over.
+	workerRespawnSettled = time.Minute
+	// workerRespawnFirstWait is the wait after the first quick end; each
+	// quick end after it waits twice the last, up to workerRespawnMaxWait.
+	workerRespawnFirstWait = 100 * time.Millisecond
+	workerRespawnMaxWait   = 30 * time.Second
+	// workerRespawnMaxQuick quick ends in a row and the slot gives up: the
+	// 10th comes after about 51 s of waits, which a passing fault (a file
+	// being replaced) outlasts.
+	workerRespawnMaxQuick = 10
+)
+
+// ErrWorkerKeepsEnding is what Ensure answers, once, for a slot that gave
+// up restarting a worker that kept ending soon after its start (#2381).
+var ErrWorkerKeepsEnding = errors.New("wasm worker keeps ending soon after its start; not restarted")
+
+// exited respawns a slot whose worker ended while it was still wanted: at
+// once after a worker that ran workerRespawnSettled, after a wait that
+// doubles after one that ended sooner, and not at all once the slot gave
+// up (respawnWait).
 func (s *Supervisor) exited(st *slotState) {
+	s.mu.Lock()
+	cur, ok := s.slots[st.sandboxID]
+	if !ok || cur != st || st.quarantined {
+		s.mu.Unlock()
+		return
+	}
+	wait, ok := st.respawnWait(time.Now())
+	if !ok {
+		ends, last := st.quick, st.exit.String()
+		st.gaveUp = fmt.Errorf("%w: %d workers in a row ended within %v of their start, the last with %s",
+			ErrWorkerKeepsEnding, ends, workerRespawnSettled, last)
+		s.mu.Unlock()
+		slog.Warn("wasm worker keeps ending soon after its start: not restarted until the next start of its slot",
+			"key", st.sandboxID, "ends", ends, "last", last)
+		return
+	}
+	if wait > 0 {
+		st.respawn = time.AfterFunc(wait, func() { s.respawnSlot(st) })
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.respawnSlot(st)
+}
+
+// respawnWait counts the end of st's worker at now. It returns how long
+// the respawn waits, and false when the slot gives up instead. Under the
+// supervisor's lock.
+func (st *slotState) respawnWait(now time.Time) (time.Duration, bool) {
+	if now.Sub(st.startedAt) >= workerRespawnSettled {
+		st.quick, st.wait = 0, 0
+		return 0, true
+	}
+	st.quick++
+	if st.quick >= workerRespawnMaxQuick {
+		return 0, false
+	}
+	st.wait = min(max(2*st.wait, workerRespawnFirstWait), workerRespawnMaxWait)
+	return st.wait, true
+}
+
+// respawnSlot starts the next worker of st's slot, unless a Stop, a
+// quarantine or another start took the slot meanwhile.
+func (s *Supervisor) respawnSlot(st *slotState) {
 	// A cache made only at a start (an adopted worker's, #2382) is made
 	// here, before the lock: making it links the shared cache in, and
 	// s.mu is every worker's (each Start's Ensure waits on it). A normal
@@ -469,7 +573,6 @@ func (s *Supervisor) exited(st *slotState) {
 	if !ok || cur != st || st.quarantined {
 		return
 	}
-	// Auto-respawn once after a crash — enough for D10; Phase 2 adds durability policy.
 	_ = s.startLocked(withSpec(context.Background(), spec), st.sandboxID, st.socketPath)
 }
 
@@ -500,6 +603,7 @@ func (s *Supervisor) Adopt(ctx context.Context, sandboxID, socketPath string, pr
 		proc:       proc,
 		spawnCount: 1,
 		done:       make(chan struct{}),
+		startedAt:  time.Now(),
 	}
 	s.slots[sandboxID] = st
 	go s.watchAdopted(st)
@@ -562,6 +666,7 @@ func (s *Supervisor) Stop(sandboxID string) error {
 	quarantinedSlot := false
 	if ok {
 		delete(s.slots, sandboxID)
+		st.stopRespawn()
 		if quarantinedSlot = st.quarantined; quarantinedSlot {
 			grace = 0
 		}

@@ -2,6 +2,7 @@ package worker
 
 import (
 	"expvar"
+	"fmt"
 	"os"
 	"syscall"
 )
@@ -51,6 +52,18 @@ type workerExitStatus struct {
 	code  int
 	// signal is the signal that killed it, 0 if it exited.
 	signal syscall.Signal
+}
+
+// String says how the worker ended, for an error or a log line.
+func (e workerExitStatus) String() string {
+	switch {
+	case !e.known:
+		return "an unknown exit status"
+	case e.signal != 0:
+		return "signal " + e.signal.String()
+	default:
+		return fmt.Sprintf("exit status %d", e.code)
+	}
 }
 
 // exitStatusOf reads a waited command's status.
