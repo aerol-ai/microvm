@@ -467,6 +467,7 @@ func TestCutoffRegisterPrunesClosedRows(t *testing.T) {
 	h.f.mu.Lock()
 	delete(h.f.cutoff.unknown, h.seq) // released, as a report does (part 2)
 	h.f.cutoff.outstanding = CutoffAmount{}
+	h.f.cutoff.unknownSandboxes = 0 // a release keeps the gauges' sum too
 	h.f.mu.Unlock()
 	h.register(CutoffRegisterCommand{Closed: closed})
 	if _, ok := h.outcome("sb-a"); ok || cutoffSharesOutcomes.Value() != 0 {
@@ -523,6 +524,7 @@ func TestCutoffCloseIsTheSendersOwn(t *testing.T) {
 	h.f.mu.Lock()
 	delete(h.f.cutoff.unknown, h.seq)
 	h.f.cutoff.outstanding = CutoffAmount{}
+	h.f.cutoff.unknownSandboxes = 0
 	h.f.mu.Unlock()
 
 	mine := CutoffRecordRef{SandboxID: "sb-a", IncarnationID: "cinc-sb-a"}

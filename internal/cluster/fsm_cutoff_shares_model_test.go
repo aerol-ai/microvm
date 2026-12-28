@@ -230,6 +230,7 @@ func csRunModel(t *testing.T, seed uint64, seen map[string]int) {
 		f.mu.RUnlock()
 		if !reflect.DeepEqual(got.issued, want.issued) || !reflect.DeepEqual(got.unknown, want.unknown) ||
 			!reflect.DeepEqual(got.unsettled, want.unsettled) || got.outstanding != want.outstanding ||
+			got.issuedSandboxes != want.issuedSandboxes || got.unknownSandboxes != want.unknownSandboxes ||
 			got.window.open != want.window.open || got.window.sawCut != want.window.sawCut || got.window.openedIndex != want.window.openedIndex {
 			t.Fatalf("%s ended at %+v, want %+v", name, got, want)
 		}
