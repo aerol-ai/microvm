@@ -1216,7 +1216,7 @@ file themselves can set them directly in `/etc/sandboxd/cluster.env`.
 | `SB_OTEL_TRACES_ENABLED` | no | Enables OTEL traces without an explicit endpoint; the OTEL exporter env defaults apply. |
 | `SB_OTEL_TRACES_SAMPLE_RATIO` | no | Parent-based trace sample ratio. Default `0.05`; use `1` for all root traces or `0` to disable local root sampling. |
 | `SB_IMAGE_PULL_MAX_CONCURRENT` | no | Per-worker cap on concurrent Docker image pulls. Default `4`; set `0` to disable the cap. |
-| `SB_IMAGE_PULL_FAILURE_BACKOFF` | no | Per-image/auth retry suppression after a failed pull. Default `30s`; set `0s` to disable. |
+| `SB_IMAGE_PULL_FAILURE_BACKOFF` | no | Per-image/auth retry suppression after a failed pull, and its longest value. A failure of the transport (timeout, refused or reset connection, registry 5xx) backs off `2s` first and doubles while failures go on; a rate limit (429), a missing tag or a refused login gets the whole value. Default `30s`; set `0s` to disable. |
 
 The daemon **refuses to boot** in cluster mode if either gossip or
 credential keys are missing (and the matching `INSECURE_*` flag isn't set).

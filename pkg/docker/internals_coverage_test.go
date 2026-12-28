@@ -301,11 +301,11 @@ func TestRecordPullFailureLocked(t *testing.T) {
 			t.Fatal("expected failure recorded after nil-map init")
 		}
 	})
-	t.Run("context_canceled_deletes", func(t *testing.T) {
-		c := &Client{pullBackoff: time.Minute, pullFailures: map[string]imagePullFailure{"k": {}}}
+	t.Run("context_canceled_keeps_the_streak", func(t *testing.T) {
+		c := &Client{pullBackoff: time.Minute, pullFailures: map[string]imagePullFailure{"k": {streak: 2}}}
 		c.recordPullFailureLocked("k", context.Canceled)
-		if _, ok := c.pullFailures["k"]; ok {
-			t.Fatal("context.Canceled should not be recorded as a failure")
+		if f, ok := c.pullFailures["k"]; !ok || f.streak != 2 || f.err != nil {
+			t.Fatalf("context.Canceled is not a failure and ends no streak: %+v, %v", f, ok)
 		}
 	})
 	t.Run("nil_err_clears", func(t *testing.T) {
@@ -321,7 +321,7 @@ func TestPruneExpiredPullFailuresLocked(t *testing.T) {
 	now := time.Now()
 	t.Run("zero_budget_noop", func(t *testing.T) {
 		failures := map[string]imagePullFailure{"k": {retryAt: now.Add(-time.Hour)}}
-		pruneExpiredPullFailuresLocked(failures, now, 0)
+		pruneExpiredPullFailuresLocked(failures, now, 0, 0)
 		if len(failures) != 1 {
 			t.Fatal("zero budget must not prune")
 		}
@@ -332,7 +332,7 @@ func TestPruneExpiredPullFailuresLocked(t *testing.T) {
 			"b": {retryAt: now.Add(-time.Hour)},
 			"c": {retryAt: now.Add(time.Hour)}, // not expired
 		}
-		pruneExpiredPullFailuresLocked(failures, now, 1)
+		pruneExpiredPullFailuresLocked(failures, now, 0, 1)
 		// Exactly one expired entry removed; the future one stays.
 		if len(failures) != 2 {
 			t.Fatalf("expected one deletion under budget=1, len=%d", len(failures))
