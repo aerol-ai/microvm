@@ -917,6 +917,17 @@ groups:
           description: "{{ $labels.instance }} found a root ConfigMap that held something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote the ConfigMap. If the gateway wrote it back, each node drops every key a root no longer listed signed, and takes the new root's, once its mount holds the new list (up to about 2 minutes). If it could not (aerolvm_gateway_roots{key=\"foreign\"} is above 0: the ConfigMap is immutable, or the gateways may no longer update it), the list stands, and every node that mounts it takes keys any root it lists signed. Find who changed the Secret or the ConfigMap."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
 
+      - alert: SandboxdGatewayRootPublishDenied
+        expr: max by (instance) (aerolvm_gateway_roots{key="denied"}) > 0
+        for: 10m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a gateway may no longer publish the gateways' root"
+          description: "{{ $labels.instance }} has had its root publish refused (401 or 403) for 10 minutes: the gateways' service account may no longer read or update a root ConfigMap. Nodes keep the root they mount, so the cell keeps working. But the gateways no longer check that ConfigMap: a root someone else writes there is not written back, and while the read is refused SandboxdGatewayRootChanged does not see it. Find who changed the gateways' Role or RoleBinding, and put the chart's back."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-publish-denied"
+
       - alert: SandboxdGatewayRootMissing
         expr: aerolvm_gateway_roots{key="pinned"} == 0
         for: 10m
@@ -952,6 +963,17 @@ groups:
           summary: "a node cannot check API token records ({{ $labels.key }})"
           description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+
+      - alert: SandboxdTokenRecordGateNotReady
+        expr: aerolvm_token_record_gate == 0 and on (instance) aerolvm_gateway_roots{key="pinned"} > 0
+        for: 10m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node cannot check API token records: it holds no {{ $labels.key }}"
+          description: "{{ $labels.instance }} pins the gateways' root, but for 10 minutes it has held no {{ $labels.key }} from the gateways' key feed (approval_keys: no live approval key; revoked_list: no signed revoked-token list read since it started). Every API token call on it gets 503 until it reads them, with or without callers to count. This is an outage of the key feed, not a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-gate-not-ready"
 
       - alert: SandboxdSandboxTokensUnchecked
         expr: sum by (instance, key) (increase(aerolvm_sandbox_tokens_unchecked_total[2m])) > 0
