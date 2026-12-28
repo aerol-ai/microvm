@@ -100,7 +100,7 @@ func TestAgentShardCacheRetiresSupersededGenerations(t *testing.T) {
 	a := &Agent{}
 	a.cacheMu.Lock()
 	for i := range 100 {
-		a.storeShardCacheLocked(fmt.Sprintf("16384:%d", i), []Placement{{SandboxID: fmt.Sprintf("sb-%d", i)}})
+		a.storeShardCacheLocked(fmt.Sprintf("16384:%d", i), []Placement{{SandboxID: fmt.Sprintf("sb-%d", i)}}, 0)
 	}
 	entries := len(a.shardCache)
 	_, newestKept := a.shardCache["16384:99"]

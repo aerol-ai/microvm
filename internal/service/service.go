@@ -9788,7 +9788,7 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	audit := s.shouldRunClusterIngressFullGC()
 	if viewHash == s.ingressLastHash.Load() && viewHash != 0 && !audit {
 		s.noteIngressViewResets(viewResets)
-		recordIngressReconcile(reconcileSkipped, time.Since(start), routeCounts, max(maxVersion, seen))
+		recordIngressReconcile(reconcileSkipped, time.Since(start), routeCounts, viewInstalledVersion(maxVersion, seen))
 		SetIngressRouteLag(c.PlacementVersion())
 		return nil
 	}
@@ -9819,7 +9819,7 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	if firstErr == nil {
 		s.ingressLastHash.Store(viewHash)
 		s.noteIngressViewResets(viewResets)
-		recordIngressReconcile(reconcileApplied, time.Since(start), routeCounts, max(maxVersion, seen))
+		recordIngressReconcile(reconcileApplied, time.Since(start), routeCounts, viewInstalledVersion(maxVersion, seen))
 	} else {
 		s.ingressLastHash.Store(0)
 		if audit {
