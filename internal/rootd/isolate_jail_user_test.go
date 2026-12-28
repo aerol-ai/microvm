@@ -3,7 +3,6 @@ package rootd
 import (
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -82,7 +81,11 @@ func TestV8JailUserIsNoLoginUser(t *testing.T) {
 	old := selfExecutable
 	selfExecutable = func() (string, error) { return "/usr/local/bin/aerolvm-rootd", nil }
 	t.Cleanup(func() { selfExecutable = old })
-	gid := strconv.Itoa(os.Getgid())
+	// The agent's socket group: a gid no file above uses. Not this test's
+	// own gid: as gid 1000 (a dev box's first user) that is the login user
+	// ubuntu's group, and the helper then refuses the rows at 1000 as the
+	// socket group's before it gets to the login user (#2383).
+	const gid = "4100"
 
 	for _, tc := range []struct {
 		name    string
