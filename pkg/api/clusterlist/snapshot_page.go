@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -443,4 +444,38 @@ func mergeSnapshotRows(rows []snapshotRow, scoped bool, homes map[string]string)
 		i = j
 	}
 	return out
+}
+
+// SnapshotListPath is the route a peer answers its own snapshot page on
+// (v1's GET /v1/snapshots). A facade that lists snapshots across the cluster
+// asks peers for the same page v1 does.
+const SnapshotListPath = "/v1/snapshots"
+
+// CallerSnapshotPage is one cluster snapshot page for the caller in ctx. A
+// tenant reads its own index entries; the fleet token, which sees every
+// owner's snapshots, reads every owner's. opts.Path defaults to
+// SnapshotListPath; opts.Scoped, Transport and SelfNodeID come from ctx and
+// c. v1's list and Daytona's (#1856) share it, so both page the same way.
+func CallerSnapshotPage(ctx context.Context, c cluster.Client, local []*models.SandboxSnapshot, opts SnapshotPageOptions) SnapshotPage {
+	access, ok := controlplane.AccessFromContext(ctx)
+	scoped := ok && !access.Fleet
+	owner := ""
+	if scoped {
+		owner = strings.TrimSpace(access.Identity.OwnerRef)
+	}
+	if opts.Path == "" {
+		opts.Path = SnapshotListPath
+	}
+	opts.Scoped = scoped
+	opts.Transport = TransportFromCluster(c)
+	opts.SelfNodeID = c.SelfNodeID()
+	return ListSnapshotPage(ctx, local, SnapshotListOptions{
+		SnapshotPageOptions: opts,
+		Index: func(ctx context.Context, after string, window int) ([]cluster.SnapshotIndexEntry, bool, error) {
+			return c.SnapshotIndexPage(ctx, owner, !scoped, after, window)
+		},
+		Peers: func(nodes []string) ([]cluster.Member, []string) {
+			return SnapshotPeers(c, nodes)
+		},
+	})
 }
