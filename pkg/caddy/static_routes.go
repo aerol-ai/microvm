@@ -201,6 +201,13 @@ func (c *Client) HasRouteUpstream(ctx context.Context) bool {
 	return c.hasPluginPath(ctx, routeUpstreamStatusPath)
 }
 
+// RouteUpstreamAnswer is HasRouteUpstream with "no answer" kept apart from
+// "no", as L4RouteAnswer does. The edge audit asks it on a repair and keeps
+// what it knew when Caddy gives no answer.
+func (c *Client) RouteUpstreamAnswer(ctx context.Context) (has, answered bool) {
+	return c.pluginPathAnswer(ctx, routeUpstreamStatusPath)
+}
+
 // HasL4Route reports whether this Caddy has the plugin's layer4 handler,
 // the same way HasRouteUpstream asks for the upstream source. "No" keeps
 // the ingress on the system resolver dial, which the boot probe checks.
