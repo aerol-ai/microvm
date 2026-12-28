@@ -665,7 +665,134 @@ func TestAdvisoryStepsWithoutTimeout(t *testing.T) {
 	}
 }
 
+// An "(advisory)" step reports what the unit tests cannot, such as a test
+// that needs root. It comes after the unit-test step, and a step whose if
+// has no status function runs only when every step before it passed. So a
+// flaky unit test hid both advisory results twice on #2474. Each one starts
+// its if with !cancelled(): it runs after a failed step too, but not on a
+// cancelled run (always() would run it there, on a runner the run no longer
+// wants). And it keeps continue-on-error, so its own failure does not fail
+// the job.
+func TestAdvisoryStepsRunAfterAFailure(t *testing.T) {
+	dir := filepath.Join(repoRoot(t), ".github", "workflows")
+	files, err := filepath.Glob(filepath.Join(dir, "*.yml"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no workflows in %s: %v", dir, err)
+	}
+	advisory := 0
+	for _, f := range files {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, problems, err := advisoryStepsHiddenByAFailure(raw)
+		if err != nil {
+			t.Fatalf("%s: %v", filepath.Base(f), err)
+		}
+		advisory += n
+		for _, p := range problems {
+			t.Errorf("%s: %s", filepath.Base(f), p)
+		}
+	}
+	if advisory == 0 {
+		t.Fatal(`found no step named "(advisory)": the check reads nothing (test.yml has two)`)
+	}
+}
+
+// statusFunc is a status check function in a step's if.
+var statusFunc = regexp.MustCompile(`\b(always|success|failure|cancelled)\(`)
+
+// advisoryStepsHiddenByAFailure counts the steps of a workflow whose name
+// ends in "(advisory)", and names each one that a failed step before it
+// would skip, that a cancelled run would still start, or whose own failure
+// would fail its job. Its if must be !cancelled() alone, or !cancelled() &&
+// a test with no || and no other status function in it.
+func advisoryStepsHiddenByAFailure(raw []byte) (int, []string, error) {
+	var wf struct {
+		Jobs map[string]struct {
+			Steps []struct {
+				Name            string `yaml:"name"`
+				If              string `yaml:"if"`
+				ContinueOnError any    `yaml:"continue-on-error"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(raw, &wf); err != nil {
+		return 0, nil, err
+	}
+	n := 0
+	var problems []string
+	for _, id := range slices.Sorted(maps.Keys(wf.Jobs)) {
+		for i, s := range wf.Jobs[id].Steps {
+			if !strings.HasSuffix(strings.TrimSpace(s.Name), "(advisory)") {
+				continue
+			}
+			n++
+			step := fmt.Sprintf("%s step %d %q", id, i+1, s.Name)
+			cond := strings.Join(strings.Fields(s.If), "")
+			if inner, ok := strings.CutPrefix(cond, "${{"); ok {
+				cond = strings.TrimSuffix(inner, "}}")
+			}
+			rest, ok := strings.CutPrefix(cond, "!cancelled()")
+			switch {
+			case !ok || (rest != "" && !strings.HasPrefix(rest, "&&")):
+				problems = append(problems, step+": its if does not start with !cancelled() &&, so a failed step before it skips it and hides its result: "+s.If)
+			case strings.Contains(rest, "||") || statusFunc.MatchString(rest):
+				problems = append(problems, step+": its if has || or another status function after !cancelled(), so it may run on a cancelled run or be skipped after a failure: "+s.If)
+			}
+			if !workflowValueSet(s.ContinueOnError) {
+				problems = append(problems, step+": it has no continue-on-error, so its own failure fails the job")
+			}
+		}
+	}
+	return n, problems, nil
+}
+
+func TestAdvisoryStepsHiddenByAFailure(t *testing.T) {
+	const keep = "  continue-on-error: true\n"
+	for _, tc := range []struct {
+		name     string
+		steps    string
+		n        int
+		problems int
+	}{
+		{name: "!cancelled() and a group", steps: "- name: a (advisory)\n  if: ${{ !cancelled() && matrix.group == 'rest' }}\n" + keep, n: 1},
+		{name: "!cancelled() alone, bare", steps: "- name: a (advisory)\n  if: '!cancelled()'\n" + keep, n: 1},
+		{name: "spaces inside", steps: "- name: a (advisory)\n  if: ${{  ! cancelled( )  &&  matrix.group == 'rest' }}\n" + keep, n: 1},
+		{name: "continue-on-error by expression", steps: "- name: a (advisory)\n  if: ${{ !cancelled() }}\n  continue-on-error: ${{ matrix.experimental }}\n", n: 1},
+		{name: "only a group: a failure before it skips it", steps: "- name: a (advisory)\n  if: matrix.group == 'rest'\n" + keep, n: 1, problems: 1},
+		{name: "no if", steps: "- name: a (advisory)\n" + keep, n: 1, problems: 1},
+		{name: "always() runs on a cancelled run", steps: "- name: a (advisory)\n  if: ${{ always() && matrix.group == 'rest' }}\n" + keep, n: 1, problems: 1},
+		{name: "always() after !cancelled()", steps: "- name: a (advisory)\n  if: ${{ !cancelled() && always() }}\n" + keep, n: 1, problems: 1},
+		{name: "success() after !cancelled()", steps: "- name: a (advisory)\n  if: ${{ !cancelled() && success() }}\n" + keep, n: 1, problems: 1},
+		{name: "|| right after !cancelled()", steps: "- name: a (advisory)\n  if: ${{ !cancelled() || github.event_name == 'push' }}\n" + keep, n: 1, problems: 1},
+		{name: "|| later", steps: "- name: a (advisory)\n  if: ${{ !cancelled() && matrix.group == 'rest' || github.event_name == 'push' }}\n" + keep, n: 1, problems: 1},
+		{name: "!cancelled() negated", steps: "- name: a (advisory)\n  if: ${{ !(!cancelled()) }}\n" + keep, n: 1, problems: 1},
+		{name: "!cancelled() inside a longer word", steps: "- name: a (advisory)\n  if: ${{ !cancelled()x }}\n" + keep, n: 1, problems: 1},
+		{name: "no continue-on-error: a failure fails the job", steps: "- name: a (advisory)\n  if: ${{ !cancelled() }}\n", n: 1, problems: 1},
+		{name: "continue-on-error false", steps: "- name: a (advisory)\n  if: ${{ !cancelled() }}\n  continue-on-error: false\n", n: 1, problems: 1},
+		{name: "both wrong", steps: "- name: a (advisory)\n  if: matrix.group == 'rest'\n", n: 1, problems: 2},
+		{name: "not named advisory", steps: "- name: Advisory notes\n  run: true\n- name: a\n  if: matrix.group == 'rest'\n"},
+		{name: "two advisory, one hidden", steps: "- name: a (advisory)\n  if: ${{ !cancelled() }}\n" + keep + "- name: b (advisory)\n  if: matrix.group == 'rest'\n" + keep, n: 2, problems: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := "jobs:\n  j:\n    steps:\n" + indentYAML(tc.steps, "      ")
+			n, problems, err := advisoryStepsHiddenByAFailure([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != tc.n || len(problems) != tc.problems {
+				t.Fatalf("advisory %d, problems %q; want %d and %d problems", n, problems, tc.n, tc.problems)
+			}
+		})
+	}
+	if _, _, err := advisoryStepsHiddenByAFailure([]byte("jobs: [")); err == nil {
+		t.Fatal("bad YAML parsed")
+	}
+}
+
 func indentYAML(s, pre string) string {
+
 	lines := strings.SplitAfter(s, "\n")
 	for i, l := range lines {
 		if l != "" {

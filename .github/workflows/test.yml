@@ -460,8 +460,14 @@ jobs:
       # are in the log by 3 minutes, so it names the test: from the test's
       # own alarm, or from go test's SIGQUIT a minute later when a GC
       # stop-the-world keeps the alarm from running.
+      #
+      # Like every "(advisory)" step, it runs even when the unit tests above
+      # failed (!cancelled()), so a flake there does not hide its result.
+      # continue-on-error keeps a failure here from failing the job, and a
+      # cancelled run skips it (integration-tests/safety
+      # TestAdvisoryStepsRunAfterAFailure).
       - name: Confined WASM worker as root (advisory)
-        if: matrix.group == 'rest'
+        if: ${{ !cancelled() && matrix.group == 'rest' }}
         continue-on-error: true
         timeout-minutes: 5
         run: |
@@ -473,9 +479,10 @@ jobs:
       # names through dockerd's embedded resolver, and a pause made as
       # before the fix still does (the control). Root for the iptables
       # block. It pulls busybox and the pause image and needs outbound DNS
-      # from the runner's containers, so it is advisory, not a gate.
+      # from the runner's containers, so it is advisory, not a gate. Like the
+      # step above, it runs even when the unit tests failed.
       - name: Docker DNS on a user-defined network, as root (advisory)
-        if: matrix.group == 'rest'
+        if: ${{ !cancelled() && matrix.group == 'rest' }}
         continue-on-error: true
         timeout-minutes: 6
         run: |
