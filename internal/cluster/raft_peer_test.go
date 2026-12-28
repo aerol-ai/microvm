@@ -442,7 +442,9 @@ func TestRaftPromotedWorkerReachesRaft(t *testing.T) {
 			// The promotion, then a leader change before the node starts.
 			applyOnLeader(t, first, admitCmd(serverTok.ID, promo, JoinRoleServer, keyHash, now+1))
 			waitForAdmittedRole(t, second, promo, JoinRoleServer)
-			if err := first.raft.raft.LeadershipTransfer().Error(); err != nil {
+			// Accept a late win of a transfer raft timed out (#2123).
+			if err := transferAwaitingWin(transferLateWinWait, func() error { return first.raft.raft.LeadershipTransfer().Error() },
+				func() bool { return second.raft.raft.State() == raft.Leader }, t.Logf); err != nil {
 				t.Fatalf("leadership transfer: %v", err)
 			}
 			for deadline := time.Now().Add(15 * time.Second); second.raft.raft.State() != raft.Leader; time.Sleep(20 * time.Millisecond) {
