@@ -133,9 +133,10 @@ func TestAuditFsyncBucketNames(t *testing.T) {
 }
 
 // aerolvm_audit_queue_depth is what waits for the writer, read at scrape
-// time from the sink the Service wired, so it shows a queue behind a write
-// that is stuck on the disk. Closing that sink takes it back to 0, and
-// closing another sink does not.
+// time from the wired sink, so it shows a queue behind a write that is
+// stuck on the disk. Closing that sink takes it back to 0, and closing
+// another sink does not. The sink is a bare one: a Service's sink also
+// gets the boot prune's request, which can join the queue at any time.
 func TestAuditQueueDepthReadsTheWiredSink(t *testing.T) {
 	depth := func() int {
 		t.Helper()
@@ -152,11 +153,11 @@ func TestAuditQueueDepthReadsTheWiredSink(t *testing.T) {
 	prev := activeAuditSink.Load()
 	t.Cleanup(func() { activeAuditSink.Store(prev) })
 
-	svc := &Service{}
-	sink := withAuditLog(t, svc, false, nil)
-	if activeAuditSink.Load() != sink {
-		t.Fatal("the Service did not wire its sink for the gauge")
+	sink, err := newFileAuditSinkFrom(t.TempDir(), fileAuditSinkOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer sink.Close()
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	sink.writeHook = func() {
@@ -166,6 +167,7 @@ func TestAuditQueueDepthReadsTheWiredSink(t *testing.T) {
 		}
 		<-release
 	}
+	activeAuditSink.Store(sink)
 	sink.Emit(SecretAuditEvent{Result: secretAuditResultSuccess})
 	select {
 	case <-entered:
@@ -203,5 +205,21 @@ func TestAuditQueueDepthReadsTheWiredSink(t *testing.T) {
 	}
 	if got := depth(); got != 0 {
 		t.Errorf("depth with no sink = %d, want 0", got)
+	}
+}
+
+// The Service wires the sink it opens for the gauge, and closing it
+// unwires it.
+func TestServiceWiresItsAuditSinkForTheQueueGauge(t *testing.T) {
+	prev := activeAuditSink.Load()
+	t.Cleanup(func() { activeAuditSink.Store(prev) })
+	svc := &Service{}
+	sink := withAuditLog(t, svc, false, nil)
+	if activeAuditSink.Load() != sink {
+		t.Fatal("the Service did not wire its sink for the gauge")
+	}
+	svc.CloseSecretAuditSink()
+	if activeAuditSink.Load() != nil {
+		t.Error("the Service's closed sink is still wired")
 	}
 }
