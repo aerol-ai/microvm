@@ -39,9 +39,10 @@ type Sources struct {
 var HostSources = Sources{Host: HostPath, Upstream: SystemdUpstreamPath}
 
 // Fallback is what a sandbox gets when the host names no usable resolver.
-const Fallback = "nameserver " + fallbackNameserver + "\n"
+const Fallback = "nameserver " + FallbackNameserver + "\n"
 
-const fallbackNameserver = "8.8.8.8"
+// FallbackNameserver is the one server in Fallback.
+const FallbackNameserver = "8.8.8.8"
 
 // Config is a sandbox's resolver settings: what Render writes, in the
 // order Generate has always written it. The root helper takes these as
@@ -149,22 +150,33 @@ func Read(src Sources) (Config, Report, error) {
 		}
 	}
 	c := Config{Search: f.search, Options: f.options}
+	kept, left := Filter(f.servers)
+	c.Nameservers, dropped = kept, append(dropped, left...)
+	if len(c.Nameservers) == 0 {
+		c.Nameservers = []string{FallbackNameserver}
+		return c, Report{Dropped: dropped, Fallback: true}, nil
+	}
+	return c, Report{From: from, Dropped: dropped}, nil
+}
+
+// Filter splits servers into the ones a sandbox can use and the ones Read
+// leaves out (see Report.Dropped), each in order and as text (an
+// IPv4-mapped one as IPv4). Docker's daemon.json servers go through it
+// too (pkg/docker), so every source gets the same rule.
+func Filter(servers []netip.Addr) (kept, dropped []string) {
 	// Read at each call, not once: the node's extra floor is set at start
 	// (pkg/daemon configureEgressRanges), after this package is loaded.
 	floor := egresspolicy.WithFixedFloor(nil)
-	for _, a := range f.servers {
+	for _, a := range servers {
+		a = a.Unmap()
 		onFloor := slices.ContainsFunc(floor, func(p netip.Prefix) bool { return p.Contains(a) })
 		if a.Is4() && !a.IsLoopback() && !a.IsUnspecified() && !onFloor {
-			c.Nameservers = append(c.Nameservers, a.String())
+			kept = append(kept, a.String())
 		} else {
 			dropped = append(dropped, a.String())
 		}
 	}
-	if len(c.Nameservers) == 0 {
-		c.Nameservers = []string{fallbackNameserver}
-		return c, Report{Dropped: dropped, Fallback: true}, nil
-	}
-	return c, Report{From: from, Dropped: dropped}, nil
+	return kept, dropped
 }
 
 // hostFile is one resolv.conf as read: every nameserver that parses as an

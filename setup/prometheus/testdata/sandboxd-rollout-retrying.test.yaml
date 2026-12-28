@@ -1,0 +1,97 @@
+# promtool unit tests for SandboxdRolloutRetrying (sandboxd-alerts.yml,
+# #2385), on the setup rules and on the chart's copy
+# (TestRolloutRetryingAlertFires). The operator's retry count of its
+# failed rollout pages from the third retry and keeps paging across a
+# failed scrape and an operator restart. Two retries and a rollout that
+# then finishes never page.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Retries 1, 2 and 3 at 5, 12 and 25 minutes. The old operator pod's
+  # series ends at 35 minutes (a restart); the new pod's starts at 41
+  # minutes with the count from status.rolloutRetry.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_operator_rollout_retries{aerolcluster_namespace="aerolvm",aerolcluster="prod",namespace="aerolvm",pod="operator-a"}'
+        values: '0x4 1x6 2x12 3x10 stale'
+      - series: 'aerolvm_operator_rollout_retries{aerolcluster_namespace="aerolvm",aerolcluster="prod",namespace="aerolvm",pod="operator-b"}'
+        values: '_x40 3x30'
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: SandboxdRolloutRetrying
+        exp_alerts: []
+      - eval_time: 27m
+        alertname: SandboxdRolloutRetrying
+        exp_alerts: &firing
+          - exp_labels:
+              severity: critical
+              component: rollout
+              aerolcluster_namespace: aerolvm
+              aerolcluster: prod
+            exp_annotations:
+              summary: "the operator keeps retrying a failed rollout"
+              description: "The operator of AerolCluster aerolvm/prod has retried its failed rollout 3 times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout, and status.rolloutRetry, which says when the next try is; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs; this alert then ends about 10 minutes later."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#rollout-retrying"
+      # The restart's gap: still firing, so no second page.
+      - eval_time: 38m
+        alertname: SandboxdRolloutRetrying
+        exp_alerts: *firing
+      - eval_time: 60m
+        alertname: SandboxdRolloutRetrying
+        exp_alerts: *firing
+
+  # Two retries, then the rollout finishes: the operator drops the series.
+  # The third case: three retries, then it finishes; the alert ends once
+  # the window has passed.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_operator_rollout_retries{aerolcluster_namespace="aerolvm",aerolcluster="two",namespace="aerolvm",pod="operator-a"}'
+        values: '0x4 1x6 2x12 stale'
+      - series: 'aerolvm_operator_rollout_retries{aerolcluster_namespace="aerolvm",aerolcluster="three",namespace="aerolvm",pod="operator-a"}'
+        values: '0x4 1x6 2x12 3x10 stale'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: SandboxdRolloutRetrying
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: rollout
+              aerolcluster_namespace: aerolvm
+              aerolcluster: three
+            exp_annotations:
+              summary: "the operator keeps retrying a failed rollout"
+              description: "The operator of AerolCluster aerolvm/three has retried its failed rollout 3 times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout, and status.rolloutRetry, which says when the next try is; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs; this alert then ends about 10 minutes later."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#rollout-retrying"
+      - eval_time: 50m
+        alertname: SandboxdRolloutRetrying
+        exp_alerts: []
+
+  # The runbook's "To hold it": retry 3 at 25 minutes, then at 36 minutes
+  # a person's stop or retryFailed false. The rollout has not finished,
+  # but no retry is to come, so the operator drops the series
+  # (publishRolloutRetries) while status.rolloutRetry keeps the count. The
+  # alert still fires while the 10-minute window holds the last 3 (35
+  # minutes), and has ended by 46 minutes: about 10 minutes after the hold.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_operator_rollout_retries{aerolcluster_namespace="aerolvm",aerolcluster="held",namespace="aerolvm",pod="operator-a"}'
+        values: '0x4 1x6 2x12 3x10 stale'
+    alert_rule_test:
+      - eval_time: 44m
+        alertname: SandboxdRolloutRetrying
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: rollout
+              aerolcluster_namespace: aerolvm
+              aerolcluster: held
+            exp_annotations:
+              summary: "the operator keeps retrying a failed rollout"
+              description: "The operator of AerolCluster aerolvm/held has retried its failed rollout 3 times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout, and status.rolloutRetry, which says when the next try is; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs; this alert then ends about 10 minutes later."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#rollout-retrying"
+      - eval_time: 46m
+        alertname: SandboxdRolloutRetrying
+        exp_alerts: []

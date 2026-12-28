@@ -36,6 +36,8 @@ import (
 // FAKE_SAVE_FAILS. Exec runs crictl inspecti in a node, which fails for
 // the node named in FAKE_NODE_LACKS. Asked for the image's ID, a node
 // gives FAKE_PRELOADED, or nothing when unset or it is FAKE_NODE_STALE.
+// Checked with -q, each node fails its first FAKE_LISTS_AFTER checks, as
+// a CRI that has not yet handled containerd's ImageCreate event does.
 const fakeKindDocker = `#!/bin/sh
 s="$FAKE_STATE"
 printf 'docker %s\n' "$*" >> "$s/calls"
@@ -81,11 +83,20 @@ save)
   echo "$out" > "$s/archive"
   exit 0 ;;
 exec)
-  [ "$2" = "${FAKE_NODE_LACKS:-}" ] && { echo "no such image" >&2; exit 1; }
+  for a; do ref="$a"; done
+  [ "$2" = "${FAKE_NODE_LACKS:-}" ] && { echo "level=fatal msg=\"no such image \\\"$ref\\\" present\"" >&2; exit 1; }
   case "$*" in *go-template*)
     if [ -z "${FAKE_PRELOADED:-}" ] || [ "$2" = "${FAKE_NODE_STALE:-}" ]; then echo "no such image" >&2; exit 1; fi
-    echo "$FAKE_PRELOADED" ;;
+    echo "$FAKE_PRELOADED"
+    exit 0 ;;
   esac
+  n=$(( $(cat "$s/checks-$2" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$s/checks-$2"
+  if [ "$n" -le "${FAKE_LISTS_AFTER:-0}" ]; then
+    echo "level=fatal msg=\"no such image \\\"$ref\\\" present\" (check $n)" >&2
+    exit 1
+  fi
+  echo '{"status": {"id": "'"$FAKE_ID"'"}}'
   exit 0 ;;
 esac
 exit 4
@@ -261,9 +272,26 @@ func TestKindLoadImageLoadsTheNodesPlatformOrStops(t *testing.T) {
 		{name: "a failed kind load stops, with kind's own words", image: busybox, have: true, env: []string{"FAKE_KIND_LOAD_FAILS=content digest sha256:abc: not found"}, wantAsked: both,
 			wantCode: 1, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true,
 			wantErr: []string{"could not load " + busybox + " into kind cluster podmode: kind load image-archive failed:", "ctr: content digest sha256:abc: not found"}},
-		{name: "a node that does not list the image stops", image: busybox, have: true, env: []string{"FAKE_NODE_LACKS=podmode-worker"}, wantAsked: both,
-			wantCode: 1, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both,
-			wantErr: []string{"node podmode-worker does not list it after the load (crictl inspecti)"}},
+		// The CRI lists an image only once it has handled containerd's
+		// ImageCreate event, which can come after kind load returns: the
+		// kubernetes job failed on a check made at once (run 52174024174).
+		{name: "a node whose CRI lists it 2s late: it waits, then goes on", image: curl, wantPulls: 1, env: []string{"FAKE_LISTS_AFTER=2"},
+			wantSave: "docker save --platform linux/amd64 " + curl, wantLoad: true,
+			wantVerify: append(slices.Repeat(both[:1], 3), slices.Repeat(both[1:], 3)...), wantSleeps: slices.Repeat([]string{"1"}, 4),
+			wantErr: []string{"node podmode-control-plane listed " + curl + " 2s after the load", "node podmode-worker listed " + curl + " 2s after the load",
+				"loaded " + curl + " (linux/amd64) into podmode"}},
+		{name: "a node that never lists the image stops after 30s, with crictl's words", image: busybox, have: true, env: []string{"FAKE_NODE_LACKS=podmode-worker"}, wantAsked: both,
+			wantCode: 1, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true,
+			wantVerify: append(both[:1:1], slices.Repeat(both[1:], 31)...), wantSleeps: slices.Repeat([]string{"1"}, 30),
+			wantErr: []string{`node podmode-worker does not list it 30s after the load (crictl inspecti): level=fatal msg="no such image \"` + busybox + `\" present"`,
+				"the node would pull it from the internet instead, so this stops here"}},
+		{name: "AEROL_KIND_LIST_WAIT sets the wait", image: busybox, have: true, env: []string{"FAKE_NODE_LACKS=podmode-worker", "AEROL_KIND_LIST_WAIT=3"}, wantAsked: both,
+			wantCode: 1, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true,
+			wantVerify: append(both[:1:1], slices.Repeat(both[1:], 4)...), wantSleeps: slices.Repeat([]string{"1"}, 3),
+			wantErr: []string{"node podmode-worker does not list it 3s after the load (crictl inspecti)"}},
+		{name: "AEROL_KIND_LIST_WAIT=0 checks once", image: busybox, have: true, env: []string{"FAKE_LISTS_AFTER=1", "AEROL_KIND_LIST_WAIT=0"}, wantAsked: both,
+			wantCode: 1, wantSave: "docker save --platform linux/amd64 " + busybox, wantLoad: true, wantVerify: both[:1],
+			wantErr: []string{"node podmode-control-plane does not list it 0s after the load (crictl inspecti): level=fatal", "(check 1)"}},
 		{name: "a cluster kind does not know stops before docker", image: busybox, have: true, env: []string{"FAKE_CLUSTER=other"},
 			wantCode: 1, wantErr: []string{"could not load " + busybox + " into kind cluster podmode: kind lists no nodes for it"}},
 		{name: "an architecture kind has no node for stops", image: busybox, have: true, env: []string{"FAKE_ARCH=s390x"},
@@ -369,6 +397,14 @@ func TestKindLoadImageRefusesBadArguments(t *testing.T) {
 		r := runKindLoadImage(t, args, nil)
 		if r.code != 2 || len(r.calls) != 0 || !strings.Contains(r.errOut, "usage: kind-load-image.sh <kind cluster> <image>") {
 			t.Errorf("%q: exit %d, calls %q, stderr %q; want exit 2, no call, the usage", args, r.code, r.calls, r.errOut)
+		}
+	}
+	// A wait bash cannot count to (08 reads as octal) or one that would
+	// hold a run for hours.
+	for _, wait := range []string{"x", "-1", "1.5", "08", "10000", "3 "} {
+		r := runKindLoadImage(t, []string{"podmode", "mirror.gcr.io/curlimages/curl:8.11.1"}, nil, "AEROL_KIND_LIST_WAIT="+wait)
+		if r.code != 2 || len(r.calls) != 0 || !strings.Contains(r.errOut, "AEROL_KIND_LIST_WAIT is a number of seconds, not "+wait) {
+			t.Errorf("AEROL_KIND_LIST_WAIT=%q: exit %d, calls %q, stderr %q; want exit 2, no call, why", wait, r.code, r.calls, r.errOut)
 		}
 	}
 }

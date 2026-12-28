@@ -1550,6 +1550,34 @@ A server cannot check names, and answers `501`, in these cases:
 - Its sandbox network bridge carries IPv6.
 - Its host firewall drops the traffic the filter service redirects. The filter service tests for this itself when it starts.
 
+### Docker's sandbox network
+
+| Setting | What it does | Default |
+|---|---|---|
+| `SB_DOCKER_NETWORK` | The Docker network that Docker sandboxes join. `bridge` is Docker's default bridge (`docker0`). Any other name is a network you made with `docker network create`. `host` puts sandboxes on the server's own network, with no isolation. | `bridge` |
+
+On a network you made, Docker answers a sandbox's name lookups itself, at `127.0.0.11`. AerolVM gives each sandbox on that network its own DNS servers. Docker then sends each lookup from the sandbox's own address, so the sandbox's rules cover its lookups too. A sandbox with `networkBlockAll` cannot look up names. A sandbox with a list of website names has its lookups checked by the filter service. Names of other containers on the network still resolve.
+
+AerolVM sets these servers when it creates a sandbox, and Docker cannot change them later. A sandbox that an older AerolVM version created keeps Docker's old behavior, where Docker may send its lookups from the server itself, until you delete it and create it again.
+
+The sandbox's DNS servers come from the first of these that names one:
+
+1. The `dns` list in `/etc/docker/daemon.json`. AerolVM reads it once, when it starts. After you change it, restart dockerd (it reads the file only at start) and then sandboxd.
+2. The server's `/etc/resolv.conf`, read at each create. On a server that uses systemd-resolved, its list of upstream servers in `/run/systemd/resolve/resolv.conf`.
+3. `8.8.8.8`, the same as on the default bridge.
+
+Servers a sandbox cannot reach are left out: loopback addresses, IPv6 addresses and cloud metadata addresses (GCP's and Azure's resolvers are among them). So sandboxes get `8.8.8.8` on a server whose only resolvers are left out: one whose only resolver is on loopback, such as a local dnsmasq; a GCP or Azure server that uses its cloud's resolver; or one whose only resolvers are IPv6. Names only those resolvers know, such as a cloud's private zones, then do not resolve. On a network with no route to public DNS, no names resolve. To fix this, put servers the sandboxes may reach in the `dns` list:
+
+```json
+{
+  "dns": ["10.0.0.2"]
+}
+```
+
+AerolVM does not read dockerd's `--dns` flag, a file given with `--config-file`, or the config file of Docker in rootless mode. On a server that sets its servers in one of those, sandboxes on your network get the servers in `/etc/resolv.conf`, not those. Set the servers in `/etc/docker/daemon.json` or in `/etc/resolv.conf` instead.
+
+When it starts, sandboxd logs which servers these sandboxes get and where they came from, in a line that starts with `sandbox DNS:`. If `/etc/docker/daemon.json` cannot be read or is not valid JSON, sandboxd logs that, uses `/etc/resolv.conf` instead and keeps running.
+
 ### Private networks
 
 A deployment may have no route to the internet, such as a bank's private cloud. The operator can describe that network in one file, `/etc/sandboxd/egress-policy.yaml`, set through `SB_EGRESS_OPERATOR_FILE`. Every setting in it is optional. Without the file, nothing changes.

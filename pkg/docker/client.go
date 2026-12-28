@@ -25,6 +25,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/pool/dockerpool"
 	sbruntime "github.com/aerol-ai/microvm/internal/runtime"
 	"github.com/aerol-ai/microvm/internal/runtime/allowedports"
+	"github.com/aerol-ai/microvm/internal/runtime/resolvconf"
 	"github.com/aerol-ai/microvm/pkg/docker/netrules"
 	"github.com/aerol-ai/microvm/pkg/gvisorpids"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -89,6 +90,9 @@ type Client struct {
 	// starts for itself when the pool has no slot for it
 	// (netns_pause_on_demand.go).
 	pauseImage string
+	// dns is the DNS servers a container that owns a sandbox's network
+	// namespace gets on a user-defined SB_DOCKER_NETWORK (sandbox_dns.go).
+	dns        sandboxDNS
 	parkDiskGB int
 	imageIDs   *imageIDCache
 	// Mirror configuration: zero value disables rewriting and the pull
@@ -167,6 +171,7 @@ func New(logger *slog.Logger, cfg config.Config, rules *netrules.Manager) (*Clie
 		pullFailures:       make(map[string]imagePullFailure),
 		parkDiskGB:         models.DefaultDiskGB,
 		imageIDs:           newImageIDCache(imageIDCacheTTL),
+		dns:                newSandboxDNS(logger, cfg.DockerNetwork, dockerDaemonConfigPath, resolvconf.HostSources),
 	}, nil
 }
 
@@ -689,6 +694,9 @@ func (c *Client) Create(ctx context.Context, req models.CreateSandboxRequest, sa
 	if !netnsAdopted {
 		c.publishToolboxLoopback(createRequest, hostConfig)
 		setSandboxIPv6Off(hostConfig, c.network)
+		// Docker refuses Dns on a container: workload; the pause or slot
+		// it joins got it (createNetnsPause).
+		c.setSandboxDNS(hostConfig)
 	}
 
 	// Only set HostConfig.Runtime when we actually need to override the
@@ -2034,6 +2042,8 @@ type containerInspect struct {
 		Binds       []string          `json:"Binds"`
 		NetworkMode string            `json:"NetworkMode"`
 		Sysctls     map[string]string `json:"Sysctls"`
+		// Dns is the server list the create set (setSandboxDNS).
+		Dns []string `json:"Dns"`
 		// PortBindings is what the create asked Docker to publish; the
 		// live host ports are in NetworkSettings.Ports.
 		PortBindings map[string][]portBinding `json:"PortBindings"`

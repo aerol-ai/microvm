@@ -30,9 +30,13 @@ import (
 //
 // A node that pins no root checks nothing and takes nothing: no entry, no
 // revoked list, no cloud-identity key entry. It never falls back to the
-// data ring. Only the gateways' account may update the ConfigMaps (one in
-// the gateways' namespace, one in the workers'), and the orchestrator,
-// which Aerol runs, has no access to the customer's cluster.
+// data ring. The chart lets the gateways' account read and update the
+// ConfigMaps (one in the gateways' namespace, one in the workers'). The
+// operator's account may update them too: its Role covers every ConfigMap
+// in both namespaces. A worker's account may not, and the orchestrator,
+// which Aerol runs, has no access to the customer's cluster. A signer
+// gateway writes its root back over anything else it finds there, and
+// that pages (SandboxdGatewayRootChanged).
 
 var (
 	// gatewayRootsGauge is aerolvm_gateway_roots{key="pinned"}: how many

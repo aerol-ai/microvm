@@ -814,6 +814,15 @@ cluster:
   # The AerolVM release the cluster runs. Empty: the chart's appVersion.
   # Changing it upgrades the cluster in order; setting it back rolls back.
   version: ""
+  # What the operator does when its rollout to version fails. A rollout a
+  # person stopped (aerolvm upgrade stop) always stays stopped.
+  upgrade:
+    # true: retry a failed rollout after 1 minute, then 2, 4 and so on, up
+    # to 30 minutes between tries, with no limit on how many. false: leave
+    # it failed until a person restarts it, with
+    #   kubectl annotate aerolcluster <name> aerolvm.io/restart-rollout=<id>
+    # (the id is in status.rollout), or sets version back.
+    retryFailed: true
   # This cluster's number, 1 to 255, in every new sandbox ID (C12).
   cell: 1
   # This cell as one of several (C16; docs: Many cells). The SDKs reach a
@@ -1012,13 +1021,14 @@ cluster:
       # The version's upgrade_from_min, from its release.json: the oldest
       # release its servers run beside. An upgrade here moves the servers
       # only, and the leader refuses one while a gateway or worker runs an
-      # older release. Empty here, the published chart of each release after
-      # v0.8.0 uses its own release's value (a Chart.yaml annotation
+      # older release. Empty here, the published chart of each release from
+      # v0.8.0 on uses its own release's value (a Chart.yaml annotation
       # release.yml writes) when cluster.version is empty or that release.
       # Set here too, the later of the two is used then. Set it yourself
-      # for v0.8.0's chart or an older one, for a chart from a checkout, or
-      # when cluster.version names another release. Remove a floor you set
-      # by hand when you move to a chart after v0.8.0.
+      # only when cluster.version names another release, or for a chart
+      # from a checkout, which carries no value.
+      # Remove a floor you set by hand once you no longer need it:
+      # --reuse-values keeps it.
       # Empty, no upgrade starts, and a Warning event says why.
       upgradeFromMin: ""
       # A trial cell: one server, with caps on the sandbox placements and

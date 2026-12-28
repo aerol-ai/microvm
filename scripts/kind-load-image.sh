@@ -13,9 +13,10 @@
 #
 # So this exports the node's platform only (docker save --platform, from
 # Docker 28), loads that archive (kind load image-archive), and checks
-# that each node lists the image (crictl inspecti). If any of these fails,
-# it says which and exits 1, and the caller stops. Nothing falls back to a
-# pull on the node.
+# that each node lists the image (crictl inspecti), for up to
+# AEROL_KIND_LIST_WAIT seconds (default 30) after the load. If any of
+# these fails, it says which and exits 1, and the caller stops. Nothing
+# falls back to a pull on the node.
 #
 # The nodes are kind's own: an HA cluster's load balancer (a haproxy
 # container, label io.x-k8s.kind.role=external-load-balancer) is not one,
@@ -38,6 +39,11 @@ me=kind-load-image.sh
 cluster="${1:-}" image="${2:-}"
 if [[ $# != 2 || -z "$cluster" || -z "$image" || "$image" == *[[:space:]]* ]]; then
   echo "$me: usage: $me <kind cluster> <image>" >&2
+  exit 2
+fi
+list_wait="${AEROL_KIND_LIST_WAIT:-30}"
+if [[ ! "$list_wait" =~ ^(0|[1-9][0-9]{0,3})$ ]]; then
+  echo "$me: AEROL_KIND_LIST_WAIT is a number of seconds, not $list_wait" >&2
   exit 2
 fi
 fail() {
@@ -112,8 +118,23 @@ else
 fi
 out="$(kind load image-archive --name "$cluster" "$archive" 2>&1)" ||
   fail "kind load image-archive failed: $(tail_of "$out")"
+# Each node's CRI must list the image: the kubelet asks the CRI before it
+# would pull. kind load returns once containerd holds the image, and the
+# CRI learns of it after that, from containerd's ImageCreate event. One
+# loop handles those events in turn, with task exits, and tries a failed
+# one again 1s later. So a check made at once can miss an image the node
+# holds: the kubernetes job stopped on that in 3 of 34 runs (run
+# 52174024174), and in a test 2 of 384 such checks said "no such image"
+# while ctr listed it; crictl listed it 0.2s later. So each node gets
+# list_wait checks a second apart, and the last one's error is shown.
 for node in $nodes; do
-  docker exec "$node" crictl inspecti -q "$image" >/dev/null 2>&1 ||
-    fail "node $node does not list it after the load (crictl inspecti)"
+  waited=0
+  until out="$(docker exec "$node" crictl inspecti -q "$image" 2>&1)"; do
+    ((waited < list_wait)) ||
+      fail "node $node does not list it ${list_wait}s after the load (crictl inspecti): $(tail_of "$out")"
+    sleep 1
+    waited=$((waited + 1))
+  done
+  ((waited == 0)) || echo "$me: node $node listed $image ${waited}s after the load" >&2
 done
 echo "$me: loaded $image ($platform) into $cluster" >&2

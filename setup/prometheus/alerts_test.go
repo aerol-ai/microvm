@@ -238,6 +238,8 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdGatewayRootMissing":    "critical",
 		"SandboxdTokenRecordRefused":    "critical",
 		"SandboxdTokenRecordsUnchecked": "critical",
+		// Sandbox tokens a node could not check: 503, not 401.
+		"SandboxdSandboxTokensUnchecked": "critical",
 		// The approved identity file on a remote cell's data nodes (#2168).
 		"SandboxdIdentityApprovalRefused":     "critical",
 		"SandboxdIdentityWaiting":             "warning",

@@ -1682,12 +1682,13 @@ with the `aerolvm.io/accept-data-ring` annotation the condition gives.
 
 `SandboxdGatewaySignerNotReady`: in a remote cell, the gateways sign
 sandbox tokens with keys they keep in one Kubernetes Secret,
-`<cluster name>-gateway-signer`. Only the gateways' service account may
-read or change it. This gateway has not been ready for 10 minutes (a
-gateway that can read the Secret but not write it still signs, yet is not
-ready). Workers ask
-another gateway, and tokens made before keep working. If every gateway
-shows this, no new sandbox token can be made in the cell.
+`<cluster name>-gateway-signer`. The gateways' service account may
+read and change it, and so may the operator's, whose Role covers every
+Secret in that namespace; workers may not. This gateway has not been
+ready for 10 minutes (a gateway that can read the Secret but not write it
+still signs, yet is not ready). Workers ask another gateway, and tokens
+made before keep working. If every gateway shows this, no new sandbox
+token can be made in the cell.
 
 The gateway's `/health` shows why in `gateway_signer`:
 
@@ -1830,18 +1831,20 @@ worker cannot sign a key that another node takes.
 The gateways write the root's public half to the ConfigMap
 `<cluster name>-gateway-root`, under the key `roots`. The chart makes it in
 two namespaces: the gateways' and the workers' (`cluster.workerNamespace`),
-since a pod can mount only a ConfigMap of its own namespace. Only the
-gateways' service account may change it: the chart's Role gives it get and
-update on that one name in each namespace. Every gateway and worker mounts
-it read-only at `/etc/aerolvm/gateway-root` and takes only keys that a root
-it lists signed. A node that finds no root takes no key. It never falls
-back to anything else.
+since a pod can mount only a ConfigMap of its own namespace. The chart's
+Role for the gateways gives their service account get and update on that
+one name in each namespace. The operator's service account may change it
+too: its Role covers every ConfigMap in both namespaces. A worker's account
+may not. Every gateway and worker mounts it read-only at
+`/etc/aerolvm/gateway-root` and takes only keys that a root it lists
+signed. A node that finds no root takes no key. It never falls back to
+anything else.
 
-The chart gives no one else a right to write it. But anyone your cluster
-lets update ConfigMaps in either namespace (a cluster admin, a CI account
-bound to `edit`) can write it too, and so can add a root of their own:
-nodes then take keys that root signed, until the gateways write theirs
-back. Keep that list short.
+Beyond those two, the chart gives no one a right to write it. But anyone
+your cluster lets update ConfigMaps in either namespace (a cluster admin,
+a CI account bound to `edit`) can write it too, and so can add a root of
+their own: nodes then take keys that root signed, until the gateways write
+theirs back. Keep that list short.
 
 The gateways write exactly one root, the Secret's. If the ConfigMap holds
 anything else (another root added, an old root, text that does not read,
@@ -1854,8 +1857,10 @@ is fixed.
 **A new install.** The chart makes the ConfigMap empty, so pods start, but
 they hold no root yet. The first gateway pass writes it within 30 seconds
 of a gateway being ready. kubelet then updates each pod's mount, which
-takes up to about 2 minutes. Until then, sandbox tokens and cloud-identity
-tokens the gateways signed do not work on that node. Each such node logs
+takes up to about 2 minutes. Until then, the node cannot check the tokens
+the gateways signed. A call with a sandbox token or an API token gets 503
+with Retry-After there, never the 401 of a bad token, and a sandbox's
+cloud-identity token is pushed late. Each such node logs
 `gateway root: no gateway root yet` at info level. That is not an error,
 and [Gateway root missing](#gateway-root-missing) waits 10 minutes, so a new
 install does not page. A root that does not match counts as `unverified`
@@ -1900,7 +1905,11 @@ Every gateway and worker restarts without the root mount. While it is off,
 the workers take no gateway key at all, so **every token the gateways
 signed stops working on the workers**: sandbox tokens, cloud-identity
 tokens, and API tokens a worker checks. Nothing a gateway signs works on a
-worker again until you set it back to `true`. The gateways keep checking
+worker again until you set it back to `true`. A call with a sandbox token
+or an API token gets 503 there, since the worker cannot check it, so
+[Sandbox tokens unchecked](#sandbox-tokens-unchecked) and
+[Token records unchecked](#token-records-unchecked) fire while callers
+keep trying: expected while the pin is off. The gateways keep checking
 their own keys with the root in their Secret.
 
 1. Turn the pin off, as above.
@@ -1965,8 +1974,11 @@ in both namespaces. Each must hold one key, `roots`, with one line:
 `SandboxdGatewayRootMissing`: a gateway or worker of a remote cell has had
 no gateway root for 10 minutes. Its mount of the root ConfigMap is empty or
 does not read. It takes no gateway key, so sandbox tokens and
-cloud-identity tokens fail on it. A new install waits only a few minutes
-([Gateway root](#gateway-root)), so this is not that.
+cloud-identity tokens fail on it: a call with a sandbox token gets 503
+with Retry-After ([Sandbox tokens unchecked](#sandbox-tokens-unchecked)),
+and no sandbox on it gets a new cloud-identity token. A new
+install waits only a few minutes ([Gateway root](#gateway-root)), so this
+is not that.
 
 1. Check that a gateway is ready
    ([Gateway signer not ready](#gateway-signer-not-ready)): only a gateway
@@ -2063,6 +2075,30 @@ stop working: make new ones.
    block that.
 3. It clears on the node's next read (every minute, and on a lookup at
    most every 5 s) once a gateway answers. No restart is needed.
+
+### Sandbox tokens unchecked
+
+`SandboxdSandboxTokensUnchecked`: a gateway or worker of a remote cell has
+kept answering sandbox tokens with 503 for five minutes, with no gap of 2
+minutes or more, because it holds no live gateway key to check them with
+(`aerolvm_sandbox_tokens_unchecked_total{key="no_keys"}`). The token may
+be good, so the node never answers with the 401 of a bad one. This covers
+the API (the v1 toolbox, and the Daytona, E2B and Runloop facades, which
+then refuse a sandbox token anyway) and a token-gated public URL. A token
+the node can tell is bad with no key (malformed, or a key id no gateway
+uses) still gets 401. Once the node holds a key, a token that key does not
+check gets 401 again.
+
+Like [Token records unchecked](#token-records-unchecked), a new cell's
+workers answer 503 until the kubelet refreshes their mount of the root
+ConfigMap (up to about 2 minutes), and that burst does not page. When the
+alert fires, the node pins no root
+([Gateway root missing](#gateway-root-missing) pages for that after 10
+minutes), or it pins the root but the gateways' key feed does not reach
+it. Follow the steps of [Token records unchecked](#token-records-unchecked):
+the same feed carries the sandbox token keys and the approval keys. It
+clears on the node's next read once a gateway answers. No restart is
+needed.
 
 ### Approve a sign-in change
 

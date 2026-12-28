@@ -35,10 +35,11 @@ import (
 //
 // Only the leader proposes the op, and the forward path refuses it like the
 // share ops (isCutoffShareOp), so no worker and no raw forward can send
-// either form. Nothing calls RegisterCutoffRows or KeepCutoffCopy yet: the
-// worker's route comes with the worker side, and the keep's with the
-// cell-generation lane's `aerolvm unplaced keep`. So no cell proposes the
-// op until then.
+// either form. The keep runs today: an admin's `aerolvm unplaced keep` of a
+// held copy reaches KeepCutoffCopy through DecideUnplaced (keepHeldCopy,
+// unplaced_decide.go). Nothing calls RegisterCutoffRows yet: the worker's
+// route comes with the worker side, so no cell proposes the rows form
+// until then.
 
 const (
 	// opRegisterCutoff is a placeholder op code: like the gate below it

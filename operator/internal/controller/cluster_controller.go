@@ -186,6 +186,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			r.forgetSubCA(req.NamespacedName)
 			r.forgetEnrollment(req.NamespacedName)
 			r.forgetCredential(req.NamespacedName)
+			forgetRolloutRetries(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -194,6 +195,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.forgetSubCA(req.NamespacedName)
 		r.forgetEnrollment(req.NamespacedName)
 		r.forgetCredential(req.NamespacedName)
+		forgetRolloutRetries(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
 	// The shared-ring record as stored, before this pass changes it: a

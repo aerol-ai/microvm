@@ -133,6 +133,17 @@ const (
 // same number, and a test there keeps the two equal.
 const ScopeFSMOpsVersion = 32
 
+// OperatorVersionFSMOpsVersion is the active cluster version (its FSM op
+// number) from which a cell records the customer's operator's release
+// (ClusterUpgradeOperatorPath) and refuses a data-plane rollout too far
+// past it. Below it the cell answers the report with
+// ErrCodeClusterVersion and refuses no rollout for the operator. So the
+// operator sends nothing while the rollout read shows an active version
+// under it, and sends on its first read at or above it.
+// internal/cluster's operatorSkewFSMOpsVersion is the same number, and a
+// test there keeps the two equal.
+const OperatorVersionFSMOpsVersion = 33
+
 // ErrorResponse is the body of every refusal on these routes.
 type ErrorResponse struct {
 	Error  string `json:"error"`

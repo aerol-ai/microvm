@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/identity"
 	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -42,6 +44,14 @@ var (
 // sandboxTokenNow is the clock tokens are issued and checked with; tests
 // replace it.
 var sandboxTokenNow = time.Now
+
+// sandboxTokensUnchecked is aerolvm_sandbox_tokens_unchecked_total{key}:
+// sandbox tokens a remote data node could not check, each answered 503.
+// The only reason is no_keys, the word an API token record gets in the
+// same window (aerolvm_token_record_refused_total). It counts every
+// check: on the API, at a token-gated port, and a worker's check of a
+// token a gateway signed for it.
+var sandboxTokensUnchecked = expvar.NewMap("aerolvm_sandbox_tokens_unchecked_total")
 
 // sandboxTokenMaxTTL is the configured cap, or the default when a Service
 // was built without Load (tests).
@@ -228,14 +238,30 @@ func (s *Service) sandboxTokenTTL(raw string) (time.Duration, error) {
 // In a cluster whose servers sign (server_signing.go), a token signed with
 // a server key ring key counts only if it was issued before they took over;
 // a worker that cannot tell when that was takes none.
+//
+// A remote data node that holds no live gateway key at all, such as a new
+// cell's worker before its mount holds the gateways' root, answers
+// sandboxtoken.ErrUnchecked for a well-formed token with a gateway key id:
+// it could not check it, so the caller answers 503 and the client retries
+// (the same rule as an API token record it cannot check, #2451). Once it
+// holds a key, a token that key does not check is a bad signature again.
 func (s *Service) VerifySandboxToken(raw string) (sandboxtoken.Claims, error) {
 	if s == nil {
 		return sandboxtoken.Claims{}, sandboxtoken.ErrInvalidSignature
 	}
-	// No key at all: nothing can verify, so a token reads as a bad
-	// signature, never as a reason to let the request through.
-	claims, err := sandboxtoken.Verify(s.sandboxTokenKeys(), raw, sandboxTokenNow(), s.sandboxTokenMaxTTL())
+	keys := s.sandboxTokenKeys()
+	var noKey bool
+	if gk, ok := keys.(gatewayTokenKeys); ok {
+		gk.noKey = &noKey
+		keys = gk
+	}
+	// No key at all: nothing can verify, so a token is never let through.
+	claims, err := sandboxtoken.Verify(keys, raw, sandboxTokenNow(), s.sandboxTokenMaxTTL())
 	if err != nil {
+		if noKey && errors.Is(err, sandboxtoken.ErrInvalidSignature) {
+			sandboxTokensUnchecked.Add(identity.RecordRefusedNoKeys, 1)
+			return sandboxtoken.Claims{}, sandboxtoken.ErrUnchecked
+		}
 		return claims, err
 	}
 	// A remote data node took the token with a gateway key, the only kind

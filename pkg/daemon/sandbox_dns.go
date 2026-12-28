@@ -13,8 +13,10 @@ import (
 // fixed egress floor, and no systemd-resolved upstream list with a usable
 // one), they get 8.8.8.8, and a network that blocks public DNS leaves
 // them with none (#1945). A create does not need DNS, so this is a warning
-// and not a refusal to start. Docker sandboxes take theirs from dockerd,
-// which applies the loopback and IPv6 rules on its default bridge.
+// and not a refusal to start. Docker sandboxes on the default bridge take
+// theirs from dockerd, which applies the loopback and IPv6 rules there; on
+// a user-defined SB_DOCKER_NETWORK sandboxd sets them, and pkg/docker logs
+// its own line (sandbox_dns.go, #2415).
 func logSandboxDNS(logger *slog.Logger, src resolvconf.Sources) {
 	c, rep, err := resolvconf.Read(src)
 	switch {
