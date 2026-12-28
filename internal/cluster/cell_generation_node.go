@@ -69,6 +69,19 @@ type CellGenerationRecord struct {
 	RootCut string
 }
 
+// historyCut reports whether a bare position (an index with no id, as
+// builds before #2229 wrote every resourceVersion) may name a history
+// that is gone, under the id r holds (#2232). It does when a restore or a
+// recover-quorum lies on the id's walk to the cell's first id: every root
+// cut but "none" ("unknown", or one stored with none, may cross one). It
+// does too when this node held another id before (Recent), as after the
+// whole cell went back to an older id. A node with no id has no history
+// to tell apart. It is read from the node's database, so it holds after a
+// restart.
+func (r CellGenerationRecord) historyCut() bool {
+	return r.ID != "" && (r.RootCut != "none" || len(r.Recent) > 0)
+}
+
 // CellGenerationStore keeps the confirmed id in the node's database
 // (internal/store cell_generation), so a backup and restore keeps it with
 // the rows it describes.
@@ -633,6 +646,15 @@ func (a *Agent) CellGeneration() string {
 		return ""
 	}
 	return a.cellGen.current().ID
+}
+
+// cellGenerationRecord is this node's confirmed record, the zero record
+// with none.
+func (a *Agent) cellGenerationRecord() CellGenerationRecord {
+	if a == nil || a.cellGen == nil {
+		return CellGenerationRecord{}
+	}
+	return a.cellGen.current()
 }
 
 // SubscribeCellGeneration returns this node's confirmed id changes.
