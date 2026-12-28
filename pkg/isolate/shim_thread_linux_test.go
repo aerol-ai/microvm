@@ -21,6 +21,8 @@ import (
 func moveOffThisThread() {
 	stop := make(chan struct{})
 	go func() {
+		// Spins on purpose (staticcheck SA5004): a runnable goroutine is
+		// what makes sysmon hand the P to another thread.
 		for {
 			select {
 			case <-stop:
