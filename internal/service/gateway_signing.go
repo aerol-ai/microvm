@@ -271,14 +271,26 @@ func (s *Service) GatewaySignerPhase() string {
 }
 
 // gatewayTokenKeys is a remote data node's key source: gateway keys from
-// verified entries, and nothing else.
-type gatewayTokenKeys struct{ m *gatewayKeyMirror }
+// verified entries, and nothing else. noKey, when set, is marked when a
+// gateway key id is not found and the node holds no live sandbox-token
+// key at all: it could not check the token (VerifySandboxToken answers
+// sandboxtoken.ErrUnchecked), which is not the same as a key it does not
+// take. A key id outside the gateways' range never marks it: no key this
+// node could ever hold checks such a token, so it stays a bad signature.
+type gatewayTokenKeys struct {
+	m     *gatewayKeyMirror
+	noKey *bool
+}
 
 func (k gatewayTokenKeys) SandboxTokenVerifyKey(kid uint32) (ed25519.PublicKey, bool) {
 	if kid&signedkey.GatewayKeyIDBit == 0 || kid&secrets.ServerKeyIDBit != 0 {
 		return nil, false
 	}
-	return k.m.key(kid)
+	pub, ok, held := k.m.lookup(kid)
+	if !ok && !held && k.noKey != nil {
+		*k.noKey = true
+	}
+	return pub, ok
 }
 
 // signSandboxTokenAtGateway signs c on a remote data node: with this
@@ -301,10 +313,11 @@ func (s *Service) signSandboxTokenAtGateway(ctx context.Context, c sandboxtoken.
 		return "", c, fmt.Errorf("a gateway did not sign the token: %w", err)
 	}
 	got, err := s.VerifySandboxToken(resp.Token)
-	if errors.Is(err, sandboxtoken.ErrInvalidSignature) {
+	if errors.Is(err, sandboxtoken.ErrInvalidSignature) || errors.Is(err, sandboxtoken.ErrUnchecked) {
 		// A state with no previous key (the first, or one written over a
 		// wiped Secret) signs with its new key at once (SignLead): read the
-		// entries now rather than wait for the next read.
+		// entries now rather than wait for the next read. A node that held
+		// no key at all reads now too.
 		s.gatewayMirror().refresh()
 		got, err = s.VerifySandboxToken(resp.Token)
 	}
@@ -1071,19 +1084,35 @@ func (m *gatewayKeyMirror) cellBehind(gen uint64) bool {
 // not hold reads every source first, at most once a gatewayKeysRetryWait
 // unless a read is in flight.
 func (m *gatewayKeyMirror) key(kid uint32) (ed25519.PublicKey, bool) {
+	pub, ok, _ := m.lookup(kid)
+	return pub, ok
+}
+
+// lookup is key, and also whether the copy holds any live sandbox-token
+// key once the read is done. Both come from one hold of the lock, so a
+// read that lands in between cannot make a token checked under no key
+// look like one refused under a key.
+func (m *gatewayKeyMirror) lookup(kid uint32) (pub ed25519.PublicKey, ok, held bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ref := gatewayKeyRef{use: signedkey.UseSandboxToken, kid: kid}
-	e, ok := m.keys[ref]
-	if !ok {
+	e, found := m.keys[ref]
+	if !found {
 		m.readIfDueLocked()
-		e, ok = m.keys[ref]
+		e, found = m.keys[ref]
 	}
-	if !ok || !e.Live(m.clock()) {
-		return nil, false
+	now := m.clock()
+	if found && e.Live(now) {
+		if pub, ok = e.Public.(ed25519.PublicKey); ok {
+			return pub, true, true
+		}
 	}
-	pub, ok := e.Public.(ed25519.PublicKey)
-	return pub, ok
+	for r, e := range m.keys {
+		if r.use == signedkey.UseSandboxToken && e.Live(now) {
+			return nil, false, true
+		}
+	}
+	return nil, false, false
 }
 
 // approvalKeys is the live approval keys as one key set, and the

@@ -11,12 +11,14 @@ package api
 // only, as a second fence behind the scope step.
 //
 //	bearer avmst_… ─► verify (signature, expiry, cap) ── bad ──► 401 reason
+//	               │                    └─ no key here yet ──► 503 stale + Retry-After
 //	               ─► scope: a v1 toolbox or sessions route? ── no ──► 403
 //	               ─► Allows(sandbox id, toolbox path, method) ── no ──► 403 (part)
 //	               ─► Access{sandbox_token:stk_…, owner fence, exec only}
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	apiv1 "github.com/aerol-ai/microvm/pkg/api/v1"
@@ -40,6 +42,13 @@ func (a sandboxTokenAuthenticator) Authenticate(_ *http.Request, bearer string) 
 		return controlplane.Access{}, true, &controlplane.CredentialError{Kind: controlplane.PrincipalSandboxToken, Reason: controlplane.RejectInvalidSignature}
 	}
 	claims, err := a.verify(bearer)
+	if errors.Is(err, sandboxtoken.ErrUnchecked) {
+		// The node holds no key to check it with yet (a new remote cell's
+		// worker before its mount holds the gateways' root). The token may
+		// be good, so it is the API token's 503 for the same window, with
+		// Retry-After, never a 401 a client would not retry.
+		return controlplane.Access{}, true, fmt.Errorf("%w: %w", controlplane.ErrIdentityStale, err)
+	}
 	if err != nil {
 		return controlplane.Access{}, true, &controlplane.CredentialError{Kind: controlplane.PrincipalSandboxToken, Reason: sandboxTokenReason(err)}
 	}

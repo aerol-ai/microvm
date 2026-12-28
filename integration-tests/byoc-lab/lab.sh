@@ -22,7 +22,10 @@
 #              longer look up names), an enrollment token on A (role enrollment) as
 #              B's enrollment credential, B's own identity provider (Dex,
 #              in cell B) and B's identity file naming it, then B, and
-#              waits until both cells are Ready
+#              waits until both cells are Ready; then B's admin makes B's
+#              first API token, and up waits until every B node can check
+#              it (root_wait: it pins the gateways' root and has its
+#              identity file answer), and prints how long that took
 #   check      only443, members, create-exec, tokens, failover, drain, previews,
 #              abandoned, signin and signin-pending
 #   only443    a pod in B reaches A through the forwarders on 443, and none
@@ -156,6 +159,8 @@ tag2="${BYOC_LAB_VERSION2:-v0.0.0-byoc.2}"
 helm="${HELM:-helm}"
 python_image=public.ecr.aws/docker/library/python:3.12-slim
 sandbox_image="${BYOC_LAB_IMAGE:-public.ecr.aws/docker/library/alpine:3.20}"
+# How long up waits for every B node to check API tokens (root_wait).
+root_wait_max="${BYOC_LAB_ROOT_WAIT:-240}"
 port_a="${BYOC_LAB_PORT_A:-31521}"
 port_b="${BYOC_LAB_PORT_B:-31522}"
 port_edge="${BYOC_LAB_PORT_EDGE:-31523}"
@@ -189,6 +194,9 @@ need() { command -v "$1" >/dev/null || die "needs $1 on PATH"; }
 # up, not by this run's environment.
 install_mode="${BYOC_LAB_INSTALL:-default}"
 case "$install_mode" in default | pod) ;; *) die "BYOC_LAB_INSTALL is default or pod, got $install_mode" ;; esac
+# Here, not at root_wait: "4m" would stop up in bash's arithmetic, after
+# both cells were made.
+[[ "$root_wait_max" =~ ^[1-9][0-9]*$ ]] || die "BYOC_LAB_ROOT_WAIT is a whole number of seconds, got $root_wait_max"
 b_mode() { cat "$sd/install-mode" 2>/dev/null || echo default; }
 # B's sandbox pods in pod mode (podMode.sandboxNamespace, the chart's default).
 SNS=aerolvm-sandboxes
@@ -1002,7 +1010,76 @@ up() {
   step 0 "up: cell A (controlOnly) and cell B (remote, $install_mode install) are Ready"
   auth b || rc=1
   step "$rc" "up: B's admin signed in through Dex and made B's first API token at a B gateway"
-  ((rc)) || gate_snap after-mint
+  ((rc)) || { gate_snap after-mint; root_wait; }
+}
+
+# root_wait: up's last step. A new remote cell's workers start with an
+# empty mount of the gateways' root ConfigMap (#2451). A gateway's pass
+# writes the root (within 30 s), kubelet then updates each pod's copy (up
+# to about 2 minutes; docs kubernetes/remote-cell-keys.mdx), and the
+# node's next key read takes the gateways' approval keys. Until then the
+# node can check no API token record, and a call with an API token that
+# lands on it gets 503 with Retry-After (the gate run of 2026-12-27 failed
+# create-exec, tokens and drain on it). So up waits here until every B
+# node pins a root (aerolvm_gateway_roots{pinned} at least 1) and has its
+# first answer on the approved identity file, which it checks with an
+# approval key (aerolvm_identity_waiting 0). The PASS line holds the
+# seconds that took: the window a new cell's admin sees after the first
+# API token. A node that does not get there within root_wait_max seconds
+# is a FAIL that names it, with the two values it last showed.
+#
+# Each poll asks every node again: a pod that restarts after it was ready
+# starts with an empty root again. A poll passes only when every node it
+# lists is ready and it lists as many nodes as the most any poll listed:
+# b_nodes swallows kubectl's errors, so one short list (no workers in it)
+# must not pass on the gateways alone. The most any poll listed knows only
+# the polls before, so a poll must also list a gateway and a worker: on the
+# first poll, a failed call for the workers would otherwise pass on the
+# gateways, which are ready first. A node's NOTE comes once, the first
+# time it is ready. The cap holds inside a poll too: a poll still asking
+# when the time is up ends there and does not count.
+root_wait() {
+  local t0=$SECONDS end=$((SECONDS + root_wait_max)) p pod state noted=" " left listed most=0 why="" gw wk
+  while :; do
+    left="" listed=0 gw=0 wk=0
+    for p in $(b_nodes); do
+      if ((SECONDS >= end)); then
+        why="${why:- the time ran out before a poll asked every B node}"
+        break 2
+      fi
+      p="${p#b:}" pod="${p#*/}"
+      listed=$((listed + 1))
+      case "${p%%/*}" in "$NS") gw=1 ;; "$WNS") wk=1 ;; esac
+      state="$(pod_vars "${p%%/*}" "$pod" | root_ready 2>/dev/null || true)"
+      if [[ "$state" != yes ]]; then
+        left="$left $pod (${state:-no expvar answer})"
+      elif [[ "$noted" != *" $pod "* ]]; then
+        noted="$noted$pod "
+        note "up: $pod pins the gateways' root and has its identity file answer, $((SECONDS - t0)) s after the first API token"
+      fi
+    done
+    ((listed > most)) && most=$listed
+    if ((listed > 0 && listed == most && gw && wk)) && [[ -z "$left" ]]; then
+      step 0 "up: every B node pins the gateways' root and has its identity file answer, $((SECONDS - t0)) s after the first API token"
+      return 0
+    fi
+    why="$left"
+    if [[ -z "$why" ]] && ((listed < most)); then
+      why=" the last poll listed $listed of the $most B nodes"
+    elif [[ -z "$why" ]] && ((listed > 0)); then
+      why=" the last poll listed no gateway or no worker"
+    fi
+    ((SECONDS >= end)) && break
+    sleep 5
+  done
+  step 1 "up: every B node pins the gateways' root and has its identity file answer within $root_wait_max s" "not yet:${why:- no B node found}"
+}
+
+# root_ready: a B node's expvar JSON on stdin. Prints yes when the node
+# pins a gateway root and waits for no identity file answer, else the two
+# values it shows (a series it lacks counts as not there yet).
+root_ready() {
+  j "'yes' if (d.get('aerolvm_gateway_roots') or {}).get('pinned', 0) >= 1 and d.get('aerolvm_identity_waiting', 1) == 0 else 'pinned %s, waiting %s' % ((d.get('aerolvm_gateway_roots') or {}).get('pinned', 'none'), d.get('aerolvm_identity_waiting', 'none'))"
 }
 
 # probe <host> <port>...: from a pod in B (behind B's firewall, as every
@@ -1270,11 +1347,39 @@ check_members() {
   step "$rc" "members: A lists every B gateway and worker alive" "missing: $(tr '\n' ' ' <<<"$missing"); members: $(tr '\n' ';' <<<"$out")"
 }
 
-# create <body extras>: prints the new sandbox's id, or the answer.
+# create <body extras>: prints the new sandbox's id, or the answer. A 503
+# with Retry-After is sent again after the wait it asks for (30 s at
+# most), up to 3 times, as the SDKs re-send a create (MaxRetries 3,
+# MaxRetryAfterMs 30000, sdk/go/internal/apiclient/client.go). A B node
+# answers so before it can check the API token (root_wait, #2451); a 503
+# is a refusal before any work, so a second send makes no second sandbox.
+# Each retry is a NOTE on stderr: $(create) gets only the id. Each create
+# has one Idempotency-Key, the same on its retries, as the SDKs send it
+# (newIdempotencyKey in sdk/go/internal/apiclient/idempotency.go): should
+# a send the client saw fail have made the sandbox, its retry gets that
+# sandbox back, not a second one.
 create() {
-  local out
-  out="$(api b POST /sandboxes '{"image":"'"$sandbox_image"'","runtime":"docker","container_command":["sleep","36000"]'"${1:-}"'}')"
+  local port out="" code after retry key
+  key="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  for retry in 0 1 2 3; do
+    port="$(reach b)" || break
+    : >"$sd/create-headers"
+    out="$(curl -s -D "$sd/create-headers" -w '\n%{http_code}' --max-time "${api_max:-120}" -H "@$sd/auth-b" -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
+      -X POST "http://127.0.0.1:$port/v1/sandboxes" -d '{"image":"'"$sandbox_image"'","runtime":"docker","container_command":["sleep","36000"]'"${1:-}"'}' || true)"
+    code="${out##*$'\n'}" out="${out%$'\n'*}"
+    after="$(retry_after "$sd/create-headers" || true)"
+    if [[ "$code" != 503 || -z "$after" ]] || ((retry == 3)); then break; fi
+    note "create: 503 with Retry-After $after s, retry $((retry + 1)) of 3: $(cut -c1-200 <<<"$out")" >&2
+    sleep "$after"
+  done
   j "d['id']" <<<"$out" 2>/dev/null || { echo "no id: $(cut -c1-300 <<<"$out")"; return 1; }
+}
+
+# retry_after <header file>: the seconds the response's Retry-After asks
+# for, 30 at most; nothing when it has none or gives a date.
+retry_after() {
+  [[ -r "$1" ]] || return 0
+  tr -d '\r' <"$1" | awk -F': *' 'tolower($1) == "retry-after" && $2 ~ /^[0-9]+$/ { v = $2 + 0; if (v > 30) v = 30 } END { if (v != "") print v }'
 }
 
 run() {

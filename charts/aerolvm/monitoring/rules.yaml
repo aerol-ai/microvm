@@ -953,6 +953,17 @@ groups:
           description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
 
+      - alert: SandboxdSandboxTokensUnchecked
+        expr: sum by (instance, key) (increase(aerolvm_sandbox_tokens_unchecked_total[2m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node cannot check sandbox tokens ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused sandbox tokens it could not check ({{ $labels.key }}): it holds no live gateway key, because its mount of the gateway root ConfigMap holds no root yet or the gateways' key feed has not reached it since it started. It fails closed: callers with sandbox tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#sandbox-tokens-unchecked"
+
       - alert: SandboxdIdentityApprovalRefused
         expr: |
           sum by (instance, key) (increase(aerolvm_identity_approval_refused_total{key!~"no_keys|no_cell|no_floor|below_floor"}[15m])) > 0

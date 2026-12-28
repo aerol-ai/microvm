@@ -6,7 +6,8 @@
 # increase() sees no rise; a later one fires through increase(); a flat
 # counter does not. And the gauge alert SandboxdGatewaySignerResetPending
 # (Phase 4i part 3b-4b). And SandboxdGatewayRootChanged and
-# SandboxdGatewayRootMissing (#2004). alerts_test.go runs them when
+# SandboxdGatewayRootMissing (#2004). And SandboxdTokenRecordsUnchecked
+# and SandboxdSandboxTokensUnchecked. alerts_test.go runs them when
 # promtool is on PATH.
 rule_files:
   - ../sandboxd-alerts.yml
@@ -275,6 +276,46 @@ tests:
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
       - eval_time: 20m
         alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts: []
+
+  # SandboxdSandboxTokensUnchecked at the chart's 30 s scrape, the same
+  # shapes as SandboxdTokenRecordsUnchecked above: a new cell's worker
+  # answers sandbox tokens 503 until the kubelet refreshes its mount, then
+  # stops. Its counter is born at the first 503. A 2-minute burst (s1) and
+  # a 3-minute one (s2) never page; 503s that keep coming for 7 minutes
+  # (s3) page. The API token alert never reads this counter.
+  - interval: 30s
+    input_series:
+      - series: 'aerolvm_sandbox_tokens_unchecked_total{instance="s1:8080",job="sandboxd",key="no_keys"}'
+        values: '_x10 1+1x4 5x40'
+      - series: 'aerolvm_sandbox_tokens_unchecked_total{instance="s2:8080",job="sandboxd",key="no_keys"}'
+        values: '_x10 1+1x6 7x40'
+      - series: 'aerolvm_sandbox_tokens_unchecked_total{instance="s3:8080",job="sandboxd",key="no_keys"}'
+        values: '_x10 1+1x14 15x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdSandboxTokensUnchecked
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdSandboxTokensUnchecked
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: SandboxdSandboxTokensUnchecked
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "s3:8080"
+              key: no_keys
+            exp_annotations:
+              summary: "a node cannot check sandbox tokens (no_keys)"
+              description: "s3:8080 refused sandbox tokens it could not check (no_keys): it holds no live gateway key, because its mount of the gateway root ConfigMap holds no root yet or the gateways' key feed has not reached it since it started. It fails closed: callers with sandbox tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#sandbox-tokens-unchecked"
+      - eval_time: 12m
+        alertname: SandboxdTokenRecordsUnchecked
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: SandboxdSandboxTokensUnchecked
         exp_alerts: []
 
   # The first create refused at the limit on a gateway fires at once, and
