@@ -304,6 +304,14 @@ func setMountRootDir(t *testing.T, mgr *mounts.Manager, root string) {
 	reflect.NewAt(rv.Type(), unsafe.Pointer(rv.UnsafeAddr())).Elem().SetString(root)
 }
 
+// fakeCaddyTimeout is the Caddy client's timeout in the tests below that
+// point it at an in-process fake (or at a closed port). Every fake answers at
+// once, so a passing run never waits this out; the bound only has to outlast
+// a fake that a loaded runner has not scheduled yet. 50 ms did not: with 16
+// -race copies of these tests running at once, the client gave up first and
+// the branch under test never ran, in 25 of 2000 test runs (#2083).
+const fakeCaddyTimeout = 10 * time.Second
+
 func newAlwaysDeleteCaddy(t *testing.T) *caddy.Client {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -319,7 +327,7 @@ func newAlwaysDeleteCaddy(t *testing.T) *caddy.Client {
 		CaddyAdminURL:     server.URL,
 		CaddyServerID:     "srv0",
 		EnableCaddy:       true,
-		HTTPClientTimeout: 50 * time.Millisecond,
+		HTTPClientTimeout: fakeCaddyTimeout,
 	})
 }
 
@@ -395,7 +403,7 @@ func TestHandleDockerEventRouteErrorBranches(t *testing.T) {
 		CaddyAdminURL:     "http://127.0.0.1:1",
 		CaddyServerID:     "srv0",
 		EnableCaddy:       true,
-		HTTPClientTimeout: 50 * time.Millisecond,
+		HTTPClientTimeout: fakeCaddyTimeout,
 	})
 
 	now := time.Now().UTC()
@@ -517,7 +525,7 @@ func TestHandleDockerEventAdditionalBranches(t *testing.T) {
 			CaddyAdminURL:     server.URL,
 			CaddyServerID:     "srv0",
 			EnableCaddy:       true,
-			HTTPClientTimeout: 50 * time.Millisecond,
+			HTTPClientTimeout: fakeCaddyTimeout,
 		})
 
 		seedSandbox(t, st, "sb-destroy-close", models.SandboxStatusStarted, 1, 512)
@@ -735,7 +743,7 @@ func TestHandleStartEventBranchErrors(t *testing.T) {
 			CaddyAdminURL:     server.URL,
 			CaddyServerID:     "srv0",
 			EnableCaddy:       true,
-			HTTPClientTimeout: 50 * time.Millisecond,
+			HTTPClientTimeout: fakeCaddyTimeout,
 		})
 		svc.docker = &recordingRuntime{
 			inspect: map[string]*models.SandboxRuntimeState{
