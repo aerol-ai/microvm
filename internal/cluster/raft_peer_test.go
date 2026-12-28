@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"expvar"
 	"fmt"
 	"log/slog"
 	"math/big"
@@ -225,6 +226,19 @@ func placeOnLeader(t *testing.T, leader *Cluster, sandboxID string) {
 	defer cancel()
 	if err := leader.applyEncodedLocal(ctx, mustEncode(t, command{Op: opPlace, SandboxID: sandboxID, OwnerNodeID: leader.nodeID, IncarnationID: "inc-" + sandboxID})); err != nil {
 		t.Fatalf("place %s: %v", sandboxID, err)
+	}
+}
+
+// Every refusal series exists before any refusal, at 0 (#2074), so
+// Prometheus sees a node's first refusal as a rise from 0
+// (SandboxdClusterRaftPeerRefused; promtool case in
+// setup/prometheus/testdata/sandboxd-cluster-sustained-refusal.test.yaml).
+// Run alone, no refusal has made a key yet.
+func TestRaftPeerRefusalsSeeded(t *testing.T) {
+	for _, reason := range []string{"not_server", "no_node_id", "record_not_server", "no_role", "tombstoned", "wrong_node"} {
+		if _, ok := raftPeerRefusals.Get(reason).(*expvar.Int); !ok {
+			t.Errorf("no %q series before a refusal", reason)
+		}
 	}
 }
 

@@ -943,7 +943,9 @@ groups:
       # Refused Raft connections, by reason in key: not_server,
       # record_not_server, no_role, tombstoned, wrong_node, no_node_id. A
       # healthy cluster refuses none; a removed server that still runs is
-      # the usual cause.
+      # the usual cause. sandboxd makes every key at 0 when it starts, so
+      # a node's first refusal counts (#2074); a lone one does not page
+      # (testdata/sandboxd-cluster-sustained-refusal.test.yaml).
       - alert: SandboxdClusterRaftPeerRefused
         expr: sum by (instance, key) (increase(aerolvm_cluster_raft_peer_refusals_total[15m])) > 0
         for: 15m
@@ -2272,6 +2274,9 @@ groups:
           summary: "user calls keep going to workers this gateway does not see alive"
           description: "{{ $labels.instance }} refused more than 10 user calls in 10 minutes because the orchestrator named a worker its own gossip does not hold alive. A few during a worker join or loss are normal; this many means its gossip and the orchestrator's view disagree. Callers get a 503 with Retry-After."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-worker-unseen-sandboxdremoteforwardworkerunseen"
+      # Relays that keep being refused. sandboxd makes every key at 0 when
+      # it starts, so a gateway's first refusal counts (#2074); a lone one
+      # does not page (testdata/sandboxd-cluster-sustained-refusal.test.yaml).
       - alert: SandboxdLinkRelayRefused
         expr: sum by (instance, key) (increase(aerolvm_cluster_link_relay_refusals_total{key=~"role|address|port"}[10m])) > 0
         for: 10m
