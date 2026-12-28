@@ -1088,6 +1088,67 @@ well under $1 for the machine) and needs the owner's yes before each run.
 [`k8s/m1/README.md`](k8s/m1/README.md) has the checklist, the cost guards,
 and how to run, stop, tear down and leak-check it.
 
+## Multi-machine soak (issue #84)
+
+`k8s/soak.sh` runs a real cluster on EC2 for hours and checks that it
+stays healthy: 5 servers, 50 workers and 2 gateways, each a real
+`sandboxd`. The workers are stand-ins, as in `cellbench.sh`: each runs
+only WASM sandboxes (an empty module), so 25 fit on one machine. Every
+join, gossip message, capacity heartbeat, placement, Raft write and
+failover is the real one. A driver machine holds 500 sandboxes and
+replaces 60 of them a minute through the gateways. Part way through it
+kills one worker for good, and later it stops the Raft leader for 30
+seconds.
+
+```bash
+cd integration-tests/k8s
+./soak.sh soak-1 estimate            # the cost table; makes nothing
+./soak.sh soak-1 preflight           # the real linux/amd64 build, the kit, every machine's user data; no AWS
+./soak.sh soak-1 smoke               # the machines' scripts in one local container (Docker); no AWS
+DRY_RUN=1 ./soak.sh soak-1 run       # preflight, then every AWS call printed; makes nothing
+./soak.sh soak-1 run                 # costs money: estimate gate, launch, soak, report, down
+./soak.sh soak-1 down                # if a run stopped early
+```
+
+The driver prints a verdict with one row per check. It fails a row when:
+
+| Row | Fails when |
+|---|---|
+| join | not every member is alive within 30 minutes |
+| members | a member the run did not kill is ever missing (its heartbeats stopped) |
+| creates | outside the drills' minutes, under 99.9% succeed, or p99 is over 1 s |
+| deletes | outside the drills' minutes, under 99.9% succeed |
+| apply | the servers' Raft apply p99 over the soak is over 25 ms |
+| leak | a machine's `sandboxd` memory, or a server's goroutines, grew more than 25% (and a floor) from the first third of the soak to its end |
+| failover | the killed worker's sandboxes are not all on a live worker within 120 s |
+| leader | no new leader within 30 s, or the old one is not back within 180 s |
+| held | a sandbox the driver still holds does not answer at the end |
+
+Results go to `.state/<name>/report.txt`, with the machines' own lines in
+`nodes.txt`. Each limit and the soak's size can be changed with a
+`SOAK_*` setting; the top of `soak.sh` lists them.
+
+Cost guards:
+
+- **Estimate first.** `run` refuses when the worst case passes
+  `SOAK_CEILING_USD` (default $15). The worst case is every machine alive
+  until its own shutdown timer. The default 4-hour soak plans about $5.10
+  and is about $5.60 at worst; 12 hours is the longest that fits $15.
+- **Each machine stops itself.** Its user data starts with
+  `shutdown -h +<TTL>` (the soak plus 75 minutes), and it launches with
+  shutdown behavior `terminate`. So AWS ends it at its TTL, whatever this
+  laptop does. It also powers off 10 minutes after the driver is done.
+- **`run` ends with `down`**, and keeps a Mac awake while it waits.
+  `down` is never gated: no estimate or preflight can stop it. It ends
+  with a leak check.
+- **No inbound access.** The machines' security group admits only itself.
+  The kit reaches them through the artifact bucket (a presigned link),
+  and the results come back through their serial consoles.
+
+What this soak does not prove: the plan's full shape (1,000 workers, 100k
+placements, pull storms), and real container or VM runtimes under load.
+The stand-ins carry the control plane's load, not a sandbox's.
+
 ## What runs where
 
 | Layer | Command | Needs AWS? |
