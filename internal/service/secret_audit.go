@@ -3342,6 +3342,9 @@ func (s *Service) CloseSecretAuditSink() {
 	// Before the writer: the evaluator may still emit a mode-change record.
 	s.stopAPIFloodEvaluator()
 	s.runAuditCloseHooks()
+	// After the hooks, which may end workers: the gap marks taken so far
+	// are written before the writer closes (#2431).
+	s.workerGaps.close()
 	if f := s.secretAuditFile; f != nil {
 		f.Close()
 	}

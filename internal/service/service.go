@@ -240,6 +240,9 @@ type Service struct {
 	apiFlood             apiFloodState
 	secretAuditPruneStop chan struct{}
 	secretAuditPruneDone sync.WaitGroup
+	// workerGaps writes the WASM workers' gap marks off the stop path
+	// (NoteWasmWorkerGap, #2431).
+	workerGaps workerGapWriter
 	// auditCloseHooks run once, before the audit writer closes
 	// (BeforeAuditSinkClose). Under auditCloseMu.
 	auditCloseMu           sync.Mutex
