@@ -327,12 +327,15 @@ shows `servers only` or `data-plane only` under Settings):
    cell's `spec.version` moves. The customer's gateways and workers stay
    on their release. The fleet manager sets
    `spec.orchestrator.controlOnly.upgradeFromMin` in the same update: the
-   new version's `upgrade_from_min`. From the first release after v0.8.0,
-   a `helm upgrade` to the new release's published chart sets it when
-   `cluster.version` is empty or names that release: the chart carries its
-   own release's value. v0.8.0's chart does not, so set it by hand there.
-   Remove a floor you set by hand when you move to a chart after v0.8.0.
-   Until you do, the chart uses the later of yours and its own.
+   new version's `upgrade_from_min`. From v0.8.0 on, a `helm upgrade` to
+   the new release's published chart sets it when `cluster.version` is
+   empty or names that release: the chart carries its own release's value.
+   Set it by hand only when `cluster.version` names another release, or
+   for a chart from a checkout, which carries no value. If you set one and
+   `cluster.version` is empty or names the chart's release, the chart uses
+   the later of the two.
+   Remove a floor you set by hand once you no longer need it:
+   `helm upgrade --reuse-values` keeps it.
    If it is empty, no upgrade starts, and the operator says why in an
    `UpgradeNotStarted` Warning event.
 2. Later, in the customer's window, Aerol's fleet manager moves the data
@@ -453,6 +456,14 @@ helm upgrade aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version <target> \
 `<target>` is the rollout's release without the `v`, for example `0.9.0`.
 On the EKS stack, update the stack with that AerolVM version instead. The
 new operator reports its release by itself. Then start the rollout again.
+
+Below cluster version 33 the cell does not keep the release, so the
+operator does not send it. It sends on its first pass after the
+data-plane (or whole) rollout's finalize, which is within about 30
+seconds. A send that fails goes again after 30 seconds, and the wait
+doubles up to 15 minutes. So a rollout refused as `unknown` right after
+that finalize can start again a minute later.
+
 The metric `aerolvm_rollout_operator_skew_refusals_total` counts the
 refusals: key `skew` for an operator that is too old, key `unknown` for
 one that never reported.

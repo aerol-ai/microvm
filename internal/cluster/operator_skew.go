@@ -52,7 +52,10 @@ const (
 
 	// operatorSkewFSMOpsVersion is the build that applies
 	// opSetOperatorVersion. From this active version on, the leader
-	// refuses a rollout too far past the customer's operator.
+	// refuses a rollout too far past the customer's operator. The
+	// operator holds its report below it, so upgradewire's
+	// OperatorVersionFSMOpsVersion must stay equal
+	// (TestOperatorSkewVersionMatchesTheWire).
 	operatorSkewFSMOpsVersion = 33
 
 	// operatorSkewMinors is how many minor releases a rollout's target

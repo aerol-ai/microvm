@@ -1021,13 +1021,14 @@ cluster:
       # The version's upgrade_from_min, from its release.json: the oldest
       # release its servers run beside. An upgrade here moves the servers
       # only, and the leader refuses one while a gateway or worker runs an
-      # older release. Empty here, the published chart of each release after
-      # v0.8.0 uses its own release's value (a Chart.yaml annotation
+      # older release. Empty here, the published chart of each release from
+      # v0.8.0 on uses its own release's value (a Chart.yaml annotation
       # release.yml writes) when cluster.version is empty or that release.
       # Set here too, the later of the two is used then. Set it yourself
-      # for v0.8.0's chart or an older one, for a chart from a checkout, or
-      # when cluster.version names another release. Remove a floor you set
-      # by hand when you move to a chart after v0.8.0.
+      # only when cluster.version names another release, or for a chart
+      # from a checkout, which carries no value.
+      # Remove a floor you set by hand once you no longer need it:
+      # --reuse-values keeps it.
       # Empty, no upgrade starts, and a Warning event says why.
       upgradeFromMin: ""
       # A trial cell: one server, with caps on the sandbox placements and

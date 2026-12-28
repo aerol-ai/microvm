@@ -1,7 +1,9 @@
 // Package gatewaysigner keeps a remote cell's token signing state where
 // only the customer's gateways reach it (plans/managed-sandbox-plane.md
 // Phase 4b, O1): one Kubernetes Secret in the customer's own cluster,
-// which the chart makes empty and only the gateways may read and update.
+// which the chart makes empty and lets the gateways read and update. The
+// operator's Role covers every Secret in that namespace too; workers have
+// no right to it.
 //
 // In a BYOC cell the orchestrator runs on Aerol's side. The keys that sign
 // sandbox tokens must not: whoever holds them can call exec in any
