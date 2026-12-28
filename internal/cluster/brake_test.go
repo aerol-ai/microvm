@@ -385,7 +385,7 @@ func TestBrakeCountsIdleWorkers(t *testing.T) {
 func TestBrakeManualRelease(t *testing.T) {
 	b := newBrakeCell(t, 0, true, func(cfg *config.Config) { cfg.ClusterBrakeWindow = time.Second })
 	ctx := context.Background()
-	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "nothing to release"); !errors.Is(err, ErrBrakeNotHeld) {
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "nothing to release", nil); !errors.Is(err, ErrBrakeNotHeld) {
 		t.Fatalf("release of a free brake = %v", err)
 	}
 	// Two owners no gateway ever named, and no gateway reports: unheard.
@@ -398,19 +398,19 @@ func TestBrakeManualRelease(t *testing.T) {
 	}
 
 	for _, reason := range []string{"", "   "} {
-		if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), reason); !errors.Is(err, ErrBrakeReasonRequired) {
+		if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), reason, nil); !errors.Is(err, ErrBrakeReasonRequired) {
 			t.Fatalf("release with reason %q = %v", reason, err)
 		}
 	}
 	releasesBefore := brakeReleases.Value()
-	st, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "region eu-1 is lost; move its sandboxes")
+	st, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "region eu-1 is lost; move its sandboxes", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if st.LastRelease == nil || st.LastRelease.By != "alice" || st.ReleasedUntil.IsZero() {
 		t.Fatalf("status after release = %+v", st)
 	}
-	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("bob"), "again"); err != nil {
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("bob"), "again", nil); err != nil {
 		t.Fatal(err)
 	}
 	// The cell's log starts with the release: its started event, then one
@@ -442,7 +442,7 @@ func TestBrakeManualRelease(t *testing.T) {
 	// A release after the window is a new one, with its own event. An
 	// actor name past the cap is cut to it.
 	long := strings.Repeat("a", maxBrakeByLen+10)
-	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin(long), "zone eu-1b too"); err != nil {
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin(long), "zone eu-1b too", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := brakeReleaseEvents(b.c.fsm); len(got) != 2 || len(got[1].Actor) != maxActionLogLine {
@@ -473,7 +473,7 @@ func TestBrakeHoldsInMemoryOnAnOlderCluster(t *testing.T) {
 	if st := b.c.BrakeStatus(); !st.Held || st.Reason != BrakeReasonUnheard || st.Since.IsZero() {
 		t.Fatalf("status of an in-memory hold = %+v", st)
 	}
-	if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "why"); !errors.Is(err, ErrClusterVersion) {
+	if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "why", nil); !errors.Is(err, ErrClusterVersion) {
 		t.Fatalf("release on an older cluster = %v", err)
 	}
 }
@@ -496,7 +496,7 @@ func TestBrakeOpsNeedTheirVersion(t *testing.T) {
 		if b.c.fsm.brakeRecord().Held || !b.c.brake.isHeld() || b.c.brakeReplicated() {
 			t.Fatalf("active version %d: record %+v, in memory %v", fv, b.c.fsm.brakeRecord(), b.c.brake.isHeld())
 		}
-		if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "why"); !errors.Is(err, ErrClusterVersion) {
+		if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "why", nil); !errors.Is(err, ErrClusterVersion) {
 			t.Fatalf("active version %d: release = %v", fv, err)
 		}
 	}
@@ -523,7 +523,7 @@ func TestBrakeIsOffOnAFlatClusterByDefault(t *testing.T) {
 	if b.c.gossip.selfMember().LinkServer {
 		t.Fatal("a server without the link gossips that it serves it")
 	}
-	if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "why"); !errors.Is(err, ErrBrakeNotHeld) {
+	if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "why", nil); !errors.Is(err, ErrBrakeNotHeld) {
 		t.Fatalf("release = %v", err)
 	}
 }

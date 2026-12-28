@@ -761,8 +761,7 @@ func (c *Cluster) proposeCutoffRegister(ctx context.Context, rc CutoffRegisterCo
 // an answer, not an error: generation_changed and row_changed mean the list
 // is stale.
 func (c *Cluster) KeepCutoffCopy(ctx context.Context, by BrakeActor, k CutoffKeep) (CutoffKeepResult, error) {
-	by = BrakeActor{Kind: clip(strings.TrimSpace(by.Kind), maxBrakeByLen), ID: clip(strings.TrimSpace(by.ID), maxBrakeByLen),
-		Name: clip(strings.TrimSpace(by.Name), maxBrakeByLen)}
+	by = by.clipped()
 	if by.Kind == "" || by.ID == "" {
 		return CutoffKeepResult{}, ErrCreateControlActorRequired
 	}

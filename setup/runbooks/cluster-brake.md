@@ -28,9 +28,14 @@ proof of death. There are two kinds of proof:
   gone no longer counts. A node that is both a worker and a gateway is
   no witness for itself: when it dies, the other gateways decide.
 - **An operator.** You deleted the node (`aerolvm delete node`) or called
-  it gone (`POST /v1/cluster/nodes/{id}/gone`). The brake never holds
-  such a node. Its sandboxes move once the grace is over (for a gone
-  node, once its own lease is over).
+  it gone (`POST /v1/cluster/nodes/{id}/gone`). On Kubernetes, the AerolVM
+  operator does both for you, with the cell's enrollment credential, but
+  only on what Kubernetes shows: it calls a node gone when its Kubernetes
+  Node or its pod is gone, and deletes a node it is removing (a
+  decommission or a scale-down) or one whose pod is gone. A node the cell
+  only lost the link to is never one of them. The brake never holds such
+  a node. Its sandboxes move once the grace is over (for a gone node,
+  once its own lease is over, and never while gossip sees it alive).
 
 The gateways' proof wins over the node's own link. A node the gateways
 lost is dead even while its capacity pushes still reach the cell. It
@@ -77,7 +82,9 @@ aerolvm brake            # GET /v1/cluster/brake on the leader
 It shows whether the brake holds and why (`share` or `unheard`), the
 workers the leader counts, the dead and unheard among them, each node it
 holds and since when, how many gateways report, the grace the leader
-uses, and the last manual release.
+uses, and the last manual release. That grace is the least a node waits.
+A held node that told the cell a longer ownership lease waits twice that
+lease, and shows its own grace next to its name.
 
 ## SandboxdClusterBrakeHeld
 
@@ -112,6 +119,13 @@ until the nodes come back or a person decides.
    aerolvm brake release --reason "zone eu-1a is lost; move its sandboxes"
    ```
 
+   The command reads the held nodes, prints them, and releases only
+   those. To release exactly the nodes you looked at, name them:
+   `--nodes w-1,w-2`, as `aerolvm brake` showed them. If the brake holds
+   other nodes when the release lands (the cut grew), nothing is released:
+   the command exits 1 and says which nodes are held now (`409`). Look
+   again, then release again.
+
    This releases **the nodes held at that moment, by ID**. The release
    records them. Any node cut off after it is held again at once, so a
    second, unrelated cut is never moved by your release. A release frees
@@ -123,7 +137,8 @@ until the nodes come back or a person decides.
    A release needs a named person: an API token (`avm_...`) or single
    sign-on, with `fleet.admin`, or on a remote cell Aerol's fleet manager
    with a fleet ticket for `cluster.brake-release` (D23), which names one
-   person at Aerol. The shared operator token and node or server
+   person at Aerol. A ticket binds the request body, so a release that
+   names the held nodes it saw (`expect` in the body) frees only those. The shared operator token and node or server
    certificates are refused (`403`). The reason is required. Both
    go in the audit log (kind `cluster_brake`) and in the cell's action
    log. For one window the leader moves the released nodes. Releasing the
