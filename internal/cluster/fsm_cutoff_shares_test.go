@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -622,6 +623,20 @@ func TestOldestCutoffShares(t *testing.T) {
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("k=%d: %v, want %v", tc.k, got, tc.want)
 		}
+	}
+	// oldestCutoffShares never pops, but container/heap needs Pop: it
+	// must still hand back the highest ShareSeq first, so the heap stays
+	// a max-heap for any later caller.
+	h := &cutoffShareMaxHeap{}
+	for _, seq := range []uint64{40, 7, 19, 3, 88, 12} {
+		heap.Push(h, CutoffShare{ShareSeq: seq})
+	}
+	var popped []uint64
+	for h.Len() > 0 {
+		popped = append(popped, heap.Pop(h).(CutoffShare).ShareSeq)
+	}
+	if want := []uint64{88, 40, 19, 12, 7, 3}; !reflect.DeepEqual(popped, want) {
+		t.Fatalf("pops %v, want %v", popped, want)
 	}
 }
 

@@ -219,26 +219,44 @@ func TestCreateControlVerb(t *testing.T) {
 }
 
 // A server that lists only the oldest shares (#2112) sends the counts of
-// all of them, and the CLI prints those, not the length of the list.
+// all of them, and the CLI prints those, not the length of the list. The
+// server leaves out a count of 0, so either count may come alone.
 func TestCreateControlShowsCutoffShareCounts(t *testing.T) {
-	f := &fakeCreateControl{link: true, version: 9,
-		grant: json.RawMessage(`{"data_plane":"dp-eu","sandboxes":20,"vcpu":40,"memory_mb":81920,"life_seconds":3600}`),
-		ledger: map[string]any{
-			"shares":           []map[string]any{{"state": "issued"}, {"state": "unknown"}},
-			"shares_unknown":   1500,
-			"shares_truncated": true,
-			"outstanding":      map[string]any{"sandboxes": 1500, "vcpu": 15, "memory_mb": 15000, "unsettled_records": 0},
-		}}
-	srv := httptest.NewServer(http.HandlerFunc(f.serve))
-	t.Cleanup(srv.Close)
-	h := newHarness(t)
-	h.env["SB_API_URL"] = srv.URL
-	if code := h.run("create-control"); code != exitOK {
-		t.Fatal(h.transcript(code))
-	}
-	want := "cut-off shares: 0 out, 1500 expired with spend unknown;"
-	if !strings.Contains(h.stdout.String(), want) {
-		t.Fatalf("no %q in\n%s", want, h.stdout.String())
+	for _, tc := range []struct {
+		name   string
+		counts map[string]any
+		want   string
+	}{
+		{"only the unknown count", map[string]any{"shares_unknown": 1500},
+			"cut-off shares: 0 out, 1500 expired with spend unknown;"},
+		{"only the issued count", map[string]any{"shares_issued": 2400},
+			"cut-off shares: 2400 out, 0 expired with spend unknown;"},
+		{"both counts", map[string]any{"shares_issued": 2400, "shares_unknown": 1500},
+			"cut-off shares: 2400 out, 1500 expired with spend unknown;"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ledger := map[string]any{
+				"shares":           []map[string]any{{"state": "issued"}, {"state": "unknown"}},
+				"shares_truncated": true,
+				"outstanding":      map[string]any{"sandboxes": 1500, "vcpu": 15, "memory_mb": 15000, "unsettled_records": 0},
+			}
+			for k, v := range tc.counts {
+				ledger[k] = v
+			}
+			f := &fakeCreateControl{link: true, version: 9,
+				grant:  json.RawMessage(`{"data_plane":"dp-eu","sandboxes":20,"vcpu":40,"memory_mb":81920,"life_seconds":3600}`),
+				ledger: ledger}
+			srv := httptest.NewServer(http.HandlerFunc(f.serve))
+			t.Cleanup(srv.Close)
+			h := newHarness(t)
+			h.env["SB_API_URL"] = srv.URL
+			if code := h.run("create-control"); code != exitOK {
+				t.Fatal(h.transcript(code))
+			}
+			if !strings.Contains(h.stdout.String(), tc.want) {
+				t.Fatalf("no %q in\n%s", tc.want, h.stdout.String())
+			}
+		})
 	}
 }
 
