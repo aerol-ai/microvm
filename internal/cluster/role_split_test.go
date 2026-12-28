@@ -132,7 +132,7 @@ func TestRoleSplitWorkerDoesNotJoinRaft(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 
 	worker, cleanupWorker := newTestAgentWithRole(t, "wkr", config.NodeRoleWorker,
-		[]string{leader.gossip.ml.LocalNode().Address()})
+		[]string{leader.gossip.selfGossipAddr})
 	defer cleanupWorker()
 
 	waitForGossipMember(t, leader, "wkr", 10*time.Second)
@@ -155,7 +155,7 @@ func TestRoleSplitIngressDoesNotJoinRaft(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 
 	_, cleanupIngress := newTestAgentWithRole(t, "ing", config.NodeRoleIngress,
-		[]string{leader.gossip.ml.LocalNode().Address()})
+		[]string{leader.gossip.selfGossipAddr})
 	defer cleanupIngress()
 
 	waitForGossipMember(t, leader, "ing", 10*time.Second)
@@ -175,7 +175,7 @@ func TestRoleSplitServerJoinsAsVoter(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 
 	_, cleanupServer := newTestClusterWithRole(t, "srv2", config.NodeRoleServer, false,
-		[]string{leader.gossip.ml.LocalNode().Address()})
+		[]string{leader.gossip.selfGossipAddr})
 	defer cleanupServer()
 
 	waitForVoter(t, leader, "srv2", 10*time.Second)
@@ -246,7 +246,7 @@ func TestRoleSplitHybridWorkerIngressDoesNotJoinRaft(t *testing.T) {
 	// order would work at the gate (the helper is order-independent) but we
 	// publish the form an operator would actually deploy with.
 	_, cleanupEdge := newTestAgentWithRole(t, "edge", "ingress,worker",
-		[]string{leader.gossip.ml.LocalNode().Address()})
+		[]string{leader.gossip.selfGossipAddr})
 	defer cleanupEdge()
 
 	waitForGossipMember(t, leader, "edge", 10*time.Second)
@@ -267,7 +267,7 @@ func TestRoleSplitHybridServerWorkerJoinsAsVoter(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 
 	_, cleanupSrvWk := newTestClusterWithRole(t, "srv-wk", "server,worker", false,
-		[]string{leader.gossip.ml.LocalNode().Address()})
+		[]string{leader.gossip.selfGossipAddr})
 	defer cleanupSrvWk()
 
 	waitForVoter(t, leader, "srv-wk", 10*time.Second)

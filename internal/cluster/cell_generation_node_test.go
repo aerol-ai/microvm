@@ -1177,7 +1177,7 @@ func TestFirstIDUpgradeCreateCommitsOnce(t *testing.T) {
 		NodeRole:                      config.NodeRoleWorker,
 		GossipBindAddr:                "127.0.0.1:0",
 		GossipAdvertiseAddr:           "127.0.0.1:0",
-		BootstrapPeers:                []string{leader.gossip.ml.LocalNode().Address()},
+		BootstrapPeers:                []string{leader.gossip.selfGossipAddr},
 		SelfAPIAdvertiseURL:           fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t)),
 		ClusterRaftCommitTimeout:      2 * time.Second,
 		ClusterCapacityGossipInterval: 200 * time.Millisecond,

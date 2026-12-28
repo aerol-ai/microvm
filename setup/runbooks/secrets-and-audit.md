@@ -2221,8 +2221,11 @@ uses) still gets 401. Once the node holds a key, a token that key does not
 check gets 401 again.
 
 Like [Token records unchecked](#token-records-unchecked), a new cell's
-workers answer 503 until the kubelet refreshes their mount of the root
-ConfigMap (up to about 2 minutes), and that burst does not page. When the
+workers cannot check a token until the kubelet refreshes their mount of
+the root ConfigMap (up to about 2 minutes). Until they pin the root and
+read an approval key, they report not ready and take no new sandbox
+(#2467), and a call that still reaches one gets 503. That burst does not
+page. When the
 alert fires, the node pins no root
 ([Gateway root missing](#gateway-root-missing) pages for that after 10
 minutes), or it pins the root but the gateways' key feed does not reach

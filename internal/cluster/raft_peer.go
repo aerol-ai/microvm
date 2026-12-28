@@ -49,14 +49,37 @@ import (
 var ErrRaftPeerNotServer = errors.New("cluster raft tls: the peer's certificate is not a server's")
 
 var (
-	// raftPeerRefusals counts refused Raft handshakes by reason (key):
-	// not_server, no_node_id, record_not_server, no_role, tombstoned,
-	// wrong_node.
+	// raftPeerRefusals counts refused Raft handshakes by reason (key), one
+	// of raftPeerRefusalReasons.
 	raftPeerRefusals = expvar.NewMap("aerolvm_cluster_raft_peer_refusals_total")
 	// raftLegacyCertPeers counts Raft handshakes taken from a certificate
 	// that names no role (rule 3: no record, switch off).
 	raftLegacyCertPeers = expvar.NewInt("aerolvm_cluster_raft_legacy_cert_handshakes_total")
 )
+
+// Raft refusal reasons, the keys of raftPeerRefusals.
+const (
+	raftPeerNotServer       = "not_server"
+	raftPeerNoNodeID        = "no_node_id"
+	raftPeerRecordNotServer = "record_not_server"
+	raftPeerNoRole          = "no_role"
+	raftPeerTombstoned      = "tombstoned"
+	raftPeerWrongNode       = "wrong_node"
+)
+
+// raftPeerRefusalReasons is every key of raftPeerRefusals. The alert
+// SandboxdClusterRaftPeerRefused reads all of them.
+var raftPeerRefusalReasons = []string{raftPeerNotServer, raftPeerNoNodeID, raftPeerRecordNotServer, raftPeerNoRole, raftPeerTombstoned, raftPeerWrongNode}
+
+func init() {
+	// Every series exists from the start, at 0 (#2074). A key first made
+	// by a refusal would be born at 1, and increase() sees no rise in a
+	// series that starts there, so a node's first refusal would not count
+	// toward SandboxdClusterRaftPeerRefused.
+	for _, reason := range raftPeerRefusalReasons {
+		raftPeerRefusals.Add(reason, 0)
+	}
+}
 
 // raftPeerPolicy is one node's Raft peer rule, shared by its listener and
 // its dials.
@@ -123,7 +146,7 @@ func (p *raftPeerPolicy) check(cs tls.ConnectionState, dialed string) error {
 // whether a legacy certificate was taken.
 func (p *raftPeerPolicy) refusal(nodeID string, leaf *x509.Certificate, dialed string) (string, bool, error) {
 	if leaf == nil || nodeID == "" {
-		return "no_node_id", false, fmt.Errorf("%w: the certificate names no node:<id>", ErrRaftPeerNotServer)
+		return raftPeerNoNodeID, false, fmt.Errorf("%w: the certificate names no node:<id>", ErrRaftPeerNotServer)
 	}
 	var view *peerTrustView
 	if p.trust != nil {
@@ -131,22 +154,22 @@ func (p *raftPeerPolicy) refusal(nodeID string, leaf *x509.Certificate, dialed s
 	}
 	named := certNamesRole(leaf)
 	if role := ExtractPeerRole(leaf); named && role != JoinRoleServer {
-		return "not_server", false, fmt.Errorf("%w: node %s's certificate names role %q", ErrRaftPeerNotServer, nodeID, role)
+		return raftPeerNotServer, false, fmt.Errorf("%w: node %s's certificate names role %q", ErrRaftPeerNotServer, nodeID, role)
 	}
 	rec, admitted := view.admittedRecord(nodeID)
 	if admitted && !rec.IsServer() {
-		return "record_not_server", false, fmt.Errorf("%w: node %s was admitted as %q", ErrRaftPeerNotServer, nodeID, rec.Role)
+		return raftPeerRecordNotServer, false, fmt.Errorf("%w: node %s was admitted as %q", ErrRaftPeerNotServer, nodeID, rec.Role)
 	}
 	if !named && p.requireRole {
-		return "no_role", false, fmt.Errorf("%w: node %s's certificate names no role (SB_CLUSTER_RAFT_REQUIRE_ROLE)", ErrRaftPeerNotServer, nodeID)
+		return raftPeerNoRole, false, fmt.Errorf("%w: node %s's certificate names no role (SB_CLUSTER_RAFT_REQUIRE_ROLE)", ErrRaftPeerNotServer, nodeID)
 	}
 	legacy := !named && !admitted
 	if view.tombstoned(nodeID, leaf, time.Now().UnixNano()) {
-		return "tombstoned", false, fmt.Errorf("%w: node %s", ErrPeerKeyRevoked, nodeID)
+		return raftPeerTombstoned, false, fmt.Errorf("%w: node %s", ErrPeerKeyRevoked, nodeID)
 	}
 	if dialed != "" {
 		if want, ok := p.serverAt(dialed); ok && want != nodeID {
-			return "wrong_node", false, fmt.Errorf("%w: %s is Raft server %s, and it showed node %s's certificate", ErrRaftPeerNotServer, dialed, want, nodeID)
+			return raftPeerWrongNode, false, fmt.Errorf("%w: %s is Raft server %s, and it showed node %s's certificate", ErrRaftPeerNotServer, dialed, want, nodeID)
 		}
 	}
 	return "", legacy, nil

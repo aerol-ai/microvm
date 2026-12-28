@@ -47,6 +47,13 @@ type caddyCoalescer struct {
 
 	mu      sync.Mutex
 	pending map[coalesceKey]pendingOp
+	// flushArmed is set while one timer is armed to drain the current
+	// Flush window (issue #120). Every Flush in the window shares that
+	// one timer and its one drain, instead of each arming its own timer
+	// and starting its own drain goroutine: a burst of 1,000 Flushes for
+	// different keys used to start 1,000 drains, of which the first took
+	// the whole batch and the other 999 found nothing to do.
+	flushArmed bool
 
 	stop chan struct{}
 	done chan struct{}
@@ -122,26 +129,16 @@ func (c *caddyCoalescer) Enqueue(id string, port int, do func() error) {
 	c.enqueue(id, port, do, nil)
 }
 
-// Flush enqueues do, waits for one coalesce window, drains, and returns the
-// result of do. Use this for ordering-critical callsites. ctx bounds how long
-// the caller is willing to wait; on ctx cancellation the op is left in the
-// pending map and the tick goroutine will eventually execute it, but the caller
-// stops waiting.
+// Flush enqueues do, waits for the coalesce window, drains, and returns the
+// result of do. Use this for ordering-critical callsites. The window opens at
+// the first Flush after a quiet spell and lasts one tick; every Flush in it
+// is drained together when it ends, so no Flush waits longer than one tick
+// for its drain. ctx bounds how long the caller is willing to wait; on ctx
+// cancellation the op is left in the pending map and the window's drain or
+// the tick goroutine executes it, but the caller stops waiting.
 func (c *caddyCoalescer) Flush(ctx context.Context, id string, port int, do func() error) error {
 	ch := make(chan error, 1)
 	c.enqueue(id, port, do, ch)
-
-	timer := time.NewTimer(c.tick)
-	defer timer.Stop()
-	select {
-	case err := <-ch:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		go c.drain()
-	}
-
 	select {
 	case err := <-ch:
 		return err
@@ -150,10 +147,26 @@ func (c *caddyCoalescer) Flush(ctx context.Context, id string, port int, do func
 	}
 }
 
+// drainFlushWindow ends a Flush window: it disarms the window, so the next
+// Flush opens a new one, then drains. Disarming comes first and under mu,
+// the lock enqueue holds while it adds an op and reads flushArmed: an op
+// added before the disarm is in this drain's batch, and one added after it
+// arms the next window. No Flush is left waiting on a window that never ends.
+func (c *caddyCoalescer) drainFlushWindow() {
+	c.mu.Lock()
+	c.flushArmed = false
+	c.mu.Unlock()
+	c.drain()
+}
+
 func (c *caddyCoalescer) enqueue(id string, port int, do func() error, notify chan<- error) {
 	key := coalesceKey{id: id, port: port}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if notify != nil && !c.flushArmed {
+		c.flushArmed = true
+		time.AfterFunc(c.tick, c.drainFlushWindow)
+	}
 	if prev, ok := c.pending[key]; ok {
 		// A prior op is being dropped. Notify any prior Flush waiters
 		// with a nil error — they got the eventual consistency they

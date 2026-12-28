@@ -494,6 +494,10 @@ func TestSignIdentityTokenAtGatewayRefusals(t *testing.T) {
 	other := identityPlacement("sb-other", "wkr-1")
 	other.Spec.Identity.RoleTag = "gone"
 	c.st.placements["sb-other"] = other
+	// Being deleted, but still with its identity and its owner (#2101).
+	deleting := identityPlacement("sb-deleting", "wkr-1")
+	deleting.State = cluster.PlacementStateDeleting
+	c.st.placements["sb-deleting"] = deleting
 	req := func(id string) cluster.IdentityTokenSignRequest {
 		return cluster.IdentityTokenSignRequest{SandboxID: id, IncarnationID: "inc-1"}
 	}
@@ -509,6 +513,7 @@ func TestSignIdentityTokenAtGatewayRefusals(t *testing.T) {
 		"the owner's id on a gateway's certificate": {"wkr-1", cluster.JoinRoleIngress, req("sb-1"), ErrSignNotOwner},
 		"an old lifetime":                           {"wkr-1", cluster.JoinRoleWorker, cluster.IdentityTokenSignRequest{SandboxID: "sb-1", IncarnationID: "inc-0"}, store.ErrNotFound},
 		"an unknown sandbox":                        {"wkr-1", cluster.JoinRoleWorker, req("sb-x"), store.ErrNotFound},
+		"a sandbox being deleted":                   {"wkr-1", cluster.JoinRoleWorker, req("sb-deleting"), store.ErrNotFound},
 		"no identity on it":                         {"wkr-1", cluster.JoinRoleWorker, req("sb-plain"), ErrIdentityNotOnSandbox},
 		"a confidential sandbox":                    {"wkr-1", cluster.JoinRoleWorker, req("sb-conf"), ErrSignConfidential},
 		"a tag off the list":                        {"wkr-1", cluster.JoinRoleWorker, req("sb-other"), ErrIdentityRoleRemoved},

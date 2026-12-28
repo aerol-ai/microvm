@@ -449,6 +449,36 @@ func TestCutoffRegisterSettles(t *testing.T) {
 	})
 }
 
+// TestCutoffRegister2bDependsOnOrder: row 2b is checked per record, so
+// the answer to one row depends on whether it comes before or after its
+// share's ack (#2142). Before the ack the share is issued, and the row
+// registers. After an ack that did not report it, the share no longer
+// counts as issued and nothing names the record, so the row is not_issued.
+func TestCutoffRegister2bDependsOnOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ackFirst bool
+		want     string
+	}{
+		{name: "before the ack", want: CutoffOutcomeRegistered},
+		{name: "after an ack that did not report it", ackFirst: true, want: CutoffOutcomeNotIssued},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCRFSM(t)
+			ack := func() {
+				h.share(opAckCutoffShare, CutoffShareCommand{HolderID: csHolder(1), ShareSeq: h.seq})
+			}
+			if tc.ackFirst {
+				ack()
+			}
+			if o := h.one(h.row("sb-a")); o.Outcome != tc.want {
+				t.Fatalf("the row's answer = %+v, want %s", o, tc.want)
+			}
+			h.checkLedger()
+		})
+	}
+}
+
 // TestCutoffRegisterPrunesClosedRows: a closed row's outcome goes once its
 // share has settled, and stays while it has not.
 func TestCutoffRegisterPrunesClosedRows(t *testing.T) {

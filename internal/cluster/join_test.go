@@ -918,7 +918,7 @@ func TestAdmittedWorkerGossipingServerNeverJoinsRaft(t *testing.T) {
 		t.Fatal("admitted worker is voter-eligible")
 	}
 	// It runs a server build and gossips role=server with a Raft address.
-	_, cleanupLiar := newJoinTestCluster(t, "liar", false, []string{leader.gossip.ml.LocalNode().Address()}, joinClusterOpts{role: config.NodeRoleServer})
+	_, cleanupLiar := newJoinTestCluster(t, "liar", false, []string{leader.gossip.selfGossipAddr}, joinClusterOpts{role: config.NodeRoleServer})
 	defer cleanupLiar()
 	waitFor(t, 10*time.Second, "liar in gossip", func() bool {
 		m, ok := leader.gossip.lookupMember("liar")
@@ -1127,7 +1127,7 @@ func TestAdoptSeedThenFollower(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 	ctx := context.Background()
 	followerCA := filepath.Join(t.TempDir(), "follower-ca")
-	follower, cleanupF := newJoinTestCluster(t, "adopt-f", false, []string{leader.gossip.ml.LocalNode().Address()}, joinClusterOpts{caDir: followerCA})
+	follower, cleanupF := newJoinTestCluster(t, "adopt-f", false, []string{leader.gossip.selfGossipAddr}, joinClusterOpts{caDir: followerCA})
 	defer cleanupF()
 	waitForVoter(t, leader, "adopt-f", 15*time.Second)
 	waitForFollowerToReachLeader(t, follower, "adopt-seed", 10*time.Second)

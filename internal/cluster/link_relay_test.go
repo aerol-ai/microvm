@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"log"
@@ -17,6 +18,19 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/config"
 )
+
+// Every relay refusal series exists before any refusal, at 0 (#2074), so
+// Prometheus sees a gateway's first refusal as a rise from 0
+// (SandboxdLinkRelayRefused reads role, address and port; promtool case in
+// setup/prometheus/testdata/sandboxd-cluster-sustained-refusal.test.yaml).
+// Run alone, no refusal has made a key yet.
+func TestLinkRelayRefusalsSeeded(t *testing.T) {
+	for _, reason := range []string{"unknown", "role", "dead", "address", "port", "dial"} {
+		if _, ok := linkRelayRefusals.Get(reason).(*expvar.Int); !ok {
+			t.Errorf("no %q series before a refusal", reason)
+		}
+	}
+}
 
 func TestLinkRelayPolicyTarget(t *testing.T) {
 	members := map[string]Member{

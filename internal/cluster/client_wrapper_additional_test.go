@@ -357,7 +357,7 @@ func TestAgentMembershipAndSecretRecipientUpdate(t *testing.T) {
 func TestClusterRemoveMemberLocalForcePath(t *testing.T) {
 	a, cleanupA := newTestCluster(t, "leader-remove", true, nil)
 	defer cleanupA()
-	b, cleanupB := newTestCluster(t, "follower-remove", false, []string{a.gossip.ml.LocalNode().Address()})
+	b, cleanupB := newTestCluster(t, "follower-remove", false, []string{a.gossip.selfGossipAddr})
 	defer cleanupB()
 
 	waitForLeader(t, a, 5*time.Second)

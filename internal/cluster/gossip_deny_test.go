@@ -180,7 +180,7 @@ func TestGossipRefusesDeniedNodeAtJoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer seed.Close()
-	addr := seed.ml.LocalNode().Address()
+	addr := seed.selfGossipAddr
 	join := func(id string) *gossipNode {
 		g, err := setupGossip(gossipSetupConfig{NodeID: id, BindAddr: "127.0.0.1:0", APIURL: "http://" + id, Role: config.NodeRoleWorker, BootstrapPeers: []string{addr}}, nil, logger)
 		if err != nil {

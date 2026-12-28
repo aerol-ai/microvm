@@ -1,0 +1,143 @@
+# promtool unit tests for the two cluster alerts that page on refusals
+# that keep coming (sandboxd-alerts.yml, #2074 item 4):
+# SandboxdClusterRaftPeerRefused (increase over 15m, for 15m) and
+# SandboxdLinkRelayRefused (role, address or port; increase over 10m, for
+# 10m). sandboxd makes every refusal series at 0 when it starts
+# (internal/cluster raft_peer.go and link_relay.go), so a node's first
+# refusal is a rise increase() can see, and the alert fires one window
+# after it. A series born at 1 by its first refusal (sandboxd before the
+# seed) hides that refusal, and the alert fires one refusal later.
+#
+# A lone refusal does not page, seeded or not: these alerts are for
+# refusals that keep coming (the byoc-wall check keeps SandboxdLinkRelayRefused
+# without a first-refusal clause, #2447). The last case pins that.
+# These alerts are not in the chart, so this runs on the setup rules only.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # A slow trickle that starts with the node's first refusal: one Raft
+  # refusal every 10 minutes from 11m, and one relay refusal every 5
+  # minutes from 11m. The seeded series (r1, l1) were 0 since the node
+  # started. The series r2 and l2 are born at 1 by their first refusal.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cluster_raft_peer_refusals_total{instance="r1:21212",job="sandboxd",key="not_server"}'
+        values: '0x10 1x9 2x9 3x9 4x9'
+      - series: 'aerolvm_cluster_raft_peer_refusals_total{instance="r1:21212",job="sandboxd",key="tombstoned"}'
+        values: '0x50'
+      - series: 'aerolvm_cluster_raft_peer_refusals_total{instance="r2:21212",job="sandboxd",key="not_server"}'
+        values: '_x10 1x9 2x9 3x9 4x9'
+      - series: 'aerolvm_cluster_link_relay_refusals_total{instance="l1:21212",job="sandboxd",key="address"}'
+        values: '0x10 1x4 2x4 3x4 4x4 5x4'
+      - series: 'aerolvm_cluster_link_relay_refusals_total{instance="l1:21212",job="sandboxd",key="dial"}'
+        values: '0x35'
+      - series: 'aerolvm_cluster_link_relay_refusals_total{instance="l2:21212",job="sandboxd",key="address"}'
+        values: '_x10 1x4 2x4 3x4 4x4 5x4'
+    alert_rule_test:
+      # Before any refusal, the series at 0 page nothing.
+      - eval_time: 10m
+        alertname: SandboxdClusterRaftPeerRefused
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdLinkRelayRefused
+        exp_alerts: []
+      # Ten minutes after the first relay refusal: the seeded gateway
+      # fires; the one whose first refusal made its series waits for its
+      # second (16m), until 26m.
+      - eval_time: 21m
+        alertname: SandboxdLinkRelayRefused
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "l1:21212"
+              key: address
+              severity: warning
+            exp_annotations:
+              summary: "the gateway keeps refusing relays the orchestrator asks for"
+              description: "l1:21212 refused relays for 10 minutes (address): the orchestrator asked to reach a node that is not a worker, or a worker whose gossiped address or port a relay may not reach. One during a gateway's own reconnect is normal; this long is not."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#link-relay-refused-sandboxdlinkrelayrefused"
+      # Fifteen minutes after the first Raft refusal: the seeded server
+      # fires; the other waits for its second refusal (21m), until 36m.
+      - eval_time: 26m
+        alertname: SandboxdClusterRaftPeerRefused
+        exp_alerts:
+          - exp_labels:
+              component: cluster-mtls
+              instance: "r1:21212"
+              key: not_server
+              severity: warning
+            exp_annotations:
+              summary: "sandboxd is refusing Raft connections"
+              description: "r1:21212 refused Raft connections (not_server) for 15 minutes. Its log names the peer and the reason."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
+      - eval_time: 26m
+        alertname: SandboxdLinkRelayRefused
+        exp_alerts:
+          - exp_labels:
+              component: byoc-wall
+              instance: "l1:21212"
+              key: address
+              severity: warning
+            exp_annotations:
+              summary: "the gateway keeps refusing relays the orchestrator asks for"
+              description: "l1:21212 refused relays for 10 minutes (address): the orchestrator asked to reach a node that is not a worker, or a worker whose gossiped address or port a relay may not reach. One during a gateway's own reconnect is normal; this long is not."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#link-relay-refused-sandboxdlinkrelayrefused"
+          - exp_labels:
+              component: byoc-wall
+              instance: "l2:21212"
+              key: address
+              severity: warning
+            exp_annotations:
+              summary: "the gateway keeps refusing relays the orchestrator asks for"
+              description: "l2:21212 refused relays for 10 minutes (address): the orchestrator asked to reach a node that is not a worker, or a worker whose gossiped address or port a relay may not reach. One during a gateway's own reconnect is normal; this long is not."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#link-relay-refused-sandboxdlinkrelayrefused"
+      - eval_time: 36m
+        alertname: SandboxdClusterRaftPeerRefused
+        exp_alerts:
+          - exp_labels:
+              component: cluster-mtls
+              instance: "r1:21212"
+              key: not_server
+              severity: warning
+            exp_annotations:
+              summary: "sandboxd is refusing Raft connections"
+              description: "r1:21212 refused Raft connections (not_server) for 15 minutes. Its log names the peer and the reason."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
+          - exp_labels:
+              component: cluster-mtls
+              instance: "r2:21212"
+              key: not_server
+              severity: warning
+            exp_annotations:
+              summary: "sandboxd is refusing Raft connections"
+              description: "r2:21212 refused Raft connections (not_server) for 15 minutes. Its log names the peer and the reason."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#raft-peer-certificates"
+
+  # A lone refusal on a seeded node, then none: it never pages. Each
+  # alert's window holds the rise for exactly as long as its `for`, and
+  # the rise leaves the window as the wait ends.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cluster_raft_peer_refusals_total{instance="r3:21212",job="sandboxd",key="wrong_node"}'
+        values: '0x10 1x50'
+      - series: 'aerolvm_cluster_link_relay_refusals_total{instance="l3:21212",job="sandboxd",key="port"}'
+        values: '0x10 1x50'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdLinkRelayRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdLinkRelayRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdClusterRaftPeerRefused
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdClusterRaftPeerRefused
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: SandboxdClusterRaftPeerRefused
+        exp_alerts: []

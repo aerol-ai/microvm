@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"expvar"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -343,6 +344,9 @@ func TestSupervisorNotesNoEndBeforeReady(t *testing.T) {
 		{name: "ignores SIGTERM before it serves; Stop kills it", script: "trap '' TERM; while :; do sleep 0.05; done", stop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// No wait and no limit: the loop of #2381, which this test
+			// needs many ends of.
+			respawnPolicy(t, 0, 0, math.MaxInt, time.Minute)
 			var spawns atomic.Int64
 			sup := NewSupervisor(func(ctx context.Context, socketPath string) (*exec.Cmd, error) {
 				spawns.Add(1)
@@ -372,7 +376,8 @@ func TestSupervisorNotesNoEndBeforeReady(t *testing.T) {
 				}
 				return
 			}
-			// exited respawns at once: let it start this many workers.
+			// With no wait, exited respawns at once: let it start this many
+			// workers.
 			deadline := time.Now().Add(20 * time.Second)
 			for spawns.Load() < starts && time.Now().Before(deadline) {
 				time.Sleep(5 * time.Millisecond)

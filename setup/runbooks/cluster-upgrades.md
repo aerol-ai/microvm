@@ -457,11 +457,16 @@ build). There is no flag that skips the check.
 The refusal names the command. The customer runs it in their cluster:
 
 ```bash title="Customer's machine"
-helm upgrade aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version <target> \
-  --namespace aerolvm-system --reuse-values
+helm upgrade <release> oci://ghcr.io/aerol-ai/charts/aerolvm --version <target> \
+  --namespace <namespace> --reuse-values
 ```
 
 `<target>` is the rollout's release without the `v`, for example `0.9.0`.
+`<release>` and `<namespace>` are the release name and namespace the
+customer installed the chart with. They are `aerolvm` and
+`aerolvm-system` unless the customer chose others. The cell does not
+know them, so the refusal does not fill them in. `helm list -A` on the
+customer's side shows both.
 On the EKS stack, update the stack with that AerolVM version instead. The
 new operator reports its release by itself. Then start the rollout again.
 

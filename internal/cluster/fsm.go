@@ -543,6 +543,23 @@ func (c command) hasSecretUpdate() bool {
 	return c.placementSecrets().hasUpdate()
 }
 
+// requireReservationExpiry refuses a reservation with no expiry before it
+// enters Raft (#2435). The FSM reads ExpiresUnix 0 three ways: the sweep
+// never ends such a row (reservationExpiredAt), a new reserve overwrites it
+// as expired (checkReservationLocked), and its owner's renew is refused as
+// expired (renewReservationLocked). The apply side keeps those readings: a
+// new refusal there would change how old logs replay. No proposer sends 0
+// (ReserveOnTarget refuses a ttl of 0 or less), so this keeps a bug or a
+// hand-made forward from writing the one value the FSM has no single
+// meaning for. A renew carries no expiry (RenewTTLSeconds) and is not
+// checked here.
+func requireReservationExpiry(sandboxID string, expiresUnix int64) error {
+	if expiresUnix <= 0 {
+		return fmt.Errorf("cluster: reservation of %q has no expiry (expires_unix %d); a reservation must expire", sandboxID, expiresUnix)
+	}
+	return nil
+}
+
 // validateCommandLifecycle rejects unfenced lifecycle and secret mutations
 // before they enter Raft. The FSM repeats secret-handle validation so direct
 // apply tests and future callers cannot bypass the one-way provider contract.
@@ -565,11 +582,19 @@ func validateCommandLifecycle(c command) error {
 		if err := requireIncarnation(c.SandboxID, c.IncarnationID, "placement write"); err != nil {
 			return err
 		}
+		if c.Op == opReserve && !c.RenewOnly {
+			if err := requireReservationExpiry(c.SandboxID, c.ExpiresUnix); err != nil {
+				return err
+			}
+		}
 		return validateSecret(c)
 	case opReserveBatch:
 		for _, reservation := range c.Reservations {
 			cmd := commandFromReservation(reservation)
 			if err := requireIncarnation(cmd.SandboxID, cmd.IncarnationID, "reservation"); err != nil {
+				return err
+			}
+			if err := requireReservationExpiry(cmd.SandboxID, cmd.ExpiresUnix); err != nil {
 				return err
 			}
 			if err := validateSecret(cmd); err != nil {
@@ -4232,7 +4257,9 @@ func (f *placementFSM) expiredReservationIDs(now int64) []string {
 // reservation whose expiry has passed at now. A row expires the second
 // after ExpiresUnix, not at it. The leader's sweep lists rows by this rule
 // (expiredReservationIDs) and checks each again by it at its read
-// (reconcileReservations), so the two can never disagree on a row.
+// (reconcileReservations), so the two can never disagree on a row. A row
+// with ExpiresUnix 0 never expires here; no proposal can write one
+// (requireReservationExpiry).
 func reservationExpiredAt(p Placement, ok bool, now int64) bool {
 	return ok && p.IsReserved() && p.ExpiresUnix != 0 && now > p.ExpiresUnix
 }

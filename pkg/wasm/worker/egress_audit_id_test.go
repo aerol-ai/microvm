@@ -19,12 +19,16 @@ var workerEgressIDForm = regexp.MustCompile(`^ae-[0-9a-f]{32}$`)
 func TestWorkerEgressPostAndSpillShareOneID(t *testing.T) {
 	t.Cleanup(func() { workerEgressIngestDown.Store(nil) })
 	client := workerEgressHTTP
-	workerEgressHTTP = &http.Client{Timeout: 100 * time.Millisecond}
 	t.Cleanup(func() { workerEgressHTTP = client })
 
 	for _, tc := range []struct {
-		name    string
-		answer  func(w http.ResponseWriter, release <-chan struct{})
+		name   string
+		answer func(w http.ResponseWriter, release <-chan struct{})
+		// timeout: how long the worker waits for the answer. Short only
+		// where the worker must give up. A case whose ingest answers had
+		// the same 100 ms: on a loaded runner its answer came later, the
+		// worker gave up, and the spill line said posted.
+		timeout time.Duration
 		spilled bool
 		// posted: the spill line says its post got no answer, so it may
 		// have reached the ingest.
@@ -36,6 +40,7 @@ func TestWorkerEgressPostAndSpillShareOneID(t *testing.T) {
 				<-release
 				w.WriteHeader(http.StatusAccepted)
 			},
+			timeout: 100 * time.Millisecond,
 			spilled: true,
 			posted:  true,
 		},
@@ -44,6 +49,17 @@ func TestWorkerEgressPostAndSpillShareOneID(t *testing.T) {
 			answer: func(w http.ResponseWriter, _ <-chan struct{}) {
 				http.Error(w, "sandbox validation unavailable", http.StatusServiceUnavailable)
 			},
+			timeout: 10 * time.Second,
+			spilled: true,
+		},
+		{
+			// A slow answer is an answer: as a busy runner gives one.
+			name: "the ingest answers 503 slowly",
+			answer: func(w http.ResponseWriter, _ <-chan struct{}) {
+				time.Sleep(150 * time.Millisecond)
+				http.Error(w, "sandbox validation unavailable", http.StatusServiceUnavailable)
+			},
+			timeout: 10 * time.Second,
 			spilled: true,
 		},
 		{
@@ -51,9 +67,19 @@ func TestWorkerEgressPostAndSpillShareOneID(t *testing.T) {
 			answer: func(w http.ResponseWriter, _ <-chan struct{}) {
 				w.WriteHeader(http.StatusAccepted)
 			},
+			timeout: 10 * time.Second,
+		},
+		{
+			name: "the ingest takes it slowly",
+			answer: func(w http.ResponseWriter, _ <-chan struct{}) {
+				time.Sleep(150 * time.Millisecond)
+				w.WriteHeader(http.StatusAccepted)
+			},
+			timeout: 10 * time.Second,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			workerEgressHTTP = &http.Client{Timeout: tc.timeout}
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)

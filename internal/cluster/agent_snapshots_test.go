@@ -36,7 +36,7 @@ func TestAgentDelegatesSnapshotHomeToControlPlane(t *testing.T) {
 	defer srv.Close()
 
 	agent, cleanupAgent := newTestAgentWithRole(t, "wkr-agent-snap", config.NodeRoleWorker,
-		[]string{server.gossip.ml.LocalNode().Address()})
+		[]string{server.gossip.selfGossipAddr})
 	defer cleanupAgent()
 	waitForGossipMember(t, server, "wkr-agent-snap", 10*time.Second)
 

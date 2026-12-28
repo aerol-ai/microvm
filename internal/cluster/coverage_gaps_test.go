@@ -468,7 +468,7 @@ func TestFollowerForwardsRemoveMemberToLeader(t *testing.T) {
 	}
 	leader, cleanupLeader := newTestCluster(t, "leader-fwd-remove", true, nil)
 	defer cleanupLeader()
-	follower, cleanupFollower := newTestCluster(t, "follower-fwd-remove", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "follower-fwd-remove", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForLeader(t, leader, 10*time.Second)
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
@@ -759,7 +759,7 @@ func TestFollowerApplyEncodedReturnsNotLeader(t *testing.T) {
 	}
 	leader, cleanupLeader := newTestCluster(t, "leader-apply-encoded", true, nil)
 	defer cleanupLeader()
-	follower, cleanupFollower := newTestCluster(t, "follower-apply-encoded", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "follower-apply-encoded", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForLeader(t, leader, 10*time.Second)
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)

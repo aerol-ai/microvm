@@ -93,7 +93,7 @@ func TestVoterAutoJoinAddrChangeAndAddErrors(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-vaj", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-vaj", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	promoteToVoter(t, leader, follower)
 
@@ -129,7 +129,7 @@ func TestVoterAutoJoinReAddVoterAndNonvoterPaths(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-vaj2", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-vaj2", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	promoteToVoter(t, leader, follower)
 

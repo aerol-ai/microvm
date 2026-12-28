@@ -402,6 +402,15 @@ func (s *Service) ReservedSecretBindingAndExpiry(ctx context.Context, sandboxID 
 	if incarnationID == "" {
 		return cluster.PlacementSecrets{}, 0, errors.New("reserved placement incarnation_id is required")
 	}
+	// One second stricter than the cluster's rule on purpose (#2435). The
+	// cluster ends a row the second after ExpiresUnix (reservationExpiredAt
+	// in internal/cluster), on the leader's clock. This check runs on the
+	// target's own clock, and the create it starts must reach the leader
+	// again (its renew, or its place) while the row lives: a row in its last
+	// second would most likely be gone by then. Failing here costs a 503 the
+	// client retries; going on costs a seal for a create the leader then
+	// refuses. 0 is "no expiry", as in the cluster's sweep, and no proposal
+	// can write it.
 	if placement.ExpiresUnix > 0 && time.Now().Unix() >= placement.ExpiresUnix {
 		return cluster.PlacementSecrets{}, 0, fmt.Errorf("%w: reserved placement has expired", ErrReservedPlacementGone)
 	}
