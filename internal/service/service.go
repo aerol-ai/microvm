@@ -961,6 +961,10 @@ type Service struct {
 	// as applyHTTPPortRoute does with httpRouteLocks, so the last write
 	// always matches the fence. Innermost: taken after customDomainRouteLocks.
 	rootRouteLocks keyedLocks[string]
+	// customDomainCerts is the custom-domain certificate sweep's work: the
+	// names the TLS ask allowed an attempt, and detached names whose
+	// certificate to delete (custom_domain_certs.go).
+	customDomainCerts customDomainCertWork
 	// l4RouteLocks is the same rule for a TCP or TLS exposure's route.
 	l4RouteLocks   keyedLocks[portLockKey]
 	allowlistLocks keyedLocks[string]
@@ -5519,6 +5523,13 @@ func (s *Service) destroySandboxLocked(ctx context.Context, id string) error {
 		return nil
 	}
 	s.finishSandboxVolumeDeletes(ctx, id, dwsVolumes)
+	// The row delete took the domain rows with it (ON DELETE CASCADE);
+	// their certificates go from the edge's storage too (#127). Only on a
+	// destroy: a stale copy's teardown (destroyStaleLocalSandbox) or a
+	// reap leaves the domains to the sandbox's other or next home.
+	for _, cd := range sandbox.CustomDomains {
+		s.queueCustomDomainCertDelete(cd.Hostname)
+	}
 	if s.testAfterStoreDeleteOnDestroy != nil {
 		s.testAfterStoreDeleteOnDestroy()
 	}

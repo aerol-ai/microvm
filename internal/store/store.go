@@ -6292,6 +6292,64 @@ func (s *Store) SetCustomDomainStatus(ctx context.Context, hostname string, stat
 	return nil
 }
 
+// AdvanceCustomDomainStatus moves hostname to status, stamped at, only
+// when it is in one of from, and reports whether it moved. The issuance
+// sweep (#132) moves a domain this way, so it never undoes a newer move: a
+// detach, a re-attach (back to pending_dns), or the sweep's own earlier
+// step. One UPDATE that checks its own condition, on the writer.
+func (s *Store) AdvanceCustomDomainStatus(ctx context.Context, hostname string, from []models.CustomDomainStatus, status models.CustomDomainStatus, lastError string, at time.Time) (bool, error) {
+	if hostname == "" || len(from) == 0 {
+		return false, nil
+	}
+	args := []any{string(status), lastError, at.UTC(), hostname}
+	marks := make([]string, len(from))
+	for i, f := range from {
+		marks[i] = "?"
+		args = append(args, string(f))
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE sandbox_custom_domains
+		SET status = ?, last_error = ?, updated_at = ?
+		WHERE hostname = ? AND status IN (`+strings.Join(marks, ",")+`)
+	`, args...)
+	if err != nil {
+		return false, fmt.Errorf("advance custom domain status: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ListCustomDomainsInStatus returns this node's rows in status, oldest
+// change first, at most limit. The issuance sweep reads the issuing rows
+// each pass: a plain read, on the read-only pool.
+func (s *Store) ListCustomDomainsInStatus(ctx context.Context, status models.CustomDomainStatus, limit int) ([]CustomDomainRow, error) {
+	rows, err := s.rdb.QueryContext(ctx, `
+		SELECT hostname, sandbox_id, status, last_error, target_port, created_at, updated_at
+		FROM sandbox_custom_domains
+		WHERE status = ?
+		ORDER BY updated_at ASC, hostname ASC
+		LIMIT ?
+	`, string(status), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list custom domains in status: %w", err)
+	}
+	defer rows.Close()
+	var out []CustomDomainRow
+	for rows.Next() {
+		var r CustomDomainRow
+		var st string
+		if err := rows.Scan(&r.Hostname, &r.SandboxID, &st, &r.LastError, &r.TargetPort, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan custom domain row: %w", err)
+		}
+		r.Status = models.CustomDomainStatus(st)
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate custom domains in status: %w", err)
+	}
+	return out, nil
+}
+
 // loadCustomDomains is the single-sandbox sibling of attachCustomDomainsBulk,
 // called from Get. Mirrors loadPorts's shape so callers can read the two
 // collections side-by-side without thinking about transaction nesting.
