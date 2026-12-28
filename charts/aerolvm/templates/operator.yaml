@@ -4,16 +4,20 @@
 {{- $workerNS := .Values.cluster.workerNamespace }}
 # The operator (plans/kubernetes-v2-architecture.md §7.4). Two replicas,
 # one leader. Its rights, all below:
-# - In its own namespace and the worker namespace: every verb on pods,
-#   Secrets, ConfigMaps, Services and volume claims; events, leases and
-#   its own two kinds; in the worker namespace, the data ring rewrap Job.
+# - In its own namespace: every verb on pods, Secrets, Services and volume
+#   claims; ConfigMaps read and created, and updated only by name (the
+#   ones it writes); events, leases and its own two kinds.
+# - In the worker namespace, only what it makes there: worker pods, their
+#   Secrets, the ConfigMap and Service copies (ConfigMaps updated only by
+#   name), the data ring rewrap Job; and read on its own two kinds.
 # - Nodes and Karpenter NodeClaims (read; a NodeClaim deleted to return an
 #   emptied machine). The API server's Service and EndpointSlice in
 #   default, and the ServiceCIDRs (read, C24). TokenReview (a joining
 #   pod's identity, §15.2). Its own two CRDs (read, by name: the release
 #   they came from). In pod mode, the sandbox namespace's Role.
 # - Some only when a value turns them on: external-CA mode, enterprise
-#   mode, a remote cell's sub-CA issuer.
+#   mode, a remote cell's sub-CA issuer, and get on the bank's own Gateway
+#   (cluster.gateways.gatewayRef.readAddresses).
 # Its token is worth admin of its two namespaces (#2463): a pod it makes
 # can run as any service account there, and the worker namespace allows
 # privileged pods. Guard it like a cluster-admin credential.
