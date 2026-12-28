@@ -81,7 +81,7 @@ func TestCachedCallAfterRecreateOnAnotherNodeReachesTheNewOwner(t *testing.T) {
 			f.recreate("sb-1", "worker-b", "")
 
 			serves0 := expvarInt(t, "aerolvm_cluster_owner_lease_serves_total")
-			reroutes0 := expvarInt(t, "aerolvm_cluster_route_leader_reroutes_total")
+			reroutes0 := rerouteTotal(t)
 			before := f.snapshot()
 			rr := f.call("ingress-1", v.method, "sb-1", v.body, "")
 			d := f.snapshot().since(before)
@@ -89,7 +89,7 @@ func TestCachedCallAfterRecreateOnAnotherNodeReachesTheNewOwner(t *testing.T) {
 			if got := expvarInt(t, "aerolvm_cluster_owner_lease_serves_total") - serves0; got != 0 {
 				t.Fatalf("lease serves delta = %d, want 0: worker-a holds no row", got)
 			}
-			if got := expvarInt(t, "aerolvm_cluster_route_leader_reroutes_total") - reroutes0; got != 1 {
+			if got := rerouteTotal(t) - reroutes0; got != 1 {
 				t.Fatalf("leader reroutes delta = %d, want 1", got)
 			}
 			// worker-a turns the cached forward down, and the edge asks the
@@ -429,13 +429,13 @@ func TestNoLeaderAfterNotHereAnswers503(t *testing.T) {
 func TestSingleNodeAnswersAnIDWithNoRowLocally(t *testing.T) {
 	lh, ran := local()
 	h := Wrap(svcWithStore(t, cluster.NewNoop("self", "", "")), Options{WriteError: writeErr}, lh)
-	reroutes0 := expvarInt(t, "aerolvm_cluster_route_leader_reroutes_total")
+	reroutes0 := rerouteTotal(t)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req("sb-1"))
 	if !*ran {
 		t.Fatalf("local handler did not run; status %d", rr.Code)
 	}
-	if got := expvarInt(t, "aerolvm_cluster_route_leader_reroutes_total") - reroutes0; got != 0 {
+	if got := rerouteTotal(t) - reroutes0; got != 0 {
 		t.Fatalf("leader reroutes delta = %d, want 0", got)
 	}
 	if expvar.Get("aerolvm_cluster_route_leader_reroutes_total") == nil {
@@ -587,7 +587,7 @@ func TestRouteRecheckOffRoutesAsBefore(t *testing.T) {
 		f.prove("worker-a", "sb-1", 0)
 		f.recreate("sb-1", "worker-b", "")
 
-		reroutes0 := expvarInt(t, "aerolvm_cluster_route_leader_reroutes_total")
+		reroutes0 := rerouteTotal(t)
 		before := f.snapshot()
 		rr := f.call("ingress-1", http.MethodDelete, "sb-1", "", "")
 		d := f.snapshot().since(before)
@@ -595,7 +595,7 @@ func TestRouteRecheckOffRoutesAsBefore(t *testing.T) {
 		if d.leaderReads != 0 || d.notHere["worker-a"] != 1 || d.hinted["ingress-1"] != 1 || d.lookupHinted["ingress-1"] != 0 {
 			t.Fatalf("leader reads=%d not-here=%d cache-hinted=%d lookup-hinted=%d; want 0, 1, 1, 0", d.leaderReads, d.notHere["worker-a"], d.hinted["ingress-1"], d.lookupHinted["ingress-1"])
 		}
-		if got := expvarInt(t, "aerolvm_cluster_route_leader_reroutes_total") - reroutes0; got != 0 {
+		if got := rerouteTotal(t) - reroutes0; got != 0 {
 			t.Fatalf("leader reroutes delta = %d, want 0", got)
 		}
 	})
