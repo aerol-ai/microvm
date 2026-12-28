@@ -404,6 +404,21 @@ func TestPollerPublishesScaleMetrics(t *testing.T) {
 	}
 }
 
+// The active-TCP floor metrics (issue #121): the counter adds each poll's
+// count, the gauge holds only the last one, so a 0 clears it.
+func TestRecordActiveTCPFloor(t *testing.T) {
+	before := activeTCPFloorTotal.Value()
+	for _, held := range []int{3, 0, 2} {
+		RecordActiveTCPFloor(held)
+		if got := activeTCPFloorLast.Value(); got != int64(held) {
+			t.Fatalf("after RecordActiveTCPFloor(%d): last = %d", held, got)
+		}
+	}
+	if got := activeTCPFloorTotal.Value() - before; got != 5 {
+		t.Fatalf("total delta = %d, want 5", got)
+	}
+}
+
 func mapValue(m interface{ Get(string) expvar.Var }, key string) int64 {
 	v := m.Get(key)
 	if v == nil {
