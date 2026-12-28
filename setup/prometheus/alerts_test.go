@@ -234,6 +234,7 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		"SandboxdGatewaySignerResetPending": "warning",
 		"SandboxdGatewayKeysRefused":        "critical",
 		"SandboxdGatewayRootPublishDenied":  "critical", // refused on a root ConfigMap (#2440)
+		"SandboxdTokenRecordGateNotReady":   "critical", // no approval key or revoked list held (#2459)
 		// The gateways' root (#2004).
 		"SandboxdGatewayRootChanged":    "critical",
 		"SandboxdGatewayRootMissing":    "critical",

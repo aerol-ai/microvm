@@ -2176,6 +2176,35 @@ stop working: make new ones.
 3. It clears on the node's next read (every minute, and on a lookup at
    most every 5 s) once a gateway answers. No restart is needed.
 
+### Token record gate not ready
+
+`SandboxdTokenRecordGateNotReady`: a gateway or worker of a remote cell
+pins the gateways' root, but for 10 minutes it has held no live approval
+key (`key="approval_keys"`) or no signed revoked-token list
+(`key="revoked_list"`). It refuses every API token record with 503 now,
+whether or not anyone calls. [Token records unchecked](#token-records-unchecked)
+counts refusals, so it needs callers that keep coming: on a cell whose
+only API token is one cron job's, the job gives up after a minute and
+that alert never fires. This one reads the gate itself, through
+`aerolvm_token_record_gate`:
+
+- `approval_keys`: the live approval keys the node holds. At 0, every
+  record is refused `no_keys`.
+- `revoked_list`: 1 once the node has read a revoked list the gateways'
+  root signed since it started (a gateway signs an empty list too), else
+  0. At 0, every record is refused `no_revoked_list`.
+
+A new cell's workers get both within about 2 minutes of the gateways
+publishing the root, and a root change drops the keys until the next
+read, about a minute. Neither lasts 10 minutes. A node that pins no root
+does not fire this; [Gateway root missing](#gateway-root-missing) pages
+for it.
+
+Follow the steps of [Token records unchecked](#token-records-unchecked):
+the same key feed brings the approval keys and the revoked list. It
+clears on the node's next read once a gateway answers (every minute on a
+worker, every 30 seconds on a gateway). No restart is needed.
+
 ### Sandbox tokens unchecked
 
 `SandboxdSandboxTokensUnchecked`: a gateway or worker of a remote cell has

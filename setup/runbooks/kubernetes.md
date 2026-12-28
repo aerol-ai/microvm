@@ -1845,6 +1845,22 @@ so it keeps that name and its runbook:
 **Check.** Check that a gateway pod's signer is ready
 (`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
 
+## SandboxdTokenRecordGateNotReady
+
+**What it means.** A gateway or worker of a remote cell pins the gateways'
+root, but for 10 minutes it has held no live approval key, or no signed
+revoked-token list, from the gateways' key feed. API tokens get 503 on
+that pod, whether or not anyone calls: this alert reads the gate's own
+gauge, `aerolvm_token_record_gate`, so it does not wait for refusals to
+count. This is an outage of the key feed, not a security incident. This
+alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Token record gate not ready](secrets-and-audit.md#token-record-gate-not-ready).
+
+**Check.** As for `SandboxdTokenRecordsUnchecked`: a gateway pod's signer
+must be ready, and the pod must reach the gateways over the cluster
+network.
+
 ## SandboxdSandboxTokensUnchecked
 
 **What it means.** A gateway or worker of a remote cell has kept answering

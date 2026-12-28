@@ -533,6 +533,43 @@ func TestRootPublishDeniedReported(t *testing.T) {
 	}
 }
 
+// #2459: aerolvm_token_record_gate says what a remote data node's token
+// record gate can check now, with no caller: no approval key and no
+// revoked list before its mount holds the root, both once a read under
+// the root brought them, the keys gone (and back) when the root they came
+// under leaves the mount, and the revoked list kept through that, as the
+// gate keeps it.
+func TestTokenRecordGateGauge(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	rc.workerRoots.set(func(f *rootConfigMap) { f.lag = true }) // the kubelet has not refreshed the worker's mount
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	gate := func(keys, list int64, when string) {
+		t.Helper()
+		rc.worker.gatewayKeysPass(ctx)
+		if k, l := mapCount(tokenRecordGate, "approval_keys"), mapCount(tokenRecordGate, "revoked_list"); k != keys || l != list {
+			t.Fatalf("%s: approval_keys %d, revoked_list %d; want %d, %d", when, k, l, keys, list)
+		}
+	}
+	gate(0, 0, "before the worker's mount holds the root")
+	rc.workerRoots.sync()
+	gate(1, 1, "once the mount holds the root")
+	root := rc.cellRoot().Public().(ed25519.PublicKey)
+	other := testRoot(newTestCipher(t)).Public().(ed25519.PublicKey)
+	rc.workerRoots.set(func(f *rootConfigMap) {
+		f.value = gatewaysigner.FormatRoots([]ed25519.PublicKey{other})
+		f.syncLocked()
+	})
+	gate(0, 1, "with the gateways' root gone from the mount")
+	rc.workerRoots.set(func(f *rootConfigMap) {
+		f.value = gatewaysigner.FormatRoots([]ed25519.PublicKey{root})
+		f.syncLocked()
+	})
+	gate(1, 1, "with the root back")
+}
+
 // #2004 review: a gateway whose Secret read fails signs on with the state
 // it read last for a while, but publishes no root from it: after a wipe
 // another gateway wrote a new root, and writing the old one back would
