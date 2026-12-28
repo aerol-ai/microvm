@@ -13,11 +13,12 @@ var full = NodeMeta{
 	NodeID: "w1", NodeName: "w1-display", APIURL: "http://w1.w.ns.svc:21212", DataPlaneHost: "w1.w.ns.svc",
 	RaftAddr: "w1.w.ns.svc:7000", InternalURL: "https://10.244.3.4:7002", Role: "worker",
 	PublicHost: "sandboxes.example.com", FSMOpsVersion: 23, PATScope: "host", BuildVersion: "v0.7.8",
-	Arch: "amd64", Restarting: true, CellLinked: true, LinkServer: true,
+	Arch: "amd64", Restarting: true, CellLinked: true, LinkServer: true, CAKeyHeld: new(bool),
 }
 
 // TestFitCutsInOrder pins the order fields go in, which peers depend on:
-// display fields first, internal_url next, Raft identity last.
+// the CA key flag first, display fields next, internal_url next, Raft
+// identity last.
 func TestFitCutsInOrder(t *testing.T) {
 	whole := Encode(full)
 	cases := []struct {
@@ -26,18 +27,19 @@ func TestFitCutsInOrder(t *testing.T) {
 		dropped []string
 	}{
 		{name: "fits whole", limit: len(whole)},
-		{name: "display fields", limit: len(whole) - 1, dropped: []string{"node_name", "public_host"}},
-		{name: "internal URL", limit: len(Encode(cutDowns(full)[0])) - 1, dropped: []string{"node_name", "internal_url", "public_host"}},
-		{name: "data plane and extras", limit: len(Encode(cutDowns(full)[1])) - 1,
-			dropped: []string{"node_name", "data_plane_host", "internal_url", "public_host", "ps", "bv", "ar", "rs", "cl", "lk"}},
-		{name: "API URL", limit: len(Encode(cutDowns(full)[2])) - 1,
-			dropped: []string{"node_name", "api_url", "data_plane_host", "internal_url", "public_host", "ps", "bv", "ar", "rs", "cl", "lk"}},
-		{name: "role", limit: len(Encode(cutDowns(full)[3])) - 1,
-			dropped: []string{"node_name", "api_url", "data_plane_host", "internal_url", "role", "public_host", "ps", "bv", "ar", "rs", "cl", "lk"}},
-		{name: "Raft identity", limit: len(Encode(cutDowns(full)[4])) - 1,
-			dropped: []string{"node_name", "api_url", "data_plane_host", "raft_addr", "internal_url", "role", "public_host", "fv", "ps", "bv", "ar", "rs", "cl", "lk"}},
-		{name: "nothing fits", limit: len(Encode(cutDowns(full)[5])) - 1,
-			dropped: []string{"node_id", "node_name", "api_url", "data_plane_host", "raft_addr", "internal_url", "role", "public_host", "fv", "ps", "bv", "ar", "rs", "cl", "lk"}},
+		{name: "CA key flag", limit: len(whole) - 1, dropped: []string{"ck"}},
+		{name: "display fields", limit: len(Encode(cutDowns(full)[0])) - 1, dropped: []string{"node_name", "public_host", "ck"}},
+		{name: "internal URL", limit: len(Encode(cutDowns(full)[1])) - 1, dropped: []string{"node_name", "internal_url", "public_host", "ck"}},
+		{name: "data plane and extras", limit: len(Encode(cutDowns(full)[2])) - 1,
+			dropped: []string{"node_name", "data_plane_host", "internal_url", "public_host", "ps", "bv", "ar", "rs", "cl", "lk", "ck"}},
+		{name: "API URL", limit: len(Encode(cutDowns(full)[3])) - 1,
+			dropped: []string{"node_name", "api_url", "data_plane_host", "internal_url", "public_host", "ps", "bv", "ar", "rs", "cl", "lk", "ck"}},
+		{name: "role", limit: len(Encode(cutDowns(full)[4])) - 1,
+			dropped: []string{"node_name", "api_url", "data_plane_host", "internal_url", "role", "public_host", "ps", "bv", "ar", "rs", "cl", "lk", "ck"}},
+		{name: "Raft identity", limit: len(Encode(cutDowns(full)[5])) - 1,
+			dropped: []string{"node_name", "api_url", "data_plane_host", "raft_addr", "internal_url", "role", "public_host", "fv", "ps", "bv", "ar", "rs", "cl", "lk", "ck"}},
+		{name: "nothing fits", limit: len(Encode(cutDowns(full)[6])) - 1,
+			dropped: []string{"node_id", "node_name", "api_url", "data_plane_host", "raft_addr", "internal_url", "role", "public_host", "fv", "ps", "bv", "ar", "rs", "cl", "lk", "ck"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,6 +59,46 @@ func TestFitCutsInOrder(t *testing.T) {
 				t.Fatalf("decoded copy lacks %v, Fit said %v", again, tc.dropped)
 			}
 		})
+	}
+}
+
+// TestCAKeyFlagNeverCostsAField: "ck" (#2473) is new on every server, so
+// a record that fit whole before it must still go out whole, at worst
+// without the flag. Under any limit between the record without it and the
+// record with it, Fit sends exactly the record without it. An unset flag
+// is not on the wire at all, so a gateway's or worker's record is byte for
+// byte what it was.
+func TestCAKeyFlagNeverCostsAField(t *testing.T) {
+	without := full
+	without.CAKeyHeld = nil
+	for _, tc := range []struct {
+		name string
+		held *bool
+		key  string
+	}{
+		{name: "held", held: func() *bool { v := true; return &v }(), key: `"ck":true`},
+		{name: "missing", held: new(bool), key: `"ck":false`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := full
+			m.CAKeyHeld = tc.held
+			whole, base := Encode(m), Encode(without)
+			if !strings.Contains(string(whole), tc.key) || len(whole) <= len(base) {
+				t.Fatalf("whole record %s lacks %s", whole, tc.key)
+			}
+			for limit := len(base); limit < len(whole); limit++ {
+				enc, dropped := Fit(m, limit)
+				if string(enc) != string(base) || !slices.Equal(dropped, []string{"ck"}) {
+					t.Fatalf("limit %d: sent %s, dropped %v; want the record without ck", limit, enc, dropped)
+				}
+			}
+			if enc, dropped := Fit(m, len(whole)); string(enc) != string(whole) || dropped != nil {
+				t.Fatalf("at its own size the record is cut: %s, %v", enc, dropped)
+			}
+		})
+	}
+	if strings.Contains(string(Encode(without)), `"ck"`) {
+		t.Fatalf("an unset flag is on the wire: %s", Encode(without))
 	}
 }
 

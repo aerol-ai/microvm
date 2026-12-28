@@ -881,6 +881,29 @@ groups:
           description: "{{ $labels.instance }} could not renew its cluster node cert for over 24 hours (aerolvm_cert_renew_failures_total keeps rising). Check that a server holds the CA key (`sandboxd adopt` on the seed, then on each server), that the node can reach a server on TCP 7002, and that the node was not deleted. A cert that expires can't renew: the node then needs a new join token."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
+      # Who holds the cluster CA key (#2473). Every join and renewal is
+      # signed with it. A server that joined the old CSR way never got it,
+      # so on such a cluster the seed can be the only holder; lose that
+      # machine and no node can join, and in 90 days Raft stops as the
+      # certificates run out. Each server with the cluster's own CA says 1
+      # or 0; gateways, workers and external-CA clusters say nothing, so
+      # this cannot fire there. Grouped by job: one cluster per job in the
+      # setup Prometheus (setup/obs). max_over_time keeps a holder counted
+      # for 30 minutes after its last report, so a restart or a down
+      # machine is not a page here (other alerts cover those); a holder
+      # gone longer stops counting. The count keeps a one-server cluster
+      # quiet: it has no second server to hold a copy.
+      - alert: SandboxdClusterCAKeyOnTooFewServers
+        expr: sum by (job) (max_over_time(aerolvm_cluster_ca_key_held[30m])) < 2 and count by (job) (max_over_time(aerolvm_cluster_ca_key_held[30m])) >= 2
+        for: 30m
+        labels:
+          severity: warning
+          component: cluster-mtls
+        annotations:
+          summary: "Fewer than two servers report holding the cluster CA key"
+          description: "Only {{ $value }} server(s) of {{ $labels.job }} report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
+
       # One-line joins failing in bulk: a bad token in an autoscaling
       # template, a firewall blocking the dial-back, or a token spray.
       - alert: SandboxdClusterJoinsFailing
@@ -1917,7 +1940,7 @@ groups:
           component: rollout
         annotations:
           summary: "the operator keeps retrying a failed rollout"
-          description: "The operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} has retried its failed rollout {{ $value }} times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout, and status.rolloutRetry, which says when the next try is; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs; this alert then ends about 10 minutes later."
+          description: "The operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} has retried its failed rollout {{ $value }} times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout, and status.rolloutRetry, which says when the next try is; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs, which ends that retry at once. This alert then ends about 10 minutes after the running retry ends, or after the change if none runs."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#rollout-retrying"
 
       # A rollout that sits in one state for an hour: a node that never
