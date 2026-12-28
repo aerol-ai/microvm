@@ -66,7 +66,9 @@ it refuses while sandboxd runs. Run as root.
   --input <file>        the archive (required)
   --force               required: confirms this is the node to overwrite
   --target-root <dir>   restore under <dir> instead of / (default /)
-  --start               start sandboxd afterwards and wait for /health
+  --start               start sandboxd afterwards and wait for /health; refused
+                        in a Kubernetes pod, where leaving maintenance mode
+                        starts it
   --health-timeout <d>  how long --start waits (default 2m)
 
 With --bootstrap it starts a new cell from its server's backup, onto an
@@ -108,7 +110,9 @@ starts. Entries only this server had become committed. Run as root.
   --no-backup             skip the backup taken first
   --backup-output <file>  where that backup goes (default
                           <state dir>/backups/pre-recover-quorum-<host>-<time>.tar.gz)
-  --start                 start sandboxd and wait until the recovery is applied
+  --start                 start sandboxd and wait until the recovery is applied;
+                          refused in a Kubernetes pod, where leaving maintenance
+                          mode starts it
   --timeout <d>           how long --start waits (default 3m)
   --rejoin                on each other server, once the survivor leads: move
                           the stale Raft directory aside so the server rejoins

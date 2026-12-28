@@ -83,19 +83,60 @@ itself.
    sandboxd.
 2. In one server pod, run the recovery. Follow
    [lost-quorum-recovery.md](lost-quorum-recovery.md) for which server to
-   pick and what the command does:
+   pick and what the command does, with one rule first: if the seed server
+   is left, recover on the seed, even when another server has newer Raft
+   state. This has a cost: writes that only the newer server had are lost.
+   The seed's `cluster.env` sets `SB_CLUSTER_BOOTSTRAP=true` and names no
+   peers, so `recover-quorum --rejoin` refuses on it, and a pod has no
+   tested way yet to join it again (issue #2469). Left in maintenance mode
+   instead, it stops the operator from replacing the lost servers.
+
+   The seed is usually server 0 (`<cluster>-server-0`), but check its file.
+   If server 0 lost its disk after the cell started, the operator made it
+   again with a join, and then no server is the seed. Only the seed prints
+   `SB_CLUSTER_BOOTSTRAP=true`:
+
+   ```bash
+   kubectl -n <namespace> exec <server pod> -- grep SB_CLUSTER_BOOTSTRAP /etc/sandboxd/cluster.env
+   ```
+
+   With no seed left, recover on the server with the newest Raft state.
 
    ```bash
    kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum
    ```
 
-3. Take every server out of maintenance mode:
+   Do not add `--start`. In a pod, maintenance mode starts sandboxd, so
+   the command refuses `--start` before it changes anything.
+
+3. Take only that server out of maintenance mode. sandboxd starts, applies
+   `peers.json` and leads alone:
 
    ```bash
+   kubectl annotate aerolnode <that server> aerolvm.io/maintenance-
+   ```
+
+4. Once `aerolvm cluster-info` shows it as the leader, bring back every
+   other server that is left, one at a time. Never take one out of
+   maintenance mode with its old Raft folder: it still counts the lost
+   servers as voters.
+
+   ```bash
+   kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum --rejoin
    kubectl annotate aerolnode <server> aerolvm.io/maintenance-
    ```
 
-4. Check that a leader is back with `aerolvm cluster-info`. The operator
+   Before the next server, wait until, in `aerolvm describe node <server>`,
+   Status shows Ready and `Voter: true`.
+
+   If another server already leads and the seed is still left, the seed's
+   `--rejoin` refuses. Do not recover it as well: that makes a second
+   cell. Leave it in maintenance mode until issue #2469 gives it a way
+   back. The operator replaces no lost server until it leaves. Out of
+   maintenance mode, sandboxd would start on its old Raft log, and a new
+   server could vote it in as a second leader.
+
+5. Check that a leader is back with `aerolvm cluster-info`. The operator
    then starts new servers in place of the lost ones.
 
 ### Every gateway of a remote cell is gone
