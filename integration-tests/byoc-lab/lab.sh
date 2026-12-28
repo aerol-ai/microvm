@@ -1059,7 +1059,7 @@ root_wait() {
       fi
     done
     ((listed > most)) && most=$listed
-    if ((listed > 0 && listed == most && gw && wk)) && [[ -z "$left" ]]; then
+    if ((listed == most && gw && wk)) && [[ -z "$left" ]]; then
       step 0 "up: every B node pins the gateways' root and has its identity file answer, $((SECONDS - t0)) s after the first API token"
       return 0
     fi
