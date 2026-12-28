@@ -823,7 +823,8 @@ spec:
                               Orchestrator lists the CAs that may sign a server. Empty only on a
                               remote cell that trades an enrollment token
                               (orchestrator.remote.enrollmentTokenSecret): the operator adds the
-                              sub-CA it had signed (status.enrollment.orchestratorPin).
+                              sub-CA it had signed (status.enrollment.orchestratorPin). A rule on
+                              the spec refuses it empty anywhere else.
                             items:
                               pattern: ^sha256:[0-9a-f]{64}$
                               type: string
@@ -1329,6 +1330,14 @@ spec:
             - version
             - zones
             type: object
+            x-kubernetes-validations:
+            - message: 'security.externalCA.rolePins.orchestrator is empty: list at
+                least one CA, or set orchestrator.remote.enrollmentTokenSecret, whose
+                trade pins the orchestrator''s CA'
+              rule: '!has(self.security) || !has(self.security.externalCA) || !has(self.security.externalCA.rolePins)
+                || (has(self.security.externalCA.rolePins.orchestrator) && size(self.security.externalCA.rolePins.orchestrator)
+                > 0) || (has(self.orchestrator) && has(self.orchestrator.remote) &&
+                has(self.orchestrator.remote.enrollmentTokenSecret))'
           status:
             description: AerolClusterStatus is what the operator saw last.
             properties:

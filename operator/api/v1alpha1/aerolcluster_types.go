@@ -6,8 +6,18 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// The rule on AerolClusterSpec keeps security.externalCA.rolePins.orchestrator
+// non-empty at admission, unless the cell trades an enrollment token, which
+// pins its orchestrator's sub-CA itself once the trade has it signed (#2167).
+// The operator refuses the same cell (checkRolePins in internal/controller),
+// and so does the chart at install; the rule refuses it at kubectl apply too,
+// as MinItems did before the token. It reads no list item, only presence and
+// one size(), so its cost does not grow with the lists. The chart needs
+// Kubernetes 1.30 or newer, where CEL rules are GA.
+
 // AerolClusterSpec is one AerolVM cell: its version, zones, servers,
 // gateways and worker pools (plans/kubernetes-v2-architecture.md §10.1).
+// +kubebuilder:validation:XValidation:rule="!has(self.security) || !has(self.security.externalCA) || !has(self.security.externalCA.rolePins) || (has(self.security.externalCA.rolePins.orchestrator) && size(self.security.externalCA.rolePins.orchestrator) > 0) || (has(self.orchestrator) && has(self.orchestrator.remote) && has(self.orchestrator.remote.enrollmentTokenSecret))",message="security.externalCA.rolePins.orchestrator is empty: list at least one CA, or set orchestrator.remote.enrollmentTokenSecret, whose trade pins the orchestrator's CA"
 type AerolClusterSpec struct {
 	// Version is the AerolVM release every node runs, such as v0.7.2. It is
 	// the one place that sets the version on Kubernetes (eng review D6):
@@ -457,7 +467,8 @@ type RolePinsSpec struct {
 	// Orchestrator lists the CAs that may sign a server. Empty only on a
 	// remote cell that trades an enrollment token
 	// (orchestrator.remote.enrollmentTokenSecret): the operator adds the
-	// sub-CA it had signed (status.enrollment.orchestratorPin).
+	// sub-CA it had signed (status.enrollment.orchestratorPin). A rule on
+	// the spec refuses it empty anywhere else.
 	// +kubebuilder:validation:items:Pattern=`^sha256:[0-9a-f]{64}$`
 	// +listType=set
 	// +optional
