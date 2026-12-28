@@ -108,6 +108,11 @@ type cutoffHolder struct {
 	// that was in flight) is taken already returned. Memory only: a new
 	// process is a new pod.
 	stopping bool
+	// issuePending is the leader's last word on an issue in flight for
+	// this holder (LinkCutoffAnswer.IssuePending). Every answer from the
+	// leader on its own session sets it, so an answer without the key
+	// clears it.
+	issuePending bool
 	// acked is closed when a returned share's ack lands; a new channel
 	// takes its place.
 	acked chan struct{}
@@ -240,6 +245,11 @@ func (h *cutoffHolder) report(toLeader bool) *LinkCutoffReport {
 // share already held stays.
 func (h *cutoffHolder) take(peerID string, ans linkSessionAnswer) {
 	cut := ans.Cutoff
+	if ans.NodeID != "" && ans.NodeID == peerID && ans.LeaderID == ans.NodeID {
+		h.mu.Lock()
+		h.issuePending = cut != nil && cut.IssuePending
+		h.mu.Unlock()
+	}
 	if cut == nil || (cut.Share == nil && cut.Return == nil && cut.Acked == nil) {
 		return
 	}
@@ -388,7 +398,11 @@ func (h *cutoffHolder) namesShareLocked(ref CutoffShareRef) bool {
 // share after the ack and exit holding it. With nothing held, one
 // exchange still runs: it tells the leader the holder stops, and a share
 // an issue in flight hands over is taken returned and waited on as a
-// held one is.
+// held one is. When the leader answers that an issue for this holder is
+// still in flight, the return syncs on until the share comes (and is
+// handed back) or the leader stops saying so, within the same wait
+// (R5b, #2157): an issue that applies just after the first exchange no
+// longer leaves the share counted until it expires.
 func (h *cutoffHolder) shutdownReturn(ctx context.Context, sync func(ctx context.Context) bool) string {
 	h.mu.Lock()
 	h.stopping = true
@@ -421,8 +435,9 @@ func (h *cutoffHolder) shutdownReturn(ctx context.Context, sync func(ctx context
 		if !held {
 			h.mu.Lock()
 			held = h.st.Share != nil
+			pending := h.issuePending
 			h.mu.Unlock()
-			if !held {
+			if !held && !pending {
 				return ""
 			}
 		}
