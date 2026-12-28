@@ -107,7 +107,7 @@ func (h *hostCalls) handOutFirecrackerFiles(ctx context.Context, req *rootdpb.Fi
 // share links each named file the agent built in the VM's stage folder
 // into its chroot, read-only for the jailer's group.
 func (f *firecrackerHosts) share(id string, names []string) error {
-	stage, root, err := f.openJail(id, false)
+	stage, root, _, err := f.openJail(id, false)
 	if err != nil {
 		return err
 	}
@@ -192,15 +192,22 @@ func (f *firecrackerHosts) handOut(id string, names []string) error {
 		return &fileError{code: codes.FailedPrecondition, msg: fmt.Sprintf("root helper: Firecracker VM %s has no chroot to hand files out of", id)}
 	}
 	defer unix.Close(root)
+	// The VM's files are its jailer's user's: the chroot's owner, which
+	// may be a user from before SB_JAILER_UID changed (chrootUser).
+	var st unix.Stat_t
+	if err := unix.Fstat(root, &st); err != nil {
+		return err
+	}
+	jailer := f.chrootUser(id, st.Uid)
 	for _, name := range names {
-		if err := f.handOutFile(root, name); err != nil {
+		if err := f.handOutFile(root, name, jailer); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (f *firecrackerHosts) handOutFile(root int, name string) error {
+func (f *firecrackerHosts) handOutFile(root int, name string, jailer int) error {
 	fd, err := unix.Openat(root, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return badRequest("root helper: Firecracker file %s in the chroot: %v", name, err)
@@ -217,7 +224,7 @@ func (f *firecrackerHosts) handOutFile(root int, name string) error {
 		return badRequest("root helper: Firecracker file %s in the chroot is %d bytes; at most %d", name, st.Size, rootpolicy.MaxFirecrackerFileBytes)
 	case f.isShared(&st):
 		return nil // the agent's own, shared in by the helper
-	case int64(st.Uid) != int64(f.cfg.UID):
+	case int64(st.Uid) != int64(jailer):
 		return badRequest("root helper: Firecracker file %s in the chroot belongs to uid %d, not the jailer's user", name, st.Uid)
 	case st.Nlink != 1:
 		return badRequest("root helper: Firecracker file %s in the chroot has %d names; want its own file", name, st.Nlink)

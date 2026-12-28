@@ -22,15 +22,15 @@ func TestWasmWorkerAgainstJailer(t *testing.T) {
 		wantGID int
 	}{
 		{name: "the defaults share nothing", env: both, wantGID: DefaultWasmWorkerID},
-		{name: "the workers' gid moved onto the jailer's", env: mergeEnv(both, map[string]string{"SB_WASM_WORKER_GID": "1000"}),
-			want: "SB_WASM_WORKER_GID=1000 is the Firecracker jailer's gid (SB_JAILER_UID/SB_JAILER_GID): an escape from a WASM sandbox or from them could reach what the other shares with its group, such as every VM's files; " +
+		{name: "the workers' gid moved onto the jailer's", env: mergeEnv(both, map[string]string{"SB_WASM_WORKER_GID": "61002"}),
+			want: "SB_WASM_WORKER_GID=61002 is the Firecracker jailer's gid (SB_JAILER_UID/SB_JAILER_GID): an escape from a WASM sandbox or from them could reach what the other shares with its group, such as every VM's files; " +
 				"leave SB_WASM_WORKER_GID unset for its default 61000, or set SB_JAILER_GID to another id"},
 		{name: "the jailer's gid moved onto the workers' default", env: mergeEnv(both, map[string]string{"SB_JAILER_GID": "61000"}),
 			want: "SB_WASM_WORKER_GID is at its default 61000, so set SB_JAILER_GID to another id"},
 		{name: "both moved onto one gid", env: mergeEnv(both, map[string]string{"SB_WASM_WORKER_GID": "62000", "SB_JAILER_GID": "62000"}),
 			want: "SB_WASM_WORKER_GID=62000 is the Firecracker jailer's gid"},
-		{name: "the workers' uid moved onto the jailer's", env: mergeEnv(both, map[string]string{"SB_WASM_WORKER_UID": "1000"}),
-			want: "SB_WASM_WORKER_UID=1000 is the Firecracker jailer's uid (SB_JAILER_UID/SB_JAILER_GID): an escape from a WASM sandbox or from them could signal the other's processes and read their files; " +
+		{name: "the workers' uid moved onto the jailer's", env: mergeEnv(both, map[string]string{"SB_WASM_WORKER_UID": "61002"}),
+			want: "SB_WASM_WORKER_UID=61002 is the Firecracker jailer's uid (SB_JAILER_UID/SB_JAILER_GID): an escape from a WASM sandbox or from them could signal the other's processes and read their files; " +
 				"leave SB_WASM_WORKER_UID unset for its default 61000, or set SB_JAILER_UID to another id"},
 		{name: "the jailer's uid moved onto the workers' default", env: mergeEnv(both, map[string]string{"SB_JAILER_UID": "61000"}),
 			want: "SB_WASM_WORKER_UID is at its default 61000, so set SB_JAILER_UID to another id"},
@@ -38,11 +38,11 @@ func TestWasmWorkerAgainstJailer(t *testing.T) {
 		// shared that way.
 		{name: "the workers' gid is the jailer's uid", env: mergeEnv(both, map[string]string{"SB_WASM_WORKER_GID": "62000", "SB_JAILER_UID": "62000"}), wantGID: 62000},
 		// No jailer, no jailer's group: VMs then run as sandboxd.
-		{name: "the jailer's gid, jailer off", env: mergeEnv(both, map[string]string{"SB_FIRECRACKER_USE_JAILER": "false", "SB_WASM_WORKER_GID": "1000"}), wantGID: 1000},
-		{name: "the jailer's gid, Firecracker off", env: mergeEnv(both, map[string]string{"SB_ENABLE_FIRECRACKER": "false", "SB_WASM_WORKER_GID": "1000"}), wantGID: 1000},
+		{name: "the jailer's gid, jailer off", env: mergeEnv(both, map[string]string{"SB_FIRECRACKER_USE_JAILER": "false", "SB_WASM_WORKER_GID": "61002"}), wantGID: 61002},
+		{name: "the jailer's gid, Firecracker off", env: mergeEnv(both, map[string]string{"SB_ENABLE_FIRECRACKER": "false", "SB_WASM_WORKER_GID": "61002"}), wantGID: 61002},
 		// Workers that do not drop run as sandboxd, not as these ids.
-		{name: "the jailer's gid, workers do not drop", env: mergeEnv(both, map[string]string{"SB_WASM_WORKER_DROP_PRIVS": "false", "SB_WASM_WORKER_GID": "1000"}), wantGID: 1000},
-		{name: "the jailer's gid, WASM off", env: mergeEnv(both, map[string]string{"SB_ENABLE_WASM": "false", "SB_WASM_WORKER_GID": "1000"}), wantGID: 1000},
+		{name: "the jailer's gid, workers do not drop", env: mergeEnv(both, map[string]string{"SB_WASM_WORKER_DROP_PRIVS": "false", "SB_WASM_WORKER_GID": "61002"}), wantGID: 61002},
+		{name: "the jailer's gid, WASM off", env: mergeEnv(both, map[string]string{"SB_ENABLE_WASM": "false", "SB_WASM_WORKER_GID": "61002"}), wantGID: 61002},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for k, v := range tc.env {
