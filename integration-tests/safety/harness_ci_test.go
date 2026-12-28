@@ -685,7 +685,11 @@ func TestAdvisoryStepsRunAfterAFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n, problems, err := advisoryStepsHiddenByAFailure(raw)
+		var want []string
+		if filepath.Base(f) == "test.yml" {
+			want = requiredAdvisorySteps
+		}
+		n, problems, err := advisoryStepsHiddenByAFailure(raw, want...)
 		if err != nil {
 			t.Fatalf("%s: %v", filepath.Base(f), err)
 		}
@@ -699,15 +703,25 @@ func TestAdvisoryStepsRunAfterAFailure(t *testing.T) {
 	}
 }
 
-// statusFunc is a status check function in a step's if.
-var statusFunc = regexp.MustCompile(`\b(always|success|failure|cancelled)\(`)
+// requiredAdvisorySteps are the advisory steps test.yml must keep. A step
+// renamed so its name no longer ends in "(advisory)" would leave the check
+// above, and could go back to an if that a failed step skips.
+var requiredAdvisorySteps = []string{
+	"Confined WASM worker as root (advisory)",
+	"Docker DNS on a user-defined network, as root (advisory)",
+}
+
+// statusFunc is a status check function in a step's if. GitHub reads
+// function names in any case, so ALWAYS() counts too.
+var statusFunc = regexp.MustCompile(`(?i)\b(always|success|failure|cancelled)\(`)
 
 // advisoryStepsHiddenByAFailure counts the steps of a workflow whose name
 // ends in "(advisory)", and names each one that a failed step before it
 // would skip, that a cancelled run would still start, or whose own failure
 // would fail its job. Its if must be !cancelled() alone, or !cancelled() &&
-// a test with no || and no other status function in it.
-func advisoryStepsHiddenByAFailure(raw []byte) (int, []string, error) {
+// a test with no || and no other status function in it. Each name in want
+// must be one of those steps.
+func advisoryStepsHiddenByAFailure(raw []byte, want ...string) (int, []string, error) {
 	var wf struct {
 		Jobs map[string]struct {
 			Steps []struct {
@@ -720,14 +734,13 @@ func advisoryStepsHiddenByAFailure(raw []byte) (int, []string, error) {
 	if err := yaml.Unmarshal(raw, &wf); err != nil {
 		return 0, nil, err
 	}
-	n := 0
-	var problems []string
+	var found, problems []string
 	for _, id := range slices.Sorted(maps.Keys(wf.Jobs)) {
 		for i, s := range wf.Jobs[id].Steps {
 			if !strings.HasSuffix(strings.TrimSpace(s.Name), "(advisory)") {
 				continue
 			}
-			n++
+			found = append(found, strings.TrimSpace(s.Name))
 			step := fmt.Sprintf("%s step %d %q", id, i+1, s.Name)
 			cond := strings.Join(strings.Fields(s.If), "")
 			if inner, ok := strings.CutPrefix(cond, "${{"); ok {
@@ -745,7 +758,12 @@ func advisoryStepsHiddenByAFailure(raw []byte) (int, []string, error) {
 			}
 		}
 	}
-	return n, problems, nil
+	for _, w := range want {
+		if !slices.Contains(found, w) {
+			problems = append(problems, fmt.Sprintf("no advisory step named %q: renamed, it leaves this check", w))
+		}
+	}
+	return len(found), problems, nil
 }
 
 func TestAdvisoryStepsHiddenByAFailure(t *testing.T) {
@@ -753,6 +771,7 @@ func TestAdvisoryStepsHiddenByAFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		steps    string
+		want     []string
 		n        int
 		problems int
 	}{
@@ -765,6 +784,7 @@ func TestAdvisoryStepsHiddenByAFailure(t *testing.T) {
 		{name: "always() runs on a cancelled run", steps: "- name: a (advisory)\n  if: ${{ always() && matrix.group == 'rest' }}\n" + keep, n: 1, problems: 1},
 		{name: "always() after !cancelled()", steps: "- name: a (advisory)\n  if: ${{ !cancelled() && always() }}\n" + keep, n: 1, problems: 1},
 		{name: "success() after !cancelled()", steps: "- name: a (advisory)\n  if: ${{ !cancelled() && success() }}\n" + keep, n: 1, problems: 1},
+		{name: "ALWAYS() in capitals after !cancelled()", steps: "- name: a (advisory)\n  if: ${{ !cancelled() && ALWAYS() }}\n" + keep, n: 1, problems: 1},
 		{name: "|| right after !cancelled()", steps: "- name: a (advisory)\n  if: ${{ !cancelled() || github.event_name == 'push' }}\n" + keep, n: 1, problems: 1},
 		{name: "|| later", steps: "- name: a (advisory)\n  if: ${{ !cancelled() && matrix.group == 'rest' || github.event_name == 'push' }}\n" + keep, n: 1, problems: 1},
 		{name: "!cancelled() negated", steps: "- name: a (advisory)\n  if: ${{ !(!cancelled()) }}\n" + keep, n: 1, problems: 1},
@@ -774,10 +794,12 @@ func TestAdvisoryStepsHiddenByAFailure(t *testing.T) {
 		{name: "both wrong", steps: "- name: a (advisory)\n  if: matrix.group == 'rest'\n", n: 1, problems: 2},
 		{name: "not named advisory", steps: "- name: Advisory notes\n  run: true\n- name: a\n  if: matrix.group == 'rest'\n"},
 		{name: "two advisory, one hidden", steps: "- name: a (advisory)\n  if: ${{ !cancelled() }}\n" + keep + "- name: b (advisory)\n  if: matrix.group == 'rest'\n" + keep, n: 2, problems: 1},
+		{name: "a required step is there", steps: "- name: a (advisory)\n  if: ${{ !cancelled() }}\n" + keep, want: []string{"a (advisory)"}, n: 1},
+		{name: "a required step renamed away from (advisory), with the old if", steps: "- name: a\n  if: matrix.group == 'rest'\n" + keep, want: []string{"a (advisory)"}, problems: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := "jobs:\n  j:\n    steps:\n" + indentYAML(tc.steps, "      ")
-			n, problems, err := advisoryStepsHiddenByAFailure([]byte(raw))
+			n, problems, err := advisoryStepsHiddenByAFailure([]byte(raw), tc.want...)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -792,7 +814,6 @@ func TestAdvisoryStepsHiddenByAFailure(t *testing.T) {
 }
 
 func indentYAML(s, pre string) string {
-
 	lines := strings.SplitAfter(s, "\n")
 	for i, l := range lines {
 		if l != "" {
