@@ -245,12 +245,14 @@ func (c *restoringCluster) PlacementViewResets() uint64 { return c.resets.Load()
 // passed the old high (P3-6). A pass before the view reset lands still
 // only raises; a server (no view resets) is unchanged.
 func TestReconcileClusterIngressInstalledVersionFollowsARestore(t *testing.T) {
-	prevInstalled, prevLag := ingressPlacementVersionMax.Value(), ingressRouteLagVersions.Value()
+	prevInstalled, prevLag, prevApplied := ingressPlacementVersionMax.Value(), ingressRouteLagVersions.Value(), ingressRouteAppliedRevision.Value()
 	t.Cleanup(func() {
 		ingressPlacementVersionMax.Set(prevInstalled)
 		ingressRouteLagVersions.Set(prevLag)
+		ingressRouteAppliedRevision.Set(prevApplied)
 	})
 	ingressPlacementVersionMax.Set(0)
+	ingressRouteAppliedRevision.Set(0)
 
 	fake := newCountingCaddyFake(0)
 	server := httptest.NewServer(fake.handler())
@@ -296,6 +298,11 @@ func TestReconcileClusterIngressInstalledVersionFollowsARestore(t *testing.T) {
 	if got, lag := IngressInstalledVersion(), ingressRouteLagVersions.Value(); got != 30 || lag != 0 {
 		t.Fatalf("after the restore: installed %d, lag %d; want 30 and 0", got, lag)
 	}
+	// The applied revision follows the restored history too, not the old
+	// high (#2097): the dashboards read desired minus applied.
+	if got := ingressRouteAppliedRevision.Value(); got != 30 {
+		t.Fatalf("after the restore: applied revision %d, want 30", got)
+	}
 	// A placement of the new history at 35 not yet in the view: lag again.
 	cl.pointRead(35)
 	if err := svc.ReconcileClusterIngress(ctx); err != nil {
@@ -303,5 +310,72 @@ func TestReconcileClusterIngressInstalledVersionFollowsARestore(t *testing.T) {
 	}
 	if got, lag := IngressInstalledVersion(), ingressRouteLagVersions.Value(); got != 30 || lag != 5 {
 		t.Fatalf("a new-history placement not installed: installed %d, lag %d; want 30 and 5", got, lag)
+	}
+}
+
+// A node without the placement feed whose first walk after a restore fails
+// hands out its cache from before the restore at version 0 (#2097). The
+// pass over it keeps the cached routes but installs no version: the rows'
+// own versions are the old history's high, and recording them would hold
+// the installed version there until the restored history passed it. The
+// next good walk sets it from the restored history.
+func TestReconcileClusterIngressInstallsNoVersionFromACacheBeforeARestore(t *testing.T) {
+	prevInstalled, prevLag, prevApplied := ingressPlacementVersionMax.Value(), ingressRouteLagVersions.Value(), ingressRouteAppliedRevision.Value()
+	t.Cleanup(func() {
+		ingressPlacementVersionMax.Set(prevInstalled)
+		ingressRouteLagVersions.Set(prevLag)
+		ingressRouteAppliedRevision.Set(prevApplied)
+	})
+	ingressPlacementVersionMax.Set(0)
+	ingressRouteAppliedRevision.Set(0)
+
+	fake := newCountingCaddyFake(0)
+	server := httptest.NewServer(fake.handler())
+	t.Cleanup(server.Close)
+	st, err := store.Open(t.TempDir() + "/state.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := &Service{
+		cfg:    config.Config{EnableCluster: true, Domain: "aerolvm.test"},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		store:  st,
+		caddy: caddy.New(config.Config{CaddyAdminURL: server.URL, CaddyServerID: "srv0", EnableCaddy: true,
+			HTTPClientTimeout: 5 * time.Second}),
+	}
+	cl := &restoringCluster{lagCluster: lagCluster{Noop: cluster.NewNoop("self", "http://self", "")}}
+	svc.AttachCluster(cl)
+	ctx := context.Background()
+
+	cl.set(90, publicPlacement("sb-a", 80), publicPlacement("sb-b", 90))
+	if err := svc.ReconcileClusterIngress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := IngressInstalledVersion(); got != 90 {
+		t.Fatalf("before the restore: installed %d", got)
+	}
+	// The reset lands with no feed; the walk fails, and the view is the old
+	// cache at version 0.
+	cl.resets.Add(1)
+	cl.set(0, publicPlacement("sb-a", 80), publicPlacement("sb-b", 90))
+	if err := svc.ReconcileClusterIngress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := IngressInstalledVersion(); got != 0 {
+		t.Fatalf("a cache from before the restore: installed %d, want 0, not the old history's high", got)
+	}
+	if got := ingressRouteAppliedRevision.Value(); got != 0 {
+		t.Fatalf("a cache from before the restore: applied revision %d, want 0, not the old history's high", got)
+	}
+	cl.set(30, publicPlacement("sb-a", 20), publicPlacement("sb-c", 30))
+	if err := svc.ReconcileClusterIngress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, lag := IngressInstalledVersion(), ingressRouteLagVersions.Value(); got != 30 || lag != 0 {
+		t.Fatalf("the first good walk after the restore: installed %d, lag %d; want 30 and 0", got, lag)
+	}
+	if got := ingressRouteAppliedRevision.Value(); got != 30 {
+		t.Fatalf("the first good walk after the restore: applied revision %d, want 30", got)
 	}
 }

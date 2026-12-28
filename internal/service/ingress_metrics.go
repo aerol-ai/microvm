@@ -207,6 +207,21 @@ func placementViewResetsOf(c cluster.Client) uint64 {
 	return 0
 }
 
+// viewInstalledVersion is the version a pass over a view installs: the
+// view's own version, or a row above it (a server reads its FSM version
+// before its rows, so a row may be a little newer). A view current to no
+// version (0) installs none, whatever its rows say: a node without the
+// placement feed whose first walk after a cell generation reset fails
+// hands out its cache from before the reset at version 0 (#2097). Those
+// rows keep routing, but their versions are the old history's, and the
+// installed version was just set back to 0 for the new one.
+func viewInstalledVersion(rowsMax, view uint64) uint64 {
+	if view == 0 {
+		return 0
+	}
+	return max(rowsMax, view)
+}
+
 // noteIngressViewResets is called before a pass records what it installed,
 // with the view reset count read before its view. When the count moved
 // since the last record, the view is of a restored cell's history, whose
@@ -214,10 +229,16 @@ func placementViewResetsOf(c cluster.Client) uint64 {
 // so the record that follows sets it from this view instead of leaving it
 // at the old history's high. Without this IngressInstalledVersion would
 // claim routes the new history has not installed, and the lag would read
-// 0, until the new history passed the old high (P3-6).
+// 0, until the new history passed the old high (P3-6). The applied and
+// failed revisions are the old history's numbers too: the applied one
+// only moves up, so the dashboards' desired minus applied would read
+// below 0, and hide the new history's lag, until the new history passed
+// it (#2097).
 func (s *Service) noteIngressViewResets(n uint64) {
 	if s.ingressViewResets.Swap(n) != n {
 		ingressPlacementVersionMax.Set(0)
+		ingressRouteAppliedRevision.Set(0)
+		ingressRouteFailedRevision.Set(0)
 	}
 }
 

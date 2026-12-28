@@ -313,6 +313,13 @@ type Agent struct {
 	// out in flux (PlacementsForShards).
 	placementWalkAnswered time.Time
 	shardCache            map[string][]Placement
+	// placementCacheEpoch and shardCacheEpoch hold, per cache entry, the
+	// marks epoch (placementMarksEpoch) at which the walk that wrote it
+	// began. A failed walk hands out the cache; one from before the last
+	// cell generation reset holds the old history's versions, so it is
+	// current to no version of the new one (#2097).
+	placementCacheEpoch uint64
+	shardCacheEpoch     map[string]uint64
 	// shardCacheOrder is the insertion order of shardCache keys, oldest first,
 	// so superseded ring generations can be evicted.
 	shardCacheOrder []string
@@ -1562,7 +1569,7 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 		// and never answers. Past the lease the recreate-policy rows go out
 		// in flux, which the ingress answers with 503 + Retry-After; the rest
 		// keep routing (staleViewPlacement).
-		cached := a.cachedPlacementsForShards(filter)
+		cached, cachedEpoch := a.cachedPlacementsForShardsAt(filter)
 		a.cacheMu.RLock()
 		answered := a.placementWalkAnswered
 		a.cacheMu.RUnlock()
@@ -1573,13 +1580,22 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 				cached[i] = staleViewPlacement(cached[i])
 			}
 		}
+		// Current only to its own rows: the cache may be far older than a
+		// feed cursor or another filter's walk. A cache from before a cell
+		// generation reset is current to none of the new history: its rows
+		// keep routing, but its version is 0. Its own high would be the
+		// old history's, and the ingress reconcile sets its installed
+		// version from the first view after a reset (#2097).
+		v := maxPlacementVersion(cached)
+		preReset := cachedEpoch != a.placementMarksEpoch()
+		if preReset {
+			v = 0
+		}
 		a.logger.Warn("cluster agent: paged placement lookup failed; using cached placement view",
 			"err", err, "shards", len(filter.Shards), "all_shards", filter.allShards(),
-			"since_last_answer", age.Round(time.Millisecond), "in_flux", inFlux)
+			"since_last_answer", age.Round(time.Millisecond), "in_flux", inFlux, "from_before_reset", preReset)
 		recordPlacementCacheRefresh(time.Since(start), len(cached), a.shardCacheEntryCount(), err)
-		// Current only to its own rows: the cache may be far older than a
-		// feed cursor or another filter's walk.
-		return cached, maxPlacementVersion(cached)
+		return cached, v
 	}
 	a.cacheMu.Lock()
 	if start.After(a.placementWalkAnswered) {
@@ -1587,8 +1603,9 @@ func (a *Agent) PlacementViewForShards(filter PlacementShardFilter) ([]Placement
 	}
 	if filter.allShards() {
 		a.placementCache = clonePlacements(out)
+		a.placementCacheEpoch = epoch
 	}
-	a.storeShardCacheLocked(placementShardFilterCacheKey(filter), out)
+	a.storeShardCacheLocked(placementShardFilterCacheKey(filter), out, epoch)
 	shardEntries := len(a.shardCache)
 	a.cacheMu.Unlock()
 	a.observePlacementVersions(out, epoch)
@@ -1671,12 +1688,16 @@ func (a *Agent) fetchPlacementPages(filter PlacementShardFilter) ([]Placement, e
 // cloned placement slice behind forever.
 const maxAgentShardCacheEntries = 2
 
-// storeShardCacheLocked records the newest shard view and retires superseded
-// generations. Caller holds a.cacheMu.
-func (a *Agent) storeShardCacheLocked(key string, placements []Placement) {
+// storeShardCacheLocked records the newest shard view, read by a walk that
+// began at marks epoch, and retires superseded generations. Caller holds
+// a.cacheMu.
+func (a *Agent) storeShardCacheLocked(key string, placements []Placement, epoch uint64) {
 	if a.shardCache == nil {
 		a.shardCache = make(map[string][]Placement, maxAgentShardCacheEntries)
 		a.shardCacheOrder = nil
+	}
+	if a.shardCacheEpoch == nil {
+		a.shardCacheEpoch = make(map[string]uint64, maxAgentShardCacheEntries)
 	}
 	if _, exists := a.shardCache[key]; !exists {
 		a.shardCacheOrder = append(a.shardCacheOrder, key)
@@ -1684,9 +1705,11 @@ func (a *Agent) storeShardCacheLocked(key string, placements []Placement) {
 			evict := a.shardCacheOrder[0]
 			a.shardCacheOrder = a.shardCacheOrder[1:]
 			delete(a.shardCache, evict)
+			delete(a.shardCacheEpoch, evict)
 		}
 	}
 	a.shardCache[key] = clonePlacements(placements)
+	a.shardCacheEpoch[key] = epoch
 }
 
 func (a *Agent) shardCacheEntryCount() int {
@@ -2469,16 +2492,23 @@ func (a *Agent) cachedPlacements() []Placement {
 }
 
 func (a *Agent) cachedPlacementsForShards(filter PlacementShardFilter) []Placement {
+	cached, _ := a.cachedPlacementsForShardsAt(filter)
+	return cached
+}
+
+// cachedPlacementsForShardsAt is cachedPlacementsForShards with the marks
+// epoch at which the walk that wrote the returned entry began.
+func (a *Agent) cachedPlacementsForShardsAt(filter PlacementShardFilter) ([]Placement, uint64) {
 	filter = filter.Normalize()
 	a.cacheMu.RLock()
 	defer a.cacheMu.RUnlock()
-	if filter.allShards() {
-		return clonePlacements(a.placementCache)
+	if !filter.allShards() {
+		key := placementShardFilterCacheKey(filter)
+		if cached, ok := a.shardCache[key]; ok {
+			return clonePlacements(cached), a.shardCacheEpoch[key]
+		}
 	}
-	if cached, ok := a.shardCache[placementShardFilterCacheKey(filter)]; ok {
-		return clonePlacements(cached)
-	}
-	return clonePlacements(a.placementCache)
+	return clonePlacements(a.placementCache), a.placementCacheEpoch
 }
 
 func placementShardFilterCacheKey(filter PlacementShardFilter) string {
