@@ -32,11 +32,11 @@ import (
 // revoked list, no cloud-identity key entry. It never falls back to the
 // data ring. The chart lets the gateways' account read and update the
 // ConfigMaps (one in the gateways' namespace, one in the workers'). The
-// operator's account may update them too: its Role covers every ConfigMap
-// in both namespaces. A worker's account may not, and the orchestrator,
-// which Aerol runs, has no access to the customer's cluster. A signer
-// gateway writes its root back over anything else it finds there, and
-// that pages (SandboxdGatewayRootChanged).
+// operator's account may only make one that is missing: it updates its own
+// ConfigMaps alone, by name (#2463). A worker's account may not, and the
+// orchestrator, which Aerol runs, has no access to the customer's cluster.
+// A signer gateway writes its root back over anything else it finds there,
+// and that pages (SandboxdGatewayRootChanged).
 
 var (
 	// gatewayRootsGauge is aerolvm_gateway_roots{key="pinned"}: how many

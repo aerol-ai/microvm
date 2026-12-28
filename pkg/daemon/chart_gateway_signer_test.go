@@ -569,8 +569,10 @@ var builtinClusterRoles = map[string]map[string]any{
 // ConfigMap. In the workers' namespace and in the gateways' own, no
 // subject the chart binds may create, update, patch or delete a ConfigMap
 // but the gateways' account (that one name) and the operator's. The
-// operator is trusted already: it writes every pod spec, so it could point
-// a worker at any file, and it holds the data ring's copy. A worker, a
+// operator may only create ConfigMaps there, which Kubernetes cannot limit
+// by name: it updates only its own, by name, so not the root (#2463). It
+// is trusted already: it writes every pod spec, so it could point a worker
+// at any file, and it holds the data ring's copy. A worker, a
 // sandbox pod, a server, or any other account gets none, in host mode and
 // in pod mode, and no cluster-wide binding gives one.
 func TestChartGatewayRootOnlyGatewaysWrite(t *testing.T) {
@@ -612,8 +614,9 @@ func TestChartGatewayRootOnlyGatewaysWrite(t *testing.T) {
 }
 
 // onlyGatewaysWrite fails t unless exactly the gateways' account (get and
-// update on the root ConfigMap alone) and operatorAcct may write a
-// ConfigMap in ns, through a RoleBinding there or a ClusterRoleBinding.
+// update on the root ConfigMap alone) and operatorAcct (create alone) may
+// write the root ConfigMap in ns, through a RoleBinding there or a
+// ClusterRoleBinding.
 func onlyGatewaysWrite(t *testing.T, docs []map[string]any, ns string, writes func(map[string]any) bool, operatorAcct string) {
 	t.Helper()
 	checked := 0
@@ -642,6 +645,9 @@ func onlyGatewaysWrite(t *testing.T, docs []map[string]any, ns string, writes fu
 					checked++
 					switch {
 					case sub["kind"] == "ServiceAccount" && sub["name"] == operatorAcct && sub["namespace"] == "aerolvm-system":
+						if rootWrites := writeVerbs(rule); !reflect.DeepEqual(rootWrites, []string{"create"}) {
+							t.Errorf("%s %v lets the operator %v the root ConfigMap in %s, want create alone (#2463): %v", kind, dig(b, "metadata")["name"], rootWrites, ns, rule)
+						}
 					case sub["kind"] == "ServiceAccount" && sub["name"] == gatewayAcct && sub["namespace"] == "aerolvm-system" &&
 						reflect.DeepEqual(rule["resourceNames"], []any{rootMap}) && reflect.DeepEqual(rule["verbs"], []any{"get", "update"}):
 					default:
@@ -700,4 +706,20 @@ func TestChartGatewaySignerAccountGetsTheAuditRole(t *testing.T) {
 	if sa == nil || dig(sa, "metadata", "annotations")["eks.amazonaws.com/role-arn"] != "arn:aws:iam::1:role/r" {
 		t.Fatalf("the gateway account lacks the audit role: %v", sa)
 	}
+}
+
+// writeVerbs are the verbs of rule that write: create, update, patch,
+// delete, deletecollection, or all of them for "*".
+func writeVerbs(rule map[string]any) []string {
+	verbs, _ := rule["verbs"].([]any)
+	var out []string
+	for _, v := range verbs {
+		switch s := fmt.Sprint(v); s {
+		case "*":
+			return []string{"*"}
+		case "create", "update", "patch", "delete", "deletecollection":
+			out = append(out, s)
+		}
+	}
+	return out
 }
