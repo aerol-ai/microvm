@@ -96,6 +96,16 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 	if !c.IsLeader() {
 		return nil, false, ErrNotLeader
 	}
+	// Every check below reads this server's copy: the rollout, the active
+	// version, the operator's release and the tokens (checkOperatorSkew).
+	// A new leader's copy can trail what the last leader committed
+	// (LeaderReadReady). With an older operator record, or none, it would
+	// refuse a rollout the cell allows, and after a chart downgrade allow
+	// one the cell refuses (#2074). The first apply of a term waits for
+	// the term's barrier; later ones read an atomic.
+	if err := c.LeaderReadReady(ctx); err != nil {
+		return nil, false, err
+	}
 	if err := c.refuseUnlessOperator(ctx); err != nil {
 		return nil, false, err
 	}

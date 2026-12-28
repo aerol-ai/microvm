@@ -306,7 +306,7 @@ func openLeaderWindow(t *testing.T) leaderWindow {
 // incarnation: the answer on which node-n's lifecycle reconciler destroys
 // its own running copy (reconcileStaleOwnership). Every leader read on that
 // leader waits for its term's barrier instead, and answers once the copy
-// is current.
+// is current. So does a rollout apply, whose checks read the same copy.
 func TestNewLeaderRefusesLeaderReadsUntilItsTermBarrier(t *testing.T) {
 	const id = "sb-window"
 	w := openLeaderWindow(t)
@@ -334,6 +334,9 @@ func TestNewLeaderRefusesLeaderReadsUntilItsTermBarrier(t *testing.T) {
 		{"node", func(ctx context.Context) error { _, err := c.LeaderNodeDetail(ctx, "node-n", 0); return err }, ErrLeaderReadNotReady},
 		{"node it does not know", func(ctx context.Context) error { _, err := c.NodeDetail(ctx, "node-n", 0); return err }, ErrNodeLeaderUnasked},
 		{"enrollment", func(ctx context.Context) error { _, err := c.LeaderEnrollmentNode(ctx, "node-n"); return err }, ErrLeaderReadNotReady},
+		// A rollout apply checks the copy's rollout, active version and
+		// operator record (#2074).
+		{"rollout apply", func(ctx context.Context) error { _, _, err := c.ApplyRollout(ctx, "pat:op", goodApply()); return err }, ErrLeaderReadNotReady},
 	} {
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		err := read.read(ctx)
