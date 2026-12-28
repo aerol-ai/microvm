@@ -14,12 +14,9 @@ exposure changes, and recovery writes cannot commit until quorum returns.
 - Stop sandboxd and its health timer on every surviving server-role node
   before writing `peers.json` (Recovery Procedure, step 1).
 - Pick exactly one survivor as the recovery source.
-- Prefer the survivor with the highest Raft log index. One exception, on
-  Kubernetes only: if the seed server is left, recover on it, even when
-  another server is newer. Writes that only the newer server had are then
-  lost. A seed pod has no tested way yet to join a cell another server
-  leads (issue #2469); see "Recover from lost servers" in
-  [kubernetes.md](kubernetes.md).
+- Prefer the survivor with the highest Raft log index. The seed server is
+  no exception: it rejoins with `recover-quorum --rejoin --peers`, on a
+  machine or in a pod ([Rejoin Other Nodes](#rejoin-other-nodes)).
 - Do not delete old Raft data from other survivors until the recovered leader
   is healthy and backed up.
 
@@ -71,9 +68,8 @@ Also find the seed server, if it is left. The seed is the server that
 sudo grep SB_CLUSTER_BOOTSTRAP /etc/sandboxd/cluster.env
 ```
 
-The seed cannot rejoin with `recover-quorum --rejoin` (issue #2469). If the
-seed is the newest, recover on it. If another server is newer, recover on
-that server anyway, and then join the seed again from nothing, as
+Pick by Raft state only. If another server is newer than the seed, recover
+on that server. The seed then rejoins with `--rejoin --peers`, as
 [Rejoin Other Nodes](#rejoin-other-nodes) shows. Picking the seed over a
 newer server would lose the writes only the newer server had.
 
@@ -200,7 +196,7 @@ with its old Raft log, a server still counts the lost servers as voters and
 can elect a second leader with another old server.
 
 If the seed survived and is not the recovery node, keep sandboxd and its
-health timer stopped and disabled on the seed until its reset (step 1 did
+health timer stopped and disabled on the seed until it rejoins (step 1 did
 this; check it):
 
 ```bash
@@ -214,12 +210,20 @@ neither `stop` nor `disable` prevents that; a watchdog run already in
 progress can too, which is why the line stops it. A server in the middle of
 `--rejoin` has an empty Raft configuration and grants its vote to anyone who
 asks, so the old seed could win its old majority and become a second
-leader. Join the seed again from nothing, as below, before any other server
-rejoins. Its join line's installer turns sandboxd and the health timer back
-on. Then run the two lines after the join line below: they start the
-watchdog's cycle and check it, as in step 4 of the Recovery Procedure.
+leader. So rejoin the seed before any other server.
 
-Do the seed first (below); then, for each other server:
+On the seed, `--rejoin` needs `--peers`: the gossip address of the server
+that leads now. The recovery printed it, as `--peers <address>:7001`. Do the
+seed first:
+
+```bash
+sudo systemctl disable --now sandboxd-healthcheck.timer && sudo systemctl stop sandboxd-healthcheck.service && sudo systemctl disable --now sandboxd && sudo systemctl reset-failed sandboxd
+systemctl is-active sandboxd sandboxd-healthcheck.timer   # inactive, twice
+sudo sandboxd recover-quorum --rejoin --peers <leader address>:7001 --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service
+systemctl list-timers sandboxd-healthcheck.timer          # NEXT shows a time
+```
+
+Then, for each other server, the same lines; `--peers` is not needed there:
 
 ```bash
 sudo systemctl disable --now sandboxd-healthcheck.timer && sudo systemctl stop sandboxd-healthcheck.service && sudo systemctl disable --now sandboxd && sudo systemctl reset-failed sandboxd
@@ -234,21 +238,28 @@ is harmless: it comes from `reset-failed`, the line's last command, after
 the stops ran, and the second line checks the result. The `&&` turns
 sandboxd and its health timer back on, and starts the watchdog's cycle,
 only once `--rejoin` has the server running on its new Raft log. On the
-seed `--rejoin` refuses, so both stay off.
+seed without `--peers`, `--rejoin` refuses, so both stay off.
 
 `--rejoin` moves `/var/lib/sandboxd/raft` aside as
 `raft.pre-rejoin.<unix>` (keep it until the cluster is healthy and backed up)
 and starts sandboxd; the node finds the cluster through gossip and the leader
-adds it as a voter. It refuses on a node with `SB_CLUSTER_BOOTSTRAP=true` (the
-seed): with an empty Raft log that node would start a new cluster of its own.
-Setting `SB_CLUSTER_BOOTSTRAP=false` is not enough: sandboxd then refuses to
-start without `SB_BOOTSTRAP_PEERS` (issue #2469). Do not recover the seed as
-well: that makes a second cell. Join it again instead, as below. The refusal
-says the same.
+adds it as a voter.
 
-Join a node again from nothing when it is the seed, or when it lost its
-cluster settings or certificates. From your laptop, delete the old member and
-make a server token:
+On the seed (`SB_CLUSTER_BOOTSTRAP=true`), `--peers` first sets
+`SB_CLUSTER_BOOTSTRAP=false` and `SB_BOOTSTRAP_PEERS=<the address>` in
+`/etc/sandboxd/cluster.env`, and keeps every other line. Then it moves the
+Raft folder aside. The seed then starts like any server that joined: it
+finds the leader through gossip, and the leader adds it as a voter. Without
+`--peers`, `--rejoin` refuses on the seed and changes nothing: with an empty
+Raft log and that flag on, the seed would start a new cluster of its own.
+Setting only `SB_CLUSTER_BOOTSTRAP=false` by hand is not enough: sandboxd
+then refuses to start without `SB_BOOTSTRAP_PEERS`. Do not run
+`recover-quorum` without `--rejoin` on the seed either: that makes a second
+cell.
+
+Join a node again from nothing when it lost its cluster settings or
+certificates. The seed can also come back this way instead of `--peers`.
+From your laptop, delete the old member and make a server token:
 
 ```bash
 aerolvm delete node <node-id> --force
@@ -351,7 +362,7 @@ When the control cell loses quorum:
 
   ```bash
   kubectl annotate aerolnode <server> aerolvm.io/maintenance=true
-  kubectl exec <server pod> -- sandboxd recover-quorum --rejoin
+  kubectl exec <server pod> -- sandboxd recover-quorum --rejoin --peers <leader>.<cluster>-servers.<namespace>.svc:7001
   kubectl annotate aerolnode <server> aerolvm.io/maintenance-
   ```
 
