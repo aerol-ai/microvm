@@ -5311,17 +5311,35 @@ func (s *Store) UpdateTemplateSnapshotFailed(ctx context.Context, id, snapshotEr
 // status itself is the alertable signal; the message is the
 // human-readable detail.
 func (s *Store) MarkTemplateUnhealthy(ctx context.Context, id, reason string) (bool, error) {
+	return s.markTemplateUnhealthyFrom(ctx, id, reason, models.TemplateStatusReady, false)
+}
+
+// MarkNoSnapshotTemplateUnhealthy moves a ready_no_snapshot template with a
+// rootfs to unhealthy, so the snapshot rebuild can take a new snapshot from
+// that rootfs (#145). The same CAS as MarkTemplateUnhealthy: of many
+// concurrent rebuild requests one moves the row, and only it starts the
+// rebuild. The rootfs columns stay as they are: creates keep cold-booting
+// from that disk while the rebuild runs, and a rebuild that fails puts the
+// row back to ready_no_snapshot with them.
+func (s *Store) MarkNoSnapshotTemplateUnhealthy(ctx context.Context, id, reason string) (bool, error) {
+	return s.markTemplateUnhealthyFrom(ctx, id, reason, models.TemplateStatusReadyNoSnapshot, true)
+}
+
+// markTemplateUnhealthyFrom is the CAS of both: from is the status the row
+// must have, and needRootfs also asks for a rootfs path to rebuild from.
+func (s *Store) markTemplateUnhealthyFrom(ctx context.Context, id, reason string, from models.TemplateStatus, needRootfs bool) (bool, error) {
 	now := time.Now().UTC()
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE firecracker_templates
 		SET status = ?, snapshot_error = ?, has_snapshot = 0, updated_at = ?
-		WHERE id = ? AND status = ?
+		WHERE id = ? AND status = ? AND (? = 0 OR rootfs_path != '')
 	`,
 		string(models.TemplateStatusUnhealthy),
 		reason,
 		now,
 		strings.TrimSpace(id),
-		string(models.TemplateStatusReady),
+		string(from),
+		boolToInt(needRootfs),
 	)
 	if err != nil {
 		return false, fmt.Errorf("mark template unhealthy: %w", err)

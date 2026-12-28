@@ -728,8 +728,9 @@ func (c *Client) DeleteWasmModule(ctx context.Context, id string) error {
 // to observe the transition back to "ready".
 //
 // Returns an HTTP error (status 412) when the template is in a state where
-// rebuild is not safe (build in flight) or not supported (ready_no_snapshot,
-// failed — those need delete+recreate today).
+// rebuild is not safe (build in flight) or not supported (failed, which
+// needs delete+recreate; ready_no_snapshot on a server that takes no
+// snapshots). A ready_no_snapshot template is otherwise rebuilt from its disk.
 func (c *Client) RebuildTemplate(ctx context.Context, id string) (sdktypes.Template, error) {
 	return c.inner.RebuildTemplate(ctx, id)
 }

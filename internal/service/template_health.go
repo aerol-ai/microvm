@@ -17,9 +17,10 @@ package service
 //     the rootfs is *also* corrupt the snapshotter will fail; we then
 //     flip to ready_no_snapshot via the existing
 //     UpdateTemplateSnapshotFailed path, preserving the cold-boot
-//     fallback. Full from-scratch rebuild (rerunning the rootfs
-//     phase) is deferred — it needs source-image access and is a
-//     larger surface than PR-A wants.
+//     fallback. An operator can rebuild a ready_no_snapshot template
+//     the same way (#145). A from-scratch rebuild that also builds the
+//     rootfs again under the same id is not done here: it would have to
+//     replace a disk that stopped sandboxes and cold-boot creates use.
 //
 // The notifier-interface contract is declared in
 // internal/runtime/firecracker/health.go; we don't import that
@@ -466,6 +467,9 @@ func (s *Service) removeUnusedTemplateSnapshotFiles(tpl *models.Template) {
 //     parallel callers collapse to one ready→unhealthy transition and one
 //     rebuild kick. The N-1 callers that lose the race see the post-
 //     transition row on the re-read below and get a successful 202.
+//   - ready_no_snapshot: rebuildNoSnapshotTemplate. The same CAS, from
+//     ready_no_snapshot, and the same rebuild, from the rootfs the row
+//     already has (#145).
 //   - unhealthy: a rebuild is already in flight (or will be re-kicked by
 //     RekickUnhealthyTemplatesAtStart on next daemon restart). Returning
 //     the row as-is is the simplest UX — operator polls GET /v1/templates/{id}
@@ -495,6 +499,11 @@ func (s *Service) RequestTemplateRebuild(ctx context.Context, templateID string)
 		// in which case the row is unhealthy already — that's still the
 		// correct answer to return.
 		return s.store.GetTemplate(ctx, templateID)
+	case models.TemplateStatusReadyNoSnapshot:
+		if err := s.rebuildNoSnapshotTemplate(ctx, tpl); err != nil {
+			return nil, err
+		}
+		return s.store.GetTemplate(ctx, templateID)
 	case models.TemplateStatusUnhealthy:
 		// Already in the rebuild pipeline; no second kick. The rebuild
 		// either ran in this process (and we'll see ready on the next
@@ -504,6 +513,48 @@ func (s *Service) RequestTemplateRebuild(ctx context.Context, templateID string)
 	default:
 		return nil, fmt.Errorf("%w: current status=%s", models.ErrTemplateNotRebuildable, tpl.Status)
 	}
+}
+
+// rebuildNoSnapshotTemplate takes a new snapshot of a ready_no_snapshot
+// template from the rootfs it already has (#145): its build made the disk,
+// and only the snapshot failed, most often for a reason that passes (no
+// TAP slot or CID, a timeout). The row moves to unhealthy (a CAS, so
+// concurrent requests start one rebuild) and the snapshot rebuild runs, as
+// for a damaged snapshot. Creates keep cold-booting from the rootfs
+// meanwhile, and a rebuild that fails puts the row back to
+// ready_no_snapshot with the rootfs as it was. It never writes the rootfs:
+// a template whose disk is bad still needs deleting and creating again.
+//
+// A node that cannot take snapshots refuses, as there is nothing to run:
+// the row would stay unhealthy until a restart, whose rekick skips it too.
+// A row without a rootfs path is refused by the CAS (lost the race to a
+// delete, or never had one), the same 412.
+func (s *Service) rebuildNoSnapshotTemplate(ctx context.Context, tpl *models.Template) error {
+	if s.templateSnapshotter == nil || s.templateCIDAllocator == nil || !s.cfg.FirecrackerSnapshotEnabled {
+		return fmt.Errorf("%w: current status=%s and this node takes no snapshots (SB_FIRECRACKER_SNAPSHOT_ENABLED)",
+			models.ErrTemplateNotRebuildable, tpl.Status)
+	}
+	changed, err := s.store.MarkNoSnapshotTemplateUnhealthy(ctx, tpl.ID, "operator-requested")
+	if err != nil {
+		return err
+	}
+	if !changed {
+		// Another request moved it first (it is unhealthy, its rebuild
+		// started), or it has no rootfs. Re-read to tell them apart.
+		cur, gerr := s.store.GetTemplate(ctx, tpl.ID)
+		if gerr != nil {
+			return gerr
+		}
+		if cur.Status == models.TemplateStatusUnhealthy {
+			return nil
+		}
+		return fmt.Errorf("%w: current status=%s", models.ErrTemplateNotRebuildable, cur.Status)
+	}
+	s.logger.Warn("template has no snapshot; template marked unhealthy, rebuild kicked from its rootfs",
+		"template_id", tpl.ID, "reason", "operator-requested", "previous_snapshot_error", tpl.SnapshotError)
+	addTemplateUnhealthyGauge(1)
+	s.kickSnapshotRebuild(tpl.ID)
+	return nil
 }
 
 // kickSnapshotRebuild spawns the rebuild goroutine. Detached context
@@ -567,10 +618,9 @@ func (s *Service) WaitForTemplateRebuilds(timeout time.Duration) bool {
 // lock; this entry point is for a caller that wants to wait on the
 // rebuild directly.
 //
-// Precondition: template must exist and be in status=unhealthy.
-// (ready_no_snapshot rebuilds need a different entry point — they
-// failed during build and may not have a valid rootfs path; that's
-// PR 6-D territory.)
+// Precondition: template must exist and be in status=unhealthy, with a
+// rootfs path. A ready_no_snapshot template gets here through
+// rebuildNoSnapshotTemplate, which moves it to unhealthy first.
 //
 // State transitions on success: unhealthy → snapshotting → ready.
 // On snapshotter failure: unhealthy → snapshotting → ready_no_snapshot.
@@ -618,6 +668,10 @@ func (s *Service) rebuildTemplateSnapshotLocked(ctx context.Context, templateID 
 		_ = s.setTemplateStatus(ctx, templateID,
 			models.TemplateStatusReadyNoSnapshot, template.RootfsPath, "",
 			template.RootfsSizeBytes)
+		// The row is no longer unhealthy, as on the snapshotter's failure
+		// path below. A ready_no_snapshot rebuild (#145) is most often a
+		// retry after this very failure, so a leaked count would grow.
+		addTemplateUnhealthyGauge(-1)
 		return fmt.Errorf("cid allocate: %w", err)
 	}
 
@@ -689,6 +743,13 @@ func (s *Service) rebuildTemplateSnapshotLocked(ctx context.Context, templateID 
 		s.logger.Warn("snapshot rebuild: final status update failed",
 			"template_id", templateID, "error", uerr)
 		return fmt.Errorf("final status update: %w", uerr)
+	}
+	// A node that pushes templates pushes the new snapshot, as a build and a
+	// re-save do. Otherwise the registry keeps the old copy, or none for a
+	// template that was ready_no_snapshot (#145), and a peer that pulls the
+	// template never gets this snapshot. No-op without a pusher.
+	if s.markTemplateForPush(ctx, templateID) {
+		s.kickTemplateArtifactPushReconciler(templateID)
 	}
 	// Operator-facing manifest is best-effort (matches kickTemplateBuild).
 	if mErr := writeTemplateManifest(filepath.Join(dir, templateManifestFilename), templateManifest{

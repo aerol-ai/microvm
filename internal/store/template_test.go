@@ -1125,3 +1125,82 @@ func TestSwapTemplateSnapshot(t *testing.T) {
 		t.Fatal("a closed store swapped without an error")
 	}
 }
+
+// TestMarkNoSnapshotTemplateUnhealthy pins the CAS the ready_no_snapshot
+// rebuild (#145) starts on. Only a ready_no_snapshot row with a rootfs moves,
+// and only once, so concurrent rebuild requests start one rebuild. The
+// rootfs columns and ready_at stay: creates cold-boot from that disk while
+// the rebuild runs, and a failed rebuild returns the row to them.
+func TestMarkNoSnapshotTemplateUnhealthy(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Round(time.Second)
+	mk := func(id string, status models.TemplateStatus, rootfs string) {
+		t.Helper()
+		if err := st.CreateTemplate(ctx, &models.Template{
+			ID: id, Image: "docker://alpine:3.19", Status: status,
+			RootfsPath: rootfs, RootfsSizeBytes: 4096,
+			SnapshotError: "snapshotter: no TAP slot",
+			CreatedAt:     now, UpdatedAt: now, ReadyAt: &now,
+		}); err != nil {
+			t.Fatalf("CreateTemplate %s: %v", id, err)
+		}
+	}
+
+	mk("tpl-nosnap", models.TemplateStatusReadyNoSnapshot, "/var/lib/sandboxd/templates/tpl-nosnap/rootfs.ext4")
+	changed, err := st.MarkNoSnapshotTemplateUnhealthy(ctx, "tpl-nosnap", "operator-requested")
+	if err != nil || !changed {
+		t.Fatalf("first call: changed=%v err=%v, want true, nil", changed, err)
+	}
+	got, err := st.GetTemplate(ctx, "tpl-nosnap")
+	if err != nil {
+		t.Fatalf("GetTemplate: %v", err)
+	}
+	if got.Status != models.TemplateStatusUnhealthy || got.SnapshotError != "operator-requested" || got.HasSnapshot {
+		t.Errorf("after the CAS: status=%s snapshot_error=%q has_snapshot=%v, want unhealthy, operator-requested, false",
+			got.Status, got.SnapshotError, got.HasSnapshot)
+	}
+	if got.RootfsPath != "/var/lib/sandboxd/templates/tpl-nosnap/rootfs.ext4" || got.RootfsSizeBytes != 4096 || got.ReadyAt == nil {
+		t.Errorf("the rootfs columns moved: path=%q size=%d ready_at=%v", got.RootfsPath, got.RootfsSizeBytes, got.ReadyAt)
+	}
+	if changed, err := st.MarkNoSnapshotTemplateUnhealthy(ctx, "tpl-nosnap", "again"); err != nil || changed {
+		t.Errorf("second call: changed=%v err=%v, want false, nil (one rebuild per request burst)", changed, err)
+	}
+
+	// No rootfs to rebuild from: refused, untouched.
+	mk("tpl-nosnap-norootfs", models.TemplateStatusReadyNoSnapshot, "")
+	// Every other status: refused, untouched. ready goes through
+	// MarkTemplateUnhealthy, not this.
+	others := []models.TemplateStatus{
+		models.TemplateStatusPending, models.TemplateStatusBuildingRootfs,
+		models.TemplateStatusSnapshotting, models.TemplateStatusReady,
+		models.TemplateStatusFailed, models.TemplateStatusUnhealthy,
+	}
+	ids := []string{"tpl-nosnap-norootfs"}
+	for _, status := range others {
+		id := "tpl-other-" + string(status)
+		mk(id, status, "/var/lib/sandboxd/templates/"+id+"/rootfs.ext4")
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		before, _ := st.GetTemplate(ctx, id)
+		changed, err := st.MarkNoSnapshotTemplateUnhealthy(ctx, id, "should be ignored")
+		if err != nil || changed {
+			t.Errorf("%s: changed=%v err=%v, want false, nil", id, changed, err)
+		}
+		after, _ := st.GetTemplate(ctx, id)
+		if after.Status != before.Status || after.SnapshotError != before.SnapshotError {
+			t.Errorf("%s: row moved: %s/%q -> %s/%q", id, before.Status, before.SnapshotError, after.Status, after.SnapshotError)
+		}
+	}
+
+	// MarkTemplateUnhealthy keeps taking a ready row with no rootfs path,
+	// as before: the rootfs check is the new path's alone.
+	mk("tpl-ready-norootfs", models.TemplateStatusReady, "")
+	if changed, err := st.MarkTemplateUnhealthy(ctx, "tpl-ready-norootfs", "corrupt"); err != nil || !changed {
+		t.Errorf("MarkTemplateUnhealthy on a ready row with no rootfs: changed=%v err=%v, want true, nil", changed, err)
+	}
+	if changed, err := st.MarkNoSnapshotTemplateUnhealthy(ctx, "tpl-missing", "x"); err != nil || changed {
+		t.Errorf("missing row: changed=%v err=%v, want false, nil", changed, err)
+	}
+}
