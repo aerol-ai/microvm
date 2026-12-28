@@ -26,9 +26,13 @@ type templateReadyBeforeQuerier interface {
 	ListTemplatesReadyBefore(ctx context.Context, cutoff time.Time) ([]*models.Template, error)
 }
 
-// ListTemplatesReadyBefore satisfies TemplateRotationStore by mapping
-// the *models.Template rows the store returns into the minimal
-// candidate shape the reconciler consumes.
+// ListTemplatesReadyBefore satisfies TemplateRotationStore. The store
+// lists the ready templates that became ready before cutoff; of those it
+// keeps the ones whose snapshot was also last saved before it
+// (TemplateSnapshotSavedAt). A save again leaves ready_at alone, so without
+// this a template rotation just saved would be found stale again on every
+// sweep. A snapshot is saved no earlier than its template became ready, so
+// the store's list holds every template this keeps.
 func (a *TemplateRotationStoreAdapter) ListTemplatesReadyBefore(ctx context.Context, cutoff time.Time) ([]*templateRotationCandidate, error) {
 	if a == nil || a.Store == nil {
 		return nil, errors.New("TemplateRotationStoreAdapter: store is required")
@@ -42,11 +46,11 @@ func (a *TemplateRotationStoreAdapter) ListTemplatesReadyBefore(ctx context.Cont
 		if tpl == nil {
 			continue
 		}
-		ready := time.Time{}
-		if tpl.ReadyAt != nil {
-			ready = *tpl.ReadyAt
+		saved := TemplateSnapshotSavedAt(tpl)
+		if !saved.IsZero() && !saved.Before(cutoff) {
+			continue
 		}
-		out = append(out, &templateRotationCandidate{ID: tpl.ID, ReadyAt: ready})
+		out = append(out, &templateRotationCandidate{ID: tpl.ID, SavedAt: saved})
 	}
 	return out, nil
 }
@@ -58,17 +62,18 @@ func (a *TemplateRotationStoreAdapter) ListTemplatesReadyBefore(ctx context.Cont
 // doesn't have to revisit this file.
 type TemplateRotationStore interface {
 	// ListTemplatesReadyBefore returns templates with status='ready'
-	// and ready_at older than cutoff. The reconciler is the only caller.
+	// whose snapshot was last saved before cutoff. The reconciler is the
+	// only caller.
 	ListTemplatesReadyBefore(ctx context.Context, cutoff time.Time) ([]*templateRotationCandidate, error)
 }
 
 // templateRotationCandidate is the minimal view of a Template the
-// rotation path needs. The reconciler hands IDs to MarkTemplateUnhealthy;
-// no other column matters. Local struct (not pkg/models.Template) so the
-// fake in template_rotation_test.go doesn't have to carry the full row.
+// rotation path needs: the reconciler queues IDs, and logs when each
+// snapshot was saved. Local struct (not pkg/models.Template) so the fake
+// in template_rotation_test.go doesn't have to carry the full row.
 type templateRotationCandidate struct {
 	ID      string
-	ReadyAt time.Time
+	SavedAt time.Time
 }
 
 // TemplateRotationConfig pins the operator-tunable knobs the reconciler
@@ -87,12 +92,19 @@ func (c TemplateRotationConfig) IsEnabled() bool {
 	return c.Interval > 0 && c.MaxAge > 0
 }
 
-// TemplateRotationReconciler walks `ready` templates whose ready_at is
-// older than MaxAge and re-kicks the snapshot rebuild via
-// MarkSnapshotCorrupt(reason="rotation"). That re-uses the Phase 6 PR-A
-// rebuild pipeline — same CAS, same gauge accounting, same
-// recordTemplateUnhealthyGauge transitions — so rotation does not need
-// its own rebuild plumbing.
+// TemplateRotationReconciler walks `ready` templates whose snapshot was
+// last saved more than MaxAge ago and queues each for a save again
+// (QueueTemplateRotation), so a kernel or Firecracker upgrade reaches it.
+//
+// It used to mark each one unhealthy (MarkSnapshotCorrupt), which started
+// one rebuild goroutine per template, with only a per-template lock. A
+// sweep then booted a VM for every stale template at once, and templates
+// built on one day all go stale on one day, a new node's most of all; each
+// was unhealthy, so its creates booted the kernel, until its rebuild
+// ended; and a rebuild that failed left it ready_no_snapshot (#148). The
+// re-save queue saves one template at a time, the template stays ready
+// with its old snapshot until the new one is swapped in, and a failed save
+// keeps the old one.
 //
 // Like the other reconcilers in this package, the type does not own a
 // goroutine. RunOnce is the unit of work; the ticker lives in main.go.
@@ -106,11 +118,13 @@ type TemplateRotationReconciler struct {
 	now    func() time.Time
 }
 
-// rotationMarker is the seam the reconciler uses to trigger rebuilds.
-// Production wires this to (*Service).MarkSnapshotCorrupt; tests stub
-// it to count invocations without depending on a real Service.
+// rotationMarker is the seam the reconciler hands stale templates to.
+// Production wires (*Service).QueueTemplateRotation; tests stub it to
+// count invocations without depending on a real Service. It reports
+// whether the template was queued: false when it already is, when a
+// failed save holds it off, or when the node cannot save snapshots.
 type rotationMarker interface {
-	MarkSnapshotCorrupt(ctx context.Context, templateID, reason string) error
+	QueueTemplateRotation(templateID string) bool
 }
 
 // NewTemplateRotationReconciler builds the reconciler. Returns nil if
@@ -147,19 +161,16 @@ type TemplateRotationStats struct {
 }
 
 // RunOnce processes a single rotation sweep. Each stale `ready` row is
-// passed through MarkSnapshotCorrupt, whose CAS gates the transition —
-// rows that another path already flipped to unhealthy are skipped
-// without error. Unbounded fanout would be unsafe (every rebuild ties
-// up a Firecracker VMM slot for the snapshot capture) so this method
-// iterates serially; rotation is opt-in and not latency-sensitive, so
-// "one rebuild kicked per tick" is fine.
+// queued for a save again; the queue's one worker saves them in turn, so a
+// sweep that finds every template stale still boots one VM at a time.
+// Marked counts the rows queued, Skipped the rows that were not (already
+// queued, held off after a failed save, or no snapshotter).
 //
 // Failure modes:
 //   - store.ListTemplatesReadyBefore failure: returned to the caller;
 //     the ticker wrapper logs and waits for the next tick.
-//   - MarkSnapshotCorrupt failure on an individual row: logged, stats
-//     count it as skipped, the sweep continues with the next row. One
-//     bad row should not abort the whole sweep.
+//   - a save that fails: the template keeps its old snapshot and stays
+//     ready, and the next sweep queues it again.
 func (r *TemplateRotationReconciler) RunOnce(ctx context.Context) (TemplateRotationStats, error) {
 	if r == nil {
 		return TemplateRotationStats{}, nil
@@ -178,23 +189,18 @@ func (r *TemplateRotationReconciler) RunOnce(ctx context.Context) (TemplateRotat
 			stats.Skipped++
 			continue
 		}
-		// MarkSnapshotCorrupt is idempotent (CAS-gated). reason="rotation"
-		// is what surfaces in audit logs and in the row's snapshot_error
-		// column — operators can grep for rotation-driven rebuilds vs
-		// corruption-driven ones.
-		if err := r.marker.MarkSnapshotCorrupt(ctx, cand.ID, "rotation"); err != nil {
-			if r.logger != nil {
-				r.logger.Warn("template rotation: mark unhealthy failed",
-					"template_id", cand.ID, "ready_at", cand.ReadyAt, "error", err)
-			}
+		// The save logs "audit template snapshot saved again" with
+		// reason=rotation, so rotation's saves can be told from the
+		// others in the audit log.
+		if !r.marker.QueueTemplateRotation(cand.ID) {
 			stats.Skipped++
 			continue
 		}
 		stats.Marked++
 		if r.logger != nil {
-			r.logger.Info("audit template rotation kicked",
-				"template_id", cand.ID, "ready_at", cand.ReadyAt,
-				"age", r.now().Sub(cand.ReadyAt).Truncate(time.Minute),
+			r.logger.Info("audit template rotation queued",
+				"template_id", cand.ID, "saved_at", cand.SavedAt,
+				"age", r.now().Sub(cand.SavedAt).Truncate(time.Minute),
 				"reason", "rotation")
 		}
 	}

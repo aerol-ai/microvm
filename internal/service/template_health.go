@@ -249,7 +249,10 @@ func templateResaveReason(tpl *models.Template, nestedVirtAllowed bool, binary f
 var errTemplateMovedOn = errors.New("the template changed while its snapshot was saved again")
 
 // resaveTemplateSnapshot saves a ready template's snapshot again, with this
-// node's setting and binary, without taking the template out of service.
+// node's setting and binary, without taking the template out of service:
+// for a templateResaveReason, or, with none, because rotation is on and the
+// snapshot is older than its max age (reason "rotation",
+// templateRotationDue).
 func (s *Service) resaveTemplateSnapshot(ctx context.Context, listed *models.Template) error {
 	defer s.lockTemplateSnapshot(listed.ID)()
 	return s.resaveTemplateSnapshotLocked(ctx, listed.ID)
@@ -269,6 +272,9 @@ func (s *Service) resaveTemplateSnapshotLocked(ctx context.Context, templateID s
 	}
 	binary := s.binarySnapshotFormat()
 	reason := templateResaveReason(tpl, s.cfg.FirecrackerNestedVirt, binary)
+	if reason == "" && s.templateRotationDue(tpl, time.Now()) {
+		reason = "rotation"
+	}
 	if tpl.Status != models.TemplateStatusReady || !tpl.HasSnapshot || reason == "" {
 		return errTemplateMovedOn
 	}

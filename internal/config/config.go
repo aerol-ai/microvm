@@ -1457,23 +1457,24 @@ type Config struct {
 	// long-lived templates should bump this. SB_FIRECRACKER_TEMPLATE_GC_TTL.
 	FirecrackerTemplateGCTTL time.Duration
 
-	// FirecrackerTemplateRotationInterval is the Phase 6 PR-E knob that
-	// controls how often the rotation reconciler sweeps for templates
-	// whose `ready_at` is older than FirecrackerTemplateMaxAge. Default
-	// 0 = rotation disabled (rotation is opt-in because it triggers
-	// rebuilds, and a misconfigured cluster could thrash the build queue
-	// before the operator notices). When > 0, the reconciler ticks on a
-	// dedicated goroutine and calls MarkTemplateUnhealthy(reason="rotation")
-	// against each stale row, which re-uses the snapshot-corruption
-	// rebuild path. SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL.
+	// FirecrackerTemplateRotationInterval controls how often the rotation
+	// reconciler sweeps for `ready` templates whose snapshot was last saved
+	// more than FirecrackerTemplateMaxAge ago. It queues each on the
+	// one-at-a-time re-save queue (service.QueueTemplateRotation): the
+	// template stays ready on its old snapshot until the new one is
+	// swapped in, and a failed save keeps the old one. Default 0 = rotation
+	// disabled, here and on every node installed before #148, so an
+	// upgrade starts no saves; install.sh writes 24h, with a 720h max age,
+	// on a node's first Firecracker install.
+	// SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL.
 	FirecrackerTemplateRotationInterval time.Duration
 	// FirecrackerTemplateMaxAge is the age threshold that turns a healthy
 	// `ready` template into a rotation candidate. Default 0 = rotation
 	// disabled. Setting Interval without MaxAge is operator error — the
 	// reconciler would scan and find nothing to do, ticking forever; we
-	// log a warning at boot in that case but don't refuse to start. The
-	// typical production value is 30d to pick up kernel and
-	// toolbox-agent updates baked into newly-rebuilt templates.
+	// log a warning at boot in that case but don't refuse to start. 720h
+	// (30 days) picks up a kernel or Firecracker upgrade; a new toolbox
+	// needs the template made again, since a save reuses its disk.
 	// SB_FIRECRACKER_TEMPLATE_MAX_AGE.
 	FirecrackerTemplateMaxAge time.Duration
 

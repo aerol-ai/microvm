@@ -196,6 +196,80 @@ The incident is mitigated when all are true for at least 15 minutes:
 - `rate(aerolvm_template_pull_failed_total[5m])` is zero
 - a known-good Firecracker create succeeds end-to-end
 
+## Rotation
+
+Rotation saves a template's snapshot again once it is old, so a kernel or
+Firecracker upgrade reaches every template without a manual rebuild. Two
+settings drive it:
+
+| Setting | New installs (v0.8.0 on) | Nodes installed before |
+|---|---|---|
+| `SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL` | `24h` | unset: off |
+| `SB_FIRECRACKER_TEMPLATE_MAX_AGE` | `720h` (30 days) | unset: off |
+
+"New installs" are: install.sh's first run that turns Firecracker on for a
+node; a Terraform cluster made from `config/terraform.tfvars.example` or
+`Terraform/examples/from-url`; and the EKS KVM values in the docs
+(`hardware-isolation-on-eks.mdx`). sandboxd's own default stays `0`, and no
+upgrade changes a node's setting. A node that joins a cluster with a fresh
+install.sh run counts as new, so in a cluster made before v0.8.0 a new
+node can have rotation on while the older ones have it off. Rotation acts
+only on the node's own templates, so the nodes do not conflict. Set the
+older nodes the same way with Ansible (below) if you want one setting.
+
+How it runs. Every interval, the node lists its `ready` templates whose
+snapshot was last saved more than the max age ago. It queues them on the
+same queue as the re-save after a start, which saves one template at a
+time. Each template stays `ready` on its old snapshot until the new one is
+swapped in, so `aerolvm_template_unhealthy` does not move and creates stay
+fast. The log says `audit template rotation queued` for each template, then
+`audit template snapshot saved again` with `reason=rotation`. A save that
+fails logs `template snapshot not saved again`. The template keeps its old
+snapshot, and the next sweep tries again.
+
+Cost. Each save boots one template VM (`SB_FIRECRACKER_TEMPLATE_MEMORY_MB`,
+512 MB, and `SB_FIRECRACKER_TEMPLATE_VCPU`, 1, by default) for up to
+`SB_FIRECRACKER_TEMPLATE_BUILD_TIMEOUT`. Templates built on the same day go
+stale on the same day, and are saved one after another.
+
+What it does not do. A save reuses the template's disk, so a new toolbox
+(toolboxd) does not reach the template. Delete the template and create it
+again for that.
+
+Check a node's setting. The node logs `template rotation reconciler started`
+with the interval and max age when it starts with rotation on. The settings
+are in `/etc/sandboxd/sandboxd.env`, and in `/etc/sandboxd/cluster.env` on a
+Terraform node; `cluster.env` loads last and wins:
+
+```bash
+sudo grep -h -E '^SB_FIRECRACKER_TEMPLATE_(ROTATION_INTERVAL|MAX_AGE)=' \
+  /etc/sandboxd/sandboxd.env /etc/sandboxd/cluster.env 2>/dev/null
+```
+
+Turn it on or off (`0` is off):
+
+- On running nodes, in place, with Ansible. Empty values, the defaults,
+  leave each node as it is:
+
+  ```bash
+  ansible-playbook Ansible/playbooks/configure-ops.yml \
+    -e sandboxd_firecracker_template_rotation_interval=24h \
+    -e sandboxd_firecracker_template_max_age=720h
+  ```
+
+- One node: run install.sh again with
+  `--firecracker-template-rotation-interval` and
+  `--firecracker-template-max-age`. It saves them for later runs.
+- Terraform: `firecracker.template_rotation_interval` and
+  `firecracker.template_max_age` in `config/terraform.tfvars`. A change
+  rewrites the Firecracker nodes' bootstrap, and the next apply replaces
+  them. On a running cluster, set the values with Ansible, and change
+  tfvars only when you mean to replace those nodes.
+- Kubernetes: `worker.extraEnv` in the chart's values.
+
+To stop rotation during an incident, run the Ansible command with both
+values set to `0`; Rollback below turns it back on.
+
 ## Rollback
 
 These changes are usually mitigations, not configuration. If you drained

@@ -51,11 +51,11 @@ func TestTemplateRotationStoreAdapterCoverage(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("candidate count = %d, want 2", len(got))
 	}
-	if got[0].ID != "tpl-a" || !got[0].ReadyAt.Equal(ready) {
+	if got[0].ID != "tpl-a" || !got[0].SavedAt.Equal(ready) {
 		t.Fatalf("first candidate = %+v, want tpl-a at %v", got[0], ready)
 	}
-	if got[1].ID != "tpl-b" || !got[1].ReadyAt.IsZero() {
-		t.Fatalf("second candidate = %+v, want zero ReadyAt", got[1])
+	if got[1].ID != "tpl-b" || !got[1].SavedAt.IsZero() {
+		t.Fatalf("second candidate = %+v, want zero SavedAt", got[1])
 	}
 }
 
