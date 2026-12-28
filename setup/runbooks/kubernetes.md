@@ -720,9 +720,12 @@ starts no other node. The failed node runs its old version again.
 - The operator retries a failed rollout by itself: 1 minute after it
   fails, then 2, 4 and so on, up to 30 minutes between tries. This alert
   resolves at each retry. The `RolloutHeld` condition on the AerolCluster
-  names the next try. If the rollout keeps failing,
+  names the next try and its wait; `status.rolloutRetry.nextTry` says when
+  it is due. If the rollout keeps failing,
   [SandboxdRolloutRetrying](#sandboxdrolloutretrying) fires.
-- To hold it while you look: set `cluster.upgrade.retryFailed` to false.
+- To hold it while you look: set `cluster.upgrade.retryFailed` to false,
+  with `--version` set to the chart version you run now
+  ([the helm line](cluster-upgrades.md#rollout-retrying)).
 - Fix the cause. Then restart it at once with
   `kubectl -n <namespace> annotate aerolcluster <name> aerolvm.io/restart-rollout=<rollout id>`,
   or let the next retry run.
@@ -743,9 +746,10 @@ runbook: [Rollout retrying](cluster-upgrades.md#rollout-retrying).
 `aerolvm upgrade status` for the failed node and its error.
 
 **Fix.** Hold it with `cluster.upgrade.retryFailed: false`, or with
-`aerolvm upgrade stop` while a retry runs. Fix the cause, then restart it
-with the `aerolvm.io/restart-rollout` annotation, or set `cluster.version`
-back. The runbook above has the steps.
+`aerolvm upgrade stop` while a retry runs. Either hold ends this alert
+about 10 minutes later. Fix the cause, then restart it with the
+`aerolvm.io/restart-rollout` annotation, or set `cluster.version` back.
+The runbook above has the steps, with the full `helm upgrade` line.
 
 ## AerolVMRolloutStuck
 

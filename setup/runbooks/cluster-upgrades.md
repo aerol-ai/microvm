@@ -65,14 +65,16 @@ waits 1 minute after the failure, then 2, 4, 8 and 16, then 30 minutes
 between tries, with no limit on the count. Each retry sends the rollout
 on from where it failed, under the same rollout id. So
 `SandboxdRolloutFailed` resolves at each retry and fires again after the
-next failure. This alert keeps firing until the rollout finishes.
+next failure. This alert keeps firing until about 10 minutes after the
+rollout finishes, or after you hold it (below).
 
 **What to look at.**
 
 - `kubectl -n <namespace> describe aerolcluster <name>`. The
   `RolloutHeld` condition names the rollout, its error, the next retry
-  and when it is due. The `RolloutRetry` events list each retry.
-  `status.rolloutRetry` holds the count.
+  and how long it waits. The `RolloutRetry` events list each retry.
+  `status.rolloutRetry` holds the count, and `nextTry` says when the next
+  retry is due.
 - `aerolvm upgrade status` names the failed node and its error. Read
   [Rollout failed](#rollout-failed) for the common errors.
 - `kubectl describe aerolnode <name>` for that node: its events name the
@@ -80,11 +82,27 @@ next failure. This alert keeps firing until the rollout finishes.
 
 **To hold it** while you look:
 
-- Set `spec.upgrade.retryFailed` to false (`helm upgrade --reuse-values
-  --set cluster.upgrade.retryFailed=false`). The rollout stays failed
-  until a person restarts it. The `RolloutHeld` condition says so.
+- Set `spec.upgrade.retryFailed` to false. Name the chart version this
+  release runs now (`helm -n <namespace> list` shows it). Without
+  `--version`, Helm takes the newest chart, which could start another
+  upgrade in the middle of this one:
+
+  ```bash
+  helm upgrade aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version <the version you run now> \
+    --namespace <namespace> --reuse-values \
+    --set cluster.upgrade.retryFailed=false
+  ```
+
+  The rollout stays failed until a person restarts it. The `RolloutHeld`
+  condition says so.
 - Or run `aerolvm upgrade stop` while a retry runs. The operator never
-  restarts a rollout a person stopped, whatever `retryFailed` says.
+  restarts a rollout a person stopped, whatever `retryFailed` says. Only
+  while the leader still runs v0.7.14, during the move from it: a stop
+  that lands just as the operator sends its apply can be restarted once.
+  If the rollout runs again, run `aerolvm upgrade stop` again.
+
+Either way, no retry is to come, so this alert ends about 10 minutes
+later. `status.rolloutRetry` keeps the count for when retries start again.
 
 **To restart it** once the cause is fixed, name the rollout id (from
 `status.rollout.id` or the `RolloutHeld` condition) in an annotation:

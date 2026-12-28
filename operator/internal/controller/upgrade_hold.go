@@ -90,6 +90,14 @@ func rolloutRetryWait(n int32) time.Duration {
 	return min(d, rolloutRetryMax)
 }
 
+// minutes says a wait of whole minutes in words: "1 minute", "30 minutes".
+func minutes(d time.Duration) string {
+	if m := int64(d / time.Minute); m != 1 {
+		return fmt.Sprintf("%d minutes", m)
+	}
+	return "1 minute"
+}
+
 // retryFailed is spec.upgrade.retryFailed; unset is true.
 func retryFailed(c *v1.AerolCluster) bool {
 	return c.Spec.Upgrade.RetryFailed == nil || *c.Spec.Upgrade.RetryFailed
@@ -189,12 +197,12 @@ func (r *ClusterReconciler) planEnded(c *v1.AerolCluster, ro *upgradewire.Rollou
 	case restart == ro.ID:
 		return endedPlan{kind: again, restart: true}
 	case ro.State == upgradewire.StateStopped:
-		r.holdRollout(c, corev1.EventTypeNormal, heldStopped, fmt.Sprintf(
+		r.holdRollout(c, corev1.EventTypeNormal, "RolloutStopped", heldStopped, fmt.Sprintf(
 			"%s is stopped%s. The operator never restarts a stopped rollout. To go on, run: %s. To roll back, set spec.version to %s.",
 			rolloutName(ro), endedWhy(ro), restartCommand(c, ro), ro.PreviousVersion))
 		return endedPlan{kind: endedHold}
 	case !retryFailed(c):
-		r.holdRollout(c, corev1.EventTypeWarning, heldFailed, fmt.Sprintf(
+		r.holdRollout(c, corev1.EventTypeWarning, "RolloutFailed", heldFailed, fmt.Sprintf(
 			"%s failed%s. spec.upgrade.retryFailed is false, so the operator does not retry it. To retry it, run: %s.%s",
 			rolloutName(ro), endedWhy(ro), restartCommand(c, ro), rollBackHint(ro)))
 		return endedPlan{kind: endedHold}
@@ -212,9 +220,13 @@ func (r *ClusterReconciler) planEnded(c *v1.AerolCluster, ro *upgradewire.Rollou
 		rt.NextTry = &at
 	}
 	if now.Before(rt.NextTry.Time) {
-		r.holdRollout(c, corev1.EventTypeWarning, heldRetryScheduled, fmt.Sprintf(
-			"%s failed%s. Retry %d at %s. Each retry waits twice as long as the one before, up to %s. To retry now, run: %s. To leave it failed, set spec.upgrade.retryFailed to false.%s",
-			rolloutName(ro), endedWhy(ro), rt.Attempts+1, rt.NextTry.UTC().Format(time.RFC3339), rolloutRetryMax, restartCommand(c, ro), rollBackHint(ro)))
+		// The message names the wait, not the time it ends: a CRD from
+		// before status.rolloutRetry drops the record at each write, so
+		// each pass would set a new due time, and a message that changed
+		// at every pass would be a Warning event at every pass.
+		r.holdRollout(c, corev1.EventTypeWarning, "RolloutRetryScheduled", heldRetryScheduled, fmt.Sprintf(
+			"%s failed%s. Retry %d runs %s after the failure; status.rolloutRetry.nextTry says when. Each retry waits twice as long as the one before, up to %s. To retry now, run: %s. To leave it failed, set spec.upgrade.retryFailed to false.%s",
+			rolloutName(ro), endedWhy(ro), rt.Attempts+1, minutes(rolloutRetryWait(rt.Attempts+1)), minutes(rolloutRetryMax), restartCommand(c, ro), rollBackHint(ro)))
 		return endedPlan{kind: endedHold}
 	}
 	return endedPlan{kind: again, retry: true}
@@ -228,15 +240,23 @@ func rollBackHint(ro *upgradewire.Rollout) string {
 	return " To roll back, set spec.version to " + ro.PreviousVersion + "."
 }
 
-// holdRollout sets CondRolloutHeld True and says so in an event when it
-// is new. The condition is the record, so an operator restart does not
-// say it again, and a hold that changes nothing says nothing.
-func (r *ClusterReconciler) holdRollout(c *v1.AerolCluster, typ, reason, msg string) {
+// holdRollout sets CondRolloutHeld True with reason and says so in an
+// event (event, its own constant, so a support bundle's list can name it)
+// when it is new. The condition is the record, so an operator restart
+// does not say it again, and a hold that changes nothing says nothing.
+func (r *ClusterReconciler) holdRollout(c *v1.AerolCluster, typ, event, reason, msg string) {
 	old := meta.FindStatusCondition(c.Status.Conditions, CondRolloutHeld)
 	if old == nil || old.Status != metav1.ConditionTrue || old.Reason != reason || old.Message != msg {
-		r.event(c, typ, "Rollout"+reason, msg)
+		r.event(c, typ, event, msg)
 	}
 	r.setCondition(c, CondRolloutHeld, metav1.ConditionTrue, reason, msg)
+}
+
+// retriesHeld reports a hold with no retry to come: a person's stop, or a
+// failure while spec.upgrade.retryFailed is false.
+func retriesHeld(c *v1.AerolCluster) bool {
+	cond := meta.FindStatusCondition(c.Status.Conditions, CondRolloutHeld)
+	return cond != nil && cond.Status == metav1.ConditionTrue && (cond.Reason == heldStopped || cond.Reason == heldFailed)
 }
 
 // releaseHold sets CondRolloutHeld False once the rollout it held moves
@@ -266,7 +286,7 @@ func (r *ClusterReconciler) endedSent(c *v1.AerolCluster, ro *upgradewire.Rollou
 		rt.Attempts++
 		rt.NextTry = nil
 		msg := fmt.Sprintf("retry %d of %s sent at %s. If it fails again, retry %d waits %s.",
-			rt.Attempts, rolloutName(ro), r.now().UTC().Format(time.RFC3339), rt.Attempts+1, rolloutRetryWait(rt.Attempts+1))
+			rt.Attempts, rolloutName(ro), r.now().UTC().Format(time.RFC3339), rt.Attempts+1, minutes(rolloutRetryWait(rt.Attempts+1)))
 		r.event(c, corev1.EventTypeNormal, "RolloutRetry", msg)
 		r.setCondition(c, CondRolloutHeld, metav1.ConditionFalse, heldRetried, msg)
 	}
@@ -303,9 +323,13 @@ func settleRolloutRetry(c *v1.AerolCluster, ro *upgradewire.Rollout) {
 }
 
 // publishRolloutRetries sets aerolvm_operator_rollout_retries from
-// status.rolloutRetry, and drops the series when there is none.
+// status.rolloutRetry while the operator retries, and drops the series
+// when there is no record or no retry to come. A stop or retryFailed
+// false keeps the count in status, for when the retries start again, but
+// the series goes: SandboxdRolloutRetrying pages for retries that go on,
+// and the runbook's "To hold it" steps must end it.
 func publishRolloutRetries(c *v1.AerolCluster) {
-	if rt := c.Status.RolloutRetry; rt != nil {
+	if rt := c.Status.RolloutRetry; rt != nil && !retriesHeld(c) {
 		rolloutRetries.WithLabelValues(c.Namespace, c.Name).Set(float64(rt.Attempts))
 		return
 	}

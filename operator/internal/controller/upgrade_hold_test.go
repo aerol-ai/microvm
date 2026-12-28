@@ -360,12 +360,13 @@ func TestFailedRolloutRetriesWithGrowingBackoff(t *testing.T) {
 								if err := h.pass(); err != nil {
 									t.Fatal(err)
 								}
-								cond := h.held()
-								due := failedAt.Add(w * time.Minute).Format(time.RFC3339)
+								cond, rt := h.held(), h.c.Status.RolloutRetry
+								due := failedAt.Add(w * time.Minute)
 								if len(h.api.reqs)+h.api.rolledBack == sent && (cond == nil || cond.Reason != heldRetryScheduled ||
 									!strings.Contains(cond.Message, what+" failed: node w-1: health check failed") ||
-									!strings.Contains(cond.Message, fmt.Sprintf("Retry %d at %s", n, due))) {
-									t.Fatalf("retry %d: condition %+v, want it due at %s", n, cond, due)
+									!strings.Contains(cond.Message, fmt.Sprintf("Retry %d runs %s after the failure; status.rolloutRetry.nextTry says when", n, minutes(w*time.Minute))) ||
+									rt == nil || rt.NextTry == nil || !rt.NextTry.Time.Equal(due)) {
+									t.Fatalf("retry %d: condition %+v, status.rolloutRetry %+v, want it due at %s", n, cond, rt, due)
 								}
 								continue
 							}
@@ -838,6 +839,125 @@ func TestHeldRollbackNotSent(t *testing.T) {
 	}
 	if _, ok := h.read().Annotations[AnnotationRestartRollout]; ok {
 		t.Fatal("the annotation stayed")
+	}
+}
+
+// A hold with no retry to come ends SandboxdRolloutRetrying: a person's
+// stop during the third retry, or retryFailed set to false after it
+// failed. The series goes, so the alert resolves, and status.rolloutRetry
+// keeps the count. With retryFailed true again, the series is back at 3
+// and the next retry is the fourth, 8 minutes after.
+func TestHeldRetriesDropTheSeries(t *testing.T) {
+	for _, l := range leaders {
+		for _, hold := range []string{"stop", "retryFailed=false"} {
+			t.Run(l.name+"/"+hold, func(t *testing.T) {
+				h := newHoldRig(t, testCluster, &fakeLeader{v0714: l.v0714}, upgradeTo("r1", upgradewire.StateFailed, upgradewire.ScopeAll))
+				for n := 1; n <= 3; n++ {
+					for i := 0; len(h.api.reqs) < n; i++ {
+						if i > 20 {
+							t.Fatalf("retry %d not sent: applies %+v", n, h.api.reqs)
+						}
+						h.passes(1)
+					}
+					h.passes(1) // the retry runs
+					if n < 3 {
+						h.api.rollout.State = upgradewire.StateFailed
+					}
+				}
+				if v, ok := rolloutRetriesValue(t); !ok || v != 3 {
+					t.Fatalf("aerolvm_operator_rollout_retries = %v (%v) during retry 3, want 3", v, ok)
+				}
+				want := heldStopped
+				if hold == "stop" {
+					h.api.rollout.State = upgradewire.StateStopped // aerolvm upgrade stop
+				} else {
+					want = heldFailed
+					h.api.rollout.State = upgradewire.StateFailed
+					h.edit(retryFailedIs(ptrTo(false)))
+				}
+				h.passes(240)
+				if _, ok := rolloutRetriesValue(t); ok {
+					t.Fatal("aerolvm_operator_rollout_retries kept while no retry is to come: SandboxdRolloutRetrying would page on")
+				}
+				if rt := h.c.Status.RolloutRetry; rt == nil || rt.Attempts != 3 {
+					t.Fatalf("status.rolloutRetry %+v, want the count kept", rt)
+				}
+				if cond := h.held(); cond == nil || cond.Reason != want || len(h.api.reqs) != 3 {
+					t.Fatalf("condition %+v, applies %d", cond, len(h.api.reqs))
+				}
+				if hold == "stop" {
+					return
+				}
+				h.edit(retryFailedIs(ptrTo(true)))
+				h.passes(1)
+				if v, ok := rolloutRetriesValue(t); !ok || v != 3 {
+					t.Fatalf("aerolvm_operator_rollout_retries = %v (%v) with retries on again, want 3", v, ok)
+				}
+				if cond := h.held(); cond == nil || cond.Reason != heldRetryScheduled || !strings.Contains(cond.Message, "Retry 4 runs 8 minutes after the failure") {
+					t.Fatalf("condition %+v", cond)
+				}
+				h.passes(16)
+				if len(h.api.reqs) != 4 || h.c.Status.RolloutRetry.Attempts != 4 {
+					t.Fatalf("retry 4: applies %d, status %+v", len(h.api.reqs), h.c.Status.RolloutRetry)
+				}
+			})
+		}
+	}
+}
+
+// A failed rollout to spec.version is retried, and a stopped one held and
+// restarted by the annotation, whatever status.version says: it can read
+// spec.version already (every node runs it, and the rollout failed after
+// that) or nothing yet. Before #2385 the operator sent nothing then, and
+// the failed rollout stayed failed.
+func TestEndedRolloutWhateverStatusVersionSays(t *testing.T) {
+	statusVersion := func(v string) func(*v1.AerolCluster) { return func(c *v1.AerolCluster) { c.Status.Version = v } }
+	for _, l := range leaders {
+		for _, running := range []string{"v0.8.0", ""} {
+			t.Run(fmt.Sprintf("%s/status.version=%q", l.name, running), func(t *testing.T) {
+				h := newHoldRig(t, testCluster, &fakeLeader{v0714: l.v0714}, upgradeTo("r1", upgradewire.StateFailed, upgradewire.ScopeAll), statusVersion(running))
+				h.passes(3)
+				if len(h.api.reqs) != 1 || h.plainApplies() != 1 || h.c.Status.RolloutRetry == nil || h.c.Status.RolloutRetry.Attempts != 1 {
+					t.Fatalf("failed: applies %+v, status.rolloutRetry %+v, want one retry", h.api.reqs, h.c.Status.RolloutRetry)
+				}
+
+				h = newHoldRig(t, testCluster, &fakeLeader{v0714: l.v0714}, upgradeTo("r1", upgradewire.StateStopped, upgradewire.ScopeAll), statusVersion(running))
+				h.passes(10)
+				if len(h.api.reqs) != 0 || h.held() == nil || h.held().Reason != heldStopped {
+					t.Fatalf("stopped: applies %+v, condition %+v", h.api.reqs, h.held())
+				}
+				h.annotate("r1")
+				h.passes(1)
+				if len(h.api.reqs) != 1 || h.plainApplies() != 1 || h.count("RolloutRestarted") != 1 {
+					t.Fatalf("restart: applies %+v, events %q", h.api.reqs, h.events)
+				}
+			})
+		}
+	}
+}
+
+// With a CRD from before status.rolloutRetry, the API server drops the
+// record at each status write. Each pass then starts the wait again, so
+// the retry never comes due, and the failure stays held until the CRD is
+// updated (AerolVMCRDsBehind says so). The condition names the wait and
+// not a time, so it does not change from pass to pass: ten minutes of
+// passes say the failure once, not in a Warning at every pass.
+func TestRetryHeldWithTheCRDBehindSaysItOnce(t *testing.T) {
+	h := newHoldRig(t, testCluster, &fakeLeader{}, upgradeTo("r1", upgradewire.StateFailed, upgradewire.ScopeAll))
+	for range 20 {
+		h.passes(1)
+		c := h.read()
+		c.Status.RolloutRetry = nil // what the CRD behind keeps of it
+		if err := h.cl.Status().Update(context.Background(), c); err != nil {
+			t.Fatal(err)
+		}
+		h.c = h.read()
+	}
+	if n := h.count("RolloutRetryScheduled"); n != 1 {
+		t.Fatalf("%d RolloutRetryScheduled events in 10 minutes, want 1: %q", n, h.events)
+	}
+	if cond := h.held(); cond == nil || cond.Reason != heldRetryScheduled || !strings.Contains(cond.Message, "Retry 1 runs 1 minute after the failure") || len(h.api.reqs) != 0 {
+		t.Fatalf("condition %+v, applies %+v", cond, h.api.reqs)
 	}
 }
 

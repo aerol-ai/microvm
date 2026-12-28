@@ -1882,6 +1882,8 @@ groups:
       # failed to running, so SandboxdRolloutFailed resolves at every retry
       # and fires again a minute after the next failure. The operator's
       # count only grows until the rollout ends, so this one keeps firing.
+      # A stop or retryFailed false holds the rollout with no retry to
+      # come: the operator then drops the series, and this ends too.
       # From the third retry: three failures in a row are not a blip. The
       # 10-minute window holds it across a failed scrape or an operator
       # restart, so neither pages again. The charts carry it as is.
@@ -1893,7 +1895,7 @@ groups:
           component: rollout
         annotations:
           summary: "the operator keeps retrying a failed rollout"
-          description: "The operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} has retried its failed rollout {{ $value }} times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout and the next try; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs."
+          description: "The operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} has retried its failed rollout {{ $value }} times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout, and status.rolloutRetry, which says when the next try is; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs; this alert then ends about 10 minutes later."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#rollout-retrying"
 
       # A rollout that sits in one state for an hour: a node that never

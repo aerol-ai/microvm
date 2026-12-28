@@ -124,9 +124,16 @@ Apply them first, before the operator upgrade. A CRD that is behind silently dro
 kubectl -n aerolvm-system describe aerolcluster aerolvm
 ```
 
-**A failed upgrade is tried again.** When a node's step fails, the upgrade stops at that node, and that node runs its old version again. The operator tries the upgrade again after 1 minute. Each later try waits twice as long, up to 30 minutes, and there is no limit on how many. Each try is a `RolloutRetry` event. Between tries, the `RolloutHeld` condition names the upgrade, its error, the next try and when it is due. `status.rolloutRetry` keeps the count, so an operator restart does not start it again. From the third try, the `SandboxdRolloutRetrying` alert fires and stays on until the upgrade finishes.
+**A failed upgrade is tried again.** When a node's step fails, the upgrade stops at that node, and that node runs its old version again. The operator tries the upgrade again after 1 minute. Each later try waits twice as long, up to 30 minutes, and there is no limit on how many. Each try is a `RolloutRetry` event. Between tries, the `RolloutHeld` condition names the upgrade, its error, the next try and how long it waits. `status.rolloutRetry` keeps the count and, in `nextTry`, when the next try is due, so an operator restart does not start it again. From the third try, the `SandboxdRolloutRetrying` alert fires and stays on until about 10 minutes after the upgrade finishes.
 
-To keep a failed upgrade failed until you look at it, set `cluster.upgrade.retryFailed: false`. You can also run `aerolvm upgrade stop` while a try runs.
+To keep a failed upgrade failed until you look at it, set `cluster.upgrade.retryFailed: false`, with the chart version you run now, so that Helm does not take a newer chart and start another upgrade:
+
+```bash title="Your machine"
+helm upgrade aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version <the version you run now> --namespace <namespace> --reuse-values \
+  --set cluster.upgrade.retryFailed=false
+```
+
+You can also run `aerolvm upgrade stop` while a try runs. Either way no try is to come, so `SandboxdRolloutRetrying` ends about 10 minutes later. Only while the leader still runs v0.7.14, during the move from it: a stop that lands just as the operator sends its apply can be restarted once. If the upgrade runs again, run `aerolvm upgrade stop` again.
 
 **To restart a stopped or failed upgrade**, put its rollout id in an annotation on the AerolCluster. The id is in `status.rollout.id`, and in the `RolloutHeld` condition:
 
