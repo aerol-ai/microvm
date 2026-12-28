@@ -578,6 +578,29 @@ func TestStuckTemplateResaveIsFlaggedWithoutAList(t *testing.T) {
 	}
 }
 
+// TestStuckTemplateResaveThatFailsClearsTheGauge (#2018): a stuck save
+// usually ends with an error, past its deadline, not with a save that
+// worked. Its end clears the stuck gauge all the same; left at 1, an alert
+// on aerolvm_firecracker_template_resaves_stuck would never clear.
+func TestStuckTemplateResaveThatFailsClearsTheGauge(t *testing.T) {
+	t.Cleanup(func() { templateResavesStuckGauge.Set(0) })
+	svc, _, snap, release := recreateResaveHarness(t, false)
+	svc.cfg.FirecrackerTemplateBuildTimeout = 50 * time.Millisecond
+	templateResavesStuckGauge.Set(0)
+	svc.ResaveTemplateForFormat("tpl-a")
+	waitRecreateTest(t, "the stuck gauge", func() bool { return templateResavesStuckGauge.Value() == 1 })
+	snap.mu.Lock()
+	snap.lateErr = errors.New("snapshot failed past its deadline")
+	snap.mu.Unlock()
+	release()
+	if !svc.WaitForTemplateRebuilds(10 * time.Second) {
+		t.Fatal("the re-save did not end")
+	}
+	if got := templateResavesStuckGauge.Value(); got != 0 {
+		t.Fatalf("after the stuck save failed: stuck gauge = %d, want 0 (pending %+v)", got, svc.templateResavesPending())
+	}
+}
+
 // TestStuckTemplateResaveTimerAfterTheSave: a timer that fires once its
 // save has ended, or for an earlier save, flags nothing, so the gauge is
 // never left set by a timer that lost the race with the save's end.
