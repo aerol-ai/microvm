@@ -122,8 +122,9 @@ func TestCoverage98BuildAndSnapshotHelpers(t *testing.T) {
 	t.Cleanup(func() { unpackInChild = orig })
 
 	b := NewBuildKitBuilder("unix:///no/buildkit.sock", "buildctl", slog.New(slog.DiscardHandler))
+	unpackerCannotStart(t)
 	if err := b.CheckContextUnpacker(); err == nil {
-		t.Fatal("CheckContextUnpacker on darwin")
+		t.Fatal("CheckContextUnpacker with an unpacker that cannot start")
 	}
 	if err := b.unpackContext(context.Background(), []byte("not a tar"), filepath.Join(t.TempDir(), "ctx")); err == nil {
 		t.Fatal("unpackContext in a child off Linux")
@@ -240,6 +241,19 @@ func (cov98Owned) ReleaseOwned(context.Context, string, string, func(string)) (s
 	return "", nil
 }
 
+// refusedUnlessRoot runs check in a subtest that is skipped as root. Root
+// has CAP_CHOWN and CAP_DAC_OVERRIDE, so the kernel refuses none of the
+// mode or owner limits the check relies on (#2383).
+func refusedUnlessRoot(t *testing.T, name string, check func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root has CAP_CHOWN and CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+		}
+		check(t)
+	})
+}
+
 func TestCoverage98GiveBackAndFiles(t *testing.T) {
 	ctx := context.Background()
 	if specReadySource(nil) != "" {
@@ -256,12 +270,14 @@ func TestCoverage98GiveBackAndFiles(t *testing.T) {
 		t.Fatalf("give back %q %v", ip, err)
 	}
 
+	// The directory is there, so the write is the call that fails. The
+	// name is a link into a folder that does not exist: the read finds
+	// nothing, and the create through the link fails for every user. A
+	// 0555 folder would not do: root writes into it (#2383).
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o555); err != nil {
+	if err := os.Symlink(filepath.Join(dir, "missing", "runsc.toml"), filepath.Join(dir, "runsc.toml")); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	// The directory is there, so the write is the call that fails.
 	if _, err := (&Driver{cfg: Config{RunDir: dir}}).ensureRunscFile("runsc.toml", "body"); err == nil {
 		t.Fatal("runsc file in a read-only dir")
 	}
@@ -312,16 +328,18 @@ func TestCoverage98GiveBackAndFiles(t *testing.T) {
 
 func TestCoverage98MoveAndDockerfile(t *testing.T) {
 	ctx := context.Background()
-	ro := t.TempDir()
-	if err := os.Chmod(ro, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
 	// The context folder can be opened, and it has no Dockerfile yet, so
 	// the create is what fails.
-	if err := writeDockerfile(ro, "FROM scratch\n"); err == nil {
-		t.Fatal("dockerfile in a read-only dir")
-	}
+	refusedUnlessRoot(t, "dockerfile in a read-only dir", func(t *testing.T) {
+		ro := t.TempDir()
+		if err := os.Chmod(ro, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
+		if err := writeDockerfile(ro, "FROM scratch\n"); err == nil {
+			t.Fatal("dockerfile in a read-only dir")
+		}
+	})
 
 	run := t.TempDir()
 	d := &Driver{cfg: Config{RunDir: run}}
