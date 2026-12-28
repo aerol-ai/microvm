@@ -22,6 +22,10 @@ proof of death. There are two kinds of proof:
   minutes still reports, has reported with no gap for at least 30
   seconds, and no longer names it. A gateway that reconnects, or sends a
   list that is empty or leaves itself out, starts its 30 seconds again.
+  So does a gateway whose list drops more than half of the other nodes
+  it named, all at once: from one gateway, that looks the same as the
+  gateway losing its view. So a cell whose gateway reports its only
+  worker gone waits 30 s before the cluster acts.
   One gateway that named the node and went quiet is enough to hold it.
   So when a zone is cut off, a gateway on the other side of the cut
   cannot move the cut-off nodes alone. A gateway you deleted or called
@@ -138,8 +142,9 @@ until the nodes come back or a person decides.
    sign-on, with `fleet.admin`, or on a remote cell Aerol's fleet manager
    with a fleet ticket for `cluster.brake-release` (D23), which names one
    person at Aerol. A ticket binds the request body, so a release that
-   names the held nodes it saw (`expect` in the body) frees only those. The shared operator token and node or server
-   certificates are refused (`403`). The reason is required. Both
+   names the held nodes it saw (`expect` in the body) frees only those.
+   The shared operator token and node or server certificates are
+   refused (`403`). The reason is required. Both
    go in the audit log (kind `cluster_brake`) and in the cell's action
    log. For one window the leader moves the released nodes. Releasing the
    same nodes again inside the window changes nothing and writes no
