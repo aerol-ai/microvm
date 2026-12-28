@@ -245,7 +245,8 @@ func TestRecoverQuorumStartInAPodChangesNothing(t *testing.T) {
 		{name: "machine, rejoin, --start", rejoin: true, start: true, wantStart: true, wantWork: true,
 			want: []string{"sandboxd is up"}, never: []string{"kubectl"}},
 		{name: "machine, survivor", wantWork: true,
-			want: []string{"start sandboxd on this node only", "one at a time and only once this node leads", "sudo systemctl stop sandboxd"}, never: []string{"kubectl"}},
+			want:  []string{"start sandboxd on this node only", "one at a time and only once this node leads", "  sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd\n  sudo systemctl reset-failed sandboxd\n  sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer\n"},
+			never: []string{"kubectl", "systemctl stop"}},
 		{name: "machine, rejoin", rejoin: true, wantWork: true,
 			want: []string{"start sandboxd: it rejoins"}, never: []string{"kubectl"}},
 	} {

@@ -292,7 +292,11 @@ func TestRecoverQuorumRejoin(t *testing.T) {
 		// Until its reset the seed keeps its old Raft log; started, it can
 		// win its old majority from a server mid-rejoin, whose empty
 		// configuration grants any vote.
-		"the seed: keep it down": {env: seed, want: "Keep sandboxd stopped and disabled on this server until its reset (sudo systemctl disable --now sandboxd): started on its old Raft log, it can win its old majority from servers that are rejoining"},
+		"the seed: keep it down": {env: seed, want: "Keep sandboxd and its health timer stopped and disabled on this server until its reset (sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd; sudo systemctl reset-failed sandboxd; then systemctl is-active sandboxd sandboxd-healthcheck.timer prints inactive twice): started on its old Raft log, it can win its old majority from servers that are rejoining"},
+		// install.sh's sandboxd-healthcheck resets and starts a failed
+		// unit every 30 s, disabled or not; the join line's installer
+		// enables both again.
+		"the seed: the health timer": {env: seed, want: "The health timer starts a failed sandboxd again within 30 seconds, and neither stop nor disable prevents that. The join line turns both back on"},
 		// A pod has no tested way to join again: it waits in maintenance
 		// mode, which also stops the operator making the new servers that
 		// could vote its old log in.

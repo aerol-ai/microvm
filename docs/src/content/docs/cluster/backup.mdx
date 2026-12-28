@@ -88,11 +88,15 @@ The surviving node's records become the cluster's records. Changes that only the
 
 ### Step 1: Stop every surviving server node
 
-On every server or mixed node that is still alive:
+On every server or mixed node that is still alive, stop `sandboxd` and its health timer, then check that both are down:
 
 ```bash title="On every surviving server node"
-sudo systemctl stop sandboxd
+sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
+sudo systemctl reset-failed sandboxd
+systemctl is-active sandboxd sandboxd-healthcheck.timer
 ```
+
+The last line must print `inactive` twice. A plain `systemctl stop` is not enough. The health timer starts a failed `sandboxd` again within 30 seconds. Started with its old records, a node can make a second leader with another old node.
 
 ### Step 2: Choose one survivor and recover it
 
@@ -104,17 +108,23 @@ sudo sandboxd recover-quorum --start
 
 It backs the node up first. Then it makes this node the only voter, and starts `sandboxd`. It waits until the node leads the cluster.
 
+Then turn `sandboxd` and its health timer back on, on this node only:
+
+```bash title="On the chosen node"
+sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
+```
+
 ### Step 3: Bring back the other survivors
 
 On each other surviving server node, one at a time:
 
 ```bash title="On each other survivor, one at a time"
-sudo sandboxd recover-quorum --rejoin --start
+sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
 ```
 
-It moves the node's old cluster records aside, and starts `sandboxd`. The node then joins the recovered cluster as a new voter. Wait until `aerolvm get nodes` shows it `Ready` before the next one.
+`--rejoin` moves the node's old cluster records aside, and starts `sandboxd`. The node then joins the recovered cluster as a new voter. Only if that worked, the rest of the line turns `sandboxd` and its health timer back on. Wait until `aerolvm get nodes` shows it `Ready` before the next one.
 
-If the node is the seed (the one where you ran `init`), `--rejoin` refuses. Join it again from nothing; the [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/lost-quorum-recovery.md#rejoin-other-nodes) shows how.
+If the node is the seed (the one where you ran `init`), `--rejoin` refuses, and `sandboxd` and its health timer stay off. Join it again from nothing, before any other survivor; the [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/lost-quorum-recovery.md#rejoin-other-nodes) shows how.
 
 ### Step 4: Replace the dead nodes
 

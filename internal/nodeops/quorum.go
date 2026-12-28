@@ -279,7 +279,7 @@ func seedWayOut(h Host) string {
 	if inPodHost(h) {
 		return "If no server leads yet, recover on this server instead (kubernetes.md, \"Recover from lost servers\"). If another server already leads, do not recover here: that makes a second cell, and there is no tested way yet to join this server again (#2469). Leave it in maintenance mode; the operator replaces no lost server until it leaves. Out of maintenance mode sandboxd starts on its old Raft log, and a new server can vote it in as a second leader"
 	}
-	return "If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not recover here: that makes a second cell. Join this server again instead (lost-quorum-recovery.md, \"Rejoin Other Nodes\": aerolvm delete node, sandboxd reset --yes, a new server join line), before any other server rejoins. Keep sandboxd stopped and disabled on this server until its reset (sudo systemctl disable --now sandboxd): started on its old Raft log, it can win its old majority from servers that are rejoining"
+	return "If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not recover here: that makes a second cell. Join this server again instead (lost-quorum-recovery.md, \"Rejoin Other Nodes\": aerolvm delete node, sandboxd reset --yes, a new server join line), before any other server rejoins. Keep sandboxd and its health timer stopped and disabled on this server until its reset (sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd; sudo systemctl reset-failed sandboxd; then systemctl is-active sandboxd sandboxd-healthcheck.timer prints inactive twice): started on its old Raft log, it can win its old majority from servers that are rejoining. The health timer starts a failed sandboxd again within 30 seconds, and neither stop nor disable prevents that. The join line turns both back on"
 }
 
 func printRejoinSteps(out io.Writer, h Host) {
@@ -291,9 +291,14 @@ func printRejoinSteps(out io.Writer, h Host) {
 never start another server with its old Raft directory: it still counts the lost servers as voters`)
 		return
 	}
+	// Not a plain stop: the health timer starts a failed sandboxd again
+	// within 30 s, on its old Raft log. Both go back on only after --rejoin
+	// worked (&&): on the seed it refuses, and an enable --now there would
+	// start the old log anyway.
 	fmt.Fprintln(out, `next, on every other server, one at a time and only once this node leads:
-  sudo systemctl stop sandboxd
-  sudo sandboxd recover-quorum --rejoin --start
+  sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
+  sudo systemctl reset-failed sandboxd
+  sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
 never start another server with its old Raft directory: it still counts the lost servers as voters`)
 }
 

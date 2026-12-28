@@ -11,8 +11,8 @@ exposure changes, and recovery writes cannot commit until quorum returns.
 ## Safety Rules
 
 - Try to bring the original voter nodes back first.
-- Stop sandboxd on every surviving server-role node before writing
-  `peers.json`.
+- Stop sandboxd and its health timer on every surviving server-role node
+  before writing `peers.json` (Recovery Procedure, step 1).
 - Pick exactly one survivor as the recovery source.
 - Prefer the survivor with the highest Raft log index. One exception, on
   Kubernetes only: if the seed server is left, recover on it, even when
@@ -79,14 +79,26 @@ newer server would lose the writes only the newer server had.
 
 ## Recovery Procedure
 
-1. Stop sandboxd on every surviving server node:
+1. On every surviving server node, stop sandboxd and its health timer, and
+   check that both are down:
 
    ```bash
-   sudo systemctl stop sandboxd
+   sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
+   sudo systemctl reset-failed sandboxd
+   systemctl is-active sandboxd sandboxd-healthcheck.timer
    ```
 
-   On the seed, if it is not the node you recover, also disable it
-   (`sudo systemctl disable --now sandboxd`) and keep it that way until its
+   The last line must print `inactive` twice. If it does not, run the two
+   `sudo` lines again. A plain `systemctl stop` is not enough. The health
+   timer runs every 30 seconds and starts sandboxd again when its unit is
+   `failed` (after too many quick restarts, or a stop that timed out).
+   `stop` leaves a failed unit failed, and `disable` does not block a
+   start. Started on its old Raft log, a server can elect a second leader
+   with another old server. Each server stays down until it runs on a new
+   Raft log: the recovery node in step 2, the others as in
+   [Rejoin Other Nodes](#rejoin-other-nodes).
+
+   On the seed, if it is not the node you recover, this lasts until its
    reset: see [Rejoin Other Nodes](#rejoin-other-nodes).
 
 2. On the chosen node, back it up, write `peers.json` and start sandboxd on
@@ -116,6 +128,13 @@ newer server would lose the writes only the newer server had.
 
 Expected: `peers.json.applied.<unix>` exists and plain `peers.json` is gone.
 
+4. On the recovered node only, turn sandboxd and its health timer back on,
+   so a reboot or a crash brings it back:
+
+   ```bash
+   sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
+   ```
+
 ### sandboxd refuses to start (exit status 78)
 
 `recover-quorum --start` stops with `sandboxd refused to start (exit status
@@ -134,7 +153,7 @@ and the log stay as they were.
    that release's `checksums.txt`, or install.sh). Do not pick another node
    on the same old release: it refuses the same way.
 2. Start sandboxd: `sudo systemctl start sandboxd`. It applies the
-   `peers.json` still in place; check step 3 above.
+   `peers.json` still in place; go on with steps 3 and 4 above.
 
 See [cluster-upgrades.md](cluster-upgrades.md), "Server refuses to start
 below the active version".
@@ -165,23 +184,37 @@ For every other surviving server node, do not reuse stale Raft state. Started
 with its old Raft log, a server still counts the lost servers as voters and
 can elect a second leader with another old server.
 
-If the seed survived and is not the recovery node, keep sandboxd stopped and
-disabled on the seed until its reset:
+If the seed survived and is not the recovery node, keep sandboxd and its
+health timer stopped and disabled on the seed until its reset (step 1 did
+this; check it):
 
 ```bash
-sudo systemctl disable --now sandboxd
+sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
+sudo systemctl reset-failed sandboxd
+systemctl is-active sandboxd sandboxd-healthcheck.timer   # inactive, twice
 ```
 
-A reboot or a manual start would bring it up on its old Raft log. A server in
-the middle of `--rejoin` has an empty Raft configuration and grants its vote
-to anyone who asks, so the old seed could win its old majority and become a
-second leader. Join the seed again from nothing, as below, before any other
-server rejoins.
+A reboot, a manual start or the health timer would bring it up on its old
+Raft log. The timer starts a `failed` sandboxd again within 30 seconds, and
+neither `stop` nor `disable` prevents that. A server in the middle of
+`--rejoin` has an empty Raft configuration and grants its vote to anyone who
+asks, so the old seed could win its old majority and become a second
+leader. Join the seed again from nothing, as below, before any other server
+rejoins. Its join line's installer turns sandboxd and the health timer back
+on.
+
+Do the seed first (below); then, for each other server:
 
 ```bash
-sudo systemctl stop sandboxd
-sudo sandboxd recover-quorum --rejoin --start
+sudo systemctl disable --now sandboxd-healthcheck.timer sandboxd
+sudo systemctl reset-failed sandboxd
+sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer
 ```
+
+The first two lines change nothing on a server that step 1 already
+stopped. The `&&` turns sandboxd and its health timer back on only once
+`--rejoin` has the server running on its new Raft log. On the seed
+`--rejoin` refuses, so both stay off.
 
 `--rejoin` moves `/var/lib/sandboxd/raft` aside as
 `raft.pre-rejoin.<unix>` (keep it until the cluster is healthy and backed up)
