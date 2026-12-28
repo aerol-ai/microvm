@@ -983,6 +983,11 @@ jobs:
             'TestJitlessWorkerdSplit/agent_JIT,_helper_jitless'; do
             grep -qF -- "--- PASS: $row (" "$out" || { echo "::error::$row did not pass"; exit 1; }
           done
+          # GitHub's x86-64 runners differ in this. Without memory protection
+          # keys V8 holds no key, so two branches did not run here.
+          if ! { grep -qw pku /proc/cpuinfo && grep -qw ospke /proc/cpuinfo; }; then
+            echo "::notice::this runner's CPU has no memory protection keys (pku, ospke), so two branches did not run: pkey_free as V8 tears down (the SIGTERM clean-exit check) and the PKU case of the row 'JIT, the JIT filter and the PROT_EXEC rules'. TestSeccompProfileInvariants still pins pkey_free by name."
+          fi
 
       # A process the filter kills leaves an audit line in the kernel log:
       # its syscall number says which call the filter refused.
