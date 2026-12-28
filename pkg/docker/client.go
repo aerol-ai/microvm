@@ -1560,7 +1560,7 @@ func (c *Client) recordPullFailureLocked(key string, err error) {
 	c.pullFailures[key] = imagePullFailure{
 		err:       err,
 		createdAt: now,
-		retryAt:   now.Add(PullBackoff(c.pullBackoff, streak, transient)),
+		retryAt:   now.Add(PullBackoff(c.pullBackoff, streak, PullBackoffStartsShort(err))),
 		transient: transient,
 		streak:    streak,
 	}

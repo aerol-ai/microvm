@@ -81,9 +81,12 @@ What callers see: a create whose pull was rate-limited, timed out, met a
 registry error, or was refused by the backoff after one of those answers
 `503` with the code `image_pull_unavailable`; the SDKs retry it.
 `Retry-After` is the backoff the failure started, or for a backoff refusal
-what is left of it. A failure that passes backs off 2 s first, then 4, 8,
-16 s while the failures go on, up to `SB_IMAGE_PULL_FAILURE_BACKOFF` (30 s
-by default); a missing tag or refused login gets the whole value at once.
+what is left of it. A failure of the transport (timeout, refused or reset
+connection, registry 5xx) backs off 2 s first, then 4, 8, 16 s while the
+failures go on, up to `SB_IMAGE_PULL_FAILURE_BACKOFF` (30 s by default). A
+rate limit (429) gets the whole value at once: the registry's limit is
+shared by every worker, so a quick retry on each would make it worse. A
+missing tag or refused login gets the whole value too.
 A pull that works, or a quiet spell as long as that value, starts it again
 at 2 s. A missing
 image, refused credentials or another failure that will not pass by itself
@@ -163,9 +166,10 @@ worker has idle network/disk capacity.
    SB_IMAGE_PULL_FAILURE_BACKOFF=2m
    ```
 
-   A higher backoff lengthens the wait after failures in a row. After a
-   timeout, 5xx or rate limit, a worker still waits only 2 s first, then
-   twice as long after each new failure, up to the value.
+   A higher backoff lengthens the wait after a rate limit, and after
+   failures in a row. After a timeout, refused connection or 5xx, a worker
+   still waits only 2 s first, then twice as long after each new failure,
+   up to the value.
 
    Apply through Ansible:
 

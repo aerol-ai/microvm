@@ -7,27 +7,47 @@ import "time"
 // After a failed pull a node refuses new pulls of that image for a while,
 // so a burst of cold creates does not hammer a registry that just failed.
 //
-// A failure that passes (TransientPullFailure: a timeout, a 5xx, a refused
-// connection, a rate limit) starts short and grows while the failures go on
-// (#2496). One TLS handshake that timed out on a fresh worker used to
+// A failure of the transport (PullBackoffStartsShort: a timeout, a refused
+// or reset connection, a 5xx) starts short and grows while the failures go
+// on (#2496). One TLS handshake that timed out on a fresh worker used to
 // refuse every create of the image there for the whole
 // SB_IMAGE_PULL_FAILURE_BACKOFF (30 s), while placement kept sending creates
-// to that worker. A failure that does not pass (a missing tag, a refused
-// login) gets the whole limit at once: asking again soon changes nothing.
+// to that worker. Every other failure gets the whole limit at once: a
+// missing tag or a refused login, since asking again soon changes nothing,
+// and a rate limit (below).
 
 // pullBackoffFirst is the backoff after the first failure of a streak that
-// passes. It doubles with each failure after it.
+// starts short. It doubles with each failure after it.
 const pullBackoffFirst = 2 * time.Second
+
+// PullBackoffStartsShort reports whether err's backoff starts at
+// pullBackoffFirst: a failure of the transport, which one worker can hit
+// alone and which passes. A rate limit (429) does not. The registry's
+// limit is shared by the whole fleet, so at 2,000 workers a short retry of
+// a 429 on each would make the limit worse for all of them; it waits the
+// whole limit. The registry's own Retry-After cannot lengthen that: neither
+// engine's error carries the response's headers (containerd's
+// ErrUnexpectedStatus keeps the status and body only, and dockerd's error
+// is text).
+func PullBackoffStartsShort(err error) bool {
+	switch classifyImagePullError(err) {
+	case "timeout", "unavailable":
+		return true
+	}
+	return false
+}
 
 // PullBackoff is how long a node refuses pulls of an image after a failed
 // one. limit is SB_IMAGE_PULL_FAILURE_BACKOFF, the longest backoff; 0 or
 // less turns the backoff off. streak counts the failures in a row, this one
-// included (NextPullStreak): 1 for the first.
-func PullBackoff(limit time.Duration, streak int, transient bool) time.Duration {
+// included (NextPullStreak): 1 for the first. short is
+// PullBackoffStartsShort of the failure; when it is false the backoff is
+// the whole limit.
+func PullBackoff(limit time.Duration, streak int, short bool) time.Duration {
 	if limit <= 0 {
 		return 0
 	}
-	if !transient {
+	if !short {
 		return limit
 	}
 	d := min(pullBackoffFirst, limit)

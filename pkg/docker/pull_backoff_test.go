@@ -3,12 +3,17 @@ package docker
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"syscall"
 	"testing"
 	"time"
+
+	remoteerrors "github.com/containerd/containerd/v2/core/remotes/errors"
 )
 
-// A failure that passes starts short and doubles while the failures go on,
-// up to the limit; one that does not pass gets the limit at once (#2496).
+// A failure of the transport starts short and doubles while the failures
+// go on, up to the limit; any other gets the limit at once (#2496).
 func TestPullBackoff(t *testing.T) {
 	const limit = 30 * time.Second
 	for _, tc := range []struct {
@@ -34,6 +39,42 @@ func TestPullBackoff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := PullBackoff(tc.limit, tc.streak, tc.transient); got != tc.want {
 				t.Fatalf("PullBackoff(%v, %d, %v) = %v, want %v", tc.limit, tc.streak, tc.transient, got, tc.want)
+			}
+		})
+	}
+}
+
+// Only a failure of the transport starts short (#2496). A rate limit gets
+// the whole limit at once: the registry's limit is shared by the fleet, and
+// 2,000 workers retrying a 429 within seconds would make it worse for all.
+func TestPullBackoffStartsShort(t *testing.T) {
+	const limit = 30 * time.Second
+	status := func(code int, text string) error {
+		return fmt.Errorf("failed to resolve reference: %w", remoteerrors.ErrUnexpectedStatus{Status: text, StatusCode: code, RequestMethod: "HEAD", RequestURL: "https://r/v2/a/manifests/1"})
+	}
+	for _, tc := range []struct {
+		name  string
+		err   error
+		first time.Duration // the backoff of a first failure
+	}{
+		{"TLS handshake timeout", errors.New(`failed to fetch anonymous token: Get "https://public.ecr.aws/token/": net/http: TLS handshake timeout`), 2 * time.Second},
+		{"i/o timeout", errors.New("dial tcp 10.0.0.9:443: i/o timeout"), 2 * time.Second},
+		{"network timeout, typed", fmt.Errorf("pull: %w", &net.OpError{Op: "dial", Err: timeoutError{}}), 2 * time.Second},
+		{"connection refused", errors.New("dial tcp 10.0.0.9:5000: connect: connection refused"), 2 * time.Second},
+		{"connection reset, typed", fmt.Errorf("pull: %w", syscall.ECONNRESET), 2 * time.Second},
+		{"registry 500, typed", status(500, "500 Internal Server Error"), 2 * time.Second},
+		{"registry 503", errors.New(`unexpected status from GET request to http://r/v2/: 503 Service Unavailable`), 2 * time.Second},
+		{"rate limited, typed", status(429, "429 Too Many Requests"), limit},
+		{"rate limited", errors.New(`unexpected status from HEAD request to https://registry-1.docker.io/v2/library/alpine/manifests/3.20: 429 Too Many Requests`), limit},
+		{"rate limited, dockerd", errors.New("toomanyrequests: You have reached your pull rate limit."), limit},
+		{"missing tag", errors.New(`failed to resolve reference "r/a:1": r/a:1: not found`), limit},
+		{"refused login", status(401, "401 Unauthorized"), limit},
+		{"caller left", fmt.Errorf("pull: %w", context.Canceled), limit},
+		{"something else", errors.New("invalid reference format"), limit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PullBackoff(limit, 1, PullBackoffStartsShort(tc.err)); got != tc.first {
+				t.Fatalf("first backoff of %v = %v, want %v", tc.err, got, tc.first)
 			}
 		})
 	}
@@ -109,6 +150,18 @@ func TestClientPullBackoffGrows(t *testing.T) {
 	missing := errors.New(`failed to resolve reference "r/a:1": r/a:1: not found`)
 	if got, _ := step(missing); got != limit {
 		t.Fatalf("a missing tag: backoff %v, want the limit", got)
+	}
+	// A rate limit as the first failure gets the whole limit, and so does
+	// the Retry-After of its create.
+	c.pullMu.Lock()
+	c.recordPullFailureLocked("k", nil)
+	c.pullMu.Unlock()
+	rateLimited := errors.New(`unexpected status from HEAD request to https://registry-1.docker.io/v2/library/alpine/manifests/3.20: 429 Too Many Requests`)
+	if got, streak := step(rateLimited); got != limit || streak != 1 {
+		t.Fatalf("a first rate limit: backoff %v, streak %d; want the limit, 1", got, streak)
+	}
+	if left := c.pullRetryAfter("k"); left <= limit-time.Second || left > limit {
+		t.Fatalf("Retry-After of a rate limit %v, want the limit", left)
 	}
 	if left := c.pullRetryAfter("none"); left != limit {
 		t.Fatalf("Retry-After with no entry %v, want the limit", left)

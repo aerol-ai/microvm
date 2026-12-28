@@ -474,11 +474,13 @@ func TestEnsureImageOneBlipBacksOffBriefly(t *testing.T) {
 // The containerd engine's streak (#2496), on a clock the test sets: each
 // failure in a row doubles the backoff up to the limit, a failure the
 // limit after the last backoff ended starts again, a pull that worked
-// ends the streak, and a failure that will not pass gets the limit.
+// ends the streak, and a failure that will not pass, or a rate limit,
+// gets the limit.
 func TestRecordPullFailureStreak(t *testing.T) {
 	const limit = 30 * time.Second
 	blip := errors.New("dial tcp 10.0.0.9:5000: connect: connection refused")
 	missing := errors.New(`failed to resolve reference "r/a:1": r/a:1: not found`)
+	rateLimited := remoteerrors.ErrUnexpectedStatus{Status: "429 Too Many Requests", StatusCode: 429, RequestMethod: "HEAD", RequestURL: "https://r/v2/a/manifests/1"}
 	d := New(Config{PullFailureBackoff: limit}, nil, nil)
 	t0 := time.Date(2026, 12, 28, 10, 43, 34, 0, time.UTC)
 	until := func() time.Time {
@@ -503,6 +505,7 @@ func TestRecordPullFailureStreak(t *testing.T) {
 		{name: "a pull that worked", at: 121 * time.Second, clear: true},
 		{name: "after it", at: 122 * time.Second, err: blip, want: 2 * time.Second, streak: 1},
 		{name: "a missing tag", at: 124 * time.Second, err: missing, want: limit, streak: 2},
+		{name: "a rate limit", at: 154 * time.Second, err: rateLimited, want: limit, streak: 3},
 	} {
 		now := t0.Add(tc.at)
 		if tc.clear {
@@ -535,5 +538,33 @@ func TestRecordPullFailureStreak(t *testing.T) {
 	}
 	if got := d.pullRetryAfter(pullMetricsRef, last.Add(limit)); got != limit {
 		t.Fatalf("Retry-After with no entry %v, want the limit", got)
+	}
+}
+
+// A registry rate limit refuses creates of the image for the whole
+// SB_IMAGE_PULL_FAILURE_BACKOFF, even as the first failure, and the failed
+// create's Retry-After says so (#2496): the limit is the fleet's, so no
+// worker retries it within seconds.
+func TestEnsureImageRateLimitBacksOffTheLimit(t *testing.T) {
+	const limit = 30 * time.Second
+	tr := newFakeTransport()
+	tr.getImageFn = func(context.Context, string) (cntr.Image, error) { return nil, errdefs.ErrNotFound }
+	tr.pullImageFn = func(_ context.Context, ref string, _ ...cntr.RemoteOpt) (cntr.Image, error) {
+		return nil, fmt.Errorf("failed to resolve reference %q: %w", ref, remoteerrors.ErrUnexpectedStatus{
+			Status: "429 Too Many Requests", StatusCode: 429, RequestMethod: "HEAD", RequestURL: "https://registry-1.docker.io/v2/library/alpine/manifests/3.20"})
+	}
+	d := New(Config{PullFailureBackoff: limit}, nil, nil)
+	client := NewTestClient("aerolvm", tr)
+	_, err := d.ensureImage(context.Background(), client, pullMetricsRef, nil)
+	var marked *models.ImagePullUnavailableError
+	if !errors.As(err, &marked) {
+		t.Fatalf("a rate limit: %v, want the 503 mark", err)
+	}
+	if marked.RetryAfter <= limit-time.Second || marked.RetryAfter > limit {
+		t.Fatalf("Retry-After %v after a rate limit, want the limit %v", marked.RetryAfter, limit)
+	}
+	now := time.Now()
+	if fail, ok := d.pullFailureOf(pullMetricsRef, now); !ok || fail.until.Before(now.Add(limit-time.Second)) {
+		t.Fatalf("backoff after a rate limit: %v left (running %v), want the limit", fail.until.Sub(now), ok)
 	}
 }

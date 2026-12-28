@@ -1680,8 +1680,9 @@ func (d *Driver) pullRetryAfter(ref string, now time.Time) time.Duration {
 	return d.cfg.PullFailureBackoff
 }
 
-// recordPullFailure starts ref's backoff: short for the first failure that
-// passes, longer for each one in a row after it (docker.PullBackoff). It
+// recordPullFailure starts ref's backoff: short for the first failure of
+// the transport, longer for each one in a row after it, and the whole limit
+// for a rate limit or a failure that will not pass (docker.PullBackoff). It
 // drops every entry that no longer counts toward a streak: failures are
 // rare enough for the walk, and a ref that failed once and is never asked
 // for again would otherwise stay.
@@ -1703,7 +1704,7 @@ func (d *Driver) recordPullFailure(ref string, err error, now time.Time) {
 			delete(d.pullFails, k)
 		}
 	}
-	d.pullFails[ref] = pullFailure{until: now.Add(dockerpkg.PullBackoff(limit, streak, transient)),
+	d.pullFails[ref] = pullFailure{until: now.Add(dockerpkg.PullBackoff(limit, streak, dockerpkg.PullBackoffStartsShort(err))),
 		cause: dockerpkg.FlattenPullCause(err), transient: transient, streak: streak}
 }
 
