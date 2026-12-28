@@ -504,11 +504,12 @@ spec:
         {{- end }}
       {{- /* The floor. When the cell runs the published chart's own release,
       the stricter of the value set and that release's (its
-      aerolvm.io/upgrade-from-min annotation, which release.yml writes): a
-      floor set by hand for v0.8.0's chart would otherwise win over every
-      later release's, even a higher one. A higher floor set only fails
-      closed. Two versions are compared only when both are vMAJOR.MINOR.PATCH
-      (the leader refuses any other floor). .Chart is always the chart being
+      aerolvm.io/upgrade-from-min annotation, which release.yml writes from
+      v0.8.0 on): a floor set by hand stays in the values (--reuse-values
+      keeps it) and would otherwise win over every later release's, even a
+      higher one. A higher floor set only fails closed. Two versions are
+      compared only when both are vMAJOR.MINOR.PATCH (the leader refuses
+      any other floor). .Chart is always the chart being
       installed, even with --reuse-values, which keeps an older chart's
       values. For any other version, only the value set: with none, the
       operator starts no upgrade (UpgradeNotStarted), since the leader has
