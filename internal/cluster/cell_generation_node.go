@@ -85,6 +85,9 @@ type options struct {
 	// linkWitness is the orchestrator link's witness; nil builds a fresh
 	// one. Tests only (withLinkWitness).
 	linkWitness *linkWitness
+	// caKeyFetchAfter paces the CA key fetch; nil is time.After. Tests
+	// only (withCAKeyFetchAfter).
+	caKeyFetchAfter func(time.Duration) <-chan time.Time
 }
 
 // WithCellGenerationStore gives the node its database's confirmed id. A
@@ -100,6 +103,14 @@ func WithCellGenerationStore(s CellGenerationStore) Option {
 // package's tests can pass it; production never does.
 func withLinkWitness(w *linkWitness) Option {
 	return func(o *options) { o.linkWitness = w }
+}
+
+// withCAKeyFetchAfter has a server with no CA key wait through after
+// between fetch tries (ca_key_fetch.go), so a test owns the clock. A
+// channel that never fires turns the fetch off. Unexported: production
+// never passes it.
+func withCAKeyFetchAfter(after func(time.Duration) <-chan time.Time) Option {
+	return func(o *options) { o.caKeyFetchAfter = after }
 }
 
 func buildOptions(opts []Option) options {

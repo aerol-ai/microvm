@@ -62,6 +62,9 @@ type joinClusterOpts struct {
 	caDir    string // "" = no CA store
 	joinAddr string // "" = no join listener
 	mutate   func(*config.Config)
+	// caKeyFetch paces a keyless server's CA key fetch (ca_key_fetch.go).
+	// nil turns it off, so a test decides when a server gets the key.
+	caKeyFetch func(time.Duration) <-chan time.Time
 }
 
 // newJoinTestCluster builds a server node with the join service's settings
@@ -96,7 +99,11 @@ func newJoinTestCluster(t *testing.T, nodeID string, bootstrap bool, peers []str
 	if o.mutate != nil {
 		o.mutate(&cfg)
 	}
-	c, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	fetch := o.caKeyFetch
+	if fetch == nil {
+		fetch = neverAfter
+	}
+	c, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, withCAKeyFetchAfter(fetch))
 	testClusterMu.Unlock()
 	if err != nil {
 		t.Fatalf("cluster.New(%s): %v", nodeID, err)
