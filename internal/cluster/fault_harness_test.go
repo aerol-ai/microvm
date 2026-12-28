@@ -419,6 +419,38 @@ func transferWithRetry(attempts int, transfer func() error, moved func() bool, l
 	return err
 }
 
+// transferLateWinWait bounds how long transferAwaitingWin gives the target
+// of a timed-out transfer to win before it tries again. Raft answers
+// "leadership transfer timeout" one election timeout (250 ms in these
+// tests) after it starts, whatever the target is doing. By then the target
+// may hold TimeoutNow and be in its election: it writes its new term and
+// its vote to disk, and the old leader writes both again before it grants
+// the vote (four BoltDB syncs; raft.go electSelf and requestVote). On a
+// busy runner's disk those can take longer than 250 ms (#2123). A
+// candidate starts a new election after 250-500 ms more, so 2 s covers
+// several elections and stays far under every caller's own wait.
+const transferLateWinWait = 2 * time.Second
+
+// transferAwaitingWin runs transfer through transferWithRetry and counts a
+// try that raft timed out as done once won() turns true within wait
+// (transferLateWinWait outside its own test). It is for tests that call
+// raft's transfer themselves, outside faultCluster (whose moved check
+// already waits for an agreed leader). won() must say whether leadership
+// reached where the test wants it.
+func transferAwaitingWin(wait time.Duration, transfer func() error, won func() bool, logf func(string, ...any)) error {
+	return transferWithRetry(faultTransferAttempts, transfer, func() bool {
+		start := time.Now()
+		for !won() {
+			if time.Since(start) > wait {
+				return false
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		logf("leadership transfer: raft gave up on the try, and the target won %s later", time.Since(start).Round(time.Millisecond))
+		return true
+	}, logf)
+}
+
 // settle waits until every live server has applied the same FSM log prefix
 // as the leader, and returns that FSM version (the last applied index).
 // The leader's barrier makes it apply everything it has committed first.
