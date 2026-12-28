@@ -566,13 +566,26 @@ func TestIngestAndDrainKeepOneEgressRecord(t *testing.T) {
 		},
 		{
 			// Burst 1: the first drained record takes the token, and the
-			// budget refuses the second. That one was not written, so its
-			// post is refused too, not answered as a copy.
-			name: "a record the drain's budget refused is not kept", rate: 0.001, burst: 1,
+			// budget refuses the second, a posted line: it is counted in
+			// rate_limited. Its late post is a copy, answered as one and
+			// not counted again (#2365). Before, the line kept no key and
+			// the post was refused a second time.
+			name: "a record the drain's budget refused keeps its key", rate: 0.001, burst: 1,
 			steps: []egressDupStep{
 				{how: "spill", sandbox: "sb-a", id: "ae-11111111111111111111111111111111"},
 				{how: "spill", sandbox: "sb-a", id: x},
-				{how: "post", sandbox: "sb-a", id: x, code: http.StatusTooManyRequests},
+				{how: "post", sandbox: "sb-a", id: x},
+			},
+			want: map[string]int{"sb-a": 1}, dups: 1, markers: 1, limited: 1,
+		},
+		{
+			// Its post got an answer: no posted copy can come, so a refused
+			// line keeps no key either, and a post of its id is refused.
+			name: "a refused spill line whose post got an answer keeps no key", rate: 0.001, burst: 1,
+			steps: []egressDupStep{
+				{how: "spill", sandbox: "sb-a", id: "ae-11111111111111111111111111111111"},
+				{how: "spill", sandbox: "sb-a", id: x, answered: true},
+				{how: "post", sandbox: "sb-a", id: x, sent: "now", code: http.StatusTooManyRequests},
 			},
 			want: map[string]int{"sb-a": 1}, markers: 1, limited: 2,
 		},

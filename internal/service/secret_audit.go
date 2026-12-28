@@ -1705,7 +1705,7 @@ func (s *fileAuditSink) drainSpill() bool {
 		fresh, keys, copies := s.dropEgressCopies(batch, posted, now)
 		// Worker-spilled records take the same budget as everything else:
 		// the spill file is a path into the log, not around the quota.
-		kept, suppressed := s.egressQuota.admit(fresh)
+		kept, _ := s.egressQuota.admit(fresh)
 		// After the budget: a marker counts only records that are written,
 		// and is never refused itself.
 		kept = append(kept, s.unverifiedEgressMarkers(kept, now.UTC())...)
@@ -1716,7 +1716,7 @@ func (s *fileAuditSink) drainSpill() bool {
 		}
 		// Counted and kept only once written: a batch whose write failed
 		// is read again, and its records must then be written.
-		s.markEgressWritten(keys, suppressed, now)
+		s.markEgressWritten(keys, now)
 		auditEgressDuplicateTotal.Add(copies)
 		if err := persistSpillOffset(offsetPath, start+batchEnd); err != nil {
 			return false

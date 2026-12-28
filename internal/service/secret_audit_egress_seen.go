@@ -36,7 +36,9 @@ import (
 // sandbox's rate_limited record, and its worker neither spills nor
 // retries it. It keeps its key on the same terms as a written post: a
 // stopping worker may have spilled it, marked posted, before the 429 came
-// back, and that copy must not be counted a second time (#2365).
+// back, and that copy must not be counted a second time (#2365). A posted
+// spill line the drain's budget refuses keeps its key too, for its late
+// post.
 //
 // The sandbox in the key is the one the capability names, after the ingest
 // or the drain verified it, never the one a worker wrote. So a worker can
@@ -349,11 +351,13 @@ func (s *fileAuditSink) dropEgressCopies(batch []SecretAuditEvent, posted []bool
 	return fresh, keys, copies
 }
 
-// markEgressWritten keeps the keys of the records just written: all with a
-// key but those the budget refused (suppressed, as admit returns it).
-func (s *fileAuditSink) markEgressWritten(keys []string, suppressed []bool, now time.Time) {
-	for j, key := range keys {
-		if key != "" && (suppressed == nil || !suppressed[j]) {
+// markEgressWritten keeps the keys of the records of a batch just written:
+// the ones written, and the ones the budget refused, which are counted in
+// their sandbox's rate_limited record. A late post of a refused record is
+// a copy too, and must not be counted again (#2365).
+func (s *fileAuditSink) markEgressWritten(keys []string, now time.Time) {
+	for _, key := range keys {
+		if key != "" {
 			s.egressSeen.add(key, now)
 		}
 	}
