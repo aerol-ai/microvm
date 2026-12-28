@@ -66,19 +66,20 @@ type NodeMeta struct {
 	// one (plans/kubectl-style-cluster-ops.md §6.5). Display only in this
 	// release: nothing gates on it. A short key, because the 512-byte cap
 	// is shared with fields that carry Raft identity; an older peer sends
-	// none and reads as "". It rides only the first two cut-down copies, so
-	// a meta near the cap loses the version before it loses RaftAddr.
+	// none and reads as "". It rides only the first three cut-down copies
+	// (the first is the whole record without "ck"), so a meta near the cap
+	// loses the version before it loses RaftAddr.
 	BuildVersion string `json:"bv,omitempty"`
 	// Arch is this node's CPU type (GOARCH: "amd64", "arm64"), so a rollout
 	// knows which release files each node needs, a down node's included,
 	// and servers cache every type the fleet runs (§6.3, Codex eng finding
-	// 6). It rides the same two copies as bv; an older peer sends none.
+	// 6). It rides the same copies as bv; an older peer sends none.
 	Arch string `json:"ar,omitempty"`
 	// Restarting is set on SIGTERM, just before the node leaves (C8): it
 	// is going down to come back, so peers wait the restart window
 	// (SB_CLUSTER_RESTART_WINDOW) before moving its sandboxes, and
-	// placement sends it nothing new meanwhile. It rides the same two
-	// copies as bv; a peer that never sees it treats the leave as before,
+	// placement sends it nothing new meanwhile. It rides the same copies
+	// as bv; a peer that never sees it treats the leave as before,
 	// which only fails over sooner. Omitted while false, so a running
 	// node's meta is byte for byte what it was.
 	Restarting bool `json:"rs,omitempty"`
@@ -89,16 +90,25 @@ type NodeMeta struct {
 	// it calls it could only answer 503 (plans/managed-sandbox-plane.md
 	// Phase 3 item 4). Omitted while false: flat nodes, workers, cell
 	// nodes and every node on an older build never set it, so none of
-	// them ever counts as a linked peer. It rides the same two copies as
-	// rs.
+	// them ever counts as a linked peer. It rides the same copies as rs.
 	CellLinked bool `json:"cl,omitempty"`
 	// LinkServer says this server serves the BYOC link (SB_CLUSTER_LINK_LISTEN):
 	// the cell is a remote one. A server without it cannot hear the data
 	// plane, so on a remote cell it holds every death it cannot hear and
 	// peers raise a condition (aerolvm_cluster_link_servers_missing). It
-	// rides the same two copies as rs; omitted while false, so a flat
+	// rides the same copies as rs; omitted while false, so a flat
 	// node's meta is byte for byte what it was.
 	LinkServer bool `json:"lk,omitempty"`
+	// CAKeyHeld says whether this server holds the cluster CA key, which
+	// signs every join and certificate renewal (#2473). A server that
+	// joined the old CSR way never got it, so on such a cluster the seed
+	// can be the only holder, and losing it stops joins and renewals.
+	// True or false on a server that signs with the cluster's own CA; nil,
+	// so omitted, on a gateway or worker, in external-CA mode and on an
+	// older build. `aerolvm describe node` shows it; nothing gates on it.
+	// It goes first: the first cut-down copy is the whole record without
+	// it, so a record that fit before this field is sent as it was.
+	CAKeyHeld *bool `json:"ck,omitempty"`
 }
 
 // cutDowns are the smaller copies Fit tries, in order. A truncated record
@@ -107,10 +117,14 @@ type NodeMeta struct {
 // last. PublicHost goes first: the DNS-helper feature degrades cleanly
 // (the node just doesn't show up as a target), whereas Raft or identity
 // loss breaks voter join and cross-node routing. PATScope rides the first
-// two copies: dropping it only raises a false drift alert, never widens
-// access.
+// three copies: dropping it only raises a false drift alert, never widens
+// access. CAKeyHeld rides none: the first copy is the record without it,
+// so adding it moved no record that fit before onto a smaller copy.
 func cutDowns(m NodeMeta) []NodeMeta {
+	whole := m
+	whole.CAKeyHeld = nil
 	return []NodeMeta{
+		whole,
 		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
 		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
 		{NodeID: m.NodeID, APIURL: m.APIURL, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
@@ -122,7 +136,7 @@ func cutDowns(m NodeMeta) []NodeMeta {
 
 // Encode is the record as peers get it whole.
 func Encode(m NodeMeta) []byte {
-	// Only strings, an int and bools: Marshal cannot fail.
+	// Only strings, an int, bools and a *bool: Marshal cannot fail.
 	b, _ := json.Marshal(m)
 	return b
 }

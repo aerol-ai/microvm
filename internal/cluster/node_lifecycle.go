@@ -92,6 +92,12 @@ type NodeDetail struct {
 	// one is left, as for a sandbox it owns: the create becomes one. The
 	// leader's evacuate pass makes the final count (createsInFlight).
 	CreatesInFlight int `json:"creates_in_flight"`
+	// ExternalCA says the answering server's cluster takes its certificates
+	// from an external CA (SB_CLUSTER_EXTERNAL_CA). A cluster's mode never
+	// changes and every node shares it, so this is the cluster's answer: no
+	// node holds a CA key, by design, and describe says so rather than
+	// "unknown" (#2473).
+	ExternalCA bool `json:"external_ca,omitempty"`
 }
 
 // NodeDeleter and NodeDetailer are implemented by Cluster and Agent. Like
@@ -424,7 +430,9 @@ func (c *Cluster) LocalNodeDetail(_ context.Context, nodeID string, sandboxIDLim
 		}
 	}
 	member = AnnotateRaftRoles(c, []Member{member})[0]
-	return c.fsm.nodeDetail(member, sandboxIDLimit, time.Now().Unix()), nil
+	d := c.fsm.nodeDetail(member, sandboxIDLimit, time.Now().Unix())
+	d.ExternalCA = c.cfg.ClusterExternalCA
+	return d, nil
 }
 
 // departedMember is NodeDetail's record of a node the member list does not

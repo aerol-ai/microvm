@@ -49,7 +49,11 @@ func TestAdopt(t *testing.T) {
 	if err != nil || res.CASource != "ca_store" || len(api.adopts) != 1 || api.adopts[0].CAKey != "SEED-KEY" {
 		t.Fatalf("adopt = %+v %v (adopts %+v)", res, err, api.adopts)
 	}
-	for _, want := range []string{"admitted now: node-a", "admitted before: none", "skipped wrk-9: unreachable", "on every other server"} {
+	// The next step names every server without the key, with the check for
+	// it at this node's CA dir (#2473): the seed must not stay the only
+	// holder.
+	for _, want := range []string{"admitted now: node-a", "admitted before: none", "skipped wrk-9: unreachable",
+		"on every other server that lacks the CA key", "sudo test -s " + filepath.Join(p.CADir, "ca.key"), "more than one server holds it"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("output lacks %q:\n%s", want, out.String())
 		}

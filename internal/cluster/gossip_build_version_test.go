@@ -99,30 +99,40 @@ func TestNodeMetaWithBuildVersionFitsMetaSize(t *testing.T) {
 		{name: "gateway linked, restarting (cl+rs)", node: gateway, cl: true, rs: true, dropped: firstCut},
 		{name: "every flag (cl+lk+rs)", node: server, cl: true, lk: true, rs: true, dropped: secondCut},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d := tc.node()
-			d.patScope = "host"
-			d.restarting, d.cellLinked, d.linkServer = tc.rs, tc.cl, tc.lk
-			d.refreshMeta()
-			enc := d.NodeMeta(memberlist.MetaMaxSize)
-			if len(enc) > memberlist.MetaMaxSize {
-				t.Fatalf("meta is %d bytes", len(enc))
+		// "ck" (#2473) is on every server that signs with the cluster's own
+		// CA, false being the longer value. At this size it never fits, and
+		// it never moves the record to a smaller copy: the same fields go,
+		// plus ck.
+		for _, ck := range []*bool{nil, new(bool)} {
+			name, want := tc.name, tc.dropped
+			if ck != nil {
+				name, want = tc.name+", CA key flag (ck)", append(slices.Clone(tc.dropped), "ck")
 			}
-			var meta nodeMeta
-			if err := json.Unmarshal(enc, &meta); err != nil {
-				t.Fatal(err)
-			}
-			if dropped := gossipwire.Dropped(d.selfMeta, meta); !slices.Equal(dropped, tc.dropped) {
-				t.Fatalf("sent %d of %d bytes without %q, want without %q", len(enc), len(d.encoded), dropped, tc.dropped)
-			}
-			if meta.RaftAddr != d.raftAddr || meta.FSMOpsVersion != fsmOpsVersion || meta.Role != d.role ||
-				meta.BuildVersion != d.buildVersion || meta.Arch != d.arch {
-				t.Fatalf("decoded meta lost raft_addr, fv, the role, bv or ar: %+v", meta)
-			}
-			if meta.Restarting != tc.rs || meta.CellLinked != tc.cl || meta.LinkServer != tc.lk {
-				t.Fatalf("decoded meta lost a flag: %+v", meta)
-			}
-		})
+			t.Run(name, func(t *testing.T) {
+				d := tc.node()
+				d.patScope = "host"
+				d.restarting, d.cellLinked, d.linkServer, d.caKeyHeld = tc.rs, tc.cl, tc.lk, ck
+				d.refreshMeta()
+				enc := d.NodeMeta(memberlist.MetaMaxSize)
+				if len(enc) > memberlist.MetaMaxSize {
+					t.Fatalf("meta is %d bytes", len(enc))
+				}
+				var meta nodeMeta
+				if err := json.Unmarshal(enc, &meta); err != nil {
+					t.Fatal(err)
+				}
+				if dropped := gossipwire.Dropped(d.selfMeta, meta); !slices.Equal(dropped, want) {
+					t.Fatalf("sent %d of %d bytes without %q, want without %q", len(enc), len(d.encoded), dropped, want)
+				}
+				if meta.RaftAddr != d.raftAddr || meta.FSMOpsVersion != fsmOpsVersion || meta.Role != d.role ||
+					meta.BuildVersion != d.buildVersion || meta.Arch != d.arch {
+					t.Fatalf("decoded meta lost raft_addr, fv, the role, bv or ar: %+v", meta)
+				}
+				if meta.Restarting != tc.rs || meta.CellLinked != tc.cl || meta.LinkServer != tc.lk {
+					t.Fatalf("decoded meta lost a flag: %+v", meta)
+				}
+			})
+		}
 	}
 }
 

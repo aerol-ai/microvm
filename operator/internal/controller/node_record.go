@@ -50,7 +50,8 @@ const (
 // NodeRecord is the largest record a node named name sends from a pod in
 // namespace: its addresses as Stamp and the setup script give them, and the
 // largest values above for the rest. Host PAT scope and the restart notice
-// are counted too: any node may send them. So are the link flags, where
+// are counted too: any node may send them. So is a server's CA key flag,
+// unless an external CA signs. So are the link flags, where
 // the cell's shape (addOrchestrator) makes a node send one: "lk" on a
 // control-only cell's server, which serves the link, and "cl" on a remote
 // cell's gateway, which holds it (internal/cluster gossip.go). Without
@@ -77,6 +78,13 @@ func NodeRecord(c *v1.AerolCluster, role, name, namespace string) gossipwire.Nod
 		m.InternalURL = fmt.Sprintf("https://%s:%d", host, InternalPort)
 		m.RaftAddr = fmt.Sprintf("%s:%d", host, RaftPort)
 		m.LinkServer = controlOnly(c)
+		// "ck" (#2473): a server that signs with the cluster's own CA says
+		// whether it holds the key; false is the longer value. Under an
+		// external CA no node sends it. It is the first field a cut drops,
+		// so it never costs a server its internal URL.
+		if !externalCA(c) {
+			m.CAKeyHeld = new(bool)
+		}
 	}
 	return m
 }

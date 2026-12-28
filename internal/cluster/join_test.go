@@ -1131,6 +1131,17 @@ func TestAdoptSeedThenFollower(t *testing.T) {
 	defer cleanupF()
 	waitForVoter(t, leader, "adopt-f", 15*time.Second)
 	waitForFollowerToReachLeader(t, follower, "adopt-seed", 10*time.Second)
+	// #2473: each server says over gossip whether it holds the CA key, and
+	// says it again when adopt installs one.
+	seesCK := func(from *Cluster, id string, want bool) {
+		t.Helper()
+		waitFor(t, 5*time.Second, fmt.Sprintf("%s sees ck=%v", id, want), func() bool {
+			m, ok := from.LookupMember(id)
+			return ok && m.CAKeyHeld != nil && *m.CAKeyHeld == want
+		})
+	}
+	seesCK(follower, "adopt-seed", false)
+	seesCK(leader, "adopt-f", false)
 
 	// Nothing to sign with anywhere yet: the follower can't adopt.
 	if _, err := follower.Adopt(ctx, AdoptRequest{}); err == nil {
@@ -1150,6 +1161,7 @@ func TestAdoptSeedThenFollower(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(seedCA, caStoreKeyFile)); err != nil {
 		t.Fatalf("CA key not in the store: %v", err)
 	}
+	seesCK(follower, "adopt-seed", true)
 	seedLeaf, _ := leader.currentLeaf()
 	if rec, ok := leader.AdmittedNode("adopt-seed"); !ok || rec.KeyHash != CertKeyHash(seedLeaf) || !rec.IsServer() {
 		t.Fatalf("seed admitted = %+v", rec)
@@ -1170,6 +1182,7 @@ func TestAdoptSeedThenFollower(t *testing.T) {
 	if follower.ca.get() == nil {
 		t.Fatal("follower holds no signer after adopt")
 	}
+	seesCK(leader, "adopt-f", true)
 	// Follower writes forward to the leader: a token made on the follower.
 	tok, err := follower.CreateJoinToken(ctx, JoinTokenCreateRequest{Role: JoinRoleIngress, TTL: "0"})
 	if err != nil || tok.ExpiresAt != nil || tok.Warning == "" {

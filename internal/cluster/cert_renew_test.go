@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -186,6 +187,8 @@ func TestCertRenewerFailures(t *testing.T) {
 
 func TestCertRenewerSkipsBeforeAdopt(t *testing.T) {
 	h := newRenewHarness(t, "renew-s")
+	var logs bytes.Buffer
+	h.r.logger = slog.New(slog.NewTextHandler(&logs, nil))
 	h.r.renew = func(context.Context, []byte) ([]byte, error) { return nil, ErrNotAdmitted }
 	h.now = h.leaf.NotAfter.Add(-time.Minute)
 	skipped, failures := certRenewSkipped.Value(), certRenewFailures.Value()
@@ -194,6 +197,13 @@ func TestCertRenewerSkipsBeforeAdopt(t *testing.T) {
 	}
 	if certRenewSkipped.Value() != skipped+1 || certRenewFailures.Value() != failures {
 		t.Fatal("a pre-adopt cluster counted a renewal failure")
+	}
+	// The way out names every server without the key, not the seed alone
+	// (#2473): the seed must not stay the only holder.
+	for _, want := range []string{"sudo sandboxd adopt", "the seed", "then on every server that lacks it", "more than one server holds it"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("pre-adopt warning lacks %q: %s", want, logs.String())
+		}
 	}
 	// No path to write to is a failure, not a panic.
 	h.r.renew = h.signSameKey(t)

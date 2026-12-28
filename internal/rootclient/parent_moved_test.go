@@ -42,6 +42,30 @@ func (h *movedHook) heard() []error {
 	return append([]error(nil), h.errs...)
 }
 
+// heardOnce waits until the agent has heard the move once, and returns
+// what it heard. The client tells the agent in a goroutine of its own (go
+// c.onMoved in client.go), so the hook can run after the call that found
+// the move has returned. A read at once, or after a fixed sleep alone,
+// fails when the scheduler is slow to start that goroutine.
+func (h *movedHook) heardOnce(t *testing.T) []error {
+	t.Helper()
+	var got []error
+	eventually(t, func() error {
+		if got = h.heard(); len(got) != 1 {
+			return fmt.Errorf("the agent heard %v, want the move once", got)
+		}
+		return nil
+	})
+	// Then look for a late second call. A second one (a lost once latch,
+	// or a later Ensure or typed call that tells the agent again) runs in
+	// its own goroutine too, so it can come after the first was seen.
+	time.Sleep(100 * time.Millisecond)
+	if again := h.heard(); len(again) != 1 {
+		t.Fatalf("the agent heard %v, want the move once", again)
+	}
+	return got
+}
+
 func parentClient(t *testing.T, sock, parent string, hook *movedHook) *Client {
 	t.Helper()
 	c := New(Config{Socket: sock, Timeout: 500 * time.Millisecond, AgentVersion: "agent-test", HelperUID: uint32(os.Getuid()),
@@ -103,10 +127,8 @@ func TestParentMovedAfterRestart(t *testing.T) {
 	if d := time.Since(start); d > 300*time.Millisecond {
 		t.Fatalf("a typed call took %v: a moved parent is not waited out", d)
 	}
-	time.Sleep(50 * time.Millisecond) // the hook runs in a goroutine of its own
-	got := hook.heard()
-	if len(got) != 1 || !errors.As(got[0], &pm) || pm.Helper != after {
-		t.Fatalf("the agent heard %v, want the move once", got)
+	if got := hook.heardOnce(t); !errors.As(got[0], &pm) || pm.Helper != after {
+		t.Fatalf("the agent heard %v, want the move to %s", got, after)
 	}
 }
 
@@ -144,12 +166,7 @@ func TestParentChecked(t *testing.T) {
 				if v, _ := f.counts(); v != 2 {
 					t.Fatalf("%d handshakes after two Ensures, want 2", v)
 				}
-				eventually(t, func() error {
-					if len(hook.heard()) != 1 {
-						return errors.New("not heard once")
-					}
-					return nil
-				})
+				hook.heardOnce(t)
 				if pm.Error() == "" || !errors.Is(pm, ErrUnavailable) || errors.Is(pm, ErrUnsupported) {
 					t.Fatalf("ParentMovedError %v", pm)
 				}
@@ -233,9 +250,7 @@ func TestParentMovedFirstContainerdClient(t *testing.T) {
 	if n := reached.Load(); n != 0 {
 		t.Fatalf("%d containerd calls reached the new helper's gate", n)
 	}
-	if got := hook.heard(); len(got) != 1 {
-		t.Fatalf("the agent heard %v, want the move once", got)
-	}
+	hook.heardOnce(t)
 }
 
 // switchSocket stands at the helper's socket path and passes each
@@ -415,9 +430,7 @@ func TestContainerdDialChecksTheHelperItReached(t *testing.T) {
 	if got := refusalsCounted(); got != refusals {
 		t.Fatalf("refusals counted went from %d to %d", refusals, got)
 	}
-	if got := hook.heard(); len(got) != 1 {
-		t.Fatalf("the agent heard %v, want the move once", got)
-	}
+	hook.heardOnce(t)
 }
 
 // TestStaleSessionAfterAFailedHandshake (#1992): a handshake fails (here
@@ -582,9 +595,7 @@ func TestConcurrentContainerdDialsDuringARestart(t *testing.T) {
 	if got := refusalsCounted(); got != refusals {
 		t.Fatalf("refusals counted went from %d to %d", refusals, got)
 	}
-	if got := hook.heard(); len(got) != 1 {
-		t.Fatalf("the agent heard %v, want the move once", got)
-	}
+	hook.heardOnce(t)
 }
 
 // TestHandshakeFromBeforeTheDialDoesNotVouchForIt (#1992): a handshake
