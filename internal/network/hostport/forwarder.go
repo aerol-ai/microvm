@@ -71,6 +71,12 @@ type Backend interface {
 // port is hostPort. Linux uses netlink; elsewhere it is a no-op.
 type ConntrackFlusher func(hostPort int) error
 
+// StaleFlowFlusher drops tracked TCP connections whose original destination
+// port is hostPort and that reach none of keep, told by their reply source
+// (Target.repliesFrom). It is the owed flush of a host port that has a
+// target again (owed.go). Linux uses netlink; elsewhere it is a no-op.
+type StaleFlowFlusher func(hostPort int, keep []Target) error
+
 // Kind is how a host port is forwarded.
 type Kind int
 
@@ -128,7 +134,12 @@ type Forwarder struct {
 
 	// owed are the host ports whose rules are gone and whose tracked
 	// connections still wait for a flush (owed.go).
-	owed       map[int]bool
+	owed map[int]bool
+	// owedKeep holds, for an owed port that has a target again, every
+	// target it has had since: its owed flush cuts only the flows that
+	// reach none of them (flushStale). Memory only: the file keeps ports.
+	owedKeep   map[int][]Target
+	flushStale StaleFlowFlusher
 	owedPath   string // PersistOwed's file, "" to keep the set in memory only
 	owedSaved  bool   // the file holds a set (so an empty set removes it)
 	owedOnDisk string // what the file holds, so an unchanged set is not written again
@@ -140,7 +151,16 @@ type Forwarder struct {
 }
 
 func New(b Backend, flush ConntrackFlusher) *Forwarder {
-	return &Forwarder{b: b, flush: flush, rules: map[int]Target{}, owed: map[int]bool{}, now: time.Now, after: time.After}
+	return &Forwarder{b: b, flush: flush, rules: map[int]Target{}, owed: map[int]bool{}, owedKeep: map[int][]Target{}, now: time.Now, after: time.After}
+}
+
+// SetStaleFlowFlusher sets how an owed host port that has a target again
+// is flushed: only its flows that reach none of its targets since (#2137).
+// Without one such a port leaves the owed set unflushed, as before.
+func (f *Forwarder) SetStaleFlowFlusher(fn StaleFlowFlusher) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.flushStale = fn
 }
 
 func comment(hp int) []string {
@@ -250,7 +270,13 @@ func (f *Forwarder) Ensure(hp int, t Target) error {
 	defer f.mu.Unlock()
 	if cur, ok := f.rules[hp]; ok {
 		if cur == t {
-			return f.ensureRulesLocked(hp, t) // re-assert (someone may have flushed)
+			// Re-assert (someone may have flushed). A Remove whose delete
+			// failed left the port owed; it is wanted again.
+			if err := f.ensureRulesLocked(hp, t); err != nil {
+				return err
+			}
+			f.retargetOwedLocked(hp, t)
+			return nil
 		}
 		if err := f.deleteRulesLocked(hp, cur); err != nil {
 			return err
@@ -260,7 +286,7 @@ func (f *Forwarder) Ensure(hp int, t Target) error {
 		return err
 	}
 	f.rules[hp] = t
-	f.unoweLocked(hp)
+	f.retargetOwedLocked(hp, t)
 	return nil
 }
 
@@ -382,7 +408,7 @@ func (f *Forwarder) Set(hp int, t *Target) error {
 		err := f.ensureRulesLocked(hp, *t)
 		if err == nil {
 			f.rules[hp] = *t
-			f.unoweLocked(hp)
+			f.retargetOwedLocked(hp, *t)
 		}
 		f.mu.Unlock()
 		return err
@@ -523,8 +549,8 @@ func (f *Forwarder) reconcileLocked(desired map[int]Target) error {
 			return err
 		}
 		next[hp] = t
-		// Wanted again: never flushed (owed.go says why).
-		delete(f.owed, hp)
+		// Wanted again: only its old flows are flushed, below (owed.go).
+		f.keepOwedLocked(hp, t)
 	}
 	f.rules = next
 	// The kernel now holds exactly desired: nothing foreign is left.

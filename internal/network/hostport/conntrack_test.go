@@ -40,9 +40,9 @@ func TestConntrackFlushResult(t *testing.T) {
 		{"a failed delete", errors.New("failed to delete 2 conntrack flows with 1 filters"), notLoaded, false, "failed to delete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prev := statConntrackCount
-			statConntrackCount = tc.stat
-			t.Cleanup(func() { statConntrackCount = prev })
+			prev, prevMod := statConntrackCount, statConntrackModule
+			statConntrackCount, statConntrackModule = tc.stat, notLoaded
+			t.Cleanup(func() { statConntrackCount, statConntrackModule = prev, prevMod })
 			got := conntrackFlushResult(tc.err)
 			if (got == nil) != tc.done {
 				t.Fatalf("conntrackFlushResult(%v) = %v, want done=%v", tc.err, got, tc.done)
@@ -57,11 +57,52 @@ func TestConntrackFlushResult(t *testing.T) {
 	}
 }
 
+// With no nf_conntrack_count, the module tells "conntrack is off" from a
+// network namespace that hides the conntrack sysctls (a non-init user
+// namespace on older kernels, #2137): only with no nf_conntrack in the
+// kernel either is the failed flush "nothing to flush".
+func TestConntrackFlushResultModuleProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		count  error
+		module error
+		done   bool
+		names  string
+	}{
+		{"count file there: the module is not read", nil, fs.ErrPermission, false, "modprobe nf_conntrack_netlink"},
+		{"no count file, no module: off", fs.ErrNotExist, fs.ErrNotExist, true, ""},
+		{"no count file, the module there: hidden sysctls", fs.ErrNotExist, nil, false, "conntrack sysctls hidden"},
+		{"no count file, the module cannot be read", fs.ErrNotExist, fs.ErrPermission, false, conntrackModuleDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev, prevMod := statConntrackCount, statConntrackModule
+			statConntrackCount = func() error { return tc.count }
+			statConntrackModule = func() error { return tc.module }
+			t.Cleanup(func() { statConntrackCount, statConntrackModule = prev, prevMod })
+			got := conntrackFlushResult(syscall.EPROTONOSUPPORT)
+			if (got == nil) != tc.done {
+				t.Fatalf("conntrackFlushResult = %v, want done=%v", got, tc.done)
+			}
+			if got != nil && (!errors.Is(got, syscall.EPROTONOSUPPORT) || !strings.Contains(got.Error(), tc.names)) {
+				t.Fatalf("%v: want it to wrap EPROTONOSUPPORT and name %q", got, tc.names)
+			}
+		})
+	}
+}
+
 // The real probe is the file conntrack makes: not-exist where conntrack is
 // off (or on macOS), nil where it is on.
 func TestStatConntrackCount(t *testing.T) {
 	_, want := os.Stat(conntrackCountFile)
 	if got := statConntrackCount(); (got == nil) != (want == nil) || errors.Is(got, fs.ErrNotExist) != errors.Is(want, fs.ErrNotExist) {
 		t.Fatalf("statConntrackCount() = %v, os.Stat says %v", got, want)
+	}
+}
+
+// The module probe is the real sysfs directory.
+func TestStatConntrackModule(t *testing.T) {
+	_, want := os.Stat(conntrackModuleDir)
+	if got := statConntrackModule(); (got == nil) != (want == nil) || errors.Is(got, fs.ErrNotExist) != errors.Is(want, fs.ErrNotExist) {
+		t.Fatalf("statConntrackModule() = %v, os.Stat says %v", got, want)
 	}
 }
