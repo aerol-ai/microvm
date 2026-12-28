@@ -772,8 +772,9 @@ func (s *fileAuditSink) EmitDurable(ev SecretAuditEvent) error {
 // writes nothing. An id that makes no key (egressSeenKey) is written as
 // EmitDurable writes it. The id is only the key: the record keeps its own
 // event id. sent is when the worker sent the post (zero: not known): the
-// key is kept, once written, only when the worker may have given up on
-// the post and spilled the record (egressPostMayBeSpilled).
+// key is kept, once written or refused by the budget, only when the worker
+// may have given up on the post and spilled the record
+// (egressPostMayBeSpilled).
 func (s *fileAuditSink) EmitDurableOnce(ev SecretAuditEvent, id string, sent time.Time) error {
 	return s.emitDurable(ev, egressSeenKey(ev.SandboxID, id), sent)
 }
@@ -1085,12 +1086,18 @@ func (s *fileAuditSink) loop() {
 					}
 					queued[i].durable <- answer
 					if key := queued[i].onceKey; key != "" {
-						// Kept only once written: a record whose write
-						// failed is spilled by its worker, and that copy
-						// must then be written. And only when its worker
-						// may have given up on it: a post answered in time
-						// has no spilled copy.
-						if answer == nil && egressPostMayBeSpilled(queued[i].onceSent, egressPostWrittenAt()) {
+						// Kept only once the record is accounted for:
+						// written, or refused by the budget and so counted
+						// in its sandbox's rate_limited record. A stopping
+						// worker may have spilled a refused post too, its
+						// 429 still on the way, and that copy must not be
+						// counted again (#2365). A record whose write
+						// failed keeps none: its worker spills it, and
+						// that copy must then be written. And only when its
+						// worker may have given up on it: a post answered
+						// in time has no spilled copy.
+						if (answer == nil || errors.Is(answer, errAuditRateLimited)) &&
+							egressPostMayBeSpilled(queued[i].onceSent, egressPostWrittenAt()) {
 							s.egressSeen.add(key, now)
 						}
 						if answers != nil {
@@ -1698,7 +1705,7 @@ func (s *fileAuditSink) drainSpill() bool {
 		fresh, keys, copies := s.dropEgressCopies(batch, posted, now)
 		// Worker-spilled records take the same budget as everything else:
 		// the spill file is a path into the log, not around the quota.
-		kept, suppressed := s.egressQuota.admit(fresh)
+		kept, _ := s.egressQuota.admit(fresh)
 		// After the budget: a marker counts only records that are written,
 		// and is never refused itself.
 		kept = append(kept, s.unverifiedEgressMarkers(kept, now.UTC())...)
@@ -1709,7 +1716,7 @@ func (s *fileAuditSink) drainSpill() bool {
 		}
 		// Counted and kept only once written: a batch whose write failed
 		// is read again, and its records must then be written.
-		s.markEgressWritten(keys, suppressed, now)
+		s.markEgressWritten(keys, now)
 		auditEgressDuplicateTotal.Add(copies)
 		if err := persistSpillOffset(offsetPath, start+batchEnd); err != nil {
 			return false
