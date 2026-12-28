@@ -2,9 +2,12 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -321,6 +324,160 @@ func TestStopDeletedUnprovenCopyRereadsUnderTheLock(t *testing.T) {
 			}
 			if len(rt.destroyIDs) != 0 {
 				t.Fatalf("destroyed %v", rt.destroyIDs)
+			}
+		})
+	}
+}
+
+// TestStopDeletedUnprovenCopiesSkipsAndFails (#2272 follow-up): a hold
+// the pass cannot act on is skipped with no record read: one with no
+// lifetime, and one whose row is gone since the pass listed the holds. A
+// failed store read ends the pass with its error and stops nothing more:
+// a row the store cannot read, and a read under the lock that fails when
+// a shutdown cancels the pass. The next pass asks again.
+func TestStopDeletedUnprovenCopiesSkipsAndFails(t *testing.T) {
+	heldAs := func(t *testing.T, st *store.Store, id string) store.RestoreHold {
+		t.Helper()
+		h, open, err := st.RestoreHoldFor(context.Background(), id)
+		if err != nil || !open {
+			t.Fatalf("hold of %s = %v, %v", id, open, err)
+		}
+		return h
+	}
+	both := func(t *testing.T, st *store.Store) []store.RestoreHold {
+		return []store.RestoreHold{heldAs(t, st, "sb-1"), heldAs(t, st, "sb-2")}
+	}
+	cases := []struct {
+		name  string
+		holds func(t *testing.T, st *store.Store) []store.RestoreHold
+		// unreadable is a row made unreadable before the pass: its sealed
+		// toolbox token no longer opens.
+		unreadable     string
+		cancelOnStrict bool
+		wantAudit      int
+		wantStops      []string
+		wantErr        string
+	}{
+		{name: "a hold with no lifetime: no record read", holds: func(t *testing.T, st *store.Store) []store.RestoreHold {
+			h := heldAs(t, st, "sb-1")
+			h.IncarnationID = ""
+			return []store.RestoreHold{h}
+		}},
+		{name: "a row gone since the list: skipped, the next copy stopped", holds: func(t *testing.T, st *store.Store) []store.RestoreHold {
+			gone := heldAs(t, st, "sb-1")
+			gone.SandboxID, gone.IncarnationID = "sb-gone", "inc-sb-gone"
+			return []store.RestoreHold{gone, heldAs(t, st, "sb-2")}
+		}, wantAudit: 1, wantStops: []string{"ctr-sb-2"}},
+		{name: "the row read fails: the pass ends with the error", holds: both, unreadable: "sb-2", wantAudit: 1, wantErr: "open toolbox token"},
+		{name: "the read under the lock fails: the pass ends with the error", holds: both, cancelOnStrict: true, wantAudit: 2, wantErr: context.Canceled.Error()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			svc, st, rt, c, path := newRecheckHarnessWithFile(t)
+			seedHeldCopy(t, st, "sb-1", nil)
+			seedHeldCopy(t, st, "sb-2", nil)
+			c.deleted = map[string]string{"sb-1": "inc-sb-1", "sb-2": "inc-sb-2", "sb-gone": "inc-sb-gone"}
+			if tc.unreadable != "" {
+				rawExec(t, path, `UPDATE sandboxes SET toolbox_token_sealed = X'0102030405' WHERE id = '`+tc.unreadable+`'`)
+			}
+			if tc.cancelOnStrict {
+				c.onStrict = cancel
+			}
+
+			n, err := svc.stopDeletedUnprovenCopies(ctx, c, genB, tc.holds(t, st))
+
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want %q", err, tc.wantErr)
+			}
+			if n != len(tc.wantStops) || !slices.Equal(rt.stopRefs, tc.wantStops) {
+				t.Fatalf("stopped %d, runtime stops %v; want %v", n, rt.stopRefs, tc.wantStops)
+			}
+			if c.auditReads != tc.wantAudit {
+				t.Fatalf("record reads %d, want %d", c.auditReads, tc.wantAudit)
+			}
+			for _, id := range []string{"sb-1", "sb-2"} {
+				if id != tc.unreadable {
+					if got, want := stoppedByRecheck(t, st, id), slices.Contains(tc.wantStops, "ctr-"+id); got != want {
+						t.Fatalf("%s stopped %v, want %v", id, got, want)
+					}
+				}
+				requireHold(t, st, id, store.RestoreHoldOpen, store.RestoreHoldUnproven)
+			}
+		})
+	}
+}
+
+// rawExec runs stmt on the store's database file through a second
+// connection, as the coverage96 tests do: it writes a state the store's
+// own methods refuse to write, or a row they cannot read back.
+func rawExec(t *testing.T, path, stmt string) {
+	t.Helper()
+	db, err := sql.Open("sqlite3", path+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(stmt); err != nil {
+		t.Fatalf("exec %q: %v", stmt, err)
+	}
+}
+
+// newRecheckHarnessWithFile is newRecheckHarness with no holds, on a
+// database file whose path it returns, for a test that writes the file
+// directly (rawExec).
+func newRecheckHarnessWithFile(t *testing.T) (*Service, *store.Store, *recordingRuntime, *recheckCluster, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "state.db")
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarnessAtPath(t, path, rt)
+	svc.cfg.EnableCluster = true
+	svc.cfg.ClusterOrchestratorRemote = true
+	svc.cfg.AuditDeletedGrace = time.Hour
+	c := newRecheckCluster()
+	svc.AttachCluster(c)
+	return svc, st, rt, c, path
+}
+
+// TestStopDeletedUnprovenCopyRowChangedUnderTheLock (#2272 follow-up): the
+// stop reads the row again under the lock, and a row that no longer is the
+// hold's lifetime is left alone with no error, so the pass goes on to the
+// next copy. The store refuses both states through its own methods (a
+// held id's delete closes its hold; a row's lifetime never changes), so
+// the test writes them to the file during the strict read.
+func TestStopDeletedUnprovenCopyRowChangedUnderTheLock(t *testing.T) {
+	cases := []struct {
+		name string
+		stmt string
+	}{
+		{name: "the row names another lifetime", stmt: `UPDATE sandboxes SET audit_incarnation_id = 'inc-other' WHERE id = 'sb-1'`},
+		{name: "the row is gone", stmt: `DELETE FROM sandboxes WHERE id = 'sb-1'`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			svc, st, rt, c, path := newRecheckHarnessWithFile(t)
+			seedHeldCopy(t, st, "sb-1", nil)
+			seedHeldCopy(t, st, "sb-2", nil)
+			c.deleted = map[string]string{"sb-1": "inc-sb-1", "sb-2": "inc-sb-2"}
+			c.onStrict = func() { rawExec(t, path, tc.stmt) }
+			failures := expvarMapValue(restoreReleaseFailures, unprovenRecheckCause)
+
+			svc.recheckUnprovenHolds(ctx)
+
+			if !slices.Equal(rt.stopRefs, []string{"ctr-sb-2"}) {
+				t.Fatalf("runtime stops %v, want [ctr-sb-2]", rt.stopRefs)
+			}
+			if got := expvarMapValue(restoreReleaseFailures, unprovenRecheckCause) - failures; got != 0 {
+				t.Fatalf("failures counted %d, want 0", got)
+			}
+			if sb, err := st.Get(ctx, "sb-1"); err == nil && sb.StatusReason == statusReasonLifetimeDeleted {
+				t.Fatalf("sb-1 was stopped after %s", tc.name)
+			}
+			requireHold(t, st, "sb-1", store.RestoreHoldOpen, store.RestoreHoldUnproven)
+			if !stoppedByRecheck(t, st, "sb-2") {
+				t.Fatal("sb-2 was not stopped")
 			}
 		})
 	}
