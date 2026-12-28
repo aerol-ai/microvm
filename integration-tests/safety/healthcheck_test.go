@@ -36,7 +36,7 @@ printf 'systemctl %s\n' "$*" >>"$FAKE_LOG"
 unit="$FAKE_UNIT"
 enabled="${FAKE_ENABLED:-enabled}"
 # FAKE_DIR/operator: the operator's disable --now sandboxd has landed (see
-# fakeLogger). From then on the unit reads disabled and inactive, and a
+# fakeLogger and the fake ps). From then on the unit reads disabled and inactive, and a
 # reset-failed, start or restart after it is marked: it undid that stop.
 if [[ -f "$FAKE_DIR/operator" ]]; then
   unit=inactive
@@ -140,8 +140,10 @@ func newWatchdogRig(t *testing.T) *watchdogRig {
 		"curl":      fakeCurl,
 		"logger":    fakeLogger,
 		"runuser":   fakeRunuser,
-		// ps -o etimes= -p PID: the daemon's age in seconds.
-		"ps": "#!/usr/bin/env bash\nprintf '%s\\n' \"${FAKE_AGE:-3600}\"\n",
+		// ps -o etimes= -p PID: the daemon's age in seconds. With
+		// FAKE_DISABLE_ON_PS=1 the operator's disable --now sandboxd lands
+		// here, after the probe and before the restart path's last look.
+		"ps": "#!/usr/bin/env bash\nif [[ \"${FAKE_DISABLE_ON_PS:-}\" == 1 ]]; then : >\"$FAKE_DIR/operator\"; fi\nprintf '%s\\n' \"${FAKE_AGE:-3600}\"\n",
 		// date +%s: the tick's clock.
 		"date":  "#!/usr/bin/env bash\nprintf '%s\\n' \"$FAKE_NOW\"\n",
 		"flock": "#!/usr/bin/env bash\nexit 0\n",
@@ -338,6 +340,23 @@ func TestHealthcheckActsRightAfterItsLastLook(t *testing.T) {
 		mustCall(t, calls, restartCall, "restarting sandboxd.service")
 		mustNotCall(t, calls, "ACTED AFTER")
 		nothingBetweenLookAndAct(t, calls, "systemctl show -p ActiveState", restartCall)
+	})
+	// The operator's disable lands before the look, on the tick the streak
+	// is due. systemd keeps a unit's InvocationID after a stop (seen on the
+	// box), so only the look's ActiveState half can see it.
+	t.Run("a disable before the look", func(t *testing.T) {
+		rig := newWatchdogRig(t)
+		rig.withSocket()
+		for _, now := range []int{1000, 1030, 1060} {
+			rig.tick(tick{unit: "active", now: now})
+		}
+		calls := rig.tick(tick{unit: "active", now: 1090, env: []string{"FAKE_DISABLE_ON_PS=1"}})
+		mustNotCall(t, calls, "restart sandboxd", "ACTED AFTER")
+		// The run reached the look: one ActiveState read before the probe,
+		// one in the look.
+		if n := strings.Count(calls, "systemctl show -p ActiveState"); n != 2 {
+			t.Errorf("ActiveState read %d times, want 2 (the run did not reach its last look); calls:\n%s", n, calls)
+		}
 	})
 }
 
