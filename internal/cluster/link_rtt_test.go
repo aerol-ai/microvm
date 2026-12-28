@@ -1,9 +1,12 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"expvar"
+	"log/slog"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -116,7 +119,8 @@ func TestLinkRTTIsTheSlowestSession(t *testing.T) {
 
 // TestLinkKeepAliveEndsADeadSession: the gateway's keepalive takes the
 // place of yamux's, so it must still end a session whose pings go
-// unanswered. The far end of the pipe never reads.
+// unanswered, and say so in the log as yamux's does. The far end of the
+// pipe never reads.
 func TestLinkKeepAliveEndsADeadSession(t *testing.T) {
 	a, b := net.Pipe()
 	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
@@ -126,7 +130,11 @@ func TestLinkKeepAliveEndsADeadSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &LinkClient{reg: newLinkRegistry(), cfg: LinkClientConfig{keepAlive: 10 * time.Millisecond}}
+	var logs bytes.Buffer
+	c := &LinkClient{reg: newLinkRegistry(), cfg: LinkClientConfig{
+		keepAlive: 10 * time.Millisecond,
+		Logger:    slog.New(slog.NewTextHandler(&logs, nil)),
+	}}
 	sess := &linkSession{peerID: "orch-rtt-dead", mux: mux, started: time.Now()}
 	done := make(chan struct{})
 	go func() {
@@ -145,6 +153,10 @@ func TestLinkKeepAliveEndsADeadSession(t *testing.T) {
 	}
 	if v, ok := linkRTTOf("orch-rtt-dead"); ok {
 		t.Fatalf("a round trip for a node that never answered: %v", v)
+	}
+	// Read after the keepalive returned, so its write is done.
+	if got := logs.String(); !strings.Contains(got, "keepalive failed; ending the session") || !strings.Contains(got, "orch-rtt-dead") {
+		t.Fatalf("the dead session's end was not logged: %q", got)
 	}
 }
 
