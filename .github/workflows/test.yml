@@ -914,11 +914,13 @@ jobs:
     # pkey_alloc as workerd starts, even with --jitless, and the jitless
     # filter killed every jitless create (#2490). The tests need root,
     # cgroup v2 and the pinned workerd, so they are behind the integration
-    # tag and stay out of make test. Advisory, like the other suites.
+    # tag and stay out of make test. Advisory, like the other suites. It
+    # took 24 s with a warm Go cache (run 52265078441); a cold cache adds
+    # about a minute of build.
     needs: paths
     if: needs.paths.outputs.isolate_jail == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -957,7 +959,7 @@ jobs:
         working-directory: pkg/isolate
         run: |
           sudo env SB_ISOLATE_WORKERD_PATH=/usr/local/bin/workerd \
-            "$RUNNER_TEMP/isolate.test" -test.count=1 -test.timeout=5m -test.v \
+            "$RUNNER_TEMP/isolate.test" -test.count=1 -test.timeout=3m -test.v \
             -test.run '^(TestJitlessWorkerdUnderTheFilter|TestJitlessWorkerdSplit)$'
 
       # A process the filter kills leaves an audit line in the kernel log:

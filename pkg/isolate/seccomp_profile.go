@@ -56,21 +56,29 @@ var seccompBaseAllow = []string{
 	// Process bookkeeping + orderly exit.
 	"prctl", "arch_prctl", "exit", "exit_group", "uname", "sysinfo",
 	"setpriority", "getpriority", "prlimit64", "getrlimit",
+	// A memory protection key, reserved and released. On x86-64 Linux, V8's
+	// platform (DefaultThreadIsolatedAllocator) calls pkey_alloc as workerd
+	// starts, before V8 reads --jitless, and pkey_free as it exits. Neither
+	// changes any page's protection, and a process may already set its own
+	// key rights with the unprivileged WRPKRU instruction. Killing on them
+	// killed every jitless workerd on x86-64 (#2490). pkey_mprotect, which
+	// can set PROT_EXEC, stays in the JIT extension.
+	"pkey_alloc", "pkey_free",
 	// Bootstrap: the shim's exec into workerd. no_new_privs is already set,
 	// the chroot holds one binary, writable dirs are noexec tmpfs, and
 	// execveat stays denied.
 	"execve",
 }
 
-// seccompJITAllow is the V8-JIT extension: memfd-backed code spaces and the
-// memory-protection-key calls V8 uses where the hardware has them. Dropped
-// entirely in jitless mode, where PROT_EXEC flips are also refused by
-// argument rule — this group is the risk the --jitless trade exists to remove.
+// seccompJITAllow is the V8-JIT extension: memfd-backed code spaces and
+// pkey_mprotect, with which V8 guards code pages where the hardware has
+// memory protection keys. Dropped entirely in jitless mode, where PROT_EXEC
+// flips are also refused by argument rule — this group is the risk the
+// --jitless trade exists to remove. pkey_mprotect takes PROT_EXEC like
+// mprotect but has no argument rule, so it must not reach jitless.
 var seccompJITAllow = []string{
 	"memfd_create",    // anonymous code-space backing
-	"pkey_alloc",      // V8 memory protection keys
-	"pkey_mprotect",   //
-	"pkey_free",       //
+	"pkey_mprotect",   // V8 code-page protection keys
 	"process_madvise", // code-space reclaim
 }
 
