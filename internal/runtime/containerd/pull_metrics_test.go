@@ -439,3 +439,101 @@ func TestEnsureImagePullMetricsQueuedCancel(t *testing.T) {
 		t.Errorf("errors{canceled} = %d, want 1", got)
 	}
 }
+
+// One registry blip on a fresh worker refuses creates of the image for a
+// few seconds, not the whole SB_IMAGE_PULL_FAILURE_BACKOFF, and the failed
+// create's Retry-After says so (#2496). In the lab run one TLS handshake
+// that timed out refused every create of alpine on the new worker for 30 s.
+func TestEnsureImageOneBlipBacksOffBriefly(t *testing.T) {
+	tr := newFakeTransport()
+	tr.getImageFn = func(context.Context, string) (cntr.Image, error) { return nil, errdefs.ErrNotFound }
+	tr.pullImageFn = func(context.Context, string, ...cntr.RemoteOpt) (cntr.Image, error) {
+		return nil, errors.New(`failed to fetch anonymous token: Get "https://public.ecr.aws/token/": net/http: TLS handshake timeout`)
+	}
+	d := New(Config{PullFailureBackoff: 30 * time.Second}, nil, nil)
+	client := NewTestClient("aerolvm", tr)
+	_, err := d.ensureImage(context.Background(), client, pullMetricsRef, nil)
+	var marked *models.ImagePullUnavailableError
+	if !errors.As(err, &marked) {
+		t.Fatalf("the failed pull: %v, want the 503 mark", err)
+	}
+	if marked.RetryAfter <= 0 || marked.RetryAfter > 2*time.Second {
+		t.Fatalf("Retry-After %v, want at most 2s after one blip", marked.RetryAfter)
+	}
+	now := time.Now()
+	fail, ok := d.pullFailureOf(pullMetricsRef, now)
+	if !ok || fail.until.After(now.Add(2*time.Second)) || fail.streak != 1 {
+		t.Fatalf("backoff after one blip: %v left, streak %d (running %v); want at most 2s, 1", fail.until.Sub(now), fail.streak, ok)
+	}
+	// The refusal while it runs is still a 503.
+	if _, err := d.ensureImage(context.Background(), client, pullMetricsRef, nil); !errors.Is(err, models.ErrImagePullUnavailable) {
+		t.Fatalf("the backoff refusal: %v", err)
+	}
+}
+
+// The containerd engine's streak (#2496), on a clock the test sets: each
+// failure in a row doubles the backoff up to the limit, a failure the
+// limit after the last backoff ended starts again, a pull that worked
+// ends the streak, and a failure that will not pass gets the limit.
+func TestRecordPullFailureStreak(t *testing.T) {
+	const limit = 30 * time.Second
+	blip := errors.New("dial tcp 10.0.0.9:5000: connect: connection refused")
+	missing := errors.New(`failed to resolve reference "r/a:1": r/a:1: not found`)
+	d := New(Config{PullFailureBackoff: limit}, nil, nil)
+	t0 := time.Date(2026, 12, 28, 10, 43, 34, 0, time.UTC)
+	until := func() time.Time {
+		d.pullFailMu.Lock()
+		defer d.pullFailMu.Unlock()
+		return d.pullFails[pullMetricsRef].until
+	}
+	for _, tc := range []struct {
+		name   string
+		at     time.Duration // since t0; 0 with clear: the pull worked
+		clear  bool
+		err    error
+		want   time.Duration // the backoff it starts
+		streak int
+	}{
+		{name: "first blip", at: 0, err: blip, want: 2 * time.Second, streak: 1},
+		{name: "again once it ran out", at: 2 * time.Second, err: blip, want: 4 * time.Second, streak: 2},
+		{name: "again 29 s later", at: 35 * time.Second, err: blip, want: 8 * time.Second, streak: 3},
+		{name: "again at once", at: 43 * time.Second, err: blip, want: 16 * time.Second, streak: 4},
+		{name: "at the limit", at: 59 * time.Second, err: blip, want: limit, streak: 5},
+		{name: "a quiet limit later", at: 119 * time.Second, err: blip, want: 2 * time.Second, streak: 1},
+		{name: "a pull that worked", at: 121 * time.Second, clear: true},
+		{name: "after it", at: 122 * time.Second, err: blip, want: 2 * time.Second, streak: 1},
+		{name: "a missing tag", at: 124 * time.Second, err: missing, want: limit, streak: 2},
+	} {
+		now := t0.Add(tc.at)
+		if tc.clear {
+			d.clearPullFailure(pullMetricsRef)
+			if _, ok := d.pullFails[pullMetricsRef]; ok {
+				t.Fatalf("%s: the entry stayed", tc.name)
+			}
+			continue
+		}
+		if fail, running := d.pullFailureOf(pullMetricsRef, now); running {
+			t.Fatalf("%s: the last backoff still runs, until %v", tc.name, fail.until)
+		}
+		d.recordPullFailure(pullMetricsRef, tc.err, now)
+		fail, running := d.pullFailureOf(pullMetricsRef, now)
+		if !running || until().Sub(now) != tc.want || fail.streak != tc.streak {
+			t.Fatalf("%s: backoff %v, streak %d (running %v); want %v, %d", tc.name, until().Sub(now), fail.streak, running, tc.want, tc.streak)
+		}
+		if got := d.pullRetryAfter(pullMetricsRef, now); got != tc.want {
+			t.Fatalf("%s: Retry-After %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// An entry is kept while it counts toward a streak, and goes once it
+	// no longer does.
+	last := until()
+	if _, running := d.pullFailureOf(pullMetricsRef, last.Add(limit-time.Second)); running || len(d.pullFails) != 1 {
+		t.Fatalf("a run-out entry inside the limit: running %v, %d entries", running, len(d.pullFails))
+	}
+	if _, running := d.pullFailureOf(pullMetricsRef, last.Add(limit)); running || len(d.pullFails) != 0 {
+		t.Fatalf("a forgotten entry: running %v, %d entries", running, len(d.pullFails))
+	}
+	if got := d.pullRetryAfter(pullMetricsRef, last.Add(limit)); got != limit {
+		t.Fatalf("Retry-After with no entry %v, want the limit", got)
+	}
+}

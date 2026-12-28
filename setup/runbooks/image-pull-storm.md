@@ -80,8 +80,12 @@ Classify the failure:
 What callers see: a create whose pull was rate-limited, timed out, met a
 registry error, or was refused by the backoff after one of those answers
 `503` with the code `image_pull_unavailable`; the SDKs retry it.
-`Retry-After` is the worker's backoff (`SB_IMAGE_PULL_FAILURE_BACKOFF`,
-30 s by default), or for a backoff refusal what is left of it. A missing
+`Retry-After` is the backoff the failure started, or for a backoff refusal
+what is left of it. A failure that passes backs off 2 s first, then 4, 8,
+16 s while the failures go on, up to `SB_IMAGE_PULL_FAILURE_BACKOFF` (30 s
+by default); a missing tag or refused login gets the whole value at once.
+A pull that works, or a quiet spell as long as that value, starts it again
+at 2 s. A missing
 image, refused credentials or another failure that will not pass by itself
 (no manifest for the worker's platform) answer `400`, and so does every
 create the backoff refuses after one. (Before the issue #1343 fixes every
@@ -159,6 +163,10 @@ worker has idle network/disk capacity.
    SB_IMAGE_PULL_FAILURE_BACKOFF=2m
    ```
 
+   A higher backoff lengthens the wait after failures in a row. After a
+   timeout, 5xx or rate limit, a worker still waits only 2 s first, then
+   twice as long after each new failure, up to the value.
+
    Apply through Ansible:
 
    ```bash
@@ -207,8 +215,9 @@ The incident is mitigated when all are true for at least 15 minutes:
 - a known-good create succeeds
 
 A create of the image that was failing succeeds as soon as the registry
-answers and that worker's backoff (`SB_IMAGE_PULL_FAILURE_BACKOFF`, 30 s)
-has run out; the error and backoff rates take their 5-minute window to
+answers and that worker's backoff has run out (2 s after one failure, up
+to `SB_IMAGE_PULL_FAILURE_BACKOFF`, 30 s, after several); the error and
+backoff rates take their 5-minute window to
 reach zero, and the alerts resolve then.
 
 ## Rollback

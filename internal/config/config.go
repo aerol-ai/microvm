@@ -2666,6 +2666,9 @@ type Config struct {
 	// ImagePullFailureBackoff suppresses immediate retries for the same
 	// image/auth key after Docker or the registry returns an error. This keeps a
 	// bad tag or rate-limit response from turning into a per-create retry storm.
+	// A failure that passes (timeout, 5xx, rate limit) backs off 2 s first,
+	// doubling while failures go on, up to this value; a bad tag or a refused
+	// login gets this value at once (pkg/docker PullBackoff, #2496).
 	ImagePullFailureBackoff time.Duration
 
 	// AutoImportEnabled gates the F21 post-pull auto-import path: after a
