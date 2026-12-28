@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -923,9 +924,17 @@ func TestCov98MoreBranches(t *testing.T) {
 	if _, err := openRaftLogStore(notDir, "", discardLog()); err == nil {
 		t.Fatal("stat of a file path")
 	}
-	// Port 1 is not bindable here, so both transports fail after the stores open.
+	// Another socket holds the port, so both transports fail after the
+	// stores open, for every user. Port 1 would not do: root binds it, and
+	// so does any user where ip_unprivileged_port_start is 0 (#2383).
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Close()
+	busyAddr := busy.Addr().String()
 	if rn, err := setupRaft(raftSetupConfig{
-		NodeID: "cov-tcp", BindAddr: "127.0.0.1:1", AdvertiseAddr: "127.0.0.1:1", DataDir: t.TempDir(),
+		NodeID: "cov-tcp", BindAddr: busyAddr, AdvertiseAddr: busyAddr, DataDir: t.TempDir(),
 	}, newPlacementFSM(), discardLog()); err == nil {
 		_ = rn.Close()
 		t.Fatal("tcp transport")
@@ -936,7 +945,7 @@ func TestCov98MoreBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 	if rn, err := setupRaft(raftSetupConfig{
-		NodeID: "cov-tls", BindAddr: "127.0.0.1:1", AdvertiseAddr: "127.0.0.1:1", DataDir: t.TempDir(), TLS: ct,
+		NodeID: "cov-tls", BindAddr: busyAddr, AdvertiseAddr: busyAddr, DataDir: t.TempDir(), TLS: ct,
 	}, newPlacementFSM(), discardLog()); err == nil {
 		_ = rn.Close()
 		t.Fatal("tls transport")

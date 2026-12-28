@@ -19,7 +19,19 @@ func TestExtractDirectoryWhereAFileIs(t *testing.T) {
 	s.assertOutsideUntouched(t)
 }
 
+// skipIfRoot skips a test whose failure is a write the kernel refuses:
+// root has CAP_DAC_OVERRIDE and writes into a 0555 folder anyway (#2383).
+// TestExtractDirectoryWhereAFileIs and TestExtractSymlinkParentIsAFile
+// cover a failed create for every user.
+func skipIfRoot(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root has CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+	}
+}
+
 func TestExtractFileInReadOnlyDirectory(t *testing.T) {
+	skipIfRoot(t)
 	s := newSandbox(t)
 	ro := filepath.Join(s.dest, "ro")
 	if err := os.Mkdir(ro, 0o755); err != nil {
@@ -45,6 +57,7 @@ func TestExtractSymlinkParentIsAFile(t *testing.T) {
 }
 
 func TestExtractSymlinkInReadOnlyDirectory(t *testing.T) {
+	skipIfRoot(t)
 	s := newSandbox(t)
 	ro := filepath.Join(s.dest, "ro")
 	if err := os.Mkdir(ro, 0o755); err != nil {

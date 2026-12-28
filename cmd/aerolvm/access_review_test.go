@@ -605,11 +605,7 @@ func TestAccessReviewUsageAndErrors(t *testing.T) {
 	// An export with a batch the CLI cannot read.
 	unreadable := t.TempDir()
 	copyTree(t, filepath.Join(reviewFixture, "export"), unreadable)
-	locked := filepath.Join(unreadable, "node=node-b", "2026", "10", "16", "node-b_1.jsonl")
-	if err := os.Chmod(locked, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(locked, 0o644) })
+	unopenableBatch(t, filepath.Join(unreadable, "node=node-b", "2026", "10", "16", "node-b_1.jsonl"))
 	s3 := []string{"--endpoint", fake.URL, "--region", "us-east-1", "--path-style"}
 	cases := []struct {
 		name   string
@@ -731,6 +727,19 @@ func TestAccessReviewSetupFailures(t *testing.T) {
 	}
 }
 
+// unopenableBatch swaps an export batch for a link to nothing, so opening it
+// fails. A mode-000 file would not do: root ignores file modes, and the open
+// would work when the suite runs as root (#2383).
+func unopenableBatch(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path+".gone", path); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAccessReviewFirstFailingNodeStopsTheRest: with more nodes than run at
 // once, a node that cannot be read is reported, and the nodes not yet
 // started are skipped rather than read for a review that is already lost.
@@ -740,19 +749,23 @@ func TestAccessReviewFirstFailingNodeStopsTheRest(t *testing.T) {
 		copyTree(t, filepath.Join(reviewFixture, "export", "node=node-b"), filepath.Join(root, "node="+id))
 	}
 	locked := filepath.Join(root, "node=node-a", "2026", "10", "16", "node-b_0.jsonl")
-	if err := os.Chmod(locked, 0); err != nil {
+	good, err := os.ReadFile(locked)
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(locked, 0o644) })
+	unopenableBatch(t, locked)
 	var merged []string
-	err := walkReviewEvidence(t.Context(), accessReviewOptions{auditVerifyOptions: auditVerifyOptions{exportDir: root, since: time.Date(2026, 10, 16, 0, 0, 0, 0, time.UTC)}},
+	err = walkReviewEvidence(t.Context(), accessReviewOptions{auditVerifyOptions: auditVerifyOptions{exportDir: root, since: time.Date(2026, 10, 16, 0, 0, 0, 0, time.UTC)}},
 		reviewNow, func(s *reviewShare) { merged = append(merged, s.node) })
 	if err == nil || !strings.HasPrefix(err.Error(), "node node-a: read export batch") || len(merged) != 0 {
 		t.Fatalf("err %v, merged %v", err, merged)
 	}
 
 	// Without the failure every node is merged, in node order.
-	if err := os.Chmod(locked, 0o644); err != nil {
+	if err := os.Remove(locked); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(locked, good, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	merged = nil
