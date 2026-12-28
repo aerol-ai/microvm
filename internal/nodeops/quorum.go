@@ -279,7 +279,7 @@ func seedWayOut(h Host) string {
 	if inPodHost(h) {
 		return "If no server leads yet, recover on this server instead (kubernetes.md, \"Recover from lost servers\"). If another server already leads, do not recover here: that makes a second cell, and there is no tested way yet to join this server again (#2469). Leave it in maintenance mode; the operator replaces no lost server until it leaves. Out of maintenance mode sandboxd starts on its old Raft log, and a new server can vote it in as a second leader"
 	}
-	return "If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not recover here: that makes a second cell. Join this server again instead (lost-quorum-recovery.md, \"Rejoin Other Nodes\": aerolvm delete node, sandboxd reset --yes, a new server join line)"
+	return "If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not recover here: that makes a second cell. Join this server again instead (lost-quorum-recovery.md, \"Rejoin Other Nodes\": aerolvm delete node, sandboxd reset --yes, a new server join line), before any other server rejoins. Keep sandboxd stopped and disabled on this server until its reset (sudo systemctl disable --now sandboxd): started on its old Raft log, it can win its old majority from servers that are rejoining"
 }
 
 func printRejoinSteps(out io.Writer, h Host) {

@@ -288,14 +288,18 @@ func TestRecoverQuorumRejoin(t *testing.T) {
 		// is the newest; once another leads, the seed joins again.
 		"the seed: what": {env: seed, want: `If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, "Pick the Recovery Node")`},
 		"the seed: when": {env: seed, want: "If another server already leads, do not recover here: that makes a second cell"},
-		"the seed: then": {env: seed, want: `Join this server again instead (lost-quorum-recovery.md, "Rejoin Other Nodes": aerolvm delete node, sandboxd reset --yes, a new server join line)`, never: "maintenance mode"},
+		"the seed: then": {env: seed, want: `Join this server again instead (lost-quorum-recovery.md, "Rejoin Other Nodes": aerolvm delete node, sandboxd reset --yes, a new server join line), before any other server rejoins`, never: "maintenance mode"},
+		// Until its reset the seed keeps its old Raft log; started, it can
+		// win its old majority from a server mid-rejoin, whose empty
+		// configuration grants any vote.
+		"the seed: keep it down": {env: seed, want: "Keep sandboxd stopped and disabled on this server until its reset (sudo systemctl disable --now sandboxd): started on its old Raft log, it can win its old majority from servers that are rejoining"},
 		// A pod has no tested way to join again: it waits in maintenance
 		// mode, which also stops the operator making the new servers that
 		// could vote its old log in.
 		"the seed in a pod: what": {env: seed, host: maintenancePod(t), want: `If no server leads yet, recover on this server instead (kubernetes.md, "Recover from lost servers")`, never: "sandboxd reset"},
 		"the seed in a pod: when": {env: seed, host: maintenancePod(t), want: "If another server already leads, do not recover here: that makes a second cell, and there is no tested way yet to join this server again (#2469)"},
 		"the seed in a pod: then": {env: seed, host: maintenancePod(t), want: "Leave it in maintenance mode; the operator replaces no lost server until it leaves", never: "lost-quorum-recovery.md"},
-		"the seed in a pod: why":  {env: seed, host: maintenancePod(t), want: "Out of maintenance mode sandboxd starts on its old Raft log, and a new server can vote it in as a second leader"},
+		"the seed in a pod: why":  {env: seed, host: maintenancePod(t), want: "Out of maintenance mode sandboxd starts on its old Raft log, and a new server can vote it in as a second leader", never: "systemctl"},
 		"running":                 {host: &fakeHost{active: true}, want: "sandboxd is running"},
 		"a worker":                {env: "SB_NODE_ROLE=worker\n", want: "only a server"},
 		"not a raft dir":          {notRaft: true, want: "holds no Raft data"},

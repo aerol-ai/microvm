@@ -85,6 +85,10 @@ newer server would lose the writes only the newer server had.
    sudo systemctl stop sandboxd
    ```
 
+   On the seed, if it is not the node you recover, also disable it
+   (`sudo systemctl disable --now sandboxd`) and keep it that way until its
+   reset: see [Rejoin Other Nodes](#rejoin-other-nodes).
+
 2. On the chosen node, back it up, write `peers.json` and start sandboxd on
    this node only:
 
@@ -161,6 +165,19 @@ For every other surviving server node, do not reuse stale Raft state. Started
 with its old Raft log, a server still counts the lost servers as voters and
 can elect a second leader with another old server.
 
+If the seed survived and is not the recovery node, keep sandboxd stopped and
+disabled on the seed until its reset:
+
+```bash
+sudo systemctl disable --now sandboxd
+```
+
+A reboot or a manual start would bring it up on its old Raft log. A server in
+the middle of `--rejoin` has an empty Raft configuration and grants its vote
+to anyone who asks, so the old seed could win its old majority and become a
+second leader. Join the seed again from nothing, as below, before any other
+server rejoins.
+
 ```bash
 sudo systemctl stop sandboxd
 sudo sandboxd recover-quorum --rejoin --start
@@ -185,6 +202,10 @@ aerolvm delete node <node-id> --force
 aerolvm join-command --role server
 ```
 
+If your API URL leads to an ingress node, `aerolvm join-command --role server`
+is refused. Run `sudo sandboxd join-command --role server` on the leader
+instead: it prints the same join line.
+
 Before you reset the seed, check that the new leader holds the cluster's CA
 key. The reset removes the seed's copy, and without one on the leader no node
 can join and no certificate is renewed. On the leader:
@@ -195,9 +216,13 @@ sudo test -s /etc/sandboxd/cluster-ca/ca.key && echo "the leader has the CA key"
 
 A server that joined with `sandboxd join`, or ran `sandboxd adopt`, has it. A
 server added by the older join scripts does not: they keep `ca.key` on the
-seed only. Then copy the seed's `/etc/sandboxd/cluster-ca/ca.key` to the
-leader and run `sudo sandboxd adopt --ca-key <file>` there first. The seed
-gets the key back with its server join.
+seed only. If the check prints nothing, copy the seed's
+`/etc/sandboxd/cluster-ca/ca.key` to the leader and run
+`sudo sandboxd adopt --ca-key <file>` there first. If `ca.key` was moved to a
+vault, as `cluster-sign-node.sh` advised, use that copy. This is the
+cluster's CA private key: keep the copy root-only (mode 0600), and delete it
+after adopt, which saves its own copy. The seed gets the key back with its
+server join.
 
 Then on the node, back it up first: the reset deletes its Raft data.
 

@@ -114,7 +114,7 @@ sudo sandboxd recover-quorum --rejoin --start
 
 It moves the node's old cluster records aside, and starts `sandboxd`. The node then joins the recovered cluster as a new voter. Wait until `aerolvm get nodes` shows it `Ready` before the next one.
 
-If the node is the one where you ran `init`, `--rejoin` refuses. The [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/lost-quorum-recovery.md#rejoin-other-nodes) shows the one setting to change first.
+If the node is the seed (the one where you ran `init`), `--rejoin` refuses. Join it again from nothing; the [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/lost-quorum-recovery.md#rejoin-other-nodes) shows how.
 
 ### Step 4: Replace the dead nodes
 
