@@ -1166,6 +1166,12 @@ cluster:
     # load balancer (§7.1): { name: bank-gateway, namespace: gateways }.
     # The chart writes an HTTPRoute for the API host, a TLSRoute in
     # passthrough mode for the sandbox links and a TCPRoute for SSH.
+    # In a remote cell with edge.records: aerol, the edge report names no
+    # address behind your Gateway: keep edge.records: manual and add the
+    # records by hand. Or add readAddresses: true: the operator then reads
+    # this one Gateway's status.addresses and reports them, and the chart
+    # grants it get on that Gateway, by name, in its namespace (#2173).
+    # Off, the operator has no right on any Gateway.
     gatewayRef: {}
     nodeSelector: {}
     tolerations: []

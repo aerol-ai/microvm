@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -16,8 +17,11 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -315,7 +319,8 @@ func podEdgeReport(ctx context.Context, p *corev1.Pod) (*models.EdgeReportStatus
 }
 
 // edgeReport is the report as this pass sees the edge. ok is false while
-// the gateways' Service cannot be read yet, and while an AWS Network Load
+// the gateways' Service cannot be read yet, while the bank's Gateway
+// cannot be read (gatewayAddresses), and while an AWS Network Load
 // Balancer's name has no answer yet or its last lookup failed (a timeout,
 // SERVFAIL): nothing is posted, so the cell keeps the last report, and a
 // later pass reports.
@@ -335,34 +340,44 @@ func podEdgeReport(ctx context.Context, p *corev1.Pod) (*models.EdgeReportStatus
 // no public report names them. A Service's own IP addresses go as
 // plainIP writes them, and the cell refuses one that is not public. A name
 // from any other cloud goes as it is, and the cell's host zones decide.
+// The bank's Gateway's addresses take the same road as the Service's.
 func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) (rep edgedns.Report, why string, ok bool) {
 	rep = edgedns.Report{Domain: c.Spec.Edge.Domain, Addresses: []string{}}
 	key := dnsJobKey{types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, dnsJobLBAddresses}
 	var nlbs []string
-	// Behind the bank's Gateway the address is the Gateway's: the report
-	// names none, and EdgeDNS says BehindGateway.
-	if c.Spec.Gateways.GatewayRef == nil {
+	// The edge's addresses: the gateways' own Service's, or behind the
+	// bank's Gateway that Gateway's (gatewayAddresses). Either way an
+	// address goes through the same checks below.
+	var ingress []corev1.LoadBalancerIngress
+	if ref := c.Spec.Gateways.GatewayRef; ref == nil {
 		var svc corev1.Service
 		if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: GatewayService(c.Name)}, &svc); err != nil {
 			return edgedns.Report{}, "", false
 		}
 		if svc.Spec.Type == corev1.ServiceTypeLoadBalancer {
-			for _, in := range svc.Status.LoadBalancer.Ingress {
-				if in.IP != "" {
-					rep.Addresses = append(rep.Addresses, plainIP(in.IP))
-				}
-				switch h := in.Hostname; {
-				case h == "":
-				case edgedns.AWSLoadBalancerKindOf(h) == edgedns.AWSNetworkLoadBalancer:
-					nlbs = append(nlbs, h)
-				case edgedns.AWSLoadBalancerKindOf(h) == edgedns.AWSOtherLoadBalancer:
-					if why == "" {
-						why = fmt.Sprintf("the gateways' load balancer %s is not an AWS Network Load Balancer, so this operator reports no address for it. A Classic or Application Load Balancer's addresses change while it runs, and one it gives up can go to another AWS account. Use a Network Load Balancer: see \"DNS and certificates\" in the AerolVM docs", h)
-					}
-				default:
-					rep.Addresses = append(rep.Addresses, h)
-				}
+			ingress = svc.Status.LoadBalancer.Ingress
+		}
+	} else {
+		var known bool
+		ingress, why, known = r.gatewayAddresses(ctx, c, ref)
+		if !known {
+			return edgedns.Report{}, "", false
+		}
+	}
+	for _, in := range ingress {
+		if in.IP != "" {
+			rep.Addresses = append(rep.Addresses, plainIP(in.IP))
+		}
+		switch h := in.Hostname; {
+		case h == "":
+		case edgedns.AWSLoadBalancerKindOf(h) == edgedns.AWSNetworkLoadBalancer:
+			nlbs = append(nlbs, h)
+		case edgedns.AWSLoadBalancerKindOf(h) == edgedns.AWSOtherLoadBalancer:
+			if why == "" {
+				why = fmt.Sprintf("the gateways' load balancer %s is not an AWS Network Load Balancer, so this operator reports no address for it. A Classic or Application Load Balancer's addresses change while it runs, and one it gives up can go to another AWS account. Use a Network Load Balancer: see \"DNS and certificates\" in the AerolVM docs", h)
 			}
+		default:
+			rep.Addresses = append(rep.Addresses, h)
 		}
 	}
 	switch {
@@ -414,6 +429,66 @@ func (r *ClusterReconciler) edgeReport(ctx context.Context, c *v1.AerolCluster) 
 	}
 	rep.CertNotAfterUnix = r.edgeCertNotAfter(ctx, c)
 	return rep, why, true
+}
+
+// gatewayGVK is the Gateway API Gateway, read unstructured: the operator
+// takes no Gateway API client library for one read.
+var gatewayGVK = schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "Gateway"}
+
+// gatewayAddresses is the edge's addresses behind the bank's own Gateway
+// (#2173): the Gateway's status.addresses, as a Service's load balancer
+// would list them, an IPAddress as an IP and a Hostname as a host name.
+// With readAddresses off the report names none, as before: EdgeDNS says
+// BehindGateway, and the bank adds the records by hand (edge.records:
+// manual). On, it reads the one Gateway past the cache, with the get
+// right the chart grants on it by name in its namespace: a cached read
+// would watch every Gateway in the cluster.
+//
+// A Gateway that is not there, or no Gateway API in the cluster, reports no
+// address, with a why: the Gateway gave its addresses up, so the cell
+// drops the records, as for a deleted load balancer. Any other failed
+// read (the API server, a timeout, a read it forbids) gives known false:
+// nothing is posted, and the last report stands, so a right taken away by
+// mistake does not take the cell's name down with it. A forbidden read
+// says so in the log on every pass. A Gateway with no address yet reports
+// none.
+func (r *ClusterReconciler) gatewayAddresses(ctx context.Context, c *v1.AerolCluster, ref *v1.GatewayRef) (ingress []corev1.LoadBalancerIngress, why string, known bool) {
+	if !ref.ReadAddresses {
+		return nil, "", true
+	}
+	ns := cmp.Or(ref.Namespace, c.Namespace)
+	gw := &unstructured.Unstructured{}
+	gw.SetGroupVersionKind(gatewayGVK)
+	switch err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, gw); {
+	case apierrors.IsNotFound(err):
+		return nil, fmt.Sprintf("the Gateway %s/%s that gatewayRef names is not there, so this operator reports no address for the edge", ns, ref.Name), true
+	case meta.IsNoMatchError(err):
+		return nil, fmt.Sprintf("this cluster has no Gateway API Gateways, so this operator reports no address for the edge behind %s/%s", ns, ref.Name), true
+	case apierrors.IsForbidden(err):
+		log.FromContext(ctx).Info("edge state report cannot read the Gateway's addresses; the last report stands. Set cluster.gateways.gatewayRef.readAddresses in the chart: it grants get on this Gateway", "gateway", ns+"/"+ref.Name, "error", err.Error())
+		return nil, "", false
+	case err != nil:
+		log.FromContext(ctx).V(1).Info("edge state report waits for the Gateway's addresses; the last report stands", "gateway", ns+"/"+ref.Name, "error", err.Error())
+		return nil, "", false
+	}
+	addrs, _, _ := unstructured.NestedSlice(gw.Object, "status", "addresses")
+	for _, a := range addrs {
+		m, _ := a.(map[string]any)
+		value, _ := m["value"].(string)
+		switch typ, _ := m["type"].(string); {
+		case value == "":
+		case typ == "" || typ == "IPAddress":
+			ingress = append(ingress, corev1.LoadBalancerIngress{IP: value})
+		case typ == "Hostname":
+			ingress = append(ingress, corev1.LoadBalancerIngress{Hostname: value})
+		case why == "":
+			// An implementation's own address type: nothing here can tell
+			// what it names. As for a Classic Load Balancer, the report
+			// then names no address (edgeReport drops them all on a why).
+			why = fmt.Sprintf("the Gateway %s/%s gives an address of type %s, which this operator cannot check, so it reports no address for the edge", ns, ref.Name, typ)
+		}
+	}
+	return ingress, why, true
 }
 
 // plainIP writes a Service's IP address the way the NLB path writes its
