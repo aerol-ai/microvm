@@ -119,16 +119,19 @@ func TestBrakeStatusShowsEachHeldNodesGrace(t *testing.T) {
 	b.place("sb-1", "w-1")
 	b.place("sb-2", "w-2")
 	b.c.capacityLeases.setReportedUnmarked("w-1", leaseSnapshot(10*time.Minute), time.Now().Add(-2*time.Hour))
+	ageZoneFact(b.c, "w-1", 2*time.Hour) // told long ago: not the cell's grace
 	b.ticks()
 	st := b.c.BrakeStatus()
-	if len(st.HeldNodes) != 2 || st.GraceSeconds <= 0 {
+	if len(st.HeldNodes) != 2 {
 		t.Fatalf("status %+v, want w-1 and w-2 held", st)
 	}
+	// The test cell's grace is brakeTestGrace, 50 ms, so the cell's and
+	// w-2's show as 0 s: only w-1's long lease shows a grace of its own.
 	byID := map[string]int{}
 	for _, n := range st.HeldNodes {
 		byID[n.NodeID] = n.GraceSeconds
 	}
-	if byID["w-1"] != int((20*time.Minute)/time.Second) || byID["w-2"] != st.GraceSeconds {
+	if byID["w-1"] != int((20*time.Minute)/time.Second) || byID["w-2"] != st.GraceSeconds || st.GraceSeconds >= byID["w-1"] {
 		t.Fatalf("held graces %v, cell %d s: want w-1 at twice its lease and w-2 at the cell's", byID, st.GraceSeconds)
 	}
 }

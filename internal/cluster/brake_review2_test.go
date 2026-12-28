@@ -32,7 +32,9 @@ func TestOneAnswerForAlive(t *testing.T) {
 		t.Fatal("precondition: w-1 is not alive while a gateway names it")
 	}
 	reports["gw-1"] = []string{"gw-1"}
-	for range 5 {
+	// gw-1's list lost its only other name, so gw-1 settles again before
+	// its silence counts (#2012 item 3).
+	for range int(linkConfirmAfter/linkSyncEvery) + 5 {
 		b.round(reports, "gw-1")
 		b.c.capacityLeases.setReportedUnmarked("w-1", leaseSnapshot(60*time.Second), time.Now())
 	}
@@ -178,12 +180,14 @@ func TestGatewayReconnectSettlesAgain(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newBrakeCell(t, 1, true, nil)
-			b.settle(map[string][]string{"gw-1": {"gw-1", "w-1"}})
+			// w-2 stays in gw-1's lists: losing w-1 is half of the other
+			// names, so the shrink rule (#2012 item 3) starts nothing here.
+			b.settle(map[string][]string{"gw-1": {"gw-1", "w-1", "w-2"}})
 			b.at.Add(int64(tc.gap - linkSyncEvery))
 			if tc.reconnect {
 				b.c.linkGatewayLinked("gw-1", tc.lane)
 			}
-			empty := map[string][]string{"gw-1": {"gw-1"}}
+			empty := map[string][]string{"gw-1": {"gw-1", "w-2"}}
 			for range 4 {
 				b.round(empty, "gw-1")
 			}

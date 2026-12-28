@@ -208,7 +208,9 @@ func TestBrakeUnheardHoldRaisesTheGauge(t *testing.T) {
 	b.settle(reports)
 	b.ticks()
 	reports["gw-1"] = []string{"gw-1"} // w-1 dies; gw-1 reports without it
-	for range 4 {
+	// Its list lost its only other name: gw-1 settles again first (#2012
+	// item 3).
+	for range int(linkConfirmAfter/linkSyncEvery) + 4 {
 		b.round(reports, "gw-1", "gw-2")
 	}
 	b.c.reconcileDeadOwners(ctx)

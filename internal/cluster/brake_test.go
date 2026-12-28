@@ -269,8 +269,11 @@ func TestBrakeLetsAGatewayConfirmedDeathGo(t *testing.T) {
 	confirmedBefore := brakeConfirmed.Value()
 	disagreeBefore := livenessViewsDisagree.Value()
 	b.c.capacityLeases.setReportedUnmarked("w-4", capacity.Snapshot{}, time.Now()) // w-4 still pushes
-	b.report("gw-1", "gw-1")
-	b.report("gw-1", "gw-1")
+	// gw-1's list loses every other name at once, as a gossip blip would:
+	// it settles again before its silence counts (#2012 item 3).
+	for range int(linkConfirmAfter/(5*time.Second)) + 2 {
+		b.report("gw-1", "gw-1")
+	}
 	b.ticks()
 	b.wantMoved("sb-2")
 	b.wantMoved("sb-3")
