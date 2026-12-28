@@ -36,7 +36,17 @@ servers x3, :7443 link  <- NodePort <- byoc-edge-link :443 <- gateways (link)
 ## Run it
 
 You need Docker, kind, kubectl, curl, python3, htpasswd and Helm 3.8 or
-later, and perl. Give Docker about 4 CPUs and 8 GiB of memory. The images
+later, and perl. Give Docker about 4 CPUs, 8 GiB of memory, and about 36
+GiB of free disk in Docker. The lab needs about 26 GiB of Docker's disk at
+its peak, in the `upgrade` step, and a gate runner may stop a run that goes
+under 8 GiB free. On macOS, Docker's disk is a file of fixed size, and the
+host's `df` does not show it filling up, so the lab reads the free disk
+inside Docker (`df` in a small container). `up` stops before it builds
+anything when Docker has less than 36 GiB free (`BYOC_LAB_DISK_GB`), and
+`upgrade` fails its first row before its second build when Docker has less
+than 22 GiB free (`BYOC_LAB_UPGRADE_DISK_GB`): a lab that has been up for a
+while may have less than it had at `up`. Set either to a smaller number on
+a machine where less is enough, or to 0 to skip the check. The images
 come from ECR Public, but for Dex's, kind's node image and the Dockerfiles'
 frontend, which the lab pulls from mirror.gcr.io by digest. The build's
 debian base must already be in Docker, by the digest packaging/images
@@ -106,7 +116,7 @@ the SDKs do too. Each retry is a NOTE in `lab.txt`.
 | `drain` | A worker holding a sandbox is decommissioned through the link. It leaves, B has its minimum of Serving workers again besides the drained one (B's phase counts only gateways and servers), and a create works. |
 | `previews` | B's gateways run the chart's edge (`edge.enabled`, domain `byoc.test`, a self-signed issuer). A server in a sandbox on port 8080 gets a URL, and the URL answers through the edge. A pod in B fetches it from the gateway Service, so the connection reaches a gateway pod's own address, as one from a load balancer does. A port-forward would bring it in on the pod's loopback, and the gateway answers every loopback arrival itself (its TLS listener's first route), so it never reaches the sandbox's worker: the report notes that answer but does not check it. |
 | `abandoned` | The worker holding a sandbox is deleted on A with force while its pod still runs, so the sandbox is left on a deleted node. A DELETE through a B gateway answers 204: the gateway runs it and sends it to A as its own proposal, and its log has the audit line naming the caller. Then a GET and a second DELETE answer 404, the sandbox's preview URL (a port exposed before the delete) first answers 503 (the orphaned placement is in flux), then ends in 404 (no route). Each answer must carry a known body: the gateway's own router's ("sandbox is moving; retry", "not found") with ingress proxy routing, or the edge's ("Sandbox placement in flux", "Sandbox not found") without it. Then the worker's AerolNode and pod go, and a new worker serves: B has its minimum of Serving workers besides the deleted one. The report notes how long the sandbox's container still ran after the 204: sandboxd does not act on its own node's deletion, so it runs until the operator retires the pod. |
-| `upgrade` | A second build, in two rollouts, as a managed cell takes it: A's servers first, then B's data plane in the customer's window. A's `spec.version` is raised alone first: A's operator starts nothing, and an `UpgradeNotStarted` event names `spec.orchestrator.controlOnly.upgradeFromMin`. Then `upgradeFromMin` is set to the release B runs: A's servers move by a servers-only rollout, A's `ServersOnlyUpgrade` condition is `True`, and B's nodes stay. Then the lab makes the fleet manager's calls on A's leader: it finalizes the servers-only rollout and starts a data-plane rollout to the same build. B's nodes follow it. B's own `spec.version` is never raised, and B rolls nothing back. |
+| `upgrade` | A second build, in two rollouts, as a managed cell takes it: A's servers first, then B's data plane in the customer's window. A's `spec.version` is raised alone first: A's operator starts nothing (A's leader shows no rollout to the new build), and an `UpgradeNotStarted` event on A's `AerolCluster`, from after the change, names `spec.orchestrator.controlOnly.upgradeFromMin`. Then `upgradeFromMin` is set to the release B runs: A's servers move by a servers-only rollout, A's `ServersOnlyUpgrade` condition is `True`, and B's nodes stay. Then the lab makes the fleet manager's calls on A's leader: it finalizes the servers-only rollout and starts a data-plane rollout to the same build. B's nodes follow it. B's own `spec.version` is never raised, and B rolls nothing back. |
 | `logs` | Not a check. Every B pod's and A server's log since `up` began (`up` keeps its start in the state folder's `run-start`, so `logs` run on its own keeps them all) goes to `evidence/logs` in the state folder, tokens blanked out, and `lab.txt` notes each B pod's token and routing counters. Run it before `down`, which takes the logs with the clusters. |
 
 `check` runs every step but `upgrade`, which builds a second set of
