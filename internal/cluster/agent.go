@@ -294,10 +294,13 @@ type Agent struct {
 	// the peer's certificate (ServerClientForPeer): for the calls only a
 	// server may answer, never one a member merely claims in gossip.
 	serverClients peerClientCache
-	// gatewayClients are peerClients that require the ingress role in the
-	// peer's certificate (IngressClientForPeer): the calls only a remote
-	// cell's gateways answer (gateway_calls.go).
-	gatewayClients peerClientCache
+	// ingressClients are peerClients that require the ingress role in the
+	// peer's certificate (IngressClientForPeer): for the calls only a
+	// remote cell's gateways answer (gateway_calls.go), and, with role
+	// pins, for this node's data-plane dials to gateways (dataPlane). One
+	// cache for both, so a node keeps one client, one connection pool and
+	// one TLS session per gateway, not two (#2102).
+	ingressClients peerClientCache
 	// dataPlane binds a dial to a worker or a gateway to that role in the
 	// peer's certificate (peer_dial.go); nil without role pins.
 	dataPlane *dataPlanePeers
@@ -417,7 +420,7 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 		}
 		a.mtlsProxies = newProxyCache(logger)
 		if clusterTLS.pinned() {
-			a.dataPlane = newDataPlanePeers(logger)
+			a.dataPlane = newDataPlanePeers(logger, &a.ingressClients)
 		}
 		is, err := startInternalServer(cfg.ClusterInternalListenAddr, clusterTLS, a.ApplyEncoded, logger)
 		if err != nil {
@@ -597,7 +600,7 @@ func (a *Agent) invalidatePeerClient(nodeID string) {
 	}
 	a.peerClients.invalidate(nodeID)
 	a.serverClients.invalidate(nodeID)
-	a.gatewayClients.invalidate(nodeID)
+	a.ingressClients.invalidate(nodeID)
 	a.dataPlane.invalidate(nodeID)
 	a.mtlsProxies.invalidate(nodeID)
 }

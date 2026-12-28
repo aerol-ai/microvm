@@ -24,8 +24,21 @@ import (
 // own paths; a gateway answers them from its signer.
 
 // ErrPeerCertNotGateway is a peer whose certificate does not name the
-// ingress role: the handshake fails before anything is sent.
-var ErrPeerCertNotGateway = errors.New("cluster tls: the peer's certificate is not a gateway's")
+// ingress role: the handshake fails before anything is sent. It is also
+// ErrPeerCertNotGossipedRole (errors.Is holds for both): a node dials a
+// gateway only because its gossip names the ingress role, for the gateway
+// calls and, with role pins, for the data plane, and both dials use one
+// client per gateway (#2102).
+var ErrPeerCertNotGateway error = errPeerCertNotGateway{}
+
+type errPeerCertNotGateway struct{}
+
+func (errPeerCertNotGateway) Error() string {
+	return "cluster tls: the peer's certificate is not a gateway's"
+}
+
+// Is reports the other meaning of the refusal: ErrPeerCertNotGossipedRole.
+func (errPeerCertNotGateway) Is(target error) bool { return target == ErrPeerCertNotGossipedRole }
 
 // ErrNoGateway is a gateway call with no gateway to send it to.
 var ErrNoGateway = errors.New("cluster agent: no live gateway to send the call to")
@@ -114,7 +127,7 @@ func (a *Agent) FetchGatewayKeysFromGateways(ctx context.Context, ask GatewayKey
 // doGatewayMemberJSON sends one call to the gateway m, over the client
 // pinned to its certificate.
 func (a *Agent) doGatewayMemberJSON(ctx context.Context, m Member, method, path string, body []byte, out any) error {
-	client := a.gatewayClients.getWith(a.internalClient, m.NodeID, IngressClientForPeer)
+	client := a.ingressClients.getWith(a.internalClient, m.NodeID, IngressClientForPeer)
 	if a.internalClient == nil || client == nil || client == a.internalClient {
 		return fmt.Errorf("%w: no pinned client for node:%s", ErrPeerCertNotGateway, m.NodeID)
 	}
