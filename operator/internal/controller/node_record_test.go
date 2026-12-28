@@ -78,7 +78,12 @@ func TestNodeRecordIsWhatTheStampedNodeSends(t *testing.T) {
 				!got.Restarting || got.FSMOpsVersion != recordFSMOps || got.Arch != recordArch {
 				t.Fatalf("room for the values the spec does not fix: %+v", got)
 			}
-			got.BuildVersion, got.PATScope, got.Restarting, got.FSMOpsVersion, got.Arch = "", "", false, 0, ""
+			// A server with the cluster's own CA says "ck", true or false
+			// by what it holds at run time; the room kept is for false.
+			if isServer := in.Node.Spec.Role == v1.RoleServer; (got.CAKeyHeld != nil) != isServer || (isServer && *got.CAKeyHeld) {
+				t.Fatalf("ck = %v for a %s", got.CAKeyHeld, in.Node.Spec.Role)
+			}
+			got.BuildVersion, got.PATScope, got.Restarting, got.FSMOpsVersion, got.Arch, got.CAKeyHeld = "", "", false, 0, "", nil
 			if got != want {
 				t.Fatalf("NodeRecord = %+v\n the pod sends %+v", got, want)
 			}
@@ -101,17 +106,20 @@ func TestNodeRecordIsWhatTheStampedNodeSends(t *testing.T) {
 // were missed that way). Each flag is checked against the settings
 // addOrchestrator gives the pod, which are what make sandboxd send it.
 func TestNodeRecordCountsEveryField(t *testing.T) {
-	shapes := map[string]func() *v1.AerolCluster{"flat": testCluster, "remote": remoteCluster, "control-only": controlOnlyCluster}
+	shapes := map[string]func() *v1.AerolCluster{"flat": testCluster, "remote": remoteCluster, "control-only": controlOnlyCluster, "external-CA": externalCACluster}
 	for _, tc := range []struct {
 		shape, role string
 		absent      []string
 	}{
 		{"flat", v1.RoleServer, []string{"cl", "lk"}},
-		{"flat", v1.RoleGateway, []string{"raft_addr", "cl", "lk"}},
-		{"flat", v1.RoleWorker, []string{"raft_addr", "cl", "lk"}},
+		{"flat", v1.RoleGateway, []string{"raft_addr", "cl", "lk", "ck"}},
+		{"flat", v1.RoleWorker, []string{"raft_addr", "cl", "lk", "ck"}},
 		{"control-only", v1.RoleServer, []string{"cl"}},
-		{"remote", v1.RoleGateway, []string{"raft_addr", "lk"}},
-		{"remote", v1.RoleWorker, []string{"raft_addr", "cl", "lk"}},
+		{"remote", v1.RoleGateway, []string{"raft_addr", "lk", "ck"}},
+		{"remote", v1.RoleWorker, []string{"raft_addr", "cl", "lk", "ck"}},
+		// The bank's issuer signs every certificate: no node holds a CA
+		// key, so none says "ck".
+		{"external-CA", v1.RoleServer, []string{"cl", "lk", "ck"}},
 	} {
 		t.Run(tc.shape+" "+tc.role, func(t *testing.T) {
 			c := shapes[tc.shape]()
@@ -128,6 +136,10 @@ func TestNodeRecordCountsEveryField(t *testing.T) {
 			holds := tc.role == v1.RoleGateway && envValue(env, "SB_CLUSTER_ORCHESTRATOR") == "remote"
 			if m.LinkServer != serves || m.CellLinked != holds {
 				t.Fatalf("lk %v, cl %v; the pod serves the link %v, holds it %v", m.LinkServer, m.CellLinked, serves, holds)
+			}
+			// "ck" is counted at its longer value, false.
+			if m.CAKeyHeld != nil && *m.CAKeyHeld {
+				t.Fatal("ck counted as true; false is the longer record")
 			}
 		})
 	}
@@ -372,12 +384,13 @@ func TestRefuseLongServerNames(t *testing.T) {
 		t.Fatalf("servers should bind first here: servers %d, gateways %d", len(long), len(gateway))
 	}
 	// At the bound the whole record is cut, but what gossip sends keeps
-	// the internal URL, and nothing is refused.
+	// the internal URL, and nothing is refused. It goes without the
+	// display name and "ck" (#2473), which a cut drops first.
 	c := withNames(long, "a", "")
 	rec = NodeRecord(c, v1.RoleServer, ServerName(long, 2), testNS)
 	sent, dropped := gossipwire.Fit(rec, gossipwire.MaxSize)
 	t.Logf("at the bound: %d bytes whole, %d bytes sent without %v", len(gossipwire.Encode(rec)), len(sent), dropped)
-	if len(gossipwire.Encode(rec)) <= gossipwire.MaxSize || !slices.Equal(dropped, []string{"node_name"}) {
+	if len(gossipwire.Encode(rec)) <= gossipwire.MaxSize || !slices.Equal(dropped, []string{"node_name", "ck"}) {
 		t.Fatalf("at the bound: %d bytes, cut-down drops %v", len(gossipwire.Encode(rec)), dropped)
 	}
 	if why := RefuseLongNames(c, ""); why != "" {

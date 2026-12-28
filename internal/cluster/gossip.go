@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,6 +64,9 @@ type gossipDelegate struct {
 	// linkServer is gossiped as "lk": this server serves the BYOC link. Set
 	// once, before the first refreshMeta peers can read.
 	linkServer bool
+	// caKeyHeld is gossiped as "ck" on a server that signs with the
+	// cluster's own CA (setCAKeyHeld); nil everywhere else.
+	caKeyHeld *bool
 	// logger, when set, warns when the record outgrows memberlist's limit;
 	// warnedCut is the dropped-field list it last warned about.
 	logger    *slog.Logger
@@ -104,20 +108,25 @@ func (d *gossipDelegate) refreshMeta() {
 	restarting := d.restarting
 	cellLinked := d.cellLinked
 	linkServer := d.linkServer
+	caKeyHeld := d.caKeyHeld
 	d.mu.RUnlock()
 	meta := nodeMeta{
 		NodeID: d.nodeID, NodeName: d.nodeName, APIURL: d.apiURL, DataPlaneHost: d.dataPlaneHost,
 		RaftAddr: d.raftAddr, InternalURL: d.internalURL, Role: d.role, PublicHost: d.publicHost,
 		FSMOpsVersion: fsmOpsVersion, PATScope: patScope, BuildVersion: d.buildVersion, Arch: d.arch,
 		Restarting: restarting, CellLinked: cellLinked,
-		LinkServer: linkServer,
+		LinkServer: linkServer, CAKeyHeld: caKeyHeld,
 	}
 	enc := gossipwire.Encode(meta)
 	var dropped []string
 	if len(enc) > gossipwire.MaxSize {
 		_, dropped = gossipwire.Fit(meta, gossipwire.MaxSize)
 	}
-	cut := strings.Join(dropped, ",")
+	// "ck" is left out of the key: it is display only and goes first by
+	// design, so a record that fit before it still goes out whole. Losing
+	// it is no warning, and setting it at start does not warn twice about
+	// a cut that was already logged.
+	cut := strings.Join(slices.DeleteFunc(slices.Clone(dropped), func(k string) bool { return k == "ck" }), ",")
 	d.mu.Lock()
 	d.selfMeta = meta
 	d.encoded = enc
@@ -1098,6 +1107,7 @@ func memberFromMemberlistNode(n *memberlist.Node) Member {
 			m.Restarting = meta.Restarting
 			m.CellLinked = meta.CellLinked
 			m.LinkServer = meta.LinkServer
+			m.CAKeyHeld = meta.CAKeyHeld
 			// m.Capacity stays zero here — capacity no longer travels in
 			// nodeMeta (see the type comment). Cluster.Members and
 			// SelectPlacement overlay fresh capacity leases later.
@@ -1138,6 +1148,7 @@ func (g *gossipNode) selfMember() Member {
 		Restarting:    meta.Restarting,
 		CellLinked:    meta.CellLinked,
 		LinkServer:    meta.LinkServer,
+		CAKeyHeld:     meta.CAKeyHeld,
 		Alive:         true,
 		Capacity:      snap,
 	}

@@ -89,6 +89,7 @@ only `ca.crt`, `node.crt`, and `node.key`.
 | `SandboxdAuditWitnessShipFailing` | Heads have not reached the witness for 15 minutes (`aerolvm_secret_audit_witness_healthy` is 0 and failures keep rising) | Fix the path to S3, the node role's witness grants or the bucket policy (the log names the error). Do not restart the node until the witness answers: boot validation needs it |
 | `SandboxdAuditWitnessForeignHead` | This node's witness key holds a head this node did not ship (`aerolvm_secret_audit_witness_foreign_head_total` rose) | Check for a duplicate `SB_NODE_ID`, then treat it as a security incident: [foreign head](#foreign-head-sandboxdauditwitnessforeignhead) |
 | `SandboxdClusterCertExpiring` | Node (<14 days) or CA (<30 days) certificate approaches expiry | Sign a fresh node pair and atomically replace `node.crt`/`node.key`; prefer ≤90-day leaf certs |
+| `SandboxdClusterCAKeyOnTooFewServers` | Fewer than two servers hold the cluster CA key, so losing one machine stops every join and certificate renewal | `sudo sandboxd adopt` on each server without it: [cluster CA key on too few servers](#cluster-ca-key-on-too-few-servers) |
 | `SandboxdClusterRaftLegacyCertificates` | A server took a Raft connection from a certificate that names no role | [Raft peer certificates](#raft-peer-certificates) |
 | `SandboxdClusterRaftPeerRefused` | A server keeps refusing Raft connections | [Raft peer certificates](#raft-peer-certificates) |
 | `SandboxdSecretProviderCanaryFailing` | Provider boot/runtime canary is down; with wrapped custody the node also cannot see a revoke | Check the key store's reachability and this node's grants; consider `SB_SECRET_PROVIDER_STRICT_BOOT` |
@@ -137,6 +138,63 @@ counts refusals by reason (`key`); the server's log names the peer:
 | `tombstoned` | The node was removed, or its key revoked | Stop sandboxd on that machine, or rejoin it with a new join token |
 | `wrong_node` | The address is server A in the Raft configuration, and the answer named server B | Check for two nodes sharing an address, or a stale Raft configuration (`aerolvm get nodes`) |
 | `no_node_id` | The certificate names no `node:<id>` | Re-sign the node's certificate |
+
+## Cluster CA key on too few servers
+
+`SandboxdClusterCAKeyOnTooFewServers` fires when fewer than two servers of a
+cluster hold the cluster CA key for 30 minutes. Each server says 1 or 0 in
+`aerolvm_cluster_ca_key_held`. The key signs every join and every node
+certificate renewal.
+
+Why a server can lack it: a server that joined with a join token got the key
+in the join answer. A server that joined the old way (`cluster-join.sh` with
+`cluster-sign-node.sh`) did not. That is:
+
+- a cluster built before v0.7.0 with `cluster-init.sh` and `cluster-join.sh`;
+- a cluster built by the Terraform module with `one_line_join = false`. That
+  is the default in `Terraform/root`, so it is every cluster built from a
+  checkout with `scripts/terraform.sh` that did not set it to true, and
+  every Terraform cluster without a domain.
+
+On such a cluster the seed can be the only server with the key. If the seed's
+machine is lost, no node can join and no node can renew its certificate.
+Node certificates last 90 days. When they run out, Raft stops.
+
+**Check** each server, as root:
+
+```sh
+sudo test -s /etc/sandboxd/cluster-ca/ca.key && echo held || echo missing
+```
+
+That is the default CA folder; `SB_CLUSTER_CA_DIR` moves it. Or run
+`aerolvm describe node <server>`: its `CA key:` row says `held` or
+`missing`.
+
+**Fix**, while a server that holds the key is running: on each server that
+lacks it, run
+
+```sh
+sudo sandboxd adopt
+```
+
+It fetches the key from a server that holds it, over the cluster port
+(7002), and saves it in this server's CA store. Running it again is safe.
+The alert clears once two servers say 1 (it looks back 30 minutes).
+
+If no running server holds the key (the seed is gone), use a saved copy: a
+`sandboxd backup` archive of the seed (it holds the config folder, and with
+it the default CA folder), or the
+copy you moved to a vault when `cluster-sign-node.sh` advised it. This is the
+cluster's CA private key: keep the copy root-only (mode 0600). Run
+`sudo sandboxd adopt --ca-key <file>` on each server, then delete the copy:
+adopt saves its own. With no copy anywhere, no node can join or renew. There
+is no tool to replace the cluster CA in place, so plan a new cluster before
+the node certificates run out.
+
+A cluster whose certificates come from an external CA holds no key on any
+node, by design. Its servers send no `aerolvm_cluster_ca_key_held`, so this
+alert never fires there, and `aerolvm describe node` says
+`none: an external CA signs`.
 
 ## Audit export connectors
 

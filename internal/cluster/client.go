@@ -307,6 +307,9 @@ type Cluster struct {
 	joinAdvertisePort int
 	joinDial          dialFunc
 	certRenewStop     context.CancelFunc
+	// caKeyMu orders publishCAKeyHeld's reads of ca with the "ck" it
+	// gossips (ca_key_held.go).
+	caKeyMu sync.Mutex
 	// caPinsStop ends the role-pins file poll (ca_pins.go), nil without it.
 	caPinsStop context.CancelFunc
 
@@ -636,6 +639,8 @@ func (c *Cluster) startJoinService() {
 			c.ca.set(ca)
 		}
 	}
+	// Held or not, every server says so (#2473): the alert counts holders.
+	c.publishCAKeyHeld()
 	if c.tls == nil {
 		return
 	}
@@ -2719,6 +2724,7 @@ func (c *Cluster) LeaderAPIURL() string {
 // Close shuts down gossip + raft. Idempotent.
 func (c *Cluster) Close() error {
 	var firstErr error
+	c.unpublishCAKeyHeld()
 	c.cutoffLink.close()
 	if c.certRenewStop != nil {
 		c.certRenewStop()
