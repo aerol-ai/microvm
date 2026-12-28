@@ -548,15 +548,26 @@ func (g *Signer) planLocked(l Loaded, err error, p Published) (syncPlan, error) 
 //	                            SignLead, since it signs no more
 //	not in the set, another     now, so it is dropped: the cell had ended
 //	key under its id, or no     it, or nothing says it had not. Its
-//	set newer than restoredGen  tokens fail, as the lost keys' do
+//	set at or above restoredGen tokens fail, as the lost keys' do
 //
 // A key's own end, when it has one, is kept if it is earlier.
+//
+// A set at exactly restoredGen counts (#2419). Every write raises the
+// generation (ErrGeneration), so that set was made from the backup's own
+// state and gives its keys the ends they had. Before, such a restore (a
+// revoke or an approval written after the backup, the Secret restored a
+// pass later) ended every restored key at once. A key is matched by its
+// public key too, so even a set from another history at the same
+// generation (a wipe after every gateway restarted) gives no restored key
+// an end: its keys were drawn afresh. The reset around this call runs as
+// before, so keepRevoked still puts back the revokes made after the
+// backup.
 func boundRestored(keys []TokenKey, p Published, restoredGen uint64, now time.Time, maxTTL time.Duration) []TokenKey {
-	newer := p.TokenKeys != nil && p.Generation > restoredGen
+	trusted := p.TokenKeys != nil && p.Generation >= restoredGen
 	out := make([]TokenKey, 0, len(keys))
 	for _, k := range keys {
 		end := now.Unix()
-		if pk, ok := p.TokenKeys[k.ID]; newer && ok && len(k.Seed) == ed25519.SeedSize &&
+		if pk, ok := p.TokenKeys[k.ID]; trusted && ok && len(k.Seed) == ed25519.SeedSize &&
 			pk.Public.Equal(ed25519.NewKeyFromSeed(k.Seed).Public()) {
 			end = pk.NotAfter.Unix()
 			if pk.NotAfter.IsZero() {
