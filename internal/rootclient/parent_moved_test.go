@@ -45,8 +45,8 @@ func (h *movedHook) heard() []error {
 // heardOnce waits until the agent has heard the move once, and returns
 // what it heard. The client tells the agent in a goroutine of its own (go
 // c.onMoved in client.go), so the hook can run after the call that found
-// the move has returned. A read at once, or after a fixed sleep, fails
-// when the scheduler is slow to start that goroutine.
+// the move has returned. A read at once, or after a fixed sleep alone,
+// fails when the scheduler is slow to start that goroutine.
 func (h *movedHook) heardOnce(t *testing.T) []error {
 	t.Helper()
 	var got []error
@@ -56,6 +56,13 @@ func (h *movedHook) heardOnce(t *testing.T) []error {
 		}
 		return nil
 	})
+	// Then look for a late second call. A second one (a lost once latch,
+	// or a later Ensure or typed call that tells the agent again) runs in
+	// its own goroutine too, so it can come after the first was seen.
+	time.Sleep(100 * time.Millisecond)
+	if again := h.heard(); len(again) != 1 {
+		t.Fatalf("the agent heard %v, want the move once", again)
+	}
 	return got
 }
 
