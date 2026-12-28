@@ -176,14 +176,17 @@ func TestAttachToSessionErrorPaths(t *testing.T) {
 }
 
 func TestLoadOrGenerateHostKeyWriteFailure(t *testing.T) {
+	// The key's name is a link into a folder that does not exist: the read
+	// finds no key, and the write through the link fails, for every user.
+	// A 0500 parent would not do: root writes into it (#2383).
 	dir := t.TempDir()
-	readonly := filepath.Join(dir, "ro")
-	if err := os.Mkdir(readonly, 0o500); err != nil {
+	path := filepath.Join(dir, "host_key")
+	if err := os.Symlink(filepath.Join(dir, "missing", "host_key"), path); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(readonly, "nested", "host_key")
-	if _, err := LoadOrGenerateHostKey(path); err == nil {
-		t.Fatal("expected write failure in unwritable parent")
+	_, err := LoadOrGenerateHostKey(path)
+	if err == nil || !strings.Contains(err.Error(), "write ssh host key") {
+		t.Fatalf("LoadOrGenerateHostKey = %v, want a write failure", err)
 	}
 }
 

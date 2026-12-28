@@ -44,10 +44,15 @@ func TestLoadIndexCorruptAndUnreadable(t *testing.T) {
 	if _, err := s.Put("t", "n", b); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(s.indexPath(), 0o000); err != nil {
+	// A folder at the index's name fails the read with EISDIR, which is
+	// not "does not exist", for every user. A mode-000 file would not:
+	// root reads it anyway (#2383).
+	if err := os.Remove(s.indexPath()); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(s.indexPath(), 0o600) })
+	if err := os.Mkdir(s.indexPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := NewStore(StoreConfig{Dir: dir2}); err == nil {
 		t.Fatal("unreadable index must error")
 	}
@@ -72,15 +77,13 @@ func TestGetByDigestUnreadable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A folder at the blob's name fails the read with EISDIR, which is not
+	// "does not exist", for every user. A mode-000 file would not: root
+	// reads it anyway (#2383).
 	digest := strings.Repeat("cd", 32)
-	path := s.blobPath(digest)
-	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+	if err := os.Mkdir(s.blobPath(digest), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(path, 0o000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 	if _, err := s.GetByDigest(digest); err == nil || errors.Is(err, ErrBundleNotFound) {
 		t.Fatalf("want generic read error, got %v", err)
 	}
@@ -145,10 +148,11 @@ func TestGCUnreferencedClearsEmptyTenantAndPersistError(t *testing.T) {
 	if _, err := s2.Put("t", "", b2); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(s2.dir, 0o500); err != nil {
+	// A folder at the index's temporary name fails the persist for every
+	// user. A 0500 store dir would not: root writes into it (#2383).
+	if err := os.Mkdir(s2.indexPath()+".tmp", 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(s2.dir, 0o700) })
 	if _, err := s2.GCUnreferenced(nil); err == nil {
 		t.Fatal("want persist error after GC removals")
 	}

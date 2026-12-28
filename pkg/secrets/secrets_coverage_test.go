@@ -30,7 +30,15 @@ func TestLoadOrGenerateKeyRandFailure(t *testing.T) {
 }
 
 func TestNewCipherLoadKeyFailure(t *testing.T) {
-	if _, err := NewCipher("", "/no/such/parent/and/key"); err == nil {
+	// The key's folder is a link to nothing, so no user can make it. A
+	// missing path at / would not do: root makes it, and leaves it on the
+	// host (#2383).
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "parent")
+	if err := os.Symlink(filepath.Join(dir, "missing", "dir"), parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewCipher("", filepath.Join(parent, "key")); err == nil {
 		t.Fatal("expected error from loadOrGenerateKey failure")
 	}
 }

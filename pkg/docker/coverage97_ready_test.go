@@ -108,14 +108,21 @@ func TestCoverage97ReadySocketEdges(t *testing.T) {
 		t.Fatal("park listener replaced a non-empty directory")
 	}
 
-	locked := shortReadyDir(t)
-	if err := os.Chmod(locked, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
-	if _, err := NewParkedListener(locked, "slot", "token", "nonce"); err == nil {
-		t.Fatal("park listener created a socket in an unwritable directory")
-	}
+	t.Run("unwritable directory", func(t *testing.T) {
+		// Root has CAP_DAC_OVERRIDE and binds a socket in a 0555 folder
+		// anyway, so there is nothing to refuse (#2383).
+		if os.Geteuid() == 0 {
+			t.Skip("root has CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+		}
+		locked := shortReadyDir(t)
+		if err := os.Chmod(locked, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+		if _, err := NewParkedListener(locked, "slot", "token", "nonce"); err == nil {
+			t.Fatal("park listener created a socket in an unwritable directory")
+		}
+	})
 
 	pl, err := NewParkedListener(shortReadyDir(t), "wait", "token", "nonce")
 	if err != nil {

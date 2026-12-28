@@ -50,11 +50,12 @@ func TestKillMountNil(t *testing.T) {
 }
 
 func TestWriteCredFileErrors(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0400); err != nil {
+	// A file where the folder should be fails the mkdir for every user. A
+	// 0400 folder would not: root makes folders in it (#2383).
+	dir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chmod(dir, 0700)
 	err := writeCredFile(filepath.Join(dir, "newdir", "cred.json"), []byte("data"))
 	if err == nil {
 		t.Fatal("expected error")

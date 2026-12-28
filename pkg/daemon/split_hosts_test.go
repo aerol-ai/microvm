@@ -367,6 +367,12 @@ func TestSplitWasmLauncherSpillFolder(t *testing.T) {
 	f := &fakeHostHelper{resp: &rootdpb.SpawnHostResponse{Pid: 9, StartTicks: 3, Socket: sock}}
 	var gotReq *rootdpb.SpawnHostRequest
 	gid := os.Getgid()
+	if gid == 0 {
+		// Root's own group is one no worker drops to, so the folder is
+		// refused for it (worker.SharedSpillFolder). Root may give the
+		// folder any other group (#2383).
+		gid = 1
+	}
 	l := splitWasmLauncher{h: recordSpawn{f, &gotReq}, kind: rootdpb.HostKind_HOST_KIND_WASM_WORKER, spillGID: gid}
 	root := t.TempDir()
 	t.Setenv("SB_AUDIT_SPILL_DIR", root)
