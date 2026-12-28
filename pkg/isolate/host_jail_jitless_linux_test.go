@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -119,6 +120,27 @@ func drainsCleanly(t *testing.T, proc *os.Process, done <-chan struct{}, exitErr
 	t.Logf("workerd drained on SIGTERM and exited with %v", err)
 }
 
+// cpuHasPKU reports whether this CPU has memory protection keys and the
+// kernel turned them on (the pku and ospke flags in /proc/cpuinfo). Only
+// then does V8 on x86-64 make JIT code executable with pkey_mprotect; V8
+// on arm64 has no such code, and arm64 lists neither flag.
+func cpuHasPKU(t *testing.T) bool {
+	t.Helper()
+	raw, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		name, flags, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(name) != "flags" {
+			continue
+		}
+		f := strings.Fields(flags)
+		return slices.Contains(f, "pku") && slices.Contains(f, "ospke")
+	}
+	return false
+}
+
 // jitlessWorkerd reports whether this workerd starts under --jitless
 // (JitlessMinWorkerd). An older one must fail closed instead.
 func jitlessWorkerd(t *testing.T, workerd string) bool {
@@ -195,11 +217,12 @@ func startCatchingStderr(t *testing.T, ctx context.Context, h *Host) (string, er
 // jitless filter, which refuses PROT_EXEC on mprotect and on anonymous
 // mmap. Without the flag V8 compiles code, and the same filter kills it;
 // the JIT allowlist with the PROT_EXEC rules added, less pkey_mprotect,
-// kills it too, so those rules and that name are what stop a JIT. On
-// x86-64 with memory protection keys, V8 makes code pages executable with
-// pkey_mprotect, which the rules do not cover: the JIT allowlist with the
-// rules alone let it run there (CI run 52265078441), so pkey_mprotect must
-// stay out of the jitless allowlist. The JIT profile is the control: it
+// kills it too, so those rules and that name are what stop a JIT. On an
+// x86-64 CPU with memory protection keys (cpuHasPKU), V8 makes code pages
+// executable with pkey_mprotect, which the rules do not cover: there the
+// JIT allowlist with the rules alone lets it run (CI run 52265078441), so
+// pkey_mprotect must stay out of the jitless allowlist. Elsewhere V8 uses
+// mprotect, and the rules kill it. The JIT profile is the control: it
 // serves, with WebAssembly. A workerd older than JitlessMinWorkerd cannot
 // run jitless at all; with one, the jitless row checks that it fails
 // closed.
@@ -221,6 +244,13 @@ func TestJitlessWorkerdUnderTheFilter(t *testing.T) {
 	if err := PrepareJailBase(base, workerd); err != nil {
 		t.Fatalf("PrepareJailBase: %v", err)
 	}
+	// With memory protection keys, the PROT_EXEC rules alone do not stop
+	// V8's JIT: it serves, with WebAssembly.
+	rulesAloneServe := ""
+	if cpuHasPKU(t) {
+		rulesAloneServe = "object"
+	}
+	t.Logf("CPU has memory protection keys: %v", rulesAloneServe != "")
 	for _, tc := range []struct {
 		name     string
 		jitless  bool // --jitless in workerd's config
@@ -231,6 +261,7 @@ func TestJitlessWorkerdUnderTheFilter(t *testing.T) {
 		{"jitless, the jitless filter", true, SeccompAllowlist(true), SeccompArgRules(true), "undefined"},
 		{"JIT, the jitless filter", false, SeccompAllowlist(true), SeccompArgRules(true), ""},
 		{"JIT, the JIT filter less pkey_mprotect, and the PROT_EXEC rules", false, withoutSyscall(SeccompAllowlist(false), "pkey_mprotect"), SeccompArgRules(true), ""},
+		{"JIT, the JIT filter and the PROT_EXEC rules", false, SeccompAllowlist(false), SeccompArgRules(true), rulesAloneServe},
 		{"JIT, the JIT filter", false, SeccompAllowlist(false), SeccompArgRules(false), "object"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

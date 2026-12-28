@@ -309,10 +309,12 @@ jobs:
               - 'go.sum'
               - '.github/workflows/test.yml'
             # The real workerd in the isolate jail: the jail and its seccomp
-            # profiles (pkg/isolate), the filter builder (pkg/hostproc) and
-            # the workerd pin (scripts/install.sh).
+            # profiles (pkg/isolate), the driver that picks the profile
+            # (internal/runtime/isolate), the filter builder (pkg/hostproc)
+            # and the workerd pin (scripts/install.sh).
             isolate_jail:
               - 'pkg/isolate/**'
+              - 'internal/runtime/isolate/**'
               - 'pkg/hostproc/**'
               - 'scripts/install.sh'
               - '.github/workflows/test.yml'
@@ -955,12 +957,32 @@ jobs:
       - name: Build the isolate integration tests
         run: go test -c -tags integration -o "$RUNNER_TEMP/isolate.test" ./pkg/isolate/
 
+      # The tests skip without root, cgroup v2 or workerd, and a skip
+      # passes. So the step fails on any skip, and unless every row passed
+      # by name and the pinned workerd runs jitless.
       - name: Real workerd in the jail under each seccomp profile, as root
         working-directory: pkg/isolate
         run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/isolate-jail.out"
           sudo env SB_ISOLATE_WORKERD_PATH=/usr/local/bin/workerd \
             "$RUNNER_TEMP/isolate.test" -test.count=1 -test.timeout=3m -test.v \
-            -test.run '^(TestJitlessWorkerdUnderTheFilter|TestJitlessWorkerdSplit)$'
+            -test.run '^(TestJitlessWorkerdUnderTheFilter|TestJitlessWorkerdSplit)$' | tee "$out"
+          if grep -F -- '--- SKIP' "$out"; then
+            echo "::error::a jail test skipped, so it proved nothing"
+            exit 1
+          fi
+          grep -qF 'runs jitless: true' "$out" || { echo "::error::the pinned workerd does not run jitless"; exit 1; }
+          for row in \
+            'TestJitlessWorkerdUnderTheFilter/jitless,_the_jitless_filter' \
+            'TestJitlessWorkerdUnderTheFilter/JIT,_the_jitless_filter' \
+            'TestJitlessWorkerdUnderTheFilter/JIT,_the_JIT_filter_less_pkey_mprotect,_and_the_PROT_EXEC_rules' \
+            'TestJitlessWorkerdUnderTheFilter/JIT,_the_JIT_filter_and_the_PROT_EXEC_rules' \
+            'TestJitlessWorkerdUnderTheFilter/JIT,_the_JIT_filter' \
+            'TestJitlessWorkerdSplit/both_jitless' \
+            'TestJitlessWorkerdSplit/agent_JIT,_helper_jitless'; do
+            grep -qF -- "--- PASS: $row (" "$out" || { echo "::error::$row did not pass"; exit 1; }
+          done
 
       # A process the filter kills leaves an audit line in the kernel log:
       # its syscall number says which call the filter refused.

@@ -75,7 +75,10 @@ var seccompBaseAllow = []string{
 // memory protection keys. Dropped entirely in jitless mode, where PROT_EXEC
 // flips are also refused by argument rule — this group is the risk the
 // --jitless trade exists to remove. pkey_mprotect takes PROT_EXEC like
-// mprotect but has no argument rule, so it must not reach jitless.
+// mprotect but has no argument rule, so it must not reach jitless: on an
+// x86-64 CPU with memory protection keys, V8's JIT makes code executable
+// with pkey_mprotect, and there jitless W^X rests on this name being
+// denied, not on the PROT_EXEC rules.
 var seccompJITAllow = []string{
 	"memfd_create",    // anonymous code-space backing
 	"pkey_mprotect",   // V8 code-page protection keys
