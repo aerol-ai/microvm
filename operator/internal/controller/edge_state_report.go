@@ -442,7 +442,8 @@ var gatewayGVK = schema.GroupVersionKind{Group: "gateway.networking.k8s.io", Ver
 // BehindGateway, and the bank adds the records by hand (edge.records:
 // manual). On, it reads the one Gateway past the cache, with the get
 // right the chart grants on it by name in its namespace: a cached read
-// would watch every Gateway in the cluster.
+// could start a watch on every Gateway in the cluster. checkEdgeDNS then
+// checks the records against the same addresses.
 //
 // A Gateway that is not there, or no Gateway API in the cluster, reports no
 // address, with a why: the Gateway gave its addresses up, so the cell

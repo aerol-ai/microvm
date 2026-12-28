@@ -111,6 +111,8 @@ cluster:
 
 The chart then gives the operator one right: get that one Gateway, by name, in its namespace. It cannot list or watch Gateways, and it cannot read your routes. The operator reads the Gateway's `status.addresses` and reports them as it reports a load balancer's. An IP address goes as it is. A host name goes through the same checks: on AWS, an NLB's name is looked up, and a Classic or Application Load Balancer's gets no address. If the Gateway is deleted, the report gives no address, so Aerol removes the records. If the operator cannot read the Gateway (no right, or the API server does not answer), it sends nothing, and Aerol keeps the last report. The operator's log says why.
 
+The `EdgeDNS` condition then checks your records against the same addresses, as it does for the gateways' own load balancer.
+
 #### On AWS, use a Network Load Balancer
 
 On AWS, the gateways' load balancer has a name, not an address. The operator looks up the name and writes the addresses it finds. It does this only for a Network Load Balancer (NLB). An NLB keeps one address in each of its zones for as long as it lives. A Classic or Application Load Balancer changes its addresses while it runs, and an address it gives up can go to another AWS account. For one of those, the operator writes no address and records an `EdgeStateRefused` Warning that says to use an NLB.
@@ -271,7 +273,8 @@ kubectl -n aerolvm-system describe aerolcluster aerolvm
 | `NoEdgeAddress` | The load balancer has no address yet. Wait a minute. |
 | `LookupFailed` | The DNS the operator asks did not answer. The check tries again in 15 seconds. |
 | `NotALoadBalancer` | The gateways' Service is not a load balancer. Point the records at what is in front of it. |
-| `BehindGateway` | The gateways are behind your own Gateway. The operator does not check the records; point them at your Gateway's address. |
+| `BehindGateway` | The gateways are behind your own Gateway, and `readAddresses` is off. The operator does not check the records; point them at your Gateway's address. With `readAddresses: true`, the operator checks the records against your Gateway's addresses, and the reasons above apply. |
+| `GatewayAddressUnknown` | With `readAddresses: true`: your Gateway is not there, the cluster has no Gateway API, or the Gateway gives an address of a type the operator cannot check. The message says which. |
 | `InvalidDNSCheck` | A value in `edge.dnsCheck` does not parse. The message names it. |
 
 **When your network sees different DNS.** By default the operator asks its own pod's DNS. If that DNS gives answers that are right for your network but not the public ones, set `edge.dnsCheck`:
