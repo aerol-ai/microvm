@@ -735,6 +735,9 @@ type Service struct {
 	// tokens: the gateway signer and the mirror of its entries
 	// (gateway_signing.go).
 	gatewaySigning gatewaySigningState
+	// gatewayRootReady latches once a remote cell's worker pins the
+	// gateways' root and holds an approval key (gateway_root_ready.go).
+	gatewayRootReady gatewayRootReadyState
 	// gatewayRoot is the roots a remote cell's data node checks the
 	// gateways' entries with, and a signer gateway's root publish
 	// (gateway_roots.go).
@@ -7999,6 +8002,14 @@ func (s *Service) Capacity() capacity.Snapshot {
 		snap.LocalWasmModuleIDs = refs
 	}
 	snap.EgressGatewayReady = s.EgressGatewayReady()
+	// A remote cell's worker that cannot check an API token yet says it is
+	// full, so placement sends it no create (#2467,
+	// gateway_root_ready.go). Only the heartbeat: a create that reaches it
+	// is not refused for this.
+	if reason := s.gatewayRootWait(); reason != "" {
+		snap.CanAdmit = false
+		snap.Reasons = append(slices.Clip(snap.Reasons), reason)
+	}
 	snap.OwnershipLeaseFile = s.cfg.EnableCluster && s.cfg.OwnershipLeaseFile != ""
 	if s.cfg.EnableCluster {
 		snap.OwnershipLeaseMS = cluster.OwnershipLease(s.cfg).Milliseconds()
