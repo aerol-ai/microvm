@@ -400,6 +400,8 @@ The cases that are left:
 
 Each held sandbox keeps running and keeps its capacity. Nothing starts,
 moves or deletes it on the cell's word, and a gateway does not route to it.
+The one exception is a sandbox the cell has a record of deleting, below:
+the worker stops it.
 
 1. List them:
 
@@ -424,9 +426,22 @@ moves or deletes it on the cell's word, and a gateway does not route to it.
    The worker also checks each unproven hold again on every reconcile
    pass (`SB_RECONCILE_INTERVAL`, 5 minutes by default). When a strict
    read shows the cell now places this very copy on this worker, the
-   worker ends the hold itself, and the sandbox leaves the list. If the
-   cell has a record that it deleted this sandbox, the hold still waits
-   for you: keep answers `lifetime_deleted`, and delete destroys the copy.
+   worker ends the hold itself, and the sandbox leaves the list.
+
+   If the cell has a record that it deleted this very copy (its exact
+   lifetime), the worker stops the copy on the next pass. A deleted
+   sandbox must not keep running with its credentials and its network.
+   The worker keeps its disk and its hold, and the list shows it with
+   `RUNNING` `no`. Its status reason is `lifetime_deleted`, and a request
+   does not wake it. The stop is an ordinary stop: it does not cut the
+   sandbox's egress or revoke its tokens. The audit log records it as
+   `SYSTEM cluster.lifetime_deleted_stop`. The hold still waits for you:
+   keep answers `lifetime_deleted`, and delete destroys the copy.
+
+   Two kinds of sandbox are not stopped, because a stop would lose their
+   files: a confidential sandbox whose disk key lives only in its guest
+   (no KMS key on the worker), and a pod-mode sandbox. They keep running,
+   and the worker logs a warning on each pass. Decide them first.
 
    The sandbox's own lifetime timer also ends the hold. The owner's
    delete does not reach it: the owner calls a gateway, the gateway routes

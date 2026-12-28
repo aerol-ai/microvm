@@ -2478,7 +2478,7 @@ groups:
           component: cell-generation
         annotations:
           summary: "a worker holds sandboxes the cell cannot prove deleted"
-          description: "{{ $labels.instance }} came back to a remote cell with {{ $value }} sandbox(es) the cell has no placement for and no record of deleting, older than SB_AUDIT_DELETED_GRACE (any age when it is 0). A flat cluster would destroy them; a remote cell holds them: they keep running, but nothing starts, moves or deletes them. Keep or delete each one from aerolvm unplaced list --reason unproven."
+          description: "{{ $labels.instance }} came back to a remote cell with {{ $value }} sandbox(es) the cell has no placement for and no record of deleting, older than SB_AUDIT_DELETED_GRACE (any age when it is 0). A flat cluster would destroy them; a remote cell holds them: they keep running, but nothing starts, moves or deletes them. Once the cell has a record that it deleted one of them, the worker stops it and keeps its disk. Keep or delete each one from aerolvm unplaced list --reason unproven."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#unproven-copies-held-sandboxdunprovencopiesheld"
       # N1 (internal/cluster/delete_proof_await.go): in a remote cell a
       # delete's record waits until the nodes that may hold a copy say it
