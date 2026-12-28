@@ -947,6 +947,11 @@ type placementFSM struct {
 	// this build may start on that state. nil at every other time, so a
 	// snapshot the leader sends later restores as before.
 	bootGuard atomic.Pointer[bootVersionGuard]
+	// pageRowSize measures a placement page row for the byte budget
+	// (measurePageRow). nil, the only production value, is
+	// encodedPlacementSize; a test sets it before any read, to check that
+	// placementPage measures its rows after it releases mu.
+	pageRowSize func(Placement) int
 }
 
 type placementRecovery struct {
@@ -4332,24 +4337,23 @@ func (f *placementFSM) placementPage(req PlacementPageRequest) PlacementPageResp
 		wantShards[shard] = struct{}{}
 	}
 
-	f.mu.RLock()
-	defer f.mu.RUnlock()
+	ids, rows, hasMore := f.copyPageRows(req, shardFilter, allShards, wantShards)
 
-	// Fetch Limit+1 so we can tell an exact-full page from a true last page.
-	peekReq := req
-	peekReq.Limit = req.Limit + 1
-	ids := f.pagePlacementIDsLocked(peekReq, shardFilter, allShards, wantShards)
-	hasMore := len(ids) > req.Limit
-	if hasMore {
-		ids = ids[:req.Limit]
-	}
-	out := make([]Placement, 0, len(ids))
+	// Measure the rows for the byte budget only now, with the read lock
+	// released: the copies cannot change, and the JSON marshal behind each
+	// measure is most of a page's cost, which Raft applies would otherwise
+	// wait out (#1987). The handler already encodes these same copies with
+	// no lock held, so measuring them here adds no new kind of unlocked read.
+	//
+	// out keeps the kept rows in rows' own array: it is written at an index
+	// no greater than the one being read, so no row is overwritten unread.
+	out := rows[:0]
 	var skipped []string
 	budget := placementPageByteBudget
 	trimmed := false
-	for i, id := range ids {
-		row := cloneHotPlacement(f.placements[id])
-		size := encodedPlacementSize(row)
+	for i, row := range rows {
+		id := ids[i]
+		size := f.measurePageRow(row)
 		if size > budget && len(out) == 0 {
 			// One row alone does not fit. Skipping it is the only way the
 			// walk can progress; naming it is what keeps the caller from
@@ -4385,10 +4389,39 @@ func (f *placementFSM) placementPage(req PlacementPageRequest) PlacementPageResp
 	return PlacementPageResponse{Placements: out, NextPageToken: next, Authoritative: true, SkippedSandboxIDs: skipped}
 }
 
+// copyPageRows picks a placement page's ids and copies their hot rows under
+// one hold of the read lock, so every row of the page comes from the same
+// FSM state. hasMore says a row exists past the last id.
+func (f *placementFSM) copyPageRows(req PlacementPageRequest, shardFilter PlacementShardFilter, allShards bool, wantShards map[int]struct{}) (ids []string, rows []Placement, hasMore bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	// Fetch Limit+1 so we can tell an exact-full page from a true last page.
+	peekReq := req
+	peekReq.Limit = req.Limit + 1
+	ids = f.pagePlacementIDsLocked(peekReq, shardFilter, allShards, wantShards)
+	hasMore = len(ids) > req.Limit
+	if hasMore {
+		ids = ids[:req.Limit]
+	}
+	rows = make([]Placement, len(ids))
+	for i, id := range ids {
+		rows[i] = cloneHotPlacement(f.placements[id])
+	}
+	return ids, rows, hasMore
+}
+
 // placementPageByteBudget keeps one page inside the agent's JSON response
 // ceiling (maxControlPlaneJSONResponseBytes) with room for the envelope and
 // for encoders that are less compact than encodedPlacementSize measures.
 const placementPageByteBudget = 12 << 20
+
+// measurePageRow is encodedPlacementSize, unless a test set pageRowSize.
+func (f *placementFSM) measurePageRow(p Placement) int {
+	if f.pageRowSize != nil {
+		return f.pageRowSize(p)
+	}
+	return encodedPlacementSize(p)
+}
 
 // encodedPlacementSize is the row's JSON cost, plus one byte for the comma.
 // Marshalling twice (once here, once in the handler) is the price of a real
