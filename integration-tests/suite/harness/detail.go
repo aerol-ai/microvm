@@ -45,3 +45,37 @@ func ReportDetail(t testing.TB, format string, args ...any) {
 	t.Helper()
 	t.Log(FormatDetailMarker(fmt.Sprintf(format, args...)))
 }
+
+// A case that ran but could not reach a verdict for a reason outside the
+// system under test (the runner's network answers every address on a
+// port, UC-328) is inconclusive, not failed and not "n/a". go test knows
+// only pass, fail and skip, so Inconclusive skips the test and logs a
+// marker that gen reads to put the row down as inconclusive. A test that
+// failed before it is still a failure: go test keeps a test that called
+// Error and then Skip as failed, and gen's fail is sticky.
+
+var inconclusiveMarkerRE = regexp.MustCompile(`ucinconclusive=(.*)$`)
+
+// FormatInconclusiveMarker renders the marker line, flattened to one line.
+func FormatInconclusiveMarker(why string) string {
+	return "ucinconclusive=" + oneLine(why)
+}
+
+// ParseInconclusiveMarker returns the reason a marker line carries.
+func ParseInconclusiveMarker(line string) (string, bool) {
+	m := inconclusiveMarkerRE.FindStringSubmatch(strings.TrimRight(line, "\r\n"))
+	if m == nil {
+		return "", false
+	}
+	why := strings.TrimSpace(m[1])
+	return why, why != ""
+}
+
+// Inconclusive ends the test as inconclusive: it logs the marker, then
+// skips with the same reason, both on one line.
+func Inconclusive(t testing.TB, format string, args ...any) {
+	t.Helper()
+	why := oneLine(fmt.Sprintf(format, args...))
+	t.Log(FormatInconclusiveMarker(why))
+	t.Skip("inconclusive: " + why)
+}

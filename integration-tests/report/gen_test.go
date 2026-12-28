@@ -212,6 +212,43 @@ func TestClassifyAttachesInvariantVerdicts(t *testing.T) {
 	}
 }
 
+// #2497: a case that harness.Inconclusive ended (UC-328 from a network that
+// answers every address on a port) is an inconclusive row with its reason,
+// not a "n/a" skip. A plain skip stays a skip, and a case that failed before
+// it stays a fail.
+func TestClassifyInconclusiveMarker(t *testing.T) {
+	why := "this runner's network answers TCP connects to [192.0.2.1 198.51.100.1] on the same ports: node1 [21]"
+	events := []testEvent{
+		{Action: "output", Test: "TestBankPublicAttackSurface", Output: "    client.go:54: ucid=UC-10\n"},
+		{Action: "output", Test: "TestBankPublicAttackSurface", Output: "    bank_security_test.go:1185: ucinconclusive=" + why + "\n"},
+		{Action: "output", Test: "TestBankPublicAttackSurface", Output: "    bank_security_test.go:1185: inconclusive: " + why + "\n"},
+		{Action: "skip", Test: "TestBankPublicAttackSurface"},
+		{Action: "output", Test: "TestCapSkip", Output: "    client.go:54: ucid=UC-11\n"},
+		{Action: "output", Test: "TestCapSkip", Output: "    client.go:90: scenario lacks capabilities [firecracker]\n"},
+		{Action: "skip", Test: "TestCapSkip"},
+		{Action: "output", Test: "TestFailedFirst", Output: "    client.go:54: ucid=UC-30\n"},
+		{Action: "output", Test: "TestFailedFirst", Output: "    bank_security_test.go:1160: node2 exposes TCP ports beyond web: [9100]\n"},
+		{Action: "output", Test: "TestFailedFirst", Output: "    bank_security_test.go:1185: ucinconclusive=" + why + "\n"},
+		{Action: "fail", Test: "TestFailedFirst"},
+	}
+	by := map[string]Result{}
+	for _, r := range classify(events, reg(), false) {
+		by[r.ID] = r
+	}
+	if r := by["UC-10"]; r.Status != StatusInconclusive || r.Reason != why {
+		t.Errorf("UC-10 = %+v, want inconclusive with reason %q", r, why)
+	}
+	if r := by["UC-11"]; r.Status != StatusSkip {
+		t.Errorf("UC-11 = %+v, want a plain skip", r)
+	}
+	if r := by["UC-30"]; r.Status != StatusFail || !strings.Contains(r.Reason, "exposes TCP ports") || strings.Contains(r.Reason, "ucinconclusive=") {
+		t.Errorf("UC-30 = %+v, want a fail with its finding and not the marker", r)
+	}
+	if s := summarize(classify(events, reg(), false)); s.Inconclusive != 1 || s.Fail != 1 || s.Skip != 1 {
+		t.Errorf("summary %+v, want 1 inconclusive, 1 fail, 1 skip", s)
+	}
+}
+
 func TestClassifyAttachesMeasuredDetail(t *testing.T) {
 	// UC-171 logs its latency as a ucdetail= marker before its assertions,
 	// so the numbers reach the row on a pass (flag-on arm) and on a fail
