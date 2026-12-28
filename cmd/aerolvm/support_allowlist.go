@@ -390,6 +390,9 @@ var supportLinkFamilies = map[string][]string{
 	"aerolvm_cluster_link_aim_misses_total":        nil,
 	"aerolvm_cluster_link_lanes_unconfirmed_total": nil,
 	"aerolvm_cluster_link_servers_unlinked":        nil,
+	// A gateway's round trip to each server (link_rtt.go), in seconds:
+	// the bundle keeps the slowest, not the sum (supportParseMetrics).
+	"aerolvm_cluster_link_rtt_seconds": nil,
 	// On a remote cell's leader: servers without SB_CLUSTER_LINK_LISTEN
 	// (liveness.go). A count.
 	"aerolvm_cluster_link_servers_missing":                  nil,
