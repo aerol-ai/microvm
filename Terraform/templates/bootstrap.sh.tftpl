@@ -53,6 +53,9 @@
 ###############################################################################
 set -euxo pipefail
 exec > >(tee -a /var/log/aerolvm-bootstrap.log) 2>&1
+%{ if early_user_data != "" ~}
+${early_user_data}
+%{ endif ~}
 
 echo "[bootstrap] node=${node_name} role=${role} seed=${is_seed}"
 %{ if blank ~}

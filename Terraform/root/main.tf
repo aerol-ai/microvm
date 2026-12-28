@@ -46,6 +46,8 @@ module "aerolvm" {
   default_with_nvidia_gpu              = var.default_with_nvidia_gpu
   default_with_amd_gpu                 = var.default_with_amd_gpu
   default_idle_timeout_min             = var.default_idle_timeout_min
+  default_early_user_data              = var.default_early_user_data
+  instance_initiated_shutdown_behavior = var.instance_initiated_shutdown_behavior
   firecracker                          = var.firecracker
   deploy_obs                           = var.deploy_obs
   obs_instance_type                    = var.obs_instance_type

@@ -20,6 +20,8 @@ resource "aws_instance" "seed" {
   key_name                    = local.effective_key_name
   iam_instance_profile        = aws_iam_instance_profile.seed.name
   associate_public_ip_address = true
+  # null unless set: no change to an existing node (variables.tf).
+  instance_initiated_shutdown_behavior = var.instance_initiated_shutdown_behavior
 
   root_block_device {
     volume_size           = local.seed_node.volume_size_gb
@@ -183,6 +185,7 @@ resource "aws_instance" "seed" {
     image_build_gc_interval                  = local.cluster_ops.image_build_gc.interval
     image_build_gc_ttl                       = local.cluster_ops.image_build_gc.ttl
     extra_user_data                          = local.seed_node.extra_user_data
+    early_user_data                          = local.seed_node.early_user_data
     sandboxd_env                             = merge(var.extra_sandboxd_env, local.seed_node.sandboxd_env)
     shard_aware_ingress                      = var.shard_aware_ingress
     # Shared S3-backed Caddy cert storage — see local.caddy_storage_s3.
@@ -290,6 +293,8 @@ resource "aws_instance" "joiner" {
   key_name                    = local.effective_key_name
   iam_instance_profile        = aws_iam_instance_profile.joiner.name
   associate_public_ip_address = true
+  # See the seed resource: null unless set.
+  instance_initiated_shutdown_behavior = var.instance_initiated_shutdown_behavior
 
   root_block_device {
     volume_size           = each.value.volume_size_gb
@@ -447,6 +452,7 @@ resource "aws_instance" "joiner" {
     image_build_gc_interval      = local.cluster_ops.image_build_gc.interval
     image_build_gc_ttl           = local.cluster_ops.image_build_gc.ttl
     extra_user_data              = each.value.extra_user_data
+    early_user_data              = each.value.early_user_data
     sandboxd_env                 = merge(var.extra_sandboxd_env, each.value.sandboxd_env)
     shard_aware_ingress          = var.shard_aware_ingress
     # Shared S3-backed Caddy cert storage — see local.caddy_storage_s3.

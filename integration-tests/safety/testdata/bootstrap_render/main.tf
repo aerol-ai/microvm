@@ -121,6 +121,7 @@ locals {
     image_build_gc_interval = "x"
     image_build_gc_ttl = "x"
     extra_user_data = "x"
+    early_user_data = ""
     sandboxd_env           = { SB_ENTERPRISE_MODE = "true", SB_AUDIT_EXPORT_MODE = "file" }
     secret_kms_key_arn     = ""
     secret_kms_strict_boot = true
