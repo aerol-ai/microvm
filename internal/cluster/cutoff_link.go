@@ -104,6 +104,14 @@ type LinkCutoffAnswer struct {
 	// Acked says the named share is no longer counted as issued: the
 	// holder's return committed (or the share expired), so it may forget it.
 	Acked *CutoffShareRef `json:"acked,omitempty"`
+	// IssuePending says this leader proposed a share for the holder that
+	// has not applied yet. Sent only to a holder that holds no share. A
+	// stopping holder syncs on until the share comes and is handed back,
+	// or the leader stops saying it (#2157). It is the leader's memory, not
+	// the FSM's: a new leader does not know of an issue the old one
+	// proposed, so after a leader change in that window the share is
+	// handed back by the drain's sync loop, or expires.
+	IssuePending bool `json:"issue_pending,omitempty"`
 }
 
 // LinkCutoffShare is a share as the leader hands it out: the FSM's share,
@@ -111,9 +119,13 @@ type LinkCutoffAnswer struct {
 // paused, and the grant's life.
 type LinkCutoffShare struct {
 	CutoffShare
-	Generation  string `json:"generation"`
-	Paused      bool   `json:"paused,omitempty"`
-	LifeSeconds int    `json:"life_seconds"`
+	Generation string `json:"generation"`
+	Paused     bool   `json:"paused,omitempty"`
+	// LifeSeconds is the grant's life. 0 means the grant was deleted: the
+	// leader sends no life then, and the holder keeps the lowest life it
+	// was told (takeShareLocked). Whatever spends from a share must read 0
+	// as "spend nothing", never as "no limit" (#2157).
+	LifeSeconds int `json:"life_seconds"`
 }
 
 // CutoffShareRef names one holder's share. share_seq only goes up per
