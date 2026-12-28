@@ -45,6 +45,56 @@ func linkTestTLS(t *testing.T, roles map[string]string) map[string]*ClusterTLS {
 // tests that start a real Cluster or Agent.
 func linkTestTLSDirs(t *testing.T, roles map[string]string) map[string]string {
 	t.Helper()
+	dirs, _ := linkTestTLSDirsCA(t, roles)
+	return dirs
+}
+
+// linkTestCA is the CA linkTestTLSDirsCA signs with, so a test can renew a
+// node's certificate (linkTestCA.renew).
+type linkTestCA struct {
+	cert   *x509.Certificate
+	key    *rsa.PrivateKey
+	serial int64
+}
+
+// renew writes a new node certificate for id into dir, for key, the way a
+// renewal replaces node.crt and node.key: each file by a rename, so the
+// node's next handshake reloads them (certificateForHandshake).
+func (ca *linkTestCA) renew(t *testing.T, dir, id, role string, key *rsa.PrivateKey) {
+	t.Helper()
+	ca.serial++
+	names := []string{clusterServerName, "node:" + id}
+	if role != "" {
+		names = append(names, "role:"+role)
+	}
+	leaf := &x509.Certificate{
+		SerialNumber: big.NewInt(ca.serial), Subject: pkix.Name{CommonName: id},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		DNSNames:    names,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		tlsNodeKeyFile:  pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}),
+		tlsNodeCertFile: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+	} {
+		tmp := filepath.Join(dir, name+".new")
+		if err := os.WriteFile(tmp, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// linkTestTLSDirsCA is linkTestTLSDirs, and the CA that signed the certs.
+func linkTestTLSDirsCA(t *testing.T, roles map[string]string) (map[string]string, *linkTestCA) {
+	t.Helper()
 	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +148,7 @@ func linkTestTLSDirs(t *testing.T, roles map[string]string) map[string]string {
 		}
 		out[id] = dir
 	}
-	return out
+	return out, &linkTestCA{cert: caCert, key: caKey, serial: 1000}
 }
 
 // echoHandler accepts every stream and echoes it back, prefixed with the
