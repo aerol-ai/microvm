@@ -200,6 +200,7 @@ func clientLeavesAtTheRuntime(t *testing.T, env *testEnv) (context.Context, cont
 func TestSnapshotRequestCancelled(t *testing.T) {
 	env := newTestEnv(t)
 	devbox := env.mustCreate(t, "")
+	commits := env.snapshotCommits()
 	for _, action := range []string{"snapshot_disk", "snapshot_disk_async"} {
 		// Snapshots hold one service-wide lock, so each action gets its own
 		// block, released after the client leaves: the next action's
@@ -218,6 +219,12 @@ func TestSnapshotRequestCancelled(t *testing.T) {
 		if rr.Body.Len() != 0 {
 			t.Fatalf("%s wrote after the client left: %s", action, rr.Body.String())
 		}
+		// The snapshot is not the request's: the client left while it
+		// waited in the runtime, and once released it still commits. On
+		// the request's own context the runtime would end it with
+		// "context canceled" and nothing would commit.
+		commits++
+		waitFor(t, action+" to commit after the client left", func() bool { return env.snapshotCommits() == commits })
 	}
 	expectStatus(t, env.do(t, http.MethodPost, "/sb-missing/snapshot_disk_async", `{}`, nil), http.StatusNotFound)
 }
