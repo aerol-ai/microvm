@@ -236,7 +236,22 @@ Per-node fields:
 | `with_amd_gpu`      | `var.default_with_amd_gpu`       | adds `--with-amd-gpu` (x86_64 only)              |
 | `idle_timeout_min`  | `var.default_idle_timeout_min`   | sandbox auto-stop minutes; 0 disables            |
 | `extra_user_data`   | `""`                             | shell, appended to bootstrap                     |
+| `early_user_data`   | `var.default_early_user_data`    | shell, run first in bootstrap (see below)        |
 | `tags`              | `{}`                             |                                                  |
+
+**Early user data and the shutdown behavior.** `extra_user_data` runs last,
+after `install.sh` and the `sandboxd` restart, and the bootstrap stops at
+the first error. So a line there that must always run, such as a cost
+guard (`shutdown -h +<minutes>`), does not run on a node whose bootstrap
+fails early. `early_user_data` (and `default_early_user_data` for every
+node) runs first: right after the bootstrap starts its log, before
+anything that can fail, on blank nodes too. Empty, it renders the same
+user data as before, so no node is replaced.
+`instance_initiated_shutdown_behavior` says what a node does when its own
+OS shuts down: `stop` or `terminate`. The default, `null`, leaves AWS's
+default (`stop`) and plans no change. The integration harness sets both:
+a guard at the scenario's `ttl`, and `terminate`, so a node whose guard
+fires is gone, not stopped with its volume.
 
 **Ingress proxy routing.** An expose or a destroy writes nothing to Caddy, so
 it never reloads Caddy and drops new connections
