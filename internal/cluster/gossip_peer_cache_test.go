@@ -231,7 +231,7 @@ func TestRestartedSeedRejoinsAfterEviction(t *testing.T) {
 	}
 	guardClusterConfig(t, &seed.cfg)
 	waitForLeader(t, seed, 10*time.Second)
-	seedGossip := seed.gossip.ml.LocalNode().Address()
+	seedGossip := seed.gossip.selfGossipAddr
 
 	n2, close2 := newTestClusterWithCfg(t, "n2", false, []string{seedGossip}, func(c *config.Config) {
 		c.ClusterDeadOwnerGrace = 200 * time.Millisecond

@@ -99,6 +99,7 @@ When the idle timer runs out, the sandbox stops. Its public routes stay in place
 | Topic | What happens |
 |---|---|
 | What stops it | The `stopIfIdleFor` timer. A stop caused by another lifecycle timer, or by the sandbox exiting on its own, also leaves it ready to wake. |
+| What keeps it awake | Commands, file reads and writes, terminal and SSH sessions, and traffic to its public ports. On a server with direct routes on, any open TCP connection also counts, even when no data moves. See [Open connections keep a sandbox awake](#open-connections-keep-a-sandbox-awake). |
 | A stop you make yourself | Turns wake off. The sandbox stays down until you start it. See [Take a sandbox out of service](#take-a-sandbox-out-of-service). |
 | Wake-up time | From a few hundred milliseconds to a few seconds. Most of it is the container starting. |
 | Wake-up limit | 15 seconds. After that, the server answers `503` with `Retry-After: 2` (try again in 2 seconds). |
@@ -174,6 +175,33 @@ A manual stop is easy to forget. If a serverless sandbox stops answering, check 
 | `SB_HTTP_WAKE_MAX_BUFFER` | The most request body, in bytes, the server holds while a sandbox wakes. | `8388608` (8 MiB) |
 
 Inside the server, a sandbox that may wake is marked `wake_armed` in its database row. A manual stop clears the mark; a lifecycle stop sets it.
+
+### Open connections keep a sandbox awake
+
+Two settings send traffic for an awake sandbox straight to it, past `sandboxd`: `SB_HTTP_WAKE_DIRECT_BYPASS_ENABLED` for HTTP ports and `SB_L4_WAKE_DIRECT_BYPASS_ENABLED` for TCP and TLS ports. Both are `false` by default and still in testing. With either one on, `sandboxd` no longer sees each request. So every `SB_NETSTATS_POLL_INTERVAL` (default `10s`) it checks each sandbox's network use instead.
+
+The sandbox counts as active in that check when:
+
+- data went in or out since the last check, or
+- the sandbox has at least one open TCP connection, even if no data moved.
+
+The second rule keeps a quiet but live connection, such as an idle database session, from being cut by the idle timer. It covers every open connection: ones the sandbox opened to other services, and ones between two programs inside the sandbox. So a sandbox that always holds a connection open never reaches `stopIfIdleFor` or `destroyIfIdleFor`. The age timers, such as `stopAtAge`, still apply. Common examples:
+
+- a database or Redis client that keeps a pool of connections,
+- a bot with a websocket to another service,
+- an MQTT subscription,
+- an HTTP client that long-polls.
+
+Two metrics show how many sandboxes stay awake only because of an open connection:
+
+| Metric | What it shows |
+|---|---|
+| `aerolvm_netstats_active_tcp_floor_total` | A counter. It goes up by one for each sandbox, at each check, that moved no data but had an open TCP connection. |
+| `aerolvm_netstats_active_tcp_floor_last` | How many sandboxes the last check counted as active only because of an open connection. |
+
+Both stay at `0` while both settings are off. Then an open connection by itself does not keep a sandbox awake.
+
+If a sandbox stays up longer than you expect, look for a connection it keeps open. Close the connection when the work is done, or stop the sandbox yourself.
 
 ## Next steps
 

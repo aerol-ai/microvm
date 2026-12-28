@@ -2704,6 +2704,16 @@ Resources:
                       "token the console showed you. Leave all five empty for a stack that "
                       "runs its own orchestrator." % (", ".join(missing), "is" if len(missing) == 1 else "are"))
                   return
+              was = (old.get("EnrollUrl") or "").rstrip("/")
+              if ctx["running"] is not None and was and p["EnrollUrl"].rstrip("/") != was:
+                  # The cell sends its enrollment token to EnrollUrl, and a cell
+                  # belongs to the Aerol service it enrolled with. An update that
+                  # re-points it would send a token meant for one service to
+                  # another, or, once the cell is linked, point at a service it
+                  # does not belong to (#2165). A trailing slash is no change.
+                  bad("EnrollUrl cannot change on a running managed stack: the cell enrolls with %s. Set it "
+                      "back. To move the cell to another Aerol service, make a new stack from the Aerol "
+                      "console's launch link." % old["EnrollUrl"])
               if not unchanged(p, old, ctx, "ApiUrl", "JoinUrl", "LinkEndpoints", "EnrollUrl"):
                   for name in ("ApiUrl", "JoinUrl", "EnrollUrl"):
                       if not https_address(p[name]):

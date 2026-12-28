@@ -77,17 +77,23 @@ func TestStampForwardCaller(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/v1/sandboxes/sb-1", bytes.NewReader(nil)).WithContext(ctx)
 		req.Header.Set("Authorization", "Bearer token")
 		req.Header.Set("X-API-KEY", "token")
+		req.Header.Set("Sec-WebSocket-Protocol", "sandbox.bearer, token")
 		req.Header.Set(HeaderCaller, CallerNode)
 		return req
 	}
+	// A local tool's token means nothing on the peer, in the WebSocket
+	// subprotocol too: the peer reads a bearer before the node marker, so
+	// a token left there was refused (#1946 item 1).
 	local := mk(ContextWithLocalCaller(context.Background()))
 	StampForward(local, controlplane.OperatorAccess())
-	if local.Header.Get("Authorization") != "" || local.Header.Get("X-API-KEY") != "" || local.Header.Get(HeaderCaller) != CallerNode {
+	if local.Header.Get("Authorization") != "" || local.Header.Get("X-API-KEY") != "" || local.Header.Get(HeaderCaller) != CallerNode ||
+		local.Header.Get("Sec-WebSocket-Protocol") != "sandbox.bearer" {
 		t.Fatalf("local caller forward = %v", local.Header)
 	}
 	user := mk(context.Background())
 	StampForward(user, controlplane.OperatorAccess())
-	if user.Header.Get("Authorization") != "Bearer token" || user.Header.Get(HeaderCaller) != "" {
+	if user.Header.Get("Authorization") != "Bearer token" || user.Header.Get(HeaderCaller) != "" ||
+		user.Header.Get("Sec-WebSocket-Protocol") != "sandbox.bearer, token" {
 		t.Fatalf("user forward = %v", user.Header)
 	}
 }

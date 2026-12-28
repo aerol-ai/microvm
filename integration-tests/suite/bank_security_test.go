@@ -1078,7 +1078,10 @@ func TestBankProcessIsolation(t *testing.T) {
 // on its public address; only web, the per-sandbox SSH gateway, the L4
 // exposure pool and the admin-scoped ports may answer — never Raft, gossip,
 // Caddy's admin or a metrics port. AEROL_BANK_FULL_PORT_SCAN=1 adds a full
-// 1-65535 scan of one node per role (heavy: run it on one scenario).
+// 1-65535 scan of one node per role (heavy: run it on one scenario). A port
+// the runner's own network answers for addresses that route nowhere
+// (harness.NowhereAddrs) proves nothing either way: if no other check
+// fails, such a port makes the case inconclusive, not failed.
 func TestBankPublicAttackSurface(t *testing.T) {
 	harness.Require(t, sc, "UC-328")
 	targets := harness.LoadIntegrationTargets()
@@ -1124,6 +1127,22 @@ func TestBankPublicAttackSurface(t *testing.T) {
 		open, exhausted := bankScanTCP(n.PublicIP, ports, 128, 1500*time.Millisecond)
 		results[i] = result{node: n, open: open, exhausted: exhausted}
 	}
+	// Some runner networks answer a connect on a port for every address
+	// (#2497: a mobile carrier on 21). The ports any node showed open are
+	// dialed on addresses that route nowhere: an answer there is the
+	// network's, so on that port the scan proves nothing either way.
+	var anyOpen []int
+	for _, r := range results {
+		anyOpen = append(anyOpen, r.open...)
+	}
+	byNetwork, exhausted := harness.NetworkAnswered(anyOpen, func(host string, ports []int) ([]int, bool) {
+		return bankScanTCP(host, ports, 128, 1500*time.Millisecond)
+	})
+	if exhausted {
+		t.Fatalf("the scanner ran out of file descriptors on the addresses that route nowhere; raise ulimit -n and rerun")
+	}
+	allowed := func(p int) bool { return public[p] || (p >= l4Lo && p <= l4Hi) || admin[p] }
+	var unproven []string
 	for _, r := range results {
 		if r.node.Name == "" {
 			continue
@@ -1131,19 +1150,19 @@ func TestBankPublicAttackSurface(t *testing.T) {
 		if r.exhausted {
 			t.Fatalf("%s: the scanner ran out of file descriptors; raise ulimit -n and rerun", r.node.Name)
 		}
-		var unexpected, adminOpen []int
+		var adminOpen []int
 		for _, p := range r.open {
-			switch {
-			case public[p] || (p >= l4Lo && p <= l4Hi):
-			case admin[p]:
+			if admin[p] {
 				adminOpen = append(adminOpen, p)
-			default:
-				unexpected = append(unexpected, p)
 			}
 		}
-		t.Logf("%s (%s) open TCP ports: %v (admin-scoped: %v)", r.node.Name, r.node.PublicIP, r.open, adminOpen)
-		if len(unexpected) > 0 {
-			t.Errorf("%s exposes TCP ports beyond web, the SSH gateway, the L4 pool and the admin ports: %v", r.node.Name, unexpected)
+		v := harness.JudgePortScan(r.open, allowed, byNetwork)
+		t.Logf("%s (%s) open TCP ports: %v (admin-scoped: %v; this network answers on %v for every address)", r.node.Name, r.node.PublicIP, r.open, adminOpen, v.Unproven)
+		if len(v.Unexpected) > 0 {
+			t.Errorf("%s exposes TCP ports beyond web, the SSH gateway, the L4 pool and the admin ports: %v", r.node.Name, v.Unexpected)
+		}
+		if len(v.Unproven) > 0 {
+			unproven = append(unproven, fmt.Sprintf("%s %v", r.node.Name, v.Unproven))
 		}
 	}
 	// The admin ports must be scoped to admin addresses, not the internet.
@@ -1162,6 +1181,10 @@ func TestBankPublicAttackSurface(t *testing.T) {
 			}
 		}
 		break // one node: every node shares the node security group
+	}
+	// Last, so every other check above still runs and can still fail.
+	if len(unproven) > 0 {
+		harness.Inconclusive(t, "this runner's network answers TCP connects to %v on the same ports, addresses that route nowhere, so the scan cannot tell whether these nodes listen there: %s. Run UC-328 from another network", harness.NowhereAddrs, strings.Join(unproven, "; "))
 	}
 }
 

@@ -39,7 +39,7 @@ func TestFollowerForwardApplyInternalChannel(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-int-fwd", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-int-fwd", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 	waitForLeader(t, follower, 30*time.Second)
@@ -115,7 +115,7 @@ func TestForwardApplyLeaderAPIURLMissing(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-missing-url", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-missing-url", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 	waitForLeader(t, follower, 10*time.Second)
@@ -454,7 +454,7 @@ func TestHandleMemberJoinIdempotentOnVoter(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-join-idem", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-join-idem", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 
@@ -509,7 +509,7 @@ func TestNewAgentJoinsGossipWithoutRaft(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 
 	agent, cleanupAgent := newTestAgentWithRole(t, "wkr-agent-join", config.NodeRoleWorker,
-		[]string{leader.gossip.ml.LocalNode().Address()})
+		[]string{leader.gossip.selfGossipAddr})
 	defer cleanupAgent()
 	waitForGossipMember(t, leader, agent.SelfNodeID(), 10*time.Second)
 	agent.AttachInternalHandler(http.NotFoundHandler())
@@ -789,7 +789,7 @@ func TestNewAgentWithTLSInternalServer(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 
 	agent, cleanupAgent := newTestAgentWithTLS(t, "wkr-tls", config.NodeRoleWorker,
-		[]string{leader.gossip.ml.LocalNode().Address()})
+		[]string{leader.gossip.selfGossipAddr})
 	defer cleanupAgent()
 	if agent.internalClient == nil || agent.internalURL == "" || agent.internalServer == nil {
 		t.Fatalf("tls agent missing internal wiring")
@@ -984,7 +984,7 @@ func TestFollowerForwardApplyNodeBoundTLSInternalChannel(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestClusterWithTLSDir(t, "fol-tls-fwd", false, []string{leader.gossip.ml.LocalNode().Address()}, dirs["fol-tls-fwd"])
+	follower, cleanupFollower := newTestClusterWithTLSDir(t, "fol-tls-fwd", false, []string{leader.gossip.selfGossipAddr}, dirs["fol-tls-fwd"])
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 
@@ -1054,7 +1054,7 @@ func TestHandleMemberJoinWaitsForRaftAddrThenPromotes(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-join-addr", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-join-addr", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 
 	leader.gossip.memberIndex.upsert(Member{NodeID: follower.nodeID, Alive: true, Role: config.NodeRoleServer})
@@ -1080,7 +1080,7 @@ func TestClusterRefreshCapacityLeases(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 
 	worker, cleanupWorker := newTestAgentWithRole(t, "wkr-cap-refresh", config.NodeRoleWorker,
-		[]string{leader.gossip.ml.LocalNode().Address()})
+		[]string{leader.gossip.selfGossipAddr})
 	defer cleanupWorker()
 	waitForGossipMember(t, leader, worker.SelfNodeID(), 10*time.Second)
 

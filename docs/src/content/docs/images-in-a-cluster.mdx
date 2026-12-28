@@ -1,0 +1,238 @@
+---
+title: Images in a cluster
+description: "How each server in a cluster gets the image a sandbox starts from, and how to share an image you built."
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+In a cluster, each server downloads the images it needs by itself. AerolVM does not run a registry for you, and servers do not copy images to each other. So keep your images in a registry that every server can reach. A registry is a server that stores images, like Docker Hub, Amazon ECR, Google Artifact Registry, GitHub's `ghcr.io` or Harbor.
+
+Some images start out on one server only: an image you build with `buildImage`, and a snapshot. This page shows which servers can start which images, and how to share an image you built.
+
+## Which servers can start an image
+
+| What you pass as `image` | Where it is | Which servers can start it | Works with `recreate` failover |
+|---|---|---|---|
+| A registry image, like `python:3.12-slim` or `ghcr.io/your-org/app:1.4` | Your registry | Any server. Each one downloads it the first time. | Yes |
+| The `pushed` name that `buildImage` returns when you [push the build](#share-an-image-you-built) | Your registry | Any server | Yes |
+| The `image` name that `buildImage` returns | The server that built it | [Only that server](#images-that-stay-on-one-server) | No |
+| A [snapshot](/images-and-snapshots/#snapshots) | The server that saved it | Only that server, unless the cluster [pushes snapshots](#snapshots-in-a-cluster) | Only once pushed |
+
+`recreate` failover (`failover.policy` set to `recreate`) rebuilds a sandbox on another server when its server dies. A create that asks for it with a one-server image is refused, because no other server could start it. See [Durability and failover](/durability/).
+
+## Share an image you built
+
+`buildImage` builds a Dockerfile on one server. Give it a `push` block, and that server also pushes the result to your registry. The answer then has two names: `image`, the copy on that server, and `pushed`, the copy in your registry. Start sandboxes from `pushed`, and any server can run them.
+
+Your login is used only for this one push. The server does not store it. To start sandboxes from a private registry, pass the login again in `registry` when you create, as in [Use an image from a private registry](/images-and-snapshots/#use-an-image-from-a-private-registry).
+
+<Tabs syncKey="lang">
+  <TabItem label="TypeScript">
+    ```ts
+    import { Image } from "@aerol-ai/aerolvm-sdk";
+    import { readFile } from "node:fs/promises";
+
+    const dockerfile = await readFile("Dockerfile", "utf8");
+    const login = {
+      server: "ghcr.io",
+      username: "your-user",
+      password: process.env.GHCR_TOKEN!,
+    };
+
+    const { pushed } = await client.buildImage(Image.fromDockerfile(dockerfile), {
+      push: { registry: "ghcr.io/your-org/app", tag: "1.4", ...login },
+    });
+
+    const sandbox = await client.create({ image: pushed!, registry: login });
+    ```
+  </TabItem>
+  <TabItem label="Python">
+    ```python
+    import os
+    from microvm import Image
+
+    login = {
+        "server": "ghcr.io",
+        "username": "your-user",
+        "password": os.environ["GHCR_TOKEN"],
+    }
+
+    with open("Dockerfile", encoding="utf-8") as f:
+        result = client.build_image_with_push(
+            Image.from_dockerfile(f.read()),
+            push={"registry": "ghcr.io/your-org/app", "tag": "1.4", **login},
+        )
+
+    sandbox = client.create(image=result.pushed, registry=login)
+    ```
+  </TabItem>
+  <TabItem label="Go">
+    ```go
+    dockerfile, err := os.ReadFile("Dockerfile")
+    if err != nil {
+        log.Fatal(err)
+    }
+    login := sdktypes.RegistryAuth{
+        Server:   "ghcr.io",
+        Username: "your-user",
+        Password: os.Getenv("GHCR_TOKEN"),
+    }
+
+    result, err := client.BuildImageWithOptions(ctx, microvm.FromDockerfile(string(dockerfile)),
+        sdktypes.BuildImageOptions{Push: &sdktypes.BuildImagePushOptions{
+            Registry: "ghcr.io/your-org/app",
+            Tag:      "1.4",
+            Server:   login.Server,
+            Username: login.Username,
+            Password: login.Password,
+        }})
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    sandbox, err := client.Create(ctx, sdktypes.CreateSandboxOptions{
+        Image:    result.Pushed,
+        Registry: &login,
+    })
+    ```
+  </TabItem>
+  <TabItem label="Rust">
+    ```rust
+    use aerolvm_sdk::{BuildImageOptions, BuildImagePushOptions, Image, RegistryAuth};
+
+    let dockerfile = std::fs::read_to_string("Dockerfile").expect("read Dockerfile");
+    let password = std::env::var("GHCR_TOKEN").unwrap();
+
+    let result = client.build_image_with_options(
+        &Image::from_dockerfile(&dockerfile),
+        &BuildImageOptions {
+            push: Some(BuildImagePushOptions {
+                registry: "ghcr.io/your-org/app".into(),
+                tag: Some("1.4".into()),
+                server: Some("ghcr.io".into()),
+                username: "your-user".into(),
+                password: password.clone(),
+            }),
+        },
+    )?;
+
+    let sandbox = client.create(CreateOptions {
+        image: result.pushed.expect("the build was pushed"),
+        registry: Some(RegistryAuth {
+            server: "ghcr.io".into(),
+            username: "your-user".into(),
+            password,
+        }),
+        ..Default::default()
+    })?;
+    ```
+  </TabItem>
+  <TabItem label="Java">
+    ```java
+    String dockerfile = Files.readString(Path.of("Dockerfile"));
+    String token = System.getenv("GHCR_TOKEN");
+
+    BuildImageResult result = client.buildImage(Image.fromDockerfile(dockerfile),
+        new BuildImageOptions().setPush(new BuildImagePushOptions()
+            .setRegistry("ghcr.io/your-org/app")
+            .setTag("1.4")
+            .setServer("ghcr.io")
+            .setUsername("your-user")
+            .setPassword(token)));
+
+    Sandbox sandbox = client.create(new CreateOptions()
+        .setImage(result.pushed)
+        .setRegistry(new RegistryAuth()
+            .setServer("ghcr.io")
+            .setUsername("your-user")
+            .setPassword(token)));
+    ```
+  </TabItem>
+</Tabs>
+
+- **`registry` is the repository, without a tag.** Put the tag in `tag`. Without one, the server pushes `latest`.
+- **You can also push from outside.** Build and push with your own tools, such as `docker push` in your CI. Then pass that name as `image`. AerolVM does not care how the image got into the registry.
+
+## How a server downloads an image
+
+- **Once per server.** The first sandbox on a server that needs an image downloads it. Later sandboxes on that server use the copy.
+- **Shared downloads.** When several creates on one server need the same image at once, the server downloads it once. The creates all wait for that one download.
+- **Every server pays once.** Servers do not share their copies. If 50 servers start sandboxes from a 2 GB image, your registry sends it 50 times.
+- **Unused images are removed.** About 24 hours after the last sandbox using an image is deleted, the server removes its copy. The next create there downloads it again. An operator can [keep some images](#for-server-operators).
+- **A tag can move.** Two servers that download `app:1.4` a day apart get different images if someone moved the tag in between. Name the image by its digest to get the same image on every server. See [Pin an image to one exact version](/images-and-snapshots/#pin-an-image-to-one-exact-version).
+
+### Make the first create faster
+
+- **Keep images small.** Download time grows with the image size.
+- **Use a registry close to your servers,** such as one in the same cloud region.
+- **Put a pull-through cache in front of a public registry.** Harbor's proxy cache and the open-source `registry` image in proxy mode both work. Name your images by the cache's address, for example `harbor.example.com/dockerhub/library/python:3.12-slim`. Each server then downloads from the cache inside your network, and the public registry sees one download. If you use a [create policy](/enterprise/create-policy/), allow the cache's address.
+- **Warm the image on every server.** If the operator turned on [warm pools](/warm-pools/), add an entry for the image. Every server with a warm pool then keeps ready sandboxes from it, so each one downloads the image ahead of time.
+
+## Images that stay on one server
+
+`buildImage` without `push` leaves the image on the server that built it. The name it returns says which server that is. In a cluster:
+
+- **A create from it goes to that server,** whichever server you call.
+- **If that server has no room or is being drained,** the create fails with `503`. Try again later.
+- **If that server is down or left the cluster,** the create fails with `503` and the code `artifact_node_unavailable`. If the server does not come back, build the image again. The new build may land on another server.
+- **It is removed when unused.** A built image that no sandbox uses is removed once it is 24 hours old. Building the same Dockerfile again makes it again.
+- **`recreate` failover and warm pools refuse it.** No other server could start it.
+
+This is fine for short tests, or for an image that should not leave that server. For anything you start more than once, push it to your registry.
+
+### Snapshots in a cluster
+
+A snapshot is saved on the server that made it. You can start sandboxes from it by calling any server: the create goes to the server that holds it. See [Snapshots](/images-and-snapshots/#snapshots).
+
+An operator can also turn on snapshot push (`SB_SNAPSHOT_PUSH_ENABLED`). Then the cluster copies each new snapshot to its [AOCR registry](#the-aocr-host-setting) in the background. Once that copy is done, any server can start the snapshot, and `recreate` failover works with it. `createSnapshot` does not wait for the copy.
+
+The server tracks a push state for each snapshot (`push_state` in the API, `PushState` in the Go SDK):
+
+| Push state | What it means |
+|---|---|
+| `active` | No push was needed, or the push finished. |
+| `pending`, `pushing` | Waiting for, or in, the background job. |
+| `error` | The last push failed. `push_error` says why, and the job tries again next run. |
+
+A failed push does no harm: the snapshot still works on the server that made it. Snapshots made before the operator turned the feature on stay `active`. The server does not push them after the fact.
+
+## For server operators
+
+On one machine, set these in `/etc/sandboxd/sandboxd.env` and restart `sandboxd`. On a cluster built from `config/cluster.yml`, set the key shown, then run `configure-ops.yml`. On Kubernetes, put them in `worker.extraEnv` (see [Helm values](/kubernetes/values/)).
+
+The download settings work on container servers, both Docker and containerd.
+
+| Setting | In `config/cluster.yml` | What it does | Default |
+|---|---|---|---|
+| `SB_IMAGE_PULL_MAX_CONCURRENT` | `image_pull.max_concurrent` | How many different images one server downloads at the same time. `0` means no limit. Creates for the same image and login always share one download. | `4` |
+| `SB_IMAGE_PULL_FAILURE_BACKOFF` | `image_pull.failure_backoff` | After a download fails, how long the server waits before it tries that image again. A create for the image in that time fails at once, and its error names the first failure. | `30s` |
+| `SB_IMAGE_BUILD_GC_ENABLED` | `image_build_gc.enabled` | Remove unused images: built images, and the images of deleted sandboxes. `false` keeps every image. | `true` |
+| `SB_IMAGE_BUILD_GC_TTL` | `image_build_gc.ttl` | How long an unused image stays before it is removed. | `24h` |
+| `SB_IMAGE_GC_WHITELIST` | `image_gc.whitelist` | Images never to remove, separated by commas. Each entry is an exact name (`python:3.12-slim`), a name with no tag to match every tag (`python`), or a prefix that ends in `/` (`ghcr.io/your-org/`). | Empty |
+| `SB_IMAGE_DISTRIBUTION_AOCR_HOST` | None. Set it in `sandboxd.env`. | The address of the AOCR registry. See below. | `aocr.aerol.ai` |
+| `SB_SNAPSHOT_PUSH_ENABLED` | `mirror.snapshot_push_enabled` | Copy each new snapshot to AOCR, as described in [Snapshots in a cluster](#snapshots-in-a-cluster). Needs `SB_AUTO_IMPORT_CLUSTER_ID` and `SB_AUTO_IMPORT_CLUSTER_PAT_PATH`. | `false` |
+
+### The AOCR host setting
+
+AOCR is the Aerol OCI Registry, Aerol's own image registry. `SB_IMAGE_DISTRIBUTION_AOCR_HOST` tells the server its address.
+
+What it does:
+
+- **It labels images.** The server records where each image comes from, in the `image_distribution_mode` field of a snapshot or create. An image on this host is `aocr`. Another registry image is `external_registry`. A build or snapshot that is on one server only is `local_only`.
+- **It names the cluster's own registry,** when `SB_MIRROR_PUSH_HOST` is empty. The cluster then keeps its own copies on this host: pushed snapshots, pushed Firecracker templates, and imported private images (`SB_AUTO_IMPORT_ENABLED`).
+- **It gets the cluster's token.** With `SB_AUTO_IMPORT_CLUSTER_ID` and `SB_AUTO_IMPORT_CLUSTER_PAT_PATH` set, servers sign in to this host with the cluster's token to download those copies.
+
+What it does not do:
+
+- It does not run a registry or a cache on your servers.
+- It does not copy images to your servers ahead of time.
+- It does not change how other images download. An image of your own on this host downloads like any registry image, with the login you pass in `registry`.
+
+If you do not use AOCR, you can leave this setting as it is.
+
+## Next steps
+
+- [Images and snapshots](/images-and-snapshots/): start from an image, pin a digest, and save snapshots.
+- [Durability and failover](/durability/): rebuild sandboxes when a server dies.
+- [Warm pools](/warm-pools/): keep ready sandboxes for the images you use most.
+- [Create policy](/enterprise/create-policy/): limit which registries sandboxes may start from.

@@ -487,6 +487,7 @@ func (s *Service) shouldArmWake(sandbox *models.Sandbox, mode stopMode) bool {
 // even though the DB looks correct.
 //
 // Reconstruction is a no-op unless ALL of:
+//   - the row's status reason is not lifetime_deleted
 //   - cfg.EnableServerless is on
 //   - sandbox is Lifecycle.Serverless
 //   - sandbox is in Stopped status
@@ -518,6 +519,12 @@ func (s *Service) ReconstructWakeArmedIfNeeded(ctx context.Context, sandbox *mod
 				sandbox.WakeArmed = false
 			}
 		}
+		return
+	}
+	// A held copy whose lifetime the cell deleted was stopped so that it
+	// cannot act (unproven_hold_stop.go): traffic must not start it again
+	// before the admin decides.
+	if sandbox.StatusReason == statusReasonLifetimeDeleted {
 		return
 	}
 	if !s.cfg.EnableServerless {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -256,5 +257,63 @@ func TestGatewayKeysWriteOverRealMTLS(t *testing.T) {
 	}
 	if code, err := post(nodeCert(cellA, "gw-1", cluster.JoinRoleIngress)); err != nil || code != http.StatusOK || stub.writes != 1 {
 		t.Fatalf("this cell's gateway = %d %v (%d writes)", code, err, stub.writes)
+	}
+}
+
+// TestGatewayKeysFeedNotModified (#2104): a read that names the tag of the
+// record this server holds gets a 304 with no body; no tag, another
+// record's tag, or one that is not a tag gets the record. A server cut
+// off from the leader answers 503 before it looks at the tag. The record
+// is a signer gateway's real one, so the log shows what a steady read
+// costs before and after.
+func TestGatewayKeysFeedNotModified(t *testing.T) {
+	rr := httptest.NewRecorder()
+	signerGatewayHandlers(t, true).clusterInternalGatewayKeys(rr, asRolePeer(httptest.NewRequest(http.MethodGet, cluster.PublicInternalGatewayKeysPath, nil), "wkr-1", cluster.JoinRoleWorker))
+	var signed cluster.GatewayKeysAnswer
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &signed) != nil || len(signed.Entries) == 0 {
+		t.Fatalf("a signer gateway's entries = %d %s", rr.Code, rr.Body.String())
+	}
+	stub := newGatewayKeysStub()
+	stub.rec = signed.GatewayKeys
+	h := newOwnedRecoveryHandlers(t, stub)
+	get := func(tag string) *httptest.ResponseRecorder {
+		path := cluster.PublicInternalGatewayKeysPath
+		if tag != "" {
+			path += "?" + url.Values{cluster.GatewayKeysTagParam: {tag}}.Encode()
+		}
+		rr := httptest.NewRecorder()
+		h.clusterInternalGatewayKeys(rr, asRolePeer(httptest.NewRequest(http.MethodGet, path, nil), "wkr-1", cluster.JoinRoleWorker))
+		return rr
+	}
+	held := cluster.GatewayKeysTag(stub.rec)
+	other := cluster.GatewayKeysTag(cluster.GatewayKeys{Generation: stub.rec.Generation, Entries: stub.rec.Entries[:1]})
+	for _, tc := range []struct {
+		name, tag string
+		code      int
+	}{
+		{"no tag", "", http.StatusOK},
+		{"the record's tag", held, http.StatusNotModified},
+		{"another record's tag", other, http.StatusOK},
+		{"not a tag", "x", http.StatusOK},
+	} {
+		rr := get(tc.tag)
+		if rr.Code != tc.code {
+			t.Fatalf("%s = %d %s, want %d", tc.name, rr.Code, rr.Body.String(), tc.code)
+		}
+		if tc.code == http.StatusNotModified {
+			if rr.Body.Len() != 0 {
+				t.Fatalf("%s: a 304 with a body: %s", tc.name, rr.Body.String())
+			}
+			continue
+		}
+		var got cluster.GatewayKeys
+		if json.Unmarshal(rr.Body.Bytes(), &got) != nil || cluster.GatewayKeysTag(got) != held {
+			t.Fatalf("%s = %s, want the record", tc.name, rr.Body.String())
+		}
+	}
+	t.Logf("a steady read of a %d-entry record: %d body bytes in full, %d not modified", len(stub.rec.Entries), get("").Body.Len(), get(held).Body.Len())
+	stub.stale = true
+	if rr := get(held); rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a stale server, the record's tag = %d", rr.Code)
 	}
 }

@@ -1132,6 +1132,109 @@ func TestCutoffShutdownReturn(t *testing.T) {
 	})
 }
 
+// TestCutoffShutdownReturnWaitsForAnIssueInFlight (R5b, #2157): the
+// leader proposed this holder's share before SIGTERM, and the issue
+// applies only after the shutdown return's first exchange. The leader's
+// answer says the issue is in flight, so the return syncs on, takes the
+// share already returned, and waits for its ack: the cell does not count
+// the share once the pod is gone. Before, the return ended after the
+// first exchange with nothing held, and the share stayed counted until it
+// expired (life + 7 min) unless the drain ran 3 more syncs.
+func TestCutoffShutdownReturnWaitsForAnIssueInFlight(t *testing.T) {
+	gen := genID('a')
+	for _, tc := range []struct {
+		name string
+		// refuse makes the FSM refuse the issue when it applies: the leader
+		// then stops saying it is in flight, and the return ends with
+		// nothing held.
+		refuse bool
+		want   string
+	}{
+		{name: "the issue applies", want: "acked"},
+		{name: "the issue is refused", refuse: true, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newCLRig(t)
+			h := newHolder(t, gen)
+			r.grant(100)
+			release := make(chan struct{})
+			r.l.propose = func(ctx context.Context, op opCode, sc CutoffShareCommand) (cutoffShareApplyResult, error) {
+				if op == opIssueCutoffShare {
+					<-release
+					if tc.refuse {
+						r.mu.Lock()
+						version := r.cs.f.createControlRecord().Version
+						r.mu.Unlock()
+						if res, ok := r.apply(ccCmd(version, true, "paused mid-issue", ccGrant(100))).(createControlApplyResult); !ok || !res.Changed {
+							t.Errorf("pause = %+v", res)
+						}
+					}
+				}
+				return r.propose(ctx, op, sc)
+			}
+			// The last sync before SIGTERM: the leader proposes the share,
+			// which has not applied yet.
+			if a := r.l.answer("gw-1", *h.report(true)); a == nil || !a.IssuePending || a.Share != nil {
+				t.Errorf("answer with the issue in flight = %+v, want issue_pending alone", a)
+			}
+			calls := 0
+			out := h.shutdownReturn(context.Background(), func(context.Context) bool {
+				calls++
+				a := r.l.answer("gw-1", *h.report(true))
+				h.take("orch-1", linkSessionAnswer{LinkInfo: LinkInfo{NodeID: "orch-1", LeaderID: "orch-1"}, Cutoff: a})
+				if calls == 1 {
+					if a == nil || !a.IssuePending {
+						t.Errorf("first exchange of the return: answer %+v, want issue_pending", a)
+					}
+					close(release) // the issue applies just after the first exchange
+				}
+				r.l.wg.Wait()
+				return true
+			})
+			if out != tc.want {
+				t.Fatalf("shutdown return = %q after %d syncs, want %q", out, calls, tc.want)
+			}
+			if s, ok := r.issued(h.id); ok || h.state().Share != nil {
+				t.Fatalf("the pod exits with its share counted: issued %+v, holder %+v", s, h.state())
+			}
+			r.checkLedger()
+		})
+	}
+}
+
+// TestCutoffHolderIssuePendingIsTheLeadersWord: only an answer from the
+// leader on its own session sets or clears issue_pending; an answer that
+// carries no cut-off part clears it.
+func TestCutoffHolderIssuePendingIsTheLeadersWord(t *testing.T) {
+	h := newHolder(t, genID('a'))
+	pending := func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.issuePending
+	}
+	leader := LinkInfo{NodeID: "orch-1", LeaderID: "orch-1"}
+	yes := &LinkCutoffAnswer{IssuePending: true}
+	for _, step := range []struct {
+		name string
+		peer string
+		ans  linkSessionAnswer
+		want bool
+	}{
+		{"the leader says an issue is in flight", "orch-1", linkSessionAnswer{LinkInfo: leader, Cutoff: yes}, true},
+		{"a follower's answer changes nothing", "orch-2", linkSessionAnswer{LinkInfo: LinkInfo{NodeID: "orch-2", LeaderID: "orch-1"}}, true},
+		{"an answer from another node on this session changes nothing", "orch-2", linkSessionAnswer{LinkInfo: leader}, true},
+		{"the leader's answer with no cut-off part clears it", "orch-1", linkSessionAnswer{LinkInfo: leader}, false},
+		{"a node that names another leader cannot set it", "orch-2", linkSessionAnswer{LinkInfo: LinkInfo{NodeID: "orch-2", LeaderID: "orch-1"}, Cutoff: yes}, false},
+		{"set again", "orch-1", linkSessionAnswer{LinkInfo: leader, Cutoff: yes}, true},
+		{"the leader's answer without the key clears it", "orch-1", linkSessionAnswer{LinkInfo: leader, Cutoff: &LinkCutoffAnswer{}}, false},
+	} {
+		h.take(step.peer, step.ans)
+		if got := pending(); got != step.want {
+			t.Fatalf("%s: issue pending = %v, want %v", step.name, got, step.want)
+		}
+	}
+}
+
 // TestCutoffHolderShareRules: the holder's rules the S1 table does not
 // reach. A return only ever moves forward; an ack forgets only the
 // returned share it names; and a share with records stays until its ack,

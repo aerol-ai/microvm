@@ -10,8 +10,8 @@ package hostport
 // RetryOwedFlushes is a slow loop beside the forwarder. While nothing is
 // owed, a tick only reads the size of the set. While something is, a tick
 // flushes each owed port under f.mu, checking first that it is still
-// owed, so a port that gets a target again is never flushed by a retry
-// (owed.go says why). The tick takes f.mu once per port, not once for
+// owed, so a port that got a target again is flushed only of its stale
+// flows (owed.go says why). The tick takes f.mu once per port, not once for
 // them all: each flush dumps the whole conntrack table, and with many
 // ports owed one hold for all of them would keep every Ensure and Remove
 // on the node waiting for every dump. This way an Ensure waits for at
@@ -73,9 +73,5 @@ func (f *Forwarder) retryOwedPort(hp int) error {
 		return nil
 	}
 	defer f.settleOwedLocked()
-	if err := f.flush(hp); err != nil {
-		return f.flushFailedLocked(hp, err)
-	}
-	delete(f.owed, hp)
-	return nil
+	return f.flushOwedPortLocked(hp)
 }

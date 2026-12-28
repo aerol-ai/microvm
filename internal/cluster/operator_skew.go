@@ -225,9 +225,14 @@ func operatorSkewVerdict(tgt release.Version, rec *OperatorVersionRecord) (strin
 
 // operatorUpgradeHint is the command the customer runs: the chart of the
 // target's release brings the operator that fits it. The chart's version
-// is the release without its "v" (release.yml).
+// is the release without its "v" (release.yml). The cell does not know
+// the release name or the namespace the customer installed the chart
+// with, so the command names them as placeholders and says the usual
+// ones (#2074). A fixed name would give a customer who chose others a
+// command that fails, or that installs a second copy.
 func operatorUpgradeHint(target string) string {
-	return fmt.Sprintf("the customer upgrades the AerolVM chart in their cluster: helm upgrade aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version %s --namespace aerolvm-system --reuse-values "+
+	return fmt.Sprintf("the customer upgrades the AerolVM chart in their cluster, with the release name and namespace they installed it with (aerolvm and aerolvm-system unless they chose others): "+
+		"helm upgrade <release> oci://ghcr.io/aerol-ai/charts/aerolvm --version %s --namespace <namespace> --reuse-values "+
 		"(on the EKS stack: update the stack with AerolVM version %s). The operator reports its new version by itself; then apply again",
 		strings.TrimPrefix(target, "v"), target)
 }

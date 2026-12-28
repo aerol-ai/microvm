@@ -34,7 +34,7 @@ func TestBehindFollowerNeverServesAShortAuthoritativePlacementView(t *testing.T)
 		}
 	}
 
-	follower, cleanupFollower := newTestCluster(t, "behind-follower", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "behind-follower", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 
 	deadline := time.Now().Add(30 * time.Second)

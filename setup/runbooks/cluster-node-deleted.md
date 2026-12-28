@@ -11,6 +11,10 @@ it finds out within about 10 seconds (#2010):
   say so, and the node runs on.
 - A server or mixed node sees the delete in its own copy of the cluster's
   records, if it got the delete before the cluster removed it.
+- This also holds when you joined a new machine with the same node ID
+  after the delete. The servers then refuse the old process's
+  certificate instead of its node ID, and say that the delete covers
+  that certificate. The new machine is not refused and runs on.
 
 It then stops every sandbox it can stop without losing its files, and
 starts or creates no more. It destroys nothing, and its idle and age

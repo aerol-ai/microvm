@@ -178,16 +178,23 @@ That is the default CA folder; `SB_CLUSTER_CA_DIR` moves it. Or run
 `aerolvm describe node <server>`: its `CA key:` row says `held` or
 `missing`.
 
-**Fix**, while a server that holds the key is running: on each server that
-lacks it, run
+**Fix**, while a server that holds the key is running. From v0.8.0, a
+server whose CA folder has no `ca.key` fetches the key by itself: 10 seconds
+after sandboxd starts, then again after a longer wait each time, at most 10
+minutes, until it has it. Its log then says `cluster: this server holds the
+CA key now`. To do it at once, or on an older version, run this on each
+server that lacks it:
 
 ```sh
 sudo sandboxd adopt
 ```
 
-It fetches the key from a server that holds it, over the cluster port
-(7002), and saves it in this server's CA store. Running it again is safe.
+Both fetch the key from a server that holds it, over the cluster port
+(7002), and save it in this server's CA store. Running adopt again is safe.
 The alert clears once two servers say 1 (it looks back 30 minutes).
+
+A server whose CA folder is unreadable, or holds another cluster's CA, does
+not fetch: its log says why at start. Fix the folder, then run adopt.
 
 If no running server holds the key (the seed is gone), use a saved copy: a
 `sandboxd backup` archive of the seed (it holds the config folder, and with
@@ -2156,8 +2163,11 @@ uses) still gets 401. Once the node holds a key, a token that key does not
 check gets 401 again.
 
 Like [Token records unchecked](#token-records-unchecked), a new cell's
-workers answer 503 until the kubelet refreshes their mount of the root
-ConfigMap (up to about 2 minutes), and that burst does not page. When the
+workers cannot check a token until the kubelet refreshes their mount of
+the root ConfigMap (up to about 2 minutes). Until they pin the root and
+read an approval key, they report not ready and take no new sandbox
+(#2467), and a call that still reaches one gets 503. That burst does not
+page. When the
 alert fires, the node pins no root
 ([Gateway root missing](#gateway-root-missing) pages for that after 10
 minutes), or it pins the root but the gateways' key feed does not reach

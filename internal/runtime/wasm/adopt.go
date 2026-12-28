@@ -862,9 +862,15 @@ func (d *Driver) residentHostBySocket(socket string) (*residentBucket, *resident
 // legacyRoot comes from the sandbox's own mounts (Driver.legacyRoot), never
 // from the worker: a worker cannot ask to be respawned as root. A warm slot
 // a sandbox took was started by the pool, confined, with the spill folder
-// named for its socket: it keeps that (no spec).
+// named for its socket and its slot's own compile cache: it keeps all
+// three (#2422). The cache is keyed by the slot's folder, which in
+// privilege mode split is not its socket's, so it is found again from the
+// record (warmSlotDir), as the pool found it (wasmpool slotDirFrom).
 func (d *Driver) adoptedStartCtx(ctx context.Context, sb *models.Sandbox, rec instanceRecord, legacyRoot bool) context.Context {
 	if rec.WarmPool {
+		if dir := d.warmSlotDir(rec.Socket, rec.ModuleDigest); dir != "" {
+			ctx = worker.WithCompileCacheOnStart(ctx, func() string { return d.SlotCompileCache(dir) })
+		}
 		return ctx
 	}
 	ownerRef := sb.OwnerRef
@@ -953,7 +959,8 @@ func (d *Driver) leftoverWorkerSandbox(socket string) string {
 // socket (a warm slot's). sandboxID is "" when it served none known: the
 // end is still counted and logged, under no sandbox.
 func (d *Driver) adoptedWorkerStopped(socket, sandboxID string, killed bool) {
-	labels := []string{worker.SpillLabel(context.Background(), socket)}
+	own := worker.SpillLabel(context.Background(), socket)
+	labels := []string{own}
 	var served []string
 	if sandboxID != "" {
 		labels = append([]string{sandboxSpillLabel(sandboxID)}, labels...)
@@ -962,6 +969,19 @@ func (d *Driver) adoptedWorkerStopped(socket, sandboxID string, killed bool) {
 	if end := worker.AdoptedWorkerEnd(killed, labels...); end != "" {
 		d.markWorkerEnd(socket, served, end)
 	}
+	retireAdoptedSpill(own)
+}
+
+// retireAdoptedSpill retires the spill folder named for the socket of a
+// worker boot adoption stopped itself, after its stop file was read, as
+// Supervisor.Stop retires the folder of a worker it stops (#2422). No
+// worker this sandboxd starts writes there: a sandbox's own worker writes
+// in its sandbox's folder, which stays (the sandbox may start again), and
+// a warm slot gets a new id. A refused resident host's index can be given
+// to a new host, but AdoptWorkers stops it before any restore or prewarm
+// starts one. Records still in the folder are kept for the drain.
+func retireAdoptedSpill(label string) {
+	worker.RemoveSpillFolder(label)
 }
 
 // HasWorkDir reports whether the sandbox's work dir (its /work) is still
@@ -1067,8 +1087,10 @@ func firstNonEmpty(values ...string) string {
 // driver adopted and stopped itself (worker.AdoptedWorkerEnd), in the spill
 // folder a resident host has, the one named for its socket.
 func (d *Driver) refusedResidentHostStopped(socket string, killed bool) {
-	d.nodeWorkerEnd(worker.AdoptedWorkerEnd(killed, worker.SpillLabel(context.Background(), socket)),
+	own := worker.SpillLabel(context.Background(), socket)
+	d.nodeWorkerEnd(worker.AdoptedWorkerEnd(killed, own),
 		"wasm adopt: a resident host not taken back ended without writing the egress records it held; records of this node's sandboxes may be missing", socket)
+	retireAdoptedSpill(own)
 }
 
 // unprovenWorkerStopped marks the end of a process boot adoption stopped

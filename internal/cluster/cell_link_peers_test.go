@@ -267,7 +267,7 @@ func TestGatewayLinkStateOverGossip(t *testing.T) {
 
 	gwA, cleanupA := newTestAgentWithRole(t, "gw-a", config.NodeRoleIngress, nil)
 	defer cleanupA()
-	seed := []string{gwA.gossip.ml.LocalNode().Address()}
+	seed := []string{gwA.gossip.selfGossipAddr}
 	gwB, cleanupB := newTestAgentWithRole(t, "gw-b", config.NodeRoleIngress, seed)
 	defer cleanupB()
 	gwOld, cleanupOld := newTestAgentWithRole(t, "gw-old", config.NodeRoleIngress, seed)

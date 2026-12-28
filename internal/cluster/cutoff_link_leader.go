@@ -115,7 +115,10 @@ type cutoffLinkLeader struct {
 	term      uint64
 	termStart time.Time
 	holders   map[string]*cutoffHolderSeen
-	inflight  map[string]bool
+	// inflight is the op proposed for each holder that has not returned
+	// yet: one op per holder at a time. An issue in flight is told to the
+	// holder (LinkCutoffAnswer.IssuePending, #2157).
+	inflight map[string]opCode
 	// refusedAcks are returns the FSM refused this term (over_share,
 	// record_known): not proposed again, so a bad return costs one entry,
 	// not one per sync. The share stays counted until it expires.
@@ -211,7 +214,7 @@ func (l *cutoffLinkLeader) newTermLocked(term uint64, now time.Time) {
 	}
 	l.term, l.termStart = term, now
 	l.holders = map[string]*cutoffHolderSeen{}
-	l.inflight = map[string]bool{}
+	l.inflight = map[string]opCode{}
 	l.refusedAcks = map[CutoffShareRef]bool{}
 }
 
@@ -289,8 +292,13 @@ func (l *cutoffLinkLeader) answer(gw string, r LinkCutoffReport) *LinkCutoffAnsw
 		}
 	default:
 		l.maybeIssueLocked(gw, r, v, now)
+		// The holder holds no share and the FSM has none for it yet, but
+		// one may be on its way: a stopping holder that read this answer
+		// as "nothing to return" would exit before the issue applies, and
+		// the share would stay counted until it expires (R5b, #2157).
+		ans.IssuePending = l.inflight[r.HolderID] == opIssueCutoffShare
 	}
-	if ans.Share == nil && ans.Return == nil && ans.Acked == nil {
+	if ans.Share == nil && ans.Return == nil && ans.Acked == nil && !ans.IssuePending {
 		return nil
 	}
 	return ans
@@ -437,7 +445,7 @@ func hasCutoffIngressRole(role string) bool {
 func (l *cutoffLinkLeader) maybeIssueLocked(gw string, r LinkCutoffReport, v cutoffLinkView, now time.Time) {
 	switch {
 	case v.grant == nil || v.paused || r.OptedOut || v.generation == "",
-		l.inflight[r.HolderID], !l.newestLocked(gw, r.HolderID, now),
+		l.inflight[r.HolderID] != 0, !l.newestLocked(gw, r.HolderID, now),
 		r.Build < cutoffSharesFSMOpsVersion, !l.planeLocked(now).atFloor,
 		!l.restoreWaitOverLocked(v, now):
 		return
@@ -492,7 +500,7 @@ func (l *cutoffLinkLeader) restoreWaitOverLocked(v cutoffLinkView, now time.Time
 // per term: a return the FSM refused is not proposed again.
 func (l *cutoffLinkLeader) ackLocked(r LinkCutoffReport) {
 	ref := CutoffShareRef{HolderID: r.HolderID, ShareSeq: r.Held.ShareSeq}
-	if l.inflight[r.HolderID] || l.refusedAcks[ref] {
+	if l.inflight[r.HolderID] != 0 || l.refusedAcks[ref] {
 		return
 	}
 	l.proposeLocked("ack", opAckCutoffShare, CutoffShareCommand{HolderID: r.HolderID, ShareSeq: ref.ShareSeq,
@@ -503,7 +511,7 @@ func (l *cutoffLinkLeader) ackLocked(r LinkCutoffReport) {
 // answers within its own deadline, and the next sync carries the result.
 // One op per holder at a time.
 func (l *cutoffLinkLeader) proposeLocked(what string, op opCode, sc CutoffShareCommand) {
-	l.inflight[sc.HolderID] = true
+	l.inflight[sc.HolderID] = op
 	term := l.term
 	l.wg.Add(1)
 	go func() {
@@ -568,7 +576,7 @@ func (l *cutoffLinkLeader) tick() {
 		if now.Sub(lastSync) > cutoffSilentAfter {
 			silent += s.Amount.Sandboxes
 		}
-		if now.Sub(lastShare) > cutoffShareLife(s, v)+cutoffExpireSlack && !l.inflight[s.HolderID] {
+		if now.Sub(lastShare) > cutoffShareLife(s, v)+cutoffExpireSlack && l.inflight[s.HolderID] == 0 {
 			l.proposeLocked("expire", opExpireCutoffShare, CutoffShareCommand{HolderID: s.HolderID, ShareSeq: s.ShareSeq})
 		}
 	}

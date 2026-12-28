@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // Restore holds (plans/cell-generation-id.md, section 11): the second
@@ -396,6 +398,42 @@ func (s *Store) OpenRestoreHolds(ctx context.Context) ([]RestoreHold, error) {
 			return nil, fmt.Errorf("read restore holds: %w", err)
 		}
 		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// HeldSandbox is what the held list shows of a held sandbox (the
+// service's restoreHoldReport): its owner, when it was made, and its
+// status.
+type HeldSandbox struct {
+	OwnerRef  string
+	CreatedAt time.Time
+	Status    models.SandboxStatus
+}
+
+// HeldSandboxes reads those three columns for the sandboxes in ids only,
+// in one query on the read pool. An id with no sandbox row is absent. The
+// held list's sender asks every tick while any hold is open, so it must
+// not read the whole table: List reads and decodes every sandbox on the
+// node, with its ports and domains (#2213).
+func (s *Store) HeldSandboxes(ctx context.Context, ids []string) (map[string]HeldSandbox, error) {
+	out := make(map[string]HeldSandbox, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders, args := inClause(ids)
+	rows, err := s.rdb.QueryContext(ctx, `SELECT id, owner_ref, created_at, status FROM sandboxes WHERE id IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read held sandboxes: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var sb HeldSandbox
+		if err := rows.Scan(&id, &sb.OwnerRef, &sb.CreatedAt, &sb.Status); err != nil {
+			return nil, fmt.Errorf("read held sandboxes: %w", err)
+		}
+		out[id] = sb
 	}
 	return out, rows.Err()
 }

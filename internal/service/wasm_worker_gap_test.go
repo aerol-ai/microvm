@@ -1,7 +1,9 @@
 package service
 
 import (
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,6 +86,7 @@ func TestWorkerGapMarkPassesTheEgressBudget(t *testing.T) {
 	sink.Emit(quotaTestEgress("sb-a", "a1"))
 	sink.Emit(quotaTestEgress("sb-a", "a2"))
 	svc.NoteWasmWorkerGap("sb-a", "crashed")
+	svc.workerGaps.close() // the mark is on the log once the gap writer is done (#2431)
 	if err := sink.Sync(); err != nil {
 		t.Fatal(err)
 	}
@@ -239,4 +242,239 @@ func TestNoteWasmWorkerGapsOtherwise(t *testing.T) {
 	closed.UseAuditSinkForTest(file)
 	file.Close()
 	closed.NoteWasmWorkerGaps(marks) // refused, then Emit on a closed log: no panic
+}
+
+// gapFileService is a service over a real audit log file with the default
+// queue, as sandboxd runs it.
+func gapFileService(t *testing.T) (*Service, *fileAuditSink) {
+	t.Helper()
+	sink, err := newFileAuditSinkFrom(t.TempDir(), fileAuditSinkOptions{buffer: defaultSecretAuditBuffer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{logger: cov98Logger(), cfg: config.Config{EgressAttributionEnabled: true}}
+	svc.UseAuditSinkForTest(sink)
+	svc.secretAuditFile = sink
+	t.Cleanup(svc.CloseSecretAuditSink)
+	return svc, sink
+}
+
+// holdGapWriter holds the gap writer in its write until release: entered
+// gets a value each time it starts one.
+func holdGapWriter(t *testing.T) (entered <-chan struct{}, release func()) {
+	t.Helper()
+	in := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	prev := workerGapWriteBatch
+	workerGapWriteBatch = func(file *fileAuditSink, batch []SecretAuditEvent) error {
+		select {
+		case in <- struct{}{}:
+		default:
+		}
+		<-gate
+		return prev(file, batch)
+	}
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(func() { release(); workerGapWriteBatch = prev })
+	return in, release
+}
+
+// waitEntered fails the test when the gap writer does not start a write.
+func waitEntered(t *testing.T, entered <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the gap writer never started its write")
+	}
+}
+
+// gapMarksIn reads the marks in the log, sandbox to reasons in log order,
+// and the records counted only in the node's gap records.
+func gapMarksIn(t *testing.T, path string) (marks map[string][]string, counted int64, events map[string]SecretAuditEvent) {
+	t.Helper()
+	marks, events = map[string][]string{}, map[string]SecretAuditEvent{}
+	for _, ev := range readChain(t, path) {
+		mark := ev.Reason == secretAuditReasonWorkerStopped || ev.Reason == secretAuditReasonWorkerKilledWriting
+		switch {
+		case ev.Kind == secretAuditKindEgress && mark:
+			marks[ev.SandboxID] = append(marks[ev.SandboxID], ev.Reason)
+			events[ev.SandboxID] = ev
+		case ev.Kind == secretAuditKindGap && mark && ev.Dropped == 0 && ev.SandboxID == "":
+			marks[""] = append(marks[""], ev.Reason)
+		case ev.Kind == secretAuditKindGap:
+			counted += ev.Dropped
+		}
+	}
+	return marks, counted, events
+}
+
+// TestWorkerGapMarksAtRunTimeKeepEachUnderItsSandbox (#2431): one resident
+// host that served 10,000 sandboxes ends, and ends again within the
+// minute: one mark per sandbox at its end, back to back, then one
+// trailing mark each when their timers fire together a minute later, each
+// on a goroutine of its own. Every one is in the log under its sandbox, in
+// that order, and none is only counted. One Emit each ran past the log's
+// queue (1024): most were kept only as a count in the node's overflow gap.
+func TestWorkerGapMarksAtRunTimeKeepEachUnderItsSandbox(t *testing.T) {
+	const n = 10_000
+	svc, sink := gapFileService(t)
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("sb-%05d", i)
+	}
+	for _, id := range ids {
+		svc.NoteWasmWorkerGap(id, "killed")
+	}
+	var timers sync.WaitGroup
+	for _, id := range ids {
+		timers.Add(1)
+		go func() {
+			defer timers.Done()
+			svc.NoteWasmWorkerGap(id, "killed_writing")
+		}()
+	}
+	timers.Wait()
+	svc.CloseSecretAuditSink()
+	marks, counted, _ := gapMarksIn(t, sink.path)
+	total := 0
+	for _, id := range ids {
+		total += len(marks[id])
+	}
+	if total != 2*n || counted != 0 {
+		t.Fatalf("%d marks under their sandbox and %d records only counted, want all %d marks taken under their sandbox", total, counted, 2*n)
+	}
+	for _, id := range ids {
+		if got := marks[id]; len(got) != 2 || got[0] != secretAuditReasonWorkerStopped || got[1] != secretAuditReasonWorkerKilledWriting {
+			t.Fatalf("%s has the marks %v, want its end's and its trailing one", id, got)
+		}
+	}
+}
+
+// TestWorkerGapMarkIsMadeAtTheStop (#2431): a mark waits on nothing, not
+// even a writer stuck in the log's fsync, and it carries the sandbox's
+// lifetime and owner as they were at the stop: the Destroy that follows
+// forgets them before the writer writes the mark.
+func TestWorkerGapMarkIsMadeAtTheStop(t *testing.T) {
+	svc, sink := gapFileService(t)
+	entered, release := holdGapWriter(t)
+	svc.finalizeAuditIdentity("sb-1", "inc-1", "acct-1")
+	svc.NoteWasmWorkerGap("sb-1", "killed")
+	waitEntered(t, entered)
+	svc.invalidateAuditIdentity("sb-1")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 5 {
+			svc.NoteWasmWorkerGap(fmt.Sprintf("sb-%d", i+2), "killed")
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a mark waited on the gap writer's write")
+	}
+	release()
+	svc.CloseSecretAuditSink()
+	marks, counted, events := gapMarksIn(t, sink.path)
+	if len(marks) != 6 || counted != 0 {
+		t.Fatalf("marks %v, counted %d; want 6 under their sandbox", marks, counted)
+	}
+	if ev := events["sb-1"]; ev.IncarnationID != "inc-1" || ev.OwnerRef != "acct-1" {
+		t.Fatalf("sb-1's mark = %+v, want the lifetime and owner of its stop", ev)
+	}
+}
+
+// TestWorkerGapWriterFullGoesByEmit (#2431): past workerGapPendingMax held
+// marks, a mark goes by Emit at once, as marks went before, and
+// aerolvm_audit_worker_gap_writer_full_total counts it. So is a node's
+// mark (no sandbox), which the writer never takes. Every mark ends up in
+// the log.
+func TestWorkerGapWriterFullGoesByEmit(t *testing.T) {
+	prev := workerGapPendingMax
+	workerGapPendingMax = 3
+	t.Cleanup(func() { workerGapPendingMax = prev })
+	svc, sink := gapFileService(t)
+	entered, release := holdGapWriter(t)
+	svc.NoteWasmWorkerGap("sb-0", "killed") // taken, and the writer holds it in its write
+	waitEntered(t, entered)
+	before := auditWorkerGapWriterFullTotal.Value()
+	for i := 1; i <= 5; i++ {
+		svc.NoteWasmWorkerGap(fmt.Sprintf("sb-%d", i), "killed")
+	}
+	svc.NoteWasmWorkerGap("", "killed")
+	if got := auditWorkerGapWriterFullTotal.Value() - before; got != 2 {
+		t.Fatalf("aerolvm_audit_worker_gap_writer_full_total +%d, want +2 (sb-4, sb-5)", got)
+	}
+	if err := sink.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	marks, _, _ := gapMarksIn(t, sink.path)
+	if len(marks) != 3 || len(marks["sb-4"]) != 1 || len(marks["sb-5"]) != 1 || len(marks[""]) != 1 {
+		t.Fatalf("while the writer is held the log has %v, want only sb-4's, sb-5's and the node's mark", marks)
+	}
+	release()
+	svc.CloseSecretAuditSink()
+	marks, counted, _ := gapMarksIn(t, sink.path)
+	if len(marks) != 7 || counted != 0 {
+		t.Fatalf("marks %v, counted %d; want sb-0 to sb-5 and the node's, each once", marks, counted)
+	}
+}
+
+// TestCloseWaitsForTheGapWriter (#2431): CloseSecretAuditSink returns only
+// once the gap writer has written every mark it took, so none is lost to
+// the close. A mark after the close goes by Emit to the closed log, as
+// before, and starts no writer.
+func TestCloseWaitsForTheGapWriter(t *testing.T) {
+	svc, sink := gapFileService(t)
+	entered, release := holdGapWriter(t)
+	for i := range 3 {
+		svc.NoteWasmWorkerGap(fmt.Sprintf("sb-%d", i), "killed")
+	}
+	waitEntered(t, entered)
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		svc.CloseSecretAuditSink()
+	}()
+	select {
+	case <-closed:
+		t.Fatal("CloseSecretAuditSink returned while the gap writer held marks")
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CloseSecretAuditSink did not return after the gap writer finished")
+	}
+	marks, counted, _ := gapMarksIn(t, sink.path)
+	if len(marks) != 3 || counted != 0 {
+		t.Fatalf("marks %v, counted %d; want the 3 taken before the close", marks, counted)
+	}
+	svc.NoteWasmWorkerGap("sb-late", "killed")
+	svc.workerGaps.mu.Lock()
+	running, held := svc.workerGaps.running, len(svc.workerGaps.pending)
+	svc.workerGaps.mu.Unlock()
+	if running || held != 0 {
+		t.Fatalf("a mark after the close started the writer (%v) or was held (%d)", running, held)
+	}
+}
+
+// TestWorkerGapBatchRefusedGoesByEmit (#2431): a batch the log file
+// refuses goes one Emit per mark, where each is queued under its sandbox.
+func TestWorkerGapBatchRefusedGoesByEmit(t *testing.T) {
+	prev := workerGapWriteBatch
+	workerGapWriteBatch = func(*fileAuditSink, []SecretAuditEvent) error { return errors.New("refused (test)") }
+	t.Cleanup(func() { workerGapWriteBatch = prev })
+	svc, sink := gapFileService(t)
+	for i := range 3 {
+		svc.NoteWasmWorkerGap(fmt.Sprintf("sb-%d", i), "killed")
+	}
+	svc.CloseSecretAuditSink()
+	marks, counted, _ := gapMarksIn(t, sink.path)
+	if len(marks) != 3 || counted != 0 {
+		t.Fatalf("marks %v, counted %d; want all 3 by Emit", marks, counted)
+	}
 }

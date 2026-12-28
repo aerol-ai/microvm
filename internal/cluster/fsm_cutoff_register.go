@@ -469,6 +469,13 @@ func (f *placementFSM) registerCutoffRowLocked(c CutoffRegisterCommand, r Cutoff
 // record's share is issued to its gateway, or expired unacked from it, or
 // an ack reported this very record from it. A share that expired between
 // the leader's check and this apply still counts: it moved to unknown.
+//
+// The rule is per record, not per share: once a share is acked, only the
+// records its ack reported pass. That is the safer reading, and it makes
+// the answer depend on order. The same row registers when it comes before
+// the ack, and is not_issued when it comes after an ack that did not
+// report it. This comment supersedes row 2b of the cut-off design note,
+// which said per share; the note was never committed (#2142).
 func (f *placementFSM) cutoffRecordIssuedLocked(r CutoffRegisterRow) bool {
 	l := &f.cutoff
 	if u, ok := l.unsettled[cutoffRecordKey(r.SandboxID, r.IncarnationID)]; ok {
@@ -574,6 +581,7 @@ func (f *placementFSM) settleCutoffRecordLocked(r CutoffRegisterRow) {
 		spent := r.Amount.min(s.Amount)
 		s.Amount = s.Amount.sub(spent)
 		l.unknown[r.ShareSeq] = s
+		l.unknownSandboxes -= spent.Sandboxes
 		l.outstanding = l.outstanding.sub(spent)
 	}
 }

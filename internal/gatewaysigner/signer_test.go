@@ -390,11 +390,23 @@ func TestSignerRolledBackKeysKeepTheirPublishedEnd(t *testing.T) {
 				return map[uint32]PublishedKey{key1: {Public: ed25519.PublicKey(make([]byte, 32))}}
 			},
 			func(time.Time) int64 { return 0 }},
-		// The floor is this gateway's own generation 2; a set at 1 is no
-		// newer than the restored state and says nothing.
-		{"a set no newer than the restored state: dropped", 1,
+		// The floor is this gateway's own generation 2. A set at 1, the
+		// restored state's own generation, was made from that state, so
+		// its ends hold (#2419). A set older than the restored state says
+		// nothing.
+		{"a set at the restored state's generation: its last token", 1,
 			func(pub1 ed25519.PublicKey, _ time.Time) map[uint32]PublishedKey {
 				return map[uint32]PublishedKey{key1: {Public: pub1}}
+			},
+			lastToken},
+		{"a set older than the restored state: dropped", 0,
+			func(pub1 ed25519.PublicKey, _ time.Time) map[uint32]PublishedKey {
+				return map[uint32]PublishedKey{key1: {Public: pub1}}
+			},
+			func(time.Time) int64 { return 0 }},
+		{"a set at the restored state's generation from another history: dropped", 1,
+			func(ed25519.PublicKey, time.Time) map[uint32]PublishedKey {
+				return map[uint32]PublishedKey{key1: {Public: ed25519.PublicKey(make([]byte, 32))}}
 			},
 			func(time.Time) int64 { return 0 }},
 	}
@@ -446,6 +458,81 @@ func TestSignerRolledBackKeysKeepTheirPublishedEnd(t *testing.T) {
 				t.Fatalf("key 1 ends at %d, want %d (0: dropped)", got1, want)
 			}
 		})
+	}
+}
+
+// #2419: the Secret is restored to exactly the generation the cell
+// published, while this gateway has written one more (a revoke, which
+// rotates no token key). The published set was made from the backup's own
+// state, so every restored key keeps the end it had there: the key that
+// was current gets its last token's end, the one on its way out keeps
+// its end. Before, both ended at once and their tokens stopped working.
+// The reset still puts back the revoke made after the backup, so a gateway
+// started after it lists it too.
+func TestSignerRestoreAtThePublishedGeneration(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := signerOn(t, f, ring, clock)
+	ctx := context.Background()
+	mustSync(t, g, 0, true) // generation 1: key 1
+	clock.add(time.Hour)
+	if err := ring.SetRing([]secrets.RingKey{{ID: 0, Key: key(1)}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, g, 1, true) // generation 2: key 2, key 1 on its way out
+	// The backup, and the set the cell publishes from it: what every
+	// worker holds.
+	var backup map[string]any
+	f.set(func(f *fakeAPI) { backup = f.data })
+	backupKeys := append([]TokenKey(nil), g.loaded.State.TokenKeys...)
+	set := map[uint32]PublishedKey{}
+	for _, k := range backupKeys {
+		pk := PublishedKey{Public: ed25519.NewKeyFromSeed(k.Seed).Public().(ed25519.PublicKey)}
+		if k.NotAfter != 0 {
+			pk.NotAfter = time.Unix(k.NotAfter, 0)
+		}
+		set[k.ID] = pk
+	}
+	if len(set) != 2 {
+		t.Fatalf("generation 2 holds %d token keys, want 2", len(set))
+	}
+	exp := clock.now().Unix() + 3600
+	after := testID(7)
+	if changed, err := g.Revoke(ctx, map[string]int64{after: exp}); err != nil || !changed {
+		t.Fatalf("Revoke = %v, %v", changed, err) // generation 3
+	}
+	union, err := g.RevokedSince(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.add(time.Minute)
+	f.set(func(f *fakeAPI) { f.data = backup })
+
+	now := clock.now()
+	st, err := g.SyncPublished(ctx, Published{Generation: 2, Known: true, TokenKeys: set, Revoked: union.Revoked})
+	if err != nil || st.Reset != ResetRolledBack || st.Generation != 4 || st.RevokedPutBack != 1 || st.ResetPending != 4 {
+		t.Fatalf("pass = %+v, %v", st, err)
+	}
+	ends := map[uint32]int64{}
+	for _, k := range g.loaded.State.TokenKeys {
+		ends[k.ID] = k.NotAfter
+	}
+	for _, k := range backupKeys {
+		want := k.NotAfter
+		if want == 0 {
+			want = now.Add(testMaxTTL + sandboxtoken.ClockSkew).Unix()
+		}
+		if got, ok := ends[k.ID]; !ok || got != want {
+			t.Fatalf("restored key %d ends at %d (held %v), want %d: its end at generation 2", k.ID, got, ok, want)
+		}
+	}
+	if kid := currentID(t, g); kid != TokenKeyIDBit|4 {
+		t.Fatalf("the signing key after the reset = %d, want the new one", kid)
+	}
+	fresh := signerOn(t, f, ring, clock)
+	mustSync(t, fresh, 4, true)
+	listed, err := fresh.RevokedSince(nil)
+	if err != nil || listed.Revoked[after] != exp {
+		t.Fatalf("a gateway started after the reset lists %v, %v; want the revoke made after the backup", listed.Revoked, err)
 	}
 }
 

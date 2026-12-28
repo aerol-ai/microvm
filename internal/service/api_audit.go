@@ -423,6 +423,10 @@ const (
 	// was away, or one nothing proves is still live.
 	systemActionClusterDeleted  = "cluster.deleted_while_away"
 	systemActionClusterUnproven = "cluster.unproven_while_away"
+	// A remote cell's worker stops a copy it holds for the admin once the
+	// cell has a record that it deleted that very lifetime; the disk and
+	// the hold stay (unproven_hold_stop.go).
+	systemActionClusterLifetimeDeletedStop = "cluster.lifetime_deleted_stop"
 	// After a restore, the admin kept or deleted this node's held copy
 	// from the unplaced list (restore_hold_decide.go).
 	systemActionUnplacedKeep   = "cluster.unplaced_keep"

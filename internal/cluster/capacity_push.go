@@ -47,6 +47,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	"expvar"
 	"fmt"
 	"strings"
 	"time"
@@ -86,6 +87,12 @@ type CapacityPush struct {
 type CapacityPushMark struct {
 	Epoch string `json:"epoch,omitempty"`
 	Seq   uint64 `json:"seq,omitempty"`
+	// Answer numbers this server's answers, in the order it gave them
+	// (capacityLeaseCache.pushAnswers). A push carries the Answer of its
+	// process's last answer from this server, which tells a late push from
+	// a node's previous process from its restart (pushOrderLocked, #1946
+	// item 3). A node from before it echoes none: 0, no order, as before.
+	Answer uint64 `json:"answer,omitempty"`
 }
 
 // pullsCapacity reports whether this server's sweep pulls m's capacity.
@@ -104,7 +111,13 @@ func newPushEpoch() string {
 // takePush stores nodeID's pushed snapshot and returns the mark for its
 // next push.
 func (c *capacityLeaseCache) takePush(nodeID string, p CapacityPush, now time.Time) CapacityPushMark {
-	next := CapacityPushMark{Epoch: c.pushEpoch, Seq: c.unreportedMark()}
+	next := CapacityPushMark{Epoch: c.pushEpoch, Seq: c.unreportedMark(), Answer: c.pushAnswers.Add(1)}
+	// The Answer of the last answer this push's process had from this
+	// server process; 0 when it had none, or it was another epoch's.
+	var lastAnswer uint64
+	if p.Mark.Epoch == c.pushEpoch {
+		lastAnswer = p.Mark.Answer
+	}
 	// A push older than one this server already took from the same node
 	// process holds an older snapshot. Storing it would put back load the
 	// newer push's mark cleared, unmarked or not (BYOC M1 review r2). The
@@ -112,7 +125,7 @@ func (c *capacityLeaseCache) takePush(nodeID string, p CapacityPush, now time.Ti
 	// in flight at once (the node gave up on the first) cannot both pass
 	// it and then store in the wrong order (review r3).
 	admit := func() bool {
-		ok := c.pushOrderLocked(nodeID, p.Boot, p.Count)
+		ok := c.pushOrderLocked(nodeID, p.Boot, p.Count, lastAnswer, next.Answer)
 		if ok && pushOrderedHook != nil {
 			pushOrderedHook()
 		}
@@ -144,25 +157,55 @@ var pushOrderedHook func()
 // pushOrderLocked reports whether a push from nodeID's process boot,
 // number count, is newer than every push this server took from that
 // process, and records it if so. A new boot is the node's restart: its
-// push is newer. The caller holds c.mu.
-func (c *capacityLeaseCache) pushOrderLocked(nodeID, boot string, count uint64) bool {
+// push is newer, unless it is a late push from the process the current
+// boot replaced (#1946 item 3). The node's processes run one after the
+// other, so that process's last answer from this server (lastAnswer) came
+// before the current boot's first push was taken (since): a restarted
+// process cannot hold an answer from before it began. A push with no
+// answer to go by (lastAnswer 0: its first push here, an older node,
+// another epoch) is taken as a restart, as before. thisAnswer is the
+// answer this push gets. The caller holds c.mu.
+//
+// A late push from a process this server never answered is still taken
+// as a restart (no order to go by). Then the current process's next push
+// carries an answer from before it, and is dropped; the one after carries
+// the answer to that one, and is taken. One push is lost, where the old
+// rule kept the late push's older snapshot for one round.
+func (c *capacityLeaseCache) pushOrderLocked(nodeID, boot string, count, lastAnswer, thisAnswer uint64) bool {
 	if boot == "" {
 		return true
 	}
-	if cur, ok := c.pushSeen[nodeID]; ok && cur.boot == boot && count <= cur.count {
+	cur, ok := c.pushSeen[nodeID]
+	if ok && cur.boot == boot {
+		if count <= cur.count {
+			return false
+		}
+		cur.count = count
+		c.pushSeen[nodeID] = cur
+		return true
+	}
+	if ok && lastAnswer != 0 && lastAnswer < cur.since {
+		pushesFromAnEarlierProcess.Add(1)
 		return false
 	}
 	if c.pushSeen == nil {
 		c.pushSeen = make(map[string]pushPos)
 	}
-	c.pushSeen[nodeID] = pushPos{boot: boot, count: count}
+	c.pushSeen[nodeID] = pushPos{boot: boot, count: count, since: thisAnswer}
 	return true
 }
+
+// pushesFromAnEarlierProcess counts pushes dropped because they came from
+// a node process its restart had already replaced (pushOrderLocked).
+var pushesFromAnEarlierProcess = expvar.NewInt("aerolvm_cluster_capacity_push_earlier_process_total")
 
 // pushPos is the newest push a server took from one node process.
 type pushPos struct {
 	boot  string
 	count uint64
+	// since is the answer this server gave the first push it took from
+	// this boot.
+	since uint64
 }
 
 // takeCapacityPush is the internal server's push hook on an orchestrator
