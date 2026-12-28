@@ -93,11 +93,37 @@ const podStopHint = "put this server in maintenance mode: kubectl annotate aerol
 // StopHint says how to stop sandboxd here.
 func (h *PodHost) StopHint() string { return podStopHint }
 
+// podStartHint is how a person starts sandboxd in a pod.
+const podStartHint = "take this server out of maintenance mode: kubectl annotate aerolnode <this server> aerolvm.io/maintenance-"
+
 // StopUnit refuses: in a pod, maintenance mode stops sandboxd.
 func (h *PodHost) StopUnit(context.Context, string) error { return errPodUnit }
 
 // StartUnit refuses: in a pod, leaving maintenance mode starts sandboxd.
 func (h *PodHost) StartUnit(context.Context, string) error { return errPodUnit }
+
+// refuseStartInPod is the check behind a tool's --start, made before the
+// tool changes anything (#2055). In a pod StartUnit always refuses, so a
+// tool that did its work first failed only at the start: with peers.json
+// written, the Raft directory moved aside or the archive restored, and the
+// next steps never printed. Run again, it then stopped at what the first
+// run wrote ("peers.json already exists"). Refusing first leaves the node
+// as it was, and the message names the run that works. A machine's host
+// starts sandboxd itself, so there --start goes on as before. cmd is the
+// command to run instead, without --start.
+func refuseStartInPod(h Host, cmd string) error {
+	if !inPodHost(h) {
+		return nil
+	}
+	return usageErr("--start does not work in a Kubernetes pod, where maintenance mode starts sandboxd; nothing was changed. Run `%s` without --start, then %s", cmd, podStartHint)
+}
+
+// inPodHost says whether h is a pod's host, for the next steps a tool
+// prints when it does not start sandboxd itself.
+func inPodHost(h Host) bool {
+	_, pod := h.(*PodHost)
+	return pod
+}
 
 // InPod reports whether these tools run in a Kubernetes container: kubelet
 // gives every container KUBERNETES_SERVICE_HOST (kubectl exec keeps it), and

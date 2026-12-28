@@ -552,8 +552,9 @@ func TestReleaseChartDefaultsUpgradeFromMin(t *testing.T) {
 		{"another release, a floor set", []string{"--set", "cluster.version=v98.0.0", "--set", "cluster.orchestrator.controlOnly.upgradeFromMin=v9.9.9"}, `"v9.9.9"`},
 		{"another release, a lower floor set", []string{"--set", "cluster.version=v98.0.0", "--set", "cluster.orchestrator.controlOnly.upgradeFromMin=v0.0.1"}, `"v0.0.1"`},
 		// The chart's own release: the stricter of the floor set and the
-		// chart's. A floor set by hand for v0.8.0's chart must not win over
-		// a later release's higher one; a higher one set only fails closed.
+		// chart's. A floor set by hand, which --reuse-values keeps, must not
+		// win over a later release's higher one; a higher one set only fails
+		// closed.
 		{"a higher floor set wins over the chart's", []string{"--set", "cluster.orchestrator.controlOnly.upgradeFromMin=v9.9.9"}, `"v9.9.9"`},
 		{"a lower floor set: the chart's", []string{"--set", "cluster.orchestrator.controlOnly.upgradeFromMin=v0.0.1"}, `"` + want + `"`},
 		{"a lower floor set, the chart's release named: the chart's", []string{"--set", "cluster.version=v99.0.0", "--set", "cluster.orchestrator.controlOnly.upgradeFromMin=v0.0.1"}, `"` + want + `"`},

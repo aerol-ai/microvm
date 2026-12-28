@@ -193,6 +193,17 @@ func TestLongCutSpillsEveryRecordWithoutGaps(t *testing.T) {
 
 	const n = 5000
 	for i := range n {
+		// This test checks that a writer that keeps up leaves no gap. A
+		// writer that stalls (a slow fsync on a busy runner) lets the queue
+		// fill; the records that do not fit are then dropped and reported
+		// in loss markers, as designed, and this test would fail on that
+		// (#2430). So wait while the queue is more than half full. n is
+		// still past the queue's size, so the cut is longer than the queue.
+		for wait := time.Now().Add(30 * time.Second); len(spill.ch) > cap(spill.ch)/2; time.Sleep(time.Millisecond) {
+			if time.Now().After(wait) {
+				t.Fatalf("the spill queue stayed more than half full for 30 s, at record %d", i)
+			}
+		}
 		postOrSpillWorkerEgress(egressAuditJob{
 			port: port, capability: "cap", node: "n-cut", spill: spill,
 			sandboxID: fmt.Sprintf("sb-%d", i%25), network: "tcp", address: fmt.Sprintf("d%d.example:443", i),
@@ -208,7 +219,8 @@ func TestLongCutSpillsEveryRecordWithoutGaps(t *testing.T) {
 
 	got := readWorkerSpill(t, dir)
 	if len(got) != n {
-		t.Fatalf("spilled %d records, want %d", len(got), n)
+		t.Fatalf("spilled %d records, want %d (dropped %d, gap markers %d)", len(got), n,
+			workerEgressDropped.Load()-dropped, workerEgressGapMarkers.Value()-markers)
 	}
 	for i, ev := range got {
 		if ev.Kind != "egress" || ev.Destination != fmt.Sprintf("d%d.example:443", i) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -58,7 +59,10 @@ type netnsFakeContainer struct {
 	ip      string
 	netMode string
 	sysctls map[string]string
+	dns     []string
 	created int64
+	// hostConfig is the create's HostConfig exactly as sent.
+	hostConfig json.RawMessage
 }
 
 func newNetnsFakeDaemon() *netnsFakeDaemon {
@@ -86,12 +90,13 @@ func (d *netnsFakeDaemon) inspectJSON(c *netnsFakeContainer) string {
 		networks = fmt.Sprintf(`{"bridge":{"IPAddress":%q}}`, c.ip)
 	}
 	sysctls, _ := json.Marshal(c.sysctls)
+	dns, _ := json.Marshal(c.dns)
 	return fmt.Sprintf(`{
 		"Id": %q, "Name": %q,
 		"State": {"Running": %v, "Status": "running", "Pid": 7},
 		"NetworkSettings": {"Networks": %s},
-		"HostConfig": {"NetworkMode": %q, "Sysctls": %s}
-	}`, c.id, "/"+c.name, c.running, networks, c.netMode, sysctls)
+		"HostConfig": {"NetworkMode": %q, "Sysctls": %s, "Dns": %s}
+	}`, c.id, "/"+c.name, c.running, networks, c.netMode, sysctls, dns)
 }
 
 func (d *netnsFakeDaemon) transport() roundTripFunc {
@@ -131,9 +136,15 @@ func (d *netnsFakeDaemon) transport() roundTripFunc {
 				HostConfig struct {
 					NetworkMode string            `json:"NetworkMode"`
 					Sysctls     map[string]string `json:"Sysctls"`
+					Dns         []string          `json:"Dns"`
 				} `json:"HostConfig"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &body)
+			var sent struct {
+				HostConfig json.RawMessage `json:"HostConfig"`
+			}
+			_ = json.Unmarshal(raw, &sent)
 			name := r.URL.Query().Get("name")
 			if d.createResp != nil {
 				if resp := d.createResp(name, body.Image); resp != nil {
@@ -160,13 +171,15 @@ func (d *netnsFakeDaemon) transport() roundTripFunc {
 				ip = ""
 			}
 			d.containers[id] = &netnsFakeContainer{
-				id:      id,
-				name:    name,
-				labels:  body.Labels,
-				ip:      ip,
-				netMode: body.HostConfig.NetworkMode,
-				sysctls: body.HostConfig.Sysctls,
-				created: d.now,
+				id:         id,
+				name:       name,
+				labels:     body.Labels,
+				ip:         ip,
+				netMode:    body.HostConfig.NetworkMode,
+				sysctls:    body.HostConfig.Sysctls,
+				dns:        body.HostConfig.Dns,
+				created:    d.now,
+				hostConfig: sent.HostConfig,
 			}
 			d.created = append(d.created, *d.containers[id])
 			return jsonResponse(http.StatusCreated, map[string]string{"Id": id}), nil

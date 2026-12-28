@@ -106,7 +106,7 @@ In pod mode, an older release can still inspect, stop and delete sandbox pods na
 
 **Not after the servers sign.** From cluster version 22 on, only the servers sign [sandbox tokens](/sandbox-tokens/) and cloud identity tokens, two minutes after the upgrade finalizes. An older release cannot check those tokens or open the servers' cloud identity key, so a rollback after that breaks them. Fix forward instead. `aerolvm upgrade signing` shows whether the servers sign yet.
 
-The operator owns the version here, so `aerolvm upgrade apply` and `aerolvm upgrade rollback` refuse. `status`, `stop`, `resume` and `finalize` work as usual.
+The operator owns the version here, so `aerolvm upgrade apply` and `aerolvm upgrade rollback` refuse. `status`, `stop`, `resume` and `finalize` work. A stopped upgrade stays stopped: see [Stop, retry and restart an upgrade](#stop-retry-and-restart-an-upgrade).
 
 **If someone else manages your CRDs**, set `cluster.operator.upgradeCRDs: false`, and apply them yourself before each upgrade:
 
@@ -115,6 +115,35 @@ helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version <version> | kubec
 ```
 
 Apply them first, before the operator upgrade. A CRD that is behind silently drops the status fields a newer operator writes. If you forget, the operator's `AerolVMCRDsBehind` alert fires after 30 minutes. For example, a worker's decommission now records when its audit export wait ends (`auditExportWaitUntil`). Without that field the operator still ends the wait in time, from its own memory and the decommission `deadline`, but an operator restart starts the wait again.
+
+### Stop, retry and restart an upgrade
+
+**A stop holds.** `aerolvm upgrade stop` stops the upgrade after the nodes it is on. The operator never starts a stopped upgrade again, whatever your values say. The `RolloutHeld` condition on the AerolCluster says the upgrade is stopped, and gives the command that goes on:
+
+```bash title="Your machine"
+kubectl -n aerolvm-system describe aerolcluster aerolvm
+```
+
+**A failed upgrade is tried again.** When a node's step fails, the upgrade stops at that node, and that node runs its old version again. The operator tries the upgrade again after 1 minute. Each later try waits twice as long, up to 30 minutes, and there is no limit on how many. Each try is a `RolloutRetry` event. Between tries, the `RolloutHeld` condition names the upgrade, its error, the next try and how long it waits. `status.rolloutRetry` keeps the count and, in `nextTry`, when the next try is due, so an operator restart does not start it again. From the third try, the `SandboxdRolloutRetrying` alert fires and stays on until about 10 minutes after the upgrade finishes.
+
+To keep a failed upgrade failed until you look at it, set `cluster.upgrade.retryFailed: false`, with the chart version you run now, so that Helm does not take a newer chart and start another upgrade:
+
+```bash title="Your machine"
+helm upgrade aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version <the version you run now> --namespace <namespace> --reuse-values \
+  --set cluster.upgrade.retryFailed=false
+```
+
+You can also run `aerolvm upgrade stop` while a try runs. Either way no new try starts, and `SandboxdRolloutRetrying` ends about 10 minutes after the running try ends. A stop ends that try at once. With `retryFailed: false`, a try that already runs goes on until it fails or finishes. If no try runs, the alert ends about 10 minutes after the change. Say you set `retryFailed` to false while a try waits, and back to true after its due time (`nextTry`). The operator then sends that try at its next pass. It does not wait again. Only while the leader still runs v0.7.14, during the move from it: a stop that lands just as the operator sends its apply can be restarted once. If the upgrade runs again, run `aerolvm upgrade stop` again.
+
+**To restart a stopped or failed upgrade**, put its rollout id in an annotation on the AerolCluster. The id is in `status.rollout.id`, and in the `RolloutHeld` condition:
+
+```bash title="Your machine"
+kubectl -n aerolvm-system annotate aerolcluster aerolvm aerolvm.io/restart-rollout=<rollout id>
+```
+
+The operator removes the annotation, then starts the upgrade again, once. It starts from where it stopped. A failed rollback goes back again. An annotation that names another rollout is removed with a `RolloutRestartRefused` event that says why. If the restart does not go through, a `RolloutRestartFailed` event says so; set the annotation again.
+
+**To go back instead**, set `cluster.version` to the version before. The operator rolls back a stopped or failed upgrade too. If you then set `cluster.version` up again, the operator starts a new upgrade.
 
 ## Switch the privilege mode
 
@@ -149,7 +178,7 @@ kubectl -n aerolvm-system cp aerolvm-server-0:/var/lib/sandboxd/backup.tgz ./aer
 kubectl -n aerolvm-system annotate aerolnode aerolvm-server-0 aerolvm.io/maintenance-
 ```
 
-`sandboxd restore` and `sandboxd recover-quorum` run the same way. To recover after losing most servers, put **every** surviving server in maintenance mode first. `recover-quorum` refuses while the AerolVM server runs on any of them. And the operator replaces no lost server while one is in maintenance. The [runbooks](/operational-runbooks/) walk through it.
+`sandboxd restore` and `sandboxd recover-quorum` run the same way. Leave out `--start` in a pod: taking the server out of maintenance mode starts it. Both commands refuse `--start` there before they change anything. To recover after losing most servers, put **every** surviving server in maintenance mode first. `recover-quorum` refuses while the AerolVM server runs on any of them. And the operator replaces no lost server while one is in maintenance. The [runbooks](/operational-runbooks/) walk through it.
 
 ## GitOps with Argo CD
 

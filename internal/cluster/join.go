@@ -1362,6 +1362,7 @@ func (c *Cluster) ensureCAKey(ctx context.Context, caPEM []byte, keyPEM string) 
 			return "", false, err
 		}
 		c.ca.set(ca)
+		c.publishCAKeyHeld()
 		return source, true, nil
 	}
 	if strings.TrimSpace(keyPEM) != "" {
@@ -1377,6 +1378,7 @@ func (c *Cluster) ensureCAKey(ctx context.Context, caPEM []byte, keyPEM string) 
 			return "", false, errors.New("cluster: the CA store's ca.crt is not this cluster's CA")
 		}
 		c.ca.set(ca)
+		c.publishCAKeyHeld()
 		return "ca_store", false, nil
 	}
 	var resp CAKeyResponse

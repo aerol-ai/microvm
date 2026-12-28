@@ -113,6 +113,14 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 		return res, err
 	}
 	live := root == o.liveRoot
+	if o.Start && live {
+		// Before the archive's copy and anything it replaces: in a pod,
+		// --start would fail only once the node is restored
+		// (refuseStartInPod). A restore elsewhere starts nothing.
+		if err := refuseStartInPod(o.Host, "sandboxd restore"); err != nil {
+			return res, err
+		}
+	}
 	if live && o.Host.UnitActive(ctx, sandboxdUnit) {
 		return res, fmt.Errorf("sandboxd is running; stop it first (%s): a restore under a running sandboxd mixes two databases", stopHint(o.Host))
 	}
@@ -265,7 +273,11 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 		}
 	}
 	if !(o.Start && live) {
-		fmt.Fprintln(o.Out, "verify ownership/modes, then start sandboxd")
+		if live && inPodHost(o.Host) {
+			fmt.Fprintln(o.Out, "verify ownership/modes, then "+podStartHint)
+		} else {
+			fmt.Fprintln(o.Out, "verify ownership/modes, then start sandboxd")
+		}
 		return res, nil
 	}
 	node, err := ReadNode(r.path(archiveConfig))

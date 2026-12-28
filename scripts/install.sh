@@ -4165,10 +4165,25 @@ fi
 # every run of this timer. A unit an operator stopped is inactive, not
 # failed, and is left alone.
 if systemctl is-failed --quiet "$UNIT"; then
-	log "sandboxd.service is failed; resetting it and starting it again"
 	clear_streak
+	# Last look before acting, like the restart path's below: a unit an
+	# operator disabled or masked is not ours to start. Lost-quorum
+	# recovery keeps an old server down that way, and started on its old
+	# Raft log it could elect a second leader. Nothing runs between this
+	# read and reset-failed + start, not even log: logger can wait on the
+	# journal, and on a live box a disable that landed in that wait was
+	# undone by the start that followed. install.sh itself always enables
+	# sandboxd.
+	enabled="$(systemctl is-enabled "$UNIT" 2>/dev/null || true)"
+	case "$enabled" in
+	disabled | masked | masked-runtime)
+		log "sandboxd.service is failed and $enabled, so it is left stopped; systemctl enable --now sandboxd starts it"
+		exit 0
+		;;
+	esac
 	systemctl reset-failed "$UNIT"
 	systemctl start "$UNIT" || true
+	log "sandboxd.service was failed; reset it and started it again"
 	exit 0
 fi
 
@@ -4238,16 +4253,18 @@ if ((fails < FAILS_TO_RESTART || span < FAIL_WINDOW_SECONDS)); then
 	log "liveness probe failed ($fails in a row over ${span}s); restarting only after $FAILS_TO_RESTART in a row over ${FAIL_WINDOW_SECONDS}s"
 	exit 0
 fi
+clear_streak
 # Last look before acting: a restart that began while we probed is not ours
-# to repeat.
+# to repeat, and a unit an operator stopped is not ours to start (restart
+# starts an inactive unit). Nothing runs between the look and the restart,
+# not even log: a stop that landed while logger waited on the journal would
+# be undone by the restart. The log line comes after, and keeps "restarting
+# sandboxd.service", which the overload live test counts.
 if [[ "$(unit_prop InvocationID)" != "$invocation" || "$(unit_prop ActiveState)" != "active" ]]; then
-	clear_streak
 	exit 0
 fi
-log "liveness probe failed $fails times in a row over ${span}s; restarting sandboxd.service"
-clear_streak
 systemctl --no-block restart "$UNIT"
-log "sandboxd.service restart requested"
+log "liveness probe failed $fails times in a row over ${span}s; restarting sandboxd.service (restart requested)"
 EOF
 	chmod 0755 "$INSTALL_PREFIX/sandboxd-healthcheck"
 }
@@ -4264,12 +4281,20 @@ Type=oneshot
 ExecStart=$INSTALL_PREFIX/sandboxd-healthcheck
 EOF
 
+	# OnActiveSec: every start of the timer begins the cycle, not only a
+	# boot. Without it, a timer that was off for a while and is started
+	# again (lost-quorum-recovery.md turns it off and on) comes back
+	# "elapsed" with no next run: its Persistent stamp counts OnBootSec as
+	# fired, and OnUnitActiveSec has no base until the service runs once
+	# (seen on systemd 255). That first run can come in sandboxd's first
+	# BOOT_GRACE_SECONDS, where the watchdog only records a failed probe.
 	cat > /etc/systemd/system/sandboxd-healthcheck.timer <<EOF
 [Unit]
 Description=Run AerolVM health watchdog
 
 [Timer]
 OnBootSec=45s
+OnActiveSec=30s
 OnUnitActiveSec=30s
 AccuracySec=5s
 Persistent=true

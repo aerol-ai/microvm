@@ -83,19 +83,60 @@ itself.
    sandboxd.
 2. In one server pod, run the recovery. Follow
    [lost-quorum-recovery.md](lost-quorum-recovery.md) for which server to
-   pick and what the command does:
+   pick and what the command does, with one rule first: if the seed server
+   is left, recover on the seed, even when another server has newer Raft
+   state. This has a cost: writes that only the newer server had are lost.
+   The seed's `cluster.env` sets `SB_CLUSTER_BOOTSTRAP=true` and names no
+   peers, so `recover-quorum --rejoin` refuses on it, and a pod has no
+   tested way yet to join it again (issue #2469). Left in maintenance mode
+   instead, it stops the operator from replacing the lost servers.
+
+   The seed is usually server 0 (`<cluster>-server-0`), but check its file.
+   If server 0 lost its disk after the cell started, the operator made it
+   again with a join, and then no server is the seed. Only the seed prints
+   `SB_CLUSTER_BOOTSTRAP=true`:
+
+   ```bash
+   kubectl -n <namespace> exec <server pod> -- grep SB_CLUSTER_BOOTSTRAP /etc/sandboxd/cluster.env
+   ```
+
+   With no seed left, recover on the server with the newest Raft state.
 
    ```bash
    kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum
    ```
 
-3. Take every server out of maintenance mode:
+   Do not add `--start`. In a pod, maintenance mode starts sandboxd, so
+   the command refuses `--start` before it changes anything.
+
+3. Take only that server out of maintenance mode. sandboxd starts, applies
+   `peers.json` and leads alone:
 
    ```bash
+   kubectl annotate aerolnode <that server> aerolvm.io/maintenance-
+   ```
+
+4. Once `aerolvm cluster-info` shows it as the leader, bring back every
+   other server that is left, one at a time. Never take one out of
+   maintenance mode with its old Raft folder: it still counts the lost
+   servers as voters.
+
+   ```bash
+   kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum --rejoin
    kubectl annotate aerolnode <server> aerolvm.io/maintenance-
    ```
 
-4. Check that a leader is back with `aerolvm cluster-info`. The operator
+   Before the next server, wait until, in `aerolvm describe node <server>`,
+   Status shows Ready and `Voter: true`.
+
+   If another server already leads and the seed is still left, the seed's
+   `--rejoin` refuses. Do not recover it as well: that makes a second
+   cell. Leave it in maintenance mode until issue #2469 gives it a way
+   back. The operator replaces no lost server until it leaves. Out of
+   maintenance mode, sandboxd would start on its old Raft log, and a new
+   server could vote it in as a second leader.
+
+5. Check that a leader is back with `aerolvm cluster-info`. The operator
    then starts new servers in place of the lost ones.
 
 ### Every gateway of a remote cell is gone
@@ -717,9 +758,42 @@ starts no other node. The failed node runs its old version again.
 
 **Fix.**
 
-- Fix the cause, then run `aerolvm upgrade apply <same version>` to go on.
-- Or put every node back: `aerolvm upgrade rollback`.
-- More detail: [cluster-upgrades.md](cluster-upgrades.md).
+- The operator retries a failed rollout by itself: 1 minute after it
+  fails, then 2, 4 and so on, up to 30 minutes between tries. This alert
+  resolves at each retry. The `RolloutHeld` condition on the AerolCluster
+  names the next try and its wait; `status.rolloutRetry.nextTry` says when
+  it is due. If the rollout keeps failing,
+  [SandboxdRolloutRetrying](#sandboxdrolloutretrying) fires.
+- To hold it while you look: set `cluster.upgrade.retryFailed` to false,
+  with `--version` set to the chart version you run now
+  ([the helm line](cluster-upgrades.md#rollout-retrying)).
+- Fix the cause. Then restart it at once with
+  `kubectl -n <namespace> annotate aerolcluster <name> aerolvm.io/restart-rollout=<rollout id>`,
+  or let the next retry run.
+- Or put every node back: set `cluster.version` to the previous version.
+  (`aerolvm upgrade apply` and `rollback` are refused here: the operator
+  owns the version.)
+- More detail: [cluster-upgrades.md](cluster-upgrades.md#rollout-retrying).
+
+## SandboxdRolloutRetrying
+
+**What it means.** The operator retried its failed rollout three times or
+more, and the rollout still fails. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Rollout retrying](cluster-upgrades.md#rollout-retrying).
+
+**Check.** `kubectl -n <namespace> describe aerolcluster <name>`: the
+`RolloutHeld` condition and the `RolloutRetry` events. Then
+`aerolvm upgrade status` for the failed node and its error.
+
+**Fix.** Hold it with `cluster.upgrade.retryFailed: false`, or with
+`aerolvm upgrade stop` while a retry runs. Either hold ends this alert
+about 10 minutes after the running retry ends; a stop ends that retry at
+once. With `retryFailed: false`, a retry that already runs goes on until
+it fails or finishes. If no retry runs, the alert ends about 10 minutes
+after the change. Fix the cause, then restart it with the
+`aerolvm.io/restart-rollout` annotation, or set `cluster.version` back.
+The runbook above has the steps, with the full `helm upgrade` line.
 
 ## AerolVMRolloutStuck
 
@@ -738,9 +812,14 @@ still.
 **Fix.**
 
 - `paused`: check the first upgraded nodes, then `aerolvm upgrade resume`.
+- `stopped`: someone ran `aerolvm upgrade stop`, and the operator never
+  restarts it. Go on with
+  `kubectl -n <namespace> annotate aerolcluster <name> aerolvm.io/restart-rollout=<rollout id>`
+  (the `RolloutHeld` condition has the line), or set `cluster.version`
+  back to roll back.
 - A node that does not come back: see
-  [AerolVMPodNotReady](#aerolvmpodnotready). Then `aerolvm upgrade apply`
-  with the same version, or `aerolvm upgrade rollback`.
+  [AerolVMPodNotReady](#aerolvmpodnotready). Once it is back, restart the
+  rollout with that annotation, or set `cluster.version` back.
 
 ## AerolVMUpgradeStepFailing
 
@@ -760,7 +839,10 @@ stopped.
 
 - A pull error: see [AerolVMPodImagePullStuck](#aerolvmpodimagepullstuck).
 - A node that did not get ready: read its agent log.
-- Then go on with `aerolvm upgrade apply <same version>`, or roll back.
+- The operator retries the failed rollout by itself (see
+  [AerolVMRolloutFailed](#aerolvmrolloutfailed)). To go on at once,
+  restart it with the `aerolvm.io/restart-rollout` annotation. To roll
+  back, set `cluster.version` back.
 
 ## AerolVMFinalizePending
 
@@ -1744,6 +1826,22 @@ cell's short burst before the kubelet refreshes the mount does not page.
 This alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`,
 so it keeps that name and its runbook:
 [Token records unchecked](secrets-and-audit.md#token-records-unchecked).
+
+**Check.** Check that a gateway pod's signer is ready
+(`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
+
+## SandboxdSandboxTokensUnchecked
+
+**What it means.** A gateway or worker of a remote cell has kept answering
+sandbox tokens with 503 for five minutes, because it holds no live gateway
+key to check them with: its mount of the gateway root ConfigMap holds no
+root yet, or the gateways' key feed does not reach it. Callers retry; the
+node never answers a token it could not check with 401. This is an outage
+of the gateways' key feed, not a security incident. A new cell's short
+burst before the kubelet refreshes the mount does not page. This alert is
+the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps
+that name and its runbook:
+[Sandbox tokens unchecked](secrets-and-audit.md#sandbox-tokens-unchecked).
 
 **Check.** Check that a gateway pod's signer is ready
 (`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.

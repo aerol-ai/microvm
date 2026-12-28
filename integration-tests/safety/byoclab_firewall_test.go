@@ -262,7 +262,8 @@ func TestByocLabUpStopsWhenANodeCannotLookUpNames(t *testing.T) {
 			out, code := byocLab(t, env, t.TempDir(), byocLabNodes+`helm=fakehelm
 fakehelm() { echo v3.22.1; }
 need() { :; }; ports_free() { :; }; check_owner() { :; }
-for f in build_images make_cluster cert_manager load_images install_a edge_up firewall enroll install_b auth gate_snap; do
+# root_wait too: it asks B's pods, which are not there, until its cap.
+for f in build_images make_cluster cert_manager load_images install_a edge_up firewall enroll install_b auth gate_snap root_wait; do
   eval "$f() { echo $f >>\"\$STUB_LOG\"; }"
 done
 step() { :; }

@@ -509,6 +509,61 @@ func TestDescribeNode(t *testing.T) {
 	}
 }
 
+// unknownCAKey is the row for a server that sends no ck. That is an older
+// build, or a record cut to fit gossip's 512 bytes, where ck goes first:
+// at the operator's name bound a server's record is 558 bytes whole and
+// 506 sent without node_name and ck. So the row never blames the build
+// alone.
+const unknownCAKey = "unknown (an older build, or its gossip record is too long to carry it)"
+
+// TestDescribeNodeCAKey: the "CA key:" row (#2473) says whether a server
+// holds the cluster CA key, and how to fix one that does not.
+func TestDescribeNodeCAKey(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name string
+		rec  nodeRecord
+		want string
+	}{
+		{"server holds it", nodeRecord{Role: "server", CAKeyHeld: &yes}, "held"},
+		{"server lacks it", nodeRecord{Role: "server", CAKeyHeld: &no}, "missing (run sudo sandboxd adopt on this server)"},
+		{"server and worker lacks it", nodeRecord{Role: "server,worker", CAKeyHeld: &no}, "missing (run sudo sandboxd adopt on this server)"},
+		{"server says nothing", nodeRecord{Role: "server"}, unknownCAKey},
+		{"server and worker says nothing", nodeRecord{Role: "worker,server"}, unknownCAKey},
+		{"older build: no role", nodeRecord{Alive: true}, unknownCAKey},
+		{"new server, ck cut for size", nodeRecord{Role: "server", Version: "v0.8.0"}, unknownCAKey},
+		// External CA: by design, on every node, a worker's included.
+		{"external-CA server", nodeRecord{Role: "server", ExternalCA: true}, "none: an external CA signs (no node holds a key)"},
+		{"external-CA worker", nodeRecord{Role: "worker", ExternalCA: true}, "none: an external CA signs (no node holds a key)"},
+		{"worker", nodeRecord{Role: "worker"}, "-"},
+		{"gateway", nodeRecord{Role: "ingress"}, "-"},
+		{"gone from gossip", nodeRecord{}, "-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.rec.caKey(); got != tc.want {
+				t.Fatalf("caKey = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	h, f := standardFleet(t)
+	f.addMember(map[string]any{"node_id": "srv-b", "role": "server", "alive": true, "api_url": "https://srv-b:21212",
+		"ca_key_held": false, "capacity": map[string]any{}})
+	if code := h.run("describe", "node", "srv-b"); code != exitOK {
+		t.Fatal(h.stderr.String())
+	}
+	if out := h.stdout.String(); !strings.Contains(out, "CA key:             missing (run sudo sandboxd adopt on this server)\n") {
+		t.Fatalf("describe srv-b = %s", out)
+	}
+	if code := h.run("describe", "node", "srv-a"); code != exitOK || !strings.Contains(h.stdout.String(), "CA key:             unknown") {
+		t.Fatalf("describe srv-a = %d %s", code, h.stdout.String())
+	}
+	f.addMember(map[string]any{"node_id": "srv-x", "role": "server", "alive": true, "api_url": "https://srv-x:21212",
+		"external_ca": true, "capacity": map[string]any{}})
+	if code := h.run("describe", "node", "srv-x"); code != exitOK || !strings.Contains(h.stdout.String(), "CA key:             none: an external CA signs") {
+		t.Fatalf("describe srv-x = %d %s", code, h.stdout.String())
+	}
+}
+
 func TestCordonAndUncordon(t *testing.T) {
 	h, f := standardFleet(t)
 	if code := h.run("cordon", "srv-a", "wkr-2"); code != exitOK || h.stdout.String() != "node/srv-a cordoned\nnode/wkr-2 cordoned\n" {

@@ -881,6 +881,33 @@ groups:
           description: "{{ $labels.instance }} could not renew its cluster node cert for over 24 hours (aerolvm_cert_renew_failures_total keeps rising). Check that a server holds the CA key (`sandboxd adopt` on the seed, then on each server), that the node can reach a server on TCP 7002, and that the node was not deleted. A cert that expires can't renew: the node then needs a new join token."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
+      # Who holds the cluster CA key (#2473). Every join and renewal is
+      # signed with it. Servers that joined with the old two-pass
+      # cluster-join.sh, on any version, never got it (the seed signed their
+      # CSR and kept the key), so on such a cluster the seed can be the only
+      # holder; lose that machine and no node can join, and in 90 days Raft
+      # stops as the certificates run out. Each server with the cluster's
+      # own CA says 1 or 0; gateways, workers and external-CA clusters say
+      # nothing, so this cannot fire there. Grouped by job: one cluster per
+      # job in the setup Prometheus (setup/obs). If you scrape several
+      # clusters under one job (the docs' dashboard page shows a single
+      # "sandboxd" job), group by your cluster label instead, or they count
+      # as one cluster. max_over_time keeps a holder counted for 30 minutes
+      # after its last report, so a restart or a down machine is not a page
+      # here (other alerts cover those); a holder gone longer stops
+      # counting. The count keeps a one-server cluster quiet: it has no
+      # second server to hold a copy.
+      - alert: SandboxdClusterCAKeyOnTooFewServers
+        expr: sum by (job) (max_over_time(aerolvm_cluster_ca_key_held[30m])) < 2 and count by (job) (max_over_time(aerolvm_cluster_ca_key_held[30m])) >= 2
+        for: 30m
+        labels:
+          severity: warning
+          component: cluster-mtls
+        annotations:
+          summary: "Fewer than two servers report holding the cluster CA key"
+          description: "Only {{ $value }} server(s) of {{ $labels.job }} report holding the cluster CA key. It signs every join and node cert renewal, so with fewer than two holders, losing one machine stops them all. Run `sudo sandboxd adopt` on each server that lacks it (`aerolvm describe node <server>` shows CA key: missing). With none left, plain adopt can't work: see the runbook (`sudo sandboxd adopt --ca-key` from a saved copy)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#cluster-ca-key-on-too-few-servers"
+
       # One-line joins failing in bulk: a bad token in an autoscaling
       # template, a firewall blocking the dial-back, or a token spray.
       - alert: SandboxdClusterJoinsFailing
@@ -1211,6 +1238,28 @@ groups:
           summary: "a node cannot check API token records ({{ $labels.key }})"
           description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+
+      # A remote cell's gateway or worker answered sandbox tokens with 503
+      # because it holds no live gateway key to check them with
+      # (internal/service VerifySandboxToken, aerolvm_sandbox_tokens_unchecked_total).
+      # The same rule as SandboxdTokenRecordsUnchecked, for sandbox tokens:
+      # some in every 2-minute window, for five minutes. A new cell's
+      # workers answer 503 until the kubelet refreshes their mount, and
+      # that burst must not page, so there is no first-event clause: a
+      # first event is the normal case on every new cell. No root at all
+      # pages as SandboxdGatewayRootMissing too; this one also covers a
+      # node that pins the root but whose key feed does not reach it, when
+      # only sandbox tokens are used there.
+      - alert: SandboxdSandboxTokensUnchecked
+        expr: sum by (instance, key) (increase(aerolvm_sandbox_tokens_unchecked_total[2m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node cannot check sandbox tokens ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused sandbox tokens it could not check ({{ $labels.key }}): it holds no live gateway key, because its mount of the gateway root ConfigMap holds no root yet or the gateways' key feed has not reached it since it started. It fails closed: callers with sandbox tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#sandbox-tokens-unchecked"
 
       # A gateway or worker of a remote cell refused an identity file a
       # source served (internal/identity approved_file.go, #2168): the
@@ -1875,6 +1924,28 @@ groups:
           summary: "a cluster rollout failed"
           description: "The rollout is failed and starts no new node. `aerolvm upgrade status` names the failed node and its error. Fix it and run `aerolvm upgrade apply` with the same version to resume, or `aerolvm upgrade rollback`."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#rollout-failed"
+
+      # On Kubernetes the operator retries its own failed rollout (#2385,
+      # spec.upgrade.retryFailed): 1 minute after it fails, then 2, 4 and
+      # so on, up to 30, with no end. Each retry turns the rollout from
+      # failed to running, so SandboxdRolloutFailed resolves at every retry
+      # and fires again a minute after the next failure. The operator's
+      # count only grows until the rollout ends, so this one keeps firing.
+      # A stop or retryFailed false holds the rollout with no retry to
+      # come: the operator then drops the series, and this ends too.
+      # From the third retry: three failures in a row are not a blip. The
+      # 10-minute window holds it across a failed scrape or an operator
+      # restart, so neither pages again. The charts carry it as is.
+      - alert: SandboxdRolloutRetrying
+        expr: max by (aerolcluster_namespace, aerolcluster) (max_over_time(aerolvm_operator_rollout_retries[10m])) >= 3
+        for: 1m
+        labels:
+          severity: critical
+          component: rollout
+        annotations:
+          summary: "the operator keeps retrying a failed rollout"
+          description: "The operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} has retried its failed rollout {{ $value }} times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout, and status.rolloutRetry, which says when the next try is; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs, which ends that retry at once. This alert then ends about 10 minutes after the running retry ends, or after the change if none runs."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#rollout-retrying"
 
       # A rollout that sits in one state for an hour: a node that never
       # comes back, a pause nobody resumed, a finalize waiting on a down

@@ -55,6 +55,12 @@ type fakeAPI struct {
 	applyErr   error
 	applied    []string
 	rolledBack int
+	// reqs is every apply's request, in order. leader, when set, answers
+	// applies and rollbacks the way a leader's command table does, on
+	// rollout (upgrade_hold_test.go); rollbackErr refuses rollbacks.
+	reqs        []upgradewire.ApplyRequest
+	leader      *fakeLeader
+	rollbackErr error
 	// transfers counts TransferLeadership calls; transferErr refuses them.
 	transfers   int
 	transferErr error
@@ -378,8 +384,12 @@ func (f *fakeAPI) ApplyImages(_ context.Context, v string, req upgradewire.Apply
 	f.scopes = append(f.scopes, req.Scope)
 	f.floors = append(f.floors, req.UpgradeFromMin)
 	f.downtimes = append(f.downtimes, req.AllowDowntime)
+	f.reqs = append(f.reqs, req)
 	if f.applyErr != nil {
 		return nil, f.applyErr
+	}
+	if f.leader != nil {
+		return f.leader.apply(f, v, req)
 	}
 	// The leader's checkApplyFloor, before its cluster version check: a
 	// servers-only apply needs a floor, and no other scope takes one.
@@ -459,6 +469,12 @@ func (f *fakeAPI) SubCARenewalInstalled(_ context.Context, id string) (subcawire
 }
 func (f *fakeAPI) Rollback(context.Context) error {
 	f.rolledBack++
+	if f.rollbackErr != nil {
+		return f.rollbackErr
+	}
+	if f.leader != nil {
+		return f.leader.rollback(f)
+	}
 	return nil
 }
 

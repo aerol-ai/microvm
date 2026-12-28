@@ -49,6 +49,86 @@ version.
    cluster_version` and changes nothing: finish the rollback, then apply
    again, which starts a new rollout.
 
+On Kubernetes, `aerolvm upgrade apply` and `rollback` are refused: the
+operator owns the version. The operator retries a failed rollout by
+itself (see [Rollout retrying](#rollout-retrying)). To go back, set
+`spec.version` (the chart's `cluster.version`) to the previous version.
+
+## Rollout retrying
+
+`SandboxdRolloutRetrying`. Kubernetes only. The operator retried its own
+failed rollout three times or more, and the rollout still fails.
+
+The operator retries a failed rollout when `spec.upgrade.retryFailed` is
+true (the chart's `cluster.upgrade.retryFailed`, true by default). It
+waits 1 minute after the failure, then 2, 4, 8 and 16, then 30 minutes
+between retries, with no limit on the count. Each retry sends the rollout
+on from where it failed, under the same rollout id. So
+`SandboxdRolloutFailed` resolves at each retry and fires again after the
+next failure. This alert keeps firing until about 10 minutes after the
+rollout finishes, or after you hold it (below).
+
+**What to look at.**
+
+- `kubectl -n <namespace> describe aerolcluster <name>`. The
+  `RolloutHeld` condition names the rollout, its error, the next retry
+  and how long it waits. The `RolloutRetry` events list each retry.
+  `status.rolloutRetry` holds the count, and `nextTry` says when the next
+  retry is due.
+- `aerolvm upgrade status` names the failed node and its error. Read
+  [Rollout failed](#rollout-failed) for the common errors.
+- `kubectl describe aerolnode <name>` for that node: its events name the
+  image and why its step failed.
+
+**To hold it** while you look:
+
+- Set `spec.upgrade.retryFailed` to false. Name the chart version this
+  release runs now (`helm -n <namespace> list` shows it). Without
+  `--version`, Helm takes the newest chart, which could start another
+  upgrade in the middle of this one:
+
+  ```bash
+  helm upgrade aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version <the version you run now> \
+    --namespace <namespace> --reuse-values \
+    --set cluster.upgrade.retryFailed=false
+  ```
+
+  The rollout stays failed until a person restarts it. The `RolloutHeld`
+  condition says so.
+- Or run `aerolvm upgrade stop` while a retry runs. The operator never
+  restarts a rollout a person stopped, whatever `retryFailed` says. Only
+  while the leader still runs v0.7.14, during the move from it: a stop
+  that lands just as the operator sends its apply can be restarted once.
+  If the rollout runs again, run `aerolvm upgrade stop` again.
+
+Either way, no new retry starts, and this alert ends about 10 minutes
+after the running retry ends. A stop ends that retry at once. With
+`retryFailed` false, a retry that already runs goes on until it fails or
+finishes, and the alert stays until then. If no retry runs, the alert
+ends about 10 minutes after the change. `status.rolloutRetry` keeps the
+count for when retries start again.
+
+Say you set `retryFailed` to false while a retry waits, and back to true
+after its due time (`nextTry`). The operator then sends that retry at its
+next pass. It does not wait again.
+
+**To restart it** once the cause is fixed, name the rollout id (from
+`status.rollout.id` or the `RolloutHeld` condition) in an annotation:
+
+```bash
+kubectl -n <namespace> annotate aerolcluster <name> aerolvm.io/restart-rollout=<rollout id>
+```
+
+The operator removes the annotation, then restarts the rollout once. It
+restarts a stopped rollout or a failed one, to the version in
+`spec.version`. A failed rollback is sent back again. It removes an
+annotation that names another rollout, with a `RolloutRestartRefused`
+event that says why. If the restart does not go through, a
+`RolloutRestartFailed` event says so; set the annotation again.
+
+**To go back** instead, set `spec.version` to the previous version. The
+operator rolls back a stopped or failed rollout.
+
 ## Rollout stuck
 
 `SandboxdRolloutStuck`: one state for over an hour.
@@ -56,7 +136,9 @@ version.
 - `paused`: the `--pause-after` canary is done. Check the canary nodes,
   then `aerolvm upgrade resume` (or `aerolvm upgrade rollback`).
 - `stopped`: someone ran `aerolvm upgrade stop`. `aerolvm upgrade apply`
-  with the same version continues; `rollback` undoes it.
+  with the same version continues; `rollback` undoes it. On Kubernetes,
+  restart it with the `aerolvm.io/restart-rollout` annotation (see
+  [Rollout retrying](#rollout-retrying)), or set `spec.version` back.
 - `staging`: a node does not answer its stage call. A node that never
   answers fails after one `--node-timeout`; check that servers can reach
   it on TCP 7002.
@@ -253,12 +335,15 @@ shows `servers only` or `data-plane only` under Settings):
    cell's `spec.version` moves. The customer's gateways and workers stay
    on their release. The fleet manager sets
    `spec.orchestrator.controlOnly.upgradeFromMin` in the same update: the
-   new version's `upgrade_from_min`. From the first release after v0.8.0,
-   a `helm upgrade` to the new release's published chart sets it when
-   `cluster.version` is empty or names that release: the chart carries its
-   own release's value. v0.8.0's chart does not, so set it by hand there.
-   Remove a floor you set by hand when you move to a chart after v0.8.0.
-   Until you do, the chart uses the later of yours and its own.
+   new version's `upgrade_from_min`. From v0.8.0 on, a `helm upgrade` to
+   the new release's published chart sets it when `cluster.version` is
+   empty or names that release: the chart carries its own release's value.
+   Set it by hand only when `cluster.version` names another release, or
+   for a chart from a checkout, which carries no value. If you set one and
+   `cluster.version` is empty or names the chart's release, the chart uses
+   the later of the two.
+   Remove a floor you set by hand once you no longer need it:
+   `helm upgrade --reuse-values` keeps it.
    If it is empty, no upgrade starts, and the operator says why in an
    `UpgradeNotStarted` Warning event.
 2. Later, in the customer's window, Aerol's fleet manager moves the data
@@ -379,6 +464,14 @@ helm upgrade aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version <target> \
 `<target>` is the rollout's release without the `v`, for example `0.9.0`.
 On the EKS stack, update the stack with that AerolVM version instead. The
 new operator reports its release by itself. Then start the rollout again.
+
+Below cluster version 33 the cell does not keep the release, so the
+operator does not send it. It sends on its first pass after the
+data-plane (or whole) rollout's finalize, which is within about 30
+seconds. A send that fails goes again after 30 seconds, and the wait
+doubles up to 15 minutes. So a rollout refused as `unknown` right after
+that finalize can start again a minute later.
+
 The metric `aerolvm_rollout_operator_skew_refusals_total` counts the
 refusals: key `skew` for an operator that is too old, key `unknown` for
 one that never reported.

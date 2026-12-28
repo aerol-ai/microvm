@@ -410,6 +410,16 @@ func TestNodeDetailCounts(t *testing.T) {
 	if strings.Join(d.SandboxIDs, ",") != "sb-a,sb-b" {
 		t.Fatalf("sandbox ids = %v, want the first two in id order", d.SandboxIDs)
 	}
+	// The cluster's CA mode rides every answer (#2473): with an external
+	// CA no node holds a key, and describe says so.
+	if d.ExternalCA {
+		t.Fatal("a cluster with its own CA answered external_ca")
+	}
+	c.cfg.ClusterExternalCA = true
+	if d, err := c.NodeDetail(ctx, "wkr-1", 0); err != nil || !d.ExternalCA {
+		t.Fatalf("external-CA detail = %+v %v", d, err)
+	}
+	c.cfg.ClusterExternalCA = false
 	// No fresh heartbeat: running is unknown and falls back to owned.
 	if d, _ := c.NodeDetail(ctx, "wkr-2", 0); d.RunningKnown || d.SandboxesRunning != 1 || d.SandboxIDs != nil {
 		t.Fatalf("stale detail = %+v", d)

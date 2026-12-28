@@ -460,13 +460,39 @@ jobs:
       # are in the log by 3 minutes, so it names the test: from the test's
       # own alarm, or from go test's SIGQUIT a minute later when a GC
       # stop-the-world keeps the alarm from running.
+      #
+      # Like every "(advisory)" step, it runs even when the unit tests above
+      # failed (!cancelled()), so a flake there does not hide its result.
+      # continue-on-error keeps a failure here from failing the job, and a
+      # cancelled run skips it (integration-tests/safety
+      # TestAdvisoryStepsRunAfterAFailure).
       - name: Confined WASM worker as root (advisory)
-        if: matrix.group == 'rest'
+        if: ${{ !cancelled() && matrix.group == 'rest' }}
         continue-on-error: true
         timeout-minutes: 5
         run: |
           sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" GOCACHE=/tmp/root-go-build \
             go test -count=1 -timeout 2m -run '^(TestConfinedWorkerEndToEnd|TestWorkerFenceBlocksConfinedWorker|TestWorkerFenceGuestListeners|TestConfinedWorkerProxiesHTTP|TestWorkerCannotAnswerOnOtherLoopback|TestWorkerSeccompRefusesLingerAndSocketpair|TestWorkerFenceDropsSubnetBroadcast|TestWorkerFenceNATByOriginalTuple|TestFenceTableListsWithNft|TestWorkerSeccompRefusesOtherSocketTypes|TestGuestListenerRefusesSCTPAndDeviceBoundE2E|TestFuseFileFromWorkerHoldsNoSandboxdThread|TestWorkerFenceDropsSubnetNetworkAddress|TestWorkerCannotShutSandboxdsOutput|TestConfinedWorkerSignalsReady|TestWorkerCannotReachASiblingsSpillFolder|TestSharedSpillFolder|TestConfinedWorkerDrainsOnStop)$' -v ./pkg/wasm/worker
+
+      # #2415 on the runner's own dockerd: on a user-defined
+      # SB_DOCKER_NETWORK a sandbox whose egress is blocked resolves no
+      # names through dockerd's embedded resolver, and a pause made as
+      # before the fix still does (the control). The control skips where
+      # dockerd has a dns list of its own: dockerd reaches those servers
+      # from the container, so it never leaks. Some hosted runners set a
+      # dns list in daemon.json (seen on Azure westus2), and there the
+      # control skips. Others set none (seen on Azure eastus and AWS
+      # us-east-1), and there it runs. Root for the iptables block. It pulls busybox and
+      # the pause image and needs outbound DNS from the runner's
+      # containers, so it is advisory, not a gate. Like the step above, it
+      # runs even when the unit tests failed.
+      - name: Docker DNS on a user-defined network, as root (advisory)
+        if: ${{ !cancelled() && matrix.group == 'rest' }}
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          sudo env "PATH=$PATH" "GOMODCACHE=$(go env GOMODCACHE)" GOCACHE=/tmp/root-go-build \
+            go test -count=1 -timeout 5m -tags e2e -run '^TestE2EUserNetworkDNSLeavesFromTheSandbox$' -v ./pkg/docker/
 
       # A confidential guest's agent runs as root and starts the sandbox's
       # program as the image's user (cmd/toolboxd main_user.go). The start

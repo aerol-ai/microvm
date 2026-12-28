@@ -380,6 +380,20 @@ groups:
           description: "The rollout stopped at its first failed node and starts no other. That node runs its old version again. `aerolvm upgrade status` names the node and the error."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmrolloutfailed"
 
+      # A copy of setup/prometheus/sandboxd-alerts.yml's rule (#2385). The
+      # operator retries its failed rollout, so AerolVMRolloutFailed
+      # resolves at each retry; the retry count keeps this one firing.
+      - alert: SandboxdRolloutRetrying
+        expr: max by (aerolcluster_namespace, aerolcluster) (max_over_time(aerolvm_operator_rollout_retries[10m])) >= 3
+        for: 1m
+        labels:
+          severity: critical
+          component: rollout
+        annotations:
+          summary: "the operator keeps retrying a failed rollout"
+          description: "The operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} has retried its failed rollout {{ $value }} times, and the rollout has not finished. It goes on retrying, every 30 minutes at most. `kubectl describe aerolcluster` shows the RolloutHeld condition, which names the rollout, and status.rolloutRetry, which says when the next try is; `aerolvm upgrade status` names the failed node and its error. To stop the retries, set spec.upgrade.retryFailed to false, or run `aerolvm upgrade stop` while a retry runs, which ends that retry at once. This alert then ends about 10 minutes after the running retry ends, or after the change if none runs."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-upgrades.md#rollout-retrying"
+
       # §19: a rollout step stuck past its deadline. On Kubernetes the
       # operator changes each agent's image; a step that never finishes
       # holds the rollout in one state.
@@ -938,6 +952,17 @@ groups:
           summary: "a node cannot check API token records ({{ $labels.key }})"
           description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+
+      - alert: SandboxdSandboxTokensUnchecked
+        expr: sum by (instance, key) (increase(aerolvm_sandbox_tokens_unchecked_total[2m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node cannot check sandbox tokens ({{ $labels.key }})"
+          description: "{{ $labels.instance }} refused sandbox tokens it could not check ({{ $labels.key }}): it holds no live gateway key, because its mount of the gateway root ConfigMap holds no root yet or the gateways' key feed has not reached it since it started. It fails closed: callers with sandbox tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#sandbox-tokens-unchecked"
 
       - alert: SandboxdIdentityApprovalRefused
         expr: |

@@ -1612,6 +1612,9 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 		// wantCreates: creates the server saw; each made one runs a probe
 		// command, unless its create failed.
 		wantCreates int
+		// lateNote: the "stopping" note's goroutine starts late, after the
+		// probe that Ctrl-C stopped could have left the set (#2478).
+		lateNote bool
 	}{
 		{name: "the probe sandbox is deleted", wantCreates: 1,
 			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es); press Ctrl-C again to stop at once and leave them",
@@ -1641,11 +1644,46 @@ func TestK8sVerifyInterrupted(t *testing.T) {
 			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es)",
 			wantWarning:  "aerolvm: warning: the probe sandbox NAME was not made before verify stopped, but its create may still finish",
 			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; these may still appear, as their create may finish after verify stopped: NAME" + sealedLeft},
+		{name: "the probe sandbox is deleted, and the note starts late", wantCreates: 1, lateNote: true,
+			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es); press Ctrl-C again to stop at once and leave them",
+			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; no probe sandbox is left"},
+		{name: "the sealed probe's create fails after Ctrl-C, and the note starts late", sealed: true, failCreate: true, lateNote: true,
+			wantStopping: "aerolvm: stopping (interrupt): deleting 1 probe sandbox(es)",
+			wantWarning:  "aerolvm: warning: the probe sandbox NAME was not made before verify stopped, but its create may still finish",
+			wantFinal:    "aerolvm: k8s verify stopped (interrupt) before it finished; these may still appear, as their create may finish after verify stopped: NAME" + sealedLeft},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
 			started := make(chan struct{}, 1)
 			h.app.stderr = k8sSlowStopping{w: h.stderr, started: started}
+			if c.lateNote {
+				// The note's goroutine waits, before it counts, until the
+				// probe set changes after it began, or 300 ms. If drop or
+				// mayAppear did not wait for the note, the probe that
+				// Ctrl-C stopped would leave the set first and the note
+				// would count none.
+				var mu sync.Mutex
+				var changed chan struct{}
+				k8sProbeSetChanged = func() {
+					mu.Lock()
+					defer mu.Unlock()
+					if changed != nil {
+						close(changed)
+						changed = nil
+					}
+				}
+				k8sStoppingNoteHook = func() {
+					ch := make(chan struct{})
+					mu.Lock()
+					changed = ch
+					mu.Unlock()
+					select {
+					case <-ch:
+					case <-time.After(300 * time.Millisecond):
+					}
+				}
+				t.Cleanup(func() { k8sProbeSetChanged, k8sStoppingNoteHook = nil, nil })
+			}
 			args := []string{"k8s", "verify"}
 			var kubectl func(context.Context, func(context.Context, ...string) ([]byte, error), ...string) ([]byte, error)
 			if c.sealed {

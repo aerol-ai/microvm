@@ -49,6 +49,7 @@ type nodeRecord struct {
 	Zone          string            `json:"zone,omitempty"`
 	Labels        map[string]string `json:"labels,omitempty"`
 	CapacityStale bool              `json:"capacity_stale,omitempty"`
+	CAKeyHeld     *bool             `json:"ca_key_held,omitempty"`
 	Capacity      struct {
 		HostCPUCores      int     `json:"host_cpu_cores"`
 		HostMemoryTotalMB int     `json:"host_memory_total_mb"`
@@ -74,6 +75,9 @@ type nodeRecord struct {
 	// CreatesInFlight: creates reserved on the node, not yet placed or
 	// released. A server from before it sends none.
 	CreatesInFlight int `json:"creates_in_flight"`
+	// ExternalCA: the cluster takes its certificates from an external CA,
+	// so no node holds a CA key. A server from before it sends none.
+	ExternalCA bool `json:"external_ca,omitempty"`
 }
 
 func (n nodeRecord) role() string {
@@ -103,6 +107,31 @@ func (n nodeRecord) status() string {
 		parts = append(parts, "Leader")
 	}
 	return strings.Join(parts, ",")
+}
+
+// caKey is describe's "CA key:" row (#2473): whether a server holds the
+// cluster CA key, which signs every join and certificate renewal. A server
+// that joined the old CSR way never got it; `sudo sandboxd adopt` on that
+// server fetches it from one that has it. Under an external CA no node
+// holds a key, by design. A server that says nothing otherwise runs an
+// older build, or sends a record too long for gossip: ck is the first
+// field cut to fit (pkg/gossipwire cutDowns), which a long node name or
+// URL can need.
+func (n nodeRecord) caKey() string {
+	switch {
+	case n.ExternalCA:
+		return "none: an external CA signs (no node holds a key)"
+	case n.CAKeyHeld != nil && *n.CAKeyHeld:
+		return "held"
+	case n.CAKeyHeld != nil:
+		return "missing (run sudo sandboxd adopt on this server)"
+	}
+	for _, r := range strings.Split(n.role(), ",") {
+		if r == "server" || r == "mixed" {
+			return "unknown (an older build, or its gossip record is too long to carry it)"
+		}
+	}
+	return "-"
 }
 
 func (n nodeRecord) hasHeartbeat() bool {
@@ -431,6 +460,7 @@ func describeNode(ctx context.Context, a *app, c *commonFlags, call kindCall) in
 		{"Version:", dash(r.Version)},
 		{"Voter:", strconv.FormatBool(r.Voter)},
 		{"Leader:", strconv.FormatBool(r.Leader)},
+		{"CA key:", r.caKey()},
 		{"Cordoned:", strconv.FormatBool(r.Drained)},
 		{"API URL:", dash(r.APIURL)},
 		{"Internal URL:", dash(r.InternalURL)},

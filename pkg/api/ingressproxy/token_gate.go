@@ -9,6 +9,7 @@ package ingressproxy
 // good token.
 //
 //	?token=<t> ── verify + scope + not revoked ── bad ─► 401 / 403, no cookie
+//	           ├─ no key here to check it yet ─► 503 + Retry-After, no cookie
 //	           └─ good ─► Set-Cookie __Host-aerolvm-token (Secure, HttpOnly,
 //	                      SameSite=Lax, Path=/, no Domain) + 302 to the same
 //	                      URL without the token
@@ -87,10 +88,14 @@ func (h *handlers) gatePort(w http.ResponseWriter, r *http.Request, id string, p
 	}
 	// A browser can hold more than one cookie of this name only if a page
 	// on this same host set one; any that covers the request lets it in.
+	// One the node could not check may be that one, so its 503 outranks
+	// the others' refusals.
 	var lastErr error
 	for _, raw := range cookies {
 		if _, err := h.checkPortToken(raw, scope, notBefore); err != nil {
-			lastErr = err
+			if !errors.Is(lastErr, sandboxtoken.ErrUnchecked) {
+				lastErr = err
+			}
 			continue
 		}
 		stripTokenCookie(r.Header)
@@ -121,10 +126,23 @@ func (h *handlers) checkPortToken(raw string, scope sandboxtoken.Request, notBef
 	return claims, nil
 }
 
+// tokenUncheckedRetryAfter is the Retry-After, in seconds, of a token the
+// node could not check: the API's for the same window (pkg/api
+// identityStaleRetryAfter).
+const tokenUncheckedRetryAfter = "5"
+
 // writeGateRefusal answers a bad token: 403 naming the part for a good
 // token used out of scope, 401 naming the reason otherwise. Neither says
-// anything taken from the token.
+// anything taken from the token. A token the node could not check (no key
+// here yet) is 503 with Retry-After: it may be good, so the visitor's
+// client should try again, not drop it.
 func writeGateRefusal(w http.ResponseWriter, err error) {
+	if errors.Is(err, sandboxtoken.ErrUnchecked) {
+		w.Header().Set("Retry-After", tokenUncheckedRetryAfter)
+		w.Header().Set("Cache-Control", "no-store")
+		apihttp.WriteError(w, http.StatusServiceUnavailable, "sandbox token not checked: this node has no key to check it with yet; retry shortly")
+		return
+	}
 	var se *sandboxtoken.ScopeError
 	if errors.As(err, &se) {
 		apihttp.WriteError(w, http.StatusForbidden, "this sandbox token does not cover this request: "+se.Part)
