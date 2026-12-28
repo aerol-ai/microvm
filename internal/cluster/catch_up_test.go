@@ -600,7 +600,13 @@ func TestFollowerCatchesUpOnlyWithEveryCommittedPlacement(t *testing.T) {
 			t.Fatal("follower never caught up")
 		}
 		sawCatchingUp = true
-		if page := follower.PlacementPage(PlacementPageRequest{Limit: MaxPlacementPageLimit}); page.Authoritative {
+		// The page reads the flag itself, so read the flag again only after
+		// the page (#2086): catch-up may end between the loop's read and
+		// the page's, and then an authoritative page is right. The flag
+		// only goes from catching up to caught up, so one that still says
+		// catching up after an authoritative page means the page broke
+		// the rule.
+		if page := follower.PlacementPage(PlacementPageRequest{Limit: MaxPlacementPageLimit}); page.Authoritative && !follower.PlacementViewCaughtUp() {
 			t.Fatal("authoritative page while catching up")
 		}
 		time.Sleep(2 * time.Millisecond)
