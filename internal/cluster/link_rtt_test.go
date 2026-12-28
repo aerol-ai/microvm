@@ -94,18 +94,20 @@ func TestLinkRTTIsTheSlowestSession(t *testing.T) {
 	if v, ok := linkRTTOf(peer); ok {
 		t.Fatalf("a value before any ping: %v", v)
 	}
-	s0.rtt.Store(int64(10 * time.Millisecond))
-	s1.rtt.Store(int64(30 * time.Millisecond))
+	// The slower session is on lane 0, read first: a value that took
+	// the last session read would show lane 1's 10 ms.
+	s0.rtt.Store(int64(30 * time.Millisecond))
+	s1.rtt.Store(int64(10 * time.Millisecond))
 	c.publishRTT(peer)
 	if v, _ := linkRTTOf(peer); v != (30 * time.Millisecond).Seconds() {
-		t.Fatalf("two sessions at 10 ms and 30 ms: %v, want the slower", v)
+		t.Fatalf("lane 0 at 30 ms and lane 1 at 10 ms: %v, want the slower", v)
 	}
-	_ = s1.mux.Close()
+	_ = s0.mux.Close()
 	c.publishRTT(peer)
 	if v, _ := linkRTTOf(peer); v != (10 * time.Millisecond).Seconds() {
 		t.Fatalf("after the slow session closed: %v, want the open one's", v)
 	}
-	_ = s0.mux.Close()
+	_ = s1.mux.Close()
 	c.publishRTT(peer)
 	if v, ok := linkRTTOf(peer); ok {
 		t.Fatalf("no session open, value still %v", v)
