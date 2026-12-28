@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -209,4 +210,46 @@ func (c *feedCell) GatewayKeys() (cluster.GatewayKeys, bool) { c.reads++; return
 
 func (c *feedCell) WriteGatewayKeys(context.Context, cluster.GatewayKeys) (cluster.GatewayKeys, error) {
 	return c.rec, nil
+}
+
+// TestGatewayKeysReadAtAGatewayNotModified (#2104): a signer gateway
+// answers a read that names the tag of its entries with none, and says
+// so. The revoked list keeps its own rule: sent to a reader that holds
+// another version, not to one at the head. Another tag gets the entries.
+func TestGatewayKeysReadAtAGatewayNotModified(t *testing.T) {
+	h := signerGatewayHandlers(t, true)
+	read := func(q url.Values) (*httptest.ResponseRecorder, cluster.GatewayKeysAnswer) {
+		t.Helper()
+		path := cluster.PublicInternalGatewayKeysPath
+		if len(q) > 0 {
+			path += "?" + q.Encode()
+		}
+		rr := httptest.NewRecorder()
+		h.clusterInternalGatewayKeys(rr, asRolePeer(httptest.NewRequest(http.MethodGet, path, nil), "wkr-1", cluster.JoinRoleWorker))
+		var got cluster.GatewayKeysAnswer
+		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil {
+			t.Fatalf("%s = %d %s", path, rr.Code, rr.Body.String())
+		}
+		return rr, got
+	}
+	_, full := read(nil)
+	tag := cluster.GatewayKeysTag(full.GatewayKeys)
+	for _, tc := range []struct {
+		name                string
+		q                   url.Values
+		entries, list, same bool
+	}{
+		{"no tag", url.Values{cluster.RevokedMarkParam: {"0.0"}}, true, false, false},
+		{"its entries' tag", url.Values{cluster.GatewayKeysTagParam: {tag}}, false, true, true},
+		{"its entries' tag, the list's head", url.Values{cluster.GatewayKeysTagParam: {tag}, cluster.RevokedMarkParam: {"0.0"}}, false, false, true},
+		{"another tag", url.Values{cluster.GatewayKeysTagParam: {"x"}, cluster.RevokedMarkParam: {"0.0"}}, true, false, false},
+	} {
+		_, got := read(tc.q)
+		if (len(got.Entries) > 0) != tc.entries || (got.RevokedSigned != nil) != tc.list || got.EntriesUnchanged != tc.same || got.Generation != full.Generation {
+			t.Errorf("%s: %d entries, list %v, unchanged %v, generation %d", tc.name, len(got.Entries), got.RevokedSigned != nil, got.EntriesUnchanged, got.Generation)
+		}
+	}
+	steady, _ := read(url.Values{cluster.RevokedMarkParam: {"0.0"}})
+	cond, _ := read(url.Values{cluster.GatewayKeysTagParam: {tag}, cluster.RevokedMarkParam: {"0.0"}})
+	t.Logf("a steady read at a signer gateway: %d body bytes in full, %d not modified", steady.Body.Len(), cond.Body.Len())
 }
