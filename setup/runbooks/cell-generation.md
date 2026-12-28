@@ -64,18 +64,16 @@ a network drop, or from a value saved to disk, so the client lists again
 and gets the restored view. The restored history reuses the old numbers,
 and the generation is what tells them apart.
 
-Two cases still need a restart:
+A gateway on a build before this change wrote bare numbers (`<index>`, no
+generation). Once the cell has been restored, or recovered with
+`recover-quorum`, a gateway answers every bare number `410`, also after
+the gateway restarts: it reads from its own database that the cell's
+generation came from a restore. A client that held a bare number lists
+once more. Before any restore, a bare number is taken as the current
+generation's.
 
-- **A bare number after a restore.** A gateway on a build before this
-  change wrote bare numbers (`<index>`, no generation). A gateway takes a
-  bare number as its own generation's until it sees another id, and it
-  keeps that fact in memory only: a gateway that restarted after the
-  restore takes a bare number from before it. So after a restore, if any
-  gateway restarted since the restore, restart the clients that may still
-  hold a bare number: one that was offline since the upgrade to this
-  build, or one that saves its `resourceVersion` to disk. Restart them
-  once `aerolvm_cluster_generation_resetting{key="placements"}` is `0` on
-  every node that runs the placement feed.
+One case still needs a restart:
+
 - **After a rollback to a build before this change.** An older gateway
   reads only bare numbers, and answers `400` to `<generation>.<index>`.
   client-go keeps its last `resourceVersion` on a `400` (it drops it only

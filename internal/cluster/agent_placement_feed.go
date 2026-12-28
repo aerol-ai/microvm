@@ -104,6 +104,9 @@ type agentPlacementFeed struct {
 	// id. Every event carries it (PlacementFeedEvent.Generation). Guarded
 	// by mu; written under transitionMu too.
 	generation string
+	// generationCut is the record's historyCut for generation, read with
+	// it (PlacementFeedEvent.HistoryCut).
+	generationCut bool
 
 	subMu       sync.Mutex
 	subs        []chan struct{}
@@ -459,7 +462,8 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 	// id or a later one, so the walk's rows are of this history or a newer
 	// one, never an older one. A newer one is a restore whose reset has
 	// not reached the feed yet; it ends this label with a new walk.
-	gen := a.CellGeneration()
+	rec := a.cellGenerationRecord()
+	gen, genCut := rec.ID, rec.historyCut()
 	head, err := a.fetchPlacementChanges(ctx, 0, 0)
 	if err != nil {
 		return err
@@ -490,7 +494,7 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 	}
 	f.rows = next
 	f.cursor = v0
-	f.generation = gen
+	f.generation, f.generationCut = gen, genCut
 	f.synced = true
 	f.loadedOnce = true
 	f.lastAnswered = f.now()
@@ -512,7 +516,7 @@ func (a *Agent) resyncPlacementFeed(ctx context.Context, f *agentPlacementFeed) 
 		a.placementViewResets.Add(1)
 		cellGenerationResettingPlacements.Set(0)
 	}
-	f.notifyWatchers(PlacementFeedEvent{View: true, Full: full, Next: v0, Reset: reset, Generation: gen}, nil)
+	f.notifyWatchers(PlacementFeedEvent{View: true, Full: full, Next: v0, Reset: reset, Generation: gen, HistoryCut: genCut}, nil)
 	f.signal()
 	return nil
 }
@@ -841,7 +845,7 @@ func (f *agentPlacementFeed) notifyWatchers(ev PlacementFeedEvent, legacy []Plac
 		// Every caller holds transitionMu, as every write of generation
 		// does: this is the label of the rows the event comes from.
 		f.mu.RLock()
-		ev.Generation = f.generation
+		ev.Generation, ev.HistoryCut = f.generation, f.generationCut
 		f.mu.RUnlock()
 	}
 	f.subMu.Lock()
@@ -897,6 +901,13 @@ type PlacementFeedEvent struct {
 	// changes only on a View. The hub puts it in every resourceVersion
 	// (issue #2081), so a version from another history is refused.
 	Generation string
+	// HistoryCut says a bare position (no id) may name a history that is
+	// gone, under Generation (CellGenerationRecord.historyCut): a restore
+	// or recover-quorum lies on its walk to the cell's first id, or this
+	// node held another id before. It comes from the node's database, so
+	// a gateway that restarted after a restore still refuses a bare
+	// resourceVersion from before it (#2232).
+	HistoryCut bool
 }
 
 // PlacementFeedHandler receives feed events in order, one at a time.
@@ -954,5 +965,5 @@ func (f *agentPlacementFeed) view() (PlacementFeedEvent, bool) {
 		}
 		full = append(full, p)
 	}
-	return PlacementFeedEvent{View: true, Full: clonePlacements(full), Next: f.cursor, InFlux: stale, Generation: f.generation}, true
+	return PlacementFeedEvent{View: true, Full: clonePlacements(full), Next: f.cursor, InFlux: stale, Generation: f.generation, HistoryCut: f.generationCut}, true
 }
