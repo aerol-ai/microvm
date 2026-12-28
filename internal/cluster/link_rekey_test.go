@@ -1,13 +1,22 @@
 package cluster
 
 import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"log/slog"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -207,5 +216,108 @@ func TestLinkLanesMoveToANewKey(t *testing.T) {
 	}
 	if got := draws.Load(); got < 2 {
 		t.Fatalf("delays drawn over the spread: %d, want one per lane at least", got)
+	}
+}
+
+// TestLinkMoveOffOldKeyEdges covers the paths around a lane's move: the
+// key read from a certificate (with or without its parsed leaf), a
+// gateway with no certificate to read, a session with no key, a ctx that
+// ends in the lane's delay, and the move itself with a logger.
+func TestLinkMoveOffOldKeyEdges(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "gw-1"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := PublicKeyHash(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cert *tls.Certificate
+		want string
+	}{
+		{"no certificate", nil, ""},
+		{"no DER", &tls.Certificate{}, ""},
+		{"DER that does not parse", &tls.Certificate{Certificate: [][]byte{{1, 2, 3}}}, ""},
+		{"DER only", &tls.Certificate{Certificate: [][]byte{der}}, want},
+		{"parsed leaf", &tls.Certificate{Certificate: [][]byte{der}, Leaf: leaf}, want},
+	} {
+		if got := tlsCertKeyHash(tc.cert); got != tc.want {
+			t.Errorf("%s: key %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	if got := (&LinkClient{}).currentOwnKey(); got != "" {
+		t.Fatalf("a gateway with no certificate read key %q", got)
+	}
+
+	ends := func(what string, f func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { f(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: moveOffOldKey did not return", what)
+		}
+	}
+	var logs bytes.Buffer
+	drew := make(chan struct{}, 1)
+	c := &LinkClient{reg: newLinkRegistry(), cfg: LinkClientConfig{
+		TLS:             &ClusterTLS{nodeCert: tls.Certificate{Certificate: [][]byte{der}}},
+		Logger:          slog.New(slog.NewTextHandler(&logs, nil)),
+		ownKeyCheck:     time.Millisecond,
+		rekeyMoveSpread: time.Hour,
+		rekeyProven:     time.Hour,
+		jitter: func(n int64) int64 {
+			select {
+			case drew <- struct{}{}:
+			default:
+			}
+			return n
+		},
+	}}
+	keyless := linkPipeSession(t, "orch-1", 0)
+	ends("a session with no key", func() { c.moveOffOldKey(context.Background(), keyless) })
+	if keyless.mux.IsClosed() {
+		t.Fatal("a session with no key was moved")
+	}
+
+	old := linkPipeSession(t, "orch-1", 0)
+	old.ownKey = "old"
+	c.reg.put(old)
+	c.reg.put(linkPipeSession(t, "orch-2", 0))
+	moves := linkRekeyMoves.Value()
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	go func() { c.moveOffOldKey(ctx, old); close(ended) }()
+	select {
+	case <-drew: // the lane is in its delay now
+	case <-time.After(10 * time.Second):
+		t.Fatal("the lane drew no delay after its key changed")
+	}
+	cancel()
+	ends("a ctx that ends in the delay", func() { <-ended })
+	if old.mux.IsClosed() || linkRekeyMoves.Value() != moves {
+		t.Fatal("a lane whose ctx ended in its delay was moved")
+	}
+
+	c.cfg.rekeyMoveSpread = 0
+	ends("a lane on the old key", func() { c.moveOffOldKey(context.Background(), old) })
+	if !old.mux.IsClosed() || linkRekeyMoves.Value() != moves+1 {
+		t.Fatalf("the lane on the old key: closed %v, moves %d", old.mux.IsClosed(), linkRekeyMoves.Value()-moves)
+	}
+	if !strings.Contains(logs.String(), "reopening a lane with this node's new key") {
+		t.Fatalf("the move was not logged: %q", logs.String())
 	}
 }
