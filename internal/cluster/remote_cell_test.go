@@ -269,6 +269,14 @@ func TestRemoteGatewaySendsUserCallsOnlyToItsWorkers(t *testing.T) {
 	// was counted once, then give that one back, so the TestMain still fails
 	// the run on any other.
 	const execRoute = "/v1/sandboxes/{id}/toolbox/{path...}"
+	// A gateway with no cell id yet has its call refused before any
+	// handler runs (leader_503), takes the id and sends it again, so
+	// DoPeer counts 2 (#2485). Another of its calls usually takes the id
+	// first; in a fast run this call can be the first.
+	linkWaitLong(t, "the gateway holds the cell's id", func() bool {
+		cur, ok := rc.orch.fsm.cellGenerationCurrent()
+		return ok && rc.gw.cellGen.current().ID == cur.ID
+	})
 	counted := UnlistedNodeCalls()[execRoute]
 	if err := rc.gw.doControlPlaneBytes(context.Background(), http.MethodPost, exec, exec, []byte(`{"command":"id"}`), nil); err != nil {
 		t.Fatalf("a call to the cell: %v", err)
