@@ -280,6 +280,26 @@ func TestCoalescerPendingSize(t *testing.T) {
 	}
 }
 
+// A Flush that comes after a window ended opens a new one, so it is not
+// left waiting: the window disarms before it drains.
+func TestCoalescerFlushAfterAWindowOpensANewOne(t *testing.T) {
+	c := newCaddyCoalescer(quietLogger(), 20*time.Millisecond)
+	for i := range 3 {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := c.Flush(ctx, "sb-next", 8080, func() error { return nil })
+		cancel()
+		if err != nil {
+			t.Fatalf("Flush %d returned %v, want nil", i, err)
+		}
+	}
+	c.mu.Lock()
+	armed := c.flushArmed
+	c.mu.Unlock()
+	if armed {
+		t.Fatal("a window is still armed after its last Flush returned")
+	}
+}
+
 // BenchmarkCoalescerThroughput is the D6 baseline number. We measure
 // Enqueue cost under a tight loop because that is the actual hot path
 // the bypass-on rollout will hammer: each Start/Stop produces 1
