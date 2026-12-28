@@ -191,7 +191,25 @@ func (r *edgeCertReloader) check(ctx context.Context) {
 		return
 	}
 	if cur == r.loaded {
-		return
+		if r.pending == ([32]byte{}) {
+			return
+		}
+		// The file went back to the one the edge was last seen serving
+		// while a newer one was pending. Caddy may have taken that newer
+		// one at a reload the edge could not be read after (no :443), and
+		// serve it now: look before calling this file loaded (#2014 item
+		// 4). Before, every check returned here and the edge kept the
+		// newer certificate until it restarted or the Secret changed again.
+		switch held, _, _ := r.edgeHolds(ctx); held {
+		case edgeHasFile:
+			r.taken(cur)
+			r.logger.Info("tls certificate watch: the file went back to the certificate the edge serves", "path", r.path)
+			return
+		case edgeUnread:
+			return
+		}
+		// The edge serves another one: reload this file as a change.
+		r.loaded = [32]byte{}
 	}
 	if cur != r.pending {
 		// A file not taken yet, or changed again since: reload now.
