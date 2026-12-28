@@ -741,6 +741,37 @@ its gateways and workers, with the orchestrator elsewhere. */ -}}
 {{- if and (eq .Values.mode "cluster") (ne ((.Values.cluster.orchestrator.remote | default dict).apiURL | default "") "") }}true{{ end }}
 {{- end -}}
 
+{{- /* A remote cell's way out through an HTTP CONNECT proxy
+(cluster.orchestrator.remote.proxy, #2128), as env entries: HTTPS_PROXY and
+NO_PROXY, for the gateways' and workers' agent (setup copies its env, for
+the join) and for the operator. sandboxd takes the proxy for the link and a
+remote join only; every dial inside the cell stays direct. NO_PROXY keeps
+the cluster's own names and the Kubernetes API off it: Kubernetes fills
+in $(KUBERNETES_SERVICE_HOST), the API's address, from the pod's service
+environment, which every pod has. Empty outside a remote cell or with no
+url. The url is never echoed: it may hold the proxy's password. */ -}}
+{{- define "aerolvm.remoteProxyEnv" -}}
+{{- if include "aerolvm.remoteCell" . }}
+{{- $p := .Values.cluster.orchestrator.remote.proxy | default dict }}
+{{- with $p.url }}
+{{- if not (regexMatch "^https?://[^/?#\\s]+/?$" .) }}
+{{- fail "cluster.orchestrator.remote.proxy.url is the proxy's http:// or https:// URL, a host and port and nothing after them, such as http://proxy.example.com:3128" }}
+{{- end }}
+{{- range $k, $_ := ($.Values.worker.extraEnv | default dict) }}
+{{- if has (upper $k) (list "HTTPS_PROXY" "NO_PROXY") }}
+{{- fail (printf "%s is set twice: cluster.orchestrator.remote.proxy sets it; remove worker.extraEnv.%s." (upper $k) $k) }}
+{{- end }}
+{{- end }}
+{{- $no := list "$(KUBERNETES_SERVICE_HOST)" "localhost" "127.0.0.1" ".svc" ".cluster.local" }}
+{{- range splitList "," ($p.noProxy | default "") }}
+{{- with trim . }}{{ $no = append $no . }}{{ end }}
+{{- end }}
+- { name: HTTPS_PROXY, value: {{ . | quote }} }
+- { name: NO_PROXY, value: {{ join "," $no | quote }} }
+{{- end }}
+{{- end }}
+{{- end -}}
+
 {{- /* The Secret a remote cell's gateways keep their token signing state
 in (gateway-signer.yaml). */ -}}
 {{- define "aerolvm.gatewaySignerSecret" -}}

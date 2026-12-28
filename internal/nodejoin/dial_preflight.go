@@ -1,13 +1,11 @@
 package nodejoin
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -19,25 +17,30 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/proxydial"
 )
 
 // The outbound dials of a data plane in a customer's own cluster (plans/
 // managed-sandbox-plane.md Phase 6 item 5): its gateways dial the cell's
 // link endpoints out on TCP 443, its nodes join at the join URL, and the
 // operator calls the API URL. A probe pod placed like them runs `sandboxd
-// preflight --dial` before the install, so a blocked port, a network where
-// only a proxy gets out, or a proxy that inspects TLS is a named row with
+// preflight --dial` before the install, so a blocked port, a proxy that
+// will not open a tunnel, or a proxy that inspects TLS is a named row with
 // its fix, not a gateway that never links.
 //
-// A dial goes DNS, then TCP, then a TLS handshake. Before the install a
+// A dial goes DNS, then TCP, then a TLS handshake. When HTTPS_PROXY names
+// a proxy for the address (NO_PROXY honored), the dial goes as the link
+// and a remote join go (#2128): a CONNECT tunnel through the proxy, then
+// the TLS handshake inside it. Before the install a
 // link or join endpoint has no certificate under the cell's CA yet: the
 // cell's nodes get theirs only once the customer's issuer signs its sub-CA
 // (ER20). So the caller says what to check the certificate against: a CA
 // bundle, the system roots, or nothing (Insecure), when it can only say
 // who answered.
 
-// DialTimeout bounds each stage of one dial (DNS, TCP, TLS, and the proxy
-// check), so a dropped packet costs a few seconds, not the kernel's
+// DialTimeout bounds each stage of one dial (DNS, TCP or the proxy's
+// tunnel, and TLS), so a dropped packet costs a few seconds, not the kernel's
 // two-minute connect timeout.
 const DialTimeout = 5 * time.Second
 
@@ -49,6 +52,9 @@ const (
 	DialStageDNS     = "dns"
 	DialStageTCP     = "tcp"
 	DialStageTLS     = "tls"
+	// DialStageProxy is a proxy that names no tunnel: its setting does not
+	// parse, it does not answer, or it refuses the CONNECT.
+	DialStageProxy = "proxy"
 )
 
 // Dialer is what a dial preflight does outside this process. A zero field
@@ -115,6 +121,15 @@ func (d Dialer) dial(ctx context.Context, target string, o DialOptions) Check {
 		c.Fix = "give the address as host:port, such as link.example.com:443"
 		return c
 	}
+	// The link and a remote join take the proxy HTTPS_PROXY names for the
+	// address (internal/proxydial, #2128), so the check dials as they do.
+	if pu, err := d.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: target}}); err != nil {
+		c.Stage, c.Detail = DialStageProxy, "the proxy setting for "+target+" does not parse: "+err.Error()
+		c.Fix = "set HTTPS_PROXY to the proxy's URL, such as http://proxy.example.com:3128"
+		return c
+	} else if pu != nil {
+		return d.dialViaProxy(ctx, pu, target, host, port, o, c)
+	}
 	blocked := "allow TCP " + port + " out to " + host + " from this node (a security group, a firewall, or a NetworkPolicy egress rule)"
 	if net.ParseIP(host) == nil {
 		rctx, cancel := context.WithTimeout(ctx, o.Timeout)
@@ -123,7 +138,6 @@ func (d Dialer) dial(ctx context.Context, target string, o DialOptions) Check {
 		if err != nil {
 			c.Stage, c.Detail = DialStageDNS, "cannot resolve "+host+": "+err.Error()
 			c.Fix = "fix DNS for " + host + " on this node (in a pod: CoreDNS and the resolver it forwards to)"
-			d.onlyProxy(ctx, target, o.Timeout, &c)
 			return c
 		}
 	}
@@ -140,13 +154,37 @@ func (d Dialer) dial(ctx context.Context, target string, o DialOptions) Check {
 		default:
 			c.Detail = "cannot connect to " + target + ": " + err.Error()
 		}
-		c.Stage, c.Fix = DialStageTCP, blocked
-		d.onlyProxy(ctx, target, o.Timeout, &c)
+		c.Stage, c.Fix = DialStageTCP, blocked+", or name a proxy that gets out in HTTPS_PROXY"
 		return c
 	}
 	defer conn.Close()
 	c.Addr = conn.RemoteAddr().String()
 	return tlsCheck(ctx, conn, target, host, o, c)
+}
+
+// dialViaProxy is a dial through the proxy pu's CONNECT tunnel. The node
+// does not resolve the target: the proxy does. The TLS check then runs
+// inside the tunnel, where a proxy that inspects TLS shows its own
+// certificate. Addr is the proxy's address, which this node's egress
+// rules must allow.
+func (d Dialer) dialViaProxy(ctx context.Context, pu *url.URL, target, host, port string, o DialOptions, c Check) Check {
+	name := proxydial.Name(pu) // never the user and password
+	tctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	conn, err := proxydial.Connect(tctx, d.Dial, pu, target)
+	cancel()
+	if err != nil {
+		c.Stage, c.Detail = DialStageProxy, "through "+name+" (HTTPS_PROXY): "+err.Error()
+		c.Fix = "let the proxy " + name + " open a tunnel (CONNECT) to " + host + " on port " + port + ", or name " + host + " in NO_PROXY and allow direct TCP " + port + " out to it"
+		if errors.Is(err, proxydial.ErrScheme) {
+			c.Fix = "set HTTPS_PROXY to an http:// or https:// proxy"
+		}
+		return c
+	}
+	defer conn.Close()
+	c.Addr = conn.RemoteAddr().String()
+	c = tlsCheck(ctx, conn, target, host, o, c)
+	c.Detail = "through the proxy " + name + ": " + c.Detail
+	return c
 }
 
 // tlsCheck runs the handshake on an open connection. The server's
@@ -219,80 +257,6 @@ func peerOf(cert *x509.Certificate) *PeerCert {
 		IssuerOrg:  cert.Issuer.Organization,
 		SPKISHA256: hex.EncodeToString(sum[:]),
 	}
-}
-
-// onlyProxy adds to a failed dial whether the proxy this node's
-// environment names for the target gets through where a direct dial did
-// not. AerolVM's nodes dial direct TCP (the link is mTLS end to end, and
-// a link through an HTTP CONNECT proxy is not built), so that is still a
-// failure, with its own fix: an operator who sees "blocked" would open
-// the firewall, and one who sees "only the proxy" knows the network has a
-// way out that AerolVM does not take.
-func (d Dialer) onlyProxy(ctx context.Context, target string, timeout time.Duration, c *Check) {
-	pu, err := d.Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: target}})
-	if err != nil || pu == nil {
-		return
-	}
-	proxyName := pu.Scheme + "://" + pu.Host // never the user and password
-	switch why := d.viaProxy(ctx, pu, target, timeout); why {
-	case "":
-		c.Detail += "; through the proxy " + proxyName + " it gets through, but AerolVM dials direct TCP, not through a proxy"
-		host, port, _ := net.SplitHostPort(target)
-		c.Fix = "allow direct TCP " + port + " out to " + host + " from this node: the proxy " + proxyName + " is not used"
-		if c.Stage == DialStageDNS {
-			// Only the proxy resolved the name: the node needs both.
-			c.Fix = "make " + host + " resolve on this node, and allow direct TCP " + port + " out to it: the proxy " + proxyName + " is not used"
-		}
-	default:
-		c.Detail += "; the proxy " + proxyName + " does not get through either: " + why
-	}
-}
-
-// viaProxy asks the proxy for a tunnel to target and returns "" when it
-// opens one, or why not.
-func (d Dialer) viaProxy(ctx context.Context, pu *url.URL, target string, timeout time.Duration) string {
-	var defPort string
-	switch pu.Scheme {
-	case "http":
-		defPort = "80"
-	case "https":
-		defPort = "443"
-	default:
-		return "a " + pu.Scheme + " proxy is not checked"
-	}
-	pctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	conn, err := d.Dial(pctx, "tcp", net.JoinHostPort(pu.Hostname(), cmp.Or(pu.Port(), defPort)))
-	if err != nil {
-		return "it does not answer: " + err.Error()
-	}
-	defer conn.Close()
-	if pu.Scheme == "https" {
-		tc := tls.Client(conn, &tls.Config{ServerName: pu.Hostname(), MinVersion: tls.VersionTLS12})
-		if err := tc.HandshakeContext(pctx); err != nil {
-			return "TLS to it fails: " + err.Error()
-		}
-		conn = tc
-	}
-	deadline, _ := pctx.Deadline()
-	_ = conn.SetDeadline(deadline)
-	req := "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n"
-	if pu.User != nil {
-		pass, _ := pu.User.Password()
-		req += "Proxy-Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(pu.User.Username()+":"+pass)) + "\r\n"
-	}
-	if _, err := conn.Write([]byte(req + "\r\n")); err != nil {
-		return "writing to it fails: " + err.Error()
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		return "no answer to CONNECT: " + err.Error()
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "it answers CONNECT with " + resp.Status
-	}
-	return ""
 }
 
 // ReadCABundle reads a PEM file of CA certificates for DialOptions.Roots.

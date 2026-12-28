@@ -861,6 +861,24 @@ cluster:
       # Its link addresses, host:port, which the gateways dial out to. A
       # change reaches running gateways without a restart.
       endpoints: []
+      # An HTTP CONNECT proxy, for a network that lets traffic out only
+      # through one. url: http:// or https://, such as
+      # http://proxy.example.com:3128; a proxy login goes in it as
+      # user:password@. The gateways' links to endpoints, the joins at
+      # joinURL and the operator's calls to apiURL and enrollURL go through
+      # it, each with its own TLS end to end inside the tunnel, so the proxy
+      # sees only the host name. A proxy that inspects TLS breaks them by
+      # design: exempt those hosts from inspection. It is set as HTTPS_PROXY
+      # on the gateways, the workers and the operator, so any other HTTPS
+      # call they make out of the cluster takes it too (a key store, an
+      # identity provider). noProxy: more hosts that go direct, comma
+      # separated, such as a key store's private endpoint; the cluster's own
+      # names (.svc, .cluster.local), the Kubernetes API and localhost
+      # always do. With networkPolicy.enabled, a proxy at a private address
+      # must also be in networkPolicy.extraEgressCIDRs.
+      proxy:
+        url: ""
+        noProxy: ""
       # A Secret in this namespace whose key "token" is this install's
       # enrollment credential on the orchestrator. Make it first: an API
       # token made on the orchestrator with role enrollment and team '*'

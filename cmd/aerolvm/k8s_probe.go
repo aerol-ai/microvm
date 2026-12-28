@@ -295,6 +295,15 @@ func k8sPlanProbes(r *k8sRendered, image string, caBundle bool) []k8sProbePod {
 	if k8sDigStr(remote, "enrollmentTokenSecret", "name") != "" {
 		enroll = k8sURLHostPort(k8sDigStr(remote, "enrollURL"))
 	}
+	// A probe that dials out takes the remote cell's proxy, as the nodes
+	// and the operator it stands in for do.
+	dialer := func(role string, args ...string) map[string]any {
+		c := k8sProbeContainer(role, image, args...)
+		if len(r.proxyEnv) > 0 {
+			c["env"] = r.proxyEnv
+		}
+		return c
+	}
 	var link []string
 	eps, _ := k8sDig(remote, "endpoints").([]any)
 	for _, e := range eps {
@@ -306,10 +315,10 @@ func k8sPlanProbes(r *k8sRendered, image string, caBundle bool) []k8sProbePod {
 	if len(link) > 0 || join != "" {
 		p := k8sProbePod{name: "gateways", what: "the gateways", place: k8sPlaceOf(k8sDig(r.cluster, "gateways"))}
 		if len(link) > 0 {
-			p.containers = append(p.containers, k8sProbeContainer(k8sProbeLink, image, k8sDialArgs(true, link...)...))
+			p.containers = append(p.containers, dialer(k8sProbeLink, k8sDialArgs(true, link...)...))
 		}
 		if join != "" {
-			p.containers = append(p.containers, k8sProbeContainer(k8sProbeJoin, image, k8sDialArgs(true, join)...))
+			p.containers = append(p.containers, dialer(k8sProbeJoin, k8sDialArgs(true, join)...))
 		}
 		pods = append(pods, p)
 	}
@@ -321,7 +330,7 @@ func k8sPlanProbes(r *k8sRendered, image string, caBundle bool) []k8sProbePod {
 			if caBundle {
 				args = append(args, "--ca-file", k8sProbeCAPath+"/ca.crt")
 			}
-			c := k8sProbeContainer(k8sProbeAPI, image, args...)
+			c := dialer(k8sProbeAPI, args...)
 			if caBundle {
 				c["volumeMounts"] = []any{map[string]any{"name": k8sProbeCABundle, "mountPath": k8sProbeCAPath, "readOnly": true}}
 			}
@@ -329,7 +338,7 @@ func k8sPlanProbes(r *k8sRendered, image string, caBundle bool) []k8sProbePod {
 		}
 		if enroll != "" {
 			// The system roots, as the trade checks them: no --ca-file.
-			p.containers = append(p.containers, k8sProbeContainer(k8sProbeEnroll, image, k8sDialArgs(false, enroll)...))
+			p.containers = append(p.containers, dialer(k8sProbeEnroll, k8sDialArgs(false, enroll)...))
 		}
 		pods = append(pods, p)
 	}
@@ -363,7 +372,7 @@ func k8sPlanProbes(r *k8sRendered, image string, caBundle bool) []k8sProbePod {
 			p.containers = append(p.containers, m)
 		}
 		if join != "" {
-			p.containers = append(p.containers, k8sProbeContainer(k8sProbeJoin, image, k8sDialArgs(true, join)...))
+			p.containers = append(p.containers, dialer(k8sProbeJoin, k8sDialArgs(true, join)...))
 		}
 		if len(p.containers) > 0 {
 			pods = append(pods, p)

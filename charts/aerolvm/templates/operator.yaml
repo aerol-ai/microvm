@@ -285,6 +285,11 @@ spec:
             - --sandbox-gateway-policies
             {{- end }}
             {{- end }}
+          {{- with include "aerolvm.remoteProxyEnv" . }}
+          # A remote cell's proxy, for its calls to apiURL and enrollURL.
+          env:
+            {{- . | nindent 12 }}
+          {{- end }}
           ports:
             - { name: webhook, containerPort: 9443 }
             - { name: metrics, containerPort: 8080 }

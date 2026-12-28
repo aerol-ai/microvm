@@ -275,6 +275,56 @@ func pfShortWaits(t *testing.T) {
 	k8sProbePoll, k8sProbeSAWait = time.Millisecond, 20*time.Millisecond
 }
 
+// A remote cell's proxy (#2128): the chart gives the operator, the
+// gateways and the workers HTTPS_PROXY and NO_PROXY, so each probe that
+// dials out gets them too and dials as they will; the machine check,
+// which dials nothing, does not. With no proxy, no probe has one.
+func TestK8sProbePlanTakesTheProxy(t *testing.T) {
+	const proxyEnv = `
+          env:
+            - { name: HTTPS_PROXY, value: "http://proxy.bank.example:3128" }
+            - { name: NO_PROXY, value: "$(KUBERNETES_SERVICE_HOST),.svc" }
+            - { name: OTHER, value: "x" }`
+	const opArgs = `--pod-templates=cell-b-pod-templates]`
+	withProxy := strings.Replace(pfProbeRender, opArgs, opArgs+proxyEnv, 1)
+	if withProxy == pfProbeRender {
+		t.Fatal("the fixture's operator container moved")
+	}
+	for _, tc := range []struct {
+		name   string
+		render string
+		want   string
+	}{
+		{name: "a proxy", render: withProxy, want: `[{"name":"HTTPS_PROXY","value":"http://proxy.bank.example:3128"},{"name":"NO_PROXY","value":"$(KUBERNETES_SERVICE_HOST),.svc"}]`},
+		{name: "no proxy", render: pfProbeRender, want: "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := k8sParseRendered([]byte(tc.render))
+			if err != nil {
+				t.Fatal(err)
+			}
+			dials := 0
+			for _, p := range k8sPlanProbes(r, "img", true) {
+				for _, c := range p.containers {
+					if c["name"] == k8sProbeMachine {
+						if env, _ := json.Marshal(c["env"]); strings.Contains(string(env), "HTTPS_PROXY") {
+							t.Errorf("%s: the machine check got the proxy", p.name)
+						}
+						continue
+					}
+					dials++
+					if env, _ := json.Marshal(c["env"]); string(env) != tc.want {
+						t.Errorf("%s/%s: env %s, want %s", p.name, c["name"], env, tc.want)
+					}
+				}
+			}
+			if dials != 4 {
+				t.Fatalf("%d dialing probes, want 4 (link, join, api, a pool's join)", dials)
+			}
+		})
+	}
+}
+
 // The plan follows the render: each probe on the nodes its part goes to,
 // with the chart's image, its cell dials naming the cluster's server name.
 func TestK8sProbePlan(t *testing.T) {

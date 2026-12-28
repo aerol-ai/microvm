@@ -623,6 +623,9 @@ containers:
         valueFrom:
           fieldRef:
             fieldPath: metadata.name
+      {{- /* A remote cell's proxy: the setup container copies it, for the
+      join. */}}
+      {{- with include "aerolvm.remoteProxyEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- if $cluster }}
       # Written after each ownership answer from the leader, for the
       # runtime container's supervisor (C7, C19).
