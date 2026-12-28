@@ -49,8 +49,10 @@ import (
 // vsock, guests and containers get static addresses (no DHCP), and dockerd's
 // embedded DNS on a user-defined network answers container names itself and
 // sends every other query from the sandbox's own network namespace, to the
-// servers sandboxd set on it: the same ones as above (pkg/docker
-// sandbox_dns.go, #2415).
+// servers sandboxd set on it (pkg/docker sandbox_dns.go, #2415). Those are
+// the host's resolvers above, unless /etc/docker/daemon.json names a dns
+// list: then they are that list, and a list server on a node address is
+// not opened here, so the guard drops its lookups.
 
 // nodeGuardReassertInterval paces the check that the guard is still in
 // place, matching the user-chain re-assert (pkg/daemon chainReassertInterval).

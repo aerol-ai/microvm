@@ -1566,7 +1566,7 @@ The sandbox's DNS servers come from the first of these that names one:
 2. The server's `/etc/resolv.conf`, read at each create. On a server that uses systemd-resolved, its list of upstream servers in `/run/systemd/resolve/resolv.conf`.
 3. `8.8.8.8`, the same as on the default bridge.
 
-Servers a sandbox cannot reach are left out: loopback addresses, IPv6 addresses and cloud metadata addresses. So a server whose only resolver is on loopback, such as a local dnsmasq, gives sandboxes `8.8.8.8`. Names only that resolver knows then do not resolve. To keep them, put the resolver's reachable address in the `dns` list:
+Servers a sandbox cannot reach are left out: loopback addresses, IPv6 addresses and cloud metadata addresses (GCP's and Azure's resolvers are among them). So sandboxes get `8.8.8.8` on a server whose only resolvers are left out: one whose only resolver is on loopback, such as a local dnsmasq; a GCP or Azure server that uses its cloud's resolver; or one whose only resolvers are IPv6. Names only those resolvers know, such as a cloud's private zones, then do not resolve. On a network with no route to public DNS, no names resolve. To fix this, put servers the sandboxes may reach in the `dns` list:
 
 ```json
 {
@@ -1574,7 +1574,7 @@ Servers a sandbox cannot reach are left out: loopback addresses, IPv6 addresses 
 }
 ```
 
-AerolVM does not read dockerd's `--dns` flag, a file given with `--config-file`, or the config file of Docker in rootless mode. Set the servers in `/etc/docker/daemon.json` or in `/etc/resolv.conf` instead.
+AerolVM does not read dockerd's `--dns` flag, a file given with `--config-file`, or the config file of Docker in rootless mode. On a server that sets its servers in one of those, sandboxes on your network get the servers in `/etc/resolv.conf`, not those. Set the servers in `/etc/docker/daemon.json` or in `/etc/resolv.conf` instead.
 
 When it starts, sandboxd logs which servers these sandboxes get and where they came from, in a line that starts with `sandbox DNS:`. If `/etc/docker/daemon.json` cannot be read or is not valid JSON, sandboxd logs that, uses `/etc/resolv.conf` instead and keeps running.
 
