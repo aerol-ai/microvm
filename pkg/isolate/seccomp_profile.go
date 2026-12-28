@@ -63,7 +63,7 @@ var seccompBaseAllow = []string{
 	// key rights with the unprivileged WRPKRU instruction. Killing on them
 	// killed every jitless workerd on x86-64 (#2490). pkey_mprotect, which
 	// can set PROT_EXEC, stays in the JIT extension.
-	"pkey_alloc", "pkey_free",
+	"pkey_alloc",
 	// Bootstrap: the shim's exec into workerd. no_new_privs is already set,
 	// the chroot holds one binary, writable dirs are noexec tmpfs, and
 	// execveat stays denied.
