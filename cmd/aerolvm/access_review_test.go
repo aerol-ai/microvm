@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -878,6 +879,52 @@ func TestReviewCountsLostRecords(t *testing.T) {
 			}
 			if has := strings.Contains(string(raw), `"possible_gaps"`); has != (tc.possible > 0) {
 				t.Fatalf("JSON %s: possible_gaps %v, want %v", raw, has, tc.possible > 0)
+			}
+		})
+	}
+}
+
+// TestReviewSkipsEgressUnverifiedMarkers: the drain's egress_unverified
+// note is not a call, whoever it names, and its count is no loss (#2076).
+// The drain writes it with no caller; the row with the node as caller is the
+// case the skip guards.
+func TestReviewSkipsEgressUnverifiedMarkers(t *testing.T) {
+	t0 := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	node := &auditlog.Caller{Kind: "node", ID: "node:node-a"}
+	marker := func(c *auditlog.Caller) auditlog.Event {
+		return auditlog.Event{Time: t0, EventID: "ae-egress-unverified-0123456789abcdef", Actor: "node-a", NodeID: "node-a", SandboxID: "sb-1",
+			Kind: auditKindEgressUnverified, Result: "success", Reason: "binding_not_checked", Dropped: 3, Caller: c}
+	}
+	call := auditlog.Event{Time: t0, Kind: auditlog.KindAPI, Result: auditlog.APIResultOK, Caller: node,
+		Request: reviewCall("DELETE", "/v1/sandboxes/{id}", 204)}
+	for _, tc := range []struct {
+		name string
+		evs  []auditlog.Event
+		// calls is the node's call count by kind; nil: the node is no
+		// principal at all.
+		calls map[string]int64
+	}{
+		{"as the drain writes it, with no caller", []auditlog.Event{marker(nil)}, nil},
+		{"with the node as caller", []auditlog.Event{marker(node)}, nil},
+		{"beside a real call by the node", []auditlog.Event{call, marker(node), marker(node)}, map[string]int64{auditlog.KindAPI: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newReviewShare("node-a")
+			for _, ev := range tc.evs {
+				s.observe(ev)
+			}
+			if s.lost != 0 || s.possibleGaps != 0 {
+				t.Fatalf("a marker's count is no loss: lost %d, possible gaps %d", s.lost, s.possibleGaps)
+			}
+			r := buildAccessReview(nil, []*reviewShare{s}, t0.Add(-time.Hour), reviewNow, false)
+			if tc.calls == nil {
+				if len(r.Principals) != 0 {
+					t.Fatalf("a marker made a principal: %+v", r.Principals)
+				}
+				return
+			}
+			if len(r.Principals) != 1 || !maps.Equal(r.Principals[0].Calls, tc.calls) {
+				t.Fatalf("principals %+v, want the node with calls %v", r.Principals, tc.calls)
 			}
 		})
 	}
