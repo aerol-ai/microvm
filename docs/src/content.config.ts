@@ -151,6 +151,7 @@ const getDocsSidebarConfig = (): NavigationGroup[] => [
       link('/sandboxes', '- Create and Manage'),
       link('/ghost-sandboxes', '- Ghost(Vercel) Mode'),
       link('/images-and-snapshots', '- Images and Snapshots'),
+      link('/images-in-a-cluster', '- Images in a cluster'),
       link('/warm-pools', '- Warm pools'),
       link('/performance-benchmark', '- Create throughput'),
       link('/lifecycle', '- Lifecycle'),
