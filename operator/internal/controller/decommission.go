@@ -173,6 +173,17 @@ func decomDeadline(p *v1.WorkerPoolSpec) time.Duration {
 // what for (#1880). It goes once an evacuate pass answers or the moves end.
 const CondEvacuateRefused = "EvacuateRefused"
 
+// CondViewsDisagreed is on a decommissioning worker once a refused evacuate
+// showed a gossip disagreement (the leader had it dead, a server alive). Its
+// LastTransitionTime is when that disagreement began, which times the hold
+// (viewsDisagreed). It outlives a change of the EvacuateRefused reason: a
+// not-drained refusal (someone uncordoned the worker) says nothing about the
+// views, as the leader checks the drain mark before gossip. When the reason
+// was the only record, that refusal ended the hold, and the next dead answer
+// deleted a worker a server had seen alive seconds before (#1943). It goes
+// with EvacuateRefused, once an evacuate pass answers or the moves end.
+const CondViewsDisagreed = "GossipViewsDisagreed"
+
 // EvacuateRefused reasons.
 const (
 	// refusedNotDrained: alive, and the leader has no cordon for it yet.
@@ -347,9 +358,11 @@ func (r *NodeReconciler) evacuateRefused(n *v1.AerolNode, reason, msg string) {
 	wasDisagreement := prev != nil && isDisagreement(prev.Reason)
 	meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: CondEvacuateRefused, Status: metav1.ConditionTrue,
 		Reason: reason, Message: msg, ObservedGeneration: n.Generation, LastTransitionTime: metav1.NewTime(now)})
-	if c := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused); isDisagreement(reason) &&
-		(!wasDisagreement || c.LastTransitionTime.After(now.Add(lostFailoverBound))) {
-		c.LastTransitionTime = metav1.NewTime(now)
+	if c := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused); isDisagreement(reason) {
+		if !wasDisagreement || c.LastTransitionTime.After(now.Add(lostFailoverBound)) {
+			c.LastTransitionTime = metav1.NewTime(now)
+		}
+		recordDisagreement(n, c.LastTransitionTime)
 	}
 	if !changed || r.Recorder == nil {
 		return
@@ -362,25 +375,61 @@ func (r *NodeReconciler) evacuateRefused(n *v1.AerolNode, reason, msg string) {
 }
 
 // viewsDisagreed reports a disagreement an earlier answer showed, which
-// movesEnded holds to while the worker still owns sandboxes: the
-// EvacuateRefused reason says it. The hold ends lostFailoverBound past the
+// movesEnded holds to while the worker still owns sandboxes:
+// CondViewsDisagreed says it. The hold ends lostFailoverBound past the
 // deadline, or past the start of this disagreement if it began after the
 // deadline (evacuateRefused keeps that start, #1889). By then the leader,
 // which refused the worker as dead, has had its failover, and what the
 // worker still owns the failover will not move (a deleting placement with
 // no lifetime ID); holding for that would wait for good, as lost() did
 // (#1887 review). An answer that has the worker alive still holds it after
-// that: that is the alive answer's own wait, not this hold.
+// that: that is the alive answer's own wait, not this hold. A refusal for
+// another reason after the disagreement does not end the hold (#1943).
 func (r *NodeReconciler) viewsDisagreed(n *v1.AerolNode, d *v1.DecommissionStatus, now time.Time) bool {
-	c := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused)
-	if c == nil || !isDisagreement(c.Reason) {
+	start, ok := disagreementStart(n)
+	if !ok {
 		return false
 	}
 	from := d.Deadline.Time
-	if c.LastTransitionTime.After(from) {
-		from = c.LastTransitionTime.Time
+	if start.After(from) {
+		from = start
 	}
 	return now.Before(from.Add(lostFailoverBound))
+}
+
+// recordDisagreement keeps start, when the latest gossip disagreement
+// began, on CondViewsDisagreed. evacuateRefused has already decided start:
+// a disagreement after a refusal for another reason starts again at now,
+// which only makes the hold longer.
+func recordDisagreement(n *v1.AerolNode, start metav1.Time) {
+	meta.SetStatusCondition(&n.Status.Conditions, metav1.Condition{Type: CondViewsDisagreed, Status: metav1.ConditionTrue,
+		Reason: "ServerSawItAlive", ObservedGeneration: n.Generation, LastTransitionTime: start,
+		Message: "the leader saw it dead while a server saw it alive; a dead answer does not end its moves before " +
+			start.Add(lostFailoverBound).UTC().Format(time.RFC3339) + ", or that long past its deadline if later"})
+	// SetStatusCondition keeps the time an existing condition has while its
+	// status stays True; this one's time is the start.
+	meta.FindStatusCondition(n.Status.Conditions, CondViewsDisagreed).LastTransitionTime = start
+}
+
+// disagreementStart is when the latest gossip disagreement began, if one
+// was seen in this decommission. An operator from before #1943 kept it only
+// on EvacuateRefused, while that reason was a disagreement: a decommission
+// it began goes on with that start until this operator records one.
+func disagreementStart(n *v1.AerolNode) (time.Time, bool) {
+	if c := meta.FindStatusCondition(n.Status.Conditions, CondViewsDisagreed); c != nil {
+		return c.LastTransitionTime.Time, true
+	}
+	if c := meta.FindStatusCondition(n.Status.Conditions, CondEvacuateRefused); c != nil && isDisagreement(c.Reason) {
+		return c.LastTransitionTime.Time, true
+	}
+	return time.Time{}, false
+}
+
+// endRefusals drops the notes of a refused evacuate, once a pass answers or
+// the moves end: the refusal's reason and the disagreement's start.
+func endRefusals(n *v1.AerolNode) {
+	meta.RemoveStatusCondition(&n.Status.Conditions, CondEvacuateRefused)
+	meta.RemoveStatusCondition(&n.Status.Conditions, CondViewsDisagreed)
 }
 
 // isDisagreement reports an EvacuateRefused reason that says the gossip
@@ -542,7 +591,7 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 			// refusal is no longer what it waits for; lost() says what is.
 			// The note stays while lost() waits (each pass is refused the
 			// same way) and goes once lost() removes the node.
-			meta.RemoveStatusCondition(&n.Status.Conditions, CondEvacuateRefused)
+			endRefusals(n)
 			res, err := r.lost(ctx, n, api)
 			if n.Status.State == v1.StateRemoved {
 				r.evacuations().noteDrain(evacKey(n), false)
@@ -561,7 +610,7 @@ func (r *NodeReconciler) decommission(ctx context.Context, c *v1.AerolCluster, n
 		default:
 			r.sawInCluster(n)
 		}
-		meta.RemoveStatusCondition(&n.Status.Conditions, CondEvacuateRefused)
+		endRefusals(n)
 		d.Moved += int32(len(res.Moved))
 		d.Remaining = int32(res.RemainingMovable + res.Remaining)
 		r.progressEvent(n, before, d)
