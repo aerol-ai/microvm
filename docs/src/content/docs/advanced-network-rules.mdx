@@ -1564,9 +1564,11 @@ AerolVM sets these servers when it creates a sandbox, and Docker cannot change t
 
 The sandbox's DNS servers come from the first of these that names one:
 
-1. The `dns` list in `/etc/docker/daemon.json`. AerolVM reads it once, when it starts. After you change it, restart dockerd (it reads the file only at start) and then sandboxd.
+1. The `dns` list in `/etc/docker/daemon.json`. AerolVM reads it once, when sandboxd starts, so restart sandboxd after you change it. You do not need to restart dockerd.
 2. The server's `/etc/resolv.conf`, read at each create. On a server that uses systemd-resolved, its list of upstream servers in `/run/systemd/resolve/resolv.conf`.
 3. `8.8.8.8`, the same as on the default bridge.
+
+AerolVM gives these sandboxes the `dns` list itself, and Docker uses a container's own servers before dockerd's. dockerd reads the file only when it starts, and its own copy of the list matters only for containers with no servers of their own: sandboxes on the default bridge, sandboxes an older AerolVM version created, and containers AerolVM did not make. A dockerd restart stops every running container, sandboxes included, unless `live-restore` is on in `daemon.json`, and systemd restarts sandboxd with it. Check a changed file with `dockerd --validate`. dockerd will not start with a file it cannot read, at its next restart or at the server's next boot.
 
 Servers a sandbox cannot reach are left out: loopback addresses, IPv6 addresses and cloud metadata addresses (GCP's and Azure's resolvers are among them). So sandboxes get `8.8.8.8` on a server whose only resolvers are left out: one whose only resolver is on loopback, such as a local dnsmasq; a GCP or Azure server that uses its cloud's resolver; or one whose only resolvers are IPv6. Names only those resolvers know, such as a cloud's private zones, then do not resolve. On a network with no route to public DNS, no names resolve. To fix this, put servers the sandboxes may reach in the `dns` list:
 
