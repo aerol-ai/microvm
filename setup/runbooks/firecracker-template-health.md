@@ -116,8 +116,8 @@ observer. If the count is stuck:
    A `ready_no_snapshot` template is rebuilt from the disk it already has.
    It goes to `unhealthy`, then `snapshotting`, then `ready`. If the
    snapshot fails again, it goes back to `ready_no_snapshot` with the new
-   `snapshot_error`, and its disk is unchanged. While it is `snapshotting`,
-   creates from it fail on this node (issue #2537). The call answers 412
+   `snapshot_error`, and its disk is unchanged. Creates from it keep
+   working for the whole rebuild; they boot its disk. The call answers 412
    for a `ready_no_snapshot` template only when this node takes no
    snapshots (`SB_FIRECRACKER_SNAPSHOT_ENABLED=false`). If the disk itself
    is bad, every rebuild fails the same way: delete the template and

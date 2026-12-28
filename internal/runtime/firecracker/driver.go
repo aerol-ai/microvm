@@ -632,8 +632,9 @@ type TemplateResolution struct {
 	// rebuild); zero when unknown. SnapshotSavedAt is no earlier than the
 	// last save of its snapshot, which a save again (with the root drive
 	// as today's settings put it) moves and ReadyAt does not
-	// (service.TemplateSnapshotSavedAt). Unhealthy: its snapshot was found
-	// corrupt, so HasSnapshot is false until it is rebuilt, though
+	// (service.TemplateSnapshotSavedAt). Unhealthy: its snapshot is being
+	// rebuilt (store.TemplateBootable: unhealthy, or a rebuild's
+	// snapshotting), so HasSnapshot is false until the rebuild ends, though
 	// sandboxes may have been made from it. Only a fresh boot of a stop
 	// that records no disk layout or size reads them (D12,
 	// bootFreshFromStop): a template rebuilt or saved again after the

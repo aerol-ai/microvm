@@ -2709,15 +2709,14 @@ func (a *templateResolverAdapter) usableTemplate(ctx context.Context, id string)
 		return nil, err
 	}
 	// ready and ready_no_snapshot expose a usable rootfs; only the
-	// former carries snapshot artifacts. unhealthy (Phase 6 PR-A) is
-	// "snapshot worked once and is now corrupt" — has_snapshot is cleared
-	// by MarkTemplateUnhealthy so the driver naturally falls back to
-	// cold-build at driver.go:577 until the async rebuild restores
-	// status=ready. Anything else (pending/building/failed) has no
-	// rootfs the driver can boot from.
-	if t.Status != models.TemplateStatusReady &&
-		t.Status != models.TemplateStatusReadyNoSnapshot &&
-		t.Status != models.TemplateStatusUnhealthy {
+	// former carries snapshot artifacts. A template being rebuilt
+	// (unhealthy, or snapshotting with ready_at set, #2537) has its rootfs
+	// too, and has_snapshot is cleared by MarkTemplateUnhealthy, so the
+	// driver cold-boots until the rebuild restores status=ready. Anything
+	// else (pending/building/a first build's snapshotting/failed) has no
+	// rootfs the driver can boot from yet. store.TemplateBootable is the
+	// rule the placement inventory uses too.
+	if bootable, _ := store.TemplateBootable(t); !bootable {
 		return nil, fmt.Errorf("template %q is %s, not ready", id, t.Status)
 	}
 	if t.RootfsPath == "" {
@@ -2726,8 +2725,11 @@ func (a *templateResolverAdapter) usableTemplate(ctx context.Context, id string)
 	return t, nil
 }
 
-// resolution is what the driver reads of t.
+// resolution is what the driver reads of t. Unhealthy is set for every
+// template being rebuilt (store.TemplateBootable), snapshotting included: a
+// kept boot must not trust a template whose snapshot is being replaced.
 func (a *templateResolverAdapter) resolution(t *models.Template) *fcruntime.TemplateResolution {
+	_, rebuilding := store.TemplateBootable(t)
 	return &fcruntime.TemplateResolution{
 		TemplateID:         t.ID,
 		RootfsPath:         t.RootfsPath,
@@ -2743,7 +2745,7 @@ func (a *templateResolverAdapter) resolution(t *models.Template) *fcruntime.Temp
 		SnapshotOverlayPath: service.TemplateSnapshotOverlayPath(t),
 		ReadyAt:             templateReadyAt(t),
 		SnapshotSavedAt:     service.TemplateSnapshotSavedAt(t),
-		Unhealthy:           t.Status == models.TemplateStatusUnhealthy,
+		Unhealthy:           rebuilding,
 		SnapshotFormat:      fcapi.SnapshotFormat(t.SnapshotFormat),
 		VCPU:                a.vcpu,
 		MemoryMB:            a.memoryMB,
