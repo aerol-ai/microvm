@@ -729,12 +729,14 @@ func TestApplyScopedRolloutOnOneNodeCluster(t *testing.T) {
 // only once a gateway reports it. A server that just started has heard no
 // gateway, so a servers-only apply would skip its upgrade_from_min check
 // (no data-plane node to hold to it) and a data-plane apply would find no
-// node. Both wait for the first report with a 503; a rollout of every
-// node does not. The check then reads the gateway's report itself, before
-// that report reaches the member list, and holds the servers-only apply to
-// the data plane's build. A retry of a rollout already made is answered
-// while the server is unheard, as before.
-func TestScopedApplyWaitsForTheFirstGatewayReport(t *testing.T) {
+// node. Both wait for the first report with a 503, and so does a rollout
+// of every node after a scoped one, whose check that the servers are not
+// ahead of the data plane needs a data-plane node too. A first rollout of
+// every node does not wait. The check then reads the gateway's report
+// itself, before that report reaches the member list, and holds the
+// servers-only apply to the data plane's build. A retry of a rollout
+// already made is answered while the server is unheard, as before.
+func TestApplyWaitsForTheFirstGatewayReport(t *testing.T) {
 	c, _ := activeVersionClusterWith(t, func(cfg *config.Config) { cfg.ClusterLinkListenAddr = "127.0.0.1:0" })
 	setActive(t, c, 1, rolloutScopeFSMOpsVersion, 0, "")
 	seedGossipView(t, c, []Member{c.gossip.selfMember()})
@@ -753,12 +755,29 @@ func TestScopedApplyWaitsForTheFirstGatewayReport(t *testing.T) {
 	if r, _ := c.fsm.rolloutView(); r != nil {
 		t.Fatalf("a held apply wrote a rollout: %+v", r)
 	}
-	// A rollout of every node is not held: it goes on to the file check.
+	// A rollout of every node with no scoped one before it is not held:
+	// it goes on to the file check.
 	all := goodApply()
 	delete(all.Files, "toolboxd")
 	if _, _, err := c.ApplyRollout(ctx, "pat:op", all); func() bool { s, _ := rolloutErrCode(err); return s != http.StatusBadRequest }() || !strings.Contains(err.Error(), "toolboxd") {
 		t.Fatalf("a whole-cluster apply before the first report = %v, want the file check's 400", err)
 	}
+	// After a servers-only rollout it is held: with no data-plane node in
+	// view it would move the servers only, and skip the check that they
+	// are not ahead of the data plane.
+	c.fsm.mu.Lock()
+	c.fsm.rollout = &RolloutRecord{ID: "r-servers", TargetVersion: "v98.0.0", State: upgradewire.StateFinalized, Scope: upgradewire.ScopeServers}
+	c.fsm.mu.Unlock()
+	_, _, err := c.ApplyRollout(ctx, "pat:op", goodApply())
+	if s, code := rolloutErrCode(err); s != http.StatusServiceUnavailable || code != "retry" || !strings.Contains(err.Error(), "r-servers") {
+		t.Fatalf("a whole-cluster apply after a servers-only rollout, before the first report = %v, want a 503 to retry", err)
+	}
+	if r, _ := c.fsm.rolloutView(); r == nil || r.ID != "r-servers" {
+		t.Fatalf("a held apply replaced the rollout: %+v", r)
+	}
+	c.fsm.mu.Lock()
+	c.fsm.rollout = nil
+	c.fsm.mu.Unlock()
 	// A gateway reports its worker on v0.97.0, below the floor, straight
 	// into the witness: the member list has not caught up.
 	worker := func(v string) LinkReport {
@@ -768,7 +787,7 @@ func TestScopedApplyWaitsForTheFirstGatewayReport(t *testing.T) {
 	if _, ok := c.gossip.lookupMember("wkr-remote"); ok {
 		t.Fatal("the member list already holds the worker; this case needs it not to")
 	}
-	_, _, err := c.ApplyRollout(ctx, "pat:op", servers)
+	_, _, err = c.ApplyRollout(ctx, "pat:op", servers)
 	var re *RolloutError
 	if !errors.As(err, &re) || re.Body.Error != upgradewire.ErrCodeSkew || !reflect.DeepEqual(re.Body.Nodes, []string{"wkr-remote"}) {
 		t.Fatalf("a servers-only apply past the reported data plane = %v, want version_skew on wkr-remote", err)
@@ -793,27 +812,35 @@ func TestScopedApplyWaitsForTheFirstGatewayReport(t *testing.T) {
 
 // The wait itself: only a scoped apply, only on a cell with a link, only
 // before the first report.
-func TestScopedApplyWaitsForTheDataPlane(t *testing.T) {
+func TestApplyWaitsForTheDataPlane(t *testing.T) {
 	heard := newLinkWitness()
 	heard.record("gw-1", LinkReport{})
+	unheard := func() *orchestratorLink { return &orchestratorLink{witness: newLinkWitness()} }
+	scoped := &RolloutRecord{ID: "r-servers", Scope: upgradewire.ScopeServers}
 	for _, tc := range []struct {
 		name  string
 		link  *orchestratorLink
 		scope string
+		prev  *RolloutRecord
 		held  bool
 	}{
 		{name: "no link, servers-only", scope: upgradewire.ScopeServers},
 		{name: "no link, data plane", scope: upgradewire.ScopeDataPlane},
-		{name: "unheard, every node", link: &orchestratorLink{witness: newLinkWitness()}, scope: upgradewire.ScopeAll},
-		{name: "unheard, servers-only", link: &orchestratorLink{witness: newLinkWitness()}, scope: upgradewire.ScopeServers, held: true},
-		{name: "unheard, data plane", link: &orchestratorLink{witness: newLinkWitness()}, scope: upgradewire.ScopeDataPlane, held: true},
+		{name: "no link, every node after a scoped rollout", scope: upgradewire.ScopeAll, prev: scoped},
+		{name: "unheard, every node, first rollout", link: unheard(), scope: upgradewire.ScopeAll},
+		{name: "unheard, every node after every node", link: unheard(), scope: upgradewire.ScopeAll, prev: &RolloutRecord{ID: "r-all"}},
+		{name: "unheard, every node after servers-only", link: unheard(), scope: upgradewire.ScopeAll, prev: scoped, held: true},
+		{name: "unheard, every node after data plane", link: unheard(), scope: upgradewire.ScopeAll, prev: &RolloutRecord{ID: "r-data", Scope: upgradewire.ScopeDataPlane}, held: true},
+		{name: "unheard, servers-only", link: unheard(), scope: upgradewire.ScopeServers, held: true},
+		{name: "unheard, data plane", link: unheard(), scope: upgradewire.ScopeDataPlane, held: true},
 		// Any report counts, even one that names no node: the cell's
 		// data plane may have no node yet.
 		{name: "heard, servers-only", link: &orchestratorLink{witness: heard}, scope: upgradewire.ScopeServers},
 		{name: "heard, data plane", link: &orchestratorLink{witness: heard}, scope: upgradewire.ScopeDataPlane},
+		{name: "heard, every node after servers-only", link: &orchestratorLink{witness: heard}, scope: upgradewire.ScopeAll, prev: scoped},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := (&Cluster{link: tc.link}).scopedApplyWaitsForTheDataPlane(tc.scope)
+			err := (&Cluster{link: tc.link}).applyWaitsForTheDataPlane(tc.scope, tc.prev)
 			if status, _ := rolloutErrCode(err); (status == http.StatusServiceUnavailable) != tc.held || (err != nil) != tc.held {
 				t.Fatalf("err = %v, want held %v", err, tc.held)
 			}
