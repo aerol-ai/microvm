@@ -90,10 +90,11 @@ func TestFollowerForwardApplyInternalChannel(t *testing.T) {
 	probe.setInternalClient(internalSrv.Client())
 
 	payload, err := encodeCommand(command{
-		Op:            opPlace,
-		SandboxID:     "sb-int-fwd",
-		OwnerNodeID:   follower.nodeID,
-		IncarnationID: "inc-int-fwd",
+		Op:                    opPlace,
+		SandboxID:             "sb-int-fwd",
+		OwnerNodeID:           follower.nodeID,
+		IncarnationID:         "inc-int-fwd",
+		ExpectedIncarnationID: "inc-int-fwd", // safe to send again (forwardApplyEventually)
 	})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
@@ -997,10 +998,11 @@ func TestFollowerForwardApplyNodeBoundTLSInternalChannel(t *testing.T) {
 	})
 
 	payload, err := encodeCommand(command{
-		Op:            opPlace,
-		SandboxID:     "sb-tls-fwd",
-		OwnerNodeID:   follower.nodeID,
-		IncarnationID: "inc-tls-fwd",
+		Op:                    opPlace,
+		SandboxID:             "sb-tls-fwd",
+		OwnerNodeID:           follower.nodeID,
+		IncarnationID:         "inc-tls-fwd",
+		ExpectedIncarnationID: "inc-tls-fwd", // safe to send again (forwardApplyEventually)
 	})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
