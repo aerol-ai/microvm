@@ -3,11 +3,13 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -45,22 +47,30 @@ func nextCommand(t *testing.T, seen <-chan commandSeen) commandSeen {
 	}
 }
 
-// TestCommandCallContext: a node at actionLogCommandCallFSMOpsVersion gets
-// the call, an older one gets none, and a context with no call stays as
-// it is.
+// TestCommandCallContext: a gateway or worker gets the call at any version
+// it advertises (the sender's view of it lags a rollout; only the reader
+// gates), a member that can serve the control plane gets none, and a
+// context with no call stays as it is.
 func TestCommandCallContext(t *testing.T) {
 	call := &ActionLogCall{ID: "call-1", Route: "POST /v1/cluster/nodes/{id}/evacuate"}
 	for _, tc := range []struct {
 		name string
+		role string
 		fv   int
 		call *ActionLogCall
 		want string
 	}{
-		{"a node at the version", actionLogCommandCallFSMOpsVersion, call, "call-1"},
-		{"a newer node", actionLogCommandCallFSMOpsVersion + 1, call, "call-1"},
-		{"an older node", actionLogCommandCallFSMOpsVersion - 1, call, ""},
-		{"a node from before the versions were sent", 0, call, ""},
-		{"no call", actionLogCommandCallFSMOpsVersion, nil, ""},
+		{"a worker at the version", config.NodeRoleWorker, actionLogCommandCallFSMOpsVersion, call, "call-1"},
+		{"a newer worker", config.NodeRoleWorker, actionLogCommandCallFSMOpsVersion + 1, call, "call-1"},
+		{"a worker still seen at the version before", config.NodeRoleWorker, actionLogCommandCallFSMOpsVersion - 1, call, "call-1"},
+		{"a worker seen with no version", config.NodeRoleWorker, 0, call, "call-1"},
+		{"a gateway", config.NodeRoleWorker + "," + config.NodeRoleIngress, actionLogCommandCallFSMOpsVersion, call, "call-1"},
+		{"an ingress node", config.NodeRoleIngress, actionLogCommandCallFSMOpsVersion, call, "call-1"},
+		{"a server", config.NodeRoleServer, actionLogCommandCallFSMOpsVersion, call, ""},
+		{"a server and ingress node", config.NodeRoleServer + "," + config.NodeRoleIngress, actionLogCommandCallFSMOpsVersion, call, ""},
+		{"a mixed node", config.NodeRoleMixed, actionLogCommandCallFSMOpsVersion, call, ""},
+		{"a node from before roles were sent", "", actionLogCommandCallFSMOpsVersion, call, ""},
+		{"no call", config.NodeRoleWorker, actionLogCommandCallFSMOpsVersion, nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -71,7 +81,7 @@ func TestCommandCallContext(t *testing.T) {
 			// A header copied from elsewhere never goes out as this
 			// command's call.
 			h.Set(HeaderActionLogCall, "stale")
-			setActionLogCallHeader(commandCallContext(ctx, Member{NodeID: "w-1", FSMOpsVersion: tc.fv}), h)
+			setActionLogCallHeader(commandCallContext(ctx, Member{NodeID: "w-1", Role: tc.role, FSMOpsVersion: tc.fv}), h)
 			got := ""
 			if c := ActionLogCallFromHeader(h); c != nil {
 				got = c.ID
@@ -105,19 +115,23 @@ func TestRolloutCallActionLogCall(t *testing.T) {
 
 // TestCommandsCarryTheirCall drives each of the four commands from a
 // server to a node over the internal mTLS client. Each carries the call it
-// runs for, and none carries one to a node older than the version, or
-// when there is no call (a flat cluster, whose servers run no action-log
-// edge and keep no rollout call).
+// runs for, to a node at any version the server sees it at. None carries
+// one to a member that can serve the control plane, or when there is no
+// call (a flat cluster, whose servers run no action-log edge and keep no
+// rollout call).
 func TestCommandsCarryTheirCall(t *testing.T) {
 	seen := make(chan commandSeen, 8)
 	srv, internalClient := newNodeBoundForwardServer(t, "s-1", "w-1", commandRecorder(seen))
 	index := newGossipMemberIndex()
-	w := Member{NodeID: "w-1", APIURL: srv.URL, InternalURL: srv.URL, Alive: true, FSMOpsVersion: fsmOpsVersion}
+	w := Member{NodeID: "w-1", Role: config.NodeRoleWorker, APIURL: srv.URL, InternalURL: srv.URL, Alive: true, FSMOpsVersion: fsmOpsVersion}
 	index.upsert(w)
-	// The same node on a build from before the version: its certificate
-	// still names w-1.
+	// The same node as the server still sees it during a rollout, at the
+	// version before: its certificate still names w-1.
 	old := w
 	old.FSMOpsVersion = actionLogCommandCallFSMOpsVersion - 1
+	// The same address as a server-tier member.
+	server := w
+	server.Role = config.NodeRoleServer
 	fsm := &placementFSM{rollout: &RolloutRecord{ID: "r-1", Direction: upgradewire.DirectionUpgrade, Call: &RolloutCall{ID: "call-rollout", Route: "POST /v1/cluster/upgrade"}}}
 	c := &Cluster{nodeID: "s-1", internalClient: internalClient, gossip: &gossipNode{memberIndex: index}, fsm: fsm}
 	call := func(id string) context.Context {
@@ -160,16 +174,34 @@ func TestCommandsCarryTheirCall(t *testing.T) {
 			_, err := c.moveCall(bg, w, MoveAction{Action: "notice", IDs: []string{"sb-1"}})
 			return err
 		}, PublicNodesPath + "w-1" + MoveSuffix, ""},
-		{"a move to an older node", func() error {
+		{"a move to a node seen at the version before", func() error {
 			_, err := c.moveCall(call("call-evacuate"), old, MoveAction{Action: "notice", IDs: []string{"sb-1"}})
 			return err
-		}, PublicNodesPath + "w-1" + MoveSuffix, ""},
-		{"a rollout step to an older node", func() error {
+		}, PublicNodesPath + "w-1" + MoveSuffix, "call-evacuate w-1"},
+		{"a rollout step to a node seen at the version before", func() error {
 			_, err := clusterNodeClient{c: c}.Step(bg, old, UpgradeStepRequest{RolloutID: "r-1", Step: UpgradeStepStage})
 			return err
-		}, PublicNodesPath + "w-1" + NodeUpgradeStepSuffix, ""},
-		{"the pre-step to an older node", func() error {
+		}, PublicNodesPath + "w-1" + NodeUpgradeStepSuffix, "call-rollout w-1"},
+		{"the pre-step to a node seen at the version before", func() error {
 			index.upsert(old)
+			defer index.upsert(w)
+			_, err := c.UpgradePrepareOnPeer(call("call-prepare"), "w-1", &upgradewire.UpgradePrepareRequest{Op: "op-1"})
+			return err
+		}, PublicInternalUpgradePreparePath, "call-prepare w-1"},
+		{"a move to a server", func() error {
+			_, err := c.moveCall(call("call-evacuate"), server, MoveAction{Action: "notice", IDs: []string{"sb-1"}})
+			return err
+		}, PublicNodesPath + "w-1" + MoveSuffix, ""},
+		{"a restore hold's keep on a server", func() error {
+			_, err := c.restoreHoldCall(call("call-keep"), server, RestoreHoldAction{Action: "keep", SandboxID: "sb-1", Generation: "g-1", CallID: "call-keep"})
+			return err
+		}, PublicNodesPath + "w-1" + RestoreHoldActionSuffix, ""},
+		{"a rollout step to a server", func() error {
+			_, err := clusterNodeClient{c: c}.Step(bg, server, UpgradeStepRequest{RolloutID: "r-1", Step: UpgradeStepStage})
+			return err
+		}, PublicNodesPath + "w-1" + NodeUpgradeStepSuffix, ""},
+		{"the pre-step to a server", func() error {
+			index.upsert(server)
 			defer index.upsert(w)
 			_, err := c.UpgradePrepareOnPeer(call("call-prepare"), "w-1", &upgradewire.UpgradePrepareRequest{Op: "op-1"})
 			return err
@@ -193,9 +225,31 @@ func TestCommandsCarryTheirCall(t *testing.T) {
 	}
 }
 
+// TestLeaderInProcessStepCarriesNoCall: the leader's own step (a one-voter
+// cell) runs in process, on the walk's context. It takes no admin call, as
+// a step sent to any server gets none, so what the step writes on the
+// leader logs under its own call, not the rollout's.
+func TestLeaderInProcessStepCarriesNoCall(t *testing.T) {
+	fsm := &placementFSM{rollout: &RolloutRecord{ID: "r-1", Direction: upgradewire.DirectionUpgrade, Call: &RolloutCall{ID: "call-rollout", Route: "POST /v1/cluster/upgrade"}}}
+	var got []*ActionLogCall
+	stop := errors.New("the test stops the step here")
+	c := &Cluster{nodeID: "s-1", fsm: fsm, upgrade: &upgradeNode{nodeID: "s-1", cfg: config.Config{RemoteUpgrade: true},
+		fence: func(ctx context.Context, _ string) (UpgradeFence, error) {
+			got = append(got, ActionLogCallFrom(ctx))
+			return UpgradeFence{}, stop
+		}}}
+	_, err := clusterNodeClient{c: c}.Step(context.Background(), Member{NodeID: "s-1", Role: config.NodeRoleServer}, UpgradeStepRequest{RolloutID: "r-1", Step: UpgradeStepStage})
+	if err == nil {
+		t.Fatal("the step went past the test's fence")
+	}
+	if len(got) != 1 || got[0] != nil {
+		t.Fatalf("the leader's own step ran %d times, with call %+v; want once, with none", len(got), got)
+	}
+}
+
 // TestCommandCallReachesARemoteWorker runs a command from the cell to a
 // worker in the BYOC lab, through the gateway's relay: the cell sees the
-// worker's version over the link, so the gate opens in remote mode, and
+// worker over the link with its worker role, so it sends the call, and
 // the call reaches the worker whole.
 func TestCommandCallReachesARemoteWorker(t *testing.T) {
 	if testing.Short() {

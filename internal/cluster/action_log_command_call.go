@@ -26,18 +26,33 @@ import "context"
 // it only from a server's certificate. A flat cluster's servers run no
 // edge and keep no rollout call, so their commands carry none.
 //
-// The version is for the reader. A server sends the call only to a node
-// that advertises this version, and a node that sees every server at it
+// The version gates only the reader. A node that sees every server at it
 // knows each command from them carries its call (Agent.controlPlaneAtLeast),
-// so R2b can count one without as a gap rather than an older cell. No FSM
-// op and no Raft entry change.
+// so R2b can count one without as a gap rather than an older cell. A
+// server at this version sends the call to every node, whatever version
+// the node advertises: its view of a node's version lags a rollout, and a
+// node just upgraded to this version but still seen at the one before
+// would get commands with no call and count each as a gap. A node from
+// before this version ignores the header, as above. No FSM op and no Raft
+// entry change.
+//
+// A member that can serve the control plane (a server, a mixed node, or a
+// node from before roles were sent) gets no call. A remote cell's server
+// takes the header from another server's certificate (withActionLog), so
+// an upgrade step to a server would log the writes the step makes on that
+// server under the admin's call, not their own. Servers keep no command
+// records (R2b's records are on gateways and workers), so they need none,
+// and what a server logs stays as it was before this version. The
+// leader's own step runs in process and takes no call for the same reason
+// (clusterNodeClient.Step). A gateway or worker is never left out: the
+// cell keeps a node from a gateway's report only when its role is data
+// plane only (CanServeDataPlaneOnly, link_sync.go).
 const actionLogCommandCallFSMOpsVersion = 53
 
-// commandCallContext is ctx for a command to m: ctx's call stays only
-// when m advertises actionLogCommandCallFSMOpsVersion, so what each node
-// version gets is plain.
+// commandCallContext is ctx for a command to m: ctx's call stays unless m
+// can serve the control plane.
 func commandCallContext(ctx context.Context, m Member) context.Context {
-	if m.FSMOpsVersion >= actionLogCommandCallFSMOpsVersion || ActionLogCallFrom(ctx) == nil {
+	if ActionLogCallFrom(ctx) == nil || !CanServeControlPlaneRole(m.Role) {
 		return ctx
 	}
 	return ContextWithActionLogCall(ctx, nil)

@@ -1387,6 +1387,8 @@ type clusterNodeClient struct{ c *Cluster }
 
 func (n clusterNodeClient) Step(ctx context.Context, m Member, req UpgradeStepRequest) (UpgradeStepResponse, error) {
 	if m.NodeID == n.c.nodeID {
+		// The leader is a server: its own step takes no admin call, as a
+		// step sent to any server gets none (action_log_command_call.go).
 		return n.c.upgrade.Step(ctx, n.c.nodeID, req)
 	}
 	body, err := json.Marshal(req)
