@@ -169,9 +169,11 @@ MIRROR_LATEST_TAG=""
 
 # Shared Caddy cert storage (S3). All default empty / off; the feature is
 # off unless --caddy-storage-s3 is passed. When enabled, every node points
-# at the same S3 bucket so exactly one node holds the ACME lock and the
-# rest read the cert from S3 — sidesteps Let's Encrypt rate limits at 10+
-# ingress nodes. See setup/multi-node-cert-sharing.md.
+# at the same S3 bucket. A node checks it before it orders a cert and uses
+# a valid one it finds there, which keeps 10+ ingress nodes under Let's
+# Encrypt rate limits. There is no lock between nodes (certmagic-s3's Lock
+# does nothing), so nodes that start together can each order one. See
+# setup/multi-node-cert-sharing.md.
 CADDY_STORAGE_S3="false"
 CADDY_STORAGE_S3_BUCKET=""
 CADDY_STORAGE_S3_REGION=""
@@ -771,8 +773,11 @@ Options:
                                case the dashboard falls back to the
                                hostname-derived node_id.
   --caddy-storage-s3           Enable S3-backed shared Caddy cert storage.
-                               One node issues + renews the wildcard cert
-                               via DNS-01; every node reads it from S3.
+                               Every node keeps its certs in one S3 bucket
+                               and uses a valid cert it finds there before
+                               it orders one. There is no lock: nodes that
+                               start together can each order one. Start one
+                               node first on a new cluster.
                                Requires --domain and --dns-provider.
                                Off by default; each node issues its own
                                cert when off (fine up to a handful of
@@ -3026,9 +3031,9 @@ install_custom_caddy() {
 		download_url="${download_url}&p=github.com/caddy-dns/${provider}"
 	fi
 	# Shared cert storage adds the certmagic-s3 plugin so multiple ingress
-	# nodes can pool ACME issuance via a single S3 object set. The plugin
-	# handles distributed locking via S3 conditional writes — no
-	# orchestration code lives in install.sh.
+	# nodes share one S3 object set and reuse the certs in it. The plugin
+	# does not lock (its Lock does nothing), and no orchestration code lives
+	# in install.sh.
 	if [[ "$CADDY_STORAGE_S3" == "true" ]]; then
 		download_url="${download_url}&p=${CADDY_STORAGE_S3_MODULE}"
 	fi
@@ -3369,9 +3374,9 @@ EOF
 	#     through DNS), so handing :443 to caddy-l4 is safe.
 	#
 	# Shared cert storage: when --caddy-storage-s3 is set, we inject a
-	# `storage s3` directive so every node points at the same bucket.
-	# certmagic-s3 holds a distributed lock during ACME, so exactly one
-	# node issues / renews the wildcard while the others read from S3.
+	# `storage s3` directive so every node points at the same bucket. A node
+	# that finds a valid cert there uses it instead of ordering one.
+	# certmagic-s3 takes no lock, so two nodes can still both order.
 	# Optional lines (host, access_id/secret_key) are emitted only when
 	# the operator supplied a value — empty strings would otherwise
 	# override the AWS default credential chain / endpoint.

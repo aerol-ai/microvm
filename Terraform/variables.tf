@@ -1085,9 +1085,11 @@ variable "seed_wait_max_seconds" {
 
 variable "caddy_shared_cert_storage" {
   description = <<-EOT
-    Shared S3-backed Caddy cert storage. Lets every ingress node read the
-    wildcard cert issued by one node, sidestepping Let's Encrypt rate
-    limits when the cluster has 10+ ingress-bearing nodes. Disabled by
+    Shared S3-backed Caddy cert storage. Every ingress node keeps its
+    certs in one bucket and reuses a valid cert it finds there instead of
+    ordering its own, which keeps a cluster with 10+ ingress-bearing nodes
+    under Let's Encrypt rate limits. There is no lock between nodes:
+    nodes that start together can each order one. Disabled by
     default; each node issues its own cert when off (the existing
     behaviour, fine up to a handful of nodes).
 

@@ -198,8 +198,9 @@ admin_allowed_cidrs = ["203.0.113.42/32"]
 
 # Shared Caddy cert storage. Off by default — each node issues its own
 # wildcard cert via DNS-01, which works at low ingress counts. Flip on
-# when running 10+ ingress nodes so a single node holds the ACME lock
-# and the rest read the cert from S3. See setup/multi-node-cert-sharing.md.
+# when running 10+ ingress nodes so the nodes reuse the certs in one S3
+# bucket. There is no lock between nodes: start one node first on a new
+# cluster. See setup/multi-node-cert-sharing.md.
 #
 # Managed mode — Terraform owns the bucket + IAM + encryption key:
 # caddy_shared_cert_storage = {
