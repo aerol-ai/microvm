@@ -283,11 +283,19 @@ func TestHostsVersionSaysJitless(t *testing.T) {
 // SB_ENABLE_ISOLATE: settings the server checks, never used to start one.
 func testHostsConfig(t testing.TB) HostsConfig {
 	dir := t.TempDir()
+	// The V8 jail's ids: 1000, or the next id that is not this test's own.
+	// Tests run the jailer as their own user (testFirecrackerConfig), and
+	// the helper refuses a jailer that shares the V8 jail's ids: as uid or
+	// gid 1000 (a dev box's first user) the settings would not load (#2383).
+	jail := 1000
+	for jail == os.Getuid() || jail == os.Getgid() {
+		jail++
+	}
 	return HostsConfig{
 		LogPath: filepath.Join(dir, "hosts.log"),
 		Workerd: &WorkerdHostsConfig{
 			Jail: isolate.RootJail{ChrootBase: filepath.Join(dir, "jail"), WorkerdPath: "/usr/local/bin/workerd",
-				UID: 1000, GID: 1000, AgentUID: 65531, SeccompMode: isolate.SeccompEnforce, ShimPath: "/usr/local/bin/aerolvm-rootd"},
+				UID: jail, GID: jail, AgentUID: 65531, SeccompMode: isolate.SeccompEnforce, ShimPath: "/usr/local/bin/aerolvm-rootd"},
 			PidsMax:  512,
 			MaxJails: defaultMaxV8Jails,
 		},
