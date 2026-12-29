@@ -357,6 +357,74 @@ func TestFileActionLogStreamFailures(t *testing.T) {
 	}
 }
 
+// The link step alone: a key another writer took since the read is found
+// and compared, never replaced; a link that fails for another reason is a
+// retry.
+func TestFileActionLogLink(t *testing.T) {
+	dir := t.TempDir()
+	b, err := newFileBackend(BackendFile, filepath.Join(dir, "audit.jsonl"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(dir, ".tmp-1")
+	if err := os.WriteFile(tmp, alObject(1, "h1").Body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	taken := filepath.Join(dir, "taken.json")
+	if err := os.WriteFile(taken, alObject(1, "h1").Body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if put, err := b.linkActionLog(tmp, taken, alObject(1, "h1")); err != nil || put != ActionLogPutSame {
+		t.Fatalf("a key taken by the same event = %v, %v", put, err)
+	}
+	if put, err := b.linkActionLog(tmp, taken, alObject(1, "other")); err != nil || put != ActionLogPutOther {
+		t.Fatalf("a key taken by another event = %v, %v", put, err)
+	}
+	if raw, _ := os.ReadFile(taken); !bytes.Equal(raw, alObject(1, "h1").Body) {
+		t.Fatal("the link replaced a taken key")
+	}
+	if _, err := b.linkActionLog(tmp, t.TempDir(), alObject(1, "h1")); !IsTemporary(err) {
+		t.Fatalf("a key taken by something unreadable = %v", err)
+	}
+	if _, err := b.linkActionLog(filepath.Join(dir, "missing"), filepath.Join(dir, "new.json"), alObject(1, "h1")); !IsTemporary(err) {
+		t.Fatalf("a failed link = %v", err)
+	}
+}
+
+// Permission failures: an object this node cannot read is never written
+// past, and a folder it cannot write to is a retry. Root reads and writes
+// past modes, so these run as another user only.
+func TestFileActionLogStreamPermissions(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file modes")
+	}
+	ctx := context.Background()
+	dir := t.TempDir()
+	b, err := newFileBackend(BackendFile, filepath.Join(dir, "audit.jsonl"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.PutActionLog(ctx, alObject(1, "h1")); err != nil {
+		t.Fatal(err)
+	}
+	key := filepath.Join(dir, filepath.FromSlash(ActionLogKey("", "cell-1", 1)))
+	if err := os.Chmod(key, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(key, 0o600) })
+	if _, err := b.PutActionLog(ctx, alObject(1, "h1")); !IsTemporary(err) {
+		t.Fatalf("an object this node cannot read = %v, want a retry", err)
+	}
+	stream := filepath.Dir(key)
+	if err := os.Chmod(stream, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stream, 0o700) })
+	if _, err := b.PutActionLog(ctx, alObject(2, "h2")); !IsTemporary(err) {
+		t.Fatalf("a folder this node cannot write = %v, want a retry", err)
+	}
+}
+
 func TestStdoutActionLogStream(t *testing.T) {
 	var out bytes.Buffer
 	b, err := newFileBackend(BackendStdout, "-", &out)

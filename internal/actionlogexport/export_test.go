@@ -55,6 +55,10 @@ type fakeCell struct {
 	confirmErr error
 	confirmAns *cluster.ActionLogConfirmAnswer
 	confirms   []uint64
+	// onPull runs at each pull, before its answer.
+	onPull func()
+	// ignoreSince answers every held event, as no real server does.
+	ignoreSince bool
 }
 
 func newFakeCell(events ...cluster.ActionLogEvent) *fakeCell {
@@ -71,6 +75,12 @@ func (c *fakeCell) add(actions ...string) {
 func (c *fakeCell) FetchActionLog(_ context.Context, since uint64, limit int) (cluster.ActionLogPage, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.onPull != nil {
+		c.onPull()
+	}
+	if c.ignoreSince {
+		since = 0
+	}
 	if c.pullErr != nil {
 		return cluster.ActionLogPage{}, c.pullErr
 	}
@@ -786,6 +796,105 @@ func TestRun(t *testing.T) {
 	<-done
 	if n := strings.Count(h.logs.String(), "level=INFO"); n != 1 || strings.Contains(h.logs.String(), "level=WARN") {
 		t.Fatalf("a cell that stays off logged %d times, want 1", n)
+	}
+}
+
+// Run pulls a full page's next page at once, with no wait; and a pass that
+// fails because Run's context ended stops Run.
+func TestRunPullsAFullPageAtOnce(t *testing.T) {
+	n := cluster.ActionLogPageMax + 5
+	h := newHarness(t, newFakeCell(chain("", 1, names("e", n)...)...), newFakeStream(), nil)
+	h.x.every = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { h.x.Run(ctx); close(done) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(h.st.written()) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("Run wrote %d of %d events with an hour between pulls; a full page did not pull again at once", len(h.st.written()), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	cell := newFakeCell(chain("", 1, "e1")...)
+	ctx, cancel = context.WithCancel(context.Background())
+	cell.onPull = cancel
+	cell.pullErr = context.Canceled
+	h = newHarness(t, cell, newFakeStream(), nil)
+	failures := failuresTotal.Value()
+	h.x.Run(ctx)
+	if failuresTotal.Value() != failures || h.logs.String() != "" {
+		t.Fatalf("a pass cut short by the end of Run counted a failure or logged: %q", h.logs.String())
+	}
+}
+
+// What a server never answers, and an event the export cannot hold, still
+// go right: events at or below the cursor are skipped, an event whose time
+// JSON cannot carry fails its write, and a fork with no known generation
+// goes under "unknown".
+func TestExportOddPages(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3", "e4")
+	cell := newFakeCell(events...)
+	cell.ignoreSince = true
+	st := newFakeStream()
+	st.hold("cell-a", events[:2]...)
+	h := newHarness(t, cell, st, &cursor{Cell: "cell-a", Seq: 2, Hash: events[1].Hash})
+	h.pass(t)
+	if got := st.written(); len(got) != 2 || got[0] != key(3) {
+		t.Fatalf("writes %v, want 3 and 4 only", got)
+	}
+
+	odd := chain("", 1, "e1")
+	odd[0].At = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	h = newHarness(t, newFakeCell(odd...), newFakeStream(), nil)
+	if _, err := h.x.Pass(context.Background()); err == nil || !strings.Contains(err.Error(), "encode event 1") {
+		t.Fatalf("an event JSON cannot carry = %v", err)
+	}
+
+	cell = newFakeCell(events...)
+	cell.gen = ""
+	st = newFakeStream()
+	st.hold("cell-a", chain("x", 1, "other")...)
+	h = newHarness(t, cell, st, nil)
+	h.pass(t)
+	if st.hashAt(auditexport.ActionLogForkKey("", "cell-a", unknownHistory, 1, events[0].Hash)) != events[0].Hash {
+		t.Fatalf("a fork with no generation: writes %v", st.written())
+	}
+}
+
+// A cursor that cannot be replaced fails the pass, and the next pass tries
+// again.
+func TestExportCursorSaveFailures(t *testing.T) {
+	ctx := context.Background()
+	events := chain("", 1, "e1")
+	h := newHarness(t, newFakeCell(events...), newFakeStream(), nil)
+	if err := os.MkdirAll(filepath.Join(h.path, "in-the-way"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.x.Pass(ctx); err == nil || !strings.Contains(err.Error(), "save the cursor") {
+		t.Fatalf("a cursor path a folder stands on = %v", err)
+	}
+	if os.Geteuid() == 0 {
+		return // root writes past file modes
+	}
+	h = newHarness(t, newFakeCell(events...), newFakeStream(), nil)
+	dir := filepath.Dir(h.path)
+	if err := os.MkdirAll(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := h.x.Pass(ctx); err == nil || !strings.Contains(err.Error(), "save the cursor") {
+		t.Fatalf("a cursor folder this node cannot write = %v", err)
+	}
+	_ = os.Chmod(dir, 0o700)
+	h.pass(t)
+	if h.saved(t).Seq != 1 {
+		t.Fatal("the next pass did not save the cursor")
 	}
 }
 

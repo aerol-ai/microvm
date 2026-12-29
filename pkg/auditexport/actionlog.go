@@ -273,11 +273,8 @@ func (b *s3Backend) ActionLogHash(ctx context.Context, cell string, seq uint64) 
 }
 
 // actionLogPath is the file backend's object path: the stream sits in the
-// directory of the batch file, so one volume holds both. "" for stdout.
+// directory of the batch file, so one volume holds both. Not for stdout.
 func (b *fileBackend) actionLogPath(key string) string {
-	if b.path == "-" {
-		return ""
-	}
 	return filepath.Join(filepath.Dir(b.path), filepath.FromSlash(key))
 }
 
@@ -297,8 +294,14 @@ func (b *fileBackend) PutActionLog(_ context.Context, obj ActionLogObject) (Acti
 		return ActionLogPutWritten, nil
 	}
 	final := b.actionLogPath(obj.objectKey(""))
-	if body, err := os.ReadFile(final); err == nil {
+	body, err := os.ReadFile(final)
+	switch {
+	case err == nil:
 		return actionLogCompare(obj, body)
+	case !errors.Is(err, fs.ErrNotExist):
+		// Something stands there that this node cannot read: never write
+		// past it.
+		return 0, b.h.markErr(Temporary(err))
 	}
 	dir := filepath.Dir(final)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -319,16 +322,25 @@ func (b *fileBackend) PutActionLog(_ context.Context, obj ActionLogObject) (Acti
 	if werr != nil {
 		return 0, b.h.markErr(Temporary(werr))
 	}
-	if err := os.Link(tmp.Name(), final); errors.Is(err, fs.ErrExist) {
+	return b.linkActionLog(tmp.Name(), final, obj)
+}
+
+// linkActionLog links the written temporary file in at final. A key taken
+// since the read before it (another gateway on a shared volume) is found
+// and compared, never replaced.
+func (b *fileBackend) linkActionLog(tmp, final string, obj ActionLogObject) (ActionLogPut, error) {
+	err := os.Link(tmp, final)
+	if errors.Is(err, fs.ErrExist) {
 		body, rerr := os.ReadFile(final)
 		if rerr != nil {
 			return 0, b.h.markErr(Temporary(rerr))
 		}
 		return actionLogCompare(obj, body)
-	} else if err != nil {
+	}
+	if err != nil {
 		return 0, b.h.markErr(Temporary(err))
 	}
-	if d, err := os.Open(dir); err == nil {
+	if d, err := os.Open(filepath.Dir(final)); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
 	}

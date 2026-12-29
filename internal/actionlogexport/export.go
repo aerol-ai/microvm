@@ -437,10 +437,8 @@ func (x *Exporter) save() error {
 	if x.cur == x.saved {
 		return nil
 	}
-	raw, err := json.Marshal(x.cur)
-	if err != nil {
-		return err
-	}
+	// Two strings and a number: the encode cannot fail.
+	raw, _ := json.Marshal(x.cur)
 	dir := filepath.Dir(x.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("action-log export: save the cursor: %w", err)
