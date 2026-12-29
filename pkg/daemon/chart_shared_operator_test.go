@@ -47,12 +47,14 @@ func containerArgs(t *testing.T, d map[string]any) []string {
 
 // The shared operator's release: the operator with --watch-all-namespaces
 // and its cell settings, cluster-wide rights over the cells, a lease in its
-// own namespace, webhooks on the namespaces labeled for trial cells, and
-// no cell of its own.
+// own namespace, the cluster-names webhook on the namespaces labeled for
+// trial cells (no pod guard: a trial has no workers), its rate limit and
+// size, and no cell of its own.
 func TestChartSharedOperator(t *testing.T) {
 	helm := chartHelm(t)
 	out, err := renderChart(helm, append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.cellRelease=trial-cells",
-		"--set", "cluster.operator.clusterConcurrency=8", "--set", "cluster.operator.clusterResync=45s")...)
+		"--set", "cluster.operator.clusterConcurrency=8", "--set", "cluster.operator.clusterResync=45s",
+		"--set", "cluster.operator.clusterAPIQPS=30", "--set", "cluster.operator.clusterAPIBurst=70")...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +74,7 @@ func TestChartSharedOperator(t *testing.T) {
 		t.Fatal("no operator Deployment")
 	}
 	args := containerArgs(t, dep)
-	for _, want := range []string{"--namespace=aerolvm-system", "--watch-all-namespaces", "--cluster-concurrency=8", "--cluster-resync=45s", "--pod-templates=trial-cells-pod-templates"} {
+	for _, want := range []string{"--namespace=aerolvm-system", "--watch-all-namespaces", "--cluster-concurrency=8", "--cluster-resync=45s", "--pod-templates=trial-cells-pod-templates", "--kube-api-qps=30", "--kube-api-burst=70"} {
 		if !slices.Contains(args, want) {
 			t.Errorf("operator args %v lack %s", args, want)
 		}
@@ -81,6 +83,10 @@ func TestChartSharedOperator(t *testing.T) {
 		return strings.HasPrefix(a, "--worker-namespace") || strings.HasPrefix(a, "--sandbox-")
 	}) {
 		t.Errorf("operator args %v: a shared operator refuses worker and sandbox namespaces", args)
+	}
+	res := dig(dep, "spec", "template", "spec")["containers"].([]any)[0].(map[string]any)["resources"]
+	if want := map[string]any{"requests": map[string]any{"cpu": "250m", "memory": "256Mi"}, "limits": map[string]any{"cpu": "1", "memory": "512Mi"}}; !reflect.DeepEqual(res, want) {
+		t.Errorf("the shared operator's resources %v, want clusterResources %v", res, want)
 	}
 	cells := chartObject(docs, "ClusterRole", "t-operator-cells")
 	bind := chartObject(docs, "ClusterRoleBinding", "t-operator-cells")
@@ -104,8 +110,8 @@ func TestChartSharedOperator(t *testing.T) {
 		}
 	}
 	whs := chartKinds(docs, "ValidatingWebhookConfiguration")
-	if len(whs) != 2 {
-		t.Fatalf("%d webhook configurations, want the pod guard and the cluster names", len(whs))
+	if len(whs) != 1 || dig(whs[0], "metadata")["name"] != "t-operator-cluster-names" {
+		t.Fatalf("webhook configurations %v, want the cluster names alone", objectNames(whs))
 	}
 	for _, wh := range whs {
 		for _, h := range wh["webhooks"].([]any) {
@@ -155,22 +161,81 @@ func TestChartHostedTrialCell(t *testing.T) {
 		t.Error("the servers do not let the shared operator in on 21212")
 	}
 
-	// The same cell with its own operator; sharedNamespace set too, which
-	// it then ignores.
+	// The same cell handed to an operator of its own (trial to paid):
+	// sharedNamespace kept, enabled true. Its operator, with its own
+	// namespace as the worker namespace; still nothing of workers and no
+	// CRD-upgrade Job (the shared operator's release keeps the CRDs).
 	own, err := renderChart(helm, slices.Concat(hostedTrialFlags[:len(hostedTrialFlags)-4], hostedTrialFlags[len(hostedTrialFlags)-2:])...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	docs = chartDocs(t, own)
-	for _, o := range []string{"Deployment/t-operator", "PriorityClass/t-worker", "Namespace/aerolvm-workers", "Job/t-crd-upgrade", "NetworkPolicy/t-worker-ingress", "NetworkPolicy/t-worker-egress"} {
+	for _, o := range []string{"Deployment/t-operator", "ClusterRole/t-operator-aerolvm-system", "ClusterRoleBinding/t-operator-aerolvm-system",
+		"Role/t-operator-api-server-aerolvm-system", "RoleBinding/t-operator-api-server-aerolvm-system",
+		"ValidatingWebhookConfiguration/t-operator-cluster-names-aerolvm-system", "NetworkPolicy/t-operator-ingress"} {
 		if !slices.Contains(objectNames(docs), o) {
-			t.Errorf("the cell with its own operator does not render %s", o)
+			t.Errorf("the cell with its own operator does not render %s: %v", o, objectNames(docs))
 		}
+	}
+	for _, kind := range []string{"PriorityClass", "Namespace", "PodDisruptionBudget", "Job"} {
+		if got := chartKinds(docs, kind); len(got) != 0 {
+			t.Errorf("the handed-off cell renders %s %v", kind, objectNames(got))
+		}
+	}
+	if slices.ContainsFunc(objectNames(docs), func(n string) bool { return strings.Contains(n, "worker") }) {
+		t.Errorf("the handed-off cell renders worker objects: %v", objectNames(docs))
+	}
+	if args := containerArgs(t, chartObject(docs, "Deployment", "t-operator")); !slices.Contains(args, "--worker-namespace=aerolvm-system") {
+		t.Errorf("the handed-off cell's operator args %v: want its own namespace as the worker namespace", args)
 	}
 	if lets(t, chartObject(docs, "NetworkPolicy", "t-server-ingress"), "aerolvm-trials") {
 		t.Error("the cell with its own operator lets another namespace's operator in")
 	}
 }
+
+// Every cell of a trial Kubernetes cluster is a release of one name, each
+// in a namespace of its own, and Helm refuses a second release's object of
+// the same kind, namespace and name. So two cells, each run by the shared
+// operator or handed to an operator of its own, render no such object in
+// common.
+func TestChartHostedCellsDoNotClash(t *testing.T) {
+	helm := chartHelm(t)
+	own := slices.Concat(hostedTrialFlags[:len(hostedTrialFlags)-4], hostedTrialFlags[len(hostedTrialFlags)-2:])
+	render := func(ns string, flags []string) map[string]bool {
+		out, err := renderChart(helm, append(slices.Clone(flags), "--namespace", ns)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys := map[string]bool{}
+		for _, d := range chartDocs(t, out) {
+			objNS, _ := dig(d, "metadata")["namespace"].(string)
+			if objNS == "" {
+				// helm template leaves a namespaced object's namespace out
+				// when it is the release's: kind and name say which.
+				objNS = ns
+				if clusterScoped[fmt.Sprint(d["kind"])] {
+					objNS = "(cluster)"
+				}
+			}
+			keys[fmt.Sprintf("%s %s/%v", d["kind"], objNS, dig(d, "metadata")["name"])] = true
+		}
+		return keys
+	}
+	for _, a := range [][]string{hostedTrialFlags, own} {
+		for _, b := range [][]string{hostedTrialFlags, own} {
+			ka, kb := render("trial-a", a), render("trial-b", b)
+			for k := range ka {
+				if kb[k] {
+					t.Errorf("cells in trial-a and trial-b both render %s", k)
+				}
+			}
+		}
+	}
+}
+
+// clusterScoped are the kinds the chart renders that have no namespace.
+var clusterScoped = map[string]bool{"ClusterRole": true, "ClusterRoleBinding": true, "PriorityClass": true, "Namespace": true,
+	"ValidatingWebhookConfiguration": true, "MutatingWebhookConfiguration": true, "CustomResourceDefinition": true}
 
 // lets reports whether policy has an ingress rule from operator pods in
 // namespace ns on the API port.
@@ -212,6 +277,9 @@ func TestChartOperatorShapeRefusals(t *testing.T) {
 		{"off, and the shared operator itself", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.enabled=false"), "set one or the other"},
 		{"off, not a trial", slices.Concat(chartClusterFlags, []string{"--set", "cluster.operator.enabled=false", "--set", "cluster.operator.sharedNamespace=aerolvm-trials"}), "only for a control-only trial cell"},
 		{"off, with no shared operator named", hostedTrialFlags[:len(hostedTrialFlags)-2], "needs cluster.operator.sharedNamespace"},
+		{"handed off, not control-only", slices.Concat(chartClusterFlags, []string{"--set", "cluster.operator.sharedNamespace=aerolvm-trials"}), "keep it control-only"},
+		{"a negative rate limit", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.clusterAPIQPS=-1"), "clusterAPIQPS and clusterAPIBurst must be 0 or more"},
+		{"a negative burst", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.clusterAPIBurst=-1"), "clusterAPIQPS and clusterAPIBurst must be 0 or more"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := renderChart(helm, tc.flags...)
@@ -232,7 +300,7 @@ func TestChartOperatorShapeKeysMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gone []string
-	for _, k := range []string{"enabled", "sharedNamespace", "scope", "cellRelease", "clusterConcurrency", "clusterResync"} {
+	for _, k := range []string{"enabled", "sharedNamespace", "scope", "cellRelease", "clusterConcurrency", "clusterResync", "clusterAPIQPS", "clusterAPIBurst", "clusterResources"} {
 		gone = append(gone, "--set", "cluster.operator."+k+"=null")
 	}
 	got, err := renderChart(helm, slices.Concat(chartClusterFlags, gone)...)

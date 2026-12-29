@@ -242,6 +242,9 @@ func TestParseSharedOperator(t *testing.T) {
 		{"no cluster workers", []string{"--cluster-concurrency", "0"}, "--cluster-concurrency"},
 		{"a resync too short", []string{"--cluster-resync", "1s"}, "--cluster-resync"},
 		{"a bad release URL, shared", []string{"--watch-all-namespaces", "--release-url", "mirror"}, "--release-url"},
+		{"a negative rate", []string{"--kube-api-qps", "-1"}, "--kube-api-qps"},
+		{"a negative burst", []string{"--kube-api-qps", "50", "--kube-api-burst", "-1"}, "--kube-api-burst"},
+		{"a burst with no rate", []string{"--kube-api-burst", "100"}, "a burst needs a rate"},
 	} {
 		if _, err := parse(append([]string{"--namespace", "a"}, tc.args...)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: parse = %v, want an error naming %q", tc.name, err, tc.want)
@@ -356,3 +359,59 @@ func (emptyCache) Get(_ context.Context, key client.ObjectKey, _ client.Object, 
 }
 
 func (emptyCache) List(context.Context, client.ObjectList, ...client.ListOption) error { return nil }
+
+// --kube-api-qps and --kube-api-burst set the client's limit; with neither,
+// the config is left as controller-runtime made it (no client limit).
+func TestLimitAPI(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		qps   float32
+		burst int
+	}{
+		{"no flag", nil, -1, 0},
+		{"a rate and a burst", []string{"--kube-api-qps", "50", "--kube-api-burst", "120"}, 50, 120},
+		{"a rate alone: twice the rate", []string{"--kube-api-qps", "40"}, 40, 80},
+		{"a rate under one: a burst of one", []string{"--kube-api-qps", "0.25"}, 0.25, 1},
+	} {
+		o, err := parse(append([]string{"--namespace", "a"}, tc.args...))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		cfg := &rest.Config{QPS: -1}
+		limitAPI(cfg, o)
+		if cfg.QPS != tc.qps || cfg.Burst != tc.burst {
+			t.Errorf("%s: QPS %v burst %d, want %v and %d", tc.name, cfg.QPS, cfg.Burst, tc.qps, tc.burst)
+		}
+	}
+}
+
+// restConfig is the config the manager gets: the kubeconfig's, with the
+// limit of --kube-api-qps. Without the flag, controller-runtime's (no
+// client limit).
+func TestRestConfig(t *testing.T) {
+	kc := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kc, []byte(`apiVersion: v1
+kind: Config
+clusters: [{name: c, cluster: {server: "https://127.0.0.1:6443"}}]
+users: [{name: u, user: {token: t}}]
+contexts: [{name: x, context: {cluster: c, user: u}}]
+current-context: x
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", kc)
+	o, _ := parse([]string{"--namespace", "a", "--kube-api-qps", "50", "--kube-api-burst", "100"})
+	cfg, err := restConfig(o)
+	if err != nil || cfg.QPS != 50 || cfg.Burst != 100 || cfg.Host != "https://127.0.0.1:6443" {
+		t.Fatalf("restConfig = %+v, %v; want the kubeconfig's server, QPS 50 and burst 100", cfg, err)
+	}
+	o, _ = parse([]string{"--namespace", "a"})
+	if cfg, err = restConfig(o); err != nil || cfg.QPS >= 0 {
+		t.Fatalf("restConfig with no flag: QPS %v, %v; want controller-runtime's (no client limit)", cfg.QPS, err)
+	}
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
+	if _, err := restConfig(o); err == nil {
+		t.Error("restConfig with no kubeconfig: no error")
+	}
+}

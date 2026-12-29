@@ -1,7 +1,13 @@
 {{- if eq .Values.mode "cluster" }}
 {{- $name := include "aerolvm.name" . }}
 {{- $op := printf "%s-operator" $name }}
-{{- $workerNS := .Values.cluster.workerNamespace }}
+{{- $hosted := include "aerolvm.hostedCell" . }}
+{{- /* A hosted cell has no worker namespace here (its workers are remote):
+its operator takes its own namespace, as the operator does with no
+--worker-namespace. */}}
+{{- $workerNS := ternary .Release.Namespace .Values.cluster.workerNamespace (eq $hosted "true") }}
+{{- $clusterRole := include "aerolvm.outsideName" (list . $op) }}
+{{- $apiServerRole := include "aerolvm.outsideName" (list . (printf "%s-api-server" $op)) }}
 {{- $opv := .Values.cluster.operator | default dict }}
 {{- $shared := include "aerolvm.sharedOperator" . }}
 {{- $trialNS := dict (include "aerolvm.trialCellLabel" .) "true" }}
@@ -19,6 +25,14 @@ no operator of its own here (#1900, Phase 6 item 6). */}}
 {{- fail "cluster.operator.enabled false needs cluster.operator.sharedNamespace: the namespace of the shared operator that runs this cell" }}
 {{- end }}
 {{- else }}
+{{- if $hosted }}
+{{- /* A hosted cell handed to an operator of its own (trial to paid, with
+sharedNamespace kept). */}}
+{{- $co := .Values.cluster.orchestrator.controlOnly | default dict }}
+{{- if or (not $co.enabled) (eq (include "aerolvm.installMode" .) "pod") }}
+{{- fail "cluster.operator.sharedNamespace marks a cell of a trial Kubernetes cluster, which is control-only (cluster.orchestrator.controlOnly) and has no workers or pod mode here: keep it control-only, or install the cell in a Kubernetes cluster of its own without sharedNamespace" }}
+{{- end }}
+{{- end }}
 {{- if $shared }}
 {{- if eq (include "aerolvm.installMode" .) "pod" }}
 {{- fail "cluster.operator.scope cluster runs control-only trial cells only, which have no workers: install.mode pod needs an operator of the cell's own" }}
@@ -28,6 +42,9 @@ no operator of its own here (#1900, Phase 6 item 6). */}}
 {{- end }}
 {{- if lt (int64 ($opv.clusterConcurrency | default 0)) 1 }}
 {{- fail "cluster.operator.clusterConcurrency must be 1 or more" }}
+{{- end }}
+{{- if or (lt (float64 ($opv.clusterAPIQPS | default 0)) 0.0) (lt (int64 ($opv.clusterAPIBurst | default 0)) 0) }}
+{{- fail "cluster.operator.clusterAPIQPS and clusterAPIBurst must be 0 or more" }}
 {{- end }}
 {{- end }}
 # The operator (plans/kubernetes-v2-architecture.md §7.4). Two replicas,
@@ -72,7 +89,7 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ $op }}
+  name: {{ $clusterRole }}
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
 rules:
@@ -101,10 +118,10 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ $op }}
+  name: {{ $clusterRole }}
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
-roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $op }} }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $clusterRole }} }
 subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ .Release.Namespace }} }
 {{- if $shared }}
@@ -179,7 +196,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ $op }}-api-server
+  name: {{ $apiServerRole }}
   namespace: default
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
@@ -196,11 +213,11 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ $op }}-api-server
+  name: {{ $apiServerRole }}
   namespace: default
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
-roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }}-api-server }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $apiServerRole }} }
 subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ .Release.Namespace }} }
 {{- if not $shared }}
@@ -468,6 +485,10 @@ spec:
             - --watch-all-namespaces
             - --cluster-concurrency={{ $opv.clusterConcurrency }}
             - --cluster-resync={{ $opv.clusterResync | default "30s" }}
+            {{- if gt (float64 ($opv.clusterAPIQPS | default 0)) 0.0 }}
+            - --kube-api-qps={{ $opv.clusterAPIQPS }}
+            - --kube-api-burst={{ $opv.clusterAPIBurst | default 0 }}
+            {{- end }}
             - --pod-templates={{ $opv.cellRelease | trunc 50 | trimSuffix "-" }}-pod-templates
             {{- else }}
             - --worker-namespace={{ $workerNS }}
@@ -509,7 +530,7 @@ spec:
             readOnlyRootFilesystem: true
             capabilities: { drop: ["ALL"] }
           resources:
-            {{- toYaml .Values.cluster.operator.resources | nindent 12 }}
+            {{- toYaml (ternary ($opv.clusterResources | default .Values.cluster.operator.resources) .Values.cluster.operator.resources (eq $shared "true")) | nindent 12 }}
           volumeMounts:
             - { name: webhook-cert, mountPath: /etc/aerolvm-operator/webhook, readOnly: true }
       volumes:
@@ -589,6 +610,9 @@ spec:
     - {{ $op }}.{{ .Release.Namespace }}.svc
     - {{ $op }}.{{ .Release.Namespace }}.svc.cluster.local
   issuerRef: { name: {{ $op }}-ca, kind: Issuer }
+{{- if not (or $shared $hosted) }}
+{{- /* No workers, no pod guard: a shared operator runs trials, and a hosted
+cell's workers are remote. */}}
 ---
 # The worker-pod delete guard (C26, eng review D5). failurePolicy Ignore: an
 # operator outage never blocks a cluster repair; a worker pod lost without
@@ -621,11 +645,7 @@ webhooks:
         scope: Namespaced
     namespaceSelector:
       matchLabels:
-        {{- if $shared }}
-        {{- toYaml $trialNS | nindent 8 }}
-        {{- else }}
         kubernetes.io/metadata.name: {{ $workerNS }}
-        {{- end }}
     objectSelector:
       matchLabels:
         app.kubernetes.io/name: aerolvm
@@ -655,11 +675,8 @@ webhooks:
         scope: Namespaced
     namespaceSelector:
       matchLabels:
-        {{- if $shared }}
-        {{- toYaml $trialNS | nindent 8 }}
-        {{- else }}
         kubernetes.io/metadata.name: {{ $workerNS }}
-        {{- end }}
+{{- end }}
 ---
 # A new AerolCluster whose names would give a gateway or a worker a gossip
 # record over its 512-byte limit, or a server one whose first cut-down copy
@@ -671,7 +688,7 @@ webhooks:
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
-  name: {{ $op }}-cluster-names
+  name: {{ include "aerolvm.outsideName" (list . (printf "%s-cluster-names" $op)) }}
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
   annotations:
@@ -701,7 +718,7 @@ webhooks:
         {{- else }}
         kubernetes.io/metadata.name: {{ .Release.Namespace }}
         {{- end }}
-{{- if not $shared }}
+{{- if not (or $shared $hosted) }}
 ---
 # Worker pods refuse every voluntary eviction (plans/kubernetes-v2-architecture.md
 # §10.6). kubectl drain, an EKS managed node group update, Karpenter and the

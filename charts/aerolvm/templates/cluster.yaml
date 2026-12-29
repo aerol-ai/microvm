@@ -211,11 +211,12 @@ only when Helm applies it, after the render passed. */}}
 {{- $name := include "aerolvm.name" . }}
 {{- $workerNS := .Values.cluster.workerNamespace }}
 {{- $podMode := eq (include "aerolvm.installMode" .) "pod" }}
-{{- /* A trial cell that a shared operator runs has no workers, and many
-trial releases share one Kubernetes cluster: no worker namespace and no
-worker PriorityClass, which each would make again. */}}
-{{- $ownOperator := include "aerolvm.operatorEnabled" . }}
-{{- if and .Values.cluster.createWorkerNamespace $ownOperator }}
+{{- /* A hosted cell (a trial, or one handed off after trial to paid) has no
+workers here, and many such releases share one Kubernetes cluster: no
+worker namespace and no worker PriorityClass, which each would make
+again. */}}
+{{- $workerObjects := not (include "aerolvm.hostedCell" .) }}
+{{- if and .Values.cluster.createWorkerNamespace $workerObjects }}
 {{- if eq $workerNS .Release.Namespace }}
 {{- fail "cluster.workerNamespace must not be the release namespace: worker pods are privileged and only their own namespace allows that (§8.7)" }}
 {{- end }}
@@ -255,7 +256,7 @@ metadata:
 {{- end }}
 ---
 {{- end }}
-{{- if $ownOperator }}
+{{- if $workerObjects }}
 # A worker pod is the last pod the kubelet removes under pressure (§8.1),
 # and never preempts another: its pool's machines are its own.
 apiVersion: scheduling.k8s.io/v1

@@ -32,10 +32,21 @@
 #   4. Makes the last ten cells with the operator running: each is picked
 #      up with no restart (the time to its server pod).
 #   5. Makes one cell a cell that is not a trial: it is refused
-#      (NotATrial), and no server is added for it.
+#      (NotATrial), no server is added for it, and the shared operator's
+#      aerolvm_operator_cell_without_operator names it.
 #   6. Watches the operator for AEROL_TRIAL_STEADY seconds (300) with
-#      nothing changing: its memory, passes and their time, errors, and
-#      Secret reads past its cache.
+#      nothing changing: its memory, CPU, calls to the API server, passes
+#      and their time, errors, and Secret reads past its cache.
+#   7. Trial to paid, as the runbook does it: one cell gets the annotation
+#      aerolvm.io/operator=namespaced, and its own operator's account and
+#      rights as this chart renders them (enabled true, sharedNamespace
+#      kept). The shared operator lets it go: it does not make the
+#      server pod again. The cell's own operator, run on this machine as
+#      that account, does. Then trial comes off and the cell grows to 3
+#      servers: its own operator makes them, and the shared operator
+#      still writes nothing to the cell.
+# The operator's rate limit (--kube-api-qps, --kube-api-burst) is the
+# chart's (clusterAPIQPS, clusterAPIBurst).
 # The webhooks are not under test: the API server cannot reach an operator
 # on this machine. Nor is the leader lease: outside a pod the operator
 # cannot tell its namespace, so it runs with --leader-elect=false.
@@ -115,8 +126,12 @@ apply() {
 }
 
 opid=""
+hopid=""
 cleanup() {
-  if [[ -n "$opid" ]]; then kill "$opid" 2>/dev/null || true; wait "$opid" 2>/dev/null || true; fi
+  local p
+  for p in "$opid" "$hopid"; do
+    if [[ -n "$p" ]]; then kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi
+  done
 }
 trap cleanup EXIT
 
@@ -131,6 +146,9 @@ h template "$oprel" "$ROOT/charts/aerolvm" --namespace "$opns" --set mode=cluste
 # names its own namespace.
 keep "$sd/operator-release.yaml" ServiceAccount > "$sd/operator-account.yaml"
 keep "$sd/operator-release.yaml" ClusterRole ClusterRoleBinding Role RoleBinding > "$sd/operator-rbac.yaml"
+# The rate limit the chart gives the operator.
+qps="$(grep -oE -- '--kube-api-qps=[0-9.]+' "$sd/operator-release.yaml" | cut -d= -f2 || true)"
+burst="$(grep -oE -- '--kube-api-burst=[0-9]+' "$sd/operator-release.yaml" | cut -d= -f2 || true)"
 apply -n "$opns" -f "$sd/operator-account.yaml"
 apply -f "$sd/operator-rbac.yaml"
 pass "the shared operator's account and rights, from the chart"
@@ -202,6 +220,7 @@ unset token
 KUBECONFIG="$sd/operator.kubeconfig" "$sd/aerolvm-operator" --namespace "$opns" --watch-all-namespaces \
   --cluster-concurrency "$concurrency" --cluster-resync 30s --pod-templates "$cellrel-pod-templates" \
   --service-account "$oprel-operator" --join-url "https://$oprel-operator.$opns.svc/v1/join-token" \
+  --kube-api-qps "${qps:-0}" --kube-api-burst "${burst:-0}" \
   --pin-image-digests=false --leader-elect=false --metrics-bind-address "$metrics" --health-probe-bind-address 127.0.0.1:18081 \
   --webhook-port 19443 --webhook-cert-dir "$sd/certs" > "$sd/operator.log" 2>&1 &
 opid=$!
@@ -217,16 +236,18 @@ metric_ms() { # the same, times 1,000: a seconds sum in milliseconds
 }
 rss_mib() { ps -o rss= -p "$opid" 2>/dev/null | awk '{ printf "%.0f", $1 / 1024 }'; }
 servers() { k get pods -A --field-selector "metadata.name=$server" --no-headers 2>/dev/null | grep -c '^trial-' || true; }
-echo "seconds,server_pods,rss_mib,heap_inuse_mib,cluster_reconciles,node_reconciles,reconcile_errors,secret_reads_past_cache,cluster_queue" > "$sd/samples.csv"
+echo "seconds,server_pods,rss_mib,heap_inuse_mib,cluster_reconciles,node_reconciles,reconcile_errors,secret_reads_past_cache,cluster_queue,cpu_ms,api_calls,rate_limit_wait_ms" > "$sd/samples.csv"
 sample() {
   local s; s="$(servers)"
-  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$(( $(now) - started ))" "$s" "$(rss_mib)" \
+  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' "$(( $(now) - started ))" "$s" "$(rss_mib)" \
     "$(( $(metric go_memstats_heap_inuse_bytes) / 1048576 ))" \
     "$(metric controller_runtime_reconcile_total 'controller="aerolcluster"')" \
     "$(metric controller_runtime_reconcile_total 'controller="aerolnode"')" \
     "$(metric controller_runtime_reconcile_errors_total)" \
     "$(metric aerolvm_operator_secret_reads_past_cache_total)" \
-    "$(metric workqueue_depth 'name="aerolcluster"')" >> "$sd/samples.csv"
+    "$(metric workqueue_depth 'name="aerolcluster"')" \
+    "$(metric_ms process_cpu_seconds_total)" "$(metric rest_client_requests_total)" \
+    "$(metric_ms rest_client_rate_limiter_duration_seconds_sum)" >> "$sd/samples.csv"
   echo "$s"
 }
 deadline=$(( $(now) + ${AEROL_TRIAL_WAIT:-3600} ))
@@ -237,6 +258,10 @@ until [[ "$(sample)" -ge "$early" ]]; do
 done
 cold=$(( $(now) - started ))
 pass "all $early cells have their server pod, $cold s after the operator started"
+cold_cpu="$(metric_ms process_cpu_seconds_total)"
+cold_calls="$(metric rest_client_requests_total)"
+cold_wait="$(metric_ms rest_client_rate_limiter_duration_seconds_sum)"
+note "cold start: $(awk -v c="$cold_cpu" -v s="$cold" 'BEGIN { printf "%.2f", c / 1000 / (s > 0 ? s : 1) }') CPU cores on average, $cold_calls calls to the API server ($(awk -v n="$cold_calls" -v s="$cold" 'BEGIN { printf "%.0f", n / (s > 0 ? s : 1) }') a second); the rate limit (--kube-api-qps ${qps:-0}, burst ${burst:-0}) held calls back $(( cold_wait / 1000 )) s in all"
 
 # 4. New cells with the operator running.
 t1=$(now)
@@ -258,10 +283,11 @@ for _ in $(seq 60); do
   sleep 2
 done
 nodes="$(k get aerolnodes -n "$nt" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
-if [[ "$refused" == "Refused/NotATrial" && "$nodes" == 1 ]]; then
-  pass "a cell that is not a trial is refused (NotATrial); it still has $nodes AerolNode"
+without="$(metric aerolvm_operator_cell_without_operator "aerolcluster_namespace=\"$nt\"")"
+if [[ "$refused" == "Refused/NotATrial" && "$nodes" == 1 && "$without" == 1 ]]; then
+  pass "a cell that is not a trial is refused (NotATrial), and the operator's metric names it; it still has $nodes AerolNode"
 else
-  fail "a cell that is not a trial: status $refused, $nodes AerolNodes"
+  fail "a cell that is not a trial: status $refused, $nodes AerolNodes, cell_without_operator $without"
 fi
 
 # 6. Steady.
@@ -269,6 +295,8 @@ base_rec="$(metric controller_runtime_reconcile_total 'controller="aerolcluster"
 base_err="$(metric controller_runtime_reconcile_errors_total)"
 base_past="$(metric aerolvm_operator_secret_reads_past_cache_total)"
 base_ms="$(metric_ms controller_runtime_reconcile_time_seconds_sum 'controller="aerolcluster"')"
+base_cpu="$(metric_ms process_cpu_seconds_total)"
+base_calls="$(metric rest_client_requests_total)"
 peak=0
 end=$(( $(now) + steady ))
 while (( $(now) < end )); do
@@ -284,10 +312,80 @@ maxrss="$(awk -F, 'NR > 1 && $3 > m { m = $3 } END { print m + 0 }' "$sd/samples
 note "operator memory: $(rss_mib) MiB resident now, $peak MiB at most while steady, $maxrss MiB at most in the whole run; Go heap in use $(( $(metric go_memstats_heap_inuse_bytes) / 1048576 )) MiB"
 note "steady $steady s: $rec cell passes ($(awk -v r="$rec" -v s="$steady" 'BEGIN { printf "%.1f", r / s }') a second), $errs reconcile errors, $past Secret reads past the cache"
 note "a cell pass took $pass_ms ms on average: $concurrency workers make up to $(( concurrency * 1000 / (pass_ms > 0 ? pass_ms : 1) )) passes a second. No cell here serves (no sandboxd runs), so each comes round every 1 to 5 s, not every 30 s, and each pass waits on a server that does not answer"
-note "cells: $cells ($(( cells / 10 )) from $previous's chart); --cluster-concurrency $concurrency"
+cpu=$(( $(metric_ms process_cpu_seconds_total) - base_cpu ))
+calls=$(( $(metric rest_client_requests_total) - base_calls ))
+note "steady $steady s: $(awk -v c="$cpu" -v s="$steady" 'BEGIN { printf "%.2f", c / 1000 / s }') CPU cores on average, $(awk -v n="$calls" -v s="$steady" 'BEGIN { printf "%.1f", n / s }') calls a second to the API server"
+note "busiest 10 s of the whole run: $(awk -F, 'NR > 2 && $1 > t { c = ($10 - pc) / 1000 / ($1 - t); a = ($11 - pa) / ($1 - t); if (c > mc) mc = c; if (a > ma) ma = a } { t = $1; pc = $10; pa = $11 } END { printf "%.2f CPU cores, %.0f API calls a second", mc, ma }' "$sd/samples.csv")"
+note "cells: $cells ($(( cells / 10 )) from $previous's chart); --cluster-concurrency $concurrency; --kube-api-qps ${qps:-0}, --kube-api-burst ${burst:-0}"
 if (( past > cells / 10 )); then
   fail "steady passes read $past Secrets past the cache: more than one in ten cells"
 else
   pass "steady passes read $past Secrets past the cache"
 fi
+# 7. Trial to paid: the hand-off, in the runbook's order.
+ho="$(ns_of 5)"
+k annotate aerolcluster aerolvm -n "$ho" aerolvm.io/operator=namespaced >/dev/null
+# The cell's own operator's account and rights, as the chart renders them
+# for this cell with its own operator (enabled true, sharedNamespace kept).
+h template "$cellrel" "$ROOT/charts/aerolvm" --namespace "$ho" "${trial[@]}" \
+  --set cluster.operator.sharedNamespace="$opns" > "$sd/handoff-release.yaml"
+keep "$sd/handoff-release.yaml" ServiceAccount > "$sd/handoff-account.yaml"
+keep "$sd/handoff-release.yaml" ClusterRole ClusterRoleBinding Role RoleBinding > "$sd/handoff-rbac.yaml"
+apply -n "$ho" -f "$sd/handoff-account.yaml"
+apply -f "$sd/handoff-rbac.yaml"
+# The shared operator lets the cell go: a server pod deleted now is not
+# made again.
+sleep 5
+k delete pod "$server" -n "$ho" --wait=false >/dev/null
+sleep 45
+if k get pod "$server" -n "$ho" >/dev/null 2>&1; then
+  fail "hand-off: the shared operator made the server pod of a cell handed off again"
+else
+  pass "hand-off: the shared operator does not make a handed-off cell's server pod again (45 s)"
+fi
+# The cell's own operator, on this machine, as that account, with the args
+# the chart gives it.
+hotoken="$(k create token "$cellrel-operator" -n "$ho" --duration 1h)"
+(umask 077; sed -e "s#^users: .*#users: [{name: operator, user: {token: \"$hotoken\"}}]#" "$sd/operator.kubeconfig" > "$sd/handoff.kubeconfig")
+unset hotoken
+hoargs=()
+while IFS= read -r a; do hoargs+=("$a"); done < <(awk '/^kind: Deployment/ { d = 1 } d && /^            - --/ { sub(/^            - /, ""); gsub(/"/, ""); print } d && /^---/ { d = 0 }' "$sd/handoff-release.yaml" |
+  grep -E '^--(namespace|worker-namespace|pod-templates|service-account|join-url)=')
+KUBECONFIG="$sd/handoff.kubeconfig" "$sd/aerolvm-operator" "${hoargs[@]}" --pin-image-digests=false --leader-elect=false \
+  --metrics-bind-address 127.0.0.1:18090 --health-probe-bind-address 127.0.0.1:18091 \
+  --webhook-port 19444 --webhook-cert-dir "$sd/certs" > "$sd/handoff-operator.log" 2>&1 &
+hopid=$!
+back=""
+for _ in $(seq 60); do
+  k get pod "$server" -n "$ho" >/dev/null 2>&1 && { back=yes; break; }
+  kill -0 "$hopid" 2>/dev/null || break
+  sleep 2
+done
+if [[ "$back" == yes ]]; then
+  pass "hand-off: the cell's own operator (args ${hoargs[*]}) makes its server pod again"
+else
+  fail "hand-off: the cell's own operator did not make the server pod in 120 s (handoff-operator.log)"
+fi
+# Trial comes off and the cell grows to 3 servers, in one update (the
+# runbook's step 3). Its own operator makes the two new servers; the
+# shared operator still writes nothing to the cell.
+k patch aerolcluster aerolvm -n "$ho" --type json \
+  -p '[{"op":"remove","path":"/spec/orchestrator/controlOnly/trial"},{"op":"replace","path":"/spec/servers/count","value":3}]' >/dev/null
+ho_nodes=0
+for _ in $(seq 45); do
+  ho_nodes="$(k get aerolnodes -n "$ho" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+  [[ "$ho_nodes" -ge 3 ]] && break
+  sleep 2
+done
+sleep 30
+ho_refused="$(k get aerolcluster aerolvm -n "$ho" -o jsonpath='{.status.conditions[?(@.type=="Refused")].reason}' 2>/dev/null || true)"
+ho_without="$(metric aerolvm_operator_cell_without_operator "aerolcluster_namespace=\"$ho\"")"
+if [[ "$ho_nodes" -ge 3 && "$ho_refused" != NotATrial && "$ho_refused" != OtherNamespace && "$ho_without" == 0 ]] && kill -0 "$hopid" 2>/dev/null; then
+  pass "hand-off: trial off and 3 servers: the cell's own operator makes $ho_nodes AerolNodes; the shared operator writes no refusal and its metric does not name the cell"
+else
+  fail "hand-off: trial off and 3 servers: $ho_nodes AerolNodes, Refused '$ho_refused', cell_without_operator $ho_without, own operator running: $(kill -0 "$hopid" 2>/dev/null && echo yes || echo no)"
+fi
+kill "$hopid" 2>/dev/null || true
+wait "$hopid" 2>/dev/null || true
+
 (( fails == 0 ))

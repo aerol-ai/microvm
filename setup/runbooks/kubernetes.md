@@ -2348,9 +2348,9 @@ Phase 6 item 6).
    Kubernetes cluster holds trial cells and nothing else.**
 2. Install each trial cell in a new namespace. Label the namespace
    `aerolvm.io/trial-cell=true` before the install: the shared
-   operator's webhooks check pods only there. Install the cell as release
-   `cluster.operator.cellRelease` (`trial` by default), with
-   `cluster.operator.enabled: false`,
+   operator's webhook checks a new cell's names only there. Install the
+   cell as release `cluster.operator.cellRelease` (`trial` by default),
+   with `cluster.operator.enabled: false`,
    `cluster.operator.sharedNamespace: <the operator's namespace>` and
    `cluster.orchestrator.controlOnly.trial` set. The release has only the
    cell: no operator, no CRD-upgrade Job, no worker namespace.
@@ -2400,8 +2400,19 @@ order:
    its sandboxes keep running.
 2. Install the cell's own operator in the cell's namespace, and wait
    until its pod is Ready. It runs the cell as any other, the
-   annotation and the trial included.
-3. Remove `trial` and grow the cell, as below.
+   annotation and the trial included. With the chart, upgrade the
+   cell's release with `cluster.operator.enabled: true`, and keep
+   `cluster.operator.sharedNamespace`:
+   `helm upgrade <cellRelease> <chart> -n <namespace> --reuse-values --set cluster.operator.enabled=true`.
+   The release then adds the operator. Every trial cell is a release of
+   the same name, so each object the release puts outside its namespace
+   (the operator's ClusterRole and binding, its Role in `default`, its
+   webhook) has the namespace in its name. The cell gets no worker
+   namespace (its workers are in the customer's cell), and no
+   CRD-upgrade Job: the shared operator's release keeps the CRDs, so
+   upgrade that release first, as for any trial.
+3. Remove `trial` and grow the cell, as below. The cell stays in the
+   trials' Kubernetes cluster, with the annotation.
 
 If `trial` comes off without step 1, the shared operator marks the cell
 `Refused` (`NotATrial`) once and raises
@@ -2423,8 +2434,8 @@ leader change. Running sandboxes keep running.
 
 The plan moves a paid cell out of the trial cluster, to a Kubernetes
 cluster with its own operator (plans/managed-sandbox-plane.md Phase 6
-item 6). That move is not built yet: it waits on the one operator shared
-by all trial cells. Until then, grow the cell in place, as above. Two
+item 6). That move is not built yet. Until then, grow the cell in place,
+as above, after the hand-off when one operator runs all trial cells. Two
 parts the move will use are built:
 
 - The cell-wide pause of new sandboxes. On a remote cell (every trial

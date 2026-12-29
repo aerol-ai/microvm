@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -64,10 +65,14 @@ type options struct {
 	watchAll           bool
 	clusterConcurrency int
 	clusterResync      time.Duration
-	applyCRDs          string
-	pinDigests         bool
-	verifyImages       bool
-	releaseURL         string
+	// apiQPS and apiBurst limit the operator's own calls to the API
+	// server; 0 leaves them unlimited, as controller-runtime does.
+	apiQPS       float64
+	apiBurst     int
+	applyCRDs    string
+	pinDigests   bool
+	verifyImages bool
+	releaseURL   string
 }
 
 func parse(args []string) (options, error) {
@@ -90,6 +95,8 @@ func parse(args []string) (options, error) {
 	fs.BoolVar(&o.watchAll, "watch-all-namespaces", false, "watch every namespace and run control-only trial cells only, one operator for all of them (the trial cluster); any other cell is refused (NotATrial). Each cell is then read in its own namespace. Needs no --worker-namespace or --sandbox-namespace: a trial has no workers")
 	fs.IntVar(&o.clusterConcurrency, "cluster-concurrency", 1, "AerolClusters reconciled at once; one cell is never reconciled twice at once")
 	fs.DurationVar(&o.clusterResync, "cluster-resync", controller.DefaultClusterResync, "how long a steady AerolCluster waits for its next pass; each wait is drawn up to a fifth longer, so cells spread out")
+	fs.Float64Var(&o.apiQPS, "kube-api-qps", 0, "most calls a second to the Kubernetes API server, past a burst of --kube-api-burst; 0 (the default) sets no limit and leaves the API server's priority and fairness in charge, as controller-runtime does")
+	fs.IntVar(&o.apiBurst, "kube-api-burst", 0, "calls the operator may make at once above --kube-api-qps; 0 is twice --kube-api-qps")
 	fs.StringVar(&o.applyCRDs, "apply-crds", "", "update AerolVM's CustomResourceDefinitions from the YAML files in this folder, then exit (the chart's pre-upgrade hook)")
 	fs.BoolVar(&o.pinDigests, "pin-image-digests", true, "run each release image by the digest its tag names when the operator first meets the version, read with the cluster's pull secrets; no pod is made or swapped to a version whose digests cannot be read. false runs tags")
 	fs.BoolVar(&o.verifyImages, "verify-image-signatures", true, "before a version's digests are recorded, check each against the release's image list signed with the release key (release-images.json and .sig, from --release-url); a version whose list is missing, badly signed or names another digest runs nowhere. false pins digests unchecked (a release made before the list). Nothing to check with --pin-image-digests=false")
@@ -109,6 +116,9 @@ func parse(args []string) (options, error) {
 	}
 	if o.clusterConcurrency < 1 {
 		return o, fmt.Errorf("--cluster-concurrency must be at least 1")
+	}
+	if o.apiQPS < 0 || o.apiBurst < 0 || (o.apiBurst > 0 && o.apiQPS == 0) {
+		return o, fmt.Errorf("--kube-api-qps and --kube-api-burst must be 0 or more, and a burst needs a rate")
 	}
 	if o.clusterResync < 5*time.Second {
 		// Each pass polls the cell's servers; a shorter wait is load,
@@ -181,7 +191,7 @@ func run(args []string) error {
 	}
 	ctrl.SetLogger(zap.New())
 	scheme := newScheme()
-	cfg, err := ctrl.GetConfig()
+	cfg, err := restConfig(o)
 	if err != nil {
 		return err
 	}
@@ -322,4 +332,33 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 		return err
 	}
 	return mgr.AddReadyzCheck("readyz", healthz.Ping)
+}
+
+// restConfig is the operator's client config: controller-runtime's, with
+// the rate limit of --kube-api-qps and --kube-api-burst.
+func restConfig(o options) (*rest.Config, error) {
+	cfg, err := ctrl.GetConfig()
+	if err != nil {
+		return nil, err
+	}
+	limitAPI(cfg, o)
+	return cfg, nil
+}
+
+// limitAPI sets the client's rate limit from --kube-api-qps and
+// --kube-api-burst. A shared operator runs a thousand cells, and after a
+// restart it makes every cell's objects at once: the limit keeps that
+// from crowding out the rest of the API server's callers. With no flag,
+// cfg is as controller-runtime made it (no client limit).
+func limitAPI(cfg *rest.Config, o options) {
+	if o.apiQPS <= 0 {
+		return
+	}
+	cfg.QPS = float32(o.apiQPS)
+	cfg.Burst = o.apiBurst
+	if cfg.Burst == 0 {
+		cfg.Burst = max(1, int(2*o.apiQPS))
+	}
+	// How long the limit holds calls back: rest_client_rate_limiter_duration_seconds.
+	crmetrics.RegisterRESTClientMetrics(crmetrics.MetricRateLimiterLatency)
 }

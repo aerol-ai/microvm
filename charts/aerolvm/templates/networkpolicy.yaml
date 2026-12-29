@@ -1,11 +1,11 @@
 {{- $podMode := eq (include "aerolvm.installMode" .) "pod" }}
 {{- /* A shared operator's release (cluster.operator.scope: cluster) has no cell: only the operator's own policy. */}}
 {{- $shared := include "aerolvm.sharedOperator" . }}
-{{- /* A trial cell that a shared operator runs (cluster.operator.enabled
-false) has no workers in this Kubernetes cluster: its operator makes none.
-And every such cell is a release of the same name, so a worker policy, in
-the one worker namespace, would be made by each of them. */}}
-{{- $hosted := and (eq .Values.mode "cluster") (not (include "aerolvm.operatorEnabled" .)) }}
+{{- /* A hosted cell (cluster.operator.sharedNamespace: a trial, or one handed
+off after trial to paid) has no workers in this Kubernetes cluster. And
+every such cell is a release of the same name, so a worker policy, in the
+one worker namespace, would be made by each of them. */}}
+{{- $hosted := include "aerolvm.hostedCell" . }}
 {{- if .Values.networkPolicy.enabled }}
 {{- /* Pod mode: the sandboxes' policy is on the sandbox namespace
 (podmode.yaml), and the worker has no egress policy: it must reach the API

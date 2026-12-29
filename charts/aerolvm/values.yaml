@@ -1308,6 +1308,18 @@ cluster:
     # once.
     clusterConcurrency: 4
     clusterResync: 30s
+    # scope cluster: the operator's calls to the Kubernetes API server, a
+    # second and at once. After a restart it makes every cell's objects
+    # again; the limit keeps that from crowding out the API server's other
+    # callers. 0: no limit (the API server's priority and fairness alone).
+    clusterAPIQPS: 50
+    clusterAPIBurst: 100
+    # scope cluster: the operator's size, in place of resources below.
+    # Measured with 1,000 trial cells on kind (temp-benchmark run of trial
+    # PR 4): MEASURED-SIZE.
+    clusterResources:
+      requests: { cpu: 250m, memory: 256Mi }
+      limits: { cpu: "1", memory: 512Mi }
     replicas: 2
     # Helm installs the CRDs on the first install only. On: a short Job
     # before each `helm upgrade` updates AerolVM's two CRDs to this chart's
