@@ -997,6 +997,9 @@ aerolvm_create_errors_total{key="ok"}
 aerolvm_create_errors_total{key="ok"} NaNx
 {key="x"} 1
 aerolvm_cluster_link_redials_total 3
+aerolvm_cluster_link_rtt_seconds{key="orch-1"} 0.04
+aerolvm_cluster_link_rtt_seconds{key="orch-2"} 0.12
+aerolvm_cluster_link_rtt_seconds{key="orch-3"} 0.07
 aerolvm_cluster_link_session_refusals_total{key="role"} 1
 aerolvm_cluster_link_session_refusals_total{key="payroll-gw.acme.internal"} 2
 aerolvm_link_peer_up{key="up"} 1
@@ -1006,7 +1009,8 @@ aerolvm_link_peer_up{key="up"} 1
 	}
 	// Link families by exact name, label values from their own lists: a
 	// host name is "other", and a family under the old prefix is not read.
-	if fmt.Sprint(link) != "[{aerolvm_cluster_link_redials_total   3} {aerolvm_cluster_link_session_refusals_total other  2} {aerolvm_cluster_link_session_refusals_total role  1}]" {
+	// A time keeps the largest value (the slowest server), not the sum.
+	if fmt.Sprint(link) != "[{aerolvm_cluster_link_redials_total   3} {aerolvm_cluster_link_rtt_seconds other  0.12} {aerolvm_cluster_link_session_refusals_total other  2} {aerolvm_cluster_link_session_refusals_total role  1}]" {
 		t.Fatalf("link = %v", link)
 	}
 }

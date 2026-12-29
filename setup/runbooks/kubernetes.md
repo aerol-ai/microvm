@@ -2451,8 +2451,13 @@ The plan lists these alerts too. They wait on a metric or on a later phase:
   built yet.
 - **A version pin within 14 days of its end** (BYOC Phase 7 item 1): not
   built yet.
-- **The link's round trip** (issue #2050): no metric yet. The link panels
-  on the D12 dashboard show redials and "not leader" answers.
+- **The link's round trip** (issue #2050): the metric is there
+  (`aerolvm_cluster_link_rtt_seconds`, one value per server on each
+  gateway, and the "Link round trip" panel on the D12 dashboard), but no
+  alert yet. A good limit depends on how far the gateways are from the
+  cell, so watch it for a while first. A value that climbs while the link
+  stays up is a slow link; a value that goes away is a gateway with no
+  session to that server.
 
 - **Raft leader changes above normal.** sandboxd has no leader-change
   counter yet. Until then, [AerolVMNodeLost](#aerolvmnodelost) and the Raft

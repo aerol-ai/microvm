@@ -464,6 +464,9 @@ type linkSession struct {
 	// ("" on the orchestrator's end): the lane moves once the gateway's
 	// key is another (link_rekey.go).
 	ownKey string
+	// rtt is the last keepalive round trip in nanoseconds, 0 before the
+	// first (the gateway's end only, link_rtt.go).
+	rtt atomic.Int64
 }
 
 // open starts a stream of kind with arg. It does not wait for the
@@ -1152,6 +1155,9 @@ type LinkClientConfig struct {
 	ownKeyCheck     time.Duration
 	rekeyMoveSpread time.Duration
 	rekeyProven     time.Duration
+	// keepAlive is how often a session pings its orchestrator node
+	// (link_rtt.go); 0 is linkKeepAliveInterval. Tests shorten it.
+	keepAlive time.Duration
 }
 
 // LinkClient is the gateway end: it keeps each orchestrator node's lane
@@ -1194,6 +1200,9 @@ type LinkClient struct {
 	// (link_rekey.go); the others wait until a session shows the cell
 	// takes it.
 	rekeyFirst string
+
+	// rttMu orders publishRTT's reads and writes of linkRTT (link_rtt.go).
+	rttMu sync.Mutex
 }
 
 // linkTarget is one session a gateway keeps: a node and a lane. An empty
@@ -1236,6 +1245,9 @@ func NewLinkClient(cfg LinkClientConfig) (*LinkClient, error) {
 	}
 	if cfg.rekeyProven <= 0 {
 		cfg.rekeyProven = defaultLinkRekeyProven
+	}
+	if cfg.keepAlive <= 0 {
+		cfg.keepAlive = linkKeepAliveInterval
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &LinkClient{
@@ -1378,6 +1390,7 @@ func (c *LinkClient) sessionEnded(sess *linkSession) {
 	}
 	c.noteUnlinked()
 	_ = sess.mux.Close()
+	c.publishRTT(sess.peerID)
 }
 
 // noteUnlinked sets linkServersUnlinked from the current view and
@@ -1681,13 +1694,14 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 		_ = conn.Close()
 		return nil, fmt.Errorf("endpoint %s presents role %q, want %q", endpoint, role, JoinRoleServer)
 	}
-	mux, err := yamux.Client(conn, linkMuxConfig(c.cfg.Logger))
+	mux, err := yamux.Client(conn, linkClientMuxConfig(c.cfg.Logger))
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	sess := &linkSession{peerID: peerID, lane: target.lane, mux: mux, started: time.Now(), endpoint: endpoint, ownKey: ownKey}
 	c.reg.put(sess)
+	go c.keepAlive(sess)
 	c.noteUnlinked()
 	if c.cfg.Logger != nil {
 		c.cfg.Logger.Info("cluster link: linked to orchestrator", "endpoint", endpoint, "orchestrator", peerID, "lane", target.lane)
