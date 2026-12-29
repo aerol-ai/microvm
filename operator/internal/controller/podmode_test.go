@@ -559,7 +559,7 @@ func TestSweepGoneRemovesSandboxPods(t *testing.T) {
 	live := node("prod-general-live2", v1.RoleWorker, "general", "z-a")
 	g2 := newNodeRig(t, testCluster(), live, sandboxPod("sb-b", live.Name))
 	g2.r.SandboxNamespace = testSandboxNS
-	if err := g2.r.sweepGone(context.Background(), live.Name); err != nil {
+	if err := g2.r.sweepGone(context.Background(), types.NamespacedName{Namespace: testNS, Name: live.Name}); err != nil {
 		t.Fatal(err)
 	}
 	if g2.pod(testSandboxNS, "sb-b") == nil {

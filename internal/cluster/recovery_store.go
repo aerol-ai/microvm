@@ -135,6 +135,26 @@ type placementRecoveryFileStore struct {
 	// GC keeps those blobs.
 	openSnapshots int
 	putSince      map[string]struct{}
+	// gcHolds counts the online backups copying the blobs (holdGC). While
+	// any holds, the GC removes nothing.
+	gcHolds int
+}
+
+// holdGC stops the GC's removes until the returned release runs. The GC
+// still records each snapshot's refs, so the first GC after the release
+// removes what it would have.
+func (s *placementRecoveryFileStore) holdGC() (release func()) {
+	s.gcMu.Lock()
+	s.gcHolds++
+	s.gcMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.gcMu.Lock()
+			s.gcHolds--
+			s.gcMu.Unlock()
+		})
+	}
 }
 
 func newPlacementRecoveryFileStore(dir string) (*placementRecoveryFileStore, error) {
@@ -470,6 +490,9 @@ func (s *placementRecoveryFileStore) RetainSnapshotRefs(refs []string) error {
 func (s *placementRecoveryFileStore) removeUnlessPutSince(ref, path string) error {
 	s.gcMu.Lock()
 	defer s.gcMu.Unlock()
+	if s.gcHolds > 0 {
+		return nil
+	}
 	if _, ok := s.putSince[ref]; ok {
 		return nil
 	}
@@ -479,8 +502,11 @@ func (s *placementRecoveryFileStore) removeUnlessPutSince(ref, path string) erro
 	return nil
 }
 
+// recoveryGCManifestName is the GC's record of the last snapshots' refs.
+const recoveryGCManifestName = "snapshots.json"
+
 func (s *placementRecoveryFileStore) gcManifestPath() string {
-	return filepath.Join(s.dir, "snapshots.json")
+	return filepath.Join(s.dir, recoveryGCManifestName)
 }
 
 func (s *placementRecoveryFileStore) readGCManifest() (placementRecoveryGCManifest, error) {

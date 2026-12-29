@@ -303,6 +303,7 @@ func TestChartGatewaySignerIdentityConfigMap(t *testing.T) {
 			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
 			t.Setenv("SB_CLUSTER_ORCHESTRATOR_FILE", orch)
 			t.Setenv("SB_CLUSTER_INSECURE_CREDENTIALS", "true")
+			setRemoteCellPins(t)
 			cfg, err := controlEnvLoad(t, out, "gateway")
 			if err != nil {
 				t.Fatalf("sandboxd refuses the gateway's settings: %v", err)
@@ -680,6 +681,7 @@ func TestChartGatewaySignerReachesSandboxd(t *testing.T) {
 	t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
 	t.Setenv("SB_CLUSTER_ORCHESTRATOR_FILE", orch)
 	t.Setenv("SB_CLUSTER_INSECURE_CREDENTIALS", "true")
+	setRemoteCellPins(t)
 	cfg, err := controlEnvLoad(t, out, "gateway")
 	if err != nil {
 		t.Fatalf("sandboxd refuses the remote gateway: %v", err)
@@ -722,4 +724,20 @@ func writeVerbs(rule map[string]any) []string {
 		}
 	}
 	return out
+}
+
+// setRemoteCellPins is what a pinned remote cell's gateway starts with
+// besides the template's env: external-CA mode (its join by certificate
+// writes it) and the pins file the operator mounts from remoteCellFlags'
+// rolePins. A remote node starts only with pins (config.checkRemoteRolePins).
+func setRemoteCellPins(t *testing.T) {
+	t.Helper()
+	pins := filepath.Join(t.TempDir(), "pins.json")
+	body := `{"orchestrator":["sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],` +
+		`"data_plane":["sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"]}`
+	if err := os.WriteFile(pins, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SB_CLUSTER_EXTERNAL_CA", "true")
+	t.Setenv("SB_CLUSTER_CA_PINS_FILE", pins)
 }

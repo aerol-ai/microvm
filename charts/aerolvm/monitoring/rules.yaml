@@ -205,6 +205,21 @@ groups:
           description: "The CRD comes from an older release than the operator, or names no release. The Kubernetes API server drops the fields the CRD lacks from what the operator writes, so new status fields are lost. Apply this release's CRDs."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcrdsbehind"
 
+      # The shared trial operator (--watch-all-namespaces) refuses a cell it
+      # must not run: one that is no longer a trial and was not handed to an
+      # operator of its own, or one that names another namespace. Nothing
+      # runs it: a server pod that ends is not made again.
+      - alert: AerolVMCellHasNoOperator
+        expr: max by (aerolcluster_namespace, aerolcluster, reason) (aerolvm_operator_cell_without_operator) > 0
+        for: 5m
+        labels:
+          severity: critical
+          component: operator
+        annotations:
+          summary: "No operator runs AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} ({{ $labels.reason }})"
+          description: "The shared trial operator refuses this cell ({{ $labels.reason }}) and the cell was not handed to an operator of its own (annotation aerolvm.io/operator=namespaced). Nothing makes its pods again, upgrades it or renews its certificates. NotATrial: the cell lost trial without the hand-off; set the annotation and install its own operator. OtherNamespace: its gatewayRef names another namespace; name its own."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellhasnooperator"
+
   # Room for new sandboxes, on the workers' own numbers.
   - name: aerolvm.kubernetes.capacity
     rules:

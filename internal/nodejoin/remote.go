@@ -123,6 +123,54 @@ func dataRingCheck(env nodeEnv) Check {
 	return c
 }
 
+// rolePinsCheck: a remote node starts only with role pins, or with the
+// lab switch (config.checkRemoteRolePins), so the join checks it first:
+// a node it set up would not start, after the single-use token is spent.
+// A token join is never pinned, whatever sandboxd.env says: the cell that
+// signs the node's certificate holds the CA, so pins on that node would
+// pin the orchestrator's own CA, or refuse the node's own certificate. A
+// join by certificate is in external-CA mode (it writes
+// SB_CLUSTER_EXTERNAL_CA=true), so it needs only the pins file.
+func rolePinsCheck(env nodeEnv, byCertificate bool) Check {
+	c := Check{Name: "role pins", Status: StatusOK}
+	const fix = "join by certificate from your own CA, with a pins file (sandboxd join --by-certificate, with SB_CLUSTER_CA_PINS_FILE in sandboxd.env); see the docs page cluster/security, \"Pin which CA signs which role\""
+	// Read as sandboxd reads it (strconv.ParseBool), so the join and the
+	// boot agree on "1" or "TRUE", and refuse the same bad values.
+	const labKey = "SB_CLUSTER_INSECURE_NO_ROLE_PINS"
+	lab := false
+	if raw := strings.TrimSpace(env.get(labKey)); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			c.Status, c.Detail = StatusFail, fmt.Sprintf("%s must be true or false, got %q", labKey, raw)
+			c.Fix = "set " + labKey + "=true in sandboxd.env for a lab on one machine, or remove it"
+			return c
+		}
+		lab = v
+	}
+	pinsFile := env.get("SB_CLUSTER_CA_PINS_FILE")
+	switch {
+	case lab && pinsFile != "":
+		c.Status, c.Detail = StatusFail, "SB_CLUSTER_CA_PINS_FILE and SB_CLUSTER_INSECURE_NO_ROLE_PINS are both set: use one"
+		c.Fix = "remove SB_CLUSTER_INSECURE_NO_ROLE_PINS from sandboxd.env: the pins are what a real data plane runs with"
+	case lab:
+		c.Detail = "not checked: SB_CLUSTER_INSECURE_NO_ROLE_PINS=true (a lab on one machine only)"
+	case !byCertificate && (pinsFile != "" || envTrue(env, "SB_CLUSTER_EXTERNAL_CA")):
+		c.Status, c.Detail, c.Fix = StatusFail, "a join with a token is never pinned: the orchestrator signs this node's certificate with its own CA. Join by certificate from your own CA", fix
+	case !byCertificate || pinsFile == "":
+		c.Status, c.Detail, c.Fix = StatusFail, config.RemoteNeedsRolePinsMessage, fix
+	default:
+		c.Detail = "the data plane's CA is pinned, from " + pinsFile
+	}
+	return c
+}
+
+// envTrue reads a switch as sandboxd does (strconv.ParseBool); a bad value
+// is off.
+func envTrue(env nodeEnv, key string) bool {
+	v, err := strconv.ParseBool(strings.TrimSpace(env.get(key)))
+	return err == nil && v
+}
+
 // peersCheck: a remote worker reaches the cell only through a gateway
 // of its data plane, and it finds the gateways through gossip, so it
 // needs a peer to gossip with. A gateway may be the data plane's first

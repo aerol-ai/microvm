@@ -57,8 +57,17 @@ const (
 // PEM fields of at most subcawire.MaxPEMBytes each.
 const MaxBodyBytes = 4 * subcawire.MaxPEMBytes
 
-// MaxTokenLen bounds the token a request may carry.
+// MaxTokenLen bounds the token a request may carry, and the credential
+// an answer may hand out.
 const MaxTokenLen = 512
+
+// MinTokenLen is the shortest token a request may carry. Aerol mints
+// enrollment tokens far longer than this, with 256 random bits. The floor
+// turns away a cut-off or hand-made token before it is sent, but it cannot
+// prove that a token is random. The EKS stack shows a 64-bit fingerprint
+// of the token (#2565), which is safe only because the token itself cannot
+// be guessed.
+const MinTokenLen = 32
 
 // MaxFailureLen bounds TradeAnswer.Failure and Error.Message.
 const MaxFailureLen = 1024
@@ -195,7 +204,7 @@ func (a TradeAnswer) Check() error {
 	case a.State == StateLinked && (a.CSR != "" || a.ACMEDNS != nil || a.Domain != ""):
 		return errors.New("enrollment answer: state Linked carries nothing but the state")
 	}
-	if a.Credential != "" && !token(a.Credential) {
+	if a.Credential != "" && !credential(a.Credential) {
 		return errors.New("enrollment answer: the credential is not a printable token")
 	}
 	if l := a.ACMEDNS; l != nil && (l.Username == "" || l.Password == "" || l.Subdomain == "" || l.FullDomain == "") {
@@ -330,9 +339,14 @@ type Service interface {
 	SendSubCA(ctx context.Context, token string, back SignBack) (TradeAnswer, error)
 }
 
-// token reports whether s may be a token or a credential: 1 to MaxTokenLen
-// printable ASCII bytes, no space.
-func token(s string) bool {
+// token reports whether s may be an enrollment token: MinTokenLen to
+// MaxTokenLen printable ASCII bytes, no space.
+func token(s string) bool { return len(s) >= MinTokenLen && credential(s) }
+
+// credential reports whether s may be the credential an answer hands out:
+// 1 to MaxTokenLen printable ASCII bytes, no space. The cell mints it, so
+// the enrollment token's floor is not its rule.
+func credential(s string) bool {
 	if len(s) == 0 || len(s) > MaxTokenLen {
 		return false
 	}
