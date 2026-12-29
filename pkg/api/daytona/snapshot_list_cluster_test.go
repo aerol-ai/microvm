@@ -3,6 +3,7 @@ package daytona
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -28,6 +29,7 @@ type snapIndexCluster struct {
 	*cluster.Noop
 	index   []cluster.SnapshotIndexEntry // name order
 	ready   bool
+	err     error // every index read fails with it, when set
 	members map[string]cluster.Member
 	clients map[string]*http.Client
 
@@ -45,7 +47,7 @@ func (c *snapIndexCluster) SnapshotIndexPage(_ context.Context, owner string, al
 			out = append(out, e)
 		}
 	}
-	return out, c.ready, nil
+	return out, c.ready, c.err
 }
 
 func (c *snapIndexCluster) LookupMember(id string) (cluster.Member, bool) {
@@ -160,6 +162,10 @@ func TestDaytonaListSnapshotsWalksTheCluster(t *testing.T) {
 		{name: "the walk takes several steps", ready: true, page: 2,
 			want:  want{http.StatusOK, []string{"a", "b", "c", "d", "e"}, "false"},
 			asked: []string{"team-a|false||3", "team-a|false|b|3", "team-a|false|d|3"}},
+		// This node holds a and d: a step of one row reads both, keeps a,
+		// and says this node has more, so d still comes in its turn.
+		{name: "this node holds more than one step", ready: true, page: 1,
+			want: want{http.StatusOK, []string{"a", "b", "c", "d", "e"}, "false"}},
 		{name: "the fleet token reads every owner's entries", fleet: true, ready: true,
 			want:  want{http.StatusOK, []string{"a", "b", "c", "d", "e"}, "false"},
 			asked: []string{"|true||501"}},
@@ -285,5 +291,96 @@ func TestDaytonaListSnapshotsClusterStoreError(t *testing.T) {
 	directSnapshotList(svc).ServeHTTP(rr, daytonaSnapRequest(false))
 	if rr.Code == http.StatusOK || !strings.Contains(rr.Body.String(), "database is closed") {
 		t.Fatalf("status %d after the store closed; body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+// What the walk could not read is logged for the operator, since the
+// caller is told only that the list is partial or not ready.
+func TestDaytonaListSnapshotsLogsWhatItCouldNotRead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		indexErr error
+		peerDown bool              // the peer answers 500
+		index    map[string]string // name → node, besides the defaults
+		status   int
+		partial  string
+		names    []string
+		logged   []string
+	}{
+		{name: "an owner that fails", peerDown: true,
+			status: http.StatusOK, partial: "true", names: []string{"a", "d"},
+			logged: []string{"cluster list: peer query failed", "peer=n1"}},
+		{name: "an owner that is gone", index: map[string]string{"x": "gone"},
+			status: http.StatusOK, partial: "true", names: []string{"a", "b", "c", "d", "e"},
+			logged: []string{"owners this page needs could not be asked", "peer=gone"}},
+		{name: "an index read that fails", indexErr: errors.New("index replica unreachable"),
+			status: http.StatusServiceUnavailable, partial: "true",
+			logged: []string{"snapshot list: cluster index read failed", "index replica unreachable"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The missing-owner line is spaced out across calls: start
+			// from a clear limiter so an earlier test's line cannot hold
+			// this one back.
+			clusterlist.ResetLogLimits()
+			svc, st, _, _ := newSnapshotHandlerTestEnv(t)
+			now := time.Now().UTC()
+			for _, name := range []string{"a", "d"} {
+				if err := st.CreateSnapshot(context.Background(), &models.SandboxSnapshot{Name: name, Image: "self/" + name,
+					ImageID: "sha256:" + name, CreatedAt: now, OwnerRef: "team-a"}); err != nil {
+					t.Fatalf("seed %s: %v", name, err)
+				}
+			}
+			peer := newSnapListPeer(t, "b", "c", "e")
+			client := peer.srv.Client()
+			url := peer.srv.URL
+			if tc.peerDown {
+				down := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					http.Error(w, "boom", http.StatusInternalServerError)
+				}))
+				t.Cleanup(down.Close)
+				client, url = down.Client(), down.URL
+			}
+			nodes := map[string]string{"a": "self", "b": "n1", "c": "n1", "d": "self", "e": "n1"}
+			for name, node := range tc.index {
+				nodes[name] = node
+			}
+			svc.AttachCluster(&snapIndexCluster{
+				Noop:    cluster.NewNoop("self", "", ""),
+				index:   snapIndex(nodes),
+				ready:   true,
+				err:     tc.indexErr,
+				members: map[string]cluster.Member{"n1": {NodeID: "n1", Alive: true, InternalURL: url}},
+				clients: map[string]*http.Client{"n1": client},
+			})
+			// The merge logs from the request's goroutine, after the peer
+			// reads end, so the builder needs no lock.
+			var logs strings.Builder
+			logger := slog.New(slog.NewTextHandler(&logs, nil))
+			rr := httptest.NewRecorder()
+			http.HandlerFunc(newHandlers(Deps{Service: svc, Logger: logger}).listSnapshots).ServeHTTP(rr, daytonaSnapRequest(false))
+			if rr.Code != tc.status || rr.Header().Get(clusterlist.HeaderPartial) != tc.partial {
+				t.Fatalf("status %d partial %q, want %d %q; body=%s", rr.Code, rr.Header().Get(clusterlist.HeaderPartial),
+					tc.status, tc.partial, rr.Body.String())
+			}
+			if tc.status == http.StatusOK {
+				var resp paginatedSnapshotsResponse
+				if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("decode: %v", err)
+				}
+				var names []string
+				for _, it := range resp.Items {
+					names = append(names, it.Name)
+				}
+				if !slices.Equal(names, tc.names) {
+					t.Fatalf("items %v, want %v", names, tc.names)
+				}
+			}
+			out := logs.String()
+			for _, want := range tc.logged {
+				if !strings.Contains(out, want) {
+					t.Fatalf("log lacks %q:\n%s", want, out)
+				}
+			}
+		})
 	}
 }
