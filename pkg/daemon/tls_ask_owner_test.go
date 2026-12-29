@@ -1,17 +1,22 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/api/ingressproxy"
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // stubOwnerCluster embeds *cluster.Noop for the rest of cluster.Client and
@@ -151,3 +156,56 @@ func TestTLSAskDepsWireTheOwnerCheck(t *testing.T) {
 type nopIssuanceObserver struct{}
 
 func (nopIssuanceObserver) Started(string) {}
+
+// An agent (a worker or ingress node without the server role) gets no
+// owner check, and needs none (#2624): its ask already refuses a name whose
+// sandbox runs elsewhere. Its resolver asks the cluster first, and an
+// agent's cluster client answers no name (cluster.Agent.ResolveCustomDomain
+// keeps no index and calls no server). So the name resolves from this
+// node's store alone, whose custom-domain rows belong to sandboxes in this
+// node's own sandboxes table: the owner writes them (an attach is sent to
+// the owner; a create, a move-in or a failover recreate writes them on the
+// node that builds the sandbox), and they go with the sandbox row.
+func TestTLSAskOnAnAgentRefusesForeignNames(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := time.Now().UTC()
+	if err := st.Create(ctx, &models.Sandbox{ID: "sb-local", Image: "ubuntu:22.04", Status: models.SandboxStatusStarted,
+		Runtime: models.RuntimeGvisor, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatalf("store.Create: %v", err)
+	}
+	if err := st.AddCustomDomain(ctx, "sb-local", "here.acme.com", 0); err != nil {
+		t.Fatalf("AddCustomDomain: %v", err)
+	}
+
+	// The agent's own client: it is never asked for an owner (no check is
+	// wired), only to resolve, and it answers no name.
+	agent := &cluster.Agent{}
+	if id, ok := agent.ResolveCustomDomain("there.acme.com"); ok {
+		t.Errorf("an agent resolved a name from the cluster: %q", id)
+	}
+	for _, role := range []string{config.NodeRoleWorker, config.NodeRoleIngress, "worker,ingress"} {
+		t.Run(role, func(t *testing.T) {
+			cfg := config.Config{EnableCluster: true, NodeRole: role}
+			deps := tlsAskDeps(cfg, agent, st, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nopIssuanceObserver{})
+			if deps.Owner != nil {
+				t.Fatal("an agent got the owner check")
+			}
+			h := ingressproxy.NewTLSAskHandler(deps)
+			for host, want := range map[string]int{
+				"here.acme.com":  http.StatusOK,        // this node runs sb-local
+				"there.acme.com": http.StatusForbidden, // bound in the cluster, runs elsewhere
+			} {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, ingressproxy.TLSAskPath+"?domain="+url.QueryEscape(host), nil))
+				if w.Code != want {
+					t.Fatalf("%s: got %d, want %d", host, w.Code, want)
+				}
+			}
+		})
+	}
+}
