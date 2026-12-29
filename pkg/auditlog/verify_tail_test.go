@@ -2,6 +2,8 @@ package auditlog
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -337,5 +339,68 @@ func TestVerifyNoHeadVouchesAcrossAStub(t *testing.T) {
 		if p := places[id]; rep.Witnessed(p) != witnessed || rep.AfterNewestHead(p) {
 			t.Errorf("head on a stub: %s at place %d: witnessed %v, after the newest head %v; want %v, false", id, p, rep.Witnessed(p), rep.AfterNewestHead(p), witnessed)
 		}
+	}
+}
+
+// TestVerifyCountsStubsInTheWindow: a stub that stands where a real record
+// stood, with that record's own links, still links and every head still
+// matches, so only StubsInWindow shows the record is gone (#2649 review,
+// probe E3). A stub's time is its writer's choice: one dated before the
+// window still counts when a record of the window comes before it, or when
+// the first head after it was witnessed in the window. Only a head the
+// witness stored before Since puts it out. With no witness, times decide.
+func TestVerifyCountsStubsInTheWindow(t *testing.T) {
+	// The window opens at record 48 (Since is t0+12h, records are 15
+	// minutes apart); heads are on 9, 19, 29, ...
+	stubAt := func(k int, dated time.Time) func([]Event) []Event {
+		return func(evs []Event) []Event {
+			for i, ev := range evs {
+				if ev.EventID == fmt.Sprintf("r-%d", k) {
+					evs[i] = RedactForRetention(ev)
+					if !dated.IsZero() {
+						evs[i].Time = dated
+					}
+				}
+			}
+			return evs
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		n, k      int
+		dated     time.Time
+		noWitness bool
+		want      int64
+	}{
+		{name: "probe E3: a record of the window cut to a stub with its own links", n: 300, k: 143, want: 1},
+		{name: "dated before the window, after a record of it", n: 300, k: 143, dated: t0, want: 1},
+		{name: "dated before the window, before a head witnessed in it", n: 300, k: 47, dated: t0, want: 1},
+		{name: "before a head witnessed before the window", n: 300, k: 35, want: 0},
+		{name: "after the newest head", n: 295, k: 292, want: 1},
+		// No head comes after it, so nothing puts it before the window.
+		{name: "dated before the window, after the newest head", n: 48, k: 45, want: 1},
+		{name: "no witness: in the window by its time", n: 300, k: 143, noWitness: true, want: 1},
+		{name: "no witness: dated before the window, after a record of it", n: 300, k: 143, dated: t0, noWitness: true, want: 1},
+		{name: "no witness: dated before the window, before any record of it", n: 300, k: 47, dated: t0, noWitness: true, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHistory(tc.n, 7)
+			rewriteBatch(h, tc.k, stubAt(tc.k, tc.dated))
+			in := h.input()
+			if tc.noWitness {
+				in.Heads, in.NoWitness = nil, true
+			}
+			rep := verify(t, in)
+			if rep.Result == ResultFail || rep.StubsInWindow != tc.want || int64(len(rep.Stubs)) != tc.want {
+				t.Fatalf("result %s, %d stubs in the window %+v, want %d; problems %q", rep.Result, rep.StubsInWindow, rep.Stubs, tc.want, rep.Problems)
+			}
+			note := fmt.Sprintf("1 record(s) in the window were cut to retention stubs (the first is r-%d at place %d)", tc.k, tc.k+1)
+			if found := strings.Contains(strings.Join(rep.Warnings, "\n"), note); found != (tc.want == 1) {
+				t.Fatalf("warnings %q, want the note %v", rep.Warnings, tc.want == 1)
+			}
+			if tc.want == 1 && (rep.Stubs[0].EventID != fmt.Sprintf("r-%d", tc.k) || rep.Stubs[0].Place != int64(tc.k+1)) {
+				t.Fatalf("stub %+v", rep.Stubs[0])
+			}
+		})
 	}
 }

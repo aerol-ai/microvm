@@ -655,13 +655,20 @@ func TestReapplyVerdictLines(t *testing.T) {
 	}{
 		{auditlog.ResultPass, skipCounts{}, "", exitOK},
 		{auditlog.ResultFail, skipCounts{failed: 2}, "The export FAILED its check: 2 revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n", exitError},
-		{auditlog.ResultFail, skipCounts{failed: 1, unwitnessed: 2}, "The export FAILED its check: 3 revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n", exitError},
+		{auditlog.ResultFail, skipCounts{failed: 1, tail: 1, gap: 1, stubs: 4}, "The export FAILED its check: 3 revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n", exitError},
 		{auditlog.ResultFail, skipCounts{}, "The export FAILED its check: records may have been changed or added. Find out why (aerolvm audit verify).\n", exitError},
 		{auditlog.ResultIncomplete, skipCounts{}, "The export is INCOMPLETE: some revokes may be missing. Run this again when the export has caught up.\n", exitIncomplete},
 		// A running node's next head covers its newest records. Until then
 		// the run is not done, so it never exits 0.
-		{auditlog.ResultPass, skipCounts{unwitnessed: 2}, "2 revoke(s) were skipped: no witnessed head vouches for them yet. Run this again in a minute, when their node's next head covers them.\n", exitIncomplete},
-		{auditlog.ResultIncomplete, skipCounts{unwitnessed: 1}, "The export is INCOMPLETE: 1 revoke(s) were skipped, as no witnessed head vouches for them. If their node stopped, a person decides: check each one, then run this again at a terminal with --include-unwitnessed-tail.\n", exitIncomplete},
+		{auditlog.ResultPass, skipCounts{tail: 2}, "2 revoke(s) were skipped: no witnessed head vouches for them yet. Run this again in a minute, when their node's next head covers them.\n", exitIncomplete},
+		{auditlog.ResultIncomplete, skipCounts{tail: 1}, "The export is INCOMPLETE: 1 revoke(s) were skipped, as no witnessed head vouches for them. If their node stopped, a person decides: check each one, then run this again at a terminal with --include-unwitnessed-tail.\n", exitIncomplete},
+		// No head will ever vouch for a revoke before a gap or a stub, and a
+		// stub's record is gone: running again changes neither (#2649 review,
+		// P3), so neither says to.
+		{auditlog.ResultPass, skipCounts{gap: 2}, "2 revoke(s) were skipped: they sit before a gap or a retention stub, so no witnessed head will ever vouch for them. Check each one by hand.\n", exitIncomplete},
+		{auditlog.ResultPass, skipCounts{stubs: 3}, "3 record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made. Check those records' revokes by hand (aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens).\n", exitIncomplete},
+		{auditlog.ResultPass, skipCounts{tail: 1, gap: 1, stubs: 1}, "1 revoke(s) were skipped: they sit before a gap or a retention stub, so no witnessed head will ever vouch for them. Check each one by hand.\n1 record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made. Check those records' revokes by hand (aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens).\n1 revoke(s) were skipped: no witnessed head vouches for them yet. Run this again in a minute, when their node's next head covers them.\n", exitIncomplete},
+		{auditlog.ResultIncomplete, skipCounts{stubs: 1}, "1 record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made. Check those records' revokes by hand (aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens).\nThe export is INCOMPLETE: some revokes may be missing. Run this again when the export has caught up.\n", exitIncomplete},
 	} {
 		var b bytes.Buffer
 		printReapplyVerdict(&b, tc.result, tc.skipped)
@@ -676,5 +683,10 @@ func TestReapplyVerdictLines(t *testing.T) {
 	h.app.warnReapply(auditlog.ResultIncomplete, true, skipCounts{}, reapplyFlags{})
 	if got := h.stderr.String(); got != "The export did not check out (INCOMPLETE): this list may miss some revokes.\n" {
 		t.Fatalf("INCOMPLETE warning %q", got)
+	}
+	h = newHarness(t)
+	h.app.warnReapply(auditlog.ResultPass, true, skipCounts{gap: 1, stubs: 2}, reapplyFlags{})
+	if got := h.stderr.String(); got != "1 revoke(s) no witnessed head vouches for are skipped (listed above).\n2 record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made (listed above).\n" {
+		t.Fatalf("stub warning %q", got)
 	}
 }

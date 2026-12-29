@@ -636,6 +636,16 @@ As soon as the restored cell has a leader:
    and its hash cannot be checked. No head links to the record, so check
    it by hand.
 
+   A record of the window that retention cut to a stub is listed under
+   `record(s) in the window were cut to retention stubs`, and the command
+   exits 3. What it said is gone, so a revoke among them is not made. A
+   stub keeps the links of the record it replaced, so the chain still
+   checks out: this list is the only sign. Retention cuts only records
+   older than its setting (`SB_SECRET_AUDIT_RETENTION_DAYS`), so a stub
+   in a recent window is rare. Check each listed record against the
+   customer's own copy of the audit log (their SIEM, or the export's
+   history), then revoke by hand what it says.
+
    With no witness bucket, `--no-witness` takes the place of `--witness`.
    It runs at a terminal only: it asks, and never goes with `--yes`.
    Read each line before you answer: a node that rewrote its whole

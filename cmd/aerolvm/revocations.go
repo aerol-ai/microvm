@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -160,6 +161,10 @@ them. A node that stopped never does: its last up to 30 s of records
 stay listed, and a person decides. --include-unwitnessed-tail makes them
 too, at a terminal only, and never with --yes.
 
+A record of the window that retention cut to a stub may have been a
+revoke: what it said is gone. The stubs in the window are listed, and the
+run exits 3. Check those revokes by hand.
+
 Running it twice is safe. A token or join token that is gone already
 counts as revoked (already_gone). A node the restored cluster has no
 record of (it joined after the backup) is denied too, by the forced
@@ -307,6 +312,19 @@ type reapplyReport struct {
 	Witnessed   bool            `json:"witnessed"`
 	DryRun      bool            `json:"dry_run"`
 	Revocations []revocation    `json:"revocations"`
+	// StubsInWindow counts the records of the window that retention cut to
+	// stubs, on every node; Stubs lists the first few of each node's. What
+	// those records said is gone, so a revoke among them is not made, and
+	// the run is never done (#2649 review, probe E3).
+	StubsInWindow int64         `json:"retention_stubs_in_window,omitempty"`
+	Stubs         []reapplyStub `json:"retention_stubs,omitempty"`
+}
+
+// reapplyStub is one retention stub in the window, on the node whose chain
+// holds it.
+type reapplyStub struct {
+	NodeID string `json:"node_id"`
+	auditlog.RetentionStub
 }
 
 // reapplyFlags are the flags that decide whether the command may act.
@@ -401,16 +419,24 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 	if out.Revocations == nil {
 		out.Revocations = []revocation{}
 	}
+	for _, n := range report.Nodes {
+		out.StubsInWindow += n.StubsInWindow
+		for _, st := range n.Stubs {
+			out.Stubs = append(out.Stubs, reapplyStub{NodeID: n.NodeID, RetentionStub: st})
+		}
+	}
 	toDo := 0
-	var skips skipCounts
+	skips := skipCounts{stubs: out.StubsInWindow}
 	for _, rev := range revs {
 		switch {
 		case rev.Outcome != revocationSkipped:
 			toDo++
 		case rev.Error == skippedDetail:
 			skips.failed++
+		case rev.Error == tailDetail:
+			skips.tail++
 		default:
-			skips.unwitnessed++
+			skips.gap++
 		}
 	}
 	if !c.json {
@@ -461,15 +487,22 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 	return reapplyExit(report.Result, skips)
 }
 
-// skipCounts is how many revokes were skipped: only nodes that failed the
-// check recorded them, or no witnessed head vouches for their records.
-type skipCounts struct{ failed, unwitnessed int }
+// skipCounts is what the run could not act on: revokes only nodes that
+// failed the check recorded, revokes after their node's newest witnessed
+// head (tail), revokes before a gap or a retention stub (gap), and the
+// records of the window retention cut to stubs, which may have held a
+// revoke.
+type skipCounts struct {
+	failed, tail, gap int
+	stubs             int64
+}
 
 // reapplyExit is the export's exit status, and 3 (incomplete) when a
-// revoke was skipped for want of a witnessed head on an export that
-// checked out: a script must not read the run as done.
+// revoke was skipped for want of a witnessed head, or a record of the
+// window was cut to a stub, on an export that checked out: a script must
+// not read the run as done.
 func reapplyExit(result auditlog.Result, skips skipCounts) int {
-	if result == auditlog.ResultPass && skips.unwitnessed > 0 {
+	if result == auditlog.ResultPass && (skips.tail+skips.gap > 0 || skips.stubs > 0) {
 		return exitIncomplete
 	}
 	return auditResultExit(result)
@@ -545,9 +578,18 @@ func (a *app) warnReapply(result auditlog.Result, witnessed bool, skips skipCoun
 	switch {
 	case fl.includeTail:
 		fmt.Fprintln(a.stderr, "--include-unwitnessed-tail: the revokes after a node's newest witnessed head are in this list. No witnessed head vouches for them: an export someone wrote could have added them. Read them before you answer.")
-	case skips.unwitnessed > 0:
-		fmt.Fprintf(a.stderr, "%d revoke(s) no witnessed head vouches for are skipped (listed above).\n", skips.unwitnessed)
+	case skips.tail+skips.gap > 0:
+		fmt.Fprintf(a.stderr, "%d revoke(s) no witnessed head vouches for are skipped (listed above).\n", skips.tail+skips.gap)
 	}
+	if skips.stubs > 0 {
+		fmt.Fprintf(a.stderr, "%s (listed above).\n", stubsLine(skips.stubs))
+	}
+}
+
+// stubsLine says what the records of the window cut to retention stubs
+// cost the run.
+func stubsLine(n int64) string {
+	return fmt.Sprintf("%d record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made", n)
 }
 
 // confirmReapply asks before the revokes: at a terminal it waits for a
@@ -582,6 +624,7 @@ func printRevocations(w io.Writer, r reapplyReport) {
 	since := r.Since.Format(time.RFC3339)
 	if len(r.Revocations) == 0 {
 		fmt.Fprintf(w, "No API token, node or join token was revoked since %s, by the export: nothing to re-apply.\n", since)
+		printStubs(w, r)
 		return
 	}
 	var use [][]string
@@ -609,10 +652,29 @@ func printRevocations(w io.Writer, r reapplyReport) {
 			table(w, head, rows)
 		}
 	}
+	printStubs(w, r)
 	if r.DryRun {
 		fmt.Fprintln(w, "--dry-run: nothing was changed.")
 	}
 	fmt.Fprintln(w)
+}
+
+// printStubs lists the records of the window that retention cut to stubs:
+// a stub that stands where a real revoke stood keeps its links, so only
+// this list shows the revoke is gone (#2649 review, probe E3).
+func printStubs(w io.Writer, r reapplyReport) {
+	if r.StubsInWindow == 0 {
+		return
+	}
+	fmt.Fprintf(w, "%s:\n", stubsLine(r.StubsInWindow))
+	rows := make([][]string, 0, len(r.Stubs))
+	for _, st := range r.Stubs {
+		rows = append(rows, []string{st.Time.Format(time.RFC3339), st.EventID, strconv.FormatInt(st.Place, 10), st.NodeID})
+	}
+	table(w, "WHEN\tRECORD\tPLACE\tRECORDED ON", rows)
+	if more := r.StubsInWindow - int64(len(r.Stubs)); more > 0 {
+		fmt.Fprintf(w, "... and %d more, not listed.\n", more)
+	}
 }
 
 // printReapplied prints each revoke's outcome and what to check next.
@@ -635,15 +697,27 @@ func printReapplied(w io.Writer, revs []revocation, failed bool) {
 // not PASS, or with the revokes no witnessed head vouches for, so the last
 // line never reads as a clean run.
 func printReapplyVerdict(w io.Writer, result auditlog.Result, skips skipCounts) {
-	switch {
-	case result == auditlog.ResultFail && skips.failed+skips.unwitnessed > 0:
-		fmt.Fprintf(w, "The export FAILED its check: %d revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n", skips.failed+skips.unwitnessed)
-	case result == auditlog.ResultFail:
+	if result == auditlog.ResultFail {
+		if n := skips.failed + skips.tail + skips.gap; n > 0 {
+			fmt.Fprintf(w, "The export FAILED its check: %d revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n", n)
+			return
+		}
 		fmt.Fprintln(w, "The export FAILED its check: records may have been changed or added. Find out why (aerolvm audit verify).")
-	case skips.unwitnessed > 0 && result == auditlog.ResultPass:
-		fmt.Fprintf(w, "%d revoke(s) were skipped: no witnessed head vouches for them yet. Run this again in a minute, when their node's next head covers them.\n", skips.unwitnessed)
-	case skips.unwitnessed > 0:
-		fmt.Fprintf(w, "The export is %s: %d revoke(s) were skipped, as no witnessed head vouches for them. If their node stopped, a person decides: check each one, then run this again at a terminal with --include-unwitnessed-tail.\n", result, skips.unwitnessed)
+		return
+	}
+	// No head will ever vouch for a revoke before a gap or a stub, and a
+	// stub's record is gone for good: running again changes neither.
+	if skips.gap > 0 {
+		fmt.Fprintf(w, "%d revoke(s) were skipped: they sit before a gap or a retention stub, so no witnessed head will ever vouch for them. Check each one by hand.\n", skips.gap)
+	}
+	if skips.stubs > 0 {
+		fmt.Fprintf(w, "%s. Check those records' revokes by hand (aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens).\n", stubsLine(skips.stubs))
+	}
+	switch {
+	case skips.tail > 0 && result == auditlog.ResultPass:
+		fmt.Fprintf(w, "%d revoke(s) were skipped: no witnessed head vouches for them yet. Run this again in a minute, when their node's next head covers them.\n", skips.tail)
+	case skips.tail > 0:
+		fmt.Fprintf(w, "The export is %s: %d revoke(s) were skipped, as no witnessed head vouches for them. If their node stopped, a person decides: check each one, then run this again at a terminal with --include-unwitnessed-tail.\n", result, skips.tail)
 	case result != auditlog.ResultPass:
 		fmt.Fprintf(w, "The export is %s: some revokes may be missing. Run this again when the export has caught up.\n", result)
 	}

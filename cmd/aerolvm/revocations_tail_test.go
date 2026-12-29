@@ -330,6 +330,66 @@ func TestReapplyRevocationsSkipsRecordsBeforeAStub(t *testing.T) {
 				!strings.Contains(out, collapseSpaces("node  "+tailNode)) {
 				t.Fatalf("calls %v\n%s", f.made(), h.transcript(code))
 			}
+			// No head will ever vouch for them, so the run never says to run
+			// again (#2649 review, P3). The stub is in the window too.
+			if stdout := h.stdout.String(); !strings.Contains(stdout, "2 revoke(s) were skipped: they sit before a gap or a retention stub, so no witnessed head will ever vouch for them. Check each one by hand.") ||
+				strings.Contains(stdout, "in a minute") || !strings.Contains(stdout, stubsLine(1)) {
+				t.Fatalf("verdict lines\n%s", h.transcript(code))
+			}
+		})
+	}
+}
+
+// TestReapplyRevocationsCountsStubsInTheWindow: a stub that stands where a
+// real revoke stood, with that revoke's own links, still links, and every
+// head still matches. Only the count of stubs in the window shows the
+// revoke is gone, so the run lists the stub, makes no call and is never
+// done (#2649 review, probe E3). The same revoke, whole, is made.
+func TestReapplyRevocationsCountsStubsInTheWindow(t *testing.T) {
+	for _, stubbed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stubbed=%v", stubbed), func(t *testing.T) {
+			start := time.Now().UTC().Add(-6 * time.Hour).Truncate(time.Minute)
+			fake := auditFake(t)
+			node := newAuditNodeWith("node-a", start, 30, []auditlog.Event{
+				apiRecord(start, http.MethodGet, "/v1/sandboxes", "", 200, revokeCaller),
+				apiRecord(start, http.MethodGet, "/v1/sandboxes", "", 200, revokeCaller),
+				apiRecord(start, http.MethodGet, "/v1/sandboxes", "", 200, revokeCaller),
+				apiRecord(start, http.MethodDelete, "/v1/tokens/{id}", tailToken, 204, revokeCaller),
+			})
+			node.publish(fake, 0)
+			// Batch 2 holds records 12-17; heads are on 9, 19 and 29.
+			b, at := node.batches[2], node.evs[13]
+			if at.Request == nil || at.Request.Target != tailToken {
+				t.Fatalf("record 13 is %+v, want the revoke", at.Request)
+			}
+			if stubbed {
+				var evs []auditlog.Event
+				for _, ev := range b.evs {
+					if ev.EventHash == at.EventHash {
+						ev = auditlog.Event{Time: at.Time, EventID: "node-a-stub", Result: "success", Reason: "prune",
+							Kind: auditlog.KindRetentionRedacted, PrevHash: at.PrevHash, EventHash: at.EventHash}
+					}
+					evs = append(evs, ev)
+				}
+				fake.Put("audit", b.key, batchBody(evs))
+			}
+			h := newHarness(t)
+			f := newFakeRevokes(t, h)
+			code := h.run(tailArgs(fake, start, "--witness", "s3://witness/witness/", "--yes")...)
+			out := collapseSpaces(h.stdout.String())
+			if !stubbed {
+				if code != exitOK || len(f.made()) != 1 || strings.Contains(out, "retention stub") {
+					t.Fatalf("calls %v\n%s", f.made(), h.transcript(code))
+				}
+				return
+			}
+			lines := strings.Split(strings.TrimSpace(h.stdout.String()), "\n")
+			if code != exitIncomplete || len(f.made()) != 0 ||
+				!strings.Contains(out, collapseSpaces(stubsLine(1)+":")) ||
+				!strings.Contains(out, collapseSpaces(at.Time.UTC().Format(time.RFC3339)+"  node-a-stub  14  node-a")) ||
+				!strings.HasPrefix(lines[len(lines)-1], stubsLine(1)) {
+				t.Fatalf("calls %v\n%s", f.made(), h.transcript(code))
+			}
 		})
 	}
 }
