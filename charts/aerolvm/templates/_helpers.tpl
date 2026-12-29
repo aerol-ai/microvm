@@ -620,12 +620,34 @@ refused. */ -}}
 {{- if or (eq $n 65532) (eq $n 65534) }}
 {{- fail (printf "worker.isolate.jailUID %s is %s, which other pods' processes run as: they could read every V8 sandbox's open files. Use an id no one on the node uses, such as the default 61001" $s (ternary "Kubernetes' nonroot user" "nobody" (eq $n 65532))) }}
 {{- end }}
-{{- if .Values.worker.firecracker.enabled }}
-{{- if eq (include "aerolvm.jailerUID" .) $s }}
-{{- fail (printf "worker.isolate.jailUID %s is worker.firecracker.jailerUID, the user every Firecracker VM runs as: an escape from a V8 sandbox or a VM could signal the other's processes and read their files. Use another id, such as the default 61001" $s) }}
+{{- /* The jailer's ids as sandboxd reads them: worker.extraEnv's
+SB_JAILER_UID/GID win over worker.firecracker.jailerUID. Only with the
+jailer on: sandboxd compares the two only then. */}}
+{{- if include "aerolvm.jailerOn" . }}
+{{- $j := include "aerolvm.jailerUID" . }}
+{{- $x := .Values.worker.extraEnv | default dict }}
+{{- range $side := list "UID" "GID" }}
+{{- $key := printf "SB_JAILER_%s" $side }}
+{{- if eq (include "aerolvm.envID" (dict "root" $ "key" $key "def" $j "fallback" "61002")) $s }}
+{{- $from := ternary (printf "worker.extraEnv.%s" $key) "worker.firecracker.jailerUID" (hasKey $x $key) }}
+{{- $harm := ternary "an escape from a V8 sandbox or a VM could signal the other's processes and read their files" "an escape from a V8 sandbox could read every VM's group-readable files" (eq $side "UID") }}
+{{- fail (printf "worker.isolate.jailUID %s is %s, the %s every Firecracker VM runs as: %s. Use another id, such as the default 61001" $s $from (ternary "user" "group" (eq $side "UID")) $harm) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- $s }}
+{{- end -}}
+
+{{- /* "true" when sandboxd runs every Firecracker VM under the jailer:
+worker.firecracker.enabled, unless worker.extraEnv turns the jailer off
+with SB_FIRECRACKER_USE_JAILER. Read as sandboxd's getEnvBool reads it
+(strconv.ParseBool): a value it cannot read keeps the default, on.
+sandboxd checks the jailer's ids, alone and against the V8 jail's and the
+WASM workers', only then. */ -}}
+{{- define "aerolvm.jailerOn" -}}
+{{- $x := .Values.worker.extraEnv | default dict }}
+{{- $off := has (trim (toString (index $x "SB_FIRECRACKER_USE_JAILER"))) (list "0" "f" "F" "FALSE" "false" "False") }}
+{{- if and .Values.worker.firecracker.enabled (not $off) }}true{{ end }}
 {{- end -}}
 
 {{- /* An id from values or worker.extraEnv as sandboxd reads it (getEnvInt:
@@ -633,10 +655,11 @@ strconv.Atoi, base 10), printed whole, or nothing when it is not a whole
 number. A number from a values file is a float64 to Helm, which toString
 prints as 4e+06 from a million up: it is printed whole first. Leading
 zeros are dropped: sandboxd reads 061000 as 61000, but Helm's int64 reads
-it as octal, and a text compare as another id. */ -}}
+it as octal, and a text compare as another id. So is a leading +, which
+Atoi takes too: sandboxd reads +61000 as 61000. */ -}}
 {{- define "aerolvm.wholeID" -}}
 {{- $s := trim (include "aerolvm.idText" .) }}
-{{- if regexMatch "^[0-9]+$" $s }}{{ regexReplaceAll "^0+([0-9])" $s "${1}" }}{{ end }}
+{{- if regexMatch "^\\+?[0-9]+$" $s }}{{ regexReplaceAll "^\\+?0*([0-9])" $s "${1}" }}{{ end }}
 {{- end -}}
 
 {{- /* An id as the user wrote it, for an error: a whole float64 printed
@@ -653,12 +676,31 @@ whole, anything else as toString prints it. */ -}}
 {{- /* worker.firecracker.jailerUID, the uid and the gid every Firecracker VM
 runs as, printed whole (aerolvm.wholeID). Anything that is not a whole
 number is refused: sandboxd would not read it, and would run every VM as
-its default 1000, a login user's id on most machine images. */ -}}
+its default 61002 (config.DefaultJailerID), not the id asked for. With the
+jailer on, the ids sandboxd reads (worker.extraEnv's SB_JAILER_UID/GID
+win) are refused as sandboxd refuses them at start: 0, root, and past
+4294967294, the largest id a process can have ((uid_t)-1 is "leave the
+id", and the jailer's setuid refuses it). The cap is not 2147483647: the
+jailer's ids feed no securityContext. */ -}}
 {{- define "aerolvm.jailerUID" -}}
 {{- $v := .Values.worker.firecracker.jailerUID }}
 {{- $s := include "aerolvm.wholeID" $v }}
 {{- if not (regexMatch "^[0-9]{1,10}$" $s) }}
 {{- fail (printf "worker.firecracker.jailerUID is a whole number, got %q" (include "aerolvm.idText" $v)) }}
+{{- end }}
+{{- if include "aerolvm.jailerOn" . }}
+{{- $x := .Values.worker.extraEnv | default dict }}
+{{- range $side := list "UID" "GID" }}
+{{- $key := printf "SB_JAILER_%s" $side }}
+{{- $id := include "aerolvm.envID" (dict "root" $ "key" $key "def" $s "fallback" "61002") }}
+{{- $from := ternary (printf "worker.extraEnv.%s" $key) "worker.firecracker.jailerUID" (hasKey $x $key) }}
+{{- if eq $id "0" }}
+{{- fail (printf "%s cannot be 0: every Firecracker VM would run as root, and sandboxd refuses it at start. Use a system user of its own, such as the default 990" $from) }}
+{{- end }}
+{{- if or (gt (len $id) 10) (gt (int64 $id) 4294967294) }}
+{{- fail (printf "%s %s is past 4294967294, the largest id a process can have: sandboxd refuses it at start, as every VM create would fail" $from $id) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- $s }}
 {{- end -}}
@@ -686,12 +728,14 @@ side's ids, and wins over the chart. Prints nothing. */ -}}
 {{- $wasm := .Values.worker.wasm.enabled }}
 {{- if hasKey $x "SB_ENABLE_WASM" }}{{ $wasm = has (trim (toString (index $x "SB_ENABLE_WASM"))) (list "1" "t" "T" "TRUE" "true" "True") }}{{ end }}
 {{- $drop := not (has (trim (toString (index $x "SB_WASM_WORKER_DROP_PRIVS"))) (list "0" "f" "F" "FALSE" "false" "False")) }}
-{{- if and $wasm $drop }}
+{{- /* With the jailer off there is no jailer user, and sandboxd compares
+nothing. */}}
+{{- if and $wasm $drop (include "aerolvm.jailerOn" .) }}
 {{- $j := include "aerolvm.jailerUID" . }}
 {{- range $side := list "UID" "GID" }}
 {{- $jKey := printf "SB_JAILER_%s" $side }}
 {{- $wKey := printf "SB_WASM_WORKER_%s" $side }}
-{{- $jailer := include "aerolvm.envID" (dict "root" $ "key" $jKey "def" $j "fallback" "1000") }}
+{{- $jailer := include "aerolvm.envID" (dict "root" $ "key" $jKey "def" $j "fallback" "61002") }}
 {{- $worker := include "aerolvm.envID" (dict "root" $ "key" $wKey "def" "61000" "fallback" "61000") }}
 {{- if eq $jailer $worker }}
 {{- $jFrom := ternary (printf "worker.extraEnv.%s" $jKey) "worker.firecracker.jailerUID" (hasKey $x $jKey) }}
@@ -739,6 +783,37 @@ word. */}}
 its gateways and workers, with the orchestrator elsewhere. */ -}}
 {{- define "aerolvm.remoteCell" -}}
 {{- if and (eq .Values.mode "cluster") (ne ((.Values.cluster.orchestrator.remote | default dict).apiURL | default "") "") }}true{{ end }}
+{{- end -}}
+
+{{- /* A remote cell's way out through an HTTP CONNECT proxy
+(cluster.orchestrator.remote.proxy, #2128), as env entries: HTTPS_PROXY and
+NO_PROXY, for the gateways' and workers' agent (setup copies its env, for
+the join) and for the operator. sandboxd takes the proxy for the link and a
+remote join only; every dial inside the cell stays direct. NO_PROXY keeps
+the cluster's own names and the Kubernetes API off it: Kubernetes fills
+in $(KUBERNETES_SERVICE_HOST), the API's address, from the pod's service
+environment, which every pod has. Empty outside a remote cell or with no
+url. The url is never echoed: it may hold the proxy's password. */ -}}
+{{- define "aerolvm.remoteProxyEnv" -}}
+{{- if include "aerolvm.remoteCell" . }}
+{{- $p := .Values.cluster.orchestrator.remote.proxy | default dict }}
+{{- with $p.url }}
+{{- if not (regexMatch "^https?://[^/?#\\s]+/?$" .) }}
+{{- fail "cluster.orchestrator.remote.proxy.url is the proxy's http:// or https:// URL, a host and port and nothing after them, such as http://proxy.example.com:3128" }}
+{{- end }}
+{{- range $k, $_ := ($.Values.worker.extraEnv | default dict) }}
+{{- if has (upper $k) (list "HTTPS_PROXY" "NO_PROXY") }}
+{{- fail (printf "%s is set twice: cluster.orchestrator.remote.proxy sets it; remove worker.extraEnv.%s." (upper $k) $k) }}
+{{- end }}
+{{- end }}
+{{- $no := list "$(KUBERNETES_SERVICE_HOST)" "localhost" "127.0.0.1" ".svc" ".cluster.local" }}
+{{- range splitList "," ($p.noProxy | default "") }}
+{{- with trim . }}{{ $no = append $no . }}{{ end }}
+{{- end }}
+- { name: HTTPS_PROXY, value: {{ . | quote }} }
+- { name: NO_PROXY, value: {{ join "," $no | quote }} }
+{{- end }}
+{{- end }}
 {{- end -}}
 
 {{- /* The Secret a remote cell's gateways keep their token signing state

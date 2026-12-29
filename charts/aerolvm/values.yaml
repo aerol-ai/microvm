@@ -863,6 +863,24 @@ cluster:
       # Its link addresses, host:port, which the gateways dial out to. A
       # change reaches running gateways without a restart.
       endpoints: []
+      # An HTTP CONNECT proxy, for a network that lets traffic out only
+      # through one. url: http:// or https://, such as
+      # http://proxy.example.com:3128; a proxy login goes in it as
+      # user:password@. The gateways' links to endpoints, the joins at
+      # joinURL and the operator's calls to apiURL and enrollURL go through
+      # it, each with its own TLS end to end inside the tunnel, so the proxy
+      # sees only the host name. A proxy that inspects TLS breaks them by
+      # design: exempt those hosts from inspection. It is set as HTTPS_PROXY
+      # on the gateways, the workers and the operator, so any other HTTPS
+      # call they make out of the cluster takes it too (a key store, an
+      # identity provider). noProxy: more hosts that go direct, comma
+      # separated, such as a key store's private endpoint; the cluster's own
+      # names (.svc, .cluster.local), the Kubernetes API and localhost
+      # always do. With networkPolicy.enabled, a proxy at a private address
+      # must also be in networkPolicy.extraEgressCIDRs.
+      proxy:
+        url: ""
+        noProxy: ""
       # A Secret in this namespace whose key "token" is this install's
       # enrollment credential on the orchestrator. Make it first: an API
       # token made on the orchestrator with role enrollment and team '*'
@@ -1168,6 +1186,12 @@ cluster:
     # load balancer (§7.1): { name: bank-gateway, namespace: gateways }.
     # The chart writes an HTTPRoute for the API host, a TLSRoute in
     # passthrough mode for the sandbox links and a TCPRoute for SSH.
+    # In a remote cell with edge.records: aerol, the edge report names no
+    # address behind your Gateway: keep edge.records: manual and add the
+    # records by hand. Or add readAddresses: true: the operator then reads
+    # this one Gateway's status.addresses and reports them, and the chart
+    # grants it get on that Gateway, by name, in its namespace (#2173).
+    # Off, the operator has no right on any Gateway.
     gatewayRef: {}
     nodeSelector: {}
     tolerations: []

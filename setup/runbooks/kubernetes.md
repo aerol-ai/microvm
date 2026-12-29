@@ -1830,6 +1830,21 @@ runbook: [Gateway root changed](secrets-and-audit.md#gateway-root-changed).
 server's audit log for writes to the ConfigMap in the gateways' and the
 workers' namespaces.
 
+## SandboxdGatewayRootPublishDenied
+
+**What it means.** For 10 minutes the API server has refused a signer
+gateway's publish of its root to a root ConfigMap
+(`<cluster.name>-gateway-root`): the gateways' service account may no
+longer read it, or update it when it needs a write. Nodes keep the root
+they mount, but the gateways no longer check that ConfigMap. This alert is
+the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps
+that name and its runbook:
+[Gateway root publish denied](secrets-and-audit.md#gateway-root-publish-denied).
+
+**Check.** In the gateways' namespace and the workers', run
+`kubectl -n <namespace> auth can-i get configmap/<cluster.name>-gateway-root --as system:serviceaccount:<release namespace>:<cluster.name>-gateway`,
+and the same with `update`. Both must say `yes`.
+
 ## SandboxdGatewayRootMissing
 
 **What it means.** A gateway or worker of a remote cell has had no gateway
@@ -1868,6 +1883,22 @@ so it keeps that name and its runbook:
 
 **Check.** Check that a gateway pod's signer is ready
 (`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
+
+## SandboxdTokenRecordGateNotReady
+
+**What it means.** A gateway or worker of a remote cell pins the gateways'
+root, but for 10 minutes it has held no live approval key, or no signed
+revoked-token list, from the gateways' key feed. API tokens get 503 on
+that pod, whether or not anyone calls: this alert reads the gate's own
+gauge, `aerolvm_token_record_gate`, so it does not wait for refusals to
+count. This is an outage of the key feed, not a security incident. This
+alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Token record gate not ready](secrets-and-audit.md#token-record-gate-not-ready).
+
+**Check.** As for `SandboxdTokenRecordsUnchecked`: a gateway pod's signer
+must be ready, and the pod must reach the gateways over the cluster
+network.
 
 ## SandboxdSandboxTokensUnchecked
 

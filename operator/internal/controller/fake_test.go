@@ -512,8 +512,9 @@ func testScheme(t *testing.T) *runtime.Scheme {
 	// unstructured (external-CA mode, C23).
 	s.AddKnownTypeWithName(certificateGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(certificateGVK.GroupVersion().WithKind("CertificateList"), &unstructured.UnstructuredList{})
-	// The sub-CA renewal's (subca_renewal.go).
-	for _, gvk := range []schema.GroupVersionKind{issuerGVK, certificateRequestGVK} {
+	// The sub-CA renewal's (subca_renewal.go), and the bank's Gateway the
+	// edge report reads (edge_state_report.go).
+	for _, gvk := range []schema.GroupVersionKind{issuerGVK, certificateRequestGVK, gatewayGVK} {
 		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
 		s.AddKnownTypeWithName(gvk.GroupVersion().WithKind(gvk.Kind+"List"), &unstructured.UnstructuredList{})
 	}

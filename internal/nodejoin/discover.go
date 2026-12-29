@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/proxydial"
 )
 
 // The new machine's half of discovery (D4, §4): it trusts nothing until
@@ -69,19 +70,33 @@ func normalizeJoinURL(raw string) (string, error) {
 // after the whole call's budget.
 const portProbeTimeout = 3 * time.Second
 
-func joinTransport(cfg *tls.Config) *http.Transport {
-	return &http.Transport{
+// joinTransport is a join call's transport. A remote join (remote.go)
+// goes out of the customer's network to the orchestrator, which many such
+// networks allow only through an HTTP CONNECT proxy: it takes the proxy
+// HTTPS_PROXY names for the join URL (NO_PROXY honored), and its TLS runs
+// end to end inside the tunnel (#2128). Any other join stays inside the
+// cluster and dials direct, whatever the environment names.
+func joinTransport(cfg *tls.Config, remote bool) *http.Transport {
+	t := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: portProbeTimeout}).DialContext,
 		TLSHandshakeTimeout: 2 * portProbeTimeout,
 		TLSClientConfig:     cfg,
 	}
+	if remote {
+		t.Proxy = joinProxy
+	}
+	return t
 }
+
+// joinProxy picks a remote join's proxy. Tests swap it.
+var joinProxy = http.ProxyFromEnvironment
 
 // insecureClient talks to the join port before the CA is known. Safe only
 // because nothing it reads is trusted until its MACs check out.
-func insecureClient() *http.Client {
+func insecureClient(remote bool) *http.Client {
 	return &http.Client{Timeout: joinTimeout, Transport: joinTransport(
 		&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, // #nosec G402 -- trust comes from the discovery MAC, not the chain
+		remote,
 	)}
 }
 
@@ -89,10 +104,10 @@ func insecureClient() *http.Client {
 // sends joinURL's host name as SNI, so a router that fronts many cells'
 // join ports can pick this one; the cert is still checked as a cluster
 // node's (cluster.EndpointSNI).
-func pinnedClient(pool *x509.CertPool, joinURL string) *http.Client {
+func pinnedClient(pool *x509.CertPool, joinURL string, remote bool) *http.Client {
 	return &http.Client{Timeout: joinTimeout, Transport: joinTransport(cluster.EndpointSNI(
 		&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, joinAddr(joinURL),
-	))}
+	), remote)}
 }
 
 // joinAddr is joinURL's host:port, or "" when it is not a URL (the
@@ -117,7 +132,7 @@ func discover(ctx context.Context, client *http.Client, joinURL, token, pin stri
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, &unreachableError{url: joinURL, err: err}
+		return nil, &unreachableError{url: joinURL, err: err, proxy: proxyOf(client, req)}
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -151,13 +166,55 @@ func discover(ctx context.Context, client *http.Client, joinURL, token, pin stri
 type unreachableError struct {
 	url string
 	err error
+	// proxy is the proxy the call went through (proxydial.Name), or "".
+	proxy string
 }
 
 func (e *unreachableError) Error() string {
-	return fmt.Sprintf("can't reach the join server %s: %v", e.url, e.err)
+	if e.proxy == "" {
+		return fmt.Sprintf("can't reach the join server %s: %v", e.url, e.err)
+	}
+	msg := fmt.Sprintf("can't reach the join server %s through the proxy %s: %v", e.url, e.proxy, e.err)
+	if e.inspected() {
+		msg += "; a proxy that inspects TLS shows a certificate of its own, which the join refuses by design"
+	}
+	return msg
 }
 
 func (e *unreachableError) Unwrap() error { return e.err }
+
+// inspected reports whether the call through a proxy reached a TLS
+// answer whose certificate did not check: a proxy that inspects TLS.
+func (e *unreachableError) inspected() bool {
+	var verify *tls.CertificateVerificationError
+	var unknown x509.UnknownAuthorityError
+	return e.proxy != "" && (errors.As(e.err, &verify) || errors.As(e.err, &unknown))
+}
+
+// fix is the one line that says what to do about it.
+func (e *unreachableError) fix() string {
+	host := joinAddr(e.url)
+	switch {
+	case e.inspected():
+		h, _, _ := net.SplitHostPort(host)
+		return "exempt " + h + " from TLS inspection on the proxy " + e.proxy + ": the join's TLS is checked end to end"
+	case e.proxy != "":
+		return "let the proxy " + e.proxy + " open a tunnel (CONNECT) to " + host + ", and check the join URL"
+	}
+	return "open TCP 7003 to the servers, and check the join URL"
+}
+
+// proxyOf is the proxy client's transport takes for req, or "".
+func proxyOf(client *http.Client, req *http.Request) string {
+	t, ok := client.Transport.(*http.Transport)
+	if !ok || t.Proxy == nil {
+		return ""
+	}
+	if pu, err := t.Proxy(req); err == nil && pu != nil {
+		return proxydial.Name(pu)
+	}
+	return ""
+}
 
 // JoinRefusal is a refusal from the join port: its status, reason code
 // (cluster.JoinReason) and message.
@@ -237,7 +294,7 @@ func postJoin(ctx context.Context, client *http.Client, joinURL, path string, in
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return &unreachableError{url: joinURL, err: err}
+		return &unreachableError{url: joinURL, err: err, proxy: proxyOf(client, req)}
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

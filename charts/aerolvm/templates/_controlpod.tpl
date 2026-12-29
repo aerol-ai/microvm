@@ -203,6 +203,8 @@ containers:
       gateway: that stays a server's alone (above). */}}
       {{- with include "aerolvm.identityEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with and $gateway (include "aerolvm.gatewayRootEnv" $root) }}{{ . | nindent 6 }}{{ end }}
+      {{- /* A remote cell's proxy: the link and the join take it. */}}
+      {{- with and $gateway (include "aerolvm.remoteProxyEnv" $root) }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- range $k, $v := $root.Values.worker.extraEnv }}
       {{- /* A server makes a platform volume's record, from the same

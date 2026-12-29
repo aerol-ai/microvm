@@ -308,6 +308,11 @@ WASM_WORKER_GID="61000"
 # gets when they are free: sandboxd's default, beside the WASM workers'.
 ISOLATE_JAIL_USER="sandboxd-isolate"
 ISOLATE_JAIL_ID="61001"
+# The Firecracker jailer's default uid when its settings name none
+# (config.DefaultJailerID; 1000 before #2460). --with-firecracker writes
+# sandboxd-jailer's own ids instead; the helper still refuses this uid for
+# sandboxd.
+JAILER_DEFAULT_ID="61002"
 ROOTD_BIN_DIR="/usr/local/lib/aerolvm-rootd"
 ROOTD_UNIT_FILE="/etc/systemd/system/aerolvm-rootd.service"
 ROOTD_ENV_FILE="/etc/sandboxd/rootd.env"
@@ -5793,7 +5798,7 @@ ensure_split_users() {
 	SANDBOXD_UID="$(id -u "$SANDBOXD_USER")"
 	# The root helper lets one uid in; others' uids would let them in too.
 	case "$SANDBOXD_UID" in
-	0 | 1000 | "$WASM_WORKER_GID" | "$ISOLATE_JAIL_ID" | 65532 | 65534)
+	0 | 1000 | "$WASM_WORKER_GID" | "$ISOLATE_JAIL_ID" | "$JAILER_DEFAULT_ID" | 65532 | 65534)
 		echo "--privilege-mode split: the user $SANDBOXD_USER has uid $SANDBOXD_UID, which other processes run as; it needs a uid of its own" >&2
 		exit 1
 		;;

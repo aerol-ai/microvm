@@ -159,7 +159,10 @@ func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reade
 
 // +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters;aerolnodes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters/status;aerolnodes/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups="",resources=secrets;services;persistentvolumeclaims;configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets;services;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
+// ConfigMaps: the operator updates its own by name (the chart names them,
+// #2463), and never patches or deletes one.
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 // Pod mode: each worker's gateway policy in the sandbox namespace (podmode.go).

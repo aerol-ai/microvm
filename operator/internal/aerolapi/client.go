@@ -66,8 +66,30 @@ const (
 // New returns a Client whose every call is bounded.
 func New(baseURL, token string) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token,
-		HTTP: &http.Client{Timeout: EvacuateTimeout}, CallTimeout: DefaultCallTimeout}
+		HTTP: &http.Client{Timeout: EvacuateTimeout, Transport: defaultTransport}, CallTimeout: DefaultCallTimeout}
 }
+
+// apiProxy is the proxy every call takes, by choice (#2128): a remote
+// cell's operator reaches the orchestrator's API (orchestrator.remote.
+// apiURL) through the HTTP CONNECT proxy HTTPS_PROXY names, honoring
+// NO_PROXY, as many networks let traffic out only through one, and TLS
+// runs end to end inside the tunnel. The chart sets HTTPS_PROXY only on a
+// remote cell's operator, and lists the cluster's own names in NO_PROXY;
+// the cell's own API is an http:// Service URL, which HTTPS_PROXY does not
+// cover anyway. Tests swap it.
+var apiProxy = http.ProxyFromEnvironment
+
+// newTransport is Go's default transport with tlsCfg and apiProxy.
+func newTransport(tlsCfg *tls.Config) *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = tlsCfg
+	t.Proxy = func(r *http.Request) (*url.URL, error) { return apiProxy(r) }
+	return t
+}
+
+// defaultTransport is every client's but TrustOnly's, shared so a client
+// made per reconcile reuses its connections.
+var defaultTransport = newTransport(nil)
 
 // trustedTransports holds one transport per CA bundle: a client is made
 // per reconcile, and a transport of its own each time would open a new
@@ -84,8 +106,7 @@ func (c *Client) TrustOnly(caPEM []byte) {
 	if !ok {
 		pool := x509.NewCertPool()
 		pool.AppendCertsFromPEM(caPEM)
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		t.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		t := newTransport(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12})
 		tr, _ = trustedTransports.LoadOrStore(sum, t)
 	}
 	c.HTTP = &http.Client{Timeout: c.HTTP.Timeout, Transport: tr.(*http.Transport)}

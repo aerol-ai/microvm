@@ -439,7 +439,7 @@ func remoteChecksInner(ctx context.Context, h Host, in remoteInput) (*discovery,
 	reach := Check{Name: "join server", Status: StatusOK}
 	client := in.client
 	if client == nil {
-		client = insecureClient()
+		client = insecureClient(in.remote)
 	}
 	d, err := discover(ctx, client, in.joinURL, in.token, in.pin)
 	if err != nil {
@@ -448,7 +448,7 @@ func remoteChecksInner(ctx context.Context, h Host, in remoteInput) (*discovery,
 		var refusal *JoinRefusal
 		switch {
 		case errors.As(err, &unreachable):
-			reach.Fix = "open TCP 7003 to the servers, and check the join URL"
+			reach.Fix = unreachable.fix()
 		case errors.As(err, &refusal):
 			reach.Fix = refusal.FixFor(in.role)
 		case errors.Is(err, cluster.ErrJoinTokenFormat):
@@ -474,7 +474,7 @@ func remoteChecksInner(ctx context.Context, h Host, in remoteInput) (*discovery,
 		}
 	}
 	var resp cluster.PreflightResponse
-	err = postJoin(ctx, pinnedClient(d.pool, in.joinURL), in.joinURL, cluster.JoinPreflightPath, cluster.PreflightRequest{
+	err = postJoin(ctx, pinnedClient(d.pool, in.joinURL, in.remote), in.joinURL, cluster.JoinPreflightPath, cluster.PreflightRequest{
 		Token: in.token, Role: in.role, NodeID: in.nodeID, KeyHash: in.keyHash, Remote: in.remote,
 	}, &resp)
 	closeListeners()

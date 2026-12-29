@@ -80,7 +80,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	}
 	defer unix.Close(rfd)
 	// A directory is not a disk the jailer can link in.
-	if err := f.stageDisk(sfd, rfd, "dir"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "dir", f.cfg.UID); err == nil {
 		t.Fatal("directory disk")
 	}
 
@@ -92,7 +92,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	}
 	f.cfg.AgentUID = uint32(os.Getuid())
 	// A second name could be a file outside the stage.
-	if err := f.stageDisk(sfd, rfd, "own"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "own", f.cfg.UID); err == nil {
 		t.Fatal("linked disk")
 	}
 
@@ -100,7 +100,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.cfg.AgentUID = 1
-	if err := f.stageDisk(sfd, rfd, "other"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "other", f.cfg.UID); err == nil {
 		t.Fatal("disk of another uid")
 	}
 
@@ -117,7 +117,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	f.cfg.AgentUID = uint32(os.Getuid())
 	// The chroot already has the name, and it cannot be cleared.
-	if err := f.stageDisk(sfd, rfd, "stuck"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "stuck", f.cfg.UID); err == nil {
 		t.Fatal("immutable disk name")
 	}
 
@@ -204,7 +204,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.cfg.AgentUID = uint32(os.Getuid())
-	if err := f.stageDisk(sfd, rfd2, "linkme"); err == nil {
+	if err := f.stageDisk(sfd, rfd2, "linkme", f.cfg.UID); err == nil {
 		t.Fatal("link into a read-only chroot")
 	}
 	unix.Close(rfd2)
@@ -218,7 +218,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 		unix.Close(fd)
 		return nil
 	}
-	if err := f.stageDisk(sfd, rfd, "chmod"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "chmod", f.cfg.UID); err == nil {
 		t.Fatal("chmod a closed disk")
 	}
 

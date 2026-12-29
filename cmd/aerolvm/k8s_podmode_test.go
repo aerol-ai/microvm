@@ -168,8 +168,8 @@ func TestK8sVerifyPodModeClusterPasses(t *testing.T) {
 		}
 	}
 	got := k8sResults(checks)
-	if len(checks) != 23 {
-		t.Fatalf("%d checks, want 23: %+v", len(checks), checks)
+	if len(checks) != 24 {
+		t.Fatalf("%d checks, want 24: %+v", len(checks), checks)
 	}
 	for check, want := range map[string]string{
 		k8sRuleNoAPI:         "pass: the 1 operator pod(s) hold one by design; the 1 pod-mode worker(s) hold one",

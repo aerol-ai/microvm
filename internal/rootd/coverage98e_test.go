@@ -253,7 +253,7 @@ func TestCoverage98RootFirecracker(t *testing.T) {
 	}
 
 	f.cfg.AgentUID = math.MaxUint32
-	if _, _, err := f.openJail("sb", true); err == nil {
+	if _, _, _, err := f.openJail("sb", true); err == nil {
 		t.Fatal("agent uid")
 	}
 	f.cfg.AgentUID = uint32(os.Getuid())
@@ -262,7 +262,7 @@ func TestCoverage98RootFirecracker(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.cfg.ChrootBase = base
-	if _, _, err := f.openJail("sb", true); err == nil {
+	if _, _, _, err := f.openJail("sb", true); err == nil {
 		t.Fatal("jail parent")
 	}
 
@@ -279,7 +279,7 @@ func TestCoverage98RootFirecracker(t *testing.T) {
 		t.Skip(err.Error())
 	}
 	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
-	if _, _, err := live.openJail("sb", true); err == nil {
+	if _, _, _, err := live.openJail("sb", true); err == nil {
 		t.Fatal("fresh chroot")
 	}
 

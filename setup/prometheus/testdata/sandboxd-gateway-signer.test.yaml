@@ -6,8 +6,9 @@
 # increase() sees no rise; a later one fires through increase(); a flat
 # counter does not. And the gauge alert SandboxdGatewaySignerResetPending
 # (Phase 4i part 3b-4b). And SandboxdGatewayRootChanged and
-# SandboxdGatewayRootMissing (#2004). And SandboxdTokenRecordsUnchecked
-# and SandboxdSandboxTokensUnchecked. alerts_test.go runs them when
+# SandboxdGatewayRootMissing (#2004), and SandboxdGatewayRootPublishDenied
+# (#2440). And SandboxdTokenRecordsUnchecked, SandboxdTokenRecordGateNotReady
+# (#2459) and SandboxdSandboxTokensUnchecked. alerts_test.go runs them when
 # promtool is on PATH.
 rule_files:
   - ../sandboxd-alerts.yml
@@ -278,6 +279,90 @@ tests:
         alertname: SandboxdTokenRecordsUnchecked
         exp_alerts: []
 
+  # #2459: SandboxdTokenRecordGateNotReady reads the gate's gauge, so it
+  # pages with no refusals at all: w4 never read a revoked list, and w6
+  # lost its approval key for 20 minutes (no aerolvm_token_record_refused_total
+  # series at all). A new cell's worker (w3) holds both within a few
+  # minutes and stays silent, and a node with no root (w5) is
+  # SandboxdGatewayRootMissing's, not this alert's.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_roots{instance="w3:8080",job="sandboxd",key="pinned"}'
+        values: '0x2 1x40'
+      - series: 'aerolvm_token_record_gate{instance="w3:8080",job="sandboxd",key="approval_keys"}'
+        values: '0x3 1x40'
+      - series: 'aerolvm_token_record_gate{instance="w3:8080",job="sandboxd",key="revoked_list"}'
+        values: '0x3 1x40'
+      - series: 'aerolvm_gateway_roots{instance="w4:8080",job="sandboxd",key="pinned"}'
+        values: '1x40'
+      - series: 'aerolvm_token_record_gate{instance="w4:8080",job="sandboxd",key="approval_keys"}'
+        values: '1x40'
+      - series: 'aerolvm_token_record_gate{instance="w4:8080",job="sandboxd",key="revoked_list"}'
+        values: '0x40'
+      - series: 'aerolvm_gateway_roots{instance="w5:8080",job="sandboxd",key="pinned"}'
+        values: '0x40'
+      - series: 'aerolvm_token_record_gate{instance="w5:8080",job="sandboxd",key="approval_keys"}'
+        values: '0x40'
+      - series: 'aerolvm_gateway_roots{instance="w6:8080",job="sandboxd",key="pinned"}'
+        values: '1x45'
+      - series: 'aerolvm_token_record_gate{instance="w6:8080",job="sandboxd",key="approval_keys"}'
+        values: '1x5 0x20 1x20'
+      - series: 'aerolvm_token_record_gate{instance="w6:8080",job="sandboxd",key="revoked_list"}'
+        values: '1x45'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: SandboxdTokenRecordGateNotReady
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdTokenRecordGateNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w4:8080"
+              job: sandboxd
+              key: revoked_list
+            exp_annotations:
+              summary: "a node cannot check API token records: it holds no revoked_list"
+              description: "w4:8080 pins the gateways' root, but for 10 minutes it has held no revoked_list from the gateways' key feed (approval_keys: no live approval key; revoked_list: no signed revoked-token list read since it started). Every API token call on it gets 503 until it reads them, with or without callers to count. This is an outage of the key feed, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-gate-not-ready"
+      - eval_time: 17m
+        alertname: SandboxdTokenRecordGateNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w4:8080"
+              job: sandboxd
+              key: revoked_list
+            exp_annotations:
+              summary: "a node cannot check API token records: it holds no revoked_list"
+              description: "w4:8080 pins the gateways' root, but for 10 minutes it has held no revoked_list from the gateways' key feed (approval_keys: no live approval key; revoked_list: no signed revoked-token list read since it started). Every API token call on it gets 503 until it reads them, with or without callers to count. This is an outage of the key feed, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-gate-not-ready"
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w6:8080"
+              job: sandboxd
+              key: approval_keys
+            exp_annotations:
+              summary: "a node cannot check API token records: it holds no approval_keys"
+              description: "w6:8080 pins the gateways' root, but for 10 minutes it has held no approval_keys from the gateways' key feed (approval_keys: no live approval key; revoked_list: no signed revoked-token list read since it started). Every API token call on it gets 503 until it reads them, with or without callers to count. This is an outage of the key feed, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-gate-not-ready"
+      - eval_time: 30m
+        alertname: SandboxdTokenRecordGateNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "w4:8080"
+              job: sandboxd
+              key: revoked_list
+            exp_annotations:
+              summary: "a node cannot check API token records: it holds no revoked_list"
+              description: "w4:8080 pins the gateways' root, but for 10 minutes it has held no revoked_list from the gateways' key feed (approval_keys: no live approval key; revoked_list: no signed revoked-token list read since it started). Every API token call on it gets 503 until it reads them, with or without callers to count. This is an outage of the key feed, not a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-gate-not-ready"
+
   # SandboxdSandboxTokensUnchecked at the chart's 30 s scrape, the same
   # shapes as SandboxdTokenRecordsUnchecked above: a new cell's worker
   # answers sandbox tokens 503 until the kubelet refreshes its mount, then
@@ -545,6 +630,39 @@ tests:
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
       - eval_time: 20m
         alertname: SandboxdGatewayRootChanged
+        exp_alerts: []
+
+  # #2440: a root publish the API server refuses. One refused pass (gw6,
+  # a Role being replaced) and a run shorter than 10 minutes (gw7) stay
+  # silent. A refusal that stays (gw8) pages at 10 minutes, and clears once
+  # a publish gets through. A gateway that is let through (gw9) never fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_gateway_roots{instance="gw6:8080",job="sandboxd",key="denied"}'
+        values: '0x5 1 0x30'
+      - series: 'aerolvm_gateway_roots{instance="gw7:8080",job="sandboxd",key="denied"}'
+        values: '0x5 1x8 0x20'
+      - series: 'aerolvm_gateway_roots{instance="gw8:8080",job="sandboxd",key="denied"}'
+        values: '0x5 2x20 0x10'
+      - series: 'aerolvm_gateway_roots{instance="gw9:8080",job="sandboxd",key="denied"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SandboxdGatewayRootPublishDenied
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SandboxdGatewayRootPublishDenied
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: key-custody
+              instance: "gw8:8080"
+            exp_annotations:
+              summary: "a gateway may no longer publish the gateways' root"
+              description: "gw8:8080 has had its root publish refused (401 or 403) for 10 minutes: the gateways' service account may no longer read or update a root ConfigMap. Nodes keep the root they mount, so the cell keeps working. But the gateways no longer check that ConfigMap: a root someone else writes there is not written back, and while the read is refused SandboxdGatewayRootChanged does not see it. Find who changed the gateways' Role or RoleBinding, and put the chart's back."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-publish-denied"
+      - eval_time: 30m
+        alertname: SandboxdGatewayRootPublishDenied
         exp_alerts: []
 
   # No root pinned: a new install's few minutes do not page; 10 minutes do.

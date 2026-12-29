@@ -1216,8 +1216,31 @@ Each row is a drill in section 19.
 |---|---|---|---|
 | Gateway | `restricted` | non-root, read-only root disk | None. When the agent-sandbox facade is built later (§16): `system:auth-delegator` (TokenReview and SubjectAccessReview) and reading the `extension-apiserver-authentication` ConfigMap, the standard aggregated API server rights |
 | Server | `restricted` | non-root | None |
-| Operator | `restricted` | non-root | Its own namespace, pods, nodes (read), TokenReview, Secrets in its own namespace (join tokens), cert-manager requests only in external-CA mode (R2) |
+| Operator | `restricted` | non-root | Release namespace: pods, Secrets, Services, volume claims, Events, leases, its own CRs and their status; ConfigMaps read and create, update only its own by name. Worker namespace: worker pods (no update), Secrets, Services (create, update), the rewrap Job, its CRs read only; ConfigMaps read and create, update only its copies by name. Cluster-wide: Nodes and ServiceCIDRs read, NodeClaims read and delete, TokenReview create, its two CRDs get by name. `default`: the `kubernetes` Service and EndpointSlice, get by name. Certificates in both namespaces only in external-CA mode; the sub-CA renewal's rights in the release namespace only (R2). Pod mode adds a Role in the sandbox namespace. `charts/aerolvm/templates/operator.yaml` is the list; `operator/internal/controller/rbac_test.go` keeps it equal to what the code uses |
 | Worker | `privileged`, only in its namespace | `runtime` and `agent`: root in privileged containers. `edge`: non-root. | **None** |
+
+**The operator's token (#2463, decided).** Kubernetes lets an account that
+may create pods in a namespace run a pod there as any account of that
+namespace. So the operator's token is worth admin of both namespaces: it can
+run a pod as the gateways' account or the nodes' account, and a privileged
+pod in the worker namespace, which is root on that machine. The decision:
+
+- **Taken: name what can be named (option 2).** ConfigMap updates name the
+  operator's own ConfigMaps, so it cannot update the gateways' root, the
+  identity file or the pod templates. Secrets stay whole: the operator
+  patches and deletes one per node pod, and RBAC cannot name those. list,
+  watch and create stay whole too: the operator's cache lists every kind it
+  reads, and RBAC cannot limit either by name.
+- **Taken: a smaller Role in the worker namespace (option 3).** Only what the
+  operator makes there and the reads its cache needs: no volume claims,
+  Events, leases, status writes or CR writes there.
+- **Taken: say so (option 4).** `docs/.../kubernetes/security.mdx` ("What the
+  operator's token is worth") and `charts/aerolvm/EVIDENCE.md` say what the
+  token is worth and how to guard it, and `aerolvm k8s verify` lists the
+  operator's rights, binding by binding.
+- **Not taken: an admission policy on the pods the operator makes
+  (option 1).** So the pod path above stays open, and options 2 and 3 cut
+  only the operator's direct writes.
 
 ### 15.2 Identity
 

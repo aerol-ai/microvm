@@ -69,6 +69,16 @@ const DefaultWasmWorkerID = 61000
 // files and memory, and whom an escaped workerd would run as.
 const DefaultIsolateJailID = 61001
 
+// DefaultJailerID is the uid and gid the Firecracker jailer runs every VM
+// as when SB_JAILER_UID and SB_JAILER_GID are unset: the next id after the
+// V8 jail's, in the same gap. It was 1000, the first login user on most
+// cloud images (#2460). The installers write a user of their own,
+// sandboxd-jailer, so this is for a node whose settings name none. A VM
+// started under the old default keeps running as 1000 until it stops;
+// every file a new VM reads is given to the jailer's ids when it is
+// staged, so templates and snapshots made under 1000 start under this.
+const DefaultJailerID = 61002
+
 // MaxUnixID is the largest uid or gid a process can have: ids are 32 bits,
 // and 4294967295 is (uid_t)-1, which setresuid and setresgid read as
 // "leave this id as it is". A bigger id would load here and then fail at
@@ -1412,12 +1422,12 @@ type Config struct {
 	// to inside the jail: every VM on the node runs as them. They should
 	// be a system user of its own, sandboxd-jailer, which install.sh
 	// --with-firecracker and Ansible's configure-ops.yml make and write
-	// here. Under the jailer, root (0) is refused here. The 1000/1000
-	// default is kept: the Terraform bootstrap writes it in single, and a
-	// changed start script would replace the node. At start, in single,
-	// sandboxd replaces a user with a login shell or in an admin group
-	// (uid 1000 on many cloud images) with sandboxd-jailer, making it if
-	// needed; in split it refuses such a user
+	// here. Under the jailer, root (0) is refused here. Unset, both are
+	// DefaultJailerID; the Terraform bootstrap still writes 1000/1000 in
+	// single, as a changed start script would replace the node. At start,
+	// in single, sandboxd replaces a user with a login shell or in an
+	// admin group (uid 1000 on many cloud images) with sandboxd-jailer,
+	// making it if needed; in split it refuses such a user
 	// (firecracker.EnsureJailerUser).
 	// SB_JAILER_UID / SB_JAILER_GID.
 	JailerUID int
@@ -3459,8 +3469,8 @@ func load(keyTool bool) (Config, error) {
 		FirecrackerTemplatesDir:      getEnv("SB_FIRECRACKER_TEMPLATES_DIR", "/var/lib/sandboxd/firecracker/templates"),
 		UseJailer:                    getEnvBool("SB_FIRECRACKER_USE_JAILER", true),
 		JailerChrootBase:             getEnv("SB_JAILER_CHROOT_BASE", "/srv/jailer"),
-		JailerUID:                    getEnvInt("SB_JAILER_UID", 1000),
-		JailerGID:                    getEnvInt("SB_JAILER_GID", 1000),
+		JailerUID:                    getEnvInt("SB_JAILER_UID", DefaultJailerID),
+		JailerGID:                    getEnvInt("SB_JAILER_GID", DefaultJailerID),
 		FirecrackerTapBaseCIDR:       getEnv("SB_FIRECRACKER_TAP_BASE_CIDR", "172.16.0.0/20"),
 		FirecrackerTapPoolSize:       getEnvInt("SB_FIRECRACKER_TAP_POOL_SIZE", 256),
 		FirecrackerSkopeoBin:         getEnv("SB_FIRECRACKER_SKOPEO_BIN", "/usr/bin/skopeo"),
@@ -3839,6 +3849,12 @@ func load(keyTool bool) (Config, error) {
 			if cfg.JailerUID == 0 || cfg.JailerGID == 0 {
 				return Config{}, fmt.Errorf("SB_JAILER_UID/SB_JAILER_GID must not be 0, root (got %d/%d): every VM runs as this user; "+
 					"use a system user of its own, such as the sandboxd-jailer user install.sh --with-firecracker makes", cfg.JailerUID, cfg.JailerGID)
+			}
+			// Ids are 32 bits, and (uid_t)-1 means "leave the id": the
+			// jailer's setuid refuses it with EINVAL. Loaded, it would start
+			// sandboxd and fail every VM create.
+			if int64(cfg.JailerUID) > MaxUnixID || int64(cfg.JailerGID) > MaxUnixID {
+				return Config{}, fmt.Errorf("SB_JAILER_UID/SB_JAILER_GID must be at most %d (got %d/%d): no process can have a bigger id, so every VM would fail to start", MaxUnixID, cfg.JailerUID, cfg.JailerGID)
 			}
 		}
 		if cfg.FirecrackerTapBaseCIDR == "" {

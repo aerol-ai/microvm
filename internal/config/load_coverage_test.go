@@ -517,7 +517,7 @@ func TestLoad_ValidationErrors(t *testing.T) {
 				"SB_ENABLE_FIRECRACKER": "true",
 				"SB_JAILER_UID":         "0",
 			},
-			want: "SB_JAILER_UID/SB_JAILER_GID must not be 0, root (got 0/1000)",
+			want: "SB_JAILER_UID/SB_JAILER_GID must not be 0, root (got 0/61002)",
 		},
 		{
 			name: "firecracker under the jailer refuses root's group",
@@ -527,6 +527,23 @@ func TestLoad_ValidationErrors(t *testing.T) {
 				"SB_JAILER_GID":         "0",
 			},
 			want: "SB_JAILER_UID/SB_JAILER_GID must not be 0, root (got 996/0)",
+		},
+		{
+			name: "firecracker under the jailer refuses (uid_t)-1 as its uid",
+			env: map[string]string{
+				"SB_ENABLE_FIRECRACKER": "true",
+				"SB_JAILER_UID":         "4294967295",
+			},
+			want: "SB_JAILER_UID/SB_JAILER_GID must be at most 4294967294 (got 4294967295/61002)",
+		},
+		{
+			name: "firecracker under the jailer refuses a gid past 32 bits",
+			env: map[string]string{
+				"SB_ENABLE_FIRECRACKER": "true",
+				"SB_JAILER_UID":         "996",
+				"SB_JAILER_GID":         "4294967296",
+			},
+			want: "SB_JAILER_UID/SB_JAILER_GID must be at most 4294967294 (got 996/4294967296)",
 		},
 	}
 
@@ -880,21 +897,33 @@ func TestLoad_ComprehensiveEnabledConfig(t *testing.T) {
 	}
 }
 
-// The jailer's ids keep their 1000/1000 default, what a Terraform single
-// node's cluster.env says; sandboxd decides at start whether that is a
-// user of its own (firecracker.EnsureJailerUser). Without the jailer no
-// privilege is dropped and 0 is allowed.
+// Unset, the jailer's ids are DefaultJailerID, 61002 (#2460): no login
+// user's (adduser hands out 1000 to 59999; 1000 was the default before)
+// and none of the other sandbox users'. A Terraform single node's
+// cluster.env still says 1000/1000; sandboxd decides at start whether
+// that is a user of its own (firecracker.EnsureJailerUser). Without the
+// jailer no privilege is dropped and 0 is allowed.
 func TestLoad_JailerIDs(t *testing.T) {
 	t.Setenv("SB_PAT_TOKEN", "operator-pat")
 	t.Setenv("SB_ENABLE_FIRECRACKER", "true")
 	cfg, err := Load()
-	if err != nil || !cfg.UseJailer || cfg.JailerUID != 1000 || cfg.JailerGID != 1000 {
-		t.Fatalf("default: jailer %v %d:%d, err = %v; want the jailer as 1000:1000", cfg.UseJailer, cfg.JailerUID, cfg.JailerGID, err)
+	if err != nil || !cfg.UseJailer || cfg.JailerUID != DefaultJailerID || cfg.JailerGID != DefaultJailerID {
+		t.Fatalf("default: jailer %v %d:%d, err = %v; want the jailer as %d:%d", cfg.UseJailer, cfg.JailerUID, cfg.JailerGID, err, DefaultJailerID, DefaultJailerID)
+	}
+	if id := DefaultJailerID; id <= 60000 || id == DefaultWasmWorkerID || id == DefaultIsolateJailID || id >= 65532 {
+		t.Fatalf("DefaultJailerID %d is a login user's id or another sandbox user's", id)
 	}
 	t.Setenv("SB_JAILER_UID", "996")
 	t.Setenv("SB_JAILER_GID", "996")
 	if cfg, err = Load(); err != nil || cfg.JailerUID != 996 || cfg.JailerGID != 996 {
 		t.Fatalf("set: jailer %d:%d, err = %v", cfg.JailerUID, cfg.JailerGID, err)
+	}
+	// The largest id a process can have loads; one more is refused
+	// (TestLoad_ValidationErrors).
+	t.Setenv("SB_JAILER_UID", "4294967294")
+	t.Setenv("SB_JAILER_GID", "4294967294")
+	if cfg, err = Load(); err != nil || cfg.JailerUID != 4294967294 || cfg.JailerGID != 4294967294 {
+		t.Fatalf("largest ids: jailer %d:%d, err = %v", cfg.JailerUID, cfg.JailerGID, err)
 	}
 	t.Setenv("SB_FIRECRACKER_USE_JAILER", "false")
 	t.Setenv("SB_JAILER_UID", "0")
