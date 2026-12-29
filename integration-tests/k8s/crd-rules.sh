@@ -7,6 +7,9 @@
 # (checkRolePins) must be refused at kubectl apply too. CI runs it on kind
 # after the single-mode install, which installs the chart's CRDs.
 set -euo pipefail
+# Each check pipes an object into admitted or refused: their failed=1 must
+# outlive the pipe, so its last command runs in this shell, not a subshell.
+shopt -s lastpipe
 
 cluster="${AEROL_KIND_CLUSTER:-aerolvm}"
 namespace="${AEROL_NAMESPACE:-aerolvm}"
@@ -36,6 +39,8 @@ chart() {
     --set 'cluster.workerPools[0].name=g' \
     --set 'cluster.workerPools[0].machine.cpu=8' \
     --set 'cluster.workerPools[0].machine.memoryGiB=32' \
+    --set 'cluster.workerPools[0].minWorkers=1' \
+    --set 'cluster.workerPools[0].maxWorkers=2' \
     "$@" --show-only templates/cluster.yaml
 }
 
