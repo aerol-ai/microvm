@@ -611,6 +611,10 @@ func TestRolloutCommandsNeedTheLeader(t *testing.T) {
 	if _, err := c.TransferLeadership(context.Background(), ""); !errors.Is(err, ErrNotLeader) {
 		t.Fatalf("transfer on a non-leader = %v", err)
 	}
+	// A nil cluster runs no raft, so it has no leadership to hand over.
+	if _, err := (*Cluster)(nil).TransferLeadership(context.Background(), "b"); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("transfer on a nil cluster = %v", err)
+	}
 	if (&RolloutError{Body: upgradewire.ErrorResponse{Error: "e"}}).Error() != "e" {
 		t.Fatal("error text")
 	}
