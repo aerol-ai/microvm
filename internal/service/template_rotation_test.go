@@ -36,25 +36,24 @@ func (f *fakeRotationStore) ListTemplatesReadyBefore(_ context.Context, cutoff t
 	return out, nil
 }
 
-// fakeRotationMarker satisfies rotationMarker. Captures every ID +
-// reason it's asked to mark so the test can assert ordering and exact
-// arguments.
+// fakeRotationMarker satisfies rotationMarker. Captures every ID it's
+// asked to queue so the test can assert ordering; refuse makes it report
+// each one not queued.
 type fakeRotationMarker struct {
-	mu        sync.Mutex
-	calls     []rotationMarkCall
-	returnErr error
+	mu     sync.Mutex
+	calls  []rotationMarkCall
+	refuse bool
 }
 
 type rotationMarkCall struct {
-	ID     string
-	Reason string
+	ID string
 }
 
-func (f *fakeRotationMarker) MarkSnapshotCorrupt(_ context.Context, id, reason string) error {
+func (f *fakeRotationMarker) QueueTemplateRotation(id string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, rotationMarkCall{ID: id, Reason: reason})
-	return f.returnErr
+	f.calls = append(f.calls, rotationMarkCall{ID: id})
+	return !f.refuse
 }
 
 func newTestRotationReconciler(t *testing.T, cfg TemplateRotationConfig, store TemplateRotationStore, marker rotationMarker) *TemplateRotationReconciler {
@@ -107,14 +106,13 @@ func TestTemplateRotation_RejectsNilDepsWhenEnabled(t *testing.T) {
 }
 
 // TestTemplateRotation_MarksEachStaleRow proves the happy path: every
-// candidate returned by the store flows through MarkSnapshotCorrupt
-// exactly once, with reason="rotation". This is the contract operators
-// rely on to grep audit logs for rotation-driven rebuilds.
+// candidate returned by the store is queued exactly once, in the store's
+// order.
 func TestTemplateRotation_MarksEachStaleRow(t *testing.T) {
 	store := &fakeRotationStore{
 		candidates: []*templateRotationCandidate{
-			{ID: "tpl-a", ReadyAt: time.Now().Add(-40 * 24 * time.Hour)},
-			{ID: "tpl-b", ReadyAt: time.Now().Add(-31 * 24 * time.Hour)},
+			{ID: "tpl-a", SavedAt: time.Now().Add(-40 * 24 * time.Hour)},
+			{ID: "tpl-b", SavedAt: time.Now().Add(-31 * 24 * time.Hour)},
 		},
 	}
 	marker := &fakeRotationMarker{}
@@ -129,21 +127,14 @@ func TestTemplateRotation_MarksEachStaleRow(t *testing.T) {
 	if stats.Scanned != 2 || stats.Marked != 2 || stats.Skipped != 0 {
 		t.Errorf("stats = %+v, want {Scanned:2 Marked:2 Skipped:0}", stats)
 	}
-	if len(marker.calls) != 2 {
-		t.Fatalf("marker.calls = %d, want 2", len(marker.calls))
-	}
-	for _, c := range marker.calls {
-		if c.Reason != "rotation" {
-			t.Errorf("MarkSnapshotCorrupt reason = %q, want %q", c.Reason, "rotation")
-		}
+	if len(marker.calls) != 2 || marker.calls[0].ID != "tpl-a" || marker.calls[1].ID != "tpl-b" {
+		t.Fatalf("marker.calls = %+v, want tpl-a then tpl-b", marker.calls)
 	}
 }
 
 // TestTemplateRotation_EmptyCandidateListIsFastNoop pins the
-// steady-state behaviour: a tick with no stale rows must not call
-// MarkSnapshotCorrupt at all. Otherwise an operator who set a too-large
-// MaxAge would still pay one marker call per tick, eventually flipping
-// every template unhealthy for no good reason.
+// steady-state behaviour: a tick with no stale rows must not queue
+// anything.
 func TestTemplateRotation_EmptyCandidateListIsFastNoop(t *testing.T) {
 	store := &fakeRotationStore{candidates: nil}
 	marker := &fakeRotationMarker{}
@@ -163,15 +154,13 @@ func TestTemplateRotation_EmptyCandidateListIsFastNoop(t *testing.T) {
 }
 
 // TestTemplateRotation_PerRowFailureSkippedNotAborted proves the
-// resilience contract: a mark failure on one row must not stop the
-// reconciler from trying the next. Without this, a single bad row
-// (e.g. store row deleted between scan and mark) could starve rotation
-// for every other stale template in the same tick.
+// resilience contract: a row that is not queued (already queued, held
+// off after a failed save) must not stop the reconciler from trying the
+// next, or one such row could starve rotation for every other stale
+// template in the same tick.
 func TestTemplateRotation_PerRowFailureSkippedNotAborted(t *testing.T) {
-	// We use a marker whose Mark returns an error on EVERY call —
-	// the reconciler should record Skipped for each, scan to the end,
-	// and return successfully (the per-row error is logged, not
-	// returned).
+	// A marker that queues nothing: the reconciler should record Skipped
+	// for each, scan to the end, and return successfully.
 	store := &fakeRotationStore{
 		candidates: []*templateRotationCandidate{
 			{ID: "tpl-a"},
@@ -179,7 +168,7 @@ func TestTemplateRotation_PerRowFailureSkippedNotAborted(t *testing.T) {
 			{ID: "tpl-c"},
 		},
 	}
-	marker := &fakeRotationMarker{returnErr: errors.New("simulated mark failure")}
+	marker := &fakeRotationMarker{refuse: true}
 	r := newTestRotationReconciler(t,
 		TemplateRotationConfig{Interval: time.Hour, MaxAge: time.Hour},
 		store, marker)
@@ -253,7 +242,7 @@ func TestTemplateRotation_RunOnceEdgeBranches(t *testing.T) {
 			candidates: []*templateRotationCandidate{
 				nil,
 				{ID: ""},
-				{ID: "tpl-ok", ReadyAt: time.Now().Add(-31 * 24 * time.Hour)},
+				{ID: "tpl-ok", SavedAt: time.Now().Add(-31 * 24 * time.Hour)},
 			},
 		}
 		marker := &fakeRotationMarker{}
@@ -277,7 +266,7 @@ func TestTemplateRotation_RunOnceEdgeBranches(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		store := &fakeRotationStore{
-			candidates: []*templateRotationCandidate{{ID: "tpl-a", ReadyAt: time.Now().Add(-31 * 24 * time.Hour)}},
+			candidates: []*templateRotationCandidate{{ID: "tpl-a", SavedAt: time.Now().Add(-31 * 24 * time.Hour)}},
 		}
 		marker := &fakeRotationMarker{}
 		r := newTestRotationReconciler(t,
