@@ -87,6 +87,7 @@ module "aerolvm" {
   bundle_bucket_force_destroy          = var.bundle_bucket_force_destroy
   caddy_certs_bucket_force_destroy     = var.caddy_certs_bucket_force_destroy
   seed_wait_max_seconds                = var.seed_wait_max_seconds
+  sign_node_role                       = var.sign_node_role
   caddy_shared_cert_storage            = var.caddy_shared_cert_storage
   one_line_join                        = var.one_line_join
 }

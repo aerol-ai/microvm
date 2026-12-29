@@ -1083,6 +1083,19 @@ variable "seed_wait_max_seconds" {
   default     = 1800
 }
 
+# Off by default because it changes the seed's user data, and
+# user_data_replace_on_change then replaces the seed and, through
+# replace_triggered_by, every joiner. The signer runs only while the cluster
+# is first built, so a running cluster gains nothing from turning it on.
+variable "sign_node_role" {
+  description = "With one_line_join = false: the seed's CSR signer stamps each joiner's join role in its certificate (DNS:role:<role>), so the cluster can set SB_CLUSTER_RAFT_REQUIRE_ROLE. Set it for a NEW cluster. Never turn it on for a running cluster: it changes the seed's user data, which replaces the seed and every node. No effect with one_line_join = true, whose certificates already name the role."
+  type        = bool
+  default     = false
+  # A root that passes null gets the default, not a null the template can't
+  # branch on.
+  nullable = false
+}
+
 variable "caddy_shared_cert_storage" {
   description = <<-EOT
     Shared S3-backed Caddy cert storage. Every ingress node keeps its

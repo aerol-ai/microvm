@@ -107,6 +107,7 @@ locals {
     checksums_url = "x"
     joiner_role_unique_id = "x"
     seed_wait_max_seconds = 30
+    sign_node_role = false
     otel_metrics_enabled = false
     otel_metrics_endpoint = false
     otel_metrics_interval = false
