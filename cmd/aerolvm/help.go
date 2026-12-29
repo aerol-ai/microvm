@@ -736,7 +736,9 @@ prints <kind> "<name>" deleted. One that is already gone counts as deleted
              failover, or else marked lost, and its ID is denied: other
              nodes refuse its calls and its gossip until it joins again as
              a new node. Drain it first; deleting a live node that still
-             owns sandboxes needs --force. Needs an admin.
+             owns sandboxes needs --force. With --force, a node the
+             cluster has no record of is denied too, such as one deleted
+             after the backup a restore came from. Needs an admin.
 
 Examples:
   aerolvm delete sb build-box
