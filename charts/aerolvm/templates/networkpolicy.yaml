@@ -1,11 +1,18 @@
 {{- $podMode := eq (include "aerolvm.installMode" .) "pod" }}
+{{- /* A shared operator's release (cluster.operator.scope: cluster) has no cell: only the operator's own policy. */}}
+{{- $shared := include "aerolvm.sharedOperator" . }}
+{{- /* A trial cell that a shared operator runs (cluster.operator.enabled
+false) has no workers in this Kubernetes cluster: its operator makes none.
+And every such cell is a release of the same name, so a worker policy, in
+the one worker namespace, would be made by each of them. */}}
+{{- $hosted := and (eq .Values.mode "cluster") (not (include "aerolvm.operatorEnabled" .)) }}
 {{- if .Values.networkPolicy.enabled }}
 {{- /* Pod mode: the sandboxes' policy is on the sandbox namespace
 (podmode.yaml), and the worker has no egress policy: it must reach the API
 server, whose address the chart cannot know. In cluster mode the policies
 around the servers, gateways, operator and workers below hold in pod mode
 too (M4 PR 10). */}}
-{{- if not $podMode }}
+{{- if and (not $podMode) (not $shared) (not $hosted) }}
 # What the worker pod may reach (plans/kubernetes-v2-architecture.md C24).
 # Sandbox traffic leaves with the pod's address, so the bank's rules cannot
 # tell it from AerolVM's own; this is the outer wall, around AerolVM's own
@@ -80,6 +87,8 @@ spec:
     {{- end }}
 {{- end }}
 {{- if eq .Values.mode "cluster" }}
+{{- if not $shared }}
+{{- if not $hosted }}
 ---
 # Who may reach a worker pod in cluster mode (plans/kubernetes-v2-
 # architecture.md §8.7, wall 3): the gateways and servers, other workers,
@@ -140,6 +149,7 @@ spec:
         - { protocol: UDP, port: 53 }
         - { protocol: TCP, port: 53 }
     {{- end }}
+{{- end }}
 ---
 # Who may reach the servers in cluster mode (§15.3): this install's own
 # pods (other servers, the gateways, the operator, the workers) and
@@ -161,6 +171,20 @@ spec:
   ingress:
     - from:
         {{- include "aerolvm.installPeers" . | nindent 8 }}
+    {{- if not (include "aerolvm.operatorEnabled" .) }}
+    # A trial cell: the shared operator that runs it, in another namespace
+    # (cluster.operator.sharedNamespace), calls the servers' API.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.cluster.operator.sharedNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aerolvm
+              app.kubernetes.io/component: operator
+      ports:
+        - { protocol: TCP, port: 21212 }
+    {{- end }}
     {{- if .Values.monitoring.enabled }}
     - from:
         - namespaceSelector:
@@ -207,6 +231,8 @@ spec:
         {{- end }}
     - from:
         {{- include "aerolvm.installPeers" . | nindent 8 }}
+{{- end }}
+{{- if include "aerolvm.operatorEnabled" . }}
 ---
 # The operator: the API server calls its webhook (the API server has no pod
 # address to name, so the port is open), Prometheus reads its metrics.
@@ -234,5 +260,6 @@ spec:
       ports:
         - { protocol: TCP, port: 8080 }
     {{- end }}
+{{- end }}
 {{- end }}
 {{- end }}

@@ -1275,6 +1275,39 @@ cluster:
     #     dataPlane: ["sha256:9c0e…"]
     rolePins: {}
   operator:
+    # Off: a trial cell that the shared operator of its Kubernetes cluster
+    # runs (scope: cluster, below). The release then installs the cell
+    # alone: its AerolCluster, Secrets, pod templates and network policies.
+    # No operator, no CRD-upgrade Job, and nothing in the worker namespace
+    # or cluster-wide (worker namespace, policies, PriorityClass), which
+    # every trial release would make again. Only for a control-only
+    # trial (cluster.orchestrator.controlOnly.trial), and it needs
+    # sharedNamespace.
+    enabled: true
+    # With enabled false: the namespace the shared operator runs in. With
+    # networkPolicy on, the servers let its pods in.
+    sharedNamespace: ""
+    # namespace: the operator runs this release's cell (the default).
+    # cluster: one shared operator for every trial cell in this Kubernetes
+    # cluster. It watches every namespace and runs control-only trial
+    # cells only. It holds rights over pods, Secrets, Services, ConfigMaps
+    # and volume claims in every namespace, so run it only in a Kubernetes
+    # cluster that holds trial cells and nothing else. This release
+    # installs the operator alone, with no cell. Install each trial cell
+    # with enabled false, as release cellRelease, in a namespace of its
+    # own labeled aerolvm.io/trial-cell=true (the webhooks match that
+    # label).
+    scope: namespace
+    # scope cluster: the release name every trial cell is installed as.
+    # The operator reads a cell's pod templates as
+    # <cellRelease>-pod-templates in the cell's namespace.
+    cellRelease: trial
+    # scope cluster: how many cells the operator works on at once, and how
+    # often it looks at a cell again when nothing changed. Each wait is up
+    # to a fifth longer, at random, so the cells do not all come round at
+    # once.
+    clusterConcurrency: 4
+    clusterResync: 30s
     replicas: 2
     # Helm installs the CRDs on the first install only. On: a short Job
     # before each `helm upgrade` updates AerolVM's two CRDs to this chart's

@@ -2,6 +2,34 @@
 {{- $name := include "aerolvm.name" . }}
 {{- $op := printf "%s-operator" $name }}
 {{- $workerNS := .Values.cluster.workerNamespace }}
+{{- $opv := .Values.cluster.operator | default dict }}
+{{- $shared := include "aerolvm.sharedOperator" . }}
+{{- $trialNS := dict (include "aerolvm.trialCellLabel" .) "true" }}
+{{- if not (include "aerolvm.operatorEnabled" .) }}
+{{- /* A trial cell that the shared operator of its Kubernetes cluster runs:
+no operator of its own here (#1900, Phase 6 item 6). */}}
+{{- $co := .Values.cluster.orchestrator.controlOnly | default dict }}
+{{- if $shared }}
+{{- fail "cluster.operator.enabled false is a trial cell that a shared operator runs, and scope cluster is the shared operator itself: set one or the other" }}
+{{- end }}
+{{- if not (and $co.enabled $co.trial) }}
+{{- fail "cluster.operator.enabled false is only for a control-only trial cell (cluster.orchestrator.controlOnly.trial): a shared operator runs no other cell" }}
+{{- end }}
+{{- if not $opv.sharedNamespace }}
+{{- fail "cluster.operator.enabled false needs cluster.operator.sharedNamespace: the namespace of the shared operator that runs this cell" }}
+{{- end }}
+{{- else }}
+{{- if $shared }}
+{{- if eq (include "aerolvm.installMode" .) "pod" }}
+{{- fail "cluster.operator.scope cluster runs control-only trial cells only, which have no workers: install.mode pod needs an operator of the cell's own" }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,51}[a-z0-9])?$" (toString ($opv.cellRelease | default ""))) }}
+{{- fail "cluster.operator.cellRelease must be the Helm release name of the trial cells: 1 to 53 of a-z, 0-9 and -, starting and ending with a letter or digit" }}
+{{- end }}
+{{- if lt (int64 ($opv.clusterConcurrency | default 0)) 1 }}
+{{- fail "cluster.operator.clusterConcurrency must be 1 or more" }}
+{{- end }}
+{{- end }}
 # The operator (plans/kubernetes-v2-architecture.md §7.4). Two replicas,
 # one leader. Its rights, all below:
 # - In its own namespace: every verb on pods, Secrets, Services and volume
@@ -25,6 +53,14 @@
 # and update the signer Secret and the root ConfigMap, by name
 # (gateway-signer.yaml), and a pod-mode worker makes sandbox pods
 # (podmode.yaml).
+{{- /* A shared operator (cluster.operator.scope: cluster) runs every trial
+cell in this Kubernetes cluster, each in a namespace of its own, and
+namespaces come and go. So its rights over the cells are cluster-wide (the
+-cells ClusterRole below): the rights above in its own namespace, in every
+namespace, with ConfigMap updates not limited by name (each cell names its
+own). Its own namespace holds only its leader lease. It has no worker
+namespace, no pod mode and no gateways. Run it only in a Kubernetes cluster
+that holds trial cells and nothing else. */}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -71,6 +107,72 @@ metadata:
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $op }} }
 subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ .Release.Namespace }} }
+{{- if $shared }}
+---
+# A shared operator's rights over the trial cells, in every namespace:
+# Kubernetes cannot limit a ClusterRole to some namespaces, and a new
+# trial's namespace must work with no change here. What a cell's own
+# operator holds in its namespace, with ConfigMap updates not limited by
+# name (each cell names its own). No Jobs, Certificates or port-forward:
+# a shared operator runs no remote cell, no external-CA cell and no
+# enterprise cell.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $op }}-cells
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods, secrets, services, persistentvolumeclaims]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch, create, update]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [aerolvm.io]
+    resources: [aerolclusters, aerolnodes]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [aerolvm.io]
+    resources: [aerolclusters/status, aerolnodes/status]
+    verbs: [get, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $op }}-cells
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $op }}-cells }
+subjects:
+  - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ .Release.Namespace }} }
+---
+# Its own namespace: its leader lease only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $op }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $op }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }} }
+subjects:
+  - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ .Release.Namespace }} }
+{{- end }}
 ---
 # The API server's own Service and addresses, which no sandbox may reach
 # (C24): these two objects in default, read only.
@@ -101,6 +203,7 @@ metadata:
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }}-api-server }
 subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ .Release.Namespace }} }
+{{- if not $shared }}
 {{- $cl := .Values.cluster.name }}
 {{- range $ns := list .Release.Namespace $workerNS | uniq }}
 {{- $release := eq $ns $.Release.Namespace }}
@@ -273,6 +376,7 @@ subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ $.Release.Namespace }} }
 {{- end }}
 {{- end }}
+{{- end }}
 {{- if eq (include "aerolvm.installMode" .) "pod" }}
 ---
 # Pod mode (M4 PR 10): in the sandbox namespace the operator publishes the
@@ -358,8 +462,17 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --namespace={{ .Release.Namespace }}
+            {{- if $shared }}
+            # A shared operator: every trial cell in this Kubernetes
+            # cluster, each read in its own namespace, and no other cell.
+            - --watch-all-namespaces
+            - --cluster-concurrency={{ $opv.clusterConcurrency }}
+            - --cluster-resync={{ $opv.clusterResync | default "30s" }}
+            - --pod-templates={{ $opv.cellRelease | trunc 50 | trimSuffix "-" }}-pod-templates
+            {{- else }}
             - --worker-namespace={{ $workerNS }}
             - --pod-templates={{ $name }}-pod-templates
+            {{- end }}
             - --service-account={{ $op }}
             # Where a new pod's setup asks for its join token (§15.2).
             - --join-url=https://{{ $op }}.{{ .Release.Namespace }}.svc/v1/join-token
@@ -508,7 +621,11 @@ webhooks:
         scope: Namespaced
     namespaceSelector:
       matchLabels:
+        {{- if $shared }}
+        {{- toYaml $trialNS | nindent 8 }}
+        {{- else }}
         kubernetes.io/metadata.name: {{ $workerNS }}
+        {{- end }}
     objectSelector:
       matchLabels:
         app.kubernetes.io/name: aerolvm
@@ -538,7 +655,11 @@ webhooks:
         scope: Namespaced
     namespaceSelector:
       matchLabels:
+        {{- if $shared }}
+        {{- toYaml $trialNS | nindent 8 }}
+        {{- else }}
         kubernetes.io/metadata.name: {{ $workerNS }}
+        {{- end }}
 ---
 # A new AerolCluster whose names would give a gateway or a worker a gossip
 # record over its 512-byte limit, or a server one whose first cut-down copy
@@ -575,7 +696,12 @@ webhooks:
         scope: Namespaced
     namespaceSelector:
       matchLabels:
+        {{- if $shared }}
+        {{- toYaml $trialNS | nindent 8 }}
+        {{- else }}
         kubernetes.io/metadata.name: {{ .Release.Namespace }}
+        {{- end }}
+{{- if not $shared }}
 ---
 # Worker pods refuse every voluntary eviction (plans/kubernetes-v2-architecture.md
 # §10.6). kubectl drain, an EKS managed node group update, Karpenter and the
@@ -603,4 +729,6 @@ spec:
       app.kubernetes.io/name: aerolvm
       app.kubernetes.io/component: worker
       aerolvm.io/cluster: {{ .Values.cluster.name }}
+{{- end }}
+{{- end }}
 {{- end }}

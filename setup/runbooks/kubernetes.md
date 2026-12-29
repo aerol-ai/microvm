@@ -2322,6 +2322,7 @@ The other alerts the plan names wait on work still being built: see
 | The link to the cell is down | [AerolVMCellUnreachable](#aerolvmcellunreachable) |
 | The cell lost quorum (`recover-quorum`) | [lost-quorum-recovery.md](lost-quorum-recovery.md#a-remote-install-byoc) |
 | The cell was restored from a backup | [backup-restore.md](backup-restore.md#after-a-control-cell-restore-re-apply-revocations) |
+| Many trials share one operator | [One operator for all trial cells](#one-operator-for-all-trial-cells) |
 | A trial becomes paid | [Trial to paid](#trial-to-paid) |
 | A trial's caps change, or its restart waits | [Change a trial's caps](#change-a-trials-caps) |
 | The cell's link, edge or fleet settings change, or its shared-ring switch | [Change the link, edge or fleet settings](#change-the-link-edge-or-fleet-settings) |
@@ -2331,6 +2332,52 @@ The other alerts the plan names wait on work still being built: see
 | The data plane needs a new enrollment credential | [byoc-fleet-tickets.md](byoc-fleet-tickets.md#re-enroll-a-data-plane) |
 | The enrollment credential leaked | [byoc-fleet-tickets.md](byoc-fleet-tickets.md#the-enrollment-credential-leaked) |
 | You turned off the KMS key | [SandboxdKeyRevoked](#sandboxdkeyrevoked) |
+
+### One operator for all trial cells
+
+Preview. Each install runs its own operator: two pods. A trial runs one
+server, so its operator would cost more than the trial itself. Instead,
+put the trial cells of a region in a Kubernetes cluster of their own,
+with one shared operator for all of them (plans/managed-sandbox-plane.md
+Phase 6 item 6).
+
+1. Install the shared operator once, in a namespace of its own, with
+   `cluster.operator.scope: cluster`. That release has no cell. The
+   operator watches every namespace. It holds rights over pods, Secrets,
+   Services, ConfigMaps and volume claims in all of them. **So that
+   Kubernetes cluster holds trial cells and nothing else.**
+2. Install each trial cell in a new namespace. Label the namespace
+   `aerolvm.io/trial-cell=true` before the install: the shared
+   operator's webhooks check pods only there. Install the cell as release
+   `cluster.operator.cellRelease` (`trial` by default), with
+   `cluster.operator.enabled: false`,
+   `cluster.operator.sharedNamespace: <the operator's namespace>` and
+   `cluster.orchestrator.controlOnly.trial` set. The release has only the
+   cell: no operator, no CRD-upgrade Job, no worker namespace.
+
+The operator picks up a new cell without a restart. It refuses a cell
+that is not a control-only trial: the cell's `AerolCluster` shows the
+`Refused` condition with reason `NotATrial`, and the operator makes
+nothing for it. Its pods keep running.
+
+**Upgrades.** Upgrade the shared operator on its own, before the trial
+cells' wave. It runs cells of its own release and of the release before;
+`integration-tests/k8s/trial-cells.sh` checks both. The CRD-upgrade Job
+runs with the operator's release only.
+
+**If the shared operator is down,** the trial servers keep running: the
+operator is not on the request path. But a lost server pod is not made
+again until the operator is back. Two copies with a leader cover one
+failure.
+
+**Size.** `clusterConcurrency` (4) is how many cells the operator works
+on at once. Each cell comes round again every `clusterResync` (30 s) plus
+up to a fifth, at random. The operator caches only Secrets labeled
+`app.kubernetes.io/name=aerolvm`. It reads any other Secret from the API
+server, and counts those reads in
+`aerolvm_operator_secret_reads_past_cache_total`. A steady cell reads
+none. A rate that keeps growing means a cell's Secret lacks the label.
+MEASURED-SIZE
 
 ### Trial to paid
 

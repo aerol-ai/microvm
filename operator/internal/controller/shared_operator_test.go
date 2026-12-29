@@ -481,3 +481,49 @@ func TestPullRejectsByNamespace(t *testing.T) {
 		t.Fatalf("counts after trial-a's node went: %v", g.r.rejects.m)
 	}
 }
+
+// One shared operator runs cells of two releases side by side: it is
+// upgraded on its own, before the cell waves (plan Phase 6 item 6). Each
+// cell's server runs its own cell's version, from its own cell's pod
+// templates: the previous release's chart wrote the one, this release's
+// the other.
+func TestSharedOperatorRunsTwoReleases(t *testing.T) {
+	ctx := context.Background()
+	prev, cur := trialIn("trial-prev"), trialIn("trial-cur")
+	prev.Spec.Version, cur.Spec.Version = "v0.8.0", "v0.8.1"
+	prevTpl := templatesIn(t, "trial-prev")
+	for role, tpl := range prevTpl.Data {
+		marked := strings.Replace(tpl, `t: "1"`, `t: previous`, 1)
+		if marked == tpl {
+			t.Fatalf("no label to mark in the %s template", role)
+		}
+		prevTpl.Data[role] = marked
+	}
+	r, api, cl := sharedClusterRig(t, prev, cur, prevTpl, templatesIn(t, "trial-cur"))
+	for _, o := range apiServerObjects() {
+		if err := cl.Create(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nr := &NodeReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), API: api.factory,
+		TrialsOnly: true, Templates: "aerolvm-pod-templates", Now: time.Now, JoinURL: testJoinURL, JoinCA: func() ([]byte, error) { return testJoinCA, nil }}
+	for _, tc := range []struct{ ns, version, mark string }{{"trial-prev", "v0.8.0", "previous"}, {"trial-cur", "v0.8.1", "1"}} {
+		reconcileIn(t, r, tc.ns)
+		_, c := reconcileIn(t, r, tc.ns)
+		if c.Status.Phase == "Refused" {
+			t.Fatalf("%s refused: %+v", tc.ns, c.Status.Conditions)
+		}
+		key := types.NamespacedName{Namespace: tc.ns, Name: "prod-server-0"}
+		if _, err := nr.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		var p corev1.Pod
+		if err := cl.Get(ctx, key, &p); err != nil {
+			t.Fatalf("%s: no server pod: %v", tc.ns, err)
+		}
+		agent := p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)]
+		if !strings.HasSuffix(agent.Image, ":"+tc.version) || p.Labels["t"] != tc.mark {
+			t.Errorf("%s's server: image %s, template mark %q; want %s from its own templates (%q)", tc.ns, agent.Image, p.Labels["t"], tc.version, tc.mark)
+		}
+	}
+}
