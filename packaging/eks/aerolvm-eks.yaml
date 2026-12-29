@@ -38,7 +38,7 @@ Metadata:
       - Label: { default: Firecracker VMs with nested virtualization (optional) }
         Parameters: [NestedVirtSandboxes]
       - Label: { default: Managed by Aerol (only from the Aerol console) }
-        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken]
+        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken, Domain, AcmeDnsHost, SandboxCloudIdentity]
     ParameterLabels:
       Zones: { default: Three Availability Zones }
       AerolvmVersion: { default: AerolVM version }
@@ -58,6 +58,9 @@ Metadata:
       LinkEndpoints: { default: Orchestrator link addresses }
       EnrollUrl: { default: Enrollment address }
       EnrollmentToken: { default: Enrollment token (paste it from the Aerol console) }
+      Domain: { default: The cell's public name }
+      AcmeDnsHost: { default: The acme-dns server for its certificate }
+      SandboxCloudIdentity: { default: "AWS roles for sandboxes, with no stored keys" }
 
 Parameters:
   Zones:
@@ -234,6 +237,43 @@ Parameters:
       Paste it from the Aerol console, which shows it once. The launch link
       does not carry it, so it never sits in a URL. It works until the cell
       first links, and is useless after that.
+  # The cell's public edge: the name its gateways serve (edge.domain, under
+  # a zone Aerol runs: edge.records aerol), and the acme-dns server that
+  # proves the name for its certificate (edge.acmeDNS.host). The launch
+  # link fills both in, and the enrollment trade must name the same domain
+  # (the operator refuses another). Without a Domain the cell has no public
+  # load balancer: its gateways then serve the API in plain HTTP, which
+  # must not face the internet. Both are fixed once the stack is made.
+  Domain:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$'
+    ConstraintDescription: must be a DNS name in lower case, such as cell-1.edge.example, or empty.
+    Description: >-
+      Managed by Aerol only. The cell's public name, such as
+      cell-1.edge.example. The launch link fills it in. Empty: the cell has
+      no public edge.
+  AcmeDnsHost:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^https://[^/\s?#@]+/?$'
+    Description: >-
+      Managed by Aerol only. The acme-dns server that proves the cell's name
+      for its certificate, such as https://acme.edge.example. The launch
+      link fills it in with Domain.
+  # Sandboxes' cloud identity (cloudIdentity.issuerURL): the cell signs a
+  # short-lived token for each sandbox, and AWS STS accepts it through the
+  # IAM OIDC provider the stack makes for https://<Domain>, whose gateways
+  # serve the public keys. A role that trusts the provider says which
+  # sandboxes may take it; the stack makes no such role.
+  SandboxCloudIdentity:
+    Type: String
+    Default: Enabled
+    AllowedValues: [Enabled, Disabled]
+    Description: >-
+      Managed mode with a Domain only. Enabled lets sandboxes take AWS roles
+      you make for them, with no stored keys: the stack registers the cell's
+      issuer (https://<Domain>) with IAM. Disabled makes no issuer.
 
 Rules:
   OneFirecrackerBackend:
@@ -253,6 +293,10 @@ Conditions:
   Managed: !Not [!Equals [!Ref ApiUrl, ""]]
   NotManaged: !Equals [!Ref ApiUrl, ""]
   HasEnrollmentToken: !Not [!Equals [!Ref EnrollmentToken, ""]]
+  # The public edge, and with it the load balancer and the sandboxes' issuer.
+  HasEdge: !And [!Condition Managed, !Not [!Equals [!Ref Domain, ""]]]
+  CloudIdentity: !And [!Condition HasEdge, !Equals [!Ref SandboxCloudIdentity, Enabled]]
+  ManagedWithoutEdge: !And [!Condition Managed, !Equals [!Ref Domain, ""]]
   NitroPoolForType: !Equals [!Ref NitroMemoryPoolGiB, "0"]
 
 # The worker pod is sized from the machine (operator/internal/controller
@@ -843,6 +887,34 @@ Resources:
                 ]
               }
           - !Ref AWS::NoValue
+        # The edge only: on delete, remove a load balancer and target group
+        # the controller left, and only one tagged for this cluster.
+        - !If
+          - HasEdge
+          - PolicyName: aerolvm-installer-edge
+            PolicyDocument: !Sub |
+              {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Sid": "FindTheEdgesLeftovers",
+                    "Effect": "Allow",
+                    "Action": ["tag:GetResources", "elasticloadbalancing:DescribeLoadBalancers"],
+                    "Resource": "*"
+                  },
+                  {
+                    "Sid": "RemoveOnlyThisClustersLoadBalancers",
+                    "Effect": "Allow",
+                    "Action": ["elasticloadbalancing:DeleteLoadBalancer", "elasticloadbalancing:DeleteTargetGroup"],
+                    "Resource": [
+                      "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/*",
+                      "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*"
+                    ],
+                    "Condition": { "StringEquals": { "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}" } }
+                  }
+                ]
+              }
+          - !Ref AWS::NoValue
 
   # The helper Lambda starts the installer and runs the network clean-up.
   HelperRole:
@@ -972,6 +1044,314 @@ Resources:
       Namespace: kube-system
       ServiceAccount: karpenter
       RoleArn: !GetAtt KarpenterRole.Arn
+
+  # The gateways' load balancer (lb_controller), only with the edge: the AWS
+  # Load Balancer Controller, through EKS Pod Identity. The policy is the
+  # controller's own at v3.8.0 (docs/install/iam_policy.json in
+  # kubernetes-sigs/aws-load-balancer-controller), narrowed: every write the
+  # controller limits to resources tagged for a cluster is limited to this
+  # cluster's tag, the ARNs are this partition's, region's and account's,
+  # and its ingress rules go only on this account's security groups
+  # (TestEKSStackLoadBalancerControllerPolicy).
+  LoadBalancerControllerRole:
+    Type: AWS::IAM::Role
+    Condition: HasEdge
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: aws-load-balancer-controller
+          PolicyDocument: !Sub |
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "iam:CreateServiceLinkedRole"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "iam:AWSServiceName": "elasticloadbalancing.amazonaws.com"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:CreateSecret"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:elasticloadbalancing-nlb*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:DescribeAccountAttributes",
+                    "ec2:DescribeAddresses",
+                    "ec2:DescribeAvailabilityZones",
+                    "ec2:DescribeInternetGateways",
+                    "ec2:DescribeVpcs",
+                    "ec2:DescribeVpcPeeringConnections",
+                    "ec2:DescribeSubnets",
+                    "ec2:DescribeSecurityGroups",
+                    "ec2:DescribeInstances",
+                    "ec2:DescribeNetworkInterfaces",
+                    "ec2:DescribeTags",
+                    "ec2:GetCoipPoolUsage",
+                    "ec2:DescribeCoipPools",
+                    "ec2:GetSecurityGroupsForVpc",
+                    "ec2:ValidateSecurityGroupQuotasForInterface",
+                    "ec2:DescribeIpamPools",
+                    "ec2:DescribeRouteTables",
+                    "elasticloadbalancing:DescribeLoadBalancers",
+                    "elasticloadbalancing:DescribeLoadBalancerAttributes",
+                    "elasticloadbalancing:DescribeListeners",
+                    "elasticloadbalancing:DescribeListenerCertificates",
+                    "elasticloadbalancing:DescribeSSLPolicies",
+                    "elasticloadbalancing:DescribeRules",
+                    "elasticloadbalancing:DescribeTargetGroups",
+                    "elasticloadbalancing:DescribeTargetGroupAttributes",
+                    "elasticloadbalancing:DescribeTargetHealth",
+                    "elasticloadbalancing:DescribeTags",
+                    "elasticloadbalancing:DescribeTrustStores",
+                    "elasticloadbalancing:DescribeListenerAttributes",
+                    "elasticloadbalancing:DescribeCapacityReservation"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "cognito-idp:DescribeUserPoolClient",
+                    "acm:ListCertificates",
+                    "acm:DescribeCertificate",
+                    "iam:ListServerCertificates",
+                    "iam:GetServerCertificate",
+                    "waf-regional:GetWebACL",
+                    "waf-regional:GetWebACLForResource",
+                    "waf-regional:AssociateWebACL",
+                    "waf-regional:DisassociateWebACL",
+                    "wafv2:GetWebACL",
+                    "wafv2:GetWebACLForResource",
+                    "wafv2:AssociateWebACL",
+                    "wafv2:DisassociateWebACL",
+                    "shield:GetSubscriptionState",
+                    "shield:DescribeProtection",
+                    "shield:CreateProtection",
+                    "shield:DeleteProtection"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:AuthorizeSecurityGroupIngress",
+                    "ec2:RevokeSecurityGroupIngress"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:CreateSecurityGroup"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:CreateTags"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "ec2:CreateAction": "CreateSecurityGroup",
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:CreateTags",
+                    "ec2:DeleteTags"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "Null": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "true"
+                    },
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:AuthorizeSecurityGroupIngress",
+                    "ec2:RevokeSecurityGroupIngress",
+                    "ec2:DeleteSecurityGroup"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:CreateLoadBalancer",
+                    "elasticloadbalancing:CreateTargetGroup"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:CreateListener",
+                    "elasticloadbalancing:DeleteListener",
+                    "elasticloadbalancing:CreateRule",
+                    "elasticloadbalancing:DeleteRule"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags",
+                    "elasticloadbalancing:RemoveTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/net/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/app/*/*"
+                  ],
+                  "Condition": {
+                    "Null": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "true"
+                    },
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags",
+                    "elasticloadbalancing:RemoveTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/net/*/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/app/*/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener-rule/net/*/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener-rule/app/*/*/*"
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:ModifyLoadBalancerAttributes",
+                    "elasticloadbalancing:SetIpAddressType",
+                    "elasticloadbalancing:SetSecurityGroups",
+                    "elasticloadbalancing:SetSubnets",
+                    "elasticloadbalancing:DeleteLoadBalancer",
+                    "elasticloadbalancing:ModifyTargetGroup",
+                    "elasticloadbalancing:ModifyTargetGroupAttributes",
+                    "elasticloadbalancing:DeleteTargetGroup",
+                    "elasticloadbalancing:ModifyListenerAttributes",
+                    "elasticloadbalancing:ModifyCapacityReservation",
+                    "elasticloadbalancing:ModifyIpPools"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/net/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/app/*/*"
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "elasticloadbalancing:CreateAction": [
+                        "CreateTargetGroup",
+                        "CreateLoadBalancer"
+                      ],
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:RegisterTargets",
+                    "elasticloadbalancing:DeregisterTargets"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:SetWebAcl",
+                    "elasticloadbalancing:ModifyListener",
+                    "elasticloadbalancing:AddListenerCertificates",
+                    "elasticloadbalancing:RemoveListenerCertificates",
+                    "elasticloadbalancing:ModifyRule",
+                    "elasticloadbalancing:SetRulePriorities"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            }
+
+  LoadBalancerControllerIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Condition: HasEdge
+    DependsOn: PodIdentityAddon
+    Properties:
+      ClusterName: !Ref Cluster
+      Namespace: kube-system
+      ServiceAccount: aws-load-balancer-controller
+      RoleArn: !GetAtt LoadBalancerControllerRole.Arn
+
+  # Sandboxes' cloud identity: AWS STS takes a sandbox's token, signed by
+  # the cell, against the public keys its gateways serve at https://<Domain>.
+  # IAM checks the issuer's TLS certificate against the roots it trusts, as
+  # it does for a certificate from a public CA, so the thumbprint is a
+  # placeholder it keeps but does not use. Given, IAM does not read the
+  # issuer when the provider is made, which is before the gateways serve
+  # it. The lab check (integration-tests/k8s/m2/oidc_root.py) takes a real
+  # STS call through such a provider.
+  SandboxIssuerProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CloudIdentity
+    DependsOn: InputCheck
+    Properties:
+      Url: !Sub https://${Domain}
+      ClientIdList: [sts.amazonaws.com]
+      ThumbprintList: ["0000000000000000000000000000000000000000"]
 
   InstallerAccess:
     Type: AWS::EKS::AccessEntry
@@ -1319,6 +1699,13 @@ Resources:
               APPROVER_POLICY_VERSION=v0.29.0
               APPROVER_POLICY_SHA256=26ed4380e709a6e0ef87bd9a5e4633806f66bc39896977143be17e2e4aa9d766
               APPROVER_POLICY_IMAGE_DIGEST=sha256:b516dba9e41d8e29957fa8f16479fb109741f7d3f418ef6aa2b47221dfdd5ef3
+              # Managed mode's load balancer (lb_controller): the AWS Load
+              # Balancer Controller's chart, and its image by digest. Its role's
+              # policy (LoadBalancerControllerRole) is this release's.
+              LB_CONTROLLER_VERSION=v3.8.0
+              LB_CONTROLLER_CHART_VERSION=3.8.0
+              LB_CONTROLLER_SHA256=a221ea52eecf64f9a9006b608c029fc8c263c2a289af035d267a9c57a116aa79
+              LB_CONTROLLER_IMAGE_DIGEST=sha256:60c0aa5c56bbe7b5120434443696001faf2dfb5346fde520fc0503fb2a8e53ad
               KARPENTER_VERSION=1.15.1
               # From ECR Public, not Docker Hub, which limits pulls per address.
               PROBE_IMAGE=public.ecr.aws/docker/library/alpine:3.20
@@ -1754,6 +2141,40 @@ Resources:
               # from the launch link can break the values file.
               yaml_str() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
 
+              # The gateways' load balancer. Users and Aerol reach a remote cell
+              # through its gateways, so their Service is an internet-facing
+              # Network Load Balancer (values-managed.yaml) that sends traffic
+              # straight to the gateway pods. The AWS Load Balancer Controller
+              # makes it: the cluster's built-in controller makes the older kind,
+              # which reaches pods through a port on every node, sandbox workers
+              # too. The controller's role may change only load balancers,
+              # target groups and security groups tagged for this cluster
+              # (LoadBalancerControllerRole). Its webhook's certificate is the
+              # chart's own, not cert-manager's, so the issuer guard needs no
+              # policy for it. Service mutation is off: the controller takes
+              # only a Service whose annotations ask for it.
+              lb_controller() {
+                STEP="installing the AWS Load Balancer Controller ${LB_CONTROLLER_VERSION}"
+                local chart="/tmp/aws-load-balancer-controller-${LB_CONTROLLER_CHART_VERSION}.tgz"
+                curl -fsSL --retry 5 -o "$chart" "https://aws.github.io/eks-charts/aws-load-balancer-controller-${LB_CONTROLLER_CHART_VERSION}.tgz"
+                checksum "$LB_CONTROLLER_SHA256" "$chart"
+                # The machines answer no metadata call from a pod (hop limit 1),
+                # so the region and VPC are given.
+                cat > /tmp/values-lb-controller.yaml <<EOF
+              clusterName: "${CLUSTER_NAME}"
+              region: ${AWS_REGION}
+              vpcId: ${VPC_ID}
+              image:
+                tag: ${LB_CONTROLLER_VERSION}@${LB_CONTROLLER_IMAGE_DIGEST}
+              serviceAccount:
+                name: aws-load-balancer-controller
+              enableServiceMutatorWebhook: false
+              nodeSelector: { aerolvm.io/role: system }
+              EOF
+                helm upgrade --install aws-load-balancer-controller "$chart" --namespace kube-system \
+                  -f /tmp/values-lb-controller.yaml --wait --timeout 5m
+              }
+
               # The issuer guard. The cell's root (aerolvm-root) signs the
               # orchestrator's sub-CA, and a CA issuer signs any CA it is asked
               # for. So only the operator may get a CA from it. cert-manager
@@ -2038,6 +2459,12 @@ Resources:
               # Before helm: the CAs, the data-plane CA's chain and pin, the key
               # store's settings, the token, and the chart values of a remote cell.
               managed_setup() {
+                # A public load balancer only with the edge: without a Domain the
+                # gateways serve the API in plain HTTP, which must not face the
+                # internet.
+                if [ -n "${DOMAIN:-}" ]; then
+                  lb_controller
+                fi
                 approver_policy
 
                 STEP="making the cell's root and data-plane CAs"
@@ -2112,6 +2539,40 @@ Resources:
                       keyStoreSecret: aerolvm-key-store
                       provider: awskms
                     subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
+              EOF
+                [ -n "${DOMAIN:-}" ] || return 0
+
+                # The edge: the gateways' Service becomes an internet-facing
+                # Network Load Balancer that the controller (lb_controller) points
+                # at the gateway pods' own addresses. The name is under Aerol's
+                # zone (records: aerol). The acme-dns login comes in the
+                # enrollment trade, which the operator writes to the Secret named
+                # here. With CLOUD_IDENTITY_ISSUER, the gateways also serve the
+                # sandboxes' token keys at that address (SandboxIssuerProvider).
+                STEP="writing the chart values of the cell's edge"
+                local q_domain q_acme issuer_values=""
+                q_domain="$(yaml_str "$DOMAIN")"
+                q_acme="$(yaml_str "$ACME_DNS_HOST")"
+                if [ -n "${CLOUD_IDENTITY_ISSUER:-}" ]; then
+                  issuer_values="cloudIdentity: { issuerURL: $(yaml_str "$CLOUD_IDENTITY_ISSUER") }"
+                fi
+                cat > /tmp/values-edge.yaml <<EOF
+              edge:
+                enabled: true
+                domain: ${q_domain}
+                records: aerol
+                acmeDNS:
+                  host: ${q_acme}
+                  loginSecret: aerolvm-acme-dns-login
+              cluster:
+                gateways:
+                  service:
+                    type: LoadBalancer
+                    annotations:
+                      service.beta.kubernetes.io/aws-load-balancer-type: external
+                      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+                      service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+              ${issuer_values}
               EOF
               }
 
@@ -2478,6 +2939,9 @@ Resources:
                 if [ -n "${API_URL:-}" ]; then
                   managed_setup
                   managed_args=(-f /tmp/values-managed.yaml)
+                  if [ -n "${DOMAIN:-}" ]; then
+                    managed_args+=(-f /tmp/values-edge.yaml)
+                  fi
                   STEP="installing AerolVM ${AEROLVM_VERSION}"
                 fi
                 # RaftLogDisk: a values file of its own, so a stack with it Disabled
@@ -2661,6 +3125,12 @@ Resources:
                     sleep 10
                   done
                   [ "$gone" = true ] || warn "some server disks may remain: EBS volumes tagged kubernetes.io/created-for/pvc/namespace=aerolvm-system"
+                  # The edge's load balancer went with the gateways' Service, which
+                  # the controller holds with a finalizer: so it goes only now.
+                  if [ -n "${DOMAIN:-}" ] && helm status aws-load-balancer-controller --namespace kube-system >/dev/null 2>&1; then
+                    helm uninstall aws-load-balancer-controller --namespace kube-system --wait --timeout 5m ||
+                      warn "helm uninstall aws-load-balancer-controller failed"
+                  fi
                   kubectl delete nodepools.karpenter.sh --all --timeout=10m || warn "the Karpenter NodePools were not deleted in time"
                   kubectl delete ec2nodeclasses.karpenter.k8s.aws --all --timeout=5m || warn "the EC2NodeClasses were not deleted in time"
                   helm uninstall karpenter --namespace kube-system --wait --timeout 5m || warn "helm uninstall karpenter failed"
@@ -2700,6 +3170,42 @@ Resources:
                       ;;
                   esac
                 done
+
+                if [ -n "${DOMAIN:-}" ]; then
+                  # Only when the controller could not remove them: the cluster
+                  # was unreachable, or the Service's finalizer did not run. A load
+                  # balancer holds its subnets. The controller's security groups
+                  # go after the cluster, which holds rules that name them
+                  # (NetworkCleanup).
+                  STEP="removing load balancers the edge left behind"
+                  local lbs lb tgs tg
+                  lbs="$(aws resourcegroupstaggingapi get-resources --region "$AWS_REGION" \
+                    --tag-filters "Key=elbv2.k8s.aws/cluster,Values=${CLUSTER_NAME}" \
+                    --resource-type-filters elasticloadbalancing:loadbalancer \
+                    --query 'ResourceTagMappingList[].ResourceARN' --output text)"
+                  # The tag lookup can still list one that is already gone, and
+                  # then the delete, allowed only on a resource tagged for this
+                  # cluster, is refused: a warning, not a failed delete. One that
+                  # really stays holds its subnets, and the stack's delete then
+                  # stops at the VPC and names it.
+                  for lb in $lbs; do
+                    aws elbv2 delete-load-balancer --region "$AWS_REGION" --load-balancer-arn "$lb" ||
+                      warn "load balancer ${lb} was not deleted"
+                  done
+                  if [ -n "$lbs" ]; then
+                    # shellcheck disable=SC2086 # a list of load balancer ARNs
+                    aws elbv2 wait load-balancers-deleted --region "$AWS_REGION" --load-balancer-arns $lbs ||
+                      warn "the edge's load balancers were not gone in time"
+                  fi
+                  tgs="$(aws resourcegroupstaggingapi get-resources --region "$AWS_REGION" \
+                    --tag-filters "Key=elbv2.k8s.aws/cluster,Values=${CLUSTER_NAME}" \
+                    --resource-type-filters elasticloadbalancing:targetgroup \
+                    --query 'ResourceTagMappingList[].ResourceARN' --output text)"
+                  for tg in $tgs; do
+                    aws elbv2 delete-target-group --region "$AWS_REGION" --target-group-arn "$tg" ||
+                      warn "target group ${tg} was not deleted"
+                  done
+                fi
 
                 trap - EXIT
                 respond SUCCESS "AerolVM is removed.${WARNINGS:+ Warnings: $WARNINGS}"
@@ -2837,14 +3343,20 @@ Resources:
                           print("could not delete", e["NetworkInterfaceId"], err)
                   quiet = quiet + 1 if not stale and not leaving else 0
                   time.sleep(20)
-              groups = ec2.describe_security_groups(Filters=[
-                  {"Name": "vpc-id", "Values": [vpc]},
-                  {"Name": "tag:aws:eks:cluster-name", "Values": [props["ClusterName"]]},
-              ])["SecurityGroups"]
+              # The cluster's security group, then the edge's: the AWS Load
+              # Balancer Controller's groups for its load balancer, which the
+              # cluster's group may name in its rules. Normally the controller
+              # removed them already.
+              groups = []
+              for tag in ("aws:eks:cluster-name", "elbv2.k8s.aws/cluster"):
+                  groups += ec2.describe_security_groups(Filters=[
+                      {"Name": "vpc-id", "Values": [vpc]},
+                      {"Name": "tag:" + tag, "Values": [props["ClusterName"]]},
+                  ])["SecurityGroups"]
               for g in groups:
                   try:
                       ec2.delete_security_group(GroupId=g["GroupId"])
-                      print("deleted the cluster security group", g["GroupId"])
+                      print("deleted the security group", g["GroupId"])
                   except ec2.exceptions.ClientError as err:
                       # EKS may delete it at the same moment.
                       if err.response["Error"]["Code"] != "InvalidGroup.NotFound":
@@ -2921,6 +3433,12 @@ Resources:
                   "Effect": "Allow",
                   "Action": ["iam:GetRole", "iam:GetUser"],
                   "Resource": ["arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*", "arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*"]
+                },
+                {
+                  "Sid": "CheckTheEdgeIssuerIsFree",
+                  "Effect": "Allow",
+                  "Action": ["iam:ListOpenIDConnectProviders"],
+                  "Resource": "*"
                 }
               ]
             }
@@ -3398,6 +3916,45 @@ Resources:
                               "link.cell-1.example:443; %s is not one." % ep)
 
 
+          def check_edge(p, old, ctx, bad):
+              # The edge comes whole from the launch link, in managed mode only.
+              domain, acme = p.get("Domain", ""), p.get("AcmeDnsHost", "")
+              if (domain or acme) and not p.get("ApiUrl"):
+                  bad("Domain and AcmeDnsHost are for managed mode (ApiUrl set) only. Leave them empty for a "
+                      "stack that runs its own orchestrator.")
+                  return
+              if bool(domain) != bool(acme):
+                  bad("Domain and AcmeDnsHost come together from the Aerol console's launch link: set both, "
+                      "or leave both empty.")
+                  return
+              if ctx["running"] is not None and old:
+                  # The cell's certificate, its load balancer and its sandboxes'
+                  # issuer are all for this name; Aerol's side holds it too.
+                  for name in ("Domain", "AcmeDnsHost"):
+                      if p.get(name, "") != old.get(name, ""):
+                          bad("%s cannot change on a running stack: it is %s. Set it back, or make a new stack "
+                              "from the Aerol console's launch link." % (name, old.get(name) or "empty"))
+                  if domain == old.get("Domain", "") and old.get("SandboxCloudIdentity") == "Enabled":
+                      return  # the provider for it is this stack's own
+              if acme and not https_address(acme):
+                  bad("AcmeDnsHost must be an https address with nothing after the host but a port, like "
+                      "https://acme.edge.example, not %s." % acme)
+              if not domain or p.get("SandboxCloudIdentity") != "Enabled":
+                  return
+              # IAM holds one OIDC provider per address in an account, and the
+              # stack makes the one for https://<Domain>.
+              try:
+                  found = client("iam").list_open_id_connect_providers()["OpenIDConnectProviderList"]
+              except ClientError as err:
+                  if code_of(err) in NOT_YET_ALLOWED:
+                      raise
+                  print("could not list the IAM OIDC providers:", err)
+                  return
+              if any(f["Arn"].split(":oidc-provider/", 1)[-1] == domain for f in found):
+                  bad("This account already has an IAM OIDC provider for https://%s, and IAM allows one per "
+                      "address. Delete it if nothing uses it, or set SandboxCloudIdentity to Disabled." % domain)
+
+
           # Every template parameter and what checks it here. A parameter
           # mapped to None is checked whole at submit (AllowedValues), so it
           # needs nothing more. TestEKSStackInputCheckCoversEveryParameter
@@ -3422,6 +3979,9 @@ Resources:
               "LinkEndpoints": check_managed,
               "EnrollUrl": check_managed,
               "EnrollmentToken": check_managed,
+              "Domain": check_edge,
+              "AcmeDnsHost": check_edge,
+              "SandboxCloudIdentity": check_edge,
           }
           # Not parameters: the stack name, existing clusters and quotas.
           STACK_CHECKS = [check_cluster_name, check_vcpu_quota, check_public_access]
@@ -3548,6 +4108,9 @@ Resources:
       # Whether it is set, never the token itself: the check needs no more,
       # and the Lambda's event is not masked as a NoEcho parameter is.
       EnrollmentToken: !If [HasEnrollmentToken, set, ""]
+      Domain: !Ref Domain
+      AcmeDnsHost: !Ref AcmeDnsHost
+      SandboxCloudIdentity: !Ref SandboxCloudIdentity
       WorkerAllocMiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, AllocMiB]
       WorkerMemoryGiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, MemoryGiB]
 
@@ -3602,6 +4165,17 @@ Resources:
       # token. The installer also checks that Secrets Manager hands it the
       # token with this fingerprint.
       ENROLLMENT_TOKEN_FINGERPRINT: !If [Managed, !GetAtt EnrollmentTokenFingerprint.Fingerprint, !Ref AWS::NoValue]
+      # The edge (HasEdge). The controller's identity is named so Install
+      # waits for it: a controller pod that starts before its Pod Identity
+      # association has no AWS credentials. The machines answer no metadata
+      # call from a pod, so the controller is given the VPC. The sandboxes'
+      # issuer is named so a delete removes it only after the installer.
+      DOMAIN: !If [HasEdge, !Ref Domain, !Ref AWS::NoValue]
+      ACME_DNS_HOST: !If [HasEdge, !Ref AcmeDnsHost, !Ref AWS::NoValue]
+      VPC_ID: !If [HasEdge, !Ref Vpc, !Ref AWS::NoValue]
+      LB_CONTROLLER_IDENTITY: !If [HasEdge, !GetAtt LoadBalancerControllerIdentity.AssociationArn, !Ref AWS::NoValue]
+      CLOUD_IDENTITY_ISSUER: !If [CloudIdentity, !Sub "https://${Domain}", !Ref AWS::NoValue]
+      SANDBOX_ISSUER_PROVIDER: !If [CloudIdentity, !Ref SandboxIssuerProvider, !Ref AWS::NoValue]
       NITRO_MEMPOOL: !If [NitroPoolForType, !FindInMap [WorkerMachine, !Ref WorkerInstanceType, NitroPool], !Sub "${NitroMemoryPoolGiB}G@0"]
 
 Outputs:
@@ -3633,3 +4207,24 @@ Outputs:
   InstallerLog:
     Description: The installer's and the helper Lambda's log, for when something goes wrong.
     Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/${InstallerLogs}
+  # The edge, in managed mode. Without a Domain the cell has no public
+  # address: users reach its sandboxes only through Aerol's orchestrator.
+  Edge:
+    Condition: HasEdge
+    Description: The cell's public address. Its gateways serve the API and the sandboxes' links here, behind an internet-facing Network Load Balancer.
+    Value: !Sub https://${Domain}
+  NoEdge:
+    Condition: ManagedWithoutEdge
+    Description: This cell has no public edge (no Domain), so no load balancer faces the internet. Make a new stack from the Aerol console's launch link to add one.
+    Value: none
+  # For a role that sandboxes may take: trust this provider, with
+  # <IssuerUrl host>:aud = sts.amazonaws.com and a :sub condition naming the
+  # sandboxes.
+  SandboxIssuerUrl:
+    Condition: CloudIdentity
+    Description: The issuer of the sandboxes' cloud identity tokens.
+    Value: !Sub https://${Domain}
+  SandboxIssuerProviderArn:
+    Condition: CloudIdentity
+    Description: The IAM OIDC provider for the sandboxes' tokens. A role that trusts it, with a condition on the token's sub, lets those sandboxes take the role.
+    Value: !Ref SandboxIssuerProvider
