@@ -456,7 +456,13 @@ func (s *Service) RemoveCustomDomain(ctx context.Context, sandboxID, hostname st
 		// (custom_domain_bind.go). Detaching it releases it.
 		if c := s.Cluster(); c != nil {
 			if p, ok := c.PlacementOf(sandbox.ID); ok && placementHoldsHostname(p, canonical) {
-				return s.removeClusterCustomDomain(ctx, sandbox.ID, canonical)
+				if err := s.removeClusterCustomDomain(ctx, sandbox.ID, canonical); err != nil {
+					return err
+				}
+				// The ask allows a name the cluster binds, so the edge
+				// may hold a certificate for it (#127).
+				s.queueCustomDomainCertDelete(canonical)
+				return nil
 			}
 		}
 		return store.ErrNotFound
@@ -471,6 +477,11 @@ func (s *Service) RemoveCustomDomain(ctx context.Context, sandboxID, hostname st
 	if err := s.store.RemoveCustomDomain(ctx, sandboxID, canonical); err != nil {
 		return err
 	}
+	// The certificate goes from the edge's storage on the sweep's next
+	// pass, not here: a slow or failed storage delete must not fail or
+	// slow the detach, and the pass first checks the name is not attached
+	// again (#127).
+	s.queueCustomDomainCertDelete(canonical)
 	// Release the FSM claim so a future AddCustomDomain on a different
 	// sandbox is not blocked by a stale hostname binding the local store no
 	// longer backs. Idempotent in the cluster command, so a redundant remove

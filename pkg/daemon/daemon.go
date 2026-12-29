@@ -1496,11 +1496,16 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 				NegCacheCap: 10000,
 				Logger:      logger,
 				Budget:      acmeBudget,
-				Tracker:     ingressproxy.DefaultIssuanceTracker(),
+				Tracker:     issuanceObservers{ingressproxy.DefaultIssuanceTracker(), svc.CustomDomainIssuanceObserver()},
 			})
 			ingressproxy.RegisterTLSAsk(ingressMux, askHandler)
 			svc.AttachCustomDomainCacheEvicter(askHandler)
 			askURL := "http://" + cfg.InternalIngressAddr + ingressproxy.TLSAskPath
+			if onDemandTLSOnThisNode(cfg) {
+				// Before the policy: the first attempt's failure needs
+				// the subscription in place when it happens (#132).
+				svc.EnsureCustomDomainCertEvents(ctx)
+			}
 			if !onDemandTLSOnThisNode(cfg) {
 				logger.Info("caddy on-demand TLS policy skipped: ingress-only node under SB_INGRESS_PROXY_ROUTING (owners terminate custom domains)")
 			} else if err := caddyClient.EnsureOnDemandTLS(ctx, askURL, cfg.TLSOnDemandBurst, cfg.TLSOnDemandInterval); err != nil {
@@ -1511,6 +1516,13 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 					"error", err, "ask_url", askURL)
 			} else {
 				logger.Info("caddy on-demand TLS policy installed", "ask_url", askURL)
+			}
+			if onDemandTLSOnThisNode(cfg) {
+				// Moves each domain's status as its certificate is issued
+				// or fails, and deletes a detached domain's certificate
+				// from the edge's storage (#132, #127).
+				svc.AttachCustomDomainIssuanceDone(ingressproxy.RecordIssuanceCompleted)
+				svc.StartCustomDomainCertSweep(ctx)
 			}
 		}
 		ingressServer = &http.Server{
@@ -2253,6 +2265,17 @@ func (r clusterAwareDomainResolver) ResolveCustomDomain(ctx context.Context, hos
 		}
 	}
 	return r.store.ResolveCustomDomain(ctx, hostname)
+}
+
+// issuanceObservers hands the TLS ask's "issuance allowed" to each
+// observer: the aerolvm_acme_lock_held_seconds gauge and the custom-domain
+// status sweep.
+type issuanceObservers []ingressproxy.IssuanceObserver
+
+func (o issuanceObservers) Started(hostname string) {
+	for _, obs := range o {
+		obs.Started(hostname)
+	}
 }
 
 // bytesTrimSpace is a tiny helper so we don't pull `strings` for one call —
