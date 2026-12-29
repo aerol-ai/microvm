@@ -98,6 +98,7 @@ func TestStopSingleV8Groups(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		dirs    []string // under the jail cgroup root
+		files   []string // under the jail cgroup root: what a cgroup should not hold
 		procs   map[int]fakeV8Proc
 		exitOn  map[int][]syscall.Signal
 		listErr map[string]error
@@ -143,6 +144,18 @@ func TestStopSingleV8Groups(t *testing.T) {
 			stopped: []int{40},
 			removed: []string{"aerolvm-isolate-t1"},
 			signals: map[int]string{40: "terminated,killed"},
+		},
+		{
+			// A real cgroup holds no files of its own; one that does stands
+			// in for a removal the kernel refuses for good (ENOTEMPTY).
+			name:    "a cgroup that cannot be removed is said; its workerd still counts as stopped",
+			dirs:    []string{"aerolvm-isolate-t1"},
+			files:   []string{"aerolvm-isolate-t1/left"},
+			procs:   map[int]fakeV8Proc{42: jailedV8("t1")},
+			exitOn:  map[int][]syscall.Signal{42: {syscall.SIGTERM}},
+			stopped: []int{42},
+			errs:    []string{"aerolvm-isolate-t1: remove "},
+			signals: map[int]string{42: "terminated"},
 		},
 		{
 			name:    "a workerd still there after SIGKILL is said, and its cgroup stays",
@@ -224,6 +237,11 @@ func TestStopSingleV8Groups(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			for _, f := range tc.files {
+				if err := os.WriteFile(filepath.Join(mount, "aerolvm-isolate", f), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
 			// A file with a group's name is no group.
 			if err := os.WriteFile(filepath.Join(mount, "aerolvm-isolate", "aerolvm-isolate-file"), nil, 0o644); err != nil {
 				t.Fatal(err)
@@ -289,6 +307,27 @@ func TestStopSingleV8Groups(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestStopSingleV8GroupsJailRootUnreadable: a jail cgroup root that
+// cannot be read is said, and the hosts' cgroup is still looked in. A file
+// stands in for it, so the read fails for root too (ENOTDIR).
+func TestStopSingleV8GroupsJailRootUnreadable(t *testing.T) {
+	mount := t.TempDir()
+	g := v8GroupsAt(mount)
+	if err := os.WriteFile(filepath.Join(mount, "aerolvm-isolate"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unjailed := fakeV8Proc{listedIn: "/aerolvm-isolate-hosts", cgroup: "/aerolvm-isolate-hosts", root: "/", exe: "/usr/local/bin/workerd"}
+	held := map[int]*fakeWorker{30: newFakeWorker(30, syscall.SIGTERM)}
+	fakeV8Host(t, mount, map[int]fakeV8Proc{30: unjailed}, held, nil)
+	res := StopSingleV8Groups(g)
+	if want := "list " + filepath.Join(mount, "aerolvm-isolate") + ": "; len(res.Errors) != 1 || !strings.HasPrefix(res.Errors[0], want) {
+		t.Fatalf("errors %q, want one that starts %q", res.Errors, want)
+	}
+	if len(res.Stopped) != 1 || res.Stopped[0].PID != 30 {
+		t.Fatalf("stopped %+v, want the unjailed group's workerd", res.Stopped)
 	}
 }
 
