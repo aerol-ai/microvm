@@ -1,0 +1,383 @@
+package cluster
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/raft"
+
+	"github.com/aerol-ai/microvm/internal/raftlogdir"
+	"github.com/aerol-ai/microvm/pkg/models"
+)
+
+// TestBackupRaftRestoresTheSameState takes an online backup of a server
+// while placements are written, then starts a new server from the copy the
+// way `sandboxd restore --bootstrap` leaves it (a restore request and a
+// peers.json naming the server alone at a new address). The new server
+// leads alone and holds every placement made before the backup, and every
+// placement it holds has its recovery payload. It leads at a term above the
+// backup's: the copy carries the term (a stable store with no term would
+// lead at term 1, under a history whose last term is higher).
+func TestBackupRaftRestoresTheSameState(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	dir := t.TempDir()
+	cfg := testClusterConfig(t, bootTestNode, true, nil, fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t)), dir)
+	c, cleanup := newTestClusterFromConfig(t, cfg)
+	closed := false
+	defer func() {
+		if !closed {
+			cleanup()
+		}
+	}()
+	waitForLeader(t, c, 10*time.Second)
+	ctx := context.Background()
+
+	place := func(id string) error {
+		return c.RecordPlacement(ctx, id, &models.CreateSandboxRequest{Image: "alpine:3.20", Name: id}, PlacementSecrets{})
+	}
+	var before []string
+	for i := range 20 {
+		id := fmt.Sprintf("sb-before-%d", i)
+		if err := place(id); err != nil {
+			t.Fatalf("place %s: %v", id, err)
+		}
+		before = append(before, id)
+	}
+	// Writes go on while the backup runs: the copy is of the snapshot,
+	// never of files raft is writing.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var during atomic.Int64
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if place(fmt.Sprintf("sb-during-%d", i)) == nil {
+				during.Add(1)
+			}
+		}
+	}()
+	for during.Load() < 5 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	backup := filepath.Join(t.TempDir(), "raft")
+	got, err := c.BackupRaft(ctx, backup)
+	close(stop)
+	wg.Wait()
+	if err != nil {
+		t.Fatalf("BackupRaft: %v", err)
+	}
+	if got.SnapshotIndex == 0 || got.SnapshotTerm == 0 || got.SnapshotBytes == 0 {
+		t.Fatalf("backup = %+v", got)
+	}
+	if got.RecoveryFiles < len(before) {
+		t.Fatalf("copied %d recovery files, want at least %d", got.RecoveryFiles, len(before))
+	}
+	if live := c.raft.raft.CurrentTerm(); got.CurrentTerm != live || got.CurrentTerm < got.SnapshotTerm {
+		t.Fatalf("copied term %d, live term %d, snapshot term %d", got.CurrentTerm, live, got.SnapshotTerm)
+	}
+	// The copy holds what raftBackupFiles names, and nothing else.
+	var names []string
+	ents, err := os.ReadDir(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		names = append(names, e.Name())
+	}
+	if want := slices.Sorted(slices.Values(raftBackupFiles)); !slices.Equal(names, want) {
+		t.Fatalf("the copy holds %v, want %v", names, want)
+	}
+	gens := len(c.fsm.cellGenerationHistory())
+	cleanup()
+	closed = true
+
+	// Start a new cell's server 0 from the copy, as a bootstrap does.
+	dir2 := t.TempDir()
+	raftDir := filepath.Join(dir2, "raft")
+	if err := os.CopyFS(raftDir, os.DirFS(backup)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(raftDir, raftlogdir.RestoreRequestName), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", pickFreeTCPPort(t))
+	peers := fmt.Sprintf("[{\"id\": %q, \"address\": %q, \"non_voter\": false}]\n", bootTestNode, addr)
+	if err := os.WriteFile(raftRecoveryPeersPath(raftDir), []byte(peers), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := testClusterConfig(t, bootTestNode, false, nil, fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t)), dir2)
+	cfg2.RaftBindAddr, cfg2.RaftAdvertiseAddr = addr, addr
+	r, cleanup2 := newTestClusterFromConfig(t, cfg2)
+	defer cleanup2()
+	waitForLeader(t, r, 10*time.Second)
+
+	if term := r.raft.raft.CurrentTerm(); term <= got.CurrentTerm {
+		t.Fatalf("the restored server leads at term %d, not above the backup's %d", term, got.CurrentTerm)
+	}
+	// A restore puts the history back, so the cell takes a new generation.
+	// Its reason is restore: the snapshot names this server alone, so the
+	// restore request decides it before the peers file does (with three
+	// voters, TestBootstrapFromBackupLeadsAlone, it is recover-quorum).
+	deadline := time.Now().Add(10 * time.Second)
+	for r.cellGenerationMarkerPending() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	hist := r.fsm.cellGenerationHistory()
+	if r.cellGenerationMarkerPending() || len(hist) != gens+1 {
+		t.Fatalf("generations after the restore: %+v (pending %v), want the backup's %d and one new", hist, r.cellGenerationMarkerPending(), gens)
+	}
+	if last := hist[len(hist)-1]; last.Reason != CellGenerationRestore || last.CutIndex < got.SnapshotIndex {
+		t.Fatalf("the new generation is %+v; want a restore that cuts at or after the snapshot's index %d", last, got.SnapshotIndex)
+	}
+	for _, id := range before {
+		if _, ok := r.PlacementOf(id); !ok {
+			t.Fatalf("%s, placed before the backup, is not in the restored cell", id)
+		}
+	}
+	all := r.Placements()
+	if len(all) < len(before) {
+		t.Fatalf("restored %d placements, want at least %d", len(all), len(before))
+	}
+	for _, p := range all {
+		if p.RecoveryRef == "" {
+			t.Fatalf("%s has no recovery ref", p.SandboxID)
+		}
+		rec, ok, err := r.fsm.recoveryStore.Get(p.RecoveryRef)
+		if err != nil || !ok || rec.Spec == nil || rec.Spec.Name != p.SandboxID {
+			t.Fatalf("%s: recovery payload %s: ok=%v err=%v spec=%+v", p.SandboxID, p.RecoveryRef, ok, err, rec.Spec)
+		}
+	}
+}
+
+// TestBackupRaftAccountsForEveryRaftFile: every name a running server keeps
+// in its Raft folder is either copied by an online backup or left out with
+// a reason. A file someone adds there later fails this test until they
+// decide which.
+func TestBackupRaftAccountsForEveryRaftFile(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	for _, n := range raftBackupFiles {
+		if _, ok := raftBackupLeftOut[n]; ok {
+			t.Fatalf("%s is both copied and left out", n)
+		}
+	}
+	c, cleanup := newTestCluster(t, "srv-files", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	if err := c.RecordPlacement(context.Background(), "sb-files", &models.CreateSandboxRequest{Image: "alpine"}, PlacementSecrets{}); err != nil {
+		t.Fatal(err)
+	}
+	if f := c.raft.raft.Snapshot(); f.Error() != nil {
+		t.Fatal(f.Error())
+	}
+	ents, err := os.ReadDir(c.cfg.RaftDataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		if !raftBackupAccounts(e.Name()) {
+			t.Errorf("%s is in a server's Raft folder, but an online backup neither copies it (raftBackupFiles) nor leaves it out with a reason (raftBackupLeftOut)", e.Name())
+		}
+	}
+	for _, n := range []string{"peers.json.applied.1767000000", raftlogdir.RestoreRequestName} {
+		if !raftBackupAccounts(n) {
+			t.Errorf("%s is not accounted for", n)
+		}
+	}
+}
+
+func raftBackupAccounts(name string) bool {
+	if slices.Contains(raftBackupFiles, name) {
+		return true
+	}
+	if _, ok := raftBackupLeftOut[name]; ok {
+		return true
+	}
+	for p := range raftBackupLeftOutPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestBackupRaftStableKeysAreRafts pins the stable store's key names,
+// which hashicorp/raft does not export, against a store raft wrote.
+func TestBackupRaftStableKeysAreRafts(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	c, cleanup := newTestCluster(t, "srv-keys", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	term, err := c.raft.stableStr.GetUint64(keyCurrentTerm)
+	if err != nil || term == 0 || term != c.raft.raft.CurrentTerm() {
+		t.Fatalf("%s = %d, %v; raft's term is %d", keyCurrentTerm, term, err, c.raft.raft.CurrentTerm())
+	}
+	voteTerm, err := c.raft.stableStr.GetUint64(keyLastVoteTerm)
+	if err != nil || voteTerm == 0 {
+		t.Fatalf("%s = %d, %v", keyLastVoteTerm, voteTerm, err)
+	}
+	cand, err := c.raft.stableStr.Get(keyLastVoteCand)
+	if err != nil || string(cand) == "" {
+		t.Fatalf("%s = %q, %v", keyLastVoteCand, cand, err)
+	}
+}
+
+func TestBackupRaftRefusals(t *testing.T) {
+	ctx := context.Background()
+	var nilCluster *Cluster
+	if _, err := nilCluster.BackupRaft(ctx, t.TempDir()); !errors.Is(err, ErrBackupNotServer) {
+		t.Fatalf("nil cluster: %v", err)
+	}
+	if _, err := (&Cluster{}).BackupRaft(ctx, t.TempDir()); !errors.Is(err, ErrBackupNotServer) {
+		t.Fatalf("no raft: %v", err)
+	}
+	if testing.Short() {
+		return
+	}
+	c, cleanup := newTestCluster(t, "srv-refuse", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+
+	c.backupMu.Lock()
+	_, err := c.BackupRaft(ctx, t.TempDir())
+	c.backupMu.Unlock()
+	if !errors.Is(err, ErrBackupRunning) {
+		t.Fatalf("a second backup: %v", err)
+	}
+
+	full := t.TempDir()
+	if err := os.WriteFile(filepath.Join(full, "x"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.BackupRaft(ctx, full); err == nil || !strings.Contains(err.Error(), "not empty") {
+		t.Fatalf("into a folder with a file: %v", err)
+	}
+
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := c.BackupRaft(gone, filepath.Join(t.TempDir(), "raft")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled backup: %v", err)
+	}
+}
+
+func TestBackupSnapshotErr(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		retry bool
+	}{
+		{raft.ErrNothingNewToSnapshot, true},
+		{errors.New("cannot take snapshot now, wait until the configuration entry at 7 has been applied (have applied 6)"), true},
+		{raft.ErrRaftShutdown, false},
+	} {
+		got := backupSnapshotErr(tc.err)
+		if errors.Is(got, ErrBackupRetry) != tc.retry || !strings.Contains(got.Error(), tc.err.Error()) {
+			t.Errorf("%v -> %v, retry %v", tc.err, got, tc.retry)
+		}
+	}
+}
+
+// TestRecoveryGCHeldKeepsBlobs: while a backup holds the GC, a snapshot's
+// GC removes no payload; after the release, the next GC removes what it
+// would have. Release runs once however often it is called.
+func TestRecoveryGCHeldKeepsBlobs(t *testing.T) {
+	s, err := newPlacementRecoveryFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := s.Put("sb-held", placementRecovery{Spec: &models.CreateSandboxRequest{Image: "alpine"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := s.holdGC()
+	other := s.holdGC()
+	if err := s.RetainSnapshotRefs(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.Get(ref); !ok {
+		t.Fatal("the GC removed a payload while a backup held it")
+	}
+	release()
+	release()
+	if err := s.RetainSnapshotRefs(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.Get(ref); !ok {
+		t.Fatal("one release ended both holds")
+	}
+	other()
+	if err := s.RetainSnapshotRefs(nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.Get(ref); ok {
+		t.Fatal("the GC kept a payload no snapshot names after every hold ended")
+	}
+}
+
+// TestCopyRecoveryFiles copies payloads and the GC record, and skips a
+// temp file, a folder and a missing source.
+func TestCopyRecoveryFiles(t *testing.T) {
+	ctx := context.Background()
+	if n, err := copyRecoveryFiles(ctx, filepath.Join(t.TempDir(), "none"), t.TempDir()); n != 0 || err != nil {
+		t.Fatalf("no source: %d, %v", n, err)
+	}
+	s, err := newPlacementRecoveryFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.Put("sb-a", placementRecovery{Spec: &models.CreateSandboxRequest{Image: "a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RetainSnapshotRefs([]string{a}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Put("sb-b", placementRecovery{Spec: &models.CreateSandboxRequest{Image: "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, junk := range []string{".tmp-recovery-1", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(s.dir, junk), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(s.dir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "recovery")
+	n, err := copyRecoveryFiles(ctx, s.dir, dst)
+	if err != nil || n != 2 {
+		t.Fatalf("copied %d payloads, %v; want 2", n, err)
+	}
+	ents, _ := os.ReadDir(dst)
+	var got []string
+	for _, e := range ents {
+		got = append(got, e.Name())
+	}
+	if !slices.Contains(got, recoveryGCManifestName) || len(got) != 3 {
+		t.Fatalf("copied %v, want the 2 payloads and %s", got, recoveryGCManifestName)
+	}
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := copyRecoveryFiles(gone, s.dir, filepath.Join(t.TempDir(), "r")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled copy: %v", err)
+	}
+}
