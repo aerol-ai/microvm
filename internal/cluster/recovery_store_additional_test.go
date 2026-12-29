@@ -125,6 +125,10 @@ func TestWriteGCManifestError(t *testing.T) {
 }
 
 func TestPlacementRecoveryFileStorePutTempError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		// The whole test is the refusal: root writes into a 0555 folder.
+		t.Skip("root has CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+	}
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o555); err != nil {
 		t.Fatalf("Chmod: %v", err)

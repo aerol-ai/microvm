@@ -437,13 +437,14 @@ func TestCov98ResealEgressCAWriteFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "ca.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o555); err != nil {
+	// A folder at the record's temporary name fails the write for every
+	// user. A 0555 folder would not: root writes into it (#2383).
+	if err := os.Mkdir(filepath.Join(dir, "ca.json.tmp"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	svc := &Service{cfg: config.Config{DBPath: filepath.Join(root, "state.db")}, cipher: c}
 	if err := svc.resealEgressCA(func(uint32, bool) {}, func() {}); err == nil {
-		t.Fatal("reseal wrote into a directory that is not writable")
+		t.Fatal("reseal succeeded with a record it could not write")
 	}
 }
 
