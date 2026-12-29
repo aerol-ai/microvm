@@ -21,6 +21,7 @@ refusal="rolePins.orchestrator is empty"
 
 # chart ARGS...: the AerolCluster the chart renders for a remote cell, in
 # this install's namespace, with ARGS added.
+# A remote cell still runs workers: the chart refuses cluster mode with no pool.
 chart() {
   helm template t "$root/charts/aerolvm" --namespace "$namespace" \
     --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
@@ -32,6 +33,9 @@ chart() {
     --set cluster.orchestrator.remote.subCAIssuerRef.name=bank-root \
     --set cluster.externalCA.issuerRef.name=data-plane-ca \
     --set "cluster.externalCA.rolePins.dataPlane={$data_pin}" \
+    --set 'cluster.workerPools[0].name=g' \
+    --set 'cluster.workerPools[0].machine.cpu=8' \
+    --set 'cluster.workerPools[0].machine.memoryGiB=32' \
     "$@" --show-only templates/cluster.yaml
 }
 
