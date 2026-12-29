@@ -50,9 +50,7 @@ type PodGuard struct {
 	// OperatorUser is the operator's own service account user name,
 	// system:serviceaccount:<namespace>:<name>.
 	OperatorUser string
-	// Namespace holds the AerolNodes. Empty on a shared operator that
-	// watches every namespace: a pod's AerolNode is then in the pod's
-	// own namespace.
+	// Namespace holds the AerolNodes.
 	Namespace string
 }
 
@@ -146,12 +144,8 @@ func (g *PodGuard) decide(ctx context.Context, pod *corev1.Pod, user string) (bo
 		return true, "not running"
 	}
 	name := pod.Labels["aerolvm.io/node"]
-	nodeNS := g.Namespace
-	if nodeNS == "" {
-		nodeNS = pod.Namespace
-	}
 	var n v1.AerolNode
-	err := g.Client.Get(ctx, client.ObjectKey{Namespace: nodeNS, Name: name}, &n)
+	err := g.Client.Get(ctx, client.ObjectKey{Namespace: g.Namespace, Name: name}, &n)
 	switch {
 	case client.IgnoreNotFound(err) != nil:
 		// Cannot tell: fail open, as the webhook's failure policy does.
@@ -181,7 +175,7 @@ func (g *PodGuard) decide(ctx context.Context, pod *corev1.Pod, user string) (bo
 	}
 	return false, fmt.Sprintf("worker pod %s runs sandboxes (%d) and is not decommissioned; deleting it ends them all. "+
 		"Decommission it (kubectl annotate aerolnode %s %s=true -n %s) or, to delete it anyway, %s",
-		pod.Name, n.Status.Sandboxes, name, v1.AnnotationDecommission, nodeNS, force)
+		pod.Name, n.Status.Sandboxes, name, v1.AnnotationDecommission, g.Namespace, force)
 }
 
 var _ admission.Handler = (*PodGuard)(nil)

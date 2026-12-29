@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/aerol-ai/microvm/operator/internal/controller"
 	"github.com/aerol-ai/microvm/operator/internal/imagelist"
+	guard "github.com/aerol-ai/microvm/operator/internal/webhook"
 )
 
 func TestParse(t *testing.T) {
@@ -157,6 +159,9 @@ func TestWire(t *testing.T) {
 	if err := wire(mgr, o, scheme); err != nil {
 		t.Fatalf("wire: %v", err)
 	}
+	if code := guardAnswer(t, mgr); code == http.StatusNotFound {
+		t.Fatal("an operator of one cell has no pod guard")
+	}
 	// Wired twice: the index is already there, and wire says so.
 	if err := wire(mgr, o, scheme); err == nil {
 		t.Fatal("a second wire of one manager returned nil")
@@ -260,14 +265,22 @@ func TestManagerOptions(t *testing.T) {
 	if len(shared.Cache.DefaultNamespaces) != 0 || shared.NewClient == nil || !shared.LeaderElection {
 		t.Fatalf("shared: namespaces %v, own client %v", shared.Cache.DefaultNamespaces, shared.NewClient != nil)
 	}
-	var sel string
+	// Secrets, pods and ConfigMaps: only AerolVM's are cached.
+	sel := map[string]string{}
 	for obj, by := range shared.Cache.ByObject {
-		if _, ok := obj.(*corev1.Secret); ok {
-			sel = by.Label.String()
+		switch obj.(type) {
+		case *corev1.Secret:
+			sel["Secret"] = by.Label.String()
+		case *corev1.Pod:
+			sel["Pod"] = by.Label.String()
+		case *corev1.ConfigMap:
+			sel["ConfigMap"] = by.Label.String()
 		}
 	}
-	if sel != "app.kubernetes.io/name=aerolvm" {
-		t.Fatalf("Secrets cached by %q", sel)
+	for kind, want := range map[string]string{"Secret": "app.kubernetes.io/name=aerolvm", "Pod": "app.kubernetes.io/managed-by=aerolvm-operator", "ConfigMap": "app.kubernetes.io/name=aerolvm"} {
+		if sel[kind] != want {
+			t.Errorf("%ss cached by %q, want %q", kind, sel[kind], want)
+		}
 	}
 	// Its client sends a Secret the cache does not have on to the API
 	// server (here nowhere, so an error that is not NotFound); any other
@@ -321,6 +334,18 @@ func TestWireShared(t *testing.T) {
 	if err := wire(mgr, o, scheme); err != nil {
 		t.Fatalf("wire: %v", err)
 	}
+	// No worker-pod delete guard: a trial has no workers.
+	if code := guardAnswer(t, mgr); code != http.StatusNotFound {
+		t.Fatalf("a shared operator answers the pod guard's path with %d, want 404", code)
+	}
+}
+
+// guardAnswer is what mgr's webhook server answers a pod guard call with.
+func guardAnswer(t *testing.T, mgr ctrl.Manager) int {
+	t.Helper()
+	w := httptest.NewRecorder()
+	mgr.GetWebhookServer().WebhookMux().ServeHTTP(w, httptest.NewRequest(http.MethodPost, guard.Path, strings.NewReader("{}")))
+	return w.Code
 }
 
 // emptyCache is a cache that holds nothing.

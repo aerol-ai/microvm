@@ -126,6 +126,9 @@ type ClusterReconciler struct {
 
 	// gauges sums the node gauges over every cell (cellGauges).
 	gauges cellGauges
+	// refusals is what a shared operator last wrote on the cells it
+	// refuses (shared_cells.go).
+	refusals refusedCells
 
 	// Each cluster's enrollment memory (enroll.go): when it may trade
 	// next, and the last event it told.
@@ -208,33 +211,23 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	var c v1.AerolCluster
 	if err := r.Get(ctx, req.NamespacedName, &c); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.forgetEdge(req.NamespacedName)
-			r.forgetSubCA(req.NamespacedName)
-			r.forgetEnrollment(req.NamespacedName)
-			r.forgetCredential(req.NamespacedName)
-			forgetRolloutRetries(req.NamespacedName)
-			r.gauges.forget(req.NamespacedName)
+			r.forgetCell(req.NamespacedName)
+			r.forgetSharedRefusal(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if c.DeletionTimestamp != nil {
-		r.forgetEdge(req.NamespacedName)
-		r.forgetSubCA(req.NamespacedName)
-		r.forgetEnrollment(req.NamespacedName)
-		r.forgetCredential(req.NamespacedName)
-		forgetRolloutRetries(req.NamespacedName)
-		r.gauges.forget(req.NamespacedName)
+		r.forgetCell(req.NamespacedName)
+		r.forgetSharedRefusal(req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
-	if why := r.refuseNotATrial(&c); why != "" {
+	if r.TrialsOnly {
 		// First, before any read of the cell's pods or Secrets and before
-		// any write but this status: a shared operator does nothing for a
-		// cell it does not run. No requeue: an edit of the cell (a trial
-		// again) brings the next pass.
-		r.gauges.forget(req.NamespacedName)
-		r.setCondition(&c, CondRefused, metav1.ConditionTrue, "NotATrial", why)
-		c.Status.Phase = "Refused"
-		return ctrl.Result{}, r.Status().Update(ctx, &c)
+		// any write: a shared operator does nothing for a cell it does not
+		// run (shared_cells.go).
+		if done, err := r.sharedGate(ctx, &c); done {
+			return ctrl.Result{}, err
+		}
 	}
 	// The shared-ring record as stored, before this pass changes it: a
 	// pass that changes it stores it before making any node (below).
@@ -595,17 +588,6 @@ func (r *ClusterReconciler) resync() time.Duration {
 		draw = r.Jitter
 	}
 	return base + time.Duration(draw(spread))
-}
-
-// refuseNotATrial says why a shared operator (TrialsOnly) runs no part of
-// cell c, or "".
-func (r *ClusterReconciler) refuseNotATrial(c *v1.AerolCluster) string {
-	if !r.TrialsOnly || trialOf(c) != nil {
-		return ""
-	}
-	return "this operator watches every namespace and runs control-only trial cells only " +
-		"(orchestrator.controlOnly.trial): its rights cover every cell in this Kubernetes cluster. " +
-		"Run this cell under an operator of its own (a paid cell, or a trial moved out first: the Trial to paid runbook)"
 }
 
 // refuseSpec names what this build cannot do yet.

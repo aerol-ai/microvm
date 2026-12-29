@@ -241,29 +241,3 @@ func TestPodGuardEviction(t *testing.T) {
 		t.Fatal("an unreadable eviction must fail open")
 	}
 }
-
-// A shared operator (Namespace empty) reads a pod's AerolNode in the pod's
-// own namespace: the node there decides, not a node of the same name in
-// another namespace, and the refusal names the pod's namespace.
-func TestPodGuardSharedOperator(t *testing.T) {
-	s := runtime.NewScheme()
-	utilruntime.Must(clientgoscheme.AddToScheme(s))
-	utilruntime.Must(v1.AddToScheme(s))
-	live := aerolNode("w-1", v1.StateServing, false)
-	live.Namespace = "cell-a"
-	gone := aerolNode("w-1", v1.StateRemoved, false)
-	gone.Namespace = "cell-b"
-	g := &PodGuard{Client: fake.NewClientBuilder().WithScheme(s).WithObjects(live, gone).Build()}
-	podIn := func(namespace string) *corev1.Pod {
-		p := workerPod("w-1", corev1.PodRunning, nil)
-		p.Namespace = namespace
-		return p
-	}
-	resp := g.Handle(context.Background(), request(t, admissionv1.Delete, podIn("cell-a"), "alice"))
-	if resp.Allowed || !strings.Contains(resp.Result.Message, "-n cell-a") {
-		t.Fatalf("cell-a's live worker: allowed %v (%s)", resp.Allowed, resp.Result.Message)
-	}
-	if resp := g.Handle(context.Background(), request(t, admissionv1.Delete, podIn("cell-b"), "alice")); !resp.Allowed {
-		t.Fatalf("cell-b's removed worker refused: %s", resp.Result.Message)
-	}
-}

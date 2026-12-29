@@ -282,16 +282,21 @@ func TestSharedOperatorMapsPodsToTheirCell(t *testing.T) {
 // pod's own namespace. A pod of trial A gets a token for A, made by A's
 // servers; a pod in a namespace with no cell, or naming a node that only
 // another namespace holds, gets none; and a cell that is not a trial gets
-// none.
+// none, nor a cell handed to an operator of its own.
 func TestSharedJoinIssuer(t *testing.T) {
 	notATrial := trialIn("paid-c")
 	notATrial.Spec.Orchestrator.ControlOnly.Trial = nil
+	// Still a trial, but handed to an operator of its own: that one
+	// serves its pods.
+	handed := trialIn("moving-d")
+	handed.Annotations = map[string]string{v1.AnnotationOperator: v1.OperatorNamespaced}
 	objs := []client.Object{
-		bootstrapped(trialIn("trial-a")), bootstrapped(trialIn("trial-b")), bootstrapped(notATrial),
-		adminSecretIn("trial-a"), adminSecretIn("trial-b"), adminSecretIn("paid-c"),
+		bootstrapped(trialIn("trial-a")), bootstrapped(trialIn("trial-b")), bootstrapped(notATrial), bootstrapped(handed),
+		adminSecretIn("trial-a"), adminSecretIn("trial-b"), adminSecretIn("paid-c"), adminSecretIn("moving-d"),
 		serverIn("trial-a", "prod-server-0"), serverIn("trial-b", "prod-server-0"), serverIn("trial-b", "prod-server-1"), serverIn("paid-c", "prod-server-0"),
+		serverIn("moving-d", "prod-server-0"),
 		joiningPod("prod-server-0", "trial-a", "m1"), joiningPod("prod-server-1", "trial-a", "m1"),
-		joiningPod("prod-server-0", "nobody", "m1"), joiningPod("prod-server-0", "paid-c", "m1"),
+		joiningPod("prod-server-0", "nobody", "m1"), joiningPod("prod-server-0", "paid-c", "m1"), joiningPod("prod-server-0", "moving-d", "m1"),
 	}
 	for _, tc := range []struct {
 		name, ns, pod string
@@ -301,7 +306,8 @@ func TestSharedJoinIssuer(t *testing.T) {
 		{name: "a pod of trial A", ns: "trial-a", pod: "prod-server-0", code: http.StatusOK},
 		{name: "a namespace that holds no cell", ns: "nobody", pod: "prod-server-0", code: http.StatusForbidden, want: "no AerolNode prod-server-0 in namespace nobody"},
 		{name: "a node only trial B holds", ns: "trial-a", pod: "prod-server-1", code: http.StatusForbidden, want: "no AerolNode prod-server-1 in namespace trial-a"},
-		{name: "a cell that is not a trial", ns: "paid-c", pod: "prod-server-0", code: http.StatusForbidden, want: "is not a control-only trial"},
+		{name: "a cell that is not a trial", ns: "paid-c", pod: "prod-server-0", code: http.StatusForbidden, want: "runs control-only trial cells only"},
+		{name: "a cell handed to its own operator", ns: "moving-d", pod: "prod-server-0", code: http.StatusForbidden, want: "handed to an operator of its own"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cl := newFakeClient(t, objs...).(client.WithWatch)

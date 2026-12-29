@@ -135,8 +135,9 @@ type JoinIssuer struct {
 	// no cell gets none (T12).
 	Namespace       string
 	WorkerNamespace string
-	// TrialsOnly is set on a shared operator: a pod of a cell that is not
-	// a control-only trial gets no token.
+	// TrialsOnly is set on a shared operator: a pod of a cell it does not
+	// run (not a control-only trial, or handed to an operator of its own)
+	// gets no token.
 	TrialsOnly bool
 	// SandboxNamespace holds pod-mode workers' sandbox pods: a pod-mode
 	// worker's join also publishes the cell's CA there (podmode.go).
@@ -345,9 +346,16 @@ func (h *JoinIssuer) issue(ctx context.Context, req *http.Request) (JoinGrant, *
 		}
 		return JoinGrant{}, &pod, retry("reading AerolCluster %s: %v", n.Spec.Cluster, err)
 	}
+	// A shared operator serves only the cells it runs (shared_cells.go):
+	// not one that is no trial, and not one handed to an operator of its
+	// own, whose pods that operator serves.
+	var notRun string
+	if h.TrialsOnly {
+		_, notRun = sharedRefusal(&c)
+	}
 	switch {
-	case h.TrialsOnly && trialOf(&c) == nil:
-		return JoinGrant{}, &pod, deny(http.StatusForbidden, "AerolCluster %s/%s is not a control-only trial: this operator watches every namespace and serves trial cells only", c.Namespace, c.Name)
+	case notRun != "":
+		return JoinGrant{}, &pod, deny(http.StatusForbidden, "AerolCluster %s/%s gets no join token from this operator: %s", c.Namespace, c.Name, notRun)
 	case externalCA(&c):
 		return JoinGrant{}, &pod, deny(http.StatusConflict, "external-CA mode: a pod joins with its certificate, not a token")
 	case n.Annotations[v1.AnnotationMaintenance] == "true" || pod.Labels[v1.AnnotationMaintenance] == "true":

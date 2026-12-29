@@ -197,9 +197,9 @@ func run(args []string) error {
 
 // managerOptions is the manager's setup. The cache is what sets the
 // operator's reach: its own namespace and the worker namespace, or, for a
-// shared operator (--watch-all-namespaces), every namespace, with Secrets
-// cached only when they carry AerolVM's label and every other Secret read
-// sent past the cache (controller.SecretsPastCache).
+// shared operator (--watch-all-namespaces), every namespace, with Secrets,
+// pods and ConfigMaps cached only when they carry AerolVM's labels, and
+// every other Secret read sent past the cache (controller.SecretsPastCache).
 func managerOptions(o options, scheme *runtime.Scheme) ctrl.Options {
 	opts := ctrl.Options{
 		Scheme:                 scheme,
@@ -218,7 +218,9 @@ func managerOptions(o options, scheme *runtime.Scheme) ctrl.Options {
 		return opts
 	}
 	opts.Cache = cache.Options{ByObject: map[client.Object]cache.ByObject{
-		&corev1.Secret{}: {Label: controller.SharedSecretSelector()},
+		&corev1.Secret{}:    {Label: controller.SharedSecretSelector()},
+		&corev1.Pod{}:       {Label: controller.SharedPodSelector()},
+		&corev1.ConfigMap{}: {Label: controller.SharedConfigMapSelector()},
 	}}
 	opts.NewClient = func(cfg *rest.Config, co client.Options) (client.Client, error) {
 		cached, err := client.New(cfg, co)
@@ -292,9 +294,17 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 	if o.serviceAccount != "" {
 		user = "system:serviceaccount:" + o.namespace + ":" + o.serviceAccount
 	}
-	mgr.GetWebhookServer().Register(guard.Path, &webhook.Admission{Handler: &guard.PodGuard{
-		Client: mgr.GetAPIReader(), OperatorUser: user, Namespace: cellNS,
-	}})
+	// The worker-pod delete guard, on an operator of one cell only. A
+	// shared operator runs control-only trials, which have no workers: it
+	// has nothing to guard, and the guard would read the AerolNode named
+	// by any pod in a trial namespace, a tenant's own pods too. The chart
+	// registers no guard for a shared operator; a call that still came
+	// would get a 404, which the guard's failurePolicy Ignore lets through.
+	if !o.watchAll {
+		mgr.GetWebhookServer().Register(guard.Path, &webhook.Admission{Handler: &guard.PodGuard{
+			Client: mgr.GetAPIReader(), OperatorUser: user, Namespace: o.namespace,
+		}})
+	}
 	var _ admission.Handler = (*guard.PodGuard)(nil)
 	mgr.GetWebhookServer().Register(guard.ClusterNamesPath, &webhook.Admission{Handler: &guard.ClusterNames{WorkerNamespace: o.workerNamespace}})
 	// Node identity (§15.2): every replica answers a joining pod.

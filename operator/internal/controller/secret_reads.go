@@ -37,6 +37,27 @@ func SharedSecretSelector() labels.Selector {
 	return labels.SelectorFromSet(labels.Set{LabelName: "aerolvm"})
 }
 
+// Pods and ConfigMaps are cached the same way, for the same reason (every
+// pod in the Kubernetes cluster, and every ConfigMap, kube-root-ca.crt in
+// each namespace included), but with no read past the cache: the operator
+// reads only ones that carry the label. Every pod it makes carries
+// LabelManagedBy (Stamp, the restore and pre-pull pods, the rewrap Job's),
+// and a joining pod is read past the cache anyway (JoinIssuer.Reader).
+// Every ConfigMap it reads carries LabelName: the chart's pod templates
+// (aerolvm.labels) and the ones it makes (clusterLabels).
+// TestSharedCacheSelectsWhatTheOperatorReads keeps them so.
+
+// SharedPodSelector is what a shared operator's cache selects pods by.
+func SharedPodSelector() labels.Selector {
+	return labels.SelectorFromSet(labels.Set{LabelManagedBy: "aerolvm-operator"})
+}
+
+// SharedConfigMapSelector is what a shared operator's cache selects
+// ConfigMaps by.
+func SharedConfigMapSelector() labels.Selector {
+	return labels.SelectorFromSet(labels.Set{LabelName: "aerolvm"})
+}
+
 // SecretsPastCache wraps the manager's client c: a Secret Get the cache
 // answers with NotFound is asked again of api, past the cache, and a
 // Secret List always goes to api (a list from a filtered cache would leave

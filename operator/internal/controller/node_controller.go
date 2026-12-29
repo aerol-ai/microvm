@@ -206,12 +206,12 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 	if err := r.Get(ctx, types.NamespacedName{Namespace: n.Namespace, Name: n.Spec.Cluster}, &c); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if r.TrialsOnly && trialOf(&c) == nil {
+	if r.TrialsOnly && runsNoPart(&c) {
 		// A shared operator holds rights over every namespace, so it runs
-		// trial cells only; the cluster controller says so on the cell
-		// (NotATrial). A minute's requeue picks the node up again if the
-		// cell is made a trial again: this controller does not watch
-		// AerolClusters.
+		// trial cells only, and none handed to an operator of its own
+		// (shared_cells.go): no write here. A minute's requeue picks the
+		// node up again if the cell is run here again: this controller
+		// does not watch AerolClusters.
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
 	if n.Status.State == v1.StateRemoved {
@@ -1357,10 +1357,13 @@ func (r *NodeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // podToAerolNode wakes the AerolNode a pod is for: in the operator's one
-// namespace, or a shared operator's pod's own.
-func (r *NodeReconciler) podToAerolNode(_ context.Context, o client.Object) []reconcile.Request {
+// namespace, or a shared operator's pod's own. A shared operator does not
+// follow the pods of a cell handed to an operator of its own: that
+// operator does. A Kubernetes Node's change still wakes their AerolNodes
+// (nodeToAerolNodes), whose passes then end at once.
+func (r *NodeReconciler) podToAerolNode(ctx context.Context, o client.Object) []reconcile.Request {
 	name := o.GetLabels()[LabelNode]
-	if name == "" {
+	if name == "" || (r.TrialsOnly && podHandedOff(ctx, r.Client, o)) {
 		return nil
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: r.cellNamespace(o.GetNamespace()), Name: name}}}
