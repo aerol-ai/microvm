@@ -330,8 +330,11 @@ stops none of them. But until there is a working one, the operator makes
 no join token, so new gateway and worker pods cannot join, and it cannot
 cordon, evacuate or delete the data plane's nodes.
 
-Re-enroll when the credential is close to its end (`--expires-in`), when
-it is refused, or when the data plane is installed again. With the
+The operator renews the credential by itself once two thirds of its life
+have gone
+([AerolVMEnrollmentCredentialRenewalLate](kubernetes.md#aerolvmenrollmentcredentialrenewallate)
+says what to do when it does not). Re-enroll when the credential is
+refused or lost, or when the data plane is installed again. With the
 customer's admin token, signed in to the cell:
 
 1. Make a new credential:
@@ -341,10 +344,13 @@ customer's admin token, signed in to the cell:
    ```
 
 2. Put it in the Secret, under the key `token`. Read it from a file, so
-   it is not in your shell history:
+   it is not in your shell history. A cell made from Aerol's console
+   (below) keeps its credential in the Secret `<cluster>-enrollment`. Any
+   other cell keeps it in the Secret that
+   `cluster.orchestrator.remote.enrollmentSecret` names:
 
    ```bash
-   kubectl -n <namespace> create secret generic <enrollmentSecret> --from-file=token=<file> --dry-run=client -o yaml | kubectl apply -f -
+   kubectl -n <namespace> create secret generic <secret> --from-file=token=<file> --dry-run=client -o yaml | kubectl apply -f -
    ```
 
 3. The operator reads the Secret on its next pass. Check that the
@@ -356,9 +362,13 @@ customer's admin token, signed in to the cell:
 4. Revoke the old credential: `aerolvm token list` shows its ID, then
    `aerolvm token revoke <tok_id>`.
 
-Not built yet: a one-time enrollment token that Aerol's enrollment
-service trades for the operator's credential (plans/managed-sandbox-plane.md
-Phase 5 item 3). Until then, use the steps above.
+A cell made from Aerol's console starts with no credential from the
+customer's admin. The console gives a one-time enrollment token, and the
+operator trades it for the credential at Aerol's enrollment service
+(`cluster.orchestrator.remote.enrollmentTokenSecret`; see
+[Enroll a cell from Aerol's console](../../docs/src/content/docs/kubernetes/security.mdx#enroll-a-cell-from-aerols-console)).
+The token works until the first link. After that the operator trades no
+token, so to re-enroll such a cell, use the steps above.
 
 ## The enrollment credential leaked
 
@@ -560,9 +570,22 @@ One case writes no record for anyone: the cluster's audit gate is closed
 while a live member runs a build too old to read caller records. The
 `fleet ticket taken` log line is still written.
 
-Aerol's own action log (managed plane Phase 4 g) is not built yet. It
-plugs in through `api.WithFleetTicketActionLog`, which gets each ticket
-call once, after the handler, with its status.
+Aerol's own action log (managed plane Phase 4g) is half built:
+
+- Built: the cell writes it. Each call on an admin route of a remote
+  cell that logs, from a ticket or from anyone else, writes events to an
+  outbox in the cell's Raft state: the change itself (`in_apply`), or the
+  call's `intent` and `outcome`. A refused call writes a `refused` event,
+  unless one of the customer's own people made it: those refusals are in
+  the customer's own audit log already. Each event has the next
+  sequence number and a hash that chains it to the one before, so a
+  reader sees a missing or changed event. A flat cluster writes none.
+- Not built yet: the part that brings the events to the customer. The
+  customer's gateways will pull them, write them to the customer's audit
+  export, and confirm. Until then the customer cannot read them, and the
+  outbox keeps the newest 10,000 events (4 MiB at most); older ones roll
+  off. The gauges `aerolvm_action_log_outbox_events` and
+  `aerolvm_action_log_outbox_bytes` on each server show how full it is.
 
 Each sandbox delete and API token delete now says who proposed it: one
 of your nodes, or one of the cell's servers. A token you revoke at your
