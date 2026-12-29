@@ -570,28 +570,50 @@ As soon as the restored cell has a leader:
 
    ```
    aerolvm reapply-revocations --since <backup time, RFC3339> \
-     --export s3://<bucket>[/<prefix>] --dry-run
+     --export s3://<bucket>[/<prefix>] \
+     --witness s3://<witness-bucket>/witness/ --dry-run
    ```
 
-   Use `--export-dir <dir>` in place of `--export` to read a copy of the
+   `--witness` is the audit witness bucket
+   ([secrets-and-audit.md](secrets-and-audit.md#offline-verification-aerolvm-audit-verify)).
+   With it, only the nodes the witness knows are read, and each node's
+   records are checked against its witnessed heads. Use
+   `--export-dir <dir>` in place of `--export` to read a copy of the
    export in a folder. Each line is one revoke: when, what (`token`,
    `node` or `jointoken`), its ID, who made it, and the node that
    recorded it. The command uses only records that link into their
    node's chain, as `aerolvm audit search` does, and prints each node's
    verdict. sandboxd records every call that changes something, unless
    `SB_AUDIT_API_RECORDS=off`.
-3. Run it again without `--dry-run`. It shows the list, asks, then
-   revokes each one again, as the table says: a node with `--force`. A
-   token or join token that is already gone counts as done. A line that fails
-   says why: fix it, then run the command again, which is safe. If a
-   node's verdict is not `PASS`, the command still revokes what it found,
-   then exits non-zero: some revokes may be missing. `INCOMPLETE` most
-   often means the export has not caught up yet: wait a few minutes and
-   run the command again. For `FAIL`, run
+
+   On machines, a node's ID is its host name. Check each `node` line
+   against `aerolvm get nodes`: if a node that joined after the restore
+   uses the same ID again, step 3 deletes that live node with `--force`
+   and denies it. Then do not run step 3. Revoke the other lines by hand,
+   with the table's commands.
+3. Run it again without `--dry-run`. A run that revokes needs
+   `--witness`: without the witnessed heads, an export someone wrote
+   passes the check. It shows the list, asks, then revokes each one
+   again, as the table says: a node with `--force`. A token or join token
+   that is already gone counts as done. A line that fails says why: fix
+   it, then run the command again, which is safe.
+
+   If a node's verdict is `FAIL`, its records may have been changed or
+   added, not only lost. Its revokes are listed as `skipped (export check
+   failed)` and not made, and the last line says the export failed. Run
    [`aerolvm audit verify`](secrets-and-audit.md#offline-verification-aerolvm-audit-verify)
    on the same export to see where that node's records stop checking out.
-   Ask the people who could have revoked something in that window, and
-   revoke what they name with the table's commands.
+   Once you know why, run again with `--include-failed-nodes` to make
+   them too, or revoke them by hand with the table's commands. Ask the
+   people who could have revoked something in that window, and revoke
+   what they name. `INCOMPLETE` most often means the export has not
+   caught up yet: the command makes what it found, and its last line
+   says some revokes may be missing. Wait a few minutes and run it again.
+
+   With no witness bucket, `--no-witness` takes the place of `--witness`.
+   It runs at a terminal only: it asks, and never goes with `--yes`.
+   Read each line before you answer: a node that rewrote its whole
+   history, or an export of a node that never was, passes the check.
 
    A node the restored cell has no record of (it joined after the backup)
    is denied too: the forced delete writes its deny record. Until then

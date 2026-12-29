@@ -410,11 +410,11 @@ A restore also brings back what was revoked after the backup: API tokens, delete
 
 | To do this | Run |
 |---|---|
-| See what was revoked after the backup, and change nothing | `aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm --dry-run` |
-| Revoke each one again | `aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm` |
+| See what was revoked after the backup, and change nothing | `aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm --witness s3://acme-witness/witness/ --dry-run` |
+| Revoke each one again | `aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm --witness s3://acme-witness/witness/` |
 | See the deleted nodes the cluster refuses | `aerolvm get deniednodes` |
 
-`--since` is the time the backup was taken. `--export-dir <dir>` reads a copy of the export in a folder. The command uses only records that check out, as `aerolvm audit search` does. It asks before it changes anything; `--yes` skips the question. A node is deleted again with `--force`. A node the restored cluster has no record of (it joined after the backup) is denied too. If a server runs an older build, that delete denies nothing: the line says `not_denied`, and the runbook says what to do. Running it twice is safe. If the export does not check out, it still revokes what it found, then exits non-zero, because some revokes may be missing. Both need an admin. The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/backup-restore.md#after-a-control-cell-restore-re-apply-revocations) has the whole procedure.
+`--since` is the time the backup was taken. `--export-dir <dir>` reads a copy of the export in a folder. `--witness` is your audit witness bucket. A run that revokes needs it: without it, an export someone wrote passes the check. The command uses only records that check out, as `aerolvm audit search` does. It asks before it changes anything; `--yes` skips the question. A node is deleted again with `--force`. A node the restored cluster has no record of (it joined after the backup) is denied too. If a server runs an older build, that delete denies nothing: the line says `not_denied`, and the runbook says what to do. Running it twice is safe. If a node's records fail the check, they may have been changed or added, so its revokes are listed as `skipped` and not made; `--include-failed-nodes` makes them too. With no witness bucket, `--no-witness` runs at a terminal only, and never with `--yes`. Both need an admin. The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/backup-restore.md#after-a-control-cell-restore-re-apply-revocations) has the whole procedure.
 
 ### Add a node
 

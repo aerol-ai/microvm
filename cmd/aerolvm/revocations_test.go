@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -170,8 +171,9 @@ func TestReapplyRevocations(t *testing.T) {
 	f.answers["/v1/cluster/nodes/"+revokedSrv] = http.StatusForbidden
 	f.answers["/v1/cluster/nodes/"+revokedNode] = http.StatusNotFound
 
-	code := h.run("reapply-revocations", "--since", revokeSince, "--export-dir", root, "--yes")
-	if code != exitError {
+	h.app.stdin = strings.NewReader("y\n")
+	code := h.run("reapply-revocations", "--since", revokeSince, "--export-dir", root, "--no-witness")
+	if code != exitError || !strings.Contains(h.stderr.String(), "No witness was checked") {
 		t.Fatal(h.transcript(code))
 	}
 	want := []string{
@@ -209,7 +211,8 @@ func TestReapplyRevocations(t *testing.T) {
 	// line says what happened.
 	delete(f.answers, "/v1/cluster/nodes/"+revokedSrv)
 	delete(f.answers, "/v1/cluster/nodes/"+revokedNode)
-	if code := h.run("reapply-revocations", "--since", revokeSince, "--export-dir", root, "--yes", "--json"); code != exitOK {
+	h.app.stdin = strings.NewReader("y\n")
+	if code := h.run("reapply-revocations", "--since", revokeSince, "--export-dir", root, "--no-witness", "--json"); code != exitOK {
 		t.Fatal(h.transcript(code))
 	}
 	var rep reapplyReport
@@ -229,8 +232,8 @@ func TestReapplyRevocations(t *testing.T) {
 }
 
 // TestReapplyRevocationsAsksFirst: nothing changes until someone says yes.
-// --dry-run only lists; without a terminal the command needs --yes; at a
-// terminal, anything but y or yes changes nothing.
+// --dry-run only lists; without a witness the command asks at a terminal
+// and nowhere else; at a terminal, anything but y or yes changes nothing.
 func TestReapplyRevocationsAsksFirst(t *testing.T) {
 	root, _ := revocationExport(t)
 	h := newHarness(t)
@@ -245,17 +248,18 @@ func TestReapplyRevocationsAsksFirst(t *testing.T) {
 	}
 	var rep reapplyReport
 	h.jsonOut(&rep)
-	if !rep.DryRun || len(rep.Revocations) != 5 || rep.Revocations[0].Outcome != "" {
+	if !rep.DryRun || rep.Witnessed || len(rep.Revocations) != 5 || rep.Revocations[0].Outcome != "" {
 		t.Fatalf("dry run %+v", rep)
 	}
 
+	noWitness := append(base, "--no-witness")
 	h.app.stdin = strings.NewReader("n\n")
-	if code := h.run(base...); code != exitError || !strings.Contains(h.stderr.String(), "Revoke these 5 again (nodes with --force)? [y/N]") ||
+	if code := h.run(noWitness...); code != exitError || !strings.Contains(h.stderr.String(), "Revoke these 5 again (nodes with --force)? [y/N]") ||
 		!strings.Contains(h.stderr.String(), "nothing changed") {
 		t.Fatal(h.transcript(code))
 	}
 	h.app.stdinIsTTY = false
-	if code := h.run(base...); code != exitUsage || !strings.Contains(h.stderr.String(), "Run again with --yes") {
+	if code := h.run(noWitness...); code != exitUsage || !strings.Contains(h.stderr.String(), "--no-witness needs a terminal") {
 		t.Fatal(h.transcript(code))
 	}
 	if got := f.made(); len(got) != 0 {
@@ -264,17 +268,19 @@ func TestReapplyRevocationsAsksFirst(t *testing.T) {
 
 	h.app.stdinIsTTY = true
 	h.app.stdin = strings.NewReader("yes\n")
-	if code := h.run(base...); code != exitOK || len(f.made()) != 5 {
+	if code := h.run(noWitness...); code != exitOK || len(f.made()) != 5 {
 		t.Fatalf("%s\ncalls %v", h.transcript(code), f.made())
 	}
 }
 
-// TestReapplyRevocationsExportChecks: a record that no longer links into
-// its node's chain is not used, and the run says the export failed its
-// check. What did check out is still re-applied: a revoke is the safe way
-// to be wrong. An export with nothing to re-apply says so.
+// TestReapplyRevocationsExportChecks: a node whose records fail the check
+// may have had records changed or added, not only lost, so none of its
+// revokes is made: each is listed as skipped, the question says why, and
+// the last line says the export failed. The other node's revokes go
+// through. --include-failed-nodes makes the skipped ones too, never a
+// record that did not link. An export with nothing to re-apply says so.
 func TestReapplyRevocationsExportChecks(t *testing.T) {
-	root, _ := revocationExport(t)
+	root, fullID := revocationExport(t)
 	batch := filepath.Join(root, "node=node-a", "2026", "11", "20", "node-a_0.jsonl")
 	raw, err := os.ReadFile(batch)
 	if err != nil {
@@ -290,28 +296,185 @@ func TestReapplyRevocationsExportChecks(t *testing.T) {
 	h := newHarness(t)
 	f := newFakeRevokes(t, h)
 	h.app.stdin = strings.NewReader("y\n")
-	if code := h.run("reapply-revocations", "--since", revokeSince, "--export-dir", root); code != exitError {
+	args := []string{"reapply-revocations", "--since", revokeSince, "--export-dir", root, "--no-witness"}
+	if code := h.run(args...); code != exitError {
 		t.Fatal(h.transcript(code))
 	}
-	if !strings.Contains(h.stdout.String(), "FAIL  node node-a") || !strings.Contains(h.stderr.String(), "The export did not check out (FAIL)") {
+	out := h.stdout.String()
+	if !strings.Contains(out, "FAIL  node node-a") || !strings.Contains(h.stderr.String(), "records may have been changed or added, not only lost") ||
+		!strings.Contains(h.stderr.String(), "Revoke these 3 again") {
 		t.Fatal(h.transcript(exitError))
 	}
-	for _, call := range f.made() {
-		if strings.Contains(call, "wkr-live") {
-			t.Fatalf("acted on a forged record: %v", f.made())
-		}
+	want := []string{"/v1/cluster/join-tokens/" + revokedJoin, "/v1/tokens/" + fullID, "/v1/cluster/nodes/" + revokedSrv + "?force=true"}
+	if got := f.made(); strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("calls\n got %v\nwant only node-b's %v", got, want)
 	}
-	if len(f.made()) == 0 {
-		t.Fatal("the records that checked out were not re-applied")
+	if !strings.Contains(collapseSpaces(out), collapseSpaces("token  "+revokedTokA+"  skipped  "+skippedDetail)) ||
+		!strings.Contains(out, "Skipped (export check failed)") || strings.Contains(out, "wkr-live") {
+		t.Fatalf("skipped lines:\n%s", out)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if last := lines[len(lines)-1]; !strings.HasPrefix(last, "The export FAILED its check:") || !strings.Contains(last, "revoke(s) were skipped") {
+		t.Fatalf("last line %q; want the export's FAIL", last)
+	}
+
+	// --include-failed-nodes: node-a's revokes that linked are made too.
+	h = newHarness(t)
+	f = newFakeRevokes(t, h)
+	h.app.stdin = strings.NewReader("y\n")
+	if code := h.run(append(args, "--include-failed-nodes", "--json")...); code != exitError {
+		t.Fatal(h.transcript(code))
+	}
+	var rep reapplyReport
+	h.jsonOut(&rep)
+	if !strings.Contains(strings.Join(f.made(), " "), "/v1/tokens/"+revokedTokA) || strings.Contains(strings.Join(f.made(), " "), "wkr-live") ||
+		!strings.Contains(h.stderr.String(), "--include-failed-nodes: the revokes from the nodes that failed are in this list") {
+		t.Fatalf("%s\ncalls %v", h.transcript(exitError), f.made())
+	}
+	for _, rev := range rep.Revocations {
+		if rev.Outcome == revocationSkipped {
+			t.Fatalf("skipped with --include-failed-nodes: %+v", rev)
+		}
 	}
 
 	// Nothing after --since: nothing to do, and no question.
 	root2, _ := revocationExport(t)
 	h2 := newHarness(t)
 	f2 := newFakeRevokes(t, h2)
-	if code := h2.run("reapply-revocations", "--since", "2026-11-21T00:00:00Z", "--export-dir", root2); code != exitOK ||
+	if code := h2.run("reapply-revocations", "--since", "2026-11-21T00:00:00Z", "--export-dir", root2, "--no-witness"); code != exitOK ||
 		!strings.Contains(h2.stdout.String(), "nothing to re-apply") || len(f2.made()) != 0 {
 		t.Fatal(h2.transcript(code))
+	}
+}
+
+// TestReapplyRevocationsSkipsFailedNodes is the review's probe B: a node
+// whose chain breaks after a record that still links. That record is
+// skipped, not made, with or without --yes; nothing is left to ask, and
+// the run ends on the export's FAIL.
+func TestReapplyRevocationsSkipsFailedNodes(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, 11, 20, 3, 0, 0, 0, time.UTC)
+	writeNodeExport(t, root, "node-a", []auditlog.Event{
+		apiRecord(at, http.MethodDelete, "/v1/cluster/nodes/{id}", "wkr-live", 200, revokeCaller),
+		apiRecord(at.Add(time.Minute), http.MethodDelete, "/v1/tokens/{id}", "tok_AdminAdmin01", 204, revokeCaller),
+	})
+	batch := filepath.Join(root, "node=node-a", "2026", "11", "20", "node-a_0.jsonl")
+	raw, err := os.ReadFile(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := bytes.Replace(raw, []byte(`"target":"tok_AdminAdmin01"`), []byte(`"target":"tok_OtherOther01"`), 1)
+	if bytes.Equal(forged, raw) {
+		t.Fatal("nothing to break")
+	}
+	if err := os.WriteFile(batch, forged, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t)
+	f := newFakeRevokes(t, h)
+	code := h.run("reapply-revocations", "--since", revokeSince, "--export-dir", root, "--no-witness")
+	out := h.stdout.String()
+	if code != exitError || len(f.made()) != 0 || strings.Contains(h.stderr.String(), "[y/N]") ||
+		!strings.Contains(collapseSpaces(out), collapseSpaces("node  wkr-live  "+revokeCaller+"  node-a")) {
+		t.Fatalf("%s\ncalls %v", h.transcript(code), f.made())
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if last := lines[len(lines)-1]; last != "The export FAILED its check: 1 revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them." {
+		t.Fatalf("last line %q", last)
+	}
+}
+
+// TestReapplyRevocationsNeedsAWitness is the review's probe A: an export
+// of a node that never was, whose two records link only to each other,
+// passes a check with no witness. So a run that revokes needs --witness,
+// and then only the nodes the witness knows are read: the forged node's
+// revokes of the admin's token and of a live worker are never made.
+// --no-witness asks a person, and never goes with --yes.
+func TestReapplyRevocationsNeedsAWitness(t *testing.T) {
+	start := time.Now().UTC().Add(-6 * time.Hour).Truncate(time.Minute)
+	fake := auditFake(t)
+	newAuditNodeWith("node-a", start, 30, []auditlog.Event{
+		apiRecord(time.Time{}, http.MethodDelete, "/v1/tokens/{id}", revokedTokA, 204, revokeCaller),
+		apiRecord(time.Time{}, http.MethodDelete, "/v1/cluster/nodes/{id}", revokedNode, 200, revokeCaller),
+	}).publish(fake, 0)
+	evil := []auditlog.Event{
+		apiRecord(start.Add(time.Hour), http.MethodDelete, "/v1/tokens/{id}", "tok_AdminAdmin01", 204, revokeCaller),
+		apiRecord(start.Add(time.Hour+time.Minute), http.MethodDelete, "/v1/cluster/nodes/{id}", "wkr-live", 200, revokeCaller),
+	}
+	prev := auditlog.GenesisPrevHash
+	for i := range evil {
+		evil[i].NodeID, evil[i].EventID = "node-evil", fmt.Sprintf("node-evil-%d", i)
+		auditlog.LinkEvent(prev, &evil[i])
+		prev = evil[i].EventHash
+	}
+	last := evil[1].Time.Add(time.Second)
+	fake.Put("audit", auditexport.ObjectKey("audit", "node-evil", "node-evil:0:0", last), batchBody(evil))
+	s3 := []string{"reapply-revocations", "--export", "s3://audit/audit", "--endpoint", fake.URL, "--region", "us-east-1", "--path-style", "--since", start.Format(time.RFC3339)}
+	witness := append(append([]string(nil), s3...), "--witness", "s3://witness/witness/")
+
+	h := newHarness(t)
+	f := newFakeRevokes(t, h)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{append(append([]string(nil), s3...), "--yes"), "a run that revokes needs --witness"},
+		{append(append([]string(nil), s3...), "--no-witness", "--yes"), "--no-witness does not go with --yes"},
+		{append(append([]string(nil), witness...), "--no-witness"), "--witness and --no-witness do not go together"},
+	} {
+		if code := h.run(tc.args...); code != exitUsage || !strings.Contains(h.stderr.String(), tc.want) {
+			t.Fatalf("%v: %s", tc.args, h.transcript(code))
+		}
+	}
+	if got := f.made(); len(got) != 0 {
+		t.Fatalf("calls on a refused run: %v", got)
+	}
+
+	// With the witness: node-a's revokes, and nothing of node-evil's.
+	h.app.stdinIsTTY = false
+	if code := h.run(witness...); code != exitUsage || !strings.Contains(h.stderr.String(), "Run again with --yes") {
+		t.Fatal(h.transcript(code))
+	}
+	if code := h.run(append(witness, "--yes")...); code != exitOK {
+		t.Fatal(h.transcript(code))
+	}
+	want := []string{"/v1/tokens/" + revokedTokA, "/v1/cluster/nodes/" + revokedNode + "?force=true"}
+	if got := f.made(); strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("calls\n got %v\nwant %v\n%s", got, want, h.stdout.String())
+	}
+	if out := h.stdout.String(); strings.Contains(out, "node-evil") || strings.Contains(out, "tok_AdminAdmin01") || strings.Contains(h.stderr.String(), "No witness was checked") {
+		t.Fatalf("the forged node was read:\n%s", h.transcript(exitOK))
+	}
+
+	// --no-witness reads the forged node too, so it says so and asks.
+	h.app.stdinIsTTY = true
+	h.app.stdin = strings.NewReader("n\n")
+	if code := h.run(append(append([]string(nil), s3...), "--no-witness")...); code != exitError ||
+		!strings.Contains(h.stdout.String(), "tok_AdminAdmin01") || !strings.Contains(h.stderr.String(), "No witness was checked (--no-witness)") {
+		t.Fatal(h.transcript(code))
+	}
+	if got := f.made(); len(got) != len(want) {
+		t.Fatalf("calls after a no: %v", got)
+	}
+}
+
+// TestPickRevocations: the first revoke of each kind and id is used, from
+// a node that checked out when one recorded it; one only failed nodes
+// recorded is skipped once.
+func TestPickRevocations(t *testing.T) {
+	at := time.Date(2026, 11, 20, 3, 0, 0, 0, time.UTC)
+	rev := func(m int, id, node string) revocation {
+		return revocation{Kind: "token", ID: id, Time: at.Add(time.Duration(m) * time.Minute), NodeID: node}
+	}
+	found := []revocation{rev(5, "tok_b", "bad"), rev(1, "tok_a", "bad"), rev(3, "tok_a", "good"), rev(4, "tok_a", "good"), rev(6, "tok_b", "bad")}
+	got := pickRevocations(found, map[string]bool{"bad": true}, false)
+	if len(got) != 2 || got[0].ID != "tok_a" || got[0].NodeID != "good" || !got[0].Time.Equal(at.Add(3*time.Minute)) || got[0].Outcome != "" ||
+		got[1].ID != "tok_b" || got[1].Outcome != revocationSkipped || got[1].Error != skippedDetail || !got[1].Time.Equal(at.Add(5*time.Minute)) {
+		t.Fatalf("picked %+v", got)
+	}
+	got = pickRevocations(found, map[string]bool{"bad": true}, true)
+	if len(got) != 2 || got[0].NodeID != "bad" || got[1].Outcome != "" {
+		t.Fatalf("with failed nodes %+v", got)
 	}
 }
 
@@ -326,7 +489,8 @@ func TestReapplyRevocationsUsage(t *testing.T) {
 		{[]string{"--since", "1d"}, exitUsage, "exactly one of --export or --export-dir"},
 		{[]string{"--since", "1d", "--export-dir", root, "extra"}, exitUsage, "unexpected argument"},
 		{[]string{"--nope"}, exitUsage, "nope"},
-		{[]string{"--since", "1d", "--export-dir", root}, exitError, "no nodes found"},
+		{[]string{"--since", "1d", "--export-dir", root}, exitUsage, "a run that revokes needs --witness"},
+		{[]string{"--since", "1d", "--export-dir", root, "--dry-run"}, exitError, "no nodes found"},
 	} {
 		h := newHarness(t)
 		if code := h.run(append([]string{"reapply-revocations"}, tc.args...)...); code != tc.code ||

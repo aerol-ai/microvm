@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -122,7 +123,8 @@ func getDeniedNodes(ctx context.Context, a *app, c *commonFlags, call kindCall) 
 const reapplyRevocationsHelp = `Revoke again what a restore of the cluster's servers brought back.
 
 Usage: aerolvm reapply-revocations --since <backup time>
-         (--export s3://<bucket>[/<prefix>] | --export-dir <dir>) [--dry-run] [--yes]
+         (--export s3://<bucket>[/<prefix>] | --export-dir <dir>)
+         (--witness s3://<bucket>[/<prefix>] | --no-witness | --dry-run) [--yes]
 
 A backup holds the cluster's records as they were when it was taken. So a
 restore brings back the API tokens, nodes and join tokens deleted after it.
@@ -133,10 +135,17 @@ delete jointoken would. A node delete goes with --force: the restored
 records may still place sandboxes on the node.
 
 Give the time the backup was taken, or a little before it, as --since. The
-export is checked as audit search checks it, and only records that link
-into their node's chain are used. If the export does not check out, the
-command still re-applies what it found, then says so and exits non-zero:
-some revokes may be missing.
+export is checked as audit verify checks it, and only records that link
+into their node's chain are used. A run that revokes needs --witness:
+without the witnessed heads, an export someone wrote passes the check.
+Without a witness bucket, --no-witness runs at a terminal only: it asks,
+and never goes with --yes.
+
+A node whose records FAIL the check may have had records changed or
+added, not only lost. Its revokes are listed as skipped (export check
+failed) and not made; --include-failed-nodes makes them too. An
+INCOMPLETE export may miss some revokes: what it found is made, and the
+last line says so.
 
 Running it twice is safe. A token or join token that is gone already
 counts as revoked (already_gone). A node the restored cluster has no
@@ -148,26 +157,28 @@ audit record. It needs an admin. On a remote cell, a delete of one of the
 cell's own servers needs Aerol (a fleet ticket): it fails here, and the
 others go on.
 
-
 Flags:
-  --since T              the backup's time (RFC3339), or a time back from now (36h, 2d)
-  --export URL           the audit export in S3
-  --export-dir DIR       the audit export in a folder
-  --witness URL          also check each node's records against its witnessed heads
-  --node ID              read only this node's records (repeat)
-  --dry-run              list what would be revoked, and change nothing
-  --yes                  do not ask first (needed when stdin is not a terminal)
-  --json                 print {"result","since","dry_run","revocations":[...]}
+  --since T                the backup's time (RFC3339), or a time back from now (36h, 2d)
+  --export URL             the audit export in S3
+  --export-dir DIR         the audit export in a folder
+  --witness URL            check each node's records against its witnessed heads
+                           (needed to revoke)
+  --no-witness             revoke without a witness: at a terminal only, never with --yes
+  --include-failed-nodes   also make the revokes of nodes that failed the check
+  --node ID                read only this node's records (repeat)
+  --dry-run                list what would be revoked, and change nothing
+  --yes                    do not ask first (needed when stdin is not a terminal)
+  --json                   print {"result","since","witnessed","dry_run","revocations":[...]}
   --region, --endpoint, --path-style, --retention, --max-lag,
   --fetch-concurrency, --local: as in audit search
 
 Exit status: 0 when every revoke went through and the export checked out;
-1 when a revoke failed or the export failed its check; 3 when the export is
-incomplete.
+1 when a revoke failed or the export failed its check; 2 for a usage
+error; 3 when the export is incomplete.
 
 Examples:
-  aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm --dry-run
-  aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm
+  aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm --witness s3://acme-witness/witness/ --dry-run
+  aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm --witness s3://acme-witness/witness/
 `
 
 // revocationKind is a route whose successful DELETE is a revoke, and the
@@ -207,7 +218,13 @@ const (
 	revocationAlreadyGone = "already_gone"
 	revocationNotDenied   = "not_denied"
 	revocationFailed      = "failed"
+	// revocationSkipped is a revoke only a node that failed the check
+	// recorded: not made, unless --include-failed-nodes.
+	revocationSkipped = "skipped"
 )
+
+// skippedDetail is why a revoke was not made.
+const skippedDetail = "export check failed"
 
 // notDeniedDetail is why a forced node delete that answers 404 is not done.
 // A token or join token the restored records do not hold is refused
@@ -255,13 +272,45 @@ type reapplyReport struct {
 	Revocations []revocation    `json:"revocations"`
 }
 
+// reapplyFlags are the flags that decide whether the command may act.
+type reapplyFlags struct {
+	dryRun, yes bool
+	// noWitness lets a run act on an export checked without a witness. A
+	// chain anyone writes links to itself, so without a witnessed head an
+	// export of forged records passes the check: a person must read the
+	// list and answer, so it never goes with --yes.
+	noWitness bool
+	// includeFailed acts on the revokes of nodes whose records failed the
+	// check too. A FAIL may mean records were changed or added, not only
+	// lost, so by default they are only listed.
+	includeFailed bool
+}
+
+// check refuses the flags that would let records nobody can vouch for
+// revoke a token or deny a node. Its error is a usage error.
+func (f reapplyFlags) check(witnessed bool) error {
+	switch {
+	case f.noWitness && witnessed:
+		return errors.New("--witness and --no-witness do not go together")
+	case f.dryRun:
+		return nil
+	case f.noWitness && f.yes:
+		return errors.New("--no-witness does not go with --yes: without a witness, a forged export passes the check, so a person must read the list and answer")
+	case !witnessed && !f.noWitness:
+		return errors.New("a run that revokes needs --witness: without it, an export someone wrote passes the check. Use --dry-run to only list, or --no-witness at a terminal to be asked")
+	}
+	return nil
+}
+
 func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 	const verbName = "reapply-revocations"
 	fs, c := a.newFlagSet(verbName)
 	src := bindAuditSource(fs)
-	var dryRun, yes bool
-	fs.BoolVar(&dryRun, "dry-run", false, "")
-	fs.BoolVar(&yes, "yes", false, "")
+	var fl reapplyFlags
+	fs.BoolVar(&fl.dryRun, "dry-run", false, "")
+	fs.BoolVar(&fl.yes, "yes", false, "")
+	fs.BoolVar(&fl.noWitness, "no-witness", false, "")
+	fs.BoolVar(&fl.includeFailed, "include-failed-nodes", false, "")
 	pos, _, err := parseArgs(fs, args)
 	if err != nil {
 		return a.flagError(c, verbName, err)
@@ -274,19 +323,17 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 	if err != nil {
 		return a.usageError(c, verbName, "%v", err)
 	}
+	if err := fl.check(opts.hasWitness); err != nil {
+		return a.usageError(c, verbName, "%v", err)
+	}
 	opts.filter = auditlog.SearchFilter{Kind: auditlog.KindAPI, Result: auditlog.APIResultOK, Since: opts.since}
-	found := map[string]bool{}
-	var revs []revocation
-	opts.keep = func(ev auditlog.Event) bool {
-		rev, ok := revocationOf(ev)
-		if !ok {
-			return false
-		}
-		// The first record of each; a later one is a revoke made again
-		// (by an earlier run of this command, or by hand).
-		if key := rev.Kind + "/" + rev.ID; !found[key] {
-			found[key] = true
-			revs = append(revs, rev)
+	var found []revocation
+	opts.keep = func(nodeID string, ev auditlog.Event) bool {
+		if rev, ok := revocationOf(ev); ok {
+			// The node whose chain it linked into: its verdict is the
+			// record's, whatever node the record names.
+			rev.NodeID = nodeID
+			found = append(found, rev)
 		}
 		return false // kept here, not in the report
 	}
@@ -296,27 +343,41 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 	if err != nil {
 		return a.fail(c, err, auditErrorExit(received))
 	}
-	sort.SliceStable(revs, func(i, j int) bool { return revs[i].Time.Before(revs[j].Time) })
-	out := reapplyReport{Result: report.Result, Since: opts.since.UTC(), Witnessed: report.Witnessed, DryRun: dryRun, Revocations: revs}
+	revs := pickRevocations(found, failedNodes(report.Nodes), fl.includeFailed)
+	out := reapplyReport{Result: report.Result, Since: opts.since.UTC(), Witnessed: report.Witnessed, DryRun: fl.dryRun, Revocations: revs}
 	if out.Revocations == nil {
 		out.Revocations = []revocation{}
+	}
+	toDo, skipped := 0, 0
+	for _, rev := range revs {
+		if rev.Outcome == revocationSkipped {
+			skipped++
+		} else {
+			toDo++
+		}
 	}
 	if !c.json {
 		printRevocations(a.stdout, out)
 		printAuditReport(a.stdout, auditReport{Result: report.Result, WindowStart: report.WindowStart, CheckedAt: report.CheckedAt, Nodes: report.Nodes})
 	}
-	if len(revs) == 0 || dryRun {
+	if toDo == 0 || fl.dryRun {
 		if c.json {
 			a.printJSON(out)
+		} else {
+			printReapplyVerdict(a.stdout, report.Result, skipped)
 		}
 		return auditResultExit(report.Result)
 	}
-	if code, ok := a.confirmReapply(c, len(revs), report.Result, yes); !ok {
+	a.warnReapply(report.Result, report.Witnessed, skipped, fl.includeFailed)
+	if code, ok := a.confirmReapply(c, toDo, fl); !ok {
 		return code
 	}
 	failed := false
 	for i := range revs {
 		rev := &revs[i]
+		if rev.Outcome == revocationSkipped {
+			continue
+		}
 		err := a.clusterCall(ctx, c, http.MethodDelete, rev.path, nil, nil)
 		switch {
 		case err == nil:
@@ -335,6 +396,7 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 		a.printJSON(out)
 	} else {
 		printReapplied(a.stdout, revs, failed)
+		printReapplyVerdict(a.stdout, report.Result, skipped)
 	}
 	if failed {
 		return exitError
@@ -342,18 +404,74 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 	return auditResultExit(report.Result)
 }
 
+// failedNodes is the nodes whose records failed the check.
+func failedNodes(nodes []auditlog.NodeReport) map[string]bool {
+	failed := map[string]bool{}
+	for _, n := range nodes {
+		if n.Result == auditlog.ResultFail {
+			failed[n.NodeID] = true
+		}
+	}
+	return failed
+}
+
+// pickRevocations orders the revokes found by time and keeps the first of
+// each kind and id: a later one is a revoke made again (by an earlier run,
+// or by hand). A revoke from a node that failed the check is skipped, as
+// SearchNode's FAIL says its matches are not evidence, unless
+// includeFailed. One a node that checked out also recorded is used from
+// that node, and not listed as skipped.
+func pickRevocations(found []revocation, failed map[string]bool, includeFailed bool) []revocation {
+	sort.SliceStable(found, func(i, j int) bool { return found[i].Time.Before(found[j].Time) })
+	use := map[string]bool{}
+	var revs []revocation
+	for _, rev := range found {
+		if key := rev.Kind + "/" + rev.ID; !use[key] && (includeFailed || !failed[rev.NodeID]) {
+			use[key] = true
+			revs = append(revs, rev)
+		}
+	}
+	skip := map[string]bool{}
+	for _, rev := range found {
+		if key := rev.Kind + "/" + rev.ID; !use[key] && !skip[key] {
+			skip[key] = true
+			rev.Outcome, rev.Error = revocationSkipped, skippedDetail
+			revs = append(revs, rev)
+		}
+	}
+	sort.SliceStable(revs, func(i, j int) bool { return revs[i].Time.Before(revs[j].Time) })
+	return revs
+}
+
+// warnReapply says, before any revoke and whether or not it asks, what the
+// check could not vouch for.
+func (a *app) warnReapply(result auditlog.Result, witnessed bool, skipped int, includeFailed bool) {
+	if !witnessed {
+		fmt.Fprintln(a.stderr, "No witness was checked (--no-witness): an export someone wrote passes the check. Read the list above before you answer.")
+	}
+	switch {
+	case result == auditlog.ResultFail && includeFailed:
+		fmt.Fprintln(a.stderr, "The export FAILED its check: records may have been changed or added, not only lost. --include-failed-nodes: the revokes from the nodes that failed are in this list.")
+	case result == auditlog.ResultFail:
+		fmt.Fprintf(a.stderr, "The export FAILED its check: records may have been changed or added, not only lost. The %d revoke(s) from the nodes that failed are skipped.\n", skipped)
+	case result != auditlog.ResultPass:
+		fmt.Fprintf(a.stderr, "The export did not check out (%s): this list may miss some revokes.\n", result)
+	}
+}
+
 // confirmReapply asks before the revokes: at a terminal it waits for a
-// yes; anywhere else it needs --yes (the CLI never waits on a pipe).
-func (a *app) confirmReapply(c *commonFlags, n int, result auditlog.Result, yes bool) (int, bool) {
-	if yes {
+// yes; anywhere else it needs --yes (the CLI never waits on a pipe), which
+// --no-witness never takes.
+func (a *app) confirmReapply(c *commonFlags, n int, fl reapplyFlags) (int, bool) {
+	if fl.yes {
 		return exitOK, true
 	}
 	const verbName = "reapply-revocations"
+	if !a.stdinIsTTY && fl.noWitness {
+		return a.usageError(c, verbName, "nothing changed: --no-witness needs a terminal, where a person reads the list and answers. To run from a script, give --witness and --yes"), false
+	}
 	if !a.stdinIsTTY {
 		return a.usageError(c, verbName, "nothing changed: stdin is not a terminal, so there is no one to ask. Run again with --yes"), false
-	}
-	if result != auditlog.ResultPass {
-		fmt.Fprintf(a.stderr, "The export did not check out (%s): this list may miss some revokes.\n", result)
 	}
 	fmt.Fprintf(a.stderr, "Revoke these %d again (nodes with --force)? [y/N] ", n)
 	switch strings.ToLower(strings.TrimSpace(readLine(a.stdin))) {
@@ -364,19 +482,32 @@ func (a *app) confirmReapply(c *commonFlags, n int, result auditlog.Result, yes 
 	return exitError, false
 }
 
-// printRevocations lists what the export says was revoked.
+// printRevocations lists what the export says was revoked, then what it
+// skipped.
 func printRevocations(w io.Writer, r reapplyReport) {
 	since := r.Since.Format(time.RFC3339)
 	if len(r.Revocations) == 0 {
 		fmt.Fprintf(w, "No API token, node or join token was revoked since %s, by the export: nothing to re-apply.\n", since)
 		return
 	}
-	fmt.Fprintf(w, "Revoked since %s, by the export:\n", since)
-	rows := make([][]string, 0, len(r.Revocations))
+	var use, skipped [][]string
 	for _, rev := range r.Revocations {
-		rows = append(rows, []string{rev.Time.Format(time.RFC3339), rev.Kind, rev.ID, orDash(rev.Caller), rev.NodeID})
+		row := []string{rev.Time.Format(time.RFC3339), rev.Kind, rev.ID, orDash(rev.Caller), rev.NodeID}
+		if rev.Outcome == revocationSkipped {
+			skipped = append(skipped, row)
+		} else {
+			use = append(use, row)
+		}
 	}
-	table(w, "WHEN\tKIND\tID\tBY\tRECORDED ON", rows)
+	const head = "WHEN\tKIND\tID\tBY\tRECORDED ON"
+	if len(use) > 0 {
+		fmt.Fprintf(w, "Revoked since %s, by the export:\n", since)
+		table(w, head, use)
+	}
+	if len(skipped) > 0 {
+		fmt.Fprintln(w, "Skipped (export check failed): their node's records failed the check, so they may have been changed or added. --include-failed-nodes acts on them too:")
+		table(w, head, skipped)
+	}
 	if r.DryRun {
 		fmt.Fprintln(w, "--dry-run: nothing was changed.")
 	}
@@ -397,4 +528,20 @@ func printReapplied(w io.Writer, revs []revocation, failed bool) {
 		return
 	}
 	fmt.Fprintln(w, "Check: aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens.")
+}
+
+// printReapplyVerdict ends the output with the export's verdict when it is
+// not PASS, so the last line never reads as a clean run.
+func printReapplyVerdict(w io.Writer, result auditlog.Result, skipped int) {
+	switch result {
+	case auditlog.ResultPass:
+	case auditlog.ResultFail:
+		if skipped > 0 {
+			fmt.Fprintf(w, "The export FAILED its check: %d revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n", skipped)
+			return
+		}
+		fmt.Fprintln(w, "The export FAILED its check: records may have been changed or added. Find out why (aerolvm audit verify).")
+	default:
+		fmt.Fprintf(w, "The export is %s: some revokes may be missing. Run this again when the export has caught up.\n", result)
+	}
 }
