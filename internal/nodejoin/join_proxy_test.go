@@ -207,8 +207,25 @@ func TestJoinTransportProxy(t *testing.T) {
 	if joinTransport(&tls.Config{}, true).Proxy == nil {
 		t.Fatal("a remote join takes no proxy")
 	}
-	if got := proxyOf(&http.Client{Transport: roundTripFunc(nil)}, &http.Request{URL: &url.URL{Scheme: "https", Host: "x:1"}}); got != "" {
+	req := &http.Request{URL: &url.URL{Scheme: "https", Host: "x:1"}}
+	if got := proxyOf(&http.Client{Transport: roundTripFunc(nil)}, req); got != "" {
 		t.Fatalf("a transport of another kind names proxy %q", got)
+	}
+	// The join's error names the proxy its transport took, by name only,
+	// and none when the transport's Proxy names none or fails.
+	pu, _ := url.Parse("http://user:s3cret@proxy.example:3128")
+	for _, tc := range []struct {
+		name  string
+		proxy func(*http.Request) (*url.URL, error)
+		want  string
+	}{
+		{"a proxy", http.ProxyURL(pu), "http://proxy.example:3128"},
+		{"no proxy for this address", func(*http.Request) (*url.URL, error) { return nil, nil }, ""},
+		{"a proxy setting that does not parse", func(*http.Request) (*url.URL, error) { return nil, errors.New("bad HTTPS_PROXY") }, ""},
+	} {
+		if got := proxyOf(&http.Client{Transport: &http.Transport{Proxy: tc.proxy}}, req); got != tc.want {
+			t.Errorf("%s: proxyOf = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 
