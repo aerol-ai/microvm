@@ -83,7 +83,7 @@ func TestDeleteNodeLeaderPaths(t *testing.T) {
 		t.Fatalf("live worker without force = %v", err)
 	}
 	res, err = leader.DeleteNode(ctx, "wkr-1", true)
-	if err != nil || !res.Denied || res.AlreadyDeleted || res.Orphaned != 1 || res.Role != config.NodeRoleWorker {
+	if err != nil || !res.Denied || res.AlreadyDeleted || res.NoRecord || res.Orphaned != 1 || res.Role != config.NodeRoleWorker {
 		t.Fatalf("delete worker = %+v %v", res, err)
 	}
 	if !leader.IsNodeDenied("wkr-1") || !leader.IsNodeDrained("wkr-1") {
@@ -173,7 +173,7 @@ func TestDeleteNodeOfAJoinedNodeGossipDropped(t *testing.T) {
 	}
 
 	res, err := leader.DeleteNode(ctx, "wkr-lost", false)
-	if err != nil || !res.Denied || res.AlreadyDeleted || res.Role != config.NodeRoleWorker {
+	if err != nil || !res.Denied || res.AlreadyDeleted || res.NoRecord || res.Role != config.NodeRoleWorker {
 		t.Fatalf("delete a joined worker gossip dropped = %+v %v, want denied as a worker", res, err)
 	}
 	if !leader.IsNodeDenied("wkr-lost") || listed("wkr-lost") {
@@ -271,7 +271,7 @@ func TestForcedDeleteDeniesANodeTheClusterDoesNotKnow(t *testing.T) {
 	}
 
 	res, err := leader.DeleteNode(ctx, id, true)
-	if err != nil || !res.Denied || res.AlreadyDeleted || res.RaftRemoved || res.Role != "" || res.Orphaned != 0 || res.Reassigned != 0 {
+	if err != nil || !res.Denied || res.AlreadyDeleted || !res.NoRecord || res.RaftRemoved || res.Role != "" || res.Orphaned != 0 || res.Reassigned != 0 {
 		t.Fatalf("forced delete of an unknown node = %+v %v", res, err)
 	}
 	if !leader.refuseDeniedPeer(id) || !IsDeniedPeer(leader, id) {
@@ -297,7 +297,7 @@ func TestForcedDeleteDeniesANodeTheClusterDoesNotKnow(t *testing.T) {
 		t.Fatalf("workers do not get the deny: %+v %v", feed, changed)
 	}
 	// A retry finds the record and says so.
-	if res, err := leader.DeleteNode(ctx, id, true); err != nil || !res.Denied || !res.AlreadyDeleted {
+	if res, err := leader.DeleteNode(ctx, id, true); err != nil || !res.Denied || !res.AlreadyDeleted || res.NoRecord {
 		t.Fatalf("repeat forced delete = %+v %v", res, err)
 	}
 

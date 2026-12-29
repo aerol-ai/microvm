@@ -207,6 +207,17 @@ func (f *fakeCluster) serve(w http.ResponseWriter, r *http.Request) {
 func (f *fakeCluster) serveNode(w http.ResponseWriter, r *http.Request, rest string) {
 	id, action, _ := strings.Cut(rest, "/")
 	m := f.member(id)
+	if m == nil && r.Method == http.MethodDelete && action == "" && r.URL.Query().Get("force") == "true" {
+		// Since #2650 a forced delete of an ID the cluster has no record
+		// of writes its deny, and a repeat finds that deny.
+		res := map[string]any{"node_id": id, "denied": true, "no_record": true}
+		if f.deleted[id] {
+			res = map[string]any{"node_id": id, "denied": true, "already_deleted": true}
+		}
+		f.deleted[id] = true
+		writeFakeJSON(w, http.StatusOK, res)
+		return
+	}
 	if m == nil || f.deleted[id] {
 		body := map[string]string{"error": "cluster: unknown node"}
 		if f.deleted[id] && r.Method == http.MethodGet && action == "" {
@@ -763,6 +774,23 @@ func TestDeleteNodeVerb(t *testing.T) {
 	}
 	if code := h.run("delete", "no", "old-1", "--force", "--json"); code != exitOK || !f.sawQuery("DELETE /v1/cluster/nodes/old-1?force=true") {
 		t.Fatalf("force = %d %q", code, h.stderr.String())
+	}
+	// A forced delete of an ID the cluster has no record of says it wrote
+	// only a deny, so a typo shows; a repeat reads as a plain delete.
+	if code := h.run("delete", "node", "wkr-typo", "--force"); code != exitOK ||
+		h.stdout.String() != "node \"wkr-typo\" denied: the cluster had no record of it, so only a deny was written. The ID is refused for about 90 days, or until a node joins again with it. Check the name if you did not expect this.\n" {
+		t.Fatalf("forced delete of an unknown id = %d %q %q", code, h.stdout.String(), h.stderr.String())
+	}
+	if code := h.run("delete", "node", "wkr-typo", "--force"); code != exitOK || h.stdout.String() != "node \"wkr-typo\" deleted\n" {
+		t.Fatalf("repeat = %d %q", code, h.stdout.String())
+	}
+	if code := h.run("delete", "node", "wkr-typo2", "--force", "--json"); code != exitOK {
+		t.Fatalf("--json = %d %q", code, h.stderr.String())
+	}
+	res = nil
+	h.jsonOut(&res)
+	if res["no_record"] != true || res["denied"] != true {
+		t.Fatalf("--json result = %+v", res)
 	}
 	f.busy["wkr-1"] = true
 	if code := h.run("delete", "node", "wkr-1", "srv-a"); code != exitError || !strings.Contains(h.stdout.String(), `node "srv-a" deleted`) {
