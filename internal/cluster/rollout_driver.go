@@ -1393,6 +1393,13 @@ func (n clusterNodeClient) Step(ctx context.Context, m Member, req UpgradeStepRe
 	if err != nil {
 		return UpgradeStepResponse{}, err
 	}
+	// The walk runs on the leader's own context, so the step takes the
+	// rollout's admin call from its record.
+	if n.c.fsm != nil {
+		if call, _, ok := n.c.fsm.rolloutCall(req.RolloutID); ok {
+			ctx = ContextWithActionLogCall(ctx, call.actionLogCall(m.NodeID))
+		}
+	}
 	var out UpgradeStepResponse
 	err = n.c.peerJSON(ctx, m, http.MethodPost, PublicNodesPath+url.PathEscape(m.NodeID)+NodeUpgradeStepSuffix, body, &out)
 	return out, err
@@ -1440,6 +1447,8 @@ func (c *Cluster) peerJSON(ctx context.Context, m Member, method, path string, b
 	if c.patToken != "" {
 		setPeerPAT(req, c.patToken)
 	}
+	// The admin call this command runs for (action_log_command_call.go).
+	setActionLogCallHeader(commandCallContext(ctx, m), req.Header)
 	resp, err := DoPeer(&client, req)
 	if err != nil {
 		return err

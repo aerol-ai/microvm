@@ -65,7 +65,7 @@ func (c *Cluster) UpgradePrepareOnPeer(ctx context.Context, nodeID string, req *
 	if err != nil {
 		return UpgradePrepareAnswer{}, err
 	}
-	return upgradePrepareOnPeer(ctx, client, c.patToken, c.nodeID, endpoint, req)
+	return upgradePrepareOnPeer(commandCallContext(ctx, m), client, c.patToken, c.nodeID, endpoint, req)
 }
 
 func upgradePrepareOnPeer(ctx context.Context, client *http.Client, pat, selfID, apiURL string, req *upgradewire.UpgradePrepareRequest) (UpgradePrepareAnswer, error) {
@@ -97,6 +97,9 @@ func upgradePrepareOnPeer(ctx context.Context, client *http.Client, pat, selfID,
 	if pat != "" {
 		setPeerPAT(hreq, pat)
 	}
+	// The admin call this pre-step runs for, when ctx keeps it
+	// (commandCallContext, action_log_command_call.go).
+	setActionLogCallHeader(ctx, hreq.Header)
 	resp, err := DoPeer(client, hreq)
 	if err != nil {
 		return UpgradePrepareAnswer{}, err
