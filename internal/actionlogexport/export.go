@@ -16,7 +16,8 @@
 // What it does when the cell's history is not the one it exported:
 //
 //   - The cell's numbers went back (its last event is below this
-//     gateway's cursor), or the first event after the cursor does not
+//     gateway's cursor on two pulls in a row: one can be a follower a
+//     moment behind), or the first event after the cursor does not
 //     chain to the event this gateway exported there, while the cell has
 //     not confirmed it: the cell was put back from an older backup. The
 //     gateway goes back to what the cell says the export holds and pulls
@@ -141,7 +142,9 @@ type Exporter struct {
 	cur   cursor
 	saved cursor
 	// inFork is true while a run of writes keeps finding other events.
-	inFork      bool
+	inFork bool
+	// behind is true after a pull whose last event was below the cursor.
+	behind      bool
 	lastConfirm time.Time
 	lastErr     string
 }
@@ -243,9 +246,20 @@ func (x *Exporter) Pass(ctx context.Context) (more bool, err error) {
 		return false, fmt.Errorf("action-log export: pull after %d: %w", x.cur.Seq, err)
 	}
 	if page.Last < x.cur.Seq {
-		x.rewind(page, fmt.Sprintf("the cell's last event is %d, below this gateway's %d", page.Last, x.cur.Seq))
+		// Any server answers a pull, and a follower's copy can trail the
+		// leader's by a moment, so one such page is no proof the cell went
+		// back. A cell put back from a backup is still below on the next
+		// pull, one Every later.
+		if !x.behind {
+			x.behind = true
+			x.logger.Debug("action-log export: the cell's last event is below this gateway's cursor; checking again next pass", "last", page.Last, "cursor", x.cur.Seq)
+			return false, nil
+		}
+		x.behind = false
+		x.rewind(page, fmt.Sprintf("the cell's last event is %d, below this gateway's %d on two pulls", page.Last, x.cur.Seq))
 		return true, nil
 	}
+	x.behind = false
 	first := true
 	for _, e := range page.Events {
 		if e.End() <= x.cur.Seq {

@@ -450,6 +450,9 @@ func TestExportRewindsWhenTheCellWentBack(t *testing.T) {
 	h := newHarness(t, cell, st, &cursor{Cell: "cell-a", Seq: 6, Hash: old[5].Hash})
 	rewinds, forks := rewindsTotal.Value(), forksTotal.Value()
 
+	if more := h.pass(t); more || rewindsTotal.Value() != rewinds || h.saved(t).Seq != 6 {
+		t.Fatalf("the first page below the cursor: more %v, %d rewinds, cursor %+v; want a wait", more, rewindsTotal.Value()-rewinds, h.saved(t))
+	}
 	if more := h.pass(t); !more || rewindsTotal.Value()-rewinds != 1 || h.saved(t) != (cursor{Cell: "cell-a", Seq: 3}) {
 		t.Fatalf("pass on a cell that went back: more %v, %d rewinds, cursor %+v", more, rewindsTotal.Value()-rewinds, h.saved(t))
 	}
@@ -483,6 +486,38 @@ func TestExportRewindsWhenTheCellWentBack(t *testing.T) {
 	h.pass(t)
 	if forksTotal.Value()-forks != 2 {
 		t.Fatalf("a second fork after plain writes counted %d forks in all, want 2", forksTotal.Value()-forks)
+	}
+}
+
+// A pull answered by a follower a moment behind the leader reads as a cell
+// that went back, once. The next pull, from a server that caught up, goes
+// on from the cursor: no rewind, nothing written twice.
+func TestExportWaitsOutALaggingServer(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3", "e4", "e5")
+	cell := newFakeCell(events...)
+	h := newHarness(t, cell, newFakeStream(), nil)
+	h.pass(t)
+	rewinds, breaks := rewindsTotal.Value(), chainBreaksTotal.Value()
+	cell.history = events[:3]
+	if more := h.pass(t); more || h.saved(t).Seq != 5 {
+		t.Fatalf("a lagging page: more %v, cursor %+v; want a wait at 5", more, h.saved(t))
+	}
+	cell.history = events
+	cell.add("e6")
+	h.pass(t)
+	if rewindsTotal.Value() != rewinds || chainBreaksTotal.Value() != breaks || len(h.st.written()) != 6 || h.saved(t).Seq != 6 {
+		t.Fatalf("after the lagging page: %d rewinds, %d breaks, writes %v", rewindsTotal.Value()-rewinds, chainBreaksTotal.Value()-breaks, h.st.written())
+	}
+	// A caught-up page in between starts the count again.
+	full := cell.history
+	cell.history = events[:3]
+	h.pass(t)
+	cell.history = full
+	h.pass(t)
+	cell.history = events[:3]
+	h.pass(t)
+	if rewindsTotal.Value() != rewinds {
+		t.Fatalf("two lagging pages with a good one between them rewound")
 	}
 }
 
