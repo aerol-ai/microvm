@@ -86,11 +86,121 @@ func TestChartEKSStackManagedValues(t *testing.T) {
 // eksManagedRender is the chart as a managed stack installs it.
 func eksManagedRender(t *testing.T) []map[string]any {
 	t.Helper()
+	return eksStackRender(t, eksStackValuesFiles(t), "values.yaml", "values-raft-log.yaml", "values-managed.yaml")
+}
+
+// The same with the edge (Domain and AcmeDnsHost from the launch link):
+// the installer's /tmp/values-edge.yaml, given to helm last, renders a
+// remote cell whose gateways sit behind an internet-facing Network Load
+// Balancer, with the edge's certificate through acme-dns, and, with the
+// sandboxes' issuer, every node told the issuer's address.
+func TestChartEKSStackEdgeValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, issuer string
+	}{
+		{name: "the edge and the sandboxes' issuer", issuer: "https://cell-1.edge.example"},
+		{name: "the edge without the sandboxes' issuer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := eksStackValuesFiles(t)
+			body, ok := files["values-edge.yaml"]
+			if !ok {
+				t.Fatal("the stack's installer writes no /tmp/values-edge.yaml")
+			}
+			// As the installer fills it in: yaml_str quotes each value (JSON).
+			issuerValues := ""
+			if tc.issuer != "" {
+				issuerValues = `cloudIdentity: { issuerURL: "` + tc.issuer + `" }`
+			}
+			files["values-edge.yaml"] = strings.NewReplacer(`${q_domain}`, `"cell-1.edge.example"`,
+				`${q_acme}`, `"https://acme.edge.example"`, `${issuer_values}`, issuerValues).Replace(body)
+			if strings.Contains(files["values-edge.yaml"], "${") {
+				t.Fatalf("values-edge.yaml has a variable this test does not fill in:\n%s", files["values-edge.yaml"])
+			}
+			docs := eksStackRender(t, files, "values.yaml", "values-raft-log.yaml", "values-managed.yaml", "values-edge.yaml")
+			var spec map[string]any
+			issuers := map[string]bool{}
+			for _, doc := range docs {
+				if doc["kind"] == "AerolCluster" {
+					spec = dig(doc, "spec")
+				}
+				walkEnv(doc, "SB_IDENTITY_ISSUER_URL", func(v any) { issuers[toString(v)] = true })
+			}
+			if spec == nil {
+				t.Fatal("the edge's values render no AerolCluster")
+			}
+			if dig(spec, "orchestrator", "remote")["apiURL"] != "https://api.cell-1.example" {
+				t.Error("with the edge the cell is no longer remote")
+			}
+			svc := dig(spec, "gateways", "service")
+			if svc["type"] != "LoadBalancer" {
+				t.Errorf("spec.gateways.service.type = %v, want LoadBalancer", svc["type"])
+			}
+			ann := dig(svc, "annotations")
+			for k, want := range map[string]string{
+				"service.beta.kubernetes.io/aws-load-balancer-type":            "external",
+				"service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip",
+				"service.beta.kubernetes.io/aws-load-balancer-scheme":          "internet-facing",
+			} {
+				if ann[k] != want {
+					t.Errorf("the gateways' Service annotation %s = %v, want %s", k, ann[k], want)
+				}
+			}
+			edge := dig(spec, "edge")
+			if edge["domain"] != "cell-1.edge.example" || edge["records"] != "aerol" {
+				t.Errorf("spec.edge = %v, want domain cell-1.edge.example with records aerol", edge)
+			}
+			switch {
+			case tc.issuer == "" && len(issuers) != 0:
+				t.Errorf("without the sandboxes' issuer the chart sets SB_IDENTITY_ISSUER_URL %v", issuers)
+			case tc.issuer != "" && (len(issuers) != 1 || !issuers[tc.issuer]):
+				t.Errorf("SB_IDENTITY_ISSUER_URL is %v, want only %s", issuers, tc.issuer)
+			}
+		})
+	}
+}
+
+// walkEnv calls found with the value of every {name: <name>, value: ...}
+// under v, and under any YAML text in it: the operator's pod templates are
+// a ConfigMap's strings.
+func walkEnv(v any, name string, found func(any)) {
+	switch x := v.(type) {
+	case string:
+		var inner any
+		if strings.Contains(x, name) && yaml.Unmarshal([]byte(x), &inner) == nil {
+			if _, plain := inner.(string); !plain {
+				walkEnv(inner, name, found)
+			}
+		}
+	case map[string]any:
+		if x["name"] == name {
+			if val, ok := x["value"]; ok {
+				found(val)
+			}
+		}
+		for _, c := range x {
+			walkEnv(c, name, found)
+		}
+	case []any:
+		for _, c := range x {
+			walkEnv(c, name, found)
+		}
+	}
+}
+
+func toString(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+// eksStackRender is helm template of the chart with the named values
+// files, in order, as the aerolvm release in aerolvm-system.
+func eksStackRender(t *testing.T, files map[string]string, names ...string) []map[string]any {
+	t.Helper()
 	helm := chartHelm(t)
-	files := eksStackValuesFiles(t)
 	dir := t.TempDir()
 	var flags []string
-	for _, name := range []string{"values.yaml", "values-raft-log.yaml", "values-managed.yaml"} {
+	for _, name := range names {
 		body, ok := files[name]
 		if !ok {
 			t.Fatalf("the stack's installer writes no /tmp/%s", name)

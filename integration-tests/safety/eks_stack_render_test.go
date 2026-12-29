@@ -99,11 +99,23 @@ case "$1" in
 esac`,
 	// The enrollment token's secret answers $STUB_TOKEN, as the CLI's
 	// text output does: with a newline.
+	// The edge's leftovers (the tagging API) are $STUB_EDGE_LBS and
+	// $STUB_EDGE_TGS, as --output text gives them; with $STUB_EDGE_REFUSED
+	// every delete of them is refused, as for one the lookup still lists
+	// after it is gone.
 	"aws": `log "aws $*"
-case " $* " in *" secretsmanager get-secret-value "*) printf '%s\n' "${STUB_TOKEN-}" ;; esac`,
+case " $* " in
+  *" secretsmanager get-secret-value "*) printf '%s\n' "${STUB_TOKEN-}" ;;
+  *" resourcegroupstaggingapi get-resources "*" elasticloadbalancing:loadbalancer "*) printf '%s\n' "${STUB_EDGE_LBS-}" ;;
+  *" resourcegroupstaggingapi get-resources "*" elasticloadbalancing:targetgroup "*) printf '%s\n' "${STUB_EDGE_TGS-}" ;;
+  *" elbv2 delete-"*|*" elbv2 wait "*) [ -z "${STUB_EDGE_REFUSED:-}" ] || exit 254 ;;
+esac`,
 	// A download writes a file whose checksum line names the CLI; the answer
-	// to CloudFormation (a PUT of a file) is kept.
-	"curl": `out="" prev=""
+	// to CloudFormation (a PUT of a file) is kept. The edge's chart download
+	// is logged; the others are not, so the default and managed goldens
+	// stay as they were.
+	"curl": `case " $* " in *" https://aws.github.io/eks-charts/"*) log "curl $*" ;; esac
+out="" prev=""
 for a in "$@"; do
   [ "$prev" = -o ] && out="$a"
   case "$a" in @*) [[ " $* " == *" -X PUT "* ]] && cp "${a#@}" "$STUB_RESPONSE" ;; esac
@@ -117,8 +129,13 @@ esac
 exit 0`,
 	// The time an approval is stamped with; sandbox names' times are
 	// written as N by log.
-	"date":      `case "$*" in "-u +%Y-%m-%dT%H:%M:%SZ") echo 2026-12-29T00:00:00Z ;; *) exec /bin/date "$@" ;; esac`,
-	"sha256sum": `cat >/dev/null; exit 0`,
+	"date": `case "$*" in "-u +%Y-%m-%dT%H:%M:%SZ") echo 2026-12-29T00:00:00Z ;; *) exec /bin/date "$@" ;; esac`,
+	// Every checksum passes, but one whose line has $STUB_BAD_SUM in it. The
+	// edge's chart checksum is logged, as its download is.
+	"sha256sum": `in="$(cat)"
+case "$in" in *aws-load-balancer-controller*) log "sha256sum $* <<< $in" ;; esac
+if [ -n "${STUB_BAD_SUM:-}" ]; then case "$in" in *"$STUB_BAD_SUM"*) exit 1 ;; esac; fi
+exit 0`,
 	// The retries' waits.
 	"sleep":   `exit 0`,
 	"tar":     `exit 0`,
