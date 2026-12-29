@@ -157,9 +157,10 @@ func revocationExport(t *testing.T) (root, fullTokenID string) {
 
 // TestReapplyRevocations: the command finds every revoke after --since in
 // both nodes' records, once each, in time order, and makes each again
-// with the call the runbook names (a node with force). A revoke of what is
-// gone already counts as done; one the cell refuses fails the run, and
-// the others still go.
+// with the call the runbook names (a node with force). A token or join
+// token that is gone already counts as done. A node the restored cluster
+// does not know is not: nothing denied it. One the cell refuses fails the
+// run, and the others still go.
 func TestReapplyRevocations(t *testing.T) {
 	root, fullID := revocationExport(t)
 
@@ -167,6 +168,7 @@ func TestReapplyRevocations(t *testing.T) {
 	f := newFakeRevokes(t, h)
 	f.answers["/v1/cluster/join-tokens/"+revokedJoin] = http.StatusNotFound
 	f.answers["/v1/cluster/nodes/"+revokedSrv] = http.StatusForbidden
+	f.answers["/v1/cluster/nodes/"+revokedNode] = http.StatusNotFound
 
 	code := h.run("reapply-revocations", "--since", revokeSince, "--export-dir", root, "--yes")
 	if code != exitError {
@@ -190,6 +192,7 @@ func TestReapplyRevocations(t *testing.T) {
 		"PASS  node node-b",
 		"jointoken  " + revokedJoin + "  already_gone",
 		"node  " + revokedSrv + "  failed",
+		"node  " + revokedNode + "  not_denied  " + notDeniedDetail,
 		"Some revokes failed",
 	} {
 		if !strings.Contains(collapseSpaces(out), collapseSpaces(line)) {
@@ -205,6 +208,7 @@ func TestReapplyRevocations(t *testing.T) {
 	// Again, as JSON, with every revoke going through: exit 0, and each
 	// line says what happened.
 	delete(f.answers, "/v1/cluster/nodes/"+revokedSrv)
+	delete(f.answers, "/v1/cluster/nodes/"+revokedNode)
 	if code := h.run("reapply-revocations", "--since", revokeSince, "--export-dir", root, "--yes", "--json"); code != exitOK {
 		t.Fatal(h.transcript(code))
 	}

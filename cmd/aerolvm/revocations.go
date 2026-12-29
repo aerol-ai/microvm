@@ -138,10 +138,13 @@ into their node's chain are used. If the export does not check out, the
 command still re-applies what it found, then says so and exits non-zero:
 some revokes may be missing.
 
-Running it twice is safe: a revoke of what is gone already succeeds. Each
-call writes its own audit record. It needs an admin. On a remote cell, a
-delete of one of the cell's own servers needs Aerol (a fleet ticket): it
-fails here, and the others go on.
+Running it twice is safe. A token or join token that is gone already
+counts as revoked (already_gone). A node the restored cluster does not
+know (it joined after the backup) cannot be denied: its line says
+not_denied and the command exits 1. The backup and restore runbook says
+what to do. Each call writes its own audit record. It needs an admin. On a
+remote cell, a delete of one of the cell's own servers needs Aerol (a fleet
+ticket): it fails here, and the others go on.
 
 Flags:
   --since T              the backup's time (RFC3339), or a time back from now (36h, 2d)
@@ -199,8 +202,16 @@ type revocation struct {
 const (
 	revocationRevoked     = "revoked"
 	revocationAlreadyGone = "already_gone"
+	revocationNotDenied   = "not_denied"
 	revocationFailed      = "failed"
 )
+
+// notDeniedDetail is why a node delete the restored cluster answers 404 is
+// not done. A token or join token the restored records do not hold is
+// refused anyway. A node they do not know (it joined after the backup) is
+// not: with no admitted record for it, the servers accept its certificate
+// until the certificate ends, and a delete finds nothing to deny.
+const notDeniedDetail = "the restored cluster does not know this node, so it cannot deny it: see the backup and restore runbook"
 
 // revocationOf reads a revoke from an api record: a DELETE on one of the
 // revocationKinds routes that succeeded, naming what it removed.
@@ -305,9 +316,11 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 		switch {
 		case err == nil:
 			rev.Outcome = revocationRevoked
+		case agenttools.IsCode(err, agenttools.CodeNotFound) && rev.Kind == "node":
+			rev.Outcome, rev.Error, failed = revocationNotDenied, notDeniedDetail, true
 		case agenttools.IsCode(err, agenttools.CodeNotFound):
-			// Gone already counts as revoked: a retry never fails on its
-			// own success.
+			// A token or join token that is gone is refused: that counts
+			// as revoked, so a retry never fails on its own success.
 			rev.Outcome = revocationAlreadyGone
 		default:
 			rev.Outcome, rev.Error, failed = revocationFailed, err.Error(), true

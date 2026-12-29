@@ -582,7 +582,7 @@ As soon as the restored cell has a leader:
    `SB_AUDIT_API_RECORDS=off`.
 3. Run it again without `--dry-run`. It shows the list, asks, then
    revokes each one again, as the table says: a node with `--force`. A
-   revoke of something already gone counts as done. A line that fails
+   token or join token that is already gone counts as done. A line that fails
    says why: fix it, then run the command again, which is safe. If a
    node's verdict is not `PASS`, the command still revokes what it found,
    then exits non-zero: some revokes may be missing. `INCOMPLETE` most
@@ -592,8 +592,20 @@ As soon as the restored cell has a leader:
    on the same export to see where that node's records stop checking out.
    Ask the people who could have revoked something in that window, and
    revoke what they name with the table's commands.
+
+   A node line that says `not_denied` is a node the restored cell does not
+   know: it joined after the backup, so the restored cell has no record of
+   it and nothing to deny. The gateways and workers that saw the delete
+   keep refusing its certificate (the carry, in
+   [cell-generation.md](cell-generation.md)). The servers, and a gateway
+   or worker started after the delete, do not: they accept it again until
+   it ends, at most 90 days after it was issued.
+   Make sure that machine is shut down and its disk is destroyed, so its
+   key cannot be used. Not built yet: a way to deny a node the restored
+   cell does not know.
 4. Check that `aerolvm token list` and `aerolvm get jointokens` no longer
-   show them, and that `aerolvm get deniednodes` lists each deleted node.
+   show them, and that `aerolvm get deniednodes` lists each deleted node
+   (all but the `not_denied` ones).
 5. Now restart the gateways, one at a time, so each reads the corrected
    list. Clients call the gateways, so this is where a token is checked
    first. On Kubernetes, delete one gateway's pod and wait until its

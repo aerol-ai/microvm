@@ -414,7 +414,7 @@ A restore also brings back what was revoked after the backup: API tokens, delete
 | Revoke each one again | `aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm` |
 | See the deleted nodes the cluster refuses | `aerolvm get deniednodes` |
 
-`--since` is the time the backup was taken. `--export-dir <dir>` reads a copy of the export in a folder. The command uses only records that check out, as `aerolvm audit search` does. It asks before it changes anything; `--yes` skips the question. A node is deleted again with `--force`. Running it twice is safe. If the export does not check out, it still revokes what it found, then exits non-zero, because some revokes may be missing. Both need an admin. The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/backup-restore.md#after-a-control-cell-restore-re-apply-revocations) has the whole procedure.
+`--since` is the time the backup was taken. `--export-dir <dir>` reads a copy of the export in a folder. The command uses only records that check out, as `aerolvm audit search` does. It asks before it changes anything; `--yes` skips the question. A node is deleted again with `--force`. A node the restored cluster does not know (it joined after the backup) cannot be denied: its line says `not_denied`, and the runbook says what to do. Running it twice is safe. If the export does not check out, it still revokes what it found, then exits non-zero, because some revokes may be missing. Both need an admin. The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/backup-restore.md#after-a-control-cell-restore-re-apply-revocations) has the whole procedure.
 
 ### Add a node
 
