@@ -156,6 +156,20 @@ func discoveryMAC(key []byte, data string) []byte {
 	return m.Sum(nil)
 }
 
+// caFetchProxy is the proxy the CA fetch takes (#2128), as the operator's
+// API calls take aerolapi's apiProxy: a remote cell's operator reaches the
+// join service through the HTTP CONNECT proxy HTTPS_PROXY names, honoring
+// NO_PROXY, as many networks let traffic out only through one. The chart
+// sets HTTPS_PROXY only on a remote cell's operator. TLS runs end to end
+// inside the tunnel, so the answer's TLS state is still the join server's
+// own, and servedByCellNode checks it as on a direct dial. A join URL on
+// loopback is never proxied. Tests swap it.
+var caFetchProxy = http.ProxyFromEnvironment
+
+// caFetchDial dials the join service, or the proxy on the way to it. Tests
+// swap it.
+var caFetchDial = (&net.Dialer{Timeout: 3 * time.Second}).DialContext
+
 // FetchClusterCA is the CAFetcher the operator runs. The join port's
 // certificate is signed by the CA it is fetching, which the operator does
 // not trust yet, so the chain cannot be checked during the handshake.
@@ -178,8 +192,11 @@ func FetchClusterCA(ctx context.Context, joinURL, token, want string) ([]byte, e
 	// nothing reuses (one per pod-mode worker's join).
 	c := &http.Client{Transport: &http.Transport{
 		DisableKeepAlives: true,
-		DialContext:       (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
-		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, // #nosec G402 -- checked after the handshake: the token's MACs, the CA hash pin and servedByCellNode
+		Proxy:             func(r *http.Request) (*url.URL, error) { return caFetchProxy(r) },
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return caFetchDial(ctx, network, addr)
+		},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}, // #nosec G402 -- checked after the handshake: the token's MACs, the CA hash pin and servedByCellNode
 	}}
 	u := strings.TrimRight(joinURL, "/") + clusterInfoPath + "?token_id=" + url.QueryEscape(id)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
