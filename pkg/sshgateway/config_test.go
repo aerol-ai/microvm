@@ -58,10 +58,15 @@ func TestLoadOrGenerateHostKeyErrors(t *testing.T) {
 		t.Error("expected error parsing invalid key")
 	}
 
-	// Unwritable directory
+	// A folder that cannot be made. Its name is a link to nothing: the
+	// read finds no key, and the mkdir fails on the name the link holds,
+	// for every user. A 0500 parent would not do: root makes folders in it
+	// (#2383).
 	readonlyDir := filepath.Join(dir, "readonly")
-	os.MkdirAll(readonlyDir, 0o500)
-	unwritablePath := filepath.Join(readonlyDir, "new_dir", "host_key")
+	if err := os.Symlink(filepath.Join(dir, "missing", "dir"), readonlyDir); err != nil {
+		t.Fatal(err)
+	}
+	unwritablePath := filepath.Join(readonlyDir, "host_key")
 	if _, err := LoadOrGenerateHostKey(unwritablePath); err == nil {
 		t.Error("expected error creating directory in unwritable parent")
 	}

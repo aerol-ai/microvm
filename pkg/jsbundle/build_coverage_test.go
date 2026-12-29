@@ -8,15 +8,14 @@ import (
 )
 
 func TestBuildFromFileReadPermissionDenied(t *testing.T) {
+	// A folder at the entrypoint's name fails the read with EISDIR, which
+	// is not "does not exist", for every user. A mode-000 file would not:
+	// root reads it anyway (#2383).
 	dir := t.TempDir()
 	path := filepath.Join(dir, "worker.js")
-	if err := os.WriteFile(path, []byte(sampleWorker), 0o644); err != nil {
+	if err := os.Mkdir(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(path, 0o000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
 	_, err := BuildFromFile(path)
 	if err == nil || errors.Is(err, ErrBundleNotFound) || errors.Is(err, ErrUnsupportedRef) {
 		t.Fatalf("want a generic read error, got %v", err)
