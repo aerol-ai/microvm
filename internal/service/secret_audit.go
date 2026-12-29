@@ -3034,13 +3034,16 @@ var errRenamedNotSynced = errors.New("the file was renamed into place, but its f
 // fsync, the rename, then an fsync of the folder so the rename survives a
 // crash. An error after the rename wraps errRenamedNotSynced.
 func writeFileAtomicDurable(path string, data []byte, perm os.FileMode) error {
-	return writeFileAtomicDurableSync(path, data, perm, nil)
+	return writeFileAtomicDurableSync(path, data, perm, nil, nil)
 }
 
-// writeFileAtomicDurableSync is writeFileAtomicDurable with the folder's
-// fsync given; nil is (*os.File).Sync. A test fails it to reach the error
-// after the rename, which a real disk gives too rarely to test.
-func writeFileAtomicDurableSync(path string, data []byte, perm os.FileMode, syncDir func(*os.File) error) error {
+// writeFileAtomicDurableSync is writeFileAtomicDurable with the temp file's
+// fsync (syncFile) and the folder's (syncDir) given; nil is
+// (*os.File).Sync. Every caller outside tests passes nil for syncFile. A
+// test fails one or the other to reach an error a real disk gives too
+// rarely to test: a temp file whose fsync failed is removed, never renamed
+// into place.
+func writeFileAtomicDurableSync(path string, data []byte, perm os.FileMode, syncFile, syncDir func(*os.File) error) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("durable sidecar path is empty")
 	}
@@ -3063,7 +3066,10 @@ func writeFileAtomicDurableSync(path string, data []byte, perm os.FileMode, sync
 	if _, err := tmp.Write(data); err != nil {
 		return err
 	}
-	if err := timedFsync(tmp.Sync); err != nil {
+	if syncFile == nil {
+		syncFile = (*os.File).Sync
+	}
+	if err := timedFsync(func() error { return syncFile(tmp) }); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {

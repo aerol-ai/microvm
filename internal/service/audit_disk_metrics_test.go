@@ -70,7 +70,7 @@ func TestAuditFsyncHistogramRecordsAPlantedSlowFsync(t *testing.T) {
 				}
 				return d.Sync()
 			}
-			if err := writeFileAtomicDurableSync(filepath.Join(t.TempDir(), "secrets.tip"), []byte("head\n"), 0o600, syncDir); err != nil {
+			if err := writeFileAtomicDurableSync(filepath.Join(t.TempDir(), "secrets.tip"), []byte("head\n"), 0o600, nil, syncDir); err != nil {
 				t.Fatal(err)
 			}
 		}},
