@@ -524,6 +524,9 @@ restore brings back what was revoked after that:
 | A join token | Yes | `aerolvm delete jointoken <id>` |
 | `deny_subjects` in the identity file | No: it is a file on the nodes | Nothing to do |
 
+`aerolvm reapply-revocations` (steps 2 and 3 below) finds every revoke
+in the audit export and makes each one again, in one run.
+
 **When the restore gives the cell a new generation id** (the restore
 command says so; see [cell-generation.md](cell-generation.md)), each
 gateway and worker reloads its token list by itself, within about 5
@@ -562,23 +565,35 @@ As soon as the restored cell has a leader:
 
 1. Do not restart gateways or workers yet: a restart now loads the
    restored list, with the revoked tokens back in it.
-2. Find what was revoked or deleted since the backup:
+2. List what was revoked or deleted since the backup. This reads the
+   audit export and changes nothing:
 
    ```
-   aerolvm audit search --since <backup time, RFC3339> --export-dir <dir> \
-     --kind api --result ok --limit 0 \
-     | grep -E '"DELETE /v1/(tokens|cluster/nodes|cluster/join-tokens)/\{id\}"'
+   aerolvm reapply-revocations --since <backup time, RFC3339> \
+     --export s3://<bucket>[/<prefix>] --dry-run
    ```
 
-   Use `--export s3://<bucket>[/<prefix>]` in place of `--export-dir` to
-   read the export from S3. Each line is one call: when, who
-   (`caller=`), and the ID it removed (`target=`). `/v1/tokens/` is an API
-   token, `/v1/cluster/nodes/` a node, and `/v1/cluster/join-tokens/` a
-   join token. sandboxd records every call that changes something,
-   unless `SB_AUDIT_API_RECORDS=off`.
-3. Revoke each one again with the command in the table.
-4. Check that `aerolvm token list`, `aerolvm get nodes` and
-   `aerolvm get jointokens` no longer show them.
+   Use `--export-dir <dir>` in place of `--export` to read a copy of the
+   export in a folder. Each line is one revoke: when, what (`token`,
+   `node` or `jointoken`), its ID, who made it, and the node that
+   recorded it. The command uses only records that link into their
+   node's chain, as `aerolvm audit search` does, and prints each node's
+   verdict. sandboxd records every call that changes something, unless
+   `SB_AUDIT_API_RECORDS=off`.
+3. Run it again without `--dry-run`. It shows the list, asks, then
+   revokes each one again, as the table says: a node with `--force`. A
+   revoke of something already gone counts as done. A line that fails
+   says why: fix it, then run the command again, which is safe. If a
+   node's verdict is not `PASS`, the command still revokes what it found,
+   then exits non-zero: some revokes may be missing. `INCOMPLETE` most
+   often means the export has not caught up yet: wait a few minutes and
+   run the command again. For `FAIL`, run
+   [`aerolvm audit verify`](secrets-and-audit.md#offline-verification-aerolvm-audit-verify)
+   on the same export to see where that node's records stop checking out.
+   Ask the people who could have revoked something in that window, and
+   revoke what they name with the table's commands.
+4. Check that `aerolvm token list` and `aerolvm get jointokens` no longer
+   show them, and that `aerolvm get deniednodes` lists each deleted node.
 5. Now restart the gateways, one at a time, so each reads the corrected
    list. Clients call the gateways, so this is where a token is checked
    first. On Kubernetes, delete one gateway's pod and wait until its
@@ -610,7 +625,11 @@ As soon as the restored cell has a leader:
 On a remote cell (BYOC), API tokens, join tokens and your gateways and
 workers are the customer's admin's to revoke or delete
 ([who may call what](byoc-fleet-tickets.md#who-may-call-what-on-a-remote-cell)).
-So Aerol restores the cell, and the customer's admin runs the steps above.
+So Aerol restores the cell, and the customer's admin runs the steps above,
+with the customer's own audit export. A delete of one of the cell's own
+servers is Aerol's, made with a fleet ticket, and Aerol makes it again as
+part of the restore. If the export holds one, the re-apply command
+reports it as failed (`403`, `server_node`) and goes on with the others.
 
 Sandboxes made after the backup are not in the restored cell. Each
 worker checks its sandboxes against the cell every
@@ -642,12 +661,20 @@ deletes for that long (at most `SB_AUDIT_DELETED_INDEX_MAX` records in
 all, 100000 by default). Set it back once the workers have placed their
 sandboxes again.
 
-Not built yet (plans/managed-sandbox-plane.md Phase 3 item 7): a cell
-generation that makes every node read the whole token list again after a
-restore, a list on each gateway that keeps refusing what it saw revoked,
-one `aerolvm` command that re-applies the revocations, a command that
-lists denied nodes, and a put-back after a restore that keeps every
-sandbox a worker still holds. Until then, use the steps above.
+Built (plans/managed-sandbox-plane.md Phase 3 item 7), in
+[cell-generation.md](cell-generation.md) and above:
+
+- The cell generation. A restore gives the cell a new id, and every
+  gateway and worker then reads the whole token list and the deleted
+  nodes again.
+- The carry. Each gateway and worker keeps refusing the tokens and node
+  certificates it saw revoked, after the restore too.
+- The put-back. A worker keeps every sandbox it still holds, and the
+  ones the restored cell does not know wait for a person
+  ([Restore holds waiting](cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting)).
+- The re-apply. `aerolvm reapply-revocations` makes every revoke after
+  the backup again (steps 2 and 3), and `aerolvm get deniednodes` lists
+  the deleted nodes (step 4).
 
 ## Rollback
 

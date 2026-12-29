@@ -406,6 +406,16 @@ Each line shows the node that has the sandbox, why it waits, its team, whether i
 
 `keep` and `delete` read the list first, then act on the sandboxes you name, or on every line `--node` and `--reason` match. They ask before they change anything; `--yes` skips the question. Keep leaves a sandbox running where it is and adds it back to the cluster. Delete destroys that node's copy, or the cluster's record when only the cluster has it. If a line changed after the list was read, it is refused and nothing happens to it: list again and decide again. Each line prints what happened, and goes in the cluster's action log with your name. Both need an admin who is a named person, like a brake release. The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting) says what each reason means and how to clear it.
 
+A restore also brings back what was revoked after the backup: API tokens, deleted nodes and join tokens. One command finds each revoke in your audit export and makes it again:
+
+| To do this | Run |
+|---|---|
+| See what was revoked after the backup, and change nothing | `aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm --dry-run` |
+| Revoke each one again | `aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm` |
+| See the deleted nodes the cluster refuses | `aerolvm get deniednodes` |
+
+`--since` is the time the backup was taken. `--export-dir <dir>` reads a copy of the export in a folder. The command uses only records that check out, as `aerolvm audit search` does. It asks before it changes anything; `--yes` skips the question. A node is deleted again with `--force`. Running it twice is safe. If the export does not check out, it still revokes what it found, then exits non-zero, because some revokes may be missing. Both need an admin. The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/backup-restore.md#after-a-control-cell-restore-re-apply-revocations) has the whole procedure.
+
 ### Add a node
 
 ```bash

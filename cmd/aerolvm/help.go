@@ -143,7 +143,8 @@ Usage: aerolvm get <sandbox>
        aerolvm get <kind> [<name>...] [-o wide|json|yaml|name] [-l SELECTOR]
 
 Kinds and their short names: sandboxes (sb), snapshots (snap), tokens
-(tok), nodes (no), jointokens (jt), runtimes, signinproposals.
+(tok), nodes (no), jointokens (jt), runtimes, signinproposals,
+deniednodes.
 "aerolvm api-resources" lists them. After get, a kind
 lists that kind; any other word is a sandbox, as always, so
 "aerolvm get build-box" prints what it always did. A sandbox named like a
@@ -168,6 +169,12 @@ not yet taken by the cell; the line under the table gives the time).
 PROPOSER is what Aerol's console says; nothing on your side checks it.
 -o wide adds CREATED, SHA256 and APPROVED.
 
+Denied nodes are the nodes "aerolvm delete node" removed: the cluster
+refuses each one until every certificate it could hold has ended
+(EXPIRES). "get nodes" does not list them. After a restore of the servers,
+check here that "aerolvm reapply-revocations" denied them again. Needs an
+admin.
+
   --json        print JSON: for "get <sandbox>" the sandbox object, as
                 always; for a kind the same as -o json
   -o FORMAT     kinds only. wide adds columns; json and yaml print the
@@ -184,6 +191,7 @@ Examples:
   aerolvm get snapshots
   aerolvm get nodes -o wide
   aerolvm get runtimes
+  aerolvm get deniednodes
 `
 
 const execHelp = `Run a command in a sandbox and stream its output.

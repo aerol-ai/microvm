@@ -101,6 +101,7 @@ var enrollmentScopeRows = map[string]string{
 	"GET /v1/capacity":                                         "-YYYY",
 	"GET /v1/cluster/brake":                                    "---YY",
 	"GET /v1/cluster/unplaced":                                 "---YY",
+	"GET /v1/cluster/denied-nodes":                             "---YY",
 	"POST /v1/cluster/unplaced/keep":                           "---YY",
 	"POST /v1/cluster/unplaced/delete":                         "---YY",
 	"GET /v1/cluster/create-control":                           "---YY",

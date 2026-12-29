@@ -1,0 +1,382 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/aerol-ai/microvm/internal/agenttools"
+	"github.com/aerol-ai/microvm/pkg/auditlog"
+	"github.com/aerol-ai/microvm/pkg/identitywire"
+)
+
+// After a restore of the cluster's servers, the restored records hold
+// again what was revoked after the backup: API tokens, deleted nodes and
+// join tokens (plans/managed-sandbox-plane.md Phase 3 item 7;
+// setup/runbooks/backup-restore.md, "Re-apply Revocations").
+// `aerolvm reapply-revocations` finds each revoke in the audit export and
+// makes it again; `aerolvm get deniednodes` lists the deleted nodes the
+// cluster refuses, so the admin can see the result.
+//
+// The revokes come from the audit export, not from each node's carry (the
+// tokens a gateway or worker keeps refusing after a restore,
+// setup/runbooks/cell-generation.md). The export holds every revoke a node
+// recorded, join tokens included, and its records are checked to link
+// into each node's chain before one is used. A node carries only what it
+// saw itself, so a node started after a revoke carries nothing. The carry
+// keeps the tokens it holds refused until this runs.
+
+const deniedNodesPath = "/v1/cluster/denied-nodes"
+
+const kindDeniedNode = "deniednode"
+
+// deniedNode is one deleted node in GET /v1/cluster/denied-nodes. The CLI
+// keeps no server types (deps_test.go).
+type deniedNode struct {
+	NodeID    string     `json:"node_id"`
+	Role      string     `json:"role,omitempty"`
+	DeniedAt  time.Time  `json:"denied_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+// getDeniedNodes is `aerolvm get deniednodes [<node>...]`.
+func getDeniedNodes(ctx context.Context, a *app, c *commonFlags, call kindCall) int {
+	format, code := a.getFormat(c, call.output)
+	if code >= 0 {
+		return code
+	}
+	var resp struct {
+		Nodes []json.RawMessage `json:"nodes"`
+	}
+	if err := a.clusterCall(ctx, c, http.MethodGet, deniedNodesPath, nil, &resp); err != nil {
+		return a.fail(c, err, exitError)
+	}
+	type nodeRaw struct {
+		raw  json.RawMessage
+		node deniedNode
+	}
+	nodes := make([]nodeRaw, 0, len(resp.Nodes))
+	for _, raw := range resp.Nodes {
+		var n deniedNode
+		if err := json.Unmarshal(raw, &n); err != nil {
+			return a.fail(c, fmt.Errorf("sandboxd sent an unreadable denied node: %w", err), exitError)
+		}
+		nodes = append(nodes, nodeRaw{raw: raw, node: n})
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].node.NodeID < nodes[j].node.NodeID })
+	if len(call.names) > 0 {
+		byID := map[string]nodeRaw{}
+		for _, n := range nodes {
+			byID[n.node.NodeID] = n
+		}
+		picked := nodes[:0:0]
+		for _, name := range call.names {
+			n, ok := byID[name]
+			if !ok {
+				return a.fail(c, &agenttools.Error{Code: agenttools.CodeNotFound, HTTPStatus: http.StatusNotFound,
+					Message: fmt.Sprintf("node %q is not denied", name), Hint: "run `aerolvm get deniednodes` to list them"}, exitError)
+			}
+			picked = append(picked, n)
+		}
+		nodes = picked
+	}
+	switch format {
+	case "json", "yaml":
+		raws := make([]json.RawMessage, len(nodes))
+		for i, n := range nodes {
+			raws[i] = n.raw
+		}
+		a.printObjects(format, "nodes", rawItems(raws), len(call.names) == 1)
+		return exitOK
+	case "name":
+		ids := make([]string, len(nodes))
+		for i, n := range nodes {
+			ids[i] = n.node.NodeID
+		}
+		a.printNames(kindDeniedNode, ids)
+		return exitOK
+	}
+	if len(nodes) == 0 {
+		a.note("aerolvm: no denied nodes")
+		return exitOK
+	}
+	rows := make([][]string, 0, len(nodes))
+	for _, n := range nodes {
+		role, expires := orDash(n.node.Role), "unknown"
+		if n.node.ExpiresAt != nil {
+			expires = n.node.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+		rows = append(rows, []string{n.node.NodeID, role, n.node.DeniedAt.UTC().Format(time.RFC3339), expires})
+	}
+	table(a.stdout, "NODE\tROLE\tDENIED\tEXPIRES", rows)
+	return exitOK
+}
+
+const reapplyRevocationsHelp = `Revoke again what a restore of the cluster's servers brought back.
+
+Usage: aerolvm reapply-revocations --since <backup time>
+         (--export s3://<bucket>[/<prefix>] | --export-dir <dir>) [--dry-run] [--yes]
+
+A backup holds the cluster's records as they were when it was taken. So a
+restore brings back the API tokens, nodes and join tokens deleted after it.
+This reads the audit export from --since on, and finds every API token
+revoke, node delete and join token delete that succeeded. It lists them,
+asks, then makes each one again, as token revoke, delete node --force and
+delete jointoken would. A node delete goes with --force: the restored
+records may still place sandboxes on the node.
+
+Give the time the backup was taken, or a little before it, as --since. The
+export is checked as audit search checks it, and only records that link
+into their node's chain are used. If the export does not check out, the
+command still re-applies what it found, then says so and exits non-zero:
+some revokes may be missing.
+
+Running it twice is safe: a revoke of what is gone already succeeds. Each
+call writes its own audit record. It needs an admin. On a remote cell, a
+delete of one of the cell's own servers needs Aerol (a fleet ticket): it
+fails here, and the others go on.
+
+Flags:
+  --since T              the backup's time (RFC3339), or a time back from now (36h, 2d)
+  --export URL           the audit export in S3
+  --export-dir DIR       the audit export in a folder
+  --witness URL          also check each node's records against its witnessed heads
+  --node ID              read only this node's records (repeat)
+  --dry-run              list what would be revoked, and change nothing
+  --yes                  do not ask first (needed when stdin is not a terminal)
+  --json                 print {"result","since","dry_run","revocations":[...]}
+  --region, --endpoint, --path-style, --retention, --max-lag,
+  --fetch-concurrency, --local: as in audit search
+
+Exit status: 0 when every revoke went through and the export checked out;
+1 when a revoke failed or the export failed its check; 3 when the export is
+incomplete.
+
+Examples:
+  aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm --dry-run
+  aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm
+`
+
+// revocationKind is a route whose successful DELETE is a revoke, and the
+// call that makes it again.
+type revocationKind struct {
+	name string
+	path func(id string) string
+}
+
+// revocationKinds is keyed by the route an api record names.
+var revocationKinds = map[string]revocationKind{
+	"/v1/tokens/{id}": {name: "token", path: func(id string) string { return "/v1/tokens/" + url.PathEscape(id) }},
+	// With force: a restored row may still place a sandbox on the node, and
+	// a live node that owns one refuses a delete without it. A row from
+	// before the restore stays where it is (restored_frozen.go).
+	"/v1/cluster/nodes/{id}":       {name: "node", path: func(id string) string { return "/v1/cluster/nodes/" + url.PathEscape(id) + "?force=true" }},
+	"/v1/cluster/join-tokens/{id}": {name: "jointoken", path: func(id string) string { return "/v1/cluster/join-tokens/" + url.PathEscape(id) }},
+}
+
+// revocation is one revoke found in the export, and what re-applying it
+// did.
+type revocation struct {
+	Kind    string    `json:"kind"`
+	ID      string    `json:"id"`
+	Time    time.Time `json:"time"`
+	NodeID  string    `json:"node_id"`
+	Caller  string    `json:"caller,omitempty"`
+	Outcome string    `json:"outcome,omitempty"`
+	Error   string    `json:"error,omitempty"`
+	// path is the call that makes the revoke again.
+	path string
+}
+
+// The outcomes of re-applying one revoke.
+const (
+	revocationRevoked     = "revoked"
+	revocationAlreadyGone = "already_gone"
+	revocationFailed      = "failed"
+)
+
+// revocationOf reads a revoke from an api record: a DELETE on one of the
+// revocationKinds routes that succeeded, naming what it removed.
+func revocationOf(ev auditlog.Event) (revocation, bool) {
+	r := ev.Request
+	if ev.Kind != auditlog.KindAPI || ev.Result != auditlog.APIResultOK || r == nil || r.Method != http.MethodDelete {
+		return revocation{}, false
+	}
+	kind, ok := revocationKinds[r.Route]
+	id := strings.TrimSpace(r.Target)
+	if !ok || id == "" {
+		return revocation{}, false
+	}
+	if kind.name == "token" {
+		// A revoke may name the token itself; only its id is kept.
+		if id, ok = identitywire.APITokenIDFrom(id); !ok {
+			return revocation{}, false
+		}
+	}
+	rev := revocation{Kind: kind.name, ID: id, Time: ev.Time.UTC(), NodeID: ev.NodeID, path: kind.path(id)}
+	if c := ev.Caller; c != nil {
+		rev.Caller = c.ID
+		if c.Name != "" {
+			rev.Caller = c.Name
+		}
+	}
+	return rev, true
+}
+
+// reapplyReport is the --json output.
+type reapplyReport struct {
+	Result      auditlog.Result `json:"result"`
+	Since       time.Time       `json:"since"`
+	Witnessed   bool            `json:"witnessed"`
+	DryRun      bool            `json:"dry_run"`
+	Revocations []revocation    `json:"revocations"`
+}
+
+func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
+	const verbName = "reapply-revocations"
+	fs, c := a.newFlagSet(verbName)
+	src := bindAuditSource(fs)
+	var dryRun, yes bool
+	fs.BoolVar(&dryRun, "dry-run", false, "")
+	fs.BoolVar(&yes, "yes", false, "")
+	pos, _, err := parseArgs(fs, args)
+	if err != nil {
+		return a.flagError(c, verbName, err)
+	}
+	if len(pos) > 0 {
+		return a.usageError(c, verbName, "unexpected argument %q", pos[0])
+	}
+	now := time.Now().UTC()
+	opts, err := src.options(now, "--since is required: give the time the backup was taken")
+	if err != nil {
+		return a.usageError(c, verbName, "%v", err)
+	}
+	opts.filter = auditlog.SearchFilter{Kind: auditlog.KindAPI, Result: auditlog.APIResultOK, Since: opts.since}
+	found := map[string]bool{}
+	var revs []revocation
+	opts.keep = func(ev auditlog.Event) bool {
+		rev, ok := revocationOf(ev)
+		if !ok {
+			return false
+		}
+		// The first record of each; a later one is a revoke made again
+		// (by an earlier run of this command, or by hand).
+		if key := rev.Kind + "/" + rev.ID; !found[key] {
+			found[key] = true
+			revs = append(revs, rev)
+		}
+		return false // kept here, not in the report
+	}
+	walkCtx, received, stop := a.notifySignals(ctx)
+	report, err := searchAudit(walkCtx, opts, now, io.Discard)
+	stop()
+	if err != nil {
+		return a.fail(c, err, auditErrorExit(received))
+	}
+	sort.SliceStable(revs, func(i, j int) bool { return revs[i].Time.Before(revs[j].Time) })
+	out := reapplyReport{Result: report.Result, Since: opts.since.UTC(), Witnessed: report.Witnessed, DryRun: dryRun, Revocations: revs}
+	if out.Revocations == nil {
+		out.Revocations = []revocation{}
+	}
+	if !c.json {
+		printRevocations(a.stdout, out)
+		printAuditReport(a.stdout, auditReport{Result: report.Result, WindowStart: report.WindowStart, CheckedAt: report.CheckedAt, Nodes: report.Nodes})
+	}
+	if len(revs) == 0 || dryRun {
+		if c.json {
+			a.printJSON(out)
+		}
+		return auditResultExit(report.Result)
+	}
+	if code, ok := a.confirmReapply(c, len(revs), report.Result, yes); !ok {
+		return code
+	}
+	failed := false
+	for i := range revs {
+		rev := &revs[i]
+		err := a.clusterCall(ctx, c, http.MethodDelete, rev.path, nil, nil)
+		switch {
+		case err == nil:
+			rev.Outcome = revocationRevoked
+		case agenttools.IsCode(err, agenttools.CodeNotFound):
+			// Gone already counts as revoked: a retry never fails on its
+			// own success.
+			rev.Outcome = revocationAlreadyGone
+		default:
+			rev.Outcome, rev.Error, failed = revocationFailed, err.Error(), true
+		}
+	}
+	if c.json {
+		a.printJSON(out)
+	} else {
+		printReapplied(a.stdout, revs, failed)
+	}
+	if failed {
+		return exitError
+	}
+	return auditResultExit(report.Result)
+}
+
+// confirmReapply asks before the revokes: at a terminal it waits for a
+// yes; anywhere else it needs --yes (the CLI never waits on a pipe).
+func (a *app) confirmReapply(c *commonFlags, n int, result auditlog.Result, yes bool) (int, bool) {
+	if yes {
+		return exitOK, true
+	}
+	const verbName = "reapply-revocations"
+	if !a.stdinIsTTY {
+		return a.usageError(c, verbName, "nothing changed: stdin is not a terminal, so there is no one to ask. Run again with --yes"), false
+	}
+	if result != auditlog.ResultPass {
+		fmt.Fprintf(a.stderr, "The export did not check out (%s): this list may miss some revokes.\n", result)
+	}
+	fmt.Fprintf(a.stderr, "Revoke these %d again (nodes with --force)? [y/N] ", n)
+	switch strings.ToLower(strings.TrimSpace(readLine(a.stdin))) {
+	case "y", "yes":
+		return exitOK, true
+	}
+	a.note("aerolvm: nothing changed")
+	return exitError, false
+}
+
+// printRevocations lists what the export says was revoked.
+func printRevocations(w io.Writer, r reapplyReport) {
+	since := r.Since.Format(time.RFC3339)
+	if len(r.Revocations) == 0 {
+		fmt.Fprintf(w, "No API token, node or join token was revoked since %s, by the export: nothing to re-apply.\n", since)
+		return
+	}
+	fmt.Fprintf(w, "Revoked since %s, by the export:\n", since)
+	rows := make([][]string, 0, len(r.Revocations))
+	for _, rev := range r.Revocations {
+		rows = append(rows, []string{rev.Time.Format(time.RFC3339), rev.Kind, rev.ID, orDash(rev.Caller), rev.NodeID})
+	}
+	table(w, "WHEN\tKIND\tID\tBY\tRECORDED ON", rows)
+	if r.DryRun {
+		fmt.Fprintln(w, "--dry-run: nothing was changed.")
+	}
+	fmt.Fprintln(w)
+}
+
+// printReapplied prints each revoke's outcome and what to check next.
+func printReapplied(w io.Writer, revs []revocation, failed bool) {
+	fmt.Fprintln(w)
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "KIND\tID\tOUTCOME\tDETAIL")
+	for _, rev := range revs {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", rev.Kind, rev.ID, rev.Outcome, orDash(rev.Error))
+	}
+	_ = tw.Flush()
+	if failed {
+		fmt.Fprintln(w, "Some revokes failed. Fix the cause, then run this again: it is safe to repeat.")
+		return
+	}
+	fmt.Fprintln(w, "Check: aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens.")
+}
