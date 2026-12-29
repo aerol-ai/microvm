@@ -55,6 +55,48 @@ func TestIssuanceTrackerSpan(t *testing.T) {
 	}
 }
 
+// TestIssuanceTrackerReady pins #2623: the sweep seeing a domain's
+// certificate in storage ends its run at once, so the gauge stops showing
+// it then, not askRunGap after its last ask. Each step moves the clock,
+// then asks for a domain or marks it ready; the gauge is read at the end.
+func TestIssuanceTrackerReady(t *testing.T) {
+	type step struct {
+		after time.Duration
+		host  string
+		ready bool // the sweep saw host ready, in place of an ask
+	}
+	cases := []struct {
+		name  string
+		steps []step
+		want  time.Duration
+	}{
+		{"a run with no ready keeps its span", []step{{0, "a.example", false}, {6 * time.Minute, "a.example", false}, {10 * time.Second, "", false}}, 6 * time.Minute},
+		{"ready ends the run at once", []step{{0, "a.example", false}, {6 * time.Minute, "a.example", false}, {10 * time.Second, "a.example", true}}, 0},
+		{"ready ends only that domain's run", []step{{0, "a.example", false}, {0, "b.example", false}, {5 * time.Minute, "a.example", false}, {2 * time.Minute, "b.example", false}, {0, "b.example", true}}, 5 * time.Minute},
+		{"an ask after ready starts a new run", []step{{0, "a.example", false}, {6 * time.Minute, "a.example", false}, {0, "a.example", true}, {time.Minute, "a.example", false}}, 0},
+		{"ready for a domain with no run", []step{{0, "a.example", true}}, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &testClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+			tr := newIssuanceTracker()
+			tr.now = clk.Now
+			for _, s := range tc.steps {
+				clk.advance(s.after)
+				switch {
+				case s.ready:
+					tr.Ready(s.host)
+				case s.host != "":
+					tr.Started(s.host)
+				}
+			}
+			if got := tr.span(); got != tc.want.Seconds() {
+				t.Fatalf("span = %v s, want %v s", got, tc.want.Seconds())
+			}
+		})
+	}
+}
+
 // TestIssuanceTrackerDropsEndedRuns: the tracker keeps a run only while it
 // is live, so its memory follows the domains Caddy asks about now, not every
 // domain it was ever asked about. An ask sweeps at most once per gap; a
@@ -120,8 +162,12 @@ func TestIssuanceGaugeIsPublished(t *testing.T) {
 	}
 	RecordIssuanceStart("test-global.example.com")
 	RecordIssuanceStart("")
-	if defaultIssuanceTracker.tracked() < 1 {
+	if !defaultIssuanceTracker.live("test-global.example.com") {
 		t.Fatal("RecordIssuanceStart did not reach the default tracker")
+	}
+	RecordIssuanceReady("test-global.example.com")
+	if defaultIssuanceTracker.live("test-global.example.com") {
+		t.Fatal("RecordIssuanceReady did not end the run on the default tracker")
 	}
 }
 

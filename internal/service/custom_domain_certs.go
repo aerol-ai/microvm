@@ -32,12 +32,15 @@ import (
 //     failed: a new attempt) to issuing, stamped with the time of the ask.
 //  2. Each issuing name is read from Caddy (the plugin's certificate route,
 //     caddymod/certs.go): stored → ready; a failure no older than the ask
-//     → failed, with Caddy's reason as last_error. Either drains the
-//     aerolvm_acme_lock_held_seconds entry. Otherwise it stays issuing. A
-//     failure older than the ask is the last attempt's, read before this
-//     attempt started; it is not this attempt's outcome. Caddy and its
-//     sandboxd share a clock, and an attempt that fails at the CA ends a
-//     round trip after the ask.
+//     → failed, with Caddy's reason as last_error. Otherwise it stays
+//     issuing. A failure older than the ask is the last attempt's, read
+//     before this attempt started; it is not this attempt's outcome. Caddy
+//     and its sandboxd share a clock, and an attempt that fails at the CA
+//     ends a round trip after the ask. Ready, and only ready, ends the
+//     name's run on the aerolvm_custom_domain_cert_ask_span_seconds gauge
+//     (#2623): a run that goes on across failed tries is what that gauge
+//     is there to show, and an ask that started no attempt here (a ready
+//     name's renewal, a name another node owns) ends by the gauge's own gap.
 //  3. A detached name (a detach, or the destroy of its sandbox) has its
 //     certificate deleted from Caddy's storage, unless it is attached again
 //     by then, here or anywhere in the cluster.
@@ -84,9 +87,9 @@ type customDomainCertWork struct {
 	asked   map[string]time.Time // name → its first ask since the last pass
 	deletes map[string]int       // name → failed attempts
 	kick    chan struct{}
-	// done drains a name's issuance gauge (ingressproxy
-	// RecordIssuanceCompleted, wired by the daemon; ingressproxy imports
-	// this package, so it is a func).
+	// done ends a name's run on the ask-span gauge when its certificate is
+	// issued (ingressproxy RecordIssuanceReady, wired by the daemon;
+	// ingressproxy imports this package, so it is a func).
 	done func(host string)
 	// running: the sweep runs on this node. Without it nothing is queued,
 	// since nothing would drain the queue.
@@ -165,8 +168,9 @@ func (s *Service) CustomDomainIssuanceObserver() interface{ Started(hostname str
 	return customDomainAskObserver{s: s}
 }
 
-// AttachCustomDomainIssuanceDone sets the call that drains a name's
-// issuance gauge once the sweep sees it ready or failed.
+// AttachCustomDomainIssuanceDone sets the call that ends a name's run on
+// the ask-span gauge once the sweep sees it ready. Never on a failure: the
+// run is how the gauge shows tries that keep failing (#2623).
 func (s *Service) AttachCustomDomainIssuanceDone(done func(hostname string)) {
 	s.customDomainCerts.mu.Lock()
 	s.customDomainCerts.done = done
@@ -245,7 +249,6 @@ func (s *Service) StartCustomDomainCertSweep(ctx context.Context) {
 func (s *Service) sweepCustomDomainCerts(ctx context.Context) {
 	w := &s.customDomainCerts
 	asked, deletes := w.take()
-	var stayed []string
 	for host, at := range asked {
 		moved, err := s.store.AdvanceCustomDomainStatus(ctx, host,
 			[]models.CustomDomainStatus{models.CustomDomainPendingDNS, models.CustomDomainFailed}, models.CustomDomainIssuing, "", at)
@@ -254,15 +257,12 @@ func (s *Service) sweepCustomDomainCerts(ctx context.Context) {
 			s.logger.Warn("custom domain: cannot mark issuing", "hostname", host, "error", err)
 		case moved:
 			scaleobs.Add(customDomainStatusChanges, string(models.CustomDomainIssuing), 1)
-		default:
-			stayed = append(stayed, host)
 		}
 	}
 	rows, err := s.store.ListCustomDomainsInStatus(ctx, models.CustomDomainIssuing, customDomainCertSweepLimit)
 	if err != nil {
 		err = fmt.Errorf("%w: list the issuing domains: %w", errSweepStore, err)
 	} else {
-		s.drainSettledAsks(stayed, rows)
 		err = s.readIssuingCustomDomains(ctx, rows)
 	}
 	if err != nil {
@@ -278,29 +278,8 @@ func (s *Service) sweepCustomDomainCerts(ctx context.Context) {
 	s.deleteDetachedCustomDomainCerts(ctx, deletes)
 }
 
-// drainSettledAsks drains the issuance gauge for an ask that started no
-// attempt here: the domain is ready (a restarted edge loads its
-// certificate from storage, and certmagic asks first) or is not this
-// node's. Nothing else would drain it, and the gauge would read as a stuck
-// issuance for 10 minutes. An ask for an issuing domain is the attempt in
-// flight; its outcome drains it. With the issuing list cut at its limit,
-// a domain missing from it may still be issuing, so nothing is drained.
-func (s *Service) drainSettledAsks(stayed []string, issuing []store.CustomDomainRow) {
-	if len(stayed) == 0 || len(issuing) >= customDomainCertSweepLimit {
-		return
-	}
-	inFlight := make(map[string]bool, len(issuing))
-	for _, r := range issuing {
-		inFlight[r.Hostname] = true
-	}
-	for _, host := range stayed {
-		if !inFlight[host] {
-			s.issuanceDone(host)
-		}
-	}
-}
-
-func (s *Service) issuanceDone(host string) {
+// issuanceReady ends host's run on the ask-span gauge.
+func (s *Service) issuanceReady(host string) {
 	s.customDomainCerts.mu.Lock()
 	done := s.customDomainCerts.done
 	s.customDomainCerts.mu.Unlock()
@@ -338,8 +317,9 @@ func (s *Service) readIssuingCustomDomains(ctx context.Context, rows []store.Cus
 			continue
 		}
 		scaleobs.Add(customDomainStatusChanges, string(to), 1)
-		s.issuanceDone(r.Hostname)
-		if to == models.CustomDomainFailed {
+		if to == models.CustomDomainReady {
+			s.issuanceReady(r.Hostname)
+		} else {
 			s.logger.Warn("custom domain: the edge could not get a certificate", "hostname", r.Hostname, "sandbox_id", r.SandboxID, "error", lastError)
 		}
 	}

@@ -60,6 +60,13 @@ func RecordIssuanceStart(hostname string) {
 	defaultIssuanceTracker.Started(hostname)
 }
 
+// RecordIssuanceReady ends hostname's run on the process-global tracker.
+// The daemon wires it to the custom-domain certificate sweep, which calls
+// it when it sees the name's certificate in storage (#2623).
+func RecordIssuanceReady(hostname string) {
+	defaultIssuanceTracker.Ready(hostname)
+}
+
 // askRunGap ends a custom domain's run of asks: an OK ask that comes more
 // than this long after the domain's last one starts a new run.
 //
@@ -92,10 +99,11 @@ type askRun struct {
 // it, so it passed 5 minutes for every new custom domain. And no lock was
 // held: certmagic-s3's Lock does nothing.
 //
-// The value only moves when an ask comes in, so a run that ends (Caddy got
-// its certificate) keeps its last span until askRunGap has passed since
-// its last ask. A single ask, as after a restart or a renewal that works,
-// is a span of 0.
+// A run ends when the sweep sees the domain's certificate in storage
+// (Ready), or askRunGap after its last ask. Only a stored certificate ends
+// it early: a failed try is the very thing a long run shows, and an ask
+// that started no order (a renewal that works, a name owned elsewhere)
+// is a single ask, a span of 0, that the gap ends.
 //
 // Memory is bounded: an ended run is dropped on each scrape, and on an ask
 // at most once per askRunGap, so a node nobody scrapes does not keep one
@@ -135,6 +143,15 @@ func (t *issuanceTracker) Started(host string) {
 	t.runs[host] = r
 }
 
+// Ready ends host's run: its certificate is in storage, so the asks that
+// made the run are over. Without it a domain whose order took minutes
+// kept that span on the gauge for askRunGap after it was issued.
+func (t *issuanceTracker) Ready(host string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.runs, host)
+}
+
 // span is the gauge's value: the longest live run in seconds. It drops the
 // runs that ended.
 func (t *issuanceTracker) span() float64 {
@@ -158,6 +175,14 @@ func (t *issuanceTracker) dropEndedLocked(now time.Time) {
 			delete(t.runs, host)
 		}
 	}
+}
+
+// live reports whether host has a run. Test-only.
+func (t *issuanceTracker) live(host string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.runs[host]
+	return ok
 }
 
 // tracked is the number of domains with a live run. Test-only.

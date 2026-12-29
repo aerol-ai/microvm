@@ -293,7 +293,9 @@ The error names the domain and what the ACME server said. Common reasons:
 
 Fix the cause. Caddy tries again on the next visit to the domain, for a
 first order and for a renewal alike: its maintenance check skips custom
-domain certificates. The alert ends about 15 minutes after the asks stop. One ask is never a
+domain certificates. For a new domain, the alert ends when the node sees
+its certificate stored (the domain's status turns `ready`). For a renewal,
+it ends about 15 minutes after the asks stop. One ask is never a
 problem: after a restart Caddy asks once for each domain at its first
 visit, and it asks once for each renewal.
 
