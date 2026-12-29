@@ -1,0 +1,252 @@
+# promtool unit tests for SandboxdAuditFsyncSlow and
+# SandboxdAuditMoveHandoffUnpinned (sandboxd-alerts.yml, #2610).
+# alerts_test.go runs them on this file and again on the chart's copy of
+# the rules.
+#
+# aerolvm_audit_fsync_seconds_bucket counts each fsync in its own bucket
+# (key="le_5ms", ...), not cumulatively. The planted slow disks below put
+# a share of the fsyncs above 100 ms: over 1% for 10 minutes fires, at
+# most 1% does not, and neither does one stall, a node with no fsync, or
+# a disk whose fsyncs all stay at or below 100 ms.
+#
+# sandboxd seeds aerolvm_audit_move_handoff_unpinned_total at 0. An
+# unpinned handoff later fires through increase(); one before the first
+# scrape fires too (a series born above 0). A counter that stays 0, or a
+# restart that drops it, does not. One failed scrape, or a gap of up to
+# 15 minutes, does not page again.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Planted slow disks. d1: 60 of every 600 fsyncs a minute take 100 to
+  # 250 ms (10%). d2: 4 of every 300 take 250 to 500 ms (1.333%), a few
+  # slow fsyncs a minute on a quiet node. Both are true from 1m, when
+  # rate() has two samples, and fire 10 minutes later. d3: 2 of every
+  # 300 (0.667%) never fires. d4: every fsync takes 50 to 100 ms, which is
+  # slow but at the line, not over it.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d1:8080",job="sandboxd",key="le_5ms"}'
+        values: '0+540x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d1:8080",job="sandboxd",key="le_250ms"}'
+        values: '0+60x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d2:8080",job="sandboxd",key="le_5ms"}'
+        values: '0+296x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d2:8080",job="sandboxd",key="le_500ms"}'
+        values: '0+4x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d3:8080",job="sandboxd",key="le_5ms"}'
+        values: '0+298x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d3:8080",job="sandboxd",key="le_1s"}'
+        values: '0+2x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d4:8080",job="sandboxd",key="le_100ms"}'
+        values: '0+300x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d4:8080",job="sandboxd",key="le_250ms"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SandboxdAuditFsyncSlow
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: SandboxdAuditFsyncSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "d1:8080"
+            exp_annotations:
+              summary: "the audit disk is slow: fsync p99 above 100 ms"
+              description: "d1:8080: 10% of the audit fsyncs in the last 5 minutes took over 100 ms (aerolvm_audit_fsync_seconds_bucket), for 10 minutes now. A healthy disk syncs in 1 to 5 ms. No write fails, so the sink stays healthy, but every durable audit write waits for the disk: a WASM worker's egress post, an identity or key change, and each move, whose handoff pin spends about seven fsyncs. A drain then leaves more handoffs unpinned (SandboxdAuditMoveHandoffUnpinned). Check the disk under the audit folder, beside the database: its latency, its limits, and what else writes to it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#slow-audit-disk-sandboxdauditfsyncslow"
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "d2:8080"
+            exp_annotations:
+              summary: "the audit disk is slow: fsync p99 above 100 ms"
+              description: "d2:8080: 1.333% of the audit fsyncs in the last 5 minutes took over 100 ms (aerolvm_audit_fsync_seconds_bucket), for 10 minutes now. A healthy disk syncs in 1 to 5 ms. No write fails, so the sink stays healthy, but every durable audit write waits for the disk: a WASM worker's egress post, an identity or key change, and each move, whose handoff pin spends about seven fsyncs. A drain then leaves more handoffs unpinned (SandboxdAuditMoveHandoffUnpinned). Check the disk under the audit folder, beside the database: its latency, its limits, and what else writes to it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#slow-audit-disk-sandboxdauditfsyncslow"
+      - eval_time: 40m
+        alertname: SandboxdAuditFsyncSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "d1:8080"
+            exp_annotations:
+              summary: "the audit disk is slow: fsync p99 above 100 ms"
+              description: "d1:8080: 10% of the audit fsyncs in the last 5 minutes took over 100 ms (aerolvm_audit_fsync_seconds_bucket), for 10 minutes now. A healthy disk syncs in 1 to 5 ms. No write fails, so the sink stays healthy, but every durable audit write waits for the disk: a WASM worker's egress post, an identity or key change, and each move, whose handoff pin spends about seven fsyncs. A drain then leaves more handoffs unpinned (SandboxdAuditMoveHandoffUnpinned). Check the disk under the audit folder, beside the database: its latency, its limits, and what else writes to it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#slow-audit-disk-sandboxdauditfsyncslow"
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "d2:8080"
+            exp_annotations:
+              summary: "the audit disk is slow: fsync p99 above 100 ms"
+              description: "d2:8080: 1.333% of the audit fsyncs in the last 5 minutes took over 100 ms (aerolvm_audit_fsync_seconds_bucket), for 10 minutes now. A healthy disk syncs in 1 to 5 ms. No write fails, so the sink stays healthy, but every durable audit write waits for the disk: a WASM worker's egress post, an identity or key change, and each move, whose handoff pin spends about seven fsyncs. A drain then leaves more handoffs unpinned (SandboxdAuditMoveHandoffUnpinned). Check the disk under the audit folder, beside the database: its latency, its limits, and what else writes to it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#slow-audit-disk-sandboxdauditfsyncslow"
+
+  # d5: one stall at 6m, 30 fsyncs over 1 s among 300 a minute. It is
+  # over 1% while it is in the 5-minute window, under the 10 minutes the
+  # rule waits, so it never fires. d6: no fsync at all, so the share is
+  # 0/0, which does not fire. d7: slow until 20m, then healthy: it fires
+  # at 11m and stops within 5 minutes once the slow fsyncs leave the
+  # window.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d5:8080",job="sandboxd",key="le_5ms"}'
+        values: '0+300x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d5:8080",job="sandboxd",key="le_inf"}'
+        values: '0x5 30x35'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d6:8080",job="sandboxd",key="le_5ms"}'
+        values: '7x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d6:8080",job="sandboxd",key="le_500ms"}'
+        values: '3x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d7:8080",job="sandboxd",key="le_5ms"}'
+        values: '0+270x40'
+      - series: 'aerolvm_audit_fsync_seconds_bucket{instance="d7:8080",job="sandboxd",key="le_5s"}'
+        values: '0+30x20 600x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdAuditFsyncSlow
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdAuditFsyncSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "d7:8080"
+            exp_annotations:
+              summary: "the audit disk is slow: fsync p99 above 100 ms"
+              description: "d7:8080: 10% of the audit fsyncs in the last 5 minutes took over 100 ms (aerolvm_audit_fsync_seconds_bucket), for 10 minutes now. A healthy disk syncs in 1 to 5 ms. No write fails, so the sink stays healthy, but every durable audit write waits for the disk: a WASM worker's egress post, an identity or key change, and each move, whose handoff pin spends about seven fsyncs. A drain then leaves more handoffs unpinned (SandboxdAuditMoveHandoffUnpinned). Check the disk under the audit folder, beside the database: its latency, its limits, and what else writes to it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#slow-audit-disk-sandboxdauditfsyncslow"
+      - eval_time: 16m
+        alertname: SandboxdAuditFsyncSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "d7:8080"
+            exp_annotations:
+              summary: "the audit disk is slow: fsync p99 above 100 ms"
+              description: "d7:8080: 10% of the audit fsyncs in the last 5 minutes took over 100 ms (aerolvm_audit_fsync_seconds_bucket), for 10 minutes now. A healthy disk syncs in 1 to 5 ms. No write fails, so the sink stays healthy, but every durable audit write waits for the disk: a WASM worker's egress post, an identity or key change, and each move, whose handoff pin spends about seven fsyncs. A drain then leaves more handoffs unpinned (SandboxdAuditMoveHandoffUnpinned). Check the disk under the audit folder, beside the database: its latency, its limits, and what else writes to it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#slow-audit-disk-sandboxdauditfsyncslow"
+      - eval_time: 26m
+        alertname: SandboxdAuditFsyncSlow
+        exp_alerts: []
+
+  # Seeded at 0; a handoff goes unpinned at 10m. Fires at once, clears 15
+  # minutes on.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_audit_move_handoff_unpinned_total{instance="w1:8080",job="sandboxd"}'
+        values: '0x9 1x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "w1:8080"
+            exp_annotations:
+              summary: "moves left audit handoffs unpinned in the witness"
+              description: "w1:8080: a moving sandbox's audit handoff was not pinned in this node's witness in the last 15 minutes (aerolvm_audit_move_handoff_unpinned_total). The moves went on and their records travelled, but once this node is gone, aerolvm audit verify cannot prove they came from it. The log line 'a moving sandbox's audit handoff was not pinned' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#handoffs-not-pinned-sandboxdauditmovehandoffunpinned"
+      - eval_time: 26m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+
+  # A move before the first scrape: born at 2. Fires until the series is
+  # 15 minutes old.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_audit_move_handoff_unpinned_total{instance="w2:8080",job="sandboxd"}'
+        values: '2x40'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "w2:8080"
+            exp_annotations:
+              summary: "moves left audit handoffs unpinned in the witness"
+              description: "w2:8080: a moving sandbox's audit handoff was not pinned in this node's witness in the last 15 minutes (aerolvm_audit_move_handoff_unpinned_total). The moves went on and their records travelled, but once this node is gone, aerolvm audit verify cannot prove they came from it. The log line 'a moving sandbox's audit handoff was not pinned' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#handoffs-not-pinned-sandboxdauditmovehandoffunpinned"
+      - eval_time: 14m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "w2:8080"
+            exp_annotations:
+              summary: "moves left audit handoffs unpinned in the witness"
+              description: "w2:8080: a moving sandbox's audit handoff was not pinned in this node's witness in the last 15 minutes (aerolvm_audit_move_handoff_unpinned_total). The moves went on and their records travelled, but once this node is gone, aerolvm audit verify cannot prove they came from it. The log line 'a moving sandbox's audit handoff was not pinned' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#handoffs-not-pinned-sandboxdauditmovehandoffunpinned"
+      - eval_time: 16m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+
+  # A node that never leaves a handoff unpinned never fires. A node born
+  # at 3 fires as above; its restart at 30m drops the counter to 0, which
+  # does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_audit_move_handoff_unpinned_total{instance="w3:8080",job="sandboxd"}'
+        values: '0x60'
+      - series: 'aerolvm_audit_move_handoff_unpinned_total{instance="w4:8080",job="sandboxd"}'
+        values: '3x30 0x30'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "w4:8080"
+            exp_annotations:
+              summary: "moves left audit handoffs unpinned in the witness"
+              description: "w4:8080: a moving sandbox's audit handoff was not pinned in this node's witness in the last 15 minutes (aerolvm_audit_move_handoff_unpinned_total). The moves went on and their records travelled, but once this node is gone, aerolvm audit verify cannot prove they came from it. The log line 'a moving sandbox's audit handoff was not pinned' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#handoffs-not-pinned-sandboxdauditmovehandoffunpinned"
+      - eval_time: 40m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+
+  # Counters at 1, with no new unpinned handoff, and short gaps, which do
+  # not page again: w5 missed one scrape (a stale marker at 20m), w6 had
+  # no sample for 6 minutes, w7 for 15.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_audit_move_handoff_unpinned_total{instance="w5:8080",job="sandboxd"}'
+        values: '1x19 stale 1x60'
+      - series: 'aerolvm_audit_move_handoff_unpinned_total{instance="w6:8080",job="sandboxd"}'
+        values: '1x19 _x5 1x60'
+      - series: 'aerolvm_audit_move_handoff_unpinned_total{instance="w7:8080",job="sandboxd"}'
+        values: '1x19 _x14 1x60'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+      - eval_time: 44m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+      - eval_time: 48m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []

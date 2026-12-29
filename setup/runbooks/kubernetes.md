@@ -1725,6 +1725,31 @@ and its runbook:
 `a WASM worker broke the spill rules` names the folder and the sandbox.
 Keep the pod's logs before you start or destroy that sandbox.
 
+## SandboxdAuditFsyncSlow
+
+**What it means.** A pod's audit disk is slow: over 1% of its audit fsyncs
+took more than 100 ms, for 10 minutes. The audit log is in the pod's
+`state` volume, beside the database. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Slow audit disk](secrets-and-audit.md#slow-audit-disk-sandboxdauditfsyncslow).
+
+**Check.** Find the pod from the alert's `instance`:
+`kubectl get pods -A -o wide | grep <address without the port>`. Then
+check the volume behind its `state` claim: its storage class, its IOPS
+and throughput limits, and what else writes to it.
+
+## SandboxdAuditMoveHandoffUnpinned
+
+**What it means.** A worker pod moved sandboxes with their audit records,
+and its witness did not pin some of the moves' handoffs. The records
+moved, but once that pod is gone a verifier cannot prove they came from
+it. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Handoffs not pinned](secrets-and-audit.md#handoffs-not-pinned-sandboxdauditmovehandoffunpinned).
+
+**Check.** Find the pod as above. Its log line `a moving sandbox's audit
+handoff was not pinned` names each sandbox and the reason.
+
 ## SandboxdDataRingRewrapNeeded
 
 **What it means.** A gateway or worker of a remote cell starts its data

@@ -305,6 +305,9 @@ type fileAuditSink struct {
 	writePoison    error // append outcome became ambiguous; refuse later writes
 	// writeHook, when set (tests), runs before each file write and may block.
 	writeHook func()
+	// fsyncLog is the audit log's fsync (syncLog): nil is (*os.File).Sync.
+	// A test plants a slow disk here. Set before the writer starts.
+	fsyncLog func(*os.File) error
 	// afterPrune, when set (Service), ships a new witness tip after prune
 	// inserts a retention_checkpoint (retained event bytes are unchanged).
 	afterPrune func()
@@ -369,6 +372,9 @@ type fileAuditSinkOptions struct {
 	// wasmSpillEvery is the time between size passes; 0 is
 	// workerSpillCapEvery. Tests shorten it.
 	wasmSpillEvery time.Duration
+	// fsyncLog is the log's fsync; nil is (*os.File).Sync. Tests plant a
+	// slow disk.
+	fsyncLog func(*os.File) error
 }
 
 func newFileAuditSink(auditDir string, buffer int) (*fileAuditSink, error) {
@@ -421,6 +427,7 @@ func newFileAuditSinkFrom(auditDir string, opts fileAuditSinkOptions) (*fileAudi
 		spillVerify:      opts.spillVerify,
 		spillActor:       opts.spillActor,
 		spillOwnerRef:    opts.spillOwnerRef,
+		fsyncLog:         opts.fsyncLog,
 	}
 	// Probe the sidecar lock read-write once: withAuditFileLock opens it
 	// read-only (a directory or unwritable path would pass), and a lock the
@@ -900,6 +907,7 @@ func (s *fileAuditSink) Close() {
 	close(s.spillCh)
 	s.sendMu.Unlock()
 	<-s.done
+	activeAuditSink.CompareAndSwap(s, nil)
 }
 
 func (s *fileAuditSink) loop() {
@@ -2158,7 +2166,7 @@ func (r *spillGapRun) close() (ev SecretAuditEvent, end int64, ok bool) {
 
 func (s *fileAuditSink) syncFile() error {
 	err := s.withAuditFileLock(func() error {
-		if err := s.file.Sync(); err != nil {
+		if err := s.syncLog(); err != nil {
 			return err
 		}
 		head, eventID := s.chainTip()
@@ -2655,11 +2663,15 @@ func (s *fileAuditSink) writeEventBatch(events []SecretAuditEvent, durable, acco
 		}
 	}
 	var lines []secretAuditIndexedLine
+	start := time.Now()
 	lineErr := s.withAuditFileLock(func() error {
 		var err error
 		lines, err = s.appendBatchLocked(events, durable)
 		return err
 	})
+	if durable {
+		auditWriteSeconds.Observe(time.Since(start))
+	}
 	if lineErr != nil {
 		secretAuditSinkHealthy.Set(0)
 		if accountFailure {
@@ -2742,7 +2754,7 @@ func (s *fileAuditSink) appendBatchLocked(events []SecretAuditEvent, durable boo
 		return nil, rollback(err)
 	}
 	if durable {
-		if err := s.file.Sync(); err != nil {
+		if err := s.syncLog(); err != nil {
 			return nil, rollback(err)
 		}
 	}
@@ -3051,7 +3063,7 @@ func writeFileAtomicDurableSync(path string, data []byte, perm os.FileMode, sync
 	if _, err := tmp.Write(data); err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := timedFsync(tmp.Sync); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
@@ -3075,7 +3087,7 @@ func syncFolder(dir string, syncDir func(*os.File) error) error {
 		return fmt.Errorf("%w: %w", errRenamedNotSynced, err)
 	}
 	defer d.Close()
-	if err := syncDir(d); err != nil {
+	if err := timedFsync(func() error { return syncDir(d) }); err != nil {
 		return fmt.Errorf("%w: %w", errRenamedNotSynced, err)
 	}
 	return nil
@@ -3151,6 +3163,7 @@ func (s *Service) ensureSecretAuditSink() {
 		secretAuditSinkHealthy.Set(1)
 		s.secretAudit = sink
 		s.secretAuditFile = sink
+		activeAuditSink.Store(sink)
 		s.startAPIFloodEvaluator()
 		if r := sink.bootRepair; r != nil && s.logger != nil {
 			s.logger.Warn("secret audit torn tail repaired at boot; gap marker chained",

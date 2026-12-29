@@ -87,6 +87,8 @@ only `ca.crt`, `node.crt`, and `node.key`.
 | `SandboxdSecretPutOutboxFailures` | Put-outbox persist/reconcile failed (`aerolvm_secret_put_outbox_failures_total`) | Inspect disk/SQLite and peer reachability; creates retract when the initial journal fails |
 | `SandboxdSecretAuditExportFailing` | Off-node event batches are not being accepted | Restore receiver connectivity/auth before local disk loss exceeds the recovery objective |
 | `SandboxdAuditWitnessShipFailing` | Heads have not reached the witness for 15 minutes (`aerolvm_secret_audit_witness_healthy` is 0 and failures keep rising) | Fix the path to S3, the node role's witness grants or the bucket policy (the log names the error). Do not restart the node until the witness answers: boot validation needs it |
+| `SandboxdAuditFsyncSlow` | Over 1% of the audit fsyncs took more than 100 ms for 10 minutes: every durable audit write, and every move's handoff pin, waits on a slow disk | Check the disk under the audit folder: [slow audit disk](#slow-audit-disk-sandboxdauditfsyncslow) |
+| `SandboxdAuditMoveHandoffUnpinned` | Moves went on without their handoff pinned in the witness: once the node is gone, verify cannot prove those records came from it | Read the log line's reason: [handoffs not pinned](#handoffs-not-pinned-sandboxdauditmovehandoffunpinned) |
 | `SandboxdAuditWitnessForeignHead` | This node's witness key holds a head this node did not ship (`aerolvm_secret_audit_witness_foreign_head_total` rose) | Check for a duplicate `SB_NODE_ID`, then treat it as a security incident: [foreign head](#foreign-head-sandboxdauditwitnessforeignhead) |
 | `SandboxdClusterCertExpiring` | Node (<14 days) or CA (<30 days) certificate approaches expiry | Sign a fresh node pair and atomically replace `node.crt`/`node.key`; prefer ≤90-day leaf certs |
 | `SandboxdClusterCAKeyOnTooFewServers` | Fewer than two servers hold the cluster CA key, so losing one machine stops every join and certificate renewal | `sudo sandboxd adopt` on each server without it: [cluster CA key on too few servers](#cluster-ca-key-on-too-few-servers) |
@@ -653,6 +655,124 @@ and delete marker. Then `terraform destroy` succeeds. That is why integration
 scenarios use governance buckets with a 1-day lock and
 `SB_SECRET_AUDIT_RETENTION_DAYS=1` (Terraform: `witness_lock_mode =
 "GOVERNANCE"`, `witness_lock_days = 1`).
+
+## Slow audit disk (`SandboxdAuditFsyncSlow`)
+
+sandboxd writes the audit log to the node's disk, in the `audit` folder
+beside the database (`/var/lib/sandboxd/audit/` by default; on Kubernetes,
+the pod's `state` volume). Some records must be on the disk before
+sandboxd answers: a WASM worker's egress post, an identity or key change,
+and the records of a sandbox that moves. For each one, sandboxd fsyncs the
+log. It also fsyncs the log once a second, even when it is idle.
+
+A slow disk does not make a write fail, so
+`SandboxdSecretAuditSinkUnavailable` does not fire. But the log has one
+writer, and each of these writes waits for the disk, one after another.
+
+**Metrics.**
+
+- `aerolvm_audit_fsync_seconds_bucket`: how long each fsync took. It
+  counts the audit log and the small files beside it (the log's tip and
+  checkpoint, the witness receipts, the export cursor, the identity
+  files), each file and its folder. The `key` label names the bucket,
+  from `le_1ms` to `le_5s`, then `le_inf`. Each bucket counts only its own
+  range: these are not Prometheus's cumulative buckets, so do not use
+  `histogram_quantile` on them.
+- `aerolvm_audit_write_seconds_bucket`: how long each write that a caller
+  waits for took on the writer: the log's lock, the append, its fsync,
+  and the tip. Same buckets.
+- `aerolvm_audit_queue_depth`: how many requests wait for the writer now.
+  The queue holds `SB_AUDIT_QUEUE_MAX` (1,024 by default, 8,192 in
+  enterprise mode). When it is full, a record no one waits for is spilled
+  to a file (enterprise mode) or dropped with a gap marker
+  (`SandboxdAuditEventsDropped`), and a caller that waits must wait for a
+  free slot.
+
+**When it fires.** Over 1% of the fsyncs in the last 5 minutes took more
+than 100 ms, so the p99 is over 100 ms, and this lasted 10 minutes. Why
+these numbers:
+
+- A healthy disk syncs in 1 to 5 ms. On AWS, gp3 took 2 to 5 ms under
+  load, and io2 about 1 ms (our Raft log benchmarks).
+- At 100 ms, the disk sets the pace of a drain. A move's handoff takes
+  about seven fsyncs (next section): 0.7 s at 100 ms each. That is more
+  than its three witness calls, about 0.3 s in all.
+- One stall does not fire. gp3 once stalled for about 0.5 s while it
+  filled a 64 MB file. A stall stays in the 5-minute window for 5 minutes,
+  and the alert waits 10.
+
+**What a slow disk does to moves.** When a sandbox moves with its records
+(see [Handoffs not pinned](#handoffs-not-pinned-sandboxdauditmovehandoffunpinned)),
+the old node writes a handoff record and pins its hash in the witness.
+It holds the witness's ship lock while it does both, so the moves of a
+drain take turns. With the lock held, each pin does about seven fsyncs:
+
+- three to write the handoff record (the log, the tip file, and its
+  folder). These also wait on the log's one writer, behind every record
+  queued ahead of them;
+- four to save the witness's receipt and tip.
+
+A move waits for the lock at most 30 s, or 10 s for a gVisor checkpoint
+move. A move that sees that the moves ahead of it would take more than a
+quarter longer than its wait gives up at once. A move that gives up is
+not pinned. The 2.5 s budget covers only the call to the witness, not
+the fsyncs. So on a slow disk, a move's wait grows with its fsyncs times
+the number of moves ahead of it.
+
+In a test where each record write took 250 ms and each witness call
+10 ms, a burst of 64 KVM moves pinned only 27 of them. A gVisor move has
+60 s for the whole move, so a disk slow enough to queue a minute of
+writes makes it fail. The cluster then tries it again.
+
+**What to check.**
+
+1. The disk under the audit folder: its latency (on AWS, the volume's
+   CloudWatch `VolumeQueueLength`, and `BurstBalance` for gp2), its IOPS
+   and throughput limits, and the instance's EBS bandwidth.
+2. What else writes to that disk: the database, the Raft log on servers
+   (`SB_RAFT_WAL_DIR` can move it to its own disk), images, and the
+   sandboxes' own disks.
+3. `aerolvm_audit_queue_depth`. A queue that stays high means records
+   wait in memory. At the cap, records no one waits for are spilled or
+   dropped.
+4. `aerolvm_audit_write_seconds_bucket`. If writes are slow but fsyncs are
+   not, the writer waits for the log's lock. The audit export reads new
+   records under it, and the witness's check of the chain reads the whole
+   log under it.
+
+### Handoffs not pinned (`SandboxdAuditMoveHandoffUnpinned`)
+
+A sandbox moves with its audit records when it is confidential, or when
+`SB_MOVE_CARRIES_AUDIT_RECORDS=true`. The old node then pins the move's
+handoff in its witness, so that once the old node is gone,
+`aerolvm audit verify` can still prove the records came from it. If the
+pin fails, the move goes on: the records still move, and the new node's
+log holds them. But verify reports them as not proven to be the old
+node's.
+
+The alert fires when `aerolvm_audit_move_handoff_unpinned_total` rose in
+the last 15 minutes. Only a node with a witness counts these.
+
+**Find the reason.** Each one logs `a moving sandbox's audit handoff was
+not pinned in the witness`, with the sandbox, the target and `err`:
+
+| `err` | Cause | What to do |
+|---|---|---|
+| `the last ship failed` | The witness failed. `SandboxdAuditWitnessShipFailing` fires too, after 15 minutes | [S3 audit witness](#s3-audit-witness) |
+| `other ships hold the lock past the pin's wait` | Moves waited too long for each other: the witness is slow, the audit disk is slow, or too many moves ran at once | Check `SandboxdAuditFsyncSlow` and the time of the witness's calls |
+| the same, with `(the pins ahead would take longer than the wait)` | The same, decided at once | As above |
+| `context deadline exceeded`, or an S3 error | The witness did not answer within 2.5 s, or refused | The path to S3, the node role's grants |
+| `boot validation has not passed` | The node started, and its witness check has not passed yet | [Boot refusals](#boot-refusals) if it does not pass |
+
+A gVisor move waits for the lock at most 10 s. A pin makes three witness
+calls, so at about 100 ms a call, about 30 pins fit in that wait. A drain
+of more gVisor sandboxes than that can leave some unpinned even when the
+disk and the witness are healthy.
+
+**A page again after an outage.** On a node whose counter is above 0, an
+outage of more than 15 minutes pages again for the same moves. Prometheus
+was down, or it could not scrape the node. Before you treat it as new,
+check the log for a new line.
 
 ## Audit read index and on-demand verification
 

@@ -85,6 +85,8 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdAuditEgressRecordsLost":        true,
 	"SandboxdAuditWasmSpillCut":             true,
 	"SandboxdAuditWasmWorkerQuarantined":    true,
+	"SandboxdAuditFsyncSlow":                true,
+	"SandboxdAuditMoveHandoffUnpinned":      true,
 	"SandboxdDataRingRewrapNeeded":          true,
 	"SandboxdDataRingCopyRefused":           true,
 	"SandboxdKeyRevoked":                    true,
