@@ -132,12 +132,32 @@ type spillFolder struct {
 func (f spillFolder) broken() string {
 	var why []string
 	if f.spill > auditlog.WorkerSpillMaxBytes {
-		why = append(why, fmt.Sprintf("a spill file of %d bytes, over the %d-byte cap", f.spill, auditlog.WorkerSpillMaxBytes))
+		why = append(why, spillOverCap(f.spill))
 	}
 	if len(f.foreign) > 0 {
 		why = append(why, fmt.Sprintf("%d entries a worker never writes", len(f.foreign)))
 	}
 	return strings.Join(why, " and ")
+}
+
+// spillOverCap is the broken rule for a spill file of size bytes, over the
+// per-worker cap. The pass and the drain (drainedOverCap) say it alike.
+func spillOverCap(size int64) string {
+	return fmt.Sprintf("a spill file of %d bytes, over the %d-byte cap", size, auditlog.WorkerSpillMaxBytes)
+}
+
+// spillQuarantineWhy is why the worker of a folder that holds broken is
+// quarantined.
+func spillQuarantineWhy(broken string) string {
+	return "its audit spill folder holds " + broken
+}
+
+// spillFolderOwnWorker is whether label is a live worker's own folder, the
+// only kind whose worker a break stops: the root folder, which every worker
+// kept root shares, is no one worker's, and a retired folder's worker is
+// already stopped.
+func spillFolderOwnWorker(label string) bool {
+	return label != "" && !strings.HasPrefix(label, auditlog.WorkerSpillRetiredPrefix)
 }
 
 // sizeWorkerSpill sizes every folder under root, with no link followed
@@ -488,10 +508,10 @@ func (c *spillCap) stopBroken(cuts []spillCut) {
 			slog.Warn("audit drain: a WASM worker spill folder breaks the spill rules",
 				"folder", cut.name, "sandbox", labelSandbox(cut.name), "why", cut.broken)
 		}
-		if cut.name == "" || strings.HasPrefix(cut.name, auditlog.WorkerSpillRetiredPrefix) {
+		if !spillFolderOwnWorker(cut.name) {
 			continue
 		}
-		why[cut.name] = "its audit spill folder holds " + cut.broken
+		why[cut.name] = spillQuarantineWhy(cut.broken)
 	}
 	c.said = broken
 	c.mu.Lock()
@@ -587,6 +607,33 @@ func (c *spillCap) sayStuck(path, folder, entry string, err error) {
 		"folder", folder, "sandbox", labelSandbox(folder), "entry", entry, "error", err)
 }
 
+// drainedOverCap hands the cap a worker folder whose segment the drain
+// claimed over the per-worker cap and removed unread, with its gap chained
+// (#2635). The drain lists the folders about once a second and the pass
+// runs every 10 s, so the drain mostly takes such a file before any pass
+// sizes it: the worker that wrote it was then never stopped. Its worker is
+// quarantined as a pass would quarantine it, for the same reason, by the
+// same call.
+//
+// The drain runs on the audit writer, holding spillMu (the audit file lock
+// and the folder's lock are free by then). So it only starts the call,
+// which takes c.mu for a moment, and never waits for it: a stop may take
+// the root helper's whole timeout, and every audit write on the node would
+// wait with it. A call in flight for the folder is not started again.
+//
+// A settled folder is not skipped: a pass settles a folder until it finds
+// it clean, and the drain has just removed what broke it, so a worker
+// started again in that folder would never be stopped. A second call for a
+// worker stopped already stops none, as a pass's would.
+//
+// Nil (no cap): the drain's gap and warning are all, as before.
+func (c *spillCap) drainedOverCap(label string, size int64) {
+	if c == nil || !spillFolderOwnWorker(label) {
+		return
+	}
+	_ = c.startQuarantine(label, spillQuarantineWhy(spillOverCap(size)))
+}
+
 // quarantine quarantines the worker of the folder label off the writer, at
 // most one call per folder in flight, and waits for it no longer than
 // c.wait, or until the cap goroutine stops.
@@ -612,12 +659,16 @@ func (c *spillCap) startQuarantine(label, why string) <-chan struct{} {
 	c.quarantining[label] = true
 	c.mu.Unlock()
 	done := make(chan struct{})
+	// Read here, not in the goroutine: the drain waits for no call it
+	// starts, so only the caller's goroutine orders the read before a
+	// test swaps the function back.
+	call := quarantineSpillFolder
 	go func() {
 		defer close(done)
 		// Taken before the call: a worker adopted after it started may
 		// not be in the call's view.
 		final := c.isAdopted() || c.pastGrace()
-		n := quarantineSpillFolder(label, labelSandbox(label), why)
+		n := call(label, labelSandbox(label), why)
 		c.mu.Lock()
 		delete(c.quarantining, label)
 		if c.pending == nil {
