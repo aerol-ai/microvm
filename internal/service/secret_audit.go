@@ -1491,6 +1491,9 @@ func spillFromWorker(working string) bool {
 // line would hold every audit write on the node for as long as the worker
 // liked. Dropped is a floor: one record at least was there. A crash after
 // the gap and before the offset chains the gap again on the next drain.
+// With the spill cap on, the folder's worker is quarantined too, as a pass
+// would quarantine it (spillCap.drainedOverCap); only once the gap is
+// written.
 func (s *fileAuditSink) chainSpillTooLarge(working, offsetPath string, size int64) error {
 	label, err := s.chainUnreadSpill(working, offsetPath, size, secretAuditReasonSpillTooLarge)
 	if err != nil {
@@ -1500,6 +1503,8 @@ func (s *fileAuditSink) chainSpillTooLarge(working, offsetPath string, size int6
 	auditSpillTooLargeBytesTotal.Add(size)
 	slog.Warn("audit drain: a WASM worker's spill segment is over the cap; removed unread, one gap chained",
 		"folder", label, "bytes", size, "max_bytes", auditlog.WorkerSpillMaxBytes)
+	// The gap is chained first: the stop is what the cap adds (#2635).
+	s.spillCap.drainedOverCap(label, size)
 	return nil
 }
 
