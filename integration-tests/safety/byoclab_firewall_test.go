@@ -267,7 +267,12 @@ for f in build_images make_cluster cert_manager load_images install_a edge_up fi
   eval "$f() { echo $f >>\"\$STUB_LOG\"; }"
 done
 step() { :; }
-docker() { echo "docker $*" >>"$STUB_LOG"; [[ "$1" == exec && "$2" != "${DNS_BROKEN:-none}" ]]; }
+# up's disk check (#2495) reads df in a container first: 100 GiB free.
+docker() { echo "docker $*" >>"$STUB_LOG"
+  if [[ "$1" == run && " $* " == *" df -Pk / "* ]]; then
+    printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\noverlay 263174212 1000 104857600 1%% /\n'; return 0
+  fi
+  [[ "$1" == exec && "$2" != "${DNS_BROKEN:-none}" ]]; }
 up`)
 			calls := readLog(t, log)
 			var lookups, order []string
@@ -275,11 +280,16 @@ up`)
 				if rest, ok := strings.CutPrefix(line, "docker exec "); ok {
 					lookups = append(lookups, rest)
 					order = append(order, "lookup")
+				} else if strings.HasPrefix(line, "docker run ") && strings.HasSuffix(line, " df -Pk /") {
+					order = append(order, "disk")
 				} else if line != "" {
 					order = append(order, line)
 				}
 			}
 			seq := strings.Join(order, " ")
+			if !strings.HasPrefix(seq, "disk build_images") {
+				t.Errorf("up does not check Docker's disk before its first build: %s", seq)
+			}
 			if !strings.Contains(seq, "edge_up firewall lookup") {
 				t.Errorf("the lookups do not come right after the firewall: %s", seq)
 			}
