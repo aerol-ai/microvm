@@ -2214,8 +2214,9 @@ Resources:
                 # CodeBuild stops it at 55 (TimeoutInMinutes), and a stopped build
                 # cannot say where the enrollment got to. CODEBUILD_START_TIME is
                 # the build's start, in milliseconds. The steps before may have
-                # used up that time: with under a minute left, it answers at
-                # once, while the answer can still reach CloudFormation.
+                # used up that time: with under a minute left, it looks once
+                # and answers, while the answer can still reach CloudFormation.
+                # A cell that has already linked (a slow update) still passes.
                 local wait_s=1800 now waited=""
                 if [ -n "${CODEBUILD_START_TIME:-}" ]; then
                   now="$(date +%s)"
@@ -2223,7 +2224,8 @@ Resources:
                   [ "$wait_s" -le 1800 ] || wait_s=1800
                 fi
                 if [ "$wait_s" -lt 60 ]; then
-                  waited="the build had no time left to wait, and"
+                  kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=0s ||
+                    waited="the build had no time left to wait, and"
                 elif ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
                   waited="after ${wait_s} s"
                 fi

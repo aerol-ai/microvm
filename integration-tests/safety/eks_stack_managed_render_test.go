@@ -308,13 +308,24 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 		// The wait ends 50 minutes into the build, before CodeBuild's 55,
 		// so the answer still says where the enrollment got to.
 		{
-			// The steps before used up the build: no wait at all, so the
-			// answer still beats CodeBuild's limit.
-			name:   "the build is near its end",
-			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
-			extra:  map[string]string{"STUB_ENROLLED_AT": "SignedSubCABack: waiting for the cell's first gateway"},
+			// The steps before used up the build: one look and no wait, so
+			// the answer still beats CodeBuild's limit.
+			name: "the build is near its end",
+			env:  map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
+			extra: map[string]string{"STUB_ENROLL_TIMEOUT": "1",
+				"STUB_ENROLLED_AT": "SignedSubCABack: waiting for the cell's first gateway"},
 			status: "FAILED", reason: "the build had no time left to wait, and its enrollment is at SignedSubCABack: waiting for the cell's first gateway",
-			lacks:   []string{"--for=condition=Enrolled", "delete secret aerolvm-enrollment-token"},
+			has:     []string{"--for=condition=Enrolled --timeout=0s"},
+			lacks:   []string{"--timeout=1800s", "delete secret aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+		},
+		{
+			// A slow update of a cell that has already linked: the one look
+			// finds it linked, so the stack stays as it is.
+			name:   "linked, the build is near its end",
+			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
+			status: "SUCCESS", has: []string{"--for=condition=Enrolled --timeout=0s", "delete secret aerolvm-enrollment-token"},
+			lacks:   []string{"--timeout=1800s"},
 			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 		// A ring that appeared between the check and the write: the create
