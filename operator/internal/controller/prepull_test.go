@@ -300,7 +300,7 @@ func TestPrePullRefusalCountsOnce(t *testing.T) {
 	if deleted, err := g.r.deletePull(context.Background(), &stale); deleted || err != nil {
 		t.Fatalf("deleting a pod already gone: %v %v", deleted, err)
 	}
-	if got := g.r.rejects.m; len(got) != 1 || got[prePullName(n.Name, prePullTargets(testCluster(), g.pod(testWorkerNS, n.Name), "v0.7.3"))] != 1 {
+	if got := g.r.rejects.m; len(got) != 1 || got[types.NamespacedName{Namespace: testWorkerNS, Name: prePullName(n.Name, prePullTargets(testCluster(), g.pod(testWorkerNS, n.Name), "v0.7.3"))}] != 1 {
 		t.Fatalf("refusals %v", got)
 	}
 }
@@ -389,12 +389,12 @@ func TestPrePullSweeps(t *testing.T) {
 	if len(names) != 2 || g.pod(testWorkerNS, stale.Name) != nil || g.pod(testWorkerNS, "someone-elses") == nil {
 		t.Fatalf("pull pods after a new pull %v: the stale one goes, a pod the operator did not make stays", names)
 	}
-	g.r.rejects.add(n.Name + "-pull-0000000a")
-	g.r.rejects.add("another-node-pull-0000000a")
+	g.r.rejects.add(types.NamespacedName{Namespace: testWorkerNS, Name: n.Name + "-pull-0000000a"})
+	g.r.rejects.add(types.NamespacedName{Namespace: testWorkerNS, Name: "another-node-pull-0000000a"})
 	if err := g.r.cleanup(context.Background(), g.node(n.Name)); err != nil {
 		t.Fatal(err)
 	}
-	if len(g.r.rejects.m) != 1 || g.r.rejects.m["another-node-pull-0000000a"] != 1 {
+	if len(g.r.rejects.m) != 1 || g.r.rejects.m[types.NamespacedName{Namespace: testWorkerNS, Name: "another-node-pull-0000000a"}] != 1 {
 		t.Fatalf("refusal counts after the node went: %v", g.r.rejects.m)
 	}
 	for _, p := range g.pullPods(testWorkerNS, n.Name) {

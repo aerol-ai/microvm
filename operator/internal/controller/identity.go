@@ -128,9 +128,16 @@ type JoinIssuer struct {
 	Reviewer TokenReviewer
 	API      APIFactory
 	// Namespace holds the AerolNodes, servers and gateways;
-	// WorkerNamespace the worker pods.
+	// WorkerNamespace the worker pods. Namespace is empty on a shared
+	// operator that watches every namespace: a pod's AerolNode is then
+	// read in the pod's own namespace, so a pod in trial A's namespace
+	// only ever gets a token for A, and a pod in a namespace that holds
+	// no cell gets none (T12).
 	Namespace       string
 	WorkerNamespace string
+	// TrialsOnly is set on a shared operator: a pod of a cell that is not
+	// a control-only trial gets no token.
+	TrialsOnly bool
 	// SandboxNamespace holds pod-mode workers' sandbox pods: a pod-mode
 	// worker's join also publishes the cell's CA there (podmode.go).
 	// Empty: no pod mode.
@@ -173,11 +180,21 @@ func (h *JoinIssuer) now() time.Time {
 	return time.Now()
 }
 
-func (h *JoinIssuer) podNamespace(role string) string {
-	if role == v1.RoleWorker && h.WorkerNamespace != "" {
+// nodeNamespace is where the AerolNode of a pod in podNS is: the
+// operator's one namespace, or a shared operator's pod's own.
+func (h *JoinIssuer) nodeNamespace(podNS string) string {
+	if h.Namespace != "" {
+		return h.Namespace
+	}
+	return podNS
+}
+
+// podNamespace is where n's pod must run.
+func (h *JoinIssuer) podNamespace(n *v1.AerolNode) string {
+	if n.Spec.Role == v1.RoleWorker && h.WorkerNamespace != "" {
 		return h.WorkerNamespace
 	}
-	return h.Namespace
+	return h.nodeNamespace(n.Namespace)
 }
 
 // ServeHTTP answers one joining pod.
@@ -258,7 +275,9 @@ func (h *JoinIssuer) issue(ctx context.Context, req *http.Request) (JoinGrant, *
 	if !ok {
 		return JoinGrant{}, nil, deny(http.StatusForbidden, "%q is not a service account", st.User.Username)
 	}
-	if ns != h.Namespace && ns != h.podNamespace(v1.RoleWorker) {
+	// A shared operator takes any namespace here: the AerolNode read below
+	// is in the pod's own, and a namespace with no cell has none.
+	if h.Namespace != "" && ns != h.Namespace && (h.WorkerNamespace == "" || ns != h.WorkerNamespace) {
 		return JoinGrant{}, nil, deny(http.StatusForbidden, "namespace %s holds no AerolVM node", ns)
 	}
 	podName, uid := oneClaim(st.User.Extra, claimPodName), oneClaim(st.User.Extra, claimPodUID)
@@ -293,13 +312,13 @@ func (h *JoinIssuer) issue(ctx context.Context, req *http.Request) (JoinGrant, *
 		return JoinGrant{}, &pod, deny(http.StatusForbidden, "asked for node %s with pod %s's token", body.Node, podName)
 	}
 	var n v1.AerolNode
-	if err := h.Client.Get(ctx, types.NamespacedName{Namespace: h.Namespace, Name: nodeName}, &n); err != nil {
+	if err := h.Client.Get(ctx, types.NamespacedName{Namespace: h.nodeNamespace(ns), Name: nodeName}, &n); err != nil {
 		if apierrors.IsNotFound(err) {
-			return JoinGrant{}, &pod, deny(http.StatusForbidden, "no AerolNode %s", nodeName)
+			return JoinGrant{}, &pod, deny(http.StatusForbidden, "no AerolNode %s in namespace %s", nodeName, h.nodeNamespace(ns))
 		}
 		return JoinGrant{}, &pod, retry("reading AerolNode %s: %v", nodeName, err)
 	}
-	if h.podNamespace(n.Spec.Role) != ns {
+	if h.podNamespace(&n) != ns {
 		return JoinGrant{}, &pod, deny(http.StatusForbidden, "a %s's pod does not run in namespace %s", n.Spec.Role, ns)
 	}
 
@@ -327,6 +346,8 @@ func (h *JoinIssuer) issue(ctx context.Context, req *http.Request) (JoinGrant, *
 		return JoinGrant{}, &pod, retry("reading AerolCluster %s: %v", n.Spec.Cluster, err)
 	}
 	switch {
+	case h.TrialsOnly && trialOf(&c) == nil:
+		return JoinGrant{}, &pod, deny(http.StatusForbidden, "AerolCluster %s/%s is not a control-only trial: this operator watches every namespace and serves trial cells only", c.Namespace, c.Name)
 	case externalCA(&c):
 		return JoinGrant{}, &pod, deny(http.StatusConflict, "external-CA mode: a pod joins with its certificate, not a token")
 	case n.Annotations[v1.AnnotationMaintenance] == "true" || pod.Labels[v1.AnnotationMaintenance] == "true":

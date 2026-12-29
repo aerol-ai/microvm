@@ -104,6 +104,12 @@ var (
 		Name: "aerolvm_operator_rollout_retries",
 		Help: "Retries the operator has sent for its own failed rollout, which is still not done (spec.upgrade.retryFailed). Absent when it retries none.",
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// A shared operator's Secret reads the label-filtered cache could not
+	// answer (secret_reads.go): the cost of caching only AerolVM's Secrets.
+	secretReadsPastCache = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "aerolvm_operator_secret_reads_past_cache_total",
+		Help: "Secret reads a shared operator (--watch-all-namespaces) sent to the API server because its cache, which holds only Secrets with AerolVM's label, did not have the Secret.",
+	})
 	// One per AerolVM CRD (crd_release.go).
 	crdsBehind = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "aerolvm_operator_crd_behind",
@@ -114,5 +120,6 @@ var (
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
-		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries)
+		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
+		secretReadsPastCache)
 }

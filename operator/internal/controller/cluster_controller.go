@@ -6,6 +6,7 @@ import (
 	"encoding/base32"
 	"fmt"
 	"maps"
+	mrand "math/rand/v2"
 	"net/http"
 	"net/url"
 	"sort"
@@ -24,6 +25,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	crcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -103,6 +105,27 @@ type ClusterReconciler struct {
 	// Enroll makes the enrollment service client (enroll.go); nil calls
 	// it over HTTPS. Tests replace it.
 	Enroll EnrollFactory
+	// TrialsOnly is set on a shared operator, one that watches every
+	// namespace and runs all trial cells (Phase 6 item 6). Its rights
+	// cover every namespace, so it refuses any cell that is not a
+	// control-only trial (NotATrial) and makes nothing for it.
+	TrialsOnly bool
+	// MaxConcurrentReconciles is how many AerolClusters are reconciled at
+	// once (one when zero, as before). A shared operator runs many cells:
+	// one slow cell must not hold up the rest. One cell is never
+	// reconciled twice at once.
+	MaxConcurrentReconciles int
+	// Resync is how long a steady cell waits for its next pass
+	// (DefaultClusterResync when zero). Each wait is drawn between Resync
+	// and Resync plus a fifth, so cells that started together (an
+	// operator restart lists them all at once) spread out over time.
+	Resync time.Duration
+	// Jitter draws a number in [0, n) for the wait; nil is math/rand.
+	// Tests replace it.
+	Jitter func(n int64) int64
+
+	// gauges sums the node gauges over every cell (cellGauges).
+	gauges cellGauges
 
 	// Each cluster's enrollment memory (enroll.go): when it may trade
 	// next, and the last event it told.
@@ -190,6 +213,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			r.forgetEnrollment(req.NamespacedName)
 			r.forgetCredential(req.NamespacedName)
 			forgetRolloutRetries(req.NamespacedName)
+			r.gauges.forget(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -199,7 +223,18 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.forgetEnrollment(req.NamespacedName)
 		r.forgetCredential(req.NamespacedName)
 		forgetRolloutRetries(req.NamespacedName)
+		r.gauges.forget(req.NamespacedName)
 		return ctrl.Result{}, nil
+	}
+	if why := r.refuseNotATrial(&c); why != "" {
+		// First, before any read of the cell's pods or Secrets and before
+		// any write but this status: a shared operator does nothing for a
+		// cell it does not run. No requeue: an edit of the cell (a trial
+		// again) brings the next pass.
+		r.gauges.forget(req.NamespacedName)
+		r.setCondition(&c, CondRefused, metav1.ConditionTrue, "NotATrial", why)
+		c.Status.Phase = "Refused"
+		return ctrl.Result{}, r.Status().Update(ctx, &c)
 	}
 	// The shared-ring record as stored, before this pass changes it: a
 	// pass that changes it stores it before making any node (below).
@@ -537,7 +572,40 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	r.reportEdgeState(ctx, &c)
 	r.updateStatus(ctx, &c, nodes)
-	return ctrl.Result{RequeueAfter: 30 * time.Second}, r.Status().Update(ctx, &c)
+	return ctrl.Result{RequeueAfter: r.resync()}, r.Status().Update(ctx, &c)
+}
+
+// DefaultClusterResync is a steady cell's wait for its next pass. The pass
+// polls sandboxd (members, upgrades, the sub-CA), which sends no
+// Kubernetes events, so the wait cannot be events only.
+const DefaultClusterResync = 30 * time.Second
+
+// resync draws a steady cell's wait: Resync plus up to a fifth more.
+func (r *ClusterReconciler) resync() time.Duration {
+	base := r.Resync
+	if base <= 0 {
+		base = DefaultClusterResync
+	}
+	spread := int64(base / 5)
+	if spread <= 0 {
+		return base
+	}
+	draw := mrand.Int64N
+	if r.Jitter != nil {
+		draw = r.Jitter
+	}
+	return base + time.Duration(draw(spread))
+}
+
+// refuseNotATrial says why a shared operator (TrialsOnly) runs no part of
+// cell c, or "".
+func (r *ClusterReconciler) refuseNotATrial(c *v1.AerolCluster) string {
+	if !r.TrialsOnly || trialOf(c) != nil {
+		return ""
+	}
+	return "this operator watches every namespace and runs control-only trial cells only " +
+		"(orchestrator.controlOnly.trial): its rights cover every cell in this Kubernetes cluster. " +
+		"Run this cell under an operator of its own (a paid cell, or a trial moved out first: the Trial to paid runbook)"
 }
 
 // refuseSpec names what this build cannot do yet.
@@ -1163,14 +1231,77 @@ func (r *ClusterReconciler) updateStatus(_ context.Context, c *v1.AerolCluster, 
 	}
 	r.setCondition(c, CondReady, ready, c.Status.Phase, fmt.Sprintf("servers %d/%d, gateways %d, workers %d/%d",
 		servers.Ready, servers.Desired, gateways.Ready, workers.Ready, workers.Desired))
-	nodeStates.Reset()
-	pending := 0
+	r.gauges.set(types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, nodes)
+}
+
+// cellGauges keeps each cell's part of the node gauges, so the gauges are
+// the sum over every cell this operator runs. Setting them from one cell's
+// pass alone was right for an operator of one cell; a shared operator's
+// gauges would then show only the cell reconciled last.
+type cellGauges struct {
+	mu    sync.Mutex
+	cells map[types.NamespacedName]cellNodeCounts
+	// published is what publishLocked set last.
+	published map[[2]string]int
+}
+
+type cellNodeCounts struct {
+	// states counts the cell's AerolNodes by state and role.
+	states map[[2]string]int
+	// pending counts those waiting for the bank's issuer.
+	pending int
+}
+
+func (g *cellGauges) set(cell types.NamespacedName, nodes []v1.AerolNode) {
+	counts := cellNodeCounts{states: map[[2]string]int{}}
 	for _, n := range nodes {
-		nodeStates.WithLabelValues(n.Status.State, n.Spec.Role).Inc()
+		counts.states[[2]string{n.Status.State, n.Spec.Role}]++
 		if meta.IsStatusConditionTrue(n.Status.Conditions, CondCertificatePending) {
-			pending++
+			counts.pending++
 		}
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cells == nil {
+		g.cells = map[types.NamespacedName]cellNodeCounts{}
+	}
+	g.cells[cell] = counts
+	g.publishLocked()
+}
+
+// forget drops a cell that is gone, or that a shared operator refuses.
+func (g *cellGauges) forget(cell types.NamespacedName) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if _, ok := g.cells[cell]; !ok {
+		return
+	}
+	delete(g.cells, cell)
+	g.publishLocked()
+}
+
+// publishLocked writes the sums. Under g.mu, so two passes never write
+// the gauges at once. Each series is set, not reset and added, so a
+// scrape never sees a half-written sum; a state no node is in any more
+// is dropped.
+func (g *cellGauges) publishLocked() {
+	sums := map[[2]string]int{}
+	pending := 0
+	for _, counts := range g.cells {
+		for k, v := range counts.states {
+			sums[k] += v
+		}
+		pending += counts.pending
+	}
+	for k := range g.published {
+		if _, ok := sums[k]; !ok {
+			nodeStates.DeleteLabelValues(k[0], k[1])
+		}
+	}
+	for k, v := range sums {
+		nodeStates.WithLabelValues(k[0], k[1]).Set(float64(v))
+	}
+	g.published = sums
 	nodeCertsPending.Set(float64(pending))
 }
 
@@ -1189,6 +1320,7 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&v1.AerolCluster{}).
 		Owns(&v1.AerolNode{}).
 		Owns(&corev1.Service{}).
+		WithOptions(crcontroller.Options{MaxConcurrentReconciles: max(r.MaxConcurrentReconciles, 1)}).
 		Named("aerolcluster").
 		Complete(r)
 }
