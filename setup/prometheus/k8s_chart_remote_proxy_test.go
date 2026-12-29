@@ -60,6 +60,11 @@ func TestKubernetesChartRemoteProxy(t *testing.T) {
 	}{
 		{name: "a remote cell with a proxy", proxy: true,
 			sets: with(remote, "cluster.orchestrator.remote.proxy.url="+proxyURL, `cluster.orchestrator.remote.proxy.noProxy=kms.bank.example\, 10.0.0.0/8\,`)},
+		// A pod-mode worker's agent is another spec (podWorkerPodSpec); setup
+		// copies its env too, so its join goes through the proxy as well.
+		{name: "a remote cell in pod mode with a proxy", proxy: true,
+			sets: with(remote, "install.mode=pod", "podMode.networkPolicyEnforced=true",
+				"cluster.orchestrator.remote.proxy.url="+proxyURL, `cluster.orchestrator.remote.proxy.noProxy=kms.bank.example\, 10.0.0.0/8\,`)},
 		{name: "a remote cell with no proxy", sets: remote},
 		{name: "a local cell, whatever the proxy says", sets: with(cluster, "cluster.orchestrator.remote.proxy.url="+proxyURL)},
 	} {
