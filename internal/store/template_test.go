@@ -731,12 +731,14 @@ func TestListUnhealthyTemplates_EmptyStore(t *testing.T) {
 }
 
 // TestListReadyTemplateIDs_FiltersByStatus pins the Phase 6 PR-D
-// capacity-heartbeat source query: only `ready` and
-// `ready_no_snapshot` rows come back. Unhealthy/building/failed rows
-// must NOT be advertised — a peer placing against an unhealthy
-// template would either fail at boot or race the in-progress rebuild.
-// Status filter is the gate; the projection is IDs-only so heartbeats
-// stay small once a cluster has hundreds of templates.
+// capacity-heartbeat source query: the rows a create on this node can
+// boot from (TemplateBootable). That is `ready`, `ready_no_snapshot`, and
+// `unhealthy`: a snapshot rebuild never writes the rootfs, and creates
+// cold-boot from it meanwhile (#2537). Building and failed rows must NOT
+// be advertised, nor a first build's snapshotting (no ready_at): a peer
+// placing against them would fail at boot. Status filter is the gate; the
+// projection is IDs-only so heartbeats stay small once a cluster has
+// hundreds of templates.
 func TestListReadyTemplateIDs_FiltersByStatus(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
@@ -773,6 +775,7 @@ func TestListReadyTemplateIDs_FiltersByStatus(t *testing.T) {
 		"tpl-ready-1":       true,
 		"tpl-ready-no-snap": true,
 		"tpl-ready-2":       true,
+		"tpl-unhealthy":     true,
 	}
 	if len(gotSet) != len(want) {
 		t.Fatalf("ListReadyTemplateIDs returned %v, want exactly %v", gotSet, want)
