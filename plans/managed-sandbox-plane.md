@@ -1682,9 +1682,23 @@ written out (ER20) add human M / CC M.
 ### Phase 6. Customer onboarding and adoption
 
 1. **EKS stack, managed mode.** New parameters: `EnrollmentToken`
-   (NoEcho), `ControlEndpoint`, `EnrollUrl`, optional
+   (NoEcho), `ApiUrl`, `JoinUrl`, `LinkEndpoints`, `EnrollUrl`, optional
    `PrivateLinkServiceName`, `Domain` and an optional Route 53
-   zone for a customer name (item 2). Changed 2026-12 (E-1): the
+   zone for a customer name (item 2). Changed 2026-12 (E-20): the plan
+   had one `ControlEndpoint`. The chart needs three addresses for the
+   orchestrator (`cluster.orchestrator.remote` `apiURL`, `joinURL` and
+   `endpoints`, `charts/aerolvm/values.yaml:853`, `:862`, `:865`), so the
+   stack takes them as they are (P6i1 Q6, option C;
+   `packaging/eks/aerolvm-eks.yaml:41`, `:190-211`): `ApiUrl` is the
+   orchestrator's API, `JoinUrl` its join listener, and `LinkEndpoints`
+   its link addresses (host:port, comma separated). Managed mode is on
+   when `ApiUrl` is set, and then the other three addresses and the token
+   must be set too (`packaging/eks/aerolvm-eks.yaml:246-247`). The
+   console's launch link fills in the four addresses, `EnrollUrl`
+   included. The customer pastes the token, which the console shows
+   once. The token never rides in the link: a URL lands in browser
+   history, proxy logs and screenshots, where NoEcho does not reach.
+   Changed 2026-12 (E-1): the
    console's launch link fills `Domain` with the Aerol name
    `<org>.<region>.<aerol domain>` (item 2), so the customer still does
    no DNS work for it. An empty `Domain` means no edge and no IAM OIDC
@@ -1692,7 +1706,7 @@ written out (ER20) add human M / CC M.
    the stack is made, and the installer must not get
    `iam:CreateOpenIDConnectProvider`. Changed 2026-12 (E-7): `EnrollUrl`
    is one more explicit value (`remote.enrollURL` in the chart), filled
-   by the launch link like the other URL values, and the token is traded
+   by the launch link like the three addresses above, and the token is traded
    there (Phase 5 item 3). Its host is `enroll.<link domain>`, one more
    SNI route on the home region's link endpoint (Phase 5 item 4). It creates the data-ring KMS key, the root CA (Phase 4h), the optional VPC endpoint,
    and installs the chart in remote mode. `AdminPrincipalArn` stays empty
@@ -1837,12 +1851,18 @@ written out (ER20) add human M / CC M.
    default install (privileged worker pods) or pod mode for clusters
    that allow no privileged pod, with fewer features
    (`charts/aerolvm/values.yaml`, `install`). Add the remote-orchestrator
-   values (Phase 2 item 4), an `enrollmentToken` value and
-   `remote.enrollURL`, where the token is traded (item 1, E-7); a preflight
+   values (Phase 2 item 4): `cluster.orchestrator.remote.apiURL`,
+   `joinURL` and `endpoints` (the three addresses, item 1),
+   `enrollmentTokenSecret` (a Secret whose key `token` holds the
+   one-time token) and `enrollURL`, where the token is traded
+   (`charts/aerolvm/values.yaml:853`, `:862`, `:865`, `:900`, `:904`;
+   item 1, E-7). Changed 2026-12 (E-20): the plan had one endpoint value
+   and an `enrollmentToken` value; main has the three addresses and a
+   Secret for the token. Also add a preflight
    check that says before install whether the cluster can run workers
    (privileged pods allowed, or a RuntimeClass for pod mode; the
    runtimes asked for; outbound 443 to the link endpoint from gateway
-   nodes); and the
+   nodes), and the
    install steps in the docs. This is the v1 path for every cluster the
    stack does not build (D9). The preflight also checks the Kubernetes
    version, cert-manager, cgroup v2, `br_netfilter` and the key store
@@ -2022,7 +2042,7 @@ written out (ER20) add human M / CC M.
    the customer runs the stack, when it sends back the signed sub-CA
    (Phase 5 item 3, ER19). The
    console offers two ways to connect: a CloudFormation quick-create
-   link for the stack (item 1) with the endpoint filled in, where the
+   link for the stack (item 1) with the four addresses filled in (E-20), where the
    customer pastes the token, or a `helm install` command (item 5). The
    fleet manager creates the cell (Phase 5 item 2, automated instead of
    by script) and turns a trial into a paid plan. Trial caps (most
@@ -5587,11 +5607,12 @@ of M1.
 
 Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 for ER15, 2026-12-21 for ER16 and ER17, 2026-12-22 for ER18, ER19 and ER20, and 2026-12-23 for ER21). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"), ER15 (owner instruction after the review: "it should be built in such that way this part could be plugged with any tech"), ER16 (owner instruction after the review: "yes add both to the plan and the artifact"), ER17 (owner instruction after the review: "yes do it"), ER18 (owner instruction after the review: "yes add both and push to #1900"), ER19 (owner instruction after an outside review: "yes add ER19 fixes and push to #1900"), ER20 (owner instruction after a second outside review: "fix all of these"), ER21 (owner answer to the spike question: "Same region rule (Recommended)"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
 
-## Corrections found while building (E-1 to E-19)
+## Corrections found while building (E-1 to E-20)
 
 Building M2 showed 19 places where the plan said something the code
 does differently, or said nothing. The owner agreed on 2026-12-29 to
-fold them in for review. Where a correction changes an approved
+fold them in for review. E-20 was found while folding them in, the same
+day, and is folded the same way. Where a correction changes an approved
 decision, the text says "Changed 2026-12 (E-n)" at that spot and keeps
 the decision's ID.
 
@@ -5616,13 +5637,15 @@ the decision's ID.
 | E-17 | The cell's operator, not cert-manager, makes the first sub-CA key and CSR, on the renewal's code path, and checks the CSR with `enrollwire.CheckCSR` before it publishes it. | cert-manager's CSR for a CA has no basicConstraints and no path length, so the strict check refuses it. Work: microvm#2305. | Phase 5 item 3 (*Where the sub-CA key lives*), task E40 |
 | E-18 | The cell name's hold: `cell release` runs the cleanup check with the person's access; `cell create` refuses objects made before the reserve; an `AerolCluster` with no stamp waits at most 30 minutes. | The fleet manager's role cannot read the sub-CA key Secret, and the chart cannot set the stamp at birth. | Phase 5 item 3 (*The cell name's hold*) |
 | E-19 | The first cell upgrade: the servers, then the data plane inside a window. The chart's signature is checked in process before anything is recorded. Skew and rollout conflicts are "refused" and tried again. Done means the data-plane rollout is finalized. | What the first build does. Pins, approval, notice, rings and a customer-set window are not built yet and stay planned. | Phase 7 item 1 (*The first cell upgrade, as built*) |
+| E-20 | The stack takes three orchestrator addresses, `ApiUrl`, `JoinUrl` and `LinkEndpoints`, in place of one `ControlEndpoint`; the chart's values are `cluster.orchestrator.remote` `apiURL`, `joinURL`, `endpoints`, `enrollmentTokenSecret` and `enrollURL`. | The chart needs the three addresses as they are (P6i1 Q6, option C). The launch link fills in the four addresses, and the token never rides in the link. | Phase 6 items 1, 5 and 7 |
 
 Entries that change an approved decision: E-1 (ER15, an empty
 `Domain`), E-3 and E-6 (ER2, ticket reads on a list), E-4 (ER20, the
 trial move), E-5 (ER2's route list and ER20's trade), E-7 (Phase 6 item
 1's parameters), E-8 (ER20, name limits), E-16 (ER20, the credential's
-allowed calls), E-17 (ER20, who makes the sub-CA key) and E-19 (R1 and
-R3, Phase 7 item 1).
+allowed calls), E-17 (ER20, who makes the sub-CA key), E-19 (R1 and
+R3, Phase 7 item 1) and E-20 (Phase 6 items 1 and 5, the stack's
+parameters and the chart's values).
 
 ## GSTACK REVIEW REPORT
 
