@@ -156,7 +156,7 @@ func TestRemoteNeedsRolePins(t *testing.T) {
 		{name: "remote, the lab switch", cfg: remote, env: map[string]string{lab: "true"}, labOut: true},
 		{name: "remote, the lab switch as 1", cfg: remote, env: map[string]string{lab: "1"}, labOut: true},
 		{name: "remote, the lab switch off", cfg: remote, env: map[string]string{lab: "false"}, want: RemoteNeedsRolePinsMessage},
-		{name: "remote, the lab switch misspelled", cfg: remote, env: map[string]string{lab: "yes"}, want: lab + " must be true or false"},
+		{name: "remote, the lab switch misspelled", cfg: remote, env: map[string]string{lab: "yes"}, want: lab + ` must be true or false, got "yes"`},
 		{name: "remote, pins and the lab switch", cfg: pinned, env: map[string]string{lab: "true"}, want: "are both set: use one"},
 		{name: "the lab switch on a flat worker", cfg: Config{EnableCluster: true, NodeRole: NodeRoleWorker}, env: map[string]string{lab: "true"}, want: "is for a remote gateway or worker"},
 	} {
@@ -222,5 +222,69 @@ func TestLoadRemoteNeedsRolePins(t *testing.T) {
 				t.Fatalf("remote %s, pinned = %v", role, err)
 			}
 		})
+	}
+}
+
+// TestRemoteNoPinsLabNotInEnterprise: enterprise mode refuses the lab
+// no-pins switch like every other cluster lab switch (review of #2662).
+// With pins the same enterprise remote worker starts.
+func TestRemoteNoPinsLabNotInEnterprise(t *testing.T) {
+	set := func(t *testing.T) {
+		for k, v := range map[string]string{
+			"SB_PAT_TOKEN":                        strings.Repeat("x", minEnterpriseCredentialBytes),
+			"SB_ENTERPRISE_MODE":                  "true",
+			"SB_ENABLE_CLUSTER":                   "true",
+			"SB_CLUSTER_BOOTSTRAP":                "false",
+			"SB_BOOTSTRAP_PEERS":                  "10.0.0.1:7001",
+			"SB_CLUSTER_TLS_DIR":                  t.TempDir(),
+			"SB_SECRET_AUDIT_EXPORT_URL":          "https://audit.example/export",
+			"SB_SECRET_AUDIT_EXPORT_BEARER_TOKEN": strings.Repeat("e", minEnterpriseCredentialBytes),
+			"SB_GOSSIP_SECRET_KEY":                strings.Repeat("g", 32),
+			"SB_MCP_RATE_LIMIT":                   "20",
+			"SB_SECRET_RECIPIENT_BACKUP_COUNT":    "2",
+			"SB_SECRET_PROVIDER_STRICT_BOOT":      "true",
+			"SB_NODE_ROLE":                        NodeRoleWorker,
+			"SB_CLUSTER_ORCHESTRATOR":             "remote",
+			"SB_CLUSTER_EXTERNAL_CA":              "",
+			"SB_CLUSTER_CA_PINS_FILE":             "",
+			"SB_CLUSTER_INSECURE_CREDENTIALS":     "",
+			"SB_CLUSTER_INSECURE_GOSSIP":          "",
+			"SB_CLUSTER_INSECURE_NO_ROLE_PINS":    "",
+		} {
+			t.Setenv(k, v)
+		}
+		setDataRingEnv(t)
+	}
+	set(t)
+	if _, err := Load(); err == nil || err.Error() != RemoteNeedsRolePinsMessage {
+		t.Fatalf("enterprise remote worker, no pins = %v", err)
+	}
+	t.Setenv("SB_CLUSTER_INSECURE_NO_ROLE_PINS", "true")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "insecure escape hatches are forbidden when SB_ENTERPRISE_MODE=true") {
+		t.Fatalf("enterprise remote worker, lab no-pins switch = %v", err)
+	}
+	t.Setenv("SB_CLUSTER_INSECURE_NO_ROLE_PINS", "")
+	t.Setenv("SB_CLUSTER_EXTERNAL_CA", "true")
+	t.Setenv("SB_CLUSTER_CA_PINS_FILE", writeCAPinsFile(t, `{"orchestrator":["`+pinA+`"],"data_plane":["`+pinB+`"]}`))
+	if _, err := Load(); err != nil {
+		t.Fatalf("enterprise remote worker, pinned = %v", err)
+	}
+}
+
+// TestNoRolePinsLab: only a cluster node with the switch counts as the lab
+// (the start warning and /health read it).
+func TestNoRolePinsLab(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want bool
+	}{
+		{"cluster node with the switch", Config{EnableCluster: true, ClusterInsecureNoRolePins: true}, true},
+		{"cluster node without it", Config{EnableCluster: true}, false},
+		{"single node", Config{ClusterInsecureNoRolePins: true}, false},
+	} {
+		if got := tc.cfg.NoRolePinsLab(); got != tc.want {
+			t.Errorf("%s: NoRolePinsLab = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

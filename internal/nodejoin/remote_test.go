@@ -396,11 +396,31 @@ func TestPreflightRemote(t *testing.T) {
 	if c := checks["data ring"]; c.Status != StatusOK || !strings.Contains(c.Detail, "wrapped by awskms") {
 		t.Fatalf("data ring check = %+v", c)
 	}
+	if c := checks["role pins"]; c.Status != StatusOK || !strings.Contains(c.Detail, "a lab on one machine only") {
+		t.Fatalf("role pins check with the lab switch = %+v", c)
+	}
 	if c := checks["local ports"]; !strings.Contains(c.Detail, "7004") {
 		t.Fatalf("a gateway's local ports leave out the entry: %+v", c)
 	}
 	if r.srv.remoteCalls != 1 {
 		t.Fatalf("remote calls = %d", r.srv.remoteCalls)
+	}
+	// No switch and no pins: the preflight says so before any join.
+	setRolePinsEnv(t, r, "", "")
+	if rep, err = pf.Run(context.Background(), PreflightOptions{JoinURL: r.srv.url, Token: r.srv.token(cluster.JoinRoleIngress), Remote: true}); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, c := range rep.Checks {
+		if c.Name == "role pins" {
+			found = true
+			if c.Status != StatusFail || c.Detail != config.RemoteNeedsRolePinsMessage {
+				t.Fatalf("role pins check with no pins = %+v", c)
+			}
+		}
+	}
+	if !found || rep.OK() {
+		t.Fatalf("preflight with no pins: role pins checked %v, ok %v", found, rep.OK())
 	}
 }
 
@@ -431,6 +451,16 @@ func TestRemotePorts(t *testing.T) {
 
 // setRolePinsEnv rewrites the rig's sandboxd.env with the lab switch and
 // the pins file as given (empty: left out).
+// appendEnv adds one line to sandboxd.env.
+func appendEnv(t *testing.T, r *joinRig, line string) {
+	t.Helper()
+	raw, err := os.ReadFile(r.paths.EnvFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, r.paths.EnvFile, strings.TrimRight(string(raw), "\n")+"\n"+line+"\n")
+}
+
 func setRolePinsEnv(t *testing.T, r *joinRig, labSwitch, pinsFile string) {
 	t.Helper()
 	raw, err := os.ReadFile(r.paths.EnvFile)
@@ -439,7 +469,7 @@ func setRolePinsEnv(t *testing.T, r *joinRig, labSwitch, pinsFile string) {
 	}
 	var out []string
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		if !strings.HasPrefix(line, "SB_CLUSTER_INSECURE_NO_ROLE_PINS=") && !strings.HasPrefix(line, "SB_CLUSTER_CA_PINS_FILE=") {
+		if !strings.HasPrefix(line, "SB_CLUSTER_INSECURE_NO_ROLE_PINS=") && !strings.HasPrefix(line, "SB_CLUSTER_CA_PINS_FILE=") && !strings.HasPrefix(line, "SB_CLUSTER_EXTERNAL_CA=") {
 			out = append(out, line)
 		}
 	}
@@ -467,6 +497,18 @@ func TestJoinRemoteNeedsRolePins(t *testing.T) {
 	if exists(r.paths.ClusterEnv) || r.srv.remoteCalls != 1 {
 		t.Fatalf("a refused join wrote cluster.env or called join (%d calls)", r.srv.remoteCalls)
 	}
+	// A token join is never pinned, even with an external CA and a pins
+	// file in sandboxd.env: the orchestrator signs its certificate.
+	setRolePinsEnv(t, r, "", "/etc/sandboxd/ca-pins.json")
+	appendEnv(t, r, "SB_CLUSTER_EXTERNAL_CA=true")
+	if _, err := r.run(t, JoinOptions{Token: r.srv.token(cluster.JoinRoleWorker), Remote: true, GossipKey: dataPlaneKey, Peers: peers}); !errors.Is(err, ErrPreflight) ||
+		!strings.Contains(r.out.String(), "Join by certificate from your own CA") {
+		t.Fatalf("token join with an external CA and pins = %v\n%s", err, r.out.String())
+	}
+	if exists(r.paths.ClusterEnv) || r.srv.remoteCalls != 2 {
+		t.Fatalf("a refused join wrote cluster.env or called join (%d calls)", r.srv.remoteCalls)
+	}
+	setRolePinsEnv(t, r, "", "")
 	r.host.notRoot = true
 	writeExternalCATLS(t, r, "pod-w1", cluster.JoinRoleWorker)
 	certJoin := func() error {
@@ -509,8 +551,11 @@ func TestRolePinsCheck(t *testing.T) {
 		detail string
 	}{
 		{"token join, nothing", nil, false, false, config.RemoteNeedsRolePinsMessage},
-		{"token join, a pins file and its own CA", map[string]string{"SB_CLUSTER_CA_PINS_FILE": pins}, false, false, config.RemoteNeedsRolePinsMessage},
-		{"token join, an external CA and a pins file", map[string]string{"SB_CLUSTER_EXTERNAL_CA": "TRUE", "SB_CLUSTER_CA_PINS_FILE": pins}, false, true, "pinned, from " + pins},
+		{"token join, a pins file and its own CA", map[string]string{"SB_CLUSTER_CA_PINS_FILE": pins}, false, false, "a join with a token is never pinned"},
+		// The orchestrator signs a token join's certificate: never pinned.
+		{"token join, an external CA and a pins file", map[string]string{"SB_CLUSTER_EXTERNAL_CA": "TRUE", "SB_CLUSTER_CA_PINS_FILE": pins}, false, false, "Join by certificate from your own CA"},
+		{"token join, an external CA alone", map[string]string{"SB_CLUSTER_EXTERNAL_CA": "true"}, false, false, "a join with a token is never pinned"},
+		{"a bad lab switch", map[string]string{"SB_CLUSTER_INSECURE_NO_ROLE_PINS": "yes"}, true, false, `SB_CLUSTER_INSECURE_NO_ROLE_PINS must be true or false, got "yes"`},
 		{"cert join, a pins file", map[string]string{"SB_CLUSTER_CA_PINS_FILE": pins}, true, true, "pinned, from " + pins},
 		{"cert join, no pins file", nil, true, false, config.RemoteNeedsRolePinsMessage},
 		{"the lab switch", map[string]string{"SB_CLUSTER_INSECURE_NO_ROLE_PINS": "1"}, false, true, "a lab on one machine only"},

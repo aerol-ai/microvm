@@ -173,3 +173,11 @@ func (cfg *Config) checkRemoteRolePins() error {
 	}
 	return nil
 }
+
+// NoRolePinsLab is a remote gateway or worker running on the lab switch
+// SB_CLUSTER_INSECURE_NO_ROLE_PINS: it trusts any gateway or worker the
+// orchestrator's CA signs. The node says so at start and on /health.
+// checkRemoteRolePins allows the switch on a remote node only.
+func (c Config) NoRolePinsLab() bool {
+	return c.EnableCluster && c.ClusterInsecureNoRolePins
+}

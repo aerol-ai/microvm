@@ -4503,7 +4503,7 @@ func load(keyTool bool) (Config, error) {
 			return Config{}, errors.New("SB_ISOLATE_JAIL_PIDS_MAX must be > 0 when SB_ENTERPRISE_MODE=true and SB_ENABLE_ISOLATE=true (an unbounded tenant cgroup can exhaust the host PID space)")
 		}
 		if cfg.EnableCluster {
-			if cfg.ClusterInsecureGossip || cfg.ClusterInsecureCredentials || cfg.ClusterInsecureSharedRing {
+			if cfg.ClusterInsecureGossip || cfg.ClusterInsecureCredentials || cfg.ClusterInsecureSharedRing || cfg.ClusterInsecureNoRolePins {
 				return Config{}, errors.New("cluster insecure escape hatches are forbidden when SB_ENTERPRISE_MODE=true")
 			}
 			caKeyPath := filepath.Join(cfg.ClusterTLSDir, "ca.key")

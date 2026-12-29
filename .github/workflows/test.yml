@@ -1913,6 +1913,7 @@ jobs:
             echo "::error::the lab data ring rendered in enterprise mode"
             exit 1
           fi
+          refused "insecureNoRolePins is a lab switch, and enterprise mode refuses it" $cluster $remote $nopins $ent --set cluster.orchestrator.remote.insecureNoRolePins=true
           edge="--set edge.enabled=true --set edge.domain=aerolvm.test --set edge.certManager.issuerRef.name=ci"
           helm lint charts/aerolvm $edge
           helm template t charts/aerolvm $edge | grep -q 'kind: Certificate'
