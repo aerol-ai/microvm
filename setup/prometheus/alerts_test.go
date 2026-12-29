@@ -476,6 +476,22 @@ func TestOperatorTooOldAlertsOnTheFirstRefusal(t *testing.T) {
 	}
 }
 
+// TestClusterSustainedRefusalAlertsCountTheFirstRefusal runs promtool's unit
+// tests for SandboxdClusterRaftPeerRefused and SandboxdLinkRelayRefused
+// (testdata/sandboxd-cluster-sustained-refusal.test.yaml, #2074): refusals
+// that keep coming fire one window after the first, because sandboxd seeds
+// every series at 0, and a lone refusal does not page. Like
+// TestRootHelperRefusalAlertFires it needs promtool, and go-tests CI
+// requires it.
+func TestClusterSustainedRefusalAlertsCountTheFirstRefusal(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-cluster-sustained-refusal.test.yaml")
+	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestIdentityMirrorAlertFollowsTheNodeLimit runs promtool's unit tests for
 // SandboxdIdentityMirrorRefusingTokens
 // (testdata/sandboxd-identity-mirror.test.yaml): it fires past the node's

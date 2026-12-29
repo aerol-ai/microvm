@@ -54,9 +54,12 @@ type CarryStore interface {
 	CarryBase(ctx context.Context, generationID string) (CarryBase, bool, error)
 	// CommitCarry adds ids to the carry while the base of generationID is
 	// still stored, in one transaction, and keeps the base; skipped counts
-	// the ids past the carry's bound. ErrCarryBaseGone: a newer reset
-	// moved the base, and nothing was committed.
-	CommitCarry(ctx context.Context, generationID string, ids []string) (skipped int, err error)
+	// the ids past the carry's bound. In the same transaction, before it
+	// adds, it drops each carried id held reports false for: the walk's
+	// list no longer holds it, so the list refuses it anyway, and its room
+	// under the bound goes to the new ids (#2122). ErrCarryBaseGone: a
+	// newer reset moved the base, and nothing was committed or dropped.
+	CommitCarry(ctx context.Context, generationID string, ids []string, held func(id string) bool) (skipped int, err error)
 	// DropCarryBase drops the base of generationID once its walk landed;
 	// a base of another id is kept.
 	DropCarryBase(ctx context.Context, generationID string) error
@@ -257,7 +260,16 @@ func (m *TokenMirror) carryAfterWalk(ctx context.Context, gen string, rows map[s
 	} else {
 		ids = CarriedTokens(rows, base.TokenIDs, base.Cursor, cut)
 	}
-	skipped, err := m.cfg.Carry.CommitCarry(ctx, gen, ids)
+	// The commit's base check proves rows are of the base's history, so
+	// they can also say which carried ids are gone. Before #2122 those ids
+	// left only after the walk landed (pruneCarried), so they still took
+	// room under the bound while the new ids went in, and a carry near the
+	// bound skipped new ids it had room for.
+	held := func(id string) bool {
+		_, ok := rows[id]
+		return ok
+	}
+	skipped, err := m.cfg.Carry.CommitCarry(ctx, gen, ids, held)
 	if errors.Is(err, ErrCarryBaseGone) {
 		return nil, false, errResetDuringWalk
 	}
@@ -292,7 +304,9 @@ func (m *TokenMirror) dropCarryBase(ctx context.Context, gen string) {
 
 // pruneCarried drops carried ids the new list no longer holds: their
 // revoke was applied again, and the list refuses them anyway. Best
-// effort: an id left in the store is only refused twice.
+// effort: an id left in the store is only refused twice. A reset's walk
+// drops them in its commit already (carryAfterWalk); this covers every
+// other walk.
 func (m *TokenMirror) pruneCarried(ctx context.Context, gone []string) {
 	if m.cfg.Carry == nil || len(gone) == 0 {
 		return

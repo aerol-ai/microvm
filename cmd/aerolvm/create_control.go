@@ -35,8 +35,13 @@ type createControlStatus struct {
 	Shares      []struct {
 		State string `json:"state"`
 	} `json:"shares,omitempty"`
-	Outstanding  *createControlOutstanding `json:"outstanding,omitempty"`
-	CutoffWindow *createControlWindow      `json:"cutoff_window,omitempty"`
+	// SharesIssued and SharesUnknown count every share. A server that
+	// lists only some of them (shares_truncated) sends them; an older one
+	// lists every share and sends neither.
+	SharesIssued  *int                      `json:"shares_issued,omitempty"`
+	SharesUnknown *int                      `json:"shares_unknown,omitempty"`
+	Outstanding   *createControlOutstanding `json:"outstanding,omitempty"`
+	CutoffWindow  *createControlWindow      `json:"cutoff_window,omitempty"`
 }
 
 // createControlOutstanding is the part of the grant that may have been
@@ -178,11 +183,20 @@ func (a *app) printCreateControl(c *commonFlags, raw json.RawMessage) int {
 	fmt.Fprintf(w, "cut-off grant: %s\n", grant)
 	if o := st.Outstanding; o != nil {
 		issued, unknown := 0, 0
-		for _, s := range st.Shares {
-			if s.State == "unknown" {
-				unknown++
-			} else {
-				issued++
+		if st.SharesIssued != nil || st.SharesUnknown != nil {
+			if st.SharesIssued != nil {
+				issued = *st.SharesIssued
+			}
+			if st.SharesUnknown != nil {
+				unknown = *st.SharesUnknown
+			}
+		} else {
+			for _, s := range st.Shares {
+				if s.State == "unknown" {
+					unknown++
+				} else {
+					issued++
+				}
 			}
 		}
 		fmt.Fprintf(w, "cut-off shares: %d out, %d expired with spend unknown; counted against the grant: %d sandboxes, %g vCPU, %d MB; %d cut-off creates not yet settled\n",

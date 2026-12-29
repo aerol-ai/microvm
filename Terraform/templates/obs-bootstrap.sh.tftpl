@@ -3,6 +3,9 @@
 # Rendered by Terraform/obs.tf; not for manual execution.
 set -euo pipefail
 exec > /var/log/aerolvm-obs-bootstrap.log 2>&1
+%{ if early_user_data != "" ~}
+${early_user_data}
+%{ endif ~}
 
 export DEBIAN_FRONTEND=noninteractive
 

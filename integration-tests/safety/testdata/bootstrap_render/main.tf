@@ -107,6 +107,7 @@ locals {
     checksums_url = "x"
     joiner_role_unique_id = "x"
     seed_wait_max_seconds = 30
+    sign_node_role = false
     otel_metrics_enabled = false
     otel_metrics_endpoint = false
     otel_metrics_interval = false
@@ -121,6 +122,7 @@ locals {
     image_build_gc_interval = "x"
     image_build_gc_ttl = "x"
     extra_user_data = "x"
+    early_user_data = ""
     sandboxd_env           = { SB_ENTERPRISE_MODE = "true", SB_AUDIT_EXPORT_MODE = "file" }
     secret_kms_key_arn     = ""
     secret_kms_strict_boot = true

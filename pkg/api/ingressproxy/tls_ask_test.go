@@ -380,9 +380,9 @@ func TestTLSAsk_BudgetSkippedForBaseDomain(t *testing.T) {
 
 // TestTLSAsk_TrackerStartedOnFirstOK: the issuance tracker is signalled
 // only on a successful issuance ask, not on base-domain passthrough or
-// unknown-host rejection. Wrong gating would inflate the
-// aerolvm_acme_lock_held_seconds gauge with hostnames Caddy never
-// touched.
+// unknown-host rejection. Wrong gating would fill the
+// aerolvm_custom_domain_cert_ask_span_seconds gauge with hostnames Caddy
+// never orders a certificate for.
 func TestTLSAsk_TrackerStartedOnFirstOK(t *testing.T) {
 	resolver := newFakeDomainResolver(map[string]string{"api.acme.com": "sb-abc"})
 	tracker := &stubTracker{}

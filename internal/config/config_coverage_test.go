@@ -530,15 +530,14 @@ func TestLoad_Coverage95ValidationBranches(t *testing.T) {
 }
 
 func TestLoad_CredentialKeyStatNonExistError(t *testing.T) {
-	// Point the key path inside a mode-000 directory so Stat fails with
-	// permission denied (not IsNotExist) — the only way to reach that arm
-	// without inventing a fake filesystem.
+	// Point the key path below a plain file so Stat fails with ENOTDIR (not
+	// IsNotExist). A mode-000 directory would not do: root ignores modes,
+	// so the suite would fail when it runs as root (#2383).
 	dir := t.TempDir()
 	blocked := filepath.Join(dir, "blocked")
-	if err := os.Mkdir(blocked, 0o000); err != nil {
-		t.Fatalf("Mkdir: %v", err)
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(blocked, 0o700) })
 
 	t.Setenv("SB_PAT_TOKEN", "operator-pat")
 	t.Setenv("SB_ENABLE_CLUSTER", "true")

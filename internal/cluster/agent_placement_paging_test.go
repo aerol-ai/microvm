@@ -100,7 +100,7 @@ func TestAgentShardCacheRetiresSupersededGenerations(t *testing.T) {
 	a := &Agent{}
 	a.cacheMu.Lock()
 	for i := range 100 {
-		a.storeShardCacheLocked(fmt.Sprintf("16384:%d", i), []Placement{{SandboxID: fmt.Sprintf("sb-%d", i)}})
+		a.storeShardCacheLocked(fmt.Sprintf("16384:%d", i), []Placement{{SandboxID: fmt.Sprintf("sb-%d", i)}}, 0)
 	}
 	entries := len(a.shardCache)
 	_, newestKept := a.shardCache["16384:99"]
@@ -164,6 +164,124 @@ func TestPlacementPageIsBoundedByEncodedSize(t *testing.T) {
 	}
 	if page.NextPageToken == "" {
 		t.Fatal("a trimmed page carried no cursor; the rows behind it are unreachable")
+	}
+}
+
+// The byte budget's JSON marshal is most of a page's cost, and Raft applies
+// wait for the FSM lock, so placementPage measures its rows only after it lets
+// the lock go (#1987). Each case also pins a budget rule the move must keep: a
+// row too large to send alone is named, a trimmed page ends with a cursor, and
+// the kept rows stay in order behind a skipped one.
+func TestPlacementPageMeasuresRowsOutsideTheReadLock(t *testing.T) {
+	const small = 10
+	tooBig := placementPageByteBudget + 1
+	half := placementPageByteBudget/2 + 1 // two of these do not fit one page
+	id := func(i int) string { return fmt.Sprintf("sb-%06d", i) }
+	cases := []struct {
+		name        string
+		sizes       []int // row i is id(i), charged sizes[i] bytes
+		limit       int
+		wantRows    []string
+		wantSkipped []string
+		wantNext    string
+	}{
+		{name: "all fit, last page", sizes: []int{small, small, small}, limit: 5,
+			wantRows: []string{id(0), id(1), id(2)}},
+		{name: "row limit leaves a cursor", sizes: []int{small, small, small}, limit: 2,
+			wantRows: []string{id(0), id(1)}, wantNext: id(1)},
+		{name: "byte trim leaves a cursor", sizes: []int{half, half, small}, limit: 5,
+			wantRows: []string{id(0)}, wantNext: id(0)},
+		{name: "a row too large alone is named", sizes: []int{tooBig, small, small}, limit: 5,
+			wantRows: []string{id(1), id(2)}, wantSkipped: []string{id(0)}},
+		{name: "skip, then trim", sizes: []int{tooBig, half, half}, limit: 5,
+			wantRows: []string{id(1)}, wantSkipped: []string{id(0)}, wantNext: id(1)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fsm := newPlacementFSM()
+			sizes := make(map[string]int, len(tc.sizes))
+			for i, size := range tc.sizes {
+				p := Placement{SandboxID: id(i), OwnerNodeID: "worker"}
+				fsm.placements[p.SandboxID] = p
+				fsm.placementIDs.ReplaceOrInsert(p.SandboxID)
+				sizes[p.SandboxID] = size
+			}
+			var measured, underLock int
+			fsm.pageRowSize = func(p Placement) int {
+				measured++
+				// TryLock fails while any reader holds mu, which is what
+				// an apply's write lock would wait out.
+				if fsm.mu.TryLock() {
+					fsm.mu.Unlock()
+				} else {
+					underLock++
+				}
+				return sizes[p.SandboxID]
+			}
+
+			page := fsm.placementPage(PlacementPageRequest{Limit: tc.limit})
+
+			if measured == 0 {
+				t.Fatal("no row was measured; the byte budget was not applied")
+			}
+			if underLock != 0 {
+				t.Fatalf("%d of %d rows were measured with the FSM read lock held; applies wait out every marshal", underLock, measured)
+			}
+			got := make([]string, 0, len(page.Placements))
+			for _, p := range page.Placements {
+				got = append(got, p.SandboxID)
+			}
+			if !slices.Equal(got, tc.wantRows) {
+				t.Fatalf("rows = %v, want %v", got, tc.wantRows)
+			}
+			if !slices.Equal(page.SkippedSandboxIDs, tc.wantSkipped) {
+				t.Fatalf("skipped = %v, want %v", page.SkippedSandboxIDs, tc.wantSkipped)
+			}
+			if page.NextPageToken != tc.wantNext {
+				t.Fatalf("next = %q, want %q", page.NextPageToken, tc.wantNext)
+			}
+		})
+	}
+}
+
+// All rows of one page come from one FSM state: an apply that lands while the
+// page is still being measured must not reach the rows already copied.
+func TestPlacementPageRowsComeFromOneRead(t *testing.T) {
+	fsm := newPlacementFSM()
+	for i := range 3 {
+		p := Placement{SandboxID: fmt.Sprintf("sb-%06d", i), OwnerNodeID: "worker-a"}
+		fsm.placements[p.SandboxID] = p
+		fsm.placementIDs.ReplaceOrInsert(p.SandboxID)
+	}
+	moved := false
+	fsm.pageRowSize = func(p Placement) int {
+		if !moved {
+			// An apply between the copy and the measure: it moves the last
+			// row, which the page has not measured yet.
+			moved = true
+			fsm.mu.Lock()
+			row := fsm.placements["sb-000002"]
+			row.OwnerNodeID = "worker-b"
+			row.CustomHostnames = []string{"moved.example.com"}
+			fsm.placements[row.SandboxID] = row
+			fsm.mu.Unlock()
+		}
+		return encodedPlacementSize(p)
+	}
+
+	page := fsm.placementPage(PlacementPageRequest{Limit: 5})
+
+	if !moved {
+		t.Fatal("the hook never ran; the test did not model an apply mid-page")
+	}
+	if len(page.Placements) != 3 {
+		t.Fatalf("page has %d rows, want 3", len(page.Placements))
+	}
+	for _, p := range page.Placements {
+		if p.OwnerNodeID != "worker-a" || len(p.CustomHostnames) != 0 {
+			t.Fatalf("row %s = owner %q hosts %v; the page mixed a later FSM state into an earlier read",
+				p.SandboxID, p.OwnerNodeID, p.CustomHostnames)
+		}
 	}
 }
 

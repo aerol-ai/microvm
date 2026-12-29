@@ -697,6 +697,16 @@ func TestInjectFiles_ValidationAndDefaults(t *testing.T) {
 	if err := injectFiles(noRoot, nil); err != nil {
 		t.Fatalf("injectFiles with nothing to write = %v", err)
 	}
+
+	// A look-up that fails for another reason than a missing name stops
+	// the walk, at a parent folder and at the entry. A name longer than
+	// any file system takes fails that way, root or not.
+	long := strings.Repeat("n", 300)
+	for _, guest := range []string{"/" + long + "/x", "/etc/" + long} {
+		if err := injectFiles(root, []InjectFile{{Content: []byte("x"), GuestPath: guest}}); err == nil || !strings.Contains(err.Error(), "oci: inject stat") {
+			t.Fatalf("injectFiles(%.12s...) = %v, want an inject stat error", guest, err)
+		}
+	}
 }
 
 func TestInjectFiles_ParentNotDirectory(t *testing.T) {

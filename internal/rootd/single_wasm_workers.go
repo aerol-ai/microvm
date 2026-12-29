@@ -69,17 +69,28 @@ func (w SingleWasmWorkers) Dir() string { return filepath.Join(w.Mount, filepath
 // under SB_HOST_PROCESS_CGROUP_PARENT, else SB_CONTAINERD_CGROUP_PARENT,
 // else the mount itself.
 func SingleWasmWorkersFromEnv(getenv func(string) string) (SingleWasmWorkers, error) {
-	parent := strings.TrimSpace(getenv("SB_HOST_PROCESS_CGROUP_PARENT"))
-	if parent == "" {
-		parent = strings.TrimSpace(getenv("SB_CONTAINERD_CGROUP_PARENT"))
-	}
-	if parent != "" && (!strings.HasPrefix(parent, "/") || path.Clean(parent) != parent || parent == "/") {
-		return SingleWasmWorkers{}, fmt.Errorf("WASM workers' cgroup: parent %q: want a clean absolute cgroup path below the root", parent)
+	parent, err := singleHostParent(getenv)
+	if err != nil {
+		return SingleWasmWorkers{}, fmt.Errorf("WASM workers' cgroup: %w", err)
 	}
 	return SingleWasmWorkers{
 		Mount: defaultCgroupRoot, Group: path.Join("/", parent, rootpolicy.WasmHostsGroup),
 		Grace: singleWorkerGrace, KillWait: singleWorkerKillWait,
 	}, nil
+}
+
+// singleHostParent is sandboxd's host-process cgroup parent, by its own
+// rule (internal/config HostProcessCgroupRoot): SB_HOST_PROCESS_CGROUP_PARENT,
+// else SB_CONTAINERD_CGROUP_PARENT, else "" (the mount itself).
+func singleHostParent(getenv func(string) string) (string, error) {
+	parent := strings.TrimSpace(getenv("SB_HOST_PROCESS_CGROUP_PARENT"))
+	if parent == "" {
+		parent = strings.TrimSpace(getenv("SB_CONTAINERD_CGROUP_PARENT"))
+	}
+	if parent != "" && (!strings.HasPrefix(parent, "/") || path.Clean(parent) != parent || parent == "/") {
+		return "", fmt.Errorf("parent %q: want a clean absolute cgroup path below the root", parent)
+	}
+	return parent, nil
 }
 
 // SingleWorkerProc is one process the stop found in the group.

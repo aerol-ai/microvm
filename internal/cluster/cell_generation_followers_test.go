@@ -553,6 +553,74 @@ func TestPlacementWalkStartedBeforeAResetDoesNotRaiseTheMark(t *testing.T) {
 	}
 }
 
+// A node without the feed whose first walk after a reset fails hands out
+// its cache with version 0 when the cache is from before the reset
+// (#2097): the old history's high would become the ingress's installed
+// version and never come back down. The cached rows still route. A cache
+// written by a walk after the reset keeps its own version.
+func TestPlacementWalkFailureAfterAResetGivesNoOldVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		filter PlacementShardFilter
+	}{
+		{"all shards", PlacementShardFilter{}},
+		{"one shard", PlacementShardFilter{ShardCount: 16384, Shards: []int{7}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fail atomic.Bool
+			var row atomic.Value
+			row.Store(keepRow("sb-old", "w1", 40))
+			agent := newAgentControlPlaneHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != PublicInternalPlacementsPagePath {
+					http.NotFound(w, r)
+					return
+				}
+				if fail.Load() {
+					http.Error(w, "down", http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(PlacementPageResponse{Placements: []Placement{row.Load().(Placement)}, Authoritative: true})
+			}))
+			view := func() ([]Placement, uint64) {
+				t.Helper()
+				return agent.PlacementViewForShards(tc.filter)
+			}
+			if _, v := view(); v != 40 {
+				t.Fatalf("the walk before the reset: version %d, want 40", v)
+			}
+			fail.Store(true)
+			if rows, v := view(); v != 40 || len(rows) != 1 {
+				t.Fatalf("a failed walk with no reset: %d rows at version %d, want the cache at 40", len(rows), v)
+			}
+
+			agent.resetCellGenerationFollowers(CellGenerationEvent{ID: genID('b'), Previous: genID('a'), Reset: true, Cut: "5"})
+			if agent.PlacementViewResets() != 1 {
+				t.Fatal("the node without the feed did not count the view reset")
+			}
+			rows, v := view()
+			if v != 0 {
+				t.Fatalf("the first walk after the reset failed: version %d, want 0, not the old history's high", v)
+			}
+			if len(rows) != 1 || rows[0].SandboxID != "sb-old" {
+				t.Fatalf("the failed walk after the reset dropped the cached rows: %+v", rows)
+			}
+
+			// The restored history answers, then the control plane goes again:
+			// that cache is from after the reset, so it keeps its version.
+			fail.Store(false)
+			row.Store(keepRow("sb-new", "w1", 7))
+			if _, v := view(); v != 7 {
+				t.Fatalf("the walk after the reset: version %d, want 7", v)
+			}
+			fail.Store(true)
+			if rows, v := view(); v != 7 || len(rows) != 1 || rows[0].SandboxID != "sb-new" {
+				t.Fatalf("a failed walk on a cache from after the reset: %+v at version %d, want sb-new at 7", rows, v)
+			}
+		})
+	}
+}
+
 // Every read that raises placementVersion (the route lag's mark) and began
 // before a reset leaves it alone after the reset (review P3-1 on #2094): a
 // page, a point read, a by-ids read. One that begins after the reset

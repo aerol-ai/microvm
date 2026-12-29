@@ -61,16 +61,16 @@ type TLSAskDeps struct {
 	// the brake — single-node deployments and tests that don't care
 	// about LE rate limits pass nil and Reserve is skipped entirely.
 	Budget ACMEBudgetReserver
-	// Tracker observes the issuance lifecycle for the
-	// aerolvm_acme_lock_held_seconds gauge. Nil disables tracking. Wired
-	// to the package-global tracker in production via the helpers in
-	// metrics.go; tests can substitute a stub.
+	// Tracker hears each OK ask, for the
+	// aerolvm_custom_domain_cert_ask_span_seconds gauge. Nil disables
+	// tracking. Wired to the package-global tracker in production via the
+	// helpers in metrics.go; tests can substitute a stub.
 	Tracker IssuanceObserver
 }
 
-// IssuanceObserver lets the handler signal the issuance lifecycle
-// without depending on the concrete tracker — kept minimal so tests can
-// stub it without dragging in expvar state.
+// IssuanceObserver hears each OK ask without depending on the concrete
+// tracker — kept minimal so tests can stub it without dragging in expvar
+// state.
 type IssuanceObserver interface {
 	Started(hostname string)
 }

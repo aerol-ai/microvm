@@ -1145,6 +1145,36 @@
       loop: "{{ sandboxd_audit_witness_env | dict2items }}"
       notify: Apply sandboxd ops config
 
+    # Template rotation (#148; group_vars/all/defaults.yml). Only a value
+    # that is set is written: with the empty defaults a run leaves the
+    # node's own setting, which install.sh or Terraform wrote. sandboxd
+    # reads a value it cannot parse as 0 and says nothing, so a typo is
+    # refused here instead.
+    - name: Check the Firecracker template rotation settings
+      ansible.builtin.assert:
+        that:
+          - (item | string | length == 0) or (item | string is match('^(0|([0-9]+([.][0-9]+)?(ns|us|ms|s|m|h))+)$'))
+        fail_msg: "{{ item }} is no duration: give one such as 24h, 720h or 90m, 0 to turn rotation off, or leave it empty to leave the node's setting"
+        quiet: true
+      loop:
+        - "{{ sandboxd_firecracker_template_rotation_interval }}"
+        - "{{ sandboxd_firecracker_template_max_age }}"
+
+    - name: Write Firecracker template rotation env vars
+      when: item.value | string | length > 0
+      ansible.builtin.lineinfile:
+        path: "{{ sandboxd_ops_env_file }}"
+        regexp: "^{{ item.key }}="
+        line: "{{ item.key }}={{ item.value }}"
+        create: false
+        mode: "0600"
+        owner: root
+        group: root
+      loop:
+        - { key: SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL, value: "{{ sandboxd_firecracker_template_rotation_interval }}" }
+        - { key: SB_FIRECRACKER_TEMPLATE_MAX_AGE, value: "{{ sandboxd_firecracker_template_max_age }}" }
+      notify: Apply sandboxd ops config
+
     - name: Create backup output directory
       when: sandboxd_backup_enabled | bool
       ansible.builtin.file:

@@ -295,7 +295,7 @@ func TestQuotaRefusalReadsTheSameOnEveryPath(t *testing.T) {
 	first, cleanupFirst := newTestCluster(t, "same-text-a", true, nil)
 	defer cleanupFirst()
 	waitForLeader(t, first, 10*time.Second)
-	second, cleanupSecond := newTestCluster(t, "same-text-b", false, []string{first.gossip.ml.LocalNode().Address()})
+	second, cleanupSecond := newTestCluster(t, "same-text-b", false, []string{first.gossip.selfGossipAddr})
 	defer cleanupSecond()
 	waitForVoter(t, first, second.nodeID, 20*time.Second)
 	admitters := map[*Cluster]*capacity.Admitter{first: giveFreshCapacity(first), second: giveFreshCapacity(second)}

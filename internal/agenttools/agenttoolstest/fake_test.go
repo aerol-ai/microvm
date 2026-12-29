@@ -506,6 +506,14 @@ func TestFakeLimitInfoAndTCPKnobs(t *testing.T) {
 	if code, body := doJSON(t, s, http.MethodPost, "/v1/sandboxes/"+sb.ID+"/ports/9", map[string]string{"protocol": "tcp"}); code != http.StatusOK || !strings.Contains(body, "127.0.0.1") {
 		t.Fatalf("tcp expose = %d %s", code, body)
 	}
+	// As an install that gives raw TCP no public address (#2072): the
+	// host port alone.
+	s.TCPNoAddress = true
+	if code, body := doJSON(t, s, http.MethodPost, "/v1/sandboxes/"+sb.ID+"/ports/9", map[string]string{"protocol": "tcp"}); code != http.StatusOK ||
+		!strings.Contains(body, `"public_url":""`) || strings.Contains(body, `"host":`) || !strings.Contains(body, `"host_port":40009`) {
+		t.Fatalf("tcp expose with no address = %d %s", code, body)
+	}
+	s.TCPNoAddress = false
 	s.PutFile(sb.ID, "/work/sub/", nil)
 	s.BadFileInfo = true
 	if code, body := do(t, s, http.MethodGet, "/v1/sandboxes/"+sb.ID+"/toolbox/files/info?path=/work/sub/", nil, Token); code != http.StatusOK || body != "not-json" {

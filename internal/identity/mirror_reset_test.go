@@ -28,6 +28,8 @@ type memCarry struct {
 	releaseErr error
 	dropErr    error
 	commits    int
+	// releaseCalls counts ReleaseCarry calls, failed ones too.
+	releaseCalls int
 	// gen is the node's confirmed cell generation id (the mirror's
 	// CellGeneration): confirmBase sets it with the base, as the confirm
 	// does.
@@ -60,7 +62,7 @@ func (c *memCarry) CarryBase(_ context.Context, gen string) (CarryBase, bool, er
 	return *c.base, true, nil
 }
 
-func (c *memCarry) CommitCarry(_ context.Context, gen string, ids []string) (int, error) {
+func (c *memCarry) CommitCarry(_ context.Context, gen string, ids []string, held func(string) bool) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.commitErr != nil {
@@ -70,6 +72,9 @@ func (c *memCarry) CommitCarry(_ context.Context, gen string, ids []string) (int
 		return 0, ErrCarryBaseGone
 	}
 	c.commits++
+	if held != nil {
+		c.carried = slices.DeleteFunc(c.carried, func(id string) bool { return !held(id) })
+	}
 	skipped := 0
 	for _, id := range ids {
 		if slices.Contains(c.carried, id) {
@@ -112,6 +117,7 @@ func (c *memCarry) Carried(context.Context) ([]string, error) {
 func (c *memCarry) ReleaseCarry(_ context.Context, ids []string, all bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.releaseCalls++
 	if c.releaseErr != nil {
 		return c.releaseErr
 	}
@@ -405,7 +411,8 @@ func TestTokenMirrorResetEdges(t *testing.T) {
 
 	t.Run("a full carry is counted", func(t *testing.T) {
 		h := newRestoreHarness(t)
-		carry := &memCarry{max: 1, carried: []string{"tok_old"}}
+		// A carried id the restored list still holds keeps its room.
+		carry := &memCarry{max: 1, carried: []string{h.t1.ID}}
 		m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry, CellGeneration: carry.generation})
 		mustSync(t, m)
 		carry.confirmBase(t, m, "gen-b", "3")
@@ -415,6 +422,28 @@ func TestTokenMirrorResetEdges(t *testing.T) {
 		mustSync(t, m)
 		if carryOverflow.Value()-over != 1 {
 			t.Fatalf("overflow +%d", carryOverflow.Value()-over)
+		}
+	})
+
+	// #2122: carried ids the restored list no longer holds leave in the
+	// walk's commit, before its ids go in, so a carry at its bound has
+	// room for the token revoked after the backup. Before, they left only
+	// once the walk landed, and the new id was skipped and counted.
+	t.Run("ids the list dropped free their room in the commit", func(t *testing.T) {
+		h := newRestoreHarness(t)
+		carry := &memCarry{max: 1, carried: []string{"tok_old"}}
+		m := NewTokenMirror(h.a, MirrorConfig{Now: func() time.Time { return testNow }, Carry: carry, CellGeneration: carry.generation})
+		mustSync(t, m)
+		carry.confirmBase(t, m, "gen-b", "3")
+		over := carryOverflow.Value()
+		m.feed = h.b
+		m.ResetForCellGeneration(0)
+		mustSync(t, m)
+		if carryOverflow.Value() != over || !slices.Equal(carry.carried, []string{h.rev.ID}) || m.CarriedLen() != 1 {
+			t.Fatalf("overflow +%d, store %v, carried %d; want the revoked token carried", carryOverflow.Value()-over, carry.carried, m.CarriedLen())
+		}
+		if found, fresh := lookupState(m, h.rev.ID); found || !fresh {
+			t.Fatalf("the revoked token: found %v fresh %v", found, fresh)
 		}
 	})
 }
@@ -585,27 +614,87 @@ func TestTokenMirrorAppliesUncarry(t *testing.T) {
 		}
 	})
 
+	// #2122: a release the store refuses is kept and tried again alone,
+	// on the sync backoff. The copy is good, so no sync walks the list:
+	// before, each failure forced a page walk every sync interval for as
+	// long as the store failed. The ids stay refused until it lands.
 	t.Run("a store that cannot release", func(t *testing.T) {
 		h, carry, m := newCarried(t)
+		now := testNow
+		m.cfg.Now = func() time.Time { return now }
+		step := m.cfg.SyncInterval
+		pages := func() int {
+			h.b.mu.Lock()
+			defer h.b.mu.Unlock()
+			return h.b.pagesServed
+		}
+		walked := pages()
 		carry.releaseErr = errors.New("disk")
 		h.b.uncarry = &TokenUncarry{GenerationID: gen, IDs: []string{h.rev.ID}, Index: 80}
 		h.b.put(h.after)
-		if err := m.Sync(t.Context()); err == nil || !m.needResync.Load() {
-			t.Fatalf("poll = %v, resync %v", err, m.needResync.Load())
+		t0 := now
+		for _, tc := range []struct {
+			name     string
+			advance  time.Duration
+			heal     bool
+			tries    int           // release calls so far
+			released bool          // the carry is lifted
+			retryAt  time.Duration // the kept record's next try, after t0; 0 when none is kept
+		}{
+			{name: "the poll's release fails", tries: 1, retryAt: step},
+			{name: "not due: no try", advance: step / 2, tries: 1, retryAt: step},
+			{name: "due: tried, fails, the wait doubles", advance: step / 2, tries: 2, retryAt: 3 * step},
+			{name: "not due after the double", advance: step, tries: 2, retryAt: 3 * step},
+			{name: "due, the store works: released", advance: step, heal: true, tries: 3, released: true},
+			{name: "nothing kept: no more tries", advance: time.Hour, tries: 3, released: true},
+		} {
+			now = now.Add(tc.advance)
+			if tc.heal {
+				carry.releaseErr = nil
+			}
+			if err := m.Sync(t.Context()); err != nil {
+				t.Fatalf("%s: sync = %v", tc.name, err)
+			}
+			found, fresh := lookupState(m, h.rev.ID)
+			if found != tc.released || !fresh || carry.releaseCalls != tc.tries || m.needResync.Load() || pages() != walked {
+				t.Fatalf("%s: found %v fresh %v, release calls %d (want %d), resync %v, pages walked %d",
+					tc.name, found, fresh, carry.releaseCalls, tc.tries, m.needResync.Load(), pages()-walked)
+			}
+			kept := m.uncarryRetry != nil
+			if kept != (tc.retryAt != 0) || kept && !m.uncarryRetryAt.Equal(t0.Add(tc.retryAt)) {
+				t.Fatalf("%s: kept %v, next try at t0+%v; want t0+%v", tc.name, kept, m.uncarryRetryAt.Sub(t0), tc.retryAt)
+			}
 		}
-		if found, _ := lookupState(m, h.rev.ID); found {
-			t.Fatal("a failed release lifted the carry")
+		if len(carry.carried) != 0 {
+			t.Fatalf("store still carries %v", carry.carried)
 		}
-		// The walk tries again, and still fails: the copy lands, the ids
-		// stay refused, and the next walk tries again.
+	})
+
+	t.Run("a walk's failed release is kept too", func(t *testing.T) {
+		h, carry, m := newCarried(t)
+		carry.releaseErr = errors.New("disk")
+		h.b.uncarry = &TokenUncarry{GenerationID: gen, All: true, Index: 90}
+		m.needResync.Store(true)
 		mustSync(t, m)
-		if found, _ := lookupState(m, h.rev.ID); found || !m.needResync.Load() {
-			t.Fatalf("after a failed walk release: found %v, resync %v", found, m.needResync.Load())
+		if found, fresh := lookupState(m, h.rev.ID); found || !fresh || m.needResync.Load() || m.uncarryRetry == nil {
+			t.Fatalf("found %v fresh %v, resync %v, kept %v", found, fresh, m.needResync.Load(), m.uncarryRetry != nil)
 		}
+	})
+
+	t.Run("a newer record is tried at once", func(t *testing.T) {
+		h, carry, m := newCarried(t)
+		carry.releaseErr = errors.New("disk")
+		h.b.uncarry = &TokenUncarry{GenerationID: gen, IDs: []string{"tok_other"}, Index: 100}
+		h.b.put(h.after)
+		mustSync(t, m)
 		carry.releaseErr = nil
+		// The admin lifts the revoked token too: the newer record holds
+		// both ids, and it goes in before the kept one is due.
+		h.b.uncarry = &TokenUncarry{GenerationID: gen, IDs: []string{"tok_other", h.rev.ID}, Index: 110}
+		h.b.del(h.after.ID)
 		mustSync(t, m)
-		if found, _ := lookupState(m, h.rev.ID); !found {
-			t.Fatal("the retry did not lift the carry")
+		if found, _ := lookupState(m, h.rev.ID); !found || m.uncarryRetry != nil {
+			t.Fatalf("found %v, kept %v", found, m.uncarryRetry != nil)
 		}
 	})
 
@@ -820,11 +909,11 @@ type commitHookCarry struct {
 	before func()
 }
 
-func (c commitHookCarry) CommitCarry(ctx context.Context, gen string, ids []string) (int, error) {
+func (c commitHookCarry) CommitCarry(ctx context.Context, gen string, ids []string, held func(string) bool) (int, error) {
 	if c.before != nil {
 		c.before()
 	}
-	return c.memCarry.CommitCarry(ctx, gen, ids)
+	return c.memCarry.CommitCarry(ctx, gen, ids, held)
 }
 
 // TestTokenMirrorConfirmBetweenBaseReadAndCommit (review P2-D on #2117,

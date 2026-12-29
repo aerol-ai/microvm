@@ -39,8 +39,22 @@ func nonEmptyDir(t *testing.T, path string) {
 	}
 }
 
-func chmodBack(t *testing.T, path string) {
+// skipIfRoot skips a (sub)test whose failure is a chmod, chown, write or
+// search the kernel refuses. Root has CAP_CHOWN and CAP_DAC_OVERRIDE, so
+// it is refused none of them (#2383).
+func skipIfRoot(t *testing.T) {
 	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root has CAP_CHOWN and CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+	}
+}
+
+// lockedUnlessRoot is for a (sub)test that takes rights away from path
+// and expects a refusal: it skips as root, and puts the mode back at the
+// end.
+func lockedUnlessRoot(t *testing.T, path string) {
+	t.Helper()
+	skipIfRoot(t)
 	t.Cleanup(func() { _ = os.Chmod(path, 0o755) })
 }
 
@@ -64,18 +78,20 @@ func TestCoverage98FileEdges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer live.Close()
-	// Not this process's ids: an unprivileged chown is refused.
-	if err := chownIfNeeded(live, 1, 1); err == nil {
-		t.Fatal("chown to uid 1")
-	}
-
 	dst := filepath.Join(dir, "copied")
 	if err := copyFromAttrs(errReader{}, dst, fileAttrs{mode: 0o644}, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err == nil {
 		t.Fatal("copy of a failing reader")
 	}
-	if err := copyFromAttrs(bytes.NewReader([]byte("x")), dst, fileAttrs{mode: 0o644, chown: true, uid: 1, gid: 1}, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err == nil {
-		t.Fatal("copy that chowns")
-	}
+	// Not this process's ids: an unprivileged chown is refused.
+	t.Run("chown to another uid", func(t *testing.T) {
+		skipIfRoot(t)
+		if err := chownIfNeeded(live, 1, 1); err == nil {
+			t.Fatal("chown to uid 1")
+		}
+		if err := copyFromAttrs(bytes.NewReader([]byte("x")), dst, fileAttrs{mode: 0o644, chown: true, uid: 1, gid: 1}, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err == nil {
+			t.Fatal("copy that chowns")
+		}
+	})
 	if err := copyFileAttrs(filepath.Join(dir, "missing-src"), dst, fileAttrs{mode: 0o644}, os.O_WRONLY|os.O_CREATE|os.O_TRUNC); err == nil {
 		t.Fatal("copy of a missing source")
 	}
@@ -247,13 +263,16 @@ func TestCoverage98BackupEdges(t *testing.T) {
 		t.Fatal("restore temp is a directory")
 	}
 	_ = os.RemoveAll(live + ".restore")
-	if err := os.Chmod(backup, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := restoreBackup(state, backup, live); err == nil {
-		t.Fatal("unreadable backup")
-	}
-	_ = os.Chmod(backup, 0o600)
+	t.Run("unreadable backup", func(t *testing.T) {
+		skipIfRoot(t)
+		if err := os.Chmod(backup, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(backup, 0o600) }()
+		if err := restoreBackup(state, backup, live); err == nil {
+			t.Fatal("unreadable backup")
+		}
+	})
 	nonEmptyDir(t, live+"-wal")
 	if err := restoreBackup(state, backup, live); err == nil {
 		t.Fatal("wal is a directory")
@@ -282,14 +301,16 @@ func TestCoverage98StoreAndHostEdges(t *testing.T) {
 	if _, _, err := store.Put(sum, bytes.NewReader([]byte("body"))); err == nil {
 		t.Fatal("put onto a directory")
 	}
-	ro := FileStore{Dir: filepath.Join(dir, "ro")}
-	if err := os.MkdirAll(ro.Dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	chmodBack(t, ro.Dir)
-	if _, _, err := ro.Put(sum, bytes.NewReader([]byte("body"))); err == nil {
-		t.Fatal("put in a read-only directory")
-	}
+	t.Run("put in a read-only directory", func(t *testing.T) {
+		ro := FileStore{Dir: filepath.Join(dir, "ro")}
+		lockedUnlessRoot(t, ro.Dir)
+		if err := os.MkdirAll(ro.Dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := ro.Put(sum, bytes.NewReader([]byte("body"))); err == nil {
+			t.Fatal("put in a read-only directory")
+		}
+	})
 
 	body := []byte("stored-body")
 	good := FileStore{Dir: filepath.Join(dir, "good")}
@@ -476,7 +497,7 @@ func TestCoverage98UpgradeFailures(t *testing.T) {
 
 	t.Run("state dir locked before the stop is recorded", func(t *testing.T) {
 		r := newRig(t, newRelease("v0.6.11"))
-		chmodBack(t, r.paths.StateDir)
+		lockedUnlessRoot(t, r.paths.StateDir)
 		r.u.BeforeStop = func(context.Context, bool) error {
 			return os.Chmod(r.paths.StateDir, 0o555)
 		}
@@ -487,7 +508,7 @@ func TestCoverage98UpgradeFailures(t *testing.T) {
 
 	t.Run("state dir locked after the backup", func(t *testing.T) {
 		r := newRig(t, newRelease("v0.6.11"))
-		chmodBack(t, r.paths.StateDir)
+		lockedUnlessRoot(t, r.paths.StateDir)
 		r.host.active[sandboxdUnit] = false
 		inner := r.u.Backup
 		r.u.Backup = func(ctx context.Context, db, dest string) error {
@@ -503,7 +524,7 @@ func TestCoverage98UpgradeFailures(t *testing.T) {
 
 	t.Run("state dir locked as the last file is recorded", func(t *testing.T) {
 		r := newRig(t, newRelease("v0.6.11"))
-		chmodBack(t, r.paths.StateDir)
+		lockedUnlessRoot(t, r.paths.StateDir)
 		r.u.hook = func(point string) {
 			if point == "swapped:sandboxd" {
 				_ = os.Chmod(r.paths.StateDir, 0o555)
@@ -560,7 +581,7 @@ func TestCoverage98UpgradeFailures(t *testing.T) {
 		if err := os.MkdirAll(r.paths.StateDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		chmodBack(t, r.paths.StateDir)
+		lockedUnlessRoot(t, r.paths.StateDir)
 		if err := os.Chmod(r.paths.StateDir, 0o555); err != nil {
 			t.Fatal(err)
 		}
@@ -586,7 +607,7 @@ func TestCoverage98UpgradeFailures(t *testing.T) {
 
 	t.Run("recording a swapped file fails", func(t *testing.T) {
 		r := newRig(t, newRelease("v0.6.11"))
-		chmodBack(t, r.paths.StateDir)
+		lockedUnlessRoot(t, r.paths.StateDir)
 		r.u.SelfHostSetupSHA256 = strings.Repeat("a", 64)
 		r.u.hook = func(point string) {
 			if point == "swapped-unrecorded:toolboxd" {
@@ -600,7 +621,7 @@ func TestCoverage98UpgradeFailures(t *testing.T) {
 
 	t.Run("the final save fails after a healthy restart", func(t *testing.T) {
 		r := newRig(t, newRelease("v0.6.11"))
-		chmodBack(t, r.paths.StateDir)
+		lockedUnlessRoot(t, r.paths.StateDir)
 		r.u.SelfHostSetupSHA256 = strings.Repeat("a", 64)
 		r.u.hook = func(point string) {
 			if point == "started" {
@@ -893,7 +914,7 @@ func TestCoverage98RecoverEdges(t *testing.T) {
 		if err := os.MkdirAll(state, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		chmodBack(t, parent)
+		lockedUnlessRoot(t, parent)
 		if err := os.Chmod(parent, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -906,7 +927,7 @@ func TestCoverage98RecoverEdges(t *testing.T) {
 	// created. That is not "another upgrade holds it".
 	t.Run("lock file cannot be created", func(t *testing.T) {
 		dir := t.TempDir()
-		chmodBack(t, dir)
+		lockedUnlessRoot(t, dir)
 		if err := os.Chmod(dir, 0o555); err != nil {
 			t.Fatal(err)
 		}
@@ -1018,7 +1039,7 @@ func TestCoverage98ApplySaveFailures(t *testing.T) {
 		if err := os.MkdirAll(r.paths.StateDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		chmodBack(t, r.paths.StateDir)
+		lockedUnlessRoot(t, r.paths.StateDir)
 		r.u.Backup = func(_ context.Context, db, dest string) error {
 			if err := copyFile(db, dest, 0o600); err != nil {
 				return err
@@ -1080,7 +1101,7 @@ func TestCoverage98ApplySaveFailures(t *testing.T) {
 		if err := os.MkdirAll(r.paths.StateDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		chmodBack(t, r.paths.StateDir)
+		lockedUnlessRoot(t, r.paths.StateDir)
 		r.u.hook = func(ev string) {
 			if ev == "swapped:sandboxd" {
 				_ = os.Chmod(r.paths.StateDir, 0o555)
@@ -1148,7 +1169,7 @@ func TestCoverage98DirectEdges(t *testing.T) {
 		if err := os.MkdirAll(r.paths.StateDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		chmodBack(t, r.paths.StateDir)
+		lockedUnlessRoot(t, r.paths.StateDir)
 		r.u.hook = func(ev string) {
 			if ev == "started" {
 				_ = os.Chmod(r.paths.StateDir, 0o555)
@@ -1234,7 +1255,7 @@ func TestCoverage98DirectEdges(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "sand", "cgroup.procs"), []byte("1\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		chmodBack(t, root)
+		lockedUnlessRoot(t, root)
 		if err := os.Chmod(root, 0o555); err != nil {
 			t.Fatal(err)
 		}
@@ -1454,7 +1475,7 @@ func TestCoverage98DirectEdges(t *testing.T) {
 
 	t.Run("the lock cannot be taken to see who holds it", func(t *testing.T) {
 		dir := t.TempDir()
-		chmodBack(t, dir)
+		lockedUnlessRoot(t, dir)
 		if err := os.Chmod(dir, 0o555); err != nil {
 			t.Fatal(err)
 		}

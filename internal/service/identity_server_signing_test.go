@@ -133,8 +133,14 @@ func TestIdentityOnceServersSign(t *testing.T) {
 		"an unknown sandbox":  {"wkr-1", false, cluster.IdentityTokenSignRequest{SandboxID: "sb-x"}, storepkg.ErrNotFound},
 		"no identity on it":   {"wkr-1", false, cluster.IdentityTokenSignRequest{SandboxID: "sb-plain"}, ErrIdentityNotOnSandbox},
 		"a server for anyone": {"srv-2", true, cluster.IdentityTokenSignRequest{SandboxID: "sb-1"}, nil},
+		// Being deleted, but still with its identity and its owner: the
+		// owner and a server are both refused (#2101).
+		"its owner, while it is deleted": {"wkr-1", false, cluster.IdentityTokenSignRequest{SandboxID: "sb-deleting", IncarnationID: "inc-1"}, storepkg.ErrNotFound},
+		"a server, while it is deleted":  {"srv-2", true, cluster.IdentityTokenSignRequest{SandboxID: "sb-deleting"}, storepkg.ErrNotFound},
 	} {
 		srv.placements["sb-plain"] = cluster.Placement{SandboxID: "sb-plain", OwnerNodeID: "wkr-1", Spec: &models.CreateSandboxRequest{Image: "alpine"}}
+		srv.placements["sb-deleting"] = cluster.Placement{SandboxID: "sb-deleting", OwnerNodeID: "wkr-1", IncarnationID: "inc-1", OwnerRef: "team:payments",
+			State: cluster.PlacementStateDeleting, Spec: &models.CreateSandboxRequest{Image: "alpine", Identity: &models.IdentityRequest{RoleTag: "deploy"}}}
 		_, err := h.svc.SignIdentityTokenFor(ctx, tc.peer, tc.server, tc.req)
 		if (tc.want == nil) != (err == nil) || (tc.want != nil && !errors.Is(err, tc.want)) {
 			t.Errorf("%s = %v, want %v", name, err, tc.want)

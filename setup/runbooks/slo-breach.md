@@ -72,6 +72,7 @@ critical one to the critical receiver, and each resolved notice after.
 | `SandboxdCreateQueueBacklog` | Determine if backlog is image, capacity, or Raft bound. A registry that sends too slowly holds creates until `SB_CREATE_TIMEOUT_SEC` (600 s) ends them together, so the backlog, and this alert, can clear for a few minutes and come back every 10. | queue grows for > 10 minutes. |
 | `SandboxdIngressRouteLag` | Check Caddy admin errors and ingress CPU. The lag counts Raft log entries between the newest placement the node has seen and the newest it installed, not placements: one create after a busy hour can make it thousands. | route lag increases while creates continue. |
 | `SandboxdCaddyAdminErrors` | Check Caddy service and admin endpoint. | public URLs fail or route lag grows. |
+| `SandboxdCustomDomainCertRetrying` | Find the domain and the reason in Caddy's log ([Custom domain certificates](#custom-domain-certificates)). | many domains fail at once, or every node fires. |
 | `SandboxdOwnerForwardErrors` | Check owner node health and advertise URLs. | many sandboxes fail cross-node operations. |
 | `SandboxdSecretDecryptErrors` | Check credential encryption key consistency. | failover/recreate workloads cannot start. |
 | `SandboxdAPIListShedding` | Find who polls lists; check owner list latency. | the shed rate keeps rising, or other routes slow down too. |
@@ -265,6 +266,36 @@ owed ports at once. A host where conntrack is off
 (no `/proc/sys/net/netfilter/nf_conntrack_count`) has nothing to flush and
 does not raise this alert. Do not delete the file by hand while the cause is
 still there.
+
+## Custom domain certificates
+
+`SandboxdCustomDomainCertRetrying` means Caddy on that node has kept asking
+sandboxd about one custom domain for over 5 minutes. Caddy asks before it
+loads, orders or renews a custom domain's certificate. Once it holds one that
+is not due for renewal, it stops asking. So asks that keep coming mean Caddy
+keeps failing to get that certificate. A new domain has no certificate until
+it works, and its visitors get TLS errors. A domain whose renewal fails keeps
+serving its old certificate until that expires.
+
+Find the domain and the reason in Caddy's log:
+
+```bash
+sudo journalctl -u caddy --since "30 minutes ago" --no-pager | grep -E 'could not get certificate from issuer|renewing certificate on-demand failed|will retry|giving up'
+```
+
+The error names the domain and what the ACME server said. Common reasons:
+
+- The domain's DNS does not point at this cluster, so the ACME server
+  cannot check it. This is the domain owner's setting. Tell them.
+- A Let's Encrypt rate limit (`rateLimited`). The error says when you can
+  try again.
+- The node cannot reach the ACME server.
+
+Fix the cause. Caddy tries again on the next visit to the domain, for a
+first order and for a renewal alike: its maintenance check skips custom
+domain certificates. The alert ends about 15 minutes after the asks stop. One ask is never a
+problem: after a restart Caddy asks once for each domain at its first
+visit, and it asks once for each renewal.
 
 ## Secret Failure Checks
 

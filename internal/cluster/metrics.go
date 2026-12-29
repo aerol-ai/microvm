@@ -103,12 +103,19 @@ var (
 	// lease reading without looking the sandbox up (E3b).
 	ownerLeaseServes = expvar.NewInt("aerolvm_cluster_owner_lease_serves_total")
 	// routeLeaderReroutes counts calls the edge routed once more from the
-	// raft leader's copy (leader_lookup.go): the node its forward reached
-	// said "not here", the edge was named as the owner but holds no row, or
-	// the edge's lookup did not know the id a delete names.
+	// raft leader's copy (leader_lookup.go), by cause (RouteRerouteCause).
 	// Each one costs a leader read and, after a "not here", a second
-	// forward. A rate that keeps rising means routes are often stale.
-	routeLeaderReroutes = expvar.NewInt("aerolvm_cluster_route_leader_reroutes_total")
+	// forward. A rate that keeps rising means routes are often stale, and
+	// the cause says which fix would cut it (#1907): a stale owner cache, a
+	// follower whose lookup trails the leader, or deletes that come right
+	// after their create.
+	routeLeaderReroutes = newRouteRerouteCauses()
+	// routeOwnerLeaderReads counts the leader reads an owner made because
+	// its own lookup named another node at an older epoch than the edge's
+	// route that reached it (pkg/api/clusterroute, leaderNamesSelf). It is
+	// the owner-side half of the re-route cost: one leader read each, and
+	// no second forward.
+	routeOwnerLeaderReads = expvar.NewInt("aerolvm_cluster_route_owner_leader_reads_total")
 	// agentNotLeaderTotal counts an agent's leader calls (applies and
 	// leader reads, agent_leader.go) that an orchestrator node turned away
 	// with "not leader". A few after a leader change are expected; a steady
@@ -291,9 +298,49 @@ func RecordOwnerCacheHit() { ownerCacheHits.Add(1) }
 // reading, with no lookup (E3b).
 func RecordOwnerLeaseServe() { ownerLeaseServes.Add(1) }
 
+// RouteRerouteCause says why the edge routed a call once more from the
+// leader's copy. It is the key of aerolvm_cluster_route_leader_reroutes_total.
+type RouteRerouteCause string
+
+const (
+	// RerouteCacheNotHere: the node the edge's owner-cache entry named
+	// turned the forward down ("not here").
+	RerouteCacheNotHere RouteRerouteCause = "cache_not_here"
+	// RerouteLookupNotHere: the node the edge's own lookup named turned
+	// the forward down.
+	RerouteLookupNotHere RouteRerouteCause = "lookup_not_here"
+	// RerouteSelfNoRow: the edge's lookup named the edge itself as the
+	// owner, and the edge holds no row for the sandbox.
+	RerouteSelfNoRow RouteRerouteCause = "self_no_row"
+	// RerouteUnknownIDDelete: the edge's lookup did not know the id a
+	// delete names.
+	RerouteUnknownIDDelete RouteRerouteCause = "unknown_id_delete"
+)
+
+// routeRerouteCauses lists every cause, so each key is published at 0 from
+// boot: a dashboard sees the series before the first re-route, as it did
+// when the counter had no key.
+var routeRerouteCauses = []RouteRerouteCause{
+	RerouteCacheNotHere, RerouteLookupNotHere, RerouteSelfNoRow, RerouteUnknownIDDelete,
+}
+
+func newRouteRerouteCauses() *expvar.Map {
+	m := expvar.NewMap("aerolvm_cluster_route_leader_reroutes_total")
+	for _, cause := range routeRerouteCauses {
+		m.Add(string(cause), 0)
+	}
+	return m
+}
+
 // RecordRouteLeaderReroute counts one call routed again from the leader's
-// copy.
-func RecordRouteLeaderReroute() { routeLeaderReroutes.Add(1) }
+// copy, under its cause.
+func RecordRouteLeaderReroute(cause RouteRerouteCause) {
+	scaleobs.Add(routeLeaderReroutes, string(cause), 1)
+}
+
+// RecordRouteOwnerLeaderRead counts one leader read an owner made because
+// its lookup and the edge's route disagreed on the owner.
+func RecordRouteOwnerLeaderRead() { routeOwnerLeaderReads.Add(1) }
 
 // RecordRouteLeaderReadLimited counts one delete answered without the leader
 // read its unknown id would have cost.

@@ -15,6 +15,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// refusedUnlessRoot runs check in a subtest that is skipped as root. Root
+// has CAP_DAC_OVERRIDE, so the kernel refuses none of the folder modes the
+// check relies on (#2383).
+func refusedUnlessRoot(t *testing.T, name string, check func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root has CAP_CHOWN and CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+		}
+		check(t)
+	})
+}
+
 func stageReady(t *testing.T) (layout, release) {
 	t.Helper()
 	l := newLayout(t)
@@ -72,7 +85,7 @@ func TestInstallCopyRefuses(t *testing.T) {
 			t.Fatalf("a staged file that grew: %v", err)
 		}
 	})
-	t.Run("folder not writable", func(t *testing.T) {
+	refusedUnlessRoot(t, "folder not writable", func(t *testing.T) {
 		l, r := stageReady(t)
 		if err := os.MkdirAll(l.bin, 0o700); err != nil {
 			t.Fatal(err)
@@ -153,13 +166,15 @@ func TestFloorWriteAndSyncEdges(t *testing.T) {
 	}
 	// 0555 still passes the folder rule (nobody else can write it) and
 	// then the create of the floor file fails.
-	if err := os.Chmod(bin, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(bin, 0o700) })
-	if err := WriteFloor(bin, s); err == nil {
-		t.Fatal("wrote a floor into a folder the owner cannot write")
-	}
+	refusedUnlessRoot(t, "folder not writable", func(t *testing.T) {
+		if err := os.Chmod(bin, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(bin, 0o700) })
+		if err := WriteFloor(bin, s); err == nil {
+			t.Fatal("wrote a floor into a folder the owner cannot write")
+		}
+	})
 	if err := syncFolder(-1); err == nil {
 		t.Fatal("synced a folder that is not open")
 	}
@@ -168,6 +183,9 @@ func TestFloorWriteAndSyncEdges(t *testing.T) {
 // Search permission is checked when the name is opened, not when the
 // directory descriptor was taken. 000 is neither a missing file nor a link.
 func TestOpenStagedWhenTheFolderCannotBeSearched(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root has CAP_DAC_OVERRIDE: it searches a 000 folder anyway (#2383)")
+	}
 	dir := shortDir(t)
 	if err := os.WriteFile(filepath.Join(dir, BinaryName), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)

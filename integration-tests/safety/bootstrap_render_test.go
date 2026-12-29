@@ -217,6 +217,12 @@ func TestBootstrapTemplateRenders(t *testing.T) {
 			if !strings.Contains(out, "--privilege-mode") && regexp.MustCompile(`(?m)^[^#\n]*--with-containerd-engine`).MatchString(out) {
 				t.Errorf("rendered %s bootstrap passes --with-containerd-engine with no --privilege-mode: install.sh would make a new node split", branch)
 			}
+			// Only sign_node_role reads node-roles/, and the fixture leaves it
+			// off: off, the seed keeps its user_data
+			// (TestCSRSignerRendersTheRoleWithSignNodeRole renders it on).
+			if strings.Contains(out, "node-roles/") {
+				t.Errorf("rendered %s bootstrap reads node-roles/ with sign_node_role off", branch)
+			}
 			// A one-line worker or ingress joiner never carries the PAT.
 			if branch == "joiner_join_worker" && strings.Contains(out, "--pat-token") {
 				t.Errorf("a one-line worker's bootstrap passes --pat-token")

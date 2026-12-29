@@ -81,14 +81,29 @@ func TestLift3RecoveryStoreRemainingIO(t *testing.T) {
 		t.Fatal("delete non-empty directory blob")
 	}
 
-	ro := t.TempDir()
-	if err := os.Chmod(ro, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
-	if err := (&placementRecoveryFileStore{dir: ro}).writeGCManifest(placementRecoveryGCManifest{}); err == nil {
-		t.Fatal("readonly create-temp")
-	}
+	refusedUnlessRoot(t, "a create-temp in a read-only folder fails", func(t *testing.T) {
+		ro := t.TempDir()
+		if err := os.Chmod(ro, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
+		if err := (&placementRecoveryFileStore{dir: ro}).writeGCManifest(placementRecoveryGCManifest{}); err == nil {
+			t.Fatal("readonly create-temp")
+		}
+	})
+}
+
+// refusedUnlessRoot runs check in a subtest that is skipped as root. Root
+// has CAP_DAC_OVERRIDE, so the kernel refuses none of the mode limits the
+// check relies on (#2383).
+func refusedUnlessRoot(t *testing.T, name string, check func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root has CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+		}
+		check(t)
+	})
 }
 
 func TestRecoveryStoreHelpersAndErrors(t *testing.T) {
@@ -220,18 +235,20 @@ func TestRecoveryStoreMoreErrorBranches(t *testing.T) {
 
 	// writeGCManifest rename failure: make target path a directory after temp write by
 	// pointing gc path at a non-writable parent via chmod.
-	dir := t.TempDir()
-	okStore, err := newPlacementRecoveryFileStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(dir, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	if err := okStore.writeGCManifest(placementRecoveryGCManifest{}); err == nil {
-		t.Fatal("writeGCManifest on read-only dir should fail")
-	}
+	refusedUnlessRoot(t, "writeGCManifest in a read-only folder fails", func(t *testing.T) {
+		dir := t.TempDir()
+		okStore, err := newPlacementRecoveryFileStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+		if err := okStore.writeGCManifest(placementRecoveryGCManifest{}); err == nil {
+			t.Fatal("writeGCManifest on read-only dir should fail")
+		}
+	})
 	if !isRecoveryBlobFilename("notahex.json") {
 		// non-hex already false; ensure suffix check branch
 	}

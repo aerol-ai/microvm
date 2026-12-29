@@ -240,8 +240,7 @@ func (c *Cluster) CreateControlStatus() CreateControlStatus {
 // that read an older version answers ErrCreateControlVersion with the
 // current record.
 func (c *Cluster) SetCreateControl(ctx context.Context, by BrakeActor, ch CreateControlChange) (CreateControlStatus, error) {
-	by = BrakeActor{Kind: clip(strings.TrimSpace(by.Kind), maxBrakeByLen), ID: clip(strings.TrimSpace(by.ID), maxBrakeByLen),
-		Name: clip(strings.TrimSpace(by.Name), maxBrakeByLen)}
+	by = by.clipped()
 	if by.Kind == "" || by.ID == "" {
 		return CreateControlStatus{}, ErrCreateControlActorRequired
 	}

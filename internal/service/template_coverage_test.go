@@ -584,9 +584,13 @@ func TestRunTemplateGCRemoveAllAndCIDReleaseWave3(t *testing.T) {
 		t.Fatal("CID-error template row should still be deleted")
 	}
 	// A failed file remove keeps the row for the next pass (review R16).
-	if _, err := st.GetTemplate(ctx, tplRM.ID); err != nil {
-		t.Fatalf("RemoveAll-error template row = %v, want it kept for the next pass", err)
-	}
+	// Root removes from the 0555 folder anyway, so it has no failure to see.
+	t.Run("a failed file remove keeps the row", func(t *testing.T) {
+		skipIfRoot(t)
+		if _, err := st.GetTemplate(ctx, tplRM.ID); err != nil {
+			t.Fatalf("RemoveAll-error template row = %v, want it kept for the next pass", err)
+		}
+	})
 }
 
 func TestKickTemplateBuildMkdirAndFailWave8(t *testing.T) {

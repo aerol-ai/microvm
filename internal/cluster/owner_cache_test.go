@@ -291,13 +291,26 @@ func TestOwnerCacheMemoryPerEntry(t *testing.T) {
 // The routing counters the router (pkg/api/clusterroute) bumps.
 func TestRouteAndOwnerCacheCounters(t *testing.T) {
 	reqs, hits, misses, retries, notOwner := clusterRouteRequests.Value(), ownerCacheHits.Value(), ownerCacheMisses.Value(), ownerCacheRetries.Value(), ownerCacheNotOwner.Value()
-	reroutes, limited := routeLeaderReroutes.Value(), routeLeaderReadsLimited.Value()
+	limited, ownerReads := routeLeaderReadsLimited.Value(), routeOwnerLeaderReads.Value()
 	lookup := func(hop string) int64 {
 		v, _ := clusterRouteLookups.Get(hop).(interface{ Value() int64 })
 		if v == nil {
 			return 0
 		}
 		return v.Value()
+	}
+	reroute := func(cause RouteRerouteCause) int64 {
+		v, _ := routeLeaderReroutes.Get(string(cause)).(interface{ Value() int64 })
+		if v == nil {
+			return -1 // every cause is published from boot
+		}
+		return v.Value()
+	}
+	reroutes := map[RouteRerouteCause]int64{}
+	for _, cause := range routeRerouteCauses {
+		if reroutes[cause] = reroute(cause); reroutes[cause] < 0 {
+			t.Fatalf("cause %q is not published", cause)
+		}
 	}
 	edge, owner := lookup(RouteHopEdge), lookup(RouteHopOwner)
 	RecordRouteRequest()
@@ -308,13 +321,22 @@ func TestRouteAndOwnerCacheCounters(t *testing.T) {
 	RecordOwnerCacheMiss()
 	RecordOwnerCacheRetry()
 	RecordOwnerCacheNotOwner()
-	RecordRouteLeaderReroute()
+	RecordRouteLeaderReroute(RerouteSelfNoRow)
+	RecordRouteLeaderReroute(RerouteUnknownIDDelete)
+	RecordRouteLeaderReroute(RerouteUnknownIDDelete)
 	RecordRouteLeaderReadLimited()
+	RecordRouteOwnerLeaderRead()
 	if clusterRouteRequests.Value()-reqs != 1 || lookup(RouteHopEdge)-edge != 1 || lookup(RouteHopOwner)-owner != 2 {
 		t.Fatal("route counters did not move")
 	}
-	if routeLeaderReroutes.Value()-reroutes != 1 || routeLeaderReadsLimited.Value()-limited != 1 {
-		t.Fatal("the leader reroute counters did not move")
+	want := map[RouteRerouteCause]int64{RerouteSelfNoRow: 1, RerouteUnknownIDDelete: 2}
+	for _, cause := range routeRerouteCauses {
+		if got := reroute(cause) - reroutes[cause]; got != want[cause] {
+			t.Fatalf("reroutes{%s} moved by %d, want %d", cause, got, want[cause])
+		}
+	}
+	if routeLeaderReadsLimited.Value()-limited != 1 || routeOwnerLeaderReads.Value()-ownerReads != 1 {
+		t.Fatal("the leader read counters did not move")
 	}
 	if ownerCacheHits.Value()-hits != 1 || ownerCacheMisses.Value()-misses != 1 || ownerCacheRetries.Value()-retries != 1 || ownerCacheNotOwner.Value()-notOwner != 1 {
 		t.Fatal("owner cache counters did not move")

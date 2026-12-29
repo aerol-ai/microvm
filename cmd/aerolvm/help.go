@@ -268,7 +268,8 @@ const exposeHelp = `Publish a sandbox port and print its URL. Repeating it retur
 
 Usage: aerolvm expose <sandbox> <port> [--tcp]
 
-  --tcp    raw TCP instead of HTTP; prints host:port
+  --tcp    raw TCP instead of HTTP; prints host:port (the port alone where
+           the install gives raw TCP no public address)
   --json   print {"protocol","public_url","host","host_port"}
 
 Example:
@@ -573,7 +574,7 @@ Prints node/<name> uncordoned. Safe to repeat. Needs an admin.
 const brakeHelp = `Show or release the mass-death brake.
 
 Usage: aerolvm brake [status]
-       aerolvm brake release --reason "<why>"
+       aerolvm brake release --reason "<why>" [--nodes <id>,<id>...]
 
 When more than a share of a cell's workers die at once, or the cell cannot
 prove that a node died (a gateway that saw it went quiet), the leader
@@ -583,7 +584,9 @@ gateway confirms still moves, and so does a node you deleted
 (aerolvm delete node), which is the best fix for a node that is gone.
 
 status (the default) prints whether the brake holds, why, which nodes it
-holds and since when, and the dead-owner grace the leader uses.
+holds and since when, and the dead-owner grace the leader uses. That grace
+is the least a node waits: a held node with a longer one of its own (a
+long ownership lease) shows it next to its name.
 
 release lets the moves of the nodes held now go ahead for one window
 (SB_CLUSTER_BRAKE_WINDOW, 5m by default). It names those nodes; a node cut
@@ -591,6 +594,11 @@ off after it is held again, and so is a released node that is heard again
 and then cut off again. --reason is required; it goes in the audit
 log with your name. Safe to repeat: releasing the same nodes again inside
 the window changes nothing.
+
+release reads the held nodes first, prints them, and releases only those.
+--nodes w-1,w-2 names them yourself, as aerolvm brake showed them. If the
+brake holds other nodes when the release lands, nothing is released and
+it exits 1 with the nodes held now: look again, then release again.
 
 Needs an admin who is a named person: an API token (avm_) or single
 sign-on. On a remote cell, Aerol's fleet manager may also release, with a
@@ -619,7 +627,9 @@ them, one line each, with the node that has the sandbox and why it waits:
   not_held             the cell names a live node that does not run it
   unproven             not from a restore: in a remote cell, the node came
                        back with it, and the cell has no record of it or
-                       of its delete
+                       of its delete. If a record of its delete shows up
+                       later, the node stops it and keeps its disk
+                       (RUNNING no); keep then answers lifetime_deleted
 
 FROM is who reported it: "node" (the node has the sandbox) or "cell" (only
 the cell's record has it). --node and --reason narrow the list. Past 1,000

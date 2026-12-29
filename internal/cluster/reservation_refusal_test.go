@@ -214,7 +214,7 @@ func TestLeaderRefusalsReadTheSameOnEveryPath(t *testing.T) {
 	}
 	first := newNode("wkr-secret-a", true, nil)
 	waitForLeader(t, first, 10*time.Second)
-	second := newNode("wkr-secret-b", false, []string{first.gossip.ml.LocalNode().Address()})
+	second := newNode("wkr-secret-b", false, []string{first.gossip.selfGossipAddr})
 	waitForVoter(t, first, second.nodeID, 20*time.Second)
 	// Only first has capacity: second is a target with none. first serves
 	// its /v1/capacity, which second, when it leads, fetches before it

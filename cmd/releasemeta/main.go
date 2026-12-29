@@ -21,6 +21,10 @@
 //   - firecracker_files: true with -firecracker-dir, once every file of
 //     internal/nodeupgrade FirecrackerPins is in that folder with its
 //     pinned SHA-256 (cmd/releasefirecracker writes them first).
+//
+// With -prior-releases it first checks upgrade_from_min against the
+// earlier releases' release.json files and fails when it would break a
+// managed cell's pinned data plane (checkPinFloor, #2036).
 package main
 
 import (
@@ -52,6 +56,8 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	installScript := fs.String("install-script", "scripts/install.sh", "the install.sh this release ships")
 	clusterDir := fs.String("cluster-dir", "internal/cluster", "source directory holding the fsmOpsVersion constant")
 	fcDir := fs.String("firecracker-dir", "", "folder holding the Firecracker files cmd/releasefirecracker wrote; release.json then says the release ships them")
+	priorDir := fs.String("prior-releases", "", "folder holding the earlier releases' release.json files; fail if upgrade_from_min breaks a pinned data plane (checkPinFloor)")
+	breaksPin := fs.Bool("upgrade-from-min-breaks-pin", upgradeFromMinBreaksPin, "let upgrade_from_min break a pinned data plane, with a warning (needs the owner's sign-off)")
 	out := fs.String("o", "", "write release.json here instead of stdout")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -59,6 +65,16 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	if fs.NArg() > 0 {
 		fmt.Fprintf(stderr, "releasemeta: unexpected arguments %v\n", fs.Args())
 		return 2
+	}
+	if *priorDir != "" {
+		fsmOps, err := readIntConst(*clusterDir, "fsmOpsVersion")
+		if err == nil {
+			err = checkPinFloor(*version, *upgradeFrom, fsmOps, *priorDir, *breaksPin, stderr)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "releasemeta: %v\n", err)
+			return 1
+		}
 	}
 
 	data, err := build(*version, *upgradeFrom, *needsNetwork, *installScript, *clusterDir, *fcDir)

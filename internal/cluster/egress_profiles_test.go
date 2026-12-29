@@ -155,7 +155,7 @@ func TestFollowerEgressProfileWriteForwardsToLeader(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 	leader.AttachInternalHandler(mux)
-	follower, cleanupFollower := newTestCluster(t, "eg-follower", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "eg-follower", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, "eg-follower", 10*time.Second)
 	// The follower forwards to the leader it knows; CI once wrote before its

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -40,6 +41,27 @@ func TestDeleteFenceOwnerUnavailableAndReconcileGuards(t *testing.T) {
 		t.Fatal("live owner fence must not expire")
 	}
 	c.reconcileReservations(context.Background())
+}
+
+// TestDeleteFenceOwnerUnavailableBehindTheLink is #2012 item 5: on a
+// remote cell the fence asks the dead-owner loop's verdict. A worker that
+// gossip holds as not alive (a gateway reconnecting) but whose own link
+// reaches the cell, or that a gateway names, keeps its delete fence. With
+// neither, the cell cannot hear it, and the fence may expire as before.
+func TestDeleteFenceOwnerUnavailableBehindTheLink(t *testing.T) {
+	c, _ := evidenceCell(t)
+	c.gossip.memberIndex.upsert(Member{NodeID: "w-1", Role: config.NodeRoleWorker, InternalURL: linkInternalURL("w-1"), Alive: false})
+	if !c.deleteFenceOwnerUnavailable("w-1") {
+		t.Fatal("a worker the cell cannot hear kept its fence")
+	}
+	c.capacityLeases.setReportedUnmarked("w-1", capacity.Snapshot{}, time.Now())
+	if c.deleteFenceOwnerUnavailable("w-1") {
+		t.Fatal("a worker whose own link reaches the cell lost its delete fence: gossip alone said it was not alive")
+	}
+	c.recordLinkReport("gw-1", LinkReport{Members: []LinkMember{{NodeID: "gw-1", Role: config.NodeRoleIngress}, {NodeID: "w-2", Role: config.NodeRoleWorker}}})
+	if c.deleteFenceOwnerUnavailable("w-2") {
+		t.Fatal("a worker a gateway names lost its delete fence")
+	}
 }
 
 func TestSelectRecreationTargetNoCapacity(t *testing.T) {
@@ -149,7 +171,7 @@ func TestEvictDeadOwnerReassignFailAndRemoveServerFail(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-ev2", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-ev2", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 
@@ -206,7 +228,7 @@ func TestReconcileReservationsCancelError(t *testing.T) {
 	// Cancel while not leader is forced by swapping to a follower-like apply path:
 	// shut leadership isn't easy; instead plant an oversized cancel that can't happen.
 	// Use a tiny commit timeout after pausing — simpler: call reconcile as follower.
-	follower, cleanupF := newTestCluster(t, "fol-resgc", false, []string{c.gossip.ml.LocalNode().Address()})
+	follower, cleanupF := newTestCluster(t, "fol-resgc", false, []string{c.gossip.selfGossipAddr})
 	defer cleanupF()
 	waitForVoter(t, c, follower.nodeID, 20*time.Second)
 

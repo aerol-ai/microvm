@@ -108,6 +108,11 @@ func (s *Service) readyRemote(ctx context.Context, r cluster.ControlPlaneContact
 		return fmt.Errorf("%w: this gateway lost its control cell link %s ago (more than %s) while %d other gateway(s) hold theirs",
 			ErrNotReady, now.Sub(st.DownSince).Round(time.Second), grace, st.LinkedPeers)
 	}
+	// A worker of a new cell takes no traffic before it can check an API
+	// token (#2467, gateway_root_ready.go). Latched: one load after that.
+	if reason := s.gatewayRootWait(); reason != "" {
+		return fmt.Errorf("%w: %s", ErrNotReady, reason)
+	}
 	return nil
 }
 

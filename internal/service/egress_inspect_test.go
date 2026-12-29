@@ -24,6 +24,10 @@ func newInspectHarness(t *testing.T) (*Service, *fakeGateway, *policyRuntime) {
 	t.Helper()
 	svc, gw, rt := newPolicyHarness(t)
 	svc.cfg.DBPath = filepath.Join(t.TempDir(), "state.db")
+	// With DBPath set, the first audit record starts the audit sink in that
+	// TempDir. Stop its writer before the TempDir cleanup, or a late write
+	// fails the removal (see TestKeyRingsOpenSingleRingRows).
+	t.Cleanup(svc.CloseSecretAuditSink)
 	return svc, gw, rt
 }
 

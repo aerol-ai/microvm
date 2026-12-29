@@ -62,6 +62,9 @@ type joinClusterOpts struct {
 	caDir    string // "" = no CA store
 	joinAddr string // "" = no join listener
 	mutate   func(*config.Config)
+	// caKeyFetch paces a keyless server's CA key fetch (ca_key_fetch.go).
+	// nil turns it off, so a test decides when a server gets the key.
+	caKeyFetch func(time.Duration) <-chan time.Time
 }
 
 // newJoinTestCluster builds a server node with the join service's settings
@@ -96,7 +99,11 @@ func newJoinTestCluster(t *testing.T, nodeID string, bootstrap bool, peers []str
 	if o.mutate != nil {
 		o.mutate(&cfg)
 	}
-	c, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	fetch := o.caKeyFetch
+	if fetch == nil {
+		fetch = neverAfter
+	}
+	c, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, withCAKeyFetchAfter(fetch))
 	testClusterMu.Unlock()
 	if err != nil {
 		t.Fatalf("cluster.New(%s): %v", nodeID, err)
@@ -918,7 +925,7 @@ func TestAdmittedWorkerGossipingServerNeverJoinsRaft(t *testing.T) {
 		t.Fatal("admitted worker is voter-eligible")
 	}
 	// It runs a server build and gossips role=server with a Raft address.
-	_, cleanupLiar := newJoinTestCluster(t, "liar", false, []string{leader.gossip.ml.LocalNode().Address()}, joinClusterOpts{role: config.NodeRoleServer})
+	_, cleanupLiar := newJoinTestCluster(t, "liar", false, []string{leader.gossip.selfGossipAddr}, joinClusterOpts{role: config.NodeRoleServer})
 	defer cleanupLiar()
 	waitFor(t, 10*time.Second, "liar in gossip", func() bool {
 		m, ok := leader.gossip.lookupMember("liar")
@@ -1127,7 +1134,7 @@ func TestAdoptSeedThenFollower(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 	ctx := context.Background()
 	followerCA := filepath.Join(t.TempDir(), "follower-ca")
-	follower, cleanupF := newJoinTestCluster(t, "adopt-f", false, []string{leader.gossip.ml.LocalNode().Address()}, joinClusterOpts{caDir: followerCA})
+	follower, cleanupF := newJoinTestCluster(t, "adopt-f", false, []string{leader.gossip.selfGossipAddr}, joinClusterOpts{caDir: followerCA})
 	defer cleanupF()
 	waitForVoter(t, leader, "adopt-f", 15*time.Second)
 	waitForFollowerToReachLeader(t, follower, "adopt-seed", 10*time.Second)

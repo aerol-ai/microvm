@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/agenttools"
+	"github.com/aerol-ai/microvm/internal/privmode"
 	"github.com/aerol-ai/microvm/pkg/confidential"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -447,22 +448,19 @@ func (p k8sPod) k8sSplitCgroupView(volume, path string) bool {
 }
 
 // k8sPrivilegeMode is the worker pod's privilege mode: its agent's
-// SB_PRIVILEGE_MODE, and single without one (D5).
+// SB_PRIVILEGE_MODE, and single without one (D5). It is read as sandboxd
+// reads it: the last value the list gives (agentEnv), trimmed and
+// lowercased (privmode.Parse). A value sandboxd refuses is "invalid":
+// that sandboxd does not start.
 func (p k8sPod) k8sPrivilegeMode() string {
 	if p.podMode() {
 		return "pod"
 	}
-	for _, c := range p.Spec.Containers {
-		if c.Name != "agent" {
-			continue
-		}
-		for _, e := range c.Env {
-			if e.Name == "SB_PRIVILEGE_MODE" && e.Value == "split" {
-				return "split"
-			}
-		}
+	mode, err := privmode.Parse(p.agentEnv("SB_PRIVILEGE_MODE"))
+	if err != nil {
+		return "invalid"
 	}
-	return "single"
+	return string(mode)
 }
 
 func (c k8sContainer) privileged() bool {
@@ -806,7 +804,7 @@ func k8sPrivilegeModes(pods []k8sPod) k8sCheck {
 	var parts []string
 	for _, pool := range slices.Sorted(maps.Keys(counts)) {
 		var modes []string
-		for _, mode := range []string{"pod", "split", "single"} {
+		for _, mode := range []string{"pod", "split", "single", "invalid"} {
 			if n := counts[pool][mode]; n > 0 {
 				modes = append(modes, fmt.Sprintf("%s %d", mode, n))
 			}
@@ -1356,14 +1354,10 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 	var targets []string
 	seen := map[string]bool{}
 	for _, p := range pods {
-		bridge := k8sDefaultBridge
-		for _, c := range p.Spec.Containers {
-			for _, e := range c.Env {
-				if e.Name == "SB_CONTAINERD_BRIDGE_SUBNET" && e.Value != "" {
-					bridge = e.Value
-				}
-			}
-		}
+		// As sandboxd reads it: its own container's last value, trimmed.
+		// Empty is unset, as for sandboxd: verify then tries the
+		// containerd default range.
+		bridge := cmp.Or(strings.TrimSpace(p.agentEnv("SB_CONTAINERD_BRIDGE_SUBNET")), k8sDefaultBridge)
 		addrs := []string{p.Status.PodIP}
 		if prefix, err := netip.ParsePrefix(bridge); err == nil && p.Metadata.Labels[k8sComponent] == "worker" && !p.podMode() {
 			addrs = append(addrs, prefix.Masked().Addr().Next().String())

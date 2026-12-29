@@ -88,7 +88,7 @@ func TestClusterVolumeUpsertReadbackOnFollower(t *testing.T) {
 	srv := startInternalApplyServer(t, leader, apiListener)
 	defer srv.Close()
 
-	follower, cleanupFollower := newTestCluster(t, "fol-vol-rb", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-vol-rb", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, "fol-vol-rb", 20*time.Second)
 

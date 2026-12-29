@@ -118,7 +118,17 @@ func TestModuleResolverSetDigestMode(t *testing.T) {
 	nilMR.SetDigestMode(moduleDigestModeAlways) // no-op
 }
 
+// skipIfRoot skips a test whose failure is a read the kernel refuses: root
+// has CAP_DAC_OVERRIDE and reads a mode-000 file anyway (#2383).
+func skipIfRoot(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root has CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+	}
+}
+
 func TestValidateFileOpenError(t *testing.T) {
+	skipIfRoot(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "locked.wasm")
 	if err := os.WriteFile(path, []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}, 0o000); err != nil {
@@ -130,6 +140,7 @@ func TestValidateFileOpenError(t *testing.T) {
 }
 
 func TestPullAndPublishFsyncFailure(t *testing.T) {
+	skipIfRoot(t)
 	mr := newTestModuleResolver(t)
 	if err := os.MkdirAll(mr.CacheDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -629,6 +640,7 @@ func TestValidateFileReadErrorOnDirectory(t *testing.T) {
 }
 
 func TestPushSnapshotArtifactUnreadableConfig(t *testing.T) {
+	skipIfRoot(t)
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(cfgPath, []byte(`{"schema_version":1}`), 0o000); err != nil {

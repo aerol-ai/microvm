@@ -149,8 +149,13 @@ func TestCheckOperatorSkew(t *testing.T) {
 				if !errors.As(err, &re) || re.Status != http.StatusConflict || re.Body.Error != upgradewire.ErrCodeOperatorSkew {
 					t.Fatalf("= %v, want a 409 %s", err, upgradewire.ErrCodeOperatorSkew)
 				}
-				if !strings.Contains(re.Body.Hint, "helm upgrade aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version "+strings.TrimPrefix(tc.target, "v")+" ") {
+				if !strings.Contains(re.Body.Hint, "helm upgrade <release> oci://ghcr.io/aerol-ai/charts/aerolvm --version "+strings.TrimPrefix(tc.target, "v")+" --namespace <namespace> ") {
 					t.Fatalf("hint names no chart upgrade to the target: %q", re.Body.Hint)
+				}
+				// The cell does not know the customer's release name or
+				// namespace (#2074): the command names neither.
+				if strings.Contains(re.Body.Hint, "helm upgrade aerolvm ") || strings.Contains(re.Body.Hint, "--namespace aerolvm-system") {
+					t.Fatalf("hint names a fixed release or namespace: %q", re.Body.Hint)
 				}
 			}
 			wantSkew, wantUnknown := skew, unknown

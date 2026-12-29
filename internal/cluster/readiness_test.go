@@ -146,7 +146,7 @@ func TestReadinessAgainstRealRaft(t *testing.T) {
 	srv := startAgentControlPlaneServer(t, server, apiListener)
 	defer srv.Close()
 	agent, cleanupAgent := newTestAgentWithRole(t, "wkr-ready", config.NodeRoleWorker,
-		[]string{server.gossip.ml.LocalNode().Address()})
+		[]string{server.gossip.selfGossipAddr})
 	defer cleanupAgent()
 	waitForGossipMember(t, server, "wkr-ready", 10*time.Second)
 

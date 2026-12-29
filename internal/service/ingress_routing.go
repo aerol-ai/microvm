@@ -149,6 +149,13 @@ func (s *Service) StartIngressProxyRouting(ctx context.Context, opts IngressRout
 	if _, err := s.caddy.RefreshStaticSandboxRoute(ctx, opts.Static); err != nil {
 		return nil, fmt.Errorf("bring the owner's static route up to date before the route responder starts: %w", err)
 	}
+	// The same for the tls-mux routes, on a node that commit gives them
+	// (#2080). Before, they kept the older form until commit.
+	if s.cfg.EnableCluster && s.servesClusterIngress() {
+		if _, err := s.caddy.RefreshStaticIngressRoutes(ctx, opts.Static); err != nil {
+			return nil, fmt.Errorf("bring the tls-mux static routes up to date before the route responder starts: %w", err)
+		}
+	}
 
 	rctx, cancel := context.WithCancel(ctx)
 	r := &IngressRouting{

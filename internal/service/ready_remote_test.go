@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,6 +50,7 @@ func TestServiceReadyRemote(t *testing.T) {
 		role       string
 		build      func(now time.Time) remoteLinkCluster
 		grace      time.Duration
+		emptyRoot  bool // SB_GATEWAY_ROOT_FILE is set, and its mount is empty (#2467)
 		wantErr    string
 		wantProbes int32
 	}{
@@ -140,6 +143,17 @@ func TestServiceReadyRemote(t *testing.T) {
 				return remoteLinkCluster{link: cluster.CellLink{LastContact: now.Add(-time.Hour), LinkedPeers: 1},
 					linkOK: true, feedRunning: true, feedLoaded: true}
 			}},
+		// #2467: a new cell's worker is not ready before it pins the
+		// gateways' root; a gateway does not wait for it.
+		{name: "worker whose root mount is empty", role: config.NodeRoleWorker, emptyRoot: true,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{Up: true, LastContact: now}, linkOK: true}
+			},
+			wantErr: "this worker pins no gateway root yet"},
+		{name: "gateway whose root mount is empty", role: config.NodeRoleIngress, emptyRoot: true,
+			build: func(now time.Time) remoteLinkCluster {
+				return remoteLinkCluster{link: cluster.CellLink{Up: true, LastContact: now}, linkOK: true}
+			}},
 		{name: "flat gateway with a lone lost link", flat: true, role: config.NodeRoleIngress, wantProbes: 1,
 			build: func(now time.Time) remoteLinkCluster {
 				return remoteLinkCluster{contact: cluster.ControlPlaneContact{Member: true, Last: now},
@@ -152,6 +166,12 @@ func TestServiceReadyRemote(t *testing.T) {
 			svc.cfg.ClusterOrchestratorRemote = !tc.flat
 			svc.cfg.NodeRole = tc.role
 			svc.cfg.ReadyLeaderGrace = tc.grace
+			if tc.emptyRoot {
+				svc.cfg.GatewayRootFile = filepath.Join(t.TempDir(), "roots")
+				if err := os.WriteFile(svc.cfg.GatewayRootFile, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			c := tc.build(time.Now())
 			c.Noop = noop()
 			c.probes = new(atomic.Int32)

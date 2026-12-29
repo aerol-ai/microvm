@@ -16,6 +16,7 @@ import (
 	"time"
 
 	wasmpool "github.com/aerol-ai/microvm/internal/pool/wasm"
+	"github.com/aerol-ai/microvm/internal/rootpolicy"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/hostproc"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -510,6 +511,201 @@ func TestAdoptionMakesNoCacheUntilARespawn(t *testing.T) {
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("the crash was never respawned")
+			}
+		})
+	}
+}
+
+// TestAdoptionStopsRetireTheSocketFolder (#2422): a worker boot adoption
+// stops itself, not through the supervisor, has the spill folder named for
+// its socket retired after its stop file is read, as Supervisor.Stop does:
+// removed when it holds no records, renamed for the drain when it does. A
+// sandbox's own folder stays (the sandbox may start again), and so does
+// the folder a process only names (it is the real host's).
+func TestAdoptionStopsRetireTheSocketFolder(t *testing.T) {
+	records := []byte(`{"kind":"egress"}` + "\n")
+	slotSock := func(d *Driver) string { return warmSlotSocket(d, "pool-00000000000000a2") }
+	hostSock := func(d *Driver) string { return d.residentSocketPath(residentBucketID("", "dig", 128), 0) }
+	leftover := func(t *testing.T, d *Driver, _ *adoptingSupervisor, sock string) {
+		d.pendingWorkers = map[string]worker.FoundWorker{sock: {PID: 12, Socket: sock, Proc: &heldProc{pid: 12}}}
+		if n := d.FinishAdoption(); n != 1 {
+			t.Fatalf("FinishAdoption stopped %d", n)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		sock func(d *Driver) string
+		// run stops the worker found on sock.
+		run func(t *testing.T, d *Driver, res *adoptingSupervisor, sock string)
+		// own is the folder of the run's sandbox, with records: "" for none.
+		own string
+		// withRecords puts a segment in the socket's folder.
+		withRecords bool
+		// kept: the socket's folder must stay as it was.
+		kept bool
+	}{
+		{name: "a leftover warm slot with no records", sock: slotSock, run: leftover},
+		{name: "a leftover warm slot with records left", sock: slotSock, run: leftover, withRecords: true},
+		{name: "a leftover on a sandbox's own socket", sock: func(d *Driver) string { return d.workerSocketPath("sb-3") }, run: leftover, own: "sb-sb-3"},
+		{
+			name: "a warm slot the supervisor will not take", sock: slotSock, own: "sb-sb-2", withRecords: true,
+			run: func(t *testing.T, d *Driver, _ *adoptingSupervisor, sock string) {
+				d.pendingWorkers = map[string]worker.FoundWorker{sock: {PID: 8, Socket: sock, Proc: &heldProc{pid: 8}}}
+				d.supervisor.(*adoptingSupervisor).refuse = true
+				if d.claimWorker(context.Background(), "sb-2", instanceRecord{SandboxID: "sb-2", Socket: sock, WorkerKey: "pool-00000000000000a2", WarmPool: true}) {
+					t.Fatal("a refused worker was claimed")
+				}
+			},
+		},
+		{
+			name: "a refused resident host with records left", sock: hostSock, withRecords: true,
+			run: func(t *testing.T, d *Driver, res *adoptingSupervisor, sock string) {
+				res.refuse = true
+				withFound(t, []worker.FoundWorker{{PID: 9, Resident: true, Socket: sock, Proc: &heldProc{pid: 9}}}, nil)
+				if r := d.AdoptWorkers(context.Background()); r.Stopped != 1 {
+					t.Fatalf("AdoptWorkers = %+v", r)
+				}
+			},
+		},
+		{
+			name: "a process naming a resident host's socket it does not listen on", sock: hostSock, withRecords: true, kept: true,
+			run: func(t *testing.T, d *Driver, _ *adoptingSupervisor, sock string) {
+				withFound(t, []worker.FoundWorker{{PID: 9, Claimed: sock, Proc: &heldProc{pid: 9}}}, nil)
+				if r := d.AdoptWorkers(context.Background()); r.Stopped != 1 {
+					t.Fatalf("AdoptWorkers = %+v", r)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spill := t.TempDir()
+			t.Setenv("SB_AUDIT_SPILL_DIR", spill)
+			stopsKilling(t, true)
+			d, _, res, _ := adoptDriver(t, true)
+			write := func(label string, segment bool) {
+				t.Helper()
+				dir := filepath.Join(spill, label)
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, auditlog.LockFileName), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if segment {
+					if err := os.WriteFile(filepath.Join(dir, auditlog.SpillFileName), records, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			sock := tc.sock(d)
+			label := worker.SpillLabel(context.Background(), sock)
+			write(label, tc.withRecords)
+			if tc.own != "" {
+				write(tc.own, true)
+			}
+			tc.run(t, d, res, sock)
+			dir, retired := filepath.Join(spill, label), filepath.Join(spill, auditlog.WorkerSpillRetiredPrefix+label)
+			_, dirErr := os.Lstat(dir)
+			_, retiredErr := os.Lstat(retired)
+			switch {
+			case tc.kept:
+				if dirErr != nil || retiredErr == nil {
+					t.Fatalf("the folder the process only names was touched: %v, retired %v", dirErr, retiredErr)
+				}
+			case tc.withRecords:
+				got, err := os.ReadFile(filepath.Join(retired, auditlog.SpillFileName))
+				if !errors.Is(dirErr, fs.ErrNotExist) || err != nil || !bytes.Equal(got, records) {
+					t.Fatalf("the folder with records was not retired for the drain: folder %v, retired %q (%v)", dirErr, got, err)
+				}
+			default:
+				if !errors.Is(dirErr, fs.ErrNotExist) || !errors.Is(retiredErr, fs.ErrNotExist) {
+					t.Fatalf("the folder is still there: %v, retired %v", dirErr, retiredErr)
+				}
+			}
+			if tc.own != "" {
+				if got, err := os.ReadFile(filepath.Join(spill, tc.own, auditlog.SpillFileName)); err != nil || !bytes.Equal(got, records) {
+					t.Fatalf("the sandbox's own folder %s was touched: %q (%v)", tc.own, got, err)
+				}
+			}
+		})
+	}
+}
+
+// TestAdoptedWarmSlotRespawnsWithItsSlotCache (#2422): a warm slot a
+// sandbox took, adopted at boot, is respawned after a crash with the
+// compile cache the pool gave it (SlotCompileCache, keyed by the slot's
+// folder), in privilege mode single and split. In split the slot's socket
+// is the helper's, not in its folder, so the folder comes from the record.
+// Adoption makes no cache; the respawn does.
+func TestAdoptedWarmSlotRespawnsWithItsSlotCache(t *testing.T) {
+	const digest = "deadbeef00112233"
+	for _, tc := range []struct {
+		name  string
+		split bool
+	}{
+		{name: "single"},
+		{name: "split", split: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var d *Driver
+			if tc.split {
+				d, _, _, _ = splitDriver(t)
+			} else {
+				d, _, _, _ = adoptDriver(t, false)
+			}
+			d.cfg.CompileCacheDir = t.TempDir()
+			slot := wasmpool.NewSlotID()
+			slotDir := wasmpool.SlotDirIn(d.cfg.RunDir, digest, slot)
+			if err := os.MkdirAll(slotDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			sock := filepath.Join(slotDir, "worker.sock")
+			if tc.split {
+				sock = d.helperSocket(rootpolicy.HostWasmWorker, slot)
+			}
+			rec := instanceRecord{SandboxID: "sb-a", Socket: sock, WorkerKey: slot, WarmPool: true, ModuleDigest: digest}
+			if !d.recordRoutesValid("sb-a", rec, false) {
+				t.Fatalf("the slot's record %+v does not route", rec)
+			}
+			start := d.adoptedStartCtx(context.Background(), &models.Sandbox{ID: "sb-a", OwnerRef: "acme"}, rec, false)
+			slots := filepath.Join(d.cfg.CompileCacheDir, slotCachesName)
+			if _, err := os.Lstat(slots); !errors.Is(err, fs.ErrNotExist) || worker.CompileCacheOf(start) != "" {
+				t.Fatalf("adoption made the slot's cache (%v, %q)", err, worker.CompileCacheOf(start))
+			}
+			if got, want := worker.SpillLabel(start, sock), worker.SpillLabel(context.Background(), sock); got != want || worker.KeepsRoot(start) {
+				t.Fatalf("spill folder %q root %v, want %q and confined", got, worker.KeepsRoot(start), want)
+			}
+			caches := make(chan string, 4)
+			spawn := func(ctx context.Context, _ string) (*exec.Cmd, error) {
+				caches <- worker.CompileCacheOf(ctx)
+				return exec.CommandContext(ctx, "sleep", "10"), nil
+			}
+			sup := worker.NewSupervisor(spawn)
+			proc := &crashProc{done: make(chan struct{})}
+			if !sup.Adopt(start, "k", filepath.Join(t.TempDir(), "w.sock"), proc) {
+				t.Fatal("Adopt refused")
+			}
+			t.Cleanup(func() { _ = sup.Stop("k") })
+			close(proc.done)
+			var respawned string
+			select {
+			case respawned = <-caches:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the crash was never respawned")
+			}
+			// The cache the pool gives the slot when it warms it, asked of
+			// the pool's own spawner.
+			warm := wasmpool.NewSupervisorSpawner(worker.NewSupervisor(func(ctx context.Context, _ string) (*exec.Cmd, error) {
+				caches <- worker.CompileCacheOf(ctx)
+				return nil, errors.New("not started (test)")
+			}))
+			warm.CompileCache = d.SlotCompileCache
+			if err := warm.Warm(wasmpool.WithSlotDir(context.Background(), slotDir), slot, sock, "m.wasm", 0); err == nil {
+				t.Fatal("the warm started a worker")
+			}
+			warmed := <-caches
+			if warmed == "" || respawned != warmed {
+				t.Fatalf("respawned with the cache %q, the pool warmed the slot with %q", respawned, warmed)
 			}
 		})
 	}

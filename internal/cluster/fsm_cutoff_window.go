@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"expvar"
 	"fmt"
+	"math"
+	"math/bits"
 	"strings"
 	"sync/atomic"
 )
@@ -65,6 +67,13 @@ var (
 	cutoffTombstonesGauge  = expvar.NewMap("aerolvm_cutoff_tombstones")
 	cutoffTombstonesExact  = new(expvar.Int)
 	cutoffTombstonesFilter = new(expvar.Int)
+	// cutoffFilterFalsePositivePPM is
+	// aerolvm_cutoff_filter_false_positive_ppm: the filter's false-positive
+	// rate, in parts per million, from its fill (#2111). The filter never
+	// grows, so a long window under heavy churn fills it, and each false
+	// positive holds one cut-off copy for an admin. Every server of the cell
+	// applies the same deletes, so every server reports the same value.
+	cutoffFilterFalsePositivePPM = expvar.NewInt("aerolvm_cutoff_filter_false_positive_ppm")
 	// cutoffWindowCloses is aerolvm_cutoff_window_closes_total{key=no_cut|after_cut},
 	// counted on the leader that proposed the close.
 	cutoffWindowCloses = expvar.NewMap("aerolvm_cutoff_window_closes_total")
@@ -105,10 +114,13 @@ type cutoffWindow struct {
 
 // cutoffFilter is the tombstones past the exact set. shared marks bits a
 // snapshot still reads; the next add copies them first. It is atomic
-// because Snapshot sets it under the read lock.
+// because Snapshot sets it under the read lock. set is how many bits are
+// set: derived from bits (never in a snapshot), so the fill gauge reads one
+// number after each add.
 type cutoffFilter struct {
 	bits   []uint64
 	count  int64
+	set    int64
 	shared atomic.Bool
 }
 
@@ -132,9 +144,32 @@ func (fl *cutoffFilter) add(id string) {
 	h1, h2 := cutoffFilterHash(id)
 	for i := uint64(0); i < cutoffFilterHashes; i++ {
 		bit := (h1 + i*h2) & (cutoffFilterBits - 1)
-		fl.bits[bit/64] |= 1 << (bit % 64)
+		if mask := uint64(1) << (bit % 64); fl.bits[bit/64]&mask == 0 {
+			fl.bits[bit/64] |= mask
+			fl.set++
+		}
 	}
 	fl.count++
+}
+
+// countSet counts the bits set, for a filter loaded from a snapshot.
+func (fl *cutoffFilter) countSet() {
+	fl.set = 0
+	for _, word := range fl.bits {
+		fl.set += int64(bits.OnesCount64(word))
+	}
+}
+
+// falsePositivePPM is the chance that an id not in the filter matches, in
+// parts per million: each of the 7 probes lands on a set bit, so
+// (set/bits)^7. It reads 10,000 (1 %) at about 7 million ids, the fill the
+// SandboxdCutoffTombstoneFilterFilling alert fires at.
+func (fl *cutoffFilter) falsePositivePPM() int64 {
+	if len(fl.bits) == 0 {
+		return 0
+	}
+	fill := float64(fl.set) / float64(len(fl.bits)*64)
+	return int64(math.Round(math.Pow(fill, cutoffFilterHashes) * 1e6))
 }
 
 func (fl *cutoffFilter) has(id string) bool {
@@ -305,11 +340,12 @@ func (f *placementFSM) setCutoffWindowGaugesLocked() {
 	cutoffWindowSawCut.Set(sawCut)
 	cutoffWindowNoCut.Set(noCut)
 	cutoffTombstonesExact.Set(int64(len(w.tombstones)))
-	var filtered int64
+	var filtered, falsePositives int64
 	if w.filter != nil {
-		filtered = w.filter.count
+		filtered, falsePositives = w.filter.count, w.filter.falsePositivePPM()
 	}
 	cutoffTombstonesFilter.Set(filtered)
+	cutoffFilterFalsePositivePPM.Set(falsePositives)
 }
 
 // setCutoffWindow writes one window change on the leader and counts a
@@ -380,6 +416,7 @@ func (f *placementFSM) restoreCutoffWindowLocked(s cutoffWindowSnapshot) {
 				w.filter.bits[i] = ^uint64(0)
 			}
 		}
+		w.filter.countSet()
 	}
 	f.cutoff.window = w
 }

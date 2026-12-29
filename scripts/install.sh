@@ -92,6 +92,18 @@ FIRECRACKER_KERNEL_PATH="/var/lib/sandboxd/firecracker/vmlinux"
 FIRECRACKER_BINARY_PATH_FLAG=""
 FIRECRACKER_JAILER_PATH_FLAG=""
 FIRECRACKER_KERNEL_PATH_FLAG=""
+# --firecracker-template-rotation-interval and --firecracker-template-max-age
+# (SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL, SB_FIRECRACKER_TEMPLATE_MAX_AGE):
+# how often sandboxd looks for templates older than the max age, and that
+# age. It saves such a template's snapshot again, so a kernel or Firecracker
+# upgrade reaches it. Empty is sandboxd's default, 0: no rotation. A node's
+# first Firecracker install gets the two values below unless given others
+# (resolve_template_rotation, #148); a node that ran Firecracker before keeps
+# what it has, so an upgrade starts no rebuilds.
+FIRECRACKER_TEMPLATE_ROTATION_INTERVAL=""
+FIRECRACKER_TEMPLATE_MAX_AGE=""
+NEW_NODE_TEMPLATE_ROTATION_INTERVAL="24h"
+NEW_NODE_TEMPLATE_MAX_AGE="720h"
 FIRECRACKER_TEMPLATES_DIR="/var/lib/sandboxd/firecracker/templates"
 JAILER_CHROOT_BASE="/srv/jailer"
 # The V8 jail's chroot base (--with-isolate; SB_ISOLATE_JAIL_CHROOT_BASE).
@@ -169,9 +181,11 @@ MIRROR_LATEST_TAG=""
 
 # Shared Caddy cert storage (S3). All default empty / off; the feature is
 # off unless --caddy-storage-s3 is passed. When enabled, every node points
-# at the same S3 bucket so exactly one node holds the ACME lock and the
-# rest read the cert from S3 — sidesteps Let's Encrypt rate limits at 10+
-# ingress nodes. See setup/multi-node-cert-sharing.md.
+# at the same S3 bucket. A node checks it before it orders a cert and uses
+# a valid one it finds there, which keeps 10+ ingress nodes under Let's
+# Encrypt rate limits. There is no lock between nodes (certmagic-s3's Lock
+# does nothing), so nodes that start together can each order one. See
+# setup/multi-node-cert-sharing.md.
 CADDY_STORAGE_S3="false"
 CADDY_STORAGE_S3_BUCKET=""
 CADDY_STORAGE_S3_REGION=""
@@ -751,6 +765,19 @@ Options:
                                path. Written to sandboxd.env as
                                SB_FIRECRACKER_BINARY, SB_JAILER_BINARY and
                                SB_FIRECRACKER_KERNEL.
+  --firecracker-template-rotation-interval <duration>
+  --firecracker-template-max-age <duration>
+                               How often sandboxd looks for Firecracker
+                               templates older than the max age, and that
+                               age (Go durations, such as 24h and 720h). It
+                               saves such a template's snapshot again. A
+                               node's first --with-firecracker run gets 24h
+                               and 720h (30 days); a node that ran
+                               Firecracker before keeps what it has (none:
+                               no rotation). 0 turns rotation off. Written
+                               to sandboxd.env as
+                               SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL
+                               and SB_FIRECRACKER_TEMPLATE_MAX_AGE.
   --with-nvidia-gpu            Install nvidia-container-toolkit and register
                                the nvidia OCI runtime in daemon.json. Requires
                                NVIDIA drivers already installed on the host
@@ -771,8 +798,11 @@ Options:
                                case the dashboard falls back to the
                                hostname-derived node_id.
   --caddy-storage-s3           Enable S3-backed shared Caddy cert storage.
-                               One node issues + renews the wildcard cert
-                               via DNS-01; every node reads it from S3.
+                               Every node keeps its certs in one S3 bucket
+                               and uses a valid cert it finds there before
+                               it orders one. There is no lock: nodes that
+                               start together can each order one. Start one
+                               node first on a new cluster.
                                Requires --domain and --dns-provider.
                                Off by default; each node issues its own
                                cert when off (fine up to a handful of
@@ -1379,6 +1409,8 @@ NODE_SETTINGS=(
 	FIRECRACKER_BINARY_PATH_FLAG:--firecracker-binary-path:string
 	FIRECRACKER_JAILER_PATH_FLAG:--firecracker-jailer-path:string
 	FIRECRACKER_KERNEL_PATH_FLAG:--firecracker-kernel-path:string
+	FIRECRACKER_TEMPLATE_ROTATION_INTERVAL:--firecracker-template-rotation-interval:string
+	FIRECRACKER_TEMPLATE_MAX_AGE:--firecracker-template-max-age:string
 	WITH_NVIDIA_GPU:--with-nvidia-gpu:bool
 	WITH_AMD_GPU:--with-amd-gpu:bool
 	CADDY_STORAGE_S3:--caddy-storage-s3:bool
@@ -1517,6 +1549,8 @@ migrate_node_settings() {
 	[[ -z "$v" || "$v" == "$JAILER_BIN" ]] || saved_setting firecracker_jailer_path "$v"
 	v="$(env_file_value "$env" SB_FIRECRACKER_KERNEL)"
 	[[ -z "$v" || "$v" == "$FIRECRACKER_KERNEL_PATH" || "$v" == "$SPLIT_FIRECRACKER_KERNEL_PATH" ]] || saved_setting firecracker_kernel_path "$v"
+	saved_setting firecracker_template_rotation_interval "$(env_file_value "$env" SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL)"
+	saved_setting firecracker_template_max_age "$(env_file_value "$env" SB_FIRECRACKER_TEMPLATE_MAX_AGE)"
 	[[ "$(env_file_value "$env" SB_ENABLE_ISOLATE)" == "true" ]] && saved_setting with_isolate true
 	saved_setting workerd_path "$(env_file_value "$env" SB_ISOLATE_WORKERD_PATH)"
 	[[ "$(env_file_value "$env" SB_CONTAINER_ENGINE)" == "containerd" ]] && saved_setting with_containerd_engine true
@@ -1808,6 +1842,39 @@ check_firecracker_paths() {
 		echo "--firecracker-binary-path, --firecracker-jailer-path and --firecracker-kernel-path must name three different files" >&2
 		exit 1
 	fi
+}
+
+# resolve_template_rotation checks --firecracker-template-rotation-interval
+# and --firecracker-template-max-age, and gives a node that runs Firecracker
+# for the first time the new-node values for any it was not given (#148).
+# "For the first time" is this run turning Firecracker on where no earlier
+# run did: a new node, or one that adds it. Such a node has no templates
+# yet, so rotation starts no rebuilds. A node that ran Firecracker before
+# keeps what it has, saved or not (no value is sandboxd's 0, no rotation),
+# so an upgrade or a re-run never turns rotation on. A Terraform node gets
+# them too, and Terraform's own values, in cluster.env, which systemd loads
+# after sandboxd.env, win over them. Unlike the paths above, a saved value
+# is kept while Firecracker is off: a node that turns it off and on again
+# gets back the answer it had.
+resolve_template_rotation() {
+	local spec flag var value
+	for spec in --firecracker-template-rotation-interval:FIRECRACKER_TEMPLATE_ROTATION_INTERVAL:NEW_NODE_TEMPLATE_ROTATION_INTERVAL \
+		--firecracker-template-max-age:FIRECRACKER_TEMPLATE_MAX_AGE:NEW_NODE_TEMPLATE_MAX_AGE; do
+		IFS=: read -r flag var value <<<"$spec"
+		if flag_given "$flag" && [[ "$WITH_FIRECRACKER" != "true" ]]; then
+			echo "$flag goes with --with-firecracker" >&2
+			exit 1
+		fi
+		if [[ -z "${!var}" && "$WITH_FIRECRACKER" == "true" && "${NODE_JSON_with_firecracker:-}" != "true" ]]; then
+			printf -v "$var" '%s' "${!value}"
+		fi
+		# sandboxd reads a value it cannot parse as 0 and says nothing, so a
+		# typo would leave rotation off unnoticed. Go durations, no sign.
+		if [[ -n "${!var}" && ! "${!var}" =~ ^(0|([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+)$ ]]; then
+			echo "$flag must be a duration such as 24h, 720h or 90m, or 0 to turn rotation off (got '${!var}')" >&2
+			exit 1
+		fi
+	done
 }
 
 # check_firecracker_switch_back refuses a given kernel path on a run that
@@ -2263,6 +2330,14 @@ while [[ $# -gt 0 ]]; do
 			FIRECRACKER_KERNEL_PATH_FLAG="$2"
 			shift 2
 			;;
+		--firecracker-template-rotation-interval)
+			FIRECRACKER_TEMPLATE_ROTATION_INTERVAL="$2"
+			shift 2
+			;;
+		--firecracker-template-max-age)
+			FIRECRACKER_TEMPLATE_MAX_AGE="$2"
+			shift 2
+			;;
 		--ingress-proxy-routing)
 			INGRESS_PROXY_ROUTING="true"
 			shift
@@ -2440,6 +2515,7 @@ case "$DOWNLOAD_MIRROR" in
 esac
 resolve_privilege_mode
 check_firecracker_paths
+resolve_template_rotation
 check_privilege_mode
 check_privilege_mode_change
 check_firecracker_switch_back
@@ -3026,9 +3102,9 @@ install_custom_caddy() {
 		download_url="${download_url}&p=github.com/caddy-dns/${provider}"
 	fi
 	# Shared cert storage adds the certmagic-s3 plugin so multiple ingress
-	# nodes can pool ACME issuance via a single S3 object set. The plugin
-	# handles distributed locking via S3 conditional writes — no
-	# orchestration code lives in install.sh.
+	# nodes share one S3 object set and reuse the certs in it. The plugin
+	# does not lock (its Lock does nothing), and no orchestration code lives
+	# in install.sh.
 	if [[ "$CADDY_STORAGE_S3" == "true" ]]; then
 		download_url="${download_url}&p=${CADDY_STORAGE_S3_MODULE}"
 	fi
@@ -3369,9 +3445,9 @@ EOF
 	#     through DNS), so handing :443 to caddy-l4 is safe.
 	#
 	# Shared cert storage: when --caddy-storage-s3 is set, we inject a
-	# `storage s3` directive so every node points at the same bucket.
-	# certmagic-s3 holds a distributed lock during ACME, so exactly one
-	# node issues / renews the wildcard while the others read from S3.
+	# `storage s3` directive so every node points at the same bucket. A node
+	# that finds a valid cert there uses it instead of ordering one.
+	# certmagic-s3 takes no lock, so two nodes can still both order.
 	# Optional lines (host, access_id/secret_key) are emitted only when
 	# the operator supplied a value — empty strings would otherwise
 	# override the AWS default credential chain / endpoint.
@@ -5040,6 +5116,9 @@ firecracker_environment() {
 	echo "SB_ENABLE_FIRECRACKER=true"
 	echo "SB_JAILER_UID=$uid"
 	echo "SB_JAILER_GID=$gid"
+	# Unset is sandboxd's default, no rotation (resolve_template_rotation).
+	[[ -z "${FIRECRACKER_TEMPLATE_ROTATION_INTERVAL:-}" ]] || echo "SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL=$FIRECRACKER_TEMPLATE_ROTATION_INTERVAL"
+	[[ -z "${FIRECRACKER_TEMPLATE_MAX_AGE:-}" ]] || echo "SB_FIRECRACKER_TEMPLATE_MAX_AGE=$FIRECRACKER_TEMPLATE_MAX_AGE"
 	if [[ "${PRIVILEGE_MODE:-single}" != "split" ]]; then
 		# A path given with --firecracker-*-path: sandboxd, and the upgrader
 		# that replaces the files (nodeupgrade.ResolvePaths), read it here.
