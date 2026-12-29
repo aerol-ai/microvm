@@ -1,6 +1,6 @@
 ---
 title: Back up and recover
-description: Save each server node's records to one file, put a node back from that file, and bring a cluster back after most server nodes died.
+description: Save each server node's records to one file, put a node back from that file, and bring a cluster back after most or all server nodes died.
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -15,6 +15,7 @@ The server nodes keep the cluster's records: which nodes are in the cluster, and
 - Put a node back from that file.
 - Replace one dead server node.
 - Bring the cluster back after most server nodes died.
+- Start the cluster again from a backup when every server node is gone.
 
 ## What to back up
 
@@ -44,10 +45,11 @@ Back up every day, and before every upgrade. Keep copies on another machine. A b
 
 ## Put a node back from a backup
 
-Use a restore in two cases only:
+Use a restore in three cases only:
 
 - **A one-server install** lost its disk, or its records broke.
 - **The chosen survivor**, before you run `recover-quorum` below, if its own records broke.
+- **Every server node is gone**, with its disk. Then you start the cluster again on a new machine, from one server node's backup. See [Every server node is gone](#every-server-node-is-gone).
 
 In a cluster that still works, do not restore a server node from a backup. Its old records would disagree with the other voters. [Replace it](#one-server-node-died) instead.
 
@@ -58,7 +60,7 @@ sudo sandboxd restore --input /var/backups/aerolvm-node-1-2026-11-10.tar.gz --fo
 
 `restore` checks the whole file before it changes anything. It moves the node's database and cluster records aside, with `.pre-restore-` and the time in their names. It never deletes them. Your settings in `/etc/sandboxd` are replaced by the backup's. `--start` starts `sandboxd` again, and waits until it answers.
 
-Restore a backup only on the node it came from. A backup holds that node's name, keys and cluster records.
+A backup holds one node's name, keys and cluster records. Restore it only as that same node, never to make another node. To start the cluster on a new machine when every server node is gone, use `--bootstrap`, [below](#every-server-node-is-gone).
 
 ## One server node died
 
@@ -139,6 +141,45 @@ systemctl list-timers sandboxd-healthcheck.timer
 ### Step 4: Replace the dead nodes
 
 On your computer, remove each dead node with `aerolvm delete node <name> --force`. Then add new server or mixed nodes until you have 3 voters again. See [Add and remove nodes](/cluster/nodes/#add-a-node).
+
+## Every server node is gone
+
+If every server node is gone with its disk, `recover-quorum` has no survivor to work with. Start the cluster again from one server node's backup instead. Use the newest backup you have.
+
+You need a new machine with AerolVM installed, but with `sandboxd` never started. The installer's `--no-start` leaves it stopped. A node that has started once has records of its own, and the restore refuses its disk (`TargetNotEmpty`).
+
+```bash title="On the new machine"
+sudo sandboxd restore --bootstrap \
+  --input /var/backups/aerolvm-node-1-2026-11-10.tar.gz \
+  --sha256 <the file's SHA-256> \
+  --cluster-id <your cluster ID> \
+  --node-id node-1 \
+  --advertise <the new machine's address>
+```
+
+- `--sha256` is the backup file's SHA-256. Take it with `sha256sum` where you keep your backups, before you copy the file. A file damaged on the way is then refused.
+- `--cluster-id` is the cluster ID that `sandboxd init` printed when you [made the cluster](/cluster/create/). Copy it whole: it starts with `sha256:`. A backup of another cluster is refused.
+- `--node-id` is the name of the node the backup came from.
+- `--advertise` is the new machine's address: a host name or an IP, with no port. Leave it out only if the new machine has the old node's address.
+
+It checks everything before it writes anything. A refusal exits with status 3 and leaves the disk as it was. Its last line names the cause, as `sandboxd restore: refused (<Refusal>): <why>`. Then it restores the backup and makes this node the only voter. Start `sandboxd`:
+
+```bash title="On the new machine"
+sudo systemctl start sandboxd
+```
+
+The node leads the cluster alone, with the records from the backup. Then add new server or mixed nodes until you have 3 voters again. See [Add and remove nodes](/cluster/nodes/#add-a-node).
+
+The new node contacts no worker by itself. A running worker looks for the servers only at addresses it already has: its `SB_BOOTSTRAP_PEERS` and the servers it saw last. So if the new machine has a new address, set `SB_BOOTSTRAP_PEERS` in each worker's `/etc/sandboxd/cluster.env` to the new machine's gossip address (`<address>:7001`). Then run `sudo systemctl restart sandboxd` on each worker, one at a time. Its sandboxes keep running.
+
+On Kubernetes, the operator runs this restore for you. Set [`cluster.servers.restoreFrom`](/kubernetes/values/#cluster) when you make the new cluster.
+
+<Aside type="caution" title="The cluster goes back to the time of the backup">
+- API tokens, join tokens and nodes you removed after the backup work again. Remove them again.
+- Sandboxes made after the backup are not in the restored records. A `--bootstrap` restore always gives the cluster a new generation. Each worker then holds every sandbox it runs: nothing stops, moves or deletes it on the cluster's word. Most holds end by themselves within minutes. The rest wait for a person: after an hour the `SandboxdRestoreHoldsWaiting` alert fires, and you decide on each one with `aerolvm unplaced list`, then `keep` or `delete`. See [Restore holds waiting](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting). Only a worker on a build from before cell generations still destroys the ones older than about an hour.
+
+The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/backup-restore.md#start-a-new-cell-from-server-0s-backup) has the details: each refusal, Kubernetes, and both points above.
+</Aside>
 
 ## Practice it
 

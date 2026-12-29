@@ -746,7 +746,9 @@ prints <kind> "<name>" deleted. One that is already gone counts as deleted
              a new node. Drain it first; deleting a live node that still
              owns sandboxes needs --force. With --force, a node the
              cluster has no record of is denied too, such as one deleted
-             after the backup a restore came from. Needs an admin.
+             after the backup a restore came from. Its line then says
+             "denied: the cluster had no record of it", so a typo shows.
+             Needs an admin.
 
 Examples:
   aerolvm delete sb build-box

@@ -66,8 +66,12 @@ type NodeDeleteResult struct {
 	// AlreadyDeleted: a deny record already existed, so this call only
 	// finished whatever an earlier one left undone.
 	AlreadyDeleted bool `json:"already_deleted,omitempty"`
-	Reassigned     int  `json:"reassigned"`
-	Orphaned       int  `json:"orphaned"`
+	// NoRecord: the cluster had no trace of the node, so this delete wrote
+	// only its deny (#2650). The CLI says so: a typo in a forced delete
+	// denies an ID no node uses, and a person should see that.
+	NoRecord   bool `json:"no_record,omitempty"`
+	Reassigned int  `json:"reassigned"`
+	Orphaned   int  `json:"orphaned"`
 }
 
 // NodeDetail answers GET /v1/cluster/nodes/{id}: the member record plus the
@@ -152,6 +156,7 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 	denied := c.fsm.isNodeDenied(nodeID)
 	owned := c.fsm.ownedCount(nodeID)
 	recordRole, recorded := c.recordedNode(nodeID)
+	noRecord := false
 	if !known && !denied && owned == 0 && !c.fsm.isNodeDrained(nodeID) && !recorded {
 		if !c.PlacementViewCaughtUp() {
 			// A server that just started and has not applied the log yet
@@ -182,6 +187,7 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 		// certificates refused (admitKeyLocked). Every caller of a forced
 		// delete reads this 200 as it read the 404: done (the operator's
 		// DeleteNode, `sandboxd reset`, `aerolvm delete node --force`).
+		noRecord = true
 	}
 	if !denied && !force && member.Alive {
 		// An empty live node may still have creates on their way to it:
@@ -240,7 +246,7 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 		"already_deleted", !deny.Changed, "reassigned", reassigned, "orphaned", orphaned, "force", force)
 	return NodeDeleteResult{
 		NodeID: nodeID, Role: deny.Record.Role, Denied: true, AlreadyDeleted: !deny.Changed,
-		Reassigned: reassigned, Orphaned: orphaned,
+		NoRecord: noRecord && deny.Changed, Reassigned: reassigned, Orphaned: orphaned,
 	}, nil
 }
 

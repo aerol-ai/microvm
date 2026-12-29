@@ -41,6 +41,9 @@ type Cluster struct {
 	raft   *raftNode
 	gossip *gossipNode
 
+	// backupMu lets one online backup run at a time (BackupRaft).
+	backupMu sync.Mutex
+
 	// reserveSlots bounds the reservations this leader applies at once
 	// (cfg.ClusterReserveApplyLimit, F28); made on first use.
 	reserveSlotsOnce sync.Once
