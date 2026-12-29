@@ -598,9 +598,11 @@ func TestRequestTemplateRebuild_UnhealthyIsNoopReturnsRow(t *testing.T) {
 
 // TestRequestTemplateRebuild_RejectsNonRebuildableStates pins the
 // 412 contract: states where rebuild is unsafe (build in flight) or
-// unsupported (ready_no_snapshot — needs source-image access; failed —
-// needs delete+recreate) must surface ErrTemplateNotRebuildable so
-// the operator's tooling can distinguish them from 404.
+// unsupported (failed — needs delete+recreate; ready_no_snapshot on this
+// harness, which has SB_FIRECRACKER_SNAPSHOT_ENABLED off — see
+// template_rebuild_no_snapshot_test.go for it with snapshots on) must
+// surface ErrTemplateNotRebuildable so the operator's tooling can
+// distinguish them from 404.
 func TestRequestTemplateRebuild_RejectsNonRebuildableStates(t *testing.T) {
 	for _, status := range []models.TemplateStatus{
 		models.TemplateStatusPending,
