@@ -24,7 +24,11 @@ import (
 //
 // no_new_privs is a thread attribute: set here on the calling thread, it
 // reaches the others through InstallSeccomp's TSYNC, which the kernel makes
-// carry it. Both callers always install a filter.
+// carry it. So a caller locks its OS thread (runtime.LockOSThread) before
+// this and keeps it through InstallSeccomp, or through its exec when it
+// installs no filter. A goroutine the scheduler moves in between loads the
+// filter from a thread without no_new_privs, and the kernel refuses it
+// (#2374).
 //
 // Not dumpable: another process of the same uid (another tenant's worker)
 // may then neither ptrace this one nor read its /proc/<pid>/mem or environ.
