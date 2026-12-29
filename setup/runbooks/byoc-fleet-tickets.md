@@ -366,7 +366,7 @@ A cell made from Aerol's console starts with no credential from the
 customer's admin. The console gives a one-time enrollment token, and the
 operator trades it for the credential at Aerol's enrollment service
 (`cluster.orchestrator.remote.enrollmentTokenSecret`; see
-[Enroll a cell from Aerol's console](../../docs/src/content/docs/kubernetes/security.mdx)).
+[Enroll a cell from Aerol's console](../../docs/src/content/docs/kubernetes/security.mdx#enroll-a-cell-from-aerols-console)).
 The token works until the first link. After that the operator trades no
 token, so to re-enroll such a cell, use the steps above.
 

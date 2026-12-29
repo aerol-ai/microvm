@@ -2327,13 +2327,16 @@ item 6). That move is not built yet: it waits on the one operator shared
 by all trial cells. Until then, grow the cell in place, as above. Two
 parts the move will use are built:
 
-- The cell-wide pause of new sandboxes:
-  `aerolvm create-control pause --reason "<why>"`, then
-  `aerolvm create-control resume`. On a remote cell this takes a fleet
-  ticket for `cluster.create-control`
+- The cell-wide pause of new sandboxes. On a remote cell (every trial
+  cell is one), only Aerol's fleet manager can set it: it writes the
+  pause with a fleet ticket for `cluster.create-control`
   ([who may call what](byoc-fleet-tickets.md#who-may-call-what-on-a-remote-cell)).
-  A new create gets `503` with `Retry-After`. Running sandboxes keep
-  running.
+  The `aerolvm create-control pause` command cannot do it there: its
+  first step is a read that a ticket may not make. The customer's admin
+  sees the pause with `aerolvm create-control show`. On a flat cluster,
+  an admin runs `aerolvm create-control pause --reason "<why>"`, then
+  `aerolvm create-control resume`. A new create gets `503` with
+  `Retry-After`. Running sandboxes keep running.
 - A new cell started from server 0's backup:
   [servers.restoreFrom](backup-restore.md#on-kubernetes-serversrestorefrom).
 
@@ -2465,21 +2468,25 @@ The plan: when a trial ends, the cell refuses new sandboxes with a named
 "trial ended" error, running ones keep running for a wait of some days,
 and then a script removes the cell and everything it used.
 
-The pause is built. On the cell, with a fleet ticket for
-`cluster.create-control`:
+The pause is built. A trial cell is a remote cell, so Aerol's fleet
+manager writes the pause, with a fleet ticket for
+`cluster.create-control` and the reason "trial ended". The
+`aerolvm create-control pause` command does not work there: it reads the
+record first, and a ticket may not make that read. The customer's admin
+sees the pause and its reason with:
 
 ```
-aerolvm create-control pause --reason "trial ended"
+aerolvm create-control show
 ```
 
 From then on, new creates get `503` with `Retry-After`. Running
 sandboxes keep running, and their users can still reach and delete them.
 
 Not built yet (plans/managed-sandbox-plane.md Phase 6 item 6): the named
-"trial ended" error (a paused create gets the general `503`, and the
-caller does not see the pause's reason), the wait the console shows, and
-the clean-up script. Until then, a trial ends when its data plane is
-removed, on the customer's side:
+"trial ended" error, the wait the console shows, and the clean-up
+script. Until the error is built, a paused create gets the general `503`,
+and the caller does not see the pause's reason. Until then, a trial ends
+when its data plane is removed, on the customer's side:
 
 1. Tell the trial's users first. Every sandbox on the data plane ends.
    To give them time, Aerol pauses new creates first, as above.
