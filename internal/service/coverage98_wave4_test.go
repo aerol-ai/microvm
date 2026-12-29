@@ -160,6 +160,10 @@ func TestCov98EgressRetainAndCA(t *testing.T) {
 		logger: cov98Logger(), cipher: newTestCipher(t),
 		cfg: config.Config{DBPath: filepath.Join(t.TempDir(), "state.db"), EgressFQDNEnabled: true},
 	}
+	// DBPath is set, so its first audit record below starts the audit sink
+	// in that TempDir: stop the writer first (see
+	// TestKeyRingsOpenSingleRingRows).
+	t.Cleanup(ready.CloseSecretAuditSink)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	wg.Add(2)

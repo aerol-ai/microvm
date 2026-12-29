@@ -61,6 +61,10 @@ func TestAuthorizeSandboxAuditAccessViaPlacementOwnerRef(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	svc := New(config.Config{DBPath: filepath.Join(t.TempDir(), "x.db")}, nil, st, nil, nil, nil, nil, nil, nil)
+	// New starts the audit sink in that TempDir. Stop its writer before the
+	// TempDir cleanup, or a late write fails the removal (see
+	// TestKeyRingsOpenSingleRingRows).
+	t.Cleanup(svc.CloseSecretAuditSink)
 	svc.cluster = &placementOnlyCluster{
 		Noop: cluster.NewNoop("ingress", "http://ingress", ""),
 		placement: cluster.Placement{
