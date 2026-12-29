@@ -302,6 +302,10 @@ type Service struct {
 	moveAuditPinsWaiting    atomic.Int64
 	moveAuditPinHold        atomic.Int64
 	moveAuditPinStallRecent atomic.Uint32
+	// testPinClock replaces the wall clock that handoff pins read (their
+	// lock wait, budget and hold) and that a regular ship times itself by
+	// (pinClockFor). Nil in production.
+	testPinClock pinClock
 	// carriedFrom remembers what AuditCarriedFrom read, per sandbox
 	// lifetime (audit_move_carry.go).
 	carriedFromMu        sync.Mutex
