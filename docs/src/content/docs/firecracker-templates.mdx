@@ -256,7 +256,7 @@ Pass the template's ID: `templateId` in TypeScript and Python, `TemplateID` in G
   </TabItem>
 </Tabs>
 
-The template must be `ready`, `ready_no_snapshot` or `unhealthy`. The last two still work, but they boot the kernel normally, which is slower. While the template is still building, or if it failed, the create fails with an error such as `template "py311" is pending, not ready`.
+The template must be `ready`, `ready_no_snapshot` or `unhealthy`, or `snapshotting` during a rebuild. All but `ready` still work, but they boot the kernel normally, which is slower. While the template's first build is still running, or if it failed, the create fails with an error such as `template "py311" is pending, not ready`.
 
 A create with `containerCommand` boots the kernel normally too, even when the template has a snapshot. The snapshot's agent started before your create arrived, so only a boot can give it the command. It boots the same disks the snapshot would give the sandbox, so it can write anywhere, with the same space, as described below. See [The start command](/firecracker-architecture/#the-start-command).
 
@@ -344,7 +344,7 @@ A rebuild does not pick up a new toolbox (the helper program inside each sandbox
 
 It is safe to call many times at once. Parallel calls for the same `ready` or `ready_no_snapshot` template start only one rebuild. The call returns the template with status `unhealthy`. Wait for it to become `ready` again.
 
-While the template is `unhealthy`, creates from it boot its disk, which is slower. While it is `snapshotting`, creates from it fail, in a cluster too. Creates work again once it is `ready`, or `ready_no_snapshot` after a failed rebuild.
+Creates from the template keep working for the whole rebuild, on one server and in a cluster. Until it is `ready` again, they boot its disk, which is slower.
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">

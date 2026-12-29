@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -429,4 +430,51 @@ func TestListCustomDomainsInStatus(t *testing.T) {
 	if _, err := st.AdvanceCustomDomainStatus(ctx, "a.acme.com", []models.CustomDomainStatus{models.CustomDomainIssuing}, models.CustomDomainReady, "", base); err == nil {
 		t.Fatal("closed store: no error")
 	}
+}
+
+// A row that does not scan, and a read that fails part way, are errors
+// that say so: the sweep keeps its statuses and tries again next pass.
+func TestListCustomDomainsInStatusRowFailures(t *testing.T) {
+	ctx := context.Background()
+	seed := func(t *testing.T) *Store {
+		t.Helper()
+		st := newTestStore(t)
+		if err := st.Create(ctx, sampleSandbox("sb-a")); err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range []string{"a.acme.com", "b.acme.com", "c.acme.com"} {
+			if err := st.AddCustomDomain(ctx, "sb-a", h, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.AdvanceCustomDomainStatus(ctx, h, []models.CustomDomainStatus{models.CustomDomainPendingDNS}, models.CustomDomainIssuing, "", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return st
+	}
+	t.Run("a row does not scan", func(t *testing.T) {
+		st := seed(t)
+		cov96bExec(t, st.db, `UPDATE sandbox_custom_domains SET target_port = 'x'`)
+		rows, err := st.ListCustomDomainsInStatus(ctx, models.CustomDomainIssuing, 10)
+		if err == nil || !strings.Contains(err.Error(), "scan custom domain row") {
+			t.Fatalf("rows %+v, err %v; want the scan error", rows, err)
+		}
+	})
+	t.Run("the read fails part way", func(t *testing.T) {
+		st := seed(t)
+		// errAfter cancels the context at its Nth check. Some N falls
+		// after the query's first step, so a later Next fails and rows.Err
+		// carries it; the others fail the query itself or not at all.
+		var seen []string
+		for after := 1; after <= 16; after++ {
+			_, err := st.ListCustomDomainsInStatus(newErrAfter(after), models.CustomDomainIssuing, 10)
+			if err != nil && strings.Contains(err.Error(), "iterate custom domains in status") {
+				return
+			}
+			if err != nil {
+				seen = append(seen, err.Error())
+			}
+		}
+		t.Fatalf("no cancel point failed the row loop; errors seen %q", seen)
+	})
 }

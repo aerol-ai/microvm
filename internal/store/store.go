@@ -5502,13 +5502,48 @@ func (s *Store) ListTemplatesReadyBefore(ctx context.Context, cutoff time.Time) 
 	return items, nil
 }
 
-// ListTemplateInventoryIDs returns both the ready-only placement inventory and
-// the all-lifecycle administrative catalogue in one lightweight query. Keeping
-// these sets distinct prevents a pending or failed template from looking
-// absent to item routing without making it eligible for sandbox placement.
+// TemplateBootable reports whether a sandbox can boot from t's rootfs now,
+// and whether t is being rebuilt. ready and ready_no_snapshot can. So can a
+// template whose snapshot is being rebuilt (#2537): unhealthy (the rebuild
+// waits or runs) and snapshotting with ready_at set (the rebuild's VM is
+// saving). The rebuild never writes the rootfs, and has_snapshot is 0 for
+// the whole rebuild, so these creates boot the kernel. A first build's
+// snapshotting has no ready_at yet and stays refused: the build still owns
+// the row. The create path's resolver, the placement inventory
+// (ListTemplateInventoryIDs) and the recreate count all use this one rule,
+// so a node never offers a template its creates refuse.
+func TemplateBootable(t *models.Template) (bootable, rebuilding bool) {
+	if t == nil {
+		return false, false
+	}
+	return templateBootable(t.Status, t.ReadyAt != nil)
+}
+
+func templateBootable(status models.TemplateStatus, hasReadyAt bool) (bootable, rebuilding bool) {
+	switch status {
+	case models.TemplateStatusReady, models.TemplateStatusReadyNoSnapshot:
+		return true, false
+	case models.TemplateStatusUnhealthy:
+		return true, true
+	case models.TemplateStatusSnapshotting:
+		return hasReadyAt, hasReadyAt
+	}
+	return false, false
+}
+
+// ListTemplateInventoryIDs returns both the bootable placement inventory
+// (TemplateBootable) and the all-lifecycle administrative catalogue in one
+// lightweight query. Keeping these sets distinct prevents a pending or
+// failed template from looking absent to item routing without making it
+// eligible for sandbox placement. A template being rebuilt stays in the
+// placement inventory, as its node's creates cold-boot from its rootfs
+// (#2537). Placement also admits every node whose published artifact
+// catalogue holds the template, in any status (withCatalogueTemplateHolders),
+// so this list decides alone only before a node's first publication; it
+// keeps the gossiped list on the create path's rule all the same.
 func (s *Store) ListTemplateInventoryIDs(ctx context.Context) (readyIDs, catalogIDs []string, err error) {
 	rows, err := s.rdb.QueryContext(ctx, `
-		SELECT id, status
+		SELECT id, status, ready_at IS NOT NULL
 		FROM firecracker_templates
 		ORDER BY id ASC
 	`)
@@ -5517,12 +5552,15 @@ func (s *Store) ListTemplateInventoryIDs(ctx context.Context) (readyIDs, catalog
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, status string
-		if err := rows.Scan(&id, &status); err != nil {
+		var (
+			id, status string
+			hasReadyAt bool
+		)
+		if err := rows.Scan(&id, &status, &hasReadyAt); err != nil {
 			return nil, nil, fmt.Errorf("scan template inventory id: %w", err)
 		}
 		catalogIDs = append(catalogIDs, id)
-		if status == string(models.TemplateStatusReady) || status == string(models.TemplateStatusReadyNoSnapshot) {
+		if bootable, _ := templateBootable(models.TemplateStatus(status), hasReadyAt); bootable {
 			readyIDs = append(readyIDs, id)
 		}
 	}

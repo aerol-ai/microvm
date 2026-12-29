@@ -257,6 +257,15 @@ dump_service_logs() {
           | grep -iE 'mounts sweep|orphan|mount process exited|mount external storage' \
           || echo '(no mount sweep / orphan lines in boot journal)'
       fi
+      if [[ '${svc}' == caddy ]]; then
+        echo '--- certificate events (FULL boot journal, grepped, first 300) ---'
+        # The tail below loses Caddy's first seconds: whether a stored
+        # certificate loaded, a renewal started, and a reload cancelled it.
+        # On #2488's run they were gone, and the failure looked like a hang.
+        sudo journalctl -u ${svc} -b --no-pager 2>/dev/null \
+          | grep -iE 'certificate|renew|obtain|acme|maintenance|context canceled' \
+          | awk 'NR <= 300 { print } END { if (NR == 0) print \"(no certificate lines in boot journal)\" }'
+      fi
       echo '--- journal (last ${lines} lines) ---'
       sudo journalctl -u ${svc} --no-pager -n ${lines}
     " 2>&1; then

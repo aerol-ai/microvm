@@ -394,6 +394,9 @@ var supportLinkFamilies = map[string][]string{
 	// Lanes a gateway reopened with its new key after a renewal
 	// (link_rekey.go).
 	"aerolvm_cluster_link_rekey_moves_total": nil,
+	// A gateway's round trip to each server (link_rtt.go), in seconds:
+	// the bundle keeps the slowest, not the sum (supportParseMetrics).
+	"aerolvm_cluster_link_rtt_seconds": nil,
 	// On a remote cell's leader: servers without SB_CLUSTER_LINK_LISTEN
 	// (liveness.go). A count.
 	"aerolvm_cluster_link_servers_missing":                  nil,

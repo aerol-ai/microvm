@@ -699,10 +699,17 @@ func supportParseMetrics(raw []byte) (counts, link []supportCount) {
 		if l, ok := labels["key2"]; ok {
 			key.Code2 = code(l)
 		}
-		if _, seen := sums[key]; !seen {
+		_, seen := sums[key]
+		if !seen {
 			order = append(order, key)
 		}
-		sums[key] += v
+		// A time is not added up: the link's round trips to two servers
+		// give the slower one (aerolvm_cluster_link_rtt_seconds).
+		if seen && strings.HasSuffix(name, "_seconds") {
+			sums[key] = max(sums[key], v)
+		} else {
+			sums[key] += v
+		}
 	}
 	for _, k := range order {
 		k.Count = sums[k]

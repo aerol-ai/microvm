@@ -973,7 +973,7 @@ func TestCov96bSandboxStoreFailures(t *testing.T) {
 		{
 			name: "template inventory scan fails",
 			setup: func(t *testing.T, st *Store) {
-				cov96bReplaceWithView(t, st, "firecracker_templates", `SELECT 'tpl' AS id, NULL AS status`)
+				cov96bReplaceWithView(t, st, "firecracker_templates", `SELECT 'tpl' AS id, NULL AS status, NULL AS ready_at`)
 			},
 			call: func(st *Store) error { _, _, err := st.ListTemplateInventoryIDs(ctx); return err },
 		},

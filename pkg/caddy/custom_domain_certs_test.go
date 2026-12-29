@@ -247,3 +247,98 @@ func TestEnsureCertEventsErrors(t *testing.T) {
 		t.Fatal("unreachable: no error")
 	}
 }
+
+// Transport failures on the certificate route and the events app are
+// errors, never a silent "nothing stored" or "subscribed" (#127, #132).
+func TestCustomDomainCertTransportFailures(t *testing.T) {
+	ctx := context.Background()
+	bad := New(config.Config{EnableCaddy: true, CaddyAdminURL: "http://bad host", HTTPClientTimeout: time.Second})
+	if _, err := bad.CustomDomainCert(ctx, "a.example"); err == nil {
+		t.Fatal("CustomDomainCert: a malformed admin URL was accepted")
+	}
+	if err := bad.EnsureCertEvents(ctx); err == nil {
+		t.Fatal("EnsureCertEvents: a malformed admin URL was accepted")
+	}
+	if err := bad.certsPluginLoaded(ctx); err == nil {
+		t.Fatal("certsPluginLoaded: a malformed admin URL was accepted")
+	}
+	server := httptest.NewServer(http.NotFoundHandler())
+	server.Close()
+	gone := New(config.Config{EnableCaddy: true, CaddyAdminURL: server.URL, HTTPClientTimeout: time.Second})
+	if err := gone.EnsureCertEvents(ctx); err == nil || !strings.Contains(err.Error(), "get /config/apps/events") {
+		t.Fatalf("EnsureCertEvents, Caddy down = %v, want the events read error", err)
+	}
+
+	// hangUp writes partial (a status line and a body shorter than its
+	// Content-Length, or nothing) and closes the connection.
+	hangUp := func(w http.ResponseWriter, partial string) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = buf.WriteString(partial)
+		_ = buf.Flush()
+		_ = conn.Close()
+	}
+	const cutShort = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{"
+	cert := func(c *Client) error { _, err := c.CustomDomainCert(ctx, "a.example"); return err }
+	events := func(c *Client) error { return c.EnsureCertEvents(ctx) }
+	for _, tc := range []struct {
+		name string
+		call func(*Client) error
+		h    http.HandlerFunc
+		want string
+	}{
+		{"the certificate answer is cut off", cert, func(w http.ResponseWriter, r *http.Request) { hangUp(w, cutShort) }, "read /aerolvm/certs"},
+		{"the events app answer is cut off", events, func(w http.ResponseWriter, r *http.Request) { hangUp(w, cutShort) }, "read /config/apps/events"},
+		{"the subscription write drops", events, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == customDomainCertsPath:
+				http.Error(w, `{"error":"host is required"}`, http.StatusBadRequest)
+			case r.Method == http.MethodGet:
+				_, _ = io.WriteString(w, `null`)
+			default:
+				hangUp(w, "")
+			}
+		}, "PUT "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.call(certsClient(t, tc.h)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want one naming %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// Caddy answers a read under a missing key with 404 or 400: there is no
+// events app yet, and the subscription goes in with one PUT of the app.
+func TestEnsureCertEventsWithoutEventsApp(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusBadRequest} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var mu sync.Mutex
+			var writes []string
+			c := certsClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == customDomainCertsPath:
+					http.Error(w, `{"error":"host is required"}`, http.StatusBadRequest)
+				case r.Method == http.MethodGet:
+					http.Error(w, `{"error":"invalid traversal path"}`, status)
+				default:
+					body, _ := io.ReadAll(r.Body)
+					mu.Lock()
+					writes = append(writes, r.Method+" "+r.URL.Path+" "+string(body))
+					mu.Unlock()
+				}
+			})
+			if err := c.EnsureCertEvents(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(writes) != 1 || !strings.HasPrefix(writes[0], `PUT /config/apps/events {"subscriptions":[`) || !strings.Contains(writes[0], certEventsHandler) {
+				t.Fatalf("writes %q, want one PUT of the events app with the subscription", writes)
+			}
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"expvar"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,6 +77,11 @@ var customDomainCertCleanups = expvar.NewMap("aerolvm_custom_domain_cert_cleanup
 // aerolvm_custom_domain_status_changes_total{status}: moves the sweep made.
 var customDomainStatusChanges = expvar.NewMap("aerolvm_custom_domain_status_changes_total")
 
+// errSweepStore marks a pass's error as the node's store's, so it is
+// logged as the store's and not as the edge's: the edge answered, and
+// on-call should look at the node's database, not at Caddy (#2622).
+var errSweepStore = errors.New("the node's store")
+
 type customDomainCertWork struct {
 	mu      sync.Mutex
 	asked   map[string]time.Time // name → its first ask since the last pass
@@ -88,9 +94,11 @@ type customDomainCertWork struct {
 	// running: the sweep runs on this node. Without it nothing is queued,
 	// since nothing would drain the queue.
 	running atomic.Bool
-	// noPlugin and failing make the sweep log once per run.
-	noPlugin atomic.Bool
-	failing  atomic.Bool
+	// noPlugin, failing (the edge) and storeFailing make the sweep log
+	// once per run.
+	noPlugin     atomic.Bool
+	failing      atomic.Bool
+	storeFailing atomic.Bool
 }
 
 func (w *customDomainCertWork) kickChan() chan struct{} {
@@ -252,13 +260,20 @@ func (s *Service) sweepCustomDomainCerts(ctx context.Context) {
 		}
 	}
 	rows, err := s.store.ListCustomDomainsInStatus(ctx, models.CustomDomainIssuing, customDomainCertSweepLimit)
-	if err == nil {
+	if err != nil {
+		err = fmt.Errorf("%w: list the issuing domains: %w", errSweepStore, err)
+	} else {
 		err = s.readIssuingCustomDomains(ctx, rows)
 	}
 	if err != nil {
 		s.logSweepError(err)
-	} else if w.failing.Swap(false) {
-		s.logger.Info("custom domain certificates: the edge answers again")
+	} else {
+		if w.failing.Swap(false) {
+			s.logger.Info("custom domain certificates: the edge answers again")
+		}
+		if w.storeFailing.Swap(false) {
+			s.logger.Info("custom domain certificates: the node's store answers again")
+		}
 	}
 	s.deleteDetachedCustomDomainCerts(ctx, deletes)
 }
@@ -296,7 +311,7 @@ func (s *Service) readIssuingCustomDomains(ctx context.Context, rows []store.Cus
 		}
 		moved, err := s.store.AdvanceCustomDomainStatus(ctx, r.Hostname, []models.CustomDomainStatus{models.CustomDomainIssuing}, to, lastError, time.Now())
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: record %s as %s: %w", errSweepStore, r.Hostname, to, err)
 		}
 		if !moved {
 			continue
@@ -361,6 +376,13 @@ func (s *Service) logNoCertsPlugin() {
 func (s *Service) logSweepError(err error) {
 	if errors.Is(err, caddy.ErrNoCertsPlugin) {
 		s.logNoCertsPlugin()
+		return
+	}
+	if errors.Is(err, errSweepStore) {
+		// Not the edge's: its failing note stays as it is.
+		if !s.customDomainCerts.storeFailing.Swap(true) {
+			s.logger.Warn("custom domain certificates: the node's store failed; statuses stay as they are and each pass tries again", "error", err)
+		}
 		return
 	}
 	if !s.customDomainCerts.failing.Swap(true) {
