@@ -1,6 +1,9 @@
 package safety
 
 import (
+	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,13 +89,15 @@ func TestNodeGuardDefaultsChangeNothing(t *testing.T) {
 		t.Error("locals.tf must resolve a node's early_user_data from default_early_user_data")
 	}
 	nodes := readRepoFile(t, "Terraform", "nodes.tf")
-	for _, res := range []struct{ name, early string }{
-		{`resource "aws_instance" "seed"`, "local.seed_node.early_user_data"},
-		{`resource "aws_instance" "joiner"`, "each.value.early_user_data"},
+	// Each node takes the variable through node_shutdown_behavior, which
+	// is null on spot (#2643, TestSpotNodesTakeNoShutdownBehavior).
+	for _, res := range []struct{ name, early, key string }{
+		{`resource "aws_instance" "seed"`, "local.seed_node.early_user_data", "local.seed_name"},
+		{`resource "aws_instance" "joiner"`, "each.value.early_user_data", "each.key"},
 	} {
 		b := hclBlock(nodes, res.name)
-		if !regexp.MustCompile(`\n\s*instance_initiated_shutdown_behavior = var\.instance_initiated_shutdown_behavior\n`).MatchString(b) {
-			t.Errorf("%s does not set instance_initiated_shutdown_behavior from the variable", res.name)
+		if !strings.Contains(b, "\n  instance_initiated_shutdown_behavior = local.node_shutdown_behavior["+res.key+"]\n") {
+			t.Errorf("%s does not set instance_initiated_shutdown_behavior from local.node_shutdown_behavior[%s]", res.name, res.key)
 		}
 		if !regexp.MustCompile(`\n\s*early_user_data\s+= ` + regexp.QuoteMeta(res.early) + `\n`).MatchString(b) {
 			t.Errorf("%s does not render %s", res.name, res.early)
@@ -102,6 +107,86 @@ func TestNodeGuardDefaultsChangeNothing(t *testing.T) {
 	want := "exec > >(tee -a /var/log/aerolvm-bootstrap.log) 2>&1\n%{ if early_user_data != \"\" ~}\n${early_user_data}\n%{ endif ~}\n\necho \"[bootstrap] node="
 	if !strings.Contains(tpl, want) {
 		t.Errorf("bootstrap.sh.tftpl must render early_user_data, and only a non-empty one, right after the log redirect:\nwant %q", want)
+	}
+}
+
+// #2643: EC2 refuses instance_initiated_shutdown_behavior on a spot
+// instance ("Modifying 'instanceInitiatedShutdownBehavior' is not supported
+// for spot instances"), so the apply failed for every spot node of a run
+// that set terminate. A node on spot now takes null whatever the variable
+// says, and an on-demand node takes the variable. node_on_spot decides, and
+// the market options read it too, so a Firecracker node that
+// force_on_demand pulls off spot is on demand for both. The locals run in
+// terraform, cut from nodes.tf, beside the real variables from
+// variables.tf and a stand-in node list.
+func TestSpotNodesTakeNoShutdownBehavior(t *testing.T) {
+	nodes := readRepoFile(t, "Terraform", "nodes.tf")
+	for _, res := range []struct{ name, key string }{
+		{`resource "aws_instance" "seed"`, "local.seed_name"},
+		{`resource "aws_instance" "joiner"`, "each.key"},
+	} {
+		if b := hclBlock(nodes, res.name); !strings.Contains(b, "\n    for_each = local.node_on_spot["+res.key+"] ? [1] : []\n") {
+			t.Errorf("%s does not take its market options from local.node_on_spot[%s]", res.name, res.key)
+		}
+	}
+	// The obs node has no market options, so it is never spot and keeps
+	// the variable (TestObsBootstrapEarlyUserData).
+	marketBlock := regexp.MustCompile(`(?m)^\s*(dynamic\s+"instance_market_options"|instance_market_options)\s*\{`)
+	if marketBlock.MatchString(hclBlock(readRepoFile(t, "Terraform", "obs.tf"), `resource "aws_instance" "obs"`)) {
+		t.Error("aws_instance.obs can be spot now: give it null on spot, as nodes.tf's node_shutdown_behavior does")
+	}
+
+	if _, err := exec.LookPath("terraform"); err != nil {
+		t.Skip("terraform not on PATH")
+	}
+	locals := hclBlock(nodes, "locals {")
+	if !strings.Contains(locals, "node_shutdown_behavior =") {
+		t.Fatal("nodes.tf's first locals block has no node_shutdown_behavior")
+	}
+	vars := readRepoFile(t, "Terraform", "variables.tf")
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "main.tf"), strings.Join([]string{
+		hclBlock(vars, `variable "instance_initiated_shutdown_behavior" {`),
+		hclBlock(vars, `variable "force_on_demand" {`),
+		"variable \"nodes\" {\n  type = map(object({ spot = bool, with_firecracker = bool }))\n}",
+		"locals {\n  nodes_resolved = var.nodes\n  seed_name      = \"seed\"\n}",
+		locals,
+		"output \"shutdown\" {\n  value = local.node_shutdown_behavior\n}",
+	}, "\n\n")+"\n")
+	terraformRun(t, dir, "init", "-backend=false", "-input=false")
+	in := map[string]any{
+		"seed":      map[string]bool{"spot": false, "with_firecracker": false},
+		"spot":      map[string]bool{"spot": true, "with_firecracker": false},
+		"fc":        map[string]bool{"spot": true, "with_firecracker": true},
+		"on-demand": map[string]bool{"spot": false, "with_firecracker": true},
+	}
+	for i, tc := range []struct {
+		name          string
+		shutdown      any // the variable; nil is null
+		forceOnDemand bool
+		want          map[string]any
+	}{
+		{"the default, null: no change to any node", nil, false, map[string]any{"seed": nil, "spot": nil, "fc": nil, "on-demand": nil}},
+		{"terminate: the on-demand nodes only", "terminate", false, map[string]any{"seed": "terminate", "spot": nil, "fc": nil, "on-demand": "terminate"}},
+		{"stop: the on-demand nodes only", "stop", false, map[string]any{"seed": "stop", "spot": nil, "fc": nil, "on-demand": "stop"}},
+		{"terminate, Firecracker forced on demand", "terminate", true, map[string]any{"seed": "terminate", "spot": nil, "fc": "terminate", "on-demand": "terminate"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := json.Marshal(map[string]any{"instance_initiated_shutdown_behavior": tc.shutdown, "force_on_demand": tc.forceOnDemand, "nodes": in})
+			if err != nil {
+				t.Fatal(err)
+			}
+			varFile := filepath.Join(dir, fmt.Sprintf("case%d.tfvars.json", i))
+			writeFile(t, varFile, string(b))
+			terraformRun(t, dir, "apply", "-auto-approve", "-input=false", "-no-color", "-var-file="+varFile)
+			var got map[string]any
+			if err := json.Unmarshal([]byte(terraformRun(t, dir, "output", "-json", "shutdown")), &got); err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("node_shutdown_behavior = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

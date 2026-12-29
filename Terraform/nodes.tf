@@ -10,6 +10,19 @@
 locals {
   seed_node    = local.nodes_resolved[local.seed_name]
   joiner_nodes = { for n, v in local.nodes_resolved : n => v if n != local.seed_name }
+
+  # Whether a node runs on spot: spot = true, unless force_on_demand pulls a
+  # Firecracker node off it. Both resources read it for their market options
+  # and their shutdown behavior, so the two cannot disagree.
+  node_on_spot = { for n, v in local.nodes_resolved : n => v.spot && !(var.force_on_demand && v.with_firecracker) }
+
+  # A spot node takes no instance_initiated_shutdown_behavior: EC2 refuses
+  # to set it on a spot instance ("Modifying 'instanceInitiatedShutdownBehavior'
+  # is not supported for spot instances", #2643). Its request is one-time,
+  # and only a persistent request's instance can stop, so the cost guard's
+  # OS shutdown still ends it. An on-demand node takes the variable (null
+  # unless set: no change to an existing node).
+  node_shutdown_behavior = { for n, spot in local.node_on_spot : n => spot ? null : var.instance_initiated_shutdown_behavior }
 }
 
 resource "aws_instance" "seed" {
@@ -20,8 +33,8 @@ resource "aws_instance" "seed" {
   key_name                    = local.effective_key_name
   iam_instance_profile        = aws_iam_instance_profile.seed.name
   associate_public_ip_address = true
-  # null unless set: no change to an existing node (variables.tf).
-  instance_initiated_shutdown_behavior = var.instance_initiated_shutdown_behavior
+  # null unless set, and null on spot (node_shutdown_behavior).
+  instance_initiated_shutdown_behavior = local.node_shutdown_behavior[local.seed_name]
 
   root_block_device {
     volume_size           = local.seed_node.volume_size_gb
@@ -51,7 +64,7 @@ resource "aws_instance" "seed" {
     # *.metal spot capacity is thin and a reclaim mid-run is disruptive, so the
     # operator can opt the expensive node into on-demand without losing spot on
     # the cheap t3 workers. Defaults false, so prod stays byte-identical.
-    for_each = local.seed_node.spot && !(var.force_on_demand && local.seed_node.with_firecracker) ? [1] : []
+    for_each = local.node_on_spot[local.seed_name] ? [1] : []
     content {
       market_type = "spot"
       spot_options {
@@ -294,8 +307,8 @@ resource "aws_instance" "joiner" {
   key_name                    = local.effective_key_name
   iam_instance_profile        = aws_iam_instance_profile.joiner.name
   associate_public_ip_address = true
-  # See the seed resource: null unless set.
-  instance_initiated_shutdown_behavior = var.instance_initiated_shutdown_behavior
+  # See the seed resource: null unless set, and null on spot.
+  instance_initiated_shutdown_behavior = local.node_shutdown_behavior[each.key]
 
   root_block_device {
     volume_size           = each.value.volume_size_gb
@@ -320,7 +333,7 @@ resource "aws_instance" "joiner" {
   # on-demand (prod) joiners diff-free.
   dynamic "instance_market_options" {
     # See the seed block: force_on_demand pulls firecracker nodes off spot only.
-    for_each = each.value.spot && !(var.force_on_demand && each.value.with_firecracker) ? [1] : []
+    for_each = local.node_on_spot[each.key] ? [1] : []
     content {
       market_type = "spot"
       spot_options {
