@@ -924,6 +924,8 @@ func TestFirecrackerHostsFromEnv(t *testing.T) {
 		{"a jailer gid that is no number", map[string]string{"SB_JAILER_GID": "x"}, "SB_JAILER_GID"},
 		{"a pool size that is no number", map[string]string{"SB_FIRECRACKER_TAP_POOL_SIZE": "x"}, "SB_FIRECRACKER_TAP_POOL_SIZE"},
 		{"a jailer flag that is no bool", map[string]string{"SB_FIRECRACKER_USE_JAILER": "maybe"}, "SB_FIRECRACKER_USE_JAILER"},
+		// The other processes' uids, which no running VM's chroot keeps.
+		{"a WASM worker uid that is no number", map[string]string{"SB_WASM_WORKER_UID": "x"}, "SB_WASM_WORKER_UID"},
 		{"a kernel in the agent's folder (sandboxd's default)", map[string]string{"SB_FIRECRACKER_KERNEL": ""}, "SB_FIRECRACKER_KERNEL"},
 		// Root runs each of these (the jailer copies firecracker).
 		{"a jailer in the agent's folder", map[string]string{"SB_JAILER_BINARY": "/var/lib/sandboxd/bin/jailer"}, "SB_JAILER_BINARY"},

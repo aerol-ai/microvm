@@ -381,4 +381,85 @@ func TestProxyFor(t *testing.T) {
 	if Via(nil) != "" {
 		t.Error("Via(nil) names a proxy")
 	}
+	// No Proxy func is the environment's (http.ProxyFromEnvironment), which
+	// never sends a loopback address through a proxy, whatever HTTPS_PROXY
+	// this test runs under.
+	if pu, err := (Dialer{}).ProxyFor("127.0.0.1:443"); pu != nil || err != nil {
+		t.Errorf("the default proxy for a loopback address: %v, %v; want none", pu, err)
+	}
+}
+
+// cancelOnRead is the proxy connection of a caller whose ctx ends while
+// the proxy's answer arrives: the answer is read, and ctx has ended.
+type cancelOnRead struct {
+	net.Conn
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnRead) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.cancel()
+	return n, err
+}
+
+// closeLog records whether Connect closed the connection it dialed.
+type closeLog struct {
+	net.Conn
+	mu     sync.Mutex
+	closed bool
+}
+
+func (c *closeLog) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+// The connection to the proxy fails Connect, and is closed, when the
+// CONNECT cannot be sent, and when ctx ends as the proxy's 200 arrives: a
+// tunnel the caller no longer waits for is not handed back.
+func TestConnectOverABrokenConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// proxy is the proxy's end of the pipe; nil closes it at once.
+		proxy func(c net.Conn)
+		want  string
+		is    error
+	}{
+		{name: "the CONNECT cannot be sent",
+			want: "proxy http://proxy.example:3128: CONNECT target.example:443: ", is: io.ErrClosedPipe},
+		{name: "ctx ends as the 200 arrives", proxy: func(c net.Conn) {
+			if _, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
+				_, _ = io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
+			}
+		}, is: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ours, theirs := net.Pipe()
+			t.Cleanup(func() { _ = theirs.Close() })
+			if tc.proxy == nil {
+				_ = theirs.Close()
+			} else {
+				go tc.proxy(theirs)
+			}
+			conn := &closeLog{Conn: &cancelOnRead{Conn: ours, cancel: cancel}}
+			dial := func(context.Context, string, string) (net.Conn, error) { return conn, nil }
+			c, err := Connect(ctx, dial, mustURL(t, "http://proxy.example:3128"), "target.example:443")
+			if err == nil {
+				c.Close()
+				t.Fatal("Connect handed back a tunnel")
+			}
+			if !errors.Is(err, tc.is) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q, want %v and %q", err, tc.is, tc.want)
+			}
+			conn.mu.Lock()
+			defer conn.mu.Unlock()
+			if !conn.closed {
+				t.Error("the connection to the proxy was left open")
+			}
+		})
+	}
 }
