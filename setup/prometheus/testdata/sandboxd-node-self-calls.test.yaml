@@ -1,5 +1,5 @@
 # promtool unit tests for the sandboxd.node-self-calls group
-# (sandboxd-alerts.yml, #2015). The three counter alerts fire within 5
+# (sandboxd-alerts.yml, #2015, #2406). The counter alerts fire within 5
 # minutes of a count, the first one on a node too, whose series is born at
 # 1 where increase() sees no rise; a counter that stays flat, or a restart
 # that drops it, does not fire. Observe mode fires after an hour on.
@@ -112,7 +112,7 @@ tests:
               instance: "w1:21212"
             exp_annotations:
               summary: "a node has run with SB_NODE_SELF_CALLS=observe for an hour"
-              description: "w1:21212 lets every node call every customer route as itself, and only counts the calls it would refuse. Observe is a short fix-forward tool, not a setting to keep. Set SB_NODE_SELF_CALLS back to enforce once the release that needed it is fixed."
+              description: "w1:21212 lets every node call every customer route as itself or for a tool on that node, and only counts the calls it would refuse. Observe is a short fix-forward tool, not a setting to keep. Set SB_NODE_SELF_CALLS back to enforce once the release that needed it is fixed."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#observe-mode-left-on-sandboxdnodeselfcallsobserveon"
 
   # The sender: a node's first call that peers refuse fires at once.
@@ -157,6 +157,14 @@ tests:
         values: '1x19 stale 1x40'
       - series: 'aerolvm_cluster_node_unlisted_calls_total{instance="s22:21212",job="sandboxd",key="POST /v1/sandboxes"}'
         values: '1x19 _x4 1x40'
+      - series: 'aerolvm_api_node_forward_refused_total{instance="s21:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_api_node_forward_refused_total{instance="s22:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x19 _x4 1x40'
+      - series: 'aerolvm_api_node_forward_observed_total{instance="s21:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x19 stale 1x40'
+      - series: 'aerolvm_api_node_forward_observed_total{instance="s22:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x19 _x4 1x40'
     alert_rule_test:
       - eval_time: 21m
         alertname: SandboxdNodeSelfCallRefused
@@ -167,6 +175,12 @@ tests:
       - eval_time: 21m
         alertname: SandboxdNodeUnlistedCallSent
         exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdNodeForwardRefused
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdNodeForwardObserved
+        exp_alerts: []
       - eval_time: 25m
         alertname: SandboxdNodeSelfCallRefused
         exp_alerts: []
@@ -175,6 +189,12 @@ tests:
         exp_alerts: []
       - eval_time: 25m
         alertname: SandboxdNodeUnlistedCallSent
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdNodeForwardRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdNodeForwardObserved
         exp_alerts: []
       - eval_time: 26m
         alertname: SandboxdNodeSelfCallRefused
@@ -185,6 +205,12 @@ tests:
       - eval_time: 26m
         alertname: SandboxdNodeUnlistedCallSent
         exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdNodeForwardRefused
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: SandboxdNodeForwardObserved
+        exp_alerts: []
       - eval_time: 29m
         alertname: SandboxdNodeSelfCallRefused
         exp_alerts: []
@@ -194,6 +220,12 @@ tests:
       - eval_time: 29m
         alertname: SandboxdNodeUnlistedCallSent
         exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdNodeForwardRefused
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: SandboxdNodeForwardObserved
+        exp_alerts: []
       - eval_time: 30m
         alertname: SandboxdNodeSelfCallRefused
         exp_alerts: []
@@ -202,4 +234,80 @@ tests:
         exp_alerts: []
       - eval_time: 30m
         alertname: SandboxdNodeUnlistedCallSent
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdNodeForwardRefused
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SandboxdNodeForwardObserved
+        exp_alerts: []
+
+  # The owner's fence for a forward a node speaks for (#2406): the first
+  # refusal on a route fires at once and clears once the series is 5
+  # minutes old; observe mode's first let-through fires too.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_api_node_forward_refused_total{instance="s1:21212",job="sandboxd",key="DELETE /v1/sandboxes/{id}"}'
+        values: '_x9 1x20'
+      - series: 'aerolvm_api_node_forward_observed_total{instance="s2:21212",job="sandboxd",key="POST /v1/tokens"}'
+        values: '_x9 1x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdNodeForwardRefused
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdNodeForwardRefused
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: node-self-calls
+              instance: "s1:21212"
+              key: DELETE /v1/sandboxes/{id}
+            exp_annotations:
+              summary: "a node forwarded a call that its own token may not make on another node"
+              description: "s1:21212 refused a forward on DELETE /v1/sandboxes/{id} in the last 5 minutes. A server node sent it with its own certificate and spoke for the call itself (X-Cluster-Caller: node), so nothing ran. Only a server's forward reaches this check: a worker's or gateway's is refused by its role first and not counted. A server's own tools use the admin token and never send this. So either that server holds a token of its own in place of the admin token (it has SB_PAT_TOKEN_SHA256) and runs a release from before this rule, or something other than sandboxd used a server's certificate. The node's log names the sending node."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-forward-refused-sandboxdnodeforwardrefused"
+      - eval_time: 20m
+        alertname: SandboxdNodeForwardRefused
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SandboxdNodeForwardObserved
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: node-self-calls
+              instance: "s2:21212"
+              key: POST /v1/tokens
+            exp_annotations:
+              summary: "observe mode let through a node's forward that enforce refuses"
+              description: "s2:21212 runs with SB_NODE_SELF_CALLS=observe and let through a node's forward of a call a tool on that node made with the node's own token, on POST /v1/tokens, in the last 5 minutes. Under enforce, the default, it would be refused. Find which tool made the call before you go back to enforce."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-forward-let-through-sandboxdnodeforwardobserved"
+      - eval_time: 20m
+        alertname: SandboxdNodeForwardObserved
+        exp_alerts: []
+
+  # A later refusal on a series that already exists fires through
+  # increase(); a restart that drops the counter does not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_api_node_forward_refused_total{instance="s1:21212",job="sandboxd",key="POST /v1/sandboxes"}'
+        values: '1x20 2x20 stale'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: SandboxdNodeForwardRefused
+        exp_alerts: []
+      - eval_time: 23m
+        alertname: SandboxdNodeForwardRefused
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: node-self-calls
+              instance: "s1:21212"
+              key: POST /v1/sandboxes
+            exp_annotations:
+              summary: "a node forwarded a call that its own token may not make on another node"
+              description: "s1:21212 refused a forward on POST /v1/sandboxes in the last 5 minutes. A server node sent it with its own certificate and spoke for the call itself (X-Cluster-Caller: node), so nothing ran. Only a server's forward reaches this check: a worker's or gateway's is refused by its role first and not counted. A server's own tools use the admin token and never send this. So either that server holds a token of its own in place of the admin token (it has SB_PAT_TOKEN_SHA256) and runs a release from before this rule, or something other than sandboxd used a server's certificate. The node's log names the sending node."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-forward-refused-sandboxdnodeforwardrefused"
+      - eval_time: 50m
+        alertname: SandboxdNodeForwardRefused
         exp_alerts: []

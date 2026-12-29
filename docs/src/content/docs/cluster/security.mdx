@@ -32,6 +32,33 @@ Keep each of them like a password: in a password manager or an encrypted store. 
 
 If someone breaks into a worker or ingress node, they do not get your admin token. They do get the Cloudflare token, and the key that opens stored secrets, unless you use [wrapped key custody](/enterprise/key-custody/). The node's own `SB_PAT_TOKEN`, in `/etc/sandboxd/sandboxd.env`, is a random token for that node alone. It works only for tools on that machine.
 
+### What a node's own token reaches
+
+A node's own token works on that node only. No other node knows it. When a tool on the node uses it for a call that must go to another node, the node sends the call only if it is one of these:
+
+- a call nodes make for themselves: who is in the cluster, which server leads, a node reading or removing itself;
+- the [SSH gateway](/ssh-access/)'s calls for a sandbox another node runs: the check of the sandbox's key, and the session it opens for the key holder.
+
+The node keeps every other such call and answers `403`, with the name of the node to run it on. sandboxd's own commands (`sandboxd join-command`, `sandboxd reset` and the others) still work: they make only those calls, or calls the node answers itself.
+
+So `aerolvm`, run on a worker or ingress node with that node's own token, works only for what that node runs:
+
+| Command | With the node's own token |
+|---|---|
+| `exec`, `shell`, `cp`, `ls`, `logs`, `expose`, `stop`, `start`, `snapshot`, `destroy` | Only for a sandbox this node runs |
+| `get` (one sandbox) | Any sandbox, without its environment |
+| `create` | Only when the cluster places the new sandbox on this node |
+| `list` | Shows only this node's sandboxes |
+| Image builds, templates and JS bundles | Only those this node holds |
+| Operator calls that go to a server: tokens, roles, quotas, join tokens, and draining or deleting another node | Never |
+| `get nodes`, `cluster-info` | Yes |
+
+For the rest, run the command on the node that runs the sandbox, or use the admin token or [`aerolvm login`](/cli/#save-your-login) from any machine.
+
+A server or mixed node holds the admin token, so this does not limit it. It applies to a server only if that server joined a cluster whose servers hold no admin token.
+
+A node on a release before v0.8.0 still sends such calls on, and the node that gets one refuses it. A worker or gateway gets the same answer as before: its certificate reaches only what its role needs (below). A server without the admin token, the case above, is refused by the new rule, and `SandboxdNodeForwardRefused` fires (see the [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md)). Finish the upgrade, and the sending node refuses the call itself, with an answer that says where to run it.
+
 A node's certificate gets only what its role needs:
 
 - **A server or mixed node's certificate** can do what the admin token can. Those nodes hold the admin token anyway.

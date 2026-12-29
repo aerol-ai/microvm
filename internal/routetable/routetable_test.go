@@ -230,6 +230,44 @@ func TestSelfCallRows(t *testing.T) {
 	}
 }
 
+// The node-forward rows (#2406): the SSH gateway's three calls name
+// LocalTool and keep every other column; no other row does. And every row
+// that names Orchestrator names Peer, so a forward from Aerol's cell to a
+// link node, which the 4 d wall keeps to those rows and which also speaks
+// for itself (X-Cluster-Caller: node), is never refused by the
+// node-forward check: that path stays as it was.
+func TestLocalToolRows(t *testing.T) {
+	want := []string{
+		"/v1/sandboxes/{id}/sessions",
+		"/v1/sandboxes/{id}/sessions/{path...}",
+		"GET /v1/sandboxes/{id}",
+	}
+	var got []string
+	for _, l := range Listeners() {
+		for _, p := range Patterns(l) {
+			row, _ := Lookup(l, p)
+			if row.Allows(LocalTool) {
+				got = append(got, p)
+				if l != API || row.Allows(Peer) || row != localTool(data) {
+					t.Errorf("%s %s = %+v, want an API row localTool(data)", l, p, row)
+				}
+			}
+			if l == API && row.Allows(Orchestrator) && !row.Allows(Peer) {
+				t.Errorf("%s names Orchestrator but not Peer: the node-forward check would refuse the cell's link forward", p)
+			}
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("LocalTool rows = %v, want %v", got, want)
+	}
+	if r := localTool(call); r != (Row{Callers: Customer | LocalTool}) {
+		t.Fatalf("localTool changed more than the callers: %+v", r)
+	}
+	if LocalTool == 0 || LocalTool&(Anyone|Customer|FleetTicket|Peer|Orchestrator|Enrollment) != 0 {
+		t.Fatalf("LocalTool = %b shares a bit with another caller", LocalTool)
+	}
+}
+
 // PeerReaches answers what the peer's muxes would: the internal
 // listener's own route first, then, through its catch-all, the API route
 // by the mux's precedence (a longer pattern wins, a method must fit). No

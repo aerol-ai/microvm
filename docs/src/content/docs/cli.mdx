@@ -41,6 +41,8 @@ aerolvm health
 
 To skip the `export` lines in every new terminal, run `aerolvm login` once. It asks for the address and the token and saves them. If your server offers single sign-on (SSO), it opens your browser to sign in with your company account instead. See [Save your login](#save-your-login).
 
+On a worker or ingress node of a [cluster](/cluster/), the `SB_PAT_TOKEN` in `/etc/sandboxd/sandboxd.env` is that node's own token, not the admin token. With it, the CLI works only for the sandboxes that node runs. See [What a node's own token reaches](/cluster/security/#what-a-nodes-own-token-reaches) for each command.
+
 ## Your first sandbox
 
 ### Step 1: Create a sandbox

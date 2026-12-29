@@ -253,6 +253,11 @@ func NewPeerForwarder(selfNodeID string, peerClient func(nodeID string) *http.Cl
 }
 
 func forwardHTTPWithMetrics(mtlsProxies *proxyCache, peerClient func(string) *http.Client, target Endpoint, w http.ResponseWriter, r *http.Request) {
+	// A local tool's call this node's own token cannot carry there stays
+	// here, before it counts as a forward (local_tool_forwards.go).
+	if refuseLocalToolForwardTo(w, r, target) {
+		return
+	}
 	var err error
 	done := beginOwnerForward()
 	defer func() { done(err) }()

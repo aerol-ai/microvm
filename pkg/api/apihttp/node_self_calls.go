@@ -59,11 +59,15 @@ func init() {
 
 // SetNodeSelfCalls sets SB_NODE_SELF_CALLS for this process: observe true
 // counts and logs a node's call the rule would refuse and lets it through;
-// false (the default) refuses it. logger is where the lines go; nil keeps
-// slog's default. The daemon calls it once at boot, before it serves.
+// false (the default) refuses it. The same switch covers a forward a node
+// speaks for itself (node_forwards.go), here and on the sending side
+// (cluster.SetLocalToolForwardsObserve). logger is where this package's
+// lines go; nil keeps slog's default. The daemon calls it once at boot,
+// before it serves.
 func SetNodeSelfCalls(observe bool, logger *slog.Logger) {
 	nodeSelfCallsObserve.Store(observe)
 	nodeSelfCallsLogger.Store(logger)
+	cluster.SetLocalToolForwardsObserve(observe)
 }
 
 // refuseNodeSelfCall reports whether r, which its role allowed, is a node
