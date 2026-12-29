@@ -313,6 +313,62 @@ func TestCommitCellGenerationCarryDropsUnheldFirst(t *testing.T) {
 	})
 }
 
+// TestCommitCellGenerationCarryFailsClosed (#2122, after #2551): each step
+// of a commit with held set fails the whole commit, and keeps the base for
+// the next walk: a carry the drop step cannot read, one that fails part
+// way through the read, and a commit SQLite refuses. The first two commit
+// no new id, so only the planted step can fail them.
+func TestCommitCellGenerationCarryFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	keepAll := func(string) bool { return true }
+	for _, tc := range []struct {
+		name  string
+		plant []string
+		ids   []string
+		want  string
+	}{
+		{"the carry cannot be read", []string{
+			`DROP TABLE cell_generation_carry`,
+			`CREATE VIEW cell_generation_carry (added_at) AS SELECT 1`,
+		}, nil, "no such column: token_id"},
+		// The second row's abs overflows, so the read fails after a row.
+		{"the carry fails part way through", []string{
+			`DROP TABLE cell_generation_carry`,
+			`CREATE VIEW cell_generation_carry (token_id) AS
+				SELECT CASE WHEN n = 1 THEN 'tok_1' ELSE abs(-9223372036854775807 - (n - 1)) END
+				FROM (SELECT 1 AS n UNION ALL SELECT 2)`,
+		}, nil, "integer overflow"},
+		// A deferred foreign key is checked only at commit.
+		{"SQLite refuses the commit", []string{
+			`DROP TABLE cell_generation_carry`,
+			`CREATE TABLE planted_parent (id TEXT PRIMARY KEY)`,
+			`CREATE TABLE cell_generation_carry (token_id TEXT PRIMARY KEY,
+				generation_id TEXT NOT NULL REFERENCES planted_parent (id) DEFERRABLE INITIALLY DEFERRED,
+				added_at DATETIME NOT NULL)`,
+		}, []string{"tok_1"}, "FOREIGN KEY constraint failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTestStore(t)
+			if _, err := st.ConfirmCellGenerationWithCarryBase(ctx, "a", "none", now, &CellGenerationCarryBase{Cut: "3"}); err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range tc.plant {
+				if _, err := st.db.ExecContext(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := st.CommitCellGenerationCarry(ctx, "a", tc.ids, keepAll, now)
+			if err == nil || errors.Is(err, ErrCarryBaseGone) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("commit = %v, want an error with %q", err, tc.want)
+			}
+			if _, ok, err := st.CellGenerationCarryBase(ctx, "a"); err != nil || !ok {
+				t.Fatalf("a failed commit lost the base: %v, %v", ok, err)
+			}
+		})
+	}
+}
+
 func TestMinCarryCut(t *testing.T) {
 	for _, tc := range []struct{ a, b, want string }{
 		{"30", "50", "30"},
