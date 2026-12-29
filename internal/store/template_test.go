@@ -731,12 +731,14 @@ func TestListUnhealthyTemplates_EmptyStore(t *testing.T) {
 }
 
 // TestListReadyTemplateIDs_FiltersByStatus pins the Phase 6 PR-D
-// capacity-heartbeat source query: only `ready` and
-// `ready_no_snapshot` rows come back. Unhealthy/building/failed rows
-// must NOT be advertised — a peer placing against an unhealthy
-// template would either fail at boot or race the in-progress rebuild.
-// Status filter is the gate; the projection is IDs-only so heartbeats
-// stay small once a cluster has hundreds of templates.
+// capacity-heartbeat source query: the rows a create on this node can
+// boot from (TemplateBootable). That is `ready`, `ready_no_snapshot`, and
+// `unhealthy`: a snapshot rebuild never writes the rootfs, and creates
+// cold-boot from it meanwhile (#2537). Building and failed rows must NOT
+// be advertised, nor a first build's snapshotting (no ready_at): a peer
+// placing against them would fail at boot. Status filter is the gate; the
+// projection is IDs-only so heartbeats stay small once a cluster has
+// hundreds of templates.
 func TestListReadyTemplateIDs_FiltersByStatus(t *testing.T) {
 	ctx := context.Background()
 	st := newTestStore(t)
@@ -773,6 +775,7 @@ func TestListReadyTemplateIDs_FiltersByStatus(t *testing.T) {
 		"tpl-ready-1":       true,
 		"tpl-ready-no-snap": true,
 		"tpl-ready-2":       true,
+		"tpl-unhealthy":     true,
 	}
 	if len(gotSet) != len(want) {
 		t.Fatalf("ListReadyTemplateIDs returned %v, want exactly %v", gotSet, want)
@@ -1123,5 +1126,155 @@ func TestSwapTemplateSnapshot(t *testing.T) {
 	}
 	if _, err := st.SwapTemplateSnapshot(ctx, tpl.ID, "x", "/m", "/s", 1, "c", 1, "off", "", false); err == nil {
 		t.Fatal("a closed store swapped without an error")
+	}
+}
+
+// TestMarkNoSnapshotTemplateUnhealthy pins the CAS the ready_no_snapshot
+// rebuild (#145) starts on. Only a ready_no_snapshot row with a rootfs moves,
+// and only once, so concurrent rebuild requests start one rebuild. The
+// rootfs columns and ready_at stay: creates cold-boot from that disk while
+// the rebuild runs, and a failed rebuild returns the row to them.
+func TestMarkNoSnapshotTemplateUnhealthy(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Round(time.Second)
+	mk := func(id string, status models.TemplateStatus, rootfs string) {
+		t.Helper()
+		if err := st.CreateTemplate(ctx, &models.Template{
+			ID: id, Image: "docker://alpine:3.19", Status: status,
+			RootfsPath: rootfs, RootfsSizeBytes: 4096,
+			SnapshotError: "snapshotter: no TAP slot",
+			CreatedAt:     now, UpdatedAt: now, ReadyAt: &now,
+		}); err != nil {
+			t.Fatalf("CreateTemplate %s: %v", id, err)
+		}
+	}
+
+	mk("tpl-nosnap", models.TemplateStatusReadyNoSnapshot, "/var/lib/sandboxd/templates/tpl-nosnap/rootfs.ext4")
+	changed, err := st.MarkNoSnapshotTemplateUnhealthy(ctx, "tpl-nosnap", "operator-requested")
+	if err != nil || !changed {
+		t.Fatalf("first call: changed=%v err=%v, want true, nil", changed, err)
+	}
+	got, err := st.GetTemplate(ctx, "tpl-nosnap")
+	if err != nil {
+		t.Fatalf("GetTemplate: %v", err)
+	}
+	if got.Status != models.TemplateStatusUnhealthy || got.SnapshotError != "operator-requested" || got.HasSnapshot {
+		t.Errorf("after the CAS: status=%s snapshot_error=%q has_snapshot=%v, want unhealthy, operator-requested, false",
+			got.Status, got.SnapshotError, got.HasSnapshot)
+	}
+	if got.RootfsPath != "/var/lib/sandboxd/templates/tpl-nosnap/rootfs.ext4" || got.RootfsSizeBytes != 4096 || got.ReadyAt == nil {
+		t.Errorf("the rootfs columns moved: path=%q size=%d ready_at=%v", got.RootfsPath, got.RootfsSizeBytes, got.ReadyAt)
+	}
+	if changed, err := st.MarkNoSnapshotTemplateUnhealthy(ctx, "tpl-nosnap", "again"); err != nil || changed {
+		t.Errorf("second call: changed=%v err=%v, want false, nil (one rebuild per request burst)", changed, err)
+	}
+
+	// No rootfs to rebuild from: refused, untouched.
+	mk("tpl-nosnap-norootfs", models.TemplateStatusReadyNoSnapshot, "")
+	// Every other status: refused, untouched. ready goes through
+	// MarkTemplateUnhealthy, not this.
+	others := []models.TemplateStatus{
+		models.TemplateStatusPending, models.TemplateStatusBuildingRootfs,
+		models.TemplateStatusSnapshotting, models.TemplateStatusReady,
+		models.TemplateStatusFailed, models.TemplateStatusUnhealthy,
+	}
+	ids := []string{"tpl-nosnap-norootfs"}
+	for _, status := range others {
+		id := "tpl-other-" + string(status)
+		mk(id, status, "/var/lib/sandboxd/templates/"+id+"/rootfs.ext4")
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		before, _ := st.GetTemplate(ctx, id)
+		changed, err := st.MarkNoSnapshotTemplateUnhealthy(ctx, id, "should be ignored")
+		if err != nil || changed {
+			t.Errorf("%s: changed=%v err=%v, want false, nil", id, changed, err)
+		}
+		after, _ := st.GetTemplate(ctx, id)
+		if after.Status != before.Status || after.SnapshotError != before.SnapshotError {
+			t.Errorf("%s: row moved: %s/%q -> %s/%q", id, before.Status, before.SnapshotError, after.Status, after.SnapshotError)
+		}
+	}
+
+	// MarkTemplateUnhealthy keeps taking a ready row with no rootfs path,
+	// as before: the rootfs check is the new path's alone.
+	mk("tpl-ready-norootfs", models.TemplateStatusReady, "")
+	if changed, err := st.MarkTemplateUnhealthy(ctx, "tpl-ready-norootfs", "corrupt"); err != nil || !changed {
+		t.Errorf("MarkTemplateUnhealthy on a ready row with no rootfs: changed=%v err=%v, want true, nil", changed, err)
+	}
+	if changed, err := st.MarkNoSnapshotTemplateUnhealthy(ctx, "tpl-missing", "x"); err != nil || changed {
+		t.Errorf("missing row: changed=%v err=%v, want false, nil", changed, err)
+	}
+}
+
+// TestTemplateBootableAndInventory pins the one rule (#2537) the create
+// path's resolver and the placement inventory share: a template being
+// rebuilt (unhealthy, or snapshotting with ready_at set) is bootable and
+// stays in the placement list; a first build's snapshotting (no ready_at)
+// and every other build state stay out. Before, the list kept only ready
+// and ready_no_snapshot, a different rule from the resolver's.
+func TestTemplateBootableAndInventory(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	now := time.Now().UTC().Round(time.Second)
+	cases := []struct {
+		id         string
+		status     models.TemplateStatus
+		readyAt    bool
+		bootable   bool
+		rebuilding bool
+	}{
+		{id: "tpl-a-ready", status: models.TemplateStatusReady, readyAt: true, bootable: true},
+		{id: "tpl-b-nosnap", status: models.TemplateStatusReadyNoSnapshot, readyAt: true, bootable: true},
+		{id: "tpl-c-ready-no-ready-at", status: models.TemplateStatusReady, bootable: true},
+		{id: "tpl-d-unhealthy", status: models.TemplateStatusUnhealthy, readyAt: true, bootable: true, rebuilding: true},
+		{id: "tpl-e-rebuild-snapshotting", status: models.TemplateStatusSnapshotting, readyAt: true, bootable: true, rebuilding: true},
+		{id: "tpl-f-first-snapshotting", status: models.TemplateStatusSnapshotting},
+		{id: "tpl-g-pending", status: models.TemplateStatusPending},
+		{id: "tpl-h-building", status: models.TemplateStatusBuildingRootfs},
+		{id: "tpl-i-failed", status: models.TemplateStatusFailed},
+	}
+	var wantReady, wantCatalog []string
+	for _, tc := range cases {
+		tpl := &models.Template{ID: tc.id, Image: "img", Status: tc.status, RootfsPath: "/t/" + tc.id + "/rootfs.ext4", CreatedAt: now, UpdatedAt: now}
+		if tc.readyAt {
+			tpl.ReadyAt = &now
+		}
+		if bootable, rebuilding := TemplateBootable(tpl); bootable != tc.bootable || rebuilding != tc.rebuilding {
+			t.Errorf("TemplateBootable(%s) = %v, %v; want %v, %v", tc.id, bootable, rebuilding, tc.bootable, tc.rebuilding)
+		}
+		if err := st.CreateTemplate(ctx, tpl); err != nil {
+			t.Fatalf("CreateTemplate %s: %v", tc.id, err)
+		}
+		wantCatalog = append(wantCatalog, tc.id)
+		if tc.bootable {
+			wantReady = append(wantReady, tc.id)
+		}
+	}
+	if b, r := TemplateBootable(nil); b || r {
+		t.Errorf("TemplateBootable(nil) = %v, %v; want false, false", b, r)
+	}
+	ready, catalog, err := st.ListTemplateInventoryIDs(ctx)
+	if err != nil {
+		t.Fatalf("ListTemplateInventoryIDs: %v", err)
+	}
+	if strings.Join(ready, ",") != strings.Join(wantReady, ",") {
+		t.Errorf("placement inventory = %v, want %v", ready, wantReady)
+	}
+	if strings.Join(catalog, ",") != strings.Join(wantCatalog, ",") {
+		t.Errorf("catalogue = %v, want %v", catalog, wantCatalog)
+	}
+
+	// A rebuild that ends goes back to ready (or ready_no_snapshot), still
+	// listed; one row at a time through the real transitions.
+	if changed, err := st.MarkTemplateUnhealthy(ctx, "tpl-a-ready", "corrupt"); err != nil || !changed {
+		t.Fatalf("MarkTemplateUnhealthy: %v, %v", changed, err)
+	}
+	if err := st.UpdateTemplateStatus(ctx, "tpl-a-ready", models.TemplateStatusSnapshotting, "/t/tpl-a-ready/rootfs.ext4", "", 0); err != nil {
+		t.Fatalf("to snapshotting: %v", err)
+	}
+	if ids, _ := st.ListReadyTemplateIDs(ctx); !strings.Contains(strings.Join(ids, ","), "tpl-a-ready") {
+		t.Errorf("a ready template's rebuild left the placement list: %v", ids)
 	}
 }

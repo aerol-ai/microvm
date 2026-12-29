@@ -113,6 +113,18 @@ var (
 	// operator, 0 for none (alert: SandboxdGatewaySignerResetPending). Only
 	// a signer gateway sets it.
 	gatewaySignerResetPending = expvar.NewInt("aerolvm_gateway_signer_reset_pending")
+	// tokenRecordGate is aerolvm_token_record_gate{key}: what a remote data
+	// node's API token record gate (internal/identity record_gate.go) can
+	// check now, with no caller needed (#2459). "approval_keys" is the live
+	// approval keys it holds: at 0 every record is refused no_keys.
+	// "revoked_list" is 1 once it has verified a revoked list the gateways'
+	// root signed since it started, else 0: until then every record is
+	// refused no_revoked_list. SandboxdTokenRecordsUnchecked counts those
+	// refusals, so it needs callers, and a cell with one cron job's token
+	// could stay down without a page; SandboxdTokenRecordGateNotReady pages
+	// on this gauge instead. Set at the end of each pass, so only on remote
+	// data nodes (gatewayKeysPass).
+	tokenRecordGate = expvar.NewMap("aerolvm_token_record_gate")
 )
 
 // gatewayKeysCluster is a remote data node's cluster (cluster.Agent).
@@ -439,6 +451,7 @@ func (s *Service) gatewaySigningPass(ctx context.Context) {
 // so the cell catches up without a rotation.
 func (s *Service) gatewayKeysPass(ctx context.Context) {
 	m := s.gatewayMirror()
+	defer m.noteRecordGate()
 	m.refresh()
 	g := s.gatewaySigner()
 	if g == nil {
@@ -1159,6 +1172,32 @@ func (m *gatewayKeyMirror) isRevoked(id string) (revoked, listRead bool) {
 	defer m.mu.Unlock()
 	exp, ok := m.revoked[id]
 	return ok && exp > m.clock().Unix(), m.revokedHeld
+}
+
+// noteRecordGate sets aerolvm_token_record_gate from what the mirror holds
+// now: the live approval keys, and whether a revoked list was read. A root
+// change drops the keys (dropUnpinnedLocked), and the gauge with them,
+// until the new root's first read; the revoked union stays, and so does
+// its 1.
+func (m *gatewayKeyMirror) noteRecordGate() {
+	m.mu.Lock()
+	now := m.clock()
+	var keys int64
+	for ref, e := range m.keys {
+		if ref.use == signedkey.UseApproval && e.Live(now) {
+			keys++
+		}
+	}
+	held := m.revokedHeld
+	m.mu.Unlock()
+	listRead := new(expvar.Int)
+	if held {
+		listRead.Set(1)
+	}
+	approval := new(expvar.Int)
+	approval.Set(keys)
+	tokenRecordGate.Set("approval_keys", approval)
+	tokenRecordGate.Set("revoked_list", listRead)
 }
 
 // gatewayRecordKeys is a remote data node's identity.RecordKeys: approval

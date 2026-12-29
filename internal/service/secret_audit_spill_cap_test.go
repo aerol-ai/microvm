@@ -38,7 +38,10 @@ func spillCapFolder(t *testing.T, root, name string, size int) string {
 // holdSpillLocks takes every folder's lock under root, as a worker that
 // keeps it does, until the test ends: the sink's drain then claims no file
 // and removes no retired folder, so only the cap pass acts on them. The
-// pass takes no worker's lock.
+// pass takes no worker's lock. A running sink's drain holds a folder's lock
+// for a moment while it claims that folder's spill file, so a busy lock is
+// tried again until spillLockWait ends (#2632). flock has no timed wait,
+// and a blocking one would hang the test on a holder that never lets go.
 func holdSpillLocks(t *testing.T, root string) {
 	t.Helper()
 	dirs := []string{root}
@@ -56,10 +59,77 @@ func holdSpillLocks(t *testing.T, root string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Cleanup(func() { _ = f.Close() })
+		if err := flockSpillWithin(f, spillLockWait); err != nil {
+			t.Fatalf("lock %s: %v", dir, err)
+		}
+	}
+}
+
+// lateSpillFolder makes a folder under root while a sink runs, holds every
+// folder's lock (holdSpillLocks), and only then writes its spill file of
+// size bytes, as a worker writes under its lock. Made with the file first,
+// the folder could be met by the drain before the locks: it then holds the
+// folder's lock (EWOULDBLOCK here), or it claims the file itself, and the
+// cap pass never sees it (#2632).
+func lateSpillFolder(t *testing.T, root, name string, size int) {
+	t.Helper()
+	dir := spillCapFolder(t, root, name, -1)
+	holdSpillLocks(t, root)
+	cov96aWrite(t, filepath.Join(dir, auditlog.SpillFileName), spillPadding(size))
+}
+
+// spillLockWait bounds holdSpillLocks' wait for a lock the drain holds.
+const spillLockWait = 5 * time.Second
+
+// flockSpillWithin takes f's lock, trying a busy one again until wait ends.
+func flockSpillWithin(f *os.File, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
+	for {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if !errors.Is(err, unix.EWOULDBLOCK) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// #2632: holdSpillLocks waits out a lock someone holds for a moment (a
+// drain pass claiming a spill file), and still gives up on one that is
+// never let go.
+func TestHoldSpillLocksWaitsForABusyLock(t *testing.T) {
+	root := filepath.Join(t.TempDir(), auditlog.WorkerSpillDirName)
+	spillCapFolder(t, root, "", -1)
+	busy := filepath.Join(spillCapFolder(t, root, "sb-busy", 10), auditlog.LockFileName)
+	other := func() *os.File {
+		f, err := os.Open(busy)
+		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+	drain := other()
+	if err := unix.Flock(int(drain.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	// The kernel lock orders the release before holdSpillLocks returns, but
+	// the race detector cannot see that: the files close only after the
+	// release is done, so they never close under it.
+	fd := int(drain.Fd())
+	released := make(chan struct{})
+	time.AfterFunc(100*time.Millisecond, func() { _ = unix.Flock(fd, unix.LOCK_UN); close(released) })
+	defer func() { <-released }()
+	start := time.Now()
+	holdSpillLocks(t, root)
+	if took := time.Since(start); took < 50*time.Millisecond {
+		t.Fatalf("holdSpillLocks returned in %v, before the busy lock was let go", took)
+	}
+	if err := unix.Flock(int(other().Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Fatalf("after holdSpillLocks, another lock of the folder got %v, want EWOULDBLOCK", err)
+	}
+	if err := flockSpillWithin(other(), 20*time.Millisecond); !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Fatalf("a lock never let go: %v, want EWOULDBLOCK after the wait", err)
 	}
 }
 
@@ -806,8 +876,7 @@ func TestSpillCapRunsOnItsTicker(t *testing.T) {
 	t.Cleanup(s.Close)
 	// The first pass ran at start with nothing to cut; the folder below
 	// breaks the rules after it.
-	spillCapFolder(t, root, "sb-late", auditlog.WorkerSpillMaxBytes+1)
-	holdSpillLocks(t, root)
+	lateSpillFolder(t, root, "sb-late", auditlog.WorkerSpillMaxBytes+1)
 	spillCapWait(t, "the next pass", func() bool { return slices.Contains(q.list(), "sb-late/late") })
 	spillCapWait(t, "the late folder's cut", func() bool {
 		_, err := os.Lstat(filepath.Join(root, "sb-late", auditlog.SpillFileName))
@@ -970,8 +1039,7 @@ func TestSpillCapCloseWhileAFolderIsFed(t *testing.T) {
 	}
 	spillCapWait(t, "the fed folder's quarantine", func() bool { return slices.Contains(q.list(), "sb-evil/evil") })
 	time.Sleep(300 * time.Millisecond) // passes are removing the fed folder
-	spillCapFolder(t, root, "sb-late", auditlog.WorkerSpillMaxBytes+1)
-	holdSpillLocks(t, root)
+	lateSpillFolder(t, root, "sb-late", auditlog.WorkerSpillMaxBytes+1)
 	deadline := time.Now().Add(5 * time.Second)
 	for !slices.Contains(q.list(), "sb-late/late") {
 		if time.Now().After(deadline) {

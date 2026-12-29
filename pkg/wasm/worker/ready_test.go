@@ -39,7 +39,8 @@ func TestTakeReadyFD(t *testing.T) {
 	if st, _ := reg.Stat(); st.Size() != 0 {
 		t.Fatal("something was written to a descriptor that is not a pipe")
 	}
-	// A pipe is taken, made close-on-exec, and written once.
+	// A pipe is taken, made close-on-exec, and written: the ready byte, and
+	// the drained byte once.
 	dup, err := unix.Dup(int(w.Fd()))
 	if err != nil {
 		t.Fatal(err)
@@ -55,10 +56,39 @@ func TestTakeReadyFD(t *testing.T) {
 	signalReady(f)
 	signalReady(nil)
 	_ = w.Close()
-	got, err := io.ReadAll(r)
-	if err != nil || len(got) != 1 {
-		t.Fatalf("read %v %v, want one byte and the end of the pipe", got, err)
+	// The worker keeps the pipe after its byte (#2620): one byte now, then
+	// the drained byte and the end of the pipe.
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(r, one); err != nil || one[0] != 1 {
+		t.Fatalf("read %v %v, want the ready byte", one, err)
 	}
+	signalDrained()
+	signalDrained()
+	got, err := io.ReadAll(r)
+	if err != nil || string(got) != string(rune(workerDrainedByte)) {
+		t.Fatalf("read %q %v, want the drained byte and the end of the pipe", got, err)
+	}
+}
+
+// The slot ended before the worker said ready, so sandboxd's end is closed:
+// the write fails with EPIPE, and the worker must not keep a pipe nobody
+// reads, so its drained byte later is a no-op.
+func TestSignalReadyToAGoneSandboxd(t *testing.T) {
+	workerReadyPipe.Store(nil)
+	t.Cleanup(func() { workerReadyPipe.Store(nil) })
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	signalReady(w)
+	if workerReadyPipe.Load() != nil {
+		t.Fatal("the worker kept a pipe nobody reads")
+	}
+	if _, err := w.Write([]byte{0}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("the pipe was left open: %v", err)
+	}
+	signalDrained()
 }
 
 func TestAttachReadyPipe(t *testing.T) {
@@ -102,18 +132,22 @@ func waitWatchers(t *testing.T, n int64) {
 	t.Fatalf("ready watchers = %d, want %d", readyWatchers.Load(), n)
 }
 
-// The watcher closes ready on the byte and only on it, and ends when the
-// worker's end closes or sandboxd closes its own.
+// The watcher closes ready on the byte and only on it, reads one byte
+// more for the drain (#2620), and ends when the worker's end closes or
+// sandboxd closes its own.
 func TestWatchReady(t *testing.T) {
 	base := readyWatchers.Load()
 	for _, tc := range []struct {
-		name  string
-		act   func(r, w *os.File)
-		ready bool
+		name           string
+		act            func(r, w *os.File)
+		ready, drained bool
 	}{
-		{"byte", func(_, w *os.File) { _, _ = w.Write([]byte{1, 2, 3}) }, true},
-		{"worker gone", func(_, w *os.File) { _ = w.Close() }, false},
-		{"slot ended", func(r, _ *os.File) { _ = r.Close() }, false},
+		{"byte", func(_, w *os.File) { _, _ = w.Write([]byte{1, 2, 3}) }, true, false},
+		{"byte, then drained", func(_, w *os.File) { _, _ = w.Write([]byte{1, workerDrainedByte}) }, true, true},
+		{"byte, then the worker gone", func(_, w *os.File) { _, _ = w.Write([]byte{1}); _ = w.Close() }, true, false},
+		{"the drained byte first", func(_, w *os.File) { _, _ = w.Write([]byte{workerDrainedByte}); _ = w.Close() }, true, false},
+		{"worker gone", func(_, w *os.File) { _ = w.Close() }, false, false},
+		{"slot ended", func(r, _ *os.File) { _ = r.Close() }, false, false},
 	} {
 		r, w, err := os.Pipe()
 		if err != nil {
@@ -121,7 +155,8 @@ func TestWatchReady(t *testing.T) {
 		}
 		ready := make(chan struct{})
 		done := make(chan struct{})
-		go func() { watchReady(r, ready); close(done) }()
+		var drained bool
+		go func() { drained = watchReady(r, ready); close(done) }()
 		tc.act(r, w)
 		select {
 		case <-done:
@@ -138,6 +173,9 @@ func TestWatchReady(t *testing.T) {
 				t.Errorf("%s: ready not closed", tc.name)
 			}
 		}
+		if drained != tc.drained {
+			t.Errorf("%s: drained %v, want %v", tc.name, drained, tc.drained)
+		}
 		// Its end is closed: later writes fail, they fill nothing.
 		if _, err := w.Write([]byte{1}); err == nil {
 			t.Errorf("%s: a write after the watcher ended went into the pipe", tc.name)
@@ -145,6 +183,44 @@ func TestWatchReady(t *testing.T) {
 		_ = w.Close()
 	}
 	waitWatchers(t, base)
+}
+
+// The read for the drained byte (#2620) does not hold the ready byte back:
+// ready closes at the first byte, while the watcher still waits for a
+// second one for as long as the worker runs.
+func TestWatchReadySignalsAtTheFirstByte(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	ready := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() { done <- watchReady(r, ready) }()
+	if _, err := w.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ready did not close at the first byte")
+	}
+	select {
+	case <-done:
+		t.Fatal("the watcher returned before the worker wrote its second byte or ended")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := w.Write([]byte{workerDrainedByte}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case drained := <-done:
+		if !drained {
+			t.Fatal("the drained byte was not read as drained")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watcher did not return after the drained byte")
+	}
 }
 
 const readyChildEnv = "AEROL_WASM_READY_CHILD"

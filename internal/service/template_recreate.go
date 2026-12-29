@@ -14,6 +14,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/firecracker"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
@@ -74,7 +75,7 @@ func templateDiskHasResolvConf(rootfsPath string) bool {
 
 // templateNeedsRecreate says whether a template's sandboxes may have no DNS,
 // so an operator must create it again (#1792). Only a template a sandbox
-// can boot from counts (the statuses templateResolverAdapter accepts).
+// can boot from counts (store.TemplateBootable, the rule templateResolverAdapter uses).
 //
 // It is affected when its disk has no record of /etc/resolv.conf and
 // nothing shows its guest could write the file at boot. A snapshot whose
@@ -84,9 +85,7 @@ func templateDiskHasResolvConf(rootfsPath string) bool {
 // counts, read-only root or not snapshotted: a cold-booted one whose init
 // would get a writable root is a false alarm, never a missed one.
 func templateNeedsRecreate(tpl *models.Template) bool {
-	switch tpl.Status {
-	case models.TemplateStatusReady, models.TemplateStatusReadyNoSnapshot, models.TemplateStatusUnhealthy:
-	default:
+	if bootable, _ := store.TemplateBootable(tpl); !bootable {
 		return false
 	}
 	if tpl.RootfsPath == "" || firecracker.HasRootOverlay(tpl.SnapshotChecksum) {

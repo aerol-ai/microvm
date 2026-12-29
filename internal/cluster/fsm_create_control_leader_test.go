@@ -66,7 +66,15 @@ func TestCreateControlAcrossALeaderChange(t *testing.T) {
 			oldIdx = i
 		}
 	}
-	if err := bc.leader.raft.raft.LeadershipTransfer().Error(); err != nil {
+	// Accept a late win of a transfer raft timed out (#2123).
+	if err := transferAwaitingWin(transferLateWinWait, func() error { return bc.leader.raft.raft.LeadershipTransfer().Error() }, func() bool {
+		for i, r := range bc.nodes {
+			if i != oldIdx && r.State() == raft.Leader {
+				return true
+			}
+		}
+		return false
+	}, t.Logf); err != nil {
 		t.Fatalf("leadership transfer: %v", err)
 	}
 	newIdx := -1

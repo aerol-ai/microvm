@@ -263,7 +263,10 @@ var nodeGrantForwardsOnly = map[string]string{
 // The self-call list (#2015): the customer rows that name Peer are exactly
 // nodeSelfCallRoutes, each a registered route that is not cluster.internal,
 // and every route that grants node certificates something is on it or is
-// reached only by a forward.
+// reached only by a forward. The rows that name LocalTool (#2406) are
+// exactly the forwards-only grants: what a worker's or gateway's
+// certificate may do on a forward is what any node's forward may reach,
+// so the node-forward rule takes nothing from them.
 func TestNodeSelfCallRoutes(t *testing.T) {
 	perms := map[string]string{}
 	grants := map[string]bool{}
@@ -304,6 +307,15 @@ func TestNodeSelfCallRoutes(t *testing.T) {
 		if !grants[p] || why == "" {
 			t.Errorf("nodeGrantForwardsOnly names %s, which grants node certificates nothing, or says nothing", p)
 		}
+	}
+	var local []string
+	for _, p := range routetable.Patterns(routetable.API) {
+		if row, _ := routetable.Lookup(routetable.API, p); row.Allows(routetable.LocalTool) {
+			local = append(local, p)
+		}
+	}
+	if want := slices.Sorted(maps.Keys(nodeGrantForwardsOnly)); !slices.Equal(local, want) {
+		t.Errorf("LocalTool rows = %v, want the forwards-only grants %v", local, want)
 	}
 }
 

@@ -51,10 +51,18 @@ nothing else.
 The operator's Kubernetes rights, all named in the chart's
 `templates/operator.yaml`:
 
-- **In its own namespace and the worker namespace only:** pods, Secrets,
-  Services, ConfigMaps and volume claims (to make and replace AerolVM's pods,
-  mark which pod got a join token, and keep each server's disk); Events;
-  leader election leases; its own `AerolCluster` and `AerolNode` objects.
+- **In its own namespace:** pods, Secrets, Services and volume claims (to
+  make and replace AerolVM's pods, mark which pod got a join token, and keep
+  each server's disk); Events; leader election leases; its own
+  `AerolCluster` and `AerolNode` objects. ConfigMaps: read and create, and
+  update only its own, by name (`<cluster>-ca-pins`, `<cluster>-orchestrator`,
+  `<cluster>-edge-report`, and in pod mode `<cluster>-worker-ca`).
+- **In the worker namespace, only what it makes there:** worker pods (no
+  update), their Secrets, the workers' Service (create and update), the data
+  ring rewrap Job, and read-only access to its `AerolCluster` and
+  `AerolNode` objects. ConfigMaps: read and create, and update only its
+  copies, by name (`<cluster>-create-policy`, `<cluster>-egress-floor`,
+  `<cluster>-ca-pins`).
 - **Across the cluster:** read Nodes; list ServiceCIDRs; read Karpenter
   NodeClaims, and delete one to give back a machine it has emptied; create
   TokenReviews, to check which pod, on which machine, asks for a join token.
@@ -63,12 +71,26 @@ The operator's Kubernetes rights, all named in the chart's
 - **In enterprise mode only:** open a port-forward to a pod in its own
   namespace (`pods/portforward`), to make its own admin API token on a
   server: there a server takes the admin token only from inside its pod.
-- **Not:** `pods/exec`, any other namespace, cluster roles, or anything in
-  cert-manager.
+- **In external-CA mode only:** cert-manager `Certificate` objects in its two
+  namespaces, one per node pod (section 3); on a control-only cell or with
+  a sub-CA issuer, what the sub-CA renewal needs in its own namespace.
+- **Not:** `pods/exec`, any other namespace, cluster roles, or anything else
+  in cert-manager.
 
 The operator can make pods in the worker namespace, where privileged pods are
 allowed. That is its job, and it is why its rights stop at those two
 namespaces.
+
+So its service account token is worth admin of both namespaces. An account
+that may create pods in a namespace can run a pod there as any account of
+that namespace, and in the worker namespace that pod can be privileged,
+which is root on its machine. Guard the token like a cluster-admin
+credential: give no one else the right to read Secrets, create pods, exec
+into pods or make service account tokens in the release namespace.
+`aerolvm k8s verify` lists the account's rights, binding by binding (the
+row "the operator's Kubernetes rights, listed"). The chart limits what it
+can by name (ConfigMap updates) and keeps the worker namespace's Role to
+what the operator makes there (#2463). Neither closes the pod path above.
 
 ### The worker pod: the one exception
 
@@ -924,6 +946,7 @@ failed dial. On a cell made from Aerol's console, it reads the
 - images signed by the AerolVM release workflow
 - no folders mounted from the machine, except a split agent's read-only cgroup tree
 - no Kubernetes API credential in the pods
+- the operator's Kubernetes rights, listed: its token is worth admin of the namespaces it may make pods in
 - a remote cell's gateways may only read and update their signing Secret and root ConfigMap
 - a remote cell's gateways hold the link to the control cell
 - no DNS provider token in the pods

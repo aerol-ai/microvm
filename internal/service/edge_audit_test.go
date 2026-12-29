@@ -29,6 +29,14 @@ type restartingEdge struct {
 	down   bool
 	// failWrites refuses (500) every write to a path with this prefix.
 	failWrites string
+	// plugin: this Caddy has the aerolvm_route plugin. Its status path
+	// answers 200 and a route naming its upstream source goes in. Without
+	// it (the default) the status path is 404, as on a stock Caddy, and
+	// such a write is refused as an unknown module.
+	plugin bool
+	// pluginStatus, when set, is what the plugin's status path answers (an
+	// admin error).
+	pluginStatus int
 }
 
 func newRestartingEdge(t *testing.T) (*restartingEdge, string) {
@@ -44,11 +52,28 @@ func newRestartingEdge(t *testing.T) (*restartingEdge, string) {
 		}
 		if r.Method == http.MethodGet {
 			e.gets = append(e.gets, r.URL.Path)
+			if r.URL.Path == "/aerolvm/route-upstream" {
+				switch {
+				case e.pluginStatus != 0:
+					w.WriteHeader(e.pluginStatus)
+				case e.plugin:
+					w.WriteHeader(http.StatusOK)
+				default:
+					http.NotFound(w, r)
+				}
+				return
+			}
 		} else {
 			if e.failWrites != "" && strings.HasPrefix(r.URL.Path, e.failWrites) {
 				http.Error(w, "refused", http.StatusInternalServerError)
 				return
 			}
+			body, _ := io.ReadAll(r.Body)
+			if !e.plugin && bytes.Contains(body, []byte(`"aerolvm_route"`)) {
+				http.Error(w, `{"error":"loading module: unknown module: http.reverse_proxy.upstreams.aerolvm_route"}`, http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
 			e.writes = append(e.writes, r.Method+" "+r.URL.Path)
 		}
 		resp, _ := e.emu.RoundTrip(r)
@@ -78,6 +103,12 @@ func (e *restartingEdge) setDown(down bool) {
 func (e *restartingEdge) setFailWrites(prefix string) {
 	e.mu.Lock()
 	e.failWrites = prefix
+	e.mu.Unlock()
+}
+
+func (e *restartingEdge) setPlugin(plugin bool, status int) {
+	e.mu.Lock()
+	e.plugin, e.pluginStatus = plugin, status
 	e.mu.Unlock()
 }
 
@@ -192,12 +223,13 @@ func TestAuditEdgePutsBackWhatBootInstalled(t *testing.T) {
 	}
 }
 
-// Before the latch is set, layer4 is the expose path's (lazy
-// EnsureLayer4Ready): the audit neither reads nor writes it. A Caddy
-// without the layer4 module would otherwise be "repaired" every minute.
+// Before the latch is set, on a node with no TLS listen address, layer4 is
+// the expose path's (lazy EnsureLayer4Ready): the audit neither reads nor
+// writes it. With one, the audit runs boot's bootstrap instead
+// (TestEdgeAuditBootstrapsLayer4AfterABootFailure).
 func TestAuditEdgeLeavesLayer4BeforeTheLatch(t *testing.T) {
 	e, url := newRestartingEdge(t)
-	cfg := config.Config{EnableCaddy: true, CaddyAdminURL: url, CaddyServerID: "srv0", Domain: "sandbox.test", HTTPClientTimeout: 5 * time.Second, L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443"}
+	cfg := config.Config{EnableCaddy: true, CaddyAdminURL: url, CaddyServerID: "srv0", Domain: "sandbox.test", HTTPClientTimeout: 5 * time.Second}
 	svc := &Service{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), caddy: caddy.New(cfg), cfg: cfg}
 	if err := svc.AuditEdge(context.Background()); err != nil {
 		t.Fatal(err)
@@ -320,6 +352,60 @@ func TestAuditEdgeRacesARealRollback(t *testing.T) {
 	}
 	if cfg := e.config(t); strings.Contains(cfg, caddy.StaticSandboxRouteID) {
 		t.Fatalf("the owner static route is back after the rollback:\n%s", cfg)
+	}
+}
+
+// The owner route's lookup follows the Caddy the edge came back as, not the
+// one routing was committed on (#2014 item 3). Before, an edge that came
+// back without the aerolvm_route plugin was sent, every minute, a route
+// naming that plugin's module, and refused it until sandboxd restarted.
+// An admin error on the plugin's status path says nothing about the
+// plugin: the route keeps the lookup it had.
+func TestAuditEdgeAsksTheRouteLookupAgain(t *testing.T) {
+	const pluginSource, stockSource = `"source":"aerolvm_route"`, `"source":"a"`
+	for _, tc := range []struct {
+		name                    string
+		committed, cameBackWith bool
+		status                  int
+		want                    string
+	}{
+		{"back without the plugin: stock lookup", true, false, 0, stockSource},
+		{"back with the plugin: the plugin's lookup", false, true, 0, pluginSource},
+		{"plugin's status path errors: kept", true, true, http.StatusInternalServerError, pluginSource},
+		{"no change", true, true, 0, pluginSource},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, url := newRestartingEdge(t)
+			e.setPlugin(tc.committed, 0)
+			svc := edgeAuditService(t, e, url, false, false)
+			spec := edgeAuditSpec
+			spec.RouteUpstream = tc.committed
+			if err := svc.caddy.EnsureStaticSandboxRoute(context.Background(), spec); err != nil {
+				t.Fatal(err)
+			}
+			svc.setEdgeStatic(&edgeStaticRoutes{spec: spec})
+			var logs bytes.Buffer
+			svc.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+			e.restart()
+			e.setPlugin(tc.cameBackWith, tc.status)
+			for pass := range 3 {
+				if err := svc.AuditEdge(context.Background()); err != nil {
+					t.Fatalf("pass %d: %v", pass, err)
+				}
+			}
+			cfg := e.config(t)
+			if !strings.Contains(cfg, caddy.StaticSandboxRouteID) || !strings.Contains(cfg, tc.want) {
+				t.Fatalf("owner route after the audit, want %s:\n%s", tc.want, cfg)
+			}
+			changed := tc.status == 0 && tc.committed != tc.cameBackWith
+			if got := svc.edgeStatic.spec.RouteUpstream; got != (tc.want == pluginSource) {
+				t.Fatalf("recorded RouteUpstream = %v after the repair", got)
+			}
+			if got := strings.Count(logs.String(), "the owner route's lookup follows it"); got != map[bool]int{true: 1}[changed] {
+				t.Fatalf("logged the change %d times, want %d:\n%s", got, map[bool]int{true: 1}[changed], logs.String())
+			}
+		})
 	}
 }
 

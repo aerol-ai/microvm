@@ -28,7 +28,7 @@ func TestAgentVolumeReclaimRoundTripThroughServer(t *testing.T) {
 	srv := startAgentControlPlaneServerWithVolumes(t, server, apiListener)
 	defer srv.Close()
 	agent, cleanupAgent := newTestAgentWithRole(t, "wkr-agent-rec", config.NodeRoleWorker,
-		[]string{server.gossip.ml.LocalNode().Address()})
+		[]string{server.gossip.selfGossipAddr})
 	defer cleanupAgent()
 	waitForGossipMember(t, server, "wkr-agent-rec", 10*time.Second)
 
@@ -117,7 +117,7 @@ func TestAgentVolumeReclaimsForEmptyAndUnreachable(t *testing.T) {
 	srv := startAgentControlPlaneServerWithVolumes(t, server, apiListener)
 	defer srv.Close()
 	agent, cleanupAgent := newTestAgentWithRole(t, "wkr-agent-rec2", config.NodeRoleWorker,
-		[]string{server.gossip.ml.LocalNode().Address()})
+		[]string{server.gossip.selfGossipAddr})
 	defer cleanupAgent()
 	waitForGossipMember(t, server, "wkr-agent-rec2", 10*time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

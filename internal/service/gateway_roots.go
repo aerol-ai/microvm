@@ -32,11 +32,11 @@ import (
 // revoked list, no cloud-identity key entry. It never falls back to the
 // data ring. The chart lets the gateways' account read and update the
 // ConfigMaps (one in the gateways' namespace, one in the workers'). The
-// operator's account may update them too: its Role covers every ConfigMap
-// in both namespaces. A worker's account may not, and the orchestrator,
-// which Aerol runs, has no access to the customer's cluster. A signer
-// gateway writes its root back over anything else it finds there, and
-// that pages (SandboxdGatewayRootChanged).
+// operator's account may only make one that is missing: it updates its own
+// ConfigMaps alone, by name (#2463). A worker's account may not, and the
+// orchestrator, which Aerol runs, has no access to the customer's cluster.
+// A signer gateway writes its root back over anything else it finds there,
+// and that pages (SandboxdGatewayRootChanged).
 
 var (
 	// gatewayRootsGauge is aerolvm_gateway_roots{key="pinned"}: how many
@@ -49,7 +49,8 @@ var (
 	// aerolvm_gateway_keys_refused_total{key="unverified"} instead.
 	// key="foreign", on a signer gateway only, is how many root ConfigMaps
 	// hold something other than its root that it could not write back
-	// (noteForeignRootMap).
+	// (noteForeignRootMap). key="denied", also on a signer gateway only,
+	// is how many its last publish was refused on (noteRootMapDenied).
 	gatewayRootsGauge = expvar.NewMap("aerolvm_gateway_roots")
 	// gatewayRootChanges is aerolvm_gateway_root_changes_total{key}: a
 	// signer gateway's writes of a root ConfigMap. "first" is a root
@@ -79,6 +80,9 @@ type gatewayRootState struct {
 	// read found it foreign and the write did not land
 	// (noteForeignRootMap).
 	foreign map[string]bool
+	// denied is, per root ConfigMap, whether the API server refused its
+	// last publish (noteRootMapDenied).
+	denied map[string]bool
 	// fileErr, publishErr and their times throttle the log lines.
 	fileErr       string
 	fileLogged    time.Time
@@ -231,6 +235,7 @@ func (s *Service) publishGatewayRoot(ctx context.Context, g *gatewaysigner.Signe
 	for _, m := range maps {
 		res, err := m.Publish(ctx, root)
 		s.noteForeignRootMap(m.String(), res)
+		s.noteRootMapDenied(m.String(), err)
 		if err != nil {
 			if res.Foreign {
 				err = fmt.Errorf("it holds something other than this gateway's root, and nodes that mount it take what that signed until it is written back: %w", err)
@@ -287,6 +292,43 @@ func (s *Service) noteForeignRootMap(name string, res gatewaysigner.RootPublish)
 	v := new(expvar.Int)
 	v.Set(int64(n))
 	gatewayRootsGauge.Set("foreign", v)
+}
+
+// noteRootMapDenied keeps aerolvm_gateway_roots{key="denied"}: how many
+// of this gateway's root ConfigMaps the API server refused its last
+// publish on (401 or 403, to the read or the write). Someone took the
+// gateways' right away there, and the gateways no longer watch that
+// ConfigMap: a denied read keeps the foreign verdict of the last read, so
+// a root someone else then writes neither gets written back nor pages
+// SandboxdGatewayRootChanged (#2440). The gauge drops at the first publish
+// that gets through, so one refused pass (a Role being replaced) stays
+// below SandboxdGatewayRootPublishDenied's 10 minutes. Any other error (the
+// API server down, a conflict with another gateway's write) says nothing
+// about the right, and keeps the verdict. A taken update right alone does
+// not show here while the ConfigMap holds the root, since the gateway
+// writes only to correct it. A foreign list it then may not write back
+// shows here and in the foreign gauge (SandboxdGatewayRootChanged).
+func (s *Service) noteRootMapDenied(name string, err error) {
+	denied := errors.Is(err, gatewaysigner.ErrRootMapDenied)
+	if err != nil && !denied {
+		return
+	}
+	r := &s.gatewayRoot
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.denied == nil {
+		r.denied = map[string]bool{}
+	}
+	r.denied[name] = denied
+	n := 0
+	for _, bad := range r.denied {
+		if bad {
+			n++
+		}
+	}
+	v := new(expvar.Int)
+	v.Set(int64(n))
+	gatewayRootsGauge.Set("denied", v)
 }
 
 // notePublishRoot logs a failing root publish, on a new error and then

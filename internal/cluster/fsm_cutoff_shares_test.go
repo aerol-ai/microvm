@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -79,13 +80,29 @@ func (h *csFSM) ledger() cutoffLedger {
 	return h.f.cutoff
 }
 
-// checkLedger holds U to the sum of its entries.
+// checkLedger holds U to the sum of its entries, and the gauges' running
+// sums to a recount of the shares (#2112).
 func (h *csFSM) checkLedger() {
 	h.t.Helper()
 	l := h.ledger()
 	if got := csSum(l); got != l.outstanding {
 		h.t.Fatalf("U = %+v, its entries add up to %+v", l.outstanding, got)
 	}
+	if issued, unknown := csShareSandboxes(l); issued != l.issuedSandboxes || unknown != l.unknownSandboxes {
+		h.t.Fatalf("running sums issued %d unknown %d, a recount says %d and %d", l.issuedSandboxes, l.unknownSandboxes, issued, unknown)
+	}
+}
+
+// csShareSandboxes counts the sandboxes of issued and of unknown share by
+// share, as the gauges did before they kept running sums.
+func csShareSandboxes(l cutoffLedger) (issued, unknown int64) {
+	for _, s := range l.issued {
+		issued += s.Amount.Sandboxes
+	}
+	for _, s := range l.unknown {
+		unknown += s.Amount.Sandboxes
+	}
+	return issued, unknown
 }
 
 func csSum(l cutoffLedger) CutoffAmount {
@@ -526,6 +543,100 @@ func TestCutoffSharesInTheStatus(t *testing.T) {
 	}
 	if w == nil || !w.Open || !w.SawCut {
 		t.Fatalf("window status = %+v", w)
+	}
+}
+
+// TestCutoffSharesStatusListsTheOldest: GET lists at most
+// maxCutoffShareViews shares, the oldest first, and counts them all (#2112).
+// Before, it listed and sorted every share: 100,000 at a 1,000,000-sandbox
+// grant with 10-sandbox shares.
+func TestCutoffSharesStatusListsTheOldest(t *testing.T) {
+	h := newCSFSM(t)
+	gid := h.grant(maxCutoffShareViews + 500)
+	var seqs []uint64
+	const total = maxCutoffShareViews + 200
+	issued, unknown := 0, 0
+	for i := 1; i <= total; i++ {
+		sh := h.issue(i, gid, csAmount(1, 1, 1)).Share
+		seqs = append(seqs, sh.ShareSeq)
+		if i%3 == 0 {
+			h.share(opExpireCutoffShare, CutoffShareCommand{HolderID: sh.HolderID, ShareSeq: sh.ShareSeq})
+			unknown++
+		} else {
+			issued++
+		}
+	}
+	h.checkLedger()
+	st, _ := h.f.cutoffStatus()
+	if len(st.Shares) != maxCutoffShareViews || !st.SharesTruncated || st.SharesIssued != issued || st.SharesUnknown != unknown {
+		t.Fatalf("status lists %d shares (truncated %v), counts %d issued and %d unknown; want %d listed of %d and %d",
+			len(st.Shares), st.SharesTruncated, st.SharesIssued, st.SharesUnknown, maxCutoffShareViews, issued, unknown)
+	}
+	for i, v := range st.Shares {
+		wantState := "issued"
+		if (i+1)%3 == 0 {
+			wantState = "unknown"
+		}
+		if v.ShareSeq != seqs[i] || v.State != wantState || v.HolderID != csHolder(i+1) {
+			t.Fatalf("share %d = %+v, want seq %d %s of holder %s", i, v, seqs[i], wantState, csHolder(i+1))
+		}
+	}
+	if st.Outstanding == nil || st.Outstanding.Sandboxes != total {
+		t.Fatalf("U = %+v, want every share's %d sandboxes", st.Outstanding, total)
+	}
+
+	// A ledger under the cap lists every share and says nothing is left out.
+	small := newCSFSM(t)
+	sgid := small.grant(5)
+	small.issue(1, sgid, csAmount(1, 1, 1))
+	if st, _ := small.f.cutoffStatus(); len(st.Shares) != 1 || st.SharesTruncated || st.SharesIssued != 1 || st.SharesUnknown != 0 {
+		t.Fatalf("small ledger status = %+v", st)
+	}
+}
+
+// TestOldestCutoffShares: the k lowest share_seqs of both maps, in order,
+// for k below, at and above the share count.
+func TestOldestCutoffShares(t *testing.T) {
+	l := cutoffLedger{issued: map[string]CutoffShare{}, unknown: map[uint64]CutoffShare{}}
+	for _, seq := range []uint64{40, 7, 19, 3, 88, 12} {
+		sh := CutoffShare{HolderID: csHolder(int(seq)), ShareSeq: seq}
+		if seq%2 == 0 {
+			l.issued[sh.HolderID] = sh
+		} else {
+			l.unknown[seq] = sh
+		}
+	}
+	for _, tc := range []struct {
+		k    int
+		want []uint64
+	}{
+		{0, nil},
+		{1, []uint64{3}},
+		{4, []uint64{3, 7, 12, 19}},
+		{6, []uint64{3, 7, 12, 19, 40, 88}},
+		{10, []uint64{3, 7, 12, 19, 40, 88}},
+	} {
+		var got []uint64
+		for _, s := range oldestCutoffShares(l, tc.k) {
+			got = append(got, s.ShareSeq)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("k=%d: %v, want %v", tc.k, got, tc.want)
+		}
+	}
+	// oldestCutoffShares never pops, but container/heap needs Pop: it
+	// must still hand back the highest ShareSeq first, so the heap stays
+	// a max-heap for any later caller.
+	h := &cutoffShareMaxHeap{}
+	for _, seq := range []uint64{40, 7, 19, 3, 88, 12} {
+		heap.Push(h, CutoffShare{ShareSeq: seq})
+	}
+	var popped []uint64
+	for h.Len() > 0 {
+		popped = append(popped, heap.Pop(h).(CutoffShare).ShareSeq)
+	}
+	if want := []uint64{88, 40, 19, 12, 7, 3}; !reflect.DeepEqual(popped, want) {
+		t.Fatalf("pops %v, want %v", popped, want)
 	}
 }
 

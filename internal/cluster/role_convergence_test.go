@@ -34,7 +34,7 @@ func TestRoleSplitConvergenceOnWorkerDeath(t *testing.T) {
 	waitForLeader(t, server, 10*time.Second)
 
 	worker, cleanupWorkerRaw := newTestAgentWithRole(t, "wkr-cv", config.NodeRoleWorker,
-		[]string{server.gossip.ml.LocalNode().Address()})
+		[]string{server.gossip.selfGossipAddr})
 	var workerCloseOnce sync.Once
 	cleanupWorker := func() { workerCloseOnce.Do(cleanupWorkerRaw) }
 	// cleanupWorker is sync.Once-guarded so a deferred call after the

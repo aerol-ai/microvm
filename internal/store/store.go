@@ -5311,17 +5311,35 @@ func (s *Store) UpdateTemplateSnapshotFailed(ctx context.Context, id, snapshotEr
 // status itself is the alertable signal; the message is the
 // human-readable detail.
 func (s *Store) MarkTemplateUnhealthy(ctx context.Context, id, reason string) (bool, error) {
+	return s.markTemplateUnhealthyFrom(ctx, id, reason, models.TemplateStatusReady, false)
+}
+
+// MarkNoSnapshotTemplateUnhealthy moves a ready_no_snapshot template with a
+// rootfs to unhealthy, so the snapshot rebuild can take a new snapshot from
+// that rootfs (#145). The same CAS as MarkTemplateUnhealthy: of many
+// concurrent rebuild requests one moves the row, and only it starts the
+// rebuild. The rootfs columns stay as they are: creates keep cold-booting
+// from that disk while the rebuild runs, and a rebuild that fails puts the
+// row back to ready_no_snapshot with them.
+func (s *Store) MarkNoSnapshotTemplateUnhealthy(ctx context.Context, id, reason string) (bool, error) {
+	return s.markTemplateUnhealthyFrom(ctx, id, reason, models.TemplateStatusReadyNoSnapshot, true)
+}
+
+// markTemplateUnhealthyFrom is the CAS of both: from is the status the row
+// must have, and needRootfs also asks for a rootfs path to rebuild from.
+func (s *Store) markTemplateUnhealthyFrom(ctx context.Context, id, reason string, from models.TemplateStatus, needRootfs bool) (bool, error) {
 	now := time.Now().UTC()
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE firecracker_templates
 		SET status = ?, snapshot_error = ?, has_snapshot = 0, updated_at = ?
-		WHERE id = ? AND status = ?
+		WHERE id = ? AND status = ? AND (? = 0 OR rootfs_path != '')
 	`,
 		string(models.TemplateStatusUnhealthy),
 		reason,
 		now,
 		strings.TrimSpace(id),
-		string(models.TemplateStatusReady),
+		string(from),
+		boolToInt(needRootfs),
 	)
 	if err != nil {
 		return false, fmt.Errorf("mark template unhealthy: %w", err)
@@ -5484,13 +5502,48 @@ func (s *Store) ListTemplatesReadyBefore(ctx context.Context, cutoff time.Time) 
 	return items, nil
 }
 
-// ListTemplateInventoryIDs returns both the ready-only placement inventory and
-// the all-lifecycle administrative catalogue in one lightweight query. Keeping
-// these sets distinct prevents a pending or failed template from looking
-// absent to item routing without making it eligible for sandbox placement.
+// TemplateBootable reports whether a sandbox can boot from t's rootfs now,
+// and whether t is being rebuilt. ready and ready_no_snapshot can. So can a
+// template whose snapshot is being rebuilt (#2537): unhealthy (the rebuild
+// waits or runs) and snapshotting with ready_at set (the rebuild's VM is
+// saving). The rebuild never writes the rootfs, and has_snapshot is 0 for
+// the whole rebuild, so these creates boot the kernel. A first build's
+// snapshotting has no ready_at yet and stays refused: the build still owns
+// the row. The create path's resolver, the placement inventory
+// (ListTemplateInventoryIDs) and the recreate count all use this one rule,
+// so a node never offers a template its creates refuse.
+func TemplateBootable(t *models.Template) (bootable, rebuilding bool) {
+	if t == nil {
+		return false, false
+	}
+	return templateBootable(t.Status, t.ReadyAt != nil)
+}
+
+func templateBootable(status models.TemplateStatus, hasReadyAt bool) (bootable, rebuilding bool) {
+	switch status {
+	case models.TemplateStatusReady, models.TemplateStatusReadyNoSnapshot:
+		return true, false
+	case models.TemplateStatusUnhealthy:
+		return true, true
+	case models.TemplateStatusSnapshotting:
+		return hasReadyAt, hasReadyAt
+	}
+	return false, false
+}
+
+// ListTemplateInventoryIDs returns both the bootable placement inventory
+// (TemplateBootable) and the all-lifecycle administrative catalogue in one
+// lightweight query. Keeping these sets distinct prevents a pending or
+// failed template from looking absent to item routing without making it
+// eligible for sandbox placement. A template being rebuilt stays in the
+// placement inventory, as its node's creates cold-boot from its rootfs
+// (#2537). Placement also admits every node whose published artifact
+// catalogue holds the template, in any status (withCatalogueTemplateHolders),
+// so this list decides alone only before a node's first publication; it
+// keeps the gossiped list on the create path's rule all the same.
 func (s *Store) ListTemplateInventoryIDs(ctx context.Context) (readyIDs, catalogIDs []string, err error) {
 	rows, err := s.rdb.QueryContext(ctx, `
-		SELECT id, status
+		SELECT id, status, ready_at IS NOT NULL
 		FROM firecracker_templates
 		ORDER BY id ASC
 	`)
@@ -5499,12 +5552,15 @@ func (s *Store) ListTemplateInventoryIDs(ctx context.Context) (readyIDs, catalog
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, status string
-		if err := rows.Scan(&id, &status); err != nil {
+		var (
+			id, status string
+			hasReadyAt bool
+		)
+		if err := rows.Scan(&id, &status, &hasReadyAt); err != nil {
 			return nil, nil, fmt.Errorf("scan template inventory id: %w", err)
 		}
 		catalogIDs = append(catalogIDs, id)
-		if status == string(models.TemplateStatusReady) || status == string(models.TemplateStatusReadyNoSnapshot) {
+		if bootable, _ := templateBootable(models.TemplateStatus(status), hasReadyAt); bootable {
 			readyIDs = append(readyIDs, id)
 		}
 	}
@@ -6290,6 +6346,64 @@ func (s *Store) SetCustomDomainStatus(ctx context.Context, hostname string, stat
 		return ErrNotFound
 	}
 	return nil
+}
+
+// AdvanceCustomDomainStatus moves hostname to status, stamped at, only
+// when it is in one of from, and reports whether it moved. The issuance
+// sweep (#132) moves a domain this way, so it never undoes a newer move: a
+// detach, a re-attach (back to pending_dns), or the sweep's own earlier
+// step. One UPDATE that checks its own condition, on the writer.
+func (s *Store) AdvanceCustomDomainStatus(ctx context.Context, hostname string, from []models.CustomDomainStatus, status models.CustomDomainStatus, lastError string, at time.Time) (bool, error) {
+	if hostname == "" || len(from) == 0 {
+		return false, nil
+	}
+	args := []any{string(status), lastError, at.UTC(), hostname}
+	marks := make([]string, len(from))
+	for i, f := range from {
+		marks[i] = "?"
+		args = append(args, string(f))
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE sandbox_custom_domains
+		SET status = ?, last_error = ?, updated_at = ?
+		WHERE hostname = ? AND status IN (`+strings.Join(marks, ",")+`)
+	`, args...)
+	if err != nil {
+		return false, fmt.Errorf("advance custom domain status: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ListCustomDomainsInStatus returns this node's rows in status, oldest
+// change first, at most limit. The issuance sweep reads the issuing rows
+// each pass: a plain read, on the read-only pool.
+func (s *Store) ListCustomDomainsInStatus(ctx context.Context, status models.CustomDomainStatus, limit int) ([]CustomDomainRow, error) {
+	rows, err := s.rdb.QueryContext(ctx, `
+		SELECT hostname, sandbox_id, status, last_error, target_port, created_at, updated_at
+		FROM sandbox_custom_domains
+		WHERE status = ?
+		ORDER BY updated_at ASC, hostname ASC
+		LIMIT ?
+	`, string(status), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list custom domains in status: %w", err)
+	}
+	defer rows.Close()
+	var out []CustomDomainRow
+	for rows.Next() {
+		var r CustomDomainRow
+		var st string
+		if err := rows.Scan(&r.Hostname, &r.SandboxID, &st, &r.LastError, &r.TargetPort, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan custom domain row: %w", err)
+		}
+		r.Status = models.CustomDomainStatus(st)
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate custom domains in status: %w", err)
+	}
+	return out, nil
 }
 
 // loadCustomDomains is the single-sandbox sibling of attachCustomDomainsBulk,

@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -120,25 +119,29 @@ func drainsCleanly(t *testing.T, proc *os.Process, done <-chan struct{}, exitErr
 	t.Logf("workerd drained on SIGTERM and exited with %v", err)
 }
 
-// cpuHasPKU reports whether this CPU has memory protection keys and the
-// kernel turned them on (the pku and ospke flags in /proc/cpuinfo). Only
-// then does V8 on x86-64 make JIT code executable with pkey_mprotect; V8
-// on arm64 has no such code, and arm64 lists neither flag.
-func cpuHasPKU(t *testing.T) bool {
+// v8UsesPKU reports whether V8 holds a memory protection key on this host
+// (pku_test.go): the CPU has the keys, the kernel turned them on, and the
+// kernel has the PKRU fix V8 checks for.
+func v8UsesPKU(t *testing.T) bool {
 	t.Helper()
 	raw, err := os.ReadFile("/proc/cpuinfo")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		name, flags, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(name) != "flags" {
-			continue
-		}
-		f := strings.Fields(flags)
-		return slices.Contains(f, "pku") && slices.Contains(f, "ospke")
+	var uts syscall.Utsname
+	if err := syscall.Uname(&uts); err != nil {
+		t.Fatal(err)
 	}
-	return false
+	var release []byte
+	for _, c := range uts.Release {
+		if c == 0 {
+			break
+		}
+		release = append(release, byte(c))
+	}
+	cpu, fix := cpuinfoHasPKU(string(raw)), kernelHasPkruFix(string(release))
+	t.Logf("CPU has memory protection keys: %v; kernel %s has the PKRU fix: %v", cpu, release, fix)
+	return cpu && fix
 }
 
 // jitlessWorkerd reports whether this workerd starts under --jitless
@@ -218,7 +221,7 @@ func startCatchingStderr(t *testing.T, ctx context.Context, h *Host) (string, er
 // mmap. Without the flag V8 compiles code, and the same filter kills it;
 // the JIT allowlist with the PROT_EXEC rules added, less pkey_mprotect,
 // kills it too, so those rules and that name are what stop a JIT. On an
-// x86-64 CPU with memory protection keys (cpuHasPKU), V8 makes code pages
+// x86-64 CPU with memory protection keys (v8UsesPKU), V8 makes code pages
 // executable with pkey_mprotect, which the rules do not cover: there the
 // JIT allowlist with the rules alone lets it run (CI run 52265078441), so
 // pkey_mprotect must stay out of the jitless allowlist. Elsewhere V8 uses
@@ -247,10 +250,10 @@ func TestJitlessWorkerdUnderTheFilter(t *testing.T) {
 	// With memory protection keys, the PROT_EXEC rules alone do not stop
 	// V8's JIT: it serves, with WebAssembly.
 	rulesAloneServe := ""
-	if cpuHasPKU(t) {
+	if v8UsesPKU(t) {
 		rulesAloneServe = "object"
 	}
-	t.Logf("CPU has memory protection keys: %v", rulesAloneServe != "")
+	t.Logf("V8 uses memory protection keys: %v", rulesAloneServe != "")
 	for _, tc := range []struct {
 		name     string
 		jitless  bool // --jitless in workerd's config

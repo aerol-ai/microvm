@@ -220,17 +220,32 @@ func (h *handlers) listSnapshots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Page the caller's catalogue in the store instead of loading every
-	// tenant's rows and filtering in Go (D9). Daytona's name filter, arbitrary
-	// sort and page-number pagination then run over just this owner's rows.
-	rows, err := h.deps.Service.ListOwnedSnapshots(r.Context(), "", "")
+	// A list that walks the cluster takes one of this node's list slots, or
+	// is answered 503 + Retry-After at once when they are all taken.
+	release, err := clusterlist.Admit(h.deps.ListGate, h.deps.Service.Cluster(), r)
 	if err != nil {
 		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
 		return
 	}
-	snapshots := make([]*models.SandboxSnapshot, 0, len(rows))
-	for _, row := range rows {
-		snapshots = append(snapshots, row.Snapshot)
+	defer release()
+	// Page the caller's catalogue in the store instead of loading every
+	// tenant's rows and filtering in Go (D9), on every node that holds some
+	// of it (allSnapshots). Daytona's name filter, arbitrary sort and
+	// page-number pagination then run over just this owner's rows.
+	snapshots, cov, inCluster, err := h.allSnapshots(r)
+	if err != nil {
+		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
+		return
+	}
+	if inCluster {
+		clusterlist.WriteCoverageHeaders(w, cov, "")
+		if !cov.PlacementViewReady {
+			// As the sandbox list does: a replica still catching up could
+			// leave snapshots out, and a short list must never look whole.
+			w.Header().Set("Retry-After", "1")
+			apihttp.WriteError(w, http.StatusServiceUnavailable, "snapshot index is not ready")
+			return
+		}
 	}
 
 	items := h.filteredSnapshots(r, snapshots, filters)

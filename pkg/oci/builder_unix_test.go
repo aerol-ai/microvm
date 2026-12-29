@@ -550,32 +550,121 @@ func TestWriteInjectFile_ChangedBeforeTheOpen(t *testing.T) {
 	}
 }
 
-// TestInjectFiles_WalkChangedBeforeItActs (#2433): a parent folder is
-// swapped for a symlink out of the rootfs after the walk checked it, just
-// before the walk makes a folder under it or removes the entry it replaces.
-// Neither may happen outside the rootfs.
+// TestInjectFiles_WalkChangedBeforeItActs (#2433, #2438): another writer
+// on the host changes the rootfs while the walk runs, just before one of
+// its checks or acts. The walk holds each parent folder open from its check
+// on and acts only through it, so a parent swapped for a symlink after its
+// check changes nothing: the file lands in the folder that was checked, and
+// nothing outside the rootfs changes. What the walk has not checked yet
+// (the name it is about to make or open) it checks as it is now, and
+// refuses anything but a folder. The rootfs is base/rootfs; outside is
+// base/outside. A swapped parent is renamed to rootfs/moved, so the folder
+// the walk holds is still in the rootfs.
 func TestInjectFiles_WalkChangedBeforeItActs(t *testing.T) {
+	const agent = "agent\n"
+	toolboxd := InjectFile{GuestPath: "/usr/local/bin/toolboxd", Content: []byte(agent)}
+	resolv := InjectFile{GuestPath: "/etc/resolv.conf", Content: []byte("nameserver 10.0.0.2\n"), ReplaceExisting: true}
+	// swap moves the rootfs's folder parent to rootfs/moved and puts a
+	// symlink to target in its place.
+	swap := func(parent, target string) func(t *testing.T, rootfs, outside string) {
+		return func(t *testing.T, rootfs, outside string) {
+			p := filepath.Join(rootfs, parent)
+			if err := os.Rename(p, filepath.Join(rootfs, "moved")); err != nil {
+				t.Fatal(err)
+			}
+			if target == "outside" {
+				target = outside
+			}
+			symlinkTo(t, target, p)
+		}
+	}
 	for _, tc := range []struct {
 		name string
-		// have is the image's tree, under the rootfs.
-		have    map[string]string
-		file    InjectFile
-		act     string
-		rel     string // the entry the act is for
-		parent  string // the folder swapped for a symlink to outside
-		outside map[string]string
-		// gone must still be missing outside after the build, kept still
-		// there with its content.
-		gone, kept string
+		// have is the image's tree under the rootfs, outside the host's.
+		have, outside map[string]string
+		file          InjectFile
+		act, rel      string // the hook the change runs at
+		change        func(t *testing.T, rootfs, outside string)
+		wantErr       string // empty: the write succeeds
+		// want maps a path under base to the content it must have after;
+		// gone lists paths under base that must not exist.
+		want map[string]string
+		gone []string
 	}{
 		{name: "a parent folder, before the walk makes a folder under it",
-			have: map[string]string{"usr/.keep": ""}, file: InjectFile{GuestPath: "/usr/local/bin/toolboxd", Content: []byte("agent\n")},
-			act: "mkdir", rel: "usr/local", parent: "usr", gone: "local"},
+			have: map[string]string{"usr/.keep": ""}, file: toolboxd,
+			act: "mkdir", rel: "usr/local", change: swap("usr", "outside"),
+			want: map[string]string{"rootfs/moved/local/bin/toolboxd": agent}, gone: []string{"outside/local"}},
 		{name: "a parent folder, before the walk removes the entry it replaces",
-			have: map[string]string{"etc/resolv.conf": "image\n"},
-			file: InjectFile{GuestPath: "/etc/resolv.conf", Content: []byte("nameserver 10.0.0.2\n"), ReplaceExisting: true},
-			act:  "remove", rel: "etc/resolv.conf", parent: "etc",
-			outside: map[string]string{"resolv.conf": "host\n"}, kept: "resolv.conf"},
+			have: map[string]string{"etc/resolv.conf": "image\n"}, outside: map[string]string{"resolv.conf": "host\n"}, file: resolv,
+			act: "remove", rel: "etc/resolv.conf", change: swap("etc", "outside"),
+			want: map[string]string{"rootfs/moved/resolv.conf": "nameserver 10.0.0.2\n", "outside/resolv.conf": "host\n"}},
+		// The same swaps for a symlink to another folder of the image,
+		// which os.Root follows: the review of #2437 saw the mkdir, the
+		// remove and a fresh open land in that folder.
+		{name: "a parent folder, before the walk makes a folder under it, for another folder of the image",
+			have: map[string]string{"usr/.keep": "", "opt/.keep": ""}, file: toolboxd,
+			act: "mkdir", rel: "usr/local", change: swap("usr", "opt"),
+			want: map[string]string{"rootfs/moved/local/bin/toolboxd": agent}, gone: []string{"rootfs/opt/local"}},
+		{name: "a parent folder, before the walk removes the entry it replaces, for another folder of the image",
+			have: map[string]string{"etc/resolv.conf": "image\n", "opt/resolv.conf": "other\n"}, file: resolv,
+			act: "remove", rel: "etc/resolv.conf", change: swap("etc", "opt"),
+			want: map[string]string{"rootfs/moved/resolv.conf": "nameserver 10.0.0.2\n", "rootfs/opt/resolv.conf": "other\n"}},
+		{name: "a parent folder, before a fresh open, for another folder of the image",
+			have: map[string]string{"usr/local/bin/.keep": "", "opt/local/bin/.keep": ""}, file: toolboxd,
+			act: "open", rel: "toolboxd", change: swap("usr", "opt"),
+			want: map[string]string{"rootfs/moved/local/bin/toolboxd": agent}, gone: []string{"rootfs/opt/local/bin/toolboxd"}},
+		// The walk's Lstat of a parent: on a host path, it would follow
+		// the swapped usr out of the rootfs and find a file there.
+		{name: "a parent folder, before the walk checks the folder under it",
+			have: map[string]string{"usr/local/.keep": ""}, outside: map[string]string{"local": "host\n"}, file: toolboxd,
+			act: "lstat", rel: "usr/local", change: swap("usr", "outside"),
+			want: map[string]string{"rootfs/moved/local/bin/toolboxd": agent, "outside/local": "host\n"}},
+		// The walk's Lstat of the entry: on a host path, it would follow
+		// the swapped usr out of the rootfs and find a folder there.
+		{name: "a parent folder, before the walk checks the entry it writes",
+			have:    map[string]string{"usr/local/bin/toolboxd": "old\n"},
+			outside: map[string]string{"local/bin/toolboxd/keep": "host\n"}, file: toolboxd,
+			act: "lstat", rel: "usr/local/bin/toolboxd", change: swap("usr", "outside"),
+			want: map[string]string{"rootfs/moved/local/bin/toolboxd": agent, "outside/local/bin/toolboxd/keep": "host\n"}},
+		// A mkdir that finds something there looks again.
+		{name: "a symlink made where the walk makes a folder",
+			have: map[string]string{"usr/.keep": "", "opt/.keep": ""}, file: toolboxd,
+			act: "mkdir", rel: "usr/local", wantErr: "is a symlink",
+			change: func(t *testing.T, rootfs, _ string) { symlinkTo(t, "../opt", filepath.Join(rootfs, "usr", "local")) },
+			gone:   []string{"rootfs/opt/bin"}},
+		{name: "a file made where the walk makes a folder",
+			have: map[string]string{"usr/.keep": ""}, file: toolboxd,
+			act: "mkdir", rel: "usr/local", wantErr: "is not a directory",
+			change: func(t *testing.T, rootfs, _ string) {
+				if err := os.WriteFile(filepath.Join(rootfs, "usr", "local"), []byte("theirs\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: map[string]string{"rootfs/usr/local": "theirs\n"}},
+		// The held folder is gone: the mkdir in it fails, and is not
+		// made again somewhere by name.
+		{name: "a parent folder removed before the walk makes a folder under it",
+			have: map[string]string{"usr/.keep": ""}, file: toolboxd,
+			act: "mkdir", rel: "usr/local", wantErr: "oci: inject mkdir",
+			change: func(t *testing.T, rootfs, _ string) {
+				for _, p := range []string{"usr/.keep", "usr"} {
+					if err := os.Remove(filepath.Join(rootfs, p)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			},
+			gone: []string{"rootfs/usr"}},
+		// The open of a parent follows a symlink that stays in the rootfs,
+		// so it must open the folder its Lstat saw.
+		{name: "a parent folder, between its check and its open, for another folder of the image",
+			have: map[string]string{"usr/.keep": "", "opt/.keep": ""}, file: toolboxd,
+			act: "openroot", rel: "usr", change: swap("usr", "opt"), wantErr: "changed between its check and its open",
+			gone: []string{"rootfs/opt/local", "rootfs/moved/local"}},
+		{name: "a parent folder, between its check and its open, for a folder outside",
+			have: map[string]string{"usr/.keep": ""}, file: toolboxd,
+			act: "openroot", rel: "usr", change: swap("usr", "outside"), wantErr: "escapes from parent",
+			gone: []string{"outside/local", "rootfs/moved/local"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := t.TempDir()
@@ -601,27 +690,26 @@ func TestInjectFiles_WalkChangedBeforeItActs(t *testing.T) {
 			ran := false
 			beforeAct(t, tc.act, tc.rel, func() {
 				ran = true
-				p := filepath.Join(rootfs, tc.parent)
-				if err := os.Rename(p, filepath.Join(base, "moved")); err != nil {
-					t.Fatal(err)
-				}
-				symlinkTo(t, outside, p)
+				tc.change(t, rootfs, outside)
 			})
 			err := injectFiles(rootfs, []InjectFile{tc.file})
 			if !ran {
 				t.Fatalf("the walk never reached its %s of %s", tc.act, tc.rel)
 			}
-			if err == nil || !strings.Contains(err.Error(), "escapes from parent") {
-				t.Fatalf("injectFiles = %v, want it refused (escapes from parent)", err)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Fatalf("injectFiles: %v", err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("injectFiles = %v, want an error saying %q", err, tc.wantErr)
 			}
-			if tc.gone != "" {
-				if _, err := os.Lstat(filepath.Join(outside, tc.gone)); !errors.Is(err, fs.ErrNotExist) {
-					t.Fatalf("the walk made %s outside the rootfs (%v)", tc.gone, err)
+			for rel, content := range tc.want {
+				if got, err := os.ReadFile(filepath.Join(base, rel)); err != nil || string(got) != content {
+					t.Fatalf("%s = %q (%v), want %q", rel, got, err, content)
 				}
 			}
-			if tc.kept != "" {
-				if got, err := os.ReadFile(filepath.Join(outside, tc.kept)); err != nil || string(got) != tc.outside[tc.kept] {
-					t.Fatalf("outside %s = %q (%v): the walk removed or changed it", tc.kept, got, err)
+			for _, rel := range tc.gone {
+				if _, err := os.Lstat(filepath.Join(base, rel)); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("the walk made %s (%v)", rel, err)
 				}
 			}
 		})

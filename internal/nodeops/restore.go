@@ -232,14 +232,14 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 		// The Raft files came back from the backup: the next start decides
 		// whether the cell's history went back (restore_generation.go). A
 		// worker's backup holds no Raft files and asks nothing.
-		raftDir := r.path(r.raft)
-		if err := writeRestoreRequest(raftDir, r.stamp); err != nil {
+		voters, ok, err := r.restoreRequest()
+		if err != nil {
 			return res, fmt.Errorf("the restore is in place, but %s could not be written (%w): create that file before starting sandboxd, or the cell keeps its generation id",
-				filepath.Join(raftDir, raftlogdir.RestoreRequestName), err)
+				filepath.Join(r.path(r.raft), raftlogdir.RestoreRequestName), err)
 		}
 		if !o.noGenerationReport {
 			restored, _ := ReadNode(r.path(archiveConfig))
-			reportRestoredGeneration(o.Out, o.Err, raftDir, restored, readEnvValue(r.path(archiveConfig), "SB_BOOTSTRAP_PEERS"))
+			reportRestoredGeneration(o.Out, o.Err, voters, ok, restored, readEnvValue(r.path(archiveConfig), "SB_BOOTSTRAP_PEERS"))
 		}
 	}
 	// The wrapped key and the ring were written 0600 (restorer.mode): a

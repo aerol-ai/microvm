@@ -56,10 +56,10 @@ func TestTokenCarryStore(t *testing.T) {
 	if err != nil || !ok || b.GenerationID != "gen-b" || b.Cursor != 9 || b.Cut != "5" || !slices.Equal(b.TokenIDs, []string{"tok_1"}) {
 		t.Fatalf("base = %+v, %v, %v", b, ok, err)
 	}
-	if _, err := c.CommitCarry(ctx, "gen-a", []string{"tok_2"}); !errors.Is(err, identity.ErrCarryBaseGone) {
+	if _, err := c.CommitCarry(ctx, "gen-a", []string{"tok_2"}, nil); !errors.Is(err, identity.ErrCarryBaseGone) {
 		t.Fatalf("a commit for another generation = %v, want identity.ErrCarryBaseGone", err)
 	}
-	if skipped, err := c.CommitCarry(ctx, "gen-b", []string{"tok_2", "tok_3"}); err != nil || skipped != 0 {
+	if skipped, err := c.CommitCarry(ctx, "gen-b", []string{"tok_2", "tok_3"}, nil); err != nil || skipped != 0 {
 		t.Fatalf("commit = %d, %v", skipped, err)
 	}
 	if err := c.ReleaseCarry(ctx, []string{"tok_2"}, false); err != nil {

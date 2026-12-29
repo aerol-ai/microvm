@@ -1151,8 +1151,9 @@ public class MicroVMClient {
      *
      * <p>Throws {@link MicroVMException} wrapping HTTP 412 when the
      * template is in a state where rebuild is unsafe (build in flight) or
-     * unsupported ({@code ready_no_snapshot} / {@code failed} — those need
-     * delete+recreate today).
+     * unsupported ({@code failed}, which needs delete+recreate;
+     * {@code ready_no_snapshot} on a server that takes no snapshots). A
+     * {@code ready_no_snapshot} template is otherwise rebuilt from its disk.
      */
     public Template rebuildTemplate(String templateId) {
         return doJson("POST", versioned("/templates/" + templateId + "/rebuild"), null, Template.class);

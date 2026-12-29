@@ -123,6 +123,9 @@ type Server struct {
 	FailSessions bool
 	// FailExpose makes POST /ports/{port} fail with 500.
 	FailExpose bool
+	// TCPNoAddress answers a tcp expose with no public_url and no host, as
+	// an install whose ingress publishes no host-port range does (#2072).
+	TCPNoAddress bool
 	// DropAttach upgrades the session websocket and closes it before an
 	// exit message, so Wait returns an error instead of a code.
 	DropAttach bool
@@ -528,7 +531,7 @@ func (s *Server) sandboxRoute(w http.ResponseWriter, r *http.Request, id, sub st
 		writeJSON(w, http.StatusOK, row)
 	case strings.HasPrefix(sub, "ports/") && r.Method == http.MethodPost:
 		s.mu.Lock()
-		failExpose := s.FailExpose
+		failExpose, noAddress := s.FailExpose, s.TCPNoAddress
 		s.mu.Unlock()
 		if failExpose {
 			writeErr(w, http.StatusInternalServerError, "expose failed")
@@ -544,6 +547,9 @@ func (s *Server) sandboxRoute(w http.ResponseWriter, r *http.Request, id, sub st
 			resp.Protocol = "tcp"
 			resp.Host = "127.0.0.1"
 			resp.HostPort = 40000 + port
+			if noAddress {
+				resp.PublicURL, resp.Host = "", ""
+			}
 		}
 		writeJSON(w, http.StatusOK, resp)
 	case sub == "snapshot" && r.Method == http.MethodPost:

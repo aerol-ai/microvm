@@ -261,7 +261,27 @@ type netstatsServiceSink struct{ svc *Service }
 
 func (k netstatsServiceSink) HandleSamples(ctx context.Context, samples []netstats.Sample) {
 	k.svc.drainWasmNetworkCounters(ctx)
+	netstats.RecordActiveTCPFloor(k.activeTCPFloorCount(samples))
 	k.handleNetworkSamples(ctx, samples)
+}
+
+// activeTCPFloorCount counts the sandboxes in one poll that the idle sweep
+// treats as active only because a TCP connection is open: no bytes moved,
+// and the sweep reads the netstats floor because a direct-route bypass is
+// on (activityFloorFor). Without a bypass the floor is not read, so no
+// sandbox is held awake this way and the count is 0. Only the poller's
+// samples are counted here; the WASM mediator's never carry ActiveTCP.
+func (k netstatsServiceSink) activeTCPFloorCount(samples []netstats.Sample) int {
+	if !k.svc.anyBypassEnabled() {
+		return 0
+	}
+	held := 0
+	for _, sample := range samples {
+		if sample.ActiveTCP && sample.BytesIn == 0 && sample.BytesOut == 0 {
+			held++
+		}
+	}
+	return held
 }
 
 func (k netstatsServiceSink) handleNetworkSamples(ctx context.Context, samples []netstats.Sample) {

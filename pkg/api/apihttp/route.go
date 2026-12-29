@@ -42,6 +42,10 @@ type Denial struct {
 	// NodeSelfCall is a node's call that its role allowed, refused
 	// because no node calls the route as itself (node_self_calls.go).
 	NodeSelfCall bool
+	// NodeForward is a forward a node spoke for itself that its role
+	// allowed, refused because no node's tool needs the route on another
+	// node (node_forwards.go).
+	NodeForward bool
 }
 
 // Hint is the D9 hint for a token or OIDC caller ("role viewer on team
@@ -62,6 +66,8 @@ func (d Denial) Message() string {
 	switch {
 	case d.NodeSelfCall:
 		return nodeSelfCallMessage(d.Access)
+	case d.NodeForward:
+		return nodeForwardMessage(d.Access)
 	case d.Access.NodeLimited() && d.Permission != controlplane.PermClusterInternal:
 		// Node certificates get only what their role needs. The text names
 		// the node and its role, which the peer already knows, and what to
@@ -276,7 +282,7 @@ func authorize(classify func(*http.Request) controlplane.Permission, grant NodeG
 		access, ok := controlplane.AccessFromContext(r.Context())
 		call := RouteCall{Permission: perm, Access: access, HasAccess: ok}
 		verdict := EnrollmentRefused
-		selfCall := false
+		selfCall, nodeForward := false, false
 		if ok {
 			call.Allowed = access.Can(perm) || (grant != nil && access.NodeLimited() && grant(r, access))
 			if !call.Allowed && enroll != nil && access.Enrollment() {
@@ -286,6 +292,9 @@ func authorize(classify func(*http.Request) controlplane.Permission, grant NodeG
 			// After the role: this only narrows what a node's role allowed.
 			if call.Allowed && refuseNodeSelfCall(r, perm, access) {
 				call.Allowed, selfCall = false, true
+			}
+			if call.Allowed && refuseNodeForward(r, perm, access) {
+				call.Allowed, nodeForward = false, true
 			}
 		} else {
 			call.Allowed = teamVerb(perm)
@@ -299,7 +308,7 @@ func authorize(classify func(*http.Request) controlplane.Permission, grant NodeG
 			case EnrollmentLeaderUnknown:
 				writeLeaderUnknown(w)
 			default:
-				deny(w, r, Denial{Permission: perm, Access: access, NodeSelfCall: selfCall})
+				deny(w, r, Denial{Permission: perm, Access: access, NodeSelfCall: selfCall, NodeForward: nodeForward})
 			}
 			if audit != nil {
 				audit(w, r, call, nil)

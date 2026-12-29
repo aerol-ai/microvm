@@ -31,7 +31,7 @@
 #   only443    a pod in B reaches A through the forwarders on 443, and none
 #              of A's own ports: B's nodes carry a firewall (chain BYOC-LAB,
 #              the customer's) that lets out only 443 and DNS, and nothing
-#              at all to A
+#              at all to A. In proxy mode (below) it runs onlyproxy
 #   members    A lists every B gateway and worker alive
 #   create-exec a sandbox made through a B gateway runs a command
 #   tokens     a sandbox token minted through a B gateway runs a command
@@ -103,6 +103,20 @@
 #   agentback  puts back the agent image and B's operator, if a killed
 #              agentcut left them out
 #
+# Proxy mode (#2128): BYOC_LAB_EGRESS=proxy at up lets B out only through
+# the customer's HTTP CONNECT proxy (proxy.py, container byoc-proxy on the
+# kind network, port 3128). B's firewall lets B's nodes out only to it, and
+# not to 443 anywhere. B is installed with orchestrator.remote.proxy.url,
+# so the gateways' links, the joins and B's operator take it. The API's
+# forwarder serves TLS (edge.py with a self-signed certificate for
+# byoc-edge-api, which B's operator trusts by caBundleSecret), as
+# HTTPS_PROXY covers only https:// URLs. Pod mode works with it too. A
+# podcut cuts the proxy as well.
+#   onlyproxy  a pod in B reaches the proxy, and neither the forwarders nor
+#              A's own ports straight; the proxy tunneled to the link, the
+#              join and the API; every connection each forwarder took came
+#              from the proxy, none straight from B
+#
 # The spike's steps (Phase 1 item 0), run on cells that are up:
 #   netem      puts BYOC_LAB_NETEM (tc netem arguments, for example
 #              "delay 20ms loss 1%") between the cells, on each forwarder;
@@ -116,13 +130,17 @@
 #              failed over
 #
 # Needs Docker, kind, kubectl, curl, python3, htpasswd, perl (for redact)
-# and Helm 3.8 or later (HELM). It touches only what it makes: the kind
-# clusters aerolvm-byoc-a and aerolvm-byoc-b, the byoc-edge-* containers
-# and <state-dir>, which holds each cluster's own kubeconfig (never
-# ~/.kube/config). Each cluster carries the owner id of the state folder
-# that made it: up refuses, and down keeps, a cluster another state folder
-# made. up also stops when one of the lab's ports (BYOC_LAB_PORT_*) is
-# already taken. About 4 CPUs and 8 GiB of Docker's memory. The images
+# and Helm 3.8 or later (HELM), and openssl in proxy mode. It touches only
+# what it makes: the kind clusters aerolvm-byoc-a and aerolvm-byoc-b, the
+# byoc-edge-* containers, byoc-proxy in proxy mode, and <state-dir>,
+# which holds each cluster's own kubeconfig (never ~/.kube/config). Each
+# cluster carries the owner id of the state folder that made it: up
+# refuses, and down keeps, a cluster another state folder made. up also
+# stops when one of the lab's ports (BYOC_LAB_PORT_*) is already taken.
+# About 4 CPUs and 8 GiB of Docker's memory, and about 36
+# GiB of free disk in Docker: up stops before it builds anything with less
+# (BYOC_LAB_DISK_GB), and so does upgrade with less than its own part
+# (BYOC_LAB_UPGRADE_DISK_GB; see disk_room). The images
 # come from ECR Public, not Docker Hub, but for Dex's, kind's node image
 # and the Dockerfiles' frontend: they come from Google's Docker Hub
 # mirror, mirror.gcr.io, pinned by digest. The build's debian base must be
@@ -194,10 +212,31 @@ need() { command -v "$1" >/dev/null || die "needs $1 on PATH"; }
 # up, not by this run's environment.
 install_mode="${BYOC_LAB_INSTALL:-default}"
 case "$install_mode" in default | pod) ;; *) die "BYOC_LAB_INSTALL is default or pod, got $install_mode" ;; esac
+# B's way out: direct (B's firewall lets out TCP 443) or proxy (only the
+# customer's proxy, #2128). up keeps it in <state-dir>/egress-mode, as it
+# keeps the install mode.
+egress_mode="${BYOC_LAB_EGRESS:-direct}"
+case "$egress_mode" in direct | proxy) ;; *) die "BYOC_LAB_EGRESS is direct or proxy, got $egress_mode" ;; esac
 # Here, not at root_wait: "4m" would stop up in bash's arithmetic, after
 # both cells were made.
 [[ "$root_wait_max" =~ ^[1-9][0-9]*$ ]] || die "BYOC_LAB_ROOT_WAIT is a whole number of seconds, got $root_wait_max"
+# The free disk Docker must have, in GiB, before up and upgrade build
+# (disk_room); 0 skips the check. up's 36 is the lab's peak from a clean
+# start, about 26 GiB, plus the 8 GiB a gate runner keeps free, plus a
+# little room. The peak comes in upgrade: its second build, loaded into
+# every kind node. upgrade's own need is its part of that peak, about
+# 12 GiB (its second images, in Docker and in every kind node), plus the
+# same 8 and room: a lab that has been up a while may have less than it
+# had at up.
+disk_up_gb="${BYOC_LAB_DISK_GB:-36}"
+disk_upgrade_gb="${BYOC_LAB_UPGRADE_DISK_GB:-22}"
+[[ "$disk_up_gb" =~ ^(0|[1-9][0-9]*)$ ]] || die "BYOC_LAB_DISK_GB is a whole number of GiB, got $disk_up_gb"
+[[ "$disk_upgrade_gb" =~ ^(0|[1-9][0-9]*)$ ]] || die "BYOC_LAB_UPGRADE_DISK_GB is a whole number of GiB, got $disk_upgrade_gb"
 b_mode() { cat "$sd/install-mode" 2>/dev/null || echo default; }
+b_egress() { cat "$sd/egress-mode" 2>/dev/null || echo direct; }
+# The customer's proxy in proxy mode (proxy.py): its container and port.
+proxy_name=byoc-proxy
+proxy_port=3128
 # B's sandbox pods in pod mode (podMode.sandboxNamespace, the chart's default).
 SNS=aerolvm-sandboxes
 
@@ -624,16 +663,50 @@ edge_up() {
     esac
     [[ -n "$port" ]] || die "no NodePort for $name on cell A"
     docker rm -f "byoc-edge-$name" >/dev/null 2>&1 || true
+    if [[ "$name" == api && "$egress_mode" == proxy ]]; then
+      api_tls
+      docker create --name byoc-edge-api --network kind -v "$HERE/edge.py:/edge.py:ro" "$python_image" \
+        python -u /edge.py 443 "$aip" "$port" /tls/tls.crt /tls/tls.key >/dev/null
+      docker cp "$sd/api-tls/." byoc-edge-api:/tls >/dev/null
+      docker start byoc-edge-api >/dev/null
+      continue
+    fi
     docker run -d --name "byoc-edge-$name" --network kind -v "$HERE/edge.py:/edge.py:ro" "$python_image" \
       python -u /edge.py 443 "$aip" "$port" >/dev/null
   done
+  [[ "$egress_mode" != proxy ]] || proxy_up
+}
+
+# api_tls: in proxy mode the API's forwarder serves TLS, as Aerol's real
+# API entry does (edge.py). Its certificate is self-signed, for the name
+# byoc-edge-api: the proxy looks that name up on the kind network, and B
+# never does. Made again at each up, so it never runs out on a lab kept
+# up; B's operator trusts it by caBundleSecret (install_b).
+api_tls() {
+  mkdir -p "$sd/api-tls"
+  (umask 077; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -subj /CN=byoc-edge-api -addext subjectAltName=DNS:byoc-edge-api \
+    -keyout "$sd/api-tls/tls.key" -out "$sd/api-tls/tls.crt" 2>/dev/null) ||
+    die "could not make the API forwarder's certificate (needs openssl req with -addext)"
+}
+
+# proxy_up: the customer's HTTP CONNECT proxy (proxy.py) in proxy mode: a
+# container on the kind network, like the forwarders, but on B's side of
+# A's edge. It tunnels to port 443 alone. Made again at each up, so its
+# log holds this run's tunnels only.
+proxy_up() {
+  docker rm -f "$proxy_name" >/dev/null 2>&1 || true
+  docker run -d --name "$proxy_name" --network kind -v "$HERE/proxy.py:/proxy.py:ro" "$python_image" \
+    python -u /proxy.py "$proxy_port" >/dev/null
 }
 
 # firewall: the customer's firewall, on each of B's kind nodes (every pod's
 # traffic leaves through its node). Out of the node (eth0) go only replies,
 # B's own nodes, pods and Services, DNS and TCP 443; nothing at all goes to
-# A's nodes. Set before B is installed, so B never had another way to A.
-# Run again, it starts the chain over.
+# A's nodes. In proxy mode the proxy's port takes 443's place: B's nodes
+# reach nothing else outside, and not 443 anywhere (IPv6 is shut but for
+# DNS). Set before B is installed, so B never had another way to A. Run
+# again, it starts the chain over.
 #
 # DNS is let out by the port it was sent to, not the port it leaves on.
 # kind points a node's resolv.conf at Docker's host address and a nat
@@ -644,7 +717,8 @@ edge_up() {
 # by name again: an image pull, or the kubelet or kube-proxy dialing the
 # API server after a stall.
 firewall() {
-  local node aips="" bips="" ip
+  local node aips="" bips="" ip out="-p tcp --dport 443"
+  [[ "$egress_mode" != proxy ]] || out="-d $(node_ip "$proxy_name") -p tcp --dport $proxy_port"
   for node in $(kind get nodes --name "$A"); do aips+=" $(node_ip "$node")"; done
   for node in $(kind get nodes --name "$B"); do bips+=" $(node_ip "$node")"; done
   for node in $(kind get nodes --name "$B"); do
@@ -660,7 +734,7 @@ firewall() {
       for ip in $bips "$b_pods" "$b_services"; do echo "iptables -A BYOC-LAB -d $ip -j RETURN"; done
       echo 'iptables -A BYOC-LAB -p udp -m conntrack --ctorigdstport 53 -j RETURN'
       echo 'iptables -A BYOC-LAB -p tcp -m conntrack --ctorigdstport 53 -j RETURN'
-      echo 'iptables -A BYOC-LAB -p tcp --dport 443 -j RETURN'
+      echo "iptables -A BYOC-LAB $out -j RETURN"
       echo 'iptables -A BYOC-LAB -j REJECT'
       for c in FORWARD OUTPUT; do
         echo "iptables -C $c -o eth0 -j BYOC-LAB 2>/dev/null || iptables -I $c 1 -o eth0 -j BYOC-LAB"
@@ -672,7 +746,7 @@ firewall() {
       echo 'ip6tables -A BYOC-LAB -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN'
       echo 'ip6tables -A BYOC-LAB -p udp -m conntrack --ctorigdstport 53 -j RETURN'
       echo 'ip6tables -A BYOC-LAB -p tcp -m conntrack --ctorigdstport 53 -j RETURN'
-      echo 'ip6tables -A BYOC-LAB -p tcp --dport 443 -j RETURN'
+      [[ "$egress_mode" == proxy ]] || echo 'ip6tables -A BYOC-LAB -p tcp --dport 443 -j RETURN'
       echo 'ip6tables -A BYOC-LAB -j REJECT'
       for c in FORWARD OUTPUT; do
         echo "ip6tables -C $c -o eth0 -j BYOC-LAB 2>/dev/null || ip6tables -I $c 1 -o eth0 -j BYOC-LAB"
@@ -856,7 +930,7 @@ dex_login() {
 }
 
 install_b() {
-  local api join link
+  local api join link out api_vals
   api="$(node_ip byoc-edge-api)" join="$(node_ip byoc-edge-join)" link="$(node_ip byoc-edge-link)"
   # identity: B's gateways take B's own sign-ins (identity_file) and the API
   # tokens they make. The worker namespace's copy of the identity file is
@@ -865,7 +939,22 @@ install_b() {
   # uses; a smaller one leaves a worker's runtime container under 1 GiB.
   # extraEgressCIDRs: workers join through the join forwarder, which here
   # has a private address; the chart's worker policy shuts those (as for a
-  # customer who reaches Aerol through PrivateLink).
+  # customer who reaches Aerol through PrivateLink). In proxy mode they
+  # join, and pull images, through the proxy, which has one too.
+  # Proxy mode (#2128): B takes the proxy by orchestrator.remote.proxy.url,
+  # and its operator calls the API's TLS forwarder by name (api_tls),
+  # trusting its certificate by caBundleSecret, not with insecureAPI.
+  out="$join"
+  api_vals="apiURL: http://$api:443
+      insecureAPI: true"
+  if [[ "$egress_mode" == proxy ]]; then
+    out="$(node_ip "$proxy_name")"
+    kb -n "$NS" create secret generic byoc-lab-api-ca --from-file=ca.crt="$sd/api-tls/tls.crt" \
+      --dry-run=client -o yaml | kb apply -f - >/dev/null
+    api_vals="apiURL: https://byoc-edge-api:443
+      caBundleSecret: byoc-lab-api-ca
+      proxy: { url: \"http://$out:$proxy_port\" }"
+  fi
   # edge: the previews step's. Its certificate comes from a self-signed
   # issuer, as scripts/k8s-dev.sh makes; cert-manager's webhook answers a
   # little after it reports Available.
@@ -915,7 +1004,7 @@ worker:
     # 443 from the fetcher pod (fetcher_up) needs its own allow.
     mode_vals="worker: { diskFloorRatio: \"0\" }
 networkPolicy:
-  extraEgressCIDRs: [\"$join/32\"]
+  extraEgressCIDRs: [\"$out/32\"]
   extraIngressFrom:
     - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: $NS } }
       podSelector: { matchLabels: { app: byoc-lab-fetch } }
@@ -948,8 +1037,7 @@ cluster:
       decommission: { drainWindow: 30s, deadline: 5m }
   orchestrator:
     remote:
-      apiURL: http://$api:443
-      insecureAPI: true
+      $api_vals
       joinURL: https://$join:443
       endpoints: ["$link:443"]
       enrollmentSecret: byoc-enrollment
@@ -982,16 +1070,44 @@ ports_free() {
   done
 }
 
+# disk_image: what disk_room reads Docker's free disk with (ECR Public, as
+# the lab's other images).
+disk_image=public.ecr.aws/docker/library/alpine:3.20
+
+# disk_room <GiB> <variable> <what>: succeeds when Docker has at least
+# <GiB> of free disk, or <GiB> is 0; otherwise prints why <what> cannot
+# start, and fails. It reads the free disk inside Docker, with df in a
+# container: on macOS Docker's disk is a file of fixed size in a VM, and
+# the host's df does not see it fill. Two gate runs that started with too
+# little lost their upgrade step and every step after it, about 30
+# minutes in, when the runner stopped them under 8 GiB free. A free disk
+# it cannot read stops the run too.
+disk_room() {
+  local free
+  (($1)) || return 0
+  free="$(docker run --rm "$disk_image" df -Pk / 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ {print int($4 / 1048576)}' || true)"
+  if [[ -z "$free" ]]; then
+    echo "could not read Docker's free disk (df in a $disk_image container); $3 needs about $1 GiB. Set $2=0 to skip this check"
+    return 1
+  fi
+  ((free < $1)) || return 0
+  echo "Docker has $free GiB of free disk; $3 needs about $1 GiB. Free some space in Docker first, or set $2 to what this machine needs"
+  return 1
+}
+
 up() {
-  local c rc=0
+  local c rc=0 why how
   need docker; need kind; need kubectl; need curl; need python3; need htpasswd; need perl; need "$helm"
+  [[ "$egress_mode" != proxy ]] || need openssl
   "$helm" version --template '{{.Version}}' | grep -Eq '^v3\.([89]|[1-9][0-9])\.' || die "needs Helm 3.8 or later (HELM=...)"
   ports_free
   check_owner "$A"
   check_owner "$B"
+  why="$(disk_room "$disk_up_gb" BYOC_LAB_DISK_GB "the lab (its upgrade step takes about 26 GiB at its peak)")" || die "$why"
   : >"$report"
   echo "$run_start" >"$sd/run-start"
   echo "$install_mode" >"$sd/install-mode"
+  echo "$egress_mode" >"$sd/egress-mode"
   # A new cell A has a new admin token, and a new cell B a new signer
   # Secret: never use the last run's tokens.
   rm -f "$sd/auth-a" "$sd/auth-b" "$sd/auth-b.new" "$sd/auth-dex" "$sd/auth-dex2"
@@ -1007,7 +1123,9 @@ up() {
   node_dns
   enroll
   install_b
-  step 0 "up: cell A (controlOnly) and cell B (remote, $install_mode install) are Ready"
+  how="$install_mode install"
+  [[ "$egress_mode" != proxy ]] || how+=", out only through a proxy"
+  step 0 "up: cell A (controlOnly) and cell B (remote, $how) are Ready"
   auth b || rc=1
   step "$rc" "up: B's admin signed in through Dex and made B's first API token at a B gateway"
   ((rc)) || { gate_snap after-mint; root_wait; }
@@ -1122,6 +1240,10 @@ YAML
 
 check_only443() {
   local aip api join link apiport joinport linkport out
+  if [[ "$(b_egress)" == proxy ]]; then
+    check_onlyproxy
+    return 0
+  fi
   aip="$(node_ip "$A-control-plane")"
   api="$(node_ip byoc-edge-api)" join="$(node_ip byoc-edge-join)" link="$(node_ip byoc-edge-link)"
   apiport="$(ka -n "$NS" get svc byoc-lab-entry -o jsonpath='{.spec.ports[?(@.name=="api")].nodePort}')"
@@ -1138,6 +1260,46 @@ check_only443() {
   rc=0
   [[ "$out" -gt 0 ]] || rc=1
   step "$rc" "only443: the gateways' links went through the link forwarder ($out connections)"
+}
+
+# check_onlyproxy (proxy mode, #2128): B's way out is the customer's proxy
+# alone. A pod in B reaches the proxy, and neither the forwarders nor A's
+# own ports straight. The proxy's log shows tunnels to the link (the
+# gateways), the join (the gateways' and workers' joins) and the API (B's
+# operator, by name). Each forwarder's log shows every connection it took
+# came from the proxy's address: none came straight from a B node, so
+# the link and the joins B runs on went through the proxy. A NOTE lists
+# every tunnel's target, so a sandbox image pulled through the proxy (an
+# ECR Public host) shows there too, and every refusal.
+check_onlyproxy() {
+  local aip api join link proxy apiport joinport linkport out pl rc t n m counts name
+  aip="$(node_ip "$A-control-plane")" proxy="$(node_ip "$proxy_name")"
+  api="$(node_ip byoc-edge-api)" join="$(node_ip byoc-edge-join)" link="$(node_ip byoc-edge-link)"
+  apiport="$(ka -n "$NS" get svc byoc-lab-entry -o jsonpath='{.spec.ports[?(@.name=="api")].nodePort}')"
+  joinport="$(ka -n "$NS" get svc byoc-lab-entry -o jsonpath='{.spec.ports[?(@.name=="join")].nodePort}')"
+  linkport="$(ka -n "$NS" get svc aerolvm-link -o jsonpath='{.spec.ports[0].nodePort}')"
+  out="$(probe "$proxy" "$proxy_port" "$api" 443 "$join" 443 "$link" 443 "$aip" "$apiport" "$aip" "$joinport" "$aip" "$linkport" "$aip" 6443)"
+  rc=0
+  grep -qx "$proxy:$proxy_port ok" <<<"$out" || rc=1
+  [[ "$(grep -c ' no$' <<<"$out" || true)" == 7 ]] || rc=1
+  step "$rc" "onlyproxy: a pod in B reaches the proxy, and neither the forwarders nor A's own ports straight" "$(tr '\n' ' ' <<<"$out")"
+  pl="$(docker logs "$proxy_name" 2>&1 || true)"
+  rc=0 counts=""
+  for t in "$link:443" "$join:443" byoc-edge-api:443; do
+    n="$(awk -v t="$t" '$1 == "connect" && $NF == t' <<<"$pl" | wc -l | tr -d ' ')"
+    ((n > 0)) || rc=1
+    counts+=" $t $n,"
+  done
+  step "$rc" "onlyproxy: the gateways' links, the joins and B's operator's API calls went through the proxy (tunnels to${counts%,})"
+  rc=0 counts=""
+  for name in link join api; do
+    read -r n m < <(docker logs "byoc-edge-$name" 2>&1 | awk -v p="$proxy" '$1 == "conn" && $3 == "from" {n++; if ($4 != p) m++} END {print n + 0, m + 0}')
+    ((n > 0 && m == 0)) || rc=1
+    counts+=" $name $n ($m not from the proxy),"
+  done
+  step "$rc" "onlyproxy: every connection the forwarders took came from the proxy, none straight from B:${counts%,}"
+  note "onlyproxy: the proxy's tunnels by target: $(awk '$1 == "connect" {print $NF}' <<<"$pl" | sort | uniq -c | awk '{printf "%s%s %s", s, $2, $1; s = ", "}')"
+  note "onlyproxy: the proxy's refusals and failures: $(grep -cE '^(refused|failed) ' <<<"$pl" || true)$(grep -E '^(refused|failed) ' <<<"$pl" | head -n 3 | sed 's/^/; /' | tr -d '\n' || true)"
 }
 
 # signin_base: the version of B's identity file that A's cell holds, once
@@ -2258,6 +2420,13 @@ logs() {
   counters logs
   cell_pins logs
   evidence logs "${since:-$run_start}" "unknown_or_revoked|unauthorized|refus|in flux|misdirect"
+  # Proxy mode: the proxy's log too, each tunnel and refusal (it logs no
+  # header, so no password).
+  if [[ "$(b_egress)" == proxy ]]; then
+    mkdir -p "$sd/evidence/logs"
+    docker logs "$proxy_name" >"$sd/evidence/logs/proxy.log" 2>&1 || true
+    note "logs: the proxy's log, $(grep -c '^connect ' "$sd/evidence/logs/proxy.log" || true) tunnels; log $sd/evidence/logs/proxy.log"
+  fi
 }
 
 # mints_per_pod <sandbox> <tag> <since>: one sandbox-token mint at each B
@@ -2527,19 +2696,32 @@ upgrade_running() { [[ "$("k$1" -n "$NS" get aerolcluster aerolvm -o jsonpath='{
 upgrade_state() { [[ "$(upgrade_rollout)" == "$1 $2 "* ]]; }
 check_upgrade() {
   # Each wait's limit: 1800 s, as before (a rollout walks every node).
-  local wait="${BYOC_LAB_UPGRADE_WAIT:-1800}" v_a v_b ro rc ev cond out code spec_b
+  local wait="${BYOC_LAB_UPGRADE_WAIT:-1800}" v_a v_b ro rc ev cond out code spec_b why since tgt
+  if ! why="$(disk_room "$disk_upgrade_gb" BYOC_LAB_UPGRADE_DISK_GB "upgrade's second build")"; then
+    step 1 "upgrade: Docker has room for a second build" "$why"
+    return 0
+  fi
   build_images "$tag2"
   load_images "$A" "$tag2"
   load_images "$B" "$tag2"
 
-  # Without the floor, A's operator starts nothing and says why.
+  # Without the floor, A's operator starts nothing and says why: in an
+  # event of this patch's (upgrade_floor_event_text). A's status.version
+  # moves only when a rollout ends, so it would still show $tag while a
+  # rollout it should not have started runs: A's leader must also show no
+  # rollout to $tag2. That read waits a little after the event, so a
+  # rollout started with it has landed. since is 5 s early: the event's
+  # time is the operator's clock, which may run a little behind this one.
+  since="$(utc_ago 5)"
   ka -n "$NS" patch aerolcluster aerolvm --type merge -p "{\"spec\":{\"version\":\"$tag2\"}}" >/dev/null
-  upgrade_wait "$((wait < 120 ? wait : 120))" upgrade_floor_event || true
-  ev="$(upgrade_floor_event_text)"
+  upgrade_wait "$((wait < 120 ? wait : 120))" upgrade_floor_event "$since" || true
+  sleep "$((wait < 5 ? wait : 5))"
+  ev="$(upgrade_floor_event_text "$since")"
   v_a="$(ka -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' 2>/dev/null || true)"
+  tgt="$(upgrade_target)"
   rc=0
-  [[ -n "$ev" && "$v_a" == "$tag" ]] || rc=1
-  step "$rc" "upgrade: with no controlOnly.upgradeFromMin A's servers stay on $tag, and an UpgradeNotStarted event names the field" "A at ${v_a:-?}; event: ${ev:-none}"
+  [[ -n "$ev" && "$v_a" == "$tag" && -n "$tgt" && "$tgt" != "$tag2" ]] || rc=1
+  step "$rc" "upgrade: with no controlOnly.upgradeFromMin A's servers stay on $tag with no rollout started, and an UpgradeNotStarted event names the field" "A at ${v_a:-?}; rollout to: ${tgt:-no answer}; event: ${ev:-none}"
 
   # The servers only, with the data plane's release as the floor.
   ka -n "$NS" patch aerolcluster aerolvm --type merge -p "{\"spec\":{\"orchestrator\":{\"controlOnly\":{\"upgradeFromMin\":\"$tag\"}}}}" >/dev/null
@@ -2583,25 +2765,47 @@ check_upgrade() {
   step "$rc" "upgrade: B, still asking for $spec_b, rolled nothing back" "rollout: $ro"
   create_within 120 "upgrade: after the rollout"
 }
-# upgrade_floor_event_text: the first UpgradeNotStarted event on A that
-# names controlOnly.upgradeFromMin; upgrade_floor_event: there is one.
+# upgrade_floor_event_text <since>: the first UpgradeNotStarted event on
+# A's AerolCluster aerolvm that names controlOnly.upgradeFromMin and was
+# last seen at <since> or later (UTC, to the second). An event on another
+# object, or one from before the patch (a run of this step before), is
+# not the patch's answer. The operator's recorder dedups a repeat into the
+# same event and moves its lastTimestamp. upgrade_floor_event: there is
+# one.
 upgrade_floor_event_text() {
   ka -n "$NS" get events --field-selector reason=UpgradeNotStarted \
-    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | grep -m1 'controlOnly.upgradeFromMin' | cut -c1-200 || true
+    -o jsonpath='{range .items[*]}{.involvedObject.kind}{"\t"}{.involvedObject.name}{"\t"}{.lastTimestamp}{"\t"}{.message}{"\n"}{end}' 2>/dev/null |
+    awk -F '\t' -v since="$1" '$1 == "AerolCluster" && $2 == "aerolvm" && substr($3, 1, 19) >= substr(since, 1, 19) && $4 ~ /controlOnly\.upgradeFromMin/ {print substr($4, 1, 200); exit}' || true
 }
-upgrade_floor_event() { [[ -n "$(upgrade_floor_event_text)" ]]; }
+upgrade_floor_event() { [[ -n "$(upgrade_floor_event_text "$1")" ]]; }
+# upgrade_target: the version A's rollout goes to; "none" when A has no
+# rollout (404), and nothing when A did not answer.
+upgrade_target() {
+  case "$(api_code a GET /cluster/upgrade)" in
+    404) echo none ;;
+    200) j "d.get('target_version') or '?'" <"$sd/last-body" 2>/dev/null || true ;;
+  esac
+}
+# utc_ago <seconds>: the UTC time that many seconds ago, to the second, as
+# Kubernetes writes an event's time.
+utc_ago() {
+  python3 -c 'import datetime as d, sys
+print((d.datetime.now(d.timezone.utc) - d.timedelta(seconds=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"
+}
 # cut_on <reject|drop>: B loses A, as when the customer's network to Aerol
-# goes down. On each of B's nodes, TCP from B to the three forwarders is
-# refused (reject: a reset, as a firewall that refuses) or dropped (drop:
-# nothing comes back, as a black hole). The rules go first in BYOC-LAB,
-# before its ESTABLISHED rule, so the gateways' open link sessions are cut
-# too, not only new ones. Each carries the comment byoc-lab-podcut, which
+# goes down. On each of B's nodes, TCP from B to the three forwarders, and
+# in proxy mode to the proxy (B's one way out there), is refused (reject:
+# a reset, as a firewall that refuses) or dropped (drop: nothing comes
+# back, as a black hole). The rules go first in BYOC-LAB, before its
+# ESTABLISHED rule, so the gateways' open link sessions are cut too, not
+# only new ones. Each carries the comment byoc-lab-podcut, which
 # cut_off takes them off by. <state-dir>/cut.on says a cut may be on, and
 # cut_mine that this process put it on, so its EXIT trap takes it off.
 cut_on() {
   local node n ip ips="" target="REJECT --reject-with tcp-reset"
   [[ "$1" == drop ]] && target=DROP
   for n in link join api; do ips+=" $(node_ip "byoc-edge-$n")"; done
+  [[ "$(b_egress)" != proxy ]] || ips+=" $(node_ip "$proxy_name")"
   echo "$1" >"$sd/cut.on"
   cut_mine="$1"
   for node in $(kind get nodes --name "$B"); do
@@ -2708,7 +2912,7 @@ field() {
 check_podcut() {
   local cut="${BYOC_LAB_CUT:-90}" how="${BYOC_LAB_CUT_MODE:-reject}" heal="${BYOC_LAB_HEAL:-240}"
   local s1 s2 id mark out rc u1 u2 lease l2 lease_s expect lo hi t0 t_heal end live1 max1=0 reads=0 fails=0
-  local ended="" end_at="" s2_bad="" asked=0 back1="" back2="" new1="" during
+  local ended="" end_at="" s2_bad="" asked=0 back1="" back2="" new1="" during way
   if [[ "$(b_mode)" != pod ]]; then
     step 1 "podcut: cell B runs in pod mode" "B is a $(b_mode) install: run up with BYOC_LAB_INSTALL=pod"
     return 0
@@ -2756,10 +2960,15 @@ check_podcut() {
 
   cut_on "$how" || { step 1 "podcut: the cut goes on B's nodes"; cut_off || true; podcut_end; return 0; }
   t0=$SECONDS
-  out="$(probe "$(node_ip byoc-edge-link)" 443)"
+  # B's way to A: the link's forwarder, or in proxy mode the proxy.
+  if [[ "$(b_egress)" == proxy ]]; then
+    out="$(probe "$(node_ip "$proxy_name")" "$proxy_port")" way="the proxy on $proxy_port"
+  else
+    out="$(probe "$(node_ip byoc-edge-link)" 443)" way="A's link on 443"
+  fi
   rc=0
-  grep -q ':443 no$' <<<"$out" || rc=1
-  step "$rc" "podcut: with the cut on ($how), a pod in B no longer reaches A's link on 443" "$(tr '\n' ' ' <<<"$out")"
+  grep -q ' no$' <<<"$out" || rc=1
+  step "$rc" "podcut: with the cut on ($how), a pod in B no longer reaches $way" "$(tr '\n' ' ' <<<"$out")"
   while ((SECONDS - t0 < cut)); do
     if out="$(sb_pods "$s1" "$s2")" && [[ "$(tail -n 1 <<<"$out")" == "read ok" ]]; then
       reads=$((reads + 1))
@@ -3151,7 +3360,7 @@ down() {
     fi
     kind delete cluster --name "$c"
   done
-  ((keep_a)) || for n in link join api; do docker rm -f "byoc-edge-$n" >/dev/null 2>&1 || true; done
+  ((keep_a)) || for n in byoc-edge-link byoc-edge-join byoc-edge-api "$proxy_name"; do docker rm -f "$n" >/dev/null 2>&1 || true; done
   # A cluster it could not read may be this folder's: down did not finish,
   # and a script that runs down then up must not go on as if it had.
   ((unread == 0))
@@ -3164,6 +3373,7 @@ for s in "$@"; do
     up) up ;;
     check) check_only443; check_members; check_create_exec; check_tokens; check_failover; check_drain; check_previews; check_abandoned; check_signin; check_signin_pending ;;
     only443) check_only443 ;;
+    onlyproxy) check_onlyproxy ;;
     members) check_members ;;
     create-exec) check_create_exec ;;
     tokens) check_tokens ;;

@@ -64,18 +64,16 @@ a network drop, or from a value saved to disk, so the client lists again
 and gets the restored view. The restored history reuses the old numbers,
 and the generation is what tells them apart.
 
-Two cases still need a restart:
+A gateway on a build before this change wrote bare numbers (`<index>`, no
+generation). Once the cell has been restored, or recovered with
+`recover-quorum`, a gateway answers every bare number `410`, also after
+the gateway restarts: it reads from its own database that the cell's
+generation came from a restore. A client that held a bare number lists
+once more. Before any restore, a bare number is taken as the current
+generation's.
 
-- **A bare number after a restore.** A gateway on a build before this
-  change wrote bare numbers (`<index>`, no generation). A gateway takes a
-  bare number as its own generation's until it sees another id, and it
-  keeps that fact in memory only: a gateway that restarted after the
-  restore takes a bare number from before it. So after a restore, if any
-  gateway restarted since the restore, restart the clients that may still
-  hold a bare number: one that was offline since the upgrade to this
-  build, or one that saves its `resourceVersion` to disk. Restart them
-  once `aerolvm_cluster_generation_resetting{key="placements"}` is `0` on
-  every node that runs the placement feed.
+One case still needs a restart:
+
 - **After a rollback to a build before this change.** An older gateway
   reads only bare numbers, and answers `400` to `<generation>.<index>`.
   client-go keeps its last `resourceVersion` on a `400` (it drops it only
@@ -200,19 +198,16 @@ steps for older builds say.
 15 minutes. The node holds the cell's id, and it takes a server's answer
 only when the answer names that id. The node sends the call to the next
 server, so calls still work while one good server answers. An answer with
-no id has three causes:
+no id has two causes:
 
 - **A server outside the cell's Raft:** an old server that was never
   removed, or a server restored without `sandboxd restore`.
 - **A server rolled back to a build from before cell generation ids**
   (v0.7.x) after the cell took its id. That build stamps no answer.
-- **A node that runs ahead of its servers** in an upgrade between two
-  builds that both have ids. A server answers a route it does not know
-  with `404`, and that answer carries no id. Upgrade the servers before
-  the gateways and workers. `aerolvm upgrade apply` and the Kubernetes
-  operator already do: servers first, then gateways, then workers.
-  [#2223](https://github.com/aerol-ai/microvm/issues/2223) tracks putting
-  the id on those answers too, which ends this cause.
+
+A server in the cell that is ready puts its id on every answer, also on a
+`404` for a route it does not know. So a node that runs ahead of its
+servers in an upgrade is not a cause.
 
 An upgrade from a build before ids does not fire this alert. The cell
 takes its first id only when every server runs a build that stamps it,
@@ -400,6 +395,8 @@ The cases that are left:
 
 Each held sandbox keeps running and keeps its capacity. Nothing starts,
 moves or deletes it on the cell's word, and a gateway does not route to it.
+The one exception is a sandbox the cell has a record of deleting, below:
+the worker stops it.
 
 1. List them:
 
@@ -424,9 +421,22 @@ moves or deletes it on the cell's word, and a gateway does not route to it.
    The worker also checks each unproven hold again on every reconcile
    pass (`SB_RECONCILE_INTERVAL`, 5 minutes by default). When a strict
    read shows the cell now places this very copy on this worker, the
-   worker ends the hold itself, and the sandbox leaves the list. If the
-   cell has a record that it deleted this sandbox, the hold still waits
-   for you: keep answers `lifetime_deleted`, and delete destroys the copy.
+   worker ends the hold itself, and the sandbox leaves the list.
+
+   If the cell has a record that it deleted this very copy (its exact
+   lifetime), the worker stops the copy on the next pass. A deleted
+   sandbox must not keep running with its credentials and its network.
+   The worker keeps its disk and its hold, and the list shows it with
+   `RUNNING` `no`. Its status reason is `lifetime_deleted`, and a request
+   does not wake it. The stop is an ordinary stop: it does not cut the
+   sandbox's egress or revoke its tokens. The audit log records it as
+   `SYSTEM cluster.lifetime_deleted_stop`. The hold still waits for you:
+   keep answers `lifetime_deleted`, and delete destroys the copy.
+
+   Two kinds of sandbox are not stopped, because a stop would lose their
+   files: a confidential sandbox whose disk key lives only in its guest
+   (no KMS key on the worker), and a pod-mode sandbox. They keep running,
+   and the worker logs a warning on each pass. Decide them first.
 
    The sandbox's own lifetime timer also ends the hold. The owner's
    delete does not reach it: the owner calls a gateway, the gateway routes

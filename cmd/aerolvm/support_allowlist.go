@@ -122,6 +122,7 @@ var supportSettings = map[string]settingRule{
 	"SB_REMOTE_UPGRADE":          isBool,
 	"SB_INGRESS_PROXY_ROUTING":   isBool,
 	"SB_EXPOSE_TCP":              isBool,
+	"SB_TCP_PUBLIC_URL":          isBool,
 	"SB_INGRESS_DIAL":            oneOf("auto", "aerolvm_route"),
 	"SB_HOSTPORT_FORWARDING":     isBool,
 	"SB_SANDBOX_INTERCONNECT":    isBool,
@@ -390,6 +391,12 @@ var supportLinkFamilies = map[string][]string{
 	"aerolvm_cluster_link_aim_misses_total":        nil,
 	"aerolvm_cluster_link_lanes_unconfirmed_total": nil,
 	"aerolvm_cluster_link_servers_unlinked":        nil,
+	// Lanes a gateway reopened with its new key after a renewal
+	// (link_rekey.go).
+	"aerolvm_cluster_link_rekey_moves_total": nil,
+	// A gateway's round trip to each server (link_rtt.go), in seconds:
+	// the bundle keeps the slowest, not the sum (supportParseMetrics).
+	"aerolvm_cluster_link_rtt_seconds": nil,
 	// On a remote cell's leader: servers without SB_CLUSTER_LINK_LISTEN
 	// (liveness.go). A count.
 	"aerolvm_cluster_link_servers_missing":                  nil,

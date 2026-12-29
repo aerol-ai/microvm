@@ -43,12 +43,40 @@ The fixes are
 (merged on 2026-12-20, in no release yet). We carry both as patches until
 they ship.
 
+## A second bug: an expired certificate after a start
+
+Issue #2488 found it in a live run. Shipped releases have it. The third
+patch fixes it.
+
+1. Caddy starts with a certificate in storage that has already expired,
+   for example on a node that was off past the expiry date. certmagic
+   loads it and queues a renewal, under the context of the config that
+   is starting.
+2. sandboxd's first route writes reload Caddy about a second later. Caddy
+   starts the new config and cancels the old one's context, which stops
+   the renewal (a DNS-01 order takes tens of seconds).
+3. The new config asks certmagic to manage the same names, and certmagic
+   sees that the certificate is managed already and does nothing.
+4. So the next try is the renewal scan, which runs every 10 minutes
+   (`renew_interval`) from the start under a context of its own. Until
+   then HTTPS clients get the expired certificate.
+
+Reported upstream as
+[caddyserver/certmagic#464](https://github.com/caddyserver/certmagic/issues/464),
+with a repro that also fails on certmagic master. A shorter
+`renew_interval` is no fix: on a cluster with shared S3 storage, every node
+finds a certificate due at the same moment (they share its renewal time),
+and the bucket has no lock, so the nodes whose scans fall within one order
+all order too. At 1 minute that is about half of them, more than Let's
+Encrypt's 5 a week for one set of names.
+
 ## The patches
 
 | Patch | On | What it changes | Upstream | Drop it when |
 |---|---|---|---|---|
 | `caddy-tls-cache-callback-on-start.patch` | `github.com/caddyserver/caddy/v2` at `CADDY_BUILD_VERSION` | The cache keeps using the running TLS app. A new app takes over the callback only in `Start`, so a refused config never does. `modules/caddytls/tls.go`, 15 lines in, 3 out. | The `tls.go` change of [caddyserver/caddy#8406](https://github.com/caddyserver/caddy/pull/8406), unchanged. Open, not merged. | The pinned Caddy (`CADDY_BUILD_VERSION`) includes caddyserver/caddy#8406, or an equivalent fix of caddyserver/caddy#8231. |
 | `certmagic-release-scan-read-lock.patch` | `github.com/caddyserver/certmagic` v0.25.6 | Both maintenance scans (renewal and OCSP) release the read lock with `defer`, so a panic in the callback cannot keep it. `maintain.go`; the diff is 89 lines in, 83 out, but nearly all of it is new indentation (`git diff -w`: 9 in, 3 out). | The `maintain.go` part of [caddyserver/certmagic#428](https://github.com/caddyserver/certmagic/pull/428), merged on 2026-12-20 as `1055128d24dca6acb6465bdd0bf134c46e6c1c21`, unchanged. No release has it yet. | A certmagic release includes caddyserver/certmagic#428, and the Caddy build selects that release. |
+| `certmagic-startup-renewal-scan.patch` | `github.com/caddyserver/certmagic` v0.25.6, after the patch above | One extra renewal scan soon after maintenance starts, under maintenance's own context, which no reload cancels: at a twentieth of `RenewCheckInterval` (at most 30 s), plus a random part up to as long again so nodes that start together do not order at once. Only the first run of maintenance sets it, not a restart after a panic, and a config reload does not start maintenance again. `maintain.go`, 31 lines in, 0 out. | None yet: [caddyserver/certmagic#464](https://github.com/caddyserver/certmagic/issues/464) is the report. | A certmagic release that renews a managed certificate due for renewal when a new config manages it, or that runs the start-up renewal under a context a reload does not cancel, and the Caddy build selects that release. |
 
 Each half alone stops the wedge in this lab case, but we need both. The
 Caddy patch keeps the callback on a working app. The certmagic patch makes
@@ -77,7 +105,7 @@ under. `scripts/build-caddy.sh`:
    does not apply exactly stops the build;
 4. serves each patched module from a module proxy in a local folder
    (`GOPROXY=file://...`, written by `modzip/`) under its own version, for
-   example `github.com/caddyserver/certmagic v0.25.7-0.0.aerolvm.1` for
+   example `github.com/caddyserver/certmagic v0.25.7-0.0.aerolvm.2` for
    certmagic v0.25.6 ("What scanners see" has the rule). The patched zip
    must hash to the manifest's `h1:` hash;
 5. builds Caddy with the go command, the way xcaddy does (same main
@@ -116,10 +144,10 @@ shows:
 
 ```
 dep	github.com/caddyserver/certmagic	v0.25.6
-=>	github.com/caddyserver/certmagic	v0.25.7-0.0.aerolvm.1	h1:9UbPKtWByY2KhzminLLX8tzkX+FjsbsW5Jpi1pm8vYg=
+=>	github.com/caddyserver/certmagic	v0.25.7-0.0.aerolvm.2	h1:5UVG7TXv73kd0yPjw9JZGe1DoWopWrPpo3NomTz34/M=
 ```
 
-A scanner reads `v0.25.7-0.0.aerolvm.1`. An advisory is a range of
+A scanner reads `v0.25.7-0.0.aerolvm.2`. An advisory is a range of
 versions (from the version that brought the bug, up to the one that fixed
 it), so the patched version must sit where the upstream version sits: just
 after `v0.25.6`, before `v0.25.7`, and before every later commit too. A
@@ -130,7 +158,7 @@ yet. The patched version is named by this rule (`patched_prefix` in
 
 | Upstream version | Patched version | Example |
 |---|---|---|
-| a release, `vX.Y.Z` | `vX.Y.(Z+1)-0.0.aerolvm.<n>` | certmagic `v0.25.6` → `v0.25.7-0.0.aerolvm.1` |
+| a release, `vX.Y.Z` | `vX.Y.(Z+1)-0.0.aerolvm.<n>` | certmagic `v0.25.6` → `v0.25.7-0.0.aerolvm.2` |
 | a pseudo-version (a commit) | `<pseudo-version>-aerolvm.<n>` | Caddy `v2.11.8-0.20261106223313-31f9f0cb9949` → `v2.11.8-0.20261106223313-31f9f0cb9949-aerolvm.1` |
 
 Two names that look right are wrong:
@@ -145,7 +173,7 @@ Two names that look right are wrong:
 
 So the binary matches the same advisories as stock Caddy. In an SBOM
 (Trivy's CycloneDX, for example) the component is
-`pkg:golang/github.com/caddyserver/certmagic@v0.25.7-0.0.aerolvm.1`. An
+`pkg:golang/github.com/caddyserver/certmagic@v0.25.7-0.0.aerolvm.2`. An
 upstream pre-release (such as `v0.25.7-rc.1`) has no rule yet, and the
 build refuses it.
 
@@ -169,7 +197,7 @@ Dockerfiles). It also checks that the manifest matches the patch files,
 
 ## Tests
 
-`scripts/build-caddy.sh test` runs two regression tests (and `modzip`'s
+`scripts/build-caddy.sh test` runs three regression tests (and `modzip`'s
 own tests) against the patched modules: caddymod's own `go.mod`, with each
 patched module replaced by its patched version from the local proxy, the
 way the build uses them:
@@ -186,6 +214,13 @@ way the build uses them:
   scan panics.
 - `locktest`: certmagic alone. A callback that panics in either scan must
   not keep the read lock: caching another certificate must not wait.
+- `renewtest`: certmagic alone, used the way Caddy's TLS app uses it (one
+  cache, a new config on every load). A certificate expired in storage at
+  the start must be served renewed 4 seconds later while configs load
+  every 200ms, each cancelling the one before; the renewal that worked
+  must be the start-up scan's. And with a valid certificate and 20
+  config loads, there must be exactly one renewal scan before the regular
+  one: the start-up scan runs once per cache, not once per load.
 
 The CI job `caddy-plugin-tests` runs them (with `-race`), checks caddymod's
 modules with `govulncheck -scan module`, builds the release Caddy, and
@@ -212,6 +247,11 @@ On 2026-12-24 that gave:
 | none (stock) | fails: the write lock waits | fails: the scans stop, the second refused reload never answers, a handshake times out |
 | certmagic only | pass | fails: the scans stop, one maintenance panic is logged |
 | Caddy only | fails | pass |
+
+`renewtest` came later (#2488). On 2026-12-29, against stock certmagic,
+both its tests fail: the expired certificate is still served 4 seconds
+after the start, and there is no renewal scan in that time. With the
+patches, both pass, five runs in a row with `-race`.
 
 ## Dropping or moving a patch
 

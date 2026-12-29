@@ -23,6 +23,9 @@ const (
 	// lockSkipUnplacedDestroy: the ownership replay destroys a row the
 	// cluster has no placement for (destroyUnplacedLocalSandbox).
 	lockSkipUnplacedDestroy = "unplaced_destroy"
+	// lockSkipUnprovenStop: the recheck stops a held copy whose lifetime
+	// the cell deleted (stopDeletedUnprovenCopy).
+	lockSkipUnprovenStop = "unproven_stop"
 )
 
 // errLifecycleLockBusy is what the ownership replay's steps return for a

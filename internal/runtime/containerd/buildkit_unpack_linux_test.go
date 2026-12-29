@@ -28,6 +28,16 @@ import (
 // root a copy every uid can run (prepareUnpackChild).
 var unpackTestExe = os.Args[0]
 
+// unpackerCannotStart makes checkContextUnpacker fail as it does without
+// CAP_SYS_ADMIN. Root with that capability (a privileged container, a
+// real host) would otherwise pass the check (#2383).
+func unpackerCannotStart(t *testing.T) {
+	t.Helper()
+	orig := pidNamespaceAllowed
+	pidNamespaceAllowed = func() bool { return false }
+	t.Cleanup(func() { pidNamespaceAllowed = orig })
+}
+
 // prepareUnpackChild runs from TestMain. As root (the Docker run of this
 // suite) every BuildImage with a context takes the child path as an id from
 // the reserved range, which cannot run this test binary where go test built

@@ -17,15 +17,18 @@ import (
 //
 // The folders come from sandboxd's own settings, which that unit's
 // environment holds (sandboxd.env and cluster.env); the user from the
-// unit's command line. Before the walk it stops the WASM workers privilege
-// mode single left running (rootd.StopSingleWasmWorkers, #2341).
+// unit's command line. Before the walk it stops the WASM workers and the
+// V8 group hosts privilege mode single left running
+// (rootd.StopSingleWasmWorkers, #2341; rootd.StopSingleV8Groups, #2367).
 const agentFoldersCommand = "agent-folders"
 
-// giveToAgent is rootd.GiveToAgent, and stopSingleWorkers
-// rootd.StopSingleWasmWorkers; tests replace them.
+// giveToAgent is rootd.GiveToAgent, stopSingleWorkers
+// rootd.StopSingleWasmWorkers and stopSingleV8 rootd.StopSingleV8Groups;
+// tests replace them.
 var (
 	giveToAgent       = rootd.GiveToAgent
 	stopSingleWorkers = rootd.StopSingleWasmWorkers
+	stopSingleV8      = rootd.StopSingleV8Groups
 )
 
 // agentFoldersCode runs the one-shot and returns its exit code: 0 when every
@@ -51,6 +54,7 @@ func agentFoldersCode(args []string, getenv func(string) string, stderr io.Write
 	// Before the walk: what a worker writes as it stops is then in the
 	// folders the walk gives split's layout.
 	stopSingleWasmWorkers(getenv, log)
+	stopSingleV8Groups(getenv, log)
 	res, err := giveToAgent(f)
 	if err != nil {
 		log.Error("cannot give the agent its folders", "error", err, "changed_so_far", res.Changed)
@@ -104,5 +108,33 @@ func stopSingleWasmWorkers(getenv func(string) string, log *slog.Logger) {
 	if len(res.Stopped)+len(res.Left)+len(res.Errors) > 0 {
 		log.Info("looked for the WASM workers privilege mode single started", "stopped", len(res.Stopped),
 			"left", len(res.Left), "errors", len(res.Errors), "cgroup", w.Dir())
+	}
+}
+
+// stopSingleV8Groups stops the V8 group hosts privilege mode single left
+// running (rootd.StopSingleV8Groups), and says what it did. Like the WASM
+// stop, it never stops the start.
+func stopSingleV8Groups(getenv func(string) string, log *slog.Logger) {
+	g, err := rootd.SingleV8GroupsFromEnv(getenv)
+	if err != nil {
+		log.Warn("cannot look for the V8 group hosts privilege mode single started", "error", err)
+		return
+	}
+	res := stopSingleV8(g)
+	for _, p := range res.Stopped {
+		log.Info("stopped a V8 group host privilege mode single started; its sandboxes start a fresh isolate in split on their next request",
+			"pid", p.PID, "group", p.Group, "cgroup", p.Cgroup)
+	}
+	for _, p := range res.Left {
+		log.Warn("left a process in a V8 group's cgroup that is not the workerd privilege mode single started",
+			"pid", p.PID, "exe", p.Exe, "root", p.Root, "reason", p.Why, "cgroup", p.Cgroup)
+	}
+	for _, e := range res.Errors {
+		log.Warn("a V8 group host privilege mode single started may still run; the next start tries again", "error", e)
+	}
+	if len(res.Stopped)+len(res.Left)+len(res.Errors) > 0 {
+		log.Info("looked for the V8 group hosts privilege mode single started", "stopped", len(res.Stopped),
+			"left", len(res.Left), "errors", len(res.Errors), "cgroups_removed", len(res.Removed),
+			"jail_cgroup_root", g.JailRoot, "hosts_cgroup", g.Hosts)
 	}
 }

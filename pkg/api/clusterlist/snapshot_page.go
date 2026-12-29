@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/models"
 )
 
@@ -37,6 +38,14 @@ import (
 // When stale entries leave no row ready though every node answered, the
 // page reads a wider window of the index (ListSnapshotPage) rather than end
 // the walk on an empty page.
+//
+// A page also asks at most a set number of nodes (SnapshotPageNodes on the
+// first read): the boundary moves up to the entry before the first node
+// past it. Peers are read MaxConcurrentPeerReads at a time inside one
+// MergeTimeout, so a page of 500 entries on 500 nodes took about 16 waves,
+// and the peers the budget did not reach made the page partial. A shorter
+// page with has_more costs the caller one more request; a partial one tells
+// it to list again.
 
 // SnapshotPlan is what one page needs from the index.
 type SnapshotPlan struct {
@@ -55,12 +64,24 @@ type SnapshotPlan struct {
 	// OneName says every entry has the boundary's name: for the fleet
 	// token, more owners share that name than the window holds.
 	OneName bool
+	// NodeCut says the node cap, not the window, set the boundary: a read
+	// with a larger cap gets further.
+	NodeCut bool
 }
+
+// SnapshotPageNodes is the most nodes a page's first index read plans to
+// ask: one wave of peer reads.
+const SnapshotPageNodes = MaxConcurrentPeerReads
 
 // PlanSnapshotPage plans a page of limit rows from the index entries after
 // the cursor (cluster.Client.SnapshotIndexPage), read window at a time:
-// limit+1 at first, more when stale entries leave nothing to show.
-func PlanSnapshotPage(entries []cluster.SnapshotIndexEntry, limit, window int) SnapshotPlan {
+// limit+1 at first, more when stale entries leave nothing to show. maxNodes
+// caps the nodes the plan asks (0: no cap). The cap moves the boundary up to
+// the entry before the first node past it, but never into or onto the run
+// of one name that starts the window: the walk's next page starts after a
+// name the page showed, so the rest of a run cut there would be skipped,
+// and a boundary on that name would show nothing but it.
+func PlanSnapshotPage(entries []cluster.SnapshotIndexEntry, limit, window, maxNodes int) SnapshotPlan {
 	if limit <= 0 {
 		limit = DefaultPageLimit
 	}
@@ -70,6 +91,13 @@ func PlanSnapshotPage(entries []cluster.SnapshotIndexEntry, limit, window int) S
 		entries = entries[:window]
 		plan.Boundary = entries[window-1].Name
 		plan.OneName = entries[0].Name == plan.Boundary
+	}
+	if cut := nodeCapCut(entries, maxNodes); cut < len(entries) {
+		entries = entries[:cut]
+		plan.Boundary = entries[cut-1].Name
+		// The cut is past the first run, so the window was not one name.
+		plan.OneName = false
+		plan.NodeCut = true
 	}
 	for _, e := range entries {
 		node := strings.TrimSpace(e.Node)
@@ -85,6 +113,36 @@ func PlanSnapshotPage(entries []cluster.SnapshotIndexEntry, limit, window int) S
 		plan.Limits[node] = min(n+1, limit+1)
 	}
 	return plan
+}
+
+// nodeCapCut is how many of the entries a plan keeps under a cap of maxNodes
+// distinct nodes: all of them, or up to the first entry of a node past the
+// cap. The cut is never before the entry that follows the first run of one
+// name, so that run is whole and the boundary is a later name; the plan may
+// then ask more than maxNodes nodes, the run's and the boundary's.
+func nodeCapCut(entries []cluster.SnapshotIndexEntry, maxNodes int) int {
+	if maxNodes <= 0 || len(entries) == 0 {
+		return len(entries)
+	}
+	runEnd := 1
+	for runEnd < len(entries) && entries[runEnd].Name == entries[0].Name {
+		runEnd++
+	}
+	seen := make(map[string]struct{}, maxNodes)
+	for i, e := range entries {
+		node := strings.TrimSpace(e.Node)
+		if node == "" {
+			continue
+		}
+		if _, ok := seen[node]; ok {
+			continue
+		}
+		if len(seen) >= maxNodes && i > runEnd {
+			return i
+		}
+		seen[node] = struct{}{}
+	}
+	return len(entries)
 }
 
 // Nodes returns the nodes the plan asks, sorted.
@@ -315,11 +373,14 @@ type SnapshotListOptions struct {
 }
 
 // ListSnapshotPage builds one cluster page: it reads limit+1 index entries
-// after the cursor, merges the rows of the nodes they name with local, and,
-// when stale entries leave nothing to show, reads a window four times as
-// wide, at most twice. The index answer may be short (an error, or a
-// replica catching up), and a planned node may be missing; either makes
-// the page partial.
+// after the cursor, merges the rows of the nodes they name (at most
+// SnapshotPageNodes of them) with local, and, when stale entries leave
+// nothing to show, reads a window four times as wide, at most twice. The
+// node cap grows four times with the window, and the last read has none, as
+// before the cap: stale entries spread over many nodes must not end the walk
+// sooner than they did. The index answer may be short (an error, or a
+// replica catching up), and a planned node may be missing; either makes the
+// page partial.
 func ListSnapshotPage(ctx context.Context, local []*models.SandboxSnapshot, opts SnapshotListOptions) SnapshotPage {
 	limit := opts.Limit
 	if limit <= 0 {
@@ -327,6 +388,7 @@ func ListSnapshotPage(ctx context.Context, local []*models.SandboxSnapshot, opts
 	}
 	ready := true
 	window := limit + 1
+	nodes := SnapshotPageNodes
 	for round := 0; ; round++ {
 		entries, ok, err := opts.Index(ctx, opts.After, window)
 		if err != nil {
@@ -337,10 +399,16 @@ func ListSnapshotPage(ctx context.Context, local []*models.SandboxSnapshot, opts
 		}
 		ready = ready && ok
 		next := min(window*4, MaxSnapshotIndexWindow)
+		last := round == snapshotWidenings
+		if last {
+			nodes = 0
+		}
 		pageOpts := opts.SnapshotPageOptions
 		pageOpts.Limit = limit
-		pageOpts.Plan = PlanSnapshotPage(entries, limit, window)
-		pageOpts.Final = round == snapshotWidenings || next <= window
+		pageOpts.Plan = PlanSnapshotPage(entries, limit, window, nodes)
+		// A plan the node cap cut is not the last: a read with a larger cap
+		// gets further, even when the window cannot grow.
+		pageOpts.Final = last || (next <= window && !pageOpts.Plan.NodeCut)
 		peers, missing := opts.Peers(pageOpts.Plan.Nodes())
 		if len(missing) > 0 {
 			// The page is partial anyway: no wider window.
@@ -357,6 +425,7 @@ func ListSnapshotPage(ctx context.Context, local []*models.SandboxSnapshot, opts
 			return page
 		}
 		window = next
+		nodes *= 4
 	}
 }
 
@@ -443,4 +512,38 @@ func mergeSnapshotRows(rows []snapshotRow, scoped bool, homes map[string]string)
 		i = j
 	}
 	return out
+}
+
+// SnapshotListPath is the route a peer answers its own snapshot page on
+// (v1's GET /v1/snapshots). A facade that lists snapshots across the cluster
+// asks peers for the same page v1 does.
+const SnapshotListPath = "/v1/snapshots"
+
+// CallerSnapshotPage is one cluster snapshot page for the caller in ctx. A
+// tenant reads its own index entries; the fleet token, which sees every
+// owner's snapshots, reads every owner's. opts.Path defaults to
+// SnapshotListPath; opts.Scoped, Transport and SelfNodeID come from ctx and
+// c. v1's list and Daytona's (#1856) share it, so both page the same way.
+func CallerSnapshotPage(ctx context.Context, c cluster.Client, local []*models.SandboxSnapshot, opts SnapshotPageOptions) SnapshotPage {
+	access, ok := controlplane.AccessFromContext(ctx)
+	scoped := ok && !access.Fleet
+	owner := ""
+	if scoped {
+		owner = strings.TrimSpace(access.Identity.OwnerRef)
+	}
+	if opts.Path == "" {
+		opts.Path = SnapshotListPath
+	}
+	opts.Scoped = scoped
+	opts.Transport = TransportFromCluster(c)
+	opts.SelfNodeID = c.SelfNodeID()
+	return ListSnapshotPage(ctx, local, SnapshotListOptions{
+		SnapshotPageOptions: opts,
+		Index: func(ctx context.Context, after string, window int) ([]cluster.SnapshotIndexEntry, bool, error) {
+			return c.SnapshotIndexPage(ctx, owner, !scoped, after, window)
+		},
+		Peers: func(nodes []string) ([]cluster.Member, []string) {
+			return SnapshotPeers(c, nodes)
+		},
+	})
 }

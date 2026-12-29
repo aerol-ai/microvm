@@ -202,6 +202,20 @@ func activeVersionCluster(t *testing.T) (*Cluster, func() string) {
 	return activeVersionClusterWith(t, nil)
 }
 
+// oneServerElectionWait bounds activeVersionCluster's wait for its one
+// server to elect itself and catch up. This is set-up, not what the tests
+// check. Raft writes the new term and its own vote to disk, synced, before
+// it counts that vote. When the writes take longer than the election
+// timeout (250-500 ms here, TestMain), the vote and the timer are both
+// ready, raft picks one at random, and a timer pick starts the election
+// again at the next term, with the same writes. So the wait is a run of
+// coin flips, each one as long as the writes. 10 s ran out on a CI runner
+// that ran five test binaries at once (#2601). With a planted 1 s per
+// write, 28 of 200 elections had no leader after 10 s, and none after
+// 30 s. The wait returns as soon as it holds, so a healthy run pays
+// nothing for it.
+const oneServerElectionWait = 30 * time.Second
+
 // activeVersionClusterWith is activeVersionCluster with edit applied to
 // the config before New: a test of a remote cell sets
 // ClusterLinkListenAddr, so New builds the link before its loops start.
@@ -214,7 +228,7 @@ func activeVersionClusterWith(t *testing.T, edit func(*config.Config)) (*Cluster
 	lw := &lockedWriter{w: &logs}
 	c, cleanup := newTestClusterLogged(t, "srv-a", config.NodeRoleServer, true, nil, edit, lw)
 	t.Cleanup(cleanup)
-	waitForLeader(t, c, 10*time.Second)
+	waitForLeader(t, c, oneServerElectionWait)
 	c.rolloutStop()
 	return c, func() string {
 		lw.mu.Lock()

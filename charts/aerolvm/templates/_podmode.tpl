@@ -411,6 +411,9 @@ containers:
         valueFrom:
           fieldRef:
             fieldPath: metadata.name
+      {{- /* A remote cell's proxy: the operator's setup copies this env,
+      for the join, as it does a privileged worker's (_workerpod.tpl). */}}
+      {{- with include "aerolvm.remoteProxyEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- if $cluster }}
       # This pod's address: the egress gateway's, for its sandbox pods.
       - name: POD_IP

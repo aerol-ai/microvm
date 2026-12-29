@@ -54,6 +54,19 @@ const (
 	linkRelayDial    = "dial"
 )
 
+// linkRelayRefusalReasons is every key of linkRelayRefusals.
+var linkRelayRefusalReasons = []string{linkRelayUnknown, linkRelayRole, linkRelayDead, linkRelayAddress, linkRelayPort, linkRelayDial}
+
+func init() {
+	// Every series exists from the start, at 0 (#2074). A key first made
+	// by a refusal would be born at 1, and increase() sees no rise in a
+	// series that starts there, so a gateway's first refusal would not
+	// count toward SandboxdLinkRelayRefused (role, address and port).
+	for _, reason := range linkRelayRefusalReasons {
+		linkRelayRefusals.Add(reason, 0)
+	}
+}
+
 // linkRelayError is a refusal with its counted reason.
 type linkRelayError struct {
 	reason string

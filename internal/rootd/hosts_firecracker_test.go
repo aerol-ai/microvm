@@ -477,6 +477,119 @@ func TestFirecrackerStarted(t *testing.T) {
 	}
 }
 
+// TestFirecrackerJailOfFiles: a jail whose folders are files stops each
+// call that opens it, before anything in it is given away or run, and
+// leaves no folder of it open. The agent cannot do this (the jail folder
+// is root's, 0711), but a host's disk can change under the helper, and
+// the helper must fail closed. These paths need no immutable flag, so
+// they run on Linux CI as well (#2460; the follow-up to #2597).
+func TestFirecrackerJailOfFiles(t *testing.T) {
+	// openFDs counts the test's open files; -1 where /dev/fd cannot be read.
+	openFDs := func() int {
+		ents, err := os.ReadDir("/dev/fd")
+		if err != nil {
+			return -1
+		}
+		return len(ents)
+	}
+	// fails runs call, which must fail naming want, and closes all it opened.
+	fails := func(t *testing.T, what, want string, call func() error) {
+		t.Helper()
+		before := openFDs()
+		err := call()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want an error naming %q", what, err, want)
+		}
+		if after := openFDs(); after != before {
+			t.Errorf("%s: %d files open after, %d before", what, after, before)
+		}
+	}
+	// toFile swaps the folder name in the VM's jail for a file.
+	toFile := func(t *testing.T, f *firecrackerHosts, id, name string) {
+		t.Helper()
+		jail := filepath.Join(f.cfg.ChrootBase, "firecracker", id)
+		if err := os.RemoveAll(filepath.Join(jail, name)); err != nil {
+			t.Fatal(err)
+		}
+		stageFile(t, jail, name)
+	}
+	ctx := context.Background()
+
+	t.Run("a chroot base that is a file", func(t *testing.T) {
+		f, cl := newTestFirecracker(t)
+		f.cfg.ChrootBase = filepath.Join(tinyBase(t), "base")
+		stageFile(t, filepath.Dir(f.cfg.ChrootBase), "base")
+		var err error
+		fails(t, "PrepareHost", "Firecracker jail "+filepath.Join(f.cfg.ChrootBase, "firecracker"), func() error {
+			_, err = f.prepare("sb-1", false, &rootdpb.PrepareHostRequest{})
+			return err
+		})
+		if !errors.Is(err, unix.ENOTDIR) {
+			t.Errorf("PrepareHost: %v, want the base's own error, %v", err, unix.ENOTDIR)
+		}
+		if len(cl.got) != 0 {
+			t.Fatalf("gave away %v", cl.got)
+		}
+	})
+
+	t.Run("a stage that is a file", func(t *testing.T) {
+		f, _ := newTestFirecracker(t)
+		if _, err := f.prepare("sb-1", false, &rootdpb.PrepareHostRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		// A bound API socket, so started goes on to open the jail.
+		stageFile(t, filepath.Join(f.cfg.ChrootBase, "firecracker", "sb-1", "root"), firecrackerAPISocket)
+		toFile(t, f, "sb-1", "stage")
+		proc, err := os.FindProcess(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = proc.Release() })
+		const want = "open stage without following a link"
+		fails(t, "PrepareHost", want, func() error {
+			_, err := f.prepare("sb-1", false, &rootdpb.PrepareHostRequest{})
+			return err
+		})
+		fails(t, "started", want, func() error {
+			return f.started(ctx, &exec.Cmd{Args: []string{f.cfg.Shim, "--id", "sb-1"}, Process: proc})
+		})
+		fails(t, "MakeFilesystem", want, func() error {
+			_, err := f.makeFilesystem(ctx, &rootdpb.MakeFilesystemRequest{Id: "sb-1", Name: rootpolicy.FirecrackerRootfs})
+			return err
+		})
+		fails(t, "SpawnHost", want, func() error {
+			_, done, err := f.command(ctx, "sb-1", &rootdpb.SpawnHostRequest{})
+			if err == nil {
+				if done != nil {
+					done()
+				}
+				return errors.New("a jailer command")
+			}
+			return err
+		})
+	})
+
+	t.Run("a running VM's chroot that is a file", func(t *testing.T) {
+		f, _ := newTestFirecracker(t)
+		if _, err := f.prepare("sb-1", false, &rootdpb.PrepareHostRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		toFile(t, f, "sb-1", "root")
+		// The stage folder, opened first, is closed again.
+		fails(t, "PrepareHost of a running VM", "open root without following a link", func() error {
+			_, err := f.prepare("sb-1", true, &rootdpb.PrepareHostRequest{})
+			return err
+		})
+		// A VM that runs no more gets its chroot made again from nothing.
+		if _, err := f.prepare("sb-1", false, &rootdpb.PrepareHostRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		if fi, err := os.Lstat(filepath.Join(f.cfg.ChrootBase, "firecracker", "sb-1", "root")); err != nil || !fi.IsDir() {
+			t.Fatalf("chroot %v, %v; want a folder", fi, err)
+		}
+	})
+}
+
 func TestFirecrackerTeardownAndPresent(t *testing.T) {
 	f, _ := newTestFirecracker(t)
 	if ids, err := f.present(); err != nil || len(ids) != 0 {

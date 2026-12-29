@@ -31,7 +31,19 @@ The edge serves HTTPS only. There is no port 80 and no redirect from `http://`, 
 
 Raw TCP ports are off on Kubernetes by default. A [TCP port](/tcp-ports/) gets an address on a port from a pool of about 1,000, and the Service above lets in none of them. So the chart sets `SB_EXPOSE_TCP=false`, and exposing a port with `protocol: "tcp"` fails with a 501 error, code `tcp_expose_unavailable`. Before, it returned a `tcp://` address that reached nothing. Use `protocol: "tls"` instead: TLS ports go through port 443, so they work here.
 
-If your clients run inside the cluster, you can turn TCP ports on with `edge.exposeTCP: true` (it needs the edge). A client then connects to the worker pod's address on the port's `host_port`. In single mode any pod can do that. In cluster mode only this install's own pods and the callers in `networkPolicy.extraIngressFrom` can. The `tcp://` address in the answer still names your domain, so it works from outside only if you publish the port pool yourself.
+If your clients run inside the cluster, you can turn TCP ports on with `edge.exposeTCP: true` (it needs the edge). In single mode any pod can then reach a TCP port. In cluster mode only this install's own pods and the callers in `networkPolicy.extraIngressFrom` can.
+
+With `edge.exposeTCP: true`, the answer to `exposePort` with `"tcp"` has an empty `public_url` and no `host`, because no address outside the cluster reaches the port. It has the `host_port`. A client connects to the address of the worker pod that runs the sandbox, on that port:
+
+- In single mode that pod is `aerolvm-0`. Read its address with:
+
+  ```bash
+  kubectl -n aerolvm get pod aerolvm-0 -o jsonpath='{.status.podIP}'
+  ```
+
+- In cluster mode it is the worker the sandbox was placed on. The answer does not name that worker.
+
+The sandbox's list of ports shows the same: the TCP port with its `host_port` and an empty `public_url`. The CLI's `aerolvm expose <sandbox> <port> --tcp` prints the port number alone. To reach the port from outside the cluster, publish the port pool yourself, for example with a Service of your own.
 
 ### Step 1: Get a certificate
 

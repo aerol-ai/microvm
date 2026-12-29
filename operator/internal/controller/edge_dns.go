@@ -252,25 +252,44 @@ func (r *ClusterReconciler) checkEdgeDNS(ctx context.Context, c *v1.AerolCluster
 	case err != nil:
 		unknown("InvalidDNSCheck", "the edge DNS check's settings (edge.dnsCheck) are not usable: "+err.Error())
 		return
-	case c.Spec.Gateways.GatewayRef != nil:
-		// The bank's Gateway holds the address; aerolvm k8s verify checks
-		// its routes.
-		unknown("BehindGateway", fmt.Sprintf("the gateways are behind Gateway %s: point %s and *.%s at its address", c.Spec.Gateways.GatewayRef.Name, domain, domain))
+	case c.Spec.Gateways.GatewayRef != nil && !c.Spec.Gateways.GatewayRef.ReadAddresses:
+		// The bank's Gateway holds the address, and the operator may not
+		// read it; aerolvm k8s verify checks its routes.
+		unknown("BehindGateway", fmt.Sprintf("the gateways are behind Gateway %s: point %s and *.%s at its address (or set readAddresses on gatewayRef, and the operator checks them)", c.Spec.Gateways.GatewayRef.Name, domain, domain))
 		return
 	}
-	var svc corev1.Service
-	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: GatewayService(c.Name)}, &svc); err != nil {
-		// Made earlier in this pass: the cache may not show it yet. The
-		// next pass checks.
-		log.FromContext(ctx).V(1).Info("edge DNS check: cannot read the gateways' Service yet", "err", err.Error())
-		return
-	}
-	if svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
-		unknown("NotALoadBalancer", fmt.Sprintf("Service %s is %s, not a load balancer: point %s and *.%s at what fronts it", svc.Name, svc.Spec.Type, domain, domain))
-		return
+	var ingress []corev1.LoadBalancerIngress
+	if ref := c.Spec.Gateways.GatewayRef; ref != nil {
+		// readAddresses on (#2173): the records are checked against the
+		// bank's Gateway's addresses, the ones the edge report names.
+		var why string
+		var known bool
+		ingress, why, known = r.gatewayAddresses(ctx, c, ref)
+		switch {
+		case !known:
+			// gatewayAddresses logged why. As for the Service below, the
+			// condition waits for the next pass.
+			return
+		case why != "":
+			unknown("GatewayAddressUnknown", why+fmt.Sprintf(": point %s and *.%s at the Gateway's address", domain, domain))
+			return
+		}
+	} else {
+		var svc corev1.Service
+		if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: GatewayService(c.Name)}, &svc); err != nil {
+			// Made earlier in this pass: the cache may not show it yet. The
+			// next pass checks.
+			log.FromContext(ctx).V(1).Info("edge DNS check: cannot read the gateways' Service yet", "err", err.Error())
+			return
+		}
+		if svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
+			unknown("NotALoadBalancer", fmt.Sprintf("Service %s is %s, not a load balancer: point %s and *.%s at what fronts it", svc.Name, svc.Spec.Type, domain, domain))
+			return
+		}
+		ingress = svc.Status.LoadBalancer.Ingress
 	}
 	var edge []string
-	for _, in := range svc.Status.LoadBalancer.Ingress {
+	for _, in := range ingress {
 		edge = append(edge, in.Hostname, in.IP)
 	}
 	sort.Strings(edge)

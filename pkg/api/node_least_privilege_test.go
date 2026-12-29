@@ -154,6 +154,11 @@ const nodeRefusal = "may not make this call as itself"
 // itself, on a customer route no node calls that way.
 const nodeSelfCallRefusal = "no node calls this route for itself"
 
+// nodeForwardRefusal is the node-forward rule's own 403 (#2406): a node,
+// on a forward it speaks for, on a route no node's own tool reaches on
+// another node.
+const nodeForwardRefusal = "which works on that node only"
+
 // serverNodeHandler is a server node's API with a store, whose cluster is
 // nodeRoleCluster.
 func serverNodeHandler(t *testing.T, cfg config.Config) http.Handler {
@@ -187,10 +192,11 @@ func serveRecover(h http.Handler, req *http.Request) (rec *httptest.ResponseReco
 // refused every fleet call with the node's 403 and nothing runs. A server
 // is refused, and nothing runs, on every call but the two a server makes
 // as itself (a delete it sends on to the leader, #2015), where it gets past
-// the role check; and the same calls a server forwards for a local tool
-// (the marker, X-Cluster-Caller: node) get past it on every one, as
-// before (its handler then answers as it always did). A certificate whose
-// role cannot be read is a worker.
+// the role check. The same calls a server forwards for a local tool (the
+// marker, X-Cluster-Caller: node) get past the role check, and are then
+// refused by the node-forward rule, nothing run, on every one but those
+// two deletes (#2406): the server's own token works on that server only.
+// A certificate whose role cannot be read is a worker.
 func TestNodeCertificateFleetCallsByRole(t *testing.T) {
 	cfg := config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, PATToken: "operator-pat-token", IdentityEnabled: true}
 	h := serverNodeHandler(t, cfg)
@@ -219,9 +225,13 @@ func TestNodeCertificateFleetCallsByRole(t *testing.T) {
 				fwd.RemoteAddr = "10.0.0.9:7002"
 				fwd.Header.Set(cluster.HeaderForwarded, "1")
 				fwd.Header.Set(cluster.HeaderCaller, cluster.CallerNode)
-				rec, _ = serveRecover(h, fwd)
-				if body := rec.Body.String(); strings.Contains(body, nodeRefusal) || rec.Code == http.StatusUnauthorized {
+				rec, panicked = serveRecover(h, fwd)
+				body = rec.Body.String()
+				if strings.Contains(body, nodeRefusal) || rec.Code == http.StatusUnauthorized {
 					t.Errorf("%s forwarded: a server's certificate was refused: %d %s", name, rec.Code, body)
+				}
+				if refused := rec.Code == http.StatusForbidden && strings.Contains(body, nodeForwardRefusal); refused == serverSelfCalls[call.method+" "+call.path] || (refused && panicked) {
+					t.Errorf("%s forwarded: %d %s (a handler ran: %v), node-forward refusal %v", name, rec.Code, body, panicked, refused)
 				}
 				continue
 			}

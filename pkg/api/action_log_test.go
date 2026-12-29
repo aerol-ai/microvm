@@ -547,7 +547,16 @@ func TestActionLogForwardedCall(t *testing.T) {
 			sink := &recordingSink{}
 			s := &Server{logger: discardLogger(), actionLogSink: sink}
 			var got *cluster.ActionLogCall
-			h := edgeRoute(s, tc.pattern, admin, func(w http.ResponseWriter, r *http.Request) {
+			// A server's JSON write to the leader is the server's own call.
+			// A drain it sends on carries the caller's credential, so the
+			// edge sees that caller: a forward the server spoke for itself
+			// would be a tool's call made with the server's own token,
+			// which reaches no drain on another node (#2406).
+			access := admin
+			if tc.pattern == drain {
+				access = controlplane.OperatorAccess()
+			}
+			h := edgeRoute(s, tc.pattern, access, func(w http.ResponseWriter, r *http.Request) {
 				got = cluster.ActionLogCallFrom(r.Context())
 				w.WriteHeader(http.StatusOK)
 			})

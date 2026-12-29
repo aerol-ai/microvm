@@ -280,12 +280,12 @@ var ErrSnapshotFenced = errors.New("snapshot clone generation fenced")
 //   - pending / building_rootfs / snapshotting: the initial build is in
 //     flight; the goroutine owns the row's state machine and a concurrent
 //     rebuild would race the goroutine's status writes.
-//   - ready_no_snapshot: the snapshot phase failed during initial build and
-//     the row has no usable snapshot artifact to re-derive from. A full
-//     from-scratch rebuild requires source-image access (deferred — see
-//     internal/service/template_health.go comments).
+//   - ready_no_snapshot on a node that takes no snapshots
+//     (SB_FIRECRACKER_SNAPSHOT_ENABLED=false or no snapshotter): there is
+//     nothing to run. With snapshots on, it is rebuilt from its rootfs.
 //   - failed: terminal state from a failed initial build; operator must
-//     delete + recreate.
+//     delete + recreate. A failed build usually means a bad image, which a
+//     retry would not fix.
 //
 // apihttp.WriteStoreAwareError maps this to 412 Precondition Failed so the
 // operator's tooling can distinguish "row not in a rebuildable state" from

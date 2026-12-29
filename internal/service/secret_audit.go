@@ -305,6 +305,9 @@ type fileAuditSink struct {
 	writePoison    error // append outcome became ambiguous; refuse later writes
 	// writeHook, when set (tests), runs before each file write and may block.
 	writeHook func()
+	// fsyncLog is the audit log's fsync (syncLog): nil is (*os.File).Sync.
+	// A test plants a slow disk here. Set before the writer starts.
+	fsyncLog func(*os.File) error
 	// afterPrune, when set (Service), ships a new witness tip after prune
 	// inserts a retention_checkpoint (retained event bytes are unchanged).
 	afterPrune func()
@@ -369,6 +372,9 @@ type fileAuditSinkOptions struct {
 	// wasmSpillEvery is the time between size passes; 0 is
 	// workerSpillCapEvery. Tests shorten it.
 	wasmSpillEvery time.Duration
+	// fsyncLog is the log's fsync; nil is (*os.File).Sync. Tests plant a
+	// slow disk.
+	fsyncLog func(*os.File) error
 }
 
 func newFileAuditSink(auditDir string, buffer int) (*fileAuditSink, error) {
@@ -421,6 +427,7 @@ func newFileAuditSinkFrom(auditDir string, opts fileAuditSinkOptions) (*fileAudi
 		spillVerify:      opts.spillVerify,
 		spillActor:       opts.spillActor,
 		spillOwnerRef:    opts.spillOwnerRef,
+		fsyncLog:         opts.fsyncLog,
 	}
 	// Probe the sidecar lock read-write once: withAuditFileLock opens it
 	// read-only (a directory or unwritable path would pass), and a lock the
@@ -772,8 +779,9 @@ func (s *fileAuditSink) EmitDurable(ev SecretAuditEvent) error {
 // writes nothing. An id that makes no key (egressSeenKey) is written as
 // EmitDurable writes it. The id is only the key: the record keeps its own
 // event id. sent is when the worker sent the post (zero: not known): the
-// key is kept, once written, only when the worker may have given up on
-// the post and spilled the record (egressPostMayBeSpilled).
+// key is kept, once written or refused by the budget, only when the worker
+// may have given up on the post and spilled the record
+// (egressPostMayBeSpilled).
 func (s *fileAuditSink) EmitDurableOnce(ev SecretAuditEvent, id string, sent time.Time) error {
 	return s.emitDurable(ev, egressSeenKey(ev.SandboxID, id), sent)
 }
@@ -899,6 +907,7 @@ func (s *fileAuditSink) Close() {
 	close(s.spillCh)
 	s.sendMu.Unlock()
 	<-s.done
+	activeAuditSink.CompareAndSwap(s, nil)
 }
 
 func (s *fileAuditSink) loop() {
@@ -1085,12 +1094,18 @@ func (s *fileAuditSink) loop() {
 					}
 					queued[i].durable <- answer
 					if key := queued[i].onceKey; key != "" {
-						// Kept only once written: a record whose write
-						// failed is spilled by its worker, and that copy
-						// must then be written. And only when its worker
-						// may have given up on it: a post answered in time
-						// has no spilled copy.
-						if answer == nil && egressPostMayBeSpilled(queued[i].onceSent, egressPostWrittenAt()) {
+						// Kept only once the record is accounted for:
+						// written, or refused by the budget and so counted
+						// in its sandbox's rate_limited record. A stopping
+						// worker may have spilled a refused post too, its
+						// 429 still on the way, and that copy must not be
+						// counted again (#2365). A record whose write
+						// failed keeps none: its worker spills it, and
+						// that copy must then be written. And only when its
+						// worker may have given up on it: a post answered
+						// in time has no spilled copy.
+						if (answer == nil || errors.Is(answer, errAuditRateLimited)) &&
+							egressPostMayBeSpilled(queued[i].onceSent, egressPostWrittenAt()) {
 							s.egressSeen.add(key, now)
 						}
 						if answers != nil {
@@ -1484,6 +1499,9 @@ func spillFromWorker(working string) bool {
 // line would hold every audit write on the node for as long as the worker
 // liked. Dropped is a floor: one record at least was there. A crash after
 // the gap and before the offset chains the gap again on the next drain.
+// With the spill cap on, the folder's worker is quarantined too, as a pass
+// would quarantine it (spillCap.drainedOverCap); only once the gap is
+// written.
 func (s *fileAuditSink) chainSpillTooLarge(working, offsetPath string, size int64) error {
 	label, err := s.chainUnreadSpill(working, offsetPath, size, secretAuditReasonSpillTooLarge)
 	if err != nil {
@@ -1493,6 +1511,8 @@ func (s *fileAuditSink) chainSpillTooLarge(working, offsetPath string, size int6
 	auditSpillTooLargeBytesTotal.Add(size)
 	slog.Warn("audit drain: a WASM worker's spill segment is over the cap; removed unread, one gap chained",
 		"folder", label, "bytes", size, "max_bytes", auditlog.WorkerSpillMaxBytes)
+	// The gap is chained first: the stop is what the cap adds (#2635).
+	s.spillCap.drainedOverCap(label, size)
 	return nil
 }
 
@@ -1698,7 +1718,7 @@ func (s *fileAuditSink) drainSpill() bool {
 		fresh, keys, copies := s.dropEgressCopies(batch, posted, now)
 		// Worker-spilled records take the same budget as everything else:
 		// the spill file is a path into the log, not around the quota.
-		kept, suppressed := s.egressQuota.admit(fresh)
+		kept, _ := s.egressQuota.admit(fresh)
 		// After the budget: a marker counts only records that are written,
 		// and is never refused itself.
 		kept = append(kept, s.unverifiedEgressMarkers(kept, now.UTC())...)
@@ -1709,7 +1729,7 @@ func (s *fileAuditSink) drainSpill() bool {
 		}
 		// Counted and kept only once written: a batch whose write failed
 		// is read again, and its records must then be written.
-		s.markEgressWritten(keys, suppressed, now)
+		s.markEgressWritten(keys, now)
 		auditEgressDuplicateTotal.Add(copies)
 		if err := persistSpillOffset(offsetPath, start+batchEnd); err != nil {
 			return false
@@ -2146,7 +2166,7 @@ func (r *spillGapRun) close() (ev SecretAuditEvent, end int64, ok bool) {
 
 func (s *fileAuditSink) syncFile() error {
 	err := s.withAuditFileLock(func() error {
-		if err := s.file.Sync(); err != nil {
+		if err := s.syncLog(); err != nil {
 			return err
 		}
 		head, eventID := s.chainTip()
@@ -2643,11 +2663,15 @@ func (s *fileAuditSink) writeEventBatch(events []SecretAuditEvent, durable, acco
 		}
 	}
 	var lines []secretAuditIndexedLine
+	start := time.Now()
 	lineErr := s.withAuditFileLock(func() error {
 		var err error
 		lines, err = s.appendBatchLocked(events, durable)
 		return err
 	})
+	if durable {
+		auditWriteSeconds.Observe(time.Since(start))
+	}
 	if lineErr != nil {
 		secretAuditSinkHealthy.Set(0)
 		if accountFailure {
@@ -2730,7 +2754,7 @@ func (s *fileAuditSink) appendBatchLocked(events []SecretAuditEvent, durable boo
 		return nil, rollback(err)
 	}
 	if durable {
-		if err := s.file.Sync(); err != nil {
+		if err := s.syncLog(); err != nil {
 			return nil, rollback(err)
 		}
 	}
@@ -3010,13 +3034,16 @@ var errRenamedNotSynced = errors.New("the file was renamed into place, but its f
 // fsync, the rename, then an fsync of the folder so the rename survives a
 // crash. An error after the rename wraps errRenamedNotSynced.
 func writeFileAtomicDurable(path string, data []byte, perm os.FileMode) error {
-	return writeFileAtomicDurableSync(path, data, perm, nil)
+	return writeFileAtomicDurableSync(path, data, perm, nil, nil)
 }
 
-// writeFileAtomicDurableSync is writeFileAtomicDurable with the folder's
-// fsync given; nil is (*os.File).Sync. A test fails it to reach the error
-// after the rename, which a real disk gives too rarely to test.
-func writeFileAtomicDurableSync(path string, data []byte, perm os.FileMode, syncDir func(*os.File) error) error {
+// writeFileAtomicDurableSync is writeFileAtomicDurable with the temp file's
+// fsync (syncFile) and the folder's (syncDir) given; nil is
+// (*os.File).Sync. Every caller outside tests passes nil for syncFile. A
+// test fails one or the other to reach an error a real disk gives too
+// rarely to test: a temp file whose fsync failed is removed, never renamed
+// into place.
+func writeFileAtomicDurableSync(path string, data []byte, perm os.FileMode, syncFile, syncDir func(*os.File) error) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("durable sidecar path is empty")
 	}
@@ -3039,7 +3066,10 @@ func writeFileAtomicDurableSync(path string, data []byte, perm os.FileMode, sync
 	if _, err := tmp.Write(data); err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
+	if syncFile == nil {
+		syncFile = (*os.File).Sync
+	}
+	if err := timedFsync(func() error { return syncFile(tmp) }); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
@@ -3063,7 +3093,7 @@ func syncFolder(dir string, syncDir func(*os.File) error) error {
 		return fmt.Errorf("%w: %w", errRenamedNotSynced, err)
 	}
 	defer d.Close()
-	if err := syncDir(d); err != nil {
+	if err := timedFsync(func() error { return syncDir(d) }); err != nil {
 		return fmt.Errorf("%w: %w", errRenamedNotSynced, err)
 	}
 	return nil
@@ -3139,6 +3169,7 @@ func (s *Service) ensureSecretAuditSink() {
 		secretAuditSinkHealthy.Set(1)
 		s.secretAudit = sink
 		s.secretAuditFile = sink
+		activeAuditSink.Store(sink)
 		s.startAPIFloodEvaluator()
 		if r := sink.bootRepair; r != nil && s.logger != nil {
 			s.logger.Warn("secret audit torn tail repaired at boot; gap marker chained",
@@ -3335,6 +3366,9 @@ func (s *Service) CloseSecretAuditSink() {
 	// Before the writer: the evaluator may still emit a mode-change record.
 	s.stopAPIFloodEvaluator()
 	s.runAuditCloseHooks()
+	// After the hooks, which may end workers: the gap marks taken so far
+	// are written before the writer closes (#2431).
+	s.workerGaps.close()
 	if f := s.secretAuditFile; f != nil {
 		f.Close()
 	}

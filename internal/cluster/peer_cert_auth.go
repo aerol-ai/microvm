@@ -3,8 +3,10 @@ package cluster
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 
+	"github.com/aerol-ai/microvm/internal/toolboxwire"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
@@ -47,10 +49,21 @@ const peerCertAuthFSMOpsVersion = 15
 // steps, decommission moves and upgrade pre-steps sent it to remote
 // workers before (BYOC M1 review N2).
 func setPeerPAT(req *http.Request, pat string) {
-	if pat == "" || req == nil || req.URL == nil || strings.HasSuffix(req.URL.Hostname(), linkHostSuffix) {
+	if pat == "" || req == nil || isLinkURL(req.URL) {
 		return
 	}
 	req.Header.Set("Authorization", "Bearer "+pat)
+}
+
+// isLinkURL reports whether u names a node at a link address. The host
+// matches in any case: the link's dial hook lower-cases it
+// (linkNodeFromAddr), so a host in upper case is dialed over the link too
+// and must not get the PAT (#1946 item 2). It matches every host the hook
+// routes, and also a link name the hook would not route (a label that is
+// not hex); such a name never resolves (.invalid), so leaving the PAT off
+// it costs nothing.
+func isLinkURL(u *url.URL) bool {
+	return u != nil && strings.HasSuffix(strings.ToLower(u.Hostname()), linkHostSuffix)
 }
 
 // Headers for a forward of a request this node accepted from a local tool
@@ -108,24 +121,41 @@ func LocalCallerFromContext(ctx context.Context) bool {
 func forwardsPATToLink(out *http.Request, access controlplane.Access) bool {
 	switch access.Principal.Kind {
 	case controlplane.PrincipalOperator, controlplane.PrincipalNode:
-		return out.URL != nil && strings.HasSuffix(out.URL.Hostname(), linkHostSuffix)
+		return isLinkURL(out.URL)
 	}
 	return false
 }
 
+// dropCredentials removes every place a caller's credential rides in a
+// forward: Authorization, X-API-KEY, and the token a WebSocket handshake
+// carries after the sandbox.bearer subprotocol (pkg/api/apihttp
+// BearerToken reads all three). The subprotocol marker stays, so the
+// upgrade still negotiates. Before #1946 item 1, a browser's bearer in the
+// subprotocol rode a forward that had dropped the other two: to a link
+// node, the operator PAT reached the customer's network; to a peer, a
+// local tool's node-local token rode along, and the peer, which reads a
+// bearer before the node marker, refused the call.
+func dropCredentials(h http.Header) {
+	h.Del("Authorization")
+	h.Del("X-API-KEY")
+	toolboxwire.StripBearerSubprotocol(h)
+}
+
 // stampCaller is StampForward's credential step. A request a local tool
 // made with this node's own token loses its credential, which no peer would
-// accept, and says the edge node speaks for it. Any other forward keeps the
-// user's credential and never carries the marker, so an edge that dropped a
-// credential by mistake gets a 401 from the peer, not node powers.
+// accept, and says the edge node speaks for it. Such a request reaches here
+// only on a route the node-forward list takes: every forward path refused
+// the rest before it stamped (local_tool_forwards.go, #2406). Any other
+// forward keeps the user's credential and never carries the marker, so an
+// edge that dropped a credential by mistake gets a 401 from the peer, not
+// node powers.
 func stampCaller(out *http.Request, access controlplane.Access) {
 	out.Header.Del(HeaderOnBehalfOf)
 	out.Header.Del(HeaderOnBehalfOwner)
 	if access.Principal.Kind == controlplane.PrincipalKubernetes {
 		// The caller has no credential a peer could check; the edge speaks
 		// for the call and names whom for (HeaderOnBehalfOf).
-		out.Header.Del("Authorization")
-		out.Header.Del("X-API-KEY")
+		dropCredentials(out.Header)
 		out.Header.Set(HeaderCaller, CallerNode)
 		out.Header.Set(HeaderOnBehalfOf, access.Principal.ID)
 		out.Header.Set(HeaderOnBehalfOwner, access.Identity.OwnerRef)
@@ -136,8 +166,17 @@ func stampCaller(out *http.Request, access controlplane.Access) {
 		// network: a node behind the link takes this node's certificate
 		// as the caller instead, the same way setPeerPAT's calls reach it.
 		// A customer's own token still follows (BYOC M1 review r3, N2).
-		out.Header.Del("Authorization")
-		out.Header.Del("X-API-KEY")
+		//
+		// A design point (#1946 item 5): the link node takes such a call as
+		// node:<this node>, so a worker's or gateway's call forwarded this
+		// way runs there with this server's access, which is wider than the
+		// worker's own. That is sound because this edge has already
+		// authorized the exact request for its real caller, and the link
+		// node only carries out that request. It is why the routes a worker
+		// or gateway may call through an orchestrator must stay few: each
+		// one is a request a narrower caller can have run with a server's
+		// access behind the link.
+		dropCredentials(out.Header)
 		out.Header.Set(HeaderCaller, CallerNode)
 		return
 	}
@@ -145,7 +184,6 @@ func stampCaller(out *http.Request, access controlplane.Access) {
 		out.Header.Del(HeaderCaller)
 		return
 	}
-	out.Header.Del("Authorization")
-	out.Header.Del("X-API-KEY")
+	dropCredentials(out.Header)
 	out.Header.Set(HeaderCaller, CallerNode)
 }

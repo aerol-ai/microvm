@@ -392,6 +392,13 @@ func (d *Driver) residentServedBy(key string, now time.Time) []string {
 // liveResidentServed drops key's entries past their time and returns the
 // rest. Entries are in time order, so the past ones are a prefix. Under
 // d.mu.
+//
+// The prefix goes by reslicing. A copy of the rest on every drop made a
+// steady stream of deletes on one host cost each call the whole list, and
+// the stream the square of it, under d.mu (#2449). The rest is copied only
+// once it fills less than half of what is left of its array, so the
+// dropped part's memory is given back after a burst, and each copy is paid
+// for by at least as many drops as it copies.
 func (d *Driver) liveResidentServed(key string, now time.Time) []servedUntil {
 	list := d.residentServed[key]
 	i := 0
@@ -403,7 +410,12 @@ func (d *Driver) liveResidentServed(key string, now time.Time) []servedUntil {
 		return nil
 	}
 	if i > 0 {
-		list = slices.Clone(list[i:])
+		// Cleared, so the array does not hold the dropped ids alive.
+		clear(list[:i])
+		list = list[i:]
+		if len(list) < cap(list)/2 {
+			list = slices.Clone(list)
+		}
 		d.residentServed[key] = list
 	}
 	return list

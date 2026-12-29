@@ -38,9 +38,10 @@ type brakeStatus struct {
 }
 
 type brakeHeldNode struct {
-	NodeID string    `json:"node_id"`
-	Reason string    `json:"reason"`
-	Since  time.Time `json:"since"`
+	NodeID       string    `json:"node_id"`
+	Reason       string    `json:"reason"`
+	Since        time.Time `json:"since"`
+	GraceSeconds int       `json:"grace_seconds"`
 }
 
 type brakeLastRelease struct {
@@ -83,8 +84,9 @@ func runBrakeStatus(ctx context.Context, a *app, args []string) int {
 
 func runBrakeRelease(ctx context.Context, a *app, args []string) int {
 	fs, c := a.newFlagSet("brake")
-	var reason string
+	var reason, nodes string
 	fs.StringVar(&reason, "reason", "", "")
+	fs.StringVar(&nodes, "nodes", "", "")
 	pos, _, err := parseArgs(fs, args)
 	if err != nil {
 		return a.flagError(c, "brake", err)
@@ -95,10 +97,38 @@ func runBrakeRelease(ctx context.Context, a *app, args []string) int {
 	if strings.TrimSpace(reason) == "" {
 		return a.usageError(c, "brake", "--reason is required: say why the held moves may go ahead")
 	}
+	// The release names the nodes it frees (expect, #2012): the ones
+	// --nodes lists, or else the ones the leader holds as this command
+	// reads them. If the brake holds others when the release lands, the
+	// leader refuses it whole and nothing moves.
+	var expect []string
+	if nodes != "" {
+		for _, id := range strings.Split(nodes, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				expect = append(expect, id)
+			}
+		}
+		if len(expect) == 0 {
+			return a.usageError(c, "brake", "--nodes names no node: list the held nodes, comma-separated, as aerolvm brake shows them")
+		}
+	} else {
+		var st brakeStatus
+		if err := a.clusterCall(ctx, c, http.MethodGet, brakePath, nil, &st); err != nil {
+			return a.fail(c, err, exitError)
+		}
+		expect = make([]string, 0, len(st.HeldNodes))
+		for _, n := range st.HeldNodes {
+			expect = append(expect, n.NodeID)
+		}
+		if len(expect) > 0 {
+			a.note("aerolvm: releasing the nodes held now: %s", strings.Join(expect, ", "))
+		}
+	}
 	var raw json.RawMessage
 	// Not retried: a release that landed is a no-op when sent again inside
 	// its window, but a retry after an answer was lost would only hide it.
-	if err := a.clusterCall(ctx, c, http.MethodPost, brakePath+"/release", map[string]string{"reason": reason}, &raw); err != nil {
+	body := map[string]any{"reason": reason, "expect": expect}
+	if err := a.clusterCall(ctx, c, http.MethodPost, brakePath+"/release", body, &raw); err != nil {
 		return a.fail(c, err, exitError)
 	}
 	return a.printBrake(c, raw)
@@ -140,6 +170,11 @@ func (a *app) printBrake(c *commonFlags, raw json.RawMessage) int {
 			why := n.Reason
 			if !n.Since.IsZero() {
 				why += " since " + n.Since.UTC().Format(time.RFC3339)
+			}
+			// The grace above is the least wait; a node with its own
+			// longer one says so (#2012).
+			if n.GraceSeconds > st.GraceSeconds {
+				why += ", grace " + (time.Duration(n.GraceSeconds) * time.Second).String()
 			}
 			held = append(held, n.NodeID+" ("+why+")")
 		}

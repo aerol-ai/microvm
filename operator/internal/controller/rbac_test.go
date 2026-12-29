@@ -2,7 +2,12 @@ package controller
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -16,15 +21,57 @@ import (
 // +kubebuilder:rbac marker goes here too.
 var clusterScoped = []string{"nodes", "nodeclaims", "servicecidrs", "tokenreviews", "customresourcedefinitions"}
 
-// releaseOnly are rights the operator uses only in its own namespace, where
-// the servers run: the chart grants them there and not in the worker
-// namespace.
-var releaseOnly = []string{"pods/portforward"}
-
 // workerOnly are rights the operator uses only in the worker namespace:
 // the data ring rewrap Job runs there and nowhere else (#1966 review
 // R3-P3-7).
 var workerOnly = []string{"jobs"}
+
+// workerRights are all the rights the operator has in the worker namespace
+// (#2463), by group/resource: what it makes there (worker pods, their
+// Secrets, the ConfigMap and Service copies, the rewrap Job, the workers'
+// Certificates in external-CA mode), and get, list and watch on every kind
+// its cache reads there. Its cache watches the AerolCluster and AerolNodes
+// in both namespaces, but they live in the release namespace, so only the
+// reads are here. Volume claims, Events, leases and the status writes are
+// the release namespace's alone. The chart grants exactly these there.
+var workerRights = map[string][]string{
+	"/pods":                        {"get", "list", "watch", "create", "patch", "delete"},
+	"/secrets":                     {"get", "list", "watch", "create", "update", "patch", "delete"},
+	"/services":                    {"get", "list", "watch", "create", "update"},
+	"/configmaps":                  {"get", "list", "watch", "create", "update"},
+	"batch/jobs":                   {"get", "list", "watch", "create", "delete"},
+	"aerolvm.io/aerolclusters":     {"get", "list", "watch"},
+	"aerolvm.io/aerolnodes":        {"get", "list", "watch"},
+	"cert-manager.io/certificates": {"get", "list", "watch", "create", "delete"},
+}
+
+// chartCluster is the AerolCluster's name in CI's render: the chart's
+// default cluster.name.
+const chartCluster = "aerolvm"
+
+// namedConfigMaps are the ConfigMaps the operator updates in one namespace
+// (#2463). The chart names them in the update right, so the operator's
+// account cannot update any other ConfigMap there: not the gateways' root,
+// the identity file or the pod templates. The create-policy copy is the
+// one the chart names in spec.security.createPolicy (templates/cluster.yaml).
+// TestOperatorConfigMapsAreNamed keeps this list whole.
+func namedConfigMaps(cluster string, release, worker, podMode bool) []string {
+	var out []string
+	if release {
+		out = append(out, CAPinsConfigMap(cluster), OrchestratorConfigMap(cluster), EdgeReportConfigMap(cluster))
+		if podMode {
+			out = append(out, WorkerCAConfigMap(cluster))
+		}
+	}
+	if worker {
+		out = append(out, EgressFloorConfigMap(cluster))
+		if !release {
+			out = append(out, cluster+"-create-policy", CAPinsConfigMap(cluster))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
 
 // sandboxOnly are rights the operator uses only in the sandbox namespace
 // (pod mode, the gateway policies): the chart grants them in its Role
@@ -86,15 +133,25 @@ func checkChartGrants(t *testing.T, path string, podMode bool) {
 					return
 				}
 				for _, ns := range []string{releaseNS, workerNS} {
-					if ns == workerNS && slices.Contains(releaseOnly, res) {
-						if grants(chart.clusterRoles, group, res, verb, nil) || grants(chart.roles[ns], group, res, verb, nil) {
+					if ns == workerNS && !slices.Contains(workerRights[group+"/"+res], verb) {
+						if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[ns], group, res, verb) {
 							t.Errorf("the chart grants %s %s/%s in %s; the operator needs it only in its own namespace", verb, group, res, ns)
 						}
 						continue
 					}
 					if ns == releaseNS && slices.Contains(workerOnly, res) {
-						if grants(chart.clusterRoles, group, res, verb, nil) || grants(chart.roles[ns], group, res, verb, nil) {
+						if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[ns], group, res, verb) {
 							t.Errorf("the chart grants %s %s/%s in %s; the operator needs it only in the worker namespace", verb, group, res, ns)
+						}
+						continue
+					}
+					if group == "" && res == "configmaps" && verb == "update" {
+						if grants(chart.clusterRoles, group, res, verb, nil) || grants(chart.roles[ns], group, res, verb, nil) {
+							t.Errorf("the chart lets the operator update every ConfigMap in %s; it names the ones the operator writes (#2463)", ns)
+						}
+						want := namedConfigMaps(chartCluster, ns == releaseNS, ns == workerNS, podMode)
+						if got := ruleNames(chart.roles[ns], group, res, verb); !slices.Equal(got, want) {
+							t.Errorf("the chart lets the operator update ConfigMaps %v in %s, want %v", got, ns, want)
 						}
 						continue
 					}
@@ -118,6 +175,25 @@ func checkChartGrants(t *testing.T, path string, podMode bool) {
 	}
 	for _, p := range crdRuleProblems(chart) {
 		t.Error(p)
+	}
+	// The worker namespace holds workerRights and nothing more, and each
+	// of them is one the markers ask for.
+	for _, r := range chart.roles[workerNS] {
+		for _, rule := range r.Rules {
+			eachRight(rule, func(group, res, verb string) {
+				if !slices.Contains(workerRights[group+"/"+res], verb) {
+					t.Errorf("the chart grants %s %s/%s in %s, which the operator does not use there", verb, group, res, workerNS)
+				}
+			})
+		}
+	}
+	for gr, verbs := range workerRights {
+		group, res, _ := strings.Cut(gr, "/")
+		for _, verb := range verbs {
+			if !grantsAny(gen.clusterRoles, group, res, verb) {
+				t.Errorf("workerRights has %s %s, which no +kubebuilder:rbac marker asks for", verb, gr)
+			}
+		}
 	}
 }
 
@@ -254,4 +330,104 @@ func grants(roles []rbacv1.ClusterRole, group, res, verb string, names []string)
 		}
 	}
 	return false
+}
+
+// grantsAny reports whether one of roles allows verb on group/res for any
+// name: by name or on all of them.
+func grantsAny(roles []rbacv1.ClusterRole, group, res, verb string) bool {
+	return grants(roles, group, res, verb, nil) || len(ruleNames(roles, group, res, verb)) > 0
+}
+
+// ruleNames are the names, sorted, that roles allow verb on group/res by
+// name.
+func ruleNames(roles []rbacv1.ClusterRole, group, res, verb string) []string {
+	var out []string
+	for _, r := range roles {
+		for _, rule := range r.Rules {
+			if slices.Contains(rule.APIGroups, group) && slices.Contains(rule.Resources, res) && slices.Contains(rule.Verbs, verb) {
+				out = append(out, rule.ResourceNames...)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// operatorConfigMaps are the names the operator gives the ConfigMaps it
+// makes, as its code spells them, and the one each stands for. The chart
+// lets it update only namedConfigMaps (#2463), so a ConfigMap made under
+// any other name fails live, on its first update.
+var operatorConfigMaps = map[string]string{
+	"CAPinsConfigMap(c.Name)":       "the role pins, and their copy in the worker namespace",
+	"OrchestratorConfigMap(c.Name)": "a remote cell's orchestrator file",
+	"EdgeReportConfigMap(c.Name)":   "the edge report",
+	"EgressFloorConfigMap(c.Name)":  "the workers' egress floor",
+	"ref.Name":                      "the create policy's copy: spec.security.createPolicy, <cluster>-create-policy in the chart",
+	"name":                          "pod mode's worker CA (putWorkerCA: WorkerCAConfigMap)",
+}
+
+// Every ConfigMap the operator's code makes is one the chart names in the
+// update right. The check reads the code: each corev1.ConfigMap literal
+// that sets a name must use one of operatorConfigMaps.
+func TestOperatorConfigMapsAreNamed(t *testing.T) {
+	seen := map[string]bool{}
+	for _, dir := range []string{".", "../../cmd/aerolvm-operator"} {
+		files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range files {
+			if strings.HasSuffix(path, "_test.go") {
+				continue
+			}
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ast.Inspect(f, func(n ast.Node) bool {
+				lit, ok := n.(*ast.CompositeLit)
+				if !ok || lit.Type == nil || exprText(fset, lit.Type) != "corev1.ConfigMap" {
+					return true
+				}
+				name := field(field(lit, "ObjectMeta"), "Name")
+				if name == nil {
+					return true // a read target: no name set here
+				}
+				text := exprText(fset, name)
+				if _, ok := operatorConfigMaps[text]; !ok {
+					t.Errorf("%s: the operator makes a ConfigMap named %s: name it in the chart's update right (templates/operator.yaml), namedConfigMaps and operatorConfigMaps", fset.Position(lit.Pos()), text)
+				}
+				seen[text] = true
+				return true
+			})
+		}
+	}
+	for text, what := range operatorConfigMaps {
+		if !seen[text] {
+			t.Errorf("operatorConfigMaps has %s (%s), which no code uses any more", text, what)
+		}
+	}
+}
+
+// field is the value of key in a composite literal, or nil.
+func field(e ast.Expr, key string) ast.Expr {
+	lit, ok := e.(*ast.CompositeLit)
+	if !ok {
+		return nil
+	}
+	for _, el := range lit.Elts {
+		if kv, ok := el.(*ast.KeyValueExpr); ok {
+			if id, ok := kv.Key.(*ast.Ident); ok && id.Name == key {
+				return kv.Value
+			}
+		}
+	}
+	return nil
+}
+
+func exprText(fset *token.FileSet, e ast.Expr) string {
+	var b strings.Builder
+	_ = printer.Fprint(&b, fset, e)
+	return b.String()
 }

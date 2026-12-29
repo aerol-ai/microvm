@@ -265,6 +265,7 @@ jobs:
               - 'scripts/go-cache-trim.sh'
               - 'integration-tests/k8s/split.sh'
               - 'integration-tests/k8s/minio-store.sh'
+              - 'integration-tests/k8s/crd-rules.sh'
               - 'cmd/aerolvm/k8s*.go'
               - 'cmd/aerolvm-supervisor/**'
               - 'internal/supervisor/**'
@@ -965,9 +966,12 @@ jobs:
         run: |
           set -o pipefail
           out="$RUNNER_TEMP/isolate-jail.out"
-          sudo env SB_ISOLATE_WORKERD_PATH=/usr/local/bin/workerd \
+          # TestJailedWorkerdAuditPass runs each profile in audit mode and
+          # fails on any call the kernel logged that enforce mode would
+          # kill on, so one run names every missing syscall (#2493).
+          sudo env SB_ISOLATE_WORKERD_PATH=/usr/local/bin/workerd AEROL_ISOLATE_SECCOMP_AUDIT_PASS=1 \
             "$RUNNER_TEMP/isolate.test" -test.count=1 -test.timeout=3m -test.v \
-            -test.run '^(TestJitlessWorkerdUnderTheFilter|TestJitlessWorkerdSplit)$' | tee "$out"
+            -test.run '^(TestJailedWorkerdAuditPass|TestJitlessWorkerdUnderTheFilter|TestJitlessWorkerdSplit)$' | tee "$out"
           if grep -F -- '--- SKIP' "$out"; then
             echo "::error::a jail test skipped, so it proved nothing"
             exit 1
@@ -980,13 +984,17 @@ jobs:
             'TestJitlessWorkerdUnderTheFilter/JIT,_the_JIT_filter_and_the_PROT_EXEC_rules' \
             'TestJitlessWorkerdUnderTheFilter/JIT,_the_JIT_filter' \
             'TestJitlessWorkerdSplit/both_jitless' \
-            'TestJitlessWorkerdSplit/agent_JIT,_helper_jitless'; do
+            'TestJitlessWorkerdSplit/agent_JIT,_helper_jitless' \
+            'TestJailedWorkerdAuditPass/canary:_a_profile_less_set_robust_list_logs_it' \
+            'TestJailedWorkerdAuditPass/jitless,_the_jitless_filter' \
+            'TestJailedWorkerdAuditPass/JIT,_the_JIT_filter'; do
             grep -qF -- "--- PASS: $row (" "$out" || { echo "::error::$row did not pass"; exit 1; }
           done
-          # GitHub's x86-64 runners differ in this. Without memory protection
-          # keys V8 holds no key, so two branches did not run here.
-          if ! { grep -qw pku /proc/cpuinfo && grep -qw ospke /proc/cpuinfo; }; then
-            echo "::notice::this runner's CPU has no memory protection keys (pku, ospke), so two branches did not run: pkey_free as V8 tears down (the SIGTERM clean-exit check) and the PKU case of the row 'JIT, the JIT filter and the PROT_EXEC rules'. TestSeccompProfileInvariants still pins pkey_free by name."
+          # GitHub's x86-64 runners differ in this. V8 holds a memory
+          # protection key only with the pku and ospke CPU flags and a
+          # kernel with the PKRU fix; the test says which (v8UsesPKU).
+          if grep -qF 'V8 uses memory protection keys: false' "$out"; then
+            echo "::notice::V8 held no memory protection key on this runner (no pku and ospke CPU flags, or a kernel without the PKRU fix). The jitless rows proved the start, where V8 calls pkey_alloc, but not the teardown, where V8 calls pkey_free only when it holds a key (the SIGTERM clean-exit check). The PKU case of the row 'JIT, the JIT filter and the PROT_EXEC rules' did not run either. TestSeccompProfileInvariants still pins pkey_free by name."
           fi
 
       # A process the filter kills leaves an audit line in the kernel log:
@@ -2004,6 +2012,13 @@ jobs:
 
       - name: Smoke test
         run: scripts/k8s-smoke.sh
+
+      # The AerolCluster CRD's CEL rules, in the API server the install
+      # put the chart's CRDs in (#2167): server-side dry runs of the
+      # chart's remote cells, which must be admitted, and of cells the
+      # operator refuses, which must be refused at apply.
+      - name: AerolCluster CRD rules
+        run: integration-tests/k8s/crd-rules.sh
 
       # The same install with the edge (C25): Caddy, cert-manager, HTTPS
       # sandbox links and a certificate renewal.

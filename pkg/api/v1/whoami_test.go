@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
@@ -86,7 +87,7 @@ func TestWhoAmI(t *testing.T) {
 			})
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/v1/whoami", nil)
-			markNodeForward(req, tc.access)
+			markNodeForward(t, req, tc.access)
 			mux.ServeHTTP(rec, req)
 			if rec.Code != tc.status || strings.TrimSpace(rec.Body.String()) != tc.body {
 				t.Fatalf("got %d %s, want %d %s", rec.Code, rec.Body.String(), tc.status, tc.body)
@@ -156,7 +157,7 @@ func TestWhoAmIExplain(t *testing.T) {
 			})
 			req := httptest.NewRequest(http.MethodGet, "/v1/whoami?"+tc.query, nil)
 			req.Header.Set("Authorization", "Bearer "+bearer)
-			markNodeForward(req, &tc.access)
+			markNodeForward(t, req, &tc.access)
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)
 			plain, _ := json.Marshal(whoAmIFrom(tc.access))
@@ -190,12 +191,16 @@ func TestWhoAmIIsAuthenticated(t *testing.T) {
 func ptr[T any](v T) *T { return &v }
 
 // markNodeForward marks a node's request as a forward that names the node
-// (cluster.HeaderCaller): a node's own whoami, unmarked, is refused before
-// the handler (#2015), so this is the only way the node answer is served
-// outside observe mode.
-func markNodeForward(req *http.Request, access *controlplane.Access) {
+// (cluster.HeaderCaller) and lets it through for this test. A node's own
+// whoami is refused before the handler (#2015), and so is a forward the
+// node speaks for (#2406): whoami is no call a node makes on another node,
+// so the node answer is served only under observe.
+func markNodeForward(t *testing.T, req *http.Request, access *controlplane.Access) {
+	t.Helper()
 	if access != nil && access.Principal.Kind == controlplane.PrincipalNode {
 		req.Header.Set(cluster.HeaderForwarded, "1")
 		req.Header.Set(cluster.HeaderCaller, cluster.CallerNode)
+		apihttp.SetNodeSelfCalls(true, slog.New(slog.DiscardHandler))
+		t.Cleanup(func() { apihttp.SetNodeSelfCalls(false, nil) })
 	}
 }

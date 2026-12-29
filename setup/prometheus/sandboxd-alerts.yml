@@ -337,20 +337,31 @@ groups:
   - name: sandboxd.custom-domains
     interval: 30s
     rules:
-      # F3 — certmagic-s3 distributed lock held abnormally long. The lock is
-      # taken for the duration of the ACME flow; if a node dies mid-issuance
-      # the TTL drops it, but a masked partition can leave it stuck. >5m
-      # held indicates either LE backoff trouble or a stuck peer.
-      - alert: SandboxdACMELockStuck
-        expr: max(aerolvm_acme_lock_held_seconds) > 300
+      # Caddy keeps asking for one custom domain's certificate (#2489).
+      # Caddy asks sandboxd before it loads, orders or renews a custom
+      # domain's certificate. Once it holds one that is not due for renewal,
+      # it stops asking. So asks for one domain that keep coming for minutes
+      # mean getting its certificate keeps failing. The gauge is the longest
+      # such run of asks on the node: 0 for a single ask (a restart, a
+      # renewal that worked). A run ends when the sweep sees the domain's
+      # new certificate stored (#2623), or 15 minutes after its last ask.
+      # A failed try never ends it.
+      # Caddy asks only on a visit (its maintenance pass skips on-demand
+      # certificates), so a domain nobody visits does not ask.
+      # This replaced SandboxdACMELockStuck. Its gauge counted up from a
+      # domain's first ask and nothing in production stopped it, so it fired
+      # for every new custom domain. And no lock exists: certmagic-s3's Lock
+      # does nothing.
+      - alert: SandboxdCustomDomainCertRetrying
+        expr: max by (instance) (aerolvm_custom_domain_cert_ask_span_seconds) > 300
         for: 2m
         labels:
           severity: warning
           component: custom-domains
         annotations:
-          summary: "sandboxd ACME issuance lock held > 5 minutes"
-          description: "A custom-domain ACME flow has held the certmagic-s3 lock for over 5 minutes. Issuance for the affected hostname is stalled until the lock releases."
-          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/slo-breach.md"
+          summary: "Caddy keeps failing to get a custom domain's certificate"
+          description: "For over 5 minutes, Caddy on {{ $labels.instance }} has kept asking sandboxd whether it may get a certificate for the same custom domain. Caddy stops asking once it holds a certificate that is not due for renewal, so getting one keeps failing. Until it works, visitors to a new domain get TLS errors, and a domain whose renewal fails keeps its old certificate until that expires. The alert ends when the node sees a new domain's certificate stored, or about 15 minutes after the asks stop."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/slo-breach.md#custom-domain-certificates"
 
       # F4 — the loopback ask listener can crash mid-process without taking
       # the rest of sandboxd down. New HTTPS connections then fail TLS until
@@ -600,6 +611,60 @@ groups:
           summary: "a WASM worker broke its audit spill rules and was stopped"
           description: "{{ $labels.instance }}: sandboxd found a WASM worker's audit spill folder that no worker keeping the rules writes (a spill file over 4 MiB, or other files), and quarantined the worker (aerolvm_audit_worker_spill_quarantined_total). It is stopped, and its sandbox fails closed until it is started again. Treat it as a security event: the guest may have escaped the WASM engine. The log line names the folder and the sandbox; keep the logs before you start or destroy the sandbox. Right after an upgrade from v0.7.x, it can also be a worker from before the cap: see the runbook."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#wasm-worker-stopped-for-its-spill-folder-sandboxdauditwasmworkerquarantined"
+
+      # The audit disk is slow (#2610). A slow disk fails no write, so
+      # SandboxdSecretAuditSinkUnavailable stays quiet, but every durable
+      # audit write waits for it on the log's one writer, and a move's
+      # handoff pin spends about seven fsyncs that no budget bounds (#2609).
+      # The writer syncs the log every second even when idle, so a node
+      # gives a few samples a second. The buckets count their own range
+      # only (not cumulative), so no histogram_quantile: over 1% of fsyncs
+      # outside the buckets at or below 100 ms is a p99 over 100 ms. Why
+      # 100 ms: a healthy EBS disk syncs in 1-5 ms (gp3 2-5 ms under load,
+      # io2 about 1 ms, the Raft log benches), and at 100 ms a pin's seven
+      # fsyncs (0.7 s) outweigh its three witness calls (about 0.3 s), so
+      # the disk sets the pace of a drain. One stall (gp3 zero-filling a
+      # 64 MB file took about 0.5 s) stays in the 5-minute window for 5
+      # minutes, under the 10 the rule waits. The bucket names follow the
+      # Go bounds (internal/service/audit_disk_metrics.go,
+      # TestAuditFsyncBucketNames); a series with no fsync in the window
+      # divides by 0 and does not fire.
+      - alert: SandboxdAuditFsyncSlow
+        expr: |
+          sum by (instance) (rate(aerolvm_audit_fsync_seconds_bucket{key!~"le_1ms|le_5ms|le_10ms|le_25ms|le_50ms|le_100ms"}[5m]))
+          /
+          sum by (instance) (rate(aerolvm_audit_fsync_seconds_bucket[5m]))
+          > 0.01
+        for: 10m
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "the audit disk is slow: fsync p99 above 100 ms"
+          description: "{{ $labels.instance }}: {{ $value | humanizePercentage }} of the audit fsyncs in the last 5 minutes took over 100 ms (aerolvm_audit_fsync_seconds_bucket), for 10 minutes now. A healthy disk syncs in 1 to 5 ms. No write fails, so the sink stays healthy, but every durable audit write waits for the disk: a WASM worker's egress post, an identity or key change, and each move, whose handoff pin spends about seven fsyncs. A drain then leaves more handoffs unpinned (SandboxdAuditMoveHandoffUnpinned). Check the disk under the audit folder, beside the database: its latency, its limits, and what else writes to it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#slow-audit-disk-sandboxdauditfsyncslow"
+
+      # Moves whose audit handoff the witness did not pin (#2610). The move
+      # goes on and its records travel, but once this node is gone a
+      # verifier cannot tie them to it. Only a node with a witness counts.
+      # The reason is in the log: the witness (SandboxdAuditWitnessShipFailing
+      # too), too many pins queued for the move's wait, or a slow disk
+      # (SandboxdAuditFsyncSlow). sandboxd seeds the counter at 0; a move
+      # can run before the first scrape, so a series first seen above 0
+      # fires too, read over a window as for SandboxdAuditWasmSpillCut.
+      - alert: SandboxdAuditMoveHandoffUnpinned
+        expr: |
+          sum by (instance) (increase(aerolvm_audit_move_handoff_unpinned_total[15m])) > 0
+          or
+          count by (instance) (aerolvm_audit_move_handoff_unpinned_total > 0 unless max_over_time(aerolvm_audit_move_handoff_unpinned_total[15m] offset 15m))
+        for: 0m
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "moves left audit handoffs unpinned in the witness"
+          description: "{{ $labels.instance }}: a moving sandbox's audit handoff was not pinned in this node's witness in the last 15 minutes (aerolvm_audit_move_handoff_unpinned_total). The moves went on and their records travelled, but once this node is gone, aerolvm audit verify cannot prove they came from it. The log line 'a moving sandbox's audit handoff was not pinned' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#handoffs-not-pinned-sandboxdauditmovehandoffunpinned"
 
       # A running WASM sandbox's egress audit capability runs out within a
       # week, or it holds none this sandboxd handed it (#2059). A
@@ -943,7 +1008,9 @@ groups:
       # Refused Raft connections, by reason in key: not_server,
       # record_not_server, no_role, tombstoned, wrong_node, no_node_id. A
       # healthy cluster refuses none; a removed server that still runs is
-      # the usual cause.
+      # the usual cause. sandboxd makes every key at 0 when it starts, so
+      # a node's first refusal counts (#2074); a lone one does not page
+      # (testdata/sandboxd-cluster-sustained-refusal.test.yaml).
       - alert: SandboxdClusterRaftPeerRefused
         expr: sum by (instance, key) (increase(aerolvm_cluster_raft_peer_refusals_total[15m])) > 0
         for: 15m
@@ -1163,6 +1230,26 @@ groups:
           description: "{{ $labels.instance }} found a root ConfigMap that held something other than the root its signer Secret holds. Either the signer Secret lost its root (wiped, or put back from before the root), or someone other than the gateways wrote the ConfigMap. If the gateway wrote it back, each node drops every key a root no longer listed signed, and takes the new root's, once its mount holds the new list (up to about 2 minutes). If it could not (aerolvm_gateway_roots{key=\"foreign\"} is above 0: the ConfigMap is immutable, or the gateways may no longer update it), the list stands, and every node that mounts it takes keys any root it lists signed. Find who changed the Secret or the ConfigMap."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-changed"
 
+      # A signer gateway's root publish has been refused (401 or 403) for
+      # 10 minutes (#2440): someone took the gateways' get or update right
+      # on a root ConfigMap. A refused read keeps the foreign gauge's last
+      # verdict, so SandboxdGatewayRootChanged would not see a root someone
+      # then wrote there. The gauge drops at the first publish that gets
+      # through, so one refused pass (a Role being replaced) does not page.
+      # Only a signer gateway sets it. An update right taken alone shows
+      # only when the ConfigMap needs a write: SandboxdGatewayRootChanged
+      # pages for that write too.
+      - alert: SandboxdGatewayRootPublishDenied
+        expr: max by (instance) (aerolvm_gateway_roots{key="denied"}) > 0
+        for: 10m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a gateway may no longer publish the gateways' root"
+          description: "{{ $labels.instance }} has had its root publish refused (401 or 403) for 10 minutes: the gateways' service account may no longer read or update a root ConfigMap. Nodes keep the root they mount, so the cell keeps working. But the gateways no longer check that ConfigMap: a root someone else writes there is not written back, and while the read is refused SandboxdGatewayRootChanged does not see it. Find who changed the gateways' Role or RoleBinding, and put the chart's back."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-publish-denied"
+
       # A gateway or worker of a remote cell pins no gateway root: its root
       # ConfigMap is empty or unreadable, or its mount has not caught up.
       # It takes no gateway key, so sandbox tokens fail on it. A new
@@ -1238,6 +1325,29 @@ groups:
           summary: "a node cannot check API token records ({{ $labels.key }})"
           description: "{{ $labels.instance }} refused API token records it could not check ({{ $labels.key }}): it has read no approval key, or no signed revoked-token list, from the gateways since it started, or its mount of the gateway root ConfigMap holds no root yet. It fails closed: callers with API tokens get 503 on this node, and retry, until it can check them. This is an outage, not a security incident."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-records-unchecked"
+
+      # A node that pins the gateways' root has held no live approval key,
+      # or no signed revoked-token list, for 10 minutes (#2459): it refuses
+      # every API token record with 503 now, whether or not anyone calls.
+      # SandboxdTokenRecordsUnchecked counts refusals, so it needs callers
+      # that keep coming for 5 minutes, and a cell with one cron job's
+      # token could stay down without a page. This reads the gate's own
+      # gauge (aerolvm_token_record_gate, set every pass on a remote data
+      # node). A node with no root is SandboxdGatewayRootMissing's, so the
+      # join on pinned keeps one cause to one page. A new cell's workers
+      # get their keys about 2 minutes after the gateways publish the root,
+      # and a root change drops the keys until the next read (a minute), so
+      # the 10 minutes, as for SandboxdGatewayRootMissing, cover both.
+      - alert: SandboxdTokenRecordGateNotReady
+        expr: aerolvm_token_record_gate == 0 and on (instance) aerolvm_gateway_roots{key="pinned"} > 0
+        for: 10m
+        labels:
+          severity: critical
+          component: key-custody
+        annotations:
+          summary: "a node cannot check API token records: it holds no {{ $labels.key }}"
+          description: "{{ $labels.instance }} pins the gateways' root, but for 10 minutes it has held no {{ $labels.key }} from the gateways' key feed (approval_keys: no live approval key; revoked_list: no signed revoked-token list read since it started). Every API token call on it gets 503 until it reads them, with or without callers to count. This is an outage of the key feed, not a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#token-record-gate-not-ready"
 
       # A remote cell's gateway or worker answered sandbox tokens with 503
       # because it holds no live gateway key to check them with
@@ -1620,6 +1730,27 @@ groups:
           summary: "Servers in a remote cell do not serve the link"
           description: "{{ $labels.aerolvm_cluster }}: {{ $value }} server(s) in a cell with remote workers do not set SB_CLUSTER_LINK_LISTEN. While one of them leads, no worker behind the link fails over. Set SB_CLUSTER_LINK_LISTEN on every server."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlinkserversmissing"
+
+  # The cut-off window's tombstone filter (#2111). While the window is
+  # open, each delete past the first 250,000 goes into a fixed 8 MiB Bloom
+  # filter that never grows. Its false-positive rate, estimated from its
+  # fill, is 1 % at about 7 million ids. Each false positive holds one
+  # cut-off copy for an admin: safe, but past 1 % the filter holds copies
+  # it should let through. Every server of the cell applies the same
+  # deletes and reports the same value, so the rule takes one per cell.
+  - name: sandboxd.cutoff
+    interval: 30s
+    rules:
+      - alert: SandboxdCutoffTombstoneFilterFilling
+        expr: max by (aerolvm_cluster) (aerolvm_cutoff_filter_false_positive_ppm) >= 10000
+        for: 5m
+        labels:
+          severity: warning
+          component: cluster
+        annotations:
+          summary: "The cut-off window's tombstone filter holds 1 in 100 registering copies by mistake"
+          description: "{{ $labels.aerolvm_cluster }}: the cut-off window has been open long enough that its tombstone filter now matches {{ $value }} ids per million that were never deleted. Each match holds one cut-off copy for an admin instead of registering it. The filter only empties when the window closes."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcutofftombstonefilterfilling"
 
   # A remote-mode node's link to its control cell (plans/managed-sandbox-
   # plane.md Phase 7 item 8). aerolvm_cluster_cell_link_up{key=<cell>} is 1
@@ -2272,6 +2403,9 @@ groups:
           summary: "user calls keep going to workers this gateway does not see alive"
           description: "{{ $labels.instance }} refused more than 10 user calls in 10 minutes because the orchestrator named a worker its own gossip does not hold alive. A few during a worker join or loss are normal; this many means its gossip and the orchestrator's view disagree. Callers get a 503 with Retry-After."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-worker-unseen-sandboxdremoteforwardworkerunseen"
+      # Relays that keep being refused. sandboxd makes every key at 0 when
+      # it starts, so a gateway's first refusal counts (#2074); a lone one
+      # does not page (testdata/sandboxd-cluster-sustained-refusal.test.yaml).
       - alert: SandboxdLinkRelayRefused
         expr: sum by (instance, key) (increase(aerolvm_cluster_link_relay_refusals_total{key=~"role|address|port"}[10m])) > 0
         for: 10m
@@ -2478,7 +2612,7 @@ groups:
           component: cell-generation
         annotations:
           summary: "a worker holds sandboxes the cell cannot prove deleted"
-          description: "{{ $labels.instance }} came back to a remote cell with {{ $value }} sandbox(es) the cell has no placement for and no record of deleting, older than SB_AUDIT_DELETED_GRACE (any age when it is 0). A flat cluster would destroy them; a remote cell holds them: they keep running, but nothing starts, moves or deletes them. Keep or delete each one from aerolvm unplaced list --reason unproven."
+          description: "{{ $labels.instance }} came back to a remote cell with {{ $value }} sandbox(es) the cell has no placement for and no record of deleting, older than SB_AUDIT_DELETED_GRACE (any age when it is 0). A flat cluster would destroy them; a remote cell holds them: they keep running, but nothing starts, moves or deletes them. Once the cell has a record that it deleted one of them, the worker stops it and keeps its disk. Keep or delete each one from aerolvm unplaced list --reason unproven."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#unproven-copies-held-sandboxdunprovencopiesheld"
       # N1 (internal/cluster/delete_proof_await.go): in a remote cell a
       # delete's record waits until the nodes that may hold a copy say it
@@ -2560,7 +2694,7 @@ groups:
           component: node-self-calls
         annotations:
           summary: "a node has run with SB_NODE_SELF_CALLS=observe for an hour"
-          description: "{{ $labels.instance }} lets every node call every customer route as itself, and only counts the calls it would refuse. Observe is a short fix-forward tool, not a setting to keep. Set SB_NODE_SELF_CALLS back to enforce once the release that needed it is fixed."
+          description: "{{ $labels.instance }} lets every node call every customer route as itself or for a tool on that node, and only counts the calls it would refuse. Observe is a short fix-forward tool, not a setting to keep. Set SB_NODE_SELF_CALLS back to enforce once the release that needed it is fixed."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#observe-mode-left-on-sandboxdnodeselfcallsobserveon"
       - alert: SandboxdNodeUnlistedCallSent
         expr: |
@@ -2575,3 +2709,29 @@ groups:
           summary: "a node sent a peer a call that peers refuse"
           description: "{{ $labels.instance }} sent a peer {{ $labels.key }} as itself, with no caller's request behind it, in the last 5 minutes. Peers on this release refuse that call. Peers on an older release still serve it, so it starts to fail when they upgrade. It is a bug in the release: report it with the route."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-sends-a-call-peers-refuse-sandboxdnodeunlistedcallsent"
+      - alert: SandboxdNodeForwardRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_api_node_forward_refused_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_api_node_forward_refused_total unless max_over_time(aerolvm_api_node_forward_refused_total[5m] offset 5m))
+        for: 0m
+        labels:
+          severity: critical
+          component: node-self-calls
+        annotations:
+          summary: "a node forwarded a call that its own token may not make on another node"
+          description: "{{ $labels.instance }} refused a forward on {{ $labels.key }} in the last 5 minutes. A server node sent it with its own certificate and spoke for the call itself (X-Cluster-Caller: node), so nothing ran. Only a server's forward reaches this check: a worker's or gateway's is refused by its role first and not counted. A server's own tools use the admin token and never send this. So either that server holds a token of its own in place of the admin token (it has SB_PAT_TOKEN_SHA256) and runs a release from before this rule, or something other than sandboxd used a server's certificate. The node's log names the sending node."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-forward-refused-sandboxdnodeforwardrefused"
+      - alert: SandboxdNodeForwardObserved
+        expr: |
+          sum by (instance, key) (increase(aerolvm_api_node_forward_observed_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_api_node_forward_observed_total unless max_over_time(aerolvm_api_node_forward_observed_total[5m] offset 5m))
+        for: 0m
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "observe mode let through a node's forward that enforce refuses"
+          description: "{{ $labels.instance }} runs with SB_NODE_SELF_CALLS=observe and let through a node's forward of a call a tool on that node made with the node's own token, on {{ $labels.key }}, in the last 5 minutes. Under enforce, the default, it would be refused. Find which tool made the call before you go back to enforce."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-forward-let-through-sandboxdnodeforwardobserved"

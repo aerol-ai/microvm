@@ -138,7 +138,7 @@ func TestHandleMemberJoinIdempotentForConfiguredVoter(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-join-idem", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-join-idem", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 
@@ -155,7 +155,7 @@ func TestHandleMemberJoinSkipsConfiguredNonVoterWithSameAddr(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-nv-join", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-nv-join", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForServerSuffrage(t, leader, follower.nodeID, raft.Nonvoter, 20*time.Second)
 
@@ -377,7 +377,7 @@ func TestForwardRemoveMemberToLeaderInternalMock(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-rm-fwd", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-rm-fwd", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 	// forwardRemoveMemberToLeader resolves the leader via the follower's own raft
@@ -689,7 +689,7 @@ func TestNewAgentCloseReleasesGossip(t *testing.T) {
 	waitForLeader(t, leader, 5*time.Second)
 
 	agent, _ := newTestAgentWithRole(t, "wkr-close", config.NodeRoleWorker,
-		[]string{leader.gossip.ml.LocalNode().Address()})
+		[]string{leader.gossip.selfGossipAddr})
 	waitForGossipMember(t, leader, agent.SelfNodeID(), 10*time.Second)
 	if err := agent.Close(); err != nil {
 		t.Fatalf("Close() = %v", err)
@@ -860,7 +860,7 @@ func TestCapacityLeaseLoopTicksOnInterval(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 
 	worker, cleanupWorker := newTestAgentWithRole(t, "wkr-lease-tick", config.NodeRoleWorker,
-		[]string{leader.gossip.ml.LocalNode().Address()})
+		[]string{leader.gossip.selfGossipAddr})
 	defer cleanupWorker()
 	waitForGossipMember(t, leader, worker.SelfNodeID(), 10*time.Second)
 
@@ -880,7 +880,7 @@ func TestEvictDeadOwnerRemovesRaftVoter(t *testing.T) {
 	defer cleanupA()
 	waitForLeader(t, a, 10*time.Second)
 
-	b, cleanupB := newTestCluster(t, "fol-evict-voter", false, []string{a.gossip.ml.LocalNode().Address()})
+	b, cleanupB := newTestCluster(t, "fol-evict-voter", false, []string{a.gossip.selfGossipAddr})
 	defer cleanupB()
 	waitForVoter(t, a, b.nodeID, 20*time.Second)
 

@@ -159,15 +159,14 @@ func TestLaunchStartAndScriptFailures(t *testing.T) {
 	}
 }
 
+// TestCheckCwdPermission: a stat error that is not "does not exist" is
+// reported as such. A file in the way gives ENOTDIR for every user; a
+// mode-000 parent would not fail as root, who ignores modes (#2383).
 func TestCheckCwdPermission(t *testing.T) {
-	parent := filepath.Join(t.TempDir(), "locked")
-	if err := os.MkdirAll(filepath.Join(parent, "child"), 0o700); err != nil {
+	parent := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(parent, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(parent, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
 	err := checkCwd(filepath.Join(parent, "child"))
 	if err == nil || errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "cwd") {
 		t.Fatalf("checkCwd = %v", err)

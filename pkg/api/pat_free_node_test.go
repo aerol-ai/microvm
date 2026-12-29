@@ -86,16 +86,20 @@ func (p patFreeRequest) serve(srv *Server) *httptest.ResponseRecorder {
 // listener vouched for.
 func TestPATFreeNodeAuth(t *testing.T) {
 	type want struct {
-		status int
-		kind   controlplane.PrincipalKind
-		id     string
+		status  int
+		kind    controlplane.PrincipalKind
+		id      string
+		refusal string // a 403's own text, which names the node
 	}
-	operator := want{http.StatusOK, controlplane.PrincipalOperator, "operator"}
-	node := want{http.StatusOK, controlplane.PrincipalNode, "node:peer-test"}
+	operator := want{status: http.StatusOK, kind: controlplane.PrincipalOperator, id: "operator"}
 	refused := want{status: http.StatusUnauthorized}
 	// The node by its PAT or certificate, on whoami as itself: whoami is
 	// not a route nodes call that way (#2015), so its 403 names the node.
-	nodeSelf := want{http.StatusForbidden, controlplane.PrincipalNode, "node:peer-test"}
+	nodeSelf := want{http.StatusForbidden, controlplane.PrincipalNode, "node:peer-test", nodeSelfCallRefusal}
+	// The node, on a forward it speaks for: it is the node, but whoami is
+	// no call a node's own tool makes on another node (#2406), so its 403
+	// names the node too.
+	nodeForward := want{http.StatusForbidden, controlplane.PrincipalNode, "node:peer-test", nodeForwardRefusal}
 	loopback, remote, peerAddr := "127.0.0.1:5555", "10.0.0.5:4000", "10.0.0.9:7002"
 	cases := []struct {
 		name string
@@ -127,7 +131,7 @@ func TestPATFreeNodeAuth(t *testing.T) {
 		{"a mark with no cert", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr}, internal: "peer-test"}, refused, refused},
 		{"a forward that lost the user's credential", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true, forwarded: true}, internal: "peer-test"}, refused, refused},
 		{"a forward the edge speaks for itself", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true, forwarded: true}, internal: "peer-test",
-			header: [2]string{cluster.HeaderCaller, cluster.CallerNode}}, node, node},
+			header: [2]string{cluster.HeaderCaller, cluster.CallerNode}}, nodeForward, nodeForward},
 		{"a peer's unknown bearer is not dropped for its cert", patFreeRequest{patScopeRequest: patScopeRequest{remote: peerAddr, peer: true, bearer: "nope"}, internal: "peer-test"}, refused, refused},
 		{"no bearer on the API listener", patFreeRequest{patScopeRequest: patScopeRequest{remote: loopback}}, refused, refused},
 	}
@@ -143,8 +147,8 @@ func TestPATFreeNodeAuth(t *testing.T) {
 				if rec.Code != w.status {
 					t.Fatalf("status = %d, want %d; body %s", rec.Code, w.status, rec.Body.String())
 				}
-				if w == nodeSelf && (!strings.Contains(rec.Body.String(), w.id+" (role ") || !strings.Contains(rec.Body.String(), nodeSelfCallRefusal)) {
-					t.Fatalf("a peer's own call: %s, want the self-call 403 naming %s", rec.Body.String(), w.id)
+				if w.refusal != "" && (!strings.Contains(rec.Body.String(), w.id+" (role ") || !strings.Contains(rec.Body.String(), w.refusal)) {
+					t.Fatalf("%s, want the 403 %q naming %s", rec.Body.String(), w.refusal, w.id)
 				}
 				if w.status != http.StatusOK {
 					return

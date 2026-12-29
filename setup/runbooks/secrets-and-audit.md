@@ -87,6 +87,8 @@ only `ca.crt`, `node.crt`, and `node.key`.
 | `SandboxdSecretPutOutboxFailures` | Put-outbox persist/reconcile failed (`aerolvm_secret_put_outbox_failures_total`) | Inspect disk/SQLite and peer reachability; creates retract when the initial journal fails |
 | `SandboxdSecretAuditExportFailing` | Off-node event batches are not being accepted | Restore receiver connectivity/auth before local disk loss exceeds the recovery objective |
 | `SandboxdAuditWitnessShipFailing` | Heads have not reached the witness for 15 minutes (`aerolvm_secret_audit_witness_healthy` is 0 and failures keep rising) | Fix the path to S3, the node role's witness grants or the bucket policy (the log names the error). Do not restart the node until the witness answers: boot validation needs it |
+| `SandboxdAuditFsyncSlow` | Over 1% of the audit fsyncs took more than 100 ms for 10 minutes: every durable audit write, and every move's handoff pin, waits on a slow disk | Check the disk under the audit folder: [slow audit disk](#slow-audit-disk-sandboxdauditfsyncslow) |
+| `SandboxdAuditMoveHandoffUnpinned` | Moves went on without their handoff pinned in the witness: once the node is gone, verify cannot prove those records came from it | Read the log line's reason: [handoffs not pinned](#handoffs-not-pinned-sandboxdauditmovehandoffunpinned) |
 | `SandboxdAuditWitnessForeignHead` | This node's witness key holds a head this node did not ship (`aerolvm_secret_audit_witness_foreign_head_total` rose) | Check for a duplicate `SB_NODE_ID`, then treat it as a security incident: [foreign head](#foreign-head-sandboxdauditwitnessforeignhead) |
 | `SandboxdClusterCertExpiring` | Node (<14 days) or CA (<30 days) certificate approaches expiry | Sign a fresh node pair and atomically replace `node.crt`/`node.key`; prefer ≤90-day leaf certs |
 | `SandboxdClusterCAKeyOnTooFewServers` | Fewer than two servers hold the cluster CA key, so losing one machine stops every join and certificate renewal | `sudo sandboxd adopt` on each server without it: [cluster CA key on too few servers](#cluster-ca-key-on-too-few-servers) |
@@ -178,16 +180,23 @@ That is the default CA folder; `SB_CLUSTER_CA_DIR` moves it. Or run
 `aerolvm describe node <server>`: its `CA key:` row says `held` or
 `missing`.
 
-**Fix**, while a server that holds the key is running: on each server that
-lacks it, run
+**Fix**, while a server that holds the key is running. From v0.8.0, a
+server whose CA folder has no `ca.key` fetches the key by itself: 10 seconds
+after sandboxd starts, then again after a longer wait each time, at most 10
+minutes, until it has it. Its log then says `cluster: this server holds the
+CA key now`. To do it at once, or on an older version, run this on each
+server that lacks it:
 
 ```sh
 sudo sandboxd adopt
 ```
 
-It fetches the key from a server that holds it, over the cluster port
-(7002), and saves it in this server's CA store. Running it again is safe.
+Both fetch the key from a server that holds it, over the cluster port
+(7002), and save it in this server's CA store. Running adopt again is safe.
 The alert clears once two servers say 1 (it looks back 30 minutes).
+
+A server whose CA folder is unreadable, or holds another cluster's CA, does
+not fetch: its log says why at start. Fix the folder, then run adopt.
 
 If no running server holds the key (the seed is gone), use a saved copy: a
 `sandboxd backup` archive of the seed (it holds the config folder, and with
@@ -646,6 +655,124 @@ and delete marker. Then `terraform destroy` succeeds. That is why integration
 scenarios use governance buckets with a 1-day lock and
 `SB_SECRET_AUDIT_RETENTION_DAYS=1` (Terraform: `witness_lock_mode =
 "GOVERNANCE"`, `witness_lock_days = 1`).
+
+## Slow audit disk (`SandboxdAuditFsyncSlow`)
+
+sandboxd writes the audit log to the node's disk, in the `audit` folder
+beside the database (`/var/lib/sandboxd/audit/` by default; on Kubernetes,
+the pod's `state` volume). Some records must be on the disk before
+sandboxd answers: a WASM worker's egress post, an identity or key change,
+and the records of a sandbox that moves. For each one, sandboxd fsyncs the
+log. It also fsyncs the log once a second, even when it is idle.
+
+A slow disk does not make a write fail, so
+`SandboxdSecretAuditSinkUnavailable` does not fire. But the log has one
+writer, and each of these writes waits for the disk, one after another.
+
+**Metrics.**
+
+- `aerolvm_audit_fsync_seconds_bucket`: how long each fsync took. It
+  counts the audit log and the small files beside it (the log's tip and
+  checkpoint, the witness receipts, the export cursor, the identity
+  files), each file and its folder. The `key` label names the bucket,
+  from `le_1ms` to `le_5s`, then `le_inf`. Each bucket counts only its own
+  range: these are not Prometheus's cumulative buckets, so do not use
+  `histogram_quantile` on them.
+- `aerolvm_audit_write_seconds_bucket`: how long each write that a caller
+  waits for took on the writer: the log's lock, the append, its fsync,
+  and the tip. Same buckets.
+- `aerolvm_audit_queue_depth`: how many requests wait for the writer now.
+  The queue holds `SB_AUDIT_QUEUE_MAX` (1,024 by default, 8,192 in
+  enterprise mode). When it is full, a record no one waits for is spilled
+  to a file (enterprise mode) or dropped with a gap marker
+  (`SandboxdAuditEventsDropped`), and a caller that waits must wait for a
+  free slot.
+
+**When it fires.** Over 1% of the fsyncs in the last 5 minutes took more
+than 100 ms, so the p99 is over 100 ms, and this lasted 10 minutes. Why
+these numbers:
+
+- A healthy disk syncs in 1 to 5 ms. On AWS, gp3 took 2 to 5 ms under
+  load, and io2 about 1 ms (our Raft log benchmarks).
+- At 100 ms, the disk sets the pace of a drain. A move's handoff takes
+  about seven fsyncs (next section): 0.7 s at 100 ms each. That is more
+  than its three witness calls, about 0.3 s in all.
+- One stall does not fire. gp3 once stalled for about 0.5 s while it
+  filled a 64 MB file. A stall stays in the 5-minute window for 5 minutes,
+  and the alert waits 10.
+
+**What a slow disk does to moves.** When a sandbox moves with its records
+(see [Handoffs not pinned](#handoffs-not-pinned-sandboxdauditmovehandoffunpinned)),
+the old node writes a handoff record and pins its hash in the witness.
+It holds the witness's ship lock while it does both, so the moves of a
+drain take turns. With the lock held, each pin does about seven fsyncs:
+
+- three to write the handoff record (the log, the tip file, and its
+  folder). These also wait on the log's one writer, behind every record
+  queued ahead of them;
+- four to save the witness's receipt and tip.
+
+A move waits for the lock at most 30 s, or 10 s for a gVisor checkpoint
+move. A move that sees that the moves ahead of it would take more than a
+quarter longer than its wait gives up at once. A move that gives up is
+not pinned. The 2.5 s budget covers only the call to the witness, not
+the fsyncs. So on a slow disk, a move's wait grows with its fsyncs times
+the number of moves ahead of it.
+
+In a test where each record write took 250 ms and each witness call
+10 ms, a burst of 64 KVM moves pinned only 27 of them. A gVisor move has
+60 s for the whole move, so a disk slow enough to queue a minute of
+writes makes it fail. The cluster then tries it again.
+
+**What to check.**
+
+1. The disk under the audit folder: its latency (on AWS, the volume's
+   CloudWatch `VolumeQueueLength`, and `BurstBalance` for gp2), its IOPS
+   and throughput limits, and the instance's EBS bandwidth.
+2. What else writes to that disk: the database, the Raft log on servers
+   (`SB_RAFT_WAL_DIR` can move it to its own disk), images, and the
+   sandboxes' own disks.
+3. `aerolvm_audit_queue_depth`. A queue that stays high means records
+   wait in memory. At the cap, records no one waits for are spilled or
+   dropped.
+4. `aerolvm_audit_write_seconds_bucket`. If writes are slow but fsyncs are
+   not, the writer waits for the log's lock. The audit export reads new
+   records under it, and the witness's check of the chain reads the whole
+   log under it.
+
+### Handoffs not pinned (`SandboxdAuditMoveHandoffUnpinned`)
+
+A sandbox moves with its audit records when it is confidential, or when
+`SB_MOVE_CARRIES_AUDIT_RECORDS=true`. The old node then pins the move's
+handoff in its witness, so that once the old node is gone,
+`aerolvm audit verify` can still prove the records came from it. If the
+pin fails, the move goes on: the records still move, and the new node's
+log holds them. But verify reports them as not proven to be the old
+node's.
+
+The alert fires when `aerolvm_audit_move_handoff_unpinned_total` rose in
+the last 15 minutes. Only a node with a witness counts these.
+
+**Find the reason.** Each one logs `a moving sandbox's audit handoff was
+not pinned in the witness`, with the sandbox, the target and `err`:
+
+| `err` | Cause | What to do |
+|---|---|---|
+| `the last ship failed` | The witness failed. `SandboxdAuditWitnessShipFailing` fires too, after 15 minutes | [S3 audit witness](#s3-audit-witness) |
+| `other ships hold the lock past the pin's wait` | Moves waited too long for each other: the witness is slow, the audit disk is slow, or too many moves ran at once | Check `SandboxdAuditFsyncSlow` and the time of the witness's calls |
+| the same, with `(the pins ahead would take longer than the wait)` | The same, decided at once | As above |
+| `context deadline exceeded`, or an S3 error | The witness did not answer within 2.5 s, or refused | The path to S3, the node role's grants |
+| `boot validation has not passed` | The node started, and its witness check has not passed yet | [Boot refusals](#boot-refusals) if it does not pass |
+
+A gVisor move waits for the lock at most 10 s. A pin makes three witness
+calls, so at about 100 ms a call, about 30 pins fit in that wait. A drain
+of more gVisor sandboxes than that can leave some unpinned even when the
+disk and the witness are healthy.
+
+**A page again after an outage.** On a node whose counter is above 0, an
+outage of more than 15 minutes pages again for the same moves. Prometheus
+was down, or it could not scrape the node. Before you treat it as new,
+check the log for a new line.
 
 ## Audit read index and on-demand verification
 
@@ -1899,9 +2026,11 @@ The gateways write the root's public half to the ConfigMap
 two namespaces: the gateways' and the workers' (`cluster.workerNamespace`),
 since a pod can mount only a ConfigMap of its own namespace. The chart's
 Role for the gateways gives their service account get and update on that
-one name in each namespace. The operator's service account may change it
-too: its Role covers every ConfigMap in both namespaces. A worker's account
-may not. Every gateway and worker mounts it read-only at
+one name in each namespace. The operator's service account may not update
+it: the chart lets the operator update only its own ConfigMaps, by name
+(#2463). It can still make the ConfigMap when it is missing, since
+Kubernetes cannot limit that by name. A worker's account may not write
+it. Every gateway and worker mounts it read-only at
 `/etc/aerolvm/gateway-root` and takes only keys that a root it lists
 signed. A node that finds no root takes no key. It never falls back to
 anything else.
@@ -2035,6 +2164,40 @@ Read the ConfigMap with
 in both namespaces. Each must hold one key, `roots`, with one line:
 `ed25519:` and the root.
 
+### Gateway root publish denied
+
+`SandboxdGatewayRootPublishDenied`: for 10 minutes, the API server has
+refused (401 or 403) a signer gateway's publish of its root to a root
+ConfigMap. The gateways' service account may no longer read the
+ConfigMap, or may no longer update one that needs a write. The chart
+gives the gateways exactly these rights, so someone with RBAC admin
+rights in the cluster changed them.
+
+The cell keeps working: every node keeps the root its mount holds. But
+the gateways no longer check that ConfigMap. A root someone else writes
+there is not written back, and while the read is refused,
+[Gateway root changed](#gateway-root-changed) does not fire for it.
+
+1. Read the gateways' log for `not allowed to use the root ConfigMap`.
+   The error names the ConfigMap (`<namespace>/<name>`).
+2. Put the chart's rights back: run `helm upgrade`, or restore the Role
+   `<cluster name>-gateway-root` and its RoleBinding in the workers'
+   namespace, or the gateway signer's Role in the gateways' namespace.
+   `aerolvm k8s verify` checks that the gateways hold them. The alert
+   clears at the next gateway pass, within 30 seconds.
+3. Find who changed them in the API server's audit log (on EKS you turn
+   audit logging on yourself). Then check that each root ConfigMap still
+   lists only the gateways' root:
+   `kubectl -n <namespace> get configmap <cluster name>-gateway-root -o yaml`
+   in both namespaces. If one lists anything else, follow
+   [Gateway root changed](#gateway-root-changed).
+
+`aerolvm_gateway_roots{key="denied"}` on a gateway is how many root
+ConfigMaps its last publish was refused on. An update right taken alone
+does not show while the ConfigMap holds the root, since the gateway
+writes only to correct it. It shows once a write is needed, and then
+[Gateway root changed](#gateway-root-changed) fires too.
+
 ### Gateway root missing
 
 `SandboxdGatewayRootMissing`: a gateway or worker of a remote cell has had
@@ -2142,6 +2305,35 @@ stop working: make new ones.
 3. It clears on the node's next read (every minute, and on a lookup at
    most every 5 s) once a gateway answers. No restart is needed.
 
+### Token record gate not ready
+
+`SandboxdTokenRecordGateNotReady`: a gateway or worker of a remote cell
+pins the gateways' root, but for 10 minutes it has held no live approval
+key (`key="approval_keys"`) or no signed revoked-token list
+(`key="revoked_list"`). It refuses every API token record with 503 now,
+whether or not anyone calls. [Token records unchecked](#token-records-unchecked)
+counts refusals, so it needs callers that keep coming: on a cell whose
+only API token is one cron job's, the job gives up after a minute and
+that alert never fires. This one reads the gate itself, through
+`aerolvm_token_record_gate`:
+
+- `approval_keys`: the live approval keys the node holds. At 0, every
+  record is refused `no_keys`.
+- `revoked_list`: 1 once the node has read a revoked list the gateways'
+  root signed since it started (a gateway signs an empty list too), else
+  0. At 0, every record is refused `no_revoked_list`.
+
+A new cell's workers get both within about 2 minutes of the gateways
+publishing the root, and a root change drops the keys until the next
+read, about a minute. Neither lasts 10 minutes. A node that pins no root
+does not fire this; [Gateway root missing](#gateway-root-missing) pages
+for it.
+
+Follow the steps of [Token records unchecked](#token-records-unchecked):
+the same key feed brings the approval keys and the revoked list. It
+clears on the node's next read once a gateway answers (every minute on a
+worker, every 30 seconds on a gateway). No restart is needed.
+
 ### Sandbox tokens unchecked
 
 `SandboxdSandboxTokensUnchecked`: a gateway or worker of a remote cell has
@@ -2156,8 +2348,11 @@ uses) still gets 401. Once the node holds a key, a token that key does not
 check gets 401 again.
 
 Like [Token records unchecked](#token-records-unchecked), a new cell's
-workers answer 503 until the kubelet refreshes their mount of the root
-ConfigMap (up to about 2 minutes), and that burst does not page. When the
+workers cannot check a token until the kubelet refreshes their mount of
+the root ConfigMap (up to about 2 minutes). Until they pin the root and
+read an approval key, they report not ready and take no new sandbox
+(#2467), and a call that still reaches one gets 503. That burst does not
+page. When the
 alert fires, the node pins no root
 ([Gateway root missing](#gateway-root-missing) pages for that after 10
 minutes), or it pins the root but the gateways' key feed does not reach

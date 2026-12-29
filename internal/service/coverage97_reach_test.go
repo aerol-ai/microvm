@@ -294,6 +294,7 @@ func TestCoverage97ExposeBlankProtocol(t *testing.T) {
 }
 
 func TestCoverage97SecretAuditOpenParentUnwritable(t *testing.T) {
+	skipIfRoot(t)
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o555); err != nil {
 		t.Fatal(err)

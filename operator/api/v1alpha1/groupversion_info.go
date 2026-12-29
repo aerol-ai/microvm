@@ -32,6 +32,18 @@ var (
 // with one that is not a release tag, counts as the oldest.
 const AnnotationRelease = "aerolvm.io/release"
 
+// AnnotationKeptOver and AnnotationKeptOverAt mark a CustomResourceDefinition
+// that an older chart's CRD upgrade hook kept, rather than replace it with
+// its own older copy: the older chart's release ("none" for a copy that
+// names none) and when, in RFC 3339. The hook's Warning event says the same
+// but lasts about an hour (the API server's --event-ttl), and the hook's
+// Job and log go once it succeeds. These stay. Each keep writes them again;
+// a newer chart's copy leaves them, so they always name the last keep.
+const (
+	AnnotationKeptOver   = "aerolvm.io/kept-over"
+	AnnotationKeptOverAt = "aerolvm.io/kept-over-at"
+)
+
 func addKnownTypes(s *runtime.Scheme) error {
 	s.AddKnownTypes(GroupVersion, &AerolCluster{}, &AerolClusterList{}, &AerolNode{}, &AerolNodeList{})
 	metav1.AddToGroupVersion(s, GroupVersion)

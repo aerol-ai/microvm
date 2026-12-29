@@ -197,7 +197,7 @@ func TestClusterAuthoritativeRetirementReadForwardsToTheLeader(t *testing.T) {
 	}
 	leader, cleanupL := newTestCluster(t, "srv-retire-leader", true, nil)
 	defer cleanupL()
-	follower, cleanupF := newTestCluster(t, "srv-retire-follower", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupF := newTestCluster(t, "srv-retire-follower", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupF()
 	waitForLeader(t, leader, 10*time.Second)
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
@@ -291,7 +291,7 @@ func TestClusterAuthoritativeRetirementReadPreconditions(t *testing.T) {
 	}
 	leader, cleanupL := newTestCluster(t, "srv-precond-leader", true, nil)
 	defer cleanupL()
-	follower, cleanupF := newTestCluster(t, "srv-precond-follower", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupF := newTestCluster(t, "srv-precond-follower", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupF()
 	waitForLeader(t, leader, 10*time.Second)
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)

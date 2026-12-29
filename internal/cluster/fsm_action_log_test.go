@@ -931,7 +931,7 @@ func TestActionLogLeaderBoundsTheEntry(t *testing.T) {
 	if !c.fsm.brakeRecord().Held {
 		t.Fatal("the brake does not hold")
 	}
-	if _, err := c.ReleaseBrake(ctx, brakeAdmin("alice"), long); err != nil {
+	if _, err := c.ReleaseBrake(ctx, brakeAdmin("alice"), long, nil); err != nil {
 		t.Fatal(err)
 	}
 	bounded("the brake's release", entry(opReleaseBrake).ActionLogStamp)

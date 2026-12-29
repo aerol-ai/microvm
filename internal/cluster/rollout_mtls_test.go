@@ -82,7 +82,7 @@ func TestRolloutOverInternalMTLS(t *testing.T) {
 	leader, cleanupL := newTestCluster(t, "ldr", true, nil)
 	defer cleanupL()
 	waitForLeader(t, leader, 10*time.Second)
-	follower, cleanupF := newTestCluster(t, "fol", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupF := newTestCluster(t, "fol", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupF()
 	waitForVoter(t, leader, "fol", 10*time.Second)
 	leader.rolloutStop()

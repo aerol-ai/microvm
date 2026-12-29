@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"os/exec"
@@ -49,11 +50,20 @@ import (
 // it makes there comes out the agent's group's to read, never to write;
 // the helper gives the API socket to that group once it is bound, and
 // PrepareHost on a running VM gives both sockets.
+//
+// A running VM keeps the jailer's user it was started as, root/'s owner,
+// when SB_JAILER_UID changes under it (chrootUser): the default moved
+// from 1000 to 61002 (#2460), and a VM started before an upgrade runs on.
 type firecrackerHosts struct {
 	cfg *FirecrackerHostsConfig
 	// log is the hosts' output file; agentGID the agent's group.
 	log      string
 	agentGID int
+	// logger is slog.Default() unless the helper's own is set.
+	logger *slog.Logger
+	// oldJailer holds the IDs of the running VMs logged as still running
+	// as a jailer's user other than SB_JAILER_UID, so each is logged once.
+	oldJailer sync.Map
 
 	kernelMu sync.Mutex
 	// checkKernel stands in for the kernel file's checks in tests, and
@@ -81,7 +91,7 @@ const FirecrackerJailerExecFlag = "--firecracker-jailer-exec"
 const FirecrackerShimUmask = 0o027
 
 func newFirecrackerHosts(c *FirecrackerHostsConfig, logPath string, agentGID int) *firecrackerHosts {
-	f := &firecrackerHosts{cfg: c, log: logPath, agentGID: agentGID, fchown: fchownAny}
+	f := &firecrackerHosts{cfg: c, log: logPath, agentGID: agentGID, fchown: fchownAny, logger: slog.Default()}
 	f.checkKernel = f.kernelIsRoots
 	return f
 }
@@ -98,20 +108,21 @@ func (f *firecrackerHosts) jail(id string) (dir, root, stage string, err error) 
 // two folders, each owned and moded as the jail's layout says: the
 // folders above, root's alone; stage/, the agent's; root/, the jailer's
 // user's with the agent's group. fresh removes root/ and all it holds
-// first, for a VM with no process in its group (freshChroot).
-func (f *firecrackerHosts) openJail(id string, fresh bool) (stage, root *os.File, err error) {
+// first, for a VM with no process in its group (freshChroot). jailer is
+// the user the VM runs as (chrootFolder).
+func (f *firecrackerHosts) openJail(id string, fresh bool) (stage, root *os.File, jailer int, err error) {
 	dir, _, _, err := f.jail(id)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	agent := int64(f.cfg.AgentUID)
 	if agent > math.MaxInt32 {
-		return nil, nil, fmt.Errorf("root helper: agent uid %d is past %d", agent, math.MaxInt32)
+		return nil, nil, 0, fmt.Errorf("root helper: agent uid %d is past %d", agent, math.MaxInt32)
 	}
 	for _, d := range []string{filepath.Dir(dir), dir} {
 		fd, err := openFolder(d)
 		if err != nil {
-			return nil, nil, fmt.Errorf("root helper: Firecracker jail %s: %w", d, err)
+			return nil, nil, 0, fmt.Errorf("root helper: Firecracker jail %s: %w", d, err)
 		}
 		// Others may pass through to the sockets, but not list the jails.
 		err = fchmodAny(fd, 0o711)
@@ -123,7 +134,7 @@ func (f *firecrackerHosts) openJail(id string, fresh bool) (stage, root *os.File
 				err = freshChroot(dir)
 			}
 			if err == nil {
-				root, err = f.subFolder(fd, "root", f.cfg.UID, f.agentGID, 0o2750)
+				root, jailer, err = f.chrootFolder(fd, id, fresh)
 			}
 		}
 		_ = unix.Close(fd)
@@ -131,10 +142,73 @@ func (f *firecrackerHosts) openJail(id string, fresh bool) (stage, root *os.File
 			if stage != nil {
 				_ = stage.Close()
 			}
-			return nil, nil, fmt.Errorf("root helper: Firecracker jail %s: %w", d, err)
+			return nil, nil, 0, fmt.Errorf("root helper: Firecracker jail %s: %w", d, err)
 		}
 	}
-	return stage, root, nil
+	return stage, root, jailer, nil
+}
+
+// chrootFolder makes (when missing) and opens the VM's chroot, root/, in
+// its jail folder dfd, and gives it to the user the VM runs as, with the
+// agent's group, 02750. It answers that user. A chroot made now, fresh or
+// missing, is SB_JAILER_UID's. A running VM's keeps its owner when that is
+// a jailer's user from before (chrootUser): the VM runs as that uid until
+// it stops, and a chroot given to another would lock it out of its own
+// folder. Only root sets root/'s owner: the jailer's user cannot give its
+// folder away, nor swap it, as the jail folder above is root's, 0711.
+func (f *firecrackerHosts) chrootFolder(dfd int, id string, fresh bool) (*os.File, int, error) {
+	fd, made, err := makeSubFolder(dfd, "root")
+	if err != nil {
+		return nil, 0, err
+	}
+	jailer := f.cfg.UID
+	if !fresh && !made {
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			_ = unix.Close(fd)
+			return nil, 0, err
+		}
+		jailer = f.chrootUser(id, st.Uid)
+	}
+	root, err := f.ownFolder(fd, "root", jailer, f.agentGID, 0o2750)
+	return root, jailer, err
+}
+
+// chrootUser is the jailer's user of a running VM whose chroot belongs to
+// owner. An owner other than SB_JAILER_UID is the uid the jailer started
+// the VM as before SB_JAILER_UID changed, and the VM keeps it, logged once
+// (logOldJailer). Never root, the agent or another AerolVM process's uid
+// (NotJailers), though: the helper hands out the chroot's files of the
+// VM's user, and those would be another's. Such an owner gets
+// SB_JAILER_UID, as every chroot did before.
+func (f *firecrackerHosts) chrootUser(id string, owner uint32) int {
+	if int64(owner) == int64(f.cfg.UID) || f.notJailer(owner) != "" {
+		return f.cfg.UID
+	}
+	f.logOldJailer(id, owner)
+	return int(owner)
+}
+
+// notJailer names who owner is when it is never a jailer's user: root, the
+// agent or another AerolVM process. "" for any other uid.
+func (f *firecrackerHosts) notJailer(owner uint32) string {
+	switch {
+	case owner == 0:
+		return "root"
+	case owner == f.cfg.AgentUID:
+		return "the agent"
+	}
+	return f.cfg.NotJailers[owner]
+}
+
+// logOldJailer logs, once for each VM, that it runs as a jailer's user
+// other than SB_JAILER_UID until it stops.
+func (f *firecrackerHosts) logOldJailer(id string, uid uint32) {
+	if _, logged := f.oldJailer.LoadOrStore(id, struct{}{}); logged {
+		return
+	}
+	f.logger.Warn("root helper: Firecracker VM still runs as the jailer's user it was started as, not SB_JAILER_UID; "+
+		"it runs as SB_JAILER_UID from its next start", "id", id, "uid", uid, "jailer_uid", f.cfg.UID)
 }
 
 // freshChroot removes a stopped VM's chroot, dir/root, and all it holds.
@@ -152,13 +226,30 @@ func freshChroot(dir string) error {
 // subFolder makes (when missing) and opens the folder name in the jail
 // folder dfd, with no link followed, and sets its owner and mode.
 func (f *firecrackerHosts) subFolder(dfd int, name string, uid, gid int, mode uint32) (*os.File, error) {
-	if err := unix.Mkdirat(dfd, name, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+	fd, _, err := makeSubFolder(dfd, name)
+	if err != nil {
 		return nil, err
 	}
-	fd, err := unix.Openat(dfd, name, rootfolder.FolderFlags, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open %s without following a link: %w", name, err)
+	return f.ownFolder(fd, name, uid, gid, mode)
+}
+
+// makeSubFolder makes (when missing) and opens the folder name in dfd,
+// with no link followed. made: this call made it.
+func makeSubFolder(dfd int, name string) (fd int, made bool, err error) {
+	err = unix.Mkdirat(dfd, name, 0o700)
+	if err != nil && !errors.Is(err, unix.EEXIST) {
+		return -1, false, err
 	}
+	made = err == nil
+	fd, err = unix.Openat(dfd, name, rootfolder.FolderFlags, 0)
+	if err != nil {
+		return -1, false, fmt.Errorf("open %s without following a link: %w", name, err)
+	}
+	return fd, made, nil
+}
+
+// ownFolder sets the owner and mode of the folder fd, which it takes.
+func (f *firecrackerHosts) ownFolder(fd int, name string, uid, gid int, mode uint32) (*os.File, error) {
 	if err := f.fchown(fd, uid, gid); err != nil {
 		_ = unix.Close(fd)
 		return nil, err
@@ -183,7 +274,7 @@ func (f *firecrackerHosts) prepare(id string, running bool, req *rootdpb.Prepare
 	}
 	// A VM whose group is empty gets a chroot made again from nothing; a
 	// running VM's is left as it is.
-	stage, root, err := f.openJail(id, !running)
+	stage, root, jailer, err := f.openJail(id, !running)
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +284,7 @@ func (f *firecrackerHosts) prepare(id string, running bool, req *rootdpb.Prepare
 		return nil, err
 	}
 	for _, name := range req.GetFirecracker().GetStage() {
-		if err := f.stageDisk(int(stage.Fd()), int(root.Fd()), name); err != nil {
+		if err := f.stageDisk(int(stage.Fd()), int(root.Fd()), name, jailer); err != nil {
 			return nil, err
 		}
 	}
@@ -208,15 +299,16 @@ func (f *firecrackerHosts) prepare(id string, running bool, req *rootdpb.Prepare
 }
 
 // stageDisk moves the disk name the agent built in stage into the chroot
-// for the jailer's user. It must be the agent's own regular file with one
-// name (no link to anyone else's file). The very file checked is linked
-// in: after the link the helper opens the chroot's name again and
-// refuses it unless it is that file. The stage name goes after.
-func (f *firecrackerHosts) stageDisk(stage, root int, name string) error {
+// for jailer, the user the VM runs as (openJail). It must be the agent's
+// own regular file with one name (no link to anyone else's file). The
+// very file checked is linked in: after the link the helper opens the
+// chroot's name again and refuses it unless it is that file. The stage
+// name goes after.
+func (f *firecrackerHosts) stageDisk(stage, root int, name string, jailer int) error {
 	fd, err := unix.Openat(stage, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) {
 		var st unix.Stat_t
-		if unix.Fstatat(root, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && int64(st.Uid) == int64(f.cfg.UID) && st.Mode&unix.S_IFMT == unix.S_IFREG {
+		if unix.Fstatat(root, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && int64(st.Uid) == int64(jailer) && st.Mode&unix.S_IFMT == unix.S_IFREG {
 			return nil // moved by an earlier call
 		}
 		return badRequest("root helper: Firecracker disk %s is not in the stage folder", name)
@@ -248,7 +340,7 @@ func (f *firecrackerHosts) stageDisk(stage, root int, name string) error {
 		_ = unix.Unlinkat(root, name, 0)
 		return badRequest("root helper: Firecracker disk %s changed while it was moved", name)
 	}
-	if err := f.fchown(fd, f.cfg.UID, f.cfg.GID); err != nil {
+	if err := f.fchown(fd, jailer, f.cfg.GID); err != nil {
 		return err
 	}
 	if err := fchmodAny(fd, 0o600); err != nil {
@@ -387,10 +479,12 @@ func (f *firecrackerHosts) command(_ context.Context, id string, _ *rootdpb.Spaw
 		return nil, nil, &fileError{code: codes.FailedPrecondition, msg: fmt.Sprintf("root helper: Firecracker VM %s has no jail; PrepareHost first", id)}
 	}
 	_ = unix.Close(fd)
-	stage, root, err := f.openJail(id, true)
+	stage, root, _, err := f.openJail(id, true)
 	if err != nil {
 		return nil, nil, err
 	}
+	// A fresh chroot runs the VM as SB_JAILER_UID.
+	f.oldJailer.Delete(id)
 	_ = stage.Close()
 	defer root.Close()
 	if err := f.stageKernel(int(root.Fd())); err != nil {
@@ -450,7 +544,7 @@ func (f *firecrackerHosts) started(ctx context.Context, cmd *exec.Cmd) error {
 		if err == nil {
 			// The jailer owns the chroot it set up: give its folder back
 			// to the agent's group to pass through, then the socket.
-			stage, root, jerr := f.openJail(id, false)
+			stage, root, _, jerr := f.openJail(id, false)
 			if jerr != nil {
 				return jerr
 			}
@@ -509,6 +603,7 @@ func (f *firecrackerHosts) teardown(id string) error {
 	if err != nil {
 		return err
 	}
+	f.oldJailer.Delete(id)
 	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -566,7 +661,7 @@ func (f *firecrackerHosts) makeFilesystem(ctx context.Context, req *rootdpb.Make
 	} else if req.GetSizeMib() != 0 {
 		return nil, badRequest("root helper: an empty filesystem takes its file's size, not a size")
 	}
-	stage, root, err := f.openJail(req.GetId(), false)
+	stage, root, _, err := f.openJail(req.GetId(), false)
 	if err != nil {
 		return nil, err
 	}

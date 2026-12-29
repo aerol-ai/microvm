@@ -17,6 +17,8 @@ const (
 	AskResultBadRequest   = "bad_request"   // 400 — missing/malformed query
 	AskResultResolveError = "resolve_error" // 500 — resolver transient outage
 	AskResultThrottled    = "throttled"     // 429 — daemon ACME budget exhausted
+	AskResultNotOwner     = "not_owner"     // 403 — cluster mode: another node owns the name's sandbox
+	AskResultOwnerUnknown = "owner_unknown" // 503 — cluster mode: no placement known here for the sandbox yet
 )
 
 var (
@@ -27,18 +29,18 @@ var (
 	// flat while up==1 is the canary.
 	askRequestsTotal = expvar.NewMap("aerolvm_ask_requests_total")
 
-	// aerolvm_acme_lock_acquire_duration_seconds_bucket — histogram of
-	// issuance durations seen from sandboxd's vantage point (Started →
-	// Completed). Bounded by the cert-renew SLO; persistently long
-	// observations indicate either LE backoff or certmagic-s3 lock
-	// contention.
-	acmeLockAcquireSeconds = scaleobs.NewDurationBuckets("aerolvm_acme_lock_acquire_duration_seconds_bucket")
-
 	// defaultIssuanceTracker is process-global. Tests use newIssuanceTracker
 	// directly. We expose Recorder-style helpers so callers don't have to
 	// know the tracker exists.
 	defaultIssuanceTracker = newIssuanceTracker()
 )
+
+func init() {
+	// aerolvm_custom_domain_cert_ask_span_seconds: see issuanceTracker.
+	expvar.Publish("aerolvm_custom_domain_cert_ask_span_seconds", expvar.Func(func() any {
+		return defaultIssuanceTracker.span()
+	}))
+}
 
 // RecordAskResult bumps the per-result counter. Use the AskResult*
 // constants — adding a freeform string would explode the label space.
@@ -46,136 +48,148 @@ func RecordAskResult(result string) {
 	scaleobs.Add(askRequestsTotal, result, 1)
 }
 
-// DefaultIssuanceTracker returns the process-global tracker that
-// publishes the aerolvm_acme_lock_held_seconds gauge. Wire this into
-// TLSAskDeps.Tracker in production. Tests should build a private
-// tracker via newIssuanceTrackerWithGauge so they don't share state.
+// DefaultIssuanceTracker returns the process-global tracker behind the
+// aerolvm_custom_domain_cert_ask_span_seconds gauge. Wire this into
+// TLSAskDeps.Tracker in production. Tests build a private tracker with
+// newIssuanceTracker so they don't share state.
 func DefaultIssuanceTracker() IssuanceObserver {
 	return defaultIssuanceTracker
 }
 
-// RecordIssuanceStart marks the moment TLSAsk allowed a previously
-// unseen hostname to attempt issuance. Safe to call repeatedly — the
-// first call wins (subsequent are no-ops until Completed/Cancel).
+// RecordIssuanceStart notes an OK ask for hostname on the process-global
+// tracker, as the ask handler does.
 func RecordIssuanceStart(hostname string) {
 	defaultIssuanceTracker.Started(hostname)
 }
 
-// RecordIssuanceCompleted records the issuance duration into the
-// histogram and clears the held-seconds gauge. Idempotent — calling
-// for an untracked host is a no-op.
-func RecordIssuanceCompleted(hostname string) {
-	defaultIssuanceTracker.completed(hostname)
+// RecordIssuanceReady ends hostname's run on the process-global tracker.
+// The daemon wires it to the custom-domain certificate sweep, which calls
+// it when it sees the name's certificate in storage (#2623).
+func RecordIssuanceReady(hostname string) {
+	defaultIssuanceTracker.Ready(hostname)
 }
 
-// issuanceTracker is the backing state for aerolvm_acme_lock_held_seconds.
-// We don't have direct hooks into certmagic-s3 from sandboxd (Caddy runs
-// in a separate process), so the metric is a best-effort observation
-// rooted in the TLSAsk handshake: an OK response to ask is the moment
-// the upstream Caddy may start the ACME flow, and we don't see the lock
-// release until the service layer transitions the row to ready.
+// askRunGap ends a custom domain's run of asks: an OK ask that comes more
+// than this long after the domain's last one starts a new run.
 //
-// Concurrency: a single mutex guards both the timestamp map and the
-// expvar map. The expvar map publishes one Func per active hostname
-// that recomputes (now - started).Seconds() at scrape time — the gauge
-// is a snapshot, never a stored value.
+// Caddy asks before it loads a certificate from storage, before it orders
+// one and before it renews one. Once it holds a certificate for the name
+// that is not due for renewal, it stops asking. sandboxd
+// never hears whether the order worked (Caddy is another process), so a
+// run of asks is the signal it has: a run that goes on for minutes means
+// Caddy keeps trying and failing to get a certificate for that name.
 //
-// Bounded growth: RecordIssuanceCompleted is the canonical drain, but it
-// has no production caller yet (status reconciliation against certmagic
-// storage is a follow-up). To keep the gauge map from leaking one entry
-// per unique custom hostname ever observed, Started auto-expires entries
-// older than issuanceMaxAge on each insertion. An entry past the age is
-// strictly stale telemetry — a real ACME flow that took > 10 minutes is
-// already a Prometheus alert on aerolvm_acme_lock_held_seconds.
-const issuanceMaxAge = 10 * time.Minute
+// Caddy tries again only on a visit: its maintenance pass skips on-demand
+// certificates. One try lasts up to 3 minutes for a first order and up to
+// 5 for a renewal, and the next visit after a failed try asks again. So a
+// domain visited at least once every 15 minutes whose certificate keeps
+// failing stays one run. A domain nobody visits does not ask and serves
+// nothing, so it has nothing to report.
+const askRunGap = 15 * time.Minute
 
+// askRun is one domain's run of OK asks.
+type askRun struct {
+	first, last time.Time
+}
+
+// issuanceTracker backs aerolvm_custom_domain_cert_ask_span_seconds: the
+// longest live run of OK asks, over every custom domain, from its first
+// ask to its latest one, in seconds. 0 when no run is longer than one ask.
+//
+// It replaced aerolvm_acme_lock_held_seconds (#2489). That gauge counted
+// up from a domain's first OK ask and nothing in production ever stopped
+// it, so it passed 5 minutes for every new custom domain. And no lock was
+// held: certmagic-s3's Lock does nothing.
+//
+// A run ends when the sweep sees the domain's certificate in storage
+// (Ready), or askRunGap after its last ask. Only a stored certificate ends
+// it early: a failed try is the very thing a long run shows, and an ask
+// that started no order (a renewal that works, a name owned elsewhere)
+// is a single ask, a span of 0, that the gap ends.
+//
+// Memory is bounded: an ended run is dropped on each scrape, and on an ask
+// at most once per askRunGap, so a node nobody scrapes does not keep one
+// entry for every domain it was ever asked about.
 type issuanceTracker struct {
 	mu        sync.Mutex
-	startedAt map[string]time.Time
-	gauge     *expvar.Map
+	runs      map[string]askRun
+	lastSweep time.Time
 	now       func() time.Time
 }
 
 func newIssuanceTracker() *issuanceTracker {
-	return newIssuanceTrackerWithGauge(expvar.NewMap("aerolvm_acme_lock_held_seconds"))
+	return &issuanceTracker{runs: make(map[string]askRun), now: time.Now}
 }
 
-// newIssuanceTrackerWithGauge lets tests inject a private expvar.Map so
-// they don't double-register the global name (expvar.NewMap panics on
-// duplicate names — single-registration is intentional for the production
-// path).
-func newIssuanceTrackerWithGauge(gauge *expvar.Map) *issuanceTracker {
-	return &issuanceTracker{
-		startedAt: make(map[string]time.Time),
-		gauge:     gauge,
-		now:       time.Now,
-	}
-}
-
-// Started implements IssuanceObserver — the moment TLSAsk allowed a
-// previously unseen hostname to attempt issuance. Idempotent.
+// Started implements IssuanceObserver: the ask handler answered OK for
+// host, so Caddy may load, order or renew its certificate now.
 func (t *issuanceTracker) Started(host string) {
 	if host == "" {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.evictStaleLocked()
-	if _, ok := t.startedAt[host]; ok {
-		return
-	}
 	now := t.now()
-	t.startedAt[host] = now
-	// Capture the start in a Func so /debug/vars returns the
-	// up-to-date held duration at scrape time, not a stale value.
-	t.gauge.Set(host, expvar.Func(func() any {
-		t.mu.Lock()
-		started, ok := t.startedAt[host]
-		t.mu.Unlock()
-		if !ok {
-			return 0.0
-		}
-		return t.now().Sub(started).Seconds()
-	}))
+	// One sweep per gap, not one per ask: after a restart Caddy asks once
+	// for every domain it serves, and a sweep on each of those asks would
+	// cost the square of the domain count.
+	if now.Sub(t.lastSweep) > askRunGap {
+		t.dropEndedLocked(now)
+		t.lastSweep = now
+	}
+	r, ok := t.runs[host]
+	if !ok || now.Sub(r.last) > askRunGap {
+		r.first = now
+	}
+	r.last = now
+	t.runs[host] = r
 }
 
-// evictStaleLocked drops entries older than issuanceMaxAge so the gauge
-// map stays bounded even without a hookup from the eventual ready/failed
-// transition. Caller must hold t.mu.
-func (t *issuanceTracker) evictStaleLocked() {
-	if len(t.startedAt) == 0 {
-		return
-	}
-	cutoff := t.now().Add(-issuanceMaxAge)
-	for host, started := range t.startedAt {
-		if started.Before(cutoff) {
-			delete(t.startedAt, host)
-			t.gauge.Delete(host)
-		}
-	}
-}
-
-func (t *issuanceTracker) completed(host string) {
-	if host == "" {
-		return
-	}
-	t.mu.Lock()
-	started, ok := t.startedAt[host]
-	if ok {
-		delete(t.startedAt, host)
-	}
-	now := t.now()
-	t.mu.Unlock()
-	if !ok {
-		return
-	}
-	t.gauge.Delete(host)
-	acmeLockAcquireSeconds.Observe(now.Sub(started))
-}
-
-// inProgress returns the count of currently-tracked hostnames. Test-only.
-func (t *issuanceTracker) inProgress() int {
+// Ready ends host's run: its certificate is in storage, so the asks that
+// made the run are over. Without it a domain whose order took minutes
+// kept that span on the gauge for askRunGap after it was issued.
+func (t *issuanceTracker) Ready(host string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return len(t.startedAt)
+	delete(t.runs, host)
+}
+
+// span is the gauge's value: the longest live run in seconds. It drops the
+// runs that ended.
+func (t *issuanceTracker) span() float64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+	t.dropEndedLocked(now)
+	t.lastSweep = now
+	var longest time.Duration
+	for _, r := range t.runs {
+		longest = max(longest, r.last.Sub(r.first))
+	}
+	return longest.Seconds()
+}
+
+// dropEndedLocked forgets the runs whose last ask is more than askRunGap
+// old. Caller holds t.mu.
+func (t *issuanceTracker) dropEndedLocked(now time.Time) {
+	for host, r := range t.runs {
+		if now.Sub(r.last) > askRunGap {
+			delete(t.runs, host)
+		}
+	}
+}
+
+// live reports whether host has a run. Test-only.
+func (t *issuanceTracker) live(host string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.runs[host]
+	return ok
+}
+
+// tracked is the number of domains with a live run. Test-only.
+func (t *issuanceTracker) tracked() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.runs)
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/service"
+	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
@@ -225,7 +226,9 @@ func TestJoinTokenCreatorFromRelayingNode(t *testing.T) {
 	mux := joinRoutesMux(t, stub, node)
 	// The relay is a forward: viaServers sends it on with
 	// Agent.ForwardToServer, whose proxy sets the marker. A node's own
-	// create, unmarked, is refused before the handler (#2015).
+	// create, unmarked, is refused before the handler (#2015), and so is a
+	// relay the node speaks for itself: that is a tool's call made with the
+	// node's own token, which makes no join token on another node (#2406).
 	if rr := serveBody(mux, http.MethodPost, "/v1/cluster/join-tokens", `{"role":"worker","created_by":"operator:bob"}`); rr.Code != http.StatusForbidden || stub.createReq.CreatedBy != "" {
 		t.Fatalf("a node's own create = %d %s, creator %q", rr.Code, rr.Body.String(), stub.createReq.CreatedBy)
 	}
@@ -233,6 +236,12 @@ func TestJoinTokenCreatorFromRelayingNode(t *testing.T) {
 		r.Header.Set(cluster.HeaderForwarded, "1")
 		mux.ServeHTTP(w, r)
 	})
+	if rr := serveBody(relayed, http.MethodPost, "/v1/cluster/join-tokens", `{"role":"worker","created_by":"operator:bob"}`); rr.Code != http.StatusForbidden || stub.createReq.CreatedBy != "" {
+		t.Fatalf("a node's relay = %d %s, creator %q", rr.Code, rr.Body.String(), stub.createReq.CreatedBy)
+	}
+	// Under observe the relay runs, and the node's claim names the creator.
+	apihttp.SetNodeSelfCalls(true, slog.New(slog.DiscardHandler))
+	t.Cleanup(func() { apihttp.SetNodeSelfCalls(false, nil) })
 	serveBody(relayed, http.MethodPost, "/v1/cluster/join-tokens", `{"role":"worker","created_by":"operator:bob"}`)
 	if stub.createReq.CreatedBy != "operator:bob" {
 		t.Fatalf("relayed creator = %q", stub.createReq.CreatedBy)

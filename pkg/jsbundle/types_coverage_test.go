@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -29,17 +28,21 @@ func TestPutValidateAndPersistErrors(t *testing.T) {
 		t.Fatalf("invalid put err = %v", err)
 	}
 
-	// blobs/ not writable → WriteFile of the staged blob fails.
+	// A folder at the staged blob's name → WriteFile of the staged blob
+	// fails, for every user. A 0500 blobs/ would not: root writes into it
+	// (#2383).
 	s2, err := NewStore(StoreConfig{Dir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	blobs := filepath.Join(s2.dir, "blobs")
-	if err := os.Chmod(blobs, 0o500); err != nil {
+	bWrite, _ := BuildFromSource("main.js", "export default{};//blob-write-fail", "")
+	dWrite, err := bWrite.ComputeDigest()
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(blobs, 0o700) })
-	bWrite, _ := BuildFromSource("main.js", "export default{};//blob-write-fail", "")
+	if err := os.Mkdir(s2.blobPath(dWrite)+".tmp", 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s2.Put("t", "", bWrite); err == nil || !strings.Contains(err.Error(), "write blob") {
 		t.Fatalf("want write blob error, got %v", err)
 	}
@@ -62,10 +65,11 @@ func TestPutValidateAndPersistErrors(t *testing.T) {
 	if err := os.WriteFile(s3.blobPath(d), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(s3.dir, 0o500); err != nil {
+	// A folder at the index's temporary name fails the persist for every
+	// user. A 0500 store dir would not: root writes into it (#2383).
+	if err := os.Mkdir(s3.indexPath()+".tmp", 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(s3.dir, 0o700) })
 	if _, err := s3.Put("t", "n", b); err == nil {
 		t.Fatal("want persist error on read-only store dir")
 	}

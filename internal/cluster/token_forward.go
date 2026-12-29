@@ -42,23 +42,21 @@ func ServerClientForPeer(base *http.Client, nodeID string) *http.Client {
 }
 
 // ErrPeerCertNotGossipedRole is a worker or a gateway, as the gossip names
-// it, whose certificate names another role (dataPlanePeerClient).
+// it, whose certificate names another role (dataPlanePeerClient). A
+// gateway's refusal is ErrPeerCertNotGateway, which is this one too.
 var ErrPeerCertNotGossipedRole = errors.New("cluster tls: the peer's certificate does not name the role its gossip does")
 
 // workerClientForPeer is ClientForPeer that also requires the peer's
-// certificate to name the worker role; ingressClientForPeer, the ingress
-// role. With role pins, a node dials a member the gossip names a worker
-// or a gateway with the one for that role (dataPlanePeerClient), so a
-// certificate the orchestrator's CA signed (role server) naming that
-// member's ID is never taken for it (4h review F2): the pins pass a server
-// certificate from that CA, and ClientForPeer checks only the ID. A remote
-// mode node dials only workers its own gossip holds (remoteTarget).
+// certificate to name the worker role; IngressClientForPeer
+// (gateway_calls.go) does the same for the ingress role. With role pins, a
+// node dials a member the gossip names a worker or a gateway with the one
+// for that role (dataPlanePeerClient), so a certificate the orchestrator's
+// CA signed (role server) naming that member's ID is never taken for it
+// (4h review F2): the pins pass a server certificate from that CA, and
+// ClientForPeer checks only the ID. A remote mode node dials only workers
+// its own gossip holds (remoteTarget).
 func workerClientForPeer(base *http.Client, nodeID string) *http.Client {
 	return roleClientForPeer(base, nodeID, ErrPeerCertNotGossipedRole, JoinRoleWorker)
-}
-
-func ingressClientForPeer(base *http.Client, nodeID string) *http.Client {
-	return roleClientForPeer(base, nodeID, ErrPeerCertNotGossipedRole, JoinRoleIngress)
 }
 
 // roleClientForPeer is ClientForPeer that also requires the peer's
@@ -147,6 +145,13 @@ func (a *Agent) forwardToServer(w http.ResponseWriter, r *http.Request, retry5xx
 		// A server never sends a token write to a worker; one that arrives
 		// forwarded would only bounce.
 		http.Error(w, "cluster: forwarding loop detected", http.StatusMisdirectedRequest)
+		return
+	}
+	// A local tool's call made with this node's own token stays here
+	// unless the list takes it (local_tool_forwards.go). A server's
+	// address is never a link address, so the check needs only one.
+	if refuseLocalToolForward(r, nil) {
+		writeLocalToolForwardRefused(w, a.serversNamed())
 		return
 	}
 	var body []byte

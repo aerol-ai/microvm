@@ -12,7 +12,7 @@ import (
 )
 
 // TestNodeSelfCallAlertRules lints the sandboxd.node-self-calls group
-// (#2015): the four alerts exist with their severities, every rule is
+// (#2015, #2406): the six alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it uses
 // only the key label an expvar map exports, the counter rules keep the
 // clause that fires on a counter's first sample and wait for nothing, and
@@ -52,6 +52,8 @@ func TestNodeSelfCallAlertRules(t *testing.T) {
 		"SandboxdNodeSelfCallObserved":   {"warning", true},
 		"SandboxdNodeSelfCallsObserveOn": {"warning", false},
 		"SandboxdNodeUnlistedCallSent":   {"warning", true},
+		"SandboxdNodeForwardRefused":     {"critical", true},
+		"SandboxdNodeForwardObserved":    {"warning", true},
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {

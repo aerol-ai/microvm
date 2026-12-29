@@ -63,19 +63,39 @@ If you run Kyverno or Gatekeeper pod-security policies, exempt the worker pods (
 
 The chart's `templates/operator.yaml` names every one:
 
-- **In its own namespace and the worker namespace:** pods, Secrets, Services, ConfigMaps, PVCs, Events, leases, and its own `AerolCluster` and `AerolNode` objects.
+- **In its own namespace:** pods, Secrets, Services, PVCs, Events, leases, and its own `AerolCluster` and `AerolNode` objects. ConfigMaps: read and create any, and update only its own, by name (`<cluster>-ca-pins`, `<cluster>-orchestrator`, `<cluster>-edge-report`, and in pod mode `<cluster>-worker-ca`).
+- **In the worker namespace, only what it makes there:** worker pods (no update), Secrets, the workers' Services (create and update), the data ring rewrap Job, and read-only access to its `AerolCluster` and `AerolNode` objects. ConfigMaps: read and create any, and update only its copies, by name (`<cluster>-create-policy`, `<cluster>-egress-floor`, `<cluster>-ca-pins`).
 - **Cluster-wide, read only:** Nodes, ServiceCIDRs, Karpenter NodeClaims (and delete one, to hand back a machine it emptied).
 - **Cluster-wide:** create TokenReviews, to check which pod is asking to join.
 - **In `default`:** read the `kubernetes` Service and its EndpointSlice, to keep sandboxes away from the API server.
-- **In external-CA mode only:** create and delete cert-manager `Certificate` objects in its two namespaces, one per node. On a control-only cell, also read its node `Issuer` to find the Secret it signs with, where the operator makes the orchestrator sub-CA's first key ([below](#the-sub-cas-first-key)), and update a `Certificate`'s status to have it signed again once the orchestrator's sub-CA is renewed ([below](#renew-the-orchestrators-sub-ca)).
-- **With `cluster.orchestrator.remote.subCAIssuerRef` only:** list and create cert-manager `CertificateRequest` objects, one per sub-CA renewal.
+- **In external-CA mode only:** create and delete cert-manager `Certificate` objects in its two namespaces, one per node. On a control-only cell, also read its node `Issuer` in its own namespace to find the Secret it signs with, where the operator makes the orchestrator sub-CA's first key ([below](#the-sub-cas-first-key)), and update a `Certificate`'s status to have it signed again once the orchestrator's sub-CA is renewed ([below](#renew-the-orchestrators-sub-ca)).
+- **With `cluster.orchestrator.remote.subCAIssuerRef` only:** list and create cert-manager `CertificateRequest` objects in its own namespace, one per sub-CA renewal.
 - **In enterprise mode only:** open a port-forward to a pod in its own namespace, to make its own API token on a server ([below](#turn-on-enterprise-mode)).
 - **In [pod mode](/kubernetes/pod-mode/) only, in the sandbox namespace:** get, list and delete pods (to remove a lost worker's sandbox pods); create ConfigMaps, and get and update the one that holds the cell's CA; with NetworkPolicy on, manage NetworkPolicies (one gateway policy per worker).
+- **With `cluster.gateways.gatewayRef.readAddresses` only:** get your own Gateway, by name, in its namespace, to report its addresses ([Behind your own Gateway](/kubernetes/dns-and-certificates/#behind-your-own-gateway)).
 - **Not:** `pods/exec`, any other namespace, or any RBAC object.
 
 Anyone who can create pods in the release's namespace can act as the operator. A pod there can run as the operator's ServiceAccount and get every right above. That includes writing the `AerolCluster` status, where the operator keeps the image digests it checked ([below](#signed-images)). So the image checks do not stop someone who can create pods there, or who can write that status (`aerolclusters/status`). Reading the Secrets there gives other keys: the cluster's admin token, which can start an upgrade, and in enterprise mode the operator's own API token. Give all of these rights, in that namespace, only to the people who run AerolVM.
 
 During a cluster-mode `helm upgrade`, a short Job also runs with rights to get and update the two AerolVM CRDs, by name, and nothing else. Helm deletes it, with its role, when it succeeds. If it fails, its pod stays: delete it once fixed, or `aerolvm k8s verify` counts it as a pod holding an API credential.
+
+### What the operator's token is worth
+
+The operator's ServiceAccount token is worth admin of its own namespace and the worker namespace. Treat it like a cluster-admin credential.
+
+Kubernetes lets an account that may create pods in a namespace run a pod there as any account of that namespace. It needs no other right for that. The operator must create pods in both namespaces, so its token can also:
+
+- run a pod as the gateways' account, which reads and updates the signing Secret and the root ConfigMap;
+- run a pod as the nodes' account, which holds the audit store's AWS role when the chart makes that account;
+- run a privileged pod in the worker namespace, which allows privileged pods for the workers. That pod is root on the machine it runs on;
+- read, patch and delete every Secret in both namespaces. Kubernetes cannot limit these by name here, because the operator patches and deletes one Secret per node pod.
+
+The chart limits what it can. The operator updates only its own ConfigMaps, by name, so it cannot update the root ConfigMap, the identity file or the pod templates. In the worker namespace it holds only what it makes there. These limits cut its direct writes. They do not stop the pod path above.
+
+To guard the token:
+
+- Give no one else these rights in the release namespace: read Secrets, create pods, `pods/exec` or `pods/attach`, or make a token for the operator's account (`serviceaccounts/token`). Each one gives the token, or a pod that holds it.
+- Run `aerolvm k8s verify`. Its row "the operator's Kubernetes rights, listed" shows every binding that names the operator's account, with each rule. Check that it matches the list above.
 
 ## Privilege mode
 
@@ -235,7 +255,7 @@ cluster:
 - `enrollmentTokenSecret` is a Secret whose key `token` is the token. Use it in place of `enrollmentSecret`, never with it.
 - `enrollURL` is where the operator trades the token. The operator trusts it by the system roots.
 - `dataPlaneCASecret` is a Secret whose key `ca.crt` holds your data-plane CA first, then any CA above it, and your root last. The first one must be on `rolePins.dataPlane`. The operator sends them to the cell, so the cell trusts your gateways and workers.
-- `rolePins.orchestrator` may be empty. The operator adds the sub-CA your root signed. `rolePins.dataPlane` is still required.
+- `rolePins.orchestrator` may be empty. The operator adds the sub-CA your root signed. `rolePins.dataPlane` is still required. Only a cell with `enrollmentTokenSecret` may leave `orchestrator` empty. For any other cell, `kubectl apply` refuses an `AerolCluster` whose `orchestrator` list is empty.
 - `subCAIssuerRef` must be an issuer of its own for your root, beside your data-plane CA. Never use `externalCA.issuerRef` for it. If your data-plane CA signed the sub-CA, every node certificate the orchestrator signs would pass as a gateway's or a worker's.
 
 Check these before you install, and again once the cell runs:
@@ -257,7 +277,7 @@ The `Enrolled` condition on the `AerolCluster` shows how far the trade got:
 
 The operator makes no gateway or worker until it has the credential and the pin. The token works until the first link, so a trade that stops anywhere simply runs again.
 
-**For the first few minutes after you install a new remote cell,** an API call can get `503` with a `Retry-After` header. A node that has not yet read your gateways' root cannot check the token yet ([why](/kubernetes/remote-cell-keys/#the-gateways-root)). Wait the number of seconds in `Retry-After`, then send the call again.
+**For the first few minutes after you install a new remote cell,** wait until its workers are `Serving` (`kubectl get aerolnodes`). A worker is not ready until it has read your gateways' root, because before that it cannot check a token ([why](/kubernetes/remote-cell-keys/#the-gateways-root)). If a call still gets `503` with a `Retry-After` header, wait that many seconds, then send it again.
 
 **Keep the Secrets `<cluster>-enrollment` and `<cluster>-orchestrator-sub-ca`** with your other Secrets and backups. The enrollment credential ends: once two thirds of its life have gone, the operator renews it by itself and writes the new one in the same Secret (an `EnrollmentCredentialRenewed` event). After the new one's first call, the old one no longer works, so back the Secret up again after each renewal. If you gave the cell its credential in `cluster.orchestrator.remote.enrollmentSecret` instead, also keep `<cluster>-credential` with your backups, and back it up again after each renewal. The operator writes each new credential there first, and that Secret belongs to the `AerolCluster`, so deleting the `AerolCluster` deletes it too. A restore that brings back only your own Secret may bring back an old credential, which no longer works. The `EnrollmentCredential` condition says where the renewal stands, and `aerolvm_enrollment_credential_expires_seconds` is the end date. The chart's alert `AerolVMEnrollmentCredentialRenewalLate` fires when the renewal is more than an hour overdue, and `AerolVMEnrollmentCredentialExpiring` pages at 7 days; [the runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialrenewallate) says what to do. The token cannot be traded twice. If the credential is lost after the first link, the `OrchestratorReachable` condition says `NoEnrollmentCredential`: restore the Secret from your backup, or ask Aerol for a new enrollment credential and put it there under the key `token`. If the sub-CA's Secret is lost, `Enrolled` says `NoOrchestratorPin` and no new gateway or worker starts: restore it, or put the sub-CA's hash in `rolePins.orchestrator`. To replace the token before then, put the new one in the Secret; Aerol stops the old one. After the first link the operator trades no token: a new one gets one `EnrollmentTokenIgnored` event and changes nothing.
 
@@ -316,6 +336,35 @@ The operator runs the same checks on it. If one fails, a `SubCARenewalRefused` e
 **On the orchestrator's side,** the operator renews only a CA it can reach: the cell's node issuer must be a cert-manager CA `Issuer` in the cell's namespace. With a `ClusterIssuer`, its Secret is in cert-manager's own namespace, so a `SubCARenewalByHand` event asks a person to renew it.
 
 Both operators show the end date as `aerolvm_sub_ca_not_after_seconds`. On the orchestrator's side, the operator reads it from the copy each server sends, so it shows even where the operator cannot renew the sub-CA, such as with a `ClusterIssuer`. The chart's alert `AerolVMSubCAExpiresSoon` fires at 30 days left; [its runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsubcaexpiressoon) lists each event and what to do.
+
+## Go out through a proxy
+
+Many networks let traffic out only through an HTTP proxy. A remote cell can use one. Set `cluster.orchestrator.remote.proxy.url` to the proxy's address:
+
+```yaml title="aerolvm-cluster.yaml"
+cluster:
+  orchestrator:
+    remote:
+      proxy:
+        url: http://proxy.bank.example:3128
+        noProxy: kms.bank.example
+```
+
+These calls then go through the proxy:
+
+- each gateway's link to the orchestrator (`endpoints`);
+- each gateway's and worker's join (`joinURL`);
+- the operator's calls to the orchestrator's API (`apiURL`) and to the enrollment service (`enrollURL`).
+
+Each call asks the proxy for a tunnel to the host and port (HTTP `CONNECT`). Its own TLS then runs inside the tunnel, from your pod to the orchestrator. So the proxy sees only the host name, and the link's mutual TLS still checks both ends.
+
+**A proxy that inspects TLS breaks these calls.** Such a proxy shows its own certificate, and the gateways, the joins and the operator refuse it. That is on purpose: the link trusts only your root and the orchestrator's sub-CA. Exempt the hosts of `endpoints`, `joinURL`, `apiURL` and `enrollURL` from TLS inspection. When a link fails this way, the gateway's log says so and names the host.
+
+The chart sets the proxy as `HTTPS_PROXY` on the gateways, the workers and the operator. So any other HTTPS call these pods make out of the cluster takes it too, such as a call to a key store or an identity provider. Put the hosts that must go direct in `noProxy`, separated by commas. The cluster's own names (`.svc`, `.cluster.local`), the Kubernetes API and `localhost` always go direct. Traffic inside the cell never takes the proxy. With `networkPolicy.enabled`, a proxy at a private address must also be in `networkPolicy.extraEgressCIDRs`, or the workers cannot reach it.
+
+`aerolvm k8s preflight` dials the same way: its probes take the proxy you set. A proxy that refuses the tunnel fails the row, with the fix. A proxy that inspects TLS fails the API row. On the link and join rows it only warns that a device may be ending TLS, because before the trade nothing on your side holds the cell's CA to check against.
+
+On a machine install, put `HTTPS_PROXY` (and `NO_PROXY`, if you need it) in `/etc/sandboxd/sandboxd.env` on each gateway, for the link. For the join, set `HTTPS_PROXY` in the shell that runs `sandboxd join --remote`, on every node: the join reads its own environment, not that file. A join to an orchestrator inside your own network never takes the proxy.
 
 ## Signed images
 
@@ -418,7 +467,7 @@ To turn enterprise mode off, do the same after that upgrade: replace the gateway
 `aerolvm k8s verify` checks a running install against the rules above. It needs:
 
 - the [`aerolvm` CLI](/cli/#install), v0.7.1 or later;
-- a kubectl context that can read pods, NetworkPolicies, namespaces and nodes;
+- a kubectl context that can read pods, NetworkPolicies, namespaces and nodes, and in cluster mode RoleBindings, ClusterRoleBindings, Roles and ClusterRoles;
 - `SB_API_URL` and `SB_PAT_TOKEN` pointing at the install. It makes a few short-lived test sandboxes: one for each runtime it tests, and in cluster pod mode one or two more. It deletes them after. Ctrl-C stops it and deletes them first; a second Ctrl-C stops it at once and names any it leaves, to delete with `aerolvm destroy <name>`. Each test sandbox also deletes itself after 30 idle minutes, in case verify cannot. In enterprise mode, use an admin API token, or point it at a server through `kubectl port-forward`.
 
 ```bash title="Your machine, cluster mode"
@@ -434,6 +483,7 @@ It exits 1 if any rule fails:
 - every image is signed by the AerolVM release workflow (needs `cosign` v3+);
 - no pod mounts a folder from the node (except a split `agent`'s read-only `/sys/fs/cgroup`), or holds a DNS provider token;
 - only the operator holds a Kubernetes API credential, with two checked cases: in pod mode, a worker's rights stop at pods in the sandbox namespace, and a remote cell's gateways hold one in `agent` only, which may only read and update their signing Secret and their root ConfigMap (and read the identity file's ConfigMap, when one is set). With the [agent-sandbox API](/kubernetes/kubectl/) on, they may also hold the three bindings the chart makes for that API, each with its role's rules and no more: `<cluster>-gateway-auth-delegator` (Kubernetes' `system:auth-delegator`), `<cluster>-gateway-store` (the sandbox templates and warm pools), and `kube-system/<cluster>-gateway-auth-reader` (Kubernetes' `extension-apiserver-authentication-reader`);
+- in cluster mode, it lists the operator's rights, binding by binding. This row judges nothing and passes: it shows what the operator's token is worth on your install ([above](#what-the-operators-token-is-worth));
 - on a remote cell, each gateway holds its link to the control cell, and a cell made from Aerol's console is `Enrolled` with reason `Linked`. Verify reads each gateway's `/health` through the API server's pod proxy, and for a gateway whose link is down, its log. So it needs `get` on `pods/proxy` and `pods/log` in the release namespace. A `/health` it cannot read is a `SKIP`;
 - only the worker pods' `runtime` and `agent` containers are privileged;
 - the worker namespace is labelled `privileged`, and the release namespace enforces `restricted` (cluster mode);
@@ -443,7 +493,10 @@ It exits 1 if any rule fails:
 - with the edge on, your domain and its wildcard point at the edge's load balancer, and the edge certificate covers both with 14 days or more left (see [DNS and certificates](/kubernetes/dns-and-certificates/));
 - a runc and a gVisor sandbox cannot reach the worker, another pod, or the Kubernetes API.
 
-One rule only warns, with `WARN`: the edge certificate's chain must lead to a root that the machine running verify trusts. A warning does not fail the run. It is expected with a private CA that your clients trust.
+Two rows can warn, with `WARN`. A warning does not fail the run.
+
+- The edge certificate's chain must lead to a root that the machine running verify trusts. A warning is expected with a private CA that your clients trust.
+- The operator's rights warn when your kubectl context cannot read the RBAC objects.
 
 The network test runs a command inside each test sandbox. It skips a runtime, with `SKIP` and a warning, in two cases:
 

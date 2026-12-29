@@ -25,6 +25,12 @@ const auditKindCutoffOutcome = "cutoff.outcome"
 // deciding entry's, so every copy is the same record and the audit read
 // shows it once (cut-off design note 9.4; dedupeSecretAuditEvents). A keep
 // is written once: a retried keep is refused as stale.
+//
+// NodeID is the node the outcome is about: the worker that made the row's
+// copy, or the node of the copy a keep keeps. Actor is the leader that
+// writes the record. Before #2142 both were the leader, so the record lost
+// the worker, and copies of one re-sent row written by two leaders
+// differed in NodeID.
 func (s *Service) RecordCutoffOutcome(ev cluster.CutoffOutcomeEvent) {
 	if s == nil {
 		return
@@ -42,10 +48,14 @@ func (s *Service) RecordCutoffOutcome(ev cluster.CutoffOutcomeEvent) {
 	if ev.DecidedUnix > 0 {
 		at = time.Unix(ev.DecidedUnix, 0).UTC()
 	}
+	node := strings.TrimSpace(ev.NodeID)
+	if node == "" {
+		node = actor
+	}
 	rec := SecretAuditEvent{
 		Time:          at,
 		Actor:         actor,
-		NodeID:        actor,
+		NodeID:        node,
 		SandboxID:     ev.SandboxID,
 		IncarnationID: ev.IncarnationID,
 		OwnerRef:      ev.OwnerRef,

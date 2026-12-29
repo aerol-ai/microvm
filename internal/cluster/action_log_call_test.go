@@ -247,20 +247,44 @@ type sentApplies struct {
 	next http.RoundTripper
 	mu   sync.Mutex
 	sent [][]byte
+	// loseReplies is how many of the leader's "applied" answers to lose:
+	// the leader committed the entry, and the sender sees only a failed
+	// call. That is what a sender gets when the leader steps down after
+	// the commit, or the reply dies on the wire (#2601).
+	loseReplies int
 }
 
+// errReplyLost is the transport error a lost reply gives the sender.
+var errReplyLost = errors.New("test: the leader's reply was lost")
+
 func (s *sentApplies) RoundTrip(r *http.Request) (*http.Response, error) {
-	if r.URL.Path == InternalAPIPath && r.Body != nil {
-		b, err := io.ReadAll(r.Body)
-		if err != nil {
-			return nil, err
-		}
-		r.Body = io.NopCloser(bytes.NewReader(b))
-		s.mu.Lock()
-		s.sent = append(s.sent, b)
-		s.mu.Unlock()
+	if r.URL.Path != InternalAPIPath || r.Body == nil {
+		return s.next.RoundTrip(r)
 	}
-	return s.next.RoundTrip(r)
+	b, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	r.Body = io.NopCloser(bytes.NewReader(b))
+	s.mu.Lock()
+	s.sent = append(s.sent, b)
+	s.mu.Unlock()
+	resp, err := s.next.RoundTrip(r)
+	if err != nil || resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		return resp, err
+	}
+	s.mu.Lock()
+	lose := s.loseReplies > 0
+	if lose {
+		s.loseReplies--
+	}
+	s.mu.Unlock()
+	if !lose {
+		return resp, nil
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return nil, errReplyLost
 }
 
 func (s *sentApplies) take(t *testing.T) []command {
@@ -298,9 +322,17 @@ func TestActionLogCallFromAFollower(t *testing.T) {
 	follower.peerClients.m.Store("s-1", &http.Client{Transport: sent, Timeout: real.Timeout})
 
 	ctx := ContextWithActionLogCall(context.Background(), alCall(true))
+	// Each try expects the incarnation it places, as RecordPlacement does
+	// with a caller's incarnation. A try whose entry committed but whose
+	// answer was lost (ErrNotLeader) is then a no-op on the next try. A
+	// place that expects none is refused once the row exists, so its
+	// retry failed: want "" have "inc-sb-fwd" (#2601).
 	place := func(id string) error {
-		return follower.applyCommand(ctx, command{Op: opPlace, SandboxID: id, OwnerNodeID: "s-2", IncarnationID: "inc-" + id})
+		inc := "inc-" + id
+		return follower.applyCommand(ctx, command{Op: opPlace, SandboxID: id, OwnerNodeID: "s-2", IncarnationID: inc, ExpectedIncarnationID: inc})
 	}
+	// The first answer is lost, so every run takes the retry path.
+	sent.loseReplies = 1
 	if err := writeAfterVoterJoins(t, follower, func() error { return place("sb-fwd") }); err != nil {
 		t.Fatal(err)
 	}
@@ -308,13 +340,21 @@ func TestActionLogCallFromAFollower(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmds := sent.take(t)
-	if len(cmds) < 2 || cmds[0].ActionLogStamp == nil || cmds[0].ActionLogStamp.CallID != "call-1" || cmds[len(cmds)-1].Op != opActionLog {
+	if len(cmds) < 3 || cmds[0].ActionLogStamp == nil || cmds[0].ActionLogStamp.CallID != "call-1" || cmds[len(cmds)-1].Op != opActionLog {
 		t.Fatalf("the follower sent %+v", cmds)
 	}
+	// Each try that landed wrote the call's in-apply event: a place that
+	// changes nothing answers nil, which the no-change rule does not cover
+	// (fsm_action_log.go). So the call has one or more, then its outcome.
 	p := leader.ActionLogSince(0, 0)
-	if len(p.Events) != 3 || p.Events[1].CallID != "call-1" || p.Events[1].Phase != ActionLogPhaseInApply ||
-		p.Events[2].Phase != ActionLogPhaseOutcome {
+	n := len(p.Events)
+	if n < 3 || p.Events[n-1].CallID != "call-1" || p.Events[n-1].Phase != ActionLogPhaseOutcome {
 		t.Fatalf("the leader's log after a follower's call: %+v", p.Events)
+	}
+	for _, e := range p.Events[1 : n-1] {
+		if e.CallID != "call-1" || e.Phase != ActionLogPhaseInApply {
+			t.Fatalf("the leader's log after a follower's call: %+v", p.Events)
+		}
 	}
 
 	// One server does not apply the action log yet.
@@ -334,7 +374,7 @@ func TestActionLogCallFromAFollower(t *testing.T) {
 	if len(cmds) != 2 || cmds[0].SandboxID != "sb-old" || cmds[0].ActionLogStamp != nil || cmds[1].ActionLogStamp != nil {
 		t.Fatalf("before the gate the follower sent %+v", cmds)
 	}
-	if got := leader.ActionLogSince(0, 0).Last; got != 3 {
+	if got := leader.ActionLogSince(0, 0).Last; got != p.Last {
 		t.Fatalf("the leader's log grew to %d", got)
 	}
 }

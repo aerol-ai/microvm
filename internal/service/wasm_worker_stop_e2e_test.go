@@ -161,6 +161,12 @@ func TestStoppedWasmWorkerRecordsReachTheChain(t *testing.T) {
 	if err := sup.Stop("alpha"); err != nil {
 		t.Fatal(err)
 	}
+	// Before the sink starts: its loop's first drain lists the worker
+	// folders at once and claims this file (#2628).
+	spill := filepath.Join(folder, auditlog.SpillFileName)
+	if _, err := os.Stat(spill); err != nil {
+		t.Fatalf("the stopped worker wrote no spill file: %v", err)
+	}
 
 	sink, err := newFileAuditSinkFrom(auditDir, fileAuditSinkOptions{
 		spillVerify: func(capability string, now time.Time) (string, string, error) {
@@ -171,10 +177,6 @@ func TestStoppedWasmWorkerRecordsReachTheChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(sink.Close)
-	spill := filepath.Join(folder, auditlog.SpillFileName)
-	if _, err := os.Stat(spill); err != nil {
-		t.Fatalf("the stopped worker wrote no spill file: %v", err)
-	}
 	deadline = time.Now().Add(10 * time.Second)
 	for {
 		for sink.drainSpill() {
@@ -185,7 +187,11 @@ func TestStoppedWasmWorkerRecordsReachTheChain(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("the worker's spill was not drained")
 		}
+		// Under spillMu, as drainSpill reads it: the sink's own loop
+		// drains too.
+		sink.spillMu.Lock()
 		sink.workerScanAt = time.Time{}
+		sink.spillMu.Unlock()
 		time.Sleep(10 * time.Millisecond)
 	}
 	if err := sink.Sync(); err != nil {

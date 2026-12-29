@@ -185,7 +185,7 @@ func (f *workerIdentityFloor) raise(version uint64, sum [32]byte) error {
 	}
 	raw, err := json.Marshal(workerFloorFile{Version: version, ContentSHA256: hex.EncodeToString(sum[:])})
 	if err == nil {
-		err = writeFileAtomicDurableSync(f.path, append(raw, '\n'), 0o600, f.syncDir)
+		err = writeFileAtomicDurableSync(f.path, append(raw, '\n'), 0o600, nil, f.syncDir)
 	}
 	if err != nil {
 		workerFloorErrors.Add(workerFloorErrWrite, 1)
@@ -352,7 +352,7 @@ func (f *workerIdentityFloor) reset(from, to identity.ApprovedFloor) error {
 	}
 	raw, err := json.Marshal(w)
 	if err == nil {
-		err = writeFileAtomicDurableSync(f.path, append(raw, '\n'), 0o600, f.syncDir)
+		err = writeFileAtomicDurableSync(f.path, append(raw, '\n'), 0o600, nil, f.syncDir)
 	}
 	if err != nil {
 		workerFloorErrors.Add(workerFloorErrWrite, 1)

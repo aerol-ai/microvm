@@ -242,7 +242,7 @@ Some clusters keep their signing key (the cluster CA key) on their first server 
 Their nodes cannot renew their own node certificates. And if that one server is lost, no node can join or renew. On v0.7.0 or later, run this once:
 
 1. On the first server node, run `sudo sandboxd adopt`.
-2. Then on every other server node, run `sudo sandboxd adopt`. This copies the CA key to each server, so more than one server holds it.
+2. Then on every other server node, run `sudo sandboxd adopt`. This copies the CA key to each server, so more than one server holds it. From v0.8.0, the other servers fetch the key by themselves within about 10 minutes of starting, while a server that holds it runs; `adopt` does it at once.
 3. Worker and ingress nodes need nothing.
 
 From then on, `aerolvm join-command` works, and every node renews its own node certificate. `adopt` is safe to run again.

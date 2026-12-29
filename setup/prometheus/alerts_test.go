@@ -233,6 +233,8 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		// A rollback's reset that waits for the operator (part 3b-4b).
 		"SandboxdGatewaySignerResetPending": "warning",
 		"SandboxdGatewayKeysRefused":        "critical",
+		"SandboxdGatewayRootPublishDenied":  "critical", // refused on a root ConfigMap (#2440)
+		"SandboxdTokenRecordGateNotReady":   "critical", // no approval key or revoked list held (#2459)
 		// The gateways' root (#2004).
 		"SandboxdGatewayRootChanged":    "critical",
 		"SandboxdGatewayRootMissing":    "critical",
@@ -471,6 +473,22 @@ func TestOperatorTooOldAlertsOnTheFirstRefusal(t *testing.T) {
 	root := repoRoot(t)
 	promtool := chartTool(t, "PROMTOOL", "promtool")
 	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-operator-skew.test.yaml")
+	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestClusterSustainedRefusalAlertsCountTheFirstRefusal runs promtool's unit
+// tests for SandboxdClusterRaftPeerRefused and SandboxdLinkRelayRefused
+// (testdata/sandboxd-cluster-sustained-refusal.test.yaml, #2074): refusals
+// that keep coming fire one window after the first, because sandboxd seeds
+// every series at 0, and a lone refusal does not page. Like
+// TestRootHelperRefusalAlertFires it needs promtool, and go-tests CI
+// requires it.
+func TestClusterSustainedRefusalAlertsCountTheFirstRefusal(t *testing.T) {
+	root := repoRoot(t)
+	promtool := chartTool(t, "PROMTOOL", "promtool")
+	tests := filepath.Join(root, "setup", "prometheus", "testdata", "sandboxd-cluster-sustained-refusal.test.yaml")
 	if _, err := runTool(t, root, promtool, "test", "rules", tests); err != nil {
 		t.Fatal(err)
 	}

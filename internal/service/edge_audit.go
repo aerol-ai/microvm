@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"expvar"
 	"fmt"
 	"time"
@@ -29,6 +30,12 @@ import (
 // adds what boot did not install: layer4 only once the latch is set, the
 // static routes only once committed. Per-sandbox Caddy routes (routing off)
 // stay with the reconcile, which writes them to Caddy on each pass.
+//
+// One exception, for :443: when boot's own EnsureLayer4Ready failed (Caddy
+// still starting, say) and the node has a TLS listen address, the latch
+// stays unset and nothing else puts tls-mux in until the first TCP or TLS
+// expose, so the edge serves no HTTPS. The audit then runs that same
+// bootstrap, unforced: it is what boot meant to install (#2014 item 2).
 
 // edgeAuditInterval paces the audit: the same minute as the gateways' live
 // audit (clusterIngressFullGCInterval).
@@ -106,11 +113,25 @@ func (s *Service) AuditEdge(ctx context.Context) error {
 	}
 	// Only what boot installed: before the latch is set, the expose path's
 	// lazy EnsureLayer4Ready owns layer4 (a Caddy without the layer4 module
-	// would otherwise be "repaired" every minute).
+	// would otherwise be "repaired" every minute) ...
 	layer4 := s.l4Ready.Load()
+	// ... except :443 after boot's bootstrap failed. Not forced, so an
+	// expose that set the latch meanwhile makes this one atomic load, and
+	// concurrent callers share one bootstrap under l4Mu. A Caddy without
+	// the layer4 module fails here on every pass; StartEdgeAudit logs a run
+	// of failures once. The static routes are still checked below: the
+	// owner route does not need layer4.
+	var bootErr error
+	if !layer4 && s.caddy.L4TLSListen() != "" {
+		if err := s.EnsureLayer4Ready(ctx); err != nil {
+			bootErr = fmt.Errorf("edge audit: boot's layer4 bootstrap failed and still fails: %w", err)
+		} else {
+			s.logger.Info("edge audit: installed the layer4 app and its tls-mux listener, which boot could not; the edge serves :443 now")
+		}
+	}
 	missing, err := s.caddy.MissingEdgeConfig(ctx, layer4, ids)
 	if err != nil || len(missing) == 0 {
-		return err
+		return errors.Join(bootErr, err)
 	}
 	s.logger.Warn("edge audit: the edge's Caddy lost what sandboxd installed (most often the edge restarted); putting it back",
 		"missing", missing)
@@ -121,15 +142,29 @@ func (s *Service) AuditEdge(ctx context.Context) error {
 		}
 	}
 	if static != nil {
-		if err := s.caddy.EnsureStaticSandboxRoute(ctx, static.spec); err != nil {
-			return fmt.Errorf("edge audit: owner route: %w", err)
+		// Which lookup the owner route uses is asked again, not taken from
+		// the commit: an edge that came back as a Caddy without the
+		// aerolvm_route plugin would otherwise get, every minute, a route
+		// that names a module it lacks, and refuse it until sandboxd
+		// restarts (#2014 item 3). No answer keeps what the commit (or the
+		// last repair) found: an admin error says nothing about the
+		// plugin, and reading it as "no" would put the owner route on the
+		// slower stock lookup until sandboxd restarts.
+		if has, answered := s.caddy.RouteUpstreamAnswer(ctx); answered && has != static.spec.RouteUpstream {
+			s.logger.Warn("edge audit: the edge's Caddy changed; the owner route's lookup follows it",
+				"route_upstream_plugin", has)
+			static.spec.RouteUpstream = has
+		}
+		spec := static.spec
+		if err := s.caddy.EnsureStaticSandboxRoute(ctx, spec); err != nil {
+			return errors.Join(bootErr, fmt.Errorf("edge audit: owner route: %w", err))
 		}
 		// After layer4: these routes live in tls-mux.
 		if static.ingress {
-			if err := s.caddy.EnsureStaticIngressRoutes(ctx, static.spec); err != nil {
-				return fmt.Errorf("edge audit: ingress routes: %w", err)
+			if err := s.caddy.EnsureStaticIngressRoutes(ctx, spec); err != nil {
+				return errors.Join(bootErr, fmt.Errorf("edge audit: ingress routes: %w", err))
 			}
 		}
 	}
-	return nil
+	return bootErr
 }

@@ -22,7 +22,7 @@ func TestRecordBrakeWritesAuditRecord(t *testing.T) {
 	at := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	svc.RecordBrake(cluster.BrakeEvent{Kind: "held", Reason: cluster.BrakeReasonShare, Dead: 3, Workers: 4, At: at})
 	svc.RecordBrake(cluster.BrakeEvent{Kind: "released", Reason: "AZ lost", By: "Ana Admin (tok_1)",
-		Actor: cluster.BrakeActor{Kind: "token", ID: "tok_1", Name: "Ana\x07 Admin"}, Nodes: []string{"w-1", "w-2"}, At: at, Until: at.Add(5 * time.Minute)})
+		Actor: cluster.BrakeActor{Kind: "token", ID: "tok_1", Name: "Ana\x07 Admin", Via: "gw-1", Team: "payments"}, Nodes: []string{"w-1", "w-2"}, At: at, Until: at.Add(5 * time.Minute)})
 	svc.RecordBrake(cluster.BrakeEvent{Kind: "cleared"})
 	var got []SecretAuditEvent
 	for _, ev := range audit.Events() {
@@ -50,7 +50,9 @@ func TestRecordBrakeWritesAuditRecord(t *testing.T) {
 	// A release's caller is the person, by kind and ID (D23: a fleet
 	// release is told apart from the customer's), and a name with a
 	// control character in it is cleaned.
-	if c := released.Caller; c == nil || c.Kind != "token" || c.ID != "tok_1" || c.Name != "Ana Admin" {
+	// It keeps the gateway the call came through and the team, as
+	// callerFromAccess does (#2012 item 4).
+	if c := released.Caller; c == nil || c.Kind != "token" || c.ID != "tok_1" || c.Name != "Ana Admin" || c.Via != "gw-1" || c.Team != "payments" {
 		t.Fatalf("release caller = %+v", released.Caller)
 	}
 	if c := brakeCaller(cluster.BrakeActor{Kind: "controlplane", ID: "cp:ops", Name: "cp:ops"}); c.Kind != "controlplane" || c.ID != "cp:ops" || c.Name != "" {

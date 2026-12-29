@@ -19,8 +19,8 @@ var seccompBaseAllow = []string{
 	// I/O + event loop.
 	"read", "write", "readv", "writev", "pread64", "pwrite64",
 	"close", "close_range", "lseek", "fstat", "newfstatat", "statx", "fstatfs", "statfs",
-	"epoll_create1", "epoll_ctl", "epoll_pwait", "epoll_pwait2", "epoll_wait", "eventfd2", "eventfd", "pipe2", "pipe",
-	"poll", "ppoll", "select", "pselect6", "signalfd4",
+	"epoll_create1", "epoll_create", "epoll_ctl", "epoll_pwait", "epoll_pwait2", "epoll_wait", "eventfd2", "eventfd", "pipe2", "pipe",
+	"poll", "ppoll", "select", "pselect6", "signalfd4", "signalfd",
 	"timerfd_create", "timerfd_settime", "timerfd_gettime",
 	"dup", "dup2", "dup3", "fcntl", "ioctl", // ioctl: FIONBIO/FIOCLEX only
 	// UDS only — the jail's socket surface is the per-group IPC socket and
@@ -53,6 +53,15 @@ var seccompBaseAllow = []string{
 	"faccessat2", "faccessat", "access", "readlink", "readlinkat", "stat", "lstat",
 	"ftruncate", "truncate", "fallocate", "fsync", "fdatasync", "flock",
 	"mkdirat", "unlinkat", "renameat", "renameat2", "utimensat",
+	// The x86-64 legacy forms of the *at calls above (and of epoll_create1
+	// and signalfd4, beside them). glibc on x86-64 calls the legacy form
+	// when the kernel has it, so Rust's remove_file, create_dir_all and
+	// rename reach these there, and arm64 has only the *at forms. Each does
+	// what its twin does, so they add no power. workerd's disk service,
+	// local actor storage, cache and Python package cache call them; the
+	// config sandboxd writes turns none of those on today, but one turned on
+	// later would run on arm64 and be killed on x86-64 (#2493).
+	"mkdir", "rmdir", "unlink", "rename",
 	// Process bookkeeping + orderly exit.
 	"prctl", "arch_prctl", "exit", "exit_group", "uname", "sysinfo",
 	"setpriority", "getpriority", "prlimit64", "getrlimit",

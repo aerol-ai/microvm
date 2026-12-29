@@ -146,6 +146,19 @@ func TestChartV8JailUserRefusesLoginIDs(t *testing.T) {
 		{"a jailer uid with a leading zero", []string{"worker.firecracker.enabled=true", "worker.firecracker.jailerUID=062000", "worker.isolate.jailUID=62000"}, "worker.isolate.jailUID 62000 is worker.firecracker.jailerUID"},
 		{"a jail uid with a leading zero", []string{"worker.firecracker.enabled=true", "worker.firecracker.jailerUID=62000", "worker.isolate.jailUID=062000"}, "worker.isolate.jailUID 62000 is worker.firecracker.jailerUID"},
 		{"Firecracker off", []string{"worker.firecracker.jailerUID=62000", "worker.isolate.jailUID=62000"}, ""},
+		// worker.extraEnv comes last in the agent's env and wins: the ids
+		// sandboxd compares are its SB_JAILER_UID/GID (#2390 F26b).
+		{"a jailer uid set in extraEnv", []string{"worker.firecracker.enabled=true", "worker.extraEnv.SB_JAILER_UID=62000", "worker.isolate.jailUID=62000"},
+			"worker.isolate.jailUID 62000 is worker.extraEnv.SB_JAILER_UID, the user every Firecracker VM runs as"},
+		{"a jailer gid set in extraEnv", []string{"worker.firecracker.enabled=true", "worker.extraEnv.SB_JAILER_GID=62000", "worker.isolate.jailUID=62000"},
+			"worker.isolate.jailUID 62000 is worker.extraEnv.SB_JAILER_GID, the group every Firecracker VM runs as"},
+		{"the jailer moved off it in extraEnv", []string{"worker.firecracker.enabled=true", "worker.firecracker.jailerUID=62000", "worker.extraEnv.SB_JAILER_UID=63000", "worker.extraEnv.SB_JAILER_GID=63000", "worker.isolate.jailUID=62000"}, ""},
+		// sandboxd reads a jailer uid it cannot parse as its default,
+		// 61002 (config.DefaultJailerID; 1000 before #2460).
+		{"a jailer uid in extraEnv sandboxd cannot read", []string{"worker.firecracker.enabled=true", "worker.extraEnv.SB_JAILER_UID=abc", "worker.isolate.jailUID=61002"},
+			"worker.isolate.jailUID 61002 is worker.extraEnv.SB_JAILER_UID, the user every Firecracker VM runs as"},
+		// Without the jailer there is no jailer user to share.
+		{"the jailer turned off in extraEnv", []string{"worker.firecracker.enabled=true", "worker.firecracker.jailerUID=62000", "worker.extraEnv.SB_FIRECRACKER_USE_JAILER=false", "worker.isolate.jailUID=62000"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := []string{"--set", "worker.isolate.enabled=true"}

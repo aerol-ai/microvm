@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -267,7 +268,21 @@ func TestApplyCRDsKeepsANewerCRD(t *testing.T) {
 				if tc.want != "" && have.Annotations[v1.AnnotationRelease] != tc.want {
 					t.Fatalf("the CRD names %q, want %q", have.Annotations[v1.AnnotationRelease], tc.want)
 				}
+				if _, ok := have.Annotations[v1.AnnotationKeptOver]; ok {
+					t.Fatalf("a replaced CRD is marked as kept: %v", have.Annotations)
+				}
 				return
+			}
+			// The lasting mark (#2075): this chart's release, and when.
+			wantMark := tc.want
+			if wantMark == "" {
+				wantMark = "none"
+			}
+			if got := have.Annotations[v1.AnnotationKeptOver]; got != wantMark {
+				t.Fatalf("%s = %q, want %q (annotations %v)", v1.AnnotationKeptOver, got, wantMark, have.Annotations)
+			}
+			if at, err := time.Parse(time.RFC3339, have.Annotations[v1.AnnotationKeptOverAt]); err != nil || time.Since(at) > time.Minute || time.Until(at) > time.Second {
+				t.Fatalf("%s = %q (%v), want this run's time", v1.AnnotationKeptOverAt, have.Annotations[v1.AnnotationKeptOverAt], err)
 			}
 			if have.Annotations["controller-gen.kubebuilder.io/version"] != "v0.1.0" || have.Annotations[v1.AnnotationRelease] != tc.have {
 				t.Fatalf("the newer CRD was replaced: %v", have.Annotations)
@@ -288,6 +303,71 @@ func TestApplyCRDsKeepsANewerCRD(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The mark lasts past a newer chart's hook: its copy replaces the CRD and
+// leaves the mark, which names the last keep. A later keep writes it again.
+// A mark that cannot be written is said in the output, and the hook still
+// exits 0: the keep is already the safe outcome.
+func TestApplyCRDsKeptOverMark(t *testing.T) {
+	nodes := readCRD(t, "aerolvm.io_aerolnodes.yaml")
+	apply := func(t *testing.T, c client.Client, release string) string {
+		t.Helper()
+		dir := t.TempDir()
+		body, err := yaml.Marshal(withRelease(nodes, release))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "nodes.yaml"), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := applyCRDs(context.Background(), c, dir, &out); err != nil {
+			t.Fatalf("the hook failed, so the upgrade would: %v", err)
+		}
+		return out.String()
+	}
+	annotations := func(t *testing.T, c client.Client) map[string]string {
+		t.Helper()
+		var have apiextensionsv1.CustomResourceDefinition
+		if err := c.Get(context.Background(), client.ObjectKey{Name: nodes.Name}, &have); err != nil {
+			t.Fatal(err)
+		}
+		return have.Annotations
+	}
+
+	t.Run("a newer chart's copy leaves it, a later keep rewrites it", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(withRelease(*stale(nodes), "v0.8.0")).
+			WithInterceptorFuncs(interceptor.Funcs{Create: apiServerEventRule}).Build()
+		if out := apply(t, c, "v0.7.13"); !strings.Contains(out, "marked aerolnodes.aerolvm.io: aerolvm.io/kept-over=v0.7.13") {
+			t.Fatalf("output = %q", out)
+		}
+		apply(t, c, "v0.9.0")
+		if got := annotations(t, c); got[v1.AnnotationRelease] != "v0.9.0" || got[v1.AnnotationKeptOver] != "v0.7.13" || got[v1.AnnotationKeptOverAt] == "" {
+			t.Fatalf("after a newer chart's copy: %v, want v0.9.0 with the v0.7.13 mark", got)
+		}
+		apply(t, c, "v0.8.2")
+		if got := annotations(t, c); got[v1.AnnotationRelease] != "v0.9.0" || got[v1.AnnotationKeptOver] != "v0.8.2" {
+			t.Fatalf("after a later keep: %v, want the v0.8.2 mark", got)
+		}
+	})
+
+	t.Run("a mark that cannot be written", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(crdScheme()).WithObjects(withRelease(*stale(nodes), "v0.8.0")).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: apiServerEventRule,
+				Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+					return errors.New("forbidden")
+				},
+			}).Build()
+		out := apply(t, c, "v0.7.13")
+		if !strings.Contains(out, "kept aerolnodes.aerolvm.io from v0.8.0") || !strings.Contains(out, "could not mark aerolnodes.aerolvm.io as kept (aerolvm.io/kept-over): forbidden") {
+			t.Fatalf("output = %q", out)
+		}
+		if got := annotations(t, c); got[v1.AnnotationKeptOver] != "" {
+			t.Fatalf("annotations %v, want no mark", got)
+		}
+	})
 }
 
 // The Warning event is a notice: when the write fails, the hook says so

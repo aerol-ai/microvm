@@ -15,6 +15,7 @@ import (
 	isolateruntime "github.com/aerol-ai/microvm/internal/runtime/isolate"
 	wasmruntime "github.com/aerol-ai/microvm/internal/runtime/wasm"
 	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/internal/toolboxwire"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/toolboxhttp"
 )
@@ -174,7 +175,7 @@ func isolateToolboxRunning(sandbox *models.Sandbox) error {
 // bearerSubprotocol is the WebSocket subprotocol marker the SDKs use to smuggle
 // a bearer token past the browser's inability to set Authorization on a
 // handshake: `Sec-WebSocket-Protocol: sandbox.bearer, <token>`.
-const bearerSubprotocol = "sandbox.bearer"
+const bearerSubprotocol = toolboxwire.BearerSubprotocol
 
 // hostToolboxRequest is the caller's request as an in-process toolbox host
 // (WASM, isolate) must see it: the sandbox's own toolbox token in place of
@@ -199,28 +200,10 @@ func hostToolboxRequest(ctx context.Context, r *http.Request, path, toolboxToken
 // keeping only the subprotocol marker so the WebSocket upgrade still negotiates.
 // toolboxd authenticates from Authorization, so dropping the token element costs
 // nothing there while preventing the caller's credential from reaching
-// tenant-controlled code.
+// tenant-controlled code. The rule lives in toolboxwire, which a cluster
+// forward that drops the caller's credential uses too.
 func stripSmuggledBearerSubprotocol(h http.Header) {
-	const key = "Sec-WebSocket-Protocol"
-	vals := h.Values(key)
-	if len(vals) == 0 {
-		return
-	}
-	hasMarker := false
-	for _, raw := range vals {
-		for _, part := range strings.Split(raw, ",") {
-			if strings.TrimSpace(part) == bearerSubprotocol {
-				hasMarker = true
-			}
-		}
-	}
-	h.Del(key)
-	// Re-offer only the marker (never the token element after it). If the
-	// marker was absent the header carried no smuggle convention we recognize,
-	// so we drop it entirely rather than forward an unknown credential.
-	if hasMarker {
-		h.Set(key, bearerSubprotocol)
-	}
+	toolboxwire.StripBearerSubprotocol(h)
 }
 
 // refuseToolboxAdminPath answers not found for toolboxd's /admin endpoints.

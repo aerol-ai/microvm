@@ -129,7 +129,8 @@ func TestSeccompSyscallTablesAgree(t *testing.T) {
 			t.Fatalf("%s missing from the %s table", must, runtime.GOARCH)
 		}
 	}
-	legacy := []string{"open", "stat", "poll", "select", "dup2", "pipe", "eventfd", "getdents", "readlink", "access", "epoll_wait", "arch_prctl", "lstat"}
+	legacy := []string{"open", "stat", "poll", "select", "dup2", "pipe", "eventfd", "getdents", "readlink", "access", "epoll_wait", "arch_prctl", "lstat",
+		"mkdir", "rmdir", "unlink", "rename", "epoll_create", "signalfd"}
 	for _, name := range legacy {
 		_, ok := table[name]
 		if runtime.GOARCH == "amd64" && !ok {

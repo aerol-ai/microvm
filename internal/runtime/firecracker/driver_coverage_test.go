@@ -5,7 +5,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -198,13 +197,17 @@ func TestRequireKernelVMGenID_ReadAndMissingFlag(t *testing.T) {
 		t.Fatalf("missing flag: got %v", err)
 	}
 
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(cfg, 0o000); err != nil {
-			t.Fatal(err)
-		}
-		if err := d.requireKernelVMGenID(); err == nil || !strings.Contains(err.Error(), "could not read kernel config") {
-			t.Fatalf("read error: got %v", err)
-		}
+	// A folder at the config's name fails the read with EISDIR, which is
+	// not "does not exist", for every user. A mode-000 file would not do:
+	// root reads it anyway (#2383).
+	if err := os.Remove(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cfg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.requireKernelVMGenID(); err == nil || !strings.Contains(err.Error(), "could not read kernel config") {
+		t.Fatalf("read error: got %v", err)
 	}
 }
 

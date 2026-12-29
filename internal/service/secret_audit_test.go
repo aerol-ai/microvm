@@ -672,17 +672,30 @@ func nonEmptyLines(s string) []string {
 // errRenamedNotSynced and its cause.
 func TestWriteFileAtomicDurableTellsTheRenameApart(t *testing.T) {
 	cause := errors.New("the folder's fsync failed")
+	fileCause := errors.New("the temp file's fsync failed")
 	for _, tc := range []struct {
 		name string
 		// setup makes the folder and returns the file's path in it, and
 		// what undoes it before the checks.
-		setup   func(t *testing.T) (string, func())
-		syncDir func(*os.File) error
-		renamed bool // the file holds the new bytes
-		err     error
+		setup    func(t *testing.T) (string, func())
+		syncFile func(*os.File) error
+		syncDir  func(*os.File) error
+		renamed  bool // the file holds the new bytes
+		err      error
+		// keepsOld: the file still holds oldFile's bytes. slowFsync: the
+		// planted slow fsync is in aerolvm_audit_fsync_seconds_bucket,
+		// failed or not.
+		keepsOld, slowFsync bool
 	}{
 		{name: "written", setup: oldFile, renamed: true},
 		{name: "the folder's fsync fails", setup: oldFile, syncDir: func(*os.File) error { return cause }, renamed: true, err: cause},
+		// A failed fsync of the temp file never renames a half-written
+		// file into place (#2610). The fsync is slow too, so its failure
+		// is seen in the histogram's slow buckets.
+		{name: "the temp file's fsync fails", setup: oldFile, syncFile: func(*os.File) error {
+			time.Sleep(plantedFsync)
+			return fileCause
+		}, err: fileCause, keepsOld: true, slowFsync: true},
 		{name: "the folder cannot be opened after the rename", setup: func(t *testing.T) (string, func()) {
 			if os.Geteuid() == 0 {
 				t.Skip("root opens a folder it may not read")
@@ -712,8 +725,12 @@ func TestWriteFileAtomicDurableTellsTheRenameApart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path, undo := tc.setup(t)
-			err := writeFileAtomicDurableSync(path, []byte("new\n"), 0o600, tc.syncDir)
+			slow := auditSlowCount(auditFsyncSeconds)
+			err := writeFileAtomicDurableSync(path, []byte("new\n"), 0o600, tc.syncFile, tc.syncDir)
 			undo()
+			if tc.err != nil && !errors.Is(err, tc.err) {
+				t.Fatalf("err = %v does not wrap %v", err, tc.err)
+			}
 			if tc.err == nil && !tc.renamed {
 				tc.err = errors.New("any")
 			}
@@ -724,15 +741,19 @@ func TestWriteFileAtomicDurableTellsTheRenameApart(t *testing.T) {
 				t.Fatal("no error")
 			case errors.Is(err, errRenamedNotSynced) != (tc.renamed && tc.err != nil):
 				t.Fatalf("err = %v: after the rename %v, want %v", err, errors.Is(err, errRenamedNotSynced), tc.renamed && tc.err != nil)
-			case tc.renamed && tc.err != nil && !errors.Is(err, tc.err):
-				t.Fatalf("err = %v does not wrap %v", err, tc.err)
 			}
 			raw, _ := os.ReadFile(path)
 			if got := string(raw) == "new\n"; got != tc.renamed {
 				t.Fatalf("the file holds %q", raw)
 			}
+			if tc.keepsOld && string(raw) != "old\n" {
+				t.Fatalf("the file holds %q, want its old bytes", raw)
+			}
 			if ents, _ := os.ReadDir(filepath.Dir(path)); len(ents) > 1 {
 				t.Fatalf("left in the folder: %v", ents)
+			}
+			if tc.slowFsync && auditSlowCount(auditFsyncSeconds) == slow {
+				t.Fatalf("the failed %v fsync is not in aerolvm_audit_fsync_seconds_bucket", plantedFsync)
 			}
 		})
 	}

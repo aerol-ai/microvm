@@ -2,15 +2,29 @@
 {{- $name := include "aerolvm.name" . }}
 {{- $op := printf "%s-operator" $name }}
 {{- $workerNS := .Values.cluster.workerNamespace }}
-# The operator (plans/kubernetes-v2-architecture.md §7.4): the only AerolVM
-# part that writes to the Kubernetes API while the cluster runs. Two
-# replicas, one leader. Its rights (§15.1): its own namespace and the worker
-# namespace (pods, Services, volume claims), Nodes and Karpenter NodeClaims
-# (read; a NodeClaim deleted to return an emptied machine), the API
-# server's Service and EndpointSlice in default and the ServiceCIDRs (read,
-# C24), TokenReview (a joining pod's identity, §15.2), its own two CRDs
-# (read, by name: the release they came from), and its own objects.
-# No other pod of AerolVM has any.
+# The operator (plans/kubernetes-v2-architecture.md §7.4). Two replicas,
+# one leader. Its rights, all below:
+# - In its own namespace: every verb on pods, Secrets, Services and volume
+#   claims; ConfigMaps read and created, and updated only by name (the
+#   ones it writes); events, leases and its own two kinds.
+# - In the worker namespace, only what it makes there: worker pods, their
+#   Secrets, the ConfigMap and Service copies (ConfigMaps updated only by
+#   name), the data ring rewrap Job; and read on its own two kinds.
+# - Nodes and Karpenter NodeClaims (read; a NodeClaim deleted to return an
+#   emptied machine). The API server's Service and EndpointSlice in
+#   default, and the ServiceCIDRs (read, C24). TokenReview (a joining
+#   pod's identity, §15.2). Its own two CRDs (read, by name: the release
+#   they came from). In pod mode, the sandbox namespace's Role.
+# - Some only when a value turns them on: external-CA mode, enterprise
+#   mode, a remote cell's sub-CA issuer, and get on the bank's own Gateway
+#   (cluster.gateways.gatewayRef.readAddresses).
+# Its token is worth admin of its two namespaces (#2463): a pod it makes
+# can run as any service account there, and the worker namespace allows
+# privileged pods. Guard it like a cluster-admin credential.
+# Other AerolVM pods hold narrower rights: a remote cell's gateways read
+# and update the signer Secret and the root ConfigMap, by name
+# (gateway-signer.yaml), and a pod-mode worker makes sandbox pods
+# (podmode.yaml).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -87,8 +101,33 @@ metadata:
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }}-api-server }
 subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ .Release.Namespace }} }
+{{- $cl := .Values.cluster.name }}
 {{- range $ns := list .Release.Namespace $workerNS | uniq }}
+{{- $release := eq $ns $.Release.Namespace }}
+{{- /* The ConfigMaps the operator updates here, by name (#2463). */}}
+{{- $configMaps := list }}
+{{- if $release }}
+{{- $configMaps = list (printf "%s-ca-pins" $cl) (printf "%s-orchestrator" $cl) (printf "%s-edge-report" $cl) }}
+{{- if eq (include "aerolvm.installMode" $) "pod" }}
+{{- $configMaps = append $configMaps (printf "%s-worker-ca" $cl) }}
+{{- end }}
+{{- end }}
+{{- if eq $ns $workerNS }}
+{{- $configMaps = append $configMaps (printf "%s-egress-floor" $cl) }}
+{{- if not $release }}
+{{- $configMaps = concat $configMaps (list (printf "%s-create-policy" $cl) (printf "%s-ca-pins" $cl)) }}
+{{- end }}
+{{- end }}
 ---
+# What the operator uses in this namespace (#2463). The operator's cache
+# lists and watches every kind it reads, and Kubernetes cannot limit list,
+# watch or create by name, so those stay whole. Updates to ConfigMaps name
+# the ones the operator writes: not the gateways' root, the identity file
+# or the pod templates. Secrets cannot be named that way: the operator
+# patches and deletes one per node pod. In the worker namespace the Role
+# holds only what the operator makes there: worker pods, their Secrets,
+# the ConfigMap and Service copies, the rewrap Job and, in external-CA
+# mode, the workers' Certificates.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -97,12 +136,33 @@ metadata:
   labels:
     {{- include "aerolvm.labels" $ | nindent 4 }}
 rules:
+  {{- if $release }}
   - apiGroups: [""]
-    resources: [pods, secrets, services, configmaps, persistentvolumeclaims]
+    resources: [pods, secrets, services, persistentvolumeclaims]
     verbs: [get, list, watch, create, update, patch, delete]
+  {{- else }}
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, watch, create, update]
+  {{- end }}
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch, create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ join ", " $configMaps }}]
+    verbs: [update]
+  {{- if $release }}
   - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]
+  {{- end }}
   {{- if eq $ns $workerNS }}
   # A remote cell's data ring rewrap (orchestrator.remote.dataRing.
   # rewrapGeneration): one Job in the workers' namespace, so this
@@ -112,7 +172,7 @@ rules:
     resources: [jobs]
     verbs: [get, list, watch, create, delete]
   {{- end }}
-  {{- if and (eq $ns $.Release.Namespace) ($.Values.enterprise | default dict).enabled }}
+  {{- if and $release ($.Values.enterprise | default dict).enabled }}
   # Enterprise mode: the servers take the admin token only from their own
   # pod, so the operator makes its own API token through a port-forward to
   # one (a server's API port, from this namespace only).
@@ -120,6 +180,7 @@ rules:
     resources: [pods/portforward]
     verbs: [create]
   {{- end }}
+  {{- if $release }}
   - apiGroups: [aerolvm.io]
     resources: [aerolclusters, aerolnodes]
     verbs: [get, list, watch, create, update, patch, delete]
@@ -129,6 +190,14 @@ rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get, list, watch, create, update, patch, delete]
+  {{- else }}
+  # The AerolCluster and AerolNodes live in the release namespace. The
+  # operator's cache watches its kinds in both namespaces, so it reads
+  # them here too.
+  - apiGroups: [aerolvm.io]
+    resources: [aerolclusters, aerolnodes]
+    verbs: [get, list, watch]
+  {{- end }}
   {{- if $.Values.cluster.externalCA.issuerRef.name }}
   # External-CA mode (C23): one Certificate per node pod, read through the
   # operator's cache (list, watch). Only then: a Certificate can ask the
@@ -136,7 +205,7 @@ rules:
   - apiGroups: [cert-manager.io]
     resources: [certificates]
     verbs: [get, list, watch, create, delete]
-  {{- if (($.Values.cluster.orchestrator.controlOnly | default dict).enabled) }}
+  {{- if and $release (($.Values.cluster.orchestrator.controlOnly | default dict).enabled) }}
   # The orchestrator sub-CA's renewal (ER20): a control-only cell reads
   # its node Issuer for the CA Secret it signs with, and once that CA is
   # renewed asks cert-manager to sign its servers' certificates again
@@ -150,7 +219,7 @@ rules:
     verbs: [update]
   {{- end }}
   {{- end }}
-  {{- if (($.Values.cluster.orchestrator.remote | default dict).subCAIssuerRef | default dict).name }}
+  {{- if and $release ((($.Values.cluster.orchestrator.remote | default dict).subCAIssuerRef | default dict).name) }}
   # A remote cell asks its sub-CA issuer for one CA certificate per
   # renewal and finds it again by its label. Only when you name that
   # issuer: a CertificateRequest can ask any issuer to sign a CA.
@@ -169,6 +238,40 @@ metadata:
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }} }
 subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ $.Release.Namespace }} }
+{{- end }}
+{{- with .Values.cluster.gateways.gatewayRef }}
+{{- if .readAddresses }}
+{{- $gwName := required "cluster.gateways.gatewayRef.readAddresses needs cluster.gateways.gatewayRef.name: the Gateway to read" .name }}
+{{- $gwNS := .namespace | default $.Release.Namespace }}
+---
+# Behind the bank's own Gateway, with readAddresses on (#2173): the
+# operator reads that one Gateway's status.addresses for the edge report
+# (edge.records: aerol). get only, by name, in the Gateway's namespace: no
+# list or watch, so it sees no other Gateway, and none of its routes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $op }}-gateway-addresses
+  namespace: {{ $gwNS }}
+  labels:
+    {{- include "aerolvm.labels" $ | nindent 4 }}
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gateways]
+    resourceNames: [{{ $gwName | quote }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $op }}-gateway-addresses
+  namespace: {{ $gwNS }}
+  labels:
+    {{- include "aerolvm.labels" $ | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }}-gateway-addresses }
+subjects:
+  - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ $.Release.Namespace }} }
+{{- end }}
 {{- end }}
 {{- if eq (include "aerolvm.installMode" .) "pod" }}
 ---
@@ -275,6 +378,11 @@ spec:
             - --sandbox-gateway-policies
             {{- end }}
             {{- end }}
+          {{- with include "aerolvm.remoteProxyEnv" . }}
+          # A remote cell's proxy, for its calls to apiURL and enrollURL.
+          env:
+            {{- . | nindent 12 }}
+          {{- end }}
           ports:
             - { name: webhook, containerPort: 9443 }
             - { name: metrics, containerPort: 8080 }

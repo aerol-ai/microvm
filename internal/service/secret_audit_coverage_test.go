@@ -700,18 +700,21 @@ func TestWriteEventBatchAndPruneLockedIOWave32(t *testing.T) {
 		t.Fatal("read-only append succeeded")
 	}
 
-	denied, err := newFileAuditSink(t.TempDir(), 4)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(denied.Close)
-	if err := os.Chmod(denied.path, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(denied.path, 0o600) })
-	if err := denied.pruneLocked(time.Now().UTC(), "", ""); err == nil {
-		t.Fatal("chmod-000 prune succeeded")
-	}
+	t.Run("a prune of a chmod-000 file fails", func(t *testing.T) {
+		skipIfRoot(t)
+		denied, err := newFileAuditSink(t.TempDir(), 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(denied.Close)
+		if err := os.Chmod(denied.path, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(denied.path, 0o600) })
+		if err := denied.pruneLocked(time.Now().UTC(), "", ""); err == nil {
+			t.Fatal("chmod-000 prune succeeded")
+		}
+	})
 
 	tmpDir, err := newFileAuditSink(t.TempDir(), 4)
 	if err != nil {
@@ -744,18 +747,21 @@ func TestWriteEventBatchAndPruneLockedIOWave32(t *testing.T) {
 
 	// Point spill at a file no writer loop is draining so chmod cannot
 	// race a rename/remove of secrets.spill.jsonl.
-	manualSpill := filepath.Join(t.TempDir(), "manual.spill")
-	if err := os.WriteFile(manualSpill, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(manualSpill, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(manualSpill, 0o600) })
-	detached := &fileAuditSink{spillPath: manualSpill}
-	if err := detached.appendSpill(SecretAuditEvent{EventID: "spill-chmod32"}); err == nil {
-		t.Fatal("chmod-000 spill succeeded")
-	}
+	t.Run("a spill into a chmod-000 file fails", func(t *testing.T) {
+		skipIfRoot(t)
+		manualSpill := filepath.Join(t.TempDir(), "manual.spill")
+		if err := os.WriteFile(manualSpill, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(manualSpill, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(manualSpill, 0o600) })
+		detached := &fileAuditSink{spillPath: manualSpill}
+		if err := detached.appendSpill(SecretAuditEvent{EventID: "spill-chmod32"}); err == nil {
+			t.Fatal("chmod-000 spill succeeded")
+		}
+	})
 
 	block := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(block, []byte("x"), 0o600); err != nil {

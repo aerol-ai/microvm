@@ -51,7 +51,9 @@ func TestNodeSelfCalls(t *testing.T) {
 	t.Cleanup(func() { SetNodeSelfCalls(false, nil) })
 	for _, tc := range []selfCallCase{
 		{"server, a customer route", "POST /v1/sandboxes", "/v1/sandboxes", controlplane.PermSandboxWrite, nil, serverNode, "", http.StatusForbidden, true},
-		{"server, a forward", "POST /v1/sandboxes", "/v1/sandboxes", controlplane.PermSandboxWrite, nil, serverNode, "1", http.StatusNoContent, false},
+		// A forward is not this rule's: on a route its own rule takes too
+		// (node_forwards.go), it goes.
+		{"server, a forward", "GET /v1/sandboxes/{id}", "/v1/sandboxes/sb-1", controlplane.PermSandboxRead, nil, serverNode, "1", http.StatusNoContent, false},
 		{"server, a marker that is not 1", "POST /v1/sandboxes", "/v1/sandboxes", controlplane.PermSandboxWrite, nil, serverNode, "true", http.StatusForbidden, true},
 		{"server, exec", "/v1/sandboxes/{id}/toolbox/{path...}", "/v1/sandboxes/sb-1/toolbox/process/execute", controlplane.PermSandboxExec, nil, serverNode, "", http.StatusForbidden, true},
 		{"server, a facade", "POST /daytona/sandbox", "/daytona/sandbox", controlplane.PermSandboxWrite, nil, serverNode, "", http.StatusForbidden, true},

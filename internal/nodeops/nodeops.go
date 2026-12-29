@@ -87,7 +87,11 @@ type Node struct {
 	NodeID      string
 	NodeRole    string
 	RaftAddress string
-	HealthURL   string
+	// GossipAddress is SB_GOSSIP_ADVERTISE_ADDR as the files set it: a
+	// server's stable name and gossip port, which another server's
+	// recover-quorum --rejoin --peers names (#2469).
+	GossipAddress string
+	HealthURL     string
 }
 
 // ReadNode reads <configDir>/sandboxd.env, then <configDir>/cluster.env, as
@@ -131,6 +135,7 @@ func nodeFromEnv(configDir string, env map[string]string) Node {
 	n.RaftDir = get("SB_RAFT_DATA_DIR", filepath.Join(filepath.Dir(n.StateDB), "raft"))
 	n.KeyRing = get("SB_CREDENTIAL_KEY_RING_PATH", n.KeyFile+".ring")
 	n.RaftAddress = get("SB_RAFT_ADVERTISE_ADDR", get("SB_RAFT_BIND_ADDR", ""))
+	n.GossipAddress = get("SB_GOSSIP_ADVERTISE_ADDR", "")
 	n.ClusterTLSDir = get("SB_CLUSTER_TLS_DIR", "")
 	n.ClusterCADir = get("SB_CLUSTER_CA_DIR", "/etc/sandboxd/cluster-ca")
 	return n

@@ -31,7 +31,9 @@ import (
 //
 // The same calls about this node stay here: draining this node first moves
 // its own WASM sandboxes, and a node's own tools use its node-local token,
-// which no server knows.
+// which no server knows. That token works on this node only (#2406): a
+// call made with it about another node is refused here, with an answer
+// that names the servers (cluster local_tool_forwards.go).
 
 // serverForwarder is a worker's or gateway's way to a server
 // (cluster.Agent.ForwardToServer: pinned to a server's certificate and
@@ -74,10 +76,11 @@ func (h *handlers) identityKeysOnServers(*http.Request) bool {
 }
 
 // sendToServer forwards r, with the caller's own credential, to a server.
-// A call that carries none (a node-local caller's credential is dropped on
-// the way, cluster.StampForward) still goes: the server then sees this node
-// and grants it only what its role needs. A call with no Authorization at
-// all is refused here, never sent as this node.
+// A call made with this node's own token is refused on the way unless the
+// node-forward list takes it (cluster.ForwardToServer, #2406); one it takes
+// goes with that token dropped (cluster.StampForward), and the server sees
+// this node. A call with no Authorization at all is refused here, never
+// sent as this node.
 func (h *handlers) sendToServer(w http.ResponseWriter, r *http.Request, what string) {
 	h.sendToServerWith(w, r, what, false)
 }

@@ -38,7 +38,7 @@ const (
 	StatusFail         Status = "fail"
 	StatusSkip         Status = "skip"         // ran, scenario lacked capabilities
 	StatusPending      Status = "pending"      // no test implemented yet
-	StatusInconclusive Status = "inconclusive" // infra event (spot reclaim), not a verdict
+	StatusInconclusive Status = "inconclusive" // infra event (spot reclaim, or harness.Inconclusive), not a verdict
 	StatusMissing      Status = "missing"      // implemented but no result observed -> treat as fail
 )
 
@@ -140,6 +140,8 @@ func classify(events []testEvent, reg []harness.UseCase, forceInconclusive bool)
 	testOut := map[string][]string{}
 	testInv := map[string][]harness.InvariantResult{}
 	testDetail := map[string][]string{}
+	// A skip that harness.Inconclusive ended: ran, but no verdict.
+	testInconclusive := map[string]string{}
 	for _, ev := range events {
 		if ev.Action != "output" || ev.Test == "" {
 			continue
@@ -155,6 +157,10 @@ func classify(events []testEvent, reg []harness.UseCase, forceInconclusive bool)
 		if d, ok := harness.ParseDetailMarker(ev.Output); ok {
 			testDetail[ev.Test] = append(testDetail[ev.Test], d)
 			continue // nor a measurement
+		}
+		if why, ok := harness.ParseInconclusiveMarker(ev.Output); ok {
+			testInconclusive[ev.Test] = why
+			continue // its skip line carries the same reason
 		}
 		if line := meaningfulLine(ev.Output); line != "" {
 			testOut[ev.Test] = append(testOut[ev.Test], line)
@@ -185,6 +191,9 @@ func classify(events []testEvent, reg []harness.UseCase, forceInconclusive bool)
 		}
 		st := Status(ev.Action) // "pass"|"fail"|"skip" line up with Status values
 		reason := reasonFor(st, testOut[ev.Test])
+		if why := testInconclusive[ev.Test]; st == StatusSkip && why != "" {
+			st, reason = StatusInconclusive, why
+		}
 		for _, id := range ids {
 			if prev, ok := got[id]; ok && prev.st == StatusFail {
 				continue // fail is sticky

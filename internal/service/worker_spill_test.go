@@ -419,7 +419,13 @@ func TestSplitWorkerSpillSurvivesARestartOnANewPort(t *testing.T) {
 		t.Fatalf("spill root %q", root)
 	}
 	// The split launcher makes the worker's folder; the helper hands it over.
-	if err := worker.SharedSpillFolder("sb-alpha", os.Getgid()); err != nil {
+	gid := os.Getgid()
+	if gid == 0 {
+		// Root's own group is one no worker drops to, so the folder is
+		// refused for it. Root reads a folder of any other group (#2383).
+		gid = 1
+	}
+	if err := worker.SharedSpillFolder("sb-alpha", gid); err != nil {
 		t.Fatal(err)
 	}
 	key, err := first.auditIngestSigningKey()

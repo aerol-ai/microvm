@@ -21,6 +21,8 @@ type brakeStubCluster struct {
 	leader   string
 	err      error
 	released []string // "kind|id|name: reason"
+	actors   []cluster.BrakeActor
+	expects  [][]string
 }
 
 func (c *brakeStubCluster) Leader() string {
@@ -34,8 +36,9 @@ func (c *brakeStubCluster) BrakeStatus() cluster.BrakeStatus {
 	return cluster.BrakeStatus{Held: true, Reason: cluster.BrakeReasonUnheard, Link: true, Unheard: 2}
 }
 
-func (c *brakeStubCluster) ReleaseBrake(_ context.Context, by cluster.BrakeActor, reason string) (cluster.BrakeStatus, error) {
+func (c *brakeStubCluster) ReleaseBrake(_ context.Context, by cluster.BrakeActor, reason string, expect []string) (cluster.BrakeStatus, error) {
 	c.released = append(c.released, by.Kind+"|"+by.ID+"|"+by.Name+": "+reason)
+	c.actors, c.expects = append(c.actors, by), append(c.expects, expect)
 	if c.err != nil {
 		return cluster.BrakeStatus{}, c.err
 	}
@@ -77,6 +80,7 @@ func TestClusterBrakeRoutes(t *testing.T) {
 		{name: "release, no name", c: stub(cluster.ErrBrakeActorRequired, ""), method: http.MethodPost, body: `{"reason":"x"}`, want: http.StatusBadRequest},
 		{name: "release, bad body", c: stub(nil, ""), method: http.MethodPost, body: `{"reason":`, want: http.StatusBadRequest},
 		{name: "release, not held", c: stub(cluster.ErrBrakeNotHeld, ""), method: http.MethodPost, body: `{"reason":"x"}`, want: http.StatusConflict},
+		{name: "release, the hold changed", c: stub(fmt.Errorf("%w: held now: w-1, w-2", cluster.ErrBrakeHoldChanged), ""), method: http.MethodPost, body: `{"reason":"x","expect":["w-1"]}`, want: http.StatusConflict},
 		{name: "release, older cluster", c: stub(fmt.Errorf("%w: the mass-death brake", cluster.ErrClusterVersion), ""), method: http.MethodPost, body: `{"reason":"x"}`, want: http.StatusConflict},
 		{name: "release, lost the lead", c: stub(cluster.ErrNotLeader, ""), method: http.MethodPost, body: `{"reason":"x"}`, want: http.StatusServiceUnavailable},
 		{name: "release, other error: the shared mapping", c: stub(errors.New("boom"), ""), method: http.MethodPost, body: `{"reason":"x"}`, want: http.StatusBadRequest},
@@ -172,6 +176,49 @@ func TestClusterBrakeReleaseNeedsAPerson(t *testing.T) {
 			}
 			if rr.Code != http.StatusOK || len(s.released) != 1 || s.released[0] != tc.want+": AZ lost" {
 				t.Fatalf("status %d, released %v, want %q", rr.Code, s.released, tc.want)
+			}
+		})
+	}
+}
+
+// TestClusterBrakeReleaseExpectAndCaller (#2012 items 1 and 4): the body's
+// expect reaches the leader as sent (nil when left out, so an older
+// caller's release is as before), and the caller keeps the node the call
+// came through and, for a team-bound credential, its team.
+func TestClusterBrakeReleaseExpectAndCaller(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		access controlplane.Access
+		expect []string
+		via    string
+		team   string
+	}{
+		{name: "no expect", body: `{"reason":"AZ lost"}`,
+			access: controlplane.Access{Principal: controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_1"}}},
+		{name: "expect, over the link, team token", body: `{"reason":"AZ lost","expect":["w-2","w-1"]}`, expect: []string{"w-2", "w-1"}, via: "gw-1", team: "payments",
+			access: controlplane.Access{Via: "gw-1", Identity: controlplane.Identity{OwnerRef: controlplane.TeamOwnerPrefix + "payments"},
+				Principal: controlplane.Principal{Kind: controlplane.PrincipalToken, ID: "tok_1"}}},
+		{name: "empty expect", body: `{"reason":"AZ lost","expect":[]}`, expect: []string{},
+			access: controlplane.Access{Principal: controlplane.Principal{Kind: controlplane.PrincipalOIDC, ID: "oidc:idp:42"}}},
+		{name: "a fleet ticket names no team", body: `{"reason":"AZ lost"}`, via: "gw-2",
+			access: controlplane.Access{Via: "gw-2", Fleet: true, Principal: controlplane.Principal{Kind: controlplane.PrincipalFleetTicket, ID: "fleet_ticket:0a1b"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &brakeStubCluster{staleReadStubCluster: &staleReadStubCluster{Noop: cluster.NewNoop("srv", "", "")}}
+			h := placementChangesHandlers(t, s)
+			r := httptest.NewRequest(http.MethodPost, PathPrefix+"/cluster/brake/release", strings.NewReader(tc.body))
+			r = r.WithContext(controlplane.ContextWithAccess(r.Context(), tc.access))
+			rr := httptest.NewRecorder()
+			h.clusterBrakeRelease(rr, r)
+			if rr.Code != http.StatusOK || len(s.expects) != 1 {
+				t.Fatalf("status %d, body %s", rr.Code, rr.Body.String())
+			}
+			if got := s.expects[0]; (got == nil) != (tc.expect == nil) || strings.Join(got, ",") != strings.Join(tc.expect, ",") {
+				t.Fatalf("expect = %#v, want %#v", got, tc.expect)
+			}
+			if a := s.actors[0]; a.Via != tc.via || a.Team != tc.team {
+				t.Fatalf("caller = %+v, want via %q team %q", a, tc.via, tc.team)
 			}
 		})
 	}

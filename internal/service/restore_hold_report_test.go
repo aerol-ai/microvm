@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -161,6 +163,44 @@ func TestRestoreHoldReportTick(t *testing.T) {
 	svc.restoreHoldReportTick(cancelled, c, &restoreHoldReporter{}, now)
 	if restoreMetric(restoreHoldReports, "store") != storeFails+1 || len(c.reports()) != 4 {
 		t.Fatal("a failed store read")
+	}
+}
+
+// TestRestoreHoldReportReadsOnlyTheHeldRows (#2213): every tick with a hold
+// open builds the list, so it reads the held sandboxes only, not every row
+// on the node. Here a row made after the reset, so not held, cannot be
+// decoded by a whole-table read (store.List); the list still goes out,
+// with the held row's facts.
+func TestRestoreHoldReportReadsOnlyTheHeldRows(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	svc, st, _ := newServiceRuntimeHarnessAtPath(t, dbPath, &recordingRuntime{})
+	holdAfterReset(t, st, map[string]string{"sb-held": "inc-held"})
+	seedReplayRow(t, st, "sb-later", "inc-later", time.Now())
+	raw, err := sql.Open("sqlite3", dbPath+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	if _, err := raw.ExecContext(ctx, `UPDATE sandboxes SET tags_json = 'not json' WHERE id = 'sb-later'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.List(ctx); err == nil {
+		t.Fatal("precondition: a whole-table read must fail on sb-later")
+	}
+	c := newReportCluster(genB)
+	var rep restoreHoldReporter
+	storeFails := restoreMetric(restoreHoldReports, "store")
+	svc.restoreHoldReportTick(ctx, c, &rep, time.Now())
+	if n := restoreMetric(restoreHoldReports, "store") - storeFails; n != 0 {
+		t.Fatalf("the tick failed %d store reads: it read more than the held rows", n)
+	}
+	sent := c.reports()
+	if len(sent) != 1 || sent[0].Total != 1 || len(sent[0].Rows) != 1 {
+		t.Fatalf("sent %+v", sent)
+	}
+	if r := sent[0].Rows[0]; r.SandboxID != "sb-held" || !r.Running || r.CreatedUnix == 0 {
+		t.Fatalf("row = %+v", r)
 	}
 }
 
