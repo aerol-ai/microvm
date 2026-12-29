@@ -1376,7 +1376,13 @@ log.
    adds an AWS region when its first customer near it signs up. For a data plane on the Aerol name (Phase 6 item 2), it
    also writes that name's records in Aerol's DNS, keeps them on the
    edge address the operator reports, and makes the data plane's
-   acme-dns login. Aerol runs the acme-dns server.
+   acme-dns login. Aerol runs the acme-dns server. It deletes a name's
+   records only when its data plane is deleted, or on an explicit report
+   that removes them. A report that stops, or goes stale, never deletes
+   records: it sets a report-age metric and an alert (E-14). Otherwise a
+   cell or link outage would take the customer's names down, and an old
+   gateway's 404 during an upgrade would idle the operator for an hour,
+   longer than a 15-minute stale rule.
    *Backups* (ER19). Today a backup on Kubernetes is a person's job.
    `sandboxd backup` copies the database consistently while sandboxd
    runs (VACUUM INTO), but copies the Raft files at rest only with
@@ -1430,10 +1436,17 @@ log.
    and the wave script are what protect; the guard protects from its
    first release on. The guard is open source and also protects
    self-hosters running two releases in one cluster.
-3. Issue a one-time enrollment token. The stack trades it for the
-   operator's enrollment credential. The enrollment also carries the CSR
-   for the cell's orchestrator sub-CA, which the customer's root signs
-   (Phase 4h).
+3. Issue a one-time enrollment token. The customer's operator trades it
+   at the enrollment service (`EnrollUrl`, Phase 6 item 1, E-7) for the
+   CSR of the cell's orchestrator sub-CA, which the customer's root signs
+   (Phase 4h), and then for its enrollment credential. Changed 2026-12
+   (E-5): the first trade answer carries the CSR and the state, not the
+   credential. The cell cannot start before the signed sub-CA is back
+   (*Order*, below), and only the cell makes a token's secret
+   (`internal/service/api_tokens.go`). So the credential, and the CA
+   bundle for `apiURL`, are in the answer only from `CellStarting` on.
+   The operator signs the CSR, posts it back, and keeps calling the trade
+   until they appear.
    *Order* (ER19). A cell cannot start before the customer's root signs
    its sub-CA: the cluster id is the hash of that CA
    (`internal/cluster/join_cert.go:115-129`), and external-CA mode cannot
@@ -1449,18 +1462,76 @@ log.
    *The enrollment service, written out* (ER20):
    - *States.* reserved → CSR handed out → signed sub-CA back → cell
      starting → linked. A failure names its state. A reservation unused
-     for 7 days is deleted [estimated].
+     for 7 days is deleted [estimated]. That time counts from the last
+     re-issue, not from the reserve, and a re-issue on an idle
+     reservation not yet swept brings it back (E-10).
+     The service learns Linked from the cell itself (E-6). It reads
+     `GET /v1/cluster/link-status` with a fleet ticket for
+     `cluster.link-status` (item 6). The cell answers from the leader's
+     live view: `linked_gateways` (distinct gateway peers linked now) and
+     `linked_since`. Both reset when a link drops or the leader changes.
+     So the service records Linked durably on its own side the first time
+     it reads `linked_gateways > 0`, and never moves back on a later 0.
+     Metrics are not a source of state: they can be stale or missing, and
+     Linked revokes the token.
    - *Token.* The one-time token stays valid until the cell's first link,
      not its first use, so a stack that fails at minute 20, rolls back
      and runs again needs no one at Aerol. A re-issue still revokes the
-     old one (ER6 item 7). The stack waits up to 30 min for the first
+     old one (ER6 item 7). If the old token was already traded, the
+     re-issue also asks the cell side to revoke on the cell every
+     enrollment credential made for a token that is no longer live. The
+     new token's next trade makes a new credential, and also finishes
+     that rotation if the re-issue could not (E-12, E-15). Before
+     `CellStarting` no credential exists, so there is nothing to revoke.
+     Refused tokens have one limit for the whole service (20 a second, 50
+     at once), because a per-source limit waits for PROXY protocol
+     (E-12). Every call with a known token is counted per token, reason
+     and UTC hour, and only a token's first outcome is also an audit
+     line, so a token that repeats calls for ever cannot grow the audit
+     log without end (E-12). The stack waits up to 30 min for the first
      link [estimated], then fails with the state named.
-   - *Where the sub-CA key lives.* cert-manager makes it in the cell's
-     namespace, as a CA issuer Secret, sealed at rest with Aerol's
-     regional KMS key (EKS secret encryption). Only the CSR leaves. It
-     signs only the cell's orchestrator certificates.
-   - *Limits on the sub-CA.* The CSR asks for path length 0 and a name
-     limit to the cell's names. The preflight checks that the customer's
+   - *Making the credential* (E-5). Only the cell makes a token's
+     secret, so the enrollment service makes the credential on the new
+     cell with fleet tickets for two actions, one per route (the route
+     table allows one action per route):
+     `cluster.enrollment-credential` on `POST /v1/tokens`, which may make
+     an enrollment-role token only, and
+     `cluster.enrollment-credential-revoke` on `DELETE /v1/tokens/{id}`,
+     which may revoke enrollment-role tokens only. The handler checks this
+     again, as it does for `cluster.server-join-token`. The other way, the
+     cell's admin Secret used once at start, is the standing token ER2
+     removed. The service keeps its record of the credential in a Secret,
+     `aerol-fleet-enrollment-credential`, in the cell's namespace, never
+     in its own store. It writes that Secret by compare-and-set on its
+     resourceVersion, and deletes it once the enrollment is Linked (E-15).
+   - *Where the sub-CA key lives.* The cell's operator makes it in the
+     cell's namespace, in the CA Issuer's Secret, on the same code path
+     as the renewal (`operator/internal/controller/subca_renewal.go`),
+     sealed at rest with Aerol's
+     regional KMS key (EKS secret encryption). The operator runs
+     `enrollwire.CheckCSR` on its own CSR before it publishes it. Only
+     the CSR leaves. It signs only the cell's orchestrator certificates,
+     through cert-manager's CA Issuer. Changed 2026-12 (E-17): the plan
+     had cert-manager make the key, but cert-manager's CSR for a CA has
+     no basicConstraints extension, so `CheckCSR` refuses it, and its
+     `Certificate` API has no path length field. `CheckCSR` stays strict,
+     because a customer's issuer may copy what the CSR asks for.
+   - *Limits on the sub-CA.* The CSR asks for path length 0 and an
+     extended key usage of exactly serverAuth and clientAuth, and no name
+     limits. Changed 2026-12 (E-8): the plan asked for a name limit to the
+     cell's names. Go's `crypto/x509` (go1.26.12, `checkChainConstraints`)
+     refuses any URI SAN without a host once any CA above it has a name
+     limit, a DNS-only or IP-only one included. Node certificates carry
+     `node:<name>` and `aerolvm-role:<role>`, and cluster TLS uses the
+     standard check, so a name-limited sub-CA fails every server
+     handshake. The same holds today for an external-CA customer whose
+     root or intermediate has any name limit. The real control is the
+     cell's binding of each enrollment to the sub-CA's public key (SPKI),
+     the role pins (Phase 4h). The contract refuses a CSR that asks for
+     any name limit, and refuses a signed sub-CA, or any CA in its chain
+     or the data-plane CA, that carries one. A follow-up (#2153) moves
+     node identity SANs to URIs with a host, plus a customer-set SAN
+     domain, verifiers first. The preflight checks that the customer's
      root, or its Vault intermediate, can sign a CA with those limits; a
      Vault issuer with its own path length can refuse, and the preflight
      names the fix before install.
@@ -1470,17 +1541,78 @@ log.
      person. The root is the same, so the cluster id does not change. The
      customer-CA expiry alert (Phase 7 item 8) fires at 30 days if the
      renewal has not happened.
+   - *The credential renews itself* (E-16). Every API token expires
+     (`TokenMaxTTL`: 365 days, 90 in enterprise mode), and the fleet
+     manager makes this one for 90 days. After the first link the
+     operator never trades again. Without renewal, joins, rollouts and the
+     sub-CA renewal would stop when the credential ends, months before
+     the sub-CA's own renewal. So the customer's operator renews its own
+     credential on the control cell:
+     - One route, role enrollment only. The new credential has the old
+       one's scope, team, cell and data-plane binding, and a life of at
+       most `TokenMaxTTL`.
+     - Idempotent: while a renewal's new credential is outstanding, the
+       same call returns it, so a retry never makes a second one. The old
+       credential is revoked only after one call with the new one worked.
+     - Every renewal writes an audit record (old id, new id, cell). It
+       goes through the `controlplane` seam, so a managed plane can refuse
+       it (a closed or suspended account). The open-source no-op allows
+       it.
+     - Alerts: the credential's end-time metric; a warning at 1/3 of its
+       life left, a page at 7 days; a condition on the `AerolCluster`
+       (Phase 7 item 8).
+     - Break-glass: a person makes a new credential with a fleet ticket
+       and puts it in the Secret.
+     No person and no Aerol copy of the credential, which is best for a
+     bank, and it makes the sub-CA renewal's "no person" true. The work
+     is microvm#2300: after v0.8.0, and before any design partner's cell
+     has been linked for 90 days.
    - *What the enrollment credential may call.* Certificate join (or the
      lab's token join), desired-version and rollout reads, its own nodes'
-     rollout steps, the sub-CA renewal, and nothing else: never Start,
-     Rollback, placement or admin routes. The route-table test (4d, ER8)
-     has a row for each.
+     rollout steps, the sub-CA renewal, its own renewal, and nothing else:
+     never Start, Rollback, placement or admin routes. The route-table
+     test (4d, ER8) has a row for each. Changed 2026-12 (E-16): "its own
+     renewal" is new, with its own row in that test.
+   - *The cell name's hold* (E-10, E-18). A reservation can end (deleted,
+     or idle past its time) after its CSR was handed out, when the cell's
+     namespace may already exist. Its cell name then stays held until
+     nothing of the cell is left; the leftovers list names the sub-CA
+     pieces. The CSR hand-out is bound to the enrollment, not only the
+     name. A person lifts the hold with `cell release`. It runs the
+     cleanup check with the person's own access, because the fleet
+     manager's role cannot read the sub-CA key Secret, and then asks the
+     fleet manager's pod to lift the hold. `cell create` refuses an
+     `AerolCluster`, or a key Secret, made before the reserve. It asks the
+     pod for the reserve time from the store, so the spec carries no time
+     a person could copy wrong, and it takes the key Secret's age from its
+     namespace. The chart has no field for annotations on the
+     `AerolCluster`, so its id stamp cannot be there from birth, and the
+     operator may publish its CSR before the stamp. So an `AerolCluster`
+     with no stamp yet makes the fleet manager's step wait, and one with
+     another id fails. The wait ends 30 minutes after the `AerolCluster`
+     was made; then the step fails, with a gauge and an alert. Not built
+     yet: a delete with teardown, and offboarding a linked cell.
 4. Regional link endpoint: one NLB per AWS region (TCP 443, TLS passed
    through), an SNI router behind it that picks the cell (an NLB cannot
    route by SNI; see 5.2), plus an optional PrivateLink endpoint service.
    Built by M2: the design partner's gateways need it, and trial cells
    link through it (ER20). Its router must not drop other cells' links
-   when a route changes (Phase 1 item 0, *Router reload*).
+   when a route changes (Phase 1 item 0, *Router reload*). The home
+   region's endpoint has one more SNI route, `enroll.<link domain>`, for
+   the enrollment trade (E-7).
+   *Route sync* (E-13). A separate `aerol-link-agent` runs on each
+   router, fetched from S3 with a pinned SHA-256. It lists the cells'
+   link EndpointSlices in both Kubernetes clusters (the trial and the
+   paid one). The link-endpoint module takes the clusters by name only
+   (`eks_cluster_names`), and the agent asks EKS (DescribeCluster) for
+   each one's endpoint and CA; the routers' role may describe those
+   clusters only. With the CAs in the boot script, three real-size CAs
+   would bring the user data to about 11 KB, near EC2's 16 KB cap. The
+   EKS token sets `X-Amz-Expires` to 60 s, as `aws eks get-token` does.
+   The clusters are listed in parallel, with a 15 s cap each. A move
+   between the clusters keeps one side ready at a time: a cell ready in
+   both stays where it was routed, and a new router routes it nowhere
+   until one side stops being ready.
 5. Standing and enforcement for BYOC (Section 11, Q5): non-payment stops
    new creates; it does not stop or delete sandboxes on the customer's
    machines unless the contract says so. Today's create gate, `Admitter`,
@@ -1511,9 +1643,19 @@ log.
    take-home fence, backups, and a server join token for a new
    orchestrator server (the follow-up to the enrollment credential,
    #1965; until tickets ship, a link cell takes only the admin token, a
-   server certificate or Aerol's operator token for it). Placement
-   deletes, node deletes, token admin and the deny list need the
-   customer's admin. On a remote cell, the upgrade and rollout routes
+   server certificate or Aerol's operator token for it). Changed 2026-12
+   (E-5): the list also has two enrollment-credential actions, one per
+   route: `cluster.enrollment-credential` on `POST /v1/tokens` (an
+   enrollment-role token only) and `cluster.enrollment-credential-revoke`
+   on `DELETE /v1/tokens/{id}` (enrollment-role tokens only); the handler
+   checks the role again (item 3). Changed 2026-12 (E-3, E-6): a ticket
+   may also read, but only on an explicit list of GET routes:
+   `GET /v1/cluster/edge-state` (Phase 6 item 2) and
+   `GET /v1/cluster/link-status` (item 3). A route test checks that
+   every ticket write logs its action, that a ticket GET is on the list,
+   and that the list holds only GETs. Placement deletes, node deletes,
+   other token admin and the deny list need the customer's admin. On a
+   remote cell, the upgrade and rollout routes
    are Aerol's: a fleet ticket or the admin token, never the customer's
    admin (decided 2026-12-24 under the owner's "best for the bank"
    rule). A ticket that names a target (a node id) works only on that
@@ -1522,7 +1664,11 @@ log.
    manager paces Sign calls under the region's KMS ECC quota (1,000 a
    second, shared and adjustable), retries throttled calls with backoff
    and alerts on throttling, so a region-wide action spreads over seconds
-   (ER13). Tests: an
+   (ER13). The pace is a setting of each signing process, so the
+   account's budget is that rate times the processes that sign. An alarm
+   fires at about 80 % of the quota, on the account's AWS/Usage
+   CallCount metric, because only an account-level view sees the quota's
+   other users (E-11). Tests: an
    expired ticket, a ticket for another cell, another action or another
    target, and a replayed ticket are refused; the one route-table test (4d, ER8) fails if an
    admin route has no row, so no route is on neither side.
@@ -1536,9 +1682,19 @@ written out (ER20) add human M / CC M.
 ### Phase 6. Customer onboarding and adoption
 
 1. **EKS stack, managed mode.** New parameters: `EnrollmentToken`
-   (NoEcho), `ControlEndpoint`, optional `PrivateLinkServiceName`,
-   `Domain` (empty: the Aerol name, item 2) and an optional Route 53
-   zone for a customer name (item 2). It creates the data-ring KMS key, the root CA (Phase 4h), the optional VPC endpoint,
+   (NoEcho), `ControlEndpoint`, `EnrollUrl`, optional
+   `PrivateLinkServiceName`, `Domain` and an optional Route 53
+   zone for a customer name (item 2). Changed 2026-12 (E-1): the
+   console's launch link fills `Domain` with the Aerol name
+   `<org>.<region>.<aerol domain>` (item 2), so the customer still does
+   no DNS work for it. An empty `Domain` means no edge and no IAM OIDC
+   provider (item 3): the provider's URL (`https://D`) must be known when
+   the stack is made, and the installer must not get
+   `iam:CreateOpenIDConnectProvider`. Changed 2026-12 (E-7): `EnrollUrl`
+   is one more explicit value (`remote.enrollURL` in the chart), filled
+   by the launch link like the other URL values, and the token is traded
+   there (Phase 5 item 3). Its host is `enroll.<link domain>`, one more
+   SNI route on the home region's link endpoint (Phase 5 item 4). It creates the data-ring KMS key, the root CA (Phase 4h), the optional VPC endpoint,
    and installs the chart in remote mode. `AdminPrincipalArn` stays empty
    by default. A new optional parameter makes the scoped Aerol role (D10);
    it is off unless the customer turns it on.
@@ -1562,11 +1718,16 @@ written out (ER20) add human M / CC M.
    would publish a sandbox name in the public certificate logs. Each
    part plugs in:
    - *The name.* Default, on every cloud: the Aerol name
-     `<org>.<region>.<aerol domain>`. Its records live in Aerol's own DNS
-     (Cloudflare today, `Terraform/dns.tf`): the fleet manager (Phase 5
-     item 2) points `D` and `*.D` at the edge address the operator
-     reports, and updates them when it changes. The customer does no DNS
-     work. Or the customer's own name, at any DNS provider.
+     `<org>.<region>.<aerol domain>`, which the console's launch link puts
+     in the stack's `Domain` parameter (item 1, E-1). Its records live in
+     Aerol's own DNS (Cloudflare today, `Terraform/dns.tf`): the fleet
+     manager (Phase 5 item 2) points `D` and `*.D` at the edge address the
+     operator reports (*The checks*, below), and updates them when it
+     changes. It deletes them only when the data plane is deleted, or on
+     an explicit report that removes them; a report that stops or goes
+     stale sets a report-age metric and an alert, and never deletes
+     records (E-14). The customer does no DNS work. Or the customer's own
+     name, at any DNS provider.
    - *The records, for a customer name.* Manual (default): the install
      prints the two records, and the customer adds them once at any
      provider. Or ExternalDNS: the chart puts the hostname annotation on
@@ -1577,9 +1738,19 @@ written out (ER20) add human M / CC M.
      and renewals need no one.
    - *The certificate.* Aerol name: cert-manager's built-in `acmeDNS`
      solver. Aerol runs an acme-dns server, points `_acme-challenge.D` at
-     it, and gives the data plane, at enrollment, a login that can change
-     only that one TXT record (acme-dns keeps two TXT values, which is
-     what `D` plus `*.D` needs). Customer name: any cert-manager issuer
+     it, and gives the data plane a login that can change only that one
+     TXT record (acme-dns keeps two TXT values, which is what `D` plus
+     `*.D` needs). The login comes in the enrollment trade answer, as one
+     optional field (E-2). The operator writes it to the Secret
+     `aerolvm-acme-dns-login` (keys `username`, `password`, `subdomain`,
+     `fulldomain`) only when the field is present. It is kept only in
+     that Secret: never logged, and never in status, events or
+     conditions. `D` also comes in the trade answer, and the operator
+     refuses a `D` that does not match `edge.domain`. The console sets
+     `edge.acmeDNS.host` through the stack's `AcmeDnsHost` parameter.
+     Until the Secret exists, the operator's `EdgeACMEDNS` condition reads
+     `LoginMissing` and the certificate waits; the next pass (30 s at
+     most) picks it up. Customer name: any cert-manager issuer
      the customer names (`edge.certManager.issuerRef`, which exists):
      ACME DNS-01 through a built-in solver (Route 53, Cloudflare, Azure
      DNS, Google Cloud DNS, Akamai, DigitalOcean, RFC2136, acme-dns) or
@@ -1617,7 +1788,23 @@ written out (ER20) add human M / CC M.
      gateway and raw TCP ports, and sandbox traffic would leave the
      customer's cloud. The operator sets a condition, publishes
      `aerolvm_edge_dns_ok`, and reports the name and its state to Aerol,
-     so the console shows which record to fix. `watchTLSCertificate`
+     so the console shows which record to fix. The report (E-3) holds
+     `D`, the edge load balancer's addresses, the EdgeDNS state and the
+     certificate's expiry. It goes to an internal route on the cell, on
+     change and every 5 minutes, and the cell takes it only from its own
+     data plane. The cell checks that `D` is its recorded domain (the
+     chart value `cluster.orchestrator.controlOnly.edgeDomain`,
+     `SB_CLUSTER_EDGE_DOMAIN` on the cell's servers, set by the fleet
+     manager when it makes the cell) and that each address is public (or
+     a DNS name), caps the size, and rate-limits each cell. With no
+     recorded domain, every report is refused with 409
+     `no_recorded_domain`. The leader keeps the last report in its
+     memory, stamped with its Raft term, not in the store or the FSM.
+     After a leader change, or a restart of a 1-server cell, there is none
+     until the next report (5 minutes at most), and the fleet manager
+     reads "no report" as unknown, never as "remove the records". Fleet
+     tickets read it on `GET /v1/cluster/edge-state` (Phase 5 item 6);
+     the cell's admins may read it too. `watchTLSCertificate`
      (`pkg/daemon/tls_cert_watch.go:24`), which already reloads the
      certificate, also publishes `aerolvm_edge_cert_not_after_unix`, in
      the shape of `aerolvm_cluster_mtls_cert_not_after_unix`
@@ -1640,7 +1827,7 @@ written out (ER20) add human M / CC M.
    on the Aerol name and once on a customer name with manual records.
 3. **Cloud identity.** The issuer URL is the gateway's hostname. The stack
    can create the IAM OIDC provider (today neither the stack nor Terraform
-   does).
+   does). It makes one only when `Domain` is set (item 1, E-1).
 4. **SDKs.** No change: the customer sets the API URL to their gateway.
    Multi-region customers get a cell federation across their own data
    planes.
@@ -1650,7 +1837,8 @@ written out (ER20) add human M / CC M.
    default install (privileged worker pods) or pod mode for clusters
    that allow no privileged pod, with fewer features
    (`charts/aerolvm/values.yaml`, `install`). Add the remote-orchestrator
-   values (Phase 2 item 4) and an `enrollmentToken` value; a preflight
+   values (Phase 2 item 4), an `enrollmentToken` value and
+   `remote.enrollURL`, where the token is traded (item 1, E-7); a preflight
    check that says before install whether the cluster can run workers
    (privileged pods allowed, or a RuntimeClass for pod mode; the
    runtimes asked for; outbound 443 to the link endpoint from gateway
@@ -1801,9 +1989,19 @@ written out (ER20) add human M / CC M.
      The script pauses creates, takes a final backup with the cell
      stopped, restores it into a paid Kubernetes cluster under its own
      operator (the M2 restore path, Phase 5 item 2), raises it to 3 pods
-     and switches the link route. Nothing was lost, so the generation
-     stays the same. Creates get 503 for those minutes; running sandboxes
-     keep running (5.5), and the customer changes nothing.
+     and switches the link route, keeping one side ready at a time (Phase
+     5 item 4, *Route sync*, E-13). Changed 2026-12 (E-4): the move gets
+     a new cell generation. It uses the one restore path (Phase 7 item 6,
+     `sandboxd restore --bootstrap`), which restores one server as the
+     only voter, and a single-voter restore always writes the generation
+     marker (`internal/cluster/cell_generation_marker.go`). Nothing was
+     lost, so the new generation costs one put-back pass (Phase 3 item 7)
+     and nothing more: gateways reload their copies, the holds are
+     cleared, and no sandbox stops. One path fails safe. A "keep the
+     generation" switch could be set by mistake after a real step back in
+     time, and then nothing would reset. Creates get 503 for those
+     minutes; running sandboxes keep running (5.5), and the customer
+     changes nothing.
    - *Cost* [estimated, rough AWS list prices]: about $6-10 per active
      trial a month, against about $38 for one pod at the chart's size
      and about $430 with an io2 log disk. With 20,000 sign-ups a year and
@@ -1812,7 +2010,8 @@ written out (ER20) add human M / CC M.
    - *Tests.* The size-rule table test accepts 1 only for a trial and 3
      or 5 as today; the trial profile has no log disk; a create past the
      cap and a worker past the cap are refused with the cap named; trial
-     to paid (moved out, then 1 to 3, same generation, no sandbox lost);
+     to paid (moved out, then 1 to 3, a new generation, the put-back
+     finds nothing to change, no sandbox lost; E-4);
      a pod-mode recreate create on a 1-pod cell is refused; a trial that
      ends is paused, its sandboxes stay reachable and deletable, and it is
      deleted after the wait; a lost machine's pods restart in its zone;
@@ -1901,6 +2100,44 @@ item 2 (ER15) add human M / CC S. Items 5-7 add human M / CC M.
    customer turned it on. M2: the rule and the refusal. M3: console
    prompts and the D10 path. Test: a rollout past the line is refused
    with the command named; after the chart upgrade it starts.
+   *The first cell upgrade, as built* (E-19). Changed 2026-12 (E-19):
+   the fleet manager's first upgrade step does one cell at a time: the
+   cell's servers first, then its data plane inside a window. Version
+   pins, approval, notice, rings (R3), a customer-set window and a
+   pre-scope fallback are not built yet; they stay planned as above
+   (R1, R3). The step:
+   - records the upgrade only after the chart is pulled, its signature
+     checked and the chart rendered. An unverified chart records
+     nothing. The check runs in the process (sigstore-go and oras-go),
+     not with the cosign binary or `helm --verify`, because releases are
+     signed with cosign keyless (no .prov file, no GPG key). The tag is
+     read once. The Sigstore bundle attached to it must verify for that
+     manifest digest, with the identity pinned to the tag
+     (`release.yml@refs/tags/v<version>`) and GitHub's issuer, an SCT, a
+     transparency-log entry and a signed timestamp. Then the chart layer
+     is fetched by digest, and Helm gets that file. Making a cell uses
+     the same check. The build-provenance attestation is not checked.
+   - treats an upgrade to a target the cell already runs as a repeat: it
+     answers with the done upgrade, or refuses when none is recorded, so
+     a repeat adds no second rollout.
+   - sends every data-plane apply, the first and each retry, only inside
+     the window, and only when the `AerolCluster`'s `status.rollout` is
+     the servers' rollout finalized, or another target's finalized one.
+     A live rollout of the target is adopted. A stopped, failed,
+     rolling-back or rolled-back one fails the upgrade and is never
+     restaged. The status can lag the leader by about 30 s; a cell-side
+     guard ("a fleet apply never restages") would close that gap.
+   - treats the operator skew refusal (above) and a rollout conflict as
+     "refused", not failed: a gauge, an alert after 1 h, and a retry
+     every 30 minutes inside the window. The fix is on the customer's
+     side (their operator chart), so a failure would need a person.
+     Server errors and network errors are retried after 5 minutes and
+     logged; the audit log keeps the outcomes.
+   - is done when the data-plane rollout is finalized. The cell's leader
+     finalizes it by itself (no hold set); the fleet manager never
+     finalizes.
+   Not built yet either: the release writing `upgrade_from_min` into the
+   chart default (microvm#2343, after v0.8.0).
 2. **Metering** (G11, Q4). Bill each sandbox for its CPU, memory and
    running time. The worker already emits these as usage samples:
    `uptime`, `cpu_reserved` (vCPU-seconds), `mem_reserved`
@@ -2027,11 +2264,13 @@ item 2 (ER15) add human M / CC S. Items 5-7 add human M / CC M.
    outbox depth, token and sign-in signature refusals, customer-CA
    certificate expiry, edge certificate expiry and edge DNS state
    (`aerolvm_edge_cert_not_after_unix`, `aerolvm_edge_dns_ok`, ER15),
-   version-pin expiry (R1). Customer side, this repo:
+   version-pin expiry (R1), the enrollment credential's end time (Phase 5
+   item 3, E-16). Customer side, this repo:
    Prometheus rules in `setup/prometheus/` (link down, cut-off on, budget
    under 20 %, brake held, outbox near its cap, any signature refusal,
    certificate or pin expiry under 14 days, edge DNS not on the edge
-   for 15 minutes) with their tests
+   for 15 minutes, the enrollment credential with 1/3 of its life left
+   as a warning and 7 days left as a page) with their tests
    (`setup/prometheus/alerts_test.go`), one "data plane" Grafana
    dashboard in `setup/grafana/` checked by
    `setup/grafana/dashboard_metrics_test.go`, and one runbook line per
@@ -3896,7 +4135,7 @@ CODE PATHS (planned)                                   USER FLOWS (planned)
 [+] [★★★ PLANNED] delete records kept until the owner confirms: a worker cut off 2 h destroys what was deleted, past the cap; unplaced keep and delete (P3.7, ER20)
 [+] [★★★ PLANNED] signed hold: an expired hold and a fast clock fall back to the binding read (P1.7, ER20)
 [+] [★★★ PLANNED] rollout skew: a rollout past the line is refused with the command named; Start and Rollback refused from the enrollment credential (P7.1, ER20)
-[+] [★★★ PLANNED] backup holds the recovery files; scripted restore with a new generation; trial move keeps the generation (P5.2, P6.6, ER20)
+[+] [★★★ PLANNED] backup holds the recovery files; scripted restore with a new generation; a trial move also gets a new generation, and its put-back finds nothing to change (P5.2, P6.6, ER20, E-4)
 [+] [★★★ PLANNED] CRD release annotation: an older or unmarked CRD never replaces a newer one (P5.2, ER20)
 [+] [★★★ PLANNED] enrollment: the token survives a stack retry; sub-CA renewal with no person; refused routes for the enrollment credential (P5.3, ER20)
 [+] [★★★ PLANNED] trial end: creates paused and named, sandboxes reachable and deletable, deleted after the wait (P6.6, ER20)
@@ -4038,7 +4277,7 @@ the register op's file (its seven branches) and the route table's file
 | Operator skew (ER20) | the customer has not upgraded the chart | skew test (Phase 7 item 1) | the rollout waits; the command is named | the upgrade waits for the customer |
 | Router reload (ER20) | a cell is added or removed | spike test (Phase 1 item 0) | reload-free routes or batched changes | nothing if the spike passes |
 | Pod mode, long cut (ER20) | a cut longer than the lease | lab test (Phase 6 item 5) | stated; refused on a 1-pod cell | an HA sandbox starts again fresh |
-| Trial end and move (ER20) | the trial ends, or the customer pays | trial tests (Phase 6 item 6) | pause, wait, delete; or move with the same generation | a named error on create; 503 for minutes during a move |
+| Trial end and move (ER20) | the trial ends, or the customer pays | trial tests (Phase 6 item 6) | pause, wait, delete; or move with a new generation and a put-back that changes nothing (E-4) | a named error on create; 503 for minutes during a move |
 
 Critical gaps: 0. No path lacks both a test and error handling while failing silently.
 
@@ -4261,19 +4500,19 @@ CEO task T16 ("settle the 18 open items") is done by this review.
 - [ ] **E38 (P2, human: ~1w / CC: ~4h)** — backups — Restore by script at M2: the backup copies `<raft>/recovery`; the operator's bootstrap-from-backup path moves from M3; restore runs recover-quorum with a new generation; a lost zone restores a few cells at a time (ER20, finding N8)
   - Surfaced by: second outside review after ER19 (owner instruction)
   - Files: cmd/sandboxd/ops.go, internal/cluster/recovery_store.go, operator/internal/controller/cluster_controller.go
-  - Verify: the monthly drill runs by script; a restored cell has every recovery payload; a trial move keeps its generation
+  - Verify: the monthly drill runs by script; a restored cell has every recovery payload; a trial move gets a new generation and loses no sandbox (E-4)
 - [ ] **E39 (P2, human: ~1w / CC: ~4h)** — ownership — Delete records kept until the owner confirms (a version-gated confirm op, outside the grace and the cap, safety cap with alert); `aerolvm unplaced list|keep|delete` on a customer-admin route (ER20, finding N9)
   - Surfaced by: second outside review after ER19 (owner instruction)
   - Files: internal/cluster/fsm.go (records, confirm op), internal/service/cluster_ownership.go, cmd/aerolvm/ (new command next to nodes.go), pkg/api/ (admin route and its route-table row)
   - Verify: a worker cut off 2 hours on a cell past the record cap destroys the sandboxes deleted meanwhile; keep registers and delete destroys; a fleet ticket is refused on the route; replay test
-- [ ] **E40 (P2, human: ~1w / CC: ~4h)** — enrollment — The enrollment service written out: states, a token valid until the first link, a 30 min stack wait, the sub-CA key in the cell's namespace, path length 0 and name limits, a 1-year sub-CA renewed at 60 days with no person, and the enrollment credential's allowed routes (ER20, finding N11)
+- [ ] **E40 (P2, human: ~1w / CC: ~4h)** — enrollment — The enrollment service written out: states, a token valid until the first link, a 30 min stack wait, the sub-CA key made by the cell's operator in the cell's namespace (E-17), path length 0 and no name limits (E-8), a 1-year sub-CA renewed at 60 days with no person, the enrollment credential's allowed routes, and the credential's own renewal (E-16) (ER20, finding N11)
   - Surfaced by: second outside review after ER19 (owner instruction)
-  - Files: aerol-ai/microvm-billing (private); operator/internal/controller/ (renewal job), cmd/aerolvm/k8s.go (preflight for CA limits), packaging/eks/aerolvm-eks.yaml (wait)
-  - Verify: a stack that rolls back and runs again enrolls with the same token; a renewal happens with no person and the cluster id stays; a Vault issuer that cannot sign the limits fails the preflight with the fix named
+  - Files: aerol-ai/microvm-billing (private); operator/internal/controller/ (the first sub-CA key and CSR, and the renewal job; E-17), cmd/aerolvm/k8s.go (preflight for CA limits), packaging/eks/aerolvm-eks.yaml (wait)
+  - Verify: a stack that rolls back and runs again enrolls with the same token; a renewal happens with no person and the cluster id stays; a Vault issuer that cannot sign the limits fails the preflight with the fix named; a CSR that asks for a name limit, or a sub-CA chain that carries one, is refused (E-8); a retried credential renewal returns the same new credential, and the old one is revoked only after the new one worked (E-16)
 - [ ] **E41 (P2, human: ~1w / CC: ~4h)** — trials — Trial end with a 7-day wait on the pause switch; the trial-to-paid move out of the trial cluster; free room for one machine in each zone; a cert-manager CA by default for trials (ER20, findings N12, N15, N16, N20)
   - Surfaced by: second outside review after ER19 (owner instruction)
   - Files: scripts in aerol-ai/microvm-billing (private), packaging/eks/aerolvm-eks.yaml (trial CA default), integration-tests/byoc-lab/
-  - Verify: an ended trial is paused, its sandboxes stay reachable and deletable, and it is deleted after the wait; a moved trial keeps its sandboxes and generation; a lost machine's pods restart in its zone
+  - Verify: an ended trial is paused, its sandboxes stay reachable and deletable, and it is deleted after the wait; a moved trial keeps its sandboxes and gets a new generation (E-4); a lost machine's pods restart in its zone
 - [ ] **E42 (P2, human: ~3d / CC: ~2h)** — live — One two-account EKS run as an M2 exit, before the design partner; it costs money and runs only with the owner's go-ahead (ER20, finding N18)
   - Surfaced by: second outside review after ER19 (owner instruction)
   - Files: integration-tests/suite/ (new scenario)
@@ -5347,6 +5586,43 @@ History: replaces D3's "region nearest the data plane"; moves item 7 out
 of M1.
 
 Approval readiness: PASS (2026-12-19, engineering review; re-checked 2026-12-20 for ER15, 2026-12-21 for ER16 and ER17, 2026-12-22 for ER18, ER19 and ER20, and 2026-12-23 for ER21). Rows checked, each applied only to its answer's scope: scope D19 (original arrangement); ER1 (D20), ER2 (D21, re-asked as D22, same answer), ER3 (D23), ER4 (D24), ER5 (D25), ER6 (D26), ER7 (D27), ER8 (D28), ER9 (D29), ER10 (D30), ER11 (D31), ER12 (D32), ER13 (D33), ER14 (owner instruction after the review: "fix the registry gap in the plan itsef"), ER15 (owner instruction after the review: "it should be built in such that way this part could be plugged with any tech"), ER16 (owner instruction after the review: "yes add both to the plan and the artifact"), ER17 (owner instruction after the review: "yes do it"), ER18 (owner instruction after the review: "yes add both and push to #1900"), ER19 (owner instruction after an outside review: "yes add ER19 fixes and push to #1900"), ER20 (owner instruction after a second outside review: "fix all of these"), ER21 (owner answer to the spike question: "Same region rule (Recommended)"). Carried without a new question, each citing what it follows from: the register op as one decision function with table tests (CEO-D7 proof); the flat-cluster regression contract (D11, Section 6 header); the key-rotation row in the `Verify` test (ER1 proof); the client-cache and boot-path notes (ER7, CLAUDE.md rule 2); the KMS algorithm (ER2, ER6 item 10); stale-text corrections after ER7 (diagram line, G3 row, 5.1 label). No declined, deferred or unanswered change is in accepted work. TODO choices: none proposed (nothing was deferred).
+
+## Corrections found while building (E-1 to E-19)
+
+Building M2 showed 19 places where the plan said something the code
+does differently, or said nothing. The owner agreed on 2026-12-29 to
+fold them in for review. Where a correction changes an approved
+decision, the text says "Changed 2026-12 (E-n)" at that spot and keeps
+the decision's ID.
+
+| E-n | What changed | Why | Where in the plan |
+|---|---|---|---|
+| E-1 | The console's launch link fills `Domain` with the Aerol name. An empty `Domain` means no edge and no IAM OIDC provider. | The provider's URL (`https://D`) must be known when the stack is made, and the installer must not get `iam:CreateOpenIDConnectProvider`. | Phase 6 items 1, 2 (*The name*) and 3 |
+| E-2 | The acme-dns login comes in the enrollment trade answer, as one optional field, and is kept only in the Secret `aerolvm-acme-dns-login`. `D` comes there too. | The plan named no channel. | Phase 6 item 2 (*The certificate*) |
+| E-3 | The edge state report: what it holds, every 5 minutes and on change, the cell's checks, kept in the leader's memory, "no report" read as unknown. Fleet tickets read it on `GET /v1/cluster/edge-state`. | The plan named no path. | Phase 6 item 2 (*The checks*), Phase 5 item 6 |
+| E-4 | A trial moved to a paid cluster gets a new cell generation; its put-back finds nothing to change. | It uses the one restore path, and a single-voter restore always writes the generation marker. A "keep the generation" switch could hide a real step back in time. | Phase 6 item 6 (*Trial to paid*, *Tests*), 13.6 test list, 13.12 row, tasks E38 and E41 |
+| E-5 | The first trade answer carries the CSR and the state; the credential comes only from `CellStarting` on. Two new fleet-ticket actions make and revoke enrollment-role tokens only. | Only the cell makes a token's secret, and the cell cannot start before its sub-CA is signed. Using the cell's admin Secret would bring back the standing token ER2 removed. | Phase 5 item 3 (opening, *Making the credential*), Phase 5 item 6 |
+| E-6 | The enrollment service learns Linked from `GET /v1/cluster/link-status` with a ticket, and records it on its own side. Tickets may read only on an explicit list of GET routes. | Metrics can be stale or missing, and Linked revokes the token. | Phase 5 item 3 (*States*), Phase 5 item 6 |
+| E-7 | A new value, `EnrollUrl` in the stack and `remote.enrollURL` in the chart, says where the token is traded: `enroll.<link domain>`, one more SNI route. | The plan named no place for the trade. | Phase 6 items 1 and 5, Phase 5 items 3 and 4 |
+| E-8 | The orchestrator sub-CA has no name limits: path length 0 and an EKU of exactly serverAuth and clientAuth. Any name limit in the chain is refused. | Go's `crypto/x509` refuses node certificates' host-less URI SANs under any name-limited CA, so every server handshake would fail. The role pins are the real control. Follow-up: #2153. | Phase 5 item 3 (*Limits on the sub-CA*), task E40 |
+| E-9 | No plan text. The enrollment database's backup (VACUUM INTO every 15 minutes to a versioned S3 bucket, with a restore test) is its own build step after the store, and no hosted enrollment service runs before it. | Keeps each change small enough to review. Phase 5 names no PRs, so this is build order only. | none |
+| E-10 | A reservation's idle time counts from the last re-issue, and a re-issue brings back an idle reservation not yet swept. A cell name stays held while its namespace may exist (E-18). Two private build notes (a cgo image build; the rotate result read from the tokens table) stay out of the plan. | Review follow-ups on the enrollment store. | Phase 5 item 3 (*States*, *The cell name's hold*) |
+| E-11 | The KMS signer's rate is a setting per process, and an alarm fires at about 80 % of the KMS quota. Two private notes for E-9's backup (a last-success alert; a bucket role with no version delete, maybe S3 Object Lock) stay out of the plan. | The account's budget is the rate times the processes that sign, and only an account-level view sees the quota's other users. | Phase 5 item 6 |
+| E-12 | A re-issue of a traded token also replaces its credential (finished by E-15). Refused tokens have one service-wide limit. Repeat calls are counted, not logged each time. | The per-source limit waits for PROXY protocol, and a token can repeat calls for ever. | Phase 5 item 3 (*Token*) |
+| E-13 | Route sync: an `aerol-link-agent` on each router reads each EKS cluster's endpoint and CA by name. A move between clusters keeps one side ready at a time. | CAs in the boot script would bring the user data near EC2's 16 KB cap. | Phase 5 item 4 (*Route sync*), Phase 6 item 6 (*Trial to paid*) |
+| E-14 | Aerol-name records are deleted only when the data plane is deleted, or on an explicit report. A report that stops sets a metric and an alert. | An outage, or an old gateway's 404 during an upgrade, must not take the customer's names down. | Phase 5 item 2, Phase 6 item 2 (*The name*) |
+| E-15 | A re-issue asks the cell side to revoke the old credentials, and the new token's next trade finishes the rotation. The credential's record is a Secret in the cell's namespace, deleted once Linked. | Finishes the rotation E-12 left to the cell steps. | Phase 5 item 3 (*Token*, *Making the credential*) |
+| E-16 | The enrollment credential renews itself on the control cell: one route, idempotent, audited through the `controlplane` seam, with alerts and a break-glass path. | Every token expires (90 days here). Without renewal, joins, rollouts and the sub-CA renewal would stop. Work: microvm#2300. | Phase 5 item 3 (*The credential renews itself*, allowed calls), Phase 7 item 8, task E40 |
+| E-17 | The cell's operator, not cert-manager, makes the first sub-CA key and CSR, on the renewal's code path, and checks the CSR with `enrollwire.CheckCSR` before it publishes it. | cert-manager's CSR for a CA has no basicConstraints and no path length, so the strict check refuses it. Work: microvm#2305. | Phase 5 item 3 (*Where the sub-CA key lives*), task E40 |
+| E-18 | The cell name's hold: `cell release` runs the cleanup check with the person's access; `cell create` refuses objects made before the reserve; an `AerolCluster` with no stamp waits at most 30 minutes. | The fleet manager's role cannot read the sub-CA key Secret, and the chart cannot set the stamp at birth. | Phase 5 item 3 (*The cell name's hold*) |
+| E-19 | The first cell upgrade: the servers, then the data plane inside a window. The chart's signature is checked in process before anything is recorded. Skew and rollout conflicts are "refused" and tried again. Done means the data-plane rollout is finalized. | What the first build does. Pins, approval, notice, rings and a customer-set window are not built yet and stay planned. | Phase 7 item 1 (*The first cell upgrade, as built*) |
+
+Entries that change an approved decision: E-1 (ER15, an empty
+`Domain`), E-3 and E-6 (ER2, ticket reads on a list), E-4 (ER20, the
+trial move), E-5 (ER2's route list and ER20's trade), E-7 (Phase 6 item
+1's parameters), E-8 (ER20, name limits), E-16 (ER20, the credential's
+allowed calls), E-17 (ER20, who makes the sub-CA key) and E-19 (R1 and
+R3, Phase 7 item 1).
 
 ## GSTACK REVIEW REPORT
 
