@@ -39,10 +39,12 @@ test:
 	$(GO) test ./...
 
 # Operator-runnable ACME end-to-end test. Requires a local Docker daemon;
-# pulls Pebble + localstack images and builds Caddy (scripts/build-caddy.sh) on first run.
-# Not wired into CI — gated by the e2e build tag.
+# pulls Pebble + localstack images (when missing) and builds Caddy
+# (scripts/build-caddy.sh) on first run. The first pull of localstack alone
+# can take minutes, hence the timeout. Also runs the Docker fixture's own
+# tests, which need no Docker. Not wired into CI — gated by the e2e build tag.
 test-acme-e2e:
-	$(GO) test -tags=e2e -count=1 -timeout=10m ./internal/service -run TestACME
+	$(GO) test -tags=e2e -count=1 -timeout=30m ./internal/service/testfixtures/dockerfx ./internal/service -run 'TestEnsureImage|TestACME'
 
 # Operator-runnable reproduction of new connections dropped by Caddy config
 # reloads under sandbox churn, and the gate that the static routes of
