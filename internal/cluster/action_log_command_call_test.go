@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"testing"
 	"time"
@@ -133,7 +134,7 @@ func TestCommandsCarryTheirCall(t *testing.T) {
 	server := w
 	server.Role = config.NodeRoleServer
 	fsm := &placementFSM{rollout: &RolloutRecord{ID: "r-1", Direction: upgradewire.DirectionUpgrade, Call: &RolloutCall{ID: "call-rollout", Route: "POST /v1/cluster/upgrade"}}}
-	c := &Cluster{nodeID: "s-1", internalClient: internalClient, gossip: &gossipNode{memberIndex: index}, fsm: fsm}
+	c := &Cluster{nodeID: "s-1", internalClient: internalClient, gossip: &gossipNode{memberIndex: index}, fsm: fsm, logger: slog.New(slog.DiscardHandler)}
 	call := func(id string) context.Context {
 		return ContextWithActionLogCall(context.Background(), &ActionLogCall{ID: id, Target: "w-1"})
 	}
@@ -170,6 +171,20 @@ func TestCommandsCarryTheirCall(t *testing.T) {
 			_, err := clusterNodeClient{c: c}.Step(bg, w, UpgradeStepRequest{RolloutID: "r-0", Step: UpgradeStepStage})
 			return err
 		}, PublicNodesPath + "w-1" + NodeUpgradeStepSuffix, ""},
+		// R2b: the two move actions sent on their own time after a failed
+		// snapshot move keep the pass's call, even once the pass has ended.
+		{"the drop of a failed move's copy", func() error {
+			ended, cancel := context.WithCancel(call("call-evacuate"))
+			cancel()
+			c.dropMovedCopy(ended, w, Placement{SandboxID: "sb-1"})
+			return nil
+		}, PublicNodesPath + "w-1" + MoveSuffix, "call-evacuate w-1"},
+		{"the source's resume after a failed move", func() error {
+			ended, cancel := context.WithCancel(call("call-evacuate"))
+			cancel()
+			_ = c.resumeSource(ended, w, Placement{SandboxID: "sb-1"}, "token-1", errors.New("swap failed"))
+			return nil
+		}, PublicNodesPath + "w-1" + MoveSuffix, "call-evacuate w-1"},
 		{"a move with no call", func() error {
 			_, err := c.moveCall(bg, w, MoveAction{Action: "notice", IDs: []string{"sb-1"}})
 			return err

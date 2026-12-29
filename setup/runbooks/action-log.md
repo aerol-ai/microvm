@@ -128,6 +128,12 @@ A file that names another number is ignored and logged.
   not move.
 - **The gateway's log.** "action-log export: pass failed" says what
   failed. It is logged once for each new error, not on every pass.
+- **Each node's record of the cell's commands** (on every worker and
+  gateway). `aerolvm_action_log_commands_recorded_total` counts the
+  commands the cell sent the node. `aerolvm_action_log_commands_pending`
+  is how many wait to be checked. It stays small: a command is checked 5
+  minutes after it came. `aerolvm_action_log_commands_unlogged_total`
+  stays at 0.
 
 ## Outbox filling (`SandboxdActionLogOutboxFilling`)
 
@@ -287,3 +293,70 @@ export: pass failed" or "holding the confirm":
 
 Other gateways may still export. When none does, `SandboxdActionLogOutboxFilling`
 fires.
+
+## Command unlogged (`SandboxdActionLogCommandUnlogged`)
+
+**What it means.** The cell made one of your nodes run a command, and
+Aerol's action log does not show it. The cell sends a worker or gateway
+four kinds of command: an evacuate's moves, an upgrade's step and
+pre-step, and a restore-hold keep or delete. Each one names the admin
+call it belongs to, by its call id.
+
+Each node keeps its own record of every command the cell's servers sent
+it. Five minutes later it asks a gateway: does an event in the log carry
+this call id, from a call that makes this kind of command? A gateway
+knows the call id and the route of each event it exported. The calls
+that make each command:
+
+| Command | Made by |
+| --- | --- |
+| upgrade step | start, stop, resume, roll back or finish a rollout |
+| move | evacuate the node |
+| upgrade pre-step | the node's upgrade-prepare call |
+| restore-hold | keep or delete an unplaced sandbox |
+
+So a call id copied from some other logged call does not pass. The alert
+fires when:
+
+- the gateway holds every event from well before the command (an hour
+  before; a week before for an upgrade step) to 2 minutes after it, and
+  none carries the call id from a call of the right kind; or
+- the command named no call id, though every server of the cell sends
+  one.
+
+A node takes the call id only from a command sent with a server's
+certificate. A command from any other node counts as one with no call
+id, so it fires the alert. The check does not compare
+times: a command's event can be days older than the command (a long
+rollout).
+
+The cell writes the log itself, so a changed cell could leave an event
+out. This check is how you find out.
+
+**What to do.**
+
+1. Treat it as a security incident until you know why. The cell did
+   something on your node that it did not log.
+2. The node's log line "its action log does not show" has the route, the
+   path, the call id and the time the node got the command.
+3. Look for the call id in the export (`event.call_id`). If the node's
+   log line also names `event_route`, an event has the call id but comes
+   from a call that does not make this command: treat that as a forged
+   call id. If an event of the right kind has it, the gateway missed it:
+   report it to Aerol as a bug. If no event has it, ask Aerol what the
+   command was and who sent it.
+4. Check `SandboxdActionLogGap`. A gap can hide the event, and then this
+   check cannot tell.
+
+**One false alarm to know.** A rollout started before every server ran
+v0.8.0 has no call id. If nobody paused, resumed or rolled it back since,
+its upgrade steps come with no call id, and each one fires this alert.
+Pause and resume the rollout: from then on its steps carry the resume's
+call id.
+
+**What the check needs.** At least one gateway with an audit export. With
+none, no gateway can answer, and a command waits. After 30 days it counts
+as unverified (`aerolvm_action_log_commands_unverified_total`), not as
+unlogged. With an S3 or file export, a gateway reads back the events
+another gateway exported first. With a webhook or a bus it cannot, so it
+answers "missing" less often, and more commands wait.

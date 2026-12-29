@@ -2871,3 +2871,21 @@ groups:
           summary: "a gateway has not copied Aerol's action log for 20 minutes"
           description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) runs the action-log exporter but has not finished a pass for 20 minutes, while its link to the cell is up. Its pull, a write to the audit export, its cursor file or its confirm keeps failing: its log line 'action-log export: pass failed' says which. Or it holds its confirm after a chain break (SandboxdActionLogChainBreak): a held gateway never finishes a pass until a person releases it. Other gateways may still export; SandboxdActionLogOutboxFilling fires when none does."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-stalled-sandboxdactionlogexportstalled"
+      # A customer node ran a command from the cell whose admin call no
+      # action-log event carries (internal/actionlogmatch): a gateway that
+      # holds every event from well before the command to after it found
+      # none, or the command named no call though every server sends one.
+      # Per node: each counts the commands it ran.
+      - alert: SandboxdActionLogCommandUnlogged
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_commands_unlogged_total[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_commands_unlogged_total > 0 unless max_over_time(aerolvm_action_log_commands_unlogged_total[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: critical
+          component: action-log
+        annotations:
+          summary: "the cell ran a command on a customer node that Aerol's action log does not show"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) ran a command from the cell (an evacuate's move, an upgrade step or pre-step, or a restore-hold keep or delete) whose admin call is in no action-log event of a call that makes that command. The node's log line 'its action log does not show' names the route, the path, the call id and the time. Treat it as a security incident until you know why: the cell did something it did not log."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unlogged-sandboxdactionlogcommandunlogged"

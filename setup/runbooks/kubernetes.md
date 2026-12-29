@@ -2296,6 +2296,13 @@ A gateway pod has not copied the action log for 20 minutes. Its
 `instance` is the pod's address. See
 [the runbook](action-log.md#export-stalled-sandboxdactionlogexportstalled).
 
+## SandboxdActionLogCommandUnlogged
+
+A worker or gateway pod ran a command from the cell that no action-log
+event shows. Its `instance` is the pod's address; the pod's log has the
+details. See
+[the runbook](action-log.md#command-unlogged-sandboxdactionlogcommandunlogged).
+
 ## Data plane (BYOC) runbooks
 
 This part is for an install with `cluster.orchestrator.remote`: your

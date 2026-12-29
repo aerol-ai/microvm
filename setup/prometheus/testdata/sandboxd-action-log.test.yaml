@@ -471,3 +471,50 @@ tests:
       - eval_time: 55m
         alertname: SandboxdActionLogChainBreak
         exp_alerts: []
+
+  # Commands no event shows (R2b). w1 counts one at 21m: a page for w1,
+  # which clears after 10 minutes. w2 counts one before its first scrape
+  # (at 30m): a page. w3 restarts and its count drops to 0: no page. w4
+  # counted one long ago and misses three scrapes from 21m: no page when
+  # they come back.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_commands_unlogged_total{instance="w1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x20 1x30'
+      - series: 'aerolvm_action_log_commands_unlogged_total{instance="w2:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '_x30 1x30'
+      - series: 'aerolvm_action_log_commands_unlogged_total{instance="w3:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '2x20 0x30'
+      - series: 'aerolvm_action_log_commands_unlogged_total{instance="w4:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '1x20 _x3 1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdActionLogCommandUnlogged
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdActionLogCommandUnlogged
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w1:8080"
+            exp_annotations:
+              summary: "the cell ran a command on a customer node that Aerol's action log does not show"
+              description: "w1:8080 (cell-a) ran a command from the cell (an evacuate's move, an upgrade step or pre-step, or a restore-hold keep or delete) whose admin call is in no action-log event of a call that makes that command. The node's log line 'its action log does not show' names the route, the path, the call id and the time. Treat it as a security incident until you know why: the cell did something it did not log."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unlogged-sandboxdactionlogcommandunlogged"
+      - eval_time: 32m
+        alertname: SandboxdActionLogCommandUnlogged
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w2:8080"
+            exp_annotations:
+              summary: "the cell ran a command on a customer node that Aerol's action log does not show"
+              description: "w2:8080 (cell-a) ran a command from the cell (an evacuate's move, an upgrade step or pre-step, or a restore-hold keep or delete) whose admin call is in no action-log event of a call that makes that command. The node's log line 'its action log does not show' names the route, the path, the call id and the time. Treat it as a security incident until you know why: the cell did something it did not log."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unlogged-sandboxdactionlogcommandunlogged"
+      - eval_time: 45m
+        alertname: SandboxdActionLogCommandUnlogged
+        exp_alerts: []

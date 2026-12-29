@@ -79,6 +79,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
+	"github.com/aerol-ai/microvm/internal/store"
 	"github.com/aerol-ai/microvm/pkg/auditexport"
 )
 
@@ -158,7 +159,33 @@ type Config struct {
 	ConfirmEvery time.Duration
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
+	// Index, when set, keeps the call id and route of each event this
+	// gateway writes, so a node can check its record of the cell's
+	// commands against the log (internal/actionlogmatch).
+	Index Indexer
 }
+
+// Indexer is the gateway's index of the calls it exported (store
+// action_log_commands.go).
+type Indexer interface {
+	IndexActionLogCalls(ctx context.Context, p store.ActionLogIndexPass) error
+	PruneActionLogCallIndex(ctx context.Context, cutoff time.Time) (int64, error)
+}
+
+const (
+	// indexIdleWrite is how often a pass that saw no call still records
+	// that it read the cell to its end: well inside the match's Slack,
+	// and an idle gateway does not write every 5 s.
+	indexIdleWrite = time.Minute
+	// indexKeep is how long a call stays in the index: a node asks about a
+	// command for up to 30 days, and the command's event can be 7 days
+	// older than the command (a rollout's start).
+	indexKeep = 40 * 24 * time.Hour
+	// indexFillMax is the most events a pass reads back from the stream to
+	// fill a jump of its cursor. A bigger jump starts the index's coverage
+	// again instead.
+	indexFillMax = 1000
+)
 
 // Object is one exported event: the object the stream holds under the
 // event's key. Seq is the key's number; it is Event.Seq, except for a gap
@@ -219,6 +246,10 @@ type cursor struct {
 	// Released is the number a person released: the gateway takes the
 	// event it refused there, once.
 	Released uint64 `json:"released,omitempty"`
+	// IndexRestart: an index write failed, so the next one starts the
+	// index's coverage again (index.go). Kept here because this cursor
+	// may already be past the calls that write lost.
+	IndexRestart bool `json:"index_restart,omitempty"`
 }
 
 // Exporter is one gateway's puller.
@@ -244,6 +275,15 @@ type Exporter struct {
 	lastConfirm time.Time
 	lastErr     string
 	lastRelease string
+
+	index Indexer
+	// ix is the running pass's index work; nil outside a pass.
+	ix *indexPass
+	// indexWrote is true once this process wrote to the index.
+	indexWrote bool
+	// lastIndexed is the start of the last pass that told the index it
+	// read the cell to its end; lastPruned the index's last prune.
+	lastIndexed, lastPruned time.Time
 }
 
 // New builds an Exporter and reads its saved cursor. A cursor file that
@@ -254,7 +294,7 @@ func New(cfg Config) (*Exporter, error) {
 		return nil, errors.New("action-log export: needs a source, a stream and a cursor path")
 	}
 	x := &Exporter{src: cfg.Source, stream: cfg.Stream, path: cfg.CursorPath, logger: cfg.Logger,
-		every: cfg.Every, confirmEvery: cfg.ConfirmEvery, now: cfg.Now}
+		every: cfg.Every, confirmEvery: cfg.ConfirmEvery, now: cfg.Now, index: cfg.Index}
 	if x.logger == nil {
 		x.logger = slog.New(slog.DiscardHandler)
 	}
@@ -347,6 +387,15 @@ func (x *Exporter) Pass(ctx context.Context) (more bool, err error) {
 		return false, err
 	}
 	x.checkRelease()
+	// The calls this pass writes go to the index before the cursor is
+	// saved: here at the end of a pass that stops early, before the
+	// confirm otherwise.
+	x.ix = x.startIndexPass()
+	defer func() {
+		if ierr := x.ix.flush(ctx); err == nil && ierr != nil {
+			err = ierr
+		}
+	}()
 	page, err := x.src.FetchActionLog(ctx, x.cur.Seq, cluster.ActionLogPageMax)
 	if errors.Is(err, cluster.ErrActionLogOff) && !x.cur.Pulled {
 		// Every server runs a build from before the pull (a rollout that
@@ -413,6 +462,12 @@ func (x *Exporter) Pass(ctx context.Context) (more bool, err error) {
 	// gateway's confirm counts, so a quiet gateway behind a busy one does
 	// not read as lag.
 	lagGauge.Set(int64(page.Last - min(page.Last, max(x.cur.Seq, page.Confirmed))))
+	if x.ix != nil {
+		x.ix.caughtUp = len(events) < cluster.ActionLogPageMax && x.cur.Seq >= page.Last
+	}
+	if err := x.ix.flush(ctx); err != nil {
+		return false, err
+	}
 	if err := x.maybeConfirm(ctx, page); err != nil {
 		return false, err
 	}
@@ -465,6 +520,7 @@ func (x *Exporter) take(ctx context.Context, page cluster.ActionLogPage, e clust
 			if prev, known, err = x.hashAt(ctx, seq-1); err != nil {
 				return stopPass, err
 			}
+			x.ix.jump(ctx, x.cur.Seq+1, seq-1)
 		}
 	}
 	if why != "" {
@@ -498,6 +554,7 @@ func (x *Exporter) take(ctx context.Context, page cluster.ActionLogPage, e clust
 	case err != nil:
 		return stopPass, err
 	}
+	x.ix.saw(e)
 	if gap {
 		// Counted here, by the gateway, not only by the cell.
 		gapEventsTotal.Add(int64(e.End() - seq + 1))
@@ -556,6 +613,8 @@ func (x *Exporter) refuse(ctx context.Context, e cluster.ActionLogEvent, why str
 	if err := x.write(ctx, n, "", stub, "the gateway refused the cell's event here ("+why+"), and a person released it: this stub stands for it"); err != nil {
 		return stopPass, err
 	}
+	// The refused event's call is not known.
+	x.ix.lost()
 	x.cur.Seq, x.cur.Hash, x.cur.Released = n, e.Hash, 0
 	return goOn, nil
 }
@@ -585,6 +644,8 @@ func (x *Exporter) writeReleasedGap(ctx context.Context, to uint64) error {
 	if err := x.write(ctx, from, x.cur.Hash, marker, "the cell sent no event for these numbers and no gap marker; a person released the hold, and the gateway wrote this marker"); err != nil {
 		return err
 	}
+	// Nobody knows the calls of the events the marker stands for.
+	x.ix.lost()
 	x.cur.Seq, x.cur.Hash, x.cur.Released = to, "", 0
 	return nil
 }

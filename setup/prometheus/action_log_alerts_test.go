@@ -18,16 +18,18 @@ import (
 // above 0 each node reported (a restore can take the count down).
 var actionLogCellTotals = []string{"aerolvm_action_log_gap_total", "aerolvm_action_log_fork_total"}
 
-// actionLogGatewayCounters are the gateway's own counters. A gateway can
-// count its first one before its first scrape, so each rule that pages on
-// them keeps the first-sample clause.
+// actionLogGatewayCounters are a node's own counters: the gateway's, and
+// each node's count of the cell's commands no event shows (R2b). A node
+// can count its first one before its first scrape, so each rule that
+// pages on them keeps the first-sample clause.
 var actionLogGatewayCounters = []string{
 	"aerolvm_action_log_export_forks_total", "aerolvm_action_log_export_chain_breaks_total",
 	"aerolvm_action_log_export_gap_events_total", "aerolvm_action_log_export_rewinds_total",
+	"aerolvm_action_log_commands_unlogged_total",
 }
 
 // TestActionLogAlertRules lints the action-log group (BYOC Phase 4g, gap
-// row R3): the six alerts exist with their severities, every rule is
+// rows R3 and R2b): the seven alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it groups
 // by the cell (aerolvm_cluster) so one Prometheus keeps many cells apart,
 // it reads the cell's replicated totals against their max over a day and
@@ -67,6 +69,8 @@ func TestActionLogAlertRules(t *testing.T) {
 		"SandboxdActionLogChainBreak":    "critical",
 		"SandboxdActionLogExportRewound": "critical",
 		"SandboxdActionLogExportStalled": "warning",
+		// R2b: a command the cell ran on a node that no event shows.
+		"SandboxdActionLogCommandUnlogged": "critical",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {

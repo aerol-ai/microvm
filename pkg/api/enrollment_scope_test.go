@@ -225,6 +225,7 @@ var enrollmentScopeRows = map[string]string{
 	"POST /v1/identity/floor/reset":                           "---YY",
 	"POST /v1/cluster/internal/apply":                         "-YY--",
 	"POST /v1/cluster/internal/action-log/confirm":            "-YY--", // the handler refuses all but a gateway
+	"POST /v1/cluster/internal/action-log/match":              "-YY--", // a gateway answers a worker or gateway only
 	"POST /v1/cluster/internal/artifact-catalog":              "-YY--",
 	"POST /v1/cluster/internal/artifact-catalog/epoch":        "-YY--",
 	"POST /v1/cluster/internal/ca-key":                        "-YY--",

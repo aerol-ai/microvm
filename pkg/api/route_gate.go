@@ -36,10 +36,15 @@ type gateMux struct {
 	noSandboxRoutes bool
 	// fromOrchestrator is the wall's test of a call; nil with the wall off.
 	fromOrchestrator func(*http.Request) (role string, walled bool)
+	// recordCommand keeps a call the wall lets an orchestrator node make:
+	// the node's own record of the cell's commands, which a gateway checks
+	// against the action log (internal/actionlogmatch). Nil with the wall
+	// off.
+	recordCommand func(r *http.Request, route string, fromServer bool)
 }
 
 func (m gateMux) Handle(pattern string, h http.Handler) {
-	g := routeGate{next: h, pattern: pattern, fromOrchestrator: m.fromOrchestrator}
+	g := routeGate{next: h, pattern: pattern, fromOrchestrator: m.fromOrchestrator, recordCommand: m.recordCommand}
 	if m.noSandboxRoutes {
 		if isSandboxFacade(pattern) {
 			g.facade = true
@@ -75,6 +80,13 @@ type routeGate struct {
 	// fromOrchestrator and orchestratorOK are the wall.
 	fromOrchestrator func(*http.Request) (role string, walled bool)
 	orchestratorOK   bool
+	recordCommand    func(r *http.Request, route string, fromServer bool)
+}
+
+// records reports whether r, from an orchestrator node, is a command the
+// node records: anything but a read.
+func (g routeGate) records(r *http.Request) bool {
+	return g.recordCommand != nil && r.Method != http.MethodGet && r.Method != http.MethodHead
 }
 
 // refusesSandbox reports whether D5 refuses r.
@@ -83,10 +95,21 @@ func (g routeGate) refusesSandbox(r *http.Request) bool {
 }
 
 func (g routeGate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if g.fromOrchestrator != nil && !g.orchestratorOK {
+	// The certificate is read only on a route the wall refuses or a command
+	// it records: a row that admits the cell is one of its few command
+	// routes, never a sandbox route.
+	if g.fromOrchestrator != nil && (!g.orchestratorOK || g.records(r)) {
 		if role, walled := g.fromOrchestrator(r); walled {
-			writeError(w, http.StatusMisdirectedRequest, cluster.RefuseOrchestratorCall(role, g.pattern))
-			return
+			if !g.orchestratorOK {
+				writeError(w, http.StatusMisdirectedRequest, cluster.RefuseOrchestratorCall(role, g.pattern))
+				return
+			}
+			// Kept before it runs: a command the node then refuses was
+			// still sent, and its call is in the log all the same. Its call
+			// counts only from a server's certificate (the edge's rule,
+			// forwardedActionLogCall): the wall also stops a caller whose
+			// role it cannot tell.
+			g.recordCommand(r, g.pattern, role == cluster.JoinRoleServer)
 		}
 	}
 	if g.refusesSandbox(r) {

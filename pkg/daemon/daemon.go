@@ -1026,6 +1026,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// the customer's audit export (a no-op on any other node). After the
 	// audit export is configured above: it writes to that backend.
 	svc.StartActionLogExport(ctx)
+	// A remote cell's workers and gateways check the commands the cell sent
+	// them against that log (a no-op on any other node).
+	svc.StartActionLogCommandCheck(ctx)
 	ownerReasserted := !cfg.IsWorker()
 	// Bootstrap the netstats poller at boot so the first /network/usage call
 	// doesn't pay for it. Best-effort by design — failure here just means
