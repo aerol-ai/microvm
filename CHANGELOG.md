@@ -2,7 +2,7 @@
 
 Every AerolVM release, newest first: its highlights, and anything to check before you upgrade. The full notes, the merged pull requests and the downloads are on [GitHub Releases](https://github.com/aerol-ai/microvm/releases).
 
-Security fixes land on the newest release line only, which is **0.7** today. See [SUPPORT.md](SUPPORT.md). This project follows [Semantic Versioning](https://semver.org).
+Security fixes land on the newest release line only, which is **0.8** today. See [SUPPORT.md](SUPPORT.md). This project follows [Semantic Versioning](https://semver.org).
 
 <!-- Generated from the GitHub release notes by `npm run releases:sync` in docs/. Edit the release notes on GitHub, then run it again. The docs Changelog page is built from the same notes. -->
 
@@ -15,11 +15,12 @@ timeline
     September 2026 : 3 releases : v0.5.6 to v0.6.0
     October 2026 : 8 releases : v0.6.1 to v0.6.8
     November 2026 : 13 releases : v0.6.9 to v0.7.7
-    December 2026 : 7 releases : v0.7.8 to v0.7.14
+    December 2026 : 8 releases : v0.7.8 to v0.8.0
 ```
 
 | Release line | Releases | Dates | Latest |
 |---|---|---|---|
+| [0.8](#08-release-line) | 1 | Dec 29, 2026 | [v0.8.0](#v080-managed-sandbox-plane-preview-signed-releases-and-restore-from-backup) |
 | [0.7](#07-release-line) | 15 | Nov 10, 2026 to Dec 25, 2026 | [v0.7.14](#v0714-security-release-for-v0713-and-earlier) |
 | [0.6](#06-release-line) | 14 | Sep 28, 2026 to Nov 9, 2026 | [v0.6.13](#v0613-cluster-writes-that-never-hang-creates-right-after-a-leader-change-and-a-mirror-fallback-for-terraform-nodes) |
 | [0.5](#05-release-line) | 7 | Jun 1, 2026 to Sep 28, 2026 | [v0.5.7](#v057-dependency-updates) |
@@ -27,6 +28,92 @@ timeline
 | [0.3](#03-release-line) | 1 | May 24, 2026 | [v0.3.1](#v031-custom-domains-and-image-garbage-collection) |
 | [0.2](#02-release-line) | 4 | May 19, 2026 to May 24, 2026 | [v0.2.4](#v024-serverless-wake-on-http-and-snapshot-push) |
 | [0.1](#01-release-line) | 8 | May 8, 2026 to May 16, 2026 | [v0.1.7](#v017-daytona-and-e2b-compatibility-snapshots-image-builds) |
+
+## 0.8 release line
+
+### v0.8.0: managed sandbox plane preview, signed releases, and restore from backup
+
+*December 29, 2026* · [Full notes](https://github.com/aerol-ai/microvm/releases/tag/v0.8.0)
+
+> **Read the upgrade notes before you upgrade.** Upgrade from v0.7.8 or later. v0.8.0 changes some defaults, and it refuses some calls and settings that older releases took. Most new cluster features turn on only once every node runs v0.8.0.
+
+This release adds a preview of a managed sandbox plane (BYOC). Aerol can run the servers that decide where sandboxes run, while your gateways, your workers and every sandbox stay in your own cloud. It is not ready for production yet. Releases are now signed, and a node on v0.8.0 checks the signature before each later upgrade. A lost cell can start again from a backup of its first server. Sandboxes on hosts that run systemd-resolved, such as Ubuntu, get the host's real DNS servers instead of 8.8.8.8. v0.8.0 also has the four fixes from v0.7.14.
+
+- **A managed sandbox plane (BYOC), in preview.** Aerol can now run a cell's orchestrator: the servers that decide where each sandbox runs. Your gateways, your workers and all sandboxes stay in your own cloud. They reach Aerol only through connections they open, on port 443, and they can go out through an HTTP proxy. Aerol's servers cannot run commands in your sandboxes, read their files, or add a gateway or a worker to your cell. (#1936, #2543)
+- **A node's own credentials do less.** In a cluster, a node that calls a customer route with its own certificate, and no caller's request behind it, now gets `403`, and nothing runs. The few routes that nodes call for themselves stay open. (#2417) On a worker or ingress node, the node's own token (`SB_PAT_TOKEN` in `/etc/sandboxd/sandboxd.env`) now works on that node only. A call that must go to another node gets `403`, with the name of the node to run it on. Use the admin token or `aerolvm login` for those calls. (#2642, closing #2406)
+- **Signed releases.** Each release now signs its checksums file and its list of image digests. A node on v0.8.0 refuses a later upgrade whose files the release key did not sign. On Kubernetes, the operator runs AerolVM's images by digest, and checks each digest against the signed list, for the upgrade to v0.8.0 too. (#1934, #1950, #1953, #1956, #1957)
+- **Start a lost cell again from a backup.** On a machine, `sandboxd restore --bootstrap` starts a new cell from server 0's backup. On Kubernetes, set `cluster.servers.restoreFrom` when you install the new cell. After a restore, workers hold the sandboxes the restored cell does not know, and you decide what happens to each one with `aerolvm unplaced`. (#2159, #2218, #2219, #2144, #2160, #2189, #2205)
+- **Sandboxes get the host's real DNS servers.** On a host that runs systemd-resolved, containerd sandboxes, Firecracker guests and image builds now get its real DNS servers, not 8.8.8.8. Docker sandboxes on a user-defined `SB_DOCKER_NETWORK` now get DNS servers of their own, so their egress rules cover DNS too. Check your egress rules before you upgrade. (#2412, #2474)
+- **Firecracker templates are rebuilt on a schedule on new installs.** A node's first `install.sh --with-firecracker` turns template rotation on. Every 24 hours, the node saves a new snapshot for each template whose snapshot is older than 30 days. A node that ran Firecracker before keeps its setting. Creates keep working while a snapshot is rebuilt. (#2578, #2584)
+- **Caddy keeps serving HTTPS.** Every Caddy that AerolVM ships now carries upstream fixes that Caddy has not released yet. A refused certificate reload no longer leaves a lock held that made every TLS handshake hang. A stored certificate that expired while Caddy was stopped is now renewed 30 to 60 seconds after Caddy starts, not about 10 minutes later. (#1951, #1978, #2595)
+- **A node the cell deleted stops its sandboxes.** Before, sandboxes on a force-deleted node kept running and using the network until someone stopped the host. Now the node notices the delete, stops its sandboxes and starts none. It destroys nothing. (#2426, #2521)
+- **Pause creates for a whole cell.** `aerolvm create-control pause --reason "<why>"` refuses every new create with `503` and `Retry-After: 60`. Running sandboxes keep running. `aerolvm create-control resume` ends the pause. (#2090)
+- **More than one server holds the cluster CA key.** A server with no CA key now fetches it by itself from a server that holds it. A new gauge, a new `CA key:` row in `aerolvm describe node` and a new alert show which servers hold it. (#2481, #2487, #2569)
+
+**Before you upgrade:**
+
+- **Upgrade from v0.7.8 or later.** A node on an older release must first upgrade to a release from v0.7.8 to v0.7.14. `aerolvm upgrade plan v0.8.0` lists the releases to step through. v0.8.0 has all four fixes from v0.7.14 (#2016, #2027, #2066, #2077). If you come from v0.7.13 or older, read the v0.7.14 upgrade notes too: they cover the `Connection` header, Caddy's admin socket on machines, and `SB_CLUSTER_RAFT_REQUIRE_ROLE`.
+- **Upgrade every node, servers first.** The cluster version goes from 29 to 52. Most new cluster features, such as the create control and the restore holds, stay off until every node runs v0.8.0 and the rollout is finalized. Use one rollout of every node with `aerolvm upgrade apply`. It moves the servers one at a time with the leader last, then the ingress nodes, then the workers. If you upgrade nodes by hand, keep that order. (#2221)
+- **Answers that changed.** Check any client that reads these status codes.
+  - `403` for a node's own call on a customer route, and for a node's own token on a call that must go to another node (#2417, #2642).
+  - `503`, not `401`, when a worker cannot reach a server to check an API token it does not know yet (#2040, #2043, #2404, #2427).
+  - `503` with `Retry-After: 60` for every create while creates are paused (#2090), and `503` for a create or start on a node the cell deleted (#2426).
+  - `503` with `Retry-After` for a pod-mode create with `failover.policy: recreate` when the worker's ownership read fails, and `503` or `504` when its client leaves while it waits (#2350, #2361).
+  - Raw-TCP ports on the Helm chart: `501 tcp_expose_unavailable`, unless the edge is on with `edge.exposeTCP: true`. With it, the answer's `public_url` and `host` are empty, and `host_port` is kept: pods in the cluster connect to the worker pod's address on that port. Machine installs do not change. (#2070, #2574)
+  - Custom domains in cluster mode: a server that does not run the domain's sandbox answers Caddy's certificate ask with `403`, or `503` while no owner is known. A visitor whose TLS connection ends on such a server gets a failed handshake, not a certificate and then `421`. (#2633)
+  - With the new cell limits on (`SB_CLUSTER_MAX_SANDBOXES`, off by default), a create past the cap gets `429 cell_sandbox_limit` (#2130).
+- **A node's own calls: `SB_NODE_SELF_CALLS`.** Leave it unset. The default, `enforce`, refuses the calls above. `observe` lets them through and logs them: use it only as a short fix if an older release's call breaks a feature you need during the upgrade, then take it out. Any other value stops `sandboxd` at start. `SandboxdNodeSelfCallRefused` and `SandboxdNodeForwardRefused` (both critical) fire when a node refuses such a call. `SandboxdNodeForwardRefused` fires only for a server that holds its own token instead of the admin token. See `setup/runbooks/node-self-calls.md`. (#2417, #2642)
+- **Signed releases.** (#1934)
+  - On a machine, the upgrade to v0.8.0 itself runs on the release you have now, so it does not check a signature. From v0.8.0 on, a node refuses an upgrade whose files the release key did not sign. A rollback to the node's own previous files still works.
+  - Use the v0.8.0 `aerolvm` for later upgrades. If you serve releases from a mirror, copy `checksums.txt.sig` there too.
+  - For your own builds, run `sudo sandboxd upgrade node --allow-unsigned` on the node, or set `SB_UPGRADE_ALLOW_UNSIGNED=true` in its env file. With the env setting, no upgrade to that node is checked, so use it only on a dev or test fleet.
+- **Kubernetes: the operator runs images by digest.** `cluster.operator.pinImageDigests` and `cluster.operator.verifyImageSignatures` are on by default. If an upgrade does not start, read the `ImagesPinned` condition on the `AerolCluster`. With your own mirror, copy each version's `release-images.json` and `release-images.json.sig`, set `cluster.operator.releaseURL`, and serve the image mirror over HTTPS. If your registry lets nodes in with their cloud role and you have no pull secret, add one, or set `pinImageDigests: false`. (#1934, #1950, #1953, #1956, #1957)
+- **Firecracker: the jailer's default uid and gid are now 61002.** This changes only nodes whose env file names no `SB_JAILER_UID` or `SB_JAILER_GID`. A value in the env file still wins, and `install.sh --with-firecracker` already writes one. A running VM keeps its old user until it stops. Templates and snapshots made under the old user still start. With the jailer on, `sandboxd` refuses to start with a jailer id above 4294967294. (#2589, #2571)
+- **V8 isolates: the jail user is now uid and gid 61001,** in `sandboxd` and in the chart's `worker.isolate.jailUID`. A `sandboxd-isolate` user that `install.sh` made before keeps its ids. `sandboxd`, the root helper and the chart now refuse a jail user or group that a login user, an admin group (such as `sudo`, `docker`, `disk`, `libvirt` or `incus-admin`), the WASM workers or the Firecracker jailer also uses. The WASM workers may not share a uid or a gid with the Firecracker jailer either. A refusal stops `sandboxd`, the root helper, or `helm install` and `helm upgrade`, and says what to use. After the upgrade, a jailed `workerd` that still runs as the old user is stopped, and its sandboxes start a fresh isolate. (#2295, #2344, #2363, #2372)
+- **WASM workers and the V8 jail need `fs.suid_dumpable` at 0 or 2.** On a Linux host where it is 1, no WASM worker that drops its privileges starts, and every WASM create on it fails with an error that names the setting. With the V8 jail on, `sandboxd` does not start. Set it with `sysctl -w fs.suid_dumpable=0`, and keep it in a file under `/etc/sysctl.d/`. (#2287, #2354)
+- **Firecracker template rotation is on only for new installs.** A node that ran Firecracker before keeps its setting, so the upgrade starts no rebuilds. The Helm chart and Terraform leave rotation off. To turn it on, set `SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL` and `SB_FIRECRACKER_TEMPLATE_MAX_AGE`. (#2578)
+- **Firecracker templates made before v0.8.0 keep their old disk.** `sandboxd` logs one warning at each start for each template whose sandboxes may have no DNS, and counts them in `aerolvm_firecracker_templates_needing_recreate`. Make those templates again. (#1937)
+- **Sandbox DNS: check your egress rules.** On a host that runs systemd-resolved, containerd and Firecracker sandboxes now send DNS to the host's real server, often a private address such as `10.0.0.2`. When the host has no server a sandbox can reach, a sandbox still gets 8.8.8.8. An IP rule that blocks the new server now blocks DNS too: for example a `network_allow_out` that allowed only `8.8.8.8/32` for DNS, or a `network_deny_out` that covers `10.0.0.0/8`. Allow the resolver's `/32`, or use a name-based allow list. Sandboxes made before the upgrade, existing Firecracker templates, warm VMs and parked containerd sandboxes keep the file they were made with until you recreate, rebuild or recycle them. (#2412)
+- **Docker on a user-defined `SB_DOCKER_NETWORK`: put your DNS servers in `/etc/docker/daemon.json` before you upgrade.** Each new sandbox on such a network now gets the `dns` list in `/etc/docker/daemon.json`, or else the host's `/etc/resolv.conf` servers, or else 8.8.8.8. Its egress rules now apply to its DNS. The default bridge and the host network do not change. (#2474)
+  - If your sandboxes need DNS servers other than the host's, such as a resolver that knows your cloud's private zones, put them in the `dns` list in `/etc/docker/daemon.json` and check the file with `dockerd --validate`. The upgrade restarts `sandboxd`, which reads the list. Do not restart dockerd for this: without `live-restore`, a dockerd restart stops every running sandbox.
+  - On GCP and Azure hosts that use the cloud's resolver, these sandboxes now get 8.8.8.8: names in private zones stop resolving, and on a network with no route to 8.8.8.8 no names resolve. The `dns` list fixes this.
+  - A sandbox with `network_block_all`, or whose rules block its DNS server, can no longer look names up. Allow the DNS server's `/32`, or use a name-based allow list.
+  - `sandboxd` does not read dockerd's `--dns` flag, or a file given with `--config-file`. See `docs/src/content/docs/advanced-network-rules.mdx`, "Docker's sandbox network".
+- **Alerts and metrics that changed.**
+  - `SandboxdACMELockStuck` is gone, and so are its metrics `aerolvm_acme_lock_held_seconds` and `aerolvm_acme_lock_acquire_duration_seconds`. Use `SandboxdCustomDomainCertRetrying` from `setup/prometheus/sandboxd-alerts.yml`. (#2547)
+  - `aerolvm_cluster_route_leader_reroutes_total` now has a `key` label. For the old total, use `sum without (key) (...)`. (#2514)
+  - Load the new rules: see "New alerts" in the [full v0.8.0 release notes](https://github.com/aerol-ai/microvm/releases/tag/v0.8.0).
+- **`SB_LOG_LEVEL` now works.** Before, `sandboxd` always logged at info. If your env file sets `SB_LOG_LEVEL=debug`, the node now writes debug lines. The default stays `info`. (#2347)
+- **Check that two or more servers hold the cluster CA key.** This matters for clusters whose servers joined with the old two-pass `cluster-join.sh`, including Terraform clusters with `one_line_join = false` (the default in `Terraform/root`). On v0.8.0, such a server fetches the key by itself within about 10 minutes of starting, while a server that holds it runs. Check each server with `aerolvm describe node <server>` (the `CA key:` row), or with `sudo test -s /etc/sandboxd/cluster-ca/ca.key && echo held || echo missing`. If no server holds it, run `sudo sandboxd adopt --ca-key <file>` with a saved copy of `ca.key`. A `sandboxd backup` of the first server holds `ca.key`: keep a copy off the machine. (#2481, #2487, #2569)
+- **Take a new backup of server 0 after the upgrade.** `sandboxd restore --bootstrap` and `cluster.servers.restoreFrom` start a new cell only from a backup that names its cluster. Backups taken before v0.8.0 do not, and are refused with `NoClusterID`. (#2159)
+- **Restore limits.** `sandboxd restore` writes the database and the Raft log only inside `/var/lib/sandboxd`, and refuses a backup that names another place. A restore needs room for one copy of the backup file on the disk it restores to. (#2164, #2218, #2245)
+- **Machines: the health watchdog changes.** A node keeps its old watchdog until `install.sh` runs on it again. (#2464)
+  - The new watchdog leaves a failed `sandboxd` stopped when `sandboxd` is disabled or masked.
+  - Two journal lines changed (`journalctl -t sandboxd-healthcheck`). `sandboxd.service is failed; resetting it and starting it again` is now `sandboxd.service was failed; reset it and started it again`. The line `sandboxd.service restart requested` is now `(restart requested)` at the end of the line before it.
+  - For lost-quorum recovery on a machine, stop the watchdog too. A plain `systemctl stop sandboxd` is not enough: the watchdog starts it again, and an old server on its old Raft data can elect a second leader. Use the lines in `setup/runbooks/lost-quorum-recovery.md` on every node.
+- **Machines: `install.sh` needs the release's Caddy.** It now stops when it cannot download it. `--allow-unpatched-caddy` takes a Caddy without the fixes, with a warning. (#1978)
+- **WASM sandboxes.**
+  - **Let the spill drain before you upgrade.** v0.8.0 caps each worker's spill file at 4 MiB. A v0.7.x worker that spilled more during a long audit outage is stopped once `sandboxd` takes it over, and its sandbox fails closed until it is started again. Before the upgrade, check that the spill folders are close to empty, for example with `sudo du -sh /var/lib/sandboxd/audit/wasm-spill`. (#2397)
+  - **Recreate sandboxes whose workers started before the upgrade.** Workers keep running across `sandboxd` upgrades. Until you recreate the sandbox, its worker runs the old code: it loses the records it holds when it stops, keeps its 365-day audit pass, and has no spill folder in split mode. Recreate when the sandbox has no network traffic. (#2285, #2304, #2353, #2414, #2416)
+  - **Workers from before v0.7.6 are stopped** at the first start after the upgrade. Their sandboxes start again over their files. (#2421)
+  - **A new audit ingest key:** when you change `SB_AUDIT_INGEST_TOKEN`, put the old key in `SB_AUDIT_INGEST_TOKEN_PREVIOUS` for that start. `sandboxd` then takes records signed with the old key for 24 hours. Take it out before the next start. Workers started before v0.8.0 cannot take a new pass, so recreate their sandboxes first. (#2416, #2436)
+  - **Split mode:** the root helper finds the spill folders from `SB_DB_PATH` in `/etc/sandboxd/sandboxd.env`. If you set `SB_DB_PATH` for `sandboxd` some other way, set it for `aerolvm-rootd` too. (#2285)
+- **Pod-mode sandboxes stopped by a lease end before the upgrade stay stopped.** An older build recorded them as `crashed`. Start them by hand. (#2248)
+- **Helm chart changes.**
+  - The operator now tries a failed upgrade again. With `--reuse-values` from an older chart, `cluster.upgrade.retryFailed` is `true`. `SandboxdRolloutFailed` now resolves at each try, and the new `SandboxdRolloutRetrying` fires from the third try. While the leader still runs v0.7.14, a stop that lands just as the operator sends its upgrade request can be undone once: if the upgrade runs again, run `aerolvm upgrade stop` again. (#2470)
+  - In cluster mode, the operator checks that your edge domain points at the gateways' load balancer (`edge.dnsCheck`, on by default). If clients reach the edge through other addresses, list them in `edge.dnsCheck.alsoAccept`, or `AerolVMEdgeDNSNotOnEdge` fires. (#1940)
+  - Pods the v0.8.0 chart makes reach the edge's Caddy admin API through a Unix socket. With the edge on and privilege mode `split`, keep the pods' `supplementalGroupsPolicy` at its default, `Merge`. (#2089)
+  - The first upgrade to v0.8.0 replaces the CRDs as before. From then on, the hook keeps a CRD from a newer release, and marks it with `aerolvm.io/kept-over`. (#2071, #2583)
+  - `worker.extraEnv.SB_LOG_LEVEL` and `worker.extraEnv.SB_NODE_SELF_CALLS` now reach server and gateway pods too. (#2347, #2417)
+- **Remote cells (preview).** No released version has remote cells, so these matter only for cells you build with v0.8.0.
+  - The brake is on by default only on a remote cell's servers (`SB_CLUSTER_BRAKE`). A cluster in one network fails over as before. On a remote cell, `SB_DEAD_OWNER_GRACE` defaults to 120 seconds, not 30. (#1960)
+  - Back up the Secret `<cluster>-credential`. The operator keeps the renewed enrollment credential there, and deleting the `AerolCluster` deletes it. (#2366)
+  - After the install, check that the ConfigMap `<cluster>-gateway-root` holds one `ed25519:` line under `roots`, in the gateways' namespace and the workers'. Keep `cluster.orchestrator.remote.gatewayRootPin` at `true`, and keep the list of accounts that may update ConfigMaps there short. (#2451)
+  - `kubectl apply` now refuses an `AerolCluster` with an empty `security.externalCA.rolePins.orchestrator` list, unless it sets `orchestrator.remote.enrollmentTokenSecret`. (#2550)
+- **New settings.** 41 `sandboxd` settings are new since v0.7.13. Most are for remote cells or cell limits, and the chart sets them. Two change what a node does by default: `SB_NODE_SELF_CALLS` (`enforce`) and `SB_AUDIT_WASM_SPILL_MAX_BYTES` (1 GiB; a value below 4 MiB stops the start). `setup/config-defaults.md` lists each setting with its default.
+- **On the EKS stack,** update the stack and set **AerolVM version** to `0.8.0`. The v0.8.0 template refuses managed mode for now: leave ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken empty. (#2152)
+- **On Kubernetes with the Helm chart,** run `helm upgrade` with `--version 0.8.0`.
+- **Known issues.** One upstream Raft race (#1857), and the larger design changes planned after v0.8.0. Both are listed under Known issues in the [full v0.8.0 release notes](https://github.com/aerol-ai/microvm/releases/tag/v0.8.0).
 
 ## 0.7 release line
 
