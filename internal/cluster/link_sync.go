@@ -500,12 +500,15 @@ type linkWitnessed struct {
 // linkGatewayRun is one gateway's reports: the last, and the first of its
 // current run. A run starts again after a gap longer than
 // linkReportAlive, on a new session from the gateway (newRun), and on a
-// report that names nothing or leaves out the gateway after its run named
-// it: each may be a gateway whose gossip is filling in again.
+// report that names nothing, leaves out the gateway after its run named
+// it, or drops more than half of the other names its last report had:
+// each may be a gateway whose gossip is filling in again.
 type linkGatewayRun struct {
 	since, last time.Time
 	// self: a report of this run named the gateway itself.
 	self bool
+	// named is how many nodes other than the gateway its last report named.
+	named int
 }
 
 // linkConfirmAfter is how long a gateway must have reported without a gap
@@ -673,8 +676,13 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	asOf := w.asOfLocked(now)
+	run := w.gateways[gw]
 	var changed []LinkMember
 	self := false
+	// named counts the other nodes this report names, kept those of them
+	// its last report named too (their sighting by gw is that report's).
+	named, kept := 0, 0
+	counted := make(map[string]bool, len(r.Members))
 	for _, m := range r.Members {
 		m.NodeID = strings.TrimSpace(m.NodeID)
 		if m.NodeID == "" || !CanServeDataPlaneOnly(m.Role) {
@@ -693,6 +701,13 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 			// Alive now (it reports), but no namer of itself (seenBy).
 			self = true
 		} else {
+			if !counted[m.NodeID] {
+				counted[m.NodeID] = true
+				named++
+				if at, ok := seenBy[gw]; ok && !run.last.IsZero() && at.Equal(run.last) {
+					kept++
+				}
+			}
 			seenBy[gw] = now
 		}
 		w.nodes[m.NodeID] = linkWitnessed{m: m, seen: now, by: gw, seenBy: seenBy}
@@ -701,11 +716,17 @@ func (w *linkWitness) record(gw string, r LinkReport) []LinkMember {
 		w.heardSince = now
 	}
 	w.last = now
-	run := w.gateways[gw]
-	if now.Sub(run.last) > linkReportAlive || len(r.Members) == 0 || (run.self && !self) {
+	// A list that lost more than half of the other names the last one had
+	// (all of them, when it names only the gateway) starts the run again
+	// too (#2012 item 3). A gateway whose gossip lost its peers for a
+	// moment, while its session stayed up, sends lists like that, and its
+	// silence about the others must settle as a new session's does before
+	// it counts. Half or less is a death the gateway saw, counted at once.
+	shrank := run.named > 0 && 2*(run.named-kept) > run.named
+	if now.Sub(run.last) > linkReportAlive || len(r.Members) == 0 || (run.self && !self) || shrank {
 		run.since = now
 	}
-	run.last, run.self = now, self
+	run.last, run.self, run.named = now, self, named
 	w.gateways[gw] = run
 	window := w.evidenceWindow()
 	for id, n := range w.nodes {

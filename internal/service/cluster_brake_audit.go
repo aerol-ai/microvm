@@ -80,7 +80,9 @@ func brakeCaller(by cluster.BrakeActor) *auditlog.Caller {
 	if by.ID == "" || by.Kind == "" {
 		return AuditCallerFromContext(controlplane.ContextWithSystemCaller(context.Background(), auditSubsystemBrake))
 	}
-	c := &auditlog.Caller{Kind: by.Kind, ID: by.ID}
+	// Via and Team as callerFromAccess keeps them, so a release that came
+	// over the link is told apart from one made on the cell (#2012).
+	c := &auditlog.Caller{Kind: by.Kind, ID: by.ID, Via: by.Via, Team: by.Team}
 	if name := controlplane.SanitizeDisplayName(by.Name); name != "" && name != by.ID {
 		c.Name = name
 	}

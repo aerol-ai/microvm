@@ -348,12 +348,20 @@ func (c *Client) Evacuate(ctx context.Context, id string, req EvacuateRequest) (
 }
 
 // Gone tells the leader id's machine is gone (C19).
+//
+// The leader takes it as an operator's word: a held mass-death brake does
+// not hold the node (internal/cluster/brake.go). So the controllers call it
+// only on what Kubernetes shows, the Node object or the pod gone at the API
+// server, never on the cluster's view alone: a node the cell lists not
+// alive (a lost link) is no reason (#2012, TestNodeLostLinkIsNoEvidence).
 func (c *Client) Gone(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodPost, "/v1/cluster/nodes/"+url.PathEscape(id)+"/gone", nil, nil)
 }
 
 // DeleteNode removes id from the cluster; force for one that still owns
-// sandboxes.
+// sandboxes. Like Gone, it passes a held brake, so it follows only a
+// person's act (a decommission, a scale-down, a delete already made) or
+// the pod gone at the API server, never a lost link alone (#2012).
 func (c *Client) DeleteNode(ctx context.Context, id string, force bool) error {
 	path := "/v1/cluster/nodes/" + url.PathEscape(id)
 	if force {

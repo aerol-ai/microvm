@@ -211,8 +211,7 @@ func (d UnplacedDecision) validate() error {
 // cell's version) changes nothing; past those checks every row gets an
 // answer, in d's order.
 func (c *Cluster) DecideUnplaced(ctx context.Context, by BrakeActor, d UnplacedDecision) (UnplacedDecisionResult, error) {
-	by = BrakeActor{Kind: clip(strings.TrimSpace(by.Kind), maxBrakeByLen), ID: clip(strings.TrimSpace(by.ID), maxBrakeByLen),
-		Name: clip(strings.TrimSpace(by.Name), maxBrakeByLen)}
+	by = by.clipped()
 	if by.Kind == "" || by.ID == "" {
 		return UnplacedDecisionResult{}, ErrCreateControlActorRequired
 	}

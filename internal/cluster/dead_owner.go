@@ -309,7 +309,7 @@ func (c *Cluster) reconcileDeadOwners(ctx context.Context) {
 
 	// The mass-death brake (brake.go): count the dead, hold or free the
 	// brake, and hold each move below that it cannot confirm.
-	brake := c.evaluateBrake(ctx, judge, live, active, now)
+	brake := c.evaluateBrake(ctx, judge, live, active, graceOf, now)
 	// While a restore's marker is pending its cut is not written yet. An
 	// eviction now would orphan the restored rows at an index past the cut:
 	// they would never freeze, and the orphan retry would recreate them
@@ -693,6 +693,10 @@ func (c *Cluster) deleteFenceOwnerUnavailable(ownerNodeID string) bool {
 	if ownerNodeID == strings.TrimSpace(c.nodeID) || c.gossip == nil {
 		return false
 	}
-	member, ok := c.gossip.lookupMember(ownerNodeID)
-	return !ok || !member.Alive
+	// The one liveness verdict the dead-owner loop uses (#2012 item 5), not
+	// the member list alone: on a remote cell a worker behind the link is
+	// alive while its own link reaches the cell or a gateway names it, even
+	// when gossip lost it for a moment (a gateway reconnect). A flat
+	// cluster's verdict is the member list, as before.
+	return !c.ownerAlive(ownerNodeID)
 }
