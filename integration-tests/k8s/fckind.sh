@@ -3,7 +3,7 @@
 # architecture.md Phase 5, "Firecracker pools"), proven on kind on one EC2
 # machine with nested virtualization, the setting spike S6 tested.
 #
-#   AEROL_BUILD_REF=<commit> [AEROL_FCKIND_PROOF=pod|move|gmove|kubeapi|externalca|review|mount|spa] fckind.sh <name>
+#   AEROL_BUILD_REF=<commit> [AEROL_FCKIND_PROOF=pod|move|gmove|kubeapi|externalca|review|mount|spa|guard] fckind.sh <name>
 #
 # pod (the default): one worker, a VM survives an agent restart. move:
 # cluster mode, every worker a Firecracker worker; a VM's worker is
@@ -23,6 +23,13 @@
 # EKS stack's NestedVirtSandboxes option sets them; spike SP-A's bench
 # (m2/spa-pod.sh) runs from a pod in the cluster (M2 (a); m2/spa.sh's
 # pod-m8i leg runs this proof).
+# guard: a managed EKS stack's issuer guard (fckind/guard.sh): the stack's
+# own installer functions on kind with cert-manager and approver-policy, no
+# image build. An m8i.large is enough (AEROL_FCKIND_TYPE).
+#
+# DRY_RUN=1 runs only the local steps (the source archive and the user
+# data, checked against EC2's 16 KB) and prints what the run would start
+# and what it costs at most; it makes no AWS call.
 #
 # The commit's source goes to the artifact bucket (a presigned link; nothing
 # goes from this machine to the instance directly). The instance builds the
@@ -51,16 +58,38 @@ aws() { command aws --region "$region" "$@"; }
 "$py" -c 'import botocore.session as s; m=s.get_session().get_service_model("ec2"); assert "NestedVirtualization" in m.shape_for("CpuOptionsRequest").members' 2>/dev/null ||
   { echo "fckind: $py's boto3 cannot ask for nested virtualization; set AEROL_PYTHON to one that can" >&2; exit 2; }
 
-bucket="aerol-itest-artifacts-$(aws sts get-caller-identity --query Account --output text)"
-key="builds/fckind-${ref:0:12}/src.tgz"
 git -C "$root" archive --format=tar.gz -o "$sd/src.tgz" "$ref"
-aws s3 cp --only-show-errors "$sd/src.tgz" "s3://$bucket/$key"
-url="$(aws s3 presign "s3://$bucket/$key" --expires-in 7200)"
 # The machine checks the source against this before it unpacks it.
 sum="$( (sha256sum "$sd/src.tgz" 2>/dev/null || shasum -a 256 "$sd/src.tgz") | cut -d' ' -f1)"
+if [ "${DRY_RUN:-}" = 1 ]; then
+  url="https://dry-run.invalid/src.tgz"
+else
+  bucket="aerol-itest-artifacts-$(aws sts get-caller-identity --query Account --output text)"
+  key="builds/fckind-${ref:0:12}/src.tgz"
+  aws s3 cp --only-show-errors "$sd/src.tgz" "s3://$bucket/$key"
+  url="$(aws s3 presign "s3://$bucket/$key" --expires-in 7200)"
+fi
 # Not sed: a presigned link is full of "&", which sed reads as the match.
 URL="$url" SUM="$sum" PROOF="${AEROL_FCKIND_PROOF:-pod}" python3 -c 'import os, sys; sys.stdout.write(open(sys.argv[1]).read().replace("@SRC_URL@", os.environ["URL"]).replace("@SRC_SHA@", os.environ["SUM"]).replace("@PROOF@", os.environ["PROOF"]).replace("@SPA@", ""))' \
   "$root/integration-tests/k8s/fckind/userdata.sh" > "$sd/userdata.sh"
+if [ "${DRY_RUN:-}" = 1 ]; then
+  gz=$(gzip -c "$sd/userdata.sh" | wc -c | tr -d ' ')
+  (( gz <= 16384 )) || { say "DRY_RUN: the user data is $gz bytes gzipped; EC2 takes 16384"; exit 1; }
+  # On-demand Linux prices in us-east-1 per hour, rounded up (m8i is the
+  # m7i price plus 5%). The machine powers itself off at 100 minutes
+  # whatever happens (userdata.sh's shutdown -h +100), so that is the most
+  # a run costs; the 60 GiB gp3 disk adds about 2 cents.
+  case "$itype" in
+    m8i.large) usd=0.11 ;; m8i.xlarge) usd=0.22 ;; m8i.2xlarge) usd=0.43 ;; m8i.4xlarge) usd=0.85 ;; *) usd="" ;;
+  esac
+  say "DRY_RUN: would stage source ${ref:0:12} ($(wc -c <"$sd/src.tgz" | tr -d ' ') bytes) and launch one $itype with nested virtualization in $region, proof ${AEROL_FCKIND_PROOF:-pod}; user data $gz bytes gzipped"
+  if [ -n "$usd" ]; then
+    say "DRY_RUN: at most 100 minutes: about \$$(awk -v p="$usd" 'BEGIN { printf "%.2f", p * 100 / 60 + 0.02 }') (\$$usd an hour, and the disk)"
+  else
+    say "DRY_RUN: no price for $itype here; at most 100 minutes of it"
+  fi
+  exit 0
+fi
 say "source ${ref:0:12} staged; launching $itype with nested virtualization"
 
 id="$(REGION="$region" ITYPE="$itype" NAME="$name" UD="$sd/userdata.sh" "$py" - <<'PY'
