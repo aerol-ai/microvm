@@ -1,10 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +32,9 @@ type certEdge struct {
 	events   json.RawMessage
 	writes   int      // writes to the events app
 	asked    []string // "GET a.example", "DELETE a.example"
+	// onAsk, when set, runs as each certificate-route call arrives, before
+	// it is answered.
+	onAsk func(method, host string)
 }
 
 func newCertEdge(t *testing.T) (*certEdge, *caddy.Client) {
@@ -76,6 +82,9 @@ func (e *certEdge) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e.asked = append(e.asked, r.Method+" "+host)
+	if e.onAsk != nil {
+		e.onAsk(r.Method, host)
+	}
 	if e.status != 0 {
 		http.Error(w, `{"error":"storage: timeout"}`, e.status)
 		return
@@ -493,6 +502,139 @@ func TestStartCustomDomainCertSweep(t *testing.T) {
 			t.Fatal("the sweep did not stop with its context")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// With no ask and no detach, a pass still runs every
+// customDomainCertSweepInterval, so an attempt that ended with no ask
+// after it still settles.
+func TestCustomDomainCertSweepTicks(t *testing.T) {
+	old := customDomainCertSweepInterval
+	customDomainCertSweepInterval = 20 * time.Millisecond
+	t.Cleanup(func() { customDomainCertSweepInterval = old })
+
+	ctx := context.Background()
+	svc, st := newCustomDomainsHarness(t, nil)
+	edge, on := newCertEdge(t)
+	svc.caddy = on
+	mustCreateSandboxRow(t, st, "sb-a")
+	if err := st.AddCustomDomain(ctx, "sb-a", "a.acme.com", 0); err != nil {
+		t.Fatal(err)
+	}
+	// Issuing with no ask: nothing wakes the sweep, only its ticker.
+	if _, err := st.AdvanceCustomDomainStatus(ctx, "a.acme.com", []models.CustomDomainStatus{models.CustomDomainPendingDNS}, models.CustomDomainIssuing, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	edge.set(func(e *certEdge) { e.stored["a.acme.com"] = true })
+	sweepCtx, cancel := context.WithCancel(ctx)
+	svc.StartCustomDomainCertSweep(sweepCtx)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rows, err := st.ListCustomDomains(ctx, "sb-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows[0].Status == models.CustomDomainReady {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status %q after 5s of 20ms ticks", rows[0].Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	// Wait for the loop to end before the interval is put back.
+	deadline = time.Now().Add(5 * time.Second)
+	for svc.customDomainCerts.running.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("the sweep did not stop with its context")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// When the store cannot take a pass's write, the domain keeps its status,
+// nothing is drained, and the error is logged; the next pass after the
+// store recovers finishes the step. A domain detached while the edge was
+// asked about it is skipped: no write, no drain, no warning.
+func TestCustomDomainCertSweepStoreFailures(t *testing.T) {
+	const host = "a.acme.com"
+	failWrites := `CREATE TRIGGER sweep_fail BEFORE UPDATE ON sandbox_custom_domains BEGIN SELECT RAISE(ABORT, 'planted store failure'); END`
+	for _, tc := range []struct {
+		name string
+		// issuing: the domain is issuing and its certificate stored
+		// before the failing pass.
+		issuing bool
+		// spoil breaks the failing pass; it gets the database path.
+		spoil func(t *testing.T, h *certSweepHarness, path string)
+		// want is the status after the failing pass, and wantLog what the
+		// pass logs ("" for nothing at warn level).
+		want    models.CustomDomainStatus
+		wantLog string
+		// recovered is the status one pass after the store recovers.
+		recovered models.CustomDomainStatus
+	}{
+		{"the ask cannot mark issuing", false, func(t *testing.T, _ *certSweepHarness, path string) {
+			cb96SQL(t, path, failWrites)
+		}, models.CustomDomainPendingDNS, "custom domain: cannot mark issuing", models.CustomDomainIssuing},
+		{"the outcome cannot be written", true, func(t *testing.T, _ *certSweepHarness, path string) {
+			cb96SQL(t, path, failWrites)
+		}, models.CustomDomainIssuing, "planted store failure", models.CustomDomainReady},
+		{"detached while the edge was asked", true, func(t *testing.T, h *certSweepHarness, _ string) {
+			h.edge.set(func(e *certEdge) {
+				e.onAsk = func(method, asked string) {
+					if method == http.MethodGet && asked == host {
+						if err := h.st.RemoveCustomDomain(context.Background(), "sb-a", host); err != nil {
+							t.Error(err)
+						}
+					}
+				}
+			})
+		}, "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCertSweepHarness(t)
+			// The same harness on a store whose file the test can reach.
+			path := filepath.Join(t.TempDir(), "state.db")
+			st, err := store.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+			h.svc.store, h.st = st, st
+			var logs bytes.Buffer
+			h.svc.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			h.attach(t, "sb-a", host)
+			obs := h.svc.CustomDomainIssuanceObserver()
+			if tc.issuing {
+				obs.Started(host)
+				h.pass(t)
+				h.edge.set(func(e *certEdge) { e.stored[host] = true })
+			}
+
+			tc.spoil(t, h, path)
+			obs.Started(host)
+			h.pass(t)
+			if got, _ := h.status(t, host); got != tc.want {
+				t.Fatalf("status after the failing pass = %q, want %q", got, tc.want)
+			}
+			if d := h.drainedHosts(); len(d) != 0 {
+				t.Fatalf("drained %v after the failing pass", d)
+			}
+			if got := logs.String(); (tc.wantLog == "") != (got == "") || !strings.Contains(got, tc.wantLog) {
+				t.Fatalf("logged %q, want %q", got, tc.wantLog)
+			}
+			if tc.recovered == "" {
+				return
+			}
+
+			cb96SQL(t, path, `DROP TRIGGER sweep_fail`)
+			obs.Started(host)
+			h.pass(t)
+			if got, _ := h.status(t, host); got != tc.recovered {
+				t.Fatalf("status once the store recovers = %q, want %q", got, tc.recovered)
+			}
+		})
 	}
 }
 
