@@ -165,8 +165,9 @@ func actionLogCompare(obj ActionLogObject, body []byte) (ActionLogPut, error) {
 // actionLogLine is obj's body as one NDJSON line, the wire form the
 // streams with no read-back share with node batches.
 func actionLogLine(obj ActionLogObject) []byte {
-	body := bytes.TrimRight(obj.Body, "\n")
-	return append(append(make([]byte, 0, len(body)+1), body...), '\n')
+	// A fresh slice, so the newline never lands in obj.Body's spare
+	// capacity.
+	return append(append([]byte(nil), bytes.TrimRight(obj.Body, "\n")...), '\n')
 }
 
 // s3GetObjectAPI is the read the stream needs on top of the batch put.
