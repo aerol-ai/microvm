@@ -18,6 +18,43 @@ while sandboxd runs. On a server, add `--stop` to copy the Raft files at rest
 how long the database copy took; on a 1 GiB `state.db` expect seconds, not
 minutes.
 
+### Online backup of a server
+
+A server can back itself up while it runs, with no stop:
+
+```bash
+aerolvm backup --node server-0 --output /secure/backups/sandboxd-server-0-$(date +%F-%H%M%S).tar.gz
+```
+
+The server takes a Raft snapshot. The archive's `raft/` folder is a copy made
+from it: the snapshot, the recovery files, and `raft-stable.bolt` with the
+server's term and last vote. It has no Raft log. The snapshot stands in for
+it. The database, `/etc/sandboxd` and the server key are copied as above. The
+manifest says `raft_copy=snapshot`, with the snapshot's index and term.
+`sandboxd restore` and `sandboxd restore --bootstrap` read it like any other
+backup.
+
+- Send the call to the server itself. Another node answers 421 and names
+  the node it is.
+- The CLI keeps the file only when its SHA-256 matches the
+  `X-Aerolvm-Backup-Sha256` header. It never writes over a file.
+- One backup runs at a time on a server. A second gets 409 with
+  `Retry-After: 30`. A server that has applied nothing yet, or is in the
+  middle of a membership change, gets 503 with `Retry-After: 5`.
+- Callers: an admin (`fleet.admin`). On a cell that takes links, only the
+  admin token and the operator's own token. A fleet ticket is refused, as on
+  every route that moves sandbox data. These are the callers that may make a
+  server join token, which gets a server the same keys.
+- Each call writes one `cluster: online backup` log line on the server, with
+  the caller, the node, the outcome, the size and the SHA-256. On a remote
+  cell the action log has its intent and its outcome.
+- A node in privilege mode split refuses (409). Use `sudo sandboxd backup
+  --stop` there.
+
+While the archive is written, the server holds it in `online-backup/` next to
+`state.db`. It is deleted before the first byte is sent. A crash can leave
+it behind; the next backup clears the folder.
+
 ## Severity
 
 | Severity | Criteria |

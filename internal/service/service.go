@@ -864,6 +864,12 @@ type Service struct {
 	cluster      cluster.Client
 	clusterMu    sync.Mutex
 	clusterReady atomic.Bool
+	// onlineBackupMu lets one online backup run at a time, from its start
+	// to the close of its archive (online_backup.go).
+	onlineBackupMu sync.Mutex
+	// onlineBackupConfigDir is the config folder a backup holds; "" is
+	// /etc/sandboxd (nodeops.DefaultConfigDir). Tests set it.
+	onlineBackupConfigDir string
 	// ownership is the worker's ownership lease and fence
 	// (ownership_lease.go). Zero value: not begun, fences nothing.
 	ownership ownershipLease

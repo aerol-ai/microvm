@@ -259,6 +259,7 @@ var enrollmentScopeRows = map[string]string{
 	"POST /v1/cluster/join-tokens":                            "s--YY",
 	"POST /v1/cluster/leader/transfer":                        "---YY",
 	"POST /v1/cluster/nodes/{id}/cordon":                      "s--YY",
+	"POST /v1/cluster/nodes/{id}/backup":                      "---YY", // the handler refuses C too (over the link: TestClusterNodeBackupRefusals)
 	"POST /v1/cluster/nodes/{id}/drain":                       "---YY",
 	"POST /v1/cluster/nodes/{id}/evacuate":                    "s--YY",
 	"POST /v1/cluster/nodes/{id}/gone":                        "s--YY",

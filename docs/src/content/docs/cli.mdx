@@ -389,6 +389,18 @@ You can stop every new create on the whole cluster for a while, for maintenance 
 
 This is not the [create policy file](/enterprise/create-policy/), which limits what one create may ask for, and not the brake above, which holds moves when many nodes die. Pause and resume need an admin who is a named person, like a brake release, and go in the audit log with your name. If someone changed the setting while your command ran, it stops and says so: run `aerolvm create-control` to see the new state, then run yours again. Running the same pause or resume twice changes nothing. On a remote cell only Aerol's fleet manager can change it.
 
+### Back up a server
+
+```bash
+aerolvm backup --node server-0 --output server-0-$(date +%F).tar.gz
+```
+
+The server copies its records while it runs. Nothing stops, and its sandboxes keep running. The file is the same as `sudo sandboxd backup` writes on the node, so `sandboxd restore` reads it. Send the command to that server's own address: another node refuses it and says which node it is.
+
+The command keeps the file only when its SHA-256 matches the one the server sent. It never writes over a file that exists. It is not retried. A server takes one backup at a time: a second one fails with "try again" until the first ends. It needs an admin. On a remote cell, only the admin token and the operator's own token may back up a server. Each backup goes in the server's log with who asked, the size and the SHA-256.
+
+The file holds the server's keys, unless the cluster uses [wrapped key custody](/enterprise/key-custody/). Keep it encrypted. See [Back up and recover](/cluster/backup/).
+
 ### After a restore
 
 When the cluster's servers are restored from a backup, the backup may not know about sandboxes made, moved or deleted after it was taken. The cluster does not guess. Those sandboxes wait where they are until you, or their owner, decide: nothing starts, moves or deletes them on the cluster's word. Most wait only minutes, until their node proves that nothing changed.
