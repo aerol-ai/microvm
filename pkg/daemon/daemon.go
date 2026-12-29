@@ -1489,15 +1489,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 				Fraction: cfg.ACMEDaemonBudgetFraction,
 				Logger:   logger,
 			})
-			askHandler := ingressproxy.NewTLSAskHandler(ingressproxy.TLSAskDeps{
-				Resolver:    clusterAwareDomainResolver{cluster: svc.Cluster(), store: db},
-				BaseDomain:  cfg.Domain,
-				NegCacheTTL: 60 * time.Second,
-				NegCacheCap: 10000,
-				Logger:      logger,
-				Budget:      acmeBudget,
-				Tracker:     issuanceObservers{ingressproxy.DefaultIssuanceTracker(), svc.CustomDomainIssuanceObserver()},
-			})
+			askHandler := ingressproxy.NewTLSAskHandler(tlsAskDeps(cfg, svc.Cluster(), db, logger, acmeBudget, svc.CustomDomainIssuanceObserver()))
 			ingressproxy.RegisterTLSAsk(ingressMux, askHandler)
 			svc.AttachCustomDomainCacheEvicter(askHandler)
 			askURL := "http://" + cfg.InternalIngressAddr + ingressproxy.TLSAskPath

@@ -17,6 +17,8 @@ const (
 	AskResultBadRequest   = "bad_request"   // 400 — missing/malformed query
 	AskResultResolveError = "resolve_error" // 500 — resolver transient outage
 	AskResultThrottled    = "throttled"     // 429 — daemon ACME budget exhausted
+	AskResultNotOwner     = "not_owner"     // 403 — cluster mode: another node owns the name's sandbox
+	AskResultOwnerUnknown = "owner_unknown" // 503 — cluster mode: no placement known here for the sandbox yet
 )
 
 var (

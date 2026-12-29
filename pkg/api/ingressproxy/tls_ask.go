@@ -43,6 +43,16 @@ type CustomDomainResolver interface {
 	ResolveCustomDomain(ctx context.Context, hostname string) (string, error)
 }
 
+// SandboxOwnerChecker says whether this node owns a sandbox now. In cluster
+// mode it reads the local Raft FSM's placement (an in-memory lookup), so
+// the ask stays in-process.
+type SandboxOwnerChecker interface {
+	// OwnsSandbox reports whether this node owns sandboxID now. An error
+	// means the owner is not known here yet: no placement for the
+	// sandbox, or this node's FSM lags a leader change or a move.
+	OwnsSandbox(sandboxID string) (bool, error)
+}
+
 // TLSAskDeps wires the ask handler. BaseDomain is the wildcard zone served
 // out of cfg.Domain — when set, requests for the apex or any subdomain pass
 // through with 200 as defense in depth (Caddy's wildcard policy should
@@ -66,6 +76,19 @@ type TLSAskDeps struct {
 	// tracking. Wired to the package-global tracker in production via the
 	// helpers in metrics.go; tests can substitute a stub.
 	Tracker IssuanceObserver
+	// Owner, when set, limits OK answers to the node that owns the
+	// name's sandbox (#2624). The daemon sets it in cluster mode only.
+	// Nil: one node holds every sandbox, so every known name is this
+	// node's.
+	//
+	// Only the owner serves a custom domain. A node that is not the
+	// owner and answered OK would let its Caddy order a certificate (and
+	// spend the ACME budget) for a name it never serves, or load the
+	// owner's certificate from shared storage, which Caddy asks about
+	// first too. Neither answer is negative-cached: the owner can change
+	// at any time (a move, a failover), and the new owner's first ask
+	// must pass.
+	Owner SandboxOwnerChecker
 }
 
 // IssuanceObserver hears each OK ask without depending on the concrete
@@ -136,6 +159,10 @@ func (h *TLSAskHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	sandboxID, err := h.deps.Resolver.ResolveCustomDomain(r.Context(), host)
 	if err == nil {
+		// Owner check before the budget, so a refusal spends none.
+		if h.deps.Owner != nil && !h.ownsSandbox(w, r, host, sandboxID) {
+			return
+		}
 		// Daemon-wide ACME budget brake (OV5A). Reserve only after the
 		// hostname is known to be ours so unknown-host floods can't
 		// drain the bucket. A nil budget allows unconditionally.
@@ -176,6 +203,29 @@ func (h *TLSAskHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.deps.Logger.WarnContext(r.Context(), "tls-ask resolve failed", "host", host, "err", err)
 	RecordAskResult(AskResultResolveError)
 	http.Error(w, "resolve failed", http.StatusInternalServerError)
+}
+
+// ownsSandbox answers the ask with a refusal unless this node owns
+// sandboxID, and reports whether it does. Not the owner: 403. Owner not
+// known yet: 503, logged at debug, since it is routine for a moment after
+// a create, a move or a leader change. Neither is negative-cached.
+func (h *TLSAskHandler) ownsSandbox(w http.ResponseWriter, r *http.Request, host, sandboxID string) bool {
+	owns, err := h.deps.Owner.OwnsSandbox(sandboxID)
+	if err != nil {
+		h.deps.Logger.DebugContext(r.Context(), "tls-ask: the owner of the name's sandbox is not known here yet; refused",
+			"host", host, "sandbox_id", sandboxID, "err", err)
+		RecordAskResult(AskResultOwnerUnknown)
+		http.Error(w, "owner not known yet", http.StatusServiceUnavailable)
+		return false
+	}
+	if !owns {
+		h.deps.Logger.DebugContext(r.Context(), "tls-ask: another node owns the name's sandbox; refused",
+			"host", host, "sandbox_id", sandboxID)
+		RecordAskResult(AskResultNotOwner)
+		http.Error(w, "not this node's domain", http.StatusForbidden)
+		return false
+	}
+	return true
 }
 
 // normalizeAskHost lower-cases the host and strips a trailing dot. Caddy
