@@ -642,12 +642,20 @@ deletes for that long (at most `SB_AUDIT_DELETED_INDEX_MAX` records in
 all, 100000 by default). Set it back once the workers have placed their
 sandboxes again.
 
-Not built yet (plans/managed-sandbox-plane.md Phase 3 item 7): a cell
-generation that makes every node read the whole token list again after a
-restore, a list on each gateway that keeps refusing what it saw revoked,
-one `aerolvm` command that re-applies the revocations, a command that
-lists denied nodes, and a put-back after a restore that keeps every
-sandbox a worker still holds. Until then, use the steps above.
+Built (plans/managed-sandbox-plane.md Phase 3 item 7), in
+[cell-generation.md](cell-generation.md):
+
+- The cell generation. A restore gives the cell a new id, and every
+  gateway and worker then reads the whole token list and the deleted
+  nodes again.
+- The carry. Each gateway and worker keeps refusing the tokens and node
+  certificates it saw revoked, after the restore too.
+- The put-back. A worker keeps every sandbox it still holds, and the
+  ones the restored cell does not know wait for a person
+  ([Restore holds waiting](cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting)).
+
+Not built yet: one `aerolvm` command that re-applies the revocations, and
+a command that lists denied nodes. Until then, use the steps above.
 
 ## Rollback
 
