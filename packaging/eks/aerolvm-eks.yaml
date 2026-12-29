@@ -217,10 +217,12 @@ Parameters:
       Managed by Aerol only. The address where this cell trades its
       enrollment token for its link, such as https://enroll.link.example.
       The launch link fills it in.
-  # NoEcho, and only the Secret below reads it: the Install custom
-  # resource's properties reach CodeBuild as plain environment variables,
-  # which anyone who may read the build sees, and the input check gets only
-  # whether it is set (TestEKSStackEnrollmentTokenStaysInItsSecret).
+  # NoEcho, and only two resources read it: its Secret, and the function
+  # that answers its fingerprint (EnrollmentTokenFingerprint). The Install
+  # custom resource's properties reach CodeBuild as plain environment
+  # variables, which anyone who may read the build sees, so Install gets
+  # only the fingerprint, and the input check gets only whether it is set
+  # (TestEKSStackEnrollmentTokenStaysInItsSecret).
   EnrollmentToken:
     Type: String
     Default: ""
@@ -813,6 +815,33 @@ Resources:
                 }
               ]
             }
+        # Managed mode only: read the enrollment token, once, to hand it to
+        # the cluster as a Kubernetes Secret. Its key opens it only through
+        # Secrets Manager. No right on the data ring's key: the ring is
+        # wrapped in a pod under the gateways' and workers' own role.
+        - !If
+          - Managed
+          - PolicyName: aerolvm-installer-managed
+            PolicyDocument: !Sub |
+              {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Sid": "ReadTheEnrollmentToken",
+                    "Effect": "Allow",
+                    "Action": "secretsmanager:GetSecretValue",
+                    "Resource": "${EnrollmentTokenSecret}"
+                  },
+                  {
+                    "Sid": "OpenItThroughSecretsManager",
+                    "Effect": "Allow",
+                    "Action": "kms:Decrypt",
+                    "Resource": "${SecretsKey.Arn}",
+                    "Condition": { "StringEquals": { "kms:ViaService": "secretsmanager.${AWS::Region}.amazonaws.com" } }
+                  }
+                ]
+              }
+          - !Ref AWS::NoValue
 
   # The helper Lambda starts the installer and runs the network clean-up.
   HelperRole:
@@ -1022,6 +1051,82 @@ Resources:
       Description: !Sub AerolVM ${AWS::StackName} - the one-time enrollment token, pasted from the Aerol console. Useless once the cell has linked.
       KmsKeyId: !GetAtt SecretsKey.Arn
       SecretString: !Ref EnrollmentToken
+
+  # The token's fingerprint for Install (#2565): the first 16 hex digits
+  # of its SHA-256. CloudFormation has no hash function, and a new token
+  # alone changes no Install property, so the installer would not run
+  # again to give the cluster the new one. This function is the only code
+  # besides the Secret that sees the token. It holds no AWS right but its
+  # logs, keeps the token only in memory, never prints it, and answers
+  # only the fingerprint. It waits for the input check, as the Secret
+  # does. No dead-letter queue: a failed call keeps no copy of its event.
+  EnrollmentTokenFingerprintRole:
+    Type: AWS::IAM::Role
+    Condition: Managed
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  EnrollmentTokenFingerprintFunction:
+    Type: AWS::Lambda::Function
+    Condition: Managed
+    Properties:
+      Description: Answers a one-way fingerprint of the enrollment token, so a new token runs the installer again.
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt EnrollmentTokenFingerprintRole.Arn
+      LoggingConfig: { LogGroup: !Ref InstallerLogs, LogFormat: Text }
+      Code:
+        ZipFile: |
+          import hashlib
+          import json
+          import urllib.request
+
+
+          def respond(event, status, data, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or status,
+                  "PhysicalResourceId": event.get("PhysicalResourceId") or "%s-%s" % (
+                      event["LogicalResourceId"], event["StackId"].rsplit("/", 1)[-1]),
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data,
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=30)
+
+
+          def handler(event, context):
+              # Never the event: its properties hold the token.
+              print(json.dumps({k: event.get(k) for k in ("RequestType", "LogicalResourceId")}))
+              try:
+                  data = {}
+                  if event["RequestType"] != "Delete":
+                      token = event["ResourceProperties"]["Token"]
+                      data = {"Fingerprint": hashlib.sha256(token.encode()).hexdigest()[:16]}
+                  respond(event, "SUCCESS", data)
+              except Exception as err:
+                  # The name only: an error's text may quote what it read.
+                  respond(event, "FAILED", {}, "The token's fingerprint failed: %s" % type(err).__name__)
+
+  EnrollmentTokenFingerprint:
+    Type: Custom::AerolvmTokenFingerprint
+    Condition: Managed
+    DependsOn: InputCheck
+    Properties:
+      ServiceToken: !GetAtt EnrollmentTokenFingerprintFunction.Arn
+      ServiceTimeout: 60
+      Token: !Ref EnrollmentToken
 
   # The nodes reach AWS with IRSA, not EKS Pod Identity: the workers' egress
   # NetworkPolicy keeps them off the Pod Identity agent's link-local address
@@ -1609,6 +1714,280 @@ Resources:
               EOF
               }
 
+              # ---- Managed mode (ApiUrl set): Aerol runs the orchestrator, and
+              # this cluster runs the gateways and workers as a remote cell
+              # (plans/managed-sandbox-plane.md Phase 6 item 1).
+
+              # The hex SHA-256 of stdin.
+              sha256_hex() { python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'; }
+
+              # A Secret from kubectl create --dry-run on stdin, applied server-side:
+              # a client-side apply would keep a copy of its data in an annotation.
+              apply_secret() { kubectl apply --server-side --field-manager=aerolvm-stack -f - >/dev/null; }
+
+              # A string as a quoted YAML scalar (JSON is YAML), so no address
+              # from the launch link can break the values file.
+              yaml_str() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
+
+              # The cell's own root and data-plane CAs, a trial root through
+              # cert-manager: a self-signed root that signs the data-plane CA (the
+              # gateways' and workers' certificates) and, through the operator,
+              # the orchestrator's sub-CA. Neither key may change at a renewal
+              # (rotationPolicy Never): the cell's id is the root key's hash, and
+              # rolePins.dataPlane pins the data-plane CA's key.
+              trial_cas() {
+                cat <<EOF
+              apiVersion: cert-manager.io/v1
+              kind: ClusterIssuer
+              metadata: { name: aerolvm-selfsigned }
+              spec: { selfSigned: {} }
+              ---
+              apiVersion: cert-manager.io/v1
+              kind: Certificate
+              metadata: { name: aerolvm-root, namespace: cert-manager }
+              spec:
+                isCA: true
+                commonName: AerolVM ${CLUSTER_NAME} root
+                secretName: aerolvm-root-ca
+                duration: 87600h
+                privateKey: { algorithm: ECDSA, size: 384, rotationPolicy: Never }
+                issuerRef: { kind: ClusterIssuer, name: aerolvm-selfsigned }
+              ---
+              apiVersion: cert-manager.io/v1
+              kind: ClusterIssuer
+              metadata: { name: aerolvm-root }
+              spec: { ca: { secretName: aerolvm-root-ca } }
+              ---
+              apiVersion: cert-manager.io/v1
+              kind: Certificate
+              metadata: { name: aerolvm-data-plane-ca, namespace: cert-manager }
+              spec:
+                isCA: true
+                commonName: AerolVM ${CLUSTER_NAME} data plane
+                secretName: aerolvm-data-plane-ca
+                duration: 43800h
+                privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Never }
+                issuerRef: { kind: ClusterIssuer, name: aerolvm-root }
+              ---
+              apiVersion: cert-manager.io/v1
+              kind: ClusterIssuer
+              metadata: { name: aerolvm-data-plane-ca }
+              spec: { ca: { secretName: aerolvm-data-plane-ca } }
+              EOF
+              }
+
+              # The enrollment token, from Secrets Manager into the Secret the
+              # operator trades (aerolvm-enrollment-token). It is held in one
+              # shell variable, never exported, and goes on through printf (a
+              # builtin) and pipes: never on a command line, in a file or the log.
+              read_token() {
+                aws secretsmanager get-secret-value --region "$AWS_REGION" --secret-id "$ENROLLMENT_TOKEN_SECRET_ARN" \
+                  --query SecretString --output text | tr -d '\r\n'
+              }
+
+              enrollment_token() {
+                # Once the cell has linked, the token is spent and the operator
+                # never trades again: it does not go back into the cluster.
+                local enrolled token="" i
+                enrolled="$(kubectl -n aerolvm-system get aerolcluster aerolvm -o jsonpath='{.status.conditions[?(@.type=="Enrolled")].status}' 2>/dev/null)" || enrolled=""
+                if [ "$enrolled" = True ]; then
+                  echo "The cell has linked to Aerol: its enrollment token is spent and stays out of the cluster."
+                  return 0
+                fi
+                # The token this stack operation stored, by its fingerprint
+                # (Install's ENROLLMENT_TOKEN_FINGERPRINT): a read just after the
+                # update may still see the old one. The value checked is the
+                # value handed on: one read, not a second that could be older.
+                STEP="reading the enrollment token from Secrets Manager"
+                for i in $(seq 1 12); do
+                  token="$(read_token)" || token=""
+                  [ "$(printf '%s' "$token" | sha256_hex | cut -c1-16)" = "$ENROLLMENT_TOKEN_FINGERPRINT" ] && break
+                  if [ "$i" -eq 12 ]; then
+                    STEP="reading the enrollment token: Secrets Manager does not hold the token this stack operation stored"
+                    exit 1
+                  fi
+                  sleep 5
+                done
+                STEP="handing the enrollment token to the cluster"
+                printf '%s' "$token" | kubectl -n aerolvm-system create secret generic aerolvm-enrollment-token \
+                  --from-file=token=/dev/stdin --dry-run=client -o yaml | apply_secret
+                token=""
+              }
+
+              # Before helm: the CAs, the data-plane CA's chain and pin, the key
+              # store's settings, the token, and the chart values of a remote cell.
+              managed_setup() {
+                STEP="making the cell's root and data-plane CAs"
+                trial_cas | kubectl apply -f -
+                kubectl -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca \
+                  --for=condition=Ready --timeout=5m
+
+                # The chain the operator sends with the signed sub-CA: the
+                # data-plane CA, then the root. Certificates only, never a key.
+                STEP="reading the data-plane CA"
+                kubectl -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath='{.data.tls\.crt}' | base64 -d |
+                  openssl x509 >/tmp/data-plane-ca.pem
+                kubectl -n cert-manager get secret aerolvm-root-ca -o jsonpath='{.data.tls\.crt}' | base64 -d |
+                  openssl x509 >/tmp/root-ca.pem
+                cat /tmp/data-plane-ca.pem /tmp/root-ca.pem >/tmp/data-plane-chain.pem
+                local dp_pin
+                dp_pin="sha256:$(openssl x509 -in /tmp/data-plane-ca.pem -pubkey -noout | openssl pkey -pubin -outform der | sha256_hex)"
+                [[ "$dp_pin" =~ ^sha256:[0-9a-f]{64}$ ]]
+                kubectl -n aerolvm-system create secret generic aerolvm-data-plane-ca-chain \
+                  --from-file=ca.crt=/tmp/data-plane-chain.pem --dry-run=client -o yaml | apply_secret
+
+                # The data ring's key store: settings only. The gateways and
+                # workers reach KMS as DataRingRole (IRSA).
+                STEP="writing the data ring's key store settings"
+                kubectl -n aerolvm-system create secret generic aerolvm-key-store --from-literal=SB_SECRET_PROVIDER=awskms \
+                  --from-literal=SB_SECRET_AWS_KMS_KEY_ID="$DATA_RING_KEY_ARN" --from-literal=AWS_REGION="$AWS_REGION" \
+                  --dry-run=client -o yaml | apply_secret
+
+                enrollment_token
+
+                STEP="writing the chart values of a remote cell"
+                local q_api q_join q_enroll q_role q_links
+                q_api="$(yaml_str "$API_URL")"
+                q_join="$(yaml_str "$JOIN_URL")"
+                q_enroll="$(yaml_str "$ENROLL_URL")"
+                q_role="$(yaml_str "$DATA_RING_ROLE_ARN")"
+                q_links="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1].split(",")))' "$LINK_ENDPOINTS")"
+                # identity: the gateways and workers take the API tokens made on
+                # Aerol's orchestrator, and refuse the admin token from the
+                # network. audit.credentials: the IRSA role on the nodes' accounts
+                # and the gateways' one. DataRingRole trusts only the workers'
+                # node account and the gateways' account.
+                cat > /tmp/values-managed.yaml <<EOF
+              identity:
+                enabled: true
+              audit:
+                credentials:
+                  serviceAccount:
+                    create: true
+                    annotations: { eks.amazonaws.com/role-arn: ${q_role} }
+              cluster:
+                externalCA:
+                  issuerRef: { kind: ClusterIssuer, name: aerolvm-data-plane-ca }
+                  rolePins:
+                    dataPlane: ["${dp_pin}"]
+                orchestrator:
+                  remote:
+                    apiURL: ${q_api}
+                    joinURL: ${q_join}
+                    endpoints: ${q_links}
+                    enrollmentTokenSecret: aerolvm-enrollment-token
+                    enrollURL: ${q_enroll}
+                    dataPlaneCASecret: aerolvm-data-plane-ca-chain
+                    dataRing:
+                      wrappedKeySecret: aerolvm-data-ring
+                      keyStoreSecret: aerolvm-key-store
+                      provider: awskms
+                    subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
+              EOF
+              }
+
+              # The data ring, made once: a pod under the workers' account
+              # (DataRingRole through IRSA) makes a new ring, wraps it with
+              # DataRingKey and hands back only the wrapped file, in its
+              # termination message. The plain ring never leaves the pod, and the
+              # installer holds no right on the key. The image is the release's
+              # own, as the chart names it.
+              ring_wrap_pod() {
+                cat <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: aerolvm-ring-wrap
+                namespace: aerolvm-workers
+                labels: { app.kubernetes.io/name: aerolvm-ring-wrap }
+              spec:
+                restartPolicy: Never
+                serviceAccountName: aerolvm-node
+                automountServiceAccountToken: false
+                enableServiceLinks: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65532
+                  runAsGroup: 65532
+                  fsGroup: 65532
+                  seccompProfile: { type: RuntimeDefault }
+                containers:
+                  - name: wrap
+                    image: ${1}
+                    command: [sh, -c, 'sandboxd key wrap --generate && cat /ring/wrapped >/dev/termination-log']
+                    env:
+                      - { name: SB_CREDENTIAL_KEY_CUSTODY, value: wrapped }
+                      - { name: SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH, value: /ring/wrapped }
+                      - { name: SB_SECRET_PROVIDER, value: awskms }
+                      - { name: SB_SECRET_AWS_KMS_KEY_ID, value: "${DATA_RING_KEY_ARN}" }
+                      - { name: AWS_REGION, value: "${AWS_REGION}" }
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities: { drop: [ALL] }
+                    resources:
+                      requests: { cpu: 50m, memory: 64Mi }
+                      limits: { memory: 256Mi }
+                    volumeMounts: [{ name: ring, mountPath: /ring }]
+                    terminationMessagePolicy: FallbackToLogsOnError
+                volumes: [{ name: ring, emptyDir: { medium: Memory } }]
+              EOF
+              }
+
+              ring_wrap() {
+                # Only when the cell has no ring: a second one would split it.
+                if kubectl -n aerolvm-system get secret aerolvm-data-ring -o name >/dev/null 2>&1; then
+                  return 0
+                fi
+                STEP="wrapping a new data ring with the cell's KMS key"
+                local image phase="" i
+                image="$(helm get values aerolvm --namespace aerolvm-system --all -o json | python3 -c '
+              import json, sys
+              v = json.load(sys.stdin)["image"]
+              reg, tag = v.get("registry") or "ghcr.io/aerol-ai", v.get("tag") or "v" + sys.argv[1]
+              digest = (v.get("digests") or {}).get("aerolvm", "") if reg == "ghcr.io/aerol-ai" and not v.get("tag") else ""
+              print("%s/aerolvm:%s%s" % (reg.rstrip("/"), tag, "@" + digest if digest else ""))' "$AEROLVM_VERSION")"
+                kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found >/dev/null
+                ring_wrap_pod "$image" | kubectl apply -f -
+                for i in $(seq 1 120); do
+                  phase="$(kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath='{.status.phase}')" || phase=""
+                  case "$phase" in Succeeded | Failed) break ;; esac
+                  sleep 5
+                done
+                local msg='{.status.containerStatuses[0].state.terminated.message}'
+                if [ "$phase" != Succeeded ]; then
+                  # On a failure the message is the end of sandboxd's log.
+                  echo "---- the data ring pod (${phase:-not finished}) ----"
+                  kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath="$msg" || true
+                  echo
+                  exit 1
+                fi
+                [ "$(kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath="$msg" | wc -c)" -gt 0 ]
+                kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath="$msg" |
+                  kubectl -n aerolvm-system create secret generic aerolvm-data-ring --from-file=wrapped=/dev/stdin \
+                    --dry-run=client -o yaml | apply_secret
+                kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found >/dev/null
+              }
+
+              # After helm: the ring, then the enrollment, until a gateway links
+              # (condition Enrolled, reason Linked). The token is spent then, so
+              # its Kubernetes copy goes; the operator never trades again.
+              managed_finish() {
+                ring_wrap
+                STEP="waiting for the cell to link to Aerol"
+                if ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=30m; then
+                  local where
+                  where="$(kubectl -n aerolvm-system get aerolcluster aerolvm \
+                    -o jsonpath='{range .status.conditions[?(@.type=="Enrolled")]}{.reason}: {.message}{end}' 2>/dev/null)" || where=""
+                  STEP="waiting for the cell to link to Aerol: after 30 minutes its enrollment is at ${where:-no Enrolled condition yet}"
+                  exit 1
+                fi
+                kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found >/dev/null
+                trap - EXIT
+                respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running and linked to Aerol." \
+                  "not run: the cell is linked to Aerol (Enrolled), and aerolvm k8s verify needs an API token from Aerol's orchestrator for its sandbox probes; run it after aerolvm login"
+              }
+
               install_aerolvm() {
                 STEP="downloading helm, kubectl and the aerolvm CLI"
                 k8s_tools
@@ -1815,6 +2194,14 @@ Resources:
                     provisioner: karpenter
                     maxMachineAge: 720h
               EOF
+                # Managed mode: a remote cell's values, given to helm last. Its
+                # file holds no list another file sets.
+                local managed_args=()
+                if [ -n "${API_URL:-}" ]; then
+                  managed_setup
+                  managed_args=(-f /tmp/values-managed.yaml)
+                  STEP="installing AerolVM ${AEROLVM_VERSION}"
+                fi
                 # RaftLogDisk: a values file of its own, so a stack with it Disabled
                 # gives helm what it gave before the option. Helm merges it into
                 # cluster.servers; it holds no list, so its place among the files
@@ -1879,7 +2266,14 @@ Resources:
                   probe_runtimes=gvisor,firecracker
                 fi
                 helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm \
-                  --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait --timeout 10m
+                  --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} ${managed_args[@]+"${managed_args[@]}"} --wait --timeout 10m
+
+                # A remote cell has no admin token and no servers here: its end is
+                # the enrollment (managed_finish), which answers CloudFormation.
+                if [ -n "${API_URL:-}" ]; then
+                  managed_finish
+                  return 0
+                fi
 
                 STEP="waiting for the AerolVM cluster to be Ready"
                 kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=jsonpath='{.status.phase}'=Ready --timeout=25m
@@ -2919,6 +3313,19 @@ Resources:
       # property re-runs the whole installer on the next update.
       ENROLLMENT_TOKEN_SECRET_ARN: !If [Managed, !Ref EnrollmentTokenSecret, !Ref AWS::NoValue]
       DATA_RING_KEY_ARN: !If [Managed, !GetAtt DataRingKey.Arn, !Ref AWS::NoValue]
+      DATA_RING_ROLE_ARN: !If [Managed, !GetAtt DataRingRole.Arn, !Ref AWS::NoValue]
+      # The orchestrator's three addresses and the enrollment service's,
+      # for the chart's cluster.orchestrator.remote.
+      API_URL: !If [Managed, !Ref ApiUrl, !Ref AWS::NoValue]
+      JOIN_URL: !If [Managed, !Ref JoinUrl, !Ref AWS::NoValue]
+      LINK_ENDPOINTS: !If [Managed, !Ref LinkEndpoints, !Ref AWS::NoValue]
+      ENROLL_URL: !If [Managed, !Ref EnrollUrl, !Ref AWS::NoValue]
+      # A short one-way fingerprint of the token, never the token (#2565).
+      # A new token alone changes no other property, so without it the
+      # installer would not run again and the cluster would keep the old
+      # token. The installer also checks that Secrets Manager hands it the
+      # token with this fingerprint.
+      ENROLLMENT_TOKEN_FINGERPRINT: !If [Managed, !GetAtt EnrollmentTokenFingerprint.Fingerprint, !Ref AWS::NoValue]
       NITRO_MEMPOOL: !If [NitroPoolForType, !FindInMap [WorkerMachine, !Ref WorkerInstanceType, NitroPool], !Sub "${NitroMemoryPoolGiB}G@0"]
 
 Outputs:

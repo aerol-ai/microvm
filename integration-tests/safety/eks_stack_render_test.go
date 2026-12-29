@@ -42,14 +42,29 @@ func eksInstallerEnv() map[string]string {
 // reads its input before it logs, so the command piped into it (which
 // logs first) is always above it.
 var stackInstallerStubs = map[string]string{
+	// A Secret made from stdin (managed mode: the enrollment token, the
+	// wrapped data ring) keeps its data in a file of its own under
+	// $STUB_SECRETS, never in the log, and prints only its name.
 	"kubectl": `case " $* " in *" port-forward "*) exec sleep 30 ;; esac
 body=""
 case " $* " in *" -f - "*) body="$(cat)" ;; esac
+name="" prev=""
+for a in "$@"; do [ "$prev" = generic ] && name="$a"; prev="$a"; done
+case " $* " in *"=/dev/stdin "*) cat >"$STUB_SECRETS/$name" ;; esac
 log "kubectl $*"
 case " $* " in
   *" -f - "*) printf '%s\n' "$body" | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"; echo "---- end" >>"$STUB_LOG" ;;
 esac
 case " $* " in
+  *" create secret generic "*) printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n' "$name" ;;
+  *" get secret aerolvm-root-ca "*) base64 <"$STUB_ROOT_CA" | tr -d '\n' ;;
+  *" get secret aerolvm-data-plane-ca "*) base64 <"$STUB_DATA_PLANE_CA" | tr -d '\n' ;;
+  *" get secret aerolvm-data-ring "*) [ -n "${STUB_RING_EXISTS:-}" ] || exit 1 ;;
+  *" get aerolcluster aerolvm "*"{.reason}"*) printf '%s' "${STUB_ENROLLED_AT:-}" ;;
+  *" get aerolcluster aerolvm "*) printf '%s' "${STUB_ENROLLED:-}" ;;
+  *" wait aerolcluster/aerolvm --for=condition=Enrolled "*) [ -z "${STUB_ENROLL_TIMEOUT:-}" ] || exit 1 ;;
+  *" get pod aerolvm-ring-wrap "*"{.status.phase}"*) printf '%s' "${STUB_RING_PHASE:-Succeeded}" ;;
+  *" get pod aerolvm-ring-wrap "*) printf '%s' "${STUB_RING_MESSAGE-}" ;;
   *" get secret "*) printf 'dG9rZW4=' ;;
   *" get pv "*) [ -z "${STUB_PV_FAIL:-}" ] || exit 1; printf '%b' "${STUB_PVS:-}" ;;
   *" get pvc "*) [ -z "${STUB_PVC_FAIL:-}" ] || exit 1; printf '%b' "${STUB_PVCS:-}" ;;
@@ -65,13 +80,16 @@ for a in "$@"; do
   fi
   prev="$a"
 done
-case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; *" show crds "*) [ -z "${STUB_FAIL_CRDS:-}" ] || exit 1; cat "$STUB_CHART_CRDS" ;; esac`,
+case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; *" show crds "*) [ -z "${STUB_FAIL_CRDS:-}" ] || exit 1; cat "$STUB_CHART_CRDS" ;; *" get values "*) printf '%s' "$STUB_HELM_VALUES" ;; esac`,
 	"aerolvm": `log "aerolvm $*"
 case "$1" in
   create) [ -n "${STUB_FAIL_RUNTIME:-}" ] && [[ " $* " == *" --runtime $STUB_FAIL_RUNTIME "* ]] && exit 1; echo sb-1 ;;
   exec) while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; "$@" ;;
 esac`,
-	"aws": `log "aws $*"`,
+	// The enrollment token's secret answers $STUB_TOKEN, as the CLI's
+	// text output does: with a newline.
+	"aws": `log "aws $*"
+case " $* " in *" secretsmanager get-secret-value "*) printf '%s\n' "${STUB_TOKEN-}" ;; esac`,
 	// A download writes a file whose checksum line names the CLI; the answer
 	// to CloudFormation (a PUT of a file) is kept.
 	"curl": `out="" prev=""
@@ -94,6 +112,10 @@ type eksInstallerRun struct {
 	response map[string]any
 	err      error
 	output   string
+	// secrets is each Secret made from stdin, by name: its data.
+	secrets map[string]string
+	// work is the run's folder, which the script took for /tmp.
+	work string
 }
 
 // runEKSInstaller runs the installer script with env and stub tools.
@@ -101,8 +123,8 @@ type eksInstallerRun struct {
 func runEKSInstaller(t *testing.T, script string, env map[string]string, chartValues string, extra map[string]string) eksInstallerRun {
 	t.Helper()
 	dir := t.TempDir()
-	work, bin := filepath.Join(dir, "work"), filepath.Join(dir, "bin")
-	for _, d := range []string{work, bin} {
+	work, bin, secrets := filepath.Join(dir, "work"), filepath.Join(dir, "bin"), filepath.Join(dir, "secrets")
+	for _, d := range []string{work, bin, secrets} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -128,7 +150,8 @@ func runEKSInstaller(t *testing.T, script string, env map[string]string, chartVa
 	cmd := exec.Command("bash", path)
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"WORK="+work, "STUB_LOG="+logPath, "STUB_RESPONSE="+response, "STUB_CHART_VALUES="+values,
-		"STUB_CHART_CRDS="+filepath.Join(repoRoot(t), "charts", "aerolvm", "crds", "aerolvm.io_aerolclusters.yaml"))
+		"STUB_CHART_CRDS="+filepath.Join(repoRoot(t), "charts", "aerolvm", "crds", "aerolvm.io_aerolclusters.yaml"),
+		"STUB_SECRETS="+secrets, `STUB_HELM_VALUES={"image": {"registry": "ghcr.io/aerol-ai", "tag": ""}}`)
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
@@ -136,9 +159,15 @@ func runEKSInstaller(t *testing.T, script string, env map[string]string, chartVa
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 	out, err := cmd.CombinedOutput()
-	run := eksInstallerRun{err: err, output: string(out)}
+	run := eksInstallerRun{err: err, output: string(out), secrets: map[string]string{}, work: work}
 	raw, _ := os.ReadFile(logPath)
 	run.log = string(raw)
+	if made, rerr := os.ReadDir(secrets); rerr == nil {
+		for _, e := range made {
+			data, _ := os.ReadFile(filepath.Join(secrets, e.Name()))
+			run.secrets[e.Name()] = string(data)
+		}
+	}
 	if raw, rerr := os.ReadFile(response); rerr == nil {
 		if jerr := json.Unmarshal(raw, &run.response); jerr != nil {
 			t.Fatalf("the answer to CloudFormation is not JSON: %v\n%s", jerr, raw)

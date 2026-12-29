@@ -5,6 +5,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -116,6 +117,66 @@ var managedParts = map[string]struct {
 		// KMS refuses a key policy that names a role IAM has not spread yet.
 		dependsOn(t, "DataRingKey", r, "SystemNodes")
 	}},
+	// The token's fingerprint (#2565): the one piece of code besides the
+	// Secret that sees the token holds no AWS right but its logs.
+	"EnrollmentTokenFingerprintRole": {"AWS::IAM::Role", func(t *testing.T, stack, r *yaml.Node) {
+		for _, k := range []string{"Policies", "PermissionsBoundary"} {
+			if node(r, "Properties", k) != nil {
+				t.Errorf("EnrollmentTokenFingerprintRole must not have %s: the function needs no AWS right", k)
+			}
+		}
+		if got := scalars(node(r, "Properties", "ManagedPolicyArns")); len(got) != 1 || !strings.HasSuffix(got[0], ":iam::aws:policy/service-role/AWSLambdaBasicExecutionRole") {
+			t.Errorf("EnrollmentTokenFingerprintRole has the managed policies %v, want only AWSLambdaBasicExecutionRole (its logs)", got)
+		}
+		st := node(r, "Properties", "AssumeRolePolicyDocument", "Statement")
+		var who *yaml.Node
+		if st != nil && len(st.Content) == 1 {
+			who = node(st.Content[0], "Principal")
+		}
+		if who == nil || len(who.Content) != 2 || who.Content[0].Value != "Service" || who.Content[1].Value != "lambda.amazonaws.com" {
+			t.Errorf("EnrollmentTokenFingerprintRole must trust only Lambda, not %s", shown(st))
+		}
+	}},
+	"EnrollmentTokenFingerprintFunction": {"AWS::Lambda::Function", func(t *testing.T, stack, r *yaml.Node) {
+		if v := node(r, "Properties", "Role"); v == nil || v.Tag != "!GetAtt" || v.Value != "EnrollmentTokenFingerprintRole.Arn" {
+			t.Errorf("EnrollmentTokenFingerprintFunction must run as EnrollmentTokenFingerprintRole, not %s", shown(v))
+		}
+		// A dead-letter queue or a destination would keep a failed call's
+		// event, the token in it; environment and layers are code or data
+		// that could reach it.
+		for _, k := range []string{"DeadLetterConfig", "Environment", "Layers", "VpcConfig", "TracingConfig"} {
+			if node(r, "Properties", k) != nil {
+				t.Errorf("EnrollmentTokenFingerprintFunction must not have %s", k)
+			}
+		}
+	}},
+	"EnrollmentTokenFingerprint": {"Custom::AerolvmTokenFingerprint", func(t *testing.T, stack, r *yaml.Node) {
+		// A refused stack never sends the token anywhere.
+		dependsOn(t, "EnrollmentTokenFingerprint", r, "InputCheck")
+		props := node(r, "Properties")
+		if got := mappingKeys(props); !slices.Equal(got, []string{"ServiceToken", "ServiceTimeout", "Token"}) {
+			t.Errorf("EnrollmentTokenFingerprint's properties are %v, want ServiceToken, ServiceTimeout and Token", got)
+		}
+		if v := node(props, "ServiceToken"); v == nil || v.Tag != "!GetAtt" || v.Value != "EnrollmentTokenFingerprintFunction.Arn" {
+			t.Errorf("EnrollmentTokenFingerprint must use EnrollmentTokenFingerprintFunction, not %s", shown(v))
+		}
+		if v := node(props, "Token"); v == nil || v.Tag != "!Ref" || v.Value != "EnrollmentToken" {
+			t.Errorf("EnrollmentTokenFingerprint's Token must be !Ref EnrollmentToken, not %s", shown(v))
+		}
+	}},
+}
+
+// installManagedProps are Install's managed-mode properties, each
+// !If [Managed, <value>, !Ref AWS::NoValue], with the value each must be.
+var installManagedProps = map[string]string{
+	"ENROLLMENT_TOKEN_SECRET_ARN":  "!Ref EnrollmentTokenSecret",
+	"DATA_RING_KEY_ARN":            "!GetAtt DataRingKey.Arn",
+	"DATA_RING_ROLE_ARN":           "!GetAtt DataRingRole.Arn",
+	"API_URL":                      "!Ref ApiUrl",
+	"JOIN_URL":                     "!Ref JoinUrl",
+	"LINK_ENDPOINTS":               "!Ref LinkEndpoints",
+	"ENROLL_URL":                   "!Ref EnrollUrl",
+	"ENROLLMENT_TOKEN_FINGERPRINT": "!GetAtt EnrollmentTokenFingerprint.Fingerprint",
 }
 
 // accountRoot is the key policy principal that hands a key to the account's
@@ -269,7 +330,8 @@ func TestEKSStackManagedPartsOnlyInManagedMode(t *testing.T) {
 // re-runs the whole installer on the next update of every stack. So outside
 // managed mode's own resources, the mode shows only as !If [<a condition
 // on its inputs>, x, !Ref AWS::NoValue], and no resource but InputCheck
-// (which must see every parameter) reads one of its inputs.
+// (which must see every parameter) reads one of its inputs, but Install in
+// that form: the installer's addresses (#2565).
 func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 	stack := eksStack(t)
 	res := node(stack, "Resources")
@@ -280,9 +342,17 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 	for _, p := range managedInputNames {
 		for _, at := range refsTo(stack, p) {
 			name, _, _ := strings.Cut(strings.TrimPrefix(at, "Resources."), ".")
-			if strings.HasPrefix(at, "Resources.") && !skip(name) {
-				t.Errorf("%s reads %s at %s; only managed mode's resources and InputCheck may", name, p, at)
+			if !strings.HasPrefix(at, "Resources.") || skip(name) {
+				continue
 			}
+			// Install's !If [Managed, !Ref <input>, !Ref AWS::NoValue]: the
+			// read's path is that property's, then [1].
+			prop, isInstall := strings.CutPrefix(at, "Resources.Install.Properties.")
+			prop, inIf := strings.CutSuffix(prop, ".[1]")
+			if isInstall && inIf && installManagedProps[prop] == "!Ref "+p {
+				continue
+			}
+			t.Errorf("%s reads %s at %s; only managed mode's resources, InputCheck and Install's managed properties may", name, p, at)
 		}
 	}
 	// The conditions that turn with managed mode's inputs, directly or
@@ -332,12 +402,158 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 		}
 		walk(node(res, name))
 	}
-	// The two that exist today, named, so the walk above is known to see them.
-	for _, k := range []string{"ENROLLMENT_TOKEN_SECRET_ARN", "DATA_RING_KEY_ARN"} {
+	// The ones that exist today, named, so the walk above is known to see
+	// them, and each with the value the installer takes it for.
+	for k, want := range installManagedProps {
 		v := node(res, "Install", "Properties", k)
-		if v == nil || v.Tag != "!If" || len(v.Content) != 3 || v.Content[0].Value != "Managed" || v.Content[2].Value != "AWS::NoValue" {
-			t.Errorf("Install's %s must be !If [Managed, <the ARN>, !Ref AWS::NoValue], not %s", k, shown(v))
+		if v == nil || v.Tag != "!If" || len(v.Content) != 3 || v.Content[0].Value != "Managed" || v.Content[2].Value != "AWS::NoValue" ||
+			shown(v.Content[1]) != want {
+			t.Errorf("Install's %s must be !If [Managed, %s, !Ref AWS::NoValue], not %s", k, want, shown(v))
 		}
+	}
+	// The installer's role, too: its managed policy is the list's second
+	// item, as !If [Managed, ..., !Ref AWS::NoValue].
+	pols := node(res, "InstallerRole", "Properties", "Policies")
+	if pols == nil || len(pols.Content) != 2 || pols.Content[1].Tag != "!If" || len(pols.Content[1].Content) != 3 ||
+		pols.Content[1].Content[0].Value != "Managed" || pols.Content[1].Content[2].Value != "AWS::NoValue" {
+		t.Errorf("InstallerRole's Policies must be its own policy, then !If [Managed, <the managed policy>, !Ref AWS::NoValue]: %s", shown(pols))
+	}
+}
+
+// In managed mode the installer reads the enrollment token, and nothing
+// else of managed mode's: one GetSecretValue on the token's Secret, opened
+// with its key only through Secrets Manager. It holds no right on the data
+// ring's key (the ring is wrapped in a pod under DataRingRole).
+func TestEKSStackInstallerReadsOnlyTheToken(t *testing.T) {
+	stack := eksStack(t)
+	pols := node(stack, "Resources", "InstallerRole", "Properties", "Policies")
+	if pols == nil || len(pols.Content) != 2 || len(pols.Content[1].Content) != 3 {
+		t.Fatal("InstallerRole has no managed policy (TestEKSStackManagedModeLeavesADefaultStackAsItWas says why)")
+	}
+	pol := subJSON(t, node(pols.Content[1].Content[1], "PolicyDocument"))
+	type stmt struct {
+		Sid, Effect, Resource string
+		Action                any
+		Condition             map[string]map[string]string
+	}
+	raw, _ := json.Marshal(pol["Statement"])
+	var got []stmt
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []stmt{
+		{Sid: "ReadTheEnrollmentToken", Effect: "Allow", Action: "secretsmanager:GetSecretValue", Resource: "${EnrollmentTokenSecret}"},
+		{Sid: "OpenItThroughSecretsManager", Effect: "Allow", Action: "kms:Decrypt", Resource: "${SecretsKey.Arn}",
+			Condition: map[string]map[string]string{"StringEquals": {"kms:ViaService": "secretsmanager.${AWS::Region}.amazonaws.com"}}},
+	}
+	if a, b := shownJSON(got), shownJSON(want); a != b {
+		t.Errorf("InstallerRole's managed policy is\n%s\nwant\n%s", a, b)
+	}
+	if strings.Contains(nodeText(node(stack, "Resources", "InstallerRole")), "DataRingKey") {
+		t.Error("InstallerRole names DataRingKey; the installer must hold no right on the data ring's key")
+	}
+}
+
+func shownJSON(v any) string {
+	b, _ := json.MarshalIndent(v, "", "  ")
+	return string(b)
+}
+
+// EnrollmentTokenFingerprintFunction, run under python3 with a fake
+// CloudFormation: it answers the first 16 hex digits of the token's
+// SHA-256, the same for the same token, and never prints the token, nor
+// puts it in a failure's reason.
+func TestEKSStackTokenFingerprintFunction(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("python3 is not installed; CI must run the stack's Lambda tests")
+		}
+		t.Skip("python3 is not installed")
+	}
+	code := node(eksStack(t), "Resources", "EnrollmentTokenFingerprintFunction", "Properties", "Code", "ZipFile")
+	if code == nil {
+		t.Fatal("EnrollmentTokenFingerprintFunction has no inline code")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "index.py"), []byte(code.Value), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The runner puts each answer the function sends after the line it
+	// printed, so a print of the token shows.
+	const runner = `import io, json, sys, urllib.request
+sys.path.insert(0, sys.argv[1])
+import index
+answers = []
+class Sent:
+    def __init__(self, req, timeout=None):
+        answers.append(json.loads(req.data))
+urllib.request.urlopen = Sent
+out = []
+for event in json.load(sys.stdin):
+    sys.stdout = io.StringIO()
+    index.handler(event, None)
+    printed, sys.stdout = sys.stdout.getvalue(), sys.__stdout__
+    out.append({"printed": printed, "answer": answers.pop()})
+print(json.dumps(out))
+`
+	if err := os.WriteFile(filepath.Join(dir, "runner.py"), []byte(runner), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	event := func(req string, props map[string]string) map[string]any {
+		return map[string]any{"RequestType": req, "ResponseURL": "https://cloudformation.example/response",
+			"StackId": "arn:aws:cloudformation:us-east-1:ACCOUNT:stack/aerolvm/0f1e2d3c", "RequestId": "r",
+			"LogicalResourceId": "EnrollmentTokenFingerprint", "ResourceProperties": props}
+	}
+	const other = "aet_Another-token"
+	events := []map[string]any{
+		event("Create", map[string]string{"Token": testEnrollmentToken}),
+		event("Update", map[string]string{"Token": other}),
+		event("Delete", map[string]string{"Token": other}),
+		event("Create", map[string]string{"Tokens": testEnrollmentToken}),
+	}
+	in, _ := json.Marshal(events)
+	cmd := exec.Command("python3", "-I", filepath.Join(dir, "runner.py"), dir)
+	cmd.Stdin = strings.NewReader(string(in))
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("the runner: %v\n%s", err, stderr.String())
+	}
+	var got []struct {
+		Printed string
+		Answer  struct {
+			Status, Reason, PhysicalResourceId string
+			Data                               map[string]string
+		}
+	}
+	if err := json.Unmarshal(raw, &got); err != nil || len(got) != len(events) {
+		t.Fatalf("the runner's answer %q: %v", raw, err)
+	}
+	for i, want := range []struct {
+		status      string
+		fingerprint string
+	}{
+		{"SUCCESS", tokenFingerprint(testEnrollmentToken)},
+		{"SUCCESS", tokenFingerprint(other)},
+		{"SUCCESS", ""},
+		{"FAILED", ""},
+	} {
+		a := got[i].Answer
+		if a.Status != want.status || a.Data["Fingerprint"] != want.fingerprint {
+			t.Errorf("event %d: answered %s %v, want %s with fingerprint %q", i, a.Status, a.Data, want.status, want.fingerprint)
+		}
+		if a.PhysicalResourceId != "EnrollmentTokenFingerprint-0f1e2d3c" {
+			t.Errorf("event %d: physical id %q; it must stay the same, or an update replaces the resource", i, a.PhysicalResourceId)
+		}
+		for _, tok := range []string{testEnrollmentToken, other} {
+			if strings.Contains(got[i].Printed, tok) || strings.Contains(a.Reason, tok) {
+				t.Errorf("event %d: the token is in what the function printed or its reason", i)
+			}
+		}
+	}
+	if got[3].Answer.Reason != "The token's fingerprint failed: KeyError" {
+		t.Errorf("a failure says %q; it must name the error's type only", got[3].Answer.Reason)
 	}
 }
 
@@ -356,16 +572,17 @@ func conditionNames(n *yaml.Node) []string {
 	return out
 }
 
-// Each NoEcho parameter goes to one place only. CloudFormation masks it in
-// the console and the API, but not once it is a property of a resource
-// that copies it: the Install resource's properties become plain CodeBuild
-// environment variables (the Helper's start_installer), and a custom
-// resource's Lambda gets its properties unmasked. Conditions and rules only
-// test it.
+// Each NoEcho parameter goes only where this test names. CloudFormation
+// masks it in the console and the API, but not once it is a property of a
+// resource that copies it: the Install resource's properties become plain
+// CodeBuild environment variables (the Helper's start_installer), and a
+// custom resource's Lambda gets its properties unmasked. The token goes to
+// its Secret, and to the one function that answers its fingerprint, which
+// holds no AWS right (managedParts). Conditions and rules only test it.
 func TestEKSStackEnrollmentTokenStaysInItsSecret(t *testing.T) {
 	stack := eksStack(t)
 	allowed := map[string][]string{
-		"EnrollmentToken": {"Resources.EnrollmentTokenSecret.Properties.SecretString"},
+		"EnrollmentToken": {"Resources.EnrollmentTokenSecret.Properties.SecretString", "Resources.EnrollmentTokenFingerprint.Properties.Token"},
 	}
 	params := node(stack, "Parameters")
 	for _, p := range mappingKeys(params) {
@@ -390,14 +607,19 @@ func TestEKSStackEnrollmentTokenStaysInItsSecret(t *testing.T) {
 	// Nor may the token come back out of its secret. A dynamic reference
 	// resolves the value into the property that holds it: a CodeBuild
 	// PLAINTEXT variable then shows it in codebuild:BatchGetProjects. Install
-	// gets only the secret's ARN.
+	// gets only the secret's ARN, and the installer's role the right to read
+	// it, which the installer pipes into the cluster.
 	if strings.Contains(readRepoFile(t, "packaging", "eks", "aerolvm-eks.yaml"), "{{resolve:") {
 		t.Error("the template has a dynamic reference ({{resolve:...}}); never read the token's secret back into a property")
 	}
 	for _, at := range refsTo(stack, "EnrollmentTokenSecret") {
-		if at != "Resources.Install.Properties.ENROLLMENT_TOKEN_SECRET_ARN.[1]" {
-			t.Errorf("EnrollmentTokenSecret is read at %s; only Install's ENROLLMENT_TOKEN_SECRET_ARN may name it", at)
+		if at != "Resources.Install.Properties.ENROLLMENT_TOKEN_SECRET_ARN.[1]" && at != "Resources.InstallerRole.Properties.Policies.[1].[1].PolicyDocument" {
+			t.Errorf("EnrollmentTokenSecret is read at %s; only Install's ENROLLMENT_TOKEN_SECRET_ARN and the installer's managed policy may name it", at)
 		}
+	}
+	// The fingerprint goes to Install alone.
+	if n := strings.Count(readRepoFile(t, "packaging", "eks", "aerolvm-eks.yaml"), "EnrollmentTokenFingerprint.Fingerprint"); n != 1 {
+		t.Errorf("the template reads the token's fingerprint %d times; only Install's ENROLLMENT_TOKEN_FINGERPRINT may", n)
 	}
 	// The input check learns only whether the token is set.
 	in := node(stack, "Resources", "InputCheck", "Properties", "EnrollmentToken")

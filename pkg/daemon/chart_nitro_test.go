@@ -224,7 +224,14 @@ func eksStackValuesFiles(t *testing.T) map[string]string {
 		// less the 6 GiB pool).
 		"${gv_alloc}", ", allocatableMemoryMiB: 14735", "${NESTED_ALLOC_MIB}", "14075", "${nitro_alloc}", "8591",
 		// The default RaftLogDisk, gp3: the stack's aerolvm-gp3 class.
-		"${RAFT_LOG_GIB}", gib[1], "${raft_log_class}", "aerolvm-gp3")
+		"${RAFT_LOG_GIB}", gib[1], "${raft_log_class}", "aerolvm-gp3",
+		// Managed mode's values-managed.yaml: the installer quotes each
+		// address with yaml_str (JSON), and the endpoints as a JSON list.
+		"${q_role}", `"arn:aws:iam::ACCOUNT:role/aerolvm-DataRingRole"`,
+		"${dp_pin}", "sha256:"+strings.Repeat("0f", 32),
+		"${q_api}", `"https://api.cell-1.example"`, "${q_join}", `"https://join.cell-1.example:443"`,
+		"${q_enroll}", `"https://enroll.link.example"`,
+		"${q_links}", `["link-a.cell-1.example:443", "link-b.cell-1.example:7443"]`)
 	files := map[string]string{}
 	for _, m := range regexp.MustCompile(`(?s)cat > /tmp/(values[a-z-]*\.yaml) <<EOF\n(.*?\n)EOF\n`).FindAllStringSubmatch(script, -1) {
 		files[m[1]] = vars.Replace(m[2])
