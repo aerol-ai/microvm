@@ -129,7 +129,7 @@ func (r *NodeReconciler) prePull(ctx context.Context, c *v1.AerolCluster, n *v1.
 		if _, err := r.deletePull(ctx, &pull); err != nil {
 			return false, err
 		}
-		r.rejects.forget(name)
+		r.rejects.forget(types.NamespacedName{Namespace: pod.Namespace, Name: name})
 		return true, nil
 	case kubeletRefused(&pull):
 		// The kubelet's admission refused it: the pod names its machine,
@@ -143,7 +143,7 @@ func (r *NodeReconciler) prePull(ctx context.Context, c *v1.AerolCluster, n *v1.
 			// Gone already: an earlier pass counted it.
 			return false, err
 		}
-		tries := r.rejects.add(name)
+		tries := r.rejects.add(types.NamespacedName{Namespace: pod.Namespace, Name: name})
 		if tries < prePullMaxRejects {
 			if r.Recorder != nil {
 				r.Recorder.Event(n, corev1.EventTypeWarning, "PrePullRefused", fmt.Sprintf("the kubelet on %s refused the pull pod (%s: %s); trying again (%d of %d)",
@@ -151,7 +151,7 @@ func (r *NodeReconciler) prePull(ctx context.Context, c *v1.AerolCluster, n *v1.
 			}
 			return false, nil
 		}
-		r.rejects.forget(name)
+		r.rejects.forget(types.NamespacedName{Namespace: pod.Namespace, Name: name})
 		if r.Recorder != nil {
 			r.Recorder.Event(n, corev1.EventTypeWarning, "PrePullSkipped", fmt.Sprintf("the kubelet on %s refused the pull pod %d times (%s); restarting the agent without it, so it is down while %s downloads",
 				pod.Spec.NodeName, tries, pull.Status.Reason, imagesOf(targets)))
@@ -229,41 +229,43 @@ func (r *NodeReconciler) deletePull(ctx context.Context, p *corev1.Pod) (bool, e
 	return false, err
 }
 
-// pullRejects counts, per pull pod name (one node, one set of images), the
+// pullRejects counts, per pull pod (one node, one set of images), the
 // pull pods the kubelet refused. Only in memory: an operator that restarts,
 // or a new leader, starts again from zero, which costs at most
 // prePullMaxRejects more tries. A refused pod is counted by the pass whose
-// delete removed it, so once, however many passes see it.
+// delete removed it, so once, however many passes see it. Keyed by
+// namespace too: a shared operator's cells can hold nodes of one name.
 type pullRejects struct {
 	mu sync.Mutex
-	m  map[string]int
+	m  map[types.NamespacedName]int
 }
 
-// add counts one refusal for name and answers the count.
-func (p *pullRejects) add(name string) int {
+// add counts one refusal for the pull pod and answers the count.
+func (p *pullRejects) add(pull types.NamespacedName) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.m == nil {
-		p.m = map[string]int{}
+		p.m = map[types.NamespacedName]int{}
 	}
-	p.m[name]++
-	return p.m[name]
+	p.m[pull]++
+	return p.m[pull]
 }
 
-// forget drops name's count: its pull is done, or skipped.
-func (p *pullRejects) forget(name string) {
+// forget drops the pull pod's count: its pull is done, or skipped.
+func (p *pullRejects) forget(pull types.NamespacedName) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.m, name)
+	delete(p.m, pull)
 }
 
-// forgetNode drops every count of node's pull pods (prePullName).
-func (p *pullRejects) forgetNode(node string) {
+// forgetNode drops every count of the pull pods (prePullName) of node,
+// whose pod is in ns.
+func (p *pullRejects) forgetNode(ns, node string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for name := range p.m {
-		if strings.HasPrefix(name, node+"-pull-") {
-			delete(p.m, name)
+	for pull := range p.m {
+		if pull.Namespace == ns && strings.HasPrefix(pull.Name, node+"-pull-") {
+			delete(p.m, pull)
 		}
 	}
 }

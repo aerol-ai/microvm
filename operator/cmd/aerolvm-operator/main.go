@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -58,10 +59,15 @@ type options struct {
 	joinURL          string
 	joinCAFile       string
 	nodeConcurrency  int
-	applyCRDs        string
-	pinDigests       bool
-	verifyImages     bool
-	releaseURL       string
+	// watchAll makes this a shared operator: it watches every namespace
+	// and runs control-only trial cells only (Phase 6 item 6).
+	watchAll           bool
+	clusterConcurrency int
+	clusterResync      time.Duration
+	applyCRDs          string
+	pinDigests         bool
+	verifyImages       bool
+	releaseURL         string
 }
 
 func parse(args []string) (options, error) {
@@ -81,6 +87,9 @@ func parse(args []string) (options, error) {
 	fs.StringVar(&o.joinURL, "join-url", "", "where a new pod asks the operator for its join token: https://<operator Service>.<namespace>.svc"+controller.JoinIssuePath)
 	fs.StringVar(&o.joinCAFile, "join-ca-file", "", "the CA a joining pod trusts the operator by (default: ca.crt in --webhook-cert-dir)")
 	fs.IntVar(&o.nodeConcurrency, "node-concurrency", controller.DefaultNodeConcurrency, "AerolNodes reconciled at once")
+	fs.BoolVar(&o.watchAll, "watch-all-namespaces", false, "watch every namespace and run control-only trial cells only, one operator for all of them (the trial cluster); any other cell is refused (NotATrial). Each cell is then read in its own namespace. Needs no --worker-namespace or --sandbox-namespace: a trial has no workers")
+	fs.IntVar(&o.clusterConcurrency, "cluster-concurrency", 1, "AerolClusters reconciled at once; one cell is never reconciled twice at once")
+	fs.DurationVar(&o.clusterResync, "cluster-resync", controller.DefaultClusterResync, "how long a steady AerolCluster waits for its next pass; each wait is drawn up to a fifth longer, so cells spread out")
 	fs.StringVar(&o.applyCRDs, "apply-crds", "", "update AerolVM's CustomResourceDefinitions from the YAML files in this folder, then exit (the chart's pre-upgrade hook)")
 	fs.BoolVar(&o.pinDigests, "pin-image-digests", true, "run each release image by the digest its tag names when the operator first meets the version, read with the cluster's pull secrets; no pod is made or swapped to a version whose digests cannot be read. false runs tags")
 	fs.BoolVar(&o.verifyImages, "verify-image-signatures", true, "before a version's digests are recorded, check each against the release's image list signed with the release key (release-images.json and .sig, from --release-url); a version whose list is missing, badly signed or names another digest runs nowhere. false pins digests unchecked (a release made before the list). Nothing to check with --pin-image-digests=false")
@@ -98,7 +107,23 @@ func parse(args []string) (options, error) {
 	if o.namespace == "" {
 		return o, fmt.Errorf("--namespace (or POD_NAMESPACE) is required")
 	}
-	if o.workerNamespace == "" {
+	if o.clusterConcurrency < 1 {
+		return o, fmt.Errorf("--cluster-concurrency must be at least 1")
+	}
+	if o.clusterResync < 5*time.Second {
+		// Each pass polls the cell's servers; a shorter wait is load,
+		// not freshness.
+		return o, fmt.Errorf("--cluster-resync must be at least 5s")
+	}
+	if o.watchAll {
+		// A shared operator runs control-only trials, which have no
+		// workers: no worker or sandbox namespace, no pod mode. Its own
+		// --namespace stays: its service account and its leader lease
+		// are there.
+		if o.workerNamespace != "" || o.sandboxNamespace != "" || o.gatewayPolicies {
+			return o, fmt.Errorf("--watch-all-namespaces runs control-only trial cells only, which have no workers: drop --worker-namespace, --sandbox-namespace and --sandbox-gateway-policies")
+		}
+	} else if o.workerNamespace == "" {
 		o.workerNamespace = o.namespace
 	}
 	if o.sandboxNamespace != "" && (o.sandboxNamespace == o.namespace || o.sandboxNamespace == o.workerNamespace) {
@@ -156,24 +181,11 @@ func run(args []string) error {
 	}
 	ctrl.SetLogger(zap.New())
 	scheme := newScheme()
-	namespaces := map[string]cache.Config{o.namespace: {}, o.workerNamespace: {}}
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
 		return err
 	}
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                metricsserver.Options{BindAddress: o.metricsAddr},
-		HealthProbeBindAddress: o.probeAddr,
-		WebhookServer:          webhook.NewServer(webhook.Options{Port: o.webhookPort, CertDir: o.certDir}),
-		LeaderElection:         o.leaderElect,
-		LeaderElectionID:       "aerolvm-operator.aerolvm.io",
-		Cache:                  cache.Options{DefaultNamespaces: namespaces},
-		// Karpenter's NodeClaims are read untyped (no Karpenter Go module
-		// here); cached like everything else, so a worker pass reads the
-		// informer, not the API server.
-		Client: client.Options{Cache: &client.CacheOptions{Unstructured: true}},
-	})
+	mgr, err := ctrl.NewManager(cfg, managerOptions(o, scheme))
 	if err != nil {
 		return err
 	}
@@ -181,6 +193,47 @@ func run(args []string) error {
 		return err
 	}
 	return mgr.Start(ctrl.SetupSignalHandler())
+}
+
+// managerOptions is the manager's setup. The cache is what sets the
+// operator's reach: its own namespace and the worker namespace, or, for a
+// shared operator (--watch-all-namespaces), every namespace, with Secrets,
+// pods and ConfigMaps cached only when they carry AerolVM's labels, and
+// every other Secret read sent past the cache (controller.SecretsPastCache).
+func managerOptions(o options, scheme *runtime.Scheme) ctrl.Options {
+	opts := ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                metricsserver.Options{BindAddress: o.metricsAddr},
+		HealthProbeBindAddress: o.probeAddr,
+		WebhookServer:          webhook.NewServer(webhook.Options{Port: o.webhookPort, CertDir: o.certDir}),
+		LeaderElection:         o.leaderElect,
+		LeaderElectionID:       "aerolvm-operator.aerolvm.io",
+		Cache:                  cache.Options{DefaultNamespaces: map[string]cache.Config{o.namespace: {}, o.workerNamespace: {}}},
+		// Karpenter's NodeClaims are read untyped (no Karpenter Go module
+		// here); cached like everything else, so a worker pass reads the
+		// informer, not the API server.
+		Client: client.Options{Cache: &client.CacheOptions{Unstructured: true}},
+	}
+	if !o.watchAll {
+		return opts
+	}
+	opts.Cache = cache.Options{ByObject: map[client.Object]cache.ByObject{
+		&corev1.Secret{}:    {Label: controller.SharedSecretSelector()},
+		&corev1.Pod{}:       {Label: controller.SharedPodSelector()},
+		&corev1.ConfigMap{}: {Label: controller.SharedConfigMapSelector()},
+	}}
+	opts.NewClient = func(cfg *rest.Config, co client.Options) (client.Client, error) {
+		cached, err := client.New(cfg, co)
+		if err != nil {
+			return nil, err
+		}
+		api, err := client.New(cfg, client.Options{Scheme: co.Scheme, Mapper: co.Mapper, HTTPClient: co.HTTPClient})
+		if err != nil {
+			return nil, err
+		}
+		return controller.SecretsPastCache(cached, api), nil
+	}
+	return opts
 }
 
 // imagePins is the release-image pinning both controllers share, or nil
@@ -215,14 +268,22 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 	if err != nil {
 		return err
 	}
+	// cellNS is the namespace the cells are read in: the operator's own,
+	// or none for a shared operator, which reads each cell's objects in
+	// that cell's namespace.
+	cellNS := o.namespace
+	if o.watchAll {
+		cellNS = ""
+	}
 	if err := (&controller.ClusterReconciler{Client: mgr.GetClient(), Scheme: scheme, Recorder: rec, WorkerNamespace: o.workerNamespace,
 		SandboxNamespace: o.sandboxNamespace, GatewayPolicies: o.gatewayPolicies,
-		Templates: o.templates, Reader: mgr.GetAPIReader(), Forward: forward, Pins: pins}).SetupWithManager(mgr); err != nil {
+		Templates: o.templates, Reader: mgr.GetAPIReader(), Forward: forward, Pins: pins,
+		TrialsOnly: o.watchAll, MaxConcurrentReconciles: o.clusterConcurrency, Resync: o.clusterResync}).SetupWithManager(mgr); err != nil {
 		return err
 	}
 	if err := (&controller.NodeReconciler{
 		Client: mgr.GetClient(), Scheme: scheme, Recorder: rec,
-		Namespace: o.namespace, WorkerNamespace: o.workerNamespace, SandboxNamespace: o.sandboxNamespace, Templates: o.templates,
+		Namespace: cellNS, TrialsOnly: o.watchAll, WorkerNamespace: o.workerNamespace, SandboxNamespace: o.sandboxNamespace, Templates: o.templates,
 		Reader: mgr.GetAPIReader(), MaxConcurrentReconciles: o.nodeConcurrency, GatewayPolicies: o.gatewayPolicies,
 		JoinURL: o.joinURL, JoinCA: func() ([]byte, error) { return os.ReadFile(o.joinCAFile) },
 		Pins: pins,
@@ -233,16 +294,24 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 	if o.serviceAccount != "" {
 		user = "system:serviceaccount:" + o.namespace + ":" + o.serviceAccount
 	}
-	mgr.GetWebhookServer().Register(guard.Path, &webhook.Admission{Handler: &guard.PodGuard{
-		Client: mgr.GetAPIReader(), OperatorUser: user, Namespace: o.namespace,
-	}})
+	// The worker-pod delete guard, on an operator of one cell only. A
+	// shared operator runs control-only trials, which have no workers: it
+	// has nothing to guard, and the guard would read the AerolNode named
+	// by any pod in a trial namespace, a tenant's own pods too. The chart
+	// registers no guard for a shared operator; a call that still came
+	// would get a 404, which the guard's failurePolicy Ignore lets through.
+	if !o.watchAll {
+		mgr.GetWebhookServer().Register(guard.Path, &webhook.Admission{Handler: &guard.PodGuard{
+			Client: mgr.GetAPIReader(), OperatorUser: user, Namespace: o.namespace,
+		}})
+	}
 	var _ admission.Handler = (*guard.PodGuard)(nil)
 	mgr.GetWebhookServer().Register(guard.ClusterNamesPath, &webhook.Admission{Handler: &guard.ClusterNames{WorkerNamespace: o.workerNamespace}})
 	// Node identity (§15.2): every replica answers a joining pod.
 	mgr.GetWebhookServer().Register(controller.JoinIssuePath, &controller.JoinIssuer{
 		Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Reviewer: controller.ClientTokenReviewer{Client: mgr.GetClient()},
-		API: controller.DefaultAPIFactory, Namespace: o.namespace, WorkerNamespace: o.workerNamespace,
-		SandboxNamespace: o.sandboxNamespace,
+		API: controller.DefaultAPIFactory, Namespace: cellNS, WorkerNamespace: o.workerNamespace,
+		SandboxNamespace: o.sandboxNamespace, TrialsOnly: o.watchAll,
 	})
 	// Whether the shared CRDs are older than this operator (Phase 5 item 2,
 	// ER20): the chart alert AerolVMCRDsBehind reads it.

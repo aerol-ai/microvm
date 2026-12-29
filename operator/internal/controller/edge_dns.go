@@ -191,10 +191,12 @@ func (r *ClusterReconciler) syncEdgeACMEDNS(ctx context.Context, c *v1.AerolClus
 // deleteACMEDNSAccount deletes the account Secret, a copy of the acme-dns
 // password, once the cluster no longer uses acme-dns (review of #1940,
 // P3-2). Only one the operator wrote for this cluster. A failure is logged
-// and tried again next pass.
+// and tried again next pass. It runs on every pass of a cell without
+// acme-dns, so it reads the cache alone (cacheOnly): the operator writes
+// the account with clusterLabels, and deletes only one with them.
 func (r *ClusterReconciler) deleteACMEDNSAccount(ctx context.Context, c *v1.AerolCluster) {
 	var s corev1.Secret
-	err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: EdgeACMEDNSAccountSecret(c.Name)}, &s)
+	err := cacheOnly(r.Client).Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: EdgeACMEDNSAccountSecret(c.Name)}, &s)
 	if err != nil || s.Labels[LabelCluster] != c.Name || !metav1.IsControlledBy(&s, c) {
 		return
 	}
