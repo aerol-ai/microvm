@@ -155,12 +155,13 @@ func fwVerdict(rules []fwRule, p fwPacket) (string, string) {
 }
 
 // byocLabFirewall runs lab.sh's firewall with kind, node_ip and docker
-// stood in for, and returns the script it sends to each node.
-func byocLabFirewall(t *testing.T) map[string]string {
+// stood in for, and returns the script it sends to each node. extra is
+// more environment, such as BYOC_LAB_EGRESS=proxy.
+func byocLabFirewall(t *testing.T, extra ...string) map[string]string {
 	t.Helper()
-	env, _ := byocLabEnv(t)
+	env, _ := byocLabEnv(t, extra...)
 	sd := t.TempDir()
-	out, code := byocLab(t, env, sd, byocLabNodes+`docker() { [[ "$1 $2" == "exec -i" ]] && cat >"$sd/fw-$3.sh"; }
+	out, code := byocLab(t, env, sd, byocLabNodes+byocLabEdgeIPs+`docker() { [[ "$1 $2" == "exec -i" ]] && cat >"$sd/fw-$3.sh"; }
 firewall`)
 	if code != 0 {
 		t.Fatalf("firewall exit %d:\n%s", code, out)
