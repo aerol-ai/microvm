@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -404,6 +405,79 @@ func TestExposePortTCPRollsBackReservedRowOnCaddyFailure(t *testing.T) {
 	}
 	if exposure := findExposure(got, 5432); exposure != nil {
 		t.Fatalf("tcp exposure after rollback = %+v, want none", exposure)
+	}
+}
+
+// A re-expose of a stored tcp port takes the fast path: it re-installs the
+// route for the host port it already holds. When that route write fails,
+// the call must fail and keep the row. The row and its host port came from
+// an earlier expose that succeeded, so this call has nothing of its own to
+// roll back. A retry once Caddy is back gets the same host port and URL.
+func TestExposePortTCPReexposeKeepsReservationOnRouteFailure(t *testing.T) {
+	ctx := context.Background()
+	rt := &recordingRuntime{}
+	svc, st, _ := newServiceRuntimeHarness(t, rt)
+	fake := newRouteAdminCaddyFake()
+	var failRoute atomic.Bool
+	next := fake.handler(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failRoute.Load() && r.Method != http.MethodGet && strings.HasPrefix(r.URL.Path, "/config/apps/layer4/servers/tcp-port-") {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	svc.cfg = config.Config{EnableCaddy: true, CaddyAdminURL: server.URL, CaddyServerID: "srv0", Domain: "sandbox.example.com", L4PortRangeStart: 32000, L4PortRangeEnd: 32002, HTTPClientTimeout: time.Second}
+	svc.caddy = caddy.New(svc.cfg)
+	svc.l4Ready.Store(true)
+
+	now := time.Now().UTC()
+	public := true
+	if err := st.Create(ctx, &models.Sandbox{ID: "sb-tcp-reexpose", Image: "postgres:16", Status: models.SandboxStatusStarted, ContainerID: "ctr-tcp-reexpose", ContainerIP: "10.0.0.74", Runtime: models.RuntimeDocker, CPU: 1, MemoryMB: 256, DiskGB: 5, AllowPublicTraffic: &public, CreatedAt: now, UpdatedAt: now, LastActiveAt: now}); err != nil {
+		t.Fatalf("seed sandbox: %v", err)
+	}
+	stored := models.ExposedPort{SandboxID: "sb-tcp-reexpose", Port: 5432, Protocol: models.ExposedPortProtocolTCP, HostPort: 32001, PublicURL: "tcp://sandbox.example.com:32001", CreatedAt: now}
+	if err := st.UpsertPort(ctx, stored); err != nil {
+		t.Fatalf("UpsertPort() error = %v", err)
+	}
+	keptRow := func(when string) {
+		t.Helper()
+		got, err := st.Get(ctx, "sb-tcp-reexpose")
+		if err != nil {
+			t.Fatalf("%s: store.Get() error = %v", when, err)
+		}
+		row := findExposure(got, 5432)
+		if row == nil || row.Protocol != models.ExposedPortProtocolTCP || row.HostPort != stored.HostPort || row.PublicURL != stored.PublicURL || len(got.ExposedPorts) != 1 {
+			t.Fatalf("%s: tcp exposure = %+v (ports %+v), want the stored row %+v", when, row, got.ExposedPorts, stored)
+		}
+	}
+
+	failRoute.Store(true)
+	for i := 0; i < 2; i++ { // the call, then its retry while Caddy still fails
+		_, err := svc.ExposePort(ctx, "sb-tcp-reexpose", 5432, models.ExposedPortProtocolTCP)
+		if err == nil || !strings.Contains(err.Error(), "upsert tcp server failed: 500") {
+			t.Fatalf("re-expose %d with the route write failing = %v, want the caddy tcp failure", i, err)
+		}
+		keptRow("after the failed re-expose")
+	}
+	if fake.hasTCPServer(testTCPServerID(stored.HostPort)) {
+		t.Fatal("a failed route write left a tcp server")
+	}
+	if len(rt.pushes) != 0 {
+		t.Fatalf("allowlist pushes = %d, want 0 after a failed re-expose", len(rt.pushes))
+	}
+
+	failRoute.Store(false)
+	resp, err := svc.ExposePort(ctx, "sb-tcp-reexpose", 5432, models.ExposedPortProtocolTCP)
+	want := models.ExposePortResponse{Protocol: models.ExposedPortProtocolTCP, PublicURL: stored.PublicURL, Host: "sandbox.example.com", HostPort: stored.HostPort}
+	if err != nil || resp != want {
+		t.Fatalf("re-expose once Caddy is back = %+v, %v; want %+v", resp, err, want)
+	}
+	keptRow("after the re-expose")
+	if !fake.hasTCPServer(testTCPServerID(stored.HostPort)) {
+		t.Fatal("the re-expose did not install the tcp server for the stored host port")
 	}
 }
 
