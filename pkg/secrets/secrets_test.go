@@ -197,10 +197,13 @@ func TestLoadOrGenerateKeyEdgeCases(t *testing.T) {
 		t.Fatal("expected error when fallback path is a directory")
 	}
 
-	// Directory creation failure: parent directory is not writable.
+	// Directory creation failure. The parent is a link to nothing: the
+	// read finds no key, and the mkdir fails on the name the link holds,
+	// for every user. A 0500 parent would not do: root makes folders in it
+	// (#2383).
 	nonWritable := filepath.Join(dir, "nowrite")
-	if err := os.Mkdir(nonWritable, 0500); err != nil {
-		t.Fatalf("mkdir failed: %v", err)
+	if err := os.Symlink(filepath.Join(dir, "missing", "dir"), nonWritable); err != nil {
+		t.Fatalf("symlink failed: %v", err)
 	}
 	path = filepath.Join(nonWritable, "key")
 	if _, err := loadOrGenerateKey("", path); err == nil {

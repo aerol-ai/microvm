@@ -603,7 +603,9 @@ export class MicroVM {
    *
    * Returns 412 (raised as an error) when the template is in a state
    * where rebuild is not safe (build in flight) or not supported
-   * (`ready_no_snapshot` / `failed` — those need delete+recreate today).
+   * (`failed`, which needs delete+recreate; `ready_no_snapshot` on a server
+   * that takes no snapshots). A `ready_no_snapshot` template is otherwise
+   * rebuilt from its disk.
    */
   async rebuildTemplate(id: string, call?: CallOptions): Promise<Template> {
     return this.clientFor(call).rebuildTemplate(id);

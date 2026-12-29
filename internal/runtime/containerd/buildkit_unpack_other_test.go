@@ -11,6 +11,10 @@ import (
 // prepareUnpackChild has nothing to do off Linux: there is no child.
 func prepareUnpackChild() error { return nil }
 
+// unpackerCannotStart has nothing to do off Linux: checkContextUnpacker
+// always fails there.
+func unpackerCannotStart(*testing.T) {}
+
 // runUnpackTestHelper has no helpers to run off Linux.
 func runUnpackTestHelper(string) int { return 2 }
 

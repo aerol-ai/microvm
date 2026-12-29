@@ -141,10 +141,11 @@ func TestCov98EgressCALoadFailures(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(caDir, "ca.json"), rec, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(caDir, 0o555); err != nil {
+	// A folder at the certificate's temporary name fails the write for
+	// every user. A 0555 caDir would not: root writes into it (#2383).
+	if err := os.Mkdir(svc.egressCACertPath()+".tmp", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(caDir, 0o755) })
 	if _, _, err := svc.loadEgressCA(); err == nil {
 		t.Fatal("expected the certificate write to fail")
 	}

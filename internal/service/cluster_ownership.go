@@ -161,6 +161,14 @@ const (
 	// with no cell id yet, so no list to hold it in. Kept and logged; the
 	// next pass holds it.
 	unplacedKeptNoGeneration = "kept_no_generation"
+	// unplacedStoppedDeleted: a held unproven copy whose exact lifetime
+	// the cell has deleted since: stopped, its disk kept, and still held
+	// for the admin (unproven_hold_stop.go).
+	unplacedStoppedDeleted = "stopped_deleted"
+	// unplacedRunningKeepsFiles: such a copy left running, because a stop
+	// would lose its files (stopLosesFiles). Counted on each pass that
+	// finds it.
+	unplacedRunningKeepsFiles = "kept_running_files"
 )
 
 var clusterUnplacedRows = expvar.NewMap("aerolvm_cluster_ownership_replay_unplaced_total")
@@ -252,7 +260,9 @@ func (s *Service) settleUnplacedRow(ctx context.Context, c cluster.Client, sb *m
 // running, and nothing cell-side starts, moves or destroys it until the
 // admin keeps or deletes it (restore_hold_decide.go), or a strict read on a
 // later Reconcile pass shows the cell places this very copy here
-// (recheckUnprovenHolds). It is the
+// (recheckUnprovenHolds). One cell-side step does reach it: once the cell
+// has a record that it deleted this very lifetime, a later pass stops the
+// copy and keeps its disk (unproven_hold_stop.go). It is the
 // coordinator's rule for N1: in a remote cell a delete's record waits
 // for this node (delete_proof_await.go), so a row with no record and no
 // placement was almost never deleted while the node was away. The cases

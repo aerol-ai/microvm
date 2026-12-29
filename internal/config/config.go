@@ -416,6 +416,14 @@ type Config struct {
 	// the URL reached nothing. protocol=tls rides the SNI route on 443 and
 	// keeps working.
 	TCPExposeOff bool
+	// TCPPublicURLOff leaves a raw-TCP exposure's public address out of
+	// every answer: public_url and host are empty, host_port stays
+	// (SB_TCP_PUBLIC_URL=false; default on). The Helm chart sets it when
+	// edge.exposeTCP opens raw TCP for clients inside the cluster: no
+	// Service publishes the host-port range, so tcp://<domain>:<host_port>
+	// reached nothing, and a client dials the pod's address on host_port
+	// instead (#2072).
+	TCPPublicURLOff bool
 	// DiskLimitCheckInterval is how often the disk watchdog checks each
 	// container sandbox's writable layer against its DiskGB
 	// (SB_DISK_LIMIT_CHECK_INTERVAL, default 15s; 0 turns it off). The
@@ -1467,23 +1475,24 @@ type Config struct {
 	// long-lived templates should bump this. SB_FIRECRACKER_TEMPLATE_GC_TTL.
 	FirecrackerTemplateGCTTL time.Duration
 
-	// FirecrackerTemplateRotationInterval is the Phase 6 PR-E knob that
-	// controls how often the rotation reconciler sweeps for templates
-	// whose `ready_at` is older than FirecrackerTemplateMaxAge. Default
-	// 0 = rotation disabled (rotation is opt-in because it triggers
-	// rebuilds, and a misconfigured cluster could thrash the build queue
-	// before the operator notices). When > 0, the reconciler ticks on a
-	// dedicated goroutine and calls MarkTemplateUnhealthy(reason="rotation")
-	// against each stale row, which re-uses the snapshot-corruption
-	// rebuild path. SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL.
+	// FirecrackerTemplateRotationInterval controls how often the rotation
+	// reconciler sweeps for `ready` templates whose snapshot was last saved
+	// more than FirecrackerTemplateMaxAge ago. It queues each on the
+	// one-at-a-time re-save queue (service.QueueTemplateRotation): the
+	// template stays ready on its old snapshot until the new one is
+	// swapped in, and a failed save keeps the old one. Default 0 = rotation
+	// disabled, here and on every node installed before #148, so an
+	// upgrade starts no saves; install.sh writes 24h, with a 720h max age,
+	// on a node's first Firecracker install.
+	// SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL.
 	FirecrackerTemplateRotationInterval time.Duration
 	// FirecrackerTemplateMaxAge is the age threshold that turns a healthy
 	// `ready` template into a rotation candidate. Default 0 = rotation
 	// disabled. Setting Interval without MaxAge is operator error — the
 	// reconciler would scan and find nothing to do, ticking forever; we
-	// log a warning at boot in that case but don't refuse to start. The
-	// typical production value is 30d to pick up kernel and
-	// toolbox-agent updates baked into newly-rebuilt templates.
+	// log a warning at boot in that case but don't refuse to start. 720h
+	// (30 days) picks up a kernel or Firecracker upgrade; a new toolbox
+	// needs the template made again, since a save reuses its disk.
 	// SB_FIRECRACKER_TEMPLATE_MAX_AGE.
 	FirecrackerTemplateMaxAge time.Duration
 
@@ -2676,6 +2685,10 @@ type Config struct {
 	// ImagePullFailureBackoff suppresses immediate retries for the same
 	// image/auth key after Docker or the registry returns an error. This keeps a
 	// bad tag or rate-limit response from turning into a per-create retry storm.
+	// A failure of the transport (timeout, refused or reset connection, 5xx)
+	// backs off 2 s first, doubling while failures go on, up to this value;
+	// a rate limit, a bad tag or a refused login gets this value at once
+	// (pkg/docker PullBackoff, #2496).
 	ImagePullFailureBackoff time.Duration
 
 	// AutoImportEnabled gates the F21 post-pull auto-import path: after a
@@ -3046,6 +3059,7 @@ func load(keyTool bool) (Config, error) {
 		SandboxInterconnect:               getEnvBool("SB_SANDBOX_INTERCONNECT", false),
 		SandboxNodeIngressClosed:          !getEnvBool("SB_SANDBOX_NODE_INGRESS", true),
 		TCPExposeOff:                      !getEnvBool("SB_EXPOSE_TCP", true),
+		TCPPublicURLOff:                   !getEnvBool("SB_TCP_PUBLIC_URL", true),
 		DiskLimitCheckInterval:            getEnvDuration("SB_DISK_LIMIT_CHECK_INTERVAL", 15*time.Second),
 		Runtime:                           offer.DefaultRuntime,
 		ContainerEngine:                   getEnv("SB_CONTAINER_ENGINE", models.ContainerEngineDocker),

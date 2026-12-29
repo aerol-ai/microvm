@@ -8,7 +8,8 @@ import (
 // Raw TCP ports are served on a host port of the pod, which no Service
 // publishes, so the chart refuses them unless edge.exposeTCP opens them
 // for clients inside the cluster. Without the edge nothing serves them, so
-// the value alone opens nothing.
+// the value alone opens nothing. Opened, their answer has no public
+// address (SB_TCP_PUBLIC_URL=false, #2072).
 func TestChartExposeTCP(t *testing.T) {
 	helm := chartHelm(t)
 	on := []string{"--set", "edge.exposeTCP=true"}
@@ -38,6 +39,13 @@ func TestChartExposeTCP(t *testing.T) {
 			for who, env := range envs {
 				if got, ok := env["SB_EXPOSE_TCP"]; !ok || got != tc.want {
 					t.Errorf("%s has SB_EXPOSE_TCP=%q (set %v), want %q", who, got, ok, tc.want)
+				}
+				// Opened, the answer leaves out tcp://<domain>, which no
+				// Service publishes (#2072). Off, nothing is answered, so
+				// the setting is not written.
+				got, ok := env["SB_TCP_PUBLIC_URL"]
+				if wantSet := tc.want == "true"; ok != wantSet || (ok && got != "false") {
+					t.Errorf("%s has SB_TCP_PUBLIC_URL=%q (set %v), want it set to false only with exposeTCP", who, got, ok)
 				}
 			}
 		})

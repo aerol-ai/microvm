@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
 )
 
@@ -44,6 +45,11 @@ type QuorumOptions struct {
 	// it comes back as a new member instead of voting with an old
 	// configuration.
 	Rejoin bool
+	// Peers is --peers: with Rejoin, the gossip addresses (host:port,
+	// comma-separated) of the cell this server joins. cluster.env gets
+	// them as SB_BOOTSTRAP_PEERS, and on the seed SB_CLUSTER_BOOTSTRAP
+	// goes false, so the seed can rejoin too (#2469).
+	Peers string
 	// BackupOutput is where the backup taken before peers.json goes; empty
 	// picks <state dir>/backups/pre-recover-quorum-<host>-<time>.tar.gz.
 	BackupOutput string
@@ -72,6 +78,8 @@ type QuorumResult struct {
 	// MovedAsideLog is its log, kept beside its own directory when
 	// SB_RAFT_WAL_DIR put it on a disk of its own.
 	MovedAsideLog string
+	// Settings is the cluster.env a rejoin with --peers wrote.
+	Settings string
 }
 
 // peer is one server in peers.json, in the script's field order.
@@ -91,6 +99,9 @@ type peer struct {
 func RecoverQuorum(ctx context.Context, o QuorumOptions) (QuorumResult, error) {
 	o.defaults()
 	var res QuorumResult
+	if strings.TrimSpace(o.Peers) != "" && !o.Rejoin {
+		return res, usageErr("--peers goes with --rejoin: it names a server of the cell this server joins")
+	}
 	if o.Start {
 		// First of all: in a pod, --start would fail only after the backup
 		// and peers.json, or the rejoin's move (refuseStartInPod).
@@ -172,7 +183,7 @@ func RecoverQuorum(ctx context.Context, o QuorumOptions) (QuorumResult, error) {
 		} else {
 			fmt.Fprintln(o.Out, "start sandboxd on this node only; successful recovery renames the file to peers.json.applied.<unix>")
 		}
-		printRejoinSteps(o.Out, o.Host)
+		printRejoinSteps(o.Out, o.Host, node.GossipAddress)
 		return res, nil
 	}
 	started := o.now()
@@ -185,7 +196,7 @@ func RecoverQuorum(ctx context.Context, o QuorumOptions) (QuorumResult, error) {
 	}
 	res.Applied = applied
 	fmt.Fprintf(o.Out, "recovery applied (%s); this node leads a one-server cluster\n", filepath.Base(applied))
-	printRejoinSteps(o.Out, o.Host)
+	printRejoinSteps(o.Out, o.Host, node.GossipAddress)
 	return res, nil
 }
 
@@ -193,23 +204,40 @@ func RecoverQuorum(ctx context.Context, o QuorumOptions) (QuorumResult, error) {
 // the recovered cluster as a new voter. Started with its old log, it would
 // still count the old servers as voters and could elect a second leader
 // with another lost server.
+//
+// The seed (SB_CLUSTER_BOOTSTRAP=true) needs --peers (#2469). With an
+// empty Raft directory and the bootstrap flag, sandboxd would start a new
+// one-server cluster of its own: a second leader. The flag alone cannot
+// be turned off: the seed's cluster.env names no SB_BOOTSTRAP_PEERS, which
+// config load then requires. --peers writes both into cluster.env, so the
+// seed starts as any joining server does: no Raft configuration of its
+// own, gossip to the server that leads, and that leader adds it as a
+// voter. Without --peers it is refused, as before, and nothing moves.
+//
+// cluster.env is written before the log moves. If the move then fails,
+// the seed is already a joining server with its old log in place, which is
+// every other lost server's state before its rejoin; a second --rejoin
+// finishes it. The other order could leave the seed with the flag on and
+// no log, which starts a second cell.
 func rejoin(ctx context.Context, o QuorumOptions, node Node) (QuorumResult, error) {
 	var res QuorumResult
-	if v := strings.ToLower(readEnvValue(node.ConfigDir, "SB_CLUSTER_BOOTSTRAP")); v == "true" || v == "1" {
-		// With an empty Raft directory and the bootstrap flag, sandboxd
-		// starts a new one-server cluster of its own: a second leader. The
-		// flag alone cannot be turned off: the seed's cluster.env names no
-		// SB_BOOTSTRAP_PEERS, which config load then requires (#2469).
+	env, local, err := rejoinEnv(node.ConfigDir)
+	if err != nil {
+		return res, err
+	}
+	seed := envTrue(env["SB_CLUSTER_BOOTSTRAP"])
+	peers, err := parsePeers(o.Peers, node.GossipAddress)
+	if err != nil {
+		return res, usageErr("--peers: %v", err)
+	}
+	if seed && peers == "" {
 		// Recovering it is right only while no other server leads: a
-		// second recovery is a second cell. Once another leads, the way
-		// out differs. A machine joins again from nothing (reset, then a
-		// server join line). A pod has no tested way yet, so it stays in
-		// maintenance mode: that keeps sandboxd off its old Raft log, and
-		// it holds the operator back from making new servers. A new server
-		// keeps a lost one's ID and DNS name, and with an empty Raft
-		// configuration it grants its vote, so the old seed could win its
+		// second recovery is a second cell. Once another leads, --peers
+		// names it. Until then the seed stays down: a new server keeps a
+		// lost one's ID and DNS name, and with an empty Raft configuration
+		// it grants its vote, so the old seed on its old log could win its
 		// old majority and lead a second cell.
-		return res, fmt.Errorf("this is the seed server (SB_CLUSTER_BOOTSTRAP=true in %s), and it cannot rejoin a cell another server leads (#2469): with its Raft log moved aside it would start a cell of its own, and with SB_CLUSTER_BOOTSTRAP=false sandboxd does not start without SB_BOOTSTRAP_PEERS. %s", node.ConfigDir, seedWayOut(o.Host))
+		return res, fmt.Errorf("this is the seed server (SB_CLUSTER_BOOTSTRAP=true in %s), and without --peers it cannot rejoin a cell another server leads (#2469): with its Raft log moved aside it would start a cell of its own, and with SB_CLUSTER_BOOTSTRAP=false sandboxd does not start without SB_BOOTSTRAP_PEERS. %s", node.ConfigDir, seedWayOut(o.Host))
 	}
 	if o.Host.UnitActive(ctx, sandboxdUnit) {
 		return res, fmt.Errorf("sandboxd is running here; stop it first (%s)", quorumStopHint(o.Host))
@@ -230,6 +258,14 @@ func rejoin(ctx context.Context, o QuorumOptions, node Node) (QuorumResult, erro
 	}
 	if walDir != "" && !exists(walDir) {
 		walDir = ""
+	}
+	if peers != "" {
+		written, err := writeRejoinSettings(node.ConfigDir, local, seed, peers)
+		if err != nil {
+			return res, err
+		}
+		res.Settings = written
+		fmt.Fprintf(o.Out, "wrote %s: %s; this server joins the cell through %s\n", written, rejoinSettingsLine(seed, peers), peers)
 	}
 	if exists(o.RaftDir) {
 		stamp := fmt.Sprintf(".pre-rejoin.%d", o.now().Unix())
@@ -307,20 +343,31 @@ func quorumStopHint(h Host) string {
 }
 
 // seedWayOut is what a refused seed does instead: recover only while no
-// server leads, else join again (a machine) or wait in maintenance mode (a
-// pod, #2469).
+// server leads, else rejoin with --peers (#2469); a machine can also join
+// again from nothing.
 func seedWayOut(h Host) string {
 	if inPodHost(h) {
-		return "If no server leads yet, recover on this server instead (kubernetes.md, \"Recover from lost servers\"). If another server already leads, do not recover here: that makes a second cell, and there is no tested way yet to join this server again (#2469). Leave it in maintenance mode; the operator replaces no lost server until it leaves. Out of maintenance mode sandboxd starts on its old Raft log, and a new server can vote it in as a second leader"
+		return "If no server leads yet, recover on this server instead (kubernetes.md, \"Recover from lost servers\"). If another server already leads, do not recover here: that makes a second cell. Run this again with --peers and the leading server's gossip address, which its recover-quorum printed (for example --peers <cluster>-server-1.<cluster>-servers.<namespace>.svc:7001). Until then leave this server in maintenance mode; the operator replaces no lost server until it leaves. Out of maintenance mode sandboxd starts on its old Raft log, and a new server can vote it in as a second leader"
 	}
-	return "If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not recover here: that makes a second cell. Join this server again instead (lost-quorum-recovery.md, \"Rejoin Other Nodes\": aerolvm delete node, sandboxd reset --yes, a new server join line), before any other server rejoins. Keep sandboxd and its health timer stopped and disabled on this server until its reset (" + machineStopLine + "; then " + machineStoppedLine + " must print inactive twice): started on its old Raft log, it can win its old majority from servers that are rejoining. The health timer starts a failed sandboxd again within 30 seconds, and neither stop nor disable prevents that. The join line turns both back on; after it, run sudo systemctl start sandboxd-healthcheck.service, and check that " + machineTimerLine + " shows a NEXT time"
+	return "If no server leads yet and this server has the newest Raft state, recover on this server instead (lost-quorum-recovery.md, \"Pick the Recovery Node\"). If another server already leads, do not recover here: that makes a second cell. Run this again with --peers and the leading server's gossip address (host:7001), which its recover-quorum printed; this server then keeps its disk. Or join this server again (lost-quorum-recovery.md, \"Rejoin Other Nodes\": aerolvm delete node, sandboxd reset --yes, a new server join line), before any other server rejoins. Keep sandboxd and its health timer stopped and disabled on this server until it rejoins or is reset (" + machineStopLine + "; then " + machineStoppedLine + " must print inactive twice): started on its old Raft log, it can win its old majority from servers that are rejoining. The health timer starts a failed sandboxd again within 30 seconds, and neither stop nor disable prevents that. The join line turns both back on, as does the systemctl enable after a rejoin; after either, run sudo systemctl start sandboxd-healthcheck.service, and check that " + machineTimerLine + " shows a NEXT time"
 }
 
-func printRejoinSteps(out io.Writer, h Host) {
+// printRejoinSteps says how the other servers come back. self is this
+// server's gossip address as its files set it (its stable name in a pod),
+// which --peers names; empty when they set none.
+//
+// In a pod every --rejoin names it: the seed has no peers of its own
+// (#2469), and another server's are the pod IPs gossip showed it when it
+// joined (the operator sets SB_GOSSIP_ADVERTISE_ADDR to the pod IP), which
+// change when a pod restarts, as maintenance mode does.
+func printRejoinSteps(out io.Writer, h Host, self string) {
+	if self == "" {
+		self = "<this server's gossip address, host:7001>"
+	}
 	if inPodHost(h) {
 		fmt.Fprintln(out, `next, on every other server, one at a time and only once this node leads:
   kubectl annotate aerolnode <server> aerolvm.io/maintenance=true
-  kubectl exec <server pod> -- sandboxd recover-quorum --rejoin
+  kubectl exec <server pod> -- sandboxd recover-quorum --rejoin --peers `+self+`
   kubectl annotate aerolnode <server> aerolvm.io/maintenance-
 never start another server with its old Raft directory: it still counts the lost servers as voters`)
 		return
@@ -333,6 +380,7 @@ never start another server with its old Raft directory: it still counts the lost
 		"  "+machineStoppedLine+"   # inactive, twice\n"+
 		"  sudo sandboxd recover-quorum --rejoin --start && "+machineStartLine+"\n"+
 		"  "+machineTimerLine+"   # NEXT shows a time\n"+
+		"on the seed (its cluster.env has SB_CLUSTER_BOOTSTRAP=true), --rejoin also needs --peers "+self+"\n"+
 		"never start another server with its old Raft directory: it still counts the lost servers as voters")
 }
 
@@ -415,6 +463,128 @@ func waitApplied(ctx context.Context, dir string, since time.Time, timeout, poll
 		case <-time.After(poll):
 		}
 	}
+}
+
+// peerHostPattern is a --peers host that is not an IP address: a DNS
+// name. In a pod the agent's shell sources cluster.env (the chart's agent
+// command), so a value with anything else in it never gets there.
+var peerHostPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$`)
+
+// parsePeers checks --peers: host:port entries, comma-separated, as
+// SB_BOOTSTRAP_PEERS holds them, and returns them in that form. self is
+// this server's own gossip address: peers that name only it reach no
+// cell.
+func parsePeers(raw, self string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	var out []string
+	onlySelf := self != ""
+	for _, p := range strings.Split(raw, ",") {
+		p = strings.TrimSpace(p)
+		host, port, err := net.SplitHostPort(p)
+		if err != nil {
+			return "", fmt.Errorf("%q is not host:port", p)
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return "", fmt.Errorf("%q: the port must be a number from 1 to 65535", p)
+		}
+		if net.ParseIP(host) == nil && !peerHostPattern.MatchString(host) {
+			return "", fmt.Errorf("%q: %q is not a host name or an IP address", p, host)
+		}
+		addr := net.JoinHostPort(host, port)
+		out = append(out, addr)
+		if !strings.EqualFold(addr, self) {
+			onlySelf = false
+		}
+	}
+	if onlySelf {
+		return "", fmt.Errorf("%s is this server itself; name a server of the cell that leads now", raw)
+	}
+	return strings.Join(out, ","), nil
+}
+
+// rejoinEnv is every env file sandboxd loads, merged in its order:
+// sandboxd.env, cluster.env, then local.env (the machine's own drop-in,
+// nodeupgrade.NodeEnvFiles), and local.env alone. The seed check and the
+// settings --peers writes are judged on what sandboxd will see.
+func rejoinEnv(configDir string) (env, local map[string]string, err error) {
+	if env, err = readEnv(configDir); err != nil {
+		return nil, nil, err
+	}
+	local, err = nodeupgrade.ReadEnvFile(filepath.Join(configDir, "local.env"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, nil, err
+	}
+	for k, v := range local {
+		env[k] = v
+	}
+	return env, local, nil
+}
+
+func envTrue(v string) bool {
+	v = strings.ToLower(strings.TrimSpace(v))
+	return v == "true" || v == "1"
+}
+
+// rejoinSettingsLine is what writeRejoinSettings sets, for the output.
+func rejoinSettingsLine(seed bool, peers string) string {
+	if seed {
+		return "SB_CLUSTER_BOOTSTRAP=false, SB_BOOTSTRAP_PEERS=" + peers
+	}
+	return "SB_BOOTSTRAP_PEERS=" + peers
+}
+
+// writeRejoinSettings sets SB_BOOTSTRAP_PEERS, and on the seed
+// SB_CLUSTER_BOOTSTRAP=false, in cluster.env, and keeps every other line.
+// local.env (local) is loaded after cluster.env, so a value it sets wins:
+// that is refused before anything is written. It returns the file it
+// wrote.
+func writeRejoinSettings(configDir string, local map[string]string, seed bool, peers string) (string, error) {
+	for _, k := range []string{"SB_CLUSTER_BOOTSTRAP", "SB_BOOTSTRAP_PEERS"} {
+		if _, set := local[k]; set {
+			return "", fmt.Errorf("%s sets %s, and sandboxd loads it after cluster.env; remove that line there first", filepath.Join(configDir, "local.env"), k)
+		}
+	}
+	path := filepath.Join(configDir, "cluster.env")
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	want := map[string]string{"SB_BOOTSTRAP_PEERS": peers}
+	keys := []string{"SB_BOOTSTRAP_PEERS"}
+	if seed {
+		want["SB_CLUSTER_BOOTSTRAP"] = "false"
+		keys = append([]string{"SB_CLUSTER_BOOTSTRAP"}, keys...)
+	}
+	var b strings.Builder
+	done := map[string]bool{}
+	for line := range strings.Lines(string(raw)) {
+		if k, _, ok := envKV(line); ok {
+			if v, mine := want[k]; mine {
+				if !done[k] {
+					b.WriteString(k + "=" + v + "\n")
+					done[k] = true
+				}
+				continue
+			}
+		}
+		b.WriteString(line)
+		if !strings.HasSuffix(line, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	for _, k := range keys {
+		if !done[k] {
+			b.WriteString(k + "=" + want[k] + "\n")
+		}
+	}
+	mode := os.FileMode(0o600)
+	if st, err := os.Stat(path); err == nil {
+		mode = st.Mode().Perm()
+	}
+	return path, writeFileAtomic(path, []byte(b.String()), mode)
 }
 
 func readEnvValue(configDir, key string) string {

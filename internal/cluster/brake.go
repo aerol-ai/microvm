@@ -92,6 +92,9 @@ var (
 	ErrBrakeNotHeld = errors.New("cluster: the mass-death brake holds no node")
 	// ErrBrakeReasonRequired is a release with no reason, or a bad one.
 	ErrBrakeReasonRequired = errors.New("cluster: a brake release needs a reason")
+	// ErrBrakeHoldChanged is a release that named the held nodes it saw
+	// (expect), when the brake holds others now: nothing was released.
+	ErrBrakeHoldChanged = errors.New("cluster: the brake holds other nodes than the release names")
 	// ErrBrakeActorRequired is a release with no person's name.
 	ErrBrakeActorRequired = errors.New("cluster: a brake release needs the name of the person who asks")
 	// errBrakeOpNotForwardable refuses brake ops on the generic forward
@@ -185,10 +188,25 @@ type BrakeRelease struct {
 // provider); Aerol's fleet manager comes only as fleet_ticket. The kind is
 // what tells a release by the fleet manager from one by the customer's
 // admin (D23).
+//
+// Via is the node a call came through (a gateway, for a call over the
+// link) and Team the team a team-bound credential acts for, as the house
+// mapping keeps them (callerFromAccess in internal/service): the audit
+// record tells a release over the link from one made on the cell (#2012).
+// None of it is written to Raft.
 type BrakeActor struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`
 	Name string `json:"name,omitempty"`
+	Via  string `json:"via,omitempty"`
+	Team string `json:"team,omitempty"`
+}
+
+// clipped is the actor with each field trimmed and bounded, as every admin
+// change takes it.
+func (a BrakeActor) clipped() BrakeActor {
+	f := func(s string) string { return clip(strings.TrimSpace(s), maxBrakeByLen) }
+	return BrakeActor{Kind: f(a.Kind), ID: f(a.ID), Name: f(a.Name), Via: f(a.Via), Team: f(a.Team)}
 }
 
 // label is the actor in one line: "name (id)", or the ID alone.
@@ -241,7 +259,7 @@ type BrakeRecorder interface {
 // BrakeController is the brake's admin API, on a server.
 type BrakeController interface {
 	BrakeStatus() BrakeStatus
-	ReleaseBrake(ctx context.Context, by BrakeActor, reason string) (BrakeStatus, error)
+	ReleaseBrake(ctx context.Context, by BrakeActor, reason string, expect []string) (BrakeStatus, error)
 }
 
 // BrakeStatus is the leader's view of the brake.
@@ -259,6 +277,7 @@ type BrakeStatus struct {
 	WindowSeconds int `json:"window_seconds"`
 	// GraceSeconds is the dead-owner grace the leader uses: the configured
 	// one, or the workers' ownership lease plus a margin when that is longer.
+	// It is the least a node waits: a held node's own is in HeldNodes.
 	GraceSeconds  int             `json:"grace_seconds,omitempty"`
 	Workers       int             `json:"workers"`
 	Dead          int             `json:"dead"`
@@ -272,10 +291,15 @@ type BrakeStatus struct {
 }
 
 // BrakeHeldNode is one node whose move the brake holds, and since when.
+// GraceSeconds is its own dead-owner grace: the cell's, or longer for a
+// node that told this server a long ownership lease (deadOwnerGraces). A
+// release lets it move only once that much has passed since its death was
+// marked (#2012 item 6).
 type BrakeHeldNode struct {
-	NodeID string    `json:"node_id"`
-	Reason string    `json:"reason"`
-	Since  time.Time `json:"since,omitzero"`
+	NodeID       string    `json:"node_id"`
+	Reason       string    `json:"reason"`
+	Since        time.Time `json:"since,omitzero"`
+	GraceSeconds int       `json:"grace_seconds,omitempty"`
 }
 
 // BrakeView is what the leader counted on its last tick: the workers (nodes
@@ -285,10 +309,12 @@ type BrakeView struct {
 	Workers, Dead, RecentDead, Unheard int
 }
 
-// brakeHold is one held node: why, and since when.
+// brakeHold is one held node: why, since when, and its own dead-owner
+// grace as of the last tick (setGraces).
 type brakeHold struct {
 	reason string
 	since  time.Time
+	grace  time.Duration
 }
 
 // massDeathBrake is the brake's in-memory state on one server.
@@ -529,18 +555,49 @@ func (b *massDeathBrake) setHolding(holds map[string]string, now time.Time) {
 	}
 }
 
+// setGraces keeps each held node's own dead-owner grace, for the status.
+// The tick works them out before it takes the brake's lock.
+func (b *massDeathBrake) setGraces(graces map[string]time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, h := range b.holding {
+		h.grace = graces[id]
+		b.holding[id] = h
+	}
+}
+
 // heldNodeIDs is the nodes held now, sorted, at most maxBrakeReleaseNodes.
 func (b *massDeathBrake) heldNodeIDs() []string {
+	ids, _ := b.heldNodesIf(nil)
+	return ids
+}
+
+// heldNodesIf is heldNodeIDs, when the nodes held now are exactly expect
+// (in any order): the check and the list are one read, so a release frees
+// only what its caller saw. A nil expect checks nothing. A mismatch
+// returns the nodes held now, all of them, for the caller's answer. The
+// cap applies after the check: a cut wider than it is still named whole.
+func (b *massDeathBrake) heldNodesIf(expect []string) ([]string, bool) {
 	if b == nil {
-		return nil
+		return nil, expect == nil || len(expect) == 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ids := slices.Sorted(maps.Keys(b.holding))
+	if expect != nil {
+		want := make([]string, 0, len(expect))
+		for _, id := range expect {
+			want = append(want, strings.TrimSpace(id))
+		}
+		slices.Sort(want)
+		if !slices.Equal(slices.Compact(want), ids) {
+			return ids, false
+		}
+	}
 	if len(ids) > maxBrakeReleaseNodes {
 		ids = ids[:maxBrakeReleaseNodes]
 	}
-	return ids
+	return ids, true
 }
 
 // noteVetoes keeps when each gateway veto began and sets its gauge.
@@ -686,7 +743,7 @@ func (t brakeTick) held(nodeID string) bool {
 // evaluateBrake is the leader's brake step in the dead-owner loop, after
 // the marks: count, decide, write a change to Raft, and work out which
 // marked nodes' moves it holds, from the tick's one verdict per node.
-func (c *Cluster) evaluateBrake(ctx context.Context, j *livenessJudge, live map[string]bool, active bool, now time.Time) brakeTick {
+func (c *Cluster) evaluateBrake(ctx context.Context, j *livenessJudge, live map[string]bool, active bool, graceOf func(string) time.Duration, now time.Time) brakeTick {
 	if !active {
 		brakeHeldGauge.Set(0)
 		if c.brake != nil {
@@ -744,6 +801,11 @@ func (c *Cluster) evaluateBrake(ctx context.Context, j *livenessJudge, live map[
 		}
 	}
 	c.brake.setHolding(holds, now)
+	graces := make(map[string]time.Duration, len(holds))
+	for id := range holds {
+		graces[id] = graceOf(id)
+	}
+	c.brake.setGraces(graces)
 	c.brake.noteVetoes(j.vetoes, now)
 	return brakeTick{braked: held, holds: holds}
 }
@@ -879,6 +941,16 @@ func (c *Cluster) applyLeaderOnlyOp(ctx context.Context, cmd command) (any, erro
 	return c.applyEncodedLocalResult(ctx, payload)
 }
 
+// brakeNodeList names nodes in one line for an error: the first few and a
+// count, since a cut can hold thousands.
+func brakeNodeList(ids []string) string {
+	const show = 10
+	if len(ids) <= show {
+		return strings.Join(ids, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(ids[:show], ", "), len(ids)-show)
+}
+
 func (c *Cluster) recordBrakeEvent(ev BrakeEvent) {
 	if rec, ok := c.currentRecreator().(BrakeRecorder); ok {
 		rec.RecordBrake(ev)
@@ -891,10 +963,16 @@ func (c *Cluster) recordBrakeEvent(ev BrakeEvent) {
 // the API forwards a call that reaches another server. A release that
 // frees no node a release in force does not already free changes nothing
 // and writes no second event, however many admins ask at once.
-func (c *Cluster) ReleaseBrake(ctx context.Context, by BrakeActor, reason string) (BrakeStatus, error) {
+//
+// expect, when not nil, is the held nodes the caller saw: the release goes
+// ahead only if the brake holds exactly those, and is ErrBrakeHoldChanged
+// otherwise (#2012). A signed call (a fleet ticket binds the body) then
+// frees what its signer saw, not a cut that grew while it was on its way.
+// The check runs here on the leader, before the apply, so the Raft entry
+// and the FSM are as before.
+func (c *Cluster) ReleaseBrake(ctx context.Context, by BrakeActor, reason string, expect []string) (BrakeStatus, error) {
 	reason = strings.TrimSpace(reason)
-	by = BrakeActor{Kind: clip(strings.TrimSpace(by.Kind), maxBrakeByLen), ID: clip(strings.TrimSpace(by.ID), maxBrakeByLen),
-		Name: clip(strings.TrimSpace(by.Name), maxBrakeByLen)}
+	by = by.clipped()
 	if reason == "" || len(reason) > maxBrakeReasonLen {
 		return BrakeStatus{}, fmt.Errorf("%w (at most %d characters)", ErrBrakeReasonRequired, maxBrakeReasonLen)
 	}
@@ -908,9 +986,12 @@ func (c *Cluster) ReleaseBrake(ctx context.Context, by BrakeActor, reason string
 	if !c.brakeReplicated() {
 		return BrakeStatus{}, fmt.Errorf("%w: the mass-death brake", ErrClusterVersion)
 	}
-	nodes := c.brake.heldNodeIDs()
+	nodes, same := c.brake.heldNodesIf(expect)
 	if len(nodes) == 0 {
 		return BrakeStatus{}, ErrBrakeNotHeld
+	}
+	if !same {
+		return BrakeStatus{}, fmt.Errorf("%w: held now: %s", ErrBrakeHoldChanged, brakeNodeList(nodes))
 	}
 	now := time.Now().UTC()
 	rel := BrakeRelease{By: label, ByKind: by.Kind, ByID: by.ID, Reason: reason, At: now,
@@ -951,7 +1032,7 @@ func (c *Cluster) BrakeStatus() BrakeStatus {
 		}
 		st.Workers, st.Dead, st.RecentDead, st.Unheard = b.last.Workers, b.last.Dead, b.last.RecentDead, b.last.Unheard
 		for id, h := range b.holding {
-			st.HeldNodes = append(st.HeldNodes, BrakeHeldNode{NodeID: id, Reason: h.reason, Since: h.since})
+			st.HeldNodes = append(st.HeldNodes, BrakeHeldNode{NodeID: id, Reason: h.reason, Since: h.since, GraceSeconds: int(h.grace / time.Second)})
 		}
 		b.mu.Unlock()
 	}

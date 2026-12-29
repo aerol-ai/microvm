@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -702,7 +703,8 @@ func TestInstallShFirecrackerEnvironmentLoadsIntoTheDaemonConfig(t *testing.T) {
 		t.Setenv(k, v)
 	}
 	for _, k := range []string{"SB_FIRECRACKER_BINARY", "SB_JAILER_BINARY", "SB_FIRECRACKER_KERNEL",
-		"SB_FIRECRACKER_TEMPLATES_DIR", "SB_JAILER_CHROOT_BASE", "SB_FIRECRACKER_USE_JAILER"} {
+		"SB_FIRECRACKER_TEMPLATES_DIR", "SB_JAILER_CHROOT_BASE", "SB_FIRECRACKER_USE_JAILER",
+		"SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL", "SB_FIRECRACKER_TEMPLATE_MAX_AGE"} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("SB_ENTERPRISE_MODE", "false")
@@ -752,6 +754,34 @@ func TestInstallShFirecrackerEnvironmentLoadsIntoTheDaemonConfig(t *testing.T) {
 	}
 	if cfg.FirecrackerBinary != "/opt/fc/bin/firecracker" || cfg.JailerBinary != "/opt/fc/bin/jailer" || cfg.FirecrackerKernelImage != "/opt/fc/vmlinux" {
 		t.Fatalf("sandboxd reads firecracker %q, jailer %q, kernel %q", cfg.FirecrackerBinary, cfg.JailerBinary, cfg.FirecrackerKernelImage)
+	}
+	if cfg.FirecrackerTemplateRotationInterval != 0 || cfg.FirecrackerTemplateMaxAge != 0 {
+		t.Fatalf("a node with no rotation settings rotates: interval %v, max age %v",
+			cfg.FirecrackerTemplateRotationInterval, cfg.FirecrackerTemplateMaxAge)
+	}
+
+	// A node's first Firecracker install (#148): the rotation settings
+	// install.sh writes are ones sandboxd reads, not a typo it would read
+	// as 0.
+	_, stdout, stderr, err = runInstallFunctions(t, fcStubs+funcs+"firecracker_environment\n", map[string]string{
+		"JAILER_USER": "sandboxd-jailer", "FIRECRACKER_TEMPLATE_ROTATION_INTERVAL": "24h", "FIRECRACKER_TEMPLATE_MAX_AGE": "720h",
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("firecracker_environment with rotation: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, "\nSB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL=24h\nSB_FIRECRACKER_TEMPLATE_MAX_AGE=720h\n") {
+		t.Fatalf("firecracker_environment with rotation = %q", stdout)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		k, v, _ := strings.Cut(line, "=")
+		t.Setenv(k, v)
+	}
+	if cfg, err = config.Load(); err != nil {
+		t.Fatalf("config.Load with rotation: %v", err)
+	}
+	if cfg.FirecrackerTemplateRotationInterval != 24*time.Hour || cfg.FirecrackerTemplateMaxAge != 720*time.Hour {
+		t.Fatalf("sandboxd reads rotation interval %v, max age %v; want 24h, 720h",
+			cfg.FirecrackerTemplateRotationInterval, cfg.FirecrackerTemplateMaxAge)
 	}
 }
 

@@ -187,8 +187,9 @@ func TestFollowerWriteForwardsToLeader(t *testing.T) {
 // steps: a two-node leader does once it has not heard from its one other
 // voter for 250 ms (TestMain), and leftover clusters gossiping on 127.0.0.1
 // can perturb leadership too. A write passed here must be safe to run
-// again. When it took more than one try, the test log says how many, so a
-// run that only passed on a retry shows it.
+// again, even after a try that landed: ErrNotLeader can come after the
+// commit (forwardApplyEventually says how). When it took more than one try,
+// the test log says how many, so a run that only passed on a retry shows it.
 func whileLeaderUnavailable(t *testing.T, write func() error) error {
 	t.Helper()
 	start := time.Now()
@@ -241,7 +242,11 @@ func removeMemberEventually(t *testing.T, remove func(ctx context.Context) error
 
 // forwardApplyEventually forwards an encoded command to the current leader,
 // retrying while no leader can take it (whileLeaderUnavailable). This
-// mirrors the real caller's retry semantics.
+// mirrors the real caller's retry semantics. ErrNotLeader does not say the
+// entry failed: the leader may have committed it and then stepped down, or
+// its answer was lost. So payload must be safe to apply twice. An opPlace
+// expects the incarnation it places; one that expects none is refused once
+// its first try landed (#2601).
 func forwardApplyEventually(t *testing.T, c *Cluster, payload []byte) {
 	t.Helper()
 	if err := whileLeaderUnavailable(t, func() error {

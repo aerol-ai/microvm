@@ -8,6 +8,11 @@ package clientgo
 // history the restore dropped. The server must answer 410, client-go must
 // list again, and the informer must end with the restored set.
 //
+// A bare number (no generation) is what builds before #2229 wrote. A
+// gateway that restarted after the restore holds no memory of it; the
+// feed's view tells it the restored id's history is cut (#2232), so it
+// refuses the bare number all the same.
+//
 // client-go reads its feature gates from the environment once per process,
 // so the test runs itself twice, once in each way client-go syncs:
 //
@@ -49,13 +54,19 @@ const (
 
 func TestInformerRelistsAfterARestore(t *testing.T) {
 	if mode := os.Getenv(childEnv); mode != "" {
-		for _, tc := range []struct{ name, gen string }{
+		for _, tc := range []struct {
+			name, gen string
+			restart   bool
+		}{
 			{name: "from a generation id", gen: genA},
 			// Bare numbers: a cell with no id yet, as a build before #2081
 			// also wrote every version.
 			{name: "from bare numbers", gen: ""},
+			// The same, but the gateway restarts after the restore, before
+			// the client comes back (#2232).
+			{name: "from bare numbers, then a gateway restart", gen: "", restart: true},
 		} {
-			t.Run(tc.name, func(t *testing.T) { restoreScenario(t, tc.gen, mode == "watchlist") })
+			t.Run(tc.name, func(t *testing.T) { restoreScenario(t, tc.gen, tc.restart, mode == "watchlist") })
 		}
 		return
 	}
@@ -67,8 +78,10 @@ func TestInformerRelistsAfterARestore(t *testing.T) {
 			if err != nil {
 				t.Fatalf("client-go with WatchListClient=%s: %v\n%s", m.gate, err, out)
 			}
-			if !strings.Contains(string(out), "--- PASS: TestInformerRelistsAfterARestore/from_bare_numbers") {
-				t.Fatalf("the child ran no scenario:\n%s", out)
+			for _, sub := range []string{"from_bare_numbers ", "from_bare_numbers,_then_a_gateway_restart "} {
+				if !strings.Contains(string(out), "--- PASS: TestInformerRelistsAfterARestore/"+sub) {
+					t.Fatalf("the child did not pass %s:\n%s", sub, out)
+				}
 			}
 		})
 	}
@@ -80,12 +93,16 @@ func TestInformerRelistsAfterARestore(t *testing.T) {
 // point in generation genB whose history passes the version the informer
 // holds, and the watch resumes from that version. It must be refused, the
 // informer must list again, and it must end with the restored set and
-// follow the new history live.
-func restoreScenario(t *testing.T, gen string, wantWatchList bool) {
-	hub := kubeview.New(kubeview.Options{TooNewWait: 200 * time.Millisecond})
+// follow the new history live. With restart, the gateway restarts after
+// the restore: a new hub, whose first view is the restored id's, marked as
+// a cut history as the node's database has it.
+func restoreScenario(t *testing.T, gen string, restart, wantWatchList bool) {
 	allow := kubeapi.AuthorizerFunc(func(context.Context, kubeapi.User, kubeapi.Attributes) (bool, string, error) { return true, "", nil })
-	srv := &kubeapi.Server{Hub: hub, Auth: anyone{}, Authz: allow, Backend: backend{}, BookmarkEvery: time.Hour}
-	g := &gate{next: srv, open: map[int]context.CancelFunc{}}
+	serve := func(hub *kubeview.Hub) http.Handler {
+		return &kubeapi.Server{Hub: hub, Auth: anyone{}, Authz: allow, Backend: backend{}, BookmarkEvery: time.Hour}
+	}
+	hub := kubeview.New(kubeview.Options{TooNewWait: 200 * time.Millisecond})
+	g := &gate{next: serve(hub), open: map[int]context.CancelFunc{}}
 	ts := httptest.NewServer(g)
 	defer ts.Close()
 
@@ -135,9 +152,16 @@ func restoreScenario(t *testing.T, gen string, wantWatchList bool) {
 	//    30) passes 62 before the watch comes back from gen's 62.
 	time.Sleep(1200 * time.Millisecond)
 	g.dropAndHold(t)
-	hub.Apply(cluster.PlacementFeedEvent{View: true, InFlux: true})
-	hub.Apply(cluster.PlacementFeedEvent{View: true, Next: 30, Reset: true, Generation: genB,
-		Full: []cluster.Placement{row("sb-1", 25), row("sb-7", 30)}})
+	if restart {
+		hub = kubeview.New(kubeview.Options{TooNewWait: 200 * time.Millisecond})
+		hub.Apply(cluster.PlacementFeedEvent{View: true, Next: 30, Generation: genB, HistoryCut: true,
+			Full: []cluster.Placement{row("sb-1", 25), row("sb-7", 30)}})
+		g.swap(serve(hub))
+	} else {
+		hub.Apply(cluster.PlacementFeedEvent{View: true, InFlux: true})
+		hub.Apply(cluster.PlacementFeedEvent{View: true, Next: 30, Reset: true, Generation: genB,
+			Full: []cluster.Placement{row("sb-1", 25), row("sb-7", 30)}})
+	}
 	apply(genB, 40, upsert(row("sb-8", 40), 40))
 	apply(genB, 70, upsert(row("sb-7", 70), 70))
 	g.release()
@@ -233,8 +257,9 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	g.seen = append(g.seen, kind+" rv="+q.Get("resourceVersion"))
 	if kind == "list" {
+		next := g.next
 		g.mu.Unlock()
-		g.next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 		return
 	}
 	for g.held != nil {
@@ -256,6 +281,7 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := g.n
 	g.n++
 	g.open[id] = cancel
+	next := g.next
 	g.mu.Unlock()
 	defer func() {
 		g.mu.Lock()
@@ -263,7 +289,14 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.mu.Unlock()
 		cancel()
 	}()
-	g.next.ServeHTTP(w, r.WithContext(ctx))
+	next.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// swap puts another server behind the gate: a gateway that restarted.
+func (g *gate) swap(next http.Handler) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.next = next
 }
 
 // dropAndHold ends the open watches and waits until client-go's next

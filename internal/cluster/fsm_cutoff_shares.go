@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"expvar"
@@ -248,6 +249,12 @@ type cutoffLedger struct {
 	// outcomes are the register op's stored answers, by cutoffRecordKey
 	// (fsm_cutoff_register.go).
 	outcomes map[string]CutoffStoredOutcome
+	// issuedSandboxes and unknownSandboxes are the sandboxes of issued and
+	// of unknown, kept as each op changes them, so the gauges after an apply
+	// read two numbers instead of every share (#2112): with small shares,
+	// unknown can hold 100,000 of them. Derived, like outstanding: never in
+	// a snapshot, and counted again on restore.
+	issuedSandboxes, unknownSandboxes int64
 }
 
 func validCutoffHolderID(id string) bool {
@@ -362,6 +369,7 @@ func (f *placementFSM) issueCutoffShareLocked(c CutoffShareCommand, index uint64
 		l.issued = make(map[string]CutoffShare)
 	}
 	l.issued[c.HolderID] = share
+	l.issuedSandboxes += amount.Sandboxes
 	l.outstanding = l.outstanding.add(amount)
 	return cutoffShareApplyResult{Changed: true, Share: share}
 }
@@ -402,6 +410,7 @@ func (f *placementFSM) ackCutoffShareLocked(c CutoffShareCommand, index uint64) 
 		return cutoffShareApplyResult{Refused: cutoffRefusedOverShare, Share: share}
 	}
 	delete(l.issued, c.HolderID)
+	l.issuedSandboxes -= share.Amount.Sandboxes
 	l.outstanding = l.outstanding.sub(share.Amount).add(open)
 	if len(c.Records) > 0 {
 		ids := make(map[string]string)
@@ -436,30 +445,39 @@ func (f *placementFSM) expireCutoffShareLocked(c CutoffShareCommand, index uint6
 		l.unknown = make(map[uint64]CutoffShare)
 	}
 	l.unknown[share.ShareSeq] = share
+	l.issuedSandboxes -= share.Amount.Sandboxes
+	l.unknownSandboxes += share.Amount.Sandboxes
 	f.cutoffSawCutLocked(index)
 	return cutoffShareApplyResult{Changed: true, Share: share}
 }
 
+// setCutoffSharesGaugesLocked runs after every apply that changes the
+// ledger, under the FSM lock, so it reads only the running sums and the
+// maps' lengths.
 func (f *placementFSM) setCutoffSharesGaugesLocked() {
-	var issued, unknown int64
-	for _, s := range f.cutoff.issued {
-		issued += s.Amount.Sandboxes
-	}
-	for _, s := range f.cutoff.unknown {
-		unknown += s.Amount.Sandboxes
-	}
-	cutoffSharesIssued.Set(issued)
-	cutoffSharesUnknown.Set(unknown)
+	cutoffSharesIssued.Set(f.cutoff.issuedSandboxes)
+	cutoffSharesUnknown.Set(f.cutoff.unknownSandboxes)
 	cutoffSharesUnsettled.Set(int64(len(f.cutoff.unsettled)))
 	cutoffSharesOutcomes.Set(int64(len(f.cutoff.outcomes)))
 }
 
 // CutoffSharesStatus is the ledger as GET /v1/cluster/create-control shows
-// it: every share out (issued or expired with its spend unknown), and U.
+// it: the shares out (issued, or expired with their spend unknown) and U.
+// Shares lists at most maxCutoffShareViews of them, the oldest first;
+// SharesIssued and SharesUnknown count them all.
 type CutoffSharesStatus struct {
-	Shares      []CutoffShareView  `json:"shares,omitempty"`
-	Outstanding *CutoffOutstanding `json:"outstanding,omitempty"`
+	Shares          []CutoffShareView  `json:"shares,omitempty"`
+	SharesIssued    int                `json:"shares_issued,omitempty"`
+	SharesUnknown   int                `json:"shares_unknown,omitempty"`
+	SharesTruncated bool               `json:"shares_truncated,omitempty"`
+	Outstanding     *CutoffOutstanding `json:"outstanding,omitempty"`
 }
+
+// maxCutoffShareViews caps the shares one GET lists (#2112). With small
+// shares the ledger can hold 100,000, which a GET listed and sorted whole.
+// The counts and U cover every share; the list is for reading, not for
+// adding up.
+const maxCutoffShareViews = 1000
 
 // CutoffShareView is one share, with its state: "issued" or "unknown".
 type CutoffShareView struct {
@@ -478,28 +496,67 @@ type CutoffOutstanding struct {
 	UnsettledRecords int `json:"unsettled_records"`
 }
 
-// cutoffSharesStatusLocked is the ledger's view, shares in issue order.
-// A ledger never written answers nothing, so a cell that never used it
+// cutoffSharesStatusLocked is the ledger's view: the oldest
+// maxCutoffShareViews shares in issue order, and the counts of all. A
+// ledger never written answers nothing, so a cell that never used it
 // answers GET as before.
 func (f *placementFSM) cutoffSharesStatusLocked() CutoffSharesStatus {
 	l := f.cutoff
 	if len(l.issued) == 0 && len(l.unknown) == 0 && len(l.unsettled) == 0 {
 		return CutoffSharesStatus{}
 	}
-	shares := make([]CutoffShareView, 0, len(l.issued)+len(l.unknown))
-	add := func(state string, s CutoffShare) {
+	oldest := oldestCutoffShares(l, maxCutoffShareViews)
+	shares := make([]CutoffShareView, 0, len(oldest))
+	for _, s := range oldest {
+		state := "issued"
+		if u, ok := l.unknown[s.ShareSeq]; ok && u.HolderID == s.HolderID {
+			state = "unknown"
+		}
 		shares = append(shares, CutoffShareView{State: state, HolderID: s.HolderID, GatewayID: s.GatewayID,
 			GrantID: s.GrantID, ShareSeq: s.ShareSeq, Amount: s.Amount.View()})
 	}
+	return CutoffSharesStatus{Shares: shares, SharesIssued: len(l.issued), SharesUnknown: len(l.unknown),
+		SharesTruncated: len(shares) < len(l.issued)+len(l.unknown),
+		Outstanding:     &CutoffOutstanding{CutoffAmountView: l.outstanding.View(), UnsettledRecords: len(l.unsettled)}}
+}
+
+// oldestCutoffShares is the k shares (issued and unknown) with the lowest
+// ShareSeq, in that order. It keeps the k in a max-heap as it reads the
+// shares once, so a large ledger costs one read and no sort of it.
+func oldestCutoffShares(l cutoffLedger, k int) []CutoffShare {
+	h := cutoffShareMaxHeap(make([]CutoffShare, 0, min(k, len(l.issued)+len(l.unknown))))
+	offer := func(s CutoffShare) {
+		switch {
+		case len(h) < k:
+			heap.Push(&h, s)
+		case k > 0 && s.ShareSeq < h[0].ShareSeq:
+			h[0] = s
+			heap.Fix(&h, 0)
+		}
+	}
 	for _, s := range l.issued {
-		add("issued", s)
+		offer(s)
 	}
 	for _, s := range l.unknown {
-		add("unknown", s)
+		offer(s)
 	}
-	sort.Slice(shares, func(i, j int) bool { return shares[i].ShareSeq < shares[j].ShareSeq })
-	return CutoffSharesStatus{Shares: shares,
-		Outstanding: &CutoffOutstanding{CutoffAmountView: l.outstanding.View(), UnsettledRecords: len(l.unsettled)}}
+	out := []CutoffShare(h)
+	sort.Slice(out, func(i, j int) bool { return out[i].ShareSeq < out[j].ShareSeq })
+	return out
+}
+
+// cutoffShareMaxHeap is a container/heap with the highest ShareSeq on top.
+type cutoffShareMaxHeap []CutoffShare
+
+func (h cutoffShareMaxHeap) Len() int           { return len(h) }
+func (h cutoffShareMaxHeap) Less(i, j int) bool { return h[i].ShareSeq > h[j].ShareSeq }
+func (h cutoffShareMaxHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *cutoffShareMaxHeap) Push(x any)        { *h = append(*h, x.(CutoffShare)) }
+func (h *cutoffShareMaxHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
 }
 
 // cutoffStatus is the ledger and, while it is open, the window, for the
@@ -599,6 +656,7 @@ func (f *placementFSM) restoreCutoffLocked(s *cutoffLedgerSnapshot) {
 				l.issued = make(map[string]CutoffShare, len(s.Issued))
 			}
 			l.issued[sh.HolderID] = sh
+			l.issuedSandboxes += sh.Amount.Sandboxes
 			l.outstanding = l.outstanding.add(sh.Amount)
 		}
 		for _, sh := range s.Unknown {
@@ -606,6 +664,7 @@ func (f *placementFSM) restoreCutoffLocked(s *cutoffLedgerSnapshot) {
 				l.unknown = make(map[uint64]CutoffShare, len(s.Unknown))
 			}
 			l.unknown[sh.ShareSeq] = sh
+			l.unknownSandboxes += sh.Amount.Sandboxes
 			l.outstanding = l.outstanding.add(sh.Amount)
 		}
 		ids := make(map[string]string)

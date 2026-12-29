@@ -150,6 +150,34 @@ func (s *Service) ResaveTemplateForFormat(templateID string) {
 	s.queueTemplateResave(templateID)
 }
 
+// QueueTemplateRotation queues a ready template whose snapshot is older
+// than SB_FIRECRACKER_TEMPLATE_MAX_AGE for a save again, on the same
+// one-at-a-time queue, and reports whether it did (the rotation
+// reconciler's seam, #148). The save re-reads the row under the template's
+// snapshot lock and goes ahead only if the snapshot is still that old
+// (templateRotationDue), so a template saved since is left alone. It
+// returns false when the template is already queued, when a failed save
+// still holds it off, or when the node cannot save snapshots.
+func (s *Service) QueueTemplateRotation(templateID string) bool {
+	if s.templateSnapshotter == nil || s.templateCIDAllocator == nil || !s.claimTemplateResave(templateID) {
+		return false
+	}
+	s.queueTemplateResave(templateID)
+	return true
+}
+
+// templateRotationDue reports whether rotation is on and tpl's snapshot was
+// last saved at least SB_FIRECRACKER_TEMPLATE_MAX_AGE before now. A
+// snapshot whose save time is not known is not judged.
+func (s *Service) templateRotationDue(tpl *models.Template, now time.Time) bool {
+	maxAge := s.cfg.FirecrackerTemplateMaxAge
+	if s.cfg.FirecrackerTemplateRotationInterval <= 0 || maxAge <= 0 {
+		return false
+	}
+	saved := TemplateSnapshotSavedAt(tpl)
+	return !saved.IsZero() && now.Sub(saved) >= maxAge
+}
+
 // queueTemplateResave queues a template whose re-save flag the caller took,
 // and starts the queue's worker when none is running. One worker saves the
 // queued templates one at a time, for the start sweep and for creates
@@ -213,7 +241,7 @@ func (s *Service) drainTemplateResaves() {
 		s.endTemplateResave(templateID)
 		s.releaseTemplateResave(templateID, err)
 		if err != nil && !errors.Is(err, errTemplateMovedOn) {
-			s.logger.Warn("template snapshot not saved again; it keeps its old snapshot until a create or the next start asks again",
+			s.logger.Warn("template snapshot not saved again; it keeps its old snapshot until a create, the next start or the next rotation sweep asks again",
 				"template_id", templateID, "error", err)
 		}
 	}

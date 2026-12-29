@@ -32,7 +32,9 @@ func TestOneAnswerForAlive(t *testing.T) {
 		t.Fatal("precondition: w-1 is not alive while a gateway names it")
 	}
 	reports["gw-1"] = []string{"gw-1"}
-	for range 5 {
+	// gw-1's list lost its only other name, so gw-1 settles again before
+	// its silence counts (#2012 item 3).
+	for range int(linkConfirmAfter/linkSyncEvery) + 5 {
 		b.round(reports, "gw-1")
 		b.c.capacityLeases.setReportedUnmarked("w-1", leaseSnapshot(60*time.Second), time.Now())
 	}
@@ -178,12 +180,14 @@ func TestGatewayReconnectSettlesAgain(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newBrakeCell(t, 1, true, nil)
-			b.settle(map[string][]string{"gw-1": {"gw-1", "w-1"}})
+			// w-2 stays in gw-1's lists: losing w-1 is half of the other
+			// names, so the shrink rule (#2012 item 3) starts nothing here.
+			b.settle(map[string][]string{"gw-1": {"gw-1", "w-1", "w-2"}})
 			b.at.Add(int64(tc.gap - linkSyncEvery))
 			if tc.reconnect {
 				b.c.linkGatewayLinked("gw-1", tc.lane)
 			}
-			empty := map[string][]string{"gw-1": {"gw-1"}}
+			empty := map[string][]string{"gw-1": {"gw-1", "w-2"}}
 			for range 4 {
 				b.round(empty, "gw-1")
 			}
@@ -207,6 +211,8 @@ func TestGatewayReconnectSettlesAgain(t *testing.T) {
 // P3-A. A report that names nothing, or leaves out the gateway after its
 // run named it, starts the run again: its gossip may be filling in. A
 // gateway whose lists never named itself starts again on an empty one.
+// So does a list that keeps the gateway but drops more than half of the
+// others, down to the gateway alone (#2012 item 3).
 func TestLinkWitnessShortListStartsTheRunAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -216,6 +222,9 @@ func TestLinkWitnessShortListStartsTheRunAgain(t *testing.T) {
 		{"empty", []string{"gw-1", "w-1", "w-2"}, []string{"gw-1", "w-2"}, LinkReport{}},
 		{"leaves itself out", []string{"gw-1", "w-1", "w-2"}, []string{"gw-1", "w-2"}, reportOf("w-2")},
 		{"empty, never named itself", []string{"w-1", "w-2"}, []string{"w-2"}, LinkReport{}},
+		// #2012 item 3: on the same session, with no gap.
+		{"names only itself", []string{"gw-1", "w-1", "w-2"}, []string{"gw-1", "w-2"}, reportOf("gw-1")},
+		{"drops more than half", []string{"gw-1", "w-1", "w-2", "w-3"}, []string{"gw-1", "w-2", "w-3"}, reportOf("gw-1", "w-3")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newLinkWitness()
@@ -245,6 +254,30 @@ func TestLinkWitnessShortListStartsTheRunAgain(t *testing.T) {
 	}
 }
 
+// TestLinkWitnessHalfDroppedCountsAtOnce (#2012 item 3): a list that
+// drops half of the other names or fewer is a death the gateway saw, not
+// a gossip blip, so the run goes on and the dropped node is lost once its
+// last sighting is older than linkReportAlive. The count is of distinct
+// names: one named twice is still one.
+func TestLinkWitnessHalfDroppedCountsAtOnce(t *testing.T) {
+	w := newLinkWitness()
+	at := brakeT0
+	w.now = func() time.Time { return at }
+	send := func(r LinkReport) {
+		at = at.Add(linkSyncEvery)
+		w.record("gw-1", r)
+	}
+	for range int((linkEvidenceWindow+linkConfirmAfter)/linkSyncEvery) + 1 {
+		send(reportOf("gw-1", "w-1", "w-2", "w-2"))
+	}
+	for range 4 {
+		send(reportOf("gw-1", "w-2"))
+	}
+	if v := w.verdict("w-1"); v != witnessLost {
+		t.Fatalf("verdict %d after the gateway dropped one of two, want lost", v)
+	}
+}
+
 // P3-B. A release frees the cut it was for. w-1 is cut, released (inside
 // its grace, so not moved yet), heard again, and cut a second time: the
 // second cut is held, and the heal ended its release in Raft too.
@@ -264,7 +297,7 @@ func TestBrakeReleaseFreesOnlyItsCut(t *testing.T) {
 	if got := heldNodes(b.c.BrakeStatus()); !slices.Equal(got, []string{"w-1 unheard"}) {
 		t.Fatalf("precondition: held %v", got)
 	}
-	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "site 1 is gone; move w-1"); err != nil {
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "site 1 is gone; move w-1", nil); err != nil {
 		t.Fatal(err)
 	}
 	b.c.reconcileDeadOwners(ctx)
@@ -307,7 +340,7 @@ func TestBrakeHoldsAHealedNodeBeforeItsReleaseEnds(t *testing.T) {
 		b.round(reports, "gw-2") // site 1 cut
 	}
 	b.c.reconcileDeadOwners(ctx)
-	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "site 1 is gone; move w-1"); err != nil {
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "site 1 is gone; move w-1", nil); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -490,12 +523,12 @@ func TestBrakeReleaseKeepsItsActor(t *testing.T) {
 	if got := heldNodes(b.c.BrakeStatus()); !slices.Equal(got, []string{"w-1 unheard"}) {
 		t.Fatalf("precondition: held %v", got)
 	}
-	if _, err := b.c.ReleaseBrake(ctx, BrakeActor{ID: "fleet_ticket:0a1b"}, "why"); !errors.Is(err, ErrBrakeActorRequired) {
+	if _, err := b.c.ReleaseBrake(ctx, BrakeActor{ID: "fleet_ticket:0a1b"}, "why", nil); !errors.Is(err, ErrBrakeActorRequired) {
 		t.Fatalf("an actor with no kind = %v", err)
 	}
 	// The fleet manager comes only with a fleet ticket (D23).
 	fleet := BrakeActor{Kind: "fleet_ticket", ID: "fleet_ticket:0a1b", Name: "Ravi at Aerol"}
-	if _, err := b.c.ReleaseBrake(ctx, fleet, "zone lost, case 42"); err != nil {
+	if _, err := b.c.ReleaseBrake(ctx, fleet, "zone lost, case 42", nil); err != nil {
 		t.Fatal(err)
 	}
 	rel := b.c.fsm.brakeRecord().Release

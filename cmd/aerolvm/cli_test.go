@@ -833,3 +833,19 @@ func TestCreateAllowHost(t *testing.T) {
 		}
 	})
 }
+
+// An install that gives raw TCP ports no public address (the Helm chart
+// with edge.exposeTCP, #2072) answers a tcp expose with host_port alone:
+// expose prints that port, and says on stderr where it is.
+func TestExposeTCPWithoutAddress(t *testing.T) {
+	h := newHarness(t)
+	h.fake.AddSandbox(models.Sandbox{Name: "box"})
+	h.fake.TCPNoAddress = true
+	if code := h.run("expose", "box", "9", "--tcp"); code != 0 || strings.TrimSpace(h.stdout.String()) != "40009" ||
+		!strings.Contains(h.stderr.String(), "no public address") || !strings.Contains(h.stderr.String(), "pod's address on port 40009") {
+		t.Fatalf("tcp expose = %d %q %q", code, h.stdout.String(), h.stderr.String())
+	}
+	if code := h.run("expose", "box", "9", "--tcp", "--json"); code != 0 || !strings.Contains(h.stdout.String(), `"host_port": 40009`) {
+		t.Fatalf("tcp expose --json = %d %q", code, h.stdout.String())
+	}
+}

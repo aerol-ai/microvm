@@ -134,13 +134,14 @@ func TestCov98EgressCAAndPid(t *testing.T) {
 	if err := writeFileAtomic(filepath.Join(parent, "ca.pem"), []byte("pem"), 0o644); err == nil {
 		t.Fatal("parent is a file")
 	}
+	// A folder at the temporary name fails the write for every user. A
+	// 0555 folder would not: root writes into it (#2383).
 	ro := t.TempDir()
-	if err := os.Chmod(ro, 0o555); err != nil {
+	if err := os.Mkdir(filepath.Join(ro, "ca.pem.tmp"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
 	if err := writeFileAtomic(filepath.Join(ro, "ca.pem"), []byte("pem"), 0o644); err == nil {
-		t.Fatal("directory is not writable")
+		t.Fatal("wrote through a temporary name that is a folder")
 	}
 	destDir := t.TempDir()
 	dest := filepath.Join(destDir, "ca.pem")

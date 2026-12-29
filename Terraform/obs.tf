@@ -144,6 +144,8 @@ resource "aws_instance" "obs" {
   key_name                    = local.effective_key_name
   iam_instance_profile        = aws_iam_instance_profile.obs[0].name
   associate_public_ip_address = true
+  # The cost guard's shutdown behavior, as on the nodes (#2395).
+  instance_initiated_shutdown_behavior = var.instance_initiated_shutdown_behavior
 
   root_block_device {
     volume_size           = var.default_volume_size_gb
@@ -167,6 +169,9 @@ resource "aws_instance" "obs" {
     grafana_dashboards_yml = file("${path.module}/../setup/obs/grafana/provisioning/dashboards/dashboards.yml")
     dashboard_files        = local.obs_dashboard_files
     grafana_admin_password = random_password.grafana_admin[0].result
+    # The nodes' default early user data (a live run's cost guard, #2395);
+    # empty renders nothing.
+    early_user_data = var.default_early_user_data
   }))
 
   tags = {

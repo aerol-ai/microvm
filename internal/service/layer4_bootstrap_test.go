@@ -342,3 +342,105 @@ func TestEdgeAuditRepairsLayer4WithTheLatchSet(t *testing.T) {
 		t.Fatalf("the latched fast path reached Caddy: writes %v, gets %v", writes, gets)
 	}
 }
+
+// Boot's EnsureLayer4Ready failed (the edge's Caddy still starting), so the
+// latch stayed unset. Before #2014 nothing put tls-mux in until the first
+// TCP or TLS expose: the node's edge served no :443 at all. On a node with
+// a TLS listen address the audit now runs that bootstrap, unforced: the
+// next pass installs layer4 with tls-mux and its fallback and sets the
+// latch, and later passes only read. A Caddy that refuses it keeps the
+// latch unset, the pass returns the error and the next pass tries again;
+// the owner route, which needs no layer4, is still put back meanwhile.
+func TestEdgeAuditBootstrapsLayer4AfterABootFailure(t *testing.T) {
+	e, url := newRestartingEdge(t)
+	cfg := config.Config{
+		EnableCaddy: true, CaddyAdminURL: url, CaddyServerID: "srv0", Domain: "sandbox.test",
+		HTTPClientTimeout: 5 * time.Second, L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443",
+	}
+	svc := &Service{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), caddy: caddy.New(cfg), cfg: cfg}
+	ctx := context.Background()
+	e.setDown(true)
+	if err := svc.EnsureLayer4Ready(ctx); err == nil {
+		t.Fatal("boot's bootstrap succeeded against an edge that does not answer")
+	}
+	e.setDown(false)
+	// Routing committed on a worker: the owner route only.
+	svc.setEdgeStatic(&edgeStaticRoutes{spec: edgeAuditSpec})
+
+	e.setFailWrites("/config/apps/layer4")
+	err := svc.AuditEdge(ctx)
+	if err == nil || !strings.Contains(err.Error(), "layer4 bootstrap") {
+		t.Fatalf("a Caddy refusing layer4: err = %v, want the bootstrap's error", err)
+	}
+	if svc.l4Ready.Load() {
+		t.Fatal("a failed bootstrap set the latch")
+	}
+	if cfg := e.config(t); !strings.Contains(cfg, caddy.StaticSandboxRouteID) {
+		t.Fatalf("the owner route was not put back while layer4 failed:\n%s", cfg)
+	}
+
+	e.setFailWrites("")
+	if err := svc.AuditEdge(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !svc.l4Ready.Load() {
+		t.Fatal("the audit's bootstrap did not set the latch")
+	}
+	if cfg := e.config(t); !strings.Contains(cfg, `"tls-mux"`) || !strings.Contains(cfg, "127.0.0.1:8443") {
+		t.Fatalf("tls-mux and its fallback not installed:\n%s", cfg)
+	}
+	e.take()
+	if err := svc.AuditEdge(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.EnsureLayer4Ready(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if writes, _ := e.take(); len(writes) != 0 {
+		t.Fatalf("after the bootstrap, a pass and an expose wrote %v", writes)
+	}
+}
+
+// The audit's bootstrap and the expose path's share the latch: first
+// callers racing after a failed boot install layer4 once, with exactly the
+// writes one bootstrap makes.
+func TestEdgeAuditBootstrapRacesTheExposePath(t *testing.T) {
+	newNode := func(t *testing.T) (*restartingEdge, *Service) {
+		e, url := newRestartingEdge(t)
+		cfg := config.Config{
+			EnableCaddy: true, CaddyAdminURL: url, CaddyServerID: "srv0", Domain: "sandbox.test",
+			HTTPClientTimeout: 5 * time.Second, L4TLSListen: ":443", L4TLSFallback: "127.0.0.1:8443",
+		}
+		return e, &Service{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), caddy: caddy.New(cfg), cfg: cfg}
+	}
+	e, svc := newNode(t)
+	if err := svc.EnsureLayer4Ready(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	one, _ := e.take()
+
+	e, svc = newNode(t)
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if i%2 == 0 {
+				errs <- svc.AuditEdge(context.Background())
+			} else {
+				errs <- svc.EnsureLayer4Ready(context.Background())
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if writes, _ := e.take(); len(writes) != len(one) {
+		t.Fatalf("racing first callers wrote %v, want one bootstrap's %v", writes, one)
+	}
+}

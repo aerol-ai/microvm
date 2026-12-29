@@ -114,7 +114,7 @@ sudo systemctl disable --now sandboxd-healthcheck.timer && sudo systemctl stop s
 systemctl is-active sandboxd sandboxd-healthcheck.timer   # inactive, twice
 # on the chosen survivor
 sudo sandboxd recover-quorum --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service
-# on each other survivor, one at a time (the seed joins again from nothing instead)
+# on each other survivor, one at a time, the seed first; on the seed add --peers <leader address>:7001
 sudo sandboxd recover-quorum --rejoin --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service
 # on each, once it runs again: NEXT shows a time
 systemctl list-timers sandboxd-healthcheck.timer

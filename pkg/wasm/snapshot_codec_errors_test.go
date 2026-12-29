@@ -7,8 +7,14 @@ import (
 )
 
 func TestSnapshotCodec_MoreErrors(t *testing.T) {
-	// Write error paths
-	badDir := filepath.Join("/does/not/exist/we/hope", "foo")
+	// Write error paths. A file where a folder should be fails the mkdir
+	// for every user, inside the test's own folder. A missing path at /
+	// would not do: root makes it, and leaves it on the host (#2383).
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badDir := filepath.Join(blocker, "dir", "foo")
 	cap := SnapshotCapture{
 		Memory: []byte("some memory"),
 	}

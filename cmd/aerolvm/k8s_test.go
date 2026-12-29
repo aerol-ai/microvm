@@ -2544,3 +2544,83 @@ func TestK8sProbeSkipsSealedPoolsFromSettings(t *testing.T) {
 		t.Fatalf("commands %v, last check %+v", f.commands, last)
 	}
 }
+
+// verify reads a worker's privilege mode as sandboxd does (#2468): the
+// agent's last SB_PRIVILEGE_MODE (the kubelet gives the container the last
+// value), trimmed and lowercased (privmode.Parse). A value sandboxd
+// refuses is reported as invalid; another container's value is not read.
+func TestK8sPrivilegeModeReadsLikeSandboxd(t *testing.T) {
+	pod := func(agent, runtime []string) k8sPod {
+		var p k8sPod
+		p.Metadata.Labels = map[string]string{k8sComponent: "worker"}
+		env := func(vals []string) []k8sEnvVar {
+			var out []k8sEnvVar
+			for _, v := range vals {
+				out = append(out, k8sEnvVar{Name: "SB_PRIVILEGE_MODE", Value: v})
+			}
+			return out
+		}
+		p.Spec.Containers = []k8sContainer{{Name: "runtime", Env: env(runtime)}, {Name: "agent", Env: env(agent)}}
+		return p
+	}
+	for _, tc := range []struct {
+		name           string
+		agent, runtime []string
+		want           string
+	}{
+		{"unset", nil, nil, "single"},
+		{"split", []string{"split"}, nil, "split"},
+		{"set twice, the last one differs", []string{"split", "single"}, nil, "single"},
+		{"set twice, split last", []string{"single", "split"}, nil, "split"},
+		{"other case", []string{"Split"}, nil, "split"},
+		{"spaces", []string{" split "}, nil, "split"},
+		{"other case and spaces, single", []string{" SINGLE"}, nil, "single"},
+		{"empty", []string{""}, nil, "single"},
+		{"a value sandboxd refuses", []string{"spilt"}, nil, "invalid"},
+		{"another container's value", nil, []string{"split"}, "single"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := pod(tc.agent, tc.runtime).k8sPrivilegeMode(); got != tc.want {
+				t.Fatalf("k8sPrivilegeMode = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	got := k8sPrivilegeModes([]k8sPod{pod([]string{"spilt"}, nil), pod([]string{"Split"}, nil)})
+	if got.Result != k8sPass || got.Detail != "(single mode): split 1, invalid 1" {
+		t.Fatalf("report = %+v", got)
+	}
+}
+
+// verify's probe reaches the bridge gateway of the range sandboxd uses
+// (#2468): the agent's last SB_CONTAINERD_BRIDGE_SUBNET, trimmed. Empty
+// is unset, and sandboxd takes the default range; another container's
+// value is not read.
+func TestK8sProbeBridgeReadsLikeSandboxd(t *testing.T) {
+	const agentEnv = `"env":[{"name":"SB_CONTAINERD_BRIDGE_SUBNET","value":"10.200.0.0/16"},`
+	for _, tc := range []struct {
+		name, env, runtime string
+		gateway, not       string
+	}{
+		{"set once", agentEnv, "", "10.200.0.1:21212", "10.88.0.1:21212"},
+		{"set twice, the last one differs", agentEnv + `{"name":"SB_CONTAINERD_BRIDGE_SUBNET","value":"10.210.0.0/16"},`, "", "10.210.0.1:21212", "10.200.0.1:21212"},
+		{"set, then empty", agentEnv + `{"name":"SB_CONTAINERD_BRIDGE_SUBNET","value":""},`, "", "10.88.0.1:21212", "10.200.0.1:21212"},
+		{"spaces", `"env":[{"name":"SB_CONTAINERD_BRIDGE_SUBNET","value":" 10.220.0.0/16 "},`, "", "10.220.0.1:21212", "10.88.0.1:21212"},
+		{"only another container", `"env":[`, `"env":[{"name":"SB_CONTAINERD_BRIDGE_SUBNET","value":"10.230.0.0/16"}],`, "10.88.0.1:21212", "10.230.0.1:21212"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pods := strings.Replace(k8sGoodPods, agentEnv, tc.env, 1)
+			if tc.runtime != "" {
+				pods = strings.Replace(pods, `{"name":"runtime","image":"ghcr.io/aerol-ai/aerolvm-runtime:v1",`, `{"name":"runtime","image":"ghcr.io/aerol-ai/aerolvm-runtime:v1",`+tc.runtime, 1)
+			}
+			f := goodK8s()
+			f.pods = pods
+			k8sVerify(context.Background(), f.env(), k8sOpts)
+			if len(f.commands) == 0 {
+				t.Fatal("no probe ran")
+			}
+			if !strings.Contains(f.commands[0], tc.gateway) || strings.Contains(f.commands[0], tc.not) {
+				t.Fatalf("probe = %s, want %s and not %s", f.commands[0], tc.gateway, tc.not)
+			}
+		})
+	}
+}

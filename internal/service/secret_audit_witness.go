@@ -228,7 +228,8 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 	// (Service.moveAuditPinHold lists every path that writes it). It made
 	// two witness calls, or one when it only read its head there, written
 	// today: what an idle node's ships do, every interval.
-	start := time.Now()
+	clock := s.pinClockFor()
+	start := clock.Now()
 	_, wrote, err := s.shipWitnessHeadLocked(ctx, w, head, eventID, nil)
 	if err == nil {
 		calls := 1
@@ -236,7 +237,7 @@ func (s *Service) shipSecretAuditHeadNow(ctx context.Context) error {
 			calls = 2
 		}
 		was := time.Duration(s.moveAuditPinHold.Load())
-		if est := lowerPinHold(was, time.Since(start), calls); est < was {
+		if est := lowerPinHold(was, clock.Now().Sub(start), calls); est < was {
 			s.moveAuditPinHold.Store(int64(est))
 			// The witness answers fast again: stalled pins before this ship
 			// say nothing about the next one (smoothPinHold).
@@ -358,7 +359,8 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 	if moveAuditPinQueueTooLong(ahead, time.Duration(s.moveAuditPinHold.Load()), lockWait) {
 		return unpinned(errMoveAuditPinQueued)
 	}
-	wait, cancelWait := context.WithTimeout(ctx, lockWait)
+	clock := s.pinClockFor()
+	wait, cancelWait := clock.WithTimeout(ctx, lockWait)
 	locked, tripped := lockWithin(wait, &s.auditWitnessShipMu, s.witnessTrippedChan())
 	cancelWait()
 	switch {
@@ -374,15 +376,15 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 		s.auditWitnessShipMu.Unlock()
 		return unpinned(errMoveAuditPinSkipped)
 	}
-	held := time.Now()
-	defer s.releasePinLock(held)
+	held := clock.Now()
+	defer s.releasePinLock(clock, held)
 	out, err := s.secretAuditFile.EmitDurableBatch([]SecretAuditEvent{ev})
 	if err != nil {
 		return pinnedAuditRecord{}, err
 	}
 	got := pinnedAuditRecord{linked: out[0]}
 	// The budget starts now, with the lock held: only the ship itself counts.
-	budget, cancel := context.WithTimeout(ctx, moveAuditPinBudget)
+	budget, cancel := clock.WithTimeout(ctx, moveAuditPinBudget)
 	defer cancel()
 	receipt, _, shipErr := s.shipWitnessHeadLocked(budget, w, got.linked.EventHash, got.linked.EventID, note)
 	got.pinned, got.noted, got.shipErr = shipErr == nil, shipErr == nil && receipt.HandoffNoted, shipErr
@@ -400,13 +402,13 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 	return got, nil
 }
 
-// releasePinLock lets go of the ship lock a pin took at held, and folds how
-// long it held it into moveAuditPinHold. held is when the pin got the lock:
-// the wait behind other pins says how many were queued, not how long a pin
-// holds the lock.
-func (s *Service) releasePinLock(held time.Time) {
+// releasePinLock lets go of the ship lock a pin took at held, by clock, and
+// folds how long it held it into moveAuditPinHold. held is when the pin got
+// the lock: the wait behind other pins says how many were queued, not how
+// long a pin holds the lock.
+func (s *Service) releasePinLock(clock pinClock, held time.Time) {
 	recent := s.moveAuditPinStallRecent.Load()
-	est, stalled := smoothPinHold(time.Duration(s.moveAuditPinHold.Load()), time.Since(held), recent != 0)
+	est, stalled := smoothPinHold(time.Duration(s.moveAuditPinHold.Load()), clock.Now().Sub(held), recent != 0)
 	s.moveAuditPinHold.Store(int64(est))
 	s.moveAuditPinStallRecent.Store(nextPinStallRecent(recent, stalled))
 	s.auditWitnessShipMu.Unlock()
@@ -480,6 +482,33 @@ func lowerPinHold(est, shipHold time.Duration, calls int) time.Duration {
 // Nothing known yet (hold 0) never gives up.
 func moveAuditPinQueueTooLong(ahead int64, hold, lockWait time.Duration) bool {
 	return ahead > 0 && hold > 0 && time.Duration(ahead)*hold > lockWait+lockWait/4
+}
+
+// pinClock is the clock a handoff pin reads for its lock wait, its budget
+// and its hold, and a regular ship for the time it feeds the hold estimate
+// (lowerPinHold). The wall clock in production; a test swaps in one that
+// moves only with its witness's calls, so the waits and the estimate it
+// checks count the witness's time, not a loaded runner's fsyncs.
+type pinClock interface {
+	Now() time.Time
+	WithTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc)
+}
+
+type wallPinClock struct{}
+
+func (wallPinClock) Now() time.Time { return time.Now() }
+
+func (wallPinClock) WithTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, d)
+}
+
+// pinClockFor is the clock pins and the hold estimate read:
+// Service.testPinClock when a test set one, else the wall clock.
+func (s *Service) pinClockFor() pinClock {
+	if s.testPinClock != nil {
+		return s.testPinClock
+	}
+	return wallPinClock{}
 }
 
 // pinnedAuditRecord is appendPinnedSecretAuditRecord's answer.

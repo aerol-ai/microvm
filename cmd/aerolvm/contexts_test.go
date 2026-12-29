@@ -494,6 +494,19 @@ func TestContextSSOSessionsRenewInTheirOwnFile(t *testing.T) {
 	}
 }
 
+// refusedUnlessRoot runs check in a subtest that is skipped as root. Root
+// has CAP_DAC_OVERRIDE and CAP_CHOWN, so the kernel refuses none of the
+// mode or owner limits the check relies on (#2383).
+func refusedUnlessRoot(t *testing.T, name string, check func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root has CAP_CHOWN and CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+		}
+		check(t)
+	})
+}
+
 // Every context write that fails says so and changes nothing else.
 func TestContextWritesFail(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -510,41 +523,45 @@ func TestContextWritesFail(t *testing.T) {
 	many := filepath.Join(t.TempDir(), "many.json")
 	writeTestJSON(t, many, contextsFile{Contexts: map[string]savedLogin{
 		"x": {APIURL: "https://x.example.com", Token: "tx"}, "y": {APIURL: "https://y.example.com", Token: "ty"}}})
-	if err := os.Chmod(cfgDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(cfgDir, 0o700) })
-	for _, args := range [][]string{
-		{"config", "use-context", "a"},
-		{"config", "rename-context", "a", "a2"},
-		{"config", "delete-context", "a"},
-		{"config", "delete-context", "b"},
-		{"config", "import", adminCtx},
-		{"config", "import", adminCtx, "--use"},
-		{"config", "import", many},
-	} {
-		if code := h.run(args...); code != exitError {
-			t.Fatalf("%v in a read-only directory = %d %q", args, code, h.stderr.String())
+	// A failed write changes nothing, so skipping this part as root leaves
+	// the files the rest of the test starts from as they were.
+	refusedUnlessRoot(t, "writes into a read-only directory", func(t *testing.T) {
+		if err := os.Chmod(cfgDir, 0o500); err != nil {
+			t.Fatal(err)
 		}
-	}
-	h.app.stdin = strings.NewReader(agenttoolstest.Token)
-	if code := h.run("login", h.fake.URL, "--token-stdin", "--name", "a"); code != exitError {
-		t.Fatalf("login in a read-only directory = %d", code)
-	}
-	// config.json changed under us: adopting it needs a write that fails.
-	if err := os.Chmod(cfgDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	writeTestJSON(t, path, savedLogin{APIURL: "https://d.example.com", Token: "td"})
-	if err := os.Chmod(cfgDir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	if code := h.run("config", "get-contexts"); code != exitError {
-		t.Fatalf("adopting in a read-only directory = %d", code)
-	}
-	if err := os.Chmod(cfgDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+		t.Cleanup(func() { _ = os.Chmod(cfgDir, 0o700) })
+		for _, args := range [][]string{
+			{"config", "use-context", "a"},
+			{"config", "rename-context", "a", "a2"},
+			{"config", "delete-context", "a"},
+			{"config", "delete-context", "b"},
+			{"config", "import", adminCtx},
+			{"config", "import", adminCtx, "--use"},
+			{"config", "import", many},
+		} {
+			if code := h.run(args...); code != exitError {
+				t.Fatalf("%v in a read-only directory = %d %q", args, code, h.stderr.String())
+			}
+		}
+		h.app.stdin = strings.NewReader(agenttoolstest.Token)
+		if code := h.run("login", h.fake.URL, "--token-stdin", "--name", "a"); code != exitError {
+			t.Fatalf("login in a read-only directory = %d", code)
+		}
+		// config.json changed under us: adopting it needs a write that fails.
+		if err := os.Chmod(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeTestJSON(t, path, savedLogin{APIURL: "https://d.example.com", Token: "td"})
+		if err := os.Chmod(cfgDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		if code := h.run("config", "get-contexts"); code != exitError {
+			t.Fatalf("adopting in a read-only directory = %d", code)
+		}
+		if err := os.Chmod(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	})
 
 	// A config.json that no longer parses stops every config command.
 	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {

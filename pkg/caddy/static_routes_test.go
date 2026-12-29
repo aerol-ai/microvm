@@ -321,18 +321,19 @@ func TestRouteUpstreamMatchesThePlugin(t *testing.T) {
 
 func TestHasRouteUpstream(t *testing.T) {
 	probes := []struct {
-		name string
-		path string
-		has  func(*Client, context.Context) bool
+		name   string
+		path   string
+		has    func(*Client, context.Context) bool
+		answer func(*Client, context.Context) (bool, bool)
 	}{
-		{"HasRouteUpstream", routeUpstreamStatusPath, (*Client).HasRouteUpstream},
-		{"HasL4Route", l4RouteStatusPath, (*Client).HasL4Route},
+		{"HasRouteUpstream", routeUpstreamStatusPath, (*Client).HasRouteUpstream, (*Client).RouteUpstreamAnswer},
+		{"HasL4Route", l4RouteStatusPath, (*Client).HasL4Route, (*Client).L4RouteAnswer},
 	}
 	cases := []struct {
 		name     string
 		status   int // what Caddy answers on the status path; 0 = Caddy is down
 		want     bool
-		answered bool // L4RouteAnswer: a definite answer about the module
+		answered bool // L4RouteAnswer, RouteUpstreamAnswer: a definite answer about the module
 	}{
 		{"a Caddy with the plugin", http.StatusOK, true, true},
 		{"a stock Caddy", http.StatusNotFound, false, true},
@@ -360,22 +361,20 @@ func TestHasRouteUpstream(t *testing.T) {
 				if got := p.has(c, context.Background()); got != tc.want {
 					t.Fatalf("%s = %v, want %v", p.name, got, tc.want)
 				}
-				if p.path == l4RouteStatusPath {
-					if has, answered := c.L4RouteAnswer(context.Background()); has != tc.want || answered != tc.answered {
-						t.Fatalf("L4RouteAnswer = %v, %v; want %v, %v", has, answered, tc.want, tc.answered)
-					}
+				if has, answered := p.answer(c, context.Background()); has != tc.want || answered != tc.answered {
+					t.Fatalf("%s answer = %v, %v; want %v, %v", p.name, has, answered, tc.want, tc.answered)
 				}
-				if want := map[bool]int{false: 1, true: 2}[p.path == l4RouteStatusPath]; tc.status != 0 && gets != want {
-					t.Fatalf("%d status reads, want %d", gets, want)
+				if tc.status != 0 && gets != 2 {
+					t.Fatalf("%d status reads, want 2", gets)
 				}
 			})
 		}
 		if p.has(New(config.Config{}), context.Background()) {
 			t.Fatalf("%s: a disabled client has no plugin", p.name)
 		}
-	}
-	if has, answered := New(config.Config{}).L4RouteAnswer(context.Background()); has || answered {
-		t.Fatal("a disabled client answered")
+		if has, answered := p.answer(New(config.Config{}), context.Background()); has || answered {
+			t.Fatalf("%s: a disabled client answered", p.name)
+		}
 	}
 }
 

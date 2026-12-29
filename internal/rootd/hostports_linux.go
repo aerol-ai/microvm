@@ -22,7 +22,9 @@ func openHostPorts() (HostPortHost, error) {
 	if err != nil {
 		return nil, err
 	}
-	return kernelHostPorts{hostport.New(b, hostport.FlushConntrack)}, nil
+	f := hostport.New(b, hostport.FlushConntrack)
+	f.SetStaleFlowFlusher(hostport.FlushConntrackStale)
+	return kernelHostPorts{f}, nil
 }
 
 // IsLocal reads every IPv4 address on every link of the helper's

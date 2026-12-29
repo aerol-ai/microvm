@@ -35,6 +35,8 @@ func byocLabScript(t *testing.T) string {
 //	docker buildx inspect  Name and Driver: the builder named (or
 //	                       $BX_CURRENT), its driver from $BX_DRIVER_<name>
 //	docker image inspect   not found
+//	docker run ... df -Pk /  busybox df's lines with $DOCKER_DF_KIB KiB
+//	                       available; fails when it is unset
 //	anything else          logged, exit 0
 //
 // The caller's BYOC_LAB_*, BUILDX_BUILDER and AEROL_BUILDKIT_SYNTAX are
@@ -56,6 +58,12 @@ exit 0`,
 case " $* " in *" get node "*) [ -z "${KUBECTL_FAIL:-}" ] || exit 1; echo "${OWNER_LABEL:-<no value>}" ;; esac
 exit 0`,
 		"docker": `echo "docker $*" >> "$STUB_LOG"
+case "$*" in
+  "run "*" df -Pk /")
+    [ -n "${DOCKER_DF_KIB:-}" ] || exit 1
+    printf 'Filesystem           1024-blocks    Used Available Capacity Mounted on\noverlay               263174212 1000 %s  1%% /\n' "$DOCKER_DF_KIB"
+    exit 0 ;;
+esac
 case "$1 $2" in
   "buildx inspect")
     name="${3:-$BX_CURRENT}"
@@ -156,6 +164,7 @@ func TestByocLabUpStartAndLogs(t *testing.T) {
 need() { echo "need $1" >>"$sd/order"; }
 ports_free() { echo ports_free >>"$sd/order"; }
 check_owner() { echo "check_owner $1" >>"$sd/order"; }
+disk_room() { echo "disk_room $1 $2" >>"$sd/order"; }
 build_images() { echo build >>"$sd/order"; exit 7; }
 up`)
 	if code != 7 {
@@ -165,10 +174,10 @@ up`)
 	if !strings.Contains(order, "need perl\n") {
 		t.Errorf("up does not need perl:\n%s", order)
 	}
-	// The port and owner checks come before the build, so a refusal
+	// The port, owner and disk checks come before the build, so a refusal
 	// costs seconds, not a build.
-	if !strings.HasSuffix(order, "ports_free\ncheck_owner aerolvm-byoc-a\ncheck_owner aerolvm-byoc-b\nbuild\n") {
-		t.Errorf("up does not check the ports and both clusters' owner right before the build:\n%s", order)
+	if !strings.HasSuffix(order, "ports_free\ncheck_owner aerolvm-byoc-a\ncheck_owner aerolvm-byoc-b\ndisk_room 36 BYOC_LAB_DISK_GB\nbuild\n") {
+		t.Errorf("up does not check the ports, both clusters' owner and Docker's free disk right before the build:\n%s", order)
 	}
 	start := strings.TrimSpace(readLog(t, filepath.Join(sd, "run-start")))
 	if !regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$`).MatchString(start) {
@@ -467,6 +476,80 @@ func TestByocLabPortsFree(t *testing.T) {
 					t.Fatalf("a taken port %d (%s) was not refused: exit %d %s", takenPort, take, code, out)
 				}
 				return
+			}
+		})
+	}
+}
+
+// #2495: up and upgrade read Docker's free disk inside Docker before they
+// build. With too little, up stops and upgrade fails its first row, each
+// naming what it found and what it needs, and neither builds. Each need
+// can be changed, and 0 skips the read.
+func TestByocLabDiskRoom(t *testing.T) {
+	const gib = 1 << 20 // in df's KiB
+	helm := filepath.Join(t.TempDir(), "helm")
+	if err := os.WriteFile(helm, []byte("#!/bin/sh\necho v3.22.1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubs := "need() { :; }; ports_free() { :; }; check_owner() { :; }\n" +
+		`build_images() { echo "built $1"; exit 7; }` + "\n"
+	upNeeds := "the lab (its upgrade step takes about 26 GiB at its peak) needs about "
+	upgradeNeeds := "upgrade's second build needs about "
+	for _, tc := range []struct {
+		name    string
+		step    string // up or check_upgrade
+		env     []string
+		freeKiB int // what df in Docker shows; 0: the df container fails
+		built   bool
+		says    string // in the output (up) or the FAIL row (upgrade)
+		noDF    bool   // no df ran at all
+	}{
+		{name: "up with 40 GiB free: the build starts", step: "up", freeKiB: 40 * gib, built: true},
+		{name: "up with exactly 36 GiB free: the build starts", step: "up", freeKiB: 36 * gib, built: true},
+		{name: "up with 29 GiB free: up stops", step: "up", freeKiB: 29 * gib, says: "Docker has 29 GiB of free disk; " + upNeeds + "36 GiB. Free some space in Docker first, or set BYOC_LAB_DISK_GB"},
+		{name: "up with 1 KiB short of 36 GiB: up stops", step: "up", freeKiB: 36*gib - 1, says: "Docker has 35 GiB of free disk; " + upNeeds + "36 GiB."},
+		{name: "up with 29 GiB free and BYOC_LAB_DISK_GB=20: the build starts", step: "up", env: []string{"BYOC_LAB_DISK_GB=20"}, freeKiB: 29 * gib, built: true},
+		{name: "up with BYOC_LAB_DISK_GB=0: no read, the build starts", step: "up", env: []string{"BYOC_LAB_DISK_GB=0"}, built: true, noDF: true},
+		{name: "up when the free disk cannot be read: up stops", step: "up", says: "could not read Docker's free disk (df in a public.ecr.aws/docker/library/alpine:3.20 container); " + upNeeds + "36 GiB. Set BYOC_LAB_DISK_GB=0 to skip this check"},
+		{name: "BYOC_LAB_DISK_GB=36G: nothing runs", step: "up", env: []string{"BYOC_LAB_DISK_GB=36G"}, freeKiB: 40 * gib, says: "BYOC_LAB_DISK_GB is a whole number of GiB, got 36G", noDF: true},
+		{name: "BYOC_LAB_UPGRADE_DISK_GB=08: nothing runs", step: "check_upgrade", env: []string{"BYOC_LAB_UPGRADE_DISK_GB=08"}, freeKiB: 40 * gib, says: "BYOC_LAB_UPGRADE_DISK_GB is a whole number of GiB, got 08", noDF: true},
+		{name: "upgrade with 25 GiB free: the build starts", step: "check_upgrade", freeKiB: 25 * gib, built: true},
+		{name: "upgrade with 21 GiB free: a FAIL row, no build", step: "check_upgrade", freeKiB: 21 * gib, says: "Docker has 21 GiB of free disk; " + upgradeNeeds + "22 GiB. Free some space in Docker first, or set BYOC_LAB_UPGRADE_DISK_GB"},
+		{name: "upgrade with 21 GiB free and BYOC_LAB_UPGRADE_DISK_GB=10: the build starts", step: "check_upgrade", env: []string{"BYOC_LAB_UPGRADE_DISK_GB=10"}, freeKiB: 21 * gib, built: true},
+		{name: "upgrade with BYOC_LAB_UPGRADE_DISK_GB=0: no read, the build starts", step: "check_upgrade", env: []string{"BYOC_LAB_UPGRADE_DISK_GB=0"}, built: true, noDF: true},
+		{name: "upgrade when the free disk cannot be read: a FAIL row, no build", step: "check_upgrade", says: "could not read Docker's free disk"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := append([]string{"HELM=" + helm}, tc.env...)
+			if tc.freeKiB > 0 {
+				extra = append(extra, "DOCKER_DF_KIB="+strconv.Itoa(tc.freeKiB))
+			}
+			env, log := byocLabEnv(t, extra...)
+			sd := t.TempDir()
+			out, code := byocLab(t, env, sd, stubs+tc.step+"\necho \"failed=$failed\"")
+			calls := readLog(t, log)
+			if df := strings.Contains(calls, " df -Pk /"); df == tc.noDF {
+				t.Errorf("df in Docker ran: %v, want %v:\n%s", df, !tc.noDF, calls)
+			}
+			if tc.built {
+				if code != 7 || !strings.Contains(out, "built v0.0.0-byoc.") {
+					t.Fatalf("the build did not start: exit %d\n%s", code, out)
+				}
+				return
+			}
+			if strings.Contains(out, "built ") {
+				t.Fatalf("built with too little free disk:\n%s", out)
+			}
+			if tc.step == "up" || tc.noDF {
+				// A refusal before the build stops the run.
+				if code != 1 || !strings.Contains(out, tc.says) {
+					t.Fatalf("exit %d, want 1 and %q:\n%s", code, tc.says, out)
+				}
+				return
+			}
+			report, _ := os.ReadFile(filepath.Join(sd, "lab.txt"))
+			if !strings.Contains(string(report), "FAIL upgrade: Docker has room for a second build | "+tc.says) || !strings.Contains(out, "failed=1") {
+				t.Fatalf("no FAIL row with %q:\n%s\n%s", tc.says, report, out)
 			}
 		})
 	}
@@ -906,9 +989,16 @@ stop_forwards() { echo stop_forwards >>"$STUB_LOG"; }
 // the rules of a managed cell's upgrade (7fe37dfac) that the lab's rows
 // lean on, each one switched off by a FAKE_* variable:
 //   - A's operator starts nothing without controlOnly.upgradeFromMin, and
-//     says so in an UpgradeNotStarted event (FAKE_NO_FLOOR_GATE: it starts
-//     the servers anyway; FAKE_SILENT: it sends no event). The leader refuses a floor above the release
-//     B's data plane runs.
+//     says so in an UpgradeNotStarted event on its AerolCluster aerolvm
+//     (FAKE_NO_FLOOR_GATE: it starts the servers anyway, done at once, or
+//     still running with A's status.version not moved yet when it is
+//     "running"; FAKE_SILENT: it sends no event; FAKE_OTHER_REASON: the
+//     event names another reason; FAKE_EVENT_KIND and FAKE_EVENT_NAME: the
+//     event is on another object; FAKE_OLD_EVENT: the only event naming
+//     the floor is from long before the patch, and it sends none now). The
+//     leader refuses a floor above the release B's data plane runs.
+//   - A's leader answers GET /cluster/upgrade with A's rollout, or 404
+//     when there is none (FAKE_UNREAD: it does not answer api_code's read).
 //   - A's operator starts a servers-only rollout (FAKE_SCOPE=all: one of
 //     every node, as before 7fe37dfac, which moves B's nodes too). It
 //     moves A's servers only (FAKE_B_FOLLOWS: B's nodes too), and ServersOnlyUpgrade is True once it can start
@@ -921,21 +1011,38 @@ stop_forwards() { echo stop_forwards >>"$STUB_LOG"; }
 //     a rollback).
 const byocLabFakeCell = `fk="$sd/fake"; mkdir -p "$fk"
 echo "$tag" >"$fk/a"; echo "$tag" >"$fk/b"; : >"$fk/events"; echo none >"$fk/ro"
+[[ -z "${FAKE_OLD_EVENT:-}" ]] || printf 'AerolCluster\taerolvm\t2020-01-02T03:04:05Z\tthe upgrade from %s to %s waits for spec.orchestrator.controlOnly.upgradeFromMin\n' "$tag" "$tag2" >"$fk/events"
 build_images() { :; }; load_images() { :; }; create_within() { :; }
+# fake_event <message>: an event as kubectl's jsonpath in
+# upgrade_floor_event_text prints it, now.
+fake_event() { printf '%s\t%s\t%s\t%s\n' "${FAKE_EVENT_KIND:-AerolCluster}" "${FAKE_EVENT_NAME:-aerolvm}" "$(date -u +%FT%TZ)" "$1" >>"$fk/events"; }
 fake_a() {
   local spec floor
   spec="$(cat "$fk/spec" 2>/dev/null || true)"; floor="$(cat "$fk/floor" 2>/dev/null || true)"
   [[ -n "$spec" && "$spec" != "$(cat "$fk/a")" ]] || return 0
   if [[ -z "$floor" ]]; then
-    [[ -n "${FAKE_SILENT:-}" ]] || echo "the upgrade from $(cat "$fk/a") to $spec waits for spec.orchestrator.controlOnly.upgradeFromMin" >>"$fk/events"
+    if [[ -n "${FAKE_OTHER_REASON:-}" ]]; then
+      fake_event "the upgrade from $(cat "$fk/a") to $spec waits until $spec's release images are pinned by digest (condition ImagesPinned)"
+    elif [[ -z "${FAKE_SILENT:-}${FAKE_OLD_EVENT:-}" ]]; then
+      fake_event "the upgrade from $(cat "$fk/a") to $spec waits for spec.orchestrator.controlOnly.upgradeFromMin"
+    fi
     [[ -n "${FAKE_NO_FLOOR_GATE:-}" ]] || return 0
+    if [[ "$FAKE_NO_FLOOR_GATE" == running ]]; then echo "servers running upgrade $spec" >"$fk/ro"; return 0; fi
   fi
   if [[ -n "$floor" && "$floor" > "$(cat "$fk/b")" ]]; then
-    echo "the upgrade from $(cat "$fk/a") to $spec did not start: skew" >>"$fk/events"
+    fake_event "the upgrade from $(cat "$fk/a") to $spec did not start: skew"
     return 0
   fi
   echo "$spec" >"$fk/a"; echo "${FAKE_SCOPE:-servers} done upgrade $spec" >"$fk/ro"
   [[ -z "${FAKE_B_FOLLOWS:-}${FAKE_SCOPE:-}" ]] || echo "$spec" >"$fk/b"
+}
+# api_code as lab.sh's: the status, the body in $sd/last-body.
+api_code() {
+  echo "api_code $*" >>"$STUB_LOG"
+  [[ -z "${FAKE_UNREAD:-}" ]] || { echo 000; return 0; }
+  local out
+  out="$(api "$@")"
+  if [[ -n "$out" ]]; then printf '%s\n' "$out" >"$sd/last-body"; echo 200; else echo '{"code":"not_found"}' >"$sd/last-body"; echo 404; fi
 }
 ka() {
   echo "ka $*" >>"$STUB_LOG"
@@ -1000,7 +1107,15 @@ func TestByocLabUpgradeIsTwoRollouts(t *testing.T) {
 	}{
 		{name: "the cell as a managed cell takes it: every row passes"},
 		{name: "A's operator starts the servers with no floor", fake: "FAKE_NO_FLOOR_GATE=1", fail: []int{0}, says: "A at v0.0.0-byoc.2;"},
+		// A's status.version moves only when a rollout ends: a rollout
+		// started with no floor shows only in A's leader's answer.
+		{name: "A's operator starts the servers with no floor, and A has not moved yet", fake: "FAKE_NO_FLOOR_GATE=running", fail: []int{0}, says: "A at v0.0.0-byoc.1; rollout to: v0.0.0-byoc.2;"},
+		{name: "A's leader does not answer the rollout read", fake: "FAKE_UNREAD=1", fail: []int{0}, says: "rollout to: no answer;"},
 		{name: "A's operator waits with no floor but says nothing", fake: "FAKE_SILENT=1", fail: []int{0}, says: "event: none"},
+		{name: "A's operator waits, for another reason", fake: "FAKE_OTHER_REASON=1", fail: []int{0}, says: "event: none"},
+		{name: "the floor event is on another kind of object", fake: "FAKE_EVENT_KIND=AerolNode", fail: []int{0}, says: "event: none"},
+		{name: "the floor event is on another AerolCluster", fake: "FAKE_EVENT_NAME=aerolvm-old", fail: []int{0}, says: "event: none"},
+		{name: "the only floor event is from before the patch", fake: "FAKE_OLD_EVENT=1", fail: []int{0}, says: "event: none"},
 		{name: "the servers-only rollout takes B's nodes too", fake: "FAKE_B_FOLLOWS=1", fail: []int{3}},
 		{name: "A's operator starts a rollout of every node, as before", fake: "FAKE_SCOPE=all", fail: []int{1, 3, 4, 5}, says: "rollout: all done upgrade"},
 		{name: "ServersOnlyUpgrade is not True", fake: "FAKE_COND=False", fail: []int{2}},
@@ -1009,7 +1124,9 @@ func TestByocLabUpgradeIsTwoRollouts(t *testing.T) {
 		{name: "the data-plane rollout is a rollback", fake: "FAKE_DIRECTION=rollback", fail: []int{7}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			extra := []string{"BYOC_LAB_UPGRADE_WAIT=0"}
+			// The disk check before the build has its own test
+			// (TestByocLabDiskRoom).
+			extra := []string{"BYOC_LAB_UPGRADE_WAIT=0", "BYOC_LAB_UPGRADE_DISK_GB=0"}
 			if tc.fake != "" {
 				extra = append(extra, tc.fake)
 			}

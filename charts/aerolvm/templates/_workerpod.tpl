@@ -768,6 +768,11 @@ containers:
       # nothing from outside: refuse it, unless edge.exposeTCP opens it for
       # clients inside the cluster. http and tls go through 443.
       - { name: SB_EXPOSE_TCP, value: {{ ternary "true" "false" (and $root.Values.edge.enabled $root.Values.edge.exposeTCP) | quote }} }
+      {{- if and $root.Values.edge.enabled $root.Values.edge.exposeTCP }}
+      # Opened, the answer carries no public address: tcp://<domain> would
+      # reach nothing. host_port alone says where, on the pod's address (#2072).
+      - { name: SB_TCP_PUBLIC_URL, value: "false" }
+      {{- end }}
       {{- with $root.Values.worker.defaultRuntime }}
       - { name: SB_CONTAINER_RUNTIME, value: {{ . | quote }} }
       {{- end }}

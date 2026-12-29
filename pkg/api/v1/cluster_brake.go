@@ -13,8 +13,9 @@ import (
 // The mass-death brake's admin routes (internal/cluster/brake.go):
 //
 //	GET  /v1/cluster/brake          the leader's view: held, why, which nodes
-//	POST /v1/cluster/brake/release  {"reason": "..."}: let the held moves go
-//	                                for one window (ER3, D23)
+//	POST /v1/cluster/brake/release  {"reason": "...", "expect": [...]}: let
+//	                                the held moves go for one window (ER3,
+//	                                D23)
 //
 // Both are fleet.admin and refuse node certificates (op in routes.go). A
 // release moves sandboxes off nodes the cluster cannot confirm dead, so it
@@ -29,8 +30,15 @@ const clusterBrakeLeaderHeader = "X-Cluster-Brake-Leader"
 
 // clusterBrakeReleaseRequest is the release's body. The reason is required:
 // it goes in the action log and the audit record.
+//
+// Expect is optional: the node IDs the caller saw held (GET's held_nodes).
+// When it is there, the leader releases only if the brake holds exactly
+// those, and answers 409 with the nodes held now otherwise (#2012). A
+// fleet ticket binds the body by its hash, so a signed release frees what
+// its signer saw. Without it, a release frees what is held when it lands.
 type clusterBrakeReleaseRequest struct {
-	Reason string `json:"reason"`
+	Reason string   `json:"reason"`
+	Expect []string `json:"expect,omitempty"`
 }
 
 func (h *handlers) clusterBrake(w http.ResponseWriter, r *http.Request) {
@@ -51,11 +59,11 @@ func (h *handlers) clusterBrakeRelease(w http.ResponseWriter, r *http.Request) {
 			apihttp.WriteError(w, http.StatusForbidden, "a brake release needs a named person: use an API token (avm_), single sign-on or a fleet ticket, not the operator token or a node's certificate")
 			return
 		}
-		st, err := ctrl.ReleaseBrake(r.Context(), by, req.Reason)
+		st, err := ctrl.ReleaseBrake(r.Context(), by, req.Reason, req.Expect)
 		switch {
 		case errors.Is(err, cluster.ErrBrakeReasonRequired), errors.Is(err, cluster.ErrBrakeActorRequired):
 			apihttp.WriteError(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, cluster.ErrBrakeNotHeld), errors.Is(err, cluster.ErrClusterVersion):
+		case errors.Is(err, cluster.ErrBrakeNotHeld), errors.Is(err, cluster.ErrBrakeHoldChanged), errors.Is(err, cluster.ErrClusterVersion):
 			apihttp.WriteError(w, http.StatusConflict, err.Error())
 		case err != nil:
 			// A lost lead (ErrNotLeader) is a 503 with Retry-After here.
@@ -90,7 +98,14 @@ func namedPerson(r *http.Request) (cluster.BrakeActor, bool) {
 	}
 	// Names come from outside (token names, claims); the record is
 	// evidence, so control characters never reach it.
-	return cluster.BrakeActor{Kind: string(p.Kind), ID: id, Name: controlplane.SanitizeDisplayName(p.Name)}, true
+	by := cluster.BrakeActor{Kind: string(p.Kind), ID: id, Name: controlplane.SanitizeDisplayName(p.Name), Via: access.Via}
+	switch p.Kind {
+	case controlplane.PrincipalToken, controlplane.PrincipalOIDC:
+		// Only a team-bound credential names a team, as callerFromAccess
+		// (internal/service/audit_caller.go) keeps it.
+		by.Team = access.Team()
+	}
+	return by, true
 }
 
 // onBrakeLeader runs serve on the leader, and forwards the call to it from

@@ -28,7 +28,10 @@ type gatewayKeysCell interface {
 // clusterInternalGatewayKeys is the feed: the entries this server holds,
 // generation 0 while no gateway has published. A server cut off from the
 // leader answers 503, so the node reads the next. A worker checks every
-// entry itself, so this route trusts nothing it serves.
+// entry itself, so this route trusts nothing it serves. A read that names
+// the tag of the entries it holds (cluster.GatewayKeysTagParam) gets them
+// as "not modified" when they are this node's (#2104): a server's 304,
+// a signer gateway's answer with no entries.
 func (h *handlers) clusterInternalGatewayKeys(w http.ResponseWriter, r *http.Request) {
 	// A signer gateway answers with its own entries: during a link cut it
 	// is a worker's only source (condition 5). 503 while it holds no state,
@@ -43,10 +46,16 @@ func (h *handlers) clusterInternalGatewayKeys(w http.ResponseWriter, r *http.Req
 		apihttp.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	held := r.URL.Query().Get(cluster.GatewayKeysTagParam)
 	if rec, signer, err := h.deps.Service.GatewayKeysFromSigner(after, signInAbove); signer {
 		if err != nil {
 			apihttp.WriteError(w, http.StatusServiceUnavailable, err.Error())
 			return
+		}
+		// Only the entries: the revoked list and the identity file have
+		// their own versions (above).
+		if held != "" && held == cluster.GatewayKeysTag(rec.GatewayKeys) {
+			rec.Entries, rec.EntriesUnchanged = nil, true
 		}
 		apihttp.WriteJSON(w, http.StatusOK, rec)
 		return
@@ -61,6 +70,10 @@ func (h *handlers) clusterInternalGatewayKeys(w http.ResponseWriter, r *http.Req
 		return
 	}
 	rec, _ := cell.GatewayKeys()
+	if held != "" && held == cluster.GatewayKeysTag(rec) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	apihttp.WriteJSON(w, http.StatusOK, rec)
 }
 

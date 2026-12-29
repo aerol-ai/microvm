@@ -443,6 +443,31 @@ func TestNodeMachineGoneThenRemoved(t *testing.T) {
 	}
 }
 
+// TestNodeLostLinkIsNoEvidence (#2012 item 2): the operator calls gone and
+// delete only on what Kubernetes shows, never on the cluster's view alone.
+// A worker whose pod runs on a Node that still exists, which the cell lists
+// not alive and still owning sandboxes (its link is lost), is left alone:
+// no gone, no delete. Both pass a held brake, so this keeps the brake's
+// hold on such a node until a person or a death the cell proves frees it.
+func TestNodeLostLinkIsNoEvidence(t *testing.T) {
+	c := bootstrapped(testCluster())
+	n := node("prod-general-lllll", v1.RoleWorker, "general", "z-a")
+	g := newNodeRig(t, c, n, machine("m1"))
+	g.reconcile(n.Name)
+	g.running(g.pod(testWorkerNS, n.Name), "m1", true)
+	g.api.mu.Lock()
+	g.api.nodes[n.Name] = aerolapi.Node{Alive: false, SandboxesOwned: 3}
+	g.api.mu.Unlock()
+	for range 3 {
+		g.reconcile(n.Name)
+	}
+	g.api.mu.Lock()
+	defer g.api.mu.Unlock()
+	if len(g.api.gone) != 0 || len(g.api.deleted) != 0 {
+		t.Fatalf("a lost link alone: gone %v, deleted %v", g.api.gone, g.api.deleted)
+	}
+}
+
 // A lost worker that gossip sees dead, but whose sandboxes the failover
 // never all moves (a deleting placement with no lifetime ID cannot take the
 // exact delete), is not Dead for good: lostFailoverBound after lost() first

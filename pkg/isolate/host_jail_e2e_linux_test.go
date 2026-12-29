@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -84,8 +85,23 @@ func fakeWorkerd(configPath string) int {
 	return 0
 }
 
+// jailE2ERounds numbers the cgroup parents one test process makes.
+var jailE2ERounds atomic.Int64
+
+// nextJailE2ECgroupRoot names a cgroup parent no earlier test or round of
+// this process used. With one name per process, every round of -count=N
+// (and every test) put its groups at the same paths, so a group the round
+// before left behind could meet the next round's group of the same name
+// (#2374, hypothesis 1). A fresh parent per call rules that out.
+func nextJailE2ECgroupRoot() string {
+	return filepath.Join("/sys/fs/cgroup", fmt.Sprintf("aerolvm-isolate-e2e-%d-%d", os.Getpid(), jailE2ERounds.Add(1)))
+}
+
 // jailE2ECgroupRoot makes a writable cgroup v2 parent for the test, or
 // skips: the test needs root, cgroup v2 and controllers it may enable.
+// Its cleanup removes the group cgroups left in it, then the parent, and
+// logs any it could not remove: a populated one means a workerd outlived
+// its host's Stop.
 func jailE2ECgroupRoot(t *testing.T) string {
 	t.Helper()
 	if os.Geteuid() != 0 {
@@ -94,7 +110,7 @@ func jailE2ECgroupRoot(t *testing.T) string {
 	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
 		t.Skip("no cgroup v2 hierarchy")
 	}
-	root := filepath.Join("/sys/fs/cgroup", fmt.Sprintf("aerolvm-isolate-e2e-%d", os.Getpid()))
+	root := nextJailE2ECgroupRoot()
 	cg := cgroupFS{root: root}
 	dir, err := cg.ensure("probe", 0, 0, 0)
 	if err != nil {
@@ -102,8 +118,41 @@ func jailE2ECgroupRoot(t *testing.T) string {
 		t.Skipf("cannot make a cgroup with cpu/memory/pids here: %v", err)
 	}
 	_ = cg.remove(dir)
-	t.Cleanup(func() { _ = os.Remove(root) })
+	t.Cleanup(func() {
+		entries, _ := os.ReadDir(root)
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			child := filepath.Join(root, e.Name())
+			if err := cg.remove(child); err != nil {
+				procs, _ := os.ReadFile(filepath.Join(child, "cgroup.procs"))
+				t.Logf("cgroup %s left behind (%v); its processes: %q", child, err, strings.TrimSpace(string(procs)))
+			}
+		}
+		if err := os.Remove(root); err != nil && !os.IsNotExist(err) {
+			t.Logf("cgroup parent %s left behind: %v", root, err)
+		}
+	})
 	return root
+}
+
+// TestJailE2ECgroupRootIsNewPerCall pins #2374's hardening: each call (a
+// test, or a round of -count=N) gets its own cgroup parent, so no group
+// path is shared across rounds. Needs no root.
+func TestJailE2ECgroupRootIsNewPerCall(t *testing.T) {
+	prefix := filepath.Join("/sys/fs/cgroup", fmt.Sprintf("aerolvm-isolate-e2e-%d-", os.Getpid()))
+	seen := map[string]bool{}
+	for i := 0; i < 3; i++ {
+		root := nextJailE2ECgroupRoot()
+		if !strings.HasPrefix(root, prefix) {
+			t.Fatalf("root %q does not start with %q", root, prefix)
+		}
+		if seen[root] {
+			t.Fatalf("root %q handed out twice", root)
+		}
+		seen[root] = true
+	}
 }
 
 // TestJailedHostStartsWithItsRunDirVisible is the regression test for the

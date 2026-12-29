@@ -251,10 +251,12 @@ Each domain in the list has a `status` field:
 | `pending_dns` | The domain is attached. No HTTPS visit has arrived yet. |
 | `issuing` | The first HTTPS visit arrived and the certificate is being issued. |
 | `ready` | The certificate is issued and the domain serves traffic. |
-| `failed` | Issuing the certificate failed. `lastError` says why: usually wrong DNS, or Let's Encrypt's rate limit. Remove the domain and add it again to retry. |
+| `failed` | Issuing the certificate failed. `lastError` says why: usually wrong DNS, or Let's Encrypt's rate limit. Fix the cause, then open the domain in a browser again. Each new visit starts a new try, and the status goes back to `issuing`. |
 
-<Aside type="caution" title="Do not wait for ready">
-In this version, the server sets every new domain to `pending_dns` and does not move it to the other states yet. A domain can work while its status still says `pending_dns`. To check a domain, open it in a browser.
+The server checks the certificate every 10 seconds, so the status can lag the domain by that much. A domain stays at `pending_dns` until its first HTTPS visit, so open it once in a browser after you set up DNS.
+
+<Aside type="note" title="The status needs AerolVM's Caddy">
+The server reads the status from the Caddy build that AerolVM's releases ship, which has AerolVM's plugin. With another Caddy build, every domain stays at `pending_dns` even when it works. To check a domain then, open it in a browser.
 </Aside>
 
 ## Errors
@@ -276,11 +278,11 @@ In this version, the server sets every new domain to `pending_dns` and does not 
 
 Certificates for custom domains are issued on demand. The first HTTPS visit to a domain makes Caddy (the web proxy) ask the server whether the name belongs to a sandbox. Only then does it request a certificate from Let's Encrypt. Unknown names are refused, so random visitors cannot use up your certificate limit. When the budget above runs low, the server tells Caddy to back off and retry later.
 
-When you remove a domain, the server deletes its route and its record. The certificate ages out of storage at renewal time.
+When you remove a domain, the server deletes its route and its record. Within a few seconds it also deletes the domain's certificate from Caddy's storage, unless the domain is attached to a sandbox again by then. With a Caddy build that lacks AerolVM's plugin, the certificate stays in storage until its renewal date, and the server counts it in the `aerolvm_custom_domain_cert_cleanups_total{result="orphaned"}` metric.
 
 **In a cluster,** a server checks the TXT record and adds the domain. A worker or ingress node passes the call to a server first, so it takes one extra hop. A create from an image only one node holds, such as a local build, cannot take `custom_domains` when another node runs it (`400`): create the sandbox, then add each domain.
 
-Every server knows which domain belongs to which sandbox. That list is shared through Raft (the system the cluster servers use to agree on shared data). Any server that accepts public traffic can take a request for a custom domain. If another server runs the sandbox, it passes the encrypted connection to that server unchanged, using the name the visitor asked for. A shared certificate store in S3 lets one server request each certificate instead of every server racing to do it. Turn it on before you enable custom domains on any cluster with more than one server. See [multi-node cert sharing](https://github.com/aerol-ai/microvm/blob/main/setup/multi-node-cert-sharing.md).
+Every server knows which domain belongs to which sandbox. That list is shared through Raft (the system the cluster servers use to agree on shared data). Any server that accepts public traffic can take a request for a custom domain. If another server runs the sandbox, it passes the encrypted connection to that server unchanged, using the name the visitor asked for. With a shared certificate store in S3, a server that finds a valid certificate there uses it instead of requesting its own. The store has no lock, so two servers that need the same new certificate at the same moment can both request one. Turn it on before you enable custom domains on any cluster with more than one server. See [multi-node cert sharing](https://github.com/aerol-ai/microvm/blob/main/setup/multi-node-cert-sharing.md).
 
 ## Next steps
 

@@ -300,7 +300,7 @@ func TestBrakeEvidenceTable(t *testing.T) {
 		}, false, false, true},
 		{"released before the cut", func(b *brakeCell, r map[string][]string) {
 			b.c.reconcileDeadOwners(context.Background()) // w-3's hold
-			if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "w-3's site is gone"); err != nil {
+			if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "w-3's site is gone", nil); err != nil {
 				b.t.Fatal(err)
 			}
 			cut(b, r)
@@ -308,7 +308,7 @@ func TestBrakeEvidenceTable(t *testing.T) {
 		{"released after the cut", func(b *brakeCell, r map[string][]string) {
 			cut(b, r)
 			b.c.reconcileDeadOwners(context.Background())
-			if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "site 1 is gone"); err != nil {
+			if _, err := b.c.ReleaseBrake(context.Background(), brakeAdmin("alice"), "site 1 is gone", nil); err != nil {
 				b.t.Fatal(err)
 			}
 		}, true, true, false},

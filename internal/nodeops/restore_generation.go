@@ -115,7 +115,7 @@ func snapshotVotersAt(raft int) (voters []string, ok bool) {
 	}
 	snaps := os.NewFile(uintptr(fd), "snapshots")
 	defer snaps.Close()
-	names, err := snaps.Readdirnames(-1)
+	names, err := readDirNames(snaps, -1)
 	if err != nil {
 		return nil, false
 	}
@@ -143,6 +143,11 @@ func snapshotVotersAt(raft int) (voters []string, ok bool) {
 	}
 	return voters, true
 }
+
+// readDirNames is (*os.File).Readdirnames. Tests replace it: a listing
+// that fails part way, after some names, cannot be made to happen on a
+// real folder, and snapshotVotersAt must not pick from those names.
+var readDirNames = (*os.File).Readdirnames
 
 // readMetaAt reads name/meta.json in the folder open as dir, following no
 // link: name must be a folder, and meta.json a file in it.
