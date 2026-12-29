@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -27,13 +26,14 @@ var ErrOnlineBackupSplit = errors.New("online backup: this node runs in privileg
 // runs: a server's *cluster.Cluster. Noop is not one, and a worker's or a
 // gateway's answers cluster.ErrBackupNotServer.
 type raftBackuper interface {
-	BackupRaft(ctx context.Context, dir string) (cluster.RaftBackup, error)
+	BeginBackup() (cluster.BackupRun, error)
 }
 
 // onlineBackupDirName is the folder, next to the database, where the
 // server writes an archive before it sends it. Only one backup runs at a
-// time (onlineBackupMu), so whatever the folder holds when one starts is
-// left from a crash, and is removed.
+// time (cluster.Cluster.BeginBackup, until the archive is closed), so
+// whatever the folder holds when one starts is left from a crash, and is
+// removed.
 const onlineBackupDirName = "online-backup"
 
 // OnlineBackup is one archive a running server wrote of itself: what the
@@ -72,9 +72,9 @@ func (b *OnlineBackup) Close() error {
 
 // OnlineBackup backs this server up while it runs, as `sandboxd backup`
 // does, with its Raft state from a fresh snapshot
-// (cluster.Cluster.BackupRaft): nothing stops. One runs at a time; a
-// second answers cluster.ErrBackupRunning until the first's archive is
-// closed.
+// (cluster.BackupRun.BackupRaft): nothing stops. One runs at a time, held
+// by the cluster from the snapshot to the close of the archive: a second
+// answers cluster.ErrBackupRunning until then.
 func (s *Service) OnlineBackup(ctx context.Context) (*OnlineBackup, error) {
 	rb, ok := s.Cluster().(raftBackuper)
 	if !ok {
@@ -83,21 +83,20 @@ func (s *Service) OnlineBackup(ctx context.Context) (*OnlineBackup, error) {
 	if s.cfg.PrivilegeMode == privmode.Split {
 		return nil, ErrOnlineBackupSplit
 	}
-	if !s.onlineBackupMu.TryLock() {
-		return nil, cluster.ErrBackupRunning
-	}
-	var once sync.Once
-	release := func() { once.Do(s.onlineBackupMu.Unlock) }
-	b, err := s.writeOnlineBackup(ctx, rb)
+	run, err := rb.BeginBackup()
 	if err != nil {
-		release()
 		return nil, err
 	}
-	b.release = release
+	b, err := s.writeOnlineBackup(ctx, run)
+	if err != nil {
+		run.End()
+		return nil, err
+	}
+	b.release = run.End
 	return b, nil
 }
 
-func (s *Service) writeOnlineBackup(ctx context.Context, rb raftBackuper) (*OnlineBackup, error) {
+func (s *Service) writeOnlineBackup(ctx context.Context, run cluster.BackupRun) (*OnlineBackup, error) {
 	start := time.Now()
 	dir := filepath.Join(filepath.Dir(s.cfg.DBPath), onlineBackupDirName)
 	if err := os.RemoveAll(dir); err != nil {
@@ -121,8 +120,8 @@ func (s *Service) writeOnlineBackup(ctx context.Context, rb raftBackuper) (*Onli
 		RaftDir:   s.cfg.RaftDataDir,
 		Version:   version.Version,
 		RaftSnapshot: func(ctx context.Context, dir string) (nodeops.RaftSnapshotInfo, error) {
-			r, err := rb.BackupRaft(ctx, dir)
-			return nodeops.RaftSnapshotInfo{Index: r.SnapshotIndex, Term: r.SnapshotTerm}, err
+			r, err := run.BackupRaft(ctx, dir)
+			return nodeops.RaftSnapshotInfo{Index: r.SnapshotIndex, Term: r.SnapshotTerm, RecoveryMissing: r.RecoveryMissing}, err
 		},
 	})
 	if err != nil {

@@ -25,6 +25,31 @@ type backupCluster struct {
 	*cluster.Noop
 	err   error
 	calls int
+	held  bool
+}
+
+// BeginBackup holds one backup at a time, as the cluster does.
+func (c *backupCluster) BeginBackup() (cluster.BackupRun, error) {
+	if c.held {
+		return nil, cluster.ErrBackupRunning
+	}
+	c.held = true
+	return &backupClusterRun{c: c}, nil
+}
+
+type backupClusterRun struct {
+	c     *backupCluster
+	ended bool
+}
+
+func (r *backupClusterRun) BackupRaft(ctx context.Context, dir string) (cluster.RaftBackup, error) {
+	return r.c.BackupRaft(ctx, dir)
+}
+
+func (r *backupClusterRun) End() {
+	if !r.ended {
+		r.ended, r.c.held = true, false
+	}
 }
 
 func (c *backupCluster) BackupRaft(_ context.Context, dir string) (cluster.RaftBackup, error) {
@@ -212,8 +237,8 @@ func TestOnlineBackupRefusals(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root writes into a read-only folder")
 		}
-		if _, err := s.OnlineBackup(context.Background()); err == nil || c.calls != 0 {
-			t.Fatalf("got %v after %d Raft copies", err, c.calls)
+		if _, err := s.OnlineBackup(context.Background()); err == nil || c.calls != 0 || c.held {
+			t.Fatalf("got %v after %d Raft copies; still held: %v", err, c.calls, c.held)
 		}
 	})
 }

@@ -31,6 +31,12 @@ from it: the snapshot, the recovery files, and `raft-stable.bolt` with the
 server's term and last vote. It has no Raft log. The snapshot stands in for
 it. The database, `/etc/sandboxd` and the server key are copied as above. The
 manifest says `raft_copy=snapshot`, with the snapshot's index and term.
+`raft_recovery_missing` counts the recovery files the snapshot names that
+the server did not have. It is 0 on a healthy server. If it is not 0, the
+server also logs a warning: a cell restored from this backup cannot fail
+those sandboxes over to another node. The backup adds disk reads and writes
+on the Raft disk while it runs: raft writes a full snapshot, as it does on
+its own from time to time, and the copy reads it back.
 `sandboxd restore` and `sandboxd restore --bootstrap` read it like any other
 backup.
 

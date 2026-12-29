@@ -41,8 +41,13 @@ type Cluster struct {
 	raft   *raftNode
 	gossip *gossipNode
 
-	// backupMu lets one online backup run at a time (BackupRaft).
+	// backupMu lets one online backup run at a time, from BeginBackup to
+	// its End: the Raft copy and all the caller adds to it.
 	backupMu sync.Mutex
+	// backupAfterSnapshotHook runs between an online backup's snapshot and
+	// its copy of the recovery files, so a test can land snapshots and a
+	// delete in that gap (backup_raft.go). Always nil in production.
+	backupAfterSnapshotHook func()
 
 	// reserveSlots bounds the reservations this leader applies at once
 	// (cfg.ClusterReserveApplyLimit, F28); made on first use.

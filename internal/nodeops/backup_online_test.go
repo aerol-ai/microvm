@@ -96,7 +96,7 @@ func TestBackupOnlineTakesTheRaftCopy(t *testing.T) {
 	}
 	for _, line := range []string{
 		"included=" + filepath.Join(n.lib, "raft") + "\n",
-		"raft_copy=snapshot\nraft_snapshot_index=41\nraft_snapshot_term=7\n",
+		"raft_copy=snapshot\nraft_snapshot_index=41\nraft_snapshot_term=7\nraft_recovery_missing=0\n",
 	} {
 		if !strings.Contains(files[manifestName], line) {
 			t.Errorf("manifest lacks %q:\n%s", line, files[manifestName])
@@ -105,11 +105,31 @@ func TestBackupOnlineTakesTheRaftCopy(t *testing.T) {
 	if strings.Contains(files[manifestName], "raft_wal_dir=") {
 		t.Errorf("an online backup named a log folder:\n%s", files[manifestName])
 	}
-	if s := out.String(); strings.Contains(s, "copied while sandboxd runs") || !strings.Contains(s, "copied the Raft state from a snapshot at index 41, term 7") {
+	if s := out.String(); strings.Contains(s, "copied while sandboxd runs") || strings.Contains(s, "warning:") || !strings.Contains(s, "copied the Raft state from a snapshot at index 41, term 7") {
 		t.Errorf("output:\n%s", s)
 	}
 	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(res.Output), ".*")); len(left) != 0 {
 		t.Errorf("left behind: %v", left)
+	}
+}
+
+// A server that lost payloads its snapshot names: the backup goes on, and
+// the manifest and the output say how many.
+func TestBackupOnlineCountsMissingPayloads(t *testing.T) {
+	n := newNode(t, "SB_NODE_ID=node-a\n")
+	makeDB(t, filepath.Join(n.lib, "state.db"), "a")
+	var out bytes.Buffer
+	res := n.backup(t, BackupOptions{Host: &fakeHost{active: true}, Out: &out, RaftSnapshot: func(ctx context.Context, dir string) (RaftSnapshotInfo, error) {
+		info, err := onlineRaftCopy(ctx, dir)
+		info.RecoveryMissing = 3
+		return info, err
+	}})
+	files, _ := readArchive(t, res.Output)
+	if !strings.Contains(files[manifestName], "raft_snapshot_term=7\nraft_recovery_missing=3\n") {
+		t.Errorf("manifest:\n%s", files[manifestName])
+	}
+	if !strings.Contains(out.String(), "warning: the snapshot names 3 recovery payloads this server does not have") {
+		t.Errorf("output:\n%s", out.String())
 	}
 }
 
@@ -160,5 +180,78 @@ func TestBootstrapFromAnOnlineBackup(t *testing.T) {
 	}
 	if strings.Contains(out, "WARNING") {
 		t.Errorf("output:\n%s", out)
+	}
+}
+
+// A backup with no log moves none, but sandboxd starts its new log in
+// SB_RAFT_WAL_DIR, so the folder is checked as for a move: an old log
+// there would be read under the restored snapshot. Each refusal leaves the
+// disk as it was.
+func TestBootstrapFromAnOnlineBackupChecksTheLogFolder(t *testing.T) {
+	b := newCellBackup(t, cellOpts{dbPath: podDB, online: true})
+	for _, tc := range []struct {
+		name, env string // env: SB_RAFT_WAL_DIR; "" is podWAL
+		noMount   bool
+		setup     func(t *testing.T, dst string)
+		want, msg string
+	}{
+		{name: "another node's log", want: RefusedWALDirNotEmpty, msg: "holds wal-meta.db, which this restore did not write", setup: func(t *testing.T, dst string) {
+			_, _, disk := podPlaces(dst)
+			write(t, filepath.Join(disk, "wal-meta.db"), "theirs")
+		}},
+		{name: "not an absolute path", env: "aerolvm-raft-log/raft-wal", want: RefusedWALDirUnusable, msg: "is not an absolute path"},
+		{name: "in /var/lib/sandboxd", env: "/var/lib/sandboxd/raft-log", want: RefusedWALDirUnusable, msg: "is in /var/lib/sandboxd or holds it"},
+		{name: "the log volume not mounted", noMount: true, want: RefusedWALDirUnusable, msg: "its parent folder /var/lib/aerolvm-raft-log is not there"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			o := walRun(t, b, dst)
+			if tc.env != "" {
+				o.getenv = func(k string) string {
+					return map[string]string{"SB_DB_PATH": podDB, "SB_RAFT_WAL_DIR": tc.env}[k]
+				}
+			}
+			if tc.noMount {
+				if err := os.Remove(filepath.Join(dst, filepath.Dir(podWAL))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.setup != nil {
+				tc.setup(t, dst)
+			}
+			before := tree(t, dst)
+			_, out, err := bootstrap(t, o)
+			var refused *RefusalError
+			if !errors.As(err, &refused) || refused.Code != tc.want || !strings.Contains(refused.Msg, tc.msg) {
+				t.Fatalf("err = %v, want %s saying %q\n%s", err, tc.want, tc.msg, out)
+			}
+			if after := tree(t, dst); strings.Join(after, "\n") != strings.Join(before, "\n") {
+				t.Errorf("the refusal changed the disk:\n%s\nwas:\n%s", strings.Join(after, "\n"), strings.Join(before, "\n"))
+			}
+		})
+	}
+	// An empty folder there is taken, and nothing is written in it.
+	dst := t.TempDir()
+	o := walRun(t, b, dst)
+	db, raft, disk := podPlaces(dst)
+	if err := os.MkdirAll(disk, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var mark string
+	o.stop = func(step string) error {
+		if step == "restored" {
+			mark = read(t, filepath.Join(db, BootstrapMarker))
+		}
+		return nil
+	}
+	res, out, err := bootstrap(t, o)
+	if err != nil {
+		t.Fatalf("bootstrap: %v\n%s", err, out)
+	}
+	if left, _ := os.ReadDir(disk); len(left) != 0 || res.RaftWALDir != "" || exists(filepath.Join(raft, raftlogdir.LocationFile)) {
+		t.Errorf("the log folder holds %v, result %q", left, res.RaftWALDir)
+	}
+	if strings.Contains(mark, markWALKey) {
+		t.Errorf("the marker names a log folder with no log to move:\n%s", mark)
 	}
 }

@@ -68,7 +68,7 @@ type BackupOptions struct {
 	// RaftSnapshot makes an online backup of a server: it writes a copy
 	// of the running server's Raft state into the folder it is given (a
 	// fresh Raft snapshot, the recovery files and the term:
-	// internal/cluster Cluster.BackupRaft), and the archive's raft/ is
+	// internal/cluster BackupRun.BackupRaft), and the archive's raft/ is
 	// that copy, not the live folder. Nothing stops. Only the running
 	// sandboxd can make the copy, so only it sets this.
 	RaftSnapshot func(ctx context.Context, dir string) (RaftSnapshotInfo, error)
@@ -103,9 +103,12 @@ type BackupResult struct {
 }
 
 // RaftSnapshotInfo is the Raft snapshot an online backup copied: the
-// archive holds the history up to Index.
+// archive holds the history up to Index. RecoveryMissing counts the
+// payloads the snapshot names that the copy lacks, because the server had
+// lost them.
 type RaftSnapshotInfo struct {
-	Index, Term uint64
+	Index, Term     uint64
+	RecoveryMissing int
 }
 
 // envKeyLine is a plaintext server key line in an env file; with wrapped
@@ -206,8 +209,9 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 	m.add("config_dir", o.ConfigDir)
 
 	// An online backup's Raft copy is made before the database copy, so
-	// the database is the newer of the two by the seconds between them,
-	// as in a backup without --stop.
+	// the database is the newer of the two, by the seconds between them.
+	// A backup without --stop is the other way round: it copies the
+	// database first and reads the Raft files as it writes the archive.
 	var raftCopy string
 	if o.RaftSnapshot != nil {
 		raftCopy = filepath.Join(work, "raft")
@@ -215,6 +219,9 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 			return res, err
 		}
 		fmt.Fprintf(o.Out, "copied the Raft state from a snapshot at index %d, term %d\n", res.Raft.Index, res.Raft.Term)
+		if n := res.Raft.RecoveryMissing; n > 0 {
+			fmt.Fprintf(o.Out, "warning: the snapshot names %d recovery payloads this server does not have; a cell restored from this backup cannot fail those sandboxes over\n", n)
+		}
 	}
 
 	var srcs []source
@@ -296,6 +303,9 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 		m.add("raft_copy", "snapshot")
 		m.add("raft_snapshot_index", fmt.Sprint(res.Raft.Index))
 		m.add("raft_snapshot_term", fmt.Sprint(res.Raft.Term))
+		// Placements a restored cell cannot fail over: 0 on a healthy
+		// server.
+		m.add("raft_recovery_missing", fmt.Sprint(res.Raft.RecoveryMissing))
 	}
 
 	w := &archiveWriter{now: start, dirs: map[string]bool{}, stripEnvKey: wrapped}

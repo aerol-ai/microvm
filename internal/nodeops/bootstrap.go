@@ -338,9 +338,9 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	// never opened (raftlogdir.Resolve opens the recorded folder, or the
 	// Raft folder's own), but it holds the cell's log, so the operator hears
 	// of it whatever the reason: another SB_RAFT_WAL_DIR, or none.
-	if before.walDir != "" && before.walDir != wal.dir {
-		now := "SB_RAFT_WAL_DIR is now " + wal.dir
-		if wal.dir == "" {
+	if before.walDir != "" && before.walDir != wal.target() {
+		now := "SB_RAFT_WAL_DIR is now " + wal.target()
+		if wal.target() == "" {
 			now = "this run leaves the log in " + filepath.Join(raftDir, raftlogdir.DefaultName)
 		}
 		fmt.Fprintf(o.Err, "WARNING: the run that did not finish copied the Raft log into %s; %s, so that copy is not used: empty %s by hand\n", before.walDir, now, before.walDir)
@@ -366,8 +366,8 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	}
 	_ = unix.Close(dir)
 	mark := o.now().UTC().Format(time.RFC3339) + "\n" + markSHAKey + sum + "\n"
-	if wal.dir != "" {
-		mark += markWALKey + wal.dir + "\n"
+	if wal.target() != "" {
+		mark += markWALKey + wal.target() + "\n"
 	}
 	if err := writeFileAtomic(marker, []byte(mark), 0o600); err != nil {
 		return res, err
@@ -380,7 +380,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	// which peers.json replaces below, so its report would mislead.
 	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, archive: in, TargetRoot: root, Force: true, Host: o.Host,
 		Out: o.Out, Err: o.Err, now: o.now, liveRoot: o.liveRoot, getenv: o.getenv, noGenerationReport: true,
-		walMoved: wal.dir != "", freeSpace: o.freeSpace}); err != nil {
+		walMoved: wal.target() != "", freeSpace: o.freeSpace}); err != nil {
 		return res, err
 	}
 	if err := o.stop("restored"); err != nil {
@@ -389,7 +389,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 
 	// 5b. The marker stays through all of it: until the record is written,
 	// the log has no name sandboxd would open.
-	if wal.dir != "" {
+	if wal.target() != "" {
 		if err := o.moveWAL(root, raftDir, wal); err != nil {
 			return res, fmt.Errorf("move the Raft log to SB_RAFT_WAL_DIR=%s: %w; run the restore again", wal.dir, err)
 		}

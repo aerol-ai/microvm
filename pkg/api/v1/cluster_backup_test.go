@@ -30,7 +30,25 @@ type backupStubCluster struct {
 	*cluster.Noop
 	link bool
 	err  error
+	held bool
 }
+
+// BeginBackup holds one backup at a time, as the cluster does.
+func (c *backupStubCluster) BeginBackup() (cluster.BackupRun, error) {
+	if c.held {
+		return nil, cluster.ErrBackupRunning
+	}
+	c.held = true
+	return &backupStubRun{c: c}, nil
+}
+
+type backupStubRun struct{ c *backupStubCluster }
+
+func (r *backupStubRun) BackupRaft(ctx context.Context, dir string) (cluster.RaftBackup, error) {
+	return r.c.BackupRaft(ctx, dir)
+}
+
+func (r *backupStubRun) End() { r.c.held = false }
 
 func (c *backupStubCluster) ServesLink() bool { return c.link }
 
