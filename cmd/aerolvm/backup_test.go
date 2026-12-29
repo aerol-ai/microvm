@@ -21,6 +21,9 @@ type fakeBackupServer struct {
 	mu    sync.Mutex
 	mode  string
 	calls int
+	// appear is a file the server writes just before it answers: another
+	// writer that takes --output while the backup runs.
+	appear string
 }
 
 var fakeArchive = []byte("a gzipped tar, as far as this test cares")
@@ -63,6 +66,9 @@ func (f *fakeBackupServer) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(backupwire.HeaderNode, node)
 	w.Header().Set(backupwire.HeaderRaftIndex, "90")
 	w.Header().Set(backupwire.HeaderRaftTerm, "4")
+	if f.appear != "" {
+		_ = os.WriteFile(f.appear, []byte("someone else's"), 0o600)
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }
@@ -171,6 +177,31 @@ func TestBackupVerbConnectionErrors(t *testing.T) {
 	// An output folder that does not exist.
 	h2, _, _ := backupHarness(t)
 	if code := h2.run("backup", "--node", "server-0", "--output", filepath.Join(dir, "no", "such", "b.tar.gz")); code != exitError {
+		t.Fatal(h2.transcript(code))
+	}
+}
+
+// A file that appears at --output while the backup runs is kept as it is,
+// and the backup is not.
+func TestBackupVerbNeverReplacesAFile(t *testing.T) {
+	h, f, dir := backupHarness(t)
+	out := filepath.Join(dir, "b.tar.gz")
+	f.appear = out
+	if code := h.run("backup", "--node", "server-0", "--output", out); code != exitError || !strings.Contains(h.stderr.String(), "appeared while the backup ran; nothing was kept") {
+		t.Fatal(h.transcript(code))
+	}
+	if got, err := os.ReadFile(out); err != nil || string(got) != "someone else's" {
+		t.Fatalf("the file that appeared now holds %q, %v", got, err)
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 1 {
+		t.Fatalf("left %v", left)
+	}
+	// Not logged in: no call is made.
+	h2, f2, dir2 := backupHarness(t)
+	delete(h2.env, "SB_PAT_TOKEN")
+	delete(h2.env, "SB_API_URL")
+	h2.env["XDG_CONFIG_HOME"] = t.TempDir()
+	if code := h2.run("backup", "--node", "server-0", "--output", filepath.Join(dir2, "b.tar.gz")); code != exitError || !strings.Contains(h2.stderr.String(), "not logged in") || f2.calls != 0 {
 		t.Fatal(h2.transcript(code))
 	}
 }

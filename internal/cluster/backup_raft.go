@@ -181,9 +181,9 @@ func outsideRaftFolders(dir string, live ...string) error {
 // exists followed. The walk up stops at the root, which is no link. Abs
 // fails only when the working folder is gone; p is then used as it is.
 func resolvedPath(p string) string {
-	cur, err := filepath.Abs(p)
-	if err != nil {
-		cur = filepath.Clean(p)
+	cur := filepath.Clean(p)
+	if abs, err := filepath.Abs(p); err == nil {
+		cur = abs
 	}
 	rest := ""
 	for ; cur != filepath.Dir(cur); cur = filepath.Dir(cur) {

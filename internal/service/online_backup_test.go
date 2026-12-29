@@ -90,9 +90,9 @@ func onlineBackupService(t *testing.T, c cluster.Client) (*Service, string) {
 			DBPath:        filepath.Join(lib, "state.db"),
 			RaftDataDir:   filepath.Join(lib, "raft"),
 		},
-		cluster:               c,
-		onlineBackupConfigDir: etc,
+		cluster: c,
 	}
+	s.SetOnlineBackupConfigDirForTest(etc)
 	return s, lib
 }
 
@@ -223,6 +223,20 @@ func TestOnlineBackupRefusals(t *testing.T) {
 			t.Fatalf("a failed backup kept the next one out: %v", err)
 		}
 		b.Close()
+	})
+	t.Run("the data folder is read-only", func(t *testing.T) {
+		c := &backupCluster{Noop: cluster.NewNoop("server-0", "", "")}
+		s, lib := onlineBackupService(t, c)
+		if err := os.Chmod(lib, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(lib, 0o700) })
+		if os.Geteuid() == 0 {
+			t.Skip("root writes into a read-only folder")
+		}
+		if _, err := s.OnlineBackup(context.Background()); err == nil || c.calls != 0 || c.held {
+			t.Fatalf("got %v after %d Raft copies; still held: %v", err, c.calls, c.held)
+		}
 	})
 	t.Run("the data folder is not a folder", func(t *testing.T) {
 		c := &backupCluster{Noop: cluster.NewNoop("server-0", "", "")}
