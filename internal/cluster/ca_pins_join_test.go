@@ -207,6 +207,9 @@ func TestPinsRefuseTheStart(t *testing.T) {
 	if a.dataPlane == nil {
 		t.Fatal("a pinned agent does not bind its dials to workers and gateways to their roles")
 	}
+	if a.dataPlane.ingress.clients != &a.ingressClients || a.dataPlane.worker.clients == &a.ingressClients {
+		t.Fatal("the data plane's gateway dials do not share the gateway calls' client cache (#2102)")
+	}
 	testClusterMu.Lock()
 	defer testClusterMu.Unlock()
 	_ = a.Close()

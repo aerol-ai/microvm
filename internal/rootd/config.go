@@ -73,9 +73,10 @@ const (
 	maxKernelPids = 1 << 22
 	// sandboxd's defaults for the users its jails run as: the V8 jail's
 	// (config.DefaultIsolateJailID, a system id of its own: 1000 is the
-	// first login user on most cloud images) and the Firecracker jailer's.
+	// first login user on most cloud images) and the Firecracker jailer's
+	// (config.DefaultJailerID, 1000 before #2460).
 	defaultV8JailID  = 61001
-	defaultJailerUID = 1000
+	defaultJailerUID = 61002
 	// sandboxd's WASM worker user (config.DefaultWasmWorkerID) and modules
 	// folder.
 	defaultWasmWorkerID   = 61000
@@ -192,6 +193,11 @@ type FirecrackerHostsConfig struct {
 	// (SB_FIRECRACKER_TAP_BASE_CIDR, SB_FIRECRACKER_TAP_POOL_SIZE).
 	TapBase     string
 	TapPoolSize int
+	// NotJailers names the uids of the other AerolVM processes
+	// (uidSharedWith), which are never a jailer's user. A running VM's
+	// chroot keeps an owner other than UID only when it is none of these,
+	// nor root or the agent (firecrackerHosts.chrootUser).
+	NotJailers map[uint32]string
 }
 
 // WorkerdHostsConfig is the V8 group hosts' jail.
@@ -1153,6 +1159,18 @@ func firecrackerHostsFromEnv(getenv func(string) string, path func(k, def string
 				"put the kernel in a folder only root writes", c.Kernel, a)
 		}
 	}
+	others, err := otherUIDs(getenv)
+	if err != nil {
+		return nil, err
+	}
+	c.NotJailers = map[uint32]string{}
+	for id, who := range others {
+		// The jailer's own setting names UID, which is a jailer's user.
+		who = slices.DeleteFunc(who, func(k string) bool { return k == "SB_JAILER_UID" })
+		if len(who) > 0 {
+			c.NotJailers[id] = strings.Join(who, " and ")
+		}
+	}
 	return c, nil
 }
 
@@ -1453,12 +1471,19 @@ func checkAgentUIDIsItsOwn(getenv func(string) string, uid uint32) error {
 
 // uidSharedWith names the other AerolVM processes that run as uid.
 func uidSharedWith(getenv func(string) string, uid uint32) ([]string, error) {
-	var who []string
-	switch uid {
-	case nobodyUID:
-		who = append(who, "nobody")
-	case imageUID:
-		who = append(who, "the egress gateway, edge and the operator in the chart and images")
+	others, err := otherUIDs(getenv)
+	if err != nil {
+		return nil, err
+	}
+	return others[uid], nil
+}
+
+// otherUIDs maps each uid an AerolVM process other than the agent runs as
+// to the names of those processes.
+func otherUIDs(getenv func(string) string) (map[uint32][]string, error) {
+	who := map[uint32][]string{
+		nobodyUID: {"nobody"},
+		imageUID:  {"the egress gateway, edge and the operator in the chart and images"},
 	}
 	// The WASM worker runs guests' code; in split mode the helper starts it
 	// (M1 PR 9), so it shares no uid with the agent or the mount tools.
@@ -1466,19 +1491,16 @@ func uidSharedWith(getenv func(string) string, uid uint32) ([]string, error) {
 		k   string
 		def uint32
 	}{{"SB_ISOLATE_JAIL_UID", defaultV8JailID}, {"SB_JAILER_UID", defaultJailerUID}, {"SB_WASM_WORKER_UID", defaultWasmWorkerID}} {
-		k := id.k
 		// A value outside uid_t would wrap in the conversion and be compared
 		// as some other uid.
-		n, err := envUint32(getenv, k, id.def, 0, math.MaxUint32, "not a uid")
+		n, err := envUint32(getenv, id.k, id.def, 0, math.MaxUint32, "not a uid")
 		if err != nil {
 			return nil, err
 		}
-		if n == uid {
-			who = append(who, k)
-		}
+		who[n] = append(who[n], id.k)
 	}
-	if gw, ok := gatewayUID(strings.TrimSpace(getenv("SB_EGRESS_GATEWAY_USER"))); ok && gw == uid {
-		who = append(who, "SB_EGRESS_GATEWAY_USER")
+	if gw, ok := gatewayUID(strings.TrimSpace(getenv("SB_EGRESS_GATEWAY_USER"))); ok {
+		who[gw] = append(who[gw], "SB_EGRESS_GATEWAY_USER")
 	}
 	return who, nil
 }

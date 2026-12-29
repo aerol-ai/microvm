@@ -1351,8 +1351,16 @@ func (c *Cluster) Adopt(ctx context.Context, req AdoptRequest) (AdoptResponse, e
 }
 
 // ensureCAKey installs the CA signer: a key in the request, the CA store,
-// or another server's copy. The key must match this node's ca.crt.
+// or another server's copy. The key must match this node's ca.crt. It
+// waits for a background fetch (EnsureCAKeyReady) that is running.
 func (c *Cluster) ensureCAKey(ctx context.Context, caPEM []byte, keyPEM string) (string, bool, error) {
+	c.caKeyFetchMu.Lock()
+	defer c.caKeyFetchMu.Unlock()
+	return c.ensureCAKeyLocked(ctx, caPEM, keyPEM)
+}
+
+// ensureCAKeyLocked is ensureCAKey with caKeyFetchMu held.
+func (c *Cluster) ensureCAKeyLocked(ctx context.Context, caPEM []byte, keyPEM string) (string, bool, error) {
 	install := func(raw []byte, source string) (string, bool, error) {
 		ca, err := ParseClusterCA(caPEM, raw)
 		if err != nil {
@@ -1362,6 +1370,7 @@ func (c *Cluster) ensureCAKey(ctx context.Context, caPEM []byte, keyPEM string) 
 			return "", false, err
 		}
 		c.ca.set(ca)
+		c.caKeyReady.Store(true)
 		c.publishCAKeyHeld()
 		return source, true, nil
 	}
@@ -1378,6 +1387,7 @@ func (c *Cluster) ensureCAKey(ctx context.Context, caPEM []byte, keyPEM string) 
 			return "", false, errors.New("cluster: the CA store's ca.crt is not this cluster's CA")
 		}
 		c.ca.set(ca)
+		c.caKeyReady.Store(true)
 		c.publishCAKeyHeld()
 		return "ca_store", false, nil
 	}

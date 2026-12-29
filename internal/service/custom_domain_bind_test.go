@@ -27,6 +27,7 @@ type bindCluster struct {
 	removed    []string
 	bindErr    error
 	addErr     error
+	removeErr  error
 }
 
 func (c *bindCluster) PlacementOf(id string) (cluster.Placement, bool) {
@@ -52,6 +53,9 @@ func (c *bindCluster) AddCustomDomainForIncarnation(_ context.Context, sandboxID
 func (c *bindCluster) AddCustomDomain(context.Context, string, string) error { return c.addErr }
 
 func (c *bindCluster) RemoveCustomDomain(_ context.Context, sandboxID, hostname string) error {
+	if c.removeErr != nil {
+		return c.removeErr
+	}
 	c.removed = append(c.removed, sandboxID+"/"+hostname)
 	return nil
 }
@@ -290,6 +294,35 @@ func TestRemoveReleasesAClusterOnlyBinding(t *testing.T) {
 	}
 	if err := svc.RemoveCustomDomain(context.Background(), "sb-1", "never.acme.com"); !errors.Is(err, storepkg.ErrNotFound) {
 		t.Fatalf("a name bound to nothing = %v", err)
+	}
+}
+
+// A release the cluster cannot commit is the caller's error, and queues no
+// certificate delete: the name is still bound, so its certificate stays
+// (#127). The retry releases it and queues the delete.
+func TestRemoveClusterOnlyBindingFailureKeepsTheCert(t *testing.T) {
+	svc, st := newCustomDomainsHarness(t, nil)
+	mustCreateSandboxRow(t, st, "sb-1")
+	c := &bindCluster{Noop: cluster.NewNoop("wkr-1", "http://wkr-1", ""),
+		placements: map[string]cluster.Placement{"sb-1": {SandboxID: "sb-1", CustomHostnames: []string{"stale.acme.com"}}},
+		removeErr:  errors.New("leader gone")}
+	svc.AttachCluster(c)
+	svc.customDomainCerts.running.Store(true) // the sweep runs, so deletes queue
+	err := svc.RemoveCustomDomain(context.Background(), "sb-1", "stale.acme.com")
+	if err == nil || !strings.Contains(err.Error(), "cluster: remove custom domain: leader gone") {
+		t.Fatalf("release with the cluster failing = %v", err)
+	}
+	if _, deletes := svc.customDomainCerts.take(); len(deletes) != 0 {
+		t.Fatalf("a failed release queued certificate deletes %v", deletes)
+	}
+	c.removeErr = nil
+	if err := svc.RemoveCustomDomain(context.Background(), "sb-1", "stale.acme.com"); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if _, deletes := svc.customDomainCerts.take(); len(deletes) != 1 || len(c.removed) != 1 {
+		t.Fatalf("retry queued deletes %v, released %v; want one each", deletes, c.removed)
+	} else if _, ok := deletes["stale.acme.com"]; !ok {
+		t.Fatalf("retry queued deletes %v, want stale.acme.com", deletes)
 	}
 }
 

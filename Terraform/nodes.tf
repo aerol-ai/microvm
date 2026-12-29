@@ -20,6 +20,8 @@ resource "aws_instance" "seed" {
   key_name                    = local.effective_key_name
   iam_instance_profile        = aws_iam_instance_profile.seed.name
   associate_public_ip_address = true
+  # null unless set: no change to an existing node (variables.tf).
+  instance_initiated_shutdown_behavior = var.instance_initiated_shutdown_behavior
 
   root_block_device {
     volume_size           = local.seed_node.volume_size_gb
@@ -169,6 +171,7 @@ resource "aws_instance" "seed" {
     audit_receiver_token                     = local.audit_receiver_token_value
     audit_receiver_hmac_key                  = local.audit_receiver_hmac_value
     seed_wait_max_seconds                    = var.seed_wait_max_seconds
+    sign_node_role                           = var.sign_node_role
     otel_metrics_enabled                     = local.cluster_ops.otel.metrics_enabled || local.cluster_ops.otel.metrics_endpoint != ""
     otel_metrics_endpoint                    = local.cluster_ops.otel.metrics_endpoint
     otel_metrics_interval                    = local.cluster_ops.otel.metrics_interval
@@ -183,6 +186,7 @@ resource "aws_instance" "seed" {
     image_build_gc_interval                  = local.cluster_ops.image_build_gc.interval
     image_build_gc_ttl                       = local.cluster_ops.image_build_gc.ttl
     extra_user_data                          = local.seed_node.extra_user_data
+    early_user_data                          = local.seed_node.early_user_data
     sandboxd_env                             = merge(var.extra_sandboxd_env, local.seed_node.sandboxd_env)
     shard_aware_ingress                      = var.shard_aware_ingress
     # Shared S3-backed Caddy cert storage — see local.caddy_storage_s3.
@@ -290,6 +294,8 @@ resource "aws_instance" "joiner" {
   key_name                    = local.effective_key_name
   iam_instance_profile        = aws_iam_instance_profile.joiner.name
   associate_public_ip_address = true
+  # See the seed resource: null unless set.
+  instance_initiated_shutdown_behavior = var.instance_initiated_shutdown_behavior
 
   root_block_device {
     volume_size           = each.value.volume_size_gb
@@ -433,6 +439,7 @@ resource "aws_instance" "joiner" {
     audit_receiver_token         = local.audit_receiver_token_value
     audit_receiver_hmac_key      = local.audit_receiver_hmac_value
     seed_wait_max_seconds        = var.seed_wait_max_seconds
+    sign_node_role               = var.sign_node_role
     otel_metrics_enabled         = local.cluster_ops.otel.metrics_enabled || local.cluster_ops.otel.metrics_endpoint != ""
     otel_metrics_endpoint        = local.cluster_ops.otel.metrics_endpoint
     otel_metrics_interval        = local.cluster_ops.otel.metrics_interval
@@ -447,6 +454,7 @@ resource "aws_instance" "joiner" {
     image_build_gc_interval      = local.cluster_ops.image_build_gc.interval
     image_build_gc_ttl           = local.cluster_ops.image_build_gc.ttl
     extra_user_data              = each.value.extra_user_data
+    early_user_data              = each.value.early_user_data
     sandboxd_env                 = merge(var.extra_sandboxd_env, each.value.sandboxd_env)
     shard_aware_ingress          = var.shard_aware_ingress
     # Shared S3-backed Caddy cert storage — see local.caddy_storage_s3.
@@ -550,6 +558,30 @@ resource "aws_s3_object" "joiner_identity" {
   # Must match the --node-id the joiner is told to use, which is the same
   # node_name the template renders into its cluster-join invocation.
   content                = "${var.cluster_name}-${each.value.name}"
+  content_type           = "text/plain"
+  server_side_encryption = "AES256"
+
+  # The seed signs as soon as this object is there, so the role must be
+  # there first, or the cert would name no role.
+  depends_on = [aws_s3_object.joiner_role]
+}
+
+# The join role the seed stamps in each joiner's certificate
+# (cluster-sign-node.sh --role, DNS:role:<role>), the same role the
+# one-line join's token carries (local.node_join_role, as sandboxd join's
+# joinRoleOf maps SB_NODE_ROLE). From an object only Terraform writes, as
+# the node id is: a role taken from the CSR or the uploader would let a
+# worker ask for a server certificate, which the Raft port takes (#2017).
+# A separate object, not a second line in nodes/<ident>: a seed whose
+# signer predates this reads that object whole as the node id.
+# Only with sign_node_role and the old join, the one case whose signer reads
+# it, so a cluster that leaves it off plans no change.
+resource "aws_s3_object" "joiner_role" {
+  for_each = var.sign_node_role && !var.one_line_join ? local.joiner_nodes : {}
+
+  bucket                 = aws_s3_bucket.bundle.bucket
+  key                    = "node-roles/${aws_iam_role.joiner.unique_id}:${aws_instance.joiner[each.key].id}"
+  content                = local.node_join_role[each.key]
   content_type           = "text/plain"
   server_side_encryption = "AES256"
 }

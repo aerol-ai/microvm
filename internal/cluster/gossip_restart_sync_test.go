@@ -172,3 +172,59 @@ func TestEveryServerSeesTheAgentsRightAfterAllServersRestart(t *testing.T) {
 		return true
 	})
 }
+
+// #2557: a restarted server push/pulls with a member it remembers even when
+// its bootstrap join already showed it that member. Here the join reaches
+// server-1, which knows agent-1 but not agent-2; only agent-1 knows agent-2.
+// That is what a server partway through its own startup sync hands over when
+// every server restarts at once. Gossip, probes and the full sync are off,
+// so a push/pull is the only way a node learns a member, and server-2 sees
+// agent-2 only by syncing with agent-1 itself.
+func TestARestartedServerSyncsWithAMemberItCanAlreadySee(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node gossip test")
+	}
+	saved := testTuneMemberlist
+	t.Cleanup(func() { testTuneMemberlist = saved })
+	testTuneMemberlist = func(c *memberlist.Config) {
+		if saved != nil {
+			saved(c)
+		}
+		c.PushPullInterval = 0
+		c.GossipInterval = 0
+		c.ProbeInterval = 0
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	// Every refresh loop is idle (1 h), so no node rejoins anyone.
+	node := func(id, role string, peers ...string) *restartGossipNode {
+		return &restartGossipNode{id: id, role: role, addr: fmt.Sprintf("127.0.0.1:%d", freeGossipPort(t)),
+			cacheDir: t.TempDir(), refresh: time.Hour, peers: peers}
+	}
+	server1 := node("server-1", config.NodeRoleServer)
+	agent1 := node("agent-1", config.NodeRoleWorker, server1.addr)
+	agent2 := node("agent-2", config.NodeRoleWorker, agent1.addr)
+	server2 := node("server-2", config.NodeRoleServer, server1.addr)
+	all := []*restartGossipNode{server1, agent1, agent2, server2}
+	t.Cleanup(func() {
+		for _, n := range all {
+			n.crash()
+		}
+	})
+	for _, n := range []*restartGossipNode{server1, agent1, agent2} {
+		n.start(t, key)
+	}
+	if !agent1.seesAlive([]string{"agent-2"}) || server1.seesAlive([]string{"agent-2"}) {
+		t.Fatalf("setup: agent-1 sees %v, server-1 sees %v; want only agent-1 to know agent-2",
+			agent1.gn.ml.NumMembers(), server1.gn.ml.NumMembers())
+	}
+	if err := newGossipMemberCache(server2.cacheDir).remember([]string{agent1.addr}); err != nil {
+		t.Fatal(err)
+	}
+	server2.start(t, key)
+	waitFor(t, 5*time.Second, "server-2 to see agent-2 through agent-1", func() bool {
+		return server2.seesAlive([]string{"server-1", "agent-1", "agent-2"})
+	})
+}

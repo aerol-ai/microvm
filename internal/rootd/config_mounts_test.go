@@ -55,7 +55,7 @@ func TestMountsFromEnv(t *testing.T) {
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "65534"}, "nobody"},
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "65532"}, "egress gateway"},
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "61001"}, "SB_ISOLATE_JAIL_UID"},
-		{map[string]string{"SB_ROOTD_MOUNT_USER": "1000"}, "SB_JAILER_UID"},
+		{map[string]string{"SB_ROOTD_MOUNT_USER": "61002"}, "SB_JAILER_UID"},
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "61000"}, "SB_WASM_WORKER_UID"},
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "62000", "SB_WASM_WORKER_UID": "62000"}, "SB_WASM_WORKER_UID"},
 		{map[string]string{"SB_ROOTD_MOUNT_USER": "65520:x"}, "uid:gid"},

@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -111,21 +112,38 @@ func listen(t *testing.T) net.Listener {
 }
 
 // fakeProxy answers every CONNECT with status (or closes without a word
-// when status is 0) and keeps the Proxy-Authorization it was sent.
+// when status is 0) and keeps the Proxy-Authorization it was sent. A 200
+// opens the tunnel: to 127.0.0.1 on the port asked, whatever the host, so
+// a name this machine cannot resolve still gets through, as the proxy
+// resolves it.
 func fakeProxy(t *testing.T, status int) (addr string, auth func() string) {
 	t.Helper()
 	var mu sync.Mutex
 	var got string
 	addr = serve(t, listen(t), func(c net.Conn) {
-		req, err := http.ReadRequest(bufio.NewReader(c))
+		br := bufio.NewReader(c)
+		req, err := http.ReadRequest(br)
 		if err != nil || status == 0 {
 			return
 		}
 		mu.Lock()
 		got = req.Header.Get("Proxy-Authorization")
 		mu.Unlock()
-		resp := &http.Response{StatusCode: status, ProtoMajor: 1, ProtoMinor: 1}
-		_ = resp.Write(c)
+		if status != http.StatusOK {
+			resp := &http.Response{StatusCode: status, ProtoMajor: 1, ProtoMinor: 1}
+			_ = resp.Write(c)
+			return
+		}
+		_, port, _ := net.SplitHostPort(req.Host)
+		up, err := net.Dial("tcp", "127.0.0.1:"+port)
+		if err != nil {
+			_ = (&http.Response{StatusCode: http.StatusBadGateway, ProtoMajor: 1, ProtoMinor: 1}).Write(c)
+			return
+		}
+		defer up.Close()
+		_, _ = io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
+		go func() { _, _ = io.Copy(up, br) }()
+		_, _ = io.Copy(c, up)
 	})
 	return addr, func() string { mu.Lock(); defer mu.Unlock(); return got }
 }
@@ -234,25 +252,32 @@ func TestDialPreflight(t *testing.T) {
 			}},
 			want: StatusFail, detail: []string{"cannot connect to link.test:443: network is unreachable"}},
 		{name: "no port", target: "link.test", d: Dialer{}, want: StatusFail, detail: []string{`"link.test" is not host:port`}},
-		{name: "only the proxy gets through", target: "link.test:443", d: Dialer{Resolve: resolve, Dial: blocked, Proxy: proxyAt("http://user:s3cret@" + okProxy)},
-			want: StatusFail, detail: []string{"refused the connection", "through the proxy http://" + okProxy + " it gets through, but AerolVM dials direct TCP"},
-			fix: "allow direct TCP 443 out to link.test from this node: the proxy http://" + okProxy + " is not used", notIn: "s3cret", wantAuth: "Basic dXNlcjpzM2NyZXQ="},
-		{name: "only the proxy resolves the name", target: "nowhere.test:443", d: Dialer{Resolve: resolve, Dial: loopback, Proxy: proxyAt("http://user:s3cret@" + okProxy)},
-			want: StatusFail, detail: []string{"cannot resolve nowhere.test", "it gets through"},
-			fix: "make nowhere.test resolve on this node, and allow direct TCP 443 out to it: the proxy http://" + okProxy + " is not used", notIn: "s3cret"},
-		{name: "the proxy refuses too", target: "link.test:443", d: Dialer{Resolve: resolve, Dial: blocked, Proxy: proxyAt("http://user:s3cret@" + denyProxy)},
-			want: StatusFail, detail: []string{"does not get through either: it answers CONNECT with 403 Forbidden"}, fix: "allow TCP 443 out to link.test", notIn: "s3cret"},
+		// With a proxy named, the dial goes through its tunnel, as the link
+		// and a remote join do: blocked refuses every direct dial to
+		// link.test, so a pass went through the proxy.
+		{name: "through the proxy, the cell's chain checks", target: link, d: Dialer{Resolve: resolve, Dial: blocked, Proxy: proxyAt("http://user:s3cret@" + okProxy)},
+			o: DialOptions{ServerName: "aerolvm-cluster-node", Roots: root.pool()}, want: StatusOK,
+			detail: []string{"through the proxy http://" + okProxy + ": TCP and TLS: a certificate for aerolvm-cluster-node, issued by cell sub-CA"},
+			notIn:  "s3cret", wantAuth: "Basic dXNlcjpzM2NyZXQ="},
+		{name: "through the proxy, a name only the proxy resolves", target: "nowhere.test:" + cellPort, d: Dialer{Resolve: resolve, Dial: blocked, Proxy: proxyAt("http://" + okProxy)},
+			o: DialOptions{ServerName: "aerolvm-cluster-node", Roots: root.pool()}, want: StatusOK, detail: []string{"through the proxy http://" + okProxy + ": TCP and TLS"}},
+		{name: "a proxy that inspects TLS, in its tunnel", target: link, d: Dialer{Resolve: resolve, Dial: blocked, Proxy: proxyAt("http://" + okProxy)},
+			o: DialOptions{ServerName: "aerolvm-cluster-node", Roots: inspector.pool()}, want: StatusFail,
+			detail: []string{"through the proxy http://" + okProxy + ": TCP connects, but the certificate shown", "A proxy that inspects TLS"}, fix: "exempt link.test from TLS inspection"},
+		{name: "the proxy refuses the tunnel", target: "link.test:443", d: Dialer{Resolve: resolve, Dial: blocked, Proxy: proxyAt("http://user:s3cret@" + denyProxy)},
+			want: StatusFail, detail: []string{"through http://" + denyProxy + " (HTTPS_PROXY)", "answers CONNECT link.test:443 with 403 Forbidden"},
+			fix: "let the proxy http://" + denyProxy + " open a tunnel (CONNECT) to link.test on port 443, or name link.test in NO_PROXY", notIn: "s3cret"},
 		{name: "the proxy hangs up", target: "link.test:443", d: Dialer{Resolve: resolve, Dial: blocked, Proxy: proxyAt("http://user:s3cret@" + muteProxy)},
-			want: StatusFail, detail: []string{"does not get through either: no answer to CONNECT"}, notIn: "s3cret"},
+			want: StatusFail, detail: []string{"no answer to CONNECT link.test:443"}, fix: "open a tunnel (CONNECT)", notIn: "s3cret"},
 		{name: "the proxy is not there", target: "link.test:443", d: Dialer{Resolve: resolve, Dial: blocked, Proxy: proxyAt("http://user:s3cret@" + refused)},
-			want: StatusFail, detail: []string{"does not get through either: it does not answer"}, notIn: "s3cret"},
+			want: StatusFail, detail: []string{"proxy http://" + refused + " does not answer"}, notIn: "s3cret"},
 		{name: "an https proxy whose TLS fails", target: "link.test:443", d: Dialer{Resolve: resolve, Dial: blocked, Proxy: proxyAt("https://user:s3cret@" + plain)},
-			want: StatusFail, detail: []string{"does not get through either: TLS to it fails"}, notIn: "s3cret"},
+			want: StatusFail, detail: []string{"TLS to proxy https://" + plain}, notIn: "s3cret"},
 		{name: "a socks proxy", target: "link.test:443", d: Dialer{Resolve: resolve, Dial: blocked, Proxy: proxyAt("socks5://user:s3cret@" + okProxy)},
-			want: StatusFail, detail: []string{"a socks5 proxy is not checked"}, notIn: "s3cret"},
+			want: StatusFail, detail: []string{"only an http or https proxy opens a CONNECT tunnel"}, fix: "set HTTPS_PROXY to an http:// or https:// proxy", notIn: "s3cret"},
 		{name: "a proxy setting that does not parse", target: "link.test:443", d: Dialer{Resolve: resolve, Dial: blocked,
 			Proxy: func(*http.Request) (*url.URL, error) { return nil, errors.New("bad proxy") }},
-			want: StatusFail, detail: []string{"refused the connection"}, notIn: "proxy"},
+			want: StatusFail, detail: []string{"the proxy setting for link.test:443 does not parse: bad proxy"}, fix: "set HTTPS_PROXY to the proxy's URL"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -342,6 +367,28 @@ func TestDialPreflight(t *testing.T) {
 		}
 		if reached := s.stage == "" || s.stage == DialStageTLS; (c.Addr != "") != reached {
 			t.Errorf("%s: addr %q, TCP reached %v", s.target, c.Addr, reached)
+		}
+	}
+	// Through a proxy: a tunnel it will not open stops at the proxy, and
+	// the address reached is the proxy's, which this node's egress rules
+	// must allow.
+	for _, s := range []struct {
+		name  string
+		proxy string
+		o     DialOptions
+		stage string
+		addr  string
+	}{
+		{name: "a refused tunnel", proxy: denyProxy, stage: DialStageProxy},
+		{name: "a setting that does not parse", proxy: "%", stage: DialStageProxy},
+		{name: "a TLS answer that does not check", proxy: okProxy, o: DialOptions{ServerName: "aerolvm-cluster-node", Roots: inspector.pool()}, stage: DialStageTLS, addr: okProxy},
+		{name: "a pass", proxy: okProxy, o: DialOptions{ServerName: "aerolvm-cluster-node", Roots: root.pool()}, addr: okProxy},
+	} {
+		s.o.Targets = []string{link}
+		d := Dialer{Resolve: resolve, Dial: blocked, Proxy: func(*http.Request) (*url.URL, error) { return url.Parse("http://" + s.proxy) }}
+		c := DialPreflight(context.Background(), d, s.o).Checks[0]
+		if c.Stage != s.stage || c.Addr != s.addr {
+			t.Errorf("through the proxy, %s: stage %q addr %q, want %q %q (%s)", s.name, c.Stage, c.Addr, s.stage, s.addr, c.Detail)
 		}
 	}
 

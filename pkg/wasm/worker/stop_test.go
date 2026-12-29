@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -14,17 +15,26 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 )
 
-// stopWorker's exit status says whether the last write landed.
+// stopWorker's exit status says whether the last write landed. When it
+// landed the worker also writes the drained byte on its ready pipe
+// (#2620); an older sandboxd closed its end after the ready byte, and the
+// failed write changes nothing.
 func TestStopWorkerExitStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// folder: a spill folder that takes the write, or a file in its
 		// place that does not.
 		folder bool
-		want   int
+		// pipe: "" none, "waits" a sandboxd that reads the drained byte,
+		// "gone" an older one that closed its end after the ready byte.
+		pipe string
+		want int
 	}{
-		{"the last write landed", true, 0},
-		{"the last write failed", false, workerStopUnwritten},
+		{"the last write landed", true, "", 0},
+		{"the last write landed, sandboxd waits for the drained byte", true, "waits", 0},
+		{"the last write landed, an older sandboxd closed the pipe", true, "gone", 0},
+		{"the last write failed", false, "", workerStopUnwritten},
+		{"the last write failed, sandboxd waits for the drained byte", false, "waits", workerStopUnwritten},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stopDrainState(t)
@@ -41,6 +51,24 @@ func TestStopWorkerExitStatus(t *testing.T) {
 			m := newNetMediator()
 			srv := &Server{}
 			srv.net.Store(m)
+			var r *os.File
+			if tc.pipe != "" {
+				pr, pw, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				r = pr
+				workerReadyPipe.Store(pw)
+				t.Cleanup(func() {
+					if f := workerReadyPipe.Swap(nil); f != nil {
+						_ = f.Close()
+					}
+					_ = pr.Close()
+				})
+				if tc.pipe == "gone" {
+					_ = pr.Close()
+				}
+			}
 			hooked := false
 			workerStopRefused = func(s workerServer) {
 				// The hook runs after the refusal and before the drain.
@@ -52,6 +80,25 @@ func TestStopWorkerExitStatus(t *testing.T) {
 			}
 			if !hooked {
 				t.Fatal("the stop did not refuse egress before it drained")
+			}
+			switch tc.pipe {
+			case "waits":
+				// A failed stop keeps the pipe; the worker's exit closes it.
+				if f := workerReadyPipe.Swap(nil); f != nil {
+					_ = f.Close()
+				}
+				got, _ := io.ReadAll(r)
+				want := ""
+				if tc.want == 0 {
+					want = string(rune(workerDrainedByte))
+				}
+				if string(got) != want {
+					t.Fatalf("sandboxd read %q, want %q", got, want)
+				}
+			case "gone":
+				if workerReadyPipe.Load() != nil {
+					t.Fatal("the pipe was kept after the drained byte")
+				}
 			}
 		})
 	}
@@ -101,6 +148,11 @@ const stopChildEnv = "AEROL_WASM_STOP_CHILD"
 // stopWorker does when its last write fails; "panic" panics ("termpanic"
 // too, ignoring SIGTERM); "selfkill" is SIGKILLed, as by the OOM killer;
 // "early" has no SIGTERM handler yet, as a worker that has not served.
+// "serve-slow-exit" serves and drains, then takes a minute to exit;
+// "serve-slow-drain" is killed in its drain; "oldpipe-hang" closes the
+// ready pipe after its byte, as an older worker does, and hangs;
+// "drained-hang" says it drained and hangs, "wrongbyte-hang" writes
+// another byte and hangs (#2620).
 func TestStopChild(t *testing.T) {
 	mode, sock := os.Getenv(stopChildEnv), os.Getenv(stopChildEnv+"_SOCK")
 	switch mode {
@@ -138,6 +190,43 @@ func TestStopChild(t *testing.T) {
 		time.Sleep(time.Minute)
 	case "early":
 		signalReady(takeReadyFD())
+		time.Sleep(time.Minute)
+	case "serve-slow-exit":
+		// A real worker whose exit, after its drain, outlasts the grace
+		// (#2620).
+		workerExit = func(code int) {
+			time.Sleep(time.Minute)
+			os.Exit(code)
+		}
+		_ = RunCLI([]string{sock})
+	case "serve-slow-drain":
+		// A real worker whose drain outlasts the grace: Stop kills it
+		// before its last write, so before any drained byte.
+		workerStopRefused = func(workerServer) { time.Sleep(time.Minute) }
+		_ = RunCLI([]string{sock})
+	case "oldpipe-hang":
+		// An older worker: it closes the pipe after its ready byte, so it
+		// has no drained byte to write. It hangs on SIGTERM, as one whose
+		// exit outlasts the grace.
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM)
+		if f := takeReadyFD(); f != nil {
+			_, _ = f.Write([]byte{1})
+			_ = f.Close()
+		}
+		<-sig
+		time.Sleep(time.Minute)
+	case "drained-hang", "wrongbyte-hang":
+		// Say the drain landed (or write another byte), then hang.
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM)
+		signalReady(takeReadyFD())
+		<-sig
+		if mode == "drained-hang" {
+			signalDrained()
+		} else if f := workerReadyPipe.Load(); f != nil {
+			_, _ = f.Write([]byte{'X'})
+		}
 		time.Sleep(time.Minute)
 	case "writing-hang", "done-hang", "draining-exit", "two-hang", "fifo-hang":
 		// Leave a stop file on SIGTERM, as a worker in that step of its

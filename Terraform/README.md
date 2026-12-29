@@ -94,6 +94,14 @@ certificate-signing loop on the seed, through `cluster-init.sh` and
 goes away when those scripts leave the release. A cluster with no domain
 still needs it: `install.sh --local` never joins.
 
+`sign_node_role = true` makes the seed's signing loop stamp each node's
+join role in its certificate (`DNS:role:<role>`), so the cluster can set
+`SB_CLUSTER_RAFT_REQUIRE_ROLE`. It defaults to `false`, and
+`config/terraform.tfvars.example` sets it for new clusters. Never turn it
+on for a running cluster: it changes the seed's user data, which replaces
+the seed and every other node (see below). The loop runs only while the
+cluster is first built, so a running cluster gains nothing from it.
+
 **Replacing the seed on the old path.** With `one_line_join = false` the
 seed hands the other nodes its CA, gossip key and credential key as three
 files at fixed names in the cluster's S3 bucket, and those files outlive the
@@ -236,7 +244,25 @@ Per-node fields:
 | `with_amd_gpu`      | `var.default_with_amd_gpu`       | adds `--with-amd-gpu` (x86_64 only)              |
 | `idle_timeout_min`  | `var.default_idle_timeout_min`   | sandbox auto-stop minutes; 0 disables            |
 | `extra_user_data`   | `""`                             | shell, appended to bootstrap                     |
+| `early_user_data`   | `var.default_early_user_data`    | shell, run first in bootstrap (see below)        |
 | `tags`              | `{}`                             |                                                  |
+
+**Early user data and the shutdown behavior.** `extra_user_data` runs last,
+after `install.sh` and the `sandboxd` restart, and the bootstrap stops at
+the first error. So a line there that must always run, such as a cost
+guard (`shutdown -h +<minutes>`), does not run on a node whose bootstrap
+fails early. `early_user_data` (and `default_early_user_data` for every
+node) runs first: right after the bootstrap starts its log, before
+anything that can fail, on blank nodes too. The observability node
+(`deploy_obs`) runs `default_early_user_data` the same way, first in its
+own bootstrap. Empty, it renders the same user data as before, so no
+node is replaced.
+`instance_initiated_shutdown_behavior` says what a node, and the
+observability node, does when its own OS shuts down: `stop` or
+`terminate`. The default, `null`, leaves AWS's
+default (`stop`) and plans no change. The integration harness sets both:
+a guard at the scenario's `ttl`, and `terminate`, so a node whose guard
+fires is gone, not stopped with its volume.
 
 **Ingress proxy routing.** An expose or a destroy writes nothing to Caddy, so
 it never reloads Caddy and drops new connections

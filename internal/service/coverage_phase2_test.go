@@ -506,7 +506,7 @@ func TestNewAutoImportReconcilerNilDeps(t *testing.T) {
 
 type stubRotationMarker struct{}
 
-func (stubRotationMarker) MarkSnapshotCorrupt(context.Context, string, string) error { return nil }
+func (stubRotationMarker) QueueTemplateRotation(string) bool { return true }
 
 func TestNewTemplateRotationReconcilerValidation(t *testing.T) {
 	cfg := TemplateRotationConfig{Interval: time.Hour, MaxAge: time.Hour}

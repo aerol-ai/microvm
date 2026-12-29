@@ -299,6 +299,8 @@ tf_varfile_args() {
   [[ -f "$cert_tfvars" ]] && printf -- ' -var-file=%s' "$cert_tfvars"
   local admin_tfvars="${HERE}/.tf/${scenario}/admin-cidrs.tfvars"
   [[ -f "$admin_tfvars" ]] && printf -- ' -var-file=%s' "$admin_tfvars"
+  local guard_tfvars="${HERE}/.tf/${scenario}/node-guard.tfvars"
+  [[ -f "$guard_tfvars" ]] && printf -- ' -var-file=%s' "$guard_tfvars"
   # Locally-built artifact URLs (§4.4), chained LAST so they override any
   # sandboxd_url/install_script_url a scenario file happens to pin. Written by
   # prepare_artifacts before apply and deliberately LEFT ON DISK afterwards, so
@@ -398,6 +400,45 @@ emit_admin_cidrs_tfvars() {
   fi
   printf 'admin_allowed_cidrs = ["%s/32"]\n' "$ip" > "$out"
   echo "admin CIDRs: SSH and the API open to this runner only (${ip}/32)"
+}
+
+# emit_node_guard_tfvars writes ${sdir}/node-guard.tfvars: the cost guard
+# every node of this run carries (#2395). Its early_user_data is
+# `shutdown -h +<minutes>`, the first thing each bootstrap runs, so the
+# timer starts even when the bootstrap then fails, and even when this
+# runner has died before it could reach the node. Its
+# instance_initiated_shutdown_behavior is terminate, so the guard ends the
+# node: a stopped node would keep its volume and the stack. A stop through
+# the EC2 API (the disruptive tests) is not an OS shutdown and still stops.
+#
+# The minutes are AEROL_NODE_GUARD_MIN, else the scenario's ttl tag in
+# hours (the age scripts/integration-reap.sh terminates at), else 4 hours.
+# 0 turns the guard off. The file is the same on every run of a scenario,
+# so a kept stack applied again keeps its nodes; applied with other
+# minutes, every node is replaced (user_data_replace_on_change).
+emit_node_guard_tfvars() {
+  local scenario_tfvars="$1" sdir="$2" min ttl
+  local out="${sdir}/node-guard.tfvars"
+  min="${AEROL_NODE_GUARD_MIN:-}"
+  if [[ -z "$min" ]]; then
+    ttl=$(sed -nE 's/^[[:space:]]*ttl[[:space:]]*=[[:space:]]*"([0-9]+)".*/\1/p' "$scenario_tfvars" | head -n 1)
+    min=$(( ${ttl:-4} * 60 ))
+  fi
+  if [[ ! "$min" =~ ^[0-9]+$ ]]; then
+    echo "node guard: AEROL_NODE_GUARD_MIN must be whole minutes, not '${min}'" >&2
+    return 1
+  fi
+  mkdir -p "$sdir"
+  if (( min == 0 )); then
+    printf '# AEROL_NODE_GUARD_MIN=0: no cost guard on the nodes.\n' > "$out"
+    echo "node guard: off (AEROL_NODE_GUARD_MIN=0)"
+    return 0
+  fi
+  {
+    printf 'default_early_user_data              = "shutdown -h +%d"\n' "$min"
+    printf 'instance_initiated_shutdown_behavior = "terminate"\n'
+  } > "$out"
+  echo "node guard: every node terminates itself ${min} minutes after boot"
 }
 
 # emit_cert_storage_tfvars writes the persistent BYO cert-store override for a
@@ -1587,6 +1628,9 @@ run_one() {
   # Who may reach SSH and the API: this runner, unless the operator's tfvars
   # say. After the gate, which runs before anything leaves this machine.
   emit_admin_cidrs_tfvars "$sdir"
+
+  # The nodes' cost guard, in the var-files the apply and the destroy share.
+  emit_node_guard_tfvars "${HERE}/scenarios/${scenario}.tfvars" "$sdir"
 
   # Resolve the SSH identity BEFORE anything is provisioned. wait_for_cloud_init
   # is an SSH call, and without a key it burns its whole timeout, the harness

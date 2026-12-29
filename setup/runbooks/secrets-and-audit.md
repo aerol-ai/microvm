@@ -180,16 +180,23 @@ That is the default CA folder; `SB_CLUSTER_CA_DIR` moves it. Or run
 `aerolvm describe node <server>`: its `CA key:` row says `held` or
 `missing`.
 
-**Fix**, while a server that holds the key is running: on each server that
-lacks it, run
+**Fix**, while a server that holds the key is running. From v0.8.0, a
+server whose CA folder has no `ca.key` fetches the key by itself: 10 seconds
+after sandboxd starts, then again after a longer wait each time, at most 10
+minutes, until it has it. Its log then says `cluster: this server holds the
+CA key now`. To do it at once, or on an older version, run this on each
+server that lacks it:
 
 ```sh
 sudo sandboxd adopt
 ```
 
-It fetches the key from a server that holds it, over the cluster port
-(7002), and saves it in this server's CA store. Running it again is safe.
+Both fetch the key from a server that holds it, over the cluster port
+(7002), and save it in this server's CA store. Running adopt again is safe.
 The alert clears once two servers say 1 (it looks back 30 minutes).
+
+A server whose CA folder is unreadable, or holds another cluster's CA, does
+not fetch: its log says why at start. Fix the folder, then run adopt.
 
 If no running server holds the key (the seed is gone), use a saved copy: a
 `sandboxd backup` archive of the seed (it holds the config folder, and with
@@ -2019,9 +2026,11 @@ The gateways write the root's public half to the ConfigMap
 two namespaces: the gateways' and the workers' (`cluster.workerNamespace`),
 since a pod can mount only a ConfigMap of its own namespace. The chart's
 Role for the gateways gives their service account get and update on that
-one name in each namespace. The operator's service account may change it
-too: its Role covers every ConfigMap in both namespaces. A worker's account
-may not. Every gateway and worker mounts it read-only at
+one name in each namespace. The operator's service account may not update
+it: the chart lets the operator update only its own ConfigMaps, by name
+(#2463). It can still make the ConfigMap when it is missing, since
+Kubernetes cannot limit that by name. A worker's account may not write
+it. Every gateway and worker mounts it read-only at
 `/etc/aerolvm/gateway-root` and takes only keys that a root it lists
 signed. A node that finds no root takes no key. It never falls back to
 anything else.
@@ -2155,6 +2164,40 @@ Read the ConfigMap with
 in both namespaces. Each must hold one key, `roots`, with one line:
 `ed25519:` and the root.
 
+### Gateway root publish denied
+
+`SandboxdGatewayRootPublishDenied`: for 10 minutes, the API server has
+refused (401 or 403) a signer gateway's publish of its root to a root
+ConfigMap. The gateways' service account may no longer read the
+ConfigMap, or may no longer update one that needs a write. The chart
+gives the gateways exactly these rights, so someone with RBAC admin
+rights in the cluster changed them.
+
+The cell keeps working: every node keeps the root its mount holds. But
+the gateways no longer check that ConfigMap. A root someone else writes
+there is not written back, and while the read is refused,
+[Gateway root changed](#gateway-root-changed) does not fire for it.
+
+1. Read the gateways' log for `not allowed to use the root ConfigMap`.
+   The error names the ConfigMap (`<namespace>/<name>`).
+2. Put the chart's rights back: run `helm upgrade`, or restore the Role
+   `<cluster name>-gateway-root` and its RoleBinding in the workers'
+   namespace, or the gateway signer's Role in the gateways' namespace.
+   `aerolvm k8s verify` checks that the gateways hold them. The alert
+   clears at the next gateway pass, within 30 seconds.
+3. Find who changed them in the API server's audit log (on EKS you turn
+   audit logging on yourself). Then check that each root ConfigMap still
+   lists only the gateways' root:
+   `kubectl -n <namespace> get configmap <cluster name>-gateway-root -o yaml`
+   in both namespaces. If one lists anything else, follow
+   [Gateway root changed](#gateway-root-changed).
+
+`aerolvm_gateway_roots{key="denied"}` on a gateway is how many root
+ConfigMaps its last publish was refused on. An update right taken alone
+does not show while the ConfigMap holds the root, since the gateway
+writes only to correct it. It shows once a write is needed, and then
+[Gateway root changed](#gateway-root-changed) fires too.
+
 ### Gateway root missing
 
 `SandboxdGatewayRootMissing`: a gateway or worker of a remote cell has had
@@ -2261,6 +2304,35 @@ stop working: make new ones.
    block that.
 3. It clears on the node's next read (every minute, and on a lookup at
    most every 5 s) once a gateway answers. No restart is needed.
+
+### Token record gate not ready
+
+`SandboxdTokenRecordGateNotReady`: a gateway or worker of a remote cell
+pins the gateways' root, but for 10 minutes it has held no live approval
+key (`key="approval_keys"`) or no signed revoked-token list
+(`key="revoked_list"`). It refuses every API token record with 503 now,
+whether or not anyone calls. [Token records unchecked](#token-records-unchecked)
+counts refusals, so it needs callers that keep coming: on a cell whose
+only API token is one cron job's, the job gives up after a minute and
+that alert never fires. This one reads the gate itself, through
+`aerolvm_token_record_gate`:
+
+- `approval_keys`: the live approval keys the node holds. At 0, every
+  record is refused `no_keys`.
+- `revoked_list`: 1 once the node has read a revoked list the gateways'
+  root signed since it started (a gateway signs an empty list too), else
+  0. At 0, every record is refused `no_revoked_list`.
+
+A new cell's workers get both within about 2 minutes of the gateways
+publishing the root, and a root change drops the keys until the next
+read, about a minute. Neither lasts 10 minutes. A node that pins no root
+does not fire this; [Gateway root missing](#gateway-root-missing) pages
+for it.
+
+Follow the steps of [Token records unchecked](#token-records-unchecked):
+the same key feed brings the approval keys and the revoked list. It
+clears on the node's next read once a gateway answers (every minute on a
+worker, every 30 seconds on a gateway). No restart is needed.
 
 ### Sandbox tokens unchecked
 

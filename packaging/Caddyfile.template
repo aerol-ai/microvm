@@ -9,9 +9,10 @@
 # Optional shared cert storage (opt-in, see setup/multi-node-cert-sharing.md):
 # when scripts/install.sh is invoked with --caddy-storage-s3, an additional
 # `storage s3 { ... }` directive is injected into the global block below.
-# certmagic-s3 then holds a distributed lock during ACME, so exactly one node
-# issues / renews the wildcard while the rest read it from S3 — the path that
-# matters once a cluster has 10+ ingress nodes racing for the same wildcard.
+# A node then checks the bucket before it orders and uses a valid cert it finds
+# there, so a cluster with 10+ ingress nodes reuses one wildcard instead of
+# each node ordering its own. certmagic-s3 takes no lock (its Lock does
+# nothing), so nodes that start together can each still order one.
 #
 # Substitution placeholders below:
 #   {{ROOT_SITE_ADDRESS}}     — the apex domain ($DOMAIN)

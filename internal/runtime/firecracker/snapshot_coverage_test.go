@@ -66,8 +66,11 @@ func TestCreateSnapshotArtifacts_JailerCopyFailure(t *testing.T) {
 	d := &Driver{cfg: Config{UseJailer: true}}
 	client := newFakeClient()
 	client.snapshotBase = runDir
+	// A file where the output folder should be: the copy cannot create
+	// its target, for every user. A 0555 folder would not do: root writes
+	// into it (#2383).
 	outDir := filepath.Join(t.TempDir(), "out")
-	if err := os.Mkdir(outDir, 0o555); err != nil {
+	if err := os.WriteFile(outDir, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	memOut := filepath.Join(outDir, "mem")

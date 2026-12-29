@@ -139,7 +139,12 @@ type k8sRendered struct {
 	workerTemplate map[string]any
 	workerNS       string
 	operatorPlace  k8sPlace
-	namespaces     map[string]map[string]any
+	// proxyEnv is a remote cell's proxy (cluster.orchestrator.remote.
+	// proxy): the HTTPS_PROXY and NO_PROXY entries the chart gives the
+	// operator, the gateways and the workers alike. Each probe that dials
+	// out gets them, so it dials as they will (#2128).
+	proxyEnv   []any
+	namespaces map[string]map[string]any
 	// workerEgress is the chart's egress NetworkPolicy for the worker
 	// pods, nil when it makes none (networkPolicy.enabled false, pod mode).
 	workerEgress *k8sEgress
@@ -229,6 +234,12 @@ func k8sParseRendered(raw []byte) (*k8sRendered, error) {
 				r.operatorPlace = k8sPlaceOf(k8sDig(doc, "spec", "template", "spec"))
 				cs, _ := k8sDig(doc, "spec", "template", "spec", "containers").([]any)
 				for _, c := range cs {
+					env, _ := k8sDig(c, "env").([]any)
+					for _, e := range env {
+						if n := k8sDigStr(e, "name"); n == "HTTPS_PROXY" || n == "NO_PROXY" {
+							r.proxyEnv = append(r.proxyEnv, e)
+						}
+					}
 					args, _ := k8sDig(c, "args").([]any)
 					for _, a := range args {
 						s, _ := a.(string)

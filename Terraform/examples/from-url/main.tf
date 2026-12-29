@@ -103,6 +103,16 @@ module "aerolvm" {
     node2 = { role = "mixed" }
     node3 = { role = "mixed" }
   }
+
+  # Template rotation, on nodes with with_firecracker = true (none above):
+  # every 24h each looks for templates whose snapshot is older than 720h
+  # (30 days) and saves each one's snapshot again, one at a time, so a
+  # kernel or Firecracker upgrade reaches it. The module's own default,
+  # "0s", turns it off.
+  firecracker = {
+    template_rotation_interval = "24h"
+    template_max_age           = "720h"
+  }
 }
 
 output "api_base_url" {

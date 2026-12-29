@@ -1,9 +1,17 @@
 # Multi-Node Cert Sharing (S3-backed Caddy storage)
 
-Opt-in feature for clusters with **10+ ingress-bearing nodes**. Lets one node
-issue and renew the wildcard cert via Let's Encrypt while every other node
-reads the same cert from S3 - sidestepping the rate limits that bite when
-many independent Caddys race for the same `*.<domain>` cert.
+Opt-in feature for clusters with **10+ ingress-bearing nodes**. Every node
+keeps its certificates in one shared S3 bucket. Before a node orders a
+certificate from Let's Encrypt, it checks the bucket, and it uses a valid
+certificate it finds there. So once the bucket holds the certificates, the
+nodes reuse them instead of each ordering its own. That keeps a large
+cluster under Let's Encrypt's rate limits.
+
+> **There is no lock between nodes.** The storage plugin, `certmagic-s3`,
+> does not lock: its `Lock` and `Unlock` do nothing. Two nodes that need the
+> same certificate at the same moment can both order one. This matters most
+> on the first boot of a new cluster, when the bucket is empty. See
+> [No lock between nodes](#no-lock-between-nodes).
 
 When to pick this:
 
@@ -12,7 +20,8 @@ When to pick this:
 - You've hit (or are close to hitting) Let's Encrypt's
   5-duplicate-certificates-per-week or 50-certificates-per-week-per-
   registered-domain limits.
-- You want one ACME issuance per cluster, not N.
+- You want the nodes to reuse one certificate instead of each ordering its
+  own.
 
 When **not** to pick this:
 
@@ -38,26 +47,29 @@ protocol. End users see no difference.
 ## How it works
 
 ```
-+----------------+      DNS-01 once per renewal   +----------------+
-| 1 winning node | -----------------------------> | Let's Encrypt  |
-+----------------+ <----------------------------- +----------------+
-        |          cert + private key
++----------------+   DNS-01, only when the bucket   +----------------+
+| a node that    | ------has no valid cert--------> | Let's Encrypt  |
+| needs the cert | <------------------------------- +----------------+
++----------------+       cert + private key
         |
         | PUT (AES-256-encrypted)
         v
 +-----------------------------+
-| S3 bucket (TF-mgmt or BYO)  | <-- distributed lock during ACME
+| S3 bucket (TF-mgmt or BYO)  |   no lock: certmagic-s3's Lock does nothing
 +-----------------------------+
         ^
-        | GET (every Caddy reads at boot + on cache miss)
+        | GET (each Caddy checks here before it orders, and reads at boot)
         |
 +----------------+ +----------------+ +----------------+
 | ingress node 1 | | ingress node 2 | | ingress node N |
 +----------------+ +----------------+ +----------------+
 ```
 
-Locking and leader election are handled by `certmagic-s3` using S3
-conditional writes - there is no orchestration code on the AerolVM side.
+No node is picked to order. Each node's Caddy checks the bucket first and
+orders only when the bucket has no valid certificate. `certmagic-s3` takes no
+lock, so two nodes that check at about the same time can both order. Both
+certificates are valid, and the one written last stays in the bucket. There
+is no orchestration code on the AerolVM side.
 
 The bucket holds two cert objects (`<domain>` and `*.<domain>`) plus
 account-key metadata. Cert files are tiny (~5 KB each); S3 storage and
@@ -202,8 +214,10 @@ After applying, check from any node:
 sudo journalctl -u caddy --since '5 minutes ago' | grep -E 'storage|certificate'
 ```
 
-Look for `loaded certificate from storage` on every node except one, which
-should show ACME activity for the first issuance. List the bucket:
+Look for `loaded certificate from storage` on the nodes that found the
+certificate in the bucket. A node that ordered one shows ACME activity
+instead. There is no lock, so on a first boot more than one node may have
+ordered. List the bucket:
 
 ```bash
 aws s3 ls s3://<bucket>/<prefix>/ --recursive
@@ -229,8 +243,11 @@ it's lost:
 
 1. Empty the bucket (or change the `prefix`).
 2. Generate a new key, distribute, redeploy.
-3. The first node up will re-issue against Let's Encrypt - this counts
-   against the weekly cert-issuance ceiling, so don't do it casually.
+3. Every node that starts before the bucket holds the new certificates
+   orders its own from Let's Encrypt, and each order counts against the
+   weekly limit. Start one node first, as in
+   [No lock between nodes](#no-lock-between-nodes), and don't do this
+   casually.
 
 **Mitigation:** copy `terraform output -raw caddy_certs_encryption_key`
 into your secrets manager immediately after the first apply, and treat
@@ -242,11 +259,50 @@ it like any other root credential.
 means re-issuing certs: empty the prefix, set the new key on every node,
 restart Caddy in sequence. Plan around the Let's Encrypt rate limit.
 
-### Renewal storms
+### Renewals
 
-With shared storage there is no renewal storm - only the lock holder
-performs ACME. Other nodes pick up the rotated cert from S3 on their next
-read (certmagic re-reads on cache expiry).
+Each node runs its own renewal check every 10 minutes, counted from when its
+Caddy started. Before a node renews, it reads the bucket's copy. If another
+node already saved a newer certificate, it uses that one and orders nothing.
+Two nodes whose checks fall within one ACME run of each other (about 10 to
+60 seconds for DNS-01) can both order. That happens now and then, far below
+5 a week.
+
+### No lock between nodes
+
+certmagic asks its storage for a lock before every order and every renewal.
+`certmagic-s3` (the version `install.sh` pins, and its newest one) answers
+at once and locks nothing. What that costs:
+
+- **First boot of a new cluster.** The bucket is empty, so every node that
+  starts at about the same time can order its own certificate for each name
+  (`<domain>` and `*.<domain>`). Let's Encrypt allows 5 certificates for the
+  same set of names every 7 days. With 5 or more nodes, one boot can use all
+  5. A second new install of the same domain within those 7 days (for
+  example a new bucket after a teardown) can then get no certificate for up
+  to 34 hours. To avoid it, start one node first. Wait until its
+  certificates are in the bucket (`aws s3 ls s3://<bucket>/<prefix>/
+  --recursive`), then start the rest.
+- **A cold start with an expired certificate in the bucket.** Each node
+  checks once 30 to 60 seconds after its Caddy starts, at a random moment
+  in that window, and then every 10 minutes. Nodes that start together
+  (after a power cut) mostly find the new certificate in the bucket, but a
+  node whose check falls within another node's order (10 to 60 seconds)
+  orders too. The first replacement is free; each extra order counts
+  toward the 5.
+- **Renewals on a running cluster.** See [Renewals](#renewals): rare.
+- **A mixed-up key and certificate (rare, not seen).** certmagic saves the
+  key, the certificate and its metadata as three writes. If two nodes save
+  within a few tens of milliseconds, the bucket can hold one node's key
+  next to the other node's certificate. A node that loads that pair logs
+  `caching certificate` with an error and does not order a new one. If a
+  node serves no certificate for a name and its Caddy log shows that, delete
+  that name's objects from the bucket and restart Caddy on one node.
+
+No node serves a wrong certificate because of an extra order, and no key
+leaves the bucket. A single node is not affected: one Caddy runs one order
+per name at a time, and local file storage has a real lock. Custom-domain
+certificates have the same gap on the nodes that serve custom domains.
 
 ### Toggling the feature on a live cluster
 

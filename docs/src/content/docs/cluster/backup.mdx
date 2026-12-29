@@ -127,7 +127,14 @@ systemctl list-timers sandboxd-healthcheck.timer
 
 `--rejoin` moves the node's old cluster records aside, and starts `sandboxd`. The node then joins the recovered cluster as a new voter. Only if that worked, the rest of the line turns `sandboxd` and its health timer back on, and starts the timer's cycle. The last line must show a time under `NEXT`. Wait until `aerolvm get nodes` shows it `Ready` before the next one.
 
-If the node is the seed (the one where you ran `init`), `--rejoin` refuses, and `sandboxd` and its health timer stay off. Join it again from nothing, before any other survivor; the [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/lost-quorum-recovery.md#rejoin-other-nodes) shows how.
+If the node is the seed (the one where you ran `init`), bring it back first, before any other survivor. On the seed, `--rejoin` also needs `--peers` with the gossip address of the node that leads now. Step 2 printed it, as `--peers <address>:7001`:
+
+```bash title="On the seed"
+sudo sandboxd recover-quorum --rejoin --peers <leader address>:7001 --start && sudo systemctl enable --now sandboxd sandboxd-healthcheck.timer && sudo systemctl start sandboxd-healthcheck.service
+systemctl list-timers sandboxd-healthcheck.timer
+```
+
+`--peers` turns the seed setting off in `/etc/sandboxd/cluster.env` and names the leader there, so the seed joins like the others. Without `--peers`, `--rejoin` refuses on the seed and changes nothing, and `sandboxd` and its health timer stay off. The [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/lost-quorum-recovery.md#rejoin-other-nodes) has the details.
 
 ### Step 4: Replace the dead nodes
 

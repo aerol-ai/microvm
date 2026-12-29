@@ -302,6 +302,10 @@ type Service struct {
 	moveAuditPinsWaiting    atomic.Int64
 	moveAuditPinHold        atomic.Int64
 	moveAuditPinStallRecent atomic.Uint32
+	// testPinClock replaces the wall clock that handoff pins read (their
+	// lock wait, budget and hold) and that a regular ship times itself by
+	// (pinClockFor). Nil in production.
+	testPinClock pinClock
 	// carriedFrom remembers what AuditCarriedFrom read, per sandbox
 	// lifetime (audit_move_carry.go).
 	carriedFromMu        sync.Mutex
@@ -967,6 +971,10 @@ type Service struct {
 	// as applyHTTPPortRoute does with httpRouteLocks, so the last write
 	// always matches the fence. Innermost: taken after customDomainRouteLocks.
 	rootRouteLocks keyedLocks[string]
+	// customDomainCerts is the custom-domain certificate sweep's work: the
+	// names the TLS ask allowed an attempt, and detached names whose
+	// certificate to delete (custom_domain_certs.go).
+	customDomainCerts customDomainCertWork
 	// l4RouteLocks is the same rule for a TCP or TLS exposure's route.
 	l4RouteLocks   keyedLocks[portLockKey]
 	allowlistLocks keyedLocks[string]
@@ -5525,6 +5533,13 @@ func (s *Service) destroySandboxLocked(ctx context.Context, id string) error {
 		return nil
 	}
 	s.finishSandboxVolumeDeletes(ctx, id, dwsVolumes)
+	// The row delete took the domain rows with it (ON DELETE CASCADE);
+	// their certificates go from the edge's storage too (#127). Only on a
+	// destroy: a stale copy's teardown (destroyStaleLocalSandbox) or a
+	// reap leaves the domains to the sandbox's other or next home.
+	for _, cd := range sandbox.CustomDomains {
+		s.queueCustomDomainCertDelete(cd.Hostname)
+	}
 	if s.testAfterStoreDeleteOnDestroy != nil {
 		s.testAfterStoreDeleteOnDestroy()
 	}
@@ -6880,12 +6895,7 @@ func (s *Service) exposePortLocked(ctx context.Context, id string, port int, pro
 					return models.ExposePortResponse{}, err
 				}
 				s.touchAllowedPorts(ctx, id)
-				return models.ExposePortResponse{
-					Protocol:  canonicalProto,
-					PublicURL: existing.PublicURL,
-					Host:      s.caddy.PublicHost(),
-					HostPort:  existing.HostPort,
-				}, nil
+				return s.tcpExposeAnswer(existing.PublicURL, existing.HostPort), nil
 			}
 		}
 		hostPort, publicURL, reused, err := s.allocateHostPort(ctx, id, port, now, preferredHostPort)
@@ -6914,12 +6924,7 @@ func (s *Service) exposePortLocked(ctx context.Context, id string, port int, pro
 			return models.ExposePortResponse{}, err
 		}
 		s.touchAllowedPorts(ctx, id)
-		return models.ExposePortResponse{
-			Protocol:  canonicalProto,
-			PublicURL: publicURL,
-			Host:      s.caddy.PublicHost(),
-			HostPort:  hostPort,
-		}, nil
+		return s.tcpExposeAnswer(publicURL, hostPort), nil
 
 	case models.ExposedPortProtocolTLS:
 		sniHost := s.caddy.SNIHost(id, port)
@@ -9788,7 +9793,7 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	audit := s.shouldRunClusterIngressFullGC()
 	if viewHash == s.ingressLastHash.Load() && viewHash != 0 && !audit {
 		s.noteIngressViewResets(viewResets)
-		recordIngressReconcile(reconcileSkipped, time.Since(start), routeCounts, max(maxVersion, seen))
+		recordIngressReconcile(reconcileSkipped, time.Since(start), routeCounts, viewInstalledVersion(maxVersion, seen))
 		SetIngressRouteLag(c.PlacementVersion())
 		return nil
 	}
@@ -9819,7 +9824,7 @@ func (s *Service) ReconcileClusterIngress(ctx context.Context) error {
 	if firstErr == nil {
 		s.ingressLastHash.Store(viewHash)
 		s.noteIngressViewResets(viewResets)
-		recordIngressReconcile(reconcileApplied, time.Since(start), routeCounts, max(maxVersion, seen))
+		recordIngressReconcile(reconcileApplied, time.Since(start), routeCounts, viewInstalledVersion(maxVersion, seen))
 	} else {
 		s.ingressLastHash.Store(0)
 		if audit {

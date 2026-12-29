@@ -60,7 +60,10 @@ import (
 // here or on a local decision, never on the cell's word that the copy is
 // gone; the admin's keep answers lifetime_deleted, and the admin's delete
 // destroys the copy, after which the record's wait for this node ends on
-// the next confirm pass (delete_proof_confirm.go).
+// the next confirm pass (delete_proof_confirm.go). The pass does act on
+// that record in one way (#2272): it stops the copy and keeps its disk,
+// so a deleted sandbox does not run on with its credentials and its
+// network while it waits for the admin (unproven_hold_stop.go).
 
 // unprovenRecheckBatch is the most ids one hint read asks for: the
 // by-ids route's batch, as the release pass reads it. A var for tests.
@@ -96,9 +99,10 @@ func (s *Service) recheckUnprovenHolds(ctx context.Context) {
 		return h.Reason != store.RestoreHoldUnproven || h.GenerationTo != gen
 	})
 	self := c.SelfNodeID()
-	closed := 0
+	closed, stopped := 0, 0
 	defer func() {
-		if closed > 0 {
+		// A stop changes the list too: the copy no longer runs.
+		if closed > 0 || stopped > 0 {
 			s.publishRestoreHolds(ctx)
 		}
 	}()
@@ -117,37 +121,46 @@ func (s *Service) recheckUnprovenHolds(ctx context.Context) {
 			s.noteUnprovenRecheckFailure(errors.New("the placement read failed"))
 			return
 		}
-		var asked []store.RestoreHold
+		var asked, rest []store.RestoreHold
 		for _, h := range batch {
 			if p, found := hint[h.SandboxID]; found && placesCopy(p, self, h.IncarnationID) {
 				asked = append(asked, h)
+			} else {
+				rest = append(rest, h)
 			}
 		}
-		if len(asked) == 0 {
-			continue
-		}
-		strict, err := strictHoldPlacements(ctx, c, asked)
-		if err != nil {
-			// A refused strict read ends the pass and closes nothing: the
-			// next batch would meet the same answer.
-			s.noteUnprovenRecheckFailure(err)
-			return
-		}
-		for _, h := range asked {
-			p, found := strict[h.SandboxID]
-			if !found {
-				continue
-			}
-			done, err := s.closePlacedUnprovenHold(ctx, gen, h, p)
+		if len(asked) > 0 {
+			strict, err := strictHoldPlacements(ctx, c, asked)
 			if err != nil {
-				// A failed read of the hold or the row ends the pass: the
-				// next one would meet the same store.
+				// A refused strict read ends the pass and closes nothing: the
+				// next batch would meet the same answer.
 				s.noteUnprovenRecheckFailure(err)
 				return
 			}
-			if done {
-				closed++
+			for _, h := range asked {
+				p, found := strict[h.SandboxID]
+				if !found {
+					continue
+				}
+				done, err := s.closePlacedUnprovenHold(ctx, gen, h, p)
+				if err != nil {
+					// A failed read of the hold or the row ends the pass: the
+					// next one would meet the same store.
+					s.noteUnprovenRecheckFailure(err)
+					return
+				}
+				if done {
+					closed++
+				}
 			}
+		}
+		// The rest: a copy the cell does not place here may be one whose
+		// lifetime it deleted, which is stopped (unproven_hold_stop.go).
+		n, err := s.stopDeletedUnprovenCopies(ctx, c, gen, rest)
+		stopped += n
+		if err != nil {
+			s.noteUnprovenRecheckFailure(err)
+			return
 		}
 	}
 }

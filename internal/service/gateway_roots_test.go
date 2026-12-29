@@ -67,6 +67,9 @@ type rootConfigMap struct {
 	// immutable is the API server's immutable mark: every update answers
 	// 422, and the gateways cannot take it off.
 	immutable bool
+	// denyGet and denyUpdate answer 403 to that verb: someone took the
+	// gateways' right away (#2440).
+	denyGet, denyUpdate bool
 }
 
 func newRootConfigMap(t *testing.T, ns string) *rootConfigMap {
@@ -105,6 +108,8 @@ func (f *rootConfigMap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case f.down:
 		http.Error(w, "down", http.StatusServiceUnavailable)
+	case r.Method == http.MethodGet && f.denyGet, r.Method == http.MethodPut && f.denyUpdate:
+		http.Error(w, `{"kind":"Status","code":403,"reason":"Forbidden"}`, http.StatusForbidden)
 	case r.Method == http.MethodGet:
 		_ = json.NewEncoder(w).Encode(obj())
 	case r.Method == http.MethodPut && f.immutable:
@@ -457,6 +462,112 @@ func TestForeignRootMapReported(t *testing.T) {
 	if v := mapCount(gatewayRootsGauge, "foreign"); v != 0 || mapCount(gatewayRootChanges, "replaced") != replaced+1 {
 		t.Fatalf("foreign = %d after the write, replaced %d", v, mapCount(gatewayRootChanges, "replaced")-replaced)
 	}
+}
+
+// #2440: someone with RBAC admin rights takes the gateways' get on a root
+// ConfigMap. The publish then fails on every pass, the read that fails
+// keeps the last foreign verdict, and before this only a Warn line said
+// so. aerolvm_gateway_roots{key="denied"} counts the ConfigMaps whose last
+// publish the API server refused, keeps its verdict through an error that
+// says nothing about the right, and drops once a publish gets through.
+func TestRootPublishDeniedReported(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	var logs bytes.Buffer
+	gw.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	ctx := context.Background()
+	denied := func(want int64, when string) {
+		t.Helper()
+		if v := mapCount(gatewayRootsGauge, "denied"); v != want {
+			t.Fatalf("denied = %d %s, want %d", v, when, want)
+		}
+	}
+	gw.gatewaySigningPass(ctx)
+	denied(0, "on a clean install")
+	// The API server down says nothing about the right: no refusal counted.
+	rc.workerRoots.set(func(f *rootConfigMap) { f.down = true })
+	gw.gatewaySigningPass(ctx)
+	denied(0, "with the API server down on a clean install")
+	rc.workerRoots.set(func(f *rootConfigMap) { f.down = false })
+
+	rc.workerRoots.set(func(f *rootConfigMap) { f.denyGet = true })
+	gw.gatewaySigningPass(ctx)
+	denied(1, "with the get taken in the workers' namespace")
+	if !strings.Contains(logs.String(), "not allowed to use the root ConfigMap") {
+		t.Fatalf("the log does not say the publish was refused:\n%s", logs.String())
+	}
+	gw.gatewaySigningPass(ctx)
+	denied(1, "on the next pass")
+	// Nor does it take a refusal back: the verdict stands.
+	rc.workerRoots.set(func(f *rootConfigMap) { f.down = true })
+	gw.gatewaySigningPass(ctx)
+	denied(1, "with the API server down")
+	rc.workerRoots.set(func(f *rootConfigMap) { f.down = false })
+	rc.roots.set(func(f *rootConfigMap) { f.denyGet = true })
+	gw.gatewaySigningPass(ctx)
+	denied(2, "with the get taken in both namespaces")
+	// The Role put back: the next pass gets through, and the gauge drops.
+	for _, f := range []*rootConfigMap{rc.roots, rc.workerRoots} {
+		f.set(func(f *rootConfigMap) { f.denyGet = false })
+	}
+	gw.gatewaySigningPass(ctx)
+	denied(0, "with the Role put back")
+
+	// The update taken alone: a ConfigMap that holds the root needs no
+	// write, so nothing is refused. A root someone else then writes is
+	// refused on the write back, and both gauges show it.
+	rc.workerRoots.set(func(f *rootConfigMap) { f.denyUpdate = true })
+	gw.gatewaySigningPass(ctx)
+	denied(0, "with only the update taken and the root in place")
+	root := rc.cellRoot().Public().(ed25519.PublicKey)
+	other := testRoot(newTestCipher(t)).Public().(ed25519.PublicKey)
+	rc.workerRoots.set(func(f *rootConfigMap) {
+		f.value = gatewaysigner.FormatRoots([]ed25519.PublicKey{root, other})
+		f.version++
+	})
+	gw.gatewaySigningPass(ctx)
+	denied(1, "with a foreign root it may not write back")
+	if v := mapCount(gatewayRootsGauge, "foreign"); v != 1 {
+		t.Fatalf("foreign = %d with a foreign root it may not write back", v)
+	}
+}
+
+// #2459: aerolvm_token_record_gate says what a remote data node's token
+// record gate can check now, with no caller: no approval key and no
+// revoked list before its mount holds the root, both once a read under
+// the root brought them, the keys gone (and back) when the root they came
+// under leaves the mount, and the revoked list kept through that, as the
+// gate keeps it.
+func TestTokenRecordGateGauge(t *testing.T) {
+	rc := newRemoteCell(t)
+	gw := rc.gateway("gw-1")
+	rc.st.setGateways(gw)
+	rc.workerRoots.set(func(f *rootConfigMap) { f.lag = true }) // the kubelet has not refreshed the worker's mount
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	gate := func(keys, list int64, when string) {
+		t.Helper()
+		rc.worker.gatewayKeysPass(ctx)
+		if k, l := mapCount(tokenRecordGate, "approval_keys"), mapCount(tokenRecordGate, "revoked_list"); k != keys || l != list {
+			t.Fatalf("%s: approval_keys %d, revoked_list %d; want %d, %d", when, k, l, keys, list)
+		}
+	}
+	gate(0, 0, "before the worker's mount holds the root")
+	rc.workerRoots.sync()
+	gate(1, 1, "once the mount holds the root")
+	root := rc.cellRoot().Public().(ed25519.PublicKey)
+	other := testRoot(newTestCipher(t)).Public().(ed25519.PublicKey)
+	rc.workerRoots.set(func(f *rootConfigMap) {
+		f.value = gatewaysigner.FormatRoots([]ed25519.PublicKey{other})
+		f.syncLocked()
+	})
+	gate(0, 1, "with the gateways' root gone from the mount")
+	rc.workerRoots.set(func(f *rootConfigMap) {
+		f.value = gatewaysigner.FormatRoots([]ed25519.PublicKey{root})
+		f.syncLocked()
+	})
+	gate(1, 1, "with the root back")
 }
 
 // #2004 review: a gateway whose Secret read fails signs on with the state

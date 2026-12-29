@@ -512,7 +512,11 @@ func newHostCalls(cfg Config, opts Options, locks *keyedLocks, log *slog.Logger)
 		h.launcher[rootpolicy.HostWasmResident] = newWasmHosts(w, rootpolicy.HostWasmResident, h.fence, cfg.Hosts.LogPath)
 	}
 	if fc := cfg.Hosts.Firecracker; fc != nil {
-		h.launcher[rootpolicy.HostFirecracker] = newFirecrackerHosts(fc, cfg.Hosts.LogPath, cfg.SocketGID)
+		fh := newFirecrackerHosts(fc, cfg.Hosts.LogPath, cfg.SocketGID)
+		if log != nil {
+			fh.logger = log
+		}
+		h.launcher[rootpolicy.HostFirecracker] = fh
 	}
 	for kind, l := range opts.hostLaunchers {
 		h.launcher[kind] = l

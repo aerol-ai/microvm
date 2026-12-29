@@ -81,33 +81,21 @@ itself.
 
    The operator restarts that server's pod with its disk but without
    sandboxd.
-2. In one server pod, run the recovery. Follow
-   [lost-quorum-recovery.md](lost-quorum-recovery.md) for which server to
-   pick and what the command does, with one rule first: if the seed server
-   is left, recover on the seed, even when another server has newer Raft
-   state. This has a cost: writes that only the newer server had are lost.
-   The seed's `cluster.env` sets `SB_CLUSTER_BOOTSTRAP=true` and names no
-   peers, so `recover-quorum --rejoin` refuses on it, and a pod has no
-   tested way yet to join it again (issue #2469). Left in maintenance mode
-   instead, it stops the operator from replacing the lost servers.
-
-   The seed is usually server 0 (`<cluster>-server-0`), but check its file.
-   If server 0 lost its disk after the cell started, the operator made it
-   again with a join, and then no server is the seed. Only the seed prints
-   `SB_CLUSTER_BOOTSTRAP=true`:
-
-   ```bash
-   kubectl -n <namespace> exec <server pod> -- grep SB_CLUSTER_BOOTSTRAP /etc/sandboxd/cluster.env
-   ```
-
-   With no seed left, recover on the server with the newest Raft state.
+2. In one server pod, run the recovery. Pick the server with the newest
+   Raft state, as
+   [lost-quorum-recovery.md](lost-quorum-recovery.md#pick-the-recovery-node)
+   shows; that page also says what the command does. The seed server is no
+   exception: it can rejoin like any other server (step 4).
 
    ```bash
    kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum
    ```
 
    Do not add `--start`. In a pod, maintenance mode starts sandboxd, so
-   the command refuses `--start` before it changes anything.
+   the command refuses `--start` before it changes anything. The steps it
+   prints for the other servers name this server's gossip address in
+   `--peers`: its stable name and port, like
+   `<cluster>-server-1.<cluster>-servers.<namespace>.svc:7001`.
 
 3. Take only that server out of maintenance mode. sandboxd starts, applies
    `peers.json` and leads alone:
@@ -122,19 +110,25 @@ itself.
    servers as voters.
 
    ```bash
-   kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum --rejoin
+   kubectl -n <namespace> exec -it <server pod> -- sandboxd recover-quorum --rejoin --peers <leader>.<cluster>-servers.<namespace>.svc:7001
    kubectl annotate aerolnode <server> aerolvm.io/maintenance-
    ```
 
+   `--peers` names the server that leads now. `--rejoin` writes it into
+   the server's `cluster.env` as `SB_BOOTSTRAP_PEERS`, so the server finds
+   the cell through gossip. Give it on every server: the peers a server
+   got when it joined are pod IPs, and a pod gets a new IP when it
+   restarts.
+
+   On the seed, `--rejoin` also sets `SB_CLUSTER_BOOTSTRAP=false`. The seed
+   is the server whose `cluster.env` has `SB_CLUSTER_BOOTSTRAP=true`,
+   usually server 0. Without `--peers`, the seed's `--rejoin` refuses and
+   changes nothing. With its Raft log moved aside and that flag still on,
+   it would start a second cell. Do not run `recover-quorum` without
+   `--rejoin` on the seed either: that also makes a second cell.
+
    Before the next server, wait until, in `aerolvm describe node <server>`,
    Status shows Ready and `Voter: true`.
-
-   If another server already leads and the seed is still left, the seed's
-   `--rejoin` refuses. Do not recover it as well: that makes a second
-   cell. Leave it in maintenance mode until issue #2469 gives it a way
-   back. The operator replaces no lost server until it leaves. Out of
-   maintenance mode, sandboxd would start on its old Raft log, and a new
-   server could vote it in as a second leader.
 
 5. Check that a leader is back with `aerolvm cluster-info`. The operator
    then starts new servers in place of the lost ones.
@@ -339,7 +333,9 @@ anyway.
   sees alive while it still owns sandboxes. Once a server has seen it alive,
   a server that sees it dead does not end the wait either, until 10 minutes
   past the deadline, or 10 minutes after this disagreement began if that
-  is later. Check the network between the leader and the worker.
+  is later. A `NotDrained` refusal in between does not end the wait: the
+  condition `GossipViewsDisagreed` keeps when this disagreement began.
+  Check the network between the leader and the worker.
   The wait ends when the leader's failover has moved its sandboxes.
   A worker removed with `aerolvm delete node` does not wait for either:
   the delete already handed its sandboxes to other workers, so it goes in
@@ -524,6 +520,13 @@ writes the newer fields. The events are in the `default` namespace (the
 only one Kubernetes takes an event about a CRD in), and last about an hour:
 `kubectl get events -n default --field-selector reason=CRDKept`, or
 `kubectl describe crd aerolnodes.aerolvm.io`.
+The hook also marks the kept CRD, and the mark stays after the event is
+gone: `aerolvm.io/kept-over` names the older chart's release (`none` when
+its copy names none), and `aerolvm.io/kept-over-at` says when. Each keep
+writes it again; a newer chart's hook leaves it. So it names the last keep:
+`kubectl get crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io -o custom-columns=NAME:.metadata.name,RELEASE:.metadata.annotations.aerolvm\.io/release,KEPT-OVER:.metadata.annotations.aerolvm\.io/kept-over,AT:.metadata.annotations.aerolvm\.io/kept-over-at`.
+Once every install runs the CRDs' release, you can take the mark off:
+`kubectl annotate crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io aerolvm.io/kept-over- aerolvm.io/kept-over-at-`.
 
 ## AerolVMHeadroomLow
 
@@ -1375,6 +1378,42 @@ gateway only, follow
 on workers only, their gateways are the place to look: a worker reaches
 the cell through them.
 
+## SandboxdCutoffTombstoneFilterFilling
+
+*Cut-off creates. The window opens only in a cell with a cut-off grant
+(set by Aerol's fleet manager), when a gateway that holds a share is cut
+off from the cell. Without a grant this alert never fires.*
+
+**What it means.** While the cell's cut-off window is open, every
+sandbox delete is written down, so a copy of that sandbox made while the
+link was cut does not come back when its gateway reconnects. The first
+250,000 deletes are kept exactly. The rest go into a fixed-size filter
+(8 MiB). The filter never grows, so the longer the window stays open,
+the more ids it matches by mistake. This alert fires when 1 in 100 ids
+the cell never deleted would match. Each such match holds one cut-off
+copy for an admin instead of letting it register. Nothing is lost: the
+copy keeps its disk. But the admin has more copies to look at.
+
+The value is the same on every server of the cell, so you get one alert
+per cell.
+
+**What to do.**
+
+1. Run `aerolvm create-control`. Its `cut-off shares` line says how many
+   shares are out, how many expired with their spend unknown, and how
+   many cut-off creates are not settled yet. Its `cut-off window` line
+   says how many deletes the window holds.
+2. The window closes, and the filter empties, only when nothing is
+   unsettled and no spend is unknown, and the leader has heard from the
+   gateways and workers that were cut off. So bring back the link of each
+   gateway and worker that was cut off (see
+   [AerolVMGatewayCellLinkDown](#aerolvmgatewaycelllinkdown) and
+   [SandboxdCellLinkDown](#sandboxdcelllinkdown)). Their cut-off creates
+   then register, and the counts go down.
+3. If every link is back and the window stays open, keep the
+   `aerolvm create-control` output for the incident. Each copy the
+   filter held by mistake still waits for an admin, with its disk.
+
 ## AerolVMSubCAExpiresSoon
 
 *BYOC with an external CA (`cluster.orchestrator.remote` or
@@ -1816,6 +1855,21 @@ runbook: [Gateway root changed](secrets-and-audit.md#gateway-root-changed).
 server's audit log for writes to the ConfigMap in the gateways' and the
 workers' namespaces.
 
+## SandboxdGatewayRootPublishDenied
+
+**What it means.** For 10 minutes the API server has refused a signer
+gateway's publish of its root to a root ConfigMap
+(`<cluster.name>-gateway-root`): the gateways' service account may no
+longer read it, or update it when it needs a write. Nodes keep the root
+they mount, but the gateways no longer check that ConfigMap. This alert is
+the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps
+that name and its runbook:
+[Gateway root publish denied](secrets-and-audit.md#gateway-root-publish-denied).
+
+**Check.** In the gateways' namespace and the workers', run
+`kubectl -n <namespace> auth can-i get configmap/<cluster.name>-gateway-root --as system:serviceaccount:<release namespace>:<cluster.name>-gateway`,
+and the same with `update`. Both must say `yes`.
+
 ## SandboxdGatewayRootMissing
 
 **What it means.** A gateway or worker of a remote cell has had no gateway
@@ -1854,6 +1908,22 @@ so it keeps that name and its runbook:
 
 **Check.** Check that a gateway pod's signer is ready
 (`SandboxdGatewaySignerNotReady`) and that the pod reaches the gateway pods.
+
+## SandboxdTokenRecordGateNotReady
+
+**What it means.** A gateway or worker of a remote cell pins the gateways'
+root, but for 10 minutes it has held no live approval key, or no signed
+revoked-token list, from the gateways' key feed. API tokens get 503 on
+that pod, whether or not anyone calls: this alert reads the gate's own
+gauge, `aerolvm_token_record_gate`, so it does not wait for refusals to
+count. This is an outage of the key feed, not a security incident. This
+alert is the same rule as in `setup/prometheus/sandboxd-alerts.yml`, so it
+keeps that name and its runbook:
+[Token record gate not ready](secrets-and-audit.md#token-record-gate-not-ready).
+
+**Check.** As for `SandboxdTokenRecordsUnchecked`: a gateway pod's signer
+must be ready, and the pod must reach the gateways over the cluster
+network.
 
 ## SandboxdSandboxTokensUnchecked
 
@@ -2175,6 +2245,7 @@ item 8):
 | `AerolVMCellUnreachable` | No gateway has reached the control cell for 5 minutes. | [Entry](#aerolvmcellunreachable) |
 | `AerolVMGatewayCellLinkDown` | One gateway has not reached the cell for 5 minutes, while other gateways have. | [Entry](#aerolvmgatewaycelllinkdown) |
 | `SandboxdCellLinkDown` | One node's link to the cell has been down for 5 minutes (setup rules). | [Entry](#sandboxdcelllinkdown) |
+| `SandboxdCutoffTombstoneFilterFilling` | The cut-off window's delete filter now holds 1 in 100 cut-off copies by mistake. It fires where the cell's servers are scraped. It needs a cut-off grant. | [Entry](#sandboxdcutofftombstonefilterfilling) |
 | `SandboxdClusterBrakeHeld` | The cell's leader holds the failover of nodes it cannot call dead. It fires where the cell's servers are scraped. | [Entry](#sandboxdclusterbrakeheld) |
 | `AerolVMClusterCAExpiring` | The CA the nodes trust expires within 30 days. | [Entry](#aerolvmclustercaexpiring) |
 | `SandboxdClusterCertExpiring` | The same, or a node's own certificate within 14 days (setup rules). | [secrets-and-audit.md](secrets-and-audit.md#alerts) |
@@ -2436,8 +2507,13 @@ The plan lists these alerts too. They wait on a metric or on a later phase:
   built yet.
 - **A version pin within 14 days of its end** (BYOC Phase 7 item 1): not
   built yet.
-- **The link's round trip** (issue #2050): no metric yet. The link panels
-  on the D12 dashboard show redials and "not leader" answers.
+- **The link's round trip** (issue #2050): the metric is there
+  (`aerolvm_cluster_link_rtt_seconds`, one value per server on each
+  gateway, and the "Link round trip" panel on the D12 dashboard), but no
+  alert yet. A good limit depends on how far the gateways are from the
+  cell, so watch it for a while first. A value that climbs while the link
+  stays up is a slow link; a value that goes away is a gateway with no
+  session to that server.
 
 - **Raft leader changes above normal.** sandboxd has no leader-change
   counter yet. Until then, [AerolVMNodeLost](#aerolvmnodelost) and the Raft

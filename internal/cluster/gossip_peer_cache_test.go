@@ -428,9 +428,13 @@ func TestRememberLivePeersWritesServersAndMembersApart(t *testing.T) {
 	(&gossipNode{}).rememberLivePeers([]*memberlist.Node{srv})
 }
 
-func TestSyncRememberedPeersDialsOnlyPeersItCannotSee(t *testing.T) {
+// Servers are dialled only when hidden; members always (#2557): a member
+// this node can see may have been named by a server that restarted too and
+// had not synced yet, so only a push/pull with it hands over all it knows.
+func TestSyncRememberedPeersDialsHiddenServersAndEveryMember(t *testing.T) {
 	visible := &memberlist.Node{Name: "srv1", Addr: net.ParseIP("10.0.0.2"), Port: 7001, State: memberlist.StateAlive, Meta: encodedMeta(t, "srv1", "server")}
 	suspect := &memberlist.Node{Name: "srv2", Addr: net.ParseIP("10.0.0.3"), Port: 7001, State: memberlist.StateSuspect, Meta: encodedMeta(t, "srv2", "server")}
+	visibleWorker := &memberlist.Node{Name: "wkr4", Addr: net.ParseIP("10.0.0.4"), Port: 7001, State: memberlist.StateAlive, Meta: encodedMeta(t, "wkr4", "worker")}
 	cases := []struct {
 		name             string
 		servers, members []string
@@ -438,7 +442,8 @@ func TestSyncRememberedPeersDialsOnlyPeersItCannotSee(t *testing.T) {
 		want             []string
 	}{
 		{"nothing remembered", nil, nil, nil, nil},
-		{"every remembered peer already visible", []string{"10.0.0.2:7001"}, nil, nil, nil},
+		{"every remembered server already visible", []string{"10.0.0.2:7001"}, nil, nil, nil},
+		{"a visible member is still dialled", []string{"10.0.0.2:7001"}, []string{"10.0.0.4:7001"}, nil, []string{"10.0.0.4:7001"}},
 		{"dials hidden servers and members, never self", []string{"10.0.0.1:7001", "10.0.0.2:7001", "10.0.0.3:7001"}, []string{"10.0.0.4:7001", "10.0.0.5:7001"}, nil,
 			[]string{"10.0.0.3:7001", "10.0.0.4:7001", "10.0.0.5:7001"}},
 		{"a failed dial is only logged", nil, []string{"10.0.0.4:7001"}, fmt.Errorf("connection refused"), []string{"10.0.0.4:7001"}},
@@ -456,6 +461,7 @@ func TestSyncRememberedPeersDialsOnlyPeersItCannotSee(t *testing.T) {
 			table := newGossipNodeTable()
 			table.put(visible)
 			table.put(suspect)
+			table.put(visibleWorker)
 			gn := &gossipNode{
 				joinBootstrapPeers: func(peers []string) (int, error) {
 					dialled = append(dialled, peers...)

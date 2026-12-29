@@ -30,6 +30,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -139,6 +140,8 @@ func TestACME_FirstIssueAndS3Reuse(t *testing.T) {
 	if n := pebbleIssuanceCount(pebble); n != 1 {
 		t.Fatalf("after first hit: issuance count = %d, want 1\npebble logs:\n%s", n, pebble.LogTail(400))
 	}
+	// #132: the API says ready within 30s of the issuance.
+	waitCustomDomainStatus(t, h, e2eHostname, models.CustomDomainReady, 30*time.Second)
 
 	if got := mustGet(t, client, "https://"+e2eHostname+"/").StatusCode; got != http.StatusOK {
 		t.Fatalf("second hit: status = %d, want 200", got)
@@ -160,6 +163,94 @@ func TestACME_FirstIssueAndS3Reuse(t *testing.T) {
 	}
 	if n := pebbleIssuanceCount(pebble); n != 1 {
 		t.Fatalf("after failover: issuance count = %d, want 1 — S3 cert should have been reused", n)
+	}
+
+	// Phase 3 — #127: a detach deletes the certificate from the bucket
+	// within seconds.
+	if keys := certKeysFor(t, ls, e2eHostname); len(keys) == 0 {
+		t.Fatal("no certificate in the bucket before the detach (harness broken)")
+	}
+	if err := h.svc.RemoveCustomDomain(context.Background(), e2eSandboxID, e2eHostname); err != nil {
+		t.Fatalf("RemoveCustomDomain: %v", err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for keys := certKeysFor(t, ls, e2eHostname); len(keys) != 0; keys = certKeysFor(t, ls, e2eHostname) {
+		if time.Now().After(deadline) {
+			t.Fatalf("30s after the detach the bucket still holds %v", keys)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	// Phase 4 — #132: an issuance that fails (the CA is gone) is failed,
+	// with Caddy's reason. On caddy2, where the rewire installed the event
+	// subscription before the policy (Caddy keeps it in memory only).
+	const failHost = "fail.example.test"
+	h.svc.SetDNSResolver(ownershipTXT{value: models.CustomDomainTXTValue(h.cfg.CustomDomainVerifyValuePrefix, "", failHost)})
+	if err := h.svc.AddCustomDomain(context.Background(), e2eSandboxID, failHost, 0); err != nil {
+		t.Fatalf("AddCustomDomain %s: %v", failHost, err)
+	}
+	pebble.Stop()
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", "127.0.0.1:"+caddy2.HostPort("443/tcp"),
+		&tls.Config{ServerName: failHost, InsecureSkipVerify: true})
+	if err == nil {
+		conn.Close()
+		t.Fatalf("a handshake for %s succeeded with the CA gone", failHost)
+	}
+	waitCustomDomainStatus(t, h, failHost, models.CustomDomainFailed, 3*time.Minute)
+	domains, _ := h.svc.ListCustomDomains(context.Background(), e2eSandboxID)
+	for _, d := range domains {
+		if d.Hostname == failHost && d.LastError == "" {
+			t.Fatalf("%s failed with no last_error", failHost)
+		}
+		t.Logf("%s: %s %q", d.Hostname, d.Status, d.LastError)
+	}
+}
+
+// certKeysFor lists the bucket's certificate, key and metadata objects for
+// host (localstack takes an unsigned list).
+func certKeysFor(t testing.TB, ls *dockerfx.Container, host string) []string {
+	t.Helper()
+	resp, err := http.Get("http://127.0.0.1:" + ls.HostPort("4566/tcp") + "/" + e2eS3Bucket + "?list-type=2")
+	if err != nil {
+		t.Fatalf("list bucket: %v", err)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Contents []struct {
+			Key string `xml:"Key"`
+		} `xml:"Contents"`
+	}
+	if err := xml.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("list bucket: %v", err)
+	}
+	var keys []string
+	for _, c := range out.Contents {
+		if strings.Contains(c.Key, "/"+host+"/") {
+			keys = append(keys, c.Key)
+		}
+	}
+	return keys
+}
+
+// waitCustomDomainStatus polls the API's view of hostname until it reads
+// want.
+func waitCustomDomainStatus(t testing.TB, h *e2eHarness, hostname string, want models.CustomDomainStatus, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		domains, err := h.svc.ListCustomDomains(context.Background(), e2eSandboxID)
+		if err != nil {
+			t.Fatalf("ListCustomDomains: %v", err)
+		}
+		for _, d := range domains {
+			if d.Hostname == hostname && d.Status == want {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: status after %s = %+v, want %q", hostname, within, domains, want)
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
 }
 
@@ -527,8 +618,13 @@ func startInProcessSandboxd(t testing.TB, caddyCont *dockerfx.Container, toolbox
 		NegCacheTTL: 60 * time.Second,
 		NegCacheCap: 10000,
 		Logger:      logger,
+		Tracker:     svc.CustomDomainIssuanceObserver(),
 	})
 	svc.AttachCustomDomainCacheEvicter(askHandler)
+	// The status sweep (#132), as the daemon starts it.
+	sweepCtx, stopSweep := context.WithCancel(context.Background())
+	t.Cleanup(stopSweep)
+	svc.StartCustomDomainCertSweep(sweepCtx)
 
 	mux := http.NewServeMux()
 	ingressproxy.RegisterTLSAsk(mux, askHandler)
@@ -551,6 +647,10 @@ func startInProcessSandboxd(t testing.TB, caddyCont *dockerfx.Container, toolbox
 
 	askURL := fmt.Sprintf("http://host.docker.internal:%d%s",
 		ln.Addr().(*net.TCPAddr).Port, ingressproxy.TLSAskPath)
+	// As boot does: the event subscription before the policy. Installed
+	// later, by the sweep, its config write would reload Caddy in the
+	// middle of the first issuance.
+	svc.EnsureCustomDomainCertEvents(context.Background())
 	if err := caddyClient.EnsureOnDemandTLS(context.Background(), askURL,
 		cfg.TLSOnDemandBurst, cfg.TLSOnDemandInterval); err != nil {
 		t.Fatalf("EnsureOnDemandTLS: %v", err)
@@ -567,7 +667,8 @@ func startInProcessSandboxd(t testing.TB, caddyCont *dockerfx.Container, toolbox
 }
 
 // rewireSandboxdAt repoints the Service at a fresh Caddy container (the
-// failover instance) and re-installs the on-demand TLS policy on it. The
+// failover instance) and installs the certificate event subscription and
+// the on-demand TLS policy on it, as a daemon boot does. The
 // in-process ask handler keeps serving on the same loopback port.
 func rewireSandboxdAt(t testing.TB, h *e2eHarness, caddyCont *dockerfx.Container) {
 	t.Helper()
@@ -580,6 +681,9 @@ func rewireSandboxdAt(t testing.TB, h *e2eHarness, caddyCont *dockerfx.Container
 
 	askURL := fmt.Sprintf("http://host.docker.internal:%d%s",
 		h.ingressLn.Addr().(*net.TCPAddr).Port, ingressproxy.TLSAskPath)
+	// A new Caddy holds no event subscription: install it first, as a
+	// daemon boot does.
+	h.svc.EnsureCustomDomainCertEvents(context.Background())
 	if err := newClient.EnsureOnDemandTLS(context.Background(), askURL,
 		newCfg.TLSOnDemandBurst, newCfg.TLSOnDemandInterval); err != nil {
 		t.Fatalf("rewire EnsureOnDemandTLS: %v", err)

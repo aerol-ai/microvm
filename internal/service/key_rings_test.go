@@ -389,6 +389,12 @@ func TestKeyRingsOpenSingleRingRows(t *testing.T) {
 			cfg := tc.cfg
 			cfg.DBPath = filepath.Join(dir, "state.db")
 			s := New(cfg, nil, st, nil, nil, nil, cipher, nil, nil)
+			// New starts the audit sink in dir/audit. Its writer keeps
+			// running until closed, and every wake opens the flock file
+			// there with O_CREATE. Close it in the subtest's cleanup: that
+			// runs before the parent's TempDir cleanup, so no write lands
+			// inside RemoveAll ("unlinkat .../audit: directory not empty").
+			t.Cleanup(s.CloseSecretAuditSink)
 			s.AttachCluster(signing)
 			opens := func(what string, want bool, err error) {
 				t.Helper()
@@ -457,6 +463,9 @@ func TestControlNodeSealsNoData(t *testing.T) {
 	cfg := controlRingCfg()
 	cfg.DBPath = filepath.Join(dir, "state.db")
 	s := New(cfg, nil, st, nil, nil, nil, cipher, nil, nil)
+	// Registered after TempDir, so it runs first: see
+	// TestKeyRingsOpenSingleRingRows.
+	t.Cleanup(s.CloseSecretAuditSink)
 	if err := s.ConfigureSecretProvider(ctx); err != nil || s.provider() != nil {
 		t.Fatalf("control node provider = %v, %v", s.provider(), err)
 	}

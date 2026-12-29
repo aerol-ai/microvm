@@ -79,6 +79,24 @@ func TestExitStatusOf(t *testing.T) {
 	}
 }
 
+// TestWorkerExitStatusString: ErrWorkerKeepsEnding's message says how the
+// last worker ended, so each kind of status reads as itself.
+func TestWorkerExitStatusString(t *testing.T) {
+	for _, tc := range []struct {
+		exit workerExitStatus
+		want string
+	}{
+		{workerExitStatus{}, "an unknown exit status"},
+		{workerExitStatus{known: true, code: 3}, "exit status 3"},
+		// The signal's name differs by OS ("killed" on Linux).
+		{workerExitStatus{known: true, code: -1, signal: syscall.SIGKILL}, "signal " + syscall.SIGKILL.String()},
+	} {
+		if got := tc.exit.String(); got != tc.want {
+			t.Errorf("%+v reads %q, want %q", tc.exit, got, tc.want)
+		}
+	}
+}
+
 // endNotes collects what an end observer hears.
 type endNotes struct {
 	mu    sync.Mutex
@@ -178,13 +196,25 @@ func TestSupervisorNotesUndrainedEnds(t *testing.T) {
 		{name: "a worker that has not served yet", modes: []string{"early"}, how: "stop"},
 		{name: "a worker that ignores SIGTERM", modes: []string{"ignore"}, how: "stop", want: WorkerEndKilled},
 		{name: "a worker whose last write failed", modes: []string{"unwritten"}, how: "stop", want: WorkerEndUnwritten},
+		// #2620: Stop kills these after the grace, but the drain landed.
+		{name: "a worker that drained, then is slow to exit", modes: []string{"serve-slow-exit"}, how: "stop"},
+		{name: "a worker that says it drained, then hangs", modes: []string{"drained-hang"}, how: "stop"},
+		{name: "a worker that writes another byte, then hangs", modes: []string{"wrongbyte-hang"}, how: "stop", want: WorkerEndKilled},
+		// No drained byte: today's rules. An older worker's pipe closes
+		// after its ready byte; a worker killed in its drain never wrote
+		// the byte.
+		{name: "an older worker that outlives the grace", modes: []string{"oldpipe-hang"}, how: "stop", want: WorkerEndKilled},
+		{name: "a worker killed before its drain ends", modes: []string{"serve-slow-drain"}, how: "stop", want: WorkerEndKilled},
 		{name: "a worker that panics", modes: []string{"panic", "serve"}, how: "self", want: WorkerEndCrashed},
 		{name: "a worker the kernel kills", modes: []string{"selfkill", "serve"}, how: "self", want: WorkerEndCrashed},
 		{name: "a quarantined worker, then its Stop", modes: []string{"ignore"}, how: "quarantine", want: WorkerEndQuarantined},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sup, notes, sock := endSupervisor(t, tc.modes...)
+			// Read before the worker starts: a "self" worker ends right
+			// after it says it is ready, so its watch may count the end
+			// before endSupervisor returns.
 			before := endCount(tc.want)
+			sup, notes, sock := endSupervisor(t, tc.modes...)
 			switch tc.how {
 			case "self":
 				notes.wait(t)
@@ -415,7 +445,7 @@ func TestSupervisorKeepsAReadyByteReadLate(t *testing.T) {
 	readyEOFWait = 10 * time.Second
 	t.Cleanup(func() { readyWatcher, readyEOFWait = prevWatcher, prevWait })
 	started := make(chan *exec.Cmd, 64)
-	readyWatcher = func(r *os.File, ready chan struct{}) {
+	readyWatcher = func(r *os.File, ready chan struct{}) bool {
 		cmd := <-started
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
 			if syscall.Kill(cmd.Process.Pid, 0) == syscall.ESRCH {
@@ -424,7 +454,7 @@ func TestSupervisorKeepsAReadyByteReadLate(t *testing.T) {
 		}
 		// The watch reaps, then acts on the pipe at once: give it time to.
 		time.Sleep(50 * time.Millisecond)
-		watchReady(r, ready)
+		return watchReady(r, ready)
 	}
 	sup := NewSupervisor(func(ctx context.Context, socketPath string) (*exec.Cmd, error) {
 		cmd := exec.Command("/bin/sh", "-c", `printf x >&"$`+ReadyFDEnv+`"; exit 1`)

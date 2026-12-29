@@ -94,7 +94,7 @@ Exit status: 0 on success, 1 when the restore failed, 2 for a usage error,
 
 const recoverQuorumUsage = `usage: sandboxd recover-quorum [--node-id <id>] [--raft-address <host:port>] [--start]
                                [--force] [--no-backup] [--backup-output <file>]
-       sandboxd recover-quorum --rejoin [--start]
+       sandboxd recover-quorum --rejoin [--peers <host:port>[,...]] [--start]
 
 Last resort for a cluster that lost most of its servers for good
 (setup/runbooks/lost-quorum-recovery.md). On the one surviving server you
@@ -117,6 +117,11 @@ starts. Entries only this server had become committed. Run as root.
   --rejoin                on each other server, once the survivor leads: move
                           the stale Raft directory aside so the server rejoins
                           as a new voter
+  --peers <addrs>         with --rejoin: the gossip address (host:port) of a
+                          server of the cell that leads now; written into
+                          cluster.env as SB_BOOTSTRAP_PEERS. Needed on the seed
+                          (SB_CLUSTER_BOOTSTRAP=true), where it also turns the
+                          seed flag off
   --config-dir <dir>      where sandboxd.env and cluster.env are (default /etc/sandboxd)
 
 Exit status: 0 on success, 1 when it failed, 2 for a usage error.
@@ -261,6 +266,7 @@ func runRecoverQuorumCLI(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.RaftAddress, "raft-address", "", "")
 	fs.BoolVar(&o.Force, "force", false, "")
 	fs.BoolVar(&o.Rejoin, "rejoin", false, "")
+	fs.StringVar(&o.Peers, "peers", "", "")
 	fs.BoolVar(&o.NoBackup, "no-backup", false, "")
 	fs.StringVar(&o.BackupOutput, "backup-output", "", "")
 	fs.BoolVar(&o.Start, "start", false, "")

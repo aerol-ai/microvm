@@ -1,0 +1,44 @@
+# promtool unit tests for SandboxdCutoffTombstoneFilterFilling
+# (sandboxd-alerts.yml, #2111): the cut-off window's tombstone filter
+# fires at 10,000 ppm false positives (1 %), held for 5 minutes, once per
+# cell however many servers report it. 9,999 ppm never fires.
+# cutoff_alerts_test.go runs them when promtool is on PATH.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 30s
+
+tests:
+  - interval: 1m
+    input_series:
+      # Cell eu-1, three servers with the same FSM: just under the alert's
+      # fill for 3 minutes, then at it from 3m on.
+      - series: 'aerolvm_cutoff_filter_false_positive_ppm{aerolvm_cluster="eu-1",instance="s1:21212",job="sandboxd"}'
+        values: '9990 9999 9999 10000 10003 10010 10020 10030 10040 10050 10060 10070'
+      - series: 'aerolvm_cutoff_filter_false_positive_ppm{aerolvm_cluster="eu-1",instance="s2:21212",job="sandboxd"}'
+        values: '9990 9999 9999 10000 10003 10010 10020 10030 10040 10050 10060 10070'
+      - series: 'aerolvm_cutoff_filter_false_positive_ppm{aerolvm_cluster="eu-1",instance="s3:21212",job="sandboxd"}'
+        values: '9990 9999 9999 10000 10003 10010 10020 10030 10040 10050 10060 10070'
+      # Cell us-1 sits just under it the whole time.
+      - series: 'aerolvm_cutoff_filter_false_positive_ppm{aerolvm_cluster="us-1",instance="s4:21212",job="sandboxd"}'
+        values: '9999x11'
+      # A cell with no filter in use reads 0.
+      - series: 'aerolvm_cutoff_filter_false_positive_ppm{aerolvm_cluster="ap-1",instance="s5:21212",job="sandboxd"}'
+        values: '0x11'
+    alert_rule_test:
+      # At the fill for 4 minutes: still pending.
+      - eval_time: 7m
+        alertname: SandboxdCutoffTombstoneFilterFilling
+        exp_alerts: []
+      # For 5 minutes: one alert, for eu-1 only.
+      - eval_time: 8m
+        alertname: SandboxdCutoffTombstoneFilterFilling
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: cluster
+              aerolvm_cluster: eu-1
+            exp_annotations:
+              summary: "The cut-off window's tombstone filter holds 1 in 100 registering copies by mistake"
+              description: "eu-1: the cut-off window has been open long enough that its tombstone filter now matches 10040 ids per million that were never deleted. Each match holds one cut-off copy for an admin instead of registering it. The filter only empties when the window closes."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcutofftombstonefilterfilling"

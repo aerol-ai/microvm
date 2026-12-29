@@ -155,6 +155,9 @@ containers:
       - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }
       # As on the workers (edge.exposeTCP).
       - { name: SB_EXPOSE_TCP, value: {{ ternary "true" "false" (and $root.Values.edge.enabled $root.Values.edge.exposeTCP) | quote }} }
+      {{- if and $root.Values.edge.enabled $root.Values.edge.exposeTCP }}
+      - { name: SB_TCP_PUBLIC_URL, value: "false" }
+      {{- end }}
       {{- if $gateway }}
       # The gateway serves sandbox links by SNI with no per-sandbox Caddy
       # writes (C11, plans/ingress-proxy-routing.md), and SSH. Its SNI route
@@ -200,6 +203,8 @@ containers:
       gateway: that stays a server's alone (above). */}}
       {{- with include "aerolvm.identityEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- with and $gateway (include "aerolvm.gatewayRootEnv" $root) }}{{ . | nindent 6 }}{{ end }}
+      {{- /* A remote cell's proxy: the link and the join take it. */}}
+      {{- with and $gateway (include "aerolvm.remoteProxyEnv" $root) }}{{ . | nindent 6 }}{{ end }}
       {{- with include "aerolvm.auditEnv" $root }}{{ . | nindent 6 }}{{ end }}
       {{- range $k, $v := $root.Values.worker.extraEnv }}
       {{- /* A server makes a platform volume's record, from the same

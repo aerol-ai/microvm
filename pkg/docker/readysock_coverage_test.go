@@ -379,12 +379,14 @@ func TestCoverage95ReadySocketSweepReadDirError(t *testing.T) {
 	if err := SweepOrphanReadySocketsExcept(filepath.Join(t.TempDir(), "missing-parent", "ready"), nil); err != nil {
 		t.Fatalf("missing dir should be ignored: %v", err)
 	}
-	dir := coverageReadyDir(t)
-	if err := os.Chmod(dir, 0o000); err != nil {
+	// A file where the folder should be fails the listing with ENOTDIR,
+	// which is not "does not exist", for every user. A mode-000 folder
+	// would not: root lists it anyway (#2383).
+	notDir := filepath.Join(coverageReadyDir(t), "ready")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	if err := SweepOrphanReadySocketsExcept(dir, nil); err == nil {
+	if err := SweepOrphanReadySocketsExcept(notDir, nil); err == nil {
 		t.Fatal("expected readdir error")
 	}
 }

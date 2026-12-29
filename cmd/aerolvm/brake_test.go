@@ -18,6 +18,7 @@ type fakeBrake struct {
 	held     bool
 	garbled  bool // answer the status with JSON of the wrong shape
 	releases []string
+	expects  []string // each release's expect, comma-joined
 }
 
 func (f *fakeBrake) serve(w http.ResponseWriter, r *http.Request) {
@@ -38,7 +39,8 @@ func (f *fakeBrake) serve(w http.ResponseWriter, r *http.Request) {
 	if f.held {
 		status["reason"] = "unheard"
 		status["since"] = "2026-12-24T10:00:00Z"
-		status["held_nodes"] = []map[string]string{{"node_id": "w-1", "reason": "unheard", "since": "2026-12-24T09:58:00Z"}, {"node_id": "w-2", "reason": "unheard"}}
+		status["held_nodes"] = []map[string]any{{"node_id": "w-1", "reason": "unheard", "since": "2026-12-24T09:58:00Z", "grace_seconds": 120},
+			{"node_id": "w-2", "reason": "unheard", "grace_seconds": 600}}
 	}
 	switch r.Method + " " + r.URL.Path {
 	case "GET /v1/cluster/brake":
@@ -47,10 +49,18 @@ func (f *fakeBrake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "POST /v1/cluster/brake/release":
-		var req struct{ Reason string }
+		var req struct {
+			Reason string
+			Expect []string
+		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if !f.held {
 			writeFakeJSON(w, http.StatusConflict, map[string]string{"error": "cluster: the mass-death brake is not held"})
+			return
+		}
+		f.expects = append(f.expects, strings.Join(req.Expect, ","))
+		if strings.Join(req.Expect, ",") != "w-1,w-2" {
+			writeFakeJSON(w, http.StatusConflict, map[string]string{"error": "cluster: the brake holds other nodes than the release names: held now: w-1, w-2"})
 			return
 		}
 		f.releases = append(f.releases, req.Reason)
@@ -79,7 +89,8 @@ func TestBrakeVerb(t *testing.T) {
 			"share rule: more than 50% of workers dead within 5m0s",
 			"workers: 4, dead: 2 (2 in the window), unheard: 2",
 			"gateways reporting: 1",
-			"held: w-1 (unheard since 2026-12-24T09:58:00Z), w-2 (unheard)",
+			// w-2's own grace is longer than the cell's (#2012).
+			"held: w-1 (unheard since 2026-12-24T09:58:00Z), w-2 (unheard, grace 10m0s)",
 			"dead-owner grace: 2m0s",
 			"leader: orch-1",
 		} {
@@ -95,6 +106,19 @@ func TestBrakeVerb(t *testing.T) {
 	if len(f.releases) != 1 || f.releases[0] != "zone eu-1a is gone" ||
 		!strings.Contains(h.stdout.String(), "last release: by Ana Admin (tok_1) until 2026-12-24T10:05:00Z: zone eu-1a is gone\nreleased nodes: w-1, w-2") {
 		t.Fatalf("release: %v\n%s", f.releases, h.stdout.String())
+	}
+	// It released what it read and showed (#2012).
+	if len(f.expects) != 1 || f.expects[0] != "w-1,w-2" || !strings.Contains(h.stderr.String(), "releasing the nodes held now: w-1, w-2") {
+		t.Fatalf("expect %v, stderr %s", f.expects, h.stderr.String())
+	}
+	// --nodes names what the person saw; the leader holds more now, so
+	// nothing is released and the error says what is held.
+	if code := h.run("brake", "release", "--reason", "zone eu-1a is gone", "--nodes", " w-1 ,"); code != exitError ||
+		!strings.Contains(h.stderr.String(), "held now: w-1, w-2") {
+		t.Fatal(h.transcript(code))
+	}
+	if len(f.releases) != 1 || len(f.expects) != 2 || f.expects[1] != "w-1" {
+		t.Fatalf("a stale --nodes released: %v %v", f.releases, f.expects)
 	}
 	if code := h.run("brake", "--json"); code != exitOK {
 		t.Fatal(h.transcript(code))
@@ -113,20 +137,26 @@ func TestBrakeVerb(t *testing.T) {
 		{"brake", "status", "extra"},
 		{"brake", "status", "--bad"},
 		{"brake", "release", "--bad"},
+		{"brake", "release", "--reason", "x", "--nodes", " , "},
 		{"brake", "stop"},
 	} {
 		if code := h.run(args...); code != exitUsage {
 			t.Fatalf("%v = %s", args, h.transcript(code))
 		}
 	}
-	if len(f.releases) != 1 {
-		t.Fatalf("a usage error reached the server: %v", f.releases)
+	if len(f.releases) != 1 || len(f.expects) != 2 {
+		t.Fatalf("a usage error reached the server: %v %v", f.releases, f.expects)
 	}
 
 	// A status of the wrong shape fails; it is never printed as "free".
 	f.garbled = true
 	if code := h.run("brake"); code != exitError || !strings.Contains(h.stderr.String(), "could not read the brake status") {
 		t.Fatal(h.transcript(code))
+	}
+	// A release reads the held nodes first: when it cannot, it sends
+	// nothing, so it never frees nodes it did not name.
+	if code := h.run("brake", "release", "--reason", "x"); code != exitError || len(f.releases) != 1 || len(f.expects) != 2 {
+		t.Fatalf("a release with no readable status: %v %v\n%s", f.releases, f.expects, h.transcript(code))
 	}
 	f.garbled = false
 

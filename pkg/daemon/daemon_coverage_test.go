@@ -1899,7 +1899,15 @@ func TestCoverage95MoreWiringAndRunBranches(t *testing.T) {
 				t.Setenv("SB_CONTAINER_ENGINE", "containerd")
 				t.Setenv("SB_CONTAINERD_NATIVE_NETNS_POOL_ENABLED", "true")
 				t.Setenv("SB_CONTAINERD_CNI_PLUGIN_DIR", "")
-				t.Setenv("SB_CONTAINERD_CNI_CONF_PATH", "")
+				// The CNI config's folder cannot be made: a file is in the
+				// way. Not the default /etc/cni, which root can make, so
+				// the wiring went on there and wrote into the host's /etc
+				// (#2383).
+				blocker := filepath.Join(paths.rootDir, "cni-blocker")
+				if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("SB_CONTAINERD_CNI_CONF_PATH", filepath.Join(blocker, "net.d", "10-aerolvm.conflist"))
 			},
 		},
 		{

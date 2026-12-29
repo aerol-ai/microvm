@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -325,4 +327,154 @@ func TestGetIncludesCustomDomains(t *testing.T) {
 	if len(got.CustomDomains) != 1 || got.CustomDomains[0].Hostname != "api.acme.com" {
 		t.Fatalf("Get did not hydrate CustomDomains: %+v", got.CustomDomains)
 	}
+}
+
+// AdvanceCustomDomainStatus moves a domain only from the statuses given,
+// so the issuance sweep never undoes a newer move (#132), and keeps the
+// time it is given to the nanosecond: the sweep compares it with Caddy's
+// failure time.
+func TestAdvanceCustomDomainStatus(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 12, 1, 10, 0, 0, 123456789, time.UTC)
+	pending, issuing, ready, failed := models.CustomDomainPendingDNS, models.CustomDomainIssuing, models.CustomDomainReady, models.CustomDomainFailed
+	for _, tc := range []struct {
+		name      string
+		start     []models.CustomDomainStatus // moves to make first, from pending_dns
+		host      string
+		from      []models.CustomDomainStatus
+		to        models.CustomDomainStatus
+		lastError string
+		wantMoved bool
+		want      models.CustomDomainStatus
+	}{
+		{"pending to issuing", nil, "api.acme.com", []models.CustomDomainStatus{pending, failed}, issuing, "", true, issuing},
+		{"failed to issuing: a new attempt", []models.CustomDomainStatus{issuing, failed}, "api.acme.com", []models.CustomDomainStatus{pending, failed}, issuing, "", true, issuing},
+		{"issuing to failed", []models.CustomDomainStatus{issuing}, "api.acme.com", []models.CustomDomainStatus{issuing}, failed, "no such host", true, failed},
+		{"ready is not moved back", []models.CustomDomainStatus{issuing, ready}, "api.acme.com", []models.CustomDomainStatus{pending, failed}, issuing, "", false, ready},
+		{"pending is not read as issuing", nil, "api.acme.com", []models.CustomDomainStatus{issuing}, ready, "", false, pending},
+		{"unknown host", nil, "other.acme.com", []models.CustomDomainStatus{pending}, issuing, "", false, pending},
+		{"no host", nil, "", []models.CustomDomainStatus{pending}, issuing, "", false, pending},
+		{"no from", nil, "api.acme.com", nil, issuing, "", false, pending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTestStore(t)
+			if err := st.Create(ctx, sampleSandbox("sb-a")); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.AddCustomDomain(ctx, "sb-a", "api.acme.com", 0); err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range tc.start {
+				if err := st.SetCustomDomainStatus(ctx, "api.acme.com", s, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			moved, err := st.AdvanceCustomDomainStatus(ctx, tc.host, tc.from, tc.to, tc.lastError, at)
+			if err != nil || moved != tc.wantMoved {
+				t.Fatalf("moved %v, %v; want %v", moved, err, tc.wantMoved)
+			}
+			rows, _ := st.ListCustomDomains(ctx, "sb-a")
+			if rows[0].Status != tc.want {
+				t.Fatalf("status %q, want %q", rows[0].Status, tc.want)
+			}
+			if moved && (!rows[0].UpdatedAt.Equal(at) || rows[0].LastError != tc.lastError) {
+				t.Fatalf("updated_at %v, last_error %q; want %v, %q", rows[0].UpdatedAt, rows[0].LastError, at, tc.lastError)
+			}
+		})
+	}
+}
+
+// ListCustomDomainsInStatus returns only that status, oldest change first,
+// at most limit.
+func TestListCustomDomainsInStatus(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	if err := st.Create(ctx, sampleSandbox("sb-a")); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for i, h := range []string{"c.acme.com", "a.acme.com", "b.acme.com", "d.acme.com"} {
+		if err := st.AddCustomDomain(ctx, "sb-a", h, 0); err != nil {
+			t.Fatal(err)
+		}
+		if h == "d.acme.com" {
+			continue // stays pending_dns
+		}
+		if _, err := st.AdvanceCustomDomainStatus(ctx, h, []models.CustomDomainStatus{models.CustomDomainPendingDNS}, models.CustomDomainIssuing, "", base.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		limit int
+		want  []string
+	}{{10, []string{"c.acme.com", "a.acme.com", "b.acme.com"}}, {2, []string{"c.acme.com", "a.acme.com"}}} {
+		rows, err := st.ListCustomDomainsInStatus(ctx, models.CustomDomainIssuing, tc.limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range rows {
+			if r.SandboxID != "sb-a" || r.Status != models.CustomDomainIssuing {
+				t.Fatalf("row %+v", r)
+			}
+			got = append(got, r.Hostname)
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("limit %d: %v, want %v", tc.limit, got, tc.want)
+		}
+	}
+	st.Close()
+	if _, err := st.ListCustomDomainsInStatus(ctx, models.CustomDomainIssuing, 10); err == nil {
+		t.Fatal("closed store: no error")
+	}
+	if _, err := st.AdvanceCustomDomainStatus(ctx, "a.acme.com", []models.CustomDomainStatus{models.CustomDomainIssuing}, models.CustomDomainReady, "", base); err == nil {
+		t.Fatal("closed store: no error")
+	}
+}
+
+// A row that does not scan, and a read that fails part way, are errors
+// that say so: the sweep keeps its statuses and tries again next pass.
+func TestListCustomDomainsInStatusRowFailures(t *testing.T) {
+	ctx := context.Background()
+	seed := func(t *testing.T) *Store {
+		t.Helper()
+		st := newTestStore(t)
+		if err := st.Create(ctx, sampleSandbox("sb-a")); err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range []string{"a.acme.com", "b.acme.com", "c.acme.com"} {
+			if err := st.AddCustomDomain(ctx, "sb-a", h, 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.AdvanceCustomDomainStatus(ctx, h, []models.CustomDomainStatus{models.CustomDomainPendingDNS}, models.CustomDomainIssuing, "", time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return st
+	}
+	t.Run("a row does not scan", func(t *testing.T) {
+		st := seed(t)
+		cov96bExec(t, st.db, `UPDATE sandbox_custom_domains SET target_port = 'x'`)
+		rows, err := st.ListCustomDomainsInStatus(ctx, models.CustomDomainIssuing, 10)
+		if err == nil || !strings.Contains(err.Error(), "scan custom domain row") {
+			t.Fatalf("rows %+v, err %v; want the scan error", rows, err)
+		}
+	})
+	t.Run("the read fails part way", func(t *testing.T) {
+		st := seed(t)
+		// errAfter cancels the context at its Nth check. Some N falls
+		// after the query's first step, so a later Next fails and rows.Err
+		// carries it; the others fail the query itself or not at all.
+		var seen []string
+		for after := 1; after <= 16; after++ {
+			_, err := st.ListCustomDomainsInStatus(newErrAfter(after), models.CustomDomainIssuing, 10)
+			if err != nil && strings.Contains(err.Error(), "iterate custom domains in status") {
+				return
+			}
+			if err != nil {
+				seen = append(seen, err.Error())
+			}
+		}
+		t.Fatalf("no cancel point failed the row loop; errors seen %q", seen)
+	})
 }

@@ -138,7 +138,7 @@ func TestBrakeReleaseDoesNotMoveANewCut(t *testing.T) {
 	}
 	b.ticks()
 	b.wantOwner("sb-1", "w-1")
-	st, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "site 1 is gone for good; move w-1")
+	st, err := b.c.ReleaseBrake(ctx, brakeAdmin("alice"), "site 1 is gone for good; move w-1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestBrakeReleaseDoesNotMoveANewCut(t *testing.T) {
 		t.Fatalf("held nodes = %v, want the new cut", got)
 	}
 	// A second release frees it, with its own event.
-	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("bob"), "site 2 too"); err != nil {
+	if _, err := b.c.ReleaseBrake(ctx, brakeAdmin("bob"), "site 2 too", nil); err != nil {
 		t.Fatal(err)
 	}
 	b.c.reconcileDeadOwners(ctx)
@@ -208,7 +208,9 @@ func TestBrakeUnheardHoldRaisesTheGauge(t *testing.T) {
 	b.settle(reports)
 	b.ticks()
 	reports["gw-1"] = []string{"gw-1"} // w-1 dies; gw-1 reports without it
-	for range 4 {
+	// Its list lost its only other name: gw-1 settles again first (#2012
+	// item 3).
+	for range int(linkConfirmAfter/linkSyncEvery) + 4 {
 		b.round(reports, "gw-1", "gw-2")
 	}
 	b.c.reconcileDeadOwners(ctx)
@@ -248,7 +250,7 @@ func TestBrakeConcurrentReleasesAuditOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, _ = b.c.ReleaseBrake(ctx, brakeAdmin(who), "zone lost, says "+who)
+			_, _ = b.c.ReleaseBrake(ctx, brakeAdmin(who), "zone lost, says "+who, nil)
 		}()
 	}
 	close(start)

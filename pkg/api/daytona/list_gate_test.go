@@ -38,7 +38,11 @@ func TestListIsShedWhenTheNodesListSlotsAreFull(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		fn   http.HandlerFunc
-	}{{"GET /daytona/sandbox", h.listSandboxes}, {"GET /daytona/sandbox/paginated", h.listSandboxesPaginated}} {
+	}{
+		{"GET /daytona/sandbox", h.listSandboxes},
+		{"GET /daytona/sandbox/paginated", h.listSandboxesPaginated},
+		{"GET /daytona/snapshots", h.listSnapshots},
+	} {
 		rr := httptest.NewRecorder()
 		tc.fn(rr, httptest.NewRequest(http.MethodGet, "/daytona/sandbox", nil))
 		if rr.Code != http.StatusServiceUnavailable {
@@ -67,7 +71,11 @@ func TestListIsRateLimitedWhenTheTenantHoldsItsShare(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		fn   http.HandlerFunc
-	}{{"GET /daytona/sandbox", h.listSandboxes}, {"GET /daytona/sandbox/paginated", h.listSandboxesPaginated}} {
+	}{
+		{"GET /daytona/sandbox", h.listSandboxes},
+		{"GET /daytona/sandbox/paginated", h.listSandboxesPaginated},
+		{"GET /daytona/snapshots", h.listSnapshots},
+	} {
 		rr := httptest.NewRecorder()
 		tc.fn(rr, httptest.NewRequest(http.MethodGet, "/", nil))
 		if rr.Code != http.StatusTooManyRequests {

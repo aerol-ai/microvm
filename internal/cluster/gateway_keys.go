@@ -1,11 +1,18 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
+	"sync"
 )
 
 // PublicInternalGatewayKeysPath is the route of a remote cell's gateways'
@@ -35,6 +42,81 @@ type GatewayKeysAnswer struct {
 	// here, never from the cell, and uses it only once the approval checks
 	// under the customer's keys.
 	SignIn *SignInFile `json:"signin,omitempty"`
+	// EntriesUnchanged is a gateway's "not modified" for the entries
+	// (GatewayKeysTagParam): Entries is empty, and the reader's entries
+	// of the tag it sent are current. The revoked list and the identity
+	// file are answered as before.
+	EntriesUnchanged bool `json:"entries_unchanged,omitempty"`
+}
+
+// GatewayKeysTagParam is the feed's query parameter for a conditional read
+// (#2104): the tag (GatewayKeysTag) of the entries in the reader's last
+// full answer from that kind of source. A server whose record has that
+// tag answers 304 with no body. A signer gateway sends no entries and sets
+// EntriesUnchanged. A build before #2104 ignores the parameter and answers
+// in full, which a reader on this build takes as before. A reader that
+// sends none gets a full answer.
+const GatewayKeysTagParam = "entries_tag"
+
+// GatewayKeysTag is the tag of k for a conditional read: a hash of its
+// generation and its entries, in sorted order. Equal tags mean the same
+// entries, not only the same generation. The FSM keeps one generation's
+// entries fixed (gatewayKeysVerdict), but a signer gateway's own answer is
+// not that record, and a cell put back by a restore holds an older one; a
+// tag of the content needs neither to keep that rule.
+func GatewayKeysTag(k GatewayKeys) string {
+	entries := slices.Clone(k.Entries)
+	slices.SortFunc(entries, bytes.Compare)
+	h := sha256.New()
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], k.Generation)
+	h.Write(n[:])
+	for _, e := range entries {
+		binary.BigEndian.PutUint64(n[:], uint64(len(e)))
+		h.Write(n[:])
+		h.Write(e)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// errGatewayKeysUnasked is a gateway's EntriesUnchanged to a read that
+// sent no tag: there are no entries it could mean.
+var errGatewayKeysUnasked = errors.New("cluster agent: a gateway answered the key entries unchanged to a read that held none")
+
+// gatewayKeyReads is an agent's side of the feed's conditional read
+// (#2104). Every remote data node reads the cell and a gateway each
+// minute, and the entries change only on a rotation, so a full answer
+// is almost always the one it already has. It keeps the last full
+// answer from each kind of source, sends its tag, and on "not modified"
+// returns that answer again. The caller then takes it exactly as it
+// takes a full answer: it checks every entry under the roots it pins
+// now. A tag pairs with the answer it was made of, read together, so a
+// read that ran meanwhile cannot pair a "not modified" with other
+// entries.
+type gatewayKeyReads struct {
+	mu      sync.Mutex
+	cell    gatewayKeyRead
+	gateway gatewayKeyRead
+}
+
+// gatewayKeyRead is one source's last full answer and its tag; tag "" for
+// none yet.
+type gatewayKeyRead struct {
+	keys GatewayKeys
+	tag  string
+}
+
+func (r *gatewayKeyReads) held(src *gatewayKeyRead) gatewayKeyRead {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return *src
+}
+
+func (r *gatewayKeyReads) keep(src *gatewayKeyRead, k GatewayKeys) {
+	kept := gatewayKeyRead{keys: k.clone(), tag: GatewayKeysTag(k)}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	*src = kept
 }
 
 // SignInVersionParam is the feed's query parameter for the approved
@@ -53,8 +135,8 @@ type GatewayKeysAsk struct {
 	SignInVersion uint64
 }
 
-// query is the ask as the feed's query string, "" for none.
-func (q GatewayKeysAsk) query() string {
+// values is the ask as the feed's query parameters.
+func (q GatewayKeysAsk) values() url.Values {
 	v := url.Values{}
 	if q.RevokedMark != "" {
 		v.Set(RevokedMarkParam, q.RevokedMark)
@@ -62,7 +144,15 @@ func (q GatewayKeysAsk) query() string {
 	if q.SignIn {
 		v.Set(SignInVersionParam, strconv.FormatUint(q.SignInVersion, 10))
 	}
-	return v.Encode()
+	return v
+}
+
+// gatewayKeysPath is the feed's path with v as its query.
+func gatewayKeysPath(v url.Values) string {
+	if q := v.Encode(); q != "" {
+		return PublicInternalGatewayKeysPath + "?" + q
+	}
+	return PublicInternalGatewayKeysPath
 }
 
 // RevokedMarkParam is the feed's query parameter: the revoked list's
@@ -107,11 +197,22 @@ func (a *Agent) PublishGatewayKeys(ctx context.Context, k GatewayKeys) (GatewayK
 // FetchGatewayKeys reads the feed from the first server that answers. A
 // server that lags a little may hold an older generation; that is safe,
 // because a node keeps the highest generation it has verified, from any
-// source, and never goes back.
+// source, and never goes back. It is a conditional read (gatewayKeyReads):
+// a 304 returns the last full answer again.
 func (a *Agent) FetchGatewayKeys(ctx context.Context) (GatewayKeys, error) {
+	held := a.gatewayKeyReads.held(&a.gatewayKeyReads.cell)
+	v := url.Values{}
+	if held.tag != "" {
+		v.Set(GatewayKeysTagParam, held.tag)
+	}
 	var out GatewayKeys
-	if err := a.doServerJSON(ctx, http.MethodGet, PublicInternalGatewayKeysPath, nil, &out); err != nil {
+	err := a.doServerJSON(ctx, http.MethodGet, gatewayKeysPath(v), nil, &out)
+	if held.tag != "" && isStatus(err, http.StatusNotModified) {
+		return held.keys.clone(), nil
+	}
+	if err != nil {
 		return GatewayKeys{}, err
 	}
+	a.gatewayKeyReads.keep(&a.gatewayKeyReads.cell, out)
 	return out, nil
 }

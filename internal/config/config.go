@@ -69,6 +69,16 @@ const DefaultWasmWorkerID = 61000
 // files and memory, and whom an escaped workerd would run as.
 const DefaultIsolateJailID = 61001
 
+// DefaultJailerID is the uid and gid the Firecracker jailer runs every VM
+// as when SB_JAILER_UID and SB_JAILER_GID are unset: the next id after the
+// V8 jail's, in the same gap. It was 1000, the first login user on most
+// cloud images (#2460). The installers write a user of their own,
+// sandboxd-jailer, so this is for a node whose settings name none. A VM
+// started under the old default keeps running as 1000 until it stops;
+// every file a new VM reads is given to the jailer's ids when it is
+// staged, so templates and snapshots made under 1000 start under this.
+const DefaultJailerID = 61002
+
 // MaxUnixID is the largest uid or gid a process can have: ids are 32 bits,
 // and 4294967295 is (uid_t)-1, which setresuid and setresgid read as
 // "leave this id as it is". A bigger id would load here and then fail at
@@ -406,6 +416,14 @@ type Config struct {
 	// the URL reached nothing. protocol=tls rides the SNI route on 443 and
 	// keeps working.
 	TCPExposeOff bool
+	// TCPPublicURLOff leaves a raw-TCP exposure's public address out of
+	// every answer: public_url and host are empty, host_port stays
+	// (SB_TCP_PUBLIC_URL=false; default on). The Helm chart sets it when
+	// edge.exposeTCP opens raw TCP for clients inside the cluster: no
+	// Service publishes the host-port range, so tcp://<domain>:<host_port>
+	// reached nothing, and a client dials the pod's address on host_port
+	// instead (#2072).
+	TCPPublicURLOff bool
 	// DiskLimitCheckInterval is how often the disk watchdog checks each
 	// container sandbox's writable layer against its DiskGB
 	// (SB_DISK_LIMIT_CHECK_INTERVAL, default 15s; 0 turns it off). The
@@ -1404,12 +1422,12 @@ type Config struct {
 	// to inside the jail: every VM on the node runs as them. They should
 	// be a system user of its own, sandboxd-jailer, which install.sh
 	// --with-firecracker and Ansible's configure-ops.yml make and write
-	// here. Under the jailer, root (0) is refused here. The 1000/1000
-	// default is kept: the Terraform bootstrap writes it in single, and a
-	// changed start script would replace the node. At start, in single,
-	// sandboxd replaces a user with a login shell or in an admin group
-	// (uid 1000 on many cloud images) with sandboxd-jailer, making it if
-	// needed; in split it refuses such a user
+	// here. Under the jailer, root (0) is refused here. Unset, both are
+	// DefaultJailerID; the Terraform bootstrap still writes 1000/1000 in
+	// single, as a changed start script would replace the node. At start,
+	// in single, sandboxd replaces a user with a login shell or in an
+	// admin group (uid 1000 on many cloud images) with sandboxd-jailer,
+	// making it if needed; in split it refuses such a user
 	// (firecracker.EnsureJailerUser).
 	// SB_JAILER_UID / SB_JAILER_GID.
 	JailerUID int
@@ -1457,23 +1475,24 @@ type Config struct {
 	// long-lived templates should bump this. SB_FIRECRACKER_TEMPLATE_GC_TTL.
 	FirecrackerTemplateGCTTL time.Duration
 
-	// FirecrackerTemplateRotationInterval is the Phase 6 PR-E knob that
-	// controls how often the rotation reconciler sweeps for templates
-	// whose `ready_at` is older than FirecrackerTemplateMaxAge. Default
-	// 0 = rotation disabled (rotation is opt-in because it triggers
-	// rebuilds, and a misconfigured cluster could thrash the build queue
-	// before the operator notices). When > 0, the reconciler ticks on a
-	// dedicated goroutine and calls MarkTemplateUnhealthy(reason="rotation")
-	// against each stale row, which re-uses the snapshot-corruption
-	// rebuild path. SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL.
+	// FirecrackerTemplateRotationInterval controls how often the rotation
+	// reconciler sweeps for `ready` templates whose snapshot was last saved
+	// more than FirecrackerTemplateMaxAge ago. It queues each on the
+	// one-at-a-time re-save queue (service.QueueTemplateRotation): the
+	// template stays ready on its old snapshot until the new one is
+	// swapped in, and a failed save keeps the old one. Default 0 = rotation
+	// disabled, here and on every node installed before #148, so an
+	// upgrade starts no saves; install.sh writes 24h, with a 720h max age,
+	// on a node's first Firecracker install.
+	// SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL.
 	FirecrackerTemplateRotationInterval time.Duration
 	// FirecrackerTemplateMaxAge is the age threshold that turns a healthy
 	// `ready` template into a rotation candidate. Default 0 = rotation
 	// disabled. Setting Interval without MaxAge is operator error — the
 	// reconciler would scan and find nothing to do, ticking forever; we
-	// log a warning at boot in that case but don't refuse to start. The
-	// typical production value is 30d to pick up kernel and
-	// toolbox-agent updates baked into newly-rebuilt templates.
+	// log a warning at boot in that case but don't refuse to start. 720h
+	// (30 days) picks up a kernel or Firecracker upgrade; a new toolbox
+	// needs the template made again, since a save reuses its disk.
 	// SB_FIRECRACKER_TEMPLATE_MAX_AGE.
 	FirecrackerTemplateMaxAge time.Duration
 
@@ -2666,6 +2685,10 @@ type Config struct {
 	// ImagePullFailureBackoff suppresses immediate retries for the same
 	// image/auth key after Docker or the registry returns an error. This keeps a
 	// bad tag or rate-limit response from turning into a per-create retry storm.
+	// A failure of the transport (timeout, refused or reset connection, 5xx)
+	// backs off 2 s first, doubling while failures go on, up to this value;
+	// a rate limit, a bad tag or a refused login gets this value at once
+	// (pkg/docker PullBackoff, #2496).
 	ImagePullFailureBackoff time.Duration
 
 	// AutoImportEnabled gates the F21 post-pull auto-import path: after a
@@ -3036,6 +3059,7 @@ func load(keyTool bool) (Config, error) {
 		SandboxInterconnect:               getEnvBool("SB_SANDBOX_INTERCONNECT", false),
 		SandboxNodeIngressClosed:          !getEnvBool("SB_SANDBOX_NODE_INGRESS", true),
 		TCPExposeOff:                      !getEnvBool("SB_EXPOSE_TCP", true),
+		TCPPublicURLOff:                   !getEnvBool("SB_TCP_PUBLIC_URL", true),
 		DiskLimitCheckInterval:            getEnvDuration("SB_DISK_LIMIT_CHECK_INTERVAL", 15*time.Second),
 		Runtime:                           offer.DefaultRuntime,
 		ContainerEngine:                   getEnv("SB_CONTAINER_ENGINE", models.ContainerEngineDocker),
@@ -3445,8 +3469,8 @@ func load(keyTool bool) (Config, error) {
 		FirecrackerTemplatesDir:      getEnv("SB_FIRECRACKER_TEMPLATES_DIR", "/var/lib/sandboxd/firecracker/templates"),
 		UseJailer:                    getEnvBool("SB_FIRECRACKER_USE_JAILER", true),
 		JailerChrootBase:             getEnv("SB_JAILER_CHROOT_BASE", "/srv/jailer"),
-		JailerUID:                    getEnvInt("SB_JAILER_UID", 1000),
-		JailerGID:                    getEnvInt("SB_JAILER_GID", 1000),
+		JailerUID:                    getEnvInt("SB_JAILER_UID", DefaultJailerID),
+		JailerGID:                    getEnvInt("SB_JAILER_GID", DefaultJailerID),
 		FirecrackerTapBaseCIDR:       getEnv("SB_FIRECRACKER_TAP_BASE_CIDR", "172.16.0.0/20"),
 		FirecrackerTapPoolSize:       getEnvInt("SB_FIRECRACKER_TAP_POOL_SIZE", 256),
 		FirecrackerSkopeoBin:         getEnv("SB_FIRECRACKER_SKOPEO_BIN", "/usr/bin/skopeo"),
@@ -3825,6 +3849,12 @@ func load(keyTool bool) (Config, error) {
 			if cfg.JailerUID == 0 || cfg.JailerGID == 0 {
 				return Config{}, fmt.Errorf("SB_JAILER_UID/SB_JAILER_GID must not be 0, root (got %d/%d): every VM runs as this user; "+
 					"use a system user of its own, such as the sandboxd-jailer user install.sh --with-firecracker makes", cfg.JailerUID, cfg.JailerGID)
+			}
+			// Ids are 32 bits, and (uid_t)-1 means "leave the id": the
+			// jailer's setuid refuses it with EINVAL. Loaded, it would start
+			// sandboxd and fail every VM create.
+			if int64(cfg.JailerUID) > MaxUnixID || int64(cfg.JailerGID) > MaxUnixID {
+				return Config{}, fmt.Errorf("SB_JAILER_UID/SB_JAILER_GID must be at most %d (got %d/%d): no process can have a bigger id, so every VM would fail to start", MaxUnixID, cfg.JailerUID, cfg.JailerGID)
 			}
 		}
 		if cfg.FirecrackerTapBaseCIDR == "" {

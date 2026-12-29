@@ -53,6 +53,9 @@
 ###############################################################################
 set -euxo pipefail
 exec > >(tee -a /var/log/aerolvm-bootstrap.log) 2>&1
+%{ if early_user_data != "" ~}
+${early_user_data}
+%{ endif ~}
 
 echo "[bootstrap] node=${node_name} role=${role} seed=${is_seed}"
 %{ if blank ~}
@@ -529,10 +532,29 @@ while [ "$(date +%s)" -lt "$DEADLINE_TS" ]; do
     if [ -z "$node_id" ]; then
       log "empty node id for $ident; refusing to sign"
       rm -rf "$tmp"; continue
-    fi
-    if /usr/local/bin/cluster-sign-node.sh --csr "$tmp/node.csr"          --node-id "$node_id" --out "$tmp/node.crt" >/dev/null 2>&1; then
+    fi%{ if sign_node_role }
+    # sign_node_role = true (#2017): the cert names the node's join role
+    # (DNS:role:<role>), read like the id from an object only Terraform
+    # writes: node-roles/<ident>, written before nodes/<ident>. A
+    # cluster-sign-node.sh from before --role, or no such object: the cert
+    # names no role, as it did, and the log says so. The template's
+    # sign_node_role conditionals sit at line ends so that with it false
+    # this signer renders byte for byte as before: a changed user_data
+    # replaces the seed, and every joiner with it.
+    set --
+    if aws --region "$REGION" s3 cp "s3://$BUCKET/node-roles/$ident"          "$tmp/node-role" >/dev/null 2>&1; then
+      role="$(tr -d '[:space:]' < "$tmp/node-role")"
+      if ! /usr/local/bin/cluster-sign-node.sh --help 2>/dev/null | grep -q -- '--role'; then
+        log "cluster-sign-node.sh takes no --role; node:$node_id gets a cert with no role"
+      else
+        set -- --role "$role"
+      fi
+    else
+      log "no node-roles/$ident; node:$node_id gets a cert with no role"
+    fi%{ endif }
+    if /usr/local/bin/cluster-sign-node.sh --csr "$tmp/node.csr"          --node-id "$node_id"%{ if sign_node_role } "$@"%{ endif } --out "$tmp/node.crt" >/dev/null 2>&1; then
       if aws --region "$REGION" s3 cp "$tmp/node.crt"            "s3://$BUCKET/crt/$ident.crt" --sse AES256 >/dev/null 2>&1; then
-        log "signed node:$node_id for $ident"
+        log "signed node:$node_id%{ if sign_node_role } $*%{ endif } for $ident"
       else
         log "upload of crt/$ident.crt failed; will retry"
       fi

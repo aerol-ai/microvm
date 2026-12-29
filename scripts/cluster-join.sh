@@ -197,6 +197,21 @@ validate_node_role() {
 }
 validate_node_role "$NODE_ROLE"
 
+# sign_role_of maps --role to the one role the seed stamps in this node's
+# cert (cluster-sign-node.sh --role), as a join command maps it: server for
+# a node that runs server (mixed, or no --role, runs all three), else
+# worker, else ingress. A cert with no role is refused by a server with
+# SB_CLUSTER_RAFT_REQUIRE_ROLE=true (#2017).
+sign_role_of() {
+	local r
+	r=",$(echo "$1" | tr '[:upper:]' '[:lower:]' | tr -d ' '),"
+	case "$r" in
+		",," | *,mixed,* | *,server,*) echo server ;;
+		*,worker,*) echo worker ;;
+		*) echo ingress ;;
+	esac
+}
+
 if [[ -z "$GOSSIP_SECRET_KEY" || -z "$PEERS" ]]; then
 	echo "--gossip-key and --peers are required" >&2
 	usage
@@ -374,7 +389,7 @@ CSR ready — ca.key is NOT on this host. Sign on the seed:
 
   scp $TLS_DIR/node.csr seed:/tmp/${NODE_ID}.csr
   # on seed:
-  sudo ./cluster-sign-node.sh --csr /tmp/${NODE_ID}.csr --node-id ${NODE_ID} --out /tmp/${NODE_ID}.crt
+  sudo ./cluster-sign-node.sh --csr /tmp/${NODE_ID}.csr --node-id ${NODE_ID} --role $(sign_role_of "$NODE_ROLE") --out /tmp/${NODE_ID}.crt
   # back on this host:
   scp seed:/tmp/${NODE_ID}.crt /tmp/node.crt
   sudo ./cluster-join.sh ... --tls-bundle $TLS_BUNDLE --cred-bundle $CRED_BUNDLE --signed-cert /tmp/node.crt

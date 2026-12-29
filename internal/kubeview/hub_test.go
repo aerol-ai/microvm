@@ -639,6 +639,49 @@ func TestHubBareNumbers(t *testing.T) {
 			t.Fatalf("genA.20: %v", err)
 		}
 	})
+	// A hub that starts (a gateway restart) on an id whose history is cut
+	// knows nothing of the restore but the view's HistoryCut, which the
+	// node keeps in its database (#2232). It refuses every bare number,
+	// from either side of the cut. On the cell's first id it takes one.
+	for _, tc := range []struct {
+		name string
+		gen  string
+		cut  bool
+		want error
+	}{
+		{"a start on a restored id", genB, true, ErrExpired},
+		{"a start on the cell's first id", genA, false, nil},
+		{"a start with no id", "", false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := New(Options{TooNewWait: 50 * time.Millisecond})
+			h.Apply(cluster.PlacementFeedEvent{View: true, Full: []cluster.Placement{row("sb9", "team:a", 30)}, Next: 30, Generation: tc.gen, HistoryCut: tc.cut})
+			h.Apply(cluster.PlacementFeedEvent{Changes: []cluster.PlacementChange{upsert(row("sb9", "team:a", 40), 40)}, Next: 40, Generation: tc.gen, HistoryCut: tc.cut})
+			// 20 is below the cut, 35 above it: both refused after a
+			// cut, both taken on the first id (Check; a watch from 20 is
+			// below this hub's floor either way).
+			for _, bare := range []uint64{20, 35} {
+				if err := h.Check(RV{Index: bare}); !errors.Is(err, tc.want) {
+					t.Fatalf("Check bare %d: %v, want %v", bare, err, tc.want)
+				}
+			}
+			if _, err := h.Watch(ctx, "team:a", RV{Index: 35}); !errors.Is(err, tc.want) {
+				t.Fatalf("watch from bare 35: %v, want %v", err, tc.want)
+			}
+			if _, err := h.Watch(ctx, "team:a", RV{Gen: tc.gen, Index: 35}); err != nil {
+				t.Fatalf("the id's own version: %v", err)
+			}
+		})
+	}
+	t.Run("a cut seen later", func(t *testing.T) {
+		// A resync of the same id that now reports a cut (the node held
+		// none, then confirmed one whose walk crosses a restore).
+		h := genHub(t, genA, 60)
+		h.Apply(cluster.PlacementFeedEvent{View: true, Full: []cluster.Placement{row("sb1", "team:a", 60)}, Next: 60, Generation: genA, HistoryCut: true})
+		if err := h.Check(RV{Index: 60}); !errors.Is(err, ErrExpired) {
+			t.Fatalf("bare 60 after a view with a cut: %v", err)
+		}
+	})
 	t.Run("not ready", func(t *testing.T) {
 		if err := New(Options{}).Check(RV{Index: 1}); !errors.Is(err, ErrNotReady) {
 			t.Fatalf("Check before a view: %v", err)

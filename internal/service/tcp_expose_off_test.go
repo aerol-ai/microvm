@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -218,4 +219,96 @@ func TestReplayExposedPortsSkipsTCPWhenOff(t *testing.T) {
 	if _, ok := ports[8080]; !ok {
 		t.Fatalf("replay skipped the http port too: %+v", ports)
 	}
+}
+
+// SB_TCP_PUBLIC_URL=false (the Helm chart with edge.exposeTCP, #2072): a
+// raw TCP port is served on a host port no Service publishes, so
+// tcp://<domain>:<host_port> reached nothing from outside. The answer now
+// leaves public_url and host empty and keeps host_port, which clients in
+// the cluster dial on the pod's address. A retry and a concurrent
+// duplicate get the same host port. GET and list show the stored port with
+// its host port and no URL; the store keeps the URL, so turning the
+// setting off shows it again. http and tls are unchanged.
+func TestExposePortTCPWithoutPublicURL(t *testing.T) {
+	ctx := context.Background()
+	svc := newTCPExposeService(t)
+	svc.cfg.TCPPublicURLOff = true
+	public := true
+	sb, err := svc.CreateSandboxWithID(ctx, models.CreateSandboxRequest{Image: "alpine:3.20", AllowPublicTraffic: &public}, "sb-tcp-in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := svc.ExposePort(ctx, sb.ID, 5432, models.ExposedPortProtocolTCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Protocol != models.ExposedPortProtocolTCP || first.PublicURL != "" || first.Host != "" || first.HostPort < 32000 || first.HostPort > 32010 {
+		t.Fatalf("tcp expose = %+v, want no public_url or host, a host_port from the pool", first)
+	}
+	again, err := svc.ExposePort(ctx, sb.ID, 5432, models.ExposedPortProtocolTCP)
+	if err != nil || again != first {
+		t.Fatalf("retry = %+v, %v; want %+v", again, err, first)
+	}
+	var wg sync.WaitGroup
+	got := make([]models.ExposePortResponse, 8)
+	errs := make([]error, 8)
+	for i := range got {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			got[i], errs[i] = svc.ExposePort(ctx, sb.ID, 6379, models.ExposedPortProtocolTCP)
+		}(i)
+	}
+	wg.Wait()
+	for i := range got {
+		if errs[i] != nil || got[i].PublicURL != "" || got[i].Host != "" || got[i].HostPort != got[0].HostPort || got[i].HostPort == 0 {
+			t.Fatalf("concurrent duplicate %d = %+v, %v; want %+v", i, got[i], errs[i], got[0])
+		}
+	}
+	if r, err := svc.ExposePort(ctx, sb.ID, 8080, models.ExposedPortProtocolHTTP); err != nil || r.PublicURL != "https://sb-tcp-in-8080.sandbox.example.com" {
+		t.Fatalf("http expose = %+v, %v", r, err)
+	}
+	if r, err := svc.ExposePort(ctx, sb.ID, 8443, models.ExposedPortProtocolTLS); err != nil || r.PublicURL != "tls://sb-tcp-in-8443.sandbox.example.com:443" {
+		t.Fatalf("tls expose = %+v, %v", r, err)
+	}
+
+	listed := func(name string, sb *models.Sandbox, wantURL bool) {
+		t.Helper()
+		byPort := map[int]models.ExposedPort{}
+		for _, p := range sb.ExposedPorts {
+			byPort[p.Port] = p
+		}
+		tcp := byPort[5432]
+		if tcp.HostPort != first.HostPort || (tcp.PublicURL != "") != wantURL {
+			t.Fatalf("%s: tcp port = %+v, want host_port %d and a URL: %v", name, tcp, first.HostPort, wantURL)
+		}
+		if byPort[8080].PublicURL == "" || byPort[8443].PublicURL == "" {
+			t.Fatalf("%s: http/tls URLs were hidden: %+v", name, sb.ExposedPorts)
+		}
+	}
+	g, err := svc.GetSandbox(ctx, sb.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed("GET", g, false)
+	list, err := svc.ListSandboxes(ctx, nil)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %d, %v", len(list), err)
+	}
+	listed("list", list[0], false)
+	stored := storedPorts(t, svc, sb.ID)[5432].PublicURL
+	if want := "tcp://sandbox.example.com:" + strconv.Itoa(first.HostPort); stored != want {
+		t.Fatalf("stored tcp URL = %q, want %q kept", stored, want)
+	}
+
+	svc.cfg.TCPPublicURLOff = false
+	shown, err := svc.ExposePort(ctx, sb.ID, 5432, models.ExposedPortProtocolTCP)
+	if err != nil || shown.PublicURL != stored || shown.Host != "sandbox.example.com" || shown.HostPort != first.HostPort {
+		t.Fatalf("setting off: re-expose = %+v, %v; want %q on sandbox.example.com", shown, err, stored)
+	}
+	g, err = svc.GetSandbox(ctx, sb.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed("GET, setting off", g, true)
 }

@@ -253,7 +253,7 @@ func TestCoverage98RootFirecracker(t *testing.T) {
 	}
 
 	f.cfg.AgentUID = math.MaxUint32
-	if _, _, err := f.openJail("sb", true); err == nil {
+	if _, _, _, err := f.openJail("sb", true); err == nil {
 		t.Fatal("agent uid")
 	}
 	f.cfg.AgentUID = uint32(os.Getuid())
@@ -262,7 +262,7 @@ func TestCoverage98RootFirecracker(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.cfg.ChrootBase = base
-	if _, _, err := f.openJail("sb", true); err == nil {
+	if _, _, _, err := f.openJail("sb", true); err == nil {
 		t.Fatal("jail parent")
 	}
 
@@ -279,7 +279,7 @@ func TestCoverage98RootFirecracker(t *testing.T) {
 		t.Skip(err.Error())
 	}
 	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
-	if _, _, err := live.openJail("sb", true); err == nil {
+	if _, _, _, err := live.openJail("sb", true); err == nil {
 		t.Fatal("fresh chroot")
 	}
 
@@ -377,6 +377,11 @@ func TestCoverage98RootFiles(t *testing.T) {
 		t.Fatal("give file")
 	}
 	// A file no one may read, and not root's: looked at and left as it is.
+	// "Root" is another uid here, so the test's files are not root's even
+	// when the suite runs as root (#2383).
+	oldUID := movedFromUID
+	movedFromUID = uint32(os.Getuid()) + 1
+	t.Cleanup(func() { movedFromUID = oldUID })
 	tree := realTemp(t)
 	hidden := filepath.Join(tree, "hidden")
 	if err := os.WriteFile(hidden, []byte("x"), 0o000); err != nil {

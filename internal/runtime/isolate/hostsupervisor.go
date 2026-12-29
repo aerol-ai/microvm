@@ -15,9 +15,11 @@ import (
 // letter or digit (SanitizeGroupKey), so no group's run dir is ever it.
 const hostRecordDirName = ".hosts"
 
-// hostsCgroupName is the cgroup, under the cgroup v2 root, an unjailed
+// HostsCgroupName is the cgroup, under the cgroup v2 root, an unjailed
 // workerd runs in. A jailed one has its group's cgroup under JailCgroupRoot.
-const hostsCgroupName = "aerolvm-isolate-hosts"
+// aerolvm-rootd agent-folders looks there for the groups privilege mode
+// single left (internal/rootd StopSingleV8Groups).
+const HostsCgroupName = "aerolvm-isolate-hosts"
 
 // workerdSupervisor is the production HostSupervisor: it realizes a group's
 // JailSpec by starting a pkg/isolate.Host (the workerd process + controller +
@@ -71,7 +73,7 @@ func newWorkerdSupervisor(cfg Config, logger *slog.Logger) *workerdSupervisor {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	hostsCgroup := hostproc.NewCgroup(logger, cfg.HostsCgroupRoot, hostsCgroupName, "V8-isolate group hosts")
+	hostsCgroup := hostproc.NewCgroup(logger, cfg.HostsCgroupRoot, HostsCgroupName, "V8-isolate group hosts")
 	if cfg.HostsCgroupRoot != "" && cfg.RunDir != "" {
 		// In a worker pod, not the agent container's log pipes: a host
 		// holding them would hold the container's stop (C14).

@@ -66,8 +66,30 @@ const (
 // New returns a Client whose every call is bounded.
 func New(baseURL, token string) *Client {
 	return &Client{BaseURL: strings.TrimRight(baseURL, "/"), Token: token,
-		HTTP: &http.Client{Timeout: EvacuateTimeout}, CallTimeout: DefaultCallTimeout}
+		HTTP: &http.Client{Timeout: EvacuateTimeout, Transport: defaultTransport}, CallTimeout: DefaultCallTimeout}
 }
+
+// apiProxy is the proxy every call takes, by choice (#2128): a remote
+// cell's operator reaches the orchestrator's API (orchestrator.remote.
+// apiURL) through the HTTP CONNECT proxy HTTPS_PROXY names, honoring
+// NO_PROXY, as many networks let traffic out only through one, and TLS
+// runs end to end inside the tunnel. The chart sets HTTPS_PROXY only on a
+// remote cell's operator, and lists the cluster's own names in NO_PROXY;
+// the cell's own API is an http:// Service URL, which HTTPS_PROXY does not
+// cover anyway. Tests swap it.
+var apiProxy = http.ProxyFromEnvironment
+
+// newTransport is Go's default transport with tlsCfg and apiProxy.
+func newTransport(tlsCfg *tls.Config) *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = tlsCfg
+	t.Proxy = func(r *http.Request) (*url.URL, error) { return apiProxy(r) }
+	return t
+}
+
+// defaultTransport is every client's but TrustOnly's, shared so a client
+// made per reconcile reuses its connections.
+var defaultTransport = newTransport(nil)
 
 // trustedTransports holds one transport per CA bundle: a client is made
 // per reconcile, and a transport of its own each time would open a new
@@ -84,8 +106,7 @@ func (c *Client) TrustOnly(caPEM []byte) {
 	if !ok {
 		pool := x509.NewCertPool()
 		pool.AppendCertsFromPEM(caPEM)
-		t := http.DefaultTransport.(*http.Transport).Clone()
-		t.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		t := newTransport(&tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12})
 		tr, _ = trustedTransports.LoadOrStore(sum, t)
 	}
 	c.HTTP = &http.Client{Timeout: c.HTTP.Timeout, Transport: tr.(*http.Transport)}
@@ -348,12 +369,20 @@ func (c *Client) Evacuate(ctx context.Context, id string, req EvacuateRequest) (
 }
 
 // Gone tells the leader id's machine is gone (C19).
+//
+// The leader takes it as an operator's word: a held mass-death brake does
+// not hold the node (internal/cluster/brake.go). So the controllers call it
+// only on what Kubernetes shows, the Node object or the pod gone at the API
+// server, never on the cluster's view alone: a node the cell lists not
+// alive (a lost link) is no reason (#2012, TestNodeLostLinkIsNoEvidence).
 func (c *Client) Gone(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodPost, "/v1/cluster/nodes/"+url.PathEscape(id)+"/gone", nil, nil)
 }
 
 // DeleteNode removes id from the cluster; force for one that still owns
-// sandboxes.
+// sandboxes. Like Gone, it passes a held brake, so it follows only a
+// person's act (a decommission, a scale-down, a delete already made) or
+// the pod gone at the API server, never a lost link alone (#2012).
 func (c *Client) DeleteNode(ctx context.Context, id string, force bool) error {
 	path := "/v1/cluster/nodes/" + url.PathEscape(id)
 	if force {

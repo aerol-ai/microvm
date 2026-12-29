@@ -24,8 +24,21 @@ import (
 // own paths; a gateway answers them from its signer.
 
 // ErrPeerCertNotGateway is a peer whose certificate does not name the
-// ingress role: the handshake fails before anything is sent.
-var ErrPeerCertNotGateway = errors.New("cluster tls: the peer's certificate is not a gateway's")
+// ingress role: the handshake fails before anything is sent. It is also
+// ErrPeerCertNotGossipedRole (errors.Is holds for both): a node dials a
+// gateway only because its gossip names the ingress role, for the gateway
+// calls and, with role pins, for the data plane, and both dials use one
+// client per gateway (#2102).
+var ErrPeerCertNotGateway error = errPeerCertNotGateway{}
+
+type errPeerCertNotGateway struct{}
+
+func (errPeerCertNotGateway) Error() string {
+	return "cluster tls: the peer's certificate is not a gateway's"
+}
+
+// Is reports the other meaning of the refusal: ErrPeerCertNotGossipedRole.
+func (errPeerCertNotGateway) Is(target error) bool { return target == ErrPeerCertNotGossipedRole }
 
 // ErrNoGateway is a gateway call with no gateway to send it to.
 var ErrNoGateway = errors.New("cluster agent: no live gateway to send the call to")
@@ -98,23 +111,34 @@ func (a *Agent) doGatewayJSON(ctx context.Context, method, path string, in, out 
 // identity file above the version it uses. A node keeps the highest
 // generation (and version) it has verified from any source, so one
 // gateway's answer is enough; a gateway a pass behind the Secret is
-// caught up on the next read.
+// caught up on the next read. The entries are a conditional read
+// (gatewayKeyReads): on EntriesUnchanged the answer carries the last full
+// answer's entries again.
 func (a *Agent) FetchGatewayKeysFromGateways(ctx context.Context, ask GatewayKeysAsk) (GatewayKeysAnswer, error) {
-	var out GatewayKeysAnswer
-	path := PublicInternalGatewayKeysPath
-	if q := ask.query(); q != "" {
-		path += "?" + q
+	held := a.gatewayKeyReads.held(&a.gatewayKeyReads.gateway)
+	v := ask.values()
+	if held.tag != "" {
+		v.Set(GatewayKeysTagParam, held.tag)
 	}
-	if err := a.doGatewayJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+	var out GatewayKeysAnswer
+	if err := a.doGatewayJSON(ctx, http.MethodGet, gatewayKeysPath(v), nil, &out); err != nil {
 		return GatewayKeysAnswer{}, err
 	}
+	if out.EntriesUnchanged {
+		if held.tag == "" {
+			return GatewayKeysAnswer{}, errGatewayKeysUnasked
+		}
+		out.GatewayKeys, out.EntriesUnchanged = held.keys.clone(), false
+		return out, nil
+	}
+	a.gatewayKeyReads.keep(&a.gatewayKeyReads.gateway, out.GatewayKeys)
 	return out, nil
 }
 
 // doGatewayMemberJSON sends one call to the gateway m, over the client
 // pinned to its certificate.
 func (a *Agent) doGatewayMemberJSON(ctx context.Context, m Member, method, path string, body []byte, out any) error {
-	client := a.gatewayClients.getWith(a.internalClient, m.NodeID, IngressClientForPeer)
+	client := a.ingressClients.getWith(a.internalClient, m.NodeID, IngressClientForPeer)
 	if a.internalClient == nil || client == nil || client == a.internalClient {
 		return fmt.Errorf("%w: no pinned client for node:%s", ErrPeerCertNotGateway, m.NodeID)
 	}
@@ -147,10 +171,8 @@ func (a *Agent) FetchGatewayKeysFromEveryGateway(ctx context.Context, ask Gatewa
 		return nil, ErrNoGateway
 	}
 	sort.Slice(members, func(i, j int) bool { return members[i].NodeID < members[j].NodeID })
-	path := PublicInternalGatewayKeysPath
-	if q := ask.query(); q != "" {
-		path += "?" + q
-	}
+	// No tag: the reset compares every gateway's full answer.
+	path := gatewayKeysPath(ask.values())
 	out := make([]GatewayKeysFrom, 0, len(members))
 	for _, m := range members {
 		var ans GatewayKeysAnswer

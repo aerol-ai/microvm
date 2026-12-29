@@ -272,7 +272,7 @@ func TestConfigFromEnvRefuses(t *testing.T) {
 		{"the agent as the egress gateway", map[string]string{"SB_ROOTD_AGENT_UID": "65532", "SB_EGRESS_GATEWAY_USER": "65532", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_EGRESS_GATEWAY_USER"},
 		{"the agent as the egress gateway, uid:gid", map[string]string{"SB_ROOTD_AGENT_UID": "4000", "SB_EGRESS_GATEWAY_USER": "4000:4001", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_EGRESS_GATEWAY_USER"},
 		{"the agent as the V8 jail's default user", map[string]string{"SB_ROOTD_AGENT_UID": "61001", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_ISOLATE_JAIL_UID"},
-		{"the agent as the jailer's default user", map[string]string{"SB_ROOTD_AGENT_UID": "1000", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_JAILER_UID"},
+		{"the agent as the jailer's default user", map[string]string{"SB_ROOTD_AGENT_UID": "61002", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_JAILER_UID"},
 		{"the agent as the jailer", map[string]string{"SB_ROOTD_AGENT_UID": "2000", "SB_JAILER_UID": "2000", "SB_ISOLATE_JAIL_UID": "3000", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_JAILER_UID"},
 		// WASM workers run guests' code as their own user (M1 PR 9).
 		{"the agent as the WASM worker", map[string]string{"SB_ROOTD_AGENT_UID": "61000", "SB_HOST_MEMORY_MB": "1"}, nil, "SB_WASM_WORKER_UID"},
@@ -892,11 +892,26 @@ func TestFirecrackerHostsFromEnv(t *testing.T) {
 		ChrootBase: "/srv/jailer", UID: 1500, GID: 1501, Kernel: "/var/lib/aerolvm-rootd/vmlinux", Mkfs4Bin: "/usr/sbin/mkfs.ext4",
 		Shim: "/usr/local/bin/aerolvm-rootd", AgentUID: 65531, SocketWait: 5 * time.Second, IPBinary: "/usr/sbin/ip",
 		TapBase: "172.16.0.0/20", TapPoolSize: 256}
-	if *c != want {
-		t.Fatalf("\n got %+v\nwant %+v", *c, want)
+	got := *c
+	got.NotJailers = nil
+	if !reflect.DeepEqual(got, want) { // NotJailers is a map: == no longer compiles
+		t.Fatalf("\n got %+v\nwant %+v", got, want)
+	}
+	// The other processes' uids, which a running VM's chroot never keeps
+	// as its owner (#2460); the jailer's own is not among them.
+	others := map[uint32]string{nobodyUID: "nobody", imageUID: "the egress gateway, edge and the operator in the chart and images",
+		defaultV8JailID: "SB_ISOLATE_JAIL_UID", defaultWasmWorkerID: "SB_WASM_WORKER_UID"}
+	if !maps.Equal(c.NotJailers, others) {
+		t.Fatalf("not jailers %v, want %v", c.NotJailers, others)
 	}
 	if err := c.validate(); err != nil {
 		t.Fatalf("validate: %v", err)
+	}
+	// Unset, the jailer is 61002, sandboxd's config.DefaultJailerID (1000
+	// before #2460). A uid moved onto the old default 1000 is no jailer's.
+	if c, err = read(map[string]string{"SB_WASM_WORKER_UID": "1000"}); err != nil || c.UID != 61002 || c.GID != 61002 ||
+		c.NotJailers[61002] != "" || c.NotJailers[1000] != "SB_WASM_WORKER_UID" {
+		t.Fatalf("defaults: %+v, %v", c, err)
 	}
 	for _, tc := range []struct {
 		name string

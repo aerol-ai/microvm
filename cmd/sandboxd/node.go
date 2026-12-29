@@ -162,8 +162,9 @@ last line names every failure, for the operator.
 then a TLS handshake whose certificate must check against the system roots
 for the address's host, or --server-name, or against the CAs in --ca-file.
 --insecure only says who answered (a cell's link or join address before
-the cell has its CA). When a dial fails and HTTPS_PROXY names a proxy for
-it, it says whether that proxy gets through: AerolVM dials direct.
+the cell has its CA). When HTTPS_PROXY names a proxy for an address
+(NO_PROXY honored), the dial goes through the proxy's CONNECT tunnel, as
+the link and a remote join do.
 Exit status: 0 when nothing failed, 1 when a check failed, 2 for a usage error.
 `
 

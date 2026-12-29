@@ -56,6 +56,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"sort"
@@ -66,6 +67,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+
+	"github.com/aerol-ai/microvm/internal/proxydial"
 )
 
 const (
@@ -460,6 +463,13 @@ type linkSession struct {
 	// leaf is the certificate the gateway presented (nil on the
 	// gateway's end): Authorize runs on it again (LinkServer.recheck).
 	leaf *x509.Certificate
+	// ownKey is the key hash of the certificate this gateway presented
+	// ("" on the orchestrator's end): the lane moves once the gateway's
+	// key is another (link_rekey.go).
+	ownKey string
+	// rtt is the last keepalive round trip in nanoseconds, 0 before the
+	// first (the gateway's end only, link_rtt.go).
+	rtt atomic.Int64
 }
 
 // open starts a stream of kind with arg. It does not wait for the
@@ -1138,11 +1148,21 @@ type LinkClientConfig struct {
 	// sends no cut-off part. Only the sync loop hands it an answer (S1).
 	cutoff *cutoffHolder
 
-	// Dial opens the TCP connection; nil uses the internal-channel dialer.
+	// Dial opens the TCP connection; nil uses the internal-channel dialer,
+	// through the HTTP CONNECT proxy HTTPS_PROXY names for the endpoint
+	// (NO_PROXY honored), else straight to it (#2128).
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// sleep and jitter are swapped by tests.
 	sleep  func(ctx context.Context, d time.Duration) error
 	jitter func(n int64) int64
+	// ownKeyCheck, rekeyMoveSpread and rekeyProven pace a lane's move to
+	// a new key (link_rekey.go); 0 is the default. Tests shorten them.
+	ownKeyCheck     time.Duration
+	rekeyMoveSpread time.Duration
+	rekeyProven     time.Duration
+	// keepAlive is how often a session pings its orchestrator node
+	// (link_rtt.go); 0 is linkKeepAliveInterval. Tests shorten it.
+	keepAlive time.Duration
 }
 
 // LinkClient is the gateway end: it keeps each orchestrator node's lane
@@ -1181,6 +1201,13 @@ type LinkClient struct {
 	coverRunning map[int]bool
 	// aiming holds the node lanes a dial in flight aims at.
 	aiming map[linkTarget]bool
+	// rekeyFirst is the new key a lane was ended to try first
+	// (link_rekey.go); the others wait until a session shows the cell
+	// takes it.
+	rekeyFirst string
+
+	// rttMu orders publishRTT's reads and writes of linkRTT (link_rtt.go).
+	rttMu sync.Mutex
 }
 
 // linkTarget is one session a gateway keeps: a node and a lane. An empty
@@ -1207,13 +1234,30 @@ func NewLinkClient(cfg LinkClientConfig) (*LinkClient, error) {
 		cfg.MaxStreams = DefaultLinkMaxStreams
 	}
 	if cfg.Dial == nil {
-		cfg.Dial = newInternalDialer().DialContext
+		// The link is the one dial out of a customer's network to Aerol's
+		// side, and many such networks let it out only through a proxy.
+		// The link's mutual TLS runs inside the tunnel, end to end. The
+		// cell's own traffic (gossip, Raft, the internal channel, the link
+		// entry) keeps its direct dialers.
+		cfg.Dial = proxydial.Dialer{Dial: newInternalDialer().DialContext, Proxy: linkProxy}.DialContext
 	}
 	if cfg.sleep == nil {
 		cfg.sleep = sleepCtx
 	}
 	if cfg.jitter == nil {
 		cfg.jitter = rand.Int64N
+	}
+	if cfg.ownKeyCheck <= 0 {
+		cfg.ownKeyCheck = defaultLinkOwnKeyCheck
+	}
+	if cfg.rekeyMoveSpread <= 0 {
+		cfg.rekeyMoveSpread = defaultLinkRekeyMoveSpread
+	}
+	if cfg.rekeyProven <= 0 {
+		cfg.rekeyProven = defaultLinkRekeyProven
+	}
+	if cfg.keepAlive <= 0 {
+		cfg.keepAlive = linkKeepAliveInterval
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &LinkClient{
@@ -1356,6 +1400,7 @@ func (c *LinkClient) sessionEnded(sess *linkSession) {
 	}
 	c.noteUnlinked()
 	_ = sess.mux.Close()
+	c.publishRTT(sess.peerID)
 }
 
 // noteUnlinked sets linkServersUnlinked from the current view and
@@ -1502,6 +1547,9 @@ func (c *LinkClient) run(ctx context.Context, endpoint string, cover int) {
 		missed := false
 		if err == nil {
 			last, misses = linkTarget{id: sess.peerID, lane: sess.lane}, 0
+			// Ends sess after a renewal changed this gateway's key, so
+			// its lanes do not all end together at the grace's end.
+			go c.moveOffOldKey(ctx, sess)
 			// Only lane 0 syncs: one report and one answer per node.
 			syncDone := make(chan struct{})
 			if sess.lane == 0 {
@@ -1574,6 +1622,18 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 		return nil, err
 	}
 	tlsCfg := c.cfg.TLS.clientConfig()
+	// The key this session presents, for moveOffOldKey. The handshake
+	// calls this on this goroutine, before HandshakeContext returns.
+	var ownKey string
+	if get := tlsCfg.GetClientCertificate; get != nil {
+		tlsCfg.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := get(info)
+			if err == nil {
+				ownKey = tlsCertKeyHash(cert)
+			}
+			return cert, err
+		}
+	}
 	alpn := linkAimALPN(target.id)
 	if alpn != "" {
 		tlsCfg.NextProtos = []string{alpn}
@@ -1611,24 +1671,7 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 	conn := c.cfg.TLS.clientConnTo(raw, tlsCfg, endpoint)
 	if err := conn.HandshakeContext(dialCtx); err != nil {
 		_ = conn.Close()
-		// A pin refusal is no aim miss: the node is who it says, and its
-		// CA may not sign its role. The redial backs off as for any
-		// failure.
-		if errors.Is(err, ErrCAPinRefused) {
-			return nil, fmt.Errorf("tls handshake: %w", err)
-		}
-		if errors.Is(err, errLinkLaneUnconfirmed) {
-			linkLanesUnconfirmed.Add(1)
-			c.infos.endLanes(target.id)
-			return nil, err
-		}
-		if errors.Is(err, errLinkAimMissed) {
-			return nil, err
-		}
-		if alpn != "" {
-			return nil, fmt.Errorf("%w: aimed at %q: tls handshake: %v", errLinkAimMissed, target.id, err)
-		}
-		return nil, fmt.Errorf("tls handshake: %w", err)
+		return nil, linkThroughProxy(c.handshakeFailed(err, alpn, target), raw, endpoint)
 	}
 	leaf := conn.ConnectionState().PeerCertificates[0]
 	peerID := ExtractPeerNodeID(leaf)
@@ -1644,18 +1687,59 @@ func (c *LinkClient) dial(ctx context.Context, endpoint string, target linkTarge
 		_ = conn.Close()
 		return nil, fmt.Errorf("endpoint %s presents role %q, want %q", endpoint, role, JoinRoleServer)
 	}
-	mux, err := yamux.Client(conn, linkMuxConfig(c.cfg.Logger))
+	mux, err := yamux.Client(conn, linkClientMuxConfig(c.cfg.Logger))
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	sess := &linkSession{peerID: peerID, lane: target.lane, mux: mux, started: time.Now(), endpoint: endpoint}
+	sess := &linkSession{peerID: peerID, lane: target.lane, mux: mux, started: time.Now(), endpoint: endpoint, ownKey: ownKey}
 	c.reg.put(sess)
+	go c.keepAlive(sess)
 	c.noteUnlinked()
 	if c.cfg.Logger != nil {
-		c.cfg.Logger.Info("cluster link: linked to orchestrator", "endpoint", endpoint, "orchestrator", peerID, "lane", target.lane)
+		c.cfg.Logger.Info("cluster link: linked to orchestrator", "endpoint", endpoint, "orchestrator", peerID, "lane", target.lane, "proxy", proxydial.Via(raw))
 	}
 	return sess, nil
+}
+
+// handshakeFailed is dial's error for a failed handshake, of the kind the
+// dial loop acts on.
+func (c *LinkClient) handshakeFailed(err error, alpn string, target linkTarget) error {
+	// A pin refusal is no aim miss: the node is who it says, and its CA
+	// may not sign its role. The redial backs off as for any failure.
+	if errors.Is(err, ErrCAPinRefused) {
+		return fmt.Errorf("tls handshake: %w", err)
+	}
+	if errors.Is(err, errLinkLaneUnconfirmed) {
+		linkLanesUnconfirmed.Add(1)
+		c.infos.endLanes(target.id)
+		return err
+	}
+	if errors.Is(err, errLinkAimMissed) {
+		return err
+	}
+	if alpn != "" {
+		return fmt.Errorf("%w: aimed at %q: tls handshake: %v", errLinkAimMissed, target.id, err)
+	}
+	return fmt.Errorf("tls handshake: %w", err)
+}
+
+// linkProxy picks the proxy for the link's dials (NewLinkClient's default
+// Dial): HTTPS_PROXY and NO_PROXY. Tests swap it.
+var linkProxy = http.ProxyFromEnvironment
+
+// linkThroughProxy adds to a handshake that failed on a connection through
+// a proxy what a proxy that inspects TLS does to the link: it shows a
+// certificate of its own, which the link refuses by design. The fix is to
+// exempt the endpoint's host from inspection, which the error names. The
+// error keeps its kind (errors.Is), so the dial loop acts on it as before.
+func linkThroughProxy(err error, raw net.Conn, endpoint string) error {
+	via := proxydial.Via(raw)
+	if via == "" {
+		return err
+	}
+	host, _, _ := net.SplitHostPort(endpoint)
+	return fmt.Errorf("%w (through the proxy %s: a proxy that inspects TLS breaks the link's mutual TLS by design; exempt %s from TLS inspection)", err, via, host)
 }
 
 // Open starts a stream of kind to the orchestrator node serverID.

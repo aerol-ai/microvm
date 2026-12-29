@@ -28,6 +28,10 @@ func TestSetPeerPAT(t *testing.T) {
 		{"https://10.0.0.7:7002/internal/x", "operator-pat", "Bearer operator-pat"},
 		{linkInternalURL("w-1") + "/internal/x", "operator-pat", ""},
 		{"http://" + linkHostFor("w-1") + ":21212/internal/x", "operator-pat", ""},
+		// The dial hook lower-cases the host, so an upper-case link URL
+		// goes over the link too (#1946 item 2).
+		{"https://" + strings.ToUpper(linkHostFor("w-1")) + ":443/internal/x", "operator-pat", ""},
+		{"http://" + strings.ToUpper(linkHostFor("w-1")) + "/internal/x", "operator-pat", ""},
 		{"https://10.0.0.7:7002/internal/x", "", ""},
 	} {
 		req, err := http.NewRequest(http.MethodGet, tc.url, nil)
@@ -74,13 +78,18 @@ func TestPeerPATOnlyThroughOneHelper(t *testing.T) {
 
 // TestForwardToALinkNodeCarriesNoPAT: the reverse proxy every forward uses
 // (ForwardHTTP) copies the caller's headers. For an operator or node
-// caller, a forward to a link address drops the PAT, in either header,
-// and says this node speaks for the call (BYOC M1 review r3, N2).
+// caller, a forward to a link address drops the PAT, in all three places
+// a credential rides, and says this node speaks for the call (BYOC M1
+// review r3, N2). The third place is a browser WebSocket's bearer after
+// the sandbox.bearer subprotocol (#1946 item 1); the marker stays, so the
+// upgrade still negotiates. A host in upper case is a link address too
+// (#1946 item 2).
 func TestForwardToALinkNodeCarriesNoPAT(t *testing.T) {
-	type seen struct{ auth, apiKey, caller string }
+	type seen struct{ auth, apiKey, caller, proto string }
 	got := make(chan seen, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got <- seen{r.Header.Get("Authorization"), r.Header.Get("X-API-KEY"), r.Header.Get(HeaderCaller)}
+		got <- seen{r.Header.Get("Authorization"), r.Header.Get("X-API-KEY"), r.Header.Get(HeaderCaller),
+			strings.Join(r.Header.Values("Sec-WebSocket-Protocol"), "|")}
 	}))
 	defer srv.Close()
 	rt := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -93,10 +102,11 @@ func TestForwardToALinkNodeCarriesNoPAT(t *testing.T) {
 		access controlplane.Access
 		want   seen
 	}{
-		{"operator to a link node", "http://" + linkHostFor("w-1") + ":443", controlplane.OperatorAccess(), seen{caller: CallerNode}},
-		{"node to a link node", "http://" + linkHostFor("w-1") + ":443", controlplane.NodeAccess("orch-2", "server"), seen{caller: CallerNode}},
-		{"operator to a flat node", "http://10.0.0.7:7002", controlplane.OperatorAccess(), seen{auth: "Bearer cell-pat", apiKey: "cell-pat"}},
-		{"customer token to a link node", "http://" + linkHostFor("w-1") + ":443", user, seen{auth: "Bearer cell-pat", apiKey: "cell-pat"}},
+		{"operator to a link node", "http://" + linkHostFor("w-1") + ":443", controlplane.OperatorAccess(), seen{caller: CallerNode, proto: "sandbox.bearer"}},
+		{"node to a link node", "http://" + linkHostFor("w-1") + ":443", controlplane.NodeAccess("orch-2", "server"), seen{caller: CallerNode, proto: "sandbox.bearer"}},
+		{"operator to an upper-case link host", "http://" + strings.ToUpper(linkHostFor("w-1")) + ":443", controlplane.OperatorAccess(), seen{caller: CallerNode, proto: "sandbox.bearer"}},
+		{"operator to a flat node", "http://10.0.0.7:7002", controlplane.OperatorAccess(), seen{auth: "Bearer cell-pat", apiKey: "cell-pat", proto: "sandbox.bearer, cell-pat"}},
+		{"customer token to a link node", "http://" + linkHostFor("w-1") + ":443", user, seen{auth: "Bearer cell-pat", apiKey: "cell-pat", proto: "sandbox.bearer, cell-pat"}},
 	} {
 		rp, err := newPeerReverseProxy(tc.base, rt, nil)
 		if err != nil {
@@ -105,6 +115,7 @@ func TestForwardToALinkNodeCarriesNoPAT(t *testing.T) {
 		in := httptest.NewRequest(http.MethodGet, "/v1/cluster/sandboxes/sb-1/secret-holders", nil)
 		in.Header.Set("Authorization", "Bearer cell-pat")
 		in.Header.Set("X-API-KEY", "cell-pat")
+		in.Header.Set("Sec-WebSocket-Protocol", "sandbox.bearer, cell-pat")
 		in.Header.Set(HeaderCaller, "forged")
 		in = in.WithContext(controlplane.ContextWithAccess(in.Context(), tc.access))
 		rp.ServeHTTP(httptest.NewRecorder(), in)

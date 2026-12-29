@@ -324,3 +324,59 @@ func TestPlacementFeedEventsCarryTheWalksGeneration(t *testing.T) {
 		t.Fatalf("a node with no id: %+v", ev)
 	}
 }
+
+// TestPlacementFeedEventsCarryTheHistoryCut (#2232): every event of a walk
+// says whether a bare position may name a history that is gone under its
+// id, read from the node's record with the id: a root cut other than
+// "none", or an id the node held before. The record is in the node's
+// database, so a gateway's first walk after a restart says it too.
+func TestPlacementFeedEventsCarryTheHistoryCut(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rec  CellGenerationRecord
+		cut  bool
+	}{
+		{"the cell's first id", CellGenerationRecord{ID: genID('a'), RootCut: "none"}, false},
+		{"an id after a restore", CellGenerationRecord{ID: genID('b'), RootCut: "12"}, true},
+		{"an id whose walk is unknown", CellGenerationRecord{ID: genID('b'), RootCut: "unknown"}, true},
+		{"a record stored with no root cut", CellGenerationRecord{ID: genID('a')}, true},
+		{"the first id again, after the cell went back", CellGenerationRecord{ID: genID('a'), RootCut: "none", Recent: []string{genID('b')}}, true},
+		{"no id", CellGenerationRecord{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := &restoreControlPlane{}
+			cp.set(placementHistory{rows: []Placement{keepRow("sb1", "w1", 40)}, head: 50})
+			// The server is on the node's id; a cell with no id answers
+			// unstamped.
+			sameID := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if seen := r.Header.Get(HeaderCellGenerationSeen); seen != CellGenerationSeenNone {
+					w.Header().Set(HeaderCellGeneration, seen)
+				}
+				cp.ServeHTTP(w, r)
+			})
+			agent := newAgentControlPlaneHarness(t, sameID, Member{NodeID: "worker-self", Alive: true, Role: config.NodeRoleWorker})
+			agent.cellGen = &nodeCellGeneration{rec: tc.rec}
+			f := &agentPlacementFeed{rows: map[string]Placement{}}
+			agent.feed = f
+			got := &feedEvents{}
+			if !agent.WatchPlacementFeed(context.Background(), got.add) {
+				t.Fatal("the feed is off")
+			}
+			if err := agent.resyncPlacementFeed(context.Background(), f); err != nil {
+				t.Fatal(err)
+			}
+			if ev, ok := got.find(func(ev PlacementFeedEvent) bool { return ev.View }); !ok || ev.HistoryCut != tc.cut || ev.Generation != tc.rec.ID {
+				t.Fatalf("the walk's view = %+v, want generation %q, cut %v", ev, tc.rec.ID, tc.cut)
+			}
+			f.transitionMu.Lock()
+			f.notifyWatchers(PlacementFeedEvent{Next: 51}, nil)
+			f.transitionMu.Unlock()
+			if ev, ok := got.find(func(ev PlacementFeedEvent) bool { return ev.Next == 51 }); !ok || ev.HistoryCut != tc.cut {
+				t.Fatalf("the poll's event = %+v, want cut %v", ev, tc.cut)
+			}
+			if ev, ok := f.view(); !ok || ev.HistoryCut != tc.cut {
+				t.Fatalf("a new watcher's view = %+v, want cut %v", ev, tc.cut)
+			}
+		})
+	}
+}

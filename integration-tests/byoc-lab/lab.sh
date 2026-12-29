@@ -122,7 +122,10 @@
 # ~/.kube/config). Each cluster carries the owner id of the state folder
 # that made it: up refuses, and down keeps, a cluster another state folder
 # made. up also stops when one of the lab's ports (BYOC_LAB_PORT_*) is
-# already taken. About 4 CPUs and 8 GiB of Docker's memory. The images
+# already taken. About 4 CPUs and 8 GiB of Docker's memory, and about 36
+# GiB of free disk in Docker: up stops before it builds anything with less
+# (BYOC_LAB_DISK_GB), and so does upgrade with less than its own part
+# (BYOC_LAB_UPGRADE_DISK_GB; see disk_room). The images
 # come from ECR Public, not Docker Hub, but for Dex's, kind's node image
 # and the Dockerfiles' frontend: they come from Google's Docker Hub
 # mirror, mirror.gcr.io, pinned by digest. The build's debian base must be
@@ -197,6 +200,18 @@ case "$install_mode" in default | pod) ;; *) die "BYOC_LAB_INSTALL is default or
 # Here, not at root_wait: "4m" would stop up in bash's arithmetic, after
 # both cells were made.
 [[ "$root_wait_max" =~ ^[1-9][0-9]*$ ]] || die "BYOC_LAB_ROOT_WAIT is a whole number of seconds, got $root_wait_max"
+# The free disk Docker must have, in GiB, before up and upgrade build
+# (disk_room); 0 skips the check. up's 36 is the lab's peak from a clean
+# start, about 26 GiB, plus the 8 GiB a gate runner keeps free, plus a
+# little room. The peak comes in upgrade: its second build, loaded into
+# every kind node. upgrade's own need is its part of that peak, about
+# 12 GiB (its second images, in Docker and in every kind node), plus the
+# same 8 and room: a lab that has been up a while may have less than it
+# had at up.
+disk_up_gb="${BYOC_LAB_DISK_GB:-36}"
+disk_upgrade_gb="${BYOC_LAB_UPGRADE_DISK_GB:-22}"
+[[ "$disk_up_gb" =~ ^(0|[1-9][0-9]*)$ ]] || die "BYOC_LAB_DISK_GB is a whole number of GiB, got $disk_up_gb"
+[[ "$disk_upgrade_gb" =~ ^(0|[1-9][0-9]*)$ ]] || die "BYOC_LAB_UPGRADE_DISK_GB is a whole number of GiB, got $disk_upgrade_gb"
 b_mode() { cat "$sd/install-mode" 2>/dev/null || echo default; }
 # B's sandbox pods in pod mode (podMode.sandboxNamespace, the chart's default).
 SNS=aerolvm-sandboxes
@@ -982,13 +997,39 @@ ports_free() {
   done
 }
 
+# disk_image: what disk_room reads Docker's free disk with (ECR Public, as
+# the lab's other images).
+disk_image=public.ecr.aws/docker/library/alpine:3.20
+
+# disk_room <GiB> <variable> <what>: succeeds when Docker has at least
+# <GiB> of free disk, or <GiB> is 0; otherwise prints why <what> cannot
+# start, and fails. It reads the free disk inside Docker, with df in a
+# container: on macOS Docker's disk is a file of fixed size in a VM, and
+# the host's df does not see it fill. Two gate runs that started with too
+# little lost their upgrade step and every step after it, about 30
+# minutes in, when the runner stopped them under 8 GiB free. A free disk
+# it cannot read stops the run too.
+disk_room() {
+  local free
+  (($1)) || return 0
+  free="$(docker run --rm "$disk_image" df -Pk / 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ {print int($4 / 1048576)}' || true)"
+  if [[ -z "$free" ]]; then
+    echo "could not read Docker's free disk (df in a $disk_image container); $3 needs about $1 GiB. Set $2=0 to skip this check"
+    return 1
+  fi
+  ((free < $1)) || return 0
+  echo "Docker has $free GiB of free disk; $3 needs about $1 GiB. Free some space in Docker first, or set $2 to what this machine needs"
+  return 1
+}
+
 up() {
-  local c rc=0
+  local c rc=0 why
   need docker; need kind; need kubectl; need curl; need python3; need htpasswd; need perl; need "$helm"
   "$helm" version --template '{{.Version}}' | grep -Eq '^v3\.([89]|[1-9][0-9])\.' || die "needs Helm 3.8 or later (HELM=...)"
   ports_free
   check_owner "$A"
   check_owner "$B"
+  why="$(disk_room "$disk_up_gb" BYOC_LAB_DISK_GB "the lab (its upgrade step takes about 26 GiB at its peak)")" || die "$why"
   : >"$report"
   echo "$run_start" >"$sd/run-start"
   echo "$install_mode" >"$sd/install-mode"
@@ -2527,19 +2568,32 @@ upgrade_running() { [[ "$("k$1" -n "$NS" get aerolcluster aerolvm -o jsonpath='{
 upgrade_state() { [[ "$(upgrade_rollout)" == "$1 $2 "* ]]; }
 check_upgrade() {
   # Each wait's limit: 1800 s, as before (a rollout walks every node).
-  local wait="${BYOC_LAB_UPGRADE_WAIT:-1800}" v_a v_b ro rc ev cond out code spec_b
+  local wait="${BYOC_LAB_UPGRADE_WAIT:-1800}" v_a v_b ro rc ev cond out code spec_b why since tgt
+  if ! why="$(disk_room "$disk_upgrade_gb" BYOC_LAB_UPGRADE_DISK_GB "upgrade's second build")"; then
+    step 1 "upgrade: Docker has room for a second build" "$why"
+    return 0
+  fi
   build_images "$tag2"
   load_images "$A" "$tag2"
   load_images "$B" "$tag2"
 
-  # Without the floor, A's operator starts nothing and says why.
+  # Without the floor, A's operator starts nothing and says why: in an
+  # event of this patch's (upgrade_floor_event_text). A's status.version
+  # moves only when a rollout ends, so it would still show $tag while a
+  # rollout it should not have started runs: A's leader must also show no
+  # rollout to $tag2. That read waits a little after the event, so a
+  # rollout started with it has landed. since is 5 s early: the event's
+  # time is the operator's clock, which may run a little behind this one.
+  since="$(utc_ago 5)"
   ka -n "$NS" patch aerolcluster aerolvm --type merge -p "{\"spec\":{\"version\":\"$tag2\"}}" >/dev/null
-  upgrade_wait "$((wait < 120 ? wait : 120))" upgrade_floor_event || true
-  ev="$(upgrade_floor_event_text)"
+  upgrade_wait "$((wait < 120 ? wait : 120))" upgrade_floor_event "$since" || true
+  sleep "$((wait < 5 ? wait : 5))"
+  ev="$(upgrade_floor_event_text "$since")"
   v_a="$(ka -n "$NS" get aerolcluster aerolvm -o jsonpath='{.status.version}' 2>/dev/null || true)"
+  tgt="$(upgrade_target)"
   rc=0
-  [[ -n "$ev" && "$v_a" == "$tag" ]] || rc=1
-  step "$rc" "upgrade: with no controlOnly.upgradeFromMin A's servers stay on $tag, and an UpgradeNotStarted event names the field" "A at ${v_a:-?}; event: ${ev:-none}"
+  [[ -n "$ev" && "$v_a" == "$tag" && -n "$tgt" && "$tgt" != "$tag2" ]] || rc=1
+  step "$rc" "upgrade: with no controlOnly.upgradeFromMin A's servers stay on $tag with no rollout started, and an UpgradeNotStarted event names the field" "A at ${v_a:-?}; rollout to: ${tgt:-no answer}; event: ${ev:-none}"
 
   # The servers only, with the data plane's release as the floor.
   ka -n "$NS" patch aerolcluster aerolvm --type merge -p "{\"spec\":{\"orchestrator\":{\"controlOnly\":{\"upgradeFromMin\":\"$tag\"}}}}" >/dev/null
@@ -2583,13 +2637,33 @@ check_upgrade() {
   step "$rc" "upgrade: B, still asking for $spec_b, rolled nothing back" "rollout: $ro"
   create_within 120 "upgrade: after the rollout"
 }
-# upgrade_floor_event_text: the first UpgradeNotStarted event on A that
-# names controlOnly.upgradeFromMin; upgrade_floor_event: there is one.
+# upgrade_floor_event_text <since>: the first UpgradeNotStarted event on
+# A's AerolCluster aerolvm that names controlOnly.upgradeFromMin and was
+# last seen at <since> or later (UTC, to the second). An event on another
+# object, or one from before the patch (a run of this step before), is
+# not the patch's answer. The operator's recorder dedups a repeat into the
+# same event and moves its lastTimestamp. upgrade_floor_event: there is
+# one.
 upgrade_floor_event_text() {
   ka -n "$NS" get events --field-selector reason=UpgradeNotStarted \
-    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | grep -m1 'controlOnly.upgradeFromMin' | cut -c1-200 || true
+    -o jsonpath='{range .items[*]}{.involvedObject.kind}{"\t"}{.involvedObject.name}{"\t"}{.lastTimestamp}{"\t"}{.message}{"\n"}{end}' 2>/dev/null |
+    awk -F '\t' -v since="$1" '$1 == "AerolCluster" && $2 == "aerolvm" && substr($3, 1, 19) >= substr(since, 1, 19) && $4 ~ /controlOnly\.upgradeFromMin/ {print substr($4, 1, 200); exit}' || true
 }
-upgrade_floor_event() { [[ -n "$(upgrade_floor_event_text)" ]]; }
+upgrade_floor_event() { [[ -n "$(upgrade_floor_event_text "$1")" ]]; }
+# upgrade_target: the version A's rollout goes to; "none" when A has no
+# rollout (404), and nothing when A did not answer.
+upgrade_target() {
+  case "$(api_code a GET /cluster/upgrade)" in
+    404) echo none ;;
+    200) j "d.get('target_version') or '?'" <"$sd/last-body" 2>/dev/null || true ;;
+  esac
+}
+# utc_ago <seconds>: the UTC time that many seconds ago, to the second, as
+# Kubernetes writes an event's time.
+utc_ago() {
+  python3 -c 'import datetime as d, sys
+print((d.datetime.now(d.timezone.utc) - d.timedelta(seconds=int(sys.argv[1]))).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$1"
+}
 # cut_on <reject|drop>: B loses A, as when the customer's network to Aerol
 # goes down. On each of B's nodes, TCP from B to the three forwarders is
 # refused (reject: a reset, as a firewall that refuses) or dropped (drop:

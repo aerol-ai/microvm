@@ -82,9 +82,9 @@ func TestJoinClientsSendTheJoinHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	byCert := func(joinURL string, pins *config.CAPinsFile) *http.Client {
-		return certClient(pool, pod, pins, joinURL)
+		return certClient(pool, pod, pins, joinURL, false)
 	}
-	byToken := func(joinURL string, _ *config.CAPinsFile) *http.Client { return pinnedClient(pool, joinURL) }
+	byToken := func(joinURL string, _ *config.CAPinsFile) *http.Client { return pinnedClient(pool, joinURL, false) }
 	pinsFor := func(orch string) *config.CAPinsFile {
 		return &config.CAPinsFile{Orchestrator: []string{orch}, DataPlane: []string{cluster.CACertHash(other.Certificate())}}
 	}

@@ -80,7 +80,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	}
 	defer unix.Close(rfd)
 	// A directory is not a disk the jailer can link in.
-	if err := f.stageDisk(sfd, rfd, "dir"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "dir", f.cfg.UID); err == nil {
 		t.Fatal("directory disk")
 	}
 
@@ -92,7 +92,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	}
 	f.cfg.AgentUID = uint32(os.Getuid())
 	// A second name could be a file outside the stage.
-	if err := f.stageDisk(sfd, rfd, "own"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "own", f.cfg.UID); err == nil {
 		t.Fatal("linked disk")
 	}
 
@@ -100,7 +100,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.cfg.AgentUID = 1
-	if err := f.stageDisk(sfd, rfd, "other"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "other", f.cfg.UID); err == nil {
 		t.Fatal("disk of another uid")
 	}
 
@@ -117,7 +117,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	t.Cleanup(func() { _ = fileflag.Set(stuck, false) })
 	f.cfg.AgentUID = uint32(os.Getuid())
 	// The chroot already has the name, and it cannot be cleared.
-	if err := f.stageDisk(sfd, rfd, "stuck"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "stuck", f.cfg.UID); err == nil {
 		t.Fatal("immutable disk name")
 	}
 
@@ -204,7 +204,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.cfg.AgentUID = uint32(os.Getuid())
-	if err := f.stageDisk(sfd, rfd2, "linkme"); err == nil {
+	if err := f.stageDisk(sfd, rfd2, "linkme", f.cfg.UID); err == nil {
 		t.Fatal("link into a read-only chroot")
 	}
 	unix.Close(rfd2)
@@ -218,7 +218,7 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 		unix.Close(fd)
 		return nil
 	}
-	if err := f.stageDisk(sfd, rfd, "chmod"); err == nil {
+	if err := f.stageDisk(sfd, rfd, "chmod", f.cfg.UID); err == nil {
 		t.Fatal("chmod a closed disk")
 	}
 
@@ -278,23 +278,51 @@ func TestCoverage98DiskAndQuota(t *testing.T) {
 	writer.close()
 }
 
+// refusedUnlessRoot runs check in a subtest that is skipped as root. Root
+// has CAP_CHOWN and CAP_DAC_OVERRIDE, so the kernel refuses none of the
+// mode or owner limits the check relies on (#2383).
+func refusedUnlessRoot(t *testing.T, name string, check func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root has CAP_CHOWN and CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+		}
+		check(t)
+	})
+}
+
 func TestCoverage98KernelAndShare(t *testing.T) {
 	f, _ := newTestFirecracker(t)
 	f.cfg.AgentUID = uint32(os.Getuid())
-	root := tinyBase(t)
-	if err := os.Chmod(root, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
-	rfd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unix.Close(rfd)
-	// Searchable but not writable: the kernel cannot be linked in.
-	if err := f.stageKernel(rfd); err == nil {
-		t.Fatal("kernel into a read-only chroot")
-	}
+	// Searchable but not writable: neither the kernel nor a shared file
+	// can be linked in.
+	refusedUnlessRoot(t, "into a read-only chroot", func(t *testing.T) {
+		root := tinyBase(t)
+		if err := os.Chmod(root, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(root, 0o755) })
+		rfd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(rfd)
+		if err := f.stageKernel(rfd); err == nil {
+			t.Fatal("kernel into a read-only chroot")
+		}
+		stage := tinyBase(t)
+		if err := os.WriteFile(filepath.Join(stage, "guest"), []byte("g"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sfd, err := unix.Open(stage, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(sfd)
+		if err := f.shareFile(sfd, rfd, "guest"); err == nil {
+			t.Fatal("share into a read-only chroot")
+		}
+	})
 
 	writable := tinyBase(t)
 	wfd, err := unix.Open(writable, unix.O_RDONLY|unix.O_DIRECTORY, 0)
@@ -316,17 +344,11 @@ func TestCoverage98KernelAndShare(t *testing.T) {
 	}
 
 	stage := tinyBase(t)
-	if err := os.WriteFile(filepath.Join(stage, "guest"), []byte("g"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	sfd, err := unix.Open(stage, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unix.Close(sfd)
-	if err := f.shareFile(sfd, rfd, "guest"); err == nil {
-		t.Fatal("share into a read-only chroot")
-	}
 	f.fchown = func(fd, _, _ int) error {
 		unix.Close(fd)
 		return nil
