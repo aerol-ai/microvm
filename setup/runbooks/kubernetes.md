@@ -1690,6 +1690,12 @@ no part of it. The older backups are still there.
 - **`the archive's SHA-256 is`, or `got N of the archive's M bytes`.**
   The archive changed or was cut on its way. The upload was aborted. If
   it happens again, look at the network between the job and the servers.
+- **`the run wrote no result of backup-push's`.** The job's image is the
+  cell's target version. An image from before online backup has no
+  `backup-push`, and starts the daemon instead. The message ends with its
+  log. Upgrade the cell. A run that found servers with no backup route is
+  not a failure: see `BackupNotSupported` in
+  [AerolVMBackupStale](#aerolvmbackupstale).
 
 ## AerolVMBackupStale
 
@@ -1707,9 +1713,13 @@ every record made since the newest backup.
 
 - **`Failed`.** Runs fail. See
   [AerolVMBackupFailing](#aerolvmbackupfailing).
-- **`Held`.** The operator makes no CronJob yet. The message says why.
-  Every node must run a release with backups (the message names it). A
-  remote cell gets none: back up its servers in their own cell.
+- **`BackupNotSupported`.** The servers the message names answered 404 or
+  405 to the backup route. They run a release without online backup. Finish the
+  upgrade of the servers. The next run then stores a backup. The
+  `aerolvm_operator_backup_not_supported` metric is 1 meanwhile, and
+  AerolVMBackupFailing stays quiet.
+- **`Held`.** The operator makes no CronJob. A remote cell gets none:
+  back up its servers in their own cell.
 - **`NameTaken`.** Another CronJob named `<cluster>-backup` exists in the
   namespace. Rename or delete it.
 - **`NoRunYet`, or `Stored` with an old time.** The CronJob does not

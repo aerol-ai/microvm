@@ -22,7 +22,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
-	"github.com/aerol-ai/microvm/pkg/release"
 )
 
 // The cell's backup schedule (gap row R5, spec.backup). A CronJob in the
@@ -41,6 +40,19 @@ import (
 // The operator reads each finished run into status.backup and the
 // backup metrics, which AerolVMBackupFailing and AerolVMBackupStale
 // alert on. It never deletes a backup: the bucket's lifecycle rule does.
+//
+// There is no release-version gate. Whether the servers can back up is
+// what they answer: a server on a release without online backup answers
+// 404 (or 405) to the route, and when every server asked does,
+// backup-push exits 3 and names them. The
+// operator reports that as BackupNotSupported (a condition and
+// aerolvm_operator_backup_not_supported), not as a failure, and the next
+// run asks again; the first run after the servers' upgrade stores a
+// backup. The job runs the cell's target version (newNodeVersion), never
+// older than its servers but in a rollback. An image without backup-push
+// starts sandboxd's daemon instead. In the job's read-only pod that fails,
+// or meets the Job's deadline, with no result of backup-push's, and the
+// failure says so.
 
 // +kubebuilder:rbac:groups=batch,resources=cronjobs,verbs=get;list;watch;create;update;delete
 
@@ -77,12 +89,6 @@ const (
 	annotationBackupSpec = "aerolvm.io/backup-spec-hash"
 )
 
-// backupMinVersion is the first release whose sandboxd has backup-push and
-// whose servers answer the backup route. An older sandboxd reads
-// "backup-push" as the daemon's own arguments and would start a daemon in
-// the job's pod, so no CronJob is made until every node runs it.
-var backupMinVersion = "v0.8.1"
-
 // BackupCronJobName is cluster's backup CronJob.
 func BackupCronJobName(cluster string) string { return cluster + "-backup" }
 
@@ -98,18 +104,6 @@ func backupServiceAccount(b *v1.BackupSpec) string {
 func backupHeld(c *v1.AerolCluster) string {
 	if remoteOrchestrator(c) != nil {
 		return "the servers of this cell run elsewhere (orchestrator.remote); their own cell backs them up"
-	}
-	// status.version is set once every node runs one version, and kept
-	// through an upgrade, so it is the older side of one.
-	if c.Status.Version == "" {
-		return "waiting until the nodes report the version they run"
-	}
-	for _, v := range []string{c.Spec.Version, c.Status.Version} {
-		// A version that is not a release's (a build from source) is not
-		// held: the gate is for releases older than backup-push.
-		if n, err := release.CompareVersions(v, backupMinVersion); err == nil && n < 0 {
-			return fmt.Sprintf("the cell's version is %s; backups need %s or later on every node", v, backupMinVersion)
-		}
 	}
 	return ""
 }
@@ -185,7 +179,7 @@ func (r *ClusterReconciler) holdBackup(c *v1.AerolCluster, reason, why string) {
 		st.Since = &now
 	}
 	c.Status.Backup = st
-	setBackupMetrics(c, st, false)
+	setBackupMetrics(c, st, false, false)
 }
 
 // deleteBackupCronJob deletes the cell's own CronJob, and its Jobs with it.
@@ -339,15 +333,19 @@ func (r *ClusterReconciler) backupCronJob(ctx context.Context, c *v1.AerolCluste
 	return cj, "", nil
 }
 
-// backupResult is what backup-push writes as its termination message
-// (internal/backuppush.Result), or {"error": ...}.
+// backupResult is what backup-push writes as its termination message:
+// internal/backuppush.Result, or on a failure {"error": ...}, with
+// "not_supported": true and the "servers" when every server had no backup
+// route (cmd/sandboxd backup_push.go, exit 3).
 type backupResult struct {
-	Node      string `json:"node"`
-	Key       string `json:"key"`
-	SHA256    string `json:"sha256"`
-	Bytes     int64  `json:"bytes"`
-	RaftIndex int64  `json:"raft_index"`
-	Error     string `json:"error"`
+	Node         string   `json:"node"`
+	Key          string   `json:"key"`
+	SHA256       string   `json:"sha256"`
+	Bytes        int64    `json:"bytes"`
+	RaftIndex    int64    `json:"raft_index"`
+	Error        string   `json:"error"`
+	NotSupported bool     `json:"not_supported"`
+	Servers      []string `json:"servers"`
 }
 
 // readBackupRuns reads cj's finished Jobs into status.backup: the newest
@@ -400,20 +398,36 @@ func (r *ClusterReconciler) readBackupRuns(ctx context.Context, c *v1.AerolClust
 		if err != nil {
 			return err
 		}
+		run := &v1.BackupRun{Job: newestFail.Name, Finished: metav1.NewTime(failAt)}
 		var res backupResult
-		if json.Unmarshal([]byte(msg), &res) == nil && res.Error != "" {
-			msg = res.Error
-		}
 		msg = strings.TrimSpace(msg)
-		if msg == "" {
+		switch {
+		case json.Unmarshal([]byte(msg), &res) == nil && res.Error != "":
+			msg = res.Error
+			if res.NotSupported {
+				run.NotSupported = res.Servers
+			}
+		case msg == "":
 			msg = "the job ended with no message: " + jobFailReason(newestFail)
+		default:
+			// backup-push writes its result on every failure but a usage
+			// error; this is the pod's log instead.
+			msg = "the run wrote no result of backup-push's (an image without backup-push starts the daemon instead); its log ends: " + msg
 		}
-		st.LastFailure = &v1.BackupRun{Job: newestFail.Name, Finished: metav1.NewTime(failAt), Message: truncate(msg, 1024)}
-		r.event(c, corev1.EventTypeWarning, "BackupFailed", "the backup job "+newestFail.Name+" stored nothing: "+st.LastFailure.Message)
+		run.Message = truncate(msg, 1024)
+		st.LastFailure = run
+		if len(run.NotSupported) > 0 {
+			r.event(c, corev1.EventTypeWarning, "BackupNotSupported", "the backup job "+run.Job+" stored nothing: "+notSupportedWhy(run.NotSupported))
+		} else {
+			r.event(c, corev1.EventTypeWarning, "BackupFailed", "the backup job "+run.Job+" stored nothing: "+run.Message)
+		}
 	}
 	c.Status.Backup = st
 	failedLast := st.LastFailure != nil && st.LastFailure.Finished.After(runTime(st.LastSuccess))
+	notSupported := failedLast && len(st.LastFailure.NotSupported) > 0
 	switch {
+	case notSupported:
+		r.setCondition(c, CondBackup, metav1.ConditionFalse, "BackupNotSupported", notSupportedWhy(st.LastFailure.NotSupported)+". The next run asks again")
 	case failedLast:
 		r.setCondition(c, CondBackup, metav1.ConditionFalse, "Failed", "the newest run ("+st.LastFailure.Job+") stored nothing: "+st.LastFailure.Message)
 	case st.LastSuccess != nil:
@@ -421,8 +435,13 @@ func (r *ClusterReconciler) readBackupRuns(ctx context.Context, c *v1.AerolClust
 	default:
 		r.setCondition(c, CondBackup, metav1.ConditionUnknown, "NoRunYet", "no run has finished yet")
 	}
-	setBackupMetrics(c, st, failedLast)
+	setBackupMetrics(c, st, failedLast && !notSupported, notSupported)
 	return nil
+}
+
+// notSupportedWhy says which servers have no backup route.
+func notSupportedWhy(nodes []string) string {
+	return strings.Join(nodes, ", ") + " answered 404 or 405 to the backup route: a release without online backup runs there; upgrade the servers"
 }
 
 // backupJobEnd is when a finished Job ended.
@@ -485,7 +504,7 @@ func (r *ClusterReconciler) backupMessage(ctx context.Context, job *batchv1.Job)
 }
 
 // setBackupMetrics publishes st for the cell's alerts.
-func setBackupMetrics(c *v1.AerolCluster, st *v1.BackupStatus, failedLast bool) {
+func setBackupMetrics(c *v1.AerolCluster, st *v1.BackupStatus, failedLast, notSupported bool) {
 	if st.Since != nil {
 		backupSince.WithLabelValues(c.Namespace, c.Name).Set(float64(st.Since.Unix()))
 	}
@@ -497,6 +516,11 @@ func setBackupMetrics(c *v1.AerolCluster, st *v1.BackupStatus, failedLast bool) 
 		failed = 1
 	}
 	backupLastRunFailed.WithLabelValues(c.Namespace, c.Name).Set(failed)
+	no := 0.0
+	if notSupported {
+		no = 1
+	}
+	backupNotSupported.WithLabelValues(c.Namespace, c.Name).Set(no)
 }
 
 // forgetBackup drops the cell's backup series: no schedule, no alert.
@@ -504,4 +528,5 @@ func forgetBackup(name types.NamespacedName) {
 	backupSince.DeleteLabelValues(name.Namespace, name.Name)
 	backupLastSuccess.DeleteLabelValues(name.Namespace, name.Name)
 	backupLastRunFailed.DeleteLabelValues(name.Namespace, name.Name)
+	backupNotSupported.DeleteLabelValues(name.Namespace, name.Name)
 }

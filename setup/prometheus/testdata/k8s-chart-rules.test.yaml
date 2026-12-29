@@ -958,7 +958,7 @@ tests:
               aerolcluster: stale
             exp_annotations:
               summary: "stale has no backup from the last 2 hours"
-              description: "AerolCluster cells/stale asks for scheduled backups (spec.backup), and none was stored in the last 2h 7m 40s. A restore now would lose every record made since. The BackupStored condition says why: Failed (status.backup.lastFailure), Held (the schedule cannot run yet), NameTaken, or NoRunYet."
+              description: "AerolCluster cells/stale asks for scheduled backups (spec.backup), and none was stored in the last 2h 7m 40s. A restore now would lose every record made since. The BackupStored condition says why: Failed (status.backup.lastFailure), BackupNotSupported (servers on a release without online backup: upgrade them), Held (the schedule cannot run), NameTaken, or NoRunYet."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupstale"
           - exp_labels:
               severity: critical
@@ -968,5 +968,5 @@ tests:
               aerolcluster: never
             exp_annotations:
               summary: "never has no backup from the last 2 hours"
-              description: "AerolCluster cells/never asks for scheduled backups (spec.backup), and none was stored in the last 2h 7m 40s. A restore now would lose every record made since. The BackupStored condition says why: Failed (status.backup.lastFailure), Held (the schedule cannot run yet), NameTaken, or NoRunYet."
+              description: "AerolCluster cells/never asks for scheduled backups (spec.backup), and none was stored in the last 2h 7m 40s. A restore now would lose every record made since. The BackupStored condition says why: Failed (status.backup.lastFailure), BackupNotSupported (servers on a release without online backup: upgrade them), Held (the schedule cannot run), NameTaken, or NoRunYet."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupstale"

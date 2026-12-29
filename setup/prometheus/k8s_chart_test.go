@@ -160,6 +160,7 @@ var operatorMetrics = []string{
 	"aerolvm_operator_backup_last_success_timestamp_seconds",
 	"aerolvm_operator_backup_since_timestamp_seconds",
 	"aerolvm_operator_backup_last_run_failed",
+	"aerolvm_operator_backup_not_supported",
 }
 
 // operatorHistograms are operator histograms: their _bucket, _count and

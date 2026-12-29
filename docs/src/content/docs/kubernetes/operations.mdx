@@ -201,6 +201,7 @@ On each run, a Job asks server 0 for a backup of itself, taken while it runs. Se
 - **A backup is kept only when it is whole.** Each part carries its SHA-256. The upload completes only when the backup's SHA-256 matches the one the server sent. Otherwise the upload is aborted, and nothing is left in the bucket.
 - **AWS access comes from EKS Pod Identity only.** The Job runs as the ServiceAccount `aerolvm-backup`, which the chart makes. Give it a Pod Identity association, in this namespace, to a role that may write `cells/<namespace>/*` in the bucket and use the key. The Job refuses static AWS keys. It never uses the node's own role.
 - **The Job never deletes.** Set the bucket's lifecycle rules to end old backups (for example, after 14 days) and to end unfinished uploads.
+- **Servers on an older release are not a failure.** A server without online backup answers 404 to the Job. The `BackupStored` condition then says `BackupNotSupported` and names the servers. The next run asks again, so the first run after you upgrade the servers stores a backup.
 
 To check the newest backup:
 

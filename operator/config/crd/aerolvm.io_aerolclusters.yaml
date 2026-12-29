@@ -79,10 +79,12 @@ spec:
                     type: string
                   kmsKeyID:
                     description: |-
-                      KMSKeyID is the region's backup key: its ARN, alias ARN or id. Every
-                      upload names it, and the bucket refuses any other key.
-                    maxLength: 2048
-                    minLength: 1
+                      KMSKeyID is the region's backup key, by its key ARN
+                      (arn:aws:kms:<region>:<account>:key/<id>), in Region. Every upload
+                      names it, and the bucket's policy refuses any other key. It compares
+                      ARNs, so an alias or a bare key id is refused here.
+                    maxLength: 256
+                    pattern: ^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$
                     type: string
                   region:
                     description: Region is the bucket's AWS region, such as eu-west-1.
@@ -1433,6 +1435,15 @@ spec:
                       node:
                         description: Node is the server the backup is of.
                         type: string
+                      notSupported:
+                        description: |-
+                          NotSupported names the servers that answered 404 to the backup
+                          route in a failed run: they run a release without online backup
+                          (condition BackupNotSupported). The next run asks again.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
                       raftIndex:
                         description: RaftIndex is the newest record the backup holds.
                         format: int64
@@ -1471,6 +1482,15 @@ spec:
                       node:
                         description: Node is the server the backup is of.
                         type: string
+                      notSupported:
+                        description: |-
+                          NotSupported names the servers that answered 404 to the backup
+                          route in a failed run: they run a release without online backup
+                          (condition BackupNotSupported). The next run asks again.
+                        items:
+                          type: string
+                        type: array
+                        x-kubernetes-list-type: atomic
                       raftIndex:
                         description: RaftIndex is the newest record the backup holds.
                         format: int64

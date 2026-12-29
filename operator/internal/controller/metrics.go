@@ -131,7 +131,14 @@ var (
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
 	backupLastRunFailed = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "aerolvm_operator_backup_last_run_failed",
-		Help: "1 when the newest finished backup run stored nothing, 0 when it stored a backup or none has finished. Absent when spec.backup is unset.",
+		Help: "1 when the newest finished backup run stored nothing for a reason other than servers without the backup route, 0 when it stored a backup, none has finished, or the servers have no route yet (aerolvm_operator_backup_not_supported). Absent when spec.backup is unset.",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// Not a failure: the servers run a release without online backup, and
+	// the next run asks again. AerolVMBackupStale still pages once no
+	// backup is stored for too long.
+	backupNotSupported = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_operator_backup_not_supported",
+		Help: "1 when the newest finished backup run stored nothing because servers answered 404 to the backup route (condition BackupNotSupported names them), else 0. Absent when spec.backup is unset.",
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
 	// One per AerolVM CRD (crd_release.go).
 	crdsBehind = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -144,5 +151,5 @@ func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
 		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
-		secretReadsPastCache, cellsWithoutOperator, backupLastSuccess, backupSince, backupLastRunFailed)
+		secretReadsPastCache, cellsWithoutOperator, backupLastSuccess, backupSince, backupLastRunFailed, backupNotSupported)
 }

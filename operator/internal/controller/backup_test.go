@@ -202,7 +202,7 @@ func TestBackupFollowsTheSpec(t *testing.T) {
 	if backupCronJob(t, cl) != nil || got.Status.Backup != nil || meta.FindStatusCondition(got.Status.Conditions, CondBackup) != nil {
 		t.Fatalf("left %+v, %+v", got.Status.Backup, got.Status.Conditions)
 	}
-	if backupSince.DeleteLabelValues(testNS, "prod") || backupLastRunFailed.DeleteLabelValues(testNS, "prod") {
+	if backupSince.DeleteLabelValues(testNS, "prod") || backupLastRunFailed.DeleteLabelValues(testNS, "prod") || backupNotSupported.DeleteLabelValues(testNS, "prod") {
 		t.Fatal("backup series left")
 	}
 }
@@ -213,9 +213,6 @@ func TestBackupHeld(t *testing.T) {
 		edit func(*v1.AerolCluster)
 		want string
 	}{
-		{"old servers", func(c *v1.AerolCluster) { c.Status.Version = "v0.8.0" }, "the cell's version is v0.8.0; backups need v0.8.1 or later on every node"},
-		{"old target", func(c *v1.AerolCluster) { c.Spec.Version = "v0.7.14" }, "the cell's version is v0.7.14"},
-		{"no version yet", func(c *v1.AerolCluster) { c.Status.Version = "" }, "waiting until the nodes report the version they run"},
 		{"remote", func(c *v1.AerolCluster) {
 			c.Spec.Orchestrator = &v1.OrchestratorSpec{Remote: &v1.RemoteOrchestratorSpec{APIURL: "https://api.example"}}
 		}, "orchestrator.remote"},
@@ -251,11 +248,15 @@ func TestBackupHeld(t *testing.T) {
 			}
 		})
 	}
-	// A build from source is not held.
-	c := backupCell()
-	c.Spec.Version, c.Status.Version = "dev", "dev"
-	if why := backupHeld(c); why != "" {
-		t.Fatalf("a source build: %s", why)
+	// No version gate: a cell whose nodes run an older release, or have not
+	// said which yet, gets its schedule. What its servers answer decides
+	// (TestBackupNotSupported).
+	for _, v := range [][2]string{{"v0.7.14", "v0.7.14"}, {"v0.8.0", ""}, {"dev", "dev"}} {
+		c := backupCell()
+		c.Spec.Version, c.Status.Version = v[0], v[1]
+		if why := backupHeld(c); why != "" {
+			t.Fatalf("%v: %s", v, why)
+		}
 	}
 	// No server template: held, not an error.
 	r, cl, _ := backupRig(t, backupCell())
@@ -400,6 +401,65 @@ func TestBackupReadsItsRuns(t *testing.T) {
 	forgetBackup(types.NamespacedName{Namespace: testNS, Name: "prod"})
 }
 
+// No release gate: a cell whose servers run an older release gets its
+// schedule, and what the servers answer decides. A run that found no
+// backup route (backup-push exit 3, not_supported) is BackupNotSupported,
+// not a failure; one whose image had no backup-push says so; the first
+// run after the upgrade stores a backup.
+func TestBackupNotSupported(t *testing.T) {
+	c := backupCell()
+	c.Spec.Version, c.Status.Version = "v0.8.0", "v0.8.0"
+	r, cl, rec := backupRig(t, c)
+	syncCell(t, r)
+	if backupCronJob(t, cl) == nil {
+		t.Fatal("no schedule for a cell on an older release")
+	}
+	<-rec.Events
+	t0 := backupNow.Add(-45 * time.Minute)
+	backupRun(t, cl, "prod-backup-1", false, t0, `{"error":"no server has the backup route yet: prod-server-0 answered 404 or 405 to the backup route, so they run a release without online backup; upgrade them (prod-server-0: no backup route: 404 Not Found: 404 page not found)","not_supported":true,"servers":["prod-server-0"]}`)
+	got := syncCell(t, r)
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondBackup)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "BackupNotSupported" ||
+		cond.Message != "prod-server-0 answered 404 or 405 to the backup route: a release without online backup runs there; upgrade the servers. The next run asks again" {
+		t.Fatalf("condition %+v", cond)
+	}
+	if f := got.Status.Backup.LastFailure; f == nil || !slices.Equal(f.NotSupported, []string{"prod-server-0"}) {
+		t.Fatalf("last failure %+v", f)
+	}
+	if gauge(backupNotSupported.WithLabelValues(testNS, "prod")) != 1 || gauge(backupLastRunFailed.WithLabelValues(testNS, "prod")) != 0 {
+		t.Fatal("metrics: not supported is not a failed run")
+	}
+	if ev := <-rec.Events; !strings.Contains(ev, "Warning BackupNotSupported the backup job prod-backup-1 stored nothing: prod-server-0 answered 404 or 405") {
+		t.Fatalf("event %q", ev)
+	}
+
+	// An image without backup-push: its daemon's log, not a result.
+	t1 := t0.Add(15 * time.Minute)
+	backupRun(t, cl, "prod-backup-2", false, t1, `{"level":"ERROR","msg":"open store: read-only file system"}`+"\n")
+	got = syncCell(t, r)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondBackup); cond.Reason != "Failed" || !strings.Contains(cond.Message, "wrote no result of backup-push's") || !strings.Contains(cond.Message, "read-only file system") {
+		t.Fatalf("condition %+v", cond)
+	}
+	if gauge(backupNotSupported.WithLabelValues(testNS, "prod")) != 0 || gauge(backupLastRunFailed.WithLabelValues(testNS, "prod")) != 1 {
+		t.Fatal("metrics after a run with no result")
+	}
+	<-rec.Events
+
+	// The servers are upgraded: the next run stores a backup.
+	backupRun(t, cl, "prod-backup-3", true, t1.Add(15*time.Minute), `{"node":"prod-server-0","key":"cells/aerolvm-system/20261229T180000Z-prod-server-0.tar.gz"}`)
+	got = syncCell(t, r)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondBackup); cond.Status != metav1.ConditionTrue || cond.Reason != "Stored" {
+		t.Fatalf("condition %+v", cond)
+	}
+	if gauge(backupNotSupported.WithLabelValues(testNS, "prod")) != 0 || gauge(backupLastRunFailed.WithLabelValues(testNS, "prod")) != 0 {
+		t.Fatal("metrics after a stored backup")
+	}
+	forgetBackup(types.NamespacedName{Namespace: testNS, Name: "prod"})
+	if backupNotSupported.DeleteLabelValues(testNS, "prod") {
+		t.Fatal("the not-supported series was left")
+	}
+}
+
 // The Kubernetes API failing: syncBackup says so, and the caller goes on.
 func TestBackupAPIFailures(t *testing.T) {
 	boom := errors.New("api down")
@@ -515,4 +575,23 @@ func gauge(g prometheus.Gauge) float64 {
 	var m dto.Metric
 	_ = g.Write(&m)
 	return m.GetGauge().GetValue()
+}
+
+// A deleted cell, or one a shared operator lets go of, takes its backup
+// series with it (forgetCell), so AerolVMBackupStale stops for it.
+func TestForgetCellDropsTheBackupSeries(t *testing.T) {
+	key := types.NamespacedName{Namespace: testNS, Name: "gone"}
+	series := map[string]*prometheus.GaugeVec{
+		"since": backupSince, "last success": backupLastSuccess,
+		"last run failed": backupLastRunFailed, "not supported": backupNotSupported,
+	}
+	for _, g := range series {
+		g.WithLabelValues(key.Namespace, key.Name).Set(1)
+	}
+	(&ClusterReconciler{}).forgetCell(key)
+	for name, g := range series {
+		if g.DeleteLabelValues(key.Namespace, key.Name) {
+			t.Errorf("the %s series of a forgotten cell is still there", name)
+		}
+	}
 }

@@ -811,10 +811,12 @@ type BackupSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z]{2}(-[a-z]+)+-[0-9]+$`
 	// +kubebuilder:validation:MaxLength=32
 	Region string `json:"region"`
-	// KMSKeyID is the region's backup key: its ARN, alias ARN or id. Every
-	// upload names it, and the bucket refuses any other key.
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=2048
+	// KMSKeyID is the region's backup key, by its key ARN
+	// (arn:aws:kms:<region>:<account>:key/<id>), in Region. Every upload
+	// names it, and the bucket's policy refuses any other key. It compares
+	// ARNs, so an alias or a bare key id is refused here.
+	// +kubebuilder:validation:Pattern=`^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$`
+	// +kubebuilder:validation:MaxLength=256
 	KMSKeyID string `json:"kmsKeyID"`
 	// ServiceAccount runs the job, in this namespace. Its EKS Pod Identity
 	// association gives it the writer role; the job takes no other AWS
@@ -871,4 +873,10 @@ type BackupRun struct {
 	// Message is why a failed run stored nothing.
 	// +optional
 	Message string `json:"message,omitempty"`
+	// NotSupported names the servers that answered 404 to the backup
+	// route in a failed run: they run a release without online backup
+	// (condition BackupNotSupported). The next run asks again.
+	// +optional
+	// +listType=atomic
+	NotSupported []string `json:"notSupported,omitempty"`
 }

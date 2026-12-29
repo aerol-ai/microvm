@@ -860,8 +860,9 @@ cluster:
     schedule: "0 * * * *"
     bucket: ""
     region: ""
-    # The region's backup key, by ARN, alias ARN or id. Required: every
-    # upload names it, and the bucket refuses any other.
+    # The region's backup key, by its key ARN, in that region. Required:
+    # every upload names it, and the bucket's policy refuses any other.
+    # An alias or a bare key id is refused.
     kmsKeyID: ""
     serviceAccount:
       # Make it here: no Kubernetes rights, no API token mounted. Leave
