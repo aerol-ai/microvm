@@ -64,6 +64,7 @@ func TestTemplateNeedsRecreate(t *testing.T) {
 		checksum string
 		record   string
 		noRootfs bool
+		readyAt  bool // it was ready once: snapshotting is then a rebuild (#2537)
 		want     bool
 	}{
 		{name: "read-only root, disk built before the record", status: models.TemplateStatusReady, checksum: readOnly, want: true},
@@ -78,7 +79,9 @@ func TestTemplateNeedsRecreate(t *testing.T) {
 		{name: "ready with no disk", status: models.TemplateStatusReady, checksum: readOnly, noRootfs: true},
 		{name: "pending", status: models.TemplateStatusPending},
 		{name: "building the disk", status: models.TemplateStatusBuildingRootfs},
-		{name: "snapshotting", status: models.TemplateStatusSnapshotting, checksum: readOnly},
+		{name: "a first build snapshotting", status: models.TemplateStatusSnapshotting, checksum: readOnly},
+		{name: "a rebuild snapshotting, read-only root, disk built before the record", status: models.TemplateStatusSnapshotting, checksum: readOnly, readyAt: true, want: true},
+		{name: "a rebuild snapshotting, disk has resolv.conf", status: models.TemplateStatusSnapshotting, checksum: readOnly, record: withResolv, readyAt: true},
 		{name: "failed", status: models.TemplateStatusFailed},
 	}
 	for _, tc := range cases {
@@ -86,6 +89,10 @@ func TestTemplateNeedsRecreate(t *testing.T) {
 			tpl := &models.Template{ID: "tpl", Status: tc.status, SnapshotChecksum: tc.checksum, RootfsPath: recreateDisk(t, tc.record)}
 			if tc.noRootfs {
 				tpl.RootfsPath = ""
+			}
+			if tc.readyAt {
+				at := time.Now().Add(-time.Hour)
+				tpl.ReadyAt = &at
 			}
 			if got := templateNeedsRecreate(tpl); got != tc.want {
 				t.Fatalf("templateNeedsRecreate = %v, want %v", got, tc.want)

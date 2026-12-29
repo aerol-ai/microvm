@@ -319,6 +319,19 @@ func TestTemplateResolverAdapter_Resolve(t *testing.T) {
 	if res, err := a.Resolve(ctx, "tpl-sick"); err != nil || !res.ReadyAt.Equal(readyAt) || !res.Unhealthy {
 		t.Fatalf("Resolve tpl-sick = %+v, %v; want ReadyAt %v and Unhealthy", res, err, readyAt)
 	}
+	// A rebuild's snapshotting step (#2537): it was ready once, so the
+	// create cold-boots from its rootfs (no snapshot), and a kept boot
+	// reads it as unhealthy. A first build's snapshotting stays refused.
+	mustCreateTemplate(&models.Template{ID: "tpl-rebuilding", Image: "alpine", Status: models.TemplateStatusSnapshotting, RootfsPath: "/tmp/rootfs.ext4",
+		CreatedAt: now, UpdatedAt: now, ReadyAt: &readyAt})
+	if res, err := a.Resolve(ctx, "tpl-rebuilding"); err != nil || res.HasSnapshot || !res.Unhealthy || res.RootfsPath != "/tmp/rootfs.ext4" {
+		t.Fatalf("Resolve tpl-rebuilding = %+v, %v; want its rootfs, no snapshot, Unhealthy", res, err)
+	}
+	mustCreateTemplate(&models.Template{ID: "tpl-first-snapshotting", Image: "alpine", Status: models.TemplateStatusSnapshotting, RootfsPath: "/tmp/rootfs.ext4",
+		CreatedAt: now, UpdatedAt: now})
+	if res, err := a.Resolve(ctx, "tpl-first-snapshotting"); err == nil {
+		t.Fatalf("Resolve tpl-first-snapshotting = %+v; want refused, the first build still runs", res)
+	}
 	// And when its snapshot was last saved, which a save again moves and
 	// ReadyAt does not (service.TemplateSnapshotSavedAt).
 	savedAt := now.Add(-time.Minute).Truncate(time.Second)
@@ -340,14 +353,14 @@ func TestTemplateResolverAdapter_Resolve(t *testing.T) {
 
 	// ResolveRecord reads the same row as Resolve, and refuses the same
 	// rows; it only skips the fetch (resolve_ensure_local_error).
-	for _, id := range []string{"tpl-ready", "tpl-snap", "tpl-rw", "tpl-sick", "tpl-saved"} {
+	for _, id := range []string{"tpl-ready", "tpl-snap", "tpl-rw", "tpl-sick", "tpl-rebuilding", "tpl-saved"} {
 		want, _ := sized.Resolve(ctx, id)
 		got, err := sized.ResolveRecord(ctx, id)
 		if err != nil || *got != *want {
 			t.Fatalf("ResolveRecord(%s) = %+v, %v; want %+v", id, got, err, want)
 		}
 	}
-	for _, id := range []string{"tpl-pending", "tpl-no-rootfs"} {
+	for _, id := range []string{"tpl-pending", "tpl-no-rootfs", "tpl-first-snapshotting"} {
 		if res, err := a.ResolveRecord(ctx, id); err == nil {
 			t.Fatalf("ResolveRecord(%s) = %+v; want the error Resolve gives", id, res)
 		}
