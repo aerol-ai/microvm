@@ -148,10 +148,13 @@ INCOMPLETE export may miss some revokes: what it found is made, and the
 last line says so.
 
 What --witness covers: a witnessed head vouches for its record and every
-record before it. The records after a node's newest witnessed head link
-to it, but no head vouches for them: anyone who can write the export
-could have added them. Their revokes are listed as skipped (after the
-node's newest witnessed head; not covered by the witness) and not made.
+record before it, back to a gap in the export or a retention stub (what
+retention leaves of an old record; its writer chose its hash). Records
+before a gap or a stub are listed as skipped and never made. The records
+after a node's newest witnessed head link to it, but no head vouches
+for them: anyone who can write the export could have added them. Their
+revokes are listed as skipped (after the node's newest witnessed head;
+not covered by the witness) and not made.
 A running node ships a head every 30 s, so a run a minute later makes
 them. A node that stopped never does: its last up to 30 s of records
 stay listed, and a person decides. --include-unwitnessed-tail makes them
@@ -254,9 +257,10 @@ const (
 	// stopped node's never does, and a person decides (made with
 	// --include-unwitnessed-tail, at a terminal).
 	tailDetail = "after the node's newest witnessed head; not covered by the witness"
-	// gapDetail: its record sits before a gap in its node's export, so no
-	// head after the gap links to it. Never made: check it by hand.
-	gapDetail = "before a gap in the node's export; not covered by the witness"
+	// gapDetail: its record sits before a gap in its node's export, or
+	// before a retention stub, whose hash its writer chose, so no head after
+	// the gap or the stub links to it. Never made: check it by hand.
+	gapDetail = "before a gap or a retention stub in the node's chain; not covered by the witness"
 )
 
 // notDeniedDetail is why a forced node delete that answers 404 is not done.
@@ -475,8 +479,8 @@ func reapplyExit(result auditlog.Result, skips skipCounts) int {
 // the check (made with --include-failed-nodes): SearchNode's FAIL says its
 // matches are not evidence. Or, with a witness, no witnessed head vouches
 // for its record: one after its node's newest head (made with
-// --include-unwitnessed-tail), or one before a gap in the export (never
-// made). The node is the one whose chain the record linked into.
+// --include-unwitnessed-tail), or one before a gap in the export or a
+// retention stub (never made). The node is the one whose chain the record linked into.
 func markSkips(found []revocation, nodes []auditlog.NodeReport, witnessed bool, fl reapplyFlags) {
 	reports := make(map[string]auditlog.NodeReport, len(nodes))
 	for _, n := range nodes {

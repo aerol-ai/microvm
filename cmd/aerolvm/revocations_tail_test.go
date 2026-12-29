@@ -268,3 +268,68 @@ func TestReapplyRevocationsCountsARecordForItsChainsNode(t *testing.T) {
 		t.Fatal(h.transcript(code))
 	}
 }
+
+// TestReapplyRevocationsSkipsRecordsBeforeAStub: forged revokes inside a
+// span the witness covers, rejoined to the chain by a retention stub that
+// carries the hash the next real record names, are never made, even with
+// --yes: a stub's hash is its writer's choice, so no head after it vouches
+// for what comes before it (#2649 review, probes D and D2). They are
+// listed as before a gap or a stub.
+func TestReapplyRevocationsSkipsRecordsBeforeAStub(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// replace drops record 13 for the stub (D2); otherwise the forged
+		// records and the stub follow it (D).
+		replace bool
+	}{
+		{"forged records rejoined after a real record", false},
+		{"forged records in place of a real record", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now().UTC().Add(-6 * time.Hour).Truncate(time.Minute)
+			fake := auditFake(t)
+			node := newAuditNodeWith("node-a", start, 30, nil)
+			node.publish(fake, 0)
+			// Batch 2 holds records 12-17; heads are on 9, 19 and 29.
+			b := node.batches[2]
+			at := node.evs[13]
+			prev := at.EventHash
+			if tc.replace {
+				prev = node.evs[12].EventHash
+			}
+			evil := []auditlog.Event{
+				apiRecord(at.Time.Add(time.Minute), http.MethodDelete, "/v1/tokens/{id}", tailToken, 204, revokeCaller),
+				apiRecord(at.Time.Add(2*time.Minute), http.MethodDelete, "/v1/cluster/nodes/{id}", tailNode, 200, revokeCaller),
+			}
+			for i := range evil {
+				evil[i].NodeID, evil[i].EventID = "node-a", fmt.Sprintf("node-a-evil-%d", i)
+				auditlog.LinkEvent(prev, &evil[i])
+				prev = evil[i].EventHash
+			}
+			stub := auditlog.Event{Time: at.Time.Add(3 * time.Minute), EventID: "node-a-stub", Result: "success", Reason: "prune",
+				Kind: auditlog.KindRetentionRedacted, PrevHash: prev, EventHash: at.EventHash}
+			var evs []auditlog.Event
+			for _, ev := range b.evs {
+				if ev.EventHash == at.EventHash {
+					if !tc.replace {
+						evs = append(evs, ev)
+					}
+					evs = append(append(evs, evil...), stub)
+					continue
+				}
+				evs = append(evs, ev)
+			}
+			fake.Put("audit", b.key, batchBody(evs))
+
+			h := newHarness(t)
+			f := newFakeRevokes(t, h)
+			code := h.run(tailArgs(fake, start, "--witness", "s3://witness/witness/", "--yes")...)
+			out := collapseSpaces(h.stdout.String())
+			if code != exitIncomplete || len(f.made()) != 0 || !strings.Contains(out, collapseSpaces("Skipped ("+gapDetail+"):")) ||
+				!strings.Contains(out, collapseSpaces("token  "+tailToken+"  "+revokeCaller+"  node-a")) ||
+				!strings.Contains(out, collapseSpaces("node  "+tailNode)) {
+				t.Fatalf("calls %v\n%s", f.made(), h.transcript(code))
+			}
+		})
+	}
+}

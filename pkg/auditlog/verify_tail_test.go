@@ -187,3 +187,155 @@ func TestVerifyNoHeadVouchesAcrossAGap(t *testing.T) {
 		t.Fatal("a dropped record was walked")
 	}
 }
+
+// placesOf is walkPlaces for a chain with retention stubs: SearchNodeAt
+// counts a stub's place but never hands the stub on, so places skip it.
+func placesOf(t *testing.T, in NodeInput) (NodeReport, map[string]int64) {
+	t.Helper()
+	places := map[string]int64{}
+	rep, err := SearchNodeAt(context.Background(), in, SearchFilter{}, func(ev Event, place int64) {
+		if ev.Kind == KindRetentionRedacted {
+			t.Fatalf("search handed on the stub %s", ev.EventID)
+		}
+		places[ev.EventID] = place
+	})
+	if err != nil {
+		t.Fatalf("SearchNodeAt: %v", err)
+	}
+	return rep, places
+}
+
+// rewriteBatch rewrites the batch that holds record k: edit gets its
+// records and returns the new ones.
+func rewriteBatch(h *history, k int, edit func([]Event) []Event) {
+	var evs []Event
+	for i := range h.evs {
+		if h.batchOf[i] == h.batchOf[k] {
+			evs = append(evs, h.evs[i])
+		}
+	}
+	h.export.put(h.batchOf[k][0], h.batchOf[k][1], edit(evs))
+}
+
+// forgedThrough is two forged records linked from prev, and the retention
+// stub that rejoins them to the chain: its prev_hash is the forged tip,
+// and its event_hash is the one the next real record names. Its writer
+// chose that hash: a stub's hash cannot be recomputed.
+func forgedThrough(prev, rejoin string, at time.Time) []Event {
+	evs := chainFrom(prev, 2, at, time.Second, "forged")
+	return append(evs, Event{Time: at.Add(3 * time.Second), EventID: "stub", Result: "success", Reason: "prune",
+		Kind: KindRetentionRedacted, PrevHash: evs[1].EventHash, EventHash: rejoin})
+}
+
+// TestVerifyNoHeadVouchesAcrossAStub: a retention stub ends a stretch, as
+// a gap does. A head after it vouches for nothing before it, and a head
+// that names it vouches for nothing: whoever wrote the stub chose its
+// hash, so it can rejoin forged records to the real chain (#2649 review,
+// probes D and D2). Records before a stub are not after the newest head
+// either, so reapply lists them as before a gap or a stub.
+func TestVerifyNoHeadVouchesAcrossAStub(t *testing.T) {
+	type want struct {
+		id              string
+		witnessed, tail bool
+	}
+	for _, tc := range []struct {
+		name string
+		// edit rewrites the batch of records 140-146 (heads are on 139
+		// and 149).
+		edit func(h *history) func([]Event) []Event
+		want []want
+	}{
+		{
+			name: "retention redacted record 145",
+			edit: func(*history) func([]Event) []Event {
+				return func(evs []Event) []Event {
+					for i, ev := range evs {
+						if ev.EventID == "r-145" {
+							evs[i] = RedactForRetention(ev)
+						}
+					}
+					return evs
+				}
+			},
+			want: []want{{"r-139", true, false}, {"r-140", false, false}, {"r-144", false, false},
+				{"r-146", true, false}, {"r-149", true, false}},
+		},
+		{
+			// Probe D: forged records after record 143, rejoined by a stub
+			// that carries 143's hash, so record 144 links to it.
+			name: "forged records rejoined after record 143",
+			edit: func(h *history) func([]Event) []Event {
+				return func(evs []Event) []Event {
+					var out []Event
+					for _, ev := range evs {
+						out = append(out, ev)
+						if ev.EventID == "r-143" {
+							out = append(out, forgedThrough(ev.EventHash, ev.EventHash, ev.Time.Add(time.Minute))...)
+						}
+					}
+					return out
+				}
+			},
+			want: []want{{"r-143", false, false}, {"forged-0", false, false}, {"forged-1", false, false},
+				{"r-144", true, false}, {"r-149", true, false}},
+		},
+		{
+			// Probe D2: the stub stands where record 143 stood, so no hash
+			// shows twice and a real record is gone without a trace.
+			name: "forged records in place of record 143",
+			edit: func(h *history) func([]Event) []Event {
+				return func(evs []Event) []Event {
+					var out []Event
+					for _, ev := range evs {
+						if ev.EventID == "r-143" {
+							out = append(out, forgedThrough(ev.PrevHash, ev.EventHash, ev.Time)...)
+							continue
+						}
+						out = append(out, ev)
+					}
+					return out
+				}
+			},
+			want: []want{{"r-142", false, false}, {"forged-0", false, false}, {"forged-1", false, false},
+				{"r-144", true, false}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHistory(300, 7)
+			rewriteBatch(h, 143, tc.edit(h))
+			rep, places := placesOf(t, h.input())
+			if rep.Result == ResultFail || rep.RecordsAfterNewestHead != 0 {
+				t.Fatalf("result %s, %d after the newest head; problems %q", rep.Result, rep.RecordsAfterNewestHead, rep.Problems)
+			}
+			for _, c := range tc.want {
+				p, ok := places[c.id]
+				if !ok {
+					t.Fatalf("record %s was not walked", c.id)
+				}
+				if rep.Witnessed(p) != c.witnessed || rep.AfterNewestHead(p) != c.tail {
+					t.Errorf("%s at place %d: witnessed %v, after the newest head %v; want %v, %v", c.id, p, rep.Witnessed(p), rep.AfterNewestHead(p), c.witnessed, c.tail)
+				}
+			}
+		})
+	}
+	// A head that names a stub vouches for nothing: the stub's hash is its
+	// writer's choice. The next head vouches only for what follows it.
+	h := newHistory(300, 7)
+	rewriteBatch(h, 149, func(evs []Event) []Event {
+		for i, ev := range evs {
+			if ev.EventID == "r-149" {
+				evs[i] = RedactForRetention(ev)
+			}
+		}
+		return evs
+	})
+	rep, places := placesOf(t, h.input())
+	if _, ok := places["r-149"]; ok || rep.Witnessed(places["r-148"]+1) {
+		t.Fatal("the stub was handed on, or a head vouches for it")
+	}
+	for id, witnessed := range map[string]bool{"r-139": true, "r-140": false, "r-148": false, "r-150": true, "r-159": true} {
+		if p := places[id]; rep.Witnessed(p) != witnessed || rep.AfterNewestHead(p) {
+			t.Errorf("head on a stub: %s at place %d: witnessed %v, after the newest head %v; want %v, false", id, p, rep.Witnessed(p), rep.AfterNewestHead(p), witnessed)
+		}
+	}
+}

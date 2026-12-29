@@ -158,8 +158,10 @@ type NodeReport struct {
 	MissingImports []ExpectedImport `json:"missing_imports,omitempty"`
 	// RecordsAfterNewestHead counts the records checked after the last one
 	// a witnessed head names. A head vouches for its record and every one
-	// before it, as each hashes into the next; it says nothing about the
-	// records after it. A running node ships a head every witness interval
+	// before it back to the last gap in the export or retention stub, as
+	// each of those hashes into the next; it says nothing about the records
+	// after it, or before that gap or stub. A stub's hash is not recomputed,
+	// so whoever wrote it chose it and could link forged records through it. A running node ships a head every witness interval
 	// (30 s by default), so a few are normal there. Zero with NoWitness,
 	// which checks no head.
 	RecordsAfterNewestHead int64 `json:"records_after_newest_head,omitempty"`
@@ -172,9 +174,10 @@ type NodeReport struct {
 
 	problems int
 	// vouched are the places (Witnessed) the witnessed heads vouch for: one
-	// range per stretch of chain the walk followed with no gap, from its
-	// first record to the last one a head names. A head says nothing about
-	// the records before a gap: nothing links them to it.
+	// range per stretch of chain the walk followed with no gap and no
+	// retention stub, from its first record to the last one a head names. A
+	// head says nothing about the records before a gap or a stub: nothing
+	// it can check links them to it.
 	vouched []placeRange
 }
 
@@ -183,7 +186,8 @@ type placeRange struct{ from, through int64 }
 
 // Witnessed reports whether a witnessed head vouches for the record the
 // walk checked at place (1 for the first, as SearchNodeAt numbers them): a
-// head names it or a record after it, with no gap in the export between.
+// head names it or a record after it, with no gap in the export and no
+// retention stub between.
 // Never with NoWitness, which checks no head.
 func (r NodeReport) Witnessed(place int64) bool {
 	for _, pr := range r.vouched {
@@ -197,7 +201,7 @@ func (r NodeReport) Witnessed(place int64) bool {
 // AfterNewestHead reports whether the record at place comes after the last
 // record a witnessed head names: one of the RecordsAfterNewestHead. A
 // record no head vouches for that is not one of them sits before a gap in
-// the export.
+// the export or a retention stub.
 func (r NodeReport) AfterNewestHead(place int64) bool {
 	return place > r.newestVouched()
 }
@@ -287,12 +291,13 @@ type nodeVerifier struct {
 
 	// headHashes holds every witnessed head the input names, in or before
 	// the window and the prior one: a record whose hash is one of them is
-	// vouched for, with every record before it. newestHeadAt is the
+	// vouched for, with every record before it back to the last gap or
+	// retention stub. newestHeadAt is the
 	// witness's time for the newest of them.
 	headHashes   map[string]bool
 	newestHeadAt time.Time
 	// stretchFrom is the place of the first record since the walk last
-	// resumed after a gap.
+	// resumed after a gap or passed a retention stub.
 	stretchFrom int64
 
 	// imports checks what moves carried onto the node.
@@ -431,7 +436,15 @@ func (v *nodeVerifier) feed(ev Event, where string) bool {
 		v.rep.EvidenceTo = &t
 	}
 	v.rep.RecordsChecked++
-	if v.headHashes[ev.EventHash] {
+	switch {
+	case ev.Kind == KindRetentionRedacted:
+		// A stub's event_hash cannot be recomputed: whoever wrote the stub
+		// chose it, so it can rejoin any records before it to the real
+		// chain after it. Like a gap, it ends the stretch: a head after it
+		// vouches for nothing before it, and a head that names it vouches
+		// for nothing at all (#2649 review, probes D and D2).
+		v.stretchFrom = v.rep.RecordsChecked + 1
+	case v.headHashes[ev.EventHash]:
 		v.rep.vouch(v.stretchFrom, v.rep.RecordsChecked)
 	}
 	v.match(ev.EventHash)

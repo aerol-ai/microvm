@@ -615,7 +615,8 @@ As soon as the restored cell has a leader:
    says some revokes may be missing. Wait a few minutes and run it again.
 
    What `--witness` covers: each witnessed head vouches for its record
-   and every record before it in that node's chain. The records after a
+   and every record before it in that node's chain, back to a gap in
+   the export or a retention stub. The records after a
    node's newest witnessed head link to it, but no head vouches for
    them, so anyone who can write the export could have added them. The
    command never acts on those. It lists them as `skipped (after the
@@ -629,8 +630,10 @@ As soon as the restored cell has a leader:
    commands, or run the command at a terminal with
    `--include-unwitnessed-tail`, which makes them too. That flag never
    goes with `--yes` or `--no-witness`. A line that says `skipped
-   (before a gap in the node's export; not covered by the witness)` is
-   in a node whose export lost records: no head links to it, so check
+   (before a gap or a retention stub in the node's chain; not covered by
+   the witness)` is in a node whose export lost records, or sits before
+   a retention stub. A stub is what retention leaves of an old record,
+   and its hash cannot be checked. No head links to the record, so check
    it by hand.
 
    With no witness bucket, `--no-witness` takes the place of `--witness`.
