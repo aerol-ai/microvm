@@ -144,7 +144,9 @@ resource "aws_instance" "obs" {
   key_name                    = local.effective_key_name
   iam_instance_profile        = aws_iam_instance_profile.obs[0].name
   associate_public_ip_address = true
-  # The cost guard's shutdown behavior, as on the nodes (#2395).
+  # The cost guard's shutdown behavior, as on the nodes (#2395). The obs
+  # node is never spot (it has no instance_market_options), so it always
+  # takes the variable; a spot node may not (nodes.tf, #2643).
   instance_initiated_shutdown_behavior = var.instance_initiated_shutdown_behavior
 
   root_block_device {

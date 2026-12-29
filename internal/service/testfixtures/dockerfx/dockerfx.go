@@ -24,9 +24,16 @@ import (
 	"time"
 )
 
+// The budgets are long because the operator runs this test on a machine
+// that is often busy with other containers. There, localstack took more
+// than 30 s to report S3 ready, and Docker API calls took more than 30 s
+// (#2613). A longer wait costs nothing when things are fast.
 const (
 	defaultSocketPath = "/var/run/docker.sock"
-	readyBudget       = 30 * time.Second
+	readyBudget       = 3 * time.Minute  // ReadyProbe passing after start
+	apiTimeout        = 2 * time.Minute  // one Docker API call
+	startBudget       = 3 * time.Minute  // create, start and inspect
+	pullBudget        = 10 * time.Minute // a first pull: localstack is over 1 GB
 	readyTick         = 200 * time.Millisecond
 	stopTimeoutSecs   = 5
 )
@@ -75,10 +82,19 @@ func Require(t testing.TB) *Client {
 	if _, err := os.Stat(socket); err != nil {
 		t.Skipf("dockerfx: socket %s unreachable (%v) — start Docker or see setup/multi-node-cert-sharing.md", socket, err)
 	}
-	c := &Client{
+	c := newClient(socket)
+	if _, err := c.do(context.Background(), http.MethodGet, "/info", nil, nil); err != nil {
+		t.Skipf("dockerfx: GET /info failed (%v) — Docker daemon not responding", err)
+	}
+	return c
+}
+
+// newClient is a client of the daemon on the Unix socket at socket.
+func newClient(socket string) *Client {
+	return &Client{
 		socketPath: socket,
 		http: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: apiTimeout,
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					return (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -86,10 +102,6 @@ func Require(t testing.TB) *Client {
 			},
 		},
 	}
-	if _, err := c.do(context.Background(), http.MethodGet, "/info", nil, nil); err != nil {
-		t.Skipf("dockerfx: GET /info failed (%v) — Docker daemon not responding", err)
-	}
-	return c
 }
 
 // EnsureNetwork creates a user-defined bridge if it doesn't already exist.
@@ -110,16 +122,18 @@ func (c *Client) EnsureNetwork(t testing.TB, name string) {
 }
 
 // Start pulls the image if missing, creates the container, starts it, and
-// blocks until the ReadyProbe passes (30s budget). Registers a t.Cleanup
+// blocks until the ReadyProbe passes (readyBudget). Registers a t.Cleanup
 // that stops and removes the container regardless of test outcome.
 func (c *Client) Start(t testing.TB, s Spec) *Container {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
-	if err := c.ensureImage(ctx, s.Image); err != nil {
+	pullCtx, cancelPull := context.WithTimeout(context.Background(), pullBudget)
+	err := c.ensureImage(pullCtx, s.Image)
+	cancelPull()
+	if err != nil {
 		t.Fatalf("dockerfx: pull %s: %v", s.Image, err)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), startBudget)
+	defer cancel()
 
 	portBindings := map[string][]map[string]string{}
 	exposedPorts := map[string]struct{}{}
@@ -227,14 +241,24 @@ func (c *Container) Stop() {
 
 // --- internals -------------------------------------------------------------
 
+// ensureImage pulls image only when the daemon does not have it. A pull
+// always asks the registry, even for an image the daemon has, so it fails
+// when the registry is down or refuses the pull: an image loaded by hand
+// (docker load, or a local build under the same name) was never used.
 func (c *Client) ensureImage(ctx context.Context, image string) error {
+	if _, err := c.do(ctx, http.MethodGet, "/images/"+image+"/json", nil, nil); err == nil {
+		return nil
+	}
 	q := url.Values{}
 	q.Set("fromImage", image)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://docker/images/create?"+q.Encode(), nil)
 	if err != nil {
 		return err
 	}
-	resp, err := c.http.Do(req)
+	// The pull streams its progress until it is done, which can take
+	// longer than apiTimeout; ctx (pullBudget) bounds it instead.
+	pull := &http.Client{Transport: c.http.Transport}
+	resp, err := pull.Do(req)
 	if err != nil {
 		return err
 	}
