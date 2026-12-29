@@ -59,6 +59,10 @@ type fakeCell struct {
 	onPull func()
 	// ignoreSince answers every held event, as no real server does.
 	ignoreSince bool
+	// overfill answers more events than the pull asked for.
+	overfill bool
+	// onConfirm runs at each confirm, before its answer.
+	onConfirm func(through uint64)
 }
 
 func newFakeCell(events ...cluster.ActionLogEvent) *fakeCell {
@@ -93,7 +97,7 @@ func (c *fakeCell) FetchActionLog(_ context.Context, since uint64, limit int) (c
 			continue
 		}
 		p.Held++
-		if e.End() > since && len(p.Events) < limit {
+		if e.End() > since && (len(p.Events) < limit || c.overfill) {
 			p.Events = append(p.Events, e)
 		}
 	}
@@ -104,6 +108,9 @@ func (c *fakeCell) ConfirmActionLog(_ context.Context, through uint64, head stri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.confirms = append(c.confirms, through)
+	if c.onConfirm != nil {
+		c.onConfirm(through)
+	}
 	if c.confirmErr != nil {
 		return cluster.ActionLogConfirmAnswer{}, c.confirmErr
 	}
@@ -303,6 +310,23 @@ func (h *harness) pass(t *testing.T) bool {
 	return more
 }
 
+// held runs a pass that must end held: it did its work, and is not a
+// finished pass.
+func (h *harness) held(t *testing.T) {
+	t.Helper()
+	if _, err := h.x.Pass(context.Background()); !errors.Is(err, errHeld) {
+		t.Fatalf("pass = %v, want the gateway held", err)
+	}
+}
+
+// release writes the release file with seq, as a person does.
+func (h *harness) release(t *testing.T, seq string) {
+	t.Helper()
+	if err := os.WriteFile(h.path+ReleaseSuffix, []byte(seq+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (h *harness) saved(t *testing.T) cursor {
 	t.Helper()
 	raw, err := os.ReadFile(h.path)
@@ -347,7 +371,7 @@ func TestExportWritesAndConfirms(t *testing.T) {
 	if c := h.cell.confirmCalls(); len(c) != 1 || c[0] != 3 || h.cell.confirmed != 3 {
 		t.Fatalf("confirms %v, cell confirmed %d; want one confirm of 3", c, h.cell.confirmed)
 	}
-	if got := h.saved(t); got != (cursor{Cell: "cell-a", Seq: 3, Hash: events[2].Hash}) {
+	if got := h.saved(t); got != (cursor{Cell: "cell-a", Seq: 3, Hash: events[2].Hash, Pulled: true, Confirmed: mark{Seq: 3, Hash: events[2].Hash}}) {
 		t.Fatalf("saved cursor = %+v", got)
 	}
 	if cursorGauge.Value() != 3 || lagGauge.Value() != 0 || lastPassGauge.Value() != t0.Unix() {
@@ -463,7 +487,9 @@ func TestExportRewindsWhenTheCellWentBack(t *testing.T) {
 	if more := h.pass(t); more || rewindsTotal.Value() != rewinds || h.saved(t).Seq != 6 {
 		t.Fatalf("the first page below the cursor: more %v, %d rewinds, cursor %+v; want a wait", more, rewindsTotal.Value()-rewinds, h.saved(t))
 	}
-	if more := h.pass(t); !more || rewindsTotal.Value()-rewinds != 1 || h.saved(t) != (cursor{Cell: "cell-a", Seq: 3}) {
+	// The cell's confirm is 3: the export holds the hash there, so the
+	// first event after the rewind is checked against it.
+	if more := h.pass(t); !more || rewindsTotal.Value()-rewinds != 1 || h.saved(t) != (cursor{Cell: "cell-a", Seq: 3, Hash: old[2].Hash, Pulled: true}) {
 		t.Fatalf("pass on a cell that went back: more %v, %d rewinds, cursor %+v", more, rewindsTotal.Value()-rewinds, h.saved(t))
 	}
 	h.pass(t)
@@ -555,43 +581,177 @@ func TestExportRewindsWhenTheNextEventDoesNotChain(t *testing.T) {
 }
 
 // An event that does not chain where nothing explains it counts a chain
-// break and is exported all the same; so is one after a confirmed cursor.
+// break and is exported all the same, with the events after it; but the
+// gateway confirms nothing from there on, and no pass counts as finished,
+// until a person releases the hold, across a restart too. A release file
+// that names another number releases nothing. So is one after a
+// confirmed cursor.
 func TestExportCountsAChainBreak(t *testing.T) {
 	events := chain("", 1, "e1", "e2", "e3", "e4")
 	events[2].Reason = "changed after it was hashed"
 	h := newHarness(t, newFakeCell(events...), newFakeStream(), nil)
 	breaks := chainBreaksTotal.Value()
-	h.pass(t)
-	if chainBreaksTotal.Value()-breaks != 1 || len(h.st.written()) != 4 || h.cell.confirmed != 4 {
-		t.Fatalf("%d breaks, writes %v, confirmed %d", chainBreaksTotal.Value()-breaks, h.st.written(), h.cell.confirmed)
+	lastPassGauge.Set(0)
+	h.held(t)
+	if chainBreaksTotal.Value()-breaks != 1 || len(h.st.written()) != 4 || h.cell.confirmed != 0 || len(h.cell.confirmCalls()) != 0 {
+		t.Fatalf("%d breaks, writes %v, confirms %v; want the events written and no confirm", chainBreaksTotal.Value()-breaks, h.st.written(), h.cell.confirmCalls())
 	}
-	if !strings.Contains(h.logs.String(), "does not chain") {
-		t.Fatal("the chain break was not logged")
+	if !strings.Contains(h.logs.String(), "does not chain") || heldGauge.Value() != 1 || lastPassGauge.Value() != 0 {
+		t.Fatalf("held gauge %d, last pass %d, logs:\n%s", heldGauge.Value(), lastPassGauge.Value(), h.logs.String())
+	}
+	if got := h.saved(t); got.Seq != 4 || got.Held.Seq != 3 || got.Held.Stop {
+		t.Fatalf("saved cursor = %+v, want 4 held at 3", got)
+	}
+
+	// A restart keeps the hold; a pass with nothing new counts nothing.
+	h.x = h.build(t)
+	*h.clock = h.clock.Add(time.Hour)
+	h.held(t)
+	if chainBreaksTotal.Value()-breaks != 1 || len(h.cell.confirmCalls()) != 0 {
+		t.Fatalf("after a restart: %d breaks, confirms %v", chainBreaksTotal.Value()-breaks, h.cell.confirmCalls())
+	}
+	h.release(t, "4")
+	h.held(t)
+	if !strings.Contains(h.logs.String(), "does not name the held number") {
+		t.Fatal("a release file with another number was not logged")
+	}
+	h.release(t, "3")
+	h.pass(t)
+	if h.cell.confirmed != 4 || heldGauge.Value() != 0 || h.saved(t).Held != (hold{}) {
+		t.Fatalf("after the release: confirmed %d, held %d, cursor %+v", h.cell.confirmed, heldGauge.Value(), h.saved(t))
+	}
+	if _, err := os.Stat(h.path + ReleaseSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the release file is still there: %v", err)
 	}
 
 	h.cell.add("e5")
 	h.cell.history[4].Action = "changed too"
-	h.pass(t)
-	if chainBreaksTotal.Value()-breaks != 2 || h.saved(t).Seq != 5 {
+	h.held(t)
+	if chainBreaksTotal.Value()-breaks != 2 || h.saved(t).Seq != 5 || h.saved(t).Held.Seq != 5 {
 		t.Fatalf("a break after a confirmed cursor: %d breaks, cursor %+v", chainBreaksTotal.Value()-breaks, h.saved(t))
 	}
 }
 
+// A hole: the cell leaves out numbers that no gateway confirmed, with no
+// gap marker (the review of #2652: one server's page, or a cell that
+// hides events). The gateway writes nothing from the hole on, counts a
+// chain break and the missing numbers, confirms nothing, and finishes no
+// pass, on a stream that reads back and on one that does not. Once a
+// person releases it, it writes its own gap marker for the hole and goes
+// on.
+func TestExportHoleIsAChainBreak(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8")
+	for _, noRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noRead=%v", noRead), func(t *testing.T) {
+			cell := newFakeCell(append(append([]cluster.ActionLogEvent{}, events[:5]...), events[7])...)
+			cell.confirmed = 5
+			st := newFakeStream()
+			st.noRead = noRead
+			st.hold("cell-a", events[:5]...)
+			h := newHarness(t, cell, st, &cursor{Cell: "cell-a", Seq: 5, Hash: events[4].Hash})
+			breaks, gaps := chainBreaksTotal.Value(), gapEventsTotal.Value()
+			lastPassGauge.Set(0)
+			h.held(t)
+			if chainBreaksTotal.Value()-breaks != 1 || gapEventsTotal.Value()-gaps != 2 || len(st.written()) != 0 ||
+				len(cell.confirmCalls()) != 0 || lastPassGauge.Value() != 0 || heldGauge.Value() != 1 {
+				t.Fatalf("%d breaks, %d gap events, writes %v, confirms %v, last pass %d", chainBreaksTotal.Value()-breaks,
+					gapEventsTotal.Value()-gaps, st.written(), cell.confirmCalls(), lastPassGauge.Value())
+			}
+			if got := h.saved(t); got.Seq != 5 || got.Held.Seq != 6 || !got.Held.Stop {
+				t.Fatalf("saved cursor = %+v, want 5 held at 6", got)
+			}
+			h.held(t)
+			if chainBreaksTotal.Value()-breaks != 1 {
+				t.Fatal("the same hole counted again on the next pass")
+			}
+
+			h.release(t, "6")
+			h.pass(t)
+			marker := st.object(t, key(6))
+			if marker.Event.Phase != cluster.ActionLogPhaseGap || marker.Event.GapTo != 7 || marker.Event.Actor != "gateway" ||
+				marker.PrevHash != events[4].Hash || !strings.Contains(marker.Note, "a person released") {
+				t.Fatalf("the gateway's gap marker = %+v", marker)
+			}
+			if after := st.object(t, key(8)); after.PrevHash != "" || cell.confirmed != 8 {
+				t.Fatalf("event 8 after the hole: %+v, confirmed %d", after, cell.confirmed)
+			}
+		})
+	}
+}
+
+// What the cell may leave out with no hold. A fresh gateway on a cell that
+// never exported starts at the oldest event the cell still has (older
+// ones rolled off before any export), and checks it against the export
+// where it can. On a cell that exports, a gap marker stands for what was
+// dropped. But a fresh gateway on a cell that exports, whose first event
+// is past the cell's confirm, has found a hole.
+func TestExportFirstExport(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3", "e4", "e5", "e6")
+	cell := newFakeCell(events[3:]...)
+	h := newHarness(t, cell, newFakeStream(), nil)
+	breaks := chainBreaksTotal.Value()
+	h.pass(t)
+	if obj := h.st.object(t, key(4)); obj.PrevHash != "" || chainBreaksTotal.Value() != breaks || cell.confirmed != 6 {
+		t.Fatalf("a first export from 4: %+v, %d breaks, confirmed %d", obj, chainBreaksTotal.Value()-breaks, cell.confirmed)
+	}
+
+	cell = newFakeCell(events[3:]...)
+	cell.confirmed = 2 // exporting, but 3 is in no export
+	h = newHarness(t, cell, newFakeStream(), nil)
+	h.held(t)
+	if got := h.saved(t); got.Held.Seq != 1 || !got.Held.Stop || len(h.st.written()) != 0 || chainBreaksTotal.Value()-breaks != 1 {
+		t.Fatalf("a hole before a fresh gateway's first event: cursor %+v, writes %v", got, h.st.written())
+	}
+}
+
+// A restarted gateway checks the next event against the hash in its saved
+// cursor, with no read of the export: a cell that changed the event after
+// the cursor is caught on a stream that cannot read back.
+func TestExportRestartMidChain(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3", "e4", "e5")
+	forged := chain("forged", 4, "e4", "e5")
+	cell := newFakeCell(append(append([]cluster.ActionLogEvent{}, events[:3]...), forged...)...)
+	cell.confirmed = 3
+	st := newFakeStream()
+	st.noRead = true
+	h := newHarness(t, cell, st, &cursor{Cell: "cell-a", Seq: 3, Hash: events[2].Hash, Confirmed: mark{Seq: 3, Hash: events[2].Hash}})
+	breaks := chainBreaksTotal.Value()
+	h.held(t)
+	if chainBreaksTotal.Value()-breaks != 1 || h.saved(t).Held.Seq != 4 || cell.confirmed != 3 {
+		t.Fatalf("a forged event after a restart: %d breaks, cursor %+v", chainBreaksTotal.Value()-breaks, h.saved(t))
+	}
+
+	cell = newFakeCell(events...)
+	cell.confirmed = 3
+	st = newFakeStream()
+	st.noRead = true
+	h = newHarness(t, cell, st, &cursor{Cell: "cell-a", Seq: 3, Hash: events[2].Hash})
+	h.pass(t)
+	if chainBreaksTotal.Value()-breaks != 1 || cell.confirmed != 5 {
+		t.Fatalf("an honest event after a restart: %d breaks, confirmed %d", chainBreaksTotal.Value()-breaks, cell.confirmed)
+	}
+}
+
 // Another gateway exported and confirmed the events before this one's
-// first: the gateway checks its first event against what the export holds
-// before it, when the stream can read it back.
+// first: the cell's confirm explains the jump, and the gateway checks its
+// first event against what the export holds before it, when the stream
+// can read it back. A file export holds only this gateway's own writes,
+// so finding nothing there is no hole. A read that fails fails the pass:
+// the gateway never skips a check it could make.
 func TestExportChecksAJumpAgainstTheExport(t *testing.T) {
 	events := chain("", 1, "e1", "e2", "e3", "e4", "e5", "e6", "e7")
 	for _, tc := range []struct {
-		name   string
-		anchor string
-		noRead bool
-		breaks int64
-		prev   string
+		name      string
+		anchor    string
+		noRead    bool
+		breaks    int64
+		prev      string
+		confirmed uint64
 	}{
-		{"the export holds the event before", events[4].Hash, false, 0, events[4].Hash},
-		{"the export holds another event there", "other", false, 1, "other"},
-		{"the stream cannot read back", events[4].Hash, true, 0, ""},
+		{"the export holds the event before", events[4].Hash, false, 0, events[4].Hash, 7},
+		{"the export holds another event there", "other", false, 1, "other", 5},
+		{"the stream cannot read back", events[4].Hash, true, 0, "", 7},
+		{"the export does not hold it", "", false, 0, "", 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cell := newFakeCell(events...)
@@ -599,30 +759,37 @@ func TestExportChecksAJumpAgainstTheExport(t *testing.T) {
 			st := newFakeStream()
 			st.noRead = tc.noRead
 			st.hold("cell-a", events[:4]...)
-			st.hold("cell-a", cluster.ActionLogEvent{Seq: 5, Hash: tc.anchor})
+			if tc.anchor != "" {
+				st.hold("cell-a", cluster.ActionLogEvent{Seq: 5, Hash: tc.anchor})
+			}
 			h := newHarness(t, cell, st, nil)
 			breaks := chainBreaksTotal.Value()
-			h.pass(t)
+			_, err := h.x.Pass(context.Background())
+			if (tc.breaks != 0) != errors.Is(err, errHeld) || (tc.breaks == 0 && err != nil) {
+				t.Fatalf("pass = %v", err)
+			}
 			if chainBreaksTotal.Value()-breaks != tc.breaks {
 				t.Fatalf("%d chain breaks, want %d", chainBreaksTotal.Value()-breaks, tc.breaks)
 			}
 			if obj := st.object(t, key(6)); obj.PrevHash != tc.prev {
 				t.Fatalf("event 6's prev hash %q, want %q", obj.PrevHash, tc.prev)
 			}
-			if got := st.written(); len(got) != 2 || cell.confirmed != 7 {
-				t.Fatalf("writes %v confirmed %d", got, cell.confirmed)
+			if got := st.written(); len(got) != 2 || cell.confirmed != tc.confirmed {
+				t.Fatalf("writes %v confirmed %d, want %d", got, cell.confirmed, tc.confirmed)
 			}
 		})
 	}
-	t.Run("a failed read checks nothing", func(t *testing.T) {
+	t.Run("a failed read fails the pass", func(t *testing.T) {
 		cell := newFakeCell(events...)
 		cell.confirmed = 5
 		st := newFakeStream()
 		st.readErr = errors.New("throttled")
 		h := newHarness(t, cell, st, nil)
-		h.pass(t)
-		if obj := st.object(t, key(6)); obj.PrevHash != "" || !strings.Contains(h.logs.String(), "could not read the event before") {
-			t.Fatalf("event 6 after a failed read: %+v", obj)
+		if _, err := h.x.Pass(context.Background()); err == nil || !strings.Contains(err.Error(), "read event 5 back") {
+			t.Fatalf("a failed read = %v", err)
+		}
+		if len(st.written()) != 0 || cell.confirmed != 5 || h.saved(t).Seq != 0 {
+			t.Fatalf("a failed read wrote %v, confirmed %d", st.written(), cell.confirmed)
 		}
 	})
 }
@@ -638,11 +805,14 @@ func TestExportGapMarkers(t *testing.T) {
 	withGap := []cluster.ActionLogEvent{full[0], full[1], gap, full[6]}
 
 	h := newHarness(t, newFakeCell(withGap...), newFakeStream(), nil)
-	breaks := chainBreaksTotal.Value()
+	breaks, gaps := chainBreaksTotal.Value(), gapEventsTotal.Value()
 	h.pass(t)
 	obj := h.st.object(t, key(3))
 	if obj.Seq != 3 || obj.Event.GapTo != 6 || obj.PrevHash != "" || h.st.hashAt(key(7)) != full[6].Hash {
 		t.Fatalf("gap object %+v, writes %v", obj, h.st.written())
+	}
+	if gapEventsTotal.Value()-gaps != 4 || !strings.Contains(h.logs.String(), "a gap marker stands for them") {
+		t.Fatalf("the gateway counted %d gap events, want 4", gapEventsTotal.Value()-gaps)
 	}
 	if after := h.st.object(t, key(7)); after.PrevHash != full[5].Hash || chainBreaksTotal.Value() != breaks || h.cell.confirmed != 7 {
 		t.Fatalf("the event after the gap: prev %q, %d breaks, confirmed %d", after.PrevHash, chainBreaksTotal.Value()-breaks, h.cell.confirmed)
@@ -658,8 +828,79 @@ func TestExportGapMarkers(t *testing.T) {
 	if obj.Seq != 5 || obj.Event.Seq != 3 || obj.Event.GapTo != 6 || st.reads != 0 {
 		t.Fatalf("a gap that starts inside the export: object %+v, %d reads", obj, st.reads)
 	}
-	if got := st.written(); len(got) != 2 || got[1] != key(7) || chainBreaksTotal.Value() != breaks {
-		t.Fatalf("writes %v, %d breaks", got, chainBreaksTotal.Value()-breaks)
+	if got := st.written(); len(got) != 2 || got[1] != key(7) || chainBreaksTotal.Value() != breaks || gapEventsTotal.Value()-gaps != 6 {
+		t.Fatalf("writes %v, %d breaks, %d gap events", got, chainBreaksTotal.Value()-breaks, gapEventsTotal.Value()-gaps)
+	}
+
+	// A marker that starts past a hole nobody confirmed: the hole holds
+	// the gateway; the marker covers only its own numbers.
+	late := gap
+	late.Seq = 4
+	cell = newFakeCell(full[0], full[1], late, full[6])
+	cell.confirmed = 1
+	h = newHarness(t, cell, newFakeStream(), &cursor{Cell: "cell-a", Seq: 2, Hash: full[1].Hash})
+	h.held(t)
+	if got := h.saved(t); got.Held.Seq != 3 || !got.Held.Stop || len(h.st.written()) != 0 {
+		t.Fatalf("a marker after a hole: cursor %+v, writes %v", got, h.st.written())
+	}
+}
+
+// Events the cell's FSM never writes are refused: nothing from there on is
+// written, the gateway counts a chain break and holds. A release takes the
+// event once, as a stub with the cell's hash, so the event after it is
+// still checked.
+func TestExportRefusesAnEventTheCellNeverWrites(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3")
+	odd := func(e cluster.ActionLogEvent) cluster.ActionLogEvent {
+		e.Hash = cluster.ActionLogChainHash(events[2].Hash, e)
+		return e
+	}
+	base := cluster.ActionLogEvent{Seq: 4, V: 1, At: t0, Phase: cluster.ActionLogPhaseOutcome, Action: "x", Actor: "fleet"}
+	for _, tc := range []struct {
+		name string
+		e    cluster.ActionLogEvent
+		why  string
+	}{
+		{"a normal event with a gap_to", odd(func() cluster.ActionLogEvent { e := base; e.GapTo = 9; return e }()), "names gap_to 9"},
+		{"a gap marker that ends before it starts", func() cluster.ActionLogEvent {
+			e := base
+			e.Phase, e.GapTo, e.Hash = cluster.ActionLogPhaseGap, 3, events[2].Hash
+			return e
+		}(), "ends at 3"},
+		{"a reason past the bounds", odd(func() cluster.ActionLogEvent { e := base; e.Reason = strings.Repeat("r", 1<<16); return e }()), "past the bounds"},
+		{"a hash that is not hex", func() cluster.ActionLogEvent { e := base; e.Hash = strings.Repeat("Z", 64); return e }(), "not a SHA-256"},
+		{"a hash of another length", func() cluster.ActionLogEvent { e := base; e.Hash = strings.Repeat("a", 1<<20); return e }(), "not a SHA-256"},
+		{"an event numbered 0", func() cluster.ActionLogEvent { e := base; e.Seq, e.GapTo, e.Hash = 0, 4, events[2].Hash; return e }(), "numbered 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cell := newFakeCell(append(append([]cluster.ActionLogEvent{}, events...), tc.e)...)
+			h := newHarness(t, cell, newFakeStream(), nil)
+			breaks := chainBreaksTotal.Value()
+			h.held(t)
+			got := h.saved(t)
+			if chainBreaksTotal.Value()-breaks != 1 || got.Seq != 3 || got.Held.Seq != 4 || !got.Held.Stop ||
+				!strings.Contains(got.Held.Why, tc.why) || len(h.st.written()) != 3 || cell.confirmed != 0 {
+				t.Fatalf("%d breaks, cursor %+v, writes %v", chainBreaksTotal.Value()-breaks, got, h.st.written())
+			}
+		})
+	}
+
+	// The release: a stub at 4 with the cell's hash, then 5 is checked.
+	e4 := odd(func() cluster.ActionLogEvent { e := base; e.GapTo = 9; return e }())
+	cell := newFakeCell(append(append([]cluster.ActionLogEvent{}, events...), e4)...)
+	cell.history = append(cell.history, chain(e4.Hash, 10, "e10")...)
+	h := newHarness(t, cell, newFakeStream(), nil)
+	h.held(t)
+	h.release(t, "4")
+	breaks := chainBreaksTotal.Value()
+	h.held(t)
+	stub := h.st.object(t, key(4))
+	if stub.Event.Phase != "refused" || stub.Hash != e4.Hash || !strings.Contains(stub.Note, "names gap_to 9") {
+		t.Fatalf("stub = %+v", stub)
+	}
+	// e4 claimed 4 to 9: the next event, 10, leaves 5-9 out, a hole.
+	if got := h.saved(t); got.Seq != 4 || got.Held.Seq != 5 || chainBreaksTotal.Value()-breaks != 1 {
+		t.Fatalf("after the stub: cursor %+v", got)
 	}
 }
 
@@ -691,7 +932,7 @@ func TestExportFailures(t *testing.T) {
 	if _, err := h.x.Pass(ctx); err == nil || !strings.Contains(err.Error(), "write event 1") {
 		t.Fatalf("a failed write = %v", err)
 	}
-	if got := h.saved(t); got != (cursor{Cell: "cell-a"}) {
+	if got := h.saved(t); got != (cursor{Cell: "cell-a", Pulled: true}) {
 		t.Fatalf("cursor after a pass that wrote nothing = %+v, want the cell at 0", got)
 	}
 
@@ -706,6 +947,16 @@ func TestExportFailures(t *testing.T) {
 		t.Fatalf("cursor after a failed write = %+v, want event 1", got)
 	}
 
+	// The fork key holds another object: only something other than this
+	// stream's writes can, so the pass fails.
+	st = newFakeStream()
+	st.hold("cell-a", chain("x", 2, "other")...)
+	st.objects[forkKey(2, events[1].Hash)] = auditexport.ActionLogObject{Cell: "cell-a", Seq: 2, Hash: "not-this"}
+	h = newHarness(t, newFakeCell(events...), st, nil)
+	if _, err := h.x.Pass(ctx); err == nil || !strings.Contains(err.Error(), "fork key of event 2 holds another object") {
+		t.Fatalf("a fork key with another object = %v", err)
+	}
+
 	cell = newFakeCell(events...)
 	cell.confirmErr = fmt.Errorf("%w: 3", cluster.ErrActionLogConfirm)
 	h = newHarness(t, cell, newFakeStream(), nil)
@@ -713,6 +964,22 @@ func TestExportFailures(t *testing.T) {
 	h.pass(t)
 	if c := cell.confirmCalls(); len(c) != 1 {
 		t.Fatalf("a 409 confirm was retried at once: %v", c)
+	}
+	// A second 409, with no pull between that shows a confirm past the
+	// first, fails the pass: a cell that refuses every confirm stalls.
+	*h.clock = h.clock.Add(DefaultConfirmEvery)
+	if _, err := h.x.Pass(ctx); err == nil || !strings.Contains(err.Error(), "refused a confirm again") {
+		t.Fatalf("a second 409 = %v", err)
+	}
+	// Another gateway's confirm past it explains a 409: the next one is
+	// the first again.
+	cell.mu.Lock()
+	cell.confirmed = 3
+	cell.mu.Unlock()
+	cell.add("e4")
+	*h.clock = h.clock.Add(DefaultConfirmEvery)
+	if _, err := h.x.Pass(ctx); err != nil {
+		t.Fatalf("a 409 after another gateway's confirm = %v", err)
 	}
 
 	cell = newFakeCell(events...)
@@ -751,6 +1018,233 @@ func TestExportFailures(t *testing.T) {
 	}
 }
 
+// A 404 from every server counts as a finished pass only before the
+// gateway's first page from the cell, and for offGrace at most, counted
+// from the first 404 across restarts. After either, it is a stall.
+func TestExportOffGrace(t *testing.T) {
+	ctx := context.Background()
+	cell := newFakeCell(chain("", 1, "e1")...)
+	cell.pullErr = cluster.ErrActionLogOff
+	h := newHarness(t, cell, newFakeStream(), nil)
+	if _, err := h.x.Pass(ctx); !errors.Is(err, cluster.ErrActionLogOff) || lastPassGauge.Value() != t0.Unix() || h.saved(t).OffSince != t0.Unix() {
+		t.Fatalf("the first 404 = %v, last pass %d, cursor %+v", err, lastPassGauge.Value(), h.saved(t))
+	}
+	h.x = h.build(t)
+	*h.clock = t0.Add(offGrace - time.Minute)
+	if _, err := h.x.Pass(ctx); err == nil || lastPassGauge.Value() != h.clock.Unix() {
+		t.Fatalf("a 404 within the grace, after a restart: last pass %d", lastPassGauge.Value())
+	}
+	*h.clock = t0.Add(offGrace)
+	if _, err := h.x.Pass(ctx); err == nil || lastPassGauge.Value() == h.clock.Unix() {
+		t.Fatal("a 404 past the grace counted as a finished pass")
+	}
+
+	// A page clears the grace; a 404 after it is a stall at once, and is
+	// logged as a failure, not as a cell with no log yet.
+	cell.pullErr = nil
+	h.pass(t)
+	if got := h.saved(t); !got.Pulled || got.OffSince != 0 {
+		t.Fatalf("cursor after a page = %+v", got)
+	}
+	cell.pullErr = cluster.ErrActionLogOff
+	*h.clock = h.clock.Add(time.Minute)
+	_, err := h.x.Pass(ctx)
+	if err == nil || lastPassGauge.Value() == h.clock.Unix() {
+		t.Fatal("a 404 after a page counted as a finished pass")
+	}
+	h.x.noteErr(err)
+	if !strings.Contains(h.logs.String(), "level=WARN msg=\"action-log export: pass failed") {
+		t.Fatalf("a 404 after a page was not logged as a failure:\n%s", h.logs.String())
+	}
+}
+
+// The cursor is on disk before the confirm goes: a crash between the two
+// never leaves the cell trimmed past what the gateway can account for.
+func TestExportSavesTheCursorBeforeTheConfirm(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3")
+	cell := newFakeCell(events...)
+	h := newHarness(t, cell, newFakeStream(), nil)
+	var onDisk cursor
+	cell.onConfirm = func(uint64) {
+		raw, err := os.ReadFile(h.path)
+		if err == nil {
+			_ = json.Unmarshal(raw, &onDisk)
+		}
+	}
+	h.pass(t)
+	if onDisk.Seq != 3 || onDisk.Hash != events[2].Hash {
+		t.Fatalf("the cursor on disk at the confirm = %+v, want 3", onDisk)
+	}
+}
+
+// A page with more events than the pull asked for: the gateway takes a
+// page's worth and pulls again for the rest.
+func TestExportTakesAtMostAPage(t *testing.T) {
+	cell := newFakeCell(chain("", 1, names("e", cluster.ActionLogPageMax+7)...)...)
+	cell.overfill = true
+	h := newHarness(t, cell, newFakeStream(), nil)
+	if more := h.pass(t); !more || len(h.st.written()) != cluster.ActionLogPageMax {
+		t.Fatalf("an overfull page: more %v, %d writes", more, len(h.st.written()))
+	}
+	h.pass(t)
+	if len(h.st.written()) != cluster.ActionLogPageMax+7 {
+		t.Fatalf("the next pull wrote %d in all", len(h.st.written()))
+	}
+}
+
+// An object over the export's bound is never written.
+func TestExportWritesNoObjectOverTheBound(t *testing.T) {
+	h := newHarness(t, newFakeCell(chain("", 1, "e1")...), newFakeStream(), nil)
+	h.x.cur.Cell = "cell-a"
+	e := chain("", 1, "e1")[0]
+	if err := h.x.write(context.Background(), 1, "", e, strings.Repeat("n", auditexport.ActionLogObjectMax)); !errors.Is(err, errTooBig) {
+		t.Fatalf("a write over 1 MiB = %v", err)
+	}
+	if len(h.st.written()) != 0 {
+		t.Fatal("an object over the bound was written")
+	}
+}
+
+// A CA rotation pins the cell's old id and its new one. The stream stays
+// under the old id while the pin holds it, and when the old id leaves the
+// pin, goes on under the new one from the same place, with the same hash,
+// so the next event is checked across the new cell= folder.
+func TestExportCarriesTheCursorAcrossACARotation(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3")
+	cell := newFakeCell(events[:2]...)
+	cell.ids = []string{"cell-a", "cell-b"}
+	h := newHarness(t, cell, newFakeStream(), nil)
+	h.pass(t)
+	if got := h.saved(t); got.Cell != "cell-a" || got.Next != "cell-b" {
+		t.Fatalf("during the rotation: cursor %+v", got)
+	}
+	cell.ids = []string{"cell-b"}
+	cell.history = append(cell.history, events[2])
+	breaks := chainBreaksTotal.Value()
+	*h.clock = h.clock.Add(DefaultConfirmEvery)
+	h.pass(t)
+	got := h.saved(t)
+	if got.Cell != "cell-b" || got.Next != "" || got.Seq != 3 || chainBreaksTotal.Value() != breaks {
+		t.Fatalf("after the rotation: cursor %+v, %d breaks", got, chainBreaksTotal.Value()-breaks)
+	}
+	obj := h.st.object(t, auditexport.ActionLogKey("", "cell-b", 3))
+	if obj.PrevHash != events[1].Hash || !strings.Contains(h.logs.String(), "CA rotation ended") {
+		t.Fatalf("event 3 under the new id: %+v", obj)
+	}
+
+	// A forged event after the rotation is still a chain break.
+	cell.history = append(cell.history, chain("forged", 4, "e4")...)
+	h.held(t)
+	if chainBreaksTotal.Value()-breaks != 1 {
+		t.Fatal("a forged event after a rotation was not a chain break")
+	}
+}
+
+// dedupReceiver is a webhook receiver that honors Idempotency-Key the
+// usual way: the first body under a key stays, a later one gets a 2xx and
+// is dropped. It cannot be read back. It keys by the key the webhook
+// backend sends: the number and the hash.
+type dedupReceiver struct {
+	mu      sync.Mutex
+	objects map[string]auditexport.ActionLogObject
+}
+
+func (s *dedupReceiver) PutActionLog(_ context.Context, o auditexport.ActionLogObject) (auditexport.ActionLogPut, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := auditexport.ActionLogEventKey("", o.Cell, o.Seq, o.Hash)
+	if o.Fork != "" {
+		k = auditexport.ActionLogForkKey("", o.Cell, o.Fork, o.Seq, o.Hash)
+	}
+	if _, ok := s.objects[k]; !ok {
+		s.objects[k] = o
+	}
+	return auditexport.ActionLogPutWritten, nil
+}
+
+func (s *dedupReceiver) ActionLogHash(context.Context, string, uint64) (string, bool, error) {
+	return "", false, auditexport.ErrNotImplemented
+}
+
+// A cell restored to 3 writes b4-b7 over a4-a5 that a webhook export
+// holds (the review of #2652). No restored event is deduped away: each
+// goes under its number and its hash. The gateway rewinds and counts it.
+// When its own last confirm is the cell's, it checks b4 against that hash
+// and goes on. When it is not (another gateway confirmed 3), it cannot
+// learn the hash at 3: it still writes the events, but holds its confirm
+// and counts a chain break; and an event there that the cell's FSM never
+// writes upgrades the hold to a stop.
+func TestExportRestoreOnADedupWebhook(t *testing.T) {
+	old := chain("", 1, "a1", "a2", "a3", "a4", "a5")
+	restored := append(append([]cluster.ActionLogEvent{}, old[:3]...), chain(old[2].Hash, 4, "b4", "b5", "b6", "b7")...)
+	for _, tc := range []struct {
+		name      string
+		confirmed mark
+		held      bool
+	}{
+		{"its own confirm is the cell's", mark{Seq: 3, Hash: old[2].Hash}, false},
+		{"another gateway confirmed it", mark{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cell := newFakeCell(restored...)
+			cell.confirmed = 3
+			st := &dedupReceiver{objects: map[string]auditexport.ActionLogObject{}}
+			for _, e := range old {
+				st.objects[auditexport.ActionLogEventKey("", "cell-a", e.Seq, e.Hash)] = auditexport.ActionLogObject{Cell: "cell-a", Seq: e.Seq, Hash: e.Hash}
+			}
+			path := filepath.Join(t.TempDir(), "cursor.json")
+			raw, _ := json.Marshal(cursor{Cell: "cell-a", Seq: 5, Hash: old[4].Hash, Confirmed: tc.confirmed})
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			x, err := New(Config{Source: cell, Stream: st, CursorPath: path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rewinds, breaks := rewindsTotal.Value(), chainBreaksTotal.Value()
+			for range 3 {
+				if _, err := x.Pass(context.Background()); err != nil && !(tc.held && errors.Is(err, errHeld)) {
+					t.Fatal(err)
+				}
+			}
+			for _, e := range restored[3:] {
+				if _, ok := st.objects[auditexport.ActionLogEventKey("", "cell-a", e.Seq, e.Hash)]; !ok {
+					t.Errorf("restored event %s never reached the export", e.Action)
+				}
+			}
+			if rewindsTotal.Value()-rewinds != 1 {
+				t.Fatalf("%d rewinds, want 1", rewindsTotal.Value()-rewinds)
+			}
+			if tc.held {
+				if chainBreaksTotal.Value()-breaks != 1 || cell.confirmed != 3 || x.cur.Held.Seq != 4 {
+					t.Fatalf("%d breaks, confirmed %d, hold %+v", chainBreaksTotal.Value()-breaks, cell.confirmed, x.cur.Held)
+				}
+				return
+			}
+			if chainBreaksTotal.Value() != breaks || cell.confirmed != 7 {
+				t.Fatalf("%d breaks, confirmed %d", chainBreaksTotal.Value()-breaks, cell.confirmed)
+			}
+		})
+	}
+
+	// After a rewind it cannot check, an event at that number the cell's
+	// FSM never writes turns the hold into a stop.
+	bad := chain(old[2].Hash, 4, "b4")[0]
+	bad.GapTo = 6
+	bad.Hash = cluster.ActionLogChainHash(old[2].Hash, bad)
+	cell := newFakeCell(append(append([]cluster.ActionLogEvent{}, old[:3]...), bad)...)
+	cell.confirmed = 3
+	cell.history = append(cell.history, chain(bad.Hash, 7, "b7")...)
+	st := &dedupReceiver{objects: map[string]auditexport.ActionLogObject{}}
+	h := newHarness(t, cell, newFakeStream(), &cursor{Cell: "cell-a", Seq: 8, Hash: "ffff"})
+	h.x.stream = st
+	h.pass(t) // below the cursor once: wait
+	h.held(t) // the rewind to 3, with no hash there
+	h.held(t) // the refusal at 4
+	if got := h.saved(t); got.Held.Seq != 4 || !got.Held.Stop || !strings.Contains(got.Held.Why, "names gap_to 6") {
+		t.Fatalf("hold = %+v", got.Held)
+	}
+}
 func TestNew(t *testing.T) {
 	cell, st := newFakeCell(), newFakeStream()
 	for _, cfg := range []Config{
@@ -918,8 +1412,132 @@ func TestNoteErrLogsAChangeOnce(t *testing.T) {
 	h.x.noteErr(errors.New("bucket down"))
 	h.x.noteErr(errors.New("bucket down"))
 	h.x.noteErr(errors.New("no leader"))
+	h.x.noteErr(fmt.Errorf("%w from 3", errHeld))
 	logs := h.logs.String()
-	if strings.Count(logs, "level=WARN") != 2 || strings.Count(logs, "level=DEBUG") != 1 {
+	if strings.Count(logs, "level=WARN") != 2 || strings.Count(logs, "level=DEBUG") != 1 ||
+		!strings.Contains(logs, "level=ERROR msg=\"action-log export: holding the confirm") {
 		t.Fatalf("logs:\n%s", logs)
+	}
+}
+
+// Each step that can fail on the paths of a hold, a release or a rewind
+// fails the pass, and moves nothing: a read of the export, the gateway's
+// own gap marker or stub, the release file it cannot remove, and the
+// cursor it cannot save at the end of a pass with no confirm due.
+func TestExportHoldPathFailures(t *testing.T) {
+	ctx := context.Background()
+	events := chain("", 1, "e1", "e2", "e3", "e4", "e5", "e6")
+
+	// A rewind whose read of the export fails: on two pulls below the
+	// cursor, and on a first event that does not chain.
+	for _, below := range []bool{true, false} {
+		history := events[:3]
+		if !below {
+			history = append(append([]cluster.ActionLogEvent{}, events[:3]...), chain("other", 4, "b4", "b5", "b6", "b7")...)
+		}
+		cell := newFakeCell(history...)
+		cell.confirmed = 2
+		st := newFakeStream()
+		st.readErr = errors.New("throttled")
+		h := newHarness(t, cell, st, &cursor{Cell: "cell-a", Seq: 5, Hash: events[4].Hash})
+		if below {
+			h.pass(t)
+		}
+		if _, err := h.x.Pass(ctx); err == nil || !strings.Contains(err.Error(), "read event 2 back") || h.saved(t).Seq != 5 {
+			t.Fatalf("a rewind with a failed read (below %v) = %v, cursor %+v", below, err, h.saved(t))
+		}
+	}
+
+	// A rewind to 0: the hash before the first event is "", known.
+	cell := newFakeCell(chain("", 1, "r1", "r2")...)
+	h := newHarness(t, cell, newFakeStream(), &cursor{Cell: "cell-a", Seq: 5, Hash: events[4].Hash})
+	h.pass(t)
+	h.pass(t)
+	h.pass(t)
+	if got := h.saved(t); got.Seq != 2 || got.Held != (hold{}) || cell.confirmed != 2 {
+		t.Fatalf("after a rewind to 0: cursor %+v, confirmed %d", got, cell.confirmed)
+	}
+
+	// The gateway's own gap marker, and its stub, fail to write.
+	cell = newFakeCell(append(append([]cluster.ActionLogEvent{}, events[:2]...), events[4])...)
+	st := newFakeStream()
+	h = newHarness(t, cell, st, &cursor{Cell: "cell-a", Seq: 2, Hash: events[1].Hash})
+	h.held(t)
+	h.release(t, "3")
+	st.putErr = errors.New("down")
+	if _, err := h.x.Pass(ctx); err == nil || !strings.Contains(err.Error(), "write event 3") {
+		t.Fatalf("a released hole whose marker fails = %v", err)
+	}
+	refused := odd4(events[2].Hash)
+	cell = newFakeCell(append(append([]cluster.ActionLogEvent{}, events[:3]...), refused)...)
+	st = newFakeStream()
+	h = newHarness(t, cell, st, nil)
+	h.held(t)
+	h.release(t, "4")
+	st.putErr = errors.New("down")
+	if _, err := h.x.Pass(ctx); err == nil || !strings.Contains(err.Error(), "write event 4") {
+		t.Fatalf("a released refusal whose stub fails = %v", err)
+	}
+
+	// A release file the gateway cannot remove: it keeps holding.
+	if os.Geteuid() != 0 {
+		cell = newFakeCell(append(append([]cluster.ActionLogEvent{}, events[:3]...), refused)...)
+		h = newHarness(t, cell, newFakeStream(), nil)
+		h.held(t)
+		h.release(t, "4")
+		dir := filepath.Dir(h.path)
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		h.x.checkRelease()
+		if h.x.cur.Held.Seq != 4 || !strings.Contains(h.logs.String(), "could not remove the release file") {
+			t.Fatalf("a release file that stays: hold %+v", h.x.cur.Held)
+		}
+		_ = os.Chmod(dir, 0o700)
+	}
+
+	// The cursor cannot be saved at the end of a pass that owes no
+	// confirm.
+	cell = newFakeCell(events[:2]...)
+	h = newHarness(t, cell, newFakeStream(), nil)
+	h.pass(t)
+	cell.add("e3")
+	h.x.path = filepath.Join(h.path, "under-a-file")
+	if _, err := h.x.Pass(ctx); err == nil || !strings.Contains(err.Error(), "save the cursor") {
+		t.Fatalf("a cursor that cannot be saved after a pass with no confirm = %v", err)
+	}
+}
+
+// odd4 is event 4 with a gap_to, as the cell's FSM never writes one,
+// hashed after prev.
+func odd4(prev string) cluster.ActionLogEvent {
+	e := cluster.ActionLogEvent{Seq: 4, GapTo: 9, V: 1, At: t0, Phase: cluster.ActionLogPhaseOutcome, Action: "x", Actor: "fleet"}
+	e.Hash = cluster.ActionLogChainHash(prev, e)
+	return e
+}
+
+// An event whose object would be over the export's bound is refused like
+// any event the cell's FSM never writes, and its stub (small) is written
+// once a person releases it.
+func TestExportRefusesAnObjectOverTheBound(t *testing.T) {
+	old := objectMax
+	t.Cleanup(func() { objectMax = old })
+	events := chain("", 1, "e1", "e2")
+	big := chain(events[1].Hash, 3, "e3")[0]
+	big.Reason = strings.Repeat("r", 500)
+	big.Hash = cluster.ActionLogChainHash(events[1].Hash, big)
+	// Small events and the stub are about 450-560 bytes; big is over 900.
+	objectMax = 800
+	cell := newFakeCell(append(append([]cluster.ActionLogEvent{}, events...), big)...)
+	h := newHarness(t, cell, newFakeStream(), nil)
+	h.held(t)
+	if got := h.saved(t); got.Held.Seq != 3 || !got.Held.Stop || !strings.Contains(got.Held.Why, "1 MiB") || len(h.st.written()) != 2 {
+		t.Fatalf("an object over the bound: cursor %+v, writes %v", got, h.st.written())
+	}
+	h.release(t, "3")
+	h.pass(t)
+	if stub := h.st.object(t, key(3)); stub.Event.Phase != "refused" || stub.Hash != big.Hash {
+		t.Fatalf("stub = %+v", stub)
 	}
 }

@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Delivery of the action log (plans/managed-sandbox-plane.md Phase 4g,
@@ -118,9 +121,12 @@ func (c *Cluster) ConfirmActionLog(ctx context.Context, through uint64, head str
 }
 
 // FetchActionLog is a gateway's pull: the events that end after since, at
-// most limit of them (ActionLogPageMax for 0), from the first server that
-// answers. ErrActionLogOff when the cell writes no action log (no link,
-// or a server on a build from before the pull, which answers 404).
+// most limit of them (ActionLogPageMax for 0), from any server. A page
+// from any server wins: one server's 404 (a build from before the pull,
+// such as a server that came back on its old build during a rollout)
+// never hides another's page, so every server is tried, as
+// FetchSigningKeys does. ErrActionLogOff only when no server answers with
+// a page and at least one answers 404; otherwise the first error.
 //
 // It also sets this node's outbox gauges from the answer (the names a
 // server sets from its FSM), so the customer's monitoring, which scrapes
@@ -131,16 +137,45 @@ func (a *Agent) FetchActionLog(ctx context.Context, since uint64, limit int) (Ac
 	if limit > 0 {
 		path += "&limit=" + strconv.Itoa(limit)
 	}
-	var page ActionLogPage
-	err := a.doServerJSON(ctx, http.MethodGet, path, nil, &page)
-	if isStatus(err, http.StatusNotFound) {
-		return ActionLogPage{}, fmt.Errorf("%w: %v", ErrActionLogOff, err)
+	members := a.controlPlaneMembers()
+	if len(members) == 0 {
+		// doServerJSON's own answer for a node with no server in view.
+		return ActionLogPage{}, a.doServerJSON(ctx, http.MethodGet, path, nil, nil)
 	}
-	if err != nil {
-		return ActionLogPage{}, err
+	var firstErr error
+	off := false
+	for _, m := range members {
+		var page ActionLogPage
+		err := a.tryServerMember(ctx, m, http.MethodGet, path, nil, &page)
+		if err == nil {
+			a.contact.record(time.Now())
+			publishActionLogPage(page)
+			return page, nil
+		}
+		if isStatus(err, http.StatusNotFound) {
+			off = true
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
-	publishActionLogPage(page)
-	return page, nil
+	if off {
+		return ActionLogPage{}, fmt.Errorf("%w: no server answered with a page, and one answered 404: %v", ErrActionLogOff, firstErr)
+	}
+	return ActionLogPage{}, firstErr
+}
+
+// ActionLogEventFits reports whether e is within the bounds the cell's FSM
+// keeps every event to (boundActionLogEvent): bounding it changes nothing.
+// A gateway refuses an event that does not fit, so a changed cell cannot
+// fill the gateway's memory or the customer's export with it.
+func ActionLogEventFits(e ActionLogEvent) bool {
+	b := boundActionLogEvent(e)
+	if !slices.Equal(b.Nodes, e.Nodes) {
+		return false
+	}
+	b.Nodes, e.Nodes = nil, nil
+	return reflect.DeepEqual(b, e)
 }
 
 // ConfirmActionLog sends a gateway's confirm. Only the leader takes it;

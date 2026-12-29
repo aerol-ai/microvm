@@ -42,10 +42,16 @@ import (
 //
 // s3 and file detect a fork themselves: they read the key first and write
 // only when it is free (s3 also with If-None-Match, so two gateways cannot
-// both write it). webhook and bus cannot read back, so they send the key
-// as the idempotency key, and the receiver dedups on it; a webhook
-// receiver that keeps the stream answers 409 for another event under a
-// key, and the gateway then sends the fork copy.
+// both write it). webhook and bus cannot read back, so a fork cannot be
+// found there. They key each event by its number and its hash instead
+// (ActionLogEventKey):
+//
+//	<prefix>/action-log/cell=<cell>/<seq, 20 digits>-<hash, 16>.json
+//
+// and send that as the idempotency key (webhook) or the message key
+// (bus). A receiver that dedups on it drops a second copy of the same
+// event, never another event under the same number: a restored cell's
+// events sit next to the old ones, and nothing is deduped away.
 
 // ActionLogObject is one event of a cell's action log, as the stream
 // writes it.
@@ -96,26 +102,48 @@ const (
 	HeaderActionLogFork = "X-Aerol-Action-Log-Fork"
 )
 
-// actionLogObjectMax bounds a read-back: an event's bounded fields keep it
+// ActionLogObjectMax bounds an object: an event's bounded fields keep it
 // near a few KiB, so anything far bigger is not an object this stream
-// wrote.
-const actionLogObjectMax = 1 << 20
+// wrote. A read-back reads no more, and a gateway writes no more.
+const ActionLogObjectMax = 1 << 20
 
 // ActionLogKey is the event's key in the stream.
 func ActionLogKey(prefix, cell string, seq uint64) string {
 	return path.Join(prefix, "action-log", "cell="+actionLogSafe(cell), fmt.Sprintf("%020d.json", seq))
 }
 
+// ActionLogEventKey is the key of the event at seq with hash on a stream
+// that cannot read back (webhook, bus): two events under one number get
+// two keys, so a receiver's dedup keeps both.
+func ActionLogEventKey(prefix, cell string, seq uint64, hash string) string {
+	return path.Join(prefix, "action-log", "cell="+actionLogSafe(cell), fmt.Sprintf("%020d-%s.json", seq, actionLogShortHash(hash)))
+}
+
 // ActionLogForkKey is a fork copy's key: the history it came from groups
 // a run of them, and the hash tells two forks of one seq apart, so a
 // retry writes the same key again.
 func ActionLogForkKey(prefix, cell, fork string, seq uint64, hash string) string {
+	return path.Join(prefix, "action-log", "cell="+actionLogSafe(cell), "forks", actionLogSafe(fork),
+		fmt.Sprintf("%020d-%s.json", seq, actionLogShortHash(hash)))
+}
+
+// actionLogShortHash is the first 16 characters of the hash, as a key
+// part: 64 bits tell two events under one number apart.
+func actionLogShortHash(hash string) string {
 	short := actionLogSafe(hash)
 	if len(short) > 16 {
 		short = short[:16]
 	}
-	return path.Join(prefix, "action-log", "cell="+actionLogSafe(cell), "forks", actionLogSafe(fork),
-		fmt.Sprintf("%020d-%s.json", seq, short))
+	return short
+}
+
+// writeOnlyKey is obj's key on a stream that cannot read back: the fork
+// key for a fork copy, else the number-and-hash key.
+func (obj ActionLogObject) writeOnlyKey(prefix string) string {
+	if obj.Fork != "" {
+		return ActionLogForkKey(prefix, obj.Cell, obj.Fork, obj.Seq, obj.Hash)
+	}
+	return ActionLogEventKey(prefix, obj.Cell, obj.Seq, obj.Hash)
 }
 
 // objectKey is obj's key: the fork key when obj is a fork copy.
@@ -203,7 +231,7 @@ func (b *s3Backend) s3ReadActionLog(ctx context.Context, get s3GetObjectAPI, key
 		return nil, false, err
 	}
 	defer out.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(out.Body, actionLogObjectMax))
+	body, err := io.ReadAll(io.LimitReader(out.Body, ActionLogObjectMax))
 	if err != nil {
 		return nil, false, err
 	}
@@ -365,13 +393,16 @@ func (b *fileBackend) ActionLogHash(_ context.Context, cell string, seq uint64) 
 	return hash, err == nil, err
 }
 
-// PutActionLog posts the event as one NDJSON line. The key goes as the
-// idempotency key (and as the batch id, so a receiver that dedups node
-// batches dedups these too). A receiver that keeps the stream answers 409
-// when another event stands under the key.
+// PutActionLog posts the event as one NDJSON line. Its number-and-hash
+// key (ActionLogEventKey) goes as the idempotency key, and as the batch
+// id, so a receiver that dedups node batches dedups these too, and never
+// drops another event under the same number. A 409 is what a receiver
+// with the usual Idempotency-Key rule answers while the first write of
+// the key is still in flight: the same write, so it is retried, never
+// read as a fork.
 func (b *webhookBackend) PutActionLog(ctx context.Context, obj ActionLogObject) (ActionLogPut, error) {
 	body := actionLogLine(obj)
-	key := obj.objectKey("")
+	key := obj.writeOnlyKey("")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.cfg.URL, bytes.NewReader(body))
 	if err != nil {
 		return 0, b.h.markErr(err)
@@ -402,9 +433,7 @@ func (b *webhookBackend) PutActionLog(ctx context.Context, obj ActionLogObject) 
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		b.h.markOK(1)
 		return ActionLogPutWritten, nil
-	case resp.StatusCode == http.StatusConflict:
-		return ActionLogPutOther, nil
-	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+	case resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 		return 0, b.h.markErr(Temporary(fmt.Errorf("audit export webhook status %d", resp.StatusCode)))
 	}
 	return 0, b.h.markErr(fmt.Errorf("audit export webhook status %d", resp.StatusCode))
@@ -415,10 +444,13 @@ func (b *webhookBackend) ActionLogHash(context.Context, string, uint64) (string,
 	return "", false, fmt.Errorf("%w: a webhook cannot read the action-log stream back", ErrNotImplemented)
 }
 
-// PutActionLog publishes the event with its key as the message key, so a
-// compacted topic keeps one event per key.
+// PutActionLog publishes the event with its number-and-hash key
+// (ActionLogEventKey) as the message key. A compacted topic keeps the
+// last message per key, so it keeps one copy of each event, and a
+// restored cell's event under an old number, with another hash, sits next
+// to the old one instead of replacing it.
 func (b *busBackend) PutActionLog(ctx context.Context, obj ActionLogObject) (ActionLogPut, error) {
-	if err := b.pub.Publish(ctx, b.topic, obj.objectKey(""), actionLogLine(obj)); err != nil {
+	if err := b.pub.Publish(ctx, b.topic, obj.writeOnlyKey(""), actionLogLine(obj)); err != nil {
 		return 0, b.h.markErr(Temporary(err))
 	}
 	b.h.markOK(1)

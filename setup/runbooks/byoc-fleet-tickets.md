@@ -581,13 +581,17 @@ Aerol's own action log (managed plane Phase 4g) is built:
   sequence number and a hash that chains it to the one before, so a
   reader sees a missing or changed event. A flat cluster writes none.
 - Your gateways bring it to you. Each gateway pulls the events, checks
-  the hash chain, and writes each event to your audit export as its own
-  object under `<prefix>/action-log/cell=<cell id>/`. Then it confirms,
-  and the cell drops an event only after your export holds it with the
-  same hash. With no audit export set, nothing is confirmed: the outbox
-  keeps the newest 10,000 events (4 MiB at most), and older ones roll
-  off. To check that it works, and for its alerts (`SandboxdActionLog*`),
-  see [action-log.md](action-log.md#check-that-it-works).
+  the hash chain against the last event it exported, and writes each
+  event to your audit export as its own object under
+  `<prefix>/action-log/cell=<cell id>/`. Then it confirms the last event
+  it wrote, with that event's hash. The cell drops the events up to there
+  only when that hash is its own. A gateway that finds a missing number,
+  a broken chain or an event it cannot take confirms nothing more, and
+  pages, until one of your people checks it and releases it. With no
+  audit export set, nothing is confirmed: the outbox keeps the newest
+  10,000 events (4 MiB at most), and older ones roll off. To check that
+  it works, and for its alerts (`SandboxdActionLog*`), see
+  [action-log.md](action-log.md#check-that-it-works).
 
 Each sandbox delete and API token delete now says who proposed it: one
 of your nodes, or one of the cell's servers. A token you revoke at your

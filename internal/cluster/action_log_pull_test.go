@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/internal/config"
 )
 
 // actionLogPullHandler serves the two delivery routes from c the way
@@ -148,10 +152,16 @@ func TestConfirmActionLogLeaderChecks(t *testing.T) {
 	if ans, err := c.ConfirmActionLog(ctx, 1, page.Events[0].Hash); err != nil || ans.Trimmed != 1 {
 		t.Fatalf("confirm 1 = %+v, %v", ans, err)
 	}
-	// At or below the last confirm the leader answers itself: even a
-	// hash that is not the outbox's is no fork there.
+	// At or below the last confirm the leader answers itself, with no
+	// Raft write: even a hash that is not the outbox's is no fork there.
+	// Every gateway of a cell confirms the same events, so a write per
+	// repeat would be a write per gateway per confirm.
+	before := c.raft.raft.LastIndex()
 	if ans, err := c.ConfirmActionLog(ctx, 1, "anything"); err != nil || ans != (ActionLogConfirmAnswer{}) {
 		t.Fatalf("a repeated confirm = %+v, %v; want nothing", ans, err)
+	}
+	if after := c.raft.raft.LastIndex(); after != before {
+		t.Fatalf("an equal confirm wrote Raft entries %d..%d, want none", before+1, after)
 	}
 	if got := c.ActionLogSince(0, 0); got.Forks != 0 || got.Confirmed != 1 || len(got.Events) != 1 {
 		t.Fatalf("after a repeated confirm: forks %d confirmed %d events %d", got.Forks, got.Confirmed, len(got.Events))
@@ -193,6 +203,75 @@ func TestActionLogChainHelpers(t *testing.T) {
 	gap.Hash = ActionLogChainHash("", gap)
 	if ActionLogEventChains("", gap) || gap.End() != 7 || e.End() != 1 {
 		t.Fatalf("gap marker chains or End is wrong: gap end %d, event end %d", gap.End(), e.End())
+	}
+}
+
+// A pull tries every server: a page from any one wins over another's 404
+// (a server on its old build during a rollout) or failure. Off only when
+// no server has a page and one answers 404; otherwise the first error.
+func TestFetchActionLogTriesEveryServer(t *testing.T) {
+	ca, base := tokenForwardCA(t)
+	serve := func(id string, h http.HandlerFunc) Member {
+		return Member{NodeID: id, InternalURL: tokenForwardServer(t, ca, id, JoinRoleServer, h).URL, Alive: true, Role: config.NodeRoleServer}
+	}
+	oldBuild := serve("srv-old", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+	broken := serve("srv-broken", func(w http.ResponseWriter, r *http.Request) { http.Error(w, "down", http.StatusInternalServerError) })
+	current := serve("srv-1", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(ActionLogPage{Last: 7, Confirmed: 3})
+	})
+	ctx := context.Background()
+	t.Cleanup(func() { publishActionLogPage(ActionLogPage{}) })
+	for name, members := range map[string][]Member{
+		"an old build's 404 first": {oldBuild, current},
+		"a failing server first":   {broken, current},
+		"both before the one":      {oldBuild, broken, current},
+	} {
+		if page, err := signingAgent(base, members...).FetchActionLog(ctx, 0, 0); err != nil || page.Last != 7 {
+			t.Fatalf("%s: %+v, %v; want the page", name, page, err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		members []Member
+		off     bool
+	}{
+		"only an old build":          {[]Member{oldBuild}, true},
+		"an old build and a failure": {[]Member{broken, oldBuild}, true},
+		"only a failure":             {[]Member{broken}, false},
+	} {
+		_, err := signingAgent(base, tc.members...).FetchActionLog(ctx, 0, 0)
+		if err == nil || errors.Is(err, ErrActionLogOff) != tc.off {
+			t.Fatalf("%s: %v, want off %v", name, err, tc.off)
+		}
+	}
+	if _, err := signingAgent(base).FetchActionLog(ctx, 0, 0); err == nil || errors.Is(err, ErrActionLogOff) {
+		t.Fatalf("no server in view = %v, want a plain error", err)
+	}
+}
+
+// ActionLogEventFits is the FSM's bounds: an event the FSM writes fits; a
+// field past its bound, broken text, or a node list longer than the FSM
+// keeps does not.
+func TestActionLogEventFits(t *testing.T) {
+	ok := ActionLogEvent{Seq: 1, V: actionLogEncodingV1, At: alT0, Phase: ActionLogPhaseOutcome, Action: "drain", Actor: "alice",
+		Nodes: []string{"w-1", "w-2"}, Reason: strings.Repeat("r", maxActionLogReason)}
+	if !ActionLogEventFits(ok) || !ActionLogEventFits(boundActionLogEvent(ActionLogEvent{Nodes: make([]string, maxActionLogNodes+9)})) {
+		t.Fatal("an event within the bounds does not fit")
+	}
+	for name, change := range map[string]func(*ActionLogEvent){
+		"a long reason":   func(e *ActionLogEvent) { e.Reason += "r" },
+		"a long action":   func(e *ActionLogEvent) { e.Action = strings.Repeat("a", maxActionLogWord+1) },
+		"a long call id":  func(e *ActionLogEvent) { e.CallID = strings.Repeat("c", maxActionLogLine+1) },
+		"broken text":     func(e *ActionLogEvent) { e.Target = "w-\xff" },
+		"too many nodes":  func(e *ActionLogEvent) { e.Nodes = make([]string, maxActionLogNodes+2) },
+		"a long node":     func(e *ActionLogEvent) { e.Nodes = []string{strings.Repeat("n", maxActionLogLine+1)} },
+		"a long asserted": func(e *ActionLogEvent) { e.AssertedBy = strings.Repeat("p", maxActionLogLine+1) },
+	} {
+		e := ok
+		e.Nodes = slices.Clone(ok.Nodes)
+		change(&e)
+		if ActionLogEventFits(e) {
+			t.Errorf("%s fits", name)
+		}
 	}
 }
 

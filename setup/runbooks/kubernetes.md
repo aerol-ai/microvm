@@ -2258,7 +2258,7 @@ Follow the runbook above before you remove the worker.
 
 **What it means.** On a remote cell, Aerol's action log is not reaching
 the customer's audit export: the cell's outbox has held half its cap for
-10 minutes. This alert and the four below are the same rules as in
+10 minutes. This alert and the five below are the same rules as in
 `setup/prometheus/sandboxd-alerts.yml`, so they keep those names and
 their runbook: [action-log.md](action-log.md#outbox-filling-sandboxdactionlogoutboxfilling).
 They only fire on a remote cell.
@@ -2269,7 +2269,8 @@ above.
 
 ## SandboxdActionLogGap
 
-The outbox dropped events before the export held them. See
+The outbox dropped events before the export held them, or a gateway
+found a hole and stopped. See
 [the runbook](action-log.md#gap-sandboxdactionloggap).
 
 ## SandboxdActionLogFork
@@ -2279,8 +2280,15 @@ after a restore. See [the runbook](action-log.md#fork-sandboxdactionlogfork).
 
 ## SandboxdActionLogChainBreak
 
-An action-log event breaks the hash chain. See
+An action-log event breaks the hash chain, and a gateway pod holds its
+confirm until a person releases it. See
 [the runbook](action-log.md#chain-break-sandboxdactionlogchainbreak).
+
+## SandboxdActionLogExportRewound
+
+The cell's action log went back under a gateway pod, most often after a
+restore. See
+[the runbook](action-log.md#export-rewound-sandboxdactionlogexportrewound).
 
 ## SandboxdActionLogExportStalled
 

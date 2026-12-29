@@ -54,6 +54,12 @@ func TestActionLogKeys(t *testing.T) {
 	if fork.objectKey("p") != ActionLogForkKey("p", "cell-1", "g", 7, "h7") || alObject(7, "h7").objectKey("p") != ActionLogKey("p", "cell-1", 7) {
 		t.Fatal("objectKey does not pick the fork key for a fork copy")
 	}
+	if got := ActionLogEventKey("p", "cell-1", 7, "0123456789abcdef0123"); got != "p/action-log/cell=cell-1/00000000000000000007-0123456789abcdef.json" {
+		t.Fatalf("event key = %q", got)
+	}
+	if fork.writeOnlyKey("p") != ActionLogForkKey("p", "cell-1", "g", 7, "h7") || alObject(7, "h7").writeOnlyKey("p") != ActionLogEventKey("p", "cell-1", 7, "h7") {
+		t.Fatal("writeOnlyKey does not pick the fork key for a fork copy, or the event key else")
+	}
 }
 
 // fakeS3Server is enough of S3 for the stream, behind the real SDK client:
@@ -472,7 +478,9 @@ func TestWebhookActionLogStream(t *testing.T) {
 		t.Fatalf("write = %v, %v", put, err)
 	}
 	r, body := got[0], bodies[0]
-	key := ActionLogKey("", "cell-1", 7)
+	// The number and the hash: a receiver's dedup never drops another
+	// event under number 7.
+	key := ActionLogEventKey("", "cell-1", 7, "h7")
 	if r.Header.Get(HeaderActionLogKey) != key || r.Header.Get("Idempotency-Key") != key || r.Header.Get(HeaderBatchID) != key ||
 		r.Header.Get(HeaderActionLogSeq) != "7" || r.Header.Get(HeaderActionLogHash) != "h7" || r.Header.Get(HeaderActionLogCell) != "cell-1" ||
 		r.Header.Get(HeaderActionLogFork) != "" || r.Header.Get("Authorization") != "Bearer tok" ||
@@ -485,21 +493,26 @@ func TestWebhookActionLogStream(t *testing.T) {
 		got[1].Header.Get(HeaderActionLogKey) != ActionLogForkKey("", "cell-1", "gen-2", 7, "h7") {
 		t.Fatalf("fork copy: %v, headers %v", err, got[1].Header)
 	}
+	other := alObject(7, "other-hash")
+	if _, err := b.PutActionLog(ctx, other); err != nil || got[2].Header.Get("Idempotency-Key") == key {
+		t.Fatalf("another event under number 7 sent the same idempotency key: %v", err)
+	}
+	// A 409 is the receiver's "this key is in flight": a retry, never a
+	// fork, so the event is never dropped.
 	for _, tc := range []struct {
 		code      int
-		put       ActionLogPut
 		temporary bool
 	}{
-		{http.StatusConflict, ActionLogPutOther, false},
-		{http.StatusServiceUnavailable, 0, true},
-		{http.StatusTooManyRequests, 0, true},
-		{http.StatusBadRequest, 0, false},
+		{http.StatusConflict, true},
+		{http.StatusServiceUnavailable, true},
+		{http.StatusTooManyRequests, true},
+		{http.StatusBadRequest, false},
 	} {
 		mu.Lock()
 		status = tc.code
 		mu.Unlock()
 		put, err := b.PutActionLog(ctx, alObject(8, "h8"))
-		if put != tc.put || IsTemporary(err) != tc.temporary || (tc.code != http.StatusConflict && err == nil) {
+		if put != 0 || err == nil || IsTemporary(err) != tc.temporary {
 			t.Fatalf("receiver %d = %v, %v", tc.code, put, err)
 		}
 	}
@@ -522,8 +535,13 @@ func TestBusActionLogStream(t *testing.T) {
 	if put, err := b.PutActionLog(context.Background(), alObject(3, "h3")); err != nil || put != ActionLogPutWritten {
 		t.Fatalf("publish = %v, %v", put, err)
 	}
-	if fb.topic != "audit" || fb.key != ActionLogKey("", "cell-1", 3) || string(fb.payload) != string(alObject(3, "h3").Body)+"\n" {
+	if fb.topic != "audit" || fb.key != ActionLogEventKey("", "cell-1", 3, "h3") || string(fb.payload) != string(alObject(3, "h3").Body)+"\n" {
 		t.Fatalf("published %q %q %q", fb.topic, fb.key, fb.payload)
+	}
+	// A compacted topic keeps the last message per key: another event
+	// under number 3 has its own key, so it never replaces this one.
+	if _, err := b.PutActionLog(context.Background(), alObject(3, "other")); err != nil || fb.key == ActionLogEventKey("", "cell-1", 3, "h3") {
+		t.Fatalf("another event under number 3 = key %q, %v", fb.key, err)
 	}
 	fb.err = errors.New("broker down")
 	if _, err := b.PutActionLog(context.Background(), alObject(3, "h3")); !IsTemporary(err) {
