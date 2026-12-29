@@ -14,23 +14,27 @@ import (
 // actionLogCellTotals are the outbox's replicated counts: every server
 // sets them from its copy, and a server that restarts reports 0 until it
 // applies a write. increase() would read that as a rise, so a rule reads
-// them only against their own recent max.
+// them only against their own max over a day, and against the last value
+// above 0 each node reported (a restore can take the count down).
 var actionLogCellTotals = []string{"aerolvm_action_log_gap_total", "aerolvm_action_log_fork_total"}
 
 // actionLogGatewayCounters are the gateway's own counters. A gateway can
 // count its first one before its first scrape, so each rule that pages on
 // them keeps the first-sample clause.
-var actionLogGatewayCounters = []string{"aerolvm_action_log_export_forks_total", "aerolvm_action_log_export_chain_breaks_total"}
+var actionLogGatewayCounters = []string{
+	"aerolvm_action_log_export_forks_total", "aerolvm_action_log_export_chain_breaks_total",
+	"aerolvm_action_log_export_gap_events_total", "aerolvm_action_log_export_rewinds_total",
+}
 
 // TestActionLogAlertRules lints the action-log group (BYOC Phase 4g, gap
-// row R3): the five alerts exist with their severities, every rule is
+// row R3): the six alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it groups
 // by the cell (aerolvm_cluster) so one Prometheus keeps many cells apart,
-// it reads the cell's replicated totals against their recent max and
-// never through increase() or rate(), its gateway counters keep the
-// first-sample clause, and every runbook_url lands on a heading of
-// setup/runbooks/action-log.md. TestChartCarriesSetupAlertsAsIs keeps the
-// chart's copies equal to these.
+// it reads the cell's replicated totals against their max over a day and
+// their last value above 0, never through increase() or rate(), its
+// gateway counters keep the first-sample clause, and every runbook_url
+// lands on a heading of setup/runbooks/action-log.md.
+// TestChartCarriesSetupAlertsAsIs keeps the chart's copies equal to these.
 func TestActionLogAlertRules(t *testing.T) {
 	root := repoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"))
@@ -61,6 +65,7 @@ func TestActionLogAlertRules(t *testing.T) {
 		"SandboxdActionLogGap":           "critical",
 		"SandboxdActionLogFork":          "critical",
 		"SandboxdActionLogChainBreak":    "critical",
+		"SandboxdActionLogExportRewound": "critical",
 		"SandboxdActionLogExportStalled": "warning",
 	}
 	seen := map[string]bool{}
@@ -119,8 +124,11 @@ func TestActionLogAlertRules(t *testing.T) {
 				if strings.Contains(expr, "increase("+total) || strings.Contains(expr, "rate("+total) {
 					t.Errorf("%s reads %s through increase() or rate(): a restarted server would read as a rise", r.Alert, total)
 				}
-				if !strings.Contains(expr, "max by (aerolvm_cluster) ("+total+") > max by (aerolvm_cluster) (max_over_time("+total+"[") {
-					t.Errorf("%s does not compare %s with its own recent max", r.Alert, total)
+				if !strings.Contains(expr, "max by (aerolvm_cluster) ("+total+") > max by (aerolvm_cluster) (max_over_time("+total+"[1d] offset 10m))") {
+					t.Errorf("%s does not compare %s with its own max over a day", r.Alert, total)
+				}
+				if !strings.Contains(expr, "max by (aerolvm_cluster) ("+total+") > max by (aerolvm_cluster) (last_over_time("+total+"[1d] offset 10m) > 0)") {
+					t.Errorf("%s does not compare %s with the last value above 0 each node reported", r.Alert, total)
 				}
 			}
 			for _, counter := range actionLogGatewayCounters {

@@ -70,7 +70,7 @@ tests:
               aerolvm_cluster: cell-a
             exp_annotations:
               summary: "Aerol's action log dropped events before the customer's export held them"
-              description: "cell-a: the action-log outbox reached its cap while the export was behind. Gap markers now stand for 5 events in all, and the customer's export will never hold those events. Each gap is an object in the export with a gap_to. Find why the export fell behind (SandboxdActionLogOutboxFilling, SandboxdActionLogExportStalled), fix it, and tell the customer which numbers the gap covers."
+              description: "cell-a: the action-log outbox reached its cap while the export was behind, so gap markers stand for events the customer's export will never hold; or a gateway found numbers the cell sent no event and no gap marker for (a hole), and stopped. Each gap is an object in the export with a gap_to. A hole holds the gateway until a person releases it (see the runbook). Find why the export fell behind (SandboxdActionLogOutboxFilling, SandboxdActionLogExportStalled), fix it, and tell the customer which numbers are missing."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#gap-sandboxdactionloggap"
       - eval_time: 92m
         alertname: SandboxdActionLogGap
@@ -118,7 +118,7 @@ tests:
               aerolvm_cluster: cell-d
             exp_annotations:
               summary: "the cell's action log is not the history the customer's export holds"
-              description: "cell-d: the export holds other events under numbers the cell writes again, or a gateway confirmed a hash the cell does not have. Nothing is lost: the first object stays, and the new event is under action-log/cell=<id>/forks/<generation>/. The usual cause is a restore of the cell from an older backup. If nobody restored the cell, treat it as a security incident."
+              description: "cell-d: the export holds other events under numbers the cell writes again, or a gateway confirmed a hash the cell does not have. On an s3 or file export the first object stays, and the new event is under action-log/cell=<id>/forks/<generation>/. A webhook or bus export cannot be read back, so it finds no fork: each event goes under its number and its hash there, and both histories stay. The usual cause is a restore of the cell from an older backup. If nobody restored the cell, treat it as a security incident."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#fork-sandboxdactionlogfork"
           - exp_labels:
               severity: critical
@@ -126,7 +126,7 @@ tests:
               aerolvm_cluster: cell-e
             exp_annotations:
               summary: "the cell's action log is not the history the customer's export holds"
-              description: "cell-e: the export holds other events under numbers the cell writes again, or a gateway confirmed a hash the cell does not have. Nothing is lost: the first object stays, and the new event is under action-log/cell=<id>/forks/<generation>/. The usual cause is a restore of the cell from an older backup. If nobody restored the cell, treat it as a security incident."
+              description: "cell-e: the export holds other events under numbers the cell writes again, or a gateway confirmed a hash the cell does not have. On an s3 or file export the first object stays, and the new event is under action-log/cell=<id>/forks/<generation>/. A webhook or bus export cannot be read back, so it finds no fork: each event goes under its number and its hash there, and both histories stay. The usual cause is a restore of the cell from an older backup. If nobody restored the cell, treat it as a security incident."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#fork-sandboxdactionlogfork"
       - eval_time: 45m
         alertname: SandboxdActionLogFork
@@ -143,7 +143,7 @@ tests:
               aerolvm_cluster: cell-a
             exp_annotations:
               summary: "the cell's action log is not the history the customer's export holds"
-              description: "cell-a: the export holds other events under numbers the cell writes again, or a gateway confirmed a hash the cell does not have. Nothing is lost: the first object stays, and the new event is under action-log/cell=<id>/forks/<generation>/. The usual cause is a restore of the cell from an older backup. If nobody restored the cell, treat it as a security incident."
+              description: "cell-a: the export holds other events under numbers the cell writes again, or a gateway confirmed a hash the cell does not have. On an s3 or file export the first object stays, and the new event is under action-log/cell=<id>/forks/<generation>/. A webhook or bus export cannot be read back, so it finds no fork: each event goes under its number and its hash there, and both histories stay. The usual cause is a restore of the cell from an older backup. If nobody restored the cell, treat it as a security incident."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#fork-sandboxdactionlogfork"
 
   # A chain break that two gateways both pull at 21m: one page for the
@@ -169,8 +169,8 @@ tests:
               component: action-log
               aerolvm_cluster: cell-a
             exp_annotations:
-              summary: "an action-log event breaks the hash chain"
-              description: "cell-a: a gateway pulled an action-log event whose hash does not follow from the event before it. An event was changed or left out, or the export holds a different event just before it. The gateway exported the event anyway, so the customer's export still has it. Treat it as a security incident until you know why."
+              summary: "an action-log event breaks the hash chain, and a gateway holds its confirm"
+              description: "cell-a: a gateway pulled an action-log event whose hash does not follow from the event before it, found numbers with no event and no gap marker, or refused an event the cell's FSM never writes. An event was changed or left out, or the export holds a different event just before it. The gateway confirms nothing from there on, so the cell keeps every event, until a person checks and releases the hold (see the runbook). Treat it as a security incident until you know why."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#chain-break-sandboxdactionlogchainbreak"
       - eval_time: 25m
         alertname: SandboxdActionLogChainBreak
@@ -180,8 +180,8 @@ tests:
               component: action-log
               aerolvm_cluster: cell-a
             exp_annotations:
-              summary: "an action-log event breaks the hash chain"
-              description: "cell-a: a gateway pulled an action-log event whose hash does not follow from the event before it. An event was changed or left out, or the export holds a different event just before it. The gateway exported the event anyway, so the customer's export still has it. Treat it as a security incident until you know why."
+              summary: "an action-log event breaks the hash chain, and a gateway holds its confirm"
+              description: "cell-a: a gateway pulled an action-log event whose hash does not follow from the event before it, found numbers with no event and no gap marker, or refused an event the cell's FSM never writes. An event was changed or left out, or the export holds a different event just before it. The gateway confirms nothing from there on, so the cell keeps every event, until a person checks and releases the hold (see the runbook). Treat it as a security incident until you know why."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#chain-break-sandboxdactionlogchainbreak"
       - eval_time: 40m
         alertname: SandboxdActionLogChainBreak
@@ -231,5 +231,243 @@ tests:
               instance: "g1:8080"
             exp_annotations:
               summary: "a gateway has not copied Aerol's action log for 20 minutes"
-              description: "g1:8080 (cell-g) runs the action-log exporter but has not finished a pass for 20 minutes, while its link to the cell is up. Its pull, a write to the audit export, its cursor file or its confirm keeps failing: its log line 'action-log export: pass failed' says which. Other gateways may still export; SandboxdActionLogOutboxFilling fires when none does."
+              description: "g1:8080 (cell-g) runs the action-log exporter but has not finished a pass for 20 minutes, while its link to the cell is up. Its pull, a write to the audit export, its cursor file or its confirm keeps failing: its log line 'action-log export: pass failed' says which. Or it holds its confirm after a chain break (SandboxdActionLogChainBreak): a held gateway never finishes a pass until a person releases it. Other gateways may still export; SandboxdActionLogOutboxFilling fires when none does."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-stalled-sandboxdactionlogexportstalled"
+
+  # The cell's gap count rises while no node of the cell is scraped (the
+  # review of #2652, probes P-A to P-C). cell-a: the only scraped gateway
+  # is down from 31m to 119m, and its first pull after that reports 5.
+  # cell-b: the same, and the gateway reports 0 once before its first pull.
+  # cell-c: the gateway stays up, and the count goes to 5 at 121m. Each
+  # pages: the day before holds only 0.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_gap_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x30 _x89 5x30'
+      - series: 'aerolvm_action_log_gap_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-b"}'
+        values: '0x30 _x89 0 5x30'
+      - series: 'aerolvm_action_log_gap_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-c"}'
+        values: '0x120 5x30'
+    alert_rule_test:
+      - eval_time: 124m
+        alertname: SandboxdActionLogGap
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-a
+            exp_annotations:
+              summary: "Aerol's action log dropped events before the customer's export held them"
+              description: "cell-a: the action-log outbox reached its cap while the export was behind, so gap markers stand for events the customer's export will never hold; or a gateway found numbers the cell sent no event and no gap marker for (a hole), and stopped. Each gap is an object in the export with a gap_to. A hole holds the gateway until a person releases it (see the runbook). Find why the export fell behind (SandboxdActionLogOutboxFilling, SandboxdActionLogExportStalled), fix it, and tell the customer which numbers are missing."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#gap-sandboxdactionloggap"
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-b
+            exp_annotations:
+              summary: "Aerol's action log dropped events before the customer's export held them"
+              description: "cell-b: the action-log outbox reached its cap while the export was behind, so gap markers stand for events the customer's export will never hold; or a gateway found numbers the cell sent no event and no gap marker for (a hole), and stopped. Each gap is an object in the export with a gap_to. A hole holds the gateway until a person releases it (see the runbook). Find why the export fell behind (SandboxdActionLogOutboxFilling, SandboxdActionLogExportStalled), fix it, and tell the customer which numbers are missing."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#gap-sandboxdactionloggap"
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-c
+            exp_annotations:
+              summary: "Aerol's action log dropped events before the customer's export held them"
+              description: "cell-c: the action-log outbox reached its cap while the export was behind, so gap markers stand for events the customer's export will never hold; or a gateway found numbers the cell sent no event and no gap marker for (a hole), and stopped. Each gap is an object in the export with a gap_to. A hole holds the gateway until a person releases it (see the runbook). Find why the export fell behind (SandboxdActionLogOutboxFilling, SandboxdActionLogExportStalled), fix it, and tell the customer which numbers are missing."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#gap-sandboxdactionloggap"
+
+  # Restarts (probes P-D and P-E). cell-a: three servers and two gateways
+  # restart one at a time, each 0 for two scrapes. cell-e: the only server
+  # and the only gateway restart at once, 0 for three scrapes. No gap and
+  # no fork pages, at the restart or once the 0s fall into the look-back.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_gap_total{instance="s1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '4x60 0x2 4x60'
+      - series: 'aerolvm_action_log_gap_total{instance="s2:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '4x65 0x2 4x55'
+      - series: 'aerolvm_action_log_gap_total{instance="s3:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '4x70 0x2 4x50'
+      - series: 'aerolvm_action_log_gap_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '4x75 _x1 0x2 4x45'
+      - series: 'aerolvm_action_log_gap_total{instance="g2:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '4x80 _x1 0x2 4x40'
+      - series: 'aerolvm_action_log_fork_total{instance="s1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '2x60 0x2 2x60'
+      - series: 'aerolvm_action_log_fork_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '2x75 _x1 0x2 2x45'
+      - series: 'aerolvm_action_log_export_forks_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '1x75 _x1 0x2 0x45'
+      - series: 'aerolvm_action_log_export_chain_breaks_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '1x75 _x1 0x2 0x45'
+      - series: 'aerolvm_action_log_gap_total{instance="s1:8080",job="sandboxd",aerolvm_cluster="cell-e"}'
+        values: '4x60 0x3 4x60'
+      - series: 'aerolvm_action_log_gap_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-e"}'
+        values: '4x60 0x3 4x60'
+    alert_rule_test:
+      - eval_time: 62m
+        alertname: SandboxdActionLogGap
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: SandboxdActionLogGap
+        exp_alerts: []
+      - eval_time: 73m
+        alertname: SandboxdActionLogGap
+        exp_alerts: []
+      - eval_time: 79m
+        alertname: SandboxdActionLogGap
+        exp_alerts: []
+      - eval_time: 84m
+        alertname: SandboxdActionLogGap
+        exp_alerts: []
+      - eval_time: 95m
+        alertname: SandboxdActionLogGap
+        exp_alerts: []
+      - eval_time: 72m
+        alertname: SandboxdActionLogFork
+        exp_alerts: []
+      - eval_time: 79m
+        alertname: SandboxdActionLogFork
+        exp_alerts: []
+      - eval_time: 79m
+        alertname: SandboxdActionLogChainBreak
+        exp_alerts: []
+
+  # A restore (probe P-F): the cell's fork count goes from 3 back to 1 at
+  # 61m, with no page, and a new fork makes it 2 at 81m: a page, though 2
+  # is below the 3 of the day before.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_fork_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-f"}'
+        values: '3x60 1x20 2x30'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: SandboxdActionLogFork
+        exp_alerts: []
+      - eval_time: 83m
+        alertname: SandboxdActionLogFork
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-f
+            exp_annotations:
+              summary: "the cell's action log is not the history the customer's export holds"
+              description: "cell-f: the export holds other events under numbers the cell writes again, or a gateway confirmed a hash the cell does not have. On an s3 or file export the first object stays, and the new event is under action-log/cell=<id>/forks/<generation>/. A webhook or bus export cannot be read back, so it finds no fork: each event goes under its number and its hash there, and both histories stay. The usual cause is a restore of the cell from an older backup. If nobody restored the cell, treat it as a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#fork-sandboxdactionlogfork"
+
+  # The gateway's own gap count: gap markers it wrote and holes it found.
+  # cell-a: it rises at 21m: a page. cell-d: a gateway counts one before
+  # its first scrape (its series is born at 3). cell-f: a gateway restarts
+  # and its count drops to 0. cell-h: a gateway that counted long ago
+  # misses three scrapes from 21m. Neither of the last two pages.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_export_gap_events_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x20 4x30'
+      - series: 'aerolvm_action_log_export_gap_events_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-d"}'
+        values: '_x30 3x20'
+      - series: 'aerolvm_action_log_export_gap_events_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-f"}'
+        values: '5x20 0x30'
+      - series: 'aerolvm_action_log_export_gap_events_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-h"}'
+        values: '2x20 _x3 2x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdActionLogGap
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: SandboxdActionLogGap
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-a
+            exp_annotations:
+              summary: "Aerol's action log dropped events before the customer's export held them"
+              description: "cell-a: the action-log outbox reached its cap while the export was behind, so gap markers stand for events the customer's export will never hold; or a gateway found numbers the cell sent no event and no gap marker for (a hole), and stopped. Each gap is an object in the export with a gap_to. A hole holds the gateway until a person releases it (see the runbook). Find why the export fell behind (SandboxdActionLogOutboxFilling, SandboxdActionLogExportStalled), fix it, and tell the customer which numbers are missing."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#gap-sandboxdactionloggap"
+      - eval_time: 32m
+        alertname: SandboxdActionLogGap
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-d
+            exp_annotations:
+              summary: "Aerol's action log dropped events before the customer's export held them"
+              description: "cell-d: the action-log outbox reached its cap while the export was behind, so gap markers stand for events the customer's export will never hold; or a gateway found numbers the cell sent no event and no gap marker for (a hole), and stopped. Each gap is an object in the export with a gap_to. A hole holds the gateway until a person releases it (see the runbook). Find why the export fell behind (SandboxdActionLogOutboxFilling, SandboxdActionLogExportStalled), fix it, and tell the customer which numbers are missing."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#gap-sandboxdactionloggap"
+      - eval_time: 45m
+        alertname: SandboxdActionLogGap
+        exp_alerts: []
+
+  # Rewinds. cell-a: a gateway rewinds at 21m. cell-d: one rewinds before
+  # its first scrape. cell-f: a gateway restarts. cell-h: a gateway that
+  # rewound long ago misses three scrapes.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_export_rewinds_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x20 1x30'
+      - series: 'aerolvm_action_log_export_rewinds_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-d"}'
+        values: '_x30 1x20'
+      - series: 'aerolvm_action_log_export_rewinds_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-f"}'
+        values: '2x20 0x30'
+      - series: 'aerolvm_action_log_export_rewinds_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-h"}'
+        values: '1x20 _x3 1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdActionLogExportRewound
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: SandboxdActionLogExportRewound
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-a
+            exp_annotations:
+              summary: "the cell's action log went back under a gateway"
+              description: "cell-a: a gateway found that the cell's action log is not the history it exported (its last event went below the gateway's cursor, or the next event did not chain to the last one exported), and pulled again from the cell's confirm. The usual cause is a restore of the cell from an older backup. If nobody restored the cell, treat it as a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-rewound-sandboxdactionlogexportrewound"
+      - eval_time: 32m
+        alertname: SandboxdActionLogExportRewound
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-d
+            exp_annotations:
+              summary: "the cell's action log went back under a gateway"
+              description: "cell-d: a gateway found that the cell's action log is not the history it exported (its last event went below the gateway's cursor, or the next event did not chain to the last one exported), and pulled again from the cell's confirm. The usual cause is a restore of the cell from an older backup. If nobody restored the cell, treat it as a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-rewound-sandboxdactionlogexportrewound"
+      - eval_time: 45m
+        alertname: SandboxdActionLogExportRewound
+        exp_alerts: []
+
+  # A held gateway: its chain-break count rises once at 11m, and it holds
+  # its confirm until 50m. The page stays on all that time, long after
+  # the rise left the 10-minute window, and clears with the release.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_export_chain_breaks_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x10 1x60'
+      - series: 'aerolvm_action_log_export_held{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x10 1x39 0x20'
+      - series: 'aerolvm_action_log_export_held{instance="g2:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x70'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: SandboxdActionLogChainBreak
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-a
+            exp_annotations:
+              summary: "an action-log event breaks the hash chain, and a gateway holds its confirm"
+              description: "cell-a: a gateway pulled an action-log event whose hash does not follow from the event before it, found numbers with no event and no gap marker, or refused an event the cell's FSM never writes. An event was changed or left out, or the export holds a different event just before it. The gateway confirms nothing from there on, so the cell keeps every event, until a person checks and releases the hold (see the runbook). Treat it as a security incident until you know why."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#chain-break-sandboxdactionlogchainbreak"
+      - eval_time: 55m
+        alertname: SandboxdActionLogChainBreak
+        exp_alerts: []
