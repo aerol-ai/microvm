@@ -18,7 +18,8 @@ clusters on Docker. It costs nothing and touches no cloud.
   kind sends a node's lookups on to Docker's own DNS on a high port
   before the firewall sees them. Right after the firewall goes on, `up`
   checks that every node still looks up names, and stops with an
-  `ENV:` message if one cannot.
+  `ENV:` message if one cannot. To let B out only through a proxy
+  instead of 443, see "Only a proxy out" below.
 - **Dex in cell B** stands in for the customer's own identity provider.
   B's identity file names it as the issuer and makes its group
   `byoc-lab-admins` an admin. The lab signs in as Dex's one user and
@@ -109,7 +110,7 @@ the SDKs do too. Each retry is a NOTE in `lab.txt`.
 | Step | Passes when |
 |---|---|
 | `up` | Every node of both cells looks up names through its DNS once B's firewall is on (else `up` stops with an `ENV:` message). Both cells say Ready. B's operator reached A only through the API forwarder, with an enrollment token made on A. B's nodes run with B's identity file, which names Dex. B's admin makes B's first API token at a B gateway. Then every B node pins the gateways' root and has its first answer on the approved identity file (it needs an approval key for that) within `BYOC_LAB_ROOT_WAIT` (240 s, a whole number of seconds). Each poll asks every B node again, so a pod that restarts counts again, and it passes only when it lists a gateway, a worker, and as many B nodes as any poll before it. The PASS line gives the seconds that took: on a new remote cell, until then a call with an API token can get 503 with Retry-After. A node that never gets there fails, by name. |
-| `only443` | A pod in B reaches A's link, join and API through the forwarders on 443, and reaches none of A's own ports. The link forwarder logged the gateways' connections. |
+| `only443` | A pod in B reaches A's link, join and API through the forwarders on 443, and reaches none of A's own ports. The link forwarder logged the gateways' connections. With B behind a proxy (below), it runs `onlyproxy` instead. |
 | `members` | A lists every B gateway and worker as alive. |
 | `create-exec` | A sandbox made through a B gateway runs a command. |
 | `failover` | A create works after A's Raft leader pod is deleted, and again after a B gateway pod is deleted. |
@@ -185,6 +186,47 @@ look at a failed S1. `down` removes them with the cluster.
 The 180 s cut runs past the 120 s grace: A sees every B worker die at
 once, and its brake holds the moves. The 90 s cut stays inside it.
 
+## Only a proxy out
+
+Many banks let traffic out only through an HTTP CONNECT proxy (#2128).
+Set `BYOC_LAB_EGRESS=proxy` at `up` to run B that way. It works with
+either install mode.
+
+```
+BYOC_LAB_EGRESS=proxy HELM=/path/to/helm integration-tests/byoc-lab/lab.sh /tmp/byoc-lab up check logs
+```
+
+- **The proxy** (`proxy.py`, container `byoc-proxy` on the kind network,
+  port 3128) stands in for the customer's proxy. It opens a tunnel only
+  to port 443, and logs each tunnel's target. It logs no header, so a
+  proxy password never lands in its log.
+- **B's firewall** lets B's nodes out only to the proxy's port: not to
+  443 anywhere, and not to the forwarders. Replies, DNS and B's own nodes,
+  pods and Services still pass.
+- **B's install** sets `cluster.orchestrator.remote.proxy.url`. So the
+  gateways' links, the joins and B's operator all go through the proxy.
+  Each runs its own TLS inside the tunnel, so the proxy sees only the
+  host and port.
+- **The API's forwarder serves TLS** in this mode, as Aerol's real API
+  does. `HTTPS_PROXY` covers only `https://` URLs, so an `http://` API
+  would need a straight path, which this firewall shuts. The certificate
+  is self-signed for the name `byoc-edge-api` and made again at each
+  `up` (this needs `openssl`). B's operator trusts it by `caBundleSecret`,
+  not `insecureAPI`. B never looks the name up: the proxy does.
+- **The workers' egress policy** opens the proxy's address
+  (`networkPolicy.extraEgressCIDRs`), not the join forwarder's.
+- **A sandbox's image** comes through the proxy too, if the worker's
+  pull takes `HTTPS_PROXY`. The proxy's tunnels then name the registry.
+- `podcut` cuts the proxy as well as the forwarders, as the proxy is B's
+  only way out. `logs` keeps the proxy's log in `evidence/logs/proxy.log`.
+
+| Step | Passes when |
+|---|---|
+| `onlyproxy` | A pod in B reaches the proxy, and reaches neither the forwarders nor A's own ports straight. The proxy opened tunnels to the link, the join and the API. Every connection each forwarder took came from the proxy's address, none straight from a B node. A NOTE lists every tunnel's target and count, and the proxy's refusals. |
+
+The other steps run as before. `members` and `create-exec` passing in
+this mode show that the link and the joins work through the proxy.
+
 ## What it does not prove
 
 - **Real network paths.** The forwarders and the firewall are local
@@ -205,6 +247,11 @@ once, and its brake holds the moves. The 90 s cut stays inside it.
   for Dex. A real issuer is fetched over HTTPS.
 - **TLS on the API.** The lab's API forwarder passes plain HTTP, so B's
   install sets `insecureAPI: true`. Aerol's real API entry serves HTTPS.
+  With `BYOC_LAB_EGRESS=proxy` the forwarder serves TLS, but with a
+  self-signed certificate, not one from a public CA.
+- **A real proxy.** `proxy.py` asks for no login and does not inspect
+  TLS. A proxy that inspects TLS breaks the link by design: the
+  customer must exempt Aerol's hosts.
 - **A wrapped data ring.** B holds its own key ring, apart from A's, but
   the lab has no key store, so B's install sets `insecureDataRing: true`
   and the operator makes a plain ring. A real install sets
