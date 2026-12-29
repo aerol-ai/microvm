@@ -366,24 +366,27 @@ if [[ "$back" == yes ]]; then
 else
   fail "hand-off: the cell's own operator did not make the server pod in 120 s (handoff-operator.log)"
 fi
-# Trial comes off and the cell grows to 3 servers, in one update (the
-# runbook's step 3). Its own operator makes the two new servers; the
-# shared operator still writes nothing to the cell.
+# Trial comes off and the cell asks for 3 servers, in one update (the
+# runbook's step 3). Its own operator takes the new spec: it writes 3 as
+# the servers wanted, and no refusal. It makes the two new servers only
+# once the cell has started (CondBootstrapped), which needs a sandboxd that
+# answers, and this run has none; the operator's unit tests cover that
+# growth. The shared operator still writes nothing to the cell.
 k patch aerolcluster aerolvm -n "$ho" --type json \
   -p '[{"op":"remove","path":"/spec/orchestrator/controlOnly/trial"},{"op":"replace","path":"/spec/servers/count","value":3}]' >/dev/null
-ho_nodes=0
+ho_desired=""
 for _ in $(seq 45); do
-  ho_nodes="$(k get aerolnodes -n "$ho" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
-  [[ "$ho_nodes" -ge 3 ]] && break
+  ho_desired="$(k get aerolcluster aerolvm -n "$ho" -o jsonpath='{.status.servers.desired}' 2>/dev/null || true)"
+  [[ "$ho_desired" == 3 ]] && break
   sleep 2
 done
 sleep 30
-ho_refused="$(k get aerolcluster aerolvm -n "$ho" -o jsonpath='{.status.conditions[?(@.type=="Refused")].reason}' 2>/dev/null || true)"
+ho_refused="$(k get aerolcluster aerolvm -n "$ho" -o jsonpath='{.status.conditions[?(@.type=="Refused")].status}/{.status.conditions[?(@.type=="Refused")].reason}' 2>/dev/null || true)"
 ho_without="$(metric aerolvm_operator_cell_without_operator "aerolcluster_namespace=\"$ho\"")"
-if [[ "$ho_nodes" -ge 3 && "$ho_refused" != NotATrial && "$ho_refused" != OtherNamespace && "$ho_without" == 0 ]] && kill -0 "$hopid" 2>/dev/null; then
-  pass "hand-off: trial off and 3 servers: the cell's own operator makes $ho_nodes AerolNodes; the shared operator writes no refusal and its metric does not name the cell"
+if [[ "$ho_desired" == 3 && "$ho_refused" != True/* && "$ho_without" == 0 ]] && kill -0 "$hopid" 2>/dev/null; then
+  pass "hand-off: trial off and 3 servers: the cell's own operator takes it (3 servers wanted, no refusal); the shared operator writes no refusal and its metric does not name the cell"
 else
-  fail "hand-off: trial off and 3 servers: $ho_nodes AerolNodes, Refused '$ho_refused', cell_without_operator $ho_without, own operator running: $(kill -0 "$hopid" 2>/dev/null && echo yes || echo no)"
+  fail "hand-off: trial off and 3 servers: servers wanted '$ho_desired', Refused '$ho_refused', cell_without_operator $ho_without, own operator running: $(kill -0 "$hopid" 2>/dev/null && echo yes || echo no)"
 fi
 kill "$hopid" 2>/dev/null || true
 wait "$hopid" 2>/dev/null || true

@@ -109,6 +109,13 @@ func TestChartSharedOperator(t *testing.T) {
 			t.Errorf("Role %v in %v: a shared operator has no worker namespace", name, ns)
 		}
 	}
+	// No pod guard (#2656 review, P3-4): a shared operator does not
+	// register its handler, so the API server would get a 404 on every
+	// worker pod delete, and failurePolicy Ignore would hide it. Nor any
+	// mutating webhook.
+	if chartObject(docs, "ValidatingWebhookConfiguration", "t-operator-worker-pod-guard") != nil || len(chartKinds(docs, "MutatingWebhookConfiguration")) != 0 {
+		t.Error("a shared operator's release renders the worker pod guard or a mutating webhook")
+	}
 	whs := chartKinds(docs, "ValidatingWebhookConfiguration")
 	if len(whs) != 1 || dig(whs[0], "metadata")["name"] != "t-operator-cluster-names" {
 		t.Fatalf("webhook configurations %v, want the cluster names alone", objectNames(whs))

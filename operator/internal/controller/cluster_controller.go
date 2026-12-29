@@ -217,10 +217,12 @@ func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reade
 // passes than the workers make (cells whose servers do not answer come
 // round every 1 to 5 s), cells never looked at wait behind them without
 // end. The 1,000-cell kind run (integration-tests/k8s/trial-cells.sh) had
-// half its cells waiting so. A change still goes first.
+// half its cells waiting so. A change still goes first. A pass that asks
+// for no next pass (a cell refused or handed off) keeps the zero result:
+// the queue reads the priority only when it adds the cell again.
 func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	res, err := r.reconcile(ctx, req)
-	if r.TrialsOnly {
+	if r.TrialsOnly && (err != nil || !res.IsZero()) {
 		low := handler.LowPriority
 		res.Priority = &low
 	}

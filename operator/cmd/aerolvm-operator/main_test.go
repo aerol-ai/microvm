@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
@@ -144,6 +145,9 @@ func TestWire(t *testing.T) {
 	for gvk := range scheme.AllKnownTypes() {
 		mapper.Add(gvk, meta.RESTScopeNamespace)
 	}
+	// controller-runtime checks the controllers' names process-wide, so
+	// with -count=2 the second run would find them taken.
+	skip := true
 	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
 		Scheme: scheme,
 		MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapper, error) {
@@ -152,6 +156,7 @@ func TestWire(t *testing.T) {
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		HealthProbeBindAddress: "0",
 		WebhookServer:          webhook.NewServer(webhook.Options{Port: 0, CertDir: t.TempDir()}),
+		Controller:             config.Controller{SkipNameValidation: &skip},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -166,21 +171,26 @@ func TestWire(t *testing.T) {
 	if err := wire(mgr, o, scheme); err == nil {
 		t.Fatal("a second wire of one manager returned nil")
 	}
-	// A second manager in this process: its controllers' names are taken
-	// (controller-runtime checks them process-wide), and wire says so.
-	mgr2, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
-		Scheme: scheme,
-		MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapper, error) {
-			return mapper, nil
-		},
-		Metrics:                metricsserver.Options{BindAddress: "0"},
-		HealthProbeBindAddress: "0",
-		WebhookServer:          webhook.NewServer(webhook.Options{Port: 0, CertDir: t.TempDir()}),
-	})
-	if err != nil {
-		t.Fatal(err)
+	// Two more managers that do check the names: the second finds them
+	// taken by the first (or by a run before this one, with -count=N),
+	// and wire says so. The first's answer depends on the runs before it.
+	var errs []error
+	for range 2 {
+		mgrN, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
+			Scheme: scheme,
+			MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapper, error) {
+				return mapper, nil
+			},
+			Metrics:                metricsserver.Options{BindAddress: "0"},
+			HealthProbeBindAddress: "0",
+			WebhookServer:          webhook.NewServer(webhook.Options{Port: 0, CertDir: t.TempDir()}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		errs = append(errs, wire(mgrN, o, scheme))
 	}
-	if err := wire(mgr2, o, scheme); err == nil || !strings.Contains(err.Error(), "already exists") {
+	if err := errs[1]; err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("a controller name used twice: %v", err)
 	}
 	if err := run([]string{"--nope"}); err == nil {
@@ -326,8 +336,8 @@ func TestWireShared(t *testing.T) {
 	opts.Metrics, opts.HealthProbeBindAddress = metricsserver.Options{BindAddress: "0"}, "0"
 	opts.WebhookServer = webhook.NewServer(webhook.Options{Port: 0, CertDir: t.TempDir()})
 	opts.LeaderElection = false
-	// TestWire took the controllers' names first (controller-runtime
-	// checks them process-wide).
+	// controller-runtime checks the controllers' names process-wide, as in
+	// TestWire.
 	skip := true
 	opts.Controller.SkipNameValidation = &skip
 	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, opts)
