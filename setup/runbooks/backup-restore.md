@@ -593,16 +593,19 @@ As soon as the restored cell has a leader:
    Ask the people who could have revoked something in that window, and
    revoke what they name with the table's commands.
 
-   A node line that says `not_denied` is a node the restored cell does not
-   know: it joined after the backup, so the restored cell has no record of
-   it and nothing to deny. The gateways and workers that saw the delete
-   keep refusing its certificate (the carry, in
+   A node the restored cell has no record of (it joined after the backup)
+   is denied too: the forced delete writes its deny record. Until then
+   the restored servers accept its certificate, because they have no
+   record of its key. A node line that says `not_denied` means a server
+   of the cell runs a build too old to deny such a node: it answered 404
+   and denied nothing. The gateways and workers that saw the delete still
+   refuse the node's certificate (the carry, in
    [cell-generation.md](cell-generation.md)). The servers, and a gateway
-   or worker started after the delete, do not: they accept it again until
-   it ends, at most 90 days after it was issued.
-   Make sure that machine is shut down and its disk is destroyed, so its
-   key cannot be used. Not built yet: a way to deny a node the restored
-   cell does not know.
+   or worker started after the delete, do not: they accept it until it
+   ends, at most 90 days after it was issued. Finish the upgrade of the
+   servers, then run the command again. Until then, make sure that
+   machine is shut down and its disk is destroyed, so its key cannot be
+   used.
 4. Check that `aerolvm token list` and `aerolvm get jointokens` no longer
    show them, and that `aerolvm get deniednodes` lists each deleted node
    (all but the `not_denied` ones).

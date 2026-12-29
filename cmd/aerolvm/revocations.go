@@ -139,12 +139,15 @@ command still re-applies what it found, then says so and exits non-zero:
 some revokes may be missing.
 
 Running it twice is safe. A token or join token that is gone already
-counts as revoked (already_gone). A node the restored cluster does not
-know (it joined after the backup) cannot be denied: its line says
-not_denied and the command exits 1. The backup and restore runbook says
-what to do. Each call writes its own audit record. It needs an admin. On a
-remote cell, a delete of one of the cell's own servers needs Aerol (a fleet
-ticket): it fails here, and the others go on.
+counts as revoked (already_gone). A node the restored cluster has no
+record of (it joined after the backup) is denied too, by the forced
+delete. Only a server that runs an older build answers 404 there and
+denies nothing: that line says not_denied and the command exits 1. The
+backup and restore runbook says what to do. Each call writes its own
+audit record. It needs an admin. On a remote cell, a delete of one of the
+cell's own servers needs Aerol (a fleet ticket): it fails here, and the
+others go on.
+
 
 Flags:
   --since T              the backup's time (RFC3339), or a time back from now (36h, 2d)
@@ -206,12 +209,14 @@ const (
 	revocationFailed      = "failed"
 )
 
-// notDeniedDetail is why a node delete the restored cluster answers 404 is
-// not done. A token or join token the restored records do not hold is
-// refused anyway. A node they do not know (it joined after the backup) is
-// not: with no admitted record for it, the servers accept its certificate
-// until the certificate ends, and a delete finds nothing to deny.
-const notDeniedDetail = "the restored cluster does not know this node, so it cannot deny it: see the backup and restore runbook"
+// notDeniedDetail is why a forced node delete that answers 404 is not done.
+// A token or join token the restored records do not hold is refused
+// anyway. A node they do not know (it joined after the backup) is not:
+// with no admitted record for it, the servers accept its certificate until
+// the certificate ends. A forced delete denies such a node (#2650), except
+// when a server runs a build too old for the deny, which answers 404 and
+// denies nothing.
+const notDeniedDetail = "the cluster has no record of this node and denied nothing (a server runs an older build): see the backup and restore runbook"
 
 // revocationOf reads a revoke from an api record: a DELETE on one of the
 // revocationKinds routes that succeeded, naming what it removed.
