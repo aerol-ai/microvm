@@ -373,6 +373,12 @@ func TestForwarderSurfacesBackendErrors(t *testing.T) {
 	m := newMem()
 	f := New(m, nil)
 	_ = f.Ensure(22000, dnat("10.0.0.5:5432", false))
+	// A re-assert of the same target checks its rules again; a failed
+	// check surfaces.
+	m.failOn = "Exists"
+	if err := f.Ensure(22000, dnat("10.0.0.5:5432", false)); err == nil {
+		t.Fatal("a re-assert with Exists failing returned nil")
+	}
 	m.failOn = "Delete"
 	if err := f.Remove(22000); err == nil {
 		t.Fatal("Remove with Delete failing returned nil")

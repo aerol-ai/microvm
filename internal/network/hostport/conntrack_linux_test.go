@@ -3,7 +3,9 @@
 package hostport
 
 import (
+	"errors"
 	"net"
+	"syscall"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -39,5 +41,23 @@ func TestStaleFlowsFilter(t *testing.T) {
 				t.Fatalf("match = %v, want %v", got, tc.cut)
 			}
 		})
+	}
+}
+
+// FlushConntrackStale reaches the kernel as FlushConntrack does: through
+// the same netlink table and the same reading of its error. On port 0,
+// which no flow uses, the two give the same outcome: nil where this
+// process may read conntrack (root), the same error where it may not (an
+// unprivileged runner). Nothing is flushed either way.
+func TestFlushConntrackStaleLikeFlushConntrack(t *testing.T) {
+	all := FlushConntrack(0)
+	stale := FlushConntrackStale(0, []Target{dnat("10.0.0.9:5432", true)})
+	if (all == nil) != (stale == nil) {
+		t.Fatalf("FlushConntrack(0) = %v, FlushConntrackStale(0) = %v; want the same outcome", all, stale)
+	}
+	for _, errno := range []syscall.Errno{syscall.EPERM, syscall.EACCES, syscall.EPROTONOSUPPORT} {
+		if errors.Is(all, errno) != errors.Is(stale, errno) {
+			t.Fatalf("FlushConntrack(0) = %v, FlushConntrackStale(0) = %v; want the same error", all, stale)
+		}
 	}
 }
