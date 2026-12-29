@@ -406,6 +406,14 @@ type Config struct {
 	// the URL reached nothing. protocol=tls rides the SNI route on 443 and
 	// keeps working.
 	TCPExposeOff bool
+	// TCPPublicURLOff leaves a raw-TCP exposure's public address out of
+	// every answer: public_url and host are empty, host_port stays
+	// (SB_TCP_PUBLIC_URL=false; default on). The Helm chart sets it when
+	// edge.exposeTCP opens raw TCP for clients inside the cluster: no
+	// Service publishes the host-port range, so tcp://<domain>:<host_port>
+	// reached nothing, and a client dials the pod's address on host_port
+	// instead (#2072).
+	TCPPublicURLOff bool
 	// DiskLimitCheckInterval is how often the disk watchdog checks each
 	// container sandbox's writable layer against its DiskGB
 	// (SB_DISK_LIMIT_CHECK_INTERVAL, default 15s; 0 turns it off). The
@@ -3040,6 +3048,7 @@ func load(keyTool bool) (Config, error) {
 		SandboxInterconnect:               getEnvBool("SB_SANDBOX_INTERCONNECT", false),
 		SandboxNodeIngressClosed:          !getEnvBool("SB_SANDBOX_NODE_INGRESS", true),
 		TCPExposeOff:                      !getEnvBool("SB_EXPOSE_TCP", true),
+		TCPPublicURLOff:                   !getEnvBool("SB_TCP_PUBLIC_URL", true),
 		DiskLimitCheckInterval:            getEnvDuration("SB_DISK_LIMIT_CHECK_INTERVAL", 15*time.Second),
 		Runtime:                           offer.DefaultRuntime,
 		ContainerEngine:                   getEnv("SB_CONTAINER_ENGINE", models.ContainerEngineDocker),

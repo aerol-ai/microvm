@@ -99,11 +99,13 @@ var ErrPodLinksUnsupported = fmt.Errorf("expose_port refused: a pod-mode sandbox
 var ErrTCPExposeUnavailable = fmt.Errorf("expose_port refused: protocol=tcp answers with a host port on the ingress, and this install publishes no host-port range (on Kubernetes the gateways publish only 443 and SSH), so the link would reach nothing; use protocol=http or protocol=tls, which go through 443: %w", models.ErrRuntimeNotImplemented)
 
 // hideUnservedTCPLinks blanks the public URL of each stored protocol=tcp
-// exposure on a node set up with SB_EXPOSE_TCP=false. The exposure stays
-// listed (it is still stored, and an unexpose still removes it), but its
-// URL is not offered as a live link: nothing publishes its host port.
+// exposure on a node set up with SB_EXPOSE_TCP=false or
+// SB_TCP_PUBLIC_URL=false. The exposure stays listed with its host port
+// (it is still stored, and an unexpose still removes it), but its URL is
+// not offered as a live link: nothing publishes its host port to the
+// outside.
 func (s *Service) hideUnservedTCPLinks(sb *models.Sandbox) {
-	if sb == nil || !s.cfg.TCPExposeOff {
+	if sb == nil || (!s.cfg.TCPExposeOff && !s.cfg.TCPPublicURLOff) {
 		return
 	}
 	for i := range sb.ExposedPorts {
@@ -243,4 +245,19 @@ func (s *Service) cleanupPublicTrafficDisabledIngressState(ctx context.Context, 
 		sandbox.CustomDomains = nil
 	}
 	return firstErr
+}
+
+// tcpExposeAnswer is a raw-TCP expose's answer. On a node set up with
+// SB_TCP_PUBLIC_URL=false (the Helm chart with edge.exposeTCP, #2072) no
+// Service publishes the host-port range, so tcp://<domain>:<host_port>
+// reached nothing from outside: public_url and host are left empty, and
+// host_port alone says where the port is, on the pod's address, for
+// clients inside the cluster. The stored row keeps its URL; only what the
+// API shows changes, as hideUnservedTCPLinks does for GET and list.
+func (s *Service) tcpExposeAnswer(publicURL string, hostPort int) models.ExposePortResponse {
+	resp := models.ExposePortResponse{Protocol: models.ExposedPortProtocolTCP, PublicURL: publicURL, Host: s.caddy.PublicHost(), HostPort: hostPort}
+	if s.cfg.TCPPublicURLOff {
+		resp.PublicURL, resp.Host = "", ""
+	}
+	return resp
 }

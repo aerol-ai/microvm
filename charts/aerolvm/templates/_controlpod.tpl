@@ -155,6 +155,9 @@ containers:
       - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }
       # As on the workers (edge.exposeTCP).
       - { name: SB_EXPOSE_TCP, value: {{ ternary "true" "false" (and $root.Values.edge.enabled $root.Values.edge.exposeTCP) | quote }} }
+      {{- if and $root.Values.edge.enabled $root.Values.edge.exposeTCP }}
+      - { name: SB_TCP_PUBLIC_URL, value: "false" }
+      {{- end }}
       {{- if $gateway }}
       # The gateway serves sandbox links by SNI with no per-sandbox Caddy
       # writes (C11, plans/ingress-proxy-routing.md), and SSH. Its SNI route

@@ -122,6 +122,7 @@ var supportSettings = map[string]settingRule{
 	"SB_REMOTE_UPGRADE":          isBool,
 	"SB_INGRESS_PROXY_ROUTING":   isBool,
 	"SB_EXPOSE_TCP":              isBool,
+	"SB_TCP_PUBLIC_URL":          isBool,
 	"SB_INGRESS_DIAL":            oneOf("auto", "aerolvm_route"),
 	"SB_HOSTPORT_FORWARDING":     isBool,
 	"SB_SANDBOX_INTERCONNECT":    isBool,

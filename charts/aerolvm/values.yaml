@@ -734,7 +734,9 @@ edge:
   # default): such an expose fails with a 501, tcp_expose_unavailable. On:
   # clients inside the cluster can use the pod's address and the host_port
   # (single mode lets every pod in; cluster mode only this install's pods
-  # and networkPolicy.extraIngressFrom). Needs edge.enabled.
+  # and networkPolicy.extraIngressFrom), and the answer has the host_port
+  # with an empty public_url and host (SB_TCP_PUBLIC_URL=false). Needs
+  # edge.enabled.
   exposeTCP: false
 
 # Prometheus monitoring (plans/kubernetes-v2-architecture.md P6, P9): a
