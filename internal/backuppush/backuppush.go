@@ -28,6 +28,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,7 @@ type S3API interface {
 	UploadPart(ctx context.Context, in *s3.UploadPartInput, optFns ...func(*s3.Options)) (*s3.UploadPartOutput, error)
 	CompleteMultipartUpload(ctx context.Context, in *s3.CompleteMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error)
 	AbortMultipartUpload(ctx context.Context, in *s3.AbortMultipartUploadInput, optFns ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error)
+	GetObjectAttributes(ctx context.Context, in *s3.GetObjectAttributesInput, optFns ...func(*s3.Options)) (*s3.GetObjectAttributesOutput, error)
 }
 
 // Server is one server to ask for the backup.
@@ -111,6 +113,34 @@ type Result struct {
 // ErrUsage is a push that cannot start: a missing or bad option.
 var ErrUsage = errors.New("usage")
 
+// ErrNotSupported: every server asked answered 404 or 405 to the backup
+// route. They run a release from before online backup, whose router has
+// no such path. That is no failed backup: the first run after the
+// servers' upgrade takes one. A 404 from some servers and another
+// answer from the rest is a failure as usual.
+var ErrNotSupported = errors.New("no server has the backup route yet")
+
+// NotSupportedError is ErrNotSupported, with the servers that answered so.
+type NotSupportedError struct {
+	Servers []string
+	Detail  string
+}
+
+func (e *NotSupportedError) Error() string {
+	return fmt.Sprintf("%v: %s answered 404 or 405 to the backup route, so they run a release without online backup; upgrade them (%s)", ErrNotSupported, strings.Join(e.Servers, ", "), e.Detail)
+}
+
+func (e *NotSupportedError) Unwrap() error { return ErrNotSupported }
+
+// errNoRoute is a server that answered 404 or 405 to the backup route.
+var errNoRoute = errors.New("no backup route")
+
+// kmsKeyARN is a KMS key's ARN. The bucket's policy compares the key a
+// put names with the region key's ARN, and S3 reports a stored object's
+// key by its ARN, so a key id or an alias would be refused there, after
+// the server had made the backup.
+var kmsKeyARN = regexp.MustCompile(`^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$`)
+
 func (o *Options) check() error {
 	switch {
 	case len(o.Servers) == 0:
@@ -123,6 +153,8 @@ func (o *Options) check() error {
 		// Never the bucket's default key: the bucket refuses a put that
 		// does not name the region's key.
 		return fmt.Errorf("%w: no KMS key id", ErrUsage)
+	case !kmsKeyARN.MatchString(o.KMSKeyID):
+		return fmt.Errorf("%w: the KMS key %q is not a key ARN (arn:aws:kms:<region>:<account>:key/<id>)", ErrUsage, o.KMSKeyID)
 	case o.PartSize != 0 && o.PartSize < MinPartSize:
 		return fmt.Errorf("%w: a part is at least %d bytes", ErrUsage, MinPartSize)
 	case o.S3 == nil:
@@ -160,17 +192,23 @@ func Push(ctx context.Context, o Options) (Result, error) {
 	if o.Log == nil {
 		o.Log = io.Discard
 	}
-	var why []string
+	var why, noRoute []string
 	for _, s := range o.Servers {
 		resp, err := ask(ctx, o, s)
 		if err != nil {
 			fmt.Fprintf(o.Log, "%s: %v\n", s.Node, err)
 			why = append(why, s.Node+": "+err.Error())
+			if errors.Is(err, errNoRoute) {
+				noRoute = append(noRoute, s.Node)
+			}
 			continue
 		}
 		res, err := store(ctx, o, s, resp)
 		resp.Body.Close()
 		return res, err
+	}
+	if len(noRoute) == len(o.Servers) {
+		return Result{}, &NotSupportedError{Servers: noRoute, Detail: strings.Join(why, "; ")}
 	}
 	return Result{}, fmt.Errorf("no server sent a backup (%s)", strings.Join(why, "; "))
 }
@@ -199,6 +237,12 @@ func ask(ctx context.Context, o Options, s Server) (*http.Response, error) {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		resp.Body.Close()
 		last = fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+			// No such route, whoever asks: an older release's router
+			// answers before any token is read. The route itself never
+			// answers 404.
+			return nil, fmt.Errorf("%w: %w", errNoRoute, last)
+		}
 		if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
 			// Busy, another node, not a server, down: the next server may
 			// answer; another token here would not change that.
@@ -333,8 +377,17 @@ func upload(ctx context.Context, o Options, key string, meta map[string]string, 
 		Key:             aws.String(key),
 		UploadId:        aws.String(id),
 		MultipartUpload: &types.CompletedMultipartUpload{Parts: done},
+		// Never over an object: the key is this run's own.
+		IfNoneMatch: aws.String("*"),
 	}); err != nil {
-		return n, len(done), fmt.Errorf("complete the upload: %w", err)
+		// S3 may have made the object and lost the answer: the SDK's
+		// retry of a complete that went through then gets 412 or
+		// NoSuchUpload. The key is this run's own, so an object there
+		// with this size and these parts' checksum is this upload.
+		if herr := stored(ctx, o, key, n, want, done); herr != nil {
+			return n, len(done), fmt.Errorf("complete the upload: %w (and %v)", err, herr)
+		}
+		fmt.Fprintf(o.Log, "the upload's complete answered %v, but s3://%s/%s is there whole\n", err, o.Bucket, key)
 	}
 	completed = true
 	return n, len(done), nil
@@ -358,4 +411,80 @@ func ReadTokens(paths []string) ([]string, error) {
 		}
 	}
 	return toks, nil
+}
+
+// stored checks, after a complete that answered an error, that the object
+// is there all the same and is this upload: its size, and its SHA-256
+// checksum. For a multipart upload S3 keeps a composite checksum, the
+// SHA-256 of the parts' SHA-256s (compositeSHA256), so it is worked out
+// here from the parts this upload sent. The key is this run's own and
+// the complete never writes over an object, so a match is this upload.
+//
+// GetObjectAttributes reads no object data. S3 still asks for
+// s3:GetObject as well as s3:GetObjectAttributes on the key (its API
+// reference, under GetObjectAttributes, Permissions). Without them the
+// push fails as it would without this check. It runs even after ctx
+// ended, as the abort does.
+func stored(ctx context.Context, o Options, key string, size int64, want string, parts []types.CompletedPart) error {
+	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	defer cancel()
+	attrs, err := o.S3.GetObjectAttributes(actx, &s3.GetObjectAttributesInput{
+		Bucket: aws.String(o.Bucket),
+		Key:    aws.String(key),
+		ObjectAttributes: []types.ObjectAttributes{
+			types.ObjectAttributesObjectSize, types.ObjectAttributesChecksum, types.ObjectAttributesObjectParts,
+		},
+		// Only the count is read; the list of parts is not needed.
+		MaxParts: aws.Int32(1),
+	})
+	if err != nil {
+		return fmt.Errorf("the object is not there to check: %w", err)
+	}
+	composite, err := compositeSHA256(parts)
+	if err != nil {
+		return err
+	}
+	var got string
+	if attrs.Checksum != nil {
+		got = aws.ToString(attrs.Checksum.ChecksumSHA256)
+	}
+	switch {
+	case aws.ToInt64(attrs.ObjectSize) != size:
+		return fmt.Errorf("the object there has %d bytes, not %d", aws.ToInt64(attrs.ObjectSize), size)
+	case !sameSHA256(got, composite, len(parts), want):
+		return fmt.Errorf("the object there has SHA-256 checksum %q, not this upload's %s-%d", got, composite, len(parts))
+	case attrs.ObjectParts != nil && aws.ToInt32(attrs.ObjectParts.TotalPartsCount) != int32(len(parts)):
+		return fmt.Errorf("the object there has %d parts, not %d", aws.ToInt32(attrs.ObjectParts.TotalPartsCount), len(parts))
+	}
+	return nil
+}
+
+// compositeSHA256 is S3's checksum of a multipart upload made with
+// SHA-256 part checksums: the SHA-256 of the parts' raw SHA-256s, in
+// part order, in base64.
+func compositeSHA256(parts []types.CompletedPart) (string, error) {
+	h := sha256.New()
+	for _, p := range parts {
+		sum, err := base64.StdEncoding.DecodeString(aws.ToString(p.ChecksumSHA256))
+		if err != nil || len(sum) != sha256.Size {
+			return "", fmt.Errorf("part %d has no SHA-256 checksum to check against", aws.ToInt32(p.PartNumber))
+		}
+		h.Write(sum)
+	}
+	return base64.StdEncoding.EncodeToString(h.Sum(nil)), nil
+}
+
+// sameSHA256 tells whether the checksum S3 has for the object is this
+// upload's: the composite one, as S3 shows it with or without the "-N"
+// part count, or the whole archive's SHA-256 (wantHex), should S3 ever
+// keep a full-object checksum.
+func sameSHA256(got, composite string, parts int, wantHex string) bool {
+	if got == "" {
+		return false
+	}
+	if got == composite || got == fmt.Sprintf("%s-%d", composite, parts) {
+		return true
+	}
+	whole, err := hex.DecodeString(wantHex)
+	return err == nil && got == base64.StdEncoding.EncodeToString(whole)
 }

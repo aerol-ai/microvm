@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -96,6 +97,14 @@ func (s *s3Wire) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // the bucket: SSE-KMS with the key named, each part's SHA-256, and the
 // signature of the agent's key.
 func TestNewS3OnTheWire(t *testing.T) {
+	// The agent is called through podIdentityTransport, which never takes
+	// a proxy from the env.
+	if tr, ok := podIdentityTransport.(*http.Transport); !ok || tr.Proxy != nil {
+		t.Fatalf("the Pod Identity transport %T may use a proxy", podIdentityTransport)
+	}
+	var viaOurs atomic.Int64
+	defer func(rt http.RoundTripper) { podIdentityTransport = rt }(podIdentityTransport)
+	podIdentityTransport = countingTransport{base: podIdentityTransport, n: &viaOurs}
 	dir := t.TempDir()
 	tokPath := filepath.Join(dir, "token")
 	if err := os.WriteFile(tokPath, []byte("pod-token\n"), 0o600); err != nil {
@@ -150,8 +159,14 @@ func TestNewS3OnTheWire(t *testing.T) {
 	if bucket.seen["complete "+key] == nil || string(bucket.body) != string(archive) {
 		t.Fatalf("complete %v, %d bytes stored", bucket.seen["complete "+key] != nil, len(bucket.body))
 	}
+	if got := bucket.seen["complete "+key].Get("If-None-Match"); got != "*" {
+		t.Errorf("complete If-None-Match %q, want *: never over an object", got)
+	}
 	if len(agentAuth) == 0 || agentAuth[0] != "pod-token" {
 		t.Fatalf("the agent got %v, want the pod's token", agentAuth)
+	}
+	if got := viaOurs.Load(); got != int64(len(agentAuth)) {
+		t.Fatalf("%d of %d calls to the agent went through the no-proxy transport", got, len(agentAuth))
 	}
 }
 
@@ -174,4 +189,15 @@ func TestNewS3Refusals(t *testing.T) {
 	if _, err := tokenFile(filepath.Join(t.TempDir(), "gone")).GetToken(); err == nil {
 		t.Fatal("a missing token file read")
 	}
+}
+
+// countingTransport counts the calls it carries.
+type countingTransport struct {
+	base http.RoundTripper
+	n    *atomic.Int64
+}
+
+func (c countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.n.Add(1)
+	return c.base.RoundTrip(r)
 }

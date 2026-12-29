@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials/endpointcreds"
@@ -53,6 +55,21 @@ func PodIdentityEndpoint(getenv func(string) string) (uri, tokenFile string, err
 	return uri, tokenFile, nil
 }
 
+// podIdentityTransport carries the calls to the Pod Identity agent. It
+// never uses a proxy: with HTTP_PROXY or HTTPS_PROXY in the job's env, the
+// default transport would send the pod's token, and the keys it buys, to
+// the proxy. The agent is on the node's link-local address, which no proxy
+// is needed for (Go's own proxy rule skips only loopback). A test wraps it.
+var podIdentityTransport http.RoundTripper = &http.Transport{
+	Proxy:                 nil,
+	DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+	ResponseHeaderTimeout: 10 * time.Second,
+	MaxIdleConns:          1,
+}
+
+// podIdentityTimeout bounds one call to the agent.
+const podIdentityTimeout = 30 * time.Second
+
 // tokenFile reads the pod's token on each call: the kubelet renews it.
 type tokenFile string
 
@@ -87,6 +104,7 @@ func NewS3(cfg S3Config, uri, tokenFilePath string) (*s3.Client, error) {
 	}
 	creds := endpointcreds.New(uri, func(o *endpointcreds.Options) {
 		o.AuthorizationTokenProvider = tokenFile(tokenFilePath)
+		o.HTTPClient = &http.Client{Transport: podIdentityTransport, Timeout: podIdentityTimeout}
 	})
 	return s3.New(s3.Options{
 		Region:      cfg.Region,

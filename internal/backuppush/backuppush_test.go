@@ -43,6 +43,15 @@ type fakeS3 struct {
 	failPart int32
 	// onPart runs before each part is kept.
 	onPart func(num int32)
+	// lostAnswer makes the object, then answers the complete with an
+	// error, as when the answer is lost on the way back.
+	lostAnswer  bool
+	failAttrs   error
+	attrsMangle func(*s3.GetObjectAttributesOutput, fakeObject)
+	// attrsAsked is what each GetObjectAttributes asked for.
+	attrsAsked []types.ObjectAttributes
+	// ifNoneMatch is what each complete sent.
+	ifNoneMatch []string
 }
 
 type fakeUpload struct {
@@ -55,6 +64,8 @@ type fakeObject struct {
 	in    *s3.CreateMultipartUploadInput
 	data  []byte
 	parts int
+	// checksum is S3's composite SHA-256 of the parts, without "-N".
+	checksum string
 }
 
 func newFakeS3() *fakeS3 {
@@ -112,26 +123,36 @@ func (f *fakeS3) CompleteMultipartUpload(ctx context.Context, in *s3.CompleteMul
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	f.ifNoneMatch = append(f.ifNoneMatch, aws.ToString(in.IfNoneMatch))
 	if f.failComplete != nil {
 		return nil, f.failComplete
+	}
+	if _, ok := f.objects[aws.ToString(in.Key)]; ok && aws.ToString(in.IfNoneMatch) == "*" {
+		return nil, errors.New("PreconditionFailed: an object is there")
 	}
 	u := f.uploads[aws.ToString(in.UploadId)]
 	if u == nil {
 		return nil, errors.New("NoSuchUpload")
 	}
 	var data []byte
+	composite := sha256.New()
 	for i, p := range in.MultipartUpload.Parts {
 		num := int32(i + 1)
 		if aws.ToInt32(p.PartNumber) != num || aws.ToString(p.ETag) != "etag-"+strconv.Itoa(i+1) || aws.ToString(p.ChecksumSHA256) != u.sums[num] {
 			return nil, fmt.Errorf("InvalidPart %d", num)
 		}
+		ps := sha256.Sum256(u.parts[num])
+		composite.Write(ps[:])
 		data = append(data, u.parts[num]...)
 	}
 	if len(in.MultipartUpload.Parts) != len(u.parts) {
 		return nil, errors.New("InvalidPart: parts left out")
 	}
-	f.objects[aws.ToString(in.Key)] = fakeObject{in: u.in, data: data, parts: len(u.parts)}
+	f.objects[aws.ToString(in.Key)] = fakeObject{in: u.in, data: data, parts: len(u.parts), checksum: base64.StdEncoding.EncodeToString(composite.Sum(nil))}
 	delete(f.uploads, aws.ToString(in.UploadId))
+	if f.lostAnswer {
+		return nil, errors.New("connection reset")
+	}
 	return &s3.CompleteMultipartUploadOutput{}, nil
 }
 
@@ -224,13 +245,16 @@ func start(t *testing.T, s *server) Server {
 
 var when = time.Date(2026, 12, 29, 17, 40, 54, 0, time.UTC)
 
+// testKey is a region key, by its ARN as the bucket's policy names it.
+const testKey = "arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
 func options(f *fakeS3, servers ...Server) Options {
 	return Options{
 		Servers:   servers,
 		Tokens:    []string{"tok"},
 		Namespace: "aerolvm-cell-7",
 		Bucket:    "aerol-backups-eu-west-1",
-		KMSKeyID:  "arn:aws:kms:eu-west-1:111122223333:key/backup",
+		KMSKeyID:  testKey,
 		PartSize:  MinPartSize,
 		S3:        f,
 		Now:       func() time.Time { return when },
@@ -450,6 +474,10 @@ func TestPushUsage(t *testing.T) {
 		{"no token", func(o *Options) { o.Tokens = nil }, "no API token"},
 		{"no bucket", func(o *Options) { o.Bucket = "" }, "no bucket"},
 		{"no key", func(o *Options) { o.KMSKeyID = "" }, "no KMS key id"},
+		{"a key id", func(o *Options) { o.KMSKeyID = "1234abcd-12ab-34cd-56ef-1234567890ab" }, "is not a key ARN"},
+		{"an alias", func(o *Options) { o.KMSKeyID = "alias/backup" }, "is not a key ARN"},
+		{"an alias ARN", func(o *Options) { o.KMSKeyID = "arn:aws:kms:eu-west-1:111122223333:alias/backup" }, "is not a key ARN"},
+		{"another service", func(o *Options) { o.KMSKeyID = "arn:aws:s3:eu-west-1:111122223333:key/x" }, "is not a key ARN"},
 		{"small parts", func(o *Options) { o.PartSize = MinPartSize - 1 }, "a part is at least"},
 		{"no client", func(o *Options) { o.S3 = nil }, "no S3 client"},
 		{"bad namespace", func(o *Options) { o.Namespace = "../x" }, "not a Kubernetes namespace"},
@@ -462,14 +490,19 @@ func TestPushUsage(t *testing.T) {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
+	for _, arn := range []string{testKey, "arn:aws-us-gov:kms:us-gov-west-1:111122223333:key/mrk-1234abcd12ab34cd56ef1234567890ab"} {
+		if !kmsKeyARN.MatchString(arn) {
+			t.Errorf("%s is a key ARN", arn)
+		}
+	}
 	// Defaults: part size, clock, client and log.
 	srv := start(t, &server{node: "aerolvm-server-0", archive: []byte("x")})
-	o := Options{Servers: []Server{srv}, Tokens: []string{"t"}, Namespace: "cell", Bucket: "b", KMSKeyID: "k", S3: f}
+	o := Options{Servers: []Server{srv}, Tokens: []string{"t"}, Namespace: "cell", Bucket: "b", KMSKeyID: testKey, S3: f}
 	res, err := Push(context.Background(), o)
 	if err != nil || !strings.HasPrefix(res.Key, "cells/cell/") {
 		t.Fatalf("defaults: %+v, %v", res, err)
 	}
-	if _, err := Push(context.Background(), Options{Servers: []Server{{Node: "a", URL: "http://bad host"}}, Tokens: []string{"t"}, Namespace: "cell", Bucket: "b", KMSKeyID: "k", S3: f}); err == nil {
+	if _, err := Push(context.Background(), Options{Servers: []Server{{Node: "a", URL: "http://bad host"}}, Tokens: []string{"t"}, Namespace: "cell", Bucket: "b", KMSKeyID: testKey, S3: f}); err == nil {
 		t.Fatal("a URL that makes no request")
 	}
 }
@@ -489,5 +522,187 @@ func TestReadTokens(t *testing.T) {
 	}
 	if _, err := ReadTokens([]string{dir}); err == nil {
 		t.Fatal("a folder read as a token")
+	}
+}
+
+func (f *fakeS3) GetObjectAttributes(_ context.Context, in *s3.GetObjectAttributesInput, _ ...func(*s3.Options)) (*s3.GetObjectAttributesOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attrsAsked = append(f.attrsAsked, in.ObjectAttributes...)
+	if f.failAttrs != nil {
+		return nil, f.failAttrs
+	}
+	obj, ok := f.objects[aws.ToString(in.Key)]
+	if !ok {
+		return nil, errors.New("NoSuchKey")
+	}
+	// As S3 shows a multipart object's composite checksum: with "-N".
+	out := &s3.GetObjectAttributesOutput{
+		ObjectSize:  aws.Int64(int64(len(obj.data))),
+		Checksum:    &types.Checksum{ChecksumSHA256: aws.String(fmt.Sprintf("%s-%d", obj.checksum, obj.parts)), ChecksumType: types.ChecksumTypeComposite},
+		ObjectParts: &types.GetObjectAttributesParts{TotalPartsCount: aws.Int32(int32(obj.parts))},
+	}
+	if f.attrsMangle != nil {
+		f.attrsMangle(out, obj)
+	}
+	return out, nil
+}
+
+// A complete whose answer was lost is checked against the object's
+// attributes, never its data: the backup stands when the object there has
+// this upload's size and composite SHA-256. Any doubt, or no right to
+// look (the role lacks s3:GetObjectAttributes or s3:GetObject), is a
+// failure, and the upload is aborted. A complete never writes over an
+// object.
+func TestPushCompleteAnswerLost(t *testing.T) {
+	archive := randomBytes(t, MinPartSize+10)
+	whole := sha256.Sum256(archive)
+	key := "cells/aerolvm-cell-7/20261229T174054Z-aerolvm-server-0.tar.gz"
+	for _, tc := range []struct {
+		name    string
+		setup   func(*fakeS3)
+		wantErr string
+	}{
+		{name: "the object is there whole", setup: func(f *fakeS3) { f.lostAnswer = true }},
+		{name: "S3 shows the checksum without its part count", setup: func(f *fakeS3) {
+			f.lostAnswer = true
+			f.attrsMangle = func(a *s3.GetObjectAttributesOutput, o fakeObject) {
+				a.Checksum.ChecksumSHA256 = aws.String(o.checksum)
+			}
+		}},
+		{name: "S3 shows a full-object checksum", setup: func(f *fakeS3) {
+			f.lostAnswer = true
+			f.attrsMangle = func(a *s3.GetObjectAttributesOutput, _ fakeObject) {
+				a.Checksum = &types.Checksum{ChecksumSHA256: aws.String(base64.StdEncoding.EncodeToString(whole[:])), ChecksumType: types.ChecksumTypeFullObject}
+			}
+		}},
+		{name: "S3 sends no part count", setup: func(f *fakeS3) {
+			f.lostAnswer = true
+			f.attrsMangle = func(a *s3.GetObjectAttributesOutput, _ fakeObject) { a.ObjectParts = nil }
+		}},
+		{name: "no right to check", setup: func(f *fakeS3) { f.lostAnswer, f.failAttrs = true, errors.New("AccessDenied") },
+			wantErr: "complete the upload: connection reset (and the object is not there to check: AccessDenied)"},
+		{name: "no object", setup: func(f *fakeS3) { f.failComplete = errors.New("InternalError") },
+			wantErr: "complete the upload: InternalError (and the object is not there to check: NoSuchKey)"},
+		{name: "another object is there", setup: func(f *fakeS3) {
+			f.objects[key] = fakeObject{data: archive, parts: 2, checksum: "b3RoZXI="}
+		}, wantErr: `complete the upload: PreconditionFailed: an object is there (and the object there has SHA-256 checksum "b3RoZXI=-2", not this upload's`},
+		{name: "a short object", setup: func(f *fakeS3) {
+			f.lostAnswer = true
+			f.attrsMangle = func(a *s3.GetObjectAttributesOutput, _ fakeObject) { a.ObjectSize = aws.Int64(1) }
+		}, wantErr: "the object there has 1 bytes"},
+		{name: "no checksum", setup: func(f *fakeS3) {
+			f.lostAnswer = true
+			f.attrsMangle = func(a *s3.GetObjectAttributesOutput, _ fakeObject) { a.Checksum = nil }
+		}, wantErr: `the object there has SHA-256 checksum "", not this upload's`},
+		{name: "the parts in another order", setup: func(f *fakeS3) {
+			f.lostAnswer = true
+			f.attrsMangle = func(a *s3.GetObjectAttributesOutput, o fakeObject) {
+				h := sha256.New()
+				for _, p := range [][]byte{o.data[MinPartSize:], o.data[:MinPartSize]} {
+					s := sha256.Sum256(p)
+					h.Write(s[:])
+				}
+				a.Checksum.ChecksumSHA256 = aws.String(base64.StdEncoding.EncodeToString(h.Sum(nil)) + "-2")
+			}
+		}, wantErr: "not this upload's"},
+		{name: "another part count", setup: func(f *fakeS3) {
+			f.lostAnswer = true
+			f.attrsMangle = func(a *s3.GetObjectAttributesOutput, _ fakeObject) { a.ObjectParts.TotalPartsCount = aws.Int32(3) }
+		}, wantErr: "the object there has 3 parts, not 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeS3()
+			tc.setup(f)
+			var log bytes.Buffer
+			o := options(f, start(t, &server{node: "aerolvm-server-0", archive: archive}))
+			o.Log = &log
+			res, err := Push(context.Background(), o)
+			if fmt.Sprint(f.ifNoneMatch) != "[*]" {
+				t.Errorf("the complete sent If-None-Match %v, want *", f.ifNoneMatch)
+			}
+			if want := fmt.Sprint([]types.ObjectAttributes{types.ObjectAttributesObjectSize, types.ObjectAttributesChecksum, types.ObjectAttributesObjectParts}); fmt.Sprint(f.attrsAsked) != want {
+				t.Errorf("asked for %v, want %v", f.attrsAsked, want)
+			}
+			if tc.wantErr == "" {
+				if err != nil || res.Key != key || len(f.aborted) != 0 || !strings.Contains(log.String(), "is there whole") {
+					t.Fatalf("%+v, %v, aborted %v; log %s", res, err, f.aborted, log.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err %v, want %q", err, tc.wantErr)
+			}
+			if len(f.aborted) != 1 {
+				t.Fatalf("aborted %v, want the upload", f.aborted)
+			}
+		})
+	}
+}
+
+// A server on a release without online backup has no route: its router
+// answers 404 (or 405) to anyone. When every server answers so, the push
+// says it is not supported yet; a 404 with any other answer is a failure.
+func TestPushNotSupported(t *testing.T) {
+	old := func(node string) Server {
+		ts := httptest.NewServer(http.NewServeMux())
+		t.Cleanup(ts.Close)
+		return Server{Node: node, URL: ts.URL}
+	}
+	noPost := &server{node: "aerolvm-server-1", status: http.StatusMethodNotAllowed}
+	f := newFakeS3()
+	_, err := Push(context.Background(), options(f, old("aerolvm-server-0"), start(t, noPost)))
+	var ns *NotSupportedError
+	if !errors.As(err, &ns) || !errors.Is(err, ErrNotSupported) || fmt.Sprint(ns.Servers) != "[aerolvm-server-0 aerolvm-server-1]" {
+		t.Fatalf("every server without the route: %v", err)
+	}
+	want := "no server has the backup route yet: aerolvm-server-0, aerolvm-server-1 answered 404 or 405 to the backup route, so they run a release without online backup; upgrade them (aerolvm-server-0: no backup route: 404 Not Found: 404 page not found; aerolvm-server-1: no backup route: 405 Method Not Allowed: busy)"
+	if err.Error() != want {
+		t.Fatalf("err\n%s\nwant\n%s", err, want)
+	}
+	if f.next != 0 {
+		t.Fatal("an upload was started")
+	}
+
+	busy := &server{node: "aerolvm-server-1", status: http.StatusConflict}
+	_, err = Push(context.Background(), options(f, old("aerolvm-server-0"), start(t, busy)))
+	if err == nil || errors.Is(err, ErrNotSupported) || !strings.Contains(err.Error(), "no server sent a backup (aerolvm-server-0: no backup route: 404 Not Found") {
+		t.Fatalf("a 404 and a 409: %v", err)
+	}
+
+	archive := randomBytes(t, 100)
+	res, err := Push(context.Background(), options(f, old("aerolvm-server-0"), start(t, &server{node: "aerolvm-server-1", archive: archive})))
+	if err != nil || res.Node != "aerolvm-server-1" {
+		t.Fatalf("a 404, then a server that sends: %+v, %v", res, err)
+	}
+}
+
+// S3's composite checksum: the SHA-256 of the parts' raw SHA-256s, in
+// part order. A part without a SHA-256 checksum cannot be checked
+// against, so the object is not taken as this upload's.
+func TestCompositeSHA256(t *testing.T) {
+	a, b := sha256.Sum256([]byte("part one")), sha256.Sum256([]byte("part two"))
+	want := sha256.Sum256(append(a[:], b[:]...))
+	part := func(n int32, sum string) types.CompletedPart {
+		return types.CompletedPart{PartNumber: aws.Int32(n), ChecksumSHA256: aws.String(sum)}
+	}
+	good := []types.CompletedPart{part(1, base64.StdEncoding.EncodeToString(a[:])), part(2, base64.StdEncoding.EncodeToString(b[:]))}
+	if got, err := compositeSHA256(good); err != nil || got != base64.StdEncoding.EncodeToString(want[:]) {
+		t.Fatalf("%q, %v; want %q", got, err, base64.StdEncoding.EncodeToString(want[:]))
+	}
+	for name, sum := range map[string]string{"none": "", "not base64": "%%%", "too short": base64.StdEncoding.EncodeToString(a[:8])} {
+		parts := []types.CompletedPart{good[0], part(2, sum)}
+		if _, err := compositeSHA256(parts); err == nil || !strings.Contains(err.Error(), "part 2 has no SHA-256 checksum") {
+			t.Errorf("%s: %v", name, err)
+		}
+		f := newFakeS3()
+		f.objects["k"] = fakeObject{data: []byte("x"), parts: 2, checksum: "c"}
+		o := Options{S3: f, Bucket: "b"}
+		if err := stored(context.Background(), o, "k", 1, hex.EncodeToString(want[:]), parts); err == nil || !strings.Contains(err.Error(), "part 2 has no SHA-256 checksum") {
+			t.Errorf("%s: stored: %v", name, err)
+		}
+	}
+	if sameSHA256("x", "c", 2, "not hex") {
+		t.Error("a checksum matched an archive SHA-256 that is not hex")
 	}
 }

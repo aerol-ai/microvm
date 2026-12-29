@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -22,7 +21,7 @@ import (
 const backupPushSubcommand = "backup-push"
 
 const backupPushUsage = `usage: sandboxd backup-push --server <node>=<url> [--server ...] --token-file <path> [--token-file ...]
-                            --namespace <ns> --bucket <name> --region <region> --kms-key-id <id>
+                            --namespace <ns> --bucket <name> --region <region> --kms-key-id <key ARN>
                             [--part-size-mib <n>] [--timeout <d>] [--result <file>]
                             [--s3-endpoint <https url>] [--s3-path-style]
 
@@ -41,7 +40,9 @@ deletes: the bucket's lifecycle rule ends old backups.
                           or empty file is skipped
   --namespace <ns>        the cell's namespace, which names its prefix
   --bucket, --region      the region's backup bucket
-  --kms-key-id <id>       the region's backup key (required: no default key)
+  --kms-key-id <arn>      the region's backup key, by its ARN
+                          (arn:aws:kms:<region>:<account>:key/<id>), in --region;
+                          required: no default key, no alias
   --part-size-mib <n>     the memory one part takes (default 16, at least 5)
   --timeout <d>           the most the whole push takes (default 30m)
   --result <file>         also write the result as JSON there (the Job's
@@ -49,7 +50,11 @@ deletes: the bucket's lifecycle rule ends old backups.
   --s3-endpoint <url>     an S3 VPC endpoint (https)
   --s3-path-style         put the bucket in the path
 
-Exit status: 0 on success, 1 when the push failed, 2 for a usage error.
+Exit status: 0 on success, 1 when the push failed, 2 for a usage error,
+3 when every server answered 404 or 405 to the backup route: they run a
+release from before online backup. Then --result holds
+{"error":...,"not_supported":true,"servers":[...]}, and a run after the
+servers' upgrade stores a backup.
 `
 
 // serverFlags is the repeated --server <node>=<url>.
@@ -121,6 +126,9 @@ func runBackupPushCLI(args []string, stdout, stderr io.Writer) int {
 		return usage("--timeout must be more than zero")
 	case partMiB <= 0 || partMiB > 1<<10:
 		return usage("--part-size-mib must be from 5 to 1024")
+	case kmsKeyRegion(o.KMSKeyID) != "" && kmsKeyRegion(o.KMSKeyID) != cfg.Region:
+		// S3 takes a KMS key only from the bucket's own region.
+		return usage(fmt.Sprintf("--kms-key-id is a key in %s, not in --region %s", kmsKeyRegion(o.KMSKeyID), cfg.Region))
 	}
 	toks, err := backuppush.ReadTokens(tokenFiles)
 	if err != nil {
@@ -128,7 +136,6 @@ func runBackupPushCLI(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	o.Servers, o.Tokens, o.PartSize, o.Log = servers, toks, partMiB<<20, stderr
-	o.HTTP = &http.Client{Timeout: timeout}
 	if o.S3, err = backupPushS3(cfg); err != nil {
 		if errors.Is(err, backuppush.ErrUsage) {
 			return usage(err.Error())
@@ -138,6 +145,9 @@ func runBackupPushCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, cancel := upgradeSignalContext()
 	defer cancel()
+	// The one limit on the whole push: the calls to the server and to S3
+	// are all made with ctx, so a server that stalls mid-archive ends here,
+	// and the upload is aborted. Only the abort runs past it.
 	ctx, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	res, err := backuppush.Push(ctx, o)
@@ -146,8 +156,13 @@ func runBackupPushCLI(args []string, stdout, stderr io.Writer) int {
 			return usage(err.Error())
 		}
 		fmt.Fprintf(stderr, "%s: %v\n", name, err)
-		writeBackupPushResult(resultPath, map[string]string{"error": err.Error()}, stderr)
-		return 1
+		fail, code := backupPushFailure{Error: err.Error()}, 1
+		var ns *backuppush.NotSupportedError
+		if errors.As(err, &ns) {
+			fail.NotSupported, fail.Servers, code = true, ns.Servers, 3
+		}
+		writeBackupPushResult(resultPath, fail, stderr)
+		return code
 	}
 	out, _ := json.Marshal(res)
 	fmt.Fprintf(stdout, "%s\n", out)
@@ -165,4 +180,23 @@ func writeBackupPushResult(path string, v any, stderr io.Writer) {
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		fmt.Fprintf(stderr, "sandboxd %s: write the result: %v\n", backupPushSubcommand, err)
 	}
+}
+
+// backupPushFailure is the result of a push that stored nothing.
+type backupPushFailure struct {
+	Error string `json:"error"`
+	// NotSupported: every server answered 404 or 405 to the backup route
+	// (backuppush.ErrNotSupported), and Servers are they.
+	NotSupported bool     `json:"not_supported,omitempty"`
+	Servers      []string `json:"servers,omitempty"`
+}
+
+// kmsKeyRegion is the region in a KMS key ARN; "" for anything else, which
+// backuppush refuses.
+func kmsKeyRegion(arn string) string {
+	parts := strings.Split(arn, ":")
+	if len(parts) < 6 || parts[0] != "arn" || parts[2] != "kms" {
+		return ""
+	}
+	return parts[3]
 }
