@@ -899,3 +899,74 @@ tests:
               summary: "prod's cluster CA expires within 30 days"
               description: "A pod of cells/prod trusts a CA certificate that expires in -24m 0s (a negative time has expired). Once it expires, nodes refuse each other's certificates: links, joins and Raft fail. Nodes read ca.crt only when they start; plan the change with the CA's owner now."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmclustercaexpiring"
+
+  # Backups failing: the newest run failed for 30 minutes. A cell whose
+  # runs failed for 20 minutes and then stored one never fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_operator_backup_last_run_failed{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="failing",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '1x40'
+      - series: 'aerolvm_operator_backup_last_run_failed{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="recovered",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '1x20 0x20'
+      - series: 'aerolvm_operator_backup_last_run_failed{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="ok",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: AerolVMBackupFailing
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: AerolVMBackupFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: backup
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: failing
+            exp_annotations:
+              summary: "failing's scheduled backups are failing"
+              description: "The newest finished run of the backup CronJob of AerolCluster cells/failing stored nothing, and no run has stored a backup in the 30 minutes since. status.backup.lastFailure and the BackupFailed event say why. A failed run aborts its upload, so the bucket holds no part of it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupfailing"
+
+  # Backups stale: no backup in 2 hours, counted from the newest stored
+  # one. Before the first, from when the schedule began or was held. A
+  # stored backup wins over an older start, and a recent one never pages.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_operator_backup_last_success_timestamp_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="stale",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-7300x10'
+      - series: 'aerolvm_operator_backup_since_timestamp_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="stale",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-90000x10'
+      - series: 'aerolvm_operator_backup_since_timestamp_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="never",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-7300x10'
+      - series: 'aerolvm_operator_backup_last_success_timestamp_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="fresh",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '0x10'
+      - series: 'aerolvm_operator_backup_since_timestamp_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="fresh",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '-90000x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: AerolVMBackupStale
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: AerolVMBackupStale
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: backup
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: stale
+            exp_annotations:
+              summary: "stale has no backup from the last 2 hours"
+              description: "AerolCluster cells/stale asks for scheduled backups (spec.backup), and none was stored in the last 2h 7m 40s. A restore now would lose every record made since. The BackupStored condition says why: Failed (status.backup.lastFailure), Held (the schedule cannot run yet), NameTaken, or NoRunYet."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupstale"
+          - exp_labels:
+              severity: critical
+              component: backup
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: never
+            exp_annotations:
+              summary: "never has no backup from the last 2 hours"
+              description: "AerolCluster cells/never asks for scheduled backups (spec.backup), and none was stored in the last 2h 7m 40s. A restore now would lose every record made since. The BackupStored condition says why: Failed (status.backup.lastFailure), Held (the schedule cannot run yet), NameTaken, or NoRunYet."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupstale"

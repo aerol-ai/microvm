@@ -133,6 +133,7 @@ func (r *ClusterReconciler) forgetCell(key types.NamespacedName) {
 	r.forgetEnrollment(key)
 	r.forgetCredential(key)
 	forgetRolloutRetries(key)
+	forgetBackup(key)
 	r.gauges.forget(key)
 }
 

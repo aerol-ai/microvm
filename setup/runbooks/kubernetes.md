@@ -1654,6 +1654,69 @@ and 10), so a refusal that clears does not page.
   control cell, then copies it to `<cluster>-credential` (an
   `EnrollmentCredentialAdopted` event) and uses it from its next pass.
 
+## AerolVMBackupFailing
+
+*Cells with scheduled backups (`spec.backup`, `cluster.backup`).*
+
+**What it means.** The newest run of the cell's backup CronJob
+(`<cluster>-backup`) stored nothing, and no run has stored a backup in
+the 30 minutes since. A failed run aborts its upload, so the bucket holds
+no part of it. The older backups are still there.
+
+**Check.**
+
+- `kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.backup.lastFailure}'`
+  gives the run's Job and why it failed. The `BackupFailed` event says the same.
+- `kubectl -n <namespace> logs job/<job>` gives the run's own log, while
+  the CronJob keeps the Job (its last 3 failures).
+
+**Fix.** By the message:
+
+- **`no EKS Pod Identity credentials`.** The ServiceAccount
+  (`spec.backup.serviceAccount`, `aerolvm-backup` by default) has no Pod
+  Identity association in this namespace, or the pod has static AWS keys.
+  Ask the hosting side to add the association. The job takes no other
+  credentials.
+- **`AccessDenied` on `start the upload`.** The writer role does not
+  allow this cell's prefix (`cells/<namespace>/`), or the KMS key in
+  `spec.backup.kmsKeyID` is not the region's backup key. Check both with
+  the hosting side.
+- **`no server sent a backup`.** Server 0's answer follows. The job backs
+  up server 0 only: a new cell starts from its backup alone. `409` means
+  a backup was already running there. `503` means Raft asked to wait, or
+  the server is not ready. `401` or `403` means neither the operator's
+  token nor the admin token was taken. A connection error means server 0
+  is down or in maintenance mode. The next run tries again.
+- **`the archive's SHA-256 is`, or `got N of the archive's M bytes`.**
+  The archive changed or was cut on its way. The upload was aborted. If
+  it happens again, look at the network between the job and the servers.
+
+## AerolVMBackupStale
+
+*Cells with scheduled backups (`spec.backup`, `cluster.backup`).*
+
+**What it means.** No backup of the cell was stored in the last 2 hours.
+The clock starts at the newest stored backup. Before the first one, it
+starts when the schedule began or was held. A restore now would lose
+every record made since the newest backup.
+
+**Check.** The `BackupStored` condition:
+`kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.conditions[?(@.type=="BackupStored")]}'`.
+
+**Fix.** By the condition's reason:
+
+- **`Failed`.** Runs fail. See
+  [AerolVMBackupFailing](#aerolvmbackupfailing).
+- **`Held`.** The operator makes no CronJob yet. The message says why.
+  Every node must run a release with backups (the message names it). A
+  remote cell gets none: back up its servers in their own cell.
+- **`NameTaken`.** Another CronJob named `<cluster>-backup` exists in the
+  namespace. Rename or delete it.
+- **`NoRunYet`, or `Stored` with an old time.** The CronJob does not
+  start runs. Check `spec.backup.suspend` and
+  `kubectl -n <namespace> get cronjob <cluster>-backup`. A run that cannot
+  start within 5 minutes of its time is skipped.
+
 ## SandboxdEdgeCertExpiring
 
 The per-instance version of

@@ -85,6 +85,17 @@ type AerolClusterSpec struct {
 	// without the key are served only by the cell that made them.
 	// +optional
 	Federation *FederationSpec `json:"federation,omitempty"`
+
+	// Backup takes an online backup of this cell's server 0, the server
+	// servers.restoreFrom starts a new cell from, on a schedule. It stores
+	// it in the region's backup bucket, under cells/<this namespace>/,
+	// encrypted with the region's backup key (gap row R5). A CronJob in
+	// this namespace runs `sandboxd backup-push` under the ServiceAccount
+	// named here, whose S3 rights come from EKS Pod Identity only. Not for
+	// a cell whose servers run elsewhere (orchestrator.remote): its
+	// servers' own cell backs them up.
+	// +optional
+	Backup *BackupSpec `json:"backup,omitempty"`
 }
 
 // UpgradeSpec is how the operator treats its own rollout that ended
@@ -567,6 +578,9 @@ type AerolClusterStatus struct {
 	// Restore is how the restore from servers.restoreFrom goes.
 	// +optional
 	Restore *RestoreStatus `json:"restore,omitempty"`
+	// Backup is what the backup schedule (spec.backup) last did.
+	// +optional
+	Backup *BackupStatus `json:"backup,omitempty"`
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
@@ -777,4 +791,84 @@ type AerolClusterList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []AerolCluster `json:"items"`
+}
+
+// BackupSpec is a cell's backup schedule, and where its backups go. The
+// bucket, region and key come from Aerol's hosting side: one bucket and
+// one key per region, and one writer role per hosting cluster whose
+// session tags keep each cell to its own prefix. The writer never
+// deletes: the bucket's lifecycle rule ends a backup after its days.
+type BackupSpec struct {
+	// Schedule is a cron schedule, in UTC: every 15 minutes for a paid
+	// cell ("*/15 * * * *"), every hour for a trial ("0 * * * *").
+	// +kubebuilder:validation:MinLength=9
+	// +kubebuilder:validation:MaxLength=100
+	Schedule string `json:"schedule"`
+	// Bucket is the region's backup bucket.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`
+	Bucket string `json:"bucket"`
+	// Region is the bucket's AWS region, such as eu-west-1.
+	// +kubebuilder:validation:Pattern=`^[a-z]{2}(-[a-z]+)+-[0-9]+$`
+	// +kubebuilder:validation:MaxLength=32
+	Region string `json:"region"`
+	// KMSKeyID is the region's backup key: its ARN, alias ARN or id. Every
+	// upload names it, and the bucket refuses any other key.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	KMSKeyID string `json:"kmsKeyID"`
+	// ServiceAccount runs the job, in this namespace. Its EKS Pod Identity
+	// association gives it the writer role; the job takes no other AWS
+	// credentials. Unset is aerolvm-backup.
+	// +kubebuilder:default=aerolvm-backup
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	ServiceAccount string `json:"serviceAccount,omitempty"`
+	// Suspend stops new runs; a running one finishes.
+	// +optional
+	Suspend bool `json:"suspend,omitempty"`
+}
+
+// BackupStatus is what the backup schedule last did.
+type BackupStatus struct {
+	// CronJob is the schedule's CronJob, in this namespace.
+	CronJob string `json:"cronJob"`
+	// Since is when the schedule was made: the alert on a stale backup
+	// counts from here until the first backup is stored.
+	// +optional
+	Since *metav1.Time `json:"since,omitempty"`
+	// LastSuccess is the newest backup stored.
+	// +optional
+	LastSuccess *BackupRun `json:"lastSuccess,omitempty"`
+	// LastFailure is the newest run that stored nothing.
+	// +optional
+	LastFailure *BackupRun `json:"lastFailure,omitempty"`
+}
+
+// BackupRun is one run of the backup job.
+type BackupRun struct {
+	// Job is the run's Job.
+	Job string `json:"job"`
+	// Finished is when it ended.
+	Finished metav1.Time `json:"finished"`
+	// Key is the stored backup's object key in the bucket.
+	// +optional
+	Key string `json:"key,omitempty"`
+	// SHA256 is the stored archive's SHA-256: `sandboxd restore
+	// --bootstrap --sha256` takes it, and the object's x-amz-meta-sha256
+	// holds it too.
+	// +optional
+	SHA256 string `json:"sha256,omitempty"`
+	// Bytes is the archive's size.
+	// +optional
+	Bytes int64 `json:"bytes,omitempty"`
+	// Node is the server the backup is of.
+	// +optional
+	Node string `json:"node,omitempty"`
+	// RaftIndex is the newest record the backup holds.
+	// +optional
+	RaftIndex int64 `json:"raftIndex,omitempty"`
+	// Message is why a failed run stored nothing.
+	// +optional
+	Message string `json:"message,omitempty"`
 }

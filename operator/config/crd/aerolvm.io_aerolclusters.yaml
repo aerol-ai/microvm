@@ -62,6 +62,58 @@ spec:
               AerolClusterSpec is one AerolVM cell: its version, zones, servers,
               gateways and worker pools (plans/kubernetes-v2-architecture.md §10.1).
             properties:
+              backup:
+                description: |-
+                  Backup takes an online backup of this cell's server 0, the server
+                  servers.restoreFrom starts a new cell from, on a schedule. It stores
+                  it in the region's backup bucket, under cells/<this namespace>/,
+                  encrypted with the region's backup key (gap row R5). A CronJob in
+                  this namespace runs `sandboxd backup-push` under the ServiceAccount
+                  named here, whose S3 rights come from EKS Pod Identity only. Not for
+                  a cell whose servers run elsewhere (orchestrator.remote): its
+                  servers' own cell backs them up.
+                properties:
+                  bucket:
+                    description: Bucket is the region's backup bucket.
+                    pattern: ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$
+                    type: string
+                  kmsKeyID:
+                    description: |-
+                      KMSKeyID is the region's backup key: its ARN, alias ARN or id. Every
+                      upload names it, and the bucket refuses any other key.
+                    maxLength: 2048
+                    minLength: 1
+                    type: string
+                  region:
+                    description: Region is the bucket's AWS region, such as eu-west-1.
+                    maxLength: 32
+                    pattern: ^[a-z]{2}(-[a-z]+)+-[0-9]+$
+                    type: string
+                  schedule:
+                    description: |-
+                      Schedule is a cron schedule, in UTC: every 15 minutes for a paid
+                      cell ("*/15 * * * *"), every hour for a trial ("0 * * * *").
+                    maxLength: 100
+                    minLength: 9
+                    type: string
+                  serviceAccount:
+                    default: aerolvm-backup
+                    description: |-
+                      ServiceAccount runs the job, in this namespace. Its EKS Pod Identity
+                      association gives it the writer role; the job takes no other AWS
+                      credentials. Unset is aerolvm-backup.
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                    type: string
+                  suspend:
+                    description: Suspend stops new runs; a running one finishes.
+                    type: boolean
+                required:
+                - bucket
+                - kmsKeyID
+                - region
+                - schedule
+                type: object
               cell:
                 default: 1
                 description: |-
@@ -1350,6 +1402,98 @@ spec:
           status:
             description: AerolClusterStatus is what the operator saw last.
             properties:
+              backup:
+                description: Backup is what the backup schedule (spec.backup) last
+                  did.
+                properties:
+                  cronJob:
+                    description: CronJob is the schedule's CronJob, in this namespace.
+                    type: string
+                  lastFailure:
+                    description: LastFailure is the newest run that stored nothing.
+                    properties:
+                      bytes:
+                        description: Bytes is the archive's size.
+                        format: int64
+                        type: integer
+                      finished:
+                        description: Finished is when it ended.
+                        format: date-time
+                        type: string
+                      job:
+                        description: Job is the run's Job.
+                        type: string
+                      key:
+                        description: Key is the stored backup's object key in the
+                          bucket.
+                        type: string
+                      message:
+                        description: Message is why a failed run stored nothing.
+                        type: string
+                      node:
+                        description: Node is the server the backup is of.
+                        type: string
+                      raftIndex:
+                        description: RaftIndex is the newest record the backup holds.
+                        format: int64
+                        type: integer
+                      sha256:
+                        description: |-
+                          SHA256 is the stored archive's SHA-256: `sandboxd restore
+                          --bootstrap --sha256` takes it, and the object's x-amz-meta-sha256
+                          holds it too.
+                        type: string
+                    required:
+                    - finished
+                    - job
+                    type: object
+                  lastSuccess:
+                    description: LastSuccess is the newest backup stored.
+                    properties:
+                      bytes:
+                        description: Bytes is the archive's size.
+                        format: int64
+                        type: integer
+                      finished:
+                        description: Finished is when it ended.
+                        format: date-time
+                        type: string
+                      job:
+                        description: Job is the run's Job.
+                        type: string
+                      key:
+                        description: Key is the stored backup's object key in the
+                          bucket.
+                        type: string
+                      message:
+                        description: Message is why a failed run stored nothing.
+                        type: string
+                      node:
+                        description: Node is the server the backup is of.
+                        type: string
+                      raftIndex:
+                        description: RaftIndex is the newest record the backup holds.
+                        format: int64
+                        type: integer
+                      sha256:
+                        description: |-
+                          SHA256 is the stored archive's SHA-256: `sandboxd restore
+                          --bootstrap --sha256` takes it, and the object's x-amz-meta-sha256
+                          holds it too.
+                        type: string
+                    required:
+                    - finished
+                    - job
+                    type: object
+                  since:
+                    description: |-
+                      Since is when the schedule was made: the alert on a stale backup
+                      counts from here until the first backup is stored.
+                    format: date-time
+                    type: string
+                required:
+                - cronJob
+                type: object
               cellLimitsRoll:
                 description: |-
                   CellLimitsRoll is the last server pod the operator ended because its

@@ -69,6 +69,29 @@ While the archive is written, the server holds it in `online-backup/` next to
 it behind; sandboxd clears the folder when it starts, and so does the next
 backup.
 
+### Scheduled backups to S3 (Kubernetes)
+
+With `spec.backup` (the chart's `cluster.backup`), the operator runs the
+CronJob `<cell>-backup`. Each run takes an online backup of server 0 as
+above and streams it to the bucket, with no copy on any disk:
+
+- The key is `cells/<namespace>/<UTC time>-<cell>-server-0.tar.gz`, for
+  example `cells/aerolvm-system/20261229T124054Z-aerolvm-server-0.tar.gz`.
+- Every object is encrypted with SSE-KMS under `spec.backup.kmsKeyID`.
+- The object's metadata holds `sha256`, `node`, `raft-index` and
+  `raft-term`. The upload completes only when the archive's SHA-256
+  matches the server's header. A run that fails aborts its upload.
+- The job never deletes. The bucket's lifecycle rules end old backups and
+  unfinished uploads.
+- Server 0 only: a new cell starts from server 0's backup
+  ([On Kubernetes: servers.restoreFrom](#on-kubernetes-serversrestorefrom)).
+
+The AerolCluster's `status.backup.lastSuccess` names the newest backup:
+its key, SHA-256, size and Raft index. To restore from one, copy it into a
+claim first, then give that claim to `restoreFrom`, with the SHA-256 from
+the status or the object's `sha256` metadata. `restoreFrom` checks it
+again before it writes anything.
+
 ## Severity
 
 | Severity | Criteria |
