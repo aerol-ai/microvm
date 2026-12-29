@@ -62,8 +62,16 @@ type BackupOptions struct {
 	KeyFile    string
 	// Stop stops sandboxd for the copy and starts it again afterwards, when
 	// it was running. The database copy is consistent either way (VACUUM
-	// INTO); the Raft files are only copied at rest with Stop.
+	// INTO); the Raft files are only copied at rest with Stop, or with
+	// RaftSnapshot.
 	Stop bool
+	// RaftSnapshot makes an online backup of a server: it writes a copy
+	// of the running server's Raft state into the folder it is given (a
+	// fresh Raft snapshot, the recovery files and the term:
+	// internal/cluster Cluster.BackupRaft), and the archive's raft/ is
+	// that copy, not the live folder. Nothing stops. Only the running
+	// sandboxd can make the copy, so only it sets this.
+	RaftSnapshot func(ctx context.Context, dir string) (RaftSnapshotInfo, error)
 	// Version is the running sandboxd's, for the manifest.
 	Version string
 	// WithNodeTLS adds this node's certificate folder (SB_CLUSTER_TLS_DIR:
@@ -90,6 +98,14 @@ type BackupResult struct {
 	DBTook  time.Duration
 	Took    time.Duration
 	Custody string
+	// Raft is the snapshot an online backup holds; zero otherwise.
+	Raft RaftSnapshotInfo
+}
+
+// RaftSnapshotInfo is the Raft snapshot an online backup copied: the
+// archive holds the history up to Index.
+type RaftSnapshotInfo struct {
+	Index, Term uint64
 }
 
 // envKeyLine is a plaintext server key line in an env file; with wrapped
@@ -118,6 +134,9 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 	if o.Output == "" {
 		return res, usageErr("--output is required")
 	}
+	if o.Stop && o.RaftSnapshot != nil {
+		return res, usageErr("an online backup stops nothing: drop --stop")
+	}
 	node, err := ReadNode(o.ConfigDir)
 	if err != nil {
 		return res, err
@@ -141,10 +160,12 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 	// the default layout. In privilege mode split the record is written by
 	// sandboxd's user, so the log's folder comes only from SB_RAFT_WAL_DIR
 	// in the env files, and a record naming another is refused
-	// (raftlogdir.Trusted).
-	walDir, err := raftlogdir.Trusted(o.RaftDir, node.RaftWALDir, node.Split)
-	if err != nil {
-		return res, err
+	// (raftlogdir.Trusted). An online backup copies no log.
+	var walDir string
+	if o.RaftSnapshot == nil {
+		if walDir, err = raftlogdir.Trusted(o.RaftDir, node.RaftWALDir, node.Split); err != nil {
+			return res, err
+		}
 	}
 	for _, dir := range []string{o.RaftDir, walDir, o.ConfigDir} {
 		if dir != "" && within(out, dir) {
@@ -184,6 +205,18 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 	m.add("raft_dir", o.RaftDir)
 	m.add("config_dir", o.ConfigDir)
 
+	// An online backup's Raft copy is made before the database copy, so
+	// the database is the newer of the two by the seconds between them,
+	// as in a backup without --stop.
+	var raftCopy string
+	if o.RaftSnapshot != nil {
+		raftCopy = filepath.Join(work, "raft")
+		if res.Raft, err = o.RaftSnapshot(ctx, raftCopy); err != nil {
+			return res, err
+		}
+		fmt.Fprintf(o.Out, "copied the Raft state from a snapshot at index %d, term %d\n", res.Raft.Index, res.Raft.Term)
+	}
+
 	var srcs []source
 	if exists(o.StateDB) {
 		dbCopy := filepath.Join(work, "state.db")
@@ -203,7 +236,12 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 	} else {
 		m.add("missing", o.StateDB)
 	}
-	srcs = m.tree(srcs, archiveRaft, o.RaftDir, !node.Split)
+	if raftCopy != "" {
+		m.add("included", o.RaftDir)
+		srcs = append(srcs, source{name: archiveRaft, path: raftCopy, tree: true})
+	} else {
+		srcs = m.tree(srcs, archiveRaft, o.RaftDir, !node.Split)
+	}
 	if walDir != "" {
 		if n := len(srcs); n > 0 && srcs[n-1].name == archiveRaft {
 			srcs[n-1].skip = raftlogdir.LocationFile
@@ -212,7 +250,7 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 		srcs = m.tree(srcs, archiveRaft+"/"+raftlogdir.DefaultName, walDir, !node.Split)
 	}
 	srcs = m.tree(srcs, archiveConfig, o.ConfigDir, true)
-	if exists(o.RaftDir) && !o.Stop && o.Host.UnitActive(ctx, sandboxdUnit) {
+	if raftCopy == "" && exists(o.RaftDir) && !o.Stop && o.Host.UnitActive(ctx, sandboxdUnit) {
 		fmt.Fprintf(o.Out, "note: %s is copied while sandboxd runs; pass --stop for a copy at rest\n", o.RaftDir)
 	}
 
@@ -251,6 +289,13 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 		m.add("state_db_copy", "vacuum_into")
 		m.add("state_db_bytes", fmt.Sprint(res.DBBytes))
 		m.add("state_db_copy_ms", fmt.Sprint(res.DBTook.Milliseconds()))
+	}
+	if raftCopy != "" {
+		// A reader can tell an online backup's raft/ from files copied at
+		// rest: a snapshot and no log. A restore needs no line to use it.
+		m.add("raft_copy", "snapshot")
+		m.add("raft_snapshot_index", fmt.Sprint(res.Raft.Index))
+		m.add("raft_snapshot_term", fmt.Sprint(res.Raft.Term))
 	}
 
 	w := &archiveWriter{now: start, dirs: map[string]bool{}, stripEnvKey: wrapped}
