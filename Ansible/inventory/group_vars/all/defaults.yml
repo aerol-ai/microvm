@@ -115,6 +115,19 @@ sandboxd_cni_plugins_version: "v1.9.1"
 sandboxd_upstream_wrap_key_src: ""
 sandboxd_auto_import_cluster_pat_src: ""
 
+# Firecracker template rotation (#148): how often sandboxd looks for
+# templates whose snapshot is older than the max age, and that age (Go
+# durations, such as 24h and 720h). It saves each such snapshot again, one
+# template at a time, and the template stays in service meanwhile.
+# Opt-in here: an empty value writes nothing, so a run with these defaults
+# leaves each node's own setting. Ansible installs no node; install.sh gives
+# a node's first Firecracker install 24h and 720h, a Terraform node gets
+# its tfvars values, and a node installed before has none (rotation off).
+# Set both (in local.yml, or with -e) to turn rotation on for the nodes the
+# play runs on, or "0" to turn it off.
+sandboxd_firecracker_template_rotation_interval: ""
+sandboxd_firecracker_template_max_age: ""
+
 # Firecracker host-side artifact install. When firecracker.enabled is true
 # in config/cluster.yml, configure-ops.yml detects the host's CPU type
 # (uname -m) and installs what firecracker_pins names for it. These are

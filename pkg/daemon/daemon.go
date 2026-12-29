@@ -1237,10 +1237,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// because a node may be configured to consume cluster artifacts
 		// without producing any.
 		attachTemplateArtifactPuller(logger, cfg, svc, dockerClient)
-		// Phase 6 PR-E: opt-in template rotation. No-op unless both
+		// Template rotation. No-op unless both
 		// FirecrackerTemplateRotationInterval and FirecrackerTemplateMaxAge
-		// are set; default config leaves rotation off so operators have
-		// to consciously enable rebuild-storm prevention.
+		// are set: sandboxd's default leaves it off, and install.sh sets
+		// both on a node's first Firecracker install only (#148). Stale
+		// templates are saved again one at a time and stay ready.
 		startTemplateRotationReconciler(ctx, logger, cfg, db, svc)
 		// Phase 6 PR-A scanner: close the crash-mid-rebuild gap.
 		// MarkSnapshotCorrupt flips a row to unhealthy and kicks an
