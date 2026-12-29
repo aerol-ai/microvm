@@ -781,6 +781,7 @@ var apiRows = map[string]Row{
 	// Node-to-node and node-to-cell calls. Servers answer most; on a
 	// remote-mode node the cell never needs them.
 	"POST /v1/cluster/internal/apply":                     peer,
+	"GET /v1/cluster/internal/action-log":                 peer, // a gateway only (the handler checks its role)
 	"GET /v1/cluster/internal/active-version":             peer,
 	"GET /v1/cluster/internal/audit-acl/{id}":             peer,
 	"GET /v1/cluster/internal/delete-proofs":              peer, // a node reads the delete records that wait for it
@@ -805,6 +806,7 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/internal/upgrade/fence":              peer,
 	"GET /v1/cluster/internal/upgrade/files/{sha256}":     peer,
 	"GET /v1/cluster/internal/volume":                     peer,
+	"POST /v1/cluster/internal/action-log/confirm":        peer, // a gateway only (the handler checks its role)
 	"POST /v1/cluster/internal/artifact-catalog":          peer,
 	"POST /v1/cluster/internal/artifact-catalog/epoch":    peer,
 	"POST /v1/cluster/internal/ca-key":                    peer,
