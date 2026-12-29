@@ -40,9 +40,10 @@ const PublicNodesPath = "/v1/cluster/nodes/"
 const maxNodeDetailSandboxIDs = 1000
 
 var (
-	// ErrUnknownNode is a delete or read of a node this cluster has no trace
-	// of: not in gossip, not denied, owning nothing, never drained; for a
-	// delete also never admitted and not in the rollout (recordedNode).
+	// ErrUnknownNode is a delete without force, or a read, of a node this
+	// cluster has no trace of: not in gossip, not denied, owning nothing,
+	// never drained; for a delete also never admitted and not in the
+	// rollout (recordedNode). A forced delete denies such a node instead.
 	ErrUnknownNode = errors.New("cluster: unknown node")
 	// ErrNodeStillServing refuses to delete a live node that still owns
 	// sandboxes unless the caller forces it: drain it first.
@@ -159,7 +160,28 @@ func (c *Cluster) deleteNodeLocal(ctx context.Context, nodeID string, force bool
 			// not on each election.)
 			return NodeDeleteResult{}, ErrNotCaughtUp
 		}
-		return NodeDeleteResult{}, ErrUnknownNode
+		if !force {
+			return NodeDeleteResult{}, ErrUnknownNode
+		}
+		if err := c.raftServersSupport(nodeDenyFSMOpsVersion, "node delete"); err != nil {
+			// A cell with a server too old for the deny op answers as
+			// before: a 404 the operator takes as done, not an error that
+			// would hold its decommission.
+			c.logger.Warn("cluster: forced delete of an unknown node wrote no deny record", "node_id", nodeID, "err", err)
+			return NodeDeleteResult{}, ErrUnknownNode
+		}
+		// A forced delete denies a node the cluster has no trace of (#2650).
+		// After a restore of the servers, a node that joined and was
+		// deleted after the backup is such a node: with no admitted record,
+		// checkPeerKey takes its certificate, so without a deny the
+		// restored servers would trust it again until that certificate
+		// ends. The deny refuses the ID on every internal call, in gossip
+		// and on the link, as for any deleted node. It lasts a full
+		// certificate life (certsGoneAt with no admitted record), and a
+		// fresh join of the ID later replaces it and keeps the older
+		// certificates refused (admitKeyLocked). Every caller of a forced
+		// delete reads this 200 as it read the 404: done (the operator's
+		// DeleteNode, `sandboxd reset`, `aerolvm delete node --force`).
 	}
 	if !denied && !force && member.Alive {
 		// An empty live node may still have creates on their way to it:
