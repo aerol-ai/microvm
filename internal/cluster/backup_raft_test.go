@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/raft"
+	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
 	"github.com/aerol-ai/microvm/pkg/models"
@@ -379,5 +381,171 @@ func TestCopyRecoveryFiles(t *testing.T) {
 	cancel()
 	if _, err := copyRecoveryFiles(gone, s.dir, filepath.Join(t.TempDir(), "r")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled copy: %v", err)
+	}
+}
+
+// TestBackupRaftFailures: a backup that cannot finish says why and lets
+// the next one run. raft refuses a snapshot once it is shut down, and
+// that is no reason to retry.
+func TestBackupRaftFailures(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+	ctx := context.Background()
+	c, cleanup := newTestCluster(t, "srv-fail", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.BackupRaft(ctx, filepath.Join(file, "raft")); err == nil {
+		t.Fatal("a copy under a file")
+	}
+	if _, err := c.backupRaftInto(ctx, filepath.Join(t.TempDir(), "raft"), file); err == nil || !strings.Contains(err.Error(), "list") {
+		t.Fatalf("recovery files that cannot be listed: %v", err)
+	}
+	if _, err := c.BackupRaft(ctx, filepath.Join(t.TempDir(), "raft")); err != nil {
+		t.Fatalf("the backup after the failures: %v", err)
+	}
+	if err := c.raft.raft.Shutdown().Error(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.BackupRaft(ctx, filepath.Join(t.TempDir(), "raft")); err == nil || errors.Is(err, ErrBackupRetry) || !strings.Contains(err.Error(), "take a snapshot") {
+		t.Fatalf("raft shut down: %v", err)
+	}
+}
+
+// TestWriteBackupSnapshot writes a whole snapshot, and refuses a short one
+// without leaving it behind.
+func TestWriteBackupSnapshot(t *testing.T) {
+	ctx := context.Background()
+	_, trans := raft.NewInmemTransport("127.0.0.1:1")
+	logger := hclog.NewNullLogger()
+	meta := &raft.SnapshotMeta{Version: raft.SnapshotVersionMax, Index: 5, Term: 2, Size: 10, ConfigurationIndex: 1}
+	if n, err := writeBackupSnapshot(ctx, t.TempDir(), meta, strings.NewReader("0123456789"), trans, logger); n != 10 || err != nil {
+		t.Fatalf("a whole snapshot: %d, %v", n, err)
+	}
+	dir := t.TempDir()
+	if _, err := writeBackupSnapshot(ctx, dir, meta, strings.NewReader("01234"), trans, logger); err == nil || !strings.Contains(err.Error(), "copied 5 bytes of a 10-byte snapshot") {
+		t.Fatalf("a short snapshot: %v", err)
+	}
+	if left, _ := os.ReadDir(filepath.Join(dir, "snapshots")); len(left) != 0 {
+		t.Fatalf("a short snapshot left %v", left)
+	}
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeBackupSnapshot(ctx, file, meta, strings.NewReader("0123456789"), trans, logger); err == nil || !strings.Contains(err.Error(), "snapshot store") {
+		t.Fatalf("a store under a file: %v", err)
+	}
+}
+
+func TestCopyRecoveryFilesFailures(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	blob := strings.Repeat("a", 64) + ".json"
+	if err := os.WriteFile(filepath.Join(src, blob), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copyRecoveryFiles(ctx, file, t.TempDir()); err == nil || !strings.Contains(err.Error(), "list") {
+		t.Fatalf("a source that is a file: %v", err)
+	}
+	if _, err := copyRecoveryFiles(ctx, src, filepath.Join(file, "recovery")); err == nil {
+		t.Fatal("a copy under a file")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root reads and writes past file modes")
+	}
+	ro := t.TempDir()
+	if err := os.Chmod(ro, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(ro, 0o700) })
+	if _, err := copyRecoveryFiles(ctx, src, ro); err == nil {
+		t.Fatal("a copy into a read-only folder")
+	}
+	if err := os.Chmod(filepath.Join(src, blob), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copyRecoveryFiles(ctx, src, t.TempDir()); err == nil || !strings.Contains(err.Error(), "read "+blob) {
+		t.Fatalf("a payload that cannot be read: %v", err)
+	}
+}
+
+// stubStable is a live stable store: its keys, or fail on one.
+type stubStable struct {
+	u    map[string]uint64
+	b    map[string]string
+	fail string
+}
+
+func (s stubStable) GetUint64(k []byte) (uint64, error) {
+	if string(k) == s.fail {
+		return 0, errors.New("bolt: read failed")
+	}
+	if v, ok := s.u[string(k)]; ok {
+		return v, nil
+	}
+	return 0, raftboltdb.ErrKeyNotFound
+}
+
+func (s stubStable) Get(k []byte) ([]byte, error) {
+	if string(k) == s.fail {
+		return nil, errors.New("bolt: read failed")
+	}
+	if v, ok := s.b[string(k)]; ok {
+		return []byte(v), nil
+	}
+	return nil, raftboltdb.ErrKeyNotFound
+}
+
+// TestWriteStableStoreCopy: the copy holds the live term, never below the
+// snapshot's, and the last vote when there is one. A read that fails, or a
+// copy that cannot be made, fails the backup.
+func TestWriteStableStoreCopy(t *testing.T) {
+	read := func(path string) (term, voteTerm uint64, cand string) {
+		t.Helper()
+		s, err := raftboltdb.NewBoltStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		term, _ = s.GetUint64(keyCurrentTerm)
+		voteTerm, _ = s.GetUint64(keyLastVoteTerm)
+		c, _ := s.Get(keyLastVoteCand)
+		return term, voteTerm, string(c)
+	}
+	path := filepath.Join(t.TempDir(), "stable.bolt")
+	if got, err := writeStableStoreCopy(stubStable{}, path, 4); got != 4 || err != nil {
+		t.Fatalf("no live term: %d, %v", got, err)
+	}
+	if term, vt, cand := read(path); term != 4 || vt != 0 || cand != "" {
+		t.Fatalf("copy: term %d, vote %d for %q", term, vt, cand)
+	}
+	live := stubStable{u: map[string]uint64{"CurrentTerm": 9, "LastVoteTerm": 8}, b: map[string]string{"LastVoteCand": "srv-1"}}
+	path = filepath.Join(t.TempDir(), "stable.bolt")
+	if got, err := writeStableStoreCopy(live, path, 4); got != 9 || err != nil {
+		t.Fatalf("a live term above the snapshot's: %d, %v", got, err)
+	}
+	if term, vt, cand := read(path); term != 9 || vt != 8 || cand != "srv-1" {
+		t.Fatalf("copy: term %d, vote %d for %q", term, vt, cand)
+	}
+	for _, key := range []string{"LastVoteTerm", "LastVoteCand", "CurrentTerm"} {
+		if _, err := writeStableStoreCopy(stubStable{fail: key}, filepath.Join(t.TempDir(), "s.bolt"), 1); err == nil {
+			t.Errorf("a failed read of %s", key)
+		}
+	}
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeStableStoreCopy(stubStable{}, filepath.Join(file, "s.bolt"), 1); err == nil {
+		t.Fatal("a copy under a file")
 	}
 }

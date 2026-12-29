@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 
@@ -110,6 +111,13 @@ func (c *Cluster) BackupRaft(ctx context.Context, dir string) (RaftBackup, error
 		return res, ErrBackupRunning
 	}
 	defer c.backupMu.Unlock()
+	return c.backupRaftInto(ctx, dir, filepath.Join(c.cfg.RaftDataDir, recoveryDirName))
+}
+
+// backupRaftInto is BackupRaft, with the recovery files read from
+// recoverySrc.
+func (c *Cluster) backupRaftInto(ctx context.Context, dir, recoverySrc string) (RaftBackup, error) {
+	var res RaftBackup
 	start := time.Now()
 	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
 		return res, fmt.Errorf("raft backup: %s is not empty", dir)
@@ -130,13 +138,13 @@ func (c *Cluster) BackupRaft(ctx context.Context, dir string) (RaftBackup, error
 	}
 	defer body.Close()
 	res.SnapshotIndex, res.SnapshotTerm = meta.Index, meta.Term
-	if res.SnapshotBytes, err = c.writeBackupSnapshot(ctx, dir, meta, body); err != nil {
+	if res.SnapshotBytes, err = writeBackupSnapshot(ctx, dir, meta, body, c.raft.transport, hclogAdapter(c.logger)); err != nil {
 		return res, err
 	}
-	if res.RecoveryFiles, err = copyRecoveryFiles(ctx, filepath.Join(c.cfg.RaftDataDir, recoveryDirName), filepath.Join(dir, recoveryDirName)); err != nil {
+	if res.RecoveryFiles, err = copyRecoveryFiles(ctx, recoverySrc, filepath.Join(dir, recoveryDirName)); err != nil {
 		return res, err
 	}
-	if res.CurrentTerm, err = c.writeBackupStableStore(filepath.Join(dir, raftStableFilename), meta.Term); err != nil {
+	if res.CurrentTerm, err = writeStableStoreCopy(c.raft.stableStr, filepath.Join(dir, raftStableFilename), meta.Term); err != nil {
 		return res, err
 	}
 	res.Took = time.Since(start)
@@ -172,12 +180,12 @@ func backupSnapshotErr(err error) error {
 // writeBackupSnapshot writes the snapshot into dir/snapshots with raft's own
 // file snapshot store, which also writes its meta.json and checksum. The
 // peers field it encodes needs the transport, as raft's own does.
-func (c *Cluster) writeBackupSnapshot(ctx context.Context, dir string, meta *raft.SnapshotMeta, body io.Reader) (int64, error) {
-	store, err := raft.NewFileSnapshotStoreWithLogger(dir, 1, hclogAdapter(c.logger))
+func writeBackupSnapshot(ctx context.Context, dir string, meta *raft.SnapshotMeta, body io.Reader, trans raft.Transport, logger hclog.Logger) (int64, error) {
+	store, err := raft.NewFileSnapshotStoreWithLogger(dir, 1, logger)
 	if err != nil {
 		return 0, fmt.Errorf("raft backup: snapshot store: %w", err)
 	}
-	sink, err := store.Create(meta.Version, meta.Index, meta.Term, meta.Configuration, meta.ConfigurationIndex, c.raft.transport)
+	sink, err := store.Create(meta.Version, meta.Index, meta.Term, meta.Configuration, meta.ConfigurationIndex, trans)
 	if err != nil {
 		return 0, fmt.Errorf("raft backup: create the snapshot copy: %w", err)
 	}
@@ -232,12 +240,18 @@ func copyRecoveryFiles(ctx context.Context, src, dst string) (int, error) {
 	return n, nil
 }
 
-// writeBackupStableStore writes a stable store holding this server's term
+// stableReader is what writeStableStoreCopy reads of the live stable
+// store (a *raftboltdb.BoltStore).
+type stableReader interface {
+	Get(key []byte) ([]byte, error)
+	GetUint64(key []byte) (uint64, error)
+}
+
+// writeStableStoreCopy writes a stable store holding this server's term
 // and last vote. The vote is read before the term, as raft writes the term
 // first: a term read after a vote is never older than it. The live store is
 // open; reads beside raft's writes are safe in bolt.
-func (c *Cluster) writeBackupStableStore(path string, snapshotTerm uint64) (uint64, error) {
-	live := c.raft.stableStr
+func writeStableStoreCopy(live stableReader, path string, snapshotTerm uint64) (uint64, error) {
 	voteTerm, err := live.GetUint64(keyLastVoteTerm)
 	if err != nil && !isNotFound(err) {
 		return 0, fmt.Errorf("raft backup: read the last vote: %w", err)
