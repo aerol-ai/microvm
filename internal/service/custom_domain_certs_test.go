@@ -174,7 +174,9 @@ func (h *certSweepHarness) attach(t *testing.T, id, host string) {
 // Each pass moves an issuing domain as Caddy's storage and its events say
 // (#132): stored is ready, a failure of this attempt is failed with
 // Caddy's reason, anything else stays issuing. Before the fix nothing
-// moved a domain past pending_dns.
+// moved a domain past pending_dns. Only ready ends the name's ask run
+// (#2623): a failed try leaves the run going, so the ask-span gauge shows
+// tries that keep failing.
 func TestCustomDomainCertSweepMovesStatus(t *testing.T) {
 	const host = "api.acme.com"
 	for _, tc := range []struct {
@@ -183,12 +185,12 @@ func TestCustomDomainCertSweepMovesStatus(t *testing.T) {
 		edge      func(e *certEdge, ask time.Time)
 		want      models.CustomDomainStatus
 		wantError string
-		wantDone  bool
+		wantDone  bool // the ask run ended
 	}{
 		{"issued: ready", func(e *certEdge, _ time.Time) { e.stored[host] = true }, models.CustomDomainReady, "", true},
 		{"this attempt failed: failed", func(e *certEdge, ask time.Time) {
 			e.failures[host] = caddy.CustomDomainCertFailure{Error: "acme: no such host", At: ask.Add(time.Second)}
-		}, models.CustomDomainFailed, "acme: no such host", true},
+		}, models.CustomDomainFailed, "acme: no such host", false},
 		{"only the last attempt failed: still issuing", func(e *certEdge, ask time.Time) {
 			e.failures[host] = caddy.CustomDomainCertFailure{Error: "old", At: ask.Add(-time.Second)}
 		}, models.CustomDomainIssuing, "", false},
@@ -208,7 +210,7 @@ func TestCustomDomainCertSweepMovesStatus(t *testing.T) {
 				t.Fatalf("status %q (%q), want %q (%q)", got, lastError, tc.want, tc.wantError)
 			}
 			if done := h.drainedHosts(); (len(done) == 1 && done[0] == host) != tc.wantDone {
-				t.Fatalf("issuance gauge drained for %v, want %v", done, tc.wantDone)
+				t.Fatalf("ask run ended for %v, want ended %v", done, tc.wantDone)
 			}
 			// A later pass leaves a settled domain alone and asks Caddy
 			// nothing about it.
@@ -226,6 +228,9 @@ func TestCustomDomainCertSweepMovesStatus(t *testing.T) {
 // The steps around one attempt: an ask moves pending_dns and failed (a new
 // attempt) to issuing, never ready; a domain never asked costs no call to
 // Caddy; the events subscription goes in once, before the first read.
+// Only ready ends the name's ask run (#2623): not a failed try, not an ask
+// for a ready name (a renewal that fails must stay on the gauge), not an
+// ask for a name with no row here (another node's).
 func TestCustomDomainCertSweepSteps(t *testing.T) {
 	h := newCertSweepHarness(t)
 	h.attach(t, "sb-a", "a.acme.com")
@@ -252,6 +257,9 @@ func TestCustomDomainCertSweepSteps(t *testing.T) {
 	if !strings.Contains(string(h.edge.events), "aerolvm_cert_events") {
 		t.Fatalf("events app %s", h.edge.events)
 	}
+	if d := h.drainedHosts(); len(d) != 0 {
+		t.Fatalf("a failed try ended the ask run: %v", d)
+	}
 
 	// A new attempt: issuing again, and the old failure is not its outcome.
 	obs.Started("a.acme.com")
@@ -264,52 +272,37 @@ func TestCustomDomainCertSweepSteps(t *testing.T) {
 	if st, _ := h.status(t, "a.acme.com"); st != models.CustomDomainReady {
 		t.Fatalf("issued: %q", st)
 	}
-	// An ask for a ready domain (a restarted edge loads it from storage)
-	// does not move it back, and drains the gauge entry the ask made:
-	// no attempt follows that would drain it.
-	before := len(h.drainedHosts())
+	if d := h.drainedHosts(); len(d) != 1 || d[0] != "a.acme.com" {
+		t.Fatalf("ready ended the ask runs of %v, want [a.acme.com]", d)
+	}
+	// An ask for a ready domain (a restarted edge loads it from storage,
+	// or a renewal starts) does not move it back and does not end the
+	// run: if the renewal keeps failing, its run must show.
 	obs.Started("a.acme.com")
 	h.pass(t)
 	if st, _ := h.status(t, "a.acme.com"); st != models.CustomDomainReady {
 		t.Fatalf("ready asked again: %q", st)
 	}
-	if d := h.drainedHosts(); len(d) != before+1 || d[len(d)-1] != "a.acme.com" {
-		t.Fatalf("drained %v after an ask for a ready domain", d)
+	if d := h.drainedHosts(); len(d) != 1 {
+		t.Fatalf("an ask for a ready domain ended its run: %v", d)
 	}
-	// An ask for a name not attached here writes nothing, and drains too.
+	// An ask for a name not attached here writes nothing and ends nothing.
 	obs.Started("nobody.acme.com")
 	h.pass(t)
 	if st, _ := h.status(t, "b.acme.com"); st != models.CustomDomainPendingDNS {
 		t.Fatalf("b moved: %q", st)
 	}
-	if d := h.drainedHosts(); d[len(d)-1] != "nobody.acme.com" {
-		t.Fatalf("drained %v", d)
-	}
-	// An ask for an issuing domain is its attempt in flight: not drained
-	// until the attempt ends.
-	obs.Started("b.acme.com")
-	h.pass(t)
-	before = len(h.drainedHosts())
-	obs.Started("b.acme.com")
-	h.pass(t)
-	if st, _ := h.status(t, "b.acme.com"); st != models.CustomDomainIssuing || len(h.drainedHosts()) != before {
-		t.Fatalf("issuing asked again: %q, drained %v", st, h.drainedHosts())
-	}
-}
-
-// With the issuing list cut at its limit, a domain missing from it may
-// still be issuing: no ask is drained that pass.
-func TestDrainSettledAsksAtTheLimit(t *testing.T) {
-	h := newCertSweepHarness(t)
-	full := make([]store.CustomDomainRow, customDomainCertSweepLimit)
-	h.svc.drainSettledAsks([]string{"a.acme.com"}, full)
-	h.svc.drainSettledAsks(nil, nil)
-	if d := h.drainedHosts(); len(d) != 0 {
-		t.Fatalf("drained %v", d)
-	}
-	h.svc.drainSettledAsks([]string{"a.acme.com"}, full[:1])
 	if d := h.drainedHosts(); len(d) != 1 {
-		t.Fatalf("drained %v", d)
+		t.Fatalf("an ask for another node's name ended its run: %v", d)
+	}
+	// An ask for an issuing domain is its attempt in flight: its run goes
+	// on until the attempt is ready.
+	obs.Started("b.acme.com")
+	h.pass(t)
+	obs.Started("b.acme.com")
+	h.pass(t)
+	if st, _ := h.status(t, "b.acme.com"); st != models.CustomDomainIssuing || len(h.drainedHosts()) != 1 {
+		t.Fatalf("issuing asked again: %q, ended %v", st, h.drainedHosts())
 	}
 }
 

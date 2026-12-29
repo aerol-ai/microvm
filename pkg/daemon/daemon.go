@@ -1518,18 +1518,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 				logger.Info("caddy on-demand TLS policy installed", "ask_url", askURL)
 			}
 			if onDemandTLSOnThisNode(cfg) {
-				// Moves each domain's status as its certificate is issued
-				// or fails, and deletes a detached domain's certificate
-				// from the edge's storage (#132, #127).
-				//
-				// No issuance-done hook: the sweep's hook also fires on a
-				// failed try and for asks about names with no row on this
-				// node (most non-owner nodes in cluster mode). Ending the
-				// ask-span gauge's run there (#2547) would hide a domain
-				// whose tries keep failing. That gauge ends a run by
-				// askRunGap instead. Ending it on ready only is tracked
-				// separately.
-				svc.StartCustomDomainCertSweep(ctx)
+				startCustomDomainCertSweep(ctx, svc)
 			}
 		}
 		ingressServer = &http.Server{
