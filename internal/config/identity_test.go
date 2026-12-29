@@ -53,7 +53,7 @@ func TestIdentityMaxStaleByMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			setJoinClusterEnv(t, tc.role)
 			t.Setenv("SB_ENTERPRISE_MODE", "false")
-			for _, k := range []string{"SB_IDENTITY_SYNC_INTERVAL", "SB_IDENTITY_MAX_STALE", "SB_CLUSTER_ORCHESTRATOR", "SB_CLUSTER_ORCHESTRATOR_FILE"} {
+			for _, k := range []string{"SB_IDENTITY_SYNC_INTERVAL", "SB_IDENTITY_MAX_STALE", "SB_CLUSTER_ORCHESTRATOR", "SB_CLUSTER_ORCHESTRATOR_FILE", "SB_CLUSTER_INSECURE_NO_ROLE_PINS"} {
 				t.Setenv(k, "")
 			}
 			if tc.remote {
@@ -61,6 +61,7 @@ func TestIdentityMaxStaleByMode(t *testing.T) {
 				// Remote mode needs a wrapped data ring; this test is about
 				// the token limit, so it takes the lab opt-out.
 				t.Setenv("SB_CLUSTER_INSECURE_CREDENTIALS", "true")
+				t.Setenv("SB_CLUSTER_INSECURE_NO_ROLE_PINS", "true")
 				if tc.role == NodeRoleIngress {
 					t.Setenv("SB_CLUSTER_ORCHESTRATOR_FILE", writeOrchestratorFile(t, `{"endpoints":["link.cell-1.example:443"]}`))
 				}

@@ -20,7 +20,14 @@ import (
 
 var _ enrollwire.Service = (*enrollwire.Client)(nil)
 
-const tok = "enroll-token-1"
+// The test tokens are at least MinTokenLen long, as every real one is.
+const (
+	tok          = "enroll-token-1-for-tests-0123456789"
+	tokNobody    = "enroll-token-nobody-has-0123456789"
+	tokRevoked   = "enroll-token-revoked-00-0123456789"
+	tokReserved  = "enroll-token-reserved-0-0123456789"
+	tokHandedOut = "enroll-token-handed-out-0123456789"
+)
 
 // TestTradeOverHTTP walks one enrollment through every state, as an
 // operator sees it: Client, Handler and the fake service.
@@ -78,9 +85,9 @@ func TestRefusalsOverHTTP(t *testing.T) {
 	ctx := context.Background()
 	p := enrolltest.NewPKI(t)
 	fake := &enrolltest.Fake{}
-	fake.Add("reserved", enrolltest.Enrollment{State: enrollwire.StateReserved})
-	fake.Add("revoked", enrolltest.Enrollment{State: enrollwire.StateCSRHandedOut, CSR: p.CSR, Revoked: true})
-	fake.Add("handed-out", enrolltest.Enrollment{State: enrollwire.StateCSRHandedOut, CSR: p.CSR})
+	fake.Add(tokReserved, enrolltest.Enrollment{State: enrollwire.StateReserved})
+	fake.Add(tokRevoked, enrolltest.Enrollment{State: enrollwire.StateCSRHandedOut, CSR: p.CSR, Revoked: true})
+	fake.Add(tokHandedOut, enrolltest.Enrollment{State: enrollwire.StateCSRHandedOut, CSR: p.CSR})
 	_, c := enrolltest.Serve(t, fake)
 
 	for _, tc := range []struct {
@@ -90,11 +97,11 @@ func TestRefusalsOverHTTP(t *testing.T) {
 		text  string
 		retry time.Duration
 	}{
-		{"unknown token", func() error { _, err := c.Trade(ctx, "nobody"); return err }, enrollwire.CodeTokenInvalid, "no enrollment has this token", 0},
-		{"revoked token", func() error { _, err := c.Trade(ctx, "revoked"); return err }, enrollwire.CodeTokenRevoked, "a newer token replaced", 0},
-		{"a sign-back too early", func() error { _, err := c.SendSubCA(ctx, "reserved", p.SignBack(t, nil)); return err }, enrollwire.CodeWrongState, "in state Reserved", 0},
+		{"unknown token", func() error { _, err := c.Trade(ctx, tokNobody); return err }, enrollwire.CodeTokenInvalid, "no enrollment has this token", 0},
+		{"revoked token", func() error { _, err := c.Trade(ctx, tokRevoked); return err }, enrollwire.CodeTokenRevoked, "a newer token replaced", 0},
+		{"a sign-back too early", func() error { _, err := c.SendSubCA(ctx, tokReserved, p.SignBack(t, nil)); return err }, enrollwire.CodeWrongState, "in state Reserved", 0},
 		{"a sign-back CheckSubCA refuses", func() error {
-			_, err := c.SendSubCA(ctx, "handed-out", p.SignBack(t, func(c2 *x509.Certificate) { c2.MaxPathLen, c2.MaxPathLenZero = 1, false }))
+			_, err := c.SendSubCA(ctx, tokHandedOut, p.SignBack(t, func(c2 *x509.Certificate) { c2.MaxPathLen, c2.MaxPathLenZero = 1, false }))
 			return err
 		}, enrollwire.CodeSubCARefused, "allows a longer path", 0},
 	} {
@@ -181,6 +188,7 @@ func TestHandlerRefusesBeforeTheService(t *testing.T) {
 		{"no Authorization", http.MethodPost, enrollwire.TradePath, "", "", http.StatusBadRequest, enrollwire.CodeBadRequest},
 		{"Basic", http.MethodPost, enrollwire.TradePath, "Basic " + tok, "", http.StatusBadRequest, enrollwire.CodeBadRequest},
 		{"a bearer with a space", http.MethodPost, enrollwire.TradePath, "Bearer a b", "", http.StatusBadRequest, enrollwire.CodeBadRequest},
+		{"a bearer shorter than MinTokenLen", http.MethodPost, enrollwire.TradePath, "Bearer " + tok[:enrollwire.MinTokenLen-1], "", http.StatusBadRequest, enrollwire.CodeBadRequest},
 		{"sign-back without a token", http.MethodPost, enrollwire.SubCAPath, "", "{}", http.StatusBadRequest, enrollwire.CodeBadRequest},
 		{"sign-back not JSON", http.MethodPost, enrollwire.SubCAPath, "Bearer " + tok, "certificate", http.StatusBadRequest, enrollwire.CodeBadRequest},
 		{"sign-back too large", http.MethodPost, enrollwire.SubCAPath, "Bearer " + tok, `{"chain":"` + strings.Repeat("a", enrollwire.MaxBodyBytes) + `"}`, http.StatusBadRequest, enrollwire.CodeBadRequest},
@@ -353,8 +361,13 @@ func TestNewClient(t *testing.T) {
 
 	// A token that is not one never leaves; a dead server is an error
 	// that names neither the token nor a code.
-	if _, err := c.Trade(context.Background(), "a b"); err == nil || !strings.Contains(err.Error(), "the token is not") {
-		t.Fatalf("a bad token: %v", err)
+	for _, bad := range []string{"a b", tok[:enrollwire.MinTokenLen-1]} {
+		if _, err := c.Trade(context.Background(), bad); enrollwire.CodeOf(err) != enrollwire.CodeTokenInvalid || !strings.Contains(err.Error(), "the token is not 32 to 512") {
+			t.Fatalf("a bad token: %v", err)
+		}
+	}
+	if _, err := c.Trade(context.Background(), tok[:enrollwire.MinTokenLen]); err != nil {
+		t.Fatalf("a token of exactly MinTokenLen: %v", err)
 	}
 	srv.Close()
 	if _, err := c.Trade(context.Background(), tok); err == nil || strings.Contains(err.Error(), tok) || enrollwire.CodeOf(err) != "" {

@@ -528,6 +528,39 @@ writes it again; a newer chart's hook leaves it. So it names the last keep:
 Once every install runs the CRDs' release, you can take the mark off:
 `kubectl annotate crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io aerolvm.io/kept-over- aerolvm.io/kept-over-at-`.
 
+## AerolVMCellHasNoOperator
+
+*Cluster mode, with one operator for all trial cells
+(`--watch-all-namespaces`).*
+
+**What it means.** The shared trial operator refuses this cell, and no
+other operator was named for it. So nothing runs the cell. Its server
+keeps running, but a server pod that ends is not made again, and the cell
+gets no upgrade and no certificate renewal. The alert's `reason` says why:
+
+- `NotATrial`: the cell is no longer a trial (or never was), and it does
+  not carry the annotation `aerolvm.io/operator=namespaced`. Most often,
+  someone took `trial` off before the hand-off in
+  [Trial to paid](#trial-to-paid).
+- `OtherNamespace`: the cell's `spec.gateways.gatewayRef.namespace` names
+  another namespace. The shared operator runs many customers' cells, so
+  it reads nothing for a cell outside the cell's own namespace.
+
+**Check.**
+
+- The cell's condition:
+  `kubectl get aerolcluster <name> -n <namespace> -o jsonpath='{.status.conditions[?(@.type=="Refused")]}'`.
+- Whether an operator runs in the cell's namespace:
+  `kubectl get deploy -n <namespace> -l app.kubernetes.io/component=operator`.
+
+**Fix.**
+
+- `NotATrial`: do the hand-off in [Trial to paid](#trial-to-paid), from
+  step 1. If the cell's own operator already runs, step 1 is all that is
+  left: the annotation. The alert clears once the annotation is on.
+- `OtherNamespace`: set `gatewayRef.namespace` to the cell's own
+  namespace, or leave it out.
+
 ## AerolVMHeadroomLow
 
 **What it means.** In one zone (or the whole install, when pods carry no
@@ -2348,6 +2381,26 @@ workers: `spec.orchestrator.controlOnly.trial` on its `AerolCluster`
 (`cluster.orchestrator.controlOnly.trial` in the chart). When the trial
 becomes paid, Aerol grows the cell to 3 servers where it is. On the data
 plane, nothing changes: no new values, no new enrollment credential.
+
+**If one operator runs all trial cells** (`--watch-all-namespaces`), hand
+the cell to an operator of its own first. The shared operator runs
+trials only, and refuses a cell that is no longer one. Do it in this
+order:
+
+1. Mark the cell as handed off:
+   `kubectl annotate aerolcluster <name> -n <namespace> aerolvm.io/operator=namespaced`.
+   From then on the shared operator writes nothing to the cell, its
+   status included, makes no pod for it and gives its pods no join
+   token. Until step 2 is done, nothing runs the cell. Its server and
+   its sandboxes keep running.
+2. Install the cell's own operator in the cell's namespace, and wait
+   until its pod is Ready. It runs the cell as any other, the
+   annotation and the trial included.
+3. Remove `trial` and grow the cell, as below.
+
+If `trial` comes off without step 1, the shared operator marks the cell
+`Refused` (`NotATrial`) once and raises
+[AerolVMCellHasNoOperator](#aerolvmcellhasnooperator).
 
 On the cell, in one update, remove `trial` and set `servers.count` to 3:
 

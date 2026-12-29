@@ -1,0 +1,257 @@
+aws eks update-kubeconfig --name aerolvm --region us-east-1
+kubectl wait --for=condition=Ready nodes --all --timeout=10m
+kubectl apply -f -
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: aerolvm-gp3
+provisioner: ebs.csi.aws.com
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+parameters:
+  type: gp3
+  encrypted: "true"
+---- end
+kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml
+kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
+helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter --version 1.15.1 --namespace kube-system --set-string settings.clusterName=aerolvm --set settings.vmMemoryOverheadPercent=0.04 --wait --timeout 10m
+helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7
+kubectl apply -f -
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: aerolvm-workers
+spec:
+  amiSelectorTerms: [{ alias: al2023@latest }]
+  role: aerolvm-NodeRole-1
+  subnetSelectorTerms: [{ tags: { karpenter.sh/discovery: "aerolvm" } }]
+  securityGroupSelectorTerms: [{ id: sg-0123456789abcdef0 }]
+  metadataOptions: { httpEndpoint: enabled, httpTokens: required, httpPutResponseHopLimit: 1 }
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs: { volumeSize: 100Gi, volumeType: gp3, encrypted: true }
+  tags: { aerolvm.io/stack: "aerolvm" }
+  userData: |
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="//"
+
+    --//
+    Content-Type: text/x-shellscript; charset="us-ascii"
+
+    #!/bin/bash
+    echo br_netfilter > /etc/modules-load.d/br_netfilter.conf
+    modprobe br_netfilter
+
+    --//--
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: aerolvm-gvisor-general
+spec:
+  template:
+    metadata:
+      labels: { aerolvm.io/pool: gvisor-general }
+    spec:
+      nodeClassRef: { group: karpenter.k8s.aws, kind: EC2NodeClass, name: aerolvm-workers }
+      taints: [{ key: aerolvm.io/pool, value: gvisor-general, effect: NoSchedule }]
+      expireAfter: Never
+      requirements:
+        - { key: node.kubernetes.io/instance-type, operator: In, values: [m7i.xlarge] }
+        - { key: karpenter.sh/capacity-type, operator: In, values: [on-demand] }
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+---- end
+kubectl create namespace aerolvm-system --dry-run=client -o yaml
+kubectl apply -f -
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aerolvm-system
+---- end
+kubectl label namespace aerolvm-system pod-security.kubernetes.io/enforce=restricted --overwrite
+kubectl apply -f -
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: { name: aerolvm-selfsigned }
+spec: { selfSigned: {} }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: aerolvm-root, namespace: cert-manager }
+spec:
+  isCA: true
+  commonName: AerolVM aerolvm root
+  secretName: aerolvm-root-ca
+  duration: 87600h
+  privateKey: { algorithm: ECDSA, size: 384, rotationPolicy: Never }
+  issuerRef: { kind: ClusterIssuer, name: aerolvm-selfsigned }
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: { name: aerolvm-root }
+spec: { ca: { secretName: aerolvm-root-ca } }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: aerolvm-data-plane-ca, namespace: cert-manager }
+spec:
+  isCA: true
+  commonName: AerolVM aerolvm data plane
+  secretName: aerolvm-data-plane-ca
+  duration: 43800h
+  privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Never }
+  issuerRef: { kind: ClusterIssuer, name: aerolvm-root }
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: { name: aerolvm-data-plane-ca }
+spec: { ca: { secretName: aerolvm-data-plane-ca } }
+---- end
+kubectl -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca --for=condition=Ready --timeout=5m
+kubectl -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}
+kubectl -n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}
+kubectl -n aerolvm-system create secret generic aerolvm-data-plane-ca-chain --from-file=ca.crt=/tmp/data-plane-chain.pem --dry-run=client -o yaml
+kubectl apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: Secret
+metadata:
+  name: aerolvm-data-plane-ca-chain
+---- end
+kubectl -n aerolvm-system create secret generic aerolvm-key-store --from-literal=SB_SECRET_PROVIDER=awskms --from-literal=SB_SECRET_AWS_KMS_KEY_ID=arn:aws:kms:us-east-1:ACCOUNT:key/data-ring --from-literal=AWS_REGION=us-east-1 --dry-run=client -o yaml
+kubectl apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: Secret
+metadata:
+  name: aerolvm-key-store
+---- end
+kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name
+kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}
+aws secretsmanager get-secret-value --region us-east-1 --secret-id arn:aws:secretsmanager:us-east-1:ACCOUNT:secret:EnrollmentTokenSecret-AbCdEf --query SecretString --output text
+kubectl -n aerolvm-system create secret generic aerolvm-enrollment-token --from-file=token=/dev/stdin --dry-run=client -o yaml
+kubectl apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: Secret
+metadata:
+  name: aerolvm-enrollment-token
+---- end
+helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7 --namespace aerolvm-system -f /tmp/values.yaml -f /tmp/values-raft-log.yaml -f /tmp/values-managed.yaml --wait --timeout 10m
+---- values /tmp/values.yaml
+mode: cluster
+worker:
+  defaultRuntime: gvisor
+cluster:
+  zones: [us-east-1a, us-east-1b, us-east-1c]
+  servers:
+    count: 3
+    storage: { storageClassName: aerolvm-gp3 }
+  gateways:
+    minReplicas: 3
+    # Private: reach the API with kubectl port-forward, or from inside
+    # the cluster, until you turn on HTTPS (docs: kubernetes/networking).
+    service: { type: ClusterIP }
+  workerPools:
+    - name: gvisor-general
+      runtimes: [gvisor]
+      nodeSelector: { aerolvm.io/pool: gvisor-general }
+      tolerations: [{ key: aerolvm.io/pool, operator: Exists, effect: NoSchedule }]
+      machine: { cpu: 4, memoryGiB: 16, allocatableMemoryMiB: 14735 }
+      minWorkers: 3
+      maxWorkers: 6
+      headroomPercent: 15
+      provisioner: karpenter
+      maxMachineAge: 720h
+---- end
+---- values /tmp/values-raft-log.yaml
+cluster:
+  servers:
+    logStorage: { size: 40Gi, storageClassName: aerolvm-gp3 }
+---- end
+---- values /tmp/values-managed.yaml
+identity:
+  enabled: true
+audit:
+  credentials:
+    serviceAccount:
+      create: true
+      annotations: { eks.amazonaws.com/role-arn: "arn:aws:iam::ACCOUNT:role/aerolvm-DataRingRole" }
+cluster:
+  externalCA:
+    issuerRef: { kind: ClusterIssuer, name: aerolvm-data-plane-ca }
+    rolePins:
+      dataPlane: ["sha256:<the data-plane CA's pin>"]
+  orchestrator:
+    remote:
+      apiURL: "https://api.cell-1.example"
+      joinURL: "https://join.cell-1.example:443"
+      endpoints: ["link-a.cell-1.example:443", "link-b.cell-1.example:7443"]
+      enrollmentTokenSecret: aerolvm-enrollment-token
+      enrollURL: "https://enroll.link.example"
+      dataPlaneCASecret: aerolvm-data-plane-ca-chain
+      dataRing:
+        wrappedKeySecret: aerolvm-data-ring
+        keyStoreSecret: aerolvm-key-store
+        provider: awskms
+      subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
+---- end
+kubectl -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name
+helm get values aerolvm --namespace aerolvm-system --all -o json
+kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found
+kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: aerolvm-ring-wrap
+  namespace: aerolvm-workers
+  labels: { app.kubernetes.io/name: aerolvm-ring-wrap }
+spec:
+  restartPolicy: Never
+  serviceAccountName: aerolvm-node
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: wrap
+      image: ghcr.io/aerol-ai/aerolvm:v0.7.7
+      command: [sh, -c, 'sandboxd key wrap --generate && cat /ring/wrapped >/dev/termination-log']
+      env:
+        - { name: SB_CREDENTIAL_KEY_CUSTODY, value: wrapped }
+        - { name: SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH, value: /ring/wrapped }
+        - { name: SB_SECRET_PROVIDER, value: awskms }
+        - { name: SB_SECRET_AWS_KMS_KEY_ID, value: "arn:aws:kms:us-east-1:ACCOUNT:key/data-ring" }
+        - { name: AWS_REGION, value: "us-east-1" }
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { memory: 256Mi }
+      volumeMounts: [{ name: ring, mountPath: /ring }]
+      terminationMessagePolicy: FallbackToLogsOnError
+  volumes: [{ name: ring, emptyDir: { medium: Memory } }]
+---- end
+kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.phase}
+kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.containerStatuses[0].state.terminated.message}
+kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.containerStatuses[0].state.terminated.message}
+kubectl -n aerolvm-system create secret generic aerolvm-data-ring --from-file=wrapped=/dev/stdin --dry-run=client -o yaml
+kubectl create -f -
+apiVersion: v1
+kind: Secret
+metadata:
+  name: aerolvm-data-ring
+---- end
+kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found
+kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s
+kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found
+---- respond
+SUCCESS
+AerolVM 0.7.7 is running and linked to Aerol.
+not run: the cell is linked to Aerol (Enrolled), and aerolvm k8s verify needs an API token from Aerol's orchestrator for its sandbox probes; run it after aerolvm login

@@ -515,7 +515,14 @@ func deleteNodes(ctx context.Context, a *app, c *commonFlags, call kindCall) int
 			continue
 		}
 		results = append(results, res)
-		if !c.json {
+		switch {
+		case c.json:
+		case res["no_record"] == true:
+			// A forced delete of an ID the cluster has no trace of writes only
+			// a deny (#2650). After a restore that is the point; anywhere else
+			// it is most likely a typo, so the line says what happened.
+			fmt.Fprintf(a.stdout, "node %q denied: the cluster had no record of it, so only a deny was written. The ID is refused for about 90 days, or until a node joins again with it. Check the name if you did not expect this.\n", name)
+		default:
 			fmt.Fprintf(a.stdout, "node %q deleted\n", name)
 		}
 	}

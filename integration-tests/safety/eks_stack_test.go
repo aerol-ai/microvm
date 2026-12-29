@@ -194,7 +194,7 @@ func TestEKSStackInstallerInputsAreAllProvided(t *testing.T) {
 
 	have := map[string]bool{
 		// Set by CodeBuild in every build.
-		"AWS_REGION": true, "CODEBUILD_BUILD_ID": true,
+		"AWS_REGION": true, "CODEBUILD_BUILD_ID": true, "CODEBUILD_START_TIME": true,
 	}
 	for _, k := range mappingKeys(node(stack, "Resources", "Install", "Properties")) {
 		have[k] = true
@@ -351,9 +351,14 @@ func TestEKSStackLaunchCopyWaitsForTheChart(t *testing.T) {
 func TestEKSStackValuesNameChartSettings(t *testing.T) {
 	root := repoRoot(t)
 	script := eksInstallerScript(t, eksStack(t))
-	found := regexp.MustCompile(`(?s)cat > /tmp/(values(?:-raft-log|-nitro)?\.yaml) <<EOF\n(.*?)\nEOF\n`).FindAllStringSubmatch(script, -1)
-	if len(found) != 3 || found[0][1] != "values.yaml" || found[1][1] != "values-raft-log.yaml" || found[2][1] != "values-nitro.yaml" {
-		t.Fatalf("the installer writes %d values files, want /tmp/values.yaml, /tmp/values-raft-log.yaml, then /tmp/values-nitro.yaml", len(found))
+	found := regexp.MustCompile(`(?s)cat > /tmp/(values(?:-raft-log|-nitro|-managed)?\.yaml) <<EOF\n(.*?)\nEOF\n`).FindAllStringSubmatch(script, -1)
+	var names []string
+	for _, m := range found {
+		names = append(names, m[1])
+	}
+	// values-managed.yaml is written in managed_setup, above the others.
+	if want := []string{"values-managed.yaml", "values.yaml", "values-raft-log.yaml", "values-nitro.yaml"}; !slices.Equal(names, want) {
+		t.Fatalf("the installer writes the values files %v, want %v", names, want)
 	}
 	chart, err := os.ReadFile(filepath.Join(root, "charts", "aerolvm", "values.yaml"))
 	if err != nil {
@@ -371,9 +376,13 @@ func checkValuesNameChartSettings(t *testing.T, file, raw string, chart []byte) 
 	if err := yaml.Unmarshal([]byte(body), &values); err != nil {
 		t.Fatalf("the installer's %s is not YAML: %v", file, err)
 	}
+	// Settings whose keys the chart gives only in a comment, as an example
+	// ({} there): their own keys are not checked.
+	opaque := []string{"audit.credentials.serviceAccount.annotations", "cluster.externalCA.issuerRef",
+		"cluster.externalCA.rolePins", "cluster.orchestrator.remote.subCAIssuerRef"}
 	var walk func(n *yaml.Node, path []string)
 	walk = func(n *yaml.Node, path []string) {
-		if n.Kind != yaml.MappingNode {
+		if n.Kind != yaml.MappingNode || slices.Contains(opaque, strings.Join(path, ".")) {
 			return
 		}
 		for i := 0; i+1 < len(n.Content); i += 2 {

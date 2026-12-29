@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"cmp"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -457,7 +456,8 @@ func (r *ClusterReconciler) gatewayAddresses(ctx context.Context, c *v1.AerolClu
 	if !ref.ReadAddresses {
 		return nil, "", true
 	}
-	ns := cmp.Or(ref.Namespace, c.Namespace)
+	// refNamespace: never another tenant's namespace on a shared operator.
+	ns := r.refNamespace(c, ref.Namespace)
 	gw := &unstructured.Unstructured{}
 	gw.SetGroupVersionKind(gatewayGVK)
 	switch err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, gw); {

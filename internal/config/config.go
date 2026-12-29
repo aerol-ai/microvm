@@ -2492,6 +2492,10 @@ type Config struct {
 	// external CA may sign which role. Empty: the CA signs every role, as
 	// before. SB_CLUSTER_CA_PINS_FILE.
 	ClusterCAPinsFile string
+	// ClusterInsecureNoRolePins lets a remote gateway or worker run with no
+	// role pins: a lab on one machine only (ca_pins.go, checkRemoteRolePins).
+	// SB_CLUSTER_INSECURE_NO_ROLE_PINS.
+	ClusterInsecureNoRolePins bool
 	// ClusterRaftRequireRole makes the Raft transport refuse a certificate
 	// that names no role (a legacy one: cluster-sign-node.sh signs none),
 	// and this node refuse to start unless its own certificate names
@@ -4384,6 +4388,9 @@ func load(keyTool bool) (Config, error) {
 		if err := cfg.loadCAPinsConfig(); err != nil {
 			return Config{}, err
 		}
+		if err := cfg.checkRemoteRolePins(); err != nil {
+			return Config{}, err
+		}
 		if err := cfg.checkEdgeStatePins(); err != nil {
 			return Config{}, err
 		}
@@ -4496,7 +4503,7 @@ func load(keyTool bool) (Config, error) {
 			return Config{}, errors.New("SB_ISOLATE_JAIL_PIDS_MAX must be > 0 when SB_ENTERPRISE_MODE=true and SB_ENABLE_ISOLATE=true (an unbounded tenant cgroup can exhaust the host PID space)")
 		}
 		if cfg.EnableCluster {
-			if cfg.ClusterInsecureGossip || cfg.ClusterInsecureCredentials || cfg.ClusterInsecureSharedRing {
+			if cfg.ClusterInsecureGossip || cfg.ClusterInsecureCredentials || cfg.ClusterInsecureSharedRing || cfg.ClusterInsecureNoRolePins {
 				return Config{}, errors.New("cluster insecure escape hatches are forbidden when SB_ENTERPRISE_MODE=true")
 			}
 			caKeyPath := filepath.Join(cfg.ClusterTLSDir, "ca.key")

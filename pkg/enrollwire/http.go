@@ -140,8 +140,11 @@ func (c *Client) SendSubCA(ctx context.Context, token string, back SignBack) (Tr
 }
 
 func (c *Client) call(ctx context.Context, path, tok string, body []byte) (TradeAnswer, error) {
+	// token_invalid, as the service would answer: a cut-off or mistyped
+	// token is never sent, and the operator says to get a new one rather
+	// than calling the service unreachable.
 	if !token(tok) {
-		return TradeAnswer{}, fmt.Errorf("enrollment: the token is not 1 to %d printable characters with no space", MaxTokenLen)
+		return TradeAnswer{}, Errorf(CodeTokenInvalid, "the token is not %d to %d printable characters with no space", MinTokenLen, MaxTokenLen)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base.JoinPath(path).String(), bytes.NewReader(body))
 	if err != nil {

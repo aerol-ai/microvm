@@ -34,6 +34,9 @@ const (
 	// AnnotationInsecureNoRolePins lets a remote cell run with no role
 	// pins: a lab only.
 	AnnotationInsecureNoRolePins = "aerolvm.io/insecure-no-role-pins"
+	// envInsecureNoRolePins is the lab switch sandboxd reads on a remote
+	// gateway or worker: with it, the node starts with no role pins.
+	envInsecureNoRolePins = "SB_CLUSTER_INSECURE_NO_ROLE_PINS"
 	// CAPinsVolume holds the pins file in every node pod.
 	CAPinsVolume = "ca-pins"
 	// CAPinsKey is the ConfigMap key and the file's name.

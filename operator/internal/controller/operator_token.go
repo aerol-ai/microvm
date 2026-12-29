@@ -150,9 +150,14 @@ func (t operatorToken) pending() map[string]time.Time {
 	return out
 }
 
+// readOperatorToken reads the token's Secret. Only the operator writes it,
+// with clusterLabels, and a cell whose servers are not host-scoped never
+// has one, so a read through a shared operator's client takes the cache's
+// answer (cacheOnly): two reads a pass, for every cell, that would else go
+// to the API server.
 func readOperatorToken(ctx context.Context, r client.Reader, c *v1.AerolCluster) (operatorToken, error) {
 	var s corev1.Secret
-	err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: OperatorTokenSecret(c.Name)}, &s)
+	err := cacheOnly(r).Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: OperatorTokenSecret(c.Name)}, &s)
 	if apierrors.IsNotFound(err) {
 		return operatorToken{}, nil
 	}

@@ -116,7 +116,7 @@ func TestPKI(t *testing.T) {
 	}
 
 	_, c := Serve(t, &Fake{})
-	if _, err := c.Trade(context.Background(), "t"); enrollwire.CodeOf(err) != enrollwire.CodeTokenInvalid {
+	if _, err := c.Trade(context.Background(), "a-token-no-enrollment-has-0123456789"); enrollwire.CodeOf(err) != enrollwire.CodeTokenInvalid {
 		t.Fatalf("Serve: %v", err)
 	}
 }
