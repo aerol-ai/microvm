@@ -896,6 +896,25 @@ func TestOrchestratorPodSettings(t *testing.T) {
 	if _, ok := env(wk, AgentContainer, "SB_CLUSTER_ORCHESTRATOR_FILE"); ok || volumeNamed(wk.Spec.Volumes, OrchestratorVolume) != nil {
 		t.Fatal("a worker got the gateways' orchestrator file")
 	}
+	// sandboxd starts a remote node only with pins or its lab switch
+	// (config.checkRemoteRolePins): the lab cell gives both roles the
+	// switch, and setup writes it to sandboxd.env for the join's own
+	// check. A pinned cell gives it to neither: sandboxd refuses the two
+	// together.
+	for _, pod := range []*corev1.Pod{gw, wk} {
+		setup := pod.Spec.InitContainers[containerIndex(pod.Spec.InitContainers, SetupContainer)]
+		if !has(pod, envInsecureNoRolePins, "true") || !hasEnv(setup.Env, envInsecureNoRolePins) {
+			t.Fatalf("lab remote %s env = %+v", pod.Name, pod.Spec.Containers[containerIndex(pod.Spec.Containers, AgentContainer)].Env)
+		}
+	}
+	for tmpl, n := range map[string]*v1.AerolNode{
+		TemplateGateway: node("prod-gateway-0", v1.RoleGateway, "", "z-a"),
+		TemplateWorker:  node("prod-general-aaaaa", v1.RoleWorker, "general", "z-a"),
+	} {
+		if _, ok := env(stamp(pinnedRemote(), n, tmpl), AgentContainer, envInsecureNoRolePins); ok {
+			t.Fatalf("a pinned remote %s got the lab switch", n.Spec.Role)
+		}
+	}
 	local := stamp(testCluster(), node("prod-gateway-0", v1.RoleGateway, "", "z-a"), TemplateGateway)
 	if _, ok := env(local, AgentContainer, "SB_CLUSTER_ORCHESTRATOR"); ok {
 		t.Fatal("a local cell's gateway is remote")

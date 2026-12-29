@@ -237,3 +237,24 @@ func TestWarnSharedRingLab(t *testing.T) {
 		t.Fatalf("warning = %q", out)
 	}
 }
+
+// TestWarnNoRolePinsLab: a remote node on the lab no-pins switch warns
+// once at start; a pinned node, a single node and no logger stay quiet.
+func TestWarnNoRolePinsLab(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	lab := config.Config{EnableCluster: true, NodeRole: config.NodeRoleWorker, ClusterOrchestratorRemote: true, ClusterInsecureNoRolePins: true}
+	pinned := lab
+	pinned.ClusterInsecureNoRolePins, pinned.ClusterExternalCA, pinned.ClusterCAPinsFile = false, true, "/etc/sandboxd/ca-pins.json"
+	warnNoRolePinsLab(logger, pinned)
+	warnNoRolePinsLab(logger, config.Config{})
+	warnNoRolePinsLab(nil, lab)
+	if buf.Len() != 0 {
+		t.Fatalf("logged for a pinned node, a single node or no logger: %s", buf.String())
+	}
+	warnNoRolePinsLab(logger, lab)
+	out := buf.String()
+	if strings.Count(out, "level=WARN") != 1 || !strings.Contains(out, "LAB ONLY: SB_CLUSTER_INSECURE_NO_ROLE_PINS=true") || !strings.Contains(out, "role_pins=insecure-none") {
+		t.Fatalf("warning = %q", out)
+	}
+}

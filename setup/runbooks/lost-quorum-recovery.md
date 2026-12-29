@@ -369,10 +369,13 @@ When the control cell loses quorum:
 - Once the cell has a leader, the gateways link again on their own. Check
   that `aerolvm_cluster_cell_link_up` is 1 on every gateway and worker, or
   that `GET /health` on a gateway shows `cluster_link.state` `up`.
-- Not built yet: an operator that runs `recover-quorum` by itself, a
-  scripted start of a cell from a backup, and a generation id that tells
-  the data plane the cell was rebuilt (plans/managed-sandbox-plane.md
-  Phase 3 item 7). Until then, use the steps above.
+- Built (plans/managed-sandbox-plane.md Phase 3 item 7): `recover-quorum`
+  gives the cell a new generation id, which tells the data plane the cell
+  was rebuilt ([cell-generation.md](cell-generation.md)). A cell whose
+  servers are all gone starts again from server 0's backup
+  ([backup-restore.md](backup-restore.md#start-a-new-cell-from-server-0s-backup)).
+- Not built yet: an operator that runs `recover-quorum` by itself. Until
+  then, use the steps above.
 
 ## Rollback
 

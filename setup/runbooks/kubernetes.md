@@ -2321,11 +2321,27 @@ On the cell, in one update, remove `trial` and set `servers.count` to 3:
 New sandboxes may fail for a moment while leadership moves, as at any
 leader change. Running sandboxes keep running.
 
-Not built yet: the cell-wide pause of new sandboxes, and moving a cell
-to another Kubernetes cluster (plans/managed-sandbox-plane.md Phase 5
-items 2 and 5). A backup restores only on the node it came from
-([backup docs](../../docs/src/content/docs/cluster/backup.mdx)). The
-operator refuses to make a cell with more than one server a trial again.
+The plan moves a paid cell out of the trial cluster, to a Kubernetes
+cluster with its own operator (plans/managed-sandbox-plane.md Phase 6
+item 6). That move is not built yet: it waits on the one operator shared
+by all trial cells. Until then, grow the cell in place, as above. Two
+parts the move will use are built:
+
+- The cell-wide pause of new sandboxes. On a remote cell (every trial
+  cell is one), only Aerol's fleet manager can set it: it writes the
+  pause with a fleet ticket for `cluster.create-control`
+  ([who may call what](byoc-fleet-tickets.md#who-may-call-what-on-a-remote-cell)).
+  The `aerolvm create-control pause` command cannot do it there: its
+  first step is a read that a ticket may not make. The customer's admin
+  sees the pause with `aerolvm create-control show`. On a flat cluster,
+  an admin runs `aerolvm create-control pause --reason "<why>"`, then
+  `aerolvm create-control resume`. A new create gets `503` with
+  `Retry-After`. Running sandboxes keep running.
+- A new cell started from server 0's backup:
+  [servers.restoreFrom](backup-restore.md#on-kubernetes-serversrestorefrom).
+
+The operator refuses to make a cell with more than one server a trial
+again.
 
 ### Change a trial's caps
 
@@ -2452,12 +2468,28 @@ The plan: when a trial ends, the cell refuses new sandboxes with a named
 "trial ended" error, running ones keep running for a wait of some days,
 and then a script removes the cell and everything it used.
 
-Not built yet: that pause, its error, and the clean-up script
-(plans/managed-sandbox-plane.md Phase 5 item 5, Phase 6 item 6). Until
-then, a trial ends when its data plane is removed, on the customer's
-side:
+The pause is built. A trial cell is a remote cell, so Aerol's fleet
+manager writes the pause, with a fleet ticket for
+`cluster.create-control` and the reason "trial ended". The
+`aerolvm create-control pause` command does not work there: it reads the
+record first, and a ticket may not make that read. The customer's admin
+sees the pause and its reason with:
+
+```
+aerolvm create-control show
+```
+
+From then on, new creates get `503` with `Retry-After`. Running
+sandboxes keep running, and their users can still reach and delete them.
+
+Not built yet (plans/managed-sandbox-plane.md Phase 6 item 6): the named
+"trial ended" error, the wait the console shows, and the clean-up
+script. Until the error is built, a paused create gets the general `503`,
+and the caller does not see the pause's reason. Until then, a trial ends
+when its data plane is removed, on the customer's side:
 
 1. Tell the trial's users first. Every sandbox on the data plane ends.
+   To give them time, Aerol pauses new creates first, as above.
 2. Revoke the data plane's enrollment credential on the cell:
    `aerolvm token revoke <tok_id>` (`aerolvm token list` shows the ID).
 3. Uninstall the data plane as in the **Uninstall** section of
@@ -2524,13 +2556,21 @@ cell's servers are elsewhere. When one zone of this install is lost:
 
 ## Alerts still to come
 
-The plan lists these alerts too. They wait on a metric or on a later phase:
+The plan lists these alerts too. They wait on a metric or on a later phase.
+(The token and sign-in signature refusals, BYOC Phases 4b and 4i, are
+built: [SandboxdGatewayKeysRefused](#sandboxdgatewaykeysrefused),
+[SandboxdTokenRecordRefused](#sandboxdtokenrecordrefused) and
+[SandboxdIdentityApprovalRefused](secrets-and-audit.md#identity-approval-refused).)
 
 - **Cut-off mode on, and a cut-off budget under 20 %** (BYOC Phase 3
   item 6, cut-off creates): not built yet.
-- **The action-log outbox near its cap** (BYOC Phase 4g): not built yet.
-- **Any token or sign-in signature refusal** (BYOC Phases 4b and 4i): not
-  built yet.
+- **The action-log outbox near its cap** (BYOC Phase 4g): the gauges are
+  there on each server of a remote cell (`aerolvm_action_log_outbox_events`,
+  `aerolvm_action_log_outbox_bytes`, and
+  `aerolvm_action_log_outbox_warning`), but no alert yet. The warning
+  means something only once the customer's gateways export the log, and
+  that part is not built yet
+  ([byoc-fleet-tickets.md](byoc-fleet-tickets.md#audit)).
 - **A version pin within 14 days of its end** (BYOC Phase 7 item 1): not
   built yet.
 - **The link's round trip** (issue #2050): the metric is there

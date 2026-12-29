@@ -167,6 +167,7 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	}()
 	logger.Info("starting sandboxd", "version", version.Version, "addr", cfg.ListenAddr())
 	warnSharedRingLab(logger, cfg)
+	warnNoRolePinsLab(logger, cfg)
 	warnEdgeHostZones(logger, cfg)
 	configureHostMediatedNodeGuard(cfg, logger)
 	configureEgressRanges(cfg, logger)
@@ -2382,6 +2383,18 @@ func warnSharedRingLab(logger *slog.Logger, cfg config.Config) {
 	}
 	logger.Warn("LAB ONLY: SB_CLUSTER_INSECURE_SHARED_RING=true: this orchestrator node keeps ONE SHARED KEY RING instead of the control ring alone, so it could open the data plane's sealed data; never run a customer's cell like this",
 		"key_ring", service.KeyRingInsecureShared)
+}
+
+// warnNoRolePinsLab says, at start, that this remote gateway or worker runs
+// with no role pins on the lab switch: it trusts any gateway or worker the
+// orchestrator's CA signs, so the orchestrator could add one of its own
+// to the data plane. /health shows it too (role_pins).
+func warnNoRolePinsLab(logger *slog.Logger, cfg config.Config) {
+	if logger == nil || !cfg.NoRolePinsLab() {
+		return
+	}
+	logger.Warn("LAB ONLY: SB_CLUSTER_INSECURE_NO_ROLE_PINS=true: this node has NO ROLE PINS, so it trusts any gateway or worker the orchestrator's CA signs, and the orchestrator could add one of its own to this data plane; never run a customer's cell like this",
+		"role_pins", service.RolePinsInsecureNone)
 }
 
 // warnEdgeHostZones says, at start, which of the zones an edge report's

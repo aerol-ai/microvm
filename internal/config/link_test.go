@@ -131,6 +131,7 @@ func TestRemoteFirstNodeNeedsNoPeers(t *testing.T) {
 			t.Setenv("SB_CLUSTER_BOOTSTRAP", "false")
 			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
 			t.Setenv("SB_BOOTSTRAP_PEERS", "")
+			t.Setenv("SB_CLUSTER_INSECURE_NO_ROLE_PINS", "true") // peers are what this checks
 			if tc.isGateway {
 				t.Setenv("SB_CLUSTER_ORCHESTRATOR_FILE", writeOrchestratorFile(t, `{"endpoints":["link.cell-1.example:443"]}`))
 			}
@@ -147,6 +148,7 @@ func TestRemoteFirstNodeNeedsNoPeers(t *testing.T) {
 			if !cfg.OrchestratorRemote() || len(cfg.BootstrapPeers) != 0 {
 				t.Fatalf("remote %v, peers %v", cfg.OrchestratorRemote(), cfg.BootstrapPeers)
 			}
+			t.Setenv("SB_CLUSTER_INSECURE_NO_ROLE_PINS", "")
 			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "")
 			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SB_BOOTSTRAP_PEERS is required") {
 				t.Fatalf("a flat %s with no peers = %v", tc.role, err)

@@ -221,7 +221,7 @@ cluster:
 openssl x509 -in data-plane-ca.crt -pubkey -noout | openssl pkey -pubin -outform der | sha256sum
 ```
 
-**A remote install needs role pins.** Without them the orchestrator's CA could sign a gateway or a worker that your nodes trust and send sandboxes to. The chart and the operator refuse `cluster.orchestrator.remote` without `externalCA` and `rolePins`. Only a lab on one machine runs a remote cell without pins: it sets `cluster.orchestrator.remote.insecureNoRolePins: true`, and its nodes then join with tokens from the orchestrator.
+**A remote install needs role pins.** Without them the orchestrator's CA could sign a gateway or a worker that your nodes trust and send sandboxes to. The chart and the operator refuse `cluster.orchestrator.remote` without `externalCA` and `rolePins`. Only a lab on one machine runs a remote cell without pins: it sets `cluster.orchestrator.remote.insecureNoRolePins: true`, and its nodes then join with tokens from the orchestrator. Each gateway and worker checks this too: without pins it does not start, unless the operator gave it `SB_CLUSTER_INSECURE_NO_ROLE_PINS=true`, which it does only for that lab setting.
 
 **Role pins are only for a cell with one side:** a remote cell (gateways and workers), or a control-only cell (`cluster.orchestrator.controlOnly`, servers only). One issuer signs every node of a cell, and no CA may be on both lists. So in a cell with servers and gateways or workers, either the servers or the others would refuse to start. The chart and the operator refuse `rolePins` on such a cell.
 

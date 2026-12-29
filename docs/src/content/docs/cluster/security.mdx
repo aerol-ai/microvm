@@ -204,6 +204,8 @@ This is for a cluster in [external-CA mode](/kubernetes/security/#keep-the-ca-ke
 - a **data-plane CA**, which you keep. It signs your gateways and workers.
 - an **orchestrator CA**, which you give to whoever runs the orchestrator. It signs the orchestrator's servers.
 
+**A remote gateway or worker needs pins.** A node with `SB_CLUSTER_ORCHESTRATOR=remote` does not start without `SB_CLUSTER_EXTERNAL_CA=true` and a pins file. Without pins, the orchestrator's CA could sign a worker that your nodes trust. A lab on one machine may set `SB_CLUSTER_INSECURE_NO_ROLE_PINS=true` instead. Never set it anywhere else. Enterprise mode refuses it. A node on it logs a `LAB ONLY` warning at start, and its `/health` shows `"role_pins": "insecure-none"`. `sandboxd join` checks this before it uses the join token. A join with a token never has pins, because the orchestrator signs that node's certificate. So a remote node joins with `--by-certificate`.
+
 Every node trusts your root, so the cluster ID stays the root's hash. On its own, though, the root lets either CA sign any role. A **pins file** says which CA may sign which role:
 
 ```json title="/etc/sandboxd/ca-pins.json"
