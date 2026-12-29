@@ -2386,7 +2386,9 @@ type Config struct {
 	PATScope string
 	// NodeSelfCalls is what the API does with a node's call, as itself
 	// and with no forward marker, to a customer route no node calls that
-	// way (#2015): NodeSelfCallsEnforce (the default) refuses it,
+	// way (#2015), and with a node's forward of a call a tool on it made
+	// with the node's own token, to a route no such forward may reach
+	// (#2406): NodeSelfCallsEnforce (the default) refuses it,
 	// NodeSelfCallsObserve counts and logs it and lets it through.
 	// SB_NODE_SELF_CALLS.
 	NodeSelfCalls string

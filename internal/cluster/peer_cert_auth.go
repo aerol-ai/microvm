@@ -143,9 +143,12 @@ func dropCredentials(h http.Header) {
 
 // stampCaller is StampForward's credential step. A request a local tool
 // made with this node's own token loses its credential, which no peer would
-// accept, and says the edge node speaks for it. Any other forward keeps the
-// user's credential and never carries the marker, so an edge that dropped a
-// credential by mistake gets a 401 from the peer, not node powers.
+// accept, and says the edge node speaks for it. Such a request reaches here
+// only on a route the node-forward list takes: every forward path refused
+// the rest before it stamped (local_tool_forwards.go, #2406). Any other
+// forward keeps the user's credential and never carries the marker, so an
+// edge that dropped a credential by mistake gets a 401 from the peer, not
+// node powers.
 func stampCaller(out *http.Request, access controlplane.Access) {
 	out.Header.Del(HeaderOnBehalfOf)
 	out.Header.Del(HeaderOnBehalfOwner)

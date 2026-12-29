@@ -6,7 +6,9 @@ import (
 )
 
 // What the API does with a node's call to a customer route that no node
-// calls as itself (pkg/api/apihttp node_self_calls.go, #2015).
+// calls as itself (pkg/api/apihttp node_self_calls.go, #2015), and with a
+// node's forward of its own tool's call that no such forward may make
+// (node_forwards.go and internal/cluster local_tool_forwards.go, #2406).
 const (
 	// NodeSelfCallsEnforce refuses it with a 403. The default.
 	NodeSelfCallsEnforce = "enforce"

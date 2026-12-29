@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"expvar"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -111,9 +112,10 @@ func sendThroughPeerProxy(t *testing.T, target *httptest.Server, rt hopRoute, be
 func TestForwardWithoutItsCredentialIsUnauthenticated(t *testing.T) {
 	_, target := hopTarget(t)
 	// Control: the target serves a call from edge-1's certificate alone as
-	// the edge node, so a 401 below is the forward's doing. A node reaches
-	// whoami only on a forward it speaks for (#2015), so the control is one.
-	ctl, err := http.NewRequest(http.MethodGet, target.URL+"/v1/whoami", nil)
+	// the edge node, so a 401 below is the forward's doing. A forward a
+	// node speaks for reaches only the routes a node calls as itself and
+	// the SSH gateway's (#2015, #2406), so the control is membership.
+	ctl, err := http.NewRequest(http.MethodGet, target.URL+"/v1/cluster/members", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,9 +125,8 @@ func TestForwardWithoutItsCredentialIsUnauthenticated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var self models.WhoAmI
-	if err := json.NewDecoder(resp.Body).Decode(&self); err != nil || resp.StatusCode != http.StatusOK || self.Principal.Kind != string(controlplane.PrincipalNode) {
-		t.Fatalf("control: a certificate-only call got %d %+v, want the node", resp.StatusCode, self)
+	if body, _ := io.ReadAll(resp.Body); resp.StatusCode != http.StatusOK {
+		t.Fatalf("control: a certificate-only call got %d %s, want the node's answer", resp.StatusCode, body)
 	}
 	_ = resp.Body.Close()
 	runner := tokenAccess("payments", controlplane.RoleRunner)

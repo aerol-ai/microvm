@@ -209,7 +209,10 @@ func PATOriginFromContext(ctx context.Context) string {
 //   - HeaderCaller, for a request a local tool made with this node's own
 //     token (ContextWithLocalCaller): the credential, which no peer would
 //     accept, is dropped, and the edge node speaks for the call
-//     (stampCaller, peer_cert_auth.go). Removed from every other request.
+//     (stampCaller, peer_cert_auth.go). That token works on this node
+//     only, so the forward paths send such a request on only for the
+//     routes local_tool_forwards.go lists (#2406). Removed from every
+//     other request.
 //     Call it after the credential is set on a fresh request.
 //
 // It also marks the edge's api record as forwarded (auditlog.MarkForwarded):

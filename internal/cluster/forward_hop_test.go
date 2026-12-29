@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
@@ -20,7 +21,9 @@ type hopCase struct {
 	conn string
 	// in are more inbound headers, set as the client or the edge set them.
 	in map[string]string
-	// local marks the call as a local tool's (the edge speaks for it).
+	// local marks the call as a local tool's (the edge speaks for it): the
+	// SSH gateway's bridged session, the call such a token takes to
+	// another node (#2406).
 	local bool
 	want  map[string]string
 }
@@ -56,7 +59,11 @@ var hopCases = []hopCase{
 // newHopRequest is c's inbound request, as the edge's handler forwards it.
 func newHopRequest(t *testing.T, c hopCase) *http.Request {
 	t.Helper()
-	in := httptest.NewRequest(http.MethodPost, "/v1/sandboxes?path=/a;b&x=1", strings.NewReader(`{"image":"alpine"}`))
+	path := "/v1/sandboxes"
+	if c.local {
+		path = "/v1/sandboxes/sb-1/sessions"
+	}
+	in := httptest.NewRequest(http.MethodPost, path+"?path=/a;b&x=1", strings.NewReader(`{"image":"alpine"}`))
 	in.RemoteAddr = "192.0.2.7:40000"
 	in.Header.Set("Authorization", "Bearer avm_payments")
 	for k, v := range c.in {
@@ -68,7 +75,7 @@ func newHopRequest(t *testing.T, c hopCase) *http.Request {
 	access := teamToken("payments")
 	ctx := controlplane.ContextWithAccess(in.Context(), access)
 	if c.local {
-		ctx = ContextWithLocalCaller(ctx)
+		ctx = auditlog.ContextWithSSHGatewayCall(ContextWithLocalCaller(ctx), auditlog.SSHGatewayCall{SandboxID: "sb-1"})
 	}
 	return in.WithContext(ctx)
 }

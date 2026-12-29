@@ -60,6 +60,11 @@ var (
 func DoPeer(client *http.Client, req *http.Request) (*http.Response, error) {
 	// Counts, never stops, a call the peer refuses (node_self_calls.go).
 	noteNodeSelfCall(req)
+	// A local tool's call that this node's own token cannot carry to a
+	// peer gets the peer's 403 without leaving (local_tool_forwards.go).
+	if req != nil && req.Header.Get(HeaderForwarded) == "1" && refuseLocalToolForward(req, req.URL) {
+		return localToolRefusal(req), nil
+	}
 	var gotConn atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) }}
 	resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))

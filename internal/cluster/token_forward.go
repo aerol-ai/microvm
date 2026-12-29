@@ -147,6 +147,13 @@ func (a *Agent) forwardToServer(w http.ResponseWriter, r *http.Request, retry5xx
 		http.Error(w, "cluster: forwarding loop detected", http.StatusMisdirectedRequest)
 		return
 	}
+	// A local tool's call made with this node's own token stays here
+	// unless the list takes it (local_tool_forwards.go). A server's
+	// address is never a link address, so the check needs only one.
+	if refuseLocalToolForward(r, nil) {
+		writeLocalToolForwardRefused(w, a.serversNamed())
+		return
+	}
 	var body []byte
 	if r.Body != nil {
 		var err error

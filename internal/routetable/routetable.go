@@ -15,6 +15,8 @@
 //	the enrollment grants  Phase 5 item 3   yes    Callers: Enrollment
 //	the node self-call     #2015            yes    Callers: Peer
 //	check
+//	the node-forward       #2406            yes    Callers: Peer,
+//	check                                          LocalTool
 //
 // The node self-call check. A node calls a few of the customer's API
 // routes as itself, with its own certificate and no forward marker:
@@ -24,6 +26,18 @@
 // no marker on a customer route whose row does not name Peer, and DoPeer
 // (internal/cluster) counts a call this node sends that a peer would
 // refuse that way (PeerReaches).
+//
+// The node-forward check. A node joined without the admin token holds a
+// token of its own for the tools on its machine (the aerolvm CLI, the SSH
+// gateway). No other node knows that token, so when such a call must run
+// on another node, the node drops the token and speaks for the call as
+// itself (X-Cluster-Caller: node). That token works on its own node only
+// (#2406): such a forward goes only to a route whose row names Peer, which
+// the node reaches as itself anyway, or LocalTool, a call a node's tool
+// must make on another node. Anything else stays on the node, with an
+// answer that names the node to run it on (internal/cluster
+// local_tool_forwards.go), and a peer refuses it too (pkg/api/apihttp
+// node_forwards.go).
 //
 // The fleet-ticket check. Aerol's fleet manager keeps no standing token
 // for any cell: each call carries a ticket that names one cell, one
@@ -128,6 +142,14 @@ const (
 	// token. pkg/api/v1's routes grant it (routes.go, Deps.enrolled) and
 	// the route test checks that those grants and these rows agree.
 	Enrollment
+	// LocalTool is a node speaking for a call a tool on its own machine
+	// made with the node's own token (X-Cluster-Caller: node, #2406). That
+	// token works on its own node only, so a row names this only for a
+	// call such a tool must make on another node: the SSH gateway's. A
+	// row that names Peer takes such a forward too: the node reaches it as
+	// itself anyway. internal/cluster NodeForwardAllowed holds what each
+	// of these rows also needs from the call.
+	LocalTool
 )
 
 // ActionLogMode is how a route's call writes to the action log on a
@@ -391,6 +413,20 @@ func selfCall(r Row) Row {
 	return r
 }
 
+// localTool is r for a call a node's own tool must make on another node,
+// which the node then speaks for (LocalTool, #2406). Adding a row here
+// lets a tool holding any node's own token reach the route on every node:
+// name the tool and the call that needs it. The rows today are the SSH
+// gateway's, for a sandbox another node runs: its key check, GET
+// /v1/sandboxes/{id} (pkg/sshgateway fetchRemoteSandbox; the row is data
+// for its env, which only include_env returns and the gateway never asks
+// for), and the session it bridges, the two sessions rows
+// (remoteSessionEndpoint).
+func localTool(r Row) Row {
+	r.Callers |= LocalTool
+	return r
+}
+
 // command is a cell-to-node command (5.3): the leader calls it on a node,
 // so in remote mode the orchestrator does.
 func command(why string) Row { return Row{Callers: Peer | Orchestrator, Why: why} }
@@ -452,15 +488,15 @@ var apiRows = map[string]Row{
 	// Sandbox data: exec, files, sessions, the toolbox.
 	"/v1/sandboxes/{id}/toolbox":                          data,
 	"/v1/sandboxes/{id}/toolbox/{path...}":                data,
-	"/v1/sandboxes/{id}/sessions":                         data,
-	"/v1/sandboxes/{id}/sessions/{path...}":               data,
+	"/v1/sandboxes/{id}/sessions":                         localTool(data),
+	"/v1/sandboxes/{id}/sessions/{path...}":               localTool(data),
 	"POST /v1/sandboxes/{id}/tokens":                      data, // mints an exec credential
 	"POST /v1/sandboxes/{id}/tokens/revoke":               data,
 	"GET /v1/sandboxes/{id}/audit":                        data, // the customer's audit events
 	"POST /v1/audit/verify":                               data, // reads the audit events to check them
 	"POST /v1/sandboxes":                                  data, // the create body holds env in plain text
 	"GET /v1/sandboxes":                                   data, // env with include_env
-	"GET /v1/sandboxes/{id}":                              data, // env with include_env
+	"GET /v1/sandboxes/{id}":                              localTool(data),
 	"POST /v1/images/build":                               data, // the build context
 	"POST /v1/wasm-modules":                               data, // the customer's code
 	"POST /v1/wasm-modules/push":                          data,
