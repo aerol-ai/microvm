@@ -56,6 +56,7 @@ case " $* " in
   *" -f - "*) printf '%s\n' "$body" | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"; echo "---- end" >>"$STUB_LOG" ;;
 esac
 case " $* " in
+  *" create -f - "*) [ -z "${STUB_RING_CREATE_FAIL:-}" ] || [[ "$body" != *"name: aerolvm-data-ring"* ]] || { echo 'Error from server (AlreadyExists): secrets "aerolvm-data-ring" already exists' >&2; exit 1; } ;;
   *" create secret generic "*) printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n' "$name" ;;
   *" get secret aerolvm-root-ca "*) base64 <"$STUB_ROOT_CA" | tr -d '\n' ;;
   *" get secret aerolvm-data-plane-ca "*) base64 <"$STUB_DATA_PLANE_CA" | tr -d '\n' ;;

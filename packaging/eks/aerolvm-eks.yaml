@@ -2213,20 +2213,26 @@ Resources:
                 # At most 30 minutes, and never past 50 minutes into the build:
                 # CodeBuild stops it at 55 (TimeoutInMinutes), and a stopped build
                 # cannot say where the enrollment got to. CODEBUILD_START_TIME is
-                # the build's start, in milliseconds.
-                local wait_s=1800 now
+                # the build's start, in milliseconds. The steps before may have
+                # used up that time: with under a minute left, it answers at
+                # once, while the answer can still reach CloudFormation.
+                local wait_s=1800 now waited=""
                 if [ -n "${CODEBUILD_START_TIME:-}" ]; then
                   now="$(date +%s)"
                   wait_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
                   [ "$wait_s" -le 1800 ] || wait_s=1800
-                  [ "$wait_s" -ge 60 ] || wait_s=60
                 fi
-                if ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
+                if [ "$wait_s" -lt 60 ]; then
+                  waited="the build had no time left to wait, and"
+                elif ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
+                  waited="after ${wait_s} s"
+                fi
+                if [ -n "$waited" ]; then
                   local where
                   where="$(kubectl -n aerolvm-system get aerolcluster aerolvm \
                     -o jsonpath='{range .status.conditions[?(@.type=="Enrolled")]}{.reason}: {.message}{end}' 2>/dev/null)" || where=""
-                  echo "The cell did not link to Aerol in ${wait_s} s. Its Enrolled condition: ${where:-none yet}"
-                  STEP="waiting for the cell to link to Aerol: after ${wait_s} s its enrollment is at ${where:-no Enrolled condition yet}"
+                  echo "The cell has not linked to Aerol. Its Enrolled condition: ${where:-none yet}"
+                  STEP="waiting for the cell to link to Aerol: ${waited} its enrollment is at ${where:-no Enrolled condition yet}"
                   exit 1
                 fi
                 kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found >/dev/null

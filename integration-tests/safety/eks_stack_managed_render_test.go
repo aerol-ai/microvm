@@ -308,11 +308,23 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 		// The wait ends 50 minutes into the build, before CodeBuild's 55,
 		// so the answer still says where the enrollment got to.
 		{
+			// The steps before used up the build: no wait at all, so the
+			// answer still beats CodeBuild's limit.
 			name:   "the build is near its end",
 			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
-			extra:  map[string]string{"STUB_ENROLL_TIMEOUT": "1", "STUB_ENROLLED_AT": "SignedSubCABack: waiting for the cell's first gateway"},
-			status: "FAILED", reason: "after 60 s its enrollment is at SignedSubCABack: waiting for the cell's first gateway",
-			has:     []string{"--for=condition=Enrolled --timeout=60s"},
+			extra:  map[string]string{"STUB_ENROLLED_AT": "SignedSubCABack: waiting for the cell's first gateway"},
+			status: "FAILED", reason: "the build had no time left to wait, and its enrollment is at SignedSubCABack: waiting for the cell's first gateway",
+			lacks:   []string{"--for=condition=Enrolled", "delete secret aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+		},
+		// A ring that appeared between the check and the write: the create
+		// fails, the run stops, and the cell keeps that ring. Never applied
+		// over it.
+		{
+			name: "the ring appears before it is written", extra: map[string]string{"STUB_RING_CREATE_FAIL": "1"},
+			status: "FAILED", reason: "wrapping a new data ring",
+			has:     []string{"kubectl create -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring\n"},
+			lacks:   []string{"--field-manager=aerolvm-stack -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring\n", "condition=Enrolled"},
 			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 		{
