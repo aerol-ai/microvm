@@ -28,9 +28,21 @@ import (
 //     adopted, or a hostile one) is found by the same poll as before;
 //   - the pipe is close-on-exec in sandboxd and, once the worker has taken
 //     it, in the worker too: only that one child ever holds it across exec.
+//
+// The worker keeps the pipe after its ready byte. When a stop's last write
+// landed it writes workerDrainedByte, then exits (#2620). Stop reads that
+// as a stop file that says done: a worker it had to kill after that byte
+// lost nothing. Unlike the stop file, every worker sandboxd starts has the
+// pipe, confined or not; an unconfined worker shares its spill folder and
+// keeps no stop file (workerOwnsSpillFolder), so without the byte its
+// clean drain read as "killed" whenever its exit outlasted the grace.
 
 // ReadyFDEnv names the descriptor a worker writes its ready byte to.
 const ReadyFDEnv = "AEROL_WASM_WORKER_READY_FD"
+
+// workerDrainedByte is the second byte on the ready pipe: the worker's
+// stop drained, and its last write landed (signalDrained).
+const workerDrainedByte = 'D'
 
 // readyWatchers counts the goroutines waiting on a ready pipe (tests check
 // that a slot's end takes its watcher with it).
@@ -53,18 +65,23 @@ func attachReadyPipe(cmd *exec.Cmd) (r, w *os.File, err error) {
 	return r, w, nil
 }
 
-// watchReady closes ready once the worker writes its byte. It returns when
-// the byte came, the worker's end closed (it exited) or r was closed (the
-// slot ended); r is closed on the way out, so the worker's later writes
-// fail rather than fill a pipe nobody reads.
-func watchReady(r *os.File, ready chan struct{}) {
+// watchReady closes ready once the worker writes its byte, then reads one
+// more: drained says it was workerDrainedByte. It returns after that
+// second byte, or when the worker's end closed (it exited) or r was closed
+// (the slot ended); r is closed on the way out, so the worker's later
+// writes fail rather than fill a pipe nobody reads. It reads two bytes at
+// most, whatever the worker writes.
+func watchReady(r *os.File, ready chan struct{}) (drained bool) {
 	readyWatchers.Add(1)
 	defer readyWatchers.Add(-1)
+	defer r.Close()
 	var b [1]byte
-	if n, _ := r.Read(b[:]); n == 1 {
-		close(ready)
+	if n, _ := r.Read(b[:]); n != 1 {
+		return false
 	}
-	_ = r.Close()
+	close(ready)
+	n, _ := r.Read(b[:])
+	return n == 1 && b[0] == workerDrainedByte
 }
 
 // takeReadyFD takes the ready pipe sandboxd passed (ReadyFDEnv), before the
@@ -90,13 +107,33 @@ func takeReadyFD() *os.File {
 	return os.NewFile(uintptr(fd), "ready pipe")
 }
 
-// signalReady writes the ready byte and closes the pipe. A failed write (the
-// slot already ended) changes nothing: sandboxd's poll still finds the
-// worker.
+// workerReadyPipe is the ready pipe once its byte is written: the worker
+// keeps it for signalDrained.
+var workerReadyPipe atomic.Pointer[os.File]
+
+// signalReady writes the ready byte and keeps the pipe for signalDrained.
+// A failed write (the slot already ended) changes nothing: sandboxd's poll
+// still finds the worker, and the pipe is closed.
 func signalReady(f *os.File) {
 	if f == nil {
 		return
 	}
-	_, _ = f.Write([]byte{1})
+	if _, err := f.Write([]byte{1}); err != nil {
+		_ = f.Close()
+		return
+	}
+	workerReadyPipe.Store(f)
+}
+
+// signalDrained tells sandboxd the stop's last write landed
+// (workerDrainedByte), and closes the pipe. The worker exits next; Stop
+// may kill it before that exit ends, and marks nothing then. A failed write
+// leaves sandboxd the stop file, or the exit status, as before.
+func signalDrained() {
+	f := workerReadyPipe.Swap(nil)
+	if f == nil {
+		return
+	}
+	_, _ = f.Write([]byte{workerDrainedByte})
 	_ = f.Close()
 }

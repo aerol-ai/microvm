@@ -101,6 +101,9 @@ const stopChildEnv = "AEROL_WASM_STOP_CHILD"
 // stopWorker does when its last write fails; "panic" panics ("termpanic"
 // too, ignoring SIGTERM); "selfkill" is SIGKILLed, as by the OOM killer;
 // "early" has no SIGTERM handler yet, as a worker that has not served.
+// "serve-slow-exit" serves and drains, then takes a minute to exit;
+// "drained-hang" says it drained and hangs, "wrongbyte-hang" writes
+// another byte and hangs (#2620).
 func TestStopChild(t *testing.T) {
 	mode, sock := os.Getenv(stopChildEnv), os.Getenv(stopChildEnv+"_SOCK")
 	switch mode {
@@ -138,6 +141,26 @@ func TestStopChild(t *testing.T) {
 		time.Sleep(time.Minute)
 	case "early":
 		signalReady(takeReadyFD())
+		time.Sleep(time.Minute)
+	case "serve-slow-exit":
+		// A real worker whose exit, after its drain, outlasts the grace
+		// (#2620).
+		workerExit = func(code int) {
+			time.Sleep(time.Minute)
+			os.Exit(code)
+		}
+		_ = RunCLI([]string{sock})
+	case "drained-hang", "wrongbyte-hang":
+		// Say the drain landed (or write another byte), then hang.
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM)
+		signalReady(takeReadyFD())
+		<-sig
+		if mode == "drained-hang" {
+			signalDrained()
+		} else if f := workerReadyPipe.Load(); f != nil {
+			_, _ = f.Write([]byte{'X'})
+		}
 		time.Sleep(time.Minute)
 	case "writing-hang", "done-hang", "draining-exit", "two-hang", "fifo-hang":
 		// Leave a stop file on SIGTERM, as a worker in that step of its

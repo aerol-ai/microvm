@@ -178,6 +178,10 @@ type slotState struct {
 	ready     chan struct{}
 	readyR    *os.File
 	readyDone chan struct{}
+	// drained: the worker wrote workerDrainedByte, so its stop's last
+	// write landed (#2620). Set before readyDone closes, so Stop reads it
+	// after done.
+	drained bool
 	// exit is the worker's exit status, and selfEnded says it ended while
 	// its slot was still wanted (a crash, a quarantine's kill), so its
 	// watch noted the end and Stop does not note it again. Both are set by
@@ -408,7 +412,7 @@ func (s *Supervisor) startLocked(ctx context.Context, sandboxID, socketPath stri
 	if readyR != nil {
 		st.readyR, st.ready, st.readyDone = readyR, make(chan struct{}), make(chan struct{})
 		go func(ready, done chan struct{}) {
-			readyWatcher(readyR, ready)
+			st.drained = readyWatcher(readyR, ready)
 			close(done)
 		}(st.ready, st.readyDone)
 	}
@@ -697,6 +701,12 @@ func (s *Supervisor) Stop(sandboxID string) error {
 	stop := readStopState(st.spillFolder())
 	if seen := stopStateRead; seen != nil {
 		seen(sandboxID, stop)
+	}
+	// The worker said its last write landed (#2620). That is what a done
+	// stop file says, and it reaches sandboxd from a worker that keeps no
+	// stop file (an unconfined one) too.
+	if st.drained {
+		stop = stopStateDone
 	}
 	if !st.selfEnded && !st.neverServed() {
 		s.noteEnd(sandboxID, stopEndOf(workerEndOf(st.exit, quarantinedSlot, true, killed), stop, quarantinedSlot, killed))

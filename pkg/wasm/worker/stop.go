@@ -59,6 +59,9 @@ func stopWorker(srv workerServer) int {
 		slog.Warn("wasm worker stop: the last egress audit write failed; records may be missing", "err", err)
 		return workerStopUnwritten
 	}
+	// Said before the exit, which can outlast the grace on a busy host
+	// (#2620): a kill after this costs nothing.
+	signalDrained()
 	return 0
 }
 
