@@ -607,3 +607,30 @@ func mustTime(t *testing.T, s string) time.Time {
 func collapseSpaces(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
+
+// TestReapplyVerdictLines pins the last line for each verdict, and the
+// warning before an INCOMPLETE run: a run never ends on a line that reads
+// as a clean one when the export did not check out.
+func TestReapplyVerdictLines(t *testing.T) {
+	for _, tc := range []struct {
+		result  auditlog.Result
+		skipped int
+		want    string
+	}{
+		{auditlog.ResultPass, 0, ""},
+		{auditlog.ResultFail, 2, "The export FAILED its check: 2 revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n"},
+		{auditlog.ResultFail, 0, "The export FAILED its check: records may have been changed or added. Find out why (aerolvm audit verify).\n"},
+		{auditlog.ResultIncomplete, 0, "The export is INCOMPLETE: some revokes may be missing. Run this again when the export has caught up.\n"},
+	} {
+		var b bytes.Buffer
+		printReapplyVerdict(&b, tc.result, tc.skipped)
+		if b.String() != tc.want {
+			t.Errorf("%s, %d skipped: %q, want %q", tc.result, tc.skipped, b.String(), tc.want)
+		}
+	}
+	h := newHarness(t)
+	h.app.warnReapply(auditlog.ResultIncomplete, true, 0, false)
+	if got := h.stderr.String(); got != "The export did not check out (INCOMPLETE): this list may miss some revokes.\n" {
+		t.Fatalf("INCOMPLETE warning %q", got)
+	}
+}
