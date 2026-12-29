@@ -104,7 +104,7 @@ Outside Terraform, AerolVM does not build, run or manage any of these. The ingre
 |---|---|
 | 10 nodes or fewer | `mixed` nodes, or a small split. Combined roles are allowed. |
 | 11 nodes or more | You must split. Use 3 or 5 `server` nodes and any number of `worker` nodes. Add 2 to 10 `ingress` nodes behind a plain load balancer. The cluster refuses `mixed` and combined roles. |
-| About 1,000 workers | Use 3 or 5 `server` nodes and 1,000 `worker` nodes. Size the ingress nodes on their own. Up to 10 ingress nodes work behind any of the three choices above. More than 10 needs a router that knows shards. See the next section. |
+| About 1,000 workers | Use 3 or 5 `server` nodes and 1,000 `worker` nodes. Size the ingress nodes on their own. Up to 10 ingress nodes work behind any of the three choices above. More than 10 needs a router that knows shards. See the next section. This is the design limit. We have run 57 nodes for real, not 1,000: see [How big we have tested](/cluster/how-it-works/#how-big-we-have-tested). |
 
 Rules for clusters with more than 10 live nodes:
 

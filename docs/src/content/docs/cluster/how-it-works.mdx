@@ -122,6 +122,29 @@ A small cluster stops at 10 nodes. Every mixed node keeps a full copy of the clu
 
 A large cluster keeps 3, 5 or at most 7 server nodes, however many workers it has. It runs up to about 1,000 worker nodes, and 2 to 10 ingress nodes. Past 10 ingress nodes, you need a router in front that knows which ingress node holds which sandbox. See [Ingress nodes](/cluster-ingress/).
 
+### How big we have tested
+
+The sizes above are what the design allows. The biggest cluster we have run for real is smaller. We ran it on EC2 for 4 hours, in December 2026:
+
+| | What we ran |
+|---|---|
+| Nodes | 5 server nodes, 50 worker nodes and 2 ingress nodes: 57 nodes in all. |
+| Sandboxes | 500 sandboxes running the whole time. Each minute, 60 of them were deleted and 60 new ones created, through the ingress nodes, as an app would do it. |
+| Breakage on purpose | Part way through, one worker was killed for good. Later, the leader server was stopped for 30 seconds, then started again. |
+| What had to hold | Every node stayed in the cluster, except the one we killed. At least 99.9% of creates and deletes worked, outside the minutes of breakage. 99% of creates took under 1 second. 99% of the servers' record changes took under 25 ms. The killed worker's sandboxes moved to live workers within 2 minutes. A new leader took over within 30 seconds. From the first third of the run to its end, no node's memory grew by more than both 25% and 64 MB. |
+| Result | All passed. No node went missing, besides the one we killed. 14,160 of 14,160 creates and 14,160 of 14,160 deletes worked, and so did all 240 creates in the minutes of breakage. 99% of creates took 33 ms or less. 99% of the 57,419 record changes took 25 ms or less, and none took more than 50 ms. The killed worker's 11 sandboxes moved to live workers in 51 seconds. A new leader took over 3 seconds after the old one stopped. Each server's `sandboxd` went from about 100 MB of memory to 115-128 MB. On each worker machine, the `sandboxd` programs together stayed near 4.5 GB. At the end, all 500 sandboxes answered. |
+
+The 50 workers were real `sandboxd` programs. They shared 2 machines, 25 on each, and each had its own IP address. The first of those machines also ran the 2 ingress nodes. The workers ran only tiny WASM sandboxes, so each one used little memory. Joining, heartbeats, picking a worker and failover all ran for real. A worker that runs containers or VMs does more work for each sandbox. This test did not measure that.
+
+We have not tested these yet:
+
+- More than 57 nodes. The design allows up to about 1,000 workers.
+- A run longer than 4 hours.
+- 100,000 creates in one burst.
+- Many workers pulling the same image at the same time.
+
+A cluster bigger than ours may work, but we have not proven it. To test a cluster in your own AWS account, run `integration-tests/k8s/soak.sh` from the AerolVM repository. Its `estimate` step prints the cost before it starts anything. Every machine it starts shuts itself down at a fixed time.
+
 ## How nodes trust each other
 
 - **Each node has a node certificate.** Node 1 makes the cluster's signing key when you run `init`. It signs a node certificate for each machine that joins. Nodes show their certificates to each other before they talk.
