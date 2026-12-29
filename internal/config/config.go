@@ -2492,6 +2492,10 @@ type Config struct {
 	// external CA may sign which role. Empty: the CA signs every role, as
 	// before. SB_CLUSTER_CA_PINS_FILE.
 	ClusterCAPinsFile string
+	// ClusterInsecureNoRolePins lets a remote gateway or worker run with no
+	// role pins: a lab on one machine only (ca_pins.go, checkRemoteRolePins).
+	// SB_CLUSTER_INSECURE_NO_ROLE_PINS.
+	ClusterInsecureNoRolePins bool
 	// ClusterRaftRequireRole makes the Raft transport refuse a certificate
 	// that names no role (a legacy one: cluster-sign-node.sh signs none),
 	// and this node refuse to start unless its own certificate names
@@ -4382,6 +4386,9 @@ func load(keyTool bool) (Config, error) {
 	// container), so a node's key can be put right even with a bad file.
 	if !keyTool {
 		if err := cfg.loadCAPinsConfig(); err != nil {
+			return Config{}, err
+		}
+		if err := cfg.checkRemoteRolePins(); err != nil {
 			return Config{}, err
 		}
 		if err := cfg.checkEdgeStatePins(); err != nil {

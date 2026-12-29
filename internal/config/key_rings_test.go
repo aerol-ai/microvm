@@ -148,6 +148,7 @@ func TestLoadRemoteDataRing(t *testing.T) {
 		t.Run(role, func(t *testing.T) {
 			setJoinClusterEnv(t, role)
 			t.Setenv("SB_CLUSTER_ORCHESTRATOR", "remote")
+			t.Setenv("SB_CLUSTER_INSECURE_NO_ROLE_PINS", "true") // the data ring is what this checks
 			if role == NodeRoleIngress {
 				t.Setenv("SB_CLUSTER_ORCHESTRATOR_FILE", writeOrchestratorFile(t, `{"endpoints":["link.cell-1.example:443"]}`))
 			}

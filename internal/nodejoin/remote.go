@@ -123,6 +123,37 @@ func dataRingCheck(env nodeEnv) Check {
 	return c
 }
 
+// rolePinsCheck: a remote node starts only with role pins, or with the
+// lab switch (config.checkRemoteRolePins), so the join checks it first:
+// a node it set up would not start, after the single-use token is spent.
+// A token join is always without pins: the cell that signs the node holds
+// the CA, and pins need an external CA. A join by certificate is in
+// external-CA mode (it writes SB_CLUSTER_EXTERNAL_CA=true), so it needs
+// only the pins file.
+func rolePinsCheck(env nodeEnv, byCertificate bool) Check {
+	c := Check{Name: "role pins", Status: StatusOK}
+	// Read as sandboxd reads them (strconv.ParseBool), so the join and the
+	// boot agree on "1" or "TRUE".
+	envTrue := func(key string) bool { v, err := strconv.ParseBool(env.get(key)); return err == nil && v }
+	if envTrue("SB_CLUSTER_INSECURE_NO_ROLE_PINS") {
+		if env.get("SB_CLUSTER_CA_PINS_FILE") != "" {
+			c.Status, c.Detail = StatusFail, "SB_CLUSTER_CA_PINS_FILE and SB_CLUSTER_INSECURE_NO_ROLE_PINS are both set: use one"
+			c.Fix = "remove SB_CLUSTER_INSECURE_NO_ROLE_PINS from sandboxd.env: the pins are what a real data plane runs with"
+			return c
+		}
+		c.Detail = "not checked: SB_CLUSTER_INSECURE_NO_ROLE_PINS=true (a lab on one machine only)"
+		return c
+	}
+	externalCA := byCertificate || envTrue("SB_CLUSTER_EXTERNAL_CA")
+	if externalCA && env.get("SB_CLUSTER_CA_PINS_FILE") != "" {
+		c.Detail = "the data plane's CA is pinned, from " + env.get("SB_CLUSTER_CA_PINS_FILE")
+		return c
+	}
+	c.Status, c.Detail = StatusFail, config.RemoteNeedsRolePinsMessage
+	c.Fix = "join by certificate from your own CA, with a pins file (sandboxd join --by-certificate, with SB_CLUSTER_CA_PINS_FILE in sandboxd.env); see the docs page cluster/security, \"Pin which CA signs which role\""
+	return c
+}
+
 // peersCheck: a remote worker reaches the cell only through a gateway
 // of its data plane, and it finds the gateways through gossip, so it
 // needs a peer to gossip with. A gateway may be the data plane's first

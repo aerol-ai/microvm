@@ -134,7 +134,7 @@ func (j *Joiner) runByCert(ctx context.Context, o JoinOptions) (JoinResult, erro
 		return JoinResult{}, err
 	}
 	if rj.on {
-		for _, c := range []Check{rj.gossipKeyCheck(env), dataRingCheck(env)} {
+		for _, c := range []Check{rj.gossipKeyCheck(env), dataRingCheck(env), rolePinsCheck(env, true)} {
 			if c.Status == StatusFail {
 				return JoinResult{}, fmt.Errorf("%s; %s", c.Detail, c.Fix)
 			}
