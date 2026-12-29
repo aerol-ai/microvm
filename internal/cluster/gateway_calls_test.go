@@ -275,3 +275,69 @@ func TestFetchGatewayKeysFromEveryGateway(t *testing.T) {
 		t.Fatalf("a member with a blank id: %+v, %v; %d calls", got, err, blankCalls.Load())
 	}
 }
+
+// A node with role pins keeps one client per gateway (#2102): its gateway
+// calls and its data-plane dials to that gateway share it, so one
+// connection pool and one set of TLS handshakes serve both. A refusal is
+// both errors, so each caller's errors.Is check still holds; a worker's
+// refusal is not a gateway's.
+func TestOneIngressClientPerGateway(t *testing.T) {
+	ca, base := tokenForwardCA(t)
+	var calls atomic.Int32
+	gatewayURL := gatewayPeer(t, ca, "gw-1", JoinRoleIngress, 0, &calls)
+	// A worker certificate under a name the gossip gives the ingress role.
+	notGatewayURL := gatewayPeer(t, ca, "gw-2", JoinRoleWorker, 0, &calls)
+	// A server certificate under a name the gossip gives the worker role.
+	notWorkerURL := gatewayPeer(t, ca, "wkr-2", JoinRoleServer, 0, &calls)
+	a := signingAgent(base, gw("gw-1", gatewayURL), gw("gw-2", notGatewayURL),
+		Member{NodeID: "wkr-2", InternalURL: notWorkerURL, Alive: true, Role: config.NodeRoleWorker})
+	a.dataPlane = newDataPlanePeers(nil, &a.ingressClients)
+	ctx := context.Background()
+	get := func(client *http.Client, url string) error {
+		resp, err := client.Get(url + PublicInternalGatewayKeysPath)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+
+	got, err := a.FetchGatewayKeysFromEveryGateway(ctx, GatewayKeysAsk{})
+	if err != nil || len(got) != 2 || got[0].Err != nil {
+		t.Fatalf("gateway calls: %+v, %v", got, err)
+	}
+	callClient, ok := a.ingressClients.m.Load("gw-1")
+	if !ok {
+		t.Fatal("the gateway call kept no client for gw-1")
+	}
+	dialClient, url, err := a.PeerDialMember(gw("gw-1", gatewayURL))
+	if err != nil || get(dialClient, url) != nil {
+		t.Fatalf("data-plane dial to gw-1: %v", err)
+	}
+	if dialClient != callClient.(*http.Client) {
+		t.Fatal("the data-plane dial to gw-1 built a second client beside the gateway calls' one")
+	}
+
+	// One refusal, both meanings: the gateway call and the data-plane dial
+	// to gw-2 see the same error.
+	dialClient, url, err = a.PeerDialMember(gw("gw-2", notGatewayURL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, refused := range map[string]error{"gateway call": got[1].Err, "data-plane dial": get(dialClient, url)} {
+		if !errors.Is(refused, ErrPeerCertNotGateway) || !errors.Is(refused, ErrPeerCertNotGossipedRole) {
+			t.Errorf("%s to a worker certificate named gw-2: %v, want both ErrPeerCertNotGateway and ErrPeerCertNotGossipedRole", name, refused)
+		}
+	}
+	dialClient, url, err = a.PeerDialMember(Member{NodeID: "wkr-2", InternalURL: notWorkerURL, Role: config.NodeRoleWorker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refused := get(dialClient, url); !errors.Is(refused, ErrPeerCertNotGossipedRole) || errors.Is(refused, ErrPeerCertNotGateway) {
+		t.Fatalf("a dial to a server certificate named worker wkr-2: %v, want ErrPeerCertNotGossipedRole only", refused)
+	}
+	// gw-1 took the gateway call and the dial's request; the refused
+	// certificates took none.
+	if calls.Load() != 2 {
+		t.Fatalf("%d calls reached a peer, want 2, both at gw-1", calls.Load())
+	}
+}

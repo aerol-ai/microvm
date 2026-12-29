@@ -79,14 +79,20 @@ type dataPlanePeers struct {
 // transport is never reused.
 type roleBoundPeers struct {
 	make    func(*http.Client, string) *http.Client
-	clients peerClientCache
+	clients *peerClientCache
 	proxies *proxyCache
 }
 
-func newDataPlanePeers(logger *slog.Logger) *dataPlanePeers {
+// newDataPlanePeers builds the sets. ingress is the cache the agent's
+// gateway calls use (Agent.ingressClients), so a gateway has one client on
+// this node, not one per caller (#2102); nil gives the set its own.
+func newDataPlanePeers(logger *slog.Logger, ingress *peerClientCache) *dataPlanePeers {
+	if ingress == nil {
+		ingress = &peerClientCache{}
+	}
 	return &dataPlanePeers{
-		worker:  roleBoundPeers{make: workerClientForPeer, proxies: newProxyCache(logger)},
-		ingress: roleBoundPeers{make: ingressClientForPeer, proxies: newProxyCache(logger)},
+		worker:  roleBoundPeers{make: workerClientForPeer, clients: &peerClientCache{}, proxies: newProxyCache(logger)},
+		ingress: roleBoundPeers{make: IngressClientForPeer, clients: ingress, proxies: newProxyCache(logger)},
 	}
 }
 

@@ -85,7 +85,7 @@ func TestDataPlaneDialRequiresTheGossipedRole(t *testing.T) {
 		return !strings.Contains(rec.Body.String(), "the forward to another cluster node")
 	}
 
-	pinned := agent(newDataPlanePeers(nil), forged)
+	pinned := agent(newDataPlanePeers(nil, nil), forged)
 	if err := dial(pinned, "wkr-9", forged); !errors.Is(err, ErrPeerCertNotGossipedRole) {
 		t.Fatalf("a dial to worker wkr-9 at an orchestrator-CA server certificate = %v, want ErrPeerCertNotGossipedRole", err)
 	}
@@ -93,7 +93,7 @@ func TestDataPlaneDialRequiresTheGossipedRole(t *testing.T) {
 		t.Fatal("a user's call to worker wkr-9 went to an orchestrator-CA server certificate")
 	}
 	// The real worker, a real gateway and a server (no role bound) pass.
-	pinned = agent(newDataPlanePeers(nil), real)
+	pinned = agent(newDataPlanePeers(nil, nil), real)
 	for id, url := range map[string]string{"wkr-9": real, "gw-2": realGW, "orch-1": orch} {
 		if err := dial(pinned, id, url); err != nil {
 			t.Fatalf("a dial to %s = %v", id, err)
@@ -109,7 +109,7 @@ func TestDataPlaneDialRequiresTheGossipedRole(t *testing.T) {
 		t.Fatalf("a dial to gateway gw-2 at a worker certificate = %v", err)
 	}
 	// A role-bound client that cannot be built fails closed.
-	plain := agent(newDataPlanePeers(nil), real)
+	plain := agent(newDataPlanePeers(nil, nil), real)
 	plain.internalClient = &http.Client{}
 	if _, _, err := plain.PeerDialMember(Member{NodeID: "wkr-9", InternalURL: real}); !errors.Is(err, ErrPeerInternalURLRequired) {
 		t.Fatalf("a dial with no TLS client = %v", err)
@@ -119,7 +119,7 @@ func TestDataPlaneDialRequiresTheGossipedRole(t *testing.T) {
 		t.Fatal("a node without pins bound a dial to a role")
 	}
 	// Leaving gossip drops the role-bound clients and proxies.
-	d := newDataPlanePeers(nil)
+	d := newDataPlanePeers(nil, nil)
 	a := agent(d, real)
 	if err := dial(a, "wkr-9", real); err != nil {
 		t.Fatal(err)
