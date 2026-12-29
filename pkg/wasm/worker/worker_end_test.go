@@ -200,6 +200,11 @@ func TestSupervisorNotesUndrainedEnds(t *testing.T) {
 		{name: "a worker that drained, then is slow to exit", modes: []string{"serve-slow-exit"}, how: "stop"},
 		{name: "a worker that says it drained, then hangs", modes: []string{"drained-hang"}, how: "stop"},
 		{name: "a worker that writes another byte, then hangs", modes: []string{"wrongbyte-hang"}, how: "stop", want: WorkerEndKilled},
+		// No drained byte: today's rules. An older worker's pipe closes
+		// after its ready byte; a worker killed in its drain never wrote
+		// the byte.
+		{name: "an older worker that outlives the grace", modes: []string{"oldpipe-hang"}, how: "stop", want: WorkerEndKilled},
+		{name: "a worker killed before its drain ends", modes: []string{"serve-slow-drain"}, how: "stop", want: WorkerEndKilled},
 		{name: "a worker that panics", modes: []string{"panic", "serve"}, how: "self", want: WorkerEndCrashed},
 		{name: "a worker the kernel kills", modes: []string{"selfkill", "serve"}, how: "self", want: WorkerEndCrashed},
 		{name: "a quarantined worker, then its Stop", modes: []string{"ignore"}, how: "quarantine", want: WorkerEndQuarantined},

@@ -704,7 +704,10 @@ func (s *Supervisor) Stop(sandboxID string) error {
 	}
 	// The worker said its last write landed (#2620). That is what a done
 	// stop file says, and it reaches sandboxd from a worker that keeps no
-	// stop file (an unconfined one) too.
+	// stop file (an unconfined one) too. A worker can write the byte
+	// without having drained, as it can leave a done stop file it did not
+	// earn: stopEndOf trusts the worker that far already, since a worker
+	// can keep records back without a mark anyway. The byte adds no trust.
 	if st.drained {
 		stop = stopStateDone
 	}

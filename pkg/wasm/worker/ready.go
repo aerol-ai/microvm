@@ -35,7 +35,10 @@ import (
 // lost nothing. Unlike the stop file, every worker sandboxd starts has the
 // pipe, confined or not; an unconfined worker shares its spill folder and
 // keeps no stop file (workerOwnsSpillFolder), so without the byte its
-// clean drain read as "killed" whenever its exit outlasted the grace.
+// clean drain read as "killed" whenever its exit outlasted the grace. The
+// byte is trusted as far as the stop file is (stopEndOf), and no further.
+// A worker that sent no byte is read as before: an older worker, whose
+// pipe closes after the ready byte, or one killed before its drain ended.
 
 // ReadyFDEnv names the descriptor a worker writes its ready byte to.
 const ReadyFDEnv = "AEROL_WASM_WORKER_READY_FD"

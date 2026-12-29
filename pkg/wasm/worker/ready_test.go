@@ -164,6 +164,44 @@ func TestWatchReady(t *testing.T) {
 	waitWatchers(t, base)
 }
 
+// The read for the drained byte (#2620) does not hold the ready byte back:
+// ready closes at the first byte, while the watcher still waits for a
+// second one for as long as the worker runs.
+func TestWatchReadySignalsAtTheFirstByte(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	ready := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() { done <- watchReady(r, ready) }()
+	if _, err := w.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ready did not close at the first byte")
+	}
+	select {
+	case <-done:
+		t.Fatal("the watcher returned before the worker wrote its second byte or ended")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := w.Write([]byte{workerDrainedByte}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case drained := <-done:
+		if !drained {
+			t.Fatal("the drained byte was not read as drained")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watcher did not return after the drained byte")
+	}
+}
+
 const readyChildEnv = "AEROL_WASM_READY_CHILD"
 
 // TestReadyChild is a worker for the tests below. "serve": a real worker
