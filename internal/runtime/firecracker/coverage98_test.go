@@ -89,15 +89,21 @@ func TestCoverage98HostSeams(t *testing.T) {
 	if err := writeRecordFile("", vmmRecord{}); err != nil {
 		t.Fatal(err)
 	}
-	ro := t.TempDir()
-	if err := os.Chmod(ro, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(ro, 0o700) })
-	if err := writeRecordFile(ro, vmmRecord{SandboxID: "sb"}); err == nil {
-		t.Fatal("record in a read-only dir")
-	}
-	_ = os.Chmod(ro, 0o700)
+	t.Run("record in a read-only dir", func(t *testing.T) {
+		// Root has CAP_DAC_OVERRIDE and writes into a 0500 folder anyway,
+		// so there is nothing to refuse (#2383).
+		if os.Geteuid() == 0 {
+			t.Skip("root has CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+		}
+		ro := t.TempDir()
+		if err := os.Chmod(ro, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(ro, 0o700) })
+		if err := writeRecordFile(ro, vmmRecord{SandboxID: "sb"}); err == nil {
+			t.Fatal("record in a read-only dir")
+		}
+	})
 	file := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
