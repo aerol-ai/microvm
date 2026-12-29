@@ -127,7 +127,8 @@ kind: Secret
 metadata:
   name: aerolvm-key-store
 ---- end
-kubectl -n aerolvm-system get aerolcluster aerolvm -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}
+kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name
+kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}
 aws secretsmanager get-secret-value --region us-east-1 --secret-id arn:aws:secretsmanager:us-east-1:ACCOUNT:secret:EnrollmentTokenSecret-AbCdEf --query SecretString --output text
 kubectl -n aerolvm-system create secret generic aerolvm-enrollment-token --from-file=token=/dev/stdin --dry-run=client -o yaml
 kubectl apply --server-side --field-manager=aerolvm-stack -f -
@@ -195,7 +196,7 @@ cluster:
         provider: awskms
       subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
 ---- end
-kubectl -n aerolvm-system get secret aerolvm-data-ring -o name
+kubectl -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name
 helm get values aerolvm --namespace aerolvm-system --all -o json
 kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found
 kubectl apply -f -
@@ -241,14 +242,14 @@ kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.phase}
 kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.containerStatuses[0].state.terminated.message}
 kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.containerStatuses[0].state.terminated.message}
 kubectl -n aerolvm-system create secret generic aerolvm-data-ring --from-file=wrapped=/dev/stdin --dry-run=client -o yaml
-kubectl apply --server-side --field-manager=aerolvm-stack -f -
+kubectl create -f -
 apiVersion: v1
 kind: Secret
 metadata:
   name: aerolvm-data-ring
 ---- end
 kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found
-kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=30m
+kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s
 kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found
 ---- respond
 SUCCESS

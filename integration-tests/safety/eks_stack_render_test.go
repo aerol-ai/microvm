@@ -59,9 +59,10 @@ case " $* " in
   *" create secret generic "*) printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n' "$name" ;;
   *" get secret aerolvm-root-ca "*) base64 <"$STUB_ROOT_CA" | tr -d '\n' ;;
   *" get secret aerolvm-data-plane-ca "*) base64 <"$STUB_DATA_PLANE_CA" | tr -d '\n' ;;
-  *" get secret aerolvm-data-ring "*) [ -n "${STUB_RING_EXISTS:-}" ] || exit 1 ;;
+  *" get secret aerolvm-data-ring "*) [ -z "${STUB_RING_GET_FAIL:-}" ] || exit 1; [ -z "${STUB_RING_EXISTS:-}" ] || echo secret/aerolvm-data-ring ;;
+  *" get crd aerolclusters.aerolvm.io "*) [ -z "${STUB_CRD_GET_FAIL:-}" ] || exit 1; [ -n "${STUB_NO_CRD:-}" ] || echo customresourcedefinition.apiextensions.k8s.io/aerolclusters.aerolvm.io ;;
   *" get aerolcluster aerolvm "*"{.reason}"*) printf '%s' "${STUB_ENROLLED_AT:-}" ;;
-  *" get aerolcluster aerolvm "*) printf '%s' "${STUB_ENROLLED:-}" ;;
+  *" get aerolcluster aerolvm "*) [ -z "${STUB_ENROLL_GET_FAIL:-}" ] || exit 1; printf '%s' "${STUB_ENROLLED:-}" ;;
   *" wait aerolcluster/aerolvm --for=condition=Enrolled "*) [ -z "${STUB_ENROLL_TIMEOUT:-}" ] || exit 1 ;;
   *" get pod aerolvm-ring-wrap "*"{.status.phase}"*) printf '%s' "${STUB_RING_PHASE:-Succeeded}" ;;
   *" get pod aerolvm-ring-wrap "*) printf '%s' "${STUB_RING_MESSAGE-}" ;;

@@ -14,7 +14,9 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -150,7 +152,7 @@ func TestEKSStackManagedInstallKeepsTheTokenOut(t *testing.T) {
 	if strings.Contains(run.log, "kubectl apply -f -\napiVersion: v1\nkind: Secret\n") {
 		t.Error("a Secret is applied client-side")
 	}
-	enrolled := strings.Index(run.log, "kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=30m")
+	enrolled := strings.Index(run.log, "kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s")
 	gone := strings.Index(run.log, "kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found")
 	if enrolled < 0 || gone < enrolled {
 		t.Error("the token's Kubernetes copy must go once the cell is Enrolled, and only then")
@@ -273,8 +275,49 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 		{
 			name:   "the enrollment does not finish",
 			extra:  map[string]string{"STUB_ENROLL_TIMEOUT": "1", "STUB_ENROLLED_AT": "CSRHandedOut: sign the CSR in Secret aerolvm-sub-ca-enrollment"},
-			status: "FAILED", reason: "after 30 minutes its enrollment is at CSRHandedOut: sign the CSR in Secret aerolvm-sub-ca-enrollment",
+			status: "FAILED", reason: "after 1800 s its enrollment is at CSRHandedOut: sign the CSR in Secret aerolvm-sub-ca-enrollment",
 			lacks:   []string{"delete secret aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+		},
+		// Install runs again on every update. A read that fails must stop
+		// the run, never pass for "not there": a second ring over the
+		// cell's own, or the spent token back in the cluster.
+		{
+			name: "the ring check fails", extra: map[string]string{"STUB_RING_GET_FAIL": "1"},
+			status: "FAILED", reason: "checking for the cell's data ring",
+			lacks:   []string{"aerolvm-ring-wrap", "create secret generic aerolvm-data-ring", "condition=Enrolled"},
+			secrets: []string{"aerolvm-enrollment-token"},
+		},
+		{
+			name: "the linked check fails", extra: map[string]string{"STUB_ENROLL_GET_FAIL": "1"},
+			status: "FAILED", reason: "checking whether the cell has linked to Aerol",
+			lacks: []string{"secretsmanager", "aerolvm-enrollment-token", "helm upgrade --install aerolvm"}, secrets: []string{},
+		},
+		{
+			name: "the CRD check fails", extra: map[string]string{"STUB_CRD_GET_FAIL": "1"},
+			status: "FAILED", reason: "checking whether the cell has linked to Aerol",
+			lacks: []string{"secretsmanager", "get aerolcluster aerolvm", "helm upgrade --install aerolvm"}, secrets: []string{},
+		},
+		{
+			name: "a first install, before the CRD", extra: map[string]string{"STUB_NO_CRD": "1"},
+			status: "SUCCESS", has: []string{"kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name", "secretsmanager get-secret-value"},
+			lacks:   []string{"kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found"},
+			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+		},
+		// The wait ends 50 minutes into the build, before CodeBuild's 55,
+		// so the answer still says where the enrollment got to.
+		{
+			name:   "the build is near its end",
+			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
+			extra:  map[string]string{"STUB_ENROLL_TIMEOUT": "1", "STUB_ENROLLED_AT": "SignedSubCABack: waiting for the cell's first gateway"},
+			status: "FAILED", reason: "after 60 s its enrollment is at SignedSubCABack: waiting for the cell's first gateway",
+			has:     []string{"--for=condition=Enrolled --timeout=60s"},
+			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+		},
+		{
+			name:   "a build that just started",
+			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().UnixMilli(), 10)},
+			status: "SUCCESS", has: []string{"--for=condition=Enrolled --timeout=1800s"},
 			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 	} {
@@ -306,5 +349,24 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 				t.Error("the token is in the installer's output or its answer")
 			}
 		})
+	}
+}
+
+// The wait for Enrolled must end while the build still runs: CodeBuild
+// stops a build at TimeoutInMinutes with no answer of the installer's, so
+// the Enrolled condition's reason would be lost. Five minutes are left for
+// the reason to reach CloudFormation.
+func TestEKSStackEnrolledWaitEndsBeforeTheBuild(t *testing.T) {
+	stack := eksStack(t)
+	build, err := strconv.Atoi(node(stack, "Resources", "Installer", "Properties", "TimeoutInMinutes").Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`wait_s=\$\(\(CODEBUILD_START_TIME / 1000 \+ (\d+) \* 60 - now\)\)`).FindStringSubmatch(eksInstallerScript(t, stack))
+	if m == nil {
+		t.Fatal("the installer does not bound the Enrolled wait by the build's start (CODEBUILD_START_TIME)")
+	}
+	if end, _ := strconv.Atoi(m[1]); end > build-5 {
+		t.Errorf("the Enrolled wait may run to %d minutes into the build; CodeBuild stops it at %d, so end it by %d", end, build, build-5)
 	}
 }

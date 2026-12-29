@@ -2,6 +2,7 @@ package safety
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -13,6 +14,8 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/aerol-ai/microvm/pkg/enrollwire"
 )
 
 // Managed mode (plans/managed-sandbox-plane.md Phase 6 item 1): Aerol runs
@@ -120,13 +123,30 @@ var managedParts = map[string]struct {
 	// The token's fingerprint (#2565): the one piece of code besides the
 	// Secret that sees the token holds no AWS right but its logs.
 	"EnrollmentTokenFingerprintRole": {"AWS::IAM::Role", func(t *testing.T, stack, r *yaml.Node) {
-		for _, k := range []string{"Policies", "PermissionsBoundary"} {
+		for _, k := range []string{"ManagedPolicyArns", "PermissionsBoundary"} {
 			if node(r, "Properties", k) != nil {
-				t.Errorf("EnrollmentTokenFingerprintRole must not have %s: the function needs no AWS right", k)
+				t.Errorf("EnrollmentTokenFingerprintRole must not have %s: the function needs no AWS right but its logs", k)
 			}
 		}
-		if got := scalars(node(r, "Properties", "ManagedPolicyArns")); len(got) != 1 || !strings.HasSuffix(got[0], ":iam::aws:policy/service-role/AWSLambdaBasicExecutionRole") {
-			t.Errorf("EnrollmentTokenFingerprintRole has the managed policies %v, want only AWSLambdaBasicExecutionRole (its logs)", got)
+		// One policy, one statement: write its log lines to the installer's
+		// log group, where LoggingConfig sends them. Not even CreateLogGroup.
+		pols := node(r, "Properties", "Policies")
+		if pols == nil || len(pols.Content) != 1 {
+			t.Fatalf("EnrollmentTokenFingerprintRole has the policies %s, want exactly one", shown(pols))
+		}
+		doc := subJSON(t, node(pols.Content[0], "PolicyDocument"))
+		sts := asList(doc["Statement"])
+		if len(sts) != 1 {
+			t.Fatalf("EnrollmentTokenFingerprintRole's policy has %d statements, want 1: %s", len(sts), shownJSON(doc))
+		}
+		st0 := sts[0].(map[string]any)
+		acts := asList(st0["Action"])
+		if st0["Effect"] != "Allow" || st0["Resource"] != "${InstallerLogs.Arn}" || st0["Condition"] != nil ||
+			len(acts) != 2 || acts[0] != "logs:CreateLogStream" || acts[1] != "logs:PutLogEvents" {
+			t.Errorf("EnrollmentTokenFingerprintRole may do %s, want only logs:CreateLogStream and logs:PutLogEvents on the installer's log group", shownJSON(st0))
+		}
+		if v := node(stack, "Resources", "EnrollmentTokenFingerprintFunction", "Properties", "LoggingConfig", "LogGroup"); v == nil || v.Tag != "!Ref" || v.Value != "InstallerLogs" {
+			t.Errorf("EnrollmentTokenFingerprintFunction must log to InstallerLogs, the group its role may write: %s", shown(v))
 		}
 		st := node(r, "Properties", "AssumeRolePolicyDocument", "Statement")
 		var who *yaml.Node
@@ -603,6 +623,14 @@ func TestEKSStackEnrollmentTokenStaysInItsSecret(t *testing.T) {
 	}
 	if v := node(params, "EnrollmentToken", "NoEcho"); v == nil || v.Value != "true" {
 		t.Error("EnrollmentToken must be NoEcho")
+	}
+	// The stack takes only what the operator will send: a cut-off paste
+	// fails at create, not 30 minutes later in the cluster. The token's
+	// fingerprint is public (Install's properties), so the floor also
+	// keeps it from being the shortcut to a short token.
+	if v := node(params, "EnrollmentToken", "AllowedPattern"); v == nil ||
+		v.Value != fmt.Sprintf("^$|^[!-~]{%d,%d}$", enrollwire.MinTokenLen, enrollwire.MaxTokenLen) {
+		t.Errorf("EnrollmentToken's AllowedPattern is %s, want empty or enrollwire's %d to %d printable characters", shown(v), enrollwire.MinTokenLen, enrollwire.MaxTokenLen)
 	}
 	// Nor may the token come back out of its secret. A dynamic reference
 	// resolves the value into the property that holds it: a CodeBuild

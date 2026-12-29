@@ -227,8 +227,8 @@ Parameters:
     Type: String
     Default: ""
     NoEcho: true
-    AllowedPattern: '^$|^[!-~]+$'
-    ConstraintDescription: must be the token as the console gave it, with no spaces.
+    AllowedPattern: '^$|^[!-~]{32,512}$'
+    ConstraintDescription: must be the whole token as the console gave it, 32 to 512 characters with no spaces.
     Description: >-
       Managed by Aerol only. The one-time token that links this cell to Aerol.
       Paste it from the Aerol console, which shows it once. The launch link
@@ -1053,7 +1053,11 @@ Resources:
       SecretString: !Ref EnrollmentToken
 
   # The token's fingerprint for Install (#2565): the first 16 hex digits
-  # of its SHA-256. CloudFormation has no hash function, and a new token
+  # of its SHA-256. Install's properties are not secret, so anyone who can
+  # read the stack sees it. 64 bits of a hash give no useful head start on
+  # guessing the token, because Aerol mints each token with 256 random bits;
+  # the parameter's 32-character floor (enrollwire.MinTokenLen) turns away a
+  # cut-off paste. CloudFormation has no hash function, and a new token
   # alone changes no Install property, so the installer would not run
   # again to give the cluster the new one. This function is the only code
   # besides the Secret that sees the token. It holds no AWS right but its
@@ -1070,8 +1074,23 @@ Resources:
           - Effect: Allow
             Principal: { Service: lambda.amazonaws.com }
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      # Its own log lines only (LoggingConfig), in the installer's log
+      # group, which the stack makes: not AWSLambdaBasicExecutionRole,
+      # which may make and write any log group.
+      Policies:
+        - PolicyName: its-logs
+          PolicyDocument: !Sub |
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ItsLogs",
+                  "Effect": "Allow",
+                  "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                  "Resource": "${InstallerLogs.Arn}"
+                }
+              ]
+            }
 
   EnrollmentTokenFingerprintFunction:
     Type: AWS::Lambda::Function
@@ -1788,8 +1807,16 @@ Resources:
               enrollment_token() {
                 # Once the cell has linked, the token is spent and the operator
                 # never trades again: it does not go back into the cluster.
-                local enrolled token="" i
-                enrolled="$(kubectl -n aerolvm-system get aerolcluster aerolvm -o jsonpath='{.status.conditions[?(@.type=="Enrolled")].status}' 2>/dev/null)" || enrolled=""
+                # A failed read stops the run (set -e): read as "not linked", it
+                # would put the spent token back. Only a first install, before
+                # helm has made the AerolCluster CRD, has nothing to read.
+                STEP="checking whether the cell has linked to Aerol"
+                local crd enrolled="" token="" i
+                crd="$(kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name)"
+                if [ -n "$crd" ]; then
+                  enrolled="$(kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found \
+                    -o jsonpath='{.status.conditions[?(@.type=="Enrolled")].status}')"
+                fi
                 if [ "$enrolled" = True ]; then
                   echo "The cell has linked to Aerol: its enrollment token is spent and stays out of the cluster."
                   return 0
@@ -1936,9 +1963,13 @@ Resources:
 
               ring_wrap() {
                 # Only when the cell has no ring: a second one would split it.
-                if kubectl -n aerolvm-system get secret aerolvm-data-ring -o name >/dev/null 2>&1; then
-                  return 0
-                fi
+                # Install runs again on every update, so a failed read must
+                # stop the run (set -e), never count as "no ring": only an empty
+                # answer means the Secret is not there.
+                STEP="checking for the cell's data ring"
+                local ring
+                ring="$(kubectl -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name)"
+                [ -z "$ring" ] || return 0
                 STEP="wrapping a new data ring with the cell's KMS key"
                 local image phase="" i
                 image="$(helm get values aerolvm --namespace aerolvm-system --all -o json | python3 -c '
@@ -1963,9 +1994,11 @@ Resources:
                   exit 1
                 fi
                 [ "$(kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath="$msg" | wc -c)" -gt 0 ]
+                # Create only, never apply: if a ring appeared meanwhile, the
+                # create fails and the run stops, and the cell keeps that ring.
                 kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath="$msg" |
                   kubectl -n aerolvm-system create secret generic aerolvm-data-ring --from-file=wrapped=/dev/stdin \
-                    --dry-run=client -o yaml | apply_secret
+                    --dry-run=client -o yaml | kubectl create -f - >/dev/null
                 kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found >/dev/null
               }
 
@@ -1975,11 +2008,23 @@ Resources:
               managed_finish() {
                 ring_wrap
                 STEP="waiting for the cell to link to Aerol"
-                if ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=30m; then
+                # At most 30 minutes, and never past 50 minutes into the build:
+                # CodeBuild stops it at 55 (TimeoutInMinutes), and a stopped build
+                # cannot say where the enrollment got to. CODEBUILD_START_TIME is
+                # the build's start, in milliseconds.
+                local wait_s=1800 now
+                if [ -n "${CODEBUILD_START_TIME:-}" ]; then
+                  now="$(date +%s)"
+                  wait_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
+                  [ "$wait_s" -le 1800 ] || wait_s=1800
+                  [ "$wait_s" -ge 60 ] || wait_s=60
+                fi
+                if ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
                   local where
                   where="$(kubectl -n aerolvm-system get aerolcluster aerolvm \
                     -o jsonpath='{range .status.conditions[?(@.type=="Enrolled")]}{.reason}: {.message}{end}' 2>/dev/null)" || where=""
-                  STEP="waiting for the cell to link to Aerol: after 30 minutes its enrollment is at ${where:-no Enrolled condition yet}"
+                  echo "The cell did not link to Aerol in ${wait_s} s. Its Enrolled condition: ${where:-none yet}"
+                  STEP="waiting for the cell to link to Aerol: after ${wait_s} s its enrollment is at ${where:-no Enrolled condition yet}"
                   exit 1
                 fi
                 kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found >/dev/null
