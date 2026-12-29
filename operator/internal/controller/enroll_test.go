@@ -23,7 +23,11 @@ import (
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 )
 
-const enrollToken = "tok-console-1"
+// The console's tokens, at least enrollwire.MinTokenLen long as real ones are.
+const (
+	enrollToken  = "tok-console-1-for-tests-0123456789"
+	enrollToken2 = "tok-console-2-for-tests-0123456789"
+)
 
 // tokenCluster is a remote cell installed from Aerol's console: a token,
 // the enrollment URL, the data-plane CA's chain, and only the data-plane
@@ -367,6 +371,16 @@ func TestEnrollmentRefusals(t *testing.T) {
 			s.Data[EnrollmentTokenKey] = []byte(" ")
 			_ = g.cl.Update(context.Background(), s)
 		}, reason: "NoToken", want: `has no "token"`},
+		// A cut-off paste is never sent; the answer says to get a new
+		// token, not that the service is unreachable. Through the HTTP
+		// client, as in a cell: the client holds the floor.
+		{name: "a cut-off token", setup: func(t *testing.T, g *enrollRig) {
+			_, c := enrolltest.Serve(t, g.svc)
+			g.r.Enroll = func(string) (enrollwire.Service, error) { return c, nil }
+			s, _ := getSecret(g.cl, "enroll-token")
+			s.Data[EnrollmentTokenKey] = []byte(enrollToken[:enrollwire.MinTokenLen-1])
+			_ = g.cl.Update(context.Background(), s)
+		}, reason: "TokenRefused", want: "the token is not 32 to 512 printable characters", event: "EnrollmentRefused"},
 		{name: "a revoked token", setup: func(t *testing.T, g *enrollRig) {
 			g.svc.Update(enrollToken, func(e *enrolltest.Enrollment) { e.Revoked = true })
 		}, reason: "TokenRefused", want: "Get a new enrollment token", event: "EnrollmentRefused"},
@@ -495,15 +509,15 @@ func TestEnrollmentKeepsThePace(t *testing.T) {
 		t.Fatalf("condition = %+v", cond)
 	}
 	// A new token (a re-issue) goes at once.
-	g.svc.Add("tok-console-2", enrolltest.Enrollment{State: enrollwire.StateReserved})
+	g.svc.Add(enrollToken2, enrolltest.Enrollment{State: enrollwire.StateReserved})
 	s, _ := getSecret(g.cl, "enroll-token")
-	s.Data[EnrollmentTokenKey] = []byte("tok-console-2")
+	s.Data[EnrollmentTokenKey] = []byte(enrollToken2)
 	if err := g.cl.Update(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
 	g.now = g.now.Add(-time.Minute + time.Second)
 	g.pass(t)
-	if e, _ := g.svc.Get("tok-console-2"); e.Calls != 1 {
+	if e, _ := g.svc.Get(enrollToken2); e.Calls != 1 {
 		t.Fatalf("the new token waited: %d calls", e.Calls)
 	}
 }
@@ -640,7 +654,7 @@ func TestEnrollmentTokenAfterLink(t *testing.T) {
 		t.Fatalf("the traded token, after Linked: %v", ev)
 	}
 	s, _ := getSecret(g.cl, "enroll-token")
-	s.Data[EnrollmentTokenKey] = []byte("tok-console-2")
+	s.Data[EnrollmentTokenKey] = []byte(enrollToken2)
 	if err := g.cl.Update(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
@@ -650,7 +664,7 @@ func TestEnrollmentTokenAfterLink(t *testing.T) {
 			t.Fatal("not ready")
 		}
 	}
-	if ev := g.events(t); len(ev) != 1 || !strings.HasPrefix(ev[0], "Normal EnrollmentTokenIgnored") || strings.Contains(ev[0], "tok-console-2") {
+	if ev := g.events(t); len(ev) != 1 || !strings.HasPrefix(ev[0], "Normal EnrollmentTokenIgnored") || strings.Contains(ev[0], enrollToken2) {
 		t.Fatalf("events = %v", ev)
 	}
 	if callsOf(g.svc) != calls {
@@ -855,9 +869,9 @@ func TestEnrollmentByHandNewCSR(t *testing.T) {
 		t.Fatal(err)
 	}
 	p2 := enrolltest.NewPKI(t)
-	g.svc.Add("tok-console-2", enrolltest.Enrollment{State: enrollwire.StateCSRHandedOut, CSR: p2.CSR})
+	g.svc.Add(enrollToken2, enrolltest.Enrollment{State: enrollwire.StateCSRHandedOut, CSR: p2.CSR})
 	tok, _ := getSecret(g.cl, "enroll-token")
-	tok.Data[EnrollmentTokenKey] = []byte("tok-console-2")
+	tok.Data[EnrollmentTokenKey] = []byte(enrollToken2)
 	if err := g.cl.Update(context.Background(), tok); err != nil {
 		t.Fatal(err)
 	}
@@ -868,7 +882,7 @@ func TestEnrollmentByHandNewCSR(t *testing.T) {
 	if string(d[subCAKeyCSR]) != p2.CSR || len(d[subCAKeySigned]) != 0 {
 		t.Fatalf("the Secret kept the old request: csr is the new one %v, signed %d bytes", string(d[subCAKeyCSR]) == p2.CSR, len(d[subCAKeySigned]))
 	}
-	for _, tk := range []string{enrollToken, "tok-console-2"} {
+	for _, tk := range []string{enrollToken, enrollToken2} {
 		if e, _ := g.svc.Get(tk); e.Back != nil {
 			t.Fatalf("handed back under %s: %+v", tk, e.Back)
 		}
