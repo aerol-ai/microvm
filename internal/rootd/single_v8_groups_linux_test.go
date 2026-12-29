@@ -5,6 +5,7 @@ package rootd
 import (
 	"bufio"
 	"debug/elf"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -233,4 +234,46 @@ func realV8Cgroups(t *testing.T, self string) string {
 		}
 	})
 	return root
+}
+
+// TestRemoveEmptiedCgroup: for a moment after a cgroup's last process
+// exits, the kernel can still call it busy. So EBUSY is tried again until
+// the deadline, and any other error ends the try at once. rmdir("/") is
+// EBUSY on Linux for every user, before any permission check, so "/"
+// stands in for a busy cgroup; nothing can be removed there.
+func TestRemoveEmptiedCgroup(t *testing.T) {
+	dir := t.TempDir()
+	empty, full := filepath.Join(dir, "empty"), filepath.Join(dir, "full")
+	for _, d := range []string{empty, filepath.Join(full, "child")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		dir    string
+		wait   time.Duration // until the deadline
+		want   error
+		atOnce bool // returns before the deadline
+	}{
+		{"an emptied cgroup goes", empty, time.Second, nil, true},
+		{"a cgroup already gone counts as removed", filepath.Join(dir, "gone"), time.Second, nil, true},
+		{"a refusal other than busy ends at once", full, time.Second, syscall.ENOTEMPTY, true},
+		{"a busy cgroup is tried again until the deadline", "/", 50 * time.Millisecond, syscall.EBUSY, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			err := removeEmptiedCgroup(tc.dir, start.Add(tc.wait))
+			took := time.Since(start)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("removeEmptiedCgroup(%s) = %v, want %v", tc.dir, err, tc.want)
+			}
+			if tc.atOnce && took >= tc.wait {
+				t.Fatalf("took %v, want an answer before the deadline (%v)", took, tc.wait)
+			}
+			if !tc.atOnce && took < tc.wait {
+				t.Fatalf("gave up after %v, want tries until the deadline (%v)", took, tc.wait)
+			}
+		})
+	}
 }
