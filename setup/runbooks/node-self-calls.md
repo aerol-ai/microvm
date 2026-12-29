@@ -151,18 +151,24 @@ Nothing ran.
    refused a node's forward of a call its own tool made: that token works on the node only node=node:<id> node_role=<role> route=<route> path=<path>
    ```
 
-   `node` is the node that sent it.
-2. Check the sending node's release.
-   - **It runs a release from before this rule.** Older releases send such
-     a call on. A tool on that node, such as `aerolvm` with the node's own
-     token, asked for a call about a sandbox or a setting another node
-     holds. Nothing is broken: run the command on the node that runs the
-     sandbox, or use the admin token or `aerolvm login`. Finish the
-     upgrade; the sending node then refuses the call itself and this alert
-     stops.
-   - **It runs this release or a later one.** Such a node keeps these calls
-     and does not send them. Something other than sandboxd used that node's
-     certificate. Treat it as a security incident, as in
+   `node` is the node that sent it. `node_role` is `server`: only a
+   server's forward reaches this check. A worker's or gateway's forward is
+   refused by its role first, with the node's usual 403, and is not
+   counted here. So an older worker or gateway in a rolling upgrade never
+   fires this alert.
+2. Check the sending server. A server holds the admin token, so the tools
+   on it send the admin token, not this marker, on every release.
+   - **Its `/etc/sandboxd/cluster.env` has `SB_PAT_TOKEN_SHA256`, and its
+     `SB_PAT_TOKEN` is not the admin token.** The server joined a cluster
+     whose servers hold no admin token, or someone set the hash by hand,
+     so its tools use a token of its own. A release from before this
+     rule sends their calls on; this release keeps them on the server.
+     Nothing ran. Give the server the admin token: set
+     `SB_PAT_TOKEN` to it in `/etc/sandboxd/sandboxd.env`, remove
+     `SB_PAT_TOKEN_SHA256`, and restart it. Then finish the upgrade.
+   - **It holds the admin token.** Its tools never send this marker.
+     Something other than sandboxd used that server's certificate. Treat
+     it as a security incident, as in
      [step 2 of the node call alert](#node-call-refused-sandboxdnodeselfcallrefused).
      Do not turn on observe mode for this.
 

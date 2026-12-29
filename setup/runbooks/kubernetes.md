@@ -2207,7 +2207,9 @@ A pod sent a peer a call that peers on its release refuse. See
 **What it means.** A pod refused a call that another node of the cell
 sent on and spoke for itself, as a node does for a tool on it that used
 the node's own token, on a route no such tool reaches on another node.
-Nothing ran. It is the same rule as in
+Nothing ran. Every pod of this chart holds the admin token, so no pod's
+own tools send such a call: treat it as the runbook's second case (a
+certificate used by something other than sandboxd). It is the same rule as in
 `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
 runbook: [Node forward refused](node-self-calls.md#node-forward-refused-sandboxdnodeforwardrefused).
 

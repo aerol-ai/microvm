@@ -1323,7 +1323,7 @@ groups:
           component: node-self-calls
         annotations:
           summary: "a node forwarded a call that its own token may not make on another node"
-          description: "{{ $labels.instance }} refused a forward on {{ $labels.key }} in the last 5 minutes. A cluster node sent it with its own certificate and spoke for the call itself (X-Cluster-Caller: node), as it does for a tool on that node that used the node's own token. That token works on its own node only, so nothing ran. Either the node runs a release from before this rule, or something other than sandboxd used a node's certificate. The node's log names the sending node."
+          description: "{{ $labels.instance }} refused a forward on {{ $labels.key }} in the last 5 minutes. A server node sent it with its own certificate and spoke for the call itself (X-Cluster-Caller: node), so nothing ran. Only a server's forward reaches this check: a worker's or gateway's is refused by its role first and not counted. A server's own tools use the admin token and never send this. So either that server holds a token of its own in place of the admin token (it has SB_PAT_TOKEN_SHA256) and runs a release from before this rule, or something other than sandboxd used a server's certificate. The node's log names the sending node."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-forward-refused-sandboxdnodeforwardrefused"
       - alert: SandboxdNodeForwardObserved
         expr: |

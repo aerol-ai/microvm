@@ -57,7 +57,7 @@ For the rest, run the command on the node that runs the sandbox, or use the admi
 
 A server or mixed node holds the admin token, so this does not limit it. It applies to a server only if that server joined a cluster whose servers hold no admin token.
 
-A node on a release before v0.8.0 still sends such calls on. The node that gets one refuses it, and `SandboxdNodeForwardRefused` fires (see the [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md)). Finish the upgrade, and the sending node refuses the call itself.
+A node on a release before v0.8.0 still sends such calls on, and the node that gets one refuses it. A worker or gateway gets the same answer as before: its certificate reaches only what its role needs (below). A server without the admin token, the case above, is refused by the new rule, and `SandboxdNodeForwardRefused` fires (see the [runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md)). Finish the upgrade, and the sending node refuses the call itself, with an answer that says where to run it.
 
 A node's certificate gets only what its role needs:
 

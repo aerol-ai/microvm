@@ -178,3 +178,67 @@ func TestNodeForwardsSingleNodeUnchanged(t *testing.T) {
 		t.Error("a single node counted a node-forward refusal")
 	}
 }
+
+// SandboxdNodeForwardRefused (critical) counts only a server's forward. A
+// worker's or gateway's, or one whose role this node cannot read, meets its
+// role first: a call its role does not grant gets the node's 403, and a
+// call its role grants is one the rule lets through (a Peer or LocalTool
+// row, TestNodeSelfCallRoutes). So in a rolling upgrade from v0.7.8 or
+// later, an older worker or gateway that still sends its tools' calls on
+// gets the answer it got before and never moves the counter.
+func TestNodeForwardRuleNeverCountsAWorkerOrGateway(t *testing.T) {
+	h := serverNodeHandler(t, config.Config{EnableCluster: true, NodeRole: config.NodeRoleServer, PATToken: "operator-pat-token", IdentityEnabled: true})
+	marker := func(r *http.Request) {
+		r.Header.Set(cluster.HeaderForwarded, "1")
+		r.Header.Set(cluster.HeaderCaller, cluster.CallerNode)
+	}
+	bridge := func(r *http.Request) {
+		marker(r)
+		r.Header.Set(cluster.HeaderSSHGateway, auditlog.SSHGatewayCall{SandboxID: "sb-1"}.Encode())
+	}
+	type call struct {
+		method, path, body string
+		set                func(*http.Request)
+		granted            bool
+	}
+	var calls []call
+	for _, c := range fleetCalls {
+		calls = append(calls, call{c.method, c.path, c.body, marker, false})
+	}
+	calls = append(calls,
+		call{http.MethodGet, "/v1/cluster/members", "", marker, true},
+		call{http.MethodGet, "/v1/cluster/leader", "", marker, true},
+		call{http.MethodGet, "/v1/capacity", "", marker, true},
+		call{http.MethodGet, "/v1/sandboxes/sb-1", "", marker, true},
+		call{http.MethodPost, "/v1/sandboxes/sb-1/sessions", "{}", bridge, true},
+		call{http.MethodDelete, "/v1/cluster/members/SELF", "", marker, true},
+		call{http.MethodGet, "/v1/cluster/nodes/SELF", "", marker, true},
+		call{http.MethodGet, "/v1/sandboxes/sb-1?include_env=true", "", marker, false},
+		call{http.MethodPost, "/v1/sandboxes/sb-2/sessions", "{}", bridge, false},
+		call{http.MethodPost, "/v1/sandboxes/sb-1/sessions", "{}", marker, false},
+	)
+	before := nodeForwardRefusals("aerolvm_api_node_forward_refused_total")
+	for _, peer := range []struct{ id, role string }{
+		{"wkr-1", controlplane.NodeRoleWorker}, {"gw-1", controlplane.NodeRoleIngress}, {"old-1", ""},
+	} {
+		for _, c := range calls {
+			path := strings.ReplaceAll(c.path, "SELF", peer.id)
+			name := peer.id + " " + c.method + " " + path
+			req := asNode(httptest.NewRequest(c.method, path, strings.NewReader(c.body)), peer.id, peer.role)
+			req.RemoteAddr = "10.0.0.9:7002"
+			c.set(req)
+			rec, panicked := serveRecover(h, req)
+			body := rec.Body.String()
+			if strings.Contains(body, nodeForwardRefusal) {
+				t.Errorf("%s: the node-forward rule answered a %q node: %d %s", name, peer.role, rec.Code, body)
+			}
+			roleRefused := rec.Code == http.StatusForbidden && strings.Contains(body, nodeRefusal)
+			if roleRefused == c.granted || (roleRefused && panicked) {
+				t.Errorf("%s: %d %s (a handler ran: %v), want granted=%v", name, rec.Code, body, panicked, c.granted)
+			}
+		}
+	}
+	if n := nodeForwardRefusals("aerolvm_api_node_forward_refused_total") - before; n != 0 {
+		t.Errorf("a worker's or gateway's forward moved the critical alert's counter by %d", n)
+	}
+}
