@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -253,5 +254,65 @@ func TestBootstrapFromAnOnlineBackupChecksTheLogFolder(t *testing.T) {
 	}
 	if strings.Contains(mark, markWALKey) {
 		t.Errorf("the marker names a log folder with no log to move:\n%s", mark)
+	}
+}
+
+// An online backup that may not fit is refused before anything is
+// written: the server runs on the disk it would fill. The estimate is the
+// biggest snapshot on disk, the recovery files and the database, twice:
+// staged, then in the archive.
+func TestBackupOnlineChecksTheRoom(t *testing.T) {
+	n := newNode(t, "")
+	db := filepath.Join(n.lib, "state.db")
+	makeDB(t, db, "a", "b")
+	// Counted, never opened: a refused backup reads no database.
+	fake := filepath.Join(n.lib, "big.db")
+	write(t, fake, strings.Repeat("d", 2000))
+	write(t, fake+"-wal", strings.Repeat("w", 100))
+	raftDir := filepath.Join(n.lib, "raft")
+	write(t, filepath.Join(raftDir, "snapshots", "1-2-3", "state.bin"), strings.Repeat("o", 1000))
+	write(t, filepath.Join(raftDir, "snapshots", "2-5-6", "state.bin"), strings.Repeat("n", 3000))
+	write(t, filepath.Join(raftDir, "recovery", strings.Repeat("a", 64)+".json"), strings.Repeat("r", 500))
+	write(t, filepath.Join(raftDir, "recovery", "nested", "x"), "a folder is not counted")
+	need := uint64(2 * (3000 + 500 + 2000 + 100))
+
+	out := filepath.Join(n.dir, "out", "b.tgz")
+	var asked string
+	copied := false
+	o := BackupOptions{ConfigDir: n.etc, Output: out, StateDB: fake, RaftDir: raftDir, Host: &fakeHost{active: true},
+		RaftSnapshot: func(ctx context.Context, dir string) (RaftSnapshotInfo, error) {
+			copied = true
+			return onlineRaftCopy(ctx, dir)
+		}}
+	for _, tc := range []struct {
+		free     uint64
+		err      error
+		want     error
+		contains string
+	}{
+		{free: need - 1, want: ErrBackupNoSpace, contains: fmt.Sprintf("has %d bytes free, and an online backup may need %d", need-1, need)},
+		{err: errors.New("statfs: no such device"), contains: "free space in"},
+	} {
+		o.freeSpace = func(dir string) (uint64, error) { asked = dir; return tc.free, tc.err }
+		_, err := Backup(context.Background(), o)
+		if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) || !strings.Contains(err.Error(), tc.contains) {
+			t.Fatalf("free %d, %v: %v", tc.free, tc.err, err)
+		}
+		if copied || exists(out) {
+			t.Fatal("a refused backup copied the Raft state or wrote an archive")
+		}
+		if left, _ := filepath.Glob(filepath.Join(filepath.Dir(out), ".*")); len(left) != 0 {
+			t.Errorf("left behind: %v", left)
+		}
+	}
+	if asked != filepath.Dir(out) {
+		t.Errorf("free space asked of %s, want the archive's folder %s", asked, filepath.Dir(out))
+	}
+	// One that fits runs. It needs the room of its real database.
+	o.StateDB = db
+	need = uint64(2 * (3000 + 500 + fileSize(db) + fileSize(db+"-wal")))
+	o.freeSpace = func(string) (uint64, error) { return need, nil }
+	if _, err := Backup(context.Background(), o); err != nil || !copied || !exists(out) {
+		t.Fatalf("a backup that fits: %v", err)
 	}
 }

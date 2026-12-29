@@ -86,6 +86,9 @@ type BackupOptions struct {
 
 	now      func() time.Time
 	hostname func() (string, error)
+	// freeSpace is the bytes free for this user in the file system of dir
+	// (statfs); tests replace it.
+	freeSpace func(dir string) (uint64, error)
 }
 
 // BackupResult says what one backup wrote and how long it took.
@@ -193,6 +196,11 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 
 	if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
 		return res, err
+	}
+	if o.RaftSnapshot != nil {
+		if err := roomForOnlineBackup(filepath.Dir(out), o.StateDB, o.RaftDir, o.freeSpace); err != nil {
+			return res, err
+		}
 	}
 	work, err := os.MkdirTemp(filepath.Dir(out), ".sandboxd-backup-")
 	if err != nil {
@@ -330,6 +338,9 @@ func (o *BackupOptions) defaults() {
 	}
 	if o.hostname == nil {
 		o.hostname = os.Hostname
+	}
+	if o.freeSpace == nil {
+		o.freeSpace = freeBytes
 	}
 }
 
@@ -813,6 +824,60 @@ func fileSize(path string) int64 {
 		return 0
 	}
 	return st.Size()
+}
+
+// ErrBackupNoSpace: an online backup may not fit on the disk it is staged
+// on. The check runs before anything is written there.
+var ErrBackupNoSpace = errors.New("not enough free space for the backup")
+
+// onlineBackupRecoveryDir is the recovery payloads' folder in the Raft
+// folder (internal/cluster recoveryDirName), which an online backup copies.
+const onlineBackupRecoveryDir = "recovery"
+
+// roomForOnlineBackup refuses (ErrBackupNoSpace) an online backup that may
+// not fit in dir's file system. The backup stages a copy of a fresh Raft
+// snapshot, the recovery files and the database there, then writes the
+// archive next to them, which holds them again (compressed, so it is no
+// bigger). The newest snapshot on disk stands in for the fresh one, so it
+// is an estimate. It matters more than for a stopped node: the server
+// runs on, and the disk the backup fills is often the one its database
+// and Raft log are written to.
+func roomForOnlineBackup(dir, stateDB, raftDir string, freeSpace func(string) (uint64, error)) error {
+	staged := newestSnapshotBytes(raftDir) + treeBytes(filepath.Join(raftDir, onlineBackupRecoveryDir)) +
+		fileSize(stateDB) + fileSize(stateDB+"-wal")
+	need := 2 * uint64(staged) //nolint:gosec // sizes are never negative
+	free, err := freeSpace(dir)
+	if err != nil {
+		return fmt.Errorf("free space in %s: %w", dir, err)
+	}
+	if free < need {
+		return fmt.Errorf("%w: %s has %d bytes free, and an online backup may need %d there (a copy of the Raft snapshot, the recovery files and the database, then the archive); free space on that disk", ErrBackupNoSpace, dir, free, need)
+	}
+	return nil
+}
+
+// newestSnapshotBytes is the size of the biggest state.bin in raftDir's
+// snapshot store (raft keeps the last few), 0 when it has none.
+func newestSnapshotBytes(raftDir string) int64 {
+	files, _ := filepath.Glob(filepath.Join(raftDir, "snapshots", "*", "state.bin"))
+	var most int64
+	for _, f := range files {
+		most = max(most, fileSize(f))
+	}
+	return most
+}
+
+// treeBytes is the size of the regular files directly in dir (the
+// recovery folder is flat).
+func treeBytes(dir string) int64 {
+	entries, _ := os.ReadDir(dir)
+	var n int64
+	for _, e := range entries {
+		if e.Type().IsRegular() {
+			n += fileSize(filepath.Join(dir, e.Name()))
+		}
+	}
+	return n
 }
 
 func syncDir(dir string) {

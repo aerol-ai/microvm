@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,4 +256,50 @@ func TestOnlineBackupRefusals(t *testing.T) {
 			t.Fatalf("got %v after %d Raft copies; still held: %v", err, c.calls, c.held)
 		}
 	})
+}
+
+// At start the daemon removes what a backup cut short left: a partial
+// copy of the database and the keys. A failure is logged, and the server
+// goes on. A service with no database path has no such folder.
+func TestRemoveOnlineBackupLeftovers(t *testing.T) {
+	s, lib := onlineBackupService(t, &backupCluster{Noop: cluster.NewNoop("server-0", "", "")})
+	var logs bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	dir := filepath.Join(lib, onlineBackupDirName)
+	leave := func() {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(dir, ".sandboxd-backup-1", "raft"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "sandboxd-server-0.tar.gz"), []byte("keys"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	leave()
+	s.RemoveOnlineBackupLeftovers()
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the backup folder is still there: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(lib, "raft", "raft-log.bolt")); err != nil {
+		t.Fatalf("the live Raft folder went too: %v", err)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("a clean removal logged: %s", logs.String())
+	}
+
+	// A folder it may not change (root may change any, so the case needs
+	// another user): the failure is logged.
+	if os.Geteuid() != 0 {
+		leave()
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		s.RemoveOnlineBackupLeftovers()
+		if !strings.Contains(logs.String(), "could not remove what a backup cut short left") {
+			t.Fatalf("a failed removal was not logged: %q", logs.String())
+		}
+	}
+
+	(&Service{}).RemoveOnlineBackupLeftovers()
 }

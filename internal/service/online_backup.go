@@ -22,6 +22,11 @@ import (
 // run as root, backs such a node up.
 var ErrOnlineBackupSplit = errors.New("online backup: this node runs in privilege mode split, so sandboxd cannot read the config folder a backup holds; run `sudo sandboxd backup --stop` on the node")
 
+// ErrOnlineBackupNoSpace: the disk the backup is staged on (next to the
+// database) may not hold it (nodeops.ErrBackupNoSpace). Nothing was
+// written.
+var ErrOnlineBackupNoSpace = nodeops.ErrBackupNoSpace
+
 // raftBackuper is a cluster client that can copy its Raft state while it
 // runs: a server's *cluster.Cluster. Noop is not one, and a worker's or a
 // gateway's answers cluster.ErrBackupNotServer.
@@ -57,6 +62,21 @@ type OnlineBackup struct {
 // SetOnlineBackupConfigDirForTest points the backup at a config folder
 // other than /etc/sandboxd, for the API's tests.
 func (s *Service) SetOnlineBackupConfigDirForTest(dir string) { s.onlineBackupConfigDir = dir }
+
+// RemoveOnlineBackupLeftovers removes what an online backup left when the
+// server stopped part way (onlineBackupDirName): a partial copy of the
+// database, the Raft state and the keys. The daemon calls it at start,
+// before any backup can run, so such files do not wait on the disk for
+// the next backup to clear them. A failure is logged, not returned: it
+// must not stop the server, and the next backup clears the folder too.
+func (s *Service) RemoveOnlineBackupLeftovers() {
+	if s.cfg.DBPath == "" {
+		return
+	}
+	if err := os.RemoveAll(filepath.Join(filepath.Dir(s.cfg.DBPath), onlineBackupDirName)); err != nil && s.logger != nil {
+		s.logger.Warn("online backup: could not remove what a backup cut short left", "error", err)
+	}
+}
 
 func (b *OnlineBackup) Read(p []byte) (int, error) { return b.file.Read(p) }
 

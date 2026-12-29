@@ -51,15 +51,23 @@ backup.
   admin token and the operator's own token. A fleet ticket is refused, as on
   every route that moves sandbox data. These are the callers that may make a
   server join token, which gets a server the same keys.
-- Each call writes one `cluster: online backup` log line on the server, with
-  the caller, the node, the outcome, the size and the SHA-256. On a remote
-  cell the action log has its intent and its outcome.
+- Each call writes a `cluster: online backup` log line on the server, with
+  the caller, the node, the outcome, the size and the SHA-256. A call that
+  sends an archive writes two: `started` before the first byte, then `sent`
+  or `send failed`. On a remote cell the action log has its intent and its
+  outcome.
+- A caller that stops reading for 2 minutes is cut off (`send failed`), and
+  the next backup can run.
+- The server checks its free space first. The backup needs room next to
+  `state.db` for about twice the newest Raft snapshot, the recovery files
+  and the database. Without it the server answers 507 and writes nothing.
 - A node in privilege mode split refuses (409). Use `sudo sandboxd backup
   --stop` there.
 
 While the archive is written, the server holds it in `online-backup/` next to
 `state.db`. It is deleted before the first byte is sent. A crash can leave
-it behind; the next backup clears the folder.
+it behind; sandboxd clears the folder when it starts, and so does the next
+backup.
 
 ## Severity
 

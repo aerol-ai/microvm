@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/service"
@@ -78,6 +79,9 @@ func (h *handlers) clusterNodeBackup(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, service.ErrOnlineBackupSplit):
 		answer(http.StatusConflict, "refused", err.Error())
 		return
+	case errors.Is(err, service.ErrOnlineBackupNoSpace):
+		answer(http.StatusInsufficientStorage, "refused", err.Error())
+		return
 	case errors.Is(err, cluster.ErrBackupRunning):
 		w.Header().Set("Retry-After", backupRunningRetryAfter)
 		answer(http.StatusConflict, "busy", "cluster: a backup of node "+id+" is running; try again when it ends")
@@ -100,8 +104,15 @@ func (h *handlers) clusterNodeBackup(w http.ResponseWriter, r *http.Request) {
 	hd.Set(backupwire.HeaderNode, b.NodeID)
 	hd.Set(backupwire.HeaderRaftIndex, strconv.FormatUint(b.Raft.Index, 10))
 	hd.Set(backupwire.HeaderRaftTerm, strconv.FormatUint(b.Raft.Term, 10))
+	// Logged before the first byte goes: if the server stops or the send
+	// stalls part way, the log still says the keys began to leave, to whom.
+	h.logBackup(slog.LevelInfo, access, id, "started", "bytes", b.Bytes,
+		"sha256", b.SHA256, "raft_index", b.Raft.Index, "raft_term", b.Raft.Term, "took", b.Took)
 	w.WriteHeader(http.StatusOK)
-	sent, err := io.Copy(w, b)
+	sent, err := sendBackup(w, b)
+	// Let go before the outcome is logged: a reader of the log may start
+	// the next backup as soon as it sees this one end.
+	_ = b.Close()
 	level, outcome := slog.LevelInfo, "sent"
 	if err != nil || sent != b.Bytes {
 		// The status is sent already. The caller sees a short body, and
@@ -110,6 +121,70 @@ func (h *handlers) clusterNodeBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	h.logBackup(level, access, id, outcome, "status", http.StatusOK, "bytes", b.Bytes, "sent", sent,
 		"sha256", b.SHA256, "raft_index", b.Raft.Index, "raft_term", b.Raft.Term, "took", b.Took, "error", errString(err))
+}
+
+// backupSendIdle is how long one part of the archive may wait for the
+// caller to take it. The API server has no WriteTimeout (exec and log
+// streams run long by design), so without it a caller that stops reading
+// and keeps its connection open would hold the backup, and the archive
+// with the server's keys, for as long as the connection lives, and every
+// later backup would get 409. A test shortens it.
+var backupSendIdle = 2 * time.Minute
+
+// SetBackupSendIdleForTest shortens backupSendIdle for a test of the whole
+// server (pkg/api), and returns what puts it back.
+func SetBackupSendIdleForTest(d time.Duration) (restore func()) {
+	old := backupSendIdle
+	backupSendIdle = d
+	return func() { backupSendIdle = old }
+}
+
+// backupSendChunk is one part of the archive: at the slowest a caller may
+// read, 1 MiB per backupSendIdle, a few GiB still go in a day.
+const backupSendChunk = 1 << 20
+
+// sendBackup writes the archive to w one part at a time, each under a
+// fresh write deadline of backupSendIdle. The wrappers between the
+// server and this handler unwrap (recordingWriter in pkg/api), so the
+// deadline reaches the connection; a writer that has none
+// (http.ErrNotSupported, a test's recorder) is written without one.
+// After the last part it flushes under the same deadline. It leaves the
+// deadline set: net/http clears it once the handler returns, before the
+// next request on a kept-alive connection (TestBackupRouteLetsAStalledCallerGo
+// in pkg/api checks that).
+func sendBackup(w http.ResponseWriter, b io.Reader) (int64, error) {
+	rc := http.NewResponseController(w)
+	deadline := func(t time.Time) error {
+		if err := rc.SetWriteDeadline(t); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		return nil
+	}
+	buf := make([]byte, backupSendChunk)
+	var sent int64
+	for {
+		n, rerr := io.ReadFull(b, buf)
+		if n > 0 {
+			if err := deadline(time.Now().Add(backupSendIdle)); err != nil {
+				return sent, err
+			}
+			m, err := w.Write(buf[:n])
+			sent += int64(m)
+			if err != nil {
+				return sent, err
+			}
+		}
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+			break
+		}
+		if rerr != nil {
+			return sent, rerr
+		}
+	}
+	if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return sent, err
+	}
+	return sent, nil
 }
 
 // logBackup is the record of one backup call, whatever its outcome: who

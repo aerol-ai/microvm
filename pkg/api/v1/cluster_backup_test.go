@@ -7,13 +7,16 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
@@ -86,6 +89,8 @@ func backupHandlers(t *testing.T, c cluster.Client, mode privmode.Mode) (*handle
 		RaftDataDir:   filepath.Join(lib, "raft"),
 		PrivilegeMode: mode,
 	}, logger, nil, nil, nil, nil, nil, nil, nil)
+	// The audit sink's writer goes before the temp folder is removed.
+	t.Cleanup(svc.CloseSecretAuditSink)
 	if c != nil {
 		svc.AttachCluster(c)
 	}
@@ -110,16 +115,26 @@ func backupRequest(node string, a controlplane.Access, overLink bool) *http.Requ
 }
 
 // backupLog is the handler's one record of a call.
-func backupLog(t *testing.T, logs *bytes.Buffer) map[string]any {
-	t.Helper()
+// backupLogs is the backup records in the log, oldest first.
+func backupLogs(logs *bytes.Buffer) []map[string]any {
+	var out []map[string]any
 	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
 		var rec map[string]any
 		if err := json.Unmarshal(line, &rec); err == nil && rec["msg"] == "cluster: online backup" {
-			return rec
+			out = append(out, rec)
 		}
 	}
-	t.Fatalf("no backup record in the log:\n%s", logs)
-	return nil
+	return out
+}
+
+// backupLog is the last backup record: the call's outcome.
+func backupLog(t *testing.T, logs *bytes.Buffer) map[string]any {
+	t.Helper()
+	recs := backupLogs(logs)
+	if len(recs) == 0 {
+		t.Fatalf("no backup record in the log:\n%s", logs)
+	}
+	return recs[len(recs)-1]
 }
 
 // The named server answers with its archive. The headers carry what a
@@ -157,6 +172,11 @@ func TestClusterNodeBackupStreamsTheArchive(t *testing.T) {
 				rec["sha256"] != hex.EncodeToString(sum[:]) || rec["bytes"] != float64(rr.Body.Len()) || rec["sent"] != rec["bytes"] {
 				t.Errorf("log record %v", rec)
 			}
+			// Before the first byte: what is about to leave, and to whom.
+			if recs := backupLogs(logs); len(recs) != 2 || recs[0]["outcome"] != "started" || recs[0]["principal"] != tc.caller.Principal.ID ||
+				recs[0]["sha256"] != rec["sha256"] || recs[0]["bytes"] != rec["bytes"] {
+				t.Errorf("log records %v", recs)
+			}
 		})
 	}
 }
@@ -183,6 +203,7 @@ func TestClusterNodeBackupRefusals(t *testing.T) {
 		{name: "not a server", c: stub(false, cluster.ErrBackupNotServer), want: http.StatusConflict, outcome: "refused"},
 		{name: "privilege mode split", c: stub(false, nil), mode: privmode.Split, want: http.StatusConflict, outcome: "refused"},
 		{name: "raft asks to wait", c: stub(false, cluster.ErrBackupRetry), want: http.StatusServiceUnavailable, retryAfter: backupRetryRetryAfter, outcome: "busy"},
+		{name: "no room on the disk", c: stub(false, errors.Join(errors.New("staging"), service.ErrOnlineBackupNoSpace)), want: http.StatusInsufficientStorage, outcome: "refused"},
 		{name: "the copy fails", c: stub(false, errors.New("disk full")), want: http.StatusInternalServerError, outcome: "failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -287,6 +308,81 @@ func TestLinkCellBackupCaller(t *testing.T) {
 	} {
 		if got := linkCellBackupCaller(tc.a); got != tc.want {
 			t.Errorf("%+v: %v, want %v", tc.a.Principal, got, tc.want)
+		}
+	}
+}
+
+// deadlineWriter records the write deadlines sendBackup sets, as the
+// server's connection would take them.
+type deadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadlines   []time.Time
+	deadlineErr error
+	flushErr    error
+}
+
+func (w *deadlineWriter) SetWriteDeadline(t time.Time) error {
+	w.deadlines = append(w.deadlines, t)
+	return w.deadlineErr
+}
+
+func (w *deadlineWriter) FlushError() error { return w.flushErr }
+
+// brokenArchive gives n bytes, then err.
+type brokenArchive struct {
+	n   int
+	err error
+}
+
+func (r *brokenArchive) Read(p []byte) (int, error) {
+	if r.n == 0 {
+		return 0, r.err
+	}
+	k := min(r.n, len(p))
+	r.n -= k
+	return k, nil
+}
+
+// Each part of the archive goes under a fresh deadline. The last one is
+// left set, to bound the flush; net/http clears it when the handler
+// returns (TestBackupRouteLetsAStalledCallerGo in pkg/api).
+func TestSendBackupDeadlines(t *testing.T) {
+	restore := SetBackupSendIdleForTest(90 * time.Second)
+	defer func() {
+		if restore(); backupSendIdle != 2*time.Minute {
+			t.Errorf("the idle time after the test is %v, want 2m", backupSendIdle)
+		}
+	}()
+	body := bytes.Repeat([]byte("a"), 2*backupSendChunk+5)
+	w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	start := time.Now()
+	sent, err := sendBackup(w, bytes.NewReader(body))
+	if err != nil || sent != int64(len(body)) || !bytes.Equal(w.Body.Bytes(), body) {
+		t.Fatalf("sent %d of %d: %v", sent, len(body), err)
+	}
+	if len(w.deadlines) != 3 {
+		t.Fatalf("deadlines %v, want one per part", w.deadlines)
+	}
+	for _, d := range w.deadlines {
+		if d.Before(start.Add(backupSendIdle)) || d.After(time.Now().Add(backupSendIdle)) {
+			t.Errorf("deadline %v is not %v after its part began", d, backupSendIdle)
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		w        *deadlineWriter
+		r        io.Reader
+		sent     int64
+		contains string
+	}{
+		"the deadline cannot be set": {w: &deadlineWriter{deadlineErr: errors.New("conn closed")}, r: bytes.NewReader(body), contains: "conn closed"},
+		"the archive cannot be read": {w: &deadlineWriter{}, r: &brokenArchive{n: backupSendChunk + 3, err: errors.New("bad sector")}, sent: backupSendChunk + 3, contains: "bad sector"},
+		"the last bytes do not go":   {w: &deadlineWriter{flushErr: errors.New("i/o timeout")}, r: bytes.NewReader(body), sent: int64(len(body)), contains: "i/o timeout"},
+	} {
+		tc.w.ResponseRecorder = httptest.NewRecorder()
+		sent, err := sendBackup(tc.w, tc.r)
+		if err == nil || !strings.Contains(err.Error(), tc.contains) || sent != tc.sent {
+			t.Errorf("%s: sent %d, %v; want %d and %q", name, sent, err, tc.sent, tc.contains)
 		}
 	}
 }

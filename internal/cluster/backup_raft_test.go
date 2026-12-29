@@ -262,9 +262,16 @@ func TestBackupRaftRefusals(t *testing.T) {
 	if testing.Short() {
 		return
 	}
-	c, cleanup := newTestCluster(t, "srv-refuse", true, nil)
+	// The log on a disk of its own (SB_RAFT_WAL_DIR), so the copy is kept
+	// out of both live folders.
+	cfg := testClusterConfig(t, "srv-refuse", true, nil, fmt.Sprintf("http://127.0.0.1:%d", pickFreeTCPPort(t)), t.TempDir())
+	cfg.RaftWALDir = filepath.Join(t.TempDir(), "wal")
+	c, cleanup := newTestClusterFromConfig(t, cfg)
 	defer cleanup()
 	waitForLeader(t, c, 10*time.Second)
+	if !raftlogdir.HoldsLog(cfg.RaftWALDir) {
+		t.Fatalf("the log is not in %s", cfg.RaftWALDir)
+	}
 
 	c.backupMu.Lock()
 	_, err := backupRaft(c, ctx, t.TempDir())
@@ -320,6 +327,8 @@ func TestBackupRaftRefusals(t *testing.T) {
 		filepath.Join(c.cfg.RaftDataDir, "snapshots"),
 		filepath.Dir(c.cfg.RaftDataDir),
 		filepath.Join(link, "backup", "raft"),
+		filepath.Join(cfg.RaftWALDir, "backup"),
+		filepath.Dir(cfg.RaftWALDir),
 	} {
 		if _, err := backupRaft(c, ctx, dir); err == nil || !strings.Contains(err.Error(), "live Raft folder") {
 			t.Errorf("a copy at %s: %v", dir, err)
