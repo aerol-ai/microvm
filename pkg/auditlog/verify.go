@@ -39,8 +39,11 @@ const (
 	// for part of the window.
 	ResultFail Result = "FAIL"
 	// ResultIncomplete means some heads are newer than the evidence and have
-	// been waiting for it longer than the allowed lag. Never a pass: a node
-	// that stopped exporting could otherwise hide a forged newest head.
+	// been waiting for it longer than the allowed lag, or records come after
+	// the newest witnessed head of a node that stopped shipping heads. Never
+	// a pass: a node that stopped exporting could otherwise hide a forged
+	// newest head, and records added after a dead node's last head link to
+	// it but no head vouches for them.
 	ResultIncomplete Result = "INCOMPLETE"
 )
 
@@ -153,8 +156,67 @@ type NodeReport struct {
 	Imports []ImportReport `json:"imports,omitempty"`
 	// MissingImports are the Expected handoffs this node dropped.
 	MissingImports []ExpectedImport `json:"missing_imports,omitempty"`
+	// RecordsAfterNewestHead counts the records checked after the last one
+	// a witnessed head names. A head vouches for its record and every one
+	// before it, as each hashes into the next; it says nothing about the
+	// records after it. A running node ships a head every witness interval
+	// (30 s by default), so a few are normal there. Zero with NoWitness,
+	// which checks no head.
+	RecordsAfterNewestHead int64 `json:"records_after_newest_head,omitempty"`
+	// AfterNewestHeadStale: there are records after the newest head, and
+	// the witness has had no new head from the node for longer than MaxLag.
+	// The node stopped writing, or someone added the records after it did,
+	// so the verdict is INCOMPLETE. Judged by the witness's clock, never by
+	// the records' own times: whoever wrote the records chose those.
+	AfterNewestHeadStale bool `json:"records_after_newest_head_stale,omitempty"`
 
 	problems int
+	// vouched are the places (Witnessed) the witnessed heads vouch for: one
+	// range per stretch of chain the walk followed with no gap, from its
+	// first record to the last one a head names. A head says nothing about
+	// the records before a gap: nothing links them to it.
+	vouched []placeRange
+}
+
+// placeRange is the places from and through, both included.
+type placeRange struct{ from, through int64 }
+
+// Witnessed reports whether a witnessed head vouches for the record the
+// walk checked at place (1 for the first, as SearchNodeAt numbers them): a
+// head names it or a record after it, with no gap in the export between.
+// Never with NoWitness, which checks no head.
+func (r NodeReport) Witnessed(place int64) bool {
+	for _, pr := range r.vouched {
+		if place >= pr.from && place <= pr.through {
+			return true
+		}
+	}
+	return false
+}
+
+// AfterNewestHead reports whether the record at place comes after the last
+// record a witnessed head names: one of the RecordsAfterNewestHead. A
+// record no head vouches for that is not one of them sits before a gap in
+// the export.
+func (r NodeReport) AfterNewestHead(place int64) bool {
+	return place > r.newestVouched()
+}
+
+func (r NodeReport) newestVouched() int64 {
+	if len(r.vouched) == 0 {
+		return 0
+	}
+	return r.vouched[len(r.vouched)-1].through
+}
+
+// vouch notes that a witnessed head names the record at place, in the
+// stretch that starts at from.
+func (r *NodeReport) vouch(from, place int64) {
+	if n := len(r.vouched); n > 0 && r.vouched[n-1].from == from {
+		r.vouched[n-1].through = place
+		return
+	}
+	r.vouched = append(r.vouched, placeRange{from: from, through: place})
 }
 
 // VerifyNode checks one node. An error means the inputs could not be read;
@@ -164,8 +226,9 @@ func VerifyNode(ctx context.Context, in NodeInput) (NodeReport, error) {
 }
 
 // walkNode is VerifyNode with a hook: onRecord sees every record the walk
-// proved links into the chain, in chain order, exactly once.
-func walkNode(ctx context.Context, in NodeInput, onRecord func(Event)) (NodeReport, error) {
+// proved links into the chain, in chain order, exactly once, with its
+// place in the walk (1 for the first).
+func walkNode(ctx context.Context, in NodeInput, onRecord func(Event, int64)) (NodeReport, error) {
 	if in.Now.IsZero() {
 		in.Now = time.Now()
 	}
@@ -220,7 +283,17 @@ type nodeVerifier struct {
 	peakIndexed int
 
 	// onRecord, when set (SearchNode), sees each record that linked.
-	onRecord func(Event)
+	onRecord func(Event, int64)
+
+	// headHashes holds every witnessed head the input names, in or before
+	// the window and the prior one: a record whose hash is one of them is
+	// vouched for, with every record before it. newestHeadAt is the
+	// witness's time for the newest of them.
+	headHashes   map[string]bool
+	newestHeadAt time.Time
+	// stretchFrom is the place of the first record since the walk last
+	// resumed after a gap.
+	stretchFrom int64
 
 	// imports checks what moves carried onto the node.
 	imports importChecker
@@ -234,7 +307,15 @@ func newNodeVerifier(in NodeInput) *nodeVerifier {
 		positions:   map[string][]int{},
 		passed:      map[string]bool{},
 		lastReached: -1,
+		stretchFrom: 1,
 		rep:         NodeReport{NodeID: in.NodeID, WindowStart: in.Since.UTC()},
+	}
+	v.headHashes = map[string]bool{}
+	if in.Prior != nil {
+		v.noteHead(*in.Prior)
+	}
+	for _, h := range in.Heads {
+		v.noteHead(h)
 	}
 	v.expected = newExpectedChecker(in.Expected, in.Since, in.Now, in.Retention)
 	prev := ""
@@ -272,6 +353,14 @@ func newNodeVerifier(in NodeInput) *nodeVerifier {
 		v.warn("no head witnessed since %s: the node is silent; reconcile it with the node inventory", orNone(day))
 	}
 	return v
+}
+
+// noteHead adds one witnessed head to what vouches for records.
+func (v *nodeVerifier) noteHead(h WitnessedHead) {
+	v.headHashes[h.HeadHex] = true
+	if h.At.After(v.newestHeadAt) {
+		v.newestHeadAt = h.At
+	}
 }
 
 func orNone(s string) string {
@@ -342,11 +431,14 @@ func (v *nodeVerifier) feed(ev Event, where string) bool {
 		v.rep.EvidenceTo = &t
 	}
 	v.rep.RecordsChecked++
+	if v.headHashes[ev.EventHash] {
+		v.rep.vouch(v.stretchFrom, v.rep.RecordsChecked)
+	}
 	v.match(ev.EventHash)
 	v.imports.add(v, ev, where)
 	v.expected.see(ev)
 	if v.onRecord != nil {
-		v.onRecord(ev)
+		v.onRecord(ev, v.rep.RecordsChecked)
 	}
 	return true
 }
@@ -485,6 +577,7 @@ func (v *nodeVerifier) walkDay(ctx context.Context, day string) error {
 				}
 				v.imports.reset(v, "the export has a gap there")
 				v.chain = ResumeChainVerifier(r.firstPrev, false)
+				v.stretchFrom = v.rep.RecordsChecked + 1
 				next = r
 			}
 		}
@@ -864,13 +957,24 @@ func (v *nodeVerifier) finish() {
 			v.fail("witnessed head %s is not in the evidence, which runs to %s: a forged head, or records missing from the export and the local log", headLabel(h), v.evidenceEnd.UTC().Format(time.RFC3339))
 		}
 	}
+	if !v.in.NoWitness {
+		v.rep.RecordsAfterNewestHead = v.rep.RecordsChecked - v.rep.newestVouched()
+		// A running node ships a new head within one witness interval of
+		// a record, so records after its newest head soon have one. A node
+		// with no new head for MaxLag stopped: records after its last head
+		// link to it, but anyone who can write the export could have added
+		// them.
+		if v.rep.RecordsAfterNewestHead > 0 && (v.newestHeadAt.IsZero() || v.in.Now.Sub(v.newestHeadAt) > v.in.MaxLag) {
+			v.rep.AfterNewestHeadStale = true
+		}
+	}
 	switch {
 	case v.rep.problems > 0:
 		v.rep.Result = ResultFail
 		if extra := v.rep.problems - len(v.rep.Problems); extra > 0 {
 			v.rep.Problems = append(v.rep.Problems, fmt.Sprintf("... and %d more problems", extra))
 		}
-	case hasStale(v.rep.Pending):
+	case hasStale(v.rep.Pending), v.rep.AfterNewestHeadStale:
 		v.rep.Result = ResultIncomplete
 	default:
 		v.rep.Result = ResultPass

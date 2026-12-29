@@ -147,6 +147,16 @@ failed) and not made; --include-failed-nodes makes them too. An
 INCOMPLETE export may miss some revokes: what it found is made, and the
 last line says so.
 
+What --witness covers: a witnessed head vouches for its record and every
+record before it. The records after a node's newest witnessed head link
+to it, but no head vouches for them: anyone who can write the export
+could have added them. Their revokes are listed as skipped (after the
+node's newest witnessed head; not covered by the witness) and not made.
+A running node ships a head every 30 s, so a run a minute later makes
+them. A node that stopped never does: its last up to 30 s of records
+stay listed, and a person decides. --include-unwitnessed-tail makes them
+too, at a terminal only, and never with --yes.
+
 Running it twice is safe. A token or join token that is gone already
 counts as revoked (already_gone). A node the restored cluster has no
 record of (it joined after the backup) is denied too, by the forced
@@ -165,6 +175,9 @@ Flags:
                            (needed to revoke)
   --no-witness             revoke without a witness: at a terminal only, never with --yes
   --include-failed-nodes   also make the revokes of nodes that failed the check
+  --include-unwitnessed-tail
+                           also make the revokes after a node's newest witnessed head:
+                           at a terminal only, never with --yes
   --node ID                read only this node's records (repeat)
   --dry-run                list what would be revoked, and change nothing
   --yes                    do not ask first (needed when stdin is not a terminal)
@@ -174,7 +187,8 @@ Flags:
 
 Exit status: 0 when every revoke went through and the export checked out;
 1 when a revoke failed or the export failed its check; 2 for a usage
-error; 3 when the export is incomplete.
+error; 3 when the export is incomplete, or a revoke was skipped because no
+witnessed head vouches for it.
 
 Examples:
   aerolvm reapply-revocations --since 2026-12-28T02:00:00Z --export s3://acme-audit/aerolvm --witness s3://acme-witness/witness/ --dry-run
@@ -210,6 +224,11 @@ type revocation struct {
 	Error   string    `json:"error,omitempty"`
 	// path is the call that makes the revoke again.
 	path string
+	// place is the record's place in its node's walk, for the report's
+	// Witnessed. skip is why it may not be made (one of the details
+	// below), or "".
+	place int64
+	skip  string
 }
 
 // The outcomes of re-applying one revoke.
@@ -218,13 +237,27 @@ const (
 	revocationAlreadyGone = "already_gone"
 	revocationNotDenied   = "not_denied"
 	revocationFailed      = "failed"
-	// revocationSkipped is a revoke only a node that failed the check
-	// recorded: not made, unless --include-failed-nodes.
+	// revocationSkipped is a revoke no record the check vouches for holds:
+	// not made. Its error says why.
 	revocationSkipped = "skipped"
 )
 
-// skippedDetail is why a revoke was not made.
-const skippedDetail = "export check failed"
+// Why a revoke was skipped.
+const (
+	// skippedDetail: only nodes that failed the check recorded it (made
+	// with --include-failed-nodes).
+	skippedDetail = "export check failed"
+	// tailDetail: its record comes after its node's newest witnessed head.
+	// It links to that head, but no head vouches for it, so anyone who can
+	// write the export could have added it after the node stopped. A
+	// running node's next head covers it within a witness interval; a
+	// stopped node's never does, and a person decides (made with
+	// --include-unwitnessed-tail, at a terminal).
+	tailDetail = "after the node's newest witnessed head; not covered by the witness"
+	// gapDetail: its record sits before a gap in its node's export, so no
+	// head after the gap links to it. Never made: check it by hand.
+	gapDetail = "before a gap in the node's export; not covered by the witness"
+)
 
 // notDeniedDetail is why a forced node delete that answers 404 is not done.
 // A token or join token the restored records do not hold is refused
@@ -284,6 +317,13 @@ type reapplyFlags struct {
 	// check too. A FAIL may mean records were changed or added, not only
 	// lost, so by default they are only listed.
 	includeFailed bool
+	// includeTail acts on the revokes after a node's newest witnessed head
+	// too. They link to that head, but no head vouches for them: the
+	// witness cannot tell a dead node's last records from ones added after
+	// it died. So a person must read the list and answer, as with
+	// --no-witness, and it never goes with --yes. Record times are no
+	// help: whoever wrote the records chose them.
+	includeTail bool
 }
 
 // check refuses the flags that would let records nobody can vouch for
@@ -292,10 +332,16 @@ func (f reapplyFlags) check(witnessed bool) error {
 	switch {
 	case f.noWitness && witnessed:
 		return errors.New("--witness and --no-witness do not go together")
+	case f.includeTail && f.noWitness:
+		return errors.New("--include-unwitnessed-tail does not go with --no-witness: the tail is the records after a node's newest witnessed head, and --no-witness checks no head")
+	case f.includeTail && !witnessed:
+		return errors.New("--include-unwitnessed-tail needs --witness: the tail is the records after a node's newest witnessed head")
 	case f.dryRun:
 		return nil
 	case f.noWitness && f.yes:
 		return errors.New("--no-witness does not go with --yes: without a witness, a forged export passes the check, so a person must read the list and answer")
+	case f.includeTail && f.yes:
+		return errors.New("--include-unwitnessed-tail does not go with --yes: no witnessed head vouches for those records, so an export someone wrote could have added them. A person must read the list and answer")
 	case !witnessed && !f.noWitness:
 		return errors.New("a run that revokes needs --witness: without it, an export someone wrote passes the check. Use --dry-run to only list, or --no-witness at a terminal to be asked")
 	}
@@ -311,6 +357,7 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 	fs.BoolVar(&fl.yes, "yes", false, "")
 	fs.BoolVar(&fl.noWitness, "no-witness", false, "")
 	fs.BoolVar(&fl.includeFailed, "include-failed-nodes", false, "")
+	fs.BoolVar(&fl.includeTail, "include-unwitnessed-tail", false, "")
 	pos, _, err := parseArgs(fs, args)
 	if err != nil {
 		return a.flagError(c, verbName, err)
@@ -328,11 +375,12 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 	}
 	opts.filter = auditlog.SearchFilter{Kind: auditlog.KindAPI, Result: auditlog.APIResultOK, Since: opts.since}
 	var found []revocation
-	opts.keep = func(nodeID string, ev auditlog.Event) bool {
+	opts.keep = func(nodeID string, ev auditlog.Event, place int64) bool {
 		if rev, ok := revocationOf(ev); ok {
-			// The node whose chain it linked into: its verdict is the
-			// record's, whatever node the record names.
-			rev.NodeID = nodeID
+			// The node whose chain it linked into: its verdict and its
+			// witnessed heads are the record's, whatever node the record
+			// names.
+			rev.NodeID, rev.place = nodeID, place
 			found = append(found, rev)
 		}
 		return false // kept here, not in the report
@@ -343,17 +391,22 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 	if err != nil {
 		return a.fail(c, err, auditErrorExit(received))
 	}
-	revs := pickRevocations(found, failedNodes(report.Nodes), fl.includeFailed)
+	markSkips(found, report.Nodes, report.Witnessed, fl)
+	revs := pickRevocations(found)
 	out := reapplyReport{Result: report.Result, Since: opts.since.UTC(), Witnessed: report.Witnessed, DryRun: fl.dryRun, Revocations: revs}
 	if out.Revocations == nil {
 		out.Revocations = []revocation{}
 	}
-	toDo, skipped := 0, 0
+	toDo := 0
+	var skips skipCounts
 	for _, rev := range revs {
-		if rev.Outcome == revocationSkipped {
-			skipped++
-		} else {
+		switch {
+		case rev.Outcome != revocationSkipped:
 			toDo++
+		case rev.Error == skippedDetail:
+			skips.failed++
+		default:
+			skips.unwitnessed++
 		}
 	}
 	if !c.json {
@@ -364,11 +417,11 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 		if c.json {
 			a.printJSON(out)
 		} else {
-			printReapplyVerdict(a.stdout, report.Result, skipped)
+			printReapplyVerdict(a.stdout, report.Result, skips)
 		}
-		return auditResultExit(report.Result)
+		return reapplyExit(report.Result, skips)
 	}
-	a.warnReapply(report.Result, report.Witnessed, skipped, fl.includeFailed)
+	a.warnReapply(report.Result, report.Witnessed, skips, fl)
 	if code, ok := a.confirmReapply(c, toDo, fl); !ok {
 		return code
 	}
@@ -396,37 +449,65 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 		a.printJSON(out)
 	} else {
 		printReapplied(a.stdout, revs, failed)
-		printReapplyVerdict(a.stdout, report.Result, skipped)
+		printReapplyVerdict(a.stdout, report.Result, skips)
 	}
 	if failed {
 		return exitError
 	}
-	return auditResultExit(report.Result)
+	return reapplyExit(report.Result, skips)
 }
 
-// failedNodes is the nodes whose records failed the check.
-func failedNodes(nodes []auditlog.NodeReport) map[string]bool {
-	failed := map[string]bool{}
+// skipCounts is how many revokes were skipped: only nodes that failed the
+// check recorded them, or no witnessed head vouches for their records.
+type skipCounts struct{ failed, unwitnessed int }
+
+// reapplyExit is the export's exit status, and 3 (incomplete) when a
+// revoke was skipped for want of a witnessed head on an export that
+// checked out: a script must not read the run as done.
+func reapplyExit(result auditlog.Result, skips skipCounts) int {
+	if result == auditlog.ResultPass && skips.unwitnessed > 0 {
+		return exitIncomplete
+	}
+	return auditResultExit(result)
+}
+
+// markSkips sets why each revoke found may not be made. Its node failed
+// the check (made with --include-failed-nodes): SearchNode's FAIL says its
+// matches are not evidence. Or, with a witness, no witnessed head vouches
+// for its record: one after its node's newest head (made with
+// --include-unwitnessed-tail), or one before a gap in the export (never
+// made). The node is the one whose chain the record linked into.
+func markSkips(found []revocation, nodes []auditlog.NodeReport, witnessed bool, fl reapplyFlags) {
+	reports := make(map[string]auditlog.NodeReport, len(nodes))
 	for _, n := range nodes {
-		if n.Result == auditlog.ResultFail {
-			failed[n.NodeID] = true
+		reports[n.NodeID] = n
+	}
+	for i := range found {
+		rev := &found[i]
+		n := reports[rev.NodeID]
+		switch {
+		case n.Result == auditlog.ResultFail && !fl.includeFailed:
+			rev.skip = skippedDetail
+		case !witnessed || n.Witnessed(rev.place):
+		case !n.AfterNewestHead(rev.place):
+			rev.skip = gapDetail
+		case !fl.includeTail:
+			rev.skip = tailDetail
 		}
 	}
-	return failed
 }
 
 // pickRevocations orders the revokes found by time and keeps the first of
 // each kind and id: a later one is a revoke made again (by an earlier run,
-// or by hand). A revoke from a node that failed the check is skipped, as
-// SearchNode's FAIL says its matches are not evidence, unless
-// includeFailed. One a node that checked out also recorded is used from
-// that node, and not listed as skipped.
-func pickRevocations(found []revocation, failed map[string]bool, includeFailed bool) []revocation {
+// or by hand). One markSkips skipped is listed as skipped, once, and only
+// when no record that may be used holds the same revoke: one another
+// record vouches for is used from there.
+func pickRevocations(found []revocation) []revocation {
 	sort.SliceStable(found, func(i, j int) bool { return found[i].Time.Before(found[j].Time) })
 	use := map[string]bool{}
 	var revs []revocation
 	for _, rev := range found {
-		if key := rev.Kind + "/" + rev.ID; !use[key] && (includeFailed || !failed[rev.NodeID]) {
+		if key := rev.Kind + "/" + rev.ID; !use[key] && rev.skip == "" {
 			use[key] = true
 			revs = append(revs, rev)
 		}
@@ -435,7 +516,7 @@ func pickRevocations(found []revocation, failed map[string]bool, includeFailed b
 	for _, rev := range found {
 		if key := rev.Kind + "/" + rev.ID; !use[key] && !skip[key] {
 			skip[key] = true
-			rev.Outcome, rev.Error = revocationSkipped, skippedDetail
+			rev.Outcome, rev.Error = revocationSkipped, rev.skip
 			revs = append(revs, rev)
 		}
 	}
@@ -445,23 +526,29 @@ func pickRevocations(found []revocation, failed map[string]bool, includeFailed b
 
 // warnReapply says, before any revoke and whether or not it asks, what the
 // check could not vouch for.
-func (a *app) warnReapply(result auditlog.Result, witnessed bool, skipped int, includeFailed bool) {
+func (a *app) warnReapply(result auditlog.Result, witnessed bool, skips skipCounts, fl reapplyFlags) {
 	if !witnessed {
 		fmt.Fprintln(a.stderr, "No witness was checked (--no-witness): an export someone wrote passes the check. Read the list above before you answer.")
 	}
 	switch {
-	case result == auditlog.ResultFail && includeFailed:
+	case result == auditlog.ResultFail && fl.includeFailed:
 		fmt.Fprintln(a.stderr, "The export FAILED its check: records may have been changed or added, not only lost. --include-failed-nodes: the revokes from the nodes that failed are in this list.")
 	case result == auditlog.ResultFail:
-		fmt.Fprintf(a.stderr, "The export FAILED its check: records may have been changed or added, not only lost. The %d revoke(s) from the nodes that failed are skipped.\n", skipped)
+		fmt.Fprintf(a.stderr, "The export FAILED its check: records may have been changed or added, not only lost. The %d revoke(s) from the nodes that failed are skipped.\n", skips.failed)
 	case result != auditlog.ResultPass:
 		fmt.Fprintf(a.stderr, "The export did not check out (%s): this list may miss some revokes.\n", result)
+	}
+	switch {
+	case fl.includeTail:
+		fmt.Fprintln(a.stderr, "--include-unwitnessed-tail: the revokes after a node's newest witnessed head are in this list. No witnessed head vouches for them: an export someone wrote could have added them. Read them before you answer.")
+	case skips.unwitnessed > 0:
+		fmt.Fprintf(a.stderr, "%d revoke(s) no witnessed head vouches for are skipped (listed above).\n", skips.unwitnessed)
 	}
 }
 
 // confirmReapply asks before the revokes: at a terminal it waits for a
 // yes; anywhere else it needs --yes (the CLI never waits on a pipe), which
-// --no-witness never takes.
+// --no-witness and --include-unwitnessed-tail never take.
 func (a *app) confirmReapply(c *commonFlags, n int, fl reapplyFlags) (int, bool) {
 	if fl.yes {
 		return exitOK, true
@@ -469,6 +556,9 @@ func (a *app) confirmReapply(c *commonFlags, n int, fl reapplyFlags) (int, bool)
 	const verbName = "reapply-revocations"
 	if !a.stdinIsTTY && fl.noWitness {
 		return a.usageError(c, verbName, "nothing changed: --no-witness needs a terminal, where a person reads the list and answers. To run from a script, give --witness and --yes"), false
+	}
+	if !a.stdinIsTTY && fl.includeTail {
+		return a.usageError(c, verbName, "nothing changed: --include-unwitnessed-tail needs a terminal, where a person reads the list and answers"), false
 	}
 	if !a.stdinIsTTY {
 		return a.usageError(c, verbName, "nothing changed: stdin is not a terminal, so there is no one to ask. Run again with --yes"), false
@@ -490,11 +580,12 @@ func printRevocations(w io.Writer, r reapplyReport) {
 		fmt.Fprintf(w, "No API token, node or join token was revoked since %s, by the export: nothing to re-apply.\n", since)
 		return
 	}
-	var use, skipped [][]string
+	var use [][]string
+	skipped := map[string][][]string{}
 	for _, rev := range r.Revocations {
 		row := []string{rev.Time.Format(time.RFC3339), rev.Kind, rev.ID, orDash(rev.Caller), rev.NodeID}
 		if rev.Outcome == revocationSkipped {
-			skipped = append(skipped, row)
+			skipped[rev.Error] = append(skipped[rev.Error], row)
 		} else {
 			use = append(use, row)
 		}
@@ -504,9 +595,15 @@ func printRevocations(w io.Writer, r reapplyReport) {
 		fmt.Fprintf(w, "Revoked since %s, by the export:\n", since)
 		table(w, head, use)
 	}
-	if len(skipped) > 0 {
-		fmt.Fprintln(w, "Skipped (export check failed): their node's records failed the check, so they may have been changed or added. --include-failed-nodes acts on them too:")
-		table(w, head, skipped)
+	for _, g := range []struct{ detail, why string }{
+		{skippedDetail, "their node's records failed the check, so they may have been changed or added. --include-failed-nodes acts on them too"},
+		{tailDetail, "they link to their node's newest witnessed head, but no head vouches for them. A running node's next head covers them in a minute: run this again then. If the node stopped, a person decides: --include-unwitnessed-tail acts on them too, at a terminal"},
+		{gapDetail, "no witnessed head links to them. Check each one by hand"},
+	} {
+		if rows := skipped[g.detail]; len(rows) > 0 {
+			fmt.Fprintf(w, "Skipped (%s): %s:\n", g.detail, g.why)
+			table(w, head, rows)
+		}
 	}
 	if r.DryRun {
 		fmt.Fprintln(w, "--dry-run: nothing was changed.")
@@ -531,17 +628,19 @@ func printReapplied(w io.Writer, revs []revocation, failed bool) {
 }
 
 // printReapplyVerdict ends the output with the export's verdict when it is
-// not PASS, so the last line never reads as a clean run.
-func printReapplyVerdict(w io.Writer, result auditlog.Result, skipped int) {
-	switch result {
-	case auditlog.ResultPass:
-	case auditlog.ResultFail:
-		if skipped > 0 {
-			fmt.Fprintf(w, "The export FAILED its check: %d revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n", skipped)
-			return
-		}
+// not PASS, or with the revokes no witnessed head vouches for, so the last
+// line never reads as a clean run.
+func printReapplyVerdict(w io.Writer, result auditlog.Result, skips skipCounts) {
+	switch {
+	case result == auditlog.ResultFail && skips.failed+skips.unwitnessed > 0:
+		fmt.Fprintf(w, "The export FAILED its check: %d revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n", skips.failed+skips.unwitnessed)
+	case result == auditlog.ResultFail:
 		fmt.Fprintln(w, "The export FAILED its check: records may have been changed or added. Find out why (aerolvm audit verify).")
-	default:
+	case skips.unwitnessed > 0 && result == auditlog.ResultPass:
+		fmt.Fprintf(w, "%d revoke(s) were skipped: no witnessed head vouches for them yet. Run this again in a minute, when their node's next head covers them.\n", skips.unwitnessed)
+	case skips.unwitnessed > 0:
+		fmt.Fprintf(w, "The export is %s: %d revoke(s) were skipped, as no witnessed head vouches for them. If their node stopped, a person decides: check each one, then run this again at a terminal with --include-unwitnessed-tail.\n", result, skips.unwitnessed)
+	case result != auditlog.ResultPass:
 		fmt.Fprintf(w, "The export is %s: some revokes may be missing. Run this again when the export has caught up.\n", result)
 	}
 }

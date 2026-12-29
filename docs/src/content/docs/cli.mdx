@@ -416,6 +416,8 @@ A restore also brings back what was revoked after the backup: API tokens, delete
 
 `--since` is the time the backup was taken. `--export-dir <dir>` reads a copy of the export in a folder. `--witness` is your audit witness bucket. A run that revokes needs it: without it, an export someone wrote passes the check. The command uses only records that check out, as `aerolvm audit search` does. It asks before it changes anything; `--yes` skips the question. A node is deleted again with `--force`. A node the restored cluster has no record of (it joined after the backup) is denied too. If a server runs an older build, that delete denies nothing: the line says `not_denied`, and the runbook says what to do. Running it twice is safe. If a node's records fail the check, they may have been changed or added, so its revokes are listed as `skipped` and not made; `--include-failed-nodes` makes them too. With no witness bucket, `--no-witness` runs at a terminal only, and never with `--yes`. Both need an admin. The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/backup-restore.md#after-a-control-cell-restore-re-apply-revocations) has the whole procedure.
 
+What `--witness` covers: a witnessed fingerprint vouches for its record and every record before it. The records after a server's newest fingerprint link to it, but nothing vouches for them: anyone who can write the export could have added them. The command never acts on those. It lists them as `skipped` and exits `3`. A running server stores a new fingerprint every 30 seconds, so run the command again a minute later and it makes them. A server that stopped never stores another one: up to its last 30 seconds of records stay listed, and a person decides on each. Revoke them by hand, or run the command at a terminal with `--include-unwitnessed-tail`, which makes them too. That flag never goes with `--yes` or `--no-witness`.
+
 ### Add a node
 
 ```bash
@@ -766,9 +768,11 @@ This is for servers in [enterprise mode](/enterprise/enterprise-mode/). Each ser
 |---|---|---|
 | PASS | `0` | Every fingerprint in the window links to the records. |
 | FAIL | `1` | A fingerprint does not link: a rewritten history, a rollback, or missing records. Also used when the check cannot run. |
-| INCOMPLETE | `3` | Nothing contradicts the witness, but some fingerprints have waited longer than `--max-lag` for their records. The export is behind. Never read this as PASS. |
+| INCOMPLETE | `3` | Nothing contradicts the witness, but some fingerprints have waited longer than `--max-lag` for their records, so the export is behind. Or a server has records after its newest fingerprint and has stored no new one for longer than `--max-lag`: it stopped, and nothing vouches for those records. Never read this as PASS. |
 
 Each server writes up to one export batch a second, so a busy day can hold tens of thousands of them. The check reads every batch of every day it covers, starting the day before `--since`, so a short window still reads one or two full days. Downloads overlap (`--fetch-concurrency`), wait in a temporary folder, and the folder is removed when the check ends, also when you press Ctrl-C. Ctrl-C exits with `130`.
+
+A fingerprint vouches for its record and every record before it. A running server stores one every 30 seconds, so its newest records are not covered yet. The check prints an `after the newest witnessed head:` line with how many records that is. While the server keeps storing fingerprints, the result can still be PASS. Once it has stored none for longer than `--max-lag`, the result is INCOMPLETE.
 
 Keep exported records at least as long as your `--since` window, or the result is FAIL. [Check the whole history](/enterprise/enterprise-mode/#check-the-whole-history) explains how to pick the window.
 

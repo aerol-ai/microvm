@@ -614,6 +614,25 @@ As soon as the restored cell has a leader:
    caught up yet: the command makes what it found, and its last line
    says some revokes may be missing. Wait a few minutes and run it again.
 
+   What `--witness` covers: each witnessed head vouches for its record
+   and every record before it in that node's chain. The records after a
+   node's newest witnessed head link to it, but no head vouches for
+   them, so anyone who can write the export could have added them. The
+   command never acts on those. It lists them as `skipped (after the
+   node's newest witnessed head; not covered by the witness)` and exits
+   3. A running node ships a new head every 30 seconds, so run the
+   command again a minute later and it makes them. A node that stopped
+   (it died, or it was shut down for the restore) never ships another
+   head: up to its last 30 seconds of records stay listed, its verdict
+   is `INCOMPLETE`, and a person decides on each one. Check each with
+   the person who made it. Then revoke it by hand with the table's
+   commands, or run the command at a terminal with
+   `--include-unwitnessed-tail`, which makes them too. That flag never
+   goes with `--yes` or `--no-witness`. A line that says `skipped
+   (before a gap in the node's export; not covered by the witness)` is
+   in a node whose export lost records: no head links to it, so check
+   it by hand.
+
    With no witness bucket, `--no-witness` takes the place of `--witness`.
    It runs at a terminal only: it asks, and never goes with `--yes`.
    Read each line before you answer: a node that rewrote its whole

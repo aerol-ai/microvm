@@ -81,12 +81,16 @@ func apiRecord(at time.Time, method, route, target string, status int, caller st
 }
 
 // writeNodeExport writes one node's chain as one batch of the export,
-// laid out as the S3 exporter writes it. Every record is on one day.
+// laid out as the S3 exporter writes it. Every record is on one day. A
+// record names node unless it already names another.
 func writeNodeExport(t *testing.T, root, node string, evs []auditlog.Event) {
 	t.Helper()
 	prev := auditlog.GenesisPrevHash
 	for i := range evs {
-		evs[i].NodeID, evs[i].Actor = node, node
+		if evs[i].NodeID == "" {
+			evs[i].NodeID = node
+		}
+		evs[i].Actor = node
 		evs[i].EventID = node + "-" + evs[i].Time.Format("150405")
 		auditlog.LinkEvent(prev, &evs[i])
 		prev = evs[i].EventHash
@@ -459,22 +463,53 @@ func TestReapplyRevocationsNeedsAWitness(t *testing.T) {
 }
 
 // TestPickRevocations: the first revoke of each kind and id is used, from
-// a node that checked out when one recorded it; one only failed nodes
-// recorded is skipped once.
+// a record that may be used when one holds it; one only skipped records
+// hold is listed once, with why.
 func TestPickRevocations(t *testing.T) {
 	at := time.Date(2026, 11, 20, 3, 0, 0, 0, time.UTC)
-	rev := func(m int, id, node string) revocation {
-		return revocation{Kind: "token", ID: id, Time: at.Add(time.Duration(m) * time.Minute), NodeID: node}
+	rev := func(m int, id, node, skip string) revocation {
+		return revocation{Kind: "token", ID: id, Time: at.Add(time.Duration(m) * time.Minute), NodeID: node, skip: skip}
 	}
-	found := []revocation{rev(5, "tok_b", "bad"), rev(1, "tok_a", "bad"), rev(3, "tok_a", "good"), rev(4, "tok_a", "good"), rev(6, "tok_b", "bad")}
-	got := pickRevocations(found, map[string]bool{"bad": true}, false)
-	if len(got) != 2 || got[0].ID != "tok_a" || got[0].NodeID != "good" || !got[0].Time.Equal(at.Add(3*time.Minute)) || got[0].Outcome != "" ||
-		got[1].ID != "tok_b" || got[1].Outcome != revocationSkipped || got[1].Error != skippedDetail || !got[1].Time.Equal(at.Add(5*time.Minute)) {
+	found := []revocation{rev(5, "tok_b", "bad", skippedDetail), rev(1, "tok_a", "bad", skippedDetail), rev(3, "tok_a", "good", ""),
+		rev(4, "tok_a", "good", ""), rev(6, "tok_b", "bad", skippedDetail), rev(7, "tok_c", "dead", tailDetail), rev(8, "tok_c", "dead", tailDetail)}
+	got := pickRevocations(found)
+	if len(got) != 3 || got[0].ID != "tok_a" || got[0].NodeID != "good" || !got[0].Time.Equal(at.Add(3*time.Minute)) || got[0].Outcome != "" ||
+		got[1].ID != "tok_b" || got[1].Outcome != revocationSkipped || got[1].Error != skippedDetail || !got[1].Time.Equal(at.Add(5*time.Minute)) ||
+		got[2].ID != "tok_c" || got[2].Outcome != revocationSkipped || got[2].Error != tailDetail || !got[2].Time.Equal(at.Add(7*time.Minute)) {
 		t.Fatalf("picked %+v", got)
 	}
-	got = pickRevocations(found, map[string]bool{"bad": true}, true)
-	if len(got) != 2 || got[0].NodeID != "bad" || got[1].Outcome != "" {
-		t.Fatalf("with failed nodes %+v", got)
+}
+
+// TestMarkSkips: why each revoke may not be made. A FAIL node's revokes
+// are skipped unless --include-failed-nodes. With a witness, a record no
+// head vouches for is skipped too, and --include-unwitnessed-tail lets it
+// through; with no witness nothing is skipped for that. A record the
+// report does not name a node for counts as no node's: skipped.
+func TestMarkSkips(t *testing.T) {
+	nodes := []auditlog.NodeReport{{NodeID: "bad", Result: auditlog.ResultFail}, {NodeID: "good", Result: auditlog.ResultPass}}
+	for _, tc := range []struct {
+		name      string
+		node      string
+		witnessed bool
+		fl        reapplyFlags
+		want      string
+	}{
+		{"failed node", "bad", false, reapplyFlags{}, skippedDetail},
+		{"failed node, included", "bad", false, reapplyFlags{includeFailed: true}, ""},
+		{"good node, no witness", "good", false, reapplyFlags{}, ""},
+		// The reports here hold no witnessed head, so every record is after
+		// the newest one.
+		{"good node, no head vouches", "good", true, reapplyFlags{}, tailDetail},
+		{"good node, tail included", "good", true, reapplyFlags{includeTail: true}, ""},
+		{"failed node included, no head vouches", "bad", true, reapplyFlags{includeFailed: true}, tailDetail},
+		{"failed node, no head vouches", "bad", true, reapplyFlags{includeTail: true}, skippedDetail},
+		{"a node with no report", "gone", true, reapplyFlags{}, tailDetail},
+	} {
+		found := []revocation{{Kind: "token", ID: "tok_a", NodeID: tc.node, place: 3}}
+		markSkips(found, nodes, tc.witnessed, tc.fl)
+		if found[0].skip != tc.want {
+			t.Errorf("%s: skip %q, want %q", tc.name, found[0].skip, tc.want)
+		}
 	}
 }
 
@@ -614,22 +649,31 @@ func collapseSpaces(s string) string {
 func TestReapplyVerdictLines(t *testing.T) {
 	for _, tc := range []struct {
 		result  auditlog.Result
-		skipped int
+		skipped skipCounts
 		want    string
+		exit    int
 	}{
-		{auditlog.ResultPass, 0, ""},
-		{auditlog.ResultFail, 2, "The export FAILED its check: 2 revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n"},
-		{auditlog.ResultFail, 0, "The export FAILED its check: records may have been changed or added. Find out why (aerolvm audit verify).\n"},
-		{auditlog.ResultIncomplete, 0, "The export is INCOMPLETE: some revokes may be missing. Run this again when the export has caught up.\n"},
+		{auditlog.ResultPass, skipCounts{}, "", exitOK},
+		{auditlog.ResultFail, skipCounts{failed: 2}, "The export FAILED its check: 2 revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n", exitError},
+		{auditlog.ResultFail, skipCounts{failed: 1, unwitnessed: 2}, "The export FAILED its check: 3 revoke(s) were skipped. Find out why (aerolvm audit verify) before you act on them.\n", exitError},
+		{auditlog.ResultFail, skipCounts{}, "The export FAILED its check: records may have been changed or added. Find out why (aerolvm audit verify).\n", exitError},
+		{auditlog.ResultIncomplete, skipCounts{}, "The export is INCOMPLETE: some revokes may be missing. Run this again when the export has caught up.\n", exitIncomplete},
+		// A running node's next head covers its newest records. Until then
+		// the run is not done, so it never exits 0.
+		{auditlog.ResultPass, skipCounts{unwitnessed: 2}, "2 revoke(s) were skipped: no witnessed head vouches for them yet. Run this again in a minute, when their node's next head covers them.\n", exitIncomplete},
+		{auditlog.ResultIncomplete, skipCounts{unwitnessed: 1}, "The export is INCOMPLETE: 1 revoke(s) were skipped, as no witnessed head vouches for them. If their node stopped, a person decides: check each one, then run this again at a terminal with --include-unwitnessed-tail.\n", exitIncomplete},
 	} {
 		var b bytes.Buffer
 		printReapplyVerdict(&b, tc.result, tc.skipped)
 		if b.String() != tc.want {
-			t.Errorf("%s, %d skipped: %q, want %q", tc.result, tc.skipped, b.String(), tc.want)
+			t.Errorf("%s, %+v skipped: %q, want %q", tc.result, tc.skipped, b.String(), tc.want)
+		}
+		if got := reapplyExit(tc.result, tc.skipped); got != tc.exit {
+			t.Errorf("%s, %+v skipped: exit %d, want %d", tc.result, tc.skipped, got, tc.exit)
 		}
 	}
 	h := newHarness(t)
-	h.app.warnReapply(auditlog.ResultIncomplete, true, 0, false)
+	h.app.warnReapply(auditlog.ResultIncomplete, true, skipCounts{}, reapplyFlags{})
 	if got := h.stderr.String(); got != "The export did not check out (INCOMPLETE): this list may miss some revokes.\n" {
 		t.Fatalf("INCOMPLETE warning %q", got)
 	}

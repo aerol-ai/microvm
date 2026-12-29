@@ -42,7 +42,9 @@ type auditSearchOptions struct {
 	// found, so a caller that wants a few routes does not hold every record.
 	// nodeID is the node whose chain the record linked into: the one whose
 	// verdict the record carries, whatever node the record itself names.
-	keep func(nodeID string, ev auditlog.Event) bool
+	// place is the record's place in that node's walk: its report's
+	// Witnessed(place) says whether a witnessed head vouches for it.
+	keep func(nodeID string, ev auditlog.Event, place int64) bool
 }
 
 // auditSearchMatch is one printed record and the node whose log holds it.
@@ -260,8 +262,8 @@ func searchAudit(ctx context.Context, opts auditSearchOptions, now time.Time, ou
 		if err != nil {
 			return report, fmt.Errorf("node %s: %w", id, err)
 		}
-		rep, err := auditlog.SearchNode(ctx, in, opts.filter, func(ev auditlog.Event) {
-			if opts.keep != nil && !opts.keep(id, ev) {
+		rep, err := auditlog.SearchNodeAt(ctx, in, opts.filter, func(ev auditlog.Event, place int64) {
+			if opts.keep != nil && !opts.keep(id, ev, place) {
 				return
 			}
 			if copies.seen(ev) {
