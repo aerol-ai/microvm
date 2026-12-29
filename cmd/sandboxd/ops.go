@@ -284,6 +284,7 @@ func runRecoverQuorumCLI(args []string, stdout, stderr io.Writer) int {
 // opsCommands maps each subcommand to its runner, for main.
 var opsCommands = map[string]func(args []string, stdout, stderr io.Writer) int{
 	backupSubcommand:        runBackupCLI,
+	backupPushSubcommand:    runBackupPushCLI,
 	restoreSubcommand:       runRestoreCLI,
 	recoverQuorumSubcommand: runRecoverQuorumCLI,
 }
