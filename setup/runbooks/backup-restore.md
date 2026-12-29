@@ -510,9 +510,13 @@ then opens the log in its own volume.
 ## After a Control Cell Restore: Re-apply Revocations
 
 **Before the restore**, read the part on sandboxes made after the backup,
-at the end of this section. Within minutes of the restore, workers destroy
-the ones older than about an hour, and the one setting that keeps them
-must change first.
+at the end of this section. When the restore gives the cell a new
+generation id, workers hold those sandboxes for a person to decide. When
+it gives none, or on a worker that runs a build from before cell
+generation ids, workers destroy the ones older than about an hour within
+minutes of the restore, and the one setting that keeps them must change
+first.
+
 
 A backup holds the cluster's records as they were when it was taken. So a
 restore brings back what was revoked after that:
@@ -668,10 +672,25 @@ servers is Aerol's, made with a fleet ticket, and Aerol makes it again as
 part of the restore. If the export holds one, the re-apply command
 reports it as failed (`403`, `server_node`) and goes on with the others.
 
-Sandboxes made after the backup are not in the restored cell. Each
-worker checks its sandboxes against the cell every
-`SB_RECONCILE_INTERVAL` (5 minutes by default), restart or not. So within
-minutes of the restore, for each sandbox the cell has no placement for:
+Sandboxes made after the backup are not in the restored cell.
+
+**When the restore gives the cell a new generation id** (every
+`sandboxd restore --bootstrap` and `recover-quorum` does), each worker
+holds every sandbox it runs. Nothing starts, stops, moves or deletes a
+held sandbox on the cell's word, and it keeps running. Most holds end by
+themselves within minutes, when the worker proves that nothing changed
+since the backup. The rest wait for a person: after an hour the
+`SandboxdRestoreHoldsWaiting` alert fires, and you decide on each one with
+`aerolvm unplaced list`, then `keep` or `delete`
+([Restore holds waiting](cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting)).
+There is nothing to change before the restore.
+
+**When the restore gives no new id**, or on a worker that runs a build
+from before cell generation ids, the old rule applies. Each worker checks
+its sandboxes against the cell every `SB_RECONCILE_INTERVAL` (5 minutes by
+default), restart or not. So within minutes of the restore, for each
+sandbox the cell has no placement for:
+
 
 - Younger than `SB_AUDIT_DELETED_GRACE` (1 hour by default) less
   1 minute: the worker places it again, and it keeps working.
