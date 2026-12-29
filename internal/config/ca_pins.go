@@ -133,3 +133,51 @@ func (cfg *Config) loadCAPinsConfig() error {
 	}
 	return nil
 }
+
+// RemoteNeedsRolePinsMessage is why a remote gateway or worker with no
+// role pins does not start. The chart and the operator refuse the same
+// setting in the same words (charts/aerolvm/templates/cluster.yaml,
+// operator rolepins.go checkRemotePins).
+const RemoteNeedsRolePinsMessage = "SB_CLUSTER_ORCHESTRATOR=remote needs SB_CLUSTER_EXTERNAL_CA=true and SB_CLUSTER_CA_PINS_FILE: " +
+	"the orchestrator's CA is not yours, and without pins it could sign a gateway or worker your nodes would trust " +
+	"(SB_CLUSTER_INSECURE_NO_ROLE_PINS=true for a lab on one machine)"
+
+// checkRemoteRolePins: a remote gateway or worker (Phase 4h) starts only
+// with role pins, or with the lab switch. In remote mode someone else runs
+// the orchestrator. Without pins, the CA that signs its servers may sign
+// any role, so it could add a worker of its own that this data plane would
+// trust, place sandboxes on it, and so get their env. A cell that signs
+// its own certificates (no SB_CLUSTER_EXTERNAL_CA) holds that CA's key,
+// and pins need external-CA mode (loadCAPinsConfig), so it needs the
+// switch too. The check is here, on the customer's node, because the
+// orchestrator's own code cannot be what stops the orchestrator.
+//
+// The chart and the operator already refuse a remote cell with no pins
+// unless the lab setting is on, and set this switch when it is; this
+// covers a node set up by hand.
+func (cfg *Config) checkRemoteRolePins() error {
+	insecure, _, err := envBoolStrict("SB_CLUSTER_INSECURE_NO_ROLE_PINS")
+	if err != nil {
+		return err
+	}
+	cfg.ClusterInsecureNoRolePins = insecure
+	remote := cfg.ClusterOrchestratorRemote || orchestratorRemoteEnv()
+	pinned := cfg.ClusterExternalCA && cfg.ClusterCAPinsFile != ""
+	switch {
+	case insecure && !remote:
+		return errors.New("SB_CLUSTER_INSECURE_NO_ROLE_PINS is for a remote gateway or worker (SB_CLUSTER_ORCHESTRATOR=remote): no other node needs role pins to start")
+	case insecure && pinned:
+		return errors.New("SB_CLUSTER_CA_PINS_FILE and SB_CLUSTER_INSECURE_NO_ROLE_PINS are both set: use one")
+	case remote && !pinned && !insecure:
+		return errors.New(RemoteNeedsRolePinsMessage)
+	}
+	return nil
+}
+
+// NoRolePinsLab is a remote gateway or worker running on the lab switch
+// SB_CLUSTER_INSECURE_NO_ROLE_PINS: it trusts any gateway or worker the
+// orchestrator's CA signs. The node says so at start and on /health.
+// checkRemoteRolePins allows the switch on a remote node only.
+func (c Config) NoRolePinsLab() bool {
+	return c.EnableCluster && c.ClusterInsecureNoRolePins
+}

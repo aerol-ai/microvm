@@ -652,3 +652,36 @@ func TestSealedBindingAcrossTheSplit(t *testing.T) {
 		})
 	}
 }
+
+// TestHealthShowsNoRolePinsLab: /health names a remote node on the lab
+// no-pins switch, and nothing else, without degrading it.
+func TestHealthShowsNoRolePinsLab(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cluster bool
+		lab     bool
+		want    string
+	}{
+		{"lab no-pins switch", true, true, RolePinsInsecureNone},
+		{"pinned remote node", true, false, ""},
+		{"single node", false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+			svc.docker = &fakeCapacityRuntime{}
+			svc.cfg.EnableCluster = tc.cluster
+			svc.cfg.ClusterInsecureNoRolePins = tc.lab
+			h, err := svc.Health(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h.RolePins != tc.want {
+				t.Fatalf("role_pins = %q, want %q", h.RolePins, tc.want)
+			}
+			raw, _ := json.Marshal(h)
+			if strings.Contains(string(raw), `"role_pins"`) != (tc.want != "") {
+				t.Fatalf("health JSON = %s", raw)
+			}
+		})
+	}
+}

@@ -783,6 +783,12 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 			// that comes up first retries until one does.
 			{Name: "SB_BOOTSTRAP_PEERS", Value: fmt.Sprintf("%s.%s.svc:%d", GatewaysService(c.Name), c.Namespace, GossipPort)},
 		}
+		// A remote node starts only with role pins or this lab switch
+		// (sandboxd config.checkRemoteRolePins); checkRemotePins lets a
+		// cell have no pins only with the lab annotation.
+		if insecureNoRolePins(c) {
+			env = append(env, corev1.EnvVar{Name: envInsecureNoRolePins, Value: "true"})
+		}
 		if role == v1.RoleGateway {
 			env = append(env, corev1.EnvVar{Name: "SB_CLUSTER_ORCHESTRATOR_FILE", Value: orchestratorDir + "/" + OrchestratorFileKey})
 			spec.Volumes = append(spec.Volumes, corev1.Volume{Name: OrchestratorVolume, VolumeSource: corev1.VolumeSource{

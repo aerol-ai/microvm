@@ -1724,6 +1724,11 @@ type HealthStatus struct {
 	// (SB_CLUSTER_INSECURE_SHARED_RING), so it could open the data plane's
 	// sealed data; otherwise empty (plans/managed-sandbox-plane.md 4a).
 	KeyRing string `json:"key_ring,omitempty"`
+	// RolePins is "insecure-none" on a remote gateway or worker that runs
+	// with no role pins on the lab switch (SB_CLUSTER_INSECURE_NO_ROLE_PINS),
+	// so it trusts any gateway or worker the orchestrator's CA signs;
+	// otherwise empty.
+	RolePins string `json:"role_pins,omitempty"`
 	// DataRingWrapping is a digest of the wrapping a remote node on
 	// Kubernetes starts its data ring from, when the operator manages it:
 	// the operator counts the nodes on a rewrap's new wrapping with it. It

@@ -170,7 +170,7 @@ sudo systemctl start sandboxd
 
 The node leads the cluster alone, with the records from the backup. Then add new server or mixed nodes until you have 3 voters again. See [Add and remove nodes](/cluster/nodes/#add-a-node).
 
-The new node contacts no worker by itself. A running worker looks for the servers only at addresses it already has: its `SB_BOOTSTRAP_PEERS` and the servers it saw last. So if the new machine has a new address, set `SB_BOOTSTRAP_PEERS` in each worker's `/etc/sandboxd/cluster.env` to the new machine's gossip address (`<address>:7001`). Then run `sudo systemctl restart sandboxd` on each worker, one at a time. Its sandboxes keep running.
+The new node contacts no other node by itself. A running worker or ingress node looks for the servers only at addresses it already has: its `SB_BOOTSTRAP_PEERS` and the servers it saw last. So if the new machine has a new address, set `SB_BOOTSTRAP_PEERS` in the `/etc/sandboxd/cluster.env` of each worker and ingress node to the new machine's gossip address (`<address>:7001`). Then run `sudo systemctl restart sandboxd` on each of them, one at a time. The sandboxes keep running.
 
 On Kubernetes, the operator runs this restore for you. Set [`cluster.servers.restoreFrom`](/kubernetes/values/#cluster) when you make the new cluster.
 
