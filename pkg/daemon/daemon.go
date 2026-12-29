@@ -1237,10 +1237,11 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		// because a node may be configured to consume cluster artifacts
 		// without producing any.
 		attachTemplateArtifactPuller(logger, cfg, svc, dockerClient)
-		// Phase 6 PR-E: opt-in template rotation. No-op unless both
+		// Template rotation. No-op unless both
 		// FirecrackerTemplateRotationInterval and FirecrackerTemplateMaxAge
-		// are set; default config leaves rotation off so operators have
-		// to consciously enable rebuild-storm prevention.
+		// are set: sandboxd's default leaves it off, and install.sh sets
+		// both on a node's first Firecracker install only (#148). Stale
+		// templates are saved again one at a time and stay ready.
 		startTemplateRotationReconciler(ctx, logger, cfg, db, svc)
 		// Phase 6 PR-A scanner: close the crash-mid-rebuild gap.
 		// MarkSnapshotCorrupt flips a row to unhealthy and kicks an
@@ -1495,11 +1496,16 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 				NegCacheCap: 10000,
 				Logger:      logger,
 				Budget:      acmeBudget,
-				Tracker:     ingressproxy.DefaultIssuanceTracker(),
+				Tracker:     issuanceObservers{ingressproxy.DefaultIssuanceTracker(), svc.CustomDomainIssuanceObserver()},
 			})
 			ingressproxy.RegisterTLSAsk(ingressMux, askHandler)
 			svc.AttachCustomDomainCacheEvicter(askHandler)
 			askURL := "http://" + cfg.InternalIngressAddr + ingressproxy.TLSAskPath
+			if onDemandTLSOnThisNode(cfg) {
+				// Before the policy: the first attempt's failure needs
+				// the subscription in place when it happens (#132).
+				svc.EnsureCustomDomainCertEvents(ctx)
+			}
 			if !onDemandTLSOnThisNode(cfg) {
 				logger.Info("caddy on-demand TLS policy skipped: ingress-only node under SB_INGRESS_PROXY_ROUTING (owners terminate custom domains)")
 			} else if err := caddyClient.EnsureOnDemandTLS(ctx, askURL, cfg.TLSOnDemandBurst, cfg.TLSOnDemandInterval); err != nil {
@@ -1510,6 +1516,20 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 					"error", err, "ask_url", askURL)
 			} else {
 				logger.Info("caddy on-demand TLS policy installed", "ask_url", askURL)
+			}
+			if onDemandTLSOnThisNode(cfg) {
+				// Moves each domain's status as its certificate is issued
+				// or fails, and deletes a detached domain's certificate
+				// from the edge's storage (#132, #127).
+				//
+				// No issuance-done hook: the sweep's hook also fires on a
+				// failed try and for asks about names with no row on this
+				// node (most non-owner nodes in cluster mode). Ending the
+				// ask-span gauge's run there (#2547) would hide a domain
+				// whose tries keep failing. That gauge ends a run by
+				// askRunGap instead. Ending it on ready only is tracked
+				// separately.
+				svc.StartCustomDomainCertSweep(ctx)
 			}
 		}
 		ingressServer = &http.Server{
@@ -2252,6 +2272,17 @@ func (r clusterAwareDomainResolver) ResolveCustomDomain(ctx context.Context, hos
 		}
 	}
 	return r.store.ResolveCustomDomain(ctx, hostname)
+}
+
+// issuanceObservers hands the TLS ask's "issuance allowed" to each
+// observer: the aerolvm_acme_lock_held_seconds gauge and the custom-domain
+// status sweep.
+type issuanceObservers []ingressproxy.IssuanceObserver
+
+func (o issuanceObservers) Started(hostname string) {
+	for _, obs := range o {
+		obs.Started(hostname)
+	}
 }
 
 // bytesTrimSpace is a tiny helper so we don't pull `strings` for one call —

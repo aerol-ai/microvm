@@ -80,6 +80,10 @@ worker:
   firecracker:
     enabled: true
     warmPool: { depth: 4 }
+  extraEnv:
+    # Template rotation: save again each template snapshot older than 30 days.
+    SB_FIRECRACKER_TEMPLATE_ROTATION_INTERVAL: "24h"
+    SB_FIRECRACKER_TEMPLATE_MAX_AGE: "720h"
 cluster:
   workerPools:
     - name: firecracker-kvm

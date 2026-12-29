@@ -91,26 +91,39 @@ default_volume_type       = "gp3"
 # is one file, and one alone would pair it with install.sh's other one, from
 # another release. Firecracker nodes need a domain (ingress.domain_name in
 # config/cluster.yml).
-# firecracker = {
-#   binary_url               = "https://example.com/firecracker"
-#   binary_sha256            = "<64 hex digits>"
-#   jailer_url               = "https://example.com/jailer"
-#   jailer_sha256            = "<64 hex digits>"
-#   kernel_url               = "https://example.com/vmlinux"
-#   kernel_sha256            = "<64 hex digits>"
-#   kernel_config_url        = "https://example.com/vmlinux.config"
-#   kernel_config_sha256     = "<64 hex digits>"
-#   kernel_path              = "/var/lib/sandboxd/firecracker/vmlinux"
-#   use_jailer               = true
-#   tap_base_cidr            = "172.16.0.0/20"
-#   tap_pool_size            = 256
-#   vmm_pool_enabled         = true
-#   vmm_pool_depth_default   = 1
-#   vmm_pool_refill_interval = "5s"
-#   vmm_pool_gc_interval     = "5m"
-#   vmm_pool_gc_ttl          = "1h"
-#   rss_watermark_ratio      = 0.10
-# }
+#
+# Template rotation: every 24h each Firecracker node looks for templates
+# whose snapshot is older than 720h (30 days), and saves each one's
+# snapshot again, one at a time, so a kernel or Firecracker upgrade
+# reaches it. The template stays in service meanwhile. A new cluster gets
+# these two values from this file; the module's own default is "0s", no
+# rotation, so a cluster made before them keeps that. Set both to "0s" to
+# turn rotation off. They change only Firecracker nodes' bootstrap, so
+# setting them on a running cluster replaces those nodes; configure-ops.yml
+# (sandboxd_firecracker_template_rotation_interval and _max_age) changes
+# running nodes in place.
+firecracker = {
+  # binary_url               = "https://example.com/firecracker"
+  # binary_sha256            = "<64 hex digits>"
+  # jailer_url               = "https://example.com/jailer"
+  # jailer_sha256            = "<64 hex digits>"
+  # kernel_url               = "https://example.com/vmlinux"
+  # kernel_sha256            = "<64 hex digits>"
+  # kernel_config_url        = "https://example.com/vmlinux.config"
+  # kernel_config_sha256     = "<64 hex digits>"
+  # kernel_path              = "/var/lib/sandboxd/firecracker/vmlinux"
+  # use_jailer               = true
+  # tap_base_cidr            = "172.16.0.0/20"
+  # tap_pool_size            = 256
+  # vmm_pool_enabled         = true
+  # vmm_pool_depth_default   = 1
+  # vmm_pool_refill_interval = "5s"
+  # vmm_pool_gc_interval     = "5m"
+  # vmm_pool_gc_ttl          = "1h"
+  # rss_watermark_ratio      = 0.10
+  template_rotation_interval = "24h"
+  template_max_age           = "720h"
+}
 
 # --- Observability / operational hardening ----------------------------------
 #
