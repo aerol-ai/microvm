@@ -96,6 +96,16 @@ func (c *Cluster) ApplyRollout(ctx context.Context, caller string, req upgradewi
 	if !c.IsLeader() {
 		return nil, false, ErrNotLeader
 	}
+	// Every check below reads this server's copy: the rollout, the active
+	// version, the operator's release and the tokens (checkOperatorSkew).
+	// A new leader's copy can trail what the last leader committed
+	// (LeaderReadReady). With an older operator record, or none, it would
+	// refuse a rollout the cell allows, and after a chart downgrade allow
+	// one the cell refuses (#2074). The first apply of a term waits for
+	// the term's barrier; later ones read an atomic.
+	if err := c.LeaderReadReady(ctx); err != nil {
+		return nil, false, err
+	}
 	if err := c.refuseUnlessOperator(ctx); err != nil {
 		return nil, false, err
 	}
@@ -339,39 +349,89 @@ func (c *Cluster) proposeRolloutNode(ctx context.Context, u RolloutNodeUpdate) (
 	return res, nil
 }
 
+// raftTransferTimeout is the error text hashicorp/raft (v1.7.3) answers a
+// leadership transfer with when the target has not taken over within one
+// election timeout. raft does not export it, so it is matched by text.
+const raftTransferTimeout = "leadership transfer timeout"
+
+// leaderTransferGrace is how long past the commit timeout a transfer waits
+// for the new leader to show.
+const leaderTransferGrace = 5 * time.Second
+
+// transferRaft is the part of raft a leadership transfer uses. *raft.Raft
+// is one; transfer tests stand in a fake (transferRaftHook).
+type transferRaft interface {
+	State() raft.RaftState
+	LeadershipTransfer() raft.Future
+	LeadershipTransferToServer(id raft.ServerID, address raft.ServerAddress) raft.Future
+	LeaderWithID() (raft.ServerAddress, raft.ServerID)
+	CurrentTerm() uint64
+}
+
+// transferRaft is this server's raft for a leadership transfer, or nil
+// when it runs none.
+func (c *Cluster) transferRaft() transferRaft {
+	switch {
+	case c == nil:
+		return nil
+	case c.transferRaftHook != nil:
+		return c.transferRaftHook
+	case c.raft == nil || c.raft.raft == nil:
+		return nil
+	}
+	return c.raft.raft
+}
+
 // TransferLeadership hands Raft leadership to another voter (to, or the
 // most up-to-date one when empty) and waits for the new leader.
 func (c *Cluster) TransferLeadership(ctx context.Context, to string) (upgradewire.LeaderTransferResponse, error) {
-	if !c.IsLeader() {
+	r := c.transferRaft()
+	if r == nil || r.State() != raft.Leader {
 		return upgradewire.LeaderTransferResponse{}, ErrNotLeader
 	}
 	to = strings.TrimSpace(to)
 	var f raft.Future
 	if to == "" {
-		f = c.raft.raft.LeadershipTransfer()
+		f = r.LeadershipTransfer()
 	} else {
 		if to == c.nodeID {
-			return upgradewire.LeaderTransferResponse{Leader: c.nodeID, Term: c.raft.raft.CurrentTerm()}, nil
+			return upgradewire.LeaderTransferResponse{Leader: c.nodeID, Term: r.CurrentTerm()}, nil
 		}
 		srv, ok := c.configuredServer(to)
 		if !ok || srv.Suffrage != raft.Voter {
 			return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusBadRequest, "bad_request", to+" is not a Raft voter", "")
 		}
-		f = c.raft.raft.LeadershipTransferToServer(srv.ID, srv.Address)
+		f = r.LeadershipTransferToServer(srv.ID, srv.Address)
 	}
-	if err := f.Error(); err != nil {
-		return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusConflict, "transfer_failed", err.Error(), "")
+	// raft gives up on a transfer after one election timeout, but the
+	// target can still win a moment later: its election syncs several
+	// BoltDB writes, which are slow on a busy disk (#2542). Answering
+	// transfer_failed then told a rollout, the operator or `sandboxd
+	// upgrade` that leadership stayed while it moved. So that one error
+	// waits for a new leader like a transfer that worked, and fails only if
+	// this server still leads at the deadline. Every other error answers
+	// at once, as before.
+	futureErr := f.Error()
+	if futureErr != nil && futureErr.Error() != raftTransferTimeout {
+		return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusConflict, "transfer_failed", futureErr.Error(), "")
 	}
-	deadline := time.Now().Add(c.commitTimeout + 5*time.Second)
+	grace := leaderTransferGrace
+	if c.transferGraceHook > 0 {
+		grace = c.transferGraceHook
+	}
+	deadline := time.Now().Add(c.commitTimeout + grace)
 	for {
-		_, id := c.raft.raft.LeaderWithID()
+		_, id := r.LeaderWithID()
 		if leader := string(id); leader != "" && leader != c.nodeID {
 			if c.logger != nil {
-				c.logger.Info("cluster: leadership transferred", "from", c.nodeID, "to", leader)
+				c.logger.Info("cluster: leadership transferred", "from", c.nodeID, "to", leader, "after_raft_timeout", futureErr != nil)
 			}
-			return upgradewire.LeaderTransferResponse{Leader: leader, Term: c.raft.raft.CurrentTerm()}, nil
+			return upgradewire.LeaderTransferResponse{Leader: leader, Term: r.CurrentTerm()}, nil
 		}
 		if time.Now().After(deadline) {
+			if futureErr != nil && r.State() == raft.Leader {
+				return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusConflict, "transfer_failed", futureErr.Error(), "")
+			}
 			return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusServiceUnavailable, "transfer_failed", "no new leader was elected in time", "")
 		}
 		select {
@@ -642,6 +702,9 @@ func (c *Cluster) buildRollout(caller string, spec *RolloutRecord, req upgradewi
 		return nil, rolloutErr(http.StatusConflict, upgradewire.ErrCodeNeedsDowntime, reason,
 			"apply again with allow_downtime (aerolvm upgrade apply --allow-downtime)")
 	}
+	if err := c.applyWaitsForTheDataPlane(spec.Scope, prev); err != nil {
+		return nil, err
+	}
 	denied := c.fsm.deniedNodeSet()
 	drained := c.fsm.drainedNodesSnapshot()
 	isVoter := map[string]bool{}
@@ -660,6 +723,16 @@ func (c *Cluster) buildRollout(caller string, spec *RolloutRecord, req upgradewi
 	}
 	for _, m := range c.LocalMembers() {
 		add(m)
+	}
+	if c.link != nil {
+		// The witness too, as the version step reads it
+		// (lowestLiveMemberFV): a gateway's report lands in the witness
+		// first and in the member list a moment later (recordLinkReport).
+		// An apply in between would pass the wait above and still see no
+		// data plane. Gossip's own entry wins (add skips a repeat).
+		for _, m := range c.link.witness.members(linkInternalURL) {
+			add(m)
+		}
 	}
 	for id := range configured {
 		if !seen[id] {
@@ -1002,6 +1075,40 @@ func checkScopeVersions(spec *RolloutRecord, members []rolloutMember, prev *Roll
 		}
 	}
 	return nil
+}
+
+// applyWaitsForTheDataPlane holds an apply on a cell that takes links
+// until this server has heard its first gateway report (#2065), when
+// checkScopeVersions needs a data-plane node to judge it. A remote data
+// plane is in the member list only once a gateway reports it
+// (link_sync.go), and a server that just started has no report yet.
+// Before one, checkScopeVersions sees no data-plane node: a servers-only
+// apply would skip its upgrade_from_min check, a data-plane apply would
+// find no node to move, and a rollout of every node after a scoped one
+// would skip the check that the servers are not ahead of the data plane,
+// and move the servers only. The version step waits for the same report
+// (reconcileActiveVersion). Gateways report every linkSyncEvery, so
+// after a restart the wait is a few seconds. A cell whose data plane
+// never linked waits for its first link: until then nothing tells this
+// server which build the data plane runs.
+//
+// A rollout of every node with no scoped one before it (prev) is not
+// held: scopes need one full wave first (rolloutScopeFSMOpsVersion), and
+// that wave must not wait on a cell whose data plane has not linked yet.
+// checkScopeVersions reads no data-plane node for it either. A cell with
+// no link never waits.
+func (c *Cluster) applyWaitsForTheDataPlane(scope string, prev *RolloutRecord) error {
+	afterScoped := prev != nil && prev.Scope != upgradewire.ScopeAll
+	if (scope == upgradewire.ScopeAll && !afterScoped) || c.link == nil || c.link.witness.everHeard() {
+		return nil
+	}
+	what := fmt.Sprintf("a %s rollout needs them", scopeName(scope))
+	if scope == upgradewire.ScopeAll {
+		what = fmt.Sprintf("after the %s rollout %s, a rollout of every node needs them to check the servers are not ahead of the data plane", scopeName(prev.Scope), prev.ID)
+	}
+	return rolloutErr(http.StatusServiceUnavailable, "retry",
+		"this server has had no report from the cell's gateways since it started, so it does not know the data plane's nodes and builds yet, and "+what,
+		fmt.Sprintf("apply again in a few seconds: the gateways report every %s. If this lasts, no gateway reaches this server; a cell whose data plane never linked waits for its first link", linkSyncEvery))
 }
 
 // leaderReleaseMeta reads the target's release.json from the leader's

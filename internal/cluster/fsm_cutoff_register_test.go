@@ -449,6 +449,36 @@ func TestCutoffRegisterSettles(t *testing.T) {
 	})
 }
 
+// TestCutoffRegister2bDependsOnOrder: row 2b is checked per record, so
+// the answer to one row depends on whether it comes before or after its
+// share's ack (#2142). Before the ack the share is issued, and the row
+// registers. After an ack that did not report it, the share no longer
+// counts as issued and nothing names the record, so the row is not_issued.
+func TestCutoffRegister2bDependsOnOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ackFirst bool
+		want     string
+	}{
+		{name: "before the ack", want: CutoffOutcomeRegistered},
+		{name: "after an ack that did not report it", ackFirst: true, want: CutoffOutcomeNotIssued},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCRFSM(t)
+			ack := func() {
+				h.share(opAckCutoffShare, CutoffShareCommand{HolderID: csHolder(1), ShareSeq: h.seq})
+			}
+			if tc.ackFirst {
+				ack()
+			}
+			if o := h.one(h.row("sb-a")); o.Outcome != tc.want {
+				t.Fatalf("the row's answer = %+v, want %s", o, tc.want)
+			}
+			h.checkLedger()
+		})
+	}
+}
+
 // TestCutoffRegisterPrunesClosedRows: a closed row's outcome goes once its
 // share has settled, and stays while it has not.
 func TestCutoffRegisterPrunesClosedRows(t *testing.T) {
@@ -467,6 +497,7 @@ func TestCutoffRegisterPrunesClosedRows(t *testing.T) {
 	h.f.mu.Lock()
 	delete(h.f.cutoff.unknown, h.seq) // released, as a report does (part 2)
 	h.f.cutoff.outstanding = CutoffAmount{}
+	h.f.cutoff.unknownSandboxes = 0 // a release keeps the gauges' sum too
 	h.f.mu.Unlock()
 	h.register(CutoffRegisterCommand{Closed: closed})
 	if _, ok := h.outcome("sb-a"); ok || cutoffSharesOutcomes.Value() != 0 {
@@ -523,6 +554,7 @@ func TestCutoffCloseIsTheSendersOwn(t *testing.T) {
 	h.f.mu.Lock()
 	delete(h.f.cutoff.unknown, h.seq)
 	h.f.cutoff.outstanding = CutoffAmount{}
+	h.f.cutoff.unknownSandboxes = 0
 	h.f.mu.Unlock()
 
 	mine := CutoffRecordRef{SandboxID: "sb-a", IncarnationID: "cinc-sb-a"}

@@ -365,11 +365,15 @@ func TestOrphanRetryBoundsAWalkThatFindsNoRoom(t *testing.T) {
 // Now the room nodes report before each pass, as live nodes do, and
 // every pass must move at least one orphan until none is left. A create
 // may see at most two passes end while it waits: the one it started in,
-// and the next, whose first move Raft can apply in the same batch as the
-// create. Any later pass proposes its moves after the create is applied,
-// so a third would need the create's goroutine to sit idle for a whole
-// pass. The last pass is not counted: it may move only the last orphan or
-// two, so it can be short. A create that waited behind the whole drain
+// and the next. A pass ends only after all its moves (up to 20), each a
+// Raft write of its own, so sharing a batch with the create cannot end
+// the next pass. For it to end before the create reads the count again,
+// the create's goroutine must sit idle, after its apply returns, while
+// most of that pass runs; a loaded machine can do that. A third would
+// need it to sit idle for two whole passes (#2018: 50 runs, plain, with
+// GOMAXPROCS=2 and 4 copies at once, saw at most 1). The last pass is
+// not counted: it may move only the last orphan or two, so it can be
+// short. A create that waited behind the whole drain
 // sees every counted pass end. The rate of 20 moves a pass makes the
 // drain at least 15 passes, so that case stands out even on a fast
 // machine.

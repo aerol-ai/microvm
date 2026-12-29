@@ -688,9 +688,10 @@ func TestExtractTarCopyAndCloseErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Unwritable target exercises OpenFile error path.
-	badDir := filepath.Join(t.TempDir(), "ro")
-	if err := os.Mkdir(badDir, 0o500); err != nil {
+	// A folder at the file's name exercises the OpenFile error path, for
+	// every user. A 0500 folder would not: root writes into it (#2383).
+	badDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(badDir, "nope.txt"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	var buf2 bytes.Buffer
@@ -699,7 +700,7 @@ func TestExtractTarCopyAndCloseErrors(t *testing.T) {
 	_, _ = tw2.Write([]byte("x"))
 	_ = tw2.Close()
 	if err := extractTar(buf2.Bytes(), badDir); err == nil {
-		t.Fatal("want write error into read-only dir")
+		t.Fatal("want open error on a folder")
 	}
 }
 
@@ -730,20 +731,16 @@ func TestEnsureRunscConfigNilDriver(t *testing.T) {
 }
 
 func TestEnsureRunscConfigReadError(t *testing.T) {
+	// A folder at the config's name fails the read with EISDIR, which is
+	// not "does not exist", for every user. A 000 parent would not: root
+	// reads through it (#2383).
 	tmp := t.TempDir()
 	path := filepath.Join(tmp, "runsc", "config.toml")
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("stale"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(filepath.Dir(path), 0o000); err != nil {
+	if err := os.MkdirAll(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	d := New(Config{RunDir: tmp}, nil, nil)
 	_, err := d.ensureRunscConfig()
-	_ = os.Chmod(filepath.Dir(path), 0o700)
 	if err == nil {
 		t.Fatal("want read error on stale config")
 	}
@@ -1115,9 +1112,9 @@ func TestRawSnapshotBackendDiffIDWithStore(t *testing.T) {
 
 func TestPrepareSandboxHostFilesHostsWriteError(t *testing.T) {
 	runDir := t.TempDir()
-	// Block writes under hosts/ so resolv.conf write fails after mkdir.
-	hostsRoot := filepath.Join(runDir, "hosts")
-	if err := os.MkdirAll(hostsRoot, 0o500); err != nil {
+	// A folder at resolv.conf's name, so its write fails after the mkdir,
+	// for every user. A 0500 hosts/ would not: root writes into it (#2383).
+	if err := os.MkdirAll(filepath.Join(hostFilesDir(runDir, "sb-write-fail"), "resolv.conf"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	_, err := prepareSandboxHostFiles(runDir, "sb-write-fail")
@@ -1131,8 +1128,10 @@ func TestExtractTarMkdirError(t *testing.T) {
 	tw := tar.NewWriter(&buf)
 	_ = tw.WriteHeader(&tar.Header{Name: "sub/", Mode: 0o755, Typeflag: tar.TypeDir})
 	_ = tw.Close()
+	// A file at the folder's name fails the mkdir for every user. A 0500
+	// base would not: root makes folders in it (#2383).
 	base := t.TempDir()
-	if err := os.Chmod(base, 0o500); err != nil {
+	if err := os.WriteFile(filepath.Join(base, "sub"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := extractTar(buf.Bytes(), base); err == nil {

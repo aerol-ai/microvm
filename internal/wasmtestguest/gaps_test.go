@@ -98,6 +98,11 @@ func TestPathFailsABrokenBuild(t *testing.T) {
 
 func TestBuildCreateAndRenameErrors(t *testing.T) {
 	t.Run("unwritable testdata", func(t *testing.T) {
+		// Root has CAP_DAC_OVERRIDE and writes into a 0555 folder
+		// anyway, so there is nothing to refuse (#2383).
+		if os.Geteuid() == 0 {
+			t.Skip("root has CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+		}
 		root := fakeRepo(t, "aerolro", "package main\n\nfunc main() {}\n")
 		testdata := filepath.Join(root, "pkg", "wasm", "testdata")
 		if err := os.Chmod(testdata, 0o555); err != nil {

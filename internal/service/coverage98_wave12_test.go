@@ -79,12 +79,14 @@ func TestCov98UnplacedDestroyAndCACreate(t *testing.T) {
 		t.Fatal("expected the placement read to fail")
 	}
 
+	// A file where the state folder should be fails the CA folder's mkdir
+	// for every user. A 0555 folder would not: root makes folders in it
+	// (#2383).
 	root := t.TempDir()
 	ro := filepath.Join(root, "ro")
-	if err := os.Mkdir(ro, 0o555); err != nil {
+	if err := os.WriteFile(ro, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
 	ca := &Service{
 		cfg:    config.Config{DBPath: filepath.Join(ro, "state.db")},
 		cipher: newTestCipher(t),
@@ -115,16 +117,16 @@ func TestCov98PolicyProfileReadAndCAWrites(t *testing.T) {
 		t.Fatal("expected a revoked cipher to refuse the CA key")
 	}
 
+	// A folder at the certificate's temporary name fails the write for
+	// every user. A 0555 CA folder would not: root writes into it (#2383).
 	root := t.TempDir()
-	caDir := filepath.Join(root, "egress-ca")
-	if err := os.Mkdir(caDir, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(caDir, 0o755) })
 	ro := &Service{
 		cfg:    config.Config{DBPath: filepath.Join(root, "state.db")},
 		cipher: newTestCipher(t),
 		logger: cov98Discard(),
+	}
+	if err := os.MkdirAll(ro.egressCACertPath()+".tmp", 0o755); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := ro.createEgressCA(); err == nil {
 		t.Fatal("expected the CA certificate write to fail")

@@ -39,6 +39,7 @@ type nodeStubCluster struct {
 	deniedSince uint64
 	deniedIDs   map[string]bool
 	coveredIDs  map[string]bool
+	keyErrs     map[string]error
 	members     []cluster.Member
 	roles       cluster.RaftRoles
 	activeFV    int
@@ -67,6 +68,11 @@ func (c *nodeStubCluster) IsNodeDenied(id string) bool { return c.deniedIDs[id] 
 // the cert they present.
 func (c *nodeStubCluster) DenyCoversPeerCert(id string, leaf *x509.Certificate) bool {
 	return leaf != nil && c.coveredIDs[id]
+}
+
+// CheckPeerKey: keyErrs are the nodes whose cert key the check refuses.
+func (c *nodeStubCluster) CheckPeerKey(id string, _ *x509.Certificate) error {
+	return c.keyErrs[id]
 }
 
 func (c *nodeStubCluster) RemoveMember(context.Context, string, bool) error {
@@ -254,7 +260,15 @@ func TestWithInternalMTLSRefusesDeletedPeer(t *testing.T) {
 	stub.deniedIDs = map[string]bool{"wkr-gone": true, "wkr-rejoined": true}
 	// wkr-rejoined: this server still denies the ID, but the node joined
 	// again since, so the deny does not cover its cert (#2010).
-	stub.coveredIDs = map[string]bool{"wkr-gone": true}
+	stub.coveredIDs = map[string]bool{"wkr-gone": true, "wkr-old-life": true, "wkr-rekeying": true}
+	// After a fresh join of the ID, an old process is refused for its
+	// cert, marked only when a delete covers it (#2403). A key this server
+	// has not seen yet is never marked.
+	stub.keyErrs = map[string]error{
+		"wkr-old-life":  cluster.ErrPeerKeyRevoked,
+		"wkr-other-key": cluster.ErrPeerKeyRevoked,
+		"wkr-rekeying":  cluster.ErrPeerKeyNotAdmitted,
+	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc := service.New(config.Config{}, logger, nil, nil, nil, nil, nil, nil, nil)
 	svc.AttachCluster(stub)
@@ -266,11 +280,15 @@ func TestWithInternalMTLSRefusesDeletedPeer(t *testing.T) {
 	cases := []struct {
 		id     string
 		want   int
+		body   string
 		marked bool
 	}{
-		{"wkr-gone", http.StatusForbidden, true},
-		{"wkr-rejoined", http.StatusForbidden, false},
-		{"wkr-ok", http.StatusNoContent, false},
+		{"wkr-gone", http.StatusForbidden, "was deleted", true},
+		{"wkr-rejoined", http.StatusForbidden, "was deleted", false},
+		{"wkr-old-life", http.StatusForbidden, cluster.ErrPeerKeyRevoked.Error(), true},
+		{"wkr-other-key", http.StatusForbidden, cluster.ErrPeerKeyRevoked.Error(), false},
+		{"wkr-rekeying", http.StatusForbidden, cluster.ErrPeerKeyNotAdmitted.Error(), false},
+		{"wkr-ok", http.StatusNoContent, "", false},
 	}
 	for _, tc := range cases {
 		req := httptest.NewRequest(http.MethodGet, "https://internal/v1/cluster/internal/secrets", nil)
@@ -280,8 +298,8 @@ func TestWithInternalMTLSRefusesDeletedPeer(t *testing.T) {
 		if rr.Code != tc.want {
 			t.Fatalf("%s = %d, want %d", tc.id, rr.Code, tc.want)
 		}
-		if tc.want == http.StatusForbidden && !strings.Contains(rr.Body.String(), "was deleted") {
-			t.Fatalf("deleted peer body = %q", rr.Body.String())
+		if !strings.Contains(rr.Body.String(), tc.body) {
+			t.Fatalf("%s: body = %q, want %q", tc.id, rr.Body.String(), tc.body)
 		}
 		if marked := rr.Header().Get(cluster.HeaderPeerDeletedCert) != ""; marked != tc.marked {
 			t.Fatalf("%s: marked %v, want %v", tc.id, marked, tc.marked)

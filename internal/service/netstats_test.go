@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"expvar"
 	"testing"
 	"time"
 
@@ -237,6 +238,64 @@ func TestNetstatsActivityIncludesOutboundAndActiveTCP(t *testing.T) {
 	if active.NetworkBytesIn != 0 || active.NetworkBytesOut != 0 {
 		t.Fatalf("active TCP zero-byte sample changed counters: in=%d out=%d", active.NetworkBytesIn, active.NetworkBytesOut)
 	}
+}
+
+// TestNetstatsCountsSandboxesHeldAwakeByActiveTCP is issue #121: a sandbox
+// whose only sign of activity in a poll is an open TCP connection is counted,
+// so operators can see how many sandboxes never idle-stop for that reason.
+// It counts only while a bypass makes the idle sweep read the netstats floor.
+func TestNetstatsCountsSandboxesHeldAwakeByActiveTCP(t *testing.T) {
+	sampledAt := time.Now().UTC()
+	samples := []netstats.Sample{
+		{SandboxID: "sb-bytes", BytesIn: 10, SampledAt: sampledAt},
+		{SandboxID: "sb-socket-only", ActiveTCP: true, SampledAt: sampledAt},
+		{SandboxID: "sb-socket-and-bytes", BytesOut: 7, ActiveTCP: true, SampledAt: sampledAt},
+		{SandboxID: "sb-quiet", SampledAt: sampledAt},
+	}
+	for _, tc := range []struct {
+		name     string
+		http, l4 bool
+		samples  []netstats.Sample
+		want     int64
+	}{
+		{name: "http bypass on", http: true, samples: samples, want: 1},
+		{name: "l4 bypass on", l4: true, samples: samples, want: 1},
+		{name: "bypass off: the floor is not read", samples: samples, want: 0},
+		{name: "an empty poll resets the gauge", http: true, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, st, _ := newServiceRuntimeHarness(t, &recordingRuntime{})
+			svc.cfg.HTTPWakeDirectBypassEnabled = tc.http
+			svc.cfg.L4WakeDirectBypassEnabled = tc.l4
+			for _, sample := range tc.samples {
+				seedNetstatsSandbox(t, st, &models.Sandbox{
+					ID: sample.SandboxID, Image: "alpine:3.20", Status: models.SandboxStatusStarted,
+					ContainerID: "ctr-" + sample.SandboxID, CPU: 1, MemoryMB: 256, DiskGB: 5, OSUser: "root",
+				})
+			}
+			total := netstatsExpvarInt(t, "aerolvm_netstats_active_tcp_floor_total")
+			last := netstatsExpvarInt(t, "aerolvm_netstats_active_tcp_floor_last")
+			// A non-zero gauge first, so each case shows it is set, not kept.
+			last.Set(5)
+			before := total.Value()
+			netstatsServiceSink{svc: svc}.HandleSamples(context.Background(), tc.samples)
+			if got := total.Value() - before; got != tc.want {
+				t.Fatalf("active_tcp_floor_total delta = %d, want %d", got, tc.want)
+			}
+			if got := last.Value(); got != tc.want {
+				t.Fatalf("active_tcp_floor_last = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func netstatsExpvarInt(t *testing.T, name string) *expvar.Int {
+	t.Helper()
+	v, ok := expvar.Get(name).(*expvar.Int)
+	if !ok {
+		t.Fatalf("expvar %s is %T, want *expvar.Int: the metric is not published", name, expvar.Get(name))
+	}
+	return v
 }
 
 func TestNetstatsErrorBranches(t *testing.T) {

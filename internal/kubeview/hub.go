@@ -36,10 +36,12 @@
 // client lists again. A bare number is what a build before #2081 handed
 // out, or this hub while the cell has no id: the hub takes it as its own
 // generation's only while no view since the hub started has brought
-// another id, and refuses it after.
+// another id, or an id whose history a restore cut (the node keeps that
+// in its database, so it holds after a restart: #2232), and refuses it
+// after.
 //
 //	Watch(owner, G.X): G is not this hub's generation ──▶ ErrExpired (410)
-//	Watch(owner, X):   a view since the start brought another id ──▶ ErrExpired (410)
+//	Watch(owner, X):   a view brought another id, or a cut one ──▶ ErrExpired (410)
 package kubeview
 
 import (
@@ -197,8 +199,10 @@ type Hub struct {
 	moved    chan struct{} // closed and replaced whenever position moves
 	// gen is the cell generation id of the rows' history, the last real
 	// view's (it changes only on one); every resourceVersion carries it.
-	// genMoved is set once a view brings an id other than the first
-	// view's: from then on a bare number may name another history.
+	// genMoved is set once a bare number (a build before #2229's) may name
+	// another history: a view brings an id other than the first view's,
+	// or a view's id has a cut history (PlacementFeedEvent.HistoryCut),
+	// which the node keeps across a restart (#2232).
 	gen      string
 	genMoved bool
 }
@@ -248,7 +252,7 @@ func (h *Hub) Apply(ev cluster.PlacementFeedEvent) {
 	case ev.View && ev.InFlux:
 		h.inFlux = true
 	case ev.View:
-		if h.ready && ev.Generation != h.gen {
+		if h.ready && ev.Generation != h.gen || ev.HistoryCut {
 			h.genMoved = true
 		}
 		h.gen = ev.Generation
@@ -346,7 +350,8 @@ func (h *Hub) rvLocked(index uint64) RV {
 
 // sameHistoryLocked reports whether rv names this hub's history: its
 // generation, or a bare number while no view since the start brought
-// another id. The zero RV (no resourceVersion) is not asked about.
+// another id or a cut one (genMoved). The zero RV (no resourceVersion) is
+// not asked about.
 func (h *Hub) sameHistoryLocked(rv RV) bool {
 	return rv.Gen == h.gen || (rv.Gen == "" && !h.genMoved)
 }

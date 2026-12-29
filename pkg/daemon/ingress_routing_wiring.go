@@ -286,6 +286,7 @@ func hostPortOwedPath(cfg config.Config) string {
 // background until ctx ends (#2129), so the boot does not wait for them.
 func kernelForwarder(ctx context.Context, cfg config.Config, backend hostport.Backend, logger *slog.Logger) *hostport.Forwarder {
 	f := hostport.New(backend, flushConntrack)
+	f.SetStaleFlowFlusher(flushConntrackStale)
 	f.SetLogger(logger)
 	if err := f.PersistOwed(hostPortOwedPath(cfg)); err != nil {
 		logger.Warn("owed conntrack flushes from an earlier boot could not all be read", "error", err)
@@ -328,6 +329,10 @@ var newIPTablesBackend = hostport.NewIPTablesBackend
 // real netlink call that needs CAP_NET_ADMIN, so tests replace it along
 // with the iptables backend.
 var flushConntrack = hostport.FlushConntrack
+
+// flushConntrackStale is the same seam over hostport.FlushConntrackStale,
+// the owed flush of a host port that has a target again (#2137).
+var flushConntrackStale = hostport.FlushConntrackStale
 
 // processHasNetAdmin says whether this process holds CAP_NET_ADMIN, which
 // writing iptables rules needs. False where /proc cannot say (not Linux).

@@ -240,12 +240,32 @@ func TestSeccompProfileInvariants(t *testing.T) {
 	// pkey_alloc as workerd starts, before it reads --jitless, and pkey_free
 	// as it exits; under a filter without them every jitless workerd died
 	// of SIGSYS (#2490). They change no page's protection.
-	for _, key := range []string{"pkey_alloc", "pkey_free"} {
+	for key, when := range map[string]string{
+		"pkey_alloc": "V8 calls it as workerd starts on x86-64, even with --jitless",
+		"pkey_free":  "V8 calls it as workerd exits on x86-64, when the CPU gave it a key",
+	} {
 		if _, ok := jitlessSet[key]; !ok {
-			t.Fatalf("%s missing from the jitless profile (V8 calls it at start on x86-64, #2490)", key)
+			t.Fatalf("%s missing from the jitless profile (%s, #2490)", key, when)
 		}
 		if _, ok := defaultSet[key]; !ok {
-			t.Fatalf("%s missing from the default profile", key)
+			t.Fatalf("%s missing from the default profile (%s, #2490)", key, when)
+		}
+	}
+
+	// The x86-64 legacy forms sit in both profiles, beside the twin each
+	// does the same as. glibc on x86-64 calls the legacy form, and arm64
+	// has only the twin, so a missing one kills workerd on x86-64 alone
+	// (#2493).
+	for legacy, twin := range map[string]string{
+		"mkdir": "mkdirat", "rmdir": "unlinkat", "unlink": "unlinkat", "rename": "renameat",
+		"epoll_create": "epoll_create1", "signalfd": "signalfd4",
+	} {
+		for profile, set := range map[string]map[string]struct{}{"default": defaultSet, "jitless": jitlessSet} {
+			_, hasLegacy := set[legacy]
+			_, hasTwin := set[twin]
+			if !hasLegacy || !hasTwin {
+				t.Fatalf("%s profile: %s %v, its twin %s %v; want both (glibc calls %s on x86-64, #2493)", profile, legacy, hasLegacy, twin, hasTwin, legacy)
+			}
 		}
 	}
 

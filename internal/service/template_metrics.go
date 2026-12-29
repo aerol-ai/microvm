@@ -90,8 +90,8 @@ func recordTemplateUnhealthyGauge(count int64) {
 }
 
 // addTemplateUnhealthyGauge applies a signed delta to the gauge. Used
-// by RebuildTemplateSnapshot's success path (-1) and by
-// MarkSnapshotCorrupt's first-observer path (+1) so the gauge tracks
+// by the rebuild's success and failure paths (-1) and by the first
+// observer of MarkSnapshotCorrupt or rebuildNoSnapshotTemplate (+1) so the gauge tracks
 // transitions without re-querying SQLite on every state change.
 func addTemplateUnhealthyGauge(delta int64) {
 	templateUnhealthyGauge.Add(delta)

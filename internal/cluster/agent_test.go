@@ -32,7 +32,7 @@ func TestAgentDelegatesPlacementReadWriteToServerControlPlane(t *testing.T) {
 	defer srv.Close()
 
 	agent, cleanupAgent := newTestAgentWithRole(t, "wkr-agent-rpc", config.NodeRoleWorker,
-		[]string{server.gossip.ml.LocalNode().Address()})
+		[]string{server.gossip.selfGossipAddr})
 	defer cleanupAgent()
 
 	waitForGossipMember(t, server, "wkr-agent-rpc", 10*time.Second)

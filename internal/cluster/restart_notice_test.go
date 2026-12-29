@@ -235,7 +235,7 @@ func TestPrepareShutdownHandsOffLeadershipAndAnnounces(t *testing.T) {
 	leader, cleanupLeader := newTestCluster(t, "ldr-c8", true, nil)
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
-	follower, cleanupFollower := newTestCluster(t, "fol-c8", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-c8", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 	waitForFollowerToReachLeader(t, follower, leader.nodeID, 10*time.Second)

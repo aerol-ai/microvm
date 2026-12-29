@@ -112,19 +112,16 @@ func TestEnsureBridgeConflistMkdirFailure(t *testing.T) {
 }
 
 func TestEnsureBridgeConflistWriteFailure(t *testing.T) {
-	dir := t.TempDir()
-	readonly := filepath.Join(dir, "readonly")
-	if err := os.MkdirAll(readonly, 0o755); err != nil {
+	// A link to itself: the stat fails, so the conflist is not "already
+	// there", and the write then fails with ELOOP for every user. A 0555
+	// folder would not do: root writes into it anyway (#2383).
+	path := filepath.Join(t.TempDir(), "aerolvm.conflist")
+	if err := os.Symlink(path, path); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(readonly, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(readonly, 0o755) })
-
-	path := filepath.Join(readonly, "aerolvm.conflist")
-	if err := EnsureBridgeConflist(path, ConflistOptions{}); err == nil {
-		t.Fatal("want write failure when target path is a directory")
+	err := EnsureBridgeConflist(path, ConflistOptions{})
+	if err == nil || !contains(err.Error(), "write cni conflist") {
+		t.Fatalf("EnsureBridgeConflist = %v, want a write failure", err)
 	}
 }
 

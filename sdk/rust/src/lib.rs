@@ -2199,8 +2199,9 @@ impl Client {
     ///
     /// Returns an [`Error::Api`] wrapping a 412 response when the template
     /// is in a state where rebuild is unsafe (build in flight) or
-    /// unsupported (`ReadyNoSnapshot`, `Failed` — those need
-    /// delete+recreate today).
+    /// unsupported (`Failed`, which needs delete+recreate; `ReadyNoSnapshot`
+    /// on a server that takes no snapshots). A `ReadyNoSnapshot` template is
+    /// otherwise rebuilt from its disk.
     pub fn rebuild_template(&self, id: &str) -> Result<Template, Error> {
         self.do_json::<(), Template>(
             Method::POST,

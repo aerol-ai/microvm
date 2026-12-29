@@ -18,7 +18,9 @@ func TestAgentFoldersCode(t *testing.T) {
 		got = f
 		return rootd.AgentFolderResult{Changed: 3, Walked: 9}, nil
 	}
-	// No host's WASM workers are looked at here (TestAgentFoldersStopsSingleWasmWorkers).
+	// No host's WASM workers or V8 groups are looked at here
+	// (TestAgentFoldersStopsSingleWasmWorkers, TestAgentFoldersStopsSingleV8Groups).
+	noSingleV8(t)
 	stopSingleWorkers = func(rootd.SingleWasmWorkers) rootd.SingleWorkersResult { return rootd.SingleWorkersResult{} }
 	t.Cleanup(func() { giveToAgent, stopSingleWorkers = rootd.GiveToAgent, rootd.StopSingleWasmWorkers })
 	env := map[string]string{"SB_CLUSTER_TLS_DIR": "/etc/sandboxd/tls"}
@@ -110,6 +112,7 @@ func TestAgentFoldersStopsSingleWasmWorkers(t *testing.T) {
 		return result
 	}
 	t.Cleanup(func() { giveToAgent, stopSingleWorkers = rootd.GiveToAgent, rootd.StopSingleWasmWorkers })
+	noSingleV8(t)
 	env := map[string]string{"SB_HOST_PROCESS_CGROUP_PARENT": "/aerolvm.slice"}
 	getenv := func(k string) string { return env[k] }
 
@@ -145,6 +148,84 @@ func TestAgentFoldersStopsSingleWasmWorkers(t *testing.T) {
 	out.Reset()
 	if code := agentFoldersCode([]string{"--user", "65531"}, getenv, &out); code != 0 ||
 		!strings.Contains(out.String(), "cannot look for the WASM workers privilege mode single started") || strings.Join(order, ",") != "walk" {
+		t.Fatalf("code %d, order %v: %q", code, order, out.String())
+	}
+}
+
+// noSingleV8 has the one-shot find no V8 group single left.
+func noSingleV8(t *testing.T) {
+	t.Helper()
+	stopSingleV8 = func(rootd.SingleV8Groups) rootd.SingleV8Result { return rootd.SingleV8Result{} }
+	t.Cleanup(func() { stopSingleV8 = rootd.StopSingleV8Groups })
+}
+
+// TestAgentFoldersStopsSingleV8Groups (#2367): before the walk, after the
+// WASM workers, the one-shot stops the V8 group hosts privilege mode
+// single left running, and says each one; a process it leaves, or a group
+// it could not stop, is said too, and never stops sandboxd's start.
+func TestAgentFoldersStopsSingleV8Groups(t *testing.T) {
+	var order []string
+	giveToAgent = func(rootd.AgentFolders) (rootd.AgentFolderResult, error) {
+		order = append(order, "walk")
+		return rootd.AgentFolderResult{Walked: 4}, nil
+	}
+	stopSingleWorkers = func(rootd.SingleWasmWorkers) rootd.SingleWorkersResult {
+		order = append(order, "wasm")
+		return rootd.SingleWorkersResult{}
+	}
+	var looked rootd.SingleV8Groups
+	result := rootd.SingleV8Result{
+		Stopped: []rootd.SingleV8Proc{{PID: 10, Group: "t1", Cgroup: "/aerolvm.slice/aerolvm-isolate/aerolvm-isolate-t1"},
+			{PID: 11, Cgroup: "/aerolvm.slice/aerolvm-isolate-hosts"}},
+		Left: []rootd.SingleV8Proc{{PID: 20, Exe: "/usr/bin/sleep", Root: "/", Why: "it does not run /usr/local/bin/workerd",
+			Cgroup: "/aerolvm.slice/aerolvm-isolate-hosts"}},
+		Removed: []string{"/sys/fs/cgroup/aerolvm.slice/aerolvm-isolate/aerolvm-isolate-t1"},
+		Errors:  []string{"V8 group workerd pid 13 (cgroup /c) is still there 2s after SIGKILL"},
+	}
+	stopSingleV8 = func(g rootd.SingleV8Groups) rootd.SingleV8Result {
+		order = append(order, "v8")
+		looked = g
+		return result
+	}
+	t.Cleanup(func() {
+		giveToAgent, stopSingleWorkers, stopSingleV8 = rootd.GiveToAgent, rootd.StopSingleWasmWorkers, rootd.StopSingleV8Groups
+	})
+	env := map[string]string{"SB_HOST_PROCESS_CGROUP_PARENT": "/aerolvm.slice"}
+	getenv := func(k string) string { return env[k] }
+
+	var out bytes.Buffer
+	if code := agentFoldersCode([]string{"--user", "65531"}, getenv, &out); code != 0 {
+		t.Fatalf("code %d: %s", code, out.String())
+	}
+	if strings.Join(order, ",") != "wasm,v8,walk" || looked.JailRoot != "/aerolvm.slice/aerolvm-isolate" ||
+		looked.Hosts != "/aerolvm.slice/aerolvm-isolate-hosts" {
+		t.Fatalf("order %v, groups %+v", order, looked)
+	}
+	for _, want := range []string{
+		`msg="stopped a V8 group host privilege mode single started; its sandboxes start a fresh isolate in split on their next request" pid=10 group=t1 cgroup=/aerolvm.slice/aerolvm-isolate/aerolvm-isolate-t1`,
+		`pid=11 group="" cgroup=/aerolvm.slice/aerolvm-isolate-hosts`,
+		`msg="left a process in a V8 group's cgroup that is not the workerd privilege mode single started" pid=20 exe=/usr/bin/sleep root=/ reason="it does not run /usr/local/bin/workerd"`,
+		`level=WARN msg="a V8 group host privilege mode single started may still run; the next start tries again" error="V8 group workerd pid 13`,
+		`msg="looked for the V8 group hosts privilege mode single started" stopped=2 left=1 errors=1 cgroups_removed=1 jail_cgroup_root=/aerolvm.slice/aerolvm-isolate hosts_cgroup=/aerolvm.slice/aerolvm-isolate-hosts`,
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+
+	// A node that was always split: nothing found, nothing said.
+	result = rootd.SingleV8Result{}
+	out.Reset()
+	if code := agentFoldersCode([]string{"--user", "65531"}, getenv, &out); code != 0 || out.Len() != 0 {
+		t.Fatalf("code %d: %q", code, out.String())
+	}
+	// A parent single's groups cannot be under: said, and the walk still
+	// runs.
+	env["SB_HOST_PROCESS_CGROUP_PARENT"] = "relative"
+	order = nil
+	out.Reset()
+	if code := agentFoldersCode([]string{"--user", "65531"}, getenv, &out); code != 0 ||
+		!strings.Contains(out.String(), "cannot look for the V8 group hosts privilege mode single started") || strings.Join(order, ",") != "walk" {
 		t.Fatalf("code %d, order %v: %q", code, order, out.String())
 	}
 }

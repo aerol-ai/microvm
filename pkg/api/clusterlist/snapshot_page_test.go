@@ -682,7 +682,7 @@ func TestMergeSnapshotPageRunAtTheBoundary(t *testing.T) {
 	n1 := newSimPeer(t, "n1", []simRow{{"x", "web"}, {"y", "web"}}, http.StatusOK, 0)
 	plan := PlanSnapshotPage([]cluster.SnapshotIndexEntry{
 		{Owner: "x", Name: "web", Node: "n1"}, {Owner: "y", Name: "web", Node: "n1"}, {Owner: "z", Name: "web", Node: "n2"},
-	}, 2, 3)
+	}, 2, 3, 0)
 	if !plan.OneName {
 		t.Fatal("a window of one name is not marked")
 	}
@@ -702,7 +702,7 @@ func TestMergeSnapshotPageRunAtTheBoundary(t *testing.T) {
 func TestMergeSnapshotPageNothingBeforeTheBoundary(t *testing.T) {
 	n1 := newSnapshotPeer(t, "n1", nil, http.StatusOK)
 	n2 := newSnapshotPeer(t, "n2", nil, http.StatusOK)
-	plan := PlanSnapshotPage([]cluster.SnapshotIndexEntry{{Name: "ghost", Node: "n1"}, {Name: "m", Node: "n2"}}, 1, 2)
+	plan := PlanSnapshotPage([]cluster.SnapshotIndexEntry{{Name: "ghost", Node: "n1"}, {Name: "m", Node: "n2"}}, 1, 2, 0)
 	for _, scoped := range []bool{true, false} {
 		opts := SnapshotPageOptions{
 			Path: "/v1/snapshots", Limit: 1, Scoped: scoped, Plan: plan, Transport: snapshotTransport(n1, n2), SelfNodeID: "self",
@@ -727,7 +727,7 @@ func TestPlanSnapshotPage(t *testing.T) {
 		{Owner: "x", Name: "c", Node: " "},
 		{Owner: "x", Name: "d", Node: "n3"},
 	}
-	plan := PlanSnapshotPage(entries, 4, 5)
+	plan := PlanSnapshotPage(entries, 4, 5, 0)
 	if plan.Boundary != "d" || plan.OneName {
 		t.Fatalf("boundary = %q, want d", plan.Boundary)
 	}
@@ -743,22 +743,134 @@ func TestPlanSnapshotPage(t *testing.T) {
 		t.Fatalf("nodes = %v", plan.Nodes())
 	}
 	// Entries past limit+1 are not this page's.
-	if plan = PlanSnapshotPage(append(entries, cluster.SnapshotIndexEntry{Name: "e", Node: "n4"}), 4, 5); plan.Limits["n4"] != 0 {
+	if plan = PlanSnapshotPage(append(entries, cluster.SnapshotIndexEntry{Name: "e", Node: "n4"}), 4, 5, 0); plan.Limits["n4"] != 0 {
 		t.Fatalf("an entry past the window was planned: %v", plan.Limits)
 	}
 	// A wider window plans more entries; the ask stays at most the page
 	// and one.
-	if plan = PlanSnapshotPage(append(entries, cluster.SnapshotIndexEntry{Name: "e", Node: "n4"}), 1, 6); plan.Boundary != "e" || plan.Limits["n1"] != 2 || plan.Limits["n4"] != 2 {
+	if plan = PlanSnapshotPage(append(entries, cluster.SnapshotIndexEntry{Name: "e", Node: "n4"}), 1, 6, 0); plan.Boundary != "e" || plan.Limits["n1"] != 2 || plan.Limits["n4"] != 2 {
 		t.Fatalf("wide plan = %+v", plan)
 	}
 	// A node's ask never passes the page size and one; the whole page fits.
-	plan = PlanSnapshotPage(entries[:2], 2, 3)
+	plan = PlanSnapshotPage(entries[:2], 2, 3, 0)
 	if plan.Boundary != "" || plan.Limits["n1"] != 3 {
 		t.Fatalf("plan = %+v", plan)
 	}
 	// A window narrower than a page and one is read as a page and one.
-	if plan = PlanSnapshotPage(entries, 0, 0); plan.Boundary != "" || plan.Limits["n3"] != 2 {
+	if plan = PlanSnapshotPage(entries, 0, 0, 0); plan.Boundary != "" || plan.Limits["n3"] != 2 {
 		t.Fatalf("default limit plan = %+v", plan)
+	}
+}
+
+// The node cap moves the boundary up to the entry before the first node
+// past the cap, but never into or onto the run of one name that starts the
+// window (#1856 item 3).
+func TestPlanSnapshotPageNodeCap(t *testing.T) {
+	spread := func(names ...string) []cluster.SnapshotIndexEntry {
+		out := make([]cluster.SnapshotIndexEntry, 0, len(names))
+		for i, n := range names {
+			out = append(out, cluster.SnapshotIndexEntry{Owner: fmt.Sprintf("o%d", i), Name: n, Node: fmt.Sprintf("n%d", i)})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name         string
+		entries      []cluster.SnapshotIndexEntry
+		limit, cap   int
+		wantBoundary string
+		wantNodes    []string
+		wantCut      bool
+		wantOneName  bool
+	}{
+		{name: "no cap", entries: spread("a", "b", "c", "d", "e"), limit: 4, cap: 0,
+			wantBoundary: "e", wantNodes: []string{"n0", "n1", "n2", "n3", "n4"}},
+		{name: "under the cap", entries: spread("a", "b", "c", "d", "e"), limit: 4, cap: 5,
+			wantBoundary: "e", wantNodes: []string{"n0", "n1", "n2", "n3", "n4"}},
+		{name: "cut before the first node past the cap", entries: spread("a", "b", "c", "d", "e"), limit: 4, cap: 2,
+			wantBoundary: "b", wantNodes: []string{"n0", "n1"}, wantCut: true},
+		{name: "a short window is cut too", entries: spread("a", "b", "c"), limit: 9, cap: 2,
+			wantBoundary: "b", wantNodes: []string{"n0", "n1"}, wantCut: true},
+		{name: "a node seen before adds nothing", entries: []cluster.SnapshotIndexEntry{
+			{Name: "a", Node: "n1"}, {Name: "b", Node: "n2"}, {Name: "c", Node: "n1"}, {Name: "d", Node: " "}, {Name: "e", Node: "n3"}, {Name: "f", Node: "n2"},
+		}, limit: 9, cap: 2, wantBoundary: "d", wantNodes: []string{"n1", "n2"}, wantCut: true},
+		{name: "the first run is whole, and the boundary is past it", entries: spread("web", "web", "web", "web", "x", "y", "z"), limit: 9, cap: 2,
+			wantBoundary: "x", wantNodes: []string{"n0", "n1", "n2", "n3", "n4"}, wantCut: true},
+		{name: "a window of one name is not cut", entries: spread("web", "web", "web", "web"), limit: 3, cap: 2,
+			wantBoundary: "web", wantNodes: []string{"n0", "n1", "n2", "n3"}, wantOneName: true},
+		{name: "a later run may be cut: its name waits", entries: spread("a", "web", "web", "web"), limit: 9, cap: 2,
+			wantBoundary: "web", wantNodes: []string{"n0", "n1"}, wantCut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := PlanSnapshotPage(tc.entries, tc.limit, tc.limit+1, tc.cap)
+			if plan.Boundary != tc.wantBoundary || plan.NodeCut != tc.wantCut || plan.OneName != tc.wantOneName {
+				t.Fatalf("plan = boundary %q cut %v one-name %v, want %q %v %v", plan.Boundary, plan.NodeCut, plan.OneName, tc.wantBoundary, tc.wantCut, tc.wantOneName)
+			}
+			if !slices.Equal(plan.Nodes(), tc.wantNodes) {
+				t.Fatalf("nodes = %v, want %v", plan.Nodes(), tc.wantNodes)
+			}
+		})
+	}
+}
+
+// A page asks at most one wave of peers (SnapshotPageNodes) when the index
+// names more nodes than that, and the walk stays whole: 100 nodes, each
+// holding one of the tenant's snapshots and one of another owner's, walked
+// at a page of 100 (#1856 item 3). Before the cap a page asked all 100.
+func TestListSnapshotPageAsksOneWaveOfNodes(t *testing.T) {
+	nodes := map[string][]simRow{}
+	for i := range 100 {
+		id := fmt.Sprintf("n%03d", i)
+		nodes[id] = []simRow{{"team-a", fmt.Sprintf("snap-%03d", i)}, {"team-b", fmt.Sprintf("snap-%03d", i)}}
+	}
+	s := newSimCluster(t, []simRow{{"team-a", "snap-050x"}}, nodes, nil)
+	for _, caller := range []string{"team-a", ""} {
+		want := s.want(caller)
+		w := s.walk(caller, 100)
+		if !slices.Equal(w.images, want) || w.partial {
+			t.Fatalf("caller %q: walked %d rows partial=%v, want %d", caller, len(w.images), w.partial, len(want))
+		}
+		if w.maxAsked > SnapshotPageNodes {
+			t.Fatalf("caller %q: a page asked %d peers, want at most %d (one wave)", caller, w.maxAsked, SnapshotPageNodes)
+		}
+		for i, window := range w.windows {
+			if window != 101 {
+				t.Fatalf("caller %q: index read %d had window %d; a page widened though no entry is stale (%v)", caller, i, window, w.windows)
+			}
+		}
+	}
+}
+
+// Stale entries spread over more nodes than the cap must not end the walk
+// sooner than before the cap: a wider read grows the cap four times, and the
+// last read has none (#1856 item 3).
+func TestListSnapshotPageWideningGrowsTheNodeCap(t *testing.T) {
+	for _, tc := range []struct {
+		ghosts      int
+		wantWindows []int
+		wantAsked   int
+	}{
+		// One wider read, cap 128, reaches past 100 stale nodes.
+		{ghosts: 100, wantWindows: []int{101, 404}, wantAsked: 100},
+		// 150 stale nodes pass the 128 cap: only the last read, with no
+		// cap, reaches the real row.
+		{ghosts: 150, wantWindows: []int{101, 404, 1616}, wantAsked: 150},
+	} {
+		t.Run(strconv.Itoa(tc.ghosts), func(t *testing.T) {
+			s := newSimCluster(t, []simRow{{"team-a", "zz"}}, nil, nil)
+			for i := range tc.ghosts {
+				id := fmt.Sprintf("n%03d", i)
+				s.peers[id] = newSimPeer(t, id, nil, http.StatusOK, 0)
+				s.index[simRow{"team-a", fmt.Sprintf("ghost-%03d", i)}] = id
+			}
+			var w simWalk
+			page := s.page("team-a", "", 100, &w)
+			if got := snapshotImages(page.Snapshots); !slices.Equal(got, []string{"team-a/zz@self"}) || page.HasMore || page.Coverage.Partial {
+				t.Fatalf("page = %v more=%v cov=%+v; the stale run ended the walk", got, page.HasMore, page.Coverage)
+			}
+			if !slices.Equal(w.windows, tc.wantWindows) || w.maxAsked != tc.wantAsked {
+				t.Fatalf("windows %v asked %d, want %v asked %d", w.windows, w.maxAsked, tc.wantWindows, tc.wantAsked)
+			}
+		})
 	}
 }
 

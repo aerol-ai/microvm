@@ -134,7 +134,7 @@ func TestGatewayKeysAskQuery(t *testing.T) {
 		{GatewayKeysAsk{SignInVersion: 4}, ""},
 		{GatewayKeysAsk{RevokedMark: "1.11", SignIn: true, SignInVersion: 18446744073709551615}, RevokedMarkParam + "=1.11&" + SignInVersionParam + "=18446744073709551615"},
 	} {
-		if got := tc.ask.query(); got != tc.want {
+		if got := tc.ask.values().Encode(); got != tc.want {
 			t.Errorf("%+v = %q, want %q", tc.ask, got, tc.want)
 		}
 	}

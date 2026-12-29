@@ -149,7 +149,7 @@ func TestEvictDeadOwnerReassignFailAndRemoveServerFail(t *testing.T) {
 	defer cleanupLeader()
 	waitForLeader(t, leader, 10*time.Second)
 
-	follower, cleanupFollower := newTestCluster(t, "fol-ev2", false, []string{leader.gossip.ml.LocalNode().Address()})
+	follower, cleanupFollower := newTestCluster(t, "fol-ev2", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
 
@@ -206,7 +206,7 @@ func TestReconcileReservationsCancelError(t *testing.T) {
 	// Cancel while not leader is forced by swapping to a follower-like apply path:
 	// shut leadership isn't easy; instead plant an oversized cancel that can't happen.
 	// Use a tiny commit timeout after pausing — simpler: call reconcile as follower.
-	follower, cleanupF := newTestCluster(t, "fol-resgc", false, []string{c.gossip.ml.LocalNode().Address()})
+	follower, cleanupF := newTestCluster(t, "fol-resgc", false, []string{c.gossip.selfGossipAddr})
 	defer cleanupF()
 	waitForVoter(t, c, follower.nodeID, 20*time.Second)
 

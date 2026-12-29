@@ -102,6 +102,31 @@ func lockSpill(t *testing.T, s *workerEgressSpiller) (unlock func()) {
 	return unlock
 }
 
+// postWaitTimer times a drain from start to the end of its wait for the
+// posts out (workerStopPostsAwaited): the part StopPostWait and
+// workerStopSettle bound. The last write after it is bounded by the rest
+// of the grace only, so a check that timed the whole drain timed the
+// disk's fsync too, and failed on a busy runner (#2450).
+type postWaitTimer struct {
+	start  time.Time
+	waited time.Duration // -1 until the hook ran
+}
+
+// timePostWait sets the timer's hook. slow > 0 stands in a busy disk: the
+// last write then waits on the spill lock that long, as on a slow fsync.
+func timePostWait(t *testing.T, spill *workerEgressSpiller, slow time.Duration) *postWaitTimer {
+	t.Helper()
+	pt := &postWaitTimer{waited: -1}
+	workerStopPostsAwaited = func() {
+		pt.waited = time.Since(pt.start)
+		if slow > 0 {
+			time.AfterFunc(slow, lockSpill(t, spill))
+		}
+	}
+	t.Cleanup(func() { workerStopPostsAwaited = nil })
+	return pt
+}
+
 func spillCut(s *workerEgressSpiller) bool {
 	s.intake.RLock()
 	defer s.intake.RUnlock()
@@ -1013,11 +1038,15 @@ func TestStopDrainLetsPostsOutFinish(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
+		// slow: the last write waits this long, as on a busy disk (#2450).
+		slow time.Duration
 	}{
 		// The ingest wrote them: in the chain, not spilled.
 		{name: "answered 2xx", status: http.StatusAccepted},
 		// An answer about the record: spilled by its poster, not posted.
 		{name: "answered 5xx", status: http.StatusInternalServerError},
+		// StopPostWait bounds the wait for the posts, not the fsync after.
+		{name: "answered 2xx, the last write slow", status: http.StatusAccepted, slow: StopPostWait},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stopDrainState(t)
@@ -1056,12 +1085,18 @@ func TestStopDrainLetsPostsOutFinish(t *testing.T) {
 			// The posts out are answered once the drain has begun.
 			workerStopDrainStep = openGate
 			t.Cleanup(func() { workerStopDrainStep = nil })
-			start := time.Now()
+			pt := timePostWait(t, spill, tc.slow)
+			pt.start = time.Now()
 			if err := drainWorkerEgress(); err != nil {
 				t.Fatalf("drain: %v", err)
 			}
-			if d := time.Since(start); d >= StopPostWait {
-				t.Fatalf("the drain took %v: it waited out StopPostWait for posts answered in ms", d)
+			switch took := time.Since(pt.start); {
+			case pt.waited < 0:
+				t.Fatal("the drain never ended its wait for the posts out")
+			case pt.waited >= StopPostWait:
+				t.Fatalf("the wait for the posts out took %v: it waited out StopPostWait for posts answered in ms", pt.waited)
+			case took < tc.slow:
+				t.Fatalf("the drain took %v: its last write did not wait %v on the spill lock", took, tc.slow)
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -1342,10 +1377,14 @@ func TestStopDrainWaitsForAJobBetweenQueueAndHold(t *testing.T) {
 		// fix the drain took, then read: a job held there was never
 		// written.
 		atStep bool
+		// slow: the last write waits this long, as on a busy disk (#2430,
+		// #2450). The settle bounds the drain's loop, not the fsync after.
+		slow time.Duration
 	}{
 		{name: "the poster holds it within the settle", holdAfter: 10 * time.Millisecond},
 		{name: "the poster holds it between the drain's read and its take", atStep: true},
 		{name: "the poster never does"},
+		{name: "the poster holds it within the settle, the last write slow", holdAfter: 10 * time.Millisecond, slow: workerStopSettle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stopDrainState(t)
@@ -1375,23 +1414,26 @@ func TestStopDrainWaitsForAJobBetweenQueueAndHold(t *testing.T) {
 				workerStopDrainStep = func() { once.Do(posterHolds) }
 				t.Cleanup(func() { workerStopDrainStep = nil })
 			}
-			start := time.Now()
+			pt := timePostWait(t, spill, tc.slow)
+			pt.start = time.Now()
 			if err := drainWorkerEgress(); err != nil {
 				t.Fatal(err)
 			}
-			took := time.Since(start)
+			if took := time.Since(pt.start); pt.waited < 0 || took < tc.slow {
+				t.Fatalf("waited %v, took %v: want the hook run, and the last write %v on the spill lock", pt.waited, took, tc.slow)
+			}
 			got := readWorkerSpillRecords(t, dir)
 			if len(got) != 1 {
 				t.Fatalf("wrote %+v, want one line", got)
 			}
 			if tc.holdAfter > 0 || tc.atStep {
-				if got[0].Kind != "egress" || got[0].Destination != "d:443" || took >= workerStopSettle {
-					t.Fatalf("took %v, wrote %+v: want the held record, before the settle ran out", took, got[0])
+				if got[0].Kind != "egress" || got[0].Destination != "d:443" || pt.waited >= workerStopSettle {
+					t.Fatalf("waited %v, wrote %+v: want the held record, before the settle ran out", pt.waited, got[0])
 				}
 				return
 			}
-			if got[0].Kind != "gap" || got[0].Reason != auditlog.LossWorkerStopped || got[0].Dropped != 1 || got[0].SandboxID != "" || took < workerStopSettle {
-				t.Fatalf("took %v, wrote %+v: want a worker_stopped count after the settle", took, got[0])
+			if got[0].Kind != "gap" || got[0].Reason != auditlog.LossWorkerStopped || got[0].Dropped != 1 || got[0].SandboxID != "" || pt.waited < workerStopSettle {
+				t.Fatalf("waited %v, wrote %+v: want a worker_stopped count after the settle", pt.waited, got[0])
 			}
 		})
 	}

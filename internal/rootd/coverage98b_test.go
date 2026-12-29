@@ -156,14 +156,11 @@ func TestCoverage98WritesAndServer(t *testing.T) {
 	if err := k.EnsureGroup("ok"); err != nil {
 		t.Fatal(err)
 	}
-	blocked := filepath.Join(root, "hidden")
-	if err := os.Mkdir(blocked, 0o755); err != nil {
+	// A file where the folder should be cannot be listed, for every user.
+	// A mode-000 folder would not do: root lists it anyway (#2383).
+	if err := os.WriteFile(filepath.Join(root, "hidden"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(blocked, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(blocked, 0o755) })
 	if _, err := k.Groups("hidden"); err == nil {
 		t.Fatal("Groups of an unreadable folder")
 	}

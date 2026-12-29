@@ -173,14 +173,10 @@ func TestTearDownStateFUSEAndKernel(t *testing.T) {
 }
 
 func TestWriteCredFileWriteFailure(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "cred.json")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-	if err := os.Chmod(path, 0o400); err != nil {
+	// A link to itself cannot be opened for write by any user. A 0400
+	// file would not do: root opens it for write anyway (#2383).
+	path := filepath.Join(t.TempDir(), "cred.json")
+	if err := os.Symlink(path, path); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeCredFile(path, []byte("data")); err == nil {
@@ -468,6 +464,11 @@ func TestCleanupOrphanDirAndSweep(t *testing.T) {
 }
 
 func TestUnmountAllRemoveAllFailure(t *testing.T) {
+	// Root has CAP_DAC_OVERRIDE and removes files from a 0500 folder
+	// anyway, so the remove cannot be made to fail here (#2383).
+	if os.Geteuid() == 0 {
+		t.Skip("root has CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+	}
 	root := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	m, err := New(logger, Config{RootDir: root, CredDir: t.TempDir()})

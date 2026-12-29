@@ -568,6 +568,7 @@ type fakeTemplateSnapshotter struct {
 	calls   int
 	lastReq TemplateSnapshotRequest
 	err     error
+	lateErr error
 	done    chan struct{}
 	block   chan struct{}
 	// nestedVirt is the record the snapshot comes back with.
@@ -595,6 +596,15 @@ func (f *fakeTemplateSnapshotter) SnapshotTemplate(_ context.Context, req Templa
 	}()
 	if block != nil {
 		<-block
+		// lateErr, set while the call is blocked, fails it: a stuck save
+		// that then fails, as one past its deadline does (#2018). Not err:
+		// a test that changes err while a call is blocked means the next
+		// call (TestTemplateResaveClockRestartsWithEachSave).
+		f.mu.Lock()
+		if f.lateErr != nil {
+			err = f.lateErr
+		}
+		f.mu.Unlock()
 	}
 	if err != nil {
 		return nil, err

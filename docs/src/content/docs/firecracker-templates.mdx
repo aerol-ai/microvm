@@ -106,7 +106,7 @@ The build takes a while. There is no callback when it finishes, so check the sta
 | `building_rootfs` | Building the disk from the image. |
 | `snapshotting` | Booting the VM once and saving the paused copy. |
 | `ready` | Done. Sandboxes start from the snapshot, which is fast. |
-| `ready_no_snapshot` | The disk is built, but saving the snapshot failed (see `snapshotError`). Sandboxes still work, but they boot the kernel normally, which is slower. |
+| `ready_no_snapshot` | The disk is built, but saving the snapshot failed (see `snapshotError`). Sandboxes still work, but they boot the kernel normally, which is slower. [Rebuild](#rebuild-a-template) it to try the snapshot again. |
 | `failed` | The build failed. `lastError` says why. Delete the template and create it again. |
 | `unhealthy` | A rebuild is running, or the snapshot was found damaged. |
 
@@ -270,7 +270,7 @@ Templates built by an older release are different: their sandboxes can write onl
 
 The server counts these templates in its `aerolvm_firecracker_templates_needing_recreate` metric, and logs a warning for each one at start and when you list templates. It never rebuilds one by itself.
 
-After an upgrade, the server may save some templates again, one at a time. A template it is saving again is left out of the count until that save ends, because the new save can fix it. If one save runs longer than the template build timeout (`SB_FIRECRACKER_TEMPLATE_BUILD_TIMEOUT`, 45 minutes by default), the server logs a warning that names that template, and its `aerolvm_firecracker_template_resaves_stuck` metric goes to 1. The templates waiting behind that save are then counted. The metric goes back to 0 when the save ends.
+After an upgrade, the server may save some templates again, one at a time. The template it is saving and the templates waiting for their turn are left out of the count until their save ends, because the new save can fix them. If one save runs longer than the template build timeout (`SB_FIRECRACKER_TEMPLATE_BUILD_TIMEOUT`, 45 minutes by default), the server logs a warning that names that template, and its `aerolvm_firecracker_template_resaves_stuck` metric goes to 1. The server then counts that template and every template waiting behind it. The metric goes back to 0 when the save ends, whether the save worked or failed.
 
 Two things do not work yet for a sandbox made from a template with the writable disk, with or without `containerCommand`: saving it as a snapshot with `createSnapshot`, and setting `overlay_size_gb` on the create. Both are refused with a plain error. See [How a template sandbox writes to its disk](/firecracker-hydration/#how-a-template-sandbox-writes-to-its-disk) for how it works.
 
@@ -331,7 +331,8 @@ Two things do not work yet for a sandbox made from a template with the writable 
 A rebuild makes a new snapshot from the disk the template already has. Rebuild when:
 
 - the snapshot is damaged and you want it fixed before the next create;
-- the server's kernel was upgraded. A rebuild picks up the change.
+- the server's kernel was upgraded. A rebuild picks up the change;
+- the template is `ready_no_snapshot`: its disk was built, but saving the snapshot failed, for example because the server was busy. A rebuild tries the snapshot again with the same disk and the same template ID. If it fails again, the template goes back to `ready_no_snapshot` with the new error, and its disk is unchanged. If the disk itself is bad, every rebuild fails the same way. Then delete the template and create it again.
 
 The server also saves a template's snapshot again on its own when it was saved under a different `SB_FIRECRACKER_NESTED_VIRT` setting than the server's, such as every template saved before v0.7.8. It does this after it starts, one template at a time. The template stays `ready` the whole time: until its new snapshot is in place, new sandboxes from it start from the old one, with the CPU features it was saved with. If a save fails, the template keeps its old snapshot and the server tries again at its next start.
 
@@ -339,7 +340,9 @@ The same happens after an upgrade that changes Firecracker's snapshot format, su
 
 A rebuild does not pick up a new toolbox (the helper program inside each sandbox). The toolbox is copied onto the template's disk when the template is created, and a rebuild reuses that disk. After a toolbox upgrade, delete the template and create it again.
 
-It is safe to call many times at once. Parallel calls for the same `ready` template start only one rebuild. The call returns the template with status `unhealthy`. Wait for it to become `ready` again.
+It is safe to call many times at once. Parallel calls for the same `ready` or `ready_no_snapshot` template start only one rebuild. The call returns the template with status `unhealthy`. Wait for it to become `ready` again.
+
+While the template is `unhealthy`, creates from it boot its disk, which is slower. While it is `snapshotting`, creates from it fail, in a cluster too. Creates work again once it is `ready`, or `ready_no_snapshot` after a failed rebuild.
 
 <Tabs syncKey="lang">
   <TabItem label="TypeScript">
@@ -388,8 +391,8 @@ Some statuses cannot be rebuilt. The server answers with `412 Precondition Faile
 
 | Current status | Why |
 |---|---|
-| `pending`, `building_rootfs`, `snapshotting` | The first build is still running. |
-| `ready_no_snapshot` | There is no snapshot to rebuild from. Delete the template and create it again. |
+| `pending`, `building_rootfs`, `snapshotting` | The first build or a rebuild is still running. |
+| `ready_no_snapshot` | Only when the server takes no snapshots (`SB_FIRECRACKER_SNAPSHOT_ENABLED=false`). Otherwise the rebuild runs. |
 | `failed` | The first build failed. Delete the template and create it again. |
 
 If the template is already `unhealthy`, the call returns it unchanged. A rebuild is already running, or the server starts it again on its next restart.

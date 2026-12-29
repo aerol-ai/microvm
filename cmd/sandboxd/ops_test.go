@@ -138,6 +138,8 @@ func TestOpsCLIErrors(t *testing.T) {
 		{runRestoreCLI, []string{"--input", "/nonexistent.tgz", "--force"}, 1, "backup archive not found"},
 		{runRecoverQuorumCLI, []string{"--config-dir", etc, "--node-id", "server-2"}, 2, "is not this node"},
 		{runRecoverQuorumCLI, []string{"--config-dir", etc, "--raft-dir", t.TempDir()}, 1, "no Raft data"},
+		{runRecoverQuorumCLI, []string{"--config-dir", etc, "--peers", "server-0:7001"}, 2, "--peers goes with --rejoin"},
+		{runRecoverQuorumCLI, []string{"--config-dir", etc, "--rejoin", "--peers", "server-0"}, 2, `"server-0" is not host:port`},
 	} {
 		var stderr bytes.Buffer
 		if code := tc.run(tc.args, io.Discard, &stderr); code != tc.code || !strings.Contains(stderr.String(), tc.want) {
@@ -293,5 +295,27 @@ func TestIsDaemonArgv(t *testing.T) {
 		if !isDaemonArgv(argv) {
 			t.Errorf("%v read as not the daemon (main runs it)", argv)
 		}
+	}
+}
+
+// #2469: the seed rejoins a cell another server leads with --rejoin
+// --peers. Before, --peers was no flag and --rejoin refused the seed, so a
+// seed pod had no way back.
+func TestRecoverQuorumCLIRejoinsTheSeed(t *testing.T) {
+	etc, lib, _ := opsNode(t)
+	clusterEnv := filepath.Join(etc, "cluster.env")
+	if err := os.WriteFile(clusterEnv, []byte("SB_ENABLE_CLUSTER=true\nSB_CLUSTER_BOOTSTRAP=true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runRecoverQuorumCLI([]string{"--config-dir", etc, "--rejoin", "--peers", "c-server-1.c-servers.ns.svc:7001"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	b, err := os.ReadFile(clusterEnv)
+	if err != nil || string(b) != "SB_ENABLE_CLUSTER=true\nSB_CLUSTER_BOOTSTRAP=false\nSB_BOOTSTRAP_PEERS=c-server-1.c-servers.ns.svc:7001\n" {
+		t.Fatalf("cluster.env %q %v", b, err)
+	}
+	if m, _ := filepath.Glob(filepath.Join(lib, "raft.pre-rejoin.*")); len(m) != 1 {
+		t.Fatalf("rejoin moved %v\n%s", m, stdout.String())
 	}
 }

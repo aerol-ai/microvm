@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"expvar"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -75,6 +76,24 @@ func TestExitStatusOf(t *testing.T) {
 				t.Fatalf("status %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestWorkerExitStatusString: ErrWorkerKeepsEnding's message says how the
+// last worker ended, so each kind of status reads as itself.
+func TestWorkerExitStatusString(t *testing.T) {
+	for _, tc := range []struct {
+		exit workerExitStatus
+		want string
+	}{
+		{workerExitStatus{}, "an unknown exit status"},
+		{workerExitStatus{known: true, code: 3}, "exit status 3"},
+		// The signal's name differs by OS ("killed" on Linux).
+		{workerExitStatus{known: true, code: -1, signal: syscall.SIGKILL}, "signal " + syscall.SIGKILL.String()},
+	} {
+		if got := tc.exit.String(); got != tc.want {
+			t.Errorf("%+v reads %q, want %q", tc.exit, got, tc.want)
+		}
 	}
 }
 
@@ -182,8 +201,11 @@ func TestSupervisorNotesUndrainedEnds(t *testing.T) {
 		{name: "a quarantined worker, then its Stop", modes: []string{"ignore"}, how: "quarantine", want: WorkerEndQuarantined},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sup, notes, sock := endSupervisor(t, tc.modes...)
+			// Read before the worker starts: a "self" worker ends right
+			// after it says it is ready, so its watch may count the end
+			// before endSupervisor returns.
 			before := endCount(tc.want)
+			sup, notes, sock := endSupervisor(t, tc.modes...)
 			switch tc.how {
 			case "self":
 				notes.wait(t)
@@ -343,6 +365,9 @@ func TestSupervisorNotesNoEndBeforeReady(t *testing.T) {
 		{name: "ignores SIGTERM before it serves; Stop kills it", script: "trap '' TERM; while :; do sleep 0.05; done", stop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// No wait and no limit: the loop of #2381, which this test
+			// needs many ends of.
+			respawnPolicy(t, 0, 0, math.MaxInt, time.Minute)
 			var spawns atomic.Int64
 			sup := NewSupervisor(func(ctx context.Context, socketPath string) (*exec.Cmd, error) {
 				spawns.Add(1)
@@ -372,7 +397,8 @@ func TestSupervisorNotesNoEndBeforeReady(t *testing.T) {
 				}
 				return
 			}
-			// exited respawns at once: let it start this many workers.
+			// With no wait, exited respawns at once: let it start this many
+			// workers.
 			deadline := time.Now().Add(20 * time.Second)
 			for spawns.Load() < starts && time.Now().Before(deadline) {
 				time.Sleep(5 * time.Millisecond)

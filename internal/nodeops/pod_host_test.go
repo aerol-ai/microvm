@@ -235,7 +235,7 @@ func TestRecoverQuorumStartInAPodChangesNothing(t *testing.T) {
 		{name: "pod, rejoin, --start", pod: true, rejoin: true, start: true, refused: true,
 			want: []string{"nothing was changed", "Run `sandboxd recover-quorum --rejoin` without --start", "aerolvm.io/maintenance-"}},
 		{name: "pod, survivor", pod: true, wantWork: true,
-			want:  []string{"aerolvm.io/maintenance- (this server only", "one at a time and only once this node leads", "kubectl exec <server pod> -- sandboxd recover-quorum --rejoin"},
+			want:  []string{"aerolvm.io/maintenance- (this server only", "one at a time and only once this node leads", "kubectl exec <server pod> -- sandboxd recover-quorum --rejoin --peers <this server's gossip address, host:7001>\n"},
 			never: []string{"systemctl", "start sandboxd on this node only"}},
 		{name: "pod, rejoin", pod: true, rejoin: true, wantWork: true,
 			want:  []string{"aerolvm.io/maintenance-; it rejoins through gossip"},

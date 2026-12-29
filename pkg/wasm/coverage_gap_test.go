@@ -102,6 +102,12 @@ func TestCoverageGap_ReadSnapshotDirIsolatedMismatchErrors(t *testing.T) {
 }
 
 func TestCoverageGap_WriteSnapshotDirReadOnlyParent(t *testing.T) {
+	// Root has CAP_DAC_OVERRIDE and makes the temporary folder in a 0555
+	// parent anyway, so the write cannot be made to fail here (#2383).
+	// TestSnapshotCodec_MoreErrors fails the write for every user.
+	if os.Geteuid() == 0 {
+		t.Skip("root has CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+	}
 	parent := t.TempDir()
 	dst := filepath.Join(parent, "snap")
 	if err := WriteSnapshotDir(dst, SnapshotCapture{Memory: []byte("x")}); err != nil {

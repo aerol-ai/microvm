@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
@@ -48,6 +49,20 @@ func TestNewestSnapshotVoters(t *testing.T) {
 	writeSnapshotMeta(t, dir, 9, "node-a")
 	write(t, filepath.Join(dir, "snapshots", "broken", "meta.json"), "{")
 	write(t, filepath.Join(dir, "snapshots", "stray-file"), "x")
+	// A link in a snapshot's place, or in its meta.json's, is not followed:
+	// both point at a newer snapshot with three voters.
+	elsewhere := t.TempDir()
+	writeSnapshotMeta(t, elsewhere, 20, "node-x", "node-y", "node-z")
+	symlink(t, filepath.Join(elsewhere, "snapshots", "1-20-1"), filepath.Join(dir, "snapshots", "1-20-1"))
+	symlink(t, filepath.Join(elsewhere, "snapshots", "1-20-1", "meta.json"), filepath.Join(dir, "snapshots", "1-21-1", "meta.json"))
+	// A fifo in meta.json's place is not read: a read would wait for a
+	// writer.
+	if err := os.MkdirAll(filepath.Join(dir, "snapshots", "1-22-1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "snapshots", "1-22-1", "meta.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	got, ok := newestSnapshotVoters(dir)
 	if !ok || strings.Join(got, ",") != "node-a" {
 		t.Fatalf("voters = %v, %v", got, ok)
@@ -79,7 +94,8 @@ func TestReportRestoredGeneration(t *testing.T) {
 				writeSnapshotMeta(t, dir, 7, tc.voters...)
 			}
 			var out, errOut bytes.Buffer
-			reportRestoredGeneration(&out, &errOut, dir, node, tc.peers)
+			voters, ok := newestSnapshotVoters(dir)
+			reportRestoredGeneration(&out, &errOut, voters, ok, node, tc.peers)
 			if !strings.Contains(out.String(), tc.want) {
 				t.Fatalf("output %q, want %q", out.String(), tc.want)
 			}
@@ -113,5 +129,71 @@ func TestRestoreAsksTheNextBootAboutTheGeneration(t *testing.T) {
 	}
 	if !strings.Contains(out, "the cell gets a new generation id") || !strings.Contains(out, "WARNING: this node's settings list peers to join") {
 		t.Fatalf("output:\n%s", out)
+	}
+}
+
+// TestRestoreRequestFollowsNoLink (#2169): the request is written through
+// the restored Raft folder's handle, reached as every restore write is. A
+// link put in the folder's place before that step is refused, and nothing
+// is written where it points.
+func TestRestoreRequestFollowsNoLink(t *testing.T) {
+	src := newDefaultNode(t, "SB_NODE_ID=node-a\n")
+	makeDB(t, filepath.Join(src.lib, "state.db"), "restored")
+	writeSnapshotMeta(t, filepath.Join(src.lib, "raft"), 12, "node-a")
+	archive := src.backup(t, BackupOptions{}).Output
+
+	dst := t.TempDir()
+	raftDir := filepath.Join(dst, "var", "lib", "sandboxd", "raft")
+	elsewhere := t.TempDir()
+	setRestoreHook(t, func(stage, _ string) {
+		if stage == "keys" {
+			rename(t, raftDir, raftDir+".real")
+			symlink(t, elsewhere, raftDir)
+		}
+	})
+	_, out, err := restore(t, RestoreOptions{Input: archive, TargetRoot: dst})
+	if err == nil || !strings.Contains(err.Error(), "is a link") {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+	if got := files(t, elsewhere); len(got) != 0 {
+		t.Fatalf("written through the link: %v", got)
+	}
+}
+
+// TestRestoreReportReadsTheFolderItWrote (#2169): the report reads the
+// snapshot through the same handle the request went through. A link put
+// in the Raft folder's place after the request is written is not read: the
+// report is the restored backup's (one voter, this node), not the three
+// voters of the folder the link points to.
+func TestRestoreReportReadsTheFolderItWrote(t *testing.T) {
+	src := newDefaultNode(t, "SB_NODE_ID=node-a\n")
+	makeDB(t, filepath.Join(src.lib, "state.db"), "restored")
+	writeSnapshotMeta(t, filepath.Join(src.lib, "raft"), 12, "node-a")
+	archive := src.backup(t, BackupOptions{}).Output
+
+	dst := t.TempDir()
+	raftDir := filepath.Join(dst, "var", "lib", "sandboxd", "raft")
+	elsewhere := t.TempDir()
+	writeSnapshotMeta(t, elsewhere, 30, "node-x", "node-y", "node-z")
+	swapped := false
+	setRestoreHook(t, func(stage, p string) {
+		if stage == "temp" && strings.Contains(filepath.Base(p), raftlogdir.RestoreRequestName) {
+			rename(t, raftDir, raftDir+".real")
+			symlink(t, elsewhere, raftDir)
+			swapped = true
+		}
+	})
+	_, out, err := restore(t, RestoreOptions{Input: archive, TargetRoot: dst})
+	if err != nil || !swapped {
+		t.Fatalf("restore: %v (swapped %v)\n%s", err, swapped, out)
+	}
+	if !strings.Contains(out, "this node is the only voter") || strings.Contains(out, "3 voters") {
+		t.Fatalf("the report read through the link:\n%s", out)
+	}
+	if _, err := os.Lstat(filepath.Join(raftDir+".real", raftlogdir.RestoreRequestName)); err != nil {
+		t.Fatalf("the request is not in the folder the walk opened: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(elsewhere, raftlogdir.RestoreRequestName)); err == nil {
+		t.Fatal("the request was written through the link")
 	}
 }

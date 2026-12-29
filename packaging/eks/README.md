@@ -293,6 +293,10 @@ A stack without the five inputs makes exactly what it made before.
 - **Managed mode is chosen when the stack is made.** A cell keeps the shape
   it started in, and EKS sets a cluster's Secrets key only when it makes
   the cluster. The input check refuses turning it on or off in an update.
+- **`EnrollUrl` stays as it was made.** A cell belongs to the Aerol
+  service it enrolled with, so the input check refuses an update that
+  changes `EnrollUrl` (a trailing slash does not count). To move a cell to
+  another Aerol service, make a new stack from the console's launch link.
 - **The token never leaves its secret.** The `Install` resource's
   properties reach CodeBuild as plain environment variables, and a custom
   resource's Lambda gets its properties unmasked. So `Install` gets only

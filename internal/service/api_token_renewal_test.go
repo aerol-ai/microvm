@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"expvar"
 	"fmt"
@@ -593,8 +594,12 @@ func (c *renewalCluster) WriteAPIToken(ctx context.Context, req cluster.APIToken
 	}
 	cur, ok := c.rows[req.Token.ID]
 	if c.unstable && ok {
-		cur.SecretHash = append([]byte{1}, cur.SecretHash[1:]...)
-		cur.SecretHash[0] ^= byte(len(c.writes))
+		// The real hash with one more byte, a count of the writes: it
+		// changes on every write and, one byte too long, can never be a
+		// hash the renewal makes again. Changing a byte in place could
+		// land on the real value (1 time in 256 for one byte), and the
+		// renewal would then settle (#2445).
+		cur.SecretHash = append(cur.SecretHash[:sha256.Size:sha256.Size], byte(len(c.writes)))
 		c.rows[cur.ID] = cur
 		return cluster.APITokenWriteResponse{Token: cur}, nil
 	}

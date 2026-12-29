@@ -290,6 +290,8 @@ variable "nodes" {
       with_amd_gpu     (bool,    default var.default_with_amd_gpu)
       idle_timeout_min (number,  default var.default_idle_timeout_min; 0 disables)
       extra_user_data  (string,  default ""; appended to bootstrap.sh)
+      early_user_data  (string,  default var.default_early_user_data; runs
+                        first in bootstrap.sh, before anything can fail)
       sandboxd_env     (map(string), default {}; merged over var.extra_sandboxd_env)
       tags             (map(string), default {})
       blank            (bool,    default false; plain Ubuntu, nothing installed,
@@ -314,6 +316,7 @@ variable "nodes" {
     with_amd_gpu          = optional(bool)
     idle_timeout_min      = optional(number)
     extra_user_data       = optional(string, "")
+    early_user_data       = optional(string)
     # sandboxd_env is merged OVER var.extra_sandboxd_env for this node, so a
     # hetero topology can give ingress-only and worker-only nodes different
     # SB_* profiles (audit rate limits, jail settings) from one node map.
@@ -464,6 +467,35 @@ variable "default_idle_timeout_min" {
   default     = 0
 }
 
+# Shell lines a node runs first, before anything in its bootstrap can fail
+# (#2395). extra_user_data runs last, after install.sh and the sandboxd
+# restart, and the bootstrap runs with set -e, so a cost guard set there
+# (shutdown -h +<minutes>) never starts on a node whose bootstrap fails
+# early: the case it is most needed for. Empty renders the same bytes as
+# before this existed, so no node is replaced (user_data_replace_on_change).
+variable "default_early_user_data" {
+  description = "Shell lines every node runs first in its bootstrap, right after the log redirect and before anything that can fail, blank nodes too. Per-node override via nodes[*].early_user_data. The integration harness puts its cost guard here (shutdown -h +<minutes>). Empty (the default) changes nothing."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+# What a node does when its own OS shuts down. null (the default) leaves
+# the instance attribute unset: AWS's default, stop, and no change to an
+# existing node. The integration harness sets terminate, so its cost guard
+# ends a node instead of leaving a stopped one whose volume and stack stay.
+# A stop through the EC2 API (the disruptive tests' stop-instances) is not
+# an OS shutdown, so this does not change it.
+variable "instance_initiated_shutdown_behavior" {
+  description = "What every node does when its OS shuts down (shutdown -h, poweroff): \"stop\" or \"terminate\". null (the default) leaves AWS's default, stop, and plans no change."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.instance_initiated_shutdown_behavior == null || contains(["stop", "terminate"], coalesce(var.instance_initiated_shutdown_behavior, "stop"))
+    error_message = "instance_initiated_shutdown_behavior must be \"stop\", \"terminate\" or null."
+  }
+}
 variable "firecracker" {
   description = <<-EOT
     Firecracker bootstrap settings for Terraform-managed hosts.
@@ -1049,6 +1081,19 @@ variable "seed_wait_max_seconds" {
   description = "How long a joiner will poll S3 for the seed's gossip key + TLS bundle before giving up."
   type        = number
   default     = 1800
+}
+
+# Off by default because it changes the seed's user data, and
+# user_data_replace_on_change then replaces the seed and, through
+# replace_triggered_by, every joiner. The signer runs only while the cluster
+# is first built, so a running cluster gains nothing from turning it on.
+variable "sign_node_role" {
+  description = "With one_line_join = false: the seed's CSR signer stamps each joiner's join role in its certificate (DNS:role:<role>), so the cluster can set SB_CLUSTER_RAFT_REQUIRE_ROLE. Set it for a NEW cluster. Never turn it on for a running cluster: it changes the seed's user data, which replaces the seed and every node. No effect with one_line_join = true, whose certificates already name the role."
+  type        = bool
+  default     = false
+  # A root that passes null gets the default, not a null the template can't
+  # branch on.
+  nullable = false
 }
 
 variable "caddy_shared_cert_storage" {

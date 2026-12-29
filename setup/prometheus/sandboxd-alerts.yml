@@ -952,7 +952,9 @@ groups:
       # Refused Raft connections, by reason in key: not_server,
       # record_not_server, no_role, tombstoned, wrong_node, no_node_id. A
       # healthy cluster refuses none; a removed server that still runs is
-      # the usual cause.
+      # the usual cause. sandboxd makes every key at 0 when it starts, so
+      # a node's first refusal counts (#2074); a lone one does not page
+      # (testdata/sandboxd-cluster-sustained-refusal.test.yaml).
       - alert: SandboxdClusterRaftPeerRefused
         expr: sum by (instance, key) (increase(aerolvm_cluster_raft_peer_refusals_total[15m])) > 0
         for: 15m
@@ -1630,6 +1632,27 @@ groups:
           description: "{{ $labels.aerolvm_cluster }}: {{ $value }} server(s) in a cell with remote workers do not set SB_CLUSTER_LINK_LISTEN. While one of them leads, no worker behind the link fails over. Set SB_CLUSTER_LINK_LISTEN on every server."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cluster-brake.md#sandboxdclusterlinkserversmissing"
 
+  # The cut-off window's tombstone filter (#2111). While the window is
+  # open, each delete past the first 250,000 goes into a fixed 8 MiB Bloom
+  # filter that never grows. Its false-positive rate, estimated from its
+  # fill, is 1 % at about 7 million ids. Each false positive holds one
+  # cut-off copy for an admin: safe, but past 1 % the filter holds copies
+  # it should let through. Every server of the cell applies the same
+  # deletes and reports the same value, so the rule takes one per cell.
+  - name: sandboxd.cutoff
+    interval: 30s
+    rules:
+      - alert: SandboxdCutoffTombstoneFilterFilling
+        expr: max by (aerolvm_cluster) (aerolvm_cutoff_filter_false_positive_ppm) >= 10000
+        for: 5m
+        labels:
+          severity: warning
+          component: cluster
+        annotations:
+          summary: "The cut-off window's tombstone filter holds 1 in 100 registering copies by mistake"
+          description: "{{ $labels.aerolvm_cluster }}: the cut-off window has been open long enough that its tombstone filter now matches {{ $value }} ids per million that were never deleted. Each match holds one cut-off copy for an admin instead of registering it. The filter only empties when the window closes."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#sandboxdcutofftombstonefilterfilling"
+
   # A remote-mode node's link to its control cell (plans/managed-sandbox-
   # plane.md Phase 7 item 8). aerolvm_cluster_cell_link_up{key=<cell>} is 1
   # while the link is up: on a gateway, it holds a session to the cell and
@@ -2281,6 +2304,9 @@ groups:
           summary: "user calls keep going to workers this gateway does not see alive"
           description: "{{ $labels.instance }} refused more than 10 user calls in 10 minutes because the orchestrator named a worker its own gossip does not hold alive. A few during a worker join or loss are normal; this many means its gossip and the orchestrator's view disagree. Callers get a 503 with Retry-After."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/byoc-route-wall.md#remote-forward-worker-unseen-sandboxdremoteforwardworkerunseen"
+      # Relays that keep being refused. sandboxd makes every key at 0 when
+      # it starts, so a gateway's first refusal counts (#2074); a lone one
+      # does not page (testdata/sandboxd-cluster-sustained-refusal.test.yaml).
       - alert: SandboxdLinkRelayRefused
         expr: sum by (instance, key) (increase(aerolvm_cluster_link_relay_refusals_total{key=~"role|address|port"}[10m])) > 0
         for: 10m
@@ -2487,7 +2513,7 @@ groups:
           component: cell-generation
         annotations:
           summary: "a worker holds sandboxes the cell cannot prove deleted"
-          description: "{{ $labels.instance }} came back to a remote cell with {{ $value }} sandbox(es) the cell has no placement for and no record of deleting, older than SB_AUDIT_DELETED_GRACE (any age when it is 0). A flat cluster would destroy them; a remote cell holds them: they keep running, but nothing starts, moves or deletes them. Keep or delete each one from aerolvm unplaced list --reason unproven."
+          description: "{{ $labels.instance }} came back to a remote cell with {{ $value }} sandbox(es) the cell has no placement for and no record of deleting, older than SB_AUDIT_DELETED_GRACE (any age when it is 0). A flat cluster would destroy them; a remote cell holds them: they keep running, but nothing starts, moves or deletes them. Once the cell has a record that it deleted one of them, the worker stops it and keeps its disk. Keep or delete each one from aerolvm unplaced list --reason unproven."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#unproven-copies-held-sandboxdunprovencopiesheld"
       # N1 (internal/cluster/delete_proof_await.go): in a remote cell a
       # delete's record waits until the nodes that may hold a copy say it

@@ -1538,8 +1538,12 @@ func (d *Driver) ensureImage(ctx context.Context, client *Client, ref string, au
 	image, err := d.pullImage(ctx, client, ref, auth)
 	finishMetric(err)
 	// A registry failure that passes is a 503 with Retry-After for the
-	// caller, not the catch-all 400.
-	return image, dockerpkg.TransientPullError(err, d.cfg.PullFailureBackoff)
+	// caller, not the catch-all 400. Retry-After is the backoff this
+	// failure started, which may be far below the limit.
+	if err != nil {
+		err = dockerpkg.TransientPullError(err, d.pullRetryAfter(ref, time.Now()))
+	}
+	return image, err
 }
 
 // pullImage is ensureImage's registry half: the image is not in the local
@@ -1623,6 +1627,10 @@ func (d *Driver) pullImage(ctx context.Context, client *Client, ref string, auth
 		}
 		return nil, err
 	}
+	if led {
+		// A pull that worked ends the streak (dockerpkg.NextPullStreak).
+		d.clearPullFailure(ref)
+	}
 	return res.(cntr.Image), nil
 }
 
@@ -1630,11 +1638,14 @@ func (d *Driver) pullImage(ctx context.Context, client *Client, ref string, auth
 // short text, capped (docker.FlattenPullCause): it is kept for the whole
 // backoff, and the registry's error can carry up to 64 KB of response body.
 // transient is docker.TransientPullFailure of the failure, decided when it
-// failed: the backoff's refusals are a 503 only if it is.
+// failed: the backoff's refusals are a 503 only if it is. streak counts
+// the failures in a row it ends (docker.NextPullStreak): the entry outlives
+// its backoff so the next failure can read it.
 type pullFailure struct {
 	until     time.Time
 	cause     string
 	transient bool
+	streak    int
 }
 
 // pullFailureOf is ref's backoff, if it still runs at now.
@@ -1645,34 +1656,63 @@ func (d *Driver) pullFailureOf(ref string, now time.Time) (pullFailure, bool) {
 	d.pullFailMu.Lock()
 	defer d.pullFailMu.Unlock()
 	fail, ok := d.pullFails[ref]
-	if ok && !now.Before(fail.until) {
-		delete(d.pullFails, ref)
+	if !ok {
 		return pullFailure{}, false
 	}
-	return fail, ok
+	if now.Before(fail.until) {
+		return fail, true
+	}
+	// Run out, but kept for its streak until it is forgotten.
+	if dockerpkg.PullFailureForgotten(fail.until, now, d.cfg.PullFailureBackoff) {
+		delete(d.pullFails, ref)
+	}
+	return pullFailure{}, false
 }
 
-// recordPullFailure starts ref's backoff, and drops every entry whose
-// backoff has run out: failures are rare enough for the walk, and a ref
-// that failed once and is never asked for again would otherwise stay.
+// pullRetryAfter is the Retry-After of a pull of ref that just failed:
+// what is left of the backoff it started, else the limit.
+func (d *Driver) pullRetryAfter(ref string, now time.Time) time.Duration {
+	d.pullFailMu.Lock()
+	defer d.pullFailMu.Unlock()
+	if fail, ok := d.pullFails[ref]; ok && now.Before(fail.until) {
+		return fail.until.Sub(now)
+	}
+	return d.cfg.PullFailureBackoff
+}
+
+// recordPullFailure starts ref's backoff: short for the first failure of
+// the transport, longer for each one in a row after it, and the whole limit
+// for a rate limit or a failure that will not pass (docker.PullBackoff). It
+// drops every entry that no longer counts toward a streak: failures are
+// rare enough for the walk, and a ref that failed once and is never asked
+// for again would otherwise stay.
 func (d *Driver) recordPullFailure(ref string, err error, now time.Time) {
-	backoff := d.cfg.PullFailureBackoff
-	if backoff <= 0 {
+	limit := d.cfg.PullFailureBackoff
+	if limit <= 0 {
 		return
 	}
-	fail := pullFailure{until: now.Add(backoff), cause: dockerpkg.FlattenPullCause(err),
-		transient: dockerpkg.TransientPullFailure(err)}
+	transient := dockerpkg.TransientPullFailure(err)
 	d.pullFailMu.Lock()
 	defer d.pullFailMu.Unlock()
 	if d.pullFails == nil {
 		d.pullFails = make(map[string]pullFailure)
 	}
+	prev, ok := d.pullFails[ref]
+	streak := dockerpkg.NextPullStreak(prev.streak, prev.until, ok, now, limit)
 	for k, f := range d.pullFails {
-		if !now.Before(f.until) {
+		if dockerpkg.PullFailureForgotten(f.until, now, limit) {
 			delete(d.pullFails, k)
 		}
 	}
-	d.pullFails[ref] = fail
+	d.pullFails[ref] = pullFailure{until: now.Add(dockerpkg.PullBackoff(limit, streak, dockerpkg.PullBackoffStartsShort(err))),
+		cause: dockerpkg.FlattenPullCause(err), transient: transient, streak: streak}
+}
+
+// clearPullFailure drops ref's entry after a pull that worked.
+func (d *Driver) clearPullFailure(ref string) {
+	d.pullFailMu.Lock()
+	defer d.pullFailMu.Unlock()
+	delete(d.pullFails, ref)
 }
 
 // refHasTag reports whether the ref's final path component carries a :tag or

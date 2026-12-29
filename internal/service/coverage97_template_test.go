@@ -41,15 +41,18 @@ func TestCoverage97TemplateCleanupFailures(t *testing.T) {
 	svc.templateCIDAllocator = cids
 	// Files that cannot be removed fail the delete and keep the row and
 	// its CID: the row is the only record of them (review R16).
-	if err := svc.DeleteTemplate(ctx, "tpl-clean"); err == nil {
-		t.Fatal("DeleteTemplate of a template whose files cannot be removed succeeded")
-	}
-	if _, err := st.GetTemplate(ctx, "tpl-clean"); err != nil {
-		t.Fatalf("row after a failed file remove = %v, want it kept", err)
-	}
-	if len(cids.releaseIDs) != 0 {
-		t.Fatalf("CID released for a kept row: %v", cids.releaseIDs)
-	}
+	t.Run("files that cannot be removed", func(t *testing.T) {
+		skipIfRoot(t)
+		if err := svc.DeleteTemplate(ctx, "tpl-clean"); err == nil {
+			t.Fatal("DeleteTemplate of a template whose files cannot be removed succeeded")
+		}
+		if _, err := st.GetTemplate(ctx, "tpl-clean"); err != nil {
+			t.Fatalf("row after a failed file remove = %v, want it kept", err)
+		}
+		if len(cids.releaseIDs) != 0 {
+			t.Fatalf("CID released for a kept row: %v", cids.releaseIDs)
+		}
+	})
 	if err := writeTemplateManifest(t.TempDir(), templateManifest{SourceImage: "img"}); err == nil {
 		t.Fatal("manifest write onto a directory succeeded")
 	}
@@ -122,6 +125,16 @@ func TestCoverage97SyncAllowedPortsWithoutRuntime(t *testing.T) {
 		Runtime:      models.RuntimeDocker,
 		ExposedPorts: []models.ExposedPort{{Port: 80}},
 	})
+}
+
+// skipIfRoot skips a (sub)test whose failure is a write or remove the
+// kernel refuses. Root has CAP_DAC_OVERRIDE, so it is refused nothing in a
+// 0555 folder (#2383).
+func skipIfRoot(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root has CAP_CHOWN and CAP_DAC_OVERRIDE: the kernel refuses nothing here")
+	}
 }
 
 func lockedRootfs(t *testing.T) string {

@@ -110,9 +110,18 @@ observer. If the count is stuck:
    ```
 
    A `412 Precondition Failed` means the row is in a state that's not
-   safely rebuildable (`pending`, `building_rootfs`, `snapshotting`,
-   `ready_no_snapshot`, or `failed`). For `ready_no_snapshot` and `failed`
-   the only path forward today is to delete the template and re-register.
+   safely rebuildable (`pending`, `building_rootfs`, `snapshotting`, or
+   `failed`). For `failed`, delete the template and register it again.
+
+   A `ready_no_snapshot` template is rebuilt from the disk it already has.
+   It goes to `unhealthy`, then `snapshotting`, then `ready`. If the
+   snapshot fails again, it goes back to `ready_no_snapshot` with the new
+   `snapshot_error`, and its disk is unchanged. While it is `snapshotting`,
+   creates from it fail on this node (issue #2537). The call answers 412
+   for a `ready_no_snapshot` template only when this node takes no
+   snapshots (`SB_FIRECRACKER_SNAPSHOT_ENABLED=false`). If the disk itself
+   is bad, every rebuild fails the same way: delete the template and
+   register it again.
 
 3. If the rebuild keeps failing, check VMM logs and CID allocator:
 

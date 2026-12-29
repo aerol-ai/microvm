@@ -323,7 +323,14 @@ func TestCoverage95ClientInstanceLoadedUnexpectedType(t *testing.T) {
 func TestCoverage95ServerCheckpointWriteSnapshotError(t *testing.T) {
 	eng := &successNetworkEngine{fakeNetworkAwareEngine: fakeNetworkAwareEngine{}}
 	s := &Server{eng: eng}
-	chk, _ := encodePayload(checkpointPayload{OutDir: filepath.Join("/no", "such", "checkpoint", "dir"), Meta: wasmengine.SnapshotConfig{}})
+	// A file where a folder should be fails the snapshot's mkdir for every
+	// user, inside the test's own folder. A missing path at / would not
+	// do: root makes it, and leaves it on the host (#2383).
+	blocker := filepath.Join(t.TempDir(), "blocker")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chk, _ := encodePayload(checkpointPayload{OutDir: filepath.Join(blocker, "dir"), Meta: wasmengine.SnapshotConfig{}})
 	c1, c2 := net.Pipe()
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(c2) }()

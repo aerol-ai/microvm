@@ -412,6 +412,13 @@ func Exe(pid int) (string, error) {
 	return os.Readlink(filepath.Join(ProcRoot, strconv.Itoa(pid), "exe"))
 }
 
+// Root is pid's root folder, as /proc/<pid>/root names it: "/" for a
+// process that never chrooted, its chroot for one that did. A folder
+// removed since has " (deleted)" after its name.
+func Root(pid int) (string, error) {
+	return os.Readlink(filepath.Join(ProcRoot, strconv.Itoa(pid), "root"))
+}
+
 // cgroupV2Path is the path on the "0::" line of a /proc/<pid>/cgroup file.
 func cgroupV2Path(file string) (string, error) {
 	raw, err := os.ReadFile(file)
