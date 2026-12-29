@@ -560,9 +560,14 @@ One case writes no record for anyone: the cluster's audit gate is closed
 while a live member runs a build too old to read caller records. The
 `fleet ticket taken` log line is still written.
 
-Aerol's own action log (managed plane Phase 4 g) is not built yet. It
-plugs in through `api.WithFleetTicketActionLog`, which gets each ticket
-call once, after the handler, with its status.
+Aerol's own action log (managed plane Phase 4 g) is built. The cell's
+servers write events for each admin call that changes the cell, a
+ticket's too (the call's id ties them together), and each of
+your gateways copies the events into your audit export, one object per
+event under `<prefix>/action-log/cell=<cell id>/`. Each gateway checks
+the hash chain before it writes, and the cell drops an event only after
+your export holds it with the same hash. To check it works, and for its
+alerts (`SandboxdActionLog*`), see [action-log.md](action-log.md#check-that-it-works).
 
 Each sandbox delete and API token delete now says who proposed it: one
 of your nodes, or one of the cell's servers. A token you revoke at your

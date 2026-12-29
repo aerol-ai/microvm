@@ -2254,6 +2254,40 @@ in `setup/prometheus/sandboxd-alerts.yml`:
 sandbox pods: `kubectl get pods -A -l aerolvm.io/node=<its node name>`.
 Follow the runbook above before you remove the worker.
 
+## SandboxdActionLogOutboxFilling
+
+**What it means.** On a remote cell, Aerol's action log is not reaching
+the customer's audit export: the cell's outbox has held half its cap for
+10 minutes. This alert and the four below are the same rules as in
+`setup/prometheus/sandboxd-alerts.yml`, so they keep those names and
+their runbook: [action-log.md](action-log.md#outbox-filling-sandboxdactionlogoutboxfilling).
+They only fire on a remote cell.
+
+**Check.** The alert's `aerolvm_cluster` is the cell. Look at the gateway
+pods' logs for "action-log export: pass failed", then follow the runbook
+above.
+
+## SandboxdActionLogGap
+
+The outbox dropped events before the export held them. See
+[the runbook](action-log.md#gap-sandboxdactionloggap).
+
+## SandboxdActionLogFork
+
+The cell's action log is not the history the export holds, most often
+after a restore. See [the runbook](action-log.md#fork-sandboxdactionlogfork).
+
+## SandboxdActionLogChainBreak
+
+An action-log event breaks the hash chain. See
+[the runbook](action-log.md#chain-break-sandboxdactionlogchainbreak).
+
+## SandboxdActionLogExportStalled
+
+A gateway pod has not copied the action log for 20 minutes. Its
+`instance` is the pod's address. See
+[the runbook](action-log.md#export-stalled-sandboxdactionlogexportstalled).
+
 ## Data plane (BYOC) runbooks
 
 This part is for an install with `cluster.orchestrator.remote`: your
@@ -2528,7 +2562,6 @@ The plan lists these alerts too. They wait on a metric or on a later phase:
 
 - **Cut-off mode on, and a cut-off budget under 20 %** (BYOC Phase 3
   item 6, cut-off creates): not built yet.
-- **The action-log outbox near its cap** (BYOC Phase 4g): not built yet.
 - **Any token or sign-in signature refusal** (BYOC Phases 4b and 4i): not
   built yet.
 - **A version pin within 14 days of its end** (BYOC Phase 7 item 1): not

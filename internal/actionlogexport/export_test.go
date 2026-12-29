@@ -669,11 +669,20 @@ func TestExportFailures(t *testing.T) {
 	ctx := context.Background()
 	events := chain("", 1, "e1", "e2", "e3")
 
+	// A cell whose servers have no pull yet leaves nothing to export: the
+	// pass counts as done for the stall alert. Any other failed pull does
+	// not.
 	cell := newFakeCell(events...)
 	cell.pullErr = cluster.ErrActionLogOff
 	h := newHarness(t, cell, newFakeStream(), nil)
-	if _, err := h.x.Pass(ctx); !errors.Is(err, cluster.ErrActionLogOff) {
-		t.Fatalf("a failed pull = %v", err)
+	*h.clock = t0.Add(time.Hour)
+	if _, err := h.x.Pass(ctx); !errors.Is(err, cluster.ErrActionLogOff) || lastPassGauge.Value() != h.clock.Unix() {
+		t.Fatalf("a pull from an old server = %v, last pass %d", err, lastPassGauge.Value())
+	}
+	cell.pullErr = errors.New("no server reached")
+	*h.clock = t0.Add(2 * time.Hour)
+	if _, err := h.x.Pass(ctx); err == nil || lastPassGauge.Value() == h.clock.Unix() {
+		t.Fatalf("a pull that failed = %v, and it moved the last pass", err)
 	}
 
 	st := newFakeStream()
@@ -779,8 +788,14 @@ func TestRun(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	if runningGauge.Value() != 1 {
+		t.Fatal("the running gauge is not 1 while Run runs")
+	}
 	cancel()
 	<-done
+	if runningGauge.Value() != 0 {
+		t.Fatal("the running gauge stayed 1 after Run ended")
+	}
 
 	cell := newFakeCell(chain("", 1, "e1")...)
 	cell.pullErr = cluster.ErrActionLogOff

@@ -74,8 +74,15 @@ var (
 	// The gateway's own export gauges. The outbox's gauges (held events,
 	// bytes, exporting, warning, gap and fork totals) come from each pull
 	// too, under the cell's own names (cluster FetchActionLog).
-	cursorGauge      = expvar.NewInt("aerolvm_action_log_export_cursor")
-	lagGauge         = expvar.NewInt("aerolvm_action_log_export_lag_events")
+	cursorGauge = expvar.NewInt("aerolvm_action_log_export_cursor")
+	lagGauge    = expvar.NewInt("aerolvm_action_log_export_lag_events")
+	// runningGauge is 1 while this node runs an exporter: every node
+	// registers these metrics, and only a remote cell's gateway with an
+	// audit export runs one. SandboxdActionLogExportStalled reads it.
+	runningGauge = expvar.NewInt("aerolvm_action_log_export_running")
+	// lastPassGauge is when the last pass that did all its work ended: its
+	// writes, its cursor and any confirm it owed. Run's start counts as
+	// one, so the stall alert counts from there on a new gateway.
 	lastPassGauge    = expvar.NewInt("aerolvm_action_log_export_last_pass_unix")
 	writtenTotal     = expvar.NewInt("aerolvm_action_log_export_events_total")
 	failuresTotal    = expvar.NewInt("aerolvm_action_log_export_failures_total")
@@ -190,6 +197,9 @@ func New(cfg Config) (*Exporter, error) {
 // Run pulls until ctx ends: every Every, at once after a full page or a
 // rewind.
 func (x *Exporter) Run(ctx context.Context) {
+	runningGauge.Set(1)
+	defer runningGauge.Set(0)
+	lastPassGauge.Set(x.now().Unix())
 	t := time.NewTimer(0)
 	defer t.Stop()
 	for {
@@ -242,6 +252,12 @@ func (x *Exporter) Pass(ctx context.Context) (more bool, err error) {
 		return false, err
 	}
 	page, err := x.src.FetchActionLog(ctx, x.cur.Seq, cluster.ActionLogPageMax)
+	if errors.Is(err, cluster.ErrActionLogOff) {
+		// The cell's servers run a build from before the pull (a rollout
+		// that has not reached them): nothing is waiting for this gateway,
+		// so this is no stall.
+		lastPassGauge.Set(x.now().Unix())
+	}
 	if err != nil {
 		return false, fmt.Errorf("action-log export: pull after %d: %w", x.cur.Seq, err)
 	}
