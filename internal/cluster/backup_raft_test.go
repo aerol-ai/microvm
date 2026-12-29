@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -402,8 +403,12 @@ func TestBackupRaftFailures(t *testing.T) {
 	if _, err := c.BackupRaft(ctx, filepath.Join(file, "raft")); err == nil {
 		t.Fatal("a copy under a file")
 	}
-	if _, err := c.backupRaftInto(ctx, filepath.Join(t.TempDir(), "raft"), file); err == nil || !strings.Contains(err.Error(), "list") {
+	if _, err := c.backupRaftInto(ctx, filepath.Join(t.TempDir(), "raft"), file, c.raft.stableStr); err == nil || !strings.Contains(err.Error(), "list") {
 		t.Fatalf("recovery files that cannot be listed: %v", err)
+	}
+	recovery := filepath.Join(c.cfg.RaftDataDir, recoveryDirName)
+	if _, err := c.backupRaftInto(ctx, filepath.Join(t.TempDir(), "raft"), recovery, stubStable{fail: "CurrentTerm"}); err == nil || !strings.Contains(err.Error(), "read the term") {
+		t.Fatalf("a term that cannot be read: %v", err)
 	}
 	if _, err := c.BackupRaft(ctx, filepath.Join(t.TempDir(), "raft")); err != nil {
 		t.Fatalf("the backup after the failures: %v", err)
@@ -439,6 +444,51 @@ func TestWriteBackupSnapshot(t *testing.T) {
 	}
 	if _, err := writeBackupSnapshot(ctx, file, meta, strings.NewReader("0123456789"), trans, logger); err == nil || !strings.Contains(err.Error(), "snapshot store") {
 		t.Fatalf("a store under a file: %v", err)
+	}
+	// raft's store takes version 1 only.
+	odd := *meta
+	odd.Version = 99
+	if _, err := writeBackupSnapshot(ctx, t.TempDir(), &odd, strings.NewReader("0123456789"), trans, logger); err == nil || !strings.Contains(err.Error(), "create the snapshot copy") {
+		t.Fatalf("an unknown snapshot version: %v", err)
+	}
+	// The store's folder is gone by the time the copy is closed.
+	dir = t.TempDir()
+	body := removeAtEOF{r: strings.NewReader("0123456789"), dir: filepath.Join(dir, "snapshots")}
+	if _, err := writeBackupSnapshot(ctx, dir, meta, body, trans, logger); err == nil || !strings.Contains(err.Error(), "write the snapshot copy") {
+		t.Fatalf("a copy whose folder went away: %v", err)
+	}
+}
+
+// removeAtEOF reads r, and removes dir when r ends.
+type removeAtEOF struct {
+	r   io.Reader
+	dir string
+}
+
+func (x removeAtEOF) Read(p []byte) (int, error) {
+	n, err := x.r.Read(p)
+	if err == io.EOF {
+		os.RemoveAll(x.dir)
+	}
+	return n, err
+}
+
+// stubSnapshotter is a raft whose snapshot fails, or opens with openErr.
+type stubSnapshotter struct{ err, openErr error }
+
+func (s stubSnapshotter) Snapshot() raft.SnapshotFuture { return s }
+func (s stubSnapshotter) Error() error                  { return s.err }
+func (s stubSnapshotter) Open() (*raft.SnapshotMeta, io.ReadCloser, error) {
+	return nil, nil, s.openErr
+}
+
+func TestSnapshotForBackup(t *testing.T) {
+	if _, _, err := snapshotForBackup(stubSnapshotter{err: raft.ErrNothingNewToSnapshot}); !errors.Is(err, ErrBackupRetry) {
+		t.Fatalf("nothing to snapshot yet: %v", err)
+	}
+	gone := errors.New("snapshot 2-5-1 not found")
+	if _, _, err := snapshotForBackup(stubSnapshotter{openErr: gone}); !errors.Is(err, gone) || !strings.Contains(err.Error(), "open the snapshot") {
+		t.Fatalf("a snapshot that cannot be opened: %v", err)
 	}
 }
 

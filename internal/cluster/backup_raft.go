@@ -111,12 +111,12 @@ func (c *Cluster) BackupRaft(ctx context.Context, dir string) (RaftBackup, error
 		return res, ErrBackupRunning
 	}
 	defer c.backupMu.Unlock()
-	return c.backupRaftInto(ctx, dir, filepath.Join(c.cfg.RaftDataDir, recoveryDirName))
+	return c.backupRaftInto(ctx, dir, filepath.Join(c.cfg.RaftDataDir, recoveryDirName), c.raft.stableStr)
 }
 
 // backupRaftInto is BackupRaft, with the recovery files read from
-// recoverySrc.
-func (c *Cluster) backupRaftInto(ctx context.Context, dir, recoverySrc string) (RaftBackup, error) {
+// recoverySrc and the term and vote from live.
+func (c *Cluster) backupRaftInto(ctx context.Context, dir, recoverySrc string, live stableReader) (RaftBackup, error) {
 	var res RaftBackup
 	start := time.Now()
 	if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
@@ -132,7 +132,7 @@ func (c *Cluster) backupRaftInto(ctx context.Context, dir, recoverySrc string) (
 	if store, ok := c.fsm.recoveryStore.(*placementRecoveryFileStore); ok {
 		defer store.holdGC()()
 	}
-	meta, body, err := c.raftSnapshotForBackup()
+	meta, body, err := snapshotForBackup(c.raft.raft)
 	if err != nil {
 		return res, err
 	}
@@ -144,16 +144,21 @@ func (c *Cluster) backupRaftInto(ctx context.Context, dir, recoverySrc string) (
 	if res.RecoveryFiles, err = copyRecoveryFiles(ctx, recoverySrc, filepath.Join(dir, recoveryDirName)); err != nil {
 		return res, err
 	}
-	if res.CurrentTerm, err = writeStableStoreCopy(c.raft.stableStr, filepath.Join(dir, raftStableFilename), meta.Term); err != nil {
+	if res.CurrentTerm, err = writeStableStoreCopy(live, filepath.Join(dir, raftStableFilename), meta.Term); err != nil {
 		return res, err
 	}
 	res.Took = time.Since(start)
 	return res, nil
 }
 
-// raftSnapshotForBackup takes a snapshot and opens it.
-func (c *Cluster) raftSnapshotForBackup() (*raft.SnapshotMeta, io.ReadCloser, error) {
-	f := c.raft.raft.Snapshot()
+// backupSnapshotter is what snapshotForBackup asks: a *raft.Raft.
+type backupSnapshotter interface {
+	Snapshot() raft.SnapshotFuture
+}
+
+// snapshotForBackup takes a snapshot and opens it.
+func snapshotForBackup(r backupSnapshotter) (*raft.SnapshotMeta, io.ReadCloser, error) {
+	f := r.Snapshot()
 	if err := f.Error(); err != nil {
 		return nil, nil, backupSnapshotErr(err)
 	}
