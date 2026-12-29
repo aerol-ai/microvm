@@ -70,6 +70,27 @@ func TestTakeReadyFD(t *testing.T) {
 	}
 }
 
+// The slot ended before the worker said ready, so sandboxd's end is closed:
+// the write fails with EPIPE, and the worker must not keep a pipe nobody
+// reads, so its drained byte later is a no-op.
+func TestSignalReadyToAGoneSandboxd(t *testing.T) {
+	workerReadyPipe.Store(nil)
+	t.Cleanup(func() { workerReadyPipe.Store(nil) })
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	signalReady(w)
+	if workerReadyPipe.Load() != nil {
+		t.Fatal("the worker kept a pipe nobody reads")
+	}
+	if _, err := w.Write([]byte{0}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("the pipe was left open: %v", err)
+	}
+	signalDrained()
+}
+
 func TestAttachReadyPipe(t *testing.T) {
 	cmd := exec.Command("true")
 	other, err := os.CreateTemp(t.TempDir(), "x")
