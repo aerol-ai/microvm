@@ -2694,7 +2694,7 @@ groups:
           component: node-self-calls
         annotations:
           summary: "a node has run with SB_NODE_SELF_CALLS=observe for an hour"
-          description: "{{ $labels.instance }} lets every node call every customer route as itself, and only counts the calls it would refuse. Observe is a short fix-forward tool, not a setting to keep. Set SB_NODE_SELF_CALLS back to enforce once the release that needed it is fixed."
+          description: "{{ $labels.instance }} lets every node call every customer route as itself or for a tool on that node, and only counts the calls it would refuse. Observe is a short fix-forward tool, not a setting to keep. Set SB_NODE_SELF_CALLS back to enforce once the release that needed it is fixed."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#observe-mode-left-on-sandboxdnodeselfcallsobserveon"
       - alert: SandboxdNodeUnlistedCallSent
         expr: |
@@ -2709,3 +2709,29 @@ groups:
           summary: "a node sent a peer a call that peers refuse"
           description: "{{ $labels.instance }} sent a peer {{ $labels.key }} as itself, with no caller's request behind it, in the last 5 minutes. Peers on this release refuse that call. Peers on an older release still serve it, so it starts to fail when they upgrade. It is a bug in the release: report it with the route."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-sends-a-call-peers-refuse-sandboxdnodeunlistedcallsent"
+      - alert: SandboxdNodeForwardRefused
+        expr: |
+          sum by (instance, key) (increase(aerolvm_api_node_forward_refused_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_api_node_forward_refused_total unless max_over_time(aerolvm_api_node_forward_refused_total[5m] offset 5m))
+        for: 0m
+        labels:
+          severity: critical
+          component: node-self-calls
+        annotations:
+          summary: "a node forwarded a call that its own token may not make on another node"
+          description: "{{ $labels.instance }} refused a forward on {{ $labels.key }} in the last 5 minutes. A cluster node sent it with its own certificate and spoke for the call itself (X-Cluster-Caller: node), as it does for a tool on that node that used the node's own token. That token works on its own node only, so nothing ran. Either the node runs a release from before this rule, or something other than sandboxd used a node's certificate. The node's log names the sending node."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-forward-refused-sandboxdnodeforwardrefused"
+      - alert: SandboxdNodeForwardObserved
+        expr: |
+          sum by (instance, key) (increase(aerolvm_api_node_forward_observed_total[5m])) > 0
+          or
+          count by (instance, key) (aerolvm_api_node_forward_observed_total unless max_over_time(aerolvm_api_node_forward_observed_total[5m] offset 5m))
+        for: 0m
+        labels:
+          severity: warning
+          component: node-self-calls
+        annotations:
+          summary: "observe mode let through a node's forward that enforce refuses"
+          description: "{{ $labels.instance }} runs with SB_NODE_SELF_CALLS=observe and let through a node's forward of a call a tool on that node made with the node's own token, on {{ $labels.key }}, in the last 5 minutes. Under enforce, the default, it would be refused. Find which tool made the call before you go back to enforce."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/node-self-calls.md#node-forward-let-through-sandboxdnodeforwardobserved"

@@ -2202,6 +2202,30 @@ A pod has run with `SB_NODE_SELF_CALLS=observe` for an hour. Remove
 A pod sent a peer a call that peers on its release refuse. See
 [the runbook](node-self-calls.md#node-sends-a-call-peers-refuse-sandboxdnodeunlistedcallsent).
 
+## SandboxdNodeForwardRefused
+
+**What it means.** A pod refused a call that another node of the cell
+sent on and spoke for itself, as a node does for a tool on it that used
+the node's own token, on a route no such tool reaches on another node.
+Nothing ran. It is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook: [Node forward refused](node-self-calls.md#node-forward-refused-sandboxdnodeforwardrefused).
+
+**Check.** The alert's `instance` is the pod that refused. Its log names
+the sending node:
+
+```bash
+kubectl -n <namespace> logs <pod> | grep "refused a node's forward"
+```
+
+Then follow the runbook above.
+
+## SandboxdNodeForwardObserved
+
+A pod runs with `SB_NODE_SELF_CALLS=observe` and let through a node's
+forward of its own tool's call that enforce refuses. See
+[the runbook](node-self-calls.md#node-forward-let-through-sandboxdnodeforwardobserved).
+
 ## SandboxdClusterNodeDeleted
 
 **What it means.** A pod's node was deleted from its cluster while the

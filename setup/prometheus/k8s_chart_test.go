@@ -123,6 +123,8 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdNodeSelfCallObserved":          true,
 	"SandboxdNodeSelfCallsObserveOn":        true,
 	"SandboxdNodeUnlistedCallSent":          true,
+	"SandboxdNodeForwardRefused":            true,
+	"SandboxdNodeForwardObserved":           true,
 	"SandboxdClusterNodeDeleted":            true,
 	"SandboxdClusterNodeDeletedKeptRunning": true,
 }

@@ -9,8 +9,9 @@ import (
 	"testing"
 )
 
-// runbookRoute is a runbook table row that starts with a route pattern.
-var runbookRoute = regexp.MustCompile("^\\s*\\| `([A-Z]+ /[^`]+)` \\|")
+// runbookRoute is a runbook table row that starts with a route pattern,
+// with its method or without one (a route that takes every method).
+var runbookRoute = regexp.MustCompile("^\\s*\\| `((?:[A-Z]+ )?/[^`]+)` \\|")
 
 // TestNodeSelfCallsRunbookListsTheRows holds the node self-call runbook to
 // these rows, so an operator reading it during a refusal sees what the code
@@ -18,15 +19,19 @@ var runbookRoute = regexp.MustCompile("^\\s*\\| `([A-Z]+ /[^`]+)` \\|")
 // selfCall rows: Peer next to Customer, #2015). Its second is the commands
 // a server sends to one node (the command rows: the API rows that name
 // Orchestrator), which the rule skips with the rest of the cluster's
-// internal routes. The SB_NODE_SELF_CALLS row of setup/config-defaults.md
+// internal routes. Its third is the SSH gateway's calls that a node sends
+// on for a tool on it (the localTool rows, #2406). The SB_NODE_SELF_CALLS row of setup/config-defaults.md
 // names the commands outside /v1/cluster/internal/, where a reader would
 // not look for an internal route. Any other row a node reaches as itself
 // sits under /v1/cluster/internal/: one outside it would be a third kind
 // the runbook does not name.
 func TestNodeSelfCallsRunbookListsTheRows(t *testing.T) {
-	var selfCalls, commands []string
+	var selfCalls, commands, localTools []string
 	for _, p := range Patterns(API) {
 		row, _ := Lookup(API, p)
+		if row.Allows(LocalTool) {
+			localTools = append(localTools, p)
+		}
 		switch {
 		case row.Allows(Peer) && row.Allows(Customer):
 			selfCalls = append(selfCalls, p)
@@ -39,8 +44,8 @@ func TestNodeSelfCallsRunbookListsTheRows(t *testing.T) {
 			t.Errorf("%s lets a node in as itself outside /v1/cluster/internal/, but it is neither a self-call row (with Customer) nor a command row (with Orchestrator): node-self-calls.md does not cover it", p)
 		}
 	}
-	if len(selfCalls) == 0 || len(commands) == 0 {
-		t.Fatalf("self-call rows %v, command rows %v: the filter is broken", selfCalls, commands)
+	if len(selfCalls) == 0 || len(commands) == 0 || len(localTools) == 0 {
+		t.Fatalf("self-call rows %v, command rows %v, local-tool rows %v: the filter is broken", selfCalls, commands, localTools)
 	}
 
 	raw, err := os.ReadFile(filepath.Join("..", "..", "setup", "runbooks", "node-self-calls.md"))
@@ -62,8 +67,8 @@ func TestNodeSelfCallsRunbookListsTheRows(t *testing.T) {
 		}
 		tables[len(tables)-1] = append(tables[len(tables)-1], m[1])
 	}
-	if len(tables) != 2 {
-		t.Fatalf("node-self-calls.md has %d route tables before its first section, want 2 (the self-calls, then the commands): %v", len(tables), tables)
+	if len(tables) != 3 {
+		t.Fatalf("node-self-calls.md has %d route tables before its first section, want 3 (the self-calls, the commands, then the local tools' calls): %v", len(tables), tables)
 	}
 	for _, c := range []struct {
 		name      string
@@ -71,6 +76,7 @@ func TestNodeSelfCallsRunbookListsTheRows(t *testing.T) {
 	}{
 		{"self-call (selfCall rows)", tables[0], selfCalls},
 		{"command (command rows)", tables[1], commands},
+		{"local-tool (localTool rows)", tables[2], localTools},
 	} {
 		slices.Sort(c.doc)
 		slices.Sort(c.rows)
