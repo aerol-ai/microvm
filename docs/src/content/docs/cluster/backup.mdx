@@ -152,13 +152,13 @@ You need a new machine with AerolVM installed, but with `sandboxd` never started
 sudo sandboxd restore --bootstrap \
   --input /var/backups/aerolvm-node-1-2026-11-10.tar.gz \
   --sha256 <the file's SHA-256> \
-  --cluster-id sha256:<your cluster ID> \
+  --cluster-id <your cluster ID> \
   --node-id node-1 \
   --advertise <the new machine's address>
 ```
 
 - `--sha256` is the backup file's SHA-256. Take it with `sha256sum` where you keep your backups, before you copy the file. A file damaged on the way is then refused.
-- `--cluster-id` is the cluster ID that `sandboxd init` printed when you [made the cluster](/cluster/create/). A backup of another cluster is refused.
+- `--cluster-id` is the cluster ID that `sandboxd init` printed when you [made the cluster](/cluster/create/). Copy it whole: it starts with `sha256:`. A backup of another cluster is refused.
 - `--node-id` is the name of the node the backup came from.
 - `--advertise` is the new machine's address: a host name or an IP, with no port. Leave it out only if the new machine has the old node's address.
 
@@ -170,11 +170,13 @@ sudo systemctl start sandboxd
 
 The node leads the cluster alone, with the records from the backup. Then add new server or mixed nodes until you have 3 voters again. See [Add and remove nodes](/cluster/nodes/#add-a-node).
 
+The new node contacts no worker by itself. A running worker looks for the servers only at addresses it already has: its `SB_BOOTSTRAP_PEERS` and the servers it saw last. So if the new machine has a new address, set `SB_BOOTSTRAP_PEERS` in each worker's `/etc/sandboxd/cluster.env` to the new machine's gossip address (`<address>:7001`). Then run `sudo systemctl restart sandboxd` on each worker, one at a time. Its sandboxes keep running.
+
 On Kubernetes, the operator runs this restore for you. Set [`cluster.servers.restoreFrom`](/kubernetes/values/#cluster) when you make the new cluster.
 
 <Aside type="caution" title="The cluster goes back to the time of the backup">
 - API tokens, join tokens and nodes you removed after the backup work again. Remove them again.
-- Sandboxes made after the backup are not in the restored records. Workers destroy the ones older than about an hour, unless you raise a setting on each worker before the restore.
+- Sandboxes made after the backup are not in the restored records. A `--bootstrap` restore always gives the cluster a new generation. Each worker then holds every sandbox it runs: nothing stops, moves or deletes it on the cluster's word. Most holds end by themselves within minutes. The rest wait for a person: after an hour the `SandboxdRestoreHoldsWaiting` alert fires, and you decide on each one with `aerolvm unplaced list`, then `keep` or `delete`. See [Restore holds waiting](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting). Only a worker on a build from before cell generations still destroys the ones older than about an hour.
 
 The [backup and restore runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/backup-restore.md#start-a-new-cell-from-server-0s-backup) has the details: each refusal, Kubernetes, and both points above.
 </Aside>
