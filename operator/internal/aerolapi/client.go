@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
@@ -619,4 +620,22 @@ func (c *Client) doToken(ctx context.Context, method, path string, out any) erro
 		defer cancel()
 	}
 	return c.send(ctx, method, path, nil, false, out, c.Token)
+}
+
+// NextACMEDNSLogin reads the new acme-dns login the cell holds for this
+// data plane, and its last ack (pkg/edgedns next_login.go). Only the
+// enrollment credential may read it. A cell from before answers 404: no
+// login is ever offered there.
+func (c *Client) NextACMEDNSLogin(ctx context.Context) (edgedns.NextLogin, error) {
+	var out edgedns.NextLogin
+	err := c.do(ctx, http.MethodGet, edgedns.NextLoginPath, nil, &out)
+	return out, err
+}
+
+// AckNextACMEDNSLogin tells the cell what this operator did with the new
+// login, by fulldomain: stored it, or switched cert-manager to it.
+func (c *Client) AckNextACMEDNSLogin(ctx context.Context, ack edgedns.NextLoginAck) (edgedns.NextLoginStatus, error) {
+	var out edgedns.NextLoginStatus
+	err := c.do(ctx, http.MethodPost, edgedns.NextLoginAckPath, ack, &out)
+	return out, err
 }

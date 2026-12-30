@@ -29,6 +29,8 @@ import (
 //	POST   /v1/cluster/sub-ca-renewal/certificate   the certificate the customer's root signed for it
 //	POST   /v1/cluster/upgrade/operator             its own release (internal/cluster operator_skew.go)
 //	POST   /v1/cluster/edge-state                   the edge state, its only caller (edge_state.go)
+//	GET    /v1/cluster/edge-acme-dns/next-login     a new acme-dns login for its edge, it only (next_login.go)
+//	POST   /v1/cluster/edge-acme-dns/next-login/ack "
 //	POST   /v1/cluster/join-tokens                  worker and gateway tokens only
 //	POST   /v1/tokens/renew                         its own successor, nothing else (tokens.go renewToken)
 //	GET    /v1/cluster/nodes/{id}                   any node but a server (enrollOwnNode), no sandbox IDs
@@ -55,6 +57,13 @@ import (
 // wait on it. It can report a false edge state: for an Aerol name, Aerol
 // then points the customer's domain at the addresses it names, which the
 // cell holds to public ones outside Aerol's own (pkg/edgedns report.go).
+// It can read a new acme-dns login while Aerol offers one (next_login.go):
+// a login that answers the DNS challenge for the data plane's own Aerol
+// name, which the first one, kept beside this credential in a Secret of
+// the same namespace, already does. A false ack can at most have Aerol
+// point that name at the new login before the real operator holds it:
+// the certificate then stops renewing until a person acts, a stop like
+// the node actions above.
 // That reach is one customer's data plane only, because each
 // customer has a control cell of their own (plans/managed-sandbox-plane.md
 // D2); the grants check no owner.

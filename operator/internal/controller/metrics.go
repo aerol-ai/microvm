@@ -76,6 +76,14 @@ var (
 		Name: "aerolvm_edge_dns_ok",
 		Help: "1 when the edge domain and its wildcard point at the gateways' load balancer, 0 when they do not; absent while the check cannot tell (ER15).",
 	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// Labelled like aerolvm_edge_dns_ok. Set on a remote cell with an
+	// acme-dns login (edge_acme_dns_next.go): 0 means whoever holds the
+	// login the CNAME leads to can get a certificate for the domain, and
+	// it is not this operator, so renewals fail.
+	edgeACMEDNSChallengeHeld = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_edge_acme_dns_challenge_held",
+		Help: "1 when _acme-challenge.<domain> points at an acme-dns login this operator holds (the one in use, or a new one from Aerol), 0 when it points elsewhere or nowhere; absent while the check cannot tell.",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
 	// Without the operator_ prefix and with the same labels as
 	// aerolvm_edge_dns_ok, for the same reasons: Aerol's side alerts on it
 	// for every cell (ER20).
@@ -150,6 +158,6 @@ var (
 func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
-		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, subCANotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
+		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, edgeACMEDNSChallengeHeld, subCANotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
 		secretReadsPastCache, cellsWithoutOperator, backupLastSuccess, backupSince, backupLastRunFailed, backupNotSupported)
 }
