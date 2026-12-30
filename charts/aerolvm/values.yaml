@@ -219,6 +219,20 @@ audit:
 # made, as identity.enabled.
 cloudIdentity:
   issuerURL: ""
+  # The S3 bucket the issuer is, when it is one (SB_IDENTITY_ISSUER_BUCKET):
+  # issuerURL is then the bucket's regional address,
+  # https://<bucket>.s3.<region>.amazonaws.com, and a remote cell's signer
+  # gateways write the two public documents there, since nothing else
+  # serves them at that address. The bucket stays in your account, so only
+  # you can change which keys AWS STS trusts. Nothing else writes it, so the
+  # chart refuses it outside a remote cell. The EKS stack sets these.
+  issuerBucket: ""
+  # The IAM role the gateways write the bucket as
+  # (SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN), taken with the gateways' web
+  # identity token (IRSA). The gateways' account may share its own role
+  # with the workers, and no worker may write the public keys. Empty: the
+  # default AWS credentials.
+  issuerBucketRoleARN: ""
 
 worker:
   # The runtime container's budget is the sandboxes' budget: every sandbox

@@ -18,7 +18,8 @@ import (
 // stopWorker's exit status says whether the last write landed. When it
 // landed the worker also writes the drained byte on its ready pipe
 // (#2620); an older sandboxd closed its end after the ready byte, and the
-// failed write changes nothing.
+// failed write changes nothing. A worker stopped before it said ready
+// never says it after (workerStopBegan), whatever the stop's end.
 func TestStopWorkerExitStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -26,7 +27,8 @@ func TestStopWorkerExitStatus(t *testing.T) {
 		// place that does not.
 		folder bool
 		// pipe: "" none, "waits" a sandboxd that reads the drained byte,
-		// "gone" an older one that closed its end after the ready byte.
+		// "gone" an older one that closed its end after the ready byte,
+		// "after" a worker that reaches its ready step after the stop.
 		pipe string
 		want int
 	}{
@@ -35,6 +37,8 @@ func TestStopWorkerExitStatus(t *testing.T) {
 		{"the last write landed, an older sandboxd closed the pipe", true, "gone", 0},
 		{"the last write failed", false, "", workerStopUnwritten},
 		{"the last write failed, sandboxd waits for the drained byte", false, "waits", workerStopUnwritten},
+		{"the last write landed before the worker said ready", true, "after", 0},
+		{"the last write failed before the worker said ready", false, "after", workerStopUnwritten},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stopDrainState(t)
@@ -52,7 +56,7 @@ func TestStopWorkerExitStatus(t *testing.T) {
 			srv := &Server{}
 			srv.net.Store(m)
 			var r *os.File
-			if tc.pipe != "" {
+			if tc.pipe == "waits" || tc.pipe == "gone" {
 				pr, pw, err := os.Pipe()
 				if err != nil {
 					t.Fatal(err)
@@ -99,6 +103,23 @@ func TestStopWorkerExitStatus(t *testing.T) {
 				if workerReadyPipe.Load() != nil {
 					t.Fatal("the pipe was kept after the drained byte")
 				}
+			case "after":
+				// runWorker takes SIGTERM before it says ready. Its ready
+				// step after the stop closes the pipe unwritten: sandboxd
+				// reads "never served", and marks nothing.
+				pr, pw, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pr.Close()
+				signalReady(pw)
+				if workerReadyPipe.Load() != nil {
+					t.Fatal("the worker kept the pipe after its stop")
+				}
+				got, err := io.ReadAll(pr)
+				if err != nil || len(got) != 0 {
+					t.Fatalf("sandboxd read %q %v after the stop, want the end of the pipe", got, err)
+				}
 			}
 		})
 	}
@@ -112,7 +133,8 @@ func TestStopWorkerExitStatus(t *testing.T) {
 }
 
 // SIGTERM reaches the handler, which stops the worker and exits with the
-// stop's status. unwatch takes the handler away again.
+// stop's status; exited closes once that exit returned (a stood-in one).
+// unwatch takes the handler away again.
 func TestWatchStopSignal(t *testing.T) {
 	stopDrainState(t)
 	workerEgressSpill.Store(nil)
@@ -122,8 +144,13 @@ func TestWatchStopSignal(t *testing.T) {
 	codes := make(chan int, 1)
 	workerExit = func(code int) { codes <- code }
 	t.Cleanup(func() { workerExit = os.Exit })
-	unwatch := watchStopSignal(&Server{})
+	unwatch, exited := watchStopSignal(&Server{})
 	defer unwatch()
+	select {
+	case <-exited:
+		t.Fatal("exited closed before any stop")
+	default:
+	}
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
@@ -135,9 +162,17 @@ func TestWatchStopSignal(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("SIGTERM did not stop the worker")
 	}
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("exited did not close after the stop's exit returned")
+	}
 }
 
 const stopChildEnv = "AEROL_WASM_STOP_CHILD"
+
+// stopChildUnready: the TestStopChild modes that never say ready.
+var stopChildUnready = map[string]bool{"stop-before-ready": true}
 
 // TestStopChild is the worker for the Supervisor.Stop tests. "serve": a
 // real worker (RunCLI). "ignore": a worker that ignores SIGTERM, as one
@@ -152,7 +187,8 @@ const stopChildEnv = "AEROL_WASM_STOP_CHILD"
 // "serve-slow-drain" is killed in its drain; "oldpipe-hang" closes the
 // ready pipe after its byte, as an older worker does, and hangs;
 // "drained-hang" says it drained and hangs, "wrongbyte-hang" writes
-// another byte and hangs (#2620).
+// another byte and hangs (#2620). "stop-before-ready" is a real worker
+// stopped before its ready step, which then takes a minute to exit.
 func TestStopChild(t *testing.T) {
 	mode, sock := os.Getenv(stopChildEnv), os.Getenv(stopChildEnv+"_SOCK")
 	switch mode {
@@ -168,7 +204,8 @@ func TestStopChild(t *testing.T) {
 		s := newWorkerEgressSpiller(filepath.Join(os.Getenv(spillEnv), spillLabel(spawnSpec{}, sock)), "n-child")
 		workerEgressSpill.Store(s)
 		s.enqueueRecord(workerEgressSpillRecord{Event: workerEgressAuditEvent{Kind: "egress", SandboxID: "sb-stop", Destination: "held.example:443"}, Capability: "cap"})
-		defer watchStopSignal(&Server{})()
+		unwatch, _ := watchStopSignal(&Server{})
+		defer unwatch()
 		signalReady(takeReadyFD())
 		time.Sleep(time.Minute)
 	case "unwritten":
@@ -197,6 +234,22 @@ func TestStopChild(t *testing.T) {
 		workerExit = func(code int) {
 			time.Sleep(time.Minute)
 			os.Exit(code)
+		}
+		_ = RunCLI([]string{sock})
+	case "stop-before-ready":
+		// A real worker stopped between its stop handler and its ready
+		// step: the stop drains, the ready step runs after that, and the
+		// exit outlasts the grace. The worker stops itself, so its stop
+		// comes first every time.
+		exiting := make(chan struct{})
+		workerExit = func(code int) {
+			close(exiting)
+			time.Sleep(time.Minute)
+			os.Exit(code)
+		}
+		beforeReadyStep = func() {
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+			<-exiting
 		}
 		_ = RunCLI([]string{sock})
 	case "serve-slow-drain":

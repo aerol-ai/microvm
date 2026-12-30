@@ -35,6 +35,15 @@ type History struct {
 	// HiddenKeys are head keys that carry a delete marker. The daemon never
 	// deletes, so each one is an attempt to hide a head.
 	HiddenKeys []string
+	// BadDayKeys are folders under the node that start with "day=" but name
+	// no date. The daemon never writes one, and sorting them as days would
+	// move the newest day or the anchor, so they are skipped and reported.
+	BadDayKeys []string
+	// FutureDayKeys are day folders after tomorrow, by this reader's clock.
+	// A node writes today's folder by its own clock, so a little skew
+	// reaches tomorrow at most. Sorted as days, one would become the newest
+	// day and hide a silent node, so they are skipped and reported too.
+	FutureDayKeys []string
 	// NewestDay is the newest day prefix with any version, "" when none: the
 	// verifier's "silent node" check, since a live node writes at least one
 	// head a day (D20).
@@ -99,14 +108,42 @@ func (r *Reader) HeadsOn(ctx context.Context, nodeID string, day time.Time) ([]W
 	return h.Heads, err
 }
 
+// Anchor reads nodeID's retention anchor (#2666): the current version of
+// its newest head key on or before day, with the witness's time for it
+// (auditlog.AnchorDayFor names the day). nil when the node has no key that
+// old, or the key is hidden behind a delete marker. keyDay is the start of
+// the key's day. One listing of the node's days and one read, whatever the
+// window.
+func (r *Reader) Anchor(ctx context.Context, nodeID string, day time.Time) (h *WitnessedHead, keyDay time.Time, err error) {
+	return r.w.anchor(ctx, nodeID, day)
+}
+
+func (w *s3Witness) anchor(ctx context.Context, nodeID string, day time.Time) (*WitnessedHead, time.Time, error) {
+	days, _, _, err := w.dayPrefixes(ctx, nodeID)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	// The newest key before the day after: on or before day.
+	d := newestBefore(days, "day="+day.UTC().AddDate(0, 0, 1).Format("2006-01-02"))
+	if d == "" {
+		return nil, time.Time{}, nil
+	}
+	h, err := w.currentHead(ctx, nodeID, NodePrefix(w.prefix, nodeID)+d+headFile)
+	if err != nil || h == nil {
+		return nil, time.Time{}, err
+	}
+	return h, dayStart(d), nil
+}
+
 // history is History, stopping after the key of day until when it is set.
 func (r *Reader) history(ctx context.Context, nodeID string, since time.Time, until string) (History, error) {
 	w := r.w
 	h := History{NodeID: nodeID}
-	days, err := w.dayPrefixes(ctx, nodeID)
+	days, bad, future, err := w.dayPrefixes(ctx, nodeID)
 	if err != nil {
 		return h, err
 	}
+	h.BadDayKeys, h.FutureDayKeys = bad, future
 	if len(days) == 0 {
 		return h, nil
 	}
@@ -248,18 +285,27 @@ func (r *Reader) history(ctx context.Context, nodeID string, since time.Time, un
 
 // dayPrefixes lists nodeID's day prefixes ("day=2026-10-11/"), oldest first,
 // with ListObjectVersions so a day hidden behind a delete marker still
-// counts (C2).
-func (w *s3Witness) dayPrefixes(ctx context.Context, nodeID string) ([]string, error) {
+// counts (C2). bad are the folders that start with "day=" but name no date,
+// and future the days after tomorrow (History.FutureDayKeys): neither is in
+// days.
+func (w *s3Witness) dayPrefixes(ctx context.Context, nodeID string) (days, bad, future []string, err error) {
 	prefix := NodePrefix(w.prefix, nodeID)
+	last := "day=" + w.now().UTC().AddDate(0, 0, 1).Format("2006-01-02") + "/"
 	in := &s3.ListObjectVersionsInput{Bucket: aws.String(w.bucket), Prefix: aws.String(prefix), Delimiter: aws.String("/")}
-	var days []string
 	for {
 		out, err := w.api.ListObjectVersions(ctx, in)
 		if err != nil {
-			return nil, fmt.Errorf("audit witness reader: list days in s3://%s/%s: %w", w.bucket, prefix, err)
+			return nil, nil, nil, fmt.Errorf("audit witness reader: list days in s3://%s/%s: %w", w.bucket, prefix, err)
 		}
 		for _, cp := range out.CommonPrefixes {
-			if day := strings.TrimPrefix(aws.ToString(cp.Prefix), prefix); strings.HasPrefix(day, "day=") {
+			day := strings.TrimPrefix(aws.ToString(cp.Prefix), prefix)
+			switch {
+			case !strings.HasPrefix(day, "day="):
+			case !isDayPrefix(day):
+				bad = append(bad, prefix+day)
+			case day > last:
+				future = append(future, prefix+day)
+			default:
 				days = append(days, day)
 			}
 		}
@@ -269,7 +315,29 @@ func (w *s3Witness) dayPrefixes(ctx context.Context, nodeID string) ([]string, e
 		in.KeyMarker, in.VersionIdMarker = out.NextKeyMarker, out.NextVersionIdMarker
 	}
 	sort.Strings(days)
-	return days, nil
+	return days, bad, future, nil
+}
+
+// isDayPrefix reports whether p is "day=YYYY-MM-DD/" with a real date: the
+// only folders the daemon writes heads under, and the only ones that sort
+// as days.
+func isDayPrefix(p string) bool {
+	s, ok := strings.CutPrefix(p, "day=")
+	if !ok {
+		return false
+	}
+	s, ok = strings.CutSuffix(s, "/")
+	if !ok {
+		return false
+	}
+	d, err := time.Parse("2006-01-02", s)
+	return err == nil && d.Format("2006-01-02") == s
+}
+
+// dayStart is the start of the day a prefix isDayPrefix accepted names.
+func dayStart(p string) time.Time {
+	d, _ := time.Parse("day=2006-01-02/", p)
+	return d
 }
 
 // newestBefore is the newest day prefix strictly before start.

@@ -14,11 +14,26 @@ import (
 // move's frame inside the second's, unchanged, because a copy keeps its
 // content and only its links change.
 
-// PinLookup answers whether nodeID's witness locked head, and when (the
-// witness's own clock). near is the handoff's time: a reader loads the
-// node's heads from about then.
+// PinLookup answers whether nodeID's witness locked head, when (the
+// witness's own clock), and with what move note. near is the handoff's
+// time: a reader loads the node's heads from about then.
 type PinLookup interface {
-	Pinned(ctx context.Context, nodeID, head string, near time.Time) (at time.Time, ok bool, err error)
+	Pinned(ctx context.Context, nodeID, head string, near time.Time) (pin Pin, ok bool, err error)
+}
+
+// Pin is a head a node's witness locked: when it first did, and the move
+// note that version carries (nil for none).
+type Pin struct {
+	At   time.Time
+	Note *PinNote
+}
+
+// PinNote is a pinned head's move note (pkg/auditwitness HandoffNote): the
+// node the records went to, how many, and the sandbox's HandoffSandboxKey.
+type PinNote struct {
+	Target  string
+	Records int
+	Sandbox string
 }
 
 // ImportReport is one frame the walk checked.
@@ -51,6 +66,20 @@ type ImportReport struct {
 	// Pinned is true when the source's witness holds the handoff's hash.
 	Pinned   bool       `json:"pinned"`
 	PinnedAt *time.Time `json:"pinned_at,omitempty"`
+	// ProvesStubs is true when the pin also proves what the frame's stubs
+	// stood for (importChecker.proof): the handoff is whole, the pinned
+	// head's note names this move, and no frame before it used that pin.
+	// Even then the frame's last stub needs a head after it (stubProof).
+	ProvesStubs bool `json:"proves_stubs,omitempty"`
+
+	// parent is the frame this one sits in (nil at depth 0); target is the
+	// node the move must have gone to: this node, or the parent's source;
+	// sandboxKey is HandoffSandboxKey of the header's sandbox.
+	parent             *ImportReport
+	target, sandboxKey string
+	// afterNamed is true when the header follows a whole record a
+	// witnessed head names (stubProof).
+	afterNamed bool
 }
 
 // maxImportReports bounds the frames one node report lists.
@@ -164,7 +193,11 @@ func (c *importChecker) add(v *nodeVerifier, ev Event, where string) {
 		return
 	}
 	rep := &ImportReport{SandboxID: ev.SandboxID, Source: hdr.Source, Importer: ev.NodeID, HandoffID: hdr.HandoffID,
-		Handoff: hdr.Hash, Records: hdr.Records, Depth: len(c.open), OK: true}
+		Handoff: hdr.Hash, Records: hdr.Records, Depth: len(c.open), OK: true,
+		target: v.in.NodeID, sandboxKey: HandoffSandboxKey(ev.SandboxID, ev.IncarnationID)}
+	if n := len(c.open); n > 0 {
+		rep.parent, rep.target = c.open[n-1].report, c.open[n-1].hdr.Source
+	}
 	if len(c.reports) < maxImportReports {
 		c.reports = append(c.reports, rep)
 	} else {
@@ -231,6 +264,15 @@ func (c *importChecker) step(v *nodeVerifier, f *importFrame, ev Event, stub boo
 	}
 }
 
+// innermost is the report of the innermost frame open now: the one whose
+// listed records the next record falls in. nil when none is.
+func (c *importChecker) innermost() *ImportReport {
+	if len(c.open) == 0 {
+		return nil
+	}
+	return c.open[len(c.open)-1].report
+}
+
 // reset drops the open frames: the walk resumed past a gap, so the records
 // between are not in the evidence and a frame cannot be checked.
 func (c *importChecker) reset(v *nodeVerifier, why string) {
@@ -247,6 +289,7 @@ func (c *importChecker) finish(ctx context.Context, v *nodeVerifier) error {
 		c.reset(v, "the evidence ends inside it (the rest is not exported yet, or the local copy is short)")
 	}
 	pins := v.in.Pins
+	used := map[[2]string]bool{}
 	for _, r := range c.reports {
 		if !r.OK || r.At.IsZero() {
 			continue
@@ -255,14 +298,15 @@ func (c *importChecker) finish(ctx context.Context, v *nodeVerifier) error {
 			c.expiredHandoff(v, r)
 			continue
 		}
-		at, ok, err := pins.Pinned(ctx, r.Source, r.Handoff, r.At)
+		pin, ok, err := pins.Pinned(ctx, r.Source, r.Handoff, r.At)
 		if err != nil {
 			return fmt.Errorf("look up node %s's witnessed heads: %w", r.Source, err)
 		}
 		if ok {
-			t := at.UTC()
+			t := pin.At.UTC()
 			r.Pinned, r.PinnedAt = true, &t
 			c.expiredHandoff(v, r)
+			c.proof(v, r, pin.Note, used)
 			continue
 		}
 		if r.HandoffExpired {
@@ -284,6 +328,31 @@ func (c *importChecker) finish(ctx context.Context, v *nodeVerifier) error {
 		v.warn("%d more imports were checked than this report lists", c.extra)
 	}
 	return nil
+}
+
+// proof decides whether r's pin proves what its stubs stood for (#2666
+// review). A pin proves only the head it names: a copy of a pinned move, or
+// a made-up frame that names any head its source's witness ever stored,
+// must prove nothing. So the handoff must be whole (its list is then the
+// pinned one), the head's note must name the node the move went to, the
+// header's record count and its sandbox, and each pin proves one frame:
+// the first in the chain.
+func (c *importChecker) proof(v *nodeVerifier, r *ImportReport, note *PinNote, used map[[2]string]bool) {
+	key := [2]string{r.Source, r.Handoff}
+	first := !used[key]
+	used[key] = true
+	switch {
+	case !r.OK || r.HandoffExpired:
+	case note == nil || note.Target != r.target || note.Records != r.Records || note.Sandbox != r.sandboxKey:
+		if r.Expired > 0 {
+			v.warn("the import of %s's handoff %s (sandbox %s) holds %d stubs, but the pinned head's note does not name this move (node %s, %d records, this sandbox): the pin proves none of them",
+				r.Source, r.HandoffID, r.SandboxID, r.Expired, r.target, r.Records)
+		}
+	case !first:
+		v.warn("the handoff %s of node %s is imported by more than one frame here: only the first can prove its stubs", r.HandoffID, r.Source)
+	default:
+		r.ProvesStubs = true
+	}
 }
 
 // expiredHandoff fails a frame whose handoff is a stub though retention

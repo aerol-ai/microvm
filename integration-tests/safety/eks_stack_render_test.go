@@ -67,6 +67,8 @@ case " $* " in
   *" wait aerolcluster/aerolvm --for=condition=Enrolled "*) [ -z "${STUB_ENROLL_TIMEOUT:-}" ] || exit 1 ;;
   *" get pod aerolvm-ring-wrap "*"{.status.phase}"*) printf '%s' "${STUB_RING_PHASE:-Succeeded}" ;;
   *" get pod aerolvm-ring-wrap "*) printf '%s' "${STUB_RING_MESSAGE-}" ;;
+  *" wait certificate/aerolvm-edge "*) [ -z "${STUB_EDGE_NOT_READY:-}" ] || exit 1 ;;
+  *" get certificate aerolvm-edge "*) printf '%s' "${STUB_EDGE_CERT_AT-}" ;;
   *" get certificate "*) [ -f "$WORK/approved-$5" ] && printf True ;;
   *" get certificaterequests "*) printf '%b' "${STUB_CERT_REQUESTS-aerolvm-root-1 aerolvm-root \naerolvm-data-plane-ca-1 aerolvm-data-plane-ca \n}" ;;
   *" patch certificaterequest "*) [ -z "${STUB_PATCH_FAIL:-}" ] || exit 1; : >"$WORK/approved-${5%-*}" ;;
@@ -99,11 +101,36 @@ case "$1" in
 esac`,
 	// The enrollment token's secret answers $STUB_TOKEN, as the CLI's
 	// text output does: with a newline.
+	// The edge's leftovers (the tagging API) are $STUB_EDGE_LBS and
+	// $STUB_EDGE_TGS, as --output text gives them; with $STUB_EDGE_REFUSED
+	// every delete of them is refused, as for one the lookup still lists
+	// after it is gone. A load balancer read alone is gone unless it is in
+	// $STUB_EDGE_LBS_STAY; with $STUB_EDGE_READ_DENIED no read is allowed.
+	// With $STUB_ISSUER_DELETE_REFUSED the issuer bucket's documents stay.
 	"aws": `log "aws $*"
-case " $* " in *" secretsmanager get-secret-value "*) printf '%s\n' "${STUB_TOKEN-}" ;; esac`,
+case " $* " in
+  *" secretsmanager get-secret-value "*) printf '%s\n' "${STUB_TOKEN-}" ;;
+  *" resourcegroupstaggingapi get-resources "*" elasticloadbalancing:loadbalancer "*) printf '%s\n' "${STUB_EDGE_LBS-}" ;;
+  *" resourcegroupstaggingapi get-resources "*" elasticloadbalancing:targetgroup "*) printf '%s\n' "${STUB_EDGE_TGS-}" ;;
+  *" elbv2 describe-load-balancers "*)
+    if [ -n "${STUB_EDGE_READ_DENIED:-}" ]; then
+      echo "An error occurred (AccessDenied) when calling the DescribeLoadBalancers operation: denied" >&2; exit 254
+    fi
+    arn="" prev=""
+    for a in "$@"; do [ "$prev" != --load-balancer-arns ] || arn="$a"; prev="$a"; done
+    case " ${STUB_EDGE_LBS_STAY-} " in
+      *" $arn "*) echo active ;;
+      *) echo "An error occurred (LoadBalancerNotFound) when calling the DescribeLoadBalancers operation: not found" >&2; exit 254 ;;
+    esac ;;
+  *" elbv2 delete-"*|*" elbv2 wait "*) [ -z "${STUB_EDGE_REFUSED:-}" ] || exit 254 ;;
+  *" s3api delete-object "*) [ -z "${STUB_ISSUER_DELETE_REFUSED:-}" ] || exit 254 ;;
+esac`,
 	// A download writes a file whose checksum line names the CLI; the answer
-	// to CloudFormation (a PUT of a file) is kept.
-	"curl": `out="" prev=""
+	// to CloudFormation (a PUT of a file) is kept. The edge's chart download
+	// is logged; the others are not, so the default and managed goldens
+	// stay as they were.
+	"curl": `case " $* " in *" https://aws.github.io/eks-charts/"*) log "curl $*" ;; esac
+out="" prev=""
 for a in "$@"; do
   [ "$prev" = -o ] && out="$a"
   case "$a" in @*) [[ " $* " == *" -X PUT "* ]] && cp "${a#@}" "$STUB_RESPONSE" ;; esac
@@ -112,13 +139,27 @@ done
 case "$out" in
   "") ;;
   */cert-manager.yaml) cp "$STUB_CERT_MANAGER" "$out" ;;
+  # The sandboxes' issuer serves $STUB_ISSUER_DISCOVERY and
+  # $STUB_ISSUER_JWKS; with $STUB_ISSUER_DOWN S3 refuses both.
+  */issuer-discovery.json|*/issuer-jwks.json)
+    log "curl $*"
+    if [ -n "${STUB_ISSUER_DOWN:-}" ]; then echo "curl: (22) The requested URL returned error: 403" >&2; exit 22; fi
+    case "$out" in
+      */issuer-discovery.json) printf '%s' "${STUB_ISSUER_DISCOVERY-}" >"$out" ;;
+      *) printf '%s' "${STUB_ISSUER_JWKS-}" >"$out" ;;
+    esac ;;
   *) echo "0000 aerolvm_linux_amd64" >"$out" ;;
 esac
 exit 0`,
 	// The time an approval is stamped with; sandbox names' times are
 	// written as N by log.
-	"date":      `case "$*" in "-u +%Y-%m-%dT%H:%M:%SZ") echo 2026-12-29T00:00:00Z ;; *) exec /bin/date "$@" ;; esac`,
-	"sha256sum": `cat >/dev/null; exit 0`,
+	"date": `case "$*" in "-u +%Y-%m-%dT%H:%M:%SZ") echo 2026-12-29T00:00:00Z ;; *) exec /bin/date "$@" ;; esac`,
+	// Every checksum passes, but one whose line has $STUB_BAD_SUM in it. The
+	// edge's chart checksum is logged, as its download is.
+	"sha256sum": `in="$(cat)"
+case "$in" in *aws-load-balancer-controller*) log "sha256sum $* <<< $in" ;; esac
+if [ -n "${STUB_BAD_SUM:-}" ]; then case "$in" in *"$STUB_BAD_SUM"*) exit 1 ;; esac; fi
+exit 0`,
 	// The retries' waits.
 	"sleep":   `exit 0`,
 	"tar":     `exit 0`,

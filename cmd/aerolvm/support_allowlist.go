@@ -473,6 +473,9 @@ var supportEventReasons = supportWords(
 	// The edge state report (edge_state_report.go): Aerol's orchestrator
 	// refused it, or no gateway sends it.
 	"EdgeStateRefused", "EdgeStateNotSent",
+	// A new acme-dns login taken from the cell (edge_acme_dns_next.go). The
+	// fulldomain is in the message, never the password.
+	"ACMEDNSLoginStored", "ACMEDNSLoginSwitched", "ACMEDNSLoginWithdrawn", "ACMEDNSLoginRefused",
 	// A new cell from server 0's backup (restore.go). The refusal code is
 	// in the message, not the reason.
 	"RestoreStarted", "RestoreRefused", "RestoreClusterIDMismatch", "RestorePodFailed", "Restored",

@@ -27,6 +27,9 @@ import (
 // worker has it, and puts it back after.
 func stopDrainState(t *testing.T) {
 	t.Helper()
+	// stopWorker marks the stop begun for the whole process: a later
+	// test's signalReady must still write its ready byte.
+	readyPipeState(t)
 	prev := workerEgressSpill.Load()
 	t.Cleanup(func() {
 		if s := workerEgressSpill.Swap(prev); s != nil && s != prev {
