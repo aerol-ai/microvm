@@ -931,6 +931,90 @@ tests:
               description: "A pod of cells/prod trusts a CA certificate that expires in -24m 0s (a negative time has expired). Once it expires, nodes refuse each other's certificates: links, joins and Raft fail. Nodes read ca.crt only when they start; plan the change with the CA's owner now."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmclustercaexpiring"
 
+  # A trial's caps change live (the operator's cell_limits_file.go). A
+  # server still on an older generation 10 minutes after the operator wrote
+  # a new one fires, once for its cell; one that catches up within the
+  # window does not; one that reads no file (-1: an older build) is left
+  # out; one that found no file at its start (0) fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_operator_cell_limits_generation{namespace="aerolvm-trials",pod="trials-operator-0",aerolcluster_namespace="trial-0001",aerolcluster="aerolvm"}'
+        values: '3x20'
+      - series: 'aerolvm_cluster_cell_limits_generation{namespace="trial-0001",aerolvm_cluster="aerolvm",aerolvm_component="server",pod="aerolvm-server-0"}'
+        values: '2x20'
+      - series: 'aerolvm_operator_cell_limits_generation{namespace="aerolvm-trials",pod="trials-operator-0",aerolcluster_namespace="trial-0002",aerolcluster="aerolvm"}'
+        values: '5x20'
+      - series: 'aerolvm_cluster_cell_limits_generation{namespace="trial-0002",aerolvm_cluster="aerolvm",aerolvm_component="server",pod="aerolvm-server-0"}'
+        values: '4 4 4 5x17'
+      - series: 'aerolvm_operator_cell_limits_generation{namespace="aerolvm-trials",pod="trials-operator-0",aerolcluster_namespace="trial-0003",aerolcluster="aerolvm"}'
+        values: '2x20'
+      - series: 'aerolvm_cluster_cell_limits_generation{namespace="trial-0003",aerolvm_cluster="aerolvm",aerolvm_component="server",pod="aerolvm-server-0"}'
+        values: '-1+0x20'
+      - series: 'aerolvm_operator_cell_limits_generation{namespace="aerolvm-trials",pod="trials-operator-0",aerolcluster_namespace="trial-0004",aerolcluster="aerolvm"}'
+        values: '7x20'
+      - series: 'aerolvm_cluster_cell_limits_generation{namespace="trial-0004",aerolvm_cluster="aerolvm",aerolvm_component="server",pod="aerolvm-server-0"}'
+        values: '0x20'
+      # Two servers, one behind: the cell fires, once.
+      - series: 'aerolvm_operator_cell_limits_generation{namespace="aerolvm-trials",pod="trials-operator-0",aerolcluster_namespace="trial-0005",aerolcluster="aerolvm"}'
+        values: '4x20'
+      - series: 'aerolvm_cluster_cell_limits_generation{namespace="trial-0005",aerolvm_cluster="aerolvm",aerolvm_component="server",pod="aerolvm-server-0"}'
+        values: '4x20'
+      - series: 'aerolvm_cluster_cell_limits_generation{namespace="trial-0005",aerolvm_cluster="aerolvm",aerolvm_component="server",pod="aerolvm-server-1"}'
+        values: '3x20'
+      # No operator series (the operator is down), two servers that differ:
+      # the cell fires; two that agree do not.
+      - series: 'aerolvm_cluster_cell_limits_generation{namespace="trial-0006",aerolvm_cluster="aerolvm",aerolvm_component="server",pod="aerolvm-server-0"}'
+        values: '5x20'
+      - series: 'aerolvm_cluster_cell_limits_generation{namespace="trial-0006",aerolvm_cluster="aerolvm",aerolvm_component="server",pod="aerolvm-server-1"}'
+        values: '4x20'
+      - series: 'aerolvm_cluster_cell_limits_generation{namespace="trial-0007",aerolvm_cluster="aerolvm",aerolvm_component="server",pod="aerolvm-server-0"}'
+        values: '5x20'
+      - series: 'aerolvm_cluster_cell_limits_generation{namespace="trial-0007",aerolvm_cluster="aerolvm",aerolvm_component="server",pod="aerolvm-server-1"}'
+        values: '5x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: AerolVMCellLimitsBehind
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: AerolVMCellLimitsBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: operator
+              namespace: trial-0001
+              aerolvm_cluster: aerolvm
+            exp_annotations:
+              summary: "A server of trial trial-0001/aerolvm runs older caps than its spec"
+              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it. If the AerolCluster's CellLimitsInSync condition says FileNotWritten, the operator cannot write the file."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcelllimitsbehind"
+          - exp_labels:
+              severity: warning
+              component: operator
+              namespace: trial-0004
+              aerolvm_cluster: aerolvm
+            exp_annotations:
+              summary: "A server of trial trial-0004/aerolvm runs older caps than its spec"
+              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it. If the AerolCluster's CellLimitsInSync condition says FileNotWritten, the operator cannot write the file."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcelllimitsbehind"
+          - exp_labels:
+              severity: warning
+              component: operator
+              namespace: trial-0005
+              aerolvm_cluster: aerolvm
+            exp_annotations:
+              summary: "A server of trial trial-0005/aerolvm runs older caps than its spec"
+              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it. If the AerolCluster's CellLimitsInSync condition says FileNotWritten, the operator cannot write the file."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcelllimitsbehind"
+          - exp_labels:
+              severity: warning
+              component: operator
+              namespace: trial-0006
+              aerolvm_cluster: aerolvm
+            exp_annotations:
+              summary: "A server of trial trial-0006/aerolvm runs older caps than its spec"
+              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it. If the AerolCluster's CellLimitsInSync condition says FileNotWritten, the operator cannot write the file."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcelllimitsbehind"
+
   # Backups failing: the newest run failed for 30 minutes. A cell whose
   # runs failed for 20 minutes and then stored one never fires.
   - interval: 1m

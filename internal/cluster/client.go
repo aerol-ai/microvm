@@ -233,10 +233,15 @@ type Cluster struct {
 	// its barrier, so every entry admitted in an earlier term is in the log
 	// ahead of that barrier (admission_ledger.go).
 	admissionEnqueue sync.RWMutex
-	// workerAdmitMu is held from a worker admit's check against
-	// SB_CLUSTER_MAX_WORKERS until the admit commits (cell_limits.go). Only
-	// with the cap set; joins are rare, so the commit under it costs little.
+	// workerAdmitMu is held from a worker admit's check against the worker
+	// cap until the admit commits (cell_limits.go). Only with the cap set;
+	// joins are rare, so the commit under it costs little.
 	workerAdmitMu sync.Mutex
+	// cellFileCaps are the caps read from SB_CLUSTER_LIMITS_FILE, nil while
+	// the settings' are in force (cell_limits_file.go).
+	cellFileCaps atomic.Pointer[fileCaps]
+	// cellLimitsFileStop ends the file's poll.
+	cellLimitsFileStop context.CancelFunc
 	// leaderTermHook and admissionBarrierHook stand in for raft's state, term
 	// and barrier in admission tests. Always nil in production.
 	leaderTermHook       func() (bool, uint64)
@@ -442,6 +447,9 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 	// Not caught up from the first instant anything can read the FSM; the
 	// loop that clears it starts at the end of New (startCatchUpWatch).
 	c.catchingUp.Store(true)
+	// The cell limits file, read once before any listener: the first
+	// admission already has its caps (cell_limits_file.go).
+	limitsFile := c.readCellLimitsFileFirst()
 	// The marker setupRaft may have written, before any listener or
 	// gossip: from the first request this server refuses agents and joins
 	// until the put-back history has its new id.
@@ -587,6 +595,9 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 	// crashed mid-create or the forward never landed). Without this, dead
 	// reservations leak headroom from SelectPlacement scoring forever.
 	c.startReservationGCLoop()
+
+	// The cell limits file, read again as kubelet changes it.
+	c.startCellLimitsFilePoll(limitsFile, cellLimitsFilePoll)
 
 	// A server or mixed node the cell deleted stops its sandboxes: this
 	// loop reads its own deny record (self_deleted.go, #2010).
@@ -2813,6 +2824,9 @@ func (c *Cluster) Close() error {
 	}
 	if c.reservationGCStop != nil {
 		c.reservationGCStop()
+	}
+	if c.cellLimitsFileStop != nil {
+		c.cellLimitsFileStop()
 	}
 	if c.selfDeleteStop != nil {
 		c.selfDeleteStop()

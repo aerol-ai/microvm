@@ -59,6 +59,11 @@ func refuseTrial(c *v1.AerolCluster) string {
 		return ""
 	case t.MaxSandboxes < 1 || t.MaxWorkers < 1:
 		return "orchestrator.controlOnly.trial needs maxSandboxes and maxWorkers of 1 or more: a trial is never left without a cap"
+	case t.MaxSandboxes > maxTrialSandboxes || t.MaxWorkers > maxTrialWorkers:
+		// The bounds sandboxd takes in its limits file
+		// (internal/cluster/cell_limits_file.go): past them a server keeps
+		// the caps it had, and the spec would say what no server runs.
+		return fmt.Sprintf("orchestrator.controlOnly.trial takes at most %d maxSandboxes and %d maxWorkers", maxTrialSandboxes, maxTrialWorkers)
 	case s.Count != 1:
 		return "orchestrator.controlOnly.trial runs one server: set servers.count to 1"
 	case s.LogStorage != nil:
@@ -235,6 +240,23 @@ func podCellLimits(pod *corev1.Pod) string {
 	return joinWant(cellLimitsString(podEnv(pod, cellLimitEnvNames)), settingsDigest(podEnv(pod, serverSettingEnvNames)))
 }
 
+// podWantAndHave are the want and the have the roll compares for one
+// server pod. A server that reads the limits file (cell_limits_file.go)
+// runs the file's caps, whatever its env says, so the two caps are left
+// out of both: a change of the caps restarts no such server.
+func podWantAndHave(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod) (want, have string) {
+	if !serverReadsLimitsFile(n, pod) {
+		return wantCellLimits(c), podCellLimits(pod)
+	}
+	trialOnly := map[string]string{}
+	if v, ok := envMap(cellLimitsEnv(c))[envClusterTrial]; ok {
+		trialOnly[envClusterTrial] = v
+	}
+	want = joinWant(cellLimitsString(trialOnly), settingsDigest(envMap(serverSettingsEnv(c))))
+	have = joinWant(cellLimitsString(podEnv(pod, []string{envClusterTrial})), settingsDigest(podEnv(pod, serverSettingEnvNames)))
+	return want, have
+}
+
 // podEnv is the agent's value of each of names it sets. A value from a
 // source the operator never writes (valueFrom) reads as "(from a
 // reference)", so it differs from any value the spec gives, and the roll
@@ -323,9 +345,9 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	want := wantCellLimits(c)
 	servers := liveServers(nodes)
 	type drift struct {
-		node v1.AerolNode
-		pod  *corev1.Pod
-		have string
+		node       v1.AerolNode
+		pod        *corev1.Pod
+		have, want string
 	}
 	var drifted []drift
 	missing := ""
@@ -343,8 +365,8 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		if err != nil {
 			return err
 		}
-		have := podCellLimits(&pod)
-		if have == want {
+		podWant, have := podWantAndHave(c, &n, &pod)
+		if have == podWant {
 			continue
 		}
 		if pod.DeletionTimestamp != nil {
@@ -353,7 +375,7 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 			r.setCondition(c, CondCellLimitsInSync, metav1.ConditionFalse, "Rolling", fmt.Sprintf("waiting for %s's pod to end, so it is made again with %s", n.Name, limitsWords(want)))
 			return nil
 		}
-		drifted = append(drifted, drift{node: n, pod: &pod, have: have})
+		drifted = append(drifted, drift{node: n, pod: &pod, have: have, want: podWant})
 	}
 	if missing != "" {
 		// Nothing is in sync while a server has no pod, and the record
@@ -388,7 +410,7 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 			if d.node.Name != ro.Node || string(d.pod.UID) == ro.PodUID {
 				continue
 			}
-			msg := fmt.Sprintf("%s's pod was made again and still runs %s, not %s: the operator does not end it again for the same limits. Check what changes its pod (a mutating webhook, the pod template), then change the limits or delete the pod to try again", d.node.Name, limitsWords(d.have), limitsWords(want))
+			msg := fmt.Sprintf("%s's pod was made again and still runs %s, not %s: the operator does not end it again for the same limits. Check what changes its pod (a mutating webhook, the pod template), then change the limits or delete the pod to try again", d.node.Name, limitsWords(d.have), limitsWords(d.want))
 			if cond := meta.FindStatusCondition(c.Status.Conditions, CondCellLimitsInSync); cond == nil || cond.Reason != "Stuck" {
 				r.event(c, corev1.EventTypeWarning, "CellLimitsStuck", msg)
 			}
@@ -465,7 +487,7 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	if names := changedSettings(target.pod, c); len(names) > 0 {
 		differ = " (settings that differ: " + strings.Join(names, ", ") + ")"
 	}
-	msg := fmt.Sprintf("restarting %s: it runs %s and the spec asks for %s%s; its pod is made again from its volume", target.node.Name, limitsWords(target.have), limitsWords(want), differ)
+	msg := fmt.Sprintf("restarting %s: it runs %s and the spec asks for %s%s; its pod is made again from its volume", target.node.Name, limitsWords(target.have), limitsWords(target.want), differ)
 	if len(servers) == 1 {
 		msg += ". It is the cell's only server, so creates get 503 until it is back"
 	}

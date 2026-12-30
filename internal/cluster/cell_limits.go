@@ -10,7 +10,10 @@ import (
 )
 
 // Cell limits (plans/managed-sandbox-plane.md Phase 6 items 6 and 7):
-// SB_CLUSTER_MAX_SANDBOXES, SB_CLUSTER_MAX_WORKERS and SB_CLUSTER_TRIAL.
+// SB_CLUSTER_MAX_SANDBOXES, SB_CLUSTER_MAX_WORKERS and SB_CLUSTER_TRIAL. The
+// two caps can also come from SB_CLUSTER_LIMITS_FILE, which changes them
+// without a restart (cell_limits_file.go). The checks read the caps in
+// force when they run.
 //
 // The leader checks them before it proposes, never inside the FSM: a cap
 // read from one server's settings inside apply would make replicas disagree
@@ -55,7 +58,7 @@ var (
 
 // cellLimitsOn reports whether any create-time cell limit is set.
 func (c *Cluster) cellLimitsOn() bool {
-	return c.cfg.ClusterMaxSandboxes > 0 || c.cfg.ClusterTrial
+	return c.sandboxCap() > 0 || c.cfg.ClusterTrial
 }
 
 // cellCreates lists the creates in cmd: every reservation, and a promote
@@ -97,7 +100,7 @@ func (c *Cluster) takesCellLimitAdmission(cmd command) bool {
 	if cmd.Op != opPlace || !c.cellLimitsOn() {
 		return false
 	}
-	return cmd.QuotaAdmit || c.cfg.ClusterMaxSandboxes > 0
+	return cmd.QuotaAdmit || c.sandboxCap() > 0
 }
 
 // admitCellLimits is the leader's cell-limit answer for cmd. It runs under
@@ -113,7 +116,7 @@ func (c *Cluster) admitCellLimits(cmd command) error {
 			return err
 		}
 	}
-	limit := c.cfg.ClusterMaxSandboxes
+	limit := c.sandboxCap()
 	if limit <= 0 {
 		return nil
 	}
@@ -191,7 +194,7 @@ func (f *placementFSM) cellSandboxCount(held, adds []string) (holds, grow int) {
 	return holds, grow
 }
 
-// admitWorkerLimit checks a worker admit against SB_CLUSTER_MAX_WORKERS.
+// admitWorkerLimit checks a worker admit against the worker cap in force.
 // On success the caller holds the cap's lock until its admit has
 // committed, then calls release: two joins for the last slot are decided
 // one after the other, and each counts the other. The count is read only
@@ -206,11 +209,19 @@ func (f *placementFSM) cellSandboxCount(held, adds []string) (holds, grow int) {
 // the lock before its admit commits, or the next join counts without it.
 // The apply still ends if this node loses the leadership (awaitApply).
 func (c *Cluster) admitWorkerLimit(ctx context.Context, req JoinWriteRequest) (applyCtx context.Context, release func(), err error) {
-	limit := c.cfg.ClusterMaxWorkers
+	limit := c.workerCap()
 	if limit <= 0 || req.Admit == nil || req.Admit.Role != JoinRoleWorker {
 		return ctx, func() {}, nil
 	}
 	c.workerAdmitMu.Lock()
+	// The cap again, under the lock: the file may have changed it since
+	// the read above, and two joins for the last slot must both count
+	// against the same cap. The read above only spares a cell with no
+	// cap the lock.
+	if limit = c.workerCap(); limit <= 0 {
+		c.workerAdmitMu.Unlock()
+		return ctx, func() {}, nil
+	}
 	if err := c.LeaderReadReady(ctx); err != nil {
 		c.workerAdmitMu.Unlock()
 		return nil, nil, err
