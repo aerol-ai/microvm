@@ -271,3 +271,24 @@ func TestAuditSearchMarksRecordsBeforeAnUnprovenStub(t *testing.T) {
 		}
 	}
 }
+
+// The text report says which cutoff judged the stubs, that it came from
+// --retention, and where the node's own last prune cut (#2666).
+func TestPrintAuditReportNamesTheCutoff(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	cut, cp := now.Add(-30*24*time.Hour), now.Add(-30*24*time.Hour-2*time.Hour)
+	var b strings.Builder
+	printAuditReport(&b, auditReport{Result: auditlog.ResultPass, WindowStart: now, CheckedAt: now, Nodes: []auditlog.NodeReport{
+		{NodeID: "node-a", Result: auditlog.ResultPass, RetentionCutoff: &cut, CheckpointCutoff: &cp},
+		{NodeID: "node-b", Result: auditlog.ResultPass},
+	}})
+	want := "  retention: stubs judged against the cutoff 2026-11-30T12:00:00Z, from --retention 30d; the node's last prune cut at 2026-11-30T10:00:00Z\n"
+	if out := b.String(); !strings.Contains(out, want) || strings.Count(out, "retention:") != 1 {
+		t.Fatalf("report:\n%s\nwant once:\n%s", out, want)
+	}
+	for d, want := range map[time.Duration]string{30 * 24 * time.Hour: "30d", 36 * time.Hour: "36h0m0s"} {
+		if got := retentionLabel(d); got != want {
+			t.Errorf("retentionLabel(%s) = %q, want %q", d, got, want)
+		}
+	}
+}
