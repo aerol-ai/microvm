@@ -39,6 +39,11 @@ type History struct {
 	// no date. The daemon never writes one, and sorting them as days would
 	// move the newest day or the anchor, so they are skipped and reported.
 	BadDayKeys []string
+	// FutureDayKeys are day folders after tomorrow, by this reader's clock.
+	// A node writes today's folder by its own clock, so a little skew
+	// reaches tomorrow at most. Sorted as days, one would become the newest
+	// day and hide a silent node, so they are skipped and reported too.
+	FutureDayKeys []string
 	// NewestDay is the newest day prefix with any version, "" when none: the
 	// verifier's "silent node" check, since a live node writes at least one
 	// head a day (D20).
@@ -114,7 +119,7 @@ func (r *Reader) Anchor(ctx context.Context, nodeID string, day time.Time) (h *W
 }
 
 func (w *s3Witness) anchor(ctx context.Context, nodeID string, day time.Time) (*WitnessedHead, time.Time, error) {
-	days, _, err := w.dayPrefixes(ctx, nodeID)
+	days, _, _, err := w.dayPrefixes(ctx, nodeID)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -134,11 +139,11 @@ func (w *s3Witness) anchor(ctx context.Context, nodeID string, day time.Time) (*
 func (r *Reader) history(ctx context.Context, nodeID string, since time.Time, until string) (History, error) {
 	w := r.w
 	h := History{NodeID: nodeID}
-	days, bad, err := w.dayPrefixes(ctx, nodeID)
+	days, bad, future, err := w.dayPrefixes(ctx, nodeID)
 	if err != nil {
 		return h, err
 	}
-	h.BadDayKeys = bad
+	h.BadDayKeys, h.FutureDayKeys = bad, future
 	if len(days) == 0 {
 		return h, nil
 	}
@@ -280,23 +285,28 @@ func (r *Reader) history(ctx context.Context, nodeID string, since time.Time, un
 
 // dayPrefixes lists nodeID's day prefixes ("day=2026-10-11/"), oldest first,
 // with ListObjectVersions so a day hidden behind a delete marker still
-// counts (C2).
-func (w *s3Witness) dayPrefixes(ctx context.Context, nodeID string) (days, bad []string, err error) {
+// counts (C2). bad are the folders that start with "day=" but name no date,
+// and future the days after tomorrow (History.FutureDayKeys): neither is in
+// days.
+func (w *s3Witness) dayPrefixes(ctx context.Context, nodeID string) (days, bad, future []string, err error) {
 	prefix := NodePrefix(w.prefix, nodeID)
+	last := "day=" + w.now().UTC().AddDate(0, 0, 1).Format("2006-01-02") + "/"
 	in := &s3.ListObjectVersionsInput{Bucket: aws.String(w.bucket), Prefix: aws.String(prefix), Delimiter: aws.String("/")}
 	for {
 		out, err := w.api.ListObjectVersions(ctx, in)
 		if err != nil {
-			return nil, nil, fmt.Errorf("audit witness reader: list days in s3://%s/%s: %w", w.bucket, prefix, err)
+			return nil, nil, nil, fmt.Errorf("audit witness reader: list days in s3://%s/%s: %w", w.bucket, prefix, err)
 		}
 		for _, cp := range out.CommonPrefixes {
 			day := strings.TrimPrefix(aws.ToString(cp.Prefix), prefix)
 			switch {
 			case !strings.HasPrefix(day, "day="):
-			case isDayPrefix(day):
-				days = append(days, day)
-			default:
+			case !isDayPrefix(day):
 				bad = append(bad, prefix+day)
+			case day > last:
+				future = append(future, prefix+day)
+			default:
+				days = append(days, day)
 			}
 		}
 		if !aws.ToBool(out.IsTruncated) {
@@ -305,7 +315,7 @@ func (w *s3Witness) dayPrefixes(ctx context.Context, nodeID string) (days, bad [
 		in.KeyMarker, in.VersionIdMarker = out.NextKeyMarker, out.NextVersionIdMarker
 	}
 	sort.Strings(days)
-	return days, bad, nil
+	return days, bad, future, nil
 }
 
 // isDayPrefix reports whether p is "day=YYYY-MM-DD/" with a real date: the

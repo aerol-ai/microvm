@@ -141,6 +141,10 @@ type NodeInput struct {
 	// BadDayKeys are witness folders that start with "day=" but name no
 	// date: skipped as days, and warned about.
 	BadDayKeys []string
+	// FutureDayKeys are witness day folders after tomorrow: skipped as days,
+	// so one cannot become NewestWitnessDay and hide a silent node, and
+	// warned about.
+	FutureDayKeys []string
 	// NewestWitnessDay is the newest day with any witnessed version.
 	NewestWitnessDay string
 	// NoWitness says the caller has no witness to compare against (an
@@ -627,6 +631,9 @@ func newNodeVerifier(in NodeInput) *nodeVerifier {
 	}
 	for _, k := range in.BadDayKeys {
 		v.warn("%s is not a day=YYYY-MM-DD folder: it was skipped when finding the newest day, the prior head and the retention anchor. The daemon never writes one; find out who did", k)
+	}
+	for _, k := range in.FutureDayKeys {
+		v.warn("%s names a day after tomorrow: it was skipped when finding the newest day, the prior head and the retention anchor. A node writes only the folder of its own today, so its clock ran far ahead or someone else wrote it; find out who", k)
 	}
 	if in.NoWitness {
 		v.warn("no witness given: every record was checked to link to the one before it, but no witnessed head was checked, so a node that rewrote its whole history would pass")

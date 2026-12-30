@@ -342,14 +342,18 @@ func TestRetentionAnchorDay(t *testing.T) {
 	}
 }
 
-// TestVerifyWarnsOfBadDayFolders: a witness folder that names no day was
-// skipped by the reader. The verifier says so, and the verdict stands.
+// TestVerifyWarnsOfBadDayFolders: a witness folder that names no day, or a
+// day after tomorrow, was skipped by the reader. The verifier says so, and
+// the verdict stands.
 func TestVerifyWarnsOfBadDayFolders(t *testing.T) {
 	h := newHistory(300, 7)
 	in := h.input()
 	in.BadDayKeys = []string{"witness/node=node-a/day=9999/"}
+	in.FutureDayKeys = []string{"witness/node=node-a/day=9999-12-31/"}
 	rep := verify(t, in)
-	if rep.Result != ResultPass || !strings.Contains(strings.Join(rep.Warnings, "\n"), "witness/node=node-a/day=9999/ is not a day=YYYY-MM-DD folder") {
+	w := strings.Join(rep.Warnings, "\n")
+	if rep.Result != ResultPass || !strings.Contains(w, "witness/node=node-a/day=9999/ is not a day=YYYY-MM-DD folder") ||
+		!strings.Contains(w, "witness/node=node-a/day=9999-12-31/ names a day after tomorrow") {
 		t.Fatalf("result %s; warnings %q", rep.Result, rep.Warnings)
 	}
 }

@@ -397,9 +397,10 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 // The wait for Enrolled must end while the build still runs: CodeBuild
 // stops a build at TimeoutInMinutes with no answer of the installer's, so
 // the Enrolled condition's reason would be lost. Five minutes are left for
-// the reason to reach CloudFormation. With a Domain it ends 10 minutes
-// before the wait for the edge's certificate, so a cell that links late
-// still leaves the certificate its time.
+// the reason to reach CloudFormation. With a Domain or the sandboxes'
+// issuer it ends 10 minutes before the waits after it end, so a cell
+// that links late still leaves the certificate, and then the issuer,
+// their time.
 func TestEKSStackEnrolledWaitEndsBeforeTheBuild(t *testing.T) {
 	stack := eksStack(t)
 	build, err := strconv.Atoi(node(stack, "Resources", "Installer", "Properties", "TimeoutInMinutes").Value)
@@ -420,12 +421,19 @@ func TestEKSStackEnrolledWaitEndsBeforeTheBuild(t *testing.T) {
 		t.Fatal("the installer does not bound the Enrolled wait by the build's start (CODEBUILD_START_TIME)")
 	}
 	end := minute(`local wait_s=1800 now waited="" end_min=(\d+)\n`)
-	withDomain := minute(`\[ -z "\$\{DOMAIN:-\}" \] \|\| end_min=(\d+)\n`)
+	withDomain := minute(`\[ -z "\$\{DOMAIN:-\}\$\{ISSUER_URL:-\}" \] \|\| end_min=(\d+)\n`)
 	edge := minute(`edge_s=\$\(\(CODEBUILD_START_TIME / 1000 \+ (\d+) \* 60 - now\)\)`)
-	if end > build-5 || edge > build-5 {
-		t.Errorf("the Enrolled wait may run to %d minutes into the build and the certificate's to %d; CodeBuild stops it at %d, so end them by %d", end, edge, build, build-5)
+	issuer := minute(`issuer_s=\$\(\(CODEBUILD_START_TIME / 1000 \+ (\d+) \* 60 - now\)\)`)
+	if end > build-5 || edge > build-5 || issuer > build-5 {
+		t.Errorf("the Enrolled wait may run to %d minutes into the build, the certificate's to %d and the issuer's to %d; CodeBuild stops it at %d, so end them by %d", end, edge, issuer, build, build-5)
 	}
-	if withDomain > edge-10 {
-		t.Errorf("with a Domain the Enrolled wait ends at minute %d and the certificate's at %d: a late link leaves the certificate under 10 minutes", withDomain, edge)
+	if withDomain > edge-10 || withDomain > issuer-10 {
+		t.Errorf("with a Domain or the issuer the Enrolled wait ends at minute %d, the certificate's at %d and the issuer's at %d: a late link leaves them under 10 minutes", withDomain, edge, issuer)
+	}
+	// The certificate's wait comes first: the gateways write the issuer
+	// within a pass of linking, so it is ready by then, and the
+	// certificate needs its whole 10 minutes.
+	if strings.Index(script, "edge_s=$((") > strings.Index(script, "issuer_s=$((") {
+		t.Error("the installer waits for the issuer before the edge's certificate; the certificate needs its 10 minutes")
 	}
 }

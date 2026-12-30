@@ -306,7 +306,7 @@ func auditNodeInput(ctx context.Context, reader *auditwitness.Reader, pins *witn
 		if pins != nil {
 			in.Pins = pins
 		}
-		in.HiddenKeys, in.BadDayKeys, in.NewestWitnessDay = hist.HiddenKeys, hist.BadDayKeys, hist.NewestDay
+		in.HiddenKeys, in.BadDayKeys, in.FutureDayKeys, in.NewestWitnessDay = hist.HiddenKeys, hist.BadDayKeys, hist.FutureDayKeys, hist.NewestDay
 		for _, h := range hist.Heads {
 			in.Heads = append(in.Heads, auditlog.WitnessedHead{HeadHex: h.HeadHex, At: h.LastModified, Ref: h.Key + "@" + h.VersionID})
 		}
