@@ -397,18 +397,35 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 // The wait for Enrolled must end while the build still runs: CodeBuild
 // stops a build at TimeoutInMinutes with no answer of the installer's, so
 // the Enrolled condition's reason would be lost. Five minutes are left for
-// the reason to reach CloudFormation.
+// the reason to reach CloudFormation. With a Domain it ends 10 minutes
+// before the wait for the edge's certificate, so a cell that links late
+// still leaves the certificate its time.
 func TestEKSStackEnrolledWaitEndsBeforeTheBuild(t *testing.T) {
 	stack := eksStack(t)
 	build, err := strconv.Atoi(node(stack, "Resources", "Installer", "Properties", "TimeoutInMinutes").Value)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := regexp.MustCompile(`wait_s=\$\(\(CODEBUILD_START_TIME / 1000 \+ (\d+) \* 60 - now\)\)`).FindStringSubmatch(eksInstallerScript(t, stack))
-	if m == nil {
+	script := eksInstallerScript(t, stack)
+	minute := func(re string) int {
+		t.Helper()
+		m := regexp.MustCompile(re).FindStringSubmatch(script)
+		if m == nil {
+			t.Fatalf("the installer has no %s", re)
+		}
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	if !strings.Contains(script, "wait_s=$((CODEBUILD_START_TIME / 1000 + end_min * 60 - now))") {
 		t.Fatal("the installer does not bound the Enrolled wait by the build's start (CODEBUILD_START_TIME)")
 	}
-	if end, _ := strconv.Atoi(m[1]); end > build-5 {
-		t.Errorf("the Enrolled wait may run to %d minutes into the build; CodeBuild stops it at %d, so end it by %d", end, build, build-5)
+	end := minute(`local wait_s=1800 now waited="" end_min=(\d+)\n`)
+	withDomain := minute(`\[ -z "\$\{DOMAIN:-\}" \] \|\| end_min=(\d+)\n`)
+	edge := minute(`edge_s=\$\(\(CODEBUILD_START_TIME / 1000 \+ (\d+) \* 60 - now\)\)`)
+	if end > build-5 || edge > build-5 {
+		t.Errorf("the Enrolled wait may run to %d minutes into the build and the certificate's to %d; CodeBuild stops it at %d, so end them by %d", end, edge, build, build-5)
+	}
+	if withDomain > edge-10 {
+		t.Errorf("with a Domain the Enrolled wait ends at minute %d and the certificate's at %d: a late link leaves the certificate under 10 minutes", withDomain, edge)
 	}
 }
