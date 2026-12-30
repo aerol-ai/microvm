@@ -1952,6 +1952,10 @@ type Config struct {
 	ClusterMaxSandboxes int
 	ClusterMaxWorkers   int
 	ClusterTrial        bool
+	// ClusterLimitsFile is SB_CLUSTER_LIMITS_FILE: a file whose caps take
+	// the place of the two settings', read again when it changes
+	// (internal/cluster/cell_limits_file.go). Empty: the settings alone.
+	ClusterLimitsFile string
 	// ClusterReserveApplyLimit bounds the create reservations the leader
 	// applies at once (F28). Past it a create is turned away at once with
 	// create backpressure (429, Retry-After) instead of queueing behind Raft

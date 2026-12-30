@@ -36,9 +36,11 @@ func TestLoadCellLimits(t *testing.T) {
 		base                       Config
 		sandboxes, workers         string
 		trial                      string
+		file                       string
 		wantErr                    string
 		wantSandboxes, wantWorkers int
 		wantTrial                  bool
+		wantFile                   string
 	}{
 		{name: "nothing set on a single node", base: single},
 		{name: "nothing set on a worker", base: worker},
@@ -52,12 +54,17 @@ func TestLoadCellLimits(t *testing.T) {
 		{name: "a typo never falls back to no cap", base: server, sandboxes: "ten", wantErr: `SB_CLUSTER_MAX_SANDBOXES must be a whole number of 0 (no cap) or more, got "ten"`},
 		{name: "negative is refused", base: server, workers: "-1", wantErr: `SB_CLUSTER_MAX_WORKERS must be a whole number`},
 		{name: "a bad trial flag is refused", base: server, trial: "yes please", wantErr: "SB_CLUSTER_TRIAL must be true or false"},
+		{name: "server takes a limits file", base: server, file: " /etc/aerolvm/cell-limits/limits.json ", wantFile: "/etc/aerolvm/cell-limits/limits.json"},
+		{name: "a limits file alone is enough to refuse a worker", base: worker, file: "/etc/limits.json", wantErr: "SB_CLUSTER_LIMITS_FILE are for cluster servers"},
+		{name: "single node refuses a limits file", base: single, file: "/etc/limits.json", wantErr: "are for cluster servers"},
+		{name: "a relative limits file is refused", base: server, file: "limits.json", wantErr: "SB_CLUSTER_LIMITS_FILE must be an absolute path"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("SB_CLUSTER_MAX_SANDBOXES", tc.sandboxes)
 			t.Setenv("SB_CLUSTER_MAX_WORKERS", tc.workers)
 			t.Setenv("SB_CLUSTER_TRIAL", tc.trial)
+			t.Setenv("SB_CLUSTER_LIMITS_FILE", tc.file)
 			cfg := tc.base
 			err := cfg.loadCellLimits()
 			if tc.wantErr != "" {
@@ -69,10 +76,10 @@ func TestLoadCellLimits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.ClusterMaxSandboxes != tc.wantSandboxes || cfg.ClusterMaxWorkers != tc.wantWorkers || cfg.ClusterTrial != tc.wantTrial {
-				t.Fatalf("got sandboxes %d workers %d trial %v, want %d %d %v",
-					cfg.ClusterMaxSandboxes, cfg.ClusterMaxWorkers, cfg.ClusterTrial,
-					tc.wantSandboxes, tc.wantWorkers, tc.wantTrial)
+			if cfg.ClusterMaxSandboxes != tc.wantSandboxes || cfg.ClusterMaxWorkers != tc.wantWorkers || cfg.ClusterTrial != tc.wantTrial || cfg.ClusterLimitsFile != tc.wantFile {
+				t.Fatalf("got sandboxes %d workers %d trial %v file %q, want %d %d %v %q",
+					cfg.ClusterMaxSandboxes, cfg.ClusterMaxWorkers, cfg.ClusterTrial, cfg.ClusterLimitsFile,
+					tc.wantSandboxes, tc.wantWorkers, tc.wantTrial, tc.wantFile)
 			}
 		})
 	}
