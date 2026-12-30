@@ -65,7 +65,7 @@ func TestEKSStackEdgePartsOnlyWithTheEdge(t *testing.T) {
 		cond := node(res, name, "Condition")
 		want, ok := edgeParts[name]
 		switch {
-		case !ok && cond != nil && cond.Value != "Managed" && off[cond.Value]:
+		case !ok && issuerParts[name].typ == "" && cond != nil && cond.Value != "Managed" && off[cond.Value]:
 			t.Errorf("%s exists only in managed mode, on %s; give it a row in edgeParts", name, cond.Value)
 		case ok && (cond == nil || cond.Value != want.cond):
 			t.Errorf("%s must have Condition: %s, not %s", name, want.cond, shown(cond))
@@ -482,7 +482,7 @@ func scriptPin(t *testing.T, script, name string) string {
 func TestEKSStackInstallerEdgePolicy(t *testing.T) {
 	stack := eksStack(t)
 	pols := node(stack, "Resources", "InstallerRole", "Properties", "Policies")
-	if pols == nil || len(pols.Content) != 3 || len(pols.Content[2].Content) != 3 {
+	if pols == nil || len(pols.Content) != 4 || len(pols.Content[2].Content) != 3 {
 		t.Fatalf("InstallerRole has no edge policy: %s", shown(pols))
 	}
 	p := pols.Content[2].Content[1]
