@@ -1874,9 +1874,13 @@ count those.
    - A report received a moment before the attestation, if the clock of
      the server you attested on is behind the leader's.
 
-   A live owner's next report clears either one. For a dead owner,
-   attest the node again once the cluster is on version 56, or silence
-   the alert for that node only, as in step 5.
+   A live owner's next report clears either one. For a dead owner:
+   - The clock case: attest the node again once the cluster is on
+     version 56. The new attestation uses the log rule.
+   - The reused-ID case, when the new machine joined before the cluster
+     reached version 56: attesting again does not help. The cluster has
+     no log position for that join, so every attestation of the ID keeps
+     the old rule. Silence the alert for that node only.
 4. If a new machine now uses the node's ID, the debt may be the old
    machine's. Wipe the old disk, then attest the ID once, as in "A
    deleted node ID that a new machine reuses", step 2. The cluster sets
@@ -1895,6 +1899,15 @@ count those.
    stays: silence the alert for that node only. Either way, the live
    node's own retirement scan still removes copies whose sandbox is
    gone.
+
+   An owner deleted before version 56 normally moves by itself when the
+   cluster reaches 56. One whose delete record is already gone (about 90
+   days after its delete, once its certificates expired) does not: the
+   cluster no longer knows the node, so `aerolvm delete node <owner>`
+   answers that the node is unknown. Run `aerolvm delete node <owner>
+   --force`. For a node the cluster has no record of, `--force` writes
+   the delete record again (the line says `denied: the cluster had no
+   record of it`), and at version 56 that moves the report.
 
 ### Orphaned copies
 

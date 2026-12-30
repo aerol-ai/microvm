@@ -352,7 +352,10 @@ func (f *placementFSM) debtListedLocked(nodeID string, r StorageObligationReport
 // received after the fence stays listed: one received between a reused
 // ID's delete and its attestation, or one received just before an
 // attestation whose server's clock is behind the leader's. Attesting
-// again, once every server runs the version, gives the record its index.
+// again, once every server runs the version, gives the record its index,
+// which ends the second case. It does not for a reused ID whose fresh
+// join came before the version: its tombstone has no index, so every
+// attestation of it keeps the stamp rule (attestationCoverIndexLocked).
 // The caller holds f.mu.
 func (f *placementFSM) attestationCoversLocked(nodeID string, r StorageObligationReport) bool {
 	ret, attested := f.storageRetirements[nodeID]
