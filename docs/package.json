@@ -12,7 +12,7 @@
     "releases:sync": "node scripts/sync-releases.mjs"
   },
   "dependencies": {
-    "@amplitude/analytics-browser": "2.52.0",
+    "@amplitude/analytics-browser": "2.55.3",
     "@astrojs/markdown-satteri": "0.4.10",
     "@astrojs/react": "^7.1.10",
     "@astrojs/starlight": "^0.43.2",
@@ -34,7 +34,7 @@
     "@types/react-dom": "^19.3.0",
     "prettier": "^3.10.2",
     "prettier-plugin-astro": "^1.1.2",
-    "wrangler": "4.171.0"
+    "wrangler": "4.177.0"
   },
   "optionalDependencies": {
     "@emnapi/core": "1.11.3",
