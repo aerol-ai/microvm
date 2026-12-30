@@ -10,10 +10,18 @@ import (
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 )
@@ -260,4 +268,120 @@ func TestHandedOffPodRefusedByTheSharedOperatorIsMadeAgain(t *testing.T) {
 	if got, _ := base64.StdEncoding.DecodeString(envValue(setup.Env, JoinCAEnv)); string(got) != string(own) || !strings.Contains(strings.Join(setup.Command, " "), ownURL) {
 		t.Fatal("the new pod does not ask the cell's own operator")
 	}
+}
+
+// #2670 review, r3: a shared operator's Secret rights hold only where a
+// RoleBinding gives it the trial Secrets ClusterRole. A cell in a trial
+// namespace without one is refused NoSecretAccess: no write, the metric,
+// and a look again a minute later, by both controllers. A RoleBinding
+// added then runs the cell. A namespace that loses its label drops its
+// Secrets from memory.
+func TestSharedOperatorRunsNoCellWithoutSecretAccess(t *testing.T) {
+	ctx := context.Background()
+	const ns = "fence-no-binding"
+	srv := serverIn(ns, "prod-server-0")
+	r, _, cl := sharedClusterRig(t, trialIn(ns), trialNamespace(ns), templatesIn(t, ns), srv)
+	api := newSecretsAPI(adminSecretIn(ns))
+	api.refuse(ns, true)
+	secrets := api.cache(t)
+	var writes []string
+	r.Client = SecretsByNamespace(writeCounter{Client: cl, writes: &writes}, cl, secrets)
+	res, got := reconcileIn(t, r, ns)
+	if len(writes) != 0 || res.RequeueAfter != noSecretAccessRetry || got.Status.Phase != "" {
+		t.Fatalf("writes %v, result %+v, phase %q: want none, and a minute's requeue", writes, res, got.Status.Phase)
+	}
+	if s := seriesOf(withoutOperator(t), ns); s[ns+"/prod "+ReasonNoSecretAccess] != 1 || len(s) != 1 {
+		t.Fatalf("series %v, want %s alone", s, ReasonNoSecretAccess)
+	}
+	nr := &NodeReconciler{Client: r.Client, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), TrialsOnly: true, Templates: "aerolvm-pod-templates", Now: time.Now}
+	nres, err := nr.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: srv.Name}})
+	if err != nil || nres.RequeueAfter != time.Minute || len(writes) != 0 {
+		t.Fatalf("node: %+v %v, writes %v", nres, err, writes)
+	}
+	// The RoleBinding added: the cell runs at its next pass.
+	api.refuse(ns, false)
+	reconcileIn(t, r, ns)
+	if s := seriesOf(withoutOperator(t), ns); len(s) != 0 || secrets.Namespaces() != 1 {
+		t.Fatalf("with a RoleBinding: series %v, %d namespaces read", s, secrets.Namespaces())
+	}
+	// The label taken off: the namespace's Secrets go from memory.
+	var n corev1.Namespace
+	if err := cl.Get(ctx, types.NamespacedName{Name: ns}, &n); err != nil {
+		t.Fatal(err)
+	}
+	n.Labels = map[string]string{TrialCellLabel: "handed-off"}
+	if err := cl.Update(ctx, &n); err != nil {
+		t.Fatal(err)
+	}
+	reconcileIn(t, r, ns)
+	if secrets.Namespaces() != 0 {
+		t.Fatalf("%d namespaces read after the label went", secrets.Namespaces())
+	}
+	// Any other error reading the Secrets fails the pass, tried again.
+	api.failing[ns] = true
+	secrets.wait = 20 * time.Millisecond
+	n.Labels = map[string]string{TrialCellLabel: "true"}
+	if err := cl.Update(ctx, &n); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "prod"}}); err == nil || apierrors.IsForbidden(err) {
+		t.Fatalf("a Secret list that fails: %v, want its error", err)
+	}
+}
+
+// #2670 review, P3-4: a namespace that gains or loses
+// aerolvm.io/trial-cell=true wakes its cells, through the controller's own
+// watch (SetupWithManager), not a timed pass: the shared cache holds only
+// labeled namespaces, so losing the label reads as a delete and gaining it
+// as an add. Here the manager runs on fake informers, and only the
+// namespace's events bring the passes.
+func TestNamespaceLabelWakesItsCells(t *testing.T) {
+	const ns = "fence-wake"
+	r, _, cl := sharedClusterRig(t, trialIn(ns), trialNamespace(ns), templatesIn(t, ns), adminSecretIn(ns))
+	informers := &informertest.FakeInformers{Scheme: cl.Scheme()}
+	skip := true
+	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
+		Scheme:                 cl.Scheme(),
+		NewCache:               func(*rest.Config, cache.Options) (cache.Cache, error) { return informers, nil },
+		NewClient:              func(*rest.Config, client.Options) (client.Client, error) { return cl, nil },
+		MapperProvider:         func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return cl.RESTMapper(), nil },
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             config.Controller{SkipNameValidation: &skip},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Resync = time.Hour
+	if err := r.SetupWithManager(mgr); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	nsInf, err := informers.FakeInformerFor(ctx, &corev1.Namespace{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setLabel := func(v string) *corev1.Namespace {
+		var n corev1.Namespace
+		if err := cl.Get(ctx, types.NamespacedName{Name: ns}, &n); err != nil {
+			t.Fatal(err)
+		}
+		n.Labels = map[string]string{TrialCellLabel: v}
+		if err := cl.Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+		return &n
+	}
+	// Lost: the cache drops the namespace, and the cell's pass refuses it.
+	nsInf.Delete(setLabel("handed-off"))
+	eventually(t, func() bool { return withoutOperator(t)[ns+"/prod "+ReasonNotATrialNamespace] == 1 })
+	// Gained: the namespace comes into the cache, and the cell runs.
+	nsInf.Add(setLabel("true"))
+	eventually(t, func() bool { return len(seriesOf(withoutOperator(t), ns)) == 0 })
 }

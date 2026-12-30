@@ -1290,15 +1290,20 @@ cluster:
     # namespace: the operator runs this release's cell (the default).
     # cluster: one shared operator for every trial cell in this Kubernetes
     # cluster. It watches every namespace and runs control-only trial
-    # cells only. It holds rights over pods, Secrets, Services, ConfigMaps
-    # and volume claims in every namespace. An admission policy this
-    # release installs refuses its writes in any namespace not labeled
-    # aerolvm.io/trial-cell=true (Kubernetes 1.30 or later). Still, run it
-    # only in a Kubernetes cluster that holds trial cells and nothing else.
-    # This release installs the operator alone, with no cell. Install each
-    # trial cell with enabled false, as release cellRelease, in a namespace
-    # of its own labeled aerolvm.io/trial-cell=true: the operator runs a
-    # cell only there, and its webhook and the policy match that label.
+    # cells only. It can read and write pods, Services, ConfigMaps and
+    # volume claims in every namespace (its cache keeps only AerolVM's).
+    # It can read and write Secrets only in a namespace where a RoleBinding
+    # gives it the release's <release>-operator-trial-secrets ClusterRole.
+    # An admission policy this release installs refuses its writes in any
+    # namespace not labeled aerolvm.io/trial-cell=true, and its pod writes
+    # where Pod Security restricted is not enforced (Kubernetes 1.30 or
+    # later). Still, run it only in a Kubernetes cluster that holds trial
+    # cells and nothing else. This release installs the operator alone,
+    # with no cell. Install each trial cell with enabled false, as release
+    # cellRelease, in a namespace of its own that has the RoleBinding, the
+    # label pod-security.kubernetes.io/enforce=restricted and, last,
+    # aerolvm.io/trial-cell=true: the operator runs a cell only there, and
+    # its webhook and the policy match that label.
     scope: namespace
     # scope cluster: the release name every trial cell is installed as,
     # never this release's own. The operator reads a cell's pod templates

@@ -20,8 +20,11 @@
 #      TokenRequest API. So the chart's rights are the ones under test, and
 #      the memory measured is the operator process's own.
 #   2. Makes all cells but the last ten, each a trial in a namespace of its
-#      own labeled aerolvm.io/trial-cell=true: this chart's render with
-#      cluster.operator.enabled false, applied whole. Every tenth cell is
+#      own, set up as the runbook says: the RoleBinding to the chart's
+#      trial Secrets ClusterRole, the label
+#      pod-security.kubernetes.io/enforce=restricted, the cell (this
+#      chart's render with cluster.operator.enabled false, applied whole)
+#      and, last, the label aerolvm.io/trial-cell=true. Every tenth cell is
 #      instead the previous release's AerolCluster and pod templates, from
 #      that release's chart in git (AEROL_TRIAL_PREVIOUS, default v0.8.0).
 #      Each server asks for a node label no node has, so its pod stays
@@ -44,7 +47,8 @@
 #      count of cluster-wide lists of AerolClusters and AerolNodes.
 #   7. Trial to paid, as the runbook does it: one cell gets the annotation
 #      aerolvm.io/operator=namespaced, its namespace the label
-#      aerolvm.io/trial-cell=handed-off, and its own operator's account and
+#      aerolvm.io/trial-cell=handed-off, then loses the shared operator's
+#      RoleBinding, and gets its own operator's account and
 #      rights as this chart renders them (enabled true, sharedNamespace
 #      kept). The shared operator lets it go: it does not make the
 #      server pod again. The cell's own operator, run on this machine as
@@ -54,14 +58,23 @@
 #      manager (aerolvm-shared-operator) with a time after the hand-off.
 #   8. The fence: the chart's admission policy, applied in step 1, refuses
 #      the shared operator's account every write to each kind it may write
-#      (pods, Secrets, Services, ConfigMaps, volume claims, AerolClusters,
-#      AerolNodes) in kube-system and in the handed-off cell's namespace,
-#      and a pod as any account but a trial server's; it lets the same
-#      writes through in a trial namespace. Server-side dry runs: nothing
-#      is written. (No AerolCluster create: RBAC gives it none.)
+#      (pods, Services, ConfigMaps, volume claims, Events, AerolClusters,
+#      AerolNodes) in kube-system and in the handed-off cell's namespace;
+#      Secrets there RBAC refuses first (no RoleBinding). It refuses a pod
+#      as any account but a trial server's (a 403 with the rule's own
+#      message), a pod in a trial namespace that does not enforce Pod
+#      Security restricted, and a Service with spec.externalIPs; it lets
+#      the other writes through in a trial namespace. Server-side dry runs:
+#      nothing is written. (No AerolCluster create: RBAC gives it none.)
 #   8b. One trial namespace loses its label: the operator names its cell
 #      NotATrialNamespace. The label comes back: the cell runs again.
 #      Both only through the operator's watch on namespaces.
+#   8c. Secret reads, as the shared operator's account: none in
+#      kube-system, no list across namespaces, a list in a trial namespace
+#      with its RoleBinding, none in the handed-off one after its
+#      RoleBinding went. A new trial namespace without the RoleBinding:
+#      the operator names its cell NoSecretAccess and makes nothing; the
+#      RoleBinding added, the cell runs within its minute's retry.
 # The operator's rate limit (--kube-api-qps, --kube-api-burst) is the
 # chart's (clusterAPIQPS, clusterAPIBurst), and its Go soft memory limit
 # 85% of the chart's clusterResources memory limit, as in its pod
@@ -203,11 +216,13 @@ fi
 
 # make_cells from to: cells from..to, ten to a kubectl call.
 make_cells() {
-  local i batch="$sd/batch.yaml" n=0
+  local i batch="$sd/batch.yaml" n=0 names=()
   : > "$batch"
   for ((i = $1; i <= $2; i++)); do
     local ns; ns="$(ns_of "$i")"
-    printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    aerolvm.io/trial-cell: "true"\n---\n' "$ns" >> "$batch"
+    names+=("$ns")
+    printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n---\n' "$ns" >> "$batch"
+    secrets_binding "$ns" >> "$batch"
     local src="$sd/cell-current.yaml"
     (( i % 10 == 0 )) && src="$sd/cell-previous.yaml"
     # Each object into the cell's namespace, as Helm would put it there.
@@ -218,9 +233,18 @@ make_cells() {
     n=$((n + 1))
     if (( n == 10 || i == $2 )); then
       apply -f "$batch"
-      : > "$batch"; n=0
+      # Last, the trial label: the operator runs the cells once their
+      # RoleBindings are in.
+      k label namespace "${names[@]}" aerolvm.io/trial-cell=true --overwrite >/dev/null
+      : > "$batch"; n=0; names=()
     fi
   done
+}
+# secrets_binding ns: the RoleBinding that gives the shared operator the
+# chart's trial Secrets ClusterRole in ns, as the runbook's step 2 makes it.
+secrets_binding() {
+  printf 'apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: %s\n  namespace: %s\nroleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: %s}\nsubjects: [{kind: ServiceAccount, name: %s, namespace: %s}]\n---\n' \
+    "$oprel-operator-trial-secrets" "$1" "$oprel-operator-trial-secrets" "$oprel-operator" "$opns"
 }
 early=$((cells - late))
 t0=$(now)
@@ -436,6 +460,7 @@ ho="$(ns_of 5)"
 handoff_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 k annotate aerolcluster aerolvm -n "$ho" aerolvm.io/operator=namespaced >/dev/null
 k label namespace "$ho" aerolvm.io/trial-cell=handed-off --overwrite >/dev/null
+k delete rolebinding "$oprel-operator-trial-secrets" -n "$ho" >/dev/null
 # The cell's own operator's account and rights, as the chart renders them
 # for this cell with its own operator (enabled true, sharedNamespace kept).
 h template "$cellrel" "$ROOT/charts/aerolvm" --namespace "$ho" "${trial[@]}" \
@@ -547,7 +572,18 @@ spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
 apiVersion: v1
 kind: Pod
 metadata: {name: fence-test, namespace: $1}
-spec: {containers: [{name: a, image: "public.ecr.aws/docker/library/busybox:1.37"}]}
+spec:
+  serviceAccountName: default
+  securityContext: {runAsNonRoot: true, runAsUser: 65534, seccompProfile: {type: RuntimeDefault}}
+  containers: [{name: a, image: "public.ecr.aws/docker/library/busybox:1.37", securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}}]
+---
+apiVersion: v1
+kind: Event
+metadata: {name: fence-test, namespace: $1}
+involvedObject: {kind: ConfigMap, name: fence-test, namespace: $1}
+reason: FenceTest
+message: fence test
+type: Normal
 ---
 apiVersion: aerolvm.io/v1alpha1
 kind: AerolNode
@@ -561,20 +597,24 @@ OBJ
       if ($0 !~ /\n  namespace: /) sub(/\nmetadata:\n/, "\nmetadata:\n  namespace: " ns "\n")
       print }'
 }
-# refused ns: every create in ns refused by the fence, one by one. Not an
-# AerolCluster: the operator has no right to make one (RBAC refuses it
+# refused ns: every create in ns refused, one by one: by the fence, or for
+# a Secret by RBAC (no RoleBinding there gives the operator Secrets). Not
+# an AerolCluster: the operator has no right to make one (RBAC refuses it
 # first), so its update and delete are checked below.
+fence_kinds=(ConfigMap Secret Service PersistentVolumeClaim Pod Event AerolNode)
 refused() {
   local kind out ok=0 total=0
-  for kind in ConfigMap Secret Service PersistentVolumeClaim Pod AerolNode; do
+  for kind in "${fence_kinds[@]}"; do
     total=$((total + 1))
     objs "$1" | keep /dev/stdin "$kind" > "$sd/fence-one.yaml"
     if out="$(op create --dry-run=server -f "$sd/fence-one.yaml" 2>&1)"; then
       echo "  $kind in $1: created (dry run): $out" >> "$sd/fence.txt"
     elif grep -q 'trial-cells-only' <<<"$out"; then
       ok=$((ok + 1))
+    elif [[ "$kind" == Secret ]] && grep -q 'cannot create resource "secrets"' <<<"$out"; then
+      ok=$((ok + 1))
     else
-      echo "  $kind in $1: refused, but not by the fence: $out" >> "$sd/fence.txt"
+      echo "  $kind in $1: refused, but not by the fence or RBAC: $out" >> "$sd/fence.txt"
     fi
   done
   echo "$ok/$total"
@@ -582,8 +622,9 @@ refused() {
 : > "$sd/fence.txt"
 ks="$(refused kube-system)"
 hs="$(refused "$ho")"
-[[ "$ks" == 6/6 ]] && pass "fence: the shared operator may create none of the 6 kinds in kube-system" || fail "fence: kube-system: $ks refused by the fence (fence.txt)"
-[[ "$hs" == 6/6 ]] && pass "fence: nor in the handed-off cell's namespace $ho" || fail "fence: $ho: $hs refused by the fence (fence.txt)"
+nk=${#fence_kinds[@]}
+[[ "$ks" == "$nk/$nk" ]] && pass "fence: the shared operator may create none of the $nk kinds in kube-system (Secrets: RBAC)" || fail "fence: kube-system: $ks refused (fence.txt)"
+[[ "$hs" == "$nk/$nk" ]] && pass "fence: nor in the handed-off cell's namespace $ho" || fail "fence: $ho: $hs refused (fence.txt)"
 # Updates and deletes of what is there: kube-system's own objects, and the
 # handed-off cell's.
 # Each verb the operator's rights allow on that kind (update for every one;
@@ -591,9 +632,8 @@ hs="$(refused "$ho")"
 # fence's, not RBAC's.
 ud_ok=0; ud_total=0
 dns_pod="$(k get pods -n kube-system -l k8s-app=kube-dns -o jsonpath='{.items[0].metadata.name}')"
-cell_secret="$(k get secrets -n "$ho" -l app.kubernetes.io/name=aerolvm -o jsonpath='{.items[0].metadata.name}')"
 for t in "kube-system configmap/coredns update" "kube-system service/kube-dns update delete" "kube-system pod/$dns_pod update patch delete" \
-  "$ho aerolcluster/aerolvm update patch" "$ho secret/$cell_secret update delete"; do
+  "$ho aerolcluster/aerolvm update patch" "$ho configmap/$cellrel-pod-templates update"; do
   read -r ns obj verbs <<<"$t"
   for verb in $verbs; do
     ud_total=$((ud_total + 1))
@@ -613,19 +653,39 @@ done
 # In a trial namespace the same writes go through, and a pod as another
 # account does not.
 allowed=0
-for kind in ConfigMap Secret Service PersistentVolumeClaim Pod AerolNode; do
+for kind in "${fence_kinds[@]}"; do
   objs "$tn" | keep /dev/stdin "$kind" > "$sd/fence-one.yaml"
   if out="$(op create --dry-run=server -f "$sd/fence-one.yaml" 2>&1)"; then allowed=$((allowed + 1)); else echo "  $kind in $tn: $out" >> "$sd/fence.txt"; fi
 done
 # The account must be there, or the API server refuses the pod before the
-# fence looks at it.
+# fence looks at it. The refusal is a 403 with the rule's own message (the
+# rule reads request.subResource through has()).
 k create serviceaccount intruder -n "$tn" >/dev/null
-objs "$tn" | keep /dev/stdin Pod | sed -e 's/^spec: {containers:/spec: {serviceAccountName: intruder, containers:/' > "$sd/fence-one.yaml"
-if out="$(op create --dry-run=server -f "$sd/fence-one.yaml" 2>&1)"; then sa="created"; elif grep -q 'trial-cells-only' <<<"$out"; then sa="refused"; else sa="refused otherwise: $out"; fi
-if [[ "$allowed" == 6 && "$sa" == refused ]]; then
-  pass "fence: in trial namespace $tn the shared operator may write each kind, but not a pod as another account"
+objs "$tn" | keep /dev/stdin Pod | sed -e 's/serviceAccountName: default/serviceAccountName: intruder/' > "$sd/fence-one.yaml"
+if out="$(op create --dry-run=server -f "$sd/fence-one.yaml" 2>&1)"; then sa="created"
+elif grep -q 'Error from server (Forbidden)' <<<"$out" && grep -q "a pod the shared operator makes runs as a trial cell server's account" <<<"$out"; then sa="refused"
+else sa="refused otherwise: $out"; fi
+echo "  a pod as intruder in $tn: $out" >> "$sd/fence.txt"
+if [[ "$allowed" == "$nk" && "$sa" == refused ]]; then
+  pass "fence: in trial namespace $tn the shared operator may write each of the $nk kinds, but not a pod as another account (403, the rule's message)"
 else
-  fail "fence: in $tn $allowed of 6 writes went through; a pod as another account: $sa (fence.txt)"
+  fail "fence: in $tn $allowed of $nk writes went through; a pod as another account: $sa (fence.txt)"
+fi
+# A trial namespace that does not enforce Pod Security restricted: no pod.
+# A Service with external IPs: refused anywhere.
+np="trial-cells-no-pss"
+printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    aerolvm.io/trial-cell: "true"\n---\n' "$np" > "$sd/no-pss.yaml"
+apply -f "$sd/no-pss.yaml"
+objs "$np" | keep /dev/stdin Pod > "$sd/fence-one.yaml"
+if out="$(op create --dry-run=server -f "$sd/fence-one.yaml" 2>&1)"; then pss="created"
+elif grep -q 'enforce Pod Security restricted' <<<"$out"; then pss="refused"; else pss="refused otherwise: $out"; fi
+objs "$tn" | keep /dev/stdin Service | sed -e 's/^spec: {ports:/spec: {externalIPs: [203.0.113.7], ports:/' > "$sd/fence-one.yaml"
+if out="$(op create --dry-run=server -f "$sd/fence-one.yaml" 2>&1)"; then ext="created"
+elif grep -q 'no Service with spec.externalIPs' <<<"$out"; then ext="refused"; else ext="refused otherwise: $out"; fi
+if [[ "$pss" == refused && "$ext" == refused ]]; then
+  pass "fence: no pod in a trial namespace without Pod Security restricted, and no Service with external IPs"
+else
+  fail "fence: a pod where restricted is not enforced: $pss; a Service with external IPs: $ext"
 fi
 
 # 8b. A trial namespace loses its label, then gets it back. The operator
@@ -653,6 +713,62 @@ if [[ "$off" == 1 && "$back" == 0 ]]; then
   pass "namespace label: off, the cell is named NotATrialNamespace in ${off_s} s; back on, it runs again in ${back_s} s"
 else
   fail "namespace label: off, the metric read $off after ${off_s} s; back on, $back after ${back_s} s"
+fi
+
+# 8c. Secret reads, as the shared operator's account (#2670 review, r3):
+# its ClusterRoles hold no Secret right; each trial namespace's RoleBinding
+# gives it that namespace's.
+: > "$sd/secrets.txt"
+reads() { # reads want args...: "yes" if the read goes through, else "no"
+  local want="$1" out got; shift
+  if out="$(op "$@" 2>&1)"; then got=yes; else got=no; fi
+  echo "  $* -> $got: $(head -c 300 <<<"$out")" >> "$sd/secrets.txt"
+  [[ "$got" == "$want" ]]
+}
+sr_ok=0
+reads no get secrets -n kube-system && sr_ok=$((sr_ok + 1))
+reads no get secret aws-creds -n kube-system && sr_ok=$((sr_ok + 1))
+reads no get secrets -A && sr_ok=$((sr_ok + 1))
+reads yes get secrets -n "$tn" && sr_ok=$((sr_ok + 1))
+reads no get secrets -n "$ho" && sr_ok=$((sr_ok + 1))
+[[ "$(op auth can-i list secrets -n kube-system 2>/dev/null)" == no ]] && sr_ok=$((sr_ok + 1))
+if (( sr_ok == 6 )); then
+  pass "Secret reads: none in kube-system, no list across namespaces, a list in trial namespace $tn, none in $ho after its RoleBinding went"
+else
+  fail "Secret reads: $sr_ok of 6 as they should be (secrets.txt)"
+fi
+# A new trial namespace without the RoleBinding: the cell is refused
+# NoSecretAccess, with no server pod; the RoleBinding added, it runs.
+nb="trial-cells-no-binding"
+{
+  printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n    aerolvm.io/trial-cell: "true"\n---\n' "$nb"
+  awk -v ns="$nb" 'BEGIN { RS = "\n---\n"; ORS = "\n---\n" }
+    /(^|\n)kind: / { gsub(/NSPLACEHOLDER/, ns)
+      if ($0 !~ /\n  namespace: /) sub(/\nmetadata:\n/, "\nmetadata:\n  namespace: " ns "\n")
+      print }' "$sd/cell-current.yaml"
+} > "$sd/no-binding.yaml"
+apply -f "$sd/no-binding.yaml"
+t4=$(now); nsa=0
+while (( $(now) - t4 < 90 )); do
+  nsa="$(metric aerolvm_operator_cell_without_operator "aerolcluster_namespace=\"$nb\",reason=\"NoSecretAccess\"")"
+  [[ "$nsa" == 1 ]] && break
+  sleep 1
+done
+nsa_s=$(( $(now) - t4 ))
+nb_nodes="$(k get aerolnodes -n "$nb" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+secrets_binding "$nb" > "$sd/no-binding-rb.yaml"
+apply -f "$sd/no-binding-rb.yaml"
+t4=$(now); nb_back=1
+while (( $(now) - t4 < 150 )); do
+  nb_back="$(metric aerolvm_operator_cell_without_operator "aerolcluster_namespace=\"$nb\"")"
+  [[ "$nb_back" == 0 ]] && k get aerolnode "$(k get aerolnodes -n "$nb" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo none)" -n "$nb" >/dev/null 2>&1 && break
+  sleep 2
+done
+nb_back_s=$(( $(now) - t4 ))
+if [[ "$nsa" == 1 && "$nb_nodes" == 0 && "$nb_back" == 0 ]]; then
+  pass "no RoleBinding: the cell is named NoSecretAccess in ${nsa_s} s with nothing made; the RoleBinding added, it runs in ${nb_back_s} s"
+else
+  fail "no RoleBinding: NoSecretAccess read $nsa after ${nsa_s} s, $nb_nodes AerolNodes made; with it, the metric read $nb_back after ${nb_back_s} s"
 fi
 
 (( fails == 0 ))

@@ -115,7 +115,7 @@ var (
 	// AerolVMCellHasNoOperator reads it.
 	cellsWithoutOperator = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "aerolvm_operator_cell_without_operator",
-		Help: "1 for each AerolCluster the shared trial operator (--watch-all-namespaces) refuses, by reason (NotATrial, OtherNamespace, NotATrialNamespace), that was not handed to an operator of its own (aerolvm.io/operator: namespaced): no operator runs it.",
+		Help: "1 for each AerolCluster the shared trial operator (--watch-all-namespaces) refuses, by reason (NotATrial, OtherNamespace, NotATrialNamespace, NoSecretAccess), that was not handed to an operator of its own (aerolvm.io/operator: namespaced): no operator runs it.",
 	}, []string{"aerolcluster_namespace", "aerolcluster", "reason"})
 	// One per AerolVM CRD (crd_release.go).
 	crdsBehind = prometheus.NewGaugeVec(prometheus.GaugeOpts{

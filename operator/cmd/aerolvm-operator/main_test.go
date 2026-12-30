@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,11 +14,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/flowcontrol"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/config"
@@ -167,6 +172,9 @@ func TestWire(t *testing.T) {
 	if err := wire(mgr, o, scheme); err != nil {
 		t.Fatalf("wire: %v", err)
 	}
+	if err := followTrialSecrets(mgr); err != nil || controller.NamespaceSecretsOf(mgr.GetClient()) != nil {
+		t.Fatalf("an operator of one cell follows trial Secrets: %v", err)
+	}
 	if code := guardAnswer(t, mgr); code == http.StatusNotFound {
 		t.Fatal("an operator of one cell has no pod guard")
 	}
@@ -283,7 +291,12 @@ func TestManagerOptions(t *testing.T) {
 	if len(shared.Cache.DefaultNamespaces) != 0 || shared.NewClient == nil || !shared.LeaderElection || shared.LeaderElectionConfig != leader {
 		t.Fatalf("shared: namespaces %v, own client %v", shared.Cache.DefaultNamespaces, shared.NewClient != nil)
 	}
-	// Secrets, pods and ConfigMaps: only AerolVM's are cached.
+	// Pods and ConfigMaps: only AerolVM's are cached. No Secrets (#2670
+	// review, r3): the manager neither caches nor lists them across
+	// namespaces, where the operator has no right to them.
+	if !slices.ContainsFunc(shared.Client.Cache.DisableFor, func(o client.Object) bool { _, ok := o.(*corev1.Secret); return ok }) {
+		t.Errorf("the shared client caches Secrets: disabled for %v", shared.Client.Cache.DisableFor)
+	}
 	sel := map[string]string{}
 	for obj, by := range shared.Cache.ByObject {
 		switch obj.(type) {
@@ -297,14 +310,14 @@ func TestManagerOptions(t *testing.T) {
 			sel["Namespace"] = by.Label.String()
 		}
 	}
-	for kind, want := range map[string]string{"Secret": "app.kubernetes.io/name=aerolvm", "Pod": "app.kubernetes.io/managed-by=aerolvm-operator", "ConfigMap": "app.kubernetes.io/name=aerolvm",
+	for kind, want := range map[string]string{"Secret": "", "Pod": "app.kubernetes.io/managed-by=aerolvm-operator", "ConfigMap": "app.kubernetes.io/name=aerolvm",
 		"Namespace": "aerolvm.io/trial-cell=true"} {
 		if sel[kind] != want {
 			t.Errorf("%ss cached by %q, want %q", kind, sel[kind], want)
 		}
 	}
-	// Its client sends a Secret the cache does not have on to the API
-	// server (here nowhere, so an error that is not NotFound); any other
+	// Its client reads a Secret through its namespace's own cache (here
+	// one that cannot list, so an error that is not NotFound); any other
 	// kind gets the cache's NotFound.
 	mapper := meta.NewDefaultRESTMapper(nil)
 	for gvk := range scheme.AllKnownTypes() {
@@ -314,12 +327,17 @@ func TestManagerOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shared client: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if controller.NamespaceSecretsOf(c) == nil {
+		t.Fatal("the shared client has no per-namespace Secret cache")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	key := client.ObjectKey{Namespace: "trial-a", Name: "enrollment"}
 	if err := c.Get(ctx, key, &corev1.Secret{}); err == nil || apierrors.IsNotFound(err) {
-		t.Fatalf("a Secret not in the cache: %v, want a read past the cache", err)
+		t.Fatalf("a Secret with no namespace cache: %v, want the cache's error", err)
 	}
+	ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	if err := c.Get(ctx, key, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("a ConfigMap not in the cache: %v, want the cache's NotFound", err)
 	}
@@ -354,6 +372,9 @@ func TestWireShared(t *testing.T) {
 	}
 	if err := wire(mgr, o, scheme); err != nil {
 		t.Fatalf("wire: %v", err)
+	}
+	if err := followTrialSecrets(mgr); err != nil || controller.NamespaceSecretsOf(mgr.GetClient()) == nil {
+		t.Fatalf("follow the trial Secrets: %v", err)
 	}
 	// No worker-pod delete guard: a trial has no workers.
 	if code := guardAnswer(t, mgr); code != http.StatusNotFound {
@@ -520,5 +541,68 @@ current-context: x
 	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
 	if _, _, err := restConfig(o); err == nil {
 		t.Error("restConfig with no kubeconfig: no error")
+	}
+}
+
+// A shared operator's per-namespace Secret cache runs with the manager:
+// a namespace the namespace informer drops (its trial label taken off, or
+// deleted) loses its Secrets from memory at once, and the manager's end
+// stops every informer left.
+func TestFollowTrialSecrets(t *testing.T) {
+	scheme := newScheme()
+	cs := k8sfake.NewClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "prod-admin", Namespace: "trial-a", Labels: map[string]string{"app.kubernetes.io/name": "aerolvm"}}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "prod-admin", Namespace: "trial-b", Labels: map[string]string{"app.kubernetes.io/name": "aerolvm"}}})
+	secrets := controller.NewNamespaceSecrets(cs, controller.SharedSecretSelector())
+	informers := &informertest.FakeInformers{Scheme: scheme}
+	mapper := meta.NewDefaultRESTMapper(nil)
+	for gvk := range scheme.AllKnownTypes() {
+		mapper.Add(gvk, meta.RESTScopeNamespace)
+	}
+	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
+		Scheme:   scheme,
+		NewCache: func(*rest.Config, cache.Options) (cache.Cache, error) { return informers, nil },
+		NewClient: func(_ *rest.Config, co client.Options) (client.Client, error) {
+			c, err := client.New(&rest.Config{Host: "http://127.0.0.1:1"}, client.Options{Scheme: scheme, Mapper: mapper})
+			if err != nil {
+				return nil, err
+			}
+			return controller.SecretsByNamespace(c, c, secrets), nil
+		},
+		MapperProvider:         func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return mapper, nil },
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := followTrialSecrets(mgr); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	for _, ns := range []string{"trial-a", "trial-b"} {
+		if err := mgr.GetClient().Get(ctx, client.ObjectKey{Namespace: ns, Name: "prod-admin"}, &corev1.Secret{}); err != nil {
+			t.Fatalf("%s: %v", ns, err)
+		}
+	}
+	nsInf, err := informers.FakeInformerFor(ctx, &corev1.Namespace{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsInf.Delete(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "trial-a"}})
+	if n := secrets.Namespaces(); n != 1 {
+		t.Fatalf("after trial-a left the namespace cache: %d namespaces read, want trial-b alone", n)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for secrets.Namespaces() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d namespaces still read after the manager ended", secrets.Namespaces())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

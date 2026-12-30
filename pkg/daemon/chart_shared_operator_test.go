@@ -96,6 +96,35 @@ func TestChartSharedOperator(t *testing.T) {
 	if subj, _ := bind["subjects"].([]any); len(subj) != 1 || subj[0].(map[string]any)["name"] != "t-operator" || subj[0].(map[string]any)["namespace"] != "aerolvm-system" {
 		t.Errorf("the cells' ClusterRole is bound to %v", bind["subjects"])
 	}
+	// #2670 review, r3: no Secrets in any ClusterRole a ClusterRoleBinding
+	// names. They come from the trial Secrets ClusterRole, which none
+	// names: a RoleBinding in each trial namespace binds it.
+	secretRole := chartObject(docs, "ClusterRole", "t-operator-trial-secrets")
+	if secretRole == nil {
+		t.Fatal("no trial Secrets ClusterRole")
+	}
+	if want := []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"secrets"},
+		"verbs": []any{"get", "list", "watch", "create", "update", "patch", "delete"}}}; !reflect.DeepEqual(secretRole["rules"], want) {
+		t.Errorf("the trial Secrets ClusterRole's rules %v, want Secrets alone", secretRole["rules"])
+	}
+	boundRoles := map[any]bool{}
+	for _, b := range chartKinds(docs, "ClusterRoleBinding") {
+		boundRoles[dig(b, "roleRef")["name"]] = true
+	}
+	if boundRoles["t-operator-trial-secrets"] {
+		t.Error("a ClusterRoleBinding names the trial Secrets ClusterRole: the operator would hold every Secret")
+	}
+	for _, r := range append(chartKinds(docs, "ClusterRole"), chartKinds(docs, "Role")...) {
+		name := dig(r, "metadata")["name"]
+		if name == "t-operator-trial-secrets" || (r["kind"] == "ClusterRole" && !boundRoles[name]) {
+			continue
+		}
+		for _, rule := range r["rules"].([]any) {
+			if slices.Contains(rule.(map[string]any)["resources"].([]any), any("secrets")) {
+				t.Errorf("%v %v grants Secrets beyond the trial namespaces", r["kind"], name)
+			}
+		}
+	}
 	// Its own namespace: the lease alone. No worker namespace.
 	for _, r := range chartKinds(docs, "Role") {
 		ns, name := dig(r, "metadata")["namespace"], dig(r, "metadata")["name"]
@@ -212,8 +241,8 @@ func checkTrialFence(t *testing.T, docs []map[string]any, ns, op, nodeSA string)
 					gr := fmt.Sprint(g) + "/" + fmt.Sprint(res)
 					main := fmt.Sprint(g) + "/" + strings.Split(fmt.Sprint(res), "/")[0]
 					switch {
-					case gr == "/events" || gr == "authentication.k8s.io/tokenreviews":
-						// Events say what happened; a TokenReview changes nothing.
+					case gr == "authentication.k8s.io/tokenreviews":
+						// A TokenReview changes nothing.
 					case !covered[gr] && !covered[main+"/*"]:
 						t.Errorf("ClusterRole %v lets the shared operator write %s, which the fence does not cover", dig(r, "metadata")["name"], gr)
 					}
@@ -221,7 +250,7 @@ func checkTrialFence(t *testing.T, docs []map[string]any, ns, op, nodeSA string)
 			}
 		}
 	}
-	for _, want := range []string{"/pods", "/pods/*", "/secrets", "/services", "/configmaps", "/persistentvolumeclaims", "aerolvm.io/aerolclusters", "aerolvm.io/aerolclusters/*", "aerolvm.io/aerolnodes", "aerolvm.io/aerolnodes/*"} {
+	for _, want := range []string{"/pods", "/pods/*", "/secrets", "/services", "/configmaps", "/persistentvolumeclaims", "/events", "aerolvm.io/aerolclusters", "aerolvm.io/aerolclusters/*", "aerolvm.io/aerolnodes", "aerolvm.io/aerolnodes/*"} {
 		if !covered[want] {
 			t.Errorf("the fence does not cover %s", want)
 		}
@@ -231,8 +260,8 @@ func checkTrialFence(t *testing.T, docs []map[string]any, ns, op, nodeSA string)
 		t.Errorf("the fence matches %v, want the shared operator's account alone", conds)
 	}
 	vals, _ := spec["validations"].([]any)
-	if len(vals) != 2 {
-		t.Fatalf("fence validations %v, want the namespace label and the pod's account", vals)
+	if len(vals) != 4 {
+		t.Fatalf("fence validations %v, want the namespace label, the pod's account, Pod Security and external IPs", vals)
 	}
 	label := vals[0].(map[string]any)["expression"].(string)
 	if !strings.Contains(label, "namespaceObject.metadata.labels['aerolvm.io/trial-cell'] == 'true'") {
@@ -241,6 +270,20 @@ func checkTrialFence(t *testing.T, docs []map[string]any, ns, op, nodeSA string)
 	sa := vals[1].(map[string]any)["expression"].(string)
 	if !strings.Contains(sa, fmt.Sprintf("object.spec.serviceAccountName in ['default', '%s']", nodeSA)) || !strings.Contains(sa, "request.operation != 'CREATE'") {
 		t.Errorf("the fence's account check %q, want default or %s on a pod's create", sa, nodeSA)
+	}
+	// #2670 review, P3-2: an absent subResource is no key, so the rule
+	// reads it through has() and answers with its own message.
+	if !strings.Contains(sa, "(has(request.subResource) && request.subResource != '')") {
+		t.Errorf("the fence's account check %q reads request.subResource without has()", sa)
+	}
+	// P3-1: pod writes only where Pod Security restricted is enforced, and
+	// no Service with external IPs.
+	if pss := vals[2].(map[string]any)["expression"].(string); !strings.Contains(pss, "request.resource.resource != 'pods' || request.operation == 'DELETE'") ||
+		!strings.Contains(pss, "namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted'") {
+		t.Errorf("the fence's Pod Security check %q", pss)
+	}
+	if ext := vals[3].(map[string]any)["expression"].(string); ext != "request.resource.resource != 'services' || request.operation == 'DELETE' || !has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0" {
+		t.Errorf("the fence's external IP check %q", ext)
 	}
 	for _, v := range vals {
 		if v.(map[string]any)["reason"] != "Forbidden" {

@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/flowcontrol"
@@ -208,6 +209,9 @@ func run(args []string) error {
 	if err := wire(mgr, o, scheme); err != nil {
 		return err
 	}
+	if err := followTrialSecrets(mgr); err != nil {
+		return err
+	}
 	return mgr.Start(ctrl.SetupSignalHandler())
 }
 
@@ -236,14 +240,19 @@ func managerOptions(o options, scheme *runtime.Scheme, leader *rest.Config) ctrl
 	if !o.watchAll {
 		return opts
 	}
+	// No Secrets: a shared operator may not list or watch them across
+	// namespaces (no ClusterRole grants it Secrets). They are cached one
+	// trial namespace at a time (controller.NamespaceSecrets), and the
+	// manager's client never caches them, so no read starts an informer
+	// the API server would refuse.
 	opts.Cache = cache.Options{ByObject: map[client.Object]cache.ByObject{
-		&corev1.Secret{}:    {Label: controller.SharedSecretSelector()},
 		&corev1.Pod{}:       {Label: controller.SharedPodSelector()},
 		&corev1.ConfigMap{}: {Label: controller.SharedConfigMapSelector()},
 		// Trial namespaces only: any other reads as not found, and the
 		// operator runs no cell there (sharedGate).
 		&corev1.Namespace{}: {Label: controller.TrialNamespaceSelector()},
 	}}
+	opts.Client.Cache.DisableFor = []client.Object{&corev1.Secret{}}
 	opts.NewClient = func(cfg *rest.Config, co client.Options) (client.Client, error) {
 		cached, err := client.New(cfg, co)
 		if err != nil {
@@ -253,9 +262,34 @@ func managerOptions(o options, scheme *runtime.Scheme, leader *rest.Config) ctrl
 		if err != nil {
 			return nil, err
 		}
-		return controller.SecretsPastCache(cached, api), nil
+		// cfg carries the one rate limit (limitAPI): the Secret informers
+		// share it with every other call.
+		cs, err := kubernetes.NewForConfigAndClient(cfg, co.HTTPClient)
+		if err != nil {
+			return nil, err
+		}
+		return controller.SecretsByNamespace(cached, api, controller.NewNamespaceSecrets(cs, controller.SharedSecretSelector())), nil
 	}
 	return opts
+}
+
+// followTrialSecrets runs a shared operator's per-namespace Secret cache
+// with the manager, and drops a namespace's Secrets when the namespace
+// stops being a trial's. A no-op for an operator of one cell.
+func followTrialSecrets(mgr ctrl.Manager) error {
+	secrets := controller.NamespaceSecretsOf(mgr.GetClient())
+	if secrets == nil {
+		return nil
+	}
+	if err := mgr.Add(secrets); err != nil {
+		return err
+	}
+	inf, err := mgr.GetCache().GetInformer(context.Background(), &corev1.Namespace{})
+	if err != nil {
+		return err
+	}
+	_, err = inf.AddEventHandler(secrets.NamespaceHandler())
+	return err
 }
 
 // imagePins is the release-image pinning both controllers share, or nil

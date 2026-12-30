@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -112,6 +113,13 @@ func TestChartGrantsGeneratedRBAC(t *testing.T) {
 // workers, whose machines alone it would retire (Karpenter NodeClaims).
 var sharedNone = []string{"jobs", "networkpolicies", "certificaterequests", "certificates", "certificates/status", "issuers", "pods/portforward", "nodeclaims"}
 
+// trialOnly are rights a shared operator holds only in trial namespaces
+// (#2670 review, r3): through the chart's trial Secrets ClusterRole, which
+// no ClusterRoleBinding names and a RoleBinding in each trial namespace
+// binds. A ClusterRole would let a taken-over operator read every Secret
+// in the Kubernetes cluster.
+var trialOnly = []string{"secrets"}
+
 // A shared operator (cluster.operator.scope: cluster; #1900, Phase 6 item
 // 6) works in every trial cell's namespace, and those come and go: the
 // chart grants it each right its markers ask for in a ClusterRole, but
@@ -135,8 +143,15 @@ func sharedGrantProblems(chart, gen rbacDocs) []string {
 			eachRight(rule, func(group, res, verb string) {
 				switch {
 				case slices.Contains(sharedNone, res):
-					if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[ownNS], group, res, verb) {
+					if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[ownNS], group, res, verb) || grantsAny(chart.unbound, group, res, verb) {
 						out = append(out, fmt.Sprintf("the chart grants a shared operator %s %s/%s, which it never uses", verb, group, res))
+					}
+				case slices.Contains(trialOnly, res):
+					if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[ownNS], group, res, verb) {
+						out = append(out, fmt.Sprintf("the chart grants a shared operator %s %s/%s outside the trial namespaces", verb, group, res))
+					}
+					if !grants(chart.unbound, group, res, verb, nil) {
+						out = append(out, fmt.Sprintf("the trial Secrets ClusterRole lacks %s %s/%s", verb, group, res))
 					}
 				case slices.Contains(clusterScoped, strings.Split(res, "/")[0]):
 					if !grants(chart.clusterRoles, group, res, verb, rule.ResourceNames) {
@@ -173,8 +188,22 @@ func sharedGrantProblems(chart, gen rbacDocs) []string {
 			out = append(out, "a shared operator has a Role in "+ns+": it has no worker or sandbox namespace")
 		}
 	}
+	// The trial Secrets ClusterRole holds Secrets and nothing else: each
+	// trial namespace's RoleBinding gives the shared operator all of it.
+	for _, r := range chart.unbound {
+		for _, rule := range r.Rules {
+			eachRight(rule, func(group, res, verb string) {
+				if !slices.Contains(trialOnly, res) {
+					out = append(out, fmt.Sprintf("%s, bound in each trial namespace, grants %s %s/%s", r.Name, verb, group, res))
+				}
+			})
+		}
+	}
+	if len(chart.unbound) != 1 {
+		out = append(out, fmt.Sprintf("the chart has %d ClusterRoles no ClusterRoleBinding names, want the trial Secrets one alone", len(chart.unbound)))
+	}
 	// Nothing in its ClusterRoles that no marker asks for.
-	for _, r := range chart.clusterRoles {
+	for _, r := range append(slices.Clone(chart.clusterRoles), chart.unbound...) {
 		for _, rule := range r.Rules {
 			eachRight(rule, func(group, res, verb string) {
 				if !grantsAny(gen.clusterRoles, group, res, verb) {
@@ -197,7 +226,7 @@ func TestSharedGrantProblems(t *testing.T) {
 			for _, rule := range g.Rules {
 				keep := rbacv1.PolicyRule{APIGroups: rule.APIGroups, ResourceNames: rule.ResourceNames, Verbs: rule.Verbs}
 				for _, res := range rule.Resources {
-					if !slices.Contains(sharedNone, res) {
+					if !slices.Contains(sharedNone, res) && !slices.Contains(trialOnly, res) {
 						keep.Resources = append(keep.Resources, res)
 					}
 				}
@@ -207,8 +236,10 @@ func TestSharedGrantProblems(t *testing.T) {
 			}
 		}
 		lease := rbacv1.PolicyRule{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"get", "create", "update"}}
+		secrets := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch", "create", "update", "patch", "delete"}}
 		return rbacDocs{clusterRoles: []rbacv1.ClusterRole{{Rules: own}},
-			roles: map[string][]rbacv1.ClusterRole{"aerolvm-system": {{Rules: []rbacv1.PolicyRule{lease}}}, "default": gen.roles["default"]}}
+			roles:   map[string][]rbacv1.ClusterRole{"aerolvm-system": {{Rules: []rbacv1.PolicyRule{lease}}}, "default": gen.roles["default"]},
+			unbound: []rbacv1.ClusterRole{{ObjectMeta: metav1.ObjectMeta{Name: "t-operator-trial-secrets"}, Rules: []rbacv1.PolicyRule{secrets}}}}
 	}
 	if got := sharedGrantProblems(base(), gen); len(got) != 0 {
 		t.Fatalf("the rights a shared operator needs: %v", got)
@@ -243,6 +274,20 @@ func TestSharedGrantProblems(t *testing.T) {
 		{"AerolClusters made or deleted", func(d *rbacDocs) {
 			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{"aerolvm.io"}, Resources: []string{"aerolclusters"}, Verbs: []string{"delete"}})
 		}},
+		// #2670 review, r3: Secrets only where a trial's RoleBinding gives
+		// them, and that role holds nothing else.
+		{"Secrets in every namespace", func(d *rbacDocs) {
+			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}})
+		}},
+		{"Secrets in its own namespace", func(d *rbacDocs) {
+			d.roles["aerolvm-system"] = append(d.roles["aerolvm-system"], rbacv1.ClusterRole{Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"list"}}}})
+		}},
+		{"no trial Secrets role", func(d *rbacDocs) { d.unbound = nil }},
+		{"a Secret verb short", func(d *rbacDocs) { d.unbound[0].Rules[0].Verbs = []string{"get", "list", "watch"} }},
+		{"pods in the trial Secrets role", func(d *rbacDocs) {
+			d.unbound[0].Rules = append(d.unbound[0].Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"create"}})
+		}},
+		{"two unbound roles", func(d *rbacDocs) { d.unbound = append(d.unbound, d.unbound[0]) }},
 		{"no namespace reads", func(d *rbacDocs) {
 			for i := range d.clusterRoles[0].Rules {
 				d.clusterRoles[0].Rules[i].Resources = slices.DeleteFunc(slices.Clone(d.clusterRoles[0].Rules[i].Resources), func(r string) bool { return r == "namespaces" })
@@ -429,6 +474,10 @@ func TestCheckCRDRuleRefusesWiderRules(t *testing.T) {
 type rbacDocs struct {
 	clusterRoles []rbacv1.ClusterRole
 	roles        map[string][]rbacv1.ClusterRole // by namespace; a Role's rules
+	// unbound are the ClusterRoles of a chart render that no
+	// ClusterRoleBinding names: rights a RoleBinding gives in one
+	// namespace. Empty for the markers' role.yaml, which has no bindings.
+	unbound []rbacv1.ClusterRole
 }
 
 func readRBAC(t *testing.T, path string) rbacDocs {
@@ -438,6 +487,7 @@ func readRBAC(t *testing.T, path string) rbacDocs {
 		t.Fatal(err)
 	}
 	out := rbacDocs{roles: map[string][]rbacv1.ClusterRole{}}
+	var bound []string
 	for _, doc := range strings.Split("\n"+string(raw), "\n---") {
 		var head struct {
 			Kind     string `json:"kind"`
@@ -450,6 +500,13 @@ func readRBAC(t *testing.T, path string) rbacDocs {
 		}
 		var r rbacv1.ClusterRole
 		switch head.Kind {
+		case "ClusterRoleBinding":
+			var b rbacv1.ClusterRoleBinding
+			if err := yaml.Unmarshal([]byte(doc), &b); err != nil {
+				t.Fatalf("%s: %v", path, err)
+			}
+			bound = append(bound, b.RoleRef.Name)
+			continue
 		case "ClusterRole", "Role":
 			if err := yaml.Unmarshal([]byte(doc), &r); err != nil {
 				t.Fatalf("%s: %v", path, err)
@@ -461,6 +518,18 @@ func readRBAC(t *testing.T, path string) rbacDocs {
 			out.clusterRoles = append(out.clusterRoles, r)
 		} else {
 			out.roles[head.Metadata.Namespace] = append(out.roles[head.Metadata.Namespace], r)
+		}
+	}
+	if len(bound) == 0 {
+		return out
+	}
+	all := out.clusterRoles
+	out.clusterRoles = nil
+	for _, r := range all {
+		if slices.Contains(bound, r.Name) {
+			out.clusterRoles = append(out.clusterRoles, r)
+		} else {
+			out.unbound = append(out.unbound, r)
 		}
 	}
 	return out

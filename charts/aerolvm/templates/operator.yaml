@@ -84,9 +84,10 @@ cell in this Kubernetes cluster, each in a namespace of its own, and
 namespaces come and go. So its rights over the cells are cluster-wide (the
 -cells ClusterRole below): the rights above in its own namespace, in every
 namespace, with ConfigMap updates not limited by name (each cell names its
-own). Its own namespace holds only its leader lease. It has no worker
-namespace, no pod mode and no gateways. Run it only in a Kubernetes cluster
-that holds trial cells and nothing else. */}}
+own), but for Secrets, which a RoleBinding in each trial namespace gives
+it (the -trial-secrets ClusterRole). Its own namespace holds only its
+leader lease. It has no worker namespace, no pod mode and no gateways. Run
+it only in a Kubernetes cluster that holds trial cells and nothing else. */}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -141,9 +142,10 @@ subjects:
 # Kubernetes cannot limit a ClusterRole to some namespaces, and a new
 # trial's namespace must work with no change here. What a cell's own
 # operator holds in its namespace, with ConfigMap updates not limited by
-# name (each cell names its own). No Jobs, Certificates or port-forward:
-# a shared operator runs no remote cell, no external-CA cell and no
-# enterprise cell.
+# name (each cell names its own), and no Secrets: those come from the
+# trial Secrets ClusterRole below, one trial namespace at a time. No Jobs,
+# Certificates or port-forward: a shared operator runs no remote cell, no
+# external-CA cell and no enterprise cell.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -152,7 +154,7 @@ metadata:
     {{- include "aerolvm.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources: [pods, secrets, services, persistentvolumeclaims]
+    resources: [pods, services, persistentvolumeclaims]
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [""]
     resources: [configmaps]
@@ -185,6 +187,27 @@ metadata:
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $op }}-cells }
 subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ .Release.Namespace }} }
+---
+# The shared operator's Secret rights (#2670 review, r3), bound in each
+# trial namespace by a RoleBinding and in no other: no ClusterRoleBinding
+# names this role. With Secrets in the ClusterRole above, a taken-over
+# operator could read every Secret in the Kubernetes cluster: kube-system's,
+# a paid cell's keys, and the DNS token of whatever makes the trials. Each
+# trial's maker adds the RoleBinding before it labels the namespace
+# aerolvm.io/trial-cell=true, and a hand-off takes the label off first,
+# then the RoleBinding (the Kubernetes runbook). Delete: the operator
+# removes a node's join Secret once the node is in. One ClusterRole, not a
+# Role in each namespace, so the rights stay this chart's to change.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $op }}-trial-secrets
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch, create, update, patch, delete]
 ---
 # Its own namespace: its leader lease only.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -219,8 +242,15 @@ subjects:
 # to their subresources, in any namespace not labeled
 # aerolvm.io/trial-cell=true. It also refuses a pod of the operator's that
 # runs as an account no trial cell's server runs as: the namespace's
-# default, or the cell release's node account (audit.credentials). Reads
-# stay cluster-wide; the operator's cache keeps only labeled objects.
+# default, or the cell release's node account (audit.credentials); a pod
+# write in a namespace that does not enforce Pod Security restricted
+# (pod-security.kubernetes.io/enforce=restricted), so no pod it makes can
+# be privileged or reach its node; a Service with spec.externalIPs, which
+# would take traffic for addresses outside the cluster; and the same for
+# Events. What it can read: pods, Services, volume claims, ConfigMaps,
+# Namespaces, AerolClusters and AerolNodes in every namespace (its cache
+# keeps only AerolVM's), and Secrets only in namespaces whose RoleBinding
+# gives it the trial Secrets ClusterRole.
 # failurePolicy Fail: a write the API server cannot check is refused.
 # A hand-off to the cell's own operator changes the label (Trial to paid
 # in the Kubernetes runbook); the fence matches the shared operator's
@@ -238,7 +268,7 @@ spec:
       - apiGroups: [""]
         apiVersions: ["*"]
         operations: [CREATE, UPDATE, DELETE]
-        resources: [pods, pods/*, secrets, services, services/*, configmaps, persistentvolumeclaims, persistentvolumeclaims/*]
+        resources: [pods, pods/*, secrets, services, services/*, configmaps, persistentvolumeclaims, persistentvolumeclaims/*, events]
       - apiGroups: [aerolvm.io]
         apiVersions: ["*"]
         operations: [CREATE, UPDATE, DELETE]
@@ -250,8 +280,16 @@ spec:
     - expression: {{ printf "has(namespaceObject.metadata.labels) && '%s' in namespaceObject.metadata.labels && namespaceObject.metadata.labels['%s'] == 'true'" (include "aerolvm.trialCellLabel" .) (include "aerolvm.trialCellLabel" .) | quote }}
       message: {{ printf "the shared operator writes only in trial cell namespaces, labeled %s=true" (include "aerolvm.trialCellLabel" .) | quote }}
       reason: Forbidden
-    - expression: {{ printf "request.resource.resource != 'pods' || request.subResource != '' || request.operation != 'CREATE' || !has(object.spec.serviceAccountName) || object.spec.serviceAccountName in ['default', '%s-node']" ($opv.cellRelease | trunc 50 | trimSuffix "-") | quote }}
+    # An absent subResource is no key at all: has() first, so the rule
+    # answers with its own message, not a CEL error.
+    - expression: {{ printf "request.resource.resource != 'pods' || (has(request.subResource) && request.subResource != '') || request.operation != 'CREATE' || !has(object.spec.serviceAccountName) || object.spec.serviceAccountName in ['default', '%s-node']" ($opv.cellRelease | trunc 50 | trimSuffix "-") | quote }}
       message: {{ printf "a pod the shared operator makes runs as a trial cell server's account: default, or %s-node" ($opv.cellRelease | trunc 50 | trimSuffix "-") | quote }}
+      reason: Forbidden
+    - expression: "request.resource.resource != 'pods' || request.operation == 'DELETE' || (has(namespaceObject.metadata.labels) && 'pod-security.kubernetes.io/enforce' in namespaceObject.metadata.labels && namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted')"
+      message: "the shared operator writes pods only in namespaces that enforce Pod Security restricted (pod-security.kubernetes.io/enforce=restricted)"
+      reason: Forbidden
+    - expression: "request.resource.resource != 'services' || request.operation == 'DELETE' || !has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+      message: "the shared operator makes no Service with spec.externalIPs"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

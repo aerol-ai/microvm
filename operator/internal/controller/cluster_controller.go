@@ -251,8 +251,8 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		// First, before any read of the cell's pods or Secrets and before
 		// any write: a shared operator does nothing for a cell it does not
 		// run (shared_cells.go).
-		if done, err := r.sharedGate(ctx, &c); done {
-			return ctrl.Result{}, err
+		if done, after, err := r.sharedGate(ctx, &c); done {
+			return ctrl.Result{RequeueAfter: after}, err
 		}
 	}
 	// The shared-ring record as stored, before this pass changes it: a

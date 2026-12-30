@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -45,6 +47,11 @@ import (
 //     would fail: it writes nothing, not even the refusal, and raises the
 //     metric. A hand-off changes the label (Trial to paid), after which
 //     the API server refuses the shared operator's writes to that cell.
+//   - NoSecretAccess: the API server refuses the shared operator the
+//     Secrets of the cell's namespace: no RoleBinding there gives it the
+//     chart's trial Secrets ClusterRole (secret_namespaces.go). It writes
+//     nothing, raises the metric, and looks again a minute later: it does
+//     not watch RoleBindings.
 //
 // Every read a cell's spec points at goes through refNamespace, which on a
 // shared operator is always the cell's own namespace: the refusal is the
@@ -60,7 +67,14 @@ const (
 	// ReasonHandedOff is never written: the shared operator writes nothing
 	// to a cell handed off. Join refusals and logs name it.
 	ReasonHandedOff = "HandedOff"
+	// ReasonNoSecretAccess is not written either: the metric and the logs
+	// name it.
+	ReasonNoSecretAccess = "NoSecretAccess"
 )
+
+// noSecretAccessRetry is how soon a cell refused NoSecretAccess is looked
+// at again.
+const noSecretAccessRetry = time.Minute
 
 // A shared operator reads which namespaces are trial cells' (its cache
 // holds only those).
@@ -79,7 +93,7 @@ func TrialNamespaceSelector() labels.Selector {
 
 // refusedReasons are the refusals that raise
 // aerolvm_operator_cell_without_operator.
-var refusedReasons = []string{ReasonNotATrial, ReasonOtherNamespace, ReasonNotATrialNamespace}
+var refusedReasons = []string{ReasonNotATrial, ReasonOtherNamespace, ReasonNotATrialNamespace, ReasonNoSecretAccess}
 
 // inTrialNamespace reports whether ns carries aerolvm.io/trial-cell=true,
 // read through r: a shared operator's cache holds only such namespaces,
@@ -94,7 +108,8 @@ func inTrialNamespace(ctx context.Context, r client.Reader, ns string) (bool, er
 
 // sharedRefusalIn is sharedRefusal with c's namespace read too: a cell
 // handed off first (nothing is written to it, whatever its namespace
-// says), then a namespace without the label, then the rest.
+// says), then a namespace without the label, then the rest, and last,
+// for a cell that would run, whether r may read the namespace's Secrets.
 func sharedRefusalIn(ctx context.Context, r client.Reader, c *v1.AerolCluster) (reason, why string, err error) {
 	reason, why = sharedRefusal(c)
 	if reason == ReasonHandedOff {
@@ -107,6 +122,16 @@ func sharedRefusalIn(ctx context.Context, r client.Reader, c *v1.AerolCluster) (
 	if !ok {
 		return ReasonNotATrialNamespace, fmt.Sprintf("namespace %s does not carry %s=true: this operator runs trial cells only in namespaces that do, and the API server refuses its writes anywhere else. "+
 			"Label the namespace to run the cell here, or, after a hand-off (Trial to paid), run it with an operator of its own", c.Namespace, TrialCellLabel), nil
+	}
+	if sa, ok := r.(secretAccess); ok && reason == "" {
+		if err := sa.secretsIn(ctx, c.Namespace); err != nil {
+			if !apierrors.IsForbidden(err) {
+				return "", "", err
+			}
+			return ReasonNoSecretAccess, fmt.Sprintf("this operator may not read Secrets in namespace %s: its Secret rights come from the chart's trial Secrets ClusterRole, "+
+				"bound by a RoleBinding in each trial namespace. Add the RoleBinding (One operator for all trial cells, in the Kubernetes runbook); "+
+				"the operator looks again each minute", c.Namespace), nil
+		}
 	}
 	return reason, why, nil
 }
@@ -147,24 +172,25 @@ func (r *ClusterReconciler) refNamespace(c *v1.AerolCluster, ns string) string {
 }
 
 // sharedGate is a shared operator's first look at c, before any read of
-// its pods or Secrets and before any write. done: the pass ends here.
-func (r *ClusterReconciler) sharedGate(ctx context.Context, c *v1.AerolCluster) (done bool, err error) {
+// its pods or Secrets and before any write. done: the pass ends here, to
+// run again after requeue when that is not 0.
+func (r *ClusterReconciler) sharedGate(ctx context.Context, c *v1.AerolCluster) (done bool, requeue time.Duration, err error) {
 	key := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
 	reason, why, err := sharedRefusalIn(ctx, r.Client, c)
 	if err != nil {
-		return true, err
+		return true, 0, err
 	}
 	switch reason {
 	case "":
 		r.forgetSharedRefusal(key)
-		return false, nil
+		return false, 0, nil
 	case ReasonHandedOff:
 		// No write, no requeue: what this operator kept for the cell goes,
 		// as for a deleted cell, so its metrics stop too. Taking the
 		// annotation off is an edit, which brings the next pass.
 		r.forgetCell(key)
 		r.forgetSharedRefusal(key)
-		return true, nil
+		return true, 0, nil
 	}
 	r.forgetCell(key)
 	for _, other := range refusedReasons {
@@ -173,12 +199,23 @@ func (r *ClusterReconciler) sharedGate(ctx context.Context, c *v1.AerolCluster) 
 		}
 	}
 	cellsWithoutOperator.WithLabelValues(key.Namespace, key.Name, reason).Set(1)
-	if reason == ReasonNotATrialNamespace {
+	switch reason {
+	case ReasonNotATrialNamespace:
 		// No write: the API server would refuse it. Labeling the namespace
 		// brings the next pass (the controller watches trial namespaces).
+		// The namespace's Secrets go from memory too.
+		if sa, ok := r.Client.(secretAccess); ok {
+			sa.forgetSecretsIn(key.Namespace)
+		}
 		r.refusals.forget(key)
 		log.FromContext(ctx).Info("not running a cell outside a trial namespace", "cell", key.String(), "why", why)
-		return true, nil
+		return true, 0, nil
+	case ReasonNoSecretAccess:
+		// No write: nothing here is wrong with the cell. A RoleBinding
+		// added brings no event (no watch on RoleBindings), so look again.
+		r.refusals.forget(key)
+		log.FromContext(ctx).Info("not running a cell whose Secrets this operator may not read", "cell", key.String(), "why", why)
+		return true, noSecretAccessRetry, nil
 	}
 	// Once for each generation, and not when the cell already says so: an
 	// operator of the cell's own that was added without the annotation
@@ -188,15 +225,15 @@ func (r *ClusterReconciler) sharedGate(ctx context.Context, c *v1.AerolCluster) 
 	said := cond != nil && cond.Status == metav1.ConditionTrue && cond.Reason == reason && cond.Message == why && c.Status.Phase == "Refused"
 	if said || !r.refusals.first(key, c.Generation) {
 		r.refusals.note(key, c.Generation)
-		return true, nil
+		return true, 0, nil
 	}
 	r.setCondition(c, CondRefused, metav1.ConditionTrue, reason, why)
 	c.Status.Phase = "Refused"
 	if err := r.Status().Update(ctx, c); err != nil {
 		r.refusals.forget(key)
-		return true, err
+		return true, 0, err
 	}
-	return true, nil
+	return true, 0, nil
 }
 
 // forgetCell drops what the cluster controller keeps for a cell in memory,
