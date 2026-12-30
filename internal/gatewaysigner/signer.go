@@ -163,12 +163,13 @@ type Status struct {
 	// was full (#2425). Both start again at 0 when ResetPending changes.
 	PendingPutBack, PendingLost int
 	// IdentityPromoteHeld is the next identity key this gateway's last
-	// step would have made active on its own (State.IdentityAutoPromote,
+	// pass would have made active on its own (State.IdentityAutoPromote,
 	// its lead passed), but held because the cloud's copy of the JWKS
-	// lacks it (CheckIdentityPromote). Empty when nothing waits. Only
-	// the identity upkeep sets or clears it, so a pass that ends before
-	// it (a failed read of the Secret, a Secret from a newer build, a
-	// later ring key) leaves the value of the pass before.
+	// lacks it (CheckIdentityPromote). Empty when nothing waits. Each
+	// pass sets it afresh: planLocked clears it first, and only the
+	// identity upkeep sets it, so a pass that ends before that step (a
+	// failed read of the Secret, a Secret from a newer build, a later
+	// ring key) leaves it empty, not the value of the pass before.
 	IdentityPromoteHeld string
 	// Err says why the phase is not ready.
 	Err string
@@ -455,6 +456,14 @@ func (g *Signer) floorLocked() uint64 {
 // says what to write. Signing follows the read at once: an empty or older
 // Secret drops the state held, the Secret's own state is taken.
 func (g *Signer) planLocked(l Loaded, err error, p Published) (syncPlan, error) {
+	// Each pass says afresh whether this gateway's own promote is held.
+	// Only upkeepIdentity names a held key, and a pass that never gets
+	// there (a failed read, an empty Secret before the cell's word, a
+	// newer build's Secret, a later ring key, or a rotation that rekeys
+	// the identity keys) would leave the last pass's key named: a key a
+	// second ring promote may have replaced, and a hold the alert blames
+	// on the issuer bucket when the Secret is what failed.
+	g.status.IdentityPromoteHeld = ""
 	if err != nil {
 		g.status.Phase, g.status.Err = phaseOf(err), err.Error()
 		return syncPlan{}, err
