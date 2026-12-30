@@ -161,10 +161,11 @@ func TestBackupArchivesTheNode(t *testing.T) {
 
 // The backup decides from the key custody setting whether the archive must
 // carry the wrapped server key, and it reads that setting as sandboxd does:
-// systemd strips the quotes and whitespace around a value, and the cluster
-// drop-in's cluster.env overrides sandboxd.env. Misread, a wrapped node's
-// backup leaves out its only copy of the server key. With wrapped custody
-// no plaintext key line leaves the node.
+// systemd strips the quotes and whitespace around a value, sandboxd trims
+// what is inside the quotes, and the cluster drop-in's cluster.env
+// overrides sandboxd.env. Misread, a wrapped node's backup leaves out its
+// only copy of the server key. With wrapped custody no plaintext key line
+// leaves the node.
 func TestBackupReadsKeyCustodyAsSandboxdDoes(t *testing.T) {
 	const wrappedPath = archiveLib + "/" + wrappedName
 	for name, tc := range map[string]struct {
@@ -177,6 +178,19 @@ func TestBackupReadsKeyCustodyAsSandboxdDoes(t *testing.T) {
 		},
 		"single quotes": {
 			env:         map[string]string{"sandboxd.env": "SB_CREDENTIAL_KEY_CUSTODY='wrapped'\n"},
+			wantWrapped: true,
+		},
+		// Inside quotes systemd keeps the spaces, and sandboxd trims them
+		// (internal/config): "file " runs as file, so the manifest says file.
+		"file with a space inside the quotes": {
+			env: map[string]string{"sandboxd.env": "SB_CREDENTIAL_KEY_CUSTODY=\"file \"\n"},
+		},
+		"wrapped with spaces inside the quotes": {
+			env:         map[string]string{"sandboxd.env": "SB_CREDENTIAL_KEY_CUSTODY=\" wrapped \"\n"},
+			wantWrapped: true,
+		},
+		"upper case and a tab inside the quotes": {
+			env:         map[string]string{"sandboxd.env": "SB_CREDENTIAL_KEY_CUSTODY='Wrapped\t'\n"},
 			wantWrapped: true,
 		},
 		"cluster.env wins": {
