@@ -267,19 +267,36 @@ func TestLastWitnessedHead(t *testing.T) {
 			head: headA, ok: true,
 		},
 		{
-			// A restarted node reads its last head from a folder it wrote:
-			// one after tomorrow, or one that names no date, sorts after its
-			// real days but is skipped, as the reader skips it.
-			name: "a folder after tomorrow is not the newest day",
+			// A clock that ran three days ahead is put right: the node's
+			// last head is in a folder after its tomorrow. The reader skips
+			// that folder; the node must not, or it reads no head and
+			// refuses to boot.
+			name: "a clock put back three days, first days of a node",
 			setup: func(t *testing.T, f *fixture) {
 				f.day = day1
 				f.ship(t, headA)
-				f.fake.Put(testBucket, HeadKey("witness/", testNode, day1.AddDate(0, 0, 6)), []byte(`{"node_id":"`+testNode+`","head_hex":"`+headB+`"}`))
-				f.day = day1.AddDate(0, 0, 3)
+				f.day = day1.AddDate(0, 0, 1)
+				f.ship(t, headB)
+				f.day = day1.AddDate(0, 0, -2)
 			},
-			head: headA, ok: true,
+			head: headB, ok: true,
 		},
 		{
+			// ... or it reads an older real day's head, which pages as a
+			// foreign head.
+			name: "a clock put back three days, an older day too",
+			setup: func(t *testing.T, f *fixture) {
+				f.day = day1.AddDate(0, 0, -5)
+				f.ship(t, headA)
+				f.day = day1
+				f.ship(t, headB)
+				f.day = day1.AddDate(0, 0, -3)
+			},
+			head: headB, ok: true,
+		},
+		{
+			// A folder that names no date is never the node's: it sorts
+			// after the real days, but is skipped.
 			name: "a folder that names no date is not the newest day",
 			setup: func(t *testing.T, f *fixture) {
 				f.day = day1
@@ -290,9 +307,9 @@ func TestLastWitnessedHead(t *testing.T) {
 			head: headA, ok: true,
 		},
 		{
-			name: "only folders that are skipped",
+			name: "only a folder that names no date",
 			setup: func(t *testing.T, f *fixture) {
-				f.fake.Put(testBucket, HeadKey("witness/", testNode, f.day.AddDate(0, 0, 6)), []byte(`{"node_id":"`+testNode+`","head_hex":"`+headB+`"}`))
+				f.fake.Put(testBucket, NodePrefix("witness/", testNode)+"day=2026-10-0x/head.json", []byte(`{"node_id":"`+testNode+`","head_hex":"`+headB+`"}`))
 			},
 			ok: false,
 		},

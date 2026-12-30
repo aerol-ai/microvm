@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -293,18 +294,27 @@ func (w *s3Witness) getHead(ctx context.Context, key, nodeID string) (HeadRecord
 }
 
 // newestDay lists nodeID's day prefixes and returns the newest, such as
-// "day=2026-10-11/". It skips the folders the reader skips (dayPrefixes):
-// one that names no date, or a day after tomorrow. Either sorts after the
-// node's real days, so a restarted node would read its last head from a
-// folder it never wrote. The listing is ListObjectVersions: ListObjectsV2
-// hides a key whose current version is a delete marker, and the newest day
-// would then silently become the day before (C2).
+// "day=2026-10-11/". It skips a folder that names no date (dayPrefixes):
+// the node never writes one, and it sorts after the real days. It keeps a
+// dated folder after tomorrow, which the reader skips: a node whose clock
+// ran ahead wrote its last head there, and once the clock is put right,
+// reading an older head would page as a foreign head, and finding none
+// would refuse the boot. The listing is ListObjectVersions:
+// ListObjectsV2 hides a key whose current version is a delete marker,
+// and the newest day would then silently become the day before (C2).
 func (w *s3Witness) newestDay(ctx context.Context, nodeID string) (string, bool, error) {
-	days, _, _, err := w.dayPrefixes(ctx, nodeID)
-	if err != nil || len(days) == 0 {
+	days, _, future, err := w.dayPrefixes(ctx, nodeID)
+	if err != nil {
 		return "", false, err
 	}
-	return days[len(days)-1], true, nil
+	prefix := NodePrefix(w.prefix, nodeID)
+	for _, f := range future {
+		days = append(days, strings.TrimPrefix(f, prefix))
+	}
+	if len(days) == 0 {
+		return "", false, nil
+	}
+	return slices.Max(days), true, nil
 }
 
 func (w *s3Witness) latestIsDeleteMarker(ctx context.Context, key string) (bool, error) {

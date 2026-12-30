@@ -647,8 +647,10 @@ skips a folder that names no real date, or a day after tomorrow, and names it
 in a warning. A node writes only the folder of its own today, so such a
 folder means a clock far ahead or someone else writing the bucket. Find out
 who. Without the skip, a folder like `day=9999-12-31` would hide a silent
-node. The heads in such a folder are still checked, like any other. A
-restarted node skips these folders too when it looks for its own last head.
+node. The heads in a folder after tomorrow are still checked, like any
+other. A node that looks for its own last head skips a folder that names
+no date, but not a dated one after tomorrow: its clock may have run ahead
+and been put right since.
 
 #### Retention stubs
 
