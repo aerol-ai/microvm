@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
@@ -599,5 +600,61 @@ func TestSubCARenewal(t *testing.T) {
 	srv.Close()
 	if _, err := c.SubCARenewal(ctx); err == nil {
 		t.Fatal("a closed server answered")
+	}
+}
+
+// The new acme-dns login: the read sends the token and no body, the ack
+// sends the fulldomain and the state only, and the cell's refusals come
+// back as errors the controller can tell apart (an old cell's 404, another
+// login's 409).
+func TestNextACMEDNSLoginRoutes(t *testing.T) {
+	var seen []string
+	status := http.StatusOK
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seen = append(seen, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization")+" "+string(body))
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case status == http.StatusNotFound:
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`404 page not found`))
+		case status != http.StatusOK:
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"error":"other_login","reason":"the cell holds another new login"}`))
+		case r.Method == http.MethodGet && r.URL.Path == edgedns.NextLoginPath:
+			_, _ = w.Write([]byte(`{"login":{"username":"u-1","password":"pw-1","subdomain":"sd-1","fulldomain":"sd-1.acme.aerol.net"},"ack":"stored"}`))
+		case r.Method == http.MethodPost && r.URL.Path == edgedns.NextLoginAckPath:
+			_, _ = w.Write([]byte(`{"fulldomain":"sd-1.acme.aerol.net","ack":"switched","serving":true}`))
+		default:
+			w.WriteHeader(http.StatusTeapot)
+		}
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "avm_enr")
+	ctx := context.Background()
+
+	got, err := c.NextACMEDNSLogin(ctx)
+	if err != nil || got.Login == nil || got.Login.Password != "pw-1" || got.Login.FullDomain != "sd-1.acme.aerol.net" || got.Ack != edgedns.AckStored {
+		t.Fatalf("read = %+v %v", got, err)
+	}
+	st, err := c.AckNextACMEDNSLogin(ctx, edgedns.NextLoginAck{FullDomain: "sd-1.acme.aerol.net", State: edgedns.AckSwitched})
+	if err != nil || st.FullDomain != "sd-1.acme.aerol.net" || st.Ack != edgedns.AckSwitched || !st.Serving {
+		t.Fatalf("ack = %+v %v", st, err)
+	}
+	want := []string{
+		"GET " + edgedns.NextLoginPath + " Bearer avm_enr ",
+		"POST " + edgedns.NextLoginAckPath + ` Bearer avm_enr {"fulldomain":"sd-1.acme.aerol.net","state":"switched"}`,
+	}
+	if strings.Join(seen, "|") != strings.Join(want, "|") {
+		t.Fatalf("calls = %q, want %q", seen, want)
+	}
+
+	status = http.StatusNotFound
+	if _, err := c.NextACMEDNSLogin(ctx); !IsStatus(err, http.StatusNotFound) {
+		t.Fatalf("an old cell's read: %v, want a 404", err)
+	}
+	status = http.StatusConflict
+	if _, err := c.AckNextACMEDNSLogin(ctx, edgedns.NextLoginAck{FullDomain: "sd-9.acme.aerol.net", State: edgedns.AckStored}); !IsCode(err, edgedns.ErrCodeOtherLogin) {
+		t.Fatalf("an ack for another login: %v, want %s", err, edgedns.ErrCodeOtherLogin)
 	}
 }
