@@ -379,6 +379,10 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 	// what each heartbeat covers (capacity_unreported.go).
 	unreported := newUnreportedLoad()
 	fsm.unreported.Store(unreported)
+	// Only this FSM, the one Raft applies to, publishes the owed-no-job
+	// gauge (storage_obligations.go). Set before Raft starts, so every
+	// apply and restore sees it.
+	fsm.owedNoJobGauge = storageOwedNoJob
 
 	// Load cluster TLS material first — both raft transport and the internal
 	// HTTPS listener need it. Cluster configuration rejects an empty TLS dir.

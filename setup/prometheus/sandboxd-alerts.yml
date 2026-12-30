@@ -874,6 +874,22 @@ groups:
           description: "At least one durable peer-delete job has remained pending for more than 15 minutes. Deleted credentials may still exist on an unavailable recipient."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
+      # The owners report deletes owed to a node that has no storage job
+      # (UC-160): no drain or delete turned the debt into a job, so the
+      # operator's job list would not show it. Every server sets the same
+      # value from its FSM; max drops the copies. A live node's debt is
+      # paid in seconds, so 30 minutes is a node the owners cannot reach.
+      - alert: SandboxdStorageOwedNoJob
+        expr: max by (aerolvm_cluster, key) (aerolvm_storage_obligations_owed_no_job) > 0
+        for: 30m
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "deletes owed to a node with no storage job"
+          description: "The owners have reported {{ $value }} deletes owed to node {{ $labels.key }} for 30 minutes, and no storage job is open for it. Its disk may still hold ciphertext, and the job list does not show it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#deletes-owed-with-no-job-sandboxdstorageowednojob"
+
       - alert: SandboxdSecretDeleteOutboxBacklogHigh
         expr: aerolvm_secret_delete_outbox_pending > 10000
         for: 10m

@@ -1296,9 +1296,10 @@ func (h *handlers) clusterListNodeStorageRetirements(w http.ResponseWriter, r *h
 		})
 	}
 	// Open decommission jobs (UC-160): one per drained node that still owes
-	// a wipe, read from the local FSM (or one server) — never from the
-	// owners. A read failure fails the request: an empty list here would
-	// read as "nothing owed", the one answer this view must never fake.
+	// a wipe, then one "no_job" entry per node the owners owe deletes to
+	// with no job open, read from the local FSM (or one server) — never
+	// from the owners. A read failure fails the request: an empty list here
+	// would read as "nothing owed", the one answer this view must never fake.
 	obligations, err := h.deps.Service.StorageObligations(r.Context())
 	if err != nil {
 		apihttp.WriteStoreAwareError(h.deps.Logger, w, err)
