@@ -39,8 +39,11 @@ const (
 	// for part of the window.
 	ResultFail Result = "FAIL"
 	// ResultIncomplete means some heads are newer than the evidence and have
-	// been waiting for it longer than the allowed lag. Never a pass: a node
-	// that stopped exporting could otherwise hide a forged newest head.
+	// been waiting for it longer than the allowed lag, or records come after
+	// the newest witnessed head of a node that stopped shipping heads. Never
+	// a pass: a node that stopped exporting could otherwise hide a forged
+	// newest head, and records added after a dead node's last head link to
+	// it but no head vouches for them.
 	ResultIncomplete Result = "INCOMPLETE"
 )
 
@@ -153,8 +156,143 @@ type NodeReport struct {
 	Imports []ImportReport `json:"imports,omitempty"`
 	// MissingImports are the Expected handoffs this node dropped.
 	MissingImports []ExpectedImport `json:"missing_imports,omitempty"`
+	// RecordsAfterNewestHead counts the records checked after the last one
+	// a witnessed head names. A head vouches for its record and every one
+	// before it back to the last gap in the export or retention stub, as
+	// each of those hashes into the next; it says nothing about the records
+	// after it, or before that gap or stub. A stub's hash is not recomputed,
+	// so whoever wrote it chose it and could link forged records through
+	// it. A running node ships a head every witness interval (30 s by
+	// default), so a few are normal there. Zero with NoWitness, which
+	// checks no head.
+	RecordsAfterNewestHead int64 `json:"records_after_newest_head,omitempty"`
+	// AfterNewestHeadStale: there are records after the newest head, and
+	// the witness has had no new head from the node for longer than MaxLag.
+	// The node stopped writing, or someone added the records after it did,
+	// so the verdict is INCOMPLETE. Judged by the witness's clock, never by
+	// the records' own times: whoever wrote the records chose those.
+	AfterNewestHeadStale bool `json:"records_after_newest_head_stale,omitempty"`
+	// StubsInWindow counts the retention stubs the walk met inside the
+	// window: what those records said is gone, so a search or a re-apply
+	// cannot see it. A stub that stands where a real record stood, with
+	// that record's own links, still links, and every head still matches:
+	// only this count shows the record is gone (#2649 review, probe E3).
+	// A stub is in the window when its time is, or a record of the window
+	// comes before it, or no head the witness stored before Since comes
+	// after it: its writer chose its time, never the witness's. With
+	// NoWitness only times decide. Stubs lists the first few.
+	StubsInWindow int64           `json:"retention_stubs_in_window,omitempty"`
+	Stubs         []RetentionStub `json:"retention_stubs,omitempty"`
 
 	problems int
+	// vouched are the places (Witnessed) the witnessed heads vouch for: one
+	// range per stretch of chain the walk followed with no gap and no
+	// retention stub, from its first record to the last one a head names. A
+	// head says nothing about the records before a gap or a stub: nothing
+	// it can check links them to it.
+	vouched []placeRange
+}
+
+// placeRange is the places from and through, both included.
+type placeRange struct{ from, through int64 }
+
+// RetentionStub is one retention stub the walk met in the window: where
+// it stands and what it keeps of the record it replaced.
+type RetentionStub struct {
+	EventID string    `json:"event_id"`
+	Time    time.Time `json:"time"`
+	// Place is where the walk checked it, as SearchNodeAt numbers places.
+	Place int64 `json:"place"`
+}
+
+// stubWindow sorts the stubs the walk meets into in and out of the window
+// (StubsInWindow). A stub that is not in the window by the time it is met
+// waits until a witnessed head comes after it: one the witness stored
+// before Since puts it out, any other puts it in. Memory is the count and
+// the first few, whatever the history holds.
+type stubWindow struct {
+	open     bool // a record of the window was walked
+	waiting  int64
+	firstFew []RetentionStub
+}
+
+// see takes one record that linked, at place. headAt is the witness's
+// first time for the head ev's hash names, ok false when none does.
+func (s *stubWindow) see(rep *NodeReport, since time.Time, ev Event, place int64, headAt time.Time, ok bool) {
+	if ev.Kind == KindRetentionRedacted {
+		st := RetentionStub{EventID: ev.EventID, Time: ev.Time.UTC(), Place: place}
+		if s.open || !ev.Time.Before(since) {
+			s.count(rep, 1, []RetentionStub{st})
+			return
+		}
+		s.waiting++
+		if len(s.firstFew) < maxProblems {
+			s.firstFew = append(s.firstFew, st)
+		}
+		return
+	}
+	if !ev.Time.Before(since) {
+		s.open = true
+	}
+	if ok {
+		s.decide(rep, !headAt.Before(since))
+	}
+}
+
+// decide puts the waiting stubs in the window or out of it.
+func (s *stubWindow) decide(rep *NodeReport, in bool) {
+	if in {
+		s.count(rep, s.waiting, s.firstFew)
+	}
+	s.waiting, s.firstFew = 0, s.firstFew[:0]
+}
+
+func (s *stubWindow) count(rep *NodeReport, n int64, sts []RetentionStub) {
+	rep.StubsInWindow += n
+	for _, st := range sts {
+		if len(rep.Stubs) < maxProblems {
+			rep.Stubs = append(rep.Stubs, st)
+		}
+	}
+}
+
+// Witnessed reports whether a witnessed head vouches for the record the
+// walk checked at place (1 for the first, as SearchNodeAt numbers them): a
+// head names it or a record after it, with no gap in the export and no
+// retention stub between.
+// Never with NoWitness, which checks no head.
+func (r NodeReport) Witnessed(place int64) bool {
+	for _, pr := range r.vouched {
+		if place >= pr.from && place <= pr.through {
+			return true
+		}
+	}
+	return false
+}
+
+// AfterNewestHead reports whether the record at place comes after the last
+// record a witnessed head names: one of the RecordsAfterNewestHead. A
+// record no head vouches for that is not one of them sits before a gap in
+// the export or a retention stub.
+func (r NodeReport) AfterNewestHead(place int64) bool {
+	return place > r.newestVouched()
+}
+
+func (r NodeReport) newestVouched() int64 {
+	if len(r.vouched) == 0 {
+		return 0
+	}
+	return r.vouched[len(r.vouched)-1].through
+}
+
+// vouch notes that a witnessed head names the record at place, in the
+// stretch that starts at from.
+func (r *NodeReport) vouch(from, place int64) {
+	if n := len(r.vouched); n > 0 && r.vouched[n-1].from == from {
+		r.vouched[n-1].through = place
+		return
+	}
+	r.vouched = append(r.vouched, placeRange{from: from, through: place})
 }
 
 // VerifyNode checks one node. An error means the inputs could not be read;
@@ -164,8 +302,9 @@ func VerifyNode(ctx context.Context, in NodeInput) (NodeReport, error) {
 }
 
 // walkNode is VerifyNode with a hook: onRecord sees every record the walk
-// proved links into the chain, in chain order, exactly once.
-func walkNode(ctx context.Context, in NodeInput, onRecord func(Event)) (NodeReport, error) {
+// proved links into the chain, in chain order, exactly once, with its
+// place in the walk (1 for the first).
+func walkNode(ctx context.Context, in NodeInput, onRecord func(Event, int64)) (NodeReport, error) {
 	if in.Now.IsZero() {
 		in.Now = time.Now()
 	}
@@ -220,7 +359,23 @@ type nodeVerifier struct {
 	peakIndexed int
 
 	// onRecord, when set (SearchNode), sees each record that linked.
-	onRecord func(Event)
+	onRecord func(Event, int64)
+
+	// headHashes holds every witnessed head the input names, in or before
+	// the window and the prior one: a record whose hash is one of them is
+	// vouched for, with every record before it back to the last gap or
+	// retention stub. newestHeadAt is the
+	// witness's time for the newest of them.
+	headHashes   map[string]bool
+	newestHeadAt time.Time
+	// headFirstAt is the witness's first time for each head hash: when it
+	// first stored it, so its record was written before then.
+	headFirstAt map[string]time.Time
+	// stubs sorts the retention stubs met into in and out of the window.
+	stubs stubWindow
+	// stretchFrom is the place of the first record since the walk last
+	// resumed after a gap or passed a retention stub.
+	stretchFrom int64
 
 	// imports checks what moves carried onto the node.
 	imports importChecker
@@ -234,7 +389,15 @@ func newNodeVerifier(in NodeInput) *nodeVerifier {
 		positions:   map[string][]int{},
 		passed:      map[string]bool{},
 		lastReached: -1,
+		stretchFrom: 1,
 		rep:         NodeReport{NodeID: in.NodeID, WindowStart: in.Since.UTC()},
+	}
+	v.headHashes, v.headFirstAt = map[string]bool{}, map[string]time.Time{}
+	if in.Prior != nil {
+		v.noteHead(*in.Prior)
+	}
+	for _, h := range in.Heads {
+		v.noteHead(h)
 	}
 	v.expected = newExpectedChecker(in.Expected, in.Since, in.Now, in.Retention)
 	prev := ""
@@ -272,6 +435,17 @@ func newNodeVerifier(in NodeInput) *nodeVerifier {
 		v.warn("no head witnessed since %s: the node is silent; reconcile it with the node inventory", orNone(day))
 	}
 	return v
+}
+
+// noteHead adds one witnessed head to what vouches for records.
+func (v *nodeVerifier) noteHead(h WitnessedHead) {
+	v.headHashes[h.HeadHex] = true
+	if at, ok := v.headFirstAt[h.HeadHex]; !ok || h.At.Before(at) {
+		v.headFirstAt[h.HeadHex] = h.At
+	}
+	if h.At.After(v.newestHeadAt) {
+		v.newestHeadAt = h.At
+	}
 }
 
 func orNone(s string) string {
@@ -342,11 +516,24 @@ func (v *nodeVerifier) feed(ev Event, where string) bool {
 		v.rep.EvidenceTo = &t
 	}
 	v.rep.RecordsChecked++
+	switch {
+	case ev.Kind == KindRetentionRedacted:
+		// A stub's event_hash cannot be recomputed: whoever wrote the stub
+		// chose it, so it can rejoin any records before it to the real
+		// chain after it. Like a gap, it ends the stretch: a head after it
+		// vouches for nothing before it, and a head that names it vouches
+		// for nothing at all (#2649 review, probes D and D2).
+		v.stretchFrom = v.rep.RecordsChecked + 1
+	case v.headHashes[ev.EventHash]:
+		v.rep.vouch(v.stretchFrom, v.rep.RecordsChecked)
+	}
+	headAt, isHead := v.headFirstAt[ev.EventHash]
+	v.stubs.see(&v.rep, v.in.Since, ev, v.rep.RecordsChecked, headAt, isHead)
 	v.match(ev.EventHash)
 	v.imports.add(v, ev, where)
 	v.expected.see(ev)
 	if v.onRecord != nil {
-		v.onRecord(ev)
+		v.onRecord(ev, v.rep.RecordsChecked)
 	}
 	return true
 }
@@ -485,6 +672,7 @@ func (v *nodeVerifier) walkDay(ctx context.Context, day string) error {
 				}
 				v.imports.reset(v, "the export has a gap there")
 				v.chain = ResumeChainVerifier(r.firstPrev, false)
+				v.stretchFrom = v.rep.RecordsChecked + 1
 				next = r
 			}
 		}
@@ -864,13 +1052,31 @@ func (v *nodeVerifier) finish() {
 			v.fail("witnessed head %s is not in the evidence, which runs to %s: a forged head, or records missing from the export and the local log", headLabel(h), v.evidenceEnd.UTC().Format(time.RFC3339))
 		}
 	}
+	if !v.in.NoWitness {
+		v.rep.RecordsAfterNewestHead = v.rep.RecordsChecked - v.rep.newestVouched()
+		// A running node ships a new head within one witness interval of
+		// a record, so records after its newest head soon have one. A node
+		// with no new head for MaxLag stopped: records after its last head
+		// link to it, but anyone who can write the export could have added
+		// them.
+		if v.rep.RecordsAfterNewestHead > 0 && (v.newestHeadAt.IsZero() || v.in.Now.Sub(v.newestHeadAt) > v.in.MaxLag) {
+			v.rep.AfterNewestHeadStale = true
+		}
+		// No head comes after the stubs still waiting, so nothing puts
+		// them before the window.
+		v.stubs.decide(&v.rep, true)
+	}
+	if n := v.rep.StubsInWindow; n > 0 {
+		st := v.rep.Stubs[0]
+		v.warn("%d record(s) in the window were cut to retention stubs (the first is %s at place %d): what they said is gone, and a search cannot show it", n, st.EventID, st.Place)
+	}
 	switch {
 	case v.rep.problems > 0:
 		v.rep.Result = ResultFail
 		if extra := v.rep.problems - len(v.rep.Problems); extra > 0 {
 			v.rep.Problems = append(v.rep.Problems, fmt.Sprintf("... and %d more problems", extra))
 		}
-	case hasStale(v.rep.Pending):
+	case hasStale(v.rep.Pending), v.rep.AfterNewestHeadStale:
 		v.rep.Result = ResultIncomplete
 	default:
 		v.rep.Result = ResultPass

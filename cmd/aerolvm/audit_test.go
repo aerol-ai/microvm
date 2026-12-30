@@ -32,10 +32,20 @@ type auditBatch struct {
 }
 
 func newAuditNode(id string, start time.Time, n int) *auditNode {
+	return newAuditNodeWith(id, start, n, nil)
+}
+
+// newAuditNodeWith is newAuditNode with recs as its records from the
+// tenth on, each at its place in the ten-minute steps.
+func newAuditNodeWith(id string, start time.Time, n int, recs []auditlog.Event) *auditNode {
 	node := &auditNode{id: id}
 	prev := auditlog.GenesisPrevHash
 	for i := 0; i < n; i++ {
-		ev := auditlog.Event{Time: start.Add(time.Duration(i) * 10 * time.Minute), EventID: fmt.Sprintf("%s-%d", id, i), NodeID: id, SandboxID: "sb", Result: "success"}
+		ev := auditlog.Event{SandboxID: "sb", Result: "success"}
+		if k := i - 10; k >= 0 && k < len(recs) {
+			ev = recs[k]
+		}
+		ev.Time, ev.EventID, ev.NodeID = start.Add(time.Duration(i)*10*time.Minute), fmt.Sprintf("%s-%d", id, i), id
 		auditlog.LinkEvent(prev, &ev)
 		prev = ev.EventHash
 		node.evs = append(node.evs, ev)
