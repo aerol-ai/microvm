@@ -2613,7 +2613,8 @@ Resources:
                 # Service a port on every machine (a NodePort for 443 and 2220,
                 # and one for its health check): the load balancer never uses
                 # them, and they are open only inside the cluster's security
-                # group, on machines with no public address.
+                # group, on machines with no public address. Turning them off
+                # needs a field in the AerolCluster API (issue #2684).
                 STEP="writing the chart values of the cell's edge"
                 local q_domain q_acme
                 q_domain="$(yaml_str "$DOMAIN")"
