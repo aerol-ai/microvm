@@ -1757,6 +1757,17 @@ For a job with `"reused_id": true`:
    machine's, which it got after it joined. The cluster refuses an
    attestation while gossip shows the ID alive, so attest while the new
    machine is down, or before it joins.
+   This time rule has two limits:
+   - It holds only while the job shows `"reused_id": true`. That is
+     about 90 days after the delete, until the old machine's
+     certificates expire. After that, an attestation covers every copy
+     sent before the time you attest, the new machine's too.
+   - It holds only once every server runs a release with this rule
+     (see the release notes). `aerolvm get nodes` shows what each node
+     runs. A server on an older release that takes the attestation, with
+     a leader on an older release, records the time you attest at.
+   A server that has just restarted answers 503 until its copy of the
+   cluster's records has caught up. Retry after a second.
 3. An uncordon of the new machine also withdraws the job. Inside the
    15 minutes, the next report that owes the ID opens it again.
 
