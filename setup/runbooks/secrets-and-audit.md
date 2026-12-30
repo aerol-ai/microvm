@@ -661,11 +661,12 @@ against the witness:
   comes right before the stub, a witnessed head (of any age) must name that
   record. A head that names the stub itself does not count. A pin does
   not name a record either: it fixes a move's content, not its links. One
-  case differs. A move's oldest stub follows the move's handoff, and no
-  head names that, because the move is written in one batch. When the
-  move's pin proves it (see the next bullet), a head must name the record
-  right before the move's header instead. The pin fixes the header and
-  the handoff in between. Without such a head, the records before the stub, back to the last record a head
+  case differs. A move is written in one batch, so no head names the
+  records inside it, such as the handoff that the move's oldest stub
+  follows. When the move's pin proves it (see the next bullet), a head
+  must name the record right before the move's header instead. The pin
+  fixes every record the move carries, an earlier move it carried
+  included. Without such a head, the records before the stub, back to the last record a head
   vouches for, could have been written in place of the real ones, and the
   stub joins them back to the real chain. The report says
   `follow a whole record no witnessed head names`, and

@@ -341,6 +341,7 @@ func TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader(t *testing.T) {
 		twice  bool // a copy of the move after b-2, which a head names
 		later  bool // after b-2, e-0 and a stub of e-1 with no head on e-0
 		noX    bool // no head names own-1
+		stubX  bool // own-1 is a stub; heads name it and own-0
 	}
 	build := func(s shape) (chain []Event, heads []WitnessedHead) {
 		move := frameFor("node-b", "node-a", handoff, carried)
@@ -377,6 +378,10 @@ func TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader(t *testing.T) {
 		if !s.noX {
 			heads = append([]WitnessedHead{headOn(chain[1], chain[1].Time.Add(20*time.Second))}, heads...)
 		}
+		if s.stubX {
+			chain[1] = stubAt(chain[1], chain[1].Time)
+			heads = append([]WitnessedHead{headOn(chain[0], chain[0].Time.Add(20*time.Second))}, heads...)
+		}
 		heads = append(heads, WitnessedHead{HeadHex: chain[len(chain)-1].EventHash, At: now.Add(-time.Minute), Ref: "fresh head"})
 		return chain, heads
 	}
@@ -401,6 +406,10 @@ func TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader(t *testing.T) {
 		{name: "one stub, not pinned", shape: shape{one: true}, pins: &fakePins{}, unproven: []int64{5}, marked: []int64{3, 4}},
 		{name: "no head names the record before the header", shape: shape{noX: true}, pins: pinned(),
 			unproven: []int64{5}, marked: []int64{1, 2, 3, 4}},
+		// A head names own-1, but own-1 is a stub: its writer chose that
+		// hash, so it fixes nothing before the header.
+		{name: "the record before the header is a stub a head names", shape: shape{stubX: true}, pins: pinned(),
+			unproven: []int64{5}, marked: []int64{3, 4}, clean: []int64{1}},
 		// Whoever writes the export puts forged records, then a copy of a
 		// pinned move's header and handoff, in front of its first stub.
 		{name: "forged records and a copied header and handoff in front", shape: shape{forged: true}, pins: pinned(),
@@ -454,6 +463,100 @@ func TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader(t *testing.T) {
 			}
 			if tc.warn != "" && !strings.Contains(strings.Join(rep.Warnings, "\n"), tc.warn) {
 				t.Errorf("no warning says %q: %q", tc.warn, rep.Warnings)
+			}
+		})
+	}
+	testNestedPinnedMove(t, now)
+}
+
+// testNestedPinnedMove: two moves, A to B, then B to C, verified on C.
+// Retention cut A's two oldest records, inside B's frame of A, so the
+// record before the first stub is A's handoff. No head on C can name it,
+// nor B's header before it. C's pin fixes both, when C's header follows a
+// record a head names (#2685 review r2, P2-1).
+func testNestedPinnedMove(t *testing.T, now time.Time) {
+	start := now.Add(-40 * 24 * time.Hour)
+	var times []time.Time
+	for s := 1; s <= 3; s++ {
+		times = append(times, start.Add(time.Duration(s)*time.Second))
+	}
+	carriedA, handoffA := carryAt("node-a", "node-b", GenesisPrevHash, times, "a", start.Add(time.Hour), 30)
+	bFrame := relink(GenesisPrevHash, frameFor("node-b", "node-a", handoffA, carriedA))
+	boot := Event{Time: start.Add(90 * time.Minute), EventID: "b-boot", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-b", Actor: "node-b",
+		Kind: "guest_attestation", Result: "success", Reason: "verified"}
+	LinkEvent(bFrame[len(bFrame)-1].EventHash, &boot)
+	carriedB := append(bFrame, boot)
+	h := Handoff{Target: "node-c", Records: len(carriedB), Digest: CarryDigest(CarriedHashes(carriedB)), RetentionDays: 30}
+	handoffB := Event{Time: start.Add(2 * time.Hour), EventID: "b-handoff", SandboxID: "sb", IncarnationID: "inc", NodeID: "node-b", Actor: "node-b",
+		Kind: KindAuditHandoff, Result: "success", Reason: ReasonMove, Ref: h.Ref()}
+	LinkEvent(boot.EventHash, &handoffB)
+	// Places: 1-2 own, 3 C's header, 4 B's handoff, 5 B's header, 6 A's
+	// handoff, 7-9 a-att-0..2, 10 b-boot, 11-13 d, 14 c-0.
+	evs := chainFrom(GenesisPrevHash, 2, start.Add(30*time.Minute), time.Minute, "own")
+	evs = append(evs, frameFor("node-c", "node-b", handoffB, carriedB)...)
+	evs = append(evs, chainFrom(GenesisPrevHash, 3, start.Add(3*time.Hour), time.Minute, "d")...)
+	evs = append(evs, chainFrom(GenesisPrevHash, 1, now.Add(-2*time.Minute), time.Minute, "c")...)
+	chain := relink(GenesisPrevHash, evs)
+	for _, i := range []int{6, 7} {
+		chain[i] = stubAt(chain[i], chain[i].Time)
+	}
+	pins := func(nodes ...string) PinLookup {
+		p := &fakePins{heads: map[string]map[string]time.Time{}}
+		for _, n := range nodes {
+			switch n {
+			case "node-a":
+				p.heads[n] = map[string]time.Time{handoffA.EventHash: handoffA.Time.Add(time.Second)}
+				p.noted(handoffA, "node-b", len(carriedA))
+			case "node-b":
+				p.heads[n] = map[string]time.Time{handoffB.EventHash: handoffB.Time.Add(time.Second)}
+				p.noted(handoffB, "node-c", len(carriedB))
+			}
+		}
+		return p
+	}
+	for _, tc := range []struct {
+		name     string
+		pins     PinLookup
+		noX      bool
+		unproven []int64
+	}{
+		{name: "nested: both moves pinned", pins: pins("node-a", "node-b")},
+		// A's pin proves the stubs of B's frame of A, but not that C's
+		// header follows the real records: that takes C's pin.
+		{name: "nested: only the earlier move pinned", pins: pins("node-a"), unproven: []int64{7}},
+		{name: "nested: no head names the record before C's header", pins: pins("node-a", "node-b"), noX: true, unproven: []int64{7}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			heads := []WitnessedHead{
+				{HeadHex: chain[12].EventHash, At: start.Add(4 * time.Hour), Ref: "old head"},
+				{HeadHex: chain[len(chain)-1].EventHash, At: now.Add(-time.Minute), Ref: "fresh head"},
+			}
+			if !tc.noX {
+				heads = append([]WitnessedHead{headOn(chain[1], chain[1].Time.Add(20*time.Second))}, heads...)
+			}
+			rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-c", Since: start.Add(-24 * time.Hour), Now: now, MaxLag: time.Hour,
+				Local: bytes.NewReader(ndjson(chain)), Heads: heads, Pins: tc.pins, Retention: 30 * 24 * time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []int64
+			for _, st := range rep.UnprovenStubList {
+				got = append(got, st.Place)
+			}
+			want := ResultPass
+			if len(tc.unproven) > 0 {
+				want = ResultIncomplete
+			}
+			if rep.Result != want || !slices.Equal(got, tc.unproven) || rep.StubsAfterUnnamed != int64(len(tc.unproven)) {
+				t.Fatalf("result %s with unproven stubs at %v (%d after an unnamed record), want %s with %v; imports %+v; problems %q warnings %q",
+					rep.Result, got, rep.StubsAfterUnnamed, want, tc.unproven, rep.Imports, rep.Problems, rep.Warnings)
+			}
+			if len(tc.unproven) == 0 {
+				for place := int64(1); place <= int64(len(chain)); place++ {
+					if rep.Unchecked(place) {
+						t.Errorf("place %d is marked unchecked", place)
+					}
+				}
 			}
 		})
 	}

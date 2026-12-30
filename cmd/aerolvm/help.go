@@ -844,8 +844,8 @@ Results, per node and overall (the worst wins):
               before now minus --retention names it or a record after it
               with only whole records between, and no pinned move holds
               it with a later stub of the same move; or no witnessed head
-              names the whole record right before it (for a pinned
-              move's oldest stub, the record right before the move's
+              names the whole record right before it (for a record in
+              a pinned move, the record right before the move's
               header) (exit 3)
 
 Flags:

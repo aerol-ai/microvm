@@ -508,8 +508,6 @@ func orDash(s string) string {
 	return s
 }
 
-// printAuditSearchSummary ends a text search with the count and each
-// node's verdict, in the same words `audit verify` uses.
 // markUnchecked marks the node's matches that sit before a retention stub
 // that follows a record no witnessed head names. A record is printed
 // before the walk reaches that stub, so in text mode a note after the
@@ -540,6 +538,8 @@ func markUnchecked(out io.Writer, report *auditSearchReport, nodeID string, rep 
 		nodeID, n, strings.Join(names, ", "))
 }
 
+// printAuditSearchSummary ends a text search with the count and each
+// node's verdict, in the same words `audit verify` uses.
 func printAuditSearchSummary(w io.Writer, r auditSearchReport, limit int) {
 	shown := r.Matched
 	if limit > 0 && shown > limit {

@@ -660,8 +660,8 @@ As soon as the restored cell has a leader:
    retention period. A move's pin proves its stubs but its last, and only
    when the pin's note names this server, the record count and the
    sandbox. A stub is also unproven when a whole record comes right
-   before it and no witnessed head names that record (for a pinned
-   move's oldest stub, the record right before the move's header): the
+   before it and no witnessed head names that record (for a record
+   in a pinned move, the record right before the move's header): the
    records before it may have been written in place of the real ones.
    `aerolvm audit search --witness` marks them `unchecked`.
 
