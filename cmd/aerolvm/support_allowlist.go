@@ -446,8 +446,9 @@ var supportEventReasons = supportWords(
 	"DataRingReplaced", "DataRingRewrapFailed", "DataRingRewrapStarted", "DataRingRewrapped",
 	"DataRingRotated", "SecretNotOurs", "GatewayLeaving",
 	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "OperatorVersionNotReported", "PodEnded",
-	// A shared-ring record taken from the server pods (shared_ring.go).
-	"SharedRingFromPods",
+	// A shared-ring or control ring record taken from the server pods
+	// (shared_ring.go, control_ring.go).
+	"SharedRingFromPods", "ControlRingFromPods",
 	// The chart's CRD upgrade hook (aerolvm-operator --apply-crds): it kept a
 	// CRD from a newer release.
 	"CRDKept",
