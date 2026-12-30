@@ -96,7 +96,7 @@ func TestWallRecordsIntoTheService(t *testing.T) {
 		t.Fatalf("the move route's gate = %+v", gate)
 	}
 	gate.recordCommand(httptest.NewRequest(http.MethodPost, "/v1/cluster/nodes/w-1/move", nil), "POST /v1/cluster/nodes/{id}/move", true)
-	if recs, err := st.PendingCellCommands(context.Background(), time.Now().Add(time.Hour), 10); err != nil || len(recs) != 1 {
+	if recs, err := st.PendingCellCommands(context.Background(), time.Now().Add(time.Hour), 0, 10); err != nil || len(recs) != 1 {
 		t.Fatalf("records = %+v, %v", recs, err)
 	}
 	for pattern, h := range registeredRoutes(t, NewServer(discardLogger(), nil, nil, nil, cfg, "pat-token", nil)) {
