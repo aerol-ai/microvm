@@ -367,6 +367,10 @@ func TestPruneBuildCacheIsNoopWhenUnderLimit(t *testing.T) {
 // NAME, which meant every scenario except one literally called
 // "cluster-hetero" silently skipped them.
 func TestAllowDisruptiveIsDrivenByCapsNotName(t *testing.T) {
+	// allow_disruptive_for reads the caps file with yq. Without it the
+	// function prints 0 for every caps case, which would read as a wrong
+	// answer here rather than a missing tool (seen on the test box).
+	needTools(t, "yq")
 	run := func(t *testing.T, caps string, env map[string]string, noDisruptive bool) string {
 		t.Helper()
 		dir := t.TempDir()

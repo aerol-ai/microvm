@@ -2425,6 +2425,32 @@ bucket gets only a few writes a day.
    `AssumeRoleWithWebIdentity` calls on the sandboxes' roles while the
    bucket held another JWKS.
 
+### Identity auto-promote held
+
+`SandboxdIdentityAutoPromoteHeld`: a signer gateway of a remote cell has
+waited 15 minutes to make its next cloud identity key active, because
+the JWKS in the S3 issuer bucket does not list that key yet. The
+gateways make a next key active on their own after a ring promote or a
+restored Secret, once the key's lead (15 minutes by default) has passed:
+the old key may be one the earlier ring key could open. AWS STS reads
+the keys only in the bucket, so a key that signed before the bucket
+held it would fail every token. So the gateway waits, and the old key
+signs on. Sandboxes keep working, but the old key is not replaced yet.
+
+The gateway's log says `identity: the next key's promote waits until the
+issuer bucket's JWKS lists it`, with the key id, once when the wait
+starts, and `no longer waits` once when it ends.
+
+1. Find why the gateways cannot write the bucket. Their log says
+   `identity issuer: could not write the issuer's documents to the bucket`
+   with S3's answer. The usual causes are the writer role (its trust or
+   its policy), the bucket policy, or S3 Block Public Access.
+2. Fix it. The gateways write the JWKS within 30 seconds, and the next
+   pass makes the key active. The alert clears then.
+3. If the old key must stop signing at once, and the bucket cannot be
+   written soon, treat it as a key leak: see
+   [Turning access off](https://microvm.aerol.ai/sandbox-cloud-identity/#turning-access-off).
+
 ### Token record refused
 
 `SandboxdTokenRecordRefused`: a gateway or worker of a remote cell refused

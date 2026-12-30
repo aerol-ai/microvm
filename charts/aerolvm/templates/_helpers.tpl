@@ -888,3 +888,55 @@ folder mount when the gateways write a new root, and never a subPath. */ -}}
     name: {{ include "aerolvm.gatewayRootConfigMap" . }}
 {{- end }}
 {{- end -}}
+
+{{- /* The operator's shape (cluster.operator.enabled and scope; #1900,
+Phase 6 item 6). A key the values lack counts as its default, so a `helm
+upgrade --reuse-values` from a release before these keys keeps its operator
+as it was. */ -}}
+{{- define "aerolvm.operatorEnabled" -}}
+{{- $op := .Values.cluster.operator | default dict -}}
+{{- if or (not (hasKey $op "enabled")) $op.enabled }}true{{ end -}}
+{{- end -}}
+
+{{- /* "namespace" (the operator runs this release's cell) or "cluster" (one
+shared operator for every trial cell in the Kubernetes cluster, and no cell
+here). */ -}}
+{{- define "aerolvm.operatorScope" -}}
+{{- $scope := toString ((.Values.cluster.operator | default dict).scope | default "namespace") -}}
+{{- if not (has $scope (list "namespace" "cluster")) -}}
+{{- fail (printf "cluster.operator.scope is namespace or cluster, got %q" $scope) -}}
+{{- end -}}
+{{- $scope -}}
+{{- end -}}
+
+{{- /* sharedOperator: this release is a shared operator (scope cluster). */ -}}
+{{- define "aerolvm.sharedOperator" -}}
+{{- if and (eq .Values.mode "cluster") (eq (include "aerolvm.operatorScope" .) "cluster") }}true{{ end -}}
+{{- end -}}
+
+{{- /* The label that marks a trial cell's namespace for a shared operator's
+webhooks. The script that makes the namespace sets it. */ -}}
+{{- define "aerolvm.trialCellLabel" -}}aerolvm.io/trial-cell{{- end -}}
+
+{{- /* hostedCell: a cell of a Kubernetes cluster that a shared operator
+serves (cluster.operator.sharedNamespace set). The shared operator runs it
+(enabled false), or, after trial to paid, an operator of its own. Every
+such cell is a release of the same name (cellRelease), so nothing it
+renders may be outside its namespace under a name another cell would use.
+It is control-only: its workers are in the customer's cell, so it has no
+worker namespace here. */ -}}
+{{- define "aerolvm.hostedCell" -}}
+{{- if and (eq .Values.mode "cluster") (not (include "aerolvm.sharedOperator" .)) (.Values.cluster.operator | default dict).sharedNamespace }}true{{ end -}}
+{{- end -}}
+
+{{- /* outsideName: the name of an object outside the release namespace
+(cluster-scoped, or in default), from (list $ name). A hosted cell adds
+its namespace, which is unique; any other install keeps name. */ -}}
+{{- define "aerolvm.outsideName" -}}
+{{- $root := index . 0 -}}
+{{- if include "aerolvm.hostedCell" $root -}}
+{{- printf "%s-%s" (index . 1) $root.Release.Namespace -}}
+{{- else -}}
+{{- index . 1 -}}
+{{- end -}}
+{{- end -}}

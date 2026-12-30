@@ -307,3 +307,22 @@ func TestNextLoginNoRecordedDomain(t *testing.T) {
 		}
 	}
 }
+
+// The enrollment role counts only on a token: an Access with the role but
+// another kind of principal, such as the admin token's own, is refused.
+// The server never builds one today; this keeps the check from trusting
+// the role alone if one ever does.
+func TestEnrollmentOnlyNeedsAToken(t *testing.T) {
+	a := controlplane.Access{Fleet: true, Role: controlplane.RoleEnrollment,
+		Principal: controlplane.Principal{Kind: controlplane.PrincipalOperator, ID: "operator"}}
+	rr := httptest.NewRecorder()
+	if enrollmentOnly(rr, nlReq(http.MethodGet, edgedns.NextLoginPath, "", &a)) {
+		t.Fatal("an operator principal with the enrollment role passed")
+	}
+	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), edgedns.ErrCodeNotEnrollment) {
+		t.Fatalf("got %d %s, want 403 %s", rr.Code, rr.Body.String(), edgedns.ErrCodeNotEnrollment)
+	}
+	if !enrollmentOnly(httptest.NewRecorder(), nlReq(http.MethodGet, edgedns.NextLoginPath, "", edgeEnrollment())) {
+		t.Fatal("the enrollment credential itself was refused")
+	}
+}
