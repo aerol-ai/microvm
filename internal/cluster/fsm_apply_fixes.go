@@ -23,7 +23,14 @@ import "reflect"
 // The drain obligation of a deleted node (storage_obligations.go) stays
 // in both join cases. It is the old machine's storage, which still owes
 // a wipe until an operator attests it; the new machine on the same ID does
-// not change that.
+// not change that. A debt that an owner reports only after a fresh join
+// still opens the job (reportOpensJobOfReusedIDLocked): the delete's
+// reseal makes the debt, and the owner's report can land up to
+// obligationReportInterval later, after the new machine took the cordon
+// away. After the prune nothing in the FSM recalls the delete (its
+// tombstones go at the same time), so a debt first reported later than
+// every old cert's life opens no job; the drain's own job, and one a
+// report opened in that life, stay.
 //
 // Replay safety: each fix reads the active version (activeFVValue), which
 // is replicated state at the entry's index (opSetActiveVersion), so every
@@ -61,4 +68,24 @@ func (f *placementFSM) clearDrainMarkOfGoneNodeLocked(nodeID string) {
 	if f.applyFixesOn() {
 		delete(f.drainedNodes, nodeID)
 	}
+}
+
+// reportOpensJobOfReusedIDLocked reports whether an owner's debt to
+// nodeID opens a storage job though the ID is not cordoned: a fresh join
+// replaced the ID's deny, which writes the delete's by-identity tombstone
+// (tombstoneNodeCertsLocked) and, from applyFixesFSMOpsVersion, drops the
+// cordon. Before this version the cordon stayed, so the drained check
+// alone opened the job. The tombstone lives until every old cert has
+// expired, as the deny did.
+//
+// A report does not say which machine a debt is to. While the tombstone
+// stands, a debt to the new machine opens a job too; that costs an
+// operator an uncordon, where a missed one leaves the old disk unwiped
+// with no record. The caller holds f.mu.
+func (f *placementFSM) reportOpensJobOfReusedIDLocked(nodeID string) bool {
+	if !f.applyFixesOn() {
+		return false
+	}
+	_, reused := f.revokedKeys[nodeCertsTombstoneKey(nodeID)]
+	return reused
 }

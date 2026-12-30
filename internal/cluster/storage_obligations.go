@@ -230,7 +230,9 @@ func (f *placementFSM) closeObligationLocked(nodeID string) {
 // one. A report whose Seq is not newer is ignored — that is the whole
 // retry/reordering guarantee. A report naming a drained node that has no job
 // yet opens one: the debt was created after the drain (e.g. by the reseal it
-// triggered) and must still be visible.
+// triggered) and must still be visible. So does one naming a deleted ID that
+// a new machine already joined as, which took the cordon away
+// (reportOpensJobOfReusedIDLocked).
 func (f *placementFSM) applyObligationReportsLocked(reports []StorageObligationReport, stamp int64) {
 	if f.obligationReports == nil {
 		f.obligationReports = make(map[string]StorageObligationReport)
@@ -248,7 +250,7 @@ func (f *placementFSM) applyObligationReportsLocked(reports []StorageObligationR
 		r.ReceivedUnixNano = stamp
 		f.obligationReports[reporter] = r
 		for nodeID := range r.Owed {
-			if !f.drainedNodes[nodeID] {
+			if !f.drainedNodes[nodeID] && !f.reportOpensJobOfReusedIDLocked(nodeID) {
 				continue
 			}
 			if _, open := f.storageObligations[nodeID]; open {

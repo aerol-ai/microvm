@@ -3,6 +3,7 @@ package cluster
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"reflect"
 	"testing"
@@ -65,6 +66,11 @@ func TestDeletedNodesLoseTheirCordon(t *testing.T) {
 			if got := f.isNodeDrained("wkr-del"); got != tc.want["wkr-del"] {
 				t.Fatalf("wkr-del drained after its fresh join = %v, want %v", got, tc.want["wkr-del"])
 			}
+			// The fresh join's prune runs before every cert of wkr-plain
+			// expired: its deny and its cordon stay until a later join.
+			if !f.isNodeDenied("wkr-plain") || !f.isNodeDrained("wkr-plain") {
+				t.Fatalf("wkr-plain after wkr-del's fresh join: denied %v, drained %v; want both", f.isNodeDenied("wkr-plain"), f.isNodeDrained("wkr-plain"))
+			}
 			applyDenyLogAt(t, f, uint64(len(log)), log[len(log)-1])
 			if f.isNodeDenied("wkr-plain") {
 				t.Fatal("the join past wkr-plain's certs kept its deny")
@@ -77,6 +83,158 @@ func TestDeletedNodesLoseTheirCordon(t *testing.T) {
 			f.mu.RUnlock()
 			if !open {
 				t.Fatal("the fresh join closed the old machine's storage job")
+			}
+		})
+	}
+}
+
+// An admit that replaces no deny keeps the ID's cordon, on both sides of
+// the gate (#2683 review P3-2): only a delete's cordon goes with its deny.
+// "pre-cordon": an operator cordons an ID before its first join. "new
+// token": a node admitted once joins again with its own key under a
+// second token. "rejoin": a restart's rejoin with its own key.
+func TestAdmitWithNoDenyKeepsTheCordon(t *testing.T) {
+	const stamp = int64(10_000_000_000)
+	_, tok1 := testJoinToken(t, JoinRoleWorker, stamp, 0, true)
+	_, tok2 := testJoinToken(t, JoinRoleWorker, stamp, 0, true)
+	for _, fv := range []int{applyFixesFSMOpsVersion - 1, applyFixesFSMOpsVersion} {
+		for _, tc := range []struct {
+			name string
+			tail []command
+		}{
+			{"pre-cordon", []command{
+				drainCmd("wkr-p", true, false, stamp+1),
+				admitCmd(tok1.ID, "wkr-p", JoinRoleWorker, testKey("p"), stamp+2),
+			}},
+			{"new token", []command{
+				admitCmd(tok1.ID, "wkr-p", JoinRoleWorker, testKey("p"), stamp+1),
+				drainCmd("wkr-p", true, false, stamp+2),
+				admitCmd(tok2.ID, "wkr-p", JoinRoleWorker, testKey("p"), stamp+3),
+			}},
+			{"rejoin", []command{
+				admitCmd(tok1.ID, "wkr-p", JoinRoleWorker, testKey("p"), stamp+1),
+				drainCmd("wkr-p", true, false, stamp+2),
+				admitCmd(tok1.ID, "wkr-p", JoinRoleWorker, testKey("p"), stamp+3),
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s at %d", tc.name, fv), func(t *testing.T) {
+				log := append([]command{activeCmd(fv, 0, "v0.8.0", stamp), putTokenCmd(tok1, stamp), putTokenCmd(tok2, stamp)}, tc.tail...)
+				f := newPlacementFSM()
+				for i, cmd := range log {
+					res := applyDenyLogAt(t, f, uint64(i+1), cmd)
+					if err, bad := res.(error); bad {
+						t.Fatalf("entry %d: %v", i, err)
+					}
+					if r, ok := res.(JoinAdmitResult); ok && r.ReplacedDeny {
+						t.Fatalf("entry %d replaced a deny that was never written", i)
+					}
+				}
+				if !f.isNodeDrained("wkr-p") {
+					t.Fatal("an admit that replaced no deny dropped the cordon")
+				}
+			})
+		}
+	}
+}
+
+// A debt an owner reports only after a fresh join of a deleted ID, which
+// at the gate took the cordon away, still opens the old machine's storage
+// job (#2683 review P3-1). Below the gate the cordon stays, and opens it
+// as before. With an uncordon of the new machine before the report, the
+// old version opens no job, and an entry applied below the gate must
+// replay that way; at the gate the job opens. A debt to a node that was
+// never deleted and is not cordoned opens none.
+func TestLateReportAfterAFreshJoinOpensTheJob(t *testing.T) {
+	for _, fv := range []int{applyFixesFSMOpsVersion - 1, applyFixesFSMOpsVersion} {
+		for _, uncordon := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%d uncordon %v", fv, uncordon), func(t *testing.T) {
+				f := newPlacementFSM()
+				for i, cmd := range lateReportLog(t, fv, uncordon) {
+					applyDenyLogAt(t, f, uint64(i+1), cmd)
+				}
+				if got := f.isNodeDrained("wkr-x"); got != (fv < applyFixesFSMOpsVersion && !uncordon) {
+					t.Fatalf("wkr-x drained after its fresh join = %v", got)
+				}
+				f.mu.RLock()
+				_, open := f.storageObligations["wkr-x"]
+				_, live := f.storageObligations["wkr-live"]
+				f.mu.RUnlock()
+				if want := fv >= applyFixesFSMOpsVersion || !uncordon; open != want || live {
+					t.Fatalf("jobs: wkr-x %v, wkr-live %v; want wkr-x %v and no wkr-live", open, live, want)
+				}
+			})
+		}
+	}
+}
+
+// lateReportLog: the active version at fv, a node deleted (deny, then the
+// cordon) and joined again by a new machine, an uncordon of it when asked,
+// then an owner's report that owes the old one 3 deletes and a live node 1.
+func lateReportLog(t *testing.T, fv int, uncordon bool) []command {
+	const stamp = int64(10_000_000_000)
+	_, tok := testJoinToken(t, JoinRoleWorker, stamp, 0, true)
+	log := []command{
+		activeCmd(fv, 0, "v0.8.0", stamp),
+		putTokenCmd(tok, stamp),
+		admitCmd(tok.ID, "wkr-x", JoinRoleWorker, testKey("old"), stamp),
+		admitCmd(tok.ID, "wkr-live", JoinRoleWorker, testKey("live"), stamp),
+		denyCmd("wkr-x", stamp+1),
+		drainCmd("wkr-x", true, false, stamp+1),
+		admitCmd(tok.ID, "wkr-x", JoinRoleWorker, testKey("new"), stamp+2),
+	}
+	if uncordon {
+		log = append(log, drainCmd("wkr-x", false, false, stamp+2))
+	}
+	return append(log, command{Op: opReportStorageObligations, StampUnixNano: stamp + 3, ObligationReports: []StorageObligationReport{
+		{Reporter: "w1", Seq: 1, Owed: map[string]int{"wkr-x": 3, "wkr-live": 1}},
+	}})
+}
+
+// Replay safety of the late report's job: a snapshot taken anywhere in
+// the log, then the rest of it, opens the same jobs as applying it all,
+// on both sides of the gate.
+func TestLateReportAfterAFreshJoinReplay(t *testing.T) {
+	for _, fv := range []int{applyFixesFSMOpsVersion - 1, applyFixesFSMOpsVersion} {
+		t.Run(fmt.Sprint(fv), func(t *testing.T) {
+			log := lateReportLog(t, fv, true)
+			view := func(f *placementFSM) any {
+				jobs := map[string]bool{}
+				f.mu.RLock()
+				for id := range f.storageObligations {
+					jobs[id] = true
+				}
+				f.mu.RUnlock()
+				return []any{jobs, f.drainedNodesSnapshot(), f.activeFVValue()}
+			}
+			full := newPlacementFSM()
+			for i, cmd := range log {
+				applyDenyLogAt(t, full, uint64(i+1), cmd)
+			}
+			want := view(full)
+			for cut := 1; cut < len(log); cut++ {
+				prefix := newPlacementFSM()
+				for i := 0; i < cut; i++ {
+					applyDenyLogAt(t, prefix, uint64(i+1), log[i])
+				}
+				snap, err := prefix.Snapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				sink := &memSnapshotSink{}
+				if err := snap.Persist(sink); err != nil {
+					t.Fatal(err)
+				}
+				snap.Release()
+				resumed := newPlacementFSM()
+				if err := resumed.Restore(io.NopCloser(bytes.NewReader(sink.Bytes()))); err != nil {
+					t.Fatal(err)
+				}
+				for i := cut; i < len(log); i++ {
+					applyDenyLogAt(t, resumed, uint64(i+1), log[i])
+				}
+				if got := view(resumed); !reflect.DeepEqual(got, want) {
+					t.Fatalf("cut at %d: resumed %+v, want %+v", cut, got, want)
+				}
 			}
 		})
 	}
