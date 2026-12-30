@@ -52,6 +52,14 @@ rules:
   verbs:
   - create
 - apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - create
+  - get
+  - update
+- apiGroups:
   - aerolvm.io
   resources:
   - aerolclusters

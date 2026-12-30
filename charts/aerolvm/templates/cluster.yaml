@@ -76,6 +76,25 @@ would crash-loop; the operator checks the keys themselves. */}}
 {{- fail "cluster.orchestrator.controlOnly.fleet needs ticketKey: with no key, no ticket can be checked" }}
 {{- end }}
 {{- end }}
+{{- /* The servers' key store for the control ring (#2660). Set with
+either of its two settings, so one alone is refused, not dropped. */}}
+{{- $keyStore := .Values.cluster.orchestrator.controlOnly.keyStore | default dict }}
+{{- $keyStoreSet := or $keyStore.provider $keyStore.awsKMSKeyID }}
+{{- if $keyStoreSet }}
+{{- if not $controlOnly }}
+{{- fail "cluster.orchestrator.controlOnly.keyStore is for a control-only cell: set controlOnly.enabled, or leave keyStore empty" }}
+{{- end }}
+{{- if ne (toString $keyStore.provider) "awskms" }}
+{{- fail (printf "cluster.orchestrator.controlOnly.keyStore.provider must be awskms, the only key store for now, got %q" (toString ($keyStore.provider | default ""))) }}
+{{- end }}
+{{- $keyID := toString ($keyStore.awsKMSKeyID | default "") }}
+{{- if or (gt (len $keyID) 2048) (not (regexMatch "^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:(key|alias)/[^[:space:]]+$" $keyID)) }}
+{{- fail (printf "cluster.orchestrator.controlOnly.keyStore.awsKMSKeyID must be the key's ARN or an alias ARN (arn:aws:kms:<region>:<account>:key/<id> or :alias/<name>), got %q: the servers call KMS in its region" $keyID) }}
+{{- end }}
+{{- if not (include "aerolvm.operatorEnabled" .) }}
+{{- fail "cluster.orchestrator.controlOnly.keyStore needs an operator of the cell's own: the servers run as their own ServiceAccount, which the shared trial operator may not make or run a pod as. Hand the cell off before it first starts (Trial to paid in the Kubernetes runbook), or leave keyStore empty" }}
+{{- end }}
+{{- end }}
 {{- $sharedRing := .Values.cluster.orchestrator.controlOnly.insecureSharedRing }}
 {{- if and $sharedRing (not $controlOnly) }}
 {{- fail "cluster.orchestrator.controlOnly.insecureSharedRing is for a control-only cell: set controlOnly.enabled, or leave it false" }}
@@ -613,6 +632,23 @@ spec:
         {{- end }}
         {{- with $fleet.ticketKeyNext }}
         ticketKeyNext: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      {{- if $keyStoreSet }}
+      keyStore:
+        provider: {{ $keyStore.provider | quote }}
+        awsKMSKeyID: {{ $keyStore.awsKMSKeyID | quote }}
+        {{- /* The servers leave <release>-node, the audit store's account,
+        for this one: it gets the same annotations, as <cluster>-gateway
+        does, and the key store's own win. */}}
+        {{- $sa := ((.Values.audit | default dict).credentials | default dict).serviceAccount | default dict }}
+        {{- $ann := deepCopy ($keyStore.serviceAccountAnnotations | default dict) }}
+        {{- if $sa.create }}
+        {{- $ann = merge $ann (deepCopy ($sa.annotations | default dict)) }}
+        {{- end }}
+        {{- with $ann }}
+        serviceAccountAnnotations:
+          {{- toYaml . | nindent 10 }}
         {{- end }}
       {{- end }}
   {{- end }}

@@ -779,6 +779,12 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 		// the file.
 		env = append(env, cellLimitsEnv(c)...)
 		env = append(env, addCellLimitsFile(spec, in)...)
+		// The control ring's custody (#2660), read through the cell's
+		// record (controlRing), as the shared ring is. Setup copies these
+		// to init (setupEnv), which writes the ring wrapped on the first
+		// server; a join copies the wrapped file. Stamp gives the pod its
+		// account (useServerAccount).
+		env = append(env, controlRingEnv(controlRing(c))...)
 		setEnv(spec, AgentContainer, env)
 	case remoteOrchestrator(c) != nil && role != v1.RoleServer:
 		env := []corev1.EnvVar{

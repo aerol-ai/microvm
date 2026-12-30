@@ -267,6 +267,9 @@ func TestSharedRingStoredBeforeTheFirstNode(t *testing.T) {
 	notStarted := func(annotation bool, rec *bool) *v1.AerolCluster {
 		c := withSharedRing(controlOnlyCluster(), annotation)
 		c.Status.InsecureSharedRing = rec
+		// The control ring's record already stored: only the shared
+		// ring's moves here (TestControlRingStoredBeforeTheFirstNode).
+		c.Status.ControlRing = custodyFileRec()
 		// A spec edit the status has not seen yet: the pass that stores
 		// the record must also record that it saw it.
 		c.Generation, c.Status.ObservedGeneration = 2, 1

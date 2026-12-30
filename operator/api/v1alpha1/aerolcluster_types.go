@@ -577,6 +577,14 @@ type AerolClusterStatus struct {
 	// pod is made with the ring recorded here.
 	// +optional
 	InsecureSharedRing *bool `json:"insecureSharedRing,omitempty"`
+	// ControlRing is the custody a control-only cell's servers keep their
+	// ring in. It follows spec.orchestrator.controlOnly.keyStore until the
+	// cell starts and is kept after: a later change of the spec is
+	// refused, since the servers, restarted one at a time, would hold
+	// rings of two kinds. A server pod is made with the custody recorded
+	// here.
+	// +optional
+	ControlRing *ControlRingStatus `json:"controlRing,omitempty"`
 	// CellLimitsRoll is the last server pod the operator ended because its
 	// cell limits (orchestrator.controlOnly.trial), or its edge or fleet
 	// settings, differed from the spec. A pod made again that still

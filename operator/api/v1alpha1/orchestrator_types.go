@@ -361,6 +361,61 @@ type ControlOnlySpec struct {
 	// caps (status.cellLimitsRoll and the CellLimitsInSync condition).
 	// +optional
 	Fleet *FleetTicketSpec `json:"fleet,omitempty"`
+	// KeyStore wraps the control ring the servers hold with a key store
+	// (wrapped custody, SB_CREDENTIAL_KEY_CUSTODY=wrapped), so the ring is
+	// never a plain file on their volumes. The first server's init writes
+	// the ring wrapped, and a server join copies the wrapped file. Unset:
+	// a plain key file on each server's volume.
+	//
+	// It is fixed once the cell starts (status.controlRing): the servers
+	// would otherwise hold rings of two kinds, or under two keys, partway
+	// through a restart. A change after that is refused, with the reason
+	// ControlRingChanged, and nothing is restarted. To move a running
+	// cell, make a new one. Only ServiceAccountAnnotations may change.
+	// A shared operator (a trial cell's) refuses it: it may not make the
+	// servers' account. Hand the cell to an operator of its own first.
+	// +optional
+	KeyStore *ControlRingKeyStore `json:"keyStore,omitempty"`
+}
+
+// ControlRingKeyStore is the key store a control-only cell's servers wrap
+// their ring with. The operator gives the servers SB_SECRET_PROVIDER, the
+// key's settings and SB_CREDENTIAL_KEY_CUSTODY=wrapped, and runs them as
+// their own ServiceAccount, <cluster>-server, which nothing else uses: bind
+// the key's rights to that account alone (EKS Pod Identity, or IRSA
+// through ServiceAccountAnnotations). The account holds no Kubernetes
+// rights, and no Kubernetes API token is mounted.
+type ControlRingKeyStore struct {
+	// Provider is the key store: awskms, the only one for now.
+	// +kubebuilder:validation:Enum=awskms
+	Provider string `json:"provider"`
+	// AWSKMSKeyID is the AWS KMS key that wraps the ring, as its key ARN or
+	// alias ARN (SB_SECRET_AWS_KMS_KEY_ID). A plain value, not a Secret: it
+	// names the key and grants nothing. The servers call KMS in the ARN's
+	// region (AWS_REGION). A bare key id or alias name is refused: it names
+	// no region, and EKS Pod Identity gives the servers none.
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:(key|alias)/\S+$`
+	AWSKMSKeyID string `json:"awsKMSKeyID"`
+	// ServiceAccountAnnotations go on <cluster>-server, such as IRSA's
+	// eks.amazonaws.com/role-arn. They may change while the cell runs: a
+	// server takes its identity when its pod starts.
+	// +optional
+	ServiceAccountAnnotations map[string]string `json:"serviceAccountAnnotations,omitempty"`
+}
+
+// ControlRingStatus is status.controlRing: the custody of the ring a
+// control-only cell's servers hold. Only what the ring depends on: the
+// account's annotations are not here, and may change.
+type ControlRingStatus struct {
+	// Custody is file (a plain key file) or wrapped (by the key store
+	// below).
+	// +kubebuilder:validation:Enum=file;wrapped
+	Custody string `json:"custody"`
+	// +optional
+	Provider string `json:"provider,omitempty"`
+	// +optional
+	AWSKMSKeyID string `json:"awsKMSKeyID,omitempty"`
 }
 
 // FleetTicketSpec is a control-only cell's fleet ticket settings. The

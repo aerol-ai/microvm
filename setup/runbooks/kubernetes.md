@@ -3196,6 +3196,47 @@ happens once, on the first pass after the upgrade. Then:
 A pod the operator cannot read for an API error stops the pass, and the
 next pass tries again. No ring is recorded from part of the pods.
 
+The control ring's custody (`controlOnly.keyStore`, #2660) works the
+same way. The operator records it when the cell first starts
+(`status.controlRing`: `file`, or `wrapped` with the provider and key)
+and refuses a later change of `keyStore` with reason
+`ControlRingChanged`. Nothing is restarted. Put `keyStore` back as it
+was, or make a new AerolCluster. Only
+`keyStore.serviceAccountAnnotations` may change on a running cell. A
+started cell with no record reads it from its server pods'
+`SB_CREDENTIAL_KEY_CUSTODY`, `SB_SECRET_PROVIDER` and
+`SB_SECRET_AWS_KMS_KEY_ID`, with a `ControlRingFromPods` event when the
+spec differs, and `ControlRingMixed` when the pods differ.
+
+One case is not caught: the status is lost (a restore of the
+AerolCluster from a backup or from Git, say) while no server pod exists
+(every server is down), and `keyStore` changed in that window. With no
+pod to read, the operator records the spec, and the servers come back
+made with the new custody, which their volumes do not hold:
+
+- `file` to `wrapped`: the servers that join find no wrapped ring and
+  refuse to start. The cell is down.
+- `wrapped` to `file`: a server makes a new plain key beside the wrapped
+  ring, and the values sealed under the ring no longer open.
+
+To recover, make the record match the volumes again, then the spec:
+
+1. Put every server into maintenance mode (`kubectl annotate aerolnode
+   <server> aerolvm.io/maintenance=true`).
+2. Set the record to what the volumes hold. `wrapped` with its provider
+   and key if `credential_encryption.key.wrapped` is on the server's
+   volume, `file` if only `credential_encryption.key` is:
+   `kubectl edit aerolcluster <name> --subresource=status`.
+3. Put `keyStore` back the same way, in the chart or the AerolCluster.
+4. If a server made a plain key beside a wrapped ring, delete that
+   plain `credential_encryption.key` from the server's volume (`kubectl
+   exec` into its maintenance pod). sandboxd refuses wrapped custody
+   while a plain key is still there.
+5. Take the servers out of maintenance mode (`kubectl annotate
+   aerolnode <server> aerolvm.io/maintenance-`), one at a time.
+
+To avoid the case, change `keyStore` only on a new AerolCluster.
+
 ### Trial end
 
 The plan: when a trial ends, the cell refuses new sandboxes with a named
