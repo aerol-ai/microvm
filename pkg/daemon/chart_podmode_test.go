@@ -111,9 +111,11 @@ const chartRendersFile = "testdata/chart-default-renders.txt"
 
 // chartRenderDigest is the SHA-256 of a render with what changes on its own
 // taken out: the API token a single-mode install makes at random, and the
-// chart's version and appVersion, which every release moves.
+// chart's version and appVersion, which every release moves. The
+// PrometheusRule's spec.groups is taken out too (maskRuleGroups).
 func chartRenderDigest(t *testing.T, out string) string {
 	t.Helper()
+	out = maskRuleGroups(t, out)
 	raw, err := os.ReadFile(filepath.Join("..", "..", "charts", "aerolvm", "Chart.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -130,6 +132,75 @@ func chartRenderDigest(t *testing.T, out string) string {
 	out = strings.ReplaceAll(out, chart.AppVersion, "APP_VERSION")
 	sum := sha256.Sum256([]byte(out))
 	return hex.EncodeToString(sum[:])
+}
+
+// ruleGroupsMasked stands in for the PrometheusRule's spec.groups in a
+// digest.
+const ruleGroupsMasked = "masked: TestKubernetesChartRendersMonitoring checks the groups"
+
+var (
+	renderDocSep    = regexp.MustCompile(`(?m)^---$`)
+	prometheusRuleK = regexp.MustCompile(`(?m)^kind: PrometheusRule\s*$`)
+)
+
+// maskRuleGroups is a render with the PrometheusRule's spec.groups swapped
+// for ruleGroupsMasked; every other document keeps its bytes. The groups
+// are charts/aerolvm/monitoring/rules.yaml, copied in by
+// monitoring-prometheusrule.yaml, so every alert-rules PR moved the same
+// three digests here, and those PRs could only merge one at a time, each
+// re-recording this file. This digest exists to prove pod mode leaves the
+// other installs as they were; the groups are checked where the rules are:
+// TestKubernetesChartRendersMonitoring (setup/prometheus/k8s_chart_test.go)
+// deep-equals the rendered groups with rules.yaml, for a single-mode
+// install and for the bank preset, and runs promtool on them. The object
+// itself stays in the digest: whether it renders, its name, labels and
+// header, and every other object, the dashboards among them.
+func maskRuleGroups(t *testing.T, out string) string {
+	t.Helper()
+	docs := renderDocSep.Split(out, -1)
+	for i, doc := range docs {
+		if !prometheusRuleK.MatchString(doc) {
+			continue
+		}
+		var root yaml.Node
+		if err := yaml.Unmarshal([]byte(doc), &root); err != nil {
+			t.Fatalf("the PrometheusRule does not parse: %v", err)
+		}
+		groups := yamlMapValue(yamlMapValue(&root, "spec"), "groups")
+		if groups == nil {
+			// Left as rendered: a rule with no groups moves the digest.
+			continue
+		}
+		*groups = yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: ruleGroupsMasked}
+		var b strings.Builder
+		enc := yaml.NewEncoder(&b)
+		enc.SetIndent(2)
+		if err := enc.Encode(&root); err != nil {
+			t.Fatal(err)
+		}
+		if err := enc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		docs[i] = "\n" + b.String()
+	}
+	return strings.Join(docs, "---")
+}
+
+// yamlMapValue is the value node of key in the mapping n, or in the
+// document n holds; nil when there is none.
+func yamlMapValue(n *yaml.Node, key string) *yaml.Node {
+	if n != nil && n.Kind == yaml.DocumentNode && len(n.Content) == 1 {
+		n = n.Content[0]
+	}
+	if n == nil || n.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == key {
+			return n.Content[i+1]
+		}
+	}
+	return nil
 }
 
 // Every value set renders what the chart rendered before pod mode. A chart
