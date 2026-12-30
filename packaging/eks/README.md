@@ -15,7 +15,8 @@ and installs AerolVM in cluster mode on it. The customer docs are
 | The server disk classes `aerolvm-gp3` and, with `RaftLogDisk` io2, `aerolvm-io2` | The installer | See "The servers' Raft log disk" below. |
 | A first gVisor sandbox, then `aerolvm k8s verify` | The installer | The verify result is the `InstallCheck` output. It does not fail the stack. |
 | With `NitroSandboxes` Enabled: Nitro worker machines and a first Firecracker VM on Nitro | The installer | See "Firecracker on AWS Nitro" below. |
-| In managed mode only: two KMS keys, the enrollment token's secret, the cluster's IAM OIDC provider and the data ring's role | CloudFormation | Refused by the input check for now. See "Managed mode" below. |
+| In managed mode only: two KMS keys, the enrollment token's secret, the cluster's IAM OIDC provider and the data ring's role. With a public name, the AWS Load Balancer Controller's role. With AWS roles for sandboxes, the sandboxes' issuer bucket and its OIDC provider | CloudFormation | See "Managed mode" below. |
+| In managed mode only: the chart as a remote cell, approver-policy (the guard on the cell's root CA), and with a public name the AWS Load Balancer Controller | The installer | See "Managed mode" below. |
 
 ## Worker size
 
@@ -264,7 +265,7 @@ the same values, and `aerolvm k8s verify` probes from gVisor only.
      a counter that kept counting, as in fckind's move proof.
   4. Delete the stack, and check that nothing tagged with it is left.
 
-## Managed mode (`ApiUrl`, not ready yet)
+## Managed mode (`ApiUrl`)
 
 In managed mode, Aerol runs the orchestrator, and this stack's cluster runs
 only the gateways and workers (`plans/managed-sandbox-plane.md`, Phase 6
@@ -278,9 +279,45 @@ item 1). It takes five inputs, and either all five are set, or none:
   URL lands in browser history, proxy logs and screenshots, and NoEcho does
   not hide it there.
 
-This release makes managed mode's AWS parts, but its installer does not
-install a remote cell yet. So the input check refuses managed mode for now.
-A stack without the five inputs makes exactly what it made before.
+The input check takes a managed stack (`TestEKSStackInputCheck`, case
+"managed mode with a launch link and a token"). It refuses a new managed
+stack when:
+
+- some of the five inputs are set but not all (the template's rule
+  `ManagedModeHasAllItsInputs`, and the input check's `check_managed`);
+- an address is not a plain `https://` address, or `LinkEndpoints` is
+  not a list of `host:port`;
+- the AerolVM release cannot trade the token. Its chart must have
+  `enrollmentTokenSecret`, which 0.8.0 is the first to have;
+- only one of `Domain` and `AcmeDnsHost` is set (`check_edge`);
+- with AWS roles for sandboxes on, this account's S3 Block Public Access
+  blocks public bucket policies (`check_issuer`).
+
+The rules for an update are below the table.
+
+A stack without the five inputs makes exactly what it made before
+(`TestEKSStackManagedModeLeavesADefaultStackAsItWas`).
+
+With the five inputs, the installer makes the cluster a remote cell:
+
+- It hands the token to the cluster, once. After the cell has linked,
+  the token is spent, and the installer does not put it back
+  (`TestEKSStackManagedInstallKeepsTheTokenOut`,
+  `TestEKSStackManagedInstallCases`).
+- It installs the chart with a remote cell's values: gateways and
+  workers here, and Aerol's orchestrator as theirs.
+- It guards the cell's root CA. cert-manager's own approval is off, and
+  approver-policy lets only the operator get a CA under the root
+  (`TestEKSStackIssuerGuardPolicies`, `TestEKSStackIssuerGuardInstall`).
+- With a public name (`Domain` and `AcmeDnsHost`, from the launch link),
+  it installs the AWS Load Balancer Controller. The controller puts an
+  internet-facing Network Load Balancer in front of the gateways. Then
+  the installer waits for the edge's certificate
+  (`TestEKSStackEdgeInstallCases`). Without a public name, the gateways
+  get no public load balancer: they serve the API in plain HTTP, which
+  must not face the internet.
+- It waits for the cell to link to Aerol. A stack that does not link in
+  time fails, and says how far its enrollment got.
 
 | Part | What it is for |
 |---|---|
@@ -289,6 +326,8 @@ A stack without the five inputs makes exactly what it made before.
 | `ClusterOidcProvider` (IAM) | The cluster's own issuer, for IRSA. The nodes cannot use EKS Pod Identity: their egress NetworkPolicy keeps them off its agent's address. |
 | `DataRingRole` (IAM) | Only the accounts a remote cell runs its gateways and workers as may take it: `aerolvm-node` in `aerolvm-workers` (the workers, and the data ring's rewrap Job) and `aerolvm-gateway` in `aerolvm-system`. |
 | `DataRingKey` (KMS) | Wraps the data ring. Only `DataRingRole` may use it, and only for `Encrypt`, `Decrypt` and `DescribeKey`. The account can still manage it, so it is never locked out. |
+| `LoadBalancerControllerRole` (IAM) | With a public name only. The AWS Load Balancer Controller's role. It may change only load balancers, listeners, target groups and security groups tagged for this cluster, and security group rules only in this VPC (`TestEKSStackLoadBalancerControllerPolicy`). |
+| `IssuerBucket` (S3), `SandboxIssuerProvider` (IAM) | With AWS roles for sandboxes (`SandboxCloudIdentity`, `Enabled` by default) only. The sandboxes' token issuer: an S3 bucket whose two documents anyone may read, registered with IAM. It needs S3 Block Public Access off for public bucket policies in this account. |
 
 - **Managed mode is chosen when the stack is made.** A cell keeps the shape
   it started in, and EKS sets a cluster's Secrets key only when it makes
@@ -389,10 +428,14 @@ input it leaves out goes back to its default).
   stack's values.
 - `eks_stack_inputs_test.go` runs the input check (above).
 - `eks_stack_managed_test.go` checks managed mode's AWS parts (above) and
-  runs cfn-lint on the template. `requirements-cfn-lint.txt` pins cfn-lint
-  with hashes: `pip install --require-hashes -r
-  packaging/eks/requirements-cfn-lint.txt`. Without cfn-lint the test skips
-  on a laptop; CI installs it, so there it runs.
+  runs cfn-lint on the template. `eks_stack_managed_render_test.go`
+  runs the installer as a remote cell against stub tools and compares it
+  with `testdata/eks_stack/managed_install.golden`;
+  `eks_stack_issuer_guard_test.go` checks the guard on the root CA, and
+  `eks_stack_edge_test.go` the public edge. `requirements-cfn-lint.txt`
+  pins cfn-lint with hashes: `pip install --require-hashes -r
+  packaging/eks/requirements-cfn-lint.txt`. Without cfn-lint the cfn-lint
+  test skips on a laptop; CI installs it, so there it runs.
 - The template is over CloudFormation's 51,200-byte limit for an inline
   body, so test it from S3 (below).
 
