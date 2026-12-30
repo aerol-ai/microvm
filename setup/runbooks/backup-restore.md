@@ -950,6 +950,23 @@ fit, then the line `!truncated`, so a reader can tell it is cut. In a pod,
 `--report-file /dev/termination-log` puts the report in the pod's status,
 where it can be read without the right to read the pod's logs.
 
+In a pod, as a restore drill runs them:
+
+- All three run as any user, with no capability. `restore` changes no
+  file's owner unless it runs as root.
+- The two checks work on the restored disk mounted read only. The restored
+  database has no `-wal` file (a backup's database is one file), so SQLite
+  opens it as immutable and writes nothing beside it.
+- None of them writes in `/tmp`. `restore` copies the archive onto the
+  target disk, so that disk needs room for the archive and for what it
+  restores.
+- `state-summary` holds one decoded snapshot in memory: about 80 MB, plus
+  about 45 bytes for each byte of the snapshot's `state.bin`. 1 GiB fits a
+  `state.bin` of about 20 MB. sandboxd needs more than that to load the same
+  snapshot when it starts.
+- A summary's report is at most about 2.1 KB, and `sealed-check`'s is under
+  1 KB.
+
 These checks prove the restore's data and key. They do not prove that
 sandboxd starts on the disk, or the Kubernetes operator's restore steps:
 the operator's tests and a live run cover those.
