@@ -472,6 +472,203 @@ tests:
         alertname: SandboxdActionLogChainBreak
         exp_alerts: []
 
+  # Commands no event shows (R2b). w1 counts one at 21m: a page for w1,
+  # which clears after 10 minutes. w2 counts one before its first scrape
+  # (at 30m): a page. w3 restarts and its count drops to 0: no page. w4
+  # counted one long ago and misses three scrapes from 21m: no page when
+  # they come back.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_commands_unlogged_total{instance="w1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x20 1x30'
+      - series: 'aerolvm_action_log_commands_unlogged_total{instance="w2:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '_x30 1x30'
+      - series: 'aerolvm_action_log_commands_unlogged_total{instance="w3:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '2x20 0x30'
+      - series: 'aerolvm_action_log_commands_unlogged_total{instance="w4:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '1x20 _x3 1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdActionLogCommandUnlogged
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdActionLogCommandUnlogged
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w1:8080"
+            exp_annotations:
+              summary: "the cell ran a command on a customer node that Aerol's action log does not show"
+              description: "w1:8080 (cell-a) ran a command from the cell (an evacuate's move, an upgrade step or pre-step, or a restore-hold keep or delete) whose admin call is in no action-log event of a call that makes that command. The node's log line 'its action log does not show' names the route, the path, the call id, the time and why. Treat it as a security incident until you know why: the cell did something it did not log."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unlogged-sandboxdactionlogcommandunlogged"
+      - eval_time: 32m
+        alertname: SandboxdActionLogCommandUnlogged
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w2:8080"
+            exp_annotations:
+              summary: "the cell ran a command on a customer node that Aerol's action log does not show"
+              description: "w2:8080 (cell-a) ran a command from the cell (an evacuate's move, an upgrade step or pre-step, or a restore-hold keep or delete) whose admin call is in no action-log event of a call that makes that command. The node's log line 'its action log does not show' names the route, the path, the call id, the time and why. Treat it as a security incident until you know why: the cell did something it did not log."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unlogged-sandboxdactionlogcommandunlogged"
+      - eval_time: 45m
+        alertname: SandboxdActionLogCommandUnlogged
+        exp_alerts: []
+
+  # Commands nothing could check (#2671's review). w1 counts one at 21m:
+  # a warning for w1, which clears after 10 minutes. w2 counts one before
+  # its first scrape (at 30m): a warning. w3 restarts and its count drops
+  # to 0: none.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_commands_unverified_total{instance="w1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x20 1x30'
+      - series: 'aerolvm_action_log_commands_unverified_total{instance="w2:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '_x30 1x30'
+      - series: 'aerolvm_action_log_commands_unverified_total{instance="w3:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '2x20 0x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdActionLogCommandUnverified
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdActionLogCommandUnverified
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w1:8080"
+            exp_annotations:
+              summary: "a command the cell ran on a customer node could not be checked against Aerol's action log"
+              description: "w1:8080 (cell-a) ran a command from the cell that nothing could check against the action log: no gateway's index reached back to the command's call, no gateway answered for 30 days, or the cell's servers did not all send calls yet. The node's log line 'nothing can check a command' names the route, the path, the call id and the time."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unverified-sandboxdactionlogcommandunverified"
+      - eval_time: 32m
+        alertname: SandboxdActionLogCommandUnverified
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w2:8080"
+            exp_annotations:
+              summary: "a command the cell ran on a customer node could not be checked against Aerol's action log"
+              description: "w2:8080 (cell-a) ran a command from the cell that nothing could check against the action log: no gateway's index reached back to the command's call, no gateway answered for 30 days, or the cell's servers did not all send calls yet. The node's log line 'nothing can check a command' names the route, the path, the call id and the time."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unverified-sandboxdactionlogcommandunverified"
+      - eval_time: 45m
+        alertname: SandboxdActionLogCommandUnverified
+        exp_alerts: []
+
+  # A command unchecked for 2 hours. w1's oldest record is past 2 hours
+  # from 11m on: the warning fires 10 minutes later, and clears when the
+  # record is checked at 41m. w2's stays under 2 hours.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_commands_oldest_pending_seconds{instance="w1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x10 7300x30 0x10'
+      - series: 'aerolvm_action_log_commands_oldest_pending_seconds{instance="w2:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '7000x50'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: SandboxdActionLogCommandCheckStuck
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdActionLogCommandCheckStuck
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w1:8080"
+            exp_annotations:
+              summary: "a customer node has not checked a command from the cell for 2 hours"
+              description: "w1:8080 (cell-a) has a command from the cell that it has not checked against the action log for 2 hours (aerolvm_action_log_commands_oldest_pending_seconds). The gateways have not answered for it: none runs an audit export, none is caught up with the cell, or the node cannot reach one. After 30 days it counts as unverified."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-check-stuck-sandboxdactionlogcommandcheckstuck"
+      - eval_time: 45m
+        alertname: SandboxdActionLogCommandCheckStuck
+        exp_alerts: []
+
+  # Commands not recorded. w1's store fails once at 21m: a warning. w2
+  # drops one before its first scrape (at 30m), at the bound: a warning.
+  # w3 counted both long ago and keeps them: none.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_command_record_failures_total{instance="w1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x20 1x30'
+      - series: 'aerolvm_action_log_command_records_dropped_total{instance="w1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x50'
+      - series: 'aerolvm_action_log_command_record_failures_total{instance="w2:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '_x30 0x30'
+      - series: 'aerolvm_action_log_command_records_dropped_total{instance="w2:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '_x30 3x30'
+      - series: 'aerolvm_action_log_command_record_failures_total{instance="w3:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '4x50'
+      - series: 'aerolvm_action_log_command_records_dropped_total{instance="w3:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '9x50'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdActionLogCommandNotRecorded
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdActionLogCommandNotRecorded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w1:8080"
+            exp_annotations:
+              summary: "a customer node ran a command from the cell that it could not record for the check"
+              description: "w1:8080 (cell-a) ran a command from the cell but could not write its record, so the command is never checked against the action log. Its store failed (aerolvm_action_log_command_record_failures_total), or it already holds 100,000 records (aerolvm_action_log_command_records_dropped_total). The node's log line 'the cell's command is not recorded' says which."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-not-recorded-sandboxdactionlogcommandnotrecorded"
+      - eval_time: 32m
+        alertname: SandboxdActionLogCommandNotRecorded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w2:8080"
+            exp_annotations:
+              summary: "a customer node ran a command from the cell that it could not record for the check"
+              description: "w2:8080 (cell-a) ran a command from the cell but could not write its record, so the command is never checked against the action log. Its store failed (aerolvm_action_log_command_record_failures_total), or it already holds 100,000 records (aerolvm_action_log_command_records_dropped_total). The node's log line 'the cell's command is not recorded' says which."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-not-recorded-sandboxdactionlogcommandnotrecorded"
+      - eval_time: 45m
+        alertname: SandboxdActionLogCommandNotRecorded
+        exp_alerts: []
+
+  # A gateway's index starts again on a jump it cannot fill. g1 counts one
+  # at 21m: a warning. g2 restarts and its count drops to 0: none.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_index_jump_restarts_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '0x20 1x30'
+      - series: 'aerolvm_action_log_index_jump_restarts_total{instance="g2:8080",job="sandboxd",aerolvm_cluster="cell-a"}'
+        values: '3x20 0x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdActionLogIndexRestarted
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdActionLogIndexRestarted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "g1:8080"
+            exp_annotations:
+              summary: "a gateway's index of action-log calls has a hole"
+              description: "g1:8080 (cell-a): another gateway confirmed events this one never pulled, and this one could not read them back from the audit export, so its index of calls started again. Commands whose calls were in those events are checked by the other gateways only. The gateway's log line 'the index starts again' says why."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#index-restarted-sandboxdactionlogindexrestarted"
+      - eval_time: 45m
+        alertname: SandboxdActionLogIndexRestarted
+        exp_alerts: []
+
   # A gateway that starts with no cursor (#2652 review P3-4). g1 is on a
   # webhook export and counts one at 21m: a warning. g2 is a new pod on a
   # bus export, born at 1 at 30m: a warning. g3 is on S3, where a lost

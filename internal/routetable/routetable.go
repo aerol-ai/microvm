@@ -821,6 +821,7 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/internal/upgrade/files/{sha256}":     peer,
 	"GET /v1/cluster/internal/volume":                     peer,
 	"POST /v1/cluster/internal/action-log/confirm":        peer, // a gateway only (the handler checks its role)
+	"POST /v1/cluster/internal/action-log/match":          peer, // a node asks a gateway about its commands' calls; never the cell, whose log it checks
 	"POST /v1/cluster/internal/artifact-catalog":          peer,
 	"POST /v1/cluster/internal/artifact-catalog/epoch":    peer,
 	"POST /v1/cluster/internal/ca-key":                    peer,
