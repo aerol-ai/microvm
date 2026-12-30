@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -251,5 +253,194 @@ func TestBootstrapTakesAGivenNodeCertThroughAnIssuingCA(t *testing.T) {
 	var refused *RefusalError
 	if !errors.As(err, &refused) || refused.Code != RefusedNodeTLSMismatch || !strings.Contains(refused.Msg, "not signed by the CA first in ca.crt") {
 		t.Fatalf("err = %v\n%s", err, out)
+	}
+}
+
+// forgeLeaf is a certificate for a new key with common name cn and a
+// node:<id> URI for each of nodes, that names parent as its issuer and
+// that signer signs. signer need not be parent's key: a forger's is not.
+func forgeLeaf(t *testing.T, cn string, nodes []string, parent *x509.Certificate, signer *ecdsa.PrivateKey) (certPEM, keyPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uris := []*url.URL{{Scheme: "aerolvm-role", Opaque: "server"}}
+	for _, n := range nodes {
+		uris = append(uris, &url.URL{Scheme: "node", Opaque: n})
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(4), Subject: pkix.Name{CommonName: cn},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), URIs: uris}
+	// Only parent's name and key id: x509 refuses a parent whose key is
+	// not the signer's.
+	issuer := &x509.Certificate{RawSubject: parent.RawSubject, SubjectKeyId: parent.SubjectKeyId}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, issuer, &key.PublicKey, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw})
+}
+
+// Secrets a forger could make, each with a ca.crt whose first CA has the
+// cell's key, so the cluster check passes and the certificate's own
+// checks must refuse it. Only the first CA in ca.crt is a root; every
+// link is found by its signature, not its issuer's name; and the node is
+// named by its whole node:<id> URI, never by its common name.
+func TestBootstrapRefusesAForgedNodeCert(t *testing.T) {
+	b := newCellBackup(t, cellOpts{dbPath: podDB, online: true, noNodeTLS: true, realNodeTLS: true})
+	attacker := newNodeTLSKit(t, "attacker")
+	issuing := b.kit.intermediate(t)
+	byAttacker, byAttackerKey := attacker.leaf(t, "cell-a-server-0", attacker)
+	// A root with the cell CA's name and public key, so its key hash is
+	// the cluster's ID, that the attacker signed.
+	fakeTmpl := &x509.Certificate{SerialNumber: big.NewInt(5), Subject: b.kit.ca.Subject,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	fakeDER, err := x509.CreateCertificate(rand.Reader, fakeTmpl, attacker.ca, &b.kit.caKey.PublicKey, attacker.caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeRoot := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: fakeDER})
+	namesIssuing, namesIssuingKey := forgeLeaf(t, "cell-a-server-0", []string{"cell-a-server-0"}, issuing.ca, attacker.caKey)
+	namesRoot, namesRootKey := forgeLeaf(t, "cell-a-server-0", []string{"cell-a-server-0"}, b.kit.ca, attacker.caKey)
+	server00, server00Key := forgeLeaf(t, "cell-a-server-00", []string{"cell-a-server-00"}, b.kit.ca, b.kit.caKey)
+	cnOnly, cnOnlyKey := forgeLeaf(t, "cell-a-server-0", []string{"cell-a-server-1"}, b.kit.ca, b.kit.caKey)
+	cat := func(pems ...[]byte) []byte { return slices.Concat(pems...) }
+	notSigned, notNamed := "not signed by the CA first in ca.crt", "is not cell-a-server-0's"
+	for _, tc := range []struct {
+		name                string
+		caCrt, nodeCrt, key []byte
+		msg                 string
+	}{
+		{name: "an attacker's CA second in ca.crt, and a leaf it signs",
+			caCrt: cat(b.kit.caPEM, attacker.caPEM), nodeCrt: byAttacker, key: byAttackerKey, msg: notSigned},
+		{name: "an attacker's CA second in ca.crt and in node.crt",
+			caCrt: cat(b.kit.caPEM, attacker.caPEM), nodeCrt: cat(byAttacker, attacker.caPEM), key: byAttackerKey, msg: notSigned},
+		{name: "a root with the cell CA's key that the attacker signed",
+			caCrt: fakeRoot, nodeCrt: cat(byAttacker, attacker.caPEM), key: byAttackerKey, msg: notSigned},
+		{name: "a leaf that names the issuing CA, signed by another key",
+			caCrt: b.kit.caPEM, nodeCrt: cat(namesIssuing, issuing.caPEM), key: namesIssuingKey, msg: notSigned},
+		{name: "a leaf that names the cell's CA, signed by another key, with that CA in node.crt",
+			caCrt: b.kit.caPEM, nodeCrt: cat(namesRoot, b.kit.caPEM), key: namesRootKey, msg: notSigned},
+		{name: "a certificate for cell-a-server-00",
+			caCrt: b.kit.caPEM, nodeCrt: server00, key: server00Key, msg: notNamed},
+		{name: "the node's name as the common name, another node's URI",
+			caCrt: b.kit.caPEM, nodeCrt: cnOnly, key: cnOnlyKey, msg: notNamed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			o := walRun(t, b, dst)
+			write(t, filepath.Join(o.NodeTLS, "ca.crt"), string(tc.caCrt))
+			write(t, filepath.Join(o.NodeTLS, "node.crt"), string(tc.nodeCrt))
+			write(t, filepath.Join(o.NodeTLS, "node.key"), string(tc.key))
+			_, out, err := bootstrap(t, o)
+			var refused *RefusalError
+			if !errors.As(err, &refused) || refused.Code != RefusedNodeTLSMismatch || !strings.Contains(refused.Msg, tc.msg) {
+				t.Fatalf("err = %v, want a refusal %s that says %q\n%s", err, RefusedNodeTLSMismatch, tc.msg, out)
+			}
+			if strings.Contains(refused.Msg+out, "BEGIN") {
+				t.Errorf("the refusal shows PEM bytes: %s", refused.Msg)
+			}
+		})
+	}
+}
+
+// A node is named by its whole node:<id> URI: a prefix or the common name
+// is another node's certificate.
+func TestNamesNode(t *testing.T) {
+	cert := func(cn string, uris ...string) *x509.Certificate {
+		c := &x509.Certificate{Subject: pkix.Name{CommonName: cn}}
+		for _, u := range uris {
+			p, err := url.Parse(u)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.URIs = append(c.URIs, p)
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name string
+		cert *x509.Certificate
+		node string
+		want bool
+	}{
+		{"its own URI, after another", cert("x", "aerolvm-role:server", "node:cell-a-server-0"), "cell-a-server-0", true},
+		{"server-00 for server-0", cert("cell-a-server-00", "node:cell-a-server-00"), "cell-a-server-0", false},
+		{"server-10 for server-1", cert("cell-a-server-10", "node:cell-a-server-10"), "cell-a-server-1", false},
+		{"server-1 for server-10", cert("cell-a-server-1", "node:cell-a-server-1"), "cell-a-server-10", false},
+		{"the common name, another node's URI", cert("cell-a-server-0", "node:cell-a-server-1"), "cell-a-server-0", false},
+		{"the common name, no URI", cert("cell-a-server-0"), "cell-a-server-0", false},
+	} {
+		if got := namesNode(tc.cert, tc.node); got != tc.want {
+			t.Errorf("%s: namesNode = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Under GODEBUG x509keypairleaf=0 tls.X509KeyPair leaves pair.Leaf nil.
+// The check parses the certificate itself, and still checks it.
+func TestBootstrapChecksANodeCertWithNoParsedLeaf(t *testing.T) {
+	t.Setenv("GODEBUG", "x509keypairleaf=0")
+	b := newCellBackup(t, cellOpts{dbPath: podDB, online: true, noNodeTLS: true, realNodeTLS: true})
+	server1, server1Key := b.kit.leaf(t, "cell-a-server-1", b.kit)
+	for _, tc := range []struct {
+		name string
+		edit func(t *testing.T, dir string)
+		want string
+	}{
+		{name: "server 0's certificate", edit: func(*testing.T, string) {}},
+		{name: "another node's certificate", want: RefusedNodeTLSMismatch, edit: func(t *testing.T, dir string) {
+			write(t, filepath.Join(dir, "node.crt"), string(server1))
+			write(t, filepath.Join(dir, "node.key"), string(server1Key))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := t.TempDir()
+			o := walRun(t, b, dst)
+			tc.edit(t, o.NodeTLS)
+			crt, err := os.ReadFile(filepath.Join(o.NodeTLS, "node.crt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, err := os.ReadFile(filepath.Join(o.NodeTLS, "node.key"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pair, err := tls.X509KeyPair(crt, key); err != nil || pair.Leaf != nil {
+				t.Fatalf("GODEBUG x509keypairleaf=0 did not apply: a leaf %v, err %v", pair.Leaf != nil, err)
+			}
+			_, out, err := bootstrap(t, o)
+			var refused *RefusalError
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("bootstrap: %v\n%s", err, out)
+			case tc.want != "" && (!errors.As(err, &refused) || refused.Code != tc.want):
+				t.Fatalf("err = %v, want a refusal %s\n%s", err, tc.want, out)
+			}
+		})
+	}
+}
+
+func TestKeyPairLeaf(t *testing.T) {
+	kit := newNodeTLSKit(t, "cell")
+	crt, key := kit.leaf(t, "cell-a-server-0", kit)
+	pair, err := tls.X509KeyPair(crt, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair.Leaf = nil
+	if leaf, err := keyPairLeaf(pair); err != nil || !namesNode(leaf, "cell-a-server-0") {
+		t.Fatalf("keyPairLeaf with no Leaf = %v, %v", leaf, err)
+	}
+	if _, err := keyPairLeaf(tls.Certificate{}); err == nil {
+		t.Fatal("keyPairLeaf of no certificate: no error")
+	}
+	if _, err := keyPairLeaf(tls.Certificate{Certificate: [][]byte{[]byte("junk")}}); err == nil {
+		t.Fatal("keyPairLeaf of junk: no error")
 	}
 }
