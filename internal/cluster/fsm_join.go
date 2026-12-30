@@ -320,6 +320,11 @@ type peerTrustView struct {
 	revokedNode map[string]string
 	// cutoffs are the by-identity tombstones, by node ID.
 	cutoffs map[string]certCutoff
+	// deletedAt is each by-identity tombstone's delete stamp, by node ID:
+	// a new machine joined with the ID after its delete. An attestation
+	// proposal reads it (clampRetirementToReusedID) without the FSM's
+	// lock, so a slow apply never holds a proposal back.
+	deletedAt map[string]int64
 }
 
 func (f *placementFSM) joinStateInitLocked() {
@@ -708,6 +713,7 @@ func (f *placementFSM) publishPeerTrustLocked() {
 		revoked:     make(map[string]int64, len(f.revokedKeys)),
 		revokedNode: make(map[string]string, len(f.revokedKeys)),
 		cutoffs:     map[string]certCutoff{},
+		deletedAt:   map[string]int64{},
 	}
 	for id, rec := range f.admitted {
 		view.admitted[id] = rec
@@ -715,6 +721,7 @@ func (f *placementFSM) publishPeerTrustLocked() {
 	for k, rec := range f.revokedKeys {
 		if rec.byNodeID() {
 			view.cutoffs[rec.NodeID] = certCutoff{before: rec.IssuedBeforeUnixNano, expires: rec.ExpiresUnixNano}
+			view.deletedAt[rec.NodeID] = rec.RevokedUnixNano
 			continue
 		}
 		view.revoked[k] = rec.ExpiresUnixNano
