@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -189,6 +190,46 @@ func TestCellLimitsFileReload(t *testing.T) {
 	k.write(limitsJSON(0, 0, 6))
 	w.poll()
 	in("back, with no caps at all", 0, 0, 6)
+}
+
+// A path the server cannot look at, and a file it may not open: each poll
+// counts an error and keeps the caps in force. Neither is "gone", which
+// would put the settings' caps back.
+func TestCellLimitsFileStatAndOpenErrors(t *testing.T) {
+	dir := t.TempDir()
+	notADir := filepath.Join(dir, "plain")
+	if err := os.WriteFile(notADir, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := &Cluster{fsm: newPlacementFSM(), logger: quietLogger(),
+		cfg: config.Config{ClusterMaxSandboxes: 5, ClusterMaxWorkers: 2, ClusterLimitsFile: filepath.Join(notADir, "limits.json")}}
+	before := cellLimitsFileErrors.Value()
+	w := c.readCellLimitsFileFirst()
+	c.cellFileCaps.Store(&fileCaps{maxSandboxes: 9, maxWorkers: 4, generation: 3})
+	w.poll()
+	if got := cellLimitsFileErrors.Value() - before; got != 2 {
+		t.Fatalf("a path under a plain file: %d errors in two polls, want 2", got)
+	}
+	if c.sandboxCap() != 9 || c.workerCap() != 4 {
+		t.Fatalf("a path under a plain file: caps %d and %d, want the file's 9 and 4 kept", c.sandboxCap(), c.workerCap())
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a file with no read rights")
+	}
+	locked := filepath.Join(dir, "locked.json")
+	if err := os.WriteFile(locked, []byte(limitsJSON(1, 1, 1)), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCellLimitsFile(locked); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("a file with no read rights: %v, want a permission error", err)
+	}
+	w = &cellLimitsFile{c: c, path: locked, log: c.logger}
+	before = cellLimitsFileErrors.Value()
+	w.poll()
+	if got := cellLimitsFileErrors.Value() - before; got != 1 || w.read != nil || c.sandboxCap() != 9 {
+		t.Fatalf("a file with no read rights: %d errors, noted as read %v, cap %d; want 1, false, 9", got, w.read != nil, c.sandboxCap())
+	}
 }
 
 // With no SB_CLUSTER_LIMITS_FILE there is nothing to follow: the settings

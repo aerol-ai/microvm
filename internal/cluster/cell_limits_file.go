@@ -64,19 +64,16 @@ var (
 	// with the spec.
 	cellMaxSandboxesGauge     = expvar.NewInt("aerolvm_cluster_cell_max_sandboxes")
 	cellMaxWorkersGauge       = expvar.NewInt("aerolvm_cluster_cell_max_workers")
-	cellLimitsGenerationGauge = expvarIntAt("aerolvm_cluster_cell_limits_generation", -1)
+	cellLimitsGenerationGauge = expvar.NewInt("aerolvm_cluster_cell_limits_generation")
 	// cellLimitsFileErrors counts the reads of the file that kept the caps
 	// in force: a read error, a file that does not parse, a cap out of
 	// bounds.
 	cellLimitsFileErrors = expvar.NewInt("aerolvm_cluster_cell_limits_file_errors_total")
 )
 
-// expvarIntAt is a new expvar.Int that starts at v.
-func expvarIntAt(name string, v int64) *expvar.Int {
-	i := expvar.NewInt(name)
-	i.Set(v)
-	return i
-}
+// Every expvar name stays a literal at its NewInt call: the support
+// bundle's guard reads them from the code.
+func init() { cellLimitsGenerationGauge.Set(-1) }
 
 // fileCaps are caps a server read from SB_CLUSTER_LIMITS_FILE.
 type fileCaps struct {
