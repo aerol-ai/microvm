@@ -1,5 +1,6 @@
 # promtool unit tests for SandboxdAuditFsyncSlow and
-# SandboxdAuditMoveHandoffUnpinned (sandboxd-alerts.yml, #2610).
+# SandboxdAuditMoveHandoffUnpinned (sandboxd-alerts.yml, #2610), and
+# SandboxdAuditMoveImportUnwitnessed (#2705's follow-up).
 # alerts_test.go runs them on this file and again on the chart's copy of
 # the rules.
 #
@@ -14,6 +15,10 @@
 # scrape fires too (a series born above 0). A counter that stays 0, or a
 # restart that drops it, does not. One failed scrape, or a gap of up to
 # 15 minutes, does not page again.
+#
+# aerolvm_audit_move_import_unwitnessed_total has the same rule form:
+# a rise fires, a series born above 0 fires, a counter at 0, a restart
+# or a missed scrape does not.
 rule_files:
   - ../sandboxd-alerts.yml
 
@@ -249,4 +254,107 @@ tests:
         exp_alerts: []
       - eval_time: 50m
         alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+
+  # SandboxdAuditMoveImportUnwitnessed. i1: seeded at 0, an import's own
+  # head fails at 10m (a busy or queued pin counts here even though no
+  # ship failed). Fires at once, clears 15 minutes on. i2: an import
+  # before the first scrape, born at 1. i3 stays 0. i4 is born at 2 and
+  # restarts to 0 at 30m. i5 misses one scrape (a stale marker at 20m).
+  # None of the counters is the handoff's: SandboxdAuditMoveHandoffUnpinned
+  # stays quiet.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_audit_move_import_unwitnessed_total{instance="i1:8080",job="sandboxd"}'
+        values: '0x9 1x40'
+      - series: 'aerolvm_audit_move_import_unwitnessed_total{instance="i2:8080",job="sandboxd"}'
+        values: '1x40'
+      - series: 'aerolvm_audit_move_import_unwitnessed_total{instance="i3:8080",job="sandboxd"}'
+        values: '0x60'
+      - series: 'aerolvm_audit_move_import_unwitnessed_total{instance="i4:8080",job="sandboxd"}'
+        values: '2x30 0x30'
+      - series: 'aerolvm_audit_move_import_unwitnessed_total{instance="i5:8080",job="sandboxd"}'
+        values: '1x19 stale 1x40'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: SandboxdAuditMoveImportUnwitnessed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "i2:8080"
+            exp_annotations:
+              summary: "moved audit records were written with no witnessed head before them"
+              description: "i2:8080: a moved sandbox's audit records were written on this node in the last 15 minutes, but its witness stored no head on the record right before them (aerolvm_audit_move_import_unwitnessed_total). The moves went on. Once retention cuts the moves' oldest records, aerolvm audit verify reports them as not proven. The log line 'no witnessed head names the record before them' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed"
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "i4:8080"
+            exp_annotations:
+              summary: "moved audit records were written with no witnessed head before them"
+              description: "i4:8080: a moved sandbox's audit records were written on this node in the last 15 minutes, but its witness stored no head on the record right before them (aerolvm_audit_move_import_unwitnessed_total). The moves went on. Once retention cuts the moves' oldest records, aerolvm audit verify reports them as not proven. The log line 'no witnessed head names the record before them' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed"
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "i5:8080"
+            exp_annotations:
+              summary: "moved audit records were written with no witnessed head before them"
+              description: "i5:8080: a moved sandbox's audit records were written on this node in the last 15 minutes, but its witness stored no head on the record right before them (aerolvm_audit_move_import_unwitnessed_total). The moves went on. Once retention cuts the moves' oldest records, aerolvm audit verify reports them as not proven. The log line 'no witnessed head names the record before them' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed"
+      - eval_time: 10m
+        alertname: SandboxdAuditMoveImportUnwitnessed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "i1:8080"
+            exp_annotations:
+              summary: "moved audit records were written with no witnessed head before them"
+              description: "i1:8080: a moved sandbox's audit records were written on this node in the last 15 minutes, but its witness stored no head on the record right before them (aerolvm_audit_move_import_unwitnessed_total). The moves went on. Once retention cuts the moves' oldest records, aerolvm audit verify reports them as not proven. The log line 'no witnessed head names the record before them' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed"
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "i2:8080"
+            exp_annotations:
+              summary: "moved audit records were written with no witnessed head before them"
+              description: "i2:8080: a moved sandbox's audit records were written on this node in the last 15 minutes, but its witness stored no head on the record right before them (aerolvm_audit_move_import_unwitnessed_total). The moves went on. Once retention cuts the moves' oldest records, aerolvm audit verify reports them as not proven. The log line 'no witnessed head names the record before them' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed"
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "i4:8080"
+            exp_annotations:
+              summary: "moved audit records were written with no witnessed head before them"
+              description: "i4:8080: a moved sandbox's audit records were written on this node in the last 15 minutes, but its witness stored no head on the record right before them (aerolvm_audit_move_import_unwitnessed_total). The moves went on. Once retention cuts the moves' oldest records, aerolvm audit verify reports them as not proven. The log line 'no witnessed head names the record before them' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed"
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "i5:8080"
+            exp_annotations:
+              summary: "moved audit records were written with no witnessed head before them"
+              description: "i5:8080: a moved sandbox's audit records were written on this node in the last 15 minutes, but its witness stored no head on the record right before them (aerolvm_audit_move_import_unwitnessed_total). The moves went on. Once retention cuts the moves' oldest records, aerolvm audit verify reports them as not proven. The log line 'no witnessed head names the record before them' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed"
+      - eval_time: 10m
+        alertname: SandboxdAuditMoveHandoffUnpinned
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdAuditMoveImportUnwitnessed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              instance: "i1:8080"
+            exp_annotations:
+              summary: "moved audit records were written with no witnessed head before them"
+              description: "i1:8080: a moved sandbox's audit records were written on this node in the last 15 minutes, but its witness stored no head on the record right before them (aerolvm_audit_move_import_unwitnessed_total). The moves went on. Once retention cuts the moves' oldest records, aerolvm audit verify reports them as not proven. The log line 'no witnessed head names the record before them' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed"
+      - eval_time: 26m
+        alertname: SandboxdAuditMoveImportUnwitnessed
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: SandboxdAuditMoveImportUnwitnessed
         exp_alerts: []
