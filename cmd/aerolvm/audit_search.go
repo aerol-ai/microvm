@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -37,6 +38,13 @@ type auditSearchOptions struct {
 	hasWitness bool
 	filter     auditlog.SearchFilter
 	limit      int
+	// keep, when set, narrows the filter's matches further, as they are
+	// found, so a caller that wants a few routes does not hold every record.
+	// nodeID is the node whose chain the record linked into: the one whose
+	// verdict the record carries, whatever node the record itself names.
+	// place is the record's place in that node's walk: its report's
+	// Witnessed(place) says whether a witnessed head vouches for it.
+	keep func(nodeID string, ev auditlog.Event, place int64) bool
 }
 
 // auditSearchMatch is one printed record and the node whose log holds it.
@@ -62,35 +70,18 @@ type auditSearchReport struct {
 func runAuditSearch(ctx context.Context, a *app, args []string) int {
 	const verbName = "audit search"
 	fs, c := a.newFlagSet(verbName)
+	src := bindAuditSource(fs)
 	var (
-		witnessURL, exportURL, exportDir, sinceRaw, untilRaw string
-		retentionRaw                                         string
-		region, endpoint                                     string
-		pathStyle                                            bool
-		maxLag                                               = auditVerifyDefaultMaxLag
-		fetch                                                = auditFetchDefaultConcurrency
-		limit                                                = auditSearchDefaultLimit
-		locals, nodes                                        stringList
-		filter                                               auditlog.SearchFilter
+		untilRaw string
+		limit    = auditSearchDefaultLimit
+		filter   auditlog.SearchFilter
 	)
-	fs.StringVar(&witnessURL, "witness", "", "")
-	fs.StringVar(&exportURL, "export", "", "")
-	fs.StringVar(&exportDir, "export-dir", "", "")
-	fs.StringVar(&sinceRaw, "since", "", "")
 	fs.StringVar(&untilRaw, "until", "", "")
-	fs.StringVar(&retentionRaw, "retention", auditDefaultRetention, "")
 	fs.StringVar(&filter.Caller, "caller", "", "")
 	fs.StringVar(&filter.Kind, "kind", "", "")
 	fs.StringVar(&filter.SandboxID, "sandbox", "", "")
 	fs.StringVar(&filter.Result, "result", "", "")
 	fs.IntVar(&limit, "limit", limit, "")
-	fs.DurationVar(&maxLag, "max-lag", maxLag, "")
-	fs.IntVar(&fetch, "fetch-concurrency", fetch, "")
-	fs.Var(&locals, "local", "")
-	fs.Var(&nodes, "node", "")
-	fs.StringVar(&region, "region", "", "")
-	fs.StringVar(&endpoint, "endpoint", "", "")
-	fs.BoolVar(&pathStyle, "path-style", false, "")
 	pos, _, err := parseArgs(fs, args)
 	if err != nil {
 		return a.flagError(c, verbName, err)
@@ -98,39 +89,15 @@ func runAuditSearch(ctx context.Context, a *app, args []string) int {
 	if len(pos) > 0 {
 		return a.usageError(c, verbName, "unexpected argument %q", pos[0])
 	}
-	now := time.Now().UTC()
-	opts := auditSearchOptions{auditVerifyOptions: auditVerifyOptions{nodes: nodes, maxLag: maxLag, exportDir: exportDir, fetchConcurrency: fetch}, limit: limit}
-	if opts.retention, err = parseRetention(retentionRaw); err != nil {
-		return a.usageError(c, verbName, "%v", err)
-	}
-	switch {
-	case sinceRaw == "":
-		return a.usageError(c, verbName, "--since is required: the window to search is yours to choose")
-	case (exportURL == "") == (exportDir == ""):
-		return a.usageError(c, verbName, "give exactly one of --export or --export-dir")
-	case maxLag < 0:
-		return a.usageError(c, verbName, "--max-lag must not be negative")
-	case limit < 0:
+	if limit < 0 {
 		return a.usageError(c, verbName, "--limit must not be negative (0 prints every match)")
-	case badFetchConcurrency(fetch):
-		return a.usageError(c, verbName, "%s", fetchConcurrencyUsage)
 	}
-	if witnessURL != "" {
-		if opts.witness, err = parseS3URL("witness", witnessURL); err != nil {
-			return a.usageError(c, verbName, "%v", err)
-		}
-		opts.hasWitness = true
-	}
-	if exportURL != "" {
-		loc, err := parseS3URL("export", exportURL)
-		if err != nil {
-			return a.usageError(c, verbName, "%v", err)
-		}
-		opts.export = &loc
-	}
-	if opts.since, err = parseSince(sinceRaw, now); err != nil {
+	now := time.Now().UTC()
+	opts, err := src.options(now, "--since is required: the window to search is yours to choose")
+	if err != nil {
 		return a.usageError(c, verbName, "%v", err)
 	}
+	opts.limit = limit
 	filter.Since = opts.since
 	if untilRaw != "" {
 		if filter.Until, err = parseUntil(untilRaw, now); err != nil {
@@ -141,10 +108,6 @@ func runAuditSearch(ctx context.Context, a *app, args []string) int {
 		}
 	}
 	opts.filter = filter
-	if opts.local, err = parseLocals(locals, nodes); err != nil {
-		return a.usageError(c, verbName, "%v", err)
-	}
-	opts.s3 = auditexport.S3Config{Region: region, Endpoint: endpoint, PathStyle: pathStyle}
 
 	var out io.Writer = a.stdout
 	if c.json {
@@ -161,7 +124,12 @@ func runAuditSearch(ctx context.Context, a *app, args []string) int {
 	} else {
 		printAuditSearchSummary(a.stdout, report, opts.limit)
 	}
-	switch report.Result {
+	return auditResultExit(report.Result)
+}
+
+// auditResultExit is the exit code for a walk's verdict.
+func auditResultExit(r auditlog.Result) int {
+	switch r {
 	case auditlog.ResultPass:
 		return exitOK
 	case auditlog.ResultIncomplete:
@@ -169,6 +137,75 @@ func runAuditSearch(ctx context.Context, a *app, args []string) int {
 	default:
 		return exitError
 	}
+}
+
+// auditSource is the flags that say where the audit records are and how far
+// back to read them. audit search and reapply-revocations share them.
+type auditSource struct {
+	witnessURL, exportURL, exportDir, sinceRaw, retentionRaw string
+	region, endpoint                                         string
+	pathStyle                                                bool
+	maxLag                                                   time.Duration
+	fetch                                                    int
+	locals, nodes                                            stringList
+}
+
+func bindAuditSource(fs *flag.FlagSet) *auditSource {
+	s := &auditSource{maxLag: auditVerifyDefaultMaxLag, fetch: auditFetchDefaultConcurrency}
+	fs.StringVar(&s.witnessURL, "witness", "", "")
+	fs.StringVar(&s.exportURL, "export", "", "")
+	fs.StringVar(&s.exportDir, "export-dir", "", "")
+	fs.StringVar(&s.sinceRaw, "since", "", "")
+	fs.StringVar(&s.retentionRaw, "retention", auditDefaultRetention, "")
+	fs.DurationVar(&s.maxLag, "max-lag", s.maxLag, "")
+	fs.IntVar(&s.fetch, "fetch-concurrency", s.fetch, "")
+	fs.Var(&s.locals, "local", "")
+	fs.Var(&s.nodes, "node", "")
+	fs.StringVar(&s.region, "region", "", "")
+	fs.StringVar(&s.endpoint, "endpoint", "", "")
+	fs.BoolVar(&s.pathStyle, "path-style", false, "")
+	return s
+}
+
+// options checks the flags and turns them into a search's options. Its
+// error is a usage error; noSince is the words for a missing --since.
+func (s *auditSource) options(now time.Time, noSince string) (auditSearchOptions, error) {
+	opts := auditSearchOptions{auditVerifyOptions: auditVerifyOptions{nodes: s.nodes, maxLag: s.maxLag, exportDir: s.exportDir, fetchConcurrency: s.fetch}}
+	var err error
+	if opts.retention, err = parseRetention(s.retentionRaw); err != nil {
+		return opts, err
+	}
+	switch {
+	case s.sinceRaw == "":
+		return opts, errors.New(noSince)
+	case (s.exportURL == "") == (s.exportDir == ""):
+		return opts, errors.New("give exactly one of --export or --export-dir")
+	case s.maxLag < 0:
+		return opts, errors.New("--max-lag must not be negative")
+	case badFetchConcurrency(s.fetch):
+		return opts, errors.New(fetchConcurrencyUsage)
+	}
+	if s.witnessURL != "" {
+		if opts.witness, err = parseS3URL("witness", s.witnessURL); err != nil {
+			return opts, err
+		}
+		opts.hasWitness = true
+	}
+	if s.exportURL != "" {
+		loc, err := parseS3URL("export", s.exportURL)
+		if err != nil {
+			return opts, err
+		}
+		opts.export = &loc
+	}
+	if opts.since, err = parseSince(s.sinceRaw, now); err != nil {
+		return opts, err
+	}
+	if opts.local, err = parseLocals(s.locals, s.nodes); err != nil {
+		return opts, err
+	}
+	opts.s3 = auditexport.S3Config{Region: s.region, Endpoint: s.endpoint, PathStyle: s.pathStyle}
+	return opts, nil
 }
 
 // parseUntil accepts what parseSince accepts; a duration or days count back
@@ -225,7 +262,10 @@ func searchAudit(ctx context.Context, opts auditSearchOptions, now time.Time, ou
 		if err != nil {
 			return report, fmt.Errorf("node %s: %w", id, err)
 		}
-		rep, err := auditlog.SearchNode(ctx, in, opts.filter, func(ev auditlog.Event) {
+		rep, err := auditlog.SearchNodeAt(ctx, in, opts.filter, func(ev auditlog.Event, place int64) {
+			if opts.keep != nil && !opts.keep(id, ev, place) {
+				return
+			}
 			if copies.seen(ev) {
 				report.Copies++
 				return

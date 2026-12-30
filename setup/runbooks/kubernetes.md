@@ -528,6 +528,39 @@ writes it again; a newer chart's hook leaves it. So it names the last keep:
 Once every install runs the CRDs' release, you can take the mark off:
 `kubectl annotate crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io aerolvm.io/kept-over- aerolvm.io/kept-over-at-`.
 
+## AerolVMCellHasNoOperator
+
+*Cluster mode, with one operator for all trial cells
+(`--watch-all-namespaces`).*
+
+**What it means.** The shared trial operator refuses this cell, and no
+other operator was named for it. So nothing runs the cell. Its server
+keeps running, but a server pod that ends is not made again, and the cell
+gets no upgrade and no certificate renewal. The alert's `reason` says why:
+
+- `NotATrial`: the cell is no longer a trial (or never was), and it does
+  not carry the annotation `aerolvm.io/operator=namespaced`. Most often,
+  someone took `trial` off before the hand-off in
+  [Trial to paid](#trial-to-paid).
+- `OtherNamespace`: the cell's `spec.gateways.gatewayRef.namespace` names
+  another namespace. The shared operator runs many customers' cells, so
+  it reads nothing for a cell outside the cell's own namespace.
+
+**Check.**
+
+- The cell's condition:
+  `kubectl get aerolcluster <name> -n <namespace> -o jsonpath='{.status.conditions[?(@.type=="Refused")]}'`.
+- Whether an operator runs in the cell's namespace:
+  `kubectl get deploy -n <namespace> -l app.kubernetes.io/component=operator`.
+
+**Fix.**
+
+- `NotATrial`: do the hand-off in [Trial to paid](#trial-to-paid), from
+  step 1. If the cell's own operator already runs, step 1 is all that is
+  left: the annotation. The alert clears once the annotation is on.
+- `OtherNamespace`: set `gatewayRef.namespace` to the cell's own
+  namespace, or leave it out.
+
 ## AerolVMHeadroomLow
 
 **What it means.** In one zone (or the whole install, when pods carry no
@@ -2254,6 +2287,48 @@ in `setup/prometheus/sandboxd-alerts.yml`:
 sandbox pods: `kubectl get pods -A -l aerolvm.io/node=<its node name>`.
 Follow the runbook above before you remove the worker.
 
+## SandboxdActionLogOutboxFilling
+
+**What it means.** On a remote cell, Aerol's action log is not reaching
+the customer's audit export: the cell's outbox has held half its cap for
+10 minutes. This alert and the five below are the same rules as in
+`setup/prometheus/sandboxd-alerts.yml`, so they keep those names and
+their runbook: [action-log.md](action-log.md#outbox-filling-sandboxdactionlogoutboxfilling).
+They only fire on a remote cell.
+
+**Check.** The alert's `aerolvm_cluster` is the cell. Look at the gateway
+pods' logs for "action-log export: pass failed", then follow the runbook
+above.
+
+## SandboxdActionLogGap
+
+The outbox dropped events before the export held them, or a gateway
+found a hole and stopped. See
+[the runbook](action-log.md#gap-sandboxdactionloggap).
+
+## SandboxdActionLogFork
+
+The cell's action log is not the history the export holds, most often
+after a restore. See [the runbook](action-log.md#fork-sandboxdactionlogfork).
+
+## SandboxdActionLogChainBreak
+
+An action-log event breaks the hash chain, and a gateway pod holds its
+confirm until a person releases it. See
+[the runbook](action-log.md#chain-break-sandboxdactionlogchainbreak).
+
+## SandboxdActionLogExportRewound
+
+The cell's action log went back under a gateway pod, most often after a
+restore. See
+[the runbook](action-log.md#export-rewound-sandboxdactionlogexportrewound).
+
+## SandboxdActionLogExportStalled
+
+A gateway pod has not copied the action log for 20 minutes. Its
+`instance` is the pod's address. See
+[the runbook](action-log.md#export-stalled-sandboxdactionlogexportstalled).
+
 ## Data plane (BYOC) runbooks
 
 This part is for an install with `cluster.orchestrator.remote`: your
@@ -2306,6 +2381,26 @@ workers: `spec.orchestrator.controlOnly.trial` on its `AerolCluster`
 (`cluster.orchestrator.controlOnly.trial` in the chart). When the trial
 becomes paid, Aerol grows the cell to 3 servers where it is. On the data
 plane, nothing changes: no new values, no new enrollment credential.
+
+**If one operator runs all trial cells** (`--watch-all-namespaces`), hand
+the cell to an operator of its own first. The shared operator runs
+trials only, and refuses a cell that is no longer one. Do it in this
+order:
+
+1. Mark the cell as handed off:
+   `kubectl annotate aerolcluster <name> -n <namespace> aerolvm.io/operator=namespaced`.
+   From then on the shared operator writes nothing to the cell, its
+   status included, makes no pod for it and gives its pods no join
+   token. Until step 2 is done, nothing runs the cell. Its server and
+   its sandboxes keep running.
+2. Install the cell's own operator in the cell's namespace, and wait
+   until its pod is Ready. It runs the cell as any other, the
+   annotation and the trial included.
+3. Remove `trial` and grow the cell, as below.
+
+If `trial` comes off without step 1, the shared operator marks the cell
+`Refused` (`NotATrial`) once and raises
+[AerolVMCellHasNoOperator](#aerolvmcellhasnooperator).
 
 On the cell, in one update, remove `trial` and set `servers.count` to 3:
 
@@ -2560,17 +2655,13 @@ The plan lists these alerts too. They wait on a metric or on a later phase.
 (The token and sign-in signature refusals, BYOC Phases 4b and 4i, are
 built: [SandboxdGatewayKeysRefused](#sandboxdgatewaykeysrefused),
 [SandboxdTokenRecordRefused](#sandboxdtokenrecordrefused) and
-[SandboxdIdentityApprovalRefused](secrets-and-audit.md#identity-approval-refused).)
+[SandboxdIdentityApprovalRefused](secrets-and-audit.md#identity-approval-refused).
+So are the action-log alerts, BYOC Phase 4g:
+[SandboxdActionLogOutboxFilling](#sandboxdactionlogoutboxfilling) and the
+four after it.)
 
 - **Cut-off mode on, and a cut-off budget under 20 %** (BYOC Phase 3
   item 6, cut-off creates): not built yet.
-- **The action-log outbox near its cap** (BYOC Phase 4g): the gauges are
-  there on each server of a remote cell (`aerolvm_action_log_outbox_events`,
-  `aerolvm_action_log_outbox_bytes`, and
-  `aerolvm_action_log_outbox_warning`), but no alert yet. The warning
-  means something only once the customer's gateways export the log, and
-  that part is not built yet
-  ([byoc-fleet-tickets.md](byoc-fleet-tickets.md#audit)).
 - **A version pin within 14 days of its end** (BYOC Phase 7 item 1): not
   built yet.
 - **The link's round trip** (issue #2050): the metric is there

@@ -1225,7 +1225,7 @@ func TestNodeSweepsAGoneWorker(t *testing.T) {
 	}
 	// One namespace: owner references do it.
 	g.r.WorkerNamespace = testNS
-	if err := g.r.sweepGone(context.Background(), "x"); err != nil {
+	if err := g.r.sweepGone(context.Background(), types.NamespacedName{Namespace: testNS, Name: "x"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1555,7 +1555,7 @@ func TestTerminalPodRetires(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n := node(tc.node, tc.role, tc.pool, "z-a")
 			g := newNodeRig(t, bootstrapped(testCluster()), n, machine("m1"))
-			ns := g.r.podNamespace(tc.role)
+			ns := g.r.podNamespace(n)
 			g.reconcile(tc.node)
 			p := g.pod(ns, tc.node)
 			if p == nil {
@@ -1673,7 +1673,7 @@ func servingThenDeleted(t *testing.T, name, role, pool string, oldServer bool) *
 	t.Helper()
 	n := node(name, role, pool, "z-a")
 	g := newNodeRig(t, bootstrapped(testCluster()), n, machine("m1"))
-	ns := g.r.podNamespace(role)
+	ns := g.r.podNamespace(n)
 	g.reconcile(name)
 	g.running(g.pod(ns, name), "m1", true)
 	g.api.nodes[name] = aerolapi.Node{Alive: true}
@@ -1723,7 +1723,7 @@ func TestObserveRetiresANodeTheClusterDeleted(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := servingThenDeleted(t, tc.node, tc.role, tc.pool, tc.oldServer)
-			ns := g.r.podNamespace(tc.role)
+			ns := g.r.podNamespace(node(tc.node, tc.role, tc.pool, "z-a"))
 			if !tc.ready {
 				g.notReadySince(g.pod(ns, tc.node), g.now.Add(-tc.notReadyFor))
 			}

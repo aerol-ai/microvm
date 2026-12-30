@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/yaml"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
@@ -28,6 +29,12 @@ func TestRenderedChartTemplates(t *testing.T) {
 	var cm corev1.ConfigMap
 	if err := yaml.Unmarshal(raw, &cm); err != nil {
 		t.Fatal(err)
+	}
+	// A shared operator caches only ConfigMaps with AerolVM's label
+	// (SharedConfigMapSelector): without it, the pod templates would be
+	// "not there" for it.
+	if !SharedConfigMapSelector().Matches(labels.Set(cm.Labels)) {
+		t.Fatalf("the pod templates carry labels %v, which a shared operator's cache leaves out", cm.Labels)
 	}
 	c := testCluster()
 	for _, role := range []string{TemplateServer, TemplateGateway, TemplateWorker} {

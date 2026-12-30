@@ -510,9 +510,13 @@ then opens the log in its own volume.
 ## After a Control Cell Restore: Re-apply Revocations
 
 **Before the restore**, read the part on sandboxes made after the backup,
-at the end of this section. Within minutes of the restore, workers destroy
-the ones older than about an hour, and the one setting that keeps them
-must change first.
+at the end of this section. When the restore gives the cell a new
+generation id, workers hold those sandboxes for a person to decide. When
+it gives none, or on a worker that runs a build from before cell
+generation ids, workers destroy the ones older than about an hour within
+minutes of the restore, and the one setting that keeps them must change
+first.
+
 
 A backup holds the cluster's records as they were when it was taken. So a
 restore brings back what was revoked after that:
@@ -523,6 +527,9 @@ restore brings back what was revoked after that:
 | A deleted node, which the cell then denies | Yes | `aerolvm delete node <id> --force` |
 | A join token | Yes | `aerolvm delete jointoken <id>` |
 | `deny_subjects` in the identity file | No: it is a file on the nodes | Nothing to do |
+
+`aerolvm reapply-revocations` (steps 2 and 3 below) finds every revoke
+in the audit export and makes each one again, in one run.
 
 **When the restore gives the cell a new generation id** (the restore
 command says so; see [cell-generation.md](cell-generation.md)), each
@@ -562,23 +569,104 @@ As soon as the restored cell has a leader:
 
 1. Do not restart gateways or workers yet: a restart now loads the
    restored list, with the revoked tokens back in it.
-2. Find what was revoked or deleted since the backup:
+2. List what was revoked or deleted since the backup. This reads the
+   audit export and changes nothing:
 
    ```
-   aerolvm audit search --since <backup time, RFC3339> --export-dir <dir> \
-     --kind api --result ok --limit 0 \
-     | grep -E '"DELETE /v1/(tokens|cluster/nodes|cluster/join-tokens)/\{id\}"'
+   aerolvm reapply-revocations --since <backup time, RFC3339> \
+     --export s3://<bucket>[/<prefix>] \
+     --witness s3://<witness-bucket>/witness/ --dry-run
    ```
 
-   Use `--export s3://<bucket>[/<prefix>]` in place of `--export-dir` to
-   read the export from S3. Each line is one call: when, who
-   (`caller=`), and the ID it removed (`target=`). `/v1/tokens/` is an API
-   token, `/v1/cluster/nodes/` a node, and `/v1/cluster/join-tokens/` a
-   join token. sandboxd records every call that changes something,
-   unless `SB_AUDIT_API_RECORDS=off`.
-3. Revoke each one again with the command in the table.
-4. Check that `aerolvm token list`, `aerolvm get nodes` and
-   `aerolvm get jointokens` no longer show them.
+   `--witness` is the audit witness bucket
+   ([secrets-and-audit.md](secrets-and-audit.md#offline-verification-aerolvm-audit-verify)).
+   With it, only the nodes the witness knows are read, and each node's
+   records are checked against its witnessed heads. Use
+   `--export-dir <dir>` in place of `--export` to read a copy of the
+   export in a folder. Each line is one revoke: when, what (`token`,
+   `node` or `jointoken`), its ID, who made it, and the node that
+   recorded it. The command uses only records that link into their
+   node's chain, as `aerolvm audit search` does, and prints each node's
+   verdict. sandboxd records every call that changes something, unless
+   `SB_AUDIT_API_RECORDS=off`.
+
+   On machines, a node's ID is its host name. Check each `node` line
+   against `aerolvm get nodes`: if a node that joined after the restore
+   uses the same ID again, step 3 deletes that live node with `--force`
+   and denies it. Then do not run step 3. Revoke the other lines by hand,
+   with the table's commands.
+3. Run it again without `--dry-run`. A run that revokes needs
+   `--witness`: without the witnessed heads, an export someone wrote
+   passes the check. It shows the list, asks, then revokes each one
+   again, as the table says: a node with `--force`. A token or join token
+   that is already gone counts as done. A line that fails says why: fix
+   it, then run the command again, which is safe.
+
+   If a node's verdict is `FAIL`, its records may have been changed or
+   added, not only lost. Its revokes are listed as `skipped (export check
+   failed)` and not made, and the last line says the export failed. Run
+   [`aerolvm audit verify`](secrets-and-audit.md#offline-verification-aerolvm-audit-verify)
+   on the same export to see where that node's records stop checking out.
+   Once you know why, run again with `--include-failed-nodes` to make
+   them too, or revoke them by hand with the table's commands. Ask the
+   people who could have revoked something in that window, and revoke
+   what they name. `INCOMPLETE` most often means the export has not
+   caught up yet: the command makes what it found, and its last line
+   says some revokes may be missing. Wait a few minutes and run it again.
+
+   What `--witness` covers: each witnessed head vouches for its record
+   and every record before it in that node's chain, back to a gap in
+   the export or a retention stub. The records after a
+   node's newest witnessed head link to it, but no head vouches for
+   them, so anyone who can write the export could have added them. The
+   command never acts on those. It lists them as `skipped (after the
+   node's newest witnessed head; not covered by the witness)` and exits
+   3. A running node ships a new head every 30 seconds, so run the
+   command again a minute later and it makes them. A node that stopped
+   (it died, or it was shut down for the restore) never ships another
+   head: up to its last 30 seconds of records stay listed, its verdict
+   is `INCOMPLETE`, and a person decides on each one. Check each with
+   the person who made it. Then revoke it by hand with the table's
+   commands, or run the command at a terminal with
+   `--include-unwitnessed-tail`, which makes them too. That flag never
+   goes with `--yes` or `--no-witness`. A line that says `skipped
+   (before a gap or a retention stub in the node's chain; not covered by
+   the witness)` is in a node whose export lost records, or sits before
+   a retention stub. A stub is what retention leaves of an old record,
+   and its hash cannot be checked. No head links to the record, so check
+   it by hand.
+
+   A record of the window that retention cut to a stub is listed under
+   `record(s) in the window were cut to retention stubs`, and the command
+   exits 3. What it said is gone, so a revoke among them is not made. A
+   stub keeps the links of the record it replaced, so the chain still
+   checks out: this list is the only sign. Retention cuts only records
+   older than its setting (`SB_SECRET_AUDIT_RETENTION_DAYS`), so a stub
+   in a recent window is rare. Check each listed record against the
+   customer's own copy of the audit log (their SIEM, or the export's
+   history), then revoke by hand what it says.
+
+   With no witness bucket, `--no-witness` takes the place of `--witness`.
+   It runs at a terminal only: it asks, and never goes with `--yes`.
+   Read each line before you answer: a node that rewrote its whole
+   history, or an export of a node that never was, passes the check.
+
+   A node the restored cell has no record of (it joined after the backup)
+   is denied too: the forced delete writes its deny record. Until then
+   the restored servers accept its certificate, because they have no
+   record of its key. A node line that says `not_denied` means a server
+   of the cell runs a build too old to deny such a node: it answered 404
+   and denied nothing. The gateways and workers that saw the delete still
+   refuse the node's certificate (the carry, in
+   [cell-generation.md](cell-generation.md)). The servers, and a gateway
+   or worker started after the delete, do not: they accept it until it
+   ends, at most 90 days after it was issued. Finish the upgrade of the
+   servers, then run the command again. Until then, make sure that
+   machine is shut down and its disk is destroyed, so its key cannot be
+   used.
+4. Check that `aerolvm token list` and `aerolvm get jointokens` no longer
+   show them, and that `aerolvm get deniednodes` lists each deleted node
+   (all but the `not_denied` ones).
 5. Now restart the gateways, one at a time, so each reads the corrected
    list. Clients call the gateways, so this is where a token is checked
    first. On Kubernetes, delete one gateway's pod and wait until its
@@ -610,12 +698,31 @@ As soon as the restored cell has a leader:
 On a remote cell (BYOC), API tokens, join tokens and your gateways and
 workers are the customer's admin's to revoke or delete
 ([who may call what](byoc-fleet-tickets.md#who-may-call-what-on-a-remote-cell)).
-So Aerol restores the cell, and the customer's admin runs the steps above.
+So Aerol restores the cell, and the customer's admin runs the steps above,
+with the customer's own audit export. A delete of one of the cell's own
+servers is Aerol's, made with a fleet ticket, and Aerol makes it again as
+part of the restore. If the export holds one, the re-apply command
+reports it as failed (`403`, `server_node`) and goes on with the others.
 
-Sandboxes made after the backup are not in the restored cell. Each
-worker checks its sandboxes against the cell every
-`SB_RECONCILE_INTERVAL` (5 minutes by default), restart or not. So within
-minutes of the restore, for each sandbox the cell has no placement for:
+Sandboxes made after the backup are not in the restored cell.
+
+**When the restore gives the cell a new generation id** (every
+`sandboxd restore --bootstrap` and `recover-quorum` does), each worker
+holds every sandbox it runs. Nothing starts, stops, moves or deletes a
+held sandbox on the cell's word, and it keeps running. Most holds end by
+themselves within minutes, when the worker proves that nothing changed
+since the backup. The rest wait for a person: after an hour the
+`SandboxdRestoreHoldsWaiting` alert fires, and you decide on each one with
+`aerolvm unplaced list`, then `keep` or `delete`
+([Restore holds waiting](cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting)).
+There is nothing to change before the restore.
+
+**When the restore gives no new id**, or on a worker that runs a build
+from before cell generation ids, the old rule applies. Each worker checks
+its sandboxes against the cell every `SB_RECONCILE_INTERVAL` (5 minutes by
+default), restart or not. So within minutes of the restore, for each
+sandbox the cell has no placement for:
+
 
 - Younger than `SB_AUDIT_DELETED_GRACE` (1 hour by default) less
   1 minute: the worker places it again, and it keeps working.
@@ -642,12 +749,20 @@ deletes for that long (at most `SB_AUDIT_DELETED_INDEX_MAX` records in
 all, 100000 by default). Set it back once the workers have placed their
 sandboxes again.
 
-Not built yet (plans/managed-sandbox-plane.md Phase 3 item 7): a cell
-generation that makes every node read the whole token list again after a
-restore, a list on each gateway that keeps refusing what it saw revoked,
-one `aerolvm` command that re-applies the revocations, a command that
-lists denied nodes, and a put-back after a restore that keeps every
-sandbox a worker still holds. Until then, use the steps above.
+Built (plans/managed-sandbox-plane.md Phase 3 item 7), in
+[cell-generation.md](cell-generation.md) and above:
+
+- The cell generation. A restore gives the cell a new id, and every
+  gateway and worker then reads the whole token list and the deleted
+  nodes again.
+- The carry. Each gateway and worker keeps refusing the tokens and node
+  certificates it saw revoked, after the restore too.
+- The put-back. A worker keeps every sandbox it still holds, and the
+  ones the restored cell does not know wait for a person
+  ([Restore holds waiting](cell-generation.md#restore-holds-waiting-sandboxdrestoreholdswaiting)).
+- The re-apply. `aerolvm reapply-revocations` makes every revoke after
+  the backup again (steps 2 and 3), and `aerolvm get deniednodes` lists
+  the deleted nodes (step 4).
 
 ## Rollback
 

@@ -100,6 +100,15 @@ func RemoteCellServerForTest(t *testing.T) (*Cluster, config.Config) {
 	return rc.orch, rc.orch.cfg
 }
 
+// RemoteCellAndGatewayForTest is RemoteCellServerForTest with the lab's
+// gateway agent too, for action_log_delivery_e2e_test.go: the gateway
+// pulls the action log from the orchestrator over the real link.
+func RemoteCellAndGatewayForTest(t *testing.T) (*Cluster, config.Config, *Agent) {
+	rc := startRemoteCell(t, http.NotFoundHandler())
+	writeActiveVersionForTest(t, rc.orch)
+	return rc.orch, rc.orch.cfg, rc.gw
+}
+
 // The full-stack action-log test (action_log_e2e_test.go) needs each
 // InApply route's state set up first, so its call makes a raft write. The
 // helpers below write that state straight into the lab's Raft log; none
