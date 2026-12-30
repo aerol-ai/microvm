@@ -105,9 +105,10 @@ def tagged_for(got, run):
 
 def bucket_policy(bucket, writer):
     """The stack's IssuerBucketPolicy: anyone may read the two documents,
-    and nothing else, over TLS 1.2 or later; and only the writers may put
-    or delete an object. The stack names its three roles there; this run
-    has one writer, its own principal (principal_arn)."""
+    and nothing else, over TLS 1.2 or later; only the writers may put an
+    object, and only the installer may delete one. The stack names two
+    writer roles and its installer's role there; this run is all three,
+    its own principal (principal_arn)."""
     whole = ["arn:aws:s3:::" + bucket, "arn:aws:s3:::%s/*" % bucket]
     return {"Version": "2012-10-17", "Statement": [
         {"Sid": "AnyoneReadsTheTwoIssuerDocuments", "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject",
@@ -117,7 +118,11 @@ def bucket_policy(bucket, writer):
         {"Sid": "OnlyTls12OrLater", "Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": whole,
          "Condition": {"NumericLessThan": {"s3:TlsVersion": "1.2"}}},
         {"Sid": "OnlyTheIssuerRolesWrite", "Effect": "Deny", "Principal": "*",
-         "Action": ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"],
+         "Action": ["s3:PutObject"],
+         "Resource": "arn:aws:s3:::%s/*" % bucket,
+         "Condition": {"ArnNotEquals": {"aws:PrincipalArn": [writer]}}},
+        {"Sid": "OnlyTheInstallerDeletes", "Effect": "Deny", "Principal": "*",
+         "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
          "Resource": "arn:aws:s3:::%s/*" % bucket,
          "Condition": {"ArnNotEquals": {"aws:PrincipalArn": [writer]}}}]}
 

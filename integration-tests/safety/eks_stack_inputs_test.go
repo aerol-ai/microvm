@@ -1020,7 +1020,9 @@ if sys.argv[2] == "charts":
     sys.exit(0)
 
 if sys.argv[2] == "seed":
-    # IssuerSeedFunction: each run's bucket starts as run["aws"] says.
+    # IssuerSeedFunction: each run's bucket starts as run["aws"] says,
+    # and its environment is run["env"], as the template sets it.
+    import os
     class Clock:
         slept = 0
 
@@ -1034,6 +1036,9 @@ if sys.argv[2] == "seed":
         boto3.STATE.update(run["aws"])
         del boto3.CLIENTS[:]
         Clock.slept = 0
+        for k in ("BUCKET", "AWS_REGION", "URL_SUFFIX"):
+            os.environ.pop(k, None)
+        os.environ.update(run.get("env", {}))
         sent = []
         index.respond = lambda event, status, reason="": sent.append([status, reason])
         index.handler(run["event"], None)
