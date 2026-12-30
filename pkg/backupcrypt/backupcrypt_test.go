@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"filippo.io/age"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -579,6 +580,7 @@ func TestCheckAWS(t *testing.T) {
 	const arn = "arn:aws:kms:eu-west-1:111122223333:key/" + testKeyID
 	load := loadAWSConfig
 	t.Cleanup(func() { loadAWSConfig = load })
+	t.Cleanup(SetCheckAWSWindowForTest(60 * time.Millisecond))
 	loaded := 0
 	var creds aws.CredentialsProvider = credentials.NewStaticCredentialsProvider("AKIDEXAMPLE", "secret", "")
 	var loadErr error
@@ -595,6 +597,23 @@ func TestCheckAWS(t *testing.T) {
 	op := parse(t, "customer="+newHybrid(t).Recipient().String()+",operator=awskms:"+arn)
 	if err := CheckAWS(context.Background(), op); err != nil {
 		t.Fatalf("with credentials: %v", err)
+	}
+	// The Pod Identity agent answers late: the check tries again.
+	tries := 0
+	creds = aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+		if tries++; tries < 3 {
+			return aws.Credentials{}, errors.New("connection refused")
+		}
+		return aws.Credentials{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "secret"}, nil
+	})
+	if err := CheckAWS(context.Background(), op); err != nil || tries != 3 {
+		t.Fatalf("credentials on the third try: %v after %d tries", err, tries)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	creds = aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) { return aws.Credentials{}, errors.New("down") })
+	if err := CheckAWS(ctx, op); err == nil {
+		t.Fatal("a cancelled start waited on")
 	}
 	for _, tc := range []struct {
 		name string

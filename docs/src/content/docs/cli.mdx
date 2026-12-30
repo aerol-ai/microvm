@@ -405,10 +405,10 @@ A server with `SB_BACKUP_RECIPIENTS` encrypts the file itself, and the command s
 
 ```bash
 aerolvm backup verify --input server-0.tar.gz.age --identity backup.key
-aerolvm backup decrypt --input server-0.tar.gz.age --output server-0.tar.gz --identity backup.key
+aerolvm backup decrypt --input server-0.tar.gz.age --output server-0.tar.gz --identity backup.key --sha256 <the SHA-256 aerolvm backup printed>
 ```
 
-`verify` checks every byte and writes nothing. `decrypt` writes the plain file and prints its SHA-256. `--identity` is an age key file, or `awskms:<key ARN>` for the operator's AWS KMS key. See [Encrypt server backups](/cluster/backup/#encrypt-server-backups).
+`verify` checks every byte and writes nothing. `decrypt` refuses a file whose SHA-256 is not `--sha256`, then writes the plain file and prints its SHA-256. `--identity` is an age key file, or `awskms:<key ARN>` for the operator's AWS KMS key. See [Encrypt server backups](/cluster/backup/#encrypt-server-backups).
 
 ### After a restore
 

@@ -618,6 +618,7 @@ const backupHelp = `Back up one server to a file while it runs, or open an encry
 
 Usage: aerolvm backup --node <server> --output <file> [--json]
        aerolvm backup decrypt --input <file> --output <file> --identity <key>...
+                              --sha256 <the backup's SHA-256>
                               [--cluster-id <id>] [--json]
        aerolvm backup verify --input <file> [--identity <key>]... [--cluster-id <id>] [--json]
 
@@ -645,7 +646,13 @@ cell can read it.
 A server with SB_BACKUP_RECIPIENTS encrypts the backup as it writes it,
 for those keys, and the CLI says so. Any one of the keys opens it:
 
-  decrypt   writes the plain archive to --output, and its SHA-256 to
+  decrypt   checks the backup's SHA-256 against --sha256 first: the one
+            the backup job recorded (status.backup.lastSuccess.sha256, the
+            object's sha256 metadata, or what aerolvm backup printed).
+            Anyone with a recipient's public key can make a file that
+            opens, so --sha256 is required unless
+            --insecure-no-input-sha256 is given. It then writes the plain
+            archive to --output, and its SHA-256 to
             <output>.sha256. A restore of the plain file needs that SHA-256
             (sandboxd restore --sha256, restoreFrom.sha256) and refuses
             without it: anyone who can write a file could make one. It

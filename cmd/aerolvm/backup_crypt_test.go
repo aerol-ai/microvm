@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -47,6 +48,8 @@ func tarGz(t *testing.T, entries ...string) []byte {
 type encryptedBackup struct {
 	sealed, plain []byte
 	recipients    string
+	// recipientLine is its SB_BACKUP_RECIPIENTS: public keys only.
+	recipientLine string
 	keyFile       string
 }
 
@@ -56,13 +59,29 @@ func newEncryptedBackup(t *testing.T, dir string) encryptedBackup {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rs, err := backupcrypt.ParseRecipients("customer=" + cust.Recipient().String())
+	eb := newEncryptedBackupFor(t, "customer="+cust.Recipient().String())
+	eb.keyFile = filepath.Join(dir, "customer.key")
+	if err := os.WriteFile(eb.keyFile, []byte("# public key: "+cust.Recipient().String()+"\n"+cust.String()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return eb
+}
+
+// newEncryptedBackupFor is a backup encrypted for line's public keys: what
+// anyone who holds them can make.
+func newEncryptedBackupFor(t *testing.T, line string) encryptedBackup {
+	t.Helper()
+	rs, err := backupcrypt.ParseRecipients(line)
 	if err != nil {
 		t.Fatal(err)
 	}
 	desc := backupcrypt.Describe(rs)
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
 	plain := tarGz(t, backupManifestName, "hostname=node-a\nsandboxd_version=v0.8.1\nencrypted_for="+desc+"\n",
-		"./var/lib/sandboxd/state.db", strings.Repeat("db", 40000))
+		"./var/lib/sandboxd/state.db", strings.Repeat("db", 40000)+hex.EncodeToString(b))
 	var sealed bytes.Buffer
 	w, err := backupcrypt.Encrypt(context.Background(), &sealed, rs, "")
 	if err != nil {
@@ -74,11 +93,7 @@ func newEncryptedBackup(t *testing.T, dir string) encryptedBackup {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	keyFile := filepath.Join(dir, "customer.key")
-	if err := os.WriteFile(keyFile, []byte("# public key: "+cust.Recipient().String()+"\n"+cust.String()+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return encryptedBackup{sealed: sealed.Bytes(), plain: plain, recipients: desc, keyFile: keyFile}
+	return encryptedBackup{sealed: sealed.Bytes(), plain: plain, recipients: desc, recipientLine: line}
 }
 
 func writeFile(t *testing.T, path string, b []byte) string {
@@ -121,8 +136,10 @@ func TestBackupDecrypt(t *testing.T) {
 	dir := t.TempDir()
 	eb := newEncryptedBackup(t, dir)
 	in := writeFile(t, filepath.Join(dir, "b.tar.gz.age"), eb.sealed)
+	inSum := sha256.Sum256(eb.sealed)
+	recorded := hex.EncodeToString(inSum[:]) // what the backup job recorded
 	out := filepath.Join(dir, "b.tar.gz")
-	if code := h.run("backup", "decrypt", "--input", in, "--output", out, "--identity", eb.keyFile); code != exitOK {
+	if code := h.run("backup", "decrypt", "--input", in, "--output", out, "--identity", eb.keyFile, "--sha256", strings.ToUpper(recorded)); code != exitOK {
 		t.Fatal(h.transcript(code))
 	}
 	got, err := os.ReadFile(out)
@@ -141,33 +158,45 @@ func TestBackupDecrypt(t *testing.T) {
 		t.Fatalf("%s.sha256 = %q, %v", out, got, err)
 	}
 	out2 := filepath.Join(dir, "b2.tar.gz")
-	if code := h.run("backup", "decrypt", "--input", in, "--output", out2, "--identity", eb.keyFile, "--json"); code != exitOK {
+	if code := h.run("backup", "decrypt", "--input", in, "--output", out2, "--identity", eb.keyFile, "--sha256", recorded, "--json"); code != exitOK {
 		t.Fatal(h.transcript(code))
 	}
 	var res backupDecryptResult
 	h.jsonOut(&res)
-	if res.SHA256 != hex.EncodeToString(sum[:]) || res.Bytes != int64(len(eb.plain)) || res.Output != out2 || res.SHA256File != out2+".sha256" {
+	if res.SHA256 != hex.EncodeToString(sum[:]) || res.Bytes != int64(len(eb.plain)) || res.Output != out2 || res.SHA256File != out2+".sha256" || res.InputSHA256 != recorded {
 		t.Fatalf("--json = %+v", res)
+	}
+	// Only with the flag that says so, a file is opened unchecked.
+	out4 := filepath.Join(dir, "b4.tar.gz")
+	if code := h.run("backup", "decrypt", "--input", in, "--output", out4, "--identity", eb.keyFile, "--insecure-no-input-sha256"); code != exitOK {
+		t.Fatal(h.transcript(code))
 	}
 
 	stranger, _ := agelib.GenerateHybridIdentity()
 	otherKey := writeFile(t, filepath.Join(dir, "other.key"), []byte(stranger.String()+"\n"))
 	cut := writeFile(t, filepath.Join(dir, "cut.age"), eb.sealed[:len(eb.sealed)-40])
 	plainIn := writeFile(t, filepath.Join(dir, "plain.tar.gz"), eb.plain)
+	// A file someone put in the bucket, made with the customer's public
+	// key: it opens, and it is not the backup the job recorded.
+	forged := writeFile(t, filepath.Join(dir, "forged.age"), newEncryptedBackupFor(t, eb.recipientLine).sealed)
+	unchecked := "--insecure-no-input-sha256"
 	for _, tc := range []struct {
 		name string
 		args []string
 		code int
 		say  string
 	}{
-		{name: "another key", args: []string{"--input", in, "--identity", otherKey}, code: exitError, say: "none of the keys given opens it"},
-		{name: "a cut file", args: []string{"--input", cut, "--identity", eb.keyFile}, code: exitError, say: "did not open to the end"},
-		{name: "a plain file", args: []string{"--input", plainIn, "--identity", eb.keyFile}, code: exitError, say: "not encrypted"},
-		{name: "a missing file", args: []string{"--input", filepath.Join(dir, "none"), "--identity", eb.keyFile}, code: exitError, say: "no such file"},
-		{name: "no key", args: []string{"--input", in}, code: exitUsage, say: "--identity is required"},
-		{name: "a bad key file", args: []string{"--input", in, "--identity", in}, code: exitUsage, say: "not a file of age secret keys"},
-		{name: "no input", args: []string{"--identity", eb.keyFile}, code: exitUsage, say: "--input"},
-		{name: "an extra argument", args: []string{"--input", in, "--identity", eb.keyFile, "extra"}, code: exitUsage, say: "unexpected argument"},
+		{name: "a forged file", args: []string{"--input", forged, "--identity", eb.keyFile, "--sha256", recorded}, code: exitError, say: "not the backup the job stored; nothing was decrypted"},
+		{name: "no --sha256", args: []string{"--input", in, "--identity", eb.keyFile}, code: exitUsage, say: "--sha256 is required"},
+		{name: "a bad --sha256", args: []string{"--input", in, "--identity", eb.keyFile, "--sha256", "xyz"}, code: exitUsage, say: "--sha256 must be"},
+		{name: "another key", args: []string{"--input", in, "--identity", otherKey, "--sha256", recorded}, code: exitError, say: "none of the keys given opens it"},
+		{name: "a cut file", args: []string{"--input", cut, "--identity", eb.keyFile, unchecked}, code: exitError, say: "did not open to the end"},
+		{name: "a plain file", args: []string{"--input", plainIn, "--identity", eb.keyFile, unchecked}, code: exitError, say: "not encrypted"},
+		{name: "a missing file", args: []string{"--input", filepath.Join(dir, "none"), "--identity", eb.keyFile, unchecked}, code: exitError, say: "no such file"},
+		{name: "no key", args: []string{"--input", in, unchecked}, code: exitUsage, say: "--identity is required"},
+		{name: "a bad key file", args: []string{"--input", in, "--identity", in, unchecked}, code: exitUsage, say: "not a file of age secret keys"},
+		{name: "no input", args: []string{"--identity", eb.keyFile, unchecked}, code: exitUsage, say: "--input"},
+		{name: "an extra argument", args: []string{"--input", in, "--identity", eb.keyFile, unchecked, "extra"}, code: exitUsage, say: "unexpected argument"},
 		{name: "a bad flag", args: []string{"--bad"}, code: exitUsage, say: "-bad"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -185,12 +214,12 @@ func TestBackupDecrypt(t *testing.T) {
 			}
 		})
 	}
-	if code := h.run("backup", "decrypt", "--input", in, "--output", out, "--identity", eb.keyFile); code != exitUsage {
+	if code := h.run("backup", "decrypt", "--input", in, "--output", out, "--identity", eb.keyFile, "--sha256", recorded); code != exitUsage {
 		t.Fatalf("over an existing file: %s", h.transcript(code))
 	}
 	out3 := filepath.Join(dir, "b3.tar.gz")
 	writeFile(t, out3+".sha256", []byte("someone else's"))
-	if code := h.run("backup", "decrypt", "--input", in, "--output", out3, "--identity", eb.keyFile); code != exitUsage {
+	if code := h.run("backup", "decrypt", "--input", in, "--output", out3, "--identity", eb.keyFile, "--sha256", recorded); code != exitUsage {
 		t.Fatalf("over an existing .sha256: %s", h.transcript(code))
 	}
 	if _, err := os.Stat(out3); err == nil {

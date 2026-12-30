@@ -51,8 +51,10 @@ import (
 // AES-256 holds against a quantum computer, so the stanza carries age's
 // "postquantum" label when the other recipients are post-quantum, and
 // none when they are classic X25519 keys: either is true of it. The file
-// key goes to KMS inside TLS, so with the label the KMS client speaks only
-// TLS 1.3 with a hybrid post-quantum key exchange (pqTLSConfig): a
+// key goes to KMS inside TLS, so the KMS client speaks only TLS 1.3 with a
+// hybrid post-quantum key exchange (pqTLSConfig) to encrypt for a labelled
+// stanza, and always to decrypt (AWS KMS offers it on every endpoint:
+// https://docs.aws.amazon.com/kms/latest/developerguide/pqtls.html): a
 // classical handshake fails the call, never quietly weakens the file.
 //
 // The /1 is this layout's version: another layout gets another type, and
@@ -150,8 +152,9 @@ func parseKMSKey(arn string) (*kmsKey, error) {
 // offer: hybrid ML-KEM groups only. Go applies CurvePreferences as a
 // filter on its own list, so GODEBUG=tlsmlkem=0 leaves none, and the
 // handshake fails rather than falling back to a classical one. AWS KMS
-// takes X25519MLKEM768 on every endpoint, FIPS ones included (its
-// "Using hybrid post-quantum TLS" guide); CloudTrail shows the group in
+// takes X25519MLKEM768 on every endpoint, FIPS ones included
+// (https://docs.aws.amazon.com/kms/latest/developerguide/pqtls.html);
+// CloudTrail shows the group in
 // tlsDetails.keyExchange.
 var pqGroups = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
 
@@ -279,21 +282,16 @@ const hybridStanzaType = "mlkem768x25519"
 // Unwrap opens a stanza for this key, if the header has one: each that
 // names the key in turn (a multi-Region key has one id in every region),
 // and the first error when none opens. Every check of a stanza comes
-// before its call to KMS. The call is post-quantum (pqTLSConfig) when the
-// file is: when every other stanza is a post-quantum one.
+// before its call to KMS. The call is always post-quantum (pqTLSConfig):
+// the header's stanza types say whether the file is, and nothing has
+// checked the header yet, so they never choose a weaker link.
 func (i *KMSIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
-	pq := true
-	for _, s := range stanzas {
-		if s.Type != KMSStanzaType && s.Type != hybridStanzaType {
-			pq = false
-		}
-	}
 	var first error
 	for _, s := range stanzas {
 		if s.Type != KMSStanzaType || len(s.Args) == 0 || s.Args[0] != i.key.id {
 			continue
 		}
-		key, err := i.unwrap(s, pq)
+		key, err := i.unwrap(s)
 		if err == nil {
 			return key, nil
 		}
@@ -307,7 +305,7 @@ func (i *KMSIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
 	return nil, age.ErrIncorrectIdentity
 }
 
-func (i *KMSIdentity) unwrap(s *age.Stanza, pq bool) ([]byte, error) {
+func (i *KMSIdentity) unwrap(s *age.Stanza) ([]byte, error) {
 	if len(s.Args) != 3 || !cellShape.MatchString(s.Args[1]) || !archiveShape.MatchString(s.Args[2]) ||
 		len(s.Body) == 0 || len(s.Body) > maxWrappedKey {
 		return nil, errBadStanza
@@ -315,7 +313,7 @@ func (i *KMSIdentity) unwrap(s *age.Stanza, pq bool) ([]byte, error) {
 	if i.cell != "" && s.Args[1] != i.cell {
 		return nil, fmt.Errorf("%w: its KMS stanza is for cell %s, not %s", ErrOtherCell, s.Args[1], i.cell)
 	}
-	api, err := i.key.client(i.ctx, pq)
+	api, err := i.key.client(i.ctx, true)
 	if err != nil {
 		return nil, err
 	}
@@ -335,24 +333,64 @@ func (i *KMSIdentity) unwrap(s *age.Stanza, pq bool) ([]byte, error) {
 
 // CheckAWS is the start-time check for rs: a server whose recipients name
 // an AWS KMS key must have AWS credentials, or every backup would fail.
-// It makes no KMS call; with no KMS key it does nothing.
+// It makes no KMS call; with no KMS key it does nothing. A first failure is
+// tried again, with backoff, for checkAWSWindow: on EKS the Pod Identity
+// agent can answer late as a pod starts. Past it the server does not
+// start, and Kubernetes starts it again.
 func CheckAWS(ctx context.Context, rs []Recipient) error {
 	for _, r := range rs {
 		if r.kms == nil {
 			continue
 		}
-		cfg, err := loadAWSConfig(ctx, r.kms.region)
-		if err == nil && cfg.Credentials == nil {
-			err = errors.New("no credentials provider")
-		}
-		if err == nil {
-			cctx, cancel := context.WithTimeout(ctx, credentialsTimeout)
-			_, err = cfg.Credentials.Retrieve(cctx)
-			cancel()
-		}
-		if err != nil {
+		if err := waitForCredentials(ctx, r.kms.region); err != nil {
 			return fmt.Errorf("recipient %s is the AWS KMS key %s, and this server has no AWS credentials (%v). The operator key needs AWS; a cell without AWS names customer keys only", r.Name, r.kms.arn, err)
 		}
 	}
 	return nil
+}
+
+// checkAWSWindow is how long CheckAWS tries before it gives up.
+var checkAWSWindow = time.Minute
+
+// SetCheckAWSWindowForTest shortens checkAWSWindow until reset.
+func SetCheckAWSWindowForTest(d time.Duration) (reset func()) {
+	was := checkAWSWindow
+	checkAWSWindow = d
+	return func() { checkAWSWindow = was }
+}
+
+// waitForCredentials retrieves credentials for region until one try works,
+// ctx ends, or checkAWSWindow is spent; it returns the last error.
+func waitForCredentials(ctx context.Context, region string) error {
+	deadline := time.Now().Add(checkAWSWindow)
+	wait := checkAWSWindow / 60
+	for {
+		err := credentialsOnce(ctx, region)
+		if err == nil {
+			return nil
+		}
+		if time.Now().Add(wait).After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, checkAWSWindow/4)
+	}
+}
+
+func credentialsOnce(ctx context.Context, region string) error {
+	cfg, err := loadAWSConfig(ctx, region)
+	if err != nil {
+		return err
+	}
+	if cfg.Credentials == nil {
+		return errors.New("no credentials provider")
+	}
+	cctx, cancel := context.WithTimeout(ctx, credentialsTimeout)
+	defer cancel()
+	_, err = cfg.Credentials.Retrieve(cctx)
+	return err
 }

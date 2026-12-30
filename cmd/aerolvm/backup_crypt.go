@@ -17,6 +17,7 @@ import (
 	agelib "filippo.io/age"
 
 	"github.com/aerol-ai/microvm/pkg/backupcrypt"
+	"github.com/aerol-ai/microvm/pkg/backupwire"
 )
 
 // aerolvm backup decrypt and aerolvm backup verify: open a backup a server
@@ -37,6 +38,8 @@ type backupDecryptResult struct {
 	SHA256 string `json:"sha256"`
 	// SHA256File holds SHA256 beside Output, as sha256sum writes it.
 	SHA256File string `json:"sha256_file"`
+	// InputSHA256 is the encrypted file's, checked against --sha256.
+	InputSHA256 string `json:"input_sha256"`
 }
 
 // backupVerifyResult is what verify --json prints.
@@ -74,6 +77,10 @@ func runBackupDecrypt(ctx context.Context, a *app, args []string) int {
 	fs.Var(&specs, "identity", "")
 	var cell string
 	fs.StringVar(&cell, "cluster-id", "", "")
+	var inputSHA string
+	var noInputSHA bool
+	fs.StringVar(&inputSHA, "sha256", "", "")
+	fs.BoolVar(&noInputSHA, "insecure-no-input-sha256", false, "")
 	pos, _, err := parseArgs(fs, args)
 	switch {
 	case err != nil:
@@ -84,6 +91,13 @@ func runBackupDecrypt(ctx context.Context, a *app, args []string) int {
 		return a.usageError(c, verb, "--input (the encrypted backup) and --output (the plain file to write) are required")
 	case len(specs) == 0:
 		return a.usageError(c, verb, "--identity is required: an age key file, or awskms:<key ARN>")
+	case inputSHA == "" && !noInputSHA:
+		// Anyone who can write the bucket and holds a recipient's public
+		// key can make an age file that opens: only the SHA-256 the backup
+		// job recorded says it is the backup.
+		return a.usageError(c, verb, "--sha256 is required: the backup's SHA-256 as the backup job recorded it (status.backup.lastSuccess.sha256, the object's sha256 metadata, or what aerolvm backup printed). --insecure-no-input-sha256 skips the check")
+	case inputSHA != "" && !backupwire.ValidSHA256(strings.ToLower(inputSHA)):
+		return a.usageError(c, verb, "--sha256 must be a SHA-256, 64 hex characters")
 	}
 	for _, p := range []string{output, output + sha256Suffix} {
 		if _, err := os.Lstat(p); err == nil {
@@ -94,7 +108,7 @@ func runBackupDecrypt(ctx context.Context, a *app, args []string) int {
 	if err != nil {
 		return a.usageError(c, verb, "--identity: %v", err)
 	}
-	res, err := decryptBackup(input, output, ids)
+	res, err := decryptBackup(input, output, ids, strings.ToLower(inputSHA))
 	if err != nil {
 		return a.fail(c, err, exitError)
 	}
@@ -107,15 +121,30 @@ func runBackupDecrypt(ctx context.Context, a *app, args []string) int {
 	return exitOK
 }
 
-// decryptBackup writes the plain archive in input to output. Every chunk is
+// decryptBackup writes the plain archive in input to output. The input's
+// SHA-256 must be wantSHA (the backup job's record) before anything is
+// decrypted; "" skips that (--insecure-no-input-sha256). Every chunk is
 // checked before output exists: a changed or cut file leaves nothing.
-func decryptBackup(input, output string, ids []agelib.Identity) (backupDecryptResult, error) {
+func decryptBackup(input, output string, ids []agelib.Identity, wantSHA string) (backupDecryptResult, error) {
 	res := backupDecryptResult{Input: input, Output: output}
 	in, err := os.Open(input)
 	if err != nil {
 		return res, err
 	}
 	defer in.Close()
+	ih := sha256.New()
+	if _, err := io.Copy(ih, in); err != nil {
+		return res, fmt.Errorf("read %s: %w", input, err)
+	}
+	res.InputSHA256 = hex.EncodeToString(ih.Sum(nil))
+	if wantSHA != "" && res.InputSHA256 != wantSHA {
+		return res, fmt.Errorf("%s has SHA-256 %s, not %s: not the backup the job stored; nothing was decrypted", input, res.InputSHA256, wantSHA)
+	}
+	// The same open file, read again from its start: what was checked is
+	// what is decrypted.
+	if _, err := in.Seek(0, io.SeekStart); err != nil {
+		return res, err
+	}
 	plain, format, err := backupcrypt.Open(in, ids)
 	if err != nil {
 		return res, err

@@ -99,7 +99,9 @@ SB_BACKUP_RECIPIENTS=customer=age1pq1...,operator=awskms:<key ARN>
   (a new random id). Give servers `kms:Encrypt` only; give `kms:Decrypt`
   only to the drill and break-glass roles. The key never leaves KMS.
 - A value that does not parse stops the server at start. So does a KMS key
-  on a server with no AWS credentials. Unset, backups stay plain.
+  on a server with no AWS credentials: at start the server tries for about
+  a minute (on EKS the Pod Identity agent can answer late), then stops, and
+  Kubernetes starts it again. Unset, backups stay plain.
 - If the KMS call fails during a backup, the backup fails: no file, nothing
   sent. It never falls back to plain or to the customer key alone. The
   `AerolVMBackupFailing` and then `AerolVMBackupStale` alerts fire.
@@ -126,7 +128,7 @@ To read it, give a recipient's key with `--identity`: an age key file, or
 
 ```bash
 aerolvm backup verify --input server-0.tar.gz.age --identity backup.key
-aerolvm backup decrypt --input server-0.tar.gz.age --output server-0.tar.gz --identity awskms:<key ARN>
+aerolvm backup decrypt --input server-0.tar.gz.age --output server-0.tar.gz --identity awskms:<key ARN> --sha256 <recorded SHA-256>
 sudo sandboxd restore --input server-0.tar.gz.age --identity backup.key --force
 ```
 
@@ -136,8 +138,11 @@ only when every byte checked out, and writes its SHA-256 beside it
 value and refuses without it. `sandboxd restore
 --bootstrap` checks `--sha256` against the encrypted file, then opens it with
 `--identity`; without a key that opens it, it refuses with `NoBackupKey`. A
-restore pod the operator makes has no key: decrypt the backup first, and give
-`restoreFrom` the plain file with its SHA-256.
+restore pod the operator makes has no key: decrypt the backup first, with
+`--sha256` set to `status.backup.lastSuccess.sha256` (the object's `sha256`
+metadata): `decrypt` refuses any other file, as anyone with a recipient's
+public key can make one that opens. Then give `restoreFrom` the plain file,
+with the SHA-256 `decrypt` wrote to `<output>.sha256`.
 
 ### Scheduled backups to S3 (Kubernetes)
 

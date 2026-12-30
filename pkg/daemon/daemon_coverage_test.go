@@ -28,6 +28,7 @@ import (
 	fcruntime "github.com/aerol-ai/microvm/internal/runtime/firecracker"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/docker"
 	"github.com/aerol-ai/microvm/pkg/docker/netrules"
@@ -116,6 +117,8 @@ func TestRun_KMSBackupRecipientWithoutAWSStopsTheServer(t *testing.T) {
 	t.Setenv("SB_PUBLIC_HOST", "localhost")
 	t.Setenv("SB_DB_PATH", filepath.Join(t.TempDir(), "state.db"))
 	t.Setenv("SB_BACKUP_RECIPIENTS", "operator=awskms:arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab")
+	// It tries for a minute in production; a moment here.
+	t.Cleanup(backupcrypt.SetCheckAWSWindowForTest(200 * time.Millisecond))
 	// No AWS credentials anywhere: none in the environment or files, no
 	// container or web identity, no instance role.
 	none := filepath.Join(t.TempDir(), "none")

@@ -65,16 +65,22 @@ func TestPostQuantumFilesNeedPostQuantumTLS(t *testing.T) {
 		customer  string
 		stanzas   []*age.Stanza // what Unwrap sees beside the KMS stanza
 		wantError bool
+		// decryptError: Decrypt is post-quantum whatever the header says
+		// (its stanza types are not checked yet), so a classical server
+		// fails it even for a classic file.
+		decryptError bool
 	}{
 		{name: "post-quantum file, P-256 only", server: func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.CurveP256} },
-			customer: pqCustomer, stanzas: []*age.Stanza{{Type: hybridStanzaType}}, wantError: true},
+			customer: pqCustomer, stanzas: []*age.Stanza{{Type: hybridStanzaType}}, wantError: true, decryptError: true},
 		{name: "post-quantum file, TLS 1.2 only", server: func(c *tls.Config) { c.MaxVersion = tls.VersionTLS12 },
-			customer: pqCustomer, stanzas: []*age.Stanza{{Type: hybridStanzaType}}, wantError: true},
+			customer: pqCustomer, stanzas: []*age.Stanza{{Type: hybridStanzaType}}, wantError: true, decryptError: true},
 		{name: "post-quantum file, X25519MLKEM768", server: func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768} },
 			customer: pqCustomer, stanzas: []*age.Stanza{{Type: hybridStanzaType}}},
 		{name: "operator only, P-256 only", server: func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.CurveP256} },
-			wantError: true},
+			wantError: true, decryptError: true},
 		{name: "classic file, P-256 only", server: func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.CurveP256} },
+			customer: classicCustomer, stanzas: []*age.Stanza{{Type: "X25519"}}, decryptError: true},
+		{name: "classic file, X25519MLKEM768", server: func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768} },
 			customer: classicCustomer, stanzas: []*age.Stanza{{Type: "X25519"}}},
 	}
 	for _, tc := range cases {
@@ -93,8 +99,8 @@ func TestPostQuantumFilesNeedPostQuantumTLS(t *testing.T) {
 			}
 			kms := &age.Stanza{Type: KMSStanzaType, Args: []string{testKeyID, cellA, strings.Repeat("a", 32)}, Body: []byte("blob")}
 			_, err = kmsIdentity(t, arn).Unwrap(append(tc.stanzas, kms))
-			if gotErr := err != nil; gotErr != tc.wantError {
-				t.Fatalf("Unwrap: %v, want an error %v", err, tc.wantError)
+			if gotErr := err != nil; gotErr != tc.decryptError {
+				t.Fatalf("Unwrap: %v, want an error %v", err, tc.decryptError)
 			}
 		})
 	}

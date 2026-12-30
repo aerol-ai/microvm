@@ -43,8 +43,8 @@ import (
 	"filippo.io/age"
 )
 
-// The archive's formats, as the backup route's format header and the S3
-// object's metadata name them.
+// The archive's formats, as the backup route's format header names
+// them.
 const (
 	// FormatPlain is a gzipped tar.
 	FormatPlain = "tar.gz"

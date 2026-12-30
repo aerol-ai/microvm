@@ -59,7 +59,7 @@ A server in privilege mode `split` cannot read its own settings folder, so it re
 
 ### Encrypt server backups
 
-A server can encrypt its backups as it writes them. Then the file is never plain: not on the server's disk, not on the network, and not in S3. Only the keys you choose can open it.
+A server can encrypt its online backups (`aerolvm backup`, and the scheduled ones on Kubernetes) as it writes them. The archive is then encrypted from its first byte: on the server's disk, on the network and in S3. Only the keys you choose can open it. The copies of the database and of the cluster records that the server stages while it writes the archive are plain, like the live files next to them, and are deleted when it ends. `sudo sandboxd backup` on a node still writes a plain file ([#2738](https://github.com/aerol-ai/microvm/issues/2738)).
 
 Set `SB_BACKUP_RECIPIENTS` on every server node. It lists the keys, each with a name:
 
@@ -85,10 +85,10 @@ The server checks the setting when it starts. A key that does not parse stops th
 
 ```bash title="From your machine"
 aerolvm backup verify --input server-0.tar.gz.age --identity backup.key
-aerolvm backup decrypt --input server-0.tar.gz.age --output server-0.tar.gz --identity backup.key
+aerolvm backup decrypt --input server-0.tar.gz.age --output server-0.tar.gz --identity backup.key --sha256 <the SHA-256 aerolvm backup printed>
 ```
 
-`verify` reads the whole file and checks every byte. It writes nothing. `decrypt` writes the plain file and prints its SHA-256. `sudo sandboxd restore` takes `--identity` too. For the KMS key, pass `--identity awskms:<key ARN>`. The machine's AWS credentials then need `kms:Decrypt` on that key. CloudTrail logs every encrypt and every decrypt.
+`verify` reads the whole file and checks every byte. It writes nothing. `decrypt` first checks the file against `--sha256`: the SHA-256 the backup job recorded, or that `aerolvm backup` printed. Anyone with a recipient's public key can make a file that opens, so it refuses any other. Then it writes the plain file and prints its SHA-256. `sudo sandboxd restore` takes `--identity` too. For the KMS key, pass `--identity awskms:<key ARN>`. The machine's AWS credentials then need `kms:Decrypt` on that key. CloudTrail logs every encrypt and every decrypt.
 
 <Aside type="caution" title="Keep a key you can reach">
 Without one of the keys, nobody can open the backup. Keep the age key file off the cluster, somewhere you can reach when the cluster is gone.
@@ -100,7 +100,7 @@ Without one of the keys, nobody can open the backup. Keep the age key file off t
 - The AWS KMS key alone: yes.
 - An X25519 customer key, alone or with the AWS KMS key: no. The X25519 key is the weak point.
 
-The file key travels to KMS over TLS. For a post-quantum file, the server and `aerolvm` talk to KMS only over TLS 1.3 with a hybrid post-quantum key exchange (`X25519MLKEM768`). AWS KMS offers it on every endpoint, FIPS ones included. A proxy or firewall that cannot pass it makes the backup or the restore fail with a TLS error; it never falls back to a classical exchange.
+The file key travels to KMS over TLS. For a post-quantum file, the server and `aerolvm` talk to KMS only over TLS 1.3 with a hybrid post-quantum key exchange (`X25519MLKEM768`). AWS KMS offers it on every endpoint, FIPS ones included ([AWS: hybrid post-quantum TLS with KMS](https://docs.aws.amazon.com/kms/latest/developerguide/pqtls.html)). To decrypt, `aerolvm` and the server always use it. A proxy or firewall that cannot pass it makes the backup or the restore fail with a TLS error; it never falls back to a classical exchange.
 
 #### How the file is built
 
