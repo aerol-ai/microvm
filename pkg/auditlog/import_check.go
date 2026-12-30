@@ -78,8 +78,10 @@ type ImportReport struct {
 	parent             *ImportReport
 	target, sandboxKey string
 	// afterNamed is true when the header follows a whole record a
-	// witnessed head names (stubProof).
+	// witnessed head names (stubProof); namedAt is when the witness first
+	// stored such a head.
 	afterNamed bool
+	namedAt    time.Time
 }
 
 // maxImportReports bounds the frames one node report lists.
