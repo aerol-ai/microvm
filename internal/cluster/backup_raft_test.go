@@ -97,6 +97,20 @@ func TestBackupRaftRestoresTheSameState(t *testing.T) {
 	if got.RecoveryMissing != 0 {
 		t.Fatalf("%d payloads the snapshot names are missing from the copy", got.RecoveryMissing)
 	}
+	// The summary the online backup writes into MANIFEST.txt is the copy's,
+	// read as `sandboxd state-summary` reads it, and counts the placements.
+	if sum, err := StateSummary(backup, got.SnapshotIndex); err != nil || !slices.Equal(sum, got.Summary) {
+		t.Fatalf("the copy's summary %v (%v), the backup's %v", sum, err, got.Summary)
+	}
+	var rows int
+	for _, l := range got.Summary {
+		if v, ok := strings.CutPrefix(l, "state.records.Rows="); ok {
+			fmt.Sscan(v, &rows)
+		}
+	}
+	if rows < len(before) || !slices.Contains(got.Summary, fmt.Sprintf("state.raft_index=%d", got.SnapshotIndex)) {
+		t.Fatalf("summary %v: %d rows, want at least %d", got.Summary, rows, len(before))
+	}
 	if live := c.raft.raft.CurrentTerm(); got.CurrentTerm != live || got.CurrentTerm < got.SnapshotTerm {
 		t.Fatalf("copied term %d, live term %d, snapshot term %d", got.CurrentTerm, live, got.SnapshotTerm)
 	}
@@ -136,6 +150,11 @@ func TestBackupRaftRestoresTheSameState(t *testing.T) {
 	defer cleanup2()
 	waitForLeader(t, r, 10*time.Second)
 
+	// The restored folder gives the backup's summary, with the new server
+	// running on it.
+	if sum, err := StateSummary(raftDir, got.SnapshotIndex); err != nil || !slices.Equal(sum, got.Summary) {
+		t.Fatalf("the restored folder's summary %v (%v), the backup's %v", sum, err, got.Summary)
+	}
 	if term := r.raft.raft.CurrentTerm(); term <= got.CurrentTerm {
 		t.Fatalf("the restored server leads at term %d, not above the backup's %d", term, got.CurrentTerm)
 	}

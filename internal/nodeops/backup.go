@@ -112,6 +112,11 @@ type BackupResult struct {
 type RaftSnapshotInfo struct {
 	Index, Term     uint64
 	RecoveryMissing int
+	// Summary is the copy's state summary (internal/cluster StateSummary):
+	// key=value lines that start with "state.". The manifest carries them
+	// as they are, so a drill can compare them with `sandboxd
+	// state-summary` on the restored folder.
+	Summary []string
 }
 
 // envKeyLine is a plaintext server key line in an env file; with wrapped
@@ -314,6 +319,13 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 		// Placements a restored cell cannot fail over: 0 on a healthy
 		// server.
 		m.add("raft_recovery_missing", fmt.Sprint(res.Raft.RecoveryMissing))
+		for _, l := range res.Raft.Summary {
+			k, v, ok := strings.Cut(l, "=")
+			if !ok || !strings.HasPrefix(k, "state.") || strings.ContainsAny(l, "\r\n") {
+				return res, fmt.Errorf("backup: the Raft copy's summary line %q is not a state.<key>=<value> line", l)
+			}
+			m.add(k, v)
+		}
 	}
 
 	w := &archiveWriter{now: start, dirs: map[string]bool{}, stripEnvKey: wrapped}

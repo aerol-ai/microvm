@@ -104,7 +104,11 @@ type RaftBackup struct {
 	// no file in the copy. The GC is held, so it is a payload the server
 	// had already lost: a restored cell cannot fail those placements over.
 	RecoveryMissing int
-	Took            time.Duration
+	// Summary is the copy's StateSummary: an online backup writes it
+	// into MANIFEST.txt, and `sandboxd state-summary` prints the same
+	// lines from the restored folder.
+	Summary []string
+	Took    time.Duration
 }
 
 // BackupRun is one online backup on a server, from BeginBackup to End.
@@ -244,6 +248,11 @@ func (c *Cluster) backupRaftInto(ctx context.Context, dir, recoverySrc string, l
 		return res, err
 	}
 	if res.RecoveryMissing, err = missingRecoveryFiles(dir, recoveryDst, logger); err != nil {
+		return res, err
+	}
+	// Read back from the copy, not the live snapshot: the lines are what a
+	// restore of this archive holds.
+	if res.Summary, err = StateSummary(dir, res.SnapshotIndex); err != nil {
 		return res, err
 	}
 	if res.CurrentTerm, err = writeStableStoreCopy(live, filepath.Join(dir, raftStableFilename), meta.Term); err != nil {

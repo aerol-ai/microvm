@@ -141,7 +141,7 @@ func (s *Service) writeOnlineBackup(ctx context.Context, run cluster.BackupRun) 
 		Version:   version.Version,
 		RaftSnapshot: func(ctx context.Context, dir string) (nodeops.RaftSnapshotInfo, error) {
 			r, err := run.BackupRaft(ctx, dir)
-			return nodeops.RaftSnapshotInfo{Index: r.SnapshotIndex, Term: r.SnapshotTerm, RecoveryMissing: r.RecoveryMissing}, err
+			return nodeops.RaftSnapshotInfo{Index: r.SnapshotIndex, Term: r.SnapshotTerm, RecoveryMissing: r.RecoveryMissing, Summary: r.Summary}, err
 		},
 	})
 	if err != nil {

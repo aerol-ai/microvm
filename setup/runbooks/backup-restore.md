@@ -34,7 +34,10 @@ manifest says `raft_copy=snapshot`, with the snapshot's index and term.
 `raft_recovery_missing` counts the recovery files the snapshot names that
 the server did not have. It is 0 on a healthy server. If it is not 0, the
 server also logs a warning: a cell restored from this backup cannot fail
-those sandboxes over to another node. The backup adds disk reads and writes
+those sandboxes over to another node. The manifest also has the snapshot's
+state summary: `state.` lines with record counts, which `sandboxd
+state-summary` prints again from a restored disk (see [Restore
+Drill](#restore-drill)). The backup adds disk reads and writes
 on the Raft disk while it runs: raft writes a full snapshot, as it does on
 its own from time to time, and the copy reads it back.
 `sandboxd restore` and `sandboxd restore --bootstrap` read it like any other
@@ -866,6 +869,74 @@ If verification fails:
 
 Use a staging node or disposable replacement instance.
 
+### Check a restored disk without starting it
+
+Two commands check a disk that `sandboxd restore --bootstrap` just wrote.
+Neither starts sandboxd, calls an API or uses the network, and neither
+writes. They need the release that has them: an older `sandboxd` reads an
+unknown command as "start the daemon".
+
+`sandboxd state-summary` prints what one Raft snapshot holds, as sorted
+`state.` lines: the snapshot's Raft index and term, the FSM version, the
+action log's last sequence and head hash, and one record count per kind of
+record. It prints no record and no value. An online backup writes the same
+lines into its `MANIFEST.txt`. Run it on the restored Raft folder, with the
+index from the manifest's `raft_snapshot_index`:
+
+```bash
+sandboxd state-summary --raft-dir /var/lib/sandboxd/db/raft --index <raft_snapshot_index>
+```
+
+The restore holds the backup's state when every `state.` line of the
+manifest equals a line of the output, and no line is extra. An index that
+no snapshot has is an error (exit 1). The command never reads another
+snapshot instead.
+
+`sandboxd sealed-check` opens every value the database keeps sealed under
+the server key: each sandbox's env, mounts, registry auth and toolbox
+token, and the local copies of cluster secrets. It reads the key as
+sandboxd does when it starts, from the restored `/etc/sandboxd` env files.
+It prints counts only:
+
+```text
+custody=file
+result=ok
+sealed.cluster_secrets.failed=0
+sealed.cluster_secrets.not_checked=0
+sealed.cluster_secrets.opened=12
+sealed.env.failed=0
+sealed.env.opened=840
+...
+```
+
+- Exit 0: every value opened. Exit 1: at least one did not
+  (`result=failed`), or the key file does not load (`key=unusable`).
+- Exit 3: nothing was checked. With wrapped custody the key needs the key
+  store, so it prints `custody=wrapped` and `result=not_checked`. With no
+  key at all it prints `key=missing`. It never makes a key.
+- `not_checked` counts cluster-secret copies a key store wraps. The server
+  key cannot check those.
+
+With custody `file`, the server key is in the backup: an online backup
+takes `credential_encryption.key` and its `.ring`, and the restore puts them
+back. Nothing else needs to be copied in.
+
+All three commands (`restore`, `state-summary`, `sealed-check`) take
+`--report-file <path>`. The run then also writes its report to that file,
+even when it fails. For `state-summary` and `sealed-check` the report is
+their output. For `restore` it is the last line: `sandboxd restore: ok`, the
+refusal, or the error. A run that stops on an error writes the error's line.
+The file holds at most 4096 bytes. A longer report keeps its whole lines that
+fit, then the line `!truncated`, so a reader can tell it is cut. In a pod,
+`--report-file /dev/termination-log` puts the report in the pod's status,
+where it can be read without the right to read the pod's logs.
+
+These checks prove the restore's data and key. They do not prove that
+sandboxd starts on the disk, or the Kubernetes operator's restore steps:
+the operator's tests and a live run cover those.
+
+### Drill record
+
 | Field | Value |
 |---|---|
 | Date | |
@@ -873,6 +944,8 @@ Use a staging node or disposable replacement instance.
 | Source backup | |
 | Target node | |
 | Restore start/end | |
+| State summary matches the manifest | yes/no |
+| Sealed values open (`sealed-check` exit 0) | yes/no |
 | Health passed | yes/no |
 | Leader visible | yes/no |
 | Members correct | yes/no |
