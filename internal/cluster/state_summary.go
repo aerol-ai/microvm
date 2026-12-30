@@ -225,14 +225,39 @@ func readInto(w io.Writer, path string) error {
 	return err
 }
 
-// decodeSnapshotFile decodes the snapshot payload at path as it reads it.
+// decodeSnapshotFile decodes the snapshot payload at path as it reads it,
+// as the FSM's restoreSnapshot decodes it: the payload envelope, else the
+// bare map[string]Placement a snapshot held before the envelope existed. A
+// summary must read every snapshot a restore reads, or a drill fails a disk
+// sandboxd starts on. TestStateSummaryReadsTheBareMapFormat restores the
+// same bytes through the FSM, so the two cannot drift apart.
 func decodeSnapshotFile(path string) (fsmSnapshotPayload, error) {
 	var payload fsmSnapshotPayload
+	err := decodeGobFile(path, &payload)
+	if err == nil {
+		return payload, nil
+	}
+	var legacy map[string]Placement
+	if decodeGobFile(path, &legacy) != nil {
+		// Neither format: the envelope's error, as restoreSnapshot gives.
+		return fsmSnapshotPayload{}, err
+	}
+	// No version in the bare map: restoreSnapshot takes the highest
+	// placement version, so the FSM's version never goes back.
+	payload = fsmSnapshotPayload{Placements: legacy}
+	for _, p := range legacy {
+		payload.Version = max(payload.Version, p.Version)
+	}
+	return payload, nil
+}
+
+// decodeGobFile decodes one gob value from the file at path into v, as it
+// reads it.
+func decodeGobFile(path string, v any) error {
 	f, err := os.Open(path)
 	if err != nil {
-		return payload, err
+		return err
 	}
 	defer f.Close()
-	err = gob.NewDecoder(bufio.NewReader(f)).Decode(&payload)
-	return payload, err
+	return gob.NewDecoder(bufio.NewReader(f)).Decode(v)
 }

@@ -248,6 +248,42 @@ func chartRuleGroups(t *testing.T, root string, edge bool, disabled ...string) [
 	return want
 }
 
+// chartAlertOnlyGroup is the first group of rules.yaml, other than the
+// edge group, whose every rule is an alert, and the names of its alerts:
+// turning them all off leaves the group empty.
+func chartAlertOnlyGroup(t *testing.T, root string) (string, []string) {
+	t.Helper()
+	raw, err := os.ReadFile(chartRulesPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file map[string]any
+	if err := yaml.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range file["groups"].([]any) {
+		group := g.(map[string]any)
+		name, _ := group["name"].(string)
+		if name == "aerolvm.kubernetes.edge" {
+			continue
+		}
+		var alerts []string
+		for _, r := range group["rules"].([]any) {
+			alert, _ := r.(map[string]any)["alert"].(string)
+			if alert == "" {
+				alerts = nil
+				break
+			}
+			alerts = append(alerts, alert)
+		}
+		if len(alerts) > 0 {
+			return name, alerts
+		}
+	}
+	t.Fatal("rules.yaml has no group of alerts only")
+	return "", nil
+}
+
 func loadChartRules(t *testing.T, root string) k8sRuleFile {
 	t.Helper()
 	raw, err := os.ReadFile(chartRulesPath(root))
@@ -802,6 +838,29 @@ func TestKubernetesChartRendersMonitoring(t *testing.T) {
 		t.Errorf("the bank preset rendered %d PrometheusRules, want 1", len(rules))
 	} else if bankGot := dig(rules[0], "spec", "groups"); !reflect.DeepEqual(bankGot, chartRuleGroups(t, root, true)) {
 		t.Errorf("the bank preset's PrometheusRule groups differ from charts/aerolvm/monitoring/rules.yaml, every group and alert")
+	}
+
+	// A group whose every rule is a turned-off alert is not rendered at
+	// all: an empty group is not a PrometheusRule Prometheus accepts. The
+	// group is picked from the file, so a renamed alert cannot break this.
+	emptyGroup, emptyAlerts := chartAlertOnlyGroup(t, root)
+	emptied, err := renderChart(t, root, helm, "monitoring.enabled=true",
+		"monitoring.prometheusRule.disabledAlerts={"+strings.Join(emptyAlerts, ",")+"}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rules := docsOfKind(emptied, "PrometheusRule"); len(rules) != 1 {
+		t.Errorf("with %s's alerts off, %d PrometheusRules rendered, want 1", emptyGroup, len(rules))
+	} else {
+		groups := dig(rules[0], "spec", "groups")
+		for _, g := range groups.([]any) {
+			if dig(g, "name") == emptyGroup {
+				t.Errorf("%s rendered with every alert in it turned off: %v", emptyGroup, dig(g, "rules"))
+			}
+		}
+		if !reflect.DeepEqual(groups, chartRuleGroups(t, root, false, emptyAlerts...)) {
+			t.Errorf("with %s's alerts off, the groups differ from rules.yaml less that group and the edge group", emptyGroup)
+		}
 	}
 
 	// The dashboards: one ConfigMap per file, holding it unchanged.

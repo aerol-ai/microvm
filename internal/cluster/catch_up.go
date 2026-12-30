@@ -48,10 +48,12 @@ import (
 // latches on a timer: a node that cannot reach a leader stays not caught up
 // and keeps answering "retry", never "absent".
 
-// ErrNotCaughtUp means this node restarted and its placement view has not yet
-// applied the cluster's read index, so a sandbox missing from it may still
-// exist. Callers answer 503 + Retry-After; it is never evidence of absence.
-var ErrNotCaughtUp = errors.New("cluster: placement view is still catching up after a restart")
+// ErrNotCaughtUp means this node's placement view has not yet applied the
+// cluster's records: a node after a restart, before it reaches the read
+// index, or a leader whose round before an attestation did not finish
+// (awaitRetirementView). A sandbox missing from it may still exist.
+// Callers answer 503 + Retry-After; it is never evidence of absence.
+var ErrNotCaughtUp = errors.New("cluster: placement view is still catching up with the cluster's records")
 
 // CatchUpRetryAfterSeconds is the Retry-After for ErrNotCaughtUp. Catch-up is
 // one leader round trip plus the log replay; on the live 3-node cluster the

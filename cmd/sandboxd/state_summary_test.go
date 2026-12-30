@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -253,4 +254,14 @@ func snapshotDir(t *testing.T, raftDir string, index uint64) string {
 	}
 	t.Fatalf("no snapshot at %d in %s", index, raftDir)
 	return ""
+}
+
+// The paths the kernel uses, in order: cgroup v2's file, then v1's. Every
+// other test points cgroupMemoryFiles at files of its own, so a typo here
+// would go unseen, and a drill pod would decode with no memory check.
+func TestCgroupMemoryFilesAreTheKernels(t *testing.T) {
+	want := []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}
+	if !slices.Equal(cgroupMemoryFiles, want) {
+		t.Fatalf("cgroupMemoryFiles = %q, want %q", cgroupMemoryFiles, want)
+	}
 }
