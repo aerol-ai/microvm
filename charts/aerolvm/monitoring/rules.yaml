@@ -618,6 +618,40 @@ groups:
           description: "The enrollment credential the operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} calls the control cell with ends in {{ $value | humanizeDuration }} (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
 
+  # Scheduled backups (cluster.backup, gap row R5). The operator reads
+  # each finished run of the cell's backup CronJob into these.
+  - name: aerolvm.kubernetes.backup
+    rules:
+      # The newest run stored nothing, and no run has stored one since:
+      # for 30 minutes, which is two runs of a paid cell's 15-minute
+      # schedule, or one of a trial's hourly one. Not for servers with no
+      # backup route yet (aerolvm_operator_backup_not_supported): that is
+      # an upgrade to finish, and AerolVMBackupStale still pages for it.
+      - alert: AerolVMBackupFailing
+        expr: max by (namespace, aerolcluster_namespace, aerolcluster) (aerolvm_operator_backup_last_run_failed) == 1
+        for: 30m
+        labels:
+          severity: warning
+          component: backup
+        annotations:
+          summary: "{{ $labels.aerolcluster }}'s scheduled backups are failing"
+          description: "The newest finished run of the backup CronJob of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} stored nothing, and no run has stored a backup in the 30 minutes since. status.backup.lastFailure and the BackupFailed event say why. A failed run aborts its upload, so the bucket holds no part of it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupfailing"
+      # No backup stored for 2 hours: counted from the newest one, or from
+      # when the schedule began or was held, until the first. That is two
+      # missed runs of a trial's hourly schedule, eight of a paid cell's.
+      # It fires for a schedule that never runs too (a hold, a suspend).
+      - alert: AerolVMBackupStale
+        expr: time() - max by (namespace, aerolcluster_namespace, aerolcluster) (aerolvm_operator_backup_last_success_timestamp_seconds or aerolvm_operator_backup_since_timestamp_seconds) > 7200
+        for: 5m
+        labels:
+          severity: critical
+          component: backup
+        annotations:
+          summary: "{{ $labels.aerolcluster }} has no backup from the last 2 hours"
+          description: "AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} asks for scheduled backups (spec.backup), and none was stored in the last {{ $value | humanizeDuration }}. A restore now would lose every record made since. The BackupStored condition says why: Failed (status.backup.lastFailure), BackupNotSupported (servers on a release without online backup: upgrade them), Held (the schedule cannot run), NameTaken, or NoRunYet."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupstale"
+
   # Per-team usage (C20).
   - name: aerolvm.kubernetes.usage
     rules:

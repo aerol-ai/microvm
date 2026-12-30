@@ -262,7 +262,7 @@ func isDaemonArgv(argv []string) bool {
 	switch a := argv[1]; {
 	case isVersionArg(a), isNodeCommand(a),
 		a == upgradeSubcommand, a == hostSubcommand, a == keySubcommand,
-		a == backupSubcommand, a == restoreSubcommand, a == recoverQuorumSubcommand,
+		a == backupSubcommand, a == backupPushSubcommand, a == restoreSubcommand, a == recoverQuorumSubcommand,
 		a == gatewaySignerSubcommand, a == identityFloorSubcommand, a == spillRootSubcommand,
 		a == "--wasm-worker", a == "--wasm-resident-host", a == worker.PrecompileFlag, a == pkcs11.HelperFlag,
 		a == isolate.JailShimFlag, a == cntr.ContextUnpackFlag, a == gatewayd.Subcommand,

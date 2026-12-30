@@ -16,6 +16,17 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- if and $isRemote .Values.cluster.servers.restoreFrom }}
 {{- fail "cluster.servers.restoreFrom is for a cell that runs its servers: a remote cell's run elsewhere, so restore them there" }}
 {{- end }}
+{{- $backup := .Values.cluster.backup | default dict }}
+{{- if $backup.enabled }}
+{{- if $isRemote }}
+{{- fail "cluster.backup is for a cell that runs its servers: a remote cell's run elsewhere, and their own cell backs them up" }}
+{{- end }}
+{{- range $k := list "schedule" "bucket" "region" "kmsKeyID" }}
+{{- if not (index $backup $k) }}
+{{- fail (printf "cluster.backup.enabled needs cluster.backup.%s: the bucket, region and key come from the region's backup setup" $k) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if and $controlOnly (not .Values.identity.enabled) }}
 {{- fail "cluster.orchestrator.controlOnly needs identity.enabled=true: each remote cell's operator signs in with an API token made on this cell, and with identity off no node takes one" }}
 {{- end }}
@@ -594,6 +605,19 @@ spec:
       {{- range $cell, $addr := . }}
       {{ $cell | quote }}: {{ $addr | quote }}
       {{- end }}
+    {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- with .Values.cluster.backup }}
+  {{- if .enabled }}
+  backup:
+    schedule: {{ .schedule | quote }}
+    bucket: {{ .bucket | quote }}
+    region: {{ .region | quote }}
+    kmsKeyID: {{ .kmsKeyID | quote }}
+    serviceAccount: {{ (.serviceAccount | default dict).name | default "aerolvm-backup" | quote }}
+    {{- if .suspend }}
+    suspend: true
     {{- end }}
   {{- end }}
   {{- end }}
