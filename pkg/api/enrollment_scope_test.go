@@ -146,6 +146,8 @@ var enrollmentScopeRows = map[string]string{
 	"GET /v1/cluster/nodes/{id}/audit-export":                  "s--YY",
 	"GET /v1/cluster/nodes/{id}/upgrade-prepare":               "s--YY",
 	"GET /v1/cluster/nodes/{id}/upgrade":                       "-YY--",
+	"GET /v1/cluster/edge-acme-dns/next-login":                 "Y--YY", // the handler then refuses C and F (next_login_callers_test.go)
+	"GET /v1/cluster/edge-acme-dns/next-login/status":          "---YY",
 	"GET /v1/cluster/edge-state":                               "---YY",
 	"GET /v1/cluster/link-status":                              "---YY",
 	"GET /v1/cluster/placements/{id}":                          "---YY",
@@ -276,6 +278,9 @@ var enrollmentScopeRows = map[string]string{
 	"POST /v1/cluster/sub-ca-renewal/certificate":             "Y--YY",
 	"POST /v1/cluster/sub-ca-renewal/installed":               "---YY",
 	"POST /v1/cluster/upgrade/operator":                       "Y--YY",
+	"POST /v1/cluster/edge-acme-dns/next-login/ack":           "Y--YY", // the handler then refuses C and F (next_login_callers_test.go)
+	"PUT /v1/cluster/edge-acme-dns/next-login":                "---YY",
+	"DELETE /v1/cluster/edge-acme-dns/next-login":             "---YY",
 	"POST /v1/cluster/edge-state":                             "Y--YY", // the handler then refuses C and F (edge_state_callers_test.go)
 	"POST /v1/cluster/upgrade/resume":                         "---YY",
 	"POST /v1/cluster/upgrade/rollback":                       "---YY",

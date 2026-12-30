@@ -165,6 +165,9 @@ type gatewaySigningState struct {
 	// Kubernetes API, on a signer gateway (UseIdentityConfigMap); nil
 	// elsewhere.
 	helm func(context.Context) ([]byte, bool, error)
+	// bucket writes the issuer's documents to S3, on a signer gateway
+	// whose issuer is a bucket (identity_issuer_bucket.go).
+	bucket issuerBucketState
 }
 
 // remoteDataNode reports whether this node is a remote cell's gateway or
@@ -202,6 +205,10 @@ func (s *Service) UseGatewaySignerSecret(api gatewaysigner.SecretAPI, namespace,
 // SetGatewaySigner makes this gateway a signer (pkg/daemon, before Start).
 // A mirror made before it reads the signer's own entries from now on.
 func (s *Service) SetGatewaySigner(g *gatewaysigner.Signer) {
+	if g != nil {
+		// Every rotation asks it, after its own read of the Secret.
+		g.CheckIdentityPromote(s.identityPromoteCheck)
+	}
 	st := &s.gatewaySigning
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -412,7 +419,9 @@ func (s *Service) resealGatewaySigner(count func(uint32, bool)) error {
 
 // startGatewaySigning runs the pass while ctx lives, on a remote data
 // node: from boot, then every gatewaySignerPassEvery on a signer gateway
-// and every gatewayKeysRefreshEvery elsewhere.
+// and every gatewayKeysRefreshEvery elsewhere. After each pass a signer
+// gateway whose issuer is an S3 bucket writes the issuer's documents
+// there, outside the pass's hold, so S3 never holds up a rotation.
 func (s *Service) startGatewaySigning(ctx context.Context) {
 	every := gatewayKeysRefreshEvery
 	if s.gatewaySigner() != nil {
@@ -423,6 +432,7 @@ func (s *Service) startGatewaySigning(ctx context.Context) {
 		defer t.Stop()
 		for {
 			s.gatewaySigningPass(ctx)
+			s.issuerBucketPass(ctx)
 			select {
 			case <-ctx.Done():
 				return

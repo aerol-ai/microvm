@@ -221,6 +221,9 @@ type Signer struct {
 	// identityLead is the next identity key's lead; 0 while the gateway
 	// does not keep the identity keys (EnableIdentity).
 	identityLead time.Duration
+	// identityPromoteCheck must answer nil before a next identity key
+	// becomes active (CheckIdentityPromote); nil: no check.
+	identityPromoteCheck func(kid string) error
 	// published is the last pass's published generation: a rotation
 	// leaves a Secret below it to the pass, which replaces it.
 	published uint64
@@ -273,6 +276,29 @@ func (g *Signer) EnableIdentity(lead time.Duration) error {
 	defer g.mu.Unlock()
 	g.identityLead = lead
 	return nil
+}
+
+// CheckIdentityPromote has the customer's rotation (RotateIdentity) ask
+// check, with the next key's id, after its own read of the Secret and
+// just before that key becomes active. A non-nil answer refuses the
+// rotation with that error, and nothing is written. The lead assumes the
+// cloud's copy of the JWKS follows the Secret within it; where the cloud
+// reads a copy that can fall behind (an S3 bucket the gateways write), a
+// key that signs before the copy holds it fails every token. check runs
+// under the signer's lock, so it must not call the signer. nil: no check.
+func (g *Signer) CheckIdentityPromote(check func(kid string) error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.identityPromoteCheck = check
+}
+
+// UseClock has the signer read the time from now; nil: the system clock.
+// It is for a caller's tests, which cannot reach the signer's own clock:
+// call it between passes, never during one.
+func (g *Signer) UseClock(now func() time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.now = now
 }
 
 func (g *Signer) clock() time.Time {

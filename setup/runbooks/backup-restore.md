@@ -728,6 +728,25 @@ As soon as the restored cell has a leader:
    customer's own copy of the audit log (their SIEM, or the export's
    history), then revoke by hand what it says.
 
+   A stub's hash cannot be checked, so the check also proves each stub
+   against the witness, wherever it is in the chain
+   ([Retention stubs](secrets-and-audit.md#retention-stubs)). A stub it
+   cannot prove makes the node's verdict `INCOMPLETE`, and the report
+   lists it under `retention stub(s) are not proven`. It may stand for a
+   record that was never written, or hide one that was. Check each listed
+   record against the customer's audit export or SIEM copy in the same
+   way, then decide: revoke by hand what the copy says, and treat a stub
+   the copy does not match as a changed log. After you upgrade to a
+   release with this check, stubs cut by older releases (by the spill
+   drain, after a clock step, or in a move) can show this for up to one
+   retention period. A move's pin proves its stubs but its last, and only
+   when the pin's note names this server, the record count and the
+   sandbox. A stub is also unproven when a whole record comes right
+   before it and no witnessed head names that record (for a record
+   in a pinned move, the record right before the move's header): the
+   records before it may have been written in place of the real ones.
+   `aerolvm audit search --witness` marks them `unchecked`.
+
    With no witness bucket, `--no-witness` takes the place of `--witness`.
    It runs at a terminal only: it asks, and never goes with `--yes`.
    Read each line before you answer: a node that rewrote its whole

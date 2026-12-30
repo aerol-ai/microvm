@@ -150,25 +150,34 @@ func markWorkerStopBegan() {
 // signalReady writes the ready byte and keeps the pipe for signalDrained.
 // A failed write (the slot already ended) changes nothing: sandboxd's poll
 // still finds the worker, and the pipe is closed. After a stop began it
-// closes the pipe unwritten.
-func signalReady(f *os.File) {
-	if f == nil {
-		return
-	}
+// closes the pipe unwritten, and says stopped: the worker must not serve
+// then (runWorker). f is nil when sandboxd passed no pipe.
+func signalReady(f *os.File) (stopped bool) {
 	workerReadyMu.Lock()
 	defer workerReadyMu.Unlock()
+	// The check stays under the lock, with the write. Checked before it, a
+	// stop could begin and drain between the check and the write: it would
+	// find no pipe and send no drained byte, and the ready byte after it
+	// would read as "served", #2680's false "killed" again. No test can
+	// hold that gap open, so keep this order.
 	if workerStopBegan {
-		_ = f.Close()
-		return
+		if f != nil {
+			_ = f.Close()
+		}
+		return true
+	}
+	if f == nil {
+		return false
 	}
 	if _, err := f.Write([]byte{1}); err != nil {
 		_ = f.Close()
-		return
+		return false
 	}
 	if hook := readyByteWritten; hook != nil {
 		hook()
 	}
 	workerReadyPipe.Store(f)
+	return false
 }
 
 // signalDrained tells sandboxd the stop's last write landed

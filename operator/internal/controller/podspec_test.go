@@ -294,6 +294,40 @@ func TestStampWorkerAndGateway(t *testing.T) {
 	}
 }
 
+// A stamped pod runs as its template's service account and nothing else,
+// in its role's namespace: workers in the worker namespace. A role that
+// AWS trusts by its account (the EKS stack's IssuerWriterRole trusts the
+// gateways' account in the release namespace alone) is reachable only
+// through the chart's gateway template, so no worker can take it.
+func TestStampKeepsTheTemplatesServiceAccount(t *testing.T) {
+	c := testCluster()
+	for _, tc := range []struct {
+		role, nodeRole, pool, ns string
+	}{
+		{TemplateWorker, v1.RoleWorker, "general", testWorkerNS},
+		{TemplateGateway, v1.RoleGateway, "", testNS},
+		{TemplateServer, v1.RoleServer, "", testNS},
+	} {
+		for _, acct := range []string{"", "acct-" + tc.role} {
+			tm := mustTemplate(t, tc.role)
+			tm.Spec.ServiceAccountName = acct
+			in := StampInput{JoinURL: testJoinURL, JoinCA: testJoinCA, Cluster: c, Node: node("prod-"+tc.role+"-0", tc.nodeRole, tc.pool, "z-a"),
+				Namespace: tc.ns, Version: "v0.7.2", PVC: "data-x"}
+			if tc.role == TemplateWorker {
+				in.Pool = &c.Spec.WorkerPools[0]
+			}
+			pod, err := Stamp(tm, in)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.role, err)
+			}
+			if pod.Spec.ServiceAccountName != acct || pod.Namespace != tc.ns {
+				t.Errorf("%s from a template with account %q: account %q in %s, want %q in %s",
+					tc.role, acct, pod.Spec.ServiceAccountName, pod.Namespace, acct, tc.ns)
+			}
+		}
+	}
+}
+
 // A pool's agentCPU becomes the agent's CPU request and limit, and the
 // runtime container (every sandbox) gets the rest of the machine: on an
 // m8i.xlarge (3300m for the pod) with the chart's 500m agent and 100m

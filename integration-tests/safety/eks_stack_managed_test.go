@@ -358,9 +358,10 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 	skip := func(name string) bool {
 		_, managed := managedParts[name]
 		_, edge := edgeParts[name]
-		return managed || edge || name == "InputCheck"
+		_, issuer := issuerParts[name]
+		return managed || edge || issuer || name == "InputCheck"
 	}
-	for _, p := range append(slices.Clone(managedInputNames), edgeInputNames...) {
+	for _, p := range slices.Concat(managedInputNames, edgeInputNames, issuerInputNames) {
 		for _, at := range refsTo(stack, p) {
 			name, _, _ := strings.Cut(strings.TrimPrefix(at, "Resources."), ".")
 			if !strings.HasPrefix(at, "Resources.") || skip(name) {
@@ -385,7 +386,7 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 		for _, c := range mappingKeys(node(stack, "Conditions")) {
 			def := node(stack, "Conditions", c)
 			uses := slices.ContainsFunc(refNames(def), func(r string) bool {
-				return slices.Contains(managedInputNames, r) || slices.Contains(edgeInputNames, r)
+				return slices.Contains(managedInputNames, r) || slices.Contains(edgeInputNames, r) || slices.Contains(issuerInputNames, r)
 			})
 			if !conds[c] && (uses || slices.ContainsFunc(conditionNames(def), func(o string) bool { return conds[o] })) {
 				conds[c], grew = true, true
@@ -445,12 +446,13 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 	}
 	// The installer's role, too: its managed policy is the list's second
 	// item, as !If [Managed, ..., !Ref AWS::NoValue], and its edge policy
-	// the third, as !If [HasEdge, ..., !Ref AWS::NoValue].
+	// the third, as !If [HasEdge, ..., !Ref AWS::NoValue], and its issuer
+	// policy the fourth, as !If [CloudIdentity, ..., !Ref AWS::NoValue].
 	pols := node(res, "InstallerRole", "Properties", "Policies")
-	if pols == nil || len(pols.Content) != 3 {
-		t.Fatalf("InstallerRole's Policies must be its own policy, the managed one and the edge one: %s", shown(pols))
+	if pols == nil || len(pols.Content) != 4 {
+		t.Fatalf("InstallerRole's Policies must be its own policy, the managed one, the edge one and the issuer one: %s", shown(pols))
 	}
-	for i, c := range map[int]string{1: "Managed", 2: "HasEdge"} {
+	for i, c := range map[int]string{1: "Managed", 2: "HasEdge", 3: "CloudIdentity"} {
 		p := pols.Content[i]
 		if p.Tag != "!If" || len(p.Content) != 3 || p.Content[0].Value != c || p.Content[2].Value != "AWS::NoValue" {
 			t.Errorf("InstallerRole's Policies item %d must be !If [%s, <its policy>, !Ref AWS::NoValue]: %s", i, c, shown(p))
@@ -697,6 +699,55 @@ func TestEKSStackEnrollmentTokenStaysInItsSecret(t *testing.T) {
 	}
 }
 
+// eksAddressPattern is the form's pattern for an https address input:
+// empty, or https://, a host with an optional port, and an optional "/".
+// No path, user, query or fragment: the installer puts each address in
+// the chart's values as it is.
+const eksAddressPattern = `^$|^https://[^/\s?#@]+/?$`
+
+// The four https address inputs each take exactly eksAddressPattern. They
+// share the text, so a change to the first of them (ApiUrl) must fail as
+// surely as a change to AcmeDnsHost: each is pinned by its own name, and
+// each pattern is run on the same cases.
+func TestEKSStackAddressInputsTheFormTakes(t *testing.T) {
+	stack := eksStack(t)
+	cases := []struct {
+		value string
+		ok    bool
+	}{
+		{"", true},
+		{"https://api.cell-1.example", true},
+		{"https://api.cell-1.example/", true},
+		{"https://join.cell-1.example:443", true},
+		{"http://api.cell-1.example", false},
+		{"api.cell-1.example", false},
+		{"https://", false},
+		{"https://enroll.link.example/v1/enroll", false},
+		{"https://user@acme.edge.example", false},
+		{"https://acme.edge.example?x=1", false},
+		{"https://acme.edge.example#x", false},
+		{"https://acme edge.example", false},
+		{" https://api.cell-1.example", false},
+		{"https://api.cell-1.example\n", false},
+	}
+	for _, param := range []string{"ApiUrl", "JoinUrl", "EnrollUrl", "AcmeDnsHost"} {
+		pattern := node(stack, "Parameters", param, "AllowedPattern")
+		if pattern == nil {
+			t.Errorf("%s has no AllowedPattern", param)
+			continue
+		}
+		if pattern.Value != eksAddressPattern {
+			t.Errorf("%s's AllowedPattern is %q, want %q", param, pattern.Value, eksAddressPattern)
+		}
+		re := regexp.MustCompile(pattern.Value)
+		for _, c := range cases {
+			if got := re.MatchString(c.value); got != c.ok {
+				t.Errorf("%s %q: the form takes it: %v, want %v", param, c.value, got, c.ok)
+			}
+		}
+	}
+}
+
 // managedInputNames is managed mode's inputs in the form's order: the
 // chart's three remote addresses and the enrollment trade's address
 // (remote.enrollURL), which the Aerol console's launch link fills in, and
@@ -718,14 +769,14 @@ func TestEKSStackManagedInputsAgree(t *testing.T) {
 	}
 	// The edge's inputs come after: the launch link fills in Domain and
 	// AcmeDnsHost, or leaves both empty.
-	if want := append(slices.Clone(managedInputNames), edgeInputNames...); !slices.Equal(group, want) {
+	if want := slices.Concat(managedInputNames, edgeInputNames, issuerInputNames); !slices.Equal(group, want) {
 		t.Errorf(`the form's group "Managed by Aerol" is %v, want %v in that order`, group, want)
 	}
 	var said []string
 	params := node(stack, "Parameters")
 	for _, p := range mappingKeys(params) {
 		if d := node(params, p, "Description"); d != nil && strings.HasPrefix(d.Value, "Managed by Aerol only.") &&
-			!slices.Contains(edgeInputNames, p) {
+			!slices.Contains(edgeInputNames, p) && !slices.Contains(issuerInputNames, p) {
 			said = append(said, p)
 		}
 	}

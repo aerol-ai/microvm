@@ -223,6 +223,28 @@ The chart makes an `Issuer` named `<release>-edge` with cert-manager's built-in 
 | `LookupFailed` | The DNS the operator asks did not answer. The check tries again in 15 seconds. |
 | `InvalidDNSCheck` | A value in `edge.dnsCheck` does not parse. The message names it. |
 
+#### A new login from Aerol
+
+With an Aerol name in a remote cell, Aerol can give your data plane a new acme-dns login. It does this to replace a login that may have leaked, or on a schedule. Nobody passes a password by hand, and the certificate keeps renewing the whole time:
+
+1. Aerol offers the new login on your orchestrator. The operator reads it with its enrollment credential. No other caller can read it: not a person, not an API token, not a gateway or worker. The operator keeps it in the Secret `<cluster>-edge-acme-dns-next`, records the event `ACMEDNSLoginStored`, and tells the orchestrator that it holds the login. It sends the `fulldomain` only.
+2. Aerol points `_acme-challenge.<domain>` at the new login's `fulldomain`.
+3. The operator's CNAME check sees the change in two lookups in a row, a minute apart. One answer is not enough, since the switch cannot be undone. The operator then writes the new login into the login Secret (`loginSecret`), which becomes cert-manager's account. It deletes `<cluster>-edge-acme-dns-next` and records `ACMEDNSLoginSwitched`.
+
+The old login works until step 2, and the new one works from then on. Aerol moves the CNAME only after step 1. An operator from an older version never reads the offer, so Aerol never moves the CNAME, and the old login goes on working. Between step 2 and step 3, for up to two minutes, `EdgeACMEDNS` can show `ChallengeWrongTarget`.
+
+The orchestrator keeps the new login in memory on its leader only, never on disk. After a leader change it has none, and Aerol offers it again. After step 3 it keeps offering the login to the operator for 7 days. So the operator still gets it if someone else with the enrollment credential told the orchestrator it was stored or switched first.
+
+The operator takes no new login, and records a Warning event, `ACMEDNSLoginRefused`, that says why, when:
+
+- `edge.dnsCheck.enabled` is false. The operator would not see the CNAME move.
+- The login Secret is not the operator's own, for example a Secret you made by hand. The operator never overwrites your Secret.
+- The cluster refuses to write the Secret, for example an admission policy. The event gives the API server's reason code, such as `Forbidden`, and never the refusal's text, since that text can quote the password. The full answer is in the API server's audit log, if it keeps one.
+
+If Aerol withdraws the offer before step 2, the operator deletes `<cluster>-edge-acme-dns-next` an hour after it stored the login, and records `ACMEDNSLoginWithdrawn`. acme-dns cannot delete a login. After step 2 the old login is still registered there, but nothing points at it, so it can no longer answer a challenge for your domain.
+
+The operator's metric `aerolvm_edge_acme_dns_challenge_held` is 1 while the CNAME points at a login it holds, and 0 when it points at another login or none. It is 0 too when the CNAME points at the new login but the operator could not switch to it (it records `ACMEDNSLoginRefused`), because cert-manager still has the old login. The alert [`AerolVMEdgeACMEDNSLoginNotHeld`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgeacmednsloginnotheld) fires after 15 minutes at 0.
+
 The ACME server is Let's Encrypt by default. To use another one, set `server`. A server that needs external account binding (such as ZeroSSL or Google) also needs `externalAccountBinding.keyID`, and `keySecret`: a Secret with the key `secret` that holds the MAC key the server gives you.
 
 An ACME server of your own (for example step-ca on your network) often has a TLS certificate from your own CA. cert-manager does not trust that CA, and the Issuer stays not ready with `x509: certificate signed by unknown authority`. Put the CA's PEM in `caBundle`:
@@ -310,11 +332,12 @@ Before each reload, the edge checks the new certificate and key the way Caddy lo
 
 sandboxd also makes the edge load the Secret's files once when it starts, so a renewal that came while it was down is not missed.
 
-**Alerts.** With `monitoring.enabled`, the chart adds six alerts. `AerolVMEdgeTLSDown` is one per pod, so it names the pod whose edge failed; the others are one per cluster:
+**Alerts.** With `monitoring.enabled`, the chart adds seven alerts. `AerolVMEdgeTLSDown` is one per pod, so it names the pod whose edge failed; the others are one per cluster:
 
 | Alert | Fires when |
 |---|---|
 | [`AerolVMEdgeDNSNotOnEdge`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge) | `aerolvm_edge_dns_ok` is 0 for 15 minutes. |
+| [`AerolVMEdgeACMEDNSLoginNotHeld`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgeacmednsloginnotheld) | `aerolvm_edge_acme_dns_challenge_held` is 0 for 15 minutes: the certificate challenge leads to an acme-dns login the operator does not hold (a remote cell on an Aerol name). |
 | [`AerolVMEdgeCertExpiring`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertexpiring) | A pod serves a certificate with less than 14 days left, or an expired one. |
 | [`AerolVMEdgeCertReloadFailing`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertreloadfailing) | A pod's edge has not taken a changed certificate for 10 minutes, so it still serves the one before. |
 | [`AerolVMEdgeCertWrongNames`](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgecertwrongnames) | A pod serves a certificate that does not name `<domain>` or `*.<domain>`, for 10 minutes. |

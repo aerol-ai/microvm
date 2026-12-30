@@ -333,6 +333,11 @@ func TestActionLogCallFromAFollower(t *testing.T) {
 	}
 	// The first answer is lost, so every run takes the retry path.
 	sent.loseReplies = 1
+	// Both servers run this build, so the active version the reconcile
+	// wrote is past the apply fixes (#2608): the retry lands there.
+	if got := leader.fsm.activeFVValue(); got < applyFixesFSMOpsVersion {
+		t.Fatalf("the active version is %d, below the apply fixes", got)
+	}
 	if err := writeAfterVoterJoins(t, follower, func() error { return place("sb-fwd") }); err != nil {
 		t.Fatal(err)
 	}
@@ -343,12 +348,13 @@ func TestActionLogCallFromAFollower(t *testing.T) {
 	if len(cmds) < 3 || cmds[0].ActionLogStamp == nil || cmds[0].ActionLogStamp.CallID != "call-1" || cmds[len(cmds)-1].Op != opActionLog {
 		t.Fatalf("the follower sent %+v", cmds)
 	}
-	// Each try that landed wrote the call's in-apply event: a place that
-	// changes nothing answers nil, which the no-change rule does not cover
-	// (fsm_action_log.go). So the call has one or more, then its outcome.
+	// The try that landed wrote the call's in-apply event, and the retry,
+	// which changes nothing, writes none (#2608; below
+	// applyFixesFSMOpsVersion it wrote a second one). So the log is the
+	// cell's started event, the call's in-apply event, then its outcome.
 	p := leader.ActionLogSince(0, 0)
 	n := len(p.Events)
-	if n < 3 || p.Events[n-1].CallID != "call-1" || p.Events[n-1].Phase != ActionLogPhaseOutcome {
+	if n != 3 || p.Events[n-1].CallID != "call-1" || p.Events[n-1].Phase != ActionLogPhaseOutcome {
 		t.Fatalf("the leader's log after a follower's call: %+v", p.Events)
 	}
 	for _, e := range p.Events[1 : n-1] {

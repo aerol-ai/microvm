@@ -617,6 +617,17 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/signin/file":              aerolRead(fleetticket.ActionSignInFile),
 	"POST /v1/cluster/signin/proposals":        aerol("signin.propose"),
 	"DELETE /v1/cluster/signin/proposals/{id}": aerol("signin.withdraw"),
+	// A new acme-dns login for the data plane (pkg/edgedns next_login.go).
+	// Aerol offers it, withdraws it and reads the operator's ack: Aerol runs
+	// acme-dns and the Aerol name's zone. Only the data plane's operator
+	// reads the login and acks it, with its enrollment credential (pkg/api/v1
+	// next_login.go refuses the customer's people, whom these rows let by).
+	// The leader keeps it in memory, so the writes log their outcome only.
+	"PUT /v1/cluster/edge-acme-dns/next-login":        outcomeOnly(aerol("cluster.edge-acme-dns.offer")),
+	"DELETE /v1/cluster/edge-acme-dns/next-login":     outcomeOnly(aerol("cluster.edge-acme-dns.withdraw")),
+	"GET /v1/cluster/edge-acme-dns/next-login/status": aerolRead(fleetticket.ActionNextLoginStatus),
+	"GET /v1/cluster/edge-acme-dns/next-login":        enrolled(call),
+	"POST /v1/cluster/edge-acme-dns/next-login/ack":   outcomeOnly(enrolled(admin)),
 
 	// Fleet admin: reads.
 	"GET /v1/cluster/brake":    call,

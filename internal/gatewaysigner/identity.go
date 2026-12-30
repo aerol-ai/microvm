@@ -169,6 +169,14 @@ func (g *Signer) rotateIdentityLocked(ctx context.Context, want *string) (cloudi
 	if hasNext && now.Before(time.Unix(0, next.NotBeforeUnixNano)) {
 		return publicIdentity(set), false, false, next.NotReady(now)
 	}
+	if hasNext && g.identityPromoteCheck != nil {
+		// After this read, on the very key about to sign: a check the
+		// caller made first saw an older view, perhaps none at all (a
+		// view past FreshFor answers no keys).
+		if err := g.identityPromoteCheck(next.ID); err != nil {
+			return publicIdentity(set), false, false, err
+		}
+	}
 	rec, err := g.newIdentityKey(now, g.identityLead)
 	if err != nil {
 		return cloudidentity.KeySet{}, false, false, err
