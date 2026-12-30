@@ -41,6 +41,10 @@ import (
 // node that keeps one shared ring (config.SharedRingLab).
 const KeyRingInsecureShared = "insecure-shared"
 
+// RolePinsInsecureNone is /health's role_pins on a remote gateway or
+// worker with no role pins, on the lab switch (config.NoRolePinsLab).
+const RolePinsInsecureNone = "insecure-none"
+
 // keyRing is the ring this node holds. A zero Service is a single node.
 func (s *Service) keyRing() config.KeyRing {
 	if s == nil {

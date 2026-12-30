@@ -85,7 +85,15 @@ type NodeReconciler struct {
 	Recorder record.EventRecorder
 	API      APIFactory
 	// Namespace holds the AerolClusters, AerolNodes, servers and gateways.
+	// Empty for a shared operator that watches every namespace (one
+	// operator for all trial cells, Phase 6 item 6): each read then takes
+	// the namespace of the object it is for, so one cell's pod is never
+	// looked up in, or mapped to, another cell's namespace.
 	Namespace string
+	// TrialsOnly is set on a shared operator: it makes no pod for a cell
+	// that is not a control-only trial (the cluster controller refuses
+	// such a cell, NotATrial).
+	TrialsOnly bool
 	// WorkerNamespace holds the worker pods: the one namespace where a
 	// privileged pod is allowed (§8.7).
 	WorkerNamespace string
@@ -102,8 +110,9 @@ type NodeReconciler struct {
 	Templates string
 	Now       func() time.Time
 	// Reader reads past the manager's cache, which holds only AerolVM's
-	// namespaces: the API server's Service and addresses in default, and
-	// the ServiceCIDRs (C24). Nil uses the client.
+	// namespaces (a shared operator's holds every namespace, but only
+	// AerolVM's Secrets): the API server's Service and addresses in
+	// default, and the ServiceCIDRs (C24). Nil uses the client.
 	Reader client.Reader
 	// JoinURL is the operator's JoinIssuePath, where a new pod's setup
 	// asks for its join token (§15.2), and JoinCA the CA it trusts that
@@ -157,11 +166,23 @@ const DefaultNodeConcurrency = 16
 // Certificate starts an informer: list and watch, in its two namespaces.
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;delete
 
-func (r *NodeReconciler) podNamespace(role string) string {
-	if role == v1.RoleWorker && r.WorkerNamespace != "" {
+// cellNamespace is where a cell's AerolNodes, servers and gateways are:
+// the operator's one namespace, or, for a shared operator (Namespace
+// empty), objNS, the namespace of the object at hand. A shared operator
+// runs only control-only trials, which have no worker namespace, so the
+// object's own namespace is always its cell's.
+func (r *NodeReconciler) cellNamespace(objNS string) string {
+	if r.Namespace != "" {
+		return r.Namespace
+	}
+	return objNS
+}
+
+func (r *NodeReconciler) podNamespace(n *v1.AerolNode) string {
+	if n.Spec.Role == v1.RoleWorker && r.WorkerNamespace != "" {
 		return r.WorkerNamespace
 	}
-	return r.Namespace
+	return r.cellNamespace(n.Namespace)
 }
 
 // Reconcile follows one AerolNode.
@@ -174,7 +195,7 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 	var n v1.AerolNode
 	if err := r.Get(ctx, req.NamespacedName, &n); err != nil {
 		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, r.sweepGone(ctx, req.Name)
+			return ctrl.Result{}, r.sweepGone(ctx, req.NamespacedName)
 		}
 		return ctrl.Result{}, err
 	}
@@ -184,6 +205,14 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 	var c v1.AerolCluster
 	if err := r.Get(ctx, types.NamespacedName{Namespace: n.Namespace, Name: n.Spec.Cluster}, &c); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if r.TrialsOnly && runsNoPart(&c) {
+		// A shared operator holds rights over every namespace, so it runs
+		// trial cells only, and none handed to an operator of its own
+		// (shared_cells.go): no write here. A minute's requeue picks the
+		// node up again if the cell is run here again: this controller
+		// does not watch AerolClusters.
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
 	if n.Status.State == v1.StateRemoved {
 		// Nothing left: the object goes too, which also tells the cluster
@@ -198,7 +227,7 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 			}
 		}
 		if externalCA(&c) {
-			if err := r.removeNodeCert(ctx, r.podNamespace(n.Spec.Role), n.Name); err != nil {
+			if err := r.removeNodeCert(ctx, r.podNamespace(&n), n.Name); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -318,7 +347,7 @@ func decomEqual(a, b *v1.DecommissionStatus) bool {
 
 func (r *NodeReconciler) pod(ctx context.Context, n *v1.AerolNode) (*corev1.Pod, error) {
 	var p corev1.Pod
-	err := r.Get(ctx, types.NamespacedName{Namespace: r.podNamespace(n.Spec.Role), Name: n.Name}, &p)
+	err := r.Get(ctx, types.NamespacedName{Namespace: r.podNamespace(n), Name: n.Name}, &p)
 	if apierrors.IsNotFound(err) {
 		return nil, nil
 	}
@@ -354,7 +383,7 @@ func (r *NodeReconciler) setState(n *v1.AerolNode, state, reason string) {
 func (r *NodeReconciler) createPod(ctx context.Context, c *v1.AerolCluster, n *v1.AerolNode, api AerolAPI) (ctrl.Result, error) {
 	bootstrap := n.Spec.Role == v1.RoleServer && n.Name == ServerName(c.Name, 0) &&
 		!meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped)
-	ns := r.podNamespace(n.Spec.Role)
+	ns := r.podNamespace(n)
 	maint := n.Spec.Role == v1.RoleServer && n.Annotations[v1.AnnotationMaintenance] == "true"
 	var joinCA []byte
 	// A maintenance pod runs no setup, so it needs no token: it is how a
@@ -383,7 +412,7 @@ func (r *NodeReconciler) createPod(ctx context.Context, c *v1.AerolCluster, n *v
 		}
 		joinCA = ca
 	}
-	t, err := r.template(ctx, n.Spec.Role)
+	t, err := r.template(ctx, r.cellNamespace(n.Namespace), n.Spec.Role)
 	if err != nil {
 		r.setState(n, v1.StateFailed, err.Error())
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
@@ -486,9 +515,12 @@ func poolOf(c *v1.AerolCluster, name string) *v1.WorkerPoolSpec {
 	return nil
 }
 
-func (r *NodeReconciler) template(ctx context.Context, role string) (corev1.PodTemplateSpec, error) {
+// template reads the chart's pod template for role from the ConfigMap in
+// ns, the cell's namespace: a shared operator's cells each install their
+// own (cluster.operator.enabled: false still renders it).
+func (r *NodeReconciler) template(ctx context.Context, ns, role string) (corev1.PodTemplateSpec, error) {
 	var cm corev1.ConfigMap
-	if err := r.Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: r.Templates}, &cm); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: r.Templates}, &cm); err != nil {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("pod templates %s: %w", r.Templates, err)
 	}
 	return ParsePodTemplate(cm.Data[role])
@@ -606,9 +638,11 @@ func (r *NodeReconciler) observe(ctx context.Context, c *v1.AerolCluster, n *v1.
 	if n.Status.State == v1.StateServing {
 		// The token was single use and is spent. Deleted once: the cached
 		// read keeps every later pass, on every serving node, from sending
-		// the API server a delete that only finds nothing.
+		// the API server a delete that only finds nothing. The cache
+		// alone (cacheOnly), for a shared operator too: no operator since
+		// v0.7.14 makes a join Secret, so a trial cell has none.
 		var s corev1.Secret
-		if err := r.Get(ctx, types.NamespacedName{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n.Spec.Role)}, &s); err == nil {
+		if err := cacheOnly(r.Client).Get(ctx, types.NamespacedName{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n)}, &s); err == nil {
 			_ = client.IgnoreNotFound(r.Delete(ctx, &s))
 		}
 	}
@@ -753,7 +787,7 @@ func (r *NodeReconciler) retireDeleted(ctx context.Context, n *v1.AerolNode, api
 	if err := api.DeleteNode(ctx, n.Name, false); err != nil {
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, true, nil
 	}
-	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n.Spec.Role)}}))
+	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n)}}))
 	r.deletedReads.forget(evacKey(n))
 	r.setState(n, v1.StateRemoved, "the cluster deleted it (aerolvm delete node); replaced")
 	return ctrl.Result{Requeue: true}, true, nil
@@ -1051,7 +1085,7 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 	if err := api.DeleteNode(ctx, n.Name, false); err != nil {
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
-	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n.Spec.Role)}}))
+	_ = client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: JoinSecret(n.Name), Namespace: r.podNamespace(n)}}))
 	why := "its pod ended; replaced"
 	if n.Annotations[v1.AnnotationDecommission] == "true" {
 		// Reached from its decommission (an evacuate refused "not alive"
@@ -1070,7 +1104,7 @@ func (r *NodeReconciler) lost(ctx context.Context, n *v1.AerolNode, api AerolAPI
 // for n.
 func (r *NodeReconciler) podGoneAtAPI(ctx context.Context, n *v1.AerolNode) (bool, error) {
 	var p corev1.Pod
-	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: r.podNamespace(n.Spec.Role), Name: n.Name}, &p)
+	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: r.podNamespace(n), Name: n.Name}, &p)
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
@@ -1203,11 +1237,11 @@ func (r *NodeReconciler) endPod(ctx context.Context, n *v1.AerolNode, pod *corev
 // pod, join token and certificate in the worker namespace, which no owner
 // reference can reach across namespaces.
 func (r *NodeReconciler) cleanup(ctx context.Context, n *v1.AerolNode) error {
-	r.rejects.forgetNode(n.Name)
-	if r.podNamespace(n.Spec.Role) == n.Namespace {
+	r.rejects.forgetNode(r.podNamespace(n), n.Name)
+	if r.podNamespace(n) == n.Namespace {
 		return nil
 	}
-	ns := r.podNamespace(n.Spec.Role)
+	ns := r.podNamespace(n)
 	if err := client.IgnoreNotFound(r.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: n.Name, Namespace: ns}})); err != nil {
 		return err
 	}
@@ -1238,15 +1272,20 @@ func (r *NodeReconciler) sweepCert(ctx context.Context, ns, name string) error {
 // No finalizer: helm uninstall deletes the operator and the AerolCluster at
 // once, and a finalizer would then hold every AerolNode's deletion forever.
 // The pod watch maps each worker pod back here when the operator starts,
-// so a node deleted while it was down is swept then.
-func (r *NodeReconciler) sweepGone(ctx context.Context, name string) error {
-	r.rejects.forgetNode(name)
+// so a node deleted while it was down is swept then. key is the AerolNode's.
+func (r *NodeReconciler) sweepGone(ctx context.Context, key types.NamespacedName) error {
+	name := key.Name
+	cellNS := r.cellNamespace(key.Namespace)
+	r.rejects.forgetNode(cellNS, name)
+	if r.WorkerNamespace != "" && r.WorkerNamespace != cellNS {
+		r.rejects.forgetNode(r.WorkerNamespace, name)
+	}
 	if r.SandboxNamespace != "" {
 		// Its sandbox pods (pod mode), if a node was deleted before its
 		// Removed pass swept them: only when the API server, not the
 		// cache, says the node is gone.
 		var n v1.AerolNode
-		if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: name}, &n); apierrors.IsNotFound(err) {
+		if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: cellNS, Name: name}, &n); apierrors.IsNotFound(err) {
 			if _, err := r.sweepSandboxPods(ctx, name); err != nil {
 				return err
 			}
@@ -1255,7 +1294,7 @@ func (r *NodeReconciler) sweepGone(ctx context.Context, name string) error {
 		}
 	}
 	ns := r.WorkerNamespace
-	if ns == "" || ns == r.Namespace {
+	if ns == "" || ns == cellNS {
 		return nil // owner references take them
 	}
 	var pod corev1.Pod
@@ -1269,7 +1308,7 @@ func (r *NodeReconciler) sweepGone(ctx context.Context, name string) error {
 		return nil // the usual case: costs no API call
 	}
 	// The cache can be behind: only the API server may say the node is gone.
-	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: r.Namespace, Name: name}, &v1.AerolNode{}); !apierrors.IsNotFound(err) {
+	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: cellNS, Name: name}, &v1.AerolNode{}); !apierrors.IsNotFound(err) {
 		return err
 	}
 	if podLeft {
@@ -1308,20 +1347,26 @@ func (r *NodeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.API == nil {
 		r.API = DefaultAPIFactory
 	}
-	toNode := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
-		name := o.GetLabels()[LabelNode]
-		if name == "" {
-			return nil
-		}
-		return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: r.Namespace, Name: name}}}
-	})
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1.AerolNode{}).
-		Watches(&corev1.Pod{}, toNode).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.podToAerolNode)).
 		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.nodeToAerolNodes)).
 		WithOptions(crcontroller.Options{MaxConcurrentReconciles: r.concurrency()}).
 		Named("aerolnode").
 		Complete(r)
+}
+
+// podToAerolNode wakes the AerolNode a pod is for: in the operator's one
+// namespace, or a shared operator's pod's own. A shared operator does not
+// follow the pods of a cell handed to an operator of its own: that
+// operator does. A Kubernetes Node's change still wakes their AerolNodes
+// (nodeToAerolNodes), whose passes then end at once.
+func (r *NodeReconciler) podToAerolNode(ctx context.Context, o client.Object) []reconcile.Request {
+	name := o.GetLabels()[LabelNode]
+	if name == "" || (r.TrialsOnly && podHandedOff(ctx, r.Client, o)) {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: r.cellNamespace(o.GetNamespace()), Name: name}}}
 }
 
 func (r *NodeReconciler) concurrency() int {
@@ -1341,7 +1386,7 @@ func (r *NodeReconciler) nodeToAerolNodes(ctx context.Context, o client.Object) 
 	var out []reconcile.Request
 	for _, p := range pods.Items {
 		if name := p.Labels[LabelNode]; name != "" {
-			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: r.Namespace, Name: name}})
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: r.cellNamespace(p.Namespace), Name: name}})
 		}
 	}
 	return out

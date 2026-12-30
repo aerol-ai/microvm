@@ -742,6 +742,12 @@ func (f *placementFSM) admittedNode(nodeID string) (AdmittedNode, bool) {
 // previous key inside the rekey grace); a node with no record (a scripted
 // cluster before adopt) keeps today's behaviour. now is the checker's
 // clock: it only ever retires a tombstone or a grace, never grants.
+//
+// A deleted node is refused by its ID, not here: its key may have no
+// record at all (a node that joined after the backup a restore came from,
+// #2650), and then this check passes it. So every path that takes a
+// peer's call must ask the deny set (isNodeDenied) first, as the internal
+// listener (refuseDeniedPeer), gossip and the link do.
 func (v *peerTrustView) checkPeerKey(nodeID, keyHash string, now int64) error {
 	if v == nil || keyHash == "" {
 		return nil

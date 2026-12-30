@@ -42,6 +42,15 @@ const (
 	// AnnotationOperatorDelete marks a pod the operator itself is
 	// deleting, which the delete guard always allows.
 	AnnotationOperatorDelete = "aerolvm.io/operator-delete"
+	// AnnotationOperator on an AerolCluster says which operator runs it.
+	// OperatorNamespaced hands a trial cell from the shared trial operator
+	// to an operator in the cell's own namespace (trial to paid): the
+	// shared operator then writes nothing to the cell, its status
+	// included, and no longer follows its pods. Any other value is
+	// ignored. Set it before that operator is installed, and before the
+	// cell stops being a trial.
+	AnnotationOperator = "aerolvm.io/operator"
+	OperatorNamespaced = "namespaced"
 )
 
 // AerolNodeSpec says what the node is. The operator writes it once.

@@ -1,20 +1,28 @@
 package main
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/aerol-ai/microvm/operator/internal/controller"
 	"github.com/aerol-ai/microvm/operator/internal/imagelist"
+	guard "github.com/aerol-ai/microvm/operator/internal/webhook"
 )
 
 func TestParse(t *testing.T) {
@@ -151,6 +159,9 @@ func TestWire(t *testing.T) {
 	if err := wire(mgr, o, scheme); err != nil {
 		t.Fatalf("wire: %v", err)
 	}
+	if code := guardAnswer(t, mgr); code == http.StatusNotFound {
+		t.Fatal("an operator of one cell has no pod guard")
+	}
 	// Wired twice: the index is already there, and wire says so.
 	if err := wire(mgr, o, scheme); err == nil {
 		t.Fatal("a second wire of one manager returned nil")
@@ -206,3 +217,142 @@ current-context: x
 		t.Fatal("run with no API server returned nil")
 	}
 }
+
+// A shared operator (--watch-all-namespaces) runs control-only trials, which
+// have no workers: it takes no worker or sandbox namespace. The cluster
+// controller's workers and resync are settings for it, with today's
+// values as the defaults.
+func TestParseSharedOperator(t *testing.T) {
+	o, err := parse([]string{"--namespace", "aerolvm-system"})
+	if err != nil || o.watchAll || o.clusterConcurrency != 1 || o.clusterResync != controller.DefaultClusterResync {
+		t.Fatalf("defaults = %+v %v", o, err)
+	}
+	o, err = parse([]string{"--namespace", "aerolvm-trials", "--watch-all-namespaces", "--cluster-concurrency", "8", "--cluster-resync", "2m"})
+	if err != nil || !o.watchAll || o.workerNamespace != "" || o.clusterConcurrency != 8 || o.clusterResync != 2*time.Minute || o.joinCAFile == "" {
+		t.Fatalf("shared = %+v %v", o, err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"a worker namespace", []string{"--watch-all-namespaces", "--worker-namespace", "w"}, "no workers"},
+		{"a sandbox namespace", []string{"--watch-all-namespaces", "--sandbox-namespace", "s"}, "no workers"},
+		{"gateway policies", []string{"--watch-all-namespaces", "--sandbox-namespace", "s", "--sandbox-gateway-policies"}, "no workers"},
+		{"no cluster workers", []string{"--cluster-concurrency", "0"}, "--cluster-concurrency"},
+		{"a resync too short", []string{"--cluster-resync", "1s"}, "--cluster-resync"},
+		{"a bad release URL, shared", []string{"--watch-all-namespaces", "--release-url", "mirror"}, "--release-url"},
+	} {
+		if _, err := parse(append([]string{"--namespace", "a"}, tc.args...)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: parse = %v, want an error naming %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// The cache sets the operator's reach. One operator per install: its own
+// namespace and the worker namespace, every Secret in them cached. Shared:
+// every namespace, Secrets cached only with AerolVM's label, and the
+// client reads the rest past the cache.
+func TestManagerOptions(t *testing.T) {
+	scheme := newScheme()
+	o, _ := parse([]string{"--namespace", "aerolvm-system", "--worker-namespace", "aerolvm-workers"})
+	one := managerOptions(o, scheme)
+	if len(one.Cache.DefaultNamespaces) != 2 || one.Cache.ByObject != nil || one.NewClient != nil {
+		t.Fatalf("one install: namespaces %v, by object %v, own client %v", one.Cache.DefaultNamespaces, one.Cache.ByObject, one.NewClient != nil)
+	}
+	o, _ = parse([]string{"--namespace", "aerolvm-trials", "--watch-all-namespaces"})
+	shared := managerOptions(o, scheme)
+	if len(shared.Cache.DefaultNamespaces) != 0 || shared.NewClient == nil || !shared.LeaderElection {
+		t.Fatalf("shared: namespaces %v, own client %v", shared.Cache.DefaultNamespaces, shared.NewClient != nil)
+	}
+	// Secrets, pods and ConfigMaps: only AerolVM's are cached.
+	sel := map[string]string{}
+	for obj, by := range shared.Cache.ByObject {
+		switch obj.(type) {
+		case *corev1.Secret:
+			sel["Secret"] = by.Label.String()
+		case *corev1.Pod:
+			sel["Pod"] = by.Label.String()
+		case *corev1.ConfigMap:
+			sel["ConfigMap"] = by.Label.String()
+		}
+	}
+	for kind, want := range map[string]string{"Secret": "app.kubernetes.io/name=aerolvm", "Pod": "app.kubernetes.io/managed-by=aerolvm-operator", "ConfigMap": "app.kubernetes.io/name=aerolvm"} {
+		if sel[kind] != want {
+			t.Errorf("%ss cached by %q, want %q", kind, sel[kind], want)
+		}
+	}
+	// Its client sends a Secret the cache does not have on to the API
+	// server (here nowhere, so an error that is not NotFound); any other
+	// kind gets the cache's NotFound.
+	mapper := meta.NewDefaultRESTMapper(nil)
+	for gvk := range scheme.AllKnownTypes() {
+		mapper.Add(gvk, meta.RESTScopeNamespace)
+	}
+	c, err := shared.NewClient(&rest.Config{Host: "http://127.0.0.1:1"}, client.Options{Scheme: scheme, Mapper: mapper, Cache: &client.CacheOptions{Reader: emptyCache{}}})
+	if err != nil {
+		t.Fatalf("shared client: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	key := client.ObjectKey{Namespace: "trial-a", Name: "enrollment"}
+	if err := c.Get(ctx, key, &corev1.Secret{}); err == nil || apierrors.IsNotFound(err) {
+		t.Fatalf("a Secret not in the cache: %v, want a read past the cache", err)
+	}
+	if err := c.Get(ctx, key, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("a ConfigMap not in the cache: %v, want the cache's NotFound", err)
+	}
+	if _, err := shared.NewClient(&rest.Config{Host: "http://127.0.0.1:1", TLSClientConfig: rest.TLSClientConfig{CAFile: filepath.Join(t.TempDir(), "missing-ca.crt")}}, client.Options{Scheme: scheme}); err == nil {
+		t.Fatal("a config the client cannot use was taken")
+	}
+}
+
+// A shared operator wires as one per install does.
+func TestWireShared(t *testing.T) {
+	o, err := parse([]string{"--namespace", "aerolvm-trials", "--watch-all-namespaces", "--service-account", "aerolvm-operator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheme := newScheme()
+	mapper := meta.NewDefaultRESTMapper(nil)
+	for gvk := range scheme.AllKnownTypes() {
+		mapper.Add(gvk, meta.RESTScopeNamespace)
+	}
+	opts := managerOptions(o, scheme)
+	opts.MapperProvider = func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return mapper, nil }
+	opts.Metrics, opts.HealthProbeBindAddress = metricsserver.Options{BindAddress: "0"}, "0"
+	opts.WebhookServer = webhook.NewServer(webhook.Options{Port: 0, CertDir: t.TempDir()})
+	opts.LeaderElection = false
+	// TestWire took the controllers' names first (controller-runtime
+	// checks them process-wide).
+	skip := true
+	opts.Controller.SkipNameValidation = &skip
+	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wire(mgr, o, scheme); err != nil {
+		t.Fatalf("wire: %v", err)
+	}
+	// No worker-pod delete guard: a trial has no workers.
+	if code := guardAnswer(t, mgr); code != http.StatusNotFound {
+		t.Fatalf("a shared operator answers the pod guard's path with %d, want 404", code)
+	}
+}
+
+// guardAnswer is what mgr's webhook server answers a pod guard call with.
+func guardAnswer(t *testing.T, mgr ctrl.Manager) int {
+	t.Helper()
+	w := httptest.NewRecorder()
+	mgr.GetWebhookServer().WebhookMux().ServeHTTP(w, httptest.NewRequest(http.MethodPost, guard.Path, strings.NewReader("{}")))
+	return w.Code
+}
+
+// emptyCache is a cache that holds nothing.
+type emptyCache struct{}
+
+func (emptyCache) Get(_ context.Context, key client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+	return apierrors.NewNotFound(schema.GroupResource{Resource: "any"}, key.Name)
+}
+
+func (emptyCache) List(context.Context, client.ObjectList, ...client.ListOption) error { return nil }

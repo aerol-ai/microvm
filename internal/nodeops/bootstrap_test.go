@@ -79,6 +79,9 @@ type cellOpts struct {
 	// wal gives the node a Raft log (raft/raft-wal, walFixture); walNested
 	// adds a folder inside it, which no log has.
 	wal, walNested bool
+	// online takes the backup as the running server does: raft/ is the
+	// copy onlineRaftCopy writes, not the live folder.
+	online bool
 }
 
 // walFixture is a raft-wal log: its meta file and two segments.
@@ -147,6 +150,9 @@ func newCellBackup(t *testing.T, c cellOpts) cellBackup {
 		write(t, filepath.Join(src.lib, "raft", "raft-wal", "old", "x.wal"), "x")
 	}
 	o := BackupOptions{WithNodeTLS: !c.noCA && !c.noNodeTLS, Version: c.version}
+	if c.online {
+		o.RaftSnapshot = onlineRaftCopy
+	}
 	if o.Version == "" {
 		o.Version = "v0.8.0"
 	}

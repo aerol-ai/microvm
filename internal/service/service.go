@@ -7931,6 +7931,12 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 	if s.cfg.SharedRingLab() {
 		keyRing = KeyRingInsecureShared
 	}
+	// So does a lab's remote node with no role pins: it trusts any gateway
+	// or worker the orchestrator's CA signs. Not degraded either.
+	rolePins := ""
+	if s.cfg.NoRolePinsLab() {
+		rolePins = RolePinsInsecureNone
+	}
 
 	clusterTopology := ""
 	clusterNodes := 0
@@ -7966,6 +7972,7 @@ func (s *Service) Health(ctx context.Context) (models.HealthStatus, error) {
 		KeyCustody:       keyCustody,
 		ClusterLink:      clusterLink,
 		KeyRing:          keyRing,
+		RolePins:         rolePins,
 		DataRingWrapping: s.DataRingWrapping(),
 		GatewaySigner:    s.GatewaySignerPhase(),
 		EdgeReport:       edgeReport,

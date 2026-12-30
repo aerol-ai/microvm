@@ -83,7 +83,7 @@ func TestDeleteNodeLeaderPaths(t *testing.T) {
 		t.Fatalf("live worker without force = %v", err)
 	}
 	res, err = leader.DeleteNode(ctx, "wkr-1", true)
-	if err != nil || !res.Denied || res.AlreadyDeleted || res.Orphaned != 1 || res.Role != config.NodeRoleWorker {
+	if err != nil || !res.Denied || res.AlreadyDeleted || res.NoRecord || res.Orphaned != 1 || res.Role != config.NodeRoleWorker {
 		t.Fatalf("delete worker = %+v %v", res, err)
 	}
 	if !leader.IsNodeDenied("wkr-1") || !leader.IsNodeDrained("wkr-1") {
@@ -173,7 +173,7 @@ func TestDeleteNodeOfAJoinedNodeGossipDropped(t *testing.T) {
 	}
 
 	res, err := leader.DeleteNode(ctx, "wkr-lost", false)
-	if err != nil || !res.Denied || res.AlreadyDeleted || res.Role != config.NodeRoleWorker {
+	if err != nil || !res.Denied || res.AlreadyDeleted || res.NoRecord || res.Role != config.NodeRoleWorker {
 		t.Fatalf("delete a joined worker gossip dropped = %+v %v, want denied as a worker", res, err)
 	}
 	if !leader.IsNodeDenied("wkr-lost") || listed("wkr-lost") {
@@ -217,6 +217,125 @@ func TestDeleteNodeOfAJoinedNodeGossipDropped(t *testing.T) {
 	leader.catchingUp.Store(false)
 	if !errors.Is(err, ErrNotCaughtUp) {
 		t.Fatalf("a node with no record on a leader catching up = %v, want ErrNotCaughtUp", err)
+	}
+}
+
+// #2650: after a restore of the servers, a node that joined and was deleted
+// after the backup has no trace in the restored cluster. Its certificate
+// still chains to the cluster CA, and with no admitted record the key check
+// takes it, so the restored servers trusted it again until it ended. A
+// forced delete of such a node now writes the deny record: the internal
+// listener refuses the ID first (refuseDeniedPeer, wired before the key
+// check in New), gossip drops it, workers get it from the deny feed, and
+// the record outlives every certificate the node could hold. A delete
+// without force, and a leader still catching up, answer as before. A fresh
+// join of the ID later replaces the deny and keeps the old certificate
+// refused (J7). Single-node mode has no node delete at all.
+func TestForcedDeleteDeniesANodeTheClusterDoesNotKnow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	leader, cleanup := newJoinTestCluster(t, "unk-seed", true, nil, joinClusterOpts{caDir: writeSharedCAStore(t)})
+	defer cleanup()
+	waitForLeader(t, leader, 10*time.Second)
+	stopGossipRefresh(t, leader)
+	ctx := context.Background()
+	const id = "wkr-after-backup"
+	ca := leader.ca.get()
+	oldKey, _, _ := NewNodeKey()
+	_, oldLeaf, err := ca.SignNodeCert(NodeCertRequest{PublicKey: &oldKey.PublicKey, NodeID: id, Role: JoinRoleWorker, Now: time.Now().Add(-time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The hole: the restored cluster has no record of the node, so its
+	// certificate passes the key check and nothing refuses the ID.
+	if err := leader.CheckPeerKey(id, oldLeaf); err != nil || leader.refuseDeniedPeer(id) {
+		t.Fatalf("before the delete: key check %v, refused %v", err, leader.refuseDeniedPeer(id))
+	}
+
+	if _, err := leader.DeleteNode(ctx, id, false); !errors.Is(err, ErrUnknownNode) {
+		t.Fatalf("delete without force = %v, want ErrUnknownNode", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for !leader.PlacementViewCaughtUp() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	leader.catchingUp.Store(true)
+	_, err = leader.DeleteNode(ctx, id, true)
+	leader.catchingUp.Store(false)
+	if !errors.Is(err, ErrNotCaughtUp) {
+		t.Fatalf("forced delete on a leader catching up = %v, want ErrNotCaughtUp", err)
+	}
+	if leader.IsNodeDenied(id) {
+		t.Fatal("a refused delete wrote a deny")
+	}
+
+	res, err := leader.DeleteNode(ctx, id, true)
+	if err != nil || !res.Denied || res.AlreadyDeleted || !res.NoRecord || res.RaftRemoved || res.Role != "" || res.Orphaned != 0 || res.Reassigned != 0 {
+		t.Fatalf("forced delete of an unknown node = %+v %v", res, err)
+	}
+	if !leader.refuseDeniedPeer(id) || !IsDeniedPeer(leader, id) {
+		t.Fatal("the internal listener still takes the node")
+	}
+	if !leader.DenyCoversPeerCert(id, oldLeaf) {
+		t.Fatal("the refusal does not tell the node its certificate was deleted")
+	}
+	leader.gossip.currentMemberIndex().upsert(Member{NodeID: id, Alive: true, Role: config.NodeRoleWorker, APIURL: "http://" + id})
+	for _, m := range leader.Members() {
+		if m.NodeID == id {
+			t.Fatal("gossip lists the denied node")
+		}
+	}
+	rec, ok := leader.fsm.deniedRecord(id)
+	if !ok || rec.ExpiresUnixNano != rec.DeniedUnixNano+int64(NodeCertLifetime)+int64(revokedKeySkew) || rec.ExpiresUnixNano <= oldLeaf.NotAfter.UnixNano() {
+		t.Fatalf("deny record %+v does not outlive the certificate (not after %s)", rec, oldLeaf.NotAfter)
+	}
+	feed, changed := leader.DeniedNodes(0)
+	agent := &Agent{denyHits: &denyHitRecorder{}}
+	agent.deny.merge(feed)
+	if !changed || !agent.IsNodeDenied(id) {
+		t.Fatalf("workers do not get the deny: %+v %v", feed, changed)
+	}
+	// A retry finds the record and says so.
+	if res, err := leader.DeleteNode(ctx, id, true); err != nil || !res.Denied || !res.AlreadyDeleted || res.NoRecord {
+		t.Fatalf("repeat forced delete = %+v %v", res, err)
+	}
+
+	// A fresh join of the ID, with a new key, replaces the deny and keeps
+	// the old certificate refused.
+	tok, err := leader.CreateJoinToken(ctx, JoinTokenCreateRequest{Role: JoinRoleWorker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey, _, _ := NewNodeKey()
+	_, newLeaf, _ := ca.SignNodeCert(NodeCertRequest{PublicKey: &newKey.PublicKey, NodeID: id, Role: JoinRoleWorker})
+	written, err := leader.WriteJoin(ctx, JoinWriteRequest{Kind: joinWriteAdmit, Admit: &JoinAdmitCommand{
+		TokenID: tok.ID, NodeID: id, Role: JoinRoleWorker, KeyHash: CertKeyHash(newLeaf),
+	}})
+	if err != nil || written.Admit == nil || !written.Admit.ReplacedDeny {
+		t.Fatalf("fresh join after the delete = %+v %v", written, err)
+	}
+	if err := leader.CheckPeerKey(id, oldLeaf); !errors.Is(err, ErrPeerKeyRevoked) {
+		t.Fatalf("old certificate after the fresh join = %v, want ErrPeerKeyRevoked", err)
+	}
+	if err := leader.CheckPeerKey(id, newLeaf); err != nil || leader.refuseDeniedPeer(id) {
+		t.Fatalf("fresh join refused: %v", err)
+	}
+
+	// Mixed versions: with a server too old for the deny op, a forced
+	// delete of an unknown node answers the old 404 (the operator's "done")
+	// and writes nothing, rather than an error that holds the operator.
+	if err := leader.raft.raft.AddNonvoter("old-srv", raft.ServerAddress("127.0.0.1:1"), 0, time.Second).Error(); err != nil {
+		t.Fatal(err)
+	}
+	leader.gossip.currentMemberIndex().upsert(Member{NodeID: "old-srv", Alive: false, Role: config.NodeRoleServer, FSMOpsVersion: nodeDenyFSMOpsVersion - 1})
+	if _, err := leader.DeleteNode(ctx, "wkr-mixed", true); !errors.Is(err, ErrUnknownNode) || leader.IsNodeDenied("wkr-mixed") {
+		t.Fatalf("forced delete with an old server = %v, denied %v; want the old 404 and no deny", err, leader.IsNodeDenied("wkr-mixed"))
+	}
+
+	// Cluster mode off: Noop has no node delete, so nothing here runs.
+	if _, ok := Client(NewNoop("solo", "http://solo", "")).(NodeDeleter); ok {
+		t.Fatal("Noop grew a node delete")
 	}
 }
 
