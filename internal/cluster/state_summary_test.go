@@ -1,7 +1,9 @@
 package cluster
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -442,5 +444,81 @@ func TestStateSummaryFits(t *testing.T) {
 	}
 	if _, err := StateSummaryFits(dir, 10, func(int64) error { return nil }); err == nil || !strings.Contains(err.Error(), "state.bin: no such file") {
 		t.Fatalf("no state.bin: %v", err)
+	}
+}
+
+// A snapshot from before the payload envelope is a bare
+// map[string]Placement. The FSM's restore still reads it, so the summary
+// must too: the placements are counted, and the version is the highest
+// placement version, as restore sets it. The same bytes go through the
+// FSM's Restore, so the summary and the restore cannot drift apart.
+func TestStateSummaryReadsTheBareMapFormat(t *testing.T) {
+	legacy := map[string]Placement{
+		"sb-secret-a": {SandboxID: "sb-secret-a", OwnerNodeID: "n1", Version: 7},
+		"sb-secret-b": {SandboxID: "sb-secret-b", OwnerNodeID: "n2", Version: 42},
+		"sb-secret-c": {SandboxID: "sb-secret-c", OwnerNodeID: "n1", Version: 9},
+	}
+	var raw bytes.Buffer
+	if err := gob.NewEncoder(&raw).Encode(legacy); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	snaps, err := raft.NewFileSnapshotStore(dir, 5, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, trans := raft.NewInmemTransport("127.0.0.1:1")
+	defer trans.Close()
+	conf := raft.Configuration{Servers: []raft.Server{{ID: bootTestNode, Address: addr}}}
+	sink, err := snaps.Create(raft.SnapshotVersionMax, 5, 1, conf, 1, trans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sink.Write(raw.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	lines, err := StateSummary(dir, 5)
+	if err != nil {
+		t.Fatalf("a bare-map snapshot: %v", err)
+	}
+	for _, want := range []string{"state.raft_index=5", "state.fsm_version=42", "state.records.Placements=3",
+		"state.records.Rows=0", "state.action_log_seq=0", "state.action_log_head="} {
+		if !slices.Contains(lines, want) {
+			t.Fatalf("no %q in:\n%s", want, strings.Join(lines, "\n"))
+		}
+	}
+	for _, l := range lines {
+		if strings.Contains(l, "sb-secret") {
+			t.Fatalf("a line names a sandbox: %s", l)
+		}
+	}
+
+	// The FSM restores the same bytes to the same version and count.
+	fsm := newPlacementFSM()
+	if err := fsm.Restore(io.NopCloser(bytes.NewReader(raw.Bytes()))); err != nil {
+		t.Fatal(err)
+	}
+	if got := fsm.currentVersion(); !slices.Contains(lines, fmt.Sprintf("state.fsm_version=%d", got)) {
+		t.Fatalf("restore's version %d is not the summary's", got)
+	}
+	for id := range legacy {
+		if _, ok := fsm.get(id); !ok {
+			t.Fatalf("%s not restored", id)
+		}
+	}
+
+	// A gob of neither format is still an error, the envelope's.
+	snap := snapshotDirAt(t, dir, 5)
+	var other bytes.Buffer
+	if err := gob.NewEncoder(&other).Encode([]string{"x"}); err != nil {
+		t.Fatal(err)
+	}
+	rewriteState(t, snap, other.Bytes(), true)
+	if _, err := StateSummary(dir, 5); err == nil || !strings.Contains(err.Error(), "decode") || !strings.Contains(err.Error(), "fsmSnapshotPayload") {
+		t.Fatalf("neither format: %v", err)
 	}
 }
