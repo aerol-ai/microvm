@@ -104,12 +104,23 @@ esac`,
 	// The edge's leftovers (the tagging API) are $STUB_EDGE_LBS and
 	// $STUB_EDGE_TGS, as --output text gives them; with $STUB_EDGE_REFUSED
 	// every delete of them is refused, as for one the lookup still lists
-	// after it is gone.
+	// after it is gone. A load balancer read alone is gone unless it is in
+	// $STUB_EDGE_LBS_STAY; with $STUB_EDGE_READ_DENIED no read is allowed.
 	"aws": `log "aws $*"
 case " $* " in
   *" secretsmanager get-secret-value "*) printf '%s\n' "${STUB_TOKEN-}" ;;
   *" resourcegroupstaggingapi get-resources "*" elasticloadbalancing:loadbalancer "*) printf '%s\n' "${STUB_EDGE_LBS-}" ;;
   *" resourcegroupstaggingapi get-resources "*" elasticloadbalancing:targetgroup "*) printf '%s\n' "${STUB_EDGE_TGS-}" ;;
+  *" elbv2 describe-load-balancers "*)
+    if [ -n "${STUB_EDGE_READ_DENIED:-}" ]; then
+      echo "An error occurred (AccessDenied) when calling the DescribeLoadBalancers operation: denied" >&2; exit 254
+    fi
+    arn="" prev=""
+    for a in "$@"; do [ "$prev" != --load-balancer-arns ] || arn="$a"; prev="$a"; done
+    case " ${STUB_EDGE_LBS_STAY-} " in
+      *" $arn "*) echo active ;;
+      *) echo "An error occurred (LoadBalancerNotFound) when calling the DescribeLoadBalancers operation: not found" >&2; exit 254 ;;
+    esac ;;
   *" elbv2 delete-"*|*" elbv2 wait "*) [ -z "${STUB_EDGE_REFUSED:-}" ] || exit 254 ;;
 esac`,
 	// A download writes a file whose checksum line names the CLI; the answer

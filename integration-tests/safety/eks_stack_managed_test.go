@@ -367,7 +367,7 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 				continue
 			}
 			// Install's !If [Managed, !Ref <input>, !Ref AWS::NoValue] (or an
-			// edge property's, on HasEdge or CloudIdentity): the read's path is
+			// edge property's, on HasEdge): the read's path is
 			// that property's, then [1].
 			prop, isInstall := strings.CutPrefix(at, "Resources.Install.Properties.")
 			prop, inIf := strings.CutSuffix(prop, ".[1]")
@@ -717,8 +717,7 @@ func TestEKSStackManagedInputsAgree(t *testing.T) {
 		}
 	}
 	// The edge's inputs come after: the launch link fills in Domain and
-	// AcmeDnsHost, or leaves both empty, and SandboxCloudIdentity has a
-	// default.
+	// AcmeDnsHost, or leaves both empty.
 	if want := append(slices.Clone(managedInputNames), edgeInputNames...); !slices.Equal(group, want) {
 		t.Errorf(`the form's group "Managed by Aerol" is %v, want %v in that order`, group, want)
 	}

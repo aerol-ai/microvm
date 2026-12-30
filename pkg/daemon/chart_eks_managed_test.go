@@ -94,9 +94,8 @@ func eksManagedRender(t *testing.T) []map[string]any {
 const eksEdgeDomain = "cell-1.edge.example"
 
 // eksEdgeFiles is the installer's values files with /tmp/values-edge.yaml
-// filled in as the installer does it (yaml_str quotes each value: JSON),
-// with issuerValues as the sandboxes' issuer's line.
-func eksEdgeFiles(t *testing.T, issuerValues string) map[string]string {
+// filled in as the installer does it (yaml_str quotes each value: JSON).
+func eksEdgeFiles(t *testing.T) map[string]string {
 	t.Helper()
 	files := eksStackValuesFiles(t)
 	body, ok := files["values-edge.yaml"]
@@ -104,7 +103,7 @@ func eksEdgeFiles(t *testing.T, issuerValues string) map[string]string {
 		t.Fatal("the stack's installer writes no /tmp/values-edge.yaml")
 	}
 	files["values-edge.yaml"] = strings.NewReplacer(`${q_domain}`, `"`+eksEdgeDomain+`"`,
-		`${q_acme}`, `"https://acme.edge.example"`, `${issuer_values}`, issuerValues).Replace(body)
+		`${q_acme}`, `"https://acme.edge.example"`).Replace(body)
 	if strings.Contains(files["values-edge.yaml"], "${") {
 		t.Fatalf("values-edge.yaml has a variable this test does not fill in:\n%s", files["values-edge.yaml"])
 	}
@@ -114,61 +113,47 @@ func eksEdgeFiles(t *testing.T, issuerValues string) map[string]string {
 // The same with the edge (Domain and AcmeDnsHost from the launch link):
 // the installer's /tmp/values-edge.yaml, given to helm last, renders a
 // remote cell whose gateways sit behind an internet-facing Network Load
-// Balancer, with the edge's certificate through acme-dns, and, with the
-// sandboxes' issuer, every node told the issuer's address.
+// Balancer that keeps the clients' addresses, with the edge's certificate
+// through acme-dns. The edge makes no sandbox token issuer: one at
+// https://<Domain> would be trusted through a certificate for a name in
+// Aerol's zone.
 func TestChartEKSStackEdgeValues(t *testing.T) {
-	for _, tc := range []struct {
-		name, issuer string
-	}{
-		{name: "the edge and the sandboxes' issuer", issuer: "https://cell-1.edge.example"},
-		{name: "the edge without the sandboxes' issuer"},
+	docs := eksStackRender(t, eksEdgeFiles(t), "values.yaml", "values-raft-log.yaml", "values-managed.yaml", "values-edge.yaml")
+	var spec map[string]any
+	issuers := map[string]bool{}
+	for _, doc := range docs {
+		if doc["kind"] == "AerolCluster" {
+			spec = dig(doc, "spec")
+		}
+		walkEnv(doc, "SB_IDENTITY_ISSUER_URL", func(v any) { issuers[toString(v)] = true })
+	}
+	if spec == nil {
+		t.Fatal("the edge's values render no AerolCluster")
+	}
+	if dig(spec, "orchestrator", "remote")["apiURL"] != "https://api.cell-1.example" {
+		t.Error("with the edge the cell is no longer remote")
+	}
+	svc := dig(spec, "gateways", "service")
+	if svc["type"] != "LoadBalancer" {
+		t.Errorf("spec.gateways.service.type = %v, want LoadBalancer", svc["type"])
+	}
+	ann := dig(svc, "annotations")
+	for k, want := range map[string]string{
+		"service.beta.kubernetes.io/aws-load-balancer-type":                    "external",
+		"service.beta.kubernetes.io/aws-load-balancer-nlb-target-type":         "ip",
+		"service.beta.kubernetes.io/aws-load-balancer-scheme":                  "internet-facing",
+		"service.beta.kubernetes.io/aws-load-balancer-target-group-attributes": "preserve_client_ip.enabled=true",
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			issuerValues := ""
-			if tc.issuer != "" {
-				issuerValues = `cloudIdentity: { issuerURL: "` + tc.issuer + `" }`
-			}
-			files := eksEdgeFiles(t, issuerValues)
-			docs := eksStackRender(t, files, "values.yaml", "values-raft-log.yaml", "values-managed.yaml", "values-edge.yaml")
-			var spec map[string]any
-			issuers := map[string]bool{}
-			for _, doc := range docs {
-				if doc["kind"] == "AerolCluster" {
-					spec = dig(doc, "spec")
-				}
-				walkEnv(doc, "SB_IDENTITY_ISSUER_URL", func(v any) { issuers[toString(v)] = true })
-			}
-			if spec == nil {
-				t.Fatal("the edge's values render no AerolCluster")
-			}
-			if dig(spec, "orchestrator", "remote")["apiURL"] != "https://api.cell-1.example" {
-				t.Error("with the edge the cell is no longer remote")
-			}
-			svc := dig(spec, "gateways", "service")
-			if svc["type"] != "LoadBalancer" {
-				t.Errorf("spec.gateways.service.type = %v, want LoadBalancer", svc["type"])
-			}
-			ann := dig(svc, "annotations")
-			for k, want := range map[string]string{
-				"service.beta.kubernetes.io/aws-load-balancer-type":            "external",
-				"service.beta.kubernetes.io/aws-load-balancer-nlb-target-type": "ip",
-				"service.beta.kubernetes.io/aws-load-balancer-scheme":          "internet-facing",
-			} {
-				if ann[k] != want {
-					t.Errorf("the gateways' Service annotation %s = %v, want %s", k, ann[k], want)
-				}
-			}
-			edge := dig(spec, "edge")
-			if edge["domain"] != "cell-1.edge.example" || edge["records"] != "aerol" {
-				t.Errorf("spec.edge = %v, want domain cell-1.edge.example with records aerol", edge)
-			}
-			switch {
-			case tc.issuer == "" && len(issuers) != 0:
-				t.Errorf("without the sandboxes' issuer the chart sets SB_IDENTITY_ISSUER_URL %v", issuers)
-			case tc.issuer != "" && (len(issuers) != 1 || !issuers[tc.issuer]):
-				t.Errorf("SB_IDENTITY_ISSUER_URL is %v, want only %s", issuers, tc.issuer)
-			}
-		})
+		if ann[k] != want {
+			t.Errorf("the gateways' Service annotation %s = %v, want %s", k, ann[k], want)
+		}
+	}
+	edge := dig(spec, "edge")
+	if edge["domain"] != "cell-1.edge.example" || edge["records"] != "aerol" {
+		t.Errorf("spec.edge = %v, want domain cell-1.edge.example with records aerol", edge)
+	}
+	if len(issuers) != 0 {
+		t.Errorf("the edge sets SB_IDENTITY_ISSUER_URL %v: no sandbox token issuer may be served at the edge's name", issuers)
 	}
 }
 
@@ -293,7 +278,7 @@ func eksApprovalFits(t *testing.T, edge bool, heredoc func(string) string) {
 	installed := heredoc("approval_policies() {\n  cat <<'EOF'\n")
 	signerValues := files["values-approver-policy.yaml"]
 	if edge {
-		files = eksEdgeFiles(t, "")
+		files = eksEdgeFiles(t)
 		names = append(names, "values-edge.yaml")
 		installed += strings.ReplaceAll(heredoc("edge_approval_policy() {\n  [ -n \"${DOMAIN:-}\" ] || return 0\n  cat <<EOF\n"),
 			"${DOMAIN}", eksEdgeDomain)
