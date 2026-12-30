@@ -2459,14 +2459,15 @@ cluster:
   servers:
     count: 1
     resources:
-      requests: { cpu: 70m, memory: 64Mi }
+      requests: { cpu: 70m, memory: 256Mi }
       limits: { cpu: "1", memory: 256Mi }
 ```
 
 Where these numbers come from: one idle trial cell (one control-only
 server, caps 50 and 2, no workers), sampled every 10 seconds for 30
-minutes by `integration-tests/byoc-lab/trial-idle.sh`. **[measured on
-kind, arm64]**
+minutes by `integration-tests/byoc-lab/trial-idle.sh`. The run was on
+2026-12-30, with sandboxd and the operator built from main at
+`5c71abdb6`. It took 132 samples. **[measured on kind, arm64]**
 
 | What | Measured |
 |---|---|
@@ -2476,26 +2477,57 @@ kind, arm64]**
 | Data folder | 66 MiB, growing 0.02 MiB an hour |
 | Restarts | none |
 
-- **Requests:** CPU is the p95 times 1.5 (62m), rounded up to 70m.
-  Memory is the peak times 1.3 (25 MiB), raised to a floor of 64Mi.
-- **Limits:** CPU 1, so a burst (a worker's join, a snapshot) is not
-  held to the request. Memory 256Mi, four times the request.
-- **The run measured an idle server only.** A trial with workers joined
-  and sandboxes running uses more, and nobody has measured that yet. The
-  numbers also come from kind on a laptop, not from a cloud node, and
-  the laptop was busy with other work while it sampled. Take them as a
-  floor. Watch the first trials' server memory
-  (`container_memory_working_set_bytes`), and raise the memory limit if
-  one comes near it: a server killed for its memory restarts, and new
-  sandboxes get `503` until it is back.
+p50 and p95 are percentiles: half of the samples were at or under the
+p50, and 95 in 100 were at or under the p95.
+
+- **CPU:** the request is the p95 times 1.5 (62m), rounded up to 70m.
+  The limit is 1 CPU, so a burst (a worker's join, a snapshot) is not
+  held to the request.
+- **Memory:** 256Mi, for both the request and the limit. That is the
+  peak times 1.3 (25 MiB), raised to a floor of 64Mi, then four times
+  that, for a trial in use. The request is equal to the limit on
+  purpose. When a machine runs short of memory, Kubernetes evicts first
+  the pods that use more than they request, and the kernel is quicker
+  to kill a pod that requests little. A small request would make the
+  trial's only server the first to go.
+- **The run measured an idle server only.** It leaves out:
+  - a trial in use, with workers joined and sandboxes running. Nobody
+    has measured that yet.
+  - the server's start. It reads its disk and joins Raft then, and its
+    memory may peak higher than when idle. The first sample came after
+    the cell was Ready.
+  - commands run in the server's container with `kubectl exec`. They
+    count against its memory limit. The script's own `du` of the data
+    folder ran that way, so it is in the numbers.
+  - Go's own memory limit. The server sets no `GOMEMLIMIT`, so Go's
+    garbage collector does not work harder as the server nears 256Mi.
+
+  The numbers also come from kind on a laptop, not from a cloud node,
+  and the laptop was busy with other work while it sampled. Take them as
+  a floor. Watch the first trials' server memory
+  (`container_memory_working_set_bytes`). If one comes near 256Mi, raise
+  the request and the limit together: a server killed for its memory
+  restarts, and new sandboxes get `503` until it is back.
 - **Disk:** the run used 66 MiB of the server's disk. The chart's 20Gi is
   far more than an idle trial needs, but a disk cannot shrink later, and
   a trial in use was not measured, so this names no smaller size.
 
-A new size reaches a running server only when its pod is made again (an
-upgrade, or the server's restart). Changing it restarts nothing by
-itself. When the trial becomes paid, give the servers a paid size in the
-same update that removes `trial` ([Trial to paid](#trial-to-paid)).
+A new size reaches a running server only when the operator makes its
+pod again: at an upgrade, or after you delete the pod. Changing the size
+restarts nothing by itself, and a restart of the server's container
+keeps the old size. To give a running trial its new size now, delete
+the server's pod:
+
+```
+kubectl delete pod <cluster>-server-0 -n <namespace>
+```
+
+The operator makes the pod again, from the server's own disk, with the
+new size. This is a short outage: new sandboxes get `503` for a few
+seconds, and running sandboxes keep running.
+
+When the trial becomes paid, give the servers a paid size in the same
+update that removes `trial` ([Trial to paid](#trial-to-paid)).
 
 ### Change a trial's caps
 

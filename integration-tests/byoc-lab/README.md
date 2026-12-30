@@ -250,11 +250,16 @@ integration-tests/byoc-lab/trial-idle.sh /tmp/trial-idle down
 - `sample [minutes]` reads, every 10 seconds, the server pod's CPU time
   and memory from its cgroup on the kind node, sandboxd's Go heap from
   `/debug/vars`, the size of its data folder and its restarts, into
-  `samples.csv`. It records the node's arch.
+  `samples.csv`. It records the node's arch. A read that fails leaves its
+  fields empty, and sampling goes on. `TRIAL_IDLE_EVERY` sets the
+  seconds between samples (10), and `TRIAL_IDLE_SAMPLES` stops it after
+  that many samples, if sooner.
 - `report` prints CPU (p50, p95, max), the working set (memory.current
   less inactive files), the heap and the data folder, and the sizes they
-  give: requests CPU p95 x 1.5 (10m at least) and memory peak x 1.3 (64Mi
-  at least); limits CPU 1 and memory four times the request.
+  give. CPU: request p95 x 1.5 (10m at least), limit 1. Memory: the peak
+  x 1.3 (64Mi at least), times four for a trial in use, as both the
+  request and the limit. A request under the limit would make the
+  trial's only server the first pod evicted when its machine runs short.
 - `down` deletes the cluster only when its owner id is this state
   folder's. Unlike `lab.sh down`, it keeps a cluster with no owner id.
 

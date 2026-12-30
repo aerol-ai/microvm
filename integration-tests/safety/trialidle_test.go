@@ -5,6 +5,7 @@
 package safety
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -24,9 +25,10 @@ const trialIdleHeader = "unix,usage_usec,memory_current,inactive_file,anon,heap_
 // The report reads the samples: CPU from the CPU time between two
 // samples, the working set as memory.current less inactive_file, and the
 // sizes from them. The numbers are picked so each rule shows: p50 and p95
-// by rank, the CPU request as p95 x 1.5 rounded up to 10m, the memory
-// request as the peak x 1.3 rounded up to 16Mi, and the memory limit four
-// times that.
+// by rank, the CPU request as p95 x 1.5 rounded up to 10m, and memory as
+// the peak x 1.3 rounded up to 16Mi, times four, for both the request and
+// the limit (#2700 review: a request under the limit makes the trial's
+// only server the first pod evicted).
 func TestTrialIdleReport(t *testing.T) {
 	needTools(t, "python3", "perl")
 	const mib = 1 << 20
@@ -58,27 +60,131 @@ func TestTrialIdleReport(t *testing.T) {
 		"NOTE working set MiB first 50.0 max 100.0 last 70.0\n",
 		"NOTE heap in use MiB first 8.0 max 12.0 last 10.0\n",
 		"NOTE data folder MiB first 1.0 last 2.0, growth 90.00 MiB an hour\n",
-		// 0.05 x 1.5 = 75m, up to 80m; 100 MiB x 1.3 = 130, up to 144Mi.
-		"NOTE sizes: requests cpu 80m memory 144Mi; limits cpu 1 memory 576Mi\n",
+		// 0.05 x 1.5 = 75m, up to 80m; 100 MiB x 1.3 = 130, up to 144Mi, x 4.
+		"NOTE sizes: requests cpu 80m memory 576Mi; limits cpu 1 memory 576Mi\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report lacks %q:\n%s", want, out)
 		}
 	}
-	if lab := readLog(t, filepath.Join(sd, "lab.txt")); !strings.Contains(lab, "NOTE sizes: requests cpu 80m memory 144Mi") || !strings.Contains(lab, "NOTE measured on kind, aarch64") {
+	if lab := readLog(t, filepath.Join(sd, "lab.txt")); !strings.Contains(lab, "NOTE sizes: requests cpu 80m memory 576Mi") || !strings.Contains(lab, "NOTE measured on kind, aarch64") {
 		t.Errorf("the report is not in lab.txt:\n%s", lab)
 	}
 
-	// An idle server under the floors gets them: 10m, 64Mi (256Mi limit).
+	// An idle server under the floors gets them: 10m, and 64Mi x 4.
 	sd = t.TempDir()
 	writeFile(t, filepath.Join(sd, "samples.csv"), trialIdleHeader+
 		"0,0,1048576,0,0,,,,0\n10,1000,1048576,0,0,,,,0\n20,2000,1048576,0,0,,,,0\n")
 	out, code = trialIdle(t, env, sd, "report")
-	if code != 0 || !strings.Contains(out, "NOTE sizes: requests cpu 10m memory 64Mi; limits cpu 1 memory 256Mi\n") {
+	if code != 0 || !strings.Contains(out, "NOTE sizes: requests cpu 10m memory 256Mi; limits cpu 1 memory 256Mi\n") {
 		t.Errorf("floors: exit %d %s", code, out)
 	}
 	if !strings.Contains(out, "NOTE measured on kind, arch not recorded\n") || strings.Contains(out, "heap in use") || strings.Contains(out, "data folder") {
 		t.Errorf("a run with no arch, heap or data folder reads as one:\n%s", out)
+	}
+}
+
+// sampleStubs puts first on env's PATH a kubectl, docker and curl that
+// answer the sample step's reads. Their calls are counted, and the
+// docker read of the cgroup fails on its second call, and kubectl's
+// restart count on its third: a busy host's timeouts.
+func sampleStubs(t *testing.T, env []string) []string {
+	t.Helper()
+	dir := t.TempDir()
+	count := `n=$(cat "$STUBS/$1" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$STUBS/$1"`
+	for name, body := range map[string]string{
+		"kubectl": `case " $* " in
+  *" get pods "*) echo aerolvm-server-0 ;;
+  *"metadata.uid"*) echo 1234-5678 ;;
+  *" exec "*) printf '66000\t/var/lib/sandboxd\n' ;;
+  *"restartCount"*) set -- restarts; ` + count + `; [ "$n" -ne 3 ] || exit 1; echo 0 ;;
+esac
+exit 0`,
+		"docker": `case "$*" in
+  *" find "*) echo /sys/fs/cgroup/kubepods.slice/kubepods-pod1234_5678.slice ;;
+  *" uname -m") echo aarch64 ;;
+  *" sh -c "*) set -- cgroup; ` + count + `; [ "$n" -ne 2 ] || exit 1
+    printf 'usage_usec %d\nmemory_current 20971520\ninactive_file 1048576\nanon 1\n' $((n * 100000)) ;;
+esac
+exit 0`,
+		"curl": `case "$*" in
+  *"/debug/vars"*) echo '{"memstats": {"HeapInuse": 8388608, "HeapSys": 16777216}}' ;;
+esac
+exit 0`,
+	} {
+		writeFile(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
+		if err := os.Chmod(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := []string{"STUBS=" + dir}
+	for _, e := range env {
+		if strings.HasPrefix(e, "PATH=") {
+			e = "PATH=" + dir + string(os.PathListSeparator) + strings.TrimPrefix(e, "PATH=")
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// A read that fails leaves its fields empty, and sampling goes on
+// (#2700 review: under set -e a failed docker exec ended the run). The
+// report then skips the row with no cgroup reading.
+func TestTrialIdleSampleGoesOnAfterAFailedRead(t *testing.T) {
+	needTools(t, "python3", "perl")
+	env, _ := byocLabEnv(t)
+	env = sampleStubs(t, append(env, "TRIAL_IDLE_EVERY=0", "TRIAL_IDLE_SAMPLES=4"))
+	sd := t.TempDir()
+	writeFile(t, filepath.Join(sd, "auth-a"), "Authorization: Bearer x\n")
+	out, code := trialIdle(t, env, sd, "sample", "1")
+	if code != 0 || !strings.Contains(out, "NOTE sampled aerolvm-server-0 for 1 minutes") {
+		t.Fatalf("sample: exit %d %s", code, out)
+	}
+	rows := strings.Split(strings.TrimSpace(readLog(t, filepath.Join(sd, "samples.csv"))), "\n")
+	if len(rows) != 5 || rows[0]+"\n" != trialIdleHeader {
+		t.Fatalf("samples.csv:\n%s", strings.Join(rows, "\n"))
+	}
+	for i, want := range []string{
+		",100000,20971520,1048576,1,8388608,16777216,66000,0",
+		",,,,,8388608,16777216,66000,0",                      // the cgroup read failed
+		",300000,20971520,1048576,1,8388608,16777216,66000,", // the restart count failed
+		",400000,20971520,1048576,1,8388608,16777216,66000,0",
+	} {
+		if _, rest, _ := strings.Cut(rows[i+1], ","); ","+rest != want {
+			t.Errorf("row %d = %q, want …%q", i+1, rows[i+1], want)
+		}
+	}
+	out, code = trialIdle(t, env, sd, "report")
+	if code != 0 || !strings.Contains(out, "NOTE samples 3 over ") {
+		t.Fatalf("report: exit %d %s", code, out)
+	}
+}
+
+// The sample step refuses settings that are not whole numbers before it
+// reads anything.
+func TestTrialIdleSampleRefuses(t *testing.T) {
+	needTools(t, "perl")
+	for _, tc := range []struct {
+		name, minutes, env, want string
+	}{
+		{"no minutes", "0", "", "minutes is a whole number above 0, got 0"},
+		{"minutes not a number", "half", "", "minutes is a whole number above 0, got half"},
+		{"every not a number", "1", "TRIAL_IDLE_EVERY=0.5", "TRIAL_IDLE_EVERY is a whole number of seconds, got 0.5"},
+		{"samples not a number", "1", "TRIAL_IDLE_SAMPLES=-1", "TRIAL_IDLE_SAMPLES is a whole number, got -1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, log := byocLabEnv(t)
+			if tc.env != "" {
+				env = append(env, tc.env)
+			}
+			out, code := trialIdle(t, env, t.TempDir(), "sample", tc.minutes)
+			if code == 0 || !strings.Contains(out, tc.want) {
+				t.Fatalf("exit %d, want a refusal with %q: %s", code, tc.want, out)
+			}
+			if calls := readLog(t, log); strings.Contains(calls, "kubectl") || strings.Contains(calls, "docker") {
+				t.Errorf("a refused sample read something:\n%s", calls)
+			}
+		})
 	}
 }
 

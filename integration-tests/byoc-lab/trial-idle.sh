@@ -14,13 +14,16 @@
 #   up      builds the images (as lab.sh does), makes the kind cluster
 #           aerolvm-trial-idle, cert-manager in it, and installs the trial
 #           cell with the chart's default server size; waits until Ready
-#   sample  samples for <minutes> (30), into <state-dir>/samples.csv
+#   sample  samples for <minutes> (30), into <state-dir>/samples.csv. A
+#           read that fails leaves its fields empty, and sampling goes on.
+#           TRIAL_IDLE_EVERY: seconds between samples (10).
+#           TRIAL_IDLE_SAMPLES: stop after this many, if sooner.
 #   report  reads samples.csv: CPU (p50, p95, max) and the working set,
 #           heap and data folder (first, max, last), and the sizes they
-#           give: requests CPU p95 x 1.5 (10m at least), memory peak
-#           working set x 1.3 (64Mi at least); limits CPU 1, memory four
-#           times the request (room for a trial in use, which an idle
-#           run does not measure)
+#           give: CPU request p95 x 1.5 (10m at least), limit 1; memory
+#           peak working set x 1.3 (64Mi at least), times four for a
+#           trial in use (which an idle run does not measure), as both
+#           the request and the limit
 #   down    deletes the kind cluster, if this state folder made it
 #
 # It sources lab.sh for its functions, with its own kind cluster, so it
@@ -104,8 +107,16 @@ trial_down() {
   kind delete cluster --name "$A"
 }
 
+# trial_sample: one row every TRIAL_IDLE_EVERY seconds. A read that fails
+# (a docker exec or kubectl call that times out on a busy host, the API
+# away for a moment) leaves its fields empty, and the report skips rows
+# without a cgroup reading. Under set -e a failed read would end the run.
 trial_sample() {
-  local minutes="${1:-30}" pod uid cg end now line heap du port vars restarts
+  local minutes="${1:-30}" every="${TRIAL_IDLE_EVERY:-10}" most="${TRIAL_IDLE_SAMPLES:-0}" n=0
+  local pod uid cg end now line heap du port vars restarts
+  [[ "$minutes" =~ ^[1-9][0-9]*$ ]] || die "minutes is a whole number above 0, got $minutes"
+  [[ "$every" =~ ^[0-9]+$ ]] || die "TRIAL_IDLE_EVERY is a whole number of seconds, got $every"
+  [[ "$most" =~ ^[0-9]+$ ]] || die "TRIAL_IDLE_SAMPLES is a whole number, got $most"
   pod="$(ka -n "$NS" get pods -l app.kubernetes.io/component=server -o jsonpath='{.items[0].metadata.name}')"
   uid="$(ka -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}')"
   cg="$(pod_cgroup "$uid")"
@@ -113,16 +124,19 @@ trial_sample() {
   docker exec "$node" uname -m >"$sd/node-arch"
   echo "unix,usage_usec,memory_current,inactive_file,anon,heap_inuse,heap_sys,data_kib,restarts" >"$csv"
   end=$((SECONDS + minutes * 60))
-  while ((SECONDS < end)); do
+  while ((SECONDS < end)) && ((most == 0 || n < most)); do
+    n=$((n + 1))
     now="$(date +%s)"
-    line="$(cg_read "$cg")"
-    port="$(reach a)" || die "cell A's API does not answer"
-    vars="$(curl -s --max-time 10 -H "@$sd/auth-a" "http://127.0.0.1:$port/debug/vars" || true)"
+    line="$(cg_read "$cg")" || line=",,,"
+    vars=""
+    if port="$(reach a)"; then
+      vars="$(curl -s --max-time 10 -H "@$sd/auth-a" "http://127.0.0.1:$port/debug/vars" || true)"
+    fi
     heap="$(j "'%d,%d' % (d['memstats']['HeapInuse'], d['memstats']['HeapSys'])" <<<"$vars" 2>/dev/null || echo ",")"
     du="$(ka -n "$NS" exec "$pod" -c agent -- du -sk /var/lib/sandboxd 2>/dev/null | awk '{print $1}' || true)"
-    restarts="$(ka -n "$NS" get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="agent")].restartCount}')"
+    restarts="$(ka -n "$NS" get pod "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="agent")].restartCount}' 2>/dev/null)" || restarts=""
     echo "$now,$line,$heap,$du,$restarts" >>"$csv"
-    sleep 10
+    sleep "$every"
   done
   note "sampled $pod for $minutes minutes into $csv"
 }
@@ -157,8 +171,11 @@ if data:
     grow = (data[-1] - data[0]) / 1024 / hours if hours else 0
     print(f"NOTE data folder MiB first {data[0] / 1024:.1f} last {data[-1] / 1024:.1f}, growth {grow:.2f} MiB an hour")
 cpu_m = max(10, math.ceil(pct(cores, 95) * 1.5 * 1000 / 10) * 10)
-mem_mi = max(64, math.ceil(max(ws) * 1.3 / mib / 16) * 16)
-print(f"NOTE sizes: requests cpu {cpu_m}m memory {mem_mi}Mi; limits cpu 1 memory {4 * mem_mi}Mi")
+# Memory's request is its limit: a pod over its request is the first one
+# evicted when its machine runs short, and a small request makes the
+# kernel's OOM killer pick it first. A trial has one server.
+mem_mi = 4 * max(64, math.ceil(max(ws) * 1.3 / mib / 16) * 16)
+print(f"NOTE sizes: requests cpu {cpu_m}m memory {mem_mi}Mi; limits cpu 1 memory {mem_mi}Mi")
 PY
 }
 
