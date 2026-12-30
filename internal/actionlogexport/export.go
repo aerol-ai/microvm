@@ -134,7 +134,24 @@ var (
 	// counts them itself, so the customer's alert never leans on the
 	// cell's own count alone.
 	gapEventsTotal = expvar.NewInt("aerolvm_action_log_export_gap_events_total")
+	// cursorMissingTotal counts starts with no cursor on a cell that
+	// already exports (#2652 review P3-4), by the export's kind (key: its
+	// backend's name): a new gateway, or one whose state was lost, as a
+	// pod replaced on an emptyDir loses it. A hold lives in the cursor
+	// file. On an export that reads back (s3, file) a lost hold forms
+	// again by itself; on a webhook or bus one it may not, so
+	// SandboxdActionLogExportCursorLost warns on those.
+	cursorMissingTotal = expvar.NewMap("aerolvm_action_log_export_cursor_missing_total")
 )
+
+// exportKind names stream's backend (auditexport Backend.Name), for the
+// cursor-missing counter: "unknown" for a stream with no name.
+func exportKind(stream auditexport.ActionLogStream) string {
+	if n, ok := stream.(interface{ Name() string }); ok && n.Name() != "" {
+		return n.Name()
+	}
+	return "unknown"
+}
 
 // errHeld is a pass that did its work under a hold: not a finished pass.
 var errHeld = errors.New("action-log export: the gateway holds its confirm")
@@ -239,8 +256,11 @@ type Exporter struct {
 	behind bool
 	// refused is the number of the last refusal this process counted:
 	// the same event comes back on every pass until a person acts.
-	refused     uint64
-	conflict    uint64
+	refused  uint64
+	conflict uint64
+	// noCursor is true from a start with no cursor to the first pull,
+	// which says whether the cell already exports.
+	noCursor    bool
 	lastConfirm time.Time
 	lastErr     string
 	lastRelease string
@@ -278,6 +298,9 @@ func New(cfg Config) (*Exporter, error) {
 			x.cur = cursor{}
 		}
 	}
+	// No file, one that cannot be read, or one a failed first pull wrote:
+	// this gateway holds nothing from the cell.
+	x.noCursor = x.cur.Seq == 0 && !x.cur.Pulled
 	x.saved = x.cur
 	cursorGauge.Set(int64(x.cur.Seq))
 	heldGauge.Set(boolInt(x.cur.Held.Seq != 0))
@@ -365,6 +388,15 @@ func (x *Exporter) Pass(ctx context.Context) (more bool, err error) {
 		return false, fmt.Errorf("action-log export: pull after %d: %w", x.cur.Seq, err)
 	}
 	x.cur.Pulled, x.cur.OffSince = true, 0
+	if x.noCursor {
+		x.noCursor = false
+		if page.Exporting {
+			kind := exportKind(x.stream)
+			cursorMissingTotal.Add(kind, 1)
+			x.logger.Warn("action-log export: this gateway starts with no cursor, and the cell already exports; a new gateway, or one whose state was lost (a pod replaced on an emptyDir). A hold it had is gone with its cursor: check the export for one",
+				"cell", x.cur.Cell, "cell_confirmed", page.Confirmed, "export", kind, "path", x.path)
+		}
+	}
 	if x.conflict != 0 && page.Confirmed >= x.conflict {
 		// Another gateway's confirm went past the one the cell refused.
 		x.conflict = 0
@@ -420,6 +452,13 @@ func (x *Exporter) Pass(ctx context.Context) (more bool, err error) {
 	if err := x.heldErr(); err != nil {
 		return more, err
 	}
+	if x.conflict != 0 {
+		// A refused confirm that no pull has explained yet: the pass did
+		// its work, but the cell may refuse every confirm, so it does not
+		// count as done (#2652 review P3-1). The next pull that shows
+		// another gateway's confirm past it, or a rewind, clears it.
+		return more, nil
+	}
 	lastPassGauge.Set(x.now().Unix())
 	x.lastErr = ""
 	return more, nil
@@ -436,7 +475,7 @@ const (
 
 // take checks e and writes it, or holds the gateway.
 func (x *Exporter) take(ctx context.Context, page cluster.ActionLogPage, e cluster.ActionLogEvent, first bool) (step, error) {
-	why := refusal(e)
+	why := refusal(e, page.Last)
 	gap := why == "" && e.Phase == cluster.ActionLogPhaseGap
 	// The number the event's object goes under: its own, or for a gap
 	// marker that starts inside what the export holds, the first number
@@ -449,7 +488,12 @@ func (x *Exporter) take(ctx context.Context, page cluster.ActionLogPage, e clust
 	if seq > x.cur.Seq+1 {
 		// A jump: numbers the cell does not send. Only another gateway's
 		// confirm, or a fresh start on a cell that never exported,
-		// explains it.
+		// explains it. This trusts page.Confirmed, the cell's word (#2652
+		// review P3-3): a changed cell could claim a confirm no gateway
+		// made, and skip events no export holds. The check for that is
+		// each node's record of the cell's commands (#2671,
+		// internal/actionlogmatch): a command whose call's events were
+		// skipped is matched by no gateway, and pages.
 		fresh := x.cur.Seq == 0 && !page.Exporting
 		if seq-1 > page.Confirmed && !fresh {
 			if x.cur.Released != x.cur.Seq+1 {
@@ -500,7 +544,7 @@ func (x *Exporter) take(ctx context.Context, page cluster.ActionLogPage, e clust
 	}
 	if gap {
 		// Counted here, by the gateway, not only by the cell.
-		gapEventsTotal.Add(int64(e.End() - seq + 1))
+		gapEventsTotal.Add(gapCount(e.End() - seq + 1))
 		x.logger.Error("action-log export: the cell dropped events before any export held them; a gap marker stands for them",
 			"cell", x.cur.Cell, "from", seq, "to", e.End())
 	}
@@ -508,9 +552,12 @@ func (x *Exporter) take(ctx context.Context, page cluster.ActionLogPage, e clust
 	return goOn, nil
 }
 
-// refusal is why the gateway refuses e, or "": an event the cell's FSM
-// never writes.
-func refusal(e cluster.ActionLogEvent) string {
+// refusal is why the gateway refuses e, from a page whose last event is
+// last, or "": an event the cell's FSM never writes. A gap marker stands
+// for events the outbox dropped, so it never ends past the cell's last
+// event (#2652 review P3-2): one that did would move the cursor past
+// events the cell has not written yet, and they would never be exported.
+func refusal(e cluster.ActionLogEvent, last uint64) string {
 	switch {
 	case e.Seq == 0:
 		return "an event numbered 0"
@@ -518,6 +565,8 @@ func refusal(e cluster.ActionLogEvent) string {
 		return fmt.Sprintf("event %d is not a gap marker but names gap_to %d", e.Seq, e.GapTo)
 	case e.Phase == cluster.ActionLogPhaseGap && e.GapTo < e.Seq:
 		return fmt.Sprintf("the gap marker at %d ends at %d, before it starts", e.Seq, e.GapTo)
+	case e.Phase == cluster.ActionLogPhaseGap && e.GapTo > last:
+		return fmt.Sprintf("the gap marker at %d ends at %d, past the cell's last event %d", e.Seq, e.GapTo, last)
 	case !cluster.ActionLogEventFits(e):
 		return fmt.Sprintf("event %d has a field past the bounds the cell's FSM keeps", e.Seq)
 	case !isChainHash(e.Hash):
@@ -560,6 +609,16 @@ func (x *Exporter) refuse(ctx context.Context, e cluster.ActionLogEvent, why str
 	return goOn, nil
 }
 
+// maxGapCount bounds what one gap adds to
+// aerolvm_action_log_export_gap_events_total. The numbers come from the
+// cell: a gap to the largest uint64 would wrap the int64 counter below 0
+// (#2652 review P3-2), and the alert reads a rise. No outbox drops more
+// than this between two pulls.
+const maxGapCount = 1 << 31
+
+// gapCount is n, at most maxGapCount, for the gap counter.
+func gapCount(n uint64) int64 { return int64(min(n, maxGapCount)) }
+
 // stopAt holds the gateway at at and stops the pass. It counts a chain
 // break, and missing numbers as gap events, once per process: the same
 // event comes back on every pass until a person acts.
@@ -567,7 +626,7 @@ func (x *Exporter) stopAt(at, missing uint64, why string) (step, error) {
 	if x.refused != at {
 		x.refused = at
 		chainBreaksTotal.Add(1)
-		gapEventsTotal.Add(int64(missing))
+		gapEventsTotal.Add(gapCount(missing))
 		x.logger.Error("action-log export: stopping; nothing from here is written until a person releases the hold",
 			"cell", x.cur.Cell, "at", at, "why", why, "release_file", x.path+ReleaseSuffix)
 	}
@@ -781,6 +840,9 @@ func (x *Exporter) rewind(ctx context.Context, page cluster.ActionLogPage, why s
 		x.holdAt(to+1, fmt.Sprintf("rewound to %d (%s), and this gateway cannot learn the hash there to check the next event", to, why), false)
 	}
 	x.inFork = false
+	// A refused confirm was above the cursor it went back from: the next
+	// confirm is a new one.
+	x.conflict = 0
 	cursorGauge.Set(int64(x.cur.Seq))
 	return nil
 }
@@ -790,9 +852,11 @@ func (x *Exporter) rewind(ctx context.Context, page cluster.ActionLogPage, why s
 // confirm goes, so a crash between the two never leaves the cell trimmed
 // past what the gateway can account for. A held gateway confirms nothing.
 // A 409 (ErrActionLogConfirm) is another gateway's confirm past it, or a
-// cell that went back, and the next pull says which; a second 409 with no
-// pull between that showed a confirm past the first fails the pass, so a
-// cell that refuses every confirm stalls the gateway, never looks done.
+// cell that went back, and the next pull says which. Until a pull shows a
+// confirm past the refused one, or the gateway rewinds, no pass counts as
+// done (aerolvm_action_log_export_last_pass_unix stays), and a second 409
+// fails the pass. So a cell that refuses every confirm stalls the
+// gateway, and never looks done between its confirms.
 func (x *Exporter) maybeConfirm(ctx context.Context, page cluster.ActionLogPage) error {
 	if x.cur.Held.Seq != 0 || x.cur.Seq <= page.Confirmed || x.cur.Hash == "" {
 		return nil

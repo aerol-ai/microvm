@@ -315,7 +315,7 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 			extra: map[string]string{"STUB_ENROLL_TIMEOUT": "1",
 				"STUB_ENROLLED_AT": "SignedSubCABack: waiting for the cell's first gateway"},
 			status: "FAILED", reason: "the build had no time left to wait, and its enrollment is at SignedSubCABack: waiting for the cell's first gateway",
-			has:     []string{"--for=condition=Enrolled --timeout=0s"},
+			has:     []string{"--for=condition=Enrolled --timeout=0s --request-timeout=20s"},
 			lacks:   []string{"--timeout=1800s", "delete secret aerolvm-enrollment-token"},
 			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
@@ -324,7 +324,7 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 			// finds it linked, so the stack stays as it is.
 			name:   "linked, the build is near its end",
 			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
-			status: "SUCCESS", has: []string{"--for=condition=Enrolled --timeout=0s", "delete secret aerolvm-enrollment-token"},
+			status: "SUCCESS", has: []string{"--for=condition=Enrolled --timeout=0s --request-timeout=20s", "delete secret aerolvm-enrollment-token"},
 			lacks:   []string{"--timeout=1800s"},
 			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
@@ -397,18 +397,35 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 // The wait for Enrolled must end while the build still runs: CodeBuild
 // stops a build at TimeoutInMinutes with no answer of the installer's, so
 // the Enrolled condition's reason would be lost. Five minutes are left for
-// the reason to reach CloudFormation.
+// the reason to reach CloudFormation. With a Domain it ends 10 minutes
+// before the wait for the edge's certificate, so a cell that links late
+// still leaves the certificate its time.
 func TestEKSStackEnrolledWaitEndsBeforeTheBuild(t *testing.T) {
 	stack := eksStack(t)
 	build, err := strconv.Atoi(node(stack, "Resources", "Installer", "Properties", "TimeoutInMinutes").Value)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := regexp.MustCompile(`wait_s=\$\(\(CODEBUILD_START_TIME / 1000 \+ (\d+) \* 60 - now\)\)`).FindStringSubmatch(eksInstallerScript(t, stack))
-	if m == nil {
+	script := eksInstallerScript(t, stack)
+	minute := func(re string) int {
+		t.Helper()
+		m := regexp.MustCompile(re).FindStringSubmatch(script)
+		if m == nil {
+			t.Fatalf("the installer has no %s", re)
+		}
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	if !strings.Contains(script, "wait_s=$((CODEBUILD_START_TIME / 1000 + end_min * 60 - now))") {
 		t.Fatal("the installer does not bound the Enrolled wait by the build's start (CODEBUILD_START_TIME)")
 	}
-	if end, _ := strconv.Atoi(m[1]); end > build-5 {
-		t.Errorf("the Enrolled wait may run to %d minutes into the build; CodeBuild stops it at %d, so end it by %d", end, build, build-5)
+	end := minute(`local wait_s=1800 now waited="" end_min=(\d+)\n`)
+	withDomain := minute(`\[ -z "\$\{DOMAIN:-\}" \] \|\| end_min=(\d+)\n`)
+	edge := minute(`edge_s=\$\(\(CODEBUILD_START_TIME / 1000 \+ (\d+) \* 60 - now\)\)`)
+	if end > build-5 || edge > build-5 {
+		t.Errorf("the Enrolled wait may run to %d minutes into the build and the certificate's to %d; CodeBuild stops it at %d, so end them by %d", end, edge, build, build-5)
+	}
+	if withDomain > edge-10 {
+		t.Errorf("with a Domain the Enrolled wait ends at minute %d and the certificate's at %d: a late link leaves the certificate under 10 minutes", withDomain, edge)
 	}
 }

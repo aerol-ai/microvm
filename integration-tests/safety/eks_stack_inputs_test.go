@@ -399,6 +399,41 @@ func TestEKSStackInputCheck(t *testing.T) {
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
 		{name: "an update that keeps managed mode off", request: "Update", props: map[string]string{"MaxWorkers": "9"}, old: map[string]string{"MaxWorkers": "6"},
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		// The edge (check_edge): Domain and AcmeDnsHost come whole from the
+		// launch link, in managed mode only, and stay as they were made.
+		{name: "the edge with a launch link", props: edgeInputs(nil)},
+		{name: "the edge without managed mode", props: map[string]string{"Domain": "cell-1.edge.example", "AcmeDnsHost": "https://acme.edge.example"},
+			want: []string{"Domain and AcmeDnsHost are for managed mode (ApiUrl set) only"}, refuse: []string{"come together"}},
+		{name: "a Domain without AcmeDnsHost", props: edgeInputs(map[string]string{"AcmeDnsHost": ""}),
+			want: []string{"Domain and AcmeDnsHost come together", "set both, or leave both empty"}},
+		{name: "an AcmeDnsHost without Domain", props: edgeInputs(map[string]string{"Domain": ""}),
+			want: []string{"Domain and AcmeDnsHost come together"}},
+		{name: "an AcmeDnsHost that is not https", props: edgeInputs(map[string]string{"AcmeDnsHost": "http://acme.edge.example"}),
+			want: []string{"AcmeDnsHost must be an https address", "not http://acme.edge.example"}},
+		{name: "an AcmeDnsHost with a path", props: edgeInputs(map[string]string{"AcmeDnsHost": "https://acme.edge.example/register"}),
+			want: []string{"AcmeDnsHost must be an https address"}},
+		{name: "an AcmeDnsHost with a port", props: edgeInputs(map[string]string{"AcmeDnsHost": "https://acme.edge.example:8443/"})},
+		{name: "an update that keeps the edge", request: "Update",
+			props: edgeInputs(map[string]string{"MaxWorkers": "9"}), old: edgeInputs(nil),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "an update that changes Domain", request: "Update",
+			props: edgeInputs(map[string]string{"Domain": "cell-2.edge.example"}), old: edgeInputs(nil),
+			aws:    map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want:   []string{"Domain cannot change on a running stack: it is cell-1.edge.example"},
+			refuse: []string{"AcmeDnsHost cannot change"}},
+		{name: "an update that changes AcmeDnsHost", request: "Update",
+			props: edgeInputs(map[string]string{"AcmeDnsHost": "https://acme-2.edge.example"}), old: edgeInputs(nil),
+			aws:    map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want:   []string{"AcmeDnsHost cannot change on a running stack: it is https://acme.edge.example"},
+			refuse: []string{"Domain cannot change"}},
+		{name: "an update that adds the edge to a running managed stack", request: "Update",
+			props: edgeInputs(nil), old: managedInputs(map[string]string{"Domain": "", "AcmeDnsHost": ""}),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"Domain cannot change on a running stack: it is empty", "AcmeDnsHost cannot change"}},
+		{name: "an update that takes the edge away", request: "Update",
+			props: managedInputs(nil), old: edgeInputs(nil),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"Domain cannot change on a running stack: it is cell-1.edge.example"}},
 	}
 	stack := eksStack(t)
 	var got [][][]string
@@ -590,6 +625,18 @@ func managedInputs(changes map[string]string) map[string]string {
 		"LinkEndpoints": "link.cell-1.example:443", "EnrollUrl": "https://enroll.link.example",
 		"EnrollmentToken": "set",
 	}
+	for k, v := range changes {
+		out[k] = v
+	}
+	return out
+}
+
+// edgeInputs is managedInputs with the edge the launch link fills in, with
+// changes.
+func edgeInputs(changes map[string]string) map[string]string {
+	out := managedInputs(map[string]string{
+		"Domain": "cell-1.edge.example", "AcmeDnsHost": "https://acme.edge.example",
+	})
 	for k, v := range changes {
 		out[k] = v
 	}
