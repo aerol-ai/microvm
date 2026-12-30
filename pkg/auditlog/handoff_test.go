@@ -647,8 +647,10 @@ func TestVerifyStubsMustBeOlderThanRetention(t *testing.T) {
 		// before it, the move's last, when it was stored before the cutoff.
 		last := chain[len(chain)-1]
 		head := WitnessedHead{HeadHex: last.EventHash, At: last.Time.Add(time.Hour), Ref: "head"}
+		// And one on the handoff, the record right before the move's first
+		// stub, stored before the head after it: heads go in chain order.
 		rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: t0.Add(-24 * time.Hour), Now: now, MaxLag: time.Hour,
-			Local: bytes.NewReader(ndjson(chain)), Heads: []WitnessedHead{head}, Pins: pins, Retention: flag})
+			Local: bytes.NewReader(ndjson(chain)), Heads: []WitnessedHead{headOn(chain[1], chain[1].Time.Add(time.Second)), head}, Pins: pins, Retention: flag})
 		if err != nil {
 			t.Fatal(err)
 		}
