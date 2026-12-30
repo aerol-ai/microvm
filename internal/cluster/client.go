@@ -1912,6 +1912,9 @@ func (c *Cluster) applyCommand(ctx context.Context, cmd command) error {
 		return fmt.Errorf("cluster: encode command: %w", err)
 	}
 	if c.raft.raft.State() == raft.Leader {
+		if err := c.awaitRetirementView(ctx, cmd); err != nil {
+			return err
+		}
 		if payload, cmd, err = c.stampProposal(payload, cmd, c.nodeID, true); err != nil {
 			return err
 		}
@@ -2073,6 +2076,9 @@ func (c *Cluster) ApplyEncoded(ctx context.Context, payload []byte) error {
 	// propose is refused here, by the sender's admitted role.
 	sender, role, err := c.checkPeerProposal(ctx, cmd)
 	if err != nil {
+		return err
+	}
+	if err := c.awaitRetirementView(ctx, cmd); err != nil {
 		return err
 	}
 	if payload, cmd, err = c.stampProposal(payload, cmd, sender, role == JoinRoleServer); err != nil {
