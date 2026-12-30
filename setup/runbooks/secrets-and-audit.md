@@ -1702,18 +1702,33 @@ same count. Every server holds the same value.
    membership, the internal API's mTLS, the network. Once the owners
    deliver, the entry and the alert go away by themselves.
 3. If the node is gone for good, treat its disk like any deleted node's:
-   make sure it is wiped, then attest it. An attestation covers every
-   report made before it, so the entry goes, a dead owner's too. A debt
-   an owner reports after the attestation shows again.
+   make sure it is wiped, then attest it. An attestation covers the
+   reports received before its time, so the entry goes, a dead owner's
+   too. A debt an owner reports after the attestation shows again.
+   Two reports from a dead owner stay listed after the attestation, and
+   the alert keeps firing:
+   - For an ID a new machine took after its delete, the attestation's
+     time is the delete's (step 4). A report received between the delete
+     and the attestation stays.
+   - A report received a moment before the attestation stays if the
+     clock of the server you attested on is behind the leader's.
+   A live owner's next report clears either one. For a dead owner,
+   silence the alert for that node only, as in step 5.
 4. If a new machine now uses the node's ID, the debt may be the old
-   machine's. Check the old disk. Never attest the ID while the new
-   machine is in the cluster: owners would drop their deletes for copies
-   the new machine holds.
+   machine's. Wipe the old disk, then attest the ID once, as in "A
+   deleted node ID that a new machine reuses", step 2. The cluster sets
+   the attestation's time to the delete's, so owners keep their deletes
+   for the copies the new machine got after it joined. That holds only
+   while the entry shows `"reused_id": true` (about 90 days after the
+   delete), and only once every server runs a release with that rule.
+   Outside that, never attest the ID while the new machine is in the
+   cluster: owners would drop their deletes for copies the new machine
+   holds.
 5. If the only owner listed is stale and gone for good, and the node it
    owes is alive, the entry stays. No command drops an owner's last
-   report yet, and a live node cannot be attested. The live node's own
-   retirement scan still removes copies whose sandbox is gone. Silence
-   the alert for that node only.
+   report yet (#2702), and a live node cannot be attested. The live
+   node's own retirement scan still removes copies whose sandbox is
+   gone. Silence the alert for that node only.
 
 ## Provider canary failure
 

@@ -201,7 +201,7 @@ func TestStartActionLogExport(t *testing.T) {
 
 	var warn bytes.Buffer
 	refused := newActionLogService(t, actionLogGatewayCfg(db), gatewayView(), &warn)
-	refused.auditBackend = plainBackend{}
+	setAuditExport(refused, plainBackend{}, nil)
 	refused.StartActionLogExport(ctx)
 	if !strings.Contains(warn.String(), "action-log export: not started") {
 		t.Fatalf("logs %q", warn.String())

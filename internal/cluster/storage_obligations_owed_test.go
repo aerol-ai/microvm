@@ -6,7 +6,9 @@ import (
 	"expvar"
 	"fmt"
 	"io"
+	"math/rand"
 	"reflect"
+	"sort"
 	"testing"
 	"time"
 )
@@ -89,6 +91,169 @@ func TestStorageObligationViewsListOwedNoJob(t *testing.T) {
 	report(t, f2, fresh, StorageObligationReport{Reporter: "owner-a", Seq: 1, Owed: map[string]int{"worker-z": 1}})
 	if views := f2.storageObligationViews([]string{"owner-a"}, now); len(views) != 1 || !views[0].NoJob || views[0].ReadyForAttestation {
 		t.Fatalf("a debt with no job in a cluster with no jobs: views = %+v", views)
+	}
+}
+
+// The cover's edges. An attestation fenced at the very stamp a report was
+// received covers it; one a nanosecond earlier does not. A job that a drain
+// opens after the attestation lists every owner's debt, covered or not: a
+// job counts what its node is owed, and the operator closes it.
+func TestOwedNoJobAttestationEdges(t *testing.T) {
+	now := time.Unix(0, 10*int64(time.Hour))
+	at := now.Add(-time.Minute).UnixNano()
+	for _, tc := range []struct {
+		name   string
+		fence  int64
+		listed bool
+	}{
+		{"fenced at the report's stamp", at, false},
+		{"fenced a nanosecond before it", at - 1, true},
+		{"fenced after it", at + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPlacementFSM()
+			g := owedGauge(f)
+			report(t, f, at, StorageObligationReport{Reporter: "owner-a", Seq: 1, Owed: map[string]int{"worker-y": 3}})
+			attestStorage(t, f, "worker-y", tc.fence)
+			views := f.storageObligationViews([]string{"owner-a"}, now)
+			if listed := len(views) == 1 && views[0].NoJob && views[0].PendingDeletes == 3; listed != tc.listed || (!tc.listed && views != nil) {
+				t.Fatalf("views %+v, want listed %v", views, tc.listed)
+			}
+			if got, want := owedSeries(g)["worker-y"], map[bool]int64{true: 3}[tc.listed]; got != want {
+				t.Fatalf("gauge %d, want %d", got, want)
+			}
+		})
+	}
+
+	f := newPlacementFSM()
+	report(t, f, at, StorageObligationReport{Reporter: "owner-a", Seq: 1, Owed: map[string]int{"worker-y": 3}})
+	attestStorage(t, f, "worker-y", at+1)
+	drain(t, f, "worker-y", true, at+2)
+	views := f.storageObligationViews([]string{"owner-a"}, now)
+	if len(views) != 1 || views[0].NoJob || views[0].PendingDeletes != 3 || len(views[0].Reporters) != 1 || views[0].ReadyForAttestation {
+		t.Fatalf("a job opened after the attestation = %+v, want owner-a's 3 deletes listed", views)
+	}
+}
+
+// naiveObligationViews is the view as it was built before the one pass:
+// for each node, a walk of every report. The one pass must give the same
+// answer.
+func naiveObligationViews(f *placementFSM, expected []string, now time.Time) []StorageObligationView {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	fresh := func(r StorageObligationReport) bool {
+		return r.ReceivedUnixNano > 0 && now.Sub(time.Unix(0, r.ReceivedUnixNano)) <= obligationStaleAfter
+	}
+	owedNoJob := f.owedNoJobLocked()
+	shown := map[string]bool{}
+	for nodeID := range f.storageObligations {
+		shown[nodeID] = true
+	}
+	for nodeID := range owedNoJob {
+		shown[nodeID] = true
+	}
+	if len(shown) == 0 {
+		return nil
+	}
+	var stale []StorageObligationReporter
+	for _, id := range expected {
+		r, ok := f.obligationReports[id]
+		if ok && fresh(r) {
+			continue
+		}
+		entry := StorageObligationReporter{NodeID: id, Stale: true}
+		if ok {
+			entry.ReportedAt = time.Unix(0, r.ReceivedUnixNano).UTC()
+		}
+		stale = append(stale, entry)
+	}
+	has := func(list []StorageObligationReporter, id string) bool {
+		for _, r := range list {
+			if r.NodeID == id {
+				return true
+			}
+		}
+		return false
+	}
+	var views []StorageObligationView
+	for nodeID := range shown {
+		v := StorageObligationView{NodeID: nodeID}
+		for _, p := range f.placements {
+			for _, r := range p.SecretRecipients {
+				if r == nodeID {
+					v.Holders++
+				}
+			}
+		}
+		job, open := f.storageObligations[nodeID]
+		v.NoJob = !open
+		if job.OpenedUnixNano > 0 {
+			v.OpenedAt = time.Unix(0, job.OpenedUnixNano).UTC()
+		}
+		staleForJob := append([]StorageObligationReporter(nil), stale...)
+		for id, r := range f.obligationReports {
+			owed := r.Owed[nodeID]
+			if owed <= 0 || (!open && f.attestationCoversLocked(nodeID, r)) {
+				continue
+			}
+			entry := StorageObligationReporter{NodeID: id, Owed: owed, ReportedAt: time.Unix(0, r.ReceivedUnixNano).UTC(), Stale: !fresh(r)}
+			v.Reporters = append(v.Reporters, entry)
+			v.PendingDeletes += owed
+			if entry.Stale && !has(staleForJob, id) {
+				staleForJob = append(staleForJob, entry)
+			}
+		}
+		sort.Slice(v.Reporters, func(i, j int) bool { return v.Reporters[i].NodeID < v.Reporters[j].NodeID })
+		sort.Slice(staleForJob, func(i, j int) bool { return staleForJob[i].NodeID < staleForJob[j].NodeID })
+		v.StaleReporters = staleForJob
+		v.Complete = len(staleForJob) == 0
+		v.ReadyForAttestation = v.Complete && v.Holders == 0 && v.PendingDeletes == 0
+		views = append(views, v)
+	}
+	sort.Slice(views, func(i, j int) bool { return views[i].NodeID < views[j].NodeID })
+	return views
+}
+
+// The one-pass view gives what a walk of every report per node gives, with
+// each node's reporters and stale reporters in ID order: random clusters of
+// jobs, attestations, holders, fresh and dead owners, and expected owners
+// with no report.
+func TestStorageObligationViewsOnePassMatchesTheWalk(t *testing.T) {
+	now := time.Unix(0, 100*int64(time.Hour))
+	rng := rand.New(rand.NewSource(2694))
+	for round := 0; round < 200; round++ {
+		f := newPlacementFSM()
+		nodes, owners := 1+rng.Intn(8), 1+rng.Intn(8)
+		node := func() string { return fmt.Sprintf("node-%d", rng.Intn(nodes)) }
+		for i := 0; i < rng.Intn(4); i++ {
+			placeHolding(t, f, fmt.Sprintf("sb-%d", i), "owner-0", node(), node())
+		}
+		at := now.Add(-3 * time.Hour).UnixNano()
+		for i := 0; i < 2+rng.Intn(10); i++ {
+			at += int64(rng.Intn(3)) * int64(time.Hour/2)
+			switch rng.Intn(4) {
+			case 0:
+				drain(t, f, node(), rng.Intn(3) > 0, at)
+			case 1:
+				attestStorage(t, f, node(), at)
+			default:
+				owed := map[string]int{}
+				for k := 0; k < rng.Intn(nodes+1); k++ {
+					owed[node()] = rng.Intn(4) - 1
+				}
+				report(t, f, at, StorageObligationReport{Reporter: fmt.Sprintf("owner-%d", rng.Intn(owners)), Seq: uint64(i + 1), Owed: owed})
+			}
+		}
+		var expected []string
+		for o := 0; o < owners+1; o++ {
+			if rng.Intn(2) == 0 {
+				expected = append(expected, fmt.Sprintf("owner-%d", o))
+			}
+		}
+		got, want := f.storageObligationViews(expected, now), naiveObligationViews(f, expected, now)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("round %d, expected %v:\n one pass %+v\n walk     %+v", round, expected, got, want)
+		}
 	}
 }
 

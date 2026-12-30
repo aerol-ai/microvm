@@ -273,9 +273,18 @@ func (f *placementFSM) owedNoJobLocked() map[string]int {
 	return out
 }
 
-// attestationCoversLocked reports whether an attestation of nodeID's
-// storage came no earlier than report r (both in log time), so it covers
-// every debt r names to the node. The caller holds f.mu.
+// attestationCoversLocked reports whether the attestation of nodeID's
+// storage is fenced no earlier than report r was received, so it covers
+// every debt r names to the node. The two stamps come from different
+// clocks. r's is the log stamp of its entry. The fence is the wall clock
+// of the server that took the attestation, and for a reused ID the clamp
+// sets it back to the delete's stamp (clampRetirementToReusedID). So a
+// dead owner's report received after the fence stays listed: one received
+// between a reused ID's delete and its attestation, or one received just
+// before an attestation whose server's clock is behind the leader's. A
+// live owner's next report clears it. Comparing with the attestation
+// entry's own log stamp needs that stamp stored, an FSM change (#2702).
+// The caller holds f.mu.
 func (f *placementFSM) attestationCoversLocked(nodeID string, r StorageObligationReport) bool {
 	ret, attested := f.storageRetirements[nodeID]
 	return attested && ret.AttestedUnixNano >= r.ReceivedUnixNano
@@ -369,15 +378,22 @@ func (f *placementFSM) obligationReport(reporter string) (StorageObligationRepor
 func (f *placementFSM) storageObligationViews(expectedReporters []string, now time.Time) []StorageObligationView {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	// The nodes to show: every open job, then every node the owners owe
-	// with no job (NoJob), so a debt is never out of sight.
-	owedNoJob := f.owedNoJobLocked()
-	if len(f.storageObligations) == 0 && len(owedNoJob) == 0 {
-		return nil
-	}
 	fresh := func(r StorageObligationReport) bool {
 		return r.ReceivedUnixNano > 0 && now.Sub(time.Unix(0, r.ReceivedUnixNano)) <= obligationStaleAfter
 	}
+	// One pass over the reports' debts gives each node its reporters. The
+	// nodes to show are every open job, then every node the owners owe
+	// with no job (NoJob), so a debt is never out of sight. It runs under
+	// the FSM's read lock, which every apply waits on, so the work is the
+	// number of debts, not nodes times reports, and the stale check is a
+	// set lookup, not a scan of the list. The reporters are walked in ID
+	// order, so each node's lists come out sorted.
+	type owing struct {
+		reporters, stale []StorageObligationReporter
+		pending          int
+	}
+	byNode := make(map[string]*owing, len(f.storageObligations))
+	staleExpected := make(map[string]bool, len(expectedReporters))
 	var stale []StorageObligationReporter
 	for _, id := range expectedReporters {
 		r, ok := f.obligationReports[id]
@@ -389,48 +405,70 @@ func (f *placementFSM) storageObligationViews(expectedReporters []string, now ti
 			entry.ReportedAt = time.Unix(0, r.ReceivedUnixNano).UTC()
 		}
 		stale = append(stale, entry)
+		staleExpected[id] = true
 	}
-	shown := make(map[string]bool, len(f.storageObligations)+len(owedNoJob))
+	ids := make([]string, 0, len(f.obligationReports))
+	for id := range f.obligationReports {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		r := f.obligationReports[id]
+		isFresh := fresh(r)
+		reportedAt := time.Unix(0, r.ReceivedUnixNano).UTC()
+		for nodeID, owed := range r.Owed {
+			if owed <= 0 {
+				continue
+			}
+			if _, open := f.storageObligations[nodeID]; !open && f.attestationCoversLocked(nodeID, r) {
+				continue
+			}
+			o := byNode[nodeID]
+			if o == nil {
+				o = &owing{}
+				byNode[nodeID] = o
+			}
+			entry := StorageObligationReporter{NodeID: id, Owed: owed, ReportedAt: reportedAt, Stale: !isFresh}
+			o.reporters = append(o.reporters, entry)
+			o.pending += owed
+			if !isFresh && !staleExpected[id] {
+				// A reporter that owes this node and has gone silent — dead
+				// or partitioned — keeps its last count AND is flagged.
+				o.stale = append(o.stale, entry)
+			}
+		}
+	}
 	for nodeID := range f.storageObligations {
-		shown[nodeID] = true
+		if byNode[nodeID] == nil {
+			byNode[nodeID] = &owing{}
+		}
 	}
-	for nodeID := range owedNoJob {
-		shown[nodeID] = true
+	if len(byNode) == 0 {
+		return nil
 	}
-	holders := make(map[string]int, len(shown))
+	holders := make(map[string]int, len(byNode))
 	for _, p := range f.placements {
 		for _, r := range p.SecretRecipients {
-			if shown[r] {
+			if byNode[r] != nil {
 				holders[r]++
 			}
 		}
 	}
-	views := make([]StorageObligationView, 0, len(shown))
-	for nodeID := range shown {
-		v := StorageObligationView{NodeID: nodeID, Holders: holders[nodeID]}
+	views := make([]StorageObligationView, 0, len(byNode))
+	for nodeID, o := range byNode {
+		v := StorageObligationView{NodeID: nodeID, Holders: holders[nodeID], Reporters: o.reporters, PendingDeletes: o.pending}
 		job, open := f.storageObligations[nodeID]
 		v.NoJob = !open
 		if job.OpenedUnixNano > 0 {
 			v.OpenedAt = time.Unix(0, job.OpenedUnixNano).UTC()
 		}
-		staleForJob := append([]StorageObligationReporter(nil), stale...)
-		for id, r := range f.obligationReports {
-			owed := r.Owed[nodeID]
-			if owed <= 0 || (!open && f.attestationCoversLocked(nodeID, r)) {
-				continue
-			}
-			isFresh := fresh(r)
-			entry := StorageObligationReporter{NodeID: id, Owed: owed, ReportedAt: time.Unix(0, r.ReceivedUnixNano).UTC(), Stale: !isFresh}
-			v.Reporters = append(v.Reporters, entry)
-			v.PendingDeletes += owed
-			if !isFresh && !containsReporter(staleForJob, id) {
-				// A reporter that owes this node and has gone silent — dead
-				// or partitioned — keeps its last count AND is flagged.
-				staleForJob = append(staleForJob, entry)
-			}
+		// Both lists are already in ID order; only the expected reporters
+		// that are stale, usually none, have to be sorted in.
+		staleForJob := o.stale
+		if len(stale) > 0 {
+			staleForJob = append(append(make([]StorageObligationReporter, 0, len(stale)+len(o.stale)), stale...), o.stale...)
+			sort.Slice(staleForJob, func(i, j int) bool { return staleForJob[i].NodeID < staleForJob[j].NodeID })
 		}
-		sort.Slice(v.Reporters, func(i, j int) bool { return v.Reporters[i].NodeID < v.Reporters[j].NodeID })
-		sort.Slice(staleForJob, func(i, j int) bool { return staleForJob[i].NodeID < staleForJob[j].NodeID })
 		v.StaleReporters = staleForJob
 		v.Complete = len(staleForJob) == 0
 		// A no-job entry is never ready: it is listed only while deletes
@@ -440,15 +478,6 @@ func (f *placementFSM) storageObligationViews(expectedReporters []string, now ti
 	}
 	sort.Slice(views, func(i, j int) bool { return views[i].NodeID < views[j].NodeID })
 	return views
-}
-
-func containsReporter(list []StorageObligationReporter, id string) bool {
-	for _, r := range list {
-		if r.NodeID == id {
-			return true
-		}
-	}
-	return false
 }
 
 // --- Leader batcher ---
