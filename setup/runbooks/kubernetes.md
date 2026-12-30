@@ -2409,13 +2409,17 @@ If `trial` comes off without step 1, the shared operator marks the cell
 `Refused` (`NotATrial`) once and raises
 [AerolVMCellHasNoOperator](#aerolvmcellhasnooperator).
 
-On the cell, in one update, remove `trial` and set `servers.count` to 3:
+On the cell, in one update, remove `trial`, set `servers.count` to 3,
+and give the servers a paid size in `servers.resources` (a trial's small
+size, from [A trial's size](#a-trials-size), is too little for a paid
+cell):
 
-1. The operator makes servers 1 and 2. They join server 0.
-2. Server 0 still runs with the trial's caps. Once servers 1 and 2 serve
-   and vote, the operator hands Raft leadership to one of them. Then it
-   restarts server 0 without the caps. Its pod is made again from its
-   own disk.
+1. The operator makes servers 1 and 2, with the new size. They join
+   server 0.
+2. Server 0 still runs with the trial's caps and size. Once servers 1
+   and 2 serve and vote, the operator hands Raft leadership to one of
+   them. Then it restarts server 0 without the caps. Its pod is made
+   again from its own disk, with the new size.
 3. While this runs, the `AerolCluster` shows the condition
    `CellLimitsInSync` as `False`: `Waiting`, then `Rolling`. When server
    0 is back, the condition goes away. A paid cell has none.
@@ -2444,6 +2448,54 @@ parts the move will use are built:
 
 The operator refuses to make a cell with more than one server a trial
 again.
+
+### A trial's size
+
+A trial's one server does little until the customer uses the trial. So
+give it a small size, not the chart's default of 1 CPU and 2 GiB:
+
+```yaml
+cluster:
+  servers:
+    count: 1
+    resources:
+      requests: { cpu: 70m, memory: 64Mi }
+      limits: { cpu: "1", memory: 256Mi }
+```
+
+Where these numbers come from: one idle trial cell (one control-only
+server, caps 50 and 2, no workers), sampled every 10 seconds for 30
+minutes by `integration-tests/byoc-lab/trial-idle.sh`. **[measured on
+kind, arm64]**
+
+| What | Measured |
+|---|---|
+| CPU, in cores | p50 0.023, p95 0.041, max 0.055 |
+| Working set (memory) | 15.5 MiB at the start, 18.9 MiB at most |
+| Go heap in use | 11.7 MiB at most |
+| Data folder | 66 MiB, growing 0.02 MiB an hour |
+| Restarts | none |
+
+- **Requests:** CPU is the p95 times 1.5 (62m), rounded up to 70m.
+  Memory is the peak times 1.3 (25 MiB), raised to a floor of 64Mi.
+- **Limits:** CPU 1, so a burst (a worker's join, a snapshot) is not
+  held to the request. Memory 256Mi, four times the request.
+- **The run measured an idle server only.** A trial with workers joined
+  and sandboxes running uses more, and nobody has measured that yet. The
+  numbers also come from kind on a laptop, not from a cloud node, and
+  the laptop was busy with other work while it sampled. Take them as a
+  floor. Watch the first trials' server memory
+  (`container_memory_working_set_bytes`), and raise the memory limit if
+  one comes near it: a server killed for its memory restarts, and new
+  sandboxes get `503` until it is back.
+- **Disk:** the run used 66 MiB of the server's disk. The chart's 20Gi is
+  far more than an idle trial needs, but a disk cannot shrink later, and
+  a trial in use was not measured, so this names no smaller size.
+
+A new size reaches a running server only when its pod is made again (an
+upgrade, or the server's restart). Changing it restarts nothing by
+itself. When the trial becomes paid, give the servers a paid size in the
+same update that removes `trial` ([Trial to paid](#trial-to-paid)).
 
 ### Change a trial's caps
 
