@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"expvar"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,6 +65,9 @@ type fakeCell struct {
 	overfill bool
 	// onConfirm runs at each confirm, before its answer.
 	onConfirm func(through uint64)
+	// pageLast, when set, is the page's last event, whatever the history
+	// ends at, as no real server says.
+	pageLast uint64
 }
 
 func newFakeCell(events ...cluster.ActionLogEvent) *fakeCell {
@@ -91,6 +96,9 @@ func (c *fakeCell) FetchActionLog(_ context.Context, since uint64, limit int) (c
 	p := cluster.ActionLogPage{Confirmed: c.confirmed, Exporting: c.confirmed > 0}
 	if n := len(c.history); n > 0 {
 		p.Last, p.Head = c.history[n-1].End(), c.history[n-1].Hash
+	}
+	if c.pageLast != 0 {
+		p.Last = c.pageLast
 	}
 	for _, e := range c.history {
 		if e.End() <= c.confirmed {
@@ -266,6 +274,8 @@ type harness struct {
 	clock *time.Time
 	path  string
 	logs  *syncBuffer
+	// kind, when set, names the stream's backend (namedStream).
+	kind string
 }
 
 // newHarness builds an exporter over cell and st, with cursor (when not
@@ -292,7 +302,11 @@ const actionLogCursorName = "action_log_export.json"
 
 func (h *harness) build(t *testing.T) *Exporter {
 	t.Helper()
-	x, err := New(Config{Source: h.cell, Stream: h.st, CursorPath: h.path, Every: 5 * time.Millisecond,
+	var stream auditexport.ActionLogStream = h.st
+	if h.kind != "" {
+		stream = namedStream{h.st, h.kind}
+	}
+	x, err := New(Config{Source: h.cell, Stream: stream, CursorPath: h.path, Every: 5 * time.Millisecond,
 		Logger: slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 		Now:    func() time.Time { return *h.clock }})
 	if err != nil {
@@ -483,6 +497,8 @@ func TestExportRewindsWhenTheCellWentBack(t *testing.T) {
 	st.hold("cell-a", old...)
 	h := newHarness(t, cell, st, &cursor{Cell: "cell-a", Seq: 6, Hash: old[5].Hash})
 	rewinds, forks := rewindsTotal.Value(), forksTotal.Value()
+	// A confirm the old history's cell refused: the rewind explains it.
+	h.x.conflict = 6
 
 	if more := h.pass(t); more || rewindsTotal.Value() != rewinds || h.saved(t).Seq != 6 {
 		t.Fatalf("the first page below the cursor: more %v, %d rewinds, cursor %+v; want a wait", more, rewindsTotal.Value()-rewinds, h.saved(t))
@@ -491,6 +507,9 @@ func TestExportRewindsWhenTheCellWentBack(t *testing.T) {
 	// first event after the rewind is checked against it.
 	if more := h.pass(t); !more || rewindsTotal.Value()-rewinds != 1 || h.saved(t) != (cursor{Cell: "cell-a", Seq: 3, Hash: old[2].Hash, Pulled: true}) {
 		t.Fatalf("pass on a cell that went back: more %v, %d rewinds, cursor %+v", more, rewindsTotal.Value()-rewinds, h.saved(t))
+	}
+	if h.x.conflict != 0 {
+		t.Fatalf("the rewind kept the refused confirm %d (#2652 review P3-1)", h.x.conflict)
 	}
 	h.pass(t)
 	if st.hashAt(key(4)) != old[3].Hash || st.hashAt(key(5)) != old[4].Hash {
@@ -794,6 +813,190 @@ func TestExportChecksAJumpAgainstTheExport(t *testing.T) {
 	})
 }
 
+// A gateway that starts with no cursor file on a cell that already
+// exports counts it once and says so (#2652 review P3-4): a hold it had is
+// gone with its cursor. On a cell that never exported, or with a cursor
+// file, it is quiet. A pull that fails says nothing yet.
+func TestExportCountsAMissingCursor(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3")
+	exporting := func() *fakeCell { c := newFakeCell(events...); c.confirmed = 2; return c }
+	missing := func(kind string) int64 {
+		if v, ok := cursorMissingTotal.Get(kind).(*expvar.Int); ok {
+			return v.Value()
+		}
+		return 0
+	}
+	for _, tc := range []struct {
+		name  string
+		cell  *fakeCell
+		kind  string
+		saved *cursor
+		want  int64
+	}{
+		{"no cursor, the cell exports", exporting(), "", nil, 1},
+		{"no cursor on a webhook export", exporting(), auditexport.BackendWebhook, nil, 1},
+		{"no cursor, a new cell", newFakeCell(events...), "", nil, 0},
+		{"a cursor", exporting(), "", &cursor{Cell: "cell-a", Seq: 2, Hash: events[1].Hash}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			label := tc.kind
+			if label == "" {
+				label = "unknown"
+			}
+			before := missing(label)
+			tc.cell.pullErr = errors.New("link down")
+			h := newHarness(t, tc.cell, newFakeStream(), tc.saved)
+			if tc.kind != "" {
+				h.kind = tc.kind
+				h.x = h.build(t)
+			}
+			if _, err := h.x.Pass(context.Background()); err == nil || missing(label) != before {
+				t.Fatalf("a failed pull = %v, counted %d", err, missing(label)-before)
+			}
+			tc.cell.mu.Lock()
+			tc.cell.pullErr = nil
+			tc.cell.mu.Unlock()
+			h.pass(t)
+			h.pass(t)
+			if got := missing(label) - before; got != tc.want {
+				t.Fatalf("counted %d under %q, want %d", got, label, tc.want)
+			}
+			if said := strings.Contains(h.logs.String(), "starts with no cursor"); said != (tc.want == 1) {
+				t.Fatalf("logged %v, logs:\n%s", said, h.logs.String())
+			}
+		})
+	}
+
+	// A restart after a failed first pull finds the cursor that pass
+	// saved, which holds nothing from the cell: still no cursor.
+	cell := exporting()
+	cell.pullErr = errors.New("link down")
+	h := newHarness(t, cell, newFakeStream(), nil)
+	if _, err := h.x.Pass(context.Background()); err == nil {
+		t.Fatal("a failed pull passed")
+	}
+	cell.mu.Lock()
+	cell.pullErr = nil
+	cell.mu.Unlock()
+	before := missing("unknown")
+	h.x = h.build(t)
+	h.pass(t)
+	if missing("unknown")-before != 1 {
+		t.Fatalf("a restart after a failed first pull counted %d", missing("unknown")-before)
+	}
+
+	// A gateway that pulled before, while the cell had nothing to export,
+	// keeps a cursor at 0. It is not missing when another gateway exports
+	// by the time this one restarts (its pass may stop on the jump; the
+	// count comes first).
+	h = newHarness(t, exporting(), newFakeStream(), &cursor{Cell: "cell-a", Pulled: true})
+	before = missing("unknown")
+	_, _ = h.x.Pass(context.Background())
+	if missing("unknown") != before || strings.Contains(h.logs.String(), "starts with no cursor") {
+		t.Fatalf("a cursor at 0 after a pull counted %d, logs:\n%s", missing("unknown")-before, h.logs.String())
+	}
+}
+
+// The cursor-missing counter's key is the backend's own name, the one
+// SandboxdActionLogExportCursorLost selects (key=~"webhook|bus"): a
+// rename there would turn the alert off without a word.
+func TestExportKindNamesTheBackend(t *testing.T) {
+	webhook, err := auditexport.Open(auditexport.Config{Backend: auditexport.BackendWebhook,
+		Webhook: auditexport.WebhookConfig{URL: "http://127.0.0.1:1/audit"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := auditexport.Open(auditexport.Config{Backend: auditexport.BackendFile,
+		File: auditexport.FileConfig{Path: filepath.Join(t.TempDir(), "audit.jsonl")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		stream auditexport.ActionLogStream
+		want   string
+	}{
+		{webhook.(auditexport.ActionLogStream), "webhook"},
+		{file.(auditexport.ActionLogStream), "file"},
+		{namedStream{newFakeStream(), auditexport.BackendBus}, "bus"},
+		{namedStream{newFakeStream(), ""}, "unknown"},
+		{newFakeStream(), "unknown"},
+	} {
+		if got := exportKind(tc.stream); got != tc.want {
+			t.Errorf("exportKind(%T) = %q, want %q", tc.stream, got, tc.want)
+		}
+	}
+}
+
+// namedStream is a stream with its backend's name, as the service's
+// audit backends have.
+type namedStream struct {
+	*fakeStream
+	name string
+}
+
+func (s namedStream) Name() string { return s.name }
+
+// A hold lives in the cursor file, so a gateway that lost its state lost
+// its hold. It finds the hold again by itself: the cell keeps every event
+// after the last confirm, and a held gateway confirms nothing, so the new
+// gateway pulls the same events and checks them the same way.
+func TestExportHoldFormsAgainWithNoCursor(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3", "e4", "e5")
+	events[3].Reason = "changed after it was hashed"
+	cell := newFakeCell(events...)
+	cell.confirmed = 2
+	st := newFakeStream()
+	first := newHarness(t, cell, st, nil)
+	first.held(t)
+	if got := first.saved(t); got.Held.Seq != 4 || len(cell.confirmCalls()) != 0 {
+		t.Fatalf("the first gateway: cursor %+v, confirms %v", got, cell.confirmCalls())
+	}
+	// Its state is gone (a pod replaced on an emptyDir): a new gateway on
+	// the same cell and the same export.
+	again := newHarness(t, cell, st, nil)
+	breaks := chainBreaksTotal.Value()
+	again.held(t)
+	if got := again.saved(t); got.Held.Seq != 4 || chainBreaksTotal.Value()-breaks != 1 || len(cell.confirmCalls()) != 0 {
+		t.Fatalf("the new gateway: cursor %+v, %d breaks, confirms %v", got, chainBreaksTotal.Value()-breaks, cell.confirmCalls())
+	}
+}
+
+// A gap marker that ends past the cell's last event is refused, and the
+// gateway holds (#2652 review P3-2). A cell that says both, with a gap to
+// the largest number, adds at most maxGapCount to the gap counter, never
+// a wrap below 0.
+func TestExportGapMarkerBounds(t *testing.T) {
+	events := chain("", 1, "e1", "e2", "e3")
+	gap := func(to uint64) cluster.ActionLogEvent {
+		return cluster.ActionLogEvent{Seq: 4, GapTo: to, V: 1, At: t0, Phase: cluster.ActionLogPhaseGap,
+			Action: "action_log.gap", Actor: "system", Hash: strings.Repeat("a", 64)}
+	}
+	cell := newFakeCell(append(append([]cluster.ActionLogEvent{}, events...), gap(9))...)
+	cell.pageLast = 6
+	h := newHarness(t, cell, newFakeStream(), nil)
+	breaks := chainBreaksTotal.Value()
+	h.held(t)
+	if got := h.saved(t); got.Seq != 3 || got.Held.Seq != 4 || !strings.Contains(got.Held.Why, "past the cell's last event 6") ||
+		chainBreaksTotal.Value()-breaks != 1 || len(h.st.written()) != 3 {
+		t.Fatalf("a gap past the last event: cursor %+v, %d breaks, writes %v", got, chainBreaksTotal.Value()-breaks, h.st.written())
+	}
+
+	h = newHarness(t, newFakeCell(append(append([]cluster.ActionLogEvent{}, events...), gap(math.MaxUint64))...), newFakeStream(), nil)
+	gaps := gapEventsTotal.Value()
+	h.pass(t)
+	if got := gapEventsTotal.Value() - gaps; got != maxGapCount {
+		t.Fatalf("a gap to the largest number counted %d, want %d", got, int64(maxGapCount))
+	}
+	for _, tc := range []struct {
+		n    uint64
+		want int64
+	}{{0, 0}, {4, 4}, {maxGapCount, maxGapCount}, {maxGapCount + 1, maxGapCount}, {math.MaxUint64, maxGapCount}} {
+		if got := gapCount(tc.n); got != tc.want {
+			t.Errorf("gapCount(%d) = %d, want %d", tc.n, got, tc.want)
+		}
+	}
+}
+
 // A gap marker stands for events the outbox dropped before any export
 // held them. It is exported under its first number, or under the first
 // number the export does not hold when it starts inside what this gateway
@@ -960,10 +1163,17 @@ func TestExportFailures(t *testing.T) {
 	cell = newFakeCell(events...)
 	cell.confirmErr = fmt.Errorf("%w: 3", cluster.ErrActionLogConfirm)
 	h = newHarness(t, cell, newFakeStream(), nil)
+	lastPassGauge.Set(0)
 	h.pass(t)
 	h.pass(t)
 	if c := cell.confirmCalls(); len(c) != 1 {
 		t.Fatalf("a 409 confirm was retried at once: %v", c)
+	}
+	// Until a pull explains the 409, no pass counts as done, so a cell
+	// that refuses every confirm stalls the gateway between its confirms
+	// too (#2652 review P3-1).
+	if lastPassGauge.Value() != 0 {
+		t.Fatalf("a pass after an unexplained 409 counted as done at %d", lastPassGauge.Value())
 	}
 	// A second 409, with no pull between that shows a confirm past the
 	// first, fails the pass: a cell that refuses every confirm stalls.
@@ -980,6 +1190,19 @@ func TestExportFailures(t *testing.T) {
 	*h.clock = h.clock.Add(DefaultConfirmEvery)
 	if _, err := h.x.Pass(ctx); err != nil {
 		t.Fatalf("a 409 after another gateway's confirm = %v", err)
+	}
+	if lastPassGauge.Value() != 0 {
+		t.Fatal("a pass whose own confirm the cell refused counted as done")
+	}
+	// A confirm the cell takes ends it: the pass counts as done.
+	cell.mu.Lock()
+	cell.confirmErr = nil
+	cell.mu.Unlock()
+	cell.add("e5")
+	*h.clock = h.clock.Add(DefaultConfirmEvery)
+	h.pass(t)
+	if h.x.conflict != 0 || lastPassGauge.Value() != h.clock.Unix() {
+		t.Fatalf("after a confirm the cell took: conflict %d, last pass %d", h.x.conflict, lastPassGauge.Value())
 	}
 
 	cell = newFakeCell(events...)

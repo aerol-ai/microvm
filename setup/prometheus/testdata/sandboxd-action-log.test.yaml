@@ -471,3 +471,47 @@ tests:
       - eval_time: 55m
         alertname: SandboxdActionLogChainBreak
         exp_alerts: []
+
+  # A gateway that starts with no cursor (#2652 review P3-4). g1 is on a
+  # webhook export and counts one at 21m: a warning. g2 is a new pod on a
+  # bus export, born at 1 at 30m: a warning. g3 is on S3, where a lost
+  # hold forms again by itself: none.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_export_cursor_missing_total{instance="g1:8080",job="sandboxd",aerolvm_cluster="cell-a",key="webhook"}'
+        values: '0x20 1x30'
+      - series: 'aerolvm_action_log_export_cursor_missing_total{instance="g2:8080",job="sandboxd",aerolvm_cluster="cell-a",key="bus"}'
+        values: '_x30 1x30'
+      - series: 'aerolvm_action_log_export_cursor_missing_total{instance="g3:8080",job="sandboxd",aerolvm_cluster="cell-a",key="s3"}'
+        values: '0x20 1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdActionLogExportCursorLost
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdActionLogExportCursorLost
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "g1:8080"
+            exp_annotations:
+              summary: "a gateway on a webhook or bus export started with no cursor"
+              description: "g1:8080 (cell-a) started with no action-log cursor while the cell already exports: a new gateway, or one whose state was lost (a pod replaced on an emptyDir). A hold it had is gone with its cursor, and a webhook or bus export cannot be read back, so it may not form again by itself. Check whether the old gateway held."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-cursor-lost-sandboxdactionlogexportcursorlost"
+      - eval_time: 32m
+        alertname: SandboxdActionLogExportCursorLost
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "g2:8080"
+            exp_annotations:
+              summary: "a gateway on a webhook or bus export started with no cursor"
+              description: "g2:8080 (cell-a) started with no action-log cursor while the cell already exports: a new gateway, or one whose state was lost (a pod replaced on an emptyDir). A hold it had is gone with its cursor, and a webhook or bus export cannot be read back, so it may not form again by itself. Check whether the old gateway held."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-cursor-lost-sandboxdactionlogexportcursorlost"
+      - eval_time: 45m
+        alertname: SandboxdActionLogExportCursorLost
+        exp_alerts: []

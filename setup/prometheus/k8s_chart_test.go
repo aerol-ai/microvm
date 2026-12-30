@@ -127,6 +127,7 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdActionLogChainBreak":           true,
 	"SandboxdActionLogExportRewound":        true,
 	"SandboxdActionLogExportStalled":        true,
+	"SandboxdActionLogExportCursorLost":     true,
 	"SandboxdNodeSelfCallObserved":          true,
 	"SandboxdNodeSelfCallsObserveOn":        true,
 	"SandboxdNodeUnlistedCallSent":          true,
