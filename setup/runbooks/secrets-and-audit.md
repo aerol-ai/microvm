@@ -624,6 +624,8 @@ aerolvm audit verify \
   yet.
 - **Other flags.** `--node <id>` (repeatable) limits the check to some nodes.
   `--max-lag` (default `15m`) sets how long a head may wait for the export.
+  `--retention` (default `30d`) is the servers' `SB_SECRET_AUDIT_RETENTION_DAYS`:
+  it sets which heads can prove a retention stub (below). Give the real value.
   `--region`, `--endpoint` and `--path-style` configure the S3 client.
   `--json` prints a machine-readable report.
 
@@ -633,12 +635,67 @@ Results:
 |---|---|---|---|
 | PASS | 0 | Every head in the window links to the evidence | Keep the report |
 | FAIL | 1 | A head is not reached: a rewritten history, a rollback, a foreign head, or missing evidence. Also used when the verifier cannot verify at all | Read the report; it names the head and node. Start at [witness mismatch](#witness-mismatch) |
-| INCOMPLETE | 3 | A head is newer than the end of the evidence and has waited longer than `--max-lag`. Or a node has records after its newest head (the `after the newest witnessed head:` line) and has stored no new head for longer than `--max-lag` | The export is stalled or behind: fix it and rerun, or pass `--local` for that node. For records after a stopped node's last head, no head vouches for them: a person decides on each. Never read INCOMPLETE as PASS |
+| INCOMPLETE | 3 | A head is newer than the end of the evidence and has waited longer than `--max-lag`. Or a node has records after its newest head (the `after the newest witnessed head:` line) and has stored no new head for longer than `--max-lag`. Or a retention stub is not proven (the `retention stub(s) are not proven` line), or the retention anchor was stored outside its day | The export is stalled or behind: fix it and rerun, or pass `--local` for that node. For records after a stopped node's last head, no head vouches for them: a person decides on each. For unproven stubs, see [Retention stubs](#retention-stubs). Never read INCOMPLETE as PASS |
 
 Exit code 2 means the command line was wrong.
 
 An idle node still stores one head a day, so a node with no stored version for
 more than a day has stopped shipping. Find out why.
+
+The check finds a node's newest day from its `day=YYYY-MM-DD` folders. It
+skips a folder that names no real date, or a day after tomorrow, and names it
+in a warning. A node writes only the folder of its own today, so such a
+folder means a clock far ahead or someone else writing the bucket. Find out
+who. Without the skip, a folder like `day=9999-12-31` would hide a silent
+node.
+
+#### Retention stubs
+
+Retention cuts an old record that sits behind a newer one down to a stub
+(the `Retention:` list later in this runbook says when). A stub keeps only
+the record's time, ID and links. Its hash cannot be checked, so a stub could stand for a record
+that was never written, or hide one that was. The verifier proves each stub
+against the witness:
+
+- **A head proves it.** A head the witness stored before the retention
+  cutoff (now minus `--retention`) names the stub, or names a record after
+  it with only whole records between. Of two stubs in a row, only the second
+  can be proven this way.
+- **The anchor proves it.** The anchor is each node's newest head key on or
+  before the day that ends an hour before the cutoff. It counts only if the
+  witness stored it within that day, plus one hour.
+- **A pinned move proves what its stubs stood for, but not its last stub.**
+  A move's list fixes what each carried record was, not its links. So a
+  stub in a move counts when a later stub of the same move follows it, and
+  only if the old server's witness pinned the move's handoff with a note
+  that names this server, the move's record count and the sandbox. The
+  handoff must still be whole, and one pin proves one move. The move's last
+  stub needs a head, like any other stub.
+
+Any other stub makes the result INCOMPLETE. The report lists it under
+`retention stub(s) are not proven`, with its ID and place. Check each listed
+record against the customer's audit export or SIEM copy. If the copy has a
+record with that ID and time in that place, retention cut it. If the copy
+has no such record, or has other records around it, the log was changed:
+start at [witness mismatch](#witness-mismatch).
+
+- **Give the real retention.** A `--retention` shorter than the servers'
+  proves stubs it should not. A longer one leaves honest stubs unproven.
+- **`the retention anchor ... was stored ... outside its day`** means
+  someone wrote that day's head key again later, or before the day began
+  (a clock ran ahead). The result is INCOMPLETE.
+  Find out who can write the witness bucket, and why they did.
+- **After you upgrade to a release with this check.** Stubs cut by older
+  releases can show INCOMPLETE for up to one retention period: stubs from the spill drain,
+  from a clock that stepped back, or in a move (one not pinned, one pinned
+  by a release that wrote no note, or one whose handoff was cut too).
+  Check them the same way. A server with an external witness now cuts a stub
+  only before its anchor, so with a correct clock it cuts none. If it cuts
+  one, it logs `audit retention cut stubs with an external witness`: its
+  clock ran ahead. Fix the clock (check NTP).
+- **Not checked yet.** A record right before a stub, when no head names
+  that record, could have been written in place of the real ones. A later
+  release checks this too.
 
 ### Retire a witness bucket
 
@@ -1189,6 +1246,15 @@ than the window daily, by record time, wherever they sit in the file:
   one that carries any other field. The node never writes a stub inside the
   retention window, so `redacted` in the `POST /v1/audit/verify` report counts
   what retention did; a stub younger than the window means a hand-edited file.
+- With an external witness (`SB_SECRET_AUDIT_EXTERNAL_WITNESS`), a prune cuts a
+  stub only at or before the record of the witness's retention anchor, so
+  `aerolvm audit verify` can prove it ([Retention stubs](#retention-stubs)).
+  Every record there was written before the witness stored the anchor, which
+  is before the cutoff. So with a correct clock, those records all drop with
+  the prefix, and no stub is cut. When one is, the server logs a warning: a
+  record there is dated after the cutoff, so the clock ran ahead. A witness
+  with no anchor to give, or an anchor stored outside its day, means no stub
+  this time: the expired record stays whole until a later prune.
 - `aerolvm_audit_retention_dropped_total` and
   `aerolvm_audit_retention_redacted_total` count both outcomes. A prune that
   redacted anything rebuilds the read index once (offsets after a stub move
@@ -2224,6 +2290,39 @@ is not that.
    readable` means the ConfigMap holds text that does not read. The next
    gateway pass writes it back, and
    [Gateway root changed](#gateway-root-changed) fires.
+
+### Identity issuer bucket heals
+
+`SandboxdIdentityIssuerBucketHeals`: a gateway of a remote cell found the
+cloud-identity issuer's documents in their S3 bucket changed or gone, and
+wrote them back, more than 3 times in an hour. The gateways keep the
+discovery document and the JWKS in that bucket (the EKS stack's
+**AWS roles for sandboxes, with no stored keys**). AWS STS trusts the keys
+in that JWKS for every sandbox's role, so whoever writes the JWKS can make
+AWS trust a key of their own.
+
+A key change explains at most one write back on each gateway. That
+happens when one gateway's 5-minute check lands in the 30 seconds after
+the other gateway wrote the change. More than that means something else
+writes the bucket.
+
+1. Read the gateways' log for
+   `identity issuer: the bucket no longer held the document this gateway wrote`.
+   It names the document.
+2. Find the writer in CloudTrail. S3 object writes show there only with
+   data events on for the bucket. If they are off, turn them on now.
+3. Check the bucket policy. The stack's policy denies `s3:PutObject`,
+   `s3:DeleteObject` and `s3:DeleteObjectVersion` on the bucket's objects
+   to every principal but three roles: the gateways' writer role, the
+   seed role and the installer's role. So only a principal that may
+   change the bucket policy can let another writer in. If that statement
+   is gone or names another principal, find who changed the policy, and
+   put back the template's `IssuerBucketPolicy`.
+4. The account's root user can always remove a bucket policy. That is
+   the break-glass, and it also removes this guard. Treat a write you
+   cannot explain as a security incident: check CloudTrail for
+   `AssumeRoleWithWebIdentity` calls on the sandboxes' roles while the
+   bucket held another JWKS.
 
 ### Token record refused
 

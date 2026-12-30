@@ -253,7 +253,9 @@ func (st *slotState) awaitReadyWatch() {
 // neverServed reports whether the worker ended before it said it serves:
 // it was started with a ready pipe and its byte never came. Such a worker
 // had not accepted a connection, so it held no egress record, and its end
-// is not a possible gap (#2335). A worker with no pipe (adopted, or one
+// is not a possible gap (#2335). That includes a worker whose stop began
+// before its ready step: it closes the pipe unwritten and never serves
+// after (runWorker). A worker with no pipe (adopted, or one
 // the pipe could not be made for) may have served. Read once its watch
 // awaited the ready watcher.
 func (st *slotState) neverServed() bool {

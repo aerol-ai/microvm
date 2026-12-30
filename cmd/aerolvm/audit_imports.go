@@ -22,9 +22,9 @@ import (
 type witnessPins struct {
 	reader *auditwitness.Reader
 	mu     sync.Mutex
-	// days holds, by node and UTC day, the heads read and when the witness
-	// first locked each.
-	days map[pinDay]map[string]time.Time
+	// days holds, by node and UTC day, the heads read: when the witness
+	// first locked each, and that version's move note.
+	days map[pinDay]map[string]auditlog.Pin
 }
 
 type pinDay struct{ node, day string }
@@ -35,25 +35,26 @@ func newWitnessPins(reader *auditwitness.Reader) *witnessPins {
 	if reader == nil {
 		return nil
 	}
-	return &witnessPins{reader: reader, days: map[pinDay]map[string]time.Time{}}
+	return &witnessPins{reader: reader, days: map[pinDay]map[string]auditlog.Pin{}}
 }
 
-// Pinned reports whether nodeID's witness holds head, and since when.
-func (p *witnessPins) Pinned(ctx context.Context, nodeID, head string, near time.Time) (time.Time, bool, error) {
+// Pinned reports whether nodeID's witness holds head, since when, and the
+// move note it carries.
+func (p *witnessPins) Pinned(ctx context.Context, nodeID, head string, near time.Time) (auditlog.Pin, bool, error) {
 	for _, d := range []int{0, -1, 1} {
 		day := near.UTC().AddDate(0, 0, d)
 		heads, err := p.day(ctx, nodeID, day)
 		if err != nil {
-			return time.Time{}, false, err
+			return auditlog.Pin{}, false, err
 		}
-		if at, ok := heads[head]; ok {
-			return at, true, nil
+		if pin, ok := heads[head]; ok {
+			return pin, true, nil
 		}
 	}
-	return time.Time{}, false, nil
+	return auditlog.Pin{}, false, nil
 }
 
-func (p *witnessPins) day(ctx context.Context, nodeID string, day time.Time) (map[string]time.Time, error) {
+func (p *witnessPins) day(ctx context.Context, nodeID string, day time.Time) (map[string]auditlog.Pin, error) {
 	key := pinDay{nodeID, day.Format("2006-01-02")}
 	p.mu.Lock()
 	heads, ok := p.days[key]
@@ -65,11 +66,16 @@ func (p *witnessPins) day(ctx context.Context, nodeID string, day time.Time) (ma
 	if err != nil {
 		return nil, err
 	}
-	heads = make(map[string]time.Time, len(list))
+	heads = make(map[string]auditlog.Pin, len(list))
 	for _, h := range list {
-		// The first time the witness locked a head is when it was pinned.
+		// The first time the witness locked a head is when it was pinned,
+		// and that version's note is the one the source wrote with it.
 		if _, dup := heads[h.HeadHex]; !dup {
-			heads[h.HeadHex] = h.LastModified
+			pin := auditlog.Pin{At: h.LastModified}
+			if n := h.Handoff; n != nil {
+				pin.Note = &auditlog.PinNote{Target: n.Target, Records: n.Records, Sandbox: n.Sandbox}
+			}
+			heads[h.HeadHex] = pin
 		}
 	}
 	p.mu.Lock()

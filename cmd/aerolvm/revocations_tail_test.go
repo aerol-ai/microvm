@@ -383,11 +383,15 @@ func TestReapplyRevocationsCountsStubsInTheWindow(t *testing.T) {
 				}
 				return
 			}
+			// No old head proves the stub either (#2666): the run ends on
+			// that, and never says to run again.
 			lines := strings.Split(strings.TrimSpace(h.stdout.String()), "\n")
 			if code != exitIncomplete || len(f.made()) != 0 ||
 				!strings.Contains(out, collapseSpaces(stubsLine(1)+":")) ||
 				!strings.Contains(out, collapseSpaces(at.Time.UTC().Format(time.RFC3339)+"  node-a-stub  14  node-a")) ||
-				!strings.HasPrefix(lines[len(lines)-1], stubsLine(1)) {
+				!strings.HasPrefix(lines[len(lines)-2], stubsLine(1)) ||
+				!strings.HasPrefix(lines[len(lines)-1], "1 retention stub(s) are not proven") ||
+				strings.Contains(out, "caught up") {
 				t.Fatalf("calls %v\n%s", f.made(), h.transcript(code))
 			}
 		})

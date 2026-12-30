@@ -255,6 +255,9 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		// Tokens made at a gateway (Phase 4i part 3b).
 		"SandboxdGatewayTokenCreateLimit": "warning",
 		"SandboxdGatewayRevokedListFull":  "critical",
+		// Writes back to the S3 issuer bucket past what key changes
+		// explain (Phase 6 item 3).
+		"SandboxdIdentityIssuerBucketHeals": "warning",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {

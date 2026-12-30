@@ -241,6 +241,29 @@ type Witness interface {
 	LastWitnessedHead(ctx context.Context, nodeID string) (headHex string, ok bool, err error)
 }
 
+// WitnessAnchorReader is a Witness that can read back the head it stored
+// last under an old day's key, with its own time for it: the retention
+// anchor (pkg/auditlog RetentionAnchor, #2666). A node with an external
+// witness cuts a retention stub only before its anchor, so the offline
+// verifier can prove the stub. Optional: with a witness that is not one,
+// such a node cuts no stub, and its expired records stay whole until
+// retention can drop them from the start of the log.
+type WitnessAnchorReader interface {
+	// AnchorHead reads nodeID's newest head key on or before day. ok is
+	// false when there is none.
+	AnchorHead(ctx context.Context, nodeID string, day time.Time) (a AnchorHead, ok bool, err error)
+}
+
+// AnchorHead is one day key's current head, as the witness stored it.
+type AnchorHead struct {
+	HeadHex string
+	// StoredAt is the witness's own time for this version (S3
+	// LastModified), never the node's.
+	StoredAt time.Time
+	// Day is the key's UTC day.
+	Day time.Time
+}
+
 // AuditEventBatch is a JSONL-oriented batch of audit event payloads for
 // off-node export. Payloads are already-redacted JSON objects (never plaintext
 // secrets). Offset is an opaque exporter cursor.
