@@ -743,7 +743,7 @@ func (r *ClusterReconciler) ensureLinkService(ctx context.Context, c *v1.AerolCl
 		svc.Spec.Selector = map[string]string{LabelCluster: c.Name, LabelComponent: v1.RoleServer}
 		p := port("link", LinkPort)
 		p.Port = 443
-		svc.Spec.Ports = []corev1.ServicePort{p}
+		svc.Spec.Ports = keepNodePorts(svc.Spec.Ports, []corev1.ServicePort{p}, typ)
 	})
 }
 

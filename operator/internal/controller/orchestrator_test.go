@@ -1671,3 +1671,83 @@ func TestControlOnlyCellIsReadyWithoutGateways(t *testing.T) {
 		t.Fatalf("a local cell with no gateway: phase = %s", local.Status.Phase)
 	}
 }
+
+// The link Service and the gateways' Service keep the node ports the API
+// server gave them: a pass that changes nothing sends nothing. Before, the
+// ports each pass built had none, so every pass wrote the Service again,
+// about 30 writes a second for 1,000 trial cells under one operator.
+func TestServicesKeepTheirNodePorts(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		c    *v1.AerolCluster
+		svc  string
+	}{
+		{"the link Service", controlOnlyCluster(), LinkService("prod")},
+		{"the gateways' Service", testCluster(), GatewayService("prod")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, cl := clusterRig(t, tc.c)
+			key := types.NamespacedName{Namespace: testNS, Name: tc.svc}
+			var svc corev1.Service
+			for pass := 0; ; pass++ {
+				if pass == 6 {
+					t.Fatalf("no %s after %d passes", tc.svc, pass)
+				}
+				reconcileCluster(t, r)
+				if cl.Get(ctx, key, &svc) == nil {
+					break
+				}
+			}
+			if svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
+				t.Fatalf("type %s", svc.Spec.Type)
+			}
+			// What the API server does on create: a node port per port,
+			// and a health-check port for a Local traffic policy.
+			for i := range svc.Spec.Ports {
+				svc.Spec.Ports[i].NodePort = int32(31000 + i)
+			}
+			if svc.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyLocal {
+				svc.Spec.HealthCheckNodePort = 32000
+			}
+			if err := cl.Update(ctx, &svc); err != nil {
+				t.Fatal(err)
+			}
+			given := svc.DeepCopy()
+			reconcileCluster(t, r)
+			if err := cl.Get(ctx, key, &svc); err != nil {
+				t.Fatal(err)
+			}
+			if svc.ResourceVersion != given.ResourceVersion {
+				t.Errorf("a pass that changed nothing wrote %s again: ports %+v", tc.svc, svc.Spec.Ports)
+			}
+			if !reflect.DeepEqual(svc.Spec, given.Spec) {
+				t.Errorf("%s spec\n got %+v\nwant %+v", tc.svc, svc.Spec, given.Spec)
+			}
+		})
+	}
+}
+
+func TestKeepNodePorts(t *testing.T) {
+	have := []corev1.ServicePort{{Name: "api", Port: APIPort, Protocol: corev1.ProtocolTCP, NodePort: 31000}, {Name: "ssh", Port: 2220, Protocol: corev1.ProtocolTCP, NodePort: 31001}}
+	for _, tc := range []struct {
+		name string
+		typ  corev1.ServiceType
+		want []corev1.ServicePort
+		got  []int32
+	}{
+		{"load balancer", corev1.ServiceTypeLoadBalancer, []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}, []int32{31000, 31001}},
+		{"node port", corev1.ServiceTypeNodePort, []corev1.ServicePort{port("api", APIPort)}, []int32{31000}},
+		{"now ClusterIP: none", corev1.ServiceTypeClusterIP, []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}, []int32{0, 0}},
+		{"a new port: none", corev1.ServiceTypeLoadBalancer, []corev1.ServicePort{port("https", 443), port("ssh", 2220)}, []int32{0, 31001}},
+		{"same name, new number: none", corev1.ServiceTypeLoadBalancer, []corev1.ServicePort{port("api", 443)}, []int32{0}},
+	} {
+		var got []int32
+		for _, p := range keepNodePorts(have, tc.want, tc.typ) {
+			got = append(got, p.NodePort)
+		}
+		if !reflect.DeepEqual(got, tc.got) {
+			t.Errorf("%s: node ports %v, want %v", tc.name, got, tc.got)
+		}
+	}
+}

@@ -268,6 +268,52 @@ func TestBackupHeld(t *testing.T) {
 }
 
 // A CronJob of that name the cell does not own is left alone.
+// A shared operator holds no CronJob or Job rights: syncBackup reads
+// neither for its cells, so no cluster-wide informer starts that the API
+// server would refuse (a cache read would wait on it for good). A trial
+// that asks for backups is held; one that does not gets nothing.
+func TestBackupSharedOperatorReadsNoCronJob(t *testing.T) {
+	ctx := context.Background()
+	var reads []string
+	noRights := interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			switch obj.(type) {
+			case *batchv1.CronJob, *batchv1.Job:
+				reads = append(reads, "get "+key.Name)
+				return apierrors.NewForbidden(batchv1.Resource("cronjobs"), key.Name, errors.New("no rights"))
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			switch list.(type) {
+			case *batchv1.CronJobList, *batchv1.JobList:
+				reads = append(reads, "list")
+				return apierrors.NewForbidden(batchv1.Resource("jobs"), "", errors.New("no rights"))
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	}
+	for _, asks := range []bool{false, true} {
+		c := backupCell()
+		if !asks {
+			c.Spec.Backup = nil
+		}
+		cl := newFakeClientWith(t, noRights, c, templates(t))
+		r := &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(20), Now: fixedClock(backupNow), TrialsOnly: true}
+		reads = nil
+		if err := r.syncBackup(ctx, c); err != nil || len(reads) != 0 {
+			t.Fatalf("asks %v: syncBackup = %v, reads %v; want no CronJob or Job read", asks, err, reads)
+		}
+		cond := meta.FindStatusCondition(c.Status.Conditions, CondBackup)
+		switch {
+		case asks && (cond == nil || cond.Reason != "Held" || !strings.Contains(cond.Message, "shared trial operator") || c.Status.Backup == nil || c.Status.Backup.Since == nil):
+			t.Fatalf("a trial asking for backups: condition %+v, status %+v; want held", cond, c.Status.Backup)
+		case !asks && (cond != nil || c.Status.Backup != nil):
+			t.Fatalf("a trial not asking: condition %+v, status %+v; want none", cond, c.Status.Backup)
+		}
+	}
+}
+
 func TestBackupNameTaken(t *testing.T) {
 	other := &batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "prod-backup", Namespace: testNS}, Spec: batchv1.CronJobSpec{Schedule: "1 1 * * *"}}
 	r, cl, _ := backupRig(t, backupCell(), other)

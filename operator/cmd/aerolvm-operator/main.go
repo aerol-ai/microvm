@@ -12,19 +12,24 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/flowcontrol"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	crmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -64,10 +69,14 @@ type options struct {
 	watchAll           bool
 	clusterConcurrency int
 	clusterResync      time.Duration
-	applyCRDs          string
-	pinDigests         bool
-	verifyImages       bool
-	releaseURL         string
+	// apiQPS and apiBurst limit the operator's own calls to the API
+	// server; 0 leaves them unlimited, as controller-runtime does.
+	apiQPS       float64
+	apiBurst     int
+	applyCRDs    string
+	pinDigests   bool
+	verifyImages bool
+	releaseURL   string
 }
 
 func parse(args []string) (options, error) {
@@ -90,6 +99,8 @@ func parse(args []string) (options, error) {
 	fs.BoolVar(&o.watchAll, "watch-all-namespaces", false, "watch every namespace and run control-only trial cells only, one operator for all of them (the trial cluster); any other cell is refused (NotATrial). Each cell is then read in its own namespace. Needs no --worker-namespace or --sandbox-namespace: a trial has no workers")
 	fs.IntVar(&o.clusterConcurrency, "cluster-concurrency", 1, "AerolClusters reconciled at once; one cell is never reconciled twice at once")
 	fs.DurationVar(&o.clusterResync, "cluster-resync", controller.DefaultClusterResync, "how long a steady AerolCluster waits for its next pass; each wait is drawn up to a fifth longer, so cells spread out")
+	fs.Float64Var(&o.apiQPS, "kube-api-qps", 0, "most calls a second to the Kubernetes API server, past a burst of --kube-api-burst; 0 (the default) sets no limit and leaves the API server's priority and fairness in charge, as controller-runtime does")
+	fs.IntVar(&o.apiBurst, "kube-api-burst", 0, "calls the operator may make at once above --kube-api-qps; 0 is twice --kube-api-qps")
 	fs.StringVar(&o.applyCRDs, "apply-crds", "", "update AerolVM's CustomResourceDefinitions from the YAML files in this folder, then exit (the chart's pre-upgrade hook)")
 	fs.BoolVar(&o.pinDigests, "pin-image-digests", true, "run each release image by the digest its tag names when the operator first meets the version, read with the cluster's pull secrets; no pod is made or swapped to a version whose digests cannot be read. false runs tags")
 	fs.BoolVar(&o.verifyImages, "verify-image-signatures", true, "before a version's digests are recorded, check each against the release's image list signed with the release key (release-images.json and .sig, from --release-url); a version whose list is missing, badly signed or names another digest runs nowhere. false pins digests unchecked (a release made before the list). Nothing to check with --pin-image-digests=false")
@@ -109,6 +120,9 @@ func parse(args []string) (options, error) {
 	}
 	if o.clusterConcurrency < 1 {
 		return o, fmt.Errorf("--cluster-concurrency must be at least 1")
+	}
+	if o.apiQPS < 0 || o.apiBurst < 0 || (o.apiBurst > 0 && o.apiQPS == 0) {
+		return o, fmt.Errorf("--kube-api-qps and --kube-api-burst must be 0 or more, and a burst needs a rate")
 	}
 	if o.clusterResync < 5*time.Second {
 		// Each pass polls the cell's servers; a shorter wait is load,
@@ -181,15 +195,21 @@ func run(args []string) error {
 	}
 	ctrl.SetLogger(zap.New())
 	scheme := newScheme()
-	cfg, err := ctrl.GetConfig()
+	if limit, ok := setMemoryLimit(os.Getenv, debug.SetMemoryLimit); ok {
+		ctrl.Log.Info("Go soft memory limit set from the pod's", "bytes", limit)
+	}
+	cfg, leader, err := restConfig(o)
 	if err != nil {
 		return err
 	}
-	mgr, err := ctrl.NewManager(cfg, managerOptions(o, scheme))
+	mgr, err := ctrl.NewManager(cfg, managerOptions(o, scheme, leader))
 	if err != nil {
 		return err
 	}
 	if err := wire(mgr, o, scheme); err != nil {
+		return err
+	}
+	if err := followTrialSecrets(mgr); err != nil {
 		return err
 	}
 	return mgr.Start(ctrl.SetupSignalHandler())
@@ -200,7 +220,9 @@ func run(args []string) error {
 // shared operator (--watch-all-namespaces), every namespace, with Secrets,
 // pods and ConfigMaps cached only when they carry AerolVM's labels, and
 // every other Secret read sent past the cache (controller.SecretsPastCache).
-func managerOptions(o options, scheme *runtime.Scheme) ctrl.Options {
+// leader is the leader election's own config (restConfig), nil for the
+// manager's.
+func managerOptions(o options, scheme *runtime.Scheme, leader *rest.Config) ctrl.Options {
 	opts := ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: o.metricsAddr},
@@ -208,6 +230,7 @@ func managerOptions(o options, scheme *runtime.Scheme) ctrl.Options {
 		WebhookServer:          webhook.NewServer(webhook.Options{Port: o.webhookPort, CertDir: o.certDir}),
 		LeaderElection:         o.leaderElect,
 		LeaderElectionID:       "aerolvm-operator.aerolvm.io",
+		LeaderElectionConfig:   leader,
 		Cache:                  cache.Options{DefaultNamespaces: map[string]cache.Config{o.namespace: {}, o.workerNamespace: {}}},
 		// Karpenter's NodeClaims are read untyped (no Karpenter Go module
 		// here); cached like everything else, so a worker pass reads the
@@ -217,11 +240,19 @@ func managerOptions(o options, scheme *runtime.Scheme) ctrl.Options {
 	if !o.watchAll {
 		return opts
 	}
+	// No Secrets: a shared operator may not list or watch them across
+	// namespaces (no ClusterRole grants it Secrets). They are cached one
+	// trial namespace at a time (controller.NamespaceSecrets), and the
+	// manager's client never caches them, so no read starts an informer
+	// the API server would refuse.
 	opts.Cache = cache.Options{ByObject: map[client.Object]cache.ByObject{
-		&corev1.Secret{}:    {Label: controller.SharedSecretSelector()},
 		&corev1.Pod{}:       {Label: controller.SharedPodSelector()},
 		&corev1.ConfigMap{}: {Label: controller.SharedConfigMapSelector()},
+		// Trial namespaces only: any other reads as not found, and the
+		// operator runs no cell there (sharedGate).
+		&corev1.Namespace{}: {Label: controller.TrialNamespaceSelector()},
 	}}
+	opts.Client.Cache.DisableFor = []client.Object{&corev1.Secret{}}
 	opts.NewClient = func(cfg *rest.Config, co client.Options) (client.Client, error) {
 		cached, err := client.New(cfg, co)
 		if err != nil {
@@ -231,9 +262,34 @@ func managerOptions(o options, scheme *runtime.Scheme) ctrl.Options {
 		if err != nil {
 			return nil, err
 		}
-		return controller.SecretsPastCache(cached, api), nil
+		// cfg carries the one rate limit (limitAPI): the Secret informers
+		// share it with every other call.
+		cs, err := kubernetes.NewForConfigAndClient(cfg, co.HTTPClient)
+		if err != nil {
+			return nil, err
+		}
+		return controller.SecretsByNamespace(cached, api, controller.NewNamespaceSecrets(cs, controller.SharedSecretSelector())), nil
 	}
 	return opts
+}
+
+// followTrialSecrets runs a shared operator's per-namespace Secret cache
+// with the manager, and drops a namespace's Secrets when the namespace
+// stops being a trial's. A no-op for an operator of one cell.
+func followTrialSecrets(mgr ctrl.Manager) error {
+	secrets := controller.NamespaceSecretsOf(mgr.GetClient())
+	if secrets == nil {
+		return nil
+	}
+	if err := mgr.Add(secrets); err != nil {
+		return err
+	}
+	inf, err := mgr.GetCache().GetInformer(context.Background(), &corev1.Namespace{})
+	if err != nil {
+		return err
+	}
+	_, err = inf.AddEventHandler(secrets.NamespaceHandler())
+	return err
 }
 
 // imagePins is the release-image pinning both controllers share, or nil
@@ -322,4 +378,84 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 		return err
 	}
 	return mgr.AddReadyzCheck("readyz", healthz.Ping)
+}
+
+// restConfig is the operator's client config: controller-runtime's, with
+// the rate limit of --kube-api-qps and --kube-api-burst. leader is the
+// leader election's own config, or nil for the same one (limitAPI).
+func restConfig(o options) (cfg, leader *rest.Config, err error) {
+	cfg, err = ctrl.GetConfig()
+	if err != nil {
+		return nil, nil, err
+	}
+	if o.watchAll {
+		// The API server names a write's field manager after the user
+		// agent: a shared operator's writes then show apart from a cell
+		// operator's in each object's managedFields, so a cell handed off
+		// shows that the shared operator wrote nothing to it after.
+		cfg.UserAgent = SharedUserAgent + "/" + version.Version
+	}
+	return cfg, limitAPI(cfg, o), nil
+}
+
+// SharedUserAgent is a shared operator's user agent, and so its field
+// manager.
+const SharedUserAgent = "aerolvm-shared-operator"
+
+// limitAPI sets the client's rate limit from --kube-api-qps and
+// --kube-api-burst. A shared operator runs a thousand cells, and after a
+// restart it makes every cell's objects at once: the limit keeps that
+// from crowding out the rest of the API server's callers. With no flag,
+// cfg is as controller-runtime made it (no client limit) and leader is
+// nil.
+//
+// One bucket for the whole operator, set as cfg.RateLimiter: with QPS
+// alone, client-go makes a bucket for each REST client, and
+// controller-runtime makes a REST client for each kind, so the limit
+// would hold for each kind and the operator could make many times the
+// rate (#2670 review). Every copy of cfg keeps the one bucket.
+//
+// leader is a copy of cfg from before the limit: the leader election's
+// lease renewals never wait behind the cells' writes, so a busy leader
+// does not lose its lease to a queue of its own making.
+func limitAPI(cfg *rest.Config, o options) (leader *rest.Config) {
+	if o.apiQPS <= 0 {
+		return nil
+	}
+	leader = rest.CopyConfig(cfg)
+	cfg.QPS = float32(o.apiQPS)
+	cfg.Burst = o.apiBurst
+	if cfg.Burst == 0 {
+		cfg.Burst = max(1, int(2*o.apiQPS))
+	}
+	cfg.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(cfg.QPS, cfg.Burst)
+	// How long the limit holds calls back: rest_client_rate_limiter_duration_seconds.
+	crmetrics.RegisterRESTClientMetrics(crmetrics.MetricRateLimiterLatency)
+	return leader
+}
+
+// memoryLimitEnv is the pod's memory limit in bytes. The chart sets it on
+// a shared operator from the container's limits.memory (a
+// resourceFieldRef).
+const memoryLimitEnv = "AEROLVM_MEMORY_LIMIT"
+
+// setMemoryLimit sets Go's soft memory limit to 85% of the pod's. A
+// shared operator's cache grows with its cells, and a watch that breaks
+// relists every cell's objects at once. Near the soft limit the garbage
+// collector works harder; past the hard one the kernel kills the pod,
+// which then relists everything again. The 15% left is for what Go does
+// not count: thread stacks outside the heap and the kernel's buffers. A
+// GOMEMLIMIT of the operator's own wins: Go read it at start. ok: a limit
+// was set.
+func setMemoryLimit(getenv func(string) string, set func(int64) int64) (limit int64, ok bool) {
+	if getenv("GOMEMLIMIT") != "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(getenv(memoryLimitEnv), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	limit = n / 100 * 85
+	set(limit)
+	return limit, true
 }

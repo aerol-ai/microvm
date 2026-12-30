@@ -1,4 +1,7 @@
-{{- if and (eq .Values.mode "cluster") .Values.cluster.operator.upgradeCRDs }}
+{{- /* Not in a hosted cell: the shared operator's release keeps the CRDs of
+its Kubernetes cluster, and many cells upgrading them would undo each
+other. A cell the shared operator runs is one too. */}}
+{{- if and (eq .Values.mode "cluster") .Values.cluster.operator.upgradeCRDs (not (include "aerolvm.hostedCell" .)) }}
 {{- /*
 Helm installs crds/ on the first install and never updates them, so a
 `helm upgrade` left a cluster on its first CRDs and the API server dropped

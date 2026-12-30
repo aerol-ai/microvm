@@ -545,6 +545,15 @@ gets no upgrade and no certificate renewal. The alert's `reason` says why:
 - `OtherNamespace`: the cell's `spec.gateways.gatewayRef.namespace` names
   another namespace. The shared operator runs many customers' cells, so
   it reads nothing for a cell outside the cell's own namespace.
+- `NotATrialNamespace`: the cell's namespace does not carry
+  `aerolvm.io/trial-cell=true`, and the cell is not handed off. The
+  Kubernetes API server refuses the shared operator's writes in such a
+  namespace, so it does not try them. The cell shows no `Refused`
+  condition for this reason: that would be a write too.
+- `NoSecretAccess`: the shared operator may not read Secrets in the
+  cell's namespace. It holds Secret rights only where a RoleBinding gives
+  it the trial Secrets ClusterRole, and this namespace has none. It
+  writes nothing to the cell and looks again each minute.
 
 **Check.**
 
@@ -560,6 +569,15 @@ gets no upgrade and no certificate renewal. The alert's `reason` says why:
   left: the annotation. The alert clears once the annotation is on.
 - `OtherNamespace`: set `gatewayRef.namespace` to the cell's own
   namespace, or leave it out.
+- `NotATrialNamespace`: if the cell is a trial that the shared operator
+  should run, label its namespace:
+  `kubectl label namespace <namespace> aerolvm.io/trial-cell=true`. The
+  operator runs the cell within seconds. If the cell is being handed off
+  and the label came first, finish step 1 of
+  [Trial to paid](#trial-to-paid): the annotation.
+- `NoSecretAccess`: add the RoleBinding of step 2 in
+  [One operator for all trial cells](#one-operator-for-all-trial-cells).
+  The operator runs the cell within a minute.
 
 ## AerolVMHeadroomLow
 
@@ -2574,6 +2592,7 @@ The other alerts the plan names wait on work still being built: see
 | The link to the cell is down | [AerolVMCellUnreachable](#aerolvmcellunreachable) |
 | The cell lost quorum (`recover-quorum`) | [lost-quorum-recovery.md](lost-quorum-recovery.md#a-remote-install-byoc) |
 | The cell was restored from a backup | [backup-restore.md](backup-restore.md#after-a-control-cell-restore-re-apply-revocations) |
+| Many trials share one operator | [One operator for all trial cells](#one-operator-for-all-trial-cells) |
 | A trial becomes paid | [Trial to paid](#trial-to-paid) |
 | A trial's caps change, or its restart waits | [Change a trial's caps](#change-a-trials-caps) |
 | The cell's link, edge or fleet settings change, or its shared-ring switch | [Change the link, edge or fleet settings](#change-the-link-edge-or-fleet-settings) |
@@ -2583,6 +2602,133 @@ The other alerts the plan names wait on work still being built: see
 | The data plane needs a new enrollment credential | [byoc-fleet-tickets.md](byoc-fleet-tickets.md#re-enroll-a-data-plane) |
 | The enrollment credential leaked | [byoc-fleet-tickets.md](byoc-fleet-tickets.md#the-enrollment-credential-leaked) |
 | You turned off the KMS key | [SandboxdKeyRevoked](#sandboxdkeyrevoked) |
+
+### One operator for all trial cells
+
+Preview. Each install runs its own operator: two pods. A trial runs one
+server, so its operator would cost more than the trial itself. Instead,
+put the trial cells of a region in a Kubernetes cluster of their own,
+with one shared operator for all of them (plans/managed-sandbox-plane.md
+Phase 6 item 6).
+
+1. Install the shared operator once, in a namespace of its own, with
+   `cluster.operator.scope: cluster`, under a release name that is not
+   `cellRelease`. That release has no cell. The operator watches every
+   namespace. What it can read and write:
+   - Pods, Services, ConfigMaps, volume claims, AerolClusters and
+     AerolNodes in every namespace, and namespaces themselves:
+     Kubernetes cannot give those rights in some namespaces only. It
+     keeps only AerolVM's in memory.
+   - Secrets only in a namespace where a RoleBinding gives it the
+     release's `<release>-operator-trial-secrets` ClusterRole (step 2).
+     No ClusterRoleBinding names that role, so it cannot read
+     `kube-system`'s Secrets, or any namespace's without the RoleBinding.
+
+   The release also installs an admission policy, the fence
+   (`<release>-operator-trial-cells-only`). The API server refuses the
+   operator's writes to those kinds and to Events in any namespace not
+   labeled `aerolvm.io/trial-cell=true`. It also refuses the operator's
+   pod writes in a namespace that does not enforce Pod Security
+   `restricted`, a pod of its that runs as any account but `default` or
+   `<cellRelease>-node`, and a Service of its with `spec.externalIPs`.
+   This needs Kubernetes 1.30 or later. **Outside the trial namespaces
+   the operator can still read, in every namespace, pods, Services,
+   ConfigMaps, volume claims, AerolClusters and AerolNodes, and the
+   namespaces and nodes, but no Secret.** So keep nothing secret in those
+   kinds there (a pod's env, a ConfigMap), or use a Kubernetes cluster
+   that holds only trial cells.
+2. Install each trial cell in a new namespace. Before the install, in
+   this order:
+   1. Give the operator the namespace's Secrets:
+      `kubectl create rolebinding <release>-operator-trial-secrets -n <namespace> --clusterrole=<release>-operator-trial-secrets --serviceaccount=<operator namespace>:<release>-operator`.
+   2. Enforce Pod Security `restricted`:
+      `kubectl label namespace <namespace> pod-security.kubernetes.io/enforce=restricted`.
+   3. Last, mark it a trial's:
+      `kubectl label namespace <namespace> aerolvm.io/trial-cell=true`.
+
+   The operator runs a cell only there, the fence lets it write only
+   there, and its webhook checks a new cell's names only there. Without
+   the RoleBinding the operator runs no cell there: its metric and alert
+   say `NoSecretAccess`, and it looks again each minute. Install the
+   cell as release `cluster.operator.cellRelease` (`trial` by default),
+   with `cluster.operator.enabled: false`,
+   `cluster.operator.sharedNamespace: <the operator's namespace>` and
+   `cluster.orchestrator.controlOnly.trial` set. The release has only the
+   cell: no operator, no CRD-upgrade Job, no worker namespace.
+
+The operator picks up a new cell without a restart. It refuses a cell
+that is not a control-only trial: the cell's `AerolCluster` shows the
+`Refused` condition with reason `NotATrial`, and the operator makes
+nothing for it. Its pods keep running.
+
+**Upgrades.** Upgrade the shared operator on its own, before the trial
+cells' wave. It runs cells of its own release and of the release before;
+`integration-tests/k8s/trial-cells.sh` checks both. The CRD-upgrade Job
+runs with the operator's release only.
+
+**Upgrading to the release with the fence.** Before the upgrade, give
+each live trial's control namespace the three things of step 2: the
+RoleBinding, the Pod Security label and the trial label. The fence
+refuses the shared operator's writes anywhere else, and after the
+upgrade it has no Secret right but the RoleBindings'. These commands
+list each namespace that holds an `AerolCluster` but lacks the trial
+label, the Pod Security label or the RoleBinding:
+
+```bash
+kubectl get aerolclusters -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' | sort -u > cells.txt
+kubectl get namespaces -l aerolvm.io/trial-cell=true -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort > labeled.txt
+kubectl get namespaces -l pod-security.kubernetes.io/enforce=restricted -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort > restricted.txt
+kubectl get rolebindings -A --field-selector metadata.name=<release>-operator-trial-secrets -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' | sort > bound.txt
+comm -23 cells.txt labeled.txt
+comm -23 cells.txt restricted.txt
+comm -23 cells.txt bound.txt
+```
+
+Do the three steps of step 2 for each live trial's namespace. A
+handed-off cell's namespace (its `AerolCluster` has the annotation
+`aerolvm.io/operator=namespaced`) gets the label `handed-off` and no
+RoleBinding, as in steps 1b and 1c of [Trial to paid](#trial-to-paid).
+Label only control namespaces. A cell missed still shows after the
+upgrade. At its first pass the operator logs
+`not running a cell outside a trial namespace` (no trial label) or
+`not running a cell whose Secrets this operator may not read` (no
+RoleBinding), and `aerolvm_operator_cell_without_operator` names it with
+reason `NotATrialNamespace` or `NoSecretAccess`. After 5 minutes,
+[AerolVMCellHasNoOperator](#aerolvmcellhasnooperator) fires. A missed
+Pod Security label shows as pod creates the API server refuses, in the
+operator's log. Its pods keep running. Fix the namespace, and the
+operator runs it again.
+
+**If the shared operator is down,** the trial servers keep running: the
+operator is not on the request path. But a lost server pod is not made
+again until the operator is back. Two copies with a leader cover one
+failure.
+
+**Size.** `clusterConcurrency` (4) is how many cells the operator works
+on at once. Each cell comes round again every `clusterResync` (30 s) plus
+up to a fifth, at random. The operator caches Secrets one trial
+namespace at a time (one watch each, started at its first read there),
+and only those labeled
+`app.kubernetes.io/name=aerolvm`. It reads any other Secret from the API
+server, and counts those reads in
+`aerolvm_operator_secret_reads_past_cache_total`. A steady cell reads
+none. A rate that keeps growing means a cell's Secret lacks the label.
+
+Measured with 1,000 trial cells on kind (arm64, one laptop):
+
+- Memory: at most 213 MiB resident when steady, and 268 MiB while the
+  operator listed every kind again after a broken watch. The chart's
+  limit, 512Mi, is about twice that peak. The operator sets Go's soft
+  memory limit to 85% of it (435 MiB), so near the limit Go collects
+  garbage harder before the kernel would kill the pod.
+- CPU: 0.10 cores steady, 0.12 in the busiest 10 seconds.
+- API calls: `clusterAPIQPS` is one limit for the whole operator. At a
+  cold start it held the operator to 46 calls a second, and all 990
+  server pods were there 581 s after the start. Steady, the operator
+  used the whole limit: 50.6 calls a second, about 3 a cell pass. On
+  kind no server answers, so each cell came round every 1 to 5 s. The
+  wait shows in `rest_client_rate_limiter_duration_seconds`. If cells
+  come round much later than `clusterResync`, raise `clusterAPIQPS`.
 
 ### Trial to paid
 
@@ -2602,11 +2748,42 @@ order:
    From then on the shared operator writes nothing to the cell, its
    status included, makes no pod for it and gives its pods no join
    token. Until step 2 is done, nothing runs the cell. Its server and
-   its sandboxes keep running.
+   its sandboxes keep running. A server pod made before the hand-off
+   that asks the shared operator for its join token gets a 403; its
+   setup stops, and the cell's own operator makes the pod again with its
+   own join URL.
+
+   **1b.** Relabel the namespace:
+   `kubectl label namespace <namespace> aerolvm.io/trial-cell=handed-off --overwrite`.
+   The shared operator's fence then lets it write nothing there. Do it
+   after step 1, never before: before it, the cell raises
+   [AerolVMCellHasNoOperator](#aerolvmcellhasnooperator) until step 1
+   lands. Never set it back to `true` on a paid cell. Nothing else reads
+   the label: the cell's own operator and its webhooks do not. Label
+   only the cell's namespace. A worker namespace gets no label: the
+   shared operator writes nothing there, and the label would let it.
+
+   **1c.** Take the shared operator's Secret rights away:
+   `kubectl delete rolebinding <release>-operator-trial-secrets -n <namespace>`.
+   Do it after step 1b. Step 1b makes the shared operator drop the
+   namespace's Secrets from memory at once; this makes the API server
+   refuse them to it from then on. Keep the Pod Security label: the
+   cell's servers run under it.
 2. Install the cell's own operator in the cell's namespace, and wait
    until its pod is Ready. It runs the cell as any other, the
-   annotation and the trial included.
-3. Remove `trial` and grow the cell, as below.
+   annotation and the trial included. With the chart, upgrade the
+   cell's release with `cluster.operator.enabled: true`, and keep
+   `cluster.operator.sharedNamespace`:
+   `helm upgrade <cellRelease> <chart> -n <namespace> --reuse-values --set cluster.operator.enabled=true`.
+   The release then adds the operator. Every trial cell is a release of
+   the same name, so each object the release puts outside its namespace
+   (the operator's ClusterRole and binding, its Role in `default`, its
+   webhook) has the namespace in its name. The cell gets no worker
+   namespace (its workers are in the customer's cell), and no
+   CRD-upgrade Job: the shared operator's release keeps the CRDs, so
+   upgrade that release first, as for any trial.
+3. Remove `trial` and grow the cell, as below. The cell stays in the
+   trials' Kubernetes cluster, with the annotation.
 
 If `trial` comes off without step 1, the shared operator marks the cell
 `Refused` (`NotATrial`) once and raises
@@ -2632,8 +2809,8 @@ leader change. Running sandboxes keep running.
 
 The plan moves a paid cell out of the trial cluster, to a Kubernetes
 cluster with its own operator (plans/managed-sandbox-plane.md Phase 6
-item 6). That move is not built yet: it waits on the one operator shared
-by all trial cells. Until then, grow the cell in place, as above. Two
+item 6). That move is not built yet. Until then, grow the cell in place,
+as above, after the hand-off when one operator runs all trial cells. Two
 parts the move will use are built:
 
 - The cell-wide pause of new sandboxes. On a remote cell (every trial
