@@ -63,7 +63,7 @@ single mode), `aerolvm_component` is the kind of pod, and `namespace` and
 | A person deletes or drains a worker pod | Its webhook refuses the delete, also while the pod's sandboxes are still moving, unless every sandbox has moved or the pod has `aerolvm.io/force-delete=true`. The worker PodDisruptionBudget holds evictions (`kubectl drain`, node group updates, Karpenter) until the operator deletes the pod itself. | If the delete goes through, every sandbox on that pod ends. | Decommission a worker instead of deleting it. | [AerolVMWorkerPodLost](#aerolvmworkerpodlost) |
 | The bank's certificate issuer (external-CA mode only) | Retries. | Running nodes keep their certificates and keep working. New machines wait to join. | Fix the issuer. | [AerolVMNodeCertificateFailing](#aerolvmnodecertificatefailing) |
 | The cloud has no machines of that type | Keeps the new pods Pending and waits. | Headroom covers new sandboxes for a while. Then creates get "no room" (503 with Retry-After). | Pick another machine type, or raise the cloud quota. | [AerolVMNodePending](#aerolvmnodepending), [AerolVMHeadroomLow](#aerolvmheadroomlow), [AerolVMCreatesRefusedNoRoom](#aerolvmcreatesrefusednoroom) |
-| The edge's DNS records or certificate (`edge.enabled`) | Checks once a minute that `<domain>` and `*.<domain>` point at the gateways' load balancer, and sets the cluster's EdgeDNS condition (cluster mode). It writes no record. | Running sandboxes keep running. The API host and sandbox links fail until the record or the certificate is fixed. | Fix the record at your DNS provider, or the certificate's issuer. | [AerolVMEdgeDNSNotOnEdge](#aerolvmedgednsnotonedge), [AerolVMEdgeCertExpiring](#aerolvmedgecertexpiring), [AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing), [AerolVMEdgeCertWrongNames](#aerolvmedgecertwrongnames), [AerolVMEdgeTLSDown](#aerolvmedgetlsdown), [AerolVMEdgeCertReadFailing](#aerolvmedgecertreadfailing) |
+| The edge's DNS records or certificate (`edge.enabled`) | Checks once a minute that `<domain>` and `*.<domain>` point at the gateways' load balancer, and sets the cluster's EdgeDNS condition (cluster mode). It writes no record. | Running sandboxes keep running. The API host and sandbox links fail until the record or the certificate is fixed. | Fix the record at your DNS provider, or the certificate's issuer. | [AerolVMEdgeDNSNotOnEdge](#aerolvmedgednsnotonedge), [AerolVMEdgeACMEDNSLoginNotHeld](#aerolvmedgeacmednsloginnotheld), [AerolVMEdgeCertExpiring](#aerolvmedgecertexpiring), [AerolVMEdgeCertReloadFailing](#aerolvmedgecertreloadfailing), [AerolVMEdgeCertWrongNames](#aerolvmedgecertwrongnames), [AerolVMEdgeTLSDown](#aerolvmedgetlsdown), [AerolVMEdgeCertReadFailing](#aerolvmedgecertreadfailing) |
 | Object storage | Nothing. | Snapshots and audit export wait and retry. | Fix the storage or its permissions. | Not in the chart yet: see `SandboxdAuditExportLagging` in `setup/prometheus/sandboxd-alerts.yml`. |
 
 ### Recover from lost servers
@@ -1026,6 +1026,64 @@ zone's own name servers first in `edge.dnsCheck.nameservers`, then a
 resolver that answers for any zone. The zone's own servers cache nothing,
 but they refuse names in other zones, such as the load balancer's, and
 the check then asks the next server. Alone, they leave the check Unknown.
+
+## AerolVMEdgeACMEDNSLoginNotHeld
+
+*Cluster mode, remote cell, Aerol name.*
+
+**What it means.** The certificate for the edge comes through acme-dns.
+Its challenge record, `_acme-challenge.<domain>`, is a CNAME to an acme-dns
+login's `fulldomain`. For 15 minutes, as the operator's DNS resolver sees
+it, that CNAME has pointed at a login the operator does not hold: neither
+the one in use (the login Secret) nor a new one from Aerol
+(`<cluster>-edge-acme-dns-next`). Or it points nowhere.
+
+Two things follow. The next renewal of the certificate fails, since
+cert-manager answers challenges with a login the CNAME does not lead to.
+And whoever holds the login the CNAME leads to can get a certificate for
+the domain.
+
+Aerol moves the CNAME to a new login only after the operator says it holds
+that login (see [A new login from Aerol](https://microvm.aerol.ai/kubernetes/dns-and-certificates/#a-new-login-from-aerol)).
+So this alert means one of these:
+
+- The cell's leader changed after the operator said so, and before the
+  operator switched. The new leader does not have the new login. Aerol
+  offers it again within minutes, the operator reads it again, and the
+  alert clears. This is the common case.
+- Someone else with the cell's enrollment credential told the cell that
+  the new login was stored, before the operator read it. The cell keeps
+  offering the login for 7 days, so the operator still reads it.
+- Someone changed the record by hand.
+
+**Check.**
+
+- The condition says where the CNAME points:
+  `kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.conditions[?(@.type=="EdgeACMEDNS")].message}'`.
+- The events say what the operator did with new logins:
+  `kubectl -n <namespace> get events --field-selector involvedObject.name=<cluster> | grep ACMEDNSLogin`.
+  `ACMEDNSLoginRefused` says why it took none.
+- The `fulldomain` of the login in use:
+  `kubectl -n <namespace> get secret <loginSecret> -o jsonpath='{.data.fulldomain}' | base64 -d`.
+  The new one, if the operator holds one:
+  `kubectl -n <namespace> get secret <cluster>-edge-acme-dns-next -o jsonpath='{.data.fulldomain}' | base64 -d`.
+
+**Fix.**
+
+- `ACMEDNSLoginRefused` with "the DNS check is off": turn
+  `edge.dnsCheck.enabled` back on. The operator takes a new login only
+  when it can see the CNAME move.
+- `ACMEDNSLoginRefused` with "not this cell's": the login Secret was made
+  by hand. The operator never overwrites it. Ask Aerol to point the CNAME
+  back at the `fulldomain` in that Secret.
+- No event, and the CNAME points at a `fulldomain` you do not know: tell
+  Aerol now, with the `fulldomain`. Aerol checks who holds that login, and
+  points the CNAME back at a login the operator holds.
+
+**After a fix.** The operator checks the CNAME once a minute, and every 15
+seconds after a failed check. When it points at a login the operator
+holds, the series goes to 1 and the alert clears. cert-manager retries the
+challenge on its own.
 
 ## AerolVMEdgeCertExpiring
 
@@ -2359,6 +2417,7 @@ item 8):
 | `SandboxdClusterCertExpiring` | The same, or a node's own certificate within 14 days (setup rules). | [secrets-and-audit.md](secrets-and-audit.md#alerts) |
 | `AerolVMEdgeCertExpiring` | The edge certificate expires within 14 days. | [Entry](#aerolvmedgecertexpiring) |
 | `AerolVMEdgeDNSNotOnEdge` | For 15 minutes, the domain has not pointed at the gateways. | [Entry](#aerolvmedgednsnotonedge) |
+| `AerolVMEdgeACMEDNSLoginNotHeld` | For 15 minutes, the certificate challenge has led to an acme-dns login the operator does not hold. | [Entry](#aerolvmedgeacmednsloginnotheld) |
 | `SandboxdKeyRevoked` | Your key store revoked the key that wraps the data ring. | [Entry](#sandboxdkeyrevoked) |
 
 The other alerts the plan names wait on work still being built: see
