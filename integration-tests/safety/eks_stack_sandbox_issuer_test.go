@@ -389,7 +389,8 @@ func issuerInstallerEnv(base map[string]string) map[string]string {
 	}
 	env["ISSUER_BUCKET"] = "aerolvm-issuer-0f1e2d3c"
 	env["ISSUER_URL"] = "https://aerolvm-issuer-0f1e2d3c.s3.us-east-1.amazonaws.com"
-	env["ISSUER_WRITER_ROLE_ARN"] = "arn:aws:iam::ACCOUNT:role/aerolvm-IssuerWriterRole"
+	// Twelve digits, as an account has: the chart refuses any other role ARN.
+	env["ISSUER_WRITER_ROLE_ARN"] = "arn:aws:iam::" + strings.Repeat("1", 12) + ":role/aerolvm-IssuerWriterRole"
 	return env
 }
 
