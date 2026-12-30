@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 )
@@ -162,7 +163,7 @@ func (r *ClusterReconciler) syncBackup(ctx context.Context, c *v1.AerolCluster) 
 			return err
 		}
 	}
-	return r.readBackupRuns(ctx, c, &have)
+	return r.readBackupRuns(ctx, c, &have, true)
 }
 
 // holdBackup records why spec.backup has no schedule now. The stale
@@ -348,10 +349,32 @@ type backupResult struct {
 	Servers      []string `json:"servers"`
 }
 
+// observeBackup reads the finished backup runs into the backup metrics
+// only, for a pass that ends before syncBackup: a refused spec, or an
+// error in an earlier step. The servers and the CronJob run on meanwhile,
+// and the alerts read the metrics, so without this a backup stored during
+// such a spell would still page AerolVMBackupStale. It writes nothing: no
+// CronJob, no status and no event. The next full pass writes the status,
+// and sends the events then, once.
+func (r *ClusterReconciler) observeBackup(ctx context.Context, c *v1.AerolCluster) {
+	if c.Spec.Backup == nil || backupHeld(c) != "" {
+		// No schedule, or a held one: syncBackup's own metrics stand.
+		return
+	}
+	var cj batchv1.CronJob
+	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: BackupCronJobName(c.Name)}, &cj); err != nil || !metav1.IsControlledBy(&cj, c) {
+		return
+	}
+	if err := r.readBackupRuns(ctx, c.DeepCopy(), &cj, false); err != nil {
+		log.FromContext(ctx).Info("reading the backup runs failed", "err", err.Error())
+	}
+}
+
 // readBackupRuns reads cj's finished Jobs into status.backup: the newest
 // success and the newest failure, each read once, with a Warning event for
-// each new failure. Older runs the CronJob dropped stay in the status.
-func (r *ClusterReconciler) readBackupRuns(ctx context.Context, c *v1.AerolCluster, cj *batchv1.CronJob) error {
+// each new failure when emit is set. Older runs the CronJob dropped stay
+// in the status.
+func (r *ClusterReconciler) readBackupRuns(ctx context.Context, c *v1.AerolCluster, cj *batchv1.CronJob, emit bool) error {
 	st := c.Status.Backup
 	if st == nil || st.CronJob != cj.Name {
 		st = &v1.BackupStatus{CronJob: cj.Name}
@@ -382,7 +405,7 @@ func (r *ClusterReconciler) readBackupRuns(ctx context.Context, c *v1.AerolClust
 		}
 	}
 	if newestOK != nil && (st.LastSuccess == nil || st.LastSuccess.Job != newestOK.Name) && okAt.After(runTime(st.LastSuccess)) {
-		msg, err := r.backupMessage(ctx, newestOK)
+		msg, _, err := r.backupMessage(ctx, newestOK)
 		if err != nil {
 			return err
 		}
@@ -394,7 +417,7 @@ func (r *ClusterReconciler) readBackupRuns(ctx context.Context, c *v1.AerolClust
 		st.LastSuccess = run
 	}
 	if newestFail != nil && (st.LastFailure == nil || st.LastFailure.Job != newestFail.Name) && failAt.After(runTime(st.LastFailure)) {
-		msg, err := r.backupMessage(ctx, newestFail)
+		msg, ended, err := r.backupMessage(ctx, newestFail)
 		if err != nil {
 			return err
 		}
@@ -410,15 +433,18 @@ func (r *ClusterReconciler) readBackupRuns(ctx context.Context, c *v1.AerolClust
 		case msg == "":
 			msg = "the job ended with no message: " + jobFailReason(newestFail)
 		default:
-			// backup-push writes its result on every failure but a usage
-			// error; this is the pod's log instead.
-			msg = "the run wrote no result of backup-push's (an image without backup-push starts the daemon instead); its log ends: " + msg
+			// backup-push writes its result on every exit but --help, so
+			// this is the pod's log: the image has no backup-push, or the
+			// run was killed before it could write one.
+			msg = "the run wrote no result (" + ended + "): either its image has no backup-push and started the daemon, or it was killed before its end (out of memory, a lost node); its log ends: " + msg
 		}
 		run.Message = truncate(msg, 1024)
 		st.LastFailure = run
-		if len(run.NotSupported) > 0 {
+		switch {
+		case !emit:
+		case len(run.NotSupported) > 0:
 			r.event(c, corev1.EventTypeWarning, "BackupNotSupported", "the backup job "+run.Job+" stored nothing: "+notSupportedWhy(run.NotSupported))
-		} else {
+		default:
 			r.event(c, corev1.EventTypeWarning, "BackupFailed", "the backup job "+run.Job+" stored nothing: "+run.Message)
 		}
 	}
@@ -481,11 +507,12 @@ func truncate(s string, n int) string {
 }
 
 // backupMessage is the termination message of the Job's newest pod that
-// the Job controls.
-func (r *ClusterReconciler) backupMessage(ctx context.Context, job *batchv1.Job) (string, error) {
+// the Job controls, and how its container ended ("exit code 137,
+// OOMKilled").
+func (r *ClusterReconciler) backupMessage(ctx context.Context, job *batchv1.Job) (msg, ended string, err error) {
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods, client.InNamespace(job.Namespace), client.MatchingLabels{batchv1.JobNameLabel: job.Name}); err != nil {
-		return "", err
+		return "", "", err
 	}
 	sort.Slice(pods.Items, func(i, j int) bool {
 		return pods.Items[j].CreationTimestamp.Before(&pods.Items[i].CreationTimestamp)
@@ -495,12 +522,16 @@ func (r *ClusterReconciler) backupMessage(ctx context.Context, job *batchv1.Job)
 			continue
 		}
 		for _, s := range p.Status.ContainerStatuses {
-			if s.Name == backupContainer && s.State.Terminated != nil {
-				return s.State.Terminated.Message, nil
+			if t := s.State.Terminated; s.Name == backupContainer && t != nil {
+				ended = fmt.Sprintf("exit code %d", t.ExitCode)
+				if t.Reason != "" {
+					ended += ", " + t.Reason
+				}
+				return t.Message, ended, nil
 			}
 		}
 	}
-	return "", nil
+	return "", "", nil
 }
 
 // setBackupMetrics publishes st for the cell's alerts.

@@ -234,6 +234,15 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 	}
+	// A pass that ends before syncBackup (a refused spec, an error in an
+	// earlier step) still reads the finished backup runs into the metrics
+	// the backup alerts read: the CronJob runs on meanwhile.
+	backupSynced := false
+	defer func() {
+		if !backupSynced {
+			r.observeBackup(ctx, &c)
+		}
+	}()
 	// The shared-ring record as stored, before this pass changes it: a
 	// pass that changes it stores it before making any node (below).
 	// ringFromPods and syncSharedRing set a new record; neither writes
@@ -570,6 +579,7 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.reconcileCredentialRenewal(ctx, &c, api, cred, credSrc, aerolapi.IsStatus(merr, http.StatusUnauthorized))
 	}
 	r.reportEdgeState(ctx, &c)
+	backupSynced = true
 	if err := r.syncBackup(ctx, &c); err != nil {
 		logger.Info("keeping the backup schedule failed; retrying", "err", err.Error())
 	}
