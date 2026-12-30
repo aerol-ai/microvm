@@ -1,6 +1,7 @@
 package actionlogexport
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -93,6 +94,13 @@ func (s readBackStream) ActionLogCall(_ context.Context, cell string, seq uint64
 		return auditexport.ActionLogEventCall{}, false, err
 	}
 	return auditexport.ActionLogEventCall{ID: obj.Event.CallID, Route: obj.Event.Route}, obj.Event.Phase != cluster.ActionLogPhaseGap, nil
+}
+
+// failingReader is an export whose read back fails.
+type failingReader struct{ *fakeStream }
+
+func (failingReader) ActionLogCall(context.Context, string, uint64) (auditexport.ActionLogEventCall, bool, error) {
+	return auditexport.ActionLogEventCall{}, false, errors.New("throttled")
 }
 
 // countingReader reads back a call for every number, and counts the reads.
@@ -304,9 +312,15 @@ func TestIndexFillsAJumpFromTheExport(t *testing.T) {
 				fs.mu.Unlock()
 			}
 			cell.addCalls("call-6")
+			restarts := indexJumpRestartsTotal.Value()
 			passOK(t, b)
 			if p := idx.last(t); !slices.Equal(p.Entries, tc.want) || p.Restart != tc.restart || !p.CaughtUp {
 				t.Fatalf("after the jump = %+v", p)
+			}
+			// A restart on a jump is counted (it logged at Debug only
+			// before #2671's review).
+			if got, want := indexJumpRestartsTotal.Value()-restarts, map[bool]int64{true: 1}[tc.restart]; got != want {
+				t.Fatalf("%d jump restarts counted, want %d", got, want)
 			}
 		})
 	}
@@ -323,13 +337,23 @@ func TestIndexFillsAJumpFromTheExport(t *testing.T) {
 		t.Fatalf("a jump at the bound: restart %v, %d reads, %d entries", p.restart, reads.n, len(p.entries))
 	}
 	reads.n, p = 0, &indexPass{x: x}
+	restarts := indexJumpRestartsTotal.Value()
 	p.jump(context.Background(), 2, indexFillMax+2)
-	if !p.restart || reads.n != 0 {
-		t.Fatalf("a jump over the bound: restart %v, %d reads", p.restart, reads.n)
+	if !p.restart || reads.n != 0 || indexJumpRestartsTotal.Value()-restarts != 1 {
+		t.Fatalf("a jump over the bound: restart %v, %d reads, %d counted", p.restart, reads.n, indexJumpRestartsTotal.Value()-restarts)
 	}
 	p.jump(context.Background(), 2, 3)
-	if len(p.entries) != 0 || reads.n != 0 {
-		t.Fatalf("a pass that starts again read back %v", p.entries)
+	if len(p.entries) != 0 || reads.n != 0 || indexJumpRestartsTotal.Value()-restarts != 1 {
+		t.Fatalf("a pass that starts again read back %v, or counted again", p.entries)
+	}
+	// A read that fails starts the coverage again, counted, and says why.
+	var logs bytes.Buffer
+	x.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	x.stream = failingReader{newFakeStream()}
+	p = &indexPass{x: x}
+	p.jump(context.Background(), 2, 3)
+	if !p.restart || indexJumpRestartsTotal.Value()-restarts != 2 || !strings.Contains(logs.String(), "reading a passed event's call back failed") {
+		t.Fatalf("a failed read: restart %v, %d counted, logs %q", p.restart, indexJumpRestartsTotal.Value()-restarts, logs.String())
 	}
 	var none *indexPass
 	none.saw(cluster.ActionLogEvent{CallID: "c"})

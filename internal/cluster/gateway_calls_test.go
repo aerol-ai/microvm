@@ -43,12 +43,12 @@ func gatewayPeer(t *testing.T, ca *ClusterCA, nodeID, role string, status int, c
 			_ = json.NewEncoder(w).Encode(SandboxTokenSignResponse{Token: "avmst_" + nodeID, KeyID: 1<<30 | 3})
 		case PublicInternalActionLogMatchPath:
 			// Every call is found, at the event number of its place in the
-			// question.
+			// question, on a "route" that names the gateway.
 			var req ActionLogMatchRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			var out ActionLogMatchResponse
 			for i, q := range req.Calls {
-				out.Answers = append(out.Answers, ActionLogMatchAnswer{CallID: q.CallID + "@" + nodeID, State: ActionLogMatchFound, Seq: uint64(i + 1)})
+				out.Answers = append(out.Answers, ActionLogMatchAnswer{CallID: q.CallID, State: ActionLogMatchFound, Seq: uint64(i + 1), Route: nodeID})
 			}
 			_ = json.NewEncoder(w).Encode(out)
 		case PublicInternalIdentityTokenSignPath:

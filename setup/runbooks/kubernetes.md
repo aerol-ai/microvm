@@ -2336,6 +2336,32 @@ event shows. Its `instance` is the pod's address; the pod's log has the
 details. See
 [the runbook](action-log.md#command-unlogged-sandboxdactionlogcommandunlogged).
 
+## SandboxdActionLogCommandUnverified
+
+A worker or gateway pod ran a command from the cell that nothing could
+check against the action log. A warning, not a page. See
+[the runbook](action-log.md#command-unverified-sandboxdactionlogcommandunverified).
+
+## SandboxdActionLogCommandCheckStuck
+
+A worker or gateway pod has not checked a command from the cell for 2
+hours. No gateway pod answers for it. See
+[the runbook](action-log.md#command-check-stuck-sandboxdactionlogcommandcheckstuck).
+
+## SandboxdActionLogCommandNotRecorded
+
+A worker or gateway pod ran a command from the cell and could not write
+its record, so the command is never checked. See
+[the runbook](action-log.md#command-not-recorded-sandboxdactionlogcommandnotrecorded).
+
+## SandboxdActionLogIndexRestarted
+
+A gateway pod's index of action-log calls started again, because it
+could not read missed events back from the export. A pod replacement on
+`emptyDir` storage also starts the index again, but that is not counted
+here. See
+[the runbook](action-log.md#index-restarted-sandboxdactionlogindexrestarted).
+
 ## Data plane (BYOC) runbooks
 
 This part is for an install with `cluster.orchestrator.remote`: your

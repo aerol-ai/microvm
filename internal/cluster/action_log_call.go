@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // ActionLogCall is one admin call on a remote cell, as the API edge saw it
@@ -198,11 +199,61 @@ func ActionLogCallFromHeader(h http.Header) *ActionLogCall {
 	return &call
 }
 
-// NewActionLogCallID is a fresh call id.
+// NewActionLogCallID is a fresh call id: "call_", then the time the call
+// began as 12 hex digits of Unix milliseconds, then 24 random hex digits.
+//
+// The time is for the second record (internal/actionlogmatch). A rollout's
+// node steps name the call that last moved the rollout by hand, which can
+// be days old, and a gateway may say an event is missing only when its
+// index reaches back to the call. The id is the one thing that already
+// travels from the edge, through the rollout record and the command's
+// header, into the node's record, so the time rides in it and no record
+// or wire format changes. ActionLogCallTime reads it back.
 func NewActionLogCallID() string {
-	var b [12]byte
-	_, _ = rand.Read(b[:])
-	return "call_" + hex.EncodeToString(b[:])
+	return newActionLogCallIDAt(time.Now())
+}
+
+const (
+	actionLogCallIDPrefix = "call_"
+	// actionLogCallTimeHex is the time's part: 48 bits of milliseconds,
+	// enough until the year 10889.
+	actionLogCallTimeHex = 12
+	// actionLogCallRandomHex is the random part, 96 bits as before the
+	// time was added.
+	actionLogCallRandomHex = 24
+)
+
+func newActionLogCallIDAt(at time.Time) string {
+	var b [6 + actionLogCallRandomHex/2]byte
+	ms := uint64(max(at.UnixMilli(), 0))
+	for i := range 6 {
+		b[i] = byte(ms >> (8 * (5 - i)))
+	}
+	_, _ = rand.Read(b[6:])
+	return actionLogCallIDPrefix + hex.EncodeToString(b[:])
+}
+
+// ActionLogCallTime is when the call with id began, on the clock of the
+// edge that made it. ok is false for an id with no time: one made before
+// this build (24 hex digits only), or anything else. The cell makes every
+// id, so the time is the cell's word, like the rest of the id.
+func ActionLogCallTime(id string) (time.Time, bool) {
+	rest, ok := strings.CutPrefix(id, actionLogCallIDPrefix)
+	if !ok || len(rest) != actionLogCallTimeHex+actionLogCallRandomHex {
+		return time.Time{}, false
+	}
+	b, err := hex.DecodeString(rest)
+	if err != nil {
+		return time.Time{}, false
+	}
+	var ms int64
+	for _, c := range b[:6] {
+		ms = ms<<8 | int64(c)
+	}
+	if ms == 0 {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(ms), true
 }
 
 // The actor kinds of a join's call (withJoinActionLogCall).

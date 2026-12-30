@@ -33,7 +33,7 @@ func (s *Service) RecordCellCommand(r *http.Request, route string, fromServer bo
 	if !s.remoteDataNode() || s.store == nil {
 		return
 	}
-	actionlogmatch.NewRecorder(s.store, s.commandCallsStamped, s.warnActionLogMatch).Record(r, route, fromServer)
+	actionlogmatch.NewRecorder(s.store, s.commandCallsStamped, s.commandCallsTimed, s.warnActionLogMatch).Record(r, route, fromServer)
 }
 
 // commandCallsStamped reports whether every server of the cell sends the
@@ -41,6 +41,13 @@ func (s *Service) RecordCellCommand(r *http.Request, route string, fromServer bo
 func (s *Service) commandCallsStamped() bool {
 	a, ok := s.Cluster().(interface{ CommandCallsStamped() bool })
 	return ok && a.CommandCallsStamped()
+}
+
+// commandCallsTimed reports whether every server of the cell makes call
+// ids that carry their start time.
+func (s *Service) commandCallsTimed() bool {
+	a, ok := s.Cluster().(interface{ CommandCallsTimed() bool })
+	return ok && a.CommandCallsTimed()
 }
 
 func (s *Service) warnActionLogMatch(msg string, args ...any) {
@@ -58,21 +65,27 @@ func (s *Service) StartActionLogCommandCheck(ctx context.Context) {
 }
 
 // askActionLogMatch asks about calls: a gateway with an index answers
-// itself, any other node asks a gateway.
+// itself first, and asks the other gateways about what it cannot decide;
+// any other node asks the gateways.
 func (s *Service) askActionLogMatch(ctx context.Context, calls []cluster.ActionLogMatchQuery) ([]cluster.ActionLogMatchAnswer, error) {
+	var own []cluster.ActionLogMatchAnswer
 	if s.cfg.IsIngress() {
 		out, err := actionlogmatch.Answer(ctx, s.store, calls)
-		if !errors.Is(err, actionlogmatch.ErrNoIndex) {
-			return out, err
+		if err != nil && !errors.Is(err, actionlogmatch.ErrNoIndex) {
+			return nil, err
 		}
+		own = out
 	}
 	m, ok := s.Cluster().(interface {
-		MatchActionLogCalls(context.Context, []cluster.ActionLogMatchQuery) ([]cluster.ActionLogMatchAnswer, error)
+		MatchActionLogCallsAfter(context.Context, []cluster.ActionLogMatchQuery, []cluster.ActionLogMatchAnswer) ([]cluster.ActionLogMatchAnswer, error)
 	})
 	if !ok {
+		if own != nil {
+			return own, nil
+		}
 		return nil, ErrActionLogMatchOff
 	}
-	return m.MatchActionLogCalls(ctx, calls)
+	return m.MatchActionLogCallsAfter(ctx, calls, own)
 }
 
 // AnswerActionLogMatch is this gateway's answer to a node about calls

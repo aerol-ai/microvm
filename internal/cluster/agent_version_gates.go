@@ -85,7 +85,7 @@ type agentGate struct {
 	allowed      func(*Agent) bool
 }
 
-// agentVersionGates are every agent-side gate: the six that read the
+// agentVersionGates are every agent-side gate: the seven that read the
 // control plane and the nine that read the whole cluster. The gate expvar
 // reports each one, and the remote-mode tests run each one;
 // TestAgentVersionGatesListEveryGate fails when an Agent method names a
@@ -97,6 +97,7 @@ var agentVersionGates = []agentGate{
 	{"deleteProofReadServed", deleteProofAwaitFSMOpsVersion, true, (*Agent).deleteProofReadServed},
 	{"reservationOwnerFenceReplicated", reservationOwnerFenceFSMOpsVersion, true, (*Agent).reservationOwnerFenceReplicated},
 	{"CommandCallsStamped", actionLogCommandCallFSMOpsVersion, true, (*Agent).CommandCallsStamped},
+	{"CommandCallsTimed", actionLogTimedCallFSMOpsVersion, true, (*Agent).CommandCallsTimed},
 	{"AuditCallerWritesAllowed", auditCallerFSMOpsVersion, false, (*Agent).AuditCallerWritesAllowed},
 	{"deletedLifecycleFenceReplicated", deletedLifecycleFenceFSMOpsVersion, false, (*Agent).deletedLifecycleFenceReplicated},
 	{"DestroyAtAllowed", destroyAtFSMOpsVersion, false, (*Agent).DestroyAtAllowed},

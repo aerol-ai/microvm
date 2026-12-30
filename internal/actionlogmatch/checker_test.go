@@ -26,7 +26,7 @@ type fakeCheckStore struct {
 	prunes     []time.Time
 }
 
-func (f *fakeCheckStore) PendingCellCommands(_ context.Context, by time.Time, limit int) ([]store.CellCommandRecord, error) {
+func (f *fakeCheckStore) PendingCellCommands(_ context.Context, by time.Time, after int64, limit int) ([]store.CellCommandRecord, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.pendingErr != nil {
@@ -34,7 +34,7 @@ func (f *fakeCheckStore) PendingCellCommands(_ context.Context, by time.Time, li
 	}
 	var out []store.CellCommandRecord
 	for _, r := range f.recs {
-		if r.State == store.CellCommandPending && !r.ReceivedAt.After(by) && len(out) < limit {
+		if r.State == store.CellCommandPending && r.ID > after && !r.ReceivedAt.After(by) && len(out) < limit {
 			out = append(out, r)
 		}
 	}
@@ -56,16 +56,19 @@ func (f *fakeCheckStore) DecideCellCommand(_ context.Context, id int64, state st
 	return false, nil
 }
 
-func (f *fakeCheckStore) PendingCellCommandCount(context.Context) (int, error) {
+func (f *fakeCheckStore) PendingCellCommandStats(context.Context) (int, time.Time, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	n := 0
+	n, oldest := 0, time.Time{}
 	for _, r := range f.recs {
 		if r.State == store.CellCommandPending {
 			n++
+			if oldest.IsZero() || r.ReceivedAt.Before(oldest) {
+				oldest = r.ReceivedAt
+			}
 		}
 	}
-	return n, f.countErr
+	return n, oldest, f.countErr
 }
 
 func (f *fakeCheckStore) PruneCellCommands(_ context.Context, cutoff time.Time) (int64, error) {
@@ -154,6 +157,16 @@ func TestCheckerPass(t *testing.T) {
 	if !strings.Contains(logs.String(), "its action log does not show") || pendingGauge.Value() != 2 {
 		t.Fatalf("logs %q, pending %d", logs.String(), pendingGauge.Value())
 	}
+	// The oldest pending record is call-later, an hour old.
+	if got := oldestPendingSeconds.Value(); got != int64(time.Hour/time.Second) {
+		t.Fatalf("oldest pending %d s, want an hour", got)
+	}
+	if n := strings.Count(logs.String(), "nothing can check a command"); n != 2 {
+		t.Fatalf("%d unverified records logged, want 2: %q", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), `why="`+whyNoCall+`"`) || !strings.Contains(logs.String(), `why="`+whyOtherRoute+`"`) || !strings.Contains(logs.String(), `why="`+whyNoEvent+`"`) {
+		t.Fatalf("an unlogged record's log line does not say why: %q", logs.String())
+	}
 	if !strings.Contains(logs.String(), `event_route="POST /v1/cluster/unplaced/keep" event_seq=12`) {
 		t.Fatalf("the call of another kind is not named in the log: %q", logs.String())
 	}
@@ -237,11 +250,112 @@ func TestCheckerStoreFailures(t *testing.T) {
 			}
 		}
 	}
-	// A count that fails leaves the gauge as it was.
+	// A count that fails leaves the gauges as they were; with no record
+	// pending, the oldest one's age is 0.
 	st := &fakeCheckStore{countErr: errors.New("count")}
 	pendingGauge.Set(42)
-	if err := newTestChecker(st, answers(&asked), &logs).Pass(context.Background()); err != nil || pendingGauge.Value() != 42 {
-		t.Fatalf("count error: %v, gauge %d", err, pendingGauge.Value())
+	oldestPendingSeconds.Set(42)
+	if err := newTestChecker(st, answers(&asked), &logs).Pass(context.Background()); err != nil || pendingGauge.Value() != 42 || oldestPendingSeconds.Value() != 42 {
+		t.Fatalf("count error: %v, gauges %d %d", err, pendingGauge.Value(), oldestPendingSeconds.Value())
+	}
+	st.countErr = nil
+	if err := newTestChecker(st, answers(&asked), &logs).Pass(context.Background()); err != nil || pendingGauge.Value() != 0 || oldestPendingSeconds.Value() != 0 {
+		t.Fatalf("nothing pending: %v, gauges %d %d", err, pendingGauge.Value(), oldestPendingSeconds.Value())
+	}
+}
+
+// The node checks what the cell sent against itself before it asks a
+// gateway: a rollout step whose call names no start time is unlogged once
+// the record says every server makes timed calls; a call that began more
+// than Slack after the command came, or more than MaxCallAge before it, is
+// unlogged. An uncovered answer from every gateway is unverified, unless
+// the oldest of their indexes started (restarts not counted) Slack or
+// more before the call began: every gateway lost it, which pages.
+func TestCheckerChecksTheCallsTime(t *testing.T) {
+	now := t0
+	type rec struct {
+		name, call, route string
+		expectTimed       bool
+		// answer is the gateways' merged answer, with its index start.
+		answer string
+		start  time.Time
+		want   string
+		why    string
+	}
+	step, move := rolloutStepRoute, moveRoute
+	recv := now.Add(-time.Hour)
+	began := recv.Add(-10 * 24 * time.Hour)
+	unk, unc := cluster.ActionLogMatchUnknown, cluster.ActionLogMatchUncovered
+	rows := []rec{
+		{"an untimed step, every server timed", "call-x", step, true, unk, time.Time{}, store.CellCommandUnlogged, whyUntimedStep},
+		{"an untimed step, a server not timed yet", "call-x", step, false, unk, time.Time{}, store.CellCommandPending, ""},
+		{"an untimed move, every server timed", "call-x", move, true, unk, time.Time{}, store.CellCommandPending, ""},
+		{"a call that began after the command", timedID(recv.Add(Slack + time.Millisecond)), move, true, unk, time.Time{}, store.CellCommandUnlogged, whyCallLater},
+		{"a call that began just inside Slack after it", timedID(recv.Add(Slack)), move, true, unk, time.Time{}, store.CellCommandPending, ""},
+		{"a call older than MaxCallAge", timedID(recv.Add(-MaxCallAge - time.Millisecond)), step, true, unk, time.Time{}, store.CellCommandUnlogged, whyCallTooOld},
+		{"a call MaxCallAge old", timedID(recv.Add(-MaxCallAge)), step, true, unk, time.Time{}, store.CellCommandPending, ""},
+		{"uncovered, the index started after the call", timedID(began), step, true, unc, began.Add(-Slack + time.Millisecond), store.CellCommandUnverified, ""},
+		{"uncovered, the index started Slack before the call", timedID(began), step, true, unc, began.Add(-Slack), store.CellCommandUnlogged, whyLostByAll},
+		{"uncovered, the index started well before the call", timedID(began), step, true, unc, began.Add(-30 * 24 * time.Hour), store.CellCommandUnlogged, whyLostByAll},
+		{"uncovered, no start given", timedID(began), step, true, unc, time.Time{}, store.CellCommandUnverified, ""},
+		{"uncovered, an untimed step", "call-x", step, false, unc, began.Add(-30 * 24 * time.Hour), store.CellCommandUnverified, ""},
+		{"uncovered, an untimed move whose hour the index held", "call-x", move, false, unc, recv.Add(-callLookback), store.CellCommandUnlogged, whyLostByAll},
+		{"uncovered, an untimed move's hour not held", "call-x", move, false, unc, recv.Add(-callLookback + time.Millisecond), store.CellCommandUnverified, ""},
+	}
+	for _, r := range rows {
+		st := &fakeCheckStore{recs: []store.CellCommandRecord{{ID: 1, CallID: r.call, Route: r.route, ReceivedAt: recv,
+			ExpectCall: true, ExpectTimedCall: r.expectTimed, State: store.CellCommandPending}}}
+		asked := 0
+		var logs bytes.Buffer
+		c := newTestChecker(st, func(_ context.Context, q []cluster.ActionLogMatchQuery) ([]cluster.ActionLogMatchAnswer, error) {
+			asked++
+			a := cluster.ActionLogMatchAnswer{CallID: q[0].CallID, State: r.answer}
+			if !r.start.IsZero() {
+				a.IndexStartUnixMilli = r.start.UnixMilli()
+			}
+			return []cluster.ActionLogMatchAnswer{a}, nil
+		}, &logs)
+		if err := c.Pass(context.Background()); err != nil {
+			t.Fatalf("%s: %v", r.name, err)
+		}
+		if got := st.states()[0]; got != r.want {
+			t.Errorf("%s: %s, want %s", r.name, got, r.want)
+		}
+		if r.why != "" && !strings.Contains(logs.String(), `why="`+r.why+`"`) {
+			t.Errorf("%s: the log does not say why: %q", r.name, logs.String())
+		}
+		// A record the node decides itself is not asked about.
+		if prechecked := r.why != "" && r.why != whyLostByAll; prechecked != (asked == 0) {
+			t.Errorf("%s: asked %d times", r.name, asked)
+		}
+	}
+}
+
+// The checker reads its records a page after the last one it read, so the
+// records no gateway can answer for yet never hold back newer ones: with
+// a full page of unknowns ahead of it, a newer record is asked about on
+// the next pass, and the pass after starts from the first again. (The
+// review's probe kept the newer one pending for a day.)
+func TestCheckerPagesPastUnknowns(t *testing.T) {
+	st := &fakeCheckStore{}
+	for range cluster.ActionLogMatchMax {
+		st.add("call-later", time.Hour, true)
+	}
+	st.add("call-missing", time.Hour-time.Minute, true)
+	var asked [][]cluster.ActionLogMatchQuery
+	var logs bytes.Buffer
+	c := newTestChecker(st, answers(&asked), &logs)
+	for range 3 {
+		if err := c.Pass(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := st.states()[cluster.ActionLogMatchMax]; got != store.CellCommandUnlogged {
+		t.Fatalf("the newer record is %s after three passes", got)
+	}
+	if len(asked) != 3 || len(asked[0]) != cluster.ActionLogMatchMax || len(asked[1]) != 1 || asked[1][0].CallID != "call-missing" ||
+		len(asked[2]) != cluster.ActionLogMatchMax || asked[2][0].CallID != "call-later" {
+		t.Fatalf("pages asked: %d, sizes %d %d %d", len(asked), len(asked[0]), len(asked[1]), len(asked[2]))
 	}
 }
 

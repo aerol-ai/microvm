@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/routetable"
@@ -75,15 +77,27 @@ func (f *fakeIndexReader) ActionLogIndexStateNow(context.Context) (store.ActionL
 	return f.state, f.ok, f.stateErr
 }
 
+// timedID is a call id whose call began at began, as the edge makes it
+// (cluster.NewActionLogCallID).
+func timedID(began time.Time) string {
+	return fmt.Sprintf("call_%012x%024x", began.UnixMilli(), 0xabc)
+}
+
 // A gateway says found for a call its index holds on a route that makes
 // the command, and missing for one it holds on any other route, at once.
-// With no event, it says missing only when its index reaches back past the
-// command's lookback and it read the cell to its end Slack after the
-// command. A rollout's step looks back 7 days, every other command an
-// hour. Anything else is unknown.
+// With no event, it says unknown until it read the cell to its end Slack
+// after the command. Then it says missing when its index reaches back
+// Slack before the call began (the time in its id), and uncovered when it
+// does not, with its index's start. An id with no time (one from before
+// the time was in it) reaches back an hour before the command, and a
+// rollout step's not at all: its call can be days old.
 func TestAnswer(t *testing.T) {
 	ctx := context.Background()
 	rollout := rolloutStepRoute
+	began := t0.Add(-10 * 24 * time.Hour)
+	old := timedID(began)
+	recent := timedID(t0.Add(-time.Second))
+	start := t0.Add(-30 * 24 * time.Hour)
 	cases := []struct {
 		name            string
 		covered, caught time.Duration
@@ -99,12 +113,22 @@ func TestAnswer(t *testing.T) {
 		{"a rollout step under an evacuate's call", 0, 0, "call-a", rollout, cluster.ActionLogMatchMissing, 7, evacuateRoute},
 		{"a move under a resume's call", 0, 0, "call-r", moveRoute, cluster.ActionLogMatchMissing, 9, "POST /v1/cluster/upgrade/resume"},
 		{"a command route with no makers", 0, 0, "call-a", "POST /v1/cluster/nodes/{id}/other", cluster.ActionLogMatchMissing, 7, evacuateRoute},
+
+		// A timed call: the index must reach back Slack before it began.
+		{"a rollout step's old call, missing", began.Sub(t0) - Slack, 3 * time.Minute, old, rollout, cluster.ActionLogMatchMissing, 0, ""},
+		{"coverage from inside Slack before the call", began.Sub(t0) - time.Millisecond, 3 * time.Minute, old, rollout, cluster.ActionLogMatchUncovered, 0, ""},
+		{"coverage from after the call began", -2 * time.Hour, 3 * time.Minute, old, rollout, cluster.ActionLogMatchUncovered, 0, ""},
+		{"a move's own call, missing", -Slack - time.Second, 3 * time.Minute, recent, moveRoute, cluster.ActionLogMatchMissing, 0, ""},
+		{"a move's own call, coverage too late", -Slack, 3 * time.Minute, recent, moveRoute, cluster.ActionLogMatchUncovered, 0, ""},
+		{"read past the command, not Slack past", -2 * time.Hour, time.Minute, recent, moveRoute, cluster.ActionLogMatchUnknown, 0, ""},
+		{"read just short of Slack past", -2 * time.Hour, Slack - time.Millisecond, recent, moveRoute, cluster.ActionLogMatchUnknown, 0, ""},
+
+		// An id with no time.
 		{"missing", -2 * time.Hour, 3 * time.Minute, "call-x", moveRoute, cluster.ActionLogMatchMissing, 0, ""},
 		{"missing at the edges", -time.Hour, Slack, "call-x", moveRoute, cluster.ActionLogMatchMissing, 0, ""},
-		{"coverage too late", -59 * time.Minute, 3 * time.Minute, "call-x", moveRoute, cluster.ActionLogMatchUnknown, 0, ""},
+		{"coverage too late", -59 * time.Minute, 3 * time.Minute, "call-x", moveRoute, cluster.ActionLogMatchUncovered, 0, ""},
 		{"not read far enough", -2 * time.Hour, Slack - time.Millisecond, "call-x", moveRoute, cluster.ActionLogMatchUnknown, 0, ""},
-		{"a rollout step looks back a week", -2 * time.Hour, 3 * time.Minute, "call-x", rollout, cluster.ActionLogMatchUnknown, 0, ""},
-		{"a rollout step's week", -8 * 24 * time.Hour, 3 * time.Minute, "call-x", rollout, cluster.ActionLogMatchMissing, 0, ""},
+		{"a rollout step is never missing", -300 * 24 * time.Hour, 3 * time.Minute, "call-x", rollout, cluster.ActionLogMatchUncovered, 0, ""},
 		{"no call", -8 * 24 * time.Hour, 3 * time.Minute, "", moveRoute, cluster.ActionLogMatchUnknown, 0, ""},
 	}
 	for _, c := range cases {
@@ -112,10 +136,14 @@ func TestAnswer(t *testing.T) {
 			"call-a": {CallID: "call-a", Route: evacuateRoute, Seq: 7},
 			"call-k": {CallID: "call-k", Route: "POST /v1/cluster/unplaced/keep", Seq: 8},
 			"call-r": {CallID: "call-r", Route: "POST /v1/cluster/upgrade/resume", Seq: 9},
-		}, state: store.ActionLogIndexState{Cell: "cell-a", CoveredSince: t0.Add(c.covered), CaughtUpAt: t0.Add(c.caught)}}
+		}, state: store.ActionLogIndexState{Cell: "cell-a", CoveredSince: t0.Add(c.covered), CaughtUpAt: t0.Add(c.caught), StartedAt: start}}
 		got, err := Answer(ctx, idx, []cluster.ActionLogMatchQuery{{CallID: c.call, Route: c.route, ReceivedUnixMilli: t0.UnixMilli()}})
 		if err != nil || len(got) != 1 || got[0].State != c.want || got[0].Seq != c.seq || got[0].CallID != c.call || got[0].Route != c.eventRoute {
 			t.Errorf("%s: %+v, %v", c.name, got, err)
+			continue
+		}
+		if wantStart := c.want == cluster.ActionLogMatchUncovered; (got[0].IndexStartUnixMilli == start.UnixMilli()) != wantStart {
+			t.Errorf("%s: index start %d on a %s answer", c.name, got[0].IndexStartUnixMilli, got[0].State)
 		}
 		if c.call == "" && len(idx.asked) != 0 {
 			t.Errorf("%s: the index was asked about %v", c.name, idx.asked)
@@ -139,9 +167,15 @@ type fakeRecordStore struct {
 	err  error
 }
 
-func (f *fakeRecordStore) RecordCellCommand(_ context.Context, r store.CellCommandRecord) (int64, error) {
+func (f *fakeRecordStore) RecordCellCommand(ctx context.Context, r store.CellCommandRecord) (int64, error) {
 	if f.err != nil {
 		return 0, f.err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return 0, errors.New("the record's write has no deadline")
 	}
 	f.recs = append(f.recs, r)
 	return int64(len(f.recs)), nil
@@ -162,9 +196,9 @@ func callHeader(t *testing.T, id string) string {
 // not taken, and a store that fails is counted, never refused to the cell.
 func TestRecorder(t *testing.T) {
 	st := &fakeRecordStore{}
-	expect := true
+	expect, expectTimed := true, false
 	var warned []string
-	rc := NewRecorder(st, func() bool { return expect }, func(msg string, _ ...any) { warned = append(warned, msg) })
+	rc := NewRecorder(st, func() bool { return expect }, func() bool { return expectTimed }, func(msg string, _ ...any) { warned = append(warned, msg) })
 	rc.now = func() time.Time { return t0 }
 	req := func(method, call string) *http.Request {
 		r := httptest.NewRequest(method, "/v1/cluster/nodes/w-1/move", nil)
@@ -215,11 +249,45 @@ func TestRecorder(t *testing.T) {
 		t.Fatalf("a garbled call %+v", r)
 	}
 
+	// Whether every server makes timed calls is kept with the record.
+	if st.recs[0].ExpectTimedCall {
+		t.Fatalf("a record from before the timed calls expects them: %+v", st.recs[0])
+	}
+	expectTimed = true
+	rc.Record(req(http.MethodPost, callHeader(t, "call-t")), rolloutStepRoute, true)
+	expectTimed = false
+	if r := st.recs[len(st.recs)-1]; !r.ExpectTimedCall || r.CallID != "call-t" {
+		t.Fatalf("a record once every server makes timed calls: %+v", r)
+	}
+
+	// A long path is cut on a rune's start; the request's own end does not
+	// undo the record (it is written apart, with a deadline of its own).
+	// The odd "x" puts each two-byte rune at an odd offset, so the bound
+	// falls inside one.
+	long2 := httptest.NewRequest(http.MethodPost, "/v1/cluster/nodes/x"+strings.Repeat("%C3%A9", 400)+"/move", nil)
+	ctx, cancel := context.WithCancel(long2.Context())
+	cancel()
+	rc.Record(long2.WithContext(ctx), moveRoute, true)
+	if r := st.recs[len(st.recs)-1]; len(r.Target) != maxTargetLen-1 || !utf8.ValidString(r.Target) {
+		t.Fatalf("a long path kept as %d bytes, valid %v", len(r.Target), utf8.ValidString(r.Target))
+	}
+	if clip("short", 10) != "short" {
+		t.Fatal("a short path was cut")
+	}
+
 	st.err = errors.New("disk full")
 	failures := recordFailuresTotal.Value()
 	rc.Record(req(http.MethodPost, callHeader(t, "call-2")), moveRoute, true)
 	if recordFailuresTotal.Value()-failures != 1 || len(warned) != 1 {
 		t.Fatalf("a failed record: %d failures, warnings %v", recordFailuresTotal.Value()-failures, warned)
+	}
+	// A node that holds the most records it keeps drops the record, and
+	// counts the drop apart from a failure.
+	st.err = store.ErrCellCommandRecordsFull
+	dropped, failures := droppedTotal.Value(), recordFailuresTotal.Value()
+	rc.Record(req(http.MethodPost, callHeader(t, "call-3")), moveRoute, true)
+	if droppedTotal.Value()-dropped != 1 || recordFailuresTotal.Value() != failures || len(warned) != 2 {
+		t.Fatalf("a dropped record: %d drops, %d failures, warnings %v", droppedTotal.Value()-dropped, recordFailuresTotal.Value()-failures, warned)
 	}
 	var none *Recorder
 	none.Record(req(http.MethodPost, ""), moveRoute, true)

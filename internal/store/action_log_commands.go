@@ -44,7 +44,11 @@ type CellCommandRecord struct {
 	// ExpectCall: every server of the cell sent calls when it came, so a
 	// command with no call is a gap, not an older cell.
 	ExpectCall bool
-	State      string
+	// ExpectTimedCall: every server of the cell made call ids with their
+	// start time when it came, so a rollout step whose call has none is
+	// made up, not an older edge's.
+	ExpectTimedCall bool
+	State           string
 	// Seq is the matching event's number, once matched.
 	Seq       uint64
 	DecidedAt time.Time
@@ -69,7 +73,20 @@ type ActionLogIndexState struct {
 	// CaughtUpAt: the start of the last pass that read the cell to its end.
 	// An event appended before it is in the index.
 	CaughtUpAt time.Time
+	// StartedAt is CoveredSince with no restart counted: the first pass's
+	// start, raised only by a change of cell and by the prune. An event
+	// appended after it and before CoveredSince was lost to a restart.
+	StartedAt time.Time
 }
+
+// MaxCellCommandRecords bounds a node's command records. A changed cell
+// could send commands without end to fill the node's disk; past the bound
+// a command still runs, and its record is dropped and counted. Unlogged
+// records are never pruned (they are the evidence), so they count too.
+const MaxCellCommandRecords = 100_000
+
+// ErrCellCommandRecordsFull is a record refused at MaxCellCommandRecords.
+var ErrCellCommandRecordsFull = errors.New("record cell command: the node holds the most records it keeps")
 
 func createActionLogCommandTables(ctx context.Context, tx *sql.Tx) error {
 	for _, stmt := range []string{
@@ -80,6 +97,7 @@ func createActionLogCommandTables(ctx context.Context, tx *sql.Tx) error {
 			target TEXT NOT NULL DEFAULT '',
 			received_at INTEGER NOT NULL,
 			expect_call INTEGER NOT NULL DEFAULT 0,
+			expect_timed_call INTEGER NOT NULL DEFAULT 0,
 			state TEXT NOT NULL DEFAULT 'pending',
 			seq INTEGER NOT NULL DEFAULT 0,
 			decided_at INTEGER NOT NULL DEFAULT 0
@@ -99,7 +117,8 @@ func createActionLogCommandTables(ctx context.Context, tx *sql.Tx) error {
 			singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
 			cell TEXT NOT NULL,
 			covered_since INTEGER NOT NULL,
-			caught_up_at INTEGER NOT NULL DEFAULT 0
+			caught_up_at INTEGER NOT NULL DEFAULT 0,
+			started_at INTEGER NOT NULL DEFAULT 0
 		);`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
@@ -109,24 +128,40 @@ func createActionLogCommandTables(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// RecordCellCommand keeps r as pending and returns its id.
+// RecordCellCommand keeps r as pending and returns its id. At
+// MaxCellCommandRecords it keeps nothing: ErrCellCommandRecordsFull. The
+// count and the insert are one statement on the one writer, so two
+// records at once cannot both take the last place.
 func (s *Store) RecordCellCommand(ctx context.Context, r CellCommandRecord) (int64, error) {
 	if strings.TrimSpace(r.Route) == "" || r.ReceivedAt.IsZero() {
 		return 0, errors.New("record cell command: route and time are required")
 	}
-	res, err := s.db.ExecContext(ctx, `INSERT INTO cell_command_records (call_id, route, target, received_at, expect_call) VALUES (?, ?, ?, ?, ?)`,
-		r.CallID, r.Route, r.Target, r.ReceivedAt.UnixMilli(), boolToInt(r.ExpectCall))
+	res, err := s.db.ExecContext(ctx, `INSERT INTO cell_command_records (call_id, route, target, received_at, expect_call, expect_timed_call)
+		SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(1) FROM cell_command_records) < ?`,
+		r.CallID, r.Route, r.Target, r.ReceivedAt.UnixMilli(), boolToInt(r.ExpectCall), boolToInt(r.ExpectTimedCall), cellCommandRecordsMax)
 	if err != nil {
 		return 0, fmt.Errorf("record cell command: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("record cell command: %w", err)
+	}
+	if n == 0 {
+		return 0, ErrCellCommandRecordsFull
 	}
 	return res.LastInsertId()
 }
 
+// cellCommandRecordsMax is MaxCellCommandRecords; a test lowers it.
+var cellCommandRecordsMax = MaxCellCommandRecords
+
 // PendingCellCommands is up to limit pending records received at or
-// before receivedBy, oldest first.
-func (s *Store) PendingCellCommands(ctx context.Context, receivedBy time.Time, limit int) ([]CellCommandRecord, error) {
-	rows, err := s.rdb.QueryContext(ctx, `SELECT id, call_id, route, target, received_at, expect_call, state, seq, decided_at
-		FROM cell_command_records WHERE state = 'pending' AND received_at <= ? ORDER BY id LIMIT ?`, receivedBy.UnixMilli(), limit)
+// before receivedBy whose id is above afterID, in id order (oldest first).
+// A checker that pages with afterID reaches every record, so the records
+// a gateway cannot answer for yet never hold back the ones after them.
+func (s *Store) PendingCellCommands(ctx context.Context, receivedBy time.Time, afterID int64, limit int) ([]CellCommandRecord, error) {
+	rows, err := s.rdb.QueryContext(ctx, `SELECT id, call_id, route, target, received_at, expect_call, expect_timed_call, state, seq, decided_at
+		FROM cell_command_records WHERE state = 'pending' AND id > ? AND received_at <= ? ORDER BY id LIMIT ?`, afterID, receivedBy.UnixMilli(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("pending cell commands: %w", err)
 	}
@@ -135,11 +170,11 @@ func (s *Store) PendingCellCommands(ctx context.Context, receivedBy time.Time, l
 	for rows.Next() {
 		var r CellCommandRecord
 		var received, decided int64
-		var expect int
-		if err := rows.Scan(&r.ID, &r.CallID, &r.Route, &r.Target, &received, &expect, &r.State, &r.Seq, &decided); err != nil {
+		var expect, expectTimed int
+		if err := rows.Scan(&r.ID, &r.CallID, &r.Route, &r.Target, &received, &expect, &expectTimed, &r.State, &r.Seq, &decided); err != nil {
 			return nil, fmt.Errorf("pending cell commands: %w", err)
 		}
-		r.ReceivedAt, r.ExpectCall = time.UnixMilli(received), expect != 0
+		r.ReceivedAt, r.ExpectCall, r.ExpectTimedCall = time.UnixMilli(received), expect != 0, expectTimed != 0
 		if decided != 0 {
 			r.DecidedAt = time.UnixMilli(decided)
 		}
@@ -165,13 +200,18 @@ func (s *Store) DecideCellCommand(ctx context.Context, id int64, state string, s
 	return n == 1, err
 }
 
-// PendingCellCommandCount is how many records are still pending.
-func (s *Store) PendingCellCommandCount(ctx context.Context) (int, error) {
+// PendingCellCommandStats is how many records are still pending, and when
+// the oldest of them came (zero with none).
+func (s *Store) PendingCellCommandStats(ctx context.Context) (int, time.Time, error) {
 	var n int
-	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1) FROM cell_command_records WHERE state = 'pending'`).Scan(&n); err != nil {
-		return 0, fmt.Errorf("count pending cell commands: %w", err)
+	var oldest sql.NullInt64
+	if err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(1), MIN(received_at) FROM cell_command_records WHERE state = 'pending'`).Scan(&n, &oldest); err != nil {
+		return 0, time.Time{}, fmt.Errorf("count pending cell commands: %w", err)
 	}
-	return n, nil
+	if !oldest.Valid {
+		return n, time.Time{}, nil
+	}
+	return n, time.UnixMilli(oldest.Int64), nil
 }
 
 // PruneCellCommands deletes the matched and unverified records decided
@@ -228,10 +268,10 @@ func (s *Store) IndexActionLogCalls(ctx context.Context, p ActionLogIndexPass) e
 	err = tx.QueryRowContext(ctx, `SELECT cell FROM action_log_index_state WHERE singleton = 1`).Scan(&cell)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
-		_, err = tx.ExecContext(ctx, `INSERT INTO action_log_index_state (singleton, cell, covered_since) VALUES (1, ?, ?)`, p.Cell, started)
+		_, err = tx.ExecContext(ctx, `INSERT INTO action_log_index_state (singleton, cell, covered_since, started_at) VALUES (1, ?, ?, ?)`, p.Cell, started, started)
 	case err != nil:
 	case cell != p.Cell:
-		_, err = tx.ExecContext(ctx, `UPDATE action_log_index_state SET cell = ?, covered_since = MAX(covered_since, ?), caught_up_at = 0 WHERE singleton = 1`, p.Cell, started)
+		_, err = tx.ExecContext(ctx, `UPDATE action_log_index_state SET cell = ?, covered_since = MAX(covered_since, ?), started_at = MAX(covered_since, ?), caught_up_at = 0 WHERE singleton = 1`, p.Cell, started, started)
 	case p.Restart:
 		_, err = tx.ExecContext(ctx, `UPDATE action_log_index_state SET covered_since = MAX(covered_since, ?) WHERE singleton = 1`, started)
 	}
@@ -267,16 +307,16 @@ func (s *Store) ActionLogCallsIndexed(ctx context.Context, callIDs []string) (ma
 // ActionLogIndexStateNow is the index's reach; false before the first
 // pass indexed anything.
 func (s *Store) ActionLogIndexStateNow(ctx context.Context) (ActionLogIndexState, bool, error) {
-	var covered, caught int64
+	var covered, caught, started int64
 	var cell string
-	err := s.rdb.QueryRowContext(ctx, `SELECT cell, covered_since, caught_up_at FROM action_log_index_state WHERE singleton = 1`).Scan(&cell, &covered, &caught)
+	err := s.rdb.QueryRowContext(ctx, `SELECT cell, covered_since, caught_up_at, started_at FROM action_log_index_state WHERE singleton = 1`).Scan(&cell, &covered, &caught, &started)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ActionLogIndexState{}, false, nil
 	}
 	if err != nil {
 		return ActionLogIndexState{}, false, fmt.Errorf("read action-log index state: %w", err)
 	}
-	st := ActionLogIndexState{Cell: cell, CoveredSince: time.UnixMilli(covered)}
+	st := ActionLogIndexState{Cell: cell, CoveredSince: time.UnixMilli(covered), StartedAt: time.UnixMilli(started)}
 	if caught != 0 {
 		st.CaughtUpAt = time.UnixMilli(caught)
 	}
@@ -296,7 +336,8 @@ func (s *Store) PruneActionLogCallIndex(ctx context.Context, cutoff time.Time) (
 	if err != nil {
 		return 0, fmt.Errorf("prune action-log call index: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE action_log_index_state SET covered_since = MAX(covered_since, ?) WHERE singleton = 1`, cutoff.UnixMilli()); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE action_log_index_state SET covered_since = MAX(covered_since, ?), started_at = MAX(started_at, ?) WHERE singleton = 1`,
+		cutoff.UnixMilli(), cutoff.UnixMilli()); err != nil {
 		return 0, fmt.Errorf("prune action-log call index: state: %w", err)
 	}
 	n, _ := res.RowsAffected()

@@ -19,17 +19,20 @@ import (
 var actionLogCellTotals = []string{"aerolvm_action_log_gap_total", "aerolvm_action_log_fork_total"}
 
 // actionLogGatewayCounters are a node's own counters: the gateway's, and
-// each node's count of the cell's commands no event shows (R2b). A node
-// can count its first one before its first scrape, so each rule that
-// pages on them keeps the first-sample clause.
+// each node's counts of the cell's commands (R2b): those no event shows,
+// those nothing could check, those it could not record, and its index's
+// restarts. A node can count its first one before its first scrape, so
+// each rule that reads them keeps one first-sample clause for each.
 var actionLogGatewayCounters = []string{
 	"aerolvm_action_log_export_forks_total", "aerolvm_action_log_export_chain_breaks_total",
 	"aerolvm_action_log_export_gap_events_total", "aerolvm_action_log_export_rewinds_total",
-	"aerolvm_action_log_commands_unlogged_total",
+	"aerolvm_action_log_commands_unlogged_total", "aerolvm_action_log_commands_unverified_total",
+	"aerolvm_action_log_command_record_failures_total", "aerolvm_action_log_command_records_dropped_total",
+	"aerolvm_action_log_index_jump_restarts_total",
 }
 
 // TestActionLogAlertRules lints the action-log group (BYOC Phase 4g, gap
-// rows R3 and R2b): the seven alerts exist with their severities, every rule is
+// rows R3 and R2b): the eleven alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it groups
 // by the cell (aerolvm_cluster) so one Prometheus keeps many cells apart,
 // it reads the cell's replicated totals against their max over a day and
@@ -69,8 +72,15 @@ func TestActionLogAlertRules(t *testing.T) {
 		"SandboxdActionLogChainBreak":    "critical",
 		"SandboxdActionLogExportRewound": "critical",
 		"SandboxdActionLogExportStalled": "warning",
-		// R2b: a command the cell ran on a node that no event shows.
-		"SandboxdActionLogCommandUnlogged": "critical",
+		// R2b: a command the cell ran on a node that no event shows, and
+		// the ways the check fails open (#2671's review): a command
+		// nothing could check, one unchecked for 2 hours, one not
+		// recorded, and a gateway's index that started again.
+		"SandboxdActionLogCommandUnlogged":    "critical",
+		"SandboxdActionLogCommandUnverified":  "warning",
+		"SandboxdActionLogCommandCheckStuck":  "warning",
+		"SandboxdActionLogCommandNotRecorded": "warning",
+		"SandboxdActionLogIndexRestarted":     "warning",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {
@@ -135,13 +145,18 @@ func TestActionLogAlertRules(t *testing.T) {
 					t.Errorf("%s does not compare %s with the last value above 0 each node reported", r.Alert, total)
 				}
 			}
+			counters := 0
 			for _, counter := range actionLogGatewayCounters {
 				if !strings.Contains(expr, counter) {
 					continue
 				}
-				if _, windows := firstSampleProblems(expr); windows != 1 || !strings.Contains(expr, "increase("+counter+"[") {
-					t.Errorf("%s pages on %s without both increase() and one first-sample clause", r.Alert, counter)
+				counters++
+				if !strings.Contains(expr, "increase("+counter+"[") || !strings.Contains(expr, "unless max_over_time("+counter+"[") {
+					t.Errorf("%s pages on %s without both increase() and its first-sample clause", r.Alert, counter)
 				}
+			}
+			if _, windows := firstSampleProblems(expr); counters > 0 && windows != counters {
+				t.Errorf("%s reads %d node counters with %d first-sample clauses; want one each", r.Alert, counters, windows)
 			}
 		}
 	}

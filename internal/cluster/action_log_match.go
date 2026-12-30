@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 )
@@ -31,9 +32,24 @@ const (
 	// event since well before the command, read the cell to its end after
 	// it, and no event carries the call.
 	ActionLogMatchMissing = "missing"
-	// ActionLogMatchUnknown: the gateway cannot tell yet, or at all.
+	// ActionLogMatchUnknown: the gateway has not read the cell far enough
+	// past the command yet.
 	ActionLogMatchUnknown = "unknown"
+	// ActionLogMatchUncovered: the gateway read the cell well past the
+	// command and no event carries the call, but its index does not reach
+	// back to the call (it started after it, or the call names no time),
+	// so it cannot say the event is missing. It never changes for this
+	// gateway. IndexStartUnixMilli says whether the index ever reached
+	// back that far.
+	ActionLogMatchUncovered = "uncovered"
 )
+
+// actionLogTimedCallFSMOpsVersion: every server's edge makes call ids that
+// carry the call's start time (NewActionLogCallID). A node that sees every
+// server at this version requires a timed id on each rollout step
+// (CommandCallsTimed). Nothing in the FSM changes at this version: like
+// actionLogCommandCallFSMOpsVersion, it says what a server's build sends.
+const actionLogTimedCallFSMOpsVersion = 55
 
 // ActionLogMatchQuery is one command a node asks about.
 type ActionLogMatchQuery struct {
@@ -57,6 +73,40 @@ type ActionLogMatchAnswer struct {
 	Seq    uint64 `json:"seq,omitempty"`
 	// Route is the route of the event that carries the call, when one does.
 	Route string `json:"event_route,omitempty"`
+	// IndexStartUnixMilli, on an uncovered answer, is when the gateway's
+	// index began, restarts not counted: its first pass, raised by a change
+	// of cell and by the prune. An index that began before the call and
+	// does not cover it now lost it to a restart.
+	IndexStartUnixMilli int64 `json:"index_start_unix_ms,omitempty"`
+}
+
+// ActionLogMatchDecided reports whether state is final for the call:
+// found or missing. Any other answer is asked of the next gateway.
+func ActionLogMatchDecided(state string) bool {
+	return state == ActionLogMatchFound || state == ActionLogMatchMissing
+}
+
+// mergeActionLogMatch is one call's answer from two gateways: a found or
+// missing wins, and the first one stays, so the order the gateways are
+// asked in never turns a decided answer over (a decided call is not asked
+// again); else unknown while either has not read far enough; else
+// uncovered, with the older index start.
+func mergeActionLogMatch(prev, next ActionLogMatchAnswer) ActionLogMatchAnswer {
+	switch {
+	case prev.State == "":
+		return next
+	case ActionLogMatchDecided(prev.State):
+		return prev
+	case ActionLogMatchDecided(next.State):
+		return next
+	case prev.State != ActionLogMatchUncovered || next.State != ActionLogMatchUncovered:
+		prev.State, prev.IndexStartUnixMilli = ActionLogMatchUnknown, 0
+		return prev
+	}
+	if next.IndexStartUnixMilli > 0 && (prev.IndexStartUnixMilli == 0 || next.IndexStartUnixMilli < prev.IndexStartUnixMilli) {
+		prev.IndexStartUnixMilli = next.IndexStartUnixMilli
+	}
+	return prev
 }
 
 // ActionLogMatchResponse is the gateway's answer, one entry per call in
@@ -73,16 +123,96 @@ func ActionLogEventCallID(id string) string { return clipText(id, maxActionLogLi
 // ErrActionLogMatchTooMany is a question over ActionLogMatchMax calls.
 var ErrActionLogMatchTooMany = errors.New("cluster: too many calls in one action-log match")
 
-// MatchActionLogCalls asks a gateway about calls (at most
-// ActionLogMatchMax). A gateway with no index answers 503 and the next one
-// is asked (doGatewayJSON).
+// MatchActionLogCalls asks the gateways about calls (at most
+// ActionLogMatchMax); see MatchActionLogCallsAfter.
 func (a *Agent) MatchActionLogCalls(ctx context.Context, calls []ActionLogMatchQuery) ([]ActionLogMatchAnswer, error) {
+	return a.MatchActionLogCallsAfter(ctx, calls, nil)
+}
+
+// MatchActionLogCallsAfter asks the gateways, one at a time, about the
+// calls no answer so far decides (ActionLogMatchDecided), and merges what
+// each says (mergeActionLogMatch). have is this node's own answer, when
+// it is a gateway itself, or nil. One gateway's index can start after a
+// call that another's still covers (a gateway replaced, or one coverage
+// restart), so an unknown or uncovered call is worth the next gateway's
+// look. A gateway that does not prove its role, cannot be reached, holds
+// no index (503) or runs a build with no match route (404) is passed
+// over. Once some gateway answered, a later one's failure keeps the
+// answers so far; with no answer at all, the first failure is returned.
+func (a *Agent) MatchActionLogCallsAfter(ctx context.Context, calls []ActionLogMatchQuery, have []ActionLogMatchAnswer) ([]ActionLogMatchAnswer, error) {
 	if len(calls) > ActionLogMatchMax {
 		return nil, ErrActionLogMatchTooMany
 	}
-	var out ActionLogMatchResponse
-	if err := a.doGatewayJSON(ctx, http.MethodPost, PublicInternalActionLogMatchPath, ActionLogMatchRequest{Calls: calls}, &out); err != nil {
+	if have != nil && len(have) != len(calls) {
+		return nil, errActionLogMatchMisfit
+	}
+	out := append([]ActionLogMatchAnswer(nil), have...)
+	if have == nil {
+		out = nil
+	}
+	members := a.gatewayMembers()
+	if len(members) == 0 && out == nil {
+		return nil, ErrNoGateway
+	}
+	var firstErr error
+	for _, m := range members {
+		var open []int
+		for i := range calls {
+			if out == nil || !ActionLogMatchDecided(out[i].State) {
+				open = append(open, i)
+			}
+		}
+		if len(open) == 0 {
+			break
+		}
+		ask := make([]ActionLogMatchQuery, len(open))
+		for j, i := range open {
+			ask[j] = calls[i]
+		}
+		got, err := a.matchActionLogCallsAt(ctx, m, ask)
+		if err != nil {
+			if firstErr == nil || errors.Is(firstErr, ErrPeerCertNotGateway) {
+				firstErr = err
+			}
+			if errors.Is(err, ErrPeerCertNotGateway) || isStatus(err, http.StatusServiceUnavailable) ||
+				isStatus(err, http.StatusNotFound) || neverReachedPeer(err) || out != nil {
+				continue
+			}
+			return nil, err
+		}
+		if out == nil {
+			out = make([]ActionLogMatchAnswer, len(calls))
+		}
+		for j, i := range open {
+			out[i] = mergeActionLogMatch(out[i], got[j])
+		}
+	}
+	if out == nil {
+		return nil, firstErr
+	}
+	return out, nil
+}
+
+var errActionLogMatchMisfit = errors.New("cluster: an action-log match answer does not fit its question")
+
+// matchActionLogCallsAt asks gateway m about calls, and refuses an answer
+// that is not one entry per call, in order.
+func (a *Agent) matchActionLogCallsAt(ctx context.Context, m Member, calls []ActionLogMatchQuery) ([]ActionLogMatchAnswer, error) {
+	body, err := json.Marshal(ActionLogMatchRequest{Calls: calls})
+	if err != nil {
 		return nil, err
+	}
+	var out ActionLogMatchResponse
+	if err := a.doGatewayMemberJSON(ctx, m, http.MethodPost, PublicInternalActionLogMatchPath, body, &out); err != nil {
+		return nil, err
+	}
+	if len(out.Answers) != len(calls) {
+		return nil, errActionLogMatchMisfit
+	}
+	for i := range calls {
+		if out.Answers[i].CallID != calls[i].CallID {
+			return nil, errActionLogMatchMisfit
+		}
 	}
 	return out.Answers, nil
 }
@@ -96,4 +226,15 @@ func (a *Agent) CommandCallsStamped() bool {
 		return false
 	}
 	return a.controlPlaneAtLeast(actionLogCommandCallFSMOpsVersion)
+}
+
+// CommandCallsTimed reports whether every server of the cell this node
+// reads makes call ids that carry their start time
+// (actionLogTimedCallFSMOpsVersion). A rollout step whose call has no time
+// is then one the cell made up, not an older edge's.
+func (a *Agent) CommandCallsTimed() bool {
+	if a == nil {
+		return false
+	}
+	return a.controlPlaneAtLeast(actionLogTimedCallFSMOpsVersion)
 }

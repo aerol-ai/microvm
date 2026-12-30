@@ -24,25 +24,32 @@ import (
 // action_log_match.go find these.
 var (
 	_ interface{ CommandCallsStamped() bool } = (*cluster.Agent)(nil)
+	_ interface{ CommandCallsTimed() bool }   = (*cluster.Agent)(nil)
 	_ interface {
-		MatchActionLogCalls(context.Context, []cluster.ActionLogMatchQuery) ([]cluster.ActionLogMatchAnswer, error)
+		MatchActionLogCallsAfter(context.Context, []cluster.ActionLogMatchQuery, []cluster.ActionLogMatchAnswer) ([]cluster.ActionLogMatchAnswer, error)
 	} = (*cluster.Agent)(nil)
 )
 
 // matchView is a remote node's cluster: whether the cell stamps its
-// commands, and a gateway's answer.
+// commands and times their calls, and the other gateways' answer: found
+// at 99 for each call this node's own answer left open.
 type matchView struct {
 	*cluster.Noop
-	stamped bool
-	asked   *[]cluster.ActionLogMatchQuery
+	stamped, timed bool
+	asked          *[]cluster.ActionLogMatchQuery
 }
 
 func (v matchView) CommandCallsStamped() bool { return v.stamped }
+func (v matchView) CommandCallsTimed() bool   { return v.timed }
 
-func (v matchView) MatchActionLogCalls(_ context.Context, calls []cluster.ActionLogMatchQuery) ([]cluster.ActionLogMatchAnswer, error) {
-	*v.asked = append(*v.asked, calls...)
+func (v matchView) MatchActionLogCallsAfter(_ context.Context, calls []cluster.ActionLogMatchQuery, have []cluster.ActionLogMatchAnswer) ([]cluster.ActionLogMatchAnswer, error) {
 	out := make([]cluster.ActionLogMatchAnswer, len(calls))
 	for i, q := range calls {
+		if have != nil && cluster.ActionLogMatchDecided(have[i].State) {
+			out[i] = have[i]
+			continue
+		}
+		*v.asked = append(*v.asked, q)
 		out[i] = cluster.ActionLogMatchAnswer{CallID: q.CallID, State: cluster.ActionLogMatchFound, Seq: 99}
 	}
 	return out, nil
@@ -80,23 +87,23 @@ func cellCommand(t *testing.T, call string) *http.Request {
 }
 
 // Only a remote cell's node records the cell's commands, with whether the
-// cell stamps them.
+// cell stamps them and times their calls.
 func TestRecordCellCommand(t *testing.T) {
 	var asked []cluster.ActionLogMatchQuery
-	view := matchView{Noop: cluster.NewNoop("w-1", "http://w-1", ""), stamped: true, asked: &asked}
+	view := matchView{Noop: cluster.NewNoop("w-1", "http://w-1", ""), stamped: true, timed: true, asked: &asked}
 	ctx := context.Background()
 	t0 := time.Now().Add(time.Hour)
 
 	s, st := newMatchService(t, remoteCfg(config.NodeRoleWorker), view, true)
 	s.RecordCellCommand(cellCommand(t, "call-1"), "POST /v1/cluster/nodes/{id}/move", true)
-	recs, err := st.PendingCellCommands(ctx, t0, 10)
-	if err != nil || len(recs) != 1 || recs[0].CallID != "call-1" || !recs[0].ExpectCall {
+	recs, err := st.PendingCellCommands(ctx, t0, 0, 10)
+	if err != nil || len(recs) != 1 || recs[0].CallID != "call-1" || !recs[0].ExpectCall || !recs[0].ExpectTimedCall {
 		t.Fatalf("records = %+v, %v", recs, err)
 	}
 	// With no agent the cell is not known to stamp its commands.
 	s.AttachCluster(cluster.NewNoop("w-1", "http://w-1", ""))
 	s.RecordCellCommand(cellCommand(t, ""), "POST /v1/cluster/nodes/{id}/move", true)
-	if recs, _ := st.PendingCellCommands(ctx, t0, 10); len(recs) != 2 || recs[1].ExpectCall {
+	if recs, _ := st.PendingCellCommands(ctx, t0, 0, 10); len(recs) != 2 || recs[1].ExpectCall || recs[1].ExpectTimedCall {
 		t.Fatalf("records with no agent = %+v", recs)
 	}
 
@@ -104,7 +111,7 @@ func TestRecordCellCommand(t *testing.T) {
 	flat.ClusterOrchestratorRemote = false
 	s, st = newMatchService(t, flat, view, true)
 	s.RecordCellCommand(cellCommand(t, "call-1"), "POST /v1/cluster/nodes/{id}/move", true)
-	if recs, _ := st.PendingCellCommands(ctx, t0, 10); len(recs) != 0 {
+	if recs, _ := st.PendingCellCommands(ctx, t0, 0, 10); len(recs) != 0 {
 		t.Fatalf("a flat cluster's node recorded %+v", recs)
 	}
 	s, _ = newMatchService(t, remoteCfg(config.NodeRoleWorker), view, false)
@@ -141,17 +148,55 @@ func TestActionLogMatchOnANode(t *testing.T) {
 	if got, err := gw.askActionLogMatch(ctx, q); err != nil || got[0].Seq != 4 || len(asked) != 1 {
 		t.Fatalf("a gateway answers itself: %+v, %v", got, err)
 	}
+	// What it cannot decide itself (it has not read the cell to its end
+	// yet), it asks the other gateways about.
+	q2 := append(q, cluster.ActionLogMatchQuery{CallID: "call-2", Route: "POST /v1/cluster/nodes/{id}/move", ReceivedUnixMilli: now.UnixMilli()})
+	if got, err := gw.askActionLogMatch(ctx, q2); err != nil || got[0].Seq != 4 || got[1].Seq != 99 || len(asked) != 2 || asked[1].CallID != "call-2" {
+		t.Fatalf("a gateway asks the others what it cannot decide: %+v, %v, asked %+v", got, err, asked)
+	}
+	// With no agent it keeps its own answer.
+	alone, ast := newMatchService(t, remoteCfg(config.NodeRoleIngress), cluster.NewNoop("gw-2", "http://gw-2", ""), true)
+	if err := ast.IndexActionLogCalls(ctx, store.ActionLogIndexPass{Cell: "cell-a", Started: now, Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := alone.askActionLogMatch(ctx, q); err != nil || got[0].State != cluster.ActionLogMatchUnknown {
+		t.Fatalf("a gateway with no agent: %+v, %v", got, err)
+	}
+	if _, err := alone.askActionLogMatch(ctx, q[:0]); err != nil {
+		t.Fatalf("an empty question: %v", err)
+	}
 
-	worker, _ := newMatchService(t, remoteCfg(config.NodeRoleWorker), view, true)
+	// A worker never answers, even with index rows in its store, and
+	// neither does a gateway outside a remote cell.
+	worker, wst := newMatchService(t, remoteCfg(config.NodeRoleWorker), view, true)
+	if err := wst.IndexActionLogCalls(ctx, store.ActionLogIndexPass{Cell: "cell-a", Started: now, Now: now,
+		Entries: []store.ActionLogCallIndexEntry{{CallID: "call-1", Route: "POST /v1/cluster/nodes/{id}/evacuate", Seq: 4}}}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := worker.AnswerActionLogMatch(ctx, q); !errors.Is(err, ErrActionLogMatchOff) {
 		t.Fatalf("a worker answered: %v", err)
 	}
-	if got, err := worker.askActionLogMatch(ctx, q); err != nil || got[0].Seq != 99 || len(asked) != 2 {
+	flat := remoteCfg(config.NodeRoleIngress)
+	flat.ClusterOrchestratorRemote = false
+	flatGW, fst := newMatchService(t, flat, view, true)
+	if err := fst.IndexActionLogCalls(ctx, store.ActionLogIndexPass{Cell: "cell-a", Started: now, Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := flatGW.AnswerActionLogMatch(ctx, q); !errors.Is(err, ErrActionLogMatchOff) {
+		t.Fatalf("a flat cluster's gateway answered: %v", err)
+	}
+	if got, err := worker.askActionLogMatch(ctx, q); err != nil || got[0].Seq != 99 || len(asked) != 3 {
 		t.Fatalf("a worker asks a gateway: %+v, %v", got, err)
 	}
 	bare, _ := newMatchService(t, remoteCfg(config.NodeRoleWorker), cluster.NewNoop("w-1", "http://w-1", ""), true)
 	if _, err := bare.askActionLogMatch(ctx, q); !errors.Is(err, ErrActionLogMatchOff) {
 		t.Fatalf("a node with no agent = %v", err)
+	}
+	// A gateway whose index read fails says so.
+	broken, bst := newMatchService(t, remoteCfg(config.NodeRoleIngress), view, true)
+	_ = bst.Close()
+	if _, err := broken.askActionLogMatch(ctx, q); err == nil || errors.Is(err, ErrActionLogMatchOff) {
+		t.Fatalf("a gateway whose store fails = %v", err)
 	}
 }
 

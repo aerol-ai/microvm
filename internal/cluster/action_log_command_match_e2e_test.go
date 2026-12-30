@@ -164,7 +164,7 @@ func TestCommandRecordsMatchTheActionLog(t *testing.T) {
 			t.Fatalf("the worker's answer to a bad budget (call %q) = %+v, %v", id, ans, err)
 		}
 	}
-	recs, err := wStore.PendingCellCommands(ctx, time.Now().Add(time.Hour), 10)
+	recs, err := wStore.PendingCellCommands(ctx, time.Now().Add(time.Hour), 0, 10)
 	if err != nil || len(recs) != len(calls) {
 		t.Fatalf("the worker recorded %+v, %v; want the %d commands", recs, err, len(calls))
 	}
@@ -191,7 +191,7 @@ func TestCommandRecordsMatchTheActionLog(t *testing.T) {
 	}
 	// Nothing pending, three unlogged and none unverified: the logged call
 	// matched.
-	if n, err := wStore.PendingCellCommandCount(ctx); err != nil || n != 0 {
+	if n, _, err := wStore.PendingCellCommandStats(ctx); err != nil || n != 0 {
 		t.Fatalf("%d records still pending, %v", n, err)
 	}
 	if got := counter("aerolvm_action_log_commands_unlogged_total") - unlogged; got != 3 {

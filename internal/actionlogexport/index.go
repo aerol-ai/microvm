@@ -2,6 +2,7 @@ package actionlogexport
 
 import (
 	"context"
+	"expvar"
 	"fmt"
 	"time"
 
@@ -29,7 +30,18 @@ import (
 //   - an index write that failed: the calls of that pass are lost.
 //
 // The index never moves the cursor: the export comes first, and an index
-// that starts again only makes the gateway answer "unknown" for a while.
+// that starts again only makes the gateway answer "uncovered" for the
+// calls before the restart. Its start with no restart counted stays
+// (store ActionLogIndexState.StartedAt), so a node whose every gateway
+// lost a call that way pages (actionlogmatch lostByAll).
+
+// indexJumpRestartsTotal counts the index's restarts on a jump the pass
+// could not fill from the stream. The other restarts show elsewhere (a
+// gap marker in the gap alerts, a failed write in the export failures),
+// and a jump's own restart was the one nothing counted. A cell that says
+// another gateway confirmed events no gateway wrote makes one; so does a
+// webhook or bus backend after a gateway falls behind.
+var indexJumpRestartsTotal = expvar.NewInt("aerolvm_action_log_index_jump_restarts_total")
 
 // indexPass is what one pass adds to the index; nil with no index.
 type indexPass struct {
@@ -81,17 +93,30 @@ func (p *indexPass) jump(ctx context.Context, lo, hi uint64) {
 		return
 	}
 	x := p.x
-	r, ok := x.stream.(auditexport.ActionLogCallReader)
-	if !ok || hi-lo+1 > indexFillMax {
+	restart := func(why string, args ...any) {
+		indexJumpRestartsTotal.Add(1)
+		x.logger.Warn("action-log export: the index starts again; it cannot fill a jump of the cursor",
+			append([]any{"from", lo, "to", hi, "why", why}, args...)...)
 		p.restart = true
+	}
+	r, ok := x.stream.(auditexport.ActionLogCallReader)
+	if !ok {
+		restart("the stream cannot read calls back")
+		return
+	}
+	if hi-lo+1 > indexFillMax {
+		restart("the jump is longer than the index fills", "max", indexFillMax)
 		return
 	}
 	var got []store.ActionLogCallIndexEntry
 	for seq := lo; seq <= hi; seq++ {
 		call, found, err := r.ActionLogCall(ctx, x.cur.Cell, seq)
-		if err != nil || !found {
-			x.logger.Debug("action-log export: could not read a passed event's call back; the index starts again", "seq", seq, "err", err)
-			p.restart = true
+		if err != nil {
+			restart("reading a passed event's call back failed", "seq", seq, "err", err)
+			return
+		}
+		if !found {
+			restart("the stream holds no event for a passed number", "seq", seq)
 			return
 		}
 		if call.ID != "" {
