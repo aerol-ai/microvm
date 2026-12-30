@@ -92,20 +92,21 @@ func TestFirstSampleClausesLookBackOverAWindow(t *testing.T) {
 		name, path string
 		// The windows the file has: 19 alerts (#2447), the two WASM
 		// spill alerts (#2446), SandboxdGatewayRootChanged (#2004),
-		// SandboxdAuditMoveHandoffUnpinned (#2610), the two
+		// SandboxdAuditMoveHandoffUnpinned (#2610),
+		// SandboxdAuditMoveImportUnwitnessed (#2705's follow-up), the two
 		// node-forward alerts (#2406) and SandboxdActionLogGap,
 		// SandboxdActionLogFork, SandboxdActionLogChainBreak,
 		// SandboxdActionLogExportRewound,
 		// SandboxdActionLogExportCursorLost and
 		// SandboxdActionLogCommandUnlogged (BYOC Phase 4g) in setup, 13,
-		// 2, 1, 1, 2 and 6 in the chart. Then the four of #2671's review:
+		// 2, 1, 1, 1, 2 and 6 in the chart. Then the four of #2671's review:
 		// SandboxdActionLogCommandUnverified, the two of
 		// SandboxdActionLogCommandNotRecorded and
 		// SandboxdActionLogIndexRestarted, in both.
 		windows int
 	}{
-		{"setup/prometheus/sandboxd-alerts.yml", filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"), 35},
-		{"charts/aerolvm/monitoring/rules.yaml", chartRulesPath(root), 29},
+		{"setup/prometheus/sandboxd-alerts.yml", filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"), 36},
+		{"charts/aerolvm/monitoring/rules.yaml", chartRulesPath(root), 30},
 	} {
 		windows := 0
 		for name, r := range alertsByName(t, f.path) {

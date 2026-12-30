@@ -187,6 +187,23 @@ func TestImportShipsAHeadOnTheRecordBeforeItsHeader(t *testing.T) {
 			case tc.head == "" && slices.ContainsFunc(heads, func(h string) bool { return h != regular }):
 				t.Fatalf("the import shipped a head of its own: %v (regular %s)", heads, regular)
 			}
+			if tc.head != "" {
+				// The head names its record by id too, when the batch's link
+				// agrees with the tip the writer read before it: the witness
+				// keeps the id beside the hash. The wedged record is written
+				// on the writer itself, after that read, which no caller can
+				// do: the id is then unknown, never another record's.
+				wantID := before.EventID
+				if tc.wedged {
+					wantID = ""
+				}
+				r.wB.mu.Lock()
+				last := r.wB.shipped[len(r.wB.shipped)-1]
+				r.wB.mu.Unlock()
+				if last.HeadHex != before.EventHash || last.EventID != wantID {
+					t.Fatalf("the import's head is %q (%s), want %q (%s)", last.EventID, last.HeadHex, wantID, before.EventHash)
+				}
+			}
 			counted := auditMoveImportUnwitnessedTotal.Value() - unwitnessed
 			warned := strings.Contains(r.logs.String(), "no witnessed head names the record before them")
 			if counted != map[bool]int64{true: 1}[tc.down] || warned != tc.down {
@@ -332,5 +349,43 @@ func TestImportThatStartsTheLogShipsNoHead(t *testing.T) {
 	}
 	if heads := w.heads(); len(heads) != 0 || auditMoveImportUnwitnessedTotal.Value() != unwitnessed {
 		t.Fatalf("heads %v, unwitnessed +%d: an import that starts the log shipped or counted something", heads, auditMoveImportUnwitnessedTotal.Value()-unwitnessed)
+	}
+}
+
+// A gVisor move's import waits for the ship lock only the checkpoint wait,
+// as its handoff does (TestHandOffAuditWaitsByTheKindOfMove): the whole
+// move has 60 s. Behind a held lock it gives up on its head, counts it,
+// and the move goes on.
+func TestImportHeadWaitsByTheKindOfMove(t *testing.T) {
+	ctx := context.Background()
+	oldWait, oldCheckpoint := moveAuditPinLockWait, moveAuditCheckpointPinLockWait
+	moveAuditPinLockWait, moveAuditCheckpointPinLockWait = 5*time.Second, 300*time.Millisecond
+	t.Cleanup(func() { moveAuditPinLockWait, moveAuditCheckpointPinLockWait = oldWait, oldCheckpoint })
+	src, dst, _, _, _ := gvisorMovePair(t)
+	src.cfg.MoveCarriesAuditRecords = true
+	withAuditLog(t, src, false, nil)
+	dstSink := withAuditLog(t, dst, false, nil)
+	dst.SetWitness(&recordingWitness{})
+	dst.witnessBootPending.Store(false)
+	emitAudit(t, src, auditRec("att-1", "sb-g", "inc-1", KindGuestAttestation))
+	emitAudit(t, dst, auditRec("b-own-0", "sb-other", "inc-1", auditlog.KindAPI))
+	if got := src.ReleaseForSnapshotMove(ctx, "sb-g", "worker-b", "inc-1", "", ""); got != MoveReleased {
+		t.Fatalf("release = %q", got)
+	}
+	unwitnessed := auditMoveImportUnwitnessedTotal.Value()
+	dst.auditWitnessShipMu.Lock()
+	start := time.Now()
+	err := dst.ImportMove(ctx, "sb-g", "worker-a", nil)
+	took := time.Since(start)
+	dst.auditWitnessShipMu.Unlock()
+	if err != nil || took > 2*time.Second {
+		t.Fatalf("a gVisor import behind a held lock: %v after %s, want it within the checkpoint wait", err, took)
+	}
+	if got := auditMoveImportUnwitnessedTotal.Value() - unwitnessed; got != 1 {
+		t.Fatalf("unwitnessed imports +%d, want 1", got)
+	}
+	chain := readAuditChain(t, dstSink)
+	if !slices.ContainsFunc(chain, func(ev SecretAuditEvent) bool { return ev.Kind == auditlog.KindAuditImport }) {
+		t.Fatalf("chain %v: no import frame", ids(chain))
 	}
 }
