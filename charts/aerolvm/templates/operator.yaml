@@ -406,6 +406,18 @@ rules:
     resources: [jobs]
     verbs: [get, list, watch, create, delete]
   {{- end }}
+  {{- if $release }}
+  # The backup schedule (cluster.backup): one CronJob in this namespace,
+  # and reading its Jobs. Its pods run under the backup ServiceAccount,
+  # which holds no Kubernetes rights. It adds no power the pods rule above
+  # does not give already.
+  - apiGroups: [batch]
+    resources: [cronjobs]
+    verbs: [get, list, watch, create, update, delete]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch]
+  {{- end }}
   {{- if and $release ($.Values.enterprise | default dict).enabled }}
   # Enterprise mode: the servers take the admin token only from their own
   # pod, so the operator makes its own API token through a port-forward to

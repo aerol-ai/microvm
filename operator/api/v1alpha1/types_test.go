@@ -102,6 +102,22 @@ func TestDeepCopies(t *testing.T) {
 	if (*RestoreSpec)(nil).DeepCopy() != nil || (*RestoreStatus)(nil).DeepCopy() != nil {
 		t.Fatal("a nil restore copy is not nil")
 	}
+	// The backup's: its runs are the copy's own.
+	c.Spec.Backup = &BackupSpec{Schedule: "0 * * * *", Bucket: "b"}
+	c.Status.Backup = &BackupStatus{CronJob: "prod-backup", Since: &now, LastSuccess: &BackupRun{Job: "j1", Finished: now}, LastFailure: &BackupRun{Job: "j2", Message: "m"}}
+	cp = c.DeepCopy()
+	if !reflect.DeepEqual(c, cp) {
+		t.Fatal("backup copy differs")
+	}
+	cp.Spec.Backup.Bucket = "changed"
+	cp.Status.Backup.LastSuccess.Job, cp.Status.Backup.LastFailure.Message = "changed", "changed"
+	cp.Status.Backup.Since.Time = now.Add(time.Hour)
+	if c.Spec.Backup.Bucket != "b" || c.Status.Backup.LastSuccess.Job != "j1" || c.Status.Backup.LastFailure.Message != "m" || !c.Status.Backup.Since.Equal(&now) {
+		t.Fatal("the backup copy shares memory with the original")
+	}
+	if (*BackupSpec)(nil).DeepCopy() != nil || (*BackupStatus)(nil).DeepCopy() != nil || (*BackupRun)(nil).DeepCopy() != nil {
+		t.Fatal("a nil backup copy is not nil")
+	}
 	n := &AerolNode{Status: AerolNodeStatus{Decommission: &DecommissionStatus{Moved: 1}, Conditions: []metav1.Condition{{Type: "X"}}}}
 	if !reflect.DeepEqual(n, n.DeepCopy()) {
 		t.Fatal("node copy differs")

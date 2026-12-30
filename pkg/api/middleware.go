@@ -214,6 +214,11 @@ func (s *statusRecorder) Flush() {
 	}
 }
 
+// Unwrap lets http.ResponseController reach the connection: the backup
+// route sets a write deadline on each part it sends (v1 sendBackup), and
+// without it a caller that stops reading would hold the backup.
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
 func (s *statusRecorder) statusCode() int {
 	if s.hijacked {
 		return http.StatusSwitchingProtocols

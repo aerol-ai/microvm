@@ -864,6 +864,9 @@ type Service struct {
 	cluster      cluster.Client
 	clusterMu    sync.Mutex
 	clusterReady atomic.Bool
+	// onlineBackupConfigDir is the config folder a backup holds; "" is
+	// /etc/sandboxd (nodeops.DefaultConfigDir). Tests set it.
+	onlineBackupConfigDir string
 	// ownership is the worker's ownership lease and fence
 	// (ownership_lease.go). Zero value: not begun, fences nothing.
 	ownership ownershipLease

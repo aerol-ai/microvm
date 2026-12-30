@@ -302,6 +302,7 @@ var routePermissions = map[string]string{
 	"POST /v1/cluster/gateway-signer/approval-key/rotate":     "fleet.admin",
 	"POST /v1/cluster/gateway-signer/reset/ack":               "fleet.admin",
 	"POST /v1/identity/floor/reset":                           "fleet.admin",
+	"POST /v1/cluster/nodes/{id}/backup":                      "fleet.admin", // §5.3: the server's whole state, so never a ticket; Aerol's credentials only on a cell with links
 	"POST /v1/cluster/nodes/{id}/drain":                       "fleet.admin",
 	"POST /v1/cluster/nodes/{id}/evacuate":                    "fleet.admin",
 	"POST /v1/cluster/nodes/{id}/gone":                        "fleet.admin",

@@ -1054,7 +1054,9 @@ Its challenge record, `_acme-challenge.<domain>`, is a CNAME to an acme-dns
 login's `fulldomain`. For 15 minutes, as the operator's DNS resolver sees
 it, that CNAME has pointed at a login the operator does not hold: neither
 the one in use (the login Secret) nor a new one from Aerol
-(`<cluster>-edge-acme-dns-next`). Or it points nowhere.
+(`<cluster>-edge-acme-dns-next`). Or it points nowhere. Or it points at the new
+login, but the operator could not write that login into the login Secret,
+so cert-manager still has the old one.
 
 Two things follow. The next renewal of the certificate fails, since
 cert-manager answers challenges with a login the CNAME does not lead to.
@@ -1073,6 +1075,8 @@ So this alert means one of these:
   the new login was stored, before the operator read it. The cell keeps
   offering the login for 7 days, so the operator still reads it.
 - Someone changed the record by hand.
+- The operator could not switch to the new login the CNAME points at. An
+  `ACMEDNSLoginRefused` event says why.
 
 **Check.**
 
@@ -1094,6 +1098,11 @@ So this alert means one of these:
 - `ACMEDNSLoginRefused` with "not this cell's": the login Secret was made
   by hand. The operator never overwrites it. Ask Aerol to point the CNAME
   back at the `fulldomain` in that Secret.
+- `ACMEDNSLoginRefused` with "the write failed (reason ...)": the cluster
+  refused to write the Secret, for example an admission policy. The event
+  gives only the reason code, since the refusal's text can quote the
+  password. Find the full answer in the API server's audit log, fix the
+  cause, and the operator tries again on its next pass.
 - No event, and the CNAME points at a `fulldomain` you do not know: tell
   Aerol now, with the `fulldomain`. Aerol checks who holds that login, and
   points the CNAME back at a login the operator holds.
@@ -1729,6 +1738,79 @@ and 10), so a refusal that clears does not page.
   `Valid`. With `enrollmentSecret`, the operator first checks it with the
   control cell, then copies it to `<cluster>-credential` (an
   `EnrollmentCredentialAdopted` event) and uses it from its next pass.
+
+## AerolVMBackupFailing
+
+*Cells with scheduled backups (`spec.backup`, `cluster.backup`).*
+
+**What it means.** The newest run of the cell's backup CronJob
+(`<cluster>-backup`) stored nothing, and no run has stored a backup in
+the 30 minutes since. A failed run aborts its upload, so the bucket holds
+no part of it. The older backups are still there.
+
+**Check.**
+
+- `kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.backup.lastFailure}'`
+  gives the run's Job and why it failed. The `BackupFailed` event says the same.
+- `kubectl -n <namespace> logs job/<job>` gives the run's own log, while
+  the CronJob keeps the Job (its last 3 failures).
+
+**Fix.** By the message:
+
+- **`no EKS Pod Identity credentials`.** The ServiceAccount
+  (`spec.backup.serviceAccount`, `aerolvm-backup` by default) has no Pod
+  Identity association in this namespace, or the pod has static AWS keys.
+  Ask the hosting side to add the association. The job takes no other
+  credentials.
+- **`AccessDenied` on `start the upload`.** The writer role does not
+  allow this cell's prefix (`cells/<namespace>/`), or the KMS key in
+  `spec.backup.kmsKeyID` is not the region's backup key. Check both with
+  the hosting side.
+- **`no server sent a backup`.** Server 0's answer follows. The job backs
+  up server 0 only: a new cell starts from its backup alone. `409` means
+  a backup was already running there. `503` means Raft asked to wait, or
+  the server is not ready. `401` or `403` means neither the operator's
+  token nor the admin token was taken. A connection error means server 0
+  is down or in maintenance mode. The next run tries again.
+- **`the archive's SHA-256 is`, or `got N of the archive's M bytes`.**
+  The archive changed or was cut on its way. The upload was aborted. If
+  it happens again, look at the network between the job and the servers.
+- **`the run wrote no result of backup-push's`.** The job's image is the
+  cell's target version. An image from before online backup has no
+  `backup-push`, and starts the daemon instead. The message ends with its
+  log. Upgrade the cell. A run that found servers with no backup route is
+  not a failure: see `BackupNotSupported` in
+  [AerolVMBackupStale](#aerolvmbackupstale).
+
+## AerolVMBackupStale
+
+*Cells with scheduled backups (`spec.backup`, `cluster.backup`).*
+
+**What it means.** No backup of the cell was stored in the last 2 hours.
+The clock starts at the newest stored backup. Before the first one, it
+starts when the schedule began or was held. A restore now would lose
+every record made since the newest backup.
+
+**Check.** The `BackupStored` condition:
+`kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.conditions[?(@.type=="BackupStored")]}'`.
+
+**Fix.** By the condition's reason:
+
+- **`Failed`.** Runs fail. See
+  [AerolVMBackupFailing](#aerolvmbackupfailing).
+- **`BackupNotSupported`.** The servers the message names answered 404 or
+  405 to the backup route. They run a release without online backup. Finish the
+  upgrade of the servers. The next run then stores a backup. The
+  `aerolvm_operator_backup_not_supported` metric is 1 meanwhile, and
+  AerolVMBackupFailing stays quiet.
+- **`Held`.** The operator makes no CronJob. A remote cell gets none:
+  back up its servers in their own cell.
+- **`NameTaken`.** Another CronJob named `<cluster>-backup` exists in the
+  namespace. Rename or delete it.
+- **`NoRunYet`, or `Stored` with an old time.** The CronJob does not
+  start runs. Check `spec.backup.suspend` and
+  `kubectl -n <namespace> get cronjob <cluster>-backup`. A run that cannot
+  start within 5 minutes of its time is skipped.
 
 ## SandboxdEdgeCertExpiring
 

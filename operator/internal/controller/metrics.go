@@ -125,6 +125,29 @@ var (
 		Name: "aerolvm_operator_cell_without_operator",
 		Help: "1 for each AerolCluster the shared trial operator (--watch-all-namespaces) refuses, by reason (NotATrial, OtherNamespace, NotATrialNamespace, NoSecretAccess), that was not handed to an operator of its own (aerolvm.io/operator: namespaced): no operator runs it.",
 	}, []string{"aerolcluster_namespace", "aerolcluster", "reason"})
+	// The backup schedule (backup.go, gap row R5), labelled like the
+	// sub-CA's. AerolVMBackupStale counts from the newest stored backup, or
+	// from when the schedule began until the first; AerolVMBackupFailing
+	// reads the newest run.
+	backupLastSuccess = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_operator_backup_last_success_timestamp_seconds",
+		Help: "When the cell's newest backup was stored, in Unix seconds. Absent until the first.",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	backupSince = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_operator_backup_since_timestamp_seconds",
+		Help: "When the cell's backup schedule was made, or held, in Unix seconds. Absent when spec.backup is unset.",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	backupLastRunFailed = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_operator_backup_last_run_failed",
+		Help: "1 when the newest finished backup run stored nothing for a reason other than servers without the backup route, 0 when it stored a backup, none has finished, or the servers have no route yet (aerolvm_operator_backup_not_supported). Absent when spec.backup is unset.",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
+	// Not a failure: the servers run a release without online backup, and
+	// the next run asks again. AerolVMBackupStale still pages once no
+	// backup is stored for too long.
+	backupNotSupported = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_operator_backup_not_supported",
+		Help: "1 when the newest finished backup run stored nothing because servers answered 404 to the backup route (condition BackupNotSupported names them), else 0. Absent when spec.backup is unset.",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
 	// One per AerolVM CRD (crd_release.go).
 	crdsBehind = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "aerolvm_operator_crd_behind",
@@ -136,5 +159,5 @@ func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
 		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, edgeACMEDNSChallengeHeld, subCANotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
-		secretReadsPastCache, cellsWithoutOperator)
+		secretReadsPastCache, cellsWithoutOperator, backupLastSuccess, backupSince, backupLastRunFailed, backupNotSupported)
 }

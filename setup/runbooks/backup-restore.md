@@ -18,6 +18,80 @@ while sandboxd runs. On a server, add `--stop` to copy the Raft files at rest
 how long the database copy took; on a 1 GiB `state.db` expect seconds, not
 minutes.
 
+### Online backup of a server
+
+A server can back itself up while it runs, with no stop:
+
+```bash
+aerolvm backup --node server-0 --output /secure/backups/sandboxd-server-0-$(date +%F-%H%M%S).tar.gz
+```
+
+The server takes a Raft snapshot. The archive's `raft/` folder is a copy made
+from it: the snapshot, the recovery files, and `raft-stable.bolt` with the
+server's term and last vote. It has no Raft log. The snapshot stands in for
+it. The database, `/etc/sandboxd` and the server key are copied as above. The
+manifest says `raft_copy=snapshot`, with the snapshot's index and term.
+`raft_recovery_missing` counts the recovery files the snapshot names that
+the server did not have. It is 0 on a healthy server. If it is not 0, the
+server also logs a warning: a cell restored from this backup cannot fail
+those sandboxes over to another node. The backup adds disk reads and writes
+on the Raft disk while it runs: raft writes a full snapshot, as it does on
+its own from time to time, and the copy reads it back.
+`sandboxd restore` and `sandboxd restore --bootstrap` read it like any other
+backup.
+
+- Send the call to the server itself. Another node answers 421 and names
+  the node it is.
+- The CLI keeps the file only when its SHA-256 matches the
+  `X-Aerolvm-Backup-Sha256` header. It never writes over a file.
+- One backup runs at a time on a server. A second gets 409 with
+  `Retry-After: 30`. A server that has applied nothing yet, or is in the
+  middle of a membership change, gets 503 with `Retry-After: 5`.
+- Callers: an admin (`fleet.admin`). On a cell that takes links, only the
+  admin token and the operator's own token. A fleet ticket is refused, as on
+  every route that moves sandbox data. These are the callers that may make a
+  server join token, which gets a server the same keys.
+- Each call writes a `cluster: online backup` log line on the server, with
+  the caller, the node, the outcome, the size and the SHA-256. A call that
+  sends an archive writes two: `started` before the first byte, then `sent`
+  or `send failed`. On a remote cell the action log has its intent and its
+  outcome.
+- A caller that stops reading for 2 minutes is cut off (`send failed`), and
+  the next backup can run.
+- The server checks its free space first. The backup needs room next to
+  `state.db` for about twice the newest Raft snapshot, the recovery files
+  and the database. Without it the server answers 507 and writes nothing.
+- A node in privilege mode split refuses (409). Use `sudo sandboxd backup
+  --stop` there.
+
+While the archive is written, the server holds it in `online-backup/` next to
+`state.db`. It is deleted before the first byte is sent. A crash can leave
+it behind; sandboxd clears the folder when it starts, and so does the next
+backup.
+
+### Scheduled backups to S3 (Kubernetes)
+
+With `spec.backup` (the chart's `cluster.backup`), the operator runs the
+CronJob `<cell>-backup`. Each run takes an online backup of server 0 as
+above and streams it to the bucket, with no copy on any disk:
+
+- The key is `cells/<namespace>/<UTC time>-<cell>-server-0.tar.gz`, for
+  example `cells/aerolvm-system/20261229T124054Z-aerolvm-server-0.tar.gz`.
+- Every object is encrypted with SSE-KMS under `spec.backup.kmsKeyID`.
+- The object's metadata holds `sha256`, `node`, `raft-index` and
+  `raft-term`. The upload completes only when the archive's SHA-256
+  matches the server's header. A run that fails aborts its upload.
+- The job never deletes. The bucket's lifecycle rules end old backups and
+  unfinished uploads.
+- Server 0 only: a new cell starts from server 0's backup
+  ([On Kubernetes: servers.restoreFrom](#on-kubernetes-serversrestorefrom)).
+
+The AerolCluster's `status.backup.lastSuccess` names the newest backup:
+its key, SHA-256, size and Raft index. To restore from one, copy it into a
+claim first, then give that claim to `restoreFrom`, with the SHA-256 from
+the status or the object's `sha256` metadata. `restoreFrom` checks it
+again before it writes anything.
+
 ## Severity
 
 | Severity | Criteria |

@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -784,6 +785,65 @@ func TestRotateIdentity(t *testing.T) {
 	// A retry for the key already replaced answers with the set as it is.
 	if _, rotated, err := g.RotateIdentity(ctx, active.ID); err != nil || rotated || f.writes() != writes+1 {
 		t.Fatalf("retry = %v, %v, writes %d", rotated, err, f.writes())
+	}
+}
+
+// CheckIdentityPromote: the rotation asks the check after its own read of
+// the Secret, on the very key it is about to make active. It does so also
+// when the gateway's own view is older than FreshFor, so IdentityKeys
+// answers no keys and a caller's earlier check saw nothing. A refusal
+// writes nothing; once the check answers nil, the rotation goes through.
+func TestRotateIdentityAsksThePromoteCheck(t *testing.T) {
+	ctx := context.Background()
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := identityOn(t, signerOn(t, f, ring, clock))
+	// The same clock, set the way a caller's tests set it.
+	g.UseClock(clock.now)
+	mustSync(t, g, 0, true)
+	first := stored(t, f, ring)
+	active, _ := first.IdentityKeys.Active()
+	next, _ := first.IdentityKeys.Pending()
+	notYet := errors.New("not in the cloud's copy of the JWKS yet")
+	var asked []string
+	ready := false
+	g.CheckIdentityPromote(func(kid string) error {
+		asked = append(asked, kid)
+		if !ready {
+			return notYet
+		}
+		return nil
+	})
+	writes := f.writes()
+
+	// Within the lead the lead answers: the check is not asked.
+	if _, _, err := g.RotateIdentity(ctx, ""); !errors.Is(err, cloudidentity.ErrNextKeyNotReady) || len(asked) != 0 {
+		t.Fatalf("within the lead: %v, asked %v", err, asked)
+	}
+
+	// Past the lead, with no pass since: the view is stale, the rotation
+	// reads the Secret itself, and the check refuses.
+	clock.add(testLead)
+	if _, err := g.IdentityKeys(); err == nil {
+		t.Fatal("the gateway's view is still fresh; the case needs it past FreshFor")
+	}
+	view, rotated, err := g.RotateIdentity(ctx, "")
+	if !errors.Is(err, notYet) || rotated || f.writes() != writes || !slices.Equal(asked, []string{next.ID}) {
+		t.Fatalf("refused rotation = %v, %v, writes %d, asked %v", rotated, err, f.writes()-writes, asked)
+	}
+	if a, _ := view.Active(); a.ID != active.ID {
+		t.Fatalf("the refused rotation answers active %s, want %s", a.ID, active.ID)
+	}
+	if got := stored(t, f, ring); got.Generation != first.Generation {
+		t.Fatalf("the Secret moved to generation %d", got.Generation)
+	}
+
+	// The check answers nil: the rotation goes through.
+	ready = true
+	if _, rotated, err := g.RotateIdentity(ctx, active.ID); err != nil || !rotated || f.writes() != writes+1 {
+		t.Fatalf("rotation once ready = %v, %v, writes %d", rotated, err, f.writes()-writes)
+	}
+	if kid, _, _ := g.IdentitySigner(); kid != next.ID {
+		t.Fatalf("signs with %s, want %s", kid, next.ID)
 	}
 }
 

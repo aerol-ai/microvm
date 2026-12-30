@@ -852,6 +852,39 @@ cluster:
   federation:
     idKeySecret: ""
     cells: {}
+  # Scheduled backups (docs: Kubernetes, Operations, "Scheduled backups to
+  # S3"). A CronJob in this namespace takes an online backup of server 0
+  # (the server cluster.servers.restoreFrom starts a new cell from) and
+  # streams it into the region's backup bucket, under
+  # cells/<this namespace>/, encrypted with the region's KMS key. Nothing is
+  # written to disk. Its AWS rights come only from EKS Pod Identity: an
+  # association from serviceAccount in this namespace to the writer role.
+  # It never deletes: the bucket's lifecycle rules end old backups and
+  # unfinished uploads. Not for a remote cell (orchestrator.remote), whose
+  # servers run elsewhere. For example, a paid cell:
+  #   backup:
+  #     enabled: true
+  #     schedule: "*/15 * * * *"
+  #     bucket: aerol-backups-eu-west-1
+  #     region: eu-west-1
+  #     kmsKeyID: arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab
+  backup:
+    enabled: false
+    # Cron, in UTC: "*/15 * * * *" for a paid cell, "0 * * * *" for a trial.
+    schedule: "0 * * * *"
+    bucket: ""
+    region: ""
+    # The region's backup key, by its key ARN, in that region. Required:
+    # every upload names it, and the bucket's policy refuses any other.
+    # An alias or a bare key id is refused.
+    kmsKeyID: ""
+    serviceAccount:
+      # Make it here: no Kubernetes rights, no API token mounted. Leave
+      # create false when the hosting side makes it.
+      create: true
+      name: aerolvm-backup
+    # Stop new runs; a running one finishes.
+    suspend: false
   # BYOC (docs: plans/managed-sandbox-plane.md): the orchestrator (this
   # cell's servers) in one cluster, its gateways and workers in another
   # that reaches it with outbound 443 only. Leave both off for a cell that
