@@ -3212,44 +3212,39 @@ One case is not caught: the status is lost (a restore of the
 AerolCluster from a backup or from Git, say) while no server pod exists
 (every server is down), and `keyStore` changed in that window. With no
 pod to read, the operator records the spec, and the servers come back
-made with the new custody, which their volumes do not hold:
+made with the new custody. Nothing on their volumes changes: a server's
+`/etc/sandboxd` is on its claim, and once `cluster.env` is there, its
+setup runs no init or join again. So every server refuses to start, and
+the cell is down:
 
-- `file` to `wrapped`: the cell may convert, in part or wholly, and its
-  servers' volumes can then differ. Under wrapped custody, server 0's
-  init wraps the plain key it finds and deletes it (`seedCredentials` in
-  `internal/nodejoin/init.go`), so server 0 may hold only the wrapped
-  file. A server that joins again writes the custody the leader sends
-  (`writeCredentials` in `internal/nodejoin/join.go`): the wrapped file,
-  with its plain key deleted, when the leader's is wrapped, and the plain
-  key when it is not. A server made wrapped whose volume still holds only
-  the plain key refuses to start; with too few servers, the cell is down.
-- `wrapped` to `file`: a server whose init finds no plain key makes a new
-  one beside the wrapped ring (`seedCredentials`), and the values sealed
-  under the ring no longer open on it.
+- `file` to `wrapped`: the pod asks for wrapped custody, but the volume
+  holds no wrapped key, and `cluster.env` still sets the plain one
+  (`SB_CREDENTIAL_ENCRYPTION_KEY`).
+- `wrapped` to `file`: `cluster.env` still sets
+  `SB_CREDENTIAL_KEY_CUSTODY=wrapped`, and the pod no longer names a key
+  store (`SB_SECRET_PROVIDER`).
 
-To recover, make the record match the volumes again, then the spec:
+To recover, set the record back to the custody the servers hold:
 
-1. Put every server into maintenance mode (`kubectl annotate aerolnode
-   <server> aerolvm.io/maintenance=true`).
-2. Check each server's volume (`kubectl exec` into its maintenance pod):
-   they can differ. Server 0 may hold only
-   `credential_encryption.key.wrapped`, its plain key wrapped and deleted
-   by its init, and a server that joined again holds what the leader
-   sent. Then set the record to the custody to keep, with
-   `kubectl edit aerolcluster <name> --subresource=status`: `wrapped`,
-   with its provider and key, if any server holds only the wrapped file,
-   since its plain key is gone; `file` only if every server still holds
-   its `credential_encryption.key`.
-3. Put `keyStore` back the same way, in the chart or the AerolCluster.
-4. Bring each volume to that custody. For `wrapped`: on a server that
-   still holds only the plain key, run `sandboxd key wrap` (the same
-   key, wrapped by the key store), then delete the plain
-   `credential_encryption.key`. On a server that made a new plain key
-   beside a wrapped ring, delete that plain key. sandboxd refuses
-   wrapped custody while a plain key is still there.
-5. Take the servers out of maintenance mode (`kubectl annotate
-   aerolnode <server> aerolvm.io/maintenance-`), one at a time.
+1. Check one server's custody; it is the same on every server. Put the
+   server into maintenance mode (`kubectl annotate aerolnode <server>
+   aerolvm.io/maintenance=true`), which holds its pod with its volume,
+   and look with `kubectl exec`. A plain key:
+   `/var/lib/sandboxd/credential_encryption.key`. A wrapped one:
+   `/var/lib/sandboxd/credential_encryption.key.wrapped`, with
+   `SB_CREDENTIAL_KEY_CUSTODY=wrapped` in `/etc/sandboxd/cluster.env`.
+2. Set `status.controlRing` back to it, with `kubectl edit aerolcluster
+   <name> --subresource=status`: `custody: file`, or `custody: wrapped`
+   with the `provider` and `awsKMSKeyID` the cell started with. The
+   wrapped file names them: `sandboxd key status` in the held pod shows
+   its provider and key.
+3. Put `keyStore` back to match, in the chart or the AerolCluster.
+4. Take that server out of maintenance mode (`kubectl annotate
+   aerolnode <server> aerolvm.io/maintenance-`), and delete the other
+   server pods: a pod keeps the settings it was made with, and the
+   operator makes them again with the recorded custody.
 
+To move a running cell to the other custody, make a new AerolCluster.
 To avoid the case, change `keyStore` only on a new AerolCluster.
 
 ### Trial end
