@@ -1,6 +1,9 @@
 package cluster
 
-import "reflect"
+import (
+	"reflect"
+	"time"
+)
 
 // Three apply fixes that share one cluster version, because each changes
 // what the FSM does with an entry older builds also apply:
@@ -27,10 +30,11 @@ import "reflect"
 // still opens the job (reportOpensJobOfReusedIDLocked): the delete's
 // reseal makes the debt, and the owner's report can land up to
 // obligationReportInterval later, after the new machine took the cordon
-// away. After the prune nothing in the FSM recalls the delete (its
-// tombstones go at the same time), so a debt first reported later than
-// every old cert's life opens no job; the drain's own job, and one a
-// report opened in that life, stay.
+// away. Only within reusedIDReportWindow of the delete, and only until an
+// operator attests the ID's storage: a debt first reported later opens no
+// job, nor does one after the prune, when nothing in the FSM recalls the
+// delete (its tombstones go at the same time). The drain's own job, and
+// one a report opened in the window, stay.
 //
 // Replay safety: each fix reads the active version (activeFVValue), which
 // is replicated state at the entry's index (opSetActiveVersion), so every
@@ -70,22 +74,58 @@ func (f *placementFSM) clearDrainMarkOfGoneNodeLocked(nodeID string) {
 	}
 }
 
-// reportOpensJobOfReusedIDLocked reports whether an owner's debt to
-// nodeID opens a storage job though the ID is not cordoned: a fresh join
-// replaced the ID's deny, which writes the delete's by-identity tombstone
-// (tombstoneNodeCertsLocked) and, from applyFixesFSMOpsVersion, drops the
-// cordon. Before this version the cordon stayed, so the drained check
-// alone opened the job. The tombstone lives until every old cert has
-// expired, as the deny did.
+// reusedIDReportWindow is how long after a delete an owner's debt to the
+// deleted ID still opens the old machine's storage job, once a fresh join
+// has taken the cordon away. The delete's reseal makes the debt at once,
+// and owners report every obligationReportInterval (30 s), so a live
+// owner names it well inside this window. A debt first named later comes
+// from an owner that was silent; the job view lists that owner stale.
+// Without a bound, any report naming the ID would open a job for as long
+// as the tombstone lives (about 90 days), after an uncordon or an
+// attestation too.
 //
-// A report does not say which machine a debt is to. While the tombstone
-// stands, a debt to the new machine opens a job too; that costs an
-// operator an uncordon, where a missed one leaves the old disk unwiped
-// with no record. The caller holds f.mu.
-func (f *placementFSM) reportOpensJobOfReusedIDLocked(nodeID string) bool {
-	if !f.applyFixesOn() {
+// Measured from the delete's stamp (the tombstone's RevokedUnixNano) to
+// the report entry's stamp: both are replicated time, never this
+// server's clock, so every replica and every replay decide the same way.
+// From the delete, not the fresh join: until the fresh join the cordon
+// is still there, and the drained check opens the job on its own.
+const reusedIDReportWindow = 15 * time.Minute
+
+// reportOpensJobOfReusedIDLocked reports whether an owner's debt to
+// nodeID, in a report entry stamped at stamp, opens a storage job though
+// the ID is not cordoned: a fresh join replaced the ID's deny, which
+// writes the delete's by-identity tombstone (tombstoneNodeCertsLocked)
+// and, from applyFixesFSMOpsVersion, drops the cordon. Before this
+// version the cordon stayed, so the drained check alone opened the job.
+//
+// A report does not say which machine a debt is to, so a debt to the new
+// machine opens a job too, for reusedIDReportWindow at most. After that,
+// or once an operator has attested the storage of the ID since the
+// delete, a report opens nothing: a job then would only send the operator
+// to attest the ID again, and an attestation of a live ID moves its
+// discharge fence past copies the new machine holds. An unstamped entry
+// (the leader stamps every report batch it applies) opens nothing. The
+// caller holds f.mu.
+func (f *placementFSM) reportOpensJobOfReusedIDLocked(nodeID string, stamp int64) bool {
+	if !f.applyFixesOn() || stamp <= 0 {
 		return false
 	}
+	tomb, reused := f.revokedKeys[nodeCertsTombstoneKey(nodeID)]
+	if !reused {
+		return false
+	}
+	if r, attested := f.storageRetirements[nodeID]; attested && r.AttestedUnixNano >= tomb.RevokedUnixNano {
+		return false
+	}
+	return stamp-tomb.RevokedUnixNano <= int64(reusedIDReportWindow)
+}
+
+// jobOfReusedIDLocked reports whether nodeID's open storage job belongs to
+// a deleted machine whose ID a new machine now holds: the delete's
+// tombstone stands, and the ID is not cordoned (a drain of the new machine
+// would cordon it). The job is for the old disk, so an operator checks
+// that disk, never the new machine's. The caller holds f.mu (read).
+func (f *placementFSM) jobOfReusedIDLocked(nodeID string) bool {
 	_, reused := f.revokedKeys[nodeCertsTombstoneKey(nodeID)]
-	return reused
+	return reused && !f.drainedNodes[nodeID]
 }
