@@ -625,3 +625,20 @@ func TestFollowerCatchesUpOnlyWithEveryCommittedPlacement(t *testing.T) {
 		t.Fatalf("caught-up page: authoritative=%v rows=%d, want authoritative with %d rows", page.Authoritative, len(page.Placements), n)
 	}
 }
+
+// ErrNotCaughtUp answers a restarted node and a new leader whose round
+// before an attestation failed, which has not restarted. So its text names
+// neither cause alone, and the round's error still is ErrNotCaughtUp.
+func TestErrNotCaughtUpNamesNoSingleCause(t *testing.T) {
+	c := &Cluster{nodeID: "s-1", fsm: newPlacementFSM()}
+	c.barrierHook = func(time.Duration) error { return errors.New("barrier down") }
+	round := c.awaitRetirementView(context.Background(), attestX(1))
+	for _, err := range []error{ErrNotCaughtUp, round} {
+		if !errors.Is(err, ErrNotCaughtUp) || strings.Contains(err.Error(), "restart") {
+			t.Fatalf("%v: want ErrNotCaughtUp, with no restart named", err)
+		}
+	}
+	if !strings.Contains(round.Error(), "round before the attestation") {
+		t.Fatalf("the round's error %q does not say it was the round", round)
+	}
+}
