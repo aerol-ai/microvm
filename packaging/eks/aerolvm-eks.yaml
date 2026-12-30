@@ -251,6 +251,7 @@ Rules:
 Conditions:
   HasAdmin: !Not [!Equals [!Ref AdminPrincipalArn, ""]]
   Managed: !Not [!Equals [!Ref ApiUrl, ""]]
+  NotManaged: !Equals [!Ref ApiUrl, ""]
   HasEnrollmentToken: !Not [!Equals [!Ref EnrollmentToken, ""]]
   NitroPoolForType: !Equals [!Ref NitroMemoryPoolGiB, "0"]
 
@@ -1313,6 +1314,11 @@ Resources:
               COSIGN_SHA256=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
               CERT_MANAGER_VERSION=v1.21.3
               CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
+              # Managed mode's issuer guard (approver_policy): the chart, and its
+              # image by digest.
+              APPROVER_POLICY_VERSION=v0.29.0
+              APPROVER_POLICY_SHA256=26ed4380e709a6e0ef87bd9a5e4633806f66bc39896977143be17e2e4aa9d766
+              APPROVER_POLICY_IMAGE_DIGEST=sha256:b516dba9e41d8e29957fa8f16479fb109741f7d3f418ef6aa2b47221dfdd5ef3
               KARPENTER_VERSION=1.15.1
               # From ECR Public, not Docker Hub, which limits pulls per address.
               PROBE_IMAGE=public.ecr.aws/docker/library/alpine:3.20
@@ -1748,6 +1754,194 @@ Resources:
               # from the launch link can break the values file.
               yaml_str() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
 
+              # The issuer guard. The cell's root (aerolvm-root) signs the
+              # orchestrator's sub-CA, and a CA issuer signs any CA it is asked
+              # for. So only the operator may get a CA from it. cert-manager
+              # approves every request itself unless told not to (approval_off).
+              # With that off, approver-policy approves by policy
+              # (approval_policies): one policy lets a CA through aerolvm-root,
+              # and only the operator may use it. The other policies allow no
+              # CA, but for the operator webhook's own self-signed one. The two
+              # trial CAs' requests match no policy: the installer approves
+              # them, once (approve_trial_ca). So no standing right lets anyone
+              # else get a CA under the root. A trial CA's renewal, three years
+              # or more on, waits for a person (cmctl approve).
+
+              # The flag goes after the controller's last argument. The release's
+              # manifest has that line once, and the check refuses any other count.
+              approval_off() {
+                STEP="turning off cert-manager's own approval of certificate requests"
+                local flag='          - --controllers=*,-certificaterequests-approver'
+                awk -v flag="$flag" '{ print } $0 == "          - --max-concurrent-challenges=60" { print flag }' \
+                  /tmp/cert-manager.yaml >/tmp/cert-manager-approval-off.yaml
+                [ "$(grep -cxF -e "$flag" /tmp/cert-manager-approval-off.yaml)" = 1 ]
+                mv /tmp/cert-manager-approval-off.yaml /tmp/cert-manager.yaml
+              }
+
+              approver_policy() {
+                STEP="installing approver-policy ${APPROVER_POLICY_VERSION}"
+                local chart="/tmp/cert-manager-approver-policy-${APPROVER_POLICY_VERSION}.tgz"
+                helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version "$APPROVER_POLICY_VERSION" -d /tmp
+                checksum "$APPROVER_POLICY_SHA256" "$chart"
+                # It may approve for the cell's own issuers alone, so a policy
+                # written later for any other issuer approves nothing.
+                cat > /tmp/values-approver-policy.yaml <<EOF
+              image:
+                digest: ${APPROVER_POLICY_IMAGE_DIGEST}
+              app:
+                approveSignerNames:
+                  - clusterissuers.cert-manager.io/aerolvm-root
+                  - clusterissuers.cert-manager.io/aerolvm-data-plane-ca
+                  - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-selfsigned
+                  - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-ca
+              EOF
+                helm upgrade --install cert-manager-approver-policy "$chart" --namespace cert-manager \
+                  -f /tmp/values-approver-policy.yaml --wait --timeout 5m
+                # Its webhook checks each policy, and may answer a little after
+                # its pod is ready.
+                STEP="writing the cell's certificate approval policies"
+                local i
+                for i in $(seq 1 12); do
+                  approval_policies | kubectl apply -f - >/dev/null && return 0
+                  sleep 5
+                done
+                return 1
+              }
+
+              approval_policies() {
+                cat <<'EOF'
+              # The orchestrator's sub-CA, as the operator asks for it: a CA with
+              # organization AerolVM, for at most the operator's sub-CA lifetime.
+              # Its path length and extended key usage are checked by the operator
+              # before it asks (pkg/enrollwire), and approver-policy has no field
+              # for them.
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-operator-sub-ca }
+              spec:
+                allowed:
+                  isCA: true
+                  commonName: { value: "*", required: true }
+                  subject:
+                    organizations: { values: [AerolVM], required: true }
+                  usages: ["cert sign", "crl sign", "digital signature", "server auth", "client auth"]
+                constraints:
+                  maxDuration: 8760h
+                selector:
+                  issuerRef: { name: aerolvm-root, kind: ClusterIssuer, group: cert-manager.io }
+                  namespace: { matchNames: [aerolvm-system] }
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: Role
+              metadata: { name: aerolvm-operator-sub-ca, namespace: aerolvm-system }
+              rules:
+                - apiGroups: [policy.cert-manager.io]
+                  resources: [certificaterequestpolicies]
+                  verbs: [use]
+                  resourceNames: [aerolvm-operator-sub-ca]
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: RoleBinding
+              metadata: { name: aerolvm-operator-sub-ca, namespace: aerolvm-system }
+              roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-operator-sub-ca }
+              subjects:
+                - { kind: ServiceAccount, name: aerolvm-operator, namespace: aerolvm-system }
+              ---
+              # The gateways' and workers' certificates, which the operator makes
+              # in the cell's two namespaces and cert-manager asks for
+              # (charts/aerolvm/examples/approver-policy-external-ca.yaml, less a
+              # server's names: a remote cell runs none).
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-nodes }
+              spec:
+                allowed:
+                  commonName: { value: "*", required: true }
+                  dnsNames: { values: [aerolvm-cluster-node], required: true }
+                  uris: { values: ["node:*", "aerolvm-role:ingress", "aerolvm-role:worker"], required: true }
+                  usages: ["digital signature", "server auth", "client auth"]
+                constraints:
+                  privateKey: { algorithm: ECDSA }
+                selector:
+                  issuerRef: { name: aerolvm-data-plane-ca, kind: ClusterIssuer, group: cert-manager.io }
+                  namespace: { matchNames: [aerolvm-system, aerolvm-workers] }
+              ---
+              # The operator webhook's CA, from its own self-signed Issuer (not
+              # under the cell's root), and the webhook's serving certificate.
+              # The chart's issuerRef names no group, and a request copies it,
+              # so these select by kind and name alone.
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-operator-webhook-ca }
+              spec:
+                allowed:
+                  isCA: true
+                  commonName: { value: aerolvm-operator-ca, required: true }
+                  usages: ["digital signature", "key encipherment", "cert sign"]
+                selector:
+                  issuerRef: { name: aerolvm-operator-selfsigned, kind: Issuer }
+                  namespace: { matchNames: [aerolvm-system] }
+              ---
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-operator-webhook }
+              spec:
+                allowed:
+                  dnsNames:
+                    values: [aerolvm-operator.aerolvm-system.svc, aerolvm-operator.aerolvm-system.svc.cluster.local]
+                    required: true
+                  usages: ["digital signature", "key encipherment"]
+                selector:
+                  issuerRef: { name: aerolvm-operator-ca, kind: Issuer }
+                  namespace: { matchNames: [aerolvm-system] }
+              ---
+              # cert-manager asks for the three above for the Certificates.
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: ClusterRole
+              metadata: { name: aerolvm-cert-manager-policies }
+              rules:
+                - apiGroups: [policy.cert-manager.io]
+                  resources: [certificaterequestpolicies]
+                  verbs: [use]
+                  resourceNames: [aerolvm-nodes, aerolvm-operator-webhook-ca, aerolvm-operator-webhook]
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: ClusterRoleBinding
+              metadata: { name: aerolvm-cert-manager-policies }
+              roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: aerolvm-cert-manager-policies }
+              subjects:
+                - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
+              EOF
+              }
+
+              approved_condition() {
+                printf '{"type":"Approved","status":"True","reason":"AerolvmStackInstaller","message":"The EKS stack installer approves this trial CA once","lastTransitionTime":"%s"}' \
+                  "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              }
+
+              # $1: a trial CA's Certificate, in cert-manager. Its request waits:
+              # no policy lets cert-manager's account get a CA. The installer
+              # approves it, once, and only while it has no verdict.
+              approve_trial_ca() {
+                local cert="$1" ready reqs cr i
+                for i in $(seq 1 60); do
+                  ready="$(kubectl -n cert-manager get certificate "$cert" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" || ready=""
+                  [ "$ready" = True ] && return 0
+                  reqs="$(kubectl -n cert-manager get certificaterequests -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}')" || reqs=""
+                  for cr in $(printf '%s\n' "$reqs" | awk -v c="$cert" '$2 == c && NF == 2 {print $1}'); do
+                    # Appended to its conditions; a request with none yet has no
+                    # list to append to. One that fails is tried again next round.
+                    kubectl -n cert-manager patch certificaterequest "$cr" --subresource=status --type=json \
+                      -p "[{\"op\":\"add\",\"path\":\"/status/conditions/-\",\"value\":$(approved_condition)}]" >/dev/null 2>&1 ||
+                      kubectl -n cert-manager patch certificaterequest "$cr" --subresource=status --type=json \
+                        -p "[{\"op\":\"add\",\"path\":\"/status/conditions\",\"value\":[$(approved_condition)]}]" >/dev/null ||
+                      echo "CertificateRequest ${cr} is not approved yet; trying again"
+                  done
+                  sleep 5
+                done
+                return 1
+              }
+
               # The cell's own root and data-plane CAs, a trial root through
               # cert-manager: a self-signed root that signs the data-plane CA (the
               # gateways' and workers' certificates) and, through the operator,
@@ -1844,8 +2038,16 @@ Resources:
               # Before helm: the CAs, the data-plane CA's chain and pin, the key
               # store's settings, the token, and the chart values of a remote cell.
               managed_setup() {
+                approver_policy
+
                 STEP="making the cell's root and data-plane CAs"
                 trial_cas | kubectl apply -f -
+                local cert
+                for cert in aerolvm-root aerolvm-data-plane-ca; do
+                  STEP="approving the cell's trial CA ${cert} (its request waits in namespace cert-manager)"
+                  approve_trial_ca "$cert"
+                done
+                STEP="making the cell's root and data-plane CAs"
                 kubectl -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca \
                   --for=condition=Ready --timeout=5m
 
@@ -2011,26 +2213,50 @@ Resources:
                 # At most 30 minutes, and never past 50 minutes into the build:
                 # CodeBuild stops it at 55 (TimeoutInMinutes), and a stopped build
                 # cannot say where the enrollment got to. CODEBUILD_START_TIME is
-                # the build's start, in milliseconds.
-                local wait_s=1800 now
+                # the build's start, in milliseconds. The steps before may have
+                # used up that time: with under a minute left, it looks once
+                # and answers, while the answer can still reach CloudFormation.
+                # A cell that has already linked (a slow update) still passes.
+                local wait_s=1800 now waited=""
                 if [ -n "${CODEBUILD_START_TIME:-}" ]; then
                   now="$(date +%s)"
                   wait_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
                   [ "$wait_s" -le 1800 ] || wait_s=1800
-                  [ "$wait_s" -ge 60 ] || wait_s=60
                 fi
-                if ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
+                if [ "$wait_s" -lt 60 ]; then
+                  kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=0s ||
+                    waited="the build had no time left to wait, and"
+                elif ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
+                  waited="after ${wait_s} s"
+                fi
+                if [ -n "$waited" ]; then
                   local where
                   where="$(kubectl -n aerolvm-system get aerolcluster aerolvm \
                     -o jsonpath='{range .status.conditions[?(@.type=="Enrolled")]}{.reason}: {.message}{end}' 2>/dev/null)" || where=""
-                  echo "The cell did not link to Aerol in ${wait_s} s. Its Enrolled condition: ${where:-none yet}"
-                  STEP="waiting for the cell to link to Aerol: after ${wait_s} s its enrollment is at ${where:-no Enrolled condition yet}"
+                  echo "The cell has not linked to Aerol. Its Enrolled condition: ${where:-none yet}"
+                  STEP="waiting for the cell to link to Aerol: ${waited} its enrollment is at ${where:-no Enrolled condition yet}"
                   exit 1
                 fi
                 kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found >/dev/null
+
+                # The security checks, as on a stack that runs its own
+                # orchestrator, less the probe sandboxes: they need an API token,
+                # and a remote cell's come from Aerol's orchestrator. A CLI from
+                # before --no-probes would fail every probe row, so it is not run.
+                STEP="checking the cell with aerolvm k8s verify --no-probes"
+                local verify help
+                help="$(aerolvm k8s verify --help 2>&1)" || true
+                if [[ "$help" == *--no-probes* ]]; then
+                  verify="passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login to test the sandboxes' walls"
+                  cosign_tool || warn "cosign ${COSIGN_VERSION} could not be installed, so verify cannot check the images' signatures"
+                  if ! aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --no-probes; then
+                    verify="failed: read the installer log (log group ${LOG_GROUP})"
+                  fi
+                else
+                  verify="not run: the aerolvm CLI ${AEROLVM_VERSION} has no k8s verify --no-probes, and verify's sandbox probes need an API token from Aerol's orchestrator; run it after aerolvm login"
+                fi
                 trap - EXIT
-                respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running and linked to Aerol." \
-                  "not run: the cell is linked to Aerol (Enrolled), and aerolvm k8s verify needs an API token from Aerol's orchestrator for its sandbox probes; run it after aerolvm login"
+                respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running and linked to Aerol." "$verify"
               }
 
               install_aerolvm() {
@@ -2060,6 +2286,13 @@ Resources:
                 STEP="installing cert-manager ${CERT_MANAGER_VERSION}"
                 fetch /tmp/cert-manager.yaml "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
                 checksum "$CERT_MANAGER_SHA256" /tmp/cert-manager.yaml
+                # Managed mode: cert-manager's own approval off, in the manifest
+                # itself, so no apply ever turns it back on (the issuer guard,
+                # approval_off).
+                if [ -n "${API_URL:-}" ]; then
+                  approval_off
+                  STEP="installing cert-manager ${CERT_MANAGER_VERSION}"
+                fi
                 kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml >/dev/null
                 kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
 
@@ -2933,7 +3166,7 @@ Resources:
               # Checked on the first update from an older template too (no old
               # values): that update is most often an upgrade, a typo there is
               # likely, and a release does not leave GHCR.
-              keys = ("AerolvmVersion", "NitroSandboxes", "NestedVirtSandboxes")
+              keys = ("AerolvmVersion", "NitroSandboxes", "NestedVirtSandboxes", "ApiUrl")
               if old and unchanged(p, old, ctx, *keys):
                   return
               try:
@@ -2951,6 +3184,12 @@ Resources:
                   bad("AerolVM %s has no Nitro worker pools; NitroSandboxes needs a newer release." % version)
               if p["NestedVirtSandboxes"] == "Enabled" and not (re.search(r"(?m)^    warmPool:", values) and sized):
                   bad("AerolVM %s has no Firecracker with nested virtualization; NestedVirtSandboxes needs "
+                      "a newer release." % version)
+              # A remote cell made from Aerol's console starts with the one-time
+              # token, which the operator trades only from the release that has
+              # enrollmentTokenSecret.
+              if p.get("ApiUrl") and not re.search(r"(?m)^ +enrollmentTokenSecret:", values):
+                  bad("AerolVM %s cannot enroll a cell with the token from Aerol's console; managed mode needs "
                       "a newer release." % version)
 
 
@@ -3096,12 +3335,6 @@ Resources:
 
 
           MANAGED_INPUTS = ("ApiUrl", "JoinUrl", "LinkEndpoints", "EnrollUrl", "EnrollmentToken")
-          # The installer does not install a remote cell yet: until it does,
-          # a managed stack would make its AWS parts and then a cell that runs
-          # its own orchestrator, with the token unused. So it is refused.
-          MANAGED_NOT_READY = ("This template cannot install managed mode yet: it makes managed mode's AWS parts, "
-                               "and the install steps that use them come in a later release. Leave ApiUrl, JoinUrl, "
-                               "LinkEndpoints, EnrollUrl and EnrollmentToken empty.")
 
 
           def https_address(value):
@@ -3163,8 +3396,6 @@ Resources:
                       if not host or not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
                           bad("LinkEndpoints must be host:port addresses separated by commas, like "
                               "link.cell-1.example:443; %s is not one." % ep)
-              if ctx["running"] is None:
-                  bad(MANAGED_NOT_READY)
 
 
           # Every template parameter and what checks it here. A parameter
@@ -3383,9 +3614,16 @@ Outputs:
   Step1Kubeconfig:
     Description: Point kubectl at the cluster.
     Value: !Sub aws eks update-kubeconfig --region ${AWS::Region} --name ${Cluster}
+  # A remote cell has no admin token: its API tokens are made on Aerol's
+  # orchestrator, and its gateways refuse the admin token from the network.
   Step2Token:
+    Condition: NotManaged
     Description: The admin API token (SB_PAT_TOKEN).
     Value: export SB_PAT_TOKEN="$(kubectl -n aerolvm-system get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)"
+  Step2Login:
+    Condition: Managed
+    Description: Log in to Aerol's orchestrator, which makes this cell's API tokens. Then run aerolvm k8s verify to test the sandboxes' walls.
+    Value: !Sub aerolvm login ${ApiUrl}
   Step3Api:
     Description: Reach the API from your machine (SB_API_URL=http://127.0.0.1:21212). Apps in the cluster use InClusterApiUrl.
     Value: kubectl -n aerolvm-system port-forward svc/aerolvm-gateway 21212:21212

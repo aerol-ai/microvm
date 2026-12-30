@@ -1,6 +1,14 @@
 exit 0
 --- stdout
 resources:
+    - kind: DeniedNode
+      name: deniednodes
+      short_names:
+        - denied-nodes
+        - denied-node
+      singular_name: deniednode
+      verbs:
+        - get
     - kind: JoinToken
       name: jointokens
       short_names:

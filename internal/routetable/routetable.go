@@ -621,6 +621,8 @@ var apiRows = map[string]Row{
 	// Fleet admin: reads.
 	"GET /v1/cluster/brake":    call,
 	"GET /v1/cluster/unplaced": call,
+	// The deleted nodes, for the admin's check after a restore.
+	"GET /v1/cluster/denied-nodes": call,
 	// The admin's keep and delete after a restore: the customer's people
 	// only, never a fleet ticket (a delete destroys a tenant's sandbox).
 	// One call decides many rows, each its own write.

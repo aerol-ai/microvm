@@ -399,6 +399,10 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// so a worker sends the call to a server, and a server to the leader.
 	mux.Handle("POST "+PathPrefix+"/cluster/unplaced/keep", op(h.viaServers(nil, http.HandlerFunc(h.clusterUnplacedKeep))))
 	mux.Handle("POST "+PathPrefix+"/cluster/unplaced/delete", op(h.viaServers(nil, http.HandlerFunc(h.clusterUnplacedDelete))))
+	// The deleted nodes the cluster refuses (cluster_nodes.go), for the
+	// admin's check after a restore. The set lives in the servers' FSM, so
+	// a worker or gateway sends the read to a server.
+	mux.Handle("GET "+PathPrefix+"/cluster/denied-nodes", op(h.viaServers(nil, http.HandlerFunc(h.clusterDeniedNodes))))
 	// The create control (cluster_create_control.go): the pause of every
 	// new create and the cut-off grant. A change needs a named person.
 	mux.Handle("GET "+PathPrefix+"/cluster/create-control", op(http.HandlerFunc(h.clusterCreateControl)))

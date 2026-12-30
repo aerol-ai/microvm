@@ -175,6 +175,7 @@ var routePermissions = map[string]string{
 	"GET /v1/cluster/internal/wasm-migrate/{id}/export": "cluster.internal",
 	"GET /v1/cluster/brake":                             "fleet.admin",
 	"GET /v1/cluster/unplaced":                          "fleet.admin",
+	"GET /v1/cluster/denied-nodes":                      "fleet.admin",
 	"POST /v1/cluster/unplaced/keep":                    "fleet.admin",
 	"POST /v1/cluster/unplaced/delete":                  "fleet.admin",
 	"GET /v1/cluster/create-control":                    "fleet.admin",

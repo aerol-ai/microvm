@@ -322,3 +322,15 @@ func TestPeerReaches(t *testing.T) {
 		t.Fatal("rowMux took two patterns that conflict")
 	}
 }
+
+// TestDeniedNodesRowIsCustomerOnly pins the list of deleted nodes
+// (aerolvm get deniednodes) as a plain customer read: no fleet ticket opens
+// it, no peer or enrollment reaches it, and as a read it writes no action
+// log. Nothing else pinned the row, so a change to its callers went
+// unseen.
+func TestDeniedNodesRowIsCustomerOnly(t *testing.T) {
+	row, ok := Lookup(API, "GET /v1/cluster/denied-nodes")
+	if !ok || row != call || row.Callers != Customer || row.Ticket != "" || row.ActionLog.Logs() {
+		t.Fatalf("GET /v1/cluster/denied-nodes = %+v, %v; want call (Customer only, no ticket, no action log)", row, ok)
+	}
+}
