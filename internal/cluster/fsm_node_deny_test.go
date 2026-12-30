@@ -324,3 +324,31 @@ func TestClusterDeniedNodesCursor(t *testing.T) {
 		}
 	}
 }
+
+// A delete takes the deleted owner's last storage-obligation report out
+// of the live reports into the orphaned ones, from
+// storageCoverIndexFSMOpsVersion on, once: a retried delete moves nothing
+// more. Below the version the report stays live, as an older build keeps
+// it (storage_cover_index.go, #2702).
+func TestFSMDenyNodeOrphansTheOwnersStorageReport(t *testing.T) {
+	for _, tc := range []struct {
+		fv       int
+		orphaned bool
+	}{
+		{storageCoverIndexFSMOpsVersion - 1, false},
+		{storageCoverIndexFSMOpsVersion, true},
+	} {
+		l := newIndexLog(t)
+		l.apply(
+			activeCmd(tc.fv, 0, "v0.8.1", 1),
+			ownerReport("wkr-1", 1, 50, map[string]int{"n1": 2}),
+			denyCmd("wkr-1", 100),
+			denyCmd("wkr-1", 200),
+		)
+		_, live := l.f.obligationReports["wkr-1"]
+		kept, moved := l.f.orphanedReports[orphanedReportKey("wkr-1", 100)]
+		if live == tc.orphaned || moved != tc.orphaned || len(l.f.orphanedReports) > 1 || (moved && kept.Owed["n1"] != 2) {
+			t.Fatalf("fv %d: live %v, orphaned %v; want orphaned %v, once", tc.fv, live, l.f.orphanedReports, tc.orphaned)
+		}
+	}
+}

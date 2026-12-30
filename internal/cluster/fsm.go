@@ -772,6 +772,13 @@ type placementFSM struct {
 	// owes, REPLACED (never summed) on every newer report. Bounded by the
 	// number of sandbox-owning nodes; idle entries age out by log time.
 	obligationReports map[string]StorageObligationReport
+	// orphanedReports are the last reports of owners deleted since they
+	// made them, from storageCoverIndexFSMOpsVersion on, keyed by owner and
+	// delete stamp (orphanedReportKey; storage_cover_index.go). The owner
+	// never reports again, so each is kept as the record of the copies it
+	// counted: the view's OrphanedCopies. Bounded by the owners deleted
+	// while they still owed deletes.
+	orphanedReports map[string]StorageObligationReport
 	// owedNoJobPublished is what publishOwedNoJobLocked last put in
 	// owedNoJobGauge (storageOwedNoJob on the FSM New gives Raft; nil, so
 	// no publish, on any other), so the next publish sets only what
@@ -779,6 +786,10 @@ type placementFSM struct {
 	// from the two maps above and the attestations; never in the snapshot.
 	owedNoJobPublished map[string]int
 	owedNoJobGauge     *expvar.Map
+	// orphanedCopiesPublished and orphanedCopiesGauge are the same for
+	// storageOrphanedCopies (orphanedCopiesLocked).
+	orphanedCopiesPublished map[string]int
+	orphanedCopiesGauge     *expvar.Map
 	// restoreHoldReports is each node's latest held list after a restore
 	// (restore_hold_reports.go), REPLACED on every report. Bounded by the
 	// nodes times MaxRestoreHoldReportRows; a list under an older id or of
@@ -1057,6 +1068,7 @@ func newPlacementFSMWithRecoveryStore(store placementRecoveryStore) *placementFS
 		storageRetirements:           make(map[string]NodeStorageRetirement),
 		storageObligations:           make(map[string]StorageObligation),
 		obligationReports:            make(map[string]StorageObligationReport),
+		orphanedReports:              make(map[string]StorageObligationReport),
 		artifactCatalog:              make(map[string]*artifactCatalogKindState),
 		customHostnameIndex:          make(map[string]string),
 		auditACLs:                    make(map[string]AuditACL),
@@ -2345,7 +2357,7 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		f.applyDrainObligationLocked(cmd.NodeID, cmd.Drained, cmd.StampUnixNano)
 		return nil
 	case opReportStorageObligations:
-		f.applyObligationReportsLocked(cmd.ObligationReports, cmd.StampUnixNano)
+		f.applyObligationReportsLocked(cmd.ObligationReports, cmd.StampUnixNano, log.Index)
 		return nil
 	case opPublishArtifactCatalog:
 		// One chunk of one node's snapshot. Chunks accumulate in Pending and
@@ -2736,6 +2748,13 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 		}
 		rec := *cmd.StorageRetirement
 		rec.NodeID = nodeID
+		// The cover's index is the FSM's own word, never the proposer's
+		// (storage_cover_index.go); below the version it stays 0, as an
+		// older build, which drops the field, records it.
+		rec.CoverIndex = 0
+		if f.storageCoverIndexOn() {
+			rec.CoverIndex = f.attestationCoverIndexLocked(nodeID, log.Index)
+		}
 		f.storageRetirements[nodeID] = rec
 		// The attestation discharges the decommission job; the attestation
 		// row itself stays listed as the lasting proof.
@@ -4745,6 +4764,10 @@ type fsmSnapshotPayload struct {
 	// jobs and owner reports. Optional; older snapshots decode them nil.
 	StorageObligations map[string]StorageObligation
 	ObligationReports  map[string]StorageObligationReport
+	// OrphanedObligationReports are the deleted owners' last reports
+	// (storage_cover_index.go). Optional; a snapshot from before
+	// storageCoverIndexFSMOpsVersion decodes it nil.
+	OrphanedObligationReports map[string]StorageObligationReport
 	// ArtifactCatalog is the replicated template / JS-bundle metadata, keyed
 	// by kind. It carries the half-delivered publications as well as the
 	// committed ones, so restoring it and replaying the log suffix reaches
@@ -4915,6 +4938,14 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		r.Owed = normalizeOwed(r.Owed)
 		obligationReports[id] = r
 	}
+	var orphanedReports map[string]StorageObligationReport
+	if len(f.orphanedReports) > 0 {
+		orphanedReports = make(map[string]StorageObligationReport, len(f.orphanedReports))
+		for key, r := range f.orphanedReports {
+			r.Owed = normalizeOwed(r.Owed)
+			orphanedReports[key] = r
+		}
+	}
 	// BOTH the committed snapshots and the half-delivered ones. Pending state
 	// is replicated state: the first chunk of a publication changed it, so a
 	// snapshot that omits it does not describe the log position it claims to.
@@ -4944,6 +4975,7 @@ func (f *placementFSM) Snapshot() (raft.FSMSnapshot, error) {
 		storageRetirements: retirements,
 		storageObligations: obligations,
 		obligationReports:  obligationReports,
+		orphanedReports:    orphanedReports,
 		artifactCatalog:    catalog,
 		auditACLs:          auditACLs,
 		volumes:            f.volumesSnapshotLocked(),
@@ -5232,8 +5264,14 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	if f.obligationReports == nil {
 		f.obligationReports = make(map[string]StorageObligationReport)
 	}
-	// The gauge follows the restored jobs, reports and attestations, and
-	// drops a node the snapshot no longer owes anything to.
+	// Snapshots from before storageCoverIndexFSMOpsVersion carry no
+	// orphaned reports.
+	f.orphanedReports = payload.OrphanedObligationReports
+	if f.orphanedReports == nil {
+		f.orphanedReports = make(map[string]StorageObligationReport)
+	}
+	// The gauges follow the restored jobs, reports and attestations, and
+	// drop a node the snapshot no longer counts.
 	f.publishOwedNoJobLocked()
 	f.artifactCatalog = make(map[string]*artifactCatalogKindState, len(payload.ArtifactCatalog))
 	for kind, state := range payload.ArtifactCatalog {
@@ -5264,6 +5302,7 @@ type fsmSnapshot struct {
 	storageRetirements map[string]NodeStorageRetirement
 	storageObligations map[string]StorageObligation
 	obligationReports  map[string]StorageObligationReport
+	orphanedReports    map[string]StorageObligationReport
 	artifactCatalog    map[string]artifactCatalogSnapshotState
 	auditACLs          map[string]AuditACL
 	volumes            []models.Volume
@@ -5359,6 +5398,10 @@ func (s *fsmSnapshot) Persist(sink raft.SnapshotSink) (err error) {
 		ActionLog:          s.actionLog,
 		Cutoff:             s.cutoff,
 		RestoreHoldReports: s.restoreHoldReports,
+
+		// Nil below storageCoverIndexFSMOpsVersion, so gob writes nothing
+		// for it and the snapshot reads as an older build's.
+		OrphanedObligationReports: s.orphanedReports,
 	}); err != nil {
 		_ = sink.Cancel()
 		return fmt.Errorf("fsmSnapshot: encode: %w", err)

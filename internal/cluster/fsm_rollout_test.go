@@ -1276,3 +1276,23 @@ func TestFSMRolloutScopeReplayAndMixedVersion(t *testing.T) {
 		t.Fatalf("below the version: new %+v at %d\nold %+v at %d", got.rollout, got.fv, old.rollout, old.fv)
 	}
 }
+
+// A rollout's finalize that raises the active version across
+// storageCoverIndexFSMOpsVersion moves the deleted owners' storage
+// reports to the orphaned ones in that entry, as opSetActiveVersion does;
+// the entries before it move nothing (storage_cover_index.go, #2702).
+func TestFSMRolloutFinalizeCrossesStorageCoverIndex(t *testing.T) {
+	steps := scopeTestLog(storageCoverIndexFSMOpsVersion - 1)
+	l := newIndexLog(t)
+	l.apply(steps[0], ownerReport("w-gone", 1, 2, map[string]int{"n1": 2}), denyCmd("w-gone", 3))
+	for _, cmd := range steps[1 : len(steps)-1] {
+		l.apply(cmd)
+	}
+	if _, live := l.f.obligationReports["w-gone"]; !live || l.f.activeFVValue() != storageCoverIndexFSMOpsVersion-1 {
+		t.Fatalf("before the finalize: active %d, report live %v", l.f.activeFVValue(), live)
+	}
+	l.apply(steps[len(steps)-1])
+	if _, live := l.f.obligationReports["w-gone"]; live || l.f.activeFVValue() != storageCoverIndexFSMOpsVersion || len(l.f.orphanedReports) != 1 {
+		t.Fatalf("after the finalize: active %d, live %v, orphaned %v", l.f.activeFVValue(), live, l.f.orphanedReports)
+	}
+}

@@ -628,3 +628,28 @@ func TestApplyEncodedRefusesJoinOps(t *testing.T) {
 	}
 	_ = raft.Log{}
 }
+
+// The by-identity tombstone a fresh join writes records the join's log
+// index from storageCoverIndexFSMOpsVersion on, so an attestation of the
+// reused ID covers no report received after the join; below the version
+// it records none, as an older build (storage_cover_index.go, #2702).
+func TestFreshJoinTombstoneRecordsItsIndex(t *testing.T) {
+	for _, fv := range []int{storageCoverIndexFSMOpsVersion - 1, storageCoverIndexFSMOpsVersion} {
+		_, tok := testJoinToken(t, JoinRoleWorker, 10, 0, true)
+		l := newIndexLog(t)
+		l.apply(
+			activeCmd(fv, 0, "v0.8.1", 10),
+			putTokenCmd(tok, 10),
+			admitCmd(tok.ID, "wkr-1", JoinRoleWorker, testKey("old"), 10),
+			denyCmd("wkr-1", 20),
+		)
+		join := l.apply(admitCmd(tok.ID, "wkr-1", JoinRoleWorker, testKey("new"), 30))
+		want := uint64(0)
+		if fv >= storageCoverIndexFSMOpsVersion {
+			want = join
+		}
+		if tomb := l.f.revokedKeys[nodeCertsTombstoneKey("wkr-1")]; tomb.RevokedIndex != want || tomb.RevokedUnixNano != 20 {
+			t.Fatalf("fv %d: tombstone %+v, want index %d and the delete's stamp", fv, tomb, want)
+		}
+	}
+}

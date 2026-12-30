@@ -11,6 +11,8 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/models"
 )
 
 // owedGauge gives f a gauge of its own, so the test reads only what this
@@ -170,8 +172,8 @@ func TestOwedNoJobOfAReusedID(t *testing.T) {
 }
 
 // naiveObligationViews is the view as it was built before the one pass:
-// for each node, a walk of every report. The one pass must give the same
-// answer.
+// for each node, a walk of every report, live and orphaned. The one pass
+// must give the same answer.
 func naiveObligationViews(f *placementFSM, expected []string, now time.Time) []StorageObligationView {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -184,6 +186,9 @@ func naiveObligationViews(f *placementFSM, expected []string, now time.Time) []S
 		shown[nodeID] = true
 	}
 	for nodeID := range owedNoJob {
+		shown[nodeID] = true
+	}
+	for nodeID := range f.orphanedCopiesLocked() {
 		shown[nodeID] = true
 	}
 	if len(shown) == 0 {
@@ -209,6 +214,11 @@ func naiveObligationViews(f *placementFSM, expected []string, now time.Time) []S
 		}
 		return false
 	}
+	orphanedKeys := make([]string, 0, len(f.orphanedReports))
+	for key := range f.orphanedReports {
+		orphanedKeys = append(orphanedKeys, key)
+	}
+	sort.Strings(orphanedKeys)
 	var views []StorageObligationView
 	for nodeID := range shown {
 		v := StorageObligationView{NodeID: nodeID, ReusedID: f.reusedIDLocked(nodeID), Drained: f.drainedNodes[nodeID]}
@@ -237,11 +247,20 @@ func naiveObligationViews(f *placementFSM, expected []string, now time.Time) []S
 				staleForJob = append(staleForJob, entry)
 			}
 		}
+		for _, key := range orphanedKeys {
+			r := f.orphanedReports[key]
+			owed := r.Owed[nodeID]
+			if owed <= 0 || (!open && f.attestationCoversLocked(nodeID, r)) {
+				continue
+			}
+			v.OrphanedOwners = append(v.OrphanedOwners, StorageObligationReporter{NodeID: r.Reporter, Owed: owed, ReportedAt: time.Unix(0, r.ReceivedUnixNano).UTC()})
+			v.OrphanedCopies += owed
+		}
 		sort.Slice(v.Reporters, func(i, j int) bool { return v.Reporters[i].NodeID < v.Reporters[j].NodeID })
 		sort.Slice(staleForJob, func(i, j int) bool { return staleForJob[i].NodeID < staleForJob[j].NodeID })
 		v.StaleReporters = staleForJob
 		v.Complete = len(staleForJob) == 0
-		v.ReadyForAttestation = v.Complete && v.Holders == 0 && v.PendingDeletes == 0
+		v.ReadyForAttestation = open && v.Complete && v.Holders == 0 && v.PendingDeletes == 0
 		views = append(views, v)
 	}
 	sort.Slice(views, func(i, j int) bool { return views[i].NodeID < views[j].NodeID })
@@ -250,32 +269,45 @@ func naiveObligationViews(f *placementFSM, expected []string, now time.Time) []S
 
 // The one-pass view gives what a walk of every report per node gives, with
 // each node's reporters and stale reporters in ID order: random clusters of
-// jobs, attestations, holders, fresh and dead owners, and expected owners
-// with no report.
+// jobs, attestations, holders, fresh, dead and deleted owners, and
+// expected owners with no report, on both sides of
+// storageCoverIndexFSMOpsVersion. Every entry has its own log index, as
+// Raft gives it.
 func TestStorageObligationViewsOnePassMatchesTheWalk(t *testing.T) {
 	now := time.Unix(0, 100*int64(time.Hour))
 	rng := rand.New(rand.NewSource(2694))
 	for round := 0; round < 200; round++ {
 		f := newPlacementFSM()
+		var index uint64
+		apply := func(cmd command) {
+			index++
+			applyDenyLogAt(t, f, index, cmd)
+		}
+		apply(activeCmd(storageCoverIndexFSMOpsVersion-rng.Intn(2), 0, "v", 1))
 		nodes, owners := 1+rng.Intn(8), 1+rng.Intn(8)
 		node := func() string { return fmt.Sprintf("node-%d", rng.Intn(nodes)) }
+		owner := func() string { return fmt.Sprintf("owner-%d", rng.Intn(owners)) }
 		for i := 0; i < rng.Intn(4); i++ {
-			placeHolding(t, f, fmt.Sprintf("sb-%d", i), "owner-0", node(), node())
+			apply(command{Op: opPlace, SandboxID: fmt.Sprintf("sb-%d", i), OwnerNodeID: "owner-0", IncarnationID: fmt.Sprintf("inc-%d", i),
+				Spec: &models.CreateSandboxRequest{Image: "alpine"}, SecretRecipients: []string{"owner-0", node(), node()}})
 		}
 		at := now.Add(-3 * time.Hour).UnixNano()
 		for i := 0; i < 2+rng.Intn(10); i++ {
 			at += int64(rng.Intn(3)) * int64(time.Hour/2)
-			switch rng.Intn(4) {
+			switch rng.Intn(5) {
 			case 0:
-				drain(t, f, node(), rng.Intn(3) > 0, at)
+				apply(drainCmd(node(), rng.Intn(3) > 0, false, at))
 			case 1:
-				attestStorage(t, f, node(), at)
+				apply(retireCmd(node(), at-int64(rng.Intn(2))*int64(time.Hour)))
+			case 2:
+				apply(denyCmd(owner(), at))
 			default:
 				owed := map[string]int{}
 				for k := 0; k < rng.Intn(nodes+1); k++ {
 					owed[node()] = rng.Intn(4) - 1
 				}
-				report(t, f, at, StorageObligationReport{Reporter: fmt.Sprintf("owner-%d", rng.Intn(owners)), Seq: uint64(i + 1), Owed: owed})
+				apply(command{Op: opReportStorageObligations, StampUnixNano: at, ObligationReports: []StorageObligationReport{
+					{Reporter: owner(), Seq: uint64(i + 1), Owed: owed}}})
 			}
 		}
 		var expected []string
@@ -414,8 +446,8 @@ func TestOwedNoJobGaugeOnlyOnRaftsFSM(t *testing.T) {
 
 	c, cleanup := newTestCluster(t, "node1", true, nil)
 	defer cleanup()
-	if c.fsm.owedNoJobGauge != storageOwedNoJob {
-		t.Fatal("New did not give Raft's FSM the gauge")
+	if c.fsm.owedNoJobGauge != storageOwedNoJob || c.fsm.orphanedCopiesGauge != storageOrphanedCopies {
+		t.Fatal("New did not give Raft's FSM the gauges")
 	}
 	waitForLeader(t, c, 10*time.Second)
 	ctx := context.Background()

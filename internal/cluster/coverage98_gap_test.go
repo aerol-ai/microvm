@@ -816,7 +816,7 @@ func TestCov98MoreBranches(t *testing.T) {
 	f := &placementFSM{drainedNodes: map[string]bool{"n": true}}
 	f.applyObligationReportsLocked([]StorageObligationReport{{
 		Reporter: "r", Seq: 1, Owed: map[string]int{"n": 1},
-	}}, 1)
+	}}, 1, 1)
 	if owedEqual(map[string]int{"a": 1}, map[string]int{"a": 1, "b": 2}) {
 		t.Fatal("different owed sets")
 	}

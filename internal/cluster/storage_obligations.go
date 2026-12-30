@@ -84,6 +84,11 @@ type StorageObligationReport struct {
 	// ReceivedUnixNano is stamped by the leader when the batch is proposed,
 	// never by Apply: every replica must reach the same state from the log.
 	ReceivedUnixNano int64 `json:"received_unix_nano,omitempty"`
+	// ReceivedIndex is the log index of the entry that applied the report,
+	// from storageCoverIndexFSMOpsVersion on (0 before): an attestation
+	// covers the reports received at a lower index (attestationCoversLocked).
+	// The apply sets it; a sender's value is never kept.
+	ReceivedIndex uint64 `json:"received_index,omitempty"`
 }
 
 // StorageObligation is the open job for one draining node.
@@ -107,16 +112,18 @@ type StorageObligationReporter struct {
 type StorageObligationView struct {
 	NodeID   string    `json:"node_id"`
 	OpenedAt time.Time `json:"opened_at,omitempty"`
-	// NoJob marks a node that owners report owing deletes to, with no job
-	// open: "owed, no job". A live node shows here for a moment while its
-	// deletes are delivered. One that stays is a node the owners cannot
-	// reach, which no drain or delete turned into a job: a node that went
-	// away with no delete, a debt an owner reported only after a new
-	// machine took a deleted node's ID, or one reported after its job
-	// closed. The owners' deliveries end it, or an attestation of the
-	// node's storage, which covers the reports received before its time
-	// (attestationCoversLocked). It is never ready for attestation.
-	// SandboxdStorageOwedNoJob warns after 30 minutes.
+	// NoJob marks a node with no job open, listed because owners report
+	// owing it deletes (PendingDeletes, "owed, no job"), or because it may
+	// hold orphaned copies (OrphanedCopies; PendingDeletes is then 0). A
+	// live node shows here for a moment while its deletes are delivered.
+	// One that stays owed is a node the owners cannot reach, which no
+	// drain or delete turned into a job: a node that went away with no
+	// delete, a debt an owner reported only after a new machine took a
+	// deleted node's ID, or one reported after its job closed. The owners'
+	// deliveries end it, or an attestation of the node's storage, which
+	// covers the reports received before it (attestationCoversLocked). It
+	// is never ready for attestation. SandboxdStorageOwedNoJob warns after
+	// 30 minutes on the owed deletes only.
 	NoJob bool `json:"no_job,omitempty"`
 	// ReusedID marks an ID that a new machine has joined as since its
 	// delete (reusedIDLocked). A job is then the old machine's: check
@@ -136,14 +143,36 @@ type StorageObligationView struct {
 	PendingDeletes int `json:"pending_deletes"`
 	// Reporters are the owners that report owing this node something.
 	Reporters []StorageObligationReporter `json:"reporters,omitempty"`
+	// OrphanedCopies are the deletes owed to the node in the last reports
+	// of owners that were deleted since (from storageCoverIndexFSMOpsVersion
+	// on). No owner is left to send them. It is the count recorded when
+	// each owner was deleted, an upper bound: a live node retires such a
+	// copy itself once the owner's sandbox is gone or recreated
+	// (prepareSecretRefanoutRecord, every 10 minutes), and this count does
+	// not go down when it does. A live node keeps one when the placement is
+	// unbound or legacy (no seal generation or no recipients), when the
+	// placement's SecretRef differs from the row's, while the sandbox is
+	// under a cell hold (skipCellHeld), or while a scan's placement read
+	// fails. Attesting the node is then what clears it. It matters for a
+	// node that is down or gone: its storage job, which a drain or a
+	// delete opens, is what ends it, and an attestation of the node covers
+	// the orphaned reports as it covers live ones. Not in PendingDeletes,
+	// the no-job gauge or its alert; the gauge
+	// aerolvm_storage_orphaned_copies holds it, with no alert.
+	OrphanedCopies int `json:"orphaned_copies,omitempty"`
+	// OrphanedOwners are the deleted owners those copies are counted from,
+	// with their counts and the time of their last report.
+	OrphanedOwners []StorageObligationReporter `json:"orphaned_owners,omitempty"`
 	// StaleReporters are owners expected to report whose last report is too
 	// old (or absent). Their outbox is unknown, so PendingDeletes may be low.
 	StaleReporters []StorageObligationReporter `json:"stale_reporters,omitempty"`
 	// Complete is false whenever a reporter is stale: the counts are then a
 	// floor, never an all-clear.
 	Complete bool `json:"complete"`
-	// ReadyForAttestation: no copies left, no deletes owed, every reporter
-	// fresh. The job still stays open until an operator attests.
+	// ReadyForAttestation: a job is open, no copies left, no deletes owed,
+	// every reporter fresh. Orphaned copies do not hold it back: no owner
+	// will ever send their deletes, and the attestation covers them. The
+	// job still stays open until an operator attests.
 	ReadyForAttestation bool `json:"ready_for_attestation"`
 }
 
@@ -215,8 +244,17 @@ func (f *placementFSM) nodeHoldsSecretCopyLocked(nodeID string) bool {
 	return false
 }
 
+// nodeOwedByReportsLocked reports whether any owner's report names a
+// debt to nodeID. A deleted owner's report counts too (orphanedReports):
+// the copies it counts may still be on the node, so a drain or a delete
+// of the node opens its job for them as it did before the report moved.
 func (f *placementFSM) nodeOwedByReportsLocked(nodeID string) bool {
 	for _, r := range f.obligationReports {
+		if r.Owed[nodeID] > 0 {
+			return true
+		}
+	}
+	for _, r := range f.orphanedReports {
 		if r.Owed[nodeID] > 0 {
 			return true
 		}
@@ -261,72 +299,90 @@ func (f *placementFSM) closeObligationLocked(nodeID string) {
 // lost-quorum recovery's, would leave series no later apply deletes.
 var storageOwedNoJob = expvar.NewMap("aerolvm_storage_obligations_owed_no_job")
 
-// owedNoJobLocked sums, per node with no open job, the deletes the
-// owners' reports owe it. A report received no later than an
-// attestation of the node's storage does not count: the attestation
-// covers every copy distributed before it, and a live owner discharges
-// those deletes on its next outbox scan and then reports less. A dead
-// owner's last report never changes, so without this a node attested
-// after its job closed would be listed for good. The caller holds f.mu.
+// owedNoJobLocked sums, per node with no open job, the deletes the live
+// owners' reports owe it that show (debtListedLocked): a report an
+// attestation of the node covers does not count. The attestation covers
+// every copy distributed before it, and a live owner discharges those
+// deletes on its next outbox scan and then reports less. A dead owner's
+// last report never changes, so without the cover a node attested after
+// its job closed would be listed for good. A deleted owner's report is
+// not here at all (orphanedReports). The caller holds f.mu.
 func (f *placementFSM) owedNoJobLocked() map[string]int {
 	out := map[string]int{}
 	for _, r := range f.obligationReports {
 		for nodeID, n := range r.Owed {
-			if _, open := f.storageObligations[nodeID]; open || n <= 0 {
+			if n <= 0 {
 				continue
 			}
-			if f.attestationCoversLocked(nodeID, r) {
-				continue
+			if listed, open := f.debtListedLocked(nodeID, r); listed && !open {
+				out[nodeID] += n
 			}
-			out[nodeID] += n
 		}
 	}
 	return out
 }
 
+// debtListedLocked reports whether report r's debt to nodeID shows, in
+// the view and in the gauges: always while a job is open on the node
+// (open), and otherwise unless an attestation of the node covers r. The
+// view and both gauges read it, so they never disagree. The caller holds
+// f.mu.
+func (f *placementFSM) debtListedLocked(nodeID string, r StorageObligationReport) (listed, open bool) {
+	_, open = f.storageObligations[nodeID]
+	return open || !f.attestationCoversLocked(nodeID, r), open
+}
+
 // attestationCoversLocked reports whether the attestation of nodeID's
-// storage is fenced no earlier than report r was received, so it covers
-// every debt r names to the node. The two stamps come from different
-// clocks. r's is the log stamp of its entry. The fence is the wall clock
-// of the server that took the attestation, and for a reused ID the clamp
-// sets it back to the delete's stamp (clampRetirementToReusedID). So a
-// dead owner's report received after the fence stays listed: one received
-// between a reused ID's delete and its attestation, or one received just
-// before an attestation whose server's clock is behind the leader's. A
-// live owner's next report clears it. Comparing with the attestation
-// entry's own log stamp needs that stamp stored, an FSM change (#2702).
+// storage covers every debt report r names to the node.
+//
+// From storageCoverIndexFSMOpsVersion on, an attestation records its
+// CoverIndex, and it covers the reports received at a lower index: an
+// earlier entry in the log, whatever the clocks say. A report received
+// before the version has no index (0), and came before any attestation
+// that has one. For a reused ID the CoverIndex is no later than the
+// fresh join's (attestationCoverIndexLocked).
+//
+// An attestation without one (taken before the version, or of a reused
+// ID whose tombstone predates it) keeps the stamp rule: the fence is no
+// earlier than the time r was received. The two stamps come from
+// different clocks. r's is the leader's when it batched the report; the
+// fence is the clock of the server that took the attestation, and for a
+// reused ID the clamp sets it back to the delete's stamp
+// (clampRetirementToReusedID). So under that rule a dead owner's report
+// received after the fence stays listed: one received between a reused
+// ID's delete and its attestation, or one received just before an
+// attestation whose server's clock is behind the leader's. Attesting
+// again, once every server runs the version, gives the record its index,
+// which ends the second case. It does not for a reused ID whose fresh
+// join came before the version: its tombstone has no index, so every
+// attestation of it keeps the stamp rule (attestationCoverIndexLocked).
 // The caller holds f.mu.
 func (f *placementFSM) attestationCoversLocked(nodeID string, r StorageObligationReport) bool {
 	ret, attested := f.storageRetirements[nodeID]
-	return attested && ret.AttestedUnixNano >= r.ReceivedUnixNano
+	if !attested {
+		return false
+	}
+	if ret.CoverIndex > 0 {
+		return r.ReceivedIndex < ret.CoverIndex
+	}
+	return ret.AttestedUnixNano >= r.ReceivedUnixNano
 }
 
-// publishOwedNoJobLocked brings owedNoJobGauge in line with the FSM:
-// in-memory Sets and Deletes only, of the series that changed since the
-// last publish, so a node no longer owed (paid, attested, or a job
-// opened) leaves no series behind. Every apply that changes a job, a
-// report or an attestation, and Restore, calls it. A nil gauge (every
-// FSM but the one New hands Raft) publishes nothing. The caller holds
-// f.mu.
+// publishOwedNoJobLocked brings the two storage gauges in line with the
+// FSM: owedNoJobGauge (owedNoJobLocked) and orphanedCopiesGauge
+// (orphanedCopiesLocked). In-memory Sets and Deletes only, of the series
+// that changed since the last publish, so a node no longer counted (paid,
+// attested, or a job opened) leaves no series behind. Every apply that
+// changes a job, a report, an orphaned report or an attestation, and
+// Restore, calls it. A nil gauge (every FSM but the one New hands Raft)
+// publishes nothing. The caller holds f.mu.
 func (f *placementFSM) publishOwedNoJobLocked() {
-	gauge := f.owedNoJobGauge
-	if gauge == nil {
-		return
+	if f.owedNoJobGauge != nil {
+		f.owedNoJobPublished = publishNodeGauge(f.owedNoJobGauge, f.owedNoJobPublished, f.owedNoJobLocked())
 	}
-	now := f.owedNoJobLocked()
-	for nodeID := range f.owedNoJobPublished {
-		if _, still := now[nodeID]; !still {
-			gauge.Delete(nodeID)
-		}
+	if f.orphanedCopiesGauge != nil {
+		f.orphanedCopiesPublished = publishNodeGauge(f.orphanedCopiesGauge, f.orphanedCopiesPublished, f.orphanedCopiesLocked())
 	}
-	for nodeID, n := range now {
-		if was, ok := f.owedNoJobPublished[nodeID]; !ok || was != n {
-			v := new(expvar.Int)
-			v.Set(int64(n))
-			gauge.Set(nodeID, v)
-		}
-	}
-	f.owedNoJobPublished = now
 }
 
 // applyObligationReportsLocked replaces each reporter's snapshot with a newer
@@ -336,22 +392,40 @@ func (f *placementFSM) publishOwedNoJobLocked() {
 // triggered) and must still be visible. So does one naming a deleted ID that
 // a new machine already joined as, which took the cordon away, soon after
 // the delete (reportOpensJobOfReusedIDLocked).
-func (f *placementFSM) applyObligationReportsLocked(reports []StorageObligationReport, stamp int64) {
+//
+// From storageCoverIndexFSMOpsVersion on, each report records index, its
+// entry's (ReceivedIndex), and a report of a deleted owner that the leader
+// batched before the delete and applies after it goes to the orphaned
+// reports, where the delete moved that owner's last one: the owner never
+// reports again, so it is not a live report. It still opens a job as
+// any report does.
+func (f *placementFSM) applyObligationReportsLocked(reports []StorageObligationReport, stamp int64, index uint64) {
 	if f.obligationReports == nil {
 		f.obligationReports = make(map[string]StorageObligationReport)
 	}
+	coverIndexOn := f.storageCoverIndexOn()
 	for _, r := range reports {
 		reporter := strings.TrimSpace(r.Reporter)
 		if reporter == "" {
 			continue
 		}
-		if prev, ok := f.obligationReports[reporter]; ok && r.Seq <= prev.Seq {
-			continue
-		}
 		r.Reporter = reporter
 		r.Owed = normalizeOwed(r.Owed)
 		r.ReceivedUnixNano = stamp
-		f.obligationReports[reporter] = r
+		r.ReceivedIndex = 0
+		if coverIndexOn {
+			r.ReceivedIndex = index
+		}
+		if deny, denied := f.deniedNodes[reporter]; coverIndexOn && denied {
+			if len(r.Owed) == 0 || !f.keepOrphanedReportLocked(orphanedReportKey(reporter, deny.DeniedUnixNano), r) {
+				continue
+			}
+		} else {
+			if prev, ok := f.obligationReports[reporter]; ok && r.Seq <= prev.Seq {
+				continue
+			}
+			f.obligationReports[reporter] = r
+		}
 		for nodeID := range r.Owed {
 			if !f.drainedNodes[nodeID] && !f.reportOpensJobOfReusedIDLocked(nodeID, stamp) {
 				continue
@@ -394,16 +468,19 @@ func (f *placementFSM) storageObligationViews(expectedReporters []string, now ti
 	fresh := func(r StorageObligationReport) bool {
 		return r.ReceivedUnixNano > 0 && now.Sub(time.Unix(0, r.ReceivedUnixNano)) <= obligationStaleAfter
 	}
-	// One pass over the reports' debts gives each node its reporters. The
-	// nodes to show are every open job, then every node the owners owe
-	// with no job (NoJob), so a debt is never out of sight. It runs under
-	// the FSM's read lock, which every apply waits on, so the work is the
-	// number of debts, not nodes times reports, and the stale check is a
-	// set lookup, not a scan of the list. The reporters are walked in ID
-	// order, so each node's lists come out sorted.
+	// One pass over the reports' debts gives each node its reporters, and
+	// one over the orphaned reports its orphaned copies. The nodes to show
+	// are every open job, then every node the owners owe with no job
+	// (NoJob), then every node with orphaned copies, so a debt is never out
+	// of sight. Which debts show is debtListedLocked's call, as for the
+	// gauges. It runs under the FSM's read lock, which every apply waits
+	// on, so the work is the number of debts, not nodes times reports, and
+	// the stale check is a set lookup, not a scan of the list. The
+	// reporters are walked in ID order, so each node's lists come out
+	// sorted.
 	type owing struct {
-		reporters, stale []StorageObligationReporter
-		pending          int
+		reporters, stale, orphaned []StorageObligationReporter
+		pending, orphanedCopies    int
 	}
 	byNode := make(map[string]*owing, len(f.storageObligations))
 	staleExpected := make(map[string]bool, len(expectedReporters))
@@ -433,7 +510,7 @@ func (f *placementFSM) storageObligationViews(expectedReporters []string, now ti
 			if owed <= 0 {
 				continue
 			}
-			if _, open := f.storageObligations[nodeID]; !open && f.attestationCoversLocked(nodeID, r) {
+			if listed, _ := f.debtListedLocked(nodeID, r); !listed {
 				continue
 			}
 			o := byNode[nodeID]
@@ -449,6 +526,30 @@ func (f *placementFSM) storageObligationViews(expectedReporters []string, now ti
 				// or partitioned — keeps its last count AND is flagged.
 				o.stale = append(o.stale, entry)
 			}
+		}
+	}
+	keys := make([]string, 0, len(f.orphanedReports))
+	for key := range f.orphanedReports {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		r := f.orphanedReports[key]
+		reportedAt := time.Unix(0, r.ReceivedUnixNano).UTC()
+		for nodeID, n := range r.Owed {
+			if n <= 0 {
+				continue
+			}
+			if listed, _ := f.debtListedLocked(nodeID, r); !listed {
+				continue
+			}
+			o := byNode[nodeID]
+			if o == nil {
+				o = &owing{}
+				byNode[nodeID] = o
+			}
+			o.orphaned = append(o.orphaned, StorageObligationReporter{NodeID: r.Reporter, Owed: n, ReportedAt: reportedAt})
+			o.orphanedCopies += n
 		}
 	}
 	for nodeID := range f.storageObligations {
@@ -470,6 +571,7 @@ func (f *placementFSM) storageObligationViews(expectedReporters []string, now ti
 	views := make([]StorageObligationView, 0, len(byNode))
 	for nodeID, o := range byNode {
 		v := StorageObligationView{NodeID: nodeID, Holders: holders[nodeID], Reporters: o.reporters, PendingDeletes: o.pending,
+			OrphanedCopies: o.orphanedCopies, OrphanedOwners: o.orphaned,
 			ReusedID: f.reusedIDLocked(nodeID), Drained: f.drainedNodes[nodeID]}
 		job, open := f.storageObligations[nodeID]
 		v.NoJob = !open
@@ -485,9 +587,10 @@ func (f *placementFSM) storageObligationViews(expectedReporters []string, now ti
 		}
 		v.StaleReporters = staleForJob
 		v.Complete = len(staleForJob) == 0
-		// A no-job entry is never ready: it is listed only while deletes
-		// are owed to it, so PendingDeletes is above 0.
-		v.ReadyForAttestation = v.Complete && v.Holders == 0 && v.PendingDeletes == 0
+		// A no-job entry is never ready: with no job there is nothing to
+		// attest for. It is listed while deletes are owed to it, or while
+		// it may hold orphaned copies, which hold back no job.
+		v.ReadyForAttestation = open && v.Complete && v.Holders == 0 && v.PendingDeletes == 0
 		views = append(views, v)
 	}
 	sort.Slice(views, func(i, j int) bool { return views[i].NodeID < views[j].NodeID })

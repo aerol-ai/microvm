@@ -238,6 +238,8 @@ sudo sandboxd reset --yes
 
 The same list also shows a node that owners still owe deletes to while no job is open for it, for example a node that went away without a delete. Its entry has `"no_job": true`. When that lasts 30 minutes, the warning `SandboxdStorageOwedNoJob` fires. [Deletes owed with no job](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#deletes-owed-with-no-job-sandboxdstorageowednojob) says what to do.
 
+From cluster version 56, when you delete a node that owns sandboxes, the deletes it still owed show as `"orphaned_copies"` on the nodes they name, not as owed deletes. No owner is left to send them, and no alert fires on them. The count is an upper bound: a live node removes most such copies itself. For a node that is down or gone, wipe its disk and attest it, which clears the count. See [Orphaned copies](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#orphaned-copies).
+
 A machine that joins with the name of a node you deleted is ready to run sandboxes from cluster version 54. Before that, the delete's cordon stayed on the new machine, and it stays on a machine that joined that way before your cluster reached 54. `aerolvm get nodes` shows it as cordoned. Before you uncordon it, check `GET /v1/cluster/storage-retirements` for a job with `"reused_id": true` for that name. That job is for the old machine's disk. If there is one, do these steps in this order:
 
 1. Stop the new machine (`sudo systemctl stop sandboxd` on it). The cluster refuses to attest a name that gossip shows alive.

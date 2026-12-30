@@ -32,6 +32,14 @@ type NodeStorageRetirement struct {
 	// backwards, so a copy distributed a few hundred milliseconds before it
 	// would read as newer than the attestation and stay pinned forever.
 	AttestedUnixNano int64 `json:"attested_unix_nano"`
+	// CoverIndex says which owner reports the attestation covers in the
+	// "owed, no job" list: those received at a lower log index
+	// (attestationCoversLocked). The apply sets it from
+	// storageCoverIndexFSMOpsVersion on (attestationCoverIndexLocked); 0
+	// keeps the stamp rule. It is never the proposer's: the apply drops
+	// what the entry carries. It changes no discharge: owners compare
+	// copies with AttestedUnixNano.
+	CoverIndex uint64 `json:"cover_index,omitempty"`
 }
 
 // AttestedAt is the fence discharge decisions compare obligation provenance
