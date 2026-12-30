@@ -392,6 +392,24 @@ func inProcessWorker(t *testing.T) (ready *os.File, sock string, lns chan net.Li
 	return r, filepath.Join(shortTempDir(t), "w.sock"), lns
 }
 
+// readReadyPipe reads sandboxd's end of the ready pipe to its end, within a
+// bound: a worker that keeps its end open after a stop would otherwise
+// hang the read, and the whole package with it.
+func readReadyPipe(t *testing.T, r *os.File) []byte {
+	t.Helper()
+	if err := r.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(r)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("the ready pipe did not end (read %q): the worker kept its end open", got)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
 // awaitStoppedWorker waits for a runWorker stopped before its ready step
 // to return errStoppedBeforeReady. One that serves instead has its
 // listener closed, so it returns; one that never returns is left behind.
@@ -435,9 +453,8 @@ func TestRunWorkerStoppedBeforeReadyDoesNotServe(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- RunCLI([]string{sock}) }()
 	awaitStoppedWorker(t, done, lns)
-	got, err := io.ReadAll(r)
-	if err != nil || len(got) != 0 {
-		t.Fatalf("sandboxd read %q %v, want the end of the pipe (never served)", got, err)
+	if got := readReadyPipe(t, r); len(got) != 0 {
+		t.Fatalf("sandboxd read %q, want the end of the pipe (never served)", got)
 	}
 }
 
@@ -509,8 +526,8 @@ func TestRunWorkerWaitsForItsStopToExit(t *testing.T) {
 		done <- err
 	}()
 	// The ready step is over once the pipe ends, with no byte.
-	if got, err := io.ReadAll(r); err != nil || len(got) != 0 {
-		t.Fatalf("sandboxd read %q %v, want the end of the pipe (never served)", got, err)
+	if got := readReadyPipe(t, r); len(got) != 0 {
+		t.Fatalf("sandboxd read %q, want the end of the pipe (never served)", got)
 	}
 	// Nothing can end runWorker's wait while the stop is held, so a return
 	// within the bound is an early one.
