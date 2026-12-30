@@ -153,10 +153,15 @@ const HeaderActionLogCall = "X-Cluster-Action-Call"
 const maxActionLogCallHeader = 32 << 10
 
 // setActionLogCallHeader puts ctx's call on h, or takes away one a request
-// copied from its inbound request.
+// copied from its inbound request. A command context marked as running
+// for no call (commandContext) says so instead.
 func setActionLogCallHeader(ctx context.Context, h http.Header) {
 	call := ActionLogCallFrom(ctx)
 	if call == nil {
+		if commandRunsForNoCall(ctx) {
+			h.Set(HeaderActionLogCall, ActionLogNoCall)
+			return
+		}
 		h.Del(HeaderActionLogCall)
 		return
 	}

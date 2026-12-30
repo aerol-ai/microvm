@@ -206,13 +206,22 @@ func NewRecorder(st RecordStore, expect func() bool, warn func(msg string, args 
 // from any other caller would be one nobody vouches for. The command is
 // then kept with no call, which every server at version 53 would have
 // sent, so it pages.
+//
+// A server's command that says it runs for no call (cluster.ActionLogNoCall)
+// is expected to carry one even while this node still sees a server at
+// the version before: the server says so only once the cell's active
+// version is at 53. From anyone else the mark counts for nothing.
 func (rc *Recorder) Record(r *http.Request, route string, fromServer bool) {
 	if rc == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
 		return
 	}
 	rec := store.CellCommandRecord{Route: route, Target: r.URL.Path, ReceivedAt: rc.now(), ExpectCall: rc.expect()}
-	if call := cluster.ActionLogCallFromHeader(r.Header); call != nil && fromServer {
-		rec.CallID = cluster.ActionLogEventCallID(call.ID)
+	if fromServer {
+		if call := cluster.ActionLogCallFromHeader(r.Header); call != nil {
+			rec.CallID = cluster.ActionLogEventCallID(call.ID)
+		} else if cluster.ActionLogNoCallFromHeader(r.Header) {
+			rec.ExpectCall = true
+		}
 	}
 	if _, err := rc.store.RecordCellCommand(r.Context(), rec); err != nil {
 		recordFailuresTotal.Add(1)

@@ -183,11 +183,27 @@ func TestRecorder(t *testing.T) {
 	rc.Record(req(http.MethodHead, ""), moveRoute, true)
 	expect = true
 	rc.Record(req(http.MethodPost, callHeader(t, "call-peer")), moveRoute, false)
-	if len(st.recs) != 4 || recordedTotal.Value()-recorded != 4 {
+	// The node still sees a server at the version before: only a server's
+	// own "no call" mark makes the record expect one.
+	expect = false
+	rc.Record(req(http.MethodPost, cluster.ActionLogNoCall), moveRoute, true)
+	rc.Record(req(http.MethodPost, cluster.ActionLogNoCall), moveRoute, false)
+	rc.Record(req(http.MethodPost, ""), moveRoute, true)
+	expect = true
+	if len(st.recs) != 7 || recordedTotal.Value()-recorded != 7 {
 		t.Fatalf("records %+v", st.recs)
 	}
 	if r := st.recs[3]; r.CallID != "" || !r.ExpectCall {
 		t.Fatalf("a call from a caller that is no server was taken: %+v", r)
+	}
+	if r := st.recs[4]; r.CallID != "" || !r.ExpectCall {
+		t.Fatalf("a server's no-call mark: %+v", r)
+	}
+	if r := st.recs[5]; r.CallID != "" || r.ExpectCall {
+		t.Fatalf("a no-call mark from a caller that is no server: %+v", r)
+	}
+	if r := st.recs[6]; r.CallID != "" || r.ExpectCall {
+		t.Fatalf("no header from a server the node sees at the version before: %+v", r)
 	}
 	if r := st.recs[0]; r.CallID != "call-1" || r.Route != moveRoute || r.Target != "/v1/cluster/nodes/w-1/move" || !r.ReceivedAt.Equal(t0) || !r.ExpectCall {
 		t.Fatalf("first record %+v", r)

@@ -25,6 +25,8 @@ func commandRecorder(seen chan<- commandSeen) http.Handler {
 		got := commandSeen{method: r.Method, path: r.URL.Path}
 		if call := ActionLogCallFromHeader(r.Header); call != nil {
 			got.call = call.ID + " " + call.Target
+		} else if ActionLogNoCallFromHeader(r.Header) {
+			got.call = "no call"
 		} else if r.Header.Get(HeaderActionLogCall) != "" {
 			got.call = "unreadable"
 		}
@@ -237,6 +239,102 @@ func TestCommandsCarryTheirCall(t *testing.T) {
 	}
 	if got := nextCommand(t, seen); got.method != http.MethodGet || got.call != "" {
 		t.Fatalf("a status read = %+v", got)
+	}
+}
+
+// TestCommandsSayTheyRunForNoCall (#2661 review P3-2): once the cell's
+// active version is at actionLogCommandCallFSMOpsVersion, a remote cell's
+// command to a gateway or worker that runs for no call says so, so the
+// node expects a call even while it still sees a server at the version
+// before. A server, a read, a flat cluster and a cell below the version
+// get no mark, and a reader that predates it reads no call.
+func TestCommandsSayTheyRunForNoCall(t *testing.T) {
+	seen := make(chan commandSeen, 8)
+	srv, internalClient := newNodeBoundForwardServer(t, "s-1", "w-1", commandRecorder(seen))
+	index := newGossipMemberIndex()
+	w := Member{NodeID: "w-1", Role: config.NodeRoleWorker, APIURL: srv.URL, InternalURL: srv.URL, Alive: true, FSMOpsVersion: fsmOpsVersion}
+	index.upsert(w)
+	server := w
+	server.Role = config.NodeRoleServer
+	fsm := &placementFSM{rollout: &RolloutRecord{ID: "r-1", Direction: upgradewire.DirectionUpgrade}}
+	fsm.activeFV.Store(actionLogCommandCallFSMOpsVersion)
+	c := &Cluster{nodeID: "s-1", internalClient: internalClient, gossip: &gossipNode{memberIndex: index}, fsm: fsm, link: &orchestratorLink{}}
+	bg := context.Background()
+	withCall := ContextWithActionLogCall(bg, &ActionLogCall{ID: "call-evacuate", Target: "w-1"})
+	move := func(ctx context.Context, m Member) func() error {
+		return func() error {
+			_, err := c.moveCall(ctx, m, MoveAction{Action: "notice", IDs: []string{"sb-1"}})
+			return err
+		}
+	}
+	steps := []struct {
+		name     string
+		before   func()
+		send     func() error
+		wantPath string
+		wantCall string
+	}{
+		{"a move with no call", nil, move(bg, w), PublicNodesPath + "w-1" + MoveSuffix, "no call"},
+		{"a move with its call", nil, move(withCall, w), PublicNodesPath + "w-1" + MoveSuffix, "call-evacuate w-1"},
+		{"a restore hold's keep with no call", nil, func() error {
+			_, err := c.restoreHoldCall(bg, w, RestoreHoldAction{Action: "keep", SandboxID: "sb-1", Generation: "g-1"})
+			return err
+		}, PublicNodesPath + "w-1" + RestoreHoldActionSuffix, "no call"},
+		{"a step of a rollout with no call", nil, func() error {
+			_, err := clusterNodeClient{c: c}.Step(bg, w, UpgradeStepRequest{RolloutID: "r-1", Step: UpgradeStepStage})
+			return err
+		}, PublicNodesPath + "w-1" + NodeUpgradeStepSuffix, "no call"},
+		{"the pre-step with no call", nil, func() error {
+			_, err := c.UpgradePrepareOnPeer(bg, "w-1", &upgradewire.UpgradePrepareRequest{Op: "op-1"})
+			return err
+		}, PublicInternalUpgradePreparePath, "no call"},
+		{"a move to a server", nil, move(bg, server), PublicNodesPath + "w-1" + MoveSuffix, ""},
+		{"a cell below the version", func() { fsm.activeFV.Store(actionLogCommandCallFSMOpsVersion - 1) }, move(bg, w), PublicNodesPath + "w-1" + MoveSuffix, ""},
+		{"a flat cluster", func() { fsm.activeFV.Store(actionLogCommandCallFSMOpsVersion); c.link = nil }, move(bg, w), PublicNodesPath + "w-1" + MoveSuffix, ""},
+	}
+	for _, s := range steps {
+		if s.before != nil {
+			s.before()
+		}
+		if err := s.send(); err != nil {
+			t.Fatalf("%s: %v", s.name, err)
+		}
+		got := nextCommand(t, seen)
+		if got.method != http.MethodPost || got.path != s.wantPath || got.call != s.wantCall {
+			t.Fatalf("%s: the node got %+v, want POST %s with %q", s.name, got, s.wantPath, s.wantCall)
+		}
+	}
+	// A read says nothing: a node records no read.
+	c.link = &orchestratorLink{}
+	if _, err := (clusterNodeClient{c: c}).Status(bg, w, "op-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := nextCommand(t, seen); got.method != http.MethodGet || got.call != "" {
+		t.Fatalf("a status read = %+v", got)
+	}
+	if _, err := c.UpgradePrepareOnPeer(bg, "w-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := nextCommand(t, seen); got.method != http.MethodGet || got.call != "" {
+		t.Fatalf("the pre-step's read = %+v", got)
+	}
+
+	// A reader from before the mark (and the edge, forwardedActionLogCall)
+	// reads it as no call.
+	h := http.Header{}
+	h.Set(HeaderActionLogCall, ActionLogNoCall)
+	if ActionLogCallFromHeader(h) != nil || !ActionLogNoCallFromHeader(h) {
+		t.Fatal("the no-call mark reads as a call")
+	}
+	// A call wins over the mark, and a server's forward drops a copied one.
+	setActionLogCallHeader(ContextWithActionLogCall(context.WithValue(bg, noCallKey{}, true), &ActionLogCall{ID: "call-1"}), h)
+	if call := ActionLogCallFromHeader(h); call == nil || call.ID != "call-1" {
+		t.Fatalf("a call on a marked context = %q", h.Get(HeaderActionLogCall))
+	}
+	h.Set(HeaderActionLogCall, ActionLogNoCall)
+	setActionLogCallHeader(bg, h)
+	if h.Get(HeaderActionLogCall) != "" {
+		t.Fatal("a copied no-call mark survived a request with no call")
 	}
 }
 

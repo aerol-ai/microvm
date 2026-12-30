@@ -322,7 +322,9 @@ fires when:
   before; a week before for an upgrade step) to 2 minutes after it, and
   none carries the call id from a call of the right kind; or
 - the command named no call id, though every server of the cell sends
-  one.
+  one. A server says "no call" on such a command once every server of
+  the cell runs v0.8.0. So the node knows even while it still sees an
+  older server.
 
 A node takes the call id only from a command sent with a server's
 certificate. A command from any other node counts as one with no call
