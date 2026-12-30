@@ -570,9 +570,9 @@ One case writes no record for anyone: the cluster's audit gate is closed
 while a live member runs a build too old to read caller records. The
 `fleet ticket taken` log line is still written.
 
-Aerol's own action log (managed plane Phase 4g) is half built:
+Aerol's own action log (managed plane Phase 4g) is built:
 
-- Built: the cell writes it. Each call on an admin route of a remote
+- The cell writes it. Each call on an admin route of a remote
   cell that logs, from a ticket or from anyone else, writes events to an
   outbox in the cell's Raft state: the change itself (`in_apply`), or the
   call's `intent` and `outcome`. A refused call writes a `refused` event,
@@ -580,12 +580,18 @@ Aerol's own action log (managed plane Phase 4g) is half built:
   the customer's own audit log already. Each event has the next
   sequence number and a hash that chains it to the one before, so a
   reader sees a missing or changed event. A flat cluster writes none.
-- Not built yet: the part that brings the events to the customer. The
-  customer's gateways will pull them, write them to the customer's audit
-  export, and confirm. Until then the customer cannot read them, and the
-  outbox keeps the newest 10,000 events (4 MiB at most); older ones roll
-  off. The gauges `aerolvm_action_log_outbox_events` and
-  `aerolvm_action_log_outbox_bytes` on each server show how full it is.
+- Your gateways bring it to you. Each gateway pulls the events, checks
+  the hash chain against the last event it exported, and writes each
+  event to your audit export as its own object under
+  `<prefix>/action-log/cell=<cell id>/`. Then it confirms the last event
+  it wrote, with that event's hash. The cell drops the events up to there
+  only when that hash is its own. A gateway that finds a missing number,
+  a broken chain or an event it cannot take confirms nothing more, and
+  pages, until one of your people checks it and releases it. With no
+  audit export set, nothing is confirmed: the outbox keeps the newest
+  10,000 events (4 MiB at most), and older ones roll off. To check that
+  it works, and for its alerts (`SandboxdActionLog*`), see
+  [action-log.md](action-log.md#check-that-it-works).
 
 Each sandbox delete and API token delete now says who proposed it: one
 of your nodes, or one of the cell's servers. A token you revoke at your
