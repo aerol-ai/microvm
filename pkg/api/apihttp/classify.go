@@ -727,11 +727,12 @@ func Classify(err error) Classification {
 	// restart in progress). The write never reached the FSM: retryable.
 	case errors.Is(err, cluster.ErrMembershipPending):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.LeaderChangeRetryAfterSeconds, Message: "the cluster leader does not see this node yet (a leader change or restart is in progress); retry shortly", LogLevel: slog.LevelInfo, Log: true}
-	// A restarted node whose placement view has not caught up cannot prove a
-	// sandbox is gone: retry, never 404 (a client that trusts a 404 leaks
+	// A node whose placement view has not caught up (after a restart, or a
+	// leader whose round before an attestation did not finish) cannot prove
+	// a sandbox is gone: retry, never 404 (a client that trusts a 404 leaks
 	// the sandbox, its secrets and its capacity).
 	case errors.Is(err, cluster.ErrNotCaughtUp):
-		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.CatchUpRetryAfterSeconds, Message: "this node is catching up with the cluster after a restart; retry shortly"}
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.CatchUpRetryAfterSeconds, Message: "this node is still catching up with the cluster's records; retry shortly"}
 	// A failover.policy=recreate sandbox paused because its node could not
 	// confirm it still owns it: retry, by then the node has either resumed
 	// it or learned where it moved.

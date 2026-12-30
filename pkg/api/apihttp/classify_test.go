@@ -1185,3 +1185,13 @@ func TestClassifyHostKindTheHelperDoesNotStartKeepsTheFix(t *testing.T) {
 		}
 	}
 }
+
+// ErrNotCaughtUp answers a restarted node and a leader whose round before
+// an attestation did not finish, so the client's message names neither
+// cause alone.
+func TestClassifyNotCaughtUpNamesNoSingleCause(t *testing.T) {
+	c := Classify(fmt.Errorf("storage retirement: %w", cluster.ErrNotCaughtUp))
+	if c.Status != http.StatusServiceUnavailable || !strings.Contains(c.Message, "catching up with the cluster's records") || strings.Contains(c.Message, "restart") {
+		t.Fatalf("status %d, message %q", c.Status, c.Message)
+	}
+}
