@@ -508,6 +508,51 @@ spec:
                         required:
                         - cellID
                         type: object
+                      keyStore:
+                        description: |-
+                          KeyStore wraps the control ring the servers hold with a key store
+                          (wrapped custody, SB_CREDENTIAL_KEY_CUSTODY=wrapped), so the ring is
+                          never a plain file on their volumes. The first server's init writes
+                          the ring wrapped, and a server join copies the wrapped file. Unset:
+                          a plain key file on each server's volume.
+
+                          It is fixed once the cell starts (status.controlRing): the servers
+                          would otherwise hold rings of two kinds, or under two keys, partway
+                          through a restart. A change after that is refused, with the reason
+                          ControlRingChanged, and nothing is restarted. To move a running
+                          cell, make a new one. Only ServiceAccountAnnotations may change.
+                          A shared operator (a trial cell's) refuses it: it may not make the
+                          servers' account. Hand the cell to an operator of its own first.
+                        properties:
+                          awsKMSKeyID:
+                            description: |-
+                              AWSKMSKeyID is the AWS KMS key that wraps the ring: a key id, key
+                              ARN, alias name or alias ARN (SB_SECRET_AWS_KMS_KEY_ID). A plain
+                              value, not a Secret: it names the key and grants nothing. With an
+                              ARN the servers call KMS in the key's region (AWS_REGION); with a
+                              bare id or alias name, in the region their AWS identity gives.
+                            maxLength: 2048
+                            minLength: 1
+                            pattern: ^\S+$
+                            type: string
+                          provider:
+                            description: 'Provider is the key store: awskms, the only
+                              one for now.'
+                            enum:
+                            - awskms
+                            type: string
+                          serviceAccountAnnotations:
+                            additionalProperties:
+                              type: string
+                            description: |-
+                              ServiceAccountAnnotations go on <cluster>-server, such as IRSA's
+                              eks.amazonaws.com/role-arn. They may change while the cell runs: a
+                              server takes its identity when its pod starts.
+                            type: object
+                        required:
+                        - awsKMSKeyID
+                        - provider
+                        type: object
                       linkEndpoints:
                         description: |-
                           LinkEndpoints are the addresses, host:port, that remote gateways
@@ -1635,6 +1680,30 @@ spec:
                   - type
                   type: object
                 type: array
+              controlRing:
+                description: |-
+                  ControlRing is the custody a control-only cell's servers keep their
+                  ring in. It follows spec.orchestrator.controlOnly.keyStore until the
+                  cell starts and is kept after: a later change of the spec is
+                  refused, since the servers, restarted one at a time, would hold
+                  rings of two kinds. A server pod is made with the custody recorded
+                  here.
+                properties:
+                  awsKMSKeyID:
+                    type: string
+                  custody:
+                    description: |-
+                      Custody is file (a plain key file) or wrapped (by the key store
+                      below).
+                    enum:
+                    - file
+                    - wrapped
+                    type: string
+                  provider:
+                    type: string
+                required:
+                - custody
+                type: object
               dataRing:
                 description: |-
                   DataRing is the data ring a remote cell's gateways and workers

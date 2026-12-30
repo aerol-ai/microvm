@@ -352,6 +352,7 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 
 	setEnv(&pod.Spec, AgentContainer, nodeEnv(in))
 	addOrchestrator(&pod.Spec, in)
+	useServerAccount(pod, in)
 	if externalCA(c) {
 		useNodeCert(&pod.Spec, n.Name, in.Maintenance)
 		addCAPins(&pod.Spec, c, in.Maintenance)

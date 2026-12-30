@@ -199,6 +199,10 @@ func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reade
 // #2463), and never patches or deletes one.
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// A control-only cell's server account, with wrapped custody
+// (control_ring.go): read past the cache, so no list or watch, and never
+// deleted (its owner reference does that).
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;create;update
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 // Pod mode: each worker's gateway policy in the sandbox namespace (podmode.go).
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;create;update;delete
@@ -274,6 +278,8 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	// ringFromPods and syncSharedRing set a new record; neither writes
 	// through this one.
 	storedRing := c.Status.InsecureSharedRing
+	// The control ring's custody record (#2660) the same way.
+	storedCustody := c.Status.ControlRing
 	// The checks below read the cell's nodes; listed once, only if one of
 	// them runs.
 	var nodes []v1.AerolNode
@@ -307,6 +313,9 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 	}
 	why, reason := refuseSpec(&c), "Unsupported"
+	if why == "" && r.TrialsOnly {
+		why = sharedKeyStore(&c)
+	}
 	if why == "" {
 		var err error
 		if why, err = r.refuseLabRingInEnterprise(ctx, &c); err != nil {
@@ -335,7 +344,17 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		// ring that pod does not hold, and nothing would refuse. So the
 		// nodes are listed again past the cache, only on this pass; if
 		// one exists, the pass waits for the cache, writing nothing.
-		if rec := c.Status.InsecureSharedRing; !ringStarted(&c, nodes) && (rec == nil || *rec != insecureSharedRing(&c)) {
+		// The control ring's record (#2660) moves the same way, so the
+		// same wait holds for it.
+		ringMoves := func() bool {
+			rec := c.Status.InsecureSharedRing
+			return rec == nil || *rec != insecureSharedRing(&c)
+		}
+		custodyMoves := func() bool {
+			rec := c.Status.ControlRing
+			return rec == nil || *rec != wantControlRing(&c)
+		}
+		if !ringStarted(&c, nodes) && (ringMoves() || custodyMoves()) {
 			fresh, err := listNodes(ctx, r.apiReader(), &c)
 			if err != nil {
 				return ctrl.Result{}, err
@@ -352,6 +371,25 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 		} else if ring := syncSharedRing(&c, nodes); why == "" && ring != "" {
 			why, reason = ring, "SharedRingChanged"
+		}
+		// The control ring's custody (#2660), on every pass as the shared
+		// ring is. A started cell with no record reads it from its server
+		// pods first, as ringFromPods does.
+		mixed := ""
+		if c.Status.ControlRing == nil && ringStarted(&c, nodes) {
+			var err error
+			if mixed, err = r.controlRingFromPods(ctx, &c, nodes); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		// Servers in two custodies: no record, so not syncControlRing
+		// either, which would record the spec.
+		if mixed != "" {
+			if why == "" {
+				why, reason = mixed, "ControlRingMixed"
+			}
+		} else if custody := syncControlRing(&c, nodes); why == "" && custody != "" {
+			why, reason = custody, "ControlRingChanged"
 		}
 	}
 	if why == "" && !meta.IsStatusConditionTrue(c.Status.Conditions, CondBootstrapped) {
@@ -379,7 +417,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	meta.RemoveStatusCondition(&c.Status.Conditions, CondRefused)
 	// The spec passed checkEdgeSettings: say what its host zones rest on.
 	r.syncEdgeHostZoneRisk(&c)
-	if !ringStarted(&c, nodes) && !sameRing(storedRing, c.Status.InsecureSharedRing) {
+	if !ringStarted(&c, nodes) && (!sameRing(storedRing, c.Status.InsecureSharedRing) || !sameCustody(storedCustody, c.Status.ControlRing)) {
 		// #2256: the node controller makes a server's pod from the stored
 		// record, or from the annotation while there is none. A record set
 		// only in memory, in the pass that makes the first node, is lost
@@ -412,6 +450,12 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	if err := r.ensureRemoteObjects(ctx, &c); err != nil {
+		return ctrl.Result{}, err
+	}
+	// Before ensureServers: a server pod made with wrapped custody runs as
+	// this account, and the API server refuses a pod whose account does
+	// not exist.
+	if err := r.ensureServerAccount(ctx, &c); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.syncEdgeSecret(ctx, &c); err != nil {

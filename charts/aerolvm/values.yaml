@@ -1164,6 +1164,33 @@ cluster:
         # can still say True for the old spec), move the fleet manager to
         # it, then make it ticketKey.
         ticketKeyNext: ""
+      # A key store that wraps the control ring the servers hold. Empty:
+      # each server keeps the ring as a plain key file on its volume. Set:
+      # the first server writes the ring wrapped, and a server that joins
+      # copies the wrapped file. Set it before the cell first starts: once
+      # it has, the operator refuses a change (reason ControlRingChanged)
+      # and restarts nothing. Only serviceAccountAnnotations may change.
+      # Not for a trial cell the shared operator runs (cluster.operator.enabled
+      # false): it may not make the servers' account.
+      #
+      # The servers then run as their own ServiceAccount, <cluster>-server
+      # (the operator makes it, with no Kubernetes rights and no API token
+      # in the pod). Give the key's rights to that account alone: EKS Pod
+      # Identity, or IRSA through serviceAccountAnnotations. The role needs
+      # kms:Encrypt, kms:Decrypt and kms:DescribeKey on the key. With
+      # audit.credentials.serviceAccount on, the servers no longer run as
+      # <release>-node: the account gets its annotations too (these win),
+      # so trust the account in that role as well, or give the role here
+      # the audit store's rights.
+      keyStore:
+        # awskms, the only one for now.
+        provider: ""
+        # The key: a key id, key ARN, alias name or alias ARN. A plain
+        # value: it names the key and grants nothing.
+        awsKMSKeyID: ""
+        # The key's region, when the servers' identity gives none.
+        awsRegion: ""
+        serviceAccountAnnotations: {}
   # The Kubernetes agent-sandbox API (C17; docs: Kubernetes API): the
   # gateways serve agents.x-k8s.io/v1beta1 Sandbox, so `kubectl get
   # sandboxes` and agent-sandbox clients work against AerolVM. Namespace N

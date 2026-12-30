@@ -439,6 +439,14 @@ rules:
     verbs: [create]
   {{- end }}
   {{- if $release }}
+  # A control-only cell's server account, with a key store for its ring
+  # (orchestrator.controlOnly.keyStore, #2660): the operator makes it and
+  # keeps its annotations. Read past the cache, so no list or watch. Any
+  # account here could be named in a pod, which the pods rule above
+  # allows already; this one holds no Kubernetes rights.
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    verbs: [get, create, update]
   - apiGroups: [aerolvm.io]
     resources: [aerolclusters, aerolnodes]
     verbs: [get, list, watch, create, update, patch, delete]
