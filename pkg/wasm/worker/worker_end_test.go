@@ -172,6 +172,21 @@ func endSupervisor(t *testing.T, modes ...string) (*Supervisor, *endNotes, strin
 	// A child that ends by itself right after it says it is ready
 	// ("selfkill", "panic") still gets its ready read: the watch waits for
 	// the byte ahead of the pipe's end (awaitReadyWatch).
+	if stopChildUnready[modes[0]] {
+		// It never says ready: its ready step ends with the pipe's end
+		// instead. A ready byte is waited for too, so a worker that says
+		// ready after all fails on what Stop notes, not here.
+		sup.mu.Lock()
+		ready, readyDone := sup.slots["sb-end"].ready, sup.slots["sb-end"].readyDone
+		sup.mu.Unlock()
+		select {
+		case <-ready:
+		case <-readyDone:
+		case <-time.After(20 * time.Second):
+			t.Fatalf("the %s child never ended its ready step", modes[0])
+		}
+		return sup, notes, sock
+	}
 	if !readyWithin(sup.Ready("sb-end"), 20*time.Second) {
 		t.Fatalf("the %s child never said it was ready", modes[0])
 	}
@@ -194,6 +209,9 @@ func TestSupervisorNotesUndrainedEnds(t *testing.T) {
 	}{
 		{name: "a worker that drains on SIGTERM", modes: []string{"serve"}, how: "stop"},
 		{name: "a worker that has not served yet", modes: []string{"early"}, how: "stop"},
+		// Its stop drained before it said ready, so it never says it: it
+		// served nothing, though Stop kills it after the grace.
+		{name: "a worker stopped before it says ready, then slow to exit", modes: []string{"stop-before-ready"}, how: "stop"},
 		{name: "a worker that ignores SIGTERM", modes: []string{"ignore"}, how: "stop", want: WorkerEndKilled},
 		{name: "a worker whose last write failed", modes: []string{"unwritten"}, how: "stop", want: WorkerEndUnwritten},
 		// #2620: Stop kills these after the grace, but the drain landed.
