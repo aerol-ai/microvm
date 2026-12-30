@@ -267,6 +267,53 @@ func TestLastWitnessedHead(t *testing.T) {
 			head: headA, ok: true,
 		},
 		{
+			// A clock that ran three days ahead is put right: the node's
+			// last head is in a folder after its tomorrow. The reader skips
+			// that folder; the node must not, or it reads no head and
+			// refuses to boot.
+			name: "a clock put back three days, first days of a node",
+			setup: func(t *testing.T, f *fixture) {
+				f.day = day1
+				f.ship(t, headA)
+				f.day = day1.AddDate(0, 0, 1)
+				f.ship(t, headB)
+				f.day = day1.AddDate(0, 0, -2)
+			},
+			head: headB, ok: true,
+		},
+		{
+			// ... or it reads an older real day's head, which pages as a
+			// foreign head.
+			name: "a clock put back three days, an older day too",
+			setup: func(t *testing.T, f *fixture) {
+				f.day = day1.AddDate(0, 0, -5)
+				f.ship(t, headA)
+				f.day = day1
+				f.ship(t, headB)
+				f.day = day1.AddDate(0, 0, -3)
+			},
+			head: headB, ok: true,
+		},
+		{
+			// A folder that names no date is never the node's: it sorts
+			// after the real days, but is skipped.
+			name: "a folder that names no date is not the newest day",
+			setup: func(t *testing.T, f *fixture) {
+				f.day = day1
+				f.ship(t, headA)
+				f.fake.Put(testBucket, NodePrefix("witness/", testNode)+"day=2026-10-09x/head.json", []byte(`{"node_id":"`+testNode+`","head_hex":"`+headB+`"}`))
+				f.day = day1.AddDate(0, 0, 3)
+			},
+			head: headA, ok: true,
+		},
+		{
+			name: "only a folder that names no date",
+			setup: func(t *testing.T, f *fixture) {
+				f.fake.Put(testBucket, NodePrefix("witness/", testNode)+"day=2026-10-0x/head.json", []byte(`{"node_id":"`+testNode+`","head_hex":"`+headB+`"}`))
+			},
+			ok: false,
+		},
+		{
 			name: "delete marker on today's key never falls back to yesterday",
 			setup: func(t *testing.T, f *fixture) {
 				f.day = day1
