@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -28,7 +29,7 @@ func TestStorageOwedNoJobAlertRule(t *testing.T) {
 	}
 	registered := goMetricLiterals(t, root)
 	for _, m := range regexp.MustCompile(`aerolvm_[a-z0-9_]+`).FindAllString(r.Expr, -1) {
-		if !registered[m] {
+		if !slices.Contains(chartTargetLabels, m) && !registered[m] {
 			t.Fatalf("queries %s, which no Go code registers", m)
 		}
 	}

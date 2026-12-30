@@ -83,13 +83,17 @@ fires, and no pass counts as finished, so `SandboxdActionLogExportStalled`
 fires too. The hold is saved in the cursor file, so a container restart
 keeps it. A pod replaced on Kubernetes loses it, because the gateway's
 state is on an `emptyDir`. The new pod starts with no cursor. It counts
-that in `aerolvm_action_log_export_cursor_missing_total` (the `key`
-label is the export's kind) and logs "starts with no cursor". The cell
-still holds every event after the last confirm, so the new pod pulls
-and checks the same events, and a break among them holds it again. The
-first of them chains to the last confirmed event: an S3 or file export
-can read that one back to check it, a webhook or a bus cannot. So on a
-webhook or a bus, `SandboxdActionLogExportCursorLost` warns; see
+that in `aerolvm_action_log_export_cursor_missing_total` and logs
+"starts with no cursor". The `key` label is the export's kind. The
+`key2` label is `yes` if the export can be read back and `no` if it
+cannot, as the backend answers. The cell still holds every event after
+the last confirm, so the new pod pulls and checks the same events, and
+a break among them holds it again. The first of them chains to the last
+confirmed event. An S3 export can read that one back to check it. So
+can a file export, but only if its disk outlived the pod: a file on the
+lost disk has nothing to read. A webhook, a bus or stdout cannot read
+back at all. On those (`key2="no"`), `SandboxdActionLogExportCursorLost`
+warns; see
 [Export cursor lost](#export-cursor-lost-sandboxdactionlogexportcursorlost).
 The gateway's log line "action-log export: stopping" or "an event does not
 chain" names the number and why.
@@ -302,15 +306,23 @@ fires.
 
 ## Export cursor lost (`SandboxdActionLogExportCursorLost`)
 
-A gateway on a webhook or a bus export started with no cursor while the
-cell already exports. This warning only asks a person to check.
+A gateway on an export that cannot be read back (a webhook, a bus or
+stdout) started with no cursor while the cell already exports. This
+warning only asks a person to check.
+
+**Expected once per replaced gateway pod.** Every rollout or eviction of
+a gateway pod on such an export fires it once for the new pod. There is
+nothing to do if the old instance shows no `SandboxdActionLogChainBreak`
+and no `SandboxdActionLogExportRewound`. The gateway cannot tell a new
+pod from one that lost a hold: both start with an empty state folder at
+the cell's last confirm. So the alert does not skip new pods.
 
 **Why it matters.** The cursor file holds a hold (see
 [How a gateway checks the cell](#how-a-gateway-checks-the-cell)). A pod
 replaced on Kubernetes loses the file. The new pod pulls the same events
 and holds again on a break among them. But it cannot check the first
-event against the export, because a webhook or a bus cannot be read
-back. So a hold on that first event can be lost.
+event against the export, because the export cannot be read back. So a
+hold on that first event can be lost.
 
 **What to check.**
 

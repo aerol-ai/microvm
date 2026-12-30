@@ -1457,16 +1457,16 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-stalled-sandboxdactionlogexportstalled"
       - alert: SandboxdActionLogExportCursorLost
         expr: |
-          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}[10m])) > 0
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_export_cursor_missing_total{key2="no"}[10m])) > 0
           or
-          count by (aerolvm_cluster, instance) (aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"} > 0 unless max_over_time(aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}[10m] offset 10m))
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_export_cursor_missing_total{key2="no"} > 0 unless max_over_time(aerolvm_action_log_export_cursor_missing_total{key2="no"}[10m] offset 10m))
         for: 0m
         labels:
           severity: warning
           component: action-log
         annotations:
-          summary: "a gateway on a webhook or bus export started with no cursor"
-          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) started with no action-log cursor while the cell already exports: a new gateway, or one whose state was lost (a pod replaced on an emptyDir). A hold it had is gone with its cursor, and a webhook or bus export cannot be read back, so it may not form again by itself. Check whether the old gateway held."
+          summary: "a gateway on an export that cannot be read back started with no cursor"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) started with no action-log cursor while the cell already exports: a new gateway, or one whose state was lost (a pod replaced on an emptyDir). A hold it had is gone with its cursor, and its export (a webhook, a bus or stdout) cannot be read back, so it may not form again by itself. Expected once per replaced gateway pod: nothing to do if the old instance shows no SandboxdActionLogChainBreak or SandboxdActionLogExportRewound."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-cursor-lost-sandboxdactionlogexportcursorlost"
 
   # Per-team usage sums (C20), as in the "Usage per team" docs. Each adds
