@@ -104,7 +104,36 @@ type RaftBackup struct {
 	// no file in the copy. The GC is held, so it is a payload the server
 	// had already lost: a restored cell cannot fail those placements over.
 	RecoveryMissing int
-	Took            time.Duration
+	// Summary is the copy's StateSummary: an online backup writes it
+	// into MANIFEST.txt, and `sandboxd state-summary` prints the same
+	// lines from the restored folder. Empty when state.bin is larger than
+	// maxOnlineSummaryStateBytes.
+	Summary []string
+	Took    time.Duration
+}
+
+// maxOnlineSummaryStateBytes is the largest state.bin an online backup
+// summarizes. The summary decodes the snapshot inside the live server, on
+// top of the FSM the server already holds, at about 45 bytes of memory per
+// byte of state.bin (a 45 MB state.bin took 1.8 GB). A server whose state
+// boots well under its memory limit could be killed by its own scheduled
+// backup, and a backup must never put the server it copies at risk. Above
+// the cap the backup writes no state lines: a restore drill reads that as
+// not checked, never as failed. 16 MiB costs about 800 MB.
+const maxOnlineSummaryStateBytes = 16 << 20
+
+// summarizesOnline says whether an online backup decodes a state.bin of
+// this many bytes for its summary.
+func (c *Cluster) summarizesOnline(stateBytes int64) bool {
+	return stateBytes <= c.onlineSummaryMax()
+}
+
+// onlineSummaryMax is maxOnlineSummaryStateBytes, or a test's lower cap.
+func (c *Cluster) onlineSummaryMax() int64 {
+	if c.backupSummaryMaxForTest > 0 {
+		return c.backupSummaryMaxForTest
+	}
+	return maxOnlineSummaryStateBytes
 }
 
 // BackupRun is one online backup on a server, from BeginBackup to End.
@@ -245,6 +274,17 @@ func (c *Cluster) backupRaftInto(ctx context.Context, dir, recoverySrc string, l
 	}
 	if res.RecoveryMissing, err = missingRecoveryFiles(dir, recoveryDst, logger); err != nil {
 		return res, err
+	}
+	// Read back from the copy, not the live snapshot: the lines are what a
+	// restore of this archive holds. Only up to the cap: the decode runs in
+	// this live server (maxOnlineSummaryStateBytes).
+	if c.summarizesOnline(res.SnapshotBytes) {
+		if res.Summary, err = StateSummary(dir, res.SnapshotIndex); err != nil {
+			return res, err
+		}
+	} else if c.logger != nil {
+		c.logger.Info("cluster: online backup: no state summary in MANIFEST.txt: the snapshot is larger than a live server decodes for one; a restore drill reads it as not checked",
+			"state_bin_bytes", res.SnapshotBytes, "max_bytes", c.onlineSummaryMax())
 	}
 	if res.CurrentTerm, err = writeStableStoreCopy(live, filepath.Join(dir, raftStableFilename), meta.Term); err != nil {
 		return res, err

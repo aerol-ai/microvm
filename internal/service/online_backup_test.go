@@ -64,7 +64,7 @@ func (c *backupCluster) BackupRaft(_ context.Context, dir string) (cluster.RaftB
 	if err := os.WriteFile(filepath.Join(dir, "snapshots", "3-17-1", "state.bin"), []byte("snapshot"), 0o600); err != nil {
 		return cluster.RaftBackup{}, err
 	}
-	return cluster.RaftBackup{SnapshotIndex: 17, SnapshotTerm: 3}, nil
+	return cluster.RaftBackup{SnapshotIndex: 17, SnapshotTerm: 3, Summary: []string{"state.raft_index=17", "state.records.Rows=2"}}, nil
 }
 
 // onlineBackupService is a server with a config folder, a data folder
@@ -167,7 +167,7 @@ func TestOnlineBackupWritesTheArchive(t *testing.T) {
 	if _, ok := files["./var/lib/sandboxd/raft/raft-log.bolt"]; ok {
 		t.Error("the archive holds the live Raft log")
 	}
-	if m := files["./MANIFEST.txt"]; !strings.Contains(m, "raft_copy=snapshot\nraft_snapshot_index=17\nraft_snapshot_term=3\n") {
+	if m := files["./MANIFEST.txt"]; !strings.Contains(m, "raft_copy=snapshot\nraft_snapshot_index=17\nraft_snapshot_term=3\nraft_recovery_missing=0\nstate.raft_index=17\nstate.records.Rows=2\n") {
 		t.Errorf("manifest:\n%s", m)
 	}
 	if err := b.Close(); err != nil {

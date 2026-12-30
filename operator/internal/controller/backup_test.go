@@ -641,3 +641,30 @@ func TestForgetCellDropsTheBackupSeries(t *testing.T) {
 		}
 	}
 }
+
+// A trial that stops asking for backups loses its backup series too, or
+// the old since series would keep AerolVMBackupStale firing for a cell
+// that asks for none (#2670 review r3, B3).
+func TestBackupSharedOperatorForgetsADroppedAsk(t *testing.T) {
+	ctx := context.Background()
+	c := backupCell()
+	t.Cleanup(func() { forgetBackup(types.NamespacedName{Namespace: c.Namespace, Name: c.Name}) })
+	cl := newFakeClient(t, c, templates(t))
+	r := &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(20), Now: fixedClock(backupNow), TrialsOnly: true}
+	if err := r.syncBackup(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := gauge(backupSince.WithLabelValues(c.Namespace, c.Name)); got != float64(backupNow.Unix()) {
+		t.Fatalf("a held trial's since series = %v, want %d", got, backupNow.Unix())
+	}
+	c.Spec.Backup = nil
+	if err := r.syncBackup(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if backupSince.DeleteLabelValues(c.Namespace, c.Name) {
+		t.Fatal("the since series is still there: AerolVMBackupStale would fire for a cell that asks for no backups")
+	}
+	if c.Status.Backup != nil || meta.FindStatusCondition(c.Status.Conditions, CondBackup) != nil {
+		t.Fatalf("status %+v, conditions %+v; want neither", c.Status.Backup, c.Status.Conditions)
+	}
+}

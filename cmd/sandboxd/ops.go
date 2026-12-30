@@ -54,8 +54,10 @@ Exit status: 0 on success, 1 when the backup failed, 2 for a usage error.
 `
 
 const restoreUsage = `usage: sandboxd restore --input <file.tar.gz> --force [--target-root <dir>] [--start]
+                        [--report-file <path>]
        sandboxd restore --bootstrap --input <file.tar.gz> --sha256 <hex> --cluster-id <id>
                         --node-id <id> [--advertise <host>] [--node-tls <dir>] [--target-root <dir>]
+                        [--report-file <path>]
 
 Restores an archive from sandboxd backup (or sandboxd-backup.sh). The
 database, its WAL, the Raft directory and the server-key files it replaces
@@ -70,6 +72,10 @@ it refuses while sandboxd runs. Run as root.
                         in a Kubernetes pod, where leaving maintenance mode
                         starts it
   --health-timeout <d>  how long --start waits (default 2m)
+  --report-file <path>  also write the run's last line to <path>: "sandboxd
+                        restore: ok", the refusal or the error, at most 4096
+                        bytes, even when the run fails (a pod's
+                        /dev/termination-log)
 
 With --bootstrap it starts a new cell from its server's backup, onto an
 empty disk: it checks the archive, restores it, rewrites the address lines
@@ -155,19 +161,41 @@ func opsFlags(name string) *flag.FlagSet {
 // parseOps parses args and reports the exit status for a help or usage
 // error; ok means go on.
 func parseOps(fs *flag.FlagSet, args []string, usage string, stdout, stderr io.Writer) (code int, ok bool) {
+	code, ok, _ = parseOpsLine(fs, args, usage, stdout, stderr)
+	return code, ok
+}
+
+// parseOpsLine is parseOps that also returns a usage error's first line,
+// for a --report-file; it is "" for --help.
+func parseOpsLine(fs *flag.FlagSet, args []string, usage string, stdout, stderr io.Writer) (code int, ok bool, line string) {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage)
-			return 0, false
+			return 0, false, ""
 		}
-		fmt.Fprintf(stderr, "%s: %v\n%s", fs.Name(), err, usage)
-		return 2, false
+		line = fmt.Sprintf("%s: %v", fs.Name(), err)
+		fmt.Fprintf(stderr, "%s\n%s", line, usage)
+		return 2, false, line
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "%s: unexpected argument %q\n%s", fs.Name(), fs.Arg(0), usage)
-		return 2, false
+		line = fmt.Sprintf("%s: unexpected argument %q", fs.Name(), fs.Arg(0))
+		fmt.Fprintf(stderr, "%s\n%s", line, usage)
+		return 2, false, line
 	}
-	return 0, true
+	return 0, true, ""
+}
+
+// opsUsageReport ends a command that a usage error stopped: its report is
+// that error's line. --help writes no report.
+func opsUsageReport(rep *reportFile, args []string, code int, line string, stderr io.Writer, name string) int {
+	if line == "" {
+		return code
+	}
+	if rep.path == "" {
+		rep.path = reportPathIn(args)
+	}
+	rep.line(line)
+	return rep.finish(code, name, stderr)
 }
 
 // opsExit turns a command's error into its exit status.
@@ -213,6 +241,7 @@ func runRestoreCLI(args []string, stdout, stderr io.Writer) int {
 	var o nodeops.RestoreOptions
 	var b nodeops.BootstrapOptions
 	var bootstrap bool
+	var rep reportFile
 	fs := opsFlags("sandboxd restore")
 	fs.StringVar(&o.Input, "input", "", "")
 	fs.StringVar(&o.TargetRoot, "target-root", "/", "")
@@ -225,25 +254,39 @@ func runRestoreCLI(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&b.NodeID, "node-id", "", "")
 	fs.StringVar(&b.Advertise, "advertise", "", "")
 	fs.StringVar(&b.NodeTLS, "node-tls", "", "")
-	if code, ok := parseOps(fs, args, restoreUsage, stdout, stderr); !ok {
-		return code
+	fs.StringVar(&rep.path, "report-file", "", "")
+	if code, ok, line := parseOpsLine(fs, args, restoreUsage, stdout, stderr); !ok {
+		return opsUsageReport(&rep, args, code, line, stderr, "sandboxd restore")
+	}
+	// The report is the run's last line: ok, the refusal, or the error.
+	done := func(code int, err error) int {
+		switch {
+		case code == 0:
+			fmt.Fprintln(stdout, restoreOK)
+			rep.line(restoreOK)
+		case err != nil:
+			rep.line("sandboxd restore: " + err.Error())
+		}
+		return rep.finish(code, "sandboxd restore", stderr)
+	}
+	usage := func(msg string) int {
+		fmt.Fprintf(stderr, "sandboxd restore: %s\n%s", msg, restoreUsage)
+		return done(2, errors.New(msg))
 	}
 	ctx, cancel := upgradeSignalContext()
 	defer cancel()
 	if !bootstrap {
 		if b.SHA256 != "" || b.ClusterID != "" || b.NodeID != "" || b.Advertise != "" || b.NodeTLS != "" {
-			fmt.Fprintf(stderr, "sandboxd restore: --sha256, --cluster-id, --node-id, --advertise and --node-tls go with --bootstrap\n%s", restoreUsage)
-			return 2
+			return usage("--sha256, --cluster-id, --node-id, --advertise and --node-tls go with --bootstrap")
 		}
 		o.Host, o.Out, o.Err = newOpsHost(), stdout, stderr
 		_, err := nodeops.Restore(ctx, o)
-		return opsExit("sandboxd restore", err, restoreUsage, stderr)
+		return done(opsExit("sandboxd restore", err, restoreUsage, stderr), err)
 	}
 	if o.Start || o.HealthTimeout != 0 || o.Force {
 		// A bootstrap's disk is new by its own check, and the pod's next
 		// container starts sandboxd.
-		fmt.Fprintf(stderr, "sandboxd restore: --force, --start and --health-timeout do not go with --bootstrap\n%s", restoreUsage)
-		return 2
+		return usage("--force, --start and --health-timeout do not go with --bootstrap")
 	}
 	b.Input, b.TargetRoot, b.Version = o.Input, o.TargetRoot, version.Version
 	b.Host, b.Out, b.Err = newOpsHost(), stdout, stderr
@@ -254,11 +297,16 @@ func runRestoreCLI(args []string, stdout, stderr io.Writer) int {
 	_, err := nodeops.BootstrapFromBackup(ctx, b)
 	var refused *nodeops.RefusalError
 	if errors.As(err, &refused) {
-		fmt.Fprintln(stderr, restorewire.Line(refused.Code, refused.Msg))
-		return exitRefused
+		line := restorewire.Line(refused.Code, refused.Msg)
+		fmt.Fprintln(stderr, line)
+		rep.line(line)
+		return rep.finish(exitRefused, "sandboxd restore", stderr)
 	}
-	return opsExit("sandboxd restore", err, restoreUsage, stderr)
+	return done(opsExit("sandboxd restore", err, restoreUsage, stderr), err)
 }
+
+// restoreOK is a restore's last line when it succeeds, and its report.
+const restoreOK = "sandboxd restore: ok"
 
 func runRecoverQuorumCLI(args []string, stdout, stderr io.Writer) int {
 	var o nodeops.QuorumOptions
@@ -290,4 +338,6 @@ var opsCommands = map[string]func(args []string, stdout, stderr io.Writer) int{
 	backupPushSubcommand:    runBackupPushCLI,
 	restoreSubcommand:       runRestoreCLI,
 	recoverQuorumSubcommand: runRecoverQuorumCLI,
+	stateSummarySubcommand:  runStateSummaryCLI,
+	sealedCheckSubcommand:   runSealedCheckCLI,
 }

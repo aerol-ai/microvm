@@ -576,6 +576,50 @@ func TestAdmitWorkerLimitEdges(t *testing.T) {
 	}
 }
 
+// #2696 review, P3-1: the cap is read again under the lock. A join that
+// waited on the lock while the file changed the cap counts against the
+// cap of that moment, not the one it read before it waited: lowered, it
+// is refused; taken off, it goes through and keeps no lock.
+func TestAdmitWorkerLimitReadsTheCapUnderTheLock(t *testing.T) {
+	c := &Cluster{fsm: newPlacementFSM(), cfg: config.Config{ClusterMaxWorkers: 3}}
+	c.fsm.admitted["w0"] = AdmittedNode{NodeID: "w0", Role: JoinRoleWorker, KeyHash: "k0"}
+	type result struct {
+		release func()
+		err     error
+	}
+	joinWhileLocked := func(caps *fileCaps) result {
+		t.Helper()
+		c.cellFileCaps.Store(nil)
+		c.workerAdmitMu.Lock()
+		done := make(chan result, 1)
+		go func() {
+			_, release, err := c.admitWorkerLimit(context.Background(), JoinWriteRequest{Kind: joinWriteAdmit,
+				Admit: &JoinAdmitCommand{NodeID: "w1", Role: JoinRoleWorker, KeyHash: "k1"}})
+			done <- result{release, err}
+		}()
+		// Time for the join to read the cap of 3 and wait on the lock. A
+		// join slower than this reads the new cap anyway: the test then
+		// passes without the re-read, but never fails with it.
+		time.Sleep(50 * time.Millisecond)
+		c.cellFileCaps.Store(caps)
+		c.workerAdmitMu.Unlock()
+		return <-done
+	}
+	if r := joinWhileLocked(&fileCaps{maxWorkers: 1}); !errors.Is(r.err, ErrCellWorkerLimit) {
+		t.Fatalf("a join under a cap lowered to 1 while it waited = %v, want the cap", r.err)
+	}
+	if !c.workerAdmitMu.TryLock() {
+		t.Fatal("the cap's lock was kept after a refusal")
+	}
+	c.workerAdmitMu.Unlock()
+	r := joinWhileLocked(&fileCaps{maxWorkers: 0})
+	if r.err != nil || !c.workerAdmitMu.TryLock() {
+		t.Fatalf("a join with the cap taken off while it waited: err %v, or the lock was kept", r.err)
+	}
+	c.workerAdmitMu.Unlock()
+	r.release()
+}
+
 // Review of #2130 (P2-1): a place with no create mark for an ID that has no
 // row adds a row, and the cap counts it, whoever sends it: this leader's
 // own write (the reconcile pass placing a create still in flight) or a

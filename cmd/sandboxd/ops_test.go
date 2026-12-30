@@ -146,7 +146,8 @@ func TestOpsCLIErrors(t *testing.T) {
 			t.Errorf("%v: exit %d, want %d with %q:\n%s", tc.args, code, tc.code, tc.want, stderr.String())
 		}
 	}
-	for cmd, usage := range map[string]string{backupSubcommand: backupUsage, restoreSubcommand: restoreUsage, recoverQuorumSubcommand: recoverQuorumUsage} {
+	for cmd, usage := range map[string]string{backupSubcommand: backupUsage, restoreSubcommand: restoreUsage, recoverQuorumSubcommand: recoverQuorumUsage,
+		stateSummarySubcommand: stateSummaryUsage, sealedCheckSubcommand: sealedCheckUsage} {
 		var stdout bytes.Buffer
 		if code := opsCommands[cmd]([]string{"--help"}, &stdout, io.Discard); code != 0 || stdout.String() != usage {
 			t.Errorf("%s --help: exit %d\n%s", cmd, code, stdout.String())

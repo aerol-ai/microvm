@@ -306,7 +306,9 @@ type ControlOnlySpec struct {
 	// Trial makes this a trial cell: one server (servers.count 1, no
 	// servers.logStorage), capped by the limits below. The server gets
 	// them as SB_CLUSTER_TRIAL, SB_CLUSTER_MAX_SANDBOXES and
-	// SB_CLUSTER_MAX_WORKERS. A change to the limits restarts the server
+	// SB_CLUSTER_MAX_WORKERS. A server of v0.8.1 or later also reads them
+	// from the ConfigMap <name>-cell-limits, so a change to the limits
+	// takes effect with no restart. An older server is restarted for it
 	// (its pod is made again from its volume), so creates get 503 for a
 	// few seconds. To make the cell a paid one, drop trial and set
 	// servers.count to 3 in the same update: servers 1 and 2 join, and

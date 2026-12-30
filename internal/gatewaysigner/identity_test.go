@@ -655,6 +655,88 @@ func TestIdentityRingPromoteHeld(t *testing.T) {
 	}
 }
 
+// heldAfterRingPromote is a gateway whose own promote, after a ring
+// promote, is held: the lead has passed and the check refuses every key.
+// It returns the state the ring promote wrote and the held key's id.
+func heldAfterRingPromote(t *testing.T) (*Signer, *fakeAPI, *secrets.Cipher, *testClock, State, string) {
+	t.Helper()
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := identityOn(t, signerOn(t, f, ring, clock))
+	g.CheckIdentityPromote(func(string) error { return errors.New("not in the cloud's copy of the JWKS yet") })
+	mustSync(t, g, 0, true)
+	if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(time.Minute)
+	mustSync(t, g, 1, true)
+	promoted := stored(t, f, ring)
+	next, _ := promoted.IdentityKeys.Pending()
+	clock.add(testLead)
+	if st := mustSync(t, g, promoted.Generation, true); st.IdentityPromoteHeld != next.ID {
+		t.Fatalf("held %q, want %s", st.IdentityPromoteHeld, next.ID)
+	}
+	return g, f, ring, clock, promoted, next.ID
+}
+
+// Each pass says afresh whether the own promote is held (#2707 review
+// P3-2). A pass that never gets to the identity step clears it, so the
+// hold's alert does not blame the issuer bucket for a Secret this gateway
+// cannot read, and Status never names a next key a rotation replaced. The
+// next pass that gets to the step holds again, on the key it finds then.
+func TestIdentityPromoteHeldEachPass(t *testing.T) {
+	t.Run("a failed read", func(t *testing.T) {
+		g, f, _, _, promoted, next := heldAfterRingPromote(t)
+		f.set(func(f *fakeAPI) { f.code = 500 })
+		st, err := g.Sync(t.Context(), promoted.Generation, true)
+		if err == nil || st.Phase != PhaseUnreachable || st.IdentityPromoteHeld != "" || g.Status().IdentityPromoteHeld != "" {
+			t.Fatalf("a failed read: %v, phase %s, held %q", err, st.Phase, st.IdentityPromoteHeld)
+		}
+		f.set(func(f *fakeAPI) { f.code = 0 })
+		if st := mustSync(t, g, promoted.Generation, true); st.IdentityPromoteHeld != next {
+			t.Fatalf("read again: held %q, want %s", st.IdentityPromoteHeld, next)
+		}
+	})
+	t.Run("a newer build's Secret", func(t *testing.T) {
+		g, f, ring, _, promoted, _ := heldAfterRingPromote(t)
+		newer := stored(t, f, ring)
+		newer.Version = StateVersion + 1
+		plain, err := json.Marshal(newer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sealed, err := ring.EncryptWithAAD(plain, stateAAD("aerolvm/t-gateway-signer"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.set(func(f *fakeAPI) { f.data = map[string]any{SecretDataKey: base64.StdEncoding.EncodeToString(sealed)} })
+		w := f.writes()
+		if st := mustSync(t, g, promoted.Generation, true); st.IdentityPromoteHeld != "" || f.writes() != w {
+			t.Fatalf("a newer build's Secret: held %q, writes %d", st.IdentityPromoteHeld, f.writes()-w)
+		}
+	})
+	t.Run("a second ring promote", func(t *testing.T) {
+		g, f, ring, clock, promoted, next := heldAfterRingPromote(t)
+		if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3)}, {ID: 2, Key: key(4), Current: true}}); err != nil {
+			t.Fatal(err)
+		}
+		clock.add(time.Minute)
+		st := mustSync(t, g, promoted.Generation, true)
+		again := stored(t, f, ring)
+		renext, _ := again.IdentityKeys.Pending()
+		if renext.ID == next || again.IdentityAutoPromote != renext.ID {
+			t.Fatalf("the second promote: next %s (was %s), promote %q", renext.ID, next, again.IdentityAutoPromote)
+		}
+		if st.IdentityPromoteHeld != "" {
+			t.Fatalf("right after the second promote: held %q, a key it replaced", st.IdentityPromoteHeld)
+		}
+		// Past the new key's lead, the hold names it.
+		clock.add(testLead)
+		if st := mustSync(t, g, again.Generation, true); st.IdentityPromoteHeld != renext.ID {
+			t.Fatalf("past the new lead: held %q, want %s", st.IdentityPromoteHeld, renext.ID)
+		}
+	})
+}
+
 // A rolled-back Secret is replaced as before, and its identity keys are
 // handled as after a ring promote: whatever the lost state retired may be
 // back, so a new next key takes over after its lead. A wiped Secret starts

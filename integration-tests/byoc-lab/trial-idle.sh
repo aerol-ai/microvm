@@ -107,7 +107,8 @@ trial_down() {
   kind delete cluster --name "$A"
 }
 
-# trial_sample: one row every TRIAL_IDLE_EVERY seconds. A read that fails
+# trial_sample: one row, then TRIAL_IDLE_EVERY seconds before the next
+# (the reads take time too, so rows come further apart). A read that fails
 # (a docker exec or kubectl call that times out on a busy host, the API
 # away for a moment) leaves its fields empty, and the report skips rows
 # without a cgroup reading. Under set -e a failed read would end the run.
@@ -174,8 +175,10 @@ if data:
     print(f"NOTE data folder MiB first {data[0] / 1024:.1f} last {data[-1] / 1024:.1f}, growth {grow:.2f} MiB an hour")
 cpu_m = max(10, math.ceil(pct(cores, 95) * 1.5 * 1000 / 10) * 10)
 # Memory's request is its limit: a pod over its request is the first one
-# evicted when its machine runs short, and a small request makes the
-# kernel's OOM killer pick it first. A trial has one server.
+# the kubelet evicts when its machine runs short. That guards against
+# eviction only: the pod is Burstable (CPU request under its limit), so
+# the kernel's OOM killer still ranks it by its small memory request.
+# A trial has one server.
 mem_mi = 4 * max(64, math.ceil(max(ws) * 1.3 / mib / 16) * 16)
 print(f"NOTE sizes: requests cpu {cpu_m}m memory {mem_mi}Mi; limits cpu 1 memory {mem_mi}Mi")
 PY

@@ -769,9 +769,13 @@ func addOrchestrator(spec *corev1.PodSpec, in StampInput) {
 		if sharedRing(c) {
 			env = append(env, corev1.EnvVar{Name: envSharedRing, Value: "true"})
 		}
-		// A trial's limits (cell_limits.go); syncCellLimits keeps running
-		// servers in line when they change.
+		// A trial's limits (cell_limits.go): in env, the caps it starts
+		// with; and, for a version that reads it, the limits file, which
+		// changes them live (cell_limits_file.go). syncCellLimits restarts a
+		// server whose env differs, leaving out the caps of one that reads
+		// the file.
 		env = append(env, cellLimitsEnv(c)...)
+		env = append(env, addCellLimitsFile(spec, in)...)
 		setEnv(spec, AgentContainer, env)
 	case remoteOrchestrator(c) != nil && role != v1.RoleServer:
 		env := []corev1.EnvVar{

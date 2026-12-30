@@ -125,6 +125,14 @@ var (
 		Name: "aerolvm_operator_cell_without_operator",
 		Help: "1 for each AerolCluster the shared trial operator (--watch-all-namespaces) refuses, by reason (NotATrial, OtherNamespace, NotATrialNamespace, NoSecretAccess), that was not handed to an operator of its own (aerolvm.io/operator: namespaced): no operator runs it.",
 	}, []string{"aerolcluster_namespace", "aerolcluster", "reason"})
+	// The generation of the caps the operator last wrote into a trial's
+	// cell limits file (cell_limits_file.go). Each server says which it
+	// runs (aerolvm_cluster_cell_limits_generation); the alert
+	// AerolVMCellLimitsBehind compares the two.
+	cellLimitsGeneration = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_operator_cell_limits_generation",
+		Help: "The AerolCluster generation whose trial caps the operator last wrote into the cell's limits file (the <cluster>-cell-limits ConfigMap). Only for a trial cell.",
+	}, []string{"aerolcluster_namespace", "aerolcluster"})
 	// The backup schedule (backup.go, gap row R5), labelled like the
 	// sub-CA's. AerolVMBackupStale counts from the newest stored backup, or
 	// from when the schedule began until the first; AerolVMBackupFailing
@@ -159,5 +167,5 @@ func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
 		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, edgeACMEDNSChallengeHeld, subCANotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
-		secretReadsPastCache, cellsWithoutOperator, backupLastSuccess, backupSince, backupLastRunFailed, backupNotSupported)
+		secretReadsPastCache, cellsWithoutOperator, cellLimitsGeneration, backupLastSuccess, backupSince, backupLastRunFailed, backupNotSupported)
 }
