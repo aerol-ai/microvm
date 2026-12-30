@@ -82,15 +82,19 @@ func TestCommandRecordsMatchTheActionLog(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	// Timed ids, as every server of this build makes them: once the cell's
+	// servers all do (CommandCallsTimed), the checker takes an untimed id
+	// as unlogged on every route, whatever the log holds.
+	logged, ghost, otherKind := cluster.NewActionLogCallID(), cluster.NewActionLogCallID(), cluster.NewActionLogCallID()
 	// The logged call's event, written before its command is sent, as a
 	// steps row writes its intent first, on the admin route that makes a
 	// pre-step. The other event is a logged call of another kind (a keep),
 	// whose id a changed cell could put on a pre-step.
 	for _, e := range []cluster.ActionLogEvent{
 		{Phase: cluster.ActionLogPhaseIntent, Action: "node.upgrade-prepare", Actor: "fleet", ActorKind: "fleet_ticket",
-			CallID: "call-logged", Route: "POST /v1/cluster/nodes/{id}/upgrade-prepare"},
+			CallID: logged, Route: "POST /v1/cluster/nodes/{id}/upgrade-prepare"},
 		{Phase: cluster.ActionLogPhaseIntent, Action: "unplaced.keep", Actor: "fleet", ActorKind: "fleet_ticket",
-			CallID: "call-other-kind", Route: "POST /v1/cluster/unplaced/keep"},
+			CallID: otherKind, Route: "POST /v1/cluster/unplaced/keep"},
 	} {
 		if err := orch.AppendActionLog(ctx, e); err != nil {
 			t.Fatal(err)
@@ -125,8 +129,8 @@ func TestCommandRecordsMatchTheActionLog(t *testing.T) {
 	}
 	pass()
 	// Both logged calls are in the gateway's index, with their routes.
-	if got, err := gwStore.ActionLogCallsIndexed(ctx, []string{"call-logged", "call-other-kind"}); err != nil || len(got) != 2 ||
-		got["call-logged"].Route != "POST /v1/cluster/nodes/{id}/upgrade-prepare" || got["call-other-kind"].Route != "POST /v1/cluster/unplaced/keep" {
+	if got, err := gwStore.ActionLogCallsIndexed(ctx, []string{logged, otherKind}); err != nil || len(got) != 2 ||
+		got[logged].Route != "POST /v1/cluster/nodes/{id}/upgrade-prepare" || got[otherKind].Route != "POST /v1/cluster/unplaced/keep" {
 		st, _, _ := gwStore.ActionLogIndexStateNow(ctx)
 		var exported []string
 		for seq := uint64(1); seq <= 8; seq++ {
@@ -151,7 +155,7 @@ func TestCommandRecordsMatchTheActionLog(t *testing.T) {
 	waitFor("the worker to see every server send calls", w.CommandCallsStamped)
 
 	const route = "POST " + cluster.PublicInternalUpgradePreparePath
-	calls := []string{"call-logged", "call-ghost", "call-other-kind", ""}
+	calls := []string{logged, ghost, otherKind, ""}
 	for _, id := range calls {
 		cctx := ctx
 		if id != "" {
@@ -197,8 +201,12 @@ func TestCommandRecordsMatchTheActionLog(t *testing.T) {
 	if got := counter("aerolvm_action_log_commands_unlogged_total") - unlogged; got != 3 {
 		t.Fatalf("%d commands counted unlogged, want 3: the call with no event, the call of another kind, and the command with no call (checker logs: %s)", got, checkLogs.String())
 	}
-	if !strings.Contains(checkLogs.String(), `event_route="POST /v1/cluster/unplaced/keep"`) || strings.Contains(checkLogs.String(), "call-logged") {
+	if !strings.Contains(checkLogs.String(), `event_route="POST /v1/cluster/unplaced/keep"`) || strings.Contains(checkLogs.String(), logged) {
 		t.Fatalf("the checker's logs do not name the keep's route for the call of another kind, or name the logged call: %s", checkLogs.String())
+	}
+	// Each of the three for its own reason, not for an id with no time.
+	if strings.Contains(checkLogs.String(), "names no start time") {
+		t.Fatalf("the checker took a timed id as untimed: %s", checkLogs.String())
 	}
 	if got := counter("aerolvm_action_log_commands_unverified_total") - unverified; got != 0 {
 		t.Fatalf("%d commands counted unverified, want 0", got)
