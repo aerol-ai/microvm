@@ -154,8 +154,15 @@ func TestTrialIdleSampleGoesOnAfterAFailedRead(t *testing.T) {
 			t.Errorf("row %d = %q, want …%q", i+1, rows[i+1], want)
 		}
 	}
+	// The rows came within a second or two (TRIAL_IDLE_EVERY=0): a minute
+	// apart, so the report has CPU between them.
+	for i := 1; i < len(rows); i++ {
+		_, rest, _ := strings.Cut(rows[i], ",")
+		rows[i] = itoa(i*60) + "," + rest
+	}
+	writeFile(t, filepath.Join(sd, "samples.csv"), strings.Join(rows, "\n")+"\n")
 	out, code = trialIdle(t, env, sd, "report")
-	if code != 0 || !strings.Contains(out, "NOTE samples 3 over ") {
+	if code != 0 || !strings.Contains(out, "NOTE samples 3 over 3 min") {
 		t.Fatalf("report: exit %d %s", code, out)
 	}
 }
@@ -198,6 +205,8 @@ func TestTrialIdleReportRefuses(t *testing.T) {
 		{"two samples", trialIdleHeader + "0,0,1,0,0,,,,0\n10,1,1,0,0,,,,0\n", "too few samples"},
 		// A row the cgroup read missed is skipped, not read as zero.
 		{"rows with no reading", trialIdleHeader + "0,0,1,0,0,,,,0\n10,,,0,0,,,,0\n20,,,0,0,,,,0\n", "too few samples"},
+		// CPU is per second between rows: none in one second gives none.
+		{"all in one second", trialIdleHeader + "5,0,1,0,0,,,,0\n5,1,1,0,0,,,,0\n5,2,1,0,0,,,,0\n", "too few samples: no two are a second apart"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sd := t.TempDir()

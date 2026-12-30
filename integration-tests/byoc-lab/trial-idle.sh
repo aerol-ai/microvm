@@ -154,6 +154,8 @@ for a, b in zip(rows, rows[1:]):
     dt = (int(b["unix"]) - int(a["unix"])) * 1e6
     if dt > 0:
         cores.append((int(b["usage_usec"]) - int(a["usage_usec"])) / dt)
+if not cores:
+    sys.exit("too few samples: no two are a second apart")
 cores.sort()
 def pct(xs, p):
     return xs[min(len(xs) - 1, math.ceil(p / 100 * len(xs)) - 1)]
