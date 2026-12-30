@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -592,9 +593,14 @@ func adminSecret() *corev1.Secret {
 		Data: map[string][]byte{"token": []byte("admin-token")}}
 }
 
+// newFakeClient holds objs, and a Namespace for each namespace they name
+// that objs hold none of, labeled as a trial cell's: a shared operator
+// runs a cell only in such a namespace (shared_cells.go), and an operator
+// of one cell never reads one. A test of an unlabeled namespace passes
+// its own Namespace.
 func newFakeClient(t *testing.T, objs ...client.Object) client.Client {
 	t.Helper()
-	return fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objs...).
+	return fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(withTrialNamespaces(objs)...).
 		WithStatusSubresource(&v1.AerolCluster{}, &v1.AerolNode{}).
 		WithIndex(&corev1.Pod{}, "spec.nodeName", func(o client.Object) []string { return []string{o.(*corev1.Pod).Spec.NodeName} }).
 		Build()
@@ -619,6 +625,30 @@ func testutilCounter(c interface{ Write(*dto.Metric) error }) float64 {
 func newFakeClientWith(t *testing.T, funcs interceptor.Funcs, objs ...client.Object) client.Client {
 	t.Helper()
 	return fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(objs...).WithInterceptorFuncs(funcs).Build()
+}
+
+// withTrialNamespaces is objs with a labeled Namespace for each namespace
+// they name and do not hold.
+func withTrialNamespaces(objs []client.Object) []client.Object {
+	have := map[string]bool{}
+	for _, o := range objs {
+		if _, ok := o.(*corev1.Namespace); ok {
+			have[o.GetName()] = true
+		}
+	}
+	out := slices.Clone(objs)
+	for _, o := range objs {
+		if ns := o.GetNamespace(); ns != "" && !have[ns] {
+			have[ns] = true
+			out = append(out, trialNamespace(ns))
+		}
+	}
+	return out
+}
+
+// trialNamespace is ns labeled as a trial cell's.
+func trialNamespace(ns string) *corev1.Namespace {
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{TrialCellLabel: "true"}}}
 }
 
 func (f *fakeAPI) NextACMEDNSLogin(context.Context) (edgedns.NextLogin, error) {

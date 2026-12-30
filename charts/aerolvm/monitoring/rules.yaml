@@ -217,7 +217,7 @@ groups:
           component: operator
         annotations:
           summary: "No operator runs AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} ({{ $labels.reason }})"
-          description: "The shared trial operator refuses this cell ({{ $labels.reason }}) and the cell was not handed to an operator of its own (annotation aerolvm.io/operator=namespaced). Nothing makes its pods again, upgrades it or renews its certificates. NotATrial: the cell lost trial without the hand-off; set the annotation and install its own operator. OtherNamespace: its gatewayRef names another namespace; name its own."
+          description: "The shared trial operator refuses this cell ({{ $labels.reason }}) and the cell was not handed to an operator of its own (annotation aerolvm.io/operator=namespaced). Nothing makes its pods again, upgrades it or renews its certificates. NotATrial: the cell lost trial without the hand-off; set the annotation and install its own operator. OtherNamespace: its gatewayRef names another namespace; name its own. NotATrialNamespace: its namespace lacks aerolvm.io/trial-cell=true; label it if the cell is a live trial. NoSecretAccess: no RoleBinding in its namespace gives the operator the trial Secrets ClusterRole; add it."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellhasnooperator"
 
   # Room for new sandboxes, on the workers' own numbers.
@@ -1046,6 +1046,17 @@ groups:
           summary: "a gateway keeps writing the issuer's documents back to the S3 bucket"
           description: "{{ $labels.instance }} found the issuer's documents in the S3 bucket changed or gone, and wrote them back, more than 3 times in the last hour. A key change explains at most one such write on a gateway. Something else may write the bucket, and whoever writes the JWKS there can make AWS trust their keys for any sandbox's cloud identity. Find the writer in CloudTrail, and check the bucket policy."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-issuer-bucket-heals"
+
+      - alert: SandboxdIdentityAutoPromoteHeld
+        expr: max by (instance) (aerolvm_identity_auto_promote_held) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a gateway cannot make its new identity key active: the S3 issuer bucket lacks it"
+          description: "{{ $labels.instance }} has waited 15 minutes to make its next cloud identity key active, because the JWKS in the S3 issuer bucket does not list it yet. The old key, which a ring promote or a restored Secret meant to replace, still signs. Find why the gateways cannot write the bucket."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-auto-promote-held"
 
       - alert: SandboxdTokenRecordRefused
         expr: |

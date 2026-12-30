@@ -588,6 +588,73 @@ func TestIdentityRingPromote(t *testing.T) {
 	}
 }
 
+// CheckIdentityPromote: after a ring promote the gateways' own promote of
+// the next key waits, past its lead, until the check (the one the
+// customer's rotation asks too) lets the key through. Nothing is written while it waits, the active
+// key signs on, and Status names the key. The token keys never wait.
+func TestIdentityRingPromoteHeld(t *testing.T) {
+	ring, f, clock := dataRing(t), emptySecret(), newClock()
+	g := identityOn(t, signerOn(t, f, ring, clock))
+	seen := map[string]bool{}
+	asked := 0
+	g.CheckIdentityPromote(func(kid string) error {
+		asked++
+		if !seen[kid] {
+			return errors.New("not in the cloud's copy of the JWKS yet")
+		}
+		return nil
+	})
+	mustSync(t, g, 0, true)
+	first := stored(t, f, ring)
+	oldActive, _ := first.IdentityKeys.Active()
+	if err := ring.SetRing([]secrets.RingKey{{ID: 0}, {ID: 1, Key: key(3), Current: true}}); err != nil {
+		t.Fatal(err)
+	}
+	clock.add(time.Minute)
+	mustSync(t, g, 1, true)
+	promoted := stored(t, f, ring)
+	next, _ := promoted.IdentityKeys.Pending()
+	if promoted.IdentityAutoPromote != next.ID {
+		t.Fatalf("after the ring promote: promote %q, next %s", promoted.IdentityAutoPromote, next.ID)
+	}
+
+	// Within the lead the check is not asked: the lead decides alone.
+	clock.add(testLead - time.Second)
+	if st := mustSync(t, g, promoted.Generation, true); st.IdentityPromoteHeld != "" || asked != 0 {
+		t.Fatalf("within the lead: held %q, asked %d times", st.IdentityPromoteHeld, asked)
+	}
+
+	// Past it, with the key not in the cloud's copy: held.
+	writes := f.writes()
+	clock.add(time.Second)
+	for range 2 {
+		if st := mustSync(t, g, promoted.Generation, true); st.IdentityPromoteHeld != next.ID {
+			t.Fatalf("past the lead, not ready: held %q, want %s", st.IdentityPromoteHeld, next.ID)
+		}
+	}
+	if f.writes() != writes || asked != 2 {
+		t.Fatalf("a held promote wrote %d times, asked %d times", f.writes()-writes, asked)
+	}
+	if kid, _, _ := g.IdentitySigner(); kid != oldActive.ID {
+		t.Fatalf("signs with %s while the promote is held", kid)
+	}
+	if st := g.Status(); st.IdentityPromoteHeld != next.ID {
+		t.Fatalf("Status held %q", st.IdentityPromoteHeld)
+	}
+
+	// Ready: the next pass promotes, as without the hold.
+	seen[next.ID] = true
+	st := mustSync(t, g, promoted.Generation, true)
+	done := stored(t, f, ring)
+	active, _ := done.IdentityKeys.Active()
+	if active.ID != next.ID || done.IdentityAutoPromote != "" || st.IdentityPromoteHeld != "" {
+		t.Fatalf("once ready: active %s, promote %q, held %q", active.ID, done.IdentityAutoPromote, st.IdentityPromoteHeld)
+	}
+	if kid, _, _ := g.IdentitySigner(); kid != next.ID {
+		t.Fatalf("signs with %s after the promote", kid)
+	}
+}
+
 // A rolled-back Secret is replaced as before, and its identity keys are
 // handled as after a ring promote: whatever the lost state retired may be
 // back, so a new next key takes over after its lead. A wiped Secret starts

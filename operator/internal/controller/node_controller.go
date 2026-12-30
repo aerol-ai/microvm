@@ -206,13 +206,19 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 	if err := r.Get(ctx, types.NamespacedName{Namespace: n.Namespace, Name: n.Spec.Cluster}, &c); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if r.TrialsOnly && runsNoPart(&c) {
+	if r.TrialsOnly {
 		// A shared operator holds rights over every namespace, so it runs
-		// trial cells only, and none handed to an operator of its own
-		// (shared_cells.go): no write here. A minute's requeue picks the
-		// node up again if the cell is run here again: this controller
-		// does not watch AerolClusters.
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		// trial cells only, in trial namespaces only, and none handed to
+		// an operator of its own (shared_cells.go): no write here. A
+		// minute's requeue picks the node up again if the cell is run here
+		// again: this controller does not watch AerolClusters.
+		no, err := runsNoPart(ctx, r.Client, &c)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if no {
+			return ctrl.Result{RequeueAfter: time.Minute}, nil
+		}
 	}
 	if n.Status.State == v1.StateRemoved {
 		// Nothing left: the object goes too, which also tells the cluster

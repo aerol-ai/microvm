@@ -125,6 +125,12 @@ var (
 	// on this gauge instead. Set at the end of each pass, so only on remote
 	// data nodes (gatewayKeysPass).
 	tokenRecordGate = expvar.NewMap("aerolvm_token_record_gate")
+	// identityPromoteHeld is aerolvm_identity_auto_promote_held: 1 while
+	// this signer gateway holds its own promote of a next identity key
+	// because the issuer bucket's JWKS lacks it (identityPromoteCheck),
+	// else 0. Only a signer gateway sets it (alert:
+	// SandboxdIdentityAutoPromoteHeld).
+	identityPromoteHeld = expvar.NewInt("aerolvm_identity_auto_promote_held")
 )
 
 // gatewayKeysCluster is a remote data node's cluster (cluster.Agent).
@@ -158,6 +164,10 @@ type gatewaySigningState struct {
 	// and its Status counts the last pass reported (#2425).
 	pendingReset                uint64
 	pendingPutBack, pendingLost int
+	// promoteHeld is the next identity key whose promote was held for the
+	// issuer bucket, as Status.IdentityPromoteHeld last said: the last
+	// pass that reached the identity upkeep, which some passes end before.
+	promoteHeld string
 	// approved is the approved identity file's side, nil until
 	// UseApprovedIdentityFiles (approved_identity.go).
 	approved atomic.Pointer[approvedIdentity]
@@ -206,7 +216,8 @@ func (s *Service) UseGatewaySignerSecret(api gatewaysigner.SecretAPI, namespace,
 // A mirror made before it reads the signer's own entries from now on.
 func (s *Service) SetGatewaySigner(g *gatewaysigner.Signer) {
 	if g != nil {
-		// Every rotation asks it, after its own read of the Secret.
+		// Every rotation and every own promote ask it, after their own
+		// read of the Secret.
 		g.CheckIdentityPromote(s.identityPromoteCheck)
 	}
 	st := &s.gatewaySigning
@@ -531,6 +542,11 @@ func (s *Service) noteGatewaySigner(st gatewaysigner.Status) {
 		gatewaySignerGauge.Set(string(p), v)
 	}
 	gatewaySignerResetPending.Set(int64(st.ResetPending))
+	held := int64(0)
+	if st.IdentityPromoteHeld != "" {
+		held = 1
+	}
+	identityPromoteHeld.Set(held)
 	gs := &s.gatewaySigning
 	gs.mu.Lock()
 	changed := gs.phase != st.Phase
@@ -548,7 +564,17 @@ func (s *Service) noteGatewaySigner(st gatewaysigner.Status) {
 	putBack := st.PendingPutBack - gs.pendingPutBack
 	lost := st.PendingLost > 0 && st.PendingLost != gs.pendingLost
 	gs.pendingPutBack, gs.pendingLost = st.PendingPutBack, st.PendingLost
+	heldWas := gs.promoteHeld
+	gs.promoteHeld = st.IdentityPromoteHeld
 	gs.mu.Unlock()
+	if s.logger != nil && st.IdentityPromoteHeld != heldWas {
+		if st.IdentityPromoteHeld != "" {
+			s.logger.Warn("identity: the next key's promote waits until the issuer bucket's JWKS lists it; the active key signs on (runbook: identity auto-promote held)",
+				"next_key_id", st.IdentityPromoteHeld)
+		} else {
+			s.logger.Info("identity: the next key's promote no longer waits for the issuer bucket", "key_id", heldWas)
+		}
+	}
 	if s.logger != nil && putBack > 0 {
 		s.logger.Info("gateway signer: put back API tokens revoked after the backup that the reset left out, from this gateway's revoked lists",
 			"revoked_put_back", putBack, "reset_generation", st.ResetPending)

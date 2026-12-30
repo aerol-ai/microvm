@@ -1023,6 +1023,7 @@ if sys.argv[2] == "seed":
     # IssuerSeedFunction: each run's bucket starts as run["aws"] says,
     # and its environment is run["env"], as the template sets it.
     import os
+    import io
     class Clock:
         slept = 0
 
@@ -1041,9 +1042,16 @@ if sys.argv[2] == "seed":
         os.environ.update(run.get("env", {}))
         sent = []
         index.respond = lambda event, status, reason="": sent.append([status, reason])
-        index.handler(run["event"], None)
+        # What the run logs, as CloudWatch would keep it.
+        printed = io.StringIO()
+        sys.stdout = printed
+        try:
+            index.handler(run["event"], None)
+        finally:
+            sys.stdout = sys.stderr
         out.append({"sent": sent, "clients": list(boto3.CLIENTS), "slept": Clock.slept,
-                    "puts": boto3.STATE.get("puts", []), "objects": boto3.STATE.get("objects", {})})
+                    "puts": boto3.STATE.get("puts", []), "objects": boto3.STATE.get("objects", {}),
+                    "printed": printed.getvalue()})
     answers.write(json.dumps(out))
     sys.exit(0)
 

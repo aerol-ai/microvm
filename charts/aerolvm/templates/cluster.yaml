@@ -1,4 +1,5 @@
-{{- if eq .Values.mode "cluster" }}
+{{- /* A shared operator's release (cluster.operator.scope: cluster) makes no cell. */}}
+{{- if and (eq .Values.mode "cluster") (not (include "aerolvm.sharedOperator" .)) }}
 {{- if not .Values.cluster.zones }}
 {{- fail "mode: cluster needs cluster.zones, such as [eu-west-1a, eu-west-1b, eu-west-1c]" }}
 {{- end }}
@@ -20,6 +21,9 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- if $backup.enabled }}
 {{- if $isRemote }}
 {{- fail "cluster.backup is for a cell that runs its servers: a remote cell's run elsewhere, and their own cell backs them up" }}
+{{- end }}
+{{- if not (include "aerolvm.operatorEnabled" .) }}
+{{- fail "cluster.backup needs an operator of the cell's own: the shared trial operator makes no backup schedule (it holds no CronJob rights). Hand the cell off first (Trial to paid in the Kubernetes runbook)" }}
 {{- end }}
 {{- range $k := list "schedule" "bucket" "region" "kmsKeyID" }}
 {{- if not (index $backup $k) }}
@@ -221,7 +225,12 @@ only when Helm applies it, after the render passed. */}}
 {{- $name := include "aerolvm.name" . }}
 {{- $workerNS := .Values.cluster.workerNamespace }}
 {{- $podMode := eq (include "aerolvm.installMode" .) "pod" }}
-{{- if .Values.cluster.createWorkerNamespace }}
+{{- /* A hosted cell (a trial, or one handed off after trial to paid) has no
+workers here, and many such releases share one Kubernetes cluster: no
+worker namespace and no worker PriorityClass, which each would make
+again. */}}
+{{- $workerObjects := not (include "aerolvm.hostedCell" .) }}
+{{- if and .Values.cluster.createWorkerNamespace $workerObjects }}
 {{- if eq $workerNS .Release.Namespace }}
 {{- fail "cluster.workerNamespace must not be the release namespace: worker pods are privileged and only their own namespace allows that (§8.7)" }}
 {{- end }}
@@ -261,6 +270,7 @@ metadata:
 {{- end }}
 ---
 {{- end }}
+{{- if $workerObjects }}
 # A worker pod is the last pod the kubelet removes under pressure (§8.1),
 # and never preempts another: its pool's machines are its own.
 apiVersion: scheduling.k8s.io/v1
@@ -274,6 +284,7 @@ preemptionPolicy: Never
 globalDefault: false
 description: AerolVM worker pods, which hold running sandboxes.
 ---
+{{- end }}
 # The pod templates the operator stamps per node (P2): one source for each
 # role's containers, volumes and security settings, the same Helm partials
 # single mode uses.

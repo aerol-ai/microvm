@@ -1,0 +1,14 @@
+# A kind cluster for trial-cells.sh. etcd skips fsync: a throwaway test
+# cluster only. Without it, etcd on a laptop's Docker disk times out while
+# the script makes 1,000 cells.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: ClusterConfiguration
+        etcd:
+          local:
+            extraArgs:
+              unsafe-no-fsync: "true"

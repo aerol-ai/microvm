@@ -297,15 +297,23 @@ func TestSharedJoinIssuer(t *testing.T) {
 		serverIn("moving-d", "prod-server-0"),
 		joiningPod("prod-server-0", "trial-a", "m1"), joiningPod("prod-server-1", "trial-a", "m1"),
 		joiningPod("prod-server-0", "nobody", "m1"), joiningPod("prod-server-0", "paid-c", "m1"), joiningPod("prod-server-0", "moving-d", "m1"),
+		// A trial in a namespace without aerolvm.io/trial-cell=true.
+		bootstrapped(trialIn("plain-e")), adminSecretIn("plain-e"), serverIn("plain-e", "prod-server-0"), joiningPod("prod-server-0", "plain-e", "m1"),
+		plainNamespace("plain-e", ""),
 	}
 	for _, tc := range []struct {
 		name, ns, pod string
 		code          int
 		want          string
+		// marked: the refused pod carries the refusal (its AerolNode's
+		// IdentityDenied). A cell this operator does not run gets no
+		// write at all (#2670 review).
+		marked bool
 	}{
 		{name: "a pod of trial A", ns: "trial-a", pod: "prod-server-0", code: http.StatusOK},
-		{name: "a namespace that holds no cell", ns: "nobody", pod: "prod-server-0", code: http.StatusForbidden, want: "no AerolNode prod-server-0 in namespace nobody"},
-		{name: "a node only trial B holds", ns: "trial-a", pod: "prod-server-1", code: http.StatusForbidden, want: "no AerolNode prod-server-1 in namespace trial-a"},
+		{name: "a namespace that holds no cell", ns: "nobody", pod: "prod-server-0", code: http.StatusForbidden, want: "no AerolNode prod-server-0 in namespace nobody", marked: true},
+		{name: "a node only trial B holds", ns: "trial-a", pod: "prod-server-1", code: http.StatusForbidden, want: "no AerolNode prod-server-1 in namespace trial-a", marked: true},
+		{name: "a trial outside a trial namespace", ns: "plain-e", pod: "prod-server-0", code: http.StatusForbidden, want: "does not carry aerolvm.io/trial-cell=true"},
 		{name: "a cell that is not a trial", ns: "paid-c", pod: "prod-server-0", code: http.StatusForbidden, want: "runs control-only trial cells only"},
 		{name: "a cell handed to its own operator", ns: "moving-d", pod: "prod-server-0", code: http.StatusForbidden, want: "handed to an operator of its own"},
 	} {
@@ -321,6 +329,9 @@ func TestSharedJoinIssuer(t *testing.T) {
 			if tc.code != http.StatusOK {
 				if out["token"] != nil || len(g.api.minted) != 0 || !strings.Contains(out["error"].(string), tc.want) {
 					t.Fatalf("refusal %v, minted %v; want %q", out, g.api.minted, tc.want)
+				}
+				if mark := g.pod(tc.ns, tc.pod).Annotations[AnnotationJoinRefused]; (mark != "") != tc.marked {
+					t.Fatalf("refusal mark %q, want one: %v", mark, tc.marked)
 				}
 				return
 			}
@@ -479,5 +490,51 @@ func TestPullRejectsByNamespace(t *testing.T) {
 	}
 	if _, ok := g.r.rejects.m[a]; ok || g.r.rejects.m[b] != 1 {
 		t.Fatalf("counts after trial-a's node went: %v", g.r.rejects.m)
+	}
+}
+
+// One shared operator runs cells of two releases side by side: it is
+// upgraded on its own, before the cell waves (plan Phase 6 item 6). Each
+// cell's server runs its own cell's version, from its own cell's pod
+// templates: the previous release's chart wrote the one, this release's
+// the other.
+func TestSharedOperatorRunsTwoReleases(t *testing.T) {
+	ctx := context.Background()
+	prev, cur := trialIn("trial-prev"), trialIn("trial-cur")
+	prev.Spec.Version, cur.Spec.Version = "v0.8.0", "v0.8.1"
+	prevTpl := templatesIn(t, "trial-prev")
+	for role, tpl := range prevTpl.Data {
+		marked := strings.Replace(tpl, `t: "1"`, `t: previous`, 1)
+		if marked == tpl {
+			t.Fatalf("no label to mark in the %s template", role)
+		}
+		prevTpl.Data[role] = marked
+	}
+	r, api, cl := sharedClusterRig(t, prev, cur, prevTpl, templatesIn(t, "trial-cur"))
+	for _, o := range apiServerObjects() {
+		if err := cl.Create(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nr := &NodeReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), API: api.factory,
+		TrialsOnly: true, Templates: "aerolvm-pod-templates", Now: time.Now, JoinURL: testJoinURL, JoinCA: func() ([]byte, error) { return testJoinCA, nil }}
+	for _, tc := range []struct{ ns, version, mark string }{{"trial-prev", "v0.8.0", "previous"}, {"trial-cur", "v0.8.1", "1"}} {
+		reconcileIn(t, r, tc.ns)
+		_, c := reconcileIn(t, r, tc.ns)
+		if c.Status.Phase == "Refused" {
+			t.Fatalf("%s refused: %+v", tc.ns, c.Status.Conditions)
+		}
+		key := types.NamespacedName{Namespace: tc.ns, Name: "prod-server-0"}
+		if _, err := nr.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		var p corev1.Pod
+		if err := cl.Get(ctx, key, &p); err != nil {
+			t.Fatalf("%s: no server pod: %v", tc.ns, err)
+		}
+		agent := p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)]
+		if !strings.HasSuffix(agent.Image, ":"+tc.version) || p.Labels["t"] != tc.mark {
+			t.Errorf("%s's server: image %s, template mark %q; want %s from its own templates (%q)", tc.ns, agent.Image, p.Labels["t"], tc.version, tc.mark)
+		}
 	}
 }

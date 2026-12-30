@@ -406,29 +406,104 @@ func TestSharedOperatorRefusesAGatewayInAnotherNamespace(t *testing.T) {
 
 // Every read a cell's spec points at takes its namespace from
 // refNamespace: on a shared operator always the cell's own, even if a
-// path is reached before the refusal. The Gateway read is one.
-func TestRefNamespace(t *testing.T) {
+// path is reached before the refusal (refNamespace is the guarantee,
+// the OtherNamespace refusal the message). The Gateway read is one: with
+// a Gateway of the same name in both namespaces, a shared operator that
+// is asked for another tenant's gets its own cell's, and an operator of
+// one cell gets the one its cell names. (#2656 review, P3-1: plant N4.)
+func TestSharedOperatorReadsNoGatewayInAnotherNamespace(t *testing.T) {
 	c := trialIn("tenant-a")
+	gateways := []client.Object{
+		bankGateway("tenant-a", "edge", gwAddr("IPAddress", "10.0.0.1")),
+		bankGateway("tenant-b", "edge", gwAddr("IPAddress", "10.0.0.2")),
+	}
 	for _, tc := range []struct {
-		trialsOnly bool
-		ref, want  string
+		trialsOnly    bool
+		ref, want, ip string
 	}{
-		{trialsOnly: true, ref: "tenant-b", want: "tenant-a"},
-		{trialsOnly: true, ref: "", want: "tenant-a"},
-		{ref: "tenant-b", want: "tenant-b"},
-		{ref: "", want: "tenant-a"},
+		{trialsOnly: true, ref: "tenant-b", want: "tenant-a", ip: "10.0.0.1"},
+		{trialsOnly: true, ref: "", want: "tenant-a", ip: "10.0.0.1"},
+		{ref: "tenant-b", want: "tenant-b", ip: "10.0.0.2"},
+		{ref: "", want: "tenant-a", ip: "10.0.0.1"},
 	} {
 		r := &ClusterReconciler{TrialsOnly: tc.trialsOnly}
 		if got := r.refNamespace(c, tc.ref); got != tc.want {
 			t.Errorf("shared %v, ref %q: %q, want %q", tc.trialsOnly, tc.ref, got, tc.want)
 		}
+		ref := &v1.GatewayRef{Name: "edge", Namespace: tc.ref, ReadAddresses: true}
+		r.Reader = newFakeClient(t, gateways...)
+		ingress, why, known := r.gatewayAddresses(context.Background(), c, ref)
+		if !known || why != "" || len(ingress) != 1 || ingress[0].IP != tc.ip {
+			t.Errorf("shared %v, ref %q: addresses %v (why %q), want %s, the Gateway in %s", tc.trialsOnly, tc.ref, ingress, why, tc.ip, tc.want)
+		}
+		// No Gateway there: the one read is in the same namespace, and the
+		// message names it.
 		var reads []string
 		r.Reader = recordingReader(t, &reads)
-		_, why, known := r.gatewayAddresses(context.Background(), c, &v1.GatewayRef{Name: "edge", Namespace: tc.ref, ReadAddresses: true})
+		_, why, known = r.gatewayAddresses(context.Background(), c, ref)
 		if !known || len(reads) != 1 || !strings.HasSuffix(reads[0], " "+tc.want+"/edge") || !strings.Contains(why, tc.want+"/edge") {
 			t.Errorf("shared %v, ref %q: read %v, why %q", tc.trialsOnly, tc.ref, reads, why)
 		}
 	}
+}
+
+// A refused cell whose reason changes (NotATrial and OtherNamespace, both
+// ways) keeps one series: the old reason's goes, so the alert names the
+// reason the cell has now, and a fixed cell leaves none. (#2656 review,
+// P3-2: plant N11.)
+func TestSharedOperatorSwitchesARefusalsReason(t *testing.T) {
+	ctx := context.Background()
+	const ns = "switching"
+	c := trialIn(ns)
+	c.Spec.Gateways.GatewayRef = &v1.GatewayRef{Name: "edge", Namespace: "tenant-b"}
+	c.Generation = 1
+	trial, count := c.Spec.Orchestrator.ControlOnly.Trial, c.Spec.Servers.Count
+	r, _, cl := sharedClusterRig(t, c)
+	series := func() []string {
+		var out []string
+		for k := range withoutOperator(t) {
+			if strings.HasPrefix(k, ns+"/") {
+				out = append(out, k)
+			}
+		}
+		return out
+	}
+	step := func(why, reason string, edit func(*v1.AerolCluster)) {
+		t.Helper()
+		var got v1.AerolCluster
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: "prod"}, &got); err != nil {
+			t.Fatal(err)
+		}
+		if edit != nil {
+			edit(&got)
+			got.Generation++
+			if err := cl.Update(ctx, &got); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, after := reconcileIn(t, r, ns)
+		want := []string{}
+		if reason != "" {
+			want = []string{ns + "/prod " + reason}
+		}
+		if got := series(); !reflect.DeepEqual(append([]string{}, got...), want) {
+			t.Fatalf("%s: series %v, want %v", why, got, want)
+		}
+		cond := meta.FindStatusCondition(after.Status.Conditions, CondRefused)
+		if reason != "" && (cond == nil || cond.Reason != reason) {
+			t.Fatalf("%s: condition %+v, want %s", why, cond, reason)
+		}
+	}
+	step("a trial that names another namespace", ReasonOtherNamespace, nil)
+	step("trial taken off", ReasonNotATrial, func(c *v1.AerolCluster) {
+		c.Spec.Orchestrator.ControlOnly.Trial, c.Spec.Servers.Count = nil, 3
+	})
+	step("a trial again", ReasonOtherNamespace, func(c *v1.AerolCluster) {
+		c.Spec.Orchestrator.ControlOnly.Trial, c.Spec.Servers.Count = trial, count
+	})
+	step("the Gateway in its own namespace", "", func(c *v1.AerolCluster) {
+		c.Spec.Gateways.GatewayRef.Namespace = ""
+	})
 }
 
 // The other side of the hand-off: an operator of the cell's own runs a
