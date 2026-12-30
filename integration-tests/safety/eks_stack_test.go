@@ -356,8 +356,7 @@ func TestEKSStackValuesNameChartSettings(t *testing.T) {
 	for _, m := range found {
 		names = append(names, m[1])
 	}
-	// values-managed.yaml is written in managed_setup, above the others.
-	if want := []string{"values-managed.yaml", "values.yaml", "values-raft-log.yaml", "values-nitro.yaml"}; !slices.Equal(names, want) {
+	if want := []string{"values.yaml", "values-raft-log.yaml", "values-nitro.yaml"}; !slices.Equal(names, want) {
 		t.Fatalf("the installer writes the values files %v, want %v", names, want)
 	}
 	chart, err := os.ReadFile(filepath.Join(root, "charts", "aerolvm", "values.yaml"))
@@ -367,6 +366,9 @@ func TestEKSStackValuesNameChartSettings(t *testing.T) {
 	for _, m := range found {
 		checkValuesNameChartSettings(t, m[1], m[2], chart)
 	}
+	// A managed stack's remote-cell values come from aerolvm k8s install.
+	run, _ := managedRun(t, eksManagedInstallerEnv(), nil)
+	checkValuesNameChartSettings(t, "values-managed.yaml (aerolvm k8s install)", managedValuesFile(t, run.log), chart)
 }
 
 func checkValuesNameChartSettings(t *testing.T, file, raw string, chart []byte) {

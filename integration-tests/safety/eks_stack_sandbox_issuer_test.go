@@ -597,11 +597,11 @@ func TestEKSStackIssuerInstallCases(t *testing.T) {
 		enrollBy *[2]int
 	}{
 		{name: "the issuer", env: env, extra: ready, status: "SUCCESS", looks: 1,
-			files: []string{"/tmp/values.yaml", "/tmp/values-raft-log.yaml", "/tmp/values-managed.yaml", "/tmp/values-issuer.yaml"}},
+			files: []string{"/tmp/values.yaml", "/tmp/values-raft-log.yaml", "/tmp/values-issuer.yaml", "/tmp/aerolvm-install/values-managed.yaml"}},
 		{name: "the issuer and the edge", env: issuerInstallerEnv(edgeInstallerEnv()), extra: ready, status: "SUCCESS", looks: 1,
-			files: []string{"/tmp/values.yaml", "/tmp/values-raft-log.yaml", "/tmp/values-managed.yaml", "/tmp/values-issuer.yaml", "/tmp/values-edge.yaml"}},
+			files: []string{"/tmp/values.yaml", "/tmp/values-raft-log.yaml", "/tmp/values-issuer.yaml", "/tmp/values-edge.yaml", "/tmp/aerolvm-install/values-managed.yaml"}},
 		{name: "a managed stack without the issuer", env: eksManagedInstallerEnv(), extra: ready, status: "SUCCESS",
-			files: []string{"/tmp/values.yaml", "/tmp/values-raft-log.yaml", "/tmp/values-managed.yaml"}},
+			files: []string{"/tmp/values.yaml", "/tmp/values-raft-log.yaml", "/tmp/aerolvm-install/values-managed.yaml"}},
 		// With the issuer the enrollment wait ends at 40 minutes.
 		{name: "the enrollment wait ends at minute 40", env: startedAgo(env, 30*time.Minute), extra: ready, status: "SUCCESS", looks: 1,
 			enrollBy: &[2]int{570, 600}},
@@ -648,7 +648,7 @@ func TestEKSStackIssuerInstallCases(t *testing.T) {
 			}
 			upgrade := helmLine(run.log, "helm upgrade --install aerolvm ")
 			var files []string
-			for _, m := range regexp.MustCompile(`-f (/tmp/[a-z-]+\.yaml)`).FindAllStringSubmatch(upgrade, -1) {
+			for _, m := range regexp.MustCompile(`-f (/tmp/[a-z/-]+\.yaml)`).FindAllStringSubmatch(upgrade, -1) {
 				files = append(files, m[1])
 			}
 			if !slices.Equal(files, tc.files) {
@@ -685,7 +685,7 @@ func TestEKSStackIssuerValuesRender(t *testing.T) {
 	}
 	dir := t.TempDir()
 	args := []string{"template", "aerolvm", filepath.Join(repoRoot(t), "charts", "aerolvm"), "--namespace", "aerolvm-system"}
-	for _, m := range regexp.MustCompile(`-f (/tmp/[a-z-]+\.yaml)`).FindAllStringSubmatch(helmLine(run.log, "helm upgrade --install aerolvm "), -1) {
+	for _, m := range regexp.MustCompile(`-f (/tmp/[a-z/-]+\.yaml)`).FindAllStringSubmatch(helmLine(run.log, "helm upgrade --install aerolvm "), -1) {
 		body := regexp.MustCompile(`(?ms)^---- values ` + regexp.QuoteMeta(m[1]) + `\n(.*?)^---- end$`).FindStringSubmatch(run.log)
 		if body == nil {
 			t.Fatalf("the run did not log %s", m[1])

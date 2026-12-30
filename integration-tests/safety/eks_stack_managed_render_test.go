@@ -53,6 +53,8 @@ func eksManagedInstallerEnv() map[string]string {
 		"DATA_RING_KEY_ARN":            "arn:aws:kms:us-east-1:ACCOUNT:key/data-ring",
 		"DATA_RING_ROLE_ARN":           "arn:aws:iam::ACCOUNT:role/aerolvm-DataRingRole",
 		"ENROLLMENT_TOKEN_FINGERPRINT": tokenFingerprint(testEnrollmentToken),
+		// A managed cell needs a release whose CLI has k8s install --managed.
+		"AEROLVM_VERSION": "0.8.2",
 	} {
 		env[k] = v
 	}
@@ -142,18 +144,18 @@ func TestEKSStackManagedInstallKeepsTheTokenOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(run.log, "kubectl -n aerolvm-system create secret generic aerolvm-enrollment-token --from-file=token=/dev/stdin --dry-run=client -o yaml\n") {
+	if !strings.Contains(run.log, " -n aerolvm-system create secret generic aerolvm-enrollment-token --from-file=token=/dev/stdin --dry-run=client -o yaml\n") {
 		t.Error("the token Secret is not made from stdin")
 	}
 	// A client-side apply keeps a copy of a Secret's data in an annotation.
-	if !strings.Contains(run.log, "kubectl apply --server-side --field-manager=aerolvm-stack -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-enrollment-token\n") {
+	if !strings.Contains(run.log, " apply --server-side --field-manager=aerolvm-stack -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-enrollment-token\n") {
 		t.Error("the token Secret is not applied server-side")
 	}
-	if strings.Contains(run.log, "kubectl apply -f -\napiVersion: v1\nkind: Secret\n") {
+	if strings.Contains(run.log, " apply -f -\napiVersion: v1\nkind: Secret\n") {
 		t.Error("a Secret is applied client-side")
 	}
-	enrolled := strings.Index(run.log, "kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s")
-	gone := strings.Index(run.log, "kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found")
+	enrolled := strings.Index(run.log, " -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s")
+	gone := strings.Index(run.log, " -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found")
 	if enrolled < 0 || gone < enrolled {
 		t.Error("the token's Kubernetes copy must go once the cell is Enrolled, and only then")
 	}
@@ -173,18 +175,19 @@ func TestEKSStackManagedInstallKeepsTheTokenOut(t *testing.T) {
 		`subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }`,
 	} {
 		if !strings.Contains(values, want) {
-			t.Errorf("values-managed.yaml has no %s:\n%s", want, values)
+			t.Errorf("the install's values have no %s:\n%s", want, values)
 		}
 	}
 }
 
-// managedValuesFile is /tmp/values-managed.yaml as helm got it.
+// managedValuesFile is the values aerolvm k8s install wrote for the
+// remote cell, as helm got them.
 func managedValuesFile(t *testing.T, log string) string {
 	t.Helper()
-	const start = "---- values /tmp/values-managed.yaml\n"
+	const start = "---- values /tmp/aerolvm-install/values-managed.yaml\n"
 	i := strings.Index(log, start)
 	if i < 0 {
-		t.Fatal("helm got no /tmp/values-managed.yaml")
+		t.Fatal("helm got no /tmp/aerolvm-install/values-managed.yaml")
 	}
 	body := log[i+len(start):]
 	return body[:strings.Index(body, "---- end\n")]
@@ -257,28 +260,28 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 		{
 			name: "an update after the cell linked", extra: map[string]string{"STUB_ENROLLED": "True", "STUB_RING_EXISTS": "1"},
 			status: "SUCCESS", has: []string{"helm upgrade --install aerolvm", "delete secret aerolvm-enrollment-token"},
-			lacks: []string{"secretsmanager", "aerolvm-ring-wrap"}, secrets: []string{},
+			lacks: []string{"secretsmanager", "aerolvm-ring-wrap"}, secrets: []string{"aerolvm-data-plane-ca-chain"},
 		},
 		{
 			name: "a cell that has its ring", extra: map[string]string{"STUB_RING_EXISTS": "1"},
-			status: "SUCCESS", lacks: []string{"aerolvm-ring-wrap"}, secrets: []string{"aerolvm-enrollment-token"},
+			status: "SUCCESS", lacks: []string{"aerolvm-ring-wrap"}, secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-enrollment-token"},
 		},
 		{
 			name: "the ring pod fails", extra: map[string]string{"STUB_RING_PHASE": "Failed", "STUB_RING_MESSAGE": "kms: AccessDeniedException"},
-			status: "FAILED", reason: "wrapping a new data ring", lacks: []string{"create secret generic aerolvm-data-ring", "condition=Enrolled"},
-			secrets: []string{"aerolvm-enrollment-token"},
+			status: "FAILED", reason: "the data ring pod aerolvm-workers/aerolvm-ring-wrap is Failed: kms: AccessDeniedException", lacks: []string{"create secret generic aerolvm-data-ring", "condition=Enrolled"},
+			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-enrollment-token"},
 		},
 		{
 			name: "the ring pod hands back nothing", extra: map[string]string{"STUB_RING_MESSAGE": ""},
-			status: "FAILED", reason: "wrapping a new data ring", lacks: []string{"create secret generic aerolvm-data-ring"},
-			secrets: []string{"aerolvm-enrollment-token"},
+			status: "FAILED", reason: "handed back nothing", lacks: []string{"create secret generic aerolvm-data-ring"},
+			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-enrollment-token"},
 		},
 		{
 			name:   "the enrollment does not finish",
 			extra:  map[string]string{"STUB_ENROLL_TIMEOUT": "1", "STUB_ENROLLED_AT": "CSRHandedOut: sign the CSR in Secret aerolvm-sub-ca-enrollment"},
-			status: "FAILED", reason: "after 1800 s its enrollment is at CSRHandedOut: sign the CSR in Secret aerolvm-sub-ca-enrollment",
+			status: "FAILED", reason: "waiting for the managed cell: the cell has not linked to Aerol (after 1800s): its enrollment is at CSRHandedOut: sign the CSR in Secret aerolvm-sub-ca-enrollment",
 			lacks:   []string{"delete secret aerolvm-enrollment-token"},
-			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 		// Install runs again on every update. A read that fails must stop
 		// the run, never pass for "not there": a second ring over the
@@ -287,7 +290,7 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 			name: "the ring check fails", extra: map[string]string{"STUB_RING_GET_FAIL": "1"},
 			status: "FAILED", reason: "checking for the cell's data ring",
 			lacks:   []string{"aerolvm-ring-wrap", "create secret generic aerolvm-data-ring", "condition=Enrolled"},
-			secrets: []string{"aerolvm-enrollment-token"},
+			secrets: []string{},
 		},
 		{
 			name: "the linked check fails", extra: map[string]string{"STUB_ENROLL_GET_FAIL": "1"},
@@ -302,8 +305,8 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 		{
 			name: "a first install, before the CRD", extra: map[string]string{"STUB_NO_CRD": "1"},
 			status: "SUCCESS", has: []string{"kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name", "secretsmanager get-secret-value"},
-			lacks:   []string{"kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found"},
-			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+			lacks:   []string{" -n aerolvm-system get aerolcluster aerolvm --ignore-not-found"},
+			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 		// The wait ends 50 minutes into the build, before CodeBuild's 55,
 		// so the answer still says where the enrollment got to.
@@ -314,10 +317,10 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 			env:  map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
 			extra: map[string]string{"STUB_ENROLL_TIMEOUT": "1",
 				"STUB_ENROLLED_AT": "SignedSubCABack: waiting for the cell's first gateway"},
-			status: "FAILED", reason: "the build had no time left to wait, and its enrollment is at SignedSubCABack: waiting for the cell's first gateway",
+			status: "FAILED", reason: "no time was left to wait, so it looked once): its enrollment is at SignedSubCABack: waiting for the cell's first gateway",
 			has:     []string{"--for=condition=Enrolled --timeout=0s --request-timeout=20s"},
 			lacks:   []string{"--timeout=1800s", "delete secret aerolvm-enrollment-token"},
-			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 		{
 			// A slow update of a cell that has already linked: the one look
@@ -326,29 +329,29 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
 			status: "SUCCESS", has: []string{"--for=condition=Enrolled --timeout=0s --request-timeout=20s", "delete secret aerolvm-enrollment-token"},
 			lacks:   []string{"--timeout=1800s"},
-			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 		// A ring that appeared between the check and the write: the create
 		// fails, the run stops, and the cell keeps that ring. Never applied
 		// over it.
 		{
 			name: "the ring appears before it is written", extra: map[string]string{"STUB_RING_CREATE_FAIL": "1"},
-			status: "FAILED", reason: "wrapping a new data ring",
-			has:     []string{"kubectl create -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring\n"},
+			status: "FAILED", reason: "AlreadyExists",
+			has:     []string{" create -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring\n"},
 			lacks:   []string{"--field-manager=aerolvm-stack -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring\n", "condition=Enrolled"},
-			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 		{
 			name:   "a build that just started",
 			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().UnixMilli(), 10)},
 			status: "SUCCESS", has: []string{"--for=condition=Enrolled --timeout=1800s"},
-			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 		{
 			name: "verify finds a problem", extra: map[string]string{"STUB_VERIFY_FAIL": "1"},
 			status: "SUCCESS", verify: "failed: read the installer log",
 			has:     []string{"aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --no-probes\n"},
-			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 		// A release's CLI from before --no-probes would fail every probe
 		// row for want of an API token, so verify is not run.
@@ -357,7 +360,7 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 			status: "SUCCESS", verify: "not run: the aerolvm CLI",
 			has:     []string{"aerolvm k8s verify --help\n"},
 			lacks:   []string{"aerolvm k8s verify --namespace", "--probe-runtimes", "cosign"},
-			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -417,12 +420,14 @@ func TestEKSStackEnrolledWaitEndsBeforeTheBuild(t *testing.T) {
 		n, _ := strconv.Atoi(m[1])
 		return n
 	}
-	if !strings.Contains(script, "wait_s=$((CODEBUILD_START_TIME / 1000 + end_min * 60 - now))") {
+	// aerolvm k8s install waits for Enrolled until --enroll-by, and for
+	// the edge's certificate until --finish-by.
+	if !strings.Contains(script, `--enroll-by "$((CODEBUILD_START_TIME / 1000 + end_min * 60))"`) {
 		t.Fatal("the installer does not bound the Enrolled wait by the build's start (CODEBUILD_START_TIME)")
 	}
-	end := minute(`local wait_s=1800 now waited="" end_min=(\d+)\n`)
+	end := minute(`local end_min=(\d+)\n`)
 	withDomain := minute(`\[ -z "\$\{DOMAIN:-\}\$\{ISSUER_URL:-\}" \] \|\| end_min=(\d+)\n`)
-	edge := minute(`edge_s=\$\(\(CODEBUILD_START_TIME / 1000 \+ (\d+) \* 60 - now\)\)`)
+	edge := minute(`--finish-by "\$\(\(CODEBUILD_START_TIME / 1000 \+ (\d+) \* 60\)\)"`)
 	issuer := minute(`issuer_s=\$\(\(CODEBUILD_START_TIME / 1000 \+ (\d+) \* 60 - now\)\)`)
 	if end > build-5 || edge > build-5 || issuer > build-5 {
 		t.Errorf("the Enrolled wait may run to %d minutes into the build, the certificate's to %d and the issuer's to %d; CodeBuild stops it at %d, so end them by %d", end, edge, issuer, build, build-5)
@@ -430,10 +435,14 @@ func TestEKSStackEnrolledWaitEndsBeforeTheBuild(t *testing.T) {
 	if withDomain > edge-10 || withDomain > issuer-10 {
 		t.Errorf("with a Domain or the issuer the Enrolled wait ends at minute %d, the certificate's at %d and the issuer's at %d: a late link leaves them under 10 minutes", withDomain, edge, issuer)
 	}
-	// The certificate's wait comes first: the gateways write the issuer
-	// within a pass of linking, so it is ready by then, and the
+	// The certificate's wait comes first, in the install: the gateways write
+	// the issuer within a pass of linking, so it is ready by then, and the
 	// certificate needs its whole 10 minutes.
-	if strings.Index(script, "edge_s=$((") > strings.Index(script, "issuer_s=$((") {
-		t.Error("the installer waits for the issuer before the edge's certificate; the certificate needs its 10 minutes")
+	if !regexp.MustCompile(`managed_install -f [^\n]*\n\s*managed_finish\n`).MatchString(script) {
+		t.Error("the installer does not wait for the issuer (managed_finish) after the install, which waits for the edge's certificate")
+	}
+	src := readRepoFile(t, "cmd", "aerolvm", "k8s_install_cmd.go")
+	if !strings.Contains(src, `fs.DurationVar(&o.edgeTimeout, "edge-timeout", 10*time.Minute, "")`) {
+		t.Error("aerolvm k8s install no longer waits 10 minutes for the edge's certificate by default")
 	}
 }

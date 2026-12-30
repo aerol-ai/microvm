@@ -2600,334 +2600,27 @@ Resources:
                   -f /tmp/values-lb-controller.yaml --wait --timeout 5m
               }
 
-              # The issuer guard. The cell's root (aerolvm-root) signs the
-              # orchestrator's sub-CA, and a CA issuer signs any CA it is asked
-              # for. So only the operator may get a CA from it. cert-manager
-              # approves every request itself unless told not to (approval_off).
-              # With that off, approver-policy approves by policy
-              # (approval_policies): one policy lets a CA through aerolvm-root,
-              # and only the operator may use it. The other policies allow no
-              # CA, but for the operator webhook's own self-signed one. The two
-              # trial CAs' requests match no policy: the installer approves
-              # them, once (approve_trial_ca). So no standing right lets anyone
-              # else get a CA under the root. A trial CA's renewal, three years
-              # or more on, waits for a person (cmctl approve).
+              # Managed mode installs the cell with aerolvm k8s install --managed, the
+              # same command any other Kubernetes uses (cmd/aerolvm/k8s_install.go):
+              # cert-manager with its own approval off, approver-policy and the cell's
+              # approval policies (the issuer guard: only the operator may get a CA
+              # under the cell's root), the trial root and data-plane CAs, the chain and
+              # its pin, the key store, the token, helm, the data ring, the enrollment,
+              # the token's delete and the edge's certificate. The stack keeps what is
+              # AWS's own: the load balancer controller and its Service annotations,
+              # the sandboxes' issuer bucket, and where the token comes from.
 
-              # The flag goes after the controller's last argument. The release's
-              # manifest has that line once, and the check refuses any other count.
-              approval_off() {
-                STEP="turning off cert-manager's own approval of certificate requests"
-                local flag='          - --controllers=*,-certificaterequests-approver'
-                awk -v flag="$flag" '{ print } $0 == "          - --max-concurrent-challenges=60" { print flag }' \
-                  /tmp/cert-manager.yaml >/tmp/cert-manager-approval-off.yaml
-                [ "$(grep -cxF -e "$flag" /tmp/cert-manager-approval-off.yaml)" = 1 ]
-                mv /tmp/cert-manager-approval-off.yaml /tmp/cert-manager.yaml
-              }
-
-              approver_policy() {
-                STEP="installing approver-policy ${APPROVER_POLICY_VERSION}"
-                local chart="/tmp/cert-manager-approver-policy-${APPROVER_POLICY_VERSION}.tgz"
-                helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version "$APPROVER_POLICY_VERSION" -d /tmp
-                checksum "$APPROVER_POLICY_SHA256" "$chart"
-                # It may approve for the cell's own issuers alone, so a policy
-                # written later for any other issuer approves nothing.
-                cat > /tmp/values-approver-policy.yaml <<EOF
-              image:
-                digest: ${APPROVER_POLICY_IMAGE_DIGEST}
-              app:
-                approveSignerNames:
-                  - clusterissuers.cert-manager.io/aerolvm-root
-                  - clusterissuers.cert-manager.io/aerolvm-data-plane-ca
-                  - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-selfsigned
-                  - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-ca
-              EOF
-                # With an edge, the Issuer of its certificate too
-                # (edge_approval_policy).
-                if [ -n "${DOMAIN:-}" ]; then
-                  cat >> /tmp/values-approver-policy.yaml <<'EOF'
-                  - issuers.cert-manager.io/aerolvm-system.aerolvm-edge
-              EOF
-                fi
-                helm upgrade --install cert-manager-approver-policy "$chart" --namespace cert-manager \
-                  -f /tmp/values-approver-policy.yaml --wait --timeout 5m
-                # Its webhook checks each policy, and may answer a little after
-                # its pod is ready.
-                STEP="writing the cell's certificate approval policies"
-                local i
-                for i in $(seq 1 12); do
-                  { approval_policies; edge_approval_policy; } | kubectl apply -f - >/dev/null && return 0
-                  sleep 5
-                done
-                return 1
-              }
-
-              approval_policies() {
-                cat <<'EOF'
-              # The orchestrator's sub-CA, as the operator asks for it: a CA with
-              # organization AerolVM, for at most the operator's sub-CA lifetime.
-              # Its path length and extended key usage are checked by the operator
-              # before it asks (pkg/enrollwire), and approver-policy has no field
-              # for them.
-              apiVersion: policy.cert-manager.io/v1alpha1
-              kind: CertificateRequestPolicy
-              metadata: { name: aerolvm-operator-sub-ca }
-              spec:
-                allowed:
-                  isCA: true
-                  commonName: { value: "*", required: true }
-                  subject:
-                    organizations: { values: [AerolVM], required: true }
-                  usages: ["cert sign", "crl sign", "digital signature", "server auth", "client auth"]
-                constraints:
-                  maxDuration: 8760h
-                selector:
-                  issuerRef: { name: aerolvm-root, kind: ClusterIssuer, group: cert-manager.io }
-                  namespace: { matchNames: [aerolvm-system] }
-              ---
-              apiVersion: rbac.authorization.k8s.io/v1
-              kind: Role
-              metadata: { name: aerolvm-operator-sub-ca, namespace: aerolvm-system }
-              rules:
-                - apiGroups: [policy.cert-manager.io]
-                  resources: [certificaterequestpolicies]
-                  verbs: [use]
-                  resourceNames: [aerolvm-operator-sub-ca]
-              ---
-              apiVersion: rbac.authorization.k8s.io/v1
-              kind: RoleBinding
-              metadata: { name: aerolvm-operator-sub-ca, namespace: aerolvm-system }
-              roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-operator-sub-ca }
-              subjects:
-                - { kind: ServiceAccount, name: aerolvm-operator, namespace: aerolvm-system }
-              ---
-              # The gateways' and workers' certificates, which the operator makes
-              # in the cell's two namespaces and cert-manager asks for
-              # (charts/aerolvm/examples/approver-policy-external-ca.yaml, less a
-              # server's names: a remote cell runs none).
-              apiVersion: policy.cert-manager.io/v1alpha1
-              kind: CertificateRequestPolicy
-              metadata: { name: aerolvm-nodes }
-              spec:
-                allowed:
-                  commonName: { value: "*", required: true }
-                  dnsNames: { values: [aerolvm-cluster-node], required: true }
-                  uris: { values: ["node:*", "aerolvm-role:ingress", "aerolvm-role:worker"], required: true }
-                  usages: ["digital signature", "server auth", "client auth"]
-                constraints:
-                  privateKey: { algorithm: ECDSA }
-                selector:
-                  issuerRef: { name: aerolvm-data-plane-ca, kind: ClusterIssuer, group: cert-manager.io }
-                  namespace: { matchNames: [aerolvm-system, aerolvm-workers] }
-              ---
-              # The operator webhook's CA, from its own self-signed Issuer (not
-              # under the cell's root), and the webhook's serving certificate.
-              # The chart's issuerRef names no group, and a request copies it,
-              # so these select by kind and name alone.
-              apiVersion: policy.cert-manager.io/v1alpha1
-              kind: CertificateRequestPolicy
-              metadata: { name: aerolvm-operator-webhook-ca }
-              spec:
-                allowed:
-                  isCA: true
-                  commonName: { value: aerolvm-operator-ca, required: true }
-                  usages: ["digital signature", "key encipherment", "cert sign"]
-                selector:
-                  issuerRef: { name: aerolvm-operator-selfsigned, kind: Issuer }
-                  namespace: { matchNames: [aerolvm-system] }
-              ---
-              apiVersion: policy.cert-manager.io/v1alpha1
-              kind: CertificateRequestPolicy
-              metadata: { name: aerolvm-operator-webhook }
-              spec:
-                allowed:
-                  dnsNames:
-                    values: [aerolvm-operator.aerolvm-system.svc, aerolvm-operator.aerolvm-system.svc.cluster.local]
-                    required: true
-                  usages: ["digital signature", "key encipherment"]
-                selector:
-                  issuerRef: { name: aerolvm-operator-ca, kind: Issuer }
-                  namespace: { matchNames: [aerolvm-system] }
-              ---
-              # cert-manager asks for the three above for the Certificates.
-              apiVersion: rbac.authorization.k8s.io/v1
-              kind: ClusterRole
-              metadata: { name: aerolvm-cert-manager-policies }
-              rules:
-                - apiGroups: [policy.cert-manager.io]
-                  resources: [certificaterequestpolicies]
-                  verbs: [use]
-                  resourceNames: [aerolvm-nodes, aerolvm-operator-webhook-ca, aerolvm-operator-webhook]
-              ---
-              apiVersion: rbac.authorization.k8s.io/v1
-              kind: ClusterRoleBinding
-              metadata: { name: aerolvm-cert-manager-policies }
-              roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: aerolvm-cert-manager-policies }
-              subjects:
-                - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
-              EOF
-              }
-
-              # The edge's certificate (charts/aerolvm/templates/certificate.yaml)
-              # from its acme-dns Issuer: the cell's Domain and the names under
-              # it, for a server, and no CA. cert-manager asks for it. Nothing
-              # without a Domain.
-              edge_approval_policy() {
-                [ -n "${DOMAIN:-}" ] || return 0
-                cat <<EOF
-              ---
-              apiVersion: policy.cert-manager.io/v1alpha1
-              kind: CertificateRequestPolicy
-              metadata: { name: aerolvm-edge }
-              spec:
-                allowed:
-                  isCA: false
-                  dnsNames: { values: ["${DOMAIN}", "*.${DOMAIN}"], required: true }
-                  usages: ["digital signature", "key encipherment", "server auth"]
-                selector:
-                  issuerRef: { name: aerolvm-edge, kind: Issuer, group: cert-manager.io }
-                  namespace: { matchNames: [aerolvm-system] }
-              ---
-              apiVersion: rbac.authorization.k8s.io/v1
-              kind: Role
-              metadata: { name: aerolvm-edge-policy, namespace: aerolvm-system }
-              rules:
-                - apiGroups: [policy.cert-manager.io]
-                  resources: [certificaterequestpolicies]
-                  verbs: [use]
-                  resourceNames: [aerolvm-edge]
-              ---
-              apiVersion: rbac.authorization.k8s.io/v1
-              kind: RoleBinding
-              metadata: { name: aerolvm-edge-policy, namespace: aerolvm-system }
-              roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-edge-policy }
-              subjects:
-                - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
-              EOF
-              }
-
-              approved_condition() {
-                printf '{"type":"Approved","status":"True","reason":"AerolvmStackInstaller","message":"The EKS stack installer approves this trial CA once","lastTransitionTime":"%s"}' \
-                  "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-              }
-
-              # $1: a trial CA's Certificate, in cert-manager. Its request waits:
-              # no policy lets cert-manager's account get a CA. The installer
-              # approves it, once, and only while it has no verdict.
-              approve_trial_ca() {
-                local cert="$1" ready reqs cr i
-                for i in $(seq 1 60); do
-                  ready="$(kubectl -n cert-manager get certificate "$cert" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" || ready=""
-                  [ "$ready" = True ] && return 0
-                  reqs="$(kubectl -n cert-manager get certificaterequests -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}')" || reqs=""
-                  for cr in $(printf '%s\n' "$reqs" | awk -v c="$cert" '$2 == c && NF == 2 {print $1}'); do
-                    # Appended to its conditions; a request with none yet has no
-                    # list to append to. One that fails is tried again next round.
-                    kubectl -n cert-manager patch certificaterequest "$cr" --subresource=status --type=json \
-                      -p "[{\"op\":\"add\",\"path\":\"/status/conditions/-\",\"value\":$(approved_condition)}]" >/dev/null 2>&1 ||
-                      kubectl -n cert-manager patch certificaterequest "$cr" --subresource=status --type=json \
-                        -p "[{\"op\":\"add\",\"path\":\"/status/conditions\",\"value\":[$(approved_condition)]}]" >/dev/null ||
-                      echo "CertificateRequest ${cr} is not approved yet; trying again"
-                  done
-                  sleep 5
-                done
-                return 1
-              }
-
-              # The cell's own root and data-plane CAs, a trial root through
-              # cert-manager: a self-signed root that signs the data-plane CA (the
-              # gateways' and workers' certificates) and, through the operator,
-              # the orchestrator's sub-CA. Neither key may change at a renewal
-              # (rotationPolicy Never): the cell's id is the root key's hash, and
-              # rolePins.dataPlane pins the data-plane CA's key.
-              trial_cas() {
-                cat <<EOF
-              apiVersion: cert-manager.io/v1
-              kind: ClusterIssuer
-              metadata: { name: aerolvm-selfsigned }
-              spec: { selfSigned: {} }
-              ---
-              apiVersion: cert-manager.io/v1
-              kind: Certificate
-              metadata: { name: aerolvm-root, namespace: cert-manager }
-              spec:
-                isCA: true
-                commonName: AerolVM ${CLUSTER_NAME} root
-                secretName: aerolvm-root-ca
-                duration: 87600h
-                privateKey: { algorithm: ECDSA, size: 384, rotationPolicy: Never }
-                issuerRef: { kind: ClusterIssuer, name: aerolvm-selfsigned }
-              ---
-              apiVersion: cert-manager.io/v1
-              kind: ClusterIssuer
-              metadata: { name: aerolvm-root }
-              spec: { ca: { secretName: aerolvm-root-ca } }
-              ---
-              apiVersion: cert-manager.io/v1
-              kind: Certificate
-              metadata: { name: aerolvm-data-plane-ca, namespace: cert-manager }
-              spec:
-                isCA: true
-                commonName: AerolVM ${CLUSTER_NAME} data plane
-                secretName: aerolvm-data-plane-ca
-                duration: 43800h
-                privateKey: { algorithm: ECDSA, size: 256, rotationPolicy: Never }
-                issuerRef: { kind: ClusterIssuer, name: aerolvm-root }
-              ---
-              apiVersion: cert-manager.io/v1
-              kind: ClusterIssuer
-              metadata: { name: aerolvm-data-plane-ca }
-              spec: { ca: { secretName: aerolvm-data-plane-ca } }
-              EOF
-              }
-
-              # The enrollment token, from Secrets Manager into the Secret the
-              # operator trades (aerolvm-enrollment-token). It is held in one
-              # shell variable, never exported, and goes on through printf (a
-              # builtin) and pipes: never on a command line, in a file or the log.
+              # The enrollment token, from Secrets Manager, for aerolvm k8s install on
+              # its stdin. It is held in one shell variable, never exported, and goes
+              # on through printf (a builtin) and a pipe: never on a command line, in a
+              # file or the log.
               read_token() {
                 aws secretsmanager get-secret-value --region "$AWS_REGION" --secret-id "$ENROLLMENT_TOKEN_SECRET_ARN" \
                   --query SecretString --output text | tr -d '\r\n'
               }
 
-              enrollment_token() {
-                # Once the cell has linked, the token is spent and the operator
-                # never trades again: it does not go back into the cluster.
-                # A failed read stops the run (set -e): read as "not linked", it
-                # would put the spent token back. Only a first install, before
-                # helm has made the AerolCluster CRD, has nothing to read.
-                STEP="checking whether the cell has linked to Aerol"
-                local crd enrolled="" token="" i
-                crd="$(kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name)"
-                if [ -n "$crd" ]; then
-                  enrolled="$(kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found \
-                    -o jsonpath='{.status.conditions[?(@.type=="Enrolled")].status}')"
-                fi
-                if [ "$enrolled" = True ]; then
-                  echo "The cell has linked to Aerol: its enrollment token is spent and stays out of the cluster."
-                  return 0
-                fi
-                # The token this stack operation stored, by its fingerprint
-                # (Install's ENROLLMENT_TOKEN_FINGERPRINT): a read just after the
-                # update may still see the old one. The value checked is the
-                # value handed on: one read, not a second that could be older.
-                STEP="reading the enrollment token from Secrets Manager"
-                for i in $(seq 1 12); do
-                  token="$(read_token)" || token=""
-                  [ "$(printf '%s' "$token" | sha256_hex | cut -c1-16)" = "$ENROLLMENT_TOKEN_FINGERPRINT" ] && break
-                  if [ "$i" -eq 12 ]; then
-                    STEP="reading the enrollment token: Secrets Manager does not hold the token this stack operation stored"
-                    exit 1
-                  fi
-                  sleep 5
-                done
-                STEP="handing the enrollment token to the cluster"
-                printf '%s' "$token" | kubectl -n aerolvm-system create secret generic aerolvm-enrollment-token \
-                  --from-file=token=/dev/stdin --dry-run=client -o yaml | apply_secret
-                token=""
-              }
-
-              # Before helm: the CAs, the data-plane CA's chain and pin, the key
-              # store's settings, the token, and the chart values of a remote cell.
+              # Before the install: the load balancer controller, and the values only
+              # AWS has.
               managed_setup() {
                 # A public load balancer only with the edge: without a Domain the
                 # gateways serve the API in plain HTTP, which must not face the
@@ -2935,81 +2628,11 @@ Resources:
                 if [ -n "${DOMAIN:-}" ]; then
                   lb_controller
                 fi
-                approver_policy
-
-                STEP="making the cell's root and data-plane CAs"
-                trial_cas | kubectl apply -f -
-                local cert
-                for cert in aerolvm-root aerolvm-data-plane-ca; do
-                  STEP="approving the cell's trial CA ${cert} (its request waits in namespace cert-manager)"
-                  approve_trial_ca "$cert"
-                done
-                STEP="making the cell's root and data-plane CAs"
-                kubectl -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca \
-                  --for=condition=Ready --timeout=5m
-
-                # The chain the operator sends with the signed sub-CA: the
-                # data-plane CA, then the root. Certificates only, never a key.
-                STEP="reading the data-plane CA"
-                kubectl -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath='{.data.tls\.crt}' | base64 -d |
-                  openssl x509 >/tmp/data-plane-ca.pem
-                kubectl -n cert-manager get secret aerolvm-root-ca -o jsonpath='{.data.tls\.crt}' | base64 -d |
-                  openssl x509 >/tmp/root-ca.pem
-                cat /tmp/data-plane-ca.pem /tmp/root-ca.pem >/tmp/data-plane-chain.pem
-                local dp_pin
-                dp_pin="sha256:$(openssl x509 -in /tmp/data-plane-ca.pem -pubkey -noout | openssl pkey -pubin -outform der | sha256_hex)"
-                [[ "$dp_pin" =~ ^sha256:[0-9a-f]{64}$ ]]
-                kubectl -n aerolvm-system create secret generic aerolvm-data-plane-ca-chain \
-                  --from-file=ca.crt=/tmp/data-plane-chain.pem --dry-run=client -o yaml | apply_secret
-
-                # The data ring's key store: settings only. The gateways and
-                # workers reach KMS as DataRingRole (IRSA).
-                STEP="writing the data ring's key store settings"
-                kubectl -n aerolvm-system create secret generic aerolvm-key-store --from-literal=SB_SECRET_PROVIDER=awskms \
-                  --from-literal=SB_SECRET_AWS_KMS_KEY_ID="$DATA_RING_KEY_ARN" --from-literal=AWS_REGION="$AWS_REGION" \
-                  --dry-run=client -o yaml | apply_secret
-
-                enrollment_token
-
-                STEP="writing the chart values of a remote cell"
-                local q_api q_join q_enroll q_role q_links
-                q_api="$(yaml_str "$API_URL")"
-                q_join="$(yaml_str "$JOIN_URL")"
-                q_enroll="$(yaml_str "$ENROLL_URL")"
-                q_role="$(yaml_str "$DATA_RING_ROLE_ARN")"
-                q_links="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1].split(",")))' "$LINK_ENDPOINTS")"
-                # identity: the gateways and workers take the API tokens made on
-                # Aerol's orchestrator, and refuse the admin token from the
-                # network. audit.credentials: the IRSA role on the nodes' accounts
-                # and the gateways' one. DataRingRole trusts only the workers'
-                # node account and the gateways' account.
-                cat > /tmp/values-managed.yaml <<EOF
-              identity:
-                enabled: true
-              audit:
-                credentials:
-                  serviceAccount:
-                    create: true
-                    annotations: { eks.amazonaws.com/role-arn: ${q_role} }
-              cluster:
-                externalCA:
-                  issuerRef: { kind: ClusterIssuer, name: aerolvm-data-plane-ca }
-                  rolePins:
-                    dataPlane: ["${dp_pin}"]
-                orchestrator:
-                  remote:
-                    apiURL: ${q_api}
-                    joinURL: ${q_join}
-                    endpoints: ${q_links}
-                    enrollmentTokenSecret: aerolvm-enrollment-token
-                    enrollURL: ${q_enroll}
-                    dataPlaneCASecret: aerolvm-data-plane-ca-chain
-                    dataRing:
-                      wrappedKeySecret: aerolvm-data-ring
-                      keyStoreSecret: aerolvm-key-store
-                      provider: awskms
-                    subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
-              EOF
+                # identity, the external CA, the remote orchestrator, the data ring and
+                # the edge's name come from aerolvm k8s install. audit.credentials: the
+                # IRSA role on the nodes' accounts and the gateways' one, which the
+                # install sets from --kms-role-arn. DataRingRole trusts only the
+                # workers' node account and the gateways' account.
 
                 # The sandboxes' issuer (CloudIdentity): an S3 bucket of this
                 # account, which the gateways write as IssuerWriterRole, taken
@@ -3034,13 +2657,10 @@ Resources:
 
                 # The edge: the gateways' Service becomes an internet-facing
                 # Network Load Balancer that the controller (lb_controller) points
-                # at the gateway pods' own addresses. The name is under Aerol's
-                # zone (records: aerol). The acme-dns login comes in the
-                # enrollment trade, which the operator writes to the Secret named
-                # here.
-                # The gateways see each client's own address
-                # (preserve_client_ip): a target group of pod addresses keeps it
-                # off by default. The controller's rule on the pods' security
+                # at the gateway pods' own addresses (the install sets the type, from
+                # --gateway-service loadbalancer). The gateways see each client's own
+                # address (preserve_client_ip): a target group of pod addresses keeps
+                # it off by default. The controller's rule on the pods' security
                 # group names the load balancer's own group, so no client
                 # address range is opened on them. The load balancer never uses
                 # a NodePort, so the Service gets none for 443 and 2220
@@ -3049,21 +2669,10 @@ Resources:
                 # check NodePort, since the Service keeps client addresses
                 # (externalTrafficPolicy: Local).
                 STEP="writing the chart values of the cell's edge"
-                local q_domain q_acme
-                q_domain="$(yaml_str "$DOMAIN")"
-                q_acme="$(yaml_str "$ACME_DNS_HOST")"
                 cat > /tmp/values-edge.yaml <<EOF
-              edge:
-                enabled: true
-                domain: ${q_domain}
-                records: aerol
-                acmeDNS:
-                  host: ${q_acme}
-                  loginSecret: aerolvm-acme-dns-login
               cluster:
                 gateways:
                   service:
-                    type: LoadBalancer
                     allocateLoadBalancerNodePorts: false
                     annotations:
                       service.beta.kubernetes.io/aws-load-balancer-type: external
@@ -3073,93 +2682,84 @@ Resources:
               EOF
               }
 
-              # The data ring, made once: a pod under the workers' account
-              # (DataRingRole through IRSA) makes a new ring, wraps it with
-              # DataRingKey and hands back only the wrapped file, in its
-              # termination message. The plain ring never leaves the pod, and the
-              # installer holds no right on the key. The image is the release's
-              # own, as the chart names it.
-              ring_wrap_pod() {
-                cat <<EOF
-              apiVersion: v1
-              kind: Pod
-              metadata:
-                name: aerolvm-ring-wrap
-                namespace: aerolvm-workers
-                labels: { app.kubernetes.io/name: aerolvm-ring-wrap }
-              spec:
-                restartPolicy: Never
-                serviceAccountName: aerolvm-node
-                automountServiceAccountToken: false
-                enableServiceLinks: false
-                securityContext:
-                  runAsNonRoot: true
-                  runAsUser: 65532
-                  runAsGroup: 65532
-                  fsGroup: 65532
-                  seccompProfile: { type: RuntimeDefault }
-                containers:
-                  - name: wrap
-                    image: ${1}
-                    command: [sh, -c, 'sandboxd key wrap --generate && cat /ring/wrapped >/dev/termination-log']
-                    env:
-                      - { name: SB_CREDENTIAL_KEY_CUSTODY, value: wrapped }
-                      - { name: SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH, value: /ring/wrapped }
-                      - { name: SB_SECRET_PROVIDER, value: awskms }
-                      - { name: SB_SECRET_AWS_KMS_KEY_ID, value: "${DATA_RING_KEY_ARN}" }
-                      - { name: AWS_REGION, value: "${AWS_REGION}" }
-                    securityContext:
-                      allowPrivilegeEscalation: false
-                      readOnlyRootFilesystem: true
-                      capabilities: { drop: [ALL] }
-                    resources:
-                      requests: { cpu: 50m, memory: 64Mi }
-                      limits: { memory: 256Mi }
-                    volumeMounts: [{ name: ring, mountPath: /ring }]
-                    terminationMessagePolicy: FallbackToLogsOnError
-                volumes: [{ name: ring, emptyDir: { medium: Memory } }]
-              EOF
-              }
-
-              ring_wrap() {
-                # Only when the cell has no ring: a second one would split it.
-                # Install runs again on every update, so a failed read must
-                # stop the run (set -e), never count as "no ring": only an empty
-                # answer means the Secret is not there.
-                STEP="checking for the cell's data ring"
-                local ring
-                ring="$(kubectl -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name)"
-                [ -z "$ring" ] || return 0
-                STEP="wrapping a new data ring with the cell's KMS key"
-                local image phase="" i
-                image="$(helm get values aerolvm --namespace aerolvm-system --all -o json | python3 -c '
-              import json, sys
-              v = json.load(sys.stdin)["image"]
-              reg, tag = v.get("registry") or "ghcr.io/aerol-ai", v.get("tag") or "v" + sys.argv[1]
-              digest = (v.get("digests") or {}).get("aerolvm", "") if reg == "ghcr.io/aerol-ai" and not v.get("tag") else ""
-              print("%s/aerolvm:%s%s" % (reg.rstrip("/"), tag, "@" + digest if digest else ""))' "$AEROLVM_VERSION")"
-                kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found >/dev/null
-                ring_wrap_pod "$image" | kubectl apply -f -
-                for i in $(seq 1 120); do
-                  phase="$(kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath='{.status.phase}')" || phase=""
-                  case "$phase" in Succeeded | Failed) break ;; esac
-                  sleep 5
-                done
-                local msg='{.status.containerStatuses[0].state.terminated.message}'
-                if [ "$phase" != Succeeded ]; then
-                  # On a failure the message is the end of sandboxd's log.
-                  echo "---- the data ring pod (${phase:-not finished}) ----"
-                  kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath="$msg" || true
-                  echo
-                  exit 1
+              # managed_install runs aerolvm k8s install --managed with the stack's
+              # values files ($@) and inputs. The token goes in only while the cell has
+              # not linked: once it has, the token is spent and the operator never
+              # trades again, so it is not read. A failed read of that stops the run
+              # (set -e): read as "not linked", it would put the spent token back. Only
+              # a first install, before helm has made the AerolCluster CRD, has nothing
+              # to read. The install's last word is the stack's answer when it fails.
+              managed_install() {
+                STEP="checking whether the cell has linked to Aerol"
+                local crd enrolled="" token="" i rc=0 why
+                crd="$(kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name)"
+                if [ -n "$crd" ]; then
+                  enrolled="$(kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found \
+                    -o jsonpath='{.status.conditions[?(@.type=="Enrolled")].status}')"
                 fi
-                [ "$(kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath="$msg" | wc -c)" -gt 0 ]
-                # Create only, never apply: if a ring appeared meanwhile, the
-                # create fails and the run stops, and the cell keeps that ring.
-                kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath="$msg" |
-                  kubectl -n aerolvm-system create secret generic aerolvm-data-ring --from-file=wrapped=/dev/stdin \
-                    --dry-run=client -o yaml | kubectl create -f - >/dev/null
-                kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found >/dev/null
+                local args=(k8s install --managed --kube-context "$(kubectl config current-context)"
+                  --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm
+                  --chart oci://ghcr.io/aerol-ai/charts/aerolvm --chart-version "$AEROLVM_VERSION"
+                  --api-url "$API_URL" --join-url "$JOIN_URL" --endpoints "$LINK_ENDPOINTS" --enroll-url "$ENROLL_URL"
+                  --cell-name "$CLUSTER_NAME" --key-store awskms --kms-key-arn "$DATA_RING_KEY_ARN"
+                  --aws-region "$AWS_REGION" --kms-role-arn "$DATA_RING_ROLE_ARN"
+                  --cert-manager-manifest /tmp/cert-manager.yaml --field-manager aerolvm-stack
+                  --work-dir /tmp/aerolvm-install --no-preflight --no-verify "$@")
+                if [ -n "${DOMAIN:-}" ]; then
+                  args+=(--domain "$DOMAIN" --acme-dns-host "$ACME_DNS_HOST" --gateway-service loadbalancer)
+                else
+                  # Private: reach the API with kubectl port-forward, or from inside
+                  # the cluster, until you turn on HTTPS (docs: kubernetes/networking).
+                  args+=(--gateway-service clusterip)
+                fi
+                # At most 30 minutes for the enrollment, and never past 50 minutes into
+                # the build: CodeBuild stops it at 55 (TimeoutInMinutes), and a stopped
+                # build cannot say where the enrollment got to. CODEBUILD_START_TIME is
+                # the build's start, in milliseconds. With under a minute left, the
+                # install looks once and answers, while the answer can still reach
+                # CloudFormation. A cell that has already linked (a slow update) still
+                # passes. With a Domain or the sandboxes' issuer the enrollment ends
+                # at 40 minutes instead, so the edge's certificate always has about 10
+                # more: a cell that links late would otherwise fail for want of time,
+                # and each retry would spend one of the five certificates a week Let's
+                # Encrypt gives a name. The issuer shares those 10 minutes.
+                if [ -n "${CODEBUILD_START_TIME:-}" ]; then
+                  local end_min=50
+                  [ -z "${DOMAIN:-}${ISSUER_URL:-}" ] || end_min=40
+                  args+=(--enroll-by "$((CODEBUILD_START_TIME / 1000 + end_min * 60))" --finish-by "$((CODEBUILD_START_TIME / 1000 + 50 * 60))")
+                fi
+                if [ "$enrolled" = True ]; then
+                  echo "The cell has linked to Aerol: its enrollment token is spent and stays out of the cluster."
+                  STEP="installing AerolVM ${AEROLVM_VERSION} as a managed cell"
+                  aerolvm "${args[@]}" </dev/null 2> >(tee /tmp/aerolvm-install.err >&2) || rc=$?
+                else
+                  # The token this stack operation stored, by its fingerprint
+                  # (Install's ENROLLMENT_TOKEN_FINGERPRINT): a read just after the
+                  # update may still see the old one. The value checked is the
+                  # value handed on: one read, not a second that could be older.
+                  STEP="reading the enrollment token from Secrets Manager"
+                  for i in $(seq 1 12); do
+                    token="$(read_token)" || token=""
+                    [ "$(printf '%s' "$token" | sha256_hex | cut -c1-16)" = "$ENROLLMENT_TOKEN_FINGERPRINT" ] && break
+                    if [ "$i" -eq 12 ]; then
+                      STEP="reading the enrollment token: Secrets Manager does not hold the token this stack operation stored"
+                      exit 1
+                    fi
+                    sleep 5
+                  done
+                  STEP="installing AerolVM ${AEROLVM_VERSION} as a managed cell"
+                  printf '%s' "$token" | aerolvm "${args[@]}" --enrollment-token-file - 2> >(tee /tmp/aerolvm-install.err >&2) || rc=$?
+                  token=""
+                fi
+                # The tee may still be writing the install's last line.
+                wait "$!" 2>/dev/null || true
+                [ "$rc" -eq 0 ] && return 0
+                why="$(sed -n 's/^aerolvm: //p' /tmp/aerolvm-install.err | tail -n 1)"
+                case "$rc" in
+                  3) STEP="waiting for the managed cell: ${why:-the install did not say where it got to}" ;;
+                  *) STEP="installing AerolVM ${AEROLVM_VERSION} as a managed cell: ${why:-aerolvm k8s install exited ${rc}}" ;;
+                esac
+                exit 1
               }
 
               # issuer_state reads the sandboxes' issuer as AWS STS does: no
@@ -3204,73 +2804,10 @@ Resources:
                 return 1
               }
 
-              # After helm: the ring, then the enrollment, until a gateway links
-              # (condition Enrolled, reason Linked). The token is spent then, so
-              # its Kubernetes copy goes; the operator never trades again.
+              # After the install, which waited for the cell to link and for the
+              # edge's certificate: the sandboxes' issuer, then the security checks.
               managed_finish() {
-                ring_wrap
-                STEP="waiting for the cell to link to Aerol"
-                # At most 30 minutes, and never past 50 minutes into the build:
-                # CodeBuild stops it at 55 (TimeoutInMinutes), and a stopped build
-                # cannot say where the enrollment got to. CODEBUILD_START_TIME is
-                # the build's start, in milliseconds. The steps before may have
-                # used up that time: with under a minute left, it looks once
-                # and answers, while the answer can still reach CloudFormation.
-                # A cell that has already linked (a slow update) still passes.
-                # That one look is bound too (--request-timeout), so a slow API
-                # server cannot use up the time the answer needs. With a Domain
-                # the wait ends at 40 minutes instead, so the edge's certificate
-                # always has about 10 more: a cell that links late would
-                # otherwise fail for want of time, and each retry would spend
-                # one of the five certificates a week Let's Encrypt gives a name.
-                # The sandboxes' issuer (ISSUER_URL) shares those 10 minutes.
-                local wait_s=1800 now waited="" end_min=50
-                [ -z "${DOMAIN:-}${ISSUER_URL:-}" ] || end_min=40
-                if [ -n "${CODEBUILD_START_TIME:-}" ]; then
-                  now="$(date +%s)"
-                  wait_s=$((CODEBUILD_START_TIME / 1000 + end_min * 60 - now))
-                  [ "$wait_s" -le 1800 ] || wait_s=1800
-                fi
-                if [ "$wait_s" -lt 60 ]; then
-                  kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=0s --request-timeout=20s ||
-                    waited="the build had no time left to wait, and"
-                elif ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
-                  waited="after ${wait_s} s"
-                fi
-                if [ -n "$waited" ]; then
-                  local where
-                  where="$(kubectl -n aerolvm-system get aerolcluster aerolvm \
-                    -o jsonpath='{range .status.conditions[?(@.type=="Enrolled")]}{.reason}: {.message}{end}' 2>/dev/null)" || where=""
-                  echo "The cell has not linked to Aerol. Its Enrolled condition: ${where:-none yet}"
-                  STEP="waiting for the cell to link to Aerol: ${waited} its enrollment is at ${where:-no Enrolled condition yet}"
-                  exit 1
-                fi
-                kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found >/dev/null
-
-                # The edge's certificate comes through acme-dns once the cell has
-                # linked: the trade carries the acme-dns login. Without it
-                # https://<Domain> serves nothing, so the stack fails. At most
-                # 10 minutes, and never past 50 minutes into the build; with
-                # under a minute left, one look, bound like the enrollment's.
-                if [ -n "${DOMAIN:-}" ]; then
-                  STEP="waiting for the edge's certificate"
-                  local edge_s=600 why rt=""
-                  if [ -n "${CODEBUILD_START_TIME:-}" ]; then
-                    now="$(date +%s)"
-                    edge_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
-                    [ "$edge_s" -le 600 ] || edge_s=600
-                    [ "$edge_s" -ge 60 ] || edge_s=0
-                  fi
-                  [ "$edge_s" -gt 0 ] || rt=--request-timeout=20s
-                  if ! kubectl -n aerolvm-system wait certificate/aerolvm-edge --for=condition=Ready --timeout="${edge_s}s" ${rt:+"$rt"}; then
-                    why="$(kubectl -n aerolvm-system get certificate aerolvm-edge \
-                      -o jsonpath='{range .status.conditions[?(@.type=="Ready")]}{.reason}: {.message}{end}' 2>/dev/null)" || why=""
-                    echo "The edge's certificate is not ready. Its Ready condition: ${why:-none yet}"
-                    STEP="waiting for the edge's certificate: after ${edge_s} s it is at ${why:-no Ready condition yet}"
-                    exit 1
-                  fi
-                fi
-
+                local now
                 # The sandboxes' issuer: the gateways make its keys once the cell
                 # has linked, and write the JWKS to the bucket within a pass. AWS
                 # STS reads it there, so the stack fails while the bucket serves
@@ -3308,10 +2845,20 @@ Resources:
                 respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running and linked to Aerol." "$verify"
               }
 
+
               install_aerolvm() {
                 STEP="downloading helm, kubectl and the aerolvm CLI"
                 k8s_tools
                 aerolvm_cli
+                # Managed mode installs the cell with the CLI's k8s install
+                # --managed, which a release newer than 0.8.1 has (the input check
+                # refuses an older one first). Checked before the cluster is touched.
+                if [ -n "${API_URL:-}" ]; then
+                  STEP="checking that the aerolvm CLI ${AEROLVM_VERSION} has k8s install --managed (managed mode needs a release newer than 0.8.1)"
+                  local k8s_help
+                  k8s_help="$(aerolvm k8s --help 2>&1)" || true
+                  [[ "$k8s_help" == *"aerolvm k8s install --managed"* ]]
+                fi
 
                 STEP="connecting to the EKS cluster"
                 connect
@@ -3335,15 +2882,13 @@ Resources:
                 STEP="installing cert-manager ${CERT_MANAGER_VERSION}"
                 fetch /tmp/cert-manager.yaml "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
                 checksum "$CERT_MANAGER_SHA256" /tmp/cert-manager.yaml
-                # Managed mode: cert-manager's own approval off, in the manifest
-                # itself, so no apply ever turns it back on (the issuer guard,
-                # approval_off).
-                if [ -n "${API_URL:-}" ]; then
-                  approval_off
-                  STEP="installing cert-manager ${CERT_MANAGER_VERSION}"
+                # Managed mode: aerolvm k8s install applies this same manifest, with
+                # cert-manager's own approval off (the issuer guard), and checks its
+                # checksum again.
+                if [ -z "${API_URL:-}" ]; then
+                  kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml >/dev/null
+                  kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
                 fi
-                kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml >/dev/null
-                kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
 
                 # vmMemoryOverheadPercent: the worker pod asks for nearly the whole
                 # machine (allocatableMemoryMiB, the map's AllocMiB, less 1 GiB), and
@@ -3521,12 +3066,12 @@ Resources:
                     provisioner: karpenter
                     maxMachineAge: 720h
               EOF
-                # Managed mode: a remote cell's values, given to helm last. Its
-                # file holds no list another file sets.
+                # Managed mode: the stack's own values for a remote cell, given to
+                # aerolvm k8s install after the others. They hold no list another
+                # file sets.
                 local managed_args=()
                 if [ -n "${API_URL:-}" ]; then
                   managed_setup
-                  managed_args=(-f /tmp/values-managed.yaml)
                   if [ -n "${ISSUER_URL:-}" ]; then
                     managed_args+=(-f /tmp/values-issuer.yaml)
                   fi
@@ -3598,15 +3143,17 @@ Resources:
                   # aerolvm k8s verify then also probes the walls from a Firecracker VM.
                   probe_runtimes=gvisor,firecracker
                 fi
-                helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm \
-                  --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} ${managed_args[@]+"${managed_args[@]}"} --wait --timeout 10m
-
-                # A remote cell has no admin token and no servers here: its end is
-                # the enrollment (managed_finish), which answers CloudFormation.
+                # A remote cell: aerolvm k8s install --managed runs helm with the same
+                # values files, then links the cell (managed_install). Its end is the
+                # enrollment, so managed_finish answers CloudFormation.
                 if [ -n "${API_URL:-}" ]; then
+                  managed_install -f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} ${managed_args[@]+"${managed_args[@]}"}
                   managed_finish
                   return 0
                 fi
+                helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm \
+                  --version "$AEROLVM_VERSION" --namespace aerolvm-system -f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait --timeout 10m
+
 
                 STEP="waiting for the AerolVM cluster to be Ready"
                 kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=jsonpath='{.status.phase}'=Ready --timeout=25m
@@ -4299,6 +3846,13 @@ Resources:
               keys = ("AerolvmVersion", "NitroSandboxes", "NestedVirtSandboxes", "ApiUrl")
               if old and unchanged(p, old, ctx, *keys):
                   return
+              # A managed cell is installed by the release's own CLI (aerolvm k8s
+              # install --managed), which only releases after 0.8.1 have: the
+              # build downloads the CLI of AerolvmVersion.
+              core = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+              if p.get("ApiUrl") and core and tuple(int(x) for x in core.groups()) <= MANAGED_CLI_AFTER:
+                  bad("AerolVM %s cannot install a managed cell: its aerolvm CLI has no k8s install --managed. "
+                      "Managed mode needs a release newer than %s." % (version, ".".join(map(str, MANAGED_CLI_AFTER))))
               try:
                   chart = chart_files(version)
               except Exception as err:
@@ -4465,6 +4019,8 @@ Resources:
 
 
           MANAGED_INPUTS = ("ApiUrl", "JoinUrl", "LinkEndpoints", "EnrollUrl", "EnrollmentToken")
+          # The newest release whose CLI has no k8s install --managed.
+          MANAGED_CLI_AFTER = (0, 8, 1)
 
 
           def https_address(value):

@@ -45,7 +45,12 @@ var stackInstallerStubs = map[string]string{
 	// A Secret made from stdin (managed mode: the enrollment token, the
 	// wrapped data ring) keeps its data in a file of its own under
 	// $STUB_SECRETS, never in the log, and prints only its name.
+	// aerolvm k8s install (the real CLI, in managed mode) calls kubectl too,
+	// with --context first: names are found by the word before them. A
+	// cert-manager is there once its manifest is applied.
 	"kubectl": `case " $* " in *" port-forward "*) exec sleep 30 ;; esac
+after() { local p="" a; for a in "${@:2}"; do [ "$p" = "$1" ] && { printf '%s' "$a"; return; }; p="$a"; done; }
+case " $* " in *" --force-conflicts -f "*cert-manager.yaml*) : >"$WORK/cert-manager-applied" ;; esac
 body=""
 case " $* " in *" -f - "*) body="$(cat)" ;; esac
 name="" prev=""
@@ -69,10 +74,16 @@ case " $* " in
   *" get pod aerolvm-ring-wrap "*) printf '%s' "${STUB_RING_MESSAGE-}" ;;
   *" wait certificate/aerolvm-edge "*) [ -z "${STUB_EDGE_NOT_READY:-}" ] || exit 1 ;;
   *" get certificate aerolvm-edge "*) printf '%s' "${STUB_EDGE_CERT_AT-}" ;;
-  *" get certificate "*) [ -f "$WORK/approved-$5" ] && printf True ;;
+  *" get certificate "*) [ -f "$WORK/approved-$(after certificate "$@")" ] && printf True ;;
   *" get certificaterequests "*) printf '%b' "${STUB_CERT_REQUESTS-aerolvm-root-1 aerolvm-root \naerolvm-data-plane-ca-1 aerolvm-data-plane-ca \n}" ;;
-  *" patch certificaterequest "*) [ -z "${STUB_PATCH_FAIL:-}" ] || exit 1; : >"$WORK/approved-${5%-*}" ;;
+  *" patch certificaterequest "*) [ -z "${STUB_PATCH_FAIL:-}" ] || exit 1; cr="$(after certificaterequest "$@")"; : >"$WORK/approved-${cr%-*}" ;;
+  *" get secret aerolvm-key-store "*) printf 'YXdza21z' ;;
   *" get secret "*) printf 'dG9rZW4=' ;;
+  *" config current-context "*) echo arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm ;;
+  *" version -o json "*) echo '{"serverVersion":{"major":"1","minor":"36","gitVersion":"v1.36.0-eks"}}' ;;
+  *" get nodes -o json "*) echo '{"items":[]}' ;;
+  *" get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json "*)
+    if [ -f "$WORK/cert-manager-applied" ]; then printf '%s' "$STUB_CM_DEPLOY"; else echo '{"items":[]}'; fi ;;
   *" get pv "*) [ -z "${STUB_PV_FAIL:-}" ] || exit 1; printf '%b' "${STUB_PVS:-}" ;;
   *" get pvc "*) [ -z "${STUB_PVC_FAIL:-}" ] || exit 1; printf '%b' "${STUB_PVCS:-}" ;;
   *" create namespace "*) printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n' "$3" ;;
@@ -87,8 +98,19 @@ for a in "$@"; do
   fi
   prev="$a"
 done
-case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; *" show crds "*) [ -z "${STUB_FAIL_CRDS:-}" ] || exit 1; cat "$STUB_CHART_CRDS" ;; *" get values "*) printf '%s' "$STUB_HELM_VALUES" ;; esac`,
+case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; *" show crds "*) [ -z "${STUB_FAIL_CRDS:-}" ] || exit 1; cat "$STUB_CHART_CRDS" ;; *" get values "*) printf '%s' "$STUB_HELM_VALUES" ;; esac
+# The chart's release is the one asked for; a pulled chart is a stub
+# file, whose checksum the test build of the CLI pins (eksRealCLI).
+ver="" dir="" prev=""
+for a in "$@"; do [ "$prev" = --version ] && ver="$a"; [ "$prev" = -d ] && dir="$a"; prev="$a"; done
+case " $* " in
+  *" show chart "*) printf 'apiVersion: v2\nname: aerolvm\nversion: %s\nappVersion: v%s\n' "$ver" "$ver" ;;
+  *" pull "*) printf 'approver-policy stub chart\n' >"$dir/$(basename "$2")-$ver.tgz" ;;
+esac`,
+	// k8s install and k8s uninstall are the real CLI ($AEROLVM_REAL), which
+	// a managed stack runs; the rest stand in for the CLI as before.
 	"aerolvm": `log "aerolvm $*"
+case "${1:-} ${2:-}" in "k8s install" | "k8s uninstall" | "k8s --help") exec "$AEROLVM_REAL" "$@" ;; esac
 case "$1" in
   create) [ -n "${STUB_FAIL_RUNTIME:-}" ] && [[ " $* " == *" --runtime $STUB_FAIL_RUNTIME "* ]] && exit 1; echo sb-1 ;;
   exec) while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; "$@" ;;
@@ -211,7 +233,11 @@ func runEKSInstaller(t *testing.T, script string, env map[string]string, chartVa
 		"WORK="+work, "STUB_LOG="+logPath, "STUB_RESPONSE="+response, "STUB_CHART_VALUES="+values,
 		"STUB_CHART_CRDS="+filepath.Join(repoRoot(t), "charts", "aerolvm", "crds", "aerolvm.io_aerolclusters.yaml"),
 		"STUB_CERT_MANAGER="+filepath.Join(repoRoot(t), "integration-tests", "safety", "testdata", "eks_stack", "cert-manager-controller.yaml"),
-		"STUB_SECRETS="+secrets, `STUB_HELM_VALUES={"image": {"registry": "ghcr.io/aerol-ai", "tag": ""}}`)
+		"STUB_SECRETS="+secrets, `STUB_HELM_VALUES={"image": {"registry": "ghcr.io/aerol-ai", "tag": ""}}`,
+		"STUB_CM_DEPLOY="+eksStubCertManagerDeploy)
+	if env["API_URL"] != "" {
+		cmd.Env = append(cmd.Env, "AEROLVM_REAL="+eksRealCLI(t))
+	}
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}

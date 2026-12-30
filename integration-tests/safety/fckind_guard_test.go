@@ -1,7 +1,6 @@
 package safety
 
 import (
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -9,14 +8,17 @@ import (
 )
 
 // The live proof of the guard (fckind's guard proof, k8s/fckind/guard.sh)
-// runs the stack's own functions, cut out of the template as CodeBuild
-// gets the script: guard_installer must give exactly INSTALLER_SCRIPT, and
-// guard_fn each whole function the proof loads.
-func TestFCKindGuardCutsTheStacksFunctions(t *testing.T) {
+// takes every object from aerolvm k8s install --managed's dry run on the
+// kind cluster. Its helpers must cut them out of a real plan: here the
+// plan the CLI's own golden pins (cmd/aerolvm/testdata/k8s_install), and
+// the CLI's pins out of its source. guard_installer must still give
+// exactly INSTALLER_SCRIPT, as CodeBuild gets it.
+func TestFCKindGuardCutsTheInstallsObjects(t *testing.T) {
 	root := repoRoot(t)
 	run := func(script string, args ...string) string {
 		t.Helper()
 		cmd := exec.Command("bash", append([]string{"-c", `say() { :; }; . "$0"; ` + script, filepath.Join(root, "integration-tests", "k8s", "fckind", "guard.sh")}, args...)...)
+		cmd.Dir = root
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s: %v\n%s", script, err, out)
@@ -25,28 +27,44 @@ func TestFCKindGuardCutsTheStacksFunctions(t *testing.T) {
 	}
 	stack := filepath.Join(root, "packaging", "eks", "aerolvm-eks.yaml")
 	want := eksInstallerScript(t, eksStack(t))
-	got := run(`guard_installer "$1"`, stack)
-	if strings.TrimRight(got, "\n") != strings.TrimRight(want, "\n") {
+	if got := run(`guard_installer "$1"`, stack); strings.TrimRight(got, "\n") != strings.TrimRight(want, "\n") {
 		t.Fatalf("guard_installer does not cut INSTALLER_SCRIPT as CodeBuild gets it:\n%s", lineDiff(want, got))
 	}
-	installer := filepath.Join(t.TempDir(), "installer.sh")
-	if err := os.WriteFile(installer, []byte(want), 0o600); err != nil {
-		t.Fatal(err)
+	plan := filepath.Join(root, "cmd", "aerolvm", "testdata", "k8s_install", "k3s_dry_run.golden")
+	policies := yamlDocs(t, run(`guard_block "$1" 'kind: CertificateRequestPolicy'`, plan))
+	var names []string
+	for _, d := range policies {
+		if d != nil && d["kind"] == "CertificateRequestPolicy" {
+			names = append(names, guardStr(d, "metadata", "name"))
+		}
 	}
-	for _, fn := range []string{"checksum", "approval_off", "approver_policy", "approval_policies", "approved_condition", "trial_cas", "approve_trial_ca"} {
-		body := run(`guard_fn "$1" "$2"`, installer, fn)
-		start := strings.Index(want, "\n"+fn+"() {")
-		if start < 0 || !strings.HasPrefix(body, fn+"() {") {
-			t.Errorf("guard_fn %s gave %q", fn, body)
-			continue
+	if strings.Join(names, ",") != "aerolvm-operator-sub-ca,aerolvm-nodes,aerolvm-operator-webhook-ca,aerolvm-operator-webhook" {
+		t.Errorf("guard_block cut the policies %v", names)
+	}
+	cas := run(`guard_block "$1" 'kind: ClusterIssuer'`, plan)
+	for _, w := range []string{"metadata: { name: aerolvm-selfsigned }", "metadata: { name: aerolvm-root, namespace: cert-manager }", "metadata: { name: aerolvm-data-plane-ca }"} {
+		if !strings.Contains(cas, w) {
+			t.Errorf("guard_block cut CAs without %q:\n%s", w, cas)
 		}
-		if !strings.Contains(want, "\n"+body) || !strings.HasSuffix(strings.TrimRight(body, "\n"), "}") {
-			t.Errorf("guard_fn %s is not the whole function:\n%s", fn, body)
+	}
+	if strings.Contains(cas, "CertificateRequestPolicy") || strings.Contains(cas, "EOF") {
+		t.Errorf("guard_block cut more than the CAs:\n%s", cas)
+	}
+	values := yamlDocs(t, run(`guard_file "$1" '<work>/values-approver-policy.yaml'`, plan))
+	if len(values) != 1 || len(guardStrs(values[0], "app", "approveSignerNames")) != 4 || guardStr(values[0], "image", "digest") == "" {
+		t.Errorf("guard_file cut approver-policy's values %v", values)
+	}
+	for _, name := range []string{"k8sCertManagerVersion", "k8sApproverPolicyVersion", "k8sApproverPolicySHA256", "k8sApproverPolicyImageDigest"} {
+		if got := strings.TrimSpace(run(`guard_pin "$1"`, name)); got == "" || got != guardPin(t, name) {
+			t.Errorf("guard_pin %s gave %q, want %q", name, got, guardPin(t, name))
 		}
-		check := exec.Command("bash", "-n")
-		check.Stdin = strings.NewReader(body)
-		if out, err := check.CombinedOutput(); err != nil {
-			t.Errorf("guard_fn %s does not parse: %v\n%s", fn, err, out)
+	}
+	// guard_plan builds this tree's CLI and asks for the plan on the kind
+	// cluster: the flags it gives are the CLI's own.
+	src := readRepoFile(t, "integration-tests", "k8s", "fckind", "guard.sh")
+	for _, flag := range []string{"--managed", "--dry-run", "--kube-context kind-guard", "--work-dir /root/guard-install", "--key-store awskms", "--no-preflight"} {
+		if !strings.Contains(src, flag) {
+			t.Errorf("guard_plan does not run the install with %s", flag)
 		}
 	}
 }

@@ -11,13 +11,12 @@ import (
 	"strings"
 	"testing"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/aerol-ai/microvm/pkg/enrollwire"
 )
 
-// A managed stack's issuer guard (the installer's approval_off,
-// approver_policy, approval_policies and approve_trial_ca). The cell's root,
+// A managed stack's issuer guard, which aerolvm k8s install --managed
+// sets up (cmd/aerolvm/k8s_install.go and k8s_install_manifests.go): the
+// stack runs the real CLI, so these read what it applied. The cell's root,
 // ClusterIssuer aerolvm-root, signs the orchestrator's sub-CA, and a CA
 // issuer signs any CA it is asked for. So cert-manager's own approval is
 // off, and approver-policy approves by policy: only the operator may get a
@@ -30,34 +29,54 @@ const (
 	guardSubCAPolicy   = "aerolvm-operator-sub-ca"
 )
 
-// eksInstallerHeredoc is the body of the installer's here-document that
-// follows start, up to its EOF line.
-func eksInstallerHeredoc(t *testing.T, start string) string {
+// guardInstall is a managed install's run: what its CLI applied.
+func guardInstall(t *testing.T) eksInstallerRun {
 	t.Helper()
-	script := eksInstallerScript(t, eksStack(t))
-	i := strings.Index(script, start)
-	if i < 0 {
-		t.Fatalf("the installer has no %q", start)
+	run, _ := managedRun(t, eksManagedInstallerEnv(), nil)
+	if status, reason, _ := eksRunAnswer(run); status != "SUCCESS" {
+		t.Fatalf("the installer answered %s: %s\n%s", status, reason, run.output)
 	}
-	body := script[i+len(start):]
-	end := strings.Index(body, "\nEOF\n")
-	if end < 0 {
-		t.Fatalf("the here-document after %q has no EOF line", start)
-	}
-	return body[:end+1]
+	return run
 }
 
-// eksApprovalPolicies is the installer's approval_policies document: the
+// eksApprovalPolicies is what the install applied for the guard: the
 // CertificateRequestPolicies and the RBAC that says who may use them.
-func eksApprovalPolicies(t *testing.T) []map[string]any {
+func eksApprovalPolicies(t *testing.T, run eksInstallerRun) []map[string]any {
 	t.Helper()
-	var out []map[string]any
-	for _, d := range yamlDocs(t, eksInstallerHeredoc(t, "approval_policies() {\n  cat <<'EOF'\n")) {
-		if d != nil {
-			out = append(out, d)
+	const call = " apply -f -\n"
+	for rest := run.log; ; {
+		i := strings.Index(rest, call)
+		if i < 0 {
+			break
 		}
+		body := rest[i+len(call):]
+		end := strings.Index(body, "---- end\n")
+		if end < 0 {
+			break
+		}
+		if strings.Contains(body[:end], "kind: CertificateRequestPolicy") {
+			var out []map[string]any
+			for _, d := range yamlDocs(t, body[:end]) {
+				if d != nil {
+					out = append(out, d)
+				}
+			}
+			return out
+		}
+		rest = body[end:]
 	}
-	return out
+	t.Fatal("the install applied no CertificateRequestPolicy")
+	return nil
+}
+
+// guardPin is a pin of the CLI's (k8s_install_manifests.go), by its name.
+func guardPin(t *testing.T, name string) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^\s*` + name + `\s*=\s*"([^"]*)"`).FindStringSubmatch(readRepoFile(t, "cmd", "aerolvm", "k8s_install_manifests.go"))
+	if m == nil {
+		t.Fatalf("the CLI has no %s", name)
+	}
+	return m[1]
 }
 
 func guardKind(objs []map[string]any, kind string) []map[string]any {
@@ -144,7 +163,8 @@ func guardUsers(objs []map[string]any, policy string) []string {
 // trial CAs' issuers, so nobody gets a CA under the root but the operator
 // and the installer's one approval of each trial CA.
 func TestEKSStackIssuerGuardPolicies(t *testing.T) {
-	objs := eksApprovalPolicies(t)
+	run := guardInstall(t)
+	objs := eksApprovalPolicies(t, run)
 	policies := guardKind(objs, "CertificateRequestPolicy")
 	if len(policies) == 0 {
 		t.Fatal("the installer writes no CertificateRequestPolicy")
@@ -220,10 +240,7 @@ func TestEKSStackIssuerGuardPolicies(t *testing.T) {
 		signers = append(signers, signer)
 	}
 	slices.Sort(signers)
-	var values map[string]any
-	if err := yaml.Unmarshal([]byte(eksInstallerHeredoc(t, "cat > /tmp/values-approver-policy.yaml <<EOF\n")), &values); err != nil {
-		t.Fatal(err)
-	}
+	values := eksHelmValues(t, run.log, "/tmp/aerolvm-install/values-approver-policy.yaml")
 	got := guardStrs(values, "app", "approveSignerNames")
 	slices.Sort(got)
 	if !slices.Equal(got, slices.Compact(signers)) {
@@ -239,7 +256,7 @@ func TestEKSStackIssuerGuardPolicies(t *testing.T) {
 // them.
 func TestEKSStackSubCAPolicyFitsTheOperator(t *testing.T) {
 	var p map[string]any
-	for _, x := range guardKind(eksApprovalPolicies(t), "CertificateRequestPolicy") {
+	for _, x := range guardKind(eksApprovalPolicies(t, guardInstall(t)), "CertificateRequestPolicy") {
 		if guardStr(x, "metadata", "name") == guardSubCAPolicy {
 			p = x
 		}
@@ -285,8 +302,7 @@ func TestEKSStackSubCAPolicyFitsTheOperator(t *testing.T) {
 // approver-policy is pinned by checksum and its image by digest, at the
 // version the live approver-policy proof ran (fckind's externalca proof).
 func TestEKSStackApproverPolicyPinMatchesTheLiveProof(t *testing.T) {
-	script := eksInstallerScript(t, eksStack(t))
-	got := regexp.MustCompile(`(?m)^APPROVER_POLICY_VERSION=(\S+)$`).FindStringSubmatch(script)
+	got := []string{"", guardPin(t, "k8sApproverPolicyVersion")}
 	harness := readRepoFile(t, "integration-tests", "k8s", "fckind", "userdata.sh")
 	want := regexp.MustCompile(`(?m)^\s*for v in (\S+) \S+; do\n[^\n]*cert-manager-approver-policy`).FindStringSubmatch(harness)
 	if got == nil || want == nil {
@@ -295,9 +311,18 @@ func TestEKSStackApproverPolicyPinMatchesTheLiveProof(t *testing.T) {
 	if got[1] != want[1] {
 		t.Errorf("the installer pins approver-policy %s; the live proof ran %s", got[1], want[1])
 	}
-	for _, re := range []string{`(?m)^APPROVER_POLICY_SHA256=[0-9a-f]{64}$`, `(?m)^APPROVER_POLICY_IMAGE_DIGEST=sha256:[0-9a-f]{64}$`} {
-		if !regexp.MustCompile(re).MatchString(script) {
-			t.Errorf("the installer has no %s", re)
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(guardPin(t, "k8sApproverPolicySHA256")) {
+		t.Error("the CLI pins approver-policy's chart by no SHA-256")
+	}
+	if !regexp.MustCompile(`^sha256:[0-9a-f]{64}$`).MatchString(guardPin(t, "k8sApproverPolicyImageDigest")) {
+		t.Error("the CLI pins approver-policy's image by no digest")
+	}
+	// The stack downloads the cert-manager manifest the CLI pins, and the
+	// CLI checks it again.
+	script := eksInstallerScript(t, eksStack(t))
+	for name, pin := range map[string]string{"CERT_MANAGER_VERSION": guardPin(t, "k8sCertManagerVersion"), "CERT_MANAGER_SHA256": guardPin(t, "k8sCertManagerSHA256")} {
+		if !regexp.MustCompile(`(?m)^` + name + `=` + regexp.QuoteMeta(pin) + `$`).MatchString(script) {
+			t.Errorf("the stack's %s is not the CLI's %s", name, pin)
 		}
 	}
 }
@@ -306,7 +331,12 @@ func TestEKSStackApproverPolicyPinMatchesTheLiveProof(t *testing.T) {
 // manifest the run applied.
 func guardControllerArgs(t *testing.T, run eksInstallerRun) []string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join(run.work, "cert-manager.yaml"))
+	file := filepath.Join(run.work, "cert-manager.yaml")
+	if _, err := os.Stat(filepath.Join(run.work, "aerolvm-install", "cert-manager.yaml")); err == nil {
+		// A managed install applies the CLI's copy.
+		file = filepath.Join(run.work, "aerolvm-install", "cert-manager.yaml")
+	}
+	raw, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,21 +361,21 @@ func guardControllerArgs(t *testing.T, run eksInstallerRun) []string {
 // A default install leaves cert-manager as released.
 func TestEKSStackIssuerGuardInstall(t *testing.T) {
 	const flag = "--controllers=*,-certificaterequests-approver"
-	run, _ := managedRun(t, eksManagedInstallerEnv(), nil)
-	if status, reason, _ := eksRunAnswer(run); status != "SUCCESS" {
-		t.Fatalf("the installer answered %s: %s\n%s", status, reason, run.output)
-	}
+	run := guardInstall(t)
 	args := guardControllerArgs(t, run)
+	if !strings.Contains(run.log, " apply --server-side --force-conflicts -f /tmp/aerolvm-install/cert-manager.yaml\n") {
+		t.Error("the install did not apply the manifest with approval off")
+	}
 	if n := slices.Index(args, flag); n < 0 || n != len(args)-1 || slices.Contains(args[:n], flag) {
 		t.Errorf("cert-manager's controller runs with %v; want %s once, last", args, flag)
 	}
 	order := []string{
-		"helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d /tmp\n",
-		"helm upgrade --install cert-manager-approver-policy /tmp/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/values-approver-policy.yaml --wait --timeout 5m\n",
+		"helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d /tmp/aerolvm-install\n",
+		"helm upgrade --install cert-manager-approver-policy /tmp/aerolvm-install/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/aerolvm-install/values-approver-policy.yaml --wait --timeout 5m ",
 		"kind: CertificateRequestPolicy\n",
 		"metadata: { name: aerolvm-root, namespace: cert-manager }\n",
-		"kubectl -n cert-manager patch certificaterequest aerolvm-root-1 --subresource=status --type=json -p ",
-		"kubectl -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p ",
+		" -n cert-manager patch certificaterequest aerolvm-root-1 --subresource=status --type=json -p ",
+		" -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p ",
 		"helm upgrade --install aerolvm ",
 	}
 	last := -1
@@ -359,10 +389,10 @@ func TestEKSStackIssuerGuardInstall(t *testing.T) {
 	if n := strings.Count(run.log, "patch certificaterequest"); n != 2 {
 		t.Errorf("the installer approved %d requests, want the two trial CAs' once each", n)
 	}
-	if !strings.Contains(run.log, `"type":"Approved","status":"True","reason":"AerolvmStackInstaller"`) {
+	if !strings.Contains(run.log, `"type":"Approved","status":"True","reason":"AerolvmInstaller"`) {
 		t.Error("the installer's approval is not an Approved condition it names itself in")
 	}
-	if v := eksHelmValues(t, run.log, "/tmp/values-approver-policy.yaml"); guardStr(v, "image", "digest") != regexp.MustCompile(`(?m)^APPROVER_POLICY_IMAGE_DIGEST=(\S+)$`).FindStringSubmatch(eksInstallerScript(t, eksStack(t)))[1] {
+	if v := eksHelmValues(t, run.log, "/tmp/aerolvm-install/values-approver-policy.yaml"); guardStr(v, "image", "digest") != guardPin(t, "k8sApproverPolicyImageDigest") {
 		t.Errorf("approver-policy's image is not pinned by digest: %v", v)
 	}
 
@@ -411,15 +441,17 @@ func TestEKSStackIssuerGuardCases(t *testing.T) {
 		},
 		{
 			name: "the approval is refused", patch: true,
-			reason: "approving the cell's trial CA aerolvm-root (its request waits in namespace cert-manager)",
+			reason: "the CA aerolvm-root in namespace cert-manager did not become Ready",
 		},
 		{
+			// Any other manifest is refused by its checksum before it is
+			// changed: the CLI's tests cover the flag's place in it.
 			name: "a manifest with nowhere to put the flag", manifest: strings.Replace(fixture, anchor, "          - --max-concurrent-challenges=50\n", 1),
-			reason: "turning off cert-manager's own approval of certificate requests",
+			reason: "not the pinned",
 		},
 		{
 			name: "a manifest with two places for it", manifest: fixture + "---\n" + fixture,
-			reason: "turning off cert-manager's own approval of certificate requests",
+			reason: "not the pinned",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

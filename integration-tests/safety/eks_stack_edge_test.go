@@ -592,7 +592,7 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 	nearEnd := startedAgo(time.Hour)
 	const (
 		edgeSigner = "issuers.cert-manager.io/aerolvm-system.aerolvm-edge"
-		edgeWait   = "kubectl -n aerolvm-system wait certificate/aerolvm-edge --for=condition=Ready --timeout="
+		edgeWait   = " -n aerolvm-system wait certificate/aerolvm-edge --for=condition=Ready --timeout="
 		edgeAt     = "Issuing: Issuing certificate as Secret does not exist"
 		oneLook    = " --request-timeout=20s"
 	)
@@ -630,15 +630,15 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 		// nothing.
 		{name: "the edge's certificate is not ready", env: edgeInstallerEnv(),
 			extra:  map[string]string{"STUB_EDGE_NOT_READY": "1", "STUB_EDGE_CERT_AT": edgeAt},
-			status: "FAILED", reason: "waiting for the edge's certificate: after 600 s it is at " + edgeAt,
+			status: "FAILED", reason: "the edge's certificate is not ready (after 600s): " + edgeAt,
 			has: []string{edgeWait + "600s"}, lacks: []string{"aerolvm k8s verify"}},
 		{name: "the edge's certificate has no condition yet", env: edgeInstallerEnv(),
 			extra:  map[string]string{"STUB_EDGE_NOT_READY": "1"},
-			status: "FAILED", reason: "waiting for the edge's certificate: after 600 s it is at no Ready condition yet"},
+			status: "FAILED", reason: "the edge's certificate is not ready (after 600s): no Ready condition yet"},
 		// The steps before used up the build: one look, no wait.
 		{name: "the edge's certificate, the build near its end", env: nearEnd,
 			extra:  map[string]string{"STUB_EDGE_NOT_READY": "1", "STUB_EDGE_CERT_AT": edgeAt},
-			status: "FAILED", reason: "waiting for the edge's certificate: after 0 s it is at " + edgeAt,
+			status: "FAILED", reason: "the edge's certificate is not ready (no time was left to wait, so it looked once): " + edgeAt,
 			has: []string{edgeWait + "0s" + oneLook}, lacks: []string{edgeWait + "600s"}},
 		{name: "a ready edge, the build near its end", env: nearEnd, status: "SUCCESS", edge: true,
 			has: []string{edgeWait + "0s" + oneLook}},
@@ -675,7 +675,7 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 			// The edge's certificate is approved by its own policy, for the
 			// Domain and the names under it, which cert-manager may use;
 			// and approver-policy may approve for its Issuer.
-			signers := guardStrs(loggedValues(t, run.log, "/tmp/values-approver-policy.yaml"), "app", "approveSignerNames")
+			signers := guardStrs(loggedValues(t, run.log, "/tmp/aerolvm-install/values-approver-policy.yaml"), "app", "approveSignerNames")
 			if !slices.Contains(signers, edgeSigner) {
 				t.Errorf("approver-policy may approve for %v, not the edge's Issuer %s", signers, edgeSigner)
 			}
@@ -741,12 +741,18 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 			if !reflect.DeepEqual(lbc, wantLBC) {
 				t.Errorf("the controller's values are\n%s\nwant\n%s", shownJSON(lbc), shownJSON(wantLBC))
 			}
+			// The edge's name and acme-dns login, and a load balancer for the
+			// gateways, come from aerolvm k8s install (--domain, --gateway-service
+			// loadbalancer); the AWS load balancer's own settings from the stack.
+			managed := loggedValues(t, run.log, "/tmp/aerolvm-install/values-managed.yaml")
+			wantEdge := map[string]any{"enabled": true, "domain": tc.env["DOMAIN"], "records": "aerol",
+				"acmeDNS": map[string]any{"host": tc.env["ACME_DNS_HOST"], "loginSecret": loginSecret[1]}}
+			if !reflect.DeepEqual(managed["edge"], wantEdge) || guardStr(managed, "cluster", "gateways", "service", "type") != "LoadBalancer" {
+				t.Errorf("the install's values are\n%s\nwant edge\n%s and a LoadBalancer", shownJSON(managed), shownJSON(wantEdge))
+			}
 			edge := loggedValues(t, run.log, "/tmp/values-edge.yaml")
 			want := map[string]any{
-				"edge": map[string]any{"enabled": true, "domain": tc.env["DOMAIN"], "records": "aerol",
-					"acmeDNS": map[string]any{"host": tc.env["ACME_DNS_HOST"], "loginSecret": loginSecret[1]}},
 				"cluster": map[string]any{"gateways": map[string]any{"service": map[string]any{
-					"type": "LoadBalancer",
 					// The load balancer sends traffic straight to the
 					// gateway pods (ip targets), so the Service needs no
 					// NodePort on every machine (#2684).
@@ -762,11 +768,12 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 			if !reflect.DeepEqual(edge, want) {
 				t.Errorf("the edge's values are\n%s\nwant\n%s", shownJSON(edge), shownJSON(want))
 			}
-			// The edge's values come last, after the managed ones.
+			// The install's own values come last, after the edge's: they set
+			// the type the edge's file leaves out.
 			line := helmLine(run.log, "helm upgrade --install aerolvm ")
-			m, e := strings.Index(line, " -f /tmp/values-managed.yaml"), strings.Index(line, " -f /tmp/values-edge.yaml")
-			if m < 0 || e < m || strings.Count(line, " -f ") != strings.Count(line[:e], " -f ")+1 {
-				t.Errorf("helm must get -f /tmp/values-edge.yaml last, after -f /tmp/values-managed.yaml: %s", line)
+			m, e := strings.Index(line, " -f /tmp/aerolvm-install/values-managed.yaml"), strings.Index(line, " -f /tmp/values-edge.yaml")
+			if e < 0 || m < e || strings.Count(line, " -f ") != strings.Count(line[:m], " -f ")+1 {
+				t.Errorf("helm must get -f /tmp/aerolvm-install/values-managed.yaml last, after -f /tmp/values-edge.yaml: %s", line)
 			}
 		})
 	}
