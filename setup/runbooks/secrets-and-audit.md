@@ -1636,6 +1636,33 @@ After an eligible tomb is pruned, peer PUT still requires a matching live Raft
 placement and exact recorded recipient set; deleted IDs cannot be resurrected
 through the retention boundary.
 
+### A deleted node ID that a new machine reuses
+
+A drained or deleted node that still holds sealed copies, or is owed
+deletes, gets a storage job: the cluster's record that its disk still
+owes a wipe. `GET /v1/cluster/storage-retirements` lists the open jobs
+under `obligations`. You close a job by attesting that the node's
+storage was destroyed.
+
+A new machine can join with the ID of a node you deleted. Then the job,
+if there is one, is for the old machine's disk. The view marks it
+`"reused_id": true`. An owner's debt to the ID also opens the job in the
+first 15 minutes after the delete, since the owners report every 30
+seconds. A debt reported later opens no job.
+
+For a job with `"reused_id": true`:
+
+1. Check the old machine's disk, not the new machine's. Wipe or destroy
+   it.
+2. Attest only for the old disk, and only once. Never attest the ID
+   again while the new machine is in the cluster, even when it is down
+   for a moment. An attestation moves the ID's discharge fence: owners
+   then drop their deletes for copies the new machine holds, and that
+   cannot be undone. The sealed copies would stay on a live disk with no
+   delete pending.
+3. An uncordon of the new machine also withdraws the job. Inside the
+   15 minutes, the next report that owes the ID opens it again.
+
 ### Leaving a cluster (cluster→single-node downgrade)
 
 A node that ran in cluster mode keeps four lifecycle tables that only cluster
