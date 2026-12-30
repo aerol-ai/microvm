@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -61,9 +62,8 @@ func (o *BootstrapOptions) checkNodeTLS(idx *archiveIndex) error {
 		// is not ours to promise: say what failed, not how.
 		return refuse(RefusedNodeTLSMismatch, "the node certificate Secret's node.key is not the key of node.crt, or node.crt holds no certificate")
 	}
-	// X509KeyPair parsed the leaf to compare it with the key.
-	leaf := pair.Leaf
-	if !namesNode(leaf, o.NodeID) {
+	leaf, err := keyPairLeaf(pair)
+	if err != nil || !namesNode(leaf, o.NodeID) {
 		return refuse(RefusedNodeTLSMismatch, "the node certificate Secret's node.crt is not %s's (no node:%s name)", o.NodeID, o.NodeID)
 	}
 	roots := pemCerts(given["ca.crt"])
@@ -79,8 +79,23 @@ func (o *BootstrapOptions) checkNodeTLS(idx *archiveIndex) error {
 	return nil
 }
 
+// keyPairLeaf is pair's certificate. tls.X509KeyPair parses it to match
+// it with the key, but keeps it in pair.Leaf only while GODEBUG
+// x509keypairleaf is not 0, which an operator may set.
+func keyPairLeaf(pair tls.Certificate) (*x509.Certificate, error) {
+	if pair.Leaf != nil {
+		return pair.Leaf, nil
+	}
+	if len(pair.Certificate) == 0 {
+		return nil, errors.New("no certificate")
+	}
+	return x509.ParseCertificate(pair.Certificate[0])
+}
+
 // namesNode says whether cert names node by the URI node:<id>, as the
-// operator's Certificate asks for it and checks it (isNodeCert).
+// operator's Certificate asks for it and checks it (isNodeCert). The
+// whole name, not a prefix: node:cell-a-server-10 is not cell-a-server-1's.
+// The common name does not count: the operator sets it, a forger can too.
 func namesNode(cert *x509.Certificate, node string) bool {
 	return slices.ContainsFunc(cert.URIs, func(u *url.URL) bool { return u.String() == "node:"+node })
 }
@@ -105,7 +120,10 @@ func pemCerts(raw []byte) []*x509.Certificate {
 
 // chainsTo says whether cert is signed by root, directly or through the
 // CAs in between. Signatures only, not dates, as the operator checks it
-// (restore.go chainsTo): an issuer signs server 0's key again later.
+// (restore.go chainsTo): an issuer signs server 0's key again later. So
+// an expired certificate from the cell's CA passes, as in the operator.
+// Each link is found by its signature, never by its issuer's name: a
+// forger can name any CA as the issuer of what it signs.
 func chainsTo(cert, root *x509.Certificate, between []*x509.Certificate) bool {
 	for range len(between) + 1 {
 		if cert.CheckSignatureFrom(root) == nil {
