@@ -84,7 +84,8 @@ func TestAuditVerifyProvesStubs(t *testing.T) {
 // K20): with a retention of 72h at 06:00 on 12-20, the cutoff is 06:00 on
 // 12-17, so the anchor is the key of 12-16. Now alone would give 12-19.
 // The window starts on 12-19, so the prior head is the key of 12-17.
-// A folder that names no day is skipped, and passed on to be warned about.
+// A folder that names no day, or a day after tomorrow, is skipped, and
+// passed on to be warned about.
 func TestAuditNodeInputReadsTheAnchorOfTheCutoff(t *testing.T) {
 	ctx := context.Background()
 	fake := auditFake(t)
@@ -102,6 +103,10 @@ func TestAuditNodeInputReadsTheAnchorOfTheCutoff(t *testing.T) {
 	bad := auditwitness.NodePrefix("witness/", "node-a") + "day=2026-12-16x/"
 	body, _ := json.Marshal(auditwitness.HeadRecord{NodeID: "node-a", HeadHex: strings.Repeat("e", 64)})
 	fake.Put("witness", bad+"head.json", body)
+	// A well-formed day far ahead must not become the newest day, which
+	// would hide a silent node: it is skipped and passed on too.
+	future := auditwitness.NodePrefix("witness/", "node-a") + "day=9999-12-31/"
+	fake.Put("witness", future+"head.json", body)
 	reader, err := auditwitness.NewReader(ctx, auditexport.S3Config{Bucket: "witness", Prefix: "witness/", Endpoint: fake.URL, Region: "us-east-1", PathStyle: true})
 	if err != nil {
 		t.Fatal(err)
@@ -121,6 +126,9 @@ func TestAuditNodeInputReadsTheAnchorOfTheCutoff(t *testing.T) {
 	}
 	if len(in.BadDayKeys) != 1 || in.BadDayKeys[0] != bad {
 		t.Fatalf("bad day keys %q, want %q", in.BadDayKeys, bad)
+	}
+	if len(in.FutureDayKeys) != 1 || in.FutureDayKeys[0] != future || in.NewestWitnessDay != "2026-12-20" {
+		t.Fatalf("future day keys %q (want %q), newest day %q", in.FutureDayKeys, future, in.NewestWitnessDay)
 	}
 	// An anchor that cannot be read stops the check: the prior head and the
 	// window read fine, so only the anchor's read fails here.

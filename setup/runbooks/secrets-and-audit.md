@@ -642,6 +642,13 @@ Exit code 2 means the command line was wrong.
 An idle node still stores one head a day, so a node with no stored version for
 more than a day has stopped shipping. Find out why.
 
+The check finds a node's newest day from its `day=YYYY-MM-DD` folders. It
+skips a folder that names no real date, or a day after tomorrow, and names it
+in a warning. A node writes only the folder of its own today, so such a
+folder means a clock far ahead or someone else writing the bucket. Find out
+who. Without the skip, a folder like `day=9999-12-31` would hide a silent
+node.
+
 #### Retention stubs
 
 Retention cuts an old record that sits behind a newer one down to a stub
