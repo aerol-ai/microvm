@@ -9,7 +9,8 @@
 # SandboxdGatewayRootMissing (#2004), and SandboxdGatewayRootPublishDenied
 # (#2440). And SandboxdTokenRecordsUnchecked, SandboxdTokenRecordGateNotReady
 # (#2459) and SandboxdSandboxTokensUnchecked. And the rate alert
-# SandboxdIdentityIssuerBucketHeals (Phase 6 item 3). alerts_test.go runs
+# SandboxdIdentityIssuerBucketHeals (Phase 6 item 3), and
+# SandboxdIdentityAutoPromoteHeld. alerts_test.go runs
 # them when promtool is on PATH.
 rule_files:
   - ../sandboxd-alerts.yml
@@ -1038,4 +1039,32 @@ tests:
         exp_alerts: []
       - eval_time: 40m
         alertname: SandboxdIdentityIssuerBucketHeals
+        exp_alerts: []
+
+  # SandboxdIdentityAutoPromoteHeld: a promote held for 15 minutes fires;
+  # one held for less does not, and the alert clears once the bucket holds
+  # the key and the gateway promotes it.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_identity_auto_promote_held{instance="gw50:8080",job="sandboxd"}'
+        values: '0x5 1x20 0x20'
+      - series: 'aerolvm_identity_auto_promote_held{instance="gw51:8080",job="sandboxd"}'
+        values: '0x5 1x10 0x30'
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: SandboxdIdentityAutoPromoteHeld
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: SandboxdIdentityAutoPromoteHeld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw50:8080"
+            exp_annotations:
+              summary: "a gateway cannot make its new identity key active: the S3 issuer bucket lacks it"
+              description: "gw50:8080 has waited 15 minutes to make its next cloud identity key active, because the JWKS in the S3 issuer bucket does not list it yet. The old key, which a ring promote or a restored Secret meant to replace, still signs. Find why the gateways cannot write the bucket."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-auto-promote-held"
+      - eval_time: 30m
+        alertname: SandboxdIdentityAutoPromoteHeld
         exp_alerts: []

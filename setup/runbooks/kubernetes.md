@@ -2129,6 +2129,20 @@ and its runbook:
 on the gateway the alert names: the line names the document. Then find
 the writer in CloudTrail.
 
+## SandboxdIdentityAutoPromoteHeld
+
+**What it means.** A gateway has waited 15 minutes to make its next
+cloud identity key active, because the JWKS in the S3 issuer bucket
+(`cloudIdentity.issuerBucket`) does not list that key yet. The old key
+still signs. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook:
+[Identity auto-promote held](secrets-and-audit.md#identity-auto-promote-held).
+
+**Check.** `kubectl -n <namespace> logs <pod> -c agent | grep "identity issuer"`
+on the gateway the alert names: it says why the gateways cannot write the
+bucket.
+
 ## SandboxdTokenRecordRefused
 
 **What it means.** A gateway or worker of a remote cell refused API token

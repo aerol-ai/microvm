@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
@@ -17,6 +19,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
@@ -1006,6 +1009,71 @@ func TestNextACMEDNSLoginHeldCopyNotUsable(t *testing.T) {
 					t.Fatalf("the person's Secret %+v, %v; want it untouched", s.ObjectMeta, err)
 				}
 				wantEvents(t, g.events(), "Warning ACMEDNSLoginRefused cannot write Secret prod-edge-acme-dns-next, to hold the new acme-dns login for sub-1.acme.aerol.net: Secret aerolvm-system/prod-edge-acme-dns-next is there and is not this cell's")
+			}
+		})
+	}
+}
+
+// A new login the cluster refuses to store pages no one: the CNAME still
+// leads to the login in use, which cert-manager's account holds, so
+// aerolvm_edge_acme_dns_challenge_held stays 1. Only a switch that cannot
+// be made counts as refused for the gauge.
+func TestNextACMEDNSLoginStoreRefusedKeepsTheGauge(t *testing.T) {
+	writeFails := interceptor.Funcs{Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if obj.GetName() == NextACMEDNSLoginSecret("prod") {
+			return webhookDenial(obj)
+		}
+		return cl.Create(ctx, obj, opts...)
+	}}
+	g := newNextLoginRig(t, &writeFails, nil)
+	t.Cleanup(func() { edgeACMEDNSChallengeHeld.DeleteLabelValues(g.c.Namespace, g.c.Name) })
+	g.point(oldLogin.FullDomain)
+	g.offer(&newLogin)
+	for range 2 {
+		g.fullPass()
+		if g.held() != nil {
+			t.Fatal("the refused login is held")
+		}
+		g.wantChallengeHeld(1, true)
+	}
+	if ev := g.events(); !slices.ContainsFunc(ev, func(e string) bool { return strings.Contains(e, "cannot write Secret "+NextACMEDNSLoginSecret("prod")) }) {
+		t.Fatalf("events %q, want the refused store", ev)
+	}
+}
+
+// The delete of the held copy logs the API server's reason code, never
+// the error's message: a webhook on a delete is sent the Secret, and its
+// answer may quote the password. An error with no API status logs
+// "Unknown", as an event says it (writeRefused).
+func TestDeleteHeldNextLoginLogsNoPassword(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  func(client.Object) error
+		want string
+	}{
+		{"a webhook's denial", webhookDenial, `"reason"="Forbidden"`},
+		{"no API status", func(client.Object) error { return errors.New("connection reset: " + newLogin.Password) }, `"reason"="Unknown"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deleteFails := interceptor.Funcs{Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == NextACMEDNSLoginSecret("prod") {
+					return tc.err(obj)
+				}
+				return cl.Delete(ctx, obj, opts...)
+			}}
+			held := ownedSecret(t, testCluster(), NextACMEDNSLoginSecret("prod"), newLogin, time.Time{})
+			g := newNextLoginRig(t, &deleteFails, nil, held)
+			var lines []string
+			ctx := log.IntoContext(context.Background(), funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{}))
+			g.r.deleteHeldNextLogin(ctx, g.c)
+			if len(lines) != 1 || !strings.Contains(lines[0], tc.want) {
+				t.Fatalf("log lines %q, want one with %s", lines, tc.want)
+			}
+			if strings.Contains(lines[0], newLogin.Password) {
+				t.Fatalf("the log line holds the password: %s", lines[0])
+			}
+			if g.held() == nil {
+				t.Fatal("the held copy is gone after a refused delete")
 			}
 		})
 	}
