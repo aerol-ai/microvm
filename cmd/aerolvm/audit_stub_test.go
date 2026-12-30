@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -107,6 +108,8 @@ func TestAuditNodeInputReadsTheAnchorOfTheCutoff(t *testing.T) {
 	// would hide a silent node: it is skipped and passed on too.
 	future := auditwitness.NodePrefix("witness/", "node-a") + "day=9999-12-31/"
 	fake.Put("witness", future+"head.json", body)
+	future2 := auditwitness.NodePrefix("witness/", "node-a") + "day=2099-01-01/"
+	fake.Put("witness", future2+"head.json", body)
 	reader, err := auditwitness.NewReader(ctx, auditexport.S3Config{Bucket: "witness", Prefix: "witness/", Endpoint: fake.URL, Region: "us-east-1", PathStyle: true})
 	if err != nil {
 		t.Fatal(err)
@@ -127,8 +130,8 @@ func TestAuditNodeInputReadsTheAnchorOfTheCutoff(t *testing.T) {
 	if len(in.BadDayKeys) != 1 || in.BadDayKeys[0] != bad {
 		t.Fatalf("bad day keys %q, want %q", in.BadDayKeys, bad)
 	}
-	if len(in.FutureDayKeys) != 1 || in.FutureDayKeys[0] != future || in.NewestWitnessDay != "2026-12-20" {
-		t.Fatalf("future day keys %q (want %q), newest day %q", in.FutureDayKeys, future, in.NewestWitnessDay)
+	if !slices.Equal(in.FutureDayKeys, []string{future2, future}) || in.NewestWitnessDay != "2026-12-20" {
+		t.Fatalf("future day keys %q (want %q and %q), newest day %q", in.FutureDayKeys, future2, future, in.NewestWitnessDay)
 	}
 	// An anchor that cannot be read stops the check: the prior head and the
 	// window read fine, so only the anchor's read fails here.

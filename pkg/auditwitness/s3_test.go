@@ -267,6 +267,36 @@ func TestLastWitnessedHead(t *testing.T) {
 			head: headA, ok: true,
 		},
 		{
+			// A restarted node reads its last head from a folder it wrote:
+			// one after tomorrow, or one that names no date, sorts after its
+			// real days but is skipped, as the reader skips it.
+			name: "a folder after tomorrow is not the newest day",
+			setup: func(t *testing.T, f *fixture) {
+				f.day = day1
+				f.ship(t, headA)
+				f.fake.Put(testBucket, HeadKey("witness/", testNode, day1.AddDate(0, 0, 6)), []byte(`{"node_id":"`+testNode+`","head_hex":"`+headB+`"}`))
+				f.day = day1.AddDate(0, 0, 3)
+			},
+			head: headA, ok: true,
+		},
+		{
+			name: "a folder that names no date is not the newest day",
+			setup: func(t *testing.T, f *fixture) {
+				f.day = day1
+				f.ship(t, headA)
+				f.fake.Put(testBucket, NodePrefix("witness/", testNode)+"day=2026-10-09x/head.json", []byte(`{"node_id":"`+testNode+`","head_hex":"`+headB+`"}`))
+				f.day = day1.AddDate(0, 0, 3)
+			},
+			head: headA, ok: true,
+		},
+		{
+			name: "only folders that are skipped",
+			setup: func(t *testing.T, f *fixture) {
+				f.fake.Put(testBucket, HeadKey("witness/", testNode, f.day.AddDate(0, 0, 6)), []byte(`{"node_id":"`+testNode+`","head_hex":"`+headB+`"}`))
+			},
+			ok: false,
+		},
+		{
 			name: "delete marker on today's key never falls back to yesterday",
 			setup: func(t *testing.T, f *fixture) {
 				f.day = day1

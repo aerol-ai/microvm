@@ -293,30 +293,18 @@ func (w *s3Witness) getHead(ctx context.Context, key, nodeID string) (HeadRecord
 }
 
 // newestDay lists nodeID's day prefixes and returns the newest, such as
-// "day=2026-10-11/". It must be ListObjectVersions: ListObjectsV2 hides a
-// key whose current version is a delete marker, and the newest day would
-// then silently become the day before (C2).
+// "day=2026-10-11/". It skips the folders the reader skips (dayPrefixes):
+// one that names no date, or a day after tomorrow. Either sorts after the
+// node's real days, so a restarted node would read its last head from a
+// folder it never wrote. The listing is ListObjectVersions: ListObjectsV2
+// hides a key whose current version is a delete marker, and the newest day
+// would then silently become the day before (C2).
 func (w *s3Witness) newestDay(ctx context.Context, nodeID string) (string, bool, error) {
-	prefix := NodePrefix(w.prefix, nodeID)
-	in := &s3.ListObjectVersionsInput{Bucket: aws.String(w.bucket), Prefix: aws.String(prefix), Delimiter: aws.String("/")}
-	newest := ""
-	for {
-		out, err := w.api.ListObjectVersions(ctx, in)
-		if err != nil {
-			return "", false, fmt.Errorf("audit witness s3: list %s: %w", prefix, err)
-		}
-		for _, cp := range out.CommonPrefixes {
-			day := strings.TrimPrefix(aws.ToString(cp.Prefix), prefix)
-			if strings.HasPrefix(day, "day=") && day > newest {
-				newest = day
-			}
-		}
-		if !aws.ToBool(out.IsTruncated) {
-			break
-		}
-		in.KeyMarker, in.VersionIdMarker = out.NextKeyMarker, out.NextVersionIdMarker
+	days, _, _, err := w.dayPrefixes(ctx, nodeID)
+	if err != nil || len(days) == 0 {
+		return "", false, err
 	}
-	return newest, newest != "", nil
+	return days[len(days)-1], true, nil
 }
 
 func (w *s3Witness) latestIsDeleteMarker(ctx context.Context, key string) (bool, error) {
