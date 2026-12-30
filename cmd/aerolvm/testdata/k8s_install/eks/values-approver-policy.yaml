@@ -1,0 +1,8 @@
+image:
+  digest: sha256:b516dba9e41d8e29957fa8f16479fb109741f7d3f418ef6aa2b47221dfdd5ef3
+app:
+  approveSignerNames:
+    - clusterissuers.cert-manager.io/aerolvm-root
+    - clusterissuers.cert-manager.io/aerolvm-data-plane-ca
+    - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-selfsigned
+    - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-ca

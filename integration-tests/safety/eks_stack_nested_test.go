@@ -336,9 +336,15 @@ func TestEKSStackNestedInstallStep(t *testing.T) {
 	script := eksInstallerScript(t, eksStack(t))
 	step := nestedStackPart(t, script, "NestedVirtSandboxes install step", nestedDispatch)
 	funcs := nestedStackPart(t, script, "nested_workers", nestedWorkersFunc) + "\n" + nestedStackPart(t, script, "nested_values", nestedValuesFunc)
-	// Managed mode's file comes last; it holds no workerPools list.
-	if !strings.Contains(script, `-f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} ${managed_args[@]+"${managed_args[@]}"} --wait`) {
+	// Managed mode's files come last; they hold no workerPools list. A
+	// managed stack gives aerolvm k8s install the same files, in the same
+	// order.
+	if !strings.Contains(script, `-f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} --wait`) {
 		t.Error("helm is not given the nested values file after the stack's own")
+	}
+	if !strings.Contains(script, `managed_install -f /tmp/values.yaml ${raft_log_values[@]+"${raft_log_values[@]}"} ${nitro_values[@]+"${nitro_values[@]}"} ${nested_args[@]+"${nested_args[@]}"} ${managed_args[@]+"${managed_args[@]}"}
+`) {
+		t.Error("aerolvm k8s install is not given the nested values file after the stack's own")
 	}
 	if !strings.Contains(script, `--probe-runtimes "$probe_runtimes"`) {
 		t.Error("aerolvm k8s verify does not probe the runtimes the step chose")

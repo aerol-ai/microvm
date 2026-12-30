@@ -78,7 +78,7 @@ worker.stateVolume on a PersistentVolume to keep them.
 {{- $enterprise := (.Values.enterprise | default dict).enabled -}}
 AerolVM is starting in {{ .Release.Namespace }} (cluster mode{{ if $enterprise }}, enterprise mode on{{ end }}). The operator builds
 the cluster: the first server, the other servers, then gateways and workers.
-{{- if and (ne (.Values.cluster.orchestrator.remote.apiURL | default "") "") (not .Values.cluster.gateways.service.type) }}
+{{- if and (ne (dig "orchestrator" "remote" "apiURL" "" .Values.cluster) "") (not (dig "gateways" "service" "type" "" .Values.cluster)) }}
 
 A remote cell's gateways get a ClusterIP Service by default: until the cell
 has an edge they serve the API in plain HTTP, which must not face the

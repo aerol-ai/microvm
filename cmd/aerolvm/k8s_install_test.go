@@ -32,6 +32,15 @@ type instFake struct {
 	fetches int
 	// pin is the stub data-plane CA's, new each run: a golden names it.
 	pin string
+	// keys is each kubectl call's arguments, as answers takes them, and
+	// each helm call's first three words, in order.
+	keys []string
+	// failKey fails its failN-th call (1 is the first), as keys names it.
+	// sleepErr is what each wait between looks returns.
+	sleepErr error
+	failKey  string
+	failN    int
+	counts   map[string]int
 }
 
 const instPlanted = "PLANTED-ENROLL-TOKEN-0123456789abcdef"
@@ -80,6 +89,10 @@ func (f *instFake) kubectl(_ context.Context, stdin []byte, args ...string) ([]b
 	defer f.mu.Unlock()
 	key := strings.Join(args, " ")
 	line := "kubectl " + key
+	f.keys = append(f.keys, "kubectl|"+strings.ReplaceAll(key, f.work, "<work>"))
+	if f.injected("kubectl|" + strings.ReplaceAll(key, f.work, "<work>")) {
+		return nil, errors.New("injected")
+	}
 	fromStdin := strings.Contains(key, " create secret generic ") || strings.HasPrefix(key, "create secret generic ")
 	name := ""
 	if fromStdin {
@@ -137,6 +150,10 @@ func (f *instFake) helm(_ context.Context, args ...string) ([]byte, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	line := "helm " + strings.Join(args, " ")
+	f.keys = append(f.keys, "helm|"+strings.ReplaceAll(strings.Join(args[:min(3, len(args))], " "), f.work, "<work>"))
+	if f.injected("helm|" + strings.ReplaceAll(strings.Join(args[:min(3, len(args))], " "), f.work, "<work>")) {
+		return nil, errors.New("injected")
+	}
 	for i, a := range args {
 		if a == "-f" && i+1 < len(args) {
 			if body, err := os.ReadFile(args[i+1]); err == nil {
@@ -181,7 +198,7 @@ func (f *instFake) env() k8sEnv {
 			}
 			return []byte(instCertManager), nil
 		},
-		sleep:        func(context.Context, time.Duration) error { return nil },
+		sleep:        func(context.Context, time.Duration) error { return f.sleepErr },
 		cosign:       func(context.Context, string) error { return errors.New("cosign is not installed") },
 		cosignDigest: func(context.Context, string) (string, error) { return "", errors.New("cosign is not installed") },
 		aws:          func(context.Context, ...string) ([]byte, error) { return nil, errK8sNoAWSCLI },
@@ -866,4 +883,44 @@ func TestK8sInstallHelpers(t *testing.T) {
 			t.Errorf("node setup lacks %q", w)
 		}
 	}
+}
+
+// What the install writes for the one-click EKS stack's managed mode, with
+// the stack tests' inputs, as files: the chart tests in pkg/daemon render
+// the chart with them (chart_eks_managed_test.go), as the stack gives them
+// to helm (testdata/k8s_install/eks/).
+func TestK8sInstallEKSShapedFiles(t *testing.T) {
+	for _, edge := range []bool{false, true} {
+		o := &k8sInstallOptions{namespace: "aerolvm-system", workerNamespace: "aerolvm-workers", release: "aerolvm", ca: "new",
+			apiURL: "https://api.cell-1.example", joinURL: "https://join.cell-1.example:443",
+			endpoints: []string{"link-a.cell-1.example:443", "link-b.cell-1.example:7443"}, enrollURL: "https://enroll.link.example",
+			keyStore: "awskms", kmsKey: "arn:aws:kms:us-east-1:ACCOUNT:key/data-ring", awsRegion: "us-east-1",
+			kmsRole: "arn:aws:iam::ACCOUNT:role/aerolvm-DataRingRole", gatewayService: "clusterip"}
+		suffix := ""
+		if edge {
+			o.domain, o.acmeDNSHost, o.gatewayService, suffix = "cell-1.edge.example", "https://acme.edge.example", "loadbalancer", "-edge"
+		}
+		i := &k8sInstaller{o: o, custZones: true, pin: "sha256:" + strings.Repeat("0f", 32)}
+		dp, root := i.issuers()
+		policies := k8sApprovalPolicies(o.namespace, o.workerNamespace, root, dp)
+		if edge {
+			policies += k8sEdgeApprovalPolicy(o.namespace, o.domain)
+		}
+		for name, body := range map[string]string{
+			"values-managed" + suffix + ".yaml":         i.managedValues(),
+			"approval-policies" + suffix + ".yaml":      policies,
+			"values-approver-policy" + suffix + ".yaml": k8sApproverPolicyValues(o.namespace, root, dp, edge),
+		} {
+			instGolden(t, filepath.Join("eks", name), body)
+		}
+	}
+}
+
+// injected counts a call to key, and says whether it is the one to fail.
+func (f *instFake) injected(key string) bool {
+	if f.counts == nil {
+		f.counts = map[string]int{}
+	}
+	f.counts[key]++
+	return key == f.failKey && f.counts[key] == f.failN
 }

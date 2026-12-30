@@ -2691,7 +2691,7 @@ Resources:
               # to read. The install's last word is the stack's answer when it fails.
               managed_install() {
                 STEP="checking whether the cell has linked to Aerol"
-                local crd enrolled="" token="" i rc=0 why
+                local crd enrolled="" token="" i rc=0 why st=()
                 crd="$(kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name)"
                 if [ -n "$crd" ]; then
                   enrolled="$(kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found \
@@ -2731,7 +2731,11 @@ Resources:
                 if [ "$enrolled" = True ]; then
                   echo "The cell has linked to Aerol: its enrollment token is spent and stays out of the cluster."
                   STEP="installing AerolVM ${AEROLVM_VERSION} as a managed cell"
-                  aerolvm "${args[@]}" </dev/null 2> >(tee /tmp/aerolvm-install.err >&2) || rc=$?
+                  # The install's stderr goes to the log as it comes, and to a file
+                  # for its last word. Its exit status is its own place in the pipe;
+                  # a failure here is the install's to explain.
+                  { aerolvm "${args[@]}" </dev/null 2>&1 >&3 3>&- | tee /tmp/aerolvm-install.err >&2 3>&-; st=("${PIPESTATUS[@]}"); } 3>&1 || true
+                  rc="${st[0]:-1}"
                 else
                   # The token this stack operation stored, by its fingerprint
                   # (Install's ENROLLMENT_TOKEN_FINGERPRINT): a read just after the
@@ -2748,11 +2752,10 @@ Resources:
                     sleep 5
                   done
                   STEP="installing AerolVM ${AEROLVM_VERSION} as a managed cell"
-                  printf '%s' "$token" | aerolvm "${args[@]}" --enrollment-token-file - 2> >(tee /tmp/aerolvm-install.err >&2) || rc=$?
+                  { printf '%s' "$token" | aerolvm "${args[@]}" --enrollment-token-file - 2>&1 >&3 3>&- | tee /tmp/aerolvm-install.err >&2 3>&-; st=("${PIPESTATUS[@]}"); } 3>&1 || true
+                  rc="${st[1]:-1}"
                   token=""
                 fi
-                # The tee may still be writing the install's last line.
-                wait "$!" 2>/dev/null || true
                 [ "$rc" -eq 0 ] && return 0
                 why="$(sed -n 's/^aerolvm: //p' /tmp/aerolvm-install.err | tail -n 1)"
                 case "$rc" in

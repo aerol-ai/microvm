@@ -1,0 +1,29 @@
+mode: cluster
+identity:
+  enabled: true
+audit:
+  credentials:
+    serviceAccount:
+      create: true
+      annotations: { eks.amazonaws.com/role-arn: "arn:aws:iam::ACCOUNT:role/aerolvm-DataRingRole" }
+cluster:
+  gateways:
+    service:
+      type: ClusterIP
+  externalCA:
+    issuerRef: { kind: ClusterIssuer, name: aerolvm-data-plane-ca }
+    rolePins:
+      dataPlane: ["sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"]
+  orchestrator:
+    remote:
+      apiURL: "https://api.cell-1.example"
+      joinURL: "https://join.cell-1.example:443"
+      endpoints: ["link-a.cell-1.example:443", "link-b.cell-1.example:7443"]
+      enrollmentTokenSecret: aerolvm-enrollment-token
+      enrollURL: "https://enroll.link.example"
+      dataPlaneCASecret: aerolvm-data-plane-ca-chain
+      dataRing:
+        wrappedKeySecret: aerolvm-data-ring
+        keyStoreSecret: aerolvm-key-store
+        provider: awskms
+      subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }

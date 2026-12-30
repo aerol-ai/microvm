@@ -1,0 +1,87 @@
+apiVersion: policy.cert-manager.io/v1alpha1
+kind: CertificateRequestPolicy
+metadata: { name: aerolvm-operator-sub-ca }
+spec:
+  allowed:
+    isCA: true
+    commonName: { value: "*", required: true }
+    subject:
+      organizations: { values: [AerolVM], required: true }
+    usages: ["cert sign", "crl sign", "digital signature", "server auth", "client auth"]
+  constraints:
+    maxDuration: 8760h
+  selector:
+    issuerRef: { name: aerolvm-root, kind: ClusterIssuer, group: cert-manager.io }
+    namespace: { matchNames: [aerolvm-system] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: aerolvm-operator-sub-ca, namespace: aerolvm-system }
+rules:
+  - apiGroups: [policy.cert-manager.io]
+    resources: [certificaterequestpolicies]
+    verbs: [use]
+    resourceNames: [aerolvm-operator-sub-ca]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: aerolvm-operator-sub-ca, namespace: aerolvm-system }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-operator-sub-ca }
+subjects:
+  - { kind: ServiceAccount, name: aerolvm-operator, namespace: aerolvm-system }
+---
+apiVersion: policy.cert-manager.io/v1alpha1
+kind: CertificateRequestPolicy
+metadata: { name: aerolvm-nodes }
+spec:
+  allowed:
+    commonName: { value: "*", required: true }
+    dnsNames: { values: [aerolvm-cluster-node], required: true }
+    uris: { values: ["node:*", "aerolvm-role:ingress", "aerolvm-role:worker"], required: true }
+    usages: ["digital signature", "server auth", "client auth"]
+  constraints:
+    privateKey: { algorithm: ECDSA }
+  selector:
+    issuerRef: { name: aerolvm-data-plane-ca, kind: ClusterIssuer, group: cert-manager.io }
+    namespace: { matchNames: [aerolvm-system, aerolvm-workers] }
+---
+apiVersion: policy.cert-manager.io/v1alpha1
+kind: CertificateRequestPolicy
+metadata: { name: aerolvm-operator-webhook-ca }
+spec:
+  allowed:
+    isCA: true
+    commonName: { value: aerolvm-operator-ca, required: true }
+    usages: ["digital signature", "key encipherment", "cert sign"]
+  selector:
+    issuerRef: { name: aerolvm-operator-selfsigned, kind: Issuer }
+    namespace: { matchNames: [aerolvm-system] }
+---
+apiVersion: policy.cert-manager.io/v1alpha1
+kind: CertificateRequestPolicy
+metadata: { name: aerolvm-operator-webhook }
+spec:
+  allowed:
+    dnsNames:
+      values: [aerolvm-operator.aerolvm-system.svc, aerolvm-operator.aerolvm-system.svc.cluster.local]
+      required: true
+    usages: ["digital signature", "key encipherment"]
+  selector:
+    issuerRef: { name: aerolvm-operator-ca, kind: Issuer }
+    namespace: { matchNames: [aerolvm-system] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: aerolvm-cert-manager-policies }
+rules:
+  - apiGroups: [policy.cert-manager.io]
+    resources: [certificaterequestpolicies]
+    verbs: [use]
+    resourceNames: [aerolvm-nodes, aerolvm-operator-webhook-ca, aerolvm-operator-webhook]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: aerolvm-cert-manager-policies }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: aerolvm-cert-manager-policies }
+subjects:
+  - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }

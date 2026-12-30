@@ -129,9 +129,7 @@ func (un *k8sUninstaller) uninstall(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 	}
-	if err := un.findImage(ctx); err != nil {
-		return nil, err
-	}
+	un.findImage(ctx)
 	steps := []struct {
 		what string
 		run  func(context.Context) error
@@ -205,18 +203,18 @@ func (un *k8sUninstaller) refuseSandboxes(ctx context.Context) error {
 
 // findImage is the image the node check runs: the install's record,
 // the release's values, or --node-check-image.
-func (un *k8sUninstaller) findImage(ctx context.Context) error {
+func (un *k8sUninstaller) findImage(ctx context.Context) {
 	if un.u.image != "" {
 		un.image = un.u.image
-		return nil
+		return
 	}
 	if img := un.mark.data["image"]; img != "" {
 		un.image = img
-		return nil
+		return
 	}
 	raw, err := un.helm(ctx, "get", "values", un.u.release, "--namespace", un.u.namespace, "--all", "-o", "json")
 	if err != nil {
-		return nil
+		return
 	}
 	var v struct {
 		Image map[string]any `json:"image"`
@@ -229,7 +227,6 @@ func (un *k8sUninstaller) findImage(ctx context.Context) error {
 		_ = json.Unmarshal(meta, &m)
 		un.image = k8sImageFrom(v.Image, m.AppVersion)
 	}
-	return nil
 }
 
 // removeCell deletes the AerolCluster while the operator still runs, so
