@@ -18,7 +18,8 @@ import (
 // stopWorker's exit status says whether the last write landed. When it
 // landed the worker also writes the drained byte on its ready pipe
 // (#2620); an older sandboxd closed its end after the ready byte, and the
-// failed write changes nothing.
+// failed write changes nothing. A worker stopped before it said ready
+// never says it after (workerStopBegan), whatever the stop's end.
 func TestStopWorkerExitStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -26,7 +27,8 @@ func TestStopWorkerExitStatus(t *testing.T) {
 		// place that does not.
 		folder bool
 		// pipe: "" none, "waits" a sandboxd that reads the drained byte,
-		// "gone" an older one that closed its end after the ready byte.
+		// "gone" an older one that closed its end after the ready byte,
+		// "after" a worker that reaches its ready step after the stop.
 		pipe string
 		want int
 	}{
@@ -35,6 +37,8 @@ func TestStopWorkerExitStatus(t *testing.T) {
 		{"the last write landed, an older sandboxd closed the pipe", true, "gone", 0},
 		{"the last write failed", false, "", workerStopUnwritten},
 		{"the last write failed, sandboxd waits for the drained byte", false, "waits", workerStopUnwritten},
+		{"the last write landed before the worker said ready", true, "after", 0},
+		{"the last write failed before the worker said ready", false, "after", workerStopUnwritten},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stopDrainState(t)
@@ -52,7 +56,7 @@ func TestStopWorkerExitStatus(t *testing.T) {
 			srv := &Server{}
 			srv.net.Store(m)
 			var r *os.File
-			if tc.pipe != "" {
+			if tc.pipe == "waits" || tc.pipe == "gone" {
 				pr, pw, err := os.Pipe()
 				if err != nil {
 					t.Fatal(err)
@@ -99,6 +103,23 @@ func TestStopWorkerExitStatus(t *testing.T) {
 				if workerReadyPipe.Load() != nil {
 					t.Fatal("the pipe was kept after the drained byte")
 				}
+			case "after":
+				// runWorker takes SIGTERM before it says ready. Its ready
+				// step after the stop closes the pipe unwritten: sandboxd
+				// reads "never served", and marks nothing.
+				pr, pw, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer pr.Close()
+				signalReady(pw)
+				if workerReadyPipe.Load() != nil {
+					t.Fatal("the worker kept the pipe after its stop")
+				}
+				got, err := io.ReadAll(pr)
+				if err != nil || len(got) != 0 {
+					t.Fatalf("sandboxd read %q %v after the stop, want the end of the pipe", got, err)
+				}
 			}
 		})
 	}
@@ -139,6 +160,9 @@ func TestWatchStopSignal(t *testing.T) {
 
 const stopChildEnv = "AEROL_WASM_STOP_CHILD"
 
+// stopChildUnready: the TestStopChild modes that never say ready.
+var stopChildUnready = map[string]bool{"stop-before-ready": true}
+
 // TestStopChild is the worker for the Supervisor.Stop tests. "serve": a
 // real worker (RunCLI). "ignore": a worker that ignores SIGTERM, as one
 // stuck in a write would; it says it is ready once it does. "spill": a
@@ -152,7 +176,8 @@ const stopChildEnv = "AEROL_WASM_STOP_CHILD"
 // "serve-slow-drain" is killed in its drain; "oldpipe-hang" closes the
 // ready pipe after its byte, as an older worker does, and hangs;
 // "drained-hang" says it drained and hangs, "wrongbyte-hang" writes
-// another byte and hangs (#2620).
+// another byte and hangs (#2620). "stop-before-ready" is stopped before it
+// says ready, then takes a minute to exit.
 func TestStopChild(t *testing.T) {
 	mode, sock := os.Getenv(stopChildEnv), os.Getenv(stopChildEnv+"_SOCK")
 	switch mode {
@@ -199,6 +224,23 @@ func TestStopChild(t *testing.T) {
 			os.Exit(code)
 		}
 		_ = RunCLI([]string{sock})
+	case "stop-before-ready":
+		// runWorker's order: the stop handler, then the ready step. A
+		// SIGTERM in between drains the worker; the ready step runs after
+		// that, and the exit outlasts the grace. The worker stops itself,
+		// so its stop comes first every time.
+		ready := takeReadyFD()
+		exiting := make(chan struct{})
+		workerExit = func(code int) {
+			close(exiting)
+			time.Sleep(time.Minute)
+			os.Exit(code)
+		}
+		defer watchStopSignal(&Server{})()
+		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+		<-exiting
+		signalReady(ready)
+		time.Sleep(time.Minute)
 	case "serve-slow-drain":
 		// A real worker whose drain outlasts the grace: Stop kills it
 		// before its last write, so before any drained byte.
