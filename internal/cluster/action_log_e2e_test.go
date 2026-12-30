@@ -60,6 +60,10 @@ var actionLogNotOnAServer = map[string]string{
 	// only that node's operator calls it, on its local listener. It logs an
 	// identity_approval audit record there.
 	"POST /v1/identity/floor/reset": "a gateway or a worker of a remote cell (#2228)",
+	// The lowering of a command-call gate's latch is a gateway's or a
+	// worker's own; only its operator calls it, on its local listener. It
+	// logs an action_log_command_gate audit record there (#2691).
+	"POST /v1/action-log/command-gates/lower": "a gateway or a worker of a remote cell (#2691)",
 }
 
 // TestActionLogEveryInApplyRouteLogsInItsApply is the full stack: the

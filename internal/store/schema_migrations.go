@@ -257,6 +257,10 @@ var newerSchemaMigrations = []schemaMigration{
 	// call ids its exporter wrote. New tables only; empty outside a remote
 	// cell, and a previous release ignores them.
 	{number: 26, name: "action_log_command_records", n1Safe: true, applyTx: createActionLogCommandTables},
+	// 27: the command-call gates a remote cell's node has seen on, per cell
+	// (action_log_command_gates.go, #2691). A new table only; empty outside
+	// a remote cell, and a previous release ignores it.
+	{number: 27, name: "cell_command_gate_latches", n1Safe: true, applyTx: createCellCommandGateLatchTable},
 }
 
 // ErrSchemaFromNewerRelease is Open's error for a database on which a newer

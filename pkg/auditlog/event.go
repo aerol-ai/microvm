@@ -87,6 +87,14 @@ const KindIdentityConfig = "identity_config"
 // is the approval's evidence.
 const KindIdentityApproval = "identity_approval"
 
+// KindActionLogCommandGate is the record a remote cell's gateway or worker
+// writes when its own operator lowers, or tries to lower, a command-call
+// gate's latch (#2691): the gate the node kept on once it saw it on for
+// its cell. Ref names the gate, the node's cells, the ticket and the
+// caller. A lowering lets the cell's reported versions decide how strict
+// the node is with the cell's commands again, so it is evidence.
+const KindActionLogCommandGate = "action_log_command_gate"
+
 // IdentityConfig is an identity-file change as evidence. The file cannot say
 // who edited it; the hashes point at the exact file versions, and the
 // operator's own config history (git, Ansible) names the author. The lists

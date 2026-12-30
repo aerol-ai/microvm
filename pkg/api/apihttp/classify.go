@@ -538,6 +538,14 @@ func Classify(err error) Classification {
 	case errors.Is(err, service.ErrIdentityFloorResetUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: 5, Log: true, LogLevel: slog.LevelWarn,
 			Message: service.ErrIdentityFloorResetUnavailable.Error()}
+	// A remote cell node's command-call gates and the lowering of one
+	// (#2691): the node's own operator only.
+	case errors.Is(err, service.ErrActionLogGateOperatorOnly):
+		return Classification{Status: http.StatusForbidden, Message: service.ErrActionLogGateOperatorOnly.Error()}
+	case errors.Is(err, service.ErrActionLogGateNotHere):
+		return Classification{Status: http.StatusConflict, Message: service.ErrActionLogGateNotHere.Error()}
+	case errors.Is(err, service.ErrActionLogGateInvalid):
+		return Classification{Status: http.StatusBadRequest, Message: err.Error()}
 	// The customer's approval of a remote cell's identity file (Phase 4i
 	// part 2, #2168). The texts carry what to do next, never a file.
 	case errors.Is(err, service.ErrSignInApprovalsOff):

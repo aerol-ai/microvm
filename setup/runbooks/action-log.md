@@ -357,6 +357,9 @@ minutes before that time.
 | the call began longer before the rollout step than any rollout runs on its own | An upgrade step whose id's time is more than 30 days before the command. No rollout runs that long on its own. |
 | every gateway lost the call from its index after it began, though one indexed the cell before it | Every gateway said "uncovered" (see below), and the oldest index started before the call. So a gateway held the call's event once, and every gateway lost it since. |
 
+A gate the node has seen on for its cell stays on, even when the cell's
+servers report an older version later (see "Cell versions down" below).
+
 A node takes the call id only from a command sent with a server's
 certificate. A command from any other node counts as one with no call
 id.
@@ -520,6 +523,57 @@ gateways only. When every gateway lost a call, the node pages
 3. For an event the export does not hold: check the export for the
    numbers in the log line. Another gateway confirmed them, so it
    should have written them.
+
+## Cell versions down (`SandboxdActionLogCellVersionsDown`)
+
+**What it means.** A node is strict with a command from the cell when
+every server of the cell sends the admin call (the `CommandCallsStamped`
+gate, cluster version 53) or makes call ids with their start time (the
+`CommandCallsTimed` gate, version 55). Both gates read the versions the
+cell's own servers report. So a changed cell could report an older
+version to turn a page into a warning.
+
+Once a node has seen a gate on for its cell, it keeps the gate on. It
+stores that in its own database, one row per cell and gate, so a restart
+does not forget it. The cell is the node's own CA pin, so a node moved to
+another cell does not carry it. When the cell's reported versions go
+down below a gate the node keeps, the node still checks every command as
+strictly as before. It writes a warning, "the cell's reported versions
+went down", and counts each command it checked that way
+(`aerolvm_action_log_command_gate_held_total`, by gate). This alert
+fires while that count goes up.
+
+**What to check.**
+
+1. The node's log line names the gate, its version, the cell and the
+   lowest version the cell's servers report now (`cell_versions_from`).
+2. Run `sudo sandboxd action-log-gate show` on the node (in a pod:
+   `kubectl -n <namespace> exec <pod> -c agent -- sandboxd
+   action-log-gate show`). A gate marked `HELD` is one the cell now
+   reports off.
+3. Ask the cell's operator whether the cell's servers were rolled back
+   on purpose, and to which release. The cell's upgrade history shows
+   it (`aerolvm upgrade status` on the cell).
+
+**What to do.**
+
+- **No rollback on purpose:** treat it as a security incident. The cell
+  reports versions its servers do not run. Keep the gate: the node goes
+  on checking every command as strictly as before.
+- **A rollback on purpose, below the gate's version:** the rolled-back
+  servers send commands with no call, or call ids with no time, so the
+  node pages on each one (`SandboxdActionLogCommandUnlogged`). Lower the
+  gate on each customer node:
+
+  ```bash
+  sudo sandboxd action-log-gate lower --gate CommandCallsStamped --ticket CHG-1234 --yes
+  ```
+
+  Only the node's own operator can lower a gate, over the node's local
+  listener. Each lowering writes an `action_log_command_gate` audit
+  record with the gate, the node's cells, the ticket and the caller, and
+  a WARN log line. A gate the cell reports on again latches again on the
+  next command.
 
 ## Export cursor lost (`SandboxdActionLogExportCursorLost`)
 

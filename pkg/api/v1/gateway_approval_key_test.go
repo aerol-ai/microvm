@@ -59,6 +59,12 @@ func TestGatewayApprovalKeyRoutes(t *testing.T) {
 		{"the operator off a remote cell, floor reset", controlplane.OperatorAccess(), http.MethodPost, reset, resetBody, http.StatusConflict},
 		{"the operator, floor reset with no ticket", controlplane.OperatorAccess(), http.MethodPost, reset, strings.Replace(resetBody, "INC-1", "", 1), http.StatusBadRequest},
 		{"the operator, floor reset not JSON", controlplane.OperatorAccess(), http.MethodPost, reset, `{`, http.StatusBadRequest},
+		// The command-call gates (#2691): the node's operator only.
+		{"a customer, gates", controlplane.Access{Identity: controlplane.Identity{OwnerRef: "acme"}}, http.MethodGet, "/v1/action-log/command-gates", "", http.StatusForbidden},
+		{"a fleet admin, gate lower", controlplane.Access{Fleet: true, Role: controlplane.RoleAdmin}, http.MethodPost, "/v1/action-log/command-gates/lower", `{"gate":"CommandCallsStamped","ticket":"CHG-1"}`, http.StatusForbidden},
+		{"the operator off a remote cell, gates", controlplane.OperatorAccess(), http.MethodGet, "/v1/action-log/command-gates", "", http.StatusConflict},
+		{"the operator off a remote cell, gate lower", controlplane.OperatorAccess(), http.MethodPost, "/v1/action-log/command-gates/lower", `{"gate":"CommandCallsStamped","ticket":"CHG-1"}`, http.StatusConflict},
+		{"the operator, gate lower not JSON", controlplane.OperatorAccess(), http.MethodPost, "/v1/action-log/command-gates/lower", `{`, http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()

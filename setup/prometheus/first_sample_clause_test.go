@@ -102,11 +102,12 @@ func TestFirstSampleClausesLookBackOverAWindow(t *testing.T) {
 		// 2, 1, 1, 1, 2 and 6 in the chart. Then the four of #2671's review:
 		// SandboxdActionLogCommandUnverified, the two of
 		// SandboxdActionLogCommandNotRecorded and
-		// SandboxdActionLogIndexRestarted, in both.
+		// SandboxdActionLogIndexRestarted, in both, and
+		// SandboxdActionLogCellVersionsDown (#2691), in both.
 		windows int
 	}{
-		{"setup/prometheus/sandboxd-alerts.yml", filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"), 36},
-		{"charts/aerolvm/monitoring/rules.yaml", chartRulesPath(root), 30},
+		{"setup/prometheus/sandboxd-alerts.yml", filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"), 37},
+		{"charts/aerolvm/monitoring/rules.yaml", chartRulesPath(root), 31},
 	} {
 		windows := 0
 		for name, r := range alertsByName(t, f.path) {

@@ -3036,6 +3036,24 @@ groups:
           summary: "a gateway's index of action-log calls has a hole"
           description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}): another gateway confirmed events this one never pulled, and this one could not read them back from the audit export, so its index of calls started again. Commands whose calls were in those events are checked by the other gateways only. The gateway's log line 'the index starts again' says why."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#index-restarted-sandboxdactionlogindexrestarted"
+      # A node kept a command-call gate on that the cell's servers now
+      # report off (#2691): the cell's reported versions went down below
+      # a gate the node had seen on. The node keeps the stricter check and
+      # counts each command it checked that way. A rollback of the cell on
+      # purpose, or a changed cell turning pages into warnings.
+      - alert: SandboxdActionLogCellVersionsDown
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_command_gate_held_total[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_command_gate_held_total > 0 unless max_over_time(aerolvm_action_log_command_gate_held_total[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: warning
+          component: action-log
+        annotations:
+          summary: "the cell's reported versions went down below a command-call gate a customer node keeps"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) checked a command from the cell under a command-call gate that the cell's servers now report off. The node had seen the gate on for this cell, so it keeps the stricter check. The node's log line 'the cell's reported versions went down' names the gate, the cell and the versions. If the cell was rolled back on purpose, the node's operator lowers the gate; if not, treat it as a security incident."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#cell-versions-down-sandboxdactionlogcellversionsdown"
       # A gateway on an export that cannot read back started with no cursor
       # while the cell already exports (#2652 review P3-4). A hold lives
       # in the cursor file. Where the export still holds the events (S3, a

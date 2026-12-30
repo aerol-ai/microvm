@@ -563,6 +563,54 @@ tests:
         alertname: SandboxdActionLogCommandUnverified
         exp_alerts: []
 
+  # A gate a node keeps on while the cell reports it off (#2691). w1
+  # counts one held command at 21m: a warning for w1, which clears after
+  # 10 minutes. w2 counts one before its first scrape (at 30m), on the
+  # other gate: a warning. w3 restarts and its count drops to 0: none.
+  # w4 counted one long ago and misses three scrapes from 21m: no warning
+  # when they come back.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_action_log_command_gate_held_total{instance="w1:8080",job="sandboxd",aerolvm_cluster="cell-a",key="CommandCallsStamped"}'
+        values: '0x20 1x30'
+      - series: 'aerolvm_action_log_command_gate_held_total{instance="w2:8080",job="sandboxd",aerolvm_cluster="cell-a",key="CommandCallsTimed"}'
+        values: '_x30 1x30'
+      - series: 'aerolvm_action_log_command_gate_held_total{instance="w3:8080",job="sandboxd",aerolvm_cluster="cell-a",key="CommandCallsStamped"}'
+        values: '2x20 0x30'
+      - series: 'aerolvm_action_log_command_gate_held_total{instance="w4:8080",job="sandboxd",aerolvm_cluster="cell-a",key="CommandCallsStamped"}'
+        values: '1x20 _x3 1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SandboxdActionLogCellVersionsDown
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: SandboxdActionLogCellVersionsDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w1:8080"
+            exp_annotations:
+              summary: "the cell's reported versions went down below a command-call gate a customer node keeps"
+              description: "w1:8080 (cell-a) checked a command from the cell under a command-call gate that the cell's servers now report off. The node had seen the gate on for this cell, so it keeps the stricter check. The node's log line 'the cell's reported versions went down' names the gate, the cell and the versions. If the cell was rolled back on purpose, the node's operator lowers the gate; if not, treat it as a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#cell-versions-down-sandboxdactionlogcellversionsdown"
+      - eval_time: 32m
+        alertname: SandboxdActionLogCellVersionsDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: action-log
+              aerolvm_cluster: cell-a
+              instance: "w2:8080"
+            exp_annotations:
+              summary: "the cell's reported versions went down below a command-call gate a customer node keeps"
+              description: "w2:8080 (cell-a) checked a command from the cell under a command-call gate that the cell's servers now report off. The node had seen the gate on for this cell, so it keeps the stricter check. The node's log line 'the cell's reported versions went down' names the gate, the cell and the versions. If the cell was rolled back on purpose, the node's operator lowers the gate; if not, treat it as a security incident."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#cell-versions-down-sandboxdactionlogcellversionsdown"
+      - eval_time: 45m
+        alertname: SandboxdActionLogCellVersionsDown
+        exp_alerts: []
+
   # A command unchecked for 2 hours. w1's oldest record is past 2 hours
   # from 11m on: the warning fires 10 minutes later, and clears when the
   # record is checked at 41m. w2's stays under 2 hours.

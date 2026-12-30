@@ -141,6 +141,7 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdActionLogCommandCheckStuck":    true,
 	"SandboxdActionLogCommandNotRecorded":   true,
 	"SandboxdActionLogIndexRestarted":       true,
+	"SandboxdActionLogCellVersionsDown":     true,
 	"SandboxdNodeSelfCallObserved":          true,
 	"SandboxdNodeSelfCallsObserveOn":        true,
 	"SandboxdNodeUnlistedCallSent":          true,

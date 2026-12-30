@@ -399,6 +399,8 @@ var localToolSites = map[string]localToolSite{
 	`cmd/sandboxd "/v1/cluster/gateway-signer/reset/ack"`:           {nil, "served by this node, which writes the change through Raft as itself"},
 	`cmd/sandboxd "/v1/identity/floor"`:                             {nil, "this node's own identity floor"},
 	`cmd/sandboxd "/v1/identity/floor/reset"`:                       {nil, "this node's own identity floor"},
+	`cmd/sandboxd "/v1/action-log/command-gates"`:                   {nil, "this node's own command-call gates (#2691)"},
+	`cmd/sandboxd "/v1/action-log/command-gates/lower"`:             {nil, "this node's own command-call gates (#2691)"},
 	`cmd/sandboxd upgradewire.NodeUpgradePreparePath`:               {nil, "/v1/node/: this node's own upgrade pre-step"},
 	`cmd/sandboxd upgradewire.ClusterLeaderTransferPath`: {nil, "the upgrade stop guard asks only while this node leads, so the leader serves it; " +
 		"when leadership moved in between, a call made with the node's own token is refused here and the guard refuses the stop: run it again"},

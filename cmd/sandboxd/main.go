@@ -123,6 +123,14 @@ func main() {
 		}
 		return
 	}
+	// A remote cell node's command-call gates (action_log_gate.go): it
+	// asks the node's own daemon, so it never boots one.
+	if len(os.Args) >= 2 && os.Args[1] == actionLogGateSubcommand {
+		if code := runActionLogGateCLI(os.Args[2:], os.Stdout, os.Stderr); code != 0 {
+			osExit(code)
+		}
+		return
+	}
 
 	// Server-key custody tool (plans/customer-key-custody.md §3). Runs
 	// outside systemd and never opens the database.
@@ -264,7 +272,7 @@ func isDaemonArgv(argv []string) bool {
 		a == upgradeSubcommand, a == hostSubcommand, a == keySubcommand,
 		a == backupSubcommand, a == backupPushSubcommand, a == restoreSubcommand, a == recoverQuorumSubcommand,
 		a == stateSummarySubcommand, a == sealedCheckSubcommand,
-		a == gatewaySignerSubcommand, a == identityFloorSubcommand, a == spillRootSubcommand,
+		a == gatewaySignerSubcommand, a == identityFloorSubcommand, a == actionLogGateSubcommand, a == spillRootSubcommand,
 		a == "--wasm-worker", a == "--wasm-resident-host", a == worker.PrecompileFlag, a == pkcs11.HelperFlag,
 		a == isolate.JailShimFlag, a == cntr.ContextUnpackFlag, a == gatewayd.Subcommand,
 		a == firecracker.SnapshotIOFlag:

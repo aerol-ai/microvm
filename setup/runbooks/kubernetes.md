@@ -2644,6 +2644,13 @@ could not read missed events back from the export. A pod replacement on
 here. See
 [the runbook](action-log.md#index-restarted-sandboxdactionlogindexrestarted).
 
+## SandboxdActionLogCellVersionsDown
+
+A worker or gateway pod checked a command from the cell under a
+command-call gate that the cell's servers now report off. The pod had
+seen the gate on for its cell, so it keeps the stricter check. See
+[the runbook](action-log.md#cell-versions-down-sandboxdactionlogcellversionsdown).
+
 ## Data plane (BYOC) runbooks
 
 This part is for an install with `cluster.orchestrator.remote`: your

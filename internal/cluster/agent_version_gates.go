@@ -222,6 +222,27 @@ func agentLinkServersFloor(a *Agent) any {
 	return floor
 }
 
+// CellServerFloor is the lowest cluster version the cell's servers report
+// over the link (agentLinkServersFloor), 0 with none or outside remote
+// mode. No gate reads it: the action-log match names it in its warning
+// when the cell's reported versions go down below a gate it latched
+// (internal/actionlogmatch GateLatch, #2691).
+func (a *Agent) CellServerFloor() int {
+	floor, _ := agentLinkServersFloor(a).(int)
+	return floor
+}
+
+// AgentGateVersion is the cluster version that turns the agent gate
+// named name on (agentVersionGates), and false for no such gate.
+func AgentGateVersion(name string) (int, bool) {
+	for _, g := range agentVersionGates {
+		if g.name == name {
+			return g.v, true
+		}
+	}
+	return 0, false
+}
+
 // agentCellFloor is aerolvm_agent_cell_fsm_ops_version on a: the gossip
 // floor its gates on the whole cluster compare (gossipNode.cellFloor). A
 // gate on the whole cluster is on exactly when this and, in remote mode,
