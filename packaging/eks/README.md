@@ -13,10 +13,10 @@ and installs AerolVM in cluster mode on it. The customer docs are
 | EKS cluster, 3 system machines (managed node group), add-ons, access entries | CloudFormation | IMDSv2 with hop limit 1 everywhere. VPC CNI with network policy on. |
 | cert-manager, Karpenter, the worker NodePool, the AerolVM chart | The installer (CodeBuild) | Same steps as `docs/.../kubernetes/production.mdx`. |
 | The server disk classes `aerolvm-gp3` and, with `RaftLogDisk` io2, `aerolvm-io2` | The installer | See "The servers' Raft log disk" below. |
-| A first gVisor sandbox, then `aerolvm k8s verify` | The installer | The verify result is the `InstallCheck` output. It does not fail the stack. |
+| A first gVisor sandbox, then `aerolvm k8s verify`. In managed mode, no sandbox: `aerolvm k8s verify --no-probes`, or no verify on a CLI without that flag | The installer | The verify result is the `InstallCheck` output. It does not fail the stack. |
 | With `NitroSandboxes` Enabled: Nitro worker machines and a first Firecracker VM on Nitro | The installer | See "Firecracker on AWS Nitro" below. |
-| In managed mode only: two KMS keys, the enrollment token's secret, the cluster's IAM OIDC provider and the data ring's role. With a public name, the AWS Load Balancer Controller's role. With AWS roles for sandboxes, the sandboxes' issuer bucket and its OIDC provider | CloudFormation | See "Managed mode" below. |
-| In managed mode only: the chart as a remote cell, approver-policy (the guard on the cell's root CA), and with a public name the AWS Load Balancer Controller | The installer | See "Managed mode" below. |
+| In managed mode only: two KMS keys, the enrollment token's secret and the Lambda that takes its fingerprint, the cluster's IAM OIDC provider, and the data ring's role. With a public name, the AWS Load Balancer Controller's role and its Pod Identity association. With AWS roles for sandboxes, the sandboxes' issuer bucket and its policy, its OIDC provider, the gateways' writer role, and the Lambda that seeds the bucket | CloudFormation | See "Managed mode" below. |
+| In managed mode only: the chart as a remote cell, approver-policy (the guard on the cell's root CA), and with a public name the AWS Load Balancer Controller, which makes an internet-facing Network Load Balancer | The installer | See "Managed mode" below. |
 
 ## Worker size
 
@@ -286,12 +286,13 @@ stack when:
 - some of the five inputs are set but not all (the template's rule
   `ManagedModeHasAllItsInputs`, and the input check's `check_managed`);
 - an address is not a plain `https://` address, or `LinkEndpoints` is
-  not a list of `host:port`;
+  not a list of `host:port` (`check_managed`);
 - the AerolVM release cannot trade the token. Its chart must have
-  `enrollmentTokenSecret`, which 0.8.0 is the first to have;
+  `enrollmentTokenSecret`, which 0.8.0 is the first to have
+  (`check_release`);
 - only one of `Domain` and `AcmeDnsHost` is set (`check_edge`);
 - with AWS roles for sandboxes on, this account's S3 Block Public Access
-  blocks public bucket policies (`check_issuer`).
+  has `BlockPublicPolicy` or `RestrictPublicBuckets` on (`check_issuer`).
 
 The rules for an update are below the table.
 
@@ -305,7 +306,9 @@ With the five inputs, the installer makes the cluster a remote cell:
   (`TestEKSStackManagedInstallKeepsTheTokenOut`,
   `TestEKSStackManagedInstallCases`).
 - It installs the chart with a remote cell's values: gateways and
-  workers here, and Aerol's orchestrator as theirs.
+  workers here, and Aerol's orchestrator as theirs
+  (`testdata/eks_stack/managed_install.golden`, which
+  `TestEKSStackManagedInstallIsPinned` compares).
 - It guards the cell's root CA. cert-manager's own approval is off, and
   approver-policy lets only the operator get a CA under the root
   (`TestEKSStackIssuerGuardPolicies`, `TestEKSStackIssuerGuardInstall`).
@@ -317,17 +320,29 @@ With the five inputs, the installer makes the cluster a remote cell:
   get no public load balancer: they serve the API in plain HTTP, which
   must not face the internet.
 - It waits for the cell to link to Aerol. A stack that does not link in
-  time fails, and says how far its enrollment got.
+  time fails, and says how far its enrollment got. The wait ends before
+  CodeBuild's own time limit (`TestEKSStackEnrolledWaitEndsBeforeTheBuild`).
+- With AWS roles for sandboxes, it then waits up to 5 minutes for the
+  issuer bucket's JWKS to hold a key, which the gateways write once the
+  cell has linked. Without one, the stack fails
+  (`TestEKSStackIssuerInstallCases`).
+- It runs `aerolvm k8s verify --no-probes`: the security checks without
+  the probe sandboxes, whose API token would come from Aerol's
+  orchestrator. A CLI without `--no-probes` runs no verify. There is no
+  first sandbox. A failed verify does not fail the stack.
 
 | Part | What it is for |
 |---|---|
 | `SecretsKey` (KMS) | The customer's own key for the cluster's Kubernetes Secrets (EKS `EncryptionConfig`) and for the token's secret. |
 | `EnrollmentTokenSecret` (Secrets Manager) | The one place the token goes. The token is spent at the first link. |
+| `EnrollmentTokenFingerprintFunction` (Lambda), `EnrollmentTokenFingerprintRole` (IAM) | Takes a fingerprint of the token, so a new token re-runs the installer. It answers only the fingerprint, and its role has no right but its logs (`TestEKSStackTokenFingerprintFunction`). |
 | `ClusterOidcProvider` (IAM) | The cluster's own issuer, for IRSA. The nodes cannot use EKS Pod Identity: their egress NetworkPolicy keeps them off its agent's address. |
 | `DataRingRole` (IAM) | Only the accounts a remote cell runs its gateways and workers as may take it: `aerolvm-node` in `aerolvm-workers` (the workers, and the data ring's rewrap Job) and `aerolvm-gateway` in `aerolvm-system`. |
 | `DataRingKey` (KMS) | Wraps the data ring. Only `DataRingRole` may use it, and only for `Encrypt`, `Decrypt` and `DescribeKey`. The account can still manage it, so it is never locked out. |
-| `LoadBalancerControllerRole` (IAM) | With a public name only. The AWS Load Balancer Controller's role. It may change only load balancers, listeners, target groups and security groups tagged for this cluster, and security group rules only in this VPC (`TestEKSStackLoadBalancerControllerPolicy`). |
-| `IssuerBucket` (S3), `SandboxIssuerProvider` (IAM) | With AWS roles for sandboxes (`SandboxCloudIdentity`, `Enabled` by default) only. The sandboxes' token issuer: an S3 bucket whose two documents anyone may read, registered with IAM. It needs S3 Block Public Access off for public bucket policies in this account. |
+| `LoadBalancerControllerRole` (IAM), `LoadBalancerControllerIdentity` (EKS Pod Identity) | With a public name only. The AWS Load Balancer Controller's role, given to its pod in `kube-system`. It may change only load balancers, listeners, target groups and security groups tagged for this cluster, and security group rules only in this VPC (`TestEKSStackLoadBalancerControllerPolicy`). |
+| `IssuerBucket` and `IssuerBucketPolicy` (S3), `SandboxIssuerProvider` (IAM) | With AWS roles for sandboxes (`SandboxCloudIdentity`, `Enabled` by default) only. The sandboxes' token issuer: an S3 bucket whose two documents anyone may read, registered with IAM. It needs S3 Block Public Access off for public bucket policies in this account (`TestEKSStackIssuerBucket`). |
+| `IssuerWriterRole` (IAM) | With AWS roles for sandboxes only. The gateways write the issuer's two documents as this role. Only `aerolvm-gateway` in `aerolvm-system` may take it, through the cluster's OIDC provider: no worker may write the keys AWS STS trusts (`TestEKSStackIssuerRoles`). |
+| `IssuerSeedFunction` (Lambda), `IssuerSeedRole` (IAM), `IssuerSeed` | With AWS roles for sandboxes only. IAM reads the issuer as it makes the provider, so this puts the first two documents in the bucket first: the discovery document, and a JWKS with no key yet. It may only create them, never overwrite one, and does nothing on an update or a delete (`TestEKSStackIssuerSeed`). |
 
 - **Managed mode is chosen when the stack is made.** A cell keeps the shape
   it started in, and EKS sets a cluster's Secrets key only when it makes
@@ -336,6 +351,13 @@ With the five inputs, the installer makes the cluster a remote cell:
   service it enrolled with, so the input check refuses an update that
   changes `EnrollUrl` (a trailing slash does not count). To move a cell to
   another Aerol service, make a new stack from the console's launch link.
+- **The public name stays as it was made.** The input check refuses an
+  update that changes `Domain` or `AcmeDnsHost` on a running stack
+  (`check_edge`): the cell's certificate and load balancer are for that
+  name. For another name, make a new stack from the launch link.
+- **AWS roles for sandboxes stay on.** The input check refuses turning
+  `SandboxCloudIdentity` off on a running stack (`check_issuer`): every
+  role that trusts the sandboxes' issuer would stop working.
 - **The token never leaves its secret.** The `Install` resource's
   properties reach CodeBuild as plain environment variables, and a custom
   resource's Lambda gets its properties unmasked. So `Install` gets only
@@ -345,6 +367,10 @@ With the five inputs, the installer makes the cluster a remote cell:
   stack delete schedules both keys for deletion after 30 days.
 - **Cost:** each KMS key is $1 a month at first, and each yearly rotation
   adds $1, up to $3. The secret is $0.40 a month (us-east-1 list prices).
+  With a public name, the AWS Load Balancer Controller also makes an
+  internet-facing Network Load Balancer. CloudFormation does not make
+  it, so it is not in the stack's resources, but it is billed by the
+  hour and by its traffic. A stack delete removes it.
 
 ## The input check
 
@@ -431,8 +457,9 @@ input it leaves out goes back to its default).
   runs cfn-lint on the template. `eks_stack_managed_render_test.go`
   runs the installer as a remote cell against stub tools and compares it
   with `testdata/eks_stack/managed_install.golden`;
-  `eks_stack_issuer_guard_test.go` checks the guard on the root CA, and
-  `eks_stack_edge_test.go` the public edge. `requirements-cfn-lint.txt`
+  `eks_stack_issuer_guard_test.go` checks the guard on the root CA,
+  `eks_stack_edge_test.go` the public edge, and
+  `eks_stack_sandbox_issuer_test.go` the sandboxes' issuer. `requirements-cfn-lint.txt`
   pins cfn-lint with hashes: `pip install --require-hashes -r
   packaging/eks/requirements-cfn-lint.txt`. Without cfn-lint the cfn-lint
   test skips on a laptop; CI installs it, so there it runs.
