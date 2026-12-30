@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/aerol-ai/microvm/pkg/secrets"
@@ -185,5 +186,59 @@ func TestOpenSealedReaderRefusals(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "a b")); !os.IsNotExist(err) {
 		t.Fatal("the open made another file")
+	}
+}
+
+// A database whose latest commits are still in its -wal file, on a folder
+// it may not write and with no -shm file: SQLite reads a -wal only through
+// a -shm it would have to make. The open fails there and says so: reading
+// the main file alone would miss the commits. A restored disk has no -wal
+// (a backup's database is one file), so a drill's read-only volume never
+// meets this. On a folder it may write, the same two files read in full.
+func TestOpenSealedReaderWithAWALOnAReadOnlyFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes in any folder")
+	}
+	ctx := context.Background()
+	st, path, _ := sealedStore(t)
+	dir := filepath.Join(t.TempDir(), "copy")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"", "-wal"} {
+		raw, err := os.ReadFile(path + f)
+		if err != nil || (f == "-wal" && len(raw) == 0) {
+			t.Fatalf("%s: %d bytes, %v", f, len(raw), err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "state.db"+f), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = st.Close()
+	copied := filepath.Join(dir, "state.db")
+
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	r, err := OpenSealedReader(copied)
+	if err == nil {
+		r.Close()
+		t.Fatal("opened a -wal with no -shm in a read-only folder")
+	}
+	if !strings.Contains(err.Error(), "state.db-wal") || !strings.Contains(err.Error(), "-shm") {
+		t.Fatalf("err = %v, want it to name the -wal and the -shm", err)
+	}
+
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r, err = OpenSealedReader(copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if rows, err := r.ListSealedRows(ctx, SealedColumns[0], "", 10); err != nil || len(rows) != 2 {
+		t.Fatalf("%d rows, %v: the -wal's commits were not read", len(rows), err)
 	}
 }

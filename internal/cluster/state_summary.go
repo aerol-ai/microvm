@@ -1,12 +1,14 @@
 package cluster
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc64"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -65,17 +67,23 @@ func StateSummary(raftDir string, index uint64) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, raftSnapshotState))
-	if err != nil {
+	// state.bin is read twice, never held whole: once for its CRC, then
+	// to decode. A drill's pod has 1 GiB, and the file is the cell's whole
+	// state. The CRC comes first, so a damaged file never reaches the
+	// decoder, which would trust its length prefixes. gob still buffers
+	// the payload's one message while it decodes: that, and what it
+	// decodes to, are the memory this takes. sandboxd's own Restore takes
+	// more (it reads the file whole first).
+	path := filepath.Join(dir, raftSnapshotState)
+	h := crc64.New(crc64.MakeTable(crc64.ECMA))
+	if err := readInto(h, path); err != nil {
 		return nil, fmt.Errorf("state summary: %w", err)
 	}
-	h := crc64.New(crc64.MakeTable(crc64.ECMA))
-	h.Write(raw)
 	if !bytes.Equal(h.Sum(nil), meta.CRC) {
 		return nil, fmt.Errorf("state summary: snapshot %s: state.bin does not match the CRC in meta.json", meta.ID)
 	}
-	var payload fsmSnapshotPayload
-	if err := gob.NewDecoder(bytes.NewReader(raw)).Decode(&payload); err != nil {
+	payload, err := decodeSnapshotFile(path)
+	if err != nil {
 		return nil, fmt.Errorf("state summary: snapshot %s: decode: %w", meta.ID, err)
 	}
 	var seq uint64
@@ -185,4 +193,27 @@ func joinUints(v []uint64) string {
 		s[i] = fmt.Sprint(n)
 	}
 	return strings.Join(s, ", ")
+}
+
+// readInto copies the file at path into w, a piece at a time.
+func readInto(w io.Writer, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(w, f)
+	return err
+}
+
+// decodeSnapshotFile decodes the snapshot payload at path as it reads it.
+func decodeSnapshotFile(path string) (fsmSnapshotPayload, error) {
+	var payload fsmSnapshotPayload
+	f, err := os.Open(path)
+	if err != nil {
+		return payload, err
+	}
+	defer f.Close()
+	err = gob.NewDecoder(bufio.NewReader(f)).Decode(&payload)
+	return payload, err
 }

@@ -28,7 +28,9 @@ func OpenSealedReader(path string) (*SealedReader, error) {
 	}
 	q := url.Values{}
 	q.Set("mode", "ro")
-	if _, err := os.Stat(path + "-wal"); errors.Is(err, fs.ErrNotExist) {
+	_, err := os.Stat(path + "-wal")
+	wal := !errors.Is(err, fs.ErrNotExist)
+	if !wal {
 		q.Set("immutable", "1")
 	}
 	q.Set("_query_only", "true")
@@ -36,8 +38,15 @@ func OpenSealedReader(path string) (*SealedReader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open the database read only: %w", err)
 	}
-	if err := db.Ping(); err != nil {
+	// One read now: a -wal is read at the first query, not at the open, and
+	// its failure should say what it is, not surface as a failed row read.
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master`).Scan(&n); err != nil {
 		db.Close()
+		if wal {
+			return nil, fmt.Errorf("open the database read only: %s-wal holds commits, and SQLite reads them through %s-shm, which it can neither find nor make here (a read-only folder): run it where that folder may be written, or after sandboxd stops: %w",
+				path, path, err)
+		}
 		return nil, fmt.Errorf("open the database read only: %w", err)
 	}
 	return &SealedReader{s: &Store{rdb: db}}, nil

@@ -1,11 +1,13 @@
 package cluster
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"hash/crc64"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -346,4 +348,33 @@ func TestRecordCount(t *testing.T) {
 	if got := recordCount(reflect.ValueOf(holder).Field(0)); got != 1 {
 		t.Errorf("an interface holding a set = %d", got)
 	}
+}
+
+// drillReportBudget is the most of a pod's 4096-byte termination message a
+// drill's report may use: the drill's pod spec keeps the rest free.
+const drillReportBudget = 3072
+
+// A summary is a drill's report (`state-summary --report-file
+// /dev/termination-log`), so it must fit the budget with every value at its
+// widest: a uint64 count on each line and the action log's sha256 head. A
+// new snapshot field adds a line, and this fails before the report outgrows
+// its budget.
+func TestStateSummaryFitsADrillReport(t *testing.T) {
+	lines, err := StateSummary(summaryFolder(t), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, l := range lines {
+		k, _, _ := strings.Cut(l, "=")
+		v := fmt.Sprint(uint64(math.MaxUint64))
+		if k == StateSummaryPrefix+"action_log_head" {
+			v = strings.Repeat("f", sha256.Size*2)
+		}
+		b.WriteString(k + "=" + v + "\n")
+	}
+	if b.Len() > drillReportBudget {
+		t.Fatalf("the widest summary is %d bytes, over the drill's %d:\n%s", b.Len(), drillReportBudget, b.String())
+	}
+	t.Logf("%d lines, at most %d bytes", len(lines), b.Len())
 }
