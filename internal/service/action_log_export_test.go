@@ -56,6 +56,12 @@ func actionLogGatewayCfg(dbPath string) config.Config {
 func newActionLogService(t *testing.T, cfg config.Config, view cluster.Client, logs *bytes.Buffer) *Service {
 	t.Helper()
 	s := New(cfg, slog.New(slog.NewTextHandler(logs, nil)), nil, nil, nil, nil, nil, nil, nil)
+	// New opens the secret-audit sink in DBPath's audit folder, with its
+	// writer and a prune that runs at once, off the caller's goroutine.
+	// Left open, they can add a file there while TempDir's RemoveAll runs
+	// ("directory not empty", #2689). The caller made its TempDir first,
+	// so this runs before that removal.
+	t.Cleanup(s.CloseSecretAuditSink)
 	if view != nil {
 		s.AttachCluster(view)
 	}
@@ -151,7 +157,13 @@ func TestStartActionLogExport(t *testing.T) {
 	}
 	s.auditBackend = b
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Registered after TempDir's, so it runs first: the exporter stops and
+	// its last cursor write ends before the folder is removed. A deferred
+	// cancel alone does not wait for that write.
+	t.Cleanup(func() {
+		cancel()
+		s.actionLogExportLoop.Wait()
+	})
 	s.StartActionLogExport(ctx)
 	object := filepath.Join(dir, filepath.FromSlash(auditexport.ActionLogKey("", "cell-a", 1)))
 	cursor := filepath.Join(dir, "audit", actionLogCursorFile)
