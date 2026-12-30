@@ -154,7 +154,9 @@ var (
 // deep-equals the rendered groups with rules.yaml, for a single-mode
 // install and for the bank preset, and runs promtool on them. The object
 // itself stays in the digest: whether it renders, its name, labels and
-// header, and every other object, the dashboards among them.
+// header, and every other object, the dashboards among them. A new value
+// that shapes the groups (filtering per mode, labels per rule) needs its
+// own deep-equal case there: no digest here will show it.
 func maskRuleGroups(t *testing.T, out string) string {
 	t.Helper()
 	docs := renderDocSep.Split(out, -1)
