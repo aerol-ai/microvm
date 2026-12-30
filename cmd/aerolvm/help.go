@@ -843,7 +843,10 @@ Results, per node and overall (the worst wins):
               retention stub is not proven: no head the witness stored
               before now minus --retention names it or a record after it
               with only whole records between, and no pinned move holds
-              it with a later stub of the same move (exit 3)
+              it with a later stub of the same move; or no witnessed head
+              names the whole record right before it (for a record in
+              a pinned move, the record right before the move's
+              header) (exit 3)
 
 Flags:
   --witness URL     the witness bucket and prefix (SB_AUDIT_WITNESS_S3_*)
@@ -884,6 +887,10 @@ Prints every record in the window that matches the filters, then each node's
 verdict. The records are read the way audit verify reads them, so every one
 printed links into its node's chain; with --witness the heads are checked
 too, without it only the links. Exit codes are audit verify's.
+With --witness, a record that sits before a retention stub that follows a
+record no head names, with no head vouching for it, is marked unchecked:
+in --json as "unchecked": true, in text by a note after the node's records.
+It may have been written in place of the real ones.
 
   --caller C        the caller's id (tok_..., operator, system:lifecycle) or
                     display name (an email, ignoring case)
