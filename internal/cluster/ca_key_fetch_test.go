@@ -245,7 +245,7 @@ func TestKeylessServerFetchesCAKeyByItself(t *testing.T) {
 	follower, cleanupF := newJoinTestCluster(t, "fetch-f", false, []string{leader.gossip.selfGossipAddr},
 		joinClusterOpts{caDir: followerCA, caKeyFetch: fast})
 	defer cleanupF()
-	waitForVoter(t, leader, "fetch-f", 15*time.Second)
+	waitForSteadyVoter(t, leader, follower, 15*time.Second)
 	waitForFollowerToReachLeader(t, follower, "fetch-seed", 10*time.Second)
 	if follower.caKeyFetchStop == nil {
 		t.Fatal("a keyless server started no fetch")

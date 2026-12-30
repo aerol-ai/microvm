@@ -90,7 +90,7 @@ func TestClusterVolumeUpsertReadbackOnFollower(t *testing.T) {
 
 	follower, cleanupFollower := newTestCluster(t, "fol-vol-rb", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
-	waitForVoter(t, leader, "fol-vol-rb", 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {

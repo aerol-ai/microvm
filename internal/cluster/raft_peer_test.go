@@ -260,8 +260,8 @@ func TestRaftTransportRequiresAServerCertificate(t *testing.T) {
 	defer cleanupF1()
 	fol2, cleanupF2 := newTestClusterWithTLSDir(t, "rs-fol2", false, gossip, ca.dir("rs-fol2", JoinRoleServer))
 	defer cleanupF2()
-	waitForVoter(t, leader, "rs-fol1", 25*time.Second)
-	waitForVoter(t, leader, "rs-fol2", 25*time.Second)
+	waitForSteadyVoter(t, leader, fol1, 25*time.Second)
+	waitForSteadyVoter(t, leader, fol2, 25*time.Second)
 
 	before := expvarMapInt(raftPeerRefusals, "not_server")
 	for _, role := range []string{JoinRoleWorker, JoinRoleIngress} {
@@ -323,7 +323,7 @@ func TestRaftTransportTakesLegacyServerCertificates(t *testing.T) {
 	gossip := []string{leader.gossip.selfGossipAddr}
 	fol, cleanupF := newTestClusterWithTLSDir(t, "rl-fol", false, gossip, ca.dir("rl-fol", JoinRoleServer))
 	defer cleanupF()
-	waitForVoter(t, leader, "rl-fol", 25*time.Second)
+	waitForSteadyVoter(t, leader, fol, 25*time.Second)
 	placeOnLeader(t, leader, "sb-legacy")
 	waitForPlacement(t, fol, "sb-legacy", 10*time.Second)
 	if raftLegacyCertPeers.Value() == legacyBefore {
@@ -366,7 +366,7 @@ func TestRaftTransportTakesALeaderWhoseKeyTheFollowerHasNotSeen(t *testing.T) {
 	gossip := []string{leader.gossip.selfGossipAddr}
 	fol, cleanupF := newTestClusterWithTLSDir(t, "rk-fol", false, gossip, ca.dir("rk-fol", JoinRoleServer))
 	defer cleanupF()
-	waitForVoter(t, leader, "rk-fol", 25*time.Second)
+	waitForSteadyVoter(t, leader, fol, 25*time.Second)
 
 	// Both records name keys neither node shows.
 	now := time.Now().UnixNano()
@@ -434,7 +434,7 @@ func TestRaftPromotedWorkerReachesRaft(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer cleanupB()
-			waitForVoter(t, first, p+"b", 25*time.Second)
+			waitForSteadyVoter(t, first, second, 25*time.Second)
 
 			// The node joined as a worker: its record says worker.
 			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

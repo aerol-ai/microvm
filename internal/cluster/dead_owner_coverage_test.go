@@ -173,7 +173,7 @@ func TestEvictDeadOwnerReassignFailAndRemoveServerFail(t *testing.T) {
 
 	follower, cleanupFollower := newTestCluster(t, "fol-ev2", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	// Stale ownerIndex entry → !ok continue inside evict.
 	leader.fsm.mu.Lock()
