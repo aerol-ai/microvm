@@ -277,6 +277,7 @@ func (r *ClusterReconciler) forgetCell(key types.NamespacedName) {
 	forgetRolloutRetries(key)
 	forgetBackup(key)
 	r.gauges.forget(key)
+	cellLimitsGeneration.DeleteLabelValues(key.Namespace, key.Name)
 }
 
 // forgetSharedRefusal drops a shared operator's refusal of a cell: the

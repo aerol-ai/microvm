@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -820,5 +821,56 @@ func TestReplaceKeyRingFile(t *testing.T) {
 		if a, b := <-result, <-result; (a == nil) == (b == nil) {
 			t.Fatalf("attempt %d: want one winner, got %v and %v", i, a, b)
 		}
+	}
+}
+
+// TestCheckLocalEnvelope: `sandboxd sealed-check` opens a local row's
+// data key and payload with the server key, through a rotation; another
+// key, a changed payload and an untagged key-store row fail; a tagged
+// key-store row is not the server key's to check.
+func TestCheckLocalEnvelope(t *testing.T) {
+	k0, k1 := ringKey(t), ringKey(t)
+	c, _ := NewCipherRing([]RingKey{{ID: 0, Key: k0, Current: true}})
+	b := rewrapBinding("sb-1")
+	sealed, err := SealRawEnvelopeBound(c, []byte(`{"env":{"K":"v"}}`), []string{"n1"}, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckLocalEnvelope(sealed, c); err != nil {
+		t.Fatalf("local row = %v", err)
+	}
+	if err := c.SetRing([]RingKey{{ID: 0, Key: k0}, {ID: 1, Key: k1, Current: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckLocalEnvelope(sealed, c); err != nil {
+		t.Fatalf("a row under the ring's older key = %v", err)
+	}
+	other, _ := NewCipherRing([]RingKey{{ID: 0, Key: ringKey(t), Current: true}})
+	if err := CheckLocalEnvelope(sealed, other); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("another key = %v", err)
+	}
+	var env sealedSecretsEnvelope
+	if err := json.Unmarshal(sealed, &env); err != nil {
+		t.Fatal(err)
+	}
+	env.Payload[len(env.Payload)-1] ^= 1
+	changed, _ := json.Marshal(env)
+	if err := CheckLocalEnvelope(changed, c); !errors.Is(err, ErrDecryptFailed) {
+		t.Fatalf("a changed payload = %v", err)
+	}
+	fake, _ := NewFakeKMS()
+	if err := CheckLocalEnvelope(sealWith(t, &prefixed{tag: "vault:v1:", inner: fake}, b), c); !errors.Is(err, ErrNotLocalRow) {
+		t.Fatalf("vault row = %v", err)
+	}
+	if err := CheckLocalEnvelope(sealWith(t, fake, b), c); err == nil || errors.Is(err, ErrNotLocalRow) {
+		t.Fatalf("an untagged row the server key does not open = %v", err)
+	}
+	if err := CheckLocalEnvelope([]byte("{"), c); err == nil {
+		t.Fatal("garbage opened")
+	}
+	env.Payload, env.Recipients = []byte("x"), nil
+	noRecipients, _ := json.Marshal(env)
+	if err := CheckLocalEnvelope(noRecipients, c); err == nil {
+		t.Fatal("an envelope with no recipients opened")
 	}
 }

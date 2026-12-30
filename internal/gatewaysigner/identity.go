@@ -214,9 +214,10 @@ func (g *Signer) rotateIdentityLocked(ctx context.Context, want *string) (cloudi
 // a step. Nothing changes while the gateway does not keep the keys. A
 // step that would hold more than cloudidentity.MaxKeys keys waits until
 // retired keys leave the JWKS, as a rotation on a server does: sandbox
-// tokens must not stop for it.
+// tokens must not stop for it. A held promote is named in Status
+// (IdentityPromoteHeld), which planLocked clears at the start of each
+// pass, the only way here.
 func (g *Signer) upkeepIdentity(st State, now time.Time) (State, bool, error) {
-	g.status.IdentityPromoteHeld = ""
 	if g.identityLead == 0 {
 		return st, false, nil
 	}

@@ -97,6 +97,20 @@ func TestBackupRaftRestoresTheSameState(t *testing.T) {
 	if got.RecoveryMissing != 0 {
 		t.Fatalf("%d payloads the snapshot names are missing from the copy", got.RecoveryMissing)
 	}
+	// The summary the online backup writes into MANIFEST.txt is the copy's,
+	// read as `sandboxd state-summary` reads it, and counts the placements.
+	if sum, err := StateSummary(backup, got.SnapshotIndex); err != nil || !slices.Equal(sum, got.Summary) {
+		t.Fatalf("the copy's summary %v (%v), the backup's %v", sum, err, got.Summary)
+	}
+	var rows int
+	for _, l := range got.Summary {
+		if v, ok := strings.CutPrefix(l, "state.records.Rows="); ok {
+			fmt.Sscan(v, &rows)
+		}
+	}
+	if rows < len(before) || !slices.Contains(got.Summary, fmt.Sprintf("state.raft_index=%d", got.SnapshotIndex)) {
+		t.Fatalf("summary %v: %d rows, want at least %d", got.Summary, rows, len(before))
+	}
 	if live := c.raft.raft.CurrentTerm(); got.CurrentTerm != live || got.CurrentTerm < got.SnapshotTerm {
 		t.Fatalf("copied term %d, live term %d, snapshot term %d", got.CurrentTerm, live, got.SnapshotTerm)
 	}
@@ -136,6 +150,11 @@ func TestBackupRaftRestoresTheSameState(t *testing.T) {
 	defer cleanup2()
 	waitForLeader(t, r, 10*time.Second)
 
+	// The restored folder gives the backup's summary, with the new server
+	// running on it.
+	if sum, err := StateSummary(raftDir, got.SnapshotIndex); err != nil || !slices.Equal(sum, got.Summary) {
+		t.Fatalf("the restored folder's summary %v (%v), the backup's %v", sum, err, got.Summary)
+	}
 	if term := r.raft.raft.CurrentTerm(); term <= got.CurrentTerm {
 		t.Fatalf("the restored server leads at term %d, not above the backup's %d", term, got.CurrentTerm)
 	}
@@ -1013,5 +1032,59 @@ func TestOutsideRaftFolders(t *testing.T) {
 		if (err == nil) != ok {
 			t.Errorf("%s: %v", dir, err)
 		}
+	}
+}
+
+// An online backup decodes its snapshot copy for the summary inside the
+// live server, so it does so only up to maxOnlineSummaryStateBytes. Above
+// that it writes no state lines, and the backup itself still succeeds: a
+// drill reads no lines as not checked.
+func TestBackupRaftSummaryCap(t *testing.T) {
+	var c Cluster
+	for _, tc := range []struct {
+		bytes int64
+		want  bool
+	}{
+		// The cap is 16 MiB, written out: raising it is a decision about
+		// a live server's memory, not an edit.
+		{1, true},
+		{16 << 20, true},
+		{16<<20 + 1, false},
+	} {
+		if got := c.summarizesOnline(tc.bytes); got != tc.want {
+			t.Errorf("a %d-byte state.bin: summarized %v, want %v", tc.bytes, got, tc.want)
+		}
+	}
+	c.backupSummaryMaxForTest = 10
+	if c.summarizesOnline(10) != true || c.summarizesOnline(11) != false {
+		t.Fatal("a test's cap is not the one used")
+	}
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+
+	ctx := context.Background()
+	live, cleanup := newTestCluster(t, "srv-summary-cap", true, nil)
+	defer cleanup()
+	waitForLeader(t, live, 10*time.Second)
+	for i := range 5 {
+		placeForBackup(t, live, fmt.Sprintf("sb-cap-%d", i))
+	}
+	under, err := backupRaft(live, ctx, filepath.Join(t.TempDir(), "raft"))
+	if err != nil || len(under.Summary) == 0 {
+		t.Fatalf("under the cap: %d lines, %v", len(under.Summary), err)
+	}
+	live.backupSummaryMaxForTest = under.SnapshotBytes / 2
+	dir := filepath.Join(t.TempDir(), "raft")
+	over, err := backupRaft(live, ctx, dir)
+	if err != nil {
+		t.Fatalf("over the cap the backup still succeeds: %v", err)
+	}
+	if over.SnapshotBytes <= live.backupSummaryMaxForTest || len(over.Summary) != 0 {
+		t.Fatalf("over the cap: a %d-byte state.bin, cap %d, %d lines", over.SnapshotBytes, live.backupSummaryMaxForTest, len(over.Summary))
+	}
+	// The copy is whole: a summary of it on another machine still works.
+	if lines, err := StateSummary(dir, over.SnapshotIndex); err != nil || len(lines) == 0 {
+		t.Fatalf("the copy over the cap: %d lines, %v", len(lines), err)
 	}
 }

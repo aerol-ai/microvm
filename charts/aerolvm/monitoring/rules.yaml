@@ -220,6 +220,42 @@ groups:
           description: "The shared trial operator refuses this cell ({{ $labels.reason }}) and the cell was not handed to an operator of its own (annotation aerolvm.io/operator=namespaced). Nothing makes its pods again, upgrades it or renews its certificates. NotATrial: the cell lost trial without the hand-off; set the annotation and install its own operator. OtherNamespace: its gatewayRef names another namespace; name its own. NotATrialNamespace: its namespace lacks aerolvm.io/trial-cell=true; label it if the cell is a live trial. NoSecretAccess: no RoleBinding in its namespace gives the operator the trial Secrets ClusterRole; add it. NoTrialRelease: its namespace lacks aerolvm.io/trial-release; label it with the cell's release. NoPodTemplates: that release's pod-templates ConfigMap is missing or not its; install the cell as that release."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellhasnooperator"
 
+      # A trial's caps change live: the operator writes them into the cell's
+      # limits file, and each server reads it again when kubelet changes it
+      # (a minute or two). A server still on older caps 10 minutes later
+      # never got the file, or keeps a bad one. Only servers that read a
+      # file count: one without (an older build, or a pod made before the
+      # cell's servers read it) says -1 and is left out. Against the
+      # operator's generation first, since a trial has one server; and
+      # servers that differ from each other, for when the operator's
+      # series is gone (the operator is down).
+      - alert: AerolVMCellLimitsBehind
+        expr: |
+          (
+            max by (namespace, aerolvm_cluster) (
+              label_replace(
+                label_replace(aerolvm_operator_cell_limits_generation, "namespace", "$1", "aerolcluster_namespace", "(.*)"),
+                "aerolvm_cluster", "$1", "aerolcluster", "(.*)"
+              )
+            )
+            > on (namespace, aerolvm_cluster)
+            min by (namespace, aerolvm_cluster) (aerolvm_cluster_cell_limits_generation{aerolvm_component="server"} >= 0)
+          )
+          or
+          (
+            max by (namespace, aerolvm_cluster) (aerolvm_cluster_cell_limits_generation{aerolvm_component="server"} >= 0)
+            > on (namespace, aerolvm_cluster)
+            min by (namespace, aerolvm_cluster) (aerolvm_cluster_cell_limits_generation{aerolvm_component="server"} >= 0)
+          )
+        for: 10m
+        labels:
+          severity: warning
+          component: operator
+        annotations:
+          summary: "A server of trial {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }} runs older caps than its spec"
+          description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it. If the AerolCluster's CellLimitsInSync condition says FileNotWritten, the operator cannot write the file."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcelllimitsbehind"
+
   # Room for new sandboxes, on the workers' own numbers.
   - name: aerolvm.kubernetes.capacity
     rules:
@@ -898,6 +934,19 @@ groups:
           summary: "moves left audit handoffs unpinned in the witness"
           description: "{{ $labels.instance }}: a moving sandbox's audit handoff was not pinned in this node's witness in the last 15 minutes (aerolvm_audit_move_handoff_unpinned_total). The moves went on and their records travelled, but once this node is gone, aerolvm audit verify cannot prove they came from it. The log line 'a moving sandbox's audit handoff was not pinned' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#handoffs-not-pinned-sandboxdauditmovehandoffunpinned"
+      - alert: SandboxdAuditMoveImportUnwitnessed
+        expr: |
+          sum by (instance) (increase(aerolvm_audit_move_import_unwitnessed_total[15m])) > 0
+          or
+          count by (instance) (aerolvm_audit_move_import_unwitnessed_total > 0 unless max_over_time(aerolvm_audit_move_import_unwitnessed_total[15m] offset 15m))
+        for: 0m
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "moved audit records were written with no witnessed head before them"
+          description: "{{ $labels.instance }}: a moved sandbox's audit records were written on this node in the last 15 minutes, but its witness stored no head on the record right before them (aerolvm_audit_move_import_unwitnessed_total). The moves went on. Once retention cuts the moves' oldest records, aerolvm audit verify reports them as not proven. The log line 'no witnessed head names the record before them' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed"
 
   # The data ring of a remote cell (BYOC Phase 4a.1). Copies of
   # setup/prometheus/sandboxd-alerts.yml like the group above. Only the

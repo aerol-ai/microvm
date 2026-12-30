@@ -579,3 +579,204 @@ func TestAuthoritativeBarrierCallerGivesUp(t *testing.T) {
 		t.Fatalf("barrier timeout = %v, want the commit timeout", got)
 	}
 }
+
+// A leader that did not restart has its catch-up flag latched, but may not
+// have applied the old leader's last commits yet: a new leader before its
+// FSM reaches them (#2706 review probe B2). A fresh join of the ID among
+// them is not in its view, so its clamp would not move the fence, and the
+// attestation would discharge the new machine's deletes. One authoritative
+// round before the clamp applies them. Only an attestation waits for one.
+func TestAttestationOnALeaderBehindTheOldLeadersCommits(t *testing.T) {
+	const del = int64(10_000_000_000) + 1
+	minute := int64(time.Minute)
+	joinAt := del + minute
+	log := reusedIDLog(t, del, nil, nil, joinAt, reusedIDStep{})
+	behind := newPlacementFSM()
+	for i, s := range log[:len(log)-1] {
+		applyDenyLogAt(t, behind, uint64(i+1), s.cmd)
+	}
+	later := joinAt + 60*minute
+	c := &Cluster{nodeID: "s-1", fsm: behind}
+	if !c.PlacementViewCaughtUp() {
+		t.Fatal("the leader's flag is not latched: this is the restarted case")
+	}
+	// The window: the latched flag lets the attestation through, unclamped.
+	if _, cmd, err := c.stampProposal(mustEncode(t, attestX(later)), attestX(later), "s-2", true); err != nil || cmd.StorageRetirement.AttestedUnixNano != later {
+		t.Fatalf("the stamp without a round: %v, fence %d; want it unclamped at %d (the view is not behind)", err, cmd.StorageRetirement.AttestedUnixNano, later)
+	}
+
+	// The round applies what the old leader committed: the join.
+	var rounds atomic.Int64
+	c.barrierHook = func(time.Duration) error {
+		if rounds.Add(1) == 1 {
+			applyDenyLogAt(t, behind, uint64(len(log)), log[len(log)-1].cmd)
+		}
+		return nil
+	}
+	ctx := context.Background()
+	if err := c.awaitRetirementView(ctx, attestX(later)); err != nil {
+		t.Fatal(err)
+	}
+	if _, cmd, err := c.stampProposal(mustEncode(t, attestX(later)), attestX(later), "s-2", true); err != nil || cmd.StorageRetirement.AttestedUnixNano != del {
+		t.Fatalf("the stamp after the round: %v, fence %d; want the delete's %d", err, cmd.StorageRetirement.AttestedUnixNano, del)
+	}
+	if r := c.retirementCommand("wkr-x", "op", "", time.Unix(0, later)).StorageRetirement; r.AttestedUnixNano != del {
+		t.Fatalf("the serving fence after the round %d, want %d", r.AttestedUnixNano, del)
+	}
+	for _, cmd := range []command{{Op: opRevokeNodeStorage, NodeID: "wkr-x"}, owesX(1, 3, later)} {
+		if err := c.awaitRetirementView(ctx, cmd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := rounds.Load(); got != 1 {
+		t.Fatalf("%d rounds, want 1: only the attestation waits", got)
+	}
+}
+
+// The round runs on the leader before it stamps an attestation, on its own
+// call (applyCommand) and on a forwarded one (ApplyEncoded). A round that
+// fails takes no attestation: the operator gets ErrNotCaughtUp, a 503 to
+// retry, or ErrNotLeader, so the sender finds the new leader. A revoke
+// runs no round.
+func TestLeaderRunsARoundBeforeItStampsAnAttestation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	c, cleanup := newTestCluster(t, "srv-retire-round", true, nil)
+	defer cleanup()
+	waitForLeader(t, c, 10*time.Second)
+	ctx := context.Background()
+	fromPeer := ContextWithApplyPeer(ctx, c.nodeID, nil)
+	forwarded := func(t *testing.T, cmd command) error {
+		t.Helper()
+		return c.ApplyEncoded(fromPeer, mustEncode(t, cmd))
+	}
+	attest := func(t *testing.T, path string) error {
+		t.Helper()
+		if path == "own" {
+			return c.RetireNodeStorage(ctx, "node-gone", "operator", "disk destroyed", time.Now())
+		}
+		return forwarded(t, c.retirementCommand("node-gone", "operator", "disk destroyed", time.Now()))
+	}
+	var rounds atomic.Int64
+	for _, path := range []string{"own", "forwarded"} {
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				round error
+				want  error
+			}{
+				{name: "a round that fails", round: errors.New("barrier down"), want: ErrNotCaughtUp},
+				{name: "a leader that lost its term", round: ErrNotLeader, want: ErrNotLeader},
+			} {
+				c.barrierHook = func(time.Duration) error { rounds.Add(1); return tc.round }
+				before := rounds.Load()
+				err := attest(t, path)
+				if !errors.Is(err, tc.want) || (tc.want == ErrNotLeader && errors.Is(err, ErrNotCaughtUp)) {
+					t.Fatalf("%s: %v, want %v", tc.name, err, tc.want)
+				}
+				if got := rounds.Load() - before; got != 1 {
+					t.Fatalf("%s: %d rounds, want 1", tc.name, got)
+				}
+				if recs := c.fsm.nodeStorageRetirementsSnapshot(); len(recs) != 0 {
+					t.Fatalf("%s: recorded %+v", tc.name, recs)
+				}
+			}
+
+			c.barrierHook = func(timeout time.Duration) error {
+				rounds.Add(1)
+				return c.verifyLeaderAndBarrier(timeout)
+			}
+			before := rounds.Load()
+			if err := attest(t, path); err != nil {
+				t.Fatalf("with a round that passes: %v", err)
+			}
+			if got := rounds.Load() - before; got != 1 {
+				t.Fatalf("%d rounds for the attestation, want 1", got)
+			}
+			if recs := c.fsm.nodeStorageRetirementsSnapshot(); len(recs) != 1 || recs[0].NodeID != "node-gone" {
+				t.Fatalf("recorded %+v, want node-gone's", recs)
+			}
+			before = rounds.Load()
+			revoke := command{Op: opRevokeNodeStorage, NodeID: "node-gone"}
+			var err error
+			if path == "own" {
+				err = c.RevokeNodeStorageRetirement(ctx, "node-gone")
+			} else {
+				err = forwarded(t, revoke)
+			}
+			if err != nil {
+				t.Fatalf("revoke: %v", err)
+			}
+			if got := rounds.Load() - before; got != 0 {
+				t.Fatalf("the revoke ran %d rounds, want none", got)
+			}
+			if recs := c.fsm.nodeStorageRetirementsSnapshot(); len(recs) != 0 {
+				t.Fatalf("after the revoke: %+v", recs)
+			}
+		})
+	}
+	c.barrierHook = nil
+}
+
+// The round must come before the stamp, on both call sites, through the
+// real raft apply (#2714 review, PROBE-ORDER). The leader's FSM is behind
+// a fresh join of the ID; its round applies the join, as a Barrier applies
+// the last leader's commits. Only a stamp after the round sees the join,
+// so only then is the recorded fence the delete's. A stamp before the
+// round records the operator's later time, and the attestation would
+// discharge the new machine's deletes. Each path has its own cluster, so
+// no round outlives the hook it reads.
+func TestAttestationFenceIsTheDeletesOnBothPaths(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	for _, path := range []string{"own", "forwarded"} {
+		t.Run(path, func(t *testing.T) {
+			c, cleanup := newTestCluster(t, "srv-retire-order-"+path, true, nil)
+			defer cleanup()
+			waitForLeader(t, c, 10*time.Second)
+			const del = int64(10_000_000_000) + 1
+			minute := int64(time.Minute)
+			joinAt := del + minute
+			later := joinAt + 60*minute
+			log := reusedIDLog(t, del, nil, nil, joinAt, reusedIDStep{})
+			// Far above raft's own indexes, so the applied history keeps
+			// its order.
+			const base = 1_000_000
+			for i, s := range log[:len(log)-1] {
+				applyDenyLogAt(t, c.fsm, uint64(base+i), s.cmd)
+			}
+			var rounds atomic.Int64
+			c.barrierHook = func(timeout time.Duration) error {
+				if rounds.Add(1) == 1 {
+					applyDenyLogAt(t, c.fsm, uint64(base+len(log)-1), log[len(log)-1].cmd)
+				}
+				return c.verifyLeaderAndBarrier(timeout)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var err error
+			if path == "own" {
+				err = c.RetireNodeStorage(ctx, "wkr-x", "operator", "disk destroyed", time.Unix(0, later))
+			} else {
+				err = c.ApplyEncoded(ContextWithApplyPeer(ctx, c.nodeID, nil), mustEncode(t, attestX(later)))
+			}
+			if err != nil {
+				t.Fatalf("attest: %v", err)
+			}
+			if got := rounds.Load(); got != 1 {
+				t.Fatalf("%d rounds, want 1", got)
+			}
+			var fence int64 = -1
+			for _, r := range c.fsm.nodeStorageRetirementsSnapshot() {
+				if r.NodeID == "wkr-x" {
+					fence = r.AttestedUnixNano
+				}
+			}
+			if fence != del {
+				t.Fatalf("the recorded fence is %d, want the delete's %d (the operator's time was %d): the stamp ran before the round", fence, del, later)
+			}
+		})
+	}
+}

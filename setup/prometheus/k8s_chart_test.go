@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,6 +50,7 @@ var k8sAlerts = map[string]string{
 	"AerolVMServerMaintenanceTooLong":        "warning",
 	"AerolVMCRDsBehind":                      "warning",
 	"AerolVMCellHasNoOperator":               "critical",
+	"AerolVMCellLimitsBehind":                "warning",
 	"AerolVMHeadroomLow":                     "warning",
 	"AerolVMCreatesRefusedNoRoom":            "critical",
 	"AerolVMWorkerDiskHigh":                  "warning",
@@ -91,6 +93,7 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdAuditWasmWorkerQuarantined":    true,
 	"SandboxdAuditFsyncSlow":                true,
 	"SandboxdAuditMoveHandoffUnpinned":      true,
+	"SandboxdAuditMoveImportUnwitnessed":    true,
 	"SandboxdDataRingRewrapNeeded":          true,
 	"SandboxdDataRingCopyRefused":           true,
 	"SandboxdKeyRevoked":                    true,
@@ -167,6 +170,7 @@ var operatorMetrics = []string{
 	"aerolvm_enrollment_credential_expires_seconds",
 	"aerolvm_enrollment_credential_created_seconds",
 	"aerolvm_operator_rollout_retries",
+	"aerolvm_operator_cell_limits_generation",
 	"aerolvm_operator_backup_last_success_timestamp_seconds",
 	"aerolvm_operator_backup_since_timestamp_seconds",
 	"aerolvm_operator_backup_last_run_failed",
@@ -209,6 +213,39 @@ type k8sRuleFile struct {
 
 func chartRulesPath(root string) string {
 	return filepath.Join(root, "charts", "aerolvm", "monitoring", "rules.yaml")
+}
+
+// chartRuleGroups is the PrometheusRule's spec.groups the chart should
+// render from rules.yaml: each group as {name, rules}, less the disabled
+// alerts, and less the edge group unless edge is on. A group left with no
+// rules is not rendered.
+func chartRuleGroups(t *testing.T, root string, edge bool, disabled ...string) []any {
+	t.Helper()
+	raw, err := os.ReadFile(chartRulesPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file map[string]any
+	if err := yaml.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	var want []any
+	for _, g := range file["groups"].([]any) {
+		group := g.(map[string]any)
+		if group["name"] == "aerolvm.kubernetes.edge" && !edge {
+			continue
+		}
+		var kept []any
+		for _, r := range group["rules"].([]any) {
+			if alert, _ := r.(map[string]any)["alert"].(string); alert == "" || !slices.Contains(disabled, alert) {
+				kept = append(kept, r)
+			}
+		}
+		if len(kept) > 0 {
+			want = append(want, map[string]any{"name": group["name"], "rules": kept})
+		}
+	}
+	return want
 }
 
 func loadChartRules(t *testing.T, root string) k8sRuleFile {
@@ -594,10 +631,18 @@ func TestKubernetesChartRulesPromtool(t *testing.T) {
 // renderChart runs helm template on the chart with the given --set values.
 func renderChart(t *testing.T, root, helm string, sets ...string) ([]map[string]any, error) {
 	t.Helper()
-	args := []string{"template", "t", filepath.Join(root, "charts", "aerolvm"), "--namespace", "aerolvm"}
+	var args []string
 	for _, s := range sets {
 		args = append(args, "--set", s)
 	}
+	return renderChartArgs(t, root, helm, args...)
+}
+
+// renderChartArgs runs helm template on the chart with the given flags,
+// such as -f for a values file.
+func renderChartArgs(t *testing.T, root, helm string, flags ...string) ([]map[string]any, error) {
+	t.Helper()
+	args := append([]string{"template", "t", filepath.Join(root, "charts", "aerolvm"), "--namespace", "aerolvm"}, flags...)
 	out, err := runTool(t, root, helm, args...)
 	if err != nil {
 		return nil, err
@@ -738,32 +783,25 @@ func TestKubernetesChartRendersMonitoring(t *testing.T) {
 	if len(rulesDocs) != 1 {
 		t.Fatalf("rendered %d PrometheusRules, want 1", len(rulesDocs))
 	}
-	raw, err := os.ReadFile(chartRulesPath(root))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var file map[string]any
-	if err := yaml.Unmarshal(raw, &file); err != nil {
-		t.Fatal(err)
-	}
-	var want []any
-	for _, g := range file["groups"].([]any) {
-		group := g.(map[string]any)
-		if group["name"] == "aerolvm.kubernetes.edge" {
-			// Only with edge.enabled: TestKubernetesChartRendersEdgeAlerts.
-			continue
-		}
-		var kept []any
-		for _, r := range group["rules"].([]any) {
-			if r.(map[string]any)["alert"] != "AerolVMPodNotReady" {
-				kept = append(kept, r)
-			}
-		}
-		want = append(want, map[string]any{"name": group["name"], "rules": kept})
-	}
+	// Edge off: no edge group (TestKubernetesChartRendersEdgeAlerts).
+	want := chartRuleGroups(t, root, false, "AerolVMPodNotReady")
 	got := dig(rulesDocs[0], "spec", "groups")
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("the PrometheusRule's groups differ from charts/aerolvm/monitoring/rules.yaml less AerolVMPodNotReady and the edge group (edge off)")
+	}
+
+	// The bank preset: cluster mode, edge on, no alert turned off, so every
+	// group of the file renders as it is. pkg/daemon's render digests leave
+	// the groups out (maskRuleGroups), so this is where they are checked
+	// for that install.
+	bank, err := renderChartArgs(t, root, helm, "-f", filepath.Join(root, "charts", "aerolvm", "values-bank-eks.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rules := docsOfKind(bank, "PrometheusRule"); len(rules) != 1 {
+		t.Errorf("the bank preset rendered %d PrometheusRules, want 1", len(rules))
+	} else if bankGot := dig(rules[0], "spec", "groups"); !reflect.DeepEqual(bankGot, chartRuleGroups(t, root, true)) {
+		t.Errorf("the bank preset's PrometheusRule groups differ from charts/aerolvm/monitoring/rules.yaml, every group and alert")
 	}
 
 	// The dashboards: one ConfigMap per file, holding it unchanged.

@@ -56,7 +56,8 @@ The operator's Kubernetes rights, all named in the chart's
   each server's disk); Events; leader election leases; its own
   `AerolCluster` and `AerolNode` objects. ConfigMaps: read and create, and
   update only its own, by name (`<cluster>-ca-pins`, `<cluster>-orchestrator`,
-  `<cluster>-edge-report`, and in pod mode `<cluster>-worker-ca`).
+  `<cluster>-edge-report`, `<cluster>-cell-limits`, and in pod mode
+  `<cluster>-worker-ca`).
 - **In the worker namespace, only what it makes there:** worker pods (no
   update), their Secrets, the workers' Service (create and update), the data
   ring rewrap Job, and read-only access to its `AerolCluster` and

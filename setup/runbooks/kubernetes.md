@@ -599,6 +599,47 @@ gets no upgrade and no certificate renewal. The alert's `reason` says why:
   name is there but is not that release's, delete it, then install the
   cell. The operator runs the cell within 10 seconds.
 
+## AerolVMCellLimitsBehind
+
+*A trial cell.*
+
+**What it means.** For 10 minutes, a server has run older caps than the
+operator wrote into the cell's limits file, or than another server of the
+cell runs (that part fires even while the operator is down). A server
+reads the file again within a minute or two of a change (see
+[Change a trial's caps](#change-a-trials-caps)). So the server that is
+behind did not get the file, or cannot use it. Until it does, the cell
+may take more sandboxes or workers than the trial allows, or fewer.
+
+**Check.**
+
+- The server's log. It names the file and why it cannot use it, on each
+  change: `kubectl logs <cluster>-server-0 -n <namespace> -c agent | grep "cell limits file"`.
+- The file the operator wrote:
+  `kubectl get configmap <cluster>-cell-limits -n <namespace> -o jsonpath='{.data.limits\.json}'`.
+- The caps the server runs, and their generation, on its metrics:
+  `aerolvm_cluster_cell_max_sandboxes`, `aerolvm_cluster_cell_max_workers`
+  and `aerolvm_cluster_cell_limits_generation`. Generation 0: the server
+  is set to read a file and finds none, so it runs the caps it started
+  with.
+
+**Fix.**
+
+- The operator cannot write the file: the `AerolCluster`'s
+  `CellLimitsInSync` condition says `FileNotWritten`, and its message
+  says why. See
+  [Change a trial's caps](#change-a-trials-caps).
+- The file is wrong (the log says so): something other than the operator
+  wrote it. At each pass the operator writes the file again when it does
+  not hold the spec's caps. If it stays wrong, the operator is not
+  running the cell: check its log, and
+  [AerolVMCellHasNoOperator](#aerolvmcellhasnooperator).
+- The server finds no file: check that the pod mounts the
+  `cell-limits` volume, and that kubelet is healthy on its Kubernetes
+  node. Deleting the server pod makes it again with the file; on a trial,
+  new sandboxes get `503` for a few seconds, or longer if the pod moves
+  to another node (its disk must detach and attach there first).
+
 ## AerolVMHeadroomLow
 
 **What it means.** In one zone (or the whole install, when pods carry no
@@ -1961,6 +2002,19 @@ runbook: [Handoffs not pinned](secrets-and-audit.md#handoffs-not-pinned-sandboxd
 **Check.** Find the pod as above. Its log line `a moving sandbox's audit
 handoff was not pinned` names each sandbox and the reason.
 
+## SandboxdAuditMoveImportUnwitnessed
+
+**What it means.** A worker pod took in moved sandboxes with their audit
+records, and its witness stored no head on the record right before some
+of them. The moves went on. Once retention cuts the moves' oldest
+records, a verifier reports them as not proven. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[Imports without a witnessed head](secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed).
+
+**Check.** Find the pod as above. Its log line `no witnessed head names
+the record before them` names each sandbox and the reason.
+
 ## SandboxdDataRingRewrapNeeded
 
 **What it means.** A gateway or worker of a remote cell starts its data
@@ -2836,10 +2890,14 @@ cell):
 
 1. The operator makes servers 1 and 2, with the new size. They join
    server 0.
-2. Server 0 still runs with the trial's caps and size. Once servers 1
-   and 2 serve and vote, the operator hands Raft leadership to one of
-   them. Then it restarts server 0 without the caps. Its pod is made
-   again from its own disk, with the new size.
+2. Server 0 still runs with the trial's size. Its caps come off sooner.
+   The operator writes caps of 0 (no cap) into the cell's limits file,
+   and a server of v0.8.1 or later reads the file again within a minute
+   or two. An older server keeps the trial's caps until its restart.
+   Once servers 1 and 2 serve and vote, the operator hands Raft
+   leadership to one of them. Then it restarts server 0 for the trial
+   switch, which restarts a server of any version. Its pod is made again
+   from its own disk, without the caps and with the new size.
 3. While this runs, the `AerolCluster` shows the condition
    `CellLimitsInSync` as `False`: `Waiting`, then `Rolling`. When server
    0 is back, the condition goes away. A paid cell has none.
@@ -2884,10 +2942,12 @@ cluster:
 ```
 
 Where these numbers come from: one idle trial cell (one control-only
-server, caps 50 and 2, no workers), sampled every 10 seconds for 30
-minutes by `integration-tests/byoc-lab/trial-idle.sh`. The run was on
-2026-12-30, with sandboxd and the operator built from main at
-`5c71abdb6`. It took 132 samples. **[measured on kind, arm64]**
+server, caps 50 and 2, no workers), sampled for 30 minutes by
+`integration-tests/byoc-lab/trial-idle.sh`, with 10 seconds between
+samples. Each read takes a few seconds too, so the run took 132 samples,
+about 13.6 seconds apart. The run was on 2026-12-30, with sandboxd and
+the operator built from main at `5c71abdb6`. **[measured on kind,
+arm64]**
 
 | What | Measured |
 |---|---|
@@ -2906,10 +2966,17 @@ p50, and 95 in 100 were at or under the p95.
 - **Memory:** 256Mi, for both the request and the limit. That is the
   peak times 1.3 (25 MiB), raised to a floor of 64Mi, then four times
   that, for a trial in use. The request is equal to the limit on
-  purpose. When a machine runs short of memory, Kubernetes evicts first
-  the pods that use more than they request, and the kernel is quicker
-  to kill a pod that requests little. A small request would make the
-  trial's only server the first to go.
+  purpose. When a machine runs short of memory, the kubelet evicts first
+  the pods that use more than they request. This pod never can, so it
+  is not evicted first.
+  That guards against the kubelet's eviction only. If the machine runs
+  out of memory before the kubelet acts, the kernel's OOM killer picks a
+  process to kill. The pod is Burstable (its CPU request is under its
+  limit), so its rank there comes from its memory request alone, and
+  256Mi is small. On a 16 GiB node its `oom_score_adj` is about 984 of
+  1000, so the kernel may kill this server early. A Guaranteed pod (CPU
+  request equal to its limit too) would rank last, but it would hold a
+  whole CPU for each trial. This size does not do that.
 - **The run measured an idle server only.** It leaves out:
   - a trial in use, with workers joined and sandboxes running. Nobody
     has measured that yet.
@@ -2933,10 +3000,13 @@ p50, and 95 in 100 were at or under the p95.
   a trial in use was not measured, so this names no smaller size.
 
 A new size reaches a running server only when the operator makes its
-pod again: at an upgrade, or after you delete the pod. Changing the size
-restarts nothing by itself, and a restart of the server's container
-keeps the old size. To give a running trial its new size now, delete
-the server's pod:
+pod again: after you delete the pod, or at the restart for the trial
+switch ([Trial to paid](#trial-to-paid)). Changing the size restarts
+nothing by itself. An upgrade changes the server's image in place and
+keeps the old size, and so does a restart of the server's container. A
+change of the caps restarts nothing on a server of v0.8.1 or later
+([Change a trial's caps](#change-a-trials-caps)). To give a running
+trial its new size now, delete the server's pod:
 
 ```
 kubectl delete pod <cluster>-server-0 -n <namespace>
@@ -2944,7 +3014,8 @@ kubectl delete pod <cluster>-server-0 -n <namespace>
 
 The operator makes the pod again, from the server's own disk, with the
 new size. This is a short outage: new sandboxes get `503` for a few
-seconds, and running sandboxes keep running.
+seconds, or longer if the pod moves to another node (its disk must
+detach and attach there first). Running sandboxes keep running.
 
 When the trial becomes paid, give the servers a paid size in the same
 update that removes `trial` ([Trial to paid](#trial-to-paid)).
@@ -2952,18 +3023,49 @@ update that removes `trial` ([Trial to paid](#trial-to-paid)).
 ### Change a trial's caps
 
 Edit `maxSandboxes` or `maxWorkers` under
-`spec.orchestrator.controlOnly.trial`. A server reads its caps only when
-it starts. So the operator restarts the trial's one server with the new
-caps. **New sandboxes get `503` for a few seconds while it restarts.**
-One server survives nothing, and this is the cost. Running sandboxes
-keep running. The `AerolCluster` gets a `CellLimitsRestart` Warning event
-that says so. An upgrade of a trial restarts its server the same way.
+`spec.orchestrator.controlOnly.trial`. Nothing restarts. The operator
+writes the new caps into the cell's limits file, the ConfigMap
+`<cluster>-cell-limits` (key `limits.json`). Each server mounts it and
+reads it again when it changes. kubelet passes a change on within a
+minute or two, so for that long the servers may still run the old caps.
+A trial sells a number, not a hard safety limit, so that is fine.
 
 At a cap, the cell refuses a new sandbox with `429 cell_sandbox_limit`,
 and a new worker's join with `403 worker_limit`. Every sandbox the cell
-has placed counts, stopped ones too.
+has placed counts, stopped ones too. A lower cap refuses new sandboxes
+and joins only: nothing running stops. A cap turned on where there was
+none does not count creates already past the leader's check, so the cell
+can end a few over.
 
-The restart waits, with `CellLimitsInSync` `False` and reason `Waiting`,
+To see what a server runs, read its metrics:
+`aerolvm_cluster_cell_max_sandboxes`, `aerolvm_cluster_cell_max_workers`
+and `aerolvm_cluster_cell_limits_generation` (the AerolCluster generation
+the file was written at). A server still on older caps 10 minutes after
+a change raises [AerolVMCellLimitsBehind](#aerolvmcelllimitsbehind). A
+file it cannot use (it does not parse, or a cap is out of bounds) leaves
+the caps it had: it never falls back to no cap.
+
+A server also has the caps in its settings (`SB_CLUSTER_MAX_SANDBOXES`
+and `SB_CLUSTER_MAX_WORKERS`). It runs them until it reads the file. If
+the file goes away later, the server keeps the caps of the last file it
+read: its settings are the caps its pod was made with, and may be older.
+A pod made again starts with the settings of that moment.
+
+A trial made a paid cell keeps the ConfigMap, with caps of 0 (no cap),
+until the cell is deleted. Its servers restart for the trial switch (see
+below), and their new pods do not mount the file.
+
+**Servers from before v0.8.1** read their caps only when they start.
+For them the operator restarts the trial's one server with the new caps.
+**New sandboxes get `503` for a few seconds while it restarts.** Running
+sandboxes keep running. The `AerolCluster` gets a `CellLimitsRestart`
+Warning event that says so. An upgrade swaps a pod's image and nothing
+else, so a server upgraded to v0.8.1 or later reads the file only once
+its pod is made again: the next change of the caps restarts it one last
+time. A change of `SB_CLUSTER_TRIAL` (trial on or off) restarts a server
+of any version the same way.
+
+That restart waits, with `CellLimitsInSync` `False` and reason `Waiting`,
 while any of these is true. The condition's message says which.
 
 - An upgrade's rollout runs, or the cell does not yet run `spec.version`.
@@ -2977,6 +3079,18 @@ operator does not restart it again. Look at the pod's `SB_CLUSTER_`
 settings with `kubectl get pod <cluster>-server-0 -o yaml`. Fix what
 sets them, then delete the pod. The operator makes it again with the
 spec's caps.
+
+Reason `FileNotWritten`, with a `CellLimitsFileNotWritten` Warning
+event: the operator cannot write the ConfigMap `<cluster>-cell-limits`.
+The servers keep the caps they have. The message gives the API's error.
+Check the operator's rights on ConfigMaps in the cell's namespace, a
+resource quota, and admission webhooks. If a ConfigMap of that name is
+there without the cell's labels, the operator does not see it, and the
+message says so: delete it, and the operator writes it again. While the
+write fails, the operator's metric holds the generation it wants, so
+[AerolVMCellLimitsBehind](#aerolvmcelllimitsbehind) fires after 10
+minutes. A restart that is under way keeps its own reason, `Waiting` or
+`Stuck`.
 
 ### Change the link, edge or fleet settings
 

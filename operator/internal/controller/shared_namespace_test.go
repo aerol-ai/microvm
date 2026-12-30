@@ -292,7 +292,9 @@ func TestSharedOperatorRunsNoCellWithoutSecretAccess(t *testing.T) {
 	var writes []string
 	r.Client = SecretsByNamespace(writeCounter{Client: cl, writes: &writes}, cl, secrets)
 	res, got := reconcileIn(t, r, ns)
-	if len(writes) != 0 || res.RequeueAfter != noSecretAccessRetry || got.Status.Phase != "" {
+	// A minute, as the runbook says: not the constant, so a change of it
+	// shows here (#2670 review r3, O3).
+	if len(writes) != 0 || res.RequeueAfter != time.Minute || got.Status.Phase != "" {
 		t.Fatalf("writes %v, result %+v, phase %q: want none, and a minute's requeue", writes, res, got.Status.Phase)
 	}
 	if s := seriesOf(withoutOperator(t), ns); s[ns+"/prod "+ReasonNoSecretAccess] != 1 || len(s) != 1 {

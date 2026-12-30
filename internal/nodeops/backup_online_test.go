@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -69,7 +70,7 @@ func TestBackupOnlineTakesTheRaftCopy(t *testing.T) {
 	if !strings.HasPrefix(gotDir, filepath.Dir(res.Output)+string(filepath.Separator)+".sandboxd-backup-") {
 		t.Fatalf("the copy was asked for in %s, not the backup's own temporary folder", gotDir)
 	}
-	if res.Raft != (RaftSnapshotInfo{Index: 41, Term: 7}) {
+	if res.Raft.Index != 41 || res.Raft.Term != 7 || res.Raft.RecoveryMissing != 0 || res.Raft.Summary != nil {
 		t.Fatalf("result %+v", res.Raft)
 	}
 	files, _ := readArchive(t, res.Output)
@@ -314,5 +315,41 @@ func TestBackupOnlineChecksTheRoom(t *testing.T) {
 	o.freeSpace = func(string) (uint64, error) { return need, nil }
 	if _, err := Backup(context.Background(), o); err != nil || !copied || !exists(out) {
 		t.Fatalf("a backup that fits: %v", err)
+	}
+}
+
+// The Raft copy's state summary goes into MANIFEST.txt line for line,
+// after the copy's own lines. A line that is not state.<key>=<value>
+// would corrupt the manifest: the backup fails and writes nothing.
+func TestBackupOnlineWritesTheStateSummary(t *testing.T) {
+	summary := []string{"state.action_log_head=", "state.raft_index=41", "state.records.Rows=2"}
+	n := newNode(t, "SB_NODE_ID=node-a\n")
+	makeDB(t, filepath.Join(n.lib, "state.db"), "a")
+	res := n.backup(t, BackupOptions{Host: &fakeHost{active: true}, Out: io.Discard, RaftSnapshot: func(ctx context.Context, dir string) (RaftSnapshotInfo, error) {
+		info, err := onlineRaftCopy(ctx, dir)
+		info.Summary = summary
+		return info, err
+	}})
+	files, _ := readArchive(t, res.Output)
+	if want := "raft_recovery_missing=0\n" + strings.Join(summary, "\n") + "\n"; !strings.Contains(files[manifestName], want) {
+		t.Errorf("manifest lacks %q:\n%s", want, files[manifestName])
+	}
+
+	for _, bad := range []string{"raft_index=41", "state.raft_index", "state.a=1\nstate.b=2", "other.state.x=1"} {
+		t.Run(bad, func(t *testing.T) {
+			out := filepath.Join(n.dir, "bad", "b.tgz")
+			o := BackupOptions{ConfigDir: n.etc, Output: out, Host: &fakeHost{active: true}, Out: io.Discard,
+				RaftSnapshot: func(ctx context.Context, dir string) (RaftSnapshotInfo, error) {
+					info, err := onlineRaftCopy(ctx, dir)
+					info.Summary = []string{"state.ok=1", bad}
+					return info, err
+				}}
+			if _, err := Backup(context.Background(), o); err == nil || !strings.Contains(err.Error(), "is not a state.<key>=<value> line") {
+				t.Fatalf("err = %v", err)
+			}
+			if exists(out) {
+				t.Fatal("the backup wrote an archive")
+			}
+		})
 	}
 }
