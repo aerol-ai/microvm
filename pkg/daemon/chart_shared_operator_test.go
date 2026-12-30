@@ -355,9 +355,9 @@ func TestChartHostedTrialCell(t *testing.T) {
 		t.Fatal(err)
 	}
 	docs = chartDocs(t, own)
-	for _, o := range []string{"Deployment/t-operator", "ClusterRole/t-operator-aerolvm-system", "ClusterRoleBinding/t-operator-aerolvm-system",
-		"Role/t-operator-api-server-aerolvm-system", "RoleBinding/t-operator-api-server-aerolvm-system",
-		"ValidatingWebhookConfiguration/t-operator-cluster-names-aerolvm-system", "NetworkPolicy/t-operator-ingress"} {
+	for _, o := range []string{"Deployment/t-operator", "ClusterRole/t-operator.aerolvm-system", "ClusterRoleBinding/t-operator.aerolvm-system",
+		"Role/t-operator-api-server.aerolvm-system", "RoleBinding/t-operator-api-server.aerolvm-system",
+		"ValidatingWebhookConfiguration/t-operator-cluster-names.aerolvm-system", "NetworkPolicy/t-operator-ingress"} {
 		if !slices.Contains(objectNames(docs), o) {
 			t.Errorf("the cell with its own operator does not render %s: %v", o, objectNames(docs))
 		}
@@ -375,7 +375,7 @@ func TestChartHostedTrialCell(t *testing.T) {
 	}
 	// Its workers are remote: no Karpenter NodeClaims to retire here
 	// (#2670 review, P3-1).
-	if rules := chartObject(docs, "ClusterRole", "t-operator-aerolvm-system")["rules"].([]any); slices.ContainsFunc(rules, func(r any) bool {
+	if rules := chartObject(docs, "ClusterRole", "t-operator.aerolvm-system")["rules"].([]any); slices.ContainsFunc(rules, func(r any) bool {
 		return slices.Contains(r.(map[string]any)["resources"].([]any), any("nodeclaims"))
 	}) {
 		t.Error("the handed-off cell's operator may delete NodeClaims")

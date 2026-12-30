@@ -921,8 +921,9 @@ webhooks. The script that makes the namespace sets it. */ -}}
 {{- /* hostedCell: a cell of a Kubernetes cluster that a shared operator
 serves (cluster.operator.sharedNamespace set). The shared operator runs it
 (enabled false), or, after trial to paid, an operator of its own. Such
-cells may be releases of one name, so nothing a cell renders may be
-outside its namespace under a name another cell would use.
+cells may be releases of one name, or of names that run into each
+other's namespaces, so nothing a cell renders outside its namespace may
+take a name another cell would use (outsideName).
 It is control-only: its workers are in the customer's cell, so it has no
 worker namespace here. */ -}}
 {{- define "aerolvm.hostedCell" -}}
@@ -931,11 +932,16 @@ worker namespace here. */ -}}
 
 {{- /* outsideName: the name of an object outside the release namespace
 (cluster-scoped, or in default), from (list $ name). A hosted cell adds
-its namespace, which is unique; any other install keeps name. */ -}}
+its namespace after a dot; any other install keeps name. A namespace has
+no dot, so the last dot splits the two parts, and no two cells get one
+name. A dash would not: release x in namespace y-operator-z and release
+x-operator-y in namespace z would both give x-operator-y-operator-z. Every
+object that takes this name (RBAC objects and a
+ValidatingWebhookConfiguration) allows a dot in it. */ -}}
 {{- define "aerolvm.outsideName" -}}
 {{- $root := index . 0 -}}
 {{- if include "aerolvm.hostedCell" $root -}}
-{{- printf "%s-%s" (index . 1) $root.Release.Namespace -}}
+{{- printf "%s.%s" (index . 1) $root.Release.Namespace -}}
 {{- else -}}
 {{- index . 1 -}}
 {{- end -}}
