@@ -496,12 +496,12 @@ func (r *ClusterReconciler) syncWorkerCA(ctx context.Context, c *v1.AerolCluster
 // deleted by hand) and deletes those of workers that are gone. The node
 // controller makes a worker's before its pod; this pass is the repair.
 func (r *ClusterReconciler) syncGatewayPolicies(ctx context.Context, c *v1.AerolCluster, nodes []v1.AerolNode) error {
-	if !r.GatewayPolicies || r.Templates == "" {
+	if !r.GatewayPolicies {
 		return nil
 	}
-	var tcm corev1.ConfigMap
-	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: r.Templates}, &tcm); err != nil {
-		return client.IgnoreNotFound(err)
+	tcm, _, err := r.podTemplates(ctx, c.Namespace)
+	if err != nil || tcm == nil {
+		return ignoreNoTemplates(err)
 	}
 	tpl, err := ParsePodTemplate(tcm.Data[TemplateWorker])
 	if err != nil || !PodModeWorker(&tpl.Spec) {

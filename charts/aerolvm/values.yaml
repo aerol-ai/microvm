@@ -1367,17 +1367,15 @@ cluster:
     # nothing secret in those kinds there (a pod's env, a ConfigMap), or
     # use a Kubernetes cluster that holds only trial cells. This release
     # installs the operator alone, with no cell. Install each trial cell
-    # with enabled false, as release cellRelease, in a namespace of its own
-    # that has the RoleBinding, the label
-    # pod-security.kubernetes.io/enforce=restricted and, last,
+    # with enabled false, in a namespace of its own that has the
+    # RoleBinding, the labels pod-security.kubernetes.io/enforce=restricted
+    # and aerolvm.io/trial-release=<the cell's release name>, and, last,
     # aerolvm.io/trial-cell=true: the operator runs a cell only there, and
-    # its webhook and the policy match that label.
+    # its webhook and the policy match that label. The operator reads the
+    # cell's pod templates as <release>-pod-templates there, and its pods
+    # may run as default or <release>-node only. Never install a cell
+    # under this release's own name.
     scope: namespace
-    # scope cluster: the release name every trial cell is installed as,
-    # never this release's own. The operator reads a cell's pod templates
-    # as <cellRelease>-pod-templates in the cell's namespace, and its pods
-    # may run as default or <cellRelease>-node only.
-    cellRelease: trial
     # scope cluster: how many cells the operator works on at once, and how
     # often it looks at a cell again when nothing changed. Each wait is up
     # to a fifth longer, at random, so the cells do not all come round at

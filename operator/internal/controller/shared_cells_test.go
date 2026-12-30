@@ -134,7 +134,7 @@ func TestSharedOperatorLetsGoOfAHandedOffCell(t *testing.T) {
 	for _, c := range []*v1.AerolCluster{handedOffIn("handoff-a"), paid} {
 		t.Run(c.Namespace, func(t *testing.T) {
 			ctx := context.Background()
-			r, _, cl := sharedClusterRig(t, c)
+			r, _, cl := sharedClusterRig(t, c, templatesIn(t, c.Namespace))
 			var writes []string
 			r.Client = writeCounter{Client: cl, writes: &writes}
 			key := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
@@ -364,7 +364,7 @@ func TestSharedOperatorRefusesAGatewayInAnotherNamespace(t *testing.T) {
 		{name: "an operator of one cell", cell: withRef("tenant-e", "tenant-b")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, _, _ := sharedClusterRig(t, tc.cell)
+			r, _, _ := sharedClusterRig(t, tc.cell, templatesIn(t, tc.cell.Namespace))
 			r.TrialsOnly = tc.trialsOnly
 			var reads []string
 			r.Reader = recordingReader(t, &reads)
@@ -458,7 +458,7 @@ func TestSharedOperatorSwitchesARefusalsReason(t *testing.T) {
 	c.Spec.Gateways.GatewayRef = &v1.GatewayRef{Name: "edge", Namespace: "tenant-b"}
 	c.Generation = 1
 	trial, count := c.Spec.Orchestrator.ControlOnly.Trial, c.Spec.Servers.Count
-	r, _, cl := sharedClusterRig(t, c)
+	r, _, cl := sharedClusterRig(t, c, templatesIn(t, ns))
 	series := func() []string {
 		var out []string
 		for k := range withoutOperator(t) {
@@ -594,16 +594,16 @@ func TestClusterControllerTakesItsConcurrency(t *testing.T) {
 func TestSharedCacheSelectsWhatTheOperatorReads(t *testing.T) {
 	ctx := context.Background()
 	const ns = "cache-a"
-	r, _, cl := sharedClusterRig(t, trialIn(ns))
+	r, _, cl := sharedClusterRig(t, trialIn(ns), templatesIn(t, ns))
 	reconcileIn(t, r, ns)
 	reconcileIn(t, r, ns)
-	for _, o := range append([]client.Object{templatesIn(t, ns)}, apiServerObjects()...) {
+	for _, o := range apiServerObjects() {
 		if err := cl.Create(ctx, o); err != nil {
 			t.Fatal(err)
 		}
 	}
 	nr := &NodeReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: r.Recorder, API: newFakeAPI().factory,
-		TrialsOnly: true, Templates: "aerolvm-pod-templates", Now: time.Now, JoinURL: testJoinURL, JoinCA: func() ([]byte, error) { return testJoinCA, nil }}
+		TrialsOnly: true, Now: time.Now, JoinURL: testJoinURL, JoinCA: func() ([]byte, error) { return testJoinCA, nil }}
 	if _, err := nr.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "prod-server-0"}}); err != nil {
 		t.Fatal(err)
 	}

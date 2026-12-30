@@ -1485,12 +1485,9 @@ func (r *ClusterReconciler) syncEgressFloor(ctx context.Context, c *v1.AerolClus
 	if ns == "" {
 		ns = c.Namespace
 	}
-	if r.Templates == "" {
-		return nil
-	}
-	var cm corev1.ConfigMap
-	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: r.Templates}, &cm); err != nil {
-		return client.IgnoreNotFound(err)
+	cm, _, err := r.podTemplates(ctx, c.Namespace)
+	if err != nil || cm == nil {
+		return ignoreNoTemplates(err)
 	}
 	tpl, err := ParsePodTemplate(cm.Data[TemplateWorker])
 	if err != nil || !usesEgressRanges(&tpl.Spec) {

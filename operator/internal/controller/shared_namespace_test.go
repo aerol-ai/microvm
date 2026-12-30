@@ -43,7 +43,7 @@ import (
 func plainNamespace(ns, label string) *corev1.Namespace {
 	n := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}
 	if label != "" {
-		n.Labels = map[string]string{TrialCellLabel: label}
+		n.Labels = map[string]string{TrialCellLabel: label, TrialReleaseLabel: testRelease}
 	}
 	return n
 }
@@ -106,7 +106,7 @@ func TestSharedOperatorRunsNoCellOutsideATrialNamespace(t *testing.T) {
 				if err := cl.Get(ctx, types.NamespacedName{Name: ns}, &n); err != nil {
 					t.Fatal(err)
 				}
-				n.Labels = map[string]string{TrialCellLabel: "true"}
+				n.Labels = map[string]string{TrialCellLabel: "true", TrialReleaseLabel: testRelease}
 				if err := cl.Update(ctx, &n); err != nil {
 					t.Fatal(err)
 				}
@@ -300,7 +300,7 @@ func TestSharedOperatorRunsNoCellWithoutSecretAccess(t *testing.T) {
 	if s := seriesOf(withoutOperator(t), ns); s[ns+"/prod "+ReasonNoSecretAccess] != 1 || len(s) != 1 {
 		t.Fatalf("series %v, want %s alone", s, ReasonNoSecretAccess)
 	}
-	nr := &NodeReconciler{Client: r.Client, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), TrialsOnly: true, Templates: "aerolvm-pod-templates", Now: time.Now}
+	nr := &NodeReconciler{Client: r.Client, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), TrialsOnly: true, Now: time.Now}
 	nres, err := nr.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: srv.Name}})
 	if err != nil || nres.RequeueAfter != time.Minute || len(writes) != 0 {
 		t.Fatalf("node: %+v %v, writes %v", nres, err, writes)
@@ -316,7 +316,7 @@ func TestSharedOperatorRunsNoCellWithoutSecretAccess(t *testing.T) {
 	if err := cl.Get(ctx, types.NamespacedName{Name: ns}, &n); err != nil {
 		t.Fatal(err)
 	}
-	n.Labels = map[string]string{TrialCellLabel: "handed-off"}
+	n.Labels = map[string]string{TrialCellLabel: "handed-off", TrialReleaseLabel: testRelease}
 	if err := cl.Update(ctx, &n); err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +327,7 @@ func TestSharedOperatorRunsNoCellWithoutSecretAccess(t *testing.T) {
 	// Any other error reading the Secrets fails the pass, tried again.
 	api.failing[ns] = true
 	secrets.wait = 20 * time.Millisecond
-	n.Labels = map[string]string{TrialCellLabel: "true"}
+	n.Labels = map[string]string{TrialCellLabel: "true", TrialReleaseLabel: testRelease}
 	if err := cl.Update(ctx, &n); err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestNamespaceLabelWakesItsCells(t *testing.T) {
 		if err := cl.Get(ctx, types.NamespacedName{Name: ns}, &n); err != nil {
 			t.Fatal(err)
 		}
-		n.Labels = map[string]string{TrialCellLabel: v}
+		n.Labels = map[string]string{TrialCellLabel: v, TrialReleaseLabel: testRelease}
 		if err := cl.Update(ctx, &n); err != nil {
 			t.Fatal(err)
 		}

@@ -111,7 +111,7 @@ func TestSharedOperatorRefusesNonTrials(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const ns = "trial-a"
-			r, _, cl := sharedClusterRig(t, tc.cell(ns))
+			r, _, cl := sharedClusterRig(t, tc.cell(ns), templatesIn(t, ns))
 			r.TrialsOnly = tc.trialsOnly
 			res, c := reconcileIn(t, r, ns)
 			cond := meta.FindStatusCondition(c.Status.Conditions, CondRefused)
@@ -161,7 +161,7 @@ func TestSharedOperatorRefusesNonTrials(t *testing.T) {
 // operator's own.
 func TestSharedOperatorRunsEachCellInItsNamespace(t *testing.T) {
 	ctx := context.Background()
-	r, _, cl := sharedClusterRig(t, trialIn("trial-a"), trialIn("trial-b"))
+	r, _, cl := sharedClusterRig(t, trialIn("trial-a"), trialIn("trial-b"), templatesIn(t, "trial-a"), templatesIn(t, "trial-b"))
 	for _, ns := range []string{"trial-a", "trial-b"} {
 		reconcileIn(t, r, ns)
 		reconcileIn(t, r, ns)
@@ -173,27 +173,19 @@ func TestSharedOperatorRunsEachCellInItsNamespace(t *testing.T) {
 			t.Fatalf("%s's server owned by %+v", ns, n.OwnerReferences)
 		}
 	}
-	// The node controller, on the same objects: only trial-a has its pod
-	// templates yet.
-	for _, o := range append([]client.Object{templatesIn(t, "trial-a")}, apiServerObjects()...) {
+	// The node controller, on the same objects: trial-b's pod templates
+	// are gone, so it makes no pod there and writes nothing to its node
+	// (trial_release.go), and looks again in a minute.
+	for _, o := range apiServerObjects() {
 		if err := cl.Create(ctx, o); err != nil {
 			t.Fatal(err)
 		}
 	}
-	nr := &NodeReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), API: newFakeAPI().factory,
-		TrialsOnly: true, Templates: "aerolvm-pod-templates", Now: time.Now, JoinURL: testJoinURL, JoinCA: func() ([]byte, error) { return testJoinCA, nil }}
-	reconcileNode := func(ns string) *v1.AerolNode {
-		t.Helper()
-		key := types.NamespacedName{Namespace: ns, Name: "prod-server-0"}
-		if _, err := nr.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-			t.Fatalf("node %s: %v", key, err)
-		}
-		var n v1.AerolNode
-		if err := cl.Get(ctx, key, &n); err != nil {
-			t.Fatal(err)
-		}
-		return &n
+	if err := cl.Delete(ctx, templatesIn(t, "trial-b")); err != nil {
+		t.Fatal(err)
 	}
+	nr := &NodeReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), API: newFakeAPI().factory,
+		TrialsOnly: true, Now: time.Now, JoinURL: testJoinURL, JoinCA: func() ([]byte, error) { return testJoinCA, nil }}
 	podIn := func(ns string) *corev1.Pod {
 		var p corev1.Pod
 		if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: "prod-server-0"}, &p); err != nil {
@@ -201,12 +193,32 @@ func TestSharedOperatorRunsEachCellInItsNamespace(t *testing.T) {
 		}
 		return &p
 	}
+	reconcileNode := func(ns string) *v1.AerolNode {
+		t.Helper()
+		key := types.NamespacedName{Namespace: ns, Name: "prod-server-0"}
+		res, err := nr.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		if err != nil {
+			t.Fatalf("node %s: %v", key, err)
+		}
+		if ns == "trial-b" && podIn(ns) == nil && res.RequeueAfter != time.Minute {
+			t.Fatalf("node %s with no pod templates: %+v, want a look again in a minute", key, res)
+		}
+		var n v1.AerolNode
+		if err := cl.Get(ctx, key, &n); err != nil {
+			t.Fatal(err)
+		}
+		return &n
+	}
 	reconcileNode("trial-a")
 	if p := podIn("trial-a"); p == nil || len(p.OwnerReferences) != 1 || p.OwnerReferences[0].Name != "prod-server-0" {
 		t.Fatalf("trial-a's server pod = %+v", p)
 	}
-	if n := reconcileNode("trial-b"); n.Status.State != v1.StateFailed || !strings.Contains(n.Status.Reason, "pod templates") || podIn("trial-b") != nil {
-		t.Fatalf("trial-b with no pod templates of its own: %s %q, pod %v", n.Status.State, n.Status.Reason, podIn("trial-b") != nil)
+	var before v1.AerolNode
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: "trial-b", Name: "prod-server-0"}, &before); err != nil {
+		t.Fatal(err)
+	}
+	if n := reconcileNode("trial-b"); n.ResourceVersion != before.ResourceVersion || podIn("trial-b") != nil {
+		t.Fatalf("trial-b with no pod templates of its own: node written (%s %q), pod %v", n.Status.State, n.Status.Reason, podIn("trial-b") != nil)
 	}
 	if err := cl.Create(ctx, templatesIn(t, "trial-b")); err != nil {
 		t.Fatal(err)
@@ -295,6 +307,7 @@ func TestSharedJoinIssuer(t *testing.T) {
 		adminSecretIn("trial-a"), adminSecretIn("trial-b"), adminSecretIn("paid-c"), adminSecretIn("moving-d"),
 		serverIn("trial-a", "prod-server-0"), serverIn("trial-b", "prod-server-0"), serverIn("trial-b", "prod-server-1"), serverIn("paid-c", "prod-server-0"),
 		serverIn("moving-d", "prod-server-0"),
+		templatesIn(t, "trial-a"), templatesIn(t, "trial-b"), templatesIn(t, "paid-c"), templatesIn(t, "moving-d"),
 		joiningPod("prod-server-0", "trial-a", "m1"), joiningPod("prod-server-1", "trial-a", "m1"),
 		joiningPod("prod-server-0", "nobody", "m1"), joiningPod("prod-server-0", "paid-c", "m1"), joiningPod("prod-server-0", "moving-d", "m1"),
 		// A trial in a namespace without aerolvm.io/trial-cell=true.
@@ -432,7 +445,7 @@ func TestClusterReconcilerCellsAtOnce(t *testing.T) {
 	const cells = 8
 	var objs []client.Object
 	for i := range cells {
-		objs = append(objs, trialIn(fmt.Sprintf("trial-%d", i)))
+		objs = append(objs, trialIn(fmt.Sprintf("trial-%d", i)), templatesIn(t, fmt.Sprintf("trial-%d", i)))
 	}
 	r, _, cl := sharedClusterRig(t, objs...)
 	// Each cell's servers are a fake of their own, as each cell's are
@@ -517,7 +530,7 @@ func TestSharedOperatorRunsTwoReleases(t *testing.T) {
 		}
 	}
 	nr := &NodeReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(100), API: api.factory,
-		TrialsOnly: true, Templates: "aerolvm-pod-templates", Now: time.Now, JoinURL: testJoinURL, JoinCA: func() ([]byte, error) { return testJoinCA, nil }}
+		TrialsOnly: true, Now: time.Now, JoinURL: testJoinURL, JoinCA: func() ([]byte, error) { return testJoinCA, nil }}
 	for _, tc := range []struct{ ns, version, mark string }{{"trial-prev", "v0.8.0", "previous"}, {"trial-cur", "v0.8.1", "1"}} {
 		reconcileIn(t, r, tc.ns)
 		_, c := reconcileIn(t, r, tc.ns)

@@ -920,9 +920,9 @@ webhooks. The script that makes the namespace sets it. */ -}}
 
 {{- /* hostedCell: a cell of a Kubernetes cluster that a shared operator
 serves (cluster.operator.sharedNamespace set). The shared operator runs it
-(enabled false), or, after trial to paid, an operator of its own. Every
-such cell is a release of the same name (cellRelease), so nothing it
-renders may be outside its namespace under a name another cell would use.
+(enabled false), or, after trial to paid, an operator of its own. Such
+cells may be releases of one name, so nothing a cell renders may be
+outside its namespace under a name another cell would use.
 It is control-only: its workers are in the customer's cell, so it has no
 worker namespace here. */ -}}
 {{- define "aerolvm.hostedCell" -}}

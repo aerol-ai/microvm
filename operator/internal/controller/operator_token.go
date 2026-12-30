@@ -651,12 +651,9 @@ func podIsReady(p *corev1.Pod) bool {
 
 // serverTemplate is the chart's server template, if there is one to read.
 func (r *ClusterReconciler) serverTemplate(ctx context.Context, c *v1.AerolCluster) (corev1.PodTemplateSpec, bool, error) {
-	if r.Templates == "" {
-		return corev1.PodTemplateSpec{}, false, nil
-	}
-	var cm corev1.ConfigMap
-	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: r.Templates}, &cm); err != nil {
-		return corev1.PodTemplateSpec{}, false, client.IgnoreNotFound(err)
+	cm, _, err := r.podTemplates(ctx, c.Namespace)
+	if err != nil || cm == nil {
+		return corev1.PodTemplateSpec{}, false, ignoreNoTemplates(err)
 	}
 	tpl, err := ParsePodTemplate(cm.Data[TemplateServer])
 	if err != nil {

@@ -166,15 +166,17 @@ func (r *ClusterReconciler) startRewrap(ctx context.Context, c *v1.AerolCluster,
 // the node Secret read-only, and its only output is the new file in its
 // termination message.
 func (r *ClusterReconciler) rewrapJob(ctx context.Context, c *v1.AerolCluster, d *v1.DataRingSpec, gen int64) (*batchv1.Job, string, error) {
-	if r.Templates == "" {
-		return nil, "the operator has no pod templates (--templates) to take the workers' image and service account from", nil
+	cm, tname, err := r.podTemplates(ctx, c.Namespace)
+	if _, why, ok := templatesRefusal(err); ok {
+		return nil, why, nil
 	}
-	var cm corev1.ConfigMap
-	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: r.Templates}, &cm); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Sprintf("the pod templates ConfigMap %s is not there", r.Templates), nil
-		}
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil, fmt.Sprintf("the pod templates ConfigMap %s is not there", tname), nil
+	case err != nil:
 		return nil, "", err
+	case cm == nil:
+		return nil, "the operator has no pod templates (--pod-templates) to take the workers' image and service account from", nil
 	}
 	tpl, err := ParsePodTemplate(cm.Data[TemplateWorker])
 	if err != nil {

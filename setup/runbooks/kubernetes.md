@@ -554,6 +554,17 @@ gets no upgrade and no certificate renewal. The alert's `reason` says why:
   cell's namespace. It holds Secret rights only where a RoleBinding gives
   it the trial Secrets ClusterRole, and this namespace has none. It
   writes nothing to the cell and looks again each minute.
+- `NoTrialRelease`: the cell's namespace does not carry
+  `aerolvm.io/trial-release`, the Helm release its cell is installed as.
+  The operator takes the cell's pod templates and its servers' account
+  from it, so it makes no pod. It writes nothing to the cell and looks
+  again every 10 seconds.
+- `NoPodTemplates`: the ConfigMap `<release>-pod-templates` is not in
+  the cell's namespace, or it does not carry
+  `app.kubernetes.io/instance=<release>`, for the release the namespace
+  names. The operator makes no pod from templates that are not that
+  release's. It writes nothing to the cell and looks again every 10
+  seconds.
 
 **Check.**
 
@@ -578,6 +589,15 @@ gets no upgrade and no certificate renewal. The alert's `reason` says why:
 - `NoSecretAccess`: add the RoleBinding of step 2 in
   [One operator for all trial cells](#one-operator-for-all-trial-cells).
   The operator runs the cell within a minute.
+- `NoTrialRelease`: label the namespace with the release its cell is
+  installed as: `kubectl label namespace <namespace> aerolvm.io/trial-release=<cell release>`.
+- `NoPodTemplates`: check the release the namespace names, and the
+  ConfigMap: `kubectl get namespace <namespace> --show-labels`, then
+  `kubectl get configmap <release>-pod-templates -n <namespace> --show-labels`.
+  If the label names the wrong release, fix the label. If the ConfigMap
+  is missing, install the cell as that release. If a ConfigMap of the
+  name is there but is not that release's, delete it, then install the
+  cell. The operator runs the cell within 10 seconds.
 
 ## AerolVMCellLimitsBehind
 
@@ -2668,8 +2688,8 @@ with one shared operator for all of them (plans/managed-sandbox-plane.md
 Phase 6 item 6).
 
 1. Install the shared operator once, in a namespace of its own, with
-   `cluster.operator.scope: cluster`, under a release name that is not
-   `cellRelease`. That release has no cell. The operator watches every
+   `cluster.operator.scope: cluster`. That release has no cell. Never
+   install a cell under its release name. The operator watches every
    namespace. What it can read and write:
    - Pods, Services, ConfigMaps, volume claims, AerolClusters and
      AerolNodes in every namespace, and namespaces themselves:
@@ -2686,7 +2706,9 @@ Phase 6 item 6).
    labeled `aerolvm.io/trial-cell=true`. It also refuses the operator's
    pod writes in a namespace that does not enforce Pod Security
    `restricted`, a pod of its that runs as any account but `default` or
-   `<cellRelease>-node`, and a Service of its with `spec.externalIPs`.
+   `<release>-node` (the release the namespace names in
+   `aerolvm.io/trial-release`; with no label, every pod of its), and a
+   Service of its with `spec.externalIPs`.
    This needs Kubernetes 1.30 or later. **Outside the trial namespaces
    the operator can still read, in every namespace, pods, Services,
    ConfigMaps, volume claims, AerolClusters and AerolNodes, and the
@@ -2699,18 +2721,36 @@ Phase 6 item 6).
       `kubectl create rolebinding <release>-operator-trial-secrets -n <namespace> --clusterrole=<release>-operator-trial-secrets --serviceaccount=<operator namespace>:<release>-operator`.
    2. Enforce Pod Security `restricted`:
       `kubectl label namespace <namespace> pod-security.kubernetes.io/enforce=restricted`.
-   3. Last, mark it a trial's:
+   3. Name the Helm release you install the cell as:
+      `kubectl label namespace <namespace> aerolvm.io/trial-release=<cell release>`.
+      The operator reads the cell's pod templates as
+      `<cell release>-pod-templates` (cut to 50 characters, less a trailing
+      `-`, as the chart names its objects), and only if that ConfigMap
+      carries `app.kubernetes.io/instance=<cell release>`. The fence lets
+      its pods run as `default` or `<cell release>-node` only. Each cell
+      may have its own release name.
+   4. Last, mark it a trial's:
       `kubectl label namespace <namespace> aerolvm.io/trial-cell=true`.
 
    The operator runs a cell only there, the fence lets it write only
    there, and its webhook checks a new cell's names only there. Without
    the RoleBinding the operator runs no cell there: its metric and alert
-   say `NoSecretAccess`, and it looks again each minute. Install the
-   cell as release `cluster.operator.cellRelease` (`trial` by default),
+   say `NoSecretAccess`, and it looks again each minute. Without the
+   release label, or without that release's pod templates, it makes no
+   pod: they say `NoTrialRelease` or `NoPodTemplates`, and it looks again
+   every 10 seconds. Install the cell as the release the label names,
    with `cluster.operator.enabled: false`,
    `cluster.operator.sharedNamespace: <the operator's namespace>` and
    `cluster.orchestrator.controlOnly.trial` set. The release has only the
    cell: no operator, no CRD-upgrade Job, no worker namespace.
+
+**The fence and the operator trust two labels on the namespace:**
+`aerolvm.io/trial-cell` and `aerolvm.io/trial-release`. Whoever can
+change them can point the operator at other pod templates, or let its
+pods run as another account. So only you may set them. Give no tenant
+the right to update namespaces (with `namespaces/status` and
+`namespaces/finalize`), or add an admission rule of your own that
+refuses any change to these two labels by anyone but you.
 
 The operator picks up a new cell without a restart. It refuses a cell
 that is not a control-only trial: the cell's `AerolCluster` shows the
@@ -2830,7 +2870,7 @@ order:
    annotation and the trial included. With the chart, upgrade the
    cell's release with `cluster.operator.enabled: true`, and keep
    `cluster.operator.sharedNamespace`:
-   `helm upgrade <cellRelease> <chart> -n <namespace> --reuse-values --set cluster.operator.enabled=true`.
+   `helm upgrade <cell release> <chart> -n <namespace> --reuse-values --set cluster.operator.enabled=true`.
    The release then adds the operator. Every trial cell is a release of
    the same name, so each object the release puts outside its namespace
    (the operator's ClusterRole and binding, its Role in `default`, its
