@@ -92,6 +92,7 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdAuditWasmWorkerQuarantined":    true,
 	"SandboxdAuditFsyncSlow":                true,
 	"SandboxdAuditMoveHandoffUnpinned":      true,
+	"SandboxdAuditMoveImportUnwitnessed":    true,
 	"SandboxdDataRingRewrapNeeded":          true,
 	"SandboxdDataRingCopyRefused":           true,
 	"SandboxdKeyRevoked":                    true,
