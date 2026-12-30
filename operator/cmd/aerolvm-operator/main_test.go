@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -604,5 +605,43 @@ func TestFollowTrialSecrets(t *testing.T) {
 			t.Fatalf("%d namespaces still read after the manager ended", secrets.Namespaces())
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A shared operator's client and its Secret cache stop the manager's start
+// when they cannot be made: a config whose CA file is not there, and a manager
+// cache that cannot give the namespace informer.
+func TestSharedClientFails(t *testing.T) {
+	o := options{namespace: "aerolvm-system", workerNamespace: "aerolvm-workers", watchAll: true}
+	shared := managerOptions(o, newScheme(), nil)
+	bad := &rest.Config{Host: "https://127.0.0.1:1", TLSClientConfig: rest.TLSClientConfig{CAFile: "/no/such/ca.pem"}}
+	if _, err := shared.NewClient(bad, client.Options{Scheme: newScheme()}); err == nil || !strings.Contains(err.Error(), "ca.pem") {
+		t.Errorf("a client with no CA file: %v", err)
+	}
+
+	boom := errors.New("no informers here")
+	scheme := newScheme()
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
+		Scheme: scheme,
+		NewCache: func(*rest.Config, cache.Options) (cache.Cache, error) {
+			return &informertest.FakeInformers{Scheme: scheme, Error: boom}, nil
+		},
+		NewClient: func(*rest.Config, client.Options) (client.Client, error) {
+			c, err := client.New(&rest.Config{Host: "http://127.0.0.1:1"}, client.Options{Scheme: scheme, Mapper: mapper})
+			if err != nil {
+				return nil, err
+			}
+			return controller.SecretsByNamespace(c, c, controller.NewNamespaceSecrets(k8sfake.NewClientset(), controller.SharedSecretSelector())), nil
+		},
+		MapperProvider:         func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return mapper, nil },
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := followTrialSecrets(mgr); !errors.Is(err, boom) {
+		t.Fatalf("followTrialSecrets: %v, want %v", err, boom)
 	}
 }
