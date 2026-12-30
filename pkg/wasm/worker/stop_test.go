@@ -112,13 +112,14 @@ func TestStopWorkerExitStatus(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer pr.Close()
-				signalReady(pw)
+				if !signalReady(pw) {
+					t.Error("signalReady did not say stopped after the stop")
+				}
 				if workerReadyPipe.Load() != nil {
 					t.Fatal("the worker kept the pipe after its stop")
 				}
-				got, err := io.ReadAll(pr)
-				if err != nil || len(got) != 0 {
-					t.Fatalf("sandboxd read %q %v after the stop, want the end of the pipe", got, err)
+				if got := readReadyPipe(t, pr); len(got) != 0 {
+					t.Fatalf("sandboxd read %q after the stop, want the end of the pipe", got)
 				}
 			}
 		})
@@ -133,7 +134,8 @@ func TestStopWorkerExitStatus(t *testing.T) {
 }
 
 // SIGTERM reaches the handler, which stops the worker and exits with the
-// stop's status. unwatch takes the handler away again.
+// stop's status; exited closes once that exit returned (a stood-in one).
+// unwatch takes the handler away again.
 func TestWatchStopSignal(t *testing.T) {
 	stopDrainState(t)
 	workerEgressSpill.Store(nil)
@@ -143,8 +145,13 @@ func TestWatchStopSignal(t *testing.T) {
 	codes := make(chan int, 1)
 	workerExit = func(code int) { codes <- code }
 	t.Cleanup(func() { workerExit = os.Exit })
-	unwatch := watchStopSignal(&Server{})
+	unwatch, exited := watchStopSignal(&Server{})
 	defer unwatch()
+	select {
+	case <-exited:
+		t.Fatal("exited closed before any stop")
+	default:
+	}
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
@@ -155,6 +162,11 @@ func TestWatchStopSignal(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("SIGTERM did not stop the worker")
+	}
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("exited did not close after the stop's exit returned")
 	}
 }
 
@@ -176,8 +188,8 @@ var stopChildUnready = map[string]bool{"stop-before-ready": true}
 // "serve-slow-drain" is killed in its drain; "oldpipe-hang" closes the
 // ready pipe after its byte, as an older worker does, and hangs;
 // "drained-hang" says it drained and hangs, "wrongbyte-hang" writes
-// another byte and hangs (#2620). "stop-before-ready" is stopped before it
-// says ready, then takes a minute to exit.
+// another byte and hangs (#2620). "stop-before-ready" is a real worker
+// stopped before its ready step, which then takes a minute to exit.
 func TestStopChild(t *testing.T) {
 	mode, sock := os.Getenv(stopChildEnv), os.Getenv(stopChildEnv+"_SOCK")
 	switch mode {
@@ -193,7 +205,8 @@ func TestStopChild(t *testing.T) {
 		s := newWorkerEgressSpiller(filepath.Join(os.Getenv(spillEnv), spillLabel(spawnSpec{}, sock)), "n-child")
 		workerEgressSpill.Store(s)
 		s.enqueueRecord(workerEgressSpillRecord{Event: workerEgressAuditEvent{Kind: "egress", SandboxID: "sb-stop", Destination: "held.example:443"}, Capability: "cap"})
-		defer watchStopSignal(&Server{})()
+		unwatch, _ := watchStopSignal(&Server{})
+		defer unwatch()
 		signalReady(takeReadyFD())
 		time.Sleep(time.Minute)
 	case "unwritten":
@@ -225,22 +238,21 @@ func TestStopChild(t *testing.T) {
 		}
 		_ = RunCLI([]string{sock})
 	case "stop-before-ready":
-		// runWorker's order: the stop handler, then the ready step. A
-		// SIGTERM in between drains the worker; the ready step runs after
-		// that, and the exit outlasts the grace. The worker stops itself,
-		// so its stop comes first every time.
-		ready := takeReadyFD()
+		// A real worker stopped between its stop handler and its ready
+		// step: the stop drains, the ready step runs after that, and the
+		// exit outlasts the grace. The worker stops itself, so its stop
+		// comes first every time.
 		exiting := make(chan struct{})
 		workerExit = func(code int) {
 			close(exiting)
 			time.Sleep(time.Minute)
 			os.Exit(code)
 		}
-		defer watchStopSignal(&Server{})()
-		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
-		<-exiting
-		signalReady(ready)
-		time.Sleep(time.Minute)
+		beforeReadyStep = func() {
+			_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+			<-exiting
+		}
+		_ = RunCLI([]string{sock})
 	case "serve-slow-drain":
 		// A real worker whose drain outlasts the grace: Stop kills it
 		// before its last write, so before any drained byte.

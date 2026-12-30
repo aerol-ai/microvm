@@ -2358,6 +2358,23 @@ type Config struct {
 	// feature off: create refuses `identity` and the documents 404. Every
 	// node of a cluster must carry the same value. SB_IDENTITY_ISSUER_URL.
 	IdentityIssuerURL string
+	// IdentityIssuerBucket is the S3 bucket the issuer is, when it is one
+	// (cloudidentity.S3IssuerRegion): a remote cell's signer gateways write
+	// the discovery document and the JWKS there (internal/issuerbucket),
+	// since nothing else serves them at that address. Empty: nothing is
+	// written to S3. SB_IDENTITY_ISSUER_BUCKET, with SB_IDENTITY_ISSUER_URL
+	// set to the bucket's regional address.
+	IdentityIssuerBucket string
+	// IdentityIssuerBucketRegion is the bucket's region, read from the
+	// issuer URL.
+	IdentityIssuerBucketRegion string
+	// IdentityIssuerBucketRole is the IAM role the gateways write the
+	// bucket as, taken with the pod's web identity token
+	// (AWS_WEB_IDENTITY_TOKEN_FILE). On EKS the gateways' account has
+	// another role already (AWS_ROLE_ARN), which the workers' account
+	// shares, and no worker may write the JWKS. Empty: the default AWS
+	// credential chain. SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN.
+	IdentityIssuerBucketRole string
 	// IdentityKeyLead is how long the next signing key is in the JWKS
 	// before a rotation may make it sign, so caches and copies of the JWKS
 	// hold it before any token names it. The node that adds the next key
@@ -3011,6 +3028,9 @@ func validateIdentityFile(cfg Config) error {
 // customer's account.
 func validateIdentityIssuer(cfg *Config) error {
 	if cfg.IdentityIssuerURL == "" {
+		if cfg.IdentityIssuerBucket != "" || cfg.IdentityIssuerBucketRole != "" {
+			return errors.New("SB_IDENTITY_ISSUER_BUCKET and SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN need SB_IDENTITY_ISSUER_URL: the bucket holds that issuer's documents")
+		}
 		return nil
 	}
 	issuer, err := cloudidentity.ValidateIssuerURL(cfg.IdentityIssuerURL)
@@ -3018,6 +3038,23 @@ func validateIdentityIssuer(cfg *Config) error {
 		return err
 	}
 	cfg.IdentityIssuerURL = issuer
+	// A bucket the issuer does not name would take documents no cloud
+	// reads, and the clouds would read none: refuse it at boot.
+	if cfg.IdentityIssuerBucket != "" {
+		region, err := cloudidentity.S3IssuerRegion(issuer, cfg.IdentityIssuerBucket)
+		if err != nil {
+			return err
+		}
+		cfg.IdentityIssuerBucketRegion = region
+	}
+	if role := cfg.IdentityIssuerBucketRole; role != "" {
+		if cfg.IdentityIssuerBucket == "" {
+			return errors.New("SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN needs SB_IDENTITY_ISSUER_BUCKET: it is the role that writes the bucket")
+		}
+		if !cloudidentity.ValidAWSRoleARN(role) {
+			return fmt.Errorf("SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN %q is not an IAM role ARN", role)
+		}
+	}
 	return nil
 }
 
@@ -3350,6 +3387,8 @@ func load(keyTool bool) (Config, error) {
 		IdentityMaxStale:              getEnvDuration("SB_IDENTITY_MAX_STALE", 60*time.Second),
 		IdentityFile:                  strings.TrimSpace(os.Getenv("SB_IDENTITY_FILE")),
 		IdentityIssuerURL:             strings.TrimSpace(os.Getenv("SB_IDENTITY_ISSUER_URL")),
+		IdentityIssuerBucket:          strings.TrimSpace(os.Getenv("SB_IDENTITY_ISSUER_BUCKET")),
+		IdentityIssuerBucketRole:      strings.TrimSpace(os.Getenv("SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN")),
 		MCPEnabled:                    getEnvBool("SB_MCP_ENABLED", false),
 		MCPAllowedOrigins:             splitEnvList("SB_MCP_ALLOWED_ORIGINS"),
 		MCPAllowedHosts:               splitEnvList("SB_MCP_ALLOWED_HOSTS"),

@@ -109,6 +109,63 @@ func TestSignalReadyToAGoneSandboxd(t *testing.T) {
 	signalDrained()
 }
 
+// signalReady says stopped once a stop began, with or without a ready pipe:
+// runWorker then waits for the stop's exit, and never serves. A worker
+// sandboxd passed no pipe must not serve after a stop either.
+func TestSignalReadyStopped(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pipe      bool
+		stopBegan bool
+		// want: what signalReady says, and what sandboxd reads.
+		want     bool
+		wantRead string
+	}{
+		{name: "no pipe, no stop", pipe: false, stopBegan: false, want: false},
+		{name: "no pipe, a stop began", pipe: false, stopBegan: true, want: true},
+		{name: "a pipe, no stop", pipe: true, stopBegan: false, want: false, wantRead: "\x01"},
+		{name: "a pipe, a stop began", pipe: true, stopBegan: true, want: true, wantRead: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readyPipeState(t)
+			if tc.stopBegan {
+				markWorkerStopBegan()
+			}
+			if !tc.pipe {
+				if got := signalReady(nil); got != tc.want {
+					t.Fatalf("signalReady(nil) = %v, want %v", got, tc.want)
+				}
+				return
+			}
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			stopped := signalReady(w)
+			kept := workerReadyPipe.Swap(nil)
+			if tc.stopBegan {
+				if kept != nil {
+					t.Error("the worker kept the pipe after a stop")
+				}
+				if _, err := w.Write([]byte{0}); !errors.Is(err, os.ErrClosed) {
+					t.Errorf("the pipe was left open after a stop: %v", err)
+				}
+			}
+			// Closed here, kept or not (a second close does nothing), so the
+			// read below ends.
+			_ = w.Close()
+			if stopped != tc.want {
+				t.Fatalf("signalReady = %v, want %v", stopped, tc.want)
+			}
+			got, err := io.ReadAll(r)
+			if err != nil || string(got) != tc.wantRead {
+				t.Fatalf("sandboxd read %q %v, want %q", got, err, tc.wantRead)
+			}
+		})
+	}
+}
+
 // A stop whose drain runs after the ready byte went out, and before the
 // worker kept the pipe, still sends the drained byte. sandboxd may stop a
 // worker as soon as it reads the ready byte, so its SIGTERM can land in

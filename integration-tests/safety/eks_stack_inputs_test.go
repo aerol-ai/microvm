@@ -434,6 +434,37 @@ func TestEKSStackInputCheck(t *testing.T) {
 			props: managedInputs(nil), old: edgeInputs(nil),
 			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
 			want: []string{"Domain cannot change on a running stack: it is cell-1.edge.example"}},
+		// The sandboxes' issuer (check_issuer): a bucket anyone may read, so
+		// the account's S3 Block Public Access must allow public policies.
+		{name: "the issuer where the account blocks public bucket policies", props: managedInputs(nil),
+			aws:  map[string]any{"account_bpa": map[string]bool{"BlockPublicAcls": true, "BlockPublicPolicy": true, "RestrictPublicBuckets": true}},
+			want: []string{"S3 Block Public Access for this account (BlockPublicPolicy and RestrictPublicBuckets)", "or set SandboxCloudIdentity to Disabled"}},
+		{name: "the issuer where the account restricts public buckets", props: managedInputs(nil),
+			aws:  map[string]any{"account_bpa": map[string]bool{"RestrictPublicBuckets": true}},
+			want: []string{"(RestrictPublicBuckets)"}},
+		{name: "the issuer where the account blocks only public ACLs", props: managedInputs(nil),
+			aws: map[string]any{"account_bpa": map[string]bool{"BlockPublicAcls": true, "IgnorePublicAcls": true}}},
+		{name: "the issuer where Block Public Access cannot be read: go on", props: managedInputs(nil),
+			aws: map[string]any{"account_bpa": "error"}},
+		{name: "no issuer: Block Public Access does not matter", props: managedInputs(map[string]string{"SandboxCloudIdentity": "Disabled"}),
+			aws: map[string]any{"account_bpa": map[string]bool{"BlockPublicPolicy": true}}},
+		{name: "no managed mode: no issuer", aws: map[string]any{"account_bpa": map[string]bool{"BlockPublicPolicy": true}}},
+		{name: "an update that keeps the issuer", request: "Update",
+			props: managedInputs(map[string]string{"MaxWorkers": "9"}), old: managedInputs(nil),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"},
+				"account_bpa": map[string]bool{"BlockPublicPolicy": true}}},
+		{name: "an update that turns the issuer off", request: "Update",
+			props: managedInputs(map[string]string{"SandboxCloudIdentity": "Disabled"}), old: managedInputs(map[string]string{"SandboxCloudIdentity": "Enabled"}),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"SandboxCloudIdentity cannot be turned off on a running stack"}},
+		{name: "an update that turns the issuer on", request: "Update",
+			props: managedInputs(nil), old: managedInputs(map[string]string{"SandboxCloudIdentity": "Disabled"}),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "the first update from a template with no issuer, in an account that blocks it", request: "Update",
+			props: managedInputs(nil), old: managedInputs(map[string]string{"SandboxCloudIdentity": ""}),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"},
+				"account_bpa": map[string]bool{"BlockPublicPolicy": true}},
+			want: []string{"S3 Block Public Access for this account (BlockPublicPolicy)"}},
 	}
 	stack := eksStack(t)
 	var got [][][]string
@@ -910,10 +941,41 @@ class CodeBuild:
         raise RuntimeError("no CodeBuild in this test")
 
 
+class S3Control:
+    # The account's S3 Block Public Access: none set unless account_bpa.
+    def get_public_access_block(self, AccountId):
+        STATE.setdefault("bpa_accounts", []).append(AccountId)
+        bpa = STATE.get("account_bpa")
+        if bpa is None:
+            raise err("NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found", "GetPublicAccessBlock")
+        if bpa == "error":
+            raise err("InternalError", "try again", "GetPublicAccessBlock")
+        return {"PublicAccessBlockConfiguration": bpa}
+
+
+class S3:
+    # A bucket in STATE["objects"]; each put is in STATE["puts"]. A
+    # conditional put (IfNoneMatch "*") of a key that is there is refused
+    # with 412, as S3 does.
+    def put_object(self, Bucket, Key, Body, ContentType, CacheControl, IfNoneMatch=None):
+        STATE.setdefault("puts", []).append({"Bucket": Bucket, "Key": Key, "IfNoneMatch": IfNoneMatch,
+                                             "ContentType": ContentType, "CacheControl": CacheControl})
+        objects = STATE.setdefault("objects", {})
+        if STATE.get("s3_conflicts", 0) > 0:
+            STATE["s3_conflicts"] -= 1
+            raise err("ConditionalRequestConflict", "A conflicting conditional operation is in progress", "PutObject")
+        if STATE.get("s3_denied"):
+            raise err("AccessDenied", "Access Denied", "PutObject")
+        if IfNoneMatch == "*" and Key in objects:
+            raise err("PreconditionFailed", "At least one of the pre-conditions you specified did not hold", "PutObject")
+        objects[Key] = Body.decode()
+        return {}
+
+
 def client(name, config=None):
     CLIENTS.append(name)
     return {"cloudformation": CloudFormation, "ec2": EC2, "eks": EKS, "iam": IAM,
-            "service-quotas": ServiceQuotas, "codebuild": CodeBuild}[name]()
+            "service-quotas": ServiceQuotas, "codebuild": CodeBuild, "s3control": S3Control, "s3": S3}[name]()
 `
 
 const inputCheckRunner = `
@@ -955,6 +1017,34 @@ if sys.argv[2] == "charts":
 
     index.fetch = fetch
     answers.write(json.dumps({v: index.chart_files(v) for v in spec["ask"]}))
+    sys.exit(0)
+
+if sys.argv[2] == "seed":
+    # IssuerSeedFunction: each run's bucket starts as run["aws"] says,
+    # and its environment is run["env"], as the template sets it.
+    import os
+    class Clock:
+        slept = 0
+
+        def sleep(self, seconds):
+            Clock.slept += seconds
+
+    index.time = Clock()
+    out = []
+    for run in json.load(sys.stdin):
+        boto3.STATE.clear()
+        boto3.STATE.update(run["aws"])
+        del boto3.CLIENTS[:]
+        Clock.slept = 0
+        for k in ("BUCKET", "AWS_REGION", "URL_SUFFIX"):
+            os.environ.pop(k, None)
+        os.environ.update(run.get("env", {}))
+        sent = []
+        index.respond = lambda event, status, reason="": sent.append([status, reason])
+        index.handler(run["event"], None)
+        out.append({"sent": sent, "clients": list(boto3.CLIENTS), "slept": Clock.slept,
+                    "puts": boto3.STATE.get("puts", []), "objects": boto3.STATE.get("objects", {})})
+    answers.write(json.dumps(out))
     sys.exit(0)
 
 if sys.argv[2] == "helper":
@@ -1006,3 +1096,79 @@ for run in json.load(sys.stdin):
     out.append(sent)
 answers.write(json.dumps(out))
 `
+
+// The input check's role may call exactly the AWS APIs its code calls. A
+// call the role lacks fails as AccessDenied on every stack, and the check
+// reads that as IAM not having caught up yet (NOT_YET_ALLOWED): the stack
+// waits, then fails, with no word of the missing action. A grant the code
+// does not use is one more thing the function could do.
+func TestEKSStackInputCheckMayCallWhatItCalls(t *testing.T) {
+	stack := eksStack(t)
+	code := node(stack, "Resources", "InputCheckFunction", "Properties", "Code", "ZipFile").Value
+	// The clients the code keeps in a variable, and those it calls inline.
+	clients := map[string]string{}
+	for _, m := range regexp.MustCompile(`(?m)(\w+)(?:, (\w+))? = client\("([a-z0-9-]+)"\)(?:, client\("([a-z0-9-]+)"\))?$`).FindAllStringSubmatch(code, -1) {
+		clients[m[1]] = m[3]
+		if m[2] != "" {
+			clients[m[2]] = m[4]
+		}
+	}
+	// IAM's action for a boto3 call: the service's IAM prefix and the
+	// operation in CamelCase, but for the one S3 Control call that IAM
+	// names otherwise.
+	prefix := map[string]string{"service-quotas": "servicequotas", "s3control": "s3"}
+	renamed := map[string]string{"s3control.get_public_access_block": "s3:GetAccountPublicAccessBlock"}
+	action := func(svc, op string) string {
+		if a, ok := renamed[svc+"."+op]; ok {
+			return a
+		}
+		p := svc
+		if v, ok := prefix[svc]; ok {
+			p = v
+		}
+		var b strings.Builder
+		for _, w := range strings.Split(op, "_") {
+			b.WriteString(strings.ToUpper(w[:1]) + w[1:])
+		}
+		return p + ":" + b.String()
+	}
+	var calls []string
+	for _, m := range regexp.MustCompile(`client\("([a-z0-9-]+)"\)\.([a-z_]+)\(`).FindAllStringSubmatch(code, -1) {
+		calls = append(calls, action(m[1], m[2]))
+	}
+	for _, m := range regexp.MustCompile(`\b(\w+)\.([a-z_]+)\(`).FindAllStringSubmatch(code, -1) {
+		if svc, ok := clients[m[1]]; ok {
+			calls = append(calls, action(svc, m[2]))
+		}
+	}
+	slices.Sort(calls)
+	calls = slices.Compact(calls)
+	// The parse above must find every call; a new one is added here too.
+	want := []string{
+		"cloudformation:DescribeStackResource", "cloudformation:DescribeStacks",
+		"ec2:DescribeAvailabilityZones", "ec2:DescribeInstanceTypeOfferings", "ec2:DescribeSubnets", "ec2:DescribeVpcBlockPublicAccessOptions",
+		"eks:DescribeCluster", "iam:GetRole", "iam:GetUser",
+		"s3:GetAccountPublicAccessBlock", "servicequotas:GetServiceQuota",
+	}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("the input check calls %v, want %v", calls, want)
+	}
+
+	pols := node(stack, "Resources", "InputCheckRole", "Properties", "Policies")
+	if pols == nil || len(pols.Content) != 1 {
+		t.Fatalf("InputCheckRole has policies %s, want aerolvm-input-check alone", shown(pols))
+	}
+	doc := subJSON(t, node(pols.Content[0], "PolicyDocument"))
+	var granted []string
+	for _, s := range asList(doc["Statement"]) {
+		st := s.(map[string]any)
+		if st["Effect"] != "Allow" || st["NotAction"] != nil {
+			t.Errorf("InputCheckRole's statement %v is not a plain Allow", st["Sid"])
+		}
+		granted = append(granted, strs(st["Action"])...)
+	}
+	slices.Sort(granted)
+	if !slices.Equal(granted, want) {
+		t.Errorf("InputCheckRole may call %v; want exactly what its code calls, %v", granted, want)
+	}
+}

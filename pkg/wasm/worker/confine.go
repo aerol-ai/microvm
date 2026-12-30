@@ -457,6 +457,10 @@ func (s *Server) prepare() {
 
 func (s *ResidentServer) prepare() { s.mediator() }
 
+// beforeReadyStep, when set, runs right before runWorker's ready step
+// (tests: a stop that comes first).
+var beforeReadyStep func()
+
 // runWorker is RunCLI and RunCLIResident: the start-up above, then serve.
 func runWorker(socketPath string, srv workerServer) error {
 	// The worker resolves the names guests dial (the mediator dials by
@@ -485,16 +489,28 @@ func runWorker(socketPath string, srv workerServer) error {
 	defer srv.close()
 	openWorkerDirs()
 	srv.prepare()
-	defer watchStopSignal(srv)()
+	unwatch, stopExited := watchStopSignal(srv)
+	defer unwatch()
 	if err := confineFromEnv(); err != nil {
 		return err
 	}
 	// A worker whose own log stream broke (it shut it, or journald went
 	// away) loses lines, not its sandboxes.
 	hostproc.CatchSIGPIPE()
-	// Dropped, filtered and listening: the next accept serves.
-	signalReady(ready)
+	if hook := beforeReadyStep; hook != nil {
+		hook()
+	}
+	// Dropped, filtered and listening: the next accept serves. Unless a
+	// stop began first: signalReady then told sandboxd this worker never
+	// served (neverServed), so it must not serve now. It waits for its
+	// stop to exit it. A return here would let main exit the worker first,
+	// with a status that is not the stop's.
+	stopped := signalReady(ready)
 	ready = nil
+	if stopped {
+		<-stopExited
+		return errStoppedBeforeReady
+	}
 	return serveListener(ln, srv)
 }
 
