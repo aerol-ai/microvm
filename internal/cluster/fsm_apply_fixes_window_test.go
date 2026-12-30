@@ -2,7 +2,10 @@ package cluster
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
+	"net/http"
 	"reflect"
 	"testing"
 	"time"
@@ -340,6 +343,65 @@ func TestRetirementOfAReusedIDCoversTheOldMachineOnly(t *testing.T) {
 	applyDenyLogAt(t, f, uint64(len(log)+2), owesX(1, 3, del+2))
 	if got := reusedIDJobView(f); got.open {
 		t.Fatalf("a report after the clamped attestation opened a job: %+v", got)
+	}
+}
+
+// TestAttestationWaitsForAViewBehindTheJoin: a server that restarted and
+// has applied the log only up to the delete has no record of the fresh
+// join yet, so its clamp would not move the fence. Neither the serving
+// node nor the leader takes an attestation until its view has caught up;
+// the operator gets a 503 to retry, on either side of a forward. Other
+// ops are not held back.
+func TestAttestationWaitsForAViewBehindTheJoin(t *testing.T) {
+	const del = int64(10_000_000_000) + 1
+	minute := int64(time.Minute)
+	joinAt := del + minute
+	log := reusedIDLog(t, del, nil, nil, joinAt, reusedIDStep{})
+	behind := newPlacementFSM()
+	for i, s := range log[:len(log)-1] {
+		applyDenyLogAt(t, behind, uint64(i+1), s.cmd)
+	}
+	attestedLater := joinAt + 60*minute
+	if _, moved := behind.clampRetirementToReusedID(attestX(attestedLater)); moved {
+		t.Fatal("a view behind the join moved the fence: the test's view is not behind")
+	}
+
+	c := &Cluster{nodeID: "s-1", fsm: behind}
+	c.catchingUp.Store(true)
+	if err := c.RetireNodeStorage(context.Background(), "wkr-x", "op", "disk gone", time.Unix(0, attestedLater)); !errors.Is(err, ErrNotCaughtUp) {
+		t.Fatalf("the serving node behind the join: %v, want ErrNotCaughtUp", err)
+	}
+	if got := behind.nodeStorageRetirementsSnapshot(); len(got) != 0 {
+		t.Fatalf("a refused attestation was recorded: %+v", got)
+	}
+	if _, _, err := c.stampProposal(mustEncode(t, attestX(attestedLater)), attestX(attestedLater), "s-2", true); !errors.Is(err, ErrNotCaughtUp) {
+		t.Fatalf("the leader behind the join: %v, want ErrNotCaughtUp", err)
+	}
+	report := owesX(1, 3, joinAt)
+	if _, _, err := c.stampProposal(mustEncode(t, report), report, "s-2", true); err != nil {
+		t.Fatalf("a catching-up leader refused another op: %v", err)
+	}
+
+	// The refusal crosses a forward as itself: 503, Retry-After, and the
+	// sentinel back on the sender's side, not a leader change.
+	if got := ApplyErrorStatus(ErrNotCaughtUp); got != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", got)
+	}
+	if got := ApplyErrorRetryAfterSeconds(ErrNotCaughtUp); got != CatchUpRetryAfterSeconds {
+		t.Fatalf("Retry-After %d, want %d", got, CatchUpRetryAfterSeconds)
+	}
+	if err := forwardApplyStatus(http.StatusServiceUnavailable, ErrNotCaughtUp.Error()); !errors.Is(err, ErrNotCaughtUp) || errors.Is(err, ErrNotLeader) {
+		t.Fatalf("forwarded refusal %v, want ErrNotCaughtUp", err)
+	}
+
+	// Caught up, with the join applied, both sides clamp to the delete.
+	applyDenyLogAt(t, behind, uint64(len(log)), log[len(log)-1].cmd)
+	c.catchingUp.Store(false)
+	if _, cmd, err := c.stampProposal(mustEncode(t, attestX(attestedLater)), attestX(attestedLater), "s-2", true); err != nil || cmd.StorageRetirement.AttestedUnixNano != del {
+		t.Fatalf("the caught-up leader: %v, fence %d; want %d", err, cmd.StorageRetirement.AttestedUnixNano, del)
+	}
+	if r := c.retirementCommand("wkr-x", "op", "", time.Unix(0, attestedLater)).StorageRetirement; r.AttestedUnixNano != del {
+		t.Fatalf("the caught-up serving node's fence %d, want %d", r.AttestedUnixNano, del)
 	}
 }
 

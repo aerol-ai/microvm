@@ -1450,7 +1450,7 @@ func (c *Cluster) peerJSON(ctx context.Context, m Member, method, path string, b
 		setPeerPAT(req, c.patToken)
 	}
 	// The admin call this command runs for (action_log_command_call.go).
-	setActionLogCallHeader(commandCallContext(ctx, m), req.Header)
+	setActionLogCallHeader(c.commandContext(ctx, m, method), req.Header)
 	resp, err := DoPeer(&client, req)
 	if err != nil {
 		return err

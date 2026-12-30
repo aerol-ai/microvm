@@ -74,10 +74,16 @@ func (s *Service) actionLogExporter() (*actionlogexport.Exporter, error) {
 	if dataDir == "" {
 		return nil, errors.New("action-log export: needs a data folder (DBPath) for its cursor")
 	}
-	return actionlogexport.New(actionlogexport.Config{
+	cfg := actionlogexport.Config{
 		Source:     src,
 		Stream:     stream,
 		CursorPath: filepath.Join(dataDir, "audit", actionLogCursorFile),
 		Logger:     s.logger,
-	})
+	}
+	if s.store != nil {
+		// The calls it exports, for the nodes' check of their commands
+		// (action_log_match.go).
+		cfg.Index = s.store
+	}
+	return actionlogexport.New(cfg)
 }

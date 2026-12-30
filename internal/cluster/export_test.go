@@ -109,6 +109,23 @@ func RemoteCellAndGatewayForTest(t *testing.T) (*Cluster, config.Config, *Agent)
 	return rc.orch, rc.orch.cfg, rc.gw
 }
 
+// RemoteCellGatewayAndWorkerForTest is RemoteCellAndGatewayForTest with
+// the lab's worker too, serving workerAPI, for
+// action_log_command_match_e2e_test.go: the cell sends the worker
+// commands, and the worker asks the gateway about them over mTLS.
+func RemoteCellGatewayAndWorkerForTest(t *testing.T, workerAPI http.Handler) (*Cluster, *Agent, *Agent) {
+	rc := startRemoteCell(t, workerAPI)
+	writeActiveVersionForTest(t, rc.orch)
+	return rc.orch, rc.gw, rc.w
+}
+
+// AgentConfigForTest is a's config, to build its node's service and API.
+func AgentConfigForTest(a *Agent) config.Config { return a.cfg }
+
+// CommandCallFSMOpsVersionForTest is the version from which the cell's
+// commands to a node carry their call (R2a).
+const CommandCallFSMOpsVersionForTest = actionLogCommandCallFSMOpsVersion
+
 // The full-stack action-log test (action_log_e2e_test.go) needs each
 // InApply route's state set up first, so its call makes a raft write. The
 // helpers below write that state straight into the lab's Raft log; none
