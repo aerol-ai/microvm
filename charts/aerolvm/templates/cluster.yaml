@@ -22,6 +22,9 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- if $isRemote }}
 {{- fail "cluster.backup is for a cell that runs its servers: a remote cell's run elsewhere, and their own cell backs them up" }}
 {{- end }}
+{{- if not (include "aerolvm.operatorEnabled" .) }}
+{{- fail "cluster.backup needs an operator of the cell's own: the shared trial operator makes no backup schedule (it holds no CronJob rights). Hand the cell off first (Trial to paid in the Kubernetes runbook)" }}
+{{- end }}
 {{- range $k := list "schedule" "bucket" "region" "kmsKeyID" }}
 {{- if not (index $backup $k) }}
 {{- fail (printf "cluster.backup.enabled needs cluster.backup.%s: the bucket, region and key come from the region's backup setup" $k) }}

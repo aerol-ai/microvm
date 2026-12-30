@@ -457,6 +457,10 @@ func TestChartOperatorShapeRefusals(t *testing.T) {
 		{"off, and the shared operator itself", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.enabled=false"), "set one or the other"},
 		{"off, not a trial", slices.Concat(chartClusterFlags, []string{"--set", "cluster.operator.enabled=false", "--set", "cluster.operator.sharedNamespace=aerolvm-trials"}), "only for a control-only trial cell"},
 		{"off, with no shared operator named", hostedTrialFlags[:len(hostedTrialFlags)-2], "needs cluster.operator.sharedNamespace"},
+		// The shared operator holds no CronJob rights, so it makes no backup
+		// schedule: a cell of its asking for one is refused at install.
+		{"off, with backups", slices.Concat(hostedTrialFlags, []string{"--set", "cluster.backup.enabled=true", "--set", "cluster.backup.schedule=0 * * * *",
+			"--set", "cluster.backup.bucket=b", "--set", "cluster.backup.region=eu-west-1", "--set", "cluster.backup.kmsKeyID=k"}), "cluster.backup needs an operator of the cell's own"},
 		{"handed off, not control-only", slices.Concat(chartClusterFlags, []string{"--set", "cluster.operator.sharedNamespace=aerolvm-trials"}), "keep it control-only"},
 		{"a negative rate limit", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.clusterAPIQPS=-1"), "clusterAPIQPS and clusterAPIBurst must be 0 or more"},
 		{"a negative burst", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.clusterAPIBurst=-1"), "clusterAPIQPS and clusterAPIBurst must be 0 or more"},

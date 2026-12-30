@@ -111,9 +111,10 @@ func TestChartGrantsGeneratedRBAC(t *testing.T) {
 // sharedNone are rights a shared operator never uses: it runs control-only
 // trial cells only, so no remote cell (the rewrap Job, the sub-CA's
 // CertificateRequests), no pod mode (the sandbox policies), no external CA
-// (Certificates, Issuers), no enterprise mode (port-forward) and no
-// workers, whose machines alone it would retire (Karpenter NodeClaims).
-var sharedNone = []string{"jobs", "networkpolicies", "certificaterequests", "certificates", "certificates/status", "issuers", "pods/portforward", "nodeclaims"}
+// (Certificates, Issuers), no enterprise mode (port-forward), no
+// workers, whose machines alone it would retire (Karpenter NodeClaims),
+// and no backup schedule (CronJobs; syncBackup reads none for it).
+var sharedNone = []string{"jobs", "cronjobs", "networkpolicies", "certificaterequests", "certificates", "certificates/status", "issuers", "pods/portforward", "nodeclaims"}
 
 // trialOnly are rights a shared operator holds only in trial namespaces
 // (#2670 review, r3): through the chart's trial Secrets ClusterRole, which
