@@ -645,8 +645,10 @@ cell can read it.
 A server with SB_BACKUP_RECIPIENTS encrypts the backup as it writes it,
 for those keys, and the CLI says so. Any one of the keys opens it:
 
-  decrypt   writes the plain archive to --output, and prints its SHA-256
-            (restoreFrom.sha256 and restore --sha256 take that one). It
+  decrypt   writes the plain archive to --output, and its SHA-256 to
+            <output>.sha256. A restore of the plain file needs that SHA-256
+            (sandboxd restore --sha256, restoreFrom.sha256) and refuses
+            without it: anyone who can write a file could make one. It
             never writes over a file, and keeps nothing unless every byte
             checked out. The plain file holds the server's keys.
   verify    reads the whole backup and checks every byte, without

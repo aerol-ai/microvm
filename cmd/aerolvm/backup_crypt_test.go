@@ -136,13 +136,17 @@ func TestBackupDecrypt(t *testing.T) {
 	if want := "sha256 " + hex.EncodeToString(sum[:]); !strings.Contains(h.stdout.String(), want) {
 		t.Fatalf("no %q in\n%s", want, h.stdout.String())
 	}
+	// Beside it, as sha256sum writes it: what a restore of the copy needs.
+	if got, err := os.ReadFile(out + ".sha256"); err != nil || string(got) != hex.EncodeToString(sum[:])+"  b.tar.gz\n" {
+		t.Fatalf("%s.sha256 = %q, %v", out, got, err)
+	}
 	out2 := filepath.Join(dir, "b2.tar.gz")
 	if code := h.run("backup", "decrypt", "--input", in, "--output", out2, "--identity", eb.keyFile, "--json"); code != exitOK {
 		t.Fatal(h.transcript(code))
 	}
 	var res backupDecryptResult
 	h.jsonOut(&res)
-	if res.SHA256 != hex.EncodeToString(sum[:]) || res.Bytes != int64(len(eb.plain)) || res.Output != out2 {
+	if res.SHA256 != hex.EncodeToString(sum[:]) || res.Bytes != int64(len(eb.plain)) || res.Output != out2 || res.SHA256File != out2+".sha256" {
 		t.Fatalf("--json = %+v", res)
 	}
 
@@ -183,6 +187,14 @@ func TestBackupDecrypt(t *testing.T) {
 	}
 	if code := h.run("backup", "decrypt", "--input", in, "--output", out, "--identity", eb.keyFile); code != exitUsage {
 		t.Fatalf("over an existing file: %s", h.transcript(code))
+	}
+	out3 := filepath.Join(dir, "b3.tar.gz")
+	writeFile(t, out3+".sha256", []byte("someone else's"))
+	if code := h.run("backup", "decrypt", "--input", in, "--output", out3, "--identity", eb.keyFile); code != exitUsage {
+		t.Fatalf("over an existing .sha256: %s", h.transcript(code))
+	}
+	if _, err := os.Stat(out3); err == nil {
+		t.Fatal("wrote the output beside someone else's .sha256")
 	}
 }
 

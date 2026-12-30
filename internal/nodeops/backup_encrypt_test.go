@@ -443,9 +443,34 @@ func TestEncryptedForMustMatchTheFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, decrypted, string(body))
+	// A decrypted copy restores only with the SHA-256 the decrypt printed:
+	// anyone who can write the bucket could forge a plain archive that
+	// claims to be one.
 	dst := t.TempDir()
+	lib := filepath.Join(dst, "var", "lib", "sandboxd")
+	write(t, filepath.Join(lib, "state.db"), "keep")
 	_, out, err = restore(t, RestoreOptions{Input: decrypted, TargetRoot: dst})
+	if !errors.Is(err, ErrDecryptedCopyNeedsSHA256) || !strings.Contains(err.Error(), "aerolvm backup decrypt printed") {
+		t.Fatalf("a decrypted copy with no --sha256: %v\n%s", err, out)
+	}
+	if read(t, filepath.Join(lib, "state.db")) != "keep" {
+		t.Fatal("the node changed before the copy was refused")
+	}
+	if _, _, err = restore(t, RestoreOptions{Input: decrypted, TargetRoot: dst, SHA256: strings.Repeat("0", 64)}); err == nil || !strings.Contains(err.Error(), "a damaged or wrong file") {
+		t.Fatalf("a decrypted copy with another SHA-256: %v", err)
+	}
+	if _, _, err = restore(t, RestoreOptions{Input: decrypted, TargetRoot: dst, SHA256: "xyz"}); !errors.Is(err, ErrUsage) {
+		t.Fatalf("--sha256 xyz: %v", err)
+	}
+	sum, err := fileSHA256(decrypted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, out, err = restore(t, RestoreOptions{Input: decrypted, TargetRoot: dst, SHA256: strings.ToUpper(sum)})
 	if err != nil || !strings.Contains(out, "is a decrypted copy of a backup encrypted for customer=") {
-		t.Fatalf("a decrypted copy: %v\n%s", err, out)
+		t.Fatalf("a decrypted copy with its SHA-256: %v\n%s", err, out)
+	}
+	if got := dbRows(t, filepath.Join(lib, "state.db")); strings.Join(got, ",") != "restored" {
+		t.Fatalf("state.db rows %v", got)
 	}
 }

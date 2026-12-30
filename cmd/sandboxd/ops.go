@@ -56,7 +56,7 @@ secret. Every path defaults to what this node's env files say. Run as root.
 Exit status: 0 on success, 1 when the backup failed, 2 for a usage error.
 `
 
-const restoreUsage = `usage: sandboxd restore --input <file.tar.gz> --force [--target-root <dir>] [--start]
+const restoreUsage = `usage: sandboxd restore --input <file.tar.gz> --force [--target-root <dir>] [--start] [--sha256 <hex>]
                         [--identity <key>]... [--report-file <path>]
        sandboxd restore --bootstrap --input <file.tar.gz> --sha256 <hex> --cluster-id <id>
                         --node-id <id> [--advertise <host>] [--node-tls <dir>] [--target-root <dir>]
@@ -80,7 +80,12 @@ it refuses while sandboxd runs. Run as root.
                         or AGE-SECRET-KEY-1...), or awskms:<key ARN> for the
                         operator's AWS KMS key, opened with this
                         machine's AWS credentials. Repeat it to try several.
-                        A plain backup needs none
+                        A plain backup needs none; with a key, a plain file
+                        is refused
+  --sha256 <hex>        the archive's SHA-256: the copy must match it. A
+                        decrypted copy of an encrypted backup (aerolvm backup
+                        decrypt) restores only with it: the SHA-256 the
+                        decrypt printed, also in <output>.sha256
   --report-file <path>  also write the run's last line to <path>: "sandboxd
                         restore: ok", the refusal or the error, at most 4096
                         bytes, even when the run fails (a pod's
@@ -292,9 +297,10 @@ func runRestoreCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	o.Identities, b.Identities = ids, ids
 	if !bootstrap {
-		if b.SHA256 != "" || b.ClusterID != "" || b.NodeID != "" || b.Advertise != "" || b.NodeTLS != "" {
-			return usage("--sha256, --cluster-id, --node-id, --advertise and --node-tls go with --bootstrap")
+		if b.ClusterID != "" || b.NodeID != "" || b.Advertise != "" || b.NodeTLS != "" {
+			return usage("--cluster-id, --node-id, --advertise and --node-tls go with --bootstrap")
 		}
+		o.SHA256 = b.SHA256
 		o.Host, o.Out, o.Err = newOpsHost(), stdout, stderr
 		_, err = nodeops.Restore(ctx, o)
 		return done(opsExit("sandboxd restore", err, restoreUsage, stderr), err)

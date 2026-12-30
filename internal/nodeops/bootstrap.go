@@ -319,7 +319,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	}
 	idx, err := scanArchive(plain)
 	if err == nil {
-		err = checkEncryptedFor(idx, format)
+		err = checkEncryptedFor(idx, format, true)
 	}
 	if err != nil {
 		return res, refuse(RefusedBadArchive, "%s is not a usable backup: %v", filepath.Base(o.Input), err)
@@ -406,7 +406,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 
 	// 5. The Raft configuration the restore reports on is the backup's,
 	// which peers.json replaces below, so its report would mislead.
-	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, archive: in, Identities: o.Identities, TargetRoot: root, Force: true, Host: o.Host,
+	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, archive: in, Identities: o.Identities, SHA256: o.SHA256, TargetRoot: root, Force: true, Host: o.Host,
 		Out: o.Out, Err: o.Err, now: o.now, liveRoot: o.liveRoot, getenv: o.getenv, noGenerationReport: true,
 		walMoved: wal.target() != "", freeSpace: o.freeSpace}); err != nil {
 		return res, err

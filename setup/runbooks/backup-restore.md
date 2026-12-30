@@ -131,7 +131,9 @@ sudo sandboxd restore --input server-0.tar.gz.age --identity backup.key --force
 ```
 
 `verify` reads every byte and writes nothing. `decrypt` keeps the plain file
-only when every byte checked out, and prints its SHA-256. `sandboxd restore
+only when every byte checked out, and writes its SHA-256 beside it
+(`<output>.sha256`). A restore of that plain file needs `--sha256` with that
+value and refuses without it. `sandboxd restore
 --bootstrap` checks `--sha256` against the encrypted file, then opens it with
 `--identity`; without a key that opens it, it refuses with `NoBackupKey`. A
 restore pod the operator makes has no key: decrypt the backup first, and give

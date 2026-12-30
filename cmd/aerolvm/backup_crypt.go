@@ -35,6 +35,8 @@ type backupDecryptResult struct {
 	Output string `json:"output"`
 	Bytes  int64  `json:"bytes"`
 	SHA256 string `json:"sha256"`
+	// SHA256File holds SHA256 beside Output, as sha256sum writes it.
+	SHA256File string `json:"sha256_file"`
 }
 
 // backupVerifyResult is what verify --json prints.
@@ -83,8 +85,10 @@ func runBackupDecrypt(ctx context.Context, a *app, args []string) int {
 	case len(specs) == 0:
 		return a.usageError(c, verb, "--identity is required: an age key file, or awskms:<key ARN>")
 	}
-	if _, err := os.Lstat(output); err == nil {
-		return a.usageError(c, verb, "%s exists already; name a new file", output)
+	for _, p := range []string{output, output + sha256Suffix} {
+		if _, err := os.Lstat(p); err == nil {
+			return a.usageError(c, verb, "%s exists already; name a new file", p)
+		}
 	}
 	ids, err := backupIdentities(ctx, specs, cell)
 	if err != nil {
@@ -99,7 +103,7 @@ func runBackupDecrypt(ctx context.Context, a *app, args []string) int {
 		return exitOK
 	}
 	fmt.Fprintf(a.stdout, "wrote %s: %d bytes, sha256 %s\n", res.Output, res.Bytes, res.SHA256)
-	fmt.Fprintln(a.stdout, "This is the plain archive: it holds the server's keys. A restore from it checks this SHA-256 (restoreFrom.sha256, --sha256). Delete it when the restore is done.")
+	fmt.Fprintf(a.stdout, "The SHA-256 is also in %s%s. This is the plain archive: it holds the server's keys. A restore of it needs this SHA-256 (sandboxd restore --sha256, restoreFrom.sha256), and refuses without. Delete it when the restore is done.\n", res.Output, sha256Suffix)
 	return exitOK
 }
 
@@ -143,6 +147,14 @@ func decryptBackup(input, output string, ids []agelib.Identity) (backupDecryptRe
 		return res, err
 	}
 	res.Bytes, res.SHA256 = n, hex.EncodeToString(h.Sum(nil))
+	// Beside the file, as sha256sum writes it: a restore of a decrypted
+	// copy needs it (--sha256, restoreFrom.sha256), and refuses without.
+	res.SHA256File = output + sha256Suffix
+	sumLine := res.SHA256 + "  " + filepath.Base(output) + "\n"
+	if err := writeNew(output+sha256Suffix, []byte(sumLine)); err != nil {
+		_ = os.Remove(output)
+		return res, fmt.Errorf("write %s%s: %w; nothing was kept", output, sha256Suffix, err)
+	}
 	return res, nil
 }
 
@@ -233,4 +245,24 @@ func verifyBackup(input string, ids []agelib.Identity) (backupVerifyResult, erro
 		return res, fmt.Errorf("%s holds no %s first: not a sandboxd backup", input, backupManifestName)
 	}
 	return res, nil
+}
+
+// sha256Suffix names the file decrypt writes the plain archive's SHA-256
+// to, beside it.
+const sha256Suffix = ".sha256"
+
+// writeNew writes b to a file that must not exist yet, owner-only.
+func writeNew(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(path)
+	}
+	return err
 }

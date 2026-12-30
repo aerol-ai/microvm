@@ -129,7 +129,7 @@ func TestRestoreBootstrapCLI(t *testing.T) {
 		{"another cell", []string{"--bootstrap", "--input", archive, "--sha256", sum, "--cluster-id", "sha256:" + strings.Repeat("0", 64),
 			"--node-id", "server-1", "--target-root", t.TempDir()}, exitRefused, "sandboxd restore: refused (ClusterIDMismatch): "},
 		{"a disk in use", args(), exitRefused, "sandboxd restore: refused (TargetNotEmpty): "},
-		{"bootstrap flags alone", []string{"--input", archive, "--force", "--sha256", sum}, 2, "go with --bootstrap"},
+		{"bootstrap flags alone", []string{"--input", archive, "--force", "--cluster-id", id}, 2, "go with --bootstrap"},
 		{"--force with --bootstrap", append(args(), "--force"), 2, "do not go with --bootstrap"},
 		{"--start with --bootstrap", append(args(), "--start"), 2, "do not go with --bootstrap"},
 		{"a bad sha256", []string{"--bootstrap", "--input", archive, "--sha256", "x", "--cluster-id", id, "--node-id", "server-1"}, 2, "--sha256 must be"},

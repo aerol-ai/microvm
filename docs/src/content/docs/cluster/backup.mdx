@@ -120,7 +120,7 @@ Each key adds one stanza to the age header. An age key adds the standard stanza 
 
 The stock `age` command skips this stanza. A new layout would get a new name; this one never changes.
 
-Encryption keeps a backup secret. It does not prove who wrote it: anyone with a recipient's public key, or allowed to encrypt with the KMS key, can make a file that opens. So `restore --bootstrap` checks the backup's SHA-256 as the backup job recorded it, and `--cluster-id`: the KMS key opens only a stanza for that cluster. With `--identity`, a plain file is refused.
+Encryption keeps a backup secret. It does not prove who wrote it: anyone with a recipient's public key, or allowed to encrypt with the KMS key, can make a file that opens. So `restore --bootstrap` checks the backup's SHA-256 as the backup job recorded it, and `--cluster-id`: the KMS key opens only a stanza for that cluster. With `--identity`, a plain file is refused. A decrypted copy (from `aerolvm backup decrypt`) restores only with `--sha256` and the SHA-256 the decrypt printed, which it also writes to `<output>.sha256`: without it, anyone who can write a file could pass one off as a copy.
 
 ## Put a node back from a backup
 
