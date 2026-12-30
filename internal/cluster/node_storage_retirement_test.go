@@ -718,3 +718,65 @@ func TestLeaderRunsARoundBeforeItStampsAnAttestation(t *testing.T) {
 	}
 	c.barrierHook = nil
 }
+
+// The round must come before the stamp, on both call sites, through the
+// real raft apply (#2714 review, PROBE-ORDER). The leader's FSM is behind
+// a fresh join of the ID; its round applies the join, as a Barrier applies
+// the last leader's commits. Only a stamp after the round sees the join,
+// so only then is the recorded fence the delete's. A stamp before the
+// round records the operator's later time, and the attestation would
+// discharge the new machine's deletes. Each path has its own cluster, so
+// no round outlives the hook it reads.
+func TestAttestationFenceIsTheDeletesOnBothPaths(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a raft node")
+	}
+	for _, path := range []string{"own", "forwarded"} {
+		t.Run(path, func(t *testing.T) {
+			c, cleanup := newTestCluster(t, "srv-retire-order-"+path, true, nil)
+			defer cleanup()
+			waitForLeader(t, c, 10*time.Second)
+			const del = int64(10_000_000_000) + 1
+			minute := int64(time.Minute)
+			joinAt := del + minute
+			later := joinAt + 60*minute
+			log := reusedIDLog(t, del, nil, nil, joinAt, reusedIDStep{})
+			// Far above raft's own indexes, so the applied history keeps
+			// its order.
+			const base = 1_000_000
+			for i, s := range log[:len(log)-1] {
+				applyDenyLogAt(t, c.fsm, uint64(base+i), s.cmd)
+			}
+			var rounds atomic.Int64
+			c.barrierHook = func(timeout time.Duration) error {
+				if rounds.Add(1) == 1 {
+					applyDenyLogAt(t, c.fsm, uint64(base+len(log)-1), log[len(log)-1].cmd)
+				}
+				return c.verifyLeaderAndBarrier(timeout)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var err error
+			if path == "own" {
+				err = c.RetireNodeStorage(ctx, "wkr-x", "operator", "disk destroyed", time.Unix(0, later))
+			} else {
+				err = c.ApplyEncoded(ContextWithApplyPeer(ctx, c.nodeID, nil), mustEncode(t, attestX(later)))
+			}
+			if err != nil {
+				t.Fatalf("attest: %v", err)
+			}
+			if got := rounds.Load(); got != 1 {
+				t.Fatalf("%d rounds, want 1", got)
+			}
+			var fence int64 = -1
+			for _, r := range c.fsm.nodeStorageRetirementsSnapshot() {
+				if r.NodeID == "wkr-x" {
+					fence = r.AttestedUnixNano
+				}
+			}
+			if fence != del {
+				t.Fatalf("the recorded fence is %d, want the delete's %d (the operator's time was %d): the stamp ran before the round", fence, del, later)
+			}
+		})
+	}
+}
