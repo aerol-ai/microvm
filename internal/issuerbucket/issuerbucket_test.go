@@ -127,8 +127,8 @@ func publish(t *testing.T, p *Publisher, d []Document) Result {
 }
 
 // TestPublishWritesOnlyWhatS3Lacks: the first call reads both keys and
-// writes what S3 lacks; later calls write only a document whose bytes
-// changed, and make no call at all when none did.
+// writes what S3 lacks; later calls read and write only a document whose
+// bytes changed, and make no call at all when none did.
 func TestPublishWritesOnlyWhatS3Lacks(t *testing.T) {
 	f := newFake()
 	// What the stack seeds: the same discovery document, an empty JWKS.
@@ -158,8 +158,8 @@ func TestPublishWritesOnlyWhatS3Lacks(t *testing.T) {
 
 	c.t = c.t.Add(time.Minute)
 	publish(t, p, docs(`{"issuer":"x"}`, `{"keys":[1,2]}`))
-	if got := f.took(); !slices.Equal(got, []string{"put " + JWKSKey}) {
-		t.Fatalf("a new JWKS: %v, want one write and no read", got)
+	if got := f.took(); !slices.Equal(got, []string{"get " + JWKSKey, "put " + JWKSKey}) {
+		t.Fatalf("a new JWKS: %v, want a read of it, then its write", got)
 	}
 	if string(f.objects[JWKSKey]) != `{"keys":[1,2]}` || string(f.objects[DiscoveryKey]) != `{"issuer":"x"}` {
 		t.Fatalf("the bucket holds %q", f.objects)
@@ -202,7 +202,8 @@ func TestPublishHeals(t *testing.T) {
 		t.Fatalf("the bucket holds %q", f.objects)
 	}
 
-	// Another gateway wrote the JWKS this one now wants: no write.
+	// Another gateway wrote the JWKS this one now wants: no write, and
+	// those bytes are this node's own from now on.
 	f.set(JWKSKey, "j2")
 	c.t = c.t.Add(CheckEvery)
 	if res := publish(t, p, docs("d1", "j2")); len(res.Put) != 0 || len(res.Healed) != 0 {
@@ -210,11 +211,139 @@ func TestPublishHeals(t *testing.T) {
 	}
 	f.took()
 
-	// Changed under it while its own JWKS changed too: a write, no heal.
+	// Changed under it while its own JWKS changed too: still a heal.
 	f.set(JWKSKey, "other")
 	c.t = c.t.Add(CheckEvery)
-	if res := publish(t, p, docs("d1", "j3")); !slices.Equal(res.Put, []string{JWKSKey}) || len(res.Healed) != 0 {
-		t.Fatalf("a new JWKS over another: %+v", res)
+	if res := publish(t, p, docs("d1", "j3")); !slices.Equal(res.Put, []string{JWKSKey}) || !slices.Equal(res.Healed, res.Put) {
+		t.Fatalf("a new JWKS over another: %+v, want a heal", res)
+	}
+
+	// Its own JWKS changed, S3 still holding its last one: a write, no heal.
+	f.took()
+	c.t = c.t.Add(time.Second)
+	if res := publish(t, p, docs("d1", "j4")); !slices.Equal(res.Put, []string{JWKSKey}) || len(res.Healed) != 0 {
+		t.Fatalf("a key change: %+v, want a write and no heal", res)
+	}
+	if got := f.took(); !slices.Equal(got, []string{"get " + JWKSKey, "put " + JWKSKey}) {
+		t.Fatalf("a key change: %v, want a read of the JWKS, then its write", got)
+	}
+}
+
+// TestPublishHealsForeignWritesBetweenChecks: a foreign document is seen,
+// and counted, whenever the node writes over it, a check due or not, and
+// whatever the node writes then (the review of #2688).
+func TestPublishHealsForeignWritesBetweenChecks(t *testing.T) {
+	f := newFake()
+	p, c := newPublisher(f)
+	healsBefore := counter(heals, "jwks.json")
+	publish(t, p, docs("d", "J1"))
+
+	// A foreign write, then the node's check and a key change of its own
+	// in one pass.
+	c.t = c.t.Add(time.Minute)
+	f.set(JWKSKey, "EVIL")
+	c.t = c.t.Add(CheckEvery - time.Minute)
+	if res := publish(t, p, docs("d", "J2")); !slices.Equal(res.Healed, []string{JWKSKey}) {
+		t.Fatalf("a check with a key change over a foreign JWKS: %+v, want it healed", res)
+	}
+
+	// Another, then a key change with no check due: the read before the
+	// write still sees it.
+	c.t = c.t.Add(time.Minute)
+	f.set(JWKSKey, "EVIL2")
+	f.took()
+	c.t = c.t.Add(time.Minute)
+	if res := publish(t, p, docs("d", "J3")); !slices.Equal(res.Healed, []string{JWKSKey}) {
+		t.Fatalf("a key change over a foreign JWKS, no check due: %+v, want it healed", res)
+	}
+	if got := f.took(); !slices.Equal(got, []string{"get " + JWKSKey, "put " + JWKSKey}) {
+		t.Fatalf("no check due: %v, want a read of the JWKS before its write", got)
+	}
+	if got := counter(heals, "jwks.json") - healsBefore; got != 2 {
+		t.Fatalf("heals{jwks.json} went up by %d, want 2", got)
+	}
+	if string(f.objects[JWKSKey]) != "J3" {
+		t.Fatalf("the bucket holds %q", f.objects[JWKSKey])
+	}
+}
+
+// TestPublishSiblingGatewayLag: two gateways, one key change. B reads the
+// signer Secret a pass after A, and B's check lands in that pass. Each
+// writes over the other's JWKS once, so each counts one heal, and the
+// bucket ends with the new JWKS.
+func TestPublishSiblingGatewayLag(t *testing.T) {
+	f := newFake()
+	a, c := newPublisher(f)
+	b := New(f, "issuer")
+	b.now = c.now
+	healsBefore := counter(heals, "jwks.json")
+	publish(t, a, docs("d", "J1"))
+	publish(t, b, docs("d", "J1"))
+
+	c.t = c.t.Add(30 * time.Second)
+	if res := publish(t, a, docs("d", "J2")); len(res.Healed) != 0 {
+		t.Fatalf("A's key change over its own JWKS: %+v, want no heal", res)
+	}
+	c.t = c.t.Add(CheckEvery - 30*time.Second)
+	if res := publish(t, b, docs("d", "J1")); !slices.Equal(res.Healed, []string{JWKSKey}) {
+		t.Fatalf("B's check, its Secret read a pass old: %+v, want one heal", res)
+	}
+	c.t = c.t.Add(30 * time.Second)
+	if res := publish(t, a, docs("d", "J2")); !slices.Equal(res.Healed, []string{JWKSKey}) {
+		t.Fatalf("A's check: %+v, want one heal", res)
+	}
+	c.t = c.t.Add(30 * time.Second)
+	if res := publish(t, b, docs("d", "J2")); len(res.Put) != 0 {
+		t.Fatalf("B, once its read brings J2: %+v, want no write", res)
+	}
+	if got := counter(heals, "jwks.json") - healsBefore; got != 2 {
+		t.Fatalf("heals{jwks.json} went up by %d, want one on each gateway", got)
+	}
+	if string(f.objects[JWKSKey]) != "J2" {
+		t.Fatalf("the bucket holds %q", f.objects[JWKSKey])
+	}
+}
+
+// TestPublishFailedWrite: a write that failed may have landed. If it did,
+// those bytes are the node's own, so its next key change is no heal; if it
+// did not, a foreign document under it is still a heal.
+func TestPublishFailedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		landed bool
+		then   string
+		heal   bool
+	}{
+		{name: "landed, then a key change", landed: true, then: "J3"},
+		{name: "landed, the same JWKS", landed: true, then: "J2"},
+		{name: "did not land, over the node's own", then: "J2"},
+		{name: "did not land, over a foreign JWKS", then: "J2", heal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake()
+			p, c := newPublisher(f)
+			publish(t, p, docs("d", "J1"))
+			if tc.heal {
+				f.set(JWKSKey, "EVIL")
+			}
+			f.putErr[JWKSKey] = errors.New("timeout")
+			c.t = c.t.Add(time.Second)
+			if _, err := p.Publish(context.Background(), docs("d", "J2")); err == nil {
+				t.Fatal("the write did not fail")
+			}
+			delete(f.putErr, JWKSKey)
+			if tc.landed {
+				f.set(JWKSKey, "J2")
+			}
+			c.t = c.t.Add(time.Second)
+			res := publish(t, p, docs("d", tc.then))
+			if got := len(res.Healed) != 0; got != tc.heal {
+				t.Fatalf("%+v, want heal %v", res, tc.heal)
+			}
+			if string(f.objects[JWKSKey]) != tc.then {
+				t.Fatalf("the bucket holds %q, want %q", f.objects[JWKSKey], tc.then)
+			}
+		})
 	}
 }
 
