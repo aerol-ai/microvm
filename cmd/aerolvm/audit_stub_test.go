@@ -18,7 +18,8 @@ import (
 // audit verify proves each retention stub against the witness (#2666): a
 // head stored before the retention cutoff after it proves it, and nothing
 // else outside a pinned move does. It reads the retention anchor too, and
-// never trusts one stored after its day.
+// never trusts one stored after its day. A stub after a head the witness
+// stored after the cutoff is refuted: a FAIL.
 func TestAuditVerifyProvesStubs(t *testing.T) {
 	start := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Minute)
 	since := start.Add(6 * time.Hour)
@@ -34,8 +35,8 @@ func TestAuditVerifyProvesStubs(t *testing.T) {
 		want   string
 	}{
 		{name: "an honest stub that an old head proves", stub: 100, code: exitOK, result: auditlog.ResultPass},
-		{name: "a stub that no old head proves", stub: 250, code: exitIncomplete, result: auditlog.ResultIncomplete,
-			want: "not proven to be retention's: node-a-250 at place 251"},
+		{name: "a stub after a head stored after the cutoff", stub: 250, code: exitError, result: auditlog.ResultFail,
+			want: "refuted by the witness: node-a-250 at place 251 (a head on a record before it was stored after the cutoff)"},
 		{
 			name: "the anchor's key was written again after its day",
 			setup: func(fake *s3fake.Server, n *auditNode) {
@@ -246,22 +247,48 @@ func TestAuditSearchMarksRecordsBeforeAnUnprovenStub(t *testing.T) {
 		}
 	}
 	want := []string{"node-a-10", "node-a-11", "node-a-12", "node-a-13", "node-a-evil-0", "node-a-evil-1"}
-	if code != exitIncomplete || rep.Matched != 7 || rep.Unchecked != 6 || strings.Join(marked, " ") != strings.Join(want, " ") ||
-		len(rep.Nodes) != 1 || rep.Nodes[0].StubsAfterUnnamed != 1 {
+	// The issue's insert attack (#2666): heads on 9, 19 and 29 were all
+	// stored after the cutoff, so the stub is refuted, a FAIL. The forged
+	// records stay marked, never shown as checked.
+	if code != exitError || rep.Matched != 7 || rep.Unchecked != 6 || strings.Join(marked, " ") != strings.Join(want, " ") ||
+		len(rep.Nodes) != 1 || rep.Nodes[0].StubsAfterUnnamed != 1 || rep.Nodes[0].RefutedStubs != 1 || rep.Result != auditlog.ResultFail {
 		t.Fatalf("exit %d, %d matched, %d unchecked %v\n%s", code, rep.Matched, rep.Unchecked, marked, h.stdout.String())
 	}
 
 	h = newHarness(t)
-	if code := h.run(args...); code != exitIncomplete {
+	if code := h.run(args...); code != exitError {
 		t.Fatalf("text: exit %d\n%s", code, h.stdout.String())
 	}
 	out := h.stdout.String()
 	for _, line := range []string{
 		"node-a: 6 of the records above sit before a retention stub that follows a record no witnessed head names. No head checks them, so they may have been written in place of the real ones: node-a-10 (place 11), node-a-11 (place 12), node-a-12 (place 13), node-a-13 (place 14), node-a-evil-0 (place 15), ...",
 		"1 of these stub(s) follow a whole record no witnessed head names: node-a-stub at place 17",
+		"FAIL: 1 retention stub(s) are refuted by the witness: node-a-stub at place 17 (a head on a record before it was stored after the cutoff)",
+		"retention: stubs judged against the cutoff ",
 	} {
 		if !strings.Contains(out, line) {
 			t.Fatalf("output is missing\n  %s\nin:\n%s", line, out)
+		}
+	}
+}
+
+// The text report says which cutoff judged the stubs, that it came from
+// --retention, and where the node's own last prune cut (#2666).
+func TestPrintAuditReportNamesTheCutoff(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	cut, cp := now.Add(-30*24*time.Hour), now.Add(-30*24*time.Hour-2*time.Hour)
+	var b strings.Builder
+	printAuditReport(&b, auditReport{Result: auditlog.ResultPass, WindowStart: now, CheckedAt: now, Nodes: []auditlog.NodeReport{
+		{NodeID: "node-a", Result: auditlog.ResultPass, RetentionCutoff: &cut, CheckpointCutoff: &cp},
+		{NodeID: "node-b", Result: auditlog.ResultPass},
+	}})
+	want := "  retention: stubs judged against the cutoff 2026-11-30T12:00:00Z, from --retention 30d; the node's last prune cut at 2026-11-30T10:00:00Z\n"
+	if out := b.String(); !strings.Contains(out, want) || strings.Count(out, "retention:") != 1 {
+		t.Fatalf("report:\n%s\nwant once:\n%s", out, want)
+	}
+	for d, want := range map[time.Duration]string{30 * 24 * time.Hour: "30d", 36 * time.Hour: "36h0m0s"} {
+		if got := retentionLabel(d); got != want {
+			t.Errorf("retentionLabel(%s) = %q, want %q", d, got, want)
 		}
 	}
 }

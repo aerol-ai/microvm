@@ -325,14 +325,18 @@ func TestReapplyRevocationsSkipsRecordsBeforeAStub(t *testing.T) {
 			f := newFakeRevokes(t, h)
 			code := h.run(tailArgs(fake, start, "--witness", "s3://witness/witness/", "--yes")...)
 			out := collapseSpaces(h.stdout.String())
-			if code != exitIncomplete || len(f.made()) != 0 || !strings.Contains(out, collapseSpaces("Skipped ("+gapDetail+"):")) ||
+			// The heads on 9, 19 and 29 were stored after the cutoff, so the
+			// witness refutes the stub (#2666): the node FAILs, and none of
+			// its revokes is made without --include-failed-nodes.
+			if code != exitError || len(f.made()) != 0 || !strings.Contains(out, collapseSpaces("Skipped ("+skippedDetail+"):")) ||
 				!strings.Contains(out, collapseSpaces("token  "+tailToken+"  "+revokeCaller+"  node-a")) ||
 				!strings.Contains(out, collapseSpaces("node  "+tailNode)) {
 				t.Fatalf("calls %v\n%s", f.made(), h.transcript(code))
 			}
-			// No head will ever vouch for them, so the run never says to run
-			// again (#2649 review, P3). The stub is in the window too.
-			if stdout := h.stdout.String(); !strings.Contains(stdout, "2 revoke(s) were skipped: they sit before a gap or a retention stub, so no witnessed head will ever vouch for them. Check each one by hand.") ||
+			// Never says to run again (#2649 review, P3). The stub is in the
+			// window too.
+			if stdout := h.stdout.String(); !strings.Contains(stdout, "The export FAILED its check: 2 revoke(s) were skipped.") ||
+				!strings.Contains(stdout, fmt.Sprintf("refuted by the witness: node-a-stub at place %d", map[bool]int{false: 17, true: 16}[tc.replace])) ||
 				strings.Contains(stdout, "in a minute") || !strings.Contains(stdout, stubsLine(1)) {
 				t.Fatalf("verdict lines\n%s", h.transcript(code))
 			}
@@ -383,14 +387,15 @@ func TestReapplyRevocationsCountsStubsInTheWindow(t *testing.T) {
 				}
 				return
 			}
-			// No old head proves the stub either (#2666): the run ends on
-			// that, and never says to run again.
+			// A head on record 9, stored after the cutoff, comes before the
+			// stub, so the witness refutes it (#2666): the run FAILs, makes no
+			// call and never says to run again.
 			lines := strings.Split(strings.TrimSpace(h.stdout.String()), "\n")
-			if code != exitIncomplete || len(f.made()) != 0 ||
+			if code != exitError || len(f.made()) != 0 ||
 				!strings.Contains(out, collapseSpaces(stubsLine(1)+":")) ||
 				!strings.Contains(out, collapseSpaces(at.Time.UTC().Format(time.RFC3339)+"  node-a-stub  14  node-a")) ||
-				!strings.HasPrefix(lines[len(lines)-2], stubsLine(1)) ||
-				!strings.HasPrefix(lines[len(lines)-1], "1 retention stub(s) are not proven") ||
+				!strings.Contains(out, "refuted by the witness: node-a-stub at place 14") ||
+				!strings.HasPrefix(lines[len(lines)-1], "The export FAILED its check") ||
 				strings.Contains(out, "caught up") {
 				t.Fatalf("calls %v\n%s", f.made(), h.transcript(code))
 			}

@@ -253,12 +253,39 @@ type NodeReport struct {
 	// day ended (RetentionAnchor.StoredInItsDay). It proves nothing, and the
 	// verdict is INCOMPLETE.
 	AnchorRewritten bool `json:"retention_anchor_rewritten,omitempty"`
+	// RefutedStubs counts the retention stubs the witness refutes
+	// (stubProof): retention cut no such stub, so the verdict is FAIL.
+	// RefutedStubList lists the first few, by place, each with why.
+	RefutedStubs    int64           `json:"retention_stubs_refuted,omitempty"`
+	RefutedStubList []RetentionStub `json:"retention_stubs_refuted_list,omitempty"`
+	// StubsAfterAnchor counts the stubs after the retention anchor's record
+	// that no head stored after the cutoff comes before (stubProof): this
+	// release never cuts one there, an older one did. The verdict is
+	// INCOMPLETE. StubsAfterAnchorList lists the first few, by place.
+	StubsAfterAnchor     int64           `json:"retention_stubs_after_anchor,omitempty"`
+	StubsAfterAnchorList []RetentionStub `json:"retention_stubs_after_anchor_list,omitempty"`
+	// RetentionCutoff is the cutoff stubs were judged against: Now minus
+	// Retention, which the auditor gives (--retention). Nil with no
+	// retention or no witness: then no stub is judged.
+	RetentionCutoff *time.Time `json:"retention_cutoff,omitempty"`
+	// CheckpointCutoff is the newest cutoff the node's retention
+	// checkpoints state (their time): where its own retention stood at its
+	// last prune. Its writer chose it, so it never loosens the cutoff. It
+	// can only make the verdict stricter (CheckpointEarlier).
+	CheckpointCutoff *time.Time `json:"retention_checkpoint_cutoff,omitempty"`
+	// CheckpointEarlier: the node pruned with a cutoff more than
+	// pruneCadence before RetentionCutoff, so it keeps records longer than
+	// the retention given, and stubs were judged against too late a
+	// cutoff. With stubs met, the verdict is INCOMPLETE at best.
+	CheckpointEarlier bool `json:"retention_checkpoint_earlier,omitempty"`
 	// StubsAfterUnnamed counts the UnprovenStubs that follow a whole record
 	// no witnessed head names: the records before each, back to the last
 	// one a head vouches for, may have been written in place of the real
 	// ones (Unchecked).
 	StubsAfterUnnamed int64 `json:"retention_stubs_after_unnamed,omitempty"`
 	stubsAfterUnnamed []RetentionStub
+	// stubsMet counts every retention stub the walk met, proven or not.
+	stubsMet int64
 	// unchecked are the stretches before those stubs, by place.
 	unchecked []placeRange
 
@@ -281,6 +308,8 @@ type RetentionStub struct {
 	Time    time.Time `json:"time"`
 	// Place is where the walk checked it, as SearchNodeAt numbers places.
 	Place int64 `json:"place"`
+	// Refuted says how the witness refutes it, in RefutedStubList only.
+	Refuted string `json:"refuted,omitempty"`
 }
 
 // stubWindow sorts the stubs the walk meets into in and out of the window
@@ -376,8 +405,34 @@ func (s *stubWindow) count(rep *NodeReport, n int64, sts []RetentionStub) {
 // walk, so an old pinned move, copied in after a record a head named long
 // after the move, would otherwise prove its copy (#2685 review r2, P2-2).
 //
-// Anything else is unproven, and the verdict is INCOMPLETE. A record's own
-// time never proves anything: its writer chose that too.
+// Anything else is unproven. A record's own time never proves anything:
+// its writer chose that too. An unproven stub the witness refutes makes
+// the verdict FAIL (#2666): retention cut no such stub. The witness stores
+// heads in chain order, a head names the node's newest record when it is
+// stored, and an honest writer cuts a stub only at or before its anchor's
+// record, a head stored before its cutoff. So it refutes a stub, outside
+// a move's frame, when a head on a record before it was first stored after
+// the cutoff (plus pendingSkew): the stub's record was written after that,
+// too new for retention. So the first head after it was stored after the
+// cutoff too; the head before it is the one the walk can rely on seeing,
+// while one it does not see may come first after it.
+//
+// A stub after the anchor's record is one this release never cuts, but
+// v0.8.0 and older cut every record older than the cutoff, anchor or not
+// (#2682 came after). So such a stub is honest if an older release cut it,
+// or forged if not: never a PASS, but INCOMPLETE, not FAIL (#2732 review
+// P2-1). A day later the anchor comes after it. Nothing the node writes may
+// tell the two apart: a taken-over writer would forge it.
+//
+// The rule holds only while the servers' retention is at least the one given
+// (--retention): with a longer one given, the cutoff is too early and an
+// honest stub after it fails. Any other unproven stub stays INCOMPLETE:
+// no witness or no retention given, no head stored after the cutoff
+// before it, or a stub a pin must prove (moves carry old stubs onto a node
+// long after their cutoff). A stub after a record no head names, before a
+// head stored before the cutoff, is one of them: old releases cut runs of
+// stubs that look so (the spill drain), and the witness's times do not
+// tell those from forged ones.
 type stubProof struct {
 	// provers are the hashes of the heads stored before the cutoff.
 	provers map[string]bool
@@ -411,6 +466,18 @@ type stubProof struct {
 	// headerAt: namedAt of the record before the header.
 	headerNamed bool
 	headerAt    time.Time
+
+	// What the witness refutes (#2666). cutoff is zero when nothing can
+	// judge a stub: no witness, or no retention given.
+	cutoff time.Time
+	// lateBefore: the walk passed a record a head first stored after the
+	// cutoff names. anchorHash is the anchor when it can refute (stored in
+	// its day, before the cutoff); anchorBefore: the walk passed its record.
+	lateBefore   bool
+	anchorHash   string
+	anchorBefore bool
+	refuted      stubGroup
+	afterAnchor  stubGroup
 }
 
 // lastRecord is the record the walk met last; ok is false at the start and
@@ -447,11 +514,15 @@ type stubGroup struct {
 // place where its stretch began: the first record since the last stub or
 // gap.
 func (p *stubProof) see(ev Event, place, from int64, frame *ImportReport) {
+	headed := p.witnessed && p.named[ev.EventHash]
 	if ev.Kind == KindRetentionRedacted {
 		// Its prev_hash is its writer's choice: nothing after it fixes the
 		// hash of the stub before it.
 		p.settle(frame)
 		st := RetentionStub{EventID: ev.EventID, Time: ev.Time.UTC(), Place: place}
+		if frame == nil {
+			p.judgeStub(st)
+		}
 		switch named := namedFrame(frame); {
 		case !p.witnessed || !p.prev.ok || !p.prev.whole || p.named[p.prev.hash]:
 			p.waiting = &waitingStub{st: st, frame: frame}
@@ -481,6 +552,12 @@ func (p *stubProof) see(ev Event, place, from int64, frame *ImportReport) {
 	p.headerNamed = ev.Kind == KindAuditImport && p.witnessed && p.prev.ok && p.prev.whole && p.named[p.prev.hash]
 	p.headerAt = p.namedAt[p.prev.hash]
 	p.prev = lastRecord{ok: true, whole: ev.Kind != KindRetentionRedacted, hash: ev.EventHash}
+	if headed {
+		// A head names this record: every record after it was written
+		// after the witness first stored that head.
+		p.lateBefore = p.lateBefore || p.late(p.namedAt[ev.EventHash])
+		p.anchorBefore = p.anchorBefore || ev.EventHash == p.anchorHash
+	}
 	// A stub keeps its record's hash, so a prover can name a stub too.
 	if p.provers[ev.EventHash] {
 		if w := p.waiting; w != nil && w.pin != nil {
@@ -546,6 +623,40 @@ func (g *stubGroup) add(st RetentionStub) {
 	if len(g.first) < maxProblems {
 		g.first = append(g.first, st)
 	}
+}
+
+// pruneCadence is how far a node's last prune may lag the cutoff of the
+// retention it prunes with: it prunes at boot and every 24 hours
+// (internal/service), plus RetentionAnchorMargin for its clock.
+const pruneCadence = 24*time.Hour + RetentionAnchorMargin
+
+// refutedLateBefore is why a stub is refuted, in RefutedStubList.
+const refutedLateBefore = "a head on a record before it was stored after the cutoff"
+
+// late reports whether a head first stored at at came after the cutoff,
+// by more than pendingSkew: a record written after it, by a node clock
+// that far behind the witness, may still be dated before the cutoff.
+func (p *stubProof) late(at time.Time) bool {
+	return !p.cutoff.IsZero() && at.After(p.cutoff.Add(pendingSkew))
+}
+
+// judgeStub refutes a stub outside a move's frame when the walk passed a
+// record a head first stored after the cutoff names, and files one after
+// the anchor's record, which an older release may have cut.
+func (p *stubProof) judgeStub(st RetentionStub) {
+	switch {
+	case p.cutoff.IsZero():
+	case p.lateBefore:
+		p.refute(st, refutedLateBefore)
+	case p.anchorBefore:
+		p.afterAnchor.add(st)
+	}
+}
+
+// refute adds st to the refuted stubs, why.
+func (p *stubProof) refute(st RetentionStub, why string) {
+	st.Refuted = why
+	p.refuted.add(st)
 }
 
 // commonFrame is the innermost frame both a and b sit in, or nil. Frames
@@ -626,6 +737,8 @@ func (p *stubProof) finish(rep *NodeReport) {
 		return sts[:min(len(sts), maxProblems)]
 	}
 	rep.UnprovenStubList = byPlace(listed)
+	rep.RefutedStubs, rep.RefutedStubList = p.refuted.n, byPlace(slices.Clone(p.refuted.first))
+	rep.StubsAfterAnchor, rep.StubsAfterAnchorList = p.afterAnchor.n, byPlace(slices.Clone(p.afterAnchor.first))
 	rep.stubsAfterUnnamed = byPlace(after)
 	// In walk order, so Unchecked can search by place. A range a pin
 	// vouches for is dropped in place.
@@ -785,6 +898,9 @@ type nodeVerifier struct {
 	stubs stubWindow
 	// proof checks that retention cut each stub met (#2666).
 	proof stubProof
+	// checkpointID names the retention checkpoint whose time is
+	// CheckpointCutoff.
+	checkpointID string
 	// stretchFrom is the place of the first record since the walk last
 	// resumed after a gap or passed a retention stub.
 	stretchFrom int64
@@ -888,6 +1004,9 @@ func (v *nodeVerifier) noteProvers() {
 		return
 	}
 	cutoff := v.in.Now.Add(-v.in.Retention)
+	c := cutoff.UTC()
+	v.rep.RetentionCutoff = &c
+	v.proof.cutoff = cutoff
 	heads := slices.Clone(v.in.Heads)
 	if v.in.Prior != nil {
 		heads = append(heads, *v.in.Prior)
@@ -909,6 +1028,7 @@ func (v *nodeVerifier) noteProvers() {
 			a.Day.Format("2006-01-02"), a.Head.At.UTC().Format(time.RFC3339), why)
 	case a.Head.At.Before(cutoff):
 		v.proof.provers[a.Head.HeadHex] = true
+		v.proof.anchorHash = a.Head.HeadHex
 	}
 }
 
@@ -957,6 +1077,13 @@ func (v *nodeVerifier) feed(ev Event, where string) bool {
 		// verifier must not trust (D5): check its own hash and step over it.
 		if ev.EventHash != HashEvent(strings.TrimSpace(ev.PrevHash), ev) {
 			v.fail("%s: retention checkpoint %s has a wrong event_hash", where, ev.EventID)
+			return true
+		}
+		// Its time is the cutoff the node pruned with. Only a check that
+		// can make the verdict stricter reads it (finish).
+		if cp := v.rep.CheckpointCutoff; cp == nil || ev.Time.After(*cp) {
+			t := ev.Time.UTC()
+			v.rep.CheckpointCutoff, v.checkpointID = &t, ev.EventID
 		}
 		return true
 	}
@@ -980,6 +1107,9 @@ func (v *nodeVerifier) feed(ev Event, where string) bool {
 		v.rep.EvidenceTo = &t
 	}
 	v.rep.RecordsChecked++
+	if ev.Kind == KindRetentionRedacted {
+		v.rep.stubsMet++
+	}
 	from := v.stretchFrom
 	switch {
 	case ev.Kind == KindRetentionRedacted:
@@ -1554,17 +1684,69 @@ func (v *nodeVerifier) finish() {
 				m, stubNames(v.rep.stubsAfterUnnamed))
 		}
 	}
+	v.judgeStubs()
 	switch {
 	case v.rep.problems > 0:
 		v.rep.Result = ResultFail
 		if extra := v.rep.problems - len(v.rep.Problems); extra > 0 {
 			v.rep.Problems = append(v.rep.Problems, fmt.Sprintf("... and %d more problems", extra))
 		}
-	case hasStale(v.rep.Pending), v.rep.AfterNewestHeadStale, v.rep.UnprovenStubs > 0, v.rep.AnchorRewritten:
+	case hasStale(v.rep.Pending), v.rep.AfterNewestHeadStale, v.rep.UnprovenStubs > 0, v.rep.StubsAfterAnchor > 0, v.rep.AnchorRewritten, v.rep.CheckpointEarlier:
 		v.rep.Result = ResultIncomplete
 	default:
 		v.rep.Result = ResultPass
 	}
+}
+
+// judgeStubs reports the stubs the witness refutes, a FAIL, and checks
+// the cutoff against the node's own retention checkpoint. The checkpoint
+// is its writer's word, so it only ever makes the verdict stricter: a
+// checkpoint stated later than the cutoff loosens nothing (a forged one
+// may say now), and one far earlier says the node keeps records longer
+// than --retention, so the stubs were judged against too late a cutoff.
+func (v *nodeVerifier) judgeStubs() {
+	cut, cp := v.rep.RetentionCutoff, v.rep.CheckpointCutoff
+	if cut == nil {
+		return
+	}
+	retention := formatDays(v.in.Retention)
+	if n := v.rep.RefutedStubs; n > 0 {
+		hint := ""
+		if cp != nil && cp.After(*cut) {
+			hint = fmt.Sprintf(" The node's retention checkpoint %s says it keeps records back to %s, after this cutoff: if the servers' SB_SECRET_AUDIT_RETENTION_DAYS is shorter than %s, run again with --retention %s",
+				v.checkpointID, cp.Format(time.RFC3339), retention, retentionSince(v.in.Now, *cp))
+		}
+		v.fail("%d retention stub(s) are refuted by the witness: %s. Retention cuts a record only once it is older than the cutoff %s (a retention of %s), and only before a head the witness stored by then. The witness shows these were not: each stands for a record that was never written, or hides one that was.%s",
+			n, refutedNames(v.rep.RefutedStubList), cut.Format(time.RFC3339), retention, hint)
+	}
+	if n := v.rep.StubsAfterAnchor; n > 0 {
+		v.warn("%d retention stub(s) come after the retention anchor's record: %s. This release never cuts a stub there, but a release before v0.8.1 did. So each is honest if an older release cut it, or forged if not: this is not a pass. Check them against your own copy of the log, and verify again after a day, when the anchor comes after them",
+			n, stubNames(v.rep.StubsAfterAnchorList))
+	}
+	if cp != nil && v.rep.stubsMet > 0 && cp.Before(cut.Add(-pruneCadence)) {
+		v.rep.CheckpointEarlier = true
+		v.warn("the node's retention checkpoint %s says its last prune kept records back to %s, more than a day before the cutoff %s of a retention of %s. So the node keeps records longer than that, or stopped pruning then, and its %d retention stub(s) were judged against too late a cutoff: this is not a pass. Run again with --retention %s",
+			v.checkpointID, cp.Format(time.RFC3339), cut.Format(time.RFC3339), retention, v.rep.stubsMet, retentionSince(v.in.Now, *cp))
+	}
+}
+
+// retentionSince is the --retention, in whole days, whose cutoff at now is
+// no earlier than cp.
+func retentionSince(now, cp time.Time) string {
+	return fmt.Sprintf("%dd", max(1, int(now.Sub(cp)/(24*time.Hour))))
+}
+
+// refutedNames is the first few refuted stubs, each with why.
+func refutedNames(sts []RetentionStub) string {
+	const show = 5
+	var names []string
+	for _, st := range sts[:min(len(sts), show)] {
+		names = append(names, fmt.Sprintf("%s at place %d (%s)", st.EventID, st.Place, st.Refuted))
+	}
+	if len(sts) > show {
+		names = append(names, "...")
+	}
+	return strings.Join(names, "; ")
 }
 
 func hasStale(ps []PendingHead) bool {

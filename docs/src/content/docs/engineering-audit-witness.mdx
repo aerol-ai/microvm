@@ -120,6 +120,21 @@ The verifier exits with `0` for PASS, `1` for FAIL and `3` for INCOMPLETE. Code 
 
 It also never sorts exported batches by their names. A retention trim starts the byte offsets in batch names again in the middle of a day. So the verifier follows the chain itself: each batch's first record names the hash it follows.
 
+INCOMPLETE is not a pass. Nothing contradicts the witness, but something is not proven yet: an export that is behind, records after the last head of a server that stopped, or a retention stub that nothing can judge. Run the check again once the export catches up. For each record it lists, compare your own copy of the log, such as your SIEM. Do not file an INCOMPLETE report as proof.
+
+### Retention stubs
+
+Retention cuts some old records down to a stub. A stub keeps only the record's time, ID and links, so its hash cannot be checked. Whoever writes the export chooses it. A forged stub can join forged records to the real chain, or hide a real record.
+
+The verifier judges each stub by when the witness stored the heads around it, never by a record's own time. The writer chose those. The cutoff is now minus `--retention`, by the clock of the host that runs the check. Run it on a host whose clock is synced: the check allows the witness's clock and its own to differ by about two minutes. The report prints the cutoff it used.
+
+- **Proven.** A head the witness stored before the cutoff comes after the stub. The result can be PASS.
+- **Refuted.** A head the witness stored after the cutoff comes before the stub. The witness stores heads in chain order, so the stub's record came after that head. Retention never cuts a record that new. The result is FAIL.
+- **After the anchor.** The retention anchor comes before the stub (the server's last head of the day before the cutoff). This release cuts nothing after its anchor, but a release before v0.8.1 did. So the stub is honest if an older release cut it, or forged if not. The result is INCOMPLETE. Check it against your own copy of the log, and run the check again a day later, when the anchor comes after it.
+- **Neither.** Nothing proves or refutes it. That is the case for forged records among records older than the cutoff. The result is INCOMPLETE, and the report lists the stub.
+
+The cutoff comes from the auditor, never from the server. A server writes a retention checkpoint record when it trims its log, with the cutoff it used. That record is the server's own word, so a taken-over server can forge it. It can only make the result stricter: when it says the server keeps records more than a day longer than `--retention`, or stopped trimming then, the result is INCOMPLETE, and the report names the value to run again with.
+
 ## Records a move carries
 
 Each server's records sit in its own chain, among every other sandbox's. So a single record cannot be proven on its own: the walk from it to a stored head needs every record in between. Once a server is deleted with no export, none of its records can be proven, wherever a copy sits.
@@ -141,6 +156,8 @@ The witness proves one thing well. Someone who takes over a server *after* a hea
 
 - **The newest records.** Heads go out every 30 seconds. Records written since the last one can still be rewritten.
 - **A server that was taken over before it wrote.** It can store a forged chain from the start.
+- **Forged records behind a stub, among old records.** Among records older than the retention cutoff, the heads around a stub were all stored before the cutoff. Their times cannot tell a forged stub from one retention cut. The check says INCOMPLETE there, never PASS, and lists the stubs: check them against your own copy of the log.
+- **A wrong `--retention`.** A value shorter than the servers' lets stubs pass that it should not. The server's checkpoint then makes the result INCOMPLETE, but only if the server wrote a true one. A longer value can FAIL an honest stub. Give the servers' real `SB_SECRET_AUDIT_RETENTION_DAYS`.
 - **Records right after a move at the start of a check.** `aerolvm audit verify` reads heads from the UTC day before `--since`. Say a sandbox moved onto a server in about the last minute before that day began. Someone who later takes over the server can hide the records it wrote in the next 30 seconds or so behind a copy of that move, and the check still passes. It needs that timing, or a witness outage, or a server that wrote nothing for a while. To cover it, start `--since` one day before the range you need.
 - **Who wrote a head.** Servers in a cluster share one cloud role, so one server can write into another server's key. It cannot erase anything, because the lock stops that. It can make the other server's next start fail, if the foreign head is still the newest then. The victim notices on its next check and raises an alert. CloudTrail data events on the bucket show the writer.
 - **Every foreign write.** A write can land between a server's read and its own send. The server's own version then buries it, and no alert fires. Only the verifier sees it. S3's conditional writes could close that gap. We found no AWS documentation saying they work with Object Lock, so the witness does not rely on them.

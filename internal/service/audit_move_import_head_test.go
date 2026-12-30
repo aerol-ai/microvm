@@ -81,8 +81,13 @@ func (r *importHeadRig) cutAndVerify(t *testing.T) auditlog.NodeReport {
 		heads = append(heads, auditlog.WitnessedHead{HeadHex: h.HeadHex, At: h.Observed, Ref: fmt.Sprintf("head %d", i)})
 	}
 	r.wB.mu.Unlock()
+	// The check runs as if 40 days on, and every head is old by then. Its
+	// cutoff is half an hour after now, a day after the checkpoint this
+	// prune wrote, as a node that prunes daily keeps it: a checkpoint more
+	// than a day older would say the node keeps records longer than
+	// --retention, which is never a pass (pkg/auditlog judgeStubs).
 	rep, err := auditlog.VerifyNode(ctx, auditlog.NodeInput{NodeID: "worker-b", Since: r.now.Add(-72 * time.Hour), Now: r.now.Add(40 * 24 * time.Hour),
-		MaxLag: 41 * 24 * time.Hour, Local: bytes.NewReader(raw), Heads: heads, Pins: witnessesPins{"worker-a": r.wA}, Retention: 30 * 24 * time.Hour})
+		MaxLag: 41 * 24 * time.Hour, Local: bytes.NewReader(raw), Heads: heads, Pins: witnessesPins{"worker-a": r.wA}, Retention: 40*24*time.Hour - 30*time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
