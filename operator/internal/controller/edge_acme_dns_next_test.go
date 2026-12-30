@@ -157,6 +157,12 @@ func (g *nextLoginRig) point(full string) {
 	g.dns.cnames["_acme-challenge."+edgeDomain] = full
 }
 
+// later moves the clock to the checker's next lookup of a check that
+// passed. The switch needs nextLoginConfirmations OK answers in a row,
+// each from its own lookup, so a test that points the CNAME at the held
+// login runs a pass after later() to see the switch.
+func (g *nextLoginRig) later() { g.now = g.now.Add(edgeDNSInterval) }
+
 func wantEvents(t *testing.T, got []string, want ...string) {
 	t.Helper()
 	if len(got) != len(want) {
@@ -209,6 +215,11 @@ func TestNextACMEDNSLoginRotation(t *testing.T) {
 	// Aerol moves the CNAME.
 	g.point(newLogin.FullDomain)
 	g.pass()
+	if u := g.inUse(); *u != oldLogin || len(g.events()) != 0 {
+		t.Fatalf("in use %v after one answer, want no switch yet", u)
+	}
+	g.later()
+	g.pass()
 	if u := g.inUse(); u == nil || *u != newLogin {
 		t.Fatalf("in use %v after the CNAME moved, want the new login", u)
 	}
@@ -250,6 +261,8 @@ func TestNextACMEDNSLoginSwitchesOnTheCNAME(t *testing.T) {
 			_ = g.events()
 			tc.cell(g)
 			g.point(newLogin.FullDomain)
+			g.pass()
+			g.later()
 			g.pass()
 			if u := g.inUse(); *u != newLogin || g.held() != nil {
 				t.Fatalf("in use %v, held %v; want the switch", u, g.held())
@@ -326,6 +339,8 @@ func TestNextACMEDNSLoginAnotherOffered(t *testing.T) {
 	g.offer(&nlOther)
 	g.point(newLogin.FullDomain)
 	g.pass()
+	g.later()
+	g.pass()
 	if *g.inUse() != newLogin || *g.held() != nlOther || !sameStrings(g.acks(), []string{"stored " + nlOther.FullDomain}) {
 		t.Fatalf("in use %v, held %v, acks %q; want a switch to the held one, then the offered one stored", g.inUse(), g.held(), g.acks())
 	}
@@ -348,7 +363,7 @@ func TestNextACMEDNSLoginRefused(t *testing.T) {
 	nextNotOurs := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: NextACMEDNSLoginSecret("prod"), Namespace: testNS}, Data: map[string][]byte{"note": []byte("a person's")}}
 	writeFails := interceptor.Funcs{Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 		if obj.GetName() == NextACMEDNSLoginSecret("prod") {
-			return errors.New("denied by the bank's admission policy")
+			return webhookDenial(obj)
 		}
 		return cl.Create(ctx, obj, opts...)
 	}}
@@ -366,7 +381,7 @@ func TestNextACMEDNSLoginRefused(t *testing.T) {
 		{"DNS check settings that cannot be used", map[string]string{edgedns.AnnotationCheck: "maybe"}, nil, nil, newLogin, "the DNS check's settings are invalid"},
 		{"a login Secret that is not this cell's", nil, nil, []client.Object{notOurs}, newLogin, "cannot put it in the login Secret: Secret aerolvm-system/edge-acme-dns-login is there and is not this cell's"},
 		{"a held Secret that is not this cell's", nil, nil, []client.Object{nextNotOurs}, newLogin, "cannot write Secret prod-edge-acme-dns-next"},
-		{"a held Secret the cluster refuses", nil, &writeFails, nil, newLogin, "denied by the bank's admission policy"},
+		{"a held Secret the cluster refuses", nil, &writeFails, nil, newLogin, "cannot write Secret prod-edge-acme-dns-next, to hold the new acme-dns login for sub-1.acme.aerol.net: the write failed (reason Forbidden); the next pass tries again"},
 		{"a login that is not one", nil, nil, nil, bad, "the remote cell offers an acme-dns login this operator refuses"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -432,6 +447,8 @@ func TestNextACMEDNSLoginSecretTakenAfterTheStore(t *testing.T) {
 
 	g.point(newLogin.FullDomain)
 	g.pass()
+	g.later()
+	g.pass()
 	if u := g.inUse(); u == nil || *u != oldLogin {
 		t.Fatalf("in use %v, want the person's Secret as it was", u)
 	}
@@ -483,10 +500,12 @@ func TestNextACMEDNSLoginRetries(t *testing.T) {
 		g.pass()
 		g.point(newLogin.FullDomain)
 		g.pass()
+		g.later()
+		g.pass()
 		if *g.inUse() != oldLogin || *g.held() != newLogin || len(g.acks()) != 1 {
 			t.Fatalf("in use %v, held %v, acks %q; want no switch yet", g.inUse(), g.held(), g.acks())
 		}
-		if ev := g.events(); len(ev) != 2 || !strings.Contains(ev[1], "Warning ACMEDNSLoginRefused cannot write Secret edge-acme-dns-login, to switch to the acme-dns login for sub-1.acme.aerol.net: etcd is down") {
+		if ev := g.events(); len(ev) != 2 || !strings.Contains(ev[1], "Warning ACMEDNSLoginRefused cannot write Secret edge-acme-dns-login, to switch to the acme-dns login for sub-1.acme.aerol.net: the write failed (reason Unknown); the next pass tries again") {
 			t.Fatalf("events %q", ev)
 		}
 		updateFails = false
@@ -516,6 +535,8 @@ func TestNextACMEDNSLoginRetries(t *testing.T) {
 		g.offer(&newLogin)
 		g.pass()
 		g.point(newLogin.FullDomain)
+		g.pass()
+		g.later()
 		g.pass()
 		if *g.inUse() != newLogin || g.held() == nil {
 			t.Fatalf("in use %v, held %v; want the switch, and the copy left", g.inUse(), g.held())
@@ -674,7 +695,14 @@ func TestNextACMEDNSLoginAfterALeakedSwitchedAck(t *testing.T) {
 	}
 	wantEvents(t, g.events(), "ACMEDNSLoginStored")
 
-	// Its own check sees the CNAME at the held login: it switches.
+	// Its own check sees the CNAME at the held login, in two lookups in a
+	// row: it switches.
+	g.fullPass()
+	if *g.inUse() != oldLogin {
+		t.Fatal("switched on one answer")
+	}
+	g.wantChallengeHeld(1, true)
+	g.later()
 	g.fullPass()
 	if u := g.inUse(); *u != newLogin || g.held() != nil {
 		t.Fatalf("in use %v, held %v; want the switch", u, g.held())
@@ -703,11 +731,32 @@ func TestNextACMEDNSLoginChallengeHeldGauge(t *testing.T) {
 		exists bool
 	}{
 		{"the CNAME at the login in use", nil, nil, 1, true},
-		{"the CNAME at the held login", nil, func(g *nextLoginRig) {
+		{"the CNAME at the held login, one answer so far", nil, func(g *nextLoginRig) {
 			g.offer(&newLogin)
 			g.fullPass()
 			g.point(newLogin.FullDomain)
 		}, 1, true},
+		{"the CNAME at the held login, switched", nil, func(g *nextLoginRig) {
+			g.offer(&newLogin)
+			g.fullPass()
+			g.point(newLogin.FullDomain)
+			g.fullPass()
+			g.later()
+		}, 1, true},
+		{"the CNAME at the held login, the switch refused", nil, func(g *nextLoginRig) {
+			g.offer(&newLogin)
+			g.fullPass()
+			ctx := context.Background()
+			if err := g.cl.Delete(ctx, ownedSecret(g.t, g.c, nextLoginName, oldLogin, time.Time{})); err != nil {
+				g.t.Fatal(err)
+			}
+			if err := g.cl.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: nextLoginName, Namespace: testNS}, Data: loginData(oldLogin)}); err != nil {
+				g.t.Fatal(err)
+			}
+			g.point(newLogin.FullDomain)
+			g.fullPass()
+			g.later()
+		}, 0, true},
 		{"the CNAME at another login, none held", nil, func(g *nextLoginRig) { g.point(nlOther.FullDomain) }, 0, true},
 		{"the CNAME at another login, one held", nil, func(g *nextLoginRig) {
 			g.offer(&newLogin)
@@ -753,4 +802,211 @@ func TestNextACMEDNSLoginGaugeForgotten(t *testing.T) {
 	g.wantChallengeHeld(1, true)
 	g.r.forgetEdge(types.NamespacedName{Namespace: g.c.Namespace, Name: g.c.Name})
 	g.wantChallengeHeld(0, false)
+}
+
+// webhookDenial is an admission webhook's refusal of a Secret that quotes
+// what it refused, as some webhooks do.
+func webhookDenial(obj client.Object) error {
+	quoted := ""
+	if s, ok := obj.(*corev1.Secret); ok {
+		quoted = string(s.Data["password"])
+	}
+	return &apierrors.StatusError{ErrStatus: metav1.Status{Status: metav1.StatusFailure, Code: 403, Reason: metav1.StatusReasonForbidden,
+		Message: `admission webhook "secrets.policy.example" denied the request: data.password "` + quoted + `" is not allowed here`}}
+}
+
+// The one-way switch waits for nextLoginConfirmations OK answers in a
+// row, each from its own lookup. Passes that read one answer again do not
+// count, and an answer that is not OK starts the count again.
+func TestNextACMEDNSLoginTwoAnswers(t *testing.T) {
+	g := newNextLoginRig(t, nil, nil)
+	g.offer(&newLogin)
+	g.pass()
+	_ = g.events()
+	notYet := func(when string) {
+		t.Helper()
+		if u := g.inUse(); *u != oldLogin || g.held() == nil || len(g.events()) != 0 {
+			t.Fatalf("%s: in use %v, held %v; want no switch yet", when, u, g.held())
+		}
+	}
+	g.point(newLogin.FullDomain)
+	g.pass()
+	g.once()
+	g.once()
+	notYet("one OK answer, read three times")
+
+	// The next lookup fails: the count starts again.
+	g.dns.mu.Lock()
+	g.dns.err = &net.DNSError{Err: "i/o timeout", IsTimeout: true}
+	g.dns.mu.Unlock()
+	g.later()
+	g.pass()
+	g.dns.mu.Lock()
+	g.dns.err = nil
+	g.dns.mu.Unlock()
+	g.later()
+	g.pass()
+	notYet("OK, failed, OK")
+
+	g.later()
+	g.pass()
+	if u := g.inUse(); *u != newLogin || g.held() != nil {
+		t.Fatalf("in use %v, held %v after two OK answers in a row; want the switch", u, g.held())
+	}
+	wantEvents(t, g.events(), "Normal ACMEDNSLoginSwitched")
+}
+
+// A switch refused while the CNAME leads to the held login: renewals
+// fail, since cert-manager's account holds the old login. The gauge says
+// 0 then, so AerolVMEdgeACMEDNSLoginNotHeld fires (review of #2695, P3-1).
+func TestNextACMEDNSLoginGaugeAfterARefusedSwitch(t *testing.T) {
+	g := newNextLoginRig(t, nil, nil)
+	t.Cleanup(func() { edgeACMEDNSChallengeHeld.DeleteLabelValues(g.c.Namespace, g.c.Name) })
+	g.offer(&newLogin)
+	g.fullPass()
+	ctx := context.Background()
+	if err := g.cl.Delete(ctx, ownedSecret(t, g.c, nextLoginName, oldLogin, time.Time{})); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.cl.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: nextLoginName, Namespace: testNS}, Data: loginData(oldLogin)}); err != nil {
+		t.Fatal(err)
+	}
+	g.point(newLogin.FullDomain)
+	g.fullPass()
+	// One answer: the held login is where the CNAME leads, so 1.
+	g.wantChallengeHeld(1, true)
+	for i := 0; i < 3; i++ {
+		g.later()
+		g.fullPass()
+		if *g.inUse() != oldLogin || g.held() == nil {
+			t.Fatalf("pass %d: in use %v, held %v; want the switch refused", i, g.inUse(), g.held())
+		}
+		g.wantChallengeHeld(0, true)
+	}
+	// Three refused passes, one Warning.
+	wantEvents(t, g.events(), "ACMEDNSLoginStored", "Warning ACMEDNSLoginRefused Aerol points the name at the acme-dns login for sub-1.acme.aerol.net, but this operator cannot put it in the login Secret")
+}
+
+// nextLoginKeep counts from the last store, not from the Secret's
+// creation: a later login is written over the same Secret (review of
+// #2695, P3-2). A Secret from an operator before the annotation, or with
+// one that does not parse, counts from its creation.
+func TestNextACMEDNSLoginKeepCountsFromTheStore(t *testing.T) {
+	c := testCluster()
+	g := newNextLoginRig(t, nil, nil, ownedSecret(t, c, NextACMEDNSLoginSecret("prod"), newLogin, time.Date(2027, 1, 15, 3, 0, 0, 0, time.UTC)))
+	// nlOther is offered while newLogin, written 5 h ago, is held, and the
+	// CNAME is known to point at neither: nlOther is written over it.
+	g.offer(&nlOther)
+	g.pass()
+	if h := g.held(); h == nil || *h != nlOther {
+		t.Fatalf("held %v, want the offered one stored over the old copy", h)
+	}
+	storedAt := g.now
+	var s corev1.Secret
+	if err := g.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: NextACMEDNSLoginSecret("prod")}, &s); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Annotations[AnnotationNextLoginStored]; got != storedAt.UTC().Format(time.RFC3339) {
+		t.Fatalf("%s = %q, want the store time", AnnotationNextLoginStored, got)
+	}
+	_ = g.events()
+
+	// A leader change: the cell offers nothing. Stored 2 minutes ago, it
+	// stays.
+	g.now = g.now.Add(2 * time.Minute)
+	g.offer(nil)
+	g.pass()
+	if h := g.held(); h == nil || *h != nlOther {
+		t.Fatalf("held %v two minutes after the store, want it kept", h)
+	}
+	// Past the keep, counted from the store, it goes.
+	g.now = storedAt.Add(nextLoginKeep + time.Minute)
+	g.pass()
+	if g.held() != nil {
+		t.Fatalf("held %v past the keep, want it dropped", g.held())
+	}
+	wantEvents(t, g.events(), "Normal ACMEDNSLoginWithdrawn Aerol no longer offers the acme-dns login for sub-2.acme.aerol.net")
+
+	// An annotation that does not parse: the creation time counts.
+	old := ownedSecret(t, c, NextACMEDNSLoginSecret("prod"), newLogin, time.Date(2027, 1, 15, 3, 0, 0, 0, time.UTC))
+	old.Annotations = map[string]string{AnnotationNextLoginStored: "yesterday"}
+	g = newNextLoginRig(t, nil, nil, old)
+	g.pass()
+	if g.held() != nil {
+		t.Fatalf("held %v, created 5 h ago with a bad store time; want it dropped", g.held())
+	}
+}
+
+// The webhook edge: an admission webhook's answer may quote the Secret it
+// refused, password and all. The event names the API server's reason
+// code, never the answer's text (review of #2695). events() fails the
+// test on a password.
+func TestNextACMEDNSLoginWriteErrorsHoldNoPassword(t *testing.T) {
+	funcs := interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		if obj.GetName() == nextLoginName {
+			return webhookDenial(obj)
+		}
+		return cl.Update(ctx, obj, opts...)
+	}}
+	g := newNextLoginRig(t, &funcs, nil)
+	g.offer(&newLogin)
+	g.pass()
+	g.point(newLogin.FullDomain)
+	g.pass()
+	g.later()
+	g.pass()
+	if *g.inUse() != oldLogin {
+		t.Fatal("switched through a refused write")
+	}
+	ev := g.events()
+	wantEvents(t, ev, "ACMEDNSLoginStored", "Warning ACMEDNSLoginRefused cannot write Secret edge-acme-dns-login, to switch to the acme-dns login for sub-1.acme.aerol.net: the write failed (reason Forbidden); the next pass tries again")
+	if strings.Contains(ev[1], "admission webhook") {
+		t.Fatalf("event %q holds the webhook's answer", ev[1])
+	}
+	if got := writeRefused(errors.New("etcd is down")); got != "the write failed (reason Unknown)" {
+		t.Fatalf("writeRefused of a plain error = %q", got)
+	}
+}
+
+// A Secret by the held login's name that is not a login this operator
+// holds is never switched to, whatever the CNAME says: one that is not
+// this cell's (a person's), or one whose login is not one (an empty
+// password would leave cert-manager's account unusable). An offer then
+// stores over this cell's own, and never touches a person's.
+func TestNextACMEDNSLoginHeldCopyNotUsable(t *testing.T) {
+	c := testCluster()
+	notALogin := enrollwire.ACMEDNSLogin{Username: "u-9", Password: "", Subdomain: "sub-9", FullDomain: "sub-9.acme.aerol.net"}
+	persons := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: NextACMEDNSLoginSecret("prod"), Namespace: testNS}, Data: loginData(nlOther)}
+	for _, tc := range []struct {
+		name   string
+		secret *corev1.Secret
+		points string
+		stores bool
+	}{
+		{"not this cell's", persons, nlOther.FullDomain, false},
+		{"not a login", ownedSecret(t, c, NextACMEDNSLoginSecret("prod"), notALogin, time.Date(2027, 1, 15, 7, 0, 0, 0, time.UTC)), notALogin.FullDomain, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newNextLoginRig(t, nil, nil, tc.secret.DeepCopy())
+			g.point(tc.points)
+			g.pass()
+			g.later()
+			g.pass()
+			if *g.inUse() != oldLogin || len(g.acks()) != 0 || len(g.events()) != 0 {
+				t.Fatalf("in use %v, acks %q; want the login in use kept and nothing done", g.inUse(), g.acks())
+			}
+			g.offer(&newLogin)
+			g.pass()
+			if stored := g.held() != nil && *g.held() == newLogin; stored != tc.stores {
+				t.Fatalf("held %v; want the offer stored %v", g.held(), tc.stores)
+			}
+			if !tc.stores {
+				var s corev1.Secret
+				if err := g.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: NextACMEDNSLoginSecret("prod")}, &s); err != nil || loginFromSecret(s.Data) != nlOther || len(s.OwnerReferences) != 0 {
+					t.Fatalf("the person's Secret %+v, %v; want it untouched", s.ObjectMeta, err)
+				}
+				wantEvents(t, g.events(), "Warning ACMEDNSLoginRefused cannot write Secret prod-edge-acme-dns-next, to hold the new acme-dns login for sub-1.acme.aerol.net: Secret aerolvm-system/prod-edge-acme-dns-next is there and is not this cell's")
+			}
+		})
+	}
 }

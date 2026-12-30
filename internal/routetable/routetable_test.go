@@ -185,6 +185,14 @@ func TestActionLogModes(t *testing.T) {
 		{API, "POST /v1/cluster/leader/transfer", IntentOutcome},
 		{API, "POST /v1/templates", IntentOutcome},
 		{API, "POST /v1/cluster/edge-state", OutcomeOnly},
+		// The new acme-dns login lives in the leader's memory: an offer,
+		// a withdrawal and an ack make no raft write, so no apply would
+		// carry an InApply call. Each logs its outcome only.
+		{API, "PUT /v1/cluster/edge-acme-dns/next-login", OutcomeOnly},
+		{API, "DELETE /v1/cluster/edge-acme-dns/next-login", OutcomeOnly},
+		{API, "POST /v1/cluster/edge-acme-dns/next-login/ack", OutcomeOnly},
+		{API, "GET /v1/cluster/edge-acme-dns/next-login", NoActionLog},
+		{API, "GET /v1/cluster/edge-acme-dns/next-login/status", NoActionLog},
 		{API, "GET /v1/cluster/brake", NoActionLog},
 	} {
 		row, ok := Lookup(tc.listener, tc.pattern)
