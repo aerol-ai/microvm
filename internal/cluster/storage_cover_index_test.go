@@ -604,3 +604,21 @@ func TestOrphanedCopiesGaugeFollowsRestore(t *testing.T) {
 		t.Fatalf("gauge after restore %v, want n1 2 and no stale series", got)
 	}
 }
+
+// The guards: a zero-value FSM stores an orphaned report, a count of 0 or
+// less counts nowhere, and a nil gauge publishes nothing.
+func TestStorageCoverIndexGuards(t *testing.T) {
+	f := &placementFSM{}
+	if !f.keepOrphanedReportLocked("w1@1", StorageObligationReport{Reporter: "w1", Seq: 1}) || len(f.orphanedReports) != 1 {
+		t.Fatalf("a zero-value FSM kept %v", f.orphanedReports)
+	}
+	f.orphanedReports["w2@1"] = StorageObligationReport{Reporter: "w2", Owed: map[string]int{"n1": 0, "n2": -1}}
+	f.obligationReports = map[string]StorageObligationReport{"w3": {Reporter: "w3", Owed: map[string]int{"n1": 0}}}
+	if owed, orphaned := f.owedNoJobLocked(), f.orphanedCopiesLocked(); len(owed) != 0 || len(orphaned) != 0 {
+		t.Fatalf("counts of 0 or less: owed %v, orphaned %v", owed, orphaned)
+	}
+	published := map[string]int{"n1": 1}
+	if got := publishNodeGauge(nil, published, map[string]int{"n2": 2}); !reflect.DeepEqual(got, published) {
+		t.Fatalf("a nil gauge published %v", got)
+	}
+}
