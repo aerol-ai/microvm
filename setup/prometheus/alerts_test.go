@@ -258,6 +258,9 @@ func TestKeyCustodyAlertRules(t *testing.T) {
 		// Writes back to the S3 issuer bucket past what key changes
 		// explain (Phase 6 item 3).
 		"SandboxdIdentityIssuerBucketHeals": "warning",
+		// The gateways' own promote of a next identity key, held for the
+		// S3 issuer bucket.
+		"SandboxdIdentityAutoPromoteHeld": "warning",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {

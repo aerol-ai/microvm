@@ -216,6 +216,7 @@ func (g *Signer) rotateIdentityLocked(ctx context.Context, want *string) (cloudi
 // retired keys leave the JWKS, as a rotation on a server does: sandbox
 // tokens must not stop for it.
 func (g *Signer) upkeepIdentity(st State, now time.Time) (State, bool, error) {
+	g.status.IdentityPromoteHeld = ""
 	if g.identityLead == 0 {
 		return st, false, nil
 	}
@@ -242,6 +243,12 @@ func (g *Signer) upkeepIdentity(st State, now time.Time) (State, bool, error) {
 			return st, false, err
 		}
 	} else if next, ok := set.Pending(); ok && (st.IdentityAutoPromote != next.ID || now.Before(time.Unix(0, next.NotBeforeUnixNano))) {
+		return st, false, nil
+	} else if ok && g.identityPromoteCheck != nil && g.identityPromoteCheck(next.ID) != nil {
+		// Its lead has passed, but the check the customer's rotation
+		// asks too (CheckIdentityPromote) refuses it, after this pass's
+		// read: the active key signs on, and every pass asks again.
+		g.status.IdentityPromoteHeld = next.ID
 		return st, false, nil
 	}
 	// Both steps below add one key and drop the retired keys the JWKS no

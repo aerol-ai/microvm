@@ -162,6 +162,11 @@ type Status struct {
 	// that reset, and the ones its last pass could not, because the list
 	// was full (#2425). Both start again at 0 when ResetPending changes.
 	PendingPutBack, PendingLost int
+	// IdentityPromoteHeld is the next identity key this gateway's last
+	// step would have made active on its own (State.IdentityAutoPromote,
+	// its lead passed), but held because the cloud's copy of the JWKS
+	// lacks it (CheckIdentityPromote). Empty when nothing waits.
+	IdentityPromoteHeld string
 	// Err says why the phase is not ready.
 	Err string
 }
@@ -278,10 +283,14 @@ func (g *Signer) EnableIdentity(lead time.Duration) error {
 	return nil
 }
 
-// CheckIdentityPromote has the customer's rotation (RotateIdentity) ask
-// check, with the next key's id, after its own read of the Secret and
-// just before that key becomes active. A non-nil answer refuses the
-// rotation with that error, and nothing is written. The lead assumes the
+// CheckIdentityPromote sets the one check both ways a next identity key
+// becomes active ask, with that key's id, after their own read of the
+// Secret and just before the key would sign: the customer's rotation
+// (RotateIdentity) and this gateway's own promote after a ring promote
+// or a rolled-back Secret (State.IdentityAutoPromote, in a pass). A
+// non-nil answer refuses the rotation with that error, and nothing is
+// written; it holds the own promote, which every pass asks again, and
+// Status names the key (IdentityPromoteHeld). The lead assumes the
 // cloud's copy of the JWKS follows the Secret within it; where the cloud
 // reads a copy that can fall behind (an S3 bucket the gateways write), a
 // key that signs before the copy holds it fails every token. check runs
