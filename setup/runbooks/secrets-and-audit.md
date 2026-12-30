@@ -1782,8 +1782,10 @@ For a job with `"reused_id": true`:
      (see the release notes). `aerolvm get nodes` shows what each node
      runs. A server on an older release that takes the attestation, with
      a leader on an older release, records the time you attest at.
+
    A server that has just restarted answers 503 until its copy of the
-   cluster's records has caught up. Retry after a second.
+   cluster's records has caught up. A new leader first applies the last
+   leader's records, and answers 503 if it cannot. Retry after a second.
 3. An uncordon of the new machine also withdraws the job. Inside the
    15 minutes, the next report that owes the ID opens it again.
 

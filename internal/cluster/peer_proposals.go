@@ -276,6 +276,8 @@ func (c *Cluster) stampProposal(payload []byte, cmd command, sender string, serv
 	// leader's FSM, which a follower's may lag behind on the fresh join.
 	// A leader that restarted and has not applied the log yet may be
 	// behind the join itself, so it takes no attestation until it has.
+	// One that did not restart may still be behind the old leader's last
+	// commits; its callers run awaitRetirementView before this.
 	if cmd.Op == opRetireNodeStorage && !c.PlacementViewCaughtUp() {
 		return nil, cmd, ErrNotCaughtUp
 	}
