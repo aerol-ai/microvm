@@ -676,6 +676,10 @@ fi
 np="trial-cells-no-pss"
 printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    aerolvm.io/trial-cell: "true"\n---\n' "$np" > "$sd/no-pss.yaml"
 apply -f "$sd/no-pss.yaml"
+# The API server refuses a pod in a namespace with no default account yet
+# (the ServiceAccount admission plugin) before the fence looks at it: wait
+# for the account the namespace's controller makes.
+for _ in $(seq 60); do k get serviceaccount default -n "$np" >/dev/null 2>&1 && break; sleep 1; done
 objs "$np" | keep /dev/stdin Pod > "$sd/fence-one.yaml"
 if out="$(op create --dry-run=server -f "$sd/fence-one.yaml" 2>&1)"; then pss="created"
 elif grep -q 'enforce Pod Security restricted' <<<"$out"; then pss="refused"; else pss="refused otherwise: $out"; fi
