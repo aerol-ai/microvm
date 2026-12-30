@@ -1219,9 +1219,12 @@ cluster:
     # 19 MiB [measured on kind, arm64]:
     #   requests: { cpu: 70m, memory: 256Mi }
     #   limits: { cpu: "1", memory: 256Mi }
-    # Memory's request equals its limit, so the trial's only server is not
-    # the first pod evicted or killed when its machine runs short. That
-    # was an idle server only: watch the first trials' memory, and raise
+    # Memory's request equals its limit, so the kubelet does not evict the
+    # trial's only server first when its machine runs short. That does not
+    # change the kernel's OOM killer: the pod is Burstable (its CPU request
+    # is under its limit), so a small memory request ranks it early. A
+    # Guaranteed pod would hold a whole CPU for each trial. That size
+    # was for an idle server only: watch the first trials' memory, and raise
     # the request and the limit together. A new size reaches the server
     # when its pod is made again. Give a paid size back when the trial
     # becomes paid. See "A trial's size" in setup/runbooks/kubernetes.md.

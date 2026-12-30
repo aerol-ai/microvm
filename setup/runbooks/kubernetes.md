@@ -617,7 +617,8 @@ may take more sandboxes or workers than the trial allows, or fewer.
 - The server finds no file: check that the pod mounts the
   `cell-limits` volume, and that kubelet is healthy on its Kubernetes
   node. Deleting the server pod makes it again with the file; on a trial,
-  new sandboxes get `503` for a few seconds.
+  new sandboxes get `503` for a few seconds, or longer if the pod moves
+  to another node (its disk must detach and attach there first).
 
 ## AerolVMHeadroomLow
 
@@ -2822,10 +2823,14 @@ cell):
 
 1. The operator makes servers 1 and 2, with the new size. They join
    server 0.
-2. Server 0 still runs with the trial's caps and size. Once servers 1
-   and 2 serve and vote, the operator hands Raft leadership to one of
-   them. Then it restarts server 0 without the caps. Its pod is made
-   again from its own disk, with the new size.
+2. Server 0 still runs with the trial's size. Its caps come off sooner.
+   The operator writes caps of 0 (no cap) into the cell's limits file,
+   and a server of v0.8.1 or later reads the file again within a minute
+   or two. An older server keeps the trial's caps until its restart.
+   Once servers 1 and 2 serve and vote, the operator hands Raft
+   leadership to one of them. Then it restarts server 0 for the trial
+   switch, which restarts a server of any version. Its pod is made again
+   from its own disk, without the caps and with the new size.
 3. While this runs, the `AerolCluster` shows the condition
    `CellLimitsInSync` as `False`: `Waiting`, then `Rolling`. When server
    0 is back, the condition goes away. A paid cell has none.
@@ -2870,10 +2875,12 @@ cluster:
 ```
 
 Where these numbers come from: one idle trial cell (one control-only
-server, caps 50 and 2, no workers), sampled every 10 seconds for 30
-minutes by `integration-tests/byoc-lab/trial-idle.sh`. The run was on
-2026-12-30, with sandboxd and the operator built from main at
-`5c71abdb6`. It took 132 samples. **[measured on kind, arm64]**
+server, caps 50 and 2, no workers), sampled for 30 minutes by
+`integration-tests/byoc-lab/trial-idle.sh`, with 10 seconds between
+samples. Each read takes a few seconds too, so the run took 132 samples,
+about 13.6 seconds apart. The run was on 2026-12-30, with sandboxd and
+the operator built from main at `5c71abdb6`. **[measured on kind,
+arm64]**
 
 | What | Measured |
 |---|---|
@@ -2892,10 +2899,17 @@ p50, and 95 in 100 were at or under the p95.
 - **Memory:** 256Mi, for both the request and the limit. That is the
   peak times 1.3 (25 MiB), raised to a floor of 64Mi, then four times
   that, for a trial in use. The request is equal to the limit on
-  purpose. When a machine runs short of memory, Kubernetes evicts first
-  the pods that use more than they request, and the kernel is quicker
-  to kill a pod that requests little. A small request would make the
-  trial's only server the first to go.
+  purpose. When a machine runs short of memory, the kubelet evicts first
+  the pods that use more than they request. This pod never can, so it
+  is not evicted first.
+  That guards against the kubelet's eviction only. If the machine runs
+  out of memory before the kubelet acts, the kernel's OOM killer picks a
+  process to kill. The pod is Burstable (its CPU request is under its
+  limit), so its rank there comes from its memory request alone, and
+  256Mi is small. On a 16 GiB node its `oom_score_adj` is about 984 of
+  1000, so the kernel may kill this server early. A Guaranteed pod (CPU
+  request equal to its limit too) would rank last, but it would hold a
+  whole CPU for each trial. This size does not do that.
 - **The run measured an idle server only.** It leaves out:
   - a trial in use, with workers joined and sandboxes running. Nobody
     has measured that yet.
@@ -2919,10 +2933,13 @@ p50, and 95 in 100 were at or under the p95.
   a trial in use was not measured, so this names no smaller size.
 
 A new size reaches a running server only when the operator makes its
-pod again: at an upgrade, or after you delete the pod. Changing the size
-restarts nothing by itself, and a restart of the server's container
-keeps the old size. To give a running trial its new size now, delete
-the server's pod:
+pod again: after you delete the pod, or at the restart for the trial
+switch ([Trial to paid](#trial-to-paid)). Changing the size restarts
+nothing by itself. An upgrade changes the server's image in place and
+keeps the old size, and so does a restart of the server's container. A
+change of the caps restarts nothing on a server of v0.8.1 or later
+([Change a trial's caps](#change-a-trials-caps)). To give a running
+trial its new size now, delete the server's pod:
 
 ```
 kubectl delete pod <cluster>-server-0 -n <namespace>
@@ -2930,7 +2947,8 @@ kubectl delete pod <cluster>-server-0 -n <namespace>
 
 The operator makes the pod again, from the server's own disk, with the
 new size. This is a short outage: new sandboxes get `503` for a few
-seconds, and running sandboxes keep running.
+seconds, or longer if the pod moves to another node (its disk must
+detach and attach there first). Running sandboxes keep running.
 
 When the trial becomes paid, give the servers a paid size in the same
 update that removes `trial` ([Trial to paid](#trial-to-paid)).
