@@ -614,9 +614,11 @@ fleet ticket. The operator token is refused. Exit 1 when the brake holds
 nothing to release.
 `
 
-const backupHelp = `Back up one server to a file while it runs.
+const backupHelp = `Back up one server to a file while it runs, or open an encrypted backup.
 
 Usage: aerolvm backup --node <server> --output <file> [--json]
+       aerolvm backup decrypt --input <file> --output <file> --identity <key>... [--json]
+       aerolvm backup verify --input <file> [--identity <key>]... [--json]
 
 The server takes a fresh Raft snapshot and writes the same archive as
 sudo sandboxd backup on the node: its database, its cluster records, its
@@ -638,6 +640,25 @@ SHA-256.
 The file holds the server's keys, unless the cell uses wrapped key
 custody. Keep it encrypted, where only the people who may restore the
 cell can read it.
+
+A server with SB_BACKUP_RECIPIENTS encrypts the backup as it writes it,
+for those keys, and the CLI says so. Any one of the keys opens it:
+
+  decrypt   writes the plain archive to --output, and prints its SHA-256
+            (restoreFrom.sha256 and restore --sha256 take that one). It
+            never writes over a file, and keeps nothing unless every byte
+            checked out. The plain file holds the server's keys.
+  verify    reads the whole backup and checks every byte, without
+            writing anything, and prints its manifest. A plain backup
+            needs no --identity.
+
+  --identity <key>  an age key file, as age-keygen writes it (post-quantum
+                    AGE-SECRET-KEY-PQ-1..., or X25519 AGE-SECRET-KEY-1...),
+                    or awskms:<key ARN> for the operator's AWS KMS key, opened
+                    with this machine's AWS credentials (kms:Decrypt).
+                    Repeat it to try several.
+
+sudo sandboxd restore --identity <key> also reads an encrypted backup.
 `
 
 const unplacedHelp = `List, keep or delete the sandboxes a restore left for you to decide.

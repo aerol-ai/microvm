@@ -57,6 +57,67 @@ Send the command to that server's own address. The CLI keeps the file only when 
 
 A server in privilege mode `split` cannot read its own settings folder, so it refuses. Use `sudo sandboxd backup --stop` on that node.
 
+### Encrypt server backups
+
+A server can encrypt its backups as it writes them. Then the file is never plain: not on the server's disk, not on the network, and not in S3. Only the keys you choose can open it.
+
+Set `SB_BACKUP_RECIPIENTS` on every server node. It lists the keys, each with a name:
+
+```bash title="/etc/sandboxd/sandboxd.env on each server node"
+SB_BACKUP_RECIPIENTS=customer=age1pq1...,operator=awskms:arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab
+```
+
+Any one of the keys opens a backup alone. Three kinds of key work:
+
+| Kind | Looks like | Who holds the private key | Post-quantum |
+|---|---|---|---|
+| age post-quantum key (use this) | `age1pq1...` | You, in a file. Make the pair with `age-keygen -o backup.key` (age 1.4 or later; the public key it prints starts `age1pq1`). | Yes |
+| age X25519 key | `age1...` | You, in a file. `age-keygen -pq=false` makes one. | No |
+| AWS KMS key | `awskms:<key ARN>` | AWS KMS. The key never leaves KMS. | Yes |
+
+Use a post-quantum age key. A backup lives for years. Someone who copies it today could open an X25519 backup once quantum computers can break X25519; they cannot open a post-quantum one. One backup cannot mix a post-quantum and an X25519 age key: it would only be as strong as the X25519 key, so the server refuses that setting.
+
+For the AWS KMS key, make a symmetric key (key spec `SYMMETRIC_DEFAULT`). Name it by its ARN, not by an alias. Give the servers `kms:Encrypt` on it, and never `kms:Decrypt`. Give `kms:Decrypt` only to the roles that may open backups. The server asks KMS to encrypt each backup's key, so a server with this key needs AWS credentials. Without them, it does not start. A cluster with no AWS uses age keys only.
+
+The server checks the setting when it starts. A key that does not parse stops the server. If the KMS call fails during a backup, the backup fails. It never goes on without a key you listed. Without the setting, backups stay plain, as before.
+
+`aerolvm backup` says when the server encrypted the file, and for which keys. Open it with one of them:
+
+```bash title="From your machine"
+aerolvm backup verify --input server-0.tar.gz.age --identity backup.key
+aerolvm backup decrypt --input server-0.tar.gz.age --output server-0.tar.gz --identity backup.key
+```
+
+`verify` reads the whole file and checks every byte. It writes nothing. `decrypt` writes the plain file and prints its SHA-256. `sudo sandboxd restore` takes `--identity` too. For the KMS key, pass `--identity awskms:<key ARN>`. The machine's AWS credentials then need `kms:Decrypt` on that key. CloudTrail logs every encrypt and every decrypt.
+
+<Aside type="caution" title="Keep a key you can reach">
+Without one of the keys, nobody can open the backup. Keep the age key file off the cluster, somewhere you can reach when the cluster is gone.
+</Aside>
+
+#### Is the backup post-quantum?
+
+- A post-quantum customer key with the AWS KMS key: yes, the whole file. The KMS key is AES-256, which quantum computers do not break.
+- The AWS KMS key alone: yes.
+- An X25519 customer key, alone or with the AWS KMS key: no. The X25519 key is the weak point.
+
+#### How the file is built
+
+The file is an [age](https://age-encryption.org) file (format `age-encryption.org/v1`). Inside is the same `.tar.gz` that `sandboxd backup` writes. Its manifest says `encrypted_for=` with the keys' names. The SHA-256 the server sends is of the encrypted file.
+
+Each key adds one stanza to the age header. An age key adds the standard stanza for its kind, so the stock `age -d -i backup.key` command opens the file too. The AWS KMS key adds this stanza:
+
+```text
+-> aerolvm-kms-aes/1 <key id> <cell> <archive id>
+<wrapped file key>
+```
+
+- `key id` is the end of the KMS key's ARN, after `key/`.
+- `cell` is the cluster's id, `sha256:<hex>`, the hash of its CA.
+- `archive id` is 16 random bytes in hex, new for each backup.
+- The body is the KMS ciphertext of the file's 16-byte key. The server makes it with `kms:Encrypt` and the encryption context `aerolvm-purpose=backup-file-key`, `aerolvm-cell=<cell>`, `aerolvm-archive=<archive id>`. `kms:Decrypt` opens it only with the same context, so the wrapped key opens in no other cell and no other backup. A key policy can limit a role to one cell with the condition key `kms:EncryptionContext:aerolvm-cell`.
+
+The stock `age` command skips this stanza. A new layout would get a new name; this one never changes.
+
 ## Put a node back from a backup
 
 Use a restore in three cases only:

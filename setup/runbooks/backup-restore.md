@@ -77,6 +77,57 @@ While the archive is written, the server holds it in `online-backup/` next to
 it behind; sandboxd clears the folder when it starts, and so does the next
 backup.
 
+### Encrypted backups
+
+With `SB_BACKUP_RECIPIENTS` set on a server, the server encrypts each online
+backup as it writes it. The archive in `online-backup/` is encrypted from its
+first byte, and so is what leaves the server. The setting lists the keys, by
+name:
+
+```bash
+SB_BACKUP_RECIPIENTS=customer=age1pq1...,operator=awskms:<key ARN>
+```
+
+- Any one key opens a backup alone.
+- `age1pq1...` is an age post-quantum public key (`age-keygen -o backup.key`
+  with age 1.4 or later). Use this kind. `age1...` is a classic X25519 key;
+  it is accepted, but a backup with one is not post-quantum. The two kinds
+  cannot be mixed: the server refuses to start.
+- `awskms:` is a symmetric AWS KMS key, named by its ARN. The server calls
+  `kms:Encrypt` for each backup, with the encryption context
+  `aerolvm-purpose`, `aerolvm-cell` (the cluster id) and `aerolvm-archive`
+  (a new random id). Give servers `kms:Encrypt` only; give `kms:Decrypt`
+  only to the drill and break-glass roles. The key never leaves KMS.
+- A value that does not parse stops the server at start. So does a KMS key
+  on a server with no AWS credentials. Unset, backups stay plain.
+- If the KMS call fails during a backup, the backup fails: no file, nothing
+  sent. It never falls back to plain or to the customer key alone. The
+  `AerolVMBackupFailing` and then `AerolVMBackupStale` alerts fire.
+
+The file is an age file (`age-encryption.org/v1`) around the usual `.tar.gz`.
+The SHA-256 in `X-Aerolvm-Backup-Sha256` is of the encrypted file. The answer
+also has `X-Aerolvm-Backup-Format: tar.gz+age` and
+`X-Aerolvm-Backup-Recipients` (each name with its key: an X25519 key, a
+post-quantum key's fingerprint `age1pq-sha256:...`, or `awskms:<key ARN>`).
+The manifest inside says `encrypted_for=`. The KMS stanza's layout is in the
+docs (Back up and recover, "How the file is built").
+
+To read it, give a recipient's key with `--identity`: an age key file, or
+`awskms:<key ARN>` with AWS credentials allowed `kms:Decrypt` on it.
+
+```bash
+aerolvm backup verify --input server-0.tar.gz.age --identity backup.key
+aerolvm backup decrypt --input server-0.tar.gz.age --output server-0.tar.gz --identity awskms:<key ARN>
+sudo sandboxd restore --input server-0.tar.gz.age --identity backup.key --force
+```
+
+`verify` reads every byte and writes nothing. `decrypt` keeps the plain file
+only when every byte checked out, and prints its SHA-256. `sandboxd restore
+--bootstrap` checks `--sha256` against the encrypted file, then opens it with
+`--identity`; without a key that opens it, it refuses with `NoBackupKey`. A
+restore pod the operator makes has no key: decrypt the backup first, and give
+`restoreFrom` the plain file with its SHA-256.
+
 ### Scheduled backups to S3 (Kubernetes)
 
 With `spec.backup` (the chart's `cluster.backup`), the operator runs the
@@ -171,6 +222,14 @@ Set `SB_RAFT_WAL_DIR` to the log's folder if they refuse yours.
    ```bash
    tar -tzf /secure/backups/sandboxd-node-a-YYYY-MM-DD.tar.gz | head
    tar -xOzf /secure/backups/sandboxd-node-a-YYYY-MM-DD.tar.gz ./MANIFEST.txt
+   ```
+
+   For an encrypted backup (`.tar.gz.age`, [Encrypted
+   backups](#encrypted-backups)), `tar` cannot read it. Check it with a
+   recipient's key instead:
+
+   ```bash
+   aerolvm backup verify --input /secure/backups/sandboxd-server-0-YYYY-MM-DD.tar.gz.age --identity backup.key
    ```
 
 4. Confirm the replacement node is not running sandboxd:
@@ -404,6 +463,7 @@ It checks the archive first, and writes nothing until every check passes:
 | `CopyNotPrivate` | The folder for the copy of the archive is not only the restore's: the disk's file system keeps no POSIX owners or modes (NFS with root squash, an EFS access point, SMB, FAT). Use a disk with a POSIX file system, such as ext4 or xfs on a block volume. |
 | `NoAdvertise` | No `--advertise`, in a pod the Kubernetes operator made (it sets `SB_UPGRADE_DRIVER=operator`). Give server 0's DNS name, `<node-id>.<cluster>-servers.<namespace>.svc`. |
 | `ChecksumMismatch` | The file's SHA-256 is not `--sha256`: a damaged or wrong file. |
+| `NoBackupKey` | The backup is encrypted ([Encrypted backups](#encrypted-backups)), and no `--identity` opens it: none was given, the key is not one of the backup's recipients, or the KMS key refused this machine's AWS credentials. The message says which. Give a recipient's key. |
 | `TargetNotEmpty` | The disk already holds a `cluster.env`, a database or Raft files, at the default places or where the backup's node keeps them. |
 | `ArchiveChanged` | A bootstrap that did not finish on this disk used another archive, or its marker names none. The message names both SHA-256 values: the first run's, then this one's. Run again with the first run's archive, or clear the half-done bootstrap first ([Start over with another backup](#start-over-with-another-backup)). |
 | `BadArchive` | Not a backup, its config has no `SB_RAFT_ADVERTISE_ADDR`, it holds no database, its `SB_DB_PATH` or Raft folder is a place a restore does not write ([Restore Procedure](#restore-procedure), step 3), or its Raft log (`raft/raft-wal`) is not a folder of files. Take a new backup of server 0. |

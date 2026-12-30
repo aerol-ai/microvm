@@ -252,7 +252,7 @@ func TestRestoreRefusesABadArchiveBeforeAnyChange(t *testing.T) {
 		raw     string
 		want    string
 	}{
-		"not gzip":          {raw: "plain text", want: "not a gzipped backup archive"},
+		"not gzip":          {raw: "plain text", want: "not a backup archive"},
 		"truncated":         {raw: "truncate", want: "read archive"},
 		"climbs out":        {entries: append(ok, tarEntry{name: "./etc/sandboxd/../../../x", body: "x"}), want: "leaves the target root"},
 		"absolute":          {entries: append(ok, tarEntry{name: "/etc/passwd", body: "x"}), want: "absolute path"},

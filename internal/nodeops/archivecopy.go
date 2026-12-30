@@ -11,7 +11,10 @@ import (
 	"path/filepath"
 	"slices"
 
+	"filippo.io/age"
 	"golang.org/x/sys/unix"
+
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 )
 
 // restoreInputDir is the restore's own folder in /var/lib/sandboxd for its
@@ -42,6 +45,15 @@ type archiveCopy struct {
 // reader reads the copy from its start. Each reader is its own; none
 // moves the file offset (io.SectionReader reads with ReadAt).
 func (c *archiveCopy) reader() io.Reader { return io.NewSectionReader(c.f, 0, c.size) }
+
+// open reads the gzipped tar in the copy from its start, with the
+// archive's format: the copy itself when it is plain, or decrypted with
+// ids when it is encrypted (#2667). The copy on disk stays as it came, so
+// its SHA-256 is the one the backup job recorded. Each call is its own
+// decryption; with a KMS key, its own call.
+func (c *archiveCopy) open(ids []age.Identity) (io.Reader, string, error) {
+	return backupcrypt.Open(c.reader(), ids)
+}
 
 // close lets the copy go, and each folder made for it that is now empty:
 // once a restore ends, its target holds nothing of the copy.

@@ -27,9 +27,21 @@ type backupResult struct {
 	SHA256    string `json:"sha256"`
 	RaftIndex string `json:"raft_index"`
 	RaftTerm  string `json:"raft_term"`
+	// Format is tar.gz, or tar.gz+age when the server encrypted it for
+	// Recipients (its SB_BACKUP_RECIPIENTS).
+	Format     string `json:"format"`
+	Recipients string `json:"recipients,omitempty"`
 }
 
 func runBackup(ctx context.Context, a *app, args []string) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "decrypt":
+			return runBackupDecrypt(ctx, a, args[1:])
+		case "verify":
+			return runBackupVerify(ctx, a, args[1:])
+		}
+	}
 	fs, c := a.newFlagSet("backup")
 	var node, output string
 	fs.StringVar(&node, "node", "", "")
@@ -66,6 +78,10 @@ func runBackup(ctx context.Context, a *app, args []string) int {
 	}
 	fmt.Fprintf(a.stdout, "wrote %s: %d bytes, sha256 %s\n", res.Output, res.Bytes, res.SHA256)
 	fmt.Fprintf(a.stdout, "node %s, Raft snapshot at index %s, term %s\n", res.Node, res.RaftIndex, res.RaftTerm)
+	if res.Format == backupwire.FormatEncrypted {
+		fmt.Fprintf(a.stdout, "The server encrypted it for %s. Any one of those keys opens it (aerolvm backup decrypt).\n", res.Recipients)
+		return exitOK
+	}
 	fmt.Fprintln(a.stdout, "The file holds the server's keys. Keep it encrypted, where only the people who may restore the cell can read it.")
 	return exitOK
 }
@@ -101,6 +117,7 @@ func (a *app) downloadBackup(ctx context.Context, c *commonFlags, conn connectio
 		return res, fmt.Errorf("asked node %s for a backup, and node %q answered; nothing was kept", node, got)
 	}
 	res.RaftIndex, res.RaftTerm = resp.Header.Get(backupwire.HeaderRaftIndex), resp.Header.Get(backupwire.HeaderRaftTerm)
+	res.Format, res.Recipients = backupwire.FormatOf(resp.Header), resp.Header.Get(backupwire.HeaderRecipients)
 	tmp, err := os.CreateTemp(filepath.Dir(output), ".aerolvm-backup-*")
 	if err != nil {
 		return res, err

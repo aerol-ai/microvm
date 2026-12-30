@@ -18,10 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/age"
+
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/privmode"
 	"github.com/aerol-ai/microvm/internal/service"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 	"github.com/aerol-ai/microvm/pkg/backupwire"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
@@ -70,6 +73,13 @@ func (c *backupStubCluster) BackupRaft(_ context.Context, dir string) (cluster.R
 // a logger whose records land in logs.
 func backupHandlers(t *testing.T, c cluster.Client, mode privmode.Mode) (*handlers, *bytes.Buffer) {
 	t.Helper()
+	return backupHandlersFor(t, c, mode, nil)
+}
+
+// backupHandlersFor is backupHandlers for a server whose SB_BACKUP_RECIPIENTS
+// are recipients.
+func backupHandlersFor(t *testing.T, c cluster.Client, mode privmode.Mode, recipients []backupcrypt.Recipient) (*handlers, *bytes.Buffer) {
+	t.Helper()
 	root := t.TempDir()
 	etc, lib := filepath.Join(root, "etc"), filepath.Join(root, "lib")
 	for _, d := range []string{etc, filepath.Join(lib, "raft")} {
@@ -83,11 +93,12 @@ func backupHandlers(t *testing.T, c cluster.Client, mode privmode.Mode) (*handle
 	logs := &bytes.Buffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
 	svc := service.New(config.Config{
-		EnableCluster: true,
-		NodeID:        "server-0",
-		DBPath:        filepath.Join(lib, "state.db"),
-		RaftDataDir:   filepath.Join(lib, "raft"),
-		PrivilegeMode: mode,
+		EnableCluster:    true,
+		NodeID:           "server-0",
+		DBPath:           filepath.Join(lib, "state.db"),
+		RaftDataDir:      filepath.Join(lib, "raft"),
+		PrivilegeMode:    mode,
+		BackupRecipients: recipients,
 	}, logger, nil, nil, nil, nil, nil, nil, nil)
 	// The audit sink's writer goes before the temp folder is removed.
 	t.Cleanup(svc.CloseSecretAuditSink)
@@ -384,5 +395,58 @@ func TestSendBackupDeadlines(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.contains) || sent != tc.sent {
 			t.Errorf("%s: sent %d, %v; want %d and %q", name, sent, err, tc.sent, tc.contains)
 		}
+	}
+}
+
+// A server with SB_BACKUP_RECIPIENTS sends the encrypted archive (#2667):
+// the format and recipients headers say so, the type is no longer gzip,
+// and the SHA-256 is of the bytes sent. A plain server says tar.gz.
+func TestClusterNodeBackupSendsTheFormat(t *testing.T) {
+	cust, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := backupcrypt.ParseRecipients("customer=" + cust.Recipient().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		recipients  []backupcrypt.Recipient
+		format      string
+		contentType string
+		recipHeader string
+	}{
+		{name: "plain", format: backupwire.FormatPlain, contentType: backupwire.ContentType},
+		{name: "encrypted", recipients: rs, format: backupwire.FormatEncrypted, contentType: backupwire.ContentTypeEncrypted, recipHeader: backupcrypt.Describe(rs)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, logs := backupHandlersFor(t, &backupStubCluster{Noop: cluster.NewNoop("server-0", "", "")}, privmode.Single, tc.recipients)
+			rr := httptest.NewRecorder()
+			h.clusterNodeBackup(rr, backupRequest("server-0", backupAdmin, false))
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", rr.Code, rr.Body)
+			}
+			hd := rr.Header()
+			if backupwire.FormatOf(hd) != tc.format || hd.Get("Content-Type") != tc.contentType || hd.Get(backupwire.HeaderRecipients) != tc.recipHeader {
+				t.Fatalf("headers %v", hd)
+			}
+			sum := sha256.Sum256(rr.Body.Bytes())
+			if hd.Get(backupwire.HeaderSHA256) != hex.EncodeToString(sum[:]) {
+				t.Fatal("the SHA-256 is not of the bytes sent")
+			}
+			if recs := backupLogs(logs); len(recs) != 2 || recs[0]["format"] != tc.format {
+				t.Fatalf("log records %v", recs)
+			}
+			_, got, err := backupcrypt.Open(bytes.NewReader(rr.Body.Bytes()), []age.Identity{cust})
+			if err != nil || got != tc.format {
+				t.Fatalf("the body opens as %q, %v; want %q", got, err, tc.format)
+			}
+		})
+	}
+	// A server that sends no format header is a plain one (older than
+	// #2667).
+	if got := backupwire.FormatOf(http.Header{}); got != backupwire.FormatPlain {
+		t.Fatalf("FormatOf with no header = %q", got)
 	}
 }

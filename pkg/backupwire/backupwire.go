@@ -24,6 +24,21 @@ func Path(nodeID string) string {
 // writes it and `sandboxd restore` reads it.
 const ContentType = "application/gzip"
 
+// ContentTypeEncrypted is the answer's type when the server encrypted the
+// archive (HeaderFormat FormatEncrypted): an age file, which has no
+// registered type.
+const ContentTypeEncrypted = "application/octet-stream"
+
+// The archive's formats, as HeaderFormat names them (pkg/backupcrypt).
+const (
+	// FormatPlain is a gzipped tar. A server older than #2667 sends no
+	// HeaderFormat, and its archive is this.
+	FormatPlain = "tar.gz"
+	// FormatEncrypted is a gzipped tar inside an age v1 file, encrypted
+	// for the server's SB_BACKUP_RECIPIENTS.
+	FormatEncrypted = "tar.gz+age"
+)
+
 // The headers of a 200 answer. They are sent before the body, with a
 // Content-Length: the server writes the whole archive before it answers.
 const (
@@ -36,7 +51,24 @@ const (
 	// holds: the cell's records up to that index.
 	HeaderRaftIndex = "X-Aerolvm-Backup-Raft-Index"
 	HeaderRaftTerm  = "X-Aerolvm-Backup-Raft-Term"
+	// HeaderFormat is FormatPlain or FormatEncrypted. The SHA-256 is of
+	// the bytes sent either way.
+	HeaderFormat = "X-Aerolvm-Backup-Format"
+	// HeaderRecipients names the keys an encrypted archive opens with:
+	// name=key pairs, separated by commas: an X25519 key (age1...), a
+	// post-quantum key's fingerprint (age1pq-sha256:...), or
+	// awskms:<key ARN>. No secret; absent when plain.
+	HeaderRecipients = "X-Aerolvm-Backup-Recipients"
 )
+
+// FormatOf is the format an answer's headers name: FormatPlain when the
+// server sent none.
+func FormatOf(h interface{ Get(string) string }) string {
+	if f := h.Get(HeaderFormat); f != "" {
+		return f
+	}
+	return FormatPlain
+}
 
 // ValidSHA256 reports whether s is a SHA-256 as HeaderSHA256 carries it.
 func ValidSHA256(s string) bool {

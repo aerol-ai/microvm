@@ -105,6 +105,9 @@ var restoreRefusals = map[string]restoreHelp{
 	// A run again gets the same answer from the same file system, so this
 	// stops the restore instead of a new pod every 30 s.
 	restorewire.CopyNotPrivate: {"server 0's data disk does not keep POSIX owners and modes (NFS with root squash, an EFS access point, SMB), so the restore cannot keep its copy of the backup file private there. Delete the AerolCluster and server 0's claims, then make it again with a block storage class for servers.storage", runbookBootstrap},
+	// The restore pod is given no key, so an encrypted backup (#2667) is
+	// opened before it reaches the volume.
+	restorewire.NoBackupKey: {"the backup is encrypted, and the restore pod has no key that opens it. Open it first with a recipient's key (aerolvm backup decrypt), copy the plain file into the volume, and set restoreFrom.sha256 to that file's SHA-256", runbookBootstrap},
 }
 
 // maxRefusalWhy caps what the operator copies from the restore pod's

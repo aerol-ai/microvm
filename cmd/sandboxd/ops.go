@@ -8,8 +8,11 @@ import (
 	"io"
 	"path/filepath"
 
+	"filippo.io/age"
+
 	"github.com/aerol-ai/microvm/internal/nodeops"
 	"github.com/aerol-ai/microvm/internal/version"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 	"github.com/aerol-ai/microvm/pkg/restorewire"
 )
 
@@ -54,10 +57,10 @@ Exit status: 0 on success, 1 when the backup failed, 2 for a usage error.
 `
 
 const restoreUsage = `usage: sandboxd restore --input <file.tar.gz> --force [--target-root <dir>] [--start]
-                        [--report-file <path>]
+                        [--identity <key>]... [--report-file <path>]
        sandboxd restore --bootstrap --input <file.tar.gz> --sha256 <hex> --cluster-id <id>
                         --node-id <id> [--advertise <host>] [--node-tls <dir>] [--target-root <dir>]
-                        [--report-file <path>]
+                        [--identity <key>]... [--report-file <path>]
 
 Restores an archive from sandboxd backup (or sandboxd-backup.sh). The
 database, its WAL, the Raft directory and the server-key files it replaces
@@ -72,6 +75,12 @@ it refuses while sandboxd runs. Run as root.
                         in a Kubernetes pod, where leaving maintenance mode
                         starts it
   --health-timeout <d>  how long --start waits (default 2m)
+  --identity <key>      a key that opens an encrypted backup (SB_BACKUP_RECIPIENTS):
+                        an age key file from age-keygen (AGE-SECRET-KEY-PQ-1...
+                        or AGE-SECRET-KEY-1...), or awskms:<key ARN> for the
+                        operator's AWS KMS key, opened with this
+                        machine's AWS credentials. Repeat it to try several.
+                        A plain backup needs none
   --report-file <path>  also write the run's last line to <path>: "sandboxd
                         restore: ok", the refusal or the error, at most 4096
                         bytes, even when the run fails (a pod's
@@ -242,7 +251,9 @@ func runRestoreCLI(args []string, stdout, stderr io.Writer) int {
 	var b nodeops.BootstrapOptions
 	var bootstrap bool
 	var rep reportFile
+	var identities stringList
 	fs := opsFlags("sandboxd restore")
+	fs.Var(&identities, "identity", "")
 	fs.StringVar(&o.Input, "input", "", "")
 	fs.StringVar(&o.TargetRoot, "target-root", "/", "")
 	fs.BoolVar(&o.Force, "force", false, "")
@@ -275,12 +286,17 @@ func runRestoreCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	ctx, cancel := upgradeSignalContext()
 	defer cancel()
+	ids, err := restoreIdentities(ctx, identities)
+	if err != nil {
+		return usage(err.Error())
+	}
+	o.Identities, b.Identities = ids, ids
 	if !bootstrap {
 		if b.SHA256 != "" || b.ClusterID != "" || b.NodeID != "" || b.Advertise != "" || b.NodeTLS != "" {
 			return usage("--sha256, --cluster-id, --node-id, --advertise and --node-tls go with --bootstrap")
 		}
 		o.Host, o.Out, o.Err = newOpsHost(), stdout, stderr
-		_, err := nodeops.Restore(ctx, o)
+		_, err = nodeops.Restore(ctx, o)
 		return done(opsExit("sandboxd restore", err, restoreUsage, stderr), err)
 	}
 	if o.Start || o.HealthTimeout != 0 || o.Force {
@@ -294,7 +310,7 @@ func runRestoreCLI(args []string, stdout, stderr io.Writer) int {
 		return runKeyCLI([]string{"verify", "--env-file", filepath.Join(configDir, "sandboxd.env"),
 			"--env-file", filepath.Join(configDir, "cluster.env")}, stdout)
 	}
-	_, err := nodeops.BootstrapFromBackup(ctx, b)
+	_, err = nodeops.BootstrapFromBackup(ctx, b)
 	var refused *nodeops.RefusalError
 	if errors.As(err, &refused) {
 		line := restorewire.Line(refused.Code, refused.Msg)
@@ -340,4 +356,18 @@ var opsCommands = map[string]func(args []string, stdout, stderr io.Writer) int{
 	recoverQuorumSubcommand: runRecoverQuorumCLI,
 	stateSummarySubcommand:  runStateSummaryCLI,
 	sealedCheckSubcommand:   runSealedCheckCLI,
+}
+
+// restoreIdentities reads each --identity (backupcrypt.ParseIdentity).
+// A KMS key is only a name here: its AWS client is made at the first open.
+func restoreIdentities(ctx context.Context, specs []string) ([]age.Identity, error) {
+	var ids []age.Identity
+	for _, s := range specs {
+		got, err := backupcrypt.ParseIdentity(ctx, s)
+		if err != nil {
+			return nil, fmt.Errorf("--identity: %w", err)
+		}
+		ids = append(ids, got...)
+	}
+	return ids, nil
 }

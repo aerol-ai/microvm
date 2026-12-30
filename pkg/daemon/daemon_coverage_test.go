@@ -94,6 +94,43 @@ func TestRun_ConfigLoadFailureReturnsError(t *testing.T) {
 	}
 }
 
+// A server whose SB_BACKUP_RECIPIENTS does not parse refuses to start
+// (#2667): started, it would write backups that a recipient cannot open,
+// or plain ones. It stops at config load, before the store opens.
+func TestRun_BadBackupRecipientsStopTheServer(t *testing.T) {
+	t.Setenv("SB_PAT_TOKEN", "test-token")
+	t.Setenv("SB_PUBLIC_HOST", "localhost")
+	t.Setenv("SB_DB_PATH", filepath.Join(t.TempDir(), "state.db"))
+	t.Setenv("SB_BACKUP_RECIPIENTS", "customer=age1notakey,operator=awskms-p256:arn:aws:kms:eu-west-1:111122223333:alias/backup:AAAA")
+	err := Run(context.Background(), testLogger(), nil)
+	if err == nil || !strings.Contains(err.Error(), "load config: SB_BACKUP_RECIPIENTS: recipient customer") {
+		t.Fatalf("Run = %v, want it to stop at the bad recipient", err)
+	}
+}
+
+// A server whose SB_BACKUP_RECIPIENTS names the operator's AWS KMS key
+// and that has no AWS credentials refuses to start (#2667): every backup
+// would fail. A cell without AWS names customer keys only.
+func TestRun_KMSBackupRecipientWithoutAWSStopsTheServer(t *testing.T) {
+	t.Setenv("SB_PAT_TOKEN", "test-token")
+	t.Setenv("SB_PUBLIC_HOST", "localhost")
+	t.Setenv("SB_DB_PATH", filepath.Join(t.TempDir(), "state.db"))
+	t.Setenv("SB_BACKUP_RECIPIENTS", "operator=awskms:arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab")
+	// No AWS credentials anywhere: none in the environment or files, no
+	// container or web identity, no instance role.
+	none := filepath.Join(t.TempDir(), "none")
+	for k, v := range map[string]string{"AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": "", "AWS_SESSION_TOKEN": "", "AWS_PROFILE": "",
+		"AWS_CONFIG_FILE": none, "AWS_SHARED_CREDENTIALS_FILE": none, "AWS_CONTAINER_CREDENTIALS_FULL_URI": "",
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "", "AWS_WEB_IDENTITY_TOKEN_FILE": "", "AWS_EC2_METADATA_DISABLED": "true"} {
+		t.Setenv(k, v)
+	}
+	err := Run(context.Background(), testLogger(), nil)
+	if err == nil || !strings.Contains(err.Error(), "SB_BACKUP_RECIPIENTS: recipient operator is the AWS KMS key") ||
+		!strings.Contains(err.Error(), "has no AWS credentials") {
+		t.Fatalf("Run = %v, want it to stop for want of AWS credentials", err)
+	}
+}
+
 // TestRun_StoreOpenFailureReturnsError: with a loadable config but an
 // unopenable DB path (parent is a regular file, so store startup's MkdirAll
 // fails), Run must return the wrapped error. This exercises the store boot-

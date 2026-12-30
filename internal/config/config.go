@@ -24,6 +24,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditexport"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/auditwitness"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 
@@ -872,6 +873,11 @@ type Config struct {
 	// CredentialKeyWrappedPath is the wrapped server-key file used when
 	// CredentialKeyCustody=wrapped. SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH.
 	CredentialKeyWrappedPath string
+	// BackupRecipients are the keys a server encrypts its online backups
+	// for, as it writes them (#2667): any one of them opens a backup alone.
+	// None keeps backups plain. SB_BACKUP_RECIPIENTS, name=key pairs
+	// (pkg/backupcrypt ParseRecipients).
+	BackupRecipients []backupcrypt.Recipient
 	// CredentialKeyWrappedSource is the operator's copy of a remote node's
 	// wrapped data ring on Kubernetes (its Secret, mounted read-only), with
 	// the wrapping before the last rewrap next to it as <path>.prev. When
@@ -4282,6 +4288,13 @@ func load(keyTool bool) (Config, error) {
 	default:
 		return Config{}, fmt.Errorf("SB_CREDENTIAL_KEY_CUSTODY must be file or wrapped (got %q)", cfg.CredentialKeyCustody)
 	}
+	// A key that does not parse stops the server: started, it would write
+	// backups that recipient cannot open, or plain ones.
+	backupRecipients, err := backupcrypt.ParseRecipients(getEnv("SB_BACKUP_RECIPIENTS", ""))
+	if err != nil {
+		return Config{}, fmt.Errorf("SB_BACKUP_RECIPIENTS: %w", err)
+	}
+	cfg.BackupRecipients = backupRecipients
 	if cfg.SecretAuditRetentionDays < 0 {
 		return Config{}, errors.New("SB_SECRET_AUDIT_RETENTION_DAYS must be >= 0")
 	}

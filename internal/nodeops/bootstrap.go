@@ -17,10 +17,12 @@ import (
 	"syscall"
 	"time"
 
+	"filippo.io/age"
 	"golang.org/x/sys/unix"
 
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 	"github.com/aerol-ai/microvm/pkg/release"
 	"github.com/aerol-ai/microvm/pkg/restorewire"
 )
@@ -99,6 +101,9 @@ const (
 	// RefusedNoAdvertise: a run in a pod the Kubernetes operator made had
 	// no --advertise (noAdvertiseInPod). The fix is the flag.
 	RefusedNoAdvertise = restorewire.NoAdvertise
+	// RefusedNoBackupKey: the archive is encrypted (#2667) and no identity
+	// opens it. The fix is a recipient's key: --identity.
+	RefusedNoBackupKey = restorewire.NoBackupKey
 )
 
 // refusalCodes are every code above, which the runbook lists with its fix
@@ -139,8 +144,11 @@ func noAdvertiseInPod(o BootstrapOptions) error {
 // cell starts from a backup of the cell's server 0 (plan Phase 7 item 6).
 type BootstrapOptions struct {
 	Input string
-	// SHA256 is the archive's, as the fleet manager recorded it (hex).
+	// SHA256 is the archive's, as the fleet manager recorded it (hex). For
+	// an encrypted archive it is the SHA-256 of the encrypted file.
 	SHA256 string
+	// Identities open an encrypted archive (RestoreOptions.Identities).
+	Identities []age.Identity
 	// ClusterID is the cell's ("sha256:<hex>", cluster.CACertHash). The
 	// archive's must be the same: a wrong file never lands.
 	ClusterID string
@@ -294,7 +302,16 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	if err := o.stop("copied"); err != nil {
 		return res, err
 	}
-	idx, err := scanArchive(in.reader())
+	plain, format, err := in.open(o.Identities)
+	switch {
+	case err != nil && format == backupcrypt.FormatAge:
+		// The SHA-256 matched, so this is the backup the job wrote: what
+		// is missing is a key that opens it, not another file.
+		return res, refuse(RefusedNoBackupKey, "%s is encrypted, and it did not open: %v. Give the key of one of its recipients with --identity (an age key file, or awskms:<key ARN>)", filepath.Base(o.Input), err)
+	case err != nil:
+		return res, refuse(RefusedBadArchive, "%s is not a usable backup: %v", filepath.Base(o.Input), err)
+	}
+	idx, err := scanArchive(plain)
 	if err != nil {
 		return res, refuse(RefusedBadArchive, "%s is not a usable backup: %v", filepath.Base(o.Input), err)
 	}
@@ -380,7 +397,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 
 	// 5. The Raft configuration the restore reports on is the backup's,
 	// which peers.json replaces below, so its report would mislead.
-	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, archive: in, TargetRoot: root, Force: true, Host: o.Host,
+	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, archive: in, Identities: o.Identities, TargetRoot: root, Force: true, Host: o.Host,
 		Out: o.Out, Err: o.Err, now: o.now, liveRoot: o.liveRoot, getenv: o.getenv, noGenerationReport: true,
 		walMoved: wal.target() != "", freeSpace: o.freeSpace}); err != nil {
 		return res, err

@@ -97,6 +97,13 @@ func (h *handlers) clusterNodeBackup(w http.ResponseWriter, r *http.Request) {
 	defer b.Close()
 	hd := w.Header()
 	hd.Set("Content-Type", backupwire.ContentType)
+	if b.Format != "" {
+		hd.Set(backupwire.HeaderFormat, b.Format)
+	}
+	if b.Format == backupwire.FormatEncrypted {
+		hd.Set("Content-Type", backupwire.ContentTypeEncrypted)
+		hd.Set(backupwire.HeaderRecipients, b.Recipients)
+	}
 	hd.Set("Content-Length", strconv.FormatInt(b.Bytes, 10))
 	hd.Set("Content-Disposition", `attachment; filename="`+b.Name+`"`)
 	hd.Set("Cache-Control", "no-store")
@@ -107,7 +114,7 @@ func (h *handlers) clusterNodeBackup(w http.ResponseWriter, r *http.Request) {
 	// Logged before the first byte goes: if the server stops or the send
 	// stalls part way, the log still says the keys began to leave, to whom.
 	h.logBackup(slog.LevelInfo, access, id, "started", "bytes", b.Bytes,
-		"sha256", b.SHA256, "raft_index", b.Raft.Index, "raft_term", b.Raft.Term, "took", b.Took)
+		"sha256", b.SHA256, "format", b.Format, "raft_index", b.Raft.Index, "raft_term", b.Raft.Term, "took", b.Took)
 	w.WriteHeader(http.StatusOK)
 	sent, err := sendBackup(w, b)
 	// Let go before the outcome is logged: a reader of the log may start

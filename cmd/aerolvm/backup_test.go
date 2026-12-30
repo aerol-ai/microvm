@@ -24,6 +24,10 @@ type fakeBackupServer struct {
 	// appear is a file the server writes just before it answers: another
 	// writer that takes --output while the backup runs.
 	appear string
+	// encrypted, when set, is sent instead of fakeArchive, as a server with
+	// SB_BACKUP_RECIPIENTS sends it, for recipients.
+	encrypted  []byte
+	recipients string
 }
 
 var fakeArchive = []byte("a gzipped tar, as far as this test cares")
@@ -46,6 +50,10 @@ func (f *fakeBackupServer) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	sum := sha256.Sum256(fakeArchive)
 	sha, node, body, length := hex.EncodeToString(sum[:]), "server-0", fakeArchive, len(fakeArchive)
+	if f.encrypted != nil {
+		sum = sha256.Sum256(f.encrypted)
+		sha, body, length = hex.EncodeToString(sum[:]), f.encrypted, len(f.encrypted)
+	}
 	switch f.mode {
 	case "busy":
 		w.Header().Set("Retry-After", "30")
@@ -66,6 +74,10 @@ func (f *fakeBackupServer) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(backupwire.HeaderNode, node)
 	w.Header().Set(backupwire.HeaderRaftIndex, "90")
 	w.Header().Set(backupwire.HeaderRaftTerm, "4")
+	if f.encrypted != nil {
+		w.Header().Set(backupwire.HeaderFormat, backupwire.FormatEncrypted)
+		w.Header().Set(backupwire.HeaderRecipients, f.recipients)
+	}
 	if f.appear != "" {
 		_ = os.WriteFile(f.appear, []byte("someone else's"), 0o600)
 	}

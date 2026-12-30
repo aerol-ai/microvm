@@ -22,6 +22,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 )
 
 // The archive layout. The names are fixed whatever the source paths were,
@@ -81,8 +82,13 @@ type BackupOptions struct {
 	// puts a node private key in the archive, so it is asked for, never
 	// the default.
 	WithNodeTLS bool
-	Host        Host
-	Out         io.Writer
+	// Recipients, when set, encrypt the archive as it is written
+	// (pkg/backupcrypt): the file on disk is an age file from its first
+	// byte, so no plain copy of the archive, which holds the server's
+	// keys, is ever on the disk. Any one recipient's key opens it.
+	Recipients []backupcrypt.Recipient
+	Host       Host
+	Out        io.Writer
 
 	now      func() time.Time
 	hostname func() (string, error)
@@ -101,6 +107,8 @@ type BackupResult struct {
 	DBTook  time.Duration
 	Took    time.Duration
 	Custody string
+	// Format is the file's: backupcrypt.FormatPlain or FormatAge.
+	Format string
 	// Raft is the snapshot an online backup holds; zero otherwise.
 	Raft RaftSnapshotInfo
 }
@@ -297,8 +305,9 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 	// The cluster id names the cell this backup may start again
 	// (BootstrapFromBackup). On Kubernetes the CA bundle it hashes is
 	// mounted outside etc, so the archive would not hold it otherwise.
-	if id := clusterIDOf(node); id != "" {
-		m.add("cluster_id", id)
+	cell := clusterIDOf(node)
+	if cell != "" {
+		m.add("cluster_id", cell)
 	}
 	if o.WithNodeTLS {
 		if srcs, err = nodeTLSSources(srcs, &m, node.ClusterTLSDir, work); err != nil {
@@ -328,7 +337,16 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 		}
 	}
 
-	w := &archiveWriter{now: start, dirs: map[string]bool{}, stripEnvKey: wrapped}
+	res.Format = backupcrypt.FormatPlain
+	if len(o.Recipients) > 0 {
+		// Inside the encryption, so a reader that opened the archive
+		// knows whom it was for, and no one who can only write the S3
+		// object's metadata can change that.
+		m.add("encrypted_for", backupcrypt.Describe(o.Recipients))
+		res.Format = backupcrypt.FormatAge
+	}
+
+	w := &archiveWriter{now: start, dirs: map[string]bool{}, stripEnvKey: wrapped, recipients: o.Recipients, ctx: ctx, cell: cell}
 	if node.Split {
 		w.agentData = filepath.Dir(o.StateDB)
 	}
@@ -497,6 +515,13 @@ type archiveWriter struct {
 	// agentData, set in privilege mode split, is sandboxd's data folder:
 	// every source is then read through an os.Root (splitSource).
 	agentData string
+	// recipients encrypt the stream between gzip and the file
+	// (BackupOptions.Recipients).
+	recipients []backupcrypt.Recipient
+	// ctx bounds the KMS call of a KMS recipient, and cell (the cluster
+	// id) binds its wrapped key to this cell.
+	ctx  context.Context
+	cell string
 }
 
 func (w *archiveWriter) write(out string, manifest []byte, srcs []source) (int64, error) {
@@ -511,7 +536,16 @@ func (w *archiveWriter) write(out string, manifest []byte, srcs []source) (int64
 		return 0, err
 	}
 	bw := bufio.NewWriterSize(f, 1<<20)
-	gz := gzip.NewWriter(bw)
+	var sink io.Writer = bw
+	var enc io.WriteCloser
+	if len(w.recipients) > 0 {
+		if enc, err = backupcrypt.Encrypt(w.ctx, bw, w.recipients, w.cell); err != nil {
+			_ = f.Close()
+			return 0, err
+		}
+		sink = enc
+	}
+	gz := gzip.NewWriter(sink)
 	w.tw = tar.NewWriter(gz)
 	err = w.entries(manifest, srcs)
 	if err == nil {
@@ -519,6 +553,11 @@ func (w *archiveWriter) write(out string, manifest []byte, srcs []source) (int64
 	}
 	if err == nil {
 		err = gz.Close()
+	}
+	if err == nil && enc != nil {
+		// Writes the last chunk, which marks the end: a file cut short
+		// fails to open.
+		err = enc.Close()
 	}
 	if err == nil {
 		err = bw.Flush()
@@ -532,11 +571,27 @@ func (w *archiveWriter) write(out string, manifest []byte, srcs []source) (int64
 	if err != nil {
 		return 0, err
 	}
+	if archiveWrittenHook != nil {
+		archiveWrittenHook(tmp)
+	}
 	if err := os.Rename(tmp, out); err != nil {
 		return 0, err
 	}
 	syncDir(filepath.Dir(out))
 	return fileSize(out), nil
+}
+
+// archiveWrittenHook, when set, sees the archive's file once it is whole
+// and synced, before its rename: the moment the staging folder holds the
+// most (SetArchiveWrittenHookForTest).
+var archiveWrittenHook func(tmp string)
+
+// SetArchiveWrittenHookForTest sets the hook until reset runs, so a test in
+// another package (internal/service) can look at the real staging folder
+// while it is full.
+func SetArchiveWrittenHookForTest(f func(tmp string)) (reset func()) {
+	archiveWrittenHook = f
+	return func() { archiveWrittenHook = nil }
 }
 
 func (w *archiveWriter) entries(manifest []byte, srcs []source) error {

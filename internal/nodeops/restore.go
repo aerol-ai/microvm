@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"filippo.io/age"
 	"golang.org/x/sys/unix"
 
 	"github.com/aerol-ai/microvm/internal/nodeupgrade"
@@ -32,6 +33,9 @@ type RestoreOptions struct {
 	// Force is the operator's acknowledgement that this is the node to
 	// overwrite.
 	Force bool
+	// Identities open an encrypted archive (pkg/backupcrypt ParseIdentity:
+	// an age key file, or a KMS key). A plain archive needs none.
+	Identities []age.Identity
 	// Start starts sandboxd after a restore into / and waits for /health.
 	Start         bool
 	HealthTimeout time.Duration
@@ -134,7 +138,11 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 			testHookRestore("copied", o.Input)
 		}
 	}
-	idx, err := scanArchive(in.reader())
+	plain, _, err := in.open(o.Identities)
+	if err != nil {
+		return res, fmt.Errorf("%s: %w", o.Input, err)
+	}
+	idx, err := scanArchive(plain)
 	if err != nil {
 		return res, fmt.Errorf("%s: %w", o.Input, err)
 	}
@@ -189,7 +197,11 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 		if testHookRestore != nil {
 			testHookRestore("scanned", o.Input)
 		}
-		r.err = r.extract(in.reader())
+		// The scan read to the end, so a key that opened the archive then
+		// opens it again.
+		if plain, _, r.err = in.open(o.Identities); r.err == nil {
+			r.err = r.extract(plain)
+		}
 	}
 	if r.err != nil {
 		r.putBack()

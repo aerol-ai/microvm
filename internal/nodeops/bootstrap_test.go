@@ -26,6 +26,7 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 )
 
 // caPEM is a self-signed CA certificate, as the bank's root (or a cell's
@@ -87,6 +88,8 @@ type cellOpts struct {
 	// realNodeTLS makes the node's certificate a real one, signed by its
 	// CA, for the checks of a given certificate (checkGivenNodeTLS).
 	realNodeTLS bool
+	// recipients encrypt the backup (BackupOptions.Recipients).
+	recipients []backupcrypt.Recipient
 }
 
 // walFixture is a raft-wal log: its meta file and two segments.
@@ -164,7 +167,7 @@ func newCellBackup(t *testing.T, c cellOpts) cellBackup {
 	if c.walNested {
 		write(t, filepath.Join(src.lib, "raft", "raft-wal", "old", "x.wal"), "x")
 	}
-	o := BackupOptions{WithNodeTLS: !c.noCA && !c.noNodeTLS, Version: c.version}
+	o := BackupOptions{WithNodeTLS: !c.noCA && !c.noNodeTLS, Version: c.version, Recipients: c.recipients}
 	if c.online {
 		o.RaftSnapshot = onlineRaftCopy
 	}
