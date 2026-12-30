@@ -327,16 +327,24 @@ func TestEKSStackInputCheck(t *testing.T) {
 		// Managed mode (ApiUrl, JoinUrl, LinkEndpoints and EnrollUrl from the
 		// Aerol console's launch link; the EnrollmentToken the customer
 		// pastes). The check gets "set" for the token, never the token.
-		{name: "managed mode is refused until the installer installs a remote cell", props: managedInputs(nil),
-			want: []string{"cannot install managed mode yet"}},
+		{name: "managed mode with a launch link and a token", props: managedInputs(nil)},
+		// The operator trades the token from the release whose chart has
+		// enrollmentTokenSecret.
+		{name: "managed mode on a release that cannot trade the token", props: managedInputs(map[string]string{"AerolvmVersion": "0.7.12"}),
+			want: []string{"AerolVM 0.7.12 cannot enroll a cell with the token from Aerol's console", "needs a newer release"}},
+		{name: "a release that cannot trade the token, without managed mode", props: map[string]string{"AerolvmVersion": "0.7.12"}},
+		{name: "an update of a managed stack to a release that cannot trade the token", request: "Update",
+			props: managedInputs(map[string]string{"AerolvmVersion": "0.7.12"}), old: managedInputs(map[string]string{"AerolvmVersion": "0.8.0"}),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"AerolVM 0.7.12 cannot enroll a cell"}},
 		{name: "managed mode without a token", props: managedInputs(map[string]string{"EnrollmentToken": ""}),
-			want: []string{"needs ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken together; EnrollmentToken is empty"}, refuse: []string{"cannot install"}},
+			want: []string{"needs ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken together; EnrollmentToken is empty"}, refuse: []string{"cannot enroll"}},
 		{name: "a token without managed mode", props: map[string]string{"EnrollmentToken": "set"},
 			want: []string{"ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl are empty", "launch link fills in the four addresses, and you paste the enrollment token"}},
 		{name: "a join address alone", props: map[string]string{"JoinUrl": "https://join.cell-1.example:443"},
 			want: []string{"ApiUrl, LinkEndpoints, EnrollUrl, EnrollmentToken are empty"}},
 		{name: "managed mode without an enrollment address", props: managedInputs(map[string]string{"EnrollUrl": ""}),
-			want: []string{"together; EnrollUrl is empty"}, refuse: []string{"cannot install"}},
+			want: []string{"together; EnrollUrl is empty"}, refuse: []string{"cannot enroll"}},
 		{name: "an enrollment address alone", props: map[string]string{"EnrollUrl": "https://enroll.link.example"},
 			want: []string{"ApiUrl, JoinUrl, LinkEndpoints, EnrollmentToken are empty"}},
 		{name: "managed mode with a path in the enrollment address", props: managedInputs(map[string]string{"EnrollUrl": "https://enroll.link.example/v1/enroll"}),
@@ -352,11 +360,11 @@ func TestEKSStackInputCheck(t *testing.T) {
 		{name: "an update of a managed stack that changes an address to a bad one", request: "Update",
 			props: managedInputs(map[string]string{"JoinUrl": "https://join.cell-1.example:0"}), old: managedInputs(nil),
 			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
-			want: []string{"JoinUrl must be an https address"}, refuse: []string{"cannot install"}},
+			want: []string{"JoinUrl must be an https address"}, refuse: []string{"cannot enroll"}},
 		{name: "managed mode with link addresses that are not host:port", props: managedInputs(map[string]string{"LinkEndpoints": "link-a.cell-1.example,link-b.cell-1.example:0,link-c.cell-1.example:70000"}),
 			want: []string{"link-a.cell-1.example is not one", "link-b.cell-1.example:0 is not one", "link-c.cell-1.example:70000 is not one"}},
 		{name: "managed mode with several link addresses", props: managedInputs(map[string]string{"LinkEndpoints": "link-a.cell-1.example:443,[2001:db8::1]:8443"}),
-			want: []string{"cannot install managed mode yet"}, refuse: []string{"is not one"}},
+			refuse: []string{"is not one"}},
 		// A cell keeps the shape it started in, and EKS sets the cluster's
 		// Secrets key only when it makes the cluster.
 		{name: "an update that turns managed mode on", request: "Update", props: managedInputs(nil),
@@ -375,7 +383,7 @@ func TestEKSStackInputCheck(t *testing.T) {
 			props: managedInputs(map[string]string{"EnrollUrl": "https://enroll.other.example"}), old: managedInputs(nil),
 			aws:    map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
 			want:   []string{"EnrollUrl cannot change on a running managed stack", "enrolls with https://enroll.link.example"},
-			refuse: []string{"must be an https address", "cannot install"}},
+			refuse: []string{"must be an https address", "cannot enroll"}},
 		{name: "an update of a managed stack that changes EnrollUrl to a bad one", request: "Update",
 			props: managedInputs(map[string]string{"EnrollUrl": "https://enroll.link.example/v1"}), old: managedInputs(nil),
 			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
@@ -391,6 +399,41 @@ func TestEKSStackInputCheck(t *testing.T) {
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
 		{name: "an update that keeps managed mode off", request: "Update", props: map[string]string{"MaxWorkers": "9"}, old: map[string]string{"MaxWorkers": "6"},
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		// The edge (check_edge): Domain and AcmeDnsHost come whole from the
+		// launch link, in managed mode only, and stay as they were made.
+		{name: "the edge with a launch link", props: edgeInputs(nil)},
+		{name: "the edge without managed mode", props: map[string]string{"Domain": "cell-1.edge.example", "AcmeDnsHost": "https://acme.edge.example"},
+			want: []string{"Domain and AcmeDnsHost are for managed mode (ApiUrl set) only"}, refuse: []string{"come together"}},
+		{name: "a Domain without AcmeDnsHost", props: edgeInputs(map[string]string{"AcmeDnsHost": ""}),
+			want: []string{"Domain and AcmeDnsHost come together", "set both, or leave both empty"}},
+		{name: "an AcmeDnsHost without Domain", props: edgeInputs(map[string]string{"Domain": ""}),
+			want: []string{"Domain and AcmeDnsHost come together"}},
+		{name: "an AcmeDnsHost that is not https", props: edgeInputs(map[string]string{"AcmeDnsHost": "http://acme.edge.example"}),
+			want: []string{"AcmeDnsHost must be an https address", "not http://acme.edge.example"}},
+		{name: "an AcmeDnsHost with a path", props: edgeInputs(map[string]string{"AcmeDnsHost": "https://acme.edge.example/register"}),
+			want: []string{"AcmeDnsHost must be an https address"}},
+		{name: "an AcmeDnsHost with a port", props: edgeInputs(map[string]string{"AcmeDnsHost": "https://acme.edge.example:8443/"})},
+		{name: "an update that keeps the edge", request: "Update",
+			props: edgeInputs(map[string]string{"MaxWorkers": "9"}), old: edgeInputs(nil),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "an update that changes Domain", request: "Update",
+			props: edgeInputs(map[string]string{"Domain": "cell-2.edge.example"}), old: edgeInputs(nil),
+			aws:    map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want:   []string{"Domain cannot change on a running stack: it is cell-1.edge.example"},
+			refuse: []string{"AcmeDnsHost cannot change"}},
+		{name: "an update that changes AcmeDnsHost", request: "Update",
+			props: edgeInputs(map[string]string{"AcmeDnsHost": "https://acme-2.edge.example"}), old: edgeInputs(nil),
+			aws:    map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want:   []string{"AcmeDnsHost cannot change on a running stack: it is https://acme.edge.example"},
+			refuse: []string{"Domain cannot change"}},
+		{name: "an update that adds the edge to a running managed stack", request: "Update",
+			props: edgeInputs(nil), old: managedInputs(map[string]string{"Domain": "", "AcmeDnsHost": ""}),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"Domain cannot change on a running stack: it is empty", "AcmeDnsHost cannot change"}},
+		{name: "an update that takes the edge away", request: "Update",
+			props: managedInputs(nil), old: edgeInputs(nil),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"Domain cannot change on a running stack: it is cell-1.edge.example"}},
 	}
 	stack := eksStack(t)
 	var got [][][]string
@@ -588,6 +631,18 @@ func managedInputs(changes map[string]string) map[string]string {
 	return out
 }
 
+// edgeInputs is managedInputs with the edge the launch link fills in, with
+// changes.
+func edgeInputs(changes map[string]string) map[string]string {
+	out := managedInputs(map[string]string{
+		"Domain": "cell-1.edge.example", "AcmeDnsHost": "https://acme.edge.example",
+	})
+	for k, v := range changes {
+		out[k] = v
+	}
+	return out
+}
+
 // runInputCheck runs InputCheckFunction's code with a fake AWS and GHCR,
 // in mode "keys" (what INPUT_CHECKS names) or "cases".
 func runInputCheck(t *testing.T, stack *yaml.Node, mode string, cases []inputCase, out any) {
@@ -644,8 +699,12 @@ func runInputCheck(t *testing.T, stack *yaml.Node, mode string, cases []inputCas
 		// The template's default is the release being cut, and that
 		// release publishes its own chart. So GHCR has it, as the newest:
 		// without this, every release bump fails "good inputs pass".
+		// It trades a remote cell's enrollment token (from 0.8.0).
 		if _, ok := charts[defaults["AerolvmVersion"]]; !ok {
-			charts[defaults["AerolvmVersion"]] = charts["0.7.12"]
+			charts[defaults["AerolvmVersion"]] = map[string]string{
+				"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n" +
+					"cluster:\n  orchestrator:\n    remote:\n      enrollmentTokenSecret: \"\"\n",
+				"crds": "allocatableMemoryMiB:\n"}
 		}
 		for k, v := range c.charts {
 			charts[k] = v

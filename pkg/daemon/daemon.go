@@ -1023,6 +1023,10 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// any other node and outside a cluster); a remote cell's gateways and
 	// workers keep the gateways' signed keys.
 	svc.StartServerSigningUpkeep(ctx)
+	// A remote cell's gateways copy Aerol's action log from the cell into
+	// the customer's audit export (a no-op on any other node). After the
+	// audit export is configured above: it writes to that backend.
+	svc.StartActionLogExport(ctx)
 	ownerReasserted := !cfg.IsWorker()
 	// Bootstrap the netstats poller at boot so the first /network/usage call
 	// doesn't pay for it. Best-effort by design — failure here just means

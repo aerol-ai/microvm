@@ -56,6 +56,7 @@ case " $* " in
   *" -f - "*) printf '%s\n' "$body" | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"; echo "---- end" >>"$STUB_LOG" ;;
 esac
 case " $* " in
+  *" create -f - "*) [ -z "${STUB_RING_CREATE_FAIL:-}" ] || [[ "$body" != *"name: aerolvm-data-ring"* ]] || { echo 'Error from server (AlreadyExists): secrets "aerolvm-data-ring" already exists' >&2; exit 1; } ;;
   *" create secret generic "*) printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n' "$name" ;;
   *" get secret aerolvm-root-ca "*) base64 <"$STUB_ROOT_CA" | tr -d '\n' ;;
   *" get secret aerolvm-data-plane-ca "*) base64 <"$STUB_DATA_PLANE_CA" | tr -d '\n' ;;
@@ -66,6 +67,11 @@ case " $* " in
   *" wait aerolcluster/aerolvm --for=condition=Enrolled "*) [ -z "${STUB_ENROLL_TIMEOUT:-}" ] || exit 1 ;;
   *" get pod aerolvm-ring-wrap "*"{.status.phase}"*) printf '%s' "${STUB_RING_PHASE:-Succeeded}" ;;
   *" get pod aerolvm-ring-wrap "*) printf '%s' "${STUB_RING_MESSAGE-}" ;;
+  *" wait certificate/aerolvm-edge "*) [ -z "${STUB_EDGE_NOT_READY:-}" ] || exit 1 ;;
+  *" get certificate aerolvm-edge "*) printf '%s' "${STUB_EDGE_CERT_AT-}" ;;
+  *" get certificate "*) [ -f "$WORK/approved-$5" ] && printf True ;;
+  *" get certificaterequests "*) printf '%b' "${STUB_CERT_REQUESTS-aerolvm-root-1 aerolvm-root \naerolvm-data-plane-ca-1 aerolvm-data-plane-ca \n}" ;;
+  *" patch certificaterequest "*) [ -z "${STUB_PATCH_FAIL:-}" ] || exit 1; : >"$WORK/approved-${5%-*}" ;;
   *" get secret "*) printf 'dG9rZW4=' ;;
   *" get pv "*) [ -z "${STUB_PV_FAIL:-}" ] || exit 1; printf '%b' "${STUB_PVS:-}" ;;
   *" get pvc "*) [ -z "${STUB_PVC_FAIL:-}" ] || exit 1; printf '%b' "${STUB_PVCS:-}" ;;
@@ -86,22 +92,63 @@ case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; *" show crds "*) [
 case "$1" in
   create) [ -n "${STUB_FAIL_RUNTIME:-}" ] && [[ " $* " == *" --runtime $STUB_FAIL_RUNTIME "* ]] && exit 1; echo sb-1 ;;
   exec) while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; "$@" ;;
+  # A CLI with verify --no-probes when $STUB_NO_PROBES is set; that verify
+  # fails when $STUB_VERIFY_FAIL is.
+  k8s) case " $* " in
+    *" --help "*) [ -z "${STUB_NO_PROBES:-}" ] || echo "  [--no-probes]" ;;
+    *" --no-probes "*) [ -z "${STUB_VERIFY_FAIL:-}" ] || exit 1 ;;
+  esac ;;
 esac`,
 	// The enrollment token's secret answers $STUB_TOKEN, as the CLI's
 	// text output does: with a newline.
+	// The edge's leftovers (the tagging API) are $STUB_EDGE_LBS and
+	// $STUB_EDGE_TGS, as --output text gives them; with $STUB_EDGE_REFUSED
+	// every delete of them is refused, as for one the lookup still lists
+	// after it is gone. A load balancer read alone is gone unless it is in
+	// $STUB_EDGE_LBS_STAY; with $STUB_EDGE_READ_DENIED no read is allowed.
 	"aws": `log "aws $*"
-case " $* " in *" secretsmanager get-secret-value "*) printf '%s\n' "${STUB_TOKEN-}" ;; esac`,
+case " $* " in
+  *" secretsmanager get-secret-value "*) printf '%s\n' "${STUB_TOKEN-}" ;;
+  *" resourcegroupstaggingapi get-resources "*" elasticloadbalancing:loadbalancer "*) printf '%s\n' "${STUB_EDGE_LBS-}" ;;
+  *" resourcegroupstaggingapi get-resources "*" elasticloadbalancing:targetgroup "*) printf '%s\n' "${STUB_EDGE_TGS-}" ;;
+  *" elbv2 describe-load-balancers "*)
+    if [ -n "${STUB_EDGE_READ_DENIED:-}" ]; then
+      echo "An error occurred (AccessDenied) when calling the DescribeLoadBalancers operation: denied" >&2; exit 254
+    fi
+    arn="" prev=""
+    for a in "$@"; do [ "$prev" != --load-balancer-arns ] || arn="$a"; prev="$a"; done
+    case " ${STUB_EDGE_LBS_STAY-} " in
+      *" $arn "*) echo active ;;
+      *) echo "An error occurred (LoadBalancerNotFound) when calling the DescribeLoadBalancers operation: not found" >&2; exit 254 ;;
+    esac ;;
+  *" elbv2 delete-"*|*" elbv2 wait "*) [ -z "${STUB_EDGE_REFUSED:-}" ] || exit 254 ;;
+esac`,
 	// A download writes a file whose checksum line names the CLI; the answer
-	// to CloudFormation (a PUT of a file) is kept.
-	"curl": `out="" prev=""
+	// to CloudFormation (a PUT of a file) is kept. The edge's chart download
+	// is logged; the others are not, so the default and managed goldens
+	// stay as they were.
+	"curl": `case " $* " in *" https://aws.github.io/eks-charts/"*) log "curl $*" ;; esac
+out="" prev=""
 for a in "$@"; do
   [ "$prev" = -o ] && out="$a"
   case "$a" in @*) [[ " $* " == *" -X PUT "* ]] && cp "${a#@}" "$STUB_RESPONSE" ;; esac
   prev="$a"
 done
-[ -n "$out" ] && echo "0000 aerolvm_linux_amd64" >"$out"
+case "$out" in
+  "") ;;
+  */cert-manager.yaml) cp "$STUB_CERT_MANAGER" "$out" ;;
+  *) echo "0000 aerolvm_linux_amd64" >"$out" ;;
+esac
 exit 0`,
-	"sha256sum": `cat >/dev/null; exit 0`,
+	// The time an approval is stamped with; sandbox names' times are
+	// written as N by log.
+	"date": `case "$*" in "-u +%Y-%m-%dT%H:%M:%SZ") echo 2026-12-29T00:00:00Z ;; *) exec /bin/date "$@" ;; esac`,
+	// Every checksum passes, but one whose line has $STUB_BAD_SUM in it. The
+	// edge's chart checksum is logged, as its download is.
+	"sha256sum": `in="$(cat)"
+case "$in" in *aws-load-balancer-controller*) log "sha256sum $* <<< $in" ;; esac
+if [ -n "${STUB_BAD_SUM:-}" ]; then case "$in" in *"$STUB_BAD_SUM"*) exit 1 ;; esac; fi
+exit 0`,
 	// The retries' waits.
 	"sleep":   `exit 0`,
 	"tar":     `exit 0`,
@@ -152,6 +199,7 @@ func runEKSInstaller(t *testing.T, script string, env map[string]string, chartVa
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"WORK="+work, "STUB_LOG="+logPath, "STUB_RESPONSE="+response, "STUB_CHART_VALUES="+values,
 		"STUB_CHART_CRDS="+filepath.Join(repoRoot(t), "charts", "aerolvm", "crds", "aerolvm.io_aerolclusters.yaml"),
+		"STUB_CERT_MANAGER="+filepath.Join(repoRoot(t), "integration-tests", "safety", "testdata", "eks_stack", "cert-manager-controller.yaml"),
 		"STUB_SECRETS="+secrets, `STUB_HELM_VALUES={"image": {"registry": "ghcr.io/aerol-ai", "tag": ""}}`)
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)

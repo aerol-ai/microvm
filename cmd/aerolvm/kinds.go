@@ -67,6 +67,8 @@ func resourceKinds() []resourceKind {
 		// No two-letter short name ("sp"), for the same reason.
 		{plural: "signinproposals", singular: kindSignInProposal, short: []string{"signin-proposals", "signin-proposal"}, title: "SignInProposal",
 			get: getSignInProposalsKind, describe: describeSignInProposalKind, approve: approveSignInProposalKind},
+		// Read only: a node is denied by deleting it (delete node).
+		{plural: "deniednodes", singular: kindDeniedNode, short: []string{"denied-nodes", "denied-node"}, title: "DeniedNode", get: getDeniedNodes},
 	}
 }
 

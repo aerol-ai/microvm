@@ -49,8 +49,10 @@ func watchStopSignal(srv workerServer) (unwatch func()) {
 }
 
 // stopWorker refuses new connections, then drains the egress records into
-// the last spill write. It returns the worker's exit status.
+// the last spill write. It returns the worker's exit status. A worker that
+// has not said ready yet never says it now (workerStopBegan).
 func stopWorker(srv workerServer) int {
+	markWorkerStopBegan()
 	srv.refuseEgress()
 	if hook := workerStopRefused; hook != nil {
 		hook(srv)

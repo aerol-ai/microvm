@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -15,7 +16,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// readyPipeState gives a test the ready-pipe state of a worker that has not
+// said ready, and puts it back after: no pipe kept, no stop begun.
+func readyPipeState(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		workerReadyMu.Lock()
+		workerStopBegan = false
+		f := workerReadyPipe.Swap(nil)
+		workerReadyMu.Unlock()
+		if f != nil {
+			_ = f.Close()
+		}
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
 func TestTakeReadyFD(t *testing.T) {
+	readyPipeState(t)
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -74,8 +93,7 @@ func TestTakeReadyFD(t *testing.T) {
 // the write fails with EPIPE, and the worker must not keep a pipe nobody
 // reads, so its drained byte later is a no-op.
 func TestSignalReadyToAGoneSandboxd(t *testing.T) {
-	workerReadyPipe.Store(nil)
-	t.Cleanup(func() { workerReadyPipe.Store(nil) })
+	readyPipeState(t)
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -89,6 +107,75 @@ func TestSignalReadyToAGoneSandboxd(t *testing.T) {
 		t.Fatalf("the pipe was left open: %v", err)
 	}
 	signalDrained()
+}
+
+// A stop whose drain runs after the ready byte went out, and before the
+// worker kept the pipe, still sends the drained byte. sandboxd may stop a
+// worker as soon as it reads the ready byte, so its SIGTERM can land in
+// that gap. The drain used to find no pipe there and send nothing: a
+// worker whose exit then outlasted the grace was marked killed though its
+// drain landed (CI, TestSupervisorNotesUndrainedEnds).
+func TestSignalDrainedWaitsForTheReadyPipe(t *testing.T) {
+	readyPipeState(t)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	written, release, readied := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	letGo := func() { releaseOnce.Do(func() { close(release) }) }
+	readyByteWritten = func() {
+		close(written)
+		<-release
+	}
+	// A failure below must not leave signalReady holding workerReadyMu:
+	// every later test that signals would hang on it. Runs before
+	// readyPipeState's cleanup, which closes the pipe signalReady keeps.
+	t.Cleanup(func() {
+		letGo()
+		<-readied
+		readyByteWritten = nil
+	})
+	go func() {
+		signalReady(w)
+		close(readied)
+	}()
+	select {
+	case <-written:
+	case <-readied:
+		t.Fatal("signalReady returned without writing the ready byte")
+	}
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(r, one); err != nil || one[0] != 1 {
+		t.Fatalf("read %v %v, want the ready byte", one, err)
+	}
+	// sandboxd read the ready byte and stops the worker: the drain runs
+	// now, before the pipe is kept.
+	drained := make(chan struct{})
+	go func() {
+		signalDrained()
+		close(drained)
+	}()
+	// A drain that does not wait for the pipe returns at once, having sent
+	// nothing. One that waits is still waiting after this bound, which only
+	// lets the ready step go on.
+	select {
+	case <-drained:
+	case <-time.After(100 * time.Millisecond):
+	}
+	letGo()
+	<-drained
+	<-readied
+	// A pipe still kept here was missed by the drain: close it, so the read
+	// below ends.
+	if f := workerReadyPipe.Swap(nil); f != nil {
+		_ = f.Close()
+	}
+	got, err := io.ReadAll(r)
+	if err != nil || string(got) != string(rune(workerDrainedByte)) {
+		t.Fatalf("read %q %v after the ready byte, want the drained byte and the end of the pipe", got, err)
+	}
 }
 
 func TestAttachReadyPipe(t *testing.T) {
