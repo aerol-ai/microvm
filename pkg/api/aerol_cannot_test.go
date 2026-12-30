@@ -1,13 +1,10 @@
 package api
 
 import (
-	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/tls"
-	"encoding/base64"
-	"encoding/hex"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"io"
@@ -25,8 +22,6 @@ import (
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
-	"github.com/aerol-ai/microvm/internal/gatewaysigner"
-	"github.com/aerol-ai/microvm/internal/kubeapi"
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/secrets"
@@ -107,6 +102,12 @@ func aerolCannotRows() []aerolCannotRow {
 			line: "call a sandbox data route",
 			via:  "every SandboxData route of the API, from the cell's certificate, the operator's token and the cell's PAT",
 			proofs: []aerolProof{
+				// The wall over every route, and the route table it reads:
+				// every route has a row, and no SandboxData row lets the
+				// orchestrator in. Run here, so a rename fails the walk.
+				here("TestOrchestratorWallOverEveryRoute", TestOrchestratorWallOverEveryRoute),
+				here("TestRouteTableRules", TestRouteTableRules),
+				here("TestRouteTableCoversEveryRoute", TestRouteTableCoversEveryRoute),
 				here("TestOperatorTokenThroughTheCellCannotReachExec", TestOperatorTokenThroughTheCellCannotReachExec),
 				here("TestCellPATReachesNoDataRouteOnARemoteNode", TestCellPATReachesNoDataRouteOnARemoteNode),
 				elsewhere("internal/cluster", "TestRouteWallThroughTheLink"),
@@ -115,7 +116,7 @@ func aerolCannotRows() []aerolCannotRow {
 		// "read anything listed under never above": one row per item.
 		{
 			line: "read env values",
-			via:  "GET /v1/sandboxes/{id}?include_env=true from the cell; a gateway's create with env never sent to the cell",
+			via:  "GET /v1/sandboxes/{id}, GET /v1/sandboxes and GET /daytona/sandbox/{idOrName} with include_env=true from the cell; a gateway's create with env never sent to the cell",
 			proofs: []aerolProof{
 				reach("env values"),
 				elsewhere("internal/cluster", "TestAgentForwardToServerInRemoteMode"),
@@ -140,15 +141,17 @@ func aerolCannotRows() []aerolCannotRow {
 		},
 		{
 			line: "read exec bytes",
-			via:  "POST /v1/sandboxes/{id}/toolbox/process/execute",
+			via: "POST /v1/sandboxes/{id}/toolbox/process/execute and POST /v1/sandboxes/{id}/tokens; the Daytona toolbox's process/execute; " +
+				"the E2B envd proxy (/e2b/runtime/) and connect; Runloop's execute; /mcp",
 			proofs: []aerolProof{
 				reach("exec bytes"),
 				elsewhere("internal/cluster", "TestAgentForwardToServerInRemoteMode"),
 			},
 		},
 		{
-			line:   "read file bytes",
-			via:    "GET /v1/sandboxes/{id}/toolbox/files/download, POST /v1/sandboxes/{id}/toolbox/files/upload",
+			line: "read file bytes",
+			via: "GET /v1/sandboxes/{id}/toolbox/files/download, POST /v1/sandboxes/{id}/toolbox/files/upload; " +
+				"the Daytona toolbox's files; Runloop's read_file_contents",
 			proofs: []aerolProof{reach("file bytes")},
 		},
 		{
@@ -158,7 +161,7 @@ func aerolCannotRows() []aerolCannotRow {
 		},
 		{
 			line:   "read PTY bytes",
-			via:    "GET /v1/sandboxes/{id}/toolbox/process/pty (websocket)",
+			via:    "GET /v1/sandboxes/{id}/toolbox/process/pty and the Daytona toolbox's process/pty (websocket)",
 			proofs: []aerolProof{reach("PTY bytes")},
 		},
 		{
@@ -174,16 +177,31 @@ func aerolCannotRows() []aerolCannotRow {
 			via:    "POST /v1/sandboxes/{id}/toolbox/process/code-run, POST /v1/sandboxes/{id}/toolbox/process/interpreter/execute",
 			proofs: []aerolProof{reach("code-interpreter bytes")},
 		},
+		// "read preview, TCP or TLS traffic, beyond the SNI": one row each.
+		// The sandbox's own TLS ends at the customer's gateway. The link
+		// carries only relay, call and sync streams, a relay reaches only a
+		// node's internal port, and Aerol's SNI router reads only the link's
+		// SNI: it cannot end the link's TLS as the cell.
 		{
-			// The sandbox's own TLS ends at the customer's gateway. The link
-			// carries only relay, call and sync streams, a relay reaches only
-			// a node's internal port, and Aerol's SNI router reads only the
-			// link's SNI: it cannot end the link's TLS as the cell.
-			line: "read preview, TCP or TLS traffic, beyond the SNI",
-			via:  "link stream kinds; a link relay to a worker's 443; the link through an SNI router",
+			line: "read preview traffic, beyond the SNI",
+			via:  "link stream kinds (no preview stream); a link relay to a worker's 443",
 			proofs: []aerolProof{
 				elsewhere("internal/cluster", "TestLinkStreamRefusals"),
 				elsewhere("internal/cluster", "TestLinkRelayPolicyTarget"),
+			},
+		},
+		{
+			line: "read TCP traffic, beyond the SNI",
+			via:  "a link relay to any port of a worker but its internal one; link stream kinds",
+			proofs: []aerolProof{
+				elsewhere("internal/cluster", "TestLinkRelayPolicyTarget"),
+				elsewhere("internal/cluster", "TestLinkStreamRefusals"),
+			},
+		},
+		{
+			line: "read TLS traffic, beyond the SNI",
+			via:  "the link through an SNI router, which picks the cell by SNI and cannot end the link's TLS",
+			proofs: []aerolProof{
 				elsewhere("internal/cluster", "TestLinkThroughAnSNIRouter"),
 			},
 		},
@@ -197,15 +215,17 @@ func aerolCannotRows() []aerolCannotRow {
 		},
 		{
 			line: "read templates",
-			via:  "a remote gateway's template create, poll and create-from-template; a template call aimed at a cell node",
+			via:  "GET /v1/templates and GET /v1/templates/{id} from the cell; a remote gateway's template create, poll and create-from-template; a template call aimed at a cell node",
 			proofs: []aerolProof{
+				reach("templates"),
 				elsewhere("pkg/api/v1", "TestRemoteGatewayTemplateCreatePollCreate"),
 				elsewhere("internal/cluster", "TestAgentForwardHTTPInRemoteMode"),
 			},
 		},
 		{
 			line: "read snapshots",
-			via:  "POST /v1/sandboxes/{id}/snapshot and GET /v1/cluster/internal/move/{id}/bundle from the cell; a move's push dial",
+			via: "POST /v1/sandboxes/{id}/snapshot, GET /v1/snapshots and GET /v1/cluster/internal/move/{id}/bundle from the cell; " +
+				"the Daytona, E2B and Runloop snapshot lists; a move's push dial",
 			proofs: []aerolProof{
 				reach("snapshots"),
 				elsewhere("internal/cluster", "TestAgentPeerDialMemberInRemoteMode"),
@@ -221,7 +241,7 @@ func aerolCannotRows() []aerolCannotRow {
 		},
 		{
 			line: "read the customer's own audit events",
-			via:  "GET /v1/sandboxes/{id}/audit and GET /v1/cluster/internal/sandboxes/{id}/audit from the cell; the link's audit-export status (counts only)",
+			via:  "GET /v1/sandboxes/{id}/audit, POST /v1/audit/verify and GET /v1/cluster/internal/sandboxes/{id}/audit from the cell; the link's audit-export status (counts only)",
 			proofs: []aerolProof{
 				reach("the customer's audit events"),
 				elsewhere("internal/cluster", "TestRouteWallThroughTheLink"),
@@ -229,14 +249,14 @@ func aerolCannotRows() []aerolCannotRow {
 		},
 		{
 			line:   "read sandbox logs",
-			via:    "GET /v1/sandboxes/{id}/toolbox/process/session/entrypoint/logs",
+			via:    "GET /v1/sandboxes/{id}/toolbox/process/session/entrypoint/logs; Runloop's logs",
 			proofs: []aerolProof{reach("sandbox logs")},
 		},
 		{
 			line: "read signing seeds",
-			via:  "the gateway key entries a gateway publishes to the cell; the data ring and the server seed",
+			via:  "what a gateway hands the cell (the signed key entries and the signed revoked list); the data ring and the server seed",
 			proofs: []aerolProof{
-				here("TestGatewayEntriesHoldNoSeed", TestGatewayEntriesHoldNoSeed),
+				elsewhere("internal/gatewaysigner", "TestFeedHoldsNoSeed"),
 				elsewhere("internal/service", "TestSplitCellTokens"),
 				elsewhere("internal/gatewaysigner", "TestSeedsNeverPrinted"),
 			},
@@ -277,15 +297,23 @@ func aerolCannotRows() []aerolCannotRow {
 				elsewhere("internal/service", "TestHealthShowsNoRolePinsLab"),
 			},
 		},
+		// "make an API token or sign-in rule that gateways accept": one row
+		// each.
 		{
-			line: "make an API token or sign-in rule that gateways accept",
-			via:  "the identity record gate; token creates on the cell; sign-in approvals",
+			line: "make an API token that gateways accept",
+			via:  "the identity record gate on gateways and workers; token creates on the cell's servers; token writes from a gateway",
 			proofs: []aerolProof{
 				elsewhere("internal/identity", "TestRecordGateRefuses"),
-				elsewhere("internal/identity", "TestApprovedFilesRefuse"),
 				elsewhere("internal/service", "TestRemoteCellServerTokenCreates"),
-				elsewhere("internal/service", "TestSignInApprovalCallers"),
 				elsewhere("pkg/api/v1", "TestTokenWriteFromAGateway"),
+			},
+		},
+		{
+			line: "make a sign-in rule that gateways accept",
+			via:  "the identity files the gateways approved; the sign-in approval routes",
+			proofs: []aerolProof{
+				elsewhere("internal/identity", "TestApprovedFilesRefuse"),
+				elsewhere("internal/service", "TestSignInApprovalCallers"),
 			},
 		},
 	}
@@ -329,6 +357,54 @@ func TestAerolCannot(t *testing.T) {
 	}
 }
 
+// TestAerolCannotReadsProofs pins how the walk reads a package's tests
+// (#2668 review, P3-5): only TestX(t *testing.T) funcs count, a file with
+// a build tag or an OS in its name is left out, and a test skips under
+// -short when a helper it calls or hands to t.Run calls testing.Short. A
+// method that shares a helper's name (t.Run, Run) is not the helper.
+func TestAerolCannotReadsProofs(t *testing.T) {
+	dir := t.TempDir()
+	for name, src := range map[string]string{
+		"a_test.go": `package p
+import "testing"
+func TestPlain(t *testing.T) {}
+func TestViaHelper(t *testing.T) { helper(t) }
+func TestViaRun(t *testing.T) { t.Run("x", helper) }
+func TestInAClosure(t *testing.T) { t.Run("x", func(t *testing.T) { deeper(t) }) }
+func TestMethodNamedLikeAHelper(t *testing.T) { t.Run("x", func(t *testing.T) {}) }
+func TestItself(t *testing.T) { if testing.Short() { t.Skip() } }
+func helper(t *testing.T) { if testing.Short() { t.Skip() } }
+func deeper(t *testing.T) { helper(t) }
+func Run(t *testing.T) { helper(t) }
+func notATest(t *testing.T) {}
+`,
+		"b_linux_test.go": "package p\nimport \"testing\"\nfunc TestLinuxOnly(t *testing.T) {}\n",
+		"c_arm64_test.go": "package p\nimport \"testing\"\nfunc TestArmOnly(t *testing.T) {}\n",
+		"d_test.go":       "//go:build integration\n\npackage p\nimport \"testing\"\nfunc TestTagged(t *testing.T) {}\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := testFuncsIn(t, dir)
+	want := map[string]testFunc{
+		"TestPlain":                  {},
+		"TestViaHelper":              {skipsShort: true},
+		"TestViaRun":                 {skipsShort: true},
+		"TestInAClosure":             {skipsShort: true},
+		"TestMethodNamedLikeAHelper": {},
+		"TestItself":                 {skipsShort: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("read %v, want %v", got, want)
+	}
+	for name, w := range want {
+		if g, ok := got[name]; !ok || g != w {
+			t.Fatalf("%s = %+v (found %v), want %+v; all %v", name, g, ok, w, got)
+		}
+	}
+}
+
 // repoRoot is the module root: two folders above this file.
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -341,12 +417,14 @@ func repoRoot(t *testing.T) string {
 
 // testFunc is one test func a row names.
 type testFunc struct {
-	// skipsShort: its body calls testing.Short, so -short may skip it.
+	// skipsShort: it calls testing.Short, itself or through a func of its
+	// package's tests (callsShort), so -short may skip it.
 	skipsShort bool
 }
 
-// testFuncsIn is the funcs name(t *testing.T) that the _test.go files in
-// dir with no build tag declare.
+// testFuncsIn is the Test funcs, TestX(t *testing.T), that plain `go test`
+// builds from dir on every OS: those of its _test.go files with no
+// //go:build line and no OS or arch in the name (osArchFile).
 func testFuncsIn(t *testing.T, dir string) map[string]testFunc {
 	t.Helper()
 	paths, err := filepath.Glob(filepath.Join(dir, "*_test.go"))
@@ -354,7 +432,8 @@ func testFuncsIn(t *testing.T, dir string) map[string]testFunc {
 		t.Fatalf("no tests in %s: %v", dir, err)
 	}
 	fset := token.NewFileSet()
-	out := map[string]testFunc{}
+	funcs := map[string]*ast.FuncDecl{}
+	var tests []*ast.FuncDecl
 	for _, path := range paths {
 		src, err := os.ReadFile(path)
 		if err != nil {
@@ -364,15 +443,23 @@ func testFuncsIn(t *testing.T, dir string) map[string]testFunc {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if buildTagged(f) {
+		if buildTagged(f) || osArchFile(path) {
 			continue
 		}
 		for _, decl := range f.Decls {
 			fd, ok := decl.(*ast.FuncDecl)
-			if ok && fd.Recv == nil && takesT(fd) {
-				out[fd.Name.Name] = testFunc{skipsShort: callsShort(fd)}
+			if !ok || fd.Recv != nil {
+				continue
+			}
+			funcs[fd.Name.Name] = fd
+			if strings.HasPrefix(fd.Name.Name, "Test") && takesT(fd) {
+				tests = append(tests, fd)
 			}
 		}
+	}
+	out := map[string]testFunc{}
+	for _, fd := range tests {
+		out[fd.Name.Name] = testFunc{skipsShort: callsShort(fd, funcs)}
 	}
 	return out
 }
@@ -393,20 +480,54 @@ func buildTagged(f *ast.File) bool {
 	return false
 }
 
-// callsShort reports whether fd's body calls testing.Short.
-func callsShort(fd *ast.FuncDecl) bool {
-	found := false
-	ast.Inspect(fd.Body, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok {
-			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Short" {
-				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "testing" {
+// osArchFile reports whether path's name ties it to an OS or an arch
+// (x_linux_test.go, x_arm64_test.go). Go reads that as a build tag, so CI
+// on another OS never runs its tests. go/build holds the list of names: a
+// context whose OS and arch are none of them matches no such file.
+func osArchFile(path string) bool {
+	ctx := build.Default
+	ctx.GOOS, ctx.GOARCH = "none", "none"
+	ok, err := ctx.MatchFile(filepath.Dir(path), filepath.Base(path))
+	return err != nil || !ok
+}
+
+// callsShort reports whether fd calls testing.Short, itself or through a
+// func of funcs it names, at any depth: a helper it calls, or one it hands
+// to t.Run. A method or a func of another package is not followed; no
+// proof skips that way today.
+func callsShort(fd *ast.FuncDecl, funcs map[string]*ast.FuncDecl) bool {
+	seen := map[*ast.FuncDecl]bool{}
+	var visit func(*ast.FuncDecl) bool
+	visit = func(fd *ast.FuncDecl) bool {
+		if fd.Body == nil || seen[fd] {
+			return false
+		}
+		seen[fd] = true
+		found := false
+		var look func(ast.Node) bool
+		look = func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.SelectorExpr:
+				if pkg, ok := n.X.(*ast.Ident); ok && pkg.Name == "testing" && n.Sel.Name == "Short" {
+					found = true
+				}
+				// Only the left side can name a func of this package: the
+				// right is a field or method (t.Run), whatever its name.
+				if !found {
+					ast.Inspect(n.X, look)
+				}
+				return false
+			case *ast.Ident:
+				if next, ok := funcs[n.Name]; ok && visit(next) {
 					found = true
 				}
 			}
+			return !found
 		}
-		return !found
-	})
-	return found
+		ast.Inspect(fd.Body, look)
+		return found
+	}
+	return visit(fd)
 }
 
 // takesT reports whether fd is func(t *testing.T).
@@ -441,6 +562,9 @@ const (
 	toolboxRoute     = "/v1/sandboxes/{id}/toolbox/{path...}"
 	sessionsRoute    = "/v1/sandboxes/{id}/sessions"
 	sessionsSubRoute = "/v1/sandboxes/{id}/sessions/{path...}"
+
+	daytonaToolboxRoute = "/daytona/toolbox/{id}/{path...}"
+	runloopDevboxes     = "/runloop/v1/devboxes/"
 )
 
 func cellCalls() []cellCall {
@@ -466,6 +590,29 @@ func cellCalls() []cellCall {
 		{item: "WASM checkpoints", method: http.MethodPost, path: cluster.PublicWasmMigratePath, body: `{"sandbox_id":"sb-a"}`, pattern: "POST " + cluster.PublicWasmMigratePath},
 		{item: "the customer's audit events", method: http.MethodGet, path: "/v1/sandboxes/sb-a/audit", pattern: "GET /v1/sandboxes/{id}/audit"},
 		{item: "the customer's audit events", method: http.MethodGet, path: cluster.PublicInternalSandboxAuditPath + "sb-a/audit", pattern: "GET " + cluster.PublicInternalSandboxAuditPath + "{id}/audit"},
+
+		// The same items through the rest of the API: a list, a mint, the
+		// SDK facades and MCP (#2668 review, P3-2). A facade's own route is
+		// the pattern the wall counts.
+		{item: "env values", method: http.MethodGet, path: "/v1/sandboxes?include_env=true", pattern: "GET /v1/sandboxes"},
+		{item: "env values", method: http.MethodGet, path: "/daytona/sandbox/sb-a?include_env=true", pattern: "GET /daytona/sandbox/{idOrName}"},
+		{item: "exec bytes", method: http.MethodPost, path: "/v1/sandboxes/sb-a/tokens", body: `{}`, pattern: "POST /v1/sandboxes/{id}/tokens"},
+		{item: "exec bytes", method: http.MethodPost, path: "/daytona/toolbox/sb-a/process/execute", body: `{"command":"id"}`, pattern: daytonaToolboxRoute, toolbox: "POST /process/execute"},
+		{item: "exec bytes", method: http.MethodPost, path: "/e2b/runtime/process.Process/Start", body: `{}`, header: map[string]string{"E2b-Sandbox-Id": "sb-a"}, pattern: "/e2b/runtime/"},
+		{item: "exec bytes", method: http.MethodPost, path: "/e2b/sandboxes/sb-a/connect", body: `{}`, pattern: "POST /e2b/sandboxes/{id}/connect"},
+		{item: "exec bytes", method: http.MethodPost, path: runloopDevboxes + "sb-a/execute", body: `{"command":"id"}`, pattern: runloopDevboxes},
+		{item: "exec bytes", method: http.MethodPost, path: "/mcp", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, pattern: "/mcp"},
+		{item: "file bytes", method: http.MethodGet, path: "/daytona/toolbox/sb-a/files/download?path=/etc/passwd", pattern: daytonaToolboxRoute, toolbox: "GET /files/download"},
+		{item: "file bytes", method: http.MethodPost, path: runloopDevboxes + "sb-a/read_file_contents", body: `{"file_path":"/etc/passwd"}`, pattern: runloopDevboxes},
+		{item: "PTY bytes", method: http.MethodGet, path: "/daytona/toolbox/sb-a/process/pty/s1/connect", header: upgrade, pattern: daytonaToolboxRoute},
+		{item: "sandbox logs", method: http.MethodGet, path: runloopDevboxes + "sb-a/logs", pattern: runloopDevboxes},
+		{item: "templates", method: http.MethodGet, path: "/v1/templates", pattern: "GET /v1/templates"},
+		{item: "templates", method: http.MethodGet, path: "/v1/templates/tpl-a", pattern: "GET /v1/templates/{id}"},
+		{item: "snapshots", method: http.MethodGet, path: "/v1/snapshots", pattern: "GET /v1/snapshots"},
+		{item: "snapshots", method: http.MethodGet, path: "/daytona/snapshots", pattern: "GET /daytona/snapshots"},
+		{item: "snapshots", method: http.MethodGet, path: "/e2b/snapshots", pattern: "GET /e2b/snapshots"},
+		{item: "snapshots", method: http.MethodGet, path: runloopDevboxes + "disk_snapshots", pattern: runloopDevboxes},
+		{item: "the customer's audit events", method: http.MethodPost, path: "/v1/audit/verify", body: `{}`, pattern: "POST /v1/audit/verify"},
 	}
 }
 
@@ -582,73 +729,5 @@ func TestCellCannotReachSandboxData(t *testing.T) {
 			items[c.item] = true
 			t.Run(c.item, func(t *testing.T) { cellCannotReach(t, c.item) })
 		}
-	}
-}
-
-// TestGatewayEntriesHoldNoSeed: the key entries a gateway publishes to the
-// cell, which the cell keeps and hands to workers, hold public keys only.
-// No seed of a sandbox-token, approval or identity key is in them, in any
-// form (5.4: signing seeds never go on the link).
-func TestGatewayEntriesHoldNoSeed(t *testing.T) {
-	ring, err := secrets.NewCipher("", filepath.Join(t.TempDir(), "key"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	kube := httptest.NewServer(&execCellSecret{})
-	t.Cleanup(kube.Close)
-	sst, err := gatewaysigner.NewStore(&kubeapi.KubeClient{Host: kube.URL, Client: kube.Client()}, "aerolvm", "c-gateway-signer", ring)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := gatewaysigner.NewSigner(sst, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := g.EnableIdentity(15 * time.Minute); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := g.Sync(context.Background(), 0, true); err != nil {
-		t.Fatal(err)
-	}
-	_, entries, err := g.Entries()
-	if err != nil || len(entries) == 0 {
-		t.Fatalf("entries = %d, %v", len(entries), err)
-	}
-	published := bytes.Join(entries, []byte{0})
-	_, tokenKey, err := g.SandboxTokenSigner()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, approvalKey, err := g.ApprovalSigner()
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, identityKey, err := g.IdentitySigner()
-	if err != nil {
-		t.Fatal(err)
-	}
-	secretsOf := map[string][]byte{
-		"the sandbox-token seed": tokenKey.Seed(),
-		"the approval seed":      approvalKey.Seed(),
-		"the identity key's D":   identityKey.D.Bytes(),
-		"an identity key prime":  identityKey.Primes[0].Bytes(),
-	}
-	for name, secret := range secretsOf {
-		for _, form := range [][]byte{
-			secret,
-			[]byte(base64.StdEncoding.EncodeToString(secret)),
-			[]byte(base64.RawURLEncoding.EncodeToString(secret)),
-			[]byte(hex.EncodeToString(secret)),
-		} {
-			if bytes.Contains(published, form) {
-				t.Fatalf("%s is in the entries the cell gets", name)
-			}
-		}
-	}
-	// The check reads the right bytes: the public keys are there.
-	pub := tokenKey.Public().(ed25519.PublicKey)
-	if !bytes.Contains(published, pub) && !bytes.Contains(published, []byte(base64.StdEncoding.EncodeToString(pub))) &&
-		!bytes.Contains(published, []byte(base64.RawURLEncoding.EncodeToString(pub))) {
-		t.Fatal("the entries hold no sandbox-token public key: the check reads the wrong bytes")
 	}
 }
