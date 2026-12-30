@@ -26,13 +26,19 @@ var actionLogCellTotals = []string{"aerolvm_action_log_gap_total", "aerolvm_acti
 var actionLogGatewayCounters = []string{
 	"aerolvm_action_log_export_forks_total", "aerolvm_action_log_export_chain_breaks_total",
 	"aerolvm_action_log_export_gap_events_total", "aerolvm_action_log_export_rewinds_total",
+	"aerolvm_action_log_export_cursor_missing_total",
 	"aerolvm_action_log_commands_unlogged_total", "aerolvm_action_log_commands_unverified_total",
 	"aerolvm_action_log_command_record_failures_total", "aerolvm_action_log_command_records_dropped_total",
 	"aerolvm_action_log_index_jump_restarts_total",
 }
 
+// actionLogKindSelector is the one label selector the group may use: the
+// cursor-missing counter's export kind, for the two exports that cannot
+// be read back (#2652 review P3-4).
+const actionLogKindSelector = `aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}`
+
 // TestActionLogAlertRules lints the action-log group (BYOC Phase 4g, gap
-// rows R3 and R2b): the eleven alerts exist with their severities, every rule is
+// rows R3 and R2b): the twelve alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it groups
 // by the cell (aerolvm_cluster) so one Prometheus keeps many cells apart,
 // it reads the cell's replicated totals against their max over a day and
@@ -72,6 +78,8 @@ func TestActionLogAlertRules(t *testing.T) {
 		"SandboxdActionLogChainBreak":    "critical",
 		"SandboxdActionLogExportRewound": "critical",
 		"SandboxdActionLogExportStalled": "warning",
+		// #2652 review P3-4: a webhook or bus gateway lost its cursor.
+		"SandboxdActionLogExportCursorLost": "warning",
 		// R2b: a command the cell ran on a node that no event shows, and
 		// the ways the check fails open (#2671's review): a command
 		// nothing could check, one unchecked for 2 hours, one not
@@ -119,8 +127,8 @@ func TestActionLogAlertRules(t *testing.T) {
 					t.Errorf("%s queries %s, which no Go file registers", r.Alert, name)
 				}
 			}
-			if strings.Contains(expr, "{") {
-				t.Errorf("%s selects by a label; these metrics carry none but the link gauge's key", r.Alert)
+			if strings.Contains(strings.ReplaceAll(expr, actionLogKindSelector, ""), "{") {
+				t.Errorf("%s selects by a label; these metrics carry none but the link gauge's key and the cursor-missing counter's kind", r.Alert)
 			}
 			bys := byRE.FindAllStringSubmatch(expr, -1)
 			if len(bys) == 0 {
@@ -151,7 +159,10 @@ func TestActionLogAlertRules(t *testing.T) {
 					continue
 				}
 				counters++
-				if !strings.Contains(expr, "increase("+counter+"[") || !strings.Contains(expr, "unless max_over_time("+counter+"[") {
+				// The counter may carry a selector (the cursor-missing
+				// counter's export kind).
+				sel := `(\{[^}]*\})?\[`
+				if !regexp.MustCompile(`increase\(`+counter+sel).MatchString(expr) || !regexp.MustCompile(`unless max_over_time\(`+counter+sel).MatchString(expr) {
 					t.Errorf("%s pages on %s without both increase() and its first-sample clause", r.Alert, counter)
 				}
 			}

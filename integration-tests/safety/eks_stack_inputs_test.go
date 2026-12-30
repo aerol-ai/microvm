@@ -399,6 +399,72 @@ func TestEKSStackInputCheck(t *testing.T) {
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
 		{name: "an update that keeps managed mode off", request: "Update", props: map[string]string{"MaxWorkers": "9"}, old: map[string]string{"MaxWorkers": "6"},
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		// The edge (check_edge): Domain and AcmeDnsHost come whole from the
+		// launch link, in managed mode only, and stay as they were made.
+		{name: "the edge with a launch link", props: edgeInputs(nil)},
+		{name: "the edge without managed mode", props: map[string]string{"Domain": "cell-1.edge.example", "AcmeDnsHost": "https://acme.edge.example"},
+			want: []string{"Domain and AcmeDnsHost are for managed mode (ApiUrl set) only"}, refuse: []string{"come together"}},
+		{name: "a Domain without AcmeDnsHost", props: edgeInputs(map[string]string{"AcmeDnsHost": ""}),
+			want: []string{"Domain and AcmeDnsHost come together", "set both, or leave both empty"}},
+		{name: "an AcmeDnsHost without Domain", props: edgeInputs(map[string]string{"Domain": ""}),
+			want: []string{"Domain and AcmeDnsHost come together"}},
+		{name: "an AcmeDnsHost that is not https", props: edgeInputs(map[string]string{"AcmeDnsHost": "http://acme.edge.example"}),
+			want: []string{"AcmeDnsHost must be an https address", "not http://acme.edge.example"}},
+		{name: "an AcmeDnsHost with a path", props: edgeInputs(map[string]string{"AcmeDnsHost": "https://acme.edge.example/register"}),
+			want: []string{"AcmeDnsHost must be an https address"}},
+		{name: "an AcmeDnsHost with a port", props: edgeInputs(map[string]string{"AcmeDnsHost": "https://acme.edge.example:8443/"})},
+		{name: "an update that keeps the edge", request: "Update",
+			props: edgeInputs(map[string]string{"MaxWorkers": "9"}), old: edgeInputs(nil),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "an update that changes Domain", request: "Update",
+			props: edgeInputs(map[string]string{"Domain": "cell-2.edge.example"}), old: edgeInputs(nil),
+			aws:    map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want:   []string{"Domain cannot change on a running stack: it is cell-1.edge.example"},
+			refuse: []string{"AcmeDnsHost cannot change"}},
+		{name: "an update that changes AcmeDnsHost", request: "Update",
+			props: edgeInputs(map[string]string{"AcmeDnsHost": "https://acme-2.edge.example"}), old: edgeInputs(nil),
+			aws:    map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want:   []string{"AcmeDnsHost cannot change on a running stack: it is https://acme.edge.example"},
+			refuse: []string{"Domain cannot change"}},
+		{name: "an update that adds the edge to a running managed stack", request: "Update",
+			props: edgeInputs(nil), old: managedInputs(map[string]string{"Domain": "", "AcmeDnsHost": ""}),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"Domain cannot change on a running stack: it is empty", "AcmeDnsHost cannot change"}},
+		{name: "an update that takes the edge away", request: "Update",
+			props: managedInputs(nil), old: edgeInputs(nil),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"Domain cannot change on a running stack: it is cell-1.edge.example"}},
+		// The sandboxes' issuer (check_issuer): a bucket anyone may read, so
+		// the account's S3 Block Public Access must allow public policies.
+		{name: "the issuer where the account blocks public bucket policies", props: managedInputs(nil),
+			aws:  map[string]any{"account_bpa": map[string]bool{"BlockPublicAcls": true, "BlockPublicPolicy": true, "RestrictPublicBuckets": true}},
+			want: []string{"S3 Block Public Access for this account (BlockPublicPolicy and RestrictPublicBuckets)", "or set SandboxCloudIdentity to Disabled"}},
+		{name: "the issuer where the account restricts public buckets", props: managedInputs(nil),
+			aws:  map[string]any{"account_bpa": map[string]bool{"RestrictPublicBuckets": true}},
+			want: []string{"(RestrictPublicBuckets)"}},
+		{name: "the issuer where the account blocks only public ACLs", props: managedInputs(nil),
+			aws: map[string]any{"account_bpa": map[string]bool{"BlockPublicAcls": true, "IgnorePublicAcls": true}}},
+		{name: "the issuer where Block Public Access cannot be read: go on", props: managedInputs(nil),
+			aws: map[string]any{"account_bpa": "error"}},
+		{name: "no issuer: Block Public Access does not matter", props: managedInputs(map[string]string{"SandboxCloudIdentity": "Disabled"}),
+			aws: map[string]any{"account_bpa": map[string]bool{"BlockPublicPolicy": true}}},
+		{name: "no managed mode: no issuer", aws: map[string]any{"account_bpa": map[string]bool{"BlockPublicPolicy": true}}},
+		{name: "an update that keeps the issuer", request: "Update",
+			props: managedInputs(map[string]string{"MaxWorkers": "9"}), old: managedInputs(nil),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"},
+				"account_bpa": map[string]bool{"BlockPublicPolicy": true}}},
+		{name: "an update that turns the issuer off", request: "Update",
+			props: managedInputs(map[string]string{"SandboxCloudIdentity": "Disabled"}), old: managedInputs(map[string]string{"SandboxCloudIdentity": "Enabled"}),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"SandboxCloudIdentity cannot be turned off on a running stack"}},
+		{name: "an update that turns the issuer on", request: "Update",
+			props: managedInputs(nil), old: managedInputs(map[string]string{"SandboxCloudIdentity": "Disabled"}),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "the first update from a template with no issuer, in an account that blocks it", request: "Update",
+			props: managedInputs(nil), old: managedInputs(map[string]string{"SandboxCloudIdentity": ""}),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"},
+				"account_bpa": map[string]bool{"BlockPublicPolicy": true}},
+			want: []string{"S3 Block Public Access for this account (BlockPublicPolicy)"}},
 	}
 	stack := eksStack(t)
 	var got [][][]string
@@ -590,6 +656,18 @@ func managedInputs(changes map[string]string) map[string]string {
 		"LinkEndpoints": "link.cell-1.example:443", "EnrollUrl": "https://enroll.link.example",
 		"EnrollmentToken": "set",
 	}
+	for k, v := range changes {
+		out[k] = v
+	}
+	return out
+}
+
+// edgeInputs is managedInputs with the edge the launch link fills in, with
+// changes.
+func edgeInputs(changes map[string]string) map[string]string {
+	out := managedInputs(map[string]string{
+		"Domain": "cell-1.edge.example", "AcmeDnsHost": "https://acme.edge.example",
+	})
 	for k, v := range changes {
 		out[k] = v
 	}
@@ -863,10 +941,41 @@ class CodeBuild:
         raise RuntimeError("no CodeBuild in this test")
 
 
+class S3Control:
+    # The account's S3 Block Public Access: none set unless account_bpa.
+    def get_public_access_block(self, AccountId):
+        STATE.setdefault("bpa_accounts", []).append(AccountId)
+        bpa = STATE.get("account_bpa")
+        if bpa is None:
+            raise err("NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found", "GetPublicAccessBlock")
+        if bpa == "error":
+            raise err("InternalError", "try again", "GetPublicAccessBlock")
+        return {"PublicAccessBlockConfiguration": bpa}
+
+
+class S3:
+    # A bucket in STATE["objects"]; each put is in STATE["puts"]. A
+    # conditional put (IfNoneMatch "*") of a key that is there is refused
+    # with 412, as S3 does.
+    def put_object(self, Bucket, Key, Body, ContentType, CacheControl, IfNoneMatch=None):
+        STATE.setdefault("puts", []).append({"Bucket": Bucket, "Key": Key, "IfNoneMatch": IfNoneMatch,
+                                             "ContentType": ContentType, "CacheControl": CacheControl})
+        objects = STATE.setdefault("objects", {})
+        if STATE.get("s3_conflicts", 0) > 0:
+            STATE["s3_conflicts"] -= 1
+            raise err("ConditionalRequestConflict", "A conflicting conditional operation is in progress", "PutObject")
+        if STATE.get("s3_denied"):
+            raise err("AccessDenied", "Access Denied", "PutObject")
+        if IfNoneMatch == "*" and Key in objects:
+            raise err("PreconditionFailed", "At least one of the pre-conditions you specified did not hold", "PutObject")
+        objects[Key] = Body.decode()
+        return {}
+
+
 def client(name, config=None):
     CLIENTS.append(name)
     return {"cloudformation": CloudFormation, "ec2": EC2, "eks": EKS, "iam": IAM,
-            "service-quotas": ServiceQuotas, "codebuild": CodeBuild}[name]()
+            "service-quotas": ServiceQuotas, "codebuild": CodeBuild, "s3control": S3Control, "s3": S3}[name]()
 `
 
 const inputCheckRunner = `
@@ -908,6 +1017,29 @@ if sys.argv[2] == "charts":
 
     index.fetch = fetch
     answers.write(json.dumps({v: index.chart_files(v) for v in spec["ask"]}))
+    sys.exit(0)
+
+if sys.argv[2] == "seed":
+    # IssuerSeedFunction: each run's bucket starts as run["aws"] says.
+    class Clock:
+        slept = 0
+
+        def sleep(self, seconds):
+            Clock.slept += seconds
+
+    index.time = Clock()
+    out = []
+    for run in json.load(sys.stdin):
+        boto3.STATE.clear()
+        boto3.STATE.update(run["aws"])
+        del boto3.CLIENTS[:]
+        Clock.slept = 0
+        sent = []
+        index.respond = lambda event, status, reason="": sent.append([status, reason])
+        index.handler(run["event"], None)
+        out.append({"sent": sent, "clients": list(boto3.CLIENTS), "slept": Clock.slept,
+                    "puts": boto3.STATE.get("puts", []), "objects": boto3.STATE.get("objects", {})})
+    answers.write(json.dumps(out))
     sys.exit(0)
 
 if sys.argv[2] == "helper":

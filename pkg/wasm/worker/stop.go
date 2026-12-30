@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -30,27 +31,37 @@ var workerStopRefused func(workerServer)
 // (setOwnPIDNamespace) and dropped, and that it exits by itself.
 //
 // unwatch removes the handler, for a runWorker that returns (a test that
-// runs a worker inside its own process).
-func watchStopSignal(srv workerServer) (unwatch func()) {
+// runs a worker inside its own process). exited closes once a stop's
+// workerExit returned: never in a real worker, whose exit ends the
+// process, so a wait on it lasts until the stop exits the worker.
+func watchStopSignal(srv workerServer) (unwatch func(), exited <-chan struct{}) {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM)
 	quit := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
 		select {
 		case <-sig:
 			workerExit(stopWorker(srv))
+			close(done)
 		case <-quit:
 		}
 	}()
 	return func() {
 		signal.Stop(sig)
 		close(quit)
-	}
+	}, done
 }
 
+// errStoppedBeforeReady is what runWorker returns for a worker stopped
+// before it served, once its stop's exit returned (tests only).
+var errStoppedBeforeReady = errors.New("wasm worker: stopped before it served")
+
 // stopWorker refuses new connections, then drains the egress records into
-// the last spill write. It returns the worker's exit status.
+// the last spill write. It returns the worker's exit status. A worker that
+// has not said ready yet never says it now (workerStopBegan).
 func stopWorker(srv workerServer) int {
+	markWorkerStopBegan()
 	srv.refuseEgress()
 	if hook := workerStopRefused; hook != nil {
 		hook(srv)

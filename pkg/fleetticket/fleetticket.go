@@ -121,6 +121,11 @@ const (
 	// ActionSignInFile reads which identity file version a remote cell
 	// holds, with no content: GET /v1/cluster/signin/file.
 	ActionSignInFile = "signin.file"
+	// ActionNextLoginStatus reads whether the data plane's operator holds
+	// a new acme-dns login and has switched to it, by fulldomain, never
+	// the password: GET /v1/cluster/edge-acme-dns/next-login/status
+	// (pkg/edgedns next_login.go).
+	ActionNextLoginStatus = "cluster.edge-acme-dns.status"
 )
 
 // maxPayloadSize is the longest payload Encode makes.

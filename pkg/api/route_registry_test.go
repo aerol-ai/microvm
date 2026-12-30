@@ -141,6 +141,11 @@ var routePermissions = map[string]string{
 	"POST /v1/cluster/upgrade/operator":                 "fleet.admin",
 	"POST /v1/cluster/edge-state":                       "fleet.admin",
 	"GET /v1/cluster/edge-state":                        "fleet.admin",
+	"PUT /v1/cluster/edge-acme-dns/next-login":          "fleet.admin",
+	"DELETE /v1/cluster/edge-acme-dns/next-login":       "fleet.admin",
+	"GET /v1/cluster/edge-acme-dns/next-login/status":   "fleet.admin",
+	"GET /v1/cluster/edge-acme-dns/next-login":          "fleet.admin", // the handler then takes the enrollment credential only
+	"POST /v1/cluster/edge-acme-dns/next-login/ack":     "fleet.admin", // the same
 	"GET /v1/cluster/link-status":                       "fleet.admin",
 	"POST /v1/cluster/upgrade":                          "fleet.admin",
 	"POST /v1/cluster/upgrade/stop":                     "fleet.admin",

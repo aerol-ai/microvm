@@ -40,6 +40,8 @@ import (
 // byte is trusted as far as the stop file is (stopEndOf), and no further.
 // A worker that sent no byte is read as before: an older worker, whose
 // pipe closes after the ready byte, or one killed before its drain ended.
+// A worker whose stop began before its ready byte sends neither byte
+// (workerStopBegan): it never served.
 
 // ReadyFDEnv names the descriptor a worker writes its ready byte to.
 const ReadyFDEnv = "AEROL_WASM_WORKER_READY_FD"
@@ -126,23 +128,56 @@ var workerReadyMu sync.Mutex
 // before the pipe is kept (tests: a stop that comes in between).
 var readyByteWritten func()
 
+// workerStopBegan says a stop began (stopWorker). Guarded by workerReadyMu.
+// runWorker takes SIGTERM before it says ready, so a stop can begin, and
+// even end, before the ready byte. That stop found no pipe and sent no
+// drained byte, and the ready byte after it read as "served": a worker
+// whose exit then outlasted the grace was marked killed, and one whose
+// last write failed was marked unwritten. Neither had served a sandbox, so
+// neither held a record. Now the worker never says ready once a stop
+// began: sandboxd reads the pipe's end as "never served" (neverServed) and
+// marks nothing.
+var workerStopBegan bool
+
+// markWorkerStopBegan is a stop's first step. It waits for a ready byte
+// that is going out: a stop that comes after it still finds the pipe.
+func markWorkerStopBegan() {
+	workerReadyMu.Lock()
+	workerStopBegan = true
+	workerReadyMu.Unlock()
+}
+
 // signalReady writes the ready byte and keeps the pipe for signalDrained.
 // A failed write (the slot already ended) changes nothing: sandboxd's poll
-// still finds the worker, and the pipe is closed.
-func signalReady(f *os.File) {
-	if f == nil {
-		return
-	}
+// still finds the worker, and the pipe is closed. After a stop began it
+// closes the pipe unwritten, and says stopped: the worker must not serve
+// then (runWorker). f is nil when sandboxd passed no pipe.
+func signalReady(f *os.File) (stopped bool) {
 	workerReadyMu.Lock()
 	defer workerReadyMu.Unlock()
+	// The check stays under the lock, with the write. Checked before it, a
+	// stop could begin and drain between the check and the write: it would
+	// find no pipe and send no drained byte, and the ready byte after it
+	// would read as "served", #2680's false "killed" again. No test can
+	// hold that gap open, so keep this order.
+	if workerStopBegan {
+		if f != nil {
+			_ = f.Close()
+		}
+		return true
+	}
+	if f == nil {
+		return false
+	}
 	if _, err := f.Write([]byte{1}); err != nil {
 		_ = f.Close()
-		return
+		return false
 	}
 	if hook := readyByteWritten; hook != nil {
 		hook()
 	}
 	workerReadyPipe.Store(f)
+	return false
 }
 
 // signalDrained tells sandboxd the stop's last write landed

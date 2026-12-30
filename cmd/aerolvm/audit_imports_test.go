@@ -191,6 +191,39 @@ func TestWitnessPinsReadEachDayOnce(t *testing.T) {
 	}
 }
 
+// A pin carries the move note of the first version of its head: what
+// the import checker matches a frame against before its pin proves the
+// frame's stubs (#2666 review). A head with no note gives none.
+func TestWitnessPinsCarryTheNote(t *testing.T) {
+	ctx := context.Background()
+	start := time.Now().UTC().Add(-30 * time.Hour).Truncate(time.Minute)
+	fake := auditFake(t)
+	a, _, handoff := movedSandbox(start)
+	a.publish(fake, 0)
+	at := handoff.Time.Add(time.Second)
+	fake.SetClock(func() time.Time { return at })
+	body, _ := json.Marshal(auditwitness.HeadRecord{NodeID: "node-a", HeadHex: handoff.EventHash, Observed: at,
+		Handoff: &auditwitness.HandoffNote{Target: "node-b", Records: 2, Sandbox: auditlog.HandoffSandboxKey("sb", "")}})
+	fake.Put("witness", auditwitness.HeadKey("witness/", "node-a", at), body)
+	fake.SetClock(nil)
+	reader, err := auditwitness.NewReader(ctx, auditexport.S3Config{Bucket: "witness", Prefix: "witness/", Endpoint: fake.URL, Region: "us-east-1", PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := newWitnessPins(reader)
+	pin, ok, err := p.Pinned(ctx, "node-a", handoff.EventHash, handoff.Time)
+	if err != nil || !ok || pin.Note == nil || *pin.Note != (auditlog.PinNote{Target: "node-b", Records: 2, Sandbox: auditlog.HandoffSandboxKey("sb", "")}) {
+		t.Fatalf("pin = %+v (note %+v), %v, %v", pin, pin.Note, ok, err)
+	}
+	if !pin.At.Equal(at) {
+		t.Fatalf("pinned at %s, want %s", pin.At, at)
+	}
+	pin, ok, err = p.Pinned(ctx, "node-a", a.evs[9].EventHash, a.evs[9].Time)
+	if err != nil || !ok || pin.Note != nil {
+		t.Fatalf("a head with no note: %+v, %v, %v", pin, ok, err)
+	}
+}
+
 // --retention takes days or a duration, and refuses anything else, on
 // verify and on search; a value reaches the frame checker.
 func TestAuditVerifyRetentionFlag(t *testing.T) {

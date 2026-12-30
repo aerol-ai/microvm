@@ -3,6 +3,7 @@ package auditlog
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -370,23 +371,43 @@ func TestVerifyCountsStubsInTheWindow(t *testing.T) {
 		n, k      int
 		dated     time.Time
 		noWitness bool
-		want      int64
+		// reship is a record whose head the witness stores again five
+		// minutes into the window, as a node that was down across its
+		// start re-ships its last head; 0 for none.
+		reship int
+		want   int64
 	}{
 		{name: "probe E3: a record of the window cut to a stub with its own links", n: 300, k: 143, want: 1},
 		{name: "dated before the window, after a record of it", n: 300, k: 143, dated: t0, want: 1},
 		{name: "dated before the window, before a head witnessed in it", n: 300, k: 47, dated: t0, want: 1},
 		{name: "before a head witnessed before the window", n: 300, k: 35, want: 0},
+		// The witness first stored r-39's head before the window: the stub
+		// before it was written before then, however late the head is
+		// stored again (#2649 review, S6).
+		{name: "before a head witnessed before the window and again in it", n: 300, k: 37, reship: 39, want: 0},
 		{name: "after the newest head", n: 295, k: 292, want: 1},
 		// No head comes after it, so nothing puts it before the window.
 		{name: "dated before the window, after the newest head", n: 48, k: 45, want: 1},
 		{name: "no witness: in the window by its time", n: 300, k: 143, noWitness: true, want: 1},
 		{name: "no witness: dated before the window, after a record of it", n: 300, k: 143, dated: t0, noWitness: true, want: 1},
 		{name: "no witness: dated before the window, before any record of it", n: 300, k: 47, dated: t0, noWitness: true, want: 0},
+		// The window's first record, cut to a stub: in by its own time, with
+		// no record of the window before it and no head to decide (#2649
+		// review, S1).
+		{name: "no witness: the window's first record", n: 300, k: 48, noWitness: true, want: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHistory(tc.n, 7)
 			rewriteBatch(h, tc.k, stubAt(tc.k, tc.dated))
 			in := h.input()
+			if tc.reship > 0 {
+				again := WitnessedHead{HeadHex: h.evs[tc.reship].EventHash, At: in.Since.Add(5 * time.Minute), Ref: "again in the window"}
+				i := sort.Search(len(in.Heads), func(i int) bool { return in.Heads[i].At.After(again.At) })
+				if i == 0 || in.Heads[i-1].HeadHex != again.HeadHex {
+					t.Fatalf("the head before %s is not r-%d's", again.At, tc.reship)
+				}
+				in.Heads = append(in.Heads[:i:i], append([]WitnessedHead{again}, in.Heads[i:]...)...)
+			}
 			if tc.noWitness {
 				in.Heads, in.NoWitness = nil, true
 			}

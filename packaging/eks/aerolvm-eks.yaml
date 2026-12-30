@@ -38,7 +38,7 @@ Metadata:
       - Label: { default: Firecracker VMs with nested virtualization (optional) }
         Parameters: [NestedVirtSandboxes]
       - Label: { default: Managed by Aerol (only from the Aerol console) }
-        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken]
+        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken, Domain, AcmeDnsHost, SandboxCloudIdentity]
     ParameterLabels:
       Zones: { default: Three Availability Zones }
       AerolvmVersion: { default: AerolVM version }
@@ -58,6 +58,9 @@ Metadata:
       LinkEndpoints: { default: Orchestrator link addresses }
       EnrollUrl: { default: Enrollment address }
       EnrollmentToken: { default: Enrollment token (paste it from the Aerol console) }
+      Domain: { default: The cell's public name }
+      AcmeDnsHost: { default: The acme-dns server for its certificate }
+      SandboxCloudIdentity: { default: "AWS roles for sandboxes, with no stored keys" }
 
 Parameters:
   Zones:
@@ -234,6 +237,53 @@ Parameters:
       Paste it from the Aerol console, which shows it once. The launch link
       does not carry it, so it never sits in a URL. It works until the cell
       first links, and is useless after that.
+  # The cell's public edge: the name its gateways serve (edge.domain, under
+  # a zone Aerol runs: edge.records aerol), and the acme-dns server that
+  # proves the name for its certificate (edge.acmeDNS.host). The launch
+  # link fills both in, and the enrollment trade must name the same domain
+  # (the operator refuses another). Without a Domain the cell has no public
+  # load balancer: its gateways then serve the API in plain HTTP, which
+  # must not face the internet. Both are fixed once the stack is made.
+  Domain:
+    Type: String
+    Default: ""
+    # A DNS name is at most 253 characters, and the certificate also names
+    # *.<Domain>, two more.
+    MaxLength: 251
+    AllowedPattern: '^$|^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$'
+    ConstraintDescription: must be a DNS name in lower case, at most 251 characters, such as cell-1.edge.example, or empty.
+    Description: >-
+      Managed by Aerol only. The cell's public name, such as
+      cell-1.edge.example. The launch link fills it in. With it, the cell
+      must link to Aerol within about 40 minutes of the start of its install,
+      so its certificate has time to arrive. Empty: the cell has
+      no public edge.
+  AcmeDnsHost:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^https://[^/\s?#@]+/?$'
+    Description: >-
+      Managed by Aerol only. The acme-dns server that proves the cell's name
+      for its certificate, such as https://acme.edge.example. The launch
+      link fills it in with Domain.
+  # Sandboxes' cloud identity (cloudIdentity.issuerURL): the cell signs a
+  # short-lived token for each sandbox, and AWS STS takes it through the
+  # IAM OIDC provider the stack makes (SandboxIssuerProvider). The issuer
+  # is an S3 bucket of this account (IssuerBucket), so no DNS zone or
+  # certificate outside this account vouches for the keys STS trusts. A
+  # role that trusts the provider says which sandboxes may take it; the
+  # stack makes no such role.
+  SandboxCloudIdentity:
+    Type: String
+    Default: Enabled
+    AllowedValues: [Enabled, Disabled]
+    Description: >-
+      Managed by Aerol only. Enabled lets sandboxes take AWS roles you make
+      for them, with no stored keys: the stack keeps the sandboxes' token
+      issuer in an S3 bucket of this account, whose two public documents
+      anyone may read, and registers it with IAM. It needs S3 Block Public
+      Access off for public bucket policies in this account. Disabled makes
+      no issuer. Once on, it cannot be turned off on a running stack.
 
 Rules:
   OneFirecrackerBackend:
@@ -253,6 +303,11 @@ Conditions:
   Managed: !Not [!Equals [!Ref ApiUrl, ""]]
   NotManaged: !Equals [!Ref ApiUrl, ""]
   HasEnrollmentToken: !Not [!Equals [!Ref EnrollmentToken, ""]]
+  # The public edge, and with it the load balancer.
+  HasEdge: !And [!Condition Managed, !Not [!Equals [!Ref Domain, ""]]]
+  ManagedWithoutEdge: !And [!Condition Managed, !Equals [!Ref Domain, ""]]
+  # The sandboxes' token issuer, in an S3 bucket of this account.
+  CloudIdentity: !And [!Condition Managed, !Equals [!Ref SandboxCloudIdentity, Enabled]]
   NitroPoolForType: !Equals [!Ref NitroMemoryPoolGiB, "0"]
 
 # The worker pod is sized from the machine (operator/internal/controller
@@ -843,6 +898,59 @@ Resources:
                 ]
               }
           - !Ref AWS::NoValue
+        # The edge only: on delete, remove a load balancer and target group
+        # the controller left, and only one tagged for this cluster.
+        - !If
+          - HasEdge
+          - PolicyName: aerolvm-installer-edge
+            PolicyDocument: !Sub |
+              {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Sid": "FindTheEdgesLeftovers",
+                    "Effect": "Allow",
+                    "Action": ["tag:GetResources", "elasticloadbalancing:DescribeLoadBalancers"],
+                    "Resource": "*"
+                  },
+                  {
+                    "Sid": "RemoveOnlyThisClustersLoadBalancers",
+                    "Effect": "Allow",
+                    "Action": ["elasticloadbalancing:DeleteLoadBalancer", "elasticloadbalancing:DeleteTargetGroup"],
+                    "Resource": [
+                      "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/*",
+                      "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*"
+                    ],
+                    "Condition": { "StringEquals": { "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}" } }
+                  }
+                ]
+              }
+          - !Ref AWS::NoValue
+        # The sandboxes' issuer only: on delete, empty its bucket, which S3
+        # deletes only when empty. The two documents and nothing else. The
+        # name is IssuerBucket's, written out: a reference would make this
+        # role wait for the bucket.
+        - !If
+          - CloudIdentity
+          - PolicyName: aerolvm-installer-issuer
+            PolicyDocument: !Sub
+              - |
+                {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Sid": "EmptyTheIssuerBucketOnDelete",
+                      "Effect": "Allow",
+                      "Action": "s3:DeleteObject",
+                      "Resource": [
+                        "arn:${AWS::Partition}:s3:::aerolvm-issuer-${Id}/.well-known/openid-configuration",
+                        "arn:${AWS::Partition}:s3:::aerolvm-issuer-${Id}/.well-known/jwks.json"
+                      ]
+                    }
+                  ]
+                }
+              - Id: !Select [2, !Split ["/", !Ref AWS::StackId]]
+          - !Ref AWS::NoValue
 
   # The helper Lambda starts the installer and runs the network clean-up.
   HelperRole:
@@ -972,6 +1080,327 @@ Resources:
       Namespace: kube-system
       ServiceAccount: karpenter
       RoleArn: !GetAtt KarpenterRole.Arn
+
+  # The gateways' load balancer (lb_controller), only with the edge: the AWS
+  # Load Balancer Controller, through EKS Pod Identity. The policy is the
+  # controller's own at v3.8.0 (docs/install/iam_policy.json in
+  # kubernetes-sigs/aws-load-balancer-controller), narrowed
+  # (TestEKSStackLoadBalancerControllerPolicy):
+  #   - every write the controller limits to resources tagged for a cluster
+  #     is limited to this cluster's tag, and the ARNs are this partition's,
+  #     region's and account's;
+  #   - it changes security group rules only in this stack's VPC (ec2:Vpc);
+  #   - its listener and target group calls need this cluster's tag too
+  #     (lb_controller turns listener tagging on, so a listener it makes
+  #     carries the tag);
+  #   - it has none of the actions only an Application Load Balancer uses
+  #     (rules, WAF, Shield, Cognito, ACM and IAM certificates): the edge is
+  #     one Service with a TCP Network Load Balancer, and Caddy holds the
+  #     certificate. The reads stay: they change nothing.
+  # A listener's tags at its create cannot be told from a later AddTags here,
+  # so the role could still tag another listener in the account for this
+  # cluster and then change it. The upstream policy lets it change any
+  # listener outright.
+  LoadBalancerControllerRole:
+    Type: AWS::IAM::Role
+    Condition: HasEdge
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: aws-load-balancer-controller
+          PolicyDocument: !Sub |
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "iam:CreateServiceLinkedRole"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "iam:AWSServiceName": "elasticloadbalancing.amazonaws.com"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:CreateSecret"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:elasticloadbalancing-nlb*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:DescribeAccountAttributes",
+                    "ec2:DescribeAddresses",
+                    "ec2:DescribeAvailabilityZones",
+                    "ec2:DescribeInternetGateways",
+                    "ec2:DescribeVpcs",
+                    "ec2:DescribeVpcPeeringConnections",
+                    "ec2:DescribeSubnets",
+                    "ec2:DescribeSecurityGroups",
+                    "ec2:DescribeInstances",
+                    "ec2:DescribeNetworkInterfaces",
+                    "ec2:DescribeTags",
+                    "ec2:GetCoipPoolUsage",
+                    "ec2:DescribeCoipPools",
+                    "ec2:GetSecurityGroupsForVpc",
+                    "ec2:ValidateSecurityGroupQuotasForInterface",
+                    "ec2:DescribeIpamPools",
+                    "ec2:DescribeRouteTables",
+                    "elasticloadbalancing:DescribeLoadBalancers",
+                    "elasticloadbalancing:DescribeLoadBalancerAttributes",
+                    "elasticloadbalancing:DescribeListeners",
+                    "elasticloadbalancing:DescribeListenerCertificates",
+                    "elasticloadbalancing:DescribeSSLPolicies",
+                    "elasticloadbalancing:DescribeRules",
+                    "elasticloadbalancing:DescribeTargetGroups",
+                    "elasticloadbalancing:DescribeTargetGroupAttributes",
+                    "elasticloadbalancing:DescribeTargetHealth",
+                    "elasticloadbalancing:DescribeTags",
+                    "elasticloadbalancing:DescribeTrustStores",
+                    "elasticloadbalancing:DescribeListenerAttributes",
+                    "elasticloadbalancing:DescribeCapacityReservation"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:AuthorizeSecurityGroupIngress",
+                    "ec2:RevokeSecurityGroupIngress"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "ec2:Vpc": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${Vpc}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:CreateSecurityGroup"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:CreateTags"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "ec2:CreateAction": "CreateSecurityGroup",
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:CreateTags",
+                    "ec2:DeleteTags"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "Null": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "true"
+                    },
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:AuthorizeSecurityGroupIngress",
+                    "ec2:RevokeSecurityGroupIngress",
+                    "ec2:DeleteSecurityGroup"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}",
+                      "ec2:Vpc": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${Vpc}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:CreateLoadBalancer",
+                    "elasticloadbalancing:CreateTargetGroup"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:CreateListener"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:DeleteListener"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags",
+                    "elasticloadbalancing:RemoveTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/net/*/*"
+                  ],
+                  "Condition": {
+                    "Null": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "true"
+                    },
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags",
+                    "elasticloadbalancing:RemoveTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/net/*/*/*"
+                  ],
+                  "Condition": {
+                    "Null": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "true"
+                    },
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/net/*/*/*"
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:ModifyLoadBalancerAttributes",
+                    "elasticloadbalancing:SetIpAddressType",
+                    "elasticloadbalancing:SetSecurityGroups",
+                    "elasticloadbalancing:SetSubnets",
+                    "elasticloadbalancing:DeleteLoadBalancer",
+                    "elasticloadbalancing:ModifyTargetGroup",
+                    "elasticloadbalancing:ModifyTargetGroupAttributes",
+                    "elasticloadbalancing:DeleteTargetGroup",
+                    "elasticloadbalancing:ModifyListenerAttributes",
+                    "elasticloadbalancing:ModifyCapacityReservation"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/net/*/*"
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "elasticloadbalancing:CreateAction": [
+                        "CreateTargetGroup",
+                        "CreateLoadBalancer"
+                      ],
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:RegisterTargets",
+                    "elasticloadbalancing:DeregisterTargets"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:ModifyListener"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                }
+              ]
+            }
+
+  LoadBalancerControllerIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Condition: HasEdge
+    DependsOn: PodIdentityAddon
+    Properties:
+      ClusterName: !Ref Cluster
+      Namespace: kube-system
+      ServiceAccount: aws-load-balancer-controller
+      RoleArn: !GetAtt LoadBalancerControllerRole.Arn
 
   InstallerAccess:
     Type: AWS::EKS::AccessEntry
@@ -1240,6 +1669,307 @@ Resources:
           ]
         }
 
+  # ------------------------------------------------- The sandboxes' issuer
+  # The sandboxes' token issuer (CloudIdentity): an S3 bucket of this
+  # account holds its discovery document and its public keys (the JWKS),
+  # and AWS STS reads them there with no credential. Its address,
+  # https://<bucket>.s3.<region>.amazonaws.com, is the issuer, so no DNS
+  # zone or certificate outside this account vouches for the keys STS
+  # trusts. The name is this stack's own random id, so no one can make the
+  # bucket first. Anyone may read the two documents and nothing else, over
+  # TLS 1.2 or later. Whoever writes them can forge any sandbox's
+  # identity, and within one account an identity policy alone grants a
+  # write (any role with s3:PutObject on *). So the bucket policy denies
+  # every write and delete of an object to all but three roles: the
+  # gateways' (IssuerWriterRole), the seed's (IssuerSeedRole) and the
+  # installer's, which empties the bucket on delete. Only a principal that
+  # may change this bucket policy can change that; the account's root can
+  # always remove it (break-glass). The installer's own policy on the
+  # bucket names it from the stack id, not a reference, so the bucket
+  # policy may name the installer's role with no cycle. A delete removes
+  # the IAM OIDC provider before the bucket
+  # (SandboxIssuerProvider waits for IssuerSeed, which waits for the
+  # bucket), so IAM never trusts a bucket name that is free again.
+  IssuerBucket:
+    Type: AWS::S3::Bucket
+    Condition: CloudIdentity
+    DependsOn: InputCheck
+    Properties:
+      BucketName: !Sub
+        - aerolvm-issuer-${Id}
+        - Id: !Select [2, !Split ["/", !Ref AWS::StackId]]
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      # The bucket policy below is public by design; ACLs are off.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+
+  IssuerBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CloudIdentity
+    Properties:
+      Bucket: !Ref IssuerBucket
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AnyoneReadsTheTwoIssuerDocuments",
+              "Effect": "Allow",
+              "Principal": "*",
+              "Action": "s3:GetObject",
+              "Resource": [
+                "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/openid-configuration",
+                "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/jwks.json"
+              ]
+            },
+            {
+              "Sid": "OnlyTls",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": ["arn:${AWS::Partition}:s3:::${IssuerBucket}", "arn:${AWS::Partition}:s3:::${IssuerBucket}/*"],
+              "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+            },
+            {
+              "Sid": "OnlyTls12OrLater",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": ["arn:${AWS::Partition}:s3:::${IssuerBucket}", "arn:${AWS::Partition}:s3:::${IssuerBucket}/*"],
+              "Condition": { "NumericLessThan": { "s3:TlsVersion": "1.2" } }
+            },
+            {
+              "Sid": "OnlyTheIssuerRolesWrite",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"],
+              "Resource": "arn:${AWS::Partition}:s3:::${IssuerBucket}/*",
+              "Condition": {
+                "ArnNotEquals": {
+                  "aws:PrincipalArn": ["${IssuerWriterRole.Arn}", "${IssuerSeedRole.Arn}", "${InstallerRole.Arn}"]
+                }
+              }
+            }
+          ]
+        }
+
+  # IAM reads the issuer's discovery document as it makes the provider,
+  # and refuses an issuer it cannot read, so the bucket holds the two
+  # documents first: the discovery document the gateways write, byte for
+  # byte, and a JWKS with no key. The gateways write the real JWKS once the
+  # cell has linked. This role may only create those two keys, never
+  # overwrite one (s3:if-none-match), and the function does nothing on an
+  # update or a delete: a stack update, or a replaced IssuerSeed, never
+  # blanks the JWKS STS reads.
+  IssuerSeedRole:
+    Type: AWS::IAM::Role
+    Condition: CloudIdentity
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: aerolvm-issuer-seed
+          PolicyDocument: !Sub |
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "CreateTheTwoIssuerDocumentsOnly",
+                  "Effect": "Allow",
+                  "Action": "s3:PutObject",
+                  "Resource": [
+                    "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/openid-configuration",
+                    "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/jwks.json"
+                  ],
+                  "Condition": { "Null": { "s3:if-none-match": "false" } }
+                },
+                {
+                  "Sid": "ItsLogs",
+                  "Effect": "Allow",
+                  "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                  "Resource": "${InstallerLogs.Arn}"
+                }
+              ]
+            }
+
+  IssuerSeedFunction:
+    Type: AWS::Lambda::Function
+    Condition: CloudIdentity
+    Properties:
+      Description: Puts the sandboxes' issuer documents in its new bucket, once, so IAM can read the issuer. It never overwrites one.
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt IssuerSeedRole.Arn
+      LoggingConfig: { LogGroup: !Ref InstallerLogs, LogFormat: Text }
+      Code:
+        ZipFile: |
+          import json
+          import time
+          import urllib.request
+
+          import boto3
+          from botocore.exceptions import ClientError
+
+          # The claims, in sandboxd's order: the bytes must be the ones
+          # the gateways write (internal/cloudidentity Discovery).
+          CLAIMS = ["iss", "sub", "aud", "exp", "iat", "nbf", "jti", "sandbox", "team", "role"]
+
+
+          def discovery(issuer):
+              return json.dumps({
+                  "issuer": issuer,
+                  "jwks_uri": issuer + "/.well-known/jwks.json",
+                  "response_types_supported": ["id_token"],
+                  "subject_types_supported": ["public"],
+                  "id_token_signing_alg_values_supported": ["RS256"],
+                  "claims_supported": CLAIMS,
+              }, sort_keys=True, separators=(",", ":")).encode()
+
+
+          def respond(event, status, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": (reason or status)[:3500],
+                  "PhysicalResourceId": event.get("PhysicalResourceId") or "%s-%s" % (
+                      event["LogicalResourceId"], event["StackId"].rsplit("/", 1)[-1]),
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": {},
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=30)
+
+
+          def seed(props):
+              s3 = boto3.client("s3")
+              docs = [(".well-known/openid-configuration", discovery(props["Issuer"]), "max-age=300"),
+                      (".well-known/jwks.json", b'{"keys":[]}', "no-store")]
+              for key, body, cache in docs:
+                  for attempt in range(3):
+                      try:
+                          s3.put_object(Bucket=props["Bucket"], Key=key, Body=body, ContentType="application/json",
+                                        CacheControl=cache, IfNoneMatch="*")
+                          print("put", key)
+                      except ClientError as err:
+                          code = err.response.get("Error", {}).get("Code", "")
+                          if code == "PreconditionFailed":
+                              # It is there already: never write over it.
+                              print("kept", key)
+                          elif code == "ConditionalRequestConflict" and attempt < 2:
+                              time.sleep(1)
+                              continue
+                          else:
+                              raise
+                      break
+
+
+          def handler(event, context):
+              print(json.dumps({k: event.get(k) for k in ("RequestType", "LogicalResourceId")}))
+              try:
+                  # Only a new resource writes: an update or a delete
+                  # leaves the bucket as it is.
+                  if event["RequestType"] == "Create":
+                      seed(event["ResourceProperties"])
+                  respond(event, "SUCCESS")
+              except Exception as err:
+                  respond(event, "FAILED", "The sandboxes' issuer documents could not be put in the bucket: %s" % err)
+
+  IssuerSeed:
+    Type: Custom::AerolvmIssuerSeed
+    Condition: CloudIdentity
+    Properties:
+      ServiceToken: !GetAtt IssuerSeedFunction.Arn
+      ServiceTimeout: 120
+      Bucket: !Ref IssuerBucket
+      Issuer: !Sub https://${IssuerBucket}.s3.${AWS::Region}.${AWS::URLSuffix}
+
+  # AWS STS takes a sandbox's token against the JWKS in IssuerBucket. IAM
+  # checks the bucket's TLS certificate itself (no ThumbprintList), as for
+  # ClusterOidcProvider. The lab check (integration-tests/k8s/m2/oidc_root.py)
+  # takes a real STS call through such a provider.
+  SandboxIssuerProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CloudIdentity
+    DependsOn: [IssuerSeed, IssuerBucketPolicy]
+    Properties:
+      Url: !Sub https://${IssuerBucket}.s3.${AWS::Region}.${AWS::URLSuffix}
+      ClientIdList: [sts.amazonaws.com]
+
+  # The gateways write the issuer's documents as this role
+  # (cloudIdentity.issuerBucketRoleARN), taken with their service account's
+  # token (IRSA), as DataRingRole is. Only the gateways' account may take
+  # it: the workers' account shares DataRingRole with the gateways, and no
+  # worker may write the keys STS trusts. Its one write is PutObject on the
+  # two documents. GetObject on them adds nothing: they are public. S3
+  # answers a read of a missing object with 404 only to a caller that may
+  # s3:ListBucket, and with 403 to any other, and the gateways heal only a
+  # document S3 says is missing. So ListBucket has no condition: S3 makes
+  # that 404-or-403 choice on a GET or HEAD of the object, which has no
+  # s3:prefix, so a prefix condition would never match there and every
+  # missing document would read as 403. Listing shows nothing more: the
+  # bucket holds only the two documents.
+  IssuerWriterRole:
+    Type: AWS::IAM::Role
+    Condition: CloudIdentity
+    Properties:
+      Description: !Sub AerolVM ${AWS::StackName} - the gateways, which write the sandboxes' issuer documents
+      AssumeRolePolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": { "Federated": "${ClusterOidcProvider}" },
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                  "StringEquals": {
+                    "${Issuer}:aud": "sts.amazonaws.com",
+                    "${Issuer}:sub": "system:serviceaccount:aerolvm-system:aerolvm-gateway"
+                  }
+                }
+              }
+            ]
+          }
+        - Issuer: !Select [1, !Split ["//", !GetAtt Cluster.OpenIdConnectIssuerUrl]]
+      Policies:
+        - PolicyName: aerolvm-issuer-writer
+          PolicyDocument: !Sub |
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "TheTwoIssuerDocuments",
+                  "Effect": "Allow",
+                  "Action": ["s3:GetObject", "s3:PutObject"],
+                  "Resource": [
+                    "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/openid-configuration",
+                    "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/jwks.json"
+                  ]
+                },
+                {
+                  "Sid": "AMissingDocumentReadsAsMissing",
+                  "Effect": "Allow",
+                  "Action": "s3:ListBucket",
+                  "Resource": "arn:${AWS::Partition}:s3:::${IssuerBucket}"
+                }
+              ]
+            }
+
   # ------------------------------------------------------------- Installer
   InstallerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -1319,6 +2049,13 @@ Resources:
               APPROVER_POLICY_VERSION=v0.29.0
               APPROVER_POLICY_SHA256=26ed4380e709a6e0ef87bd9a5e4633806f66bc39896977143be17e2e4aa9d766
               APPROVER_POLICY_IMAGE_DIGEST=sha256:b516dba9e41d8e29957fa8f16479fb109741f7d3f418ef6aa2b47221dfdd5ef3
+              # Managed mode's load balancer (lb_controller): the AWS Load
+              # Balancer Controller's chart, and its image by digest. Its role's
+              # policy (LoadBalancerControllerRole) is this release's.
+              LB_CONTROLLER_VERSION=v3.8.0
+              LB_CONTROLLER_CHART_VERSION=3.8.0
+              LB_CONTROLLER_SHA256=a221ea52eecf64f9a9006b608c029fc8c263c2a289af035d267a9c57a116aa79
+              LB_CONTROLLER_IMAGE_DIGEST=sha256:60c0aa5c56bbe7b5120434443696001faf2dfb5346fde520fc0503fb2a8e53ad
               KARPENTER_VERSION=1.15.1
               # From ECR Public, not Docker Hub, which limits pulls per address.
               PROBE_IMAGE=public.ecr.aws/docker/library/alpine:3.20
@@ -1754,6 +2491,49 @@ Resources:
               # from the launch link can break the values file.
               yaml_str() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
 
+              # The gateways' load balancer. Users and Aerol reach a remote cell
+              # through its gateways, so their Service is an internet-facing
+              # Network Load Balancer (values-managed.yaml) that sends traffic
+              # straight to the gateway pods. The AWS Load Balancer Controller
+              # makes it: the cluster's built-in controller makes the older kind,
+              # which reaches pods through a port on every node, sandbox workers
+              # too. The controller's role may change only load balancers,
+              # listeners, target groups and security groups tagged for this
+              # cluster, and security group rules only in this VPC
+              # (LoadBalancerControllerRole). Its webhook's certificate is the
+              # chart's own, not cert-manager's, so the issuer guard needs no
+              # policy for it. Service mutation is off: the controller takes
+              # only a Service whose annotations ask for it.
+              lb_controller() {
+                STEP="installing the AWS Load Balancer Controller ${LB_CONTROLLER_VERSION}"
+                local chart="/tmp/aws-load-balancer-controller-${LB_CONTROLLER_CHART_VERSION}.tgz"
+                curl -fsSL --retry 5 -o "$chart" "https://aws.github.io/eks-charts/aws-load-balancer-controller-${LB_CONTROLLER_CHART_VERSION}.tgz"
+                checksum "$LB_CONTROLLER_SHA256" "$chart"
+                # The machines answer no metadata call from a pod (hop limit 1),
+                # so the region and VPC are given. Two features are on by
+                # default and set here so a new default cannot turn them off:
+                # listener tagging, which the role's listener calls need, and
+                # the load balancer's own security groups, which the gateways'
+                # rules name, so the clients' addresses can reach the pods.
+                cat > /tmp/values-lb-controller.yaml <<EOF
+              clusterName: "${CLUSTER_NAME}"
+              region: ${AWS_REGION}
+              vpcId: ${VPC_ID}
+              image:
+                tag: ${LB_CONTROLLER_VERSION}@${LB_CONTROLLER_IMAGE_DIGEST}
+              serviceAccount:
+                name: aws-load-balancer-controller
+              enableServiceMutatorWebhook: false
+              controllerConfig:
+                featureGates:
+                  ListenerRulesTagging: true
+                  NLBSecurityGroup: true
+              nodeSelector: { aerolvm.io/role: system }
+              EOF
+                helm upgrade --install aws-load-balancer-controller "$chart" --namespace kube-system \
+                  -f /tmp/values-lb-controller.yaml --wait --timeout 5m
+              }
+
               # The issuer guard. The cell's root (aerolvm-root) signs the
               # orchestrator's sub-CA, and a CA issuer signs any CA it is asked
               # for. So only the operator may get a CA from it. cert-manager
@@ -1795,6 +2575,13 @@ Resources:
                   - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-selfsigned
                   - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-ca
               EOF
+                # With an edge, the Issuer of its certificate too
+                # (edge_approval_policy).
+                if [ -n "${DOMAIN:-}" ]; then
+                  cat >> /tmp/values-approver-policy.yaml <<'EOF'
+                  - issuers.cert-manager.io/aerolvm-system.aerolvm-edge
+              EOF
+                fi
                 helm upgrade --install cert-manager-approver-policy "$chart" --namespace cert-manager \
                   -f /tmp/values-approver-policy.yaml --wait --timeout 5m
                 # Its webhook checks each policy, and may answer a little after
@@ -1802,7 +2589,7 @@ Resources:
                 STEP="writing the cell's certificate approval policies"
                 local i
                 for i in $(seq 1 12); do
-                  approval_policies | kubectl apply -f - >/dev/null && return 0
+                  { approval_policies; edge_approval_policy; } | kubectl apply -f - >/dev/null && return 0
                   sleep 5
                 done
                 return 1
@@ -1909,6 +2696,44 @@ Resources:
               kind: ClusterRoleBinding
               metadata: { name: aerolvm-cert-manager-policies }
               roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: aerolvm-cert-manager-policies }
+              subjects:
+                - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
+              EOF
+              }
+
+              # The edge's certificate (charts/aerolvm/templates/certificate.yaml)
+              # from its acme-dns Issuer: the cell's Domain and the names under
+              # it, for a server, and no CA. cert-manager asks for it. Nothing
+              # without a Domain.
+              edge_approval_policy() {
+                [ -n "${DOMAIN:-}" ] || return 0
+                cat <<EOF
+              ---
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-edge }
+              spec:
+                allowed:
+                  isCA: false
+                  dnsNames: { values: ["${DOMAIN}", "*.${DOMAIN}"], required: true }
+                  usages: ["digital signature", "key encipherment", "server auth"]
+                selector:
+                  issuerRef: { name: aerolvm-edge, kind: Issuer, group: cert-manager.io }
+                  namespace: { matchNames: [aerolvm-system] }
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: Role
+              metadata: { name: aerolvm-edge-policy, namespace: aerolvm-system }
+              rules:
+                - apiGroups: [policy.cert-manager.io]
+                  resources: [certificaterequestpolicies]
+                  verbs: [use]
+                  resourceNames: [aerolvm-edge]
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: RoleBinding
+              metadata: { name: aerolvm-edge-policy, namespace: aerolvm-system }
+              roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-edge-policy }
               subjects:
                 - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
               EOF
@@ -2038,6 +2863,12 @@ Resources:
               # Before helm: the CAs, the data-plane CA's chain and pin, the key
               # store's settings, the token, and the chart values of a remote cell.
               managed_setup() {
+                # A public load balancer only with the edge: without a Domain the
+                # gateways serve the API in plain HTTP, which must not face the
+                # internet.
+                if [ -n "${DOMAIN:-}" ]; then
+                  lb_controller
+                fi
                 approver_policy
 
                 STEP="making the cell's root and data-plane CAs"
@@ -2112,6 +2943,66 @@ Resources:
                       keyStoreSecret: aerolvm-key-store
                       provider: awskms
                     subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
+              EOF
+
+                # The sandboxes' issuer (CloudIdentity): an S3 bucket of this
+                # account, which the gateways write as IssuerWriterRole, taken
+                # with their own account's token: the workers share the
+                # account's other role, and no worker may write the keys STS
+                # trusts. A file of its own, so a stack without it gives helm
+                # what it gave before.
+                if [ -n "${ISSUER_URL:-}" ]; then
+                  STEP="writing the chart values of the sandboxes' issuer"
+                  local q_issuer q_bucket q_writer
+                  q_issuer="$(yaml_str "$ISSUER_URL")"
+                  q_bucket="$(yaml_str "$ISSUER_BUCKET")"
+                  q_writer="$(yaml_str "$ISSUER_WRITER_ROLE_ARN")"
+                  cat > /tmp/values-issuer.yaml <<EOF
+              cloudIdentity:
+                issuerURL: ${q_issuer}
+                issuerBucket: ${q_bucket}
+                issuerBucketRoleARN: ${q_writer}
+              EOF
+                fi
+                [ -n "${DOMAIN:-}" ] || return 0
+
+                # The edge: the gateways' Service becomes an internet-facing
+                # Network Load Balancer that the controller (lb_controller) points
+                # at the gateway pods' own addresses. The name is under Aerol's
+                # zone (records: aerol). The acme-dns login comes in the
+                # enrollment trade, which the operator writes to the Secret named
+                # here.
+                # The gateways see each client's own address
+                # (preserve_client_ip): a target group of pod addresses keeps it
+                # off by default. The controller's rule on the pods' security
+                # group names the load balancer's own group, so no client
+                # address range is opened on them. Kubernetes still gives the
+                # Service a port on every machine (a NodePort for 443 and 2220,
+                # and one for its health check): the load balancer never uses
+                # them, and they are open only inside the cluster's security
+                # group, on machines with no public address. Turning them off
+                # needs a field in the AerolCluster API (issue #2684).
+                STEP="writing the chart values of the cell's edge"
+                local q_domain q_acme
+                q_domain="$(yaml_str "$DOMAIN")"
+                q_acme="$(yaml_str "$ACME_DNS_HOST")"
+                cat > /tmp/values-edge.yaml <<EOF
+              edge:
+                enabled: true
+                domain: ${q_domain}
+                records: aerol
+                acmeDNS:
+                  host: ${q_acme}
+                  loginSecret: aerolvm-acme-dns-login
+              cluster:
+                gateways:
+                  service:
+                    type: LoadBalancer
+                    annotations:
+                      service.beta.kubernetes.io/aws-load-balancer-type: external
+                      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+                      service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+                      service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: preserve_client_ip.enabled=true
               EOF
               }
 
@@ -2204,6 +3095,48 @@ Resources:
                 kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found >/dev/null
               }
 
+              # issuer_state reads the sandboxes' issuer as AWS STS does: no
+              # credential, TLS 1.2 or later. It prints why it is not ready and
+              # fails, or prints nothing.
+              issuer_state() {
+                local out
+                if ! out="$(curl -fsS --tlsv1.2 --max-time 10 -o /tmp/issuer-discovery.json "${ISSUER_URL}/.well-known/openid-configuration" 2>&1)"; then
+                  echo "its discovery document could not be read: ${out%%$'\n'*}"
+                  return 1
+                fi
+                if ! out="$(curl -fsS --tlsv1.2 --max-time 10 -o /tmp/issuer-jwks.json "${ISSUER_URL}/.well-known/jwks.json" 2>&1)"; then
+                  echo "its JWKS could not be read: ${out%%$'\n'*}"
+                  return 1
+                fi
+                if ! out="$(python3 -c 'import json, sys
+              u = sys.argv[1]
+              d = json.load(open(sys.argv[2]))
+              if d.get("issuer") != u or d.get("jwks_uri") != u + "/.well-known/jwks.json":
+                  sys.exit("its discovery document names another issuer")
+              if not json.load(open(sys.argv[3])).get("keys"):
+                  sys.exit("its JWKS has no key yet: the gateways write it once the cell has linked")' \
+                  "$ISSUER_URL" /tmp/issuer-discovery.json /tmp/issuer-jwks.json 2>&1)"; then
+                  echo "${out##*$'\n'}"
+                  return 1
+                fi
+              }
+
+              # issuer_ready waits up to $1 seconds for issuer_state, looking
+              # every 10 seconds, and at least once.
+              issuer_ready() {
+                local tries=$(($1 / 10 + 1)) why=""
+                STEP="waiting for the sandboxes' issuer at ${ISSUER_URL}"
+                while :; do
+                  why="$(issuer_state)" && return 0
+                  tries=$((tries - 1))
+                  [ "$tries" -gt 0 ] || break
+                  sleep 10
+                done
+                echo "The sandboxes' issuer at ${ISSUER_URL} is not ready: ${why}"
+                STEP="waiting for the sandboxes' issuer at ${ISSUER_URL}: after $1 s ${why}"
+                return 1
+              }
+
               # After helm: the ring, then the enrollment, until a gateway links
               # (condition Enrolled, reason Linked). The token is spent then, so
               # its Kubernetes copy goes; the operator never trades again.
@@ -2217,14 +3150,22 @@ Resources:
                 # used up that time: with under a minute left, it looks once
                 # and answers, while the answer can still reach CloudFormation.
                 # A cell that has already linked (a slow update) still passes.
-                local wait_s=1800 now waited=""
+                # That one look is bound too (--request-timeout), so a slow API
+                # server cannot use up the time the answer needs. With a Domain
+                # the wait ends at 40 minutes instead, so the edge's certificate
+                # always has about 10 more: a cell that links late would
+                # otherwise fail for want of time, and each retry would spend
+                # one of the five certificates a week Let's Encrypt gives a name.
+                # The sandboxes' issuer (ISSUER_URL) shares those 10 minutes.
+                local wait_s=1800 now waited="" end_min=50
+                [ -z "${DOMAIN:-}${ISSUER_URL:-}" ] || end_min=40
                 if [ -n "${CODEBUILD_START_TIME:-}" ]; then
                   now="$(date +%s)"
-                  wait_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
+                  wait_s=$((CODEBUILD_START_TIME / 1000 + end_min * 60 - now))
                   [ "$wait_s" -le 1800 ] || wait_s=1800
                 fi
                 if [ "$wait_s" -lt 60 ]; then
-                  kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=0s ||
+                  kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=0s --request-timeout=20s ||
                     waited="the build had no time left to wait, and"
                 elif ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
                   waited="after ${wait_s} s"
@@ -2238,6 +3179,47 @@ Resources:
                   exit 1
                 fi
                 kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found >/dev/null
+
+                # The edge's certificate comes through acme-dns once the cell has
+                # linked: the trade carries the acme-dns login. Without it
+                # https://<Domain> serves nothing, so the stack fails. At most
+                # 10 minutes, and never past 50 minutes into the build; with
+                # under a minute left, one look, bound like the enrollment's.
+                if [ -n "${DOMAIN:-}" ]; then
+                  STEP="waiting for the edge's certificate"
+                  local edge_s=600 why rt=""
+                  if [ -n "${CODEBUILD_START_TIME:-}" ]; then
+                    now="$(date +%s)"
+                    edge_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
+                    [ "$edge_s" -le 600 ] || edge_s=600
+                    [ "$edge_s" -ge 60 ] || edge_s=0
+                  fi
+                  [ "$edge_s" -gt 0 ] || rt=--request-timeout=20s
+                  if ! kubectl -n aerolvm-system wait certificate/aerolvm-edge --for=condition=Ready --timeout="${edge_s}s" ${rt:+"$rt"}; then
+                    why="$(kubectl -n aerolvm-system get certificate aerolvm-edge \
+                      -o jsonpath='{range .status.conditions[?(@.type=="Ready")]}{.reason}: {.message}{end}' 2>/dev/null)" || why=""
+                    echo "The edge's certificate is not ready. Its Ready condition: ${why:-none yet}"
+                    STEP="waiting for the edge's certificate: after ${edge_s} s it is at ${why:-no Ready condition yet}"
+                    exit 1
+                  fi
+                fi
+
+                # The sandboxes' issuer: the gateways make its keys once the cell
+                # has linked, and write the JWKS to the bucket within a pass. AWS
+                # STS reads it there, so the stack fails while the bucket serves
+                # no key. After the edge's wait, which needs its 10 minutes: by
+                # then the issuer is ready. At most 5 minutes, never past 50
+                # minutes into the build, and at least one look.
+                if [ -n "${ISSUER_URL:-}" ]; then
+                  local issuer_s=300
+                  if [ -n "${CODEBUILD_START_TIME:-}" ]; then
+                    now="$(date +%s)"
+                    issuer_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
+                    [ "$issuer_s" -le 300 ] || issuer_s=300
+                    [ "$issuer_s" -ge 0 ] || issuer_s=0
+                  fi
+                  issuer_ready "$issuer_s" || exit 1
+                fi
 
                 # The security checks, as on a stack that runs its own
                 # orchestrator, less the probe sandboxes: they need an API token,
@@ -2478,6 +3460,12 @@ Resources:
                 if [ -n "${API_URL:-}" ]; then
                   managed_setup
                   managed_args=(-f /tmp/values-managed.yaml)
+                  if [ -n "${ISSUER_URL:-}" ]; then
+                    managed_args+=(-f /tmp/values-issuer.yaml)
+                  fi
+                  if [ -n "${DOMAIN:-}" ]; then
+                    managed_args+=(-f /tmp/values-edge.yaml)
+                  fi
                   STEP="installing AerolVM ${AEROLVM_VERSION}"
                 fi
                 # RaftLogDisk: a values file of its own, so a stack with it Disabled
@@ -2661,6 +3649,12 @@ Resources:
                     sleep 10
                   done
                   [ "$gone" = true ] || warn "some server disks may remain: EBS volumes tagged kubernetes.io/created-for/pvc/namespace=aerolvm-system"
+                  # The edge's load balancer went with the gateways' Service, which
+                  # the controller holds with a finalizer: so it goes only now.
+                  if [ -n "${DOMAIN:-}" ] && helm status aws-load-balancer-controller --namespace kube-system >/dev/null 2>&1; then
+                    helm uninstall aws-load-balancer-controller --namespace kube-system --wait --timeout 5m ||
+                      warn "helm uninstall aws-load-balancer-controller failed"
+                  fi
                   kubectl delete nodepools.karpenter.sh --all --timeout=10m || warn "the Karpenter NodePools were not deleted in time"
                   kubectl delete ec2nodeclasses.karpenter.k8s.aws --all --timeout=5m || warn "the EC2NodeClasses were not deleted in time"
                   helm uninstall karpenter --namespace kube-system --wait --timeout 5m || warn "helm uninstall karpenter failed"
@@ -2700,6 +3694,68 @@ Resources:
                       ;;
                   esac
                 done
+
+                if [ -n "${DOMAIN:-}" ]; then
+                  # Only when the controller could not remove them: the cluster
+                  # was unreachable, or the Service's finalizer did not run. A load
+                  # balancer holds its subnets. The controller's security groups
+                  # go after the cluster, which holds rules that name them
+                  # (NetworkCleanup).
+                  STEP="removing load balancers the edge left behind"
+                  local lbs lb tgs tg
+                  lbs="$(aws resourcegroupstaggingapi get-resources --region "$AWS_REGION" \
+                    --tag-filters "Key=elbv2.k8s.aws/cluster,Values=${CLUSTER_NAME}" \
+                    --resource-type-filters elasticloadbalancing:loadbalancer \
+                    --query 'ResourceTagMappingList[].ResourceARN' --output text)"
+                  # The tag lookup can still list one that is already gone, and
+                  # then the delete, allowed only on a resource tagged for this
+                  # cluster, is refused: a warning, not a failed delete.
+                  for lb in $lbs; do
+                    aws elbv2 delete-load-balancer --region "$AWS_REGION" --load-balancer-arn "$lb" ||
+                      warn "load balancer ${lb} was not deleted"
+                  done
+                  # Then each one is waited for and read alone: a read of several
+                  # answers LoadBalancerNotFound when any one is gone, and the
+                  # waiter takes that as all gone. One still there holds its
+                  # subnets, so the delete stops here and names it, not later at
+                  # the VPC with a reason that does not.
+                  local left="" out
+                  for lb in $lbs; do
+                    aws elbv2 wait load-balancers-deleted --region "$AWS_REGION" --load-balancer-arns "$lb" || :
+                    if out="$(aws elbv2 describe-load-balancers --region "$AWS_REGION" --load-balancer-arns "$lb" \
+                      --query 'LoadBalancers[].State.Code' --output text 2>&1)"; then
+                      left="${left}${left:+, }${lb} (${out%%$'\n'*})"
+                    elif [[ "$out" != *LoadBalancerNotFound* ]]; then
+                      left="${left}${left:+, }${lb} (it could not be read: ${out%%$'\n'*})"
+                    fi
+                  done
+                  if [ -n "$left" ]; then
+                    echo "The edge's load balancers are not all gone: ${left}"
+                    STEP="removing load balancers the edge left behind: still there after the wait: ${left}"
+                    exit 1
+                  fi
+                  tgs="$(aws resourcegroupstaggingapi get-resources --region "$AWS_REGION" \
+                    --tag-filters "Key=elbv2.k8s.aws/cluster,Values=${CLUSTER_NAME}" \
+                    --resource-type-filters elasticloadbalancing:targetgroup \
+                    --query 'ResourceTagMappingList[].ResourceARN' --output text)"
+                  for tg in $tgs; do
+                    aws elbv2 delete-target-group --region "$AWS_REGION" --target-group-arn "$tg" ||
+                      warn "target group ${tg} was not deleted"
+                  done
+                fi
+
+                if [ -n "${ISSUER_BUCKET:-}" ]; then
+                  # S3 deletes only an empty bucket, and the stack deletes this
+                  # one after the IAM OIDC provider that trusts it. The gateways
+                  # that wrote the two documents went with their namespace, long
+                  # before this.
+                  STEP="emptying the sandboxes' issuer bucket"
+                  local key
+                  for key in .well-known/openid-configuration .well-known/jwks.json; do
+                    aws s3api delete-object --region "$AWS_REGION" --bucket "$ISSUER_BUCKET" --key "$key" >/dev/null ||
+                      warn "s3://${ISSUER_BUCKET}/${key} was not deleted, so the stack cannot delete its bucket"
+                  done
+                fi
 
                 trap - EXIT
                 respond SUCCESS "AerolVM is removed.${WARNINGS:+ Warnings: $WARNINGS}"
@@ -2837,14 +3893,20 @@ Resources:
                           print("could not delete", e["NetworkInterfaceId"], err)
                   quiet = quiet + 1 if not stale and not leaving else 0
                   time.sleep(20)
-              groups = ec2.describe_security_groups(Filters=[
-                  {"Name": "vpc-id", "Values": [vpc]},
-                  {"Name": "tag:aws:eks:cluster-name", "Values": [props["ClusterName"]]},
-              ])["SecurityGroups"]
+              # The cluster's security group, then the edge's: the AWS Load
+              # Balancer Controller's groups for its load balancer, which the
+              # cluster's group may name in its rules. Normally the controller
+              # removed them already.
+              groups = []
+              for tag in ("aws:eks:cluster-name", "elbv2.k8s.aws/cluster"):
+                  groups += ec2.describe_security_groups(Filters=[
+                      {"Name": "vpc-id", "Values": [vpc]},
+                      {"Name": "tag:" + tag, "Values": [props["ClusterName"]]},
+                  ])["SecurityGroups"]
               for g in groups:
                   try:
                       ec2.delete_security_group(GroupId=g["GroupId"])
-                      print("deleted the cluster security group", g["GroupId"])
+                      print("deleted the security group", g["GroupId"])
                   except ec2.exceptions.ClientError as err:
                       # EKS may delete it at the same moment.
                       if err.response["Error"]["Code"] != "InvalidGroup.NotFound":
@@ -2901,7 +3963,8 @@ Resources:
                   "Sid": "CheckTheInputs",
                   "Effect": "Allow",
                   "Action": ["ec2:DescribeAvailabilityZones", "ec2:DescribeInstanceTypeOfferings", "ec2:DescribeSubnets",
-                             "ec2:DescribeVpcBlockPublicAccessOptions", "servicequotas:GetServiceQuota"],
+                             "ec2:DescribeVpcBlockPublicAccessOptions", "s3:GetAccountPublicAccessBlock",
+                             "servicequotas:GetServiceQuota"],
                   "Resource": "*"
                 },
                 {
@@ -3398,6 +4461,63 @@ Resources:
                               "link.cell-1.example:443; %s is not one." % ep)
 
 
+          def check_edge(p, old, ctx, bad):
+              # The edge comes whole from the launch link, in managed mode only.
+              domain, acme = p.get("Domain", ""), p.get("AcmeDnsHost", "")
+              if (domain or acme) and not p.get("ApiUrl"):
+                  bad("Domain and AcmeDnsHost are for managed mode (ApiUrl set) only. Leave them empty for a "
+                      "stack that runs its own orchestrator.")
+                  return
+              if bool(domain) != bool(acme):
+                  bad("Domain and AcmeDnsHost come together from the Aerol console's launch link: set both, "
+                      "or leave both empty.")
+                  return
+              if ctx["running"] is not None and old:
+                  # The cell's certificate and its load balancer are for this
+                  # name; Aerol's side holds it too.
+                  for name in ("Domain", "AcmeDnsHost"):
+                      if p.get(name, "") != old.get(name, ""):
+                          bad("%s cannot change on a running stack: it is %s. Set it back, or make a new stack "
+                              "from the Aerol console's launch link." % (name, old.get(name) or "empty"))
+              if acme and not https_address(acme):
+                  bad("AcmeDnsHost must be an https address with nothing after the host but a port, like "
+                      "https://acme.edge.example, not %s." % acme)
+
+
+          def check_issuer(p, old, ctx, bad):
+              # The sandboxes' issuer: an S3 bucket of this account whose two
+              # documents anyone may read (IssuerBucket), in managed mode only.
+              on = bool(p.get("ApiUrl")) and p.get("SandboxCloudIdentity", "Enabled") == "Enabled"
+              if ctx["running"] is not None and old:
+                  # A stack made before this input had no issuer.
+                  was = bool(old.get("ApiUrl")) and old.get("SandboxCloudIdentity", "Disabled") == "Enabled"
+                  if was and not on:
+                      bad("SandboxCloudIdentity cannot be turned off on a running stack: every role that trusts the "
+                          "sandboxes' issuer would stop working. Set it back to Enabled, or make a new stack.")
+                  if was:
+                      return
+              if not on:
+                  return
+              # S3 Block Public Access for the account would refuse the bucket's
+              # public policy, and AWS STS reads the issuer with no credential.
+              try:
+                  got = client("s3control").get_public_access_block(
+                      AccountId=ctx["account"])["PublicAccessBlockConfiguration"]
+              except ClientError as err:
+                  if code_of(err) == "NoSuchPublicAccessBlockConfiguration":
+                      return
+                  if code_of(err) in NOT_YET_ALLOWED:
+                      raise
+                  print("could not read the account's S3 Block Public Access:", err)
+                  return
+              blocked = [k for k in ("BlockPublicPolicy", "RestrictPublicBuckets") if got.get(k)]
+              if blocked:
+                  bad("S3 Block Public Access for this account (%s) refuses the public bucket policy AWS STS needs to "
+                      "read the sandboxes' issuer. Nothing was made. Turn those settings off for the account (S3 "
+                      "console, Block Public Access settings for this account), or set SandboxCloudIdentity to "
+                      "Disabled." % " and ".join(blocked))
+
+
           # Every template parameter and what checks it here. A parameter
           # mapped to None is checked whole at submit (AllowedValues), so it
           # needs nothing more. TestEKSStackInputCheckCoversEveryParameter
@@ -3422,6 +4542,9 @@ Resources:
               "LinkEndpoints": check_managed,
               "EnrollUrl": check_managed,
               "EnrollmentToken": check_managed,
+              "Domain": check_edge,
+              "AcmeDnsHost": check_edge,
+              "SandboxCloudIdentity": check_issuer,
           }
           # Not parameters: the stack name, existing clusters and quotas.
           STACK_CHECKS = [check_cluster_name, check_vcpu_quota, check_public_access]
@@ -3548,6 +4671,9 @@ Resources:
       # Whether it is set, never the token itself: the check needs no more,
       # and the Lambda's event is not masked as a NoEcho parameter is.
       EnrollmentToken: !If [HasEnrollmentToken, set, ""]
+      Domain: !Ref Domain
+      AcmeDnsHost: !Ref AcmeDnsHost
+      SandboxCloudIdentity: !Ref SandboxCloudIdentity
       WorkerAllocMiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, AllocMiB]
       WorkerMemoryGiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, MemoryGiB]
 
@@ -3602,6 +4728,23 @@ Resources:
       # token. The installer also checks that Secrets Manager hands it the
       # token with this fingerprint.
       ENROLLMENT_TOKEN_FINGERPRINT: !If [Managed, !GetAtt EnrollmentTokenFingerprint.Fingerprint, !Ref AWS::NoValue]
+      # The edge (HasEdge). The controller's identity is named so Install
+      # waits for it: a controller pod that starts before its Pod Identity
+      # association has no AWS credentials. The machines answer no metadata
+      # call from a pod, so the controller is given the VPC.
+      DOMAIN: !If [HasEdge, !Ref Domain, !Ref AWS::NoValue]
+      ACME_DNS_HOST: !If [HasEdge, !Ref AcmeDnsHost, !Ref AWS::NoValue]
+      VPC_ID: !If [HasEdge, !Ref Vpc, !Ref AWS::NoValue]
+      LB_CONTROLLER_IDENTITY: !If [HasEdge, !GetAtt LoadBalancerControllerIdentity.AssociationArn, !Ref AWS::NoValue]
+      # The sandboxes' issuer (CloudIdentity): the bucket the gateways
+      # write it to, and the role they write it as.
+      ISSUER_URL: !If [CloudIdentity, !Sub "https://${IssuerBucket}.s3.${AWS::Region}.${AWS::URLSuffix}", !Ref AWS::NoValue]
+      ISSUER_BUCKET: !If [CloudIdentity, !Ref IssuerBucket, !Ref AWS::NoValue]
+      ISSUER_WRITER_ROLE_ARN: !If [CloudIdentity, !GetAtt IssuerWriterRole.Arn, !Ref AWS::NoValue]
+      # The provider is named so Install waits for it, and a stack delete
+      # keeps it until the installer has removed AerolVM: a sandbox that
+      # still runs then can still take its role.
+      ISSUER_PROVIDER_ARN: !If [CloudIdentity, !Ref SandboxIssuerProvider, !Ref AWS::NoValue]
       NITRO_MEMPOOL: !If [NitroPoolForType, !FindInMap [WorkerMachine, !Ref WorkerInstanceType, NitroPool], !Sub "${NitroMemoryPoolGiB}G@0"]
 
 Outputs:
@@ -3633,3 +4776,24 @@ Outputs:
   InstallerLog:
     Description: The installer's and the helper Lambda's log, for when something goes wrong.
     Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/${InstallerLogs}
+  # The edge, in managed mode. Without a Domain the cell has no public
+  # address: users reach its sandboxes only through Aerol's orchestrator.
+  Edge:
+    Condition: HasEdge
+    Description: The cell's public address. Its gateways serve the API and the sandboxes' links here, behind an internet-facing Network Load Balancer.
+    Value: !Sub https://${Domain}
+  NoEdge:
+    Condition: ManagedWithoutEdge
+    Description: This cell has no public edge (no Domain), so no load balancer faces the internet. Make a new stack from the Aerol console's launch link to add one.
+    Value: none
+  # For a role that sandboxes may take: trust this provider, with
+  # <SandboxIssuerUrl host>:aud = sts.amazonaws.com and a :sub condition
+  # naming the sandboxes.
+  SandboxIssuerUrl:
+    Condition: CloudIdentity
+    Description: The issuer of the sandboxes' cloud identity tokens, an S3 bucket of this account.
+    Value: !Sub https://${IssuerBucket}.s3.${AWS::Region}.${AWS::URLSuffix}
+  SandboxIssuerProviderArn:
+    Condition: CloudIdentity
+    Description: The IAM OIDC provider for the sandboxes' tokens. A role that trusts it, with a condition on the token's sub, lets those sandboxes take the role.
+    Value: !Ref SandboxIssuerProvider
