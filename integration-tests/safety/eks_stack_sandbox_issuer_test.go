@@ -2,6 +2,7 @@ package safety
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -136,19 +137,25 @@ func TestEKSStackIssuerBucket(t *testing.T) {
 	}
 	pol := subJSON(t, node(stack, "Resources", "IssuerBucketPolicy", "Properties", "PolicyDocument"))
 	stmts := asList(pol["Statement"])
-	if len(stmts) != 4 {
-		t.Fatalf("the bucket policy has %d statements, want the public read, the two TLS denies and the writers' deny", len(stmts))
+	if len(stmts) != 5 {
+		t.Fatalf("the bucket policy has %d statements, want the public read, the two TLS denies, the writers' deny and the deleters' deny", len(stmts))
 	}
 	// Whoever writes the documents can forge any sandbox's identity, and in
 	// one account an identity policy alone grants a write. So every write
-	// and delete of an object is denied to all but the three roles that
-	// need one, matched by exact ARN.
-	writers := stmts[3].(map[string]any)
-	if writers["Sid"] != "OnlyTheIssuerRolesWrite" || writers["Effect"] != "Deny" || writers["Principal"] != "*" || len(writers) != 6 ||
-		!slices.Equal(strs(writers["Action"]), []string{"s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"}) ||
-		writers["Resource"] != "arn:${AWS::Partition}:s3:::${IssuerBucket}/*" ||
-		shownAny(writers["Condition"]) != "map[ArnNotEquals:map[aws:PrincipalArn:[${IssuerWriterRole.Arn} ${IssuerSeedRole.Arn} ${InstallerRole.Arn}]]]" {
-		t.Errorf("the bucket policy's writers' statement is %v; want a Deny of PutObject, DeleteObject and DeleteObjectVersion on every object to all but IssuerWriterRole, IssuerSeedRole and InstallerRole", writers)
+	// of an object is denied to all but the two roles that write one, and
+	// every delete to all but the installer, matched by exact ARN: no role
+	// may both blank the JWKS and write its own.
+	for i, want := range []struct{ sid, actions, roles, what string }{
+		{"OnlyTheIssuerRolesWrite", "[s3:PutObject s3:ReplicateObject]", "[${IssuerWriterRole.Arn} ${IssuerSeedRole.Arn}]", "PutObject and ReplicateObject to all but IssuerWriterRole and IssuerSeedRole"},
+		{"OnlyTheInstallerDeletes", "[s3:DeleteObject s3:DeleteObjectVersion s3:ReplicateDelete]", "[${InstallerRole.Arn}]", "DeleteObject, DeleteObjectVersion and ReplicateDelete to all but InstallerRole"},
+	} {
+		d := stmts[3+i].(map[string]any)
+		if d["Sid"] != want.sid || d["Effect"] != "Deny" || d["Principal"] != "*" || len(d) != 6 ||
+			shownAny(d["Action"]) != want.actions ||
+			d["Resource"] != "arn:${AWS::Partition}:s3:::${IssuerBucket}/*" ||
+			shownAny(d["Condition"]) != "map[ArnNotEquals:map[aws:PrincipalArn:"+want.roles+"]]" {
+			t.Errorf("the bucket policy's statement %d is %v; want %s, a Deny of %s on every object", 3+i, d, want.sid, want.what)
+		}
 	}
 	read := stmts[0].(map[string]any)
 	if read["Effect"] != "Allow" || read["Principal"] != "*" || !slices.Equal(strs(read["Action"]), []string{"s3:GetObject"}) ||
@@ -241,8 +248,15 @@ func TestEKSStackIssuerRoles(t *testing.T) {
 		"arn:${AWS::Partition}:s3:::aerolvm-issuer-${Id}/.well-known/openid-configuration",
 		"arn:${AWS::Partition}:s3:::aerolvm-issuer-${Id}/.well-known/jwks.json",
 	}
-	if len(is) != 1 || !slices.Equal(strs(is[0].(map[string]any)["Action"]), []string{"s3:DeleteObject"}) || !slices.Equal(strs(is[0].(map[string]any)["Resource"]), want) {
-		t.Errorf("the installer's issuer policy is %v, want s3:DeleteObject on the two documents only", is)
+	// An Allow: the same statement as a Deny would still pass the checks
+	// on its action and resources, and the stack's delete would then stop
+	// at the bucket that is not empty.
+	if len(is) != 1 {
+		t.Fatalf("the installer's issuer policy has %d statements, want 1", len(is))
+	}
+	if d := is[0].(map[string]any); d["Sid"] != "EmptyTheIssuerBucketOnDelete" || d["Effect"] != "Allow" || len(d) != 4 ||
+		!slices.Equal(strs(d["Action"]), []string{"s3:DeleteObject"}) || !slices.Equal(strs(d["Resource"]), want) {
+		t.Errorf("the installer's issuer policy is %v, want an Allow of s3:DeleteObject on the two documents only", is)
 	}
 	// The bucket's name, as the installer's policy spells it, is the
 	// bucket's own.
@@ -262,11 +276,12 @@ func TestEKSStackIssuerProviderWaitsForItsDocuments(t *testing.T) {
 		t.Errorf("SandboxIssuerProvider DependsOn %v; IAM reads the discovery document, so it waits for IssuerSeed and IssuerBucketPolicy", got)
 	}
 	for path, want := range map[string]string{
-		"SandboxIssuerProvider.Properties.Url":          issuerURL,
-		"SandboxIssuerProvider.Properties.ClientIdList": "[sts.amazonaws.com]",
-		"IssuerSeed.Properties.Issuer":                  issuerURL,
-		"IssuerSeed.Properties.Bucket":                  "!Ref IssuerBucket",
-		"IssuerSeedFunction.Properties.Role":            "!GetAtt IssuerSeedRole.Arn",
+		"SandboxIssuerProvider.Properties.Url":                           issuerURL,
+		"SandboxIssuerProvider.Properties.ClientIdList":                  "[sts.amazonaws.com]",
+		"IssuerSeed.Properties.Bucket":                                   "!Ref IssuerBucket",
+		"IssuerSeedFunction.Properties.Role":                             "!GetAtt IssuerSeedRole.Arn",
+		"IssuerSeedFunction.Properties.Environment.Variables.BUCKET":     "!Ref IssuerBucket",
+		"IssuerSeedFunction.Properties.Environment.Variables.URL_SUFFIX": "!Ref AWS::URLSuffix",
 	} {
 		if got := shown(node(res, strings.Split(path, ".")...)); got != want {
 			t.Errorf("%s is %s, want %s", path, got, want)
@@ -275,11 +290,20 @@ func TestEKSStackIssuerProviderWaitsForItsDocuments(t *testing.T) {
 	if node(p, "Properties", "ThumbprintList") != nil {
 		t.Error("SandboxIssuerProvider has a ThumbprintList; IAM checks S3's certificate itself")
 	}
+	// The seed builds the provider's URL from its own bucket and region:
+	// the function runs in the stack's region, so AWS_REGION is
+	// AWS::Region.
+	code := node(res, "IssuerSeedFunction", "Properties", "Code", "ZipFile").Value
+	if !strings.Contains(code, `issuer = "https://%s.s3.%s.%s" % (bucket, os.environ["AWS_REGION"], os.environ["URL_SUFFIX"])`) {
+		t.Error("IssuerSeedFunction does not build the issuer as SandboxIssuerProvider's Url: https://<bucket>.s3.<region>.<URL suffix>")
+	}
 }
 
 // The seed writes the two documents once, when its resource is made, and
 // only where none is: a stack update, a replaced IssuerSeed or a delete
-// never blanks the JWKS STS reads.
+// never blanks the JWKS STS reads. It writes the bucket and the issuer of
+// its own environment, never the event's: whoever may invoke the function
+// could send one.
 func TestEKSStackIssuerSeed(t *testing.T) {
 	stack := eksStack(t)
 	const (
@@ -294,20 +318,31 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	live := map[string]string{disc: string(want), keys: jwks}
+	// The function's environment, as the template sets it.
+	vars := node(stack, "Resources", "IssuerSeedFunction", "Properties", "Environment", "Variables")
+	if got := shown(vars); got != "BUCKET: !Ref IssuerBucket\nURL_SUFFIX: !Ref AWS::URLSuffix" {
+		t.Errorf("IssuerSeedFunction's environment is %q, want its bucket and the partition's URL suffix", got)
+	}
+	if got := mappingKeys(node(stack, "Resources", "IssuerSeed", "Properties")); !slices.Equal(got, []string{"ServiceToken", "ServiceTimeout", "Bucket"}) {
+		t.Errorf("IssuerSeed's properties are %v; the function takes no issuer from the event", got)
+	}
+	env := map[string]string{"BUCKET": bucket, "AWS_REGION": "us-east-1", "URL_SUFFIX": "amazonaws.com"}
 	type event struct {
 		RequestType        string            `json:"RequestType"`
 		StackID            string            `json:"StackId"`
 		RequestID          string            `json:"RequestId"`
 		LogicalResourceID  string            `json:"LogicalResourceId"`
+		ResponseURL        string            `json:"ResponseURL"`
 		PhysicalResourceID string            `json:"PhysicalResourceId,omitempty"`
 		ResourceProperties map[string]string `json:"ResourceProperties"`
 	}
 	type run struct {
-		Event event          `json:"event"`
-		AWS   map[string]any `json:"aws"`
+		Event event             `json:"event"`
+		AWS   map[string]any    `json:"aws"`
+		Env   map[string]string `json:"env"`
 	}
 	type put struct {
-		Key, IfNoneMatch, ContentType, CacheControl string
+		Bucket, Key, IfNoneMatch, ContentType, CacheControl string
 	}
 	cases := []struct {
 		name, request string
@@ -318,6 +353,9 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 		puts          []string // keys, in order
 		objects       map[string]string
 		slept         float64
+		props         map[string]string
+		url           string            // the answer's address; empty: CloudFormation's, in us-east-1
+		env           map[string]string // over env
 	}{
 		{name: "a new bucket", request: "Create", status: "SUCCESS", clients: []string{"s3"},
 			puts: []string{disc, keys}, objects: map[string]string{disc: string(want), keys: `{"keys":[]}`}},
@@ -334,6 +372,45 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 			puts: []string{disc, disc, disc, keys}, objects: map[string]string{disc: string(want), keys: `{"keys":[]}`}, slept: 2},
 		{name: "a conflicting write, three times", request: "Create", aws: map[string]any{"s3_conflicts": 3}, status: "FAILED", clients: []string{"s3"},
 			reason: "ConditionalRequestConflict", puts: []string{disc, disc, disc}, objects: map[string]string{}, slept: 2},
+		// An event that names another bucket and another issuer: the seed
+		// still writes its own bucket, with its own issuer.
+		{name: "an event that names another bucket and issuer", request: "Create", status: "SUCCESS", clients: []string{"s3"},
+			props: map[string]string{"Bucket": "someone-elses", "Issuer": "https://issuer.example"},
+			puts:  []string{disc, keys}, objects: map[string]string{disc: string(want), keys: `{"keys":[]}`}},
+		// CloudFormation answers at its own S3 address for the region, in
+		// any of the forms it has used, and in other partitions too.
+		{name: "an answer address with the region after s3.", request: "Delete", status: "SUCCESS",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.us-east-1.amazonaws.com/a?X-Amz-Signature=b"},
+		{name: "an answer address with the region after s3-", request: "Delete", status: "SUCCESS",
+			url: "https://cloudformation-custom-resource-response-useast1.s3-us-east-1.amazonaws.com/a?X-Amz-Signature=b"},
+		{name: "an answer address in another partition", request: "Delete", status: "SUCCESS",
+			env: map[string]string{"AWS_REGION": "cn-north-1", "URL_SUFFIX": "amazonaws.com.cn"},
+			url: "https://cloudformation-custom-resource-response-cnnorth1.s3.cn-north-1.amazonaws.com.cn/a?X-Amz-Signature=b"},
+		// Any other address is not CloudFormation's: no write, no answer.
+		{name: "an answer address that is not CloudFormation's", request: "Create", url: "https://responses.example/a"},
+		{name: "CloudFormation's answer address for another region", request: "Create",
+			url: "https://cloudformation-custom-resource-response-euwest1.s3.eu-west-1.amazonaws.com/a"},
+		{name: "CloudFormation's answer bucket for another region", request: "Create",
+			url: "https://cloudformation-custom-resource-response-euwest1.s3.amazonaws.com/a"},
+		{name: "this region's answer bucket at another region's address", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.eu-west-1.amazonaws.com/a"},
+		{name: "another partition's answer address", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com.cn/a"},
+		{name: "a bucket whose name starts with CloudFormation's", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1x.s3.amazonaws.com/a"},
+		{name: "CloudFormation's address inside another host", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com.responses.example/a"},
+		{name: "CloudFormation's address over http", request: "Create",
+			url: "http://cloudformation-custom-resource-response-useast1.s3.amazonaws.com/a"},
+		{name: "CloudFormation's address with a user", request: "Create",
+			url: "https://someone@cloudformation-custom-resource-response-useast1.s3.amazonaws.com/a"},
+		{name: "CloudFormation's address with a port", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com:8443/a"},
+		{name: "CloudFormation's address with a line break", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com\n/a"},
+		{name: "CloudFormation's address with a port that is not a number", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com:x/a"},
+		{name: "no answer address", request: "Create", url: "-"},
 	}
 	var runs []run
 	for _, c := range cases {
@@ -342,11 +419,24 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 			aws[k] = v
 		}
 		ev := event{RequestType: c.request, StackID: "arn:aws:cloudformation:us-east-1:" + strings.Repeat("1", 12) + ":stack/aerolvm/0f1e2d3c",
-			RequestID: "request-1", LogicalResourceID: "IssuerSeed", ResourceProperties: map[string]string{"Bucket": bucket, "Issuer": issuer}}
+			RequestID: "request-1", LogicalResourceID: "IssuerSeed", ResourceProperties: map[string]string{"Bucket": bucket}}
+		if c.props != nil {
+			ev.ResourceProperties = c.props
+		}
 		if c.request != "Create" {
 			ev.PhysicalResourceID = "IssuerSeed-0f1e2d3c"
 		}
-		runs = append(runs, run{Event: ev, AWS: aws})
+		switch c.url {
+		case "":
+			ev.ResponseURL = "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com/a?X-Amz-Signature=b"
+		case "-":
+			// None.
+		default:
+			ev.ResponseURL = c.url
+		}
+		runEnv := maps.Clone(env)
+		maps.Copy(runEnv, c.env)
+		runs = append(runs, run{Event: ev, AWS: aws, Env: runEnv})
 	}
 	var got []struct {
 		Sent    [][]string        `json:"sent"`
@@ -361,7 +451,10 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 	}
 	for i, c := range cases {
 		g := got[i]
-		if len(g.Sent) != 1 || g.Sent[0][0] != c.status || !strings.Contains(g.Sent[0][1], c.reason) {
+		switch {
+		case c.status == "" && len(g.Sent) != 0:
+			t.Errorf("%s: answered %v, want no answer", c.name, g.Sent)
+		case c.status != "" && (len(g.Sent) != 1 || g.Sent[0][0] != c.status || !strings.Contains(g.Sent[0][1], c.reason)):
 			t.Errorf("%s: answered %v, want %s with %q", c.name, g.Sent, c.status, c.reason)
 		}
 		if !slices.Equal(g.Clients, c.clients) {
@@ -371,6 +464,9 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 		for _, p := range g.Puts {
 			keysPut = append(keysPut, p.Key)
 			cache := map[string]string{disc: "max-age=300", keys: "no-store"}[p.Key]
+			if p.Bucket != bucket {
+				t.Errorf("%s: put %s in bucket %q, want its own, %s", c.name, p.Key, p.Bucket, bucket)
+			}
 			if p.IfNoneMatch != "*" || p.ContentType != "application/json" || p.CacheControl != cache {
 				t.Errorf("%s: put %s with If-None-Match %q, Content-Type %q and Cache-Control %q; want *, application/json and %s",
 					c.name, p.Key, p.IfNoneMatch, p.ContentType, p.CacheControl, cache)
@@ -473,6 +569,10 @@ func TestEKSStackIssuerInstallCases(t *testing.T) {
 			reason: at + "300 s its discovery document names another issuer"},
 		{name: "a discovery document that is not JSON", env: env, extra: with(map[string]string{"STUB_ISSUER_DISCOVERY": "<Error/>"}), status: "FAILED", looks: 31,
 			reason: at + "300 s "},
+		// Early in the build the time left is far more than 300 s: the wait
+		// still ends at 300 s.
+		{name: "a JWKS with no key, early in the build", env: startedAgo(env, time.Minute), extra: with(map[string]string{"STUB_ISSUER_JWKS": `{"keys":[]}`}),
+			status: "FAILED", looks: 31, reason: at + "300 s its JWKS has no key yet"},
 		// The steps before used up the build: one look, no wait.
 		{name: "the issuer, the build near its end", env: startedAgo(env, time.Hour), extra: with(map[string]string{"STUB_ISSUER_JWKS": `{"keys":[]}`}),
 			status: "FAILED", looks: 1, reason: at + "0 s its JWKS has no key yet"},

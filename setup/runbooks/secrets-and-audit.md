@@ -2349,18 +2349,34 @@ happens when one gateway's 5-minute check lands in the 30 seconds after
 the other gateway wrote the change. More than that means something else
 writes the bucket.
 
+The alert cannot see everything. A gateway reads the bucket back every
+5 minutes. Someone who can write the bucket could put in their own JWKS,
+use it with AWS STS, and put the real one back before the next read.
+No heal is counted then. Only CloudTrail S3 data events show those
+writes, so turn them on for the bucket before you need them. In the
+CloudTrail console, open your trail (or create one). Under **Data
+events**, add **S3**, choose **Write** events only, and name the issuer
+bucket (`aerolvm-issuer-<stack id>`). Each write then shows as a
+`PutObject` event with the principal that made it. Every `PutObject`
+should come from the gateways' writer role, or once from the seed role
+when the stack is made. Data events cost money for each event, but this
+bucket gets only a few writes a day.
+
 1. Read the gateways' log for
    `identity issuer: the bucket no longer held the document this gateway wrote`.
    It names the document.
 2. Find the writer in CloudTrail. S3 object writes show there only with
    data events on for the bucket. If they are off, turn them on now.
-3. Check the bucket policy. The stack's policy denies `s3:PutObject`,
-   `s3:DeleteObject` and `s3:DeleteObjectVersion` on the bucket's objects
-   to every principal but three roles: the gateways' writer role, the
-   seed role and the installer's role. So only a principal that may
-   change the bucket policy can let another writer in. If that statement
-   is gone or names another principal, find who changed the policy, and
-   put back the template's `IssuerBucketPolicy`.
+3. Check the bucket policy. The stack's policy denies `s3:PutObject`
+   and `s3:ReplicateObject` on the bucket's objects to every principal
+   but two roles: the gateways' writer role and the seed role. It denies
+   `s3:DeleteObject`, `s3:DeleteObjectVersion` and `s3:ReplicateDelete`
+   to every principal but the installer's role. Replication from another
+   bucket writes and deletes objects too, so each statement names it.
+   So only a principal that may change the bucket policy can let another
+   writer in. If either statement is gone or names another principal,
+   find who changed the policy, and put back the template's
+   `IssuerBucketPolicy`.
 4. The account's root user can always remove a bucket policy. That is
    the break-glass, and it also removes this guard. Treat a write you
    cannot explain as a security incident: check CloudTrail for

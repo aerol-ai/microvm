@@ -1020,7 +1020,9 @@ if sys.argv[2] == "charts":
     sys.exit(0)
 
 if sys.argv[2] == "seed":
-    # IssuerSeedFunction: each run's bucket starts as run["aws"] says.
+    # IssuerSeedFunction: each run's bucket starts as run["aws"] says,
+    # and its environment is run["env"], as the template sets it.
+    import os
     class Clock:
         slept = 0
 
@@ -1034,6 +1036,9 @@ if sys.argv[2] == "seed":
         boto3.STATE.update(run["aws"])
         del boto3.CLIENTS[:]
         Clock.slept = 0
+        for k in ("BUCKET", "AWS_REGION", "URL_SUFFIX"):
+            os.environ.pop(k, None)
+        os.environ.update(run.get("env", {}))
         sent = []
         index.respond = lambda event, status, reason="": sent.append([status, reason])
         index.handler(run["event"], None)
@@ -1091,3 +1096,79 @@ for run in json.load(sys.stdin):
     out.append(sent)
 answers.write(json.dumps(out))
 `
+
+// The input check's role may call exactly the AWS APIs its code calls. A
+// call the role lacks fails as AccessDenied on every stack, and the check
+// reads that as IAM not having caught up yet (NOT_YET_ALLOWED): the stack
+// waits, then fails, with no word of the missing action. A grant the code
+// does not use is one more thing the function could do.
+func TestEKSStackInputCheckMayCallWhatItCalls(t *testing.T) {
+	stack := eksStack(t)
+	code := node(stack, "Resources", "InputCheckFunction", "Properties", "Code", "ZipFile").Value
+	// The clients the code keeps in a variable, and those it calls inline.
+	clients := map[string]string{}
+	for _, m := range regexp.MustCompile(`(?m)(\w+)(?:, (\w+))? = client\("([a-z0-9-]+)"\)(?:, client\("([a-z0-9-]+)"\))?$`).FindAllStringSubmatch(code, -1) {
+		clients[m[1]] = m[3]
+		if m[2] != "" {
+			clients[m[2]] = m[4]
+		}
+	}
+	// IAM's action for a boto3 call: the service's IAM prefix and the
+	// operation in CamelCase, but for the one S3 Control call that IAM
+	// names otherwise.
+	prefix := map[string]string{"service-quotas": "servicequotas", "s3control": "s3"}
+	renamed := map[string]string{"s3control.get_public_access_block": "s3:GetAccountPublicAccessBlock"}
+	action := func(svc, op string) string {
+		if a, ok := renamed[svc+"."+op]; ok {
+			return a
+		}
+		p := svc
+		if v, ok := prefix[svc]; ok {
+			p = v
+		}
+		var b strings.Builder
+		for _, w := range strings.Split(op, "_") {
+			b.WriteString(strings.ToUpper(w[:1]) + w[1:])
+		}
+		return p + ":" + b.String()
+	}
+	var calls []string
+	for _, m := range regexp.MustCompile(`client\("([a-z0-9-]+)"\)\.([a-z_]+)\(`).FindAllStringSubmatch(code, -1) {
+		calls = append(calls, action(m[1], m[2]))
+	}
+	for _, m := range regexp.MustCompile(`\b(\w+)\.([a-z_]+)\(`).FindAllStringSubmatch(code, -1) {
+		if svc, ok := clients[m[1]]; ok {
+			calls = append(calls, action(svc, m[2]))
+		}
+	}
+	slices.Sort(calls)
+	calls = slices.Compact(calls)
+	// The parse above must find every call; a new one is added here too.
+	want := []string{
+		"cloudformation:DescribeStackResource", "cloudformation:DescribeStacks",
+		"ec2:DescribeAvailabilityZones", "ec2:DescribeInstanceTypeOfferings", "ec2:DescribeSubnets", "ec2:DescribeVpcBlockPublicAccessOptions",
+		"eks:DescribeCluster", "iam:GetRole", "iam:GetUser",
+		"s3:GetAccountPublicAccessBlock", "servicequotas:GetServiceQuota",
+	}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("the input check calls %v, want %v", calls, want)
+	}
+
+	pols := node(stack, "Resources", "InputCheckRole", "Properties", "Policies")
+	if pols == nil || len(pols.Content) != 1 {
+		t.Fatalf("InputCheckRole has policies %s, want aerolvm-input-check alone", shown(pols))
+	}
+	doc := subJSON(t, node(pols.Content[0], "PolicyDocument"))
+	var granted []string
+	for _, s := range asList(doc["Statement"]) {
+		st := s.(map[string]any)
+		if st["Effect"] != "Allow" || st["NotAction"] != nil {
+			t.Errorf("InputCheckRole's statement %v is not a plain Allow", st["Sid"])
+		}
+		granted = append(granted, strs(st["Action"])...)
+	}
+	slices.Sort(granted)
+	if !slices.Equal(granted, want) {
+		t.Errorf("InputCheckRole may call %v; want exactly what its code calls, %v", granted, want)
+	}
+}
