@@ -547,6 +547,13 @@ spec:
         annotations:
           {{- toYaml . | nindent 10 }}
         {{- end }}
+        {{- $linkNodePorts := .Values.cluster.orchestrator.controlOnly.linkService.allocateLoadBalancerNodePorts }}
+        {{- if not (kindIs "invalid" $linkNodePorts) }}
+        {{- if not (kindIs "bool" $linkNodePorts) }}
+        {{- fail "cluster.orchestrator.controlOnly.linkService.allocateLoadBalancerNodePorts must be true or false" }}
+        {{- end }}
+        allocateLoadBalancerNodePorts: {{ $linkNodePorts }}
+        {{- end }}
       {{- /* The floor. When the cell runs the published chart's own release,
       the stricter of the value set and that release's (its
       aerolvm.io/upgrade-from-min annotation, which release.yml writes from

@@ -51,3 +51,48 @@ func TestChartGatewayLoadBalancerNodePorts(t *testing.T) {
 		})
 	}
 }
+
+// A control-only cell's link Service takes the same setting
+// (cluster.orchestrator.controlOnly.linkService), which the operator
+// applies the same way: rendered only when set, and only as a bool.
+func TestChartLinkServiceLoadBalancerNodePorts(t *testing.T) {
+	helm := chartHelm(t)
+	controlOnly := []string{"--set", "cluster.orchestrator.controlOnly.enabled=true", "--set", "identity.enabled=true"}
+	const key = "cluster.orchestrator.controlOnly.linkService.allocateLoadBalancerNodePorts"
+	for _, tc := range []struct {
+		name  string
+		flags []string
+		want  any // nil: no key
+		fails string
+	}{
+		{name: "unset"},
+		{name: "off", flags: []string{"--set", key + "=false"}, want: false},
+		{name: "not a bool", flags: []string{"--set-string", key + "=no"}, fails: key + " must be true or false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := renderChart(helm, slices.Concat(chartClusterFlags, controlOnly, tc.flags)...)
+			if tc.fails != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.fails) {
+					t.Fatalf("render err = %v, want %q", err, tc.fails)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var link map[string]any
+			for _, d := range chartDocs(t, out) {
+				if d["kind"] == "AerolCluster" {
+					link = dig(d, "spec", "orchestrator", "controlOnly", "linkService")
+				}
+			}
+			if link == nil {
+				t.Fatal("the render has no AerolCluster controlOnly.linkService")
+			}
+			got, ok := link["allocateLoadBalancerNodePorts"]
+			if (tc.want == nil) == ok || (ok && got != tc.want) {
+				t.Fatalf("linkService.allocateLoadBalancerNodePorts = %v (present %v), want %v", got, ok, tc.want)
+			}
+		})
+	}
+}

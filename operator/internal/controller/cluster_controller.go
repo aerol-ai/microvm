@@ -845,17 +845,11 @@ func (r *ClusterReconciler) ensureEdgeServices(ctx context.Context, c *v1.AerolC
 			typ = corev1.ServiceTypeLoadBalancer
 		}
 		gw.Spec.Type = typ
-		// The API server refuses allocateLoadBalancerNodePorts on any
-		// other type, so it goes with the LoadBalancer only, and unset
-		// goes back to the Kubernetes default. With it false, this update
-		// (which sets the ports anew) also frees the NodePorts a Service
-		// already had (#2684).
-		gw.Spec.AllocateLoadBalancerNodePorts = nil
+		gw.Spec.AllocateLoadBalancerNodePorts = lbNodePorts(typ, c.Spec.Gateways.Service, gw.Spec.AllocateLoadBalancerNodePorts)
 		if typ == corev1.ServiceTypeLoadBalancer {
 			// Clients' addresses reach the gateways, and no hop through
 			// another machine sits in the way (§7.1).
 			gw.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
-			gw.Spec.AllocateLoadBalancerNodePorts = c.Spec.Gateways.Service.AllocateLoadBalancerNodePorts
 		}
 		gw.Spec.Selector = map[string]string{LabelCluster: c.Name, LabelComponent: v1.RoleGateway}
 		// With the edge, the gateways' Caddy serves the API and the
@@ -870,7 +864,7 @@ func (r *ClusterReconciler) ensureEdgeServices(ctx context.Context, c *v1.AerolC
 		if c.Spec.Edge.Domain != "" {
 			want = []corev1.ServicePort{port("https", 443), port("ssh", 2220)}
 		}
-		gw.Spec.Ports = keepNodePorts(gw.Spec.Ports, want, typ)
+		gw.Spec.Ports = keepNodePorts(gw.Spec.Ports, want, typ, gw.Spec.AllocateLoadBalancerNodePorts)
 	})
 }
 
@@ -903,14 +897,39 @@ func port(name string, p int32) corev1.ServicePort {
 	return corev1.ServicePort{Name: name, Port: p, TargetPort: intstr.FromInt32(p), Protocol: corev1.ProtocolTCP}
 }
 
+// lbNodePorts is a Service's allocateLoadBalancerNodePorts (#2684), given
+// live, the value stored now: nil on any type but LoadBalancer, which the
+// API server refuses it on; the spec's, copied, when set. Unset, the
+// Kubernetes default: the API server stores true for nil, so the stored
+// true is kept, or every pass would differ from it and write the Service
+// again. Only a stored false goes back to nil, which turns the ports on.
+func lbNodePorts(typ corev1.ServiceType, spec v1.GatewayServiceSpec, live *bool) *bool {
+	switch {
+	case typ != corev1.ServiceTypeLoadBalancer:
+		return nil
+	case spec.AllocateLoadBalancerNodePorts != nil:
+		return ptr(*spec.AllocateLoadBalancerNodePorts)
+	case live != nil && !*live:
+		return nil
+	}
+	return live
+}
+
 // keepNodePorts gives each port of want the node port the API server gave
 // the port of the same name and number in have, the Service as stored, when
 // the Service has node ports (LoadBalancer or NodePort). Without them, the
 // Service a pass builds always differs from the stored one, so
 // CreateOrUpdate sent it again on every pass, a write for nothing: for the
 // link Service of 1,000 trial cells under one operator, about 30 a second.
-func keepNodePorts(have, want []corev1.ServicePort, typ corev1.ServiceType) []corev1.ServicePort {
+// alloc is the Service's allocateLoadBalancerNodePorts: a LoadBalancer with
+// it false keeps none, since Kubernetes frees a port's NodePort only when
+// an update leaves it empty. Once freed, the stored ports have none either,
+// so the next pass writes nothing.
+func keepNodePorts(have, want []corev1.ServicePort, typ corev1.ServiceType, alloc *bool) []corev1.ServicePort {
 	if typ != corev1.ServiceTypeLoadBalancer && typ != corev1.ServiceTypeNodePort {
+		return want
+	}
+	if typ == corev1.ServiceTypeLoadBalancer && alloc != nil && !*alloc {
 		return want
 	}
 	for i := range want {
