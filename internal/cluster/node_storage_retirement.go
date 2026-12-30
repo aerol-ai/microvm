@@ -61,6 +61,13 @@ func (c *Cluster) RetireNodeStorage(ctx context.Context, nodeID, actor, reason s
 	if nodeID == "" {
 		return fmt.Errorf("cluster: RetireNodeStorage requires non-empty nodeID")
 	}
+	// The clamp reads this node's view of the ID's delete. Right after a
+	// restart the view can be behind a fresh join that is already in the
+	// log, and an unclamped fence would discharge the new machine's
+	// deletes. The caller retries once the view has caught up.
+	if !c.PlacementViewCaughtUp() {
+		return ErrNotCaughtUp
+	}
 	return c.applyCommand(ctx, c.retirementCommand(nodeID, actor, reason, attestedAt))
 }
 

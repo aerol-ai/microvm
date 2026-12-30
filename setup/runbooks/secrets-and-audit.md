@@ -647,7 +647,10 @@ skips a folder that names no real date, or a day after tomorrow, and names it
 in a warning. A node writes only the folder of its own today, so such a
 folder means a clock far ahead or someone else writing the bucket. Find out
 who. Without the skip, a folder like `day=9999-12-31` would hide a silent
-node.
+node. The heads in a folder after tomorrow are still checked, like any
+other. A node that looks for its own last head skips a folder that names
+no date, but not a dated one after tomorrow: its clock may have run ahead
+and been put right since.
 
 #### Retention stubs
 
@@ -671,7 +674,9 @@ against the witness:
   case differs. A move is written in one batch, so no head names the
   records inside it, such as the handoff that the move's oldest stub
   follows. When the move's pin proves it (see the next bullet), a head
-  must name the record right before the move's header instead. The pin
+  must name the record right before the move's header instead, and the
+  witness must have stored that head no later than a day after the pin.
+  The new node ships that head itself as it writes the move. The pin
   fixes every record the move carries, an earlier move it carried
   included. Without such a head, the records before the stub, back to the last record a head
   vouches for, could have been written in place of the real ones, and the
@@ -833,6 +838,16 @@ not pinned in the witness`, with the sandbox, the target and `err`:
 | the same, with `(the pins ahead would take longer than the wait)` | The same, decided at once | As above |
 | `context deadline exceeded`, or an S3 error | The witness did not answer within 2.5 s, or refused | The path to S3, the node role's grants |
 | `boot validation has not passed` | The node started, and its witness check has not passed yet | [Boot refusals](#boot-refusals) if it does not pass |
+
+**The new node's head.** After it writes a moved sandbox's records, the
+new node ships a head on its record right before them, under the same
+lock and with the same waits. If that fails, the move goes on, and
+`aerolvm_audit_move_import_unwitnessed_total` counts it. The log line
+`a moved sandbox's audit records were written, but no witnessed head
+names the record before them` gives `err`, from the same table. Once
+retention cuts the move's oldest records, verify reports them as not
+proven. It has no alert of its own: a failed witness fires
+`SandboxdAuditWitnessShipFailing`.
 
 A gVisor move waits for the lock at most 10 s. A pin makes three witness
 calls, so at about 100 ms a call, about 30 pins fit in that wait. A drain
@@ -1742,6 +1757,17 @@ For a job with `"reused_id": true`:
    machine's, which it got after it joined. The cluster refuses an
    attestation while gossip shows the ID alive, so attest while the new
    machine is down, or before it joins.
+   This time rule has two limits:
+   - It holds only while the job shows `"reused_id": true`. That is
+     about 90 days after the delete, until the old machine's
+     certificates expire. After that, an attestation covers every copy
+     sent before the time you attest, the new machine's too.
+   - It holds only once every server runs a release with this rule
+     (see the release notes). `aerolvm get nodes` shows what each node
+     runs. A server on an older release that takes the attestation, with
+     a leader on an older release, records the time you attest at.
+   A server that has just restarted answers 503 until its copy of the
+   cluster's records has caught up. Retry after a second.
 3. An uncordon of the new machine also withdraws the job. Inside the
    15 minutes, the next report that owes the ID opens it again.
 

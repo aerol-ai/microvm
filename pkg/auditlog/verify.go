@@ -371,6 +371,10 @@ func (s *stubWindow) count(rep *NodeReport, n int64, sts []RetentionStub) {
 // proves one move. So a move's oldest carried record, right after its
 // whole handoff, counts; so does the oldest of an earlier move it carried,
 // right after that move's handoff, which no head on this node can name.
+// The head on the record before the header must have been stored by
+// pinnedHeaderWindow after the pin. One pin proves one move only within a
+// walk, so an old pinned move, copied in after a record a head named long
+// after the move, would otherwise prove its copy (#2685 review r2, P2-2).
 //
 // Anything else is unproven, and the verdict is INCOMPLETE. A record's own
 // time never proves anything: its writer chose that too.
@@ -389,6 +393,9 @@ type stubProof struct {
 	// Only with a witness (witnessed): without one nothing is named.
 	named     map[string]bool
 	witnessed bool
+	// namedAt is when the witness first stored a head that names each
+	// hash in named.
+	namedAt map[string]time.Time
 	// ranges are the places of the records before each stub that follows
 	// a record no head names, back to the start of its stretch, in walk
 	// order. rangePin holds, by index, the move whose pin vouches for a
@@ -400,8 +407,10 @@ type stubProof struct {
 	prev lastRecord
 	// headerNamed is true while the last record met is a move's header that
 	// follows a whole record a witnessed head names. The frame it opens is
-	// marked (ImportReport.afterNamed) when its handoff comes next.
+	// marked (ImportReport.afterNamed) when its handoff comes next, with
+	// headerAt: namedAt of the record before the header.
 	headerNamed bool
+	headerAt    time.Time
 }
 
 // lastRecord is the record the walk met last; ok is false at the start and
@@ -467,9 +476,10 @@ func (p *stubProof) see(ev Event, place, from int64, frame *ImportReport) {
 		// The record after a header is the handoff of the frame the header
 		// opened, the innermost one now. A header that does not parse
 		// opens none, and fails the check (importChecker.add).
-		frame.afterNamed = true
+		frame.afterNamed, frame.namedAt = true, p.headerAt
 	}
 	p.headerNamed = ev.Kind == KindAuditImport && p.witnessed && p.prev.ok && p.prev.whole && p.named[p.prev.hash]
+	p.headerAt = p.namedAt[p.prev.hash]
 	p.prev = lastRecord{ok: true, whole: ev.Kind != KindRetentionRedacted, hash: ev.EventHash}
 	// A stub keeps its record's hash, so a prover can name a stub too.
 	if p.provers[ev.EventHash] {
@@ -566,6 +576,22 @@ func namedFrame(frame *ImportReport) *ImportReport {
 	return nil
 }
 
+// pinnedHeaderWindow is how long after a move's pin the witness may first
+// store a head that names the record right before the move's header. The
+// new node ships that head as it writes the move (internal/service
+// importMoveAudit), within the move's own time of the old node's pin; on
+// an idle node a head named it before the move. A day is also how far the
+// pin lookup reaches: the handoff's day and the days either side.
+const pinnedHeaderWindow = 24 * time.Hour
+
+// pinVouches reports whether the pin of named, a move whose header follows
+// a record a head names (namedFrame), vouches for the records the move
+// carries: it proves the move's stubs, and that head was first stored no
+// later than pinnedHeaderWindow after the pin.
+func pinVouches(named *ImportReport) bool {
+	return named != nil && named.PinnedAt != nil && !named.namedAt.After(named.PinnedAt.Add(pinnedHeaderWindow)) && provedByPin(named)
+}
+
 // provedByPin reports whether frame, or a frame it sits in, has a pin that
 // proves its stubs: the outer list holds the inner frame's records too.
 func provedByPin(frame *ImportReport) bool {
@@ -584,7 +610,7 @@ func (p *stubProof) finish(rep *NodeReport) {
 	var listed, after []RetentionStub
 	for k, g := range p.unproven {
 		// pin may sit inside proof or around it: each must be proven.
-		unnamed := k.after && !provedByPin(k.pin)
+		unnamed := k.after && !pinVouches(k.pin)
 		if provedByPin(k.proof) && !unnamed {
 			continue
 		}
@@ -605,7 +631,7 @@ func (p *stubProof) finish(rep *NodeReport) {
 	// vouches for is dropped in place.
 	kept := p.ranges[:0]
 	for i, r := range p.ranges {
-		if pin := p.rangePin[i]; pin != nil && provedByPin(pin) {
+		if pin := p.rangePin[i]; pin != nil && pinVouches(pin) {
 			continue
 		}
 		kept = append(kept, r)
@@ -851,9 +877,12 @@ func (v *nodeVerifier) noteProvers() {
 		return
 	}
 	v.proof.witnessed = true
-	v.proof.named = maps.Clone(v.headHashes)
+	v.proof.named, v.proof.namedAt = maps.Clone(v.headHashes), maps.Clone(v.headFirstAt)
 	if a := v.in.Anchor; a != nil && a.StoredInItsDay() {
 		v.proof.named[a.Head.HeadHex] = true
+		if at, ok := v.proof.namedAt[a.Head.HeadHex]; !ok || a.Head.At.Before(at) {
+			v.proof.namedAt[a.Head.HeadHex] = a.Head.At
+		}
 	}
 	if v.in.Retention <= 0 {
 		return
@@ -1517,7 +1546,7 @@ func (v *nodeVerifier) finish() {
 		case v.in.Retention <= 0:
 			v.warn("%d retention stub(s) not checked (no retention given): %s. Give --retention, the servers' SB_SECRET_AUDIT_RETENTION_DAYS", n, names)
 		default:
-			v.warn("%d retention stub(s) are not proven to be retention's: %s. A stub needs a head the witness stored before %s (the cutoff for a retention of %s) on it or on a record after it with only whole records between, or a later stub of the same pinned move. And a witnessed head must name the whole record right before it: for a record inside a move whose pin proves it, the one right before that move's header. Without that, each may stand for a record that was never written or hide one that was. Check them against your own copy of the log",
+			v.warn("%d retention stub(s) are not proven to be retention's: %s. A stub needs a head the witness stored before %s (the cutoff for a retention of %s) on it or on a record after it with only whole records between, or a later stub of the same pinned move. And a witnessed head must name the whole record right before it: for a record inside a move whose pin proves it, the one right before that move's header, named within a day of the pin. Without that, each may stand for a record that was never written or hide one that was. Check them against your own copy of the log",
 				n, names, v.in.Now.Add(-v.in.Retention).UTC().Format(time.RFC3339), formatDays(v.in.Retention))
 		}
 		if m := v.rep.StubsAfterUnnamed; m > 0 {

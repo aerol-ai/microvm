@@ -1211,6 +1211,17 @@ cluster:
     # second) needs 4 CPUs on its servers: the Raft leader used 2 to 3 cores
     # at 900 to 1,200 creates a second (plans/kubernetes-v2-architecture.md,
     # "The cell-ceiling bench", F31).
+    # A trial's one server (orchestrator.controlOnly.trial) needs far less.
+    # Idle, it used 0.04 CPU (p95: 95 in 100 samples at or under it) and
+    # 19 MiB [measured on kind, arm64]:
+    #   requests: { cpu: 70m, memory: 256Mi }
+    #   limits: { cpu: "1", memory: 256Mi }
+    # Memory's request equals its limit, so the trial's only server is not
+    # the first pod evicted or killed when its machine runs short. That
+    # was an idle server only: watch the first trials' memory, and raise
+    # the request and the limit together. A new size reaches the server
+    # when its pod is made again. Give a paid size back when the trial
+    # becomes paid. See "A trial's size" in setup/runbooks/kubernetes.md.
     resources:
       requests: { cpu: "1", memory: 2Gi }
       limits: { cpu: "2", memory: 4Gi }

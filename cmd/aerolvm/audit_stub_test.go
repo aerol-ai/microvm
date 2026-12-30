@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -107,6 +108,8 @@ func TestAuditNodeInputReadsTheAnchorOfTheCutoff(t *testing.T) {
 	// would hide a silent node: it is skipped and passed on too.
 	future := auditwitness.NodePrefix("witness/", "node-a") + "day=9999-12-31/"
 	fake.Put("witness", future+"head.json", body)
+	future2 := auditwitness.NodePrefix("witness/", "node-a") + "day=2099-01-01/"
+	fake.Put("witness", future2+"head.json", body)
 	reader, err := auditwitness.NewReader(ctx, auditexport.S3Config{Bucket: "witness", Prefix: "witness/", Endpoint: fake.URL, Region: "us-east-1", PathStyle: true})
 	if err != nil {
 		t.Fatal(err)
@@ -127,8 +130,8 @@ func TestAuditNodeInputReadsTheAnchorOfTheCutoff(t *testing.T) {
 	if len(in.BadDayKeys) != 1 || in.BadDayKeys[0] != bad {
 		t.Fatalf("bad day keys %q, want %q", in.BadDayKeys, bad)
 	}
-	if len(in.FutureDayKeys) != 1 || in.FutureDayKeys[0] != future || in.NewestWitnessDay != "2026-12-20" {
-		t.Fatalf("future day keys %q (want %q), newest day %q", in.FutureDayKeys, future, in.NewestWitnessDay)
+	if !slices.Equal(in.FutureDayKeys, []string{future2, future}) || in.NewestWitnessDay != "2026-12-20" {
+		t.Fatalf("future day keys %q (want %q and %q), newest day %q", in.FutureDayKeys, future2, future, in.NewestWitnessDay)
 	}
 	// An anchor that cannot be read stops the check: the prior head and the
 	// window read fine, so only the anchor's read fails here.
@@ -136,6 +139,57 @@ func TestAuditNodeInputReadsTheAnchorOfTheCutoff(t *testing.T) {
 	fake.Put("witness", auditwitness.HeadKey("witness/", "node-a", want), body)
 	if _, _, err := auditNodeInput(ctx, reader, nil, export, opts, "node-a", now); err == nil {
 		t.Fatal("an anchor that names another node must stop the check")
+	}
+}
+
+// A node whose only witness folder is one after tomorrow has no newest
+// day, so it reads as silent, and the CLI must not paper over that. Its
+// heads are still read: honest ones link (PASS, with the silent warning),
+// and a forged one fails the check. Before #2703 none were read, and the
+// result was INCOMPLETE either way.
+func TestAuditVerifyOnlyAFutureFolder(t *testing.T) {
+	start := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Minute)
+	since := start.Add(6 * time.Hour)
+	future := auditwitness.NodePrefix("witness/", "node-a") + "day=9999-12-31/"
+	for _, tc := range []struct {
+		name   string
+		forged bool
+		code   int
+		want   auditlog.Result
+	}{
+		{name: "honest heads", code: 0, want: auditlog.ResultPass},
+		{name: "one forged head", forged: true, code: 1, want: auditlog.ResultFail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := auditFake(t)
+			n := newAuditNode("node-a", start, 270)
+			for _, b := range n.batches {
+				fake.Put("audit", b.key, batchBody(b.evs))
+			}
+			put := func(head string, at time.Time) {
+				fake.SetClock(func() time.Time { return at })
+				body, _ := json.Marshal(auditwitness.HeadRecord{NodeID: "node-a", HeadHex: head, Observed: at})
+				fake.Put("witness", future+"head.json", body)
+				fake.SetClock(nil)
+			}
+			for i := 9; i < len(n.evs); i += 10 {
+				put(n.evs[i].EventHash, n.evs[i].Time.Add(20*time.Second))
+				if tc.forged && i == 199 {
+					put(strings.Repeat("e", 64), n.evs[i].Time.Add(40*time.Second))
+				}
+			}
+			h := newHarness(t)
+			code := h.run(verifyArgs(fake, since, "--export", "s3://audit/audit", "--retention", "12h", "--json")...)
+			var rep auditReport
+			h.jsonOut(&rep)
+			if code != tc.code || rep.Result != tc.want || len(rep.Nodes) != 1 {
+				t.Fatalf("exit %d, result %s, want %d and %s:\n%s", code, rep.Result, tc.code, tc.want, h.stdout.String())
+			}
+			node := rep.Nodes[0]
+			if !node.Silent || node.HeadsInWindow == 0 || !strings.Contains(strings.Join(node.Warnings, "\n"), future+" names a day after tomorrow") {
+				t.Fatalf("silent %v, heads in the window %d; warnings %q", node.Silent, node.HeadsInWindow, node.Warnings)
+			}
+		})
 	}
 }
 

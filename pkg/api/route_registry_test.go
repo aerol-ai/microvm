@@ -282,6 +282,7 @@ var routePermissions = map[string]string{
 	"POST /v1/cluster/internal/egress-profiles/write":         "cluster.internal",
 	"POST /v1/cluster/internal/gateway-keys":                  "cluster.internal",
 	"POST /v1/cluster/internal/action-log/confirm":            "cluster.internal",
+	"POST /v1/cluster/internal/action-log/match":              "cluster.internal",
 	"POST /v1/cluster/internal/signin/approve":                "cluster.internal",
 	"POST /v1/cluster/internal/team-quotas/read":              "cluster.internal",
 	"POST /v1/cluster/internal/team-quotas/write":             "cluster.internal",

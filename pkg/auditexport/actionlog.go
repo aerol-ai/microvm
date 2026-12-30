@@ -175,6 +175,59 @@ func actionLogObjectHash(body []byte) (string, error) {
 	return head.Hash, nil
 }
 
+// actionLogHashOf is the hash of an object a backend read back.
+func actionLogHashOf(body []byte, found bool, err error) (string, bool, error) {
+	if err != nil || !found {
+		return "", false, err
+	}
+	hash, err := actionLogObjectHash(body)
+	return hash, err == nil, err
+}
+
+// ActionLogCallReader reads back the admin call of the event a stream
+// holds at seq: the S3 and file backends can; a webhook, a bus and stdout
+// cannot. A gateway whose cursor jumped past events another gateway
+// exported reads their calls with it (internal/actionlogexport), so its
+// index of the cell's calls has no hole. ok is false when the stream
+// holds no event at seq, or a gap marker.
+type ActionLogCallReader interface {
+	ActionLogCall(ctx context.Context, cell string, seq uint64) (call ActionLogEventCall, ok bool, err error)
+}
+
+// ActionLogEventCall is the admin call an exported event names: its id
+// ("" for a system change) and its route, the kind of call it was.
+type ActionLogEventCall struct {
+	ID, Route string
+}
+
+// actionLogCallOf is the call of an object a backend read back. The
+// object is internal/actionlogexport's: the event sits under "event".
+func actionLogCallOf(body []byte, found bool, err error) (ActionLogEventCall, bool, error) {
+	if err != nil || !found {
+		return ActionLogEventCall{}, false, err
+	}
+	var obj struct {
+		Event struct {
+			Phase     string `json:"phase"`
+			Action    string `json:"action"`
+			ActorKind string `json:"actor_kind"`
+			CallID    string `json:"call_id"`
+			Route     string `json:"route"`
+		} `json:"event"`
+	}
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return ActionLogEventCall{}, false, fmt.Errorf("audit export: the action-log object is not JSON: %w", err)
+	}
+	// A gap marker stands for events nobody holds, and the stub a gateway
+	// writes for an event it refused stands for one whose call is not
+	// known; an object with no phase is not one this stream wrote.
+	stub := obj.Event.Action == "action_log.refused" && obj.Event.ActorKind == "gateway"
+	if obj.Event.Phase == "" || obj.Event.Phase == "gap" || stub {
+		return ActionLogEventCall{}, false, nil
+	}
+	return ActionLogEventCall{ID: obj.Event.CallID, Route: obj.Event.Route}, true, nil
+}
+
 // actionLogCompare is the outcome of finding body under obj's key.
 func actionLogCompare(obj ActionLogObject, body []byte) (ActionLogPut, error) {
 	hash, err := actionLogObjectHash(body)
@@ -289,16 +342,21 @@ func (b *s3Backend) PutActionLog(ctx context.Context, obj ActionLogObject) (Acti
 
 // ActionLogHash reads the event the bucket holds at seq.
 func (b *s3Backend) ActionLogHash(ctx context.Context, cell string, seq uint64) (string, bool, error) {
+	return actionLogHashOf(b.actionLogBody(ctx, cell, seq))
+}
+
+// ActionLogCall reads the call of the event the bucket holds at seq.
+func (b *s3Backend) ActionLogCall(ctx context.Context, cell string, seq uint64) (ActionLogEventCall, bool, error) {
+	return actionLogCallOf(b.actionLogBody(ctx, cell, seq))
+}
+
+// actionLogBody reads the object the bucket holds at seq.
+func (b *s3Backend) actionLogBody(ctx context.Context, cell string, seq uint64) ([]byte, bool, error) {
 	get, ok := b.api.(s3GetObjectAPI)
 	if !ok {
-		return "", false, fmt.Errorf("%w: this S3 client cannot read the action-log stream back", ErrNotImplemented)
+		return nil, false, fmt.Errorf("%w: this S3 client cannot read the action-log stream back", ErrNotImplemented)
 	}
-	body, found, err := b.s3ReadActionLog(ctx, get, ActionLogKey(b.prefix, cell, seq))
-	if err != nil || !found {
-		return "", false, err
-	}
-	hash, err := actionLogObjectHash(body)
-	return hash, err == nil, err
+	return b.s3ReadActionLog(ctx, get, ActionLogKey(b.prefix, cell, seq))
 }
 
 // actionLogPath is the file backend's object path: the stream sits in the
@@ -379,18 +437,27 @@ func (b *fileBackend) linkActionLog(tmp, final string, obj ActionLogObject) (Act
 
 // ActionLogHash reads the event the directory holds at seq.
 func (b *fileBackend) ActionLogHash(_ context.Context, cell string, seq uint64) (string, bool, error) {
+	return actionLogHashOf(b.actionLogBody(cell, seq))
+}
+
+// ActionLogCall reads the call of the event the directory holds at seq.
+func (b *fileBackend) ActionLogCall(_ context.Context, cell string, seq uint64) (ActionLogEventCall, bool, error) {
+	return actionLogCallOf(b.actionLogBody(cell, seq))
+}
+
+// actionLogBody reads the object the directory holds at seq.
+func (b *fileBackend) actionLogBody(cell string, seq uint64) ([]byte, bool, error) {
 	if b.path == "-" {
-		return "", false, fmt.Errorf("%w: stdout cannot read the action-log stream back", ErrNotImplemented)
+		return nil, false, fmt.Errorf("%w: stdout cannot read the action-log stream back", ErrNotImplemented)
 	}
 	body, err := os.ReadFile(b.actionLogPath(ActionLogKey("", cell, seq)))
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", false, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return "", false, err
+		return nil, false, err
 	}
-	hash, err := actionLogObjectHash(body)
-	return hash, err == nil, err
+	return body, true, nil
 }
 
 // PutActionLog posts the event as one NDJSON line. Its number-and-hash

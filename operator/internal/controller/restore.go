@@ -92,8 +92,8 @@ var restoreRefusals = map[string]restoreHelp{
 	restorewire.NodeID:          {"the backup is not of this cell's server 0. Use server 0's backup, in an AerolCluster with the old cell's name", runbookBootstrap},
 	restorewire.NotAServer:      {"the backup is of a gateway or a worker, which hold no Raft log. Use server 0's backup", runbookBootstrap},
 	restorewire.BackupTooNew:    {"a newer release took the backup. Set spec.version to that release or a later one", runbookBootstrap},
-	restorewire.NoNodeTLS:       {"the backup holds no node certificate, which an external-CA cell needs. Take the backup with `sandboxd backup --with-node-tls`", runbookBootstrap},
-	restorewire.NodeTLSMismatch: {"restoreFrom.nodeCertSecret is not the certificate and key in the backup's node-tls/. Make that Secret from this backup", runbookBootstrap},
+	restorewire.NoNodeTLS:       {"the backup holds no node certificate, and restoreFrom.nodeCertSecret gave the restore none to check. Make that Secret with ca.crt, tls.crt and tls.key", runbookBootstrap},
+	restorewire.NodeTLSMismatch: {"restoreFrom.nodeCertSecret is not the certificate and key in the backup's node-tls/ or, for a backup with none (a scheduled backup), not server 0's certificate from the cell's CA on its key. Make that Secret from this backup, or from server 0's certificate Secret in the old cell", runbookBootstrap},
 	restorewire.Layout:          {"the backup's node kept its database or Raft folder where a server pod does not: a machine cell's backup. Restore it on a machine", runbookBootstrap},
 	restorewire.WALDirUnusable:  {"server 0's Raft log volume is not where the restore pod looks for it", runbookLogVolume},
 	restorewire.WALDirNotEmpty:  {"server 0's Raft log volume holds files this restore did not write. Delete the AerolCluster and server 0's claims, then make it again", runbookLogVolume},
@@ -435,7 +435,8 @@ func (r *NodeReconciler) restoreCAHolds(ctx context.Context, c *v1.AerolCluster,
 // restoreFrom.nodeCertSecret. That Secret's CA must be the cell's
 // (restoreFrom.clusterID), and its certificate server 0's, signed by that
 // CA, on its key. A Secret not made yet is waited for. The restore command
-// then checks the same files against the backup's own (NodeTLSMismatch).
+// then checks the same files against the backup's own, or, for a backup
+// with none (a scheduled one), the same way on their own (NodeTLSMismatch).
 // No key byte reaches a message.
 func (r *ClusterReconciler) checkRestoreInputs(ctx context.Context, c *v1.AerolCluster) (reason, why string, err error) {
 	rf := c.Spec.Servers.RestoreFrom

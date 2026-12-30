@@ -138,6 +138,16 @@ A file that names another number is ignored and logged.
   not move.
 - **The gateway's log.** "action-log export: pass failed" says what
   failed. It is logged once for each new error, not on every pass.
+- **Each node's record of the cell's commands** (on every worker and
+  gateway). `aerolvm_action_log_commands_recorded_total` counts the
+  commands the cell sent the node. `aerolvm_action_log_commands_pending`
+  is how many wait to be checked. It stays small: a command is checked 5
+  minutes after it came, so `aerolvm_action_log_commands_oldest_pending_seconds`
+  stays under a few minutes. `aerolvm_action_log_commands_unlogged_total`
+  stays at 0, and `aerolvm_action_log_commands_unverified_total` rarely
+  moves.
+- **Each gateway's index of calls.**
+  `aerolvm_action_log_index_jump_restarts_total` does not move.
 
 ## Outbox filling (`SandboxdActionLogOutboxFilling`)
 
@@ -299,6 +309,213 @@ export: pass failed" or "holding the confirm":
 
 Other gateways may still export. When none does, `SandboxdActionLogOutboxFilling`
 fires.
+
+## Command unlogged (`SandboxdActionLogCommandUnlogged`)
+
+**What it means.** The cell made one of your nodes run a command, and
+Aerol's action log does not show it. The cell sends a worker or gateway
+four kinds of command: an evacuate's moves, an upgrade's step and
+pre-step, and a restore-hold keep or delete. Each one names the admin
+call it belongs to, by its call id.
+
+Each node keeps its own record of every command the cell's servers sent
+it. Five minutes later it asks a gateway: does an event in the log carry
+this call id, from a call that makes this kind of command? A gateway
+knows the call id and the route of each event it exported. The calls
+that make each command:
+
+| Command | Made by |
+| --- | --- |
+| upgrade step | start, stop, resume, roll back or finish a rollout |
+| move | evacuate the node |
+| upgrade pre-step | the node's upgrade-prepare call |
+| restore-hold | keep or delete an unplaced sandbox |
+
+So a call id copied from some other logged call does not pass.
+
+**The call's time.** A call id also holds the time the call began. The
+edge writes it when the admin call comes in (`call_` and 12 hex digits
+of Unix milliseconds, then 24 random hex digits). Ids made before
+cluster version 55 have no time. A node uses the time two ways: it
+checks the time is sane, and it asks a gateway for events from 2
+minutes before that time.
+
+**When it fires.** The node's log line has a `why` field. It is one of:
+
+| `why` | What the node saw |
+| --- | --- |
+| a gateway that read every event from before the call to after the command found none for it | A gateway's index reaches back to 2 minutes before the call began, and the gateway read the cell to 2 minutes after the command came. No event carries the call id. For an id with no time, the index must reach back an hour before the command. |
+| the call is logged, but as a call that makes no such command | An event has the call id, from another kind of call. The line names `event_route`. |
+| the command named no call, though every server sends one | No call id, while every server of the cell sends one (the `CommandCallsStamped` gate). A server says "no call" on such a command, so the node knows even while it still sees an older server. |
+| the call names no start time, though every server makes timed calls | A command whose call id has no time, while every server makes timed ids (the `CommandCallsTimed` gate). |
+| the call began after the command came | The id's time is more than 2 minutes after the node got the command. |
+| the call began more than an hour before a command its request sends at once | A move, an upgrade pre-step or a restore-hold command whose id's time is more than an hour before the command. The admin call sends these while it runs: an evacuate's moves end within its 5 minutes. |
+| the call began longer before the rollout step than any rollout runs on its own | An upgrade step whose id's time is more than 30 days before the command. No rollout runs that long on its own. |
+| every gateway lost the call from its index after it began, though one indexed the cell before it | Every gateway said "uncovered" (see below), and the oldest index started before the call. So a gateway held the call's event once, and every gateway lost it since. |
+
+A node takes the call id only from a command sent with a server's
+certificate. A command from any other node counts as one with no call
+id.
+
+The cell writes the log itself, so a changed cell could leave an event
+out. This check is how you find out.
+
+**What to do.**
+
+1. Treat it as a security incident until you know why. The cell did
+   something on your node that it did not log.
+2. The node's log line "its action log does not show" has the route, the
+   path, the call id, the time the node got the command and `why`.
+3. Look for the call id in the export (`event.call_id`). If the node's
+   log line also names `event_route`, an event has the call id but comes
+   from a call that does not make this command: treat that as a forged
+   call id. If an event of the right kind has it, the gateway missed it:
+   report it to Aerol as a bug. If no event has it, ask Aerol what the
+   command was and who sent it.
+4. Check `SandboxdActionLogGap` and `SandboxdActionLogIndexRestarted`. A
+   gap, or an index that started again on every gateway, can hide the
+   event.
+
+**False alarms to know.**
+
+- A rollout started before every server sent calls has no call id. A
+  rollout started before every server made timed ids has an id with no
+  time. If nobody paused, resumed or rolled it back since, each of its
+  upgrade steps fires this alert. Pause and resume the rollout: from
+  then on its steps carry the resume's call id, with its time.
+- A rollout left to run more than 30 days with nobody pausing or
+  resuming it fires on each step after that. Pause and resume it.
+- While the last server of the cell upgrades to version 55, an admin
+  call that began on it just before can still send a command (a move)
+  with an id that has no time. That command fires once. Check the
+  call id in the export: an event of the right kind with it means no
+  harm.
+
+**What the check needs.** At least one gateway with an audit export. With
+none, no gateway can answer, and a command waits
+(`SandboxdActionLogCommandCheckStuck` after 2 hours). After 30 days it
+counts as unverified, not as unlogged. With an S3 or file export, a
+gateway reads back the events another gateway exported first. With a
+webhook or a bus it cannot, so its index starts again more often
+(`SandboxdActionLogIndexRestarted`).
+
+**What a gateway answers.** A node asks one gateway at a time, and asks
+the next one only about what is still open:
+
+- **found**: an event of the right kind has the call id. Matched.
+- **missing**: the gateway's index covers the call and the command, and
+  no event has the call id. Unlogged: this alert.
+- **uncovered**: the gateway read the cell past the command, but its
+  index does not reach back to the call. It started later (its first
+  pass, a new cell, or the 40-day prune), or it started again after a
+  hole. The node asks the next gateway.
+- **unknown**: the gateway has not read the cell to 2 minutes after the
+  command yet. The node asks again 30 seconds later.
+
+When every gateway says "uncovered", the command is unverified
+(`SandboxdActionLogCommandUnverified`), unless the oldest index started
+before the call. Then it is unlogged: see the last row of the table.
+
+If a gateway could not be reached, or failed, the node does not decide
+from the others' answers. A gateway it could not ask may hold the call.
+Every command that no gateway found or called missing waits, as
+"unknown", and the node asks again on its next pass. A gateway that
+stays broken shows as `SandboxdActionLogCommandCheckStuck`. A gateway
+with no index yet (it answers 503) or with an older build (404) is
+passed over: it cannot hold the call.
+
+A gateway's index keeps 40 days. A rollout step's call can be up to 30
+days old, so a gateway whose index is older than that call can always
+check it. The known limit: when every gateway is newer than the call
+(all were added, or all lost their index, after the rollout's last
+pause, resume or start), they all say "uncovered". A made-up call there
+is only unverified, a warning, not this alert.
+
+## Command unverified (`SandboxdActionLogCommandUnverified`)
+
+**What it means.** The cell made one of your nodes run a command, and
+nothing could check it against the action log. A warning: the cell may
+have done nothing wrong, but the check did not happen. It is one of:
+
+- every gateway that answered said "uncovered": the call began before
+  any gateway's index starts;
+- no gateway answered for 30 days;
+- the command had no call id, and not every server of the cell sends
+  one yet (during the upgrade of the cell's servers).
+
+**What to check.**
+
+1. The node's log line "nothing can check a command" has the route, the
+   path, the call id and the time.
+2. Look for the call id in the export (`event.call_id`) yourself. The
+   export keeps events longer than a gateway's index.
+3. Did the gateways' indexes start again (`SandboxdActionLogIndexRestarted`)?
+   Was a gateway pod replaced on `emptyDir` storage? Each starts that
+   gateway's index again.
+4. During an upgrade of the cell's servers, a few of these are expected.
+   They stop once every server sends calls.
+
+## Command check stuck (`SandboxdActionLogCommandCheckStuck`)
+
+**What it means.** A node has a command from the cell that it has not
+checked for 2 hours (`aerolvm_action_log_commands_oldest_pending_seconds`).
+It checks a command 5 minutes after it came, so the gateways have not
+answered for it all that time. After 30 days the command counts as
+unverified.
+
+**What to check.**
+
+1. Does any gateway run an audit export? With none, no gateway answers.
+2. Does a gateway fire `SandboxdActionLogExportStalled`? A gateway that
+   is not caught up with the cell answers "unknown".
+3. Can the node reach a gateway? Its log line "action-log match: check
+   failed" says what failed
+   (`aerolvm_action_log_command_check_failures_total`).
+
+When a gateway catches up, the node checks the waiting commands, and the
+alert clears.
+
+## Command not recorded (`SandboxdActionLogCommandNotRecorded`)
+
+**What it means.** A node ran a command from the cell, but could not
+write its record. That command is never checked. It is one of:
+
+- the node's store failed (`aerolvm_action_log_command_record_failures_total`);
+- the node already holds 100,000 records
+  (`aerolvm_action_log_command_records_dropped_total`). A record stays
+  at least 30 days after it is checked, so this needs far more commands
+  than any rollout or evacuate sends, or records that are never checked.
+
+**What to check.**
+
+1. The node's log line "the cell's command is not recorded" says which,
+   with the route and the call id.
+2. For a store failure: the node's disk and its other store errors.
+3. For a full store: does `SandboxdActionLogCommandCheckStuck` fire? If
+   no gateway answers, records pile up. If many commands came, find out
+   from the cell's operator why.
+
+## Index restarted (`SandboxdActionLogIndexRestarted`)
+
+**What it means.** A gateway keeps an index of the call ids in the
+events it exports. Another gateway confirmed events this one never
+pulled, and this one could not read them back from the export. So its
+index started again from there (`aerolvm_action_log_index_jump_restarts_total`).
+Commands whose calls were in those events are checked by the other
+gateways only. When every gateway lost a call, the node pages
+(`SandboxdActionLogCommandUnlogged`); when only some did, it does not.
+
+**What to check.**
+
+1. The gateway's log line "the index starts again" has `why`: the
+   export cannot read calls back (a webhook or a bus), the jump is
+   longer than a gateway reads back, a read failed, or the export holds
+   no event for a number another gateway confirmed.
+2. For a failed read: the credentials and the bucket policy
+   (`s3:GetObject` on `<prefix>/action-log/*`).
+3. For an event the export does not hold: check the export for the
+   numbers in the log line. Another gateway confirmed them, so it
+   should have written them.
 
 ## Export cursor lost (`SandboxdActionLogExportCursorLost`)
 
