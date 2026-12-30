@@ -747,6 +747,10 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 					"acmeDNS": map[string]any{"host": tc.env["ACME_DNS_HOST"], "loginSecret": loginSecret[1]}},
 				"cluster": map[string]any{"gateways": map[string]any{"service": map[string]any{
 					"type": "LoadBalancer",
+					// The load balancer sends traffic straight to the
+					// gateway pods (ip targets), so the Service needs no
+					// NodePort on every machine (#2684).
+					"allocateLoadBalancerNodePorts": false,
 					"annotations": map[string]any{
 						"service.beta.kubernetes.io/aws-load-balancer-type":                    "external",
 						"service.beta.kubernetes.io/aws-load-balancer-nlb-target-type":         "ip",

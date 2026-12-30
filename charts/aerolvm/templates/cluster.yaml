@@ -460,6 +460,14 @@ spec:
       annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- /* Only when set: unset keeps the Kubernetes default (#2684). */}}
+      {{- $nodePorts := .Values.cluster.gateways.service.allocateLoadBalancerNodePorts }}
+      {{- if not (kindIs "invalid" $nodePorts) }}
+      {{- if not (kindIs "bool" $nodePorts) }}
+      {{- fail "cluster.gateways.service.allocateLoadBalancerNodePorts must be true or false" }}
+      {{- end }}
+      allocateLoadBalancerNodePorts: {{ $nodePorts }}
+      {{- end }}
     {{- with .Values.cluster.gateways.gatewayRef }}
     gatewayRef:
       {{- toYaml . | nindent 6 }}

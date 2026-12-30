@@ -1246,6 +1246,14 @@ cluster:
     service:
       type: LoadBalancer
       annotations: {}
+      # false: the load balancer Service gets no NodePort for 443 and 2220
+      # on every machine. Use it when the load balancer sends traffic
+      # straight to the gateway pods, as the AWS Load Balancer
+      # Controller's ip targets do. Kubernetes still keeps one health
+      # check NodePort, since the Service keeps its client addresses
+      # (externalTrafficPolicy: Local). Unset keeps the Kubernetes
+      # default (true). Only a LoadBalancer Service uses it.
+      # allocateLoadBalancerNodePorts: false
     # Put the gateways behind your own Gateway API Gateway instead of a
     # load balancer (§7.1): { name: bank-gateway, namespace: gateways }.
     # The chart writes an HTTPRoute for the API host, a TLSRoute in

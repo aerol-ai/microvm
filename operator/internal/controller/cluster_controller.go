@@ -845,10 +845,17 @@ func (r *ClusterReconciler) ensureEdgeServices(ctx context.Context, c *v1.AerolC
 			typ = corev1.ServiceTypeLoadBalancer
 		}
 		gw.Spec.Type = typ
+		// The API server refuses allocateLoadBalancerNodePorts on any
+		// other type, so it goes with the LoadBalancer only, and unset
+		// goes back to the Kubernetes default. With it false, this update
+		// (which sets the ports anew) also frees the NodePorts a Service
+		// already had (#2684).
+		gw.Spec.AllocateLoadBalancerNodePorts = nil
 		if typ == corev1.ServiceTypeLoadBalancer {
 			// Clients' addresses reach the gateways, and no hop through
 			// another machine sits in the way (§7.1).
 			gw.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
+			gw.Spec.AllocateLoadBalancerNodePorts = c.Spec.Gateways.Service.AllocateLoadBalancerNodePorts
 		}
 		gw.Spec.Selector = map[string]string{LabelCluster: c.Name, LabelComponent: v1.RoleGateway}
 		// With the edge, the gateways' Caddy serves the API and the
