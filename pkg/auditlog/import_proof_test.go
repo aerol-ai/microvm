@@ -67,7 +67,8 @@ func TestVerifyPinnedMoveProbes(t *testing.T) {
 				return append(whole, s1, s2)
 			},
 			// The pin proves the first stub: the second, of the same move,
-			// settled it. The last needs a head after it, and no head the
+			// settled it, and a head names r-249, right before the move's
+			// header. The last needs a head after it, and no head the
 			// witness stored before the cutoff comes after it.
 			unproven: []string{"m-att-1 at place 254"},
 		},
@@ -121,6 +122,13 @@ func stubbedMove(now time.Time, cut ...int) (chain []Event, handoff Event, old, 
 // header's record count and the sandbox, and no frame before it used the
 // same pin (#2682 review fixes 2 to 4). Even then the move's last stub needs
 // a head after it (fix 1).
+// headOn is a head on ev, a move's handoff, stored at at. Heads go in
+// witness order, which is chain order, so at must fall between the heads
+// before and after it.
+func headOn(ev Event, at time.Time) WitnessedHead {
+	return WitnessedHead{HeadHex: ev.EventHash, At: at, Ref: "a head on " + ev.EventID}
+}
+
 func TestVerifyPinProvesOnlyItsOwnMove(t *testing.T) {
 	now := t0.Add(48 * time.Hour)
 	chain, handoff, old, fresh := stubbedMove(now, 2, 3)
@@ -163,7 +171,8 @@ func TestVerifyPinProvesOnlyItsOwnMove(t *testing.T) {
 		{name: "no head after the last stub", pins: pinned().noted(handoff, "node-b", 4), heads: []WitnessedHead{fresh},
 			unproven: []string{"a-att-1 at place 4"}, proves: true},
 		{name: "the move twice", chain: twice, pins: pinned().noted(handoff, "node-b", 4),
-			heads:    []WitnessedHead{old, {HeadHex: twice[len(twice)-1].EventHash, At: now.Add(-time.Minute), Ref: "fresh head"}},
+			heads: []WitnessedHead{old, headOn(twice[10], old.At.Add(time.Minute)),
+				{HeadHex: twice[len(twice)-1].EventHash, At: now.Add(-time.Minute), Ref: "fresh head"}},
 			unproven: []string{"a-att-0 at place 12", "a-att-1 at place 13"}, proves: true, warn: "imported by more than one frame"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -173,6 +182,11 @@ func TestVerifyPinProvesOnlyItsOwnMove(t *testing.T) {
 			if tc.heads == nil {
 				tc.heads = []WitnessedHead{old, fresh}
 			}
+			// A head on the move's handoff names the record right before its
+			// first stub, so only the pin's rules decide (a move with no such
+			// head: TestVerifyRecordBeforeAStubInAPinnedMove). It names no
+			// record after a stub, so it proves none.
+			tc.heads = append([]WitnessedHead{headOn(tc.chain[1], tc.chain[1].Time.Add(time.Second))}, tc.heads...)
 			rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: now.Add(-41 * 24 * time.Hour), Now: now, MaxLag: time.Hour,
 				Local: bytes.NewReader(ndjson(tc.chain)), Heads: tc.heads, Pins: tc.pins, Retention: 30 * 24 * time.Hour})
 			if err != nil {
@@ -268,13 +282,23 @@ func TestVerifyNestedMovesMixPins(t *testing.T) {
 		// stub may not be newer than a whole record of its move). A stub of
 		// the inner move ends b-0's wait, so only a frame holding both, the
 		// outer move, can excuse it.
-		{"b-0 cut too, only the outer move pinned", withB, pin(false, true, "node-b"), true, false, nil},
-		{"b-0 cut too, only the inner move pinned", withB, pin(true, false, "node-b"), false, true, []string{"b-0"}},
+		{"b-0 cut too, only the outer move pinned", withB, pin(false, true, "node-b"), true, false, []string{"a-att-0"}},
+		{"b-0 cut too, only the inner move pinned", withB, pin(true, false, "node-b"), false, true, []string{"b-0", "a-att-0"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chain, old, fresh := build(tc.cut...)
+			// A head on node-b's handoff (chain[2]) names the record right
+			// before b-0. One on node-a's handoff (chain[5]) would name the
+			// record right before a-att-0, but when b-0 is cut it would prove
+			// b-0 too: only whole records lie between. So with b-0 cut there
+			// is none, and a-att-0 follows a record no head names.
+			heads := []WitnessedHead{headOn(chain[2], start.Add(2*time.Hour+time.Second))}
+			if !slices.Contains(tc.cut, 2) {
+				heads = append(heads, headOn(chain[5], start.Add(2*time.Hour+2*time.Second)))
+			}
+			heads = append(heads, old, fresh)
 			rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-c", Since: start.Add(-24 * time.Hour), Now: now, MaxLag: time.Hour,
-				Local: bytes.NewReader(ndjson(chain)), Heads: []WitnessedHead{old, fresh}, Pins: tc.pins, Retention: 30 * 24 * time.Hour})
+				Local: bytes.NewReader(ndjson(chain)), Heads: heads, Pins: tc.pins, Retention: 30 * 24 * time.Hour})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -290,6 +314,146 @@ func TestVerifyNestedMovesMixPins(t *testing.T) {
 				rep.Imports[0].ProvesStubs != tc.outer || rep.Imports[1].ProvesStubs != tc.inner {
 				t.Fatalf("result %s with unproven stubs %+v, imports %+v; problems %q warnings %q",
 					rep.Result, rep.UnprovenStubList, rep.Imports, rep.Problems, rep.Warnings)
+			}
+		})
+	}
+}
+
+// TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader: a move's oldest
+// carried record, cut to a stub, follows the move's handoff, which no head
+// names: the move writes its header, handoff and records in one batch. When
+// the move's pin proves its stubs, the record right before the header must
+// be named instead: the pin fixes the header and handoff between. Node-b's
+// chain: own-0 and own-1 (a head names own-1), node-a's move with its two
+// oldest records cut, then b-0 to b-2 under a head the witness stored long
+// before the cutoff.
+func TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader(t *testing.T) {
+	now := t0.Add(48 * time.Hour)
+	start := now.Add(-40 * 24 * time.Hour)
+	var times []time.Time
+	for s := 1; s <= 4; s++ {
+		times = append(times, start.Add(time.Duration(s)*time.Second))
+	}
+	carried, handoff := carryAt("node-a", "node-b", GenesisPrevHash, times, "a", start.Add(time.Hour), 30)
+	type shape struct {
+		one    bool // only the move's oldest record is cut: its stub is also its last
+		forged bool // forged records between own-1 and the move's header
+		twice  bool // a copy of the move after b-2, which a head names
+		later  bool // after b-2, e-0 and a stub of e-1 with no head on e-0
+		noX    bool // no head names own-1
+	}
+	build := func(s shape) (chain []Event, heads []WitnessedHead) {
+		move := frameFor("node-b", "node-a", handoff, carried)
+		move[2] = stubAt(move[2], move[2].Time)
+		if !s.one {
+			move[3] = stubAt(move[3], move[3].Time)
+		}
+		evs := chainFrom(GenesisPrevHash, 2, start.Add(30*time.Minute), time.Minute, "own")
+		if s.forged {
+			evs = append(evs, chainFrom(GenesisPrevHash, 2, start.Add(40*time.Minute), time.Minute, "forged")...)
+		}
+		evs = append(evs, move...)
+		evs = append(evs, chainFrom(GenesisPrevHash, 3, start.Add(2*time.Hour), time.Minute, "b")...)
+		heads = append(heads, WitnessedHead{HeadHex: "b", At: start.Add(3 * time.Hour), Ref: "old head"})
+		oldAt := len(evs) - 1
+		var oldAt2 int
+		switch {
+		case s.twice:
+			evs = append(evs, move...)
+			evs = append(evs, chainFrom(GenesisPrevHash, 2, start.Add(5*time.Hour), time.Minute, "d")...)
+			oldAt2 = len(evs) - 1
+			heads = append(heads, WitnessedHead{At: start.Add(6 * time.Hour), Ref: "old head 2"})
+		case s.later:
+			e := chainFrom(GenesisPrevHash, 3, start.Add(4*time.Hour), time.Minute, "e")
+			e[1] = stubAt(e[1], e[1].Time)
+			evs = append(evs, e...)
+		}
+		evs = append(evs, chainFrom(GenesisPrevHash, 1, now.Add(-2*time.Minute), time.Minute, "c")...)
+		chain = relink(GenesisPrevHash, evs)
+		heads[0].HeadHex = chain[oldAt].EventHash
+		if s.twice {
+			heads[1].HeadHex = chain[oldAt2].EventHash
+		}
+		if !s.noX {
+			heads = append([]WitnessedHead{headOn(chain[1], chain[1].Time.Add(20*time.Second))}, heads...)
+		}
+		heads = append(heads, WitnessedHead{HeadHex: chain[len(chain)-1].EventHash, At: now.Add(-time.Minute), Ref: "fresh head"})
+		return chain, heads
+	}
+	pinned := func() PinLookup {
+		return (&fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: handoff.Time.Add(time.Second)}}}).noted(handoff, "node-b", 4)
+	}
+	for _, tc := range []struct {
+		name     string
+		shape    shape
+		pins     PinLookup
+		cap      int
+		unproven []int64 // places
+		marked   []int64 // places Unchecked
+		clean    []int64 // places not Unchecked
+		warn     string
+	}{
+		{name: "an honest move, pinned", pins: pinned(), clean: []int64{1, 2, 3, 4, 5}},
+		{name: "an honest move, not pinned", pins: &fakePins{}, unproven: []int64{5}, marked: []int64{3, 4}, clean: []int64{1, 2, 5}},
+		// The move's one stub is its oldest and its last: the head on b-2
+		// proves its hash, and the pin the record before it.
+		{name: "one stub, pinned", shape: shape{one: true}, pins: pinned(), clean: []int64{3, 4}},
+		{name: "one stub, not pinned", shape: shape{one: true}, pins: &fakePins{}, unproven: []int64{5}, marked: []int64{3, 4}},
+		{name: "no head names the record before the header", shape: shape{noX: true}, pins: pinned(),
+			unproven: []int64{5}, marked: []int64{1, 2, 3, 4}},
+		// Whoever writes the export puts forged records, then a copy of a
+		// pinned move's header and handoff, in front of its first stub.
+		{name: "forged records and a copied header and handoff in front", shape: shape{forged: true}, pins: pinned(),
+			unproven: []int64{7}, marked: []int64{3, 4, 5, 6}, clean: []int64{1, 2}},
+		// One pin proves one move: the copy's oldest stub follows its
+		// handoff, and its pin was used.
+		{name: "two moves, one pin", shape: shape{twice: true}, pins: pinned(),
+			unproven: []int64{14}, marked: []int64{12, 13}, clean: []int64{3, 4, 11}, warn: "imported by more than one frame"},
+		// The stub of e-1 follows e-0, which no head names: the records
+		// back to a-att-2 that no head vouches for are marked, not the
+		// pinned move's header and handoff.
+		{name: "a stub after an unnamed record, later", shape: shape{later: true}, pins: pinned(),
+			unproven: []int64{13}, marked: []int64{12}, clean: []int64{3, 4, 11}},
+		// Past the cap the move's range is widened to e-0: it is no longer
+		// the move's alone, so the pin no longer drops it.
+		{name: "a stub after an unnamed record, later, capped", shape: shape{later: true}, pins: pinned(), cap: 1,
+			unproven: []int64{13}, marked: []int64{3, 4, 12}, clean: []int64{1, 2, 11}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.cap > 0 {
+				defer func(n int) { maxUncheckedRanges = n }(maxUncheckedRanges)
+				maxUncheckedRanges = tc.cap
+			}
+			chain, heads := build(tc.shape)
+			rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: start.Add(-24 * time.Hour), Now: now, MaxLag: time.Hour,
+				Local: bytes.NewReader(ndjson(chain)), Heads: heads, Pins: tc.pins, Retention: 30 * 24 * time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []int64
+			for _, st := range rep.UnprovenStubList {
+				got = append(got, st.Place)
+			}
+			want := ResultPass
+			if len(tc.unproven) > 0 {
+				want = ResultIncomplete
+			}
+			if rep.Result != want || !slices.Equal(got, tc.unproven) || rep.StubsAfterUnnamed != int64(len(tc.unproven)) {
+				t.Fatalf("result %s with unproven stubs at %v (%d after an unnamed record), want %s with %v; imports %+v; problems %q warnings %q",
+					rep.Result, got, rep.StubsAfterUnnamed, want, tc.unproven, rep.Imports, rep.Problems, rep.Warnings)
+			}
+			for _, place := range tc.marked {
+				if !rep.Unchecked(place) {
+					t.Errorf("place %d is not marked unchecked", place)
+				}
+			}
+			for _, place := range tc.clean {
+				if rep.Unchecked(place) {
+					t.Errorf("place %d is marked unchecked", place)
+				}
+			}
+			if tc.warn != "" && !strings.Contains(strings.Join(rep.Warnings, "\n"), tc.warn) {
+				t.Errorf("no warning says %q: %q", tc.warn, rep.Warnings)
 			}
 		})
 	}

@@ -657,6 +657,19 @@ against the witness:
 - **The anchor proves it.** The anchor is each node's newest head key on or
   before the day that ends an hour before the cutoff. It counts only if the
   witness stored it within that day, plus one hour.
+- **And a head names the record right before it.** When a whole record
+  comes right before the stub, a witnessed head (of any age) must name that
+  record. A head that names the stub itself does not count. A pin does
+  not name a record either: it fixes a move's content, not its links. One
+  case differs. A move's oldest stub follows the move's handoff, and no
+  head names that, because the move is written in one batch. When the
+  move's pin proves it (see the next bullet), a head must name the record
+  right before the move's header instead. The pin fixes the header and
+  the handoff in between. Without such a head, the records before the stub, back to the last record a head
+  vouches for, could have been written in place of the real ones, and the
+  stub joins them back to the real chain. The report says
+  `follow a whole record no witnessed head names`, and
+  `aerolvm audit search --witness` marks those records `unchecked`.
 - **A pinned move proves what its stubs stood for, but not its last stub.**
   A move's list fixes what each carried record was, not its links. So a
   stub in a move counts when a later stub of the same move follows it, and
@@ -682,13 +695,12 @@ start at [witness mismatch](#witness-mismatch).
   releases can show INCOMPLETE for up to one retention period: stubs from the spill drain,
   from a clock that stepped back, or in a move (one not pinned, one pinned
   by a release that wrote no note, or one whose handoff was cut too).
-  Check them the same way. A server with an external witness now cuts a stub
+  A stub right behind a newer record is the usual case: the spill drain
+  cut it there, and no head names that newer record. Check them the same
+  way, against the customer's SIEM copy. A server with an external witness now cuts a stub
   only before its anchor, so with a correct clock it cuts none. If it cuts
   one, it logs `audit retention cut stubs with an external witness`: its
   clock ran ahead. Fix the clock (check NTP).
-- **Not checked yet.** A record right before a stub, when no head names
-  that record, could have been written in place of the real ones. A later
-  release checks this too.
 
 ### Retire a witness bucket
 
