@@ -78,6 +78,18 @@ worker.stateVolume on a PersistentVolume to keep them.
 {{- $enterprise := (.Values.enterprise | default dict).enabled -}}
 AerolVM is starting in {{ .Release.Namespace }} (cluster mode{{ if $enterprise }}, enterprise mode on{{ end }}). The operator builds
 the cluster: the first server, the other servers, then gateways and workers.
+{{- if and (ne (.Values.cluster.orchestrator.remote.apiURL | default "") "") (not .Values.cluster.gateways.service.type) }}
+
+A remote cell's gateways get a ClusterIP Service by default: until the cell
+has an edge they serve the API in plain HTTP, which must not face the
+internet. Reach them with kubectl port-forward, or set
+cluster.gateways.service.type to LoadBalancer or NodePort to publish them.
+{{- if .Release.IsUpgrade }}
+Up to chart 0.8.1 this default was LoadBalancer. If this cell's gateways had
+a load balancer you want to keep, set cluster.gateways.service.type:
+LoadBalancer and upgrade again.
+{{- end }}
+{{- end }}
 {{- if eq (include "aerolvm.installMode" .) "pod" }}
 
 Pod mode: each worker is sandboxd and its egress gateway, with no rights on

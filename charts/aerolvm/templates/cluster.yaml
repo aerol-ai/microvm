@@ -467,7 +467,9 @@ spec:
     resources:
       {{- toYaml .Values.cluster.gateways.resources | nindent 6 }}
     service:
-      type: {{ .Values.cluster.gateways.service.type }}
+      {{- /* Unset: ClusterIP on a remote cell, whose gateways serve plain
+      HTTP until it has an edge; a set type always wins. */}}
+      type: {{ .Values.cluster.gateways.service.type | default (ternary "ClusterIP" "LoadBalancer" $isRemote) }}
       {{- /* edge.records: externalDNS adds ExternalDNS's hostname annotation;
       one set in cluster.gateways.service.annotations wins. Behind the
       bank's Gateway, ExternalDNS reads the routes' hostnames instead. */}}

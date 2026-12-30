@@ -1276,7 +1276,12 @@ cluster:
       requests: { cpu: 500m, memory: 512Mi }
       limits: { cpu: "1", memory: 1Gi }
     service:
-      type: LoadBalancer
+      # Empty: LoadBalancer for a cell that runs its own orchestrator, and
+      # ClusterIP for a remote cell (cluster.orchestrator.remote): its
+      # gateways serve the API in plain HTTP until it has an edge, which
+      # must not face the internet. Set LoadBalancer or NodePort to publish
+      # them. Up to chart 0.8.1 a remote cell got LoadBalancer here too.
+      type: ""
       annotations: {}
       # false: the load balancer Service gets no NodePort for 443 and 2220
       # on every machine. Use it when the load balancer sends traffic
