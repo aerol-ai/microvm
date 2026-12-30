@@ -2225,6 +2225,39 @@ is not that.
    gateway pass writes it back, and
    [Gateway root changed](#gateway-root-changed) fires.
 
+### Identity issuer bucket heals
+
+`SandboxdIdentityIssuerBucketHeals`: a gateway of a remote cell found the
+cloud-identity issuer's documents in their S3 bucket changed or gone, and
+wrote them back, more than 3 times in an hour. The gateways keep the
+discovery document and the JWKS in that bucket (the EKS stack's
+**AWS roles for sandboxes, with no stored keys**). AWS STS trusts the keys
+in that JWKS for every sandbox's role, so whoever writes the JWKS can make
+AWS trust a key of their own.
+
+A key change explains at most one write back on each gateway. That
+happens when one gateway's 5-minute check lands in the 30 seconds after
+the other gateway wrote the change. More than that means something else
+writes the bucket.
+
+1. Read the gateways' log for
+   `identity issuer: the bucket no longer held the document this gateway wrote`.
+   It names the document.
+2. Find the writer in CloudTrail. S3 object writes show there only with
+   data events on for the bucket. If they are off, turn them on now.
+3. Check the bucket policy. The stack's policy denies `s3:PutObject`,
+   `s3:DeleteObject` and `s3:DeleteObjectVersion` on the bucket's objects
+   to every principal but three roles: the gateways' writer role, the
+   seed role and the installer's role. So only a principal that may
+   change the bucket policy can let another writer in. If that statement
+   is gone or names another principal, find who changed the policy, and
+   put back the template's `IssuerBucketPolicy`.
+4. The account's root user can always remove a bucket policy. That is
+   the break-glass, and it also removes this guard. Treat a write you
+   cannot explain as a security incident: check CloudTrail for
+   `AssumeRoleWithWebIdentity` calls on the sandboxes' roles while the
+   bucket held another JWKS.
+
 ### Token record refused
 
 `SandboxdTokenRecordRefused`: a gateway or worker of a remote cell refused

@@ -1915,6 +1915,21 @@ runbook: [Gateway root missing](secrets-and-audit.md#gateway-root-missing).
 **Check.** `kubectl -n <namespace> get configmap <cluster.name>-gateway-root -o yaml`
 in the node's namespace: it must list one `ed25519:` line.
 
+## SandboxdIdentityIssuerBucketHeals
+
+**What it means.** A gateway found the cloud-identity issuer's documents
+in their S3 bucket (`cloudIdentity.issuerBucket`) changed or gone, and
+wrote them back, more than 3 times in an hour. A key change explains at
+most one. Something else may write the bucket, and whoever writes the
+JWKS there can make AWS trust a key of their own. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[Identity issuer bucket heals](secrets-and-audit.md#identity-issuer-bucket-heals).
+
+**Check.** `kubectl -n <namespace> logs <pod> -c agent | grep "identity issuer"`
+on the gateway the alert names: the line names the document. Then find
+the writer in CloudTrail.
+
 ## SandboxdTokenRecordRefused
 
 **What it means.** A gateway or worker of a remote cell refused API token

@@ -98,6 +98,7 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdGatewayRootChanged":            true,
 	"SandboxdGatewayRootMissing":            true,
 	"SandboxdGatewayRootPublishDenied":      true,
+	"SandboxdIdentityIssuerBucketHeals":     true,
 	"SandboxdTokenRecordRefused":            true,
 	"SandboxdTokenRecordsUnchecked":         true,
 	"SandboxdTokenRecordGateNotReady":       true,
