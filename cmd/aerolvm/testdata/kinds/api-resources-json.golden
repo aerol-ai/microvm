@@ -3,6 +3,18 @@ exit 0
 {
   "resources": [
     {
+      "name": "deniednodes",
+      "singular_name": "deniednode",
+      "short_names": [
+        "denied-nodes",
+        "denied-node"
+      ],
+      "kind": "DeniedNode",
+      "verbs": [
+        "get"
+      ]
+    },
+    {
       "name": "jointokens",
       "singular_name": "jointoken",
       "short_names": [

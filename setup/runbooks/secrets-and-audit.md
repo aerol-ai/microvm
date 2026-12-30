@@ -633,7 +633,7 @@ Results:
 |---|---|---|---|
 | PASS | 0 | Every head in the window links to the evidence | Keep the report |
 | FAIL | 1 | A head is not reached: a rewritten history, a rollback, a foreign head, or missing evidence. Also used when the verifier cannot verify at all | Read the report; it names the head and node. Start at [witness mismatch](#witness-mismatch) |
-| INCOMPLETE | 3 | A head is newer than the end of the evidence and has waited longer than `--max-lag` | The export is stalled or behind. Fix it and rerun, or pass `--local` for that node. Never read INCOMPLETE as PASS |
+| INCOMPLETE | 3 | A head is newer than the end of the evidence and has waited longer than `--max-lag`. Or a node has records after its newest head (the `after the newest witnessed head:` line) and has stored no new head for longer than `--max-lag` | The export is stalled or behind: fix it and rerun, or pass `--local` for that node. For records after a stopped node's last head, no head vouches for them: a person decides on each. Never read INCOMPLETE as PASS |
 
 Exit code 2 means the command line was wrong.
 

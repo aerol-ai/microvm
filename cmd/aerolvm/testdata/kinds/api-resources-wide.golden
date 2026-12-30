@@ -1,6 +1,7 @@
 exit 0
 --- stdout
 NAME              SHORTNAMES                         KIND             VERBS
+deniednodes       denied-nodes,denied-node           DeniedNode       get
 jointokens        jt,join-token,join-tokens          JoinToken        get,delete
 nodes             no                                 Node             get,describe,delete
 runtimes                                             Runtime          get
