@@ -1731,19 +1731,26 @@ func TestServicesKeepTheirNodePorts(t *testing.T) {
 func TestKeepNodePorts(t *testing.T) {
 	have := []corev1.ServicePort{{Name: "api", Port: APIPort, Protocol: corev1.ProtocolTCP, NodePort: 31000}, {Name: "ssh", Port: 2220, Protocol: corev1.ProtocolTCP, NodePort: 31001}}
 	for _, tc := range []struct {
-		name string
-		typ  corev1.ServiceType
-		want []corev1.ServicePort
-		got  []int32
+		name  string
+		typ   corev1.ServiceType
+		alloc *bool
+		want  []corev1.ServicePort
+		got   []int32
 	}{
-		{"load balancer", corev1.ServiceTypeLoadBalancer, []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}, []int32{31000, 31001}},
-		{"node port", corev1.ServiceTypeNodePort, []corev1.ServicePort{port("api", APIPort)}, []int32{31000}},
-		{"now ClusterIP: none", corev1.ServiceTypeClusterIP, []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}, []int32{0, 0}},
-		{"a new port: none", corev1.ServiceTypeLoadBalancer, []corev1.ServicePort{port("https", 443), port("ssh", 2220)}, []int32{0, 31001}},
-		{"same name, new number: none", corev1.ServiceTypeLoadBalancer, []corev1.ServicePort{port("api", 443)}, []int32{0}},
+		{"load balancer", corev1.ServiceTypeLoadBalancer, nil, []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}, []int32{31000, 31001}},
+		{"node port", corev1.ServiceTypeNodePort, nil, []corev1.ServicePort{port("api", APIPort)}, []int32{31000}},
+		{"now ClusterIP: none", corev1.ServiceTypeClusterIP, nil, []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}, []int32{0, 0}},
+		{"a new port: none", corev1.ServiceTypeLoadBalancer, nil, []corev1.ServicePort{port("https", 443), port("ssh", 2220)}, []int32{0, 31001}},
+		{"same name, new number: none", corev1.ServiceTypeLoadBalancer, nil, []corev1.ServicePort{port("api", 443)}, []int32{0}},
+		// allocateLoadBalancerNodePorts (#2684): false on a LoadBalancer
+		// keeps none, so the update frees them; true keeps them; a
+		// NodePort Service needs its ports whatever the field says.
+		{"load balancer, allocate false: none", corev1.ServiceTypeLoadBalancer, ptr(false), []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}, []int32{0, 0}},
+		{"load balancer, allocate true", corev1.ServiceTypeLoadBalancer, ptr(true), []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}, []int32{31000, 31001}},
+		{"node port, allocate false: kept", corev1.ServiceTypeNodePort, ptr(false), []corev1.ServicePort{port("api", APIPort)}, []int32{31000}},
 	} {
 		var got []int32
-		for _, p := range keepNodePorts(have, tc.want, tc.typ) {
+		for _, p := range keepNodePorts(have, tc.want, tc.typ, tc.alloc) {
 			got = append(got, p.NodePort)
 		}
 		if !reflect.DeepEqual(got, tc.got) {

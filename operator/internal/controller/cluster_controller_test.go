@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -248,6 +249,189 @@ func TestGatewayServicePorts(t *testing.T) {
 				t.Fatalf("after a Service with port 80: ports = %s, want %s", got, tc.want)
 			}
 		})
+	}
+}
+
+// The gateways' load balancer has NodePorts unless the AerolCluster turns
+// them off (#2684): a load balancer that sends traffic straight to the
+// gateway pods never uses them, and they would be open on every machine.
+// The field is a LoadBalancer's only, so a ClusterIP Service behind a
+// Gateway, or a NodePort Service, never carries it (the API server refuses
+// it there). Unset again, the Service is back to the Kubernetes default.
+func TestGatewayServiceLoadBalancerNodePorts(t *testing.T) {
+	off, on := false, true
+	show := func(b *bool) string {
+		if b == nil {
+			return "unset"
+		}
+		return strconv.FormatBool(*b)
+	}
+	for _, tc := range []struct {
+		name string
+		set  *bool
+		typ  corev1.ServiceType
+		ref  bool
+		want *bool
+	}{
+		{name: "unset", want: nil},
+		{name: "off", set: &off, want: &off},
+		{name: "on", set: &on, want: &on},
+		{name: "off, behind a Gateway", set: &off, ref: true, want: nil},
+		{name: "off, a NodePort Service", set: &off, typ: corev1.ServiceTypeNodePort, want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testCluster()
+			c.Spec.Gateways.Service.Type = tc.typ
+			c.Spec.Gateways.Service.AllocateLoadBalancerNodePorts = tc.set
+			if tc.ref {
+				c.Spec.Gateways.GatewayRef = &v1.GatewayRef{Name: "bank-gw"}
+			}
+			r, api, cl := clusterRig(t, bootstrapped(c))
+			api.membersErr = errors.New("down")
+			reconcileCluster(t, r)
+			var svc corev1.Service
+			if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "prod-gateway"}, &svc); err != nil {
+				t.Fatal(err)
+			}
+			if got := svc.Spec.AllocateLoadBalancerNodePorts; show(got) != show(tc.want) {
+				t.Fatalf("allocateLoadBalancerNodePorts = %s, want %s", show(got), show(tc.want))
+			}
+		})
+	}
+
+	// One cell, changed in steps: each reconcile updates the Service the
+	// last one made. Unset again, the field goes; a LoadBalancer that
+	// becomes a ClusterIP behind a Gateway drops it too, or the API server
+	// would refuse the update.
+	c := testCluster()
+	c.Spec.Gateways.Service.AllocateLoadBalancerNodePorts = &off
+	r, api, cl := clusterRig(t, bootstrapped(c))
+	api.membersErr = errors.New("down")
+	reconcileCluster(t, r)
+	for _, step := range []struct {
+		name   string
+		change func(*v1.AerolCluster)
+		want   *bool
+	}{
+		{name: "unset again", change: func(c *v1.AerolCluster) { c.Spec.Gateways.Service.AllocateLoadBalancerNodePorts = nil }},
+		{name: "off again", change: func(c *v1.AerolCluster) { c.Spec.Gateways.Service.AllocateLoadBalancerNodePorts = &off }, want: &off},
+		{name: "then behind a Gateway", change: func(c *v1.AerolCluster) { c.Spec.Gateways.GatewayRef = &v1.GatewayRef{Name: "bank-gw"} }},
+	} {
+		var live v1.AerolCluster
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "prod"}, &live); err != nil {
+			t.Fatal(err)
+		}
+		step.change(&live)
+		if err := cl.Update(context.Background(), &live); err != nil {
+			t.Fatal(err)
+		}
+		reconcileCluster(t, r)
+		var svc corev1.Service
+		if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "prod-gateway"}, &svc); err != nil {
+			t.Fatal(err)
+		}
+		if got := svc.Spec.AllocateLoadBalancerNodePorts; show(got) != show(step.want) {
+			t.Fatalf("%s: allocateLoadBalancerNodePorts = %s, want %s", step.name, show(got), show(step.want))
+		}
+	}
+}
+
+// The same on a live cluster, where the API server gives each port a
+// NodePort and stores allocateLoadBalancerNodePorts true for unset. Set
+// false, the operator's update leaves every nodePort empty, which is what
+// frees them, and a later pass writes nothing. Unset again, the API server
+// gives new ones, and the next pass keeps them, writing nothing either.
+func TestGatewayServiceFreesLiveNodePorts(t *testing.T) {
+	checkLiveNodePorts(t, testCluster(), "prod-gateway", func(c *v1.AerolCluster, v *bool) { c.Spec.Gateways.Service.AllocateLoadBalancerNodePorts = v })
+}
+
+// A control-only cell's link Service takes the same field
+// (orchestrator.controlOnly.linkService), the same way.
+func TestLinkServiceFreesLiveNodePorts(t *testing.T) {
+	checkLiveNodePorts(t, startedControlOnly(controlOnlyCluster()), LinkService("prod"), func(c *v1.AerolCluster, v *bool) {
+		c.Spec.Orchestrator.ControlOnly.LinkService.AllocateLoadBalancerNodePorts = v
+	})
+}
+
+func checkLiveNodePorts(t *testing.T, c *v1.AerolCluster, name string, set func(*v1.AerolCluster, *bool)) {
+	t.Helper()
+	ctx := context.Background()
+	r, api, cl := clusterRig(t, bootstrapped(c))
+	api.membersErr = errors.New("down")
+	reconcileCluster(t, r)
+	key := types.NamespacedName{Namespace: testNS, Name: name}
+	get := func() *corev1.Service {
+		t.Helper()
+		var svc corev1.Service
+		if err := cl.Get(ctx, key, &svc); err != nil {
+			t.Fatal(err)
+		}
+		return &svc
+	}
+	// What the API server stores for a LoadBalancer made with the default.
+	allocate := func(base int32) {
+		t.Helper()
+		svc := get()
+		svc.Spec.AllocateLoadBalancerNodePorts = ptr(true)
+		for i := range svc.Spec.Ports {
+			svc.Spec.Ports[i].NodePort = base + int32(i)
+		}
+		if err := cl.Update(ctx, svc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit := func(v *bool) {
+		t.Helper()
+		var live v1.AerolCluster
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &live); err != nil {
+			t.Fatal(err)
+		}
+		set(&live, v)
+		if err := cl.Update(ctx, &live); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodePorts := func(svc *corev1.Service) []int32 {
+		var out []int32
+		for _, p := range svc.Spec.Ports {
+			out = append(out, p.NodePort)
+		}
+		return out
+	}
+	steady := func(when string) {
+		t.Helper()
+		before := get()
+		reconcileCluster(t, r)
+		if after := get(); after.ResourceVersion != before.ResourceVersion {
+			t.Fatalf("%s: a pass that changed nothing wrote %s again: %+v", when, name, after.Spec)
+		}
+	}
+
+	allocate(31000)
+	steady("unset, as the API server stored it")
+
+	edit(ptr(false))
+	reconcileCluster(t, r)
+	svc := get()
+	if svc.Spec.AllocateLoadBalancerNodePorts == nil || *svc.Spec.AllocateLoadBalancerNodePorts {
+		t.Fatalf("off: allocateLoadBalancerNodePorts %v, want false", svc.Spec.AllocateLoadBalancerNodePorts)
+	}
+	for _, p := range nodePorts(svc) {
+		if p != 0 {
+			t.Fatalf("off: node ports %v, want none: the update must leave them empty to free them", nodePorts(svc))
+		}
+	}
+	steady("off")
+
+	edit(nil)
+	reconcileCluster(t, r)
+	if svc = get(); svc.Spec.AllocateLoadBalancerNodePorts != nil {
+		t.Fatalf("unset again: allocateLoadBalancerNodePorts %v, want unset", *svc.Spec.AllocateLoadBalancerNodePorts)
+	}
+	allocate(32000)
+	steady("unset again, new ports")
+	if got := nodePorts(get()); got[0] != 32000 {
+		t.Fatalf("unset again: node ports %v, want the new ones kept", got)
 	}
 }
 

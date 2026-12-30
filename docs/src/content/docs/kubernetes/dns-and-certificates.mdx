@@ -124,6 +124,7 @@ cluster:
   gateways:
     service:
       type: LoadBalancer
+      allocateLoadBalancerNodePorts: false
       annotations:
         service.beta.kubernetes.io/aws-load-balancer-type: external
         service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
@@ -132,8 +133,9 @@ cluster:
         service.beta.kubernetes.io/aws-load-balancer-eip-allocations: eipalloc-aaaa,eipalloc-bbbb
 ```
 
-What each annotation does:
+What each setting does:
 
+- `allocateLoadBalancerNodePorts: false`: the NLB sends traffic to the pods, not to a port on each machine, so the Service opens none. Kubernetes still keeps one port for the health check.
 - `aws-load-balancer-type: external`: the AWS Load Balancer Controller makes an NLB for the Service.
 - `aws-load-balancer-nlb-target-type: ip`: the NLB sends traffic straight to the gateway pods.
 - `aws-load-balancer-scheme: internet-facing`: the NLB gets public addresses. The default is `internal`, and the report never gives a private address.

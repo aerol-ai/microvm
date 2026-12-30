@@ -740,10 +740,13 @@ func (r *ClusterReconciler) ensureLinkService(ctx context.Context, c *v1.AerolCl
 			typ = corev1.ServiceTypeLoadBalancer
 		}
 		svc.Spec.Type = typ
+		// As the gateways' Service does (#2684): false frees the link's
+		// NodePort for a load balancer that sends to the servers' pods.
+		svc.Spec.AllocateLoadBalancerNodePorts = lbNodePorts(typ, spec, svc.Spec.AllocateLoadBalancerNodePorts)
 		svc.Spec.Selector = map[string]string{LabelCluster: c.Name, LabelComponent: v1.RoleServer}
 		p := port("link", LinkPort)
 		p.Port = 443
-		svc.Spec.Ports = keepNodePorts(svc.Spec.Ports, []corev1.ServicePort{p}, typ)
+		svc.Spec.Ports = keepNodePorts(svc.Spec.Ports, []corev1.ServicePort{p}, typ, svc.Spec.AllocateLoadBalancerNodePorts)
 	})
 }
 

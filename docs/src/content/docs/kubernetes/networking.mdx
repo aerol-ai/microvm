@@ -80,6 +80,7 @@ cluster:
   gateways:
     service:
       type: LoadBalancer
+      allocateLoadBalancerNodePorts: false # ip targets need no NodePort
       annotations:
         service.beta.kubernetes.io/aws-load-balancer-type: external
         service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip

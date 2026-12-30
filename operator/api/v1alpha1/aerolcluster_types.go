@@ -264,6 +264,19 @@ type GatewayServiceSpec struct {
 	Type corev1.ServiceType `json:"type,omitempty"`
 	// +optional
 	Annotations map[string]string `json:"annotations,omitempty"`
+	// AllocateLoadBalancerNodePorts is copied to the Service's
+	// spec.allocateLoadBalancerNodePorts when it is a LoadBalancer; any other
+	// type ignores it. false gives the Service no NodePort for its ports, and
+	// frees the ones it has, for a load balancer that sends traffic straight
+	// to the pods (the AWS Load Balancer Controller's ip targets): no port is
+	// left open on every machine. With a load balancer that sends to
+	// NodePorts (instance targets, most clouds' default), false leaves it
+	// nothing to send to, and every connection fails. Kubernetes still gives
+	// the Service a health check NodePort while its externalTrafficPolicy is
+	// Local. Unset keeps the Kubernetes default (true). The operator owns the
+	// field: a hand edit of the Service is undone on its next pass.
+	// +optional
+	AllocateLoadBalancerNodePorts *bool `json:"allocateLoadBalancerNodePorts,omitempty"`
 }
 
 // GatewayRef names a Gateway API Gateway.

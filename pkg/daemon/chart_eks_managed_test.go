@@ -168,6 +168,11 @@ func TestChartEKSStackEdgeValues(t *testing.T) {
 	if svc["type"] != "LoadBalancer" {
 		t.Errorf("spec.gateways.service.type = %v, want LoadBalancer", svc["type"])
 	}
+	// The load balancer's targets are the pods (ip), so no NodePort for
+	// 443 and 2220 on every machine (#2684).
+	if v, ok := svc["allocateLoadBalancerNodePorts"]; !ok || v != false {
+		t.Errorf("spec.gateways.service.allocateLoadBalancerNodePorts = %v (present %v), want false", v, ok)
+	}
 	ann := dig(svc, "annotations")
 	for k, want := range map[string]string{
 		"service.beta.kubernetes.io/aws-load-balancer-type":                    "external",

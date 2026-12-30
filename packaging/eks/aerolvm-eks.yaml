@@ -3042,12 +3042,12 @@ Resources:
                 # (preserve_client_ip): a target group of pod addresses keeps it
                 # off by default. The controller's rule on the pods' security
                 # group names the load balancer's own group, so no client
-                # address range is opened on them. Kubernetes still gives the
-                # Service a port on every machine (a NodePort for 443 and 2220,
-                # and one for its health check): the load balancer never uses
-                # them, and they are open only inside the cluster's security
-                # group, on machines with no public address. Turning them off
-                # needs a field in the AerolCluster API (issue #2684).
+                # address range is opened on them. The load balancer never uses
+                # a NodePort, so the Service gets none for 443 and 2220
+                # (allocateLoadBalancerNodePorts: false): no port for them is
+                # open on every machine. Kubernetes still keeps one health
+                # check NodePort, since the Service keeps client addresses
+                # (externalTrafficPolicy: Local).
                 STEP="writing the chart values of the cell's edge"
                 local q_domain q_acme
                 q_domain="$(yaml_str "$DOMAIN")"
@@ -3064,6 +3064,7 @@ Resources:
                 gateways:
                   service:
                     type: LoadBalancer
+                    allocateLoadBalancerNodePorts: false
                     annotations:
                       service.beta.kubernetes.io/aws-load-balancer-type: external
                       service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
