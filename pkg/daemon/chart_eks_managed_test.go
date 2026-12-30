@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,39 +23,9 @@ import (
 // aerolvm in aerolvm-system, as the installer installs it, so the
 // accounts' names are the ones the role's trust names.
 func TestChartEKSStackManagedValues(t *testing.T) {
-	helm := chartHelm(t)
-	files := eksStackValuesFiles(t)
-	dir := t.TempDir()
-	var flags []string
-	for _, name := range []string{"values.yaml", "values-raft-log.yaml", "values-managed.yaml"} {
-		body, ok := files[name]
-		if !ok {
-			t.Fatalf("the stack's installer writes no /tmp/%s", name)
-		}
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		flags = append(flags, "-f", path)
-	}
-	cmd := exec.Command(helm, append([]string{"template", "aerolvm", filepath.Join("..", "..", "charts", "aerolvm"), "--namespace", "aerolvm-system"}, flags...)...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("the chart refuses the managed stack's values: %v: %s", err, stderr.String())
-	}
-
 	accounts := map[string]map[string]any{}
 	var remote map[string]any
-	dec := yaml.NewDecoder(strings.NewReader(stdout.String()))
-	for {
-		var doc map[string]any
-		if err := dec.Decode(&doc); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			t.Fatal(err)
-		}
+	for _, doc := range eksManagedRender(t) {
 		meta := dig(doc, "metadata")
 		switch doc["kind"] {
 		case "ServiceAccount":
@@ -109,5 +80,147 @@ func TestChartEKSStackManagedValues(t *testing.T) {
 		if ann["eks.amazonaws.com/role-arn"] != role {
 			t.Errorf("%s has no eks.amazonaws.com/role-arn %s: its pods cannot reach the data ring's key", m[1], role)
 		}
+	}
+}
+
+// eksManagedRender is the chart as a managed stack installs it.
+func eksManagedRender(t *testing.T) []map[string]any {
+	t.Helper()
+	helm := chartHelm(t)
+	files := eksStackValuesFiles(t)
+	dir := t.TempDir()
+	var flags []string
+	for _, name := range []string{"values.yaml", "values-raft-log.yaml", "values-managed.yaml"} {
+		body, ok := files[name]
+		if !ok {
+			t.Fatalf("the stack's installer writes no /tmp/%s", name)
+		}
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		flags = append(flags, "-f", path)
+	}
+	cmd := exec.Command(helm, append([]string{"template", "aerolvm", filepath.Join("..", "..", "charts", "aerolvm"), "--namespace", "aerolvm-system"}, flags...)...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("the chart refuses the managed stack's values: %v: %s", err, stderr.String())
+	}
+	return yamlStream(t, stdout.String())
+}
+
+func yamlStream(t *testing.T, s string) []map[string]any {
+	t.Helper()
+	var docs []map[string]any
+	dec := yaml.NewDecoder(strings.NewReader(s))
+	for {
+		var doc map[string]any
+		if err := dec.Decode(&doc); err != nil {
+			if errors.Is(err, io.EOF) {
+				return docs
+			}
+			t.Fatal(err)
+		}
+		if doc != nil {
+			docs = append(docs, doc)
+		}
+	}
+}
+
+// A managed stack turns cert-manager's own approval off, so a request is
+// signed only when one of the installer's CertificateRequestPolicies
+// (approval_policies) lets it through. Each certificate the chart makes
+// must fit one, or it waits unsigned and the operator never serves its
+// webhook. The chart itself grants no one the right to use a policy: who
+// may is the installer's to say.
+func TestChartEKSStackApprovalPoliciesFitTheChart(t *testing.T) {
+	const start = "approval_policies() {\n  cat <<'EOF'\n"
+	script := eksInstallerScript(t)
+	i := strings.Index(script, start)
+	if i < 0 {
+		t.Fatal("the installer writes no approval_policies")
+	}
+	body := script[i+len(start):]
+	var policies []map[string]any
+	for _, d := range yamlStream(t, body[:strings.Index(body, "\nEOF\n")+1]) {
+		if d["kind"] == "CertificateRequestPolicy" {
+			policies = append(policies, d)
+		}
+	}
+	glob := func(pattern, s string) bool {
+		return regexp.MustCompile("^" + strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, ".*") + "$").MatchString(s)
+	}
+	strs := func(v any) []string {
+		list, _ := v.([]any)
+		var out []string
+		for _, x := range list {
+			s, _ := x.(string)
+			out = append(out, s)
+		}
+		return out
+	}
+	// fits is approver-policy's check, for the fields these certificates
+	// and policies use.
+	fits := func(p, cert map[string]any, ns string) bool {
+		spec, allowed, sel := dig(cert, "spec"), dig(p, "spec", "allowed"), dig(p, "spec", "selector")
+		ref := dig(spec, "issuerRef")
+		kind, _ := ref["kind"].(string)
+		if kind == "" {
+			kind = "Issuer"
+		}
+		if sel["issuerRef"] != nil && (dig(sel, "issuerRef")["name"] != ref["name"] || dig(sel, "issuerRef")["kind"] != kind) {
+			return false
+		}
+		if names := strs(dig(sel, "namespace")["matchNames"]); len(names) > 0 && !slices.Contains(names, ns) {
+			return false
+		}
+		if spec["isCA"] == true && allowed["isCA"] != true {
+			return false
+		}
+		if cn, _ := spec["commonName"].(string); cn != "" {
+			if want, _ := dig(allowed, "commonName")["value"].(string); !glob(want, cn) {
+				return false
+			}
+		}
+		for _, field := range []string{"dnsNames", "uris"} {
+			for _, v := range strs(spec[field]) {
+				if !slices.ContainsFunc(strs(dig(allowed, field)["values"]), func(w string) bool { return glob(w, v) }) {
+					return false
+				}
+			}
+		}
+		for _, u := range strs(spec["usages"]) {
+			if !slices.Contains(strs(allowed["usages"]), u) {
+				return false
+			}
+		}
+		return true
+	}
+	var certs int
+	for _, doc := range eksManagedRender(t) {
+		switch doc["kind"] {
+		case "Role", "ClusterRole":
+			rules, _ := doc["rules"].([]any)
+			for _, r := range rules {
+				rule, _ := r.(map[string]any)
+				if groups := strs(rule["apiGroups"]); slices.Contains(groups, "policy.cert-manager.io") || slices.Contains(groups, "*") {
+					t.Errorf("%s %v grants rights on approver-policy's API (%v)", doc["kind"], dig(doc, "metadata")["name"], rule)
+				}
+			}
+		case "Certificate":
+			certs++
+			ns, _ := dig(doc, "metadata")["namespace"].(string)
+			if ns == "" {
+				ns = "aerolvm-system"
+			}
+			if !slices.ContainsFunc(policies, func(p map[string]any) bool { return fits(p, doc, ns) }) {
+				t.Errorf("the chart's Certificate %v (issuer %v) fits none of the installer's CertificateRequestPolicies: its request would wait unsigned",
+					dig(doc, "metadata")["name"], dig(doc, "spec", "issuerRef"))
+			}
+		}
+	}
+	if certs == 0 {
+		t.Fatal("the managed render makes no Certificate; the operator's webhook needs one")
 	}
 }

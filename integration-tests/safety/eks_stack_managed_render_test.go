@@ -60,12 +60,12 @@ func eksManagedInstallerEnv() map[string]string {
 }
 
 // managedRun runs the installer as a managed stack with the stub token, new
-// stub CAs and the stub ring pod's wrapped file, plus extra. pin is the
-// stub data-plane CA's.
+// stub CAs, the stub ring pod's wrapped file and a CLI with verify
+// --no-probes, plus extra. pin is the stub data-plane CA's.
 func managedRun(t *testing.T, env map[string]string, extra map[string]string) (eksInstallerRun, string) {
 	t.Helper()
 	root, dataPlane, pin := stubCAs(t)
-	all := map[string]string{"STUB_TOKEN": testEnrollmentToken, "STUB_RING_MESSAGE": `{"stub":"wrapped ring"}`,
+	all := map[string]string{"STUB_TOKEN": testEnrollmentToken, "STUB_RING_MESSAGE": `{"stub":"wrapped ring"}`, "STUB_NO_PROBES": "1",
 		"STUB_ROOT_CA": root, "STUB_DATA_PLANE_CA": dataPlane}
 	for k, v := range extra {
 		all[k] = v
@@ -86,8 +86,8 @@ func TestEKSStackManagedInstallIsPinned(t *testing.T) {
 	if status != "SUCCESS" {
 		t.Fatalf("the installer answered %s: %s\n%s", status, reason, run.output)
 	}
-	if !strings.Contains(verify, "linked to Aerol (Enrolled)") {
-		t.Errorf("InstallCheck says %q; it must say the cell is linked, and why verify did not run", verify)
+	if !strings.Contains(reason, "linked to Aerol") || !strings.HasPrefix(verify, "passed, without probe sandboxes") {
+		t.Errorf("the answer says %q, InstallCheck %q; they must say the cell is linked, and that verify ran without its probes", reason, verify)
 	}
 	// The CAs are new each run, so their pin is named, not pinned
 	// (TestEKSStackManagedInstallKeepsTheTokenOut checks its value).
@@ -241,8 +241,9 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 		name  string
 		env   map[string]string
 		extra map[string]string
-		// status is the answer, and reason is in its reason.
-		status, reason string
+		// status is the answer, and reason is in its reason; verify starts
+		// its InstallCheck, when given.
+		status, reason, verify string
 		// has and lacks are in, or not in, the stub log.
 		has, lacks []string
 		// secrets are the Secrets made from stdin, sorted.
@@ -307,17 +308,55 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 		// The wait ends 50 minutes into the build, before CodeBuild's 55,
 		// so the answer still says where the enrollment got to.
 		{
-			name:   "the build is near its end",
+			// The steps before used up the build: one look and no wait, so
+			// the answer still beats CodeBuild's limit.
+			name: "the build is near its end",
+			env:  map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
+			extra: map[string]string{"STUB_ENROLL_TIMEOUT": "1",
+				"STUB_ENROLLED_AT": "SignedSubCABack: waiting for the cell's first gateway"},
+			status: "FAILED", reason: "the build had no time left to wait, and its enrollment is at SignedSubCABack: waiting for the cell's first gateway",
+			has:     []string{"--for=condition=Enrolled --timeout=0s"},
+			lacks:   []string{"--timeout=1800s", "delete secret aerolvm-enrollment-token"},
+			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+		},
+		{
+			// A slow update of a cell that has already linked: the one look
+			// finds it linked, so the stack stays as it is.
+			name:   "linked, the build is near its end",
 			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
-			extra:  map[string]string{"STUB_ENROLL_TIMEOUT": "1", "STUB_ENROLLED_AT": "SignedSubCABack: waiting for the cell's first gateway"},
-			status: "FAILED", reason: "after 60 s its enrollment is at SignedSubCABack: waiting for the cell's first gateway",
-			has:     []string{"--for=condition=Enrolled --timeout=60s"},
+			status: "SUCCESS", has: []string{"--for=condition=Enrolled --timeout=0s", "delete secret aerolvm-enrollment-token"},
+			lacks:   []string{"--timeout=1800s"},
+			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+		},
+		// A ring that appeared between the check and the write: the create
+		// fails, the run stops, and the cell keeps that ring. Never applied
+		// over it.
+		{
+			name: "the ring appears before it is written", extra: map[string]string{"STUB_RING_CREATE_FAIL": "1"},
+			status: "FAILED", reason: "wrapping a new data ring",
+			has:     []string{"kubectl create -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring\n"},
+			lacks:   []string{"--field-manager=aerolvm-stack -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring\n", "condition=Enrolled"},
 			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 		{
 			name:   "a build that just started",
 			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().UnixMilli(), 10)},
 			status: "SUCCESS", has: []string{"--for=condition=Enrolled --timeout=1800s"},
+			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+		},
+		{
+			name: "verify finds a problem", extra: map[string]string{"STUB_VERIFY_FAIL": "1"},
+			status: "SUCCESS", verify: "failed: read the installer log",
+			has:     []string{"aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --no-probes\n"},
+			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
+		},
+		// A release's CLI from before --no-probes would fail every probe
+		// row for want of an API token, so verify is not run.
+		{
+			name: "a CLI without verify --no-probes", extra: map[string]string{"STUB_NO_PROBES": ""},
+			status: "SUCCESS", verify: "not run: the aerolvm CLI",
+			has:     []string{"aerolvm k8s verify --help\n"},
+			lacks:   []string{"aerolvm k8s verify --namespace", "--probe-runtimes", "cosign"},
 			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
 	} {
@@ -327,9 +366,12 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 				env[k] = v
 			}
 			run, _ := managedRun(t, env, tc.extra)
-			status, reason, _ := eksRunAnswer(run)
+			status, reason, verify := eksRunAnswer(run)
 			if status != tc.status || !strings.Contains(reason, tc.reason) {
 				t.Fatalf("the installer answered %s %q, want %s with %q\n%s", status, reason, tc.status, tc.reason, run.output)
+			}
+			if !strings.HasPrefix(verify, tc.verify) {
+				t.Errorf("InstallCheck says %q, want it to start %q", verify, tc.verify)
 			}
 			for _, s := range tc.has {
 				if !strings.Contains(run.log, s) {

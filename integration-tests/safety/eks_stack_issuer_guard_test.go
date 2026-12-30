@@ -1,0 +1,461 @@
+package safety
+
+import (
+	"cmp"
+	"crypto/x509"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/aerol-ai/microvm/pkg/enrollwire"
+)
+
+// A managed stack's issuer guard (the installer's approval_off,
+// approver_policy, approval_policies and approve_trial_ca). The cell's root,
+// ClusterIssuer aerolvm-root, signs the orchestrator's sub-CA, and a CA
+// issuer signs any CA it is asked for. So cert-manager's own approval is
+// off, and approver-policy approves by policy: only the operator may get a
+// CA from the root. The trial CAs' two requests are approved once, by the
+// installer, so no standing right lets anyone else get a CA under the root.
+
+const (
+	guardOperatorSA    = "system:serviceaccount:aerolvm-system:aerolvm-operator"
+	guardCertManagerSA = "system:serviceaccount:cert-manager:cert-manager"
+	guardSubCAPolicy   = "aerolvm-operator-sub-ca"
+)
+
+// eksInstallerHeredoc is the body of the installer's here-document that
+// follows start, up to its EOF line.
+func eksInstallerHeredoc(t *testing.T, start string) string {
+	t.Helper()
+	script := eksInstallerScript(t, eksStack(t))
+	i := strings.Index(script, start)
+	if i < 0 {
+		t.Fatalf("the installer has no %q", start)
+	}
+	body := script[i+len(start):]
+	end := strings.Index(body, "\nEOF\n")
+	if end < 0 {
+		t.Fatalf("the here-document after %q has no EOF line", start)
+	}
+	return body[:end+1]
+}
+
+// eksApprovalPolicies is the installer's approval_policies document: the
+// CertificateRequestPolicies and the RBAC that says who may use them.
+func eksApprovalPolicies(t *testing.T) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, d := range yamlDocs(t, eksInstallerHeredoc(t, "approval_policies() {\n  cat <<'EOF'\n")) {
+		if d != nil {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func guardKind(objs []map[string]any, kind string) []map[string]any {
+	var out []map[string]any
+	for _, o := range objs {
+		if o["kind"] == kind {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+func guardStr(v any, keys ...string) string {
+	s, _ := digAny(v, keys...).(string)
+	return s
+}
+
+func guardStrs(v any, keys ...string) []string {
+	var out []string
+	list, _ := digAny(v, keys...).([]any)
+	for _, x := range list {
+		s, _ := x.(string)
+		out = append(out, s)
+	}
+	return out
+}
+
+// guardSelects says whether policy p's selector takes a request to the
+// issuer of kind and name, as approver-policy and aerolvm k8s preflight
+// read it: a field left out, or a wildcard, matches any. A namespaced
+// Issuer's requests have no group in the chart, so group "" is any.
+func guardSelects(p map[string]any, kind, name, group string) bool {
+	match := func(pattern, s string) bool {
+		ok, _ := path.Match(pattern, s)
+		return pattern == "" || s == "" || ok
+	}
+	sel := digAny(p, "spec", "selector", "issuerRef")
+	return match(guardStr(sel, "name"), name) && match(guardStr(sel, "kind"), kind) && match(guardStr(sel, "group"), group)
+}
+
+// guardUsers is everyone the installer's RBAC lets use the policy.
+func guardUsers(objs []map[string]any, policy string) []string {
+	grants := func(r map[string]any) bool {
+		rules, _ := r["rules"].([]any)
+		for _, rule := range rules {
+			names := guardStrs(rule, "resourceNames")
+			if slices.Contains(guardStrs(rule, "apiGroups"), "policy.cert-manager.io") &&
+				slices.ContainsFunc(guardStrs(rule, "resources"), func(s string) bool { return s == "certificaterequestpolicies" || s == "*" }) &&
+				slices.ContainsFunc(guardStrs(rule, "verbs"), func(s string) bool { return s == "use" || s == "*" }) &&
+				(len(names) == 0 || slices.Contains(names, policy)) {
+				return true
+			}
+		}
+		return false
+	}
+	using := map[string]bool{}
+	for _, r := range guardKind(objs, "ClusterRole") {
+		using["ClusterRole/"+guardStr(r, "metadata", "name")] = grants(r)
+	}
+	for _, r := range guardKind(objs, "Role") {
+		using["Role/"+guardStr(r, "metadata", "namespace")+"/"+guardStr(r, "metadata", "name")] = grants(r)
+	}
+	var users []string
+	for _, b := range append(guardKind(objs, "ClusterRoleBinding"), guardKind(objs, "RoleBinding")...) {
+		ns := guardStr(b, "metadata", "namespace")
+		key := "ClusterRole/" + guardStr(b, "roleRef", "name")
+		if guardStr(b, "roleRef", "kind") == "Role" {
+			key = "Role/" + ns + "/" + guardStr(b, "roleRef", "name")
+		}
+		if !using[key] {
+			continue
+		}
+		subjects, _ := b["subjects"].([]any)
+		for _, s := range subjects {
+			users = append(users, "system:serviceaccount:"+cmp.Or(guardStr(s, "namespace"), ns)+":"+guardStr(s, "name"))
+		}
+	}
+	slices.Sort(users)
+	return slices.Compact(users)
+}
+
+// Only the operator's policy lets a CA request through the cell's root,
+// and only the operator may use it. No policy lets a CA through the
+// trial CAs' issuers, so nobody gets a CA under the root but the operator
+// and the installer's one approval of each trial CA.
+func TestEKSStackIssuerGuardPolicies(t *testing.T) {
+	objs := eksApprovalPolicies(t)
+	policies := guardKind(objs, "CertificateRequestPolicy")
+	if len(policies) == 0 {
+		t.Fatal("the installer writes no CertificateRequestPolicy")
+	}
+	caPolicies := func(kind, name string) []string {
+		var out []string
+		for _, p := range policies {
+			if digAny(p, "spec", "allowed", "isCA") == true && guardSelects(p, kind, name, "cert-manager.io") {
+				out = append(out, guardStr(p, "metadata", "name"))
+			}
+		}
+		return out
+	}
+	for issuer, want := range map[string][]string{
+		"aerolvm-root":          {guardSubCAPolicy},
+		"aerolvm-data-plane-ca": nil,
+		"aerolvm-selfsigned":    nil,
+	} {
+		if got := caPolicies("ClusterIssuer", issuer); !slices.Equal(got, want) {
+			t.Errorf("CertificateRequestPolicies that let a CA request to ClusterIssuer %s through: %v, want %v", issuer, got, want)
+		}
+	}
+	if got := guardUsers(objs, guardSubCAPolicy); !slices.Equal(got, []string{guardOperatorSA}) {
+		t.Errorf("%s may be used by %v, want the operator alone (%s)", guardSubCAPolicy, got, guardOperatorSA)
+	}
+
+	for _, p := range policies {
+		name := guardStr(p, "metadata", "name")
+		// Each policy names its issuer and the cell's namespaces outright,
+		// so no issuer or namespace made later falls under it.
+		if n := guardStr(p, "spec", "selector", "issuerRef", "name"); n == "" || strings.ContainsAny(n, "*?[") {
+			t.Errorf("%s selects issuer %q; name one issuer", name, n)
+		}
+		ns := guardStrs(p, "spec", "selector", "namespace", "matchNames")
+		if len(ns) == 0 || slices.ContainsFunc(ns, func(s string) bool { return s != "aerolvm-system" && s != "aerolvm-workers" }) {
+			t.Errorf("%s selects namespaces %v; want only aerolvm-system and aerolvm-workers", name, ns)
+		}
+		users := guardUsers(objs, name)
+		if len(users) == 0 {
+			t.Errorf("nobody may use %s, so it approves nothing", name)
+		}
+		// cert-manager makes every Certificate's request, so a CA policy it
+		// may use is a CA for anyone who may make a Certificate. The only
+		// one is the operator webhook's CA, from its own self-signed Issuer.
+		if slices.Contains(users, guardCertManagerSA) && digAny(p, "spec", "allowed", "isCA") == true &&
+			(guardStr(p, "spec", "selector", "issuerRef", "kind") != "Issuer" || guardStr(p, "spec", "selector", "issuerRef", "name") != "aerolvm-operator-selfsigned") {
+			t.Errorf("cert-manager may use %s, which allows a CA from %s", name, guardStr(p, "spec", "selector", "issuerRef", "name"))
+		}
+		// A remote cell runs no server, so no node certificate may say it is one.
+		if uris := guardStrs(p, "spec", "allowed", "uris", "values"); slices.Contains(uris, "aerolvm-role:server") || slices.Contains(uris, "*") {
+			t.Errorf("%s allows URIs %v; a remote cell's nodes are gateways (aerolvm-role:ingress) and workers", name, uris)
+		}
+	}
+	// A use rule names its policies: a blanket one would take in any policy
+	// made later.
+	for _, r := range append(guardKind(objs, "ClusterRole"), guardKind(objs, "Role")...) {
+		rules, _ := r["rules"].([]any)
+		for _, rule := range rules {
+			if len(guardStrs(rule, "resourceNames")) == 0 {
+				t.Errorf("%s %s grants use on every CertificateRequestPolicy", r["kind"], guardStr(r, "metadata", "name"))
+			}
+		}
+	}
+	// approver-policy may approve for the issuers these policies select,
+	// and no other.
+	var signers []string
+	for _, p := range policies {
+		sel := digAny(p, "spec", "selector", "issuerRef")
+		signer := "clusterissuers.cert-manager.io/" + guardStr(sel, "name")
+		if guardStr(sel, "kind") == "Issuer" {
+			signer = "issuers.cert-manager.io/aerolvm-system." + guardStr(sel, "name")
+		}
+		signers = append(signers, signer)
+	}
+	slices.Sort(signers)
+	var values map[string]any
+	if err := yaml.Unmarshal([]byte(eksInstallerHeredoc(t, "cat > /tmp/values-approver-policy.yaml <<EOF\n")), &values); err != nil {
+		t.Fatal(err)
+	}
+	got := guardStrs(values, "app", "approveSignerNames")
+	slices.Sort(got)
+	if !slices.Equal(got, slices.Compact(signers)) {
+		t.Errorf("approver-policy may approve for %v; the policies select %v", got, signers)
+	}
+}
+
+// The sub-CA policy lets through what the operator asks for and no more:
+// the shape pkg/enrollwire checks on every sub-CA CSR (organization
+// AerolVM, its key and extended key usages), for the operator's sub-CA
+// lifetime. Its path length 0, exact EKU and no name limits are checked by
+// the operator before it asks (CheckCSR); approver-policy has no field for
+// them.
+func TestEKSStackSubCAPolicyFitsTheOperator(t *testing.T) {
+	var p map[string]any
+	for _, x := range guardKind(eksApprovalPolicies(t), "CertificateRequestPolicy") {
+		if guardStr(x, "metadata", "name") == guardSubCAPolicy {
+			p = x
+		}
+	}
+	if p == nil {
+		t.Fatalf("no CertificateRequestPolicy %s", guardSubCAPolicy)
+	}
+	if got := guardStrs(p, "spec", "allowed", "subject", "organizations", "values"); !slices.Equal(got, []string{enrollwire.SubCAOrganization}) ||
+		digAny(p, "spec", "allowed", "subject", "organizations", "required") != true {
+		t.Errorf("organizations %v; want exactly %q, required", got, enrollwire.SubCAOrganization)
+	}
+	if digAny(p, "spec", "allowed", "commonName", "required") != true {
+		t.Error("a sub-CA's CSR names a common name; the policy must require one")
+	}
+	if got := guardStrs(p, "spec", "selector", "namespace", "matchNames"); !slices.Equal(got, []string{"aerolvm-system"}) {
+		t.Errorf("namespaces %v; the operator asks in aerolvm-system alone", got)
+	}
+	// cert-manager's names for the uses the CSR asks for.
+	want := []string{"server auth", "client auth"}
+	for bit, name := range map[x509.KeyUsage]string{x509.KeyUsageDigitalSignature: "digital signature", x509.KeyUsageCertSign: "cert sign", x509.KeyUsageCRLSign: "crl sign"} {
+		if enrollwire.SubCAKeyUsage&bit != 0 {
+			want = append(want, name)
+		}
+	}
+	if len(enrollwire.SubCAExtKeyUsage) != 2 {
+		t.Fatalf("enrollwire.SubCAExtKeyUsage is %v; give the policy its cert-manager names", enrollwire.SubCAExtKeyUsage)
+	}
+	got := guardStrs(p, "spec", "allowed", "usages")
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("usages %v, want %v", got, want)
+	}
+	src := readRepoFile(t, "operator", "internal", "controller", "subca_renewal.go")
+	if !regexp.MustCompile(`(?m)^\s*subCALifetime\s*=\s*365 \* 24 \* time\.Hour$`).MatchString(src) {
+		t.Fatal("the operator's subCALifetime is no longer 365 * 24 * time.Hour: set the policy's maxDuration to it")
+	}
+	if got := guardStr(p, "spec", "constraints", "maxDuration"); got != "8760h" {
+		t.Errorf("maxDuration %q, want 8760h, the operator's subCALifetime", got)
+	}
+}
+
+// approver-policy is pinned by checksum and its image by digest, at the
+// version the live approver-policy proof ran (fckind's externalca proof).
+func TestEKSStackApproverPolicyPinMatchesTheLiveProof(t *testing.T) {
+	script := eksInstallerScript(t, eksStack(t))
+	got := regexp.MustCompile(`(?m)^APPROVER_POLICY_VERSION=(\S+)$`).FindStringSubmatch(script)
+	harness := readRepoFile(t, "integration-tests", "k8s", "fckind", "userdata.sh")
+	want := regexp.MustCompile(`(?m)^\s*for v in (\S+) \S+; do\n[^\n]*cert-manager-approver-policy`).FindStringSubmatch(harness)
+	if got == nil || want == nil {
+		t.Fatalf("installer %v, live proof %v", got, want)
+	}
+	if got[1] != want[1] {
+		t.Errorf("the installer pins approver-policy %s; the live proof ran %s", got[1], want[1])
+	}
+	for _, re := range []string{`(?m)^APPROVER_POLICY_SHA256=[0-9a-f]{64}$`, `(?m)^APPROVER_POLICY_IMAGE_DIGEST=sha256:[0-9a-f]{64}$`} {
+		if !regexp.MustCompile(re).MatchString(script) {
+			t.Errorf("the installer has no %s", re)
+		}
+	}
+}
+
+// guardControllerArgs is the cert-manager controller's arguments in the
+// manifest the run applied.
+func guardControllerArgs(t *testing.T, run eksInstallerRun) []string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(run.work, "cert-manager.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range yamlDocs(t, string(raw)) {
+		if d["kind"] != "Deployment" || guardStr(d, "metadata", "name") != "cert-manager" {
+			continue
+		}
+		containers, _ := digAny(d, "spec", "template", "spec", "containers").([]any)
+		for _, c := range containers {
+			if guardStr(c, "name") == "cert-manager-controller" {
+				return guardStrs(c, "args")
+			}
+		}
+	}
+	t.Fatal("the applied manifest has no cert-manager controller")
+	return nil
+}
+
+// A managed install turns cert-manager's own approval off in the manifest
+// before it is applied, installs approver-policy and its policies, then
+// makes the trial CAs and approves their requests, all before the chart.
+// A default install leaves cert-manager as released.
+func TestEKSStackIssuerGuardInstall(t *testing.T) {
+	const flag = "--controllers=*,-certificaterequests-approver"
+	run, _ := managedRun(t, eksManagedInstallerEnv(), nil)
+	if status, reason, _ := eksRunAnswer(run); status != "SUCCESS" {
+		t.Fatalf("the installer answered %s: %s\n%s", status, reason, run.output)
+	}
+	args := guardControllerArgs(t, run)
+	if n := slices.Index(args, flag); n < 0 || n != len(args)-1 || slices.Contains(args[:n], flag) {
+		t.Errorf("cert-manager's controller runs with %v; want %s once, last", args, flag)
+	}
+	order := []string{
+		"helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d /tmp\n",
+		"helm upgrade --install cert-manager-approver-policy /tmp/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/values-approver-policy.yaml --wait --timeout 5m\n",
+		"kind: CertificateRequestPolicy\n",
+		"metadata: { name: aerolvm-root, namespace: cert-manager }\n",
+		"kubectl -n cert-manager patch certificaterequest aerolvm-root-1 --subresource=status --type=json -p ",
+		"kubectl -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p ",
+		"helm upgrade --install aerolvm ",
+	}
+	last := -1
+	for _, s := range order {
+		i := strings.Index(run.log, s)
+		if i < 0 || i < last {
+			t.Fatalf("the install does not run %q after %q", s, order[max(0, slices.Index(order, s)-1)])
+		}
+		last = i
+	}
+	if n := strings.Count(run.log, "patch certificaterequest"); n != 2 {
+		t.Errorf("the installer approved %d requests, want the two trial CAs' once each", n)
+	}
+	if !strings.Contains(run.log, `"type":"Approved","status":"True","reason":"AerolvmStackInstaller"`) {
+		t.Error("the installer's approval is not an Approved condition it names itself in")
+	}
+	if v := eksHelmValues(t, run.log, "/tmp/values-approver-policy.yaml"); guardStr(v, "image", "digest") != regexp.MustCompile(`(?m)^APPROVER_POLICY_IMAGE_DIGEST=(\S+)$`).FindStringSubmatch(eksInstallerScript(t, eksStack(t)))[1] {
+		t.Errorf("approver-policy's image is not pinned by digest: %v", v)
+	}
+
+	def := runEKSInstaller(t, eksInstallerScript(t, eksStack(t)), eksInstallerEnv(), eksChartValues(t), nil)
+	if def.err != nil {
+		t.Fatalf("the default install failed: %v\n%s", def.err, def.output)
+	}
+	if args := guardControllerArgs(t, def); slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "--controllers") }) {
+		t.Errorf("a default install changed cert-manager's controllers: %v", args)
+	}
+	for _, s := range []string{"approver-policy", "CertificateRequestPolicy", "patch certificaterequest"} {
+		if strings.Contains(def.log, s) {
+			t.Errorf("a default install ran %q", s)
+		}
+	}
+}
+
+// What the guard does when a request, the approval or the manifest is not
+// as it should be.
+func TestEKSStackIssuerGuardCases(t *testing.T) {
+	fixture := readRepoFile(t, "integration-tests", "safety", "testdata", "eks_stack", "cert-manager-controller.yaml")
+	const anchor = "          - --max-concurrent-challenges=60\n"
+	if strings.Count(fixture, anchor) != 1 {
+		t.Fatalf("the cert-manager fixture has %d %q lines, want 1", strings.Count(fixture, anchor), anchor)
+	}
+	manifest := func(t *testing.T, body string) string {
+		p := filepath.Join(t.TempDir(), "cert-manager.yaml")
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, tc := range []struct {
+		name     string
+		requests string
+		patch    bool
+		manifest string
+		reason   string
+		// patched are the requests the installer approved.
+		patched []string
+	}{
+		{
+			name:     "only the trial CAs' undecided requests are approved",
+			requests: `aerolvm-root-0 aerolvm-root False\nother-1 other \naerolvm-root-1 aerolvm-root \naerolvm-data-plane-ca-2 aerolvm-data-plane-ca True\naerolvm-data-plane-ca-3 aerolvm-data-plane-ca \n`,
+			patched:  []string{"aerolvm-data-plane-ca-3", "aerolvm-root-1"},
+		},
+		{
+			name: "the approval is refused", patch: true,
+			reason: "approving the cell's trial CA aerolvm-root (its request waits in namespace cert-manager)",
+		},
+		{
+			name: "a manifest with nowhere to put the flag", manifest: strings.Replace(fixture, anchor, "          - --max-concurrent-challenges=50\n", 1),
+			reason: "turning off cert-manager's own approval of certificate requests",
+		},
+		{
+			name: "a manifest with two places for it", manifest: fixture + "---\n" + fixture,
+			reason: "turning off cert-manager's own approval of certificate requests",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := map[string]string{}
+			if tc.requests != "" {
+				extra["STUB_CERT_REQUESTS"] = tc.requests
+			}
+			if tc.patch {
+				extra["STUB_PATCH_FAIL"] = "1"
+			}
+			if tc.manifest != "" {
+				extra["STUB_CERT_MANAGER"] = manifest(t, tc.manifest)
+			}
+			run, _ := managedRun(t, eksManagedInstallerEnv(), extra)
+			status, reason, _ := eksRunAnswer(run)
+			if tc.reason == "" {
+				if status != "SUCCESS" {
+					t.Fatalf("the installer answered %s: %s\n%s", status, reason, run.output)
+				}
+			} else {
+				if status != "FAILED" || !strings.Contains(reason, tc.reason) {
+					t.Fatalf("the installer answered %s %q, want FAILED with %q\n%s", status, reason, tc.reason, run.output)
+				}
+				if strings.Contains(run.log, "helm upgrade --install aerolvm ") {
+					t.Error("the chart was installed after the guard failed")
+				}
+				return
+			}
+			var patched []string
+			for _, m := range regexp.MustCompile(`patch certificaterequest (\S+) `).FindAllStringSubmatch(run.log, -1) {
+				patched = append(patched, m[1])
+			}
+			slices.Sort(patched)
+			if !slices.Equal(patched, tc.patched) {
+				t.Errorf("the installer approved %v, want %v", patched, tc.patched)
+			}
+		})
+	}
+}
