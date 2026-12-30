@@ -407,8 +407,8 @@ It checks the archive first, and writes nothing until every check passes:
 | `NoClusterID` | The backup has no `cluster_id=` line: take a new backup with this release. |
 | `ClusterIDMismatch` | The backup is of another cell than `--cluster-id`. |
 | `BackupTooNew` | A newer sandboxd took the backup. Restore it with that release or later. |
-| `NoNodeTLS` | `--node-tls` was given, but the backup was taken without `--with-node-tls`. |
-| `NodeTLSMismatch` | The files in `--node-tls` are not the backup's `node-tls/` files. |
+| `NoNodeTLS` | `--node-tls` was given, the backup holds no `node-tls/`, and the folder has no `ca.crt`, `node.crt` and `node.key` to check. |
+| `NodeTLSMismatch` | The files in `--node-tls` are not the backup's `node-tls/` files. Or, for a backup with no `node-tls/`, they are not this node's certificate, signed by the CA first in `ca.crt`, on the key in `node.key`. |
 
 A refusal exits with status 3, and its last line is
 `sandboxd restore: refused (<Refusal>): <why>`. The disk is left as it was.
@@ -431,9 +431,14 @@ folder.
 
 `--node-tls <dir>` is for a node whose certificate lives outside
 `/etc/sandboxd` (on Kubernetes, the node's cert Secret, mounted at
-`<dir>`). Its `ca.crt`, `node.crt` and `node.key` must be the same as the
-backup's `node-tls/` files. The restore never writes these files to disk:
-the Secret is their only place.
+`<dir>`). If the backup has `node-tls/` (taken with `--with-node-tls`),
+the folder's `ca.crt`, `node.crt` and `node.key` must be the same files.
+An online backup never has `node-tls/`: the running server does not put
+its private key in an archive. Then the folder is checked on its own. The
+first certificate in `ca.crt` must hash to `--cluster-id`. `node.crt` must
+name this node (`node:<node-id>`), be signed by that CA, and be the
+certificate of the key in `node.key`. The restore never writes these files
+to disk: the Secret is their only place.
 
 If the run stops part way (the pod or the machine died), sandboxd refuses
 to start on this disk, and says so. Run the same command again. It starts
@@ -463,7 +468,10 @@ an AerolCluster that exists, and refuses any change to it.
 
 With `spec.security.externalCA`, first make the Secret `nodeCertSecret`
 names from the backup's `node-tls/` files: `ca.crt`, `node.crt` as
-`tls.crt`, and `node.key` as `tls.key`. The operator checks it before it
+`tls.crt`, and `node.key` as `tls.key`. A scheduled backup (an online
+backup, from `cluster.backup`) has no `node-tls/`. For one of those, copy
+the old cell's `<cell>-server-0-cert` Secret, with its `ca.crt`, `tls.crt`
+and `tls.key`, while you still can. The operator checks it before it
 writes anything: the first certificate in `ca.crt` must hash to
 `clusterID`, and `tls.crt` must be server 0's certificate, signed by that
 CA, on the key in `tls.key`, an ECDSA P-256 key.
