@@ -113,6 +113,22 @@ func backupHeld(c *v1.AerolCluster) string {
 // finished runs into status.backup and the metrics. The caller logs its
 // error and goes on: a backup never stops the rest of the pass.
 func (r *ClusterReconciler) syncBackup(ctx context.Context, c *v1.AerolCluster) error {
+	if r.TrialsOnly {
+		// A shared operator holds no CronJob or Job rights (the chart
+		// grants it none, and refuses cluster.backup for its cells). A
+		// read here would start a cluster-wide informer the API server
+		// refuses, and the pass would wait on it for good. So nothing is
+		// read: a trial asking for backups is held, and the stale alert
+		// still counts, as for any cell that asks and gets none.
+		if c.Spec.Backup == nil {
+			forgetBackup(types.NamespacedName{Namespace: c.Namespace, Name: c.Name})
+			c.Status.Backup = nil
+			meta.RemoveStatusCondition(&c.Status.Conditions, CondBackup)
+			return nil
+		}
+		r.holdBackup(c, "Held", "the shared trial operator makes no backup schedule: hand the cell to an operator of its own first (Trial to paid)")
+		return nil
+	}
 	name := types.NamespacedName{Namespace: c.Namespace, Name: BackupCronJobName(c.Name)}
 	var have batchv1.CronJob
 	getErr := r.Get(ctx, name, &have)

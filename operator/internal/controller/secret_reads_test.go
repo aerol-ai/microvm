@@ -159,3 +159,69 @@ func TestSharedSteadyPassReadsNoSecretPastCache(t *testing.T) {
 		t.Fatalf("a steady pass read %d Secrets past the cache: %v", len(keys), keys)
 	}
 }
+
+// A shared operator's client (#2670 review, r3): a Secret comes from its
+// namespace's informer, never from the manager's cache; one the informer
+// does not hold is read past it, and counted; the cache-only reader stops
+// at the informer; a refused namespace is Forbidden, never read past.
+func TestSecretsByNamespace(t *testing.T) {
+	ctx := context.Background()
+	api := newSecretsAPI(labeledSecret("trial-a", "prod-admin", true), labeledSecret("trial-a", "enrollment", false), labeledSecret("kube-system", "aws", true))
+	api.refuse("kube-system", true)
+	secrets := api.cache(t)
+	past := &pastCacheLog{Reader: newFakeClient(t, labeledSecret("trial-a", "enrollment", false), labeledSecret("kube-system", "aws", true))}
+	cached := newFakeClient(t, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "aerolvm-pod-templates", Namespace: "trial-a"}})
+	c := SecretsByNamespace(noSecretGets{Client: cached, t: t}, past, secrets)
+	if NamespaceSecretsOf(c) != secrets || NamespaceSecretsOf(cached) != nil {
+		t.Fatal("NamespaceSecretsOf")
+	}
+	var s corev1.Secret
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "trial-a", Name: "prod-admin"}, &s); err != nil || len(past.take()) != 0 {
+		t.Fatalf("a labeled Secret: %v, or read past the informer", err)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "trial-a", Name: "enrollment"}, &s); err != nil || len(past.take()) != 1 {
+		t.Fatalf("an unlabeled Secret: %v, want one read past the informer", err)
+	}
+	if err := cacheOnly(c).Get(ctx, client.ObjectKey{Namespace: "trial-a", Name: "enrollment"}, &s); !apierrors.IsNotFound(err) || len(past.take()) != 0 {
+		t.Fatalf("cache only: %v, want the informer's NotFound and no read past it", err)
+	}
+	if err := cacheOnly(c).Get(ctx, client.ObjectKey{Namespace: "trial-a", Name: "aerolvm-pod-templates"}, &corev1.ConfigMap{}); err != nil {
+		t.Fatalf("cache only, a ConfigMap: %v", err)
+	}
+	if err := cacheOnly(c).List(ctx, &corev1.ConfigMapList{}); err != nil {
+		t.Fatalf("cache only, a list: %v", err)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "kube-system", Name: "aws"}, &s); !apierrors.IsForbidden(err) || len(past.take()) != 0 {
+		t.Fatalf("a namespace refused: %v, want Forbidden and no read past the informer", err)
+	}
+	sa := c.(secretAccess)
+	if err := sa.secretsIn(ctx, "trial-a"); err != nil {
+		t.Fatalf("secretsIn trial-a: %v", err)
+	}
+	if err := sa.secretsIn(ctx, "kube-system"); !apierrors.IsForbidden(err) {
+		t.Fatalf("secretsIn kube-system: %v", err)
+	}
+	sa.forgetSecretsIn("trial-a")
+	if secrets.Namespaces() != 0 {
+		t.Fatalf("%d namespaces read after forget", secrets.Namespaces())
+	}
+	// An operator of one cell: no check, nothing to forget.
+	plain := SecretsPastCache(cached, past).(secretAccess)
+	if err := plain.secretsIn(ctx, "kube-system"); err != nil {
+		t.Fatalf("one cell's operator: %v", err)
+	}
+	plain.forgetSecretsIn("trial-a")
+}
+
+// noSecretGets fails the test on a Secret read from the manager's cache.
+type noSecretGets struct {
+	client.Client
+	t *testing.T
+}
+
+func (n noSecretGets) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		n.t.Errorf("Secret %s read from the manager's cache", key)
+	}
+	return n.Client.Get(ctx, key, obj, opts...)
+}

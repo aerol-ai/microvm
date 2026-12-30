@@ -162,6 +162,9 @@ type refusal struct {
 	// counted refusals raise the identity-denial alert: a token Kubernetes
 	// would not vouch for, or a pod that is not who or where it says.
 	counted bool
+	// noMark: the refused pod is not annotated (a cell this operator does
+	// not run).
+	noMark bool
 }
 
 func (r *refusal) Error() string { return r.msg }
@@ -228,7 +231,7 @@ func (h *JoinIssuer) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	who := req.RemoteAddr
 	if pod != nil {
 		who = pod.Namespace + "/" + pod.Name
-		if rf.counted {
+		if rf.counted && !rf.noMark {
 			h.markRefused(ctx, pod, rf.msg)
 		}
 	}
@@ -351,11 +354,20 @@ func (h *JoinIssuer) issue(ctx context.Context, req *http.Request) (JoinGrant, *
 	// own, whose pods that operator serves.
 	var notRun string
 	if h.TrialsOnly {
-		_, notRun = sharedRefusal(&c)
+		var err error
+		if _, notRun, err = sharedRefusalIn(ctx, h.Client, &c); err != nil {
+			return JoinGrant{}, &pod, retry("reading namespace %s: %v", c.Namespace, err)
+		}
 	}
 	switch {
 	case notRun != "":
-		return JoinGrant{}, &pod, deny(http.StatusForbidden, "AerolCluster %s/%s gets no join token from this operator: %s", c.Namespace, c.Name, notRun)
+		// No mark on the pod: this operator writes nothing to a cell it
+		// does not run, and the API server refuses its writes outside a
+		// trial namespace. The pod's setup stops at the 403; the cell's
+		// own operator makes it again (cannotAskForToken).
+		rf := deny(http.StatusForbidden, "AerolCluster %s/%s gets no join token from this operator: %s", c.Namespace, c.Name, notRun)
+		rf.noMark = true
+		return JoinGrant{}, &pod, rf
 	case externalCA(&c):
 		return JoinGrant{}, &pod, deny(http.StatusConflict, "external-CA mode: a pod joins with its certificate, not a token")
 	case n.Annotations[v1.AnnotationMaintenance] == "true" || pod.Labels[v1.AnnotationMaintenance] == "true":
