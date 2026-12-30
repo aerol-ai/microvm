@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -26,6 +27,8 @@ type fakeS3 struct {
 	calls   []string
 	getErr  map[string]error
 	putErr  map[string]error
+	// bodyErr breaks the read of an object's body, after S3 answered.
+	bodyErr map[string]error
 }
 
 func newFake() *fakeS3 {
@@ -46,6 +49,9 @@ func (f *fakeS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*
 	b, ok := f.objects[key]
 	if !ok {
 		return nil, &types.NoSuchKey{}
+	}
+	if err := f.bodyErr[key]; err != nil {
+		return &s3.GetObjectOutput{Body: io.NopCloser(io.MultiReader(bytes.NewReader(b), iotest.ErrReader(err)))}, nil
 	}
 	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(b))}, nil
 }
@@ -438,6 +444,61 @@ func TestPublishReads(t *testing.T) {
 				t.Fatalf("wrote %v (%+v), want %v", wrote, res, tc.want)
 			}
 		})
+	}
+}
+
+// TestPublishBrokenRead: S3 answered, but its body broke off. That is a
+// failed read, as a refused one is: no write over what S3 may hold, the
+// error names the document, and nothing is known of it.
+func TestPublishBrokenRead(t *testing.T) {
+	f := newFake()
+	f.bodyErr = map[string]error{DiscoveryKey: errors.New("connection reset")}
+	f.set(DiscoveryKey, "d0")
+	p, _ := newPublisher(f)
+	getsBefore := counter(failures, "get")
+	res, err := p.Publish(context.Background(), docs("d1", "j1"))
+	if err == nil || !strings.Contains(err.Error(), "read s3://issuer/"+DiscoveryKey+": connection reset") {
+		t.Fatalf("Publish error = %v, want the broken read", err)
+	}
+	if !slices.Equal(res.Put, []string{JWKSKey}) || string(f.objects[DiscoveryKey]) != "d0" {
+		t.Fatalf("wrote %+v, and the discovery document is %q; want the JWKS alone", res, string(f.objects[DiscoveryKey]))
+	}
+	if got := counter(failures, "get") - getsBefore; got != 1 {
+		t.Fatalf("errors{get} went up by %d, want 1", got)
+	}
+	if _, ok := p.Held(DiscoveryKey); ok {
+		t.Fatal("known after a broken read")
+	}
+}
+
+// TestHeld: what S3 held at the last read or write, and nothing known
+// before the first or after a failed write. The answer is a copy.
+func TestHeld(t *testing.T) {
+	f := newFake()
+	p, c := newPublisher(f)
+	if _, ok := p.Held(JWKSKey); ok {
+		t.Fatal("known before any read")
+	}
+	f.set(DiscoveryKey, "d1")
+	publish(t, p, docs("d1", "j1"))
+	if b, ok := p.Held(JWKSKey); !ok || string(b) != "j1" {
+		t.Fatalf("after its write: %q %v", b, ok)
+	}
+	b, _ := p.Held(DiscoveryKey)
+	b[0] = 'x'
+	if again, _ := p.Held(DiscoveryKey); string(again) != "d1" {
+		t.Fatalf("a caller changed what it holds: %q", again)
+	}
+	f.putErr[JWKSKey] = errors.New("timeout")
+	c.t = c.t.Add(time.Second)
+	if _, err := p.Publish(context.Background(), docs("d1", "j2")); err == nil {
+		t.Fatal("the write did not fail")
+	}
+	if _, ok := p.Held(JWKSKey); ok {
+		t.Fatal("known after a failed write")
+	}
+	if b, ok := p.Held(DiscoveryKey); !ok || string(b) != "d1" {
+		t.Fatalf("the discovery document: %q %v", b, ok)
 	}
 }
 
