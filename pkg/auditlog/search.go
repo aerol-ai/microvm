@@ -83,9 +83,21 @@ func callerMatches(c *Caller, want string) bool {
 // report is VerifyNode's: a FAIL means the history the matches came from
 // does not hold up, and a caller must not present them as evidence.
 func SearchNode(ctx context.Context, in NodeInput, f SearchFilter, fn func(Event)) (NodeReport, error) {
-	return walkNode(ctx, in, func(ev Event) {
+	if fn == nil {
+		return SearchNodeAt(ctx, in, f, nil)
+	}
+	return SearchNodeAt(ctx, in, f, func(ev Event, _ int64) { fn(ev) })
+}
+
+// SearchNodeAt is SearchNode, and fn also gets each record's place in the
+// walk, 1 for the first. After the walk, the report's Witnessed(place) says
+// whether a witnessed head vouches for that record: a record after the
+// node's newest head links to it, but anyone who can write the export
+// could have added it.
+func SearchNodeAt(ctx context.Context, in NodeInput, f SearchFilter, fn func(ev Event, place int64)) (NodeReport, error) {
+	return walkNode(ctx, in, func(ev Event, place int64) {
 		if fn != nil && f.Match(ev) {
-			fn(ev)
+			fn(ev, place)
 		}
 	})
 }

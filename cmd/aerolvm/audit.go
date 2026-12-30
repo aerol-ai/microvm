@@ -361,6 +361,13 @@ func printAuditReport(w io.Writer, r auditReport) {
 			}
 			fmt.Fprintln(w)
 		}
+		if n.RecordsAfterNewestHead > 0 {
+			state := "the node's next head should cover them"
+			if n.AfterNewestHeadStale {
+				state = "no new head for longer than --max-lag: the node stopped writing, or someone added them after it did. The witness does not vouch for them"
+			}
+			fmt.Fprintf(w, "  after the newest witnessed head: %d records, %s\n", n.RecordsAfterNewestHead, state)
+		}
 		for _, p := range n.Pending {
 			state := "waiting for its records"
 			if p.Stale {
