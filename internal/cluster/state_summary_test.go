@@ -3,6 +3,7 @@ package cluster
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc64"
 	"io"
@@ -222,6 +223,26 @@ func TestStateSummaryRefusals(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, want: "state.bin: no such file"},
+		// raft refuses a snapshot whose meta.json has no CRC; so does the
+		// summary, before it decodes a byte.
+		{name: "a meta.json with no CRC", index: 10, edit: func(t *testing.T, dir string) {
+			p := filepath.Join(snapshotDirAt(t, dir, 10), raftSnapshotMeta)
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m map[string]any
+			if err := json.Unmarshal(raw, &m); err != nil || m["CRC"] == nil {
+				t.Fatalf("meta.json %s: %v", raw, err)
+			}
+			delete(m, "CRC")
+			if raw, err = json.Marshal(m); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, want: "state.bin does not match the CRC in meta.json"},
 		// raft skips a snapshot whose meta.json does not read; so does the
 		// summary, and the index is then not held.
 		{name: "an unreadable meta.json", index: 10, edit: func(t *testing.T, dir string) {
@@ -377,4 +398,49 @@ func TestStateSummaryFitsADrillReport(t *testing.T) {
 		t.Fatalf("the widest summary is %d bytes, over the drill's %d:\n%s", b.Len(), drillReportBudget, b.String())
 	}
 	t.Logf("%d lines, at most %d bytes", len(lines), b.Len())
+}
+
+// StateSummaryFits hands fits the picked snapshot's state.bin size before
+// it reads the file. A refusal stops it there: the file is not read (the
+// CRC pass would fail on this one) and the refusal comes back wrapped.
+func TestStateSummaryFits(t *testing.T) {
+	dir := summaryFolder(t)
+	size := func(index uint64) int64 {
+		st, err := os.Stat(filepath.Join(snapshotDirAt(t, dir, index), raftSnapshotState))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Size()
+	}
+	// index 0 is the newest snapshot, at 20.
+	for _, tc := range []struct{ index, at uint64 }{{10, 10}, {0, 20}} {
+		var seen int64
+		lines, err := StateSummaryFits(dir, tc.index, func(n int64) error { seen = n; return nil })
+		if want := size(tc.at); err != nil || len(lines) == 0 || seen != want {
+			t.Fatalf("index %d: fits saw %d, want %d; %d lines, %v", tc.index, seen, want, len(lines), err)
+		}
+	}
+
+	snap := snapshotDirAt(t, dir, 10)
+	raw, err := os.ReadFile(filepath.Join(snap, raftSnapshotState))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)/2] ^= 0xff
+	rewriteState(t, snap, raw, false)
+	tooBig := errors.New("too big")
+	lines, err := StateSummaryFits(dir, 10, func(int64) error { return tooBig })
+	if !errors.Is(err, tooBig) || lines != nil {
+		t.Fatalf("a refusal: %v, %v", lines, err)
+	}
+	// Without the refusal the same file is read, and fails its CRC.
+	if _, err := StateSummaryFits(dir, 10, func(int64) error { return nil }); err == nil || !strings.Contains(err.Error(), "does not match the CRC") {
+		t.Fatalf("read after a pass: %v", err)
+	}
+	if err := os.Remove(filepath.Join(snap, raftSnapshotState)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StateSummaryFits(dir, 10, func(int64) error { return nil }); err == nil || !strings.Contains(err.Error(), "state.bin: no such file") {
+		t.Fatalf("no state.bin: %v", err)
+	}
 }

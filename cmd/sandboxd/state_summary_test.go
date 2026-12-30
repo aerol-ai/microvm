@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/gob"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -121,4 +123,134 @@ func TestDefaultRaftDir(t *testing.T) {
 	if got := defaultRaftDir(); got != "/data/raft" {
 		t.Errorf("SB_RAFT_DATA_DIR = %s", got)
 	}
+}
+
+// fakeCgroup points the memory-limit check at files in a temp folder: v2
+// and v1 hold those files' contents, and "" leaves a file out.
+func fakeCgroup(t *testing.T, v2, v1 string) {
+	t.Helper()
+	dir := t.TempDir()
+	files := []string{filepath.Join(dir, "memory.max"), filepath.Join(dir, "memory.limit_in_bytes")}
+	for i, body := range []string{v2, v1} {
+		if body == "" {
+			continue
+		}
+		if err := os.WriteFile(files[i], []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := cgroupMemoryFiles
+	cgroupMemoryFiles = files
+	t.Cleanup(func() { cgroupMemoryFiles = old })
+}
+
+// Before it decodes, state-summary checks state.bin against the memory
+// limit. Too big, it decodes nothing: it prints the size and the limit
+// with result=too_big and exits 3. The state.bin here fails its CRC, so a
+// decode (or a read) before the check would exit 1 instead.
+func TestStateSummaryCLIMemoryLimit(t *testing.T) {
+	const fits, tight = "1073741824\n", "52428800\n"
+	for _, tc := range []struct {
+		name, v2, v1 string
+		tooBig       bool
+		limit        string
+		warn         bool
+	}{
+		{name: "v2 under the limit", v2: fits},
+		{name: "v2 over the limit", v2: tight, tooBig: true, limit: "52428800"},
+		{name: "v2 with no limit", v2: "max\n"},
+		{name: "v1 over the limit", v1: tight, tooBig: true, limit: "52428800"},
+		{name: "v1 with no limit", v1: "9223372036854771712\n"},
+		{name: "v2 first", v2: fits, v1: tight},
+		{name: "no cgroup"},
+		{name: "a limit that is not a number", v2: "lots\n", warn: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeCgroup(t, tc.v2, tc.v1)
+			dir := summaryRaftDir(t)
+			state := filepath.Join(snapshotDir(t, dir, 10), "state.bin")
+			st, err := os.Stat(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rep := filepath.Join(t.TempDir(), "termination-log")
+			var stdout, stderr bytes.Buffer
+			if tc.tooBig {
+				raw, _ := os.ReadFile(state)
+				raw[len(raw)/2] ^= 0xff
+				if err := os.WriteFile(state, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			code := runStateSummaryCLI([]string{"--raft-dir", dir, "--index", "10", "--report-file", rep}, &stdout, &stderr)
+			raw, _ := os.ReadFile(rep)
+			if string(raw) != stdout.String() || strings.Contains(stderr.String(), "warning") != tc.warn {
+				t.Fatalf("exit %d, report %q, stdout %q, stderr %s", code, raw, stdout.String(), stderr.String())
+			}
+			if !tc.tooBig {
+				if code != 0 || !strings.Contains(stdout.String(), "state.raft_index=10\n") {
+					t.Fatalf("exit %d:\n%s\n%s", code, stdout.String(), stderr.String())
+				}
+				return
+			}
+			want := "memory_limit_bytes=" + tc.limit + "\nresult=too_big\nstate_bin_bytes=" + strconv.FormatInt(st.Size(), 10) + "\n"
+			if code != 3 || stdout.String() != want || !strings.Contains(stderr.String(), "nothing was decoded") {
+				t.Fatalf("exit %d, stdout %q, want %q\nstderr %s", code, stdout.String(), want, stderr.String())
+			}
+		})
+	}
+}
+
+// summaryTooBig refuses above 90% of the limit, by the byte. size 8 needs
+// 80 MiB + 400 bytes, which is 90% of 93207200 exactly.
+func TestSummaryTooBig(t *testing.T) {
+	for _, tc := range []struct {
+		size, limit int64
+		want        bool
+	}{
+		{8, 93207200, false},
+		{8, 93207198, true},
+		{0, 1 << 30, false},
+		{20 << 20, 1 << 30, true},
+		{math.MaxInt64 / 2, math.MaxInt64, true},
+		{1 << 20, math.MaxInt64, false},
+	} {
+		if got := summaryTooBig(tc.size, tc.limit); got != tc.want {
+			t.Errorf("size %d, limit %d: too big %v, want %v", tc.size, tc.limit, got, tc.want)
+		}
+	}
+}
+
+// A limit file that cannot be read is an error, not "no limit".
+func TestMemoryLimitUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	old := cgroupMemoryFiles
+	cgroupMemoryFiles = []string{dir}
+	t.Cleanup(func() { cgroupMemoryFiles = old })
+	if n, err := memoryLimit(); err == nil || n != 0 {
+		t.Fatalf("a folder as the limit file: %d, %v", n, err)
+	}
+	cgroupMemoryFiles = []string{filepath.Join(dir, "memory.max")}
+	if err := os.WriteFile(cgroupMemoryFiles[0], []byte("0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := memoryLimit(); err == nil || n != 0 {
+		t.Fatalf("a limit of 0: %d, %v", n, err)
+	}
+}
+
+// snapshotDir is the folder of the snapshot at index in a Raft folder.
+func snapshotDir(t *testing.T, raftDir string, index uint64) string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(raftDir, "snapshots"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "2-"+strconv.FormatUint(index, 10)+"-") {
+			return filepath.Join(raftDir, "snapshots", e.Name())
+		}
+	}
+	t.Fatalf("no snapshot at %d in %s", index, raftDir)
+	return ""
 }

@@ -88,7 +88,15 @@ func TestPodProof(t *testing.T) {
 	args, err := json.Marshal(podProofArgs{Input: b.archive, SHA256: b.sum, ClusterID: b.clusterID, NodeID: "cell-a-server-0",
 		Advertise: "cell-a-server-0.cell-a.new.svc", NodeTLS: sec, Target: dst, RootOnly: rootOnly})
 	must(err)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestPodProofChild$", "-test.v", "-test.count=1")
+	// go test builds the binary in a folder only root may enter, so the
+	// child runs a copy in the folder it may.
+	bin, err := os.ReadFile(os.Args[0])
+	must(err)
+	child := filepath.Join(base, "nodeops.test")
+	must(os.WriteFile(child, bin, 0o755))
+	must(os.Chmod(child, 0o755))
+	cmd := exec.Command(child, "-test.run=^TestPodProofChild$", "-test.v", "-test.count=1")
+	cmd.Dir = base
 	cmd.Env = append(os.Environ(), "PODPROOF_CHILD="+string(args), "TMPDIR="+tmp)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: podUID, Gid: podUID, Groups: []uint32{podUID}}}
 	out, err := cmd.CombinedOutput()
@@ -141,6 +149,8 @@ func TestPodProofChild(t *testing.T) {
 	}
 	if _, err := os.ReadFile(a.RootOnly); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("read a root-only file: %v", err)
+	} else {
+		t.Logf("could not read a root-only file: %v", err)
 	}
 	for _, f := range nodeTLSFiles {
 		info, err := os.Stat(filepath.Join(a.NodeTLS, f))

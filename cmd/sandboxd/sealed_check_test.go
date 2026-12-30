@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"os"
 	"path/filepath"
@@ -339,5 +340,89 @@ func TestSealedCheckErrors(t *testing.T) {
 	code = runSealedCheckCLI([]string{"--env-file", n.env, "--report-file", filepath.Join(n.dir, "no", "such", "dir", "log")}, &bytes.Buffer{}, &stderrB)
 	if code != 1 || !strings.Contains(stderrB.String(), "--report-file") {
 		t.Fatalf("unwritable report: exit %d\n%s", code, stderrB.String())
+	}
+}
+
+// Every page is read, not only the first: with a page of 1, 2 or 3 and
+// three sandboxes, each kind's count is still 3, and both cluster-secret
+// copies are counted.
+func TestSealedCheckReadsEveryPage(t *testing.T) {
+	n := newSealedNode(t)
+	c, err := secrets.NewCipherFromKey(n.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.fill(t, c, "sb-c")
+	want := strings.ReplaceAll(sealedAllOpen, ".opened=2\n", ".opened=3\n")
+	old := sealedPage
+	t.Cleanup(func() { sealedPage = old })
+	for _, page := range []int{1, 2, 3} {
+		sealedPage = page
+		if code, out, stderr, _ := n.check(t); code != 0 || out != want {
+			t.Fatalf("page %d: exit %d:\n%s\nwant:\n%s\n%s", page, code, out, want, stderr)
+		}
+	}
+}
+
+// A cluster-secret copy that fails is enough for result=failed, when every
+// other value opens: a copy sealed under another key, and an empty copy
+// (the store never writes one, so a restore that has one lost it).
+func TestSealedCheckFailsOnAClusterSecretAlone(t *testing.T) {
+	const want = `custody=file
+result=failed
+sealed.cluster_secrets.failed=1
+sealed.cluster_secrets.not_checked=1
+sealed.cluster_secrets.opened=0
+sealed.env.failed=0
+sealed.env.opened=2
+sealed.mounts.failed=0
+sealed.mounts.opened=2
+sealed.registry_auth.failed=0
+sealed.registry_auth.opened=2
+sealed.toolbox_token.failed=0
+sealed.toolbox_token.opened=2
+`
+	// Each case swaps the server-key copy's bytes in place. The store
+	// would never write either, so the row is set with SQL.
+	for _, tc := range []struct {
+		name    string
+		payload func(t *testing.T) []byte
+	}{
+		{"a copy under another key", func(t *testing.T) []byte {
+			key, _ := secrets.NewServerKey()
+			other, err := secrets.NewCipherFromKey(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := secrets.SealBinding{SandboxID: "sb-a", IncarnationID: "inc-sb-a", Ref: secrets.FormatRef("sb-a", "inc-sb-a", 1), Version: 1, Generation: 1}
+			sealed, err := secrets.SealRawEnvelopeBound(other, []byte(`{"env":{"K":"`+sealedMarker+`"}}`), []string{"n1"}, b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return sealed
+		}},
+		{"an empty copy", func(*testing.T) []byte { return []byte{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newSealedNode(t)
+			db, err := sql.Open("sqlite3", n.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := db.Exec(`UPDATE cluster_secrets SET sealed_payload = ? WHERE sandbox_id = 'sb-a'`, tc.payload(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows, _ := res.RowsAffected(); rows != 1 {
+				t.Fatalf("changed %d copies", rows)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			code, out, stderr, report := n.check(t)
+			if code != 1 || out != want || report != out {
+				t.Fatalf("exit %d:\n%s\nwant:\n%s\n%s", code, out, want, stderr)
+			}
+		})
 	}
 }

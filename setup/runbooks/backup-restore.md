@@ -37,7 +37,12 @@ server also logs a warning: a cell restored from this backup cannot fail
 those sandboxes over to another node. The manifest also has the snapshot's
 state summary: `state.` lines with record counts, which `sandboxd
 state-summary` prints again from a restored disk (see [Restore
-Drill](#restore-drill)). The backup adds disk reads and writes
+Drill](#restore-drill)). The summary is only written when the snapshot's
+`state.bin` is 16 MiB or less. To make it, the live server decodes the
+snapshot, at about 45 bytes of memory for each byte of `state.bin`, on top
+of the state it already holds. A backup must never put the server it copies
+at risk. Above 16 MiB the manifest has no `state.` lines, and a restore drill
+reads that as not checked. The backup adds disk reads and writes
 on the Raft disk while it runs: raft writes a full snapshot, as it does on
 its own from time to time, and the copy reads it back.
 `sandboxd restore` and `sandboxd restore --bootstrap` read it like any other
@@ -911,6 +916,23 @@ manifest equals a line of the output, and no line is extra. An index that
 no snapshot has is an error (exit 1). The command never reads another
 snapshot instead.
 
+Before it decodes, `state-summary` checks the size of `state.bin` against
+the container's memory limit. It reads the limit from
+`/sys/fs/cgroup/memory.max` (cgroup v2), else from
+`/sys/fs/cgroup/memory/memory.limit_in_bytes` (cgroup v1). `max` means no
+limit. If 80 MiB + 50 × the size of `state.bin` is more than 90% of the
+limit, it decodes nothing. It prints the size and the limit and exits 3:
+
+```text
+memory_limit_bytes=1073741824
+result=too_big
+state_bin_bytes=31457280
+```
+
+Exit 3 means not checked, not failed. To check that snapshot, give the
+pod more memory. A pod with 1 GiB checks a `state.bin` up to about 16.8
+MiB, so it checks every snapshot an online backup summarizes.
+
 `sandboxd sealed-check` opens every value the database keeps sealed under
 the server key: each sandbox's env, mounts, registry auth and toolbox
 token, and the local copies of cluster secrets. It reads the key as
@@ -935,6 +957,8 @@ sealed.env.opened=840
   key at all it prints `key=missing`. It never makes a key.
 - `not_checked` counts cluster-secret copies a key store wraps. The server
   key cannot check those.
+- An empty cluster-secret copy counts as failed. sandboxd never writes one,
+  so the restore lost that value.
 
 With custody `file`, the server key is in the backup: an online backup
 takes `credential_encryption.key` and its `.ring`, and the restore puts them
@@ -961,10 +985,11 @@ In a pod, as a restore drill runs them:
   target disk, so that disk needs room for the archive and for what it
   restores.
 - `state-summary` holds one decoded snapshot in memory: about 80 MB, plus
-  about 45 bytes for each byte of the snapshot's `state.bin`. 1 GiB fits a
-  `state.bin` of about 20 MB, or about 25 MB with `GOMEMLIMIT=800MiB` set in
-  the pod. sandboxd needs more than that to load the same snapshot when it
-  starts.
+  about 45 bytes for each byte of the snapshot's `state.bin`. It checks the
+  pod's memory limit first, and refuses (exit 3) a `state.bin` it could not
+  decode under it: in 1 GiB, one over about 16.8 MiB. `GOMEMLIMIT=800MiB`
+  in the pod lowers its peak further. sandboxd needs more memory than this
+  to load the same snapshot when it starts.
 - A summary's report is at most about 2.1 KB, and `sealed-check`'s is under
   1 KB.
 

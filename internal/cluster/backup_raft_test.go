@@ -1034,3 +1034,57 @@ func TestOutsideRaftFolders(t *testing.T) {
 		}
 	}
 }
+
+// An online backup decodes its snapshot copy for the summary inside the
+// live server, so it does so only up to maxOnlineSummaryStateBytes. Above
+// that it writes no state lines, and the backup itself still succeeds: a
+// drill reads no lines as not checked.
+func TestBackupRaftSummaryCap(t *testing.T) {
+	var c Cluster
+	for _, tc := range []struct {
+		bytes int64
+		want  bool
+	}{
+		// The cap is 16 MiB, written out: raising it is a decision about
+		// a live server's memory, not an edit.
+		{1, true},
+		{16 << 20, true},
+		{16<<20 + 1, false},
+	} {
+		if got := c.summarizesOnline(tc.bytes); got != tc.want {
+			t.Errorf("a %d-byte state.bin: summarized %v, want %v", tc.bytes, got, tc.want)
+		}
+	}
+	c.backupSummaryMaxForTest = 10
+	if c.summarizesOnline(10) != true || c.summarizesOnline(11) != false {
+		t.Fatal("a test's cap is not the one used")
+	}
+	if testing.Short() {
+		t.Skip("integration test: requires real raft socket")
+	}
+
+	ctx := context.Background()
+	live, cleanup := newTestCluster(t, "srv-summary-cap", true, nil)
+	defer cleanup()
+	waitForLeader(t, live, 10*time.Second)
+	for i := range 5 {
+		placeForBackup(t, live, fmt.Sprintf("sb-cap-%d", i))
+	}
+	under, err := backupRaft(live, ctx, filepath.Join(t.TempDir(), "raft"))
+	if err != nil || len(under.Summary) == 0 {
+		t.Fatalf("under the cap: %d lines, %v", len(under.Summary), err)
+	}
+	live.backupSummaryMaxForTest = under.SnapshotBytes / 2
+	dir := filepath.Join(t.TempDir(), "raft")
+	over, err := backupRaft(live, ctx, dir)
+	if err != nil {
+		t.Fatalf("over the cap the backup still succeeds: %v", err)
+	}
+	if over.SnapshotBytes <= live.backupSummaryMaxForTest || len(over.Summary) != 0 {
+		t.Fatalf("over the cap: a %d-byte state.bin, cap %d, %d lines", over.SnapshotBytes, live.backupSummaryMaxForTest, len(over.Summary))
+	}
+	// The copy is whole: a summary of it on another machine still works.
+	if lines, err := StateSummary(dir, over.SnapshotIndex); err != nil || len(lines) == 0 {
+		t.Fatalf("the copy over the cap: %d lines, %v", len(lines), err)
+	}
+}

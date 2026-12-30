@@ -54,8 +54,9 @@ custody, or no server key).
 // command's to read.
 const exitNotChecked = 3
 
-// sealedPage is how many values sealed-check reads at a time.
-const sealedPage = 500
+// sealedPage is how many values sealed-check reads at a time. A var so a
+// test can prove the pages after the first are read.
+var sealedPage = 500
 
 // sealedCount is one kind's tally.
 type sealedCount struct{ opened, failed, notChecked int }
@@ -230,6 +231,9 @@ func sealedCheck(ctx context.Context, r *store.SealedReader, c *secrets.Cipher, 
 		}
 		for _, row := range rows {
 			if len(row.SealedPayload) == 0 {
+				// The store never writes an empty copy (PutClusterSecret
+				// refuses one): this row lost its value.
+				n.failed++
 				continue
 			}
 			err := secrets.CheckLocalEnvelope(row.SealedPayload, c)

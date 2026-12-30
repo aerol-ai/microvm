@@ -1,11 +1,15 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -39,7 +43,17 @@ on the restored disk. It only reads, with sandboxd running or not.
   --report-file <path>  also write the lines to <path>, or the error's line,
                         at most 4096 bytes (a pod's /dev/termination-log)
 
-Exit status: 0 on success, 1 when the snapshot cannot be read, 2 for a usage error.
+Before it decodes, it checks the snapshot's state.bin against this
+container's memory limit (cgroup memory.max, else memory.limit_in_bytes).
+When decoding would take more than 90% of the limit, it decodes nothing and
+prints instead:
+
+  memory_limit_bytes=<limit>
+  result=too_big
+  state_bin_bytes=<size>
+
+Exit status: 0 on success, 1 when the snapshot cannot be read, 2 for a usage
+error, 3 when state.bin is too big to decode under the memory limit.
 `
 
 func runStateSummaryCLI(args []string, stdout, stderr io.Writer) int {
@@ -66,7 +80,23 @@ func runStateSummaryCLI(args []string, stdout, stderr io.Writer) int {
 	if raftDir == "" {
 		raftDir = defaultRaftDir()
 	}
-	lines, err := cluster.StateSummary(raftDir, index)
+	limit, err := memoryLimit()
+	if err != nil {
+		// No limit read is no check: the decode is what it was before
+		// the check, and a kill for memory reads as not checked too.
+		fmt.Fprintf(stderr, "warning: %s: %v; decoding without a memory check\n", name, err)
+	}
+	lines, err := cluster.StateSummaryFits(raftDir, index, func(size int64) error {
+		if limit > 0 && summaryTooBig(size, limit) {
+			return &tooBigError{size: size, limit: limit}
+		}
+		return nil
+	})
+	if tb := (*tooBigError)(nil); errors.As(err, &tb) {
+		fmt.Fprintf(stderr, "%s: %v\n", name, err)
+		printSorted(rep.tee(stdout), []string{"result=too_big", fmt.Sprintf("state_bin_bytes=%d", tb.size), fmt.Sprintf("memory_limit_bytes=%d", tb.limit)})
+		return rep.finish(exitNotChecked, name, stderr)
+	}
 	if err != nil {
 		line := fmt.Sprintf("%s: %v", name, err)
 		fmt.Fprintln(stderr, line)
@@ -91,4 +121,61 @@ func defaultRaftDir() string {
 		db = "/var/lib/sandboxd/state.db"
 	}
 	return filepath.Join(filepath.Dir(db), "raft")
+}
+
+// Decoding a snapshot takes about 80 MB plus about 45 bytes for each byte
+// of state.bin (measured up to a 45 MB state.bin). The check uses 50 bytes
+// and refuses above 90% of the limit: a decode the kernel kills for memory
+// leaves only an OOMKilled pod, while a refusal says what was too big. The
+// 10% left is for the Go runtime's own slack and the rest of the process.
+const (
+	summaryBaseBytes    = 80 << 20
+	summaryBytesPerByte = 50
+)
+
+// summaryTooBig says whether decoding a state.bin of size bytes needs more
+// than 90% of a memory limit of limit bytes.
+func summaryTooBig(size, limit int64) bool {
+	if size > (math.MaxInt64-summaryBaseBytes)/summaryBytesPerByte {
+		return true
+	}
+	return summaryBaseBytes+summaryBytesPerByte*size > limit-limit/10
+}
+
+// tooBigError is a state.bin too big to decode under the memory limit.
+type tooBigError struct{ size, limit int64 }
+
+func (e *tooBigError) Error() string {
+	return fmt.Sprintf("state.bin is %d bytes: decoding it takes more than 90%% of the %d-byte memory limit; nothing was decoded", e.size, e.limit)
+}
+
+// cgroupMemoryFiles hold this process's memory limit: cgroup v2's
+// memory.max, then cgroup v1's memory.limit_in_bytes. A container sees its
+// own cgroup at these paths.
+var cgroupMemoryFiles = []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}
+
+// memoryLimit is the memory limit from the first of cgroupMemoryFiles that
+// exists: 0 when it is "max" (no limit) or when none exists (not Linux, or
+// no cgroup mounted). A file that exists and does not read as a limit is an
+// error.
+func memoryLimit() (int64, error) {
+	for _, p := range cgroupMemoryFiles {
+		raw, err := os.ReadFile(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("the memory limit: %w", err)
+		}
+		s := strings.TrimSpace(string(raw))
+		if s == "max" {
+			return 0, nil
+		}
+		n, err := strconv.ParseInt(s, 10, 64)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("the memory limit in %s: %q is not a number of bytes", p, s)
+		}
+		return n, nil
+	}
+	return 0, nil
 }

@@ -63,9 +63,29 @@ type snapshotFileMeta struct {
 // It reads only: the CRC in meta.json is checked, as raft checks it before
 // a restore, and the payload is decoded as Restore decodes it.
 func StateSummary(raftDir string, index uint64) ([]string, error) {
+	return StateSummaryFits(raftDir, index, nil)
+}
+
+// StateSummaryFits is StateSummary that first hands fits the size of the
+// state.bin it picked, before it reads a byte of it. When fits returns an
+// error, nothing is read or decoded, and the error is returned wrapped: a
+// caller with a memory limit refuses a file too big for it to decode. The
+// size is the picked snapshot's, so a newer snapshot written meanwhile
+// is never the one checked in its place. A nil fits checks nothing.
+func StateSummaryFits(raftDir string, index uint64, fits func(stateBytes int64) error) ([]string, error) {
 	meta, dir, err := pickSnapshot(filepath.Join(raftDir, raftSnapshotsDir), index)
 	if err != nil {
 		return nil, err
+	}
+	path := filepath.Join(dir, raftSnapshotState)
+	if fits != nil {
+		st, err := os.Stat(path)
+		if err != nil {
+			return nil, fmt.Errorf("state summary: %w", err)
+		}
+		if err := fits(st.Size()); err != nil {
+			return nil, fmt.Errorf("state summary: snapshot %s: %w", meta.ID, err)
+		}
 	}
 	// state.bin is read twice, never held whole: once for its CRC, then
 	// to decode. A drill's pod has 1 GiB, and the file is the cell's whole
@@ -74,7 +94,6 @@ func StateSummary(raftDir string, index uint64) ([]string, error) {
 	// the payload's one message while it decodes: that, and what it
 	// decodes to, are the memory this takes. sandboxd's own Restore takes
 	// more (it reads the file whole first).
-	path := filepath.Join(dir, raftSnapshotState)
 	h := crc64.New(crc64.MakeTable(crc64.ECMA))
 	if err := readInto(h, path); err != nil {
 		return nil, fmt.Errorf("state summary: %w", err)
