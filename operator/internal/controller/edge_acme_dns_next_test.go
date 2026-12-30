@@ -370,6 +370,12 @@ func TestNextACMEDNSLoginRefused(t *testing.T) {
 		}
 		return cl.Create(ctx, obj, opts...)
 	}}
+	reasonFails := interceptor.Funcs{Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if obj.GetName() == NextACMEDNSLoginSecret("prod") {
+			return webhookDenialInReason(obj)
+		}
+		return cl.Create(ctx, obj, opts...)
+	}}
 	bad := newLogin
 	bad.FullDomain = "sub-1.acme.localhost"
 	for _, tc := range []struct {
@@ -385,6 +391,7 @@ func TestNextACMEDNSLoginRefused(t *testing.T) {
 		{"a login Secret that is not this cell's", nil, nil, []client.Object{notOurs}, newLogin, "cannot put it in the login Secret: Secret aerolvm-system/edge-acme-dns-login is there and is not this cell's"},
 		{"a held Secret that is not this cell's", nil, nil, []client.Object{nextNotOurs}, newLogin, "cannot write Secret prod-edge-acme-dns-next"},
 		{"a held Secret the cluster refuses", nil, &writeFails, nil, newLogin, "cannot write Secret prod-edge-acme-dns-next, to hold the new acme-dns login for sub-1.acme.aerol.net: the write failed (reason Forbidden); the next pass tries again"},
+		{"a held Secret refused with the password in the reason", nil, &reasonFails, nil, newLogin, "cannot write Secret prod-edge-acme-dns-next, to hold the new acme-dns login for sub-1.acme.aerol.net: the write failed (reason Unknown); the next pass tries again"},
 		{"a login that is not one", nil, nil, nil, bad, "the remote cell offers an acme-dns login this operator refuses"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -818,6 +825,17 @@ func webhookDenial(obj client.Object) error {
 		Message: `admission webhook "secrets.policy.example" denied the request: data.password "` + quoted + `" is not allowed here`}}
 }
 
+// webhookDenialInReason is a webhook that quotes the Secret in its
+// result.reason, which the API server copies to the error as it is.
+func webhookDenialInReason(obj client.Object) error {
+	quoted := ""
+	if s, ok := obj.(*corev1.Secret); ok {
+		quoted = string(s.Data["password"])
+	}
+	return &apierrors.StatusError{ErrStatus: metav1.Status{Status: metav1.StatusFailure, Code: 403,
+		Reason: metav1.StatusReason("data.password " + quoted + " is not allowed"), Message: "denied"}}
+}
+
 // The one-way switch waits for nextLoginConfirmations OK answers in a
 // row, each from its own lookup. Passes that read one answer again do not
 // count, and an answer that is not OK starts the count again.
@@ -1052,6 +1070,7 @@ func TestDeleteHeldNextLoginLogsNoPassword(t *testing.T) {
 		want string
 	}{
 		{"a webhook's denial", webhookDenial, `"reason"="Forbidden"`},
+		{"a webhook's reason that quotes it", webhookDenialInReason, `"reason"="Unknown"`},
 		{"no API status", func(client.Object) error { return errors.New("connection reset: " + newLogin.Password) }, `"reason"="Unknown"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

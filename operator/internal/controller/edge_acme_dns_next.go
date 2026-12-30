@@ -308,14 +308,28 @@ func writeRefused(err error) string {
 }
 
 // reasonCode is the API server's reason code for err, or "Unknown" for an
-// error with no API status (a connection that broke). The error's message
-// is never put in an event or a log line: an admission webhook's answer
-// may quote the object it refused, and a login Secret holds a password.
+// error with no API status (a connection that broke) or a reason that is
+// not one of Kubernetes' own. The error's message is never put in an event
+// or a log line: an admission webhook's answer may quote the object it
+// refused, and a login Secret holds a password. Its reason can too: the
+// API server copies a webhook's result.reason as it is (ToStatusErr), so
+// only the reasons Kubernetes defines pass.
 func reasonCode(err error) string {
-	if reason := apierrors.ReasonForError(err); reason != metav1.StatusReasonUnknown {
+	if reason := apierrors.ReasonForError(err); knownReasons[reason] {
 		return string(reason)
 	}
 	return "Unknown"
+}
+
+// knownReasons are the metav1.StatusReason constants but Unknown.
+var knownReasons = map[metav1.StatusReason]bool{
+	metav1.StatusReasonUnauthorized: true, metav1.StatusReasonForbidden: true, metav1.StatusReasonNotFound: true,
+	metav1.StatusReasonAlreadyExists: true, metav1.StatusReasonConflict: true, metav1.StatusReasonGone: true,
+	metav1.StatusReasonInvalid: true, metav1.StatusReasonServerTimeout: true, metav1.StatusReasonStoreReadError: true,
+	metav1.StatusReasonTimeout: true, metav1.StatusReasonTooManyRequests: true, metav1.StatusReasonBadRequest: true,
+	metav1.StatusReasonMethodNotAllowed: true, metav1.StatusReasonNotAcceptable: true,
+	metav1.StatusReasonRequestEntityTooLarge: true, metav1.StatusReasonUnsupportedMediaType: true,
+	metav1.StatusReasonInternalError: true, metav1.StatusReasonExpired: true, metav1.StatusReasonServiceUnavailable: true,
 }
 
 // switchACMEDNSLogin writes l into the login Secret, which syncEdgeACMEDNS
