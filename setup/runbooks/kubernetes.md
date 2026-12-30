@@ -561,6 +561,42 @@ gets no upgrade and no certificate renewal. The alert's `reason` says why:
 - `OtherNamespace`: set `gatewayRef.namespace` to the cell's own
   namespace, or leave it out.
 
+## AerolVMCellLimitsBehind
+
+*A trial cell.*
+
+**What it means.** For 10 minutes, a server has run older caps than the
+operator wrote into the cell's limits file, or than another server of the
+cell runs (that part fires even while the operator is down). A server
+reads the file again within a minute or two of a change (see
+[Change a trial's caps](#change-a-trials-caps)). So the server that is
+behind did not get the file, or cannot use it. Until it does, the cell
+may take more sandboxes or workers than the trial allows, or fewer.
+
+**Check.**
+
+- The server's log. It names the file and why it cannot use it, on each
+  change: `kubectl logs <cluster>-server-0 -n <namespace> -c agent | grep "cell limits file"`.
+- The file the operator wrote:
+  `kubectl get configmap <cluster>-cell-limits -n <namespace> -o jsonpath='{.data.limits\.json}'`.
+- The caps the server runs, and their generation, on its metrics:
+  `aerolvm_cluster_cell_max_sandboxes`, `aerolvm_cluster_cell_max_workers`
+  and `aerolvm_cluster_cell_limits_generation`. Generation 0: the server
+  is set to read a file and finds none, so it runs the caps it started
+  with.
+
+**Fix.**
+
+- The file is wrong (the log says so): something other than the operator
+  wrote it. At each pass the operator writes the file again when it does
+  not hold the spec's caps. If it stays wrong, the operator is not
+  running the cell: check its log, and
+  [AerolVMCellHasNoOperator](#aerolvmcellhasnooperator).
+- The server finds no file: check that the pod mounts the
+  `cell-limits` volume, and that kubelet is healthy on its Kubernetes
+  node. Deleting the server pod makes it again with the file; on a trial,
+  new sandboxes get `503` for a few seconds.
+
 ## AerolVMHeadroomLow
 
 **What it means.** In one zone (or the whole install, when pods carry no
@@ -2399,18 +2435,43 @@ again.
 ### Change a trial's caps
 
 Edit `maxSandboxes` or `maxWorkers` under
-`spec.orchestrator.controlOnly.trial`. A server reads its caps only when
-it starts. So the operator restarts the trial's one server with the new
-caps. **New sandboxes get `503` for a few seconds while it restarts.**
-One server survives nothing, and this is the cost. Running sandboxes
-keep running. The `AerolCluster` gets a `CellLimitsRestart` Warning event
-that says so. An upgrade of a trial restarts its server the same way.
+`spec.orchestrator.controlOnly.trial`. Nothing restarts. The operator
+writes the new caps into the cell's limits file, the ConfigMap
+`<cluster>-cell-limits` (key `limits.json`). Each server mounts it and
+reads it again when it changes. kubelet passes a change on within a
+minute or two, so for that long the servers may still run the old caps.
+A trial sells a number, not a hard safety limit, so that is fine.
 
 At a cap, the cell refuses a new sandbox with `429 cell_sandbox_limit`,
 and a new worker's join with `403 worker_limit`. Every sandbox the cell
-has placed counts, stopped ones too.
+has placed counts, stopped ones too. A lower cap refuses new sandboxes
+and joins only: nothing running stops. A cap turned on where there was
+none does not count creates already past the leader's check, so the cell
+can end a few over.
 
-The restart waits, with `CellLimitsInSync` `False` and reason `Waiting`,
+To see what a server runs, read its metrics:
+`aerolvm_cluster_cell_max_sandboxes`, `aerolvm_cluster_cell_max_workers`
+and `aerolvm_cluster_cell_limits_generation` (the AerolCluster generation
+the file was written at). A server still on older caps 10 minutes after
+a change raises [AerolVMCellLimitsBehind](#aerolvmcelllimitsbehind). A
+file it cannot use (it does not parse, or a cap is out of bounds) leaves
+the caps it had: it never falls back to no cap.
+
+A server also has the caps in its settings (`SB_CLUSTER_MAX_SANDBOXES`
+and `SB_CLUSTER_MAX_WORKERS`). It runs them until it reads the file, and
+again if the file is gone.
+
+**Servers from before v0.8.1** read their caps only when they start.
+For them the operator restarts the trial's one server with the new caps.
+**New sandboxes get `503` for a few seconds while it restarts.** Running
+sandboxes keep running. The `AerolCluster` gets a `CellLimitsRestart`
+Warning event that says so. An upgrade swaps a pod's image and nothing
+else, so a server upgraded to v0.8.1 or later reads the file only once
+its pod is made again: the next change of the caps restarts it one last
+time. A change of `SB_CLUSTER_TRIAL` (trial on or off) restarts a server
+of any version the same way.
+
+That restart waits, with `CellLimitsInSync` `False` and reason `Waiting`,
 while any of these is true. The condition's message says which.
 
 - An upgrade's rollout runs, or the cell does not yet run `spec.version`.

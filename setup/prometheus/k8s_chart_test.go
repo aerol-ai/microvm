@@ -49,6 +49,7 @@ var k8sAlerts = map[string]string{
 	"AerolVMServerMaintenanceTooLong":        "warning",
 	"AerolVMCRDsBehind":                      "warning",
 	"AerolVMCellHasNoOperator":               "critical",
+	"AerolVMCellLimitsBehind":                "warning",
 	"AerolVMHeadroomLow":                     "warning",
 	"AerolVMCreatesRefusedNoRoom":            "critical",
 	"AerolVMWorkerDiskHigh":                  "warning",
@@ -149,6 +150,7 @@ var operatorMetrics = []string{
 	"aerolvm_enrollment_credential_expires_seconds",
 	"aerolvm_enrollment_credential_created_seconds",
 	"aerolvm_operator_rollout_retries",
+	"aerolvm_operator_cell_limits_generation",
 }
 
 // operatorHistograms are operator histograms: their _bucket, _count and

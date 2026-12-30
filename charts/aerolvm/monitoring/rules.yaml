@@ -220,6 +220,42 @@ groups:
           description: "The shared trial operator refuses this cell ({{ $labels.reason }}) and the cell was not handed to an operator of its own (annotation aerolvm.io/operator=namespaced). Nothing makes its pods again, upgrades it or renews its certificates. NotATrial: the cell lost trial without the hand-off; set the annotation and install its own operator. OtherNamespace: its gatewayRef names another namespace; name its own."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellhasnooperator"
 
+      # A trial's caps change live: the operator writes them into the cell's
+      # limits file, and each server reads it again when kubelet changes it
+      # (a minute or two). A server still on older caps 10 minutes later
+      # never got the file, or keeps a bad one. Only servers that read a
+      # file count: one without (an older build, or a pod made before the
+      # cell's servers read it) says -1 and is left out. Against the
+      # operator's generation first, since a trial has one server; and
+      # servers that differ from each other, for when the operator's
+      # series is gone (the operator is down).
+      - alert: AerolVMCellLimitsBehind
+        expr: |
+          (
+            max by (namespace, aerolvm_cluster) (
+              label_replace(
+                label_replace(aerolvm_operator_cell_limits_generation, "namespace", "$1", "aerolcluster_namespace", "(.*)"),
+                "aerolvm_cluster", "$1", "aerolcluster", "(.*)"
+              )
+            )
+            > on (namespace, aerolvm_cluster)
+            min by (namespace, aerolvm_cluster) (aerolvm_cluster_cell_limits_generation{aerolvm_component="server"} >= 0)
+          )
+          or
+          (
+            max by (namespace, aerolvm_cluster) (aerolvm_cluster_cell_limits_generation{aerolvm_component="server"} >= 0)
+            > on (namespace, aerolvm_cluster)
+            min by (namespace, aerolvm_cluster) (aerolvm_cluster_cell_limits_generation{aerolvm_component="server"} >= 0)
+          )
+        for: 10m
+        labels:
+          severity: warning
+          component: operator
+        annotations:
+          summary: "A server of trial {{ $labels.namespace }}/{{ $labels.aerolvm_cluster }} runs older caps than its spec"
+          description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcelllimitsbehind"
+
   # Room for new sandboxes, on the workers' own numbers.
   - name: aerolvm.kubernetes.capacity
     rules:

@@ -553,6 +553,13 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.Info("upgrade step failed; retrying", "err", upErr)
 		upgradeStepFailures.Inc()
 	}
+	// A trial's caps, live: the servers read the file again when it
+	// changes (cell_limits_file.go).
+	if controlOnly(&c) {
+		if err := r.syncLimitsFile(ctx, &c); err != nil {
+			logger.Info("writing the cell limits file failed; retrying", "err", err)
+		}
+	}
 	// After the upgrade step: it reads the rollout this one waits for.
 	if err := r.syncCellLimits(ctx, &c, api, nodes, members, merr == nil, upErr == nil); err != nil {
 		logger.Info("keeping the servers' cell limits failed; retrying", "err", err)

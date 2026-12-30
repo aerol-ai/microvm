@@ -91,6 +91,8 @@ func TestRefuseTrial(t *testing.T) {
 		}, "takes no servers.logStorage"},
 		{"a trial with no sandbox cap", trialCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.Trial.MaxSandboxes = 0 }, "never left without a cap"},
 		{"a trial with no worker cap", trialCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.Trial.MaxWorkers = -1 }, "never left without a cap"},
+		{"a trial past the file's sandbox bound", trialCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.Trial.MaxSandboxes = 1_000_001 }, "at most 1000000 maxSandboxes and 10000 maxWorkers"},
+		{"a trial past the file's worker bound", trialCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.ControlOnly.Trial.MaxWorkers = 10_001 }, "at most 1000000 maxSandboxes"},
 		{"a trial with no disk", trialCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Storage = v1.StorageSpec{} }, "storage.size is empty"},
 		{"one server, no trial", controlOnlyCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Count = 1 }, "servers.count 1 is only for orchestrator.controlOnly.trial"},
 		{"one server on a cell of its own", testCluster, func(c *v1.AerolCluster) { c.Spec.Servers.Count = 1 }, "servers.count 1 is only for orchestrator.controlOnly.trial"},
