@@ -552,6 +552,9 @@ func (f *placementFSM) admitKeyLocked(nodeID string, in *JoinAdmitCommand, stamp
 		// tombstone, and workers check only tombstones.
 		delete(f.deniedNodes, nodeID)
 		f.tombstoneNodeCertsLocked(nodeID, deny.DeniedUnixNano, deny.expiresAt())
+		// The delete's cordon goes with its deny, so the new machine gets
+		// sandboxes (#2658, fsm_apply_fixes.go).
+		f.clearDrainMarkOfGoneNodeLocked(nodeID)
 		res.ReplacedDeny = true
 	}
 	f.publishPeerTrustLocked()

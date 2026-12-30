@@ -128,6 +128,10 @@ func (f *placementFSM) pruneDeniedNodesLocked(stamp int64) bool {
 		}
 		if rec.expiresAt() <= stamp {
 			delete(f.deniedNodes, id)
+			// The delete's cordon goes with it, or the ID's next join,
+			// which finds no deny to replace, would keep it
+			// (fsm_apply_fixes.go).
+			f.clearDrainMarkOfGoneNodeLocked(id)
 			changed = true
 		}
 	}
