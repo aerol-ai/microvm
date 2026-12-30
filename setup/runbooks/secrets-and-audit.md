@@ -1646,20 +1646,23 @@ storage was destroyed.
 
 A new machine can join with the ID of a node you deleted. Then the job,
 if there is one, is for the old machine's disk. The view marks it
-`"reused_id": true`. An owner's debt to the ID also opens the job in the
-first 15 minutes after the delete, since the owners report every 30
-seconds. A debt reported later opens no job.
+`"reused_id": true`, and keeps that mark if you drain the new machine
+too. `"drained": true` says the ID is cordoned now. An owner's debt to
+the ID also opens the job in the first 15 minutes around the delete,
+since the owners report every 30 seconds. A debt reported later opens
+no job.
 
 For a job with `"reused_id": true`:
 
 1. Check the old machine's disk, not the new machine's. Wipe or destroy
    it.
-2. Attest only for the old disk, and only once. Never attest the ID
-   again while the new machine is in the cluster, even when it is down
-   for a moment. An attestation moves the ID's discharge fence: owners
-   then drop their deletes for copies the new machine holds, and that
-   cannot be undone. The sealed copies would stay on a live disk with no
-   delete pending.
+2. Attest once, for the old disk. For a reused ID the attestation covers
+   only copies sent before the delete: the cluster sets its time to the
+   delete's time, whatever time you attest at. So owners drop their
+   deletes for the old machine's copies and keep those for the new
+   machine's, which it got after it joined. The cluster refuses an
+   attestation while gossip shows the ID alive, so attest while the new
+   machine is down, or before it joins.
 3. An uncordon of the new machine also withdraws the job. Inside the
    15 minutes, the next report that owes the ID opens it again.
 
