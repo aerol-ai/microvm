@@ -198,8 +198,10 @@ func TestEKSStackIssuerRoles(t *testing.T) {
 	if d := ws[0].(map[string]any); !slices.Equal(strs(d["Action"]), []string{"s3:GetObject", "s3:PutObject"}) || !slices.Equal(strs(d["Resource"]), issuerKeys) || d["Condition"] != nil {
 		t.Errorf("IssuerWriterRole may %v on %v; want Get and Put on the two documents", d["Action"], d["Resource"])
 	}
-	if d := ws[1].(map[string]any); !slices.Equal(strs(d["Action"]), []string{"s3:ListBucket"}) || d["Resource"] != "arn:${AWS::Partition}:s3:::${IssuerBucket}" {
-		t.Errorf("IssuerWriterRole's second statement is %v, want ListBucket on the bucket", d)
+	// With no condition: S3 decides 404 or 403 for a missing document on
+	// the GET or HEAD itself, which has no s3:prefix to match.
+	if d := ws[1].(map[string]any); !slices.Equal(strs(d["Action"]), []string{"s3:ListBucket"}) || d["Resource"] != "arn:${AWS::Partition}:s3:::${IssuerBucket}" || d["Condition"] != nil {
+		t.Errorf("IssuerWriterRole's second statement is %v, want ListBucket on the bucket, with no condition", d)
 	}
 	// The one write is PutObject, on the two documents: no delete, no ACL,
 	// no bucket policy or settings, no wildcard, and no Deny to lean on.

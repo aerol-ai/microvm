@@ -1892,9 +1892,15 @@ Resources:
   # (cloudIdentity.issuerBucketRoleARN), taken with their service account's
   # token (IRSA), as DataRingRole is. Only the gateways' account may take
   # it: the workers' account shares DataRingRole with the gateways, and no
-  # worker may write the keys STS trusts. It may read and write the two
-  # documents, and list the bucket so a missing one reads as missing
-  # rather than refused.
+  # worker may write the keys STS trusts. Its one write is PutObject on the
+  # two documents. GetObject on them adds nothing: they are public. S3
+  # answers a read of a missing object with 404 only to a caller that may
+  # s3:ListBucket, and with 403 to any other, and the gateways heal only a
+  # document S3 says is missing. So ListBucket has no condition: S3 makes
+  # that 404-or-403 choice on a GET or HEAD of the object, which has no
+  # s3:prefix, so a prefix condition would never match there and every
+  # missing document would read as 403. Listing shows nothing more: the
+  # bucket holds only the two documents.
   IssuerWriterRole:
     Type: AWS::IAM::Role
     Condition: CloudIdentity
