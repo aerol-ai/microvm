@@ -38,7 +38,7 @@ Metadata:
       - Label: { default: Firecracker VMs with nested virtualization (optional) }
         Parameters: [NestedVirtSandboxes]
       - Label: { default: Managed by Aerol (only from the Aerol console) }
-        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken, Domain, AcmeDnsHost]
+        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken, Domain, AcmeDnsHost, SandboxCloudIdentity]
     ParameterLabels:
       Zones: { default: Three Availability Zones }
       AerolvmVersion: { default: AerolVM version }
@@ -60,6 +60,7 @@ Metadata:
       EnrollmentToken: { default: Enrollment token (paste it from the Aerol console) }
       Domain: { default: The cell's public name }
       AcmeDnsHost: { default: The acme-dns server for its certificate }
+      SandboxCloudIdentity: { default: "AWS roles for sandboxes, with no stored keys" }
 
 Parameters:
   Zones:
@@ -265,6 +266,24 @@ Parameters:
       Managed by Aerol only. The acme-dns server that proves the cell's name
       for its certificate, such as https://acme.edge.example. The launch
       link fills it in with Domain.
+  # Sandboxes' cloud identity (cloudIdentity.issuerURL): the cell signs a
+  # short-lived token for each sandbox, and AWS STS takes it through the
+  # IAM OIDC provider the stack makes (SandboxIssuerProvider). The issuer
+  # is an S3 bucket of this account (IssuerBucket), so no DNS zone or
+  # certificate outside this account vouches for the keys STS trusts. A
+  # role that trusts the provider says which sandboxes may take it; the
+  # stack makes no such role.
+  SandboxCloudIdentity:
+    Type: String
+    Default: Enabled
+    AllowedValues: [Enabled, Disabled]
+    Description: >-
+      Managed by Aerol only. Enabled lets sandboxes take AWS roles you make
+      for them, with no stored keys: the stack keeps the sandboxes' token
+      issuer in an S3 bucket of this account, whose two public documents
+      anyone may read, and registers it with IAM. It needs S3 Block Public
+      Access off for public bucket policies in this account. Disabled makes
+      no issuer. Once on, it cannot be turned off on a running stack.
 
 Rules:
   OneFirecrackerBackend:
@@ -287,6 +306,8 @@ Conditions:
   # The public edge, and with it the load balancer.
   HasEdge: !And [!Condition Managed, !Not [!Equals [!Ref Domain, ""]]]
   ManagedWithoutEdge: !And [!Condition Managed, !Equals [!Ref Domain, ""]]
+  # The sandboxes' token issuer, in an S3 bucket of this account.
+  CloudIdentity: !And [!Condition Managed, !Equals [!Ref SandboxCloudIdentity, Enabled]]
   NitroPoolForType: !Equals [!Ref NitroMemoryPoolGiB, "0"]
 
 # The worker pod is sized from the machine (operator/internal/controller
@@ -904,6 +925,31 @@ Resources:
                   }
                 ]
               }
+          - !Ref AWS::NoValue
+        # The sandboxes' issuer only: on delete, empty its bucket, which S3
+        # deletes only when empty. The two documents and nothing else. The
+        # name is IssuerBucket's, written out: a reference would make this
+        # role wait for the bucket.
+        - !If
+          - CloudIdentity
+          - PolicyName: aerolvm-installer-issuer
+            PolicyDocument: !Sub
+              - |
+                {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Sid": "EmptyTheIssuerBucketOnDelete",
+                      "Effect": "Allow",
+                      "Action": "s3:DeleteObject",
+                      "Resource": [
+                        "arn:${AWS::Partition}:s3:::aerolvm-issuer-${Id}/.well-known/openid-configuration",
+                        "arn:${AWS::Partition}:s3:::aerolvm-issuer-${Id}/.well-known/jwks.json"
+                      ]
+                    }
+                  ]
+                }
+              - Id: !Select [2, !Split ["/", !Ref AWS::StackId]]
           - !Ref AWS::NoValue
 
   # The helper Lambda starts the installer and runs the network clean-up.
@@ -1622,6 +1668,280 @@ Resources:
             }
           ]
         }
+
+  # ------------------------------------------------- The sandboxes' issuer
+  # The sandboxes' token issuer (CloudIdentity): an S3 bucket of this
+  # account holds its discovery document and its public keys (the JWKS),
+  # and AWS STS reads them there with no credential. Its address,
+  # https://<bucket>.s3.<region>.amazonaws.com, is the issuer, so no DNS
+  # zone or certificate outside this account vouches for the keys STS
+  # trusts. The name is this stack's own random id, so no one can make the
+  # bucket first. Anyone may read the two documents and nothing else, over
+  # TLS 1.2 or later; only the gateways' role (IssuerWriterRole) writes
+  # them. A delete removes the IAM OIDC provider before the bucket
+  # (SandboxIssuerProvider waits for IssuerSeed, which waits for the
+  # bucket), so IAM never trusts a bucket name that is free again.
+  IssuerBucket:
+    Type: AWS::S3::Bucket
+    Condition: CloudIdentity
+    DependsOn: InputCheck
+    Properties:
+      BucketName: !Sub
+        - aerolvm-issuer-${Id}
+        - Id: !Select [2, !Split ["/", !Ref AWS::StackId]]
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      # The bucket policy below is public by design; ACLs are off.
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+
+  IssuerBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CloudIdentity
+    Properties:
+      Bucket: !Ref IssuerBucket
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AnyoneReadsTheTwoIssuerDocuments",
+              "Effect": "Allow",
+              "Principal": "*",
+              "Action": "s3:GetObject",
+              "Resource": [
+                "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/openid-configuration",
+                "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/jwks.json"
+              ]
+            },
+            {
+              "Sid": "OnlyTls",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": ["arn:${AWS::Partition}:s3:::${IssuerBucket}", "arn:${AWS::Partition}:s3:::${IssuerBucket}/*"],
+              "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+            },
+            {
+              "Sid": "OnlyTls12OrLater",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": ["arn:${AWS::Partition}:s3:::${IssuerBucket}", "arn:${AWS::Partition}:s3:::${IssuerBucket}/*"],
+              "Condition": { "NumericLessThan": { "s3:TlsVersion": "1.2" } }
+            }
+          ]
+        }
+
+  # IAM reads the issuer's discovery document as it makes the provider,
+  # and refuses an issuer it cannot read, so the bucket holds the two
+  # documents first: the discovery document the gateways write, byte for
+  # byte, and a JWKS with no key. The gateways write the real JWKS once the
+  # cell has linked. This role may only create those two keys, never
+  # overwrite one (s3:if-none-match), and the function does nothing on an
+  # update or a delete: a stack update, or a replaced IssuerSeed, never
+  # blanks the JWKS STS reads.
+  IssuerSeedRole:
+    Type: AWS::IAM::Role
+    Condition: CloudIdentity
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: aerolvm-issuer-seed
+          PolicyDocument: !Sub |
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "CreateTheTwoIssuerDocumentsOnly",
+                  "Effect": "Allow",
+                  "Action": "s3:PutObject",
+                  "Resource": [
+                    "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/openid-configuration",
+                    "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/jwks.json"
+                  ],
+                  "Condition": { "Null": { "s3:if-none-match": "false" } }
+                },
+                {
+                  "Sid": "ItsLogs",
+                  "Effect": "Allow",
+                  "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                  "Resource": "${InstallerLogs.Arn}"
+                }
+              ]
+            }
+
+  IssuerSeedFunction:
+    Type: AWS::Lambda::Function
+    Condition: CloudIdentity
+    Properties:
+      Description: Puts the sandboxes' issuer documents in its new bucket, once, so IAM can read the issuer. It never overwrites one.
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt IssuerSeedRole.Arn
+      LoggingConfig: { LogGroup: !Ref InstallerLogs, LogFormat: Text }
+      Code:
+        ZipFile: |
+          import json
+          import time
+          import urllib.request
+
+          import boto3
+          from botocore.exceptions import ClientError
+
+          # The claims, in sandboxd's order: the bytes must be the ones
+          # the gateways write (internal/cloudidentity Discovery).
+          CLAIMS = ["iss", "sub", "aud", "exp", "iat", "nbf", "jti", "sandbox", "team", "role"]
+
+
+          def discovery(issuer):
+              return json.dumps({
+                  "issuer": issuer,
+                  "jwks_uri": issuer + "/.well-known/jwks.json",
+                  "response_types_supported": ["id_token"],
+                  "subject_types_supported": ["public"],
+                  "id_token_signing_alg_values_supported": ["RS256"],
+                  "claims_supported": CLAIMS,
+              }, sort_keys=True, separators=(",", ":")).encode()
+
+
+          def respond(event, status, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": (reason or status)[:3500],
+                  "PhysicalResourceId": event.get("PhysicalResourceId") or "%s-%s" % (
+                      event["LogicalResourceId"], event["StackId"].rsplit("/", 1)[-1]),
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": {},
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=30)
+
+
+          def seed(props):
+              s3 = boto3.client("s3")
+              docs = [(".well-known/openid-configuration", discovery(props["Issuer"]), "max-age=300"),
+                      (".well-known/jwks.json", b'{"keys":[]}', "no-store")]
+              for key, body, cache in docs:
+                  for attempt in range(3):
+                      try:
+                          s3.put_object(Bucket=props["Bucket"], Key=key, Body=body, ContentType="application/json",
+                                        CacheControl=cache, IfNoneMatch="*")
+                          print("put", key)
+                      except ClientError as err:
+                          code = err.response.get("Error", {}).get("Code", "")
+                          if code == "PreconditionFailed":
+                              # It is there already: never write over it.
+                              print("kept", key)
+                          elif code == "ConditionalRequestConflict" and attempt < 2:
+                              time.sleep(1)
+                              continue
+                          else:
+                              raise
+                      break
+
+
+          def handler(event, context):
+              print(json.dumps({k: event.get(k) for k in ("RequestType", "LogicalResourceId")}))
+              try:
+                  # Only a new resource writes: an update or a delete
+                  # leaves the bucket as it is.
+                  if event["RequestType"] == "Create":
+                      seed(event["ResourceProperties"])
+                  respond(event, "SUCCESS")
+              except Exception as err:
+                  respond(event, "FAILED", "The sandboxes' issuer documents could not be put in the bucket: %s" % err)
+
+  IssuerSeed:
+    Type: Custom::AerolvmIssuerSeed
+    Condition: CloudIdentity
+    Properties:
+      ServiceToken: !GetAtt IssuerSeedFunction.Arn
+      ServiceTimeout: 120
+      Bucket: !Ref IssuerBucket
+      Issuer: !Sub https://${IssuerBucket}.s3.${AWS::Region}.${AWS::URLSuffix}
+
+  # AWS STS takes a sandbox's token against the JWKS in IssuerBucket. IAM
+  # checks the bucket's TLS certificate itself (no ThumbprintList), as for
+  # ClusterOidcProvider. The lab check (integration-tests/k8s/m2/oidc_root.py)
+  # takes a real STS call through such a provider.
+  SandboxIssuerProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CloudIdentity
+    DependsOn: [IssuerSeed, IssuerBucketPolicy]
+    Properties:
+      Url: !Sub https://${IssuerBucket}.s3.${AWS::Region}.${AWS::URLSuffix}
+      ClientIdList: [sts.amazonaws.com]
+
+  # The gateways write the issuer's documents as this role
+  # (cloudIdentity.issuerBucketRoleARN), taken with their service account's
+  # token (IRSA), as DataRingRole is. Only the gateways' account may take
+  # it: the workers' account shares DataRingRole with the gateways, and no
+  # worker may write the keys STS trusts. It may read and write the two
+  # documents, and list the bucket so a missing one reads as missing
+  # rather than refused.
+  IssuerWriterRole:
+    Type: AWS::IAM::Role
+    Condition: CloudIdentity
+    Properties:
+      Description: !Sub AerolVM ${AWS::StackName} - the gateways, which write the sandboxes' issuer documents
+      AssumeRolePolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": { "Federated": "${ClusterOidcProvider}" },
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                  "StringEquals": {
+                    "${Issuer}:aud": "sts.amazonaws.com",
+                    "${Issuer}:sub": "system:serviceaccount:aerolvm-system:aerolvm-gateway"
+                  }
+                }
+              }
+            ]
+          }
+        - Issuer: !Select [1, !Split ["//", !GetAtt Cluster.OpenIdConnectIssuerUrl]]
+      Policies:
+        - PolicyName: aerolvm-issuer-writer
+          PolicyDocument: !Sub |
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "TheTwoIssuerDocuments",
+                  "Effect": "Allow",
+                  "Action": ["s3:GetObject", "s3:PutObject"],
+                  "Resource": [
+                    "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/openid-configuration",
+                    "arn:${AWS::Partition}:s3:::${IssuerBucket}/.well-known/jwks.json"
+                  ]
+                },
+                {
+                  "Sid": "AMissingDocumentReadsAsMissing",
+                  "Effect": "Allow",
+                  "Action": "s3:ListBucket",
+                  "Resource": "arn:${AWS::Partition}:s3:::${IssuerBucket}"
+                }
+              ]
+            }
 
   # ------------------------------------------------------------- Installer
   InstallerSecurityGroup:
@@ -2597,6 +2917,26 @@ Resources:
                       provider: awskms
                     subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
               EOF
+
+                # The sandboxes' issuer (CloudIdentity): an S3 bucket of this
+                # account, which the gateways write as IssuerWriterRole, taken
+                # with their own account's token: the workers share the
+                # account's other role, and no worker may write the keys STS
+                # trusts. A file of its own, so a stack without it gives helm
+                # what it gave before.
+                if [ -n "${ISSUER_URL:-}" ]; then
+                  STEP="writing the chart values of the sandboxes' issuer"
+                  local q_issuer q_bucket q_writer
+                  q_issuer="$(yaml_str "$ISSUER_URL")"
+                  q_bucket="$(yaml_str "$ISSUER_BUCKET")"
+                  q_writer="$(yaml_str "$ISSUER_WRITER_ROLE_ARN")"
+                  cat > /tmp/values-issuer.yaml <<EOF
+              cloudIdentity:
+                issuerURL: ${q_issuer}
+                issuerBucket: ${q_bucket}
+                issuerBucketRoleARN: ${q_writer}
+              EOF
+                fi
                 [ -n "${DOMAIN:-}" ] || return 0
 
                 # The edge: the gateways' Service becomes an internet-facing
@@ -2728,6 +3068,48 @@ Resources:
                 kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found >/dev/null
               }
 
+              # issuer_state reads the sandboxes' issuer as AWS STS does: no
+              # credential, TLS 1.2 or later. It prints why it is not ready and
+              # fails, or prints nothing.
+              issuer_state() {
+                local out
+                if ! out="$(curl -fsS --tlsv1.2 --max-time 10 -o /tmp/issuer-discovery.json "${ISSUER_URL}/.well-known/openid-configuration" 2>&1)"; then
+                  echo "its discovery document could not be read: ${out%%$'\n'*}"
+                  return 1
+                fi
+                if ! out="$(curl -fsS --tlsv1.2 --max-time 10 -o /tmp/issuer-jwks.json "${ISSUER_URL}/.well-known/jwks.json" 2>&1)"; then
+                  echo "its JWKS could not be read: ${out%%$'\n'*}"
+                  return 1
+                fi
+                if ! out="$(python3 -c 'import json, sys
+              u = sys.argv[1]
+              d = json.load(open(sys.argv[2]))
+              if d.get("issuer") != u or d.get("jwks_uri") != u + "/.well-known/jwks.json":
+                  sys.exit("its discovery document names another issuer")
+              if not json.load(open(sys.argv[3])).get("keys"):
+                  sys.exit("its JWKS has no key yet: the gateways write it once the cell has linked")' \
+                  "$ISSUER_URL" /tmp/issuer-discovery.json /tmp/issuer-jwks.json 2>&1)"; then
+                  echo "${out##*$'\n'}"
+                  return 1
+                fi
+              }
+
+              # issuer_ready waits up to $1 seconds for issuer_state, looking
+              # every 10 seconds, and at least once.
+              issuer_ready() {
+                local tries=$(($1 / 10 + 1)) why=""
+                STEP="waiting for the sandboxes' issuer at ${ISSUER_URL}"
+                while :; do
+                  why="$(issuer_state)" && return 0
+                  tries=$((tries - 1))
+                  [ "$tries" -gt 0 ] || break
+                  sleep 10
+                done
+                echo "The sandboxes' issuer at ${ISSUER_URL} is not ready: ${why}"
+                STEP="waiting for the sandboxes' issuer at ${ISSUER_URL}: after $1 s ${why}"
+                return 1
+              }
+
               # After helm: the ring, then the enrollment, until a gateway links
               # (condition Enrolled, reason Linked). The token is spent then, so
               # its Kubernetes copy goes; the operator never trades again.
@@ -2747,8 +3129,9 @@ Resources:
                 # always has about 10 more: a cell that links late would
                 # otherwise fail for want of time, and each retry would spend
                 # one of the five certificates a week Let's Encrypt gives a name.
+                # The sandboxes' issuer (ISSUER_URL) shares those 10 minutes.
                 local wait_s=1800 now waited="" end_min=50
-                [ -z "${DOMAIN:-}" ] || end_min=40
+                [ -z "${DOMAIN:-}${ISSUER_URL:-}" ] || end_min=40
                 if [ -n "${CODEBUILD_START_TIME:-}" ]; then
                   now="$(date +%s)"
                   wait_s=$((CODEBUILD_START_TIME / 1000 + end_min * 60 - now))
@@ -2792,6 +3175,23 @@ Resources:
                     STEP="waiting for the edge's certificate: after ${edge_s} s it is at ${why:-no Ready condition yet}"
                     exit 1
                   fi
+                fi
+
+                # The sandboxes' issuer: the gateways make its keys once the cell
+                # has linked, and write the JWKS to the bucket within a pass. AWS
+                # STS reads it there, so the stack fails while the bucket serves
+                # no key. After the edge's wait, which needs its 10 minutes: by
+                # then the issuer is ready. At most 5 minutes, never past 50
+                # minutes into the build, and at least one look.
+                if [ -n "${ISSUER_URL:-}" ]; then
+                  local issuer_s=300
+                  if [ -n "${CODEBUILD_START_TIME:-}" ]; then
+                    now="$(date +%s)"
+                    issuer_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
+                    [ "$issuer_s" -le 300 ] || issuer_s=300
+                    [ "$issuer_s" -ge 0 ] || issuer_s=0
+                  fi
+                  issuer_ready "$issuer_s" || exit 1
                 fi
 
                 # The security checks, as on a stack that runs its own
@@ -3033,6 +3433,9 @@ Resources:
                 if [ -n "${API_URL:-}" ]; then
                   managed_setup
                   managed_args=(-f /tmp/values-managed.yaml)
+                  if [ -n "${ISSUER_URL:-}" ]; then
+                    managed_args+=(-f /tmp/values-issuer.yaml)
+                  fi
                   if [ -n "${DOMAIN:-}" ]; then
                     managed_args+=(-f /tmp/values-edge.yaml)
                   fi
@@ -3314,6 +3717,19 @@ Resources:
                   done
                 fi
 
+                if [ -n "${ISSUER_BUCKET:-}" ]; then
+                  # S3 deletes only an empty bucket, and the stack deletes this
+                  # one after the IAM OIDC provider that trusts it. The gateways
+                  # that wrote the two documents went with their namespace, long
+                  # before this.
+                  STEP="emptying the sandboxes' issuer bucket"
+                  local key
+                  for key in .well-known/openid-configuration .well-known/jwks.json; do
+                    aws s3api delete-object --region "$AWS_REGION" --bucket "$ISSUER_BUCKET" --key "$key" >/dev/null ||
+                      warn "s3://${ISSUER_BUCKET}/${key} was not deleted, so the stack cannot delete its bucket"
+                  done
+                fi
+
                 trap - EXIT
                 respond SUCCESS "AerolVM is removed.${WARNINGS:+ Warnings: $WARNINGS}"
               }
@@ -3520,7 +3936,8 @@ Resources:
                   "Sid": "CheckTheInputs",
                   "Effect": "Allow",
                   "Action": ["ec2:DescribeAvailabilityZones", "ec2:DescribeInstanceTypeOfferings", "ec2:DescribeSubnets",
-                             "ec2:DescribeVpcBlockPublicAccessOptions", "servicequotas:GetServiceQuota"],
+                             "ec2:DescribeVpcBlockPublicAccessOptions", "s3:GetAccountPublicAccessBlock",
+                             "servicequotas:GetServiceQuota"],
                   "Resource": "*"
                 },
                 {
@@ -4040,6 +4457,40 @@ Resources:
                       "https://acme.edge.example, not %s." % acme)
 
 
+          def check_issuer(p, old, ctx, bad):
+              # The sandboxes' issuer: an S3 bucket of this account whose two
+              # documents anyone may read (IssuerBucket), in managed mode only.
+              on = bool(p.get("ApiUrl")) and p.get("SandboxCloudIdentity", "Enabled") == "Enabled"
+              if ctx["running"] is not None and old:
+                  # A stack made before this input had no issuer.
+                  was = bool(old.get("ApiUrl")) and old.get("SandboxCloudIdentity", "Disabled") == "Enabled"
+                  if was and not on:
+                      bad("SandboxCloudIdentity cannot be turned off on a running stack: every role that trusts the "
+                          "sandboxes' issuer would stop working. Set it back to Enabled, or make a new stack.")
+                  if was:
+                      return
+              if not on:
+                  return
+              # S3 Block Public Access for the account would refuse the bucket's
+              # public policy, and AWS STS reads the issuer with no credential.
+              try:
+                  got = client("s3control").get_public_access_block(
+                      AccountId=ctx["account"])["PublicAccessBlockConfiguration"]
+              except ClientError as err:
+                  if code_of(err) == "NoSuchPublicAccessBlockConfiguration":
+                      return
+                  if code_of(err) in NOT_YET_ALLOWED:
+                      raise
+                  print("could not read the account's S3 Block Public Access:", err)
+                  return
+              blocked = [k for k in ("BlockPublicPolicy", "RestrictPublicBuckets") if got.get(k)]
+              if blocked:
+                  bad("S3 Block Public Access for this account (%s) refuses the public bucket policy AWS STS needs to "
+                      "read the sandboxes' issuer. Nothing was made. Turn those settings off for the account (S3 "
+                      "console, Block Public Access settings for this account), or set SandboxCloudIdentity to "
+                      "Disabled." % " and ".join(blocked))
+
+
           # Every template parameter and what checks it here. A parameter
           # mapped to None is checked whole at submit (AllowedValues), so it
           # needs nothing more. TestEKSStackInputCheckCoversEveryParameter
@@ -4066,6 +4517,7 @@ Resources:
               "EnrollmentToken": check_managed,
               "Domain": check_edge,
               "AcmeDnsHost": check_edge,
+              "SandboxCloudIdentity": check_issuer,
           }
           # Not parameters: the stack name, existing clusters and quotas.
           STACK_CHECKS = [check_cluster_name, check_vcpu_quota, check_public_access]
@@ -4194,6 +4646,7 @@ Resources:
       EnrollmentToken: !If [HasEnrollmentToken, set, ""]
       Domain: !Ref Domain
       AcmeDnsHost: !Ref AcmeDnsHost
+      SandboxCloudIdentity: !Ref SandboxCloudIdentity
       WorkerAllocMiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, AllocMiB]
       WorkerMemoryGiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, MemoryGiB]
 
@@ -4256,6 +4709,15 @@ Resources:
       ACME_DNS_HOST: !If [HasEdge, !Ref AcmeDnsHost, !Ref AWS::NoValue]
       VPC_ID: !If [HasEdge, !Ref Vpc, !Ref AWS::NoValue]
       LB_CONTROLLER_IDENTITY: !If [HasEdge, !GetAtt LoadBalancerControllerIdentity.AssociationArn, !Ref AWS::NoValue]
+      # The sandboxes' issuer (CloudIdentity): the bucket the gateways
+      # write it to, and the role they write it as.
+      ISSUER_URL: !If [CloudIdentity, !Sub "https://${IssuerBucket}.s3.${AWS::Region}.${AWS::URLSuffix}", !Ref AWS::NoValue]
+      ISSUER_BUCKET: !If [CloudIdentity, !Ref IssuerBucket, !Ref AWS::NoValue]
+      ISSUER_WRITER_ROLE_ARN: !If [CloudIdentity, !GetAtt IssuerWriterRole.Arn, !Ref AWS::NoValue]
+      # The provider is named so Install waits for it, and a stack delete
+      # keeps it until the installer has removed AerolVM: a sandbox that
+      # still runs then can still take its role.
+      ISSUER_PROVIDER_ARN: !If [CloudIdentity, !Ref SandboxIssuerProvider, !Ref AWS::NoValue]
       NITRO_MEMPOOL: !If [NitroPoolForType, !FindInMap [WorkerMachine, !Ref WorkerInstanceType, NitroPool], !Sub "${NitroMemoryPoolGiB}G@0"]
 
 Outputs:
@@ -4297,3 +4759,14 @@ Outputs:
     Condition: ManagedWithoutEdge
     Description: This cell has no public edge (no Domain), so no load balancer faces the internet. Make a new stack from the Aerol console's launch link to add one.
     Value: none
+  # For a role that sandboxes may take: trust this provider, with
+  # <SandboxIssuerUrl host>:aud = sts.amazonaws.com and a :sub condition
+  # naming the sandboxes.
+  SandboxIssuerUrl:
+    Condition: CloudIdentity
+    Description: The issuer of the sandboxes' cloud identity tokens, an S3 bucket of this account.
+    Value: !Sub https://${IssuerBucket}.s3.${AWS::Region}.${AWS::URLSuffix}
+  SandboxIssuerProviderArn:
+    Condition: CloudIdentity
+    Description: The IAM OIDC provider for the sandboxes' tokens. A role that trusts it, with a condition on the token's sub, lets those sandboxes take the role.
+    Value: !Ref SandboxIssuerProvider
