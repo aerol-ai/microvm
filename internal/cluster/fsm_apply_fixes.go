@@ -157,18 +157,24 @@ func (f *placementFSM) reusedIDLocked(nodeID string) bool {
 // leader's stampProposal for every proposal it takes), never in the
 // apply, so the entry carries its fence and every replay agrees. An
 // earlier fence stays. changed is false when nothing moves.
+//
+// It reads the tombstone from the lock-free trust view (deletedAt), never
+// under f.mu: a proposal must not wait behind an apply that holds the
+// FSM, and the view is republished on every change to the tombstones.
 func (f *placementFSM) clampRetirementToReusedID(cmd command) (command, bool) {
-	if f == nil || cmd.Op != opRetireNodeStorage || cmd.StorageRetirement == nil {
+	if cmd.Op != opRetireNodeStorage || cmd.StorageRetirement == nil {
 		return cmd, false
 	}
-	f.mu.RLock()
-	tomb, reused := f.revokedKeys[nodeCertsTombstoneKey(strings.TrimSpace(cmd.NodeID))]
-	f.mu.RUnlock()
-	if !reused || tomb.RevokedUnixNano <= 0 || cmd.StorageRetirement.AttestedUnixNano <= tomb.RevokedUnixNano {
+	view := f.peerTrustSnapshot()
+	if view == nil {
+		return cmd, false
+	}
+	deleted, reused := view.deletedAt[strings.TrimSpace(cmd.NodeID)]
+	if !reused || deleted <= 0 || cmd.StorageRetirement.AttestedUnixNano <= deleted {
 		return cmd, false
 	}
 	r := *cmd.StorageRetirement
-	r.AttestedUnixNano = tomb.RevokedUnixNano
+	r.AttestedUnixNano = deleted
 	cmd.StorageRetirement = &r
 	return cmd, true
 }

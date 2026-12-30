@@ -279,6 +279,47 @@ func TestRetirementOfAReusedIDCoversTheOldMachineOnly(t *testing.T) {
 	if r := (&Cluster{}).retirementCommand("wkr-x", "op", "", time.Time{}).StorageRetirement; r.AttestedUnixNano < before {
 		t.Fatalf("an attestation with no time got %d, want now", r.AttestedUnixNano)
 	}
+	if _, moved := newPlacementFSM().clampRetirementToReusedID(attestX(attestedLater)); moved {
+		t.Fatal("an FSM with no trust view yet moved a fence")
+	}
+
+	// The clamp takes no FSM lock: a proposal never waits behind an apply
+	// that holds it (TestAuthoritativeRetirementReadHonoursItsDeadline
+	// parks the FSM that way, then proposes an attestation).
+	f.mu.Lock()
+	fenced := make(chan int64, 1)
+	go func() {
+		cmd, _ := f.clampRetirementToReusedID(attestX(attestedLater))
+		fenced <- cmd.StorageRetirement.AttestedUnixNano
+	}()
+	select {
+	case got := <-fenced:
+		f.mu.Unlock()
+		if got != del {
+			t.Fatalf("fence under a held FSM lock %d, want %d", got, del)
+		}
+	case <-time.After(5 * time.Second):
+		f.mu.Unlock()
+		t.Fatal("the clamp waited on the FSM's lock")
+	}
+
+	// A snapshot restore rebuilds what the clamp reads.
+	snap, err := f.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &memSnapshotSink{}
+	if err := snap.Persist(sink); err != nil {
+		t.Fatal(err)
+	}
+	snap.Release()
+	restored := newPlacementFSM()
+	if err := restored.Restore(io.NopCloser(bytes.NewReader(sink.Bytes()))); err != nil {
+		t.Fatal(err)
+	}
+	if cmd, moved := restored.clampRetirementToReusedID(attestX(attestedLater)); !moved || cmd.StorageRetirement.AttestedUnixNano != del {
+		t.Fatalf("after a restore: moved %v, fence %d; want %d", moved, cmd.StorageRetirement.AttestedUnixNano, del)
+	}
 
 	// Applied, the clamped attestation keeps the new machine's deletes and
 	// discharges the old machine's, and a report in the window opens no
