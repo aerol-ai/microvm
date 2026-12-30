@@ -15,6 +15,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/pkg/auditexport"
+	"github.com/aerol-ai/microvm/pkg/controlplane"
 )
 
 // A remote cell's gateway runs on a cluster.Agent: the type assertion in
@@ -68,6 +69,21 @@ func newActionLogService(t *testing.T, cfg config.Config, view cluster.Client, l
 	return s
 }
 
+// setAuditExport sets the audit export as the daemon's wiring would, under
+// auditExportMu. New has already started the secret-audit prune ticker,
+// whose first pass reads the exporter at once (PruneSecretAudit), so a
+// plain write races it (#2689).
+func setAuditExport(s *Service, backend auditexport.Backend, ex controlplane.AuditExporter) {
+	s.auditExportMu.Lock()
+	defer s.auditExportMu.Unlock()
+	if backend != nil {
+		s.auditBackend = backend
+	}
+	if ex != nil {
+		s.auditExporter = ex
+	}
+}
+
 func gatewayView() actionLogGatewayView {
 	e := cluster.ActionLogEvent{Seq: 1, V: 1, At: time.Date(2026, 12, 29, 9, 0, 0, 0, time.UTC),
 		Phase: cluster.ActionLogPhaseOutcome, Action: "drain", Actor: "fleet"}
@@ -118,11 +134,11 @@ func TestActionLogExporterRunsOnlyOnARemoteGateway(t *testing.T) {
 			s := newActionLogService(t, tc.cfg, tc.view, &logs)
 			switch {
 			case tc.backend:
-				s.auditBackend = fileBackend(t)
+				setAuditExport(s, fileBackend(t), nil)
 			case tc.plain:
-				s.auditBackend = plainBackend{}
+				setAuditExport(s, plainBackend{}, nil)
 			case tc.injected:
-				s.auditExporter = backendExporter{}
+				setAuditExport(s, nil, backendExporter{})
 			}
 			x, err := s.actionLogExporter()
 			if tc.name == "no data folder" {
@@ -155,7 +171,7 @@ func TestStartActionLogExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.auditBackend = b
+	setAuditExport(s, b, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	// Registered after TempDir's, so it runs first: the exporter stops and
 	// its last cursor write ends before the folder is removed. A deferred
