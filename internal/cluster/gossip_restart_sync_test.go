@@ -216,9 +216,17 @@ func TestARestartedServerSyncsWithAMemberItCanAlreadySee(t *testing.T) {
 	for _, n := range []*restartGossipNode{server1, agent1, agent2} {
 		n.start(t, key)
 	}
-	if !agent1.seesAlive([]string{"agent-2"}) || server1.seesAlive([]string{"agent-2"}) {
-		t.Fatalf("setup: agent-1 sees %v, server-1 sees %v; want only agent-1 to know agent-2",
-			agent1.gn.ml.NumMembers(), server1.gn.ml.NumMembers())
+	// agent-2's join returns once agent-1 has answered its push/pull, but
+	// memberlist on agent-1 merges agent-2's state only after it answers
+	// (handleConn: sendLocalState, then mergeRemoteState). So agent-1 may
+	// not list agent-2 yet: wait for it. server-1 cannot learn agent-2
+	// meanwhile: gossip, probes and the full sync are off, and no node
+	// remembers a member to sync with at start.
+	waitFor(t, 5*time.Second, "agent-1 to merge agent-2's join", func() bool {
+		return agent1.seesAlive([]string{"agent-2"})
+	})
+	if server1.seesAlive([]string{"agent-2"}) {
+		t.Fatalf("setup: server-1 sees %v members; want only agent-1 to know agent-2", server1.gn.ml.NumMembers())
 	}
 	if err := newGossipMemberCache(server2.cacheDir).remember([]string{agent1.addr}); err != nil {
 		t.Fatal(err)
