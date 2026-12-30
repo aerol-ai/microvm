@@ -2815,10 +2815,10 @@ order:
    cell's release with `cluster.operator.enabled: true`, and keep
    `cluster.operator.sharedNamespace`:
    `helm upgrade <cell release> <chart> -n <namespace> --reuse-values --set cluster.operator.enabled=true`.
-   The release then adds the operator. Every trial cell is a release of
-   the same name, so each object the release puts outside its namespace
-   (the operator's ClusterRole and binding, its Role in `default`, its
-   webhook) has the namespace in its name. The cell gets no worker
+   The release then adds the operator. Each object the release puts
+   outside its namespace (the operator's ClusterRole and binding, its
+   Role in `default`, its webhook) is named `<name>.<namespace>`, so no
+   two cells share one. The cell gets no worker
    namespace (its workers are in the customer's cell), and no
    CRD-upgrade Job: the shared operator's release keeps the CRDs, so
    upgrade that release first, as for any trial.
