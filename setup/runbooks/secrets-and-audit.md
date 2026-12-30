@@ -2317,10 +2317,12 @@ bucket gets only a few writes a day.
    It names the document.
 2. Find the writer in CloudTrail. S3 object writes show there only with
    data events on for the bucket. If they are off, turn them on now.
-3. Check the bucket policy. The stack's policy denies `s3:PutObject` on
-   the bucket's objects to every principal but two roles: the gateways'
-   writer role and the seed role. It denies `s3:DeleteObject` and
-   `s3:DeleteObjectVersion` to every principal but the installer's role.
+3. Check the bucket policy. The stack's policy denies `s3:PutObject`
+   and `s3:ReplicateObject` on the bucket's objects to every principal
+   but two roles: the gateways' writer role and the seed role. It denies
+   `s3:DeleteObject`, `s3:DeleteObjectVersion` and `s3:ReplicateDelete`
+   to every principal but the installer's role. Replication from another
+   bucket writes and deletes objects too, so each statement names it.
    So only a principal that may change the bucket policy can let another
    writer in. If either statement is gone or names another principal,
    find who changed the policy, and put back the template's

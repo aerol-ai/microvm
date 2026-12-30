@@ -403,7 +403,7 @@ A copy you make right after you install a new cluster can also go stale within m
 | 403 `needs role admin or higher` | The tag needs an admin to create the sandbox. |
 | 409 `the next signing key has not been published long enough to sign` | A rotation came before the next key had been in the public key list for the lead time. The active key did not change. Rotate again after the time the message gives. |
 | 409 `is not in the issuer bucket's JWKS yet` | In a remote cell whose issuer is an S3 bucket, the next key had not reached the bucket yet. AWS STS reads the keys only there, so the active key did not change. Look in the gateways' log for `identity issuer: could not write the issuer's documents to the bucket`. Rotate again once the gateways have written the key. |
-| 503 | A cluster node runs an older AerolVM version, or the cluster cannot be reached right now. Try again. |
+| 503 | A cluster node runs an older AerolVM version, or the cluster cannot be reached right now. In a remote cell, the gateway may not have read the keys in the last 2 minutes. Try again. |
 
 <Aside type="note">
 A Firecracker template keeps the toolbox agent it was built with. If a template was built before cloud identity existed, its sandboxes never get a token, and `identity.lastError` says so. Rebuild the template to fix it.
