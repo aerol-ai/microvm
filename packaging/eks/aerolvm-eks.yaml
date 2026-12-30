@@ -1871,6 +1871,14 @@ Resources:
                   return False
 
 
+          def response_url_host(url):
+              # hostname reads no port, so only a broken address raises.
+              try:
+                  return urllib.parse.urlsplit(url).hostname
+              except ValueError:
+                  return None
+
+
           def discovery(issuer):
               return json.dumps({
                   "issuer": issuer,
@@ -1929,8 +1937,12 @@ Resources:
               # with any other address is not CloudFormation's: the function
               # writes nothing and answers no one. A stack waits for the
               # answer for ServiceTimeout, then fails.
-              if not response_url_ok(event.get("ResponseURL", "")):
-                  print("refused: the ResponseURL is not CloudFormation's response address in this region")
+              url = event.get("ResponseURL", "")
+              if not response_url_ok(url):
+                  # The host alone: the rest of the address is presigned,
+                  # and whoever reads it may answer for the stack.
+                  print("refused: the ResponseURL's host is not CloudFormation's response address in this region: %s"
+                        % json.dumps(response_url_host(url)))
                   return
               try:
                   # Only a new resource writes: an update or a delete

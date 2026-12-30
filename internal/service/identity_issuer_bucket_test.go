@@ -500,3 +500,142 @@ func TestIssuerBucketPassIsBounded(t *testing.T) {
 		t.Fatalf("the pass's error is %q, want the bound's", gw.gatewaySigning.bucket.lastErr)
 	}
 }
+
+// autoPromoteDue writes the Secret again as a ring promote or a
+// rolled-back Secret leaves it, with the lead gone by: the gateways are to
+// make the next key active on their own. It returns that key's id.
+func (c *identityCell) autoPromoteDue() string {
+	c.t.Helper()
+	l, st := c.secretIdentity()
+	next := l.State
+	set := l.State.IdentityKeys.Clone()
+	id := ""
+	for i := range set.Keys {
+		if set.Keys[i].Pending() {
+			set.Keys[i].NotBeforeUnixNano = time.Now().Add(-time.Second).UnixNano()
+			id = set.Keys[i].ID
+		}
+	}
+	if id == "" {
+		c.t.Fatal("no next key")
+	}
+	next.IdentityKeys, next.IdentityAutoPromote, next.Generation = &set, id, l.State.Generation+1
+	if _, err := st.Save(context.Background(), l, next); err != nil {
+		c.t.Fatal(err)
+	}
+	return id
+}
+
+// TestIssuerBucketAutoPromoteWaitsForTheBucket: the gateways' own promote
+// of a next key (after a ring promote or a rolled-back Secret) waits, on a
+// bucket issuer, until this gateway has seen the key in the bucket's
+// JWKS: the same check the customer's rotation asks (identityPromoteCheck).
+// AWS STS reads the keys only there. The gauge is 1 while it waits, and
+// the log says so once each way.
+func TestIssuerBucketAutoPromoteWaitsForTheBucket(t *testing.T) {
+	c := newIdentityCell(t)
+	gw := c.gateway("gw-1")
+	c.st.setGateways(gw)
+	gw.cfg.IdentityIssuerBucket = "issuer"
+	f := &bucketFake{objects: map[string][]byte{}, putErr: errors.New("access denied")}
+	useBucketFake(gw, f)
+	var logs bytes.Buffer
+	gw.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	ctx := context.Background()
+	active := func() (string, string) {
+		l, _ := c.secretIdentity()
+		a, _ := l.State.IdentityKeys.Active()
+		return a.ID, l.State.IdentityAutoPromote
+	}
+	gw.gatewaySigningPass(ctx)
+	gw.issuerBucketPass(ctx)
+	before, _ := active()
+	next := c.autoPromoteDue()
+
+	// S3 refuses the writes: pass after pass, the active key signs on.
+	for range 3 {
+		gw.gatewaySigningPass(ctx)
+		gw.issuerBucketPass(ctx)
+	}
+	if a, due := active(); a != before || due != next {
+		t.Fatalf("while the bucket lacks %s: active %s, promote %q", next, a, due)
+	}
+	if got := gw.gatewaySigner().Status().IdentityPromoteHeld; got != next || identityPromoteHeld.Value() != 1 {
+		t.Fatalf("held %q, gauge %d; want %s and 1", got, identityPromoteHeld.Value(), next)
+	}
+	if kid, _, err := gw.gatewaySigner().IdentitySigner(); err != nil || kid != before {
+		t.Fatalf("signs with %s (%v), want the active key %s", kid, err, before)
+	}
+	if n := strings.Count(logs.String(), "promote waits until the issuer bucket"); n != 1 {
+		t.Fatalf("logged the hold %d times, want once:\n%s", n, logs.String())
+	}
+
+	// S3 takes the write: the next pass makes the key active.
+	f.mu.Lock()
+	f.putErr = nil
+	f.mu.Unlock()
+	gw.issuerBucketPass(ctx)
+	gw.gatewaySigningPass(ctx)
+	if a, due := active(); a != next || due != "" {
+		t.Fatalf("once the bucket holds %s: active %s, promote %q", next, a, due)
+	}
+	if got := gw.gatewaySigner().Status().IdentityPromoteHeld; got != "" || identityPromoteHeld.Value() != 0 {
+		t.Fatalf("held %q, gauge %d after the promote", got, identityPromoteHeld.Value())
+	}
+	if !strings.Contains(logs.String(), "no longer waits for the issuer bucket") {
+		t.Fatalf("no log of the end of the hold:\n%s", logs.String())
+	}
+
+	// With no issuer bucket the gateways' JWKS is the cloud's: no wait.
+	gw.cfg.IdentityIssuerBucket = ""
+	next = c.autoPromoteDue()
+	gw.gatewaySigningPass(ctx)
+	if a, due := active(); a != next || due != "" || identityPromoteHeld.Value() != 0 {
+		t.Fatalf("with no bucket: active %s, promote %q, gauge %d; want %s", a, due, identityPromoteHeld.Value(), next)
+	}
+}
+
+// TestIssuerBucketFreshGatewayHoldsUntilItsOwnRead: a gateway that has
+// not read the bucket since it started holds a due promote, even when the
+// bucket already lists the key (another gateway wrote it). It knows only
+// what it read itself, so a restart in the middle of a hold never lets a
+// key through unseen. Its first bucket pass lets the key through.
+func TestIssuerBucketFreshGatewayHoldsUntilItsOwnRead(t *testing.T) {
+	c := newIdentityCell(t)
+	gw := c.gateway("gw-1")
+	c.st.setGateways(gw)
+	gw.cfg.IdentityIssuerBucket = "issuer"
+	f := &bucketFake{objects: map[string][]byte{}}
+	useBucketFake(gw, f)
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	gw.issuerBucketPass(ctx)
+	active := func() (string, string) {
+		l, _ := c.secretIdentity()
+		a, _ := l.State.IdentityKeys.Active()
+		return a.ID, l.State.IdentityAutoPromote
+	}
+	before, _ := active()
+	next := c.autoPromoteDue()
+	if !gw.issuerBucketHolds(next) {
+		t.Fatalf("setup: gw-1 has not seen %s in the bucket", next)
+	}
+
+	// gw-2 starts now: it has read nothing from the bucket yet.
+	gw2 := c.gateway("gw-2")
+	gw2.cfg.IdentityIssuerBucket = "issuer"
+	useBucketFake(gw2, f)
+	c.st.setGateways(gw2, gw)
+	gw2.gatewaySigningPass(ctx)
+	if a, due := active(); a != before || due != next {
+		t.Fatalf("a fresh gateway promoted before its own bucket read: active %s, promote %q", a, due)
+	}
+	if got := gw2.gatewaySigner().Status().IdentityPromoteHeld; got != next {
+		t.Fatalf("the fresh gateway holds %q, want %s", got, next)
+	}
+	gw2.issuerBucketPass(ctx)
+	gw2.gatewaySigningPass(ctx)
+	if a, due := active(); a != next || due != "" {
+		t.Fatalf("after its own bucket read: active %s, promote %q", a, due)
+	}
+}
