@@ -47,6 +47,10 @@ import (
 //     would fail: it writes nothing, not even the refusal, and raises the
 //     metric. A hand-off changes the label (Trial to paid), after which
 //     the API server refuses the shared operator's writes to that cell.
+//   - NoTrialRelease, NoPodTemplates: the cell's namespace names no Helm
+//     release (aerolvm.io/trial-release), or that release's pod-templates
+//     ConfigMap is not there or is not its (trial_release.go). Nothing is
+//     written, the metric is raised, and the operator looks again soon.
 //   - NoSecretAccess: the API server refuses the shared operator the
 //     Secrets of the cell's namespace: no RoleBinding there gives it the
 //     chart's trial Secrets ClusterRole (secret_namespaces.go). It writes
@@ -76,6 +80,11 @@ const (
 // at again.
 const noSecretAccessRetry = time.Minute
 
+// noTemplatesRetry is how soon a cell refused NoTrialRelease or
+// NoPodTemplates is looked at again. Shorter than a minute: a new cell's
+// ConfigMap, made in the same install, may reach the cache just after it.
+const noTemplatesRetry = 10 * time.Second
+
 // A shared operator reads which namespaces are trial cells' (its cache
 // holds only those).
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
@@ -93,7 +102,7 @@ func TrialNamespaceSelector() labels.Selector {
 
 // refusedReasons are the refusals that raise
 // aerolvm_operator_cell_without_operator.
-var refusedReasons = []string{ReasonNotATrial, ReasonOtherNamespace, ReasonNotATrialNamespace, ReasonNoSecretAccess}
+var refusedReasons = []string{ReasonNotATrial, ReasonOtherNamespace, ReasonNotATrialNamespace, ReasonNoSecretAccess, ReasonNoTrialRelease, ReasonNoPodTemplates}
 
 // inTrialNamespace reports whether ns carries aerolvm.io/trial-cell=true,
 // read through r: a shared operator's cache holds only such namespaces,
@@ -131,6 +140,17 @@ func sharedRefusalIn(ctx context.Context, r client.Reader, c *v1.AerolCluster) (
 			return ReasonNoSecretAccess, fmt.Sprintf("this operator may not read Secrets in namespace %s: its Secret rights come from the chart's trial Secrets ClusterRole, "+
 				"bound by a RoleBinding in each trial namespace. Add the RoleBinding (One operator for all trial cells, in the Kubernetes runbook); "+
 				"the operator looks again each minute", c.Namespace), nil
+		}
+	}
+	if reason == "" {
+		// Last: the release's pod templates (trial_release.go). A cell
+		// whose namespace names no release, or whose release's
+		// ConfigMap is not there, gets no pod and no join token.
+		if _, _, err := readPodTemplates(ctx, r, true, "", c.Namespace); err != nil {
+			if rs, rwhy, ok := templatesRefusal(err); ok {
+				return rs, rwhy, nil
+			}
+			return "", "", err
 		}
 	}
 	return reason, why, nil
@@ -216,6 +236,16 @@ func (r *ClusterReconciler) sharedGate(ctx context.Context, c *v1.AerolCluster) 
 		r.refusals.forget(key)
 		log.FromContext(ctx).Info("not running a cell whose Secrets this operator may not read", "cell", key.String(), "why", why)
 		return true, noSecretAccessRetry, nil
+	case ReasonNoTrialRelease, ReasonNoPodTemplates:
+		// No write: the namespace's label or the release's ConfigMap is
+		// missing, not anything in the cell. A label change wakes the
+		// cell (the watch on namespaces), but a ConfigMap does not: no
+		// watch on Helm's ConfigMaps. So look again soon: a cell
+		// installed a moment before its ConfigMap reached the cache
+		// starts then.
+		r.refusals.forget(key)
+		log.FromContext(ctx).Info("not running a cell with no pod templates of its release", "cell", key.String(), "reason", reason, "why", why)
+		return true, noTemplatesRetry, nil
 	}
 	// Once for each generation, and not when the cell already says so: an
 	// operator of the cell's own that was added without the annotation

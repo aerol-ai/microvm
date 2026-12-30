@@ -250,7 +250,9 @@ func TestParseSharedOperator(t *testing.T) {
 		t.Fatalf("defaults = %+v %v", o, err)
 	}
 	o, err = parse([]string{"--namespace", "aerolvm-trials", "--watch-all-namespaces", "--cluster-concurrency", "8", "--cluster-resync", "2m"})
-	if err != nil || !o.watchAll || o.workerNamespace != "" || o.clusterConcurrency != 8 || o.clusterResync != 2*time.Minute || o.joinCAFile == "" {
+	// No one ConfigMap name: each cell's pod templates are its release's,
+	// from its namespace's label.
+	if err != nil || !o.watchAll || o.workerNamespace != "" || o.clusterConcurrency != 8 || o.clusterResync != 2*time.Minute || o.joinCAFile == "" || o.templates != "" {
 		t.Fatalf("shared = %+v %v", o, err)
 	}
 	for _, tc := range []struct {
@@ -261,6 +263,7 @@ func TestParseSharedOperator(t *testing.T) {
 		{"a worker namespace", []string{"--watch-all-namespaces", "--worker-namespace", "w"}, "no workers"},
 		{"a sandbox namespace", []string{"--watch-all-namespaces", "--sandbox-namespace", "s"}, "no workers"},
 		{"gateway policies", []string{"--watch-all-namespaces", "--sandbox-namespace", "s", "--sandbox-gateway-policies"}, "no workers"},
+		{"one pod-templates name, shared", []string{"--watch-all-namespaces", "--pod-templates", "trial-pod-templates"}, "drop --pod-templates"},
 		{"no cluster workers", []string{"--cluster-concurrency", "0"}, "--cluster-concurrency"},
 		{"a resync too short", []string{"--cluster-resync", "1s"}, "--cluster-resync"},
 		{"a bad release URL, shared", []string{"--watch-all-namespaces", "--release-url", "mirror"}, "--release-url"},

@@ -217,12 +217,12 @@ func (r *ClusterReconciler) refuseLabRingInEnterprise(ctx context.Context, c *v1
 		lab = "this cell's servers started with one shared key ring (status.insecureSharedRing), a lab switch"
 		fix = "A started cell keeps its ring: turn enterprise mode off, or make a new AerolCluster for enterprise mode"
 	}
-	if roles == nil || r.Templates == "" {
+	if roles == nil {
 		return "", nil
 	}
-	var cm corev1.ConfigMap
-	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: r.Templates}, &cm); err != nil {
-		return "", client.IgnoreNotFound(err)
+	cm, _, err := r.podTemplates(ctx, c.Namespace)
+	if err != nil || cm == nil {
+		return "", ignoreNoTemplates(err)
 	}
 	for _, role := range roles {
 		tpl, err := ParsePodTemplate(cm.Data[role])

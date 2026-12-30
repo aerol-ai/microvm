@@ -264,7 +264,8 @@ func (r *ClusterReconciler) startRestorePod(ctx context.Context, c *v1.AerolClus
 		return err
 	}
 	if !ok {
-		r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonNoTemplate, "waiting for the server pod template ("+orNone(r.Templates)+")")
+		_, name, _ := r.podTemplates(ctx, c.Namespace)
+		r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonNoTemplate, "waiting for the server pod template ("+orNone(name)+")")
 		return nil
 	}
 	if version := newNodeVersion(c); r.Pins != nil && pinsDigests(c) {

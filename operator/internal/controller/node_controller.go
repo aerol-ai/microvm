@@ -525,9 +525,12 @@ func poolOf(c *v1.AerolCluster, name string) *v1.WorkerPoolSpec {
 // ns, the cell's namespace: a shared operator's cells each install their
 // own (cluster.operator.enabled: false still renders it).
 func (r *NodeReconciler) template(ctx context.Context, ns, role string) (corev1.PodTemplateSpec, error) {
-	var cm corev1.ConfigMap
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: r.Templates}, &cm); err != nil {
-		return corev1.PodTemplateSpec{}, fmt.Errorf("pod templates %s: %w", r.Templates, err)
+	cm, name, err := r.podTemplates(ctx, ns)
+	if err == nil && cm == nil {
+		err = fmt.Errorf("this operator has no pod templates for namespace %s", ns)
+	}
+	if err != nil {
+		return corev1.PodTemplateSpec{}, fmt.Errorf("pod templates %s: %w", orNone(name), err)
 	}
 	return ParsePodTemplate(cm.Data[role])
 }

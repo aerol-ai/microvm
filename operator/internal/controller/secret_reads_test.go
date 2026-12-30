@@ -118,7 +118,7 @@ func TestSharedSteadyPassReadsNoSecretPastCache(t *testing.T) {
 	api := newFakeAPI()
 	cr := &ClusterReconciler{Client: cl, Scheme: fake.Scheme(), Recorder: record.NewFakeRecorder(1000), API: api.factory, Now: time.Now, TrialsOnly: true}
 	nr := &NodeReconciler{Client: cl, Scheme: fake.Scheme(), Recorder: record.NewFakeRecorder(1000), API: api.factory,
-		TrialsOnly: true, Templates: "aerolvm-pod-templates", Now: time.Now, JoinURL: testJoinURL, JoinCA: func() ([]byte, error) { return testJoinCA, nil }}
+		TrialsOnly: true, Now: time.Now, JoinURL: testJoinURL, JoinCA: func() ([]byte, error) { return testJoinCA, nil }}
 	cell := types.NamespacedName{Namespace: ns, Name: "prod"}
 	server := types.NamespacedName{Namespace: ns, Name: "prod-server-0"}
 	pass := func() {

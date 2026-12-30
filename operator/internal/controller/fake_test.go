@@ -579,7 +579,10 @@ func templates(t *testing.T) *corev1.ConfigMap {
 			corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("512Mi")}}},
 	}, Volumes: vols}
 	return &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "aerolvm-pod-templates", Namespace: testNS},
+		// The chart's labels (aerolvm.labels): the shared cache's and the
+		// release's.
+		ObjectMeta: metav1.ObjectMeta{Name: "aerolvm-pod-templates", Namespace: testNS,
+			Labels: map[string]string{LabelName: "aerolvm", LabelInstance: testRelease}},
 		Data: map[string]string{
 			TemplateServer:  enc(corev1.PodSpec{Containers: []corev1.Container{agent}, Volumes: vols}),
 			TemplateGateway: enc(corev1.PodSpec{Containers: []corev1.Container{agent}, Volumes: vols}),
@@ -646,9 +649,13 @@ func withTrialNamespaces(objs []client.Object) []client.Object {
 	return out
 }
 
-// trialNamespace is ns labeled as a trial cell's.
+// testRelease is the Helm release the test cells are installed as: its
+// pod-templates ConfigMap is templates(t)'s, aerolvm-pod-templates.
+const testRelease = "aerolvm"
+
+// trialNamespace is ns labeled as a trial cell's, of release testRelease.
 func trialNamespace(ns string) *corev1.Namespace {
-	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{TrialCellLabel: "true"}}}
+	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{TrialCellLabel: "true", TrialReleaseLabel: testRelease}}}
 }
 
 func (f *fakeAPI) NextACMEDNSLogin(context.Context) (edgedns.NextLogin, error) {

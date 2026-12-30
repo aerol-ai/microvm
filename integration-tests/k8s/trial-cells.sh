@@ -21,10 +21,13 @@
 #      the memory measured is the operator process's own.
 #   2. Makes all cells but the last ten, each a trial in a namespace of its
 #      own, set up as the runbook says: the RoleBinding to the chart's
-#      trial Secrets ClusterRole, the label
-#      pod-security.kubernetes.io/enforce=restricted, the cell (this
+#      trial Secrets ClusterRole, the labels
+#      pod-security.kubernetes.io/enforce=restricted and
+#      aerolvm.io/trial-release=<the cell's release>, the cell (this
 #      chart's render with cluster.operator.enabled false, applied whole)
-#      and, last, the label aerolvm.io/trial-cell=true. Every tenth cell is
+#      and, last, the label aerolvm.io/trial-cell=true. The cells are of
+#      two Helm releases, trial (even) and trial-b (odd): the operator
+#      takes each one's pod templates from its own. Every tenth cell is
 #      instead the previous release's AerolCluster and pod templates, from
 #      that release's chart in git (AEROL_TRIAL_PREVIOUS, default v0.8.0).
 #      Each server asks for a node label no node has, so its pod stays
@@ -66,6 +69,8 @@
 #      Security restricted, and a Service with spec.externalIPs; it lets
 #      the other writes through in a trial namespace. Server-side dry runs:
 #      nothing is written. (No AerolCluster create: RBAC gives it none.)
+#      A pod as the other release's node account is refused too, and so
+#      is any pod in a trial namespace without aerolvm.io/trial-release.
 #   8b. One trial namespace loses its label: the operator names its cell
 #      NotATrialNamespace. The label comes back: the cell runs again.
 #      Both only through the operator's watch on namespaces.
@@ -75,6 +80,11 @@
 #      RoleBinding went. A new trial namespace without the RoleBinding:
 #      the operator names its cell NoSecretAccess and makes nothing; the
 #      RoleBinding added, the cell runs within its minute's retry.
+#   8d. The release label: a trial namespace without it gets no server
+#      (NoTrialRelease), nor does one whose label names a release whose
+#      pod templates are not there, or are there only as another
+#      release's copy under its name (NoPodTemplates). The label put
+#      right, each cell runs.
 # The operator's rate limit (--kube-api-qps, --kube-api-burst) is the
 # chart's (clusterAPIQPS, clusterAPIBurst), and its Go soft memory limit
 # 85% of the chart's clusterResources memory limit, as in its pod
@@ -106,6 +116,7 @@ late=10
 opns=aerolvm-trials
 oprel=trials
 cellrel=trial
+cellrel2=trial-b
 server=aerolvm-server-0
 metrics=127.0.0.1:18080
 
@@ -115,6 +126,10 @@ if ! [[ "$cells" =~ ^[0-9]+$ ]] || (( cells <= late )); then
 fi
 if ! kind get clusters 2>/dev/null | grep -qx "$cluster"; then
   echo "trial-cells.sh: no kind cluster named $cluster; it runs only on a local kind cluster" >&2
+  exit 2
+fi
+if ! command -v jq >/dev/null; then
+  echo "trial-cells.sh: needs jq (step 8d copies a ConfigMap with it)" >&2
   exit 2
 fi
 mkdir -p "$sd"
@@ -132,6 +147,10 @@ pass() { echo "PASS $1" | tee -a "$report"; }
 fail() { echo "FAIL $1" | tee -a "$report"; fails=$((fails + 1)); }
 note() { echo "NOTE $1" | tee -a "$report"; }
 ns_of() { printf 'trial-%04d' "$1"; }
+# rel_of i: the Helm release cell i is installed as. Every tenth cell is
+# the previous chart's, as release trial; of the others, the odd ones are
+# trial-b's.
+rel_of() { if (( $1 % 10 != 0 && $1 % 2 == 1 )); then echo "$cellrel2"; else echo "$cellrel"; fi; }
 
 # keep file want...: the documents of a Helm render whose kind, or
 # kind/name, is one of want.
@@ -172,7 +191,7 @@ apply -f "$ROOT/charts/aerolvm/crds/"
 k create namespace "$opns" --dry-run=client -o yaml > "$sd/operator-namespace.yaml"
 apply -f "$sd/operator-namespace.yaml"
 h template "$oprel" "$ROOT/charts/aerolvm" --namespace "$opns" --set mode=cluster \
-  --set cluster.operator.scope=cluster --set cluster.operator.cellRelease="$cellrel" \
+  --set cluster.operator.scope=cluster \
   --show-only templates/operator.yaml > "$sd/operator-release.yaml"
 # The account goes in the release namespace, as Helm puts it; each Role
 # names its own namespace.
@@ -203,6 +222,8 @@ trial=(--set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' --set cluster.orch
   --set-string cluster.servers.nodeSelector.trial-cells-test=no-such-node)
 h template "$cellrel" "$ROOT/charts/aerolvm" --namespace NSPLACEHOLDER "${trial[@]}" \
   --set cluster.operator.enabled=false --set cluster.operator.sharedNamespace="$opns" > "$sd/cell-current.yaml"
+h template "$cellrel2" "$ROOT/charts/aerolvm" --namespace NSPLACEHOLDER "${trial[@]}" \
+  --set cluster.operator.enabled=false --set cluster.operator.sharedNamespace="$opns" > "$sd/cell-current-b.yaml"
 mkdir -p "$sd/previous"
 git -C "$repo" archive "$previous" charts/aerolvm | tar -x -C "$sd/previous"
 # That release has no shared operator: each cell has its own. Only the
@@ -221,9 +242,10 @@ make_cells() {
   for ((i = $1; i <= $2; i++)); do
     local ns; ns="$(ns_of "$i")"
     names+=("$ns")
-    printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n---\n' "$ns" >> "$batch"
+    printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n    aerolvm.io/trial-release: %s\n---\n' "$ns" "$(rel_of "$i")" >> "$batch"
     secrets_binding "$ns" >> "$batch"
     local src="$sd/cell-current.yaml"
+    [[ "$(rel_of "$i")" == "$cellrel2" ]] && src="$sd/cell-current-b.yaml"
     (( i % 10 == 0 )) && src="$sd/cell-previous.yaml"
     # Each object into the cell's namespace, as Helm would put it there.
     awk -v ns="$ns" 'BEGIN { RS = "\n---\n"; ORS = "\n---\n" }
@@ -271,7 +293,7 @@ EOF
 )
 unset token
 KUBECONFIG="$sd/operator.kubeconfig" AEROLVM_MEMORY_LIMIT="$memlimit" "$sd/aerolvm-operator" --namespace "$opns" --watch-all-namespaces \
-  --cluster-concurrency "$concurrency" --cluster-resync 30s --pod-templates "$cellrel-pod-templates" \
+  --cluster-concurrency "$concurrency" --cluster-resync 30s \
   --service-account "$oprel-operator" --join-url "https://$oprel-operator.$opns.svc/v1/join-token" \
   --kube-api-qps "${qps:-0}" --kube-api-burst "${burst:-0}" \
   --pin-image-digests=false --leader-elect=false --metrics-bind-address "$metrics" --health-probe-bind-address 127.0.0.1:18081 \
@@ -412,7 +434,9 @@ fi
 # kind again, every cell's objects at once (a relist). Its memory is
 # sampled every 2 s meanwhile, against the chart's limit.
 node="$cluster-control-plane"
-crictl() { docker exec "$node" crictl "$@"; }
+# A minute for each call to the node's container runtime: on a busy
+# laptop, stopping the API server takes longer than crictl's 2 s default.
+crictl() { docker exec "$node" crictl --timeout 60s "$@"; }
 etcd_id="$(crictl ps --name etcd -q | head -n 1)"
 api_id="$(crictl ps --name kube-apiserver -q | head -n 1)"
 etcdctl() { crictl exec "$etcd_id" etcdctl --endpoints=https://127.0.0.1:2379 --cacert=/etc/kubernetes/pki/etcd/ca.crt \
@@ -457,13 +481,14 @@ done
 # handed-off, after which the fence refuses the shared operator's writes
 # there.
 ho="$(ns_of 5)"
+horel="$(rel_of 5)"
 handoff_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 k annotate aerolcluster aerolvm -n "$ho" aerolvm.io/operator=namespaced >/dev/null
 k label namespace "$ho" aerolvm.io/trial-cell=handed-off --overwrite >/dev/null
 k delete rolebinding "$oprel-operator-trial-secrets" -n "$ho" >/dev/null
 # The cell's own operator's account and rights, as the chart renders them
 # for this cell with its own operator (enabled true, sharedNamespace kept).
-h template "$cellrel" "$ROOT/charts/aerolvm" --namespace "$ho" "${trial[@]}" \
+h template "$horel" "$ROOT/charts/aerolvm" --namespace "$ho" "${trial[@]}" \
   --set cluster.operator.sharedNamespace="$opns" > "$sd/handoff-release.yaml"
 keep "$sd/handoff-release.yaml" ServiceAccount > "$sd/handoff-account.yaml"
 keep "$sd/handoff-release.yaml" ClusterRole ClusterRoleBinding Role RoleBinding > "$sd/handoff-rbac.yaml"
@@ -481,7 +506,7 @@ else
 fi
 # The cell's own operator, on this machine, as that account, with the args
 # the chart gives it.
-hotoken="$(k create token "$cellrel-operator" -n "$ho" --duration 1h)"
+hotoken="$(k create token "$horel-operator" -n "$ho" --duration 1h)"
 (umask 077; sed -e "s#^users: .*#users: [{name: operator, user: {token: \"$hotoken\"}}]#" "$sd/operator.kubeconfig" > "$sd/handoff.kubeconfig")
 unset hotoken
 hoargs=()
@@ -633,7 +658,7 @@ nk=${#fence_kinds[@]}
 ud_ok=0; ud_total=0
 dns_pod="$(k get pods -n kube-system -l k8s-app=kube-dns -o jsonpath='{.items[0].metadata.name}')"
 for t in "kube-system configmap/coredns update" "kube-system service/kube-dns update delete" "kube-system pod/$dns_pod update patch delete" \
-  "$ho aerolcluster/aerolvm update patch" "$ho configmap/$cellrel-pod-templates update"; do
+  "$ho aerolcluster/aerolvm update patch" "$ho configmap/$horel-pod-templates update"; do
   read -r ns obj verbs <<<"$t"
   for verb in $verbs; do
     ud_total=$((ud_total + 1))
@@ -671,10 +696,32 @@ if [[ "$allowed" == "$nk" && "$sa" == refused ]]; then
 else
   fail "fence: in $tn $allowed of $nk writes went through; a pod as another account: $sa (fence.txt)"
 fi
+# The node account is the release's the namespace names: tn is trial-b's,
+# so a pod as trial-b-node goes through and one as trial-node does not.
+tnrel="$(rel_of 7)"
+otherrel="$cellrel"; [[ "$tnrel" == "$cellrel" ]] && otherrel="$cellrel2"
+for a in "$tnrel-node" "$otherrel-node"; do
+  k create serviceaccount "$a" -n "$tn" --dry-run=client -o yaml | apply -f -
+done
+podas() { # podas ns account: "created", "refused" (the account rule), or why not
+  local out
+  objs "$1" | keep /dev/stdin Pod | sed -e "s/serviceAccountName: default/serviceAccountName: $2/" > "$sd/fence-one.yaml"
+  if out="$(op create --dry-run=server -f "$sd/fence-one.yaml" 2>&1)"; then echo created
+  elif grep -q "a pod the shared operator makes runs as a trial cell server's account" <<<"$out"; then echo refused
+  else echo "refused otherwise: $out"; fi
+  echo "  a pod as $2 in $1: $out" >> "$sd/fence.txt"
+}
+own="$(podas "$tn" "$tnrel-node")"
+other="$(podas "$tn" "$otherrel-node")"
+if [[ "$own" == created && "$other" == refused ]]; then
+  pass "fence: in $tn (release $tnrel) a pod as $tnrel-node goes through, one as $otherrel-node is refused"
+else
+  fail "fence: in $tn (release $tnrel) a pod as $tnrel-node: $own; as $otherrel-node: $other (fence.txt)"
+fi
 # A trial namespace that does not enforce Pod Security restricted: no pod.
 # A Service with external IPs: refused anywhere.
 np="trial-cells-no-pss"
-printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    aerolvm.io/trial-cell: "true"\n---\n' "$np" > "$sd/no-pss.yaml"
+printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    aerolvm.io/trial-release: %s\n    aerolvm.io/trial-cell: "true"\n---\n' "$np" "$cellrel" > "$sd/no-pss.yaml"
 apply -f "$sd/no-pss.yaml"
 # The API server refuses a pod in a namespace with no default account yet
 # (the ServiceAccount admission plugin) before the fence looks at it: wait
@@ -745,7 +792,7 @@ fi
 # NoSecretAccess, with no server pod; the RoleBinding added, it runs.
 nb="trial-cells-no-binding"
 {
-  printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n    aerolvm.io/trial-cell: "true"\n---\n' "$nb"
+  printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n    aerolvm.io/trial-release: %s\n    aerolvm.io/trial-cell: "true"\n---\n' "$nb" "$cellrel"
   awk -v ns="$nb" 'BEGIN { RS = "\n---\n"; ORS = "\n---\n" }
     /(^|\n)kind: / { gsub(/NSPLACEHOLDER/, ns)
       if ($0 !~ /\n  namespace: /) sub(/\nmetadata:\n/, "\nmetadata:\n  namespace: " ns "\n")
@@ -773,6 +820,65 @@ if [[ "$nsa" == 1 && "$nb_nodes" == 0 && "$nb_back" == 0 ]]; then
   pass "no RoleBinding: the cell is named NoSecretAccess in ${nsa_s} s with nothing made; the RoleBinding added, it runs in ${nb_back_s} s"
 else
   fail "no RoleBinding: NoSecretAccess read $nsa after ${nsa_s} s, $nb_nodes AerolNodes made; with it, the metric read $nb_back after ${nb_back_s} s"
+fi
+
+# 8d. The release label (controller/trial_release.go). Each namespace is
+# set up as the runbook says but for that label: none, then one naming a
+# release whose pod templates are not there, then a copy of another
+# release's under that name. No AerolNode is made meanwhile; the label put
+# right, the cell runs.
+rn="trial-cells-no-release"
+{
+  printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n    aerolvm.io/trial-cell: "true"\n---\n' "$rn"
+  secrets_binding "$rn"
+  awk -v ns="$rn" 'BEGIN { RS = "\n---\n"; ORS = "\n---\n" }
+    /(^|\n)kind: / { gsub(/NSPLACEHOLDER/, ns)
+      if ($0 !~ /\n  namespace: /) sub(/\nmetadata:\n/, "\nmetadata:\n  namespace: " ns "\n")
+      print }' "$sd/cell-current.yaml"
+} > "$sd/no-release.yaml"
+apply -f "$sd/no-release.yaml"
+for _ in $(seq 60); do k get serviceaccount default -n "$rn" >/dev/null 2>&1 && break; sleep 1; done
+# refusal ns reason: waits up to 60 s for the metric to name the cell in
+# ns with reason; echoes the seconds, or "none".
+refusal() {
+  local t5; t5=$(now)
+  while (( $(now) - t5 < 60 )); do
+    [[ "$(metric aerolvm_operator_cell_without_operator "aerolcluster_namespace=\"$1\",reason=\"$2\"")" == 1 ]] && { echo $(( $(now) - t5 )); return; }
+    sleep 1
+  done
+  echo none
+}
+# runs ns: waits up to 60 s for the cell in ns to have an AerolNode and
+# the metric to name it no more; echoes the seconds, or "none".
+runs() {
+  local t5; t5=$(now)
+  while (( $(now) - t5 < 60 )); do
+    if [[ "$(metric aerolvm_operator_cell_without_operator "aerolcluster_namespace=\"$1\"")" == 0 ]] &&
+      [[ "$(k get aerolnodes -n "$1" --no-headers 2>/dev/null | wc -l | tr -d ' ')" -gt 0 ]]; then
+      echo $(( $(now) - t5 )); return
+    fi
+    sleep 2
+  done
+  echo none
+}
+nolabel="$(refusal "$rn" NoTrialRelease)"
+nolabel_pod="$(podas "$rn" default)"
+k label namespace "$rn" aerolvm.io/trial-release="$cellrel2" >/dev/null
+missing="$(refusal "$rn" NoPodTemplates)"
+# A copy of release trial's ConfigMap under trial-b's name: still not
+# trial-b's (its app.kubernetes.io/instance says trial).
+k get configmap "$cellrel-pod-templates" -n "$rn" -o json |
+  jq --arg n "$cellrel2-pod-templates" 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp, .metadata.managedFields, .metadata.ownerReferences) | .metadata.name = $n' > "$sd/forged-templates.json"
+apply -f "$sd/forged-templates.json"
+sleep 15
+forged="$(metric aerolvm_operator_cell_without_operator "aerolcluster_namespace=\"$rn\",reason=\"NoPodTemplates\"")"
+rn_nodes="$(k get aerolnodes -n "$rn" --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+k label namespace "$rn" aerolvm.io/trial-release="$cellrel" --overwrite >/dev/null
+fixed="$(runs "$rn")"
+if [[ "$nolabel" != none && "$nolabel_pod" == refused && "$missing" != none && "$forged" == 1 && "$rn_nodes" == 0 && "$fixed" != none ]]; then
+  pass "release label: none, the cell is named NoTrialRelease in $nolabel s and the fence refuses a pod there; a release with no templates, NoPodTemplates in $missing s; another release's copy under its name, still NoPodTemplates, with no AerolNode made; the label put right, it runs in $fixed s"
+else
+  fail "release label: NoTrialRelease after '$nolabel' s, a pod there: $nolabel_pod; NoPodTemplates after '$missing' s; with a forged copy: $forged; AerolNodes before the fix: $rn_nodes; runs after the fix: '$fixed' s"
 fi
 
 (( fails == 0 ))

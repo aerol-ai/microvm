@@ -137,6 +137,15 @@ func parse(args []string) (options, error) {
 		if o.workerNamespace != "" || o.sandboxNamespace != "" || o.gatewayPolicies {
 			return o, fmt.Errorf("--watch-all-namespaces runs control-only trial cells only, which have no workers: drop --worker-namespace, --sandbox-namespace and --sandbox-gateway-policies")
 		}
+		// Each cell's pod templates are its own release's, named by its
+		// namespace's label (controller/trial_release.go): one name for
+		// every cell would be the wrong one for most.
+		named := false
+		fs.Visit(func(f *flag.Flag) { named = named || f.Name == "pod-templates" })
+		if named {
+			return o, fmt.Errorf("--watch-all-namespaces takes each cell's pod templates from its namespace's label %s (<release>-pod-templates): drop --pod-templates", controller.TrialReleaseLabel)
+		}
+		o.templates = ""
 	} else if o.workerNamespace == "" {
 		o.workerNamespace = o.namespace
 	}

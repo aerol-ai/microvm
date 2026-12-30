@@ -37,11 +37,8 @@ sharedNamespace kept). */}}
 {{- if eq (include "aerolvm.installMode" .) "pod" }}
 {{- fail "cluster.operator.scope cluster runs control-only trial cells only, which have no workers: install.mode pod needs an operator of the cell's own" }}
 {{- end }}
-{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,51}[a-z0-9])?$" (toString ($opv.cellRelease | default ""))) }}
-{{- fail "cluster.operator.cellRelease must be the Helm release name of the trial cells: 1 to 53 of a-z, 0-9 and -, starting and ending with a letter or digit" }}
-{{- end }}
-{{- if eq $name ($opv.cellRelease | trunc 50 | trimSuffix "-") }}
-{{- fail (printf "cluster.operator.cellRelease is %s, the name this release has: install the shared operator under another release name. A hosted cell named so in namespace cells would name its ClusterRole %s-cells, this release's own" $opv.cellRelease $op) }}
+{{- if $opv.cellRelease }}
+{{- fail "cluster.operator.cellRelease is gone: the shared operator reads each trial cell's release from its namespace's label aerolvm.io/trial-release. Take the value out, and label each trial namespace with the release its cell is installed as (One operator for all trial cells, in the Kubernetes runbook)" }}
 {{- end }}
 {{- /* The fence below is a ValidatingAdmissionPolicy. Against a cluster Helm
 knows each kind it serves; helm template knows only API groups, and is not
@@ -244,7 +241,11 @@ subjects:
 # to their subresources, in any namespace not labeled
 # aerolvm.io/trial-cell=true. It also refuses a pod of the operator's that
 # runs as an account no trial cell's server runs as: the namespace's
-# default, or the cell release's node account (audit.credentials); a pod
+# default, or the node account (audit.credentials) of the release the
+# namespace names in aerolvm.io/trial-release, and any pod in a namespace
+# with no such label. The operator takes the cell's pod templates from the
+# same label (controller/trial_release.go), so a cluster must keep a
+# tenant from changing either label (the runbook's admission rule); a pod
 # write in a namespace that does not enforce Pod Security restricted
 # (pod-security.kubernetes.io/enforce=restricted), so no pod it makes can
 # be privileged or reach its node; a Service with spec.externalIPs, which
@@ -278,14 +279,23 @@ spec:
   matchConditions:
     - name: shared-operator
       expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" .Release.Namespace $op | quote }}
+  # The namespace's trial release, and its node account: the chart's name
+  # for it (trunc 50 | trimSuffix "-", one "-") and -node. No label: "".
+  variables:
+    - name: release
+      expression: "has(namespaceObject.metadata.labels) && 'aerolvm.io/trial-release' in namespaceObject.metadata.labels ? namespaceObject.metadata.labels['aerolvm.io/trial-release'] : ''"
+    - name: cut
+      expression: "size(variables.release) > 50 ? variables.release.substring(0, 50) : variables.release"
+    - name: nodeAccount
+      expression: "(variables.cut.endsWith('-') ? variables.cut.substring(0, size(variables.cut) - 1) : variables.cut) + '-node'"
   validations:
     - expression: {{ printf "has(namespaceObject.metadata.labels) && '%s' in namespaceObject.metadata.labels && namespaceObject.metadata.labels['%s'] == 'true'" (include "aerolvm.trialCellLabel" .) (include "aerolvm.trialCellLabel" .) | quote }}
       message: {{ printf "the shared operator writes only in trial cell namespaces, labeled %s=true" (include "aerolvm.trialCellLabel" .) | quote }}
       reason: Forbidden
     # An absent subResource is no key at all: has() first, so the rule
     # answers with its own message, not a CEL error.
-    - expression: {{ printf "request.resource.resource != 'pods' || (has(request.subResource) && request.subResource != '') || request.operation != 'CREATE' || !has(object.spec.serviceAccountName) || object.spec.serviceAccountName in ['default', '%s-node']" ($opv.cellRelease | trunc 50 | trimSuffix "-") | quote }}
-      message: {{ printf "a pod the shared operator makes runs as a trial cell server's account: default, or %s-node" ($opv.cellRelease | trunc 50 | trimSuffix "-") | quote }}
+    - expression: "request.resource.resource != 'pods' || (has(request.subResource) && request.subResource != '') || request.operation != 'CREATE' || (variables.release != '' && (!has(object.spec.serviceAccountName) || object.spec.serviceAccountName in ['default', variables.nodeAccount]))"
+      message: "a pod the shared operator makes runs as a trial cell server's account, default or <release>-node, where <release> is the namespace's aerolvm.io/trial-release label; a namespace without that label gets no pod"
       reason: Forbidden
     - expression: "request.resource.resource != 'pods' || request.operation == 'DELETE' || (has(namespaceObject.metadata.labels) && 'pod-security.kubernetes.io/enforce' in namespaceObject.metadata.labels && namespaceObject.metadata.labels['pod-security.kubernetes.io/enforce'] == 'restricted')"
       message: "the shared operator writes pods only in namespaces that enforce Pod Security restricted (pod-security.kubernetes.io/enforce=restricted)"
@@ -615,7 +625,8 @@ spec:
             - --kube-api-qps={{ $opv.clusterAPIQPS }}
             - --kube-api-burst={{ $opv.clusterAPIBurst | default 0 }}
             {{- end }}
-            - --pod-templates={{ $opv.cellRelease | trunc 50 | trimSuffix "-" }}-pod-templates
+            {{- /* No --pod-templates: each cell's are its release's, from
+            its namespace's aerolvm.io/trial-release label. */}}
             {{- else }}
             - --worker-namespace={{ $workerNS }}
             - --pod-templates={{ $name }}-pod-templates

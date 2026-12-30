@@ -52,8 +52,7 @@ func containerArgs(t *testing.T, d map[string]any) []string {
 // size, and no cell of its own.
 func TestChartSharedOperator(t *testing.T) {
 	helm := chartHelm(t)
-	out, err := renderChart(helm, append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.cellRelease=trial-cells",
-		"--set", "cluster.operator.clusterConcurrency=8", "--set", "cluster.operator.clusterResync=45s",
+	out, err := renderChart(helm, append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.clusterConcurrency=8", "--set", "cluster.operator.clusterResync=45s",
 		"--set", "cluster.operator.clusterAPIQPS=30", "--set", "cluster.operator.clusterAPIBurst=70")...)
 	if err != nil {
 		t.Fatal(err)
@@ -74,15 +73,15 @@ func TestChartSharedOperator(t *testing.T) {
 		t.Fatal("no operator Deployment")
 	}
 	args := containerArgs(t, dep)
-	for _, want := range []string{"--namespace=aerolvm-system", "--watch-all-namespaces", "--cluster-concurrency=8", "--cluster-resync=45s", "--pod-templates=trial-cells-pod-templates", "--kube-api-qps=30", "--kube-api-burst=70"} {
+	for _, want := range []string{"--namespace=aerolvm-system", "--watch-all-namespaces", "--cluster-concurrency=8", "--cluster-resync=45s", "--kube-api-qps=30", "--kube-api-burst=70"} {
 		if !slices.Contains(args, want) {
 			t.Errorf("operator args %v lack %s", args, want)
 		}
 	}
 	if slices.ContainsFunc(args, func(a string) bool {
-		return strings.HasPrefix(a, "--worker-namespace") || strings.HasPrefix(a, "--sandbox-")
+		return strings.HasPrefix(a, "--worker-namespace") || strings.HasPrefix(a, "--sandbox-") || strings.HasPrefix(a, "--pod-templates")
 	}) {
-		t.Errorf("operator args %v: a shared operator refuses worker and sandbox namespaces", args)
+		t.Errorf("operator args %v: a shared operator refuses worker and sandbox namespaces, and takes each cell's pod templates from its namespace's label", args)
 	}
 	res := dig(dep, "spec", "template", "spec")["containers"].([]any)[0].(map[string]any)["resources"]
 	if want := map[string]any{"requests": map[string]any{"cpu": "250m", "memory": "256Mi"}, "limits": map[string]any{"cpu": "1", "memory": "512Mi"}}; !reflect.DeepEqual(res, want) {
@@ -173,7 +172,7 @@ func TestChartSharedOperator(t *testing.T) {
 			}
 		}
 	}
-	checkTrialFence(t, docs, "aerolvm-system", "t-operator", "trial-cells-node")
+	checkTrialFence(t, docs, "aerolvm-system", "t-operator")
 }
 
 // checkTrialFence checks the shared operator's fence (#2670 review, P2-3):
@@ -182,7 +181,7 @@ func TestChartSharedOperator(t *testing.T) {
 // labeled aerolvm.io/trial-cell=true, and a pod of its as any account but
 // a trial server's. What CEL then does with a request, kind run by kind
 // run, is integration-tests/k8s/trial-cells.sh's step 8.
-func checkTrialFence(t *testing.T, docs []map[string]any, ns, op, nodeSA string) {
+func checkTrialFence(t *testing.T, docs []map[string]any, ns, op string) {
 	t.Helper()
 	name := op + "-trial-cells-only"
 	vap := chartObject(docs, "ValidatingAdmissionPolicy", name)
@@ -267,9 +266,26 @@ func checkTrialFence(t *testing.T, docs []map[string]any, ns, op, nodeSA string)
 	if !strings.Contains(label, "namespaceObject.metadata.labels['aerolvm.io/trial-cell'] == 'true'") {
 		t.Errorf("the fence's namespace check %q", label)
 	}
+	// The account is the release's that the namespace names, as the
+	// chart names it (trunc 50 | trimSuffix "-"): no label, no pod.
+	vars, _ := spec["variables"].([]any)
+	wantVars := []string{
+		"has(namespaceObject.metadata.labels) && 'aerolvm.io/trial-release' in namespaceObject.metadata.labels ? namespaceObject.metadata.labels['aerolvm.io/trial-release'] : ''",
+		"size(variables.release) > 50 ? variables.release.substring(0, 50) : variables.release",
+		"(variables.cut.endsWith('-') ? variables.cut.substring(0, size(variables.cut) - 1) : variables.cut) + '-node'",
+	}
+	if len(vars) != len(wantVars) {
+		t.Fatalf("fence variables %v, want release, cut and nodeAccount", vars)
+	}
+	for i, name := range []string{"release", "cut", "nodeAccount"} {
+		v := vars[i].(map[string]any)
+		if v["name"] != name || v["expression"] != wantVars[i] {
+			t.Errorf("fence variable %d is %v, want %s = %s", i, v, name, wantVars[i])
+		}
+	}
 	sa := vals[1].(map[string]any)["expression"].(string)
-	if !strings.Contains(sa, fmt.Sprintf("object.spec.serviceAccountName in ['default', '%s']", nodeSA)) || !strings.Contains(sa, "request.operation != 'CREATE'") {
-		t.Errorf("the fence's account check %q, want default or %s on a pod's create", sa, nodeSA)
+	if !strings.Contains(sa, "(variables.release != '' && (!has(object.spec.serviceAccountName) || object.spec.serviceAccountName in ['default', variables.nodeAccount]))") || !strings.Contains(sa, "request.operation != 'CREATE'") {
+		t.Errorf("the fence's account check %q, want default or the namespace's release's node account on a pod's create, and no pod without the label", sa)
 	}
 	// #2670 review, P3-2: an absent subResource is no key, so the rule
 	// reads it through has() and answers with its own message.
@@ -451,8 +467,9 @@ func TestChartOperatorShapeRefusals(t *testing.T) {
 	}{
 		{"an unknown scope", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.scope=all"), `cluster.operator.scope is namespace or cluster, got "all"`},
 		{"a shared operator in pod mode", slices.Concat(sharedOperatorFlags, podFlags), "install.mode pod needs an operator of the cell's own"},
-		{"a cell release that is no release name", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.cellRelease=Trial_1"), "cluster.operator.cellRelease must be"},
-		{"a cell release too long", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.cellRelease="+strings.Repeat("a", 54)), "cluster.operator.cellRelease must be"},
+		// The release is the namespace's label's now: an upgrade that
+		// keeps the old value says so, not a silent fence for one name.
+		{"the old cell release", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.cellRelease=trial"), "cluster.operator.cellRelease is gone"},
 		{"no cell workers", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.clusterConcurrency=0"), "clusterConcurrency must be 1 or more"},
 		{"off, and the shared operator itself", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.enabled=false"), "set one or the other"},
 		{"off, not a trial", slices.Concat(chartClusterFlags, []string{"--set", "cluster.operator.enabled=false", "--set", "cluster.operator.sharedNamespace=aerolvm-trials"}), "only for a control-only trial cell"},
@@ -464,9 +481,7 @@ func TestChartOperatorShapeRefusals(t *testing.T) {
 		{"handed off, not control-only", slices.Concat(chartClusterFlags, []string{"--set", "cluster.operator.sharedNamespace=aerolvm-trials"}), "keep it control-only"},
 		{"a negative rate limit", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.clusterAPIQPS=-1"), "clusterAPIQPS and clusterAPIBurst must be 0 or more"},
 		{"a negative burst", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.clusterAPIBurst=-1"), "clusterAPIQPS and clusterAPIBurst must be 0 or more"},
-		// The shared release named as the cells (#2670 review, P3-2): a hosted
-		// cell in namespace "cells" would name its ClusterRole t-operator-cells.
-		{"the cells' release name", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.cellRelease=t"), "install the shared operator under another release name"},
+
 		// The fence is a ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1, Kubernetes 1.30).
 		{"a cluster without ValidatingAdmissionPolicy", append(slices.Clone(sharedOperatorFlags), "--api-versions", "apps/v1/StatefulSet"), "Kubernetes 1.30 or later"},
 	} {
@@ -489,7 +504,7 @@ func TestChartOperatorShapeKeysMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gone []string
-	for _, k := range []string{"enabled", "sharedNamespace", "scope", "cellRelease", "clusterConcurrency", "clusterResync", "clusterAPIQPS", "clusterAPIBurst", "clusterResources"} {
+	for _, k := range []string{"enabled", "sharedNamespace", "scope", "clusterConcurrency", "clusterResync", "clusterAPIQPS", "clusterAPIBurst", "clusterResources"} {
 		gone = append(gone, "--set", "cluster.operator."+k+"=null")
 	}
 	got, err := renderChart(helm, slices.Concat(chartClusterFlags, gone)...)
