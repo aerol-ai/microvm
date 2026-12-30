@@ -106,11 +106,16 @@ type StorageObligationView struct {
 	NodeID   string    `json:"node_id"`
 	OpenedAt time.Time `json:"opened_at,omitempty"`
 	// ReusedID marks the job of a deleted machine whose ID a new machine
-	// has joined as since (jobOfReusedIDLocked). The job is for the old
-	// disk: check that one. Never attest the ID while the new machine is
-	// a member, even when it is down: that would also discharge deletes
-	// of copies the new machine holds.
+	// has joined as since (reusedIDLocked). The job is for the old disk:
+	// check that one. An attestation of the ID covers only copies sent
+	// before the delete (clampRetirementToReusedID), so it never drops
+	// the new machine's deletes. It stays set while the ID is cordoned
+	// again (Drained): a drain of the new machine does not make the old
+	// disk's job its own.
 	ReusedID bool `json:"reused_id,omitempty"`
+	// Drained says the ID is cordoned now: by its drain or delete, or, for
+	// a reused ID, by a drain of the new machine.
+	Drained bool `json:"drained,omitempty"`
 	// Holders is how many placements still list the node as a secret
 	// recipient — copies the reseal has not moved yet.
 	Holders int `json:"holders"`
@@ -321,7 +326,7 @@ func (f *placementFSM) storageObligationViews(expectedReporters []string, now ti
 	}
 	views := make([]StorageObligationView, 0, len(f.storageObligations))
 	for nodeID, job := range f.storageObligations {
-		v := StorageObligationView{NodeID: nodeID, Holders: holders[nodeID], ReusedID: f.jobOfReusedIDLocked(nodeID)}
+		v := StorageObligationView{NodeID: nodeID, Holders: holders[nodeID], ReusedID: f.reusedIDLocked(nodeID), Drained: f.drainedNodes[nodeID]}
 		if job.OpenedUnixNano > 0 {
 			v.OpenedAt = time.Unix(0, job.OpenedUnixNano).UTC()
 		}

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"reflect"
+	"strings"
 	"time"
 )
 
@@ -35,6 +36,12 @@ import (
 // job, nor does one after the prune, when nothing in the FSM recalls the
 // delete (its tombstones go at the same time). The drain's own job, and
 // one a report opened in the window, stay.
+//
+// An attestation of a reused ID covers the old machine only: the leader
+// sets its fence to the delete's stamp (clampRetirementToReusedID, on the
+// proposing side; the apply is unchanged). Every copy the old machine got
+// was sent before the delete, and every copy the new machine holds after
+// its join, so the owners keep the new machine's deletes.
 //
 // Replay safety: each fix reads the active version (activeFVValue), which
 // is replicated state at the entry's index (opSetActiveVersion), so every
@@ -85,7 +92,8 @@ func (f *placementFSM) clearDrainMarkOfGoneNodeLocked(nodeID string) {
 // attestation too.
 //
 // Measured from the delete's stamp (the tombstone's RevokedUnixNano) to
-// the report entry's stamp: both are replicated time, never this
+// the report entry's stamp, either way (a leader's clock can be behind
+// the one that stamped the delete): both are replicated time, never this
 // server's clock, so every replica and every replay decide the same way.
 // From the delete, not the fresh join: until the fresh join the cordon
 // is still there, and the drained check opens the job on its own.
@@ -102,10 +110,15 @@ const reusedIDReportWindow = 15 * time.Minute
 // machine opens a job too, for reusedIDReportWindow at most. After that,
 // or once an operator has attested the storage of the ID since the
 // delete, a report opens nothing: a job then would only send the operator
-// to attest the ID again, and an attestation of a live ID moves its
-// discharge fence past copies the new machine holds. An unstamped entry
-// (the leader stamps every report batch it applies) opens nothing. The
-// caller holds f.mu.
+// to attest the ID again. An attestation whose fence is the delete's
+// stamp itself (clampRetirementToReusedID) counts as since the delete.
+//
+// The window runs both ways from the delete's stamp. A report entry that
+// applies after the fresh join can carry a stamp before the delete's when
+// a new leader's clock is behind the one that stamped the delete; with no
+// lower bound, such a stamp would open a job however far back it read
+// (#2683 r3 review P3-1). An unstamped entry (the leader stamps every
+// report batch it applies) opens nothing. The caller holds f.mu.
 func (f *placementFSM) reportOpensJobOfReusedIDLocked(nodeID string, stamp int64) bool {
 	if !f.applyFixesOn() || stamp <= 0 {
 		return false
@@ -117,15 +130,45 @@ func (f *placementFSM) reportOpensJobOfReusedIDLocked(nodeID string, stamp int64
 	if r, attested := f.storageRetirements[nodeID]; attested && r.AttestedUnixNano >= tomb.RevokedUnixNano {
 		return false
 	}
-	return stamp-tomb.RevokedUnixNano <= int64(reusedIDReportWindow)
+	d := stamp - tomb.RevokedUnixNano
+	return d >= -int64(reusedIDReportWindow) && d <= int64(reusedIDReportWindow)
 }
 
-// jobOfReusedIDLocked reports whether nodeID's open storage job belongs to
-// a deleted machine whose ID a new machine now holds: the delete's
-// tombstone stands, and the ID is not cordoned (a drain of the new machine
-// would cordon it). The job is for the old disk, so an operator checks
-// that disk, never the new machine's. The caller holds f.mu (read).
-func (f *placementFSM) jobOfReusedIDLocked(nodeID string) bool {
+// reusedIDLocked reports whether a new machine joined with nodeID after
+// it was deleted: the delete's by-identity tombstone, which only the
+// fresh join that reuses the ID writes (tombstoneNodeCertsLocked), still
+// stands. An open job of such an ID is the old machine's, whether or not
+// the ID is cordoned now (a drain of the new machine cordons it again):
+// an operator checks the old disk, never the new machine's. The caller
+// holds f.mu (read).
+func (f *placementFSM) reusedIDLocked(nodeID string) bool {
 	_, reused := f.revokedKeys[nodeCertsTombstoneKey(nodeID)]
-	return reused && !f.drainedNodes[nodeID]
+	return reused
+}
+
+// clampRetirementToReusedID moves an attestation's fence back to the
+// delete's stamp when a new machine has joined with the ID since (#2683
+// r3 review P2-1). An attestation's fence is the time the serving node
+// took it, so after a fresh join it would discharge the deletes of copies
+// the new machine got after its join too, which nobody would then delete.
+// The old machine got every copy it holds before the delete, so the
+// delete's stamp covers all of those and none of the new machine's. It
+// runs where an attestation is proposed (RetireNodeStorage, and the
+// leader's stampProposal for every proposal it takes), never in the
+// apply, so the entry carries its fence and every replay agrees. An
+// earlier fence stays. changed is false when nothing moves.
+func (f *placementFSM) clampRetirementToReusedID(cmd command) (command, bool) {
+	if f == nil || cmd.Op != opRetireNodeStorage || cmd.StorageRetirement == nil {
+		return cmd, false
+	}
+	f.mu.RLock()
+	tomb, reused := f.revokedKeys[nodeCertsTombstoneKey(strings.TrimSpace(cmd.NodeID))]
+	f.mu.RUnlock()
+	if !reused || tomb.RevokedUnixNano <= 0 || cmd.StorageRetirement.AttestedUnixNano <= tomb.RevokedUnixNano {
+		return cmd, false
+	}
+	r := *cmd.StorageRetirement
+	r.AttestedUnixNano = tomb.RevokedUnixNano
+	cmd.StorageRetirement = &r
+	return cmd, true
 }
