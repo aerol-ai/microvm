@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 )
@@ -223,5 +226,65 @@ func TestObserveBackupNeedsItsOwnSchedule(t *testing.T) {
 		if backupLastRunFailed.DeleteLabelValues(testNS, "prod") || backupSince.DeleteLabelValues(testNS, "prod") {
 			t.Errorf("%s: metrics were set", name)
 		}
+	}
+}
+
+// A run killed before its end (out of memory here) wrote no result: the
+// message says how its container ended, then its log.
+func TestBackupKilledRunSaysHowItEnded(t *testing.T) {
+	r, cl, _ := backupRig(t, backupCell())
+	syncCell(t, r)
+	defer forgetBackup(types.NamespacedName{Namespace: testNS, Name: "prod"})
+	backupRun(t, cl, "prod-backup-1", false, backupNow.Add(-10*time.Minute), "sent part 3 of 9")
+	ctx := context.Background()
+	var pod corev1.Pod
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod-backup-1-x"}, &pod); err != nil {
+		t.Fatal(err)
+	}
+	end := pod.Status.ContainerStatuses[0].State.Terminated
+	end.ExitCode, end.Reason = 137, "OOMKilled"
+	if err := cl.Status().Update(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	got := syncCell(t, r).Status.Backup.LastFailure
+	if want := "the run wrote no result (exit code 137, OOMKilled): "; got == nil || !strings.HasPrefix(got.Message, want) || !strings.HasSuffix(got.Message, "its log ends: sent part 3 of 9") {
+		t.Fatalf("last failure %+v, want %q... and the log", got, want)
+	}
+}
+
+// When the runs cannot be read on an early return, observeBackup leaves
+// the metrics as they were, and the pass goes on.
+func TestObserveBackupReadFails(t *testing.T) {
+	key := types.NamespacedName{Namespace: testNS, Name: "prod"}
+	r, cl, _ := backupRig(t, backupCell())
+	syncCell(t, r)
+	backupRun(t, cl, "prod-backup-1", true, backupNow.Add(-10*time.Minute), "{}")
+	forgetBackup(key)
+	defer forgetBackup(key)
+	ctx := context.Background()
+	var c v1.AerolCluster
+	if err := cl.Get(ctx, key, &c); err != nil {
+		t.Fatal(err)
+	}
+	var objs []client.Object
+	for _, l := range []client.ObjectList{&batchv1.CronJobList{}, &batchv1.JobList{}, &corev1.PodList{}} {
+		if err := cl.List(ctx, l); err != nil {
+			t.Fatal(err)
+		}
+		items, _ := meta.ExtractList(l)
+		for _, o := range items {
+			objs = append(objs, o.(client.Object))
+		}
+	}
+	fc := newFakeClientWith(t, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*batchv1.JobList); ok {
+			return errors.New("api down")
+		}
+		return c.List(ctx, list, opts...)
+	}}, append(objs, &c)...)
+	r2 := &ClusterReconciler{Client: fc, Scheme: fc.Scheme(), Now: fixedClock(backupNow)}
+	r2.observeBackup(ctx, &c)
+	if backupLastSuccess.DeleteLabelValues(testNS, "prod") || backupLastRunFailed.DeleteLabelValues(testNS, "prod") {
+		t.Fatal("metrics were set from runs that could not be read")
 	}
 }
