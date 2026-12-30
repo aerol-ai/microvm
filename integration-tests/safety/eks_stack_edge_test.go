@@ -9,8 +9,10 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -503,6 +505,13 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 		}
 		return env
 	}
+	nearEnd := edgeInstallerEnv()
+	nearEnd["CODEBUILD_START_TIME"] = strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)
+	const (
+		edgeSigner = "issuers.cert-manager.io/aerolvm-system.aerolvm-edge"
+		edgeWait   = "kubectl -n aerolvm-system wait certificate/aerolvm-edge --for=condition=Ready --timeout="
+		edgeAt     = "Issuing: Issuing certificate as Secret does not exist"
+	)
 	for _, tc := range []struct {
 		name  string
 		env   map[string]string
@@ -512,23 +521,46 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 		// edge: the controller and the edge's values are installed;
 		// issuer: the values carry cloudIdentity.issuerURL.
 		edge, issuer bool
-		lacks        []string
+		has, lacks   []string
 	}{
-		{name: "the edge and the sandboxes' issuer", env: edgeInstallerEnv(), status: "SUCCESS", edge: true, issuer: true},
+		{name: "the edge and the sandboxes' issuer", env: edgeInstallerEnv(), status: "SUCCESS", edge: true, issuer: true,
+			has: []string{edgeWait + "600s"}},
 		{name: "the edge without the sandboxes' issuer", env: without("CLOUD_IDENTITY_ISSUER"), status: "SUCCESS", edge: true},
 		{name: "a managed stack without the edge", env: eksManagedInstallerEnv(), status: "SUCCESS",
-			lacks: []string{"aws-load-balancer-controller", "eks-charts", "values-edge.yaml", "cloudIdentity"}},
+			lacks: []string{"aws-load-balancer-controller", "eks-charts", "values-edge.yaml", "cloudIdentity",
+				edgeSigner, "certificate/aerolvm-edge", "name: aerolvm-edge"}},
 		// A chart that is not the pinned one is never installed.
 		{name: "the controller's chart fails its checksum", env: edgeInstallerEnv(),
 			extra:  map[string]string{"STUB_BAD_SUM": "aws-load-balancer-controller"},
 			status: "FAILED", reason: "installing the AWS Load Balancer Controller " + scriptPin(t, script, "LB_CONTROLLER_VERSION"),
 			lacks: []string{install, "helm upgrade --install aerolvm", "values-edge.yaml"}},
+		// A dead edge never answers SUCCESS: https://<Domain> would serve
+		// nothing, and no one could read the sandboxes' issuer.
+		{name: "the edge's certificate is not ready", env: edgeInstallerEnv(),
+			extra:  map[string]string{"STUB_EDGE_NOT_READY": "1", "STUB_EDGE_CERT_AT": edgeAt},
+			status: "FAILED", reason: "waiting for the edge's certificate: after 600 s it is at " + edgeAt,
+			has: []string{edgeWait + "600s"}, lacks: []string{"aerolvm k8s verify"}},
+		{name: "the edge's certificate has no condition yet", env: edgeInstallerEnv(),
+			extra:  map[string]string{"STUB_EDGE_NOT_READY": "1"},
+			status: "FAILED", reason: "waiting for the edge's certificate: after 600 s it is at no Ready condition yet"},
+		// The steps before used up the build: one look, no wait.
+		{name: "the edge's certificate, the build near its end", env: nearEnd,
+			extra:  map[string]string{"STUB_EDGE_NOT_READY": "1", "STUB_EDGE_CERT_AT": edgeAt},
+			status: "FAILED", reason: "waiting for the edge's certificate: after 0 s it is at " + edgeAt,
+			has: []string{edgeWait + "0s"}, lacks: []string{edgeWait + "600s"}},
+		{name: "a ready edge, the build near its end", env: nearEnd, status: "SUCCESS", edge: true, issuer: true,
+			has: []string{edgeWait + "0s"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run, _ := managedRun(t, tc.env, tc.extra)
 			status, reason, _ := eksRunAnswer(run)
 			if status != tc.status || !strings.Contains(reason, tc.reason) {
 				t.Fatalf("the installer answered %s %q, want %s with %q\n%s", status, reason, tc.status, tc.reason, run.output)
+			}
+			for _, s := range tc.has {
+				if !strings.Contains(run.log, s) {
+					t.Errorf("the installer did not run %q", s)
+				}
 			}
 			for _, s := range tc.lacks {
 				if strings.Contains(run.log, s) {
@@ -537,6 +569,39 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 			}
 			if !tc.edge {
 				return
+			}
+			// The edge's certificate is approved by its own policy, for the
+			// Domain and the names under it, which cert-manager may use;
+			// and approver-policy may approve for its Issuer.
+			signers := guardStrs(loggedValues(t, run.log, "/tmp/values-approver-policy.yaml"), "app", "approveSignerNames")
+			if !slices.Contains(signers, edgeSigner) {
+				t.Errorf("approver-policy may approve for %v, not the edge's Issuer %s", signers, edgeSigner)
+			}
+			var edgePolicy map[string]any
+			var applied []map[string]any
+			for _, body := range regexp.MustCompile(`(?ms)^kubectl apply -f -\n(.*?)^---- end$`).FindAllStringSubmatch(run.log, -1) {
+				applied = append(applied, yamlDocs(t, body[1])...)
+			}
+			for _, d := range guardKind(applied, "CertificateRequestPolicy") {
+				if guardStr(d, "metadata", "name") == "aerolvm-edge" {
+					edgePolicy = d
+				}
+			}
+			if edgePolicy == nil {
+				t.Fatal("the installer applies no CertificateRequestPolicy aerolvm-edge")
+			}
+			if !guardSelects(edgePolicy, "Issuer", "aerolvm-edge", "cert-manager.io") ||
+				!slices.Equal(guardStrs(edgePolicy, "spec", "selector", "namespace", "matchNames"), []string{"aerolvm-system"}) {
+				t.Errorf("the edge's policy selects %v", digAny(edgePolicy, "spec", "selector"))
+			}
+			if got := guardStrs(edgePolicy, "spec", "allowed", "dnsNames", "values"); !slices.Equal(got, []string{tc.env["DOMAIN"], "*." + tc.env["DOMAIN"]}) {
+				t.Errorf("the edge's policy allows the names %v, want the Domain and the names under it", got)
+			}
+			if digAny(edgePolicy, "spec", "allowed", "isCA") != false {
+				t.Errorf("the edge's policy allows isCA %v, want false", digAny(edgePolicy, "spec", "allowed", "isCA"))
+			}
+			if users := guardUsers(applied, "aerolvm-edge"); !slices.Equal(users, []string{"system:serviceaccount:cert-manager:cert-manager"}) {
+				t.Errorf("the edge's policy may be used by %v, want cert-manager's account alone", users)
 			}
 			// Downloaded, checked, installed, then AerolVM.
 			at := -1

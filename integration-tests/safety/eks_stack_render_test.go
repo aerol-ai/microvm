@@ -67,6 +67,8 @@ case " $* " in
   *" wait aerolcluster/aerolvm --for=condition=Enrolled "*) [ -z "${STUB_ENROLL_TIMEOUT:-}" ] || exit 1 ;;
   *" get pod aerolvm-ring-wrap "*"{.status.phase}"*) printf '%s' "${STUB_RING_PHASE:-Succeeded}" ;;
   *" get pod aerolvm-ring-wrap "*) printf '%s' "${STUB_RING_MESSAGE-}" ;;
+  *" wait certificate/aerolvm-edge "*) [ -z "${STUB_EDGE_NOT_READY:-}" ] || exit 1 ;;
+  *" get certificate aerolvm-edge "*) printf '%s' "${STUB_EDGE_CERT_AT-}" ;;
   *" get certificate "*) [ -f "$WORK/approved-$5" ] && printf True ;;
   *" get certificaterequests "*) printf '%b' "${STUB_CERT_REQUESTS-aerolvm-root-1 aerolvm-root \naerolvm-data-plane-ca-1 aerolvm-data-plane-ca \n}" ;;
   *" patch certificaterequest "*) [ -z "${STUB_PATCH_FAIL:-}" ] || exit 1; : >"$WORK/approved-${5%-*}" ;;

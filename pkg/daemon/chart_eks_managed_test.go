@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -89,6 +90,27 @@ func eksManagedRender(t *testing.T) []map[string]any {
 	return eksStackRender(t, eksStackValuesFiles(t), "values.yaml", "values-raft-log.yaml", "values-managed.yaml")
 }
 
+// eksEdgeDomain is the Domain the edge's tests give the stack.
+const eksEdgeDomain = "cell-1.edge.example"
+
+// eksEdgeFiles is the installer's values files with /tmp/values-edge.yaml
+// filled in as the installer does it (yaml_str quotes each value: JSON),
+// with issuerValues as the sandboxes' issuer's line.
+func eksEdgeFiles(t *testing.T, issuerValues string) map[string]string {
+	t.Helper()
+	files := eksStackValuesFiles(t)
+	body, ok := files["values-edge.yaml"]
+	if !ok {
+		t.Fatal("the stack's installer writes no /tmp/values-edge.yaml")
+	}
+	files["values-edge.yaml"] = strings.NewReplacer(`${q_domain}`, `"`+eksEdgeDomain+`"`,
+		`${q_acme}`, `"https://acme.edge.example"`, `${issuer_values}`, issuerValues).Replace(body)
+	if strings.Contains(files["values-edge.yaml"], "${") {
+		t.Fatalf("values-edge.yaml has a variable this test does not fill in:\n%s", files["values-edge.yaml"])
+	}
+	return files
+}
+
 // The same with the edge (Domain and AcmeDnsHost from the launch link):
 // the installer's /tmp/values-edge.yaml, given to helm last, renders a
 // remote cell whose gateways sit behind an internet-facing Network Load
@@ -102,21 +124,11 @@ func TestChartEKSStackEdgeValues(t *testing.T) {
 		{name: "the edge without the sandboxes' issuer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			files := eksStackValuesFiles(t)
-			body, ok := files["values-edge.yaml"]
-			if !ok {
-				t.Fatal("the stack's installer writes no /tmp/values-edge.yaml")
-			}
-			// As the installer fills it in: yaml_str quotes each value (JSON).
 			issuerValues := ""
 			if tc.issuer != "" {
 				issuerValues = `cloudIdentity: { issuerURL: "` + tc.issuer + `" }`
 			}
-			files["values-edge.yaml"] = strings.NewReplacer(`${q_domain}`, `"cell-1.edge.example"`,
-				`${q_acme}`, `"https://acme.edge.example"`, `${issuer_values}`, issuerValues).Replace(body)
-			if strings.Contains(files["values-edge.yaml"], "${") {
-				t.Fatalf("values-edge.yaml has a variable this test does not fill in:\n%s", files["values-edge.yaml"])
-			}
+			files := eksEdgeFiles(t, issuerValues)
 			docs := eksStackRender(t, files, "values.yaml", "values-raft-log.yaml", "values-managed.yaml", "values-edge.yaml")
 			var spec map[string]any
 			issuers := map[string]bool{}
@@ -240,23 +252,65 @@ func yamlStream(t *testing.T, s string) []map[string]any {
 
 // A managed stack turns cert-manager's own approval off, so a request is
 // signed only when one of the installer's CertificateRequestPolicies
-// (approval_policies) lets it through. Each certificate the chart makes
-// must fit one, or it waits unsigned and the operator never serves its
-// webhook. The chart itself grants no one the right to use a policy: who
-// may is the installer's to say.
+// (approval_policies, and edge_approval_policy with a Domain) lets it
+// through, cert-manager may use that policy, and approver-policy may
+// approve for the request's issuer (approveSignerNames). Each certificate
+// the chart makes must pass all three, or it waits unsigned: the
+// operator never serves its webhook, or the edge never serves
+// https://<Domain>. The chart itself grants no one the right to use a
+// policy: who may is the installer's to say.
 func TestChartEKSStackApprovalPoliciesFitTheChart(t *testing.T) {
-	const start = "approval_policies() {\n  cat <<'EOF'\n"
 	script := eksInstallerScript(t)
-	i := strings.Index(script, start)
-	if i < 0 {
-		t.Fatal("the installer writes no approval_policies")
-	}
-	body := script[i+len(start):]
-	var policies []map[string]any
-	for _, d := range yamlStream(t, body[:strings.Index(body, "\nEOF\n")+1]) {
-		if d["kind"] == "CertificateRequestPolicy" {
-			policies = append(policies, d)
+	heredoc := func(start string) string {
+		t.Helper()
+		i := strings.Index(script, start)
+		if i < 0 {
+			t.Fatalf("the installer has no %q", start)
 		}
+		body := script[i+len(start):]
+		end := strings.Index(body, "\nEOF\n")
+		if end < 0 {
+			t.Fatalf("the here-document after %q has no EOF line", start)
+		}
+		return body[:end+1]
+	}
+	for _, tc := range []struct {
+		name string
+		edge bool
+	}{
+		{name: "a managed stack"},
+		{name: "a managed stack with the edge", edge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eksApprovalFits(t, tc.edge, heredoc)
+		})
+	}
+}
+
+func eksApprovalFits(t *testing.T, edge bool, heredoc func(string) string) {
+	files := eksStackValuesFiles(t)
+	names := []string{"values.yaml", "values-raft-log.yaml", "values-managed.yaml"}
+	installed := heredoc("approval_policies() {\n  cat <<'EOF'\n")
+	signerValues := files["values-approver-policy.yaml"]
+	if edge {
+		files = eksEdgeFiles(t, "")
+		names = append(names, "values-edge.yaml")
+		installed += strings.ReplaceAll(heredoc("edge_approval_policy() {\n  [ -n \"${DOMAIN:-}\" ] || return 0\n  cat <<EOF\n"),
+			"${DOMAIN}", eksEdgeDomain)
+		signerValues += heredoc("cat >> /tmp/values-approver-policy.yaml <<'EOF'\n")
+	}
+	var policies, rbac []map[string]any
+	for _, d := range yamlStream(t, installed) {
+		switch d["kind"] {
+		case "CertificateRequestPolicy":
+			policies = append(policies, d)
+		case "Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding":
+			rbac = append(rbac, d)
+		}
+	}
+	var approverValues map[string]any
+	if err := yaml.Unmarshal([]byte(signerValues), &approverValues); err != nil {
+		t.Fatalf("/tmp/values-approver-policy.yaml is not YAML: %v\n%s", err, signerValues)
 	}
 	glob := func(pattern, s string) bool {
 		return regexp.MustCompile("^" + strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, ".*") + "$").MatchString(s)
@@ -279,7 +333,10 @@ func TestChartEKSStackApprovalPoliciesFitTheChart(t *testing.T) {
 		if kind == "" {
 			kind = "Issuer"
 		}
-		if sel["issuerRef"] != nil && (dig(sel, "issuerRef")["name"] != ref["name"] || dig(sel, "issuerRef")["kind"] != kind) {
+		// The request copies the Certificate's issuerRef as written: a
+		// selector's group matches only a group the chart names.
+		if s := dig(sel, "issuerRef"); s != nil && (s["name"] != ref["name"] || s["kind"] != kind ||
+			(s["group"] != nil && s["group"] != ref["group"])) {
 			return false
 		}
 		if names := strs(dig(sel, "namespace")["matchNames"]); len(names) > 0 && !slices.Contains(names, ns) {
@@ -288,27 +345,83 @@ func TestChartEKSStackApprovalPoliciesFitTheChart(t *testing.T) {
 		if spec["isCA"] == true && allowed["isCA"] != true {
 			return false
 		}
-		if cn, _ := spec["commonName"].(string); cn != "" {
+		cn, _ := spec["commonName"].(string)
+		if cn != "" {
 			if want, _ := dig(allowed, "commonName")["value"].(string); !glob(want, cn) {
 				return false
 			}
+		} else if dig(allowed, "commonName")["required"] == true {
+			return false
 		}
 		for _, field := range []string{"dnsNames", "uris"} {
-			for _, v := range strs(spec[field]) {
+			got := strs(spec[field])
+			if len(got) == 0 && dig(allowed, field)["required"] == true {
+				return false
+			}
+			for _, v := range got {
 				if !slices.ContainsFunc(strs(dig(allowed, field)["values"]), func(w string) bool { return glob(w, v) }) {
 					return false
 				}
 			}
 		}
-		for _, u := range strs(spec["usages"]) {
+		// A Certificate that names no usages asks for cert-manager's
+		// defaults, and a CA's adds cert sign.
+		usages := strs(spec["usages"])
+		if len(usages) == 0 {
+			usages = []string{"digital signature", "key encipherment"}
+			if spec["isCA"] == true {
+				usages = append(usages, "cert sign")
+			}
+		}
+		for _, u := range usages {
 			if !slices.Contains(strs(allowed["usages"]), u) {
 				return false
 			}
 		}
 		return true
 	}
-	var certs int
-	for _, doc := range eksManagedRender(t) {
+	// mayUse: cert-manager's account (it asks for a Certificate's
+	// requests) has the use verb on the policy, in ns or cluster-wide.
+	mayUse := func(policy, ns string) bool {
+		for _, b := range rbac {
+			bk := b["kind"]
+			if bk != "RoleBinding" && bk != "ClusterRoleBinding" {
+				continue
+			}
+			bns, _ := dig(b, "metadata")["namespace"].(string)
+			if bk == "RoleBinding" && bns != ns {
+				continue
+			}
+			subjects, _ := b["subjects"].([]any)
+			if !slices.ContainsFunc(subjects, func(s any) bool {
+				m, _ := s.(map[string]any)
+				return m["kind"] == "ServiceAccount" && m["name"] == "cert-manager" && m["namespace"] == "cert-manager"
+			}) {
+				continue
+			}
+			roleRef := dig(b, "roleRef")
+			for _, r := range rbac {
+				rns, _ := dig(r, "metadata")["namespace"].(string)
+				if r["kind"] != roleRef["kind"] || dig(r, "metadata")["name"] != roleRef["name"] || (r["kind"] == "Role" && rns != bns) {
+					continue
+				}
+				rules, _ := r["rules"].([]any)
+				for _, x := range rules {
+					rule, _ := x.(map[string]any)
+					if slices.Contains(strs(rule["apiGroups"]), "policy.cert-manager.io") &&
+						slices.Contains(strs(rule["resources"]), "certificaterequestpolicies") &&
+						slices.Contains(strs(rule["verbs"]), "use") &&
+						(rule["resourceNames"] == nil || slices.Contains(strs(rule["resourceNames"]), policy)) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	signers := strs(dig(approverValues, "app")["approveSignerNames"])
+	var certs []string
+	for _, doc := range eksStackRender(t, files, names...) {
 		switch doc["kind"] {
 		case "Role", "ClusterRole":
 			rules, _ := doc["rules"].([]any)
@@ -319,18 +432,33 @@ func TestChartEKSStackApprovalPoliciesFitTheChart(t *testing.T) {
 				}
 			}
 		case "Certificate":
-			certs++
+			name, _ := dig(doc, "metadata")["name"].(string)
+			certs = append(certs, name)
 			ns, _ := dig(doc, "metadata")["namespace"].(string)
 			if ns == "" {
 				ns = "aerolvm-system"
 			}
-			if !slices.ContainsFunc(policies, func(p map[string]any) bool { return fits(p, doc, ns) }) {
-				t.Errorf("the chart's Certificate %v (issuer %v) fits none of the installer's CertificateRequestPolicies: its request would wait unsigned",
-					dig(doc, "metadata")["name"], dig(doc, "spec", "issuerRef"))
+			ref := dig(doc, "spec", "issuerRef")
+			if !slices.ContainsFunc(policies, func(p map[string]any) bool {
+				policy, _ := dig(p, "metadata")["name"].(string)
+				return fits(p, doc, ns) && mayUse(policy, ns)
+			}) {
+				t.Errorf("the chart's Certificate %s (issuer %v) fits none of the installer's CertificateRequestPolicies that cert-manager may use: its request would wait unsigned",
+					name, ref)
+			}
+			signer := fmt.Sprintf("issuers.cert-manager.io/%s.%v", ns, ref["name"])
+			if ref["kind"] == "ClusterIssuer" {
+				signer = fmt.Sprintf("clusterissuers.cert-manager.io/%v", ref["name"])
+			}
+			if !slices.Contains(signers, signer) {
+				t.Errorf("the chart's Certificate %s has issuer %s, which approver-policy may not approve for (approveSignerNames %v)", name, signer, signers)
 			}
 		}
 	}
-	if certs == 0 {
+	if len(certs) == 0 {
 		t.Fatal("the managed render makes no Certificate; the operator's webhook needs one")
+	}
+	if edge && !slices.Contains(certs, "aerolvm-edge") {
+		t.Errorf("with the edge the render makes no Certificate aerolvm-edge (it makes %v)", certs)
 	}
 }

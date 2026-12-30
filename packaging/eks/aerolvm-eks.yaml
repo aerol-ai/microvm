@@ -2216,6 +2216,13 @@ Resources:
                   - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-selfsigned
                   - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-ca
               EOF
+                # With an edge, the Issuer of its certificate too
+                # (edge_approval_policy).
+                if [ -n "${DOMAIN:-}" ]; then
+                  cat >> /tmp/values-approver-policy.yaml <<'EOF'
+                  - issuers.cert-manager.io/aerolvm-system.aerolvm-edge
+              EOF
+                fi
                 helm upgrade --install cert-manager-approver-policy "$chart" --namespace cert-manager \
                   -f /tmp/values-approver-policy.yaml --wait --timeout 5m
                 # Its webhook checks each policy, and may answer a little after
@@ -2223,7 +2230,7 @@ Resources:
                 STEP="writing the cell's certificate approval policies"
                 local i
                 for i in $(seq 1 12); do
-                  approval_policies | kubectl apply -f - >/dev/null && return 0
+                  { approval_policies; edge_approval_policy; } | kubectl apply -f - >/dev/null && return 0
                   sleep 5
                 done
                 return 1
@@ -2330,6 +2337,44 @@ Resources:
               kind: ClusterRoleBinding
               metadata: { name: aerolvm-cert-manager-policies }
               roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: aerolvm-cert-manager-policies }
+              subjects:
+                - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
+              EOF
+              }
+
+              # The edge's certificate (charts/aerolvm/templates/certificate.yaml)
+              # from its acme-dns Issuer: the cell's Domain and the names under
+              # it, for a server, and no CA. cert-manager asks for it. Nothing
+              # without a Domain.
+              edge_approval_policy() {
+                [ -n "${DOMAIN:-}" ] || return 0
+                cat <<EOF
+              ---
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-edge }
+              spec:
+                allowed:
+                  isCA: false
+                  dnsNames: { values: ["${DOMAIN}", "*.${DOMAIN}"], required: true }
+                  usages: ["digital signature", "key encipherment", "server auth"]
+                selector:
+                  issuerRef: { name: aerolvm-edge, kind: Issuer, group: cert-manager.io }
+                  namespace: { matchNames: [aerolvm-system] }
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: Role
+              metadata: { name: aerolvm-edge-policy, namespace: aerolvm-system }
+              rules:
+                - apiGroups: [policy.cert-manager.io]
+                  resources: [certificaterequestpolicies]
+                  verbs: [use]
+                  resourceNames: [aerolvm-edge]
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: RoleBinding
+              metadata: { name: aerolvm-edge-policy, namespace: aerolvm-system }
+              roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-edge-policy }
               subjects:
                 - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
               EOF
@@ -2699,6 +2744,30 @@ Resources:
                   exit 1
                 fi
                 kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found >/dev/null
+
+                # The edge's certificate comes through acme-dns once the cell has
+                # linked: the trade carries the acme-dns login. Without it
+                # https://<Domain> serves nothing and no one can read the
+                # sandboxes' issuer, so the stack fails. At most 10 minutes, and
+                # never past 50 minutes into the build; with under a minute
+                # left, one look.
+                if [ -n "${DOMAIN:-}" ]; then
+                  STEP="waiting for the edge's certificate"
+                  local edge_s=600 why
+                  if [ -n "${CODEBUILD_START_TIME:-}" ]; then
+                    now="$(date +%s)"
+                    edge_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
+                    [ "$edge_s" -le 600 ] || edge_s=600
+                    [ "$edge_s" -ge 60 ] || edge_s=0
+                  fi
+                  if ! kubectl -n aerolvm-system wait certificate/aerolvm-edge --for=condition=Ready --timeout="${edge_s}s"; then
+                    why="$(kubectl -n aerolvm-system get certificate aerolvm-edge \
+                      -o jsonpath='{range .status.conditions[?(@.type=="Ready")]}{.reason}: {.message}{end}' 2>/dev/null)" || why=""
+                    echo "The edge's certificate is not ready. Its Ready condition: ${why:-none yet}"
+                    STEP="waiting for the edge's certificate: after ${edge_s} s it is at ${why:-no Ready condition yet}"
+                    exit 1
+                  fi
+                fi
 
                 # The security checks, as on a stack that runs its own
                 # orchestrator, less the probe sandboxes: they need an API token,
