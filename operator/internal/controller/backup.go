@@ -357,8 +357,13 @@ type backupResult struct {
 // CronJob, no status and no event. The next full pass writes the status,
 // and sends the events then, once.
 func (r *ClusterReconciler) observeBackup(ctx context.Context, c *v1.AerolCluster) {
-	if c.Spec.Backup == nil || backupHeld(c) != "" {
-		// No schedule, or a held one: syncBackup's own metrics stand.
+	if r.TrialsOnly || c.Spec.Backup == nil || backupHeld(c) != "" {
+		// No schedule, or a held one: syncBackup's own metrics stand. A
+		// shared trial operator holds no CronJob or Job rights, so it
+		// reads none: a read would start a cluster-wide informer the API
+		// server refuses, and the Get would wait on its sync for good,
+		// holding a worker. Trial cells return early every 1 to 5 s, so
+		// they would use up every worker.
 		return
 	}
 	var cj batchv1.CronJob

@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -266,16 +267,7 @@ func TestObserveBackupReadFails(t *testing.T) {
 	if err := cl.Get(ctx, key, &c); err != nil {
 		t.Fatal(err)
 	}
-	var objs []client.Object
-	for _, l := range []client.ObjectList{&batchv1.CronJobList{}, &batchv1.JobList{}, &corev1.PodList{}} {
-		if err := cl.List(ctx, l); err != nil {
-			t.Fatal(err)
-		}
-		items, _ := meta.ExtractList(l)
-		for _, o := range items {
-			objs = append(objs, o.(client.Object))
-		}
-	}
+	objs := backupObjects(t, cl)
 	fc := newFakeClientWith(t, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 		if _, ok := list.(*batchv1.JobList); ok {
 			return errors.New("api down")
@@ -287,4 +279,76 @@ func TestObserveBackupReadFails(t *testing.T) {
 	if backupLastSuccess.DeleteLabelValues(testNS, "prod") || backupLastRunFailed.DeleteLabelValues(testNS, "prod") {
 		t.Fatal("metrics were set from runs that could not be read")
 	}
+}
+
+// A shared trial operator holds no CronJob or Job rights. On it a read of
+// one starts a cluster-wide informer the API server refuses, and the Get
+// waits on its sync for good, holding a worker; trial cells return early
+// every 1 to 5 s, so they would use up every worker. So observeBackup reads
+// nothing there, though the cell asks for backups and a schedule and a
+// finished run are there to read. The same objects on an operator of the
+// cell's own are read, so the test does not pass for want of a run.
+func TestObserveBackupReadsNothingOnASharedOperator(t *testing.T) {
+	key := types.NamespacedName{Namespace: testNS, Name: "prod"}
+	r, cl, _ := backupRig(t, backupCell())
+	syncCell(t, r)
+	backupRun(t, cl, "prod-backup-1", true, backupNow.Add(-10*time.Minute), "{}")
+	forgetBackup(key)
+	defer forgetBackup(key)
+	ctx := context.Background()
+	var c v1.AerolCluster
+	if err := cl.Get(ctx, key, &c); err != nil {
+		t.Fatal(err)
+	}
+	objs := backupObjects(t, cl)
+
+	own := newFakeClientWith(t, interceptor.Funcs{}, append(objs, c.DeepCopy())...)
+	(&ClusterReconciler{Client: own, Scheme: own.Scheme(), Now: fixedClock(backupNow)}).observeBackup(ctx, c.DeepCopy())
+	if !backupLastSuccess.DeleteLabelValues(testNS, "prod") {
+		t.Fatal("an operator of the cell's own did not read the stored run")
+	}
+	forgetBackup(key)
+
+	refused := func(what string) error {
+		t.Errorf("the shared trial operator read %s: on a real cluster this waits for good", what)
+		return errors.New("forbidden")
+	}
+	shared := newFakeClientWith(t, interceptor.Funcs{
+		Get: func(ctx context.Context, cw client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			switch obj.(type) {
+			case *batchv1.CronJob, *batchv1.Job:
+				return refused(k.String())
+			}
+			return cw.Get(ctx, k, obj, opts...)
+		},
+		List: func(ctx context.Context, cw client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			switch list.(type) {
+			case *batchv1.CronJobList, *batchv1.JobList, *corev1.PodList:
+				return refused("a " + strings.TrimPrefix(fmt.Sprintf("%T", list), "*"))
+			}
+			return cw.List(ctx, list, opts...)
+		},
+	}, append(objs, c.DeepCopy())...)
+	r2 := &ClusterReconciler{Client: shared, Scheme: shared.Scheme(), Now: fixedClock(backupNow), TrialsOnly: true}
+	r2.observeBackup(ctx, &c)
+	if backupLastSuccess.DeleteLabelValues(testNS, "prod") || backupLastRunFailed.DeleteLabelValues(testNS, "prod") {
+		t.Error("the shared trial operator set backup metrics")
+	}
+}
+
+// backupObjects is every CronJob, Job and pod cl holds, to seed another
+// fake client with the same runs.
+func backupObjects(t *testing.T, cl client.Client) []client.Object {
+	t.Helper()
+	var objs []client.Object
+	for _, l := range []client.ObjectList{&batchv1.CronJobList{}, &batchv1.JobList{}, &corev1.PodList{}} {
+		if err := cl.List(context.Background(), l); err != nil {
+			t.Fatal(err)
+		}
+		items, _ := meta.ExtractList(l)
+		for _, o := range items {
+			objs = append(objs, o.(client.Object))
+		}
+	}
+	return objs
 }
