@@ -16,6 +16,8 @@ import (
 // two-node leader step down between test steps under -race on a busy machine
 // (TestEvictDeadOwnerRemovesRaftVoter), so these keep a 250 ms margin.
 func TestMain(m *testing.M) {
+	// Before any test sets it: a server that has read no file yet.
+	cellLimitsGenerationAtStart = cellLimitsGenerationGauge.Value()
 	testTuneRaft = func(c *raft.Config) {
 		c.HeartbeatTimeout = 250 * time.Millisecond
 		c.ElectionTimeout = 250 * time.Millisecond

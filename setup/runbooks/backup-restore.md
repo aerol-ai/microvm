@@ -34,7 +34,15 @@ manifest says `raft_copy=snapshot`, with the snapshot's index and term.
 `raft_recovery_missing` counts the recovery files the snapshot names that
 the server did not have. It is 0 on a healthy server. If it is not 0, the
 server also logs a warning: a cell restored from this backup cannot fail
-those sandboxes over to another node. The backup adds disk reads and writes
+those sandboxes over to another node. The manifest also has the snapshot's
+state summary: `state.` lines with record counts, which `sandboxd
+state-summary` prints again from a restored disk (see [Restore
+Drill](#restore-drill)). The summary is only written when the snapshot's
+`state.bin` is 16 MiB or less. To make it, the live server decodes the
+snapshot, at about 45 bytes of memory for each byte of `state.bin`, on top
+of the state it already holds. A backup must never put the server it copies
+at risk. Above 16 MiB the manifest has no `state.` lines, and a restore drill
+reads that as not checked. The backup adds disk reads and writes
 on the Raft disk while it runs: raft writes a full snapshot, as it does on
 its own from time to time, and the copy reads it back.
 `sandboxd restore` and `sandboxd restore --bootstrap` read it like any other
@@ -885,6 +893,112 @@ If verification fails:
 
 Use a staging node or disposable replacement instance.
 
+### Check a restored disk without starting it
+
+Two commands check a disk that `sandboxd restore --bootstrap` just wrote.
+Neither starts sandboxd, calls an API or uses the network, and neither
+writes. They need the release that has them: an older `sandboxd` reads an
+unknown command as "start the daemon".
+
+`sandboxd state-summary` prints what one Raft snapshot holds, as sorted
+`state.` lines: the snapshot's Raft index and term, the FSM version, the
+action log's last sequence and head hash, and one record count per kind of
+record. It prints no record and no value. An online backup writes the same
+lines into its `MANIFEST.txt`. Run it on the restored Raft folder, with the
+index from the manifest's `raft_snapshot_index`:
+
+```bash
+sandboxd state-summary --raft-dir /var/lib/sandboxd/db/raft --index <raft_snapshot_index>
+```
+
+The restore holds the backup's state when every `state.` line of the
+manifest equals a line of the output, and no line is extra. An index that
+no snapshot has is an error (exit 1). The command never reads another
+snapshot instead.
+
+Before it decodes, `state-summary` checks the size of `state.bin` against
+the container's memory limit. It reads the limit from
+`/sys/fs/cgroup/memory.max` (cgroup v2), else from
+`/sys/fs/cgroup/memory/memory.limit_in_bytes` (cgroup v1). `max` means no
+limit. If 80 MiB + 50 × the size of `state.bin` is more than 90% of the
+limit, it decodes nothing. It prints the size and the limit and exits 3:
+
+```text
+memory_limit_bytes=1073741824
+result=too_big
+state_bin_bytes=31457280
+```
+
+Exit 3 means not checked, not failed. To check that snapshot, give the
+pod more memory. A pod with 1 GiB checks a `state.bin` up to about 16.8
+MiB, so it checks every snapshot an online backup summarizes.
+
+`sandboxd sealed-check` opens every value the database keeps sealed under
+the server key: each sandbox's env, mounts, registry auth and toolbox
+token, and the local copies of cluster secrets. It reads the key as
+sandboxd does when it starts, from the restored `/etc/sandboxd` env files.
+It prints counts only:
+
+```text
+custody=file
+result=ok
+sealed.cluster_secrets.failed=0
+sealed.cluster_secrets.not_checked=0
+sealed.cluster_secrets.opened=12
+sealed.env.failed=0
+sealed.env.opened=840
+...
+```
+
+- Exit 0: every value opened. Exit 1: at least one did not
+  (`result=failed`), or the key file does not load (`key=unusable`).
+- Exit 3: nothing was checked. With wrapped custody the key needs the key
+  store, so it prints `custody=wrapped` and `result=not_checked`. With no
+  key at all it prints `key=missing`. It never makes a key.
+- `not_checked` counts cluster-secret copies a key store wraps. The server
+  key cannot check those.
+- An empty cluster-secret copy counts as failed. sandboxd never writes one,
+  so the restore lost that value.
+
+With custody `file`, the server key is in the backup: an online backup
+takes `credential_encryption.key` and its `.ring`, and the restore puts them
+back. Nothing else needs to be copied in.
+
+All three commands (`restore`, `state-summary`, `sealed-check`) take
+`--report-file <path>`. The run then also writes its report to that file,
+even when it fails. For `state-summary` and `sealed-check` the report is
+their output. For `restore` it is the last line: `sandboxd restore: ok`, the
+refusal, or the error. A run that stops on an error writes the error's line.
+The file holds at most 4096 bytes. A longer report keeps its whole lines that
+fit, then the line `!truncated`, so a reader can tell it is cut. In a pod,
+`--report-file /dev/termination-log` puts the report in the pod's status,
+where it can be read without the right to read the pod's logs.
+
+In a pod, as a restore drill runs them:
+
+- All three run as any user, with no capability. `restore` changes no
+  file's owner unless it runs as root.
+- The two checks work on the restored disk mounted read only. The restored
+  database has no `-wal` file (a backup's database is one file), so SQLite
+  opens it as immutable and writes nothing beside it.
+- None of them writes in `/tmp`. `restore` copies the archive onto the
+  target disk, so that disk needs room for the archive and for what it
+  restores.
+- `state-summary` holds one decoded snapshot in memory: about 80 MB, plus
+  about 45 bytes for each byte of the snapshot's `state.bin`. It checks the
+  pod's memory limit first, and refuses (exit 3) a `state.bin` it could not
+  decode under it: in 1 GiB, one over about 16.8 MiB. `GOMEMLIMIT=800MiB`
+  in the pod lowers its peak further. sandboxd needs more memory than this
+  to load the same snapshot when it starts.
+- A summary's report is at most about 2.1 KB, and `sealed-check`'s is under
+  1 KB.
+
+These checks prove the restore's data and key. They do not prove that
+sandboxd starts on the disk, or the Kubernetes operator's restore steps:
+the operator's tests and a live run cover those.
+
+### Drill record
+
 | Field | Value |
 |---|---|
 | Date | |
@@ -892,6 +1006,8 @@ Use a staging node or disposable replacement instance.
 | Source backup | |
 | Target node | |
 | Restore start/end | |
+| State summary matches the manifest | yes/no |
+| Sealed values open (`sealed-check` exit 0) | yes/no |
 | Health passed | yes/no |
 | Leader visible | yes/no |
 | Members correct | yes/no |

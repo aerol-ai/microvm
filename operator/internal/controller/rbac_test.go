@@ -66,7 +66,7 @@ const chartCluster = "aerolvm"
 func namedConfigMaps(cluster string, release, worker, podMode bool) []string {
 	var out []string
 	if release {
-		out = append(out, CAPinsConfigMap(cluster), OrchestratorConfigMap(cluster), EdgeReportConfigMap(cluster))
+		out = append(out, CAPinsConfigMap(cluster), OrchestratorConfigMap(cluster), EdgeReportConfigMap(cluster), CellLimitsConfigMap(cluster))
 		if podMode {
 			out = append(out, WorkerCAConfigMap(cluster))
 		}
@@ -596,6 +596,7 @@ var operatorConfigMaps = map[string]string{
 	"CAPinsConfigMap(c.Name)":       "the role pins, and their copy in the worker namespace",
 	"OrchestratorConfigMap(c.Name)": "a remote cell's orchestrator file",
 	"EdgeReportConfigMap(c.Name)":   "the edge report",
+	"CellLimitsConfigMap(c.Name)":   "a trial's caps, which its servers read live",
 	"EgressFloorConfigMap(c.Name)":  "the workers' egress floor",
 	"ref.Name":                      "the create policy's copy: spec.security.createPolicy, <cluster>-create-policy in the chart",
 	"name":                          "pod mode's worker CA (putWorkerCA: WorkerCAConfigMap)",

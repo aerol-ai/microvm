@@ -247,13 +247,13 @@ integration-tests/byoc-lab/trial-idle.sh /tmp/trial-idle down
   the trial with the chart's default server size, and waits until it is
   Ready. It needs about 20 GiB free in Docker (`TRIAL_IDLE_DISK_GB`) and
   port 31541 (`TRIAL_IDLE_PORT`).
-- `sample [minutes]` reads, every 10 seconds, the server pod's CPU time
-  and memory from its cgroup on the kind node, sandboxd's Go heap from
-  `/debug/vars`, the size of its data folder and its restarts, into
-  `samples.csv`. It records the node's arch. A read that fails leaves its
-  fields empty, and sampling goes on. `TRIAL_IDLE_EVERY` sets the
-  seconds between samples (10), and `TRIAL_IDLE_SAMPLES` stops it after
-  that many samples, if sooner.
+- `sample [minutes]` reads, with 10 seconds between samples, the server
+  pod's CPU time and memory from its cgroup on the kind node, sandboxd's
+  Go heap from `/debug/vars`, the size of its data folder and its
+  restarts, into `samples.csv`. It records the node's arch. A read that
+  fails leaves its fields empty, and sampling goes on.
+  `TRIAL_IDLE_EVERY` sets the seconds between samples (10), and
+  `TRIAL_IDLE_SAMPLES` stops it after that many samples, if sooner.
 - `report` prints CPU (p50, p95, max), the working set (memory.current
   less inactive files), the heap and the data folder, and the sizes they
   give. CPU: request p95 x 1.5 (10m at least), limit 1. Memory: the peak

@@ -95,6 +95,32 @@ func (c *Cluster) retirementCommand(nodeID, actor, reason string, attestedAt tim
 	return cmd
 }
 
+// awaitRetirementView runs on the leader before it clamps an attestation
+// (stampProposal), on its own call and on a forwarded one. The catch-up
+// flag latches once per process, so a leader that did not restart passes
+// it while its FSM may still be behind entries the old leader committed,
+// a fresh join among them (#2706 review P3-1). One authoritative round
+// applies every entry committed before the attestation came, so the
+// clamp reads the join. Only an attestation waits: it is rare and
+// operator-driven, and no other op reads the clamp.
+//
+// A round that fails leaves the view unknown, so the leader takes no
+// attestation: ErrNotLeader stays itself (the sender tries the new
+// leader), and any other failure is ErrNotCaughtUp (a 503 with
+// Retry-After), never an unclamped fence.
+func (c *Cluster) awaitRetirementView(ctx context.Context, cmd command) error {
+	if cmd.Op != opRetireNodeStorage {
+		return nil
+	}
+	if err := c.awaitAuthoritativeFSM(ctx); err != nil {
+		if errors.Is(err, ErrNotLeader) {
+			return err
+		}
+		return fmt.Errorf("%w: the leader's fsm round before the attestation: %v", ErrNotCaughtUp, err)
+	}
+	return nil
+}
+
 // RevokeNodeStorageRetirement withdraws the attestation cluster-wide.
 func (c *Cluster) RevokeNodeStorageRetirement(ctx context.Context, nodeID string) error {
 	nodeID = strings.TrimSpace(nodeID)
