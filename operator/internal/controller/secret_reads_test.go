@@ -225,3 +225,38 @@ func (n noSecretGets) Get(ctx context.Context, key client.ObjectKey, obj client.
 	}
 	return n.Client.Get(ctx, key, obj, opts...)
 }
+
+// secretChecks is a reader whose Secret check always says no RoleBinding,
+// and counts its calls.
+type secretChecks struct {
+	client.Reader
+	calls int
+}
+
+func (s *secretChecks) secretsIn(context.Context, string) error {
+	s.calls++
+	return apierrors.NewForbidden(corev1.Resource("secrets"), "", fmt.Errorf("no RoleBinding"))
+}
+
+func (s *secretChecks) forgetSecretsIn(string) {}
+
+// A secretChecks is a secretAccess, or the test checks nothing.
+var _ secretAccess = (*secretChecks)(nil)
+
+// A cell refused for another reason gets no Secret check: it keeps its
+// own reason, whose fix comes first, and no Secret cache starts for a
+// namespace the operator will not run (#2670 review r3, O4).
+func TestSharedRefusalChecksNoSecretsForARefusedCell(t *testing.T) {
+	ctx := context.Background()
+	const ns = "trial-x"
+	paid := trialIn(ns)
+	paid.Spec.Orchestrator.ControlOnly.Trial = nil
+	sc := &secretChecks{Reader: newFakeClient(t, paid, trialNamespace(ns))}
+	if reason, _, err := sharedRefusalIn(ctx, sc, paid); err != nil || reason != ReasonNotATrial || sc.calls != 0 {
+		t.Fatalf("a cell that is not a trial: %q, %v, %d Secret checks; want NotATrial and none", reason, err, sc.calls)
+	}
+	// The same cell as a trial is checked, and refused for its Secrets.
+	if reason, _, err := sharedRefusalIn(ctx, sc, trialIn(ns)); err != nil || reason != ReasonNoSecretAccess || sc.calls != 1 {
+		t.Fatalf("a trial: %q, %v, %d Secret checks; want NoSecretAccess and one", reason, err, sc.calls)
+	}
+}
