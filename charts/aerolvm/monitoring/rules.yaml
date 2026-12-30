@@ -1097,7 +1097,7 @@ groups:
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-issuer-bucket-heals"
 
       - alert: SandboxdIdentityAutoPromoteHeld
-        expr: max by (instance) (aerolvm_identity_auto_promote_held) > 0
+        expr: max by (instance) (max_over_time(aerolvm_identity_auto_promote_held[2m])) > 0
         for: 15m
         labels:
           severity: warning
