@@ -214,6 +214,14 @@ func (c *Cluster) admitWorkerLimit(ctx context.Context, req JoinWriteRequest) (a
 		return ctx, func() {}, nil
 	}
 	c.workerAdmitMu.Lock()
+	// The cap again, under the lock: the file may have changed it since
+	// the read above, and two joins for the last slot must both count
+	// against the same cap. The read above only spares a cell with no
+	// cap the lock.
+	if limit = c.workerCap(); limit <= 0 {
+		c.workerAdmitMu.Unlock()
+		return ctx, func() {}, nil
+	}
 	if err := c.LeaderReadReady(ctx); err != nil {
 		c.workerAdmitMu.Unlock()
 		return nil, nil, err

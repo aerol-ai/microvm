@@ -904,7 +904,7 @@ tests:
   # server still on an older generation 10 minutes after the operator wrote
   # a new one fires, once for its cell; one that catches up within the
   # window does not; one that reads no file (-1: an older build) is left
-  # out; one whose file is gone (0) fires.
+  # out; one that found no file at its start (0) fires.
   - interval: 1m
     input_series:
       - series: 'aerolvm_operator_cell_limits_generation{namespace="aerolvm-trials",pod="trials-operator-0",aerolcluster_namespace="trial-0001",aerolcluster="aerolvm"}'
@@ -954,7 +954,7 @@ tests:
               aerolvm_cluster: aerolvm
             exp_annotations:
               summary: "A server of trial trial-0001/aerolvm runs older caps than its spec"
-              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it."
+              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it. If the AerolCluster's CellLimitsInSync condition says FileNotWritten, the operator cannot write the file."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcelllimitsbehind"
           - exp_labels:
               severity: warning
@@ -963,7 +963,7 @@ tests:
               aerolvm_cluster: aerolvm
             exp_annotations:
               summary: "A server of trial trial-0004/aerolvm runs older caps than its spec"
-              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it."
+              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it. If the AerolCluster's CellLimitsInSync condition says FileNotWritten, the operator cannot write the file."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcelllimitsbehind"
           - exp_labels:
               severity: warning
@@ -972,7 +972,7 @@ tests:
               aerolvm_cluster: aerolvm
             exp_annotations:
               summary: "A server of trial trial-0005/aerolvm runs older caps than its spec"
-              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it."
+              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it. If the AerolCluster's CellLimitsInSync condition says FileNotWritten, the operator cannot write the file."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcelllimitsbehind"
           - exp_labels:
               severity: warning
@@ -981,5 +981,5 @@ tests:
               aerolvm_cluster: aerolvm
             exp_annotations:
               summary: "A server of trial trial-0006/aerolvm runs older caps than its spec"
-              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it."
+              description: "For 10 minutes, a server has run older caps than the operator wrote into the trial's limits file, or than another server of the cell runs. The cell may take more sandboxes or workers than the trial allows, or fewer. The server's log names the file and why it cannot use it. If the AerolCluster's CellLimitsInSync condition says FileNotWritten, the operator cannot write the file."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcelllimitsbehind"

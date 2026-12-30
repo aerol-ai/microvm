@@ -102,8 +102,8 @@ func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard
 // The caps in force through a file's life: the settings until it is
 // there, each new version after a link swap, the last good caps through a
 // bad version (counted once, not read again until it changes) and through
-// a read error (tried again each poll), and the settings again when it is
-// gone. The gauges follow.
+// a read error (tried again each poll), and still the last good caps when
+// it is gone: the settings may be older than them. The gauges follow.
 func TestCellLimitsFileReload(t *testing.T) {
 	k := newKubeletDir(t)
 	c := &Cluster{fsm: newPlacementFSM(), logger: quietLogger(),
@@ -178,12 +178,18 @@ func TestCellLimitsFileReload(t *testing.T) {
 	w.poll()
 	in("a file too large", 10, 1, 2)
 
-	// Gone: the settings.
+	// Gone: the last good caps stay, not the settings the pod was made
+	// with.
 	if err := os.Remove(k.path()); err != nil {
 		t.Fatal(err)
 	}
+	before = errs()
 	w.poll()
-	in("the file gone", 5, 2, 0)
+	w.poll()
+	in("the file gone", 10, 1, 2)
+	if errs() != before {
+		t.Fatalf("a file gone counted %d errors", errs()-before)
+	}
 	if err := os.Symlink(filepath.Join("..data", "limits.json"), k.path()); err != nil {
 		t.Fatal(err)
 	}
@@ -404,5 +410,55 @@ func TestCellWorkerCapFromTheFileChangesLive(t *testing.T) {
 	}
 	if err := join("wkr-2"); err != nil {
 		t.Fatalf("a retried join under the lowered cap = %v, want admitted (it adds no worker)", err)
+	}
+}
+
+// An edit in place, not kubelet's link swap (a file mounted another way,
+// or written by hand): the same file, the same size, a new time. The poll
+// reads it again. With the time unchanged too, it is the same version to
+// the poll, and is not read.
+func TestCellLimitsFileEditInPlace(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "limits.json")
+	at := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	write := func(content string, mtime time.Time) {
+		t.Helper()
+		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(content); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(limitsJSON(10, 1, 2), at)
+	c := &Cluster{fsm: newPlacementFSM(), logger: quietLogger(),
+		cfg: config.Config{ClusterMaxSandboxes: 5, ClusterMaxWorkers: 2, ClusterLimitsFile: p}}
+	w := c.readCellLimitsFileFirst()
+	if c.sandboxCap() != 10 || c.workerCap() != 1 {
+		t.Fatalf("first read: %d and %d", c.sandboxCap(), c.workerCap())
+	}
+	before, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same length, so only the time tells.
+	write(limitsJSON(20, 3, 3), at.Add(time.Second))
+	if after, err := os.Stat(p); err != nil || !os.SameFile(before, after) || after.Size() != before.Size() {
+		t.Fatalf("not an edit in place of the same size: %v", err)
+	}
+	w.poll()
+	if c.sandboxCap() != 20 || c.workerCap() != 3 || cellLimitsGenerationGauge.Value() != 3 {
+		t.Fatalf("after an edit in place: %d and %d, generation %d", c.sandboxCap(), c.workerCap(), cellLimitsGenerationGauge.Value())
+	}
+	write(limitsJSON(30, 4, 4), at.Add(time.Second))
+	w.poll()
+	if c.sandboxCap() != 20 {
+		t.Fatalf("the same size and time read again: %d", c.sandboxCap())
 	}
 }

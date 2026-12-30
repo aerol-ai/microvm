@@ -36,9 +36,14 @@ import (
 //     server logs it and counts it in
 //     aerolvm_cluster_cell_limits_file_errors_total. It never falls open
 //     to no cap.
-//   - No file: the settings, SB_CLUSTER_MAX_SANDBOXES and
+//   - No file at the start: the settings, SB_CLUSTER_MAX_SANDBOXES and
 //     SB_CLUSTER_MAX_WORKERS, which the operator also sets as the caps a
 //     server starts with.
+//   - A file that goes away after it was read keeps the caps of its last
+//     good version. The settings are the caps the pod was made with, and
+//     a change since then reached this server only through the file, so
+//     they may be old. A pod made again starts with the settings of that
+//     moment.
 //   - kubelet changes a ConfigMap volume by swapping its ..data link. The
 //     poll stats the path through the link every cellLimitsFilePoll, and
 //     reads the file again when it is another file, or its size or time
@@ -155,13 +160,13 @@ func (w *cellLimitsFile) poll() {
 	info, err := os.Stat(w.path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		if w.read != nil || w.c.cellFileCaps.Load() != nil {
-			w.log.Warn("cluster: the cell limits file is gone; the settings' caps are in force", "path", w.path,
-				"max_sandboxes", w.c.cfg.ClusterMaxSandboxes, "max_workers", w.c.cfg.ClusterMaxWorkers)
+		// The last good file's caps stay: the settings may be older than
+		// them (see above). Read again once it is back.
+		if w.read != nil {
+			w.log.Warn("cluster: the cell limits file is gone; the caps of its last version stay in force", "path", w.path,
+				"max_sandboxes", w.c.sandboxCap(), "max_workers", w.c.workerCap())
 		}
 		w.read = nil
-		w.c.cellFileCaps.Store(nil)
-		w.c.publishCellCaps()
 		return
 	case err != nil:
 		w.fail(err)

@@ -587,6 +587,10 @@ may take more sandboxes or workers than the trial allows, or fewer.
 
 **Fix.**
 
+- The operator cannot write the file: the `AerolCluster`'s
+  `CellLimitsInSync` condition says `FileNotWritten`, and its message
+  says why. See
+  [Change a trial's caps](#change-a-trials-caps).
 - The file is wrong (the log says so): something other than the operator
   wrote it. At each pass the operator writes the file again when it does
   not hold the spec's caps. If it stays wrong, the operator is not
@@ -2507,8 +2511,14 @@ file it cannot use (it does not parse, or a cap is out of bounds) leaves
 the caps it had: it never falls back to no cap.
 
 A server also has the caps in its settings (`SB_CLUSTER_MAX_SANDBOXES`
-and `SB_CLUSTER_MAX_WORKERS`). It runs them until it reads the file, and
-again if the file is gone.
+and `SB_CLUSTER_MAX_WORKERS`). It runs them until it reads the file. If
+the file goes away later, the server keeps the caps of the last file it
+read: its settings are the caps its pod was made with, and may be older.
+A pod made again starts with the settings of that moment.
+
+A trial made a paid cell keeps the ConfigMap, with caps of 0 (no cap),
+until the cell is deleted. Its servers restart for the trial switch (see
+below), and their new pods do not mount the file.
 
 **Servers from before v0.8.1** read their caps only when they start.
 For them the operator restarts the trial's one server with the new caps.
@@ -2534,6 +2544,18 @@ operator does not restart it again. Look at the pod's `SB_CLUSTER_`
 settings with `kubectl get pod <cluster>-server-0 -o yaml`. Fix what
 sets them, then delete the pod. The operator makes it again with the
 spec's caps.
+
+Reason `FileNotWritten`, with a `CellLimitsFileNotWritten` Warning
+event: the operator cannot write the ConfigMap `<cluster>-cell-limits`.
+The servers keep the caps they have. The message gives the API's error.
+Check the operator's rights on ConfigMaps in the cell's namespace, a
+resource quota, and admission webhooks. If a ConfigMap of that name is
+there without the cell's labels, the operator does not see it, and the
+message says so: delete it, and the operator writes it again. While the
+write fails, the operator's metric holds the generation it wants, so
+[AerolVMCellLimitsBehind](#aerolvmcelllimitsbehind) fires after 10
+minutes. A restart that is under way keeps its own reason, `Waiting` or
+`Stuck`.
 
 ### Change the link, edge or fleet settings
 

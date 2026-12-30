@@ -3,9 +3,11 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -167,6 +169,17 @@ func (r *ClusterReconciler) syncLimitsFile(ctx context.Context, c *v1.AerolClust
 		cm.Data = map[string]string{CellLimitsKey: limitsFileBody(want)}
 	})
 	if err != nil {
+		if t != nil {
+			// The generation the file should hold, not the one it held:
+			// servers stay behind it, and AerolVMCellLimitsBehind fires
+			// while the write keeps failing (#2696 review, P2-1). A pass
+			// that read nothing (the read failed) wants the cell's own.
+			gen := written.Generation
+			if gen == 0 {
+				gen = c.Generation
+			}
+			cellLimitsGeneration.WithLabelValues(key.Namespace, key.Name).Set(float64(gen))
+		}
 		return err
 	}
 	if t != nil {
@@ -174,3 +187,37 @@ func (r *ClusterReconciler) syncLimitsFile(ctx context.Context, c *v1.AerolClust
 	}
 	return nil
 }
+
+// limitsFileNotWritten says on a trial that its limits file could not be
+// written: CellLimitsInSync False, reason FileNotWritten, though every
+// server's pod matches (a server that reads the file is in sync only
+// with the file). A condition already False (a roll under way, Stuck,
+// Waiting) stays as the roll set it: it says not in sync too, and the
+// gauge raises the alert either way. The Warning event goes once, when
+// the reason starts: was is whether the pass began with it.
+//
+// A paid cell has no such condition: the roll restarts its servers for
+// the trial switch, and a paid server's pod does not mount the file. The
+// ConfigMap stays, at 0/0 (no cap), until the cell is deleted (its
+// owner).
+func (r *ClusterReconciler) limitsFileNotWritten(c *v1.AerolCluster, err error, was bool) {
+	if cond := meta.FindStatusCondition(c.Status.Conditions, CondCellLimitsInSync); cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason != ReasonFileNotWritten {
+		return
+	}
+	name := CellLimitsConfigMap(c.Name)
+	why := "Check the operator's rights on ConfigMaps in this namespace, a quota, or an admission webhook"
+	if apierrors.IsAlreadyExists(err) {
+		// The operator reads ConfigMaps through a cache that holds only
+		// those with its labels: one of the name without them reads as
+		// not there, and the create finds it.
+		why = fmt.Sprintf("A ConfigMap %s is there without the cell's labels, so the operator does not see it: delete it, and the operator writes it again", name)
+	}
+	msg := fmt.Sprintf("the operator cannot write ConfigMap %s, the servers' cell limits file: %v. The servers keep the caps they have. %s", name, err, why)
+	if !was {
+		r.event(c, corev1.EventTypeWarning, "CellLimitsFileNotWritten", msg)
+	}
+	r.setCondition(c, CondCellLimitsInSync, metav1.ConditionFalse, ReasonFileNotWritten, msg)
+}
+
+// ReasonFileNotWritten: the cell's limits file could not be written.
+const ReasonFileNotWritten = "FileNotWritten"
