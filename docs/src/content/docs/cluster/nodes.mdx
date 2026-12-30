@@ -234,7 +234,14 @@ sudo sandboxd reset --yes
 
 `reset` deletes the cluster's keys, the node certificate and the cluster records from this machine. It keeps AerolVM installed, with its database and its settings.
 
-A machine that joins with the name of a node you deleted is ready to run sandboxes from cluster version 54. Before that, the delete's cordon stayed on the new machine, and it stays on a machine that joined that way before your cluster reached 54. `aerolvm get nodes` shows it as cordoned. Run `aerolvm uncordon <node>` once for it.
+A machine that joins with the name of a node you deleted is ready to run sandboxes from cluster version 54. Before that, the delete's cordon stayed on the new machine, and it stays on a machine that joined that way before your cluster reached 54. `aerolvm get nodes` shows it as cordoned. Before you uncordon it, check `GET /v1/cluster/storage-retirements` for a job with `"reused_id": true` for that name. That job is for the old machine's disk. If there is one, do these steps in this order:
+
+1. Stop the new machine (`sudo systemctl stop sandboxd` on it). The cluster refuses to attest a name that gossip shows alive.
+2. Wipe the old machine's disk, and attest it, as in [A deleted node ID that a new machine reuses](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#a-deleted-node-id-that-a-new-machine-reuses). An answer of 409 means gossip still shows the name alive: wait a minute and attest again.
+3. Start the new machine again (`sudo systemctl start sandboxd` on it).
+4. Run `aerolvm uncordon <node>` once for it. An uncordon withdraws the storage job, so do it last.
+
+With no such job, run `aerolvm uncordon <node>` once for it.
 
 ### Remove a server or mixed node
 
