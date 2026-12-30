@@ -470,10 +470,15 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 		switch {
 		case c.status == "" && !strings.Contains(g.Printed, refused):
 			t.Errorf("%s: logged %q, want the line %q", c.name, g.Printed, refused)
-		case c.status == "" && (strings.Contains(g.Printed, "X-Amz-Signature") || strings.Contains(g.Printed, "/a") || strings.Contains(g.Printed, "someone@")):
+		case c.status == "" && (strings.Contains(g.Printed, "/a") || strings.Contains(g.Printed, "someone@")):
 			t.Errorf("%s: logged more of the address than its host: %q", c.name, g.Printed)
 		case c.status != "" && strings.Contains(g.Printed, "refused"):
 			t.Errorf("%s: logged a refusal: %q", c.name, g.Printed)
+		}
+		// Every run's address is presigned: no run, answered or not, logs
+		// its signature.
+		if strings.Contains(g.Printed, "X-Amz-Signature") {
+			t.Errorf("%s: logged the presigned address: %q", c.name, g.Printed)
 		}
 		if !slices.Equal(g.Clients, c.clients) {
 			t.Errorf("%s: used AWS clients %v, want %v", c.name, g.Clients, c.clients)

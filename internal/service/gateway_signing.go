@@ -164,8 +164,9 @@ type gatewaySigningState struct {
 	// and its Status counts the last pass reported (#2425).
 	pendingReset                uint64
 	pendingPutBack, pendingLost int
-	// promoteHeld is the next identity key whose promote the last pass
-	// held for the issuer bucket (Status.IdentityPromoteHeld).
+	// promoteHeld is the next identity key whose promote was held for the
+	// issuer bucket, as Status.IdentityPromoteHeld last said: the last
+	// pass that reached the identity upkeep, which some passes end before.
 	promoteHeld string
 	// approved is the approved identity file's side, nil until
 	// UseApprovedIdentityFiles (approved_identity.go).

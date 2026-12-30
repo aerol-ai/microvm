@@ -165,7 +165,10 @@ type Status struct {
 	// IdentityPromoteHeld is the next identity key this gateway's last
 	// step would have made active on its own (State.IdentityAutoPromote,
 	// its lead passed), but held because the cloud's copy of the JWKS
-	// lacks it (CheckIdentityPromote). Empty when nothing waits.
+	// lacks it (CheckIdentityPromote). Empty when nothing waits. Only
+	// the identity upkeep sets or clears it, so a pass that ends before
+	// it (a failed read of the Secret, a Secret from a newer build, a
+	// later ring key) leaves the value of the pass before.
 	IdentityPromoteHeld string
 	// Err says why the phase is not ready.
 	Err string

@@ -594,3 +594,48 @@ func TestIssuerBucketAutoPromoteWaitsForTheBucket(t *testing.T) {
 		t.Fatalf("with no bucket: active %s, promote %q, gauge %d; want %s", a, due, identityPromoteHeld.Value(), next)
 	}
 }
+
+// TestIssuerBucketFreshGatewayHoldsUntilItsOwnRead: a gateway that has
+// not read the bucket since it started holds a due promote, even when the
+// bucket already lists the key (another gateway wrote it). It knows only
+// what it read itself, so a restart in the middle of a hold never lets a
+// key through unseen. Its first bucket pass lets the key through.
+func TestIssuerBucketFreshGatewayHoldsUntilItsOwnRead(t *testing.T) {
+	c := newIdentityCell(t)
+	gw := c.gateway("gw-1")
+	c.st.setGateways(gw)
+	gw.cfg.IdentityIssuerBucket = "issuer"
+	f := &bucketFake{objects: map[string][]byte{}}
+	useBucketFake(gw, f)
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	gw.issuerBucketPass(ctx)
+	active := func() (string, string) {
+		l, _ := c.secretIdentity()
+		a, _ := l.State.IdentityKeys.Active()
+		return a.ID, l.State.IdentityAutoPromote
+	}
+	before, _ := active()
+	next := c.autoPromoteDue()
+	if !gw.issuerBucketHolds(next) {
+		t.Fatalf("setup: gw-1 has not seen %s in the bucket", next)
+	}
+
+	// gw-2 starts now: it has read nothing from the bucket yet.
+	gw2 := c.gateway("gw-2")
+	gw2.cfg.IdentityIssuerBucket = "issuer"
+	useBucketFake(gw2, f)
+	c.st.setGateways(gw2, gw)
+	gw2.gatewaySigningPass(ctx)
+	if a, due := active(); a != before || due != next {
+		t.Fatalf("a fresh gateway promoted before its own bucket read: active %s, promote %q", a, due)
+	}
+	if got := gw2.gatewaySigner().Status().IdentityPromoteHeld; got != next {
+		t.Fatalf("the fresh gateway holds %q, want %s", got, next)
+	}
+	gw2.issuerBucketPass(ctx)
+	gw2.gatewaySigningPass(ctx)
+	if a, due := active(); a != next || due != "" {
+		t.Fatalf("after its own bucket read: active %s, promote %q", a, due)
+	}
+}
