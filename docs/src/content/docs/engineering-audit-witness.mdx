@@ -132,7 +132,7 @@ The verifier judges each stub by when the witness stored the heads around it, ne
 - **Refuted.** A head the witness stored after the cutoff comes before the stub, or the retention anchor does (the server's last head of the day before the cutoff). The witness stores heads in chain order, so the stub's record came after that head. Retention never cuts a record that new, and a server cuts nothing after its anchor. The result is FAIL.
 - **Neither.** Nothing proves or refutes it. That is the case for forged records among records older than the cutoff. The result is INCOMPLETE, and the report lists the stub.
 
-The cutoff comes from the auditor, never from the server. A server writes a retention checkpoint record when it trims its log, with the cutoff it used. That record is the server's own word, so a taken-over server can forge it. It can only make the result stricter: when it says the server keeps records more than a day longer than `--retention`, the result is INCOMPLETE, and the report names the value to run again with.
+The cutoff comes from the auditor, never from the server. A server writes a retention checkpoint record when it trims its log, with the cutoff it used. That record is the server's own word, so a taken-over server can forge it. It can only make the result stricter: when it says the server keeps records more than a day longer than `--retention`, or stopped trimming then, the result is INCOMPLETE, and the report names the value to run again with.
 
 ## Records a move carries
 

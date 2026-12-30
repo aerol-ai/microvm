@@ -1712,7 +1712,7 @@ func (v *nodeVerifier) judgeStubs() {
 	}
 	if cp != nil && v.rep.stubsMet > 0 && cp.Before(cut.Add(-pruneCadence)) {
 		v.rep.CheckpointEarlier = true
-		v.warn("the node's retention checkpoint %s says it keeps records back to %s, more than a day before the cutoff %s of a retention of %s. So the node keeps records longer than that, and its %d retention stub(s) were judged against too late a cutoff: this is not a pass. Run again with --retention %s",
+		v.warn("the node's retention checkpoint %s says its last prune kept records back to %s, more than a day before the cutoff %s of a retention of %s. So the node keeps records longer than that, or stopped pruning then, and its %d retention stub(s) were judged against too late a cutoff: this is not a pass. Run again with --retention %s",
 			v.checkpointID, cp.Format(time.RFC3339), cut.Format(time.RFC3339), retention, v.rep.stubsMet, retentionSince(v.in.Now, *cp))
 	}
 }

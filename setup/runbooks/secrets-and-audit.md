@@ -730,9 +730,9 @@ start at [witness mismatch](#witness-mismatch).
   own cutoff, and the line shows that too. The node wrote it, so it never
   loosens the cutoff: a forged one could say anything. It can only make
   the result stricter. When it is more than a day before the cutoff, the
-  node keeps records longer than `--retention`, so its stubs were judged
-  against too late a cutoff, and the result is INCOMPLETE. Run again with
-  the `--retention` the warning names.
+  node keeps records longer than `--retention`, or stopped pruning then.
+  Its stubs were judged against too late a cutoff, and the result is
+  INCOMPLETE. Run again with the `--retention` the warning names.
 - **`the retention anchor ... was stored ... outside its day`** means
   someone wrote that day's head key again later, or before the day began
   (a clock ran ahead). The result is INCOMPLETE.
