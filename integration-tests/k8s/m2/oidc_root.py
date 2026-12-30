@@ -14,7 +14,11 @@ This run does the same steps in the same order, with a bucket of its own,
 and checks each with AWS itself:
 
   seed      the bucket as the stack makes it: ACLs off, a policy that lets
-            anyone read the two documents only, over TLS 1.2 or later. The
+            anyone read the two documents only, over TLS 1.2 or later, and
+            denies every write and delete of an object to all but the
+            writers. The stack names its three roles; this run names its
+            own principal (a role session's role, with its path), so every
+            write below also proves S3 matches it. The
             two documents go up as IssuerSeed writes them: sandboxd's
             discovery document, byte for byte (spb_kms_aws.discovery), and
             a JWKS with no key, each with If-None-Match "*".
@@ -99,9 +103,11 @@ def tagged_for(got, run):
     return {t.get("Key"): t.get("Value") for t in got or []}.get("aerol:run") == run
 
 
-def bucket_policy(bucket):
+def bucket_policy(bucket, writer):
     """The stack's IssuerBucketPolicy: anyone may read the two documents,
-    and nothing else, over TLS 1.2 or later."""
+    and nothing else, over TLS 1.2 or later; and only the writers may put
+    or delete an object. The stack names its three roles there; this run
+    has one writer, its own principal (principal_arn)."""
     whole = ["arn:aws:s3:::" + bucket, "arn:aws:s3:::%s/*" % bucket]
     return {"Version": "2012-10-17", "Statement": [
         {"Sid": "AnyoneReadsTheTwoIssuerDocuments", "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject",
@@ -109,7 +115,23 @@ def bucket_policy(bucket):
         {"Sid": "OnlyTls", "Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": whole,
          "Condition": {"Bool": {"aws:SecureTransport": "false"}}},
         {"Sid": "OnlyTls12OrLater", "Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": whole,
-         "Condition": {"NumericLessThan": {"s3:TlsVersion": "1.2"}}}]}
+         "Condition": {"NumericLessThan": {"s3:TlsVersion": "1.2"}}},
+        {"Sid": "OnlyTheIssuerRolesWrite", "Effect": "Deny", "Principal": "*",
+         "Action": ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"],
+         "Resource": "arn:aws:s3:::%s/*" % bucket,
+         "Condition": {"ArnNotEquals": {"aws:PrincipalArn": [writer]}}}]}
+
+
+def principal_arn(aws, caller):
+    """The caller as S3 matches aws:PrincipalArn: for a role session, the
+    role's ARN with its path (which the session's ARN does not carry), so
+    IAM is asked; for a user or the root, its own ARN."""
+    resource = caller.split(":", 5)[5] if caller.count(":") >= 5 else ""
+    if resource.startswith("assumed-role/"):
+        return aws.call("iam", "get_role", RoleName=resource.split("/")[1])["Role"]["Arn"]
+    if not resource:
+        raise ValueError("STS named no caller ARN")
+    return caller
 
 
 def trust_policy(provider_arn, host):
@@ -198,7 +220,7 @@ class AWS:
             self.dry_docs.add(kw["Key"])
         arn = "arn:aws:iam::%s:oidc-provider/%s" % (DRY_ACCOUNT, kw.get("Url", "https://" + n["host"])[len("https://"):])
         return {
-            ("sts", "get_caller_identity"): {"Account": DRY_ACCOUNT},
+            ("sts", "get_caller_identity"): {"Account": DRY_ACCOUNT, "Arn": "arn:aws:iam::%s:user/dry-run" % DRY_ACCOUNT},
             ("s3control", "get_public_access_block"): {"PublicAccessBlockConfiguration": {}},
             ("iam", "create_open_id_connect_provider"): {"OpenIDConnectProviderArn": arn},
             ("iam", "get_open_id_connect_provider"): {"Url": n["host"], "Tags": tags(self.run)},
@@ -230,9 +252,10 @@ def provider_arn(account, host):
     return "arn:aws:iam::%s:oidc-provider/%s" % (account, host)
 
 
-def run_checks(aws, a, account, work):
+def run_checks(aws, a, account, caller, work):
     n = names(a.run, a.region)
     results = {}
+    writer = principal_arn(aws, caller)
     # seed: the bucket, tagged at once, as the stack makes it, then the two
     # documents as IssuerSeed writes them.
     kw = {"Bucket": n["bucket"], "ObjectOwnership": "BucketOwnerEnforced"}
@@ -247,7 +270,7 @@ def run_checks(aws, a, account, work):
     aws.call("s3", "put_bucket_tagging", Tagging={"TagSet": tags(a.run)}, **owner)
     aws.call("s3", "put_public_access_block", PublicAccessBlockConfiguration={
         "BlockPublicAcls": True, "IgnorePublicAcls": True, "BlockPublicPolicy": False, "RestrictPublicBuckets": False}, **owner)
-    retry(lambda: aws.call("s3", "put_bucket_policy", Policy=json.dumps(bucket_policy(n["bucket"])), **owner),
+    retry(lambda: aws.call("s3", "put_bucket_policy", Policy=json.dumps(bucket_policy(n["bucket"], writer)), **owner),
           {"AccessDenied"}, tries=6)
     seed = ((DOCS[0], discovery(n["issuer"]), "max-age=300"), (DOCS[1], EMPTY_JWKS, "no-store"))
     for doc, body, cache in seed:
@@ -366,6 +389,10 @@ def down(aws, a, account):
     if any(trusting):
         left.append("bucket %s (kept: a role or a provider that trusts its name is still there)" % n["bucket"])
     elif ours_bucket(aws, a, n, owner, left):
+        # The policy lets only the run's own principal delete a document,
+        # and down may run as another: the policy goes first, as an
+        # account admin's break-glass would.
+        aws.call("s3", "delete_bucket_policy", **owner)
         for doc in DOCS:
             aws.call("s3", "delete_object", Key=doc, **owner)
         aws.call("s3", "delete_bucket", **owner)
@@ -424,7 +451,8 @@ def main(argv=None):
         return 2
     aws = AWS(a.region, a.run, a.dry_main or a.dry_sub)
     say("COST: an S3 bucket for a few minutes, a few S3 requests, and IAM and STS calls (no charge): under one cent")
-    account = aws.call("sts", "get_caller_identity")["Account"]
+    ident = aws.call("sts", "get_caller_identity")
+    account = ident["Account"]
     if a.cmd == "down":
         return 0 if down(aws, a, account) else 1
     # The account's own Block Public Access wins over the bucket's, as the
@@ -446,7 +474,7 @@ def main(argv=None):
         signal.signal(sig, stopped)
     with tempfile.TemporaryDirectory() as work:
         try:
-            results = run_checks(aws, a, account, work)
+            results = run_checks(aws, a, account, ident.get("Arn") or "", work)
         except Exception as e:  # still remove what was made
             err = "%s %s" % (code_of(e), message_of(e))
             say("FAILED: %s" % err)

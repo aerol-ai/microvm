@@ -136,8 +136,19 @@ func TestEKSStackIssuerBucket(t *testing.T) {
 	}
 	pol := subJSON(t, node(stack, "Resources", "IssuerBucketPolicy", "Properties", "PolicyDocument"))
 	stmts := asList(pol["Statement"])
-	if len(stmts) != 3 {
-		t.Fatalf("the bucket policy has %d statements, want the public read and the two TLS denies", len(stmts))
+	if len(stmts) != 4 {
+		t.Fatalf("the bucket policy has %d statements, want the public read, the two TLS denies and the writers' deny", len(stmts))
+	}
+	// Whoever writes the documents can forge any sandbox's identity, and in
+	// one account an identity policy alone grants a write. So every write
+	// and delete of an object is denied to all but the three roles that
+	// need one, matched by exact ARN.
+	writers := stmts[3].(map[string]any)
+	if writers["Sid"] != "OnlyTheIssuerRolesWrite" || writers["Effect"] != "Deny" || writers["Principal"] != "*" || len(writers) != 6 ||
+		!slices.Equal(strs(writers["Action"]), []string{"s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"}) ||
+		writers["Resource"] != "arn:${AWS::Partition}:s3:::${IssuerBucket}/*" ||
+		shownAny(writers["Condition"]) != "map[ArnNotEquals:map[aws:PrincipalArn:[${IssuerWriterRole.Arn} ${IssuerSeedRole.Arn} ${InstallerRole.Arn}]]]" {
+		t.Errorf("the bucket policy's writers' statement is %v; want a Deny of PutObject, DeleteObject and DeleteObjectVersion on every object to all but IssuerWriterRole, IssuerSeedRole and InstallerRole", writers)
 	}
 	read := stmts[0].(map[string]any)
 	if read["Effect"] != "Allow" || read["Principal"] != "*" || !slices.Equal(strs(read["Action"]), []string{"s3:GetObject"}) ||

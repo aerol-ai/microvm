@@ -275,7 +275,7 @@ The stack's **Events** tab shows which part failed. For the install itself, the 
 | A stack from the Aerol console fails at `waiting for the sandboxes' issuer at https://...` | The cell linked, but its S3 bucket did not serve the sandboxes' signing key in time. The cell's gateways write that key there. The reason says what was wrong. If the files could not be read, check the account's and the organization's S3 Block Public Access. If the key is missing, look at the `aerolvm-gateway` pods' logs for `identity issuer`. |
 | The stack is stuck in `DELETE_FAILED` | Something outside the stack still uses the VPC. The failed resource's reason names it. Remove it, then delete the stack again. |
 | A delete fails at `removing load balancers the edge left behind` | A load balancer of the cell's public address was still there after the wait. The reason names it. Delete it in the EC2 console under **Load Balancers**, then delete the stack again. |
-| A delete fails at **IssuerBucket** with `The bucket you tried to delete is not empty` | The sandboxes' issuer bucket still held a file. Open the bucket named in the stack's **Resources** tab, delete the files under `.well-known/`, then delete the stack again. |
+| A delete fails at **IssuerBucket** with `The bucket you tried to delete is not empty` | The sandboxes' issuer bucket still held a file. Its policy lets only the stack's own roles delete those files. Open the bucket named in the stack's **Resources** tab. On its **Permissions** tab, delete the bucket policy. Then delete the files under `.well-known/`, and delete the stack again. |
 
 ## What this stack does not do
 

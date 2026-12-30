@@ -100,7 +100,11 @@ def sts_check(kw):
 
 def handle(svc, op, kw):
     if (svc, op) == ("sts", "get_caller_identity"):
-        return {"Account": ACCT}
+        # An operator in a role session: S3 matches the role (with its
+        # path), which the session ARN does not name.
+        return {"Account": ACCT, "Arn": "arn:aws:sts::%s:assumed-role/ops-admin/laptop" % ACCT}
+    if (svc, op) == ("iam", "get_role") and kw["RoleName"] == "ops-admin":
+        return {"Role": {"Arn": "arn:aws:iam::%s:role/ops/ops-admin" % ACCT}}
     if (svc, op) == ("s3control", "get_public_access_block"):
         if case == "account-block":
             return {"PublicAccessBlockConfiguration": {"BlockPublicPolicy": True, "RestrictPublicBuckets": True}}
@@ -242,18 +246,42 @@ func TestM2OIDCRootDryRun(t *testing.T) {
 	const bucket = "aerol-itest-issuer-m2t-oidc"
 	issuer := "https://" + bucket + ".s3.us-east-1.amazonaws.com"
 
-	// The bucket policy is the stack's IssuerBucketPolicy, for this bucket.
+	// The bucket policy is the stack's IssuerBucketPolicy, for this bucket,
+	// with the run's own principal (a user in a dry run) as the one writer
+	// in place of the stack's three roles.
 	_, pol := findCall(t, calls, "s3.put_bucket_policy")
+	got := jsonField(t, pol, "Policy")
+	writer := ""
+	if st := asList(got["Statement"]); len(st) == 4 {
+		cond, _ := st[3].(map[string]any)["Condition"].(map[string]any)
+		arns, _ := cond["ArnNotEquals"].(map[string]any)
+		if w := strs(arns["aws:PrincipalArn"]); len(w) == 1 {
+			writer = w[0]
+		}
+	}
+	if !strings.HasPrefix(writer, "arn:aws:iam::") || !strings.HasSuffix(writer, ":user/dry-run") {
+		t.Fatalf("the kit's writers' statement names %q, want the dry run's caller alone", writer)
+	}
 	stackPol, err := json.Marshal(subJSON(t, node(eksStack(t), "Resources", "IssuerBucketPolicy", "Properties", "PolicyDocument")))
 	if err != nil {
 		t.Fatal(err)
 	}
+	const stackWriters = `["${IssuerWriterRole.Arn}","${IssuerSeedRole.Arn}","${InstallerRole.Arn}"]`
+	if n := strings.Count(string(stackPol), stackWriters); n != 1 {
+		t.Fatalf("the stack's bucket policy names its writers %d times as %s, want once", n, stackWriters)
+	}
 	var want map[string]any
-	if err := json.Unmarshal([]byte(strings.NewReplacer("${AWS::Partition}", "aws", "${IssuerBucket}", bucket).Replace(string(stackPol))), &want); err != nil {
+	if err := json.Unmarshal([]byte(strings.NewReplacer("${AWS::Partition}", "aws", "${IssuerBucket}", bucket,
+		stackWriters, `["`+writer+`"]`).Replace(string(stackPol))), &want); err != nil {
 		t.Fatal(err)
 	}
-	if got := jsonField(t, pol, "Policy"); !reflect.DeepEqual(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("the kit's bucket policy is not the stack's:\n got %v\nwant %v", got, want)
+	}
+	// down may run as another principal than run's: the policy goes before
+	// the documents.
+	if p, d := slices.Index(ops, "s3.delete_bucket_policy"), slices.Index(ops, "s3.delete_object"); p < 0 || d < 0 || p > d {
+		t.Errorf("the bucket policy is deleted at call %d and the first document at %d; want the policy first", p, d)
 	}
 
 	// The seed, as IssuerSeed writes it; then the provider; then the
@@ -357,7 +385,7 @@ func TestM2OIDCRootFakeAWS(t *testing.T) {
 		left          []string
 	}{
 		{name: "every check passes", harness: "pass", args: run,
-			want: []string{"RESULT PASS", "CALLS: iam 8, s3 13, s3control 1, sts 4 (only the S3 requests are billed)",
+			want: []string{"RESULT PASS", "CALLS: iam 9, s3 14, s3control 1, sts 4 (only the S3 requests are billed)",
 				"seed: the two documents went up with If-None-Match",
 				"no-overwrite: S3 refused a second conditional write: PreconditionFailed",
 				"provider: IAM made the issuer's provider with no thumbprint, the JWKS holding no key",
@@ -423,6 +451,20 @@ func TestM2OIDCRootFakeAWS(t *testing.T) {
 				t.Error("a token is printed")
 			}
 			ops := callOps(calls)
+			if c.harness == "pass" {
+				// The one writer is the operator's role, path and all: S3
+				// matches aws:PrincipalArn to it, not to the session.
+				i := slices.Index(ops, "s3.put_bucket_policy")
+				if i < 0 {
+					t.Fatalf("no bucket policy: %v", ops)
+				}
+				kw, _ := calls[i][2].(map[string]any)
+				pol := jsonField(t, kw, "Policy")
+				st := asList(pol["Statement"])
+				if len(st) != 4 || shownAny(st[3].(map[string]any)["Condition"]) != "map[ArnNotEquals:map[aws:PrincipalArn:[arn:aws:iam::acct-fake:role/ops/ops-admin]]]" {
+					t.Errorf("the bucket policy's writers are %v, want the operator's role alone", pol)
+				}
+			}
 			if c.harness == "account-block" {
 				if slices.ContainsFunc(ops, func(op string) bool { return strings.Contains(op, "create") }) {
 					t.Errorf("a blocked account still got %v", ops)
