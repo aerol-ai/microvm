@@ -1068,3 +1068,87 @@ tests:
       - eval_time: 30m
         alertname: SandboxdIdentityAutoPromoteHeld
         exp_alerts: []
+
+  # SandboxdIdentityAutoPromoteHeld at the gateway's 30 s pass (#2717 review
+  # P3). A pass that fails to read the signer Secret reports no hold, and a
+  # failed scrape leaves a stale marker. Neither starts the alert's 15
+  # minutes again: gw52 has one such pass every 10 minutes, gw55 one missed
+  # scrape, and both fire at 15 minutes. Once the hold ends (gw54), the
+  # alert clears within 3 minutes.
+  - interval: 30s
+    input_series:
+      - series: 'aerolvm_identity_auto_promote_held{instance="gw52:8080",job="sandboxd"}'
+        values: '1x19 0 1x18 0 1x18 0 1x18 0 1x20'
+      - series: 'aerolvm_identity_auto_promote_held{instance="gw54:8080",job="sandboxd"}'
+        values: '1x40 0x40'
+      - series: 'aerolvm_identity_auto_promote_held{instance="gw55:8080",job="sandboxd"}'
+        values: '1x19 stale 1x60'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SandboxdIdentityAutoPromoteHeld
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: SandboxdIdentityAutoPromoteHeld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw52:8080"
+            exp_annotations:
+              summary: "a gateway cannot make its new identity key active: the S3 issuer bucket lacks it"
+              description: "gw52:8080 has waited 15 minutes to make its next cloud identity key active, because the JWKS in the S3 issuer bucket does not list it yet. The old key, which a ring promote or a restored Secret meant to replace, still signs. Find why the gateways cannot write the bucket."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-auto-promote-held"
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw54:8080"
+            exp_annotations:
+              summary: "a gateway cannot make its new identity key active: the S3 issuer bucket lacks it"
+              description: "gw54:8080 has waited 15 minutes to make its next cloud identity key active, because the JWKS in the S3 issuer bucket does not list it yet. The old key, which a ring promote or a restored Secret meant to replace, still signs. Find why the gateways cannot write the bucket."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-auto-promote-held"
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw55:8080"
+            exp_annotations:
+              summary: "a gateway cannot make its new identity key active: the S3 issuer bucket lacks it"
+              description: "gw55:8080 has waited 15 minutes to make its next cloud identity key active, because the JWKS in the S3 issuer bucket does not list it yet. The old key, which a ring promote or a restored Secret meant to replace, still signs. Find why the gateways cannot write the bucket."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-auto-promote-held"
+      - eval_time: 23m
+        alertname: SandboxdIdentityAutoPromoteHeld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw52:8080"
+            exp_annotations:
+              summary: "a gateway cannot make its new identity key active: the S3 issuer bucket lacks it"
+              description: "gw52:8080 has waited 15 minutes to make its next cloud identity key active, because the JWKS in the S3 issuer bucket does not list it yet. The old key, which a ring promote or a restored Secret meant to replace, still signs. Find why the gateways cannot write the bucket."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-auto-promote-held"
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw55:8080"
+            exp_annotations:
+              summary: "a gateway cannot make its new identity key active: the S3 issuer bucket lacks it"
+              description: "gw55:8080 has waited 15 minutes to make its next cloud identity key active, because the JWKS in the S3 issuer bucket does not list it yet. The old key, which a ring promote or a restored Secret meant to replace, still signs. Find why the gateways cannot write the bucket."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-auto-promote-held"
+      - eval_time: 40m
+        alertname: SandboxdIdentityAutoPromoteHeld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw52:8080"
+            exp_annotations:
+              summary: "a gateway cannot make its new identity key active: the S3 issuer bucket lacks it"
+              description: "gw52:8080 has waited 15 minutes to make its next cloud identity key active, because the JWKS in the S3 issuer bucket does not list it yet. The old key, which a ring promote or a restored Secret meant to replace, still signs. Find why the gateways cannot write the bucket."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-auto-promote-held"
+          - exp_labels:
+              severity: warning
+              component: key-custody
+              instance: "gw55:8080"
+            exp_annotations:
+              summary: "a gateway cannot make its new identity key active: the S3 issuer bucket lacks it"
+              description: "gw55:8080 has waited 15 minutes to make its next cloud identity key active, because the JWKS in the S3 issuer bucket does not list it yet. The old key, which a ring promote or a restored Secret meant to replace, still signs. Find why the gateways cannot write the bucket."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-auto-promote-held"

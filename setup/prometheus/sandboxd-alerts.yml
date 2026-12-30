@@ -1330,8 +1330,13 @@ groups:
       # issuer bucket's JWKS still lacks the key. AWS STS reads the keys only
       # there, so the key cannot sign yet; the active key, which the earlier
       # ring key could open, signs on until the gateways' writes reach S3.
+      # A pass that ends before the identity step (a failed read of the
+      # signer Secret) reports no hold for that pass (#2717). The alert
+      # reads the last 2 minutes, so one such pass, or a missed scrape, does
+      # not start its 15 minutes again. Reads that fail for 10 unbroken
+      # minutes are SandboxdGatewaySignerNotReady's.
       - alert: SandboxdIdentityAutoPromoteHeld
-        expr: max by (instance) (aerolvm_identity_auto_promote_held) > 0
+        expr: max by (instance) (max_over_time(aerolvm_identity_auto_promote_held[2m])) > 0
         for: 15m
         labels:
           severity: warning

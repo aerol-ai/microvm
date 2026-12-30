@@ -2508,12 +2508,22 @@ The gateway's log says `identity: the next key's promote waits until the
 issuer bucket's JWKS lists it`, with the key id, once when the wait
 starts, and `no longer waits` once when it ends.
 
+A pass that cannot read the signer Secret reports no hold for that pass,
+so the log says `no longer waits`, and `waits` again at the next pass
+that reads it.
+The alert looks at the last 2 minutes, so one such pass, or a missed
+scrape, does not start its 15 minutes again. Reads that fail for 2 to 10
+minutes at a time do start it again. `SandboxdGatewaySignerNotReady`
+fires only after 10 unbroken minutes of failed reads, so reads that fail
+now and then for a few minutes fire neither alert. The gateway's log
+shows them.
+
 1. Find why the gateways cannot write the bucket. Their log says
    `identity issuer: could not write the issuer's documents to the bucket`
    with S3's answer. The usual causes are the writer role (its trust or
    its policy), the bucket policy, or S3 Block Public Access.
 2. Fix it. The gateways write the JWKS within 30 seconds, and the next
-   pass makes the key active. The alert clears then.
+   pass makes the key active. The alert clears within about 2 minutes.
 3. If the old key must stop signing at once, and the bucket cannot be
    written soon, treat it as a key leak: see
    [Turning access off](https://microvm.aerol.ai/sandbox-cloud-identity/#turning-access-off).
