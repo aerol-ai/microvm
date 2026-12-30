@@ -35,9 +35,12 @@ const (
 	NotAServer = "NotAServer"
 	// BackupTooNew: a newer sandboxd took the backup.
 	BackupTooNew = "BackupTooNew"
-	// NoNodeTLS: --node-tls was given, and the backup holds no node-tls/.
+	// NoNodeTLS: --node-tls was given, the backup holds no node-tls/, and
+	// the folder has no certificate, key and CA to check on their own.
 	NoNodeTLS = "NoNodeTLS"
-	// NodeTLSMismatch: the files in --node-tls are not the backup's.
+	// NodeTLSMismatch: the files in --node-tls are not the backup's
+	// node-tls/ or, when it has none, not this node's certificate from the
+	// cell's CA, on its key.
 	NodeTLSMismatch = "NodeTLSMismatch"
 	// Layout: this environment opens the database or the Raft folder
 	// somewhere else than the backup's node did.

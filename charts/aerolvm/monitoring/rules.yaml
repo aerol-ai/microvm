@@ -1532,6 +1532,73 @@ groups:
           summary: "a gateway has not copied Aerol's action log for 20 minutes"
           description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) runs the action-log exporter but has not finished a pass for 20 minutes, while its link to the cell is up. Its pull, a write to the audit export, its cursor file or its confirm keeps failing: its log line 'action-log export: pass failed' says which. Or it holds its confirm after a chain break (SandboxdActionLogChainBreak): a held gateway never finishes a pass until a person releases it. Other gateways may still export; SandboxdActionLogOutboxFilling fires when none does."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-stalled-sandboxdactionlogexportstalled"
+      - alert: SandboxdActionLogCommandUnlogged
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_commands_unlogged_total[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_commands_unlogged_total > 0 unless max_over_time(aerolvm_action_log_commands_unlogged_total[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: critical
+          component: action-log
+        annotations:
+          summary: "the cell ran a command on a customer node that Aerol's action log does not show"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) ran a command from the cell (an evacuate's move, an upgrade step or pre-step, or a restore-hold keep or delete) whose admin call is in no action-log event of a call that makes that command. The node's log line 'its action log does not show' names the route, the path, the call id, the time and why. Treat it as a security incident until you know why: the cell did something it did not log."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unlogged-sandboxdactionlogcommandunlogged"
+      - alert: SandboxdActionLogCommandUnverified
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_commands_unverified_total[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_commands_unverified_total > 0 unless max_over_time(aerolvm_action_log_commands_unverified_total[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: warning
+          component: action-log
+        annotations:
+          summary: "a command the cell ran on a customer node could not be checked against Aerol's action log"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) ran a command from the cell that nothing could check against the action log: no gateway's index reached back to the command's call, no gateway answered for 30 days, or the cell's servers did not all send calls yet. The node's log line 'nothing can check a command' names the route, the path, the call id and the time."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unverified-sandboxdactionlogcommandunverified"
+      - alert: SandboxdActionLogCommandCheckStuck
+        expr: |
+          max by (aerolvm_cluster, instance) (aerolvm_action_log_commands_oldest_pending_seconds) > 7200
+        for: 10m
+        labels:
+          severity: warning
+          component: action-log
+        annotations:
+          summary: "a customer node has not checked a command from the cell for 2 hours"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) has a command from the cell that it has not checked against the action log for 2 hours (aerolvm_action_log_commands_oldest_pending_seconds). The gateways have not answered for it: none runs an audit export, none is caught up with the cell, or the node cannot reach one. After 30 days it counts as unverified."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-check-stuck-sandboxdactionlogcommandcheckstuck"
+      - alert: SandboxdActionLogCommandNotRecorded
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_command_record_failures_total[10m])) > 0
+          or
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_command_records_dropped_total[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_command_record_failures_total > 0 unless max_over_time(aerolvm_action_log_command_record_failures_total[10m] offset 10m))
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_command_records_dropped_total > 0 unless max_over_time(aerolvm_action_log_command_records_dropped_total[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: warning
+          component: action-log
+        annotations:
+          summary: "a customer node ran a command from the cell that it could not record for the check"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) ran a command from the cell but could not write its record, so the command is never checked against the action log. Its store failed (aerolvm_action_log_command_record_failures_total), or it already holds 100,000 records (aerolvm_action_log_command_records_dropped_total). The node's log line 'the cell's command is not recorded' says which."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-not-recorded-sandboxdactionlogcommandnotrecorded"
+      - alert: SandboxdActionLogIndexRestarted
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_index_jump_restarts_total[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_index_jump_restarts_total > 0 unless max_over_time(aerolvm_action_log_index_jump_restarts_total[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: warning
+          component: action-log
+        annotations:
+          summary: "a gateway's index of action-log calls has a hole"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}): another gateway confirmed events this one never pulled, and this one could not read them back from the audit export, so its index of calls started again. Commands whose calls were in those events are checked by the other gateways only. The gateway's log line 'the index starts again' says why."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#index-restarted-sandboxdactionlogindexrestarted"
       - alert: SandboxdActionLogExportCursorLost
         expr: |
           sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}[10m])) > 0

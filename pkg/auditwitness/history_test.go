@@ -3,6 +3,7 @@ package auditwitness
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -315,6 +316,58 @@ func TestReaderSkipsFutureDayFolders(t *testing.T) {
 	want := []string{node + "day=2026-10-03/", node + "day=9999-12-31/"}
 	if hist.NewestDay != "2026-10-02" || strings.Join(hist.FutureDayKeys, " ") != strings.Join(want, " ") || len(hist.BadDayKeys) != 0 {
 		t.Fatalf("newest day %q, future keys %q, bad keys %q", hist.NewestDay, hist.FutureDayKeys, hist.BadDayKeys)
+	}
+}
+
+// TestReaderFutureDayIsByUTC: the reader's tomorrow is the UTC one, as
+// the node's folders are. At 20:00 on 10-01 in UTC-8 it is 04:00 on 10-02
+// in UTC, so 10-03 is tomorrow and kept; by the local date it would be the
+// day after, and the node's newest day would be hidden.
+func TestReaderFutureDayIsByUTC(t *testing.T) {
+	f := newFixture(t, lockedCompliance)
+	r := newReader(f.w.api, testConfig(f.fake.URL).S3)
+	r.w.now = func() time.Time { return time.Date(2026, 10, 1, 20, 0, 0, 0, time.FixedZone("UTC-8", -8*3600)) }
+	d := time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		f.fake.Put(testBucket, HeadKey("witness/", testNode, d.AddDate(0, 0, i)), []byte(fmt.Sprintf(`{"node_id":%q,"head_hex":%q}`, testNode, headHex(i))))
+	}
+	hist, err := r.History(context.Background(), testNode, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{NodePrefix("witness/", testNode) + "day=2026-10-04/"}; hist.NewestDay != "2026-10-03" || !slices.Equal(hist.FutureDayKeys, want) {
+		t.Fatalf("newest day %q, future keys %q; want 2026-10-03 and %q", hist.NewestDay, hist.FutureDayKeys, want)
+	}
+}
+
+// TestReaderReadsHeadsOfSkippedFoldersAlone: a node whose only folders are
+// skipped ones (after tomorrow, or naming no date) has no newest day, but
+// their heads are still read. A forged head there must reach the verifier,
+// where a head the chain does not hold fails the check.
+func TestReaderReadsHeadsOfSkippedFoldersAlone(t *testing.T) {
+	d1 := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	node := NodePrefix("witness/", testNode)
+	for _, tc := range []struct {
+		name, folder string
+		future, bad  []string
+	}{
+		{name: "after tomorrow", folder: "day=2026-10-06/", future: []string{node + "day=2026-10-06/"}},
+		{name: "no date", folder: "day=2026-10-0x/", bad: []string{node + "day=2026-10-0x/"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, lockedCompliance)
+			r := newReader(f.w.api, testConfig(f.fake.URL).S3)
+			r.w.now = func() time.Time { return d1 }
+			f.fake.Put(testBucket, node+tc.folder+headFile, []byte(fmt.Sprintf(`{"node_id":%q,"head_hex":%q}`, testNode, headHex(1))))
+			hist, err := r.History(context.Background(), testNode, d1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(hist.Heads) != 1 || hist.Heads[0].HeadHex != headHex(1) || hist.NewestDay != "" ||
+				!slices.Equal(hist.FutureDayKeys, tc.future) || !slices.Equal(hist.BadDayKeys, tc.bad) {
+				t.Fatalf("heads %+v, newest day %q, future keys %q, bad keys %q", hist.Heads, hist.NewestDay, hist.FutureDayKeys, hist.BadDayKeys)
+			}
+		})
 	}
 }
 

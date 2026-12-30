@@ -68,6 +68,12 @@ var (
 	auditMoveRecordsLeftTotal   = expvar.NewInt("aerolvm_audit_move_records_left_total")
 	auditMoveImportsTotal       = expvar.NewInt("aerolvm_audit_move_imports_total")
 	auditMoveImportRefusedTotal = expvar.NewInt("aerolvm_audit_move_import_refused_total")
+	// auditMoveImportUnwitnessedTotal counts imports written without a
+	// head on the record right before their header: the witness failed, was
+	// slow, or other heads held its lock. The move goes on, but a verifier
+	// may report the move's oldest records, once retention cuts them, as
+	// not proven.
+	auditMoveImportUnwitnessedTotal = expvar.NewInt("aerolvm_audit_move_import_unwitnessed_total")
 )
 
 // maxMoveAudit bounds the audit section of a bundle: the carried records'
@@ -486,8 +492,9 @@ func walkSandboxAuditScan(ctx context.Context, f *os.File, from, to int64, sandb
 // importMoveAudit is the target's half: the bundle's audit section, checked
 // and appended as one frame. ownerRef is the sandbox's tenant from the
 // placement; a record that names another tenant is refused. Every refusal
-// fails the import.
-func (s *Service) importMoveAudit(id, incarnationID, ownerRef, source string, a moveAudit) (err error) {
+// fails the import. lockWait bounds the wait for the witness's ship lock
+// (appendPinnedSecretAuditBatch; 0: moveAuditPinLockWait).
+func (s *Service) importMoveAudit(ctx context.Context, id, incarnationID, ownerRef, source string, a moveAudit, lockWait time.Duration) (err error) {
 	defer func() {
 		if err != nil {
 			auditMoveImportRefusedTotal.Add(1)
@@ -549,8 +556,23 @@ func (s *Service) importMoveAudit(id, incarnationID, ownerRef, source string, a 
 	batch := make([]SecretAuditEvent, 0, len(a.Records)+2)
 	batch = append(batch, header, handoff)
 	batch = append(batch, a.Records...)
-	if _, err := s.secretAuditFile.EmitDurableBatch(batch); err != nil {
+	// A verifier proves the move's oldest records, once retention cuts them,
+	// only when a witnessed head names the record right before the header
+	// (pkg/auditlog stubProof): else forged records could sit in front of a
+	// copy of the move. The last regular head is up to 30 s old, and a busy
+	// node has written more since, so the write ships a head on that record
+	// itself. Best effort, like the source's pin: the records are written
+	// either way, and the move goes on.
+	pin, err := s.appendPinnedSecretAuditBatch(ctx, batch, pinRecordBefore, nil, lockWait)
+	if err != nil {
 		return fmt.Errorf("write the carried audit records: %w", err)
+	}
+	if !pin.pinned && pin.shipErr != nil {
+		auditMoveImportUnwitnessedTotal.Add(1)
+		if s.logger != nil {
+			s.logger.Warn("cluster: a moved sandbox's audit records were written, but no witnessed head names the record before them; the move goes on, and a verifier may report the move's oldest records as not proven once retention cuts them",
+				"sandbox_id", id, "source", source, "header", pin.linked.EventID, "err", pin.shipErr)
+		}
 	}
 	auditMoveImportsTotal.Add(1)
 	s.moveAudits.imported(id, moveAuditEntry{peer: source, incarnation: incarnationID,

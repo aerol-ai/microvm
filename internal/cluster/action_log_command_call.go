@@ -1,6 +1,9 @@
 package cluster
 
-import "context"
+import (
+	"context"
+	"net/http"
+)
 
 // The cell's commands to a node carry their admin call (managed plane
 // Phase 4g, "second record on customer nodes"; gap row R2a).
@@ -47,7 +50,29 @@ import "context"
 // (clusterNodeClient.Step). A gateway or worker is never left out: the
 // cell keeps a node from a gateway's report only when its role is data
 // plane only (CanServeDataPlaneOnly, link_sync.go).
+//
+// A command to a gateway or worker that runs for no call says so, with
+// ActionLogNoCall in the header, once the cell's active version is at
+// this one (Cluster.commandContext). The node then knows the cell meant
+// none, so its record counts as a gap even while the node still sees a
+// server at the version before (the reader's gate lags a rollout). The
+// active version is the cell's replicated word for "every server sends
+// calls", so a server that says it never speaks for an older one. A node
+// from before R2b reads the marker as no call (ActionLogCallFromHeader),
+// as does the edge (forwardedActionLogCall): it decodes to no call.
 const actionLogCommandCallFSMOpsVersion = 53
+
+// ActionLogNoCall is the call header's value on a command that runs for no
+// admin call, from a cell whose commands carry their call. It is not
+// base64 of a JSON call, so every reader of the header that predates it
+// reads it as no call.
+const ActionLogNoCall = "none"
+
+// ActionLogNoCallFromHeader reports whether h says its command runs for no
+// call (ActionLogNoCall). The caller checks the sender is a server first.
+func ActionLogNoCallFromHeader(h http.Header) bool {
+	return h.Get(HeaderActionLogCall) == ActionLogNoCall
+}
 
 // commandCallContext is ctx for a command to m: ctx's call stays unless m
 // can serve the control plane.
@@ -56,6 +81,36 @@ func commandCallContext(ctx context.Context, m Member) context.Context {
 		return ctx
 	}
 	return ContextWithActionLogCall(ctx, nil)
+}
+
+// noCallKey marks a command context whose header says it runs for no call.
+type noCallKey struct{}
+
+// commandContext is ctx for a request this server sends m with method: the
+// call it runs for (commandCallContext), or, for a command (not a read) to
+// a gateway or worker of a cell whose commands carry their call, the mark
+// that it runs for none. A node records no read, so a read needs no mark.
+func (c *Cluster) commandContext(ctx context.Context, m Member, method string) context.Context {
+	ctx = commandCallContext(ctx, m)
+	if ActionLogCallFrom(ctx) != nil || method == http.MethodGet || method == http.MethodHead ||
+		CanServeControlPlaneRole(m.Role) || !c.commandCallsOn() {
+		return ctx
+	}
+	return context.WithValue(ctx, noCallKey{}, true)
+}
+
+// commandCallsOn reports whether this server's commands carry their call:
+// it serves the link (a remote cell; a flat cluster's servers keep no
+// call) and the active version is at actionLogCommandCallFSMOpsVersion.
+func (c *Cluster) commandCallsOn() bool {
+	return c.link != nil && c.fsm != nil && c.fsm.activeFVValue() >= actionLogCommandCallFSMOpsVersion
+}
+
+// commandRunsForNoCall reports whether ctx is a command context with the
+// no-call mark (commandContext).
+func commandRunsForNoCall(ctx context.Context) bool {
+	on, _ := ctx.Value(noCallKey{}).(bool)
+	return on
 }
 
 // actionLogCall is the rollout's admin call as its step command to node

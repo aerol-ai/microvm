@@ -573,18 +573,14 @@ func (c *Cluster) moveSnapshotOne(ctx context.Context, pk movePick, source Membe
 		return err
 	}
 	drop := func(why error) error {
-		dctx, cancel := context.WithTimeout(context.Background(), moveStepTimeout)
-		defer cancel()
-		if _, err := c.moveCall(dctx, tm, MoveAction{Action: "drop", IDs: []string{p.SandboxID}, Incarnations: moveLifetime(p)}); err != nil {
-			c.logger.Warn("cluster: snapshot move: the target's copy was not dropped", "sandbox_id", p.SandboxID, "target", tm.NodeID, "err", err)
-		}
+		c.dropMovedCopy(ctx, tm, p)
 		return why
 	}
 	failed := func(why error) error {
 		if !resume {
 			return why
 		}
-		return c.resumeSource(source, p, token, why)
+		return c.resumeSource(ctx, source, p, token, why)
 	}
 	ictx, cancel := context.WithTimeout(pre, importTimeout)
 	// The recreate inputs go with the import too: a gVisor target stores
@@ -798,6 +794,18 @@ func (c *Cluster) envKeyWorkerFor(p Placement, source Member, v *evacuateView) b
 	return false
 }
 
+// dropMovedCopy asks the target tm to drop its copy of p after a snapshot
+// move that failed; a drop that fails is logged. Its own time, but the
+// pass's values: the drop carries the evacuate's call like every other
+// move action (R2a), so the target's record of it matches the action log.
+func (c *Cluster) dropMovedCopy(ctx context.Context, tm Member, p Placement) {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), moveStepTimeout)
+	defer cancel()
+	if _, err := c.moveCall(dctx, tm, MoveAction{Action: "drop", IDs: []string{p.SandboxID}, Incarnations: moveLifetime(p)}); err != nil {
+		c.logger.Warn("cluster: snapshot move: the target's copy was not dropped", "sandbox_id", p.SandboxID, "target", tm.NodeID, "err", err)
+	}
+}
+
 // resumeSource asks source to start p again at once, after a snapshot move
 // that failed (why) and can no longer swap, instead of when its fence
 // lapses. Only for a move that opened a handoff (token): the resume names
@@ -808,13 +816,14 @@ func (c *Cluster) envKeyWorkerFor(p Placement, source Member, v *evacuateView) b
 // Best effort: a source that does not answer, or is older, lapses as
 // before. why comes back wrapped in moveResumedError when the source runs
 // the sandbox again.
-func (c *Cluster) resumeSource(source Member, p Placement, token string, why error) error {
+func (c *Cluster) resumeSource(ctx context.Context, source Member, p Placement, token string, why error) error {
 	if token == "" {
 		return why
 	}
 	// Its own time: the pass's may be up, and the source answers before it
-	// starts anything (the start runs on its own).
-	rctx, cancel := context.WithTimeout(context.Background(), moveStepTimeout)
+	// starts anything (the start runs on its own). The pass's values stay:
+	// the resume carries the evacuate's call (R2a).
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), moveStepTimeout)
 	defer cancel()
 	out, err := c.moveCall(rctx, source, MoveAction{Action: "resume", IDs: []string{p.SandboxID}, Incarnations: moveLifetime(p), MoveToken: token})
 	if err == nil && out.Error != "" {

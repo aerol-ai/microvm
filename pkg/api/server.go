@@ -321,6 +321,9 @@ func (s *Server) registerRoutes(mux apihttp.Mux) {
 		gate := gateMux{next: mux, noSandboxRoutes: s.noSandboxRoutes}
 		if s.orchestratorWall {
 			gate.fromOrchestrator = s.fromOrchestrator
+			if s.service != nil {
+				gate.recordCommand = s.service.RecordCellCommand
+			}
 		}
 		mux = gate
 	}

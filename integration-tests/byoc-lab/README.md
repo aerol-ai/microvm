@@ -227,6 +227,45 @@ BYOC_LAB_EGRESS=proxy HELM=/path/to/helm integration-tests/byoc-lab/lab.sh /tmp/
 The other steps run as before. `members` and `create-exec` passing in
 this mode show that the link and the joins work through the proxy.
 
+## An idle trial's size: trial-idle.sh
+
+`trial-idle.sh` measures what an idle trial cell's one server uses, to
+size a trial (the runbook's "A trial's size",
+setup/runbooks/kubernetes.md). It sources `lab.sh` for its functions
+but makes a kind cluster of its own, `aerolvm-trial-idle`, so it never
+touches the lab's cells. It makes cell A a trial: one control-only
+server, caps 50 and 2, no workers.
+
+```
+HELM=/path/to/helm integration-tests/byoc-lab/trial-idle.sh /tmp/trial-idle up
+integration-tests/byoc-lab/trial-idle.sh /tmp/trial-idle sample 30
+integration-tests/byoc-lab/trial-idle.sh /tmp/trial-idle report
+integration-tests/byoc-lab/trial-idle.sh /tmp/trial-idle down
+```
+
+- `up` builds the images, makes the cluster and cert-manager, installs
+  the trial with the chart's default server size, and waits until it is
+  Ready. It needs about 20 GiB free in Docker (`TRIAL_IDLE_DISK_GB`) and
+  port 31541 (`TRIAL_IDLE_PORT`).
+- `sample [minutes]` reads, every 10 seconds, the server pod's CPU time
+  and memory from its cgroup on the kind node, sandboxd's Go heap from
+  `/debug/vars`, the size of its data folder and its restarts, into
+  `samples.csv`. It records the node's arch. A read that fails leaves its
+  fields empty, and sampling goes on. `TRIAL_IDLE_EVERY` sets the
+  seconds between samples (10), and `TRIAL_IDLE_SAMPLES` stops it after
+  that many samples, if sooner.
+- `report` prints CPU (p50, p95, max), the working set (memory.current
+  less inactive files), the heap and the data folder, and the sizes they
+  give. CPU: request p95 x 1.5 (10m at least), limit 1. Memory: the peak
+  x 1.3 (64Mi at least), times four for a trial in use, as both the
+  request and the limit. A request under the limit would make the
+  trial's only server the first pod evicted when its machine runs short.
+- `down` deletes the cluster only when its owner id is this state
+  folder's. Unlike `lab.sh down`, it keeps a cluster with no owner id.
+
+It measures the server alone, idle, on kind. A trial in use, with
+workers and sandboxes, uses more.
+
 ## What it does not prove
 
 - **Real network paths.** The forwarders and the firewall are local

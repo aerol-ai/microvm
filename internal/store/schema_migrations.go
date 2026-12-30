@@ -252,6 +252,11 @@ var newerSchemaMigrations = []schemaMigration{
 		}
 		return nil
 	}},
+	// 26: the action log's second record (action_log_commands.go): the
+	// commands a remote cell sent this node, and a gateway's index of the
+	// call ids its exporter wrote. New tables only; empty outside a remote
+	// cell, and a previous release ignores them.
+	{number: 26, name: "action_log_command_records", n1Safe: true, applyTx: createActionLogCommandTables},
 }
 
 // ErrSchemaFromNewerRelease is Open's error for a database on which a newer
