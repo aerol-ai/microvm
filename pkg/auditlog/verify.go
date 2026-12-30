@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,8 +41,9 @@ const (
 	// for part of the window.
 	ResultFail Result = "FAIL"
 	// ResultIncomplete means some heads are newer than the evidence and have
-	// been waiting for it longer than the allowed lag, or records come after
-	// the newest witnessed head of a node that stopped shipping heads. Never
+	// been waiting for it longer than the allowed lag, records come after
+	// the newest witnessed head of a node that stopped shipping heads, or a
+	// retention stub is not proven to be retention's (stubProof). Never
 	// a pass: a node that stopped exporting could otherwise hide a forged
 	// newest head, and records added after a dead node's last head link to
 	// it but no head vouches for them.
@@ -56,6 +59,14 @@ const pendingSkew = 2 * time.Minute
 // still produces a readable report.
 const maxProblems = 50
 
+// maxUncheckedRanges caps the stretches a walk keeps for Unchecked, one per
+// stub that follows a record no head names. An honest log has few: the
+// spill drain cuts runs of stubs, and only the first of a run follows a
+// whole record. Past the cap the last stretch is widened to the new stub
+// instead, which marks more records unchecked, never fewer. A var so a
+// test can lower it.
+var maxUncheckedRanges = 1 << 20
+
 // WitnessedHead is one head as the witness recorded it.
 type WitnessedHead struct {
 	HeadHex string
@@ -63,6 +74,41 @@ type WitnessedHead struct {
 	At time.Time
 	// Ref says where the head is stored, for messages.
 	Ref string
+}
+
+// RetentionAnchorMargin is the slack after a day's end in which the witness
+// may still store that day's head. A node names the day key by its own
+// clock and ships every 30 s, so an honest version lands a few seconds
+// past midnight; an hour covers a node clock that is somewhat behind.
+const RetentionAnchorMargin = time.Hour
+
+// RetentionAnchor is the retention anchor for one node (#2666): the head
+// its witness stored last under one day's key, a day and
+// RetentionAnchorMargin before the retention cutoff. A retention stub
+// before it in the chain stood for a record that existed before the
+// cutoff, so retention may have cut it.
+type RetentionAnchor struct {
+	// Head is the key's current version; At is when the witness stored it.
+	Head WitnessedHead
+	// Day is the key's UTC day.
+	Day time.Time
+}
+
+// AnchorDayFor is the newest day whose head key can anchor stubs at cutoff:
+// a version stored honestly on it (by the end of its day, plus
+// RetentionAnchorMargin) was stored before cutoff. The writer
+// (internal/service, before it cuts a stub) and the verifier both take the
+// newest day key on or before it.
+func AnchorDayFor(cutoff time.Time) time.Time {
+	return cutoff.UTC().Add(-24*time.Hour - RetentionAnchorMargin).Truncate(24 * time.Hour)
+}
+
+// StoredInItsDay reports whether the witness stored the anchor within its
+// own day, plus RetentionAnchorMargin. Anyone who can write the node's head
+// key can add a version to an old day's key later, and the key's current
+// version is then the late one: it is never trusted as old.
+func (a RetentionAnchor) StoredInItsDay() bool {
+	return !a.Head.At.Before(a.Day) && !a.Head.At.After(a.Day.Add(24*time.Hour+RetentionAnchorMargin))
 }
 
 // ExportSource reads a node's exported batches in the export layout:
@@ -101,6 +147,13 @@ type NodeInput struct {
 	Local io.Reader
 	// HiddenKeys are witness keys that carry a delete marker.
 	HiddenKeys []string
+	// BadDayKeys are witness folders that start with "day=" but name no
+	// date: skipped as days, and warned about.
+	BadDayKeys []string
+	// FutureDayKeys are witness day folders after tomorrow: skipped as days,
+	// so one cannot become NewestWitnessDay and hide a silent node, and
+	// warned about.
+	FutureDayKeys []string
 	// NewestWitnessDay is the newest day with any witnessed version.
 	NewestWitnessDay string
 	// NoWitness says the caller has no witness to compare against (an
@@ -118,6 +171,11 @@ type NodeInput struct {
 	// and a stubbed handoff, which took its pinned retention with it,
 	// cannot be judged, so it fails.
 	Retention time.Duration
+	// Anchor is the node's retention anchor for the cutoff Now - Retention
+	// (the head key of AnchorDayFor, or the newest day before it); nil when
+	// the witness holds none. With the heads that the witness stored before
+	// the cutoff, it proves the retention stubs before it (stubProof).
+	Anchor *RetentionAnchor
 	// Expected are the handoffs other nodes' witnesses say went to this node
 	// (pinned heads with a note). One this node took no import of, though it
 	// wrote records of the sandbox afterwards, is a FAIL.
@@ -183,6 +241,26 @@ type NodeReport struct {
 	// NoWitness only times decide. Stubs lists the first few.
 	StubsInWindow int64           `json:"retention_stubs_in_window,omitempty"`
 	Stubs         []RetentionStub `json:"retention_stubs,omitempty"`
+	// UnprovenStubs counts the retention stubs the walk met that nothing
+	// proves retention cut (stubProof, #2666), in or before the window. A
+	// stub's hash is its writer's choice, so an unproven one may stand for
+	// a record never written, or hide one that was: the verdict is
+	// INCOMPLETE, never PASS. With NoWitness every stub counts: nothing can
+	// prove one. UnprovenStubList lists the first few, by place.
+	UnprovenStubs    int64           `json:"retention_stubs_unproven,omitempty"`
+	UnprovenStubList []RetentionStub `json:"retention_stubs_unproven_list,omitempty"`
+	// AnchorRewritten: the witness stored the retention anchor after its
+	// day ended (RetentionAnchor.StoredInItsDay). It proves nothing, and the
+	// verdict is INCOMPLETE.
+	AnchorRewritten bool `json:"retention_anchor_rewritten,omitempty"`
+	// StubsAfterUnnamed counts the UnprovenStubs that follow a whole record
+	// no witnessed head names: the records before each, back to the last
+	// one a head vouches for, may have been written in place of the real
+	// ones (Unchecked).
+	StubsAfterUnnamed int64 `json:"retention_stubs_after_unnamed,omitempty"`
+	stubsAfterUnnamed []RetentionStub
+	// unchecked are the stretches before those stubs, by place.
+	unchecked []placeRange
 
 	problems int
 	// vouched are the places (Witnessed) the witnessed heads vouch for: one
@@ -256,6 +334,298 @@ func (s *stubWindow) count(rep *NodeReport, n int64, sts []RetentionStub) {
 	}
 }
 
+// stubProof checks that retention cut each stub the walk meets (#2666). A
+// stub's event_hash cannot be recomputed, so its writer chose it: a stub
+// can stand for a record never written (probes D and D2) or hide one that
+// was (probe E3). Two things prove a stub:
+//
+//   - A head the witness stored before the retention cutoff (one of the
+//     input's heads, or the anchor) names it, or names a record after it
+//     with only whole records between. A whole record's hash covers its
+//     prev_hash, so that head fixes the stub's hash: a record with that
+//     hash stood there before the cutoff, and retention may cut it. It
+//     fixes nothing before the stub: a stub's prev_hash is not covered by
+//     its hash. So of two stubs in a row only the second can be proven this
+//     way, and a gap in the export ends it too. The writer cuts a stub only
+//     before its own anchor (internal/service), which is never newer than
+//     the verifier's.
+//   - It sits in a move's import frame whose pin proves its stubs
+//     (importChecker.proof), and a later stub of the same frame settled it.
+//     The pinned list fixes what each carried record was, and the frame
+//     checks its listed time against retention (import_check.go). But a
+//     list holds content, not links: the frame's last stub carries a hash
+//     its writer chose, which records after the frame link to, so it needs
+//     a head like any other stub (#2666 review, P1 and P2).
+//
+// And either way, when a whole record comes right before the stub, a
+// witnessed head must name that record. Otherwise the records before the
+// stub, back to the last one a head vouches for, may have been written in
+// place of the real ones, with the stub to rejoin the chain; only the
+// stub's hash was proven. A pin does not name a record: it fixes a move's
+// content, not its links, so a writer could put forged records and a copy
+// of a pinned move's header and handoff in front of the move's stubs. One
+// case is let through: a whole record inside a move's frame whose header
+// follows a whole record a witnessed head names, when that move's pin
+// proves its stubs. The pin fixes the hash and place of every record the
+// frame carries, an earlier move's frame inside it included, and one pin
+// proves one move. So a move's oldest carried record, right after its
+// whole handoff, counts; so does the oldest of an earlier move it carried,
+// right after that move's handoff, which no head on this node can name.
+//
+// Anything else is unproven, and the verdict is INCOMPLETE. A record's own
+// time never proves anything: its writer chose that too.
+type stubProof struct {
+	// provers are the hashes of the heads stored before the cutoff.
+	provers map[string]bool
+	// waiting is the last stub met, while only whole records have come
+	// after it: a prover can still fix its hash. nil when there is none.
+	waiting *waitingStub
+	// unproven are the stubs no prover can fix any more, by what can still
+	// excuse them (stubKey): pins are looked up when the walk ends. Memory
+	// is a count and the first few per key.
+	unproven map[stubKey]*stubGroup
+	// named are the hashes of every witnessed head, and of the anchor when
+	// it was stored in its day: a record one names is the witness's own.
+	// Only with a witness (witnessed): without one nothing is named.
+	named     map[string]bool
+	witnessed bool
+	// ranges are the places of the records before each stub that follows
+	// a record no head names, back to the start of its stretch, in walk
+	// order. rangePin holds, by index, the move whose pin vouches for a
+	// range's records when it proves the move; most ranges have none.
+	ranges   []placeRange
+	rangePin map[int]*ImportReport
+	// prev is the last record met: the one right before the next record,
+	// unless a gap came between.
+	prev lastRecord
+	// headerNamed is true while the last record met is a move's header that
+	// follows a whole record a witnessed head names. The frame it opens is
+	// marked (ImportReport.afterNamed) when its handoff comes next.
+	headerNamed bool
+}
+
+// lastRecord is the record the walk met last; ok is false at the start and
+// after a gap.
+type lastRecord struct {
+	ok, whole bool
+	hash      string
+}
+
+type waitingStub struct {
+	st    RetentionStub
+	frame *ImportReport
+	// pin, when not nil, is the move whose pin must prove its stubs for
+	// the record before this stub to count as named (see stubProof).
+	pin *ImportReport
+}
+
+// stubKey is what can still excuse a group of stubs. Each is unproven
+// unless a pin proves frame proof (provedByPin; nil for none). And when
+// after is set, each follows a whole record no head names, unless a pin
+// proves frame pin. Each needs its own check: pin may be proof, a frame
+// around it, or one inside it.
+type stubKey struct {
+	proof, pin *ImportReport
+	after      bool
+}
+
+type stubGroup struct {
+	n     int64
+	first []RetentionStub
+}
+
+// see takes one record that linked, at place, inside frame. from is the
+// place where its stretch began: the first record since the last stub or
+// gap.
+func (p *stubProof) see(ev Event, place, from int64, frame *ImportReport) {
+	if ev.Kind == KindRetentionRedacted {
+		// Its prev_hash is its writer's choice: nothing after it fixes the
+		// hash of the stub before it.
+		p.settle(frame)
+		st := RetentionStub{EventID: ev.EventID, Time: ev.Time.UTC(), Place: place}
+		switch named := namedFrame(frame); {
+		case !p.witnessed || !p.prev.ok || !p.prev.whole || p.named[p.prev.hash]:
+			p.waiting = &waitingStub{st: st, frame: frame}
+		case named != nil:
+			// A move whose header follows a named record carries the
+			// record before it, in its own frame or in an earlier move's
+			// inside it. It counts only if that move's pin proves its
+			// stubs: until then its range is kept too.
+			p.waiting = &waitingStub{st: st, frame: frame, pin: named}
+			p.addRange(from, place, named)
+		default:
+			// A whole record no head names sits right before it. Honest
+			// retention cuts the oldest records first, so such a record
+			// may have been written in place of the real ones, with this
+			// stub to rejoin the chain. A head that names the stub itself
+			// does not help: its writer chose that hash. Nor does a pin.
+			p.group(stubKey{after: true}).add(st)
+			p.addRange(from, place, nil)
+		}
+	}
+	if p.headerNamed && frame != nil {
+		// The record after a header is the handoff of the frame the header
+		// opened, the innermost one now. A header that does not parse
+		// opens none, and fails the check (importChecker.add).
+		frame.afterNamed = true
+	}
+	p.headerNamed = ev.Kind == KindAuditImport && p.witnessed && p.prev.ok && p.prev.whole && p.named[p.prev.hash]
+	p.prev = lastRecord{ok: true, whole: ev.Kind != KindRetentionRedacted, hash: ev.EventHash}
+	// A stub keeps its record's hash, so a prover can name a stub too.
+	if p.provers[ev.EventHash] {
+		if w := p.waiting; w != nil && w.pin != nil {
+			// Its hash is proven, but the record before it counts only
+			// with the move's pin.
+			p.group(stubKey{proof: w.pin, pin: w.pin, after: true}).add(w.st)
+		}
+		p.waiting = nil
+	}
+}
+
+// addRange keeps the places from through place-1 for Unchecked; pin is the
+// move whose pin vouches for them when it proves the move, or nil.
+func (p *stubProof) addRange(from, place int64, pin *ImportReport) {
+	n := len(p.ranges)
+	if n >= maxUncheckedRanges && n > 0 {
+		// Widened, the range is no longer one move's: no pin vouches for
+		// it.
+		p.ranges[n-1].through = place - 1
+		delete(p.rangePin, n-1)
+		return
+	}
+	if pin != nil {
+		if p.rangePin == nil {
+			p.rangePin = map[int]*ImportReport{}
+		}
+		p.rangePin[n] = pin
+	}
+	p.ranges = append(p.ranges, placeRange{from: from, through: place - 1})
+}
+
+// settle ends the wait of the last stub: nothing can prove it from here,
+// because the next record is a stub, in frame next, or the walk resumed
+// past a gap or ended (next nil). It is filed under the innermost frame
+// that holds both stubs: only a pin of such a frame can excuse it.
+func (p *stubProof) settle(next *ImportReport) {
+	w := p.waiting
+	if w == nil {
+		return
+	}
+	p.waiting = nil
+	p.group(stubKey{proof: commonFrame(w.frame, next), pin: w.pin, after: w.pin != nil}).add(w.st)
+}
+
+// gap ends the wait, and the walk resumes with no record before the next.
+func (p *stubProof) gap() {
+	p.settle(nil)
+	p.prev = lastRecord{}
+	p.headerNamed = false
+}
+
+func (p *stubProof) group(k stubKey) *stubGroup {
+	g := p.unproven[k]
+	if g == nil {
+		g = &stubGroup{}
+		p.unproven[k] = g
+	}
+	return g
+}
+
+func (g *stubGroup) add(st RetentionStub) {
+	g.n++
+	if len(g.first) < maxProblems {
+		g.first = append(g.first, st)
+	}
+}
+
+// commonFrame is the innermost frame both a and b sit in, or nil. Frames
+// nest, and a frame is one batch, so a frame that holds both holds every
+// record between them too.
+func commonFrame(a, b *ImportReport) *ImportReport {
+	for a != b {
+		if a == nil || b == nil {
+			return nil
+		}
+		if a.Depth >= b.Depth {
+			a = a.parent
+		} else {
+			b = b.parent
+		}
+	}
+	return a
+}
+
+// namedFrame is the innermost of frame and the frames it sits in whose
+// header follows a whole record a witnessed head names, or nil.
+func namedFrame(frame *ImportReport) *ImportReport {
+	for ; frame != nil; frame = frame.parent {
+		if frame.afterNamed {
+			return frame
+		}
+	}
+	return nil
+}
+
+// provedByPin reports whether frame, or a frame it sits in, has a pin that
+// proves its stubs: the outer list holds the inner frame's records too.
+func provedByPin(frame *ImportReport) bool {
+	for ; frame != nil; frame = frame.parent {
+		if frame.ProvesStubs {
+			return true
+		}
+	}
+	return false
+}
+
+// finish counts what no prover and no pin proves. It runs after the
+// import frames' pins are looked up.
+func (p *stubProof) finish(rep *NodeReport) {
+	p.settle(nil)
+	var listed, after []RetentionStub
+	for k, g := range p.unproven {
+		// pin may sit inside proof or around it: each must be proven.
+		unnamed := k.after && !provedByPin(k.pin)
+		if provedByPin(k.proof) && !unnamed {
+			continue
+		}
+		rep.UnprovenStubs += g.n
+		listed = append(listed, g.first...)
+		if unnamed {
+			rep.StubsAfterUnnamed += g.n
+			after = append(after, g.first...)
+		}
+	}
+	byPlace := func(sts []RetentionStub) []RetentionStub {
+		sort.Slice(sts, func(i, j int) bool { return sts[i].Place < sts[j].Place })
+		return sts[:min(len(sts), maxProblems)]
+	}
+	rep.UnprovenStubList = byPlace(listed)
+	rep.stubsAfterUnnamed = byPlace(after)
+	// In walk order, so Unchecked can search by place. A range a pin
+	// vouches for is dropped in place.
+	kept := p.ranges[:0]
+	for i, r := range p.ranges {
+		if pin := p.rangePin[i]; pin != nil && provedByPin(pin) {
+			continue
+		}
+		kept = append(kept, r)
+	}
+	rep.unchecked = kept
+}
+
+// stubNames is the first few stubs of sts, for a message.
+func stubNames(sts []RetentionStub) string {
+	const show = 5
+	var names []string
+	for _, st := range sts[:min(len(sts), show)] {
+		names = append(names, fmt.Sprintf("%s at place %d", st.EventID, st.Place))
+	}
+	if len(sts) > show {
+		names = append(names, "...")
+	}
+	return strings.Join(names, ", ")
+}
+
 // Witnessed reports whether a witnessed head vouches for the record the
 // walk checked at place (1 for the first, as SearchNodeAt numbers them): a
 // head names it or a record after it, with no gap in the export and no
@@ -264,6 +634,20 @@ func (s *stubWindow) count(rep *NodeReport, n int64, sts []RetentionStub) {
 func (r NodeReport) Witnessed(place int64) bool {
 	for _, pr := range r.vouched {
 		if place >= pr.from && place <= pr.through {
+			return true
+		}
+	}
+	return false
+}
+
+// Unchecked reports whether the record the walk checked at place sits
+// before a retention stub that follows a record no witnessed head names,
+// with no head vouching for it: it may have been written in place of the
+// real records, and that stub rejoined it to the chain.
+func (r NodeReport) Unchecked(place int64) bool {
+	i := sort.Search(len(r.unchecked), func(i int) bool { return r.unchecked[i].through >= place })
+	for ; i < len(r.unchecked) && r.unchecked[i].from <= place; i++ {
+		if place <= r.unchecked[i].through && !r.Witnessed(place) {
 			return true
 		}
 	}
@@ -373,6 +757,8 @@ type nodeVerifier struct {
 	headFirstAt map[string]time.Time
 	// stubs sorts the retention stubs met into in and out of the window.
 	stubs stubWindow
+	// proof checks that retention cut each stub met (#2666).
+	proof stubProof
 	// stretchFrom is the place of the first record since the walk last
 	// resumed after a gap or passed a retention stub.
 	stretchFrom int64
@@ -393,12 +779,14 @@ func newNodeVerifier(in NodeInput) *nodeVerifier {
 		rep:         NodeReport{NodeID: in.NodeID, WindowStart: in.Since.UTC()},
 	}
 	v.headHashes, v.headFirstAt = map[string]bool{}, map[string]time.Time{}
+	v.proof = stubProof{provers: map[string]bool{}, unproven: map[stubKey]*stubGroup{}}
 	if in.Prior != nil {
 		v.noteHead(*in.Prior)
 	}
 	for _, h := range in.Heads {
 		v.noteHead(h)
 	}
+	v.noteProvers()
 	v.expected = newExpectedChecker(in.Expected, in.Since, in.Now, in.Retention)
 	prev := ""
 	if in.Prior != nil {
@@ -423,6 +811,12 @@ func newNodeVerifier(in NodeInput) *nodeVerifier {
 	for _, k := range in.HiddenKeys {
 		v.fail("%s carries a delete marker: the daemon never deletes, so someone tried to hide a witnessed head", k)
 	}
+	for _, k := range in.BadDayKeys {
+		v.warn("%s is not a day=YYYY-MM-DD folder: it was skipped when finding the newest day, the prior head and the retention anchor. The daemon never writes one; find out who did", k)
+	}
+	for _, k := range in.FutureDayKeys {
+		v.warn("%s names a day after tomorrow: it was skipped when finding the newest day, the prior head and the retention anchor. A node writes only the folder of its own today, so its clock ran far ahead or someone else wrote it; find out who", k)
+	}
 	if in.NoWitness {
 		v.warn("no witness given: every record was checked to link to the one before it, but no witnessed head was checked, so a node that rewrote its whole history would pass")
 		return v
@@ -445,6 +839,47 @@ func (v *nodeVerifier) noteHead(h WitnessedHead) {
 	}
 	if h.At.After(v.newestHeadAt) {
 		v.newestHeadAt = h.At
+	}
+}
+
+// noteProvers names the heads that prove the stubs before them (stubProof):
+// the heads the witness stored before the retention cutoff, and the anchor
+// when the witness stored it within its day. With no witness or no
+// retention, nothing proves a stub.
+func (v *nodeVerifier) noteProvers() {
+	if v.in.NoWitness {
+		return
+	}
+	v.proof.witnessed = true
+	v.proof.named = maps.Clone(v.headHashes)
+	if a := v.in.Anchor; a != nil && a.StoredInItsDay() {
+		v.proof.named[a.Head.HeadHex] = true
+	}
+	if v.in.Retention <= 0 {
+		return
+	}
+	cutoff := v.in.Now.Add(-v.in.Retention)
+	heads := slices.Clone(v.in.Heads)
+	if v.in.Prior != nil {
+		heads = append(heads, *v.in.Prior)
+	}
+	for _, h := range heads {
+		if h.At.Before(cutoff) {
+			v.proof.provers[h.HeadHex] = true
+		}
+	}
+	switch a := v.in.Anchor; {
+	case a == nil:
+	case !a.StoredInItsDay():
+		v.rep.AnchorRewritten = true
+		why := "after that day ended, so the key was written again later"
+		if a.Head.At.Before(a.Day) {
+			why = "before that day began, so a clock ran ahead or someone wrote the key early"
+		}
+		v.warn("the retention anchor, the head under the key of %s, was stored at %s, outside its day: %s. A version stored outside its day is never trusted as old. Find out who wrote it",
+			a.Day.Format("2006-01-02"), a.Head.At.UTC().Format(time.RFC3339), why)
+	case a.Head.At.Before(cutoff):
+		v.proof.provers[a.Head.HeadHex] = true
 	}
 }
 
@@ -516,6 +951,7 @@ func (v *nodeVerifier) feed(ev Event, where string) bool {
 		v.rep.EvidenceTo = &t
 	}
 	v.rep.RecordsChecked++
+	from := v.stretchFrom
 	switch {
 	case ev.Kind == KindRetentionRedacted:
 		// A stub's event_hash cannot be recomputed: whoever wrote the stub
@@ -530,6 +966,7 @@ func (v *nodeVerifier) feed(ev Event, where string) bool {
 	headAt, isHead := v.headFirstAt[ev.EventHash]
 	v.stubs.see(&v.rep, v.in.Since, ev, v.rep.RecordsChecked, headAt, isHead)
 	v.match(ev.EventHash)
+	v.proof.see(ev, v.rep.RecordsChecked, from, v.imports.innermost())
 	v.imports.add(v, ev, where)
 	v.expected.see(ev)
 	if v.onRecord != nil {
@@ -671,6 +1108,7 @@ func (v *nodeVerifier) walkDay(ctx context.Context, day string) error {
 					v.gapPending = true
 				}
 				v.imports.reset(v, "the export has a gap there")
+				v.proof.gap()
 				v.chain = ResumeChainVerifier(r.firstPrev, false)
 				v.stretchFrom = v.rep.RecordsChecked + 1
 				next = r
@@ -1070,13 +1508,30 @@ func (v *nodeVerifier) finish() {
 		st := v.rep.Stubs[0]
 		v.warn("%d record(s) in the window were cut to retention stubs (the first is %s at place %d): what they said is gone, and a search cannot show it", n, st.EventID, st.Place)
 	}
+	v.proof.finish(&v.rep)
+	if n := v.rep.UnprovenStubs; n > 0 {
+		names := stubNames(v.rep.UnprovenStubList)
+		switch {
+		case v.in.NoWitness:
+			v.warn("%d retention stub(s) not checked (no witness): %s. Nothing but a witnessed head proves retention cut a stub", n, names)
+		case v.in.Retention <= 0:
+			v.warn("%d retention stub(s) not checked (no retention given): %s. Give --retention, the servers' SB_SECRET_AUDIT_RETENTION_DAYS", n, names)
+		default:
+			v.warn("%d retention stub(s) are not proven to be retention's: %s. A stub needs a head the witness stored before %s (the cutoff for a retention of %s) on it or on a record after it with only whole records between, or a later stub of the same pinned move. And a witnessed head must name the whole record right before it: for a record inside a move whose pin proves it, the one right before that move's header. Without that, each may stand for a record that was never written or hide one that was. Check them against your own copy of the log",
+				n, names, v.in.Now.Add(-v.in.Retention).UTC().Format(time.RFC3339), formatDays(v.in.Retention))
+		}
+		if m := v.rep.StubsAfterUnnamed; m > 0 {
+			v.warn("%d of these stub(s) follow a whole record no witnessed head names: %s. The records before each, back to the last one a head vouches for, may have been written in place of the real ones (audit search marks them)",
+				m, stubNames(v.rep.stubsAfterUnnamed))
+		}
+	}
 	switch {
 	case v.rep.problems > 0:
 		v.rep.Result = ResultFail
 		if extra := v.rep.problems - len(v.rep.Problems); extra > 0 {
 			v.rep.Problems = append(v.rep.Problems, fmt.Sprintf("... and %d more problems", extra))
 		}
-	case hasStale(v.rep.Pending), v.rep.AfterNewestHeadStale:
+	case hasStale(v.rep.Pending), v.rep.AfterNewestHeadStale, v.rep.UnprovenStubs > 0, v.rep.AnchorRewritten:
 		v.rep.Result = ResultIncomplete
 	default:
 		v.rep.Result = ResultPass

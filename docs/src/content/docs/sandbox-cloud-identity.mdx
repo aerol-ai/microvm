@@ -370,6 +370,8 @@ When your issuer is the live AerolVM API, you do not change anything in your clo
 
 We recommend the live API as your issuer. Some teams keep their API private instead. They copy the two issuer documents, `/.well-known/openid-configuration` and `/.well-known/jwks.json`, to a public place such as an S3 bucket or a CDN, and set `SB_IDENTITY_ISSUER_URL` to that place's address.
 
+In a [remote cell](/kubernetes/remote-cell-keys/), the gateways can keep an S3 bucket's copy current for you: see [Keep the cloud identity issuer in an S3 bucket](/kubernetes/remote-cell-keys/#keep-the-cloud-identity-issuer-in-an-s3-bucket). The rest of this section is for a copy you make yourself.
+
 A copy does not change when the live list changes. If a key signs that your copy does not list, your cloud refuses every token it signs: AWS STS answers with HTTP 400. Sandboxes lose access to your cloud as their current credentials run out, and a [confidential sandbox with KMS](/confidential-sandboxes/) cannot start at all.
 
 The next key helps here. **AerolVM adds each new key to the list at least the lead time before it signs: 15 minutes by default** (`SB_IDENTITY_KEY_LEAD`, see [Rotating the signing key](#rotating-the-signing-key)). A copy made in that time already has the key, so it keeps working when the key starts to sign. In a cluster this needs cluster version 26.

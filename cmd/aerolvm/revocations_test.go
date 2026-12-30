@@ -669,6 +669,11 @@ func TestReapplyVerdictLines(t *testing.T) {
 		{auditlog.ResultPass, skipCounts{stubs: 3}, "3 record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made. Check those records' revokes by hand (aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens).\n", exitIncomplete},
 		{auditlog.ResultPass, skipCounts{tail: 1, gap: 1, stubs: 1}, "1 revoke(s) were skipped: they sit before a gap or a retention stub, so no witnessed head will ever vouch for them. Check each one by hand.\n1 record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made. Check those records' revokes by hand (aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens).\n1 revoke(s) were skipped: no witnessed head vouches for them yet. Run this again in a minute, when their node's next head covers them.\n", exitIncomplete},
 		{auditlog.ResultIncomplete, skipCounts{stubs: 1}, "1 record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made. Check those records' revokes by hand (aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens).\nThe export is INCOMPLETE: some revokes may be missing. Run this again when the export has caught up.\n", exitIncomplete},
+		// An unproven stub or a late anchor stays as it is however often
+		// the run is made (#2666), so alone neither says to run again.
+		{auditlog.ResultIncomplete, skipCounts{stubs: 1, unproven: 1}, "1 record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made. Check those records' revokes by hand (aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens).\n1 retention stub(s) are not proven to be retention's (listed above): a revoke may hide behind one. Check those records against your own copy of the log.\n", exitIncomplete},
+		{auditlog.ResultIncomplete, skipCounts{unproven: 2, behind: true}, "2 retention stub(s) are not proven to be retention's (listed above): a revoke may hide behind one. Check those records against your own copy of the log.\nThe export is INCOMPLETE: some revokes may be missing. Run this again when the export has caught up.\n", exitIncomplete},
+		{auditlog.ResultIncomplete, skipCounts{anchorRewritten: true}, "A retention anchor was stored outside its day (see above): find out who wrote it.\n", exitIncomplete},
 	} {
 		var b bytes.Buffer
 		printReapplyVerdict(&b, tc.result, tc.skipped)
@@ -688,5 +693,25 @@ func TestReapplyVerdictLines(t *testing.T) {
 	h.app.warnReapply(auditlog.ResultPass, true, skipCounts{gap: 1, stubs: 2}, reapplyFlags{})
 	if got := h.stderr.String(); got != "1 revoke(s) no witnessed head vouches for are skipped (listed above).\n2 record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made (listed above).\n" {
 		t.Fatalf("stub warning %q", got)
+	}
+}
+
+// exportBehind is true only for what a later run can clear: a head still
+// waiting for its records, or a stopped node's records after its newest
+// head. Unproven stubs and a late anchor are not (#2666).
+func TestExportBehind(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		n    auditlog.NodeReport
+		want bool
+	}{
+		{"nothing late", auditlog.NodeReport{UnprovenStubs: 3, AnchorRewritten: true}, false},
+		{"a head waiting, not yet late", auditlog.NodeReport{Pending: []auditlog.PendingHead{{}}}, false},
+		{"a head waiting too long", auditlog.NodeReport{Pending: []auditlog.PendingHead{{}, {Stale: true}}}, true},
+		{"a stopped node's records after its newest head", auditlog.NodeReport{AfterNewestHeadStale: true}, true},
+	} {
+		if got := exportBehind(tc.n); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

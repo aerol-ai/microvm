@@ -115,12 +115,14 @@ func (v *ChainVerifier) Add(ev Event) error {
 	}
 	if ev.Kind == KindRetentionRedacted {
 		// Retention kept only this record's links. Its payload is gone, so
-		// event_hash cannot be recomputed; the stub is verified by position
+		// event_hash cannot be recomputed; the stub is linked by position
 		// instead: prev_hash must be the chain so far and event_hash is what
-		// the next record must name. A stub can therefore stand only where a
-		// record stood — none can be inserted or removed — but its content is
-		// no longer provable, which is why one that still carries a payload
-		// is rejected rather than trusted.
+		// the next record must name. That event_hash is its writer's choice,
+		// so this check alone cannot tell a stub where a record stood from
+		// one that rejoins records never written to the chain, or one that
+		// hides a record: the offline verifier proves each stub against the
+		// witness (verify.go stubProof, #2666). One that still carries a
+		// payload is rejected rather than trusted.
 		if RedactForRetention(ev) != ev {
 			return errors.New("retention stub carries payload")
 		}

@@ -725,6 +725,27 @@ groups:
           summary: "{{ $labels.aerolcluster }}'s domain does not point at its edge"
           description: "The domain of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }}, or its wildcard, has no record or points somewhere other than the gateways' load balancer, as the operator's DNS resolver sees it. The API and sandbox links fail, or go through a proxy that breaks SSH and TCP ports. The cluster's EdgeDNS condition says what it saw and what it expected."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge"
+      # The challenge CNAME of a remote cell's Aerol name, as the
+      # operator's resolver sees it (operator edge_acme_dns_next.go). 0: it
+      # leads to an acme-dns login that is neither the one in use nor a new
+      # one the operator holds, or to none. Whoever holds that login can
+      # get a certificate for the domain, and renewals here fail. Aerol
+      # moves the CNAME only after the operator says it holds the new
+      # login, so 0 means that answer was lost with a leader change, or it
+      # came from someone else with the enrollment credential, or someone
+      # changed the record. The series is absent while a check cannot tell.
+      # 15 minutes leaves time for Aerol to offer the login again after a
+      # leader change, and for the operator to read it.
+      - alert: AerolVMEdgeACMEDNSLoginNotHeld
+        expr: aerolvm_edge_acme_dns_challenge_held == 0
+        for: 15m
+        labels:
+          severity: warning
+          component: edge
+        annotations:
+          summary: "{{ $labels.aerolcluster }}'s certificate challenge leads to a login its operator does not hold"
+          description: "_acme-challenge under the domain of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} points at an acme-dns login that is neither the one in use nor a new one the operator holds, or at none, as the operator's DNS resolver sees it. Whoever holds that login can get a certificate for the domain, and the next renewal here fails. The cluster's EdgeACMEDNS condition and the operator's ACMEDNSLogin events say what it saw."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgeacmednsloginnotheld"
       # The soonest expiry any pod of the cluster serves. cert-manager
       # renews a 90-day certificate with 30 days left, so 14 days left
       # means renewals have failed for two weeks. It keeps firing once the
@@ -1016,6 +1037,17 @@ groups:
           summary: "a node pins no gateway root, so it takes no gateway key"
           description: "{{ $labels.instance }} has pinned no gateway root for 10 minutes: its mount of the root ConfigMap is empty or unreadable. It takes none of the gateways' signed keys, so sandbox tokens and cloud-identity tokens fail on it. Check that a signer gateway is ready (SandboxdGatewaySignerNotReady) and may update the root ConfigMap in this node's namespace."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#gateway-root-missing"
+
+      - alert: SandboxdIdentityIssuerBucketHeals
+        expr: sum by (instance) (increase(aerolvm_identity_issuer_bucket_heals_total[1h])) > 3
+        for: 0m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a gateway keeps writing the issuer's documents back to the S3 bucket"
+          description: "{{ $labels.instance }} found the issuer's documents in the S3 bucket changed or gone, and wrote them back, more than 3 times in the last hour. A key change explains at most one such write on a gateway. Something else may write the bucket, and whoever writes the JWKS there can make AWS trust their keys for any sandbox's cloud identity. Find the writer in CloudTrail, and check the bucket policy."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-issuer-bucket-heals"
 
       - alert: SandboxdTokenRecordRefused
         expr: |

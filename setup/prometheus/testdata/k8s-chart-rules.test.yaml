@@ -679,6 +679,37 @@ tests:
               description: "The domain of AerolCluster cells-2/prod, or its wildcard, has no record or points somewhere other than the gateways' load balancer, as the operator's DNS resolver sees it. The API and sandbox links fail, or go through a proxy that breaks SSH and TCP ports. The cluster's EdgeDNS condition says what it saw and what it expected."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgednsnotonedge"
 
+  # The acme-dns challenge: 0 for 15 minutes fires; a CNAME Aerol points
+  # back in time (1) and a check that cannot tell (absent) do not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_edge_acme_dns_challenge_held{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="prod",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '0x20'
+      - series: 'aerolvm_edge_acme_dns_challenge_held{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="reoffered",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '0x5 _x2 1x13'
+      - series: 'aerolvm_edge_acme_dns_challenge_held{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="unknown",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '0x10 _x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AerolVMEdgeACMEDNSLoginNotHeld
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: AerolVMEdgeACMEDNSLoginNotHeld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: edge
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: prod
+              aerolvm_cluster: aerolvm
+              aerolvm_component: operator
+              pod: op-0
+            exp_annotations:
+              summary: "prod's certificate challenge leads to a login its operator does not hold"
+              description: "_acme-challenge under the domain of AerolCluster cells/prod points at an acme-dns login that is neither the one in use nor a new one the operator holds, or at none, as the operator's DNS resolver sees it. Whoever holds that login can get a certificate for the domain, and the next renewal here fails. The cluster's EdgeACMEDNS condition and the operator's ACMEDNSLogin events say what it saw."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmedgeacmednsloginnotheld"
+
   # The edge certificate, per cluster (review of #1940, P3-5): three pods
   # of cluster prod serve it, one with 13 days left; one alert, with the
   # soonest expiry. Cluster ok (30 days) and a pod that has read nothing

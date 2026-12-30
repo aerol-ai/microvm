@@ -88,6 +88,19 @@ func TestFeedHoldsNoSeed(t *testing.T) {
 				t.Fatalf("%s is in the feed the cell gets", name)
 			}
 		}
+		// Inside a longer blob (a JSON ed25519.PrivateKey is the seed and
+		// the public key, 64 bytes) the seed's base64 depends on where it
+		// starts, mod 3, and the forms above match only a start at 0. The
+		// blob's base64 always holds the base64 of secret[s:s+27] for the s
+		// in 0, 1, 2 that lines up: 27 bytes are whole 3-byte groups, so
+		// they encode the same wherever they sit, with no padding.
+		for s := 0; s < 3 && s+27 <= len(secret); s++ {
+			for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding} {
+				if bytes.Contains(published, []byte(enc.EncodeToString(secret[s:s+27]))) {
+					t.Fatalf("%s is in the feed the cell gets, inside a longer base64 blob", name)
+				}
+			}
+		}
 	}
 
 	// The check reads the right bytes: a public key, the revoked token and
