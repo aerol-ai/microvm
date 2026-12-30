@@ -11,6 +11,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
+	"github.com/aerol-ai/microvm/pkg/backupwire"
 	"github.com/aerol-ai/microvm/pkg/controlplane"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
@@ -419,6 +420,9 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/evacuate", enrollOp(h.enrollOwnNodeWrite, http.HandlerFunc(h.clusterEvacuateNode)))
 	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}/storage-retired", op(h.viaServers(nil, http.HandlerFunc(h.clusterRetireNodeStorage))))
 	mux.Handle("DELETE "+PathPrefix+"/cluster/nodes/{id}/storage-retired", op(h.viaServers(nil, http.HandlerFunc(h.clusterRevokeNodeStorageRetirement))))
+	// An online backup (cluster_backup.go): the named server answers it,
+	// and no node sends it on.
+	mux.Handle("POST "+PathPrefix+"/cluster/nodes/{id}"+backupwire.PathSuffix, op(http.HandlerFunc(h.clusterNodeBackup)))
 	mux.Handle("GET "+PathPrefix+"/cluster/storage-retirements", op(http.HandlerFunc(h.clusterListNodeStorageRetirements)))
 	// A remote cell's approval key (gateway_approval_key.go): only the
 	// node's own operator, on a signer gateway, which keeps the key.
@@ -535,6 +539,7 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("POST "+cluster.PublicInternalGatewayKeysPath, internalOp(http.HandlerFunc(h.clusterInternalGatewayKeysWrite)))
 	mux.Handle("GET "+cluster.PublicInternalActionLogPath, internalOp(http.HandlerFunc(h.clusterInternalActionLog)))
 	mux.Handle("POST "+cluster.PublicInternalActionLogConfirmPath, internalOp(http.HandlerFunc(h.clusterInternalActionLogConfirm)))
+	mux.Handle("POST "+cluster.PublicInternalActionLogMatchPath, internalOp(http.HandlerFunc(h.clusterInternalActionLogMatch)))
 	mux.Handle("GET "+cluster.PublicInternalSignInPath, internalOp(http.HandlerFunc(h.clusterInternalSignIn)))
 	mux.Handle("POST "+cluster.PublicInternalSignInApprovePath, internalOp(http.HandlerFunc(h.clusterInternalSignInApprove)))
 	mux.Handle("POST "+cluster.PublicInternalIdentityTokenSignPath, internalOp(http.HandlerFunc(h.clusterInternalIdentityTokenSign)))

@@ -282,6 +282,7 @@ var routePermissions = map[string]string{
 	"POST /v1/cluster/internal/egress-profiles/write":         "cluster.internal",
 	"POST /v1/cluster/internal/gateway-keys":                  "cluster.internal",
 	"POST /v1/cluster/internal/action-log/confirm":            "cluster.internal",
+	"POST /v1/cluster/internal/action-log/match":              "cluster.internal",
 	"POST /v1/cluster/internal/signin/approve":                "cluster.internal",
 	"POST /v1/cluster/internal/team-quotas/read":              "cluster.internal",
 	"POST /v1/cluster/internal/team-quotas/write":             "cluster.internal",
@@ -302,6 +303,7 @@ var routePermissions = map[string]string{
 	"POST /v1/cluster/gateway-signer/approval-key/rotate":     "fleet.admin",
 	"POST /v1/cluster/gateway-signer/reset/ack":               "fleet.admin",
 	"POST /v1/identity/floor/reset":                           "fleet.admin",
+	"POST /v1/cluster/nodes/{id}/backup":                      "fleet.admin", // §5.3: the server's whole state, so never a ticket; Aerol's credentials only on a cell with links
 	"POST /v1/cluster/nodes/{id}/drain":                       "fleet.admin",
 	"POST /v1/cluster/nodes/{id}/evacuate":                    "fleet.admin",
 	"POST /v1/cluster/nodes/{id}/gone":                        "fleet.admin",

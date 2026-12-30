@@ -480,6 +480,9 @@ var supportEventReasons = supportWords(
 	// in the message, not the reason.
 	"RestoreStarted", "RestoreRefused", "RestoreClusterIDMismatch", "RestorePodFailed", "Restored",
 	"RestoreOldServerDeleted",
+	// The cell's backup schedule (backup.go). Why a run failed is in the
+	// message, not the reason.
+	"BackupScheduled", "BackupFailed", "BackupNotSupported",
 	"Pending", "Joining", "Serving", "Restarting", "Draining", "Decommissioning", "Removed",
 	"Suspect", "Dead", "Maintenance",
 )

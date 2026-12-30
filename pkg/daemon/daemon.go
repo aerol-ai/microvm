@@ -410,6 +410,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// same instance today; the split exists so a future non-Docker runtime
 	// can replace the first without touching the second.
 	svc := service.New(cfg, logger, db, dockerClient, dockerClient, caddyClient, cipher, mountManager, admitter)
+	// An online backup cut short by a stop left a partial copy of the
+	// database and the keys next to the database. No backup runs yet.
+	svc.RemoveOnlineBackupLeftovers()
 	// Close the audit sink on any return path (boot failure after New, or
 	// graceful shutdown) so the writer goroutine and witness loop do not leak.
 	defer svc.CloseSecretAuditSink()
@@ -1027,6 +1030,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// the customer's audit export (a no-op on any other node). After the
 	// audit export is configured above: it writes to that backend.
 	svc.StartActionLogExport(ctx)
+	// A remote cell's workers and gateways check the commands the cell sent
+	// them against that log (a no-op on any other node).
+	svc.StartActionLogCommandCheck(ctx)
 	ownerReasserted := !cfg.IsWorker()
 	// Bootstrap the netstats poller at boot so the first /network/usage call
 	// doesn't pay for it. Best-effort by design — failure here just means

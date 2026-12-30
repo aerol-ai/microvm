@@ -2,10 +2,15 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/cloudidentity"
+	"github.com/aerol-ai/microvm/internal/gatewaysigner"
 	"github.com/aerol-ai/microvm/internal/issuerbucket"
 )
 
@@ -29,9 +34,85 @@ type issuerBucketState struct {
 	// newAPI makes the S3 client on the first pass that writes; nil means
 	// issuerbucket.NewS3. Tests replace it.
 	newAPI func(ctx context.Context) (issuerbucket.API, error)
+	// timeout is a pass's bound; zero means issuerBucketTimeout. Tests
+	// shorten it.
+	timeout time.Duration
 	// lastErr and logged throttle the log of a failing pass.
 	lastErr string
 	logged  time.Time
+
+	// seen is the key ids of the JWKS S3 held at the publisher's last read
+	// or write of it, kept after each pass under seenMu alone: a rotation
+	// reads it without waiting for a pass's S3 calls under mu.
+	seenMu sync.Mutex
+	seen   map[string]bool
+}
+
+// issuerBucketHolds reports whether this gateway saw kid in the bucket's
+// JWKS: at its last read or write of it, S3 held a JWKS that lists kid.
+func (s *Service) issuerBucketHolds(kid string) bool {
+	b := &s.gatewaySigning.bucket
+	b.seenMu.Lock()
+	defer b.seenMu.Unlock()
+	return b.seen[kid]
+}
+
+// noteIssuerBucketSeenLocked keeps the key ids of the JWKS the publisher
+// last saw in S3. Unknown (a failed write) or unreadable keeps none.
+func noteIssuerBucketSeenLocked(b *issuerBucketState) {
+	seen := map[string]bool{}
+	if body, ok := b.pub.Held(issuerbucket.JWKSKey); ok && body != nil {
+		var doc struct {
+			Keys []struct {
+				Kid string `json:"kid"`
+			} `json:"keys"`
+		}
+		if json.Unmarshal(body, &doc) == nil {
+			for _, k := range doc.Keys {
+				seen[k.Kid] = true
+			}
+		}
+	}
+	b.seenMu.Lock()
+	b.seen = seen
+	b.seenMu.Unlock()
+}
+
+// identityPromoteCheck is the signer's CheckIdentityPromote: whether kid,
+// the next key, may become active. With no issuer bucket the cloud reads
+// the JWKS the gateways serve, which lists a next key from the moment it
+// is in the Secret. With one, AWS STS reads the keys only in the bucket,
+// so a next key may sign only once this gateway has seen it in the
+// bucket's JWKS: a key whose write S3 has not taken would make every
+// token it signs fail. It takes only the bucket's seenMu: the signer
+// calls it under its own lock.
+func (s *Service) identityPromoteCheck(kid string) error {
+	if s.cfg.IdentityIssuerBucket == "" || s.issuerBucketHolds(kid) {
+		return nil
+	}
+	return fmt.Errorf("%w: key %s is not in the issuer bucket's JWKS yet, so AWS STS would refuse the tokens it signs; rotate again once the gateways have written it there (they try every 30 seconds)",
+		cloudidentity.ErrNextKeyNotReady, kid)
+}
+
+// issuerBucketRotationGate is a bucket issuer's rule for the rotate route.
+// The bucket check itself is identityPromoteCheck, which the rotation asks
+// after its own read of the Secret, on the key it is about to make active.
+// The gate fixes which key the rotation may replace: want, or with none,
+// the active key of this gateway's last pass. So a Secret another gateway
+// rotated since is answered as it is, not rotated again onto a next key
+// this gateway may not have seen in the bucket. A view the signer no
+// longer trusts (no pass yet, or none within gatewaysigner.FreshFor)
+// refuses (503): it cannot say which key the rotation would replace.
+func (s *Service) issuerBucketRotationGate(g *gatewaysigner.Signer, want string) (string, error) {
+	keys, err := g.IdentityKeys()
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrIdentityUnavailable, err)
+	}
+	if want = strings.TrimSpace(want); want != "" {
+		return want, nil
+	}
+	active, _ := keys.Active()
+	return active.ID, nil
 }
 
 // issuerBucketPass writes the issuer's documents to the bucket, on a
@@ -67,12 +148,17 @@ func (s *Service) issuerBucketPass(ctx context.Context) {
 		}
 		b.pub = issuerbucket.NewWithClock(api, s.cfg.IdentityIssuerBucket, s.signingNow)
 	}
-	pctx, cancel := context.WithTimeout(ctx, issuerBucketTimeout)
+	timeout := b.timeout
+	if timeout == 0 {
+		timeout = issuerBucketTimeout
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := b.pub.Publish(pctx, []issuerbucket.Document{
 		{Key: issuerbucket.DiscoveryKey, Body: discovery},
 		{Key: issuerbucket.JWKSKey, Body: jwks},
 	})
+	noteIssuerBucketSeenLocked(b)
 	if s.logger != nil {
 		for _, key := range res.Put {
 			if slices.Contains(res.Healed, key) {

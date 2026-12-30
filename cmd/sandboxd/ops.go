@@ -85,7 +85,10 @@ write. Until it ends, sandboxd refuses to start on this disk.
                         pod the Kubernetes operator made, as
                         <node-id>.<cluster>-servers.<namespace>.svc
   --node-tls <dir>      the node's cert Secret (ca.crt, node.crt, node.key);
-                        the backup's node-tls/ must hold the same files
+                        the backup's node-tls/ must hold the same files. A
+                        backup with none (an online backup) takes the folder
+                        if it is this node's certificate from the cell's CA,
+                        on its key
 
 Exit status: 0 on success, 1 when the restore failed, 2 for a usage error,
 3 when --bootstrap refused the input: the last line is then
@@ -284,6 +287,7 @@ func runRecoverQuorumCLI(args []string, stdout, stderr io.Writer) int {
 // opsCommands maps each subcommand to its runner, for main.
 var opsCommands = map[string]func(args []string, stdout, stderr io.Writer) int{
 	backupSubcommand:        runBackupCLI,
+	backupPushSubcommand:    runBackupPushCLI,
 	restoreSubcommand:       runRestoreCLI,
 	recoverQuorumSubcommand: runRecoverQuorumCLI,
 }

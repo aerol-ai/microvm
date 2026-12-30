@@ -745,6 +745,7 @@ var apiRows = map[string]Row{
 	"POST /v1/cluster/tokens/uncarry":                 admin,                        // token admin: it lets revoked tokens work again, so no ticket may
 	"POST /v1/cluster/edge-state":                     outcomeOnly(enrolled(admin)), // takes no report since #2268 (403 not_operator: the gateways send it over the link); kept so an operator from before hears why
 	"POST /v1/cluster/wasm-migrate":                   steps(adminData),             // the checkpoint passes through the server
+	"POST /v1/cluster/nodes/{id}/backup":              steps(adminData),             // the server's whole state, keys included, so no ticket (a ticket moves no sandbox data); on a cell that takes links, Aerol's own credentials only (pkg/api/v1 cluster_backup.go)
 	"POST /v1/node/upgrade":                           steps(admin),
 	"POST /v1/node/upgrade-prepare":                   steps(admin),
 	"PUT /v1/node/upgrade/files/{sha256}":             steps(admin),
@@ -820,6 +821,7 @@ var apiRows = map[string]Row{
 	"GET /v1/cluster/internal/upgrade/files/{sha256}":     peer,
 	"GET /v1/cluster/internal/volume":                     peer,
 	"POST /v1/cluster/internal/action-log/confirm":        peer, // a gateway only (the handler checks its role)
+	"POST /v1/cluster/internal/action-log/match":          peer, // a node asks a gateway about its commands' calls; never the cell, whose log it checks
 	"POST /v1/cluster/internal/artifact-catalog":          peer,
 	"POST /v1/cluster/internal/artifact-catalog/epoch":    peer,
 	"POST /v1/cluster/internal/ca-key":                    peer,

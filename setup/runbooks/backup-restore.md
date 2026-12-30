@@ -18,6 +18,80 @@ while sandboxd runs. On a server, add `--stop` to copy the Raft files at rest
 how long the database copy took; on a 1 GiB `state.db` expect seconds, not
 minutes.
 
+### Online backup of a server
+
+A server can back itself up while it runs, with no stop:
+
+```bash
+aerolvm backup --node server-0 --output /secure/backups/sandboxd-server-0-$(date +%F-%H%M%S).tar.gz
+```
+
+The server takes a Raft snapshot. The archive's `raft/` folder is a copy made
+from it: the snapshot, the recovery files, and `raft-stable.bolt` with the
+server's term and last vote. It has no Raft log. The snapshot stands in for
+it. The database, `/etc/sandboxd` and the server key are copied as above. The
+manifest says `raft_copy=snapshot`, with the snapshot's index and term.
+`raft_recovery_missing` counts the recovery files the snapshot names that
+the server did not have. It is 0 on a healthy server. If it is not 0, the
+server also logs a warning: a cell restored from this backup cannot fail
+those sandboxes over to another node. The backup adds disk reads and writes
+on the Raft disk while it runs: raft writes a full snapshot, as it does on
+its own from time to time, and the copy reads it back.
+`sandboxd restore` and `sandboxd restore --bootstrap` read it like any other
+backup.
+
+- Send the call to the server itself. Another node answers 421 and names
+  the node it is.
+- The CLI keeps the file only when its SHA-256 matches the
+  `X-Aerolvm-Backup-Sha256` header. It never writes over a file.
+- One backup runs at a time on a server. A second gets 409 with
+  `Retry-After: 30`. A server that has applied nothing yet, or is in the
+  middle of a membership change, gets 503 with `Retry-After: 5`.
+- Callers: an admin (`fleet.admin`). On a cell that takes links, only the
+  admin token and the operator's own token. A fleet ticket is refused, as on
+  every route that moves sandbox data. These are the callers that may make a
+  server join token, which gets a server the same keys.
+- Each call writes a `cluster: online backup` log line on the server, with
+  the caller, the node, the outcome, the size and the SHA-256. A call that
+  sends an archive writes two: `started` before the first byte, then `sent`
+  or `send failed`. On a remote cell the action log has its intent and its
+  outcome.
+- A caller that stops reading for 2 minutes is cut off (`send failed`), and
+  the next backup can run.
+- The server checks its free space first. The backup needs room next to
+  `state.db` for about twice the newest Raft snapshot, the recovery files
+  and the database. Without it the server answers 507 and writes nothing.
+- A node in privilege mode split refuses (409). Use `sudo sandboxd backup
+  --stop` there.
+
+While the archive is written, the server holds it in `online-backup/` next to
+`state.db`. It is deleted before the first byte is sent. A crash can leave
+it behind; sandboxd clears the folder when it starts, and so does the next
+backup.
+
+### Scheduled backups to S3 (Kubernetes)
+
+With `spec.backup` (the chart's `cluster.backup`), the operator runs the
+CronJob `<cell>-backup`. Each run takes an online backup of server 0 as
+above and streams it to the bucket, with no copy on any disk:
+
+- The key is `cells/<namespace>/<UTC time>-<cell>-server-0.tar.gz`, for
+  example `cells/aerolvm-system/20261229T124054Z-aerolvm-server-0.tar.gz`.
+- Every object is encrypted with SSE-KMS under `spec.backup.kmsKeyID`.
+- The object's metadata holds `sha256`, `node`, `raft-index` and
+  `raft-term`. The upload completes only when the archive's SHA-256
+  matches the server's header. A run that fails aborts its upload.
+- The job never deletes. The bucket's lifecycle rules end old backups and
+  unfinished uploads.
+- Server 0 only: a new cell starts from server 0's backup
+  ([On Kubernetes: servers.restoreFrom](#on-kubernetes-serversrestorefrom)).
+
+The AerolCluster's `status.backup.lastSuccess` names the newest backup:
+its key, SHA-256, size and Raft index. To restore from one, copy it into a
+claim first, then give that claim to `restoreFrom`, with the SHA-256 from
+the status or the object's `sha256` metadata. `restoreFrom` checks it
+again before it writes anything.
+
 ## Severity
 
 | Severity | Criteria |
@@ -333,8 +407,8 @@ It checks the archive first, and writes nothing until every check passes:
 | `NoClusterID` | The backup has no `cluster_id=` line: take a new backup with this release. |
 | `ClusterIDMismatch` | The backup is of another cell than `--cluster-id`. |
 | `BackupTooNew` | A newer sandboxd took the backup. Restore it with that release or later. |
-| `NoNodeTLS` | `--node-tls` was given, but the backup was taken without `--with-node-tls`. |
-| `NodeTLSMismatch` | The files in `--node-tls` are not the backup's `node-tls/` files. |
+| `NoNodeTLS` | `--node-tls` was given, the backup holds no `node-tls/`, and the folder has no `ca.crt`, `node.crt` and `node.key` to check. |
+| `NodeTLSMismatch` | The files in `--node-tls` are not the backup's `node-tls/` files. Or, for a backup with no `node-tls/`, they are not this node's certificate, signed by the CA first in `ca.crt`, on the key in `node.key`. |
 
 A refusal exits with status 3, and its last line is
 `sandboxd restore: refused (<Refusal>): <why>`. The disk is left as it was.
@@ -357,9 +431,14 @@ folder.
 
 `--node-tls <dir>` is for a node whose certificate lives outside
 `/etc/sandboxd` (on Kubernetes, the node's cert Secret, mounted at
-`<dir>`). Its `ca.crt`, `node.crt` and `node.key` must be the same as the
-backup's `node-tls/` files. The restore never writes these files to disk:
-the Secret is their only place.
+`<dir>`). If the backup has `node-tls/` (taken with `--with-node-tls`),
+the folder's `ca.crt`, `node.crt` and `node.key` must be the same files.
+An online backup never has `node-tls/`: the running server does not put
+its private key in an archive. Then the folder is checked on its own. The
+first certificate in `ca.crt` must hash to `--cluster-id`. `node.crt` must
+name this node (`node:<node-id>`), be signed by that CA, and be the
+certificate of the key in `node.key`. The restore never writes these files
+to disk: the Secret is their only place.
 
 If the run stops part way (the pod or the machine died), sandboxd refuses
 to start on this disk, and says so. Run the same command again. It starts
@@ -389,7 +468,10 @@ an AerolCluster that exists, and refuses any change to it.
 
 With `spec.security.externalCA`, first make the Secret `nodeCertSecret`
 names from the backup's `node-tls/` files: `ca.crt`, `node.crt` as
-`tls.crt`, and `node.key` as `tls.key`. The operator checks it before it
+`tls.crt`, and `node.key` as `tls.key`. A scheduled backup (an online
+backup, from `cluster.backup`) has no `node-tls/`. For one of those, copy
+the old cell's `<cell>-server-0-cert` Secret, with its `ca.crt`, `tls.crt`
+and `tls.key`, while you still can. The operator checks it before it
 writes anything: the first certificate in `ca.crt` must hash to
 `clusterID`, and `tls.crt` must be server 0's certificate, signed by that
 CA, on the key in `tls.key`, an ECDSA P-256 key.

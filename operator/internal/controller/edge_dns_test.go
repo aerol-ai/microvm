@@ -975,3 +975,53 @@ func sortStrings(s []string) []string {
 	}
 	return out
 }
+
+// oksInARow counts the OK answers in a row for the inputs asked about,
+// one per lookup: reading an answer again does not count it twice, an
+// answer that is not OK starts the count again, and other inputs or a
+// dropped check start from nothing (review of #2695, P3-3).
+func TestEdgeDNSCheckerOKsInARow(t *testing.T) {
+	now := time.Date(2027, 1, 15, 8, 0, 0, 0, time.UTC)
+	d := &EdgeDNSChecker{Now: func() time.Time { return now }}
+	key := dnsJobKey{prodName, dnsJobNextChallenge}
+	ok := true
+	run := func(context.Context, edgedns.Resolver) edgedns.Result { return edgedns.Result{Known: true, OK: ok} }
+	ctx := context.Background()
+	lookup := func(inputs string) int {
+		t.Helper()
+		d.want(key, inputs, nil, run)
+		d.runDue(ctx)
+		now = now.Add(edgeDNSInterval)
+		return d.oksInARow(key, inputs)
+	}
+	d.want(key, "a", nil, run)
+	if n := d.oksInARow(key, "a"); n != 0 {
+		t.Fatalf("before any lookup: %d", n)
+	}
+	for i, tc := range []struct {
+		ok     bool
+		inputs string
+		want   int
+	}{
+		{true, "a", 1}, {true, "a", 2}, {true, "a", 3},
+		{false, "a", 0}, {true, "a", 1}, {true, "a", 2},
+		{true, "b", 1},
+	} {
+		ok = tc.ok
+		if n := lookup(tc.inputs); n != tc.want {
+			t.Fatalf("lookup %d (%s, ok %v): %d in a row, want %d", i, tc.inputs, tc.ok, n, tc.want)
+		}
+	}
+	// Read again with no lookup between: the same count.
+	d.want(key, "b", nil, run)
+	if n := d.oksInARow(key, "b"); n != 1 {
+		t.Fatalf("a second read: %d", n)
+	}
+	if n := d.oksInARow(key, "a"); n != 0 {
+		t.Fatalf("the old inputs: %d", n)
+	}
+	d.drop(key)
+	if n := d.oksInARow(key, "b"); n != 0 {
+		t.Fatalf("a dropped check: %d", n)
+	}
+}

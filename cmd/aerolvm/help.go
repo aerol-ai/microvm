@@ -614,6 +614,32 @@ fleet ticket. The operator token is refused. Exit 1 when the brake holds
 nothing to release.
 `
 
+const backupHelp = `Back up one server to a file while it runs.
+
+Usage: aerolvm backup --node <server> --output <file> [--json]
+
+The server takes a fresh Raft snapshot and writes the same archive as
+sudo sandboxd backup on the node: its database, its cluster records, its
+settings and its server key. Nothing stops, and its sandboxes keep
+running. sandboxd restore reads the file, and restore --bootstrap starts a
+new cell from it.
+
+The file is kept only when its SHA-256 matches the one the server sent.
+It is never written over an existing file. Each run takes a new backup:
+it is not retried, and a server takes one backup at a time (exit 1 with
+"try again" while another runs).
+
+Send it to the server itself: --node names it, and another node refuses
+the call and names the node it is. Needs an admin (fleet.admin). On a
+cell that takes links, only the admin token and the operator's own token
+may. Each call goes in the server's log with the caller, the size and the
+SHA-256.
+
+The file holds the server's keys, unless the cell uses wrapped key
+custody. Keep it encrypted, where only the people who may restore the
+cell can read it.
+`
+
 const unplacedHelp = `List, keep or delete the sandboxes a restore left for you to decide.
 
 Usage: aerolvm unplaced [list] [--node <name>] [--reason <reason>] [--json]

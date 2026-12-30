@@ -1,7 +1,6 @@
 package nodeops
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -154,7 +153,8 @@ type BootstrapOptions struct {
 	// NodeTLS, when set, is a folder holding the node's cert Secret as the
 	// operator mounts it (ca.crt, node.crt, node.key). The archive's
 	// node-tls/ must be the same files, so the Secret the operator writes
-	// next is this backup's.
+	// next is this backup's. An archive with no node-tls/ (every online
+	// backup) has the folder checked on its own (checkNodeTLS).
 	NodeTLS    string
 	TargetRoot string
 	// Version is this binary's: an archive from a newer one is refused.
@@ -218,7 +218,9 @@ var sha256Hex = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 //     the copy's SHA-256, 2. the copy: readable, a server's with its
 //     database, this node's, this cell's, not newer than this binary, its
 //     database and Raft log in places a restore writes (places), and its
-//     node-tls/ the given Secret's, 3. an empty target there (or this
+//     node-tls/ the given Secret's, or that Secret this node's own
+//     certificate from the cell's CA when the archive has none
+//     (checkNodeTLS), 3. an empty target there (or this
 //     command's own unfinished run, of this archive), and the folder this environment's
 //     SB_RAFT_WAL_DIR names, if any, empty too (walMove.check), and room on
 //     each disk for the files the restore writes (roomToRestore). None of
@@ -338,9 +340,9 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	// never opened (raftlogdir.Resolve opens the recorded folder, or the
 	// Raft folder's own), but it holds the cell's log, so the operator hears
 	// of it whatever the reason: another SB_RAFT_WAL_DIR, or none.
-	if before.walDir != "" && before.walDir != wal.dir {
-		now := "SB_RAFT_WAL_DIR is now " + wal.dir
-		if wal.dir == "" {
+	if before.walDir != "" && before.walDir != wal.target() {
+		now := "SB_RAFT_WAL_DIR is now " + wal.target()
+		if wal.target() == "" {
 			now = "this run leaves the log in " + filepath.Join(raftDir, raftlogdir.DefaultName)
 		}
 		fmt.Fprintf(o.Err, "WARNING: the run that did not finish copied the Raft log into %s; %s, so that copy is not used: empty %s by hand\n", before.walDir, now, before.walDir)
@@ -366,8 +368,8 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	}
 	_ = unix.Close(dir)
 	mark := o.now().UTC().Format(time.RFC3339) + "\n" + markSHAKey + sum + "\n"
-	if wal.dir != "" {
-		mark += markWALKey + wal.dir + "\n"
+	if wal.target() != "" {
+		mark += markWALKey + wal.target() + "\n"
 	}
 	if err := writeFileAtomic(marker, []byte(mark), 0o600); err != nil {
 		return res, err
@@ -380,7 +382,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	// which peers.json replaces below, so its report would mislead.
 	if _, err := Restore(ctx, RestoreOptions{Input: o.Input, archive: in, TargetRoot: root, Force: true, Host: o.Host,
 		Out: o.Out, Err: o.Err, now: o.now, liveRoot: o.liveRoot, getenv: o.getenv, noGenerationReport: true,
-		walMoved: wal.dir != "", freeSpace: o.freeSpace}); err != nil {
+		walMoved: wal.target() != "", freeSpace: o.freeSpace}); err != nil {
 		return res, err
 	}
 	if err := o.stop("restored"); err != nil {
@@ -389,7 +391,7 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 
 	// 5b. The marker stays through all of it: until the record is written,
 	// the log has no name sandboxd would open.
-	if wal.dir != "" {
+	if wal.target() != "" {
 		if err := o.moveWAL(root, raftDir, wal); err != nil {
 			return res, fmt.Errorf("move the Raft log to SB_RAFT_WAL_DIR=%s: %w; run the restore again", wal.dir, err)
 		}
@@ -537,20 +539,8 @@ func (o *BootstrapOptions) checkArchive(idx *archiveIndex, live bool) (archived,
 		}
 	}
 	if o.NodeTLS != "" {
-		if len(idx.nodeTLS) == 0 {
-			return a, refuse(RefusedNoNodeTLS, "the backup holds no node certificate (node-tls/): take it with `sandboxd backup --with-node-tls`")
-		}
-		if got := caHashPEM(idx.nodeTLS["ca.crt"]); got != o.ClusterID {
-			return a, refuse(RefusedClusterID, "the backup's node-tls/ca.crt is of cluster %q, not %s", got, o.ClusterID)
-		}
-		for _, f := range nodeTLSFiles {
-			want, err := readBounded(filepath.Join(o.NodeTLS, f), maxNodeTLSBytes)
-			if err != nil {
-				return a, refuse(RefusedNodeTLSMismatch, "the node certificate Secret has no readable %s: %v", f, err)
-			}
-			if !bytes.Equal(idx.nodeTLS[f], want) {
-				return a, refuse(RefusedNodeTLSMismatch, "the node certificate Secret's %s is not the backup's node-tls/%s: make the Secret from this backup", f, f)
-			}
+		if err := o.checkNodeTLS(idx); err != nil {
+			return a, err
 		}
 	}
 	// Where the restore writes, checked here and not in step 5: by then the

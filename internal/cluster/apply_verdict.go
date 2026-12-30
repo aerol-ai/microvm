@@ -57,6 +57,12 @@ func ApplyErrorStatus(err error) int {
 		// the agent restore it from the message, so the create path answers
 		// its own 503 and Retry-After on any node.
 		return http.StatusServiceUnavailable
+	case errors.Is(err, ErrNotCaughtUp):
+		// A leader that restarted and has not applied the log yet refuses
+		// what it must read its state for (an attestation's clamp). The
+		// sender restores it, so the caller retries after a second rather
+		// than reading it as a leader change.
+		return http.StatusServiceUnavailable
 	case errors.Is(err, ErrArtifactCatalogSuperseded):
 		// Conflict, not a server error: the state the caller asked for lost
 		// to a newer one, and re-sending the same request cannot succeed.
@@ -128,6 +134,8 @@ func ApplyErrorRetryAfterSeconds(err error) int {
 		return CapacityRetryAfterSeconds
 	case errors.Is(err, ErrCreatesPaused):
 		return CreatesPausedRetryAfterSeconds
+	case errors.Is(err, ErrNotCaughtUp):
+		return CatchUpRetryAfterSeconds
 	default:
 		return 0
 	}
@@ -223,6 +231,8 @@ func forwardApplyStatus(status int, message string) error {
 			return fmt.Errorf("%w: %s", ErrCreateBackpressure, afterSentinel(message, ErrCreateBackpressure))
 		case strings.Contains(message, ErrCreatesPaused.Error()):
 			return ErrCreatesPaused
+		case strings.Contains(message, ErrNotCaughtUp.Error()):
+			return ErrNotCaughtUp
 		}
 		return ErrNotLeader
 	}

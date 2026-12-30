@@ -15,6 +15,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
+	"github.com/aerol-ai/microvm/internal/cloudidentity"
+	"github.com/aerol-ai/microvm/internal/gatewaysigner"
 	"github.com/aerol-ai/microvm/internal/issuerbucket"
 )
 
@@ -235,4 +237,266 @@ func refusedLines(logs string) int {
 		}
 	}
 	return n
+}
+
+// TestIssuerBucketRotationWaitsForTheBucket: on a bucket issuer the rotate
+// route makes the next key sign only once this gateway has seen it in the
+// bucket's JWKS. Before then AWS STS would refuse every token it signs.
+func TestIssuerBucketRotationWaitsForTheBucket(t *testing.T) {
+	c := newIdentityCell(t)
+	gw := c.gateway("gw-1")
+	c.st.setGateways(gw)
+	gw.cfg.IdentityIssuerBucket = "issuer"
+	f := &bucketFake{objects: map[string][]byte{}, putErr: errors.New("access denied")}
+	useBucketFake(gw, f)
+	ctx := context.Background()
+	// Before its first pass the gateway holds no keys: the route refuses
+	// (503), with no word of the bucket.
+	if _, err := gw.RotateIdentityKey(ctx, ""); !errors.Is(err, ErrIdentityUnavailable) || strings.Contains(err.Error(), "issuer bucket") {
+		t.Fatalf("rotate before the first pass: %v", err)
+	}
+	gw.gatewaySigningPass(ctx)
+	gw.issuerBucketPass(ctx)
+	l, _ := c.secretIdentity()
+	oldActive, _ := l.State.IdentityKeys.Active()
+	next, ok := l.State.IdentityKeys.Pending()
+	if !ok {
+		t.Fatal("no next key")
+	}
+	c.nextKeyReady()
+	gw.gatewaySigningPass(ctx)
+
+	// S3 refused the JWKS with the next key: no rotation, 409.
+	_, err := gw.RotateIdentityKey(ctx, "")
+	if !errors.Is(err, cloudidentity.ErrNextKeyNotReady) || !strings.Contains(err.Error(), "not in the issuer bucket's JWKS") || !strings.Contains(err.Error(), next.ID) {
+		t.Fatalf("rotate before the bucket holds the next key: %v", err)
+	}
+	if l, _ := c.secretIdentity(); func() string { a, _ := l.State.IdentityKeys.Active(); return a.ID }() != oldActive.ID {
+		t.Fatal("the active key changed")
+	}
+	// A retry for a key that is no longer active answers as before.
+	if _, err := gw.RotateIdentityKey(ctx, "an-old-key"); err != nil {
+		t.Fatalf("rotate for a key that is not active: %v", err)
+	}
+
+	// No pass for longer than FreshFor: the gateway's own view is stale, so
+	// it holds no keys to check, while the rotation still reads the Secret
+	// itself. The route refuses (503), and the rotation's own check, after
+	// that read, refuses too when the route is skipped.
+	gw.gatewaySigner().UseClock(func() time.Time { return time.Now().Add(gatewaysigner.FreshFor + time.Minute) })
+	if _, err := gw.RotateIdentityKey(ctx, ""); !errors.Is(err, ErrIdentityUnavailable) {
+		t.Fatalf("rotate with a stale view: %v", err)
+	}
+	if _, _, err := gw.gatewaySigner().RotateIdentity(ctx, ""); !errors.Is(err, cloudidentity.ErrNextKeyNotReady) || !strings.Contains(err.Error(), "not in the issuer bucket's JWKS") {
+		t.Fatalf("the rotation's own check with a stale view: %v", err)
+	}
+	if l, _ := c.secretIdentity(); func() string { a, _ := l.State.IdentityKeys.Active(); return a.ID }() != oldActive.ID {
+		t.Fatal("the active key changed with a stale view")
+	}
+	gw.gatewaySigner().UseClock(nil)
+	gw.gatewaySigningPass(ctx)
+
+	// S3 takes the write: the rotation goes through.
+	f.mu.Lock()
+	f.putErr = nil
+	f.mu.Unlock()
+	gw.issuerBucketPass(ctx)
+	if !gw.issuerBucketHolds(next.ID) {
+		t.Fatalf("the gateway did not see the next key in the bucket: %s", f.object(issuerbucket.JWKSKey))
+	}
+	out, err := gw.RotateIdentityKey(ctx, "")
+	if err != nil || out.ActiveKeyID != next.ID {
+		t.Fatalf("rotate once the bucket holds the next key: %+v, %v", out, err)
+	}
+
+	// A cell with no bucket rotates by the usual rules alone.
+	gw.cfg.IdentityIssuerBucket = ""
+	c.nextKeyReady()
+	gw.gatewaySigningPass(ctx)
+	if out2, err := gw.RotateIdentityKey(ctx, ""); err != nil || out2.ActiveKeyID != out.NextKeyID {
+		t.Fatalf("rotate with no bucket: %+v, %v", out2, err)
+	}
+}
+
+// Another gateway rotates between this gateway's last pass and a
+// rotation here. The route checks this gateway's older view, whose next
+// key is in the bucket, and hands the rotation that view's active key.
+// The rotation finds that key replaced and answers with the Secret's set
+// as it is: nothing is written. A rotation with no key to find meets the
+// Secret's new next key instead, which this gateway has not seen in the
+// bucket, and its own check, after its read, refuses it.
+func TestIssuerBucketRotationAfterAnotherGatewayRotated(t *testing.T) {
+	c := newIdentityCell(t)
+	gw, other := c.gateway("gw-1"), c.gateway("gw-2")
+	c.st.setGateways(gw, other)
+	gw.cfg.IdentityIssuerBucket = "issuer"
+	useBucketFake(gw, &bucketFake{objects: map[string][]byte{}})
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	c.nextKeyReady()
+	gw.gatewaySigningPass(ctx)
+	gw.issuerBucketPass(ctx)
+	l, _ := c.secretIdentity()
+	first, _ := l.State.IdentityKeys.Active()
+	second, _ := l.State.IdentityKeys.Pending()
+	if !gw.issuerBucketHolds(second.ID) {
+		t.Fatal("the gateway did not see the next key in the bucket")
+	}
+
+	// The other gateway rotates, and its new next key's lead goes by.
+	other.gatewaySigningPass(ctx)
+	if _, err := other.RotateIdentityKey(ctx, first.ID); err != nil {
+		t.Fatalf("the other gateway's rotation: %v", err)
+	}
+	c.nextKeyReady()
+	l, _ = c.secretIdentity()
+	third, _ := l.State.IdentityKeys.Pending()
+	gen := l.State.Generation
+	keys, err := gw.gatewaySigner().IdentityKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := keys.Active(); a.ID != first.ID {
+		t.Fatalf("this gateway's view moved to active %s before its pass", a.ID)
+	}
+
+	out, err := gw.RotateIdentityKey(ctx, "")
+	if err != nil || out.ActiveKeyID != second.ID || out.NextKeyID != third.ID {
+		t.Fatalf("rotate after another gateway rotated = %+v, %v; want active %s, next %s, as they are", out, err, second.ID, third.ID)
+	}
+	if _, rotated, err := gw.gatewaySigner().RotateIdentity(ctx, ""); rotated || !errors.Is(err, cloudidentity.ErrNextKeyNotReady) || !strings.Contains(err.Error(), third.ID) {
+		t.Fatalf("a rotation with no key to find: %v, %v; want %s refused", rotated, err, third.ID)
+	}
+	if l, _ := c.secretIdentity(); l.State.Generation != gen {
+		t.Fatalf("the Secret moved from generation %d to %d", gen, l.State.Generation)
+	}
+}
+
+// S3 held the next key, then someone put another JWKS there, and the
+// gateway's write back failed. What S3 holds is unknown then, so the
+// gateway keeps no key ids it saw before, and the rotation refuses until
+// a write lands.
+func TestIssuerBucketRotationAfterAFailedWrite(t *testing.T) {
+	c := newIdentityCell(t)
+	gw := c.gateway("gw-1")
+	c.st.setGateways(gw)
+	gw.cfg.IdentityIssuerBucket = "issuer"
+	f := &bucketFake{objects: map[string][]byte{}}
+	useBucketFake(gw, f)
+	now := time.Now()
+	gw.serverSigning.now = func() time.Time { return now }
+	ctx := context.Background()
+	gw.gatewaySigningPass(ctx)
+	c.nextKeyReady()
+	gw.gatewaySigningPass(ctx)
+	gw.issuerBucketPass(ctx)
+	l, _ := c.secretIdentity()
+	active, _ := l.State.IdentityKeys.Active()
+	next, _ := l.State.IdentityKeys.Pending()
+	if !gw.issuerBucketHolds(next.ID) {
+		t.Fatal("the gateway did not see the next key in the bucket")
+	}
+
+	// At the next check the gateway reads the other JWKS, and its write
+	// back fails.
+	f.mu.Lock()
+	f.objects[issuerbucket.JWKSKey] = []byte(`{"keys":[]}`)
+	f.putErr = errors.New("access denied")
+	f.mu.Unlock()
+	now = now.Add(issuerbucket.CheckEvery)
+	gw.issuerBucketPass(ctx)
+	if gw.issuerBucketHolds(next.ID) {
+		t.Fatal("after a failed write the gateway still says the bucket holds the next key")
+	}
+	if _, err := gw.RotateIdentityKey(ctx, ""); !errors.Is(err, cloudidentity.ErrNextKeyNotReady) || !strings.Contains(err.Error(), next.ID) {
+		t.Fatalf("rotate after a failed write: %v", err)
+	}
+	if l, _ := c.secretIdentity(); func() string { a, _ := l.State.IdentityKeys.Active(); return a.ID }() != active.ID {
+		t.Fatal("the active key changed after a failed write")
+	}
+
+	// The write lands: the rotation goes through.
+	f.mu.Lock()
+	f.putErr = nil
+	f.mu.Unlock()
+	gw.issuerBucketPass(ctx)
+	if out, err := gw.RotateIdentityKey(ctx, ""); err != nil || out.ActiveKeyID != next.ID {
+		t.Fatalf("rotate once the write landed: %+v, %v", out, err)
+	}
+}
+
+// blockingBucket is an S3 that records the time left on each call's
+// context. With block set, a read waits until its context ends.
+type blockingBucket struct {
+	mu    sync.Mutex
+	block bool
+	left  []time.Duration
+}
+
+func (f *blockingBucket) GetObject(ctx context.Context, _ *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	f.mu.Lock()
+	dl, ok := ctx.Deadline()
+	if !ok {
+		f.left = append(f.left, -1)
+	} else {
+		f.left = append(f.left, time.Until(dl))
+	}
+	block := f.block
+	f.mu.Unlock()
+	if block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return nil, &types.NoSuchKey{}
+}
+
+func (f *blockingBucket) PutObject(ctx context.Context, _ *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	return &s3.PutObjectOutput{}, ctx.Err()
+}
+
+// TestIssuerBucketPassIsBounded: every S3 call of a pass runs under the
+// pass's 20 s bound, and a pass whose reads never answer returns at that
+// bound with the error, so the next signing pass is never held up.
+func TestIssuerBucketPassIsBounded(t *testing.T) {
+	setup := func(f *blockingBucket) *Service {
+		c := newIdentityCell(t)
+		gw := c.gateway("gw-1")
+		c.st.setGateways(gw)
+		gw.cfg.IdentityIssuerBucket = "issuer"
+		gw.gatewaySigning.bucket.newAPI = func(context.Context) (issuerbucket.API, error) { return f, nil }
+		gw.gatewaySigningPass(context.Background())
+		return gw
+	}
+
+	f := &blockingBucket{}
+	gw := setup(f)
+	gw.issuerBucketPass(context.Background())
+	if len(f.left) != 2 {
+		t.Fatalf("%d reads, want both documents'", len(f.left))
+	}
+	for _, left := range f.left {
+		if left <= issuerBucketTimeout-5*time.Second || left > issuerBucketTimeout {
+			t.Fatalf("a read had %s left, want just under %s", left, issuerBucketTimeout)
+		}
+	}
+	if issuerBucketTimeout != 20*time.Second {
+		t.Fatalf("issuerBucketTimeout is %s, want 20 s", issuerBucketTimeout)
+	}
+
+	f = &blockingBucket{block: true}
+	gw = setup(f)
+	gw.gatewaySigning.bucket.timeout = 50 * time.Millisecond
+	done := make(chan struct{})
+	go func() {
+		gw.issuerBucketPass(context.Background())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a pass whose reads never answer did not return at its bound")
+	}
+	if !strings.Contains(gw.gatewaySigning.bucket.lastErr, context.DeadlineExceeded.Error()) {
+		t.Fatalf("the pass's error is %q, want the bound's", gw.gatewaySigning.bucket.lastErr)
+	}
 }

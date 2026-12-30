@@ -76,6 +76,8 @@ var k8sAlerts = map[string]string{
 	"AerolVMSubCAExpiresSoon":                "warning",
 	"AerolVMEnrollmentCredentialRenewalLate": "warning",
 	"AerolVMEnrollmentCredentialExpiring":    "critical",
+	"AerolVMBackupFailing":                   "warning",
+	"AerolVMBackupStale":                     "critical",
 }
 
 // chartSetupAlerts are the alerts the chart carries as copies of
@@ -131,6 +133,11 @@ var chartSetupAlerts = map[string]bool{
 	"SandboxdActionLogExportRewound":        true,
 	"SandboxdActionLogExportStalled":        true,
 	"SandboxdActionLogExportCursorLost":     true,
+	"SandboxdActionLogCommandUnlogged":      true,
+	"SandboxdActionLogCommandUnverified":    true,
+	"SandboxdActionLogCommandCheckStuck":    true,
+	"SandboxdActionLogCommandNotRecorded":   true,
+	"SandboxdActionLogIndexRestarted":       true,
 	"SandboxdNodeSelfCallObserved":          true,
 	"SandboxdNodeSelfCallsObserveOn":        true,
 	"SandboxdNodeUnlistedCallSent":          true,
@@ -161,6 +168,10 @@ var operatorMetrics = []string{
 	"aerolvm_enrollment_credential_created_seconds",
 	"aerolvm_operator_rollout_retries",
 	"aerolvm_operator_cell_limits_generation",
+	"aerolvm_operator_backup_last_success_timestamp_seconds",
+	"aerolvm_operator_backup_since_timestamp_seconds",
+	"aerolvm_operator_backup_last_run_failed",
+	"aerolvm_operator_backup_not_supported",
 }
 
 // operatorHistograms are operator histograms: their _bucket, _count and

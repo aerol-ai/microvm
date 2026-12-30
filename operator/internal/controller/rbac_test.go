@@ -13,18 +13,26 @@ import (
 	"testing"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 )
 
 // clusterScoped are the resources the operator reads that live outside any
 // namespace: the chart must grant them in its ClusterRole. A new one in a
 // +kubebuilder:rbac marker goes here too.
-var clusterScoped = []string{"nodes", "nodeclaims", "servicecidrs", "tokenreviews", "customresourcedefinitions"}
+var clusterScoped = []string{"nodes", "nodeclaims", "servicecidrs", "tokenreviews", "customresourcedefinitions", "namespaces"}
 
-// workerOnly are rights the operator uses only in the worker namespace:
-// the data ring rewrap Job runs there and nowhere else (#1966 review
-// R3-P3-7).
-var workerOnly = []string{"jobs"}
+// sharedOnly are rights only a shared operator uses: it reads which
+// namespaces are trial cells' (shared_cells.go). An operator of one cell
+// never reads a Namespace, and the chart grants it none.
+var sharedOnly = []string{"namespaces"}
+
+// workerOnly are rights the operator uses only in the worker namespace,
+// by group/resource: the data ring rewrap Job is made there and nowhere
+// else (#1966 review R3-P3-7). The backup schedule's Jobs are in the
+// release namespace, but the CronJob makes them: there the operator only
+// reads them (backup.go).
+var workerOnly = map[string][]string{"batch/jobs": {"create", "delete"}}
 
 // workerRights are all the rights the operator has in the worker namespace
 // (#2463), by group/resource: what it makes there (worker pods, their
@@ -100,6 +108,203 @@ func TestChartGrantsGeneratedRBAC(t *testing.T) {
 	}
 }
 
+// sharedNone are rights a shared operator never uses: it runs control-only
+// trial cells only, so no remote cell (the rewrap Job, the sub-CA's
+// CertificateRequests), no pod mode (the sandbox policies), no external CA
+// (Certificates, Issuers), no enterprise mode (port-forward), no
+// workers, whose machines alone it would retire (Karpenter NodeClaims),
+// and no backup schedule (CronJobs; syncBackup reads none for it).
+var sharedNone = []string{"jobs", "cronjobs", "networkpolicies", "certificaterequests", "certificates", "certificates/status", "issuers", "pods/portforward", "nodeclaims"}
+
+// trialOnly are rights a shared operator holds only in trial namespaces
+// (#2670 review, r3): through the chart's trial Secrets ClusterRole, which
+// no ClusterRoleBinding names and a RoleBinding in each trial namespace
+// binds. A ClusterRole would let a taken-over operator read every Secret
+// in the Kubernetes cluster.
+var trialOnly = []string{"secrets"}
+
+// A shared operator (cluster.operator.scope: cluster; #1900, Phase 6 item
+// 6) works in every trial cell's namespace, and those come and go: the
+// chart grants it each right its markers ask for in a ClusterRole, but
+// sharedNone, and its leader lease in its own namespace only. CI renders
+// it (AEROLVM_CHART_OPERATOR_SHARED); without it the test skips.
+func TestChartGrantsSharedOperator(t *testing.T) {
+	path := os.Getenv("AEROLVM_CHART_OPERATOR_SHARED")
+	if path == "" {
+		t.Skip("AEROLVM_CHART_OPERATOR_SHARED not set: no rendered chart to check")
+	}
+	for _, p := range sharedGrantProblems(readRBAC(t, path), readRBAC(t, "../../config/rbac/role.yaml")) {
+		t.Error(p)
+	}
+}
+
+func sharedGrantProblems(chart, gen rbacDocs) []string {
+	const ownNS = "aerolvm-system"
+	var out []string
+	for _, g := range gen.clusterRoles {
+		for _, rule := range g.Rules {
+			eachRight(rule, func(group, res, verb string) {
+				switch {
+				case slices.Contains(sharedNone, res):
+					if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[ownNS], group, res, verb) || grantsAny(chart.unbound, group, res, verb) {
+						out = append(out, fmt.Sprintf("the chart grants a shared operator %s %s/%s, which it never uses", verb, group, res))
+					}
+				case slices.Contains(trialOnly, res):
+					if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[ownNS], group, res, verb) {
+						out = append(out, fmt.Sprintf("the chart grants a shared operator %s %s/%s outside the trial namespaces", verb, group, res))
+					}
+					if !grants(chart.unbound, group, res, verb, nil) {
+						out = append(out, fmt.Sprintf("the trial Secrets ClusterRole lacks %s %s/%s", verb, group, res))
+					}
+				case slices.Contains(clusterScoped, strings.Split(res, "/")[0]):
+					if !grants(chart.clusterRoles, group, res, verb, rule.ResourceNames) {
+						out = append(out, fmt.Sprintf("the chart's ClusterRole lacks %s %s/%s %v", verb, group, res, rule.ResourceNames))
+					}
+				case !grants(chart.clusterRoles, group, res, verb, nil):
+					out = append(out, fmt.Sprintf("a shared operator lacks %s %s/%s in every namespace", verb, group, res))
+				}
+			})
+		}
+	}
+	for ns, roles := range gen.roles {
+		for _, r := range roles {
+			for _, rule := range r.Rules {
+				eachRight(rule, func(group, res, verb string) {
+					if !grants(chart.roles[ns], group, res, verb, rule.ResourceNames) {
+						out = append(out, fmt.Sprintf("the chart lacks %s %s/%s %v in %s", verb, group, res, rule.ResourceNames, ns))
+					}
+				})
+			}
+		}
+	}
+	// Its leader lease: in its own namespace, and only there.
+	for _, verb := range []string{"get", "create", "update"} {
+		if !grants(chart.roles[ownNS], "coordination.k8s.io", "leases", verb, nil) {
+			out = append(out, "a shared operator lacks "+verb+" on leases in its own namespace")
+		}
+	}
+	if grantsAny(chart.clusterRoles, "coordination.k8s.io", "leases", "update") {
+		out = append(out, "the chart lets a shared operator update leases in every namespace")
+	}
+	for ns := range chart.roles {
+		if ns != ownNS && ns != "default" {
+			out = append(out, "a shared operator has a Role in "+ns+": it has no worker or sandbox namespace")
+		}
+	}
+	// The trial Secrets ClusterRole holds Secrets and nothing else: each
+	// trial namespace's RoleBinding gives the shared operator all of it.
+	for _, r := range chart.unbound {
+		for _, rule := range r.Rules {
+			eachRight(rule, func(group, res, verb string) {
+				if !slices.Contains(trialOnly, res) {
+					out = append(out, fmt.Sprintf("%s, bound in each trial namespace, grants %s %s/%s", r.Name, verb, group, res))
+				}
+			})
+		}
+	}
+	if len(chart.unbound) != 1 {
+		out = append(out, fmt.Sprintf("the chart has %d ClusterRoles no ClusterRoleBinding names, want the trial Secrets one alone", len(chart.unbound)))
+	}
+	// Nothing in its ClusterRoles that no marker asks for.
+	for _, r := range append(slices.Clone(chart.clusterRoles), chart.unbound...) {
+		for _, rule := range r.Rules {
+			eachRight(rule, func(group, res, verb string) {
+				if !grantsAny(gen.clusterRoles, group, res, verb) {
+					out = append(out, fmt.Sprintf("%s grants %s %s/%s, which no +kubebuilder:rbac marker asks for", r.Name, verb, group, res))
+				}
+			})
+		}
+	}
+	return append(out, crdRuleProblems(chart)...)
+}
+
+// The shared check itself, on rights the chart must never give.
+func TestSharedGrantProblems(t *testing.T) {
+	gen := readRBAC(t, "../../config/rbac/role.yaml")
+	cells := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"pods", "secrets", "services", "persistentvolumeclaims"},
+		Verbs: []string{"get", "list", "watch", "create", "update", "patch", "delete"}}
+	base := func() rbacDocs {
+		var own []rbacv1.PolicyRule
+		for _, g := range gen.clusterRoles {
+			for _, rule := range g.Rules {
+				keep := rbacv1.PolicyRule{APIGroups: rule.APIGroups, ResourceNames: rule.ResourceNames, Verbs: rule.Verbs}
+				for _, res := range rule.Resources {
+					if !slices.Contains(sharedNone, res) && !slices.Contains(trialOnly, res) {
+						keep.Resources = append(keep.Resources, res)
+					}
+				}
+				if len(keep.Resources) > 0 {
+					own = append(own, keep)
+				}
+			}
+		}
+		lease := rbacv1.PolicyRule{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"get", "create", "update"}}
+		secrets := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get", "list", "watch", "create", "update", "patch", "delete"}}
+		return rbacDocs{clusterRoles: []rbacv1.ClusterRole{{Rules: own}},
+			roles:   map[string][]rbacv1.ClusterRole{"aerolvm-system": {{Rules: []rbacv1.PolicyRule{lease}}}, "default": gen.roles["default"]},
+			unbound: []rbacv1.ClusterRole{{ObjectMeta: metav1.ObjectMeta{Name: "t-operator-trial-secrets"}, Rules: []rbacv1.PolicyRule{secrets}}}}
+	}
+	if got := sharedGrantProblems(base(), gen); len(got) != 0 {
+		t.Fatalf("the rights a shared operator needs: %v", got)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*rbacDocs)
+	}{
+		{"a right for cells it never runs", func(d *rbacDocs) {
+			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{"batch"}, Resources: []string{"jobs"}, Verbs: []string{"create"}})
+		}},
+		{"pods in one namespace only", func(d *rbacDocs) {
+			d.clusterRoles[0].Rules = slices.DeleteFunc(d.clusterRoles[0].Rules, func(r rbacv1.PolicyRule) bool { return slices.Contains(r.Resources, "pods") })
+			d.roles["aerolvm-system"] = append(d.roles["aerolvm-system"], rbacv1.ClusterRole{Rules: []rbacv1.PolicyRule{cells}})
+		}},
+		{"no lease", func(d *rbacDocs) { d.roles["aerolvm-system"] = nil }},
+		{"leases everywhere", func(d *rbacDocs) {
+			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: []string{"update"}})
+		}},
+		{"a worker namespace", func(d *rbacDocs) {
+			d.roles["aerolvm-workers"] = []rbacv1.ClusterRole{{Rules: []rbacv1.PolicyRule{cells}}}
+		}},
+		{"a right no marker asks for", func(d *rbacDocs) {
+			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"serviceaccounts"}, Verbs: []string{"create"}})
+		}},
+		// #2670 review, P3-1: it has no workers, whose machines alone it
+		// would retire.
+		{"NodeClaims", func(d *rbacDocs) {
+			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{"karpenter.sh"}, Resources: []string{"nodeclaims"}, Verbs: []string{"delete"}})
+		}},
+		// AerolClusters only change; a shared operator makes and deletes none.
+		{"AerolClusters made or deleted", func(d *rbacDocs) {
+			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{"aerolvm.io"}, Resources: []string{"aerolclusters"}, Verbs: []string{"delete"}})
+		}},
+		// #2670 review, r3: Secrets only where a trial's RoleBinding gives
+		// them, and that role holds nothing else.
+		{"Secrets in every namespace", func(d *rbacDocs) {
+			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}})
+		}},
+		{"Secrets in its own namespace", func(d *rbacDocs) {
+			d.roles["aerolvm-system"] = append(d.roles["aerolvm-system"], rbacv1.ClusterRole{Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"list"}}}})
+		}},
+		{"no trial Secrets role", func(d *rbacDocs) { d.unbound = nil }},
+		{"a Secret verb short", func(d *rbacDocs) { d.unbound[0].Rules[0].Verbs = []string{"get", "list", "watch"} }},
+		{"pods in the trial Secrets role", func(d *rbacDocs) {
+			d.unbound[0].Rules = append(d.unbound[0].Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"create"}})
+		}},
+		{"two unbound roles", func(d *rbacDocs) { d.unbound = append(d.unbound, d.unbound[0]) }},
+		{"no namespace reads", func(d *rbacDocs) {
+			for i := range d.clusterRoles[0].Rules {
+				d.clusterRoles[0].Rules[i].Resources = slices.DeleteFunc(slices.Clone(d.clusterRoles[0].Rules[i].Resources), func(r string) bool { return r == "namespaces" })
+			}
+		}},
+	} {
+		d := base()
+		tc.edit(&d)
+		if got := sharedGrantProblems(d, gen); len(got) == 0 {
+			t.Errorf("%s: no problem found", tc.name)
+		}
+	}
+}
+
 func checkChartGrants(t *testing.T, path string, podMode bool) {
 	chart := readRBAC(t, path)
 	gen := readRBAC(t, "../../config/rbac/role.yaml")
@@ -116,6 +321,12 @@ func checkChartGrants(t *testing.T, path string, podMode bool) {
 	for _, g := range gen.clusterRoles {
 		for _, rule := range g.Rules {
 			eachRight(rule, func(group, res, verb string) {
+				if slices.Contains(sharedOnly, res) {
+					if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[releaseNS], group, res, verb) || grantsAny(chart.roles[workerNS], group, res, verb) {
+						t.Errorf("the chart grants %s %s/%s to an operator of one cell; only a shared operator reads it", verb, group, res)
+					}
+					return
+				}
 				if slices.Contains(sandboxOnly, res) {
 					if grants(chart.clusterRoles, group, res, verb, nil) || grants(chart.roles[releaseNS], group, res, verb, nil) ||
 						grants(chart.roles[workerNS], group, res, verb, nil) {
@@ -139,7 +350,7 @@ func checkChartGrants(t *testing.T, path string, podMode bool) {
 						}
 						continue
 					}
-					if ns == releaseNS && slices.Contains(workerOnly, res) {
+					if ns == releaseNS && slices.Contains(workerOnly[group+"/"+res], verb) {
 						if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[ns], group, res, verb) {
 							t.Errorf("the chart grants %s %s/%s in %s; the operator needs it only in the worker namespace", verb, group, res, ns)
 						}
@@ -266,6 +477,10 @@ func TestCheckCRDRuleRefusesWiderRules(t *testing.T) {
 type rbacDocs struct {
 	clusterRoles []rbacv1.ClusterRole
 	roles        map[string][]rbacv1.ClusterRole // by namespace; a Role's rules
+	// unbound are the ClusterRoles of a chart render that no
+	// ClusterRoleBinding names: rights a RoleBinding gives in one
+	// namespace. Empty for the markers' role.yaml, which has no bindings.
+	unbound []rbacv1.ClusterRole
 }
 
 func readRBAC(t *testing.T, path string) rbacDocs {
@@ -275,6 +490,7 @@ func readRBAC(t *testing.T, path string) rbacDocs {
 		t.Fatal(err)
 	}
 	out := rbacDocs{roles: map[string][]rbacv1.ClusterRole{}}
+	var bound []string
 	for _, doc := range strings.Split("\n"+string(raw), "\n---") {
 		var head struct {
 			Kind     string `json:"kind"`
@@ -287,6 +503,13 @@ func readRBAC(t *testing.T, path string) rbacDocs {
 		}
 		var r rbacv1.ClusterRole
 		switch head.Kind {
+		case "ClusterRoleBinding":
+			var b rbacv1.ClusterRoleBinding
+			if err := yaml.Unmarshal([]byte(doc), &b); err != nil {
+				t.Fatalf("%s: %v", path, err)
+			}
+			bound = append(bound, b.RoleRef.Name)
+			continue
 		case "ClusterRole", "Role":
 			if err := yaml.Unmarshal([]byte(doc), &r); err != nil {
 				t.Fatalf("%s: %v", path, err)
@@ -298,6 +521,18 @@ func readRBAC(t *testing.T, path string) rbacDocs {
 			out.clusterRoles = append(out.clusterRoles, r)
 		} else {
 			out.roles[head.Metadata.Namespace] = append(out.roles[head.Metadata.Namespace], r)
+		}
+	}
+	if len(bound) == 0 {
+		return out
+	}
+	all := out.clusterRoles
+	out.clusterRoles = nil
+	for _, r := range all {
+		if slices.Contains(bound, r.Name) {
+			out.clusterRoles = append(out.clusterRoles, r)
+		} else {
+			out.unbound = append(out.unbound, r)
 		}
 	}
 	return out

@@ -217,7 +217,7 @@ groups:
           component: operator
         annotations:
           summary: "No operator runs AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} ({{ $labels.reason }})"
-          description: "The shared trial operator refuses this cell ({{ $labels.reason }}) and the cell was not handed to an operator of its own (annotation aerolvm.io/operator=namespaced). Nothing makes its pods again, upgrades it or renews its certificates. NotATrial: the cell lost trial without the hand-off; set the annotation and install its own operator. OtherNamespace: its gatewayRef names another namespace; name its own."
+          description: "The shared trial operator refuses this cell ({{ $labels.reason }}) and the cell was not handed to an operator of its own (annotation aerolvm.io/operator=namespaced). Nothing makes its pods again, upgrades it or renews its certificates. NotATrial: the cell lost trial without the hand-off; set the annotation and install its own operator. OtherNamespace: its gatewayRef names another namespace; name its own. NotATrialNamespace: its namespace lacks aerolvm.io/trial-cell=true; label it if the cell is a live trial. NoSecretAccess: no RoleBinding in its namespace gives the operator the trial Secrets ClusterRole; add it."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellhasnooperator"
 
       # A trial's caps change live: the operator writes them into the cell's
@@ -653,6 +653,40 @@ groups:
           summary: "{{ $labels.aerolcluster }}'s enrollment credential ends within 7 days"
           description: "The enrollment credential the operator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} calls the control cell with ends in {{ $value | humanizeDuration }} (a negative time has ended, or the cell refused it). Then the operator can no longer reach the control cell: no upgrades, no certificate renewals and no new nodes, and every reconcile fails. The AerolCluster's EnrollmentCredential condition says why it was not renewed."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialexpiring"
+
+  # Scheduled backups (cluster.backup, gap row R5). The operator reads
+  # each finished run of the cell's backup CronJob into these.
+  - name: aerolvm.kubernetes.backup
+    rules:
+      # The newest run stored nothing, and no run has stored one since:
+      # for 30 minutes, which is two runs of a paid cell's 15-minute
+      # schedule, or one of a trial's hourly one. Not for servers with no
+      # backup route yet (aerolvm_operator_backup_not_supported): that is
+      # an upgrade to finish, and AerolVMBackupStale still pages for it.
+      - alert: AerolVMBackupFailing
+        expr: max by (namespace, aerolcluster_namespace, aerolcluster) (aerolvm_operator_backup_last_run_failed) == 1
+        for: 30m
+        labels:
+          severity: warning
+          component: backup
+        annotations:
+          summary: "{{ $labels.aerolcluster }}'s scheduled backups are failing"
+          description: "The newest finished run of the backup CronJob of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} stored nothing, and no run has stored a backup in the 30 minutes since. status.backup.lastFailure and the BackupFailed event say why. A failed run aborts its upload, so the bucket holds no part of it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupfailing"
+      # No backup stored for 2 hours: counted from the newest one, or from
+      # when the schedule began or was held, until the first. That is two
+      # missed runs of a trial's hourly schedule, eight of a paid cell's.
+      # It fires for a schedule that never runs too (a hold, a suspend).
+      - alert: AerolVMBackupStale
+        expr: time() - max by (namespace, aerolcluster_namespace, aerolcluster) (aerolvm_operator_backup_last_success_timestamp_seconds or aerolvm_operator_backup_since_timestamp_seconds) > 7200
+        for: 5m
+        labels:
+          severity: critical
+          component: backup
+        annotations:
+          summary: "{{ $labels.aerolcluster }} has no backup from the last 2 hours"
+          description: "AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} asks for scheduled backups (spec.backup), and none was stored in the last {{ $value | humanizeDuration }}. A restore now would lose every record made since. The BackupStored condition says why: Failed (status.backup.lastFailure), BackupNotSupported (servers on a release without online backup: upgrade them), Held (the schedule cannot run), NameTaken, or NoRunYet."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupstale"
 
   # Per-team usage (C20).
   - name: aerolvm.kubernetes.usage
@@ -1523,6 +1557,73 @@ groups:
           summary: "a gateway has not copied Aerol's action log for 20 minutes"
           description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) runs the action-log exporter but has not finished a pass for 20 minutes, while its link to the cell is up. Its pull, a write to the audit export, its cursor file or its confirm keeps failing: its log line 'action-log export: pass failed' says which. Or it holds its confirm after a chain break (SandboxdActionLogChainBreak): a held gateway never finishes a pass until a person releases it. Other gateways may still export; SandboxdActionLogOutboxFilling fires when none does."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-stalled-sandboxdactionlogexportstalled"
+      - alert: SandboxdActionLogCommandUnlogged
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_commands_unlogged_total[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_commands_unlogged_total > 0 unless max_over_time(aerolvm_action_log_commands_unlogged_total[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: critical
+          component: action-log
+        annotations:
+          summary: "the cell ran a command on a customer node that Aerol's action log does not show"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) ran a command from the cell (an evacuate's move, an upgrade step or pre-step, or a restore-hold keep or delete) whose admin call is in no action-log event of a call that makes that command. The node's log line 'its action log does not show' names the route, the path, the call id, the time and why. Treat it as a security incident until you know why: the cell did something it did not log."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unlogged-sandboxdactionlogcommandunlogged"
+      - alert: SandboxdActionLogCommandUnverified
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_commands_unverified_total[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_commands_unverified_total > 0 unless max_over_time(aerolvm_action_log_commands_unverified_total[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: warning
+          component: action-log
+        annotations:
+          summary: "a command the cell ran on a customer node could not be checked against Aerol's action log"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) ran a command from the cell that nothing could check against the action log: no gateway's index reached back to the command's call, no gateway answered for 30 days, or the cell's servers did not all send calls yet. The node's log line 'nothing can check a command' names the route, the path, the call id and the time."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-unverified-sandboxdactionlogcommandunverified"
+      - alert: SandboxdActionLogCommandCheckStuck
+        expr: |
+          max by (aerolvm_cluster, instance) (aerolvm_action_log_commands_oldest_pending_seconds) > 7200
+        for: 10m
+        labels:
+          severity: warning
+          component: action-log
+        annotations:
+          summary: "a customer node has not checked a command from the cell for 2 hours"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) has a command from the cell that it has not checked against the action log for 2 hours (aerolvm_action_log_commands_oldest_pending_seconds). The gateways have not answered for it: none runs an audit export, none is caught up with the cell, or the node cannot reach one. After 30 days it counts as unverified."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-check-stuck-sandboxdactionlogcommandcheckstuck"
+      - alert: SandboxdActionLogCommandNotRecorded
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_command_record_failures_total[10m])) > 0
+          or
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_command_records_dropped_total[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_command_record_failures_total > 0 unless max_over_time(aerolvm_action_log_command_record_failures_total[10m] offset 10m))
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_command_records_dropped_total > 0 unless max_over_time(aerolvm_action_log_command_records_dropped_total[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: warning
+          component: action-log
+        annotations:
+          summary: "a customer node ran a command from the cell that it could not record for the check"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) ran a command from the cell but could not write its record, so the command is never checked against the action log. Its store failed (aerolvm_action_log_command_record_failures_total), or it already holds 100,000 records (aerolvm_action_log_command_records_dropped_total). The node's log line 'the cell's command is not recorded' says which."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#command-not-recorded-sandboxdactionlogcommandnotrecorded"
+      - alert: SandboxdActionLogIndexRestarted
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_index_jump_restarts_total[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_index_jump_restarts_total > 0 unless max_over_time(aerolvm_action_log_index_jump_restarts_total[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: warning
+          component: action-log
+        annotations:
+          summary: "a gateway's index of action-log calls has a hole"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}): another gateway confirmed events this one never pulled, and this one could not read them back from the audit export, so its index of calls started again. Commands whose calls were in those events are checked by the other gateways only. The gateway's log line 'the index starts again' says why."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#index-restarted-sandboxdactionlogindexrestarted"
       - alert: SandboxdActionLogExportCursorLost
         expr: |
           sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}[10m])) > 0

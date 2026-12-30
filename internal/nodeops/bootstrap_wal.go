@@ -26,10 +26,21 @@ import (
 
 // walMove is where the bootstrap moves the log: dir, the folder
 // SB_RAFT_WAL_DIR names, cleaned as sandboxd cleans it; files, the log's
-// files as the archive lists them.
+// files as the archive lists them. checkOnly: the backup holds no log (an
+// online backup's raft/ is a snapshot), so nothing moves, but sandboxd
+// starts its new log in dir, which is checked as for a move.
 type walMove struct {
-	dir   string
-	files []string
+	dir       string
+	files     []string
+	checkOnly bool
+}
+
+// target is the folder the bootstrap moves the log into, or "".
+func (w walMove) target() string {
+	if w.checkOnly {
+		return ""
+	}
+	return w.dir
 }
 
 // walAside is the restored log folder's name once its files are copied:
@@ -42,12 +53,14 @@ const walAside = raftlogdir.DefaultName + ".moving"
 func walTmp(name string) string { return "." + name + ".bootstrap-tmp" }
 
 // walTarget is step 3's view of SB_RAFT_WAL_DIR: none set, not this node
-// (another target root), no log in the backup, or the default place, and
-// nothing moves. Its value must be a place sandboxd would open and the
-// restore never writes.
+// (another target root), or the default place, and nothing moves. Its value
+// must be a place sandboxd would open and the restore never writes. With
+// no log in the backup nothing moves either, but the folder is checked:
+// sandboxd opens it for its new log, and an old log left there would be
+// read under the restored snapshot.
 func (o *BootstrapOptions) walTarget(idx *archiveIndex, a archived, live bool) (walMove, error) {
 	v := strings.TrimSpace(o.getenv("SB_RAFT_WAL_DIR"))
-	if !live || v == "" || !idx.hasTree(archiveRaft+"/"+raftlogdir.DefaultName) {
+	if !live || v == "" {
 		return walMove{}, nil
 	}
 	if !filepath.IsAbs(v) {
@@ -62,6 +75,9 @@ func (o *BootstrapOptions) walTarget(idx *archiveIndex, a archived, live bool) (
 	lib := "/" + archiveLib
 	if inside(dir, lib) || inside(lib, dir) {
 		return walMove{}, refuse(RefusedWALDirUnusable, "SB_RAFT_WAL_DIR=%s is in %s or holds it: the log's own volume is a folder outside it (a server pod's is mounted at /var/lib/aerolvm-raft-log)", dir, lib)
+	}
+	if !idx.hasTree(archiveRaft + "/" + raftlogdir.DefaultName) {
+		return walMove{dir: dir, checkOnly: true}, nil
 	}
 	files, err := idx.walFiles()
 	if err != nil {

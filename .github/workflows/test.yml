@@ -1561,6 +1561,11 @@ jobs:
             --set audit.export.backend=s3 --set audit.export.s3.bucket=audit \
             --set edge.enabled=false --set install.mode=pod --set podMode.networkPolicyEnforced=true \
             --show-only templates/operator.yaml > "$RUNNER_TEMP/chart-operator-podmode.yaml"
+          # One shared operator for all trial cells (scope cluster): its
+          # rights over the cells are cluster-wide.
+          helm template t charts/aerolvm --namespace aerolvm-system \
+            --set mode=cluster --set cluster.operator.scope=cluster \
+            --show-only templates/operator.yaml > "$RUNNER_TEMP/chart-operator-shared.yaml"
           helm template t charts/aerolvm --namespace aerolvm-system \
             --set mode=cluster --set 'cluster.zones={z-a,z-b,z-c}' \
             --set 'cluster.workerPools[0].name=general' \
@@ -1640,6 +1645,7 @@ jobs:
           AEROLVM_POD_TEMPLATES_PODMODE: ${{ runner.temp }}/pod-templates-podmode.yaml
           AEROLVM_CHART_OPERATOR: ${{ runner.temp }}/chart-operator.yaml
           AEROLVM_CHART_OPERATOR_PODMODE: ${{ runner.temp }}/chart-operator-podmode.yaml
+          AEROLVM_CHART_OPERATOR_SHARED: ${{ runner.temp }}/chart-operator-shared.yaml
           AEROLVM_CHART_CRD_UPGRADE: ${{ runner.temp }}/chart-crd-upgrade.yaml
           AEROLVM_CHART_CLUSTER_REMOTE: ${{ runner.temp }}/chart-cluster-remote.yaml
           AEROLVM_CHART_CLUSTER_REMOTE_TOKEN: ${{ runner.temp }}/chart-cluster-remote-token.yaml

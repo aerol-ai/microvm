@@ -43,6 +43,20 @@ The file holds the admin token and the key that opens stored secrets, unless you
 
 Back up every day, and before every upgrade. Keep copies on another machine. A backup on a dead machine does not help you.
 
+### Back up a server without stopping it
+
+A server can also back itself up while it runs. Run this from any machine where the `aerolvm` CLI is signed in as an admin:
+
+```bash title="From your machine"
+aerolvm backup --node server-0 --output aerolvm-server-0-$(date +%F).tar.gz
+```
+
+The server takes a fresh snapshot of its cluster records and copies them with its database, its settings and its key. Nothing stops. The file is the same kind as `sudo sandboxd backup` writes, and `sandboxd restore` reads it. The snapshot is a clean copy, so there is no `--stop`.
+
+Send the command to that server's own address. The CLI keeps the file only when its SHA-256 matches the one the server sent. Each backup goes in the server's log with who asked, the size and the SHA-256.
+
+A server in privilege mode `split` cannot read its own settings folder, so it refuses. Use `sudo sandboxd backup --stop` on that node.
+
 ## Put a node back from a backup
 
 Use a restore in three cases only:

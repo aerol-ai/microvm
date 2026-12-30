@@ -30,6 +30,8 @@ var opaqueValueKeys = map[string]bool{
 	"resources": true, "nodeSelector": true, "tolerations": true, "affinity": true,
 	"annotations": true, "labels": true, "podLabels": true, "issuerRef": true,
 	"containerdVolume": true, "stateVolume": true,
+	// The shared operator's resources (cluster.operator.clusterResources).
+	"clusterResources": true,
 }
 
 func TestHelmValuesPageCoversValuesYAML(t *testing.T) {

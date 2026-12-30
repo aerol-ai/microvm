@@ -211,6 +211,16 @@ func (p *Publisher) Publish(ctx context.Context, docs []Document) (Result, error
 	return res, errors.Join(errs...)
 }
 
+// Held is what S3 held at key at this Publisher's last read or write of
+// it, and whether it knows: nil with true is no object. It waits for a
+// Publish that is running.
+func (p *Publisher) Held(key string) ([]byte, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b, ok := p.held[key]
+	return bytes.Clone(b), ok
+}
+
 // get is what S3 holds at key: nil for no object.
 func (p *Publisher) get(ctx context.Context, key string) ([]byte, error) {
 	out, err := p.api.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(p.bucket), Key: aws.String(key)})
@@ -221,15 +231,9 @@ func (p *Publisher) get(ctx context.Context, key string) ([]byte, error) {
 		return nil, err
 	}
 	defer out.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(out.Body, maxDocument+1))
-	if err != nil {
-		return nil, err
-	}
-	if body == nil {
-		// An empty object is an object: never nil, which means none.
-		body = []byte{}
-	}
-	return body, nil
+	// An empty object is an object: io.ReadAll never answers nil, which
+	// means none.
+	return io.ReadAll(io.LimitReader(out.Body, maxDocument+1))
 }
 
 func (p *Publisher) put(ctx context.Context, d Document) error {

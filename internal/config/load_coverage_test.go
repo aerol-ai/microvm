@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -919,11 +920,16 @@ func TestLoad_JailerIDs(t *testing.T) {
 		t.Fatalf("set: jailer %d:%d, err = %v", cfg.JailerUID, cfg.JailerGID, err)
 	}
 	// The largest id a process can have loads; one more is refused
-	// (TestLoad_ValidationErrors).
-	t.Setenv("SB_JAILER_UID", "4294967294")
-	t.Setenv("SB_JAILER_GID", "4294967294")
-	if cfg, err = Load(); err != nil || cfg.JailerUID != 4294967294 || cfg.JailerGID != 4294967294 {
-		t.Fatalf("largest ids: jailer %d:%d, err = %v", cfg.JailerUID, cfg.JailerGID, err)
+	// (TestLoad_ValidationErrors). Compared as int64 through MaxUnixID: a
+	// bare 4294967294 overflows int where int is 32 bits, and go vet for
+	// linux/386 and linux/arm then fails to compile the package. There an
+	// int cannot hold the id at all, so the case runs only on 64 bits.
+	if strconv.IntSize == 64 {
+		t.Setenv("SB_JAILER_UID", strconv.FormatInt(MaxUnixID, 10))
+		t.Setenv("SB_JAILER_GID", strconv.FormatInt(MaxUnixID, 10))
+		if cfg, err = Load(); err != nil || int64(cfg.JailerUID) != MaxUnixID || int64(cfg.JailerGID) != MaxUnixID {
+			t.Fatalf("largest ids: jailer %d:%d, err = %v", cfg.JailerUID, cfg.JailerGID, err)
+		}
 	}
 	t.Setenv("SB_FIRECRACKER_USE_JAILER", "false")
 	t.Setenv("SB_JAILER_UID", "0")

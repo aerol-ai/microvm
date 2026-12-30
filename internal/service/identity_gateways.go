@@ -101,6 +101,13 @@ func (s *Service) rotateIdentityKeyAtGateway(ctx context.Context, ifActive strin
 	if g == nil {
 		return nil, ErrIdentityAtGateways
 	}
+	if s.cfg.IdentityIssuerBucket != "" {
+		active, err := s.issuerBucketRotationGate(g, ifActive)
+		if err != nil {
+			return nil, err
+		}
+		ifActive = active
+	}
 	set, rotated, err := g.RotateIdentity(ctx, ifActive)
 	switch {
 	case errors.Is(err, cloudidentity.ErrNextKeyNotReady):

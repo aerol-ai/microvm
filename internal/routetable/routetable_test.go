@@ -25,6 +25,8 @@ func TestLookup(t *testing.T) {
 		{API, "POST /v1/cluster/nodes/{id}/drain", true, Customer | FleetTicket, Orchestrator, false, true},
 		{API, "DELETE /v1/cluster/nodes/{id}", true, Customer | FleetTicket, Orchestrator, false, true},
 		{API, "DELETE /v1/cluster/orphans/{id}", true, Customer, FleetTicket | Orchestrator, false, true},
+		// An online backup is the server's whole state: no ticket, no peer.
+		{API, "POST /v1/cluster/nodes/{id}/backup", true, Customer, FleetTicket | Orchestrator | Peer | Anyone, true, true},
 		{API, "GET /health", true, Anyone, Orchestrator, false, false},
 		{API, "GET /v1/cluster/internal/move/{id}/bundle", true, Peer, Orchestrator, true, false},
 		{Internal, "/", true, Orchestrator | Peer, Customer, false, false},
@@ -183,8 +185,17 @@ func TestActionLogModes(t *testing.T) {
 		{API, "DELETE /v1/cluster/nodes/{id}", IntentOutcome},
 		{API, "PUT /v1/cluster/upgrade/files/{sha256}", IntentOutcome},
 		{API, "POST /v1/cluster/leader/transfer", IntentOutcome},
+		{API, "POST /v1/cluster/nodes/{id}/backup", IntentOutcome}, // a snapshot and a file, no raft write
 		{API, "POST /v1/templates", IntentOutcome},
 		{API, "POST /v1/cluster/edge-state", OutcomeOnly},
+		// The new acme-dns login lives in the leader's memory: an offer,
+		// a withdrawal and an ack make no raft write, so no apply would
+		// carry an InApply call. Each logs its outcome only.
+		{API, "PUT /v1/cluster/edge-acme-dns/next-login", OutcomeOnly},
+		{API, "DELETE /v1/cluster/edge-acme-dns/next-login", OutcomeOnly},
+		{API, "POST /v1/cluster/edge-acme-dns/next-login/ack", OutcomeOnly},
+		{API, "GET /v1/cluster/edge-acme-dns/next-login", NoActionLog},
+		{API, "GET /v1/cluster/edge-acme-dns/next-login/status", NoActionLog},
 		{API, "GET /v1/cluster/brake", NoActionLog},
 	} {
 		row, ok := Lookup(tc.listener, tc.pattern)
