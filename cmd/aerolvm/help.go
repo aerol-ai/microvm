@@ -617,8 +617,9 @@ nothing to release.
 const backupHelp = `Back up one server to a file while it runs, or open an encrypted backup.
 
 Usage: aerolvm backup --node <server> --output <file> [--json]
-       aerolvm backup decrypt --input <file> --output <file> --identity <key>... [--json]
-       aerolvm backup verify --input <file> [--identity <key>]... [--json]
+       aerolvm backup decrypt --input <file> --output <file> --identity <key>...
+                              [--cluster-id <id>] [--json]
+       aerolvm backup verify --input <file> [--identity <key>]... [--cluster-id <id>] [--json]
 
 The server takes a fresh Raft snapshot and writes the same archive as
 sudo sandboxd backup on the node: its database, its cluster records, its
@@ -656,7 +657,11 @@ for those keys, and the CLI says so. Any one of the keys opens it:
                     AGE-SECRET-KEY-PQ-1..., or X25519 AGE-SECRET-KEY-1...),
                     or awskms:<key ARN> for the operator's AWS KMS key, opened
                     with this machine's AWS credentials (kms:Decrypt).
-                    Repeat it to try several.
+                    Repeat it to try several. With a key, a plain file is
+                    refused: an encrypted one was expected.
+  --cluster-id <id> the cell the backup must be of (sha256:<hex>): the KMS
+                    key opens only a stanza for it. Encryption keeps a
+                    backup secret; it does not prove who wrote it.
 
 sudo sandboxd restore --identity <key> also reads an encrypted backup.
 `

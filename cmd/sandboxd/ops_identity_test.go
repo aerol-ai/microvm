@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"filippo.io/age"
 
+	"github.com/aerol-ai/microvm/internal/nodeops"
 	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 )
 
@@ -38,6 +40,16 @@ func TestRestoreCLIEncryptedArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dir := t.TempDir()
+	// The archive as a server writes it: encrypted as it is written, with
+	// encrypted_for in its manifest.
+	archive := filepath.Join(dir, "b.tgz.age")
+	if _, err := nodeops.Backup(context.Background(), nodeops.BackupOptions{ConfigDir: defaults, StateDB: filepath.Join(lib, "state.db"),
+		RaftDir: filepath.Join(lib, "raft"), KeyFile: filepath.Join(lib, "key"), Output: archive, Recipients: rs,
+		Host: newOpsHost(), Out: io.Discard}); err != nil {
+		t.Fatal(err)
+	}
+	// The plain archive wrapped by hand: an age file a server never wrote.
 	raw, err := os.ReadFile(plain)
 	if err != nil {
 		t.Fatal(err)
@@ -53,15 +65,19 @@ func TestRestoreCLIEncryptedArchive(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	archive := filepath.Join(dir, "b.tgz.age")
+	minted := filepath.Join(dir, "minted.tgz.age")
 	keyFile := filepath.Join(dir, "customer.key")
-	if err := os.WriteFile(archive, sealed.Bytes(), 0o600); err != nil {
+	if err := os.WriteFile(minted, sealed.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(keyFile, []byte(cust.String()+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if code := runRestoreCLI([]string{"--input", minted, "--target-root", t.TempDir(), "--force", "--identity", keyFile}, &stdout, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), "names no recipients") {
+		t.Fatalf("a hand-made age file: exit %d\n%s", code, stderr.String())
+	}
+	stderr.Reset()
 
 	restored := func(root string) bool {
 		_, err := os.Stat(filepath.Join(root, "var", "lib", "sandboxd", "raft", "raft-stable.bolt"))

@@ -62,6 +62,12 @@ var (
 	// ErrWrongIdentity: none of the keys given is one of the archive's
 	// recipients.
 	ErrWrongIdentity = errors.New("the backup is encrypted, and none of the keys given opens it")
+	// ErrNotEncrypted: a key was given, and the archive is plain: not the
+	// encrypted file the caller expected.
+	ErrNotEncrypted = errors.New("the backup is not encrypted, and a key was given (--identity): a plain file where an encrypted one was expected")
+	// ErrOtherCell: the archive's KMS stanza is for another cell than the
+	// one the restore expects (PinCell).
+	ErrOtherCell = errors.New("the backup is of another cell")
 	// ErrNotBackup: neither a gzip stream nor an age file.
 	ErrNotBackup = errors.New("not a backup archive: neither a gzipped tar nor an age-encrypted one")
 )
@@ -237,11 +243,16 @@ func Encrypt(ctx context.Context, w io.Writer, rs []Recipient, cell string) (io.
 }
 
 // Open reads an archive from r and returns the gzipped tar inside it, and
-// the archive's format. A plain archive is r itself, buffered. An
-// encrypted one is decrypted with the first of ids that opens it. Each
-// 64 KiB chunk is checked as it is read, and the end is checked at the
-// end, so a reader that reads to the end (a restore's scan) has checked
-// every byte: a changed or cut file is a read error, never other bytes.
+// the archive's format. A plain archive is r itself, buffered, and only
+// when ids is empty: a caller that gives a key expects an encrypted file,
+// and a plain one in its place is refused (ErrNotEncrypted). An encrypted
+// archive is decrypted with the first of ids that opens it. Each is tried
+// on its own: a KMS key that cannot be reached does not stop an age key
+// from opening the file, and when none opens it, the first hard error is
+// the one reported. Each 64 KiB chunk is checked as it is read, and the end
+// at the end, so a reader that reads to the end (a restore's scan) has
+// checked every byte: a changed or cut file is a read error, never other
+// bytes.
 func Open(r io.Reader, ids []age.Identity) (io.Reader, string, error) {
 	br := bufio.NewReader(r)
 	head, err := br.Peek(len(ageMagic))
@@ -255,17 +266,46 @@ func Open(r io.Reader, ids []age.Identity) (io.Reader, string, error) {
 		if len(ids) == 0 {
 			return nil, FormatAge, ErrNoIdentity
 		}
-		pr, err := age.Decrypt(br, ids...)
-		var none *age.NoIdentityMatchError
-		if errors.As(err, &none) {
-			return nil, FormatAge, ErrWrongIdentity
+		var hard error
+		soft := make([]age.Identity, len(ids))
+		for i, id := range ids {
+			soft[i] = softIdentity{id: id, hard: &hard}
 		}
-		if err != nil {
+		pr, err := age.Decrypt(br, soft...)
+		var none *age.NoIdentityMatchError
+		switch {
+		case errors.As(err, &none) && hard != nil:
+			return nil, FormatAge, fmt.Errorf("open the encrypted backup: %w", hard)
+		case errors.As(err, &none):
+			return nil, FormatAge, ErrWrongIdentity
+		case err != nil:
 			return nil, FormatAge, fmt.Errorf("open the encrypted backup: %w", err)
 		}
 		return pr, FormatAge, nil
 	case len(head) >= 2 && head[0] == 0x1f && head[1] == 0x8b:
+		if len(ids) > 0 {
+			return nil, FormatPlain, ErrNotEncrypted
+		}
 		return br, FormatPlain, nil
 	}
 	return nil, "", ErrNotBackup
+}
+
+// softIdentity is id for Open: an error that is not "not mine" is kept
+// in hard (the first only), and age is told "not mine", so it goes on to
+// the next identity.
+type softIdentity struct {
+	id   age.Identity
+	hard *error
+}
+
+func (s softIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
+	key, err := s.id.Unwrap(stanzas)
+	if err != nil && !errors.Is(err, age.ErrIncorrectIdentity) {
+		if *s.hard == nil {
+			*s.hard = err
+		}
+		return nil, fmt.Errorf("%w: %v", age.ErrIncorrectIdentity, err)
+	}
+	return key, err
 }

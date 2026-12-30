@@ -3,9 +3,12 @@ package backupcrypt
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 	"sync"
@@ -13,6 +16,7 @@ import (
 
 	"filippo.io/age"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 )
@@ -31,14 +35,25 @@ import (
 //   - archive id is 16 random bytes in hex, new for each backup.
 //   - The body is the KMS ciphertext of the 16-byte file key: kms:Encrypt
 //     with a symmetric (AES-256) key and the encryption context
-//     kmsContext(cell, archive id). kms:Decrypt opens it only with the same
-//     context, so a wrapped key moved into another cell's or another
-//     archive's stanza does not open, and a key policy can limit a role to
-//     one cell (kms:EncryptionContext:aerolvm-cell).
+//     kmsContext(cell, archive id). kms:Decrypt needs the same context.
+//
+// What the context binds: the purpose (no other use of the key opens
+// these), the cell (a key policy can let a server encrypt, and a role
+// decrypt, only with its own cell: kms:EncryptionContext:aerolvm-cell), and
+// what CloudTrail records with each call. It is no proof of origin: anyone
+// who may call kms:Encrypt with a cell's context, or who holds a
+// recipient's public key, can make an archive that opens. A restore pins
+// the cell it expects (PinCell), and the backup's SHA-256 as the backup
+// job recorded it says which file. A stanza copied whole from another
+// archive gives that archive's file key; the header's MAC then refuses it,
+// which stops only someone who does not hold that file key.
 //
 // AES-256 holds against a quantum computer, so the stanza carries age's
 // "postquantum" label when the other recipients are post-quantum, and
-// none when they are classic X25519 keys: either is true of it.
+// none when they are classic X25519 keys: either is true of it. The file
+// key goes to KMS inside TLS, so with the label the KMS client speaks only
+// TLS 1.3 with a hybrid post-quantum key exchange (pqTLSConfig): a
+// classical handshake fails the call, never quietly weakens the file.
 //
 // The /1 is this layout's version: another layout gets another type, and
 // this one is never changed.
@@ -107,13 +122,14 @@ func SetKMSForTest(api KMSAPI) (reset func()) {
 	return func() { loadAWSConfig, newKMSAPI = load, mk }
 }
 
-// kmsKey is one AWS KMS key, with its client made at the first call that
-// can make it: a failed load is tried again at the next backup, not kept
-// for the life of the server.
+// kmsKey is one AWS KMS key, with its clients made at the first call that
+// can make them: a failed load is tried again at the next backup, not kept
+// for the life of the server. pq is the client for a post-quantum file
+// (pqTLSConfig); classic is Go's and the SDK's default.
 type kmsKey struct {
 	arn, id, region string
 	mu              sync.Mutex
-	api             KMSAPI
+	classic, pq     KMSAPI
 }
 
 // parseKMSKey reads a KMS key ARN. Only a key ARN names one key for good:
@@ -130,17 +146,51 @@ func parseKMSKey(arn string) (*kmsKey, error) {
 	return &kmsKey{arn: arn, id: id, region: parts[3]}, nil
 }
 
-func (k *kmsKey) client(ctx context.Context) (KMSAPI, error) {
+// pqGroups are the TLS key exchanges a post-quantum file's KMS calls
+// offer: hybrid ML-KEM groups only. Go applies CurvePreferences as a
+// filter on its own list, so GODEBUG=tlsmlkem=0 leaves none, and the
+// handshake fails rather than falling back to a classical one. AWS KMS
+// takes X25519MLKEM768 on every endpoint, FIPS ones included (its
+// "Using hybrid post-quantum TLS" guide); CloudTrail shows the group in
+// tlsDetails.keyExchange.
+var pqGroups = []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024}
+
+// testRootCAs, when set, replaces the system roots for the post-quantum
+// client: a test's TLS server. Never set outside tests.
+var testRootCAs *x509.CertPool
+
+// pqTLSConfig is TLS 1.3 with a hybrid post-quantum key exchange only. A
+// TLS 1.2 or classical-only server (an older proxy, an inspecting hop, a
+// build with the hybrids switched off) fails the handshake: the file key
+// never crosses a link a quantum computer could open later.
+func pqTLSConfig() *tls.Config {
+	return &tls.Config{MinVersion: tls.VersionTLS13, CurvePreferences: pqGroups, RootCAs: testRootCAs}
+}
+
+// client is the KMS client for a call about a post-quantum file (pq) or
+// not.
+func (k *kmsKey) client(ctx context.Context, pq bool) (KMSAPI, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.api == nil {
+	have := &k.classic
+	if pq {
+		have = &k.pq
+	}
+	if *have == nil {
 		cfg, err := loadAWSConfig(ctx, k.region)
 		if err != nil {
 			return nil, fmt.Errorf("load the AWS config for %s: %w", k.arn, err)
 		}
-		k.api = newKMSAPI(cfg)
+		if pq {
+			// After the SDK's own transport options, so its FIPS curve
+			// list (P-256 to P-521 only) never replaces this one.
+			cfg.HTTPClient = awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+				tr.TLSClientConfig = pqTLSConfig()
+			})
+		}
+		*have = newKMSAPI(cfg)
 	}
-	return k.api, nil
+	return *have, nil
 }
 
 // kmsRecipient wraps one archive's file key with the KMS key, for one cell
@@ -172,7 +222,7 @@ func (r *kmsRecipient) Wrap(fileKey []byte) ([]*age.Stanza, error) {
 // WrapWithLabels asks KMS to encrypt fileKey. A failed call fails the
 // backup: it never goes on without this stanza.
 func (r *kmsRecipient) WrapWithLabels(fileKey []byte) ([]*age.Stanza, []string, error) {
-	api, err := r.key.client(r.ctx)
+	api, err := r.key.client(r.ctx, r.postQuantum)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -197,6 +247,9 @@ func (r *kmsRecipient) WrapWithLabels(fileKey []byte) ([]*age.Stanza, []string, 
 type KMSIdentity struct {
 	key *kmsKey
 	ctx context.Context
+	// cell, when set, is the only cell whose stanza this identity opens
+	// (PinCell).
+	cell string
 }
 
 // NewKMSIdentity is the identity of the KMS key keyARN. ctx bounds every
@@ -209,23 +262,60 @@ func NewKMSIdentity(ctx context.Context, keyARN string) (*KMSIdentity, error) {
 	return &KMSIdentity{key: k, ctx: ctx}, nil
 }
 
-// Unwrap opens the stanza for this key, if the header has one. Every
-// check of the stanza comes before the call to KMS.
-func (i *KMSIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
-	for _, s := range stanzas {
-		if s.Type == KMSStanzaType && len(s.Args) > 0 && s.Args[0] == i.key.id {
-			return i.unwrap(s)
+// PinCell makes every KMS identity in ids open only a stanza for cell (a
+// cluster id), and refuse one for any other. A restore that knows its cell
+// (restore --bootstrap --cluster-id) pins it.
+func PinCell(ids []age.Identity, cell string) {
+	for _, id := range ids {
+		if k, ok := id.(*KMSIdentity); ok {
+			k.cell = cell
 		}
+	}
+}
+
+// hybridStanzaType is age's post-quantum stanza.
+const hybridStanzaType = "mlkem768x25519"
+
+// Unwrap opens a stanza for this key, if the header has one: each that
+// names the key in turn (a multi-Region key has one id in every region),
+// and the first error when none opens. Every check of a stanza comes
+// before its call to KMS. The call is post-quantum (pqTLSConfig) when the
+// file is: when every other stanza is a post-quantum one.
+func (i *KMSIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
+	pq := true
+	for _, s := range stanzas {
+		if s.Type != KMSStanzaType && s.Type != hybridStanzaType {
+			pq = false
+		}
+	}
+	var first error
+	for _, s := range stanzas {
+		if s.Type != KMSStanzaType || len(s.Args) == 0 || s.Args[0] != i.key.id {
+			continue
+		}
+		key, err := i.unwrap(s, pq)
+		if err == nil {
+			return key, nil
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	if first != nil {
+		return nil, first
 	}
 	return nil, age.ErrIncorrectIdentity
 }
 
-func (i *KMSIdentity) unwrap(s *age.Stanza) ([]byte, error) {
+func (i *KMSIdentity) unwrap(s *age.Stanza, pq bool) ([]byte, error) {
 	if len(s.Args) != 3 || !cellShape.MatchString(s.Args[1]) || !archiveShape.MatchString(s.Args[2]) ||
 		len(s.Body) == 0 || len(s.Body) > maxWrappedKey {
 		return nil, errBadStanza
 	}
-	api, err := i.key.client(i.ctx)
+	if i.cell != "" && s.Args[1] != i.cell {
+		return nil, fmt.Errorf("%w: its KMS stanza is for cell %s, not %s", ErrOtherCell, s.Args[1], i.cell)
+	}
+	api, err := i.key.client(i.ctx, pq)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +328,7 @@ func (i *KMSIdentity) unwrap(s *age.Stanza) ([]byte, error) {
 		return nil, fmt.Errorf("KMS Decrypt with %s, for cell %s: %w", i.key.arn, s.Args[1], err)
 	}
 	if len(out.Plaintext) != fileKeySize {
-		return nil, fmt.Errorf("%w: KMS gave a %d-byte file key", errBadStanza, len(out.Plaintext))
+		return nil, fmt.Errorf("%w: KMS gave a file key of the wrong size", errBadStanza)
 	}
 	return out.Plaintext, nil
 }

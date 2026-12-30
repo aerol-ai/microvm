@@ -438,7 +438,11 @@ func TestClusterNodeBackupSendsTheFormat(t *testing.T) {
 			if recs := backupLogs(logs); len(recs) != 2 || recs[0]["format"] != tc.format {
 				t.Fatalf("log records %v", recs)
 			}
-			_, got, err := backupcrypt.Open(bytes.NewReader(rr.Body.Bytes()), []age.Identity{cust})
+			var ids []age.Identity
+			if tc.recipients != nil {
+				ids = []age.Identity{cust}
+			}
+			_, got, err := backupcrypt.Open(bytes.NewReader(rr.Body.Bytes()), ids)
 			if err != nil || got != tc.format {
 				t.Fatalf("the body opens as %q, %v; want %q", got, err, tc.format)
 			}

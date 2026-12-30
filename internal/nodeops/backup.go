@@ -342,7 +342,7 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 		// Inside the encryption, so a reader that opened the archive
 		// knows whom it was for, and no one who can only write the S3
 		// object's metadata can change that.
-		m.add("encrypted_for", backupcrypt.Describe(o.Recipients))
+		m.add(manifestEncryptedFor, backupcrypt.Describe(o.Recipients))
 		res.Format = backupcrypt.FormatAge
 	}
 

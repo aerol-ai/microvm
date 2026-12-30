@@ -345,3 +345,107 @@ func TestEncryptedBackupWriterFailsCleanly(t *testing.T) {
 		t.Fatalf("left %v", m)
 	}
 }
+
+// A bootstrap names its cell (--cluster-id): the KMS key opens only a
+// stanza for it, and another cell's backup is refused as one, before
+// anything is written.
+func TestBootstrapPinsTheCell(t *testing.T) {
+	keys := newBackupKeys(t)
+	b := newCellBackup(t, cellOpts{nodeKeyLink: true, recipients: keys.rs})
+	o := b.opts(t)
+	o.TargetRoot, o.Identities = t.TempDir(), []age.Identity{keys.operator(t)}
+	o.ClusterID = "sha256:" + strings.Repeat("b", 64)
+	before := keys.kms.decrypts.Load()
+	_, out, err := bootstrap(t, o)
+	var refused *RefusalError
+	if !errors.As(err, &refused) || refused.Code != RefusedClusterID || !strings.Contains(refused.Msg, "its KMS stanza is for cell") {
+		t.Fatalf("err = %v, want a %s refusal from the stanza\n%s", err, RefusedClusterID, out)
+	}
+	if keys.kms.decrypts.Load() != before {
+		t.Fatal("another cell's stanza went to KMS")
+	}
+	if got := tree(t, o.TargetRoot); len(got) != 1 {
+		t.Fatalf("the refusal left %v", got)
+	}
+}
+
+// A key given and a plain archive in its place is refused, by restore and
+// by bootstrap: a swapped file is not restored as the encrypted backup.
+func TestPlainArchiveWithAKeyIsRefused(t *testing.T) {
+	keys := newBackupKeys(t)
+	src := newCellNode(t)
+	plain := src.backup(t, BackupOptions{}).Output
+	_, out, err := restore(t, RestoreOptions{Input: plain, TargetRoot: t.TempDir(), Identities: []age.Identity{keys.customer}})
+	if !errors.Is(err, backupcrypt.ErrNotEncrypted) {
+		t.Fatalf("restore: %v, want %v\n%s", err, backupcrypt.ErrNotEncrypted, out)
+	}
+	b := newCellBackup(t, cellOpts{nodeKeyLink: true})
+	o := b.opts(t)
+	o.TargetRoot, o.Identities = t.TempDir(), []age.Identity{keys.customer}
+	_, _, err = bootstrap(t, o)
+	var refused *RefusalError
+	if !errors.As(err, &refused) || refused.Code != RefusedBadArchive || !strings.Contains(refused.Msg, "not encrypted") {
+		t.Fatalf("bootstrap: %v, want %s", err, RefusedBadArchive)
+	}
+}
+
+// An age file around an archive whose manifest names no recipients was
+// not written by a server (anyone with a public key can make one): it is
+// refused. A decrypted copy (plain, encrypted_for in its manifest)
+// restores, with a note.
+func TestEncryptedForMustMatchTheFormat(t *testing.T) {
+	keys := newBackupKeys(t)
+	src := newCellNode(t)
+	makeDB(t, filepath.Join(src.lib, "state.db"), "restored")
+	plain := src.backup(t, BackupOptions{}).Output
+	raw, err := os.ReadFile(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minted := filepath.Join(t.TempDir(), "minted.tgz.age")
+	f, err := os.Create(minted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := backupcrypt.ParseRecipients("customer=" + keys.customer.Recipient().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := backupcrypt.Encrypt(context.Background(), f, rs, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	_, out, err := restore(t, RestoreOptions{Input: minted, TargetRoot: t.TempDir(), Identities: []age.Identity{keys.customer}})
+	if err == nil || !strings.Contains(err.Error(), "names no recipients") {
+		t.Fatalf("an age file with no encrypted_for: %v\n%s", err, out)
+	}
+
+	enc := src.backup(t, BackupOptions{Recipients: keys.rs, Output: filepath.Join(src.dir, "out", "enc.tgz.age")}).Output
+	ef, err := os.Open(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ef.Close()
+	pr, _, err := backupcrypt.Open(ef, []age.Identity{keys.customer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decrypted := filepath.Join(t.TempDir(), "decrypted.tgz")
+	body, err := io.ReadAll(pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, decrypted, string(body))
+	dst := t.TempDir()
+	_, out, err = restore(t, RestoreOptions{Input: decrypted, TargetRoot: dst})
+	if err != nil || !strings.Contains(out, "is a decrypted copy of a backup encrypted for customer=") {
+		t.Fatalf("a decrypted copy: %v\n%s", err, out)
+	}
+}

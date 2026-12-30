@@ -22,6 +22,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
 	"github.com/aerol-ai/microvm/internal/rootfolder"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 )
 
 // RestoreOptions is one `sandboxd restore`.
@@ -138,13 +139,19 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 			testHookRestore("copied", o.Input)
 		}
 	}
-	plain, _, err := in.open(o.Identities)
+	plain, format, err := in.open(o.Identities)
 	if err != nil {
 		return res, fmt.Errorf("%s: %w", o.Input, err)
 	}
 	idx, err := scanArchive(plain)
+	if err == nil {
+		err = checkEncryptedFor(idx, format)
+	}
 	if err != nil {
 		return res, fmt.Errorf("%s: %w", o.Input, err)
+	}
+	if to := idx.manifestValue(manifestEncryptedFor); to != "" && format == backupcrypt.FormatPlain {
+		fmt.Fprintf(o.Out, "note: %s is a decrypted copy of a backup encrypted for %s\n", o.Input, to)
 	}
 	// In privilege mode split, on this node or on the one backed up,
 	// sandboxd's user owns some of the folders the archive lands in
@@ -1250,4 +1257,20 @@ func removeNonDir(p string) error {
 		return fmt.Errorf("%s is a directory", p)
 	}
 	return os.Remove(p)
+}
+
+// manifestEncryptedFor is the manifest line that names the recipients of
+// an encrypted backup (Backup).
+const manifestEncryptedFor = "encrypted_for"
+
+// checkEncryptedFor holds an encrypted archive to what a server writes: its
+// manifest names the recipients it was encrypted for. An age file without
+// that line was not written by a server (anyone with a recipient's public
+// key can make one). A plain archive may name them: a copy someone
+// decrypted (aerolvm backup decrypt), which Restore notes.
+func checkEncryptedFor(idx *archiveIndex, format string) error {
+	if format == backupcrypt.FormatAge && idx.manifestValue(manifestEncryptedFor) == "" {
+		return fmt.Errorf("an encrypted archive whose manifest names no recipients (%s): not one a server wrote", manifestEncryptedFor)
+	}
+	return nil
 }

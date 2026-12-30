@@ -100,6 +100,8 @@ Without one of the keys, nobody can open the backup. Keep the age key file off t
 - The AWS KMS key alone: yes.
 - An X25519 customer key, alone or with the AWS KMS key: no. The X25519 key is the weak point.
 
+The file key travels to KMS over TLS. For a post-quantum file, the server and `aerolvm` talk to KMS only over TLS 1.3 with a hybrid post-quantum key exchange (`X25519MLKEM768`). AWS KMS offers it on every endpoint, FIPS ones included. A proxy or firewall that cannot pass it makes the backup or the restore fail with a TLS error; it never falls back to a classical exchange.
+
 #### How the file is built
 
 The file is an [age](https://age-encryption.org) file (format `age-encryption.org/v1`). Inside is the same `.tar.gz` that `sandboxd backup` writes. Its manifest says `encrypted_for=` with the keys' names. The SHA-256 the server sends is of the encrypted file.
@@ -117,6 +119,8 @@ Each key adds one stanza to the age header. An age key adds the standard stanza 
 - The body is the KMS ciphertext of the file's 16-byte key. The server makes it with `kms:Encrypt` and the encryption context `aerolvm-purpose=backup-file-key`, `aerolvm-cell=<cell>`, `aerolvm-archive=<archive id>`. `kms:Decrypt` opens it only with the same context, so the wrapped key opens in no other cell and no other backup. A key policy can limit a role to one cell with the condition key `kms:EncryptionContext:aerolvm-cell`.
 
 The stock `age` command skips this stanza. A new layout would get a new name; this one never changes.
+
+Encryption keeps a backup secret. It does not prove who wrote it: anyone with a recipient's public key, or allowed to encrypt with the KMS key, can make a file that opens. So `restore --bootstrap` checks the backup's SHA-256 as the backup job recorded it, and `--cluster-id`: the KMS key opens only a stanza for that cluster. With `--identity`, a plain file is refused.
 
 ## Put a node back from a backup
 

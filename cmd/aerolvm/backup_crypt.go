@@ -45,8 +45,9 @@ type backupVerifyResult struct {
 	Manifest map[string]string `json:"manifest"`
 }
 
-// backupIdentities reads each --identity (backupcrypt.ParseIdentity).
-func backupIdentities(ctx context.Context, specs []string) ([]agelib.Identity, error) {
+// backupIdentities reads each --identity (backupcrypt.ParseIdentity), and
+// pins a KMS key to cell (--cluster-id) when it is set.
+func backupIdentities(ctx context.Context, specs []string, cell string) ([]agelib.Identity, error) {
 	var ids []agelib.Identity
 	for _, s := range specs {
 		got, err := backupcrypt.ParseIdentity(ctx, s)
@@ -54,6 +55,9 @@ func backupIdentities(ctx context.Context, specs []string) ([]agelib.Identity, e
 			return nil, err
 		}
 		ids = append(ids, got...)
+	}
+	if cell != "" {
+		backupcrypt.PinCell(ids, cell)
 	}
 	return ids, nil
 }
@@ -66,6 +70,8 @@ func runBackupDecrypt(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&input, "input", "", "")
 	fs.StringVar(&output, "output", "", "")
 	fs.Var(&specs, "identity", "")
+	var cell string
+	fs.StringVar(&cell, "cluster-id", "", "")
 	pos, _, err := parseArgs(fs, args)
 	switch {
 	case err != nil:
@@ -80,7 +86,7 @@ func runBackupDecrypt(ctx context.Context, a *app, args []string) int {
 	if _, err := os.Lstat(output); err == nil {
 		return a.usageError(c, verb, "%s exists already; name a new file", output)
 	}
-	ids, err := backupIdentities(ctx, specs)
+	ids, err := backupIdentities(ctx, specs, cell)
 	if err != nil {
 		return a.usageError(c, verb, "--identity: %v", err)
 	}
@@ -147,6 +153,8 @@ func runBackupVerify(ctx context.Context, a *app, args []string) int {
 	var specs stringList
 	fs.StringVar(&input, "input", "", "")
 	fs.Var(&specs, "identity", "")
+	var cell string
+	fs.StringVar(&cell, "cluster-id", "", "")
 	pos, _, err := parseArgs(fs, args)
 	switch {
 	case err != nil:
@@ -156,7 +164,7 @@ func runBackupVerify(ctx context.Context, a *app, args []string) int {
 	case input == "":
 		return a.usageError(c, verb, "--input is required: the backup to check")
 	}
-	ids, err := backupIdentities(ctx, specs)
+	ids, err := backupIdentities(ctx, specs, cell)
 	if err != nil {
 		return a.usageError(c, verb, "--identity: %v", err)
 	}

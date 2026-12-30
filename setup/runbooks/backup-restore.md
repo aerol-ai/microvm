@@ -103,6 +103,15 @@ SB_BACKUP_RECIPIENTS=customer=age1pq1...,operator=awskms:<key ARN>
 - If the KMS call fails during a backup, the backup fails: no file, nothing
   sent. It never falls back to plain or to the customer key alone. The
   `AerolVMBackupFailing` and then `AerolVMBackupStale` alerts fire.
+- For a post-quantum file (a post-quantum customer key, or the KMS key
+  alone), every KMS call uses TLS 1.3 with a hybrid post-quantum key
+  exchange only. A proxy that cannot pass it fails the backup or the
+  restore with a TLS error. CloudTrail shows the exchange in
+  `tlsDetails.keyExchange` (`X25519MLKEM768`).
+- Encryption keeps a backup secret; it does not prove who wrote it. A
+  bootstrap checks the recorded SHA-256 and `--cluster-id` (the KMS key
+  opens only a stanza for that cluster), and with `--identity` it refuses
+  a plain file.
 
 The file is an age file (`age-encryption.org/v1`) around the usual `.tar.gz`.
 The SHA-256 in `X-Aerolvm-Backup-Sha256` is of the encrypted file. The answer

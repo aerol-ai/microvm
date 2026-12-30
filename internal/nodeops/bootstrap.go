@@ -302,8 +302,14 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 	if err := o.stop("copied"); err != nil {
 		return res, err
 	}
+	// The cell the restore names is the only one a KMS stanza may be for:
+	// anyone who may encrypt with the operator key for another cell, or
+	// who holds a recipient's public key, can make a file that opens.
+	backupcrypt.PinCell(o.Identities, o.ClusterID)
 	plain, format, err := in.open(o.Identities)
 	switch {
+	case errors.Is(err, backupcrypt.ErrOtherCell):
+		return res, refuse(RefusedClusterID, "%s: %v", filepath.Base(o.Input), err)
 	case err != nil && format == backupcrypt.FormatAge:
 		// The SHA-256 matched, so this is the backup the job wrote: what
 		// is missing is a key that opens it, not another file.
@@ -312,6 +318,9 @@ func BootstrapFromBackup(ctx context.Context, o BootstrapOptions) (BootstrapResu
 		return res, refuse(RefusedBadArchive, "%s is not a usable backup: %v", filepath.Base(o.Input), err)
 	}
 	idx, err := scanArchive(plain)
+	if err == nil {
+		err = checkEncryptedFor(idx, format)
+	}
 	if err != nil {
 		return res, refuse(RefusedBadArchive, "%s is not a usable backup: %v", filepath.Base(o.Input), err)
 	}
