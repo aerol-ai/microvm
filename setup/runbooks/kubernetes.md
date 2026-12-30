@@ -2502,6 +2502,39 @@ the cell already exports. A replaced pod loses its `emptyDir` state,
 and with it any hold. See
 [the runbook](action-log.md#export-cursor-lost-sandboxdactionlogexportcursorlost).
 
+## SandboxdActionLogCommandUnlogged
+
+A worker or gateway pod ran a command from the cell that no action-log
+event shows. Its `instance` is the pod's address; the pod's log has the
+details. See
+[the runbook](action-log.md#command-unlogged-sandboxdactionlogcommandunlogged).
+
+## SandboxdActionLogCommandUnverified
+
+A worker or gateway pod ran a command from the cell that nothing could
+check against the action log. A warning, not a page. See
+[the runbook](action-log.md#command-unverified-sandboxdactionlogcommandunverified).
+
+## SandboxdActionLogCommandCheckStuck
+
+A worker or gateway pod has not checked a command from the cell for 2
+hours. No gateway pod answers for it. See
+[the runbook](action-log.md#command-check-stuck-sandboxdactionlogcommandcheckstuck).
+
+## SandboxdActionLogCommandNotRecorded
+
+A worker or gateway pod ran a command from the cell and could not write
+its record, so the command is never checked. See
+[the runbook](action-log.md#command-not-recorded-sandboxdactionlogcommandnotrecorded).
+
+## SandboxdActionLogIndexRestarted
+
+A gateway pod's index of action-log calls started again, because it
+could not read missed events back from the export. A pod replacement on
+`emptyDir` storage also starts the index again, but that is not counted
+here. See
+[the runbook](action-log.md#index-restarted-sandboxdactionlogindexrestarted).
+
 ## Data plane (BYOC) runbooks
 
 This part is for an install with `cluster.orchestrator.remote`: your
@@ -2576,13 +2609,17 @@ If `trial` comes off without step 1, the shared operator marks the cell
 `Refused` (`NotATrial`) once and raises
 [AerolVMCellHasNoOperator](#aerolvmcellhasnooperator).
 
-On the cell, in one update, remove `trial` and set `servers.count` to 3:
+On the cell, in one update, remove `trial`, set `servers.count` to 3,
+and give the servers a paid size in `servers.resources` (a trial's small
+size, from [A trial's size](#a-trials-size), is too little for a paid
+cell):
 
-1. The operator makes servers 1 and 2. They join server 0.
-2. Server 0 still runs with the trial's caps. Once servers 1 and 2 serve
-   and vote, the operator hands Raft leadership to one of them. Then it
-   restarts server 0 without the caps. Its pod is made again from its
-   own disk.
+1. The operator makes servers 1 and 2, with the new size. They join
+   server 0.
+2. Server 0 still runs with the trial's caps and size. Once servers 1
+   and 2 serve and vote, the operator hands Raft leadership to one of
+   them. Then it restarts server 0 without the caps. Its pod is made
+   again from its own disk, with the new size.
 3. While this runs, the `AerolCluster` shows the condition
    `CellLimitsInSync` as `False`: `Waiting`, then `Rolling`. When server
    0 is back, the condition goes away. A paid cell has none.
@@ -2611,6 +2648,86 @@ parts the move will use are built:
 
 The operator refuses to make a cell with more than one server a trial
 again.
+
+### A trial's size
+
+A trial's one server does little until the customer uses the trial. So
+give it a small size, not the chart's default of 1 CPU and 2 GiB:
+
+```yaml
+cluster:
+  servers:
+    count: 1
+    resources:
+      requests: { cpu: 70m, memory: 256Mi }
+      limits: { cpu: "1", memory: 256Mi }
+```
+
+Where these numbers come from: one idle trial cell (one control-only
+server, caps 50 and 2, no workers), sampled every 10 seconds for 30
+minutes by `integration-tests/byoc-lab/trial-idle.sh`. The run was on
+2026-12-30, with sandboxd and the operator built from main at
+`5c71abdb6`. It took 132 samples. **[measured on kind, arm64]**
+
+| What | Measured |
+|---|---|
+| CPU, in cores | p50 0.023, p95 0.041, max 0.055 |
+| Working set (memory) | 15.5 MiB at the start, 18.9 MiB at most |
+| Go heap in use | 11.7 MiB at most |
+| Data folder | 66 MiB, growing 0.02 MiB an hour |
+| Restarts | none |
+
+p50 and p95 are percentiles: half of the samples were at or under the
+p50, and 95 in 100 were at or under the p95.
+
+- **CPU:** the request is the p95 times 1.5 (62m), rounded up to 70m.
+  The limit is 1 CPU, so a burst (a worker's join, a snapshot) is not
+  held to the request.
+- **Memory:** 256Mi, for both the request and the limit. That is the
+  peak times 1.3 (25 MiB), raised to a floor of 64Mi, then four times
+  that, for a trial in use. The request is equal to the limit on
+  purpose. When a machine runs short of memory, Kubernetes evicts first
+  the pods that use more than they request, and the kernel is quicker
+  to kill a pod that requests little. A small request would make the
+  trial's only server the first to go.
+- **The run measured an idle server only.** It leaves out:
+  - a trial in use, with workers joined and sandboxes running. Nobody
+    has measured that yet.
+  - the server's start. It reads its disk and joins Raft then, and its
+    memory may peak higher than when idle. The first sample came after
+    the cell was Ready.
+  - commands run in the server's container with `kubectl exec`. They
+    count against its memory limit. The script's own `du` of the data
+    folder ran that way, so it is in the numbers.
+  - Go's own memory limit. The server sets no `GOMEMLIMIT`, so Go's
+    garbage collector does not work harder as the server nears 256Mi.
+
+  The numbers also come from kind on a laptop, not from a cloud node,
+  and the laptop was busy with other work while it sampled. Take them as
+  a floor. Watch the first trials' server memory
+  (`container_memory_working_set_bytes`). If one comes near 256Mi, raise
+  the request and the limit together: a server killed for its memory
+  restarts, and new sandboxes get `503` until it is back.
+- **Disk:** the run used 66 MiB of the server's disk. The chart's 20Gi is
+  far more than an idle trial needs, but a disk cannot shrink later, and
+  a trial in use was not measured, so this names no smaller size.
+
+A new size reaches a running server only when the operator makes its
+pod again: at an upgrade, or after you delete the pod. Changing the size
+restarts nothing by itself, and a restart of the server's container
+keeps the old size. To give a running trial its new size now, delete
+the server's pod:
+
+```
+kubectl delete pod <cluster>-server-0 -n <namespace>
+```
+
+The operator makes the pod again, from the server's own disk, with the
+new size. This is a short outage: new sandboxes get `503` for a few
+seconds, and running sandboxes keep running.
+
+When the trial becomes paid, give the servers a paid size in the same
+update that removes `trial` ([Trial to paid](#trial-to-paid)).
 
 ### Change a trial's caps
 
