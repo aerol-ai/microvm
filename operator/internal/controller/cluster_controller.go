@@ -27,7 +27,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
@@ -188,7 +190,9 @@ func (r *ClusterReconciler) now() time.Time {
 // apiReader reads straight from the API server (see Reader).
 func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reader, r.Client) }
 
-// +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters;aerolnodes,verbs=get;list;watch;create;update;patch;delete
+// The operator makes and deletes AerolNodes; AerolClusters only change.
+// +kubebuilder:rbac:groups=aerolvm.io,resources=aerolnodes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters/status;aerolnodes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets;services;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 // ConfigMaps: the operator updates its own by name (the chart names them,
@@ -211,7 +215,29 @@ func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reade
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificaterequests,verbs=list;create
 
 // Reconcile brings one AerolCluster's objects to its spec.
+//
+// On a shared operator, a cell's next pass, after a wait or an error, goes
+// into the queue at low priority: the priority a cell the operator has
+// not looked at yet has (the initial list's). controller-runtime's queue
+// keeps a cell's priority across its requeues, and a change to a cell or
+// its objects raises it to normal. So without this, every cell looked at
+// once keeps normal priority for good, and while those cells need more
+// passes than the workers make (cells whose servers do not answer come
+// round every 1 to 5 s), cells never looked at wait behind them without
+// end. The 1,000-cell kind run (integration-tests/k8s/trial-cells.sh) had
+// half its cells waiting so. A change still goes first. A pass that asks
+// for no next pass (a cell refused or handed off) keeps the zero result:
+// the queue reads the priority only when it adds the cell again.
 func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	res, err := r.reconcile(ctx, req)
+	if r.TrialsOnly && (err != nil || !res.IsZero()) {
+		low := handler.LowPriority
+		res.Priority = &low
+	}
+	return res, err
+}
+
+func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	var c v1.AerolCluster
 	if err := r.Get(ctx, req.NamespacedName, &c); err != nil {
@@ -230,8 +256,8 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		// First, before any read of the cell's pods or Secrets and before
 		// any write: a shared operator does nothing for a cell it does not
 		// run (shared_cells.go).
-		if done, err := r.sharedGate(ctx, &c); done {
-			return ctrl.Result{}, err
+		if done, after, err := r.sharedGate(ctx, &c); done {
+			return ctrl.Result{RequeueAfter: after}, err
 		}
 	}
 	// The shared-ring record as stored, before this pass changes it: a
@@ -801,11 +827,11 @@ func (r *ClusterReconciler) ensureEdgeServices(ctx context.Context, c *v1.AerolC
 		// API port instead, for in-cluster clients and a port-forward.
 		// Setting the whole list also drops 80 from a Service an older
 		// operator made.
+		want := []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}
 		if c.Spec.Edge.Domain != "" {
-			gw.Spec.Ports = []corev1.ServicePort{port("https", 443), port("ssh", 2220)}
-		} else {
-			gw.Spec.Ports = []corev1.ServicePort{port("api", APIPort), port("ssh", 2220)}
+			want = []corev1.ServicePort{port("https", 443), port("ssh", 2220)}
 		}
+		gw.Spec.Ports = keepNodePorts(gw.Spec.Ports, want, typ)
 	})
 }
 
@@ -836,6 +862,26 @@ func (r *ClusterReconciler) ensureNamesService(ctx context.Context, c *v1.AerolC
 
 func port(name string, p int32) corev1.ServicePort {
 	return corev1.ServicePort{Name: name, Port: p, TargetPort: intstr.FromInt32(p), Protocol: corev1.ProtocolTCP}
+}
+
+// keepNodePorts gives each port of want the node port the API server gave
+// the port of the same name and number in have, the Service as stored, when
+// the Service has node ports (LoadBalancer or NodePort). Without them, the
+// Service a pass builds always differs from the stored one, so
+// CreateOrUpdate sent it again on every pass, a write for nothing: for the
+// link Service of 1,000 trial cells under one operator, about 30 a second.
+func keepNodePorts(have, want []corev1.ServicePort, typ corev1.ServiceType) []corev1.ServicePort {
+	if typ != corev1.ServiceTypeLoadBalancer && typ != corev1.ServiceTypeNodePort {
+		return want
+	}
+	for i := range want {
+		for _, h := range have {
+			if h.Name == want[i].Name && h.Port == want[i].Port && h.Protocol == want[i].Protocol {
+				want[i].NodePort = h.NodePort
+			}
+		}
+	}
+	return want
 }
 
 // apply creates or updates obj, owned by c.
@@ -1307,13 +1353,32 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.Add(r.dns()); err != nil {
 		return err
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.AerolCluster{}).
 		Owns(&v1.AerolNode{}).
-		Owns(&corev1.Service{}).
-		WithOptions(crcontroller.Options{MaxConcurrentReconciles: max(r.MaxConcurrentReconciles, 1)}).
+		Owns(&corev1.Service{})
+	if r.TrialsOnly {
+		// A namespace that gains or loses aerolvm.io/trial-cell=true starts
+		// or stops its cells (sharedGate). The cache holds only labeled
+		// namespaces, so losing the label reads as a delete.
+		b = b.Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.namespaceCells))
+	}
+	return b.WithOptions(crcontroller.Options{MaxConcurrentReconciles: max(r.MaxConcurrentReconciles, 1)}).
 		Named("aerolcluster").
 		Complete(r)
+}
+
+// namespaceCells wakes the AerolClusters in namespace o.
+func (r *ClusterReconciler) namespaceCells(ctx context.Context, o client.Object) []reconcile.Request {
+	var list v1.AerolClusterList
+	if err := r.List(ctx, &list, client.InNamespace(o.GetName())); err != nil {
+		return nil
+	}
+	out := make([]reconcile.Request, 0, len(list.Items))
+	for _, c := range list.Items {
+		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: c.Namespace, Name: c.Name}})
+	}
+	return out
 }
 
 // syncCreatePolicy keeps a copy of the create policy's ConfigMap in the
