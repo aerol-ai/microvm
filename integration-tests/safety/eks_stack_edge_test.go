@@ -126,18 +126,8 @@ func TestEKSStackEdgeInputsTheFormTakes(t *testing.T) {
 		{"Domain", "cell-1.edge.example:443", false},
 		{"Domain", "cell 1.edge.example", false},
 		{"Domain", "cell-1.edge.9", false},
-		{"AcmeDnsHost", "", true},
-		{"AcmeDnsHost", "https://acme.edge.example", true},
-		{"AcmeDnsHost", "https://acme.edge.example/", true},
-		{"AcmeDnsHost", "https://acme.edge.example:8443", true},
-		{"AcmeDnsHost", "http://acme.edge.example", false},
-		{"AcmeDnsHost", "acme.edge.example", false},
-		{"AcmeDnsHost", "https://", false},
-		{"AcmeDnsHost", "https://acme.edge.example/register", false},
-		{"AcmeDnsHost", "https://user@acme.edge.example", false},
-		{"AcmeDnsHost", "https://acme.edge.example?x=1", false},
-		{"AcmeDnsHost", "https://acme.edge.example#x", false},
-		{"AcmeDnsHost", "https://acme edge.example", false},
+		// AcmeDnsHost's cases are TestEKSStackAddressInputsTheFormTakes's,
+		// with the other https addresses.
 	} {
 		pattern := node(stack, "Parameters", tc.param, "AllowedPattern")
 		if pattern == nil {
@@ -709,8 +699,20 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 			if got := guardStrs(edgePolicy, "spec", "allowed", "dnsNames", "values"); !slices.Equal(got, []string{tc.env["DOMAIN"], "*." + tc.env["DOMAIN"]}) {
 				t.Errorf("the edge's policy allows the names %v, want the Domain and the names under it", got)
 			}
+			// A request must name the Domain or a name under it: without
+			// required, approver-policy would approve one that names
+			// nothing at all.
+			if got := digAny(edgePolicy, "spec", "allowed", "dnsNames", "required"); got != true {
+				t.Errorf("the edge's policy has dnsNames required %v, want true", got)
+			}
 			if digAny(edgePolicy, "spec", "allowed", "isCA") != false {
 				t.Errorf("the edge's policy allows isCA %v, want false", digAny(edgePolicy, "spec", "allowed", "isCA"))
+			}
+			// The edge serves TLS and never connects as a client, so its
+			// certificate may not be a client certificate: exactly these
+			// three usages, in this order, and nothing else.
+			if got := guardStrs(edgePolicy, "spec", "allowed", "usages"); !slices.Equal(got, []string{"digital signature", "key encipherment", "server auth"}) {
+				t.Errorf("the edge's policy allows the usages %v, want digital signature, key encipherment and server auth alone", got)
 			}
 			if users := guardUsers(applied, "aerolvm-edge"); !slices.Equal(users, []string{"system:serviceaccount:cert-manager:cert-manager"}) {
 				t.Errorf("the edge's policy may be used by %v, want cert-manager's account alone", users)
