@@ -48,6 +48,9 @@ type Cluster struct {
 	// its copy of the recovery files, so a test can land snapshots and a
 	// delete in that gap (backup_raft.go). Always nil in production.
 	backupAfterSnapshotHook func()
+	// backupSummaryMaxForTest lowers maxOnlineSummaryStateBytes in tests.
+	// Always 0 in production.
+	backupSummaryMaxForTest int64
 
 	// reserveSlots bounds the reservations this leader applies at once
 	// (cfg.ClusterReserveApplyLimit, F28); made on first use.

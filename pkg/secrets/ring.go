@@ -579,3 +579,32 @@ func UnwrapRingToFile(ctx context.Context, w DataKeyWrapper, f WrappedKeyFile) (
 	}
 	return out, validateRing(out.Ring, false)
 }
+
+// CheckLocalEnvelope opens a cluster-secret envelope as a restored node
+// would: its data key with the server key, then its payload with that
+// data key. It returns nothing of either (`sandboxd sealed-check`).
+// ErrNotLocalRow is a row a key store wraps (a Vault or PKCS#11 tag): the
+// server key cannot say whether it opens. An untagged row the server key
+// does not open fails here; on a cell with AWS KMS it may be a KMS row,
+// which the caller decides.
+func CheckLocalEnvelope(sealed []byte, local *Cipher) error {
+	env, err := parseEnvelope(sealed)
+	if err != nil {
+		return err
+	}
+	if WrappedKeyBackend(env.WrappedKey) != "" {
+		return ErrNotLocalRow
+	}
+	recipients, binding, err := envelopeBinding(env)
+	if err != nil {
+		return err
+	}
+	dek, err := localDataKey(env, local)
+	if err != nil {
+		return fmt.Errorf("%w: the server key does not open the data key: %v", ErrDecryptFailed, err)
+	}
+	defer clear(dek)
+	plain, err := OpenEnvelopePayloadBound(dek, env.Payload, recipients, binding)
+	clear(plain)
+	return err
+}
