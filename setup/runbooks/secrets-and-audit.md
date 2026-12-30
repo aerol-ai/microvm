@@ -1847,6 +1847,7 @@ same count. Every server holds the same value.
      and the attestation stays.
    - A report received a moment before the attestation stays if the
      clock of the server you attested on is behind the leader's.
+
    A live owner's next report clears either one. For a dead owner,
    silence the alert for that node only, as in step 5.
 4. If a new machine now uses the node's ID, the debt may be the old
