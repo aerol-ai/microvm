@@ -24,10 +24,16 @@ var actionLogCellTotals = []string{"aerolvm_action_log_gap_total", "aerolvm_acti
 var actionLogGatewayCounters = []string{
 	"aerolvm_action_log_export_forks_total", "aerolvm_action_log_export_chain_breaks_total",
 	"aerolvm_action_log_export_gap_events_total", "aerolvm_action_log_export_rewinds_total",
+	"aerolvm_action_log_export_cursor_missing_total",
 }
 
+// actionLogKindSelector is the one label selector the group may use: the
+// cursor-missing counter's export kind, for the two exports that cannot
+// be read back (#2652 review P3-4).
+const actionLogKindSelector = `aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}`
+
 // TestActionLogAlertRules lints the action-log group (BYOC Phase 4g, gap
-// row R3): the six alerts exist with their severities, every rule is
+// row R3): the seven alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it groups
 // by the cell (aerolvm_cluster) so one Prometheus keeps many cells apart,
 // it reads the cell's replicated totals against their max over a day and
@@ -67,6 +73,8 @@ func TestActionLogAlertRules(t *testing.T) {
 		"SandboxdActionLogChainBreak":    "critical",
 		"SandboxdActionLogExportRewound": "critical",
 		"SandboxdActionLogExportStalled": "warning",
+		// #2652 review P3-4: a webhook or bus gateway lost its cursor.
+		"SandboxdActionLogExportCursorLost": "warning",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {
@@ -105,8 +113,8 @@ func TestActionLogAlertRules(t *testing.T) {
 					t.Errorf("%s queries %s, which no Go file registers", r.Alert, name)
 				}
 			}
-			if strings.Contains(expr, "{") {
-				t.Errorf("%s selects by a label; these metrics carry none but the link gauge's key", r.Alert)
+			if strings.Contains(strings.ReplaceAll(expr, actionLogKindSelector, ""), "{") {
+				t.Errorf("%s selects by a label; these metrics carry none but the link gauge's key and the cursor-missing counter's kind", r.Alert)
 			}
 			bys := byRE.FindAllStringSubmatch(expr, -1)
 			if len(bys) == 0 {
@@ -135,7 +143,7 @@ func TestActionLogAlertRules(t *testing.T) {
 				if !strings.Contains(expr, counter) {
 					continue
 				}
-				if _, windows := firstSampleProblems(expr); windows != 1 || !strings.Contains(expr, "increase("+counter+"[") {
+				if _, windows := firstSampleProblems(expr); windows != 1 || !regexp.MustCompile(`increase\(`+counter+`(\{[^}]*\})?\[`).MatchString(expr) {
 					t.Errorf("%s pages on %s without both increase() and one first-sample clause", r.Alert, counter)
 				}
 			}

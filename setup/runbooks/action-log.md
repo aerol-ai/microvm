@@ -80,7 +80,17 @@ When a check fails, the gateway **holds**:
 A held gateway confirms nothing, so the cell keeps every event from
 there on. `aerolvm_action_log_export_held` is 1, `SandboxdActionLogChainBreak`
 fires, and no pass counts as finished, so `SandboxdActionLogExportStalled`
-fires too. The hold is saved in the cursor file, so a restart keeps it.
+fires too. The hold is saved in the cursor file, so a container restart
+keeps it. A pod replaced on Kubernetes loses it, because the gateway's
+state is on an `emptyDir`. The new pod starts with no cursor. It counts
+that in `aerolvm_action_log_export_cursor_missing_total` (the `key`
+label is the export's kind) and logs "starts with no cursor". The cell
+still holds every event after the last confirm, so the new pod pulls
+and checks the same events, and a break among them holds it again. The
+first of them chains to the last confirmed event: an S3 or file export
+can read that one back to check it, a webhook or a bus cannot. So on a
+webhook or a bus, `SandboxdActionLogExportCursorLost` warns; see
+[Export cursor lost](#export-cursor-lost-sandboxdactionlogexportcursorlost).
 The gateway's log line "action-log export: stopping" or "an event does not
 chain" names the number and why.
 
@@ -281,9 +291,38 @@ export: pass failed" or "holding the confirm":
   credentials and the bucket policy, and the receiver of a webhook.
 - `save the cursor`: the gateway's data folder. Check the disk.
 - `confirm N`: the cell has no leader, or it refused the confirm twice
-  with no other gateway's confirm past it. This is on the cell's side:
-  tell the cell's operator (Aerol, for a managed cell), with the log
-  line.
+  with no other gateway's confirm past it. From the first refusal, no
+  pass counts as done until a pull shows another gateway's confirm past
+  it, so a cell that refuses every confirm stalls the gateway, even
+  between its confirms. This is on the cell's side: tell the cell's
+  operator (Aerol, for a managed cell), with the log line.
 
 Other gateways may still export. When none does, `SandboxdActionLogOutboxFilling`
 fires.
+
+## Export cursor lost (`SandboxdActionLogExportCursorLost`)
+
+A gateway on a webhook or a bus export started with no cursor while the
+cell already exports. This warning only asks a person to check.
+
+**Why it matters.** The cursor file holds a hold (see
+[How a gateway checks the cell](#how-a-gateway-checks-the-cell)). A pod
+replaced on Kubernetes loses the file. The new pod pulls the same events
+and holds again on a break among them. But it cannot check the first
+event against the export, because a webhook or a bus cannot be read
+back. So a hold on that first event can be lost.
+
+**What to check.**
+
+1. Did the old gateway hold? Look for `SandboxdActionLogChainBreak` or
+   `SandboxdActionLogExportRewound` on the old pod's `instance` before
+   the new one started, or for "does not chain" or "stopping" in its log.
+2. If it did not, there is nothing to do. The new pod goes on from the
+   cell's last confirm. It may send some events again; a repeat has the
+   same key (`X-Aerol-Action-Log-Key`), so the receiver can drop it.
+3. If it did, treat the cause as the alert that fired says, as before a
+   [release](#release-a-hold). Compare the receiver's copy of the
+   event at that number with the cell's.
+
+A new gateway on a cell that already exports (one added on purpose)
+fires this too. Check its log line: it names the cell's last confirm.

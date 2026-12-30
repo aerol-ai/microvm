@@ -1455,6 +1455,19 @@ groups:
           summary: "a gateway has not copied Aerol's action log for 20 minutes"
           description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) runs the action-log exporter but has not finished a pass for 20 minutes, while its link to the cell is up. Its pull, a write to the audit export, its cursor file or its confirm keeps failing: its log line 'action-log export: pass failed' says which. Or it holds its confirm after a chain break (SandboxdActionLogChainBreak): a held gateway never finishes a pass until a person releases it. Other gateways may still export; SandboxdActionLogOutboxFilling fires when none does."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-stalled-sandboxdactionlogexportstalled"
+      - alert: SandboxdActionLogExportCursorLost
+        expr: |
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}[10m])) > 0
+          or
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"} > 0 unless max_over_time(aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}[10m] offset 10m))
+        for: 0m
+        labels:
+          severity: warning
+          component: action-log
+        annotations:
+          summary: "a gateway on a webhook or bus export started with no cursor"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) started with no action-log cursor while the cell already exports: a new gateway, or one whose state was lost (a pod replaced on an emptyDir). A hold it had is gone with its cursor, and a webhook or bus export cannot be read back, so it may not form again by itself. Check whether the old gateway held."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-cursor-lost-sandboxdactionlogexportcursorlost"
 
   # Per-team usage sums (C20), as in the "Usage per team" docs. Each adds
   # one counter across every worker and every incarnation, so a worker
