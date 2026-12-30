@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -361,6 +362,92 @@ func TestLimitsFileNotWritten(t *testing.T) {
 	}
 }
 
+// While the write keeps failing, CellLimitsInSync keeps the time it went
+// False, though syncCellLimits sets it True in between on each pass
+// (#2696 review r2, P3-1).
+func TestLimitsFileNotWrittenKeepsItsTime(t *testing.T) {
+	ctx := context.Background()
+	c := startedControlOnly(trialCluster())
+	c.Spec.Version = "v0.8.1"
+	c.Status.Version = c.Spec.Version
+	t.Cleanup(func() { cellLimitsGeneration.DeleteLabelValues(testNS, "prod") })
+	n := server("prod-server-0", v1.StateServing)
+	n.Status.Version = "v0.8.1"
+	env := append(trialEnv("50", "2"), corev1.EnvVar{Name: envClusterLimitsFile, Value: "/etc/aerolvm/cell-limits/limits.json"})
+	r, api, cl := clusterRig(t, c, n, limitsPod("prod-server-0", "pod-0", env...))
+	api.members = voters("prod-server-0", "prod-server-0")
+	got := reconcileCluster(t, r)
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok {
+				return errors.New(`configmaps "prod-cell-limits" is forbidden`)
+			}
+			return cl.Update(ctx, obj, opts...)
+		},
+	})
+	got.Spec.Orchestrator.ControlOnly.Trial.MaxSandboxes = 5
+	got.Generation++
+	if err := cl.Update(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	got = reconcileCluster(t, r)
+	// The time it went False, an hour back: a pass that moved it would
+	// show at once, with no sleep between passes.
+	went := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	meta.FindStatusCondition(got.Status.Conditions, CondCellLimitsInSync).LastTransitionTime = went
+	if err := cl.Status().Update(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 2; pass <= 3; pass++ {
+		got = reconcileCluster(t, r)
+		cond := meta.FindStatusCondition(got.Status.Conditions, CondCellLimitsInSync)
+		if cond == nil || cond.Reason != ReasonFileNotWritten || !cond.LastTransitionTime.Equal(&went) {
+			t.Fatalf("failing pass %d: %+v, want FileNotWritten since %s", pass, cond, went.UTC())
+		}
+	}
+}
+
+// A paid cell's file (0/0) that cannot be written raises no condition and
+// no event: a paid server does not read it (#2696 review r2, P3-2).
+func TestLimitsFileNotWrittenPaidCellSaysNothing(t *testing.T) {
+	c := startedControlOnly(trialCluster())
+	c.Spec.Orchestrator.ControlOnly.Trial = nil
+	// A paid cell of one server is refused before the file (3 or 5).
+	c.Spec.Servers.Count = 3
+	c.Spec.Version = "v0.8.1"
+	c.Status.Version = c.Spec.Version
+	n := server("prod-server-0", v1.StateServing)
+	n.Status.Version = "v0.8.1"
+	// Left from its trial: the paid cell's file goes to 0/0 (no cap).
+	old := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: CellLimitsConfigMap("prod"), Namespace: testNS, Labels: clusterLabels(c)},
+		Data: map[string]string{CellLimitsKey: limitsFileBody(limitsFile{MaxSandboxes: 50, MaxWorkers: 2, Generation: 1})}}
+	r, api, cl := clusterRig(t, c, n, limitsPod("prod-server-0", "pod-0"), old)
+	api.members = voters("prod-server-0", "prod-server-0")
+	writes := 0
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok && obj.GetName() == CellLimitsConfigMap("prod") {
+				writes++
+				return errors.New(`configmaps "prod-cell-limits" is forbidden`)
+			}
+			return cl.Update(ctx, obj, opts...)
+		},
+	})
+	got := reconcileCluster(t, r)
+	if writes == 0 {
+		t.Fatal("the paid cell's 0/0 file was not written: the test reached nothing")
+	}
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondCellLimitsInSync); cond != nil && cond.Reason == ReasonFileNotWritten {
+		t.Fatalf("a paid cell says %+v", cond)
+	}
+	rec := r.Recorder.(*record.FakeRecorder)
+	for len(rec.Events) > 0 {
+		if e := <-rec.Events; strings.Contains(e, "CellLimitsFileNotWritten") {
+			t.Fatalf("a paid cell got %q", e)
+		}
+	}
+}
+
 // A ConfigMap of the file's name without the cell's labels: the
 // operator's cache does not hold it, so the read says not there and the
 // create finds it. The cell says which, and how to fix it.
@@ -381,7 +468,7 @@ func TestLimitsFileNotWrittenNamesAnUnlabelledConfigMap(t *testing.T) {
 	if !apierrors.IsAlreadyExists(err) {
 		t.Fatalf("syncLimitsFile = %v, want AlreadyExists", err)
 	}
-	r.limitsFileNotWritten(c, err, false)
+	r.limitsFileNotWritten(c, err, nil)
 	cond := meta.FindStatusCondition(c.Status.Conditions, CondCellLimitsInSync)
 	if cond == nil || cond.Reason != ReasonFileNotWritten ||
 		!strings.Contains(cond.Message, "A ConfigMap prod-cell-limits is there without the cell's labels, so the operator does not see it: delete it, and the operator writes it again") {
@@ -389,7 +476,7 @@ func TestLimitsFileNotWrittenNamesAnUnlabelledConfigMap(t *testing.T) {
 	}
 	// A roll under way keeps its own reason: it says not in sync already.
 	meta.SetStatusCondition(&c.Status.Conditions, metav1.Condition{Type: CondCellLimitsInSync, Status: metav1.ConditionFalse, Reason: "Rolling", Message: "a roll"})
-	r.limitsFileNotWritten(c, err, true)
+	r.limitsFileNotWritten(c, err, &metav1.Time{})
 	if cond := meta.FindStatusCondition(c.Status.Conditions, CondCellLimitsInSync); cond.Reason != "Rolling" {
 		t.Fatalf("a roll's condition became %+v", cond)
 	}

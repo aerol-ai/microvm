@@ -462,3 +462,16 @@ func TestCellLimitsFileEditInPlace(t *testing.T) {
 		t.Fatalf("the same size and time read again: %d", c.sandboxCap())
 	}
 }
+
+// cellLimitsGenerationAtStart is aerolvm_cluster_cell_limits_generation
+// as TestMain found it, before any test ran.
+var cellLimitsGenerationAtStart int64
+
+// A server that has read no file yet reports generation -1, not 0:
+// AerolVMCellLimitsBehind compares only servers at 0 or more, and 0 is a
+// file set but not in force (#2696 review r2, P3-3).
+func TestCellLimitsGenerationStartsAtMinusOne(t *testing.T) {
+	if cellLimitsGenerationAtStart != -1 {
+		t.Fatalf("aerolvm_cluster_cell_limits_generation at start = %d, want -1", cellLimitsGenerationAtStart)
+	}
+}

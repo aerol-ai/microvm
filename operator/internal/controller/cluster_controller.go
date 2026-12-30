@@ -587,8 +587,15 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	// A trial's caps, live: the servers read the file again when it
 	// changes (cell_limits_file.go).
 	var limitsErr error
-	cond := meta.FindStatusCondition(c.Status.Conditions, CondCellLimitsInSync)
-	wasNotWritten := cond != nil && cond.Reason == ReasonFileNotWritten
+	// notWrittenSince: when the file last could not be written, if this
+	// pass begins so. Copied now: syncCellLimits may set the condition
+	// True in between, and the pass must not move its time (review r2,
+	// P3-1).
+	var notWrittenSince *metav1.Time
+	if cond := meta.FindStatusCondition(c.Status.Conditions, CondCellLimitsInSync); cond != nil && cond.Reason == ReasonFileNotWritten {
+		since := cond.LastTransitionTime
+		notWrittenSince = &since
+	}
 	if controlOnly(&c) {
 		if limitsErr = r.syncLimitsFile(ctx, &c); limitsErr != nil {
 			logger.Info("writing the cell limits file failed; retrying", "err", limitsErr)
@@ -601,7 +608,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	if limitsErr != nil && trialOf(&c) != nil {
 		// Last: the pods may all match, but a server that reads the file
 		// runs the file's caps, and the file is not the spec's.
-		r.limitsFileNotWritten(&c, limitsErr, wasNotWritten)
+		r.limitsFileNotWritten(&c, limitsErr, notWrittenSince)
 	}
 	r.reconcileSubCARenewal(ctx, &c, api)
 	if remote {

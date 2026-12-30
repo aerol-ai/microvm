@@ -194,13 +194,15 @@ func (r *ClusterReconciler) syncLimitsFile(ctx context.Context, c *v1.AerolClust
 // with the file). A condition already False (a roll under way, Stuck,
 // Waiting) stays as the roll set it: it says not in sync too, and the
 // gauge raises the alert either way. The Warning event goes once, when
-// the reason starts: was is whether the pass began with it.
+// the reason starts. since is when it started, if the pass began with
+// it: the condition keeps that time while the write keeps failing,
+// though syncCellLimits set it True in between (review r2, P3-1).
 //
 // A paid cell has no such condition: the roll restarts its servers for
 // the trial switch, and a paid server's pod does not mount the file. The
 // ConfigMap stays, at 0/0 (no cap), until the cell is deleted (its
 // owner).
-func (r *ClusterReconciler) limitsFileNotWritten(c *v1.AerolCluster, err error, was bool) {
+func (r *ClusterReconciler) limitsFileNotWritten(c *v1.AerolCluster, err error, since *metav1.Time) {
 	if cond := meta.FindStatusCondition(c.Status.Conditions, CondCellLimitsInSync); cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason != ReasonFileNotWritten {
 		return
 	}
@@ -213,10 +215,13 @@ func (r *ClusterReconciler) limitsFileNotWritten(c *v1.AerolCluster, err error, 
 		why = fmt.Sprintf("A ConfigMap %s is there without the cell's labels, so the operator does not see it: delete it, and the operator writes it again", name)
 	}
 	msg := fmt.Sprintf("the operator cannot write ConfigMap %s, the servers' cell limits file: %v. The servers keep the caps they have. %s", name, err, why)
-	if !was {
+	if since == nil {
 		r.event(c, corev1.EventTypeWarning, "CellLimitsFileNotWritten", msg)
 	}
 	r.setCondition(c, CondCellLimitsInSync, metav1.ConditionFalse, ReasonFileNotWritten, msg)
+	if since != nil {
+		meta.FindStatusCondition(c.Status.Conditions, CondCellLimitsInSync).LastTransitionTime = *since
+	}
 }
 
 // ReasonFileNotWritten: the cell's limits file could not be written.
