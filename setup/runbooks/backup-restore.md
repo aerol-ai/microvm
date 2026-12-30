@@ -733,9 +733,11 @@ As soon as the restored cell has a leader:
    drain, after a clock step, or in a move) can show this for up to one
    retention period. A move's pin proves its stubs but its last, and only
    when the pin's note names this server, the record count and the
-   sandbox. One check is not there yet: a
-   record right before a stub, when no head names that record. A later
-   release adds it.
+   sandbox. A stub is also unproven when a whole record comes right
+   before it and no witnessed head names that record (for a record
+   in a pinned move, the record right before the move's header): the
+   records before it may have been written in place of the real ones.
+   `aerolvm audit search --witness` marks them `unchecked`.
 
    With no witness bucket, `--no-witness` takes the place of `--witness`.
    It runs at a terminal only: it asks, and never goes with `--yes`.

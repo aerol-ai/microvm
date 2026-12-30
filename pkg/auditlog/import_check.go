@@ -77,6 +77,9 @@ type ImportReport struct {
 	// sandboxKey is HandoffSandboxKey of the header's sandbox.
 	parent             *ImportReport
 	target, sandboxKey string
+	// afterNamed is true when the header follows a whole record a
+	// witnessed head names (stubProof).
+	afterNamed bool
 }
 
 // maxImportReports bounds the frames one node report lists.

@@ -61,10 +61,20 @@ func (c *Cluster) RetireNodeStorage(ctx context.Context, nodeID, actor, reason s
 	if nodeID == "" {
 		return fmt.Errorf("cluster: RetireNodeStorage requires non-empty nodeID")
 	}
+	return c.applyCommand(ctx, c.retirementCommand(nodeID, actor, reason, attestedAt))
+}
+
+// retirementCommand is the attestation entry this node proposes. For an
+// ID a new machine joined with after its delete, the fence is the
+// delete's stamp, so the attestation never drops the new machine's
+// deletes (clampRetirementToReusedID). The leader clamps again from its
+// own FSM (stampProposal); this one also holds when that leader runs a
+// build that does not.
+func (c *Cluster) retirementCommand(nodeID, actor, reason string, attestedAt time.Time) command {
 	if attestedAt.IsZero() {
 		attestedAt = time.Now()
 	}
-	return c.applyCommand(ctx, command{
+	cmd := command{
 		Op:     opRetireNodeStorage,
 		NodeID: nodeID,
 		StorageRetirement: &NodeStorageRetirement{
@@ -73,7 +83,9 @@ func (c *Cluster) RetireNodeStorage(ctx context.Context, nodeID, actor, reason s
 			Reason:           strings.TrimSpace(reason),
 			AttestedUnixNano: attestedAt.UTC().UnixNano(),
 		},
-	})
+	}
+	cmd, _ = c.fsm.clampRetirementToReusedID(cmd)
+	return cmd
 }
 
 // RevokeNodeStorageRetirement withdraws the attestation cluster-wide.

@@ -664,6 +664,20 @@ against the witness:
 - **The anchor proves it.** The anchor is each node's newest head key on or
   before the day that ends an hour before the cutoff. It counts only if the
   witness stored it within that day, plus one hour.
+- **And a head names the record right before it.** When a whole record
+  comes right before the stub, a witnessed head (of any age) must name that
+  record. A head that names the stub itself does not count. A pin does
+  not name a record either: it fixes a move's content, not its links. One
+  case differs. A move is written in one batch, so no head names the
+  records inside it, such as the handoff that the move's oldest stub
+  follows. When the move's pin proves it (see the next bullet), a head
+  must name the record right before the move's header instead. The pin
+  fixes every record the move carries, an earlier move it carried
+  included. Without such a head, the records before the stub, back to the last record a head
+  vouches for, could have been written in place of the real ones, and the
+  stub joins them back to the real chain. The report says
+  `follow a whole record no witnessed head names`, and
+  `aerolvm audit search --witness` marks those records `unchecked`.
 - **A pinned move proves what its stubs stood for, but not its last stub.**
   A move's list fixes what each carried record was, not its links. So a
   stub in a move counts when a later stub of the same move follows it, and
@@ -689,13 +703,12 @@ start at [witness mismatch](#witness-mismatch).
   releases can show INCOMPLETE for up to one retention period: stubs from the spill drain,
   from a clock that stepped back, or in a move (one not pinned, one pinned
   by a release that wrote no note, or one whose handoff was cut too).
-  Check them the same way. A server with an external witness now cuts a stub
+  A stub right behind a newer record is the usual case: the spill drain
+  cut it there, and no head names that newer record. Check them the same
+  way, against the customer's SIEM copy. A server with an external witness now cuts a stub
   only before its anchor, so with a correct clock it cuts none. If it cuts
   one, it logs `audit retention cut stubs with an external witness`: its
   clock ran ahead. Fix the clock (check NTP).
-- **Not checked yet.** A record right before a stub, when no head names
-  that record, could have been written in place of the real ones. A later
-  release checks this too.
 
 ### Retire a witness bucket
 
@@ -1701,6 +1714,36 @@ sealed row, or pending delete outbox still references the sandbox ID.
 After an eligible tomb is pruned, peer PUT still requires a matching live Raft
 placement and exact recorded recipient set; deleted IDs cannot be resurrected
 through the retention boundary.
+
+### A deleted node ID that a new machine reuses
+
+A drained or deleted node that still holds sealed copies, or is owed
+deletes, gets a storage job: the cluster's record that its disk still
+owes a wipe. `GET /v1/cluster/storage-retirements` lists the open jobs
+under `obligations`. You close a job by attesting that the node's
+storage was destroyed.
+
+A new machine can join with the ID of a node you deleted. Then the job,
+if there is one, is for the old machine's disk. The view marks it
+`"reused_id": true`, and keeps that mark if you drain the new machine
+too. `"drained": true` says the ID is cordoned now. An owner's debt to
+the ID also opens the job in the first 15 minutes around the delete,
+since the owners report every 30 seconds. A debt reported later opens
+no job.
+
+For a job with `"reused_id": true`:
+
+1. Check the old machine's disk, not the new machine's. Wipe or destroy
+   it.
+2. Attest once, for the old disk. For a reused ID the attestation covers
+   only copies sent before the delete: the cluster sets its time to the
+   delete's time, whatever time you attest at. So owners drop their
+   deletes for the old machine's copies and keep those for the new
+   machine's, which it got after it joined. The cluster refuses an
+   attestation while gossip shows the ID alive, so attest while the new
+   machine is down, or before it joins.
+3. An uncordon of the new machine also withdraws the job. Inside the
+   15 minutes, the next report that owes the ID opens it again.
 
 ### Leaving a cluster (cluster→single-node downgrade)
 
