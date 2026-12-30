@@ -222,7 +222,10 @@ type auditWriteReq struct {
 // auditBatchResult is an EmitDurableBatch answer: the records as linked.
 type auditBatchResult struct {
 	events []SecretAuditEvent
-	err    error
+	// prevEventID is the event id of the record right before the batch,
+	// or "" when the writer does not know it.
+	prevEventID string
+	err         error
 }
 
 var errSecretAuditPruneGuardChanged = errors.New("secret audit advanced beyond the verified retention guard")
@@ -842,32 +845,45 @@ func (s *fileAuditSink) emitDurable(ev SecretAuditEvent, onceKey string, onceSen
 // break the frame. Records already queued are written before it; Sync first
 // to include spilled ones.
 func (s *fileAuditSink) EmitDurableBatch(events []SecretAuditEvent) ([]SecretAuditEvent, error) {
+	res := s.emitDurableBatch(events)
+	return res.events, res.err
+}
+
+// emitDurableBatch is EmitDurableBatch, with the event id of the record
+// the batch follows.
+func (s *fileAuditSink) emitDurableBatch(events []SecretAuditEvent) auditBatchResult {
 	if s == nil {
-		return nil, errSecretAuditSinkUnavailable
+		return auditBatchResult{err: errSecretAuditSinkUnavailable}
 	}
 	if len(events) == 0 {
-		return nil, errors.New("secret audit batch is empty")
+		return auditBatchResult{err: errors.New("secret audit batch is empty")}
 	}
 	done := make(chan auditBatchResult, 1)
 	s.sendMu.RLock()
 	if s.closed.Load() {
 		s.sendMu.RUnlock()
-		return nil, errSecretAuditSinkClosed
+		return auditBatchResult{err: errSecretAuditSinkClosed}
 	}
 	s.ch <- auditWriteReq{batch: append([]SecretAuditEvent(nil), events...), batchDone: done}
 	s.sendMu.RUnlock()
-	res := <-done
-	return res.events, res.err
+	return <-done
 }
 
 // appendBatchAsGiven is EmitDurableBatch's write, on the writer goroutine.
 // A failure is the caller's to handle (a move fails and retries), so it is
 // not counted as dropped evidence.
 func (s *fileAuditSink) appendBatchAsGiven(events []SecretAuditEvent) auditBatchResult {
+	// Only this goroutine moves the tip, so the batch follows the tip as
+	// it is now. The id is kept only when the links agree.
+	tip, tipID := s.chainTip()
 	if err := s.writeEventBatch(events, true, false); err != nil {
 		return auditBatchResult{err: err}
 	}
-	return auditBatchResult{events: events}
+	res := auditBatchResult{events: events}
+	if events[0].PrevHash == tip {
+		res.prevEventID = tipID
+	}
+	return res
 }
 
 // Sync blocks until every previously accepted event (and any pending gap

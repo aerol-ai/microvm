@@ -604,7 +604,7 @@ func TestTargetRefusesCarriedRecordsThatDoNotMatch(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before, _ := os.Stat(dstSink.path)
-			if err := dst.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", tc.audit); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := dst.importMoveAudit(ctx, "sb-kms", "inc-1", "team:payments", "worker-a", tc.audit, 0); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 			if err := dstSink.Sync(); err != nil {
@@ -630,7 +630,7 @@ func TestTargetRefusesCarriedRecordsThatDoNotMatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := edit(func(a *moveAudit) { tc.rec(&a.Records[1]) })
 			relinkedHandoff(&a, auditlog.Handoff{Target: "worker-b", Records: 2, Digest: auditlog.CarryDigest(auditlog.CarriedHashes(a.Records))}.Ref())
-			if err := dst.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", a); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if err := dst.importMoveAudit(ctx, "sb-kms", "inc-1", "team:payments", "worker-a", a, 0); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
@@ -638,14 +638,14 @@ func TestTargetRefusesCarriedRecordsThatDoNotMatch(t *testing.T) {
 	// An operator-owned sandbox (no tenant) takes no record that names one.
 	tenanted := edit(func(a *moveAudit) { a.Records[1].OwnerRef = "team:other" })
 	relinkedHandoff(&tenanted, auditlog.Handoff{Target: "worker-b", Records: 2, Digest: auditlog.CarryDigest(auditlog.CarriedHashes(tenanted.Records))}.Ref())
-	if err := dst.importMoveAudit("sb-kms", "inc-1", "", "worker-a", tenanted); err == nil || !strings.Contains(err.Error(), "another tenant") {
+	if err := dst.importMoveAudit(ctx, "sb-kms", "inc-1", "", "worker-a", tenanted, 0); err == nil || !strings.Contains(err.Error(), "another tenant") {
 		t.Fatalf("an operator-owned sandbox took a tenant's record: %v", err)
 	}
 	// Nothing at all: a bundle from a sandbox that carries nothing.
-	if err := dst.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", moveAudit{}); err != nil {
+	if err := dst.importMoveAudit(ctx, "sb-kms", "inc-1", "team:payments", "worker-a", moveAudit{}, 0); err != nil {
 		t.Fatalf("an empty section: %v", err)
 	}
-	if err := dst.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", good); err != nil {
+	if err := dst.importMoveAudit(ctx, "sb-kms", "inc-1", "team:payments", "worker-a", good, 0); err != nil {
 		t.Fatalf("the good section: %v", err)
 	}
 }
@@ -679,7 +679,7 @@ func TestImportFailsWhenTheCarriedRecordsCannotBeWritten(t *testing.T) {
 	if good, err = src.handOffAudit(ctx, sb, "inc-1", "worker-b"); err != nil {
 		t.Fatal(err)
 	}
-	if err := bare.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", good); err == nil || !strings.Contains(err.Error(), "no audit log") {
+	if err := bare.importMoveAudit(ctx, "sb-kms", "inc-1", "team:payments", "worker-a", good, 0); err == nil || !strings.Contains(err.Error(), "no audit log") {
 		t.Fatalf("a target with no audit log took records: %v", err)
 	}
 }
@@ -715,7 +715,7 @@ func TestImportFrameStaysWholeUnderLoad(t *testing.T) {
 			busy.Add(1)
 		}
 	}()
-	if err := dst.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", a); err != nil {
+	if err := dst.importMoveAudit(ctx, "sb-kms", "inc-1", "team:payments", "worker-a", a, 0); err != nil {
 		t.Fatal(err)
 	}
 	close(stop)
@@ -750,7 +750,7 @@ func TestRetriedMoveShowsEachRecordOnce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := dst.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", a); err != nil {
+		if err := dst.importMoveAudit(ctx, "sb-kms", "inc-1", "team:payments", "worker-a", a, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1905,7 +1905,7 @@ func TestAnExportThatCarriesNothingReplacesTheLastSummary(t *testing.T) {
 	}
 	// The same on the target side: an import that takes nothing in
 	// replaces what the last one took in.
-	if err := dst.importMoveAudit("sb-kms", "inc-1", "team:payments", "worker-a", moveAudit{}); err != nil {
+	if err := dst.importMoveAudit(ctx, "sb-kms", "inc-1", "team:payments", "worker-a", moveAudit{}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if h, known := dst.ImportedAudit("sb-kms", "worker-a"); !known || h != nil {
@@ -2611,8 +2611,10 @@ func TestHandoffPinsAfterASlowWitnessRecovers(t *testing.T) {
 // give-up rule on those waits: a burst on a healthy witness waits; one whose
 // pins each use their whole budget gives up.
 func TestMoveAuditPinWaitsFitTheirMoves(t *testing.T) {
-	if got := moveAuditCheckpointPinLockWait + moveAuditPinBudget; got > 15*time.Second {
-		t.Fatalf("a gVisor move's pin may take %s of its 60 s", got)
+	// The source's pin and the target's import head come one after the
+	// other, inside the move's 60 s.
+	if got := 2 * (moveAuditCheckpointPinLockWait + moveAuditPinBudget); got > 30*time.Second {
+		t.Fatalf("a gVisor move's pin and its import's head may take %s of its 60 s", got)
 	}
 	if need := 64 * 3 * 100 * time.Millisecond * 5 / 4; moveAuditPinLockWait < need {
 		t.Fatalf("the wait for other moves is %s; 64 moves at 100 ms a call need %s", moveAuditPinLockWait, need)

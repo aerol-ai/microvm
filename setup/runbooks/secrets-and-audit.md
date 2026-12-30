@@ -671,7 +671,9 @@ against the witness:
   case differs. A move is written in one batch, so no head names the
   records inside it, such as the handoff that the move's oldest stub
   follows. When the move's pin proves it (see the next bullet), a head
-  must name the record right before the move's header instead. The pin
+  must name the record right before the move's header instead, and the
+  witness must have stored that head no later than a day after the pin.
+  The new node ships that head itself as it writes the move. The pin
   fixes every record the move carries, an earlier move it carried
   included. Without such a head, the records before the stub, back to the last record a head
   vouches for, could have been written in place of the real ones, and the
@@ -833,6 +835,16 @@ not pinned in the witness`, with the sandbox, the target and `err`:
 | the same, with `(the pins ahead would take longer than the wait)` | The same, decided at once | As above |
 | `context deadline exceeded`, or an S3 error | The witness did not answer within 2.5 s, or refused | The path to S3, the node role's grants |
 | `boot validation has not passed` | The node started, and its witness check has not passed yet | [Boot refusals](#boot-refusals) if it does not pass |
+
+**The new node's head.** After it writes a moved sandbox's records, the
+new node ships a head on its record right before them, under the same
+lock and with the same waits. If that fails, the move goes on, and
+`aerolvm_audit_move_import_unwitnessed_total` counts it. The log line
+`a moved sandbox's audit records were written, but no witnessed head
+names the record before them` gives `err`, from the same table. Once
+retention cuts the move's oldest records, verify reports them as not
+proven. It has no alert of its own: a failed witness fires
+`SandboxdAuditWitnessShipFailing`.
 
 A gVisor move waits for the lock at most 10 s. A pin makes three witness
 calls, so at about 100 ms a call, about 30 pins fit in that wait. A drain
