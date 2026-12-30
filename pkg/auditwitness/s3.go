@@ -358,13 +358,9 @@ func (w *s3Witness) AnchorHead(ctx context.Context, nodeID string, day time.Time
 	if nodeID == "" || nodeID == StandaloneNodeID {
 		return controlplane.AnchorHead{}, false, nil
 	}
-	h, err := w.anchor(ctx, nodeID, day)
+	h, d, err := w.anchor(ctx, nodeID, day)
 	if err != nil || h == nil {
 		return controlplane.AnchorHead{}, false, err
-	}
-	d, err := time.Parse("2006-01-02", h.Day)
-	if err != nil {
-		return controlplane.AnchorHead{}, false, fmt.Errorf("audit witness: anchor key %s: %w", h.Key, err)
 	}
 	return controlplane.AnchorHead{HeadHex: h.HeadHex, StoredAt: h.LastModified, Day: d}, true, nil
 }

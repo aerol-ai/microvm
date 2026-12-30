@@ -656,8 +656,10 @@ As soon as the restored cell has a leader:
    way, then decide: revoke by hand what the copy says, and treat a stub
    the copy does not match as a changed log. After you upgrade to a
    release with this check, stubs cut by older releases (by the spill
-   drain, after a clock step, or in a move that was not pinned) can show
-   this for up to one retention period. One check is not there yet: a
+   drain, after a clock step, or in a move) can show this for up to one
+   retention period. A move's pin proves its stubs but its last, and only
+   when the pin's note names this server, the record count and the
+   sandbox. One check is not there yet: a
    record right before a stub, when no head names that record. A later
    release adds it.
 

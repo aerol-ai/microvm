@@ -97,6 +97,18 @@ func TestVerifyProvesEachStub(t *testing.T) {
 			want: ResultIncomplete, unproven: []string{"r-60 at place 61"}, note: "after that day ended",
 		},
 		{
+			// A clock a little ahead wrote the next day's key, then went
+			// quiet (review P3): stored before its day, never trusted.
+			name: "the anchor was stored a second before its day",
+			k:    60, edit: func(*history) func([]Event) []Event { return replaceAt("r-60", stubWithLinks) },
+			mod: func(h *history, in *NodeInput) {
+				oldHeadsOnly(in)
+				in.Anchor = anchorOf(h)
+				in.Anchor.Head.At = in.Anchor.Day.Add(-time.Second)
+			},
+			want: ResultIncomplete, unproven: []string{"r-60 at place 61"}, note: "outside its day: before that day began",
+		},
+		{
 			// The verifier never reads a key this new, but an anchor must be
 			// stored before the cutoff to prove anything.
 			name: "an anchor stored within its day, but after the cutoff",
@@ -252,7 +264,7 @@ func TestVerifyProvesEachStub(t *testing.T) {
 			if tc.note != "" && !strings.Contains(warnings, tc.note) {
 				t.Fatalf("the warnings do not say %q: %q", tc.note, rep.Warnings)
 			}
-			if rewritten := strings.Contains(tc.note, "after that day"); rep.AnchorRewritten != rewritten {
+			if rewritten := strings.Contains(tc.note, "after that day") || strings.Contains(tc.note, "before that day"); rep.AnchorRewritten != rewritten {
 				t.Fatalf("anchor rewritten = %v, want %v", rep.AnchorRewritten, rewritten)
 			}
 		})
@@ -272,6 +284,25 @@ func TestVerifyStubBeforeAGap(t *testing.T) {
 	rep := verify(t, in)
 	if rep.Result == ResultPass || rep.UnprovenStubs != 1 || rep.UnprovenStubList[0].EventID != "r-20" {
 		t.Fatalf("result %s with %d unproven stubs %+v; problems %q warnings %q", rep.Result, rep.UnprovenStubs, rep.UnprovenStubList, rep.Problems, rep.Warnings)
+	}
+}
+
+// TestVerifyRewrittenAnchorWithoutStubs (review K9): an anchor stored
+// outside its day makes the verdict INCOMPLETE even when the window holds
+// no stub. Someone wrote the witness's key, and that is reason enough to
+// look.
+func TestVerifyRewrittenAnchorWithoutStubs(t *testing.T) {
+	h := newHistory(300, 7)
+	in := h.input()
+	in.Retention = stubProofRetention
+	in.Anchor = anchorOf(h)
+	if rep := verify(t, in); rep.Result != ResultPass {
+		t.Fatalf("an anchor stored in its day: %s; warnings %q", rep.Result, rep.Warnings)
+	}
+	in.Anchor.Head.At = t0.Add(72 * time.Hour)
+	rep := verify(t, in)
+	if rep.Result != ResultIncomplete || !rep.AnchorRewritten || rep.UnprovenStubs != 0 || !strings.Contains(strings.Join(rep.Warnings, "\n"), "outside its day") {
+		t.Fatalf("result %s, rewritten %v, %d unproven; warnings %q", rep.Result, rep.AnchorRewritten, rep.UnprovenStubs, rep.Warnings)
 	}
 }
 
@@ -307,6 +338,60 @@ func TestRetentionAnchorDay(t *testing.T) {
 		a := RetentionAnchor{Day: t0, Head: WitnessedHead{At: tc.at}}
 		if got := a.StoredInItsDay(); got != tc.want {
 			t.Errorf("stored at %s: in its day = %v, want %v", tc.at, got, tc.want)
+		}
+	}
+}
+
+// TestVerifyWarnsOfBadDayFolders: a witness folder that names no day was
+// skipped by the reader. The verifier says so, and the verdict stands.
+func TestVerifyWarnsOfBadDayFolders(t *testing.T) {
+	h := newHistory(300, 7)
+	in := h.input()
+	in.BadDayKeys = []string{"witness/node=node-a/day=9999/"}
+	rep := verify(t, in)
+	if rep.Result != ResultPass || !strings.Contains(strings.Join(rep.Warnings, "\n"), "witness/node=node-a/day=9999/ is not a day=YYYY-MM-DD folder") {
+		t.Fatalf("result %s; warnings %q", rep.Result, rep.Warnings)
+	}
+}
+
+// TestVerifyNamesTheFirstFiveUnprovenStubs: seven stubs in a row (r-112 to
+// r-118) before a head stored before the cutoff (on r-119). The head proves only the last; the warning
+// names the first five of the other six.
+func TestVerifyNamesTheFirstFiveUnprovenStubs(t *testing.T) {
+	h := newHistory(300, 7)
+	rewriteBatch(h, 115, func(evs []Event) []Event {
+		for i := range evs {
+			evs[i] = RedactForRetention(evs[i])
+		}
+		return evs
+	})
+	in := h.input()
+	in.Retention = stubProofRetention
+	rep := verify(t, in)
+	w := strings.Join(rep.Warnings, "\n")
+	if rep.Result != ResultIncomplete || rep.UnprovenStubs != 6 || !strings.Contains(w, "r-112 at place 113, ") ||
+		!strings.Contains(w, "r-116 at place 117, ...") || strings.Contains(w, "r-117 at place 118") {
+		t.Fatalf("result %s with %d unproven stubs; warnings %q", rep.Result, rep.UnprovenStubs, rep.Warnings)
+	}
+}
+
+// TestVerifyPriorHeadProvesAStub: the prior head, the newest one before the
+// window, is a head like any other: stored before the cutoff, it proves the
+// stub nearest before the record it names.
+func TestVerifyPriorHeadProvesAStub(t *testing.T) {
+	h := newHistory(300, 7)
+	rewriteBatch(h, 40, replaceAt("r-40", stubWithLinks))
+	for _, prior := range []bool{false, true} {
+		in := h.input()
+		in.Retention = stubProofRetention
+		oldHeadsOnly(&in)
+		want, n := ResultIncomplete, int64(1)
+		if prior {
+			p := headAt(h.evs, 45, 20*time.Second, "prior")
+			in.Prior, want, n = &p, ResultPass, 0
+		}
+		if rep := verify(t, in); rep.Result != want || rep.UnprovenStubs != n {
+			t.Fatalf("prior %v: result %s with %d unproven stubs; warnings %q", prior, rep.Result, rep.UnprovenStubs, rep.Warnings)
 		}
 	}
 }

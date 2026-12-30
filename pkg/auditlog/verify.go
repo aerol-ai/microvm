@@ -138,6 +138,9 @@ type NodeInput struct {
 	Local io.Reader
 	// HiddenKeys are witness keys that carry a delete marker.
 	HiddenKeys []string
+	// BadDayKeys are witness folders that start with "day=" but name no
+	// date: skipped as days, and warned about.
+	BadDayKeys []string
 	// NewestWitnessDay is the newest day with any witnessed version.
 	NewestWitnessDay string
 	// NoWitness says the caller has no witness to compare against (an
@@ -325,11 +328,13 @@ func (s *stubWindow) count(rep *NodeReport, n int64, sts []RetentionStub) {
 //     way, and a gap in the export ends it too. The writer cuts a stub only
 //     before its own anchor (internal/service), which is never newer than
 //     the verifier's.
-//   - It sits in a move's import frame whose handoff the source's witness
-//     pinned: the handoff's digest fixes each carried record's hash, and
-//     the frame checks its listed time against retention
-//     (import_check.go). An unpinned frame proves nothing, so its stubs
-//     need a head.
+//   - It sits in a move's import frame whose pin proves its stubs
+//     (importChecker.proof), and a later stub of the same frame settled it.
+//     The pinned list fixes what each carried record was, and the frame
+//     checks its listed time against retention (import_check.go). But a
+//     list holds content, not links: the frame's last stub carries a hash
+//     its writer chose, which records after the frame link to, so it needs
+//     a head like any other stub (#2666 review, P1 and P2).
 //
 // Anything else is unproven, and the verdict is INCOMPLETE. A record's own
 // time never proves anything: its writer chose that too.
@@ -340,8 +345,9 @@ type stubProof struct {
 	// after it: a prover can still fix its hash. nil when there is none.
 	waiting *waitingStub
 	// unproven are the stubs no prover can fix any more, by the innermost
-	// import frame they sit in (nil for none): pins are looked up when the
-	// walk ends. Memory is a count and the first few per frame.
+	// frame that holds both the stub and the stub that settled it (nil for
+	// none): pins are looked up when the walk ends. Memory is a count and
+	// the first few per frame.
 	unproven map[*ImportReport]*stubGroup
 }
 
@@ -360,7 +366,7 @@ func (p *stubProof) see(ev Event, place int64, frame *ImportReport) {
 	if ev.Kind == KindRetentionRedacted {
 		// Its prev_hash is its writer's choice: nothing after it fixes the
 		// hash of the stub before it.
-		p.settle()
+		p.settle(frame)
 		p.waiting = &waitingStub{st: RetentionStub{EventID: ev.EventID, Time: ev.Time.UTC(), Place: place}, frame: frame}
 	}
 	// A stub keeps its record's hash, so a prover can name a stub too.
@@ -370,17 +376,20 @@ func (p *stubProof) see(ev Event, place int64, frame *ImportReport) {
 }
 
 // settle ends the wait of the last stub: nothing can prove it from here,
-// because the next record is a stub or the walk resumed past a gap.
-func (p *stubProof) settle() {
+// because the next record is a stub, in frame next, or the walk resumed
+// past a gap or ended (next nil). It is filed under the innermost frame
+// that holds both stubs: only a pin of such a frame can excuse it.
+func (p *stubProof) settle(next *ImportReport) {
 	w := p.waiting
 	if w == nil {
 		return
 	}
 	p.waiting = nil
-	g := p.unproven[w.frame]
+	key := commonFrame(w.frame, next)
+	g := p.unproven[key]
 	if g == nil {
 		g = &stubGroup{}
-		p.unproven[w.frame] = g
+		p.unproven[key] = g
 	}
 	g.n++
 	if len(g.first) < maxProblems {
@@ -388,13 +397,41 @@ func (p *stubProof) settle() {
 	}
 }
 
-// finish counts what no prover and no pinned frame proves. It runs after
-// the import frames' pins are looked up.
+// commonFrame is the innermost frame both a and b sit in, or nil. Frames
+// nest, and a frame is one batch, so a frame that holds both holds every
+// record between them too.
+func commonFrame(a, b *ImportReport) *ImportReport {
+	for a != b {
+		if a == nil || b == nil {
+			return nil
+		}
+		if a.Depth >= b.Depth {
+			a = a.parent
+		} else {
+			b = b.parent
+		}
+	}
+	return a
+}
+
+// provedByPin reports whether frame, or a frame it sits in, has a pin that
+// proves its stubs: the outer list holds the inner frame's records too.
+func provedByPin(frame *ImportReport) bool {
+	for ; frame != nil; frame = frame.parent {
+		if frame.ProvesStubs {
+			return true
+		}
+	}
+	return false
+}
+
+// finish counts what no prover and no pin proves. It runs after the
+// import frames' pins are looked up.
 func (p *stubProof) finish(rep *NodeReport) {
-	p.settle()
+	p.settle(nil)
 	var listed []RetentionStub
 	for frame, g := range p.unproven {
-		if frame != nil && frame.Pinned && frame.OK {
+		if provedByPin(frame) {
 			continue
 		}
 		rep.UnprovenStubs += g.n
@@ -588,6 +625,9 @@ func newNodeVerifier(in NodeInput) *nodeVerifier {
 	for _, k := range in.HiddenKeys {
 		v.fail("%s carries a delete marker: the daemon never deletes, so someone tried to hide a witnessed head", k)
 	}
+	for _, k := range in.BadDayKeys {
+		v.warn("%s is not a day=YYYY-MM-DD folder: it was skipped when finding the newest day, the prior head and the retention anchor. The daemon never writes one; find out who did", k)
+	}
 	if in.NoWitness {
 		v.warn("no witness given: every record was checked to link to the one before it, but no witnessed head was checked, so a node that rewrote its whole history would pass")
 		return v
@@ -635,8 +675,12 @@ func (v *nodeVerifier) noteProvers() {
 	case a == nil:
 	case !a.StoredInItsDay():
 		v.rep.AnchorRewritten = true
-		v.warn("the retention anchor, the head under the key of %s, was stored at %s, after that day ended: the key was written again later, and a later version is never trusted as old. Find out who wrote it",
-			a.Day.Format("2006-01-02"), a.Head.At.UTC().Format(time.RFC3339))
+		why := "after that day ended, so the key was written again later"
+		if a.Head.At.Before(a.Day) {
+			why = "before that day began, so a clock ran ahead or someone wrote the key early"
+		}
+		v.warn("the retention anchor, the head under the key of %s, was stored at %s, outside its day: %s. A version stored outside its day is never trusted as old. Find out who wrote it",
+			a.Day.Format("2006-01-02"), a.Head.At.UTC().Format(time.RFC3339), why)
 	case a.Head.At.Before(cutoff):
 		v.proof.provers[a.Head.HeadHex] = true
 	}
@@ -866,7 +910,7 @@ func (v *nodeVerifier) walkDay(ctx context.Context, day string) error {
 					v.gapPending = true
 				}
 				v.imports.reset(v, "the export has a gap there")
-				v.proof.settle()
+				v.proof.settle(nil)
 				v.chain = ResumeChainVerifier(r.firstPrev, false)
 				v.stretchFrom = v.rep.RecordsChecked + 1
 				next = r
@@ -1275,7 +1319,7 @@ func (v *nodeVerifier) finish() {
 		case v.in.Retention <= 0:
 			v.warn("%d retention stub(s) not checked (no retention given): %s. Give --retention, the servers' SB_SECRET_AUDIT_RETENTION_DAYS", n, names)
 		default:
-			v.warn("%d retention stub(s) are not proven to be retention's: %s. No head the witness stored before %s (the cutoff for a retention of %s) names them or a record after them with only whole records between, and no pinned move holds them, so each may stand for a record that was never written or hide one that was. Check them against your own copy of the log",
+			v.warn("%d retention stub(s) are not proven to be retention's: %s. No head the witness stored before %s (the cutoff for a retention of %s) names them or a record after them with only whole records between, and no pinned move holds them with a later stub of the same move, so each may stand for a record that was never written or hide one that was. Check them against your own copy of the log",
 				n, names, v.in.Now.Add(-v.in.Retention).UTC().Format(time.RFC3339), formatDays(v.in.Retention))
 		}
 	}

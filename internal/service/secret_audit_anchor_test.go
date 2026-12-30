@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -81,6 +83,7 @@ func TestFileAuditSinkPruneCutsStubsOnlyBeforeTheAnchor(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			logs := captureRetentionWarnings(t)
 			sink := retentionTestSink(t,
 				SecretAuditEvent{Time: now.Add(-96 * time.Hour), EventID: "old-prefix", SandboxID: "sb", Result: secretAuditResultSuccess},
 				SecretAuditEvent{Time: now.Add(-10 * time.Second), EventID: "fresh-1", SandboxID: "sb", Result: secretAuditResultSuccess},
@@ -123,8 +126,53 @@ func TestFileAuditSinkPruneCutsStubsOnlyBeforeTheAnchor(t *testing.T) {
 			if head, _, err := RecomputeChainHead(sink.path); err != nil || head != headBefore {
 				t.Fatalf("head %s (%v), want %s", head, err, headBefore)
 			}
+			// With an external witness, a cut stub means a clock ran ahead,
+			// and the server says so (review K24). Without one, stubs are
+			// the usual spill-drain case, and nothing is said.
+			warned := slices.ContainsFunc(logs.take(), func(m string) bool {
+				return strings.HasPrefix(m, "audit retention cut stubs with an external witness")
+			})
+			if want := tc.anchor(before).required && len(tc.want) > 0; warned != want {
+				t.Fatalf("warned %v, want %v", warned, want)
+			}
 		})
 	}
+}
+
+// retentionWarnings keeps the messages of the retention prune's warnings
+// while a test runs.
+type retentionWarnings struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (w *retentionWarnings) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelWarn }
+func (w *retentionWarnings) WithAttrs([]slog.Attr) slog.Handler           { return w }
+func (w *retentionWarnings) WithGroup(string) slog.Handler                { return w }
+func (w *retentionWarnings) Handle(_ context.Context, r slog.Record) error {
+	if strings.HasPrefix(r.Message, "audit retention") {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.msgs = append(w.msgs, r.Message)
+	}
+	return nil
+}
+
+func (w *retentionWarnings) take() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := w.msgs
+	w.msgs = nil
+	return out
+}
+
+func captureRetentionWarnings(t *testing.T) *retentionWarnings {
+	t.Helper()
+	w := &retentionWarnings{}
+	old := slog.Default()
+	slog.SetDefault(slog.New(w))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return w
 }
 
 // recordNamed is the record of the audit file with id.

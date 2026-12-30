@@ -635,7 +635,7 @@ Results:
 |---|---|---|---|
 | PASS | 0 | Every head in the window links to the evidence | Keep the report |
 | FAIL | 1 | A head is not reached: a rewritten history, a rollback, a foreign head, or missing evidence. Also used when the verifier cannot verify at all | Read the report; it names the head and node. Start at [witness mismatch](#witness-mismatch) |
-| INCOMPLETE | 3 | A head is newer than the end of the evidence and has waited longer than `--max-lag`. Or a node has records after its newest head (the `after the newest witnessed head:` line) and has stored no new head for longer than `--max-lag`. Or a retention stub is not proven (the `retention stub(s) are not proven` line), or the retention anchor was stored after its day | The export is stalled or behind: fix it and rerun, or pass `--local` for that node. For records after a stopped node's last head, no head vouches for them: a person decides on each. For unproven stubs, see [Retention stubs](#retention-stubs). Never read INCOMPLETE as PASS |
+| INCOMPLETE | 3 | A head is newer than the end of the evidence and has waited longer than `--max-lag`. Or a node has records after its newest head (the `after the newest witnessed head:` line) and has stored no new head for longer than `--max-lag`. Or a retention stub is not proven (the `retention stub(s) are not proven` line), or the retention anchor was stored outside its day | The export is stalled or behind: fix it and rerun, or pass `--local` for that node. For records after a stopped node's last head, no head vouches for them: a person decides on each. For unproven stubs, see [Retention stubs](#retention-stubs). Never read INCOMPLETE as PASS |
 
 Exit code 2 means the command line was wrong.
 
@@ -657,8 +657,13 @@ against the witness:
 - **The anchor proves it.** The anchor is each node's newest head key on or
   before the day that ends an hour before the cutoff. It counts only if the
   witness stored it within that day, plus one hour.
-- **A pinned move proves it.** A stub in a move whose list the old server's
-  witness holds.
+- **A pinned move proves what its stubs stood for, but not its last stub.**
+  A move's list fixes what each carried record was, not its links. So a
+  stub in a move counts when a later stub of the same move follows it, and
+  only if the old server's witness pinned the move's handoff with a note
+  that names this server, the move's record count and the sandbox. The
+  handoff must still be whole, and one pin proves one move. The move's last
+  stub needs a head, like any other stub.
 
 Any other stub makes the result INCOMPLETE. The report lists it under
 `retention stub(s) are not proven`, with its ID and place. Check each listed
@@ -669,12 +674,14 @@ start at [witness mismatch](#witness-mismatch).
 
 - **Give the real retention.** A `--retention` shorter than the servers'
   proves stubs it should not. A longer one leaves honest stubs unproven.
-- **`the retention anchor ... was stored ... after that day ended`** means
-  someone wrote that day's head key again later. The result is INCOMPLETE.
+- **`the retention anchor ... was stored ... outside its day`** means
+  someone wrote that day's head key again later, or before the day began
+  (a clock ran ahead). The result is INCOMPLETE.
   Find out who can write the witness bucket, and why they did.
 - **After you upgrade to a release with this check.** Stubs cut by older
   releases can show INCOMPLETE for up to one retention period: stubs from the spill drain,
-  from a clock that stepped back, or in a move whose list was not pinned.
+  from a clock that stepped back, or in a move (one not pinned, one pinned
+  by a release that wrote no note, or one whose handoff was cut too).
   Check them the same way. A server with an external witness now cuts a stub
   only before its anchor, so with a correct clock it cuts none. If it cuts
   one, it logs `audit retention cut stubs with an external witness`: its
@@ -1239,7 +1246,7 @@ than the window daily, by record time, wherever they sit in the file:
   is before the cutoff. So with a correct clock, those records all drop with
   the prefix, and no stub is cut. When one is, the server logs a warning: a
   record there is dated after the cutoff, so the clock ran ahead. A witness
-  with no anchor to give, or an anchor stored after its day, means no stub
+  with no anchor to give, or an anchor stored outside its day, means no stub
   this time: the expired record stays whole until a later prune.
 - `aerolvm_audit_retention_dropped_total` and
   `aerolvm_audit_retention_redacted_total` count both outcomes. A prune that

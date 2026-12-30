@@ -73,12 +73,24 @@ func (w *recordingWitness) heads() []string {
 // witnessesPins is the offline verifier's view of several nodes' witnesses.
 type witnessesPins map[string]*recordingWitness
 
-func (p witnessesPins) Pinned(_ context.Context, node, head string, _ time.Time) (time.Time, bool, error) {
+func (p witnessesPins) Pinned(_ context.Context, node, head string, _ time.Time) (auditlog.Pin, bool, error) {
 	w, ok := p[node]
 	if !ok {
-		return time.Time{}, false, nil
+		return auditlog.Pin{}, false, nil
 	}
-	return time.Now(), slices.Contains(w.heads(), head), nil
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, h := range w.shipped {
+		if h.HeadHex != head {
+			continue
+		}
+		pin := auditlog.Pin{At: time.Now()}
+		if n := h.Handoff; n != nil && !w.noNotes {
+			pin.Note = &auditlog.PinNote{Target: n.Target, Records: n.Records, Sandbox: n.Sandbox}
+		}
+		return pin, true, nil
+	}
+	return auditlog.Pin{}, false, nil
 }
 
 // withAuditLog gives a move worker a real audit log (and its read index
@@ -302,7 +314,9 @@ func TestMoveCarriesTheSandboxsEvidence(t *testing.T) {
 			}
 
 			rep := verifyAuditCopy(t, "worker-b", dstSink, witnessesPins{"worker-a": w})
-			if rep.Result != auditlog.ResultPass || len(rep.Imports) != 1 || !rep.Imports[0].Pinned || rep.Imports[0].Records != 3 {
+			// ProvesStubs: the note the real move writes is the one the verifier
+			// asks for (#2666 review fix 3).
+			if rep.Result != auditlog.ResultPass || len(rep.Imports) != 1 || !rep.Imports[0].Pinned || rep.Imports[0].Records != 3 || !rep.Imports[0].ProvesStubs {
 				t.Fatalf("verify = %s %+v problems %q", rep.Result, rep.Imports, rep.Problems)
 			}
 		})
@@ -840,7 +854,10 @@ func TestMovesAcrossThreeWorkersKeepEveryAttestation(t *testing.T) {
 	}
 
 	rep := verifyAuditCopy(t, "worker-c", cSink, witnessesPins{"worker-a": wA, "worker-b": wB})
+	// The inner move's note names worker-b, the node the outer move came
+	// from, so both pins prove their stubs.
 	if rep.Result != auditlog.ResultPass || len(rep.Imports) != 2 || !rep.Imports[0].Pinned || !rep.Imports[1].Pinned ||
+		!rep.Imports[0].ProvesStubs || !rep.Imports[1].ProvesStubs ||
 		rep.Imports[0].Source != "worker-b" || rep.Imports[1].Source != "worker-a" {
 		t.Fatalf("verify = %s %+v %q", rep.Result, rep.Imports, rep.Problems)
 	}

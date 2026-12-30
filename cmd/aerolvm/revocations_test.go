@@ -673,7 +673,7 @@ func TestReapplyVerdictLines(t *testing.T) {
 		// the run is made (#2666), so alone neither says to run again.
 		{auditlog.ResultIncomplete, skipCounts{stubs: 1, unproven: 1}, "1 record(s) in the window were cut to retention stubs: what they said is gone, and a revoke among them is not made. Check those records' revokes by hand (aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens).\n1 retention stub(s) are not proven to be retention's (listed above): a revoke may hide behind one. Check those records against your own copy of the log.\n", exitIncomplete},
 		{auditlog.ResultIncomplete, skipCounts{unproven: 2, behind: true}, "2 retention stub(s) are not proven to be retention's (listed above): a revoke may hide behind one. Check those records against your own copy of the log.\nThe export is INCOMPLETE: some revokes may be missing. Run this again when the export has caught up.\n", exitIncomplete},
-		{auditlog.ResultIncomplete, skipCounts{anchorRewritten: true}, "A retention anchor was stored after its day (see above): find out who wrote it.\n", exitIncomplete},
+		{auditlog.ResultIncomplete, skipCounts{anchorRewritten: true}, "A retention anchor was stored outside its day (see above): find out who wrote it.\n", exitIncomplete},
 	} {
 		var b bytes.Buffer
 		printReapplyVerdict(&b, tc.result, tc.skipped)

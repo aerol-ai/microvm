@@ -505,7 +505,7 @@ type skipCounts struct {
 	failed, tail, gap int
 	stubs             int64
 	// unproven are the stubs the witness does not prove; anchorRewritten is
-	// a node whose retention anchor was stored after its day (#2666).
+	// a node whose retention anchor was stored outside its day (#2666).
 	// Neither goes away when the run is made again.
 	unproven        int64
 	anchorRewritten bool
@@ -749,7 +749,7 @@ func printReapplyVerdict(w io.Writer, result auditlog.Result, skips skipCounts) 
 		fmt.Fprintf(w, "%d retention stub(s) are not proven to be retention's (listed above): a revoke may hide behind one. Check those records against your own copy of the log.\n", skips.unproven)
 	}
 	if skips.anchorRewritten {
-		fmt.Fprintln(w, "A retention anchor was stored after its day (see above): find out who wrote it.")
+		fmt.Fprintln(w, "A retention anchor was stored outside its day (see above): find out who wrote it.")
 	}
 	switch {
 	case skips.tail > 0 && result == auditlog.ResultPass:

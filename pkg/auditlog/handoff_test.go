@@ -56,17 +56,33 @@ func relink(prev string, evs []Event) []Event {
 
 type fakePins struct {
 	heads map[string]map[string]time.Time
+	// notes are the move notes of pinned heads, by head.
+	notes map[string]PinNote
 	err   error
 	asked []string
 }
 
-func (f *fakePins) Pinned(_ context.Context, nodeID, head string, _ time.Time) (time.Time, bool, error) {
+func (f *fakePins) Pinned(_ context.Context, nodeID, head string, _ time.Time) (Pin, bool, error) {
 	f.asked = append(f.asked, nodeID)
 	if f.err != nil {
-		return time.Time{}, false, f.err
+		return Pin{}, false, f.err
 	}
 	at, ok := f.heads[nodeID][head]
-	return at, ok, nil
+	pin := Pin{At: at}
+	if n, noted := f.notes[head]; noted {
+		pin.Note = &n
+	}
+	return pin, ok, nil
+}
+
+// noted adds the note a source writes for handoff: the move to target, of
+// records records, of sandbox "sb" in lifetime "inc".
+func (f *fakePins) noted(handoff Event, target string, records int) *fakePins {
+	if f.notes == nil {
+		f.notes = map[string]PinNote{}
+	}
+	f.notes[handoff.EventHash] = PinNote{Target: target, Records: records, Sandbox: HandoffSandboxKey("sb", "inc")}
+	return f
 }
 
 func verifyLocal(t *testing.T, node string, chain []Event, pins PinLookup) NodeReport {
@@ -258,7 +274,7 @@ func TestCheckHandoffAgainstItsHeader(t *testing.T) {
 func TestVerifyImportFrames(t *testing.T) {
 	carried, handoff := carryOn("node-a", "node-b", GenesisPrevHash, 3, t0, "a")
 	pinnedAt := handoff.Time.Add(2 * time.Second)
-	pins := &fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: pinnedAt}}}
+	pins := (&fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: pinnedAt}}}).noted(handoff, "node-b", 3)
 	before := chainFrom(GenesisPrevHash, 2, t0, time.Minute, "b")
 	frame := frameFor("node-b", "node-a", handoff, carried)
 	build := func(mutate func([]Event) []Event) []Event {
@@ -335,21 +351,25 @@ func TestVerifyImportFrames(t *testing.T) {
 		}
 		return relink(GenesisPrevHash, chain)
 	}
+	// The pin proves the first stub, which the second settled. The second is
+	// the move's last: it needs a head, and with no witness there is none.
 	t.Run("retention cut the oldest records", func(t *testing.T) {
 		rep := verifyLocal(t, "node-b", stubbed(2, 3), pins)
-		wantResult(t, rep, ResultPass, "")
-		if rep.Imports[0].Expired != 2 || !rep.Imports[0].Pinned {
-			t.Fatalf("import = %+v", rep.Imports[0])
+		wantResult(t, rep, ResultIncomplete, "")
+		if rep.Imports[0].Expired != 2 || !rep.Imports[0].Pinned || !rep.Imports[0].ProvesStubs || rep.UnprovenStubs != 1 || rep.UnprovenStubList[0].EventID != "a-att-1" {
+			t.Fatalf("import = %+v, unproven %+v", rep.Imports[0], rep.UnprovenStubList)
 		}
 		if s := ImportSummary(rep.Imports[0]); !strings.Contains(s, "2 expired") {
 			t.Fatalf("summary = %q", s)
 		}
 	})
+	// A move whose handoff is a stub proves none of its stubs (#2666 review
+	// fix 2): nothing fixes its list any more.
 	t.Run("retention cut the handoff and every record", func(t *testing.T) {
 		rep := verifyLocal(t, "node-b", stubbed(1, 2, 3, 4), pins)
-		wantResult(t, rep, ResultPass, "")
+		wantResult(t, rep, ResultIncomplete, "")
 		imp := rep.Imports[0]
-		if !imp.OK || !imp.HandoffExpired || imp.Expired != 3 || !imp.Pinned || !imp.At.Equal(handoff.Time) {
+		if !imp.OK || !imp.HandoffExpired || imp.Expired != 3 || !imp.Pinned || imp.ProvesStubs || rep.UnprovenStubs != 4 || !imp.At.Equal(handoff.Time) {
 			t.Fatalf("import = %+v", imp)
 		}
 		if s := ImportSummary(imp); !strings.Contains(s, "expired, not checked") || strings.Contains(s, "match") {
@@ -623,8 +643,12 @@ func TestVerifyStubsMustBeOlderThanRetention(t *testing.T) {
 	now := t0.Add(48 * time.Hour)
 	verify := func(chain []Event, pins PinLookup, flag time.Duration) NodeReport {
 		t.Helper()
+		// A head an hour after the last record proves the stub nearest
+		// before it, the move's last, when it was stored before the cutoff.
+		last := chain[len(chain)-1]
+		head := WitnessedHead{HeadHex: last.EventHash, At: last.Time.Add(time.Hour), Ref: "head"}
 		rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: t0.Add(-24 * time.Hour), Now: now, MaxLag: time.Hour,
-			Local: bytes.NewReader(ndjson(chain)), NoWitness: true, Pins: pins, Retention: flag})
+			Local: bytes.NewReader(ndjson(chain)), Heads: []WitnessedHead{head}, Pins: pins, Retention: flag})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -655,11 +679,13 @@ func TestVerifyStubsMustBeOlderThanRetention(t *testing.T) {
 		{"a flag longer than the pin wins", secs(old, 1, 2, 3, 4), 30, 60 * 24 * time.Hour, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, "inside the retention of 60d"},
 		{"a source that never cuts", secs(old, 1, 2, 3, 4), 0, month, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, "never cuts"},
 		{"the oldest, forty days old: retention's", secs(old, 1, 2, 3, 4), 30, month, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, ""},
-		{"no flag: the pin alone decides", secs(old, 1, 2, 3, 4), 30, 0, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, ""},
+		// The pin alone decides the stub's age, but with no cutoff no head
+		// can prove it.
+		{"no flag: the pin alone decides", secs(old, 1, 2, 3, 4), 30, 0, func(f []Event) { f[2] = stubAt(f[2], f[2].Time) }, "INCOMPLETE:not checked (no retention given)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			carried, handoff := carryAt("node-a", "node-b", GenesisPrevHash, tc.times, "a", tc.times[0].Add(time.Hour), tc.days)
-			pins := &fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: handoff.Time.Add(time.Second)}}}
+			pins := (&fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: handoff.Time.Add(time.Second)}}}).noted(handoff, "node-b", len(carried))
 			f := frameFor("node-b", "node-a", handoff, carried)
 			if tc.mutate != nil {
 				tc.mutate(f)
@@ -669,6 +695,13 @@ func TestVerifyStubsMustBeOlderThanRetention(t *testing.T) {
 				wantResult(t, rep, ResultPass, "")
 				if s := ImportSummary(rep.Imports[0]); tc.mutate != nil && !strings.Contains(s, "1 expired (retention 30d)") {
 					t.Fatalf("summary = %q", s)
+				}
+				return
+			}
+			if w, ok := strings.CutPrefix(tc.want, "INCOMPLETE:"); ok {
+				wantResult(t, rep, ResultIncomplete, "")
+				if !strings.Contains(strings.Join(rep.Warnings, "\n"), w) || !strings.Contains(ImportSummary(rep.Imports[0]), "1 expired (retention 30d)") {
+					t.Fatalf("warnings %q, summary %q", rep.Warnings, ImportSummary(rep.Imports[0]))
 				}
 				return
 			}
@@ -702,7 +735,9 @@ func TestVerifyStubsMustBeOlderThanRetention(t *testing.T) {
 		want      string
 	}{
 		{"young, flag 30d", young, young.Add(time.Hour), month, "inside the retention of 30d"},
-		{"old, flag 30d", old, old.Add(time.Hour), month, ""},
+		// Old enough, but a move whose handoff is a stub proves none of its
+		// stubs (#2666 review fix 2). The head proves only the last.
+		{"old, flag 30d", old, old.Add(time.Hour), month, "INCOMPLETE:2 retention stub(s) are not proven"},
 		{"old, no flag", old, old.Add(time.Hour), 0, "no retention is known"},
 		// Old records moved two days ago: the records may be cut, the
 		// handoff not yet.
@@ -710,16 +745,17 @@ func TestVerifyStubsMustBeOlderThanRetention(t *testing.T) {
 	} {
 		t.Run("stubbed handoff/"+tc.name, func(t *testing.T) {
 			carried, handoff := carryAt("node-a", "node-b", GenesisPrevHash, secs(tc.base, 1, 2), "a", tc.handoffAt, 30)
-			pins := &fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: handoff.Time.Add(time.Second)}}}
+			pins := (&fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: handoff.Time.Add(time.Second)}}}).noted(handoff, "node-b", len(carried))
 			f := frameFor("node-b", "node-a", handoff, carried)
 			for i := 1; i < len(f); i++ {
 				f[i] = stubAt(f[i], f[i].Time)
 			}
 			rep := verify(relink(GenesisPrevHash, f), pins, tc.flag)
-			if tc.want == "" {
-				wantResult(t, rep, ResultPass, "")
-				if !rep.Imports[0].HandoffExpired || !strings.Contains(ImportSummary(rep.Imports[0]), "expired, not checked (retention 30d)") {
-					t.Fatalf("import %+v", rep.Imports[0])
+			if w, ok := strings.CutPrefix(tc.want, "INCOMPLETE:"); ok {
+				wantResult(t, rep, ResultIncomplete, "")
+				if imp := rep.Imports[0]; !imp.HandoffExpired || imp.ProvesStubs || !strings.Contains(ImportSummary(imp), "expired, not checked (retention 30d)") ||
+					!strings.Contains(strings.Join(rep.Warnings, "\n"), w) {
+					t.Fatalf("import %+v, warnings %q", imp, rep.Warnings)
 				}
 				return
 			}
@@ -829,8 +865,10 @@ func TestVerifyExpectedImports(t *testing.T) {
 	oneDay := 1
 	pinnedRetention := expect
 	pinnedRetention.RetentionDays = &oneDay
-	if rep := verifyWith(stubbed, pins, pinnedRetention); rep.Result != ResultPass || len(rep.MissingImports) != 0 {
-		t.Fatalf("an import retention cut: %s %q", rep.Result, rep.Problems)
+	// Its handoff is a stub, so the pin proves none of its stubs (#2666
+	// review fix 2): INCOMPLETE, but no move is missing.
+	if rep := verifyWith(stubbed, pins, pinnedRetention); rep.Result != ResultIncomplete || len(rep.MissingImports) != 0 || rep.Imports[0].ProvesStubs {
+		t.Fatalf("an import retention cut: %s %q, imports %+v", rep.Result, rep.Problems, rep.Imports)
 	}
 	retention = 0
 	// A header alone holds nothing: one whose handoff does not check out.

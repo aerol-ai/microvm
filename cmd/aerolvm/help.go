@@ -843,7 +843,7 @@ Results, per node and overall (the worst wins):
               retention stub is not proven: no head the witness stored
               before now minus --retention names it or a record after it
               with only whole records between, and no pinned move holds
-              it (exit 3)
+              it with a later stub of the same move (exit 3)
 
 Flags:
   --witness URL     the witness bucket and prefix (SB_AUDIT_WITNESS_S3_*)

@@ -188,7 +188,7 @@ func (s *Service) secretAuditPruneAnchor(ctx context.Context, cutoff time.Time) 
 		}
 		ra := auditlog.RetentionAnchor{Day: h.Day, Head: auditlog.WitnessedHead{HeadHex: h.HeadHex, At: h.StoredAt}}
 		if !ra.StoredInItsDay() || !h.StoredAt.Before(cutoff) {
-			slog.Warn("audit retention: the witness stored the retention anchor after its day ended; this prune cuts no stub",
+			slog.Warn("audit retention: the witness stored the retention anchor outside its day, or not before the cutoff; this prune cuts no stub",
 				"node", id, "day", h.Day.Format("2006-01-02"), "stored_at", h.StoredAt)
 			return a
 		}

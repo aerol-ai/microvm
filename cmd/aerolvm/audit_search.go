@@ -306,7 +306,7 @@ func auditNodeInput(ctx context.Context, reader *auditwitness.Reader, pins *witn
 		if pins != nil {
 			in.Pins = pins
 		}
-		in.HiddenKeys, in.NewestWitnessDay = hist.HiddenKeys, hist.NewestDay
+		in.HiddenKeys, in.BadDayKeys, in.NewestWitnessDay = hist.HiddenKeys, hist.BadDayKeys, hist.NewestDay
 		for _, h := range hist.Heads {
 			in.Heads = append(in.Heads, auditlog.WitnessedHead{HeadHex: h.HeadHex, At: h.LastModified, Ref: h.Key + "@" + h.VersionID})
 		}
@@ -314,15 +314,11 @@ func auditNodeInput(ctx context.Context, reader *auditwitness.Reader, pins *witn
 			in.Prior = &auditlog.WitnessedHead{HeadHex: p.HeadHex, At: p.LastModified, Ref: p.Key + "@" + p.VersionID}
 		}
 		// The head that proves the retention stubs before it (#2666).
-		a, err := reader.Anchor(ctx, nodeID, auditlog.AnchorDayFor(now.Add(-in.Retention)))
+		a, day, err := reader.Anchor(ctx, nodeID, auditlog.AnchorDayFor(now.Add(-in.Retention)))
 		if err != nil {
 			return in, func() {}, err
 		}
 		if a != nil {
-			day, err := time.Parse("2006-01-02", a.Day)
-			if err != nil {
-				return in, func() {}, fmt.Errorf("retention anchor %s: %w", a.Key, err)
-			}
 			in.Anchor = &auditlog.RetentionAnchor{Day: day, Head: auditlog.WitnessedHead{HeadHex: a.HeadHex, At: a.LastModified, Ref: a.Key + "@" + a.VersionID}}
 		}
 	}
