@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -349,10 +350,11 @@ func TestRunWorkerServesAndStops(t *testing.T) {
 	}
 }
 
-// A stop that begins before runWorker's ready step: the worker tells
-// sandboxd it never served (its ready pipe ends with no byte), so it must
-// not serve after that. It waits for its stop to exit it instead.
-func TestRunWorkerStoppedBeforeReadyDoesNotServe(t *testing.T) {
+// inProcessWorker readies a runWorker in this process, with no drop and a
+// ready pipe: it returns sandboxd's end of that pipe, the socket path, and
+// the worker's listener once it listens.
+func inProcessWorker(t *testing.T) (ready *os.File, sock string, lns chan net.Listener) {
+	t.Helper()
 	stopDrainState(t)
 	workerEgressSpill.Store(nil)
 	t.Setenv(confineEnv, "")
@@ -365,7 +367,7 @@ func TestRunWorkerStoppedBeforeReadyDoesNotServe(t *testing.T) {
 	t.Cleanup(func() { net.DefaultResolver.PreferGo = prevGo })
 	prev := listenWorker
 	t.Cleanup(func() { listenWorker = prev })
-	lns := make(chan net.Listener, 1)
+	lns = make(chan net.Listener, 1)
 	listenWorker = func(path string) (net.Listener, error) {
 		ln, err := prev(path)
 		if err == nil {
@@ -377,7 +379,7 @@ func TestRunWorkerStoppedBeforeReadyDoesNotServe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
+	t.Cleanup(func() { _ = r.Close() })
 	fd, err := syscall.Dup(int(w.Fd()))
 	if err != nil {
 		t.Fatal(err)
@@ -387,6 +389,30 @@ func TestRunWorkerStoppedBeforeReadyDoesNotServe(t *testing.T) {
 	// A worker run in this process by another test may have left its
 	// handler: only this one must see the signal.
 	signal.Reset(syscall.SIGTERM)
+	return r, filepath.Join(shortTempDir(t), "w.sock"), lns
+}
+
+// awaitStoppedWorker waits for a runWorker stopped before its ready step
+// to return errStoppedBeforeReady. One that serves instead has its
+// listener closed, so it returns; one that never returns is left behind.
+func awaitStoppedWorker(t *testing.T, done <-chan error, lns <-chan net.Listener) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errStoppedBeforeReady) {
+			t.Fatalf("runWorker returned %v, want errStoppedBeforeReady", err)
+		}
+	case <-time.After(20 * time.Second):
+		_ = (<-lns).Close()
+		t.Fatal("runWorker did not return after its stop's exit: it serves, or it never saw the exit")
+	}
+}
+
+// A stop that begins before runWorker's ready step: the worker tells
+// sandboxd it never served (its ready pipe ends with no byte), so it must
+// not serve after that. It waits for its stop to exit it instead.
+func TestRunWorkerStoppedBeforeReadyDoesNotServe(t *testing.T) {
+	r, sock, lns := inProcessWorker(t)
 	codes := make(chan int, 1)
 	workerExit = func(code int) { codes <- code }
 	t.Cleanup(func() { workerExit = os.Exit })
@@ -406,23 +432,112 @@ func TestRunWorkerStoppedBeforeReadyDoesNotServe(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { beforeReadyStep = nil })
-	sock := filepath.Join(shortTempDir(t), "w.sock")
 	done := make(chan error, 1)
 	go func() { done <- RunCLI([]string{sock}) }()
-	select {
-	case err := <-done:
-		if !errors.Is(err, errStoppedBeforeReady) {
-			t.Fatalf("runWorker returned %v, want errStoppedBeforeReady", err)
-		}
-	case <-time.After(20 * time.Second):
-		// It serves: close its listener, so it returns.
-		_ = (<-lns).Close()
-		<-done
-		t.Fatal("the worker served after a stop that began before its ready step")
-	}
+	awaitStoppedWorker(t, done, lns)
 	got, err := io.ReadAll(r)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("sandboxd read %q %v, want the end of the pipe (never served)", got, err)
+	}
+}
+
+// A stop that began before the ready step is still in its drain when the
+// ready step runs. runWorker must wait for the stop's exit: a return
+// before it lets main exit the worker first, with status 1, while its stop
+// still drains. The stop is held in its drain, then in its exit, and
+// runWorker must not return at either point.
+func TestRunWorkerWaitsForItsStopToExit(t *testing.T) {
+	r, sock, lns := inProcessWorker(t)
+	var mu sync.Mutex
+	var order []string
+	note := func(s string) {
+		mu.Lock()
+		order = append(order, s)
+		mu.Unlock()
+	}
+	stopBegan, drain, exit := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	exitEntered, exited := make(chan int, 1), make(chan struct{})
+	var drainOnce, exitOnce sync.Once
+	letDrain := func() { drainOnce.Do(func() { close(drain) }) }
+	letExit := func() { exitOnce.Do(func() { close(exit) }) }
+	workerStopRefused = func(workerServer) {
+		close(stopBegan)
+		<-drain
+	}
+	workerExit = func(code int) {
+		exitEntered <- code
+		<-exit
+		note("exit")
+		close(exited)
+	}
+	keepStandIn := false
+	t.Cleanup(func() {
+		workerStopRefused = nil
+		if !keepStandIn {
+			workerExit = os.Exit
+		}
+	})
+	// Runs first: let the stop end, and wait for its stood-in exit, before
+	// workerExit is os.Exit again. After an early return the stop still
+	// runs, and must not reach the real os.Exit.
+	t.Cleanup(func() {
+		letDrain()
+		letExit()
+		select {
+		case <-exited:
+		case <-time.After(10 * time.Second):
+			keepStandIn = true
+			t.Error("the stop never reached its exit")
+		}
+	})
+	beforeReadyStep = func() {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Error(err)
+			return
+		}
+		select {
+		case <-stopBegan:
+		case <-time.After(10 * time.Second):
+			t.Error("SIGTERM did not start the stop")
+		}
+	}
+	t.Cleanup(func() { beforeReadyStep = nil })
+	done := make(chan error, 1)
+	go func() {
+		err := RunCLI([]string{sock})
+		note("return")
+		done <- err
+	}()
+	// The ready step is over once the pipe ends, with no byte.
+	if got, err := io.ReadAll(r); err != nil || len(got) != 0 {
+		t.Fatalf("sandboxd read %q %v, want the end of the pipe (never served)", got, err)
+	}
+	// Nothing can end runWorker's wait while the stop is held, so a return
+	// within the bound is an early one.
+	returnsEarly := func(while string) {
+		select {
+		case err := <-done:
+			t.Fatalf("runWorker returned %v while its stop %s", err, while)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	returnsEarly("was still draining")
+	letDrain()
+	select {
+	case code := <-exitEntered:
+		if code != 0 {
+			t.Fatalf("exit status %d, want 0", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop never reached its exit")
+	}
+	returnsEarly("was in its exit")
+	letExit()
+	awaitStoppedWorker(t, done, lns)
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(order, []string{"exit", "return"}) {
+		t.Fatalf("order %v, want the stop's exit, then runWorker's return", order)
 	}
 }
 

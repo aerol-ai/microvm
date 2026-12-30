@@ -112,7 +112,9 @@ func TestStopWorkerExitStatus(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer pr.Close()
-				signalReady(pw)
+				if !signalReady(pw) {
+					t.Error("signalReady did not say stopped after the stop")
+				}
 				if workerReadyPipe.Load() != nil {
 					t.Fatal("the worker kept the pipe after its stop")
 				}
