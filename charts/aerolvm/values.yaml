@@ -1185,11 +1185,11 @@ cluster:
       keyStore:
         # awskms, the only one for now.
         provider: ""
-        # The key: a key id, key ARN, alias name or alias ARN. A plain
-        # value: it names the key and grants nothing.
+        # The key's ARN, or an alias ARN: arn:aws:kms:<region>:<account>:key/<id>.
+        # The servers call KMS in its region. A bare key id or alias name
+        # is refused: it names no region. A plain value: it names the key
+        # and grants nothing.
         awsKMSKeyID: ""
-        # The key's region, when the servers' identity gives none.
-        awsRegion: ""
         serviceAccountAnnotations: {}
   # The Kubernetes agent-sandbox API (C17; docs: Kubernetes API): the
   # gateways serve agents.x-k8s.io/v1beta1 Sandbox, so `kubectl get

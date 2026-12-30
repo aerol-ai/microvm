@@ -94,11 +94,17 @@ func TestChartControlOnlyKeyStore(t *testing.T) {
 		{"another provider", slices.Concat(controlOnly, keyStore, []string{"--set", "cluster.orchestrator.controlOnly.keyStore.provider=vault"}),
 			`keyStore.provider must be awskms, the only key store for now, got "vault"`},
 		{"no key", slices.Concat(controlOnly, []string{"--set", "cluster.orchestrator.controlOnly.keyStore.provider=awskms"}),
-			"keyStore.awsKMSKeyID must name the key"},
-		{"a key with a space", slices.Concat(controlOnly, keyStore, []string{"--set", "cluster.orchestrator.controlOnly.keyStore.awsKMSKeyID=alias/a b"}),
-			"keyStore.awsKMSKeyID must name the key"},
-		{"a key too long", slices.Concat(controlOnly, keyStore, []string{"--set", "cluster.orchestrator.controlOnly.keyStore.awsKMSKeyID=" + strings.Repeat("k", 2049)}),
-			"keyStore.awsKMSKeyID must name the key"},
+			"keyStore.awsKMSKeyID must be the key's ARN or an alias ARN"},
+		{"a key with a space", slices.Concat(controlOnly, keyStore, []string{"--set", "cluster.orchestrator.controlOnly.keyStore.awsKMSKeyID=arn:aws:kms:eu-west-1:111122223333:alias/a b"}),
+			"keyStore.awsKMSKeyID must be the key's ARN or an alias ARN"},
+		{"a key too long", slices.Concat(controlOnly, keyStore, []string{"--set", "cluster.orchestrator.controlOnly.keyStore.awsKMSKeyID=" + key + strings.Repeat("k", 2049)}),
+			"keyStore.awsKMSKeyID must be the key's ARN or an alias ARN"},
+		{"a bare key id", slices.Concat(controlOnly, keyStore, []string{"--set", "cluster.orchestrator.controlOnly.keyStore.awsKMSKeyID=1234abcd-12ab-34cd-56ef-1234567890ab"}),
+			`keyStore.awsKMSKeyID must be the key's ARN or an alias ARN (arn:aws:kms:<region>:<account>:key/<id> or :alias/<name>), got "1234abcd-12ab-34cd-56ef-1234567890ab"`},
+		{"an alias name", slices.Concat(controlOnly, keyStore, []string{"--set", "cluster.orchestrator.controlOnly.keyStore.awsKMSKeyID=alias/control-ring"}),
+			"keyStore.awsKMSKeyID must be the key's ARN or an alias ARN"},
+		{"another service's ARN", slices.Concat(controlOnly, keyStore, []string{"--set", "cluster.orchestrator.controlOnly.keyStore.awsKMSKeyID=arn:aws:iam::111122223333:role/servers"}),
+			"keyStore.awsKMSKeyID must be the key's ARN or an alias ARN"},
 		{"a trial cell the shared operator runs", slices.Concat(hostedTrialFlags, keyStore),
 			"keyStore needs an operator of the cell's own"},
 	} {
@@ -108,4 +114,28 @@ func TestChartControlOnlyKeyStore(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An alias ARN names its region too, so the chart takes it as it takes a
+// key ARN.
+func TestChartControlOnlyKeyStoreAliasARN(t *testing.T) {
+	helm := chartHelm(t)
+	const alias = "arn:aws:kms:eu-west-1:111122223333:alias/control-ring"
+	out, err := renderChart(helm, append(slices.Concat(chartClusterFlags, []string{
+		"--set", "cluster.orchestrator.controlOnly.enabled=true", "--set", "identity.enabled=true",
+		"--set", "cluster.orchestrator.controlOnly.keyStore.provider=awskms",
+		"--set", "cluster.orchestrator.controlOnly.keyStore.awsKMSKeyID=" + alias,
+	}), "--show-only", "templates/cluster.yaml")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range chartDocs(t, out) {
+		if d["kind"] == "AerolCluster" {
+			if got := dig(d, "spec", "orchestrator", "controlOnly", "keyStore")["awsKMSKeyID"]; got != alias {
+				t.Fatalf("awsKMSKeyID %v, want %s", got, alias)
+			}
+			return
+		}
+	}
+	t.Fatal("the render has no AerolCluster")
 }

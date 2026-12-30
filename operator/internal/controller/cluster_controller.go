@@ -721,6 +721,9 @@ func refuseSpec(c *v1.AerolCluster) string {
 	if why := refuseOrchestrator(c); why != "" {
 		return why
 	}
+	if why := refuseKeyStore(c); why != "" {
+		return why
+	}
 	if why := refuseRestore(c); why != "" {
 		return why
 	}

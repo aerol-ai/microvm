@@ -389,14 +389,13 @@ type ControlRingKeyStore struct {
 	// Provider is the key store: awskms, the only one for now.
 	// +kubebuilder:validation:Enum=awskms
 	Provider string `json:"provider"`
-	// AWSKMSKeyID is the AWS KMS key that wraps the ring: a key id, key
-	// ARN, alias name or alias ARN (SB_SECRET_AWS_KMS_KEY_ID). A plain
-	// value, not a Secret: it names the key and grants nothing. With an
-	// ARN the servers call KMS in the key's region (AWS_REGION); with a
-	// bare id or alias name, in the region their AWS identity gives.
-	// +kubebuilder:validation:MinLength=1
+	// AWSKMSKeyID is the AWS KMS key that wraps the ring, as its key ARN or
+	// alias ARN (SB_SECRET_AWS_KMS_KEY_ID). A plain value, not a Secret: it
+	// names the key and grants nothing. The servers call KMS in the ARN's
+	// region (AWS_REGION). A bare key id or alias name is refused: it names
+	// no region, and EKS Pod Identity gives the servers none.
 	// +kubebuilder:validation:MaxLength=2048
-	// +kubebuilder:validation:Pattern=`^\S+$`
+	// +kubebuilder:validation:Pattern=`^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:(key|alias)/\S+$`
 	AWSKMSKeyID string `json:"awsKMSKeyID"`
 	// ServiceAccountAnnotations go on <cluster>-server, such as IRSA's
 	// eks.amazonaws.com/role-arn. They may change while the cell runs: a

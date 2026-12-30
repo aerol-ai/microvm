@@ -526,14 +526,13 @@ spec:
                         properties:
                           awsKMSKeyID:
                             description: |-
-                              AWSKMSKeyID is the AWS KMS key that wraps the ring: a key id, key
-                              ARN, alias name or alias ARN (SB_SECRET_AWS_KMS_KEY_ID). A plain
-                              value, not a Secret: it names the key and grants nothing. With an
-                              ARN the servers call KMS in the key's region (AWS_REGION); with a
-                              bare id or alias name, in the region their AWS identity gives.
+                              AWSKMSKeyID is the AWS KMS key that wraps the ring, as its key ARN or
+                              alias ARN (SB_SECRET_AWS_KMS_KEY_ID). A plain value, not a Secret: it
+                              names the key and grants nothing. The servers call KMS in the ARN's
+                              region (AWS_REGION). A bare key id or alias name is refused: it names
+                              no region, and EKS Pod Identity gives the servers none.
                             maxLength: 2048
-                            minLength: 1
-                            pattern: ^\S+$
+                            pattern: ^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:(key|alias)/\S+$
                             type: string
                           provider:
                             description: 'Provider is the key store: awskms, the only

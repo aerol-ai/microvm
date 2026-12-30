@@ -104,7 +104,7 @@ func TestControlRingStampFollowsRecord(t *testing.T) {
 	}{
 		{name: "no record, no keyStore"},
 		{name: "no record, a keyStore", key: testKMSKey, wantKey: testKMSKey, wantRegion: "eu-west-1"},
-		{name: "no record, a key by its alias name", key: "alias/control-ring", wantKey: "alias/control-ring", wantRegion: "<unset>"},
+		{name: "no record, an alias ARN", key: "arn:aws:kms:us-east-1:111122223333:alias/control-ring", wantKey: "arn:aws:kms:us-east-1:111122223333:alias/control-ring", wantRegion: "us-east-1"},
 		{name: "recorded wrapped, keyStore removed", rec: custodyWrappedRec(testKMSKey), wantKey: testKMSKey, wantRegion: "eu-west-1"},
 		{name: "recorded wrapped, another key", key: testKMSKeyNew, rec: custodyWrappedRec(testKMSKey), wantKey: testKMSKey, wantRegion: "eu-west-1"},
 		{name: "recorded plain, keyStore added", key: testKMSKey, rec: custodyFileRec()},
@@ -643,7 +643,7 @@ func TestControlRingSharedOperatorRefusesKeyStore(t *testing.T) {
 		{name: "an operator of its own"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, _, cl := sharedClusterRig(t, withKeyStore(trialIn(ns), testKMSKey))
+			r, _, cl := sharedClusterRig(t, withKeyStore(trialIn(ns), testKMSKey), templatesIn(t, ns))
 			r.TrialsOnly = tc.trialsOnly
 			_, c := reconcileIn(t, r, ns)
 			cond := meta.FindStatusCondition(c.Status.Conditions, CondRefused)
@@ -676,5 +676,84 @@ func TestControlRingSharedOperatorRefusesKeyStore(t *testing.T) {
 				t.Fatalf("nodes %d, accounts %d; want server 0 and no account", n, a)
 			}
 		})
+	}
+}
+
+// The key must be a KMS key or alias ARN: the servers call KMS in its
+// region, and a bare key id or alias name names none (EKS Pod Identity
+// gives none either). Refused through the whole reconcile too, before
+// anything is made.
+func TestRefuseKeyStore(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, refuse string
+	}{
+		{"a key ARN", testKMSKey, ""},
+		{"an alias ARN", "arn:aws:kms:us-east-1:111122223333:alias/control-ring", ""},
+		{"a GovCloud key ARN", "arn:aws-us-gov:kms:us-gov-west-1:111122223333:key/k", ""},
+		{"a bare key id", "1234abcd-12ab-34cd-56ef-1234567890ab", `got "1234abcd-12ab-34cd-56ef-1234567890ab"`},
+		{"an alias name", "alias/control-ring", "must be the key's ARN or an alias ARN"},
+		{"another service's ARN", "arn:aws:iam::111122223333:role/servers", "must be the key's ARN or an alias ARN"},
+		{"an ARN with no region", "arn:aws:kms::111122223333:key/k", "must be the key's ARN or an alias ARN"},
+		{"an ARN with no key", "arn:aws:kms:eu-west-1:111122223333:key/", "must be the key's ARN or an alias ARN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := refuseKeyStore(withKeyStore(controlOnlyCluster(), tc.key))
+			if (tc.refuse == "") != (got == "") || !strings.Contains(got, tc.refuse) {
+				t.Fatalf("refusal %q, want %q", got, tc.refuse)
+			}
+		})
+	}
+	if got := refuseKeyStore(controlOnlyCluster()); got != "" {
+		t.Fatalf("no keyStore refused: %q", got)
+	}
+	if got := refuseKeyStore(testCluster()); got != "" {
+		t.Fatalf("a cell of its own refused: %q", got)
+	}
+
+	c := withKeyStore(controlOnlyCluster(), "alias/control-ring")
+	r, _, cl := clusterRig(t, c)
+	got := reconcileCluster(t, r)
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondRefused)
+	if cond == nil || cond.Reason != "Unsupported" || !strings.Contains(cond.Message, "awsKMSKeyID must be the key's ARN") {
+		t.Fatalf("refused %+v, want Unsupported naming the key", cond)
+	}
+	if n, a := countIn(t, cl, &v1.AerolNodeList{}, testNS), countIn(t, cl, &corev1.ServiceAccountList{}, testNS); n+a != 0 {
+		t.Fatalf("made for a refused key: %d nodes, %d accounts", n, a)
+	}
+}
+
+// A restore of a wrapped cell's server 0 opens the ring through the key
+// store: the restore pod runs as the servers' account, with no API token,
+// and its one container has the custody settings and the key's region. A
+// plain cell's restore keeps the template's account and no such settings.
+func TestRestorePodOfAWrappedCell(t *testing.T) {
+	cell := func(key string) *v1.AerolCluster {
+		c := restoreCluster()
+		c.Spec.Gateways, c.Spec.WorkerPools = v1.GatewaySpec{}, nil
+		c.Spec.Orchestrator = controlOnlyCluster().Spec.Orchestrator
+		return withKeyStore(c, key)
+	}
+	pod, err := restorePod(restoreTemplate(t), cell(testKMSKey), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.Spec.ServiceAccountName != ServerServiceAccount("prod") || pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Fatalf("account %q, automount %v; want %s with no token", pod.Spec.ServiceAccountName, pod.Spec.AutomountServiceAccountToken, ServerServiceAccount("prod"))
+	}
+	if len(pod.Spec.Containers) != 1 {
+		t.Fatalf("%d containers, want the restore alone", len(pod.Spec.Containers))
+	}
+	for name, want := range map[string]string{envKeyCustody: custodyWrapped, envProvider: "awskms", envAWSKMSKey: testKMSKey, "AWS_REGION": "eu-west-1"} {
+		if got := env(pod.Spec.Containers[0], name); got != want {
+			t.Fatalf("restore: %s = %q, want %q", name, got, want)
+		}
+	}
+
+	pod, err = restorePod(restoreTemplate(t), cell(""), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.Spec.ServiceAccountName == ServerServiceAccount("prod") || env(pod.Spec.Containers[0], envKeyCustody) != "<unset>" {
+		t.Fatalf("a plain cell's restore: account %q, custody %q", pod.Spec.ServiceAccountName, env(pod.Spec.Containers[0], envKeyCustody))
 	}
 }

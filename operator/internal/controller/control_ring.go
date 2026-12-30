@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -312,4 +313,25 @@ func sharedKeyStore(c *v1.AerolCluster) string {
 		return ""
 	}
 	return "orchestrator.controlOnly.keyStore is not for a trial cell the shared operator runs: its servers would run as their own ServiceAccount, which the shared operator may not make or run a pod as. Leave keyStore empty, or hand the cell to an operator of its own (the annotation aerolvm.io/operator: namespaced) before it first starts"
+}
+
+// kmsKeyARN is a KMS key or alias ARN, the form the CRD takes
+// (orchestrator.controlOnly.keyStore.awsKMSKeyID).
+var kmsKeyARN = regexp.MustCompile(`^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:(key|alias)/\S+$`)
+
+// refuseKeyStore refuses a key the servers could not reach: the key must
+// be a KMS key or alias ARN, whose region the servers call KMS in
+// (controlRingEnv). A bare key id or alias name names no region, and a
+// server whose identity gives none (EKS Pod Identity) could not wrap the
+// ring, so server 0 would never start. The CRD's pattern refuses the same
+// at admission; this holds when that check did not run (an older CRD).
+func refuseKeyStore(c *v1.AerolCluster) string {
+	if !controlOnly(c) || c.Spec.Orchestrator.ControlOnly.KeyStore == nil {
+		return ""
+	}
+	id := c.Spec.Orchestrator.ControlOnly.KeyStore.AWSKMSKeyID
+	if kmsKeyARN.MatchString(id) && kmsARNRegion(id) != "" {
+		return ""
+	}
+	return fmt.Sprintf("orchestrator.controlOnly.keyStore.awsKMSKeyID must be the key's ARN or an alias ARN (arn:aws:kms:<region>:<account>:key/<id> or :alias/<name>), got %q: the servers call KMS in the ARN's region", id)
 }
