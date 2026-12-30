@@ -91,6 +91,64 @@ func TestSignalReadyToAGoneSandboxd(t *testing.T) {
 	signalDrained()
 }
 
+// A stop whose drain runs after the ready byte went out, and before the
+// worker kept the pipe, still sends the drained byte. sandboxd may stop a
+// worker as soon as it reads the ready byte, so its SIGTERM can land in
+// that gap. The drain used to find no pipe there and send nothing: a
+// worker whose exit then outlasted the grace was marked killed though its
+// drain landed (CI, TestSupervisorNotesUndrainedEnds).
+func TestSignalDrainedWaitsForTheReadyPipe(t *testing.T) {
+	workerReadyPipe.Store(nil)
+	t.Cleanup(func() { workerReadyPipe.Store(nil) })
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	written, release := make(chan struct{}), make(chan struct{})
+	readyByteWritten = func() {
+		close(written)
+		<-release
+	}
+	t.Cleanup(func() { readyByteWritten = nil })
+	readied := make(chan struct{})
+	go func() {
+		signalReady(w)
+		close(readied)
+	}()
+	<-written
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(r, one); err != nil || one[0] != 1 {
+		t.Fatalf("read %v %v, want the ready byte", one, err)
+	}
+	// sandboxd read the ready byte and stops the worker: the drain runs
+	// now, before the pipe is kept.
+	drained := make(chan struct{})
+	go func() {
+		signalDrained()
+		close(drained)
+	}()
+	// A drain that does not wait for the pipe returns at once, having sent
+	// nothing. One that waits is still waiting after this bound, which only
+	// lets the ready step go on.
+	select {
+	case <-drained:
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	<-drained
+	<-readied
+	// A pipe still kept here was missed by the drain: close it, so the read
+	// below ends.
+	if f := workerReadyPipe.Swap(nil); f != nil {
+		_ = f.Close()
+	}
+	got, err := io.ReadAll(r)
+	if err != nil || string(got) != string(rune(workerDrainedByte)) {
+		t.Fatalf("read %q %v after the ready byte, want the drained byte and the end of the pipe", got, err)
+	}
+}
+
 func TestAttachReadyPipe(t *testing.T) {
 	cmd := exec.Command("true")
 	other, err := os.CreateTemp(t.TempDir(), "x")

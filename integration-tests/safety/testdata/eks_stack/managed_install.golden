@@ -72,6 +72,121 @@ metadata:
   name: aerolvm-system
 ---- end
 kubectl label namespace aerolvm-system pod-security.kubernetes.io/enforce=restricted --overwrite
+helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d /tmp
+helm upgrade --install cert-manager-approver-policy /tmp/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/values-approver-policy.yaml --wait --timeout 5m
+---- values /tmp/values-approver-policy.yaml
+image:
+  digest: sha256:b516dba9e41d8e29957fa8f16479fb109741f7d3f418ef6aa2b47221dfdd5ef3
+app:
+  approveSignerNames:
+    - clusterissuers.cert-manager.io/aerolvm-root
+    - clusterissuers.cert-manager.io/aerolvm-data-plane-ca
+    - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-selfsigned
+    - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-ca
+---- end
+kubectl apply -f -
+# The orchestrator's sub-CA, as the operator asks for it: a CA with
+# organization AerolVM, for at most the operator's sub-CA lifetime.
+# Its path length and extended key usage are checked by the operator
+# before it asks (pkg/enrollwire), and approver-policy has no field
+# for them.
+apiVersion: policy.cert-manager.io/v1alpha1
+kind: CertificateRequestPolicy
+metadata: { name: aerolvm-operator-sub-ca }
+spec:
+  allowed:
+    isCA: true
+    commonName: { value: "*", required: true }
+    subject:
+      organizations: { values: [AerolVM], required: true }
+    usages: ["cert sign", "crl sign", "digital signature", "server auth", "client auth"]
+  constraints:
+    maxDuration: 8760h
+  selector:
+    issuerRef: { name: aerolvm-root, kind: ClusterIssuer, group: cert-manager.io }
+    namespace: { matchNames: [aerolvm-system] }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: aerolvm-operator-sub-ca, namespace: aerolvm-system }
+rules:
+  - apiGroups: [policy.cert-manager.io]
+    resources: [certificaterequestpolicies]
+    verbs: [use]
+    resourceNames: [aerolvm-operator-sub-ca]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: aerolvm-operator-sub-ca, namespace: aerolvm-system }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-operator-sub-ca }
+subjects:
+  - { kind: ServiceAccount, name: aerolvm-operator, namespace: aerolvm-system }
+---
+# The gateways' and workers' certificates, which the operator makes
+# in the cell's two namespaces and cert-manager asks for
+# (charts/aerolvm/examples/approver-policy-external-ca.yaml, less a
+# server's names: a remote cell runs none).
+apiVersion: policy.cert-manager.io/v1alpha1
+kind: CertificateRequestPolicy
+metadata: { name: aerolvm-nodes }
+spec:
+  allowed:
+    commonName: { value: "*", required: true }
+    dnsNames: { values: [aerolvm-cluster-node], required: true }
+    uris: { values: ["node:*", "aerolvm-role:ingress", "aerolvm-role:worker"], required: true }
+    usages: ["digital signature", "server auth", "client auth"]
+  constraints:
+    privateKey: { algorithm: ECDSA }
+  selector:
+    issuerRef: { name: aerolvm-data-plane-ca, kind: ClusterIssuer, group: cert-manager.io }
+    namespace: { matchNames: [aerolvm-system, aerolvm-workers] }
+---
+# The operator webhook's CA, from its own self-signed Issuer (not
+# under the cell's root), and the webhook's serving certificate.
+# The chart's issuerRef names no group, and a request copies it,
+# so these select by kind and name alone.
+apiVersion: policy.cert-manager.io/v1alpha1
+kind: CertificateRequestPolicy
+metadata: { name: aerolvm-operator-webhook-ca }
+spec:
+  allowed:
+    isCA: true
+    commonName: { value: aerolvm-operator-ca, required: true }
+    usages: ["digital signature", "key encipherment", "cert sign"]
+  selector:
+    issuerRef: { name: aerolvm-operator-selfsigned, kind: Issuer }
+    namespace: { matchNames: [aerolvm-system] }
+---
+apiVersion: policy.cert-manager.io/v1alpha1
+kind: CertificateRequestPolicy
+metadata: { name: aerolvm-operator-webhook }
+spec:
+  allowed:
+    dnsNames:
+      values: [aerolvm-operator.aerolvm-system.svc, aerolvm-operator.aerolvm-system.svc.cluster.local]
+      required: true
+    usages: ["digital signature", "key encipherment"]
+  selector:
+    issuerRef: { name: aerolvm-operator-ca, kind: Issuer }
+    namespace: { matchNames: [aerolvm-system] }
+---
+# cert-manager asks for the three above for the Certificates.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: aerolvm-cert-manager-policies }
+rules:
+  - apiGroups: [policy.cert-manager.io]
+    resources: [certificaterequestpolicies]
+    verbs: [use]
+    resourceNames: [aerolvm-nodes, aerolvm-operator-webhook-ca, aerolvm-operator-webhook]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: aerolvm-cert-manager-policies }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: aerolvm-cert-manager-policies }
+subjects:
+  - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
+---- end
 kubectl apply -f -
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
@@ -110,6 +225,14 @@ kind: ClusterIssuer
 metadata: { name: aerolvm-data-plane-ca }
 spec: { ca: { secretName: aerolvm-data-plane-ca } }
 ---- end
+kubectl -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+kubectl -n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}
+kubectl -n cert-manager patch certificaterequest aerolvm-root-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmStackInstaller","message":"The EKS stack installer approves this trial CA once","lastTransitionTime":"2026-12-29T00:00:00Z"}}]
+kubectl -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+kubectl -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+kubectl -n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}
+kubectl -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmStackInstaller","message":"The EKS stack installer approves this trial CA once","lastTransitionTime":"2026-12-29T00:00:00Z"}}]
+kubectl -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
 kubectl -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca --for=condition=Ready --timeout=5m
 kubectl -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}
 kubectl -n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}
@@ -251,7 +374,9 @@ metadata:
 kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found
 kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s
 kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found
+aerolvm k8s verify --help
+aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --no-probes
 ---- respond
 SUCCESS
 AerolVM 0.7.7 is running and linked to Aerol.
-not run: the cell is linked to Aerol (Enrolled), and aerolvm k8s verify needs an API token from Aerol's orchestrator for its sandbox probes; run it after aerolvm login
+passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login to test the sandboxes' walls

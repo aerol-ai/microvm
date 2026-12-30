@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 )
@@ -114,6 +115,17 @@ func takeReadyFD() *os.File {
 // keeps it for signalDrained.
 var workerReadyPipe atomic.Pointer[os.File]
 
+// workerReadyMu makes signalReady's ready byte and its keeping of the pipe
+// one step, as signalDrained sees them. sandboxd may stop a worker as soon
+// as it reads the ready byte, so a stop's drain can run before the pipe is
+// kept. It then found no pipe and sent no drained byte, and a worker whose
+// exit outlasted the grace was marked killed though its drain landed.
+var workerReadyMu sync.Mutex
+
+// readyByteWritten, when set, runs after the ready byte is written and
+// before the pipe is kept (tests: a stop that comes in between).
+var readyByteWritten func()
+
 // signalReady writes the ready byte and keeps the pipe for signalDrained.
 // A failed write (the slot already ended) changes nothing: sandboxd's poll
 // still finds the worker, and the pipe is closed.
@@ -121,9 +133,14 @@ func signalReady(f *os.File) {
 	if f == nil {
 		return
 	}
+	workerReadyMu.Lock()
+	defer workerReadyMu.Unlock()
 	if _, err := f.Write([]byte{1}); err != nil {
 		_ = f.Close()
 		return
+	}
+	if hook := readyByteWritten; hook != nil {
+		hook()
 	}
 	workerReadyPipe.Store(f)
 }
@@ -131,9 +148,12 @@ func signalReady(f *os.File) {
 // signalDrained tells sandboxd the stop's last write landed
 // (workerDrainedByte), and closes the pipe. The worker exits next; Stop
 // may kill it before that exit ends, and marks nothing then. A failed write
-// leaves sandboxd the stop file, or the exit status, as before.
+// leaves sandboxd the stop file, or the exit status, as before. A drain
+// that runs while the ready byte goes out waits for the pipe to be kept.
 func signalDrained() {
+	workerReadyMu.Lock()
 	f := workerReadyPipe.Swap(nil)
+	workerReadyMu.Unlock()
 	if f == nil {
 		return
 	}
