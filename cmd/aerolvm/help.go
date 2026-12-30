@@ -862,8 +862,10 @@ records not exported yet. Run it anywhere but the node you are auditing.
 Results, per node and overall (the worst wins):
   PASS        every head in the window links to the next one (exit 0)
   FAIL        a head is forged or rolled back, a link is missing, the export
-              forks, or a head key was hidden (exit 1; also used when the
-              check cannot run)
+              forks, a head key was hidden, or the witness refutes a
+              retention stub: a head it stored after now minus --retention,
+              or the retention anchor, names a record before the stub
+              (exit 1; also used when the check cannot run)
   INCOMPLETE  nothing contradicts the witness, but heads newer than the
               evidence have waited longer than --max-lag, or a
               retention stub is not proven: no head the witness stored
@@ -872,7 +874,9 @@ Results, per node and overall (the worst wins):
               it with a later stub of the same move; or no witnessed head
               names the whole record right before it (for a record in
               a pinned move, the record right before the move's
-              header) (exit 3)
+              header); or the node's own retention checkpoint is more
+              than a day before the cutoff, so it keeps records longer
+              than --retention (exit 3). INCOMPLETE is never a pass
 
 Flags:
   --witness URL     the witness bucket and prefix (SB_AUDIT_WITNESS_S3_*)
@@ -884,8 +888,9 @@ Flags:
                     pinned on the move, whichever is longer; a move the new
                     node holds only as stubs counts as kept only if its pin
                     is that old
-                    It also sets which heads prove a retention stub: give
-                    the servers' real value
+                    It also sets the cutoff retention stubs are judged
+                    against, which the report prints. Give the servers'
+                    real value: a node's own checkpoint never loosens it
   --export URL      the S3 audit export (SB_AUDIT_EXPORT_S3_*)
   --export-dir D    batches saved from a webhook or bus receiver, laid out as
                     D/node=<id>/YYYY/MM/DD/<batch>.jsonl

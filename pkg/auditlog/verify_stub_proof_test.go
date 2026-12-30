@@ -59,7 +59,10 @@ func stubWithLinks(ev Event) []Event { return []Event{RedactForRetention(ev)} }
 // proves it: its writer chose that. Every stub that cannot be proven makes
 // the verdict INCOMPLETE and is named, and none is ever a PASS: probes D
 // and D2 (forged records rejoined by a stub), E1 (two stubs), E2 and E2b
-// (forged records at the start), and E3 (a stub hides a real record).
+// (forged records at the start), and E3 (a stub hides a real record). A
+// stub the witness refutes makes it FAIL: one after a head stored after
+// the cutoff, or after the anchor's record. So every probe among records
+// newer than the cutoff FAILs.
 func TestVerifyProvesEachStub(t *testing.T) {
 	forged := func(rejoin string, at time.Time, prev string) []Event { return forgedThrough(prev, rejoin, at) }
 	for _, tc := range []struct {
@@ -73,6 +76,9 @@ func TestVerifyProvesEachStub(t *testing.T) {
 		// after is how many of them follow a whole record no head names.
 		after int64
 		note  string
+		// refuted are the stubs the witness refutes, each as
+		// "<id> at place <n> (<why>)".
+		refuted []string
 	}{
 		{
 			name: "an honest stub before a head stored before the cutoff",
@@ -110,8 +116,10 @@ func TestVerifyProvesEachStub(t *testing.T) {
 			// right before a stub when no head in the window does.
 			name: "the anchor names the record right before the stub",
 			k:    90, edit: func(*history) func([]Event) []Event { return replaceAt("r-90", stubWithLinks) },
-			mod:  func(h *history, in *NodeInput) { oldHeadsOnly(in, h.evs[99].EventHash); in.Anchor = anchorOf(h) },
-			want: ResultPass,
+			mod: func(h *history, in *NodeInput) { oldHeadsOnly(in, h.evs[99].EventHash); in.Anchor = anchorOf(h) },
+			// An honest writer cuts a stub only at or before its anchor's
+			// record: this stub comes after it, so the anchor refutes it.
+			want: ResultFail, refuted: []string{"r-90 at place 91 (it comes after the retention anchor's record)"},
 		},
 		{
 			name: "a rewritten anchor names the record right before the stub",
@@ -195,7 +203,7 @@ func TestVerifyProvesEachStub(t *testing.T) {
 		{
 			name: "the old heads come before the stub, not after",
 			k:    150, edit: func(*history) func([]Event) []Event { return replaceAt("r-150", stubWithLinks) },
-			want: ResultIncomplete, unproven: []string{"r-150 at place 151"},
+			want: ResultFail, unproven: []string{"r-150 at place 151"}, refuted: []string{"r-150 at place 151 (a head on a record before it was stored after the cutoff)"},
 		},
 		{
 			// The gap #2666 left: forged records before an old head, rejoined
@@ -229,14 +237,16 @@ func TestVerifyProvesEachStub(t *testing.T) {
 		{
 			name: "probe E3: a recent record cut to a stub with its own links",
 			k:    250, edit: func(*history) func([]Event) []Event { return replaceAt("r-250", stubWithLinks) },
-			want: ResultIncomplete, unproven: []string{"r-250 at place 251"},
+			want: ResultFail, unproven: []string{"r-250 at place 251"}, refuted: []string{"r-250 at place 251 (a head on a record before it was stored after the cutoff)"},
 		},
 		{
 			name: "a recent stub dated before the cutoff",
 			k:    250, edit: func(*history) func([]Event) []Event {
 				return replaceAt("r-250", func(ev Event) []Event { s := RedactForRetention(ev); s.Time = t0; return []Event{s} })
 			},
-			want: ResultIncomplete, unproven: []string{"r-250 at place 251"},
+			// The witness's time decides, never the record's: its writer
+			// chose that.
+			want: ResultFail, unproven: []string{"r-250 at place 251"}, refuted: []string{"r-250 at place 251 (a head on a record before it was stored after the cutoff)"},
 		},
 		{
 			name: "probe D: forged records rejoined after a real record",
@@ -245,14 +255,14 @@ func TestVerifyProvesEachStub(t *testing.T) {
 					return append([]Event{ev}, forged(ev.EventHash, ev.Time.Add(time.Minute), ev.EventHash)...)
 				})
 			},
-			want: ResultIncomplete, unproven: []string{"stub at place 254"}, after: 1,
+			want: ResultFail, unproven: []string{"stub at place 254"}, after: 1, refuted: []string{"stub at place 254 (a head on a record before it was stored after the cutoff)"},
 		},
 		{
 			name: "probe D2: forged records in place of a real record",
 			k:    250, edit: func(*history) func([]Event) []Event {
 				return replaceAt("r-250", func(ev Event) []Event { return forged(ev.EventHash, ev.Time, ev.PrevHash) })
 			},
-			want: ResultIncomplete, unproven: []string{"stub at place 253"}, after: 1,
+			want: ResultFail, unproven: []string{"stub at place 253"}, after: 1, refuted: []string{"stub at place 253 (a head on a record before it was stored after the cutoff)"},
 		},
 		{
 			// E1: a first stub with a hash of its writer's choosing, forged
@@ -266,7 +276,8 @@ func TestVerifyProvesEachStub(t *testing.T) {
 					return append([]Event{ev, first}, forged(ev.EventHash, ev.Time.Add(time.Minute), first.EventHash)...)
 				})
 			},
-			want: ResultIncomplete, unproven: []string{"stub-1 at place 252", "stub at place 255"}, after: 2,
+			want: ResultFail, unproven: []string{"stub-1 at place 252", "stub at place 255"}, after: 2,
+			refuted: []string{"stub-1 at place 252 (a head on a record before it was stored after the cutoff)", "stub at place 255 (a head on a record before it was stored after the cutoff)"},
 		},
 		{
 			// E2 and E2b: nothing is old enough for retention to cut, so a
@@ -317,9 +328,18 @@ func TestVerifyProvesEachStub(t *testing.T) {
 				tc.mod(h, &in)
 			}
 			rep := verify(t, in)
-			if rep.Result != tc.want || rep.UnprovenStubs != int64(len(tc.unproven)) || rep.StubsAfterUnnamed != tc.after {
+			if rep.Result != tc.want || rep.UnprovenStubs != int64(len(tc.unproven)) || rep.StubsAfterUnnamed != tc.after || rep.RefutedStubs != int64(len(tc.refuted)) {
 				t.Fatalf("result %s with %d unproven stubs %+v (%d after an unnamed record), want %s with %d (%d); problems %q warnings %q",
 					rep.Result, rep.UnprovenStubs, rep.UnprovenStubList, rep.StubsAfterUnnamed, tc.want, len(tc.unproven), tc.after, rep.Problems, rep.Warnings)
+			}
+			problems := strings.Join(rep.Problems, "\n")
+			for _, name := range tc.refuted {
+				if !strings.Contains(problems, name) {
+					t.Fatalf("the problems do not name %q: %q", name, rep.Problems)
+				}
+			}
+			if (rep.RetentionCutoff != nil) != (in.Retention > 0 && !in.NoWitness) {
+				t.Fatalf("retention cutoff %v with retention %s, no witness %v", rep.RetentionCutoff, in.Retention, in.NoWitness)
 			}
 			warnings := strings.Join(rep.Warnings, "\n")
 			for _, name := range tc.unproven {

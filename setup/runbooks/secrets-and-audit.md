@@ -627,7 +627,8 @@ aerolvm audit verify \
 - **Other flags.** `--node <id>` (repeatable) limits the check to some nodes.
   `--max-lag` (default `15m`) sets how long a head may wait for the export.
   `--retention` (default `30d`) is the servers' `SB_SECRET_AUDIT_RETENTION_DAYS`:
-  it sets which heads can prove a retention stub (below). Give the real value.
+  it sets the cutoff that retention stubs are judged against (below), and
+  the report prints it on the `retention:` line. Give the real value.
   `--region`, `--endpoint` and `--path-style` configure the S3 client.
   `--json` prints a machine-readable report.
 
@@ -636,8 +637,8 @@ Results:
 | Result | Exit code | Meaning | Next step |
 |---|---|---|---|
 | PASS | 0 | Every head in the window links to the evidence | Keep the report |
-| FAIL | 1 | A head is not reached: a rewritten history, a rollback, a foreign head, or missing evidence. Also used when the verifier cannot verify at all | Read the report; it names the head and node. Start at [witness mismatch](#witness-mismatch) |
-| INCOMPLETE | 3 | A head is newer than the end of the evidence and has waited longer than `--max-lag`. Or a node has records after its newest head (the `after the newest witnessed head:` line) and has stored no new head for longer than `--max-lag`. Or a retention stub is not proven (the `retention stub(s) are not proven` line), or the retention anchor was stored outside its day | The export is stalled or behind: fix it and rerun, or pass `--local` for that node. For records after a stopped node's last head, no head vouches for them: a person decides on each. For unproven stubs, see [Retention stubs](#retention-stubs). Never read INCOMPLETE as PASS |
+| FAIL | 1 | A head is not reached: a rewritten history, a rollback, a foreign head, or missing evidence. Or the witness refutes a retention stub (the `retention stub(s) are refuted by the witness` line). Also used when the verifier cannot verify at all | Read the report; it names the head and node. Start at [witness mismatch](#witness-mismatch). For refuted stubs, see [Retention stubs](#retention-stubs) |
+| INCOMPLETE | 3 | A head is newer than the end of the evidence and has waited longer than `--max-lag`. Or a node has records after its newest head (the `after the newest witnessed head:` line) and has stored no new head for longer than `--max-lag`. Or a retention stub is not proven (the `retention stub(s) are not proven` line), or the retention anchor was stored outside its day, or the node's retention checkpoint is more than a day before the cutoff | The export is stalled or behind: fix it and rerun, or pass `--local` for that node. For records after a stopped node's last head, no head vouches for them: a person decides on each. For unproven stubs, see [Retention stubs](#retention-stubs). Never read INCOMPLETE as PASS |
 
 Exit code 2 means the command line was wrong.
 
@@ -693,6 +694,27 @@ against the witness:
   handoff must still be whole, and one pin proves one move. The move's last
   stub needs a head, like any other stub.
 
+**The witness refutes some stubs, and that is a FAIL.** Retention cuts
+only records older than the cutoff, and a server cuts a stub only at or
+before its anchor's record. The witness stores heads in chain order. So
+the report lists a stub under `retention stub(s) are refuted by the
+witness`, with why, and the result is FAIL, when:
+
+- **a head stored after the cutoff comes before it.** The stub's record
+  was written after that head, so it was too new to cut.
+- **the anchor comes before it.** A server cuts nothing after its anchor.
+
+The witness's time decides, never a record's own time: whoever wrote the
+records chose those. A refuted stub stands for a record that was never
+written, or hides one that was, so treat it as a changed log: start at
+[witness mismatch](#witness-mismatch). `aerolvm reapply-revocations`
+skips the node's revokes unless you pass `--include-failed-nodes`, and
+`aerolvm audit search --witness` still marks the records before the stub
+`unchecked`. Both rules need `--retention` to be no longer than the
+servers' real retention: with a longer one, the cutoff is too early and
+an honest stub fails. When the node's own retention checkpoint says it
+keeps fewer days, the FAIL names the `--retention` to try.
+
 Any other stub makes the result INCOMPLETE. The report lists it under
 `retention stub(s) are not proven`, with its ID and place. Check each listed
 record against the customer's audit export or SIEM copy. If the copy has a
@@ -701,15 +723,27 @@ has no such record, or has other records around it, the log was changed:
 start at [witness mismatch](#witness-mismatch).
 
 - **Give the real retention.** A `--retention` shorter than the servers'
-  proves stubs it should not. A longer one leaves honest stubs unproven.
+  proves stubs it should not. A longer one can FAIL honest stubs.
+- **The cutoff comes from `--retention`, never from the node.** The
+  `retention:` line of each node says which cutoff the check used. A node
+  writes a retention checkpoint record when it trims its log, with its
+  own cutoff, and the line shows that too. The node wrote it, so it never
+  loosens the cutoff: a forged one could say anything. It can only make
+  the result stricter. When it is more than a day before the cutoff, the
+  node keeps records longer than `--retention`, so its stubs were judged
+  against too late a cutoff, and the result is INCOMPLETE. Run again with
+  the `--retention` the warning names.
 - **`the retention anchor ... was stored ... outside its day`** means
   someone wrote that day's head key again later, or before the day began
   (a clock ran ahead). The result is INCOMPLETE.
   Find out who can write the witness bucket, and why they did.
 - **After you upgrade to a release with this check.** Stubs cut by older
-  releases can show INCOMPLETE for up to one retention period: stubs from the spill drain,
-  from a clock that stepped back, or in a move (one not pinned, one pinned
-  by a release that wrote no note, or one whose handoff was cut too).
+  releases can show INCOMPLETE for up to one retention period: stubs from
+  the spill drain, from a clock that stepped back, or in a move (one not
+  pinned, one pinned by a release that wrote no note, or one whose handoff
+  was cut too). One an older release cut in the last day before the
+  cutoff, after the anchor, can show FAIL until it is a day older: run the
+  check again the next day.
   A stub right behind a newer record is the usual case: the spill drain
   cut it there, and no head names that newer record. Check them the same
   way, against the customer's SIEM copy. A server with an external witness now cuts a stub

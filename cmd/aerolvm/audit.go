@@ -361,6 +361,15 @@ func printAuditReport(w io.Writer, r auditReport) {
 			}
 			fmt.Fprintln(w)
 		}
+		if cut := n.RetentionCutoff; cut != nil {
+			// Where the cutoff came from: --retention, never the node's own
+			// checkpoint, which only ever makes the verdict stricter.
+			fmt.Fprintf(w, "  retention: stubs judged against the cutoff %s, from --retention %s", cut.Format(time.RFC3339), retentionLabel(r.CheckedAt.Sub(*cut)))
+			if cp := n.CheckpointCutoff; cp != nil {
+				fmt.Fprintf(w, "; the node's last prune cut at %s", cp.Format(time.RFC3339))
+			}
+			fmt.Fprintln(w)
+		}
 		if n.RecordsAfterNewestHead > 0 {
 			state := "the node's next head should cover them"
 			if n.AfterNewestHeadStale {
@@ -385,6 +394,15 @@ func printAuditReport(w io.Writer, r auditReport) {
 			fmt.Fprintf(w, "  note: %s\n", warn)
 		}
 	}
+}
+
+// retentionLabel prints a retention as --retention takes it: whole days,
+// or hours when it is not whole days.
+func retentionLabel(d time.Duration) string {
+	if d%(24*time.Hour) == 0 {
+		return fmt.Sprintf("%dd", d/(24*time.Hour))
+	}
+	return d.Round(time.Minute).String()
 }
 
 // dirExport reads batches saved from a webhook or bus receiver, laid out
