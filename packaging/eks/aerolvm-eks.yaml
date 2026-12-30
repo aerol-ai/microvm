@@ -2723,6 +2723,8 @@ Resources:
                 # used up that time: with under a minute left, it looks once
                 # and answers, while the answer can still reach CloudFormation.
                 # A cell that has already linked (a slow update) still passes.
+                # That one look is bound too (--request-timeout), so a slow API
+                # server cannot use up the time the answer needs.
                 local wait_s=1800 now waited=""
                 if [ -n "${CODEBUILD_START_TIME:-}" ]; then
                   now="$(date +%s)"
@@ -2730,7 +2732,7 @@ Resources:
                   [ "$wait_s" -le 1800 ] || wait_s=1800
                 fi
                 if [ "$wait_s" -lt 60 ]; then
-                  kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=0s ||
+                  kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=0s --request-timeout=20s ||
                     waited="the build had no time left to wait, and"
                 elif ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
                   waited="after ${wait_s} s"

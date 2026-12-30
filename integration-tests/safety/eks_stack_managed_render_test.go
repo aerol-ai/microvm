@@ -315,7 +315,7 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 			extra: map[string]string{"STUB_ENROLL_TIMEOUT": "1",
 				"STUB_ENROLLED_AT": "SignedSubCABack: waiting for the cell's first gateway"},
 			status: "FAILED", reason: "the build had no time left to wait, and its enrollment is at SignedSubCABack: waiting for the cell's first gateway",
-			has:     []string{"--for=condition=Enrolled --timeout=0s"},
+			has:     []string{"--for=condition=Enrolled --timeout=0s --request-timeout=20s"},
 			lacks:   []string{"--timeout=1800s", "delete secret aerolvm-enrollment-token"},
 			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
@@ -324,7 +324,7 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 			// finds it linked, so the stack stays as it is.
 			name:   "linked, the build is near its end",
 			env:    map[string]string{"CODEBUILD_START_TIME": strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)},
-			status: "SUCCESS", has: []string{"--for=condition=Enrolled --timeout=0s", "delete secret aerolvm-enrollment-token"},
+			status: "SUCCESS", has: []string{"--for=condition=Enrolled --timeout=0s --request-timeout=20s", "delete secret aerolvm-enrollment-token"},
 			lacks:   []string{"--timeout=1800s"},
 			secrets: []string{"aerolvm-data-ring", "aerolvm-enrollment-token"},
 		},
