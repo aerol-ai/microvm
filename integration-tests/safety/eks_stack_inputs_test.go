@@ -434,6 +434,37 @@ func TestEKSStackInputCheck(t *testing.T) {
 			props: managedInputs(nil), old: edgeInputs(nil),
 			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
 			want: []string{"Domain cannot change on a running stack: it is cell-1.edge.example"}},
+		// The sandboxes' issuer (check_issuer): a bucket anyone may read, so
+		// the account's S3 Block Public Access must allow public policies.
+		{name: "the issuer where the account blocks public bucket policies", props: managedInputs(nil),
+			aws:  map[string]any{"account_bpa": map[string]bool{"BlockPublicAcls": true, "BlockPublicPolicy": true, "RestrictPublicBuckets": true}},
+			want: []string{"S3 Block Public Access for this account (BlockPublicPolicy and RestrictPublicBuckets)", "or set SandboxCloudIdentity to Disabled"}},
+		{name: "the issuer where the account restricts public buckets", props: managedInputs(nil),
+			aws:  map[string]any{"account_bpa": map[string]bool{"RestrictPublicBuckets": true}},
+			want: []string{"(RestrictPublicBuckets)"}},
+		{name: "the issuer where the account blocks only public ACLs", props: managedInputs(nil),
+			aws: map[string]any{"account_bpa": map[string]bool{"BlockPublicAcls": true, "IgnorePublicAcls": true}}},
+		{name: "the issuer where Block Public Access cannot be read: go on", props: managedInputs(nil),
+			aws: map[string]any{"account_bpa": "error"}},
+		{name: "no issuer: Block Public Access does not matter", props: managedInputs(map[string]string{"SandboxCloudIdentity": "Disabled"}),
+			aws: map[string]any{"account_bpa": map[string]bool{"BlockPublicPolicy": true}}},
+		{name: "no managed mode: no issuer", aws: map[string]any{"account_bpa": map[string]bool{"BlockPublicPolicy": true}}},
+		{name: "an update that keeps the issuer", request: "Update",
+			props: managedInputs(map[string]string{"MaxWorkers": "9"}), old: managedInputs(nil),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"},
+				"account_bpa": map[string]bool{"BlockPublicPolicy": true}}},
+		{name: "an update that turns the issuer off", request: "Update",
+			props: managedInputs(map[string]string{"SandboxCloudIdentity": "Disabled"}), old: managedInputs(map[string]string{"SandboxCloudIdentity": "Enabled"}),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"SandboxCloudIdentity cannot be turned off on a running stack"}},
+		{name: "an update that turns the issuer on", request: "Update",
+			props: managedInputs(nil), old: managedInputs(map[string]string{"SandboxCloudIdentity": "Disabled"}),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "the first update from a template with no issuer, in an account that blocks it", request: "Update",
+			props: managedInputs(nil), old: managedInputs(map[string]string{"SandboxCloudIdentity": ""}),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"},
+				"account_bpa": map[string]bool{"BlockPublicPolicy": true}},
+			want: []string{"S3 Block Public Access for this account (BlockPublicPolicy)"}},
 	}
 	stack := eksStack(t)
 	var got [][][]string
@@ -910,10 +941,41 @@ class CodeBuild:
         raise RuntimeError("no CodeBuild in this test")
 
 
+class S3Control:
+    # The account's S3 Block Public Access: none set unless account_bpa.
+    def get_public_access_block(self, AccountId):
+        STATE.setdefault("bpa_accounts", []).append(AccountId)
+        bpa = STATE.get("account_bpa")
+        if bpa is None:
+            raise err("NoSuchPublicAccessBlockConfiguration", "The public access block configuration was not found", "GetPublicAccessBlock")
+        if bpa == "error":
+            raise err("InternalError", "try again", "GetPublicAccessBlock")
+        return {"PublicAccessBlockConfiguration": bpa}
+
+
+class S3:
+    # A bucket in STATE["objects"]; each put is in STATE["puts"]. A
+    # conditional put (IfNoneMatch "*") of a key that is there is refused
+    # with 412, as S3 does.
+    def put_object(self, Bucket, Key, Body, ContentType, CacheControl, IfNoneMatch=None):
+        STATE.setdefault("puts", []).append({"Bucket": Bucket, "Key": Key, "IfNoneMatch": IfNoneMatch,
+                                             "ContentType": ContentType, "CacheControl": CacheControl})
+        objects = STATE.setdefault("objects", {})
+        if STATE.get("s3_conflicts", 0) > 0:
+            STATE["s3_conflicts"] -= 1
+            raise err("ConditionalRequestConflict", "A conflicting conditional operation is in progress", "PutObject")
+        if STATE.get("s3_denied"):
+            raise err("AccessDenied", "Access Denied", "PutObject")
+        if IfNoneMatch == "*" and Key in objects:
+            raise err("PreconditionFailed", "At least one of the pre-conditions you specified did not hold", "PutObject")
+        objects[Key] = Body.decode()
+        return {}
+
+
 def client(name, config=None):
     CLIENTS.append(name)
     return {"cloudformation": CloudFormation, "ec2": EC2, "eks": EKS, "iam": IAM,
-            "service-quotas": ServiceQuotas, "codebuild": CodeBuild}[name]()
+            "service-quotas": ServiceQuotas, "codebuild": CodeBuild, "s3control": S3Control, "s3": S3}[name]()
 `
 
 const inputCheckRunner = `
@@ -955,6 +1017,29 @@ if sys.argv[2] == "charts":
 
     index.fetch = fetch
     answers.write(json.dumps({v: index.chart_files(v) for v in spec["ask"]}))
+    sys.exit(0)
+
+if sys.argv[2] == "seed":
+    # IssuerSeedFunction: each run's bucket starts as run["aws"] says.
+    class Clock:
+        slept = 0
+
+        def sleep(self, seconds):
+            Clock.slept += seconds
+
+    index.time = Clock()
+    out = []
+    for run in json.load(sys.stdin):
+        boto3.STATE.clear()
+        boto3.STATE.update(run["aws"])
+        del boto3.CLIENTS[:]
+        Clock.slept = 0
+        sent = []
+        index.respond = lambda event, status, reason="": sent.append([status, reason])
+        index.handler(run["event"], None)
+        out.append({"sent": sent, "clients": list(boto3.CLIENTS), "slept": Clock.slept,
+                    "puts": boto3.STATE.get("puts", []), "objects": boto3.STATE.get("objects", {})})
+    answers.write(json.dumps(out))
     sys.exit(0)
 
 if sys.argv[2] == "helper":

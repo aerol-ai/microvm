@@ -1500,6 +1500,9 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 			return err
 		}
 		if exists && existing.OwnerNodeID == cmd.OwnerNodeID && cmd.Spec == nil && !cmd.hasSecretUpdate() && !existing.IsReserved() {
+			// Writes nothing, so its stamp writes no event either, from
+			// applyFixesFSMOpsVersion (#2608, fsm_apply_fixes.go).
+			f.applyUnchanged = f.applyFixesOn()
 			return nil
 		}
 		if exists && existing.IsOrphaned() {
@@ -1645,9 +1648,15 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 			State:       PlacementStatePlaced,
 			ExpiresUnix: 0,
 		}
+		// A retry of a place that landed (its answer was lost) writes the
+		// row it finds. From applyFixesFSMOpsVersion its stamp writes no
+		// second event (#2608, fsm_apply_fixes.go). Only re-places pay for
+		// the compare; a create or a reservation's promote is a change.
+		unchanged := exists && !existing.IsReserved() && f.applyFixesOn() && placeChangesNothing(existing, p)
 		if err := f.storePlacementLocked(cmd.SandboxID, p); err != nil {
 			return err
 		}
+		f.applyUnchanged = unchanged
 		f.claimNameLocked(cmd.SandboxID, name)
 		f.claimShardLocked(cmd.SandboxID)
 		f.claimOwnerRefLocked(cmd.SandboxID, ownerRef)

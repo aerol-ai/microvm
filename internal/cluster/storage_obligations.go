@@ -114,10 +114,21 @@ type StorageObligationView struct {
 	// away with no delete, a debt an owner reported only after a new
 	// machine took a deleted node's ID, or one reported after its job
 	// closed. The owners' deliveries end it, or an attestation of the
-	// node's storage, which covers the reports made before it. It is
-	// never ready for attestation. SandboxdStorageOwedNoJob warns after 30
-	// minutes.
+	// node's storage, which covers the reports received before its time
+	// (attestationCoversLocked). It is never ready for attestation.
+	// SandboxdStorageOwedNoJob warns after 30 minutes.
 	NoJob bool `json:"no_job,omitempty"`
+	// ReusedID marks an ID that a new machine has joined as since its
+	// delete (reusedIDLocked). A job is then the old machine's: check
+	// that disk. A debt with no job may be either machine's. An
+	// attestation of the ID covers only copies sent before the delete
+	// (clampRetirementToReusedID), so it never drops the new machine's
+	// deletes. It stays set while the ID is cordoned again (Drained): a
+	// drain of the new machine does not make the old disk's job its own.
+	ReusedID bool `json:"reused_id,omitempty"`
+	// Drained says the ID is cordoned now: by its drain or delete, or, for
+	// a reused ID, by a drain of the new machine.
+	Drained bool `json:"drained,omitempty"`
 	// Holders is how many placements still list the node as a secret
 	// recipient — copies the reseal has not moved yet.
 	Holders int `json:"holders"`
@@ -322,7 +333,9 @@ func (f *placementFSM) publishOwedNoJobLocked() {
 // one. A report whose Seq is not newer is ignored — that is the whole
 // retry/reordering guarantee. A report naming a drained node that has no job
 // yet opens one: the debt was created after the drain (e.g. by the reseal it
-// triggered) and must still be visible.
+// triggered) and must still be visible. So does one naming a deleted ID that
+// a new machine already joined as, which took the cordon away, soon after
+// the delete (reportOpensJobOfReusedIDLocked).
 func (f *placementFSM) applyObligationReportsLocked(reports []StorageObligationReport, stamp int64) {
 	if f.obligationReports == nil {
 		f.obligationReports = make(map[string]StorageObligationReport)
@@ -340,7 +353,7 @@ func (f *placementFSM) applyObligationReportsLocked(reports []StorageObligationR
 		r.ReceivedUnixNano = stamp
 		f.obligationReports[reporter] = r
 		for nodeID := range r.Owed {
-			if !f.drainedNodes[nodeID] {
+			if !f.drainedNodes[nodeID] && !f.reportOpensJobOfReusedIDLocked(nodeID, stamp) {
 				continue
 			}
 			if _, open := f.storageObligations[nodeID]; open {
@@ -456,7 +469,8 @@ func (f *placementFSM) storageObligationViews(expectedReporters []string, now ti
 	}
 	views := make([]StorageObligationView, 0, len(byNode))
 	for nodeID, o := range byNode {
-		v := StorageObligationView{NodeID: nodeID, Holders: holders[nodeID], Reporters: o.reporters, PendingDeletes: o.pending}
+		v := StorageObligationView{NodeID: nodeID, Holders: holders[nodeID], Reporters: o.reporters, PendingDeletes: o.pending,
+			ReusedID: f.reusedIDLocked(nodeID), Drained: f.drainedNodes[nodeID]}
 		job, open := f.storageObligations[nodeID]
 		v.NoJob = !open
 		if job.OpenedUnixNano > 0 {

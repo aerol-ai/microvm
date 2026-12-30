@@ -56,6 +56,11 @@ type Cluster struct {
 	gone goneTracker
 	// edge is the leader's last edge state report (edge_state.go).
 	edge edgeStateBox
+	// nextLogin is the leader's new acme-dns login for the data plane,
+	// in memory only (next_login.go).
+	nextLogin nextLoginBox
+	// nextLoginClock is next_login.go's clock when set (tests).
+	nextLoginClock func() time.Time
 	// edgeRules are what a gateway's report is checked against
 	// (edge_state_link.go): the SB_CLUSTER_EDGE_* settings, set by New.
 	edgeRules edgedns.Rules

@@ -135,6 +135,40 @@ func TestOwedNoJobAttestationEdges(t *testing.T) {
 	}
 }
 
+// One view struct carries all three marks. A debt to a reused ID that an
+// owner reports after the window opens no job, so the ID shows as owed
+// with no job, marked as reused. A drain of the new machine then opens
+// the job, which keeps the mark and shows the cordon.
+func TestOwedNoJobOfAReusedID(t *testing.T) {
+	const del = int64(10_000_000_000) + 1
+	joinAt := del + int64(time.Minute)
+	log := reusedIDLog(t, del, nil, nil, joinAt, reusedIDStep{})
+	f := newPlacementFSM()
+	for i, s := range log {
+		applyDenyLogAt(t, f, uint64(i+1), s.cmd)
+	}
+	late := del + int64(time.Hour)
+	applyDenyLogAt(t, f, uint64(len(log)+1), owesX(1, 2, late))
+	byID := func() map[string]StorageObligationView {
+		out := map[string]StorageObligationView{}
+		for _, v := range f.storageObligationViews(nil, time.Unix(0, late)) {
+			out[v.NodeID] = v
+		}
+		return out
+	}
+	views := byID()
+	if x := views["wkr-x"]; !x.NoJob || !x.ReusedID || x.Drained || x.PendingDeletes != 2 {
+		t.Fatalf("wkr-x after a late report = %+v, want owed 2 with no job, reused, not drained", x)
+	}
+	if live := views["wkr-live"]; !live.NoJob || live.ReusedID || live.Drained {
+		t.Fatalf("wkr-live = %+v, want owed with no job, not reused", live)
+	}
+	applyDenyLogAt(t, f, uint64(len(log)+2), drainCmd("wkr-x", true, false, late+1))
+	if x := byID()["wkr-x"]; x.NoJob || !x.ReusedID || !x.Drained || x.PendingDeletes != 2 {
+		t.Fatalf("wkr-x after a drain of the new machine = %+v, want its job, reused and drained", x)
+	}
+}
+
 // naiveObligationViews is the view as it was built before the one pass:
 // for each node, a walk of every report. The one pass must give the same
 // answer.
@@ -177,7 +211,7 @@ func naiveObligationViews(f *placementFSM, expected []string, now time.Time) []S
 	}
 	var views []StorageObligationView
 	for nodeID := range shown {
-		v := StorageObligationView{NodeID: nodeID}
+		v := StorageObligationView{NodeID: nodeID, ReusedID: f.reusedIDLocked(nodeID), Drained: f.drainedNodes[nodeID]}
 		for _, p := range f.placements {
 			for _, r := range p.SecretRecipients {
 				if r == nodeID {
