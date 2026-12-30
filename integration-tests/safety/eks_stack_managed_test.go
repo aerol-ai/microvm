@@ -697,6 +697,55 @@ func TestEKSStackEnrollmentTokenStaysInItsSecret(t *testing.T) {
 	}
 }
 
+// eksAddressPattern is the form's pattern for an https address input:
+// empty, or https://, a host with an optional port, and an optional "/".
+// No path, user, query or fragment: the installer puts each address in
+// the chart's values as it is.
+const eksAddressPattern = `^$|^https://[^/\s?#@]+/?$`
+
+// The four https address inputs each take exactly eksAddressPattern. They
+// share the text, so a change to the first of them (ApiUrl) must fail as
+// surely as a change to AcmeDnsHost: each is pinned by its own name, and
+// each pattern is run on the same cases.
+func TestEKSStackAddressInputsTheFormTakes(t *testing.T) {
+	stack := eksStack(t)
+	cases := []struct {
+		value string
+		ok    bool
+	}{
+		{"", true},
+		{"https://api.cell-1.example", true},
+		{"https://api.cell-1.example/", true},
+		{"https://join.cell-1.example:443", true},
+		{"http://api.cell-1.example", false},
+		{"api.cell-1.example", false},
+		{"https://", false},
+		{"https://enroll.link.example/v1/enroll", false},
+		{"https://user@acme.edge.example", false},
+		{"https://acme.edge.example?x=1", false},
+		{"https://acme.edge.example#x", false},
+		{"https://acme edge.example", false},
+		{" https://api.cell-1.example", false},
+		{"https://api.cell-1.example\n", false},
+	}
+	for _, param := range []string{"ApiUrl", "JoinUrl", "EnrollUrl", "AcmeDnsHost"} {
+		pattern := node(stack, "Parameters", param, "AllowedPattern")
+		if pattern == nil {
+			t.Errorf("%s has no AllowedPattern", param)
+			continue
+		}
+		if pattern.Value != eksAddressPattern {
+			t.Errorf("%s's AllowedPattern is %q, want %q", param, pattern.Value, eksAddressPattern)
+		}
+		re := regexp.MustCompile(pattern.Value)
+		for _, c := range cases {
+			if got := re.MatchString(c.value); got != c.ok {
+				t.Errorf("%s %q: the form takes it: %v, want %v", param, c.value, got, c.ok)
+			}
+		}
+	}
+}
+
 // managedInputNames is managed mode's inputs in the form's order: the
 // chart's three remote addresses and the enrollment trade's address
 // (remote.enrollURL), which the Aerol console's launch link fills in, and
