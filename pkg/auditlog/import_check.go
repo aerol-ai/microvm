@@ -231,6 +231,15 @@ func (c *importChecker) step(v *nodeVerifier, f *importFrame, ev Event, stub boo
 	}
 }
 
+// innermost is the report of the innermost frame open now: the one whose
+// listed records the next record falls in. nil when none is.
+func (c *importChecker) innermost() *ImportReport {
+	if len(c.open) == 0 {
+		return nil
+	}
+	return c.open[len(c.open)-1].report
+}
+
 // reset drops the open frames: the walk resumed past a gap, so the records
 // between are not in the evidence and a frame cannot be checked.
 func (c *importChecker) reset(v *nodeVerifier, why string) {

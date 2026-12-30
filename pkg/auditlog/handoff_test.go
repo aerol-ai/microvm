@@ -588,9 +588,10 @@ func TestVerifyImportStubAheadOfAnOlderRecord(t *testing.T) {
 	wantResult(t, verifyLocal(t, "node-b", relink(GenesisPrevHash, frame), nil), ResultFail, "older than a stub of the same import")
 	frame[3] = RedactForRetention(frame[3]) // both cut: what retention does
 	rep := verifyLocal(t, "node-b", relink(GenesisPrevHash, frame), nil)
-	wantResult(t, rep, ResultPass, "")
-	if rep.Imports[0].Expired != 2 {
-		t.Fatalf("import = %+v", rep.Imports[0])
+	// The order is right, but no pin proves the stubs (#2666).
+	wantResult(t, rep, ResultIncomplete, "")
+	if rep.Imports[0].Expired != 2 || rep.UnprovenStubs != 2 {
+		t.Fatalf("import = %+v, %d unproven stubs", rep.Imports[0], rep.UnprovenStubs)
 	}
 }
 

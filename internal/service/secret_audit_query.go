@@ -10,6 +10,7 @@ import (
 	"expvar"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -131,6 +132,7 @@ func (s *Service) PruneSecretAudit(ctx context.Context) error {
 			exportCursorPath = filepath.Join(filepath.Dir(f.path), secretAuditExportOffset)
 		}
 		witnessedHead := ""
+		var anchor pruneAnchor
 		if s.cfg.SecretAuditExternalWitness {
 			var err error
 			witnessedHead, err = s.requireCurrentSecretAuditWitness(ctx)
@@ -139,8 +141,9 @@ func (s *Service) PruneSecretAudit(ctx context.Context) error {
 				// The daily ticker retries; manual callers receive the exact failure.
 				return fmt.Errorf("verify audit witness before prune: %w", err)
 			}
+			anchor = s.secretAuditPruneAnchor(ctx, cutoff)
 		}
-		if err := f.pruneWithGuards(cutoff, exportCursorPath, witnessedHead); err != nil {
+		if err := f.pruneWithAnchor(cutoff, exportCursorPath, witnessedHead, anchor); err != nil {
 			if errors.Is(err, errSecretAuditPruneGuardChanged) {
 				// Export is still on a previous generation, or the witness head
 				// we just shipped is not in the file. Keep the file; the 1s
@@ -155,6 +158,44 @@ func (s *Service) PruneSecretAudit(ctx context.Context) error {
 	}
 	_, err := s.store.PruneSandboxAuditACL(ctx, aclCutoff)
 	return err
+}
+
+// secretAuditPruneAnchor is the anchor a prune with an external witness
+// cuts stubs before (#2666): the witness's head for
+// auditlog.AnchorDayFor(cutoff), or the newest day before it, when the
+// witness stored it within its day. The verifier reads the same day's key
+// for its own cutoff, never an older one, so every stub cut here is before
+// the verifier's anchor too. With none, or on any error, this prune cuts no
+// stub: an expired record stays whole a while longer, and the evidence
+// stays provable.
+func (s *Service) secretAuditPruneAnchor(ctx context.Context, cutoff time.Time) pruneAnchor {
+	a := pruneAnchor{required: true}
+	wa, ok := s.witness().(controlplane.WitnessAnchorReader)
+	if !ok {
+		return a
+	}
+	ctx, cancel := context.WithTimeout(ctx, secretAuditWitnessShipTimeout)
+	defer cancel()
+	day := auditlog.AnchorDayFor(cutoff)
+	for _, id := range s.witnessNodeIDCandidates() {
+		h, ok, err := wa.AnchorHead(ctx, id, day)
+		if err != nil {
+			slog.Warn("audit retention: cannot read the witness's retention anchor; this prune cuts no stub", "node", id, "day", day.Format("2006-01-02"), "err", err)
+			return a
+		}
+		if !ok {
+			continue
+		}
+		ra := auditlog.RetentionAnchor{Day: h.Day, Head: auditlog.WitnessedHead{HeadHex: h.HeadHex, At: h.StoredAt}}
+		if !ra.StoredInItsDay() || !h.StoredAt.Before(cutoff) {
+			slog.Warn("audit retention: the witness stored the retention anchor after its day ended; this prune cuts no stub",
+				"node", id, "day", h.Day.Format("2006-01-02"), "stored_at", h.StoredAt)
+			return a
+		}
+		a.head = h.HeadHex
+		return a
+	}
+	return a
 }
 
 // ListSecretAuditLocal answers one page of sandboxID's history from the

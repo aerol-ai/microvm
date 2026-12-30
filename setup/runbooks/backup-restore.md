@@ -646,6 +646,21 @@ As soon as the restored cell has a leader:
    customer's own copy of the audit log (their SIEM, or the export's
    history), then revoke by hand what it says.
 
+   A stub's hash cannot be checked, so the check also proves each stub
+   against the witness, wherever it is in the chain
+   ([Retention stubs](secrets-and-audit.md#retention-stubs)). A stub it
+   cannot prove makes the node's verdict `INCOMPLETE`, and the report
+   lists it under `retention stub(s) are not proven`. It may stand for a
+   record that was never written, or hide one that was. Check each listed
+   record against the customer's audit export or SIEM copy in the same
+   way, then decide: revoke by hand what the copy says, and treat a stub
+   the copy does not match as a changed log. After you upgrade to a
+   release with this check, stubs cut by older releases (by the spill
+   drain, after a clock step, or in a move that was not pinned) can show
+   this for up to one retention period. One check is not there yet: a
+   record right before a stub, when no head names that record. A later
+   release adds it.
+
    With no witness bucket, `--no-witness` takes the place of `--witness`.
    It runs at a terminal only: it asks, and never goes with `--yes`.
    Read each line before you answer: a node that rewrote its whole

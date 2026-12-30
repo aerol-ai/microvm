@@ -318,6 +318,10 @@ type reapplyReport struct {
 	// the run is never done (#2649 review, probe E3).
 	StubsInWindow int64         `json:"retention_stubs_in_window,omitempty"`
 	Stubs         []reapplyStub `json:"retention_stubs,omitempty"`
+	// UnprovenStubs counts the retention stubs, on every node, that the
+	// witness does not prove retention cut (#2666): a revoke may hide
+	// behind one. The node report lists them.
+	UnprovenStubs int64 `json:"retention_stubs_unproven,omitempty"`
 }
 
 // reapplyStub is one retention stub in the window, on the node whose chain
@@ -421,12 +425,17 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 	}
 	for _, n := range report.Nodes {
 		out.StubsInWindow += n.StubsInWindow
+		out.UnprovenStubs += n.UnprovenStubs
 		for _, st := range n.Stubs {
 			out.Stubs = append(out.Stubs, reapplyStub{NodeID: n.NodeID, RetentionStub: st})
 		}
 	}
 	toDo := 0
-	skips := skipCounts{stubs: out.StubsInWindow}
+	skips := skipCounts{stubs: out.StubsInWindow, unproven: out.UnprovenStubs}
+	for _, n := range report.Nodes {
+		skips.anchorRewritten = skips.anchorRewritten || n.AnchorRewritten
+		skips.behind = skips.behind || exportBehind(n)
+	}
 	for _, rev := range revs {
 		switch {
 		case rev.Outcome != revocationSkipped:
@@ -495,6 +504,29 @@ func runReapplyRevocations(ctx context.Context, a *app, args []string) int {
 type skipCounts struct {
 	failed, tail, gap int
 	stubs             int64
+	// unproven are the stubs the witness does not prove; anchorRewritten is
+	// a node whose retention anchor was stored after its day (#2666).
+	// Neither goes away when the run is made again.
+	unproven        int64
+	anchorRewritten bool
+	// behind is a node whose export or heads are late (exportBehind): a
+	// later run may find more.
+	behind bool
+}
+
+// exportBehind reports whether n is INCOMPLETE for a reason that a later
+// run can clear: a head still waits for its records, or records come after
+// the newest head of a node that stopped storing heads.
+func exportBehind(n auditlog.NodeReport) bool {
+	if n.AfterNewestHeadStale {
+		return true
+	}
+	for _, p := range n.Pending {
+		if p.Stale {
+			return true
+		}
+	}
+	return false
 }
 
 // reapplyExit is the export's exit status, and 3 (incomplete) when a
@@ -713,12 +745,20 @@ func printReapplyVerdict(w io.Writer, result auditlog.Result, skips skipCounts) 
 	if skips.stubs > 0 {
 		fmt.Fprintf(w, "%s. Check those records' revokes by hand (aerolvm token list, aerolvm get deniednodes and aerolvm get jointokens).\n", stubsLine(skips.stubs))
 	}
+	if skips.unproven > 0 {
+		fmt.Fprintf(w, "%d retention stub(s) are not proven to be retention's (listed above): a revoke may hide behind one. Check those records against your own copy of the log.\n", skips.unproven)
+	}
+	if skips.anchorRewritten {
+		fmt.Fprintln(w, "A retention anchor was stored after its day (see above): find out who wrote it.")
+	}
 	switch {
 	case skips.tail > 0 && result == auditlog.ResultPass:
 		fmt.Fprintf(w, "%d revoke(s) were skipped: no witnessed head vouches for them yet. Run this again in a minute, when their node's next head covers them.\n", skips.tail)
 	case skips.tail > 0:
 		fmt.Fprintf(w, "The export is %s: %d revoke(s) were skipped, as no witnessed head vouches for them. If their node stopped, a person decides: check each one, then run this again at a terminal with --include-unwitnessed-tail.\n", result, skips.tail)
-	case result != auditlog.ResultPass:
+	case result != auditlog.ResultPass && (skips.behind || skips.unproven == 0 && !skips.anchorRewritten):
+		// Unproven stubs and a late anchor alone stay as they are: they
+		// have their own lines.
 		fmt.Fprintf(w, "The export is %s: some revokes may be missing. Run this again when the export has caught up.\n", result)
 	}
 }

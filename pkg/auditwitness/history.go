@@ -99,6 +99,28 @@ func (r *Reader) HeadsOn(ctx context.Context, nodeID string, day time.Time) ([]W
 	return h.Heads, err
 }
 
+// Anchor reads nodeID's retention anchor (#2666): the current version of
+// its newest head key on or before day, with the witness's time for it
+// (auditlog.AnchorDayFor names the day). nil when the node has no key that
+// old, or the key is hidden behind a delete marker. One listing of the
+// node's days and one read, whatever the window.
+func (r *Reader) Anchor(ctx context.Context, nodeID string, day time.Time) (*WitnessedHead, error) {
+	return r.w.anchor(ctx, nodeID, day)
+}
+
+func (w *s3Witness) anchor(ctx context.Context, nodeID string, day time.Time) (*WitnessedHead, error) {
+	days, err := w.dayPrefixes(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	// The newest key before the day after: on or before day.
+	d := newestBefore(days, "day="+day.UTC().AddDate(0, 0, 1).Format("2006-01-02"))
+	if d == "" {
+		return nil, nil
+	}
+	return w.currentHead(ctx, nodeID, NodePrefix(w.prefix, nodeID)+d+headFile)
+}
+
 // history is History, stopping after the key of day until when it is set.
 func (r *Reader) history(ctx context.Context, nodeID string, since time.Time, until string) (History, error) {
 	w := r.w

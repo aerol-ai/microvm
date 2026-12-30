@@ -174,3 +174,69 @@ func TestReaderHeadsOnReadsOneDay(t *testing.T) {
 		t.Fatalf("an empty day = %v, %v", none, err)
 	}
 }
+
+// Anchor reads the newest head key on or before the day, with the time the
+// bucket stored its current version: the retention anchor (#2666). One
+// listing of the node's days and one read, however old the day.
+func TestReaderAnchorReadsTheNewestKeyOnOrBeforeTheDay(t *testing.T) {
+	f := newFixture(t, lockedCompliance)
+	r := newReader(f.w.api, testConfig(f.fake.URL).S3)
+	put := func(day time.Time, i int) {
+		f.fake.SetClock(func() time.Time { return day.Add(23 * time.Hour) })
+		f.fake.Put(testBucket, HeadKey("witness/", testNode, day), []byte(fmt.Sprintf(`{"node_id":%q,"head_hex":%q}`, testNode, headHex(i))))
+	}
+	d1 := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	put(d1, 1)
+	put(d1.AddDate(0, 0, 3), 2)
+	put(d1.AddDate(0, 0, 4), 3)
+	for _, tc := range []struct {
+		day  time.Time
+		want int // 0 for none
+		on   time.Time
+	}{
+		{day: d1.AddDate(0, 0, -1)},
+		{day: d1, want: 1, on: d1},
+		{day: d1.AddDate(0, 0, 2), want: 1, on: d1},
+		{day: d1.AddDate(0, 0, 3).Add(5 * time.Hour), want: 2, on: d1.AddDate(0, 0, 3)},
+		{day: d1.AddDate(0, 0, 9), want: 3, on: d1.AddDate(0, 0, 4)},
+	} {
+		before := f.fake.Ops()["GetObject"]
+		h, err := r.Anchor(context.Background(), testNode, tc.day)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.want == 0 {
+			if h != nil {
+				t.Fatalf("day %s: anchor %+v, want none", tc.day, h)
+			}
+			continue
+		}
+		if h == nil || h.HeadHex != headHex(tc.want) || h.Day != tc.on.Format("2006-01-02") || !h.LastModified.Equal(tc.on.Add(23*time.Hour)) {
+			t.Fatalf("day %s: anchor %+v, want head %d stored on %s", tc.day, h, tc.want, tc.on)
+		}
+		if reads := f.fake.Ops()["GetObject"] - before; reads != 1 {
+			t.Fatalf("day %s: reads = %d, want 1", tc.day, reads)
+		}
+	}
+
+	// The witness side: the same read, for a prune.
+	a, ok, err := f.w.AnchorHead(context.Background(), testNode, d1.AddDate(0, 0, 3))
+	if err != nil || !ok || a.HeadHex != headHex(2) || !a.Day.Equal(d1.AddDate(0, 0, 3)) || !a.StoredAt.Equal(d1.AddDate(0, 0, 3).Add(23*time.Hour)) {
+		t.Fatalf("AnchorHead = %+v %v %v", a, ok, err)
+	}
+	if _, ok, err := f.w.AnchorHead(context.Background(), testNode, d1.AddDate(0, 0, -1)); ok || err != nil {
+		t.Fatalf("no key that old: %v %v", ok, err)
+	}
+	if _, ok, err := f.w.AnchorHead(context.Background(), StandaloneNodeID, d1); ok || err != nil {
+		t.Fatalf("standalone: %v %v", ok, err)
+	}
+	// A key hidden behind a delete marker anchors nothing.
+	f.fake.PutDeleteMarker(testBucket, HeadKey("witness/", testNode, d1.AddDate(0, 0, 4)))
+	if h, err := r.Anchor(context.Background(), testNode, d1.AddDate(0, 0, 9)); err != nil || h != nil {
+		t.Fatalf("hidden key: %+v %v", h, err)
+	}
+	f.fake.Put(testBucket, HeadKey("witness/", testNode, d1.AddDate(0, 0, 4)), []byte(`{"node_id":"other","head_hex":"aa"}`))
+	if _, _, err := f.w.AnchorHead(context.Background(), testNode, d1.AddDate(0, 0, 9)); err == nil {
+		t.Fatal("an anchor naming another node must fail")
+	}
+}

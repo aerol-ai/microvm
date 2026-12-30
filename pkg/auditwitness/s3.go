@@ -350,7 +350,27 @@ func accessDeniedHint(err error) string {
 	return ""
 }
 
+// AnchorHead is the node's retention anchor for a prune (#2666): its newest
+// head key on or before day, as Reader.Anchor reads it for the verifier.
+// Like LastWitnessedHead, it answers nothing for the standalone id (D3).
+func (w *s3Witness) AnchorHead(ctx context.Context, nodeID string, day time.Time) (controlplane.AnchorHead, bool, error) {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" || nodeID == StandaloneNodeID {
+		return controlplane.AnchorHead{}, false, nil
+	}
+	h, err := w.anchor(ctx, nodeID, day)
+	if err != nil || h == nil {
+		return controlplane.AnchorHead{}, false, err
+	}
+	d, err := time.Parse("2006-01-02", h.Day)
+	if err != nil {
+		return controlplane.AnchorHead{}, false, fmt.Errorf("audit witness: anchor key %s: %w", h.Key, err)
+	}
+	return controlplane.AnchorHead{HeadHex: h.HeadHex, StoredAt: h.LastModified, Day: d}, true, nil
+}
+
 var (
-	_ controlplane.Witness = (*s3Witness)(nil)
-	_ s3API                = (*s3.Client)(nil)
+	_ controlplane.Witness             = (*s3Witness)(nil)
+	_ controlplane.WitnessAnchorReader = (*s3Witness)(nil)
+	_ s3API                            = (*s3.Client)(nil)
 )

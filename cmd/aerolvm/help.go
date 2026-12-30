@@ -839,7 +839,11 @@ Results, per node and overall (the worst wins):
               forks, or a head key was hidden (exit 1; also used when the
               check cannot run)
   INCOMPLETE  nothing contradicts the witness, but heads newer than the
-              evidence have waited longer than --max-lag (exit 3)
+              evidence have waited longer than --max-lag, or a
+              retention stub is not proven: no head the witness stored
+              before now minus --retention names it or a record after it
+              with only whole records between, and no pinned move holds
+              it (exit 3)
 
 Flags:
   --witness URL     the witness bucket and prefix (SB_AUDIT_WITNESS_S3_*)
@@ -851,6 +855,8 @@ Flags:
                     pinned on the move, whichever is longer; a move the new
                     node holds only as stubs counts as kept only if its pin
                     is that old
+                    It also sets which heads prove a retention stub: give
+                    the servers' real value
   --export URL      the S3 audit export (SB_AUDIT_EXPORT_S3_*)
   --export-dir D    batches saved from a webhook or bus receiver, laid out as
                     D/node=<id>/YYYY/MM/DD/<batch>.jsonl
