@@ -18,14 +18,15 @@ import (
 // count as slow.
 var auditFsyncFastBuckets = []string{"le_1ms", "le_5ms", "le_10ms", "le_25ms", "le_50ms", "le_100ms"}
 
-// TestAuditDiskAlertRules lints the two alerts of #2610 the way
+// TestAuditDiskAlertRules lints the two alerts of #2610, and
+// SandboxdAuditMoveImportUnwitnessed (#2705's follow-up), the way
 // TestAuditWasmSpillAlertRules lints its own: each is once in the
 // secrets-audit group with its severity and wait, links to a heading of
 // secrets-and-audit.md, and queries only its own metric, which the Go tree
 // registers. SandboxdAuditFsyncSlow excludes exactly the buckets at or
-// below 100 ms and fires above 1%; SandboxdAuditMoveHandoffUnpinned keeps
-// the clause that fires on a series born above 0. The chart's runbook
-// links to both headings.
+// below 100 ms and fires above 1%; SandboxdAuditMoveHandoffUnpinned and
+// SandboxdAuditMoveImportUnwitnessed keep the clause that fires on a
+// series born above 0. The chart's runbook links to every heading.
 func TestAuditDiskAlertRules(t *testing.T) {
 	root := repoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(root, "setup", "prometheus", "sandboxd-alerts.yml"))
@@ -64,6 +65,10 @@ func TestAuditDiskAlertRules(t *testing.T) {
 		"SandboxdAuditMoveHandoffUnpinned": {"0m", "aerolvm_audit_move_handoff_unpinned_total", "handoffs-not-pinned-sandboxdauditmovehandoffunpinned", []string{
 			"increase(aerolvm_audit_move_handoff_unpinned_total[15m])",
 			"unless max_over_time(aerolvm_audit_move_handoff_unpinned_total[15m] offset 15m)",
+		}},
+		"SandboxdAuditMoveImportUnwitnessed": {"0m", "aerolvm_audit_move_import_unwitnessed_total", "imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed", []string{
+			"increase(aerolvm_audit_move_import_unwitnessed_total[15m])",
+			"unless max_over_time(aerolvm_audit_move_import_unwitnessed_total[15m] offset 15m)",
 		}},
 	}
 	found := map[string]int{}
@@ -120,13 +125,15 @@ func TestAuditDiskAlertRules(t *testing.T) {
 }
 
 // TestAuditDiskAlertsFire runs promtool's unit tests for
-// SandboxdAuditFsyncSlow and SandboxdAuditMoveHandoffUnpinned
+// SandboxdAuditFsyncSlow, SandboxdAuditMoveHandoffUnpinned and
+// SandboxdAuditMoveImportUnwitnessed
 // (testdata/sandboxd-audit-disk.test.yaml, #2610), on the setup rules and
 // on the chart's copies. Planted slow disks fire 10 minutes after over 1%
 // of their fsyncs pass 100 ms; at most 1%, one stall, no fsyncs, or every
 // fsync at the line, do not. An unpinned handoff fires, the first one too
 // (a series born above 0), and a counter that stays 0, a restart, or a
-// short scrape gap does not. Same tools rule as
+// short scrape gap does not; so for an import with no witnessed head
+// before it. Same tools rule as
 // TestRootHelperRefusalAlertFires.
 func TestAuditDiskAlertsFire(t *testing.T) {
 	promtoolOnSetupAndChart(t, "sandboxd-audit-disk.test.yaml")
