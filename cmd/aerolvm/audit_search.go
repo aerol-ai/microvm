@@ -51,6 +51,20 @@ type auditSearchOptions struct {
 type auditSearchMatch struct {
 	NodeID string         `json:"node_id"`
 	Record auditlog.Event `json:"record"`
+	// Unchecked: the record sits before a retention stub that follows a
+	// record no witnessed head names, and no head vouches for it
+	// (NodeReport.Unchecked). It may have been written in place of the
+	// real records.
+	Unchecked bool `json:"unchecked,omitempty"`
+}
+
+// shownMatch is a match kept or printed for the node being walked: where
+// it is, so it can be marked once the walk ends. i is its index in the
+// report's Matches, or -1 when it was printed.
+type shownMatch struct {
+	place int64
+	id    string
+	i     int
 }
 
 // auditSearchReport is the --json output.
@@ -62,9 +76,11 @@ type auditSearchReport struct {
 	Matched     int             `json:"matched"`
 	// Copies are matches a move carried onto another node: the same record
 	// (event id and content) is shown once, from the first node that holds it.
-	Copies  int                   `json:"copies,omitempty"`
-	Matches []auditSearchMatch    `json:"matches"`
-	Nodes   []auditlog.NodeReport `json:"nodes"`
+	Copies int `json:"copies,omitempty"`
+	// Unchecked counts the matches marked Unchecked.
+	Unchecked int                   `json:"unchecked,omitempty"`
+	Matches   []auditSearchMatch    `json:"matches"`
+	Nodes     []auditlog.NodeReport `json:"nodes"`
 }
 
 func runAuditSearch(ctx context.Context, a *app, args []string) int {
@@ -262,6 +278,7 @@ func searchAudit(ctx context.Context, opts auditSearchOptions, now time.Time, ou
 		if err != nil {
 			return report, fmt.Errorf("node %s: %w", id, err)
 		}
+		var shown []shownMatch
 		rep, err := auditlog.SearchNodeAt(ctx, in, opts.filter, func(ev auditlog.Event, place int64) {
 			if opts.keep != nil && !opts.keep(id, ev, place) {
 				return
@@ -276,14 +293,17 @@ func searchAudit(ctx context.Context, opts auditSearchOptions, now time.Time, ou
 			}
 			if out != nil {
 				fmt.Fprintln(out, formatAuditRecord(id, ev))
+				shown = append(shown, shownMatch{place: place, id: ev.EventID, i: -1})
 				return
 			}
+			shown = append(shown, shownMatch{place: place, id: ev.EventID, i: len(report.Matches)})
 			report.Matches = append(report.Matches, auditSearchMatch{NodeID: id, Record: ev})
 		})
 		done()
 		if err != nil {
 			return report, fmt.Errorf("node %s: %w", id, err)
 		}
+		markUnchecked(out, &report, id, rep, shown)
 		report.Nodes = append(report.Nodes, rep)
 		report.Result = worse(report.Result, rep.Result)
 	}
@@ -306,7 +326,7 @@ func auditNodeInput(ctx context.Context, reader *auditwitness.Reader, pins *witn
 		if pins != nil {
 			in.Pins = pins
 		}
-		in.HiddenKeys, in.BadDayKeys, in.NewestWitnessDay = hist.HiddenKeys, hist.BadDayKeys, hist.NewestDay
+		in.HiddenKeys, in.BadDayKeys, in.FutureDayKeys, in.NewestWitnessDay = hist.HiddenKeys, hist.BadDayKeys, hist.FutureDayKeys, hist.NewestDay
 		for _, h := range hist.Heads {
 			in.Heads = append(in.Heads, auditlog.WitnessedHead{HeadHex: h.HeadHex, At: h.LastModified, Ref: h.Key + "@" + h.VersionID})
 		}
@@ -486,6 +506,36 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// markUnchecked marks the node's matches that sit before a retention stub
+// that follows a record no witnessed head names. A record is printed
+// before the walk reaches that stub, so in text mode a note after the
+// node's records names them instead.
+func markUnchecked(out io.Writer, report *auditSearchReport, nodeID string, rep auditlog.NodeReport, shown []shownMatch) {
+	var names []string
+	n := 0
+	for _, s := range shown {
+		if !rep.Unchecked(s.place) {
+			continue
+		}
+		n++
+		if s.i >= 0 {
+			report.Matches[s.i].Unchecked = true
+		}
+		if len(names) < 5 {
+			names = append(names, fmt.Sprintf("%s (place %d)", s.id, s.place))
+		}
+	}
+	report.Unchecked += n
+	if out == nil || n == 0 {
+		return
+	}
+	if n > len(names) {
+		names = append(names, "...")
+	}
+	fmt.Fprintf(out, "%s: %d of the records above sit before a retention stub that follows a record no witnessed head names. No head checks them, so they may have been written in place of the real ones: %s\n",
+		nodeID, n, strings.Join(names, ", "))
 }
 
 // printAuditSearchSummary ends a text search with the count and each

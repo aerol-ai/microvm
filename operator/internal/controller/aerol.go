@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
@@ -47,6 +48,9 @@ type AerolAPI interface {
 	// (credential_renewal.go): its times, and its successor.
 	Self(ctx context.Context) (models.WhoAmI, error)
 	RenewToken(ctx context.Context) (aerolapi.CreatedAPIToken, error)
+	// The new acme-dns login for an Aerol name (edge_acme_dns_next.go).
+	NextACMEDNSLogin(ctx context.Context) (edgedns.NextLogin, error)
+	AckNextACMEDNSLogin(ctx context.Context, ack edgedns.NextLoginAck) (edgedns.NextLoginStatus, error)
 }
 
 var _ AerolAPI = (*aerolapi.Client)(nil)

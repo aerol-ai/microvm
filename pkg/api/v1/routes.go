@@ -469,6 +469,15 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	mux.Handle("POST "+edgedns.ReportPath, enrollOp(enrollAny, http.HandlerFunc(h.postEdgeState)))
 	mux.Handle("GET "+edgedns.ReportPath, op(http.HandlerFunc(h.getEdgeState)))
 	mux.Handle("GET "+linkwire.StatusPath, op(http.HandlerFunc(h.getLinkStatus)))
+	// A new acme-dns login for the data plane (next_login.go): the fleet
+	// manager offers it, withdraws it and reads the ack with a ticket; the
+	// data plane's operator, with its enrollment credential and nothing
+	// else, reads it and acks it.
+	mux.Handle("PUT "+edgedns.NextLoginPath, op(http.HandlerFunc(h.putNextLogin)))
+	mux.Handle("DELETE "+edgedns.NextLoginPath, op(http.HandlerFunc(h.deleteNextLogin)))
+	mux.Handle("GET "+edgedns.NextLoginStatusPath, op(http.HandlerFunc(h.getNextLoginStatus)))
+	mux.Handle("GET "+edgedns.NextLoginPath, enrollOp(enrollAny, http.HandlerFunc(h.getNextLogin)))
+	mux.Handle("POST "+edgedns.NextLoginAckPath, enrollOp(enrollAny, http.HandlerFunc(h.postNextLoginAck)))
 	// The orchestrator sub-CA's renewal (subca_renewal.go): the cell's own
 	// operator opens and closes it; the customer's operator reads it and
 	// hands in the certificate its root signed.

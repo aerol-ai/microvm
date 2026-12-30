@@ -322,6 +322,7 @@ func (r *ClusterReconciler) checkEdgeDNS(ctx context.Context, c *v1.AerolCluster
 func (r *ClusterReconciler) forgetEdge(name types.NamespacedName) {
 	r.dns().forget(name)
 	forgetEdgeDNS(name)
+	edgeACMEDNSChallengeHeld.DeleteLabelValues(name.Namespace, name.Name)
 	r.edgeReportMu.Lock()
 	delete(r.edgeReported, name)
 	r.edgeReportMu.Unlock()

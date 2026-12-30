@@ -67,7 +67,11 @@ func TestChartEKSStackManagedValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	trusted := regexp.MustCompile(`"system:serviceaccount:([a-z0-9-]+:[a-z0-9-]+)"`).FindAllStringSubmatch(string(raw), -1)
+	// DataRingRole's AssumeRolePolicyDocument alone: other roles name
+	// these accounts too (IssuerWriterRole trusts the gateways' for a
+	// role of its own).
+	trust := dataRingTrust(t, raw)
+	trusted := regexp.MustCompile(`"system:serviceaccount:([a-z0-9-]+:[a-z0-9-]+)"`).FindAllStringSubmatch(trust, -1)
 	if len(trusted) != 2 {
 		t.Fatalf("DataRingRole's trust names %d accounts, want the nodes' and the gateways'", len(trusted))
 	}
@@ -82,6 +86,33 @@ func TestChartEKSStackManagedValues(t *testing.T) {
 			t.Errorf("%s has no eks.amazonaws.com/role-arn %s: its pods cannot reach the data ring's key", m[1], role)
 		}
 	}
+}
+
+// dataRingTrust is the text of DataRingRole's AssumeRolePolicyDocument in
+// the stack's template: a !Sub of the policy and its variables.
+func dataRingTrust(t *testing.T, template []byte) string {
+	t.Helper()
+	var doc yaml.Node
+	if err := yaml.Unmarshal(template, &doc); err != nil {
+		t.Fatal(err)
+	}
+	n := doc.Content[0]
+	for _, key := range []string{"Resources", "DataRingRole", "Properties", "AssumeRolePolicyDocument"} {
+		var next *yaml.Node
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value == key {
+				next = n.Content[i+1]
+			}
+		}
+		if next == nil {
+			t.Fatalf("the template has no %s on the way to DataRingRole's trust", key)
+		}
+		n = next
+	}
+	if n.Tag != "!Sub" || n.Kind != yaml.SequenceNode || len(n.Content) != 2 {
+		t.Fatalf("DataRingRole's trust is %s %v, want !Sub [policy, variables]", n.Tag, n.Kind)
+	}
+	return n.Content[0].Value
 }
 
 // eksManagedRender is the chart as a managed stack installs it.

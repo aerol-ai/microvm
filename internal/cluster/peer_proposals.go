@@ -272,6 +272,11 @@ func (c *Cluster) stampProposal(payload []byte, cmd command, sender string, serv
 			cmd.AwaitOwnerConfirm, cmd.AuditAwaitMax, changed = v, max, true
 		}
 	}
+	// An attestation of a reused ID covers the old machine only, by this
+	// leader's FSM, which a follower's may lag behind on the fresh join.
+	if clamped, moved := c.fsm.clampRetirementToReusedID(cmd); moved {
+		cmd, changed = clamped, true
+	}
 	if !changed {
 		return payload, cmd, nil
 	}

@@ -289,6 +289,35 @@ func TestReaderSkipsMalformedDayFolders(t *testing.T) {
 	}
 }
 
+// TestReaderSkipsFutureDayFolders: a well-formed day folder far in the
+// future (day=9999-12-31) would become the newest day and hide a silent
+// node. The reader skips every day after tomorrow, by its own clock, and
+// reports it. Tomorrow is kept: a node's clock may run a little ahead.
+func TestReaderSkipsFutureDayFolders(t *testing.T) {
+	f := newFixture(t, lockedCompliance)
+	r := newReader(f.w.api, testConfig(f.fake.URL).S3)
+	d1 := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	r.w.now = func() time.Time { return d1.Add(12 * time.Hour) }
+	put := func(day time.Time, i int) {
+		f.fake.SetClock(func() time.Time { return d1.Add(time.Duration(i) * time.Hour) })
+		f.fake.Put(testBucket, HeadKey("witness/", testNode, day), []byte(fmt.Sprintf(`{"node_id":%q,"head_hex":%q}`, testNode, headHex(i))))
+		f.fake.SetClock(nil)
+	}
+	put(d1, 1)
+	put(d1.AddDate(0, 0, 1), 2) // tomorrow
+	put(d1.AddDate(0, 0, 2), 3) // the day after
+	put(time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC), 4)
+	hist, err := r.History(context.Background(), testNode, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := NodePrefix("witness/", testNode)
+	want := []string{node + "day=2026-10-03/", node + "day=9999-12-31/"}
+	if hist.NewestDay != "2026-10-02" || strings.Join(hist.FutureDayKeys, " ") != strings.Join(want, " ") || len(hist.BadDayKeys) != 0 {
+		t.Fatalf("newest day %q, future keys %q, bad keys %q", hist.NewestDay, hist.FutureDayKeys, hist.BadDayKeys)
+	}
+}
+
 // A listing that fails is an error for the anchor, not "no anchor".
 func TestReaderAnchorListingFails(t *testing.T) {
 	f := newFixture(t, lockedCompliance)
