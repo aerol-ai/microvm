@@ -40,6 +40,15 @@ sharedNamespace kept). */}}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,51}[a-z0-9])?$" (toString ($opv.cellRelease | default ""))) }}
 {{- fail "cluster.operator.cellRelease must be the Helm release name of the trial cells: 1 to 53 of a-z, 0-9 and -, starting and ending with a letter or digit" }}
 {{- end }}
+{{- if eq $name ($opv.cellRelease | trunc 50 | trimSuffix "-") }}
+{{- fail (printf "cluster.operator.cellRelease is %s, the name this release has: install the shared operator under another release name. A hosted cell named so in namespace cells would name its ClusterRole %s-cells, this release's own" $opv.cellRelease $op) }}
+{{- end }}
+{{- /* The fence below is a ValidatingAdmissionPolicy. Against a cluster Helm
+knows each kind it serves; helm template knows only API groups, and is not
+checked. */}}
+{{- if and (.Capabilities.APIVersions.Has "apps/v1/StatefulSet") (not (.Capabilities.APIVersions.Has "admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy")) }}
+{{- fail "cluster.operator.scope cluster needs Kubernetes 1.30 or later: a ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1) keeps the shared operator's writes to trial namespaces, and this cluster does not serve one." }}
+{{- end }}
 {{- if lt (int64 ($opv.clusterConcurrency | default 0)) 1 }}
 {{- fail "cluster.operator.clusterConcurrency must be 1 or more" }}
 {{- end }}
@@ -96,9 +105,11 @@ rules:
   - apiGroups: [""]
     resources: [nodes]
     verbs: [get, list, watch]
+  {{- if not (or $shared $hosted) }}
   - apiGroups: [karpenter.sh]
     resources: [nodeclaims]
     verbs: [get, list, watch, delete]
+  {{- end }}
   # The cluster's Service ranges, kept from sandboxes (C24).
   - apiGroups: [networking.k8s.io]
     resources: [servicecidrs]
@@ -149,12 +160,21 @@ rules:
   - apiGroups: [""]
     resources: [events]
     verbs: [create, patch]
+  # It makes and deletes AerolNodes; AerolClusters only change.
   - apiGroups: [aerolvm.io]
-    resources: [aerolclusters, aerolnodes]
+    resources: [aerolnodes]
     verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [aerolvm.io]
+    resources: [aerolclusters]
+    verbs: [get, list, watch, update, patch]
   - apiGroups: [aerolvm.io]
     resources: [aerolclusters/status, aerolnodes/status]
     verbs: [get, update, patch]
+  # Which namespaces are trial cells' (aerolvm.io/trial-cell=true): it runs
+  # a cell only there, as the fence below lets it write only there.
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -189,6 +209,60 @@ metadata:
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $op }} }
 subjects:
   - { kind: ServiceAccount, name: {{ $op }}, namespace: {{ .Release.Namespace }} }
+---
+# The fence (#2670 review). Kubernetes cannot limit a ClusterRole to some
+# namespaces, so the rights above hold in every namespace, kube-system and
+# karpenter's too, whose service accounts hold cloud roles (IRSA, EKS Pod
+# Identity): a pod made there as one of them would act as that role. So
+# the API server refuses the shared operator's writes to pods, Secrets,
+# Services, ConfigMaps, volume claims, AerolClusters and AerolNodes, and
+# to their subresources, in any namespace not labeled
+# aerolvm.io/trial-cell=true. It also refuses a pod of the operator's that
+# runs as an account no trial cell's server runs as: the namespace's
+# default, or the cell release's node account (audit.credentials). Reads
+# stay cluster-wide; the operator's cache keeps only labeled objects.
+# failurePolicy Fail: a write the API server cannot check is refused.
+# A hand-off to the cell's own operator changes the label (Trial to paid
+# in the Kubernetes runbook); the fence matches the shared operator's
+# account alone, so the cell's own operator is not held by it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $op }}-trial-cells-only
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [pods, pods/*, secrets, services, services/*, configmaps, persistentvolumeclaims, persistentvolumeclaims/*]
+      - apiGroups: [aerolvm.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [aerolclusters, aerolclusters/*, aerolnodes, aerolnodes/*]
+  matchConditions:
+    - name: shared-operator
+      expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" .Release.Namespace $op | quote }}
+  validations:
+    - expression: {{ printf "has(namespaceObject.metadata.labels) && '%s' in namespaceObject.metadata.labels && namespaceObject.metadata.labels['%s'] == 'true'" (include "aerolvm.trialCellLabel" .) (include "aerolvm.trialCellLabel" .) | quote }}
+      message: {{ printf "the shared operator writes only in trial cell namespaces, labeled %s=true" (include "aerolvm.trialCellLabel" .) | quote }}
+      reason: Forbidden
+    - expression: {{ printf "request.resource.resource != 'pods' || request.subResource != '' || request.operation != 'CREATE' || !has(object.spec.serviceAccountName) || object.spec.serviceAccountName in ['default', '%s-node']" ($opv.cellRelease | trunc 50 | trimSuffix "-") | quote }}
+      message: {{ printf "a pod the shared operator makes runs as a trial cell server's account: default, or %s-node" ($opv.cellRelease | trunc 50 | trimSuffix "-") | quote }}
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $op }}-trial-cells-only
+  labels:
+    {{- include "aerolvm.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $op }}-trial-cells-only
+  validationActions: [Deny]
 {{- end }}
 ---
 # The API server's own Service and addresses, which no sandbox may reach
@@ -512,10 +586,25 @@ spec:
             - --sandbox-gateway-policies
             {{- end }}
             {{- end }}
-          {{- with include "aerolvm.remoteProxyEnv" . }}
+          {{- $proxyEnv := include "aerolvm.remoteProxyEnv" . }}
+          {{- if $shared }}
+          env:
+            # Go's soft memory limit is 85% of the container's (main.go,
+            # setMemoryLimit): the relist after a broken watch, which
+            # reads every cell's objects at once, slows the operator down
+            # near the limit instead of getting it killed.
+            - name: AEROLVM_MEMORY_LIMIT
+              valueFrom:
+                resourceFieldRef: { containerName: operator, resource: limits.memory }
+            {{- with $proxyEnv }}
+            {{- . | nindent 12 }}
+            {{- end }}
+          {{- else }}
+          {{- with $proxyEnv }}
           # A remote cell's proxy, for its calls to apiURL and enrollURL.
           env:
             {{- . | nindent 12 }}
+          {{- end }}
           {{- end }}
           ports:
             - { name: webhook, containerPort: 9443 }

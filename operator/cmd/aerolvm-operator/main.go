@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/flowcontrol"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -191,11 +194,14 @@ func run(args []string) error {
 	}
 	ctrl.SetLogger(zap.New())
 	scheme := newScheme()
-	cfg, err := restConfig(o)
+	if limit, ok := setMemoryLimit(os.Getenv, debug.SetMemoryLimit); ok {
+		ctrl.Log.Info("Go soft memory limit set from the pod's", "bytes", limit)
+	}
+	cfg, leader, err := restConfig(o)
 	if err != nil {
 		return err
 	}
-	mgr, err := ctrl.NewManager(cfg, managerOptions(o, scheme))
+	mgr, err := ctrl.NewManager(cfg, managerOptions(o, scheme, leader))
 	if err != nil {
 		return err
 	}
@@ -210,7 +216,9 @@ func run(args []string) error {
 // shared operator (--watch-all-namespaces), every namespace, with Secrets,
 // pods and ConfigMaps cached only when they carry AerolVM's labels, and
 // every other Secret read sent past the cache (controller.SecretsPastCache).
-func managerOptions(o options, scheme *runtime.Scheme) ctrl.Options {
+// leader is the leader election's own config (restConfig), nil for the
+// manager's.
+func managerOptions(o options, scheme *runtime.Scheme, leader *rest.Config) ctrl.Options {
 	opts := ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: o.metricsAddr},
@@ -218,6 +226,7 @@ func managerOptions(o options, scheme *runtime.Scheme) ctrl.Options {
 		WebhookServer:          webhook.NewServer(webhook.Options{Port: o.webhookPort, CertDir: o.certDir}),
 		LeaderElection:         o.leaderElect,
 		LeaderElectionID:       "aerolvm-operator.aerolvm.io",
+		LeaderElectionConfig:   leader,
 		Cache:                  cache.Options{DefaultNamespaces: map[string]cache.Config{o.namespace: {}, o.workerNamespace: {}}},
 		// Karpenter's NodeClaims are read untyped (no Karpenter Go module
 		// here); cached like everything else, so a worker pass reads the
@@ -231,6 +240,9 @@ func managerOptions(o options, scheme *runtime.Scheme) ctrl.Options {
 		&corev1.Secret{}:    {Label: controller.SharedSecretSelector()},
 		&corev1.Pod{}:       {Label: controller.SharedPodSelector()},
 		&corev1.ConfigMap{}: {Label: controller.SharedConfigMapSelector()},
+		// Trial namespaces only: any other reads as not found, and the
+		// operator runs no cell there (sharedGate).
+		&corev1.Namespace{}: {Label: controller.TrialNamespaceSelector()},
 	}}
 	opts.NewClient = func(cfg *rest.Config, co client.Options) (client.Client, error) {
 		cached, err := client.New(cfg, co)
@@ -335,30 +347,81 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 }
 
 // restConfig is the operator's client config: controller-runtime's, with
-// the rate limit of --kube-api-qps and --kube-api-burst.
-func restConfig(o options) (*rest.Config, error) {
-	cfg, err := ctrl.GetConfig()
+// the rate limit of --kube-api-qps and --kube-api-burst. leader is the
+// leader election's own config, or nil for the same one (limitAPI).
+func restConfig(o options) (cfg, leader *rest.Config, err error) {
+	cfg, err = ctrl.GetConfig()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	limitAPI(cfg, o)
-	return cfg, nil
+	if o.watchAll {
+		// The API server names a write's field manager after the user
+		// agent: a shared operator's writes then show apart from a cell
+		// operator's in each object's managedFields, so a cell handed off
+		// shows that the shared operator wrote nothing to it after.
+		cfg.UserAgent = SharedUserAgent + "/" + version.Version
+	}
+	return cfg, limitAPI(cfg, o), nil
 }
+
+// SharedUserAgent is a shared operator's user agent, and so its field
+// manager.
+const SharedUserAgent = "aerolvm-shared-operator"
 
 // limitAPI sets the client's rate limit from --kube-api-qps and
 // --kube-api-burst. A shared operator runs a thousand cells, and after a
 // restart it makes every cell's objects at once: the limit keeps that
 // from crowding out the rest of the API server's callers. With no flag,
-// cfg is as controller-runtime made it (no client limit).
-func limitAPI(cfg *rest.Config, o options) {
+// cfg is as controller-runtime made it (no client limit) and leader is
+// nil.
+//
+// One bucket for the whole operator, set as cfg.RateLimiter: with QPS
+// alone, client-go makes a bucket for each REST client, and
+// controller-runtime makes a REST client for each kind, so the limit
+// would hold for each kind and the operator could make many times the
+// rate (#2670 review). Every copy of cfg keeps the one bucket.
+//
+// leader is a copy of cfg from before the limit: the leader election's
+// lease renewals never wait behind the cells' writes, so a busy leader
+// does not lose its lease to a queue of its own making.
+func limitAPI(cfg *rest.Config, o options) (leader *rest.Config) {
 	if o.apiQPS <= 0 {
-		return
+		return nil
 	}
+	leader = rest.CopyConfig(cfg)
 	cfg.QPS = float32(o.apiQPS)
 	cfg.Burst = o.apiBurst
 	if cfg.Burst == 0 {
 		cfg.Burst = max(1, int(2*o.apiQPS))
 	}
+	cfg.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(cfg.QPS, cfg.Burst)
 	// How long the limit holds calls back: rest_client_rate_limiter_duration_seconds.
 	crmetrics.RegisterRESTClientMetrics(crmetrics.MetricRateLimiterLatency)
+	return leader
+}
+
+// memoryLimitEnv is the pod's memory limit in bytes. The chart sets it on
+// a shared operator from the container's limits.memory (a
+// resourceFieldRef).
+const memoryLimitEnv = "AEROLVM_MEMORY_LIMIT"
+
+// setMemoryLimit sets Go's soft memory limit to 85% of the pod's. A
+// shared operator's cache grows with its cells, and a watch that breaks
+// relists every cell's objects at once. Near the soft limit the garbage
+// collector works harder; past the hard one the kernel kills the pod,
+// which then relists everything again. The 15% left is for what Go does
+// not count: thread stacks outside the heap and the kernel's buffers. A
+// GOMEMLIMIT of the operator's own wins: Go read it at start. ok: a limit
+// was set.
+func setMemoryLimit(getenv func(string) string, set func(int64) int64) (limit int64, ok bool) {
+	if getenv("GOMEMLIMIT") != "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(getenv(memoryLimitEnv), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	limit = n / 100 * 85
+	set(limit)
+	return limit, true
 }

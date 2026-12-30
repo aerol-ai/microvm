@@ -128,6 +128,125 @@ func TestChartSharedOperator(t *testing.T) {
 			}
 		}
 	}
+	// Go's soft memory limit, from the container's limit (main.go).
+	c0 := dig(dep, "spec", "template", "spec")["containers"].([]any)[0].(map[string]any)
+	env, _ := c0["env"].([]any)
+	if len(env) != 1 || !reflect.DeepEqual(env[0], map[string]any{"name": "AEROLVM_MEMORY_LIMIT",
+		"valueFrom": map[string]any{"resourceFieldRef": map[string]any{"containerName": "operator", "resource": "limits.memory"}}}) {
+		t.Errorf("the shared operator's env %v, want AEROLVM_MEMORY_LIMIT from limits.memory", env)
+	}
+	// No Karpenter NodeClaims (#2670 review, P3-1): a shared operator has
+	// no workers, whose machines are the only ones it would retire.
+	for _, r := range chartKinds(docs, "ClusterRole") {
+		for _, rule := range r["rules"].([]any) {
+			if slices.Contains(rule.(map[string]any)["resources"].([]any), any("nodeclaims")) {
+				t.Errorf("ClusterRole %v grants NodeClaims", dig(r, "metadata")["name"])
+			}
+		}
+	}
+	checkTrialFence(t, docs, "aerolvm-system", "t-operator", "trial-cells-node")
+}
+
+// checkTrialFence checks the shared operator's fence (#2670 review, P2-3):
+// an admission policy, bound to deny, that refuses the operator's account
+// (and only it) every write to the kinds it may write, in a namespace not
+// labeled aerolvm.io/trial-cell=true, and a pod of its as any account but
+// a trial server's. What CEL then does with a request, kind run by kind
+// run, is integration-tests/k8s/trial-cells.sh's step 8.
+func checkTrialFence(t *testing.T, docs []map[string]any, ns, op, nodeSA string) {
+	t.Helper()
+	name := op + "-trial-cells-only"
+	vap := chartObject(docs, "ValidatingAdmissionPolicy", name)
+	bind := chartObject(docs, "ValidatingAdmissionPolicyBinding", name)
+	if vap == nil || bind == nil {
+		t.Fatalf("no fence: policy %v, binding %v", vap != nil, bind != nil)
+	}
+	if spec := dig(bind, "spec"); spec["policyName"] != name || !reflect.DeepEqual(spec["validationActions"], []any{"Deny"}) || spec["paramRef"] != nil || spec["matchResources"] != nil {
+		t.Errorf("the fence's binding %v, want %s, Deny, for every namespace", spec, name)
+	}
+	spec := dig(vap, "spec")
+	if spec["failurePolicy"] != "Fail" {
+		t.Errorf("the fence's failurePolicy %v, want Fail", spec["failurePolicy"])
+	}
+	if sel := dig(vap, "spec", "matchConstraints")["namespaceSelector"]; sel != nil {
+		t.Errorf("the fence matches namespaces %v: it must see every namespace", sel)
+	}
+	// Every kind the operator's ClusterRoles let it write, with every
+	// subresource but the cells' own status, under all three write verbs.
+	covered := map[string]bool{}
+	for _, rr := range dig(vap, "spec", "matchConstraints")["resourceRules"].([]any) {
+		rule := rr.(map[string]any)
+		if !reflect.DeepEqual(rule["operations"], []any{"CREATE", "UPDATE", "DELETE"}) || !reflect.DeepEqual(rule["apiVersions"], []any{"*"}) {
+			t.Errorf("fence rule %v: want CREATE, UPDATE and DELETE on every version", rule)
+		}
+		for _, g := range rule["apiGroups"].([]any) {
+			for _, r := range rule["resources"].([]any) {
+				covered[fmt.Sprint(g)+"/"+fmt.Sprint(r)] = true
+			}
+		}
+	}
+	// The ClusterRoles bound to the operator's account (not the CRD-upgrade
+	// Job's).
+	bound := map[any]bool{}
+	for _, b := range chartKinds(docs, "ClusterRoleBinding") {
+		for _, s := range b["subjects"].([]any) {
+			if s.(map[string]any)["name"] == op {
+				bound[dig(b, "roleRef")["name"]] = true
+			}
+		}
+	}
+	for _, r := range chartKinds(docs, "ClusterRole") {
+		if !bound[dig(r, "metadata")["name"]] {
+			continue
+		}
+		for _, rr := range r["rules"].([]any) {
+			rule := rr.(map[string]any)
+			writes := slices.ContainsFunc(rule["verbs"].([]any), func(v any) bool {
+				return slices.Contains([]string{"create", "update", "patch", "delete", "deletecollection", "*"}, fmt.Sprint(v))
+			})
+			if !writes {
+				continue
+			}
+			for _, g := range rule["apiGroups"].([]any) {
+				for _, res := range rule["resources"].([]any) {
+					gr := fmt.Sprint(g) + "/" + fmt.Sprint(res)
+					main := fmt.Sprint(g) + "/" + strings.Split(fmt.Sprint(res), "/")[0]
+					switch {
+					case gr == "/events" || gr == "authentication.k8s.io/tokenreviews":
+						// Events say what happened; a TokenReview changes nothing.
+					case !covered[gr] && !covered[main+"/*"]:
+						t.Errorf("ClusterRole %v lets the shared operator write %s, which the fence does not cover", dig(r, "metadata")["name"], gr)
+					}
+				}
+			}
+		}
+	}
+	for _, want := range []string{"/pods", "/pods/*", "/secrets", "/services", "/configmaps", "/persistentvolumeclaims", "aerolvm.io/aerolclusters", "aerolvm.io/aerolclusters/*", "aerolvm.io/aerolnodes", "aerolvm.io/aerolnodes/*"} {
+		if !covered[want] {
+			t.Errorf("the fence does not cover %s", want)
+		}
+	}
+	conds, _ := spec["matchConditions"].([]any)
+	if len(conds) != 1 || conds[0].(map[string]any)["expression"] != fmt.Sprintf("request.userInfo.username == 'system:serviceaccount:%s:%s'", ns, op) {
+		t.Errorf("the fence matches %v, want the shared operator's account alone", conds)
+	}
+	vals, _ := spec["validations"].([]any)
+	if len(vals) != 2 {
+		t.Fatalf("fence validations %v, want the namespace label and the pod's account", vals)
+	}
+	label := vals[0].(map[string]any)["expression"].(string)
+	if !strings.Contains(label, "namespaceObject.metadata.labels['aerolvm.io/trial-cell'] == 'true'") {
+		t.Errorf("the fence's namespace check %q", label)
+	}
+	sa := vals[1].(map[string]any)["expression"].(string)
+	if !strings.Contains(sa, fmt.Sprintf("object.spec.serviceAccountName in ['default', '%s']", nodeSA)) || !strings.Contains(sa, "request.operation != 'CREATE'") {
+		t.Errorf("the fence's account check %q, want default or %s on a pod's create", sa, nodeSA)
+	}
+	for _, v := range vals {
+		if v.(map[string]any)["reason"] != "Forbidden" {
+			t.Errorf("fence validation %v: want reason Forbidden", v)
+		}
+	}
 }
 
 // A trial cell that a shared operator runs: its AerolCluster and pod
@@ -194,6 +313,17 @@ func TestChartHostedTrialCell(t *testing.T) {
 	}
 	if args := containerArgs(t, chartObject(docs, "Deployment", "t-operator")); !slices.Contains(args, "--worker-namespace=aerolvm-system") {
 		t.Errorf("the handed-off cell's operator args %v: want its own namespace as the worker namespace", args)
+	}
+	// Its workers are remote: no Karpenter NodeClaims to retire here
+	// (#2670 review, P3-1).
+	if rules := chartObject(docs, "ClusterRole", "t-operator-aerolvm-system")["rules"].([]any); slices.ContainsFunc(rules, func(r any) bool {
+		return slices.Contains(r.(map[string]any)["resources"].([]any), any("nodeclaims"))
+	}) {
+		t.Error("the handed-off cell's operator may delete NodeClaims")
+	}
+	// Nor the fence: it holds the shared operator alone.
+	if len(chartKinds(docs, "ValidatingAdmissionPolicy")) != 0 {
+		t.Error("the handed-off cell renders an admission policy")
 	}
 	if lets(t, chartObject(docs, "NetworkPolicy", "t-server-ingress"), "aerolvm-trials") {
 		t.Error("the cell with its own operator lets another namespace's operator in")
@@ -287,6 +417,11 @@ func TestChartOperatorShapeRefusals(t *testing.T) {
 		{"handed off, not control-only", slices.Concat(chartClusterFlags, []string{"--set", "cluster.operator.sharedNamespace=aerolvm-trials"}), "keep it control-only"},
 		{"a negative rate limit", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.clusterAPIQPS=-1"), "clusterAPIQPS and clusterAPIBurst must be 0 or more"},
 		{"a negative burst", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.clusterAPIBurst=-1"), "clusterAPIQPS and clusterAPIBurst must be 0 or more"},
+		// The shared release named as the cells (#2670 review, P3-2): a hosted
+		// cell in namespace "cells" would name its ClusterRole t-operator-cells.
+		{"the cells' release name", append(slices.Clone(sharedOperatorFlags), "--set", "cluster.operator.cellRelease=t"), "install the shared operator under another release name"},
+		// The fence is a ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1, Kubernetes 1.30).
+		{"a cluster without ValidatingAdmissionPolicy", append(slices.Clone(sharedOperatorFlags), "--api-versions", "apps/v1/StatefulSet"), "Kubernetes 1.30 or later"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := renderChart(helm, tc.flags...)

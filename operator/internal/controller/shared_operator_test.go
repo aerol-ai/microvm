@@ -297,15 +297,23 @@ func TestSharedJoinIssuer(t *testing.T) {
 		serverIn("moving-d", "prod-server-0"),
 		joiningPod("prod-server-0", "trial-a", "m1"), joiningPod("prod-server-1", "trial-a", "m1"),
 		joiningPod("prod-server-0", "nobody", "m1"), joiningPod("prod-server-0", "paid-c", "m1"), joiningPod("prod-server-0", "moving-d", "m1"),
+		// A trial in a namespace without aerolvm.io/trial-cell=true.
+		bootstrapped(trialIn("plain-e")), adminSecretIn("plain-e"), serverIn("plain-e", "prod-server-0"), joiningPod("prod-server-0", "plain-e", "m1"),
+		plainNamespace("plain-e", ""),
 	}
 	for _, tc := range []struct {
 		name, ns, pod string
 		code          int
 		want          string
+		// marked: the refused pod carries the refusal (its AerolNode's
+		// IdentityDenied). A cell this operator does not run gets no
+		// write at all (#2670 review).
+		marked bool
 	}{
 		{name: "a pod of trial A", ns: "trial-a", pod: "prod-server-0", code: http.StatusOK},
-		{name: "a namespace that holds no cell", ns: "nobody", pod: "prod-server-0", code: http.StatusForbidden, want: "no AerolNode prod-server-0 in namespace nobody"},
-		{name: "a node only trial B holds", ns: "trial-a", pod: "prod-server-1", code: http.StatusForbidden, want: "no AerolNode prod-server-1 in namespace trial-a"},
+		{name: "a namespace that holds no cell", ns: "nobody", pod: "prod-server-0", code: http.StatusForbidden, want: "no AerolNode prod-server-0 in namespace nobody", marked: true},
+		{name: "a node only trial B holds", ns: "trial-a", pod: "prod-server-1", code: http.StatusForbidden, want: "no AerolNode prod-server-1 in namespace trial-a", marked: true},
+		{name: "a trial outside a trial namespace", ns: "plain-e", pod: "prod-server-0", code: http.StatusForbidden, want: "does not carry aerolvm.io/trial-cell=true"},
 		{name: "a cell that is not a trial", ns: "paid-c", pod: "prod-server-0", code: http.StatusForbidden, want: "runs control-only trial cells only"},
 		{name: "a cell handed to its own operator", ns: "moving-d", pod: "prod-server-0", code: http.StatusForbidden, want: "handed to an operator of its own"},
 	} {
@@ -321,6 +329,9 @@ func TestSharedJoinIssuer(t *testing.T) {
 			if tc.code != http.StatusOK {
 				if out["token"] != nil || len(g.api.minted) != 0 || !strings.Contains(out["error"].(string), tc.want) {
 					t.Fatalf("refusal %v, minted %v; want %q", out, g.api.minted, tc.want)
+				}
+				if mark := g.pod(tc.ns, tc.pod).Annotations[AnnotationJoinRefused]; (mark != "") != tc.marked {
+					t.Fatalf("refusal mark %q, want one: %v", mark, tc.marked)
 				}
 				return
 			}

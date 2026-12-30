@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"sync"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 )
@@ -33,6 +36,15 @@ import (
 //     gatewayRef). A tenant could otherwise learn, through its own
 //     status, whether another tenant's Gateway exists and where it points.
 //     Refused as NotATrial is, and the metric is raised too.
+//   - NotATrialNamespace: the cell's namespace does not carry
+//     aerolvm.io/trial-cell=true. The chart's admission policy refuses the
+//     shared operator's writes in such a namespace (templates/operator.yaml,
+//     the trial-cells fence): Kubernetes cannot limit its rights to some
+//     namespaces, so the API server limits its writes. This refusal is the
+//     same rule, read first, so the operator does not try writes that
+//     would fail: it writes nothing, not even the refusal, and raises the
+//     metric. A hand-off changes the label (Trial to paid), after which
+//     the API server refuses the shared operator's writes to that cell.
 //
 // Every read a cell's spec points at goes through refNamespace, which on a
 // shared operator is always the cell's own namespace: the refusal is the
@@ -42,10 +54,62 @@ import (
 const (
 	ReasonNotATrial      = "NotATrial"
 	ReasonOtherNamespace = "OtherNamespace"
+	// ReasonNotATrialNamespace is never written either: the API server
+	// would refuse the write. The metric and the logs name it.
+	ReasonNotATrialNamespace = "NotATrialNamespace"
 	// ReasonHandedOff is never written: the shared operator writes nothing
 	// to a cell handed off. Join refusals and logs name it.
 	ReasonHandedOff = "HandedOff"
 )
+
+// A shared operator reads which namespaces are trial cells' (its cache
+// holds only those).
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
+
+// TrialCellLabel marks a trial cell's namespace: the shared operator runs
+// cells only in a namespace where it is "true", and the API server refuses
+// its writes anywhere else (the chart's admission policy).
+const TrialCellLabel = "aerolvm.io/trial-cell"
+
+// TrialNamespaceSelector is what a shared operator's cache selects
+// Namespaces by: a namespace without the label reads as not found.
+func TrialNamespaceSelector() labels.Selector {
+	return labels.SelectorFromSet(labels.Set{TrialCellLabel: "true"})
+}
+
+// refusedReasons are the refusals that raise
+// aerolvm_operator_cell_without_operator.
+var refusedReasons = []string{ReasonNotATrial, ReasonOtherNamespace, ReasonNotATrialNamespace}
+
+// inTrialNamespace reports whether ns carries aerolvm.io/trial-cell=true,
+// read through r: a shared operator's cache holds only such namespaces,
+// so any other reads as not found.
+func inTrialNamespace(ctx context.Context, r client.Reader, ns string) (bool, error) {
+	var n corev1.Namespace
+	if err := r.Get(ctx, types.NamespacedName{Name: ns}, &n); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	return n.Labels[TrialCellLabel] == "true", nil
+}
+
+// sharedRefusalIn is sharedRefusal with c's namespace read too: a cell
+// handed off first (nothing is written to it, whatever its namespace
+// says), then a namespace without the label, then the rest.
+func sharedRefusalIn(ctx context.Context, r client.Reader, c *v1.AerolCluster) (reason, why string, err error) {
+	reason, why = sharedRefusal(c)
+	if reason == ReasonHandedOff {
+		return reason, why, nil
+	}
+	ok, err := inTrialNamespace(ctx, r, c.Namespace)
+	if err != nil {
+		return "", "", err
+	}
+	if !ok {
+		return ReasonNotATrialNamespace, fmt.Sprintf("namespace %s does not carry %s=true: this operator runs trial cells only in namespaces that do, and the API server refuses its writes anywhere else. "+
+			"Label the namespace to run the cell here, or, after a hand-off (Trial to paid), run it with an operator of its own", c.Namespace, TrialCellLabel), nil
+	}
+	return reason, why, nil
+}
 
 // handedOff reports whether c is handed to an operator of its own.
 func handedOff(c *v1.AerolCluster) bool {
@@ -86,7 +150,10 @@ func (r *ClusterReconciler) refNamespace(c *v1.AerolCluster, ns string) string {
 // its pods or Secrets and before any write. done: the pass ends here.
 func (r *ClusterReconciler) sharedGate(ctx context.Context, c *v1.AerolCluster) (done bool, err error) {
 	key := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
-	reason, why := sharedRefusal(c)
+	reason, why, err := sharedRefusalIn(ctx, r.Client, c)
+	if err != nil {
+		return true, err
+	}
 	switch reason {
 	case "":
 		r.forgetSharedRefusal(key)
@@ -100,12 +167,19 @@ func (r *ClusterReconciler) sharedGate(ctx context.Context, c *v1.AerolCluster) 
 		return true, nil
 	}
 	r.forgetCell(key)
-	for _, other := range []string{ReasonNotATrial, ReasonOtherNamespace} {
+	for _, other := range refusedReasons {
 		if other != reason {
 			cellsWithoutOperator.DeleteLabelValues(key.Namespace, key.Name, other)
 		}
 	}
 	cellsWithoutOperator.WithLabelValues(key.Namespace, key.Name, reason).Set(1)
+	if reason == ReasonNotATrialNamespace {
+		// No write: the API server would refuse it. Labeling the namespace
+		// brings the next pass (the controller watches trial namespaces).
+		r.refusals.forget(key)
+		log.FromContext(ctx).Info("not running a cell outside a trial namespace", "cell", key.String(), "why", why)
+		return true, nil
+	}
 	// Once for each generation, and not when the cell already says so: an
 	// operator of the cell's own that was added without the annotation
 	// clears the condition, and this one must not write it back on every
@@ -140,7 +214,7 @@ func (r *ClusterReconciler) forgetCell(key types.NamespacedName) {
 // generation it wrote and the metric.
 func (r *ClusterReconciler) forgetSharedRefusal(key types.NamespacedName) {
 	r.refusals.forget(key)
-	for _, reason := range []string{ReasonNotATrial, ReasonOtherNamespace} {
+	for _, reason := range refusedReasons {
 		cellsWithoutOperator.DeleteLabelValues(key.Namespace, key.Name, reason)
 	}
 }
@@ -204,7 +278,7 @@ func podHandedOff(ctx context.Context, r client.Reader, o client.Object) bool {
 }
 
 // runsNoPart reports whether a shared operator runs no part of c.
-func runsNoPart(c *v1.AerolCluster) bool {
-	reason, _ := sharedRefusal(c)
-	return reason != ""
+func runsNoPart(ctx context.Context, r client.Reader, c *v1.AerolCluster) (bool, error) {
+	reason, _, err := sharedRefusalIn(ctx, r, c)
+	return reason != "", err
 }

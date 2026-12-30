@@ -545,6 +545,11 @@ gets no upgrade and no certificate renewal. The alert's `reason` says why:
 - `OtherNamespace`: the cell's `spec.gateways.gatewayRef.namespace` names
   another namespace. The shared operator runs many customers' cells, so
   it reads nothing for a cell outside the cell's own namespace.
+- `NotATrialNamespace`: the cell's namespace does not carry
+  `aerolvm.io/trial-cell=true`, and the cell is not handed off. The
+  Kubernetes API server refuses the shared operator's writes in such a
+  namespace, so it does not try them. The cell shows no `Refused`
+  condition for this reason: that would be a write too.
 
 **Check.**
 
@@ -560,6 +565,12 @@ gets no upgrade and no certificate renewal. The alert's `reason` says why:
   left: the annotation. The alert clears once the annotation is on.
 - `OtherNamespace`: set `gatewayRef.namespace` to the cell's own
   namespace, or leave it out.
+- `NotATrialNamespace`: if the cell is a trial that the shared operator
+  should run, label its namespace:
+  `kubectl label namespace <namespace> aerolvm.io/trial-cell=true`. The
+  operator runs the cell within seconds. If the cell is being handed off
+  and the label came first, finish step 1 of
+  [Trial to paid](#trial-to-paid): the annotation.
 
 ## AerolVMHeadroomLow
 
@@ -2342,13 +2353,22 @@ with one shared operator for all of them (plans/managed-sandbox-plane.md
 Phase 6 item 6).
 
 1. Install the shared operator once, in a namespace of its own, with
-   `cluster.operator.scope: cluster`. That release has no cell. The
-   operator watches every namespace. It holds rights over pods, Secrets,
-   Services, ConfigMaps and volume claims in all of them. **So that
-   Kubernetes cluster holds trial cells and nothing else.**
+   `cluster.operator.scope: cluster`, under a release name that is not
+   `cellRelease`. That release has no cell. The operator watches every
+   namespace. It holds rights over pods, Secrets, Services, ConfigMaps
+   and volume claims in all of them: Kubernetes cannot give those rights
+   in some namespaces only. So the release also installs an admission
+   policy, the fence (`<release>-operator-trial-cells-only`). The API
+   server refuses the operator's writes to those kinds, and to
+   AerolClusters and AerolNodes, in any namespace not labeled
+   `aerolvm.io/trial-cell=true`. It also refuses a pod of the operator's
+   that runs as any account but `default` or `<cellRelease>-node`. This
+   needs Kubernetes 1.30 or later. Its reads stay cluster-wide. **Still,
+   that Kubernetes cluster holds trial cells and nothing else.**
 2. Install each trial cell in a new namespace. Label the namespace
-   `aerolvm.io/trial-cell=true` before the install: the shared
-   operator's webhook checks a new cell's names only there. Install the
+   `aerolvm.io/trial-cell=true` before the install. The operator runs a
+   cell only there, the fence lets it write only there, and its webhook
+   checks a new cell's names only there. Install the
    cell as release `cluster.operator.cellRelease` (`trial` by default),
    with `cluster.operator.enabled: false`,
    `cluster.operator.sharedNamespace: <the operator's namespace>` and
@@ -2364,6 +2384,29 @@ nothing for it. Its pods keep running.
 cells' wave. It runs cells of its own release and of the release before;
 `integration-tests/k8s/trial-cells.sh` checks both. The CRD-upgrade Job
 runs with the operator's release only.
+
+**Upgrading to the release with the fence.** Label each live trial's
+control namespace first; the fence refuses the shared operator's writes
+anywhere else. These commands list each namespace that holds an
+`AerolCluster` but not the label:
+
+```bash
+kubectl get aerolclusters -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' | sort -u > cells.txt
+kubectl get namespaces -l aerolvm.io/trial-cell=true -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort > labeled.txt
+comm -23 cells.txt labeled.txt
+```
+
+Label a live trial's namespace with
+`kubectl label namespace <namespace> aerolvm.io/trial-cell=true`. A
+handed-off cell's namespace (its `AerolCluster` has the annotation
+`aerolvm.io/operator=namespaced`) gets `handed-off`, as in step 1b of
+[Trial to paid](#trial-to-paid). Label only control namespaces. A cell
+missed still shows after the upgrade. At its first pass the operator
+logs `not running a cell outside a trial namespace` for it, and
+`aerolvm_operator_cell_without_operator` names it with reason
+`NotATrialNamespace`. After 5 minutes,
+[AerolVMCellHasNoOperator](#aerolvmcellhasnooperator) fires. Its pods
+keep running. Label its namespace, and the operator runs it again.
 
 **If the shared operator is down,** the trial servers keep running: the
 operator is not on the request path. But a lost server pod is not made
@@ -2397,7 +2440,20 @@ order:
    From then on the shared operator writes nothing to the cell, its
    status included, makes no pod for it and gives its pods no join
    token. Until step 2 is done, nothing runs the cell. Its server and
-   its sandboxes keep running.
+   its sandboxes keep running. A server pod made before the hand-off
+   that asks the shared operator for its join token gets a 403; its
+   setup stops, and the cell's own operator makes the pod again with its
+   own join URL.
+
+   **1b.** Relabel the namespace:
+   `kubectl label namespace <namespace> aerolvm.io/trial-cell=handed-off --overwrite`.
+   The shared operator's fence then lets it write nothing there. Do it
+   after step 1, never before: before it, the cell raises
+   [AerolVMCellHasNoOperator](#aerolvmcellhasnooperator) until step 1
+   lands. Never set it back to `true` on a paid cell. Nothing else reads
+   the label: the cell's own operator and its webhooks do not. Label
+   only the cell's namespace. A worker namespace gets no label: the
+   shared operator writes nothing there, and the label would let it.
 2. Install the cell's own operator in the cell's namespace, and wait
    until its pod is Ready. It runs the cell as any other, the
    annotation and the trial included. With the chart, upgrade the

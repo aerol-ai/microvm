@@ -14,9 +14,12 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/flowcontrol"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -269,13 +272,15 @@ func TestParseSharedOperator(t *testing.T) {
 func TestManagerOptions(t *testing.T) {
 	scheme := newScheme()
 	o, _ := parse([]string{"--namespace", "aerolvm-system", "--worker-namespace", "aerolvm-workers"})
-	one := managerOptions(o, scheme)
-	if len(one.Cache.DefaultNamespaces) != 2 || one.Cache.ByObject != nil || one.NewClient != nil {
+	one := managerOptions(o, scheme, nil)
+	if len(one.Cache.DefaultNamespaces) != 2 || one.Cache.ByObject != nil || one.NewClient != nil || one.LeaderElectionConfig != nil {
 		t.Fatalf("one install: namespaces %v, by object %v, own client %v", one.Cache.DefaultNamespaces, one.Cache.ByObject, one.NewClient != nil)
 	}
 	o, _ = parse([]string{"--namespace", "aerolvm-trials", "--watch-all-namespaces"})
-	shared := managerOptions(o, scheme)
-	if len(shared.Cache.DefaultNamespaces) != 0 || shared.NewClient == nil || !shared.LeaderElection {
+	// The leader election's own config, with no client limit (limitAPI).
+	leader := &rest.Config{Host: "https://leader.example"}
+	shared := managerOptions(o, scheme, leader)
+	if len(shared.Cache.DefaultNamespaces) != 0 || shared.NewClient == nil || !shared.LeaderElection || shared.LeaderElectionConfig != leader {
 		t.Fatalf("shared: namespaces %v, own client %v", shared.Cache.DefaultNamespaces, shared.NewClient != nil)
 	}
 	// Secrets, pods and ConfigMaps: only AerolVM's are cached.
@@ -288,9 +293,12 @@ func TestManagerOptions(t *testing.T) {
 			sel["Pod"] = by.Label.String()
 		case *corev1.ConfigMap:
 			sel["ConfigMap"] = by.Label.String()
+		case *corev1.Namespace:
+			sel["Namespace"] = by.Label.String()
 		}
 	}
-	for kind, want := range map[string]string{"Secret": "app.kubernetes.io/name=aerolvm", "Pod": "app.kubernetes.io/managed-by=aerolvm-operator", "ConfigMap": "app.kubernetes.io/name=aerolvm"} {
+	for kind, want := range map[string]string{"Secret": "app.kubernetes.io/name=aerolvm", "Pod": "app.kubernetes.io/managed-by=aerolvm-operator", "ConfigMap": "app.kubernetes.io/name=aerolvm",
+		"Namespace": "aerolvm.io/trial-cell=true"} {
 		if sel[kind] != want {
 			t.Errorf("%ss cached by %q, want %q", kind, sel[kind], want)
 		}
@@ -331,7 +339,7 @@ func TestWireShared(t *testing.T) {
 	for gvk := range scheme.AllKnownTypes() {
 		mapper.Add(gvk, meta.RESTScopeNamespace)
 	}
-	opts := managerOptions(o, scheme)
+	opts := managerOptions(o, scheme, nil)
 	opts.MapperProvider = func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return mapper, nil }
 	opts.Metrics, opts.HealthProbeBindAddress = metricsserver.Options{BindAddress: "0"}, "0"
 	opts.WebhookServer = webhook.NewServer(webhook.Options{Port: 0, CertDir: t.TempDir()})
@@ -389,9 +397,87 @@ func TestLimitAPI(t *testing.T) {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		cfg := &rest.Config{QPS: -1}
-		limitAPI(cfg, o)
+		leader := limitAPI(cfg, o)
 		if cfg.QPS != tc.qps || cfg.Burst != tc.burst {
 			t.Errorf("%s: QPS %v burst %d, want %v and %d", tc.name, cfg.QPS, cfg.Burst, tc.qps, tc.burst)
+		}
+		if tc.qps < 0 {
+			if cfg.RateLimiter != nil || leader != nil {
+				t.Errorf("%s: a limiter %v or a leader config %v with no limit", tc.name, cfg.RateLimiter, leader)
+			}
+			continue
+		}
+		if cfg.RateLimiter == nil || cfg.RateLimiter.QPS() != tc.qps {
+			t.Errorf("%s: limiter %v, want one of %v a second", tc.name, cfg.RateLimiter, tc.qps)
+		}
+		// The leader election's config: as before the limit.
+		if leader == nil || leader.RateLimiter != nil || leader.QPS != -1 || leader == cfg {
+			t.Errorf("%s: leader config %+v, want a copy with no limit", tc.name, leader)
+		}
+	}
+}
+
+// The limit is the operator's, not each kind's: controller-runtime makes a
+// REST client for each kind, and every one takes from the same bucket.
+// With a rate of 1 and a burst of 1, the first call of any kind takes the
+// one token and the next, of another kind, finds none (#2670 review).
+func TestLimitAPIIsOneBucketForEveryKind(t *testing.T) {
+	o, err := parse([]string{"--namespace", "a", "--kube-api-qps", "1", "--kube-api-burst", "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &rest.Config{Host: "https://127.0.0.1:1", QPS: -1}
+	leader := limitAPI(cfg, o)
+	codecs := serializer.NewCodecFactory(newScheme())
+	hc, err := rest.HTTPClientFor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var limiters []flowcontrol.RateLimiter
+	for _, gvk := range []schema.GroupVersionKind{{Version: "v1", Kind: "Pod"}, {Version: "v1", Kind: "Secret"}, {Group: "aerolvm.io", Version: "v1alpha1", Kind: "AerolCluster"}} {
+		c, err := apiutil.RESTClientForGVK(gvk, false, false, rest.CopyConfig(cfg), codecs, hc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		limiters = append(limiters, c.GetRateLimiter())
+	}
+	if !limiters[0].TryAccept() {
+		t.Fatal("the first call found no token")
+	}
+	for i, l := range limiters {
+		if l != limiters[0] {
+			t.Errorf("kind %d has a bucket of its own", i)
+		}
+		if l.TryAccept() {
+			t.Errorf("kind %d took a second token in the same instant: each kind has its own limit", i)
+		}
+	}
+	// The leader election's client takes from no bucket at all.
+	lc, err := apiutil.RESTClientForGVK(schema.GroupVersionKind{Group: "coordination.k8s.io", Version: "v1", Kind: "Lease"}, false, false, leader, codecs, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rl := lc.GetRateLimiter(); rl != nil {
+		t.Errorf("the leader election's client has a limiter %v", rl)
+	}
+}
+
+func TestSetMemoryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want int64
+	}{
+		{"the pod's limit: 85% of it", map[string]string{memoryLimitEnv: "536870912"}, 456340265},
+		{"GOMEMLIMIT wins", map[string]string{memoryLimitEnv: "536870912", "GOMEMLIMIT": "400MiB"}, -1},
+		{"no limit", nil, -1},
+		{"not a number", map[string]string{memoryLimitEnv: "512Mi"}, -1},
+		{"zero", map[string]string{memoryLimitEnv: "0"}, -1},
+	} {
+		got := int64(-1)
+		limit, ok := setMemoryLimit(func(k string) string { return tc.env[k] }, func(n int64) int64 { got = n; return 0 })
+		if got != tc.want || ok != (tc.want >= 0) || (ok && limit != tc.want) {
+			t.Errorf("%s: set %d (%d, %v), want %d", tc.name, got, limit, ok, tc.want)
 		}
 	}
 }
@@ -412,16 +498,27 @@ current-context: x
 	}
 	t.Setenv("KUBECONFIG", kc)
 	o, _ := parse([]string{"--namespace", "a", "--kube-api-qps", "50", "--kube-api-burst", "100"})
-	cfg, err := restConfig(o)
-	if err != nil || cfg.QPS != 50 || cfg.Burst != 100 || cfg.Host != "https://127.0.0.1:6443" {
-		t.Fatalf("restConfig = %+v, %v; want the kubeconfig's server, QPS 50 and burst 100", cfg, err)
+	cfg, leader, err := restConfig(o)
+	if err != nil || cfg.QPS != 50 || cfg.Burst != 100 || cfg.RateLimiter == nil || cfg.Host != "https://127.0.0.1:6443" {
+		t.Fatalf("restConfig = %+v, %v; want the kubeconfig's server, QPS 50 and burst 100 in one bucket", cfg, err)
+	}
+	if leader == nil || leader.Host != cfg.Host || leader.QPS >= 0 || leader.RateLimiter != nil {
+		t.Fatalf("leader config %+v; want the same server with no client limit", leader)
+	}
+	if cfg.UserAgent != "" {
+		t.Errorf("one install's user agent %q, want none set (client-go's default)", cfg.UserAgent)
+	}
+	// A shared operator writes as its own field manager.
+	o, _ = parse([]string{"--namespace", "a", "--watch-all-namespaces"})
+	if cfg, _, err = restConfig(o); err != nil || !strings.HasPrefix(cfg.UserAgent, SharedUserAgent+"/") {
+		t.Fatalf("shared user agent %q, %v; want %s/<version>", cfg.UserAgent, err, SharedUserAgent)
 	}
 	o, _ = parse([]string{"--namespace", "a"})
-	if cfg, err = restConfig(o); err != nil || cfg.QPS >= 0 {
-		t.Fatalf("restConfig with no flag: QPS %v, %v; want controller-runtime's (no client limit)", cfg.QPS, err)
+	if cfg, leader, err = restConfig(o); err != nil || cfg.QPS >= 0 || leader != nil {
+		t.Fatalf("restConfig with no flag: QPS %v, leader %v, %v; want controller-runtime's (no client limit) for both", cfg.QPS, leader, err)
 	}
 	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "none"))
-	if _, err := restConfig(o); err == nil {
+	if _, _, err := restConfig(o); err == nil {
 		t.Error("restConfig with no kubeconfig: no error")
 	}
 }

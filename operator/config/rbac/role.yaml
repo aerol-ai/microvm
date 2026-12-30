@@ -24,6 +24,7 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - namespaces
   - nodes
   verbs:
   - get
@@ -54,10 +55,7 @@ rules:
   - aerolvm.io
   resources:
   - aerolclusters
-  - aerolnodes
   verbs:
-  - create
-  - delete
   - get
   - list
   - patch
@@ -72,6 +70,18 @@ rules:
   - get
   - patch
   - update
+- apiGroups:
+  - aerolvm.io
+  resources:
+  - aerolnodes
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - apiextensions.k8s.io
   resourceNames:

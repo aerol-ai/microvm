@@ -19,7 +19,12 @@ import (
 // clusterScoped are the resources the operator reads that live outside any
 // namespace: the chart must grant them in its ClusterRole. A new one in a
 // +kubebuilder:rbac marker goes here too.
-var clusterScoped = []string{"nodes", "nodeclaims", "servicecidrs", "tokenreviews", "customresourcedefinitions"}
+var clusterScoped = []string{"nodes", "nodeclaims", "servicecidrs", "tokenreviews", "customresourcedefinitions", "namespaces"}
+
+// sharedOnly are rights only a shared operator uses: it reads which
+// namespaces are trial cells' (shared_cells.go). An operator of one cell
+// never reads a Namespace, and the chart grants it none.
+var sharedOnly = []string{"namespaces"}
 
 // workerOnly are rights the operator uses only in the worker namespace:
 // the data ring rewrap Job runs there and nowhere else (#1966 review
@@ -103,8 +108,9 @@ func TestChartGrantsGeneratedRBAC(t *testing.T) {
 // sharedNone are rights a shared operator never uses: it runs control-only
 // trial cells only, so no remote cell (the rewrap Job, the sub-CA's
 // CertificateRequests), no pod mode (the sandbox policies), no external CA
-// (Certificates, Issuers) and no enterprise mode (port-forward).
-var sharedNone = []string{"jobs", "networkpolicies", "certificaterequests", "certificates", "certificates/status", "issuers", "pods/portforward"}
+// (Certificates, Issuers), no enterprise mode (port-forward) and no
+// workers, whose machines alone it would retire (Karpenter NodeClaims).
+var sharedNone = []string{"jobs", "networkpolicies", "certificaterequests", "certificates", "certificates/status", "issuers", "pods/portforward", "nodeclaims"}
 
 // A shared operator (cluster.operator.scope: cluster; #1900, Phase 6 item
 // 6) works in every trial cell's namespace, and those come and go: the
@@ -228,6 +234,20 @@ func TestSharedGrantProblems(t *testing.T) {
 		{"a right no marker asks for", func(d *rbacDocs) {
 			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"serviceaccounts"}, Verbs: []string{"create"}})
 		}},
+		// #2670 review, P3-1: it has no workers, whose machines alone it
+		// would retire.
+		{"NodeClaims", func(d *rbacDocs) {
+			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{"karpenter.sh"}, Resources: []string{"nodeclaims"}, Verbs: []string{"delete"}})
+		}},
+		// AerolClusters only change; a shared operator makes and deletes none.
+		{"AerolClusters made or deleted", func(d *rbacDocs) {
+			d.clusterRoles[0].Rules = append(d.clusterRoles[0].Rules, rbacv1.PolicyRule{APIGroups: []string{"aerolvm.io"}, Resources: []string{"aerolclusters"}, Verbs: []string{"delete"}})
+		}},
+		{"no namespace reads", func(d *rbacDocs) {
+			for i := range d.clusterRoles[0].Rules {
+				d.clusterRoles[0].Rules[i].Resources = slices.DeleteFunc(slices.Clone(d.clusterRoles[0].Rules[i].Resources), func(r string) bool { return r == "namespaces" })
+			}
+		}},
 	} {
 		d := base()
 		tc.edit(&d)
@@ -253,6 +273,12 @@ func checkChartGrants(t *testing.T, path string, podMode bool) {
 	for _, g := range gen.clusterRoles {
 		for _, rule := range g.Rules {
 			eachRight(rule, func(group, res, verb string) {
+				if slices.Contains(sharedOnly, res) {
+					if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[releaseNS], group, res, verb) || grantsAny(chart.roles[workerNS], group, res, verb) {
+						t.Errorf("the chart grants %s %s/%s to an operator of one cell; only a shared operator reads it", verb, group, res)
+					}
+					return
+				}
 				if slices.Contains(sandboxOnly, res) {
 					if grants(chart.clusterRoles, group, res, verb, nil) || grants(chart.roles[releaseNS], group, res, verb, nil) ||
 						grants(chart.roles[workerNS], group, res, verb, nil) {

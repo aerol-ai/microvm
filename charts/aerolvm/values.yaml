@@ -1291,16 +1291,19 @@ cluster:
     # cluster: one shared operator for every trial cell in this Kubernetes
     # cluster. It watches every namespace and runs control-only trial
     # cells only. It holds rights over pods, Secrets, Services, ConfigMaps
-    # and volume claims in every namespace, so run it only in a Kubernetes
-    # cluster that holds trial cells and nothing else. This release
-    # installs the operator alone, with no cell. Install each trial cell
-    # with enabled false, as release cellRelease, in a namespace of its
-    # own labeled aerolvm.io/trial-cell=true (the webhooks match that
-    # label).
+    # and volume claims in every namespace. An admission policy this
+    # release installs refuses its writes in any namespace not labeled
+    # aerolvm.io/trial-cell=true (Kubernetes 1.30 or later). Still, run it
+    # only in a Kubernetes cluster that holds trial cells and nothing else.
+    # This release installs the operator alone, with no cell. Install each
+    # trial cell with enabled false, as release cellRelease, in a namespace
+    # of its own labeled aerolvm.io/trial-cell=true: the operator runs a
+    # cell only there, and its webhook and the policy match that label.
     scope: namespace
-    # scope cluster: the release name every trial cell is installed as.
-    # The operator reads a cell's pod templates as
-    # <cellRelease>-pod-templates in the cell's namespace.
+    # scope cluster: the release name every trial cell is installed as,
+    # never this release's own. The operator reads a cell's pod templates
+    # as <cellRelease>-pod-templates in the cell's namespace, and its pods
+    # may run as default or <cellRelease>-node only.
     cellRelease: trial
     # scope cluster: how many cells the operator works on at once, and how
     # often it looks at a cell again when nothing changed. Each wait is up
@@ -1309,9 +1312,11 @@ cluster:
     clusterConcurrency: 4
     clusterResync: 30s
     # scope cluster: the operator's calls to the Kubernetes API server, a
-    # second and at once. After a restart it makes every cell's objects
-    # again; the limit keeps that from crowding out the API server's other
-    # callers. 0: no limit (the API server's priority and fairness alone).
+    # second and at once. One limit for the whole operator, all kinds
+    # together; its leader lease renewals are not held back by it. After a
+    # restart it makes every cell's objects again; the limit keeps that
+    # from crowding out the API server's other callers. 0: no limit (the
+    # API server's priority and fairness alone).
     clusterAPIQPS: 50
     clusterAPIBurst: 100
     # scope cluster: the operator's size, in place of resources below.

@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
@@ -184,7 +185,9 @@ func (r *ClusterReconciler) now() time.Time {
 // apiReader reads straight from the API server (see Reader).
 func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reader, r.Client) }
 
-// +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters;aerolnodes,verbs=get;list;watch;create;update;patch;delete
+// The operator makes and deletes AerolNodes; AerolClusters only change.
+// +kubebuilder:rbac:groups=aerolvm.io,resources=aerolnodes,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=aerolvm.io,resources=aerolclusters/status;aerolnodes/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets;services;persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
 // ConfigMaps: the operator updates its own by name (the chart names them,
@@ -1341,13 +1344,32 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.Add(r.dns()); err != nil {
 		return err
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1.AerolCluster{}).
 		Owns(&v1.AerolNode{}).
-		Owns(&corev1.Service{}).
-		WithOptions(crcontroller.Options{MaxConcurrentReconciles: max(r.MaxConcurrentReconciles, 1)}).
+		Owns(&corev1.Service{})
+	if r.TrialsOnly {
+		// A namespace that gains or loses aerolvm.io/trial-cell=true starts
+		// or stops its cells (sharedGate). The cache holds only labeled
+		// namespaces, so losing the label reads as a delete.
+		b = b.Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.namespaceCells))
+	}
+	return b.WithOptions(crcontroller.Options{MaxConcurrentReconciles: max(r.MaxConcurrentReconciles, 1)}).
 		Named("aerolcluster").
 		Complete(r)
+}
+
+// namespaceCells wakes the AerolClusters in namespace o.
+func (r *ClusterReconciler) namespaceCells(ctx context.Context, o client.Object) []reconcile.Request {
+	var list v1.AerolClusterList
+	if err := r.List(ctx, &list, client.InNamespace(o.GetName())); err != nil {
+		return nil
+	}
+	out := make([]reconcile.Request, 0, len(list.Items))
+	for _, c := range list.Items {
+		out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: c.Namespace, Name: c.Name}})
+	}
+	return out
 }
 
 // syncCreatePolicy keeps a copy of the create policy's ConfigMap in the
