@@ -116,7 +116,7 @@ func TestApplyEncodedLocalOnFollowerReturnsNotLeader(t *testing.T) {
 	follower, cleanupFollower := newTestCluster(t, "fol-local-follower", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForLeader(t, leader, 10*time.Second)
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	payload, err := encodeCommand(command{Op: opPlace, SandboxID: "sb-follower-local", OwnerNodeID: follower.nodeID})
 	if err != nil {
@@ -139,7 +139,7 @@ func TestApplyReservationEncodedLocalNotLeader(t *testing.T) {
 	follower, cleanupFollower := newTestCluster(t, "fol-res-local", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForLeader(t, leader, 10*time.Second)
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	payload, err := encodeCommand(command{
 		Op: opReserve, SandboxID: "sb-res-local", OwnerNodeID: follower.nodeID,
@@ -231,7 +231,7 @@ func TestRemoveMemberRejectsAliveMemberWithoutForce(t *testing.T) {
 	follower, cleanupFollower := newTestCluster(t, "fol-alive-member", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForLeader(t, leader, 10*time.Second)
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	err := leader.RemoveMember(context.Background(), follower.nodeID, false)
 	if !errors.Is(err, ErrMemberStillAlive) {
@@ -374,7 +374,7 @@ func TestEvictDeadOwnerOrphansWithoutFailoverTarget(t *testing.T) {
 
 	follower, cleanupFollower := newTestCluster(t, "fol-evict-orphan", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	place, _ := encodeCommand(command{
 		Op: opPlace, SandboxID: "sb-evict-orphan", OwnerNodeID: follower.nodeID,
@@ -580,7 +580,7 @@ func TestFollowerForwardRemoveMemberViaPublicAPI(t *testing.T) {
 	follower, cleanupFollower := newTestCluster(t, "fol-fwd-rm-pub", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForLeader(t, leader, 10*time.Second)
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1041,7 +1041,7 @@ func TestClusterRemoveMemberForceOrphansAndRemoves(t *testing.T) {
 	follower, cleanupFollower := newTestCluster(t, "fol-force-remove", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForLeader(t, leader, 10*time.Second)
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	place, _ := encodeCommand(command{Op: opPlace, SandboxID: "sb-on-fol", OwnerNodeID: follower.nodeID})
 	if err := leader.raft.raft.Apply(place, 2*time.Second).Error(); err != nil {

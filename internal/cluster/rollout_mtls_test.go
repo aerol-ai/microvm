@@ -84,7 +84,7 @@ func TestRolloutOverInternalMTLS(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 	follower, cleanupF := newTestCluster(t, "fol", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupF()
-	waitForVoter(t, leader, "fol", 10*time.Second)
+	waitForSteadyVoter(t, leader, follower, 10*time.Second)
 	leader.rolloutStop()
 	follower.rolloutStop()
 	wireUpgradeTestNode(t, leader)

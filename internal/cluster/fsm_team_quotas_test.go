@@ -311,7 +311,7 @@ func TestTeamQuotaConcurrentReservationsAcrossNodes(t *testing.T) {
 	waitForLeader(t, leader, 10*time.Second)
 	follower, cleanupFollower := newTestCluster(t, "quota-fol", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 	// Every write below goes through the follower first; until its Raft has
 	// heard from the leader it answers ErrNotLeader (CI flake, 2026-11-07).
 	waitForFollowerToReachLeader(t, follower, leader.nodeID, 20*time.Second)

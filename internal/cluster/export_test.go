@@ -81,7 +81,7 @@ func TwoServersOfARemoteCellForTest(t *testing.T) (leader, follower *Cluster, le
 	leader = start("s-1", true, nil)
 	waitForLeader(t, leader, 10*time.Second)
 	follower = start("s-2", false, []string{leader.gossip.selfGossipAddr})
-	waitForVoter(t, leader, "s-2", 10*time.Second)
+	waitForSteadyVoter(t, leader, follower, 10*time.Second)
 	linkWaitLong(t, "the action log on both servers, and s-2 knows its leader", func() bool {
 		_, ok := follower.LookupMember("s-1")
 		return leader.actionLogOn() == nil && follower.actionLogOn() == nil && follower.Leader() == "s-1" && ok

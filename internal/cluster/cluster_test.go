@@ -146,7 +146,7 @@ func TestFollowerWriteForwardsToLeader(t *testing.T) {
 
 	follower, cleanupFollower := newTestCluster(t, "follower-fw", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
-	waitForVoter(t, leader, "follower-fw", 10*time.Second)
+	waitForSteadyVoter(t, leader, follower, 10*time.Second)
 
 	// Give gossip a beat to propagate the leader's metadata to the follower so
 	// LeaderAPIURL resolves to a non-empty URL.
@@ -273,6 +273,55 @@ func writeAfterVoterJoins(t *testing.T, follower *Cluster, write func() error) e
 // lost its leader again and again before the follower caught up); the wait
 // returns as soon as it holds, so a healthy run pays nothing for it.
 const writeAfterVoterJoinsWait = 30 * time.Second
+
+// waitForSteadyVoter is waitForVoter for a test whose next step, right after
+// the join, needs leader to lead and joined to follow it: a write on leader, a
+// forward from joined, or a check that joined does not lead. It waits until
+// joined has stored the entry that made it a voter and names leader, and
+// leader has heard from it (VerifyLeader needs both voters). If joined won
+// the election that followed a step-down, it hands the lead back.
+//
+// Just after the join the pair is fragile. Raft starts counting the new
+// voter's contact at the join (hashicorp/raft replication.go sets its
+// lastContact then), and checkLeaderLease steps the leader down when no
+// quorum, here both voters, answered within the lease (250 ms in this
+// package, TestMain). On a loaded runner the new voter's first answer can
+// take longer, so a write right after waitForVoter answered "not raft
+// leader" (raft_peer_test.go:374, main run 52792921913). Either node may
+// then win the election. Unlike writeAfterVoterJoins, which retries a
+// write on whichever node leads, this keeps the roles the test named.
+func waitForSteadyVoter(t *testing.T, leader, joined *Cluster, max time.Duration) {
+	t.Helper()
+	waitForVoter(t, leader, joined.nodeID, max)
+	var index uint64
+	var addr raft.ServerAddress
+	if f := leader.raft.raft.GetConfiguration(); f.Error() == nil {
+		index = f.Index()
+		for _, srv := range f.Configuration().Servers {
+			if string(srv.ID) == leader.nodeID {
+				addr = srv.Address
+			}
+		}
+	}
+	transfers := 0
+	for deadline := time.Now().Add(max); ; time.Sleep(20 * time.Millisecond) {
+		if leader.raft.raft.State() == raft.Leader && joined.Leader() == leader.nodeID && joined.raft.raft.LastIndex() >= index &&
+			leader.raft.raft.VerifyLeader().Error() == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s and %s never settled as leader and follower within %s: %s is %s, %s names %q and holds index %d of %d, %d transfers back tried",
+				leader.nodeID, joined.nodeID, max, leader.nodeID, leader.raft.raft.State(), joined.nodeID, joined.Leader(), joined.raft.raft.LastIndex(), index, transfers)
+		}
+		if joined.raft.raft.State() == raft.Leader && addr != "" {
+			// joined won the election that followed a step-down. Hand the
+			// lead back; a transfer that is refused or times out is tried
+			// again until the deadline.
+			transfers++
+			_ = joined.raft.raft.LeadershipTransferToServer(raft.ServerID(leader.nodeID), addr).Error()
+		}
+	}
+}
 
 // recordPlacementAfterVoterJoins is writeAfterVoterJoins for a placement
 // that c records for itself. The incarnation is minted once and sent on

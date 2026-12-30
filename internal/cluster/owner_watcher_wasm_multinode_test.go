@@ -21,7 +21,7 @@ func TestWasmDurableFailoverMultiNodeClusterSoak(t *testing.T) {
 
 	follower, cleanupFollower := newTestCluster(t, "fol-wasm-soak", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
-	waitForVoter(t, leader, "fol-wasm-soak", 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	seedSelfFailoverCapacity(leader)
 	seedSelfFailoverCapacity(follower)
