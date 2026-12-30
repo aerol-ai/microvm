@@ -65,6 +65,9 @@ type dnsJob struct {
 	resultFor string // the inputs res was made from
 	res       edgedns.Result
 	at        time.Time
+	// oks is how many answers in a row for resultFor were OK, each from
+	// its own lookup: a pass that reads one answer twice counts it once.
+	oks int
 }
 
 // The checker's pacing. Variables so tests can shorten them.
@@ -99,6 +102,18 @@ func (d *EdgeDNSChecker) want(key dnsJobKey, inputs string, nameservers []string
 		return edgedns.Result{}, false
 	}
 	return j.res, true
+}
+
+// oksInARow is how many of check key's answers for inputs were OK in a
+// row, the last one included: 0 when the last was not OK, or was made from
+// other inputs.
+func (d *EdgeDNSChecker) oksInARow(key dnsJobKey, inputs string) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if j := d.jobs[key]; j != nil && j.resultFor == inputs {
+		return j.oks
+	}
+	return 0
 }
 
 // drop forgets one check.
@@ -178,6 +193,14 @@ func (d *EdgeDNSChecker) runDue(ctx context.Context) {
 			// A check dropped meanwhile (its cluster was deleted) stays
 			// dropped.
 			if j := d.jobs[t.key]; j != nil {
+				switch {
+				case !res.OK:
+					j.oks = 0
+				case j.resultFor == t.inputs:
+					j.oks++
+				default:
+					j.oks = 1
+				}
 				j.running, j.resultFor, j.res, j.at = false, t.inputs, res, d.now()
 			}
 		}()

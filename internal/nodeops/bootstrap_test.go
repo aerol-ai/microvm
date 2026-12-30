@@ -60,6 +60,8 @@ const oldClusterEnv = "SB_ENABLE_CLUSTER=true\n" +
 // Kubernetes with an external CA: the cert Secret mounted outside etc.
 type cellBackup struct {
 	archive, sum, clusterID, tlsDir string
+	// kit is the node's CA and certificate when cellOpts.realNodeTLS is set.
+	kit *nodeTLSKit
 }
 
 type cellOpts struct {
@@ -82,6 +84,9 @@ type cellOpts struct {
 	// online takes the backup as the running server does: raft/ is the
 	// copy onlineRaftCopy writes, not the live folder.
 	online bool
+	// realNodeTLS makes the node's certificate a real one, signed by its
+	// CA, for the checks of a given certificate (checkGivenNodeTLS).
+	realNodeTLS bool
 }
 
 // walFixture is a raft-wal log: its meta file and two segments.
@@ -109,6 +114,7 @@ func newCellBackup(t *testing.T, c cellOpts) cellBackup {
 	}
 	write(t, filepath.Join(src.etc, "sandboxd.env"), read(t, filepath.Join(src.etc, "sandboxd.env"))+env)
 	tls := filepath.Join(src.dir, "tls")
+	var kit *nodeTLSKit
 	if c.clusterEnv == "" {
 		c.clusterEnv = oldClusterEnv
 	}
@@ -118,12 +124,21 @@ func newCellBackup(t *testing.T, c cellOpts) cellBackup {
 	}
 	if !c.noCA {
 		cenv += "SB_CLUSTER_TLS_DIR=" + tls + "\n"
-		write(t, filepath.Join(tls, "ca.crt"), string(caPEM(t, "bank root")))
-		write(t, filepath.Join(tls, "node.crt"), "node-cert-pem\n")
-		if c.nodeKeyLink {
+		switch {
+		case c.realNodeTLS:
+			kit = newNodeTLSKit(t, "bank root")
+			certPEM, keyPEM := kit.leaf(t, "cell-a-server-0", kit)
+			write(t, filepath.Join(tls, "ca.crt"), string(kit.caPEM))
+			write(t, filepath.Join(tls, "node.crt"), string(certPEM))
+			write(t, filepath.Join(tls, "node.key"), string(keyPEM))
+		case c.nodeKeyLink:
+			write(t, filepath.Join(tls, "ca.crt"), string(caPEM(t, "bank root")))
+			write(t, filepath.Join(tls, "node.crt"), "node-cert-pem\n")
 			write(t, filepath.Join(tls, "..data", "node.key"), "node-key-pem\n")
 			symlink(t, filepath.Join("..data", "node.key"), filepath.Join(tls, "node.key"))
-		} else {
+		default:
+			write(t, filepath.Join(tls, "ca.crt"), string(caPEM(t, "bank root")))
+			write(t, filepath.Join(tls, "node.crt"), "node-cert-pem\n")
 			write(t, filepath.Join(tls, "node.key"), "node-key-pem\n")
 		}
 	}
@@ -165,7 +180,7 @@ func newCellBackup(t *testing.T, c cellOpts) cellBackup {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := cellBackup{archive: archive, sum: sum, tlsDir: tls}
+	b := cellBackup{archive: archive, sum: sum, tlsDir: tls, kit: kit}
 	if !c.noCA {
 		b.clusterID = clusterIDOf(Node{ClusterTLSDir: tls})
 	}
@@ -463,9 +478,16 @@ func TestBootstrapRefusals(t *testing.T) {
 			edit: func(o *BootstrapOptions, _ string) { o.Input, o.SHA256 = worker.archive, worker.sum }},
 		{name: "a backup from a newer release", want: RefusedBackupTooNew, empty: true,
 			edit: func(o *BootstrapOptions, _ string) { o.Version = "v0.7.9" }},
-		{name: "a backup without the node's certificate", want: RefusedNoNodeTLS, empty: true,
+		// With no node-tls/ in the backup, the Secret is checked on its own
+		// (bootstrap_nodetls_test.go has every case).
+		{name: "a backup without node-tls/, and another cell's Secret", want: RefusedClusterID, empty: true,
+			msg: "the node certificate Secret's ca.crt is of cluster",
 			edit: func(o *BootstrapOptions, _ string) {
 				o.Input, o.SHA256, o.ClusterID = noTLS.archive, noTLS.sum, noTLS.clusterID
+			}},
+		{name: "a backup without node-tls/, and a Secret with no certificate", want: RefusedNodeTLSMismatch, empty: true,
+			edit: func(o *BootstrapOptions, _ string) {
+				o.Input, o.SHA256, o.ClusterID, o.NodeTLS = noTLS.archive, noTLS.sum, noTLS.clusterID, noTLS.secretDir(t)
 			}},
 		{name: "a Secret with another key", want: RefusedNodeTLSMismatch, empty: true,
 			edit: func(o *BootstrapOptions, _ string) { write(t, filepath.Join(o.NodeTLS, "node.key"), "node-key-pem!\n") }},

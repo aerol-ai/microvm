@@ -68,7 +68,7 @@ type BackupOptions struct {
 	// RaftSnapshot makes an online backup of a server: it writes a copy
 	// of the running server's Raft state into the folder it is given (a
 	// fresh Raft snapshot, the recovery files and the term:
-	// internal/cluster Cluster.BackupRaft), and the archive's raft/ is
+	// internal/cluster BackupRun.BackupRaft), and the archive's raft/ is
 	// that copy, not the live folder. Nothing stops. Only the running
 	// sandboxd can make the copy, so only it sets this.
 	RaftSnapshot func(ctx context.Context, dir string) (RaftSnapshotInfo, error)
@@ -86,6 +86,9 @@ type BackupOptions struct {
 
 	now      func() time.Time
 	hostname func() (string, error)
+	// freeSpace is the bytes free for this user in the file system of dir
+	// (statfs); tests replace it.
+	freeSpace func(dir string) (uint64, error)
 }
 
 // BackupResult says what one backup wrote and how long it took.
@@ -103,9 +106,12 @@ type BackupResult struct {
 }
 
 // RaftSnapshotInfo is the Raft snapshot an online backup copied: the
-// archive holds the history up to Index.
+// archive holds the history up to Index. RecoveryMissing counts the
+// payloads the snapshot names that the copy lacks, because the server had
+// lost them.
 type RaftSnapshotInfo struct {
-	Index, Term uint64
+	Index, Term     uint64
+	RecoveryMissing int
 }
 
 // envKeyLine is a plaintext server key line in an env file; with wrapped
@@ -191,6 +197,11 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 	if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
 		return res, err
 	}
+	if o.RaftSnapshot != nil {
+		if err := roomForOnlineBackup(filepath.Dir(out), o.StateDB, o.RaftDir, o.freeSpace); err != nil {
+			return res, err
+		}
+	}
 	work, err := os.MkdirTemp(filepath.Dir(out), ".sandboxd-backup-")
 	if err != nil {
 		return res, err
@@ -206,8 +217,9 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 	m.add("config_dir", o.ConfigDir)
 
 	// An online backup's Raft copy is made before the database copy, so
-	// the database is the newer of the two by the seconds between them,
-	// as in a backup without --stop.
+	// the database is the newer of the two, by the seconds between them.
+	// A backup without --stop is the other way round: it copies the
+	// database first and reads the Raft files as it writes the archive.
 	var raftCopy string
 	if o.RaftSnapshot != nil {
 		raftCopy = filepath.Join(work, "raft")
@@ -215,6 +227,9 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 			return res, err
 		}
 		fmt.Fprintf(o.Out, "copied the Raft state from a snapshot at index %d, term %d\n", res.Raft.Index, res.Raft.Term)
+		if n := res.Raft.RecoveryMissing; n > 0 {
+			fmt.Fprintf(o.Out, "warning: the snapshot names %d recovery payloads this server does not have; a cell restored from this backup cannot fail those sandboxes over\n", n)
+		}
 	}
 
 	var srcs []source
@@ -296,6 +311,9 @@ func Backup(ctx context.Context, o BackupOptions) (res BackupResult, err error) 
 		m.add("raft_copy", "snapshot")
 		m.add("raft_snapshot_index", fmt.Sprint(res.Raft.Index))
 		m.add("raft_snapshot_term", fmt.Sprint(res.Raft.Term))
+		// Placements a restored cell cannot fail over: 0 on a healthy
+		// server.
+		m.add("raft_recovery_missing", fmt.Sprint(res.Raft.RecoveryMissing))
 	}
 
 	w := &archiveWriter{now: start, dirs: map[string]bool{}, stripEnvKey: wrapped}
@@ -320,6 +338,9 @@ func (o *BackupOptions) defaults() {
 	}
 	if o.hostname == nil {
 		o.hostname = os.Hostname
+	}
+	if o.freeSpace == nil {
+		o.freeSpace = freeBytes
 	}
 }
 
@@ -803,6 +824,60 @@ func fileSize(path string) int64 {
 		return 0
 	}
 	return st.Size()
+}
+
+// ErrBackupNoSpace: an online backup may not fit on the disk it is staged
+// on. The check runs before anything is written there.
+var ErrBackupNoSpace = errors.New("not enough free space for the backup")
+
+// onlineBackupRecoveryDir is the recovery payloads' folder in the Raft
+// folder (internal/cluster recoveryDirName), which an online backup copies.
+const onlineBackupRecoveryDir = "recovery"
+
+// roomForOnlineBackup refuses (ErrBackupNoSpace) an online backup that may
+// not fit in dir's file system. The backup stages a copy of a fresh Raft
+// snapshot, the recovery files and the database there, then writes the
+// archive next to them, which holds them again (compressed, so it is no
+// bigger). The newest snapshot on disk stands in for the fresh one, so it
+// is an estimate. It matters more than for a stopped node: the server
+// runs on, and the disk the backup fills is often the one its database
+// and Raft log are written to.
+func roomForOnlineBackup(dir, stateDB, raftDir string, freeSpace func(string) (uint64, error)) error {
+	staged := newestSnapshotBytes(raftDir) + treeBytes(filepath.Join(raftDir, onlineBackupRecoveryDir)) +
+		fileSize(stateDB) + fileSize(stateDB+"-wal")
+	need := 2 * uint64(staged) //nolint:gosec // sizes are never negative
+	free, err := freeSpace(dir)
+	if err != nil {
+		return fmt.Errorf("free space in %s: %w", dir, err)
+	}
+	if free < need {
+		return fmt.Errorf("%w: %s has %d bytes free, and an online backup may need %d there (a copy of the Raft snapshot, the recovery files and the database, then the archive); free space on that disk", ErrBackupNoSpace, dir, free, need)
+	}
+	return nil
+}
+
+// newestSnapshotBytes is the size of the biggest state.bin in raftDir's
+// snapshot store (raft keeps the last few), 0 when it has none.
+func newestSnapshotBytes(raftDir string) int64 {
+	files, _ := filepath.Glob(filepath.Join(raftDir, "snapshots", "*", "state.bin"))
+	var most int64
+	for _, f := range files {
+		most = max(most, fileSize(f))
+	}
+	return most
+}
+
+// treeBytes is the size of the regular files directly in dir (the
+// recovery folder is flat).
+func treeBytes(dir string) int64 {
+	entries, _ := os.ReadDir(dir)
+	var n int64
+	for _, e := range entries {
+		if e.Type().IsRegular() {
+			n += fileSize(filepath.Join(dir, e.Name()))
+		}
+	}
+	return n
 }
 
 func syncDir(dir string) {

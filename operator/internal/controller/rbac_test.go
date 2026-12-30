@@ -21,10 +21,12 @@ import (
 // +kubebuilder:rbac marker goes here too.
 var clusterScoped = []string{"nodes", "nodeclaims", "servicecidrs", "tokenreviews", "customresourcedefinitions"}
 
-// workerOnly are rights the operator uses only in the worker namespace:
-// the data ring rewrap Job runs there and nowhere else (#1966 review
-// R3-P3-7).
-var workerOnly = []string{"jobs"}
+// workerOnly are rights the operator uses only in the worker namespace,
+// by group/resource: the data ring rewrap Job is made there and nowhere
+// else (#1966 review R3-P3-7). The backup schedule's Jobs are in the
+// release namespace, but the CronJob makes them: there the operator only
+// reads them (backup.go).
+var workerOnly = map[string][]string{"batch/jobs": {"create", "delete"}}
 
 // workerRights are all the rights the operator has in the worker namespace
 // (#2463), by group/resource: what it makes there (worker pods, their
@@ -139,7 +141,7 @@ func checkChartGrants(t *testing.T, path string, podMode bool) {
 						}
 						continue
 					}
-					if ns == releaseNS && slices.Contains(workerOnly, res) {
+					if ns == releaseNS && slices.Contains(workerOnly[group+"/"+res], verb) {
 						if grantsAny(chart.clusterRoles, group, res, verb) || grantsAny(chart.roles[ns], group, res, verb) {
 							t.Errorf("the chart grants %s %s/%s in %s; the operator needs it only in the worker namespace", verb, group, res, ns)
 						}

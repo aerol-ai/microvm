@@ -205,6 +205,10 @@ func (s *Service) UseGatewaySignerSecret(api gatewaysigner.SecretAPI, namespace,
 // SetGatewaySigner makes this gateway a signer (pkg/daemon, before Start).
 // A mirror made before it reads the signer's own entries from now on.
 func (s *Service) SetGatewaySigner(g *gatewaysigner.Signer) {
+	if g != nil {
+		// Every rotation asks it, after its own read of the Secret.
+		g.CheckIdentityPromote(s.identityPromoteCheck)
+	}
 	st := &s.gatewaySigning
 	st.mu.Lock()
 	defer st.mu.Unlock()

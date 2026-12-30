@@ -421,19 +421,28 @@ func TestRetentionAnchorDay(t *testing.T) {
 	}
 }
 
-// TestVerifyWarnsOfBadDayFolders: a witness folder that names no day, or a
-// day after tomorrow, was skipped by the reader. The verifier says so, and
-// the verdict stands.
+// TestVerifyWarnsOfBadDayFolders: witness folders that name no day, or a
+// day after tomorrow, were skipped by the reader. The verifier names each
+// one, and the verdict stands: they do not make a live node silent.
 func TestVerifyWarnsOfBadDayFolders(t *testing.T) {
 	h := newHistory(300, 7)
 	in := h.input()
-	in.BadDayKeys = []string{"witness/node=node-a/day=9999/"}
-	in.FutureDayKeys = []string{"witness/node=node-a/day=9999-12-31/"}
+	in.BadDayKeys = []string{"witness/node=node-a/day=9999/", "witness/node=node-a/day=2026-13-01/"}
+	in.FutureDayKeys = []string{"witness/node=node-a/day=2099-01-01/", "witness/node=node-a/day=9999-12-31/"}
 	rep := verify(t, in)
 	w := strings.Join(rep.Warnings, "\n")
-	if rep.Result != ResultPass || !strings.Contains(w, "witness/node=node-a/day=9999/ is not a day=YYYY-MM-DD folder") ||
-		!strings.Contains(w, "witness/node=node-a/day=9999-12-31/ names a day after tomorrow") {
-		t.Fatalf("result %s; warnings %q", rep.Result, rep.Warnings)
+	for _, k := range in.BadDayKeys {
+		if !strings.Contains(w, k+" is not a day=YYYY-MM-DD folder") {
+			t.Errorf("no warning names %s", k)
+		}
+	}
+	for _, k := range in.FutureDayKeys {
+		if !strings.Contains(w, k+" names a day after tomorrow") {
+			t.Errorf("no warning names %s", k)
+		}
+	}
+	if rep.Result != ResultPass || rep.Silent {
+		t.Fatalf("result %s, silent %v; warnings %q", rep.Result, rep.Silent, rep.Warnings)
 	}
 }
 

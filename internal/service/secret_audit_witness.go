@@ -271,7 +271,8 @@ const moveAuditPinStallHold = moveAuditPinBudget / 2
 //     may take 15 minutes, so a longer wait costs them little.
 //   - moveAuditCheckpointPinLockWait (10 s): gVisor checkpoint moves, whose
 //     whole move has 60 s (internal/cluster snapshot_move.go), the
-//     checkpoint included.
+//     checkpoint included. The source's pin and the target's import head
+//     each wait this, then ship within the budget: 25 s at most in all.
 //
 // Vars only so a test can shorten them; TestMoveAuditPinWaitsFitTheirMoves
 // holds the real values to those two bounds.
@@ -292,9 +293,9 @@ var (
 	// errMoveAuditPinSkipped: the witness's last ship failed, so a pin
 	// would only wait out its budget. The next regular ship that works
 	// turns pins back on.
-	errMoveAuditPinSkipped = errors.New("secret audit witness: the last ship failed; the handoff is not pinned")
+	errMoveAuditPinSkipped = errors.New("secret audit witness: the last ship failed; the record is not pinned")
 	// errMoveAuditPinBusy: other ships held the lock for the whole wait.
-	errMoveAuditPinBusy = errors.New("secret audit witness: other ships hold the lock past the pin's wait; the handoff is not pinned")
+	errMoveAuditPinBusy = errors.New("secret audit witness: other ships hold the lock past the pin's wait; the record is not pinned")
 	// errMoveAuditPinQueued is errMoveAuditPinBusy decided at once: the pins
 	// ahead would hold the lock well past the wait (moveAuditPinQueueTooLong).
 	errMoveAuditPinQueued = fmt.Errorf("%w (the pins ahead would take longer than the wait)", errMoveAuditPinBusy)
@@ -303,11 +304,38 @@ var (
 // appendPinnedSecretAuditRecord appends ev durably and ships its own hash
 // as this node's witnessed head: a move's handoff (audit_move_carry.go),
 // whose hash a verifier must find in this node's witness once the node is
-// gone. The ship lock is held across both, so no regular ship goes out
-// between the write and the pin, and heads stay in chain order (a head
-// older than one already shipped would read as a rollback).
+// gone. It is appendPinnedSecretAuditBatch with one record, pinned itself.
+func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAuditEvent, note *controlplane.AuditHandoffNote, lockWait time.Duration) (pinnedAuditRecord, error) {
+	return s.appendPinnedSecretAuditBatch(ctx, []SecretAuditEvent{ev}, pinFirstRecord, note, lockWait)
+}
+
+// pinHead picks the head a pin ships from its batch as written. prevID is
+// the event id of the record right before the batch ("" when not known).
+type pinHead func(linked []SecretAuditEvent, prevID string) (head, eventID string)
+
+// pinFirstRecord pins the batch's first record: a handoff.
+func pinFirstRecord(linked []SecretAuditEvent, _ string) (string, string) {
+	return linked[0].EventHash, linked[0].EventID
+}
+
+// pinRecordBefore pins the record right before the batch: the one a move's
+// import header follows, which a verifier must find named (pkg/auditlog
+// stubProof). It is read from the batch as written. The tip read before
+// the write may be behind by then: on a busy node other records land in
+// between.
+func pinRecordBefore(linked []SecretAuditEvent, prevID string) (string, string) {
+	return linked[0].PrevHash, prevID
+}
+
+// appendPinnedSecretAuditBatch appends batch durably and in one piece, and
+// ships the head pick names as this node's witnessed head. The ship lock
+// is held across both, so no regular ship goes out between the write and
+// the pin, and heads stay in chain order (a head older than one already
+// shipped would read as a rollback). The lock holds back only other
+// heads: records go to the writer, which never takes it. An import's head
+// counts in the pins' queue like a handoff's: both hold the same lock.
 //
-// The pin is best effort: the record is written either way, and the move
+// The pin is best effort: the records are written either way, and the move
 // goes on. It waits for the lock at most lockWait (0: moveAuditPinLockWait),
 // then ships within moveAuditPinBudget. pinned is false, with the reason in
 // shipErr, when there is no witness (shipErr nil), its boot gate has not
@@ -315,9 +343,10 @@ var (
 // pin waiting for the lock wakes when that happens), the pins ahead of it
 // would take well past its wait, by the average time a pin holds the lock
 // (moveAuditPinQueueTooLong), other ships held the lock past it, or this
-// ship failed. A record that is not pinned is written after the lock is
-// let go. err is the write's.
-func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAuditEvent, note *controlplane.AuditHandoffNote, lockWait time.Duration) (pinnedAuditRecord, error) {
+// ship failed. pinned is false with shipErr nil, too, when pick names
+// nothing: the batch starts the log. Records that are not pinned are
+// written after the lock is let go. err is the write's.
+func (s *Service) appendPinnedSecretAuditBatch(ctx context.Context, batch []SecretAuditEvent, pick pinHead, note *controlplane.AuditHandoffNote, lockWait time.Duration) (pinnedAuditRecord, error) {
 	if s == nil || s.secretAuditFile == nil {
 		return pinnedAuditRecord{}, errors.New("this node has no audit log")
 	}
@@ -337,11 +366,11 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 	defer leaveQueue()
 	unpinned := func(why error) (pinnedAuditRecord, error) {
 		leaveQueue()
-		out, err := s.secretAuditFile.EmitDurableBatch([]SecretAuditEvent{ev})
-		if err != nil {
-			return pinnedAuditRecord{}, err
+		res := s.secretAuditFile.emitDurableBatch(batch)
+		if res.err != nil {
+			return pinnedAuditRecord{}, res.err
 		}
-		return pinnedAuditRecord{linked: out[0], shipErr: why}, nil
+		return pinnedAuditRecord{linked: res.events[0], shipErr: why}, nil
 	}
 	w := s.witness()
 	switch {
@@ -378,15 +407,20 @@ func (s *Service) appendPinnedSecretAuditRecord(ctx context.Context, ev SecretAu
 	}
 	held := clock.Now()
 	defer s.releasePinLock(clock, held)
-	out, err := s.secretAuditFile.EmitDurableBatch([]SecretAuditEvent{ev})
-	if err != nil {
-		return pinnedAuditRecord{}, err
+	res := s.secretAuditFile.emitDurableBatch(batch)
+	if res.err != nil {
+		return pinnedAuditRecord{}, res.err
 	}
-	got := pinnedAuditRecord{linked: out[0]}
+	got := pinnedAuditRecord{linked: res.events[0]}
+	head, eventID := pick(res.events, res.prevEventID)
+	if head == "" || head == auditlog.GenesisPrevHash {
+		// The batch starts the log: no record before it to name.
+		return got, nil
+	}
 	// The budget starts now, with the lock held: only the ship itself counts.
 	budget, cancel := clock.WithTimeout(ctx, moveAuditPinBudget)
 	defer cancel()
-	receipt, _, shipErr := s.shipWitnessHeadLocked(budget, w, got.linked.EventHash, got.linked.EventID, note)
+	receipt, _, shipErr := s.shipWitnessHeadLocked(budget, w, head, eventID, note)
 	got.pinned, got.noted, got.shipErr = shipErr == nil, shipErr == nil && receipt.HandoffNoted, shipErr
 	if shipErr != nil && ctx.Err() == nil && budget.Err() != nil {
 		// The ship treats a done context as its caller stopping and counts
@@ -511,9 +545,9 @@ func (s *Service) pinClockFor() pinClock {
 	return wallPinClock{}
 }
 
-// pinnedAuditRecord is appendPinnedSecretAuditRecord's answer.
+// pinnedAuditRecord is appendPinnedSecretAuditBatch's answer.
 type pinnedAuditRecord struct {
-	// linked is the record as written.
+	// linked is the batch's first record as written.
 	linked SecretAuditEvent
 	// pinned: the witness holds its hash. When it is false, shipErr says
 	// why: nil with no witness; else the witness's boot gate has not

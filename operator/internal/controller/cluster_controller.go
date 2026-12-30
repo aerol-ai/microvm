@@ -570,6 +570,9 @@ func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.reconcileCredentialRenewal(ctx, &c, api, cred, credSrc, aerolapi.IsStatus(merr, http.StatusUnauthorized))
 	}
 	r.reportEdgeState(ctx, &c)
+	if err := r.syncBackup(ctx, &c); err != nil {
+		logger.Info("keeping the backup schedule failed; retrying", "err", err.Error())
+	}
 	r.updateStatus(ctx, &c, nodes)
 	return ctrl.Result{RequeueAfter: r.resync()}, r.Status().Update(ctx, &c)
 }

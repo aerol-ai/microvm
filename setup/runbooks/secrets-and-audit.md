@@ -647,7 +647,10 @@ skips a folder that names no real date, or a day after tomorrow, and names it
 in a warning. A node writes only the folder of its own today, so such a
 folder means a clock far ahead or someone else writing the bucket. Find out
 who. Without the skip, a folder like `day=9999-12-31` would hide a silent
-node.
+node. The heads in a folder after tomorrow are still checked, like any
+other. A node that looks for its own last head skips a folder that names
+no date, but not a dated one after tomorrow: its clock may have run ahead
+and been put right since.
 
 #### Retention stubs
 
@@ -671,7 +674,9 @@ against the witness:
   case differs. A move is written in one batch, so no head names the
   records inside it, such as the handoff that the move's oldest stub
   follows. When the move's pin proves it (see the next bullet), a head
-  must name the record right before the move's header instead. The pin
+  must name the record right before the move's header instead, and the
+  witness must have stored that head no later than a day after the pin.
+  The new node ships that head itself as it writes the move. The pin
   fixes every record the move carries, an earlier move it carried
   included. Without such a head, the records before the stub, back to the last record a head
   vouches for, could have been written in place of the real ones, and the
@@ -833,6 +838,16 @@ not pinned in the witness`, with the sandbox, the target and `err`:
 | the same, with `(the pins ahead would take longer than the wait)` | The same, decided at once | As above |
 | `context deadline exceeded`, or an S3 error | The witness did not answer within 2.5 s, or refused | The path to S3, the node role's grants |
 | `boot validation has not passed` | The node started, and its witness check has not passed yet | [Boot refusals](#boot-refusals) if it does not pass |
+
+**The new node's head.** After it writes a moved sandbox's records, the
+new node ships a head on its record right before them, under the same
+lock and with the same waits. If that fails, the move goes on, and
+`aerolvm_audit_move_import_unwitnessed_total` counts it. The log line
+`a moved sandbox's audit records were written, but no witnessed head
+names the record before them` gives `err`, from the same table. Once
+retention cuts the move's oldest records, verify reports them as not
+proven. It has no alert of its own: a failed witness fires
+`SandboxdAuditWitnessShipFailing`.
 
 A gVisor move waits for the lock at most 10 s. A pin makes three witness
 calls, so at about 100 ms a call, about 30 pins fit in that wait. A drain
@@ -2349,18 +2364,34 @@ happens when one gateway's 5-minute check lands in the 30 seconds after
 the other gateway wrote the change. More than that means something else
 writes the bucket.
 
+The alert cannot see everything. A gateway reads the bucket back every
+5 minutes. Someone who can write the bucket could put in their own JWKS,
+use it with AWS STS, and put the real one back before the next read.
+No heal is counted then. Only CloudTrail S3 data events show those
+writes, so turn them on for the bucket before you need them. In the
+CloudTrail console, open your trail (or create one). Under **Data
+events**, add **S3**, choose **Write** events only, and name the issuer
+bucket (`aerolvm-issuer-<stack id>`). Each write then shows as a
+`PutObject` event with the principal that made it. Every `PutObject`
+should come from the gateways' writer role, or once from the seed role
+when the stack is made. Data events cost money for each event, but this
+bucket gets only a few writes a day.
+
 1. Read the gateways' log for
    `identity issuer: the bucket no longer held the document this gateway wrote`.
    It names the document.
 2. Find the writer in CloudTrail. S3 object writes show there only with
    data events on for the bucket. If they are off, turn them on now.
-3. Check the bucket policy. The stack's policy denies `s3:PutObject`,
-   `s3:DeleteObject` and `s3:DeleteObjectVersion` on the bucket's objects
-   to every principal but three roles: the gateways' writer role, the
-   seed role and the installer's role. So only a principal that may
-   change the bucket policy can let another writer in. If that statement
-   is gone or names another principal, find who changed the policy, and
-   put back the template's `IssuerBucketPolicy`.
+3. Check the bucket policy. The stack's policy denies `s3:PutObject`
+   and `s3:ReplicateObject` on the bucket's objects to every principal
+   but two roles: the gateways' writer role and the seed role. It denies
+   `s3:DeleteObject`, `s3:DeleteObjectVersion` and `s3:ReplicateDelete`
+   to every principal but the installer's role. Replication from another
+   bucket writes and deletes objects too, so each statement names it.
+   So only a principal that may change the bucket policy can let another
+   writer in. If either statement is gone or names another principal,
+   find who changed the policy, and put back the template's
+   `IssuerBucketPolicy`.
 4. The account's root user can always remove a bucket policy. That is
    the break-glass, and it also removes this guard. Treat a write you
    cannot explain as a security incident: check CloudTrail for

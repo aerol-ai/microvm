@@ -410,6 +410,9 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 	// same instance today; the split exists so a future non-Docker runtime
 	// can replace the first without touching the second.
 	svc := service.New(cfg, logger, db, dockerClient, dockerClient, caddyClient, cipher, mountManager, admitter)
+	// An online backup cut short by a stop left a partial copy of the
+	// database and the keys next to the database. No backup runs yet.
+	svc.RemoveOnlineBackupLeftovers()
 	// Close the audit sink on any return path (boot failure after New, or
 	// graceful shutdown) so the writer goroutine and witness loop do not leak.
 	defer svc.CloseSecretAuditSink()
