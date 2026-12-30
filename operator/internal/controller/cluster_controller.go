@@ -173,6 +173,11 @@ type ClusterReconciler struct {
 	// (forgetCredential).
 	credMu  sync.Mutex
 	credMem map[types.NamespacedName]*credMemory
+
+	// The last refusal each cluster's new acme-dns login told
+	// (edge_acme_dns_next.go), dropped with the cluster (forgetNextLogin).
+	nextLoginMu      sync.Mutex
+	nextLoginRefused map[types.NamespacedName]string
 }
 
 func (r *ClusterReconciler) now() time.Time {
@@ -585,6 +590,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	r.reconcileSubCARenewal(ctx, &c, api)
 	if remote {
+		r.reconcileNextACMEDNSLogin(ctx, &c, api)
 		// Last of the calls: a renewal writes the successor in the
 		// Secret, and the next pass is the first to use it.
 		r.reconcileCredentialRenewal(ctx, &c, api, cred, credSrc, aerolapi.IsStatus(merr, http.StatusUnauthorized))

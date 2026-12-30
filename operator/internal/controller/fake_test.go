@@ -29,6 +29,7 @@ import (
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/subcawire"
@@ -93,6 +94,14 @@ type fakeAPI struct {
 
 	// auditExport answers AuditExport by node; auditExportErr answers a
 	// node it lacks (nil: a 404).
+	// next is the new acme-dns login the cell offers, nextErr refuses the
+	// read, acks is every ack in order (the cell takes each, as a leader
+	// would, into next.Ack), and ackErr refuses them.
+	next    edgedns.NextLogin
+	nextErr error
+	acks    []edgedns.NextLoginAck
+	ackErr  error
+
 	auditExport      map[string]aerolapi.AuditExport
 	auditExportErr   error
 	auditExportReads int
@@ -640,4 +649,34 @@ func withTrialNamespaces(objs []client.Object) []client.Object {
 // trialNamespace is ns labeled as a trial cell's.
 func trialNamespace(ns string) *corev1.Namespace {
 	return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{TrialCellLabel: "true"}}}
+}
+
+func (f *fakeAPI) NextACMEDNSLogin(context.Context) (edgedns.NextLogin, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.nextErr != nil {
+		return edgedns.NextLogin{}, f.nextErr
+	}
+	out := f.next
+	if out.Login != nil {
+		l := *out.Login
+		out.Login = &l
+	}
+	return out, nil
+}
+
+func (f *fakeAPI) AckNextACMEDNSLogin(_ context.Context, a edgedns.NextLoginAck) (edgedns.NextLoginStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.acks = append(f.acks, a)
+	if f.ackErr != nil {
+		return edgedns.NextLoginStatus{}, f.ackErr
+	}
+	if f.next.Login == nil || !edgedns.SameFullDomain(f.next.Login.FullDomain, a.FullDomain) {
+		return edgedns.NextLoginStatus{}, &aerolapi.Error{Status: 409, Code: edgedns.ErrCodeOtherLogin}
+	}
+	if edgedns.AckRank(a.State) > edgedns.AckRank(f.next.Ack) {
+		f.next.Ack = a.State
+	}
+	return edgedns.NextLoginStatus{FullDomain: f.next.Login.FullDomain, Ack: f.next.Ack}, nil
 }

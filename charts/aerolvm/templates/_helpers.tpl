@@ -117,7 +117,8 @@ namespace's (servers, gateways, the operator) and the workers. */ -}}
 API tokens and the settings that go with them, on every node of the install
 alike: identity.enabled, identity.tokenMaxTTL, identity.file and
 enterprise.enabled; and cloudIdentity.issuerURL, which the servers sign
-sandbox tokens for and the gateways serve the public keys of. A node with tokens off refuses every token, so a cluster
+sandbox tokens for and the gateways serve the public keys of (or write to
+cloudIdentity.issuerBucket). A node with tokens off refuses every token, so a cluster
 that had them on its workers alone (worker.extraEnv, the only way before)
 answered a scrape token 401 on its servers and gateways (issue #1343), and a
 cap or an identity file there bound workers only, which take no token write.
@@ -130,15 +131,18 @@ switch turns nothing on and passes), nor beside its chart value.
 {{- $file := $identity.file | default dict }}
 {{- $fileOn := or $file.content $file.existingConfigMap }}
 {{- $env := .Values.worker.extraEnv | default dict }}
-{{- $issuer := (.Values.cloudIdentity | default dict).issuerURL | default "" | toString | trim }}
-{{- $values := dict "SB_IDENTITY_ENABLED" "identity.enabled" "SB_TOKEN_MAX_TTL" "identity.tokenMaxTTL" "SB_IDENTITY_FILE" "identity.file" "SB_ENTERPRISE_MODE" "enterprise.enabled" "SB_IDENTITY_ISSUER_URL" "cloudIdentity.issuerURL" }}
-{{- $set := dict "SB_IDENTITY_ENABLED" $identity.enabled "SB_TOKEN_MAX_TTL" $identity.tokenMaxTTL "SB_IDENTITY_FILE" $fileOn "SB_ENTERPRISE_MODE" $enterprise.enabled "SB_IDENTITY_ISSUER_URL" $issuer }}
+{{- $cloudIdentity := .Values.cloudIdentity | default dict }}
+{{- $issuer := $cloudIdentity.issuerURL | default "" | toString | trim }}
+{{- $bucket := $cloudIdentity.issuerBucket | default "" | toString | trim }}
+{{- $bucketRole := $cloudIdentity.issuerBucketRoleARN | default "" | toString | trim }}
+{{- $values := dict "SB_IDENTITY_ENABLED" "identity.enabled" "SB_TOKEN_MAX_TTL" "identity.tokenMaxTTL" "SB_IDENTITY_FILE" "identity.file" "SB_ENTERPRISE_MODE" "enterprise.enabled" "SB_IDENTITY_ISSUER_URL" "cloudIdentity.issuerURL" "SB_IDENTITY_ISSUER_BUCKET" "cloudIdentity.issuerBucket" "SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN" "cloudIdentity.issuerBucketRoleARN" }}
+{{- $set := dict "SB_IDENTITY_ENABLED" $identity.enabled "SB_TOKEN_MAX_TTL" $identity.tokenMaxTTL "SB_IDENTITY_FILE" $fileOn "SB_ENTERPRISE_MODE" $enterprise.enabled "SB_IDENTITY_ISSUER_URL" $issuer "SB_IDENTITY_ISSUER_BUCKET" $bucket "SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN" $bucketRole }}
 {{- range $key, $value := $values }}
 {{- if hasKey $env $key }}
 {{- $given := index $env $key | toString | trim }}
 {{- /* A false value (strconv.ParseBool's, which sandboxd reads with) of a
 switch, or an empty issuer, turns nothing on, so cluster mode lets it be. */}}
-{{- $off := or (and (has $key (list "SB_IDENTITY_ENABLED" "SB_ENTERPRISE_MODE")) (has $given (list "false" "False" "FALSE" "0" "f" "F"))) (and (eq $key "SB_IDENTITY_ISSUER_URL") (eq $given "")) }}
+{{- $off := or (and (has $key (list "SB_IDENTITY_ENABLED" "SB_ENTERPRISE_MODE")) (has $given (list "false" "False" "FALSE" "0" "f" "F"))) (and (has $key (list "SB_IDENTITY_ISSUER_URL" "SB_IDENTITY_ISSUER_BUCKET" "SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN")) (eq $given "")) }}
 {{- if and (not $off) (ne $.Values.mode "single") }}
 {{- fail (printf "worker.extraEnv.%s (%s) reaches workers only, so servers and gateways would not match it: in cluster mode it is set for every node with %s. Remove it, and set %s." $key $given $value $value) }}
 {{- end }}
@@ -151,6 +155,27 @@ switch, or an empty issuer, turns nothing on, so cluster mode lets it be. */}}
 with no path (cloudidentity.ValidateIssuerURL): every pod would crash. */}}
 {{- if and $issuer (not (regexMatch "^https://[^/?#@[:space:]]+/?$" $issuer)) }}
 {{- fail (printf "cloudIdentity.issuerURL %q is not an HTTPS address with no path, such as https://api.example.com: every node would refuse to start." $issuer) }}
+{{- end }}
+{{- /* sandboxd refuses at boot a bucket that is not the one the issuer
+names (cloudidentity.S3IssuerRegion), and a write role with no bucket. */}}
+{{- if $bucket }}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$" $bucket) }}
+{{- fail (printf "cloudIdentity.issuerBucket %q is not an S3 bucket name with no dot: every node would refuse to start." $bucket) }}
+{{- end }}
+{{- if not (regexMatch (printf "^https://%s\\.s3\\.[a-z]{2}(-[a-z]+)+-[0-9]+\\.amazonaws\\.com(\\.cn)?/?$" $bucket) (lower $issuer)) }}
+{{- fail (printf "cloudIdentity.issuerBucket %q needs cloudIdentity.issuerURL set to the bucket's regional address, https://%s.s3.<region>.amazonaws.com: every node would refuse to start." $bucket $bucket) }}
+{{- end }}
+{{- /* Only a remote cell's signer gateways write the bucket. Anywhere else
+it would stay empty, and AWS STS would refuse every sandbox's token. */}}
+{{- if not (include "aerolvm.remoteCell" $) }}
+{{- fail "cloudIdentity.issuerBucket is for a remote cell (cluster.orchestrator.remote.apiURL) only: its gateways write the bucket. Anywhere else nothing writes it, and AWS STS would refuse every sandbox's token. Leave it empty, and set cloudIdentity.issuerURL to your API's address." }}
+{{- end }}
+{{- end }}
+{{- if and $bucketRole (not $bucket) }}
+{{- fail "cloudIdentity.issuerBucketRoleARN needs cloudIdentity.issuerBucket: it is the role that writes the bucket." }}
+{{- end }}
+{{- if and $bucketRole (not (regexMatch "^arn:aws(-cn|-us-gov|-iso|-iso-b)?:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}$" $bucketRole)) }}
+{{- fail (printf "cloudIdentity.issuerBucketRoleARN %q is not an IAM role ARN: every node would refuse to start." $bucketRole) }}
 {{- end }}
 {{- /* sandboxd refuses at boot a KMS key with no issuer
 (config.validateConfidential): a confidential guest gets its disk key as the
@@ -202,6 +227,12 @@ its Go units. */}}
 {{- end }}
 {{- with $issuer }}
 - { name: SB_IDENTITY_ISSUER_URL, value: {{ . | quote }} }
+{{- end }}
+{{- with $bucket }}
+- { name: SB_IDENTITY_ISSUER_BUCKET, value: {{ . | quote }} }
+{{- end }}
+{{- with $bucketRole }}
+- { name: SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN, value: {{ . | quote }} }
 {{- end }}
 {{- end -}}
 

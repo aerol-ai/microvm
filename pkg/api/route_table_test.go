@@ -144,6 +144,13 @@ var fleetTicketRoutes = map[string]string{
 	"GET /v1/cluster/signin/file":              "signin.file",
 	"POST /v1/cluster/signin/proposals":        "signin.propose",
 	"DELETE /v1/cluster/signin/proposals/{id}": "signin.withdraw",
+	// A new acme-dns login for the data plane on an Aerol name
+	// (pkg/edgedns next_login.go): Aerol runs acme-dns and the name's zone.
+	// It hands a login to the data plane's operator and reads its ack; it
+	// never reads the login back.
+	"PUT /v1/cluster/edge-acme-dns/next-login":        "cluster.edge-acme-dns.offer",
+	"DELETE /v1/cluster/edge-acme-dns/next-login":     "cluster.edge-acme-dns.withdraw",
+	"GET /v1/cluster/edge-acme-dns/next-login/status": "cluster.edge-acme-dns.status",
 }
 
 // aerolOnRemoteCellRoutes are the routes that, on a server of a remote
@@ -153,7 +160,10 @@ var fleetTicketRoutes = map[string]string{
 // approves at their own gateways, never here). A new entry takes a route
 // from the customer's admin on a remote cell. Sorted.
 var aerolOnRemoteCellRoutes = []string{
+	// The new acme-dns login: Aerol's, since Aerol runs acme-dns.
+	"DELETE /v1/cluster/edge-acme-dns/next-login",
 	"DELETE /v1/cluster/signin/proposals/{id}",
+	"GET /v1/cluster/edge-acme-dns/next-login/status",
 	"GET /v1/cluster/signin/file",
 	"GET /v1/cluster/signin/proposals",
 	"POST /v1/cluster/leader/transfer",
@@ -165,6 +175,7 @@ var aerolOnRemoteCellRoutes = []string{
 	"POST /v1/cluster/upgrade/stop",
 	// The create control: the cut-off grant is Aerol's to give.
 	"PUT /v1/cluster/create-control",
+	"PUT /v1/cluster/edge-acme-dns/next-login",
 	"PUT /v1/cluster/upgrade/files/{sha256}",
 }
 
@@ -192,6 +203,10 @@ var ticketReadRoutes = []string{
 	// customer approved stays at their gateways.
 	"GET /v1/cluster/signin/proposals",
 	"GET /v1/cluster/signin/file",
+	// Whether the data plane's operator holds a new acme-dns login and
+	// switched to it, by fulldomain: the step before Aerol moves the
+	// name's CNAME. Never the password.
+	"GET /v1/cluster/edge-acme-dns/next-login/status",
 	// One enrollment credential's times, its first use above all, so the
 	// fleet manager revokes an old credential only once its replacement
 	// worked (#2309). Never a secret or a hash, and never another role's
@@ -213,6 +228,14 @@ var ticketReadRoutes = []string{
 // credential stand in for it.
 var enrollmentRoutes = []string{
 	"DELETE /v1/cluster/nodes/{id}",
+	// A new acme-dns login, and its ack (pkg/edgedns next_login.go). The
+	// one route here that answers a secret: the handler takes this
+	// credential and nothing else. It adds no reach: the operator keeps this
+	// credential and the first login, from enrollment, in Secrets of one
+	// namespace, so whoever can read the one can read the other. The ack
+	// moves nothing on its own: Aerol moves the CNAME, and only for the
+	// login it offered.
+	"GET /v1/cluster/edge-acme-dns/next-login",
 	"GET /v1/cluster/members",
 	"GET /v1/cluster/nodes/{id}",
 	"GET /v1/cluster/nodes/{id}/audit-export",
@@ -220,6 +243,7 @@ var enrollmentRoutes = []string{
 	"GET /v1/cluster/sub-ca-renewal",
 	"GET /v1/cluster/upgrade",
 	"GET /v1/whoami",
+	"POST /v1/cluster/edge-acme-dns/next-login/ack",
 	"POST /v1/cluster/edge-state",
 	"POST /v1/cluster/join-tokens",
 	"POST /v1/cluster/nodes/{id}/cordon",

@@ -106,6 +106,7 @@ esac`,
 	// every delete of them is refused, as for one the lookup still lists
 	// after it is gone. A load balancer read alone is gone unless it is in
 	// $STUB_EDGE_LBS_STAY; with $STUB_EDGE_READ_DENIED no read is allowed.
+	// With $STUB_ISSUER_DELETE_REFUSED the issuer bucket's documents stay.
 	"aws": `log "aws $*"
 case " $* " in
   *" secretsmanager get-secret-value "*) printf '%s\n' "${STUB_TOKEN-}" ;;
@@ -122,6 +123,7 @@ case " $* " in
       *) echo "An error occurred (LoadBalancerNotFound) when calling the DescribeLoadBalancers operation: not found" >&2; exit 254 ;;
     esac ;;
   *" elbv2 delete-"*|*" elbv2 wait "*) [ -z "${STUB_EDGE_REFUSED:-}" ] || exit 254 ;;
+  *" s3api delete-object "*) [ -z "${STUB_ISSUER_DELETE_REFUSED:-}" ] || exit 254 ;;
 esac`,
 	// A download writes a file whose checksum line names the CLI; the answer
 	// to CloudFormation (a PUT of a file) is kept. The edge's chart download
@@ -137,6 +139,15 @@ done
 case "$out" in
   "") ;;
   */cert-manager.yaml) cp "$STUB_CERT_MANAGER" "$out" ;;
+  # The sandboxes' issuer serves $STUB_ISSUER_DISCOVERY and
+  # $STUB_ISSUER_JWKS; with $STUB_ISSUER_DOWN S3 refuses both.
+  */issuer-discovery.json|*/issuer-jwks.json)
+    log "curl $*"
+    if [ -n "${STUB_ISSUER_DOWN:-}" ]; then echo "curl: (22) The requested URL returned error: 403" >&2; exit 22; fi
+    case "$out" in
+      */issuer-discovery.json) printf '%s' "${STUB_ISSUER_DISCOVERY-}" >"$out" ;;
+      *) printf '%s' "${STUB_ISSUER_JWKS-}" >"$out" ;;
+    esac ;;
   *) echo "0000 aerolvm_linux_amd64" >"$out" ;;
 esac
 exit 0`,

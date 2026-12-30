@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -343,6 +346,83 @@ func TestRunWorkerServesAndStops(t *testing.T) {
 		if err == nil {
 			t.Fatal("a worker served after failing to drop")
 		}
+	}
+}
+
+// A stop that begins before runWorker's ready step: the worker tells
+// sandboxd it never served (its ready pipe ends with no byte), so it must
+// not serve after that. It waits for its stop to exit it instead.
+func TestRunWorkerStoppedBeforeReadyDoesNotServe(t *testing.T) {
+	stopDrainState(t)
+	workerEgressSpill.Store(nil)
+	t.Setenv(confineEnv, "")
+	t.Setenv(cacheDirEnv, "")
+	t.Setenv(egresspolicy.DenyFloorEnv, "")
+	t.Setenv(egresspolicy.PrivateRangesEnv, "")
+	t.Setenv(egresspolicy.FloorFileEnv, "")
+	t.Cleanup(func() { wasmengine.SetCompileCacheDir("") })
+	prevGo := net.DefaultResolver.PreferGo
+	t.Cleanup(func() { net.DefaultResolver.PreferGo = prevGo })
+	prev := listenWorker
+	t.Cleanup(func() { listenWorker = prev })
+	lns := make(chan net.Listener, 1)
+	listenWorker = func(path string) (net.Listener, error) {
+		ln, err := prev(path)
+		if err == nil {
+			lns <- ln
+		}
+		return ln, err
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	fd, err := syscall.Dup(int(w.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	t.Setenv(ReadyFDEnv, strconv.Itoa(fd))
+	// A worker run in this process by another test may have left its
+	// handler: only this one must see the signal.
+	signal.Reset(syscall.SIGTERM)
+	codes := make(chan int, 1)
+	workerExit = func(code int) { codes <- code }
+	t.Cleanup(func() { workerExit = os.Exit })
+	beforeReadyStep = func() {
+		if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+			t.Error(err)
+			return
+		}
+		// The stop drains and exits before the ready step runs.
+		select {
+		case code := <-codes:
+			if code != 0 {
+				t.Errorf("exit status %d, want 0", code)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("SIGTERM did not stop the worker")
+		}
+	}
+	t.Cleanup(func() { beforeReadyStep = nil })
+	sock := filepath.Join(shortTempDir(t), "w.sock")
+	done := make(chan error, 1)
+	go func() { done <- RunCLI([]string{sock}) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errStoppedBeforeReady) {
+			t.Fatalf("runWorker returned %v, want errStoppedBeforeReady", err)
+		}
+	case <-time.After(20 * time.Second):
+		// It serves: close its listener, so it returns.
+		_ = (<-lns).Close()
+		<-done
+		t.Fatal("the worker served after a stop that began before its ready step")
+	}
+	got, err := io.ReadAll(r)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("sandboxd read %q %v, want the end of the pipe (never served)", got, err)
 	}
 }
 

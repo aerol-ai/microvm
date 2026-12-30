@@ -76,3 +76,49 @@ func TestIdentityKeyLead(t *testing.T) {
 		})
 	}
 }
+
+// TestIdentityIssuerBucket: SB_IDENTITY_ISSUER_BUCKET must be the bucket
+// the issuer URL names, and its region comes from that URL. A bucket the
+// issuer does not name, or a write role with no bucket, stops the boot:
+// the gateways would write documents no cloud reads.
+func TestIdentityIssuerBucket(t *testing.T) {
+	const bucket = "aerolvm-issuer-0f1e2d3c"
+	issuer := "https://" + bucket + ".s3.eu-west-1.amazonaws.com"
+	role := "arn:aws:iam::" + strings.Repeat("1", 12) + ":role/aerolvm-issuer-writer"
+	for _, tc := range []struct {
+		name, issuer, bucket, role string
+		wantRegion, wantErr        string
+	}{
+		{name: "unset", issuer: issuer},
+		{name: "the issuer's bucket", issuer: issuer, bucket: " " + bucket + " ", wantRegion: "eu-west-1"},
+		{name: "with its write role", issuer: issuer, bucket: bucket, role: role, wantRegion: "eu-west-1"},
+		{name: "another bucket", issuer: issuer, bucket: "another-bucket", wantErr: "SB_IDENTITY_ISSUER_BUCKET must be the bucket"},
+		{name: "an issuer that is no bucket", issuer: "https://api.example.com", bucket: bucket, wantErr: "SB_IDENTITY_ISSUER_BUCKET must be the bucket"},
+		{name: "a bucket with no issuer", bucket: bucket, wantErr: "need SB_IDENTITY_ISSUER_URL"},
+		{name: "a role with no issuer", role: role, wantErr: "need SB_IDENTITY_ISSUER_URL"},
+		{name: "a role with no bucket", issuer: issuer, role: role, wantErr: "needs SB_IDENTITY_ISSUER_BUCKET"},
+		{name: "a role that is no role", issuer: issuer, bucket: bucket, role: "arn:aws:iam::1:user/alice", wantErr: "not an IAM role ARN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SB_PAT_TOKEN", "pat-token")
+			t.Setenv("SB_ENTERPRISE_MODE", "false")
+			t.Setenv("SB_IDENTITY_ISSUER_URL", tc.issuer)
+			t.Setenv("SB_IDENTITY_ISSUER_BUCKET", tc.bucket)
+			t.Setenv("SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN", tc.role)
+			cfg, err := Load()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.IdentityIssuerBucket != strings.TrimSpace(tc.bucket) || cfg.IdentityIssuerBucketRegion != tc.wantRegion || cfg.IdentityIssuerBucketRole != tc.role {
+				t.Fatalf("bucket %q in %q as %q; want %q in %q as %q", cfg.IdentityIssuerBucket, cfg.IdentityIssuerBucketRegion,
+					cfg.IdentityIssuerBucketRole, strings.TrimSpace(tc.bucket), tc.wantRegion, tc.role)
+			}
+		})
+	}
+}
