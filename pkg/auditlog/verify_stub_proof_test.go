@@ -79,6 +79,8 @@ func TestVerifyProvesEachStub(t *testing.T) {
 		// refuted are the stubs the witness refutes, each as
 		// "<id> at place <n> (<why>)".
 		refuted []string
+		// afterAnchor is how many stubs come after the anchor's record.
+		afterAnchor int64
 	}{
 		{
 			name: "an honest stub before a head stored before the cutoff",
@@ -117,9 +119,10 @@ func TestVerifyProvesEachStub(t *testing.T) {
 			name: "the anchor names the record right before the stub",
 			k:    90, edit: func(*history) func([]Event) []Event { return replaceAt("r-90", stubWithLinks) },
 			mod: func(h *history, in *NodeInput) { oldHeadsOnly(in, h.evs[99].EventHash); in.Anchor = anchorOf(h) },
-			// An honest writer cuts a stub only at or before its anchor's
-			// record: this stub comes after it, so the anchor refutes it.
-			want: ResultFail, refuted: []string{"r-90 at place 91 (it comes after the retention anchor's record)"},
+			// This release cuts a stub only at or before its anchor's record,
+			// but v0.8.0 and older did not: never a PASS, but not refuted
+			// either (#2732 review P2-1).
+			want: ResultIncomplete, afterAnchor: 1, note: "come after the retention anchor's record: r-90 at place 91",
 		},
 		{
 			name: "a rewritten anchor names the record right before the stub",
@@ -328,7 +331,8 @@ func TestVerifyProvesEachStub(t *testing.T) {
 				tc.mod(h, &in)
 			}
 			rep := verify(t, in)
-			if rep.Result != tc.want || rep.UnprovenStubs != int64(len(tc.unproven)) || rep.StubsAfterUnnamed != tc.after || rep.RefutedStubs != int64(len(tc.refuted)) {
+			if rep.Result != tc.want || rep.UnprovenStubs != int64(len(tc.unproven)) || rep.StubsAfterUnnamed != tc.after || rep.RefutedStubs != int64(len(tc.refuted)) ||
+				rep.StubsAfterAnchor != tc.afterAnchor {
 				t.Fatalf("result %s with %d unproven stubs %+v (%d after an unnamed record), want %s with %d (%d); problems %q warnings %q",
 					rep.Result, rep.UnprovenStubs, rep.UnprovenStubList, rep.StubsAfterUnnamed, tc.want, len(tc.unproven), tc.after, rep.Problems, rep.Warnings)
 			}

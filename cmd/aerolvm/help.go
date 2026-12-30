@@ -863,9 +863,9 @@ Results, per node and overall (the worst wins):
   PASS        every head in the window links to the next one (exit 0)
   FAIL        a head is forged or rolled back, a link is missing, the export
               forks, a head key was hidden, or the witness refutes a
-              retention stub: a head it stored after now minus --retention,
-              or the retention anchor, names a record before the stub
-              (exit 1; also used when the check cannot run)
+              retention stub: a head it stored after now minus --retention
+              names a record before the stub (exit 1; also used when the
+              check cannot run)
   INCOMPLETE  nothing contradicts the witness, but heads newer than the
               evidence have waited longer than --max-lag, or a
               retention stub is not proven: no head the witness stored
@@ -874,9 +874,11 @@ Results, per node and overall (the worst wins):
               it with a later stub of the same move; or no witnessed head
               names the whole record right before it (for a record in
               a pinned move, the record right before the move's
-              header); or the node's own retention checkpoint is more
-              than a day before the cutoff, so it keeps records longer
-              than --retention (exit 3). INCOMPLETE is never a pass
+              header); or a stub comes after the retention anchor's
+              record, which only a release before v0.8.1 cut; or the
+              node's own retention checkpoint is more than a day before
+              the cutoff, so it keeps records longer than --retention
+              (exit 3). INCOMPLETE is never a pass
 
 Flags:
   --witness URL     the witness bucket and prefix (SB_AUDIT_WITNESS_S3_*)

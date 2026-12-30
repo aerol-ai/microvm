@@ -258,6 +258,12 @@ type NodeReport struct {
 	// RefutedStubList lists the first few, by place, each with why.
 	RefutedStubs    int64           `json:"retention_stubs_refuted,omitempty"`
 	RefutedStubList []RetentionStub `json:"retention_stubs_refuted_list,omitempty"`
+	// StubsAfterAnchor counts the stubs after the retention anchor's record
+	// that no head stored after the cutoff comes before (stubProof): this
+	// release never cuts one there, an older one did. The verdict is
+	// INCOMPLETE. StubsAfterAnchorList lists the first few, by place.
+	StubsAfterAnchor     int64           `json:"retention_stubs_after_anchor,omitempty"`
+	StubsAfterAnchorList []RetentionStub `json:"retention_stubs_after_anchor_list,omitempty"`
 	// RetentionCutoff is the cutoff stubs were judged against: Now minus
 	// Retention, which the auditor gives (--retention). Nil with no
 	// retention or no witness: then no stub is judged.
@@ -405,16 +411,20 @@ func (s *stubWindow) count(rep *NodeReport, n int64, sts []RetentionStub) {
 // heads in chain order, a head names the node's newest record when it is
 // stored, and an honest writer cuts a stub only at or before its anchor's
 // record, a head stored before its cutoff. So it refutes a stub, outside
-// a move's frame, when:
-//   - a head on a record before it was first stored after the cutoff
-//     (plus pendingSkew): the stub's record was written after that, too
-//     new for retention. So the first head after it was stored after the
-//     cutoff too; the head before it is the one the walk can rely on
-//     seeing, while one it does not see may come first after it;
-//   - the anchor names a record before it: retention cut nothing after
-//     its anchor.
+// a move's frame, when a head on a record before it was first stored after
+// the cutoff (plus pendingSkew): the stub's record was written after that,
+// too new for retention. So the first head after it was stored after the
+// cutoff too; the head before it is the one the walk can rely on seeing,
+// while one it does not see may come first after it.
 //
-// Each holds only while the servers' retention is at least the one given
+// A stub after the anchor's record is one this release never cuts, but
+// v0.8.0 and older cut every record older than the cutoff, anchor or not
+// (#2682 came after). So such a stub is honest if an older release cut it,
+// or forged if not: never a PASS, but INCOMPLETE, not FAIL (#2732 review
+// P2-1). A day later the anchor comes after it. Nothing the node writes may
+// tell the two apart: a taken-over writer would forge it.
+//
+// The rule holds only while the servers' retention is at least the one given
 // (--retention): with a longer one given, the cutoff is too early and an
 // honest stub after it fails. Any other unproven stub stays INCOMPLETE:
 // no witness or no retention given, no head stored after the cutoff
@@ -467,6 +477,7 @@ type stubProof struct {
 	anchorHash   string
 	anchorBefore bool
 	refuted      stubGroup
+	afterAnchor  stubGroup
 }
 
 // lastRecord is the record the walk met last; ok is false at the start and
@@ -619,11 +630,8 @@ func (g *stubGroup) add(st RetentionStub) {
 // (internal/service), plus RetentionAnchorMargin for its clock.
 const pruneCadence = 24*time.Hour + RetentionAnchorMargin
 
-// The reasons a stub is refuted, in RefutedStubList.
-const (
-	refutedLateBefore = "a head on a record before it was stored after the cutoff"
-	refutedAnchor     = "it comes after the retention anchor's record"
-)
+// refutedLateBefore is why a stub is refuted, in RefutedStubList.
+const refutedLateBefore = "a head on a record before it was stored after the cutoff"
 
 // late reports whether a head first stored at at came after the cutoff,
 // by more than pendingSkew: a record written after it, by a node clock
@@ -633,15 +641,15 @@ func (p *stubProof) late(at time.Time) bool {
 }
 
 // judgeStub refutes a stub outside a move's frame when the walk passed a
-// record that refutes it: one a head first stored after the cutoff names,
-// or the anchor's.
+// record a head first stored after the cutoff names, and files one after
+// the anchor's record, which an older release may have cut.
 func (p *stubProof) judgeStub(st RetentionStub) {
 	switch {
 	case p.cutoff.IsZero():
 	case p.lateBefore:
 		p.refute(st, refutedLateBefore)
 	case p.anchorBefore:
-		p.refute(st, refutedAnchor)
+		p.afterAnchor.add(st)
 	}
 }
 
@@ -730,6 +738,7 @@ func (p *stubProof) finish(rep *NodeReport) {
 	}
 	rep.UnprovenStubList = byPlace(listed)
 	rep.RefutedStubs, rep.RefutedStubList = p.refuted.n, byPlace(slices.Clone(p.refuted.first))
+	rep.StubsAfterAnchor, rep.StubsAfterAnchorList = p.afterAnchor.n, byPlace(slices.Clone(p.afterAnchor.first))
 	rep.stubsAfterUnnamed = byPlace(after)
 	// In walk order, so Unchecked can search by place. A range a pin
 	// vouches for is dropped in place.
@@ -1682,7 +1691,7 @@ func (v *nodeVerifier) finish() {
 		if extra := v.rep.problems - len(v.rep.Problems); extra > 0 {
 			v.rep.Problems = append(v.rep.Problems, fmt.Sprintf("... and %d more problems", extra))
 		}
-	case hasStale(v.rep.Pending), v.rep.AfterNewestHeadStale, v.rep.UnprovenStubs > 0, v.rep.AnchorRewritten, v.rep.CheckpointEarlier:
+	case hasStale(v.rep.Pending), v.rep.AfterNewestHeadStale, v.rep.UnprovenStubs > 0, v.rep.StubsAfterAnchor > 0, v.rep.AnchorRewritten, v.rep.CheckpointEarlier:
 		v.rep.Result = ResultIncomplete
 	default:
 		v.rep.Result = ResultPass
@@ -1709,6 +1718,10 @@ func (v *nodeVerifier) judgeStubs() {
 		}
 		v.fail("%d retention stub(s) are refuted by the witness: %s. Retention cuts a record only once it is older than the cutoff %s (a retention of %s), and only before a head the witness stored by then. The witness shows these were not: each stands for a record that was never written, or hides one that was.%s",
 			n, refutedNames(v.rep.RefutedStubList), cut.Format(time.RFC3339), retention, hint)
+	}
+	if n := v.rep.StubsAfterAnchor; n > 0 {
+		v.warn("%d retention stub(s) come after the retention anchor's record: %s. This release never cuts a stub there, but a release before v0.8.1 did. So each is honest if an older release cut it, or forged if not: this is not a pass. Check them against your own copy of the log, and verify again after a day, when the anchor comes after them",
+			n, stubNames(v.rep.StubsAfterAnchorList))
 	}
 	if cp != nil && v.rep.stubsMet > 0 && cp.Before(cut.Add(-pruneCadence)) {
 		v.rep.CheckpointEarlier = true

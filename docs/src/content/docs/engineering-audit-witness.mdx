@@ -126,10 +126,11 @@ INCOMPLETE is not a pass. Nothing contradicts the witness, but something is not 
 
 Retention cuts some old records down to a stub. A stub keeps only the record's time, ID and links, so its hash cannot be checked. Whoever writes the export chooses it. A forged stub can join forged records to the real chain, or hide a real record.
 
-The verifier judges each stub by when the witness stored the heads around it, never by a record's own time. The writer chose those. The cutoff is now minus `--retention`.
+The verifier judges each stub by when the witness stored the heads around it, never by a record's own time. The writer chose those. The cutoff is now minus `--retention`, by the clock of the host that runs the check. Run it on a host whose clock is synced: the check allows the witness's clock and its own to differ by about two minutes. The report prints the cutoff it used.
 
 - **Proven.** A head the witness stored before the cutoff comes after the stub. The result can be PASS.
-- **Refuted.** A head the witness stored after the cutoff comes before the stub, or the retention anchor does (the server's last head of the day before the cutoff). The witness stores heads in chain order, so the stub's record came after that head. Retention never cuts a record that new, and a server cuts nothing after its anchor. The result is FAIL.
+- **Refuted.** A head the witness stored after the cutoff comes before the stub. The witness stores heads in chain order, so the stub's record came after that head. Retention never cuts a record that new. The result is FAIL.
+- **After the anchor.** The retention anchor comes before the stub (the server's last head of the day before the cutoff). This release cuts nothing after its anchor, but a release before v0.8.1 did. So the stub is honest if an older release cut it, or forged if not. The result is INCOMPLETE. Check it against your own copy of the log, and run the check again a day later, when the anchor comes after it.
 - **Neither.** Nothing proves or refutes it. That is the case for forged records among records older than the cutoff. The result is INCOMPLETE, and the report lists the stub.
 
 The cutoff comes from the auditor, never from the server. A server writes a retention checkpoint record when it trims its log, with the cutoff it used. That record is the server's own word, so a taken-over server can forge it. It can only make the result stricter: when it says the server keeps records more than a day longer than `--retention`, or stopped trimming then, the result is INCOMPLETE, and the report names the value to run again with.

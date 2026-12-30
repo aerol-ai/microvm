@@ -695,14 +695,14 @@ against the witness:
   stub needs a head, like any other stub.
 
 **The witness refutes some stubs, and that is a FAIL.** Retention cuts
-only records older than the cutoff, and a server cuts a stub only at or
-before its anchor's record. The witness stores heads in chain order. So
-the report lists a stub under `retention stub(s) are refuted by the
-witness`, with why, and the result is FAIL, when:
-
-- **a head stored after the cutoff comes before it.** The stub's record
-  was written after that head, so it was too new to cut.
-- **the anchor comes before it.** A server cuts nothing after its anchor.
+only records older than the cutoff, and the witness stores heads in chain
+order. So when a head the witness stored after the cutoff comes before a
+stub, the stub's record was written after that head, too new to cut. The
+report lists the stub under `retention stub(s) are refuted by the
+witness`, with why, and the result is FAIL. The cutoff uses the clock of
+the host that runs the check, and the check allows about two minutes
+between that clock and the witness's: run it on a host whose clock is
+synced. The report prints the cutoff it used.
 
 The witness's time decides, never a record's own time: whoever wrote the
 records chose those. A refuted stub stands for a record that was never
@@ -714,6 +714,14 @@ skips the node's revokes unless you pass `--include-failed-nodes`, and
 servers' real retention: with a longer one, the cutoff is too early and
 an honest stub fails. When the node's own retention checkpoint says it
 keeps fewer days, the FAIL names the `--retention` to try.
+
+**A stub after the anchor's record is INCOMPLETE.** This release cuts a
+stub only at or before its anchor's record, but a release before v0.8.1
+cut every record older than the cutoff. So such a stub is honest if an
+older release cut it, or forged if not. The report lists it under
+`retention stub(s) come after the retention anchor's record`. Check it
+against the customer's SIEM copy, and run the check again a day later:
+the anchor then comes after it.
 
 Any other stub makes the result INCOMPLETE. The report lists it under
 `retention stub(s) are not proven`, with its ID and place. Check each listed
@@ -742,8 +750,8 @@ start at [witness mismatch](#witness-mismatch).
   the spill drain, from a clock that stepped back, or in a move (one not
   pinned, one pinned by a release that wrote no note, or one whose handoff
   was cut too). One an older release cut in the last day before the
-  cutoff, after the anchor, can show FAIL until it is a day older: run the
-  check again the next day.
+  cutoff comes after the anchor, and shows INCOMPLETE until it is a day
+  older: run the check again the next day.
   A stub right behind a newer record is the usual case: the spill drain
   cut it there, and no head names that newer record. Check them the same
   way, against the customer's SIEM copy. A server with an external witness now cuts a stub

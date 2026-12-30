@@ -99,6 +99,22 @@ func TestVerifyJudgesStubsByTheWitnessClock(t *testing.T) {
 			want: ResultFail, refuted: true,
 		},
 		{
+			// A witness outage: an idle node's newest record had its head
+			// first stored after the cutoff. A head on the stub's own hash
+			// says when that record was the newest, not that it was new: it
+			// refutes only stubs after it (#2732 review P3-1).
+			name: "a head on the stub's own record, first stored after the cutoff",
+			k:    139, edit: func(*history) func([]Event) []Event { return replaceAt("r-139", stubWithLinks) },
+			mod: func(h *history, in *NodeInput) {
+				for i, w := range in.Heads {
+					if w.HeadHex == h.evs[139].EventHash {
+						in.Heads[i].At = cutoff(*in).Add(10*time.Minute + time.Duration(i%2)*30*time.Second)
+					}
+				}
+			},
+			want: ResultIncomplete,
+		},
+		{
 			name: "a head stored a minute after the cutoff, then a stub",
 			k:    140, edit: func(*history) func([]Event) []Event { return replaceAt("r-140", stubWithLinks) },
 			mod:  func(h *history, in *NodeInput) { lastHeadAt(h, in, 139, cutoff(*in).Add(time.Minute)) },
@@ -244,10 +260,10 @@ func TestRetentionSinceRoundsDown(t *testing.T) {
 func TestRefutedNamesShowsFiveWithWhy(t *testing.T) {
 	var sts []RetentionStub
 	for i := range 7 {
-		sts = append(sts, RetentionStub{EventID: "s", Place: int64(i + 1), Refuted: refutedAnchor})
+		sts = append(sts, RetentionStub{EventID: "s", Place: int64(i + 1), Refuted: refutedLateBefore})
 	}
 	got := refutedNames(sts)
-	if strings.Count(got, refutedAnchor) != 5 || !strings.HasSuffix(got, "; ...") || !strings.HasPrefix(got, "s at place 1 (") {
+	if strings.Count(got, refutedLateBefore) != 5 || !strings.HasSuffix(got, "; ...") || !strings.HasPrefix(got, "s at place 1 (") {
 		t.Fatalf("refutedNames = %q", got)
 	}
 }
@@ -274,5 +290,38 @@ func TestVerifyCountsEveryRefutedStub(t *testing.T) {
 	}
 	if list[0].Place != 211 || list[len(list)-1].Place != 260 {
 		t.Fatalf("listed places %d to %d, want 211 to 260", list[0].Place, list[len(list)-1].Place)
+	}
+}
+
+// TestVerifyAfterAnOldReleasePrune (#2732 review P2-1): a release before
+// v0.8.1 cut every record older than its cutoff, with no anchor bound. A
+// node whose last prune ran on one, with the same retention, lag before the
+// check's cutoff, holds honest stubs after the anchor's record. They are
+// INCOMPLETE, never refuted: no head stored after the cutoff comes before
+// them. The issue's attacks, after such a head, still FAIL (above).
+func TestVerifyAfterAnOldReleasePrune(t *testing.T) {
+	for _, lag := range []time.Duration{time.Hour, 6 * time.Hour, 20 * time.Hour} {
+		t.Run(lag.String(), func(t *testing.T) {
+			h := newHistory(300, 7)
+			in := h.input()
+			in.Retention = stubProofRetention
+			in.Anchor = anchorOf(h)
+			cut := in.Now.Add(-in.Retention).Add(-lag)
+			for k := range h.evs {
+				if !h.evs[k].Time.Before(cut) {
+					break
+				}
+				rewriteBatch(h, k, replaceAt(h.evs[k].EventID, stubWithLinks))
+				h.evs[k] = RedactForRetention(h.evs[k])
+			}
+			rep := verify(t, in)
+			w := strings.Join(rep.Warnings, "\n")
+			if rep.Result != ResultIncomplete || rep.RefutedStubs != 0 {
+				t.Fatalf("lag %s: result %s, %d refuted %+v; warnings %q", lag, rep.Result, rep.RefutedStubs, rep.RefutedStubList, rep.Warnings)
+			}
+			if after := rep.StubsAfterAnchor > 0; after != (lag < 20*time.Hour) || after && !strings.Contains(w, "honest if an older release cut it, or forged if not") {
+				t.Fatalf("lag %s: %d stubs after the anchor; warnings %q", lag, rep.StubsAfterAnchor, rep.Warnings)
+			}
+		})
 	}
 }
