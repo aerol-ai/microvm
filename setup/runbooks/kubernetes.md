@@ -1952,6 +1952,19 @@ runbook: [Handoffs not pinned](secrets-and-audit.md#handoffs-not-pinned-sandboxd
 **Check.** Find the pod as above. Its log line `a moving sandbox's audit
 handoff was not pinned` names each sandbox and the reason.
 
+## SandboxdAuditMoveImportUnwitnessed
+
+**What it means.** A worker pod took in moved sandboxes with their audit
+records, and its witness stored no head on the record right before some
+of them. The moves went on. Once retention cuts the moves' oldest
+records, a verifier reports them as not proven. This alert is the same
+rule as in `setup/prometheus/sandboxd-alerts.yml`, so it keeps that name
+and its runbook:
+[Imports without a witnessed head](secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed).
+
+**Check.** Find the pod as above. Its log line `no witnessed head names
+the record before them` names each sandbox and the reason.
+
 ## SandboxdDataRingRewrapNeeded
 
 **What it means.** A gateway or worker of a remote cell starts its data
@@ -2098,6 +2111,20 @@ and its runbook:
 **Check.** `kubectl -n <namespace> logs <pod> -c agent | grep "identity issuer"`
 on the gateway the alert names: the line names the document. Then find
 the writer in CloudTrail.
+
+## SandboxdIdentityAutoPromoteHeld
+
+**What it means.** A gateway has waited 15 minutes to make its next
+cloud identity key active, because the JWKS in the S3 issuer bucket
+(`cloudIdentity.issuerBucket`) does not list that key yet. The old key
+still signs. This alert is the same rule as in
+`setup/prometheus/sandboxd-alerts.yml`, so it keeps that name and its
+runbook:
+[Identity auto-promote held](secrets-and-audit.md#identity-auto-promote-held).
+
+**Check.** `kubectl -n <namespace> logs <pod> -c agent | grep "identity issuer"`
+on the gateway the alert names: it says why the gateways cannot write the
+bucket.
 
 ## SandboxdTokenRecordRefused
 

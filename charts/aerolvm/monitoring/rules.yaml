@@ -898,6 +898,19 @@ groups:
           summary: "moves left audit handoffs unpinned in the witness"
           description: "{{ $labels.instance }}: a moving sandbox's audit handoff was not pinned in this node's witness in the last 15 minutes (aerolvm_audit_move_handoff_unpinned_total). The moves went on and their records travelled, but once this node is gone, aerolvm audit verify cannot prove they came from it. The log line 'a moving sandbox's audit handoff was not pinned' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#handoffs-not-pinned-sandboxdauditmovehandoffunpinned"
+      - alert: SandboxdAuditMoveImportUnwitnessed
+        expr: |
+          sum by (instance) (increase(aerolvm_audit_move_import_unwitnessed_total[15m])) > 0
+          or
+          count by (instance) (aerolvm_audit_move_import_unwitnessed_total > 0 unless max_over_time(aerolvm_audit_move_import_unwitnessed_total[15m] offset 15m))
+        for: 0m
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "moved audit records were written with no witnessed head before them"
+          description: "{{ $labels.instance }}: a moved sandbox's audit records were written on this node in the last 15 minutes, but its witness stored no head on the record right before them (aerolvm_audit_move_import_unwitnessed_total). The moves went on. Once retention cuts the moves' oldest records, aerolvm audit verify reports them as not proven. The log line 'no witnessed head names the record before them' names each sandbox and why: the witness failed or was slow (see SandboxdAuditWitnessShipFailing), more moves were queued than the move's wait allows, or the audit disk is slow (see SandboxdAuditFsyncSlow)."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed"
 
   # The data ring of a remote cell (BYOC Phase 4a.1). Copies of
   # setup/prometheus/sandboxd-alerts.yml like the group above. Only the
@@ -1046,6 +1059,17 @@ groups:
           summary: "a gateway keeps writing the issuer's documents back to the S3 bucket"
           description: "{{ $labels.instance }} found the issuer's documents in the S3 bucket changed or gone, and wrote them back, more than 3 times in the last hour. A key change explains at most one such write on a gateway. Something else may write the bucket, and whoever writes the JWKS there can make AWS trust their keys for any sandbox's cloud identity. Find the writer in CloudTrail, and check the bucket policy."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-issuer-bucket-heals"
+
+      - alert: SandboxdIdentityAutoPromoteHeld
+        expr: max by (instance) (aerolvm_identity_auto_promote_held) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: key-custody
+        annotations:
+          summary: "a gateway cannot make its new identity key active: the S3 issuer bucket lacks it"
+          description: "{{ $labels.instance }} has waited 15 minutes to make its next cloud identity key active, because the JWKS in the S3 issuer bucket does not list it yet. The old key, which a ring promote or a restored Secret meant to replace, still signs. Find why the gateways cannot write the bucket."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#identity-auto-promote-held"
 
       - alert: SandboxdTokenRecordRefused
         expr: |

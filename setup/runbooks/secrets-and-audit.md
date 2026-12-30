@@ -89,6 +89,7 @@ only `ca.crt`, `node.crt`, and `node.key`.
 | `SandboxdAuditWitnessShipFailing` | Heads have not reached the witness for 15 minutes (`aerolvm_secret_audit_witness_healthy` is 0 and failures keep rising) | Fix the path to S3, the node role's witness grants or the bucket policy (the log names the error). Do not restart the node until the witness answers: boot validation needs it |
 | `SandboxdAuditFsyncSlow` | Over 1% of the audit fsyncs took more than 100 ms for 10 minutes: every durable audit write, and every move's handoff pin, waits on a slow disk | Check the disk under the audit folder: [slow audit disk](#slow-audit-disk-sandboxdauditfsyncslow) |
 | `SandboxdAuditMoveHandoffUnpinned` | Moves went on without their handoff pinned in the witness: once the node is gone, verify cannot prove those records came from it | Read the log line's reason: [handoffs not pinned](#handoffs-not-pinned-sandboxdauditmovehandoffunpinned) |
+| `SandboxdAuditMoveImportUnwitnessed` | Moved records were written with no witnessed head on the record before them: once retention cuts the moves' oldest records, verify reports them as not proven | Read the log line's reason: [imports without a witnessed head](#imports-without-a-witnessed-head-sandboxdauditmoveimportunwitnessed) |
 | `SandboxdAuditWitnessForeignHead` | This node's witness key holds a head this node did not ship (`aerolvm_secret_audit_witness_foreign_head_total` rose) | Check for a duplicate `SB_NODE_ID`, then treat it as a security incident: [foreign head](#foreign-head-sandboxdauditwitnessforeignhead) |
 | `SandboxdClusterCertExpiring` | Node (<14 days) or CA (<30 days) certificate approaches expiry | Sign a fresh node pair and atomically replace `node.crt`/`node.key`; prefer ≤90-day leaf certs |
 | `SandboxdClusterCAKeyOnTooFewServers` | Fewer than two servers hold the cluster CA key, so losing one machine stops every join and certificate renewal | `sudo sandboxd adopt` on each server without it: [cluster CA key on too few servers](#cluster-ca-key-on-too-few-servers) |
@@ -839,16 +840,6 @@ not pinned in the witness`, with the sandbox, the target and `err`:
 | `context deadline exceeded`, or an S3 error | The witness did not answer within 2.5 s, or refused | The path to S3, the node role's grants |
 | `boot validation has not passed` | The node started, and its witness check has not passed yet | [Boot refusals](#boot-refusals) if it does not pass |
 
-**The new node's head.** After it writes a moved sandbox's records, the
-new node ships a head on its record right before them, under the same
-lock and with the same waits. If that fails, the move goes on, and
-`aerolvm_audit_move_import_unwitnessed_total` counts it. The log line
-`a moved sandbox's audit records were written, but no witnessed head
-names the record before them` gives `err`, from the same table. Once
-retention cuts the move's oldest records, verify reports them as not
-proven. It has no alert of its own: a failed witness fires
-`SandboxdAuditWitnessShipFailing`.
-
 A gVisor move waits for the lock at most 10 s. A pin makes three witness
 calls, so at about 100 ms a call, about 30 pins fit in that wait. A drain
 of more gVisor sandboxes than that can leave some unpinned even when the
@@ -858,6 +849,31 @@ disk and the witness are healthy.
 outage of more than 15 minutes pages again for the same moves. Prometheus
 was down, or it could not scrape the node. Before you treat it as new,
 check the log for a new line.
+
+### Imports without a witnessed head (`SandboxdAuditMoveImportUnwitnessed`)
+
+After it writes a moved sandbox's records, the new node ships a head on
+its record right before them. It does this under the same lock, and with
+the same waits, as the old node's pin above. If that fails, the move goes
+on, and `aerolvm_audit_move_import_unwitnessed_total` counts it. Once
+retention cuts the move's oldest records, verify reports them as not
+proven.
+
+The alert fires when that count rose in the last 15 minutes. A failed
+witness also fires `SandboxdAuditWitnessShipFailing`, after 15 minutes.
+But moves that waited too long for each other fail the head with no
+failed ship, so only this alert shows them.
+
+**Find the reason.** Each one logs `a moved sandbox's audit records were
+written, but no witnessed head names the record before them`, with the
+sandbox, the old node and `err`. The `err` values and what to do are in
+the table under [handoffs not pinned](#handoffs-not-pinned-sandboxdauditmovehandoffunpinned).
+The same waits apply: a gVisor move waits for the lock at most 10 s, any
+other move 30 s.
+
+**A page again after an outage.** As for unpinned handoffs: an outage of
+more than 15 minutes pages again for the same moves. Check the log for a
+new line before you treat it as new.
 
 ## Audit read index and on-demand verification
 
@@ -2408,6 +2424,32 @@ bucket gets only a few writes a day.
    cannot explain as a security incident: check CloudTrail for
    `AssumeRoleWithWebIdentity` calls on the sandboxes' roles while the
    bucket held another JWKS.
+
+### Identity auto-promote held
+
+`SandboxdIdentityAutoPromoteHeld`: a signer gateway of a remote cell has
+waited 15 minutes to make its next cloud identity key active, because
+the JWKS in the S3 issuer bucket does not list that key yet. The
+gateways make a next key active on their own after a ring promote or a
+restored Secret, once the key's lead (15 minutes by default) has passed:
+the old key may be one the earlier ring key could open. AWS STS reads
+the keys only in the bucket, so a key that signed before the bucket
+held it would fail every token. So the gateway waits, and the old key
+signs on. Sandboxes keep working, but the old key is not replaced yet.
+
+The gateway's log says `identity: the next key's promote waits until the
+issuer bucket's JWKS lists it`, with the key id, once when the wait
+starts, and `no longer waits` once when it ends.
+
+1. Find why the gateways cannot write the bucket. Their log says
+   `identity issuer: could not write the issuer's documents to the bucket`
+   with S3's answer. The usual causes are the writer role (its trust or
+   its policy), the bucket policy, or S3 Block Public Access.
+2. Fix it. The gateways write the JWKS within 30 seconds, and the next
+   pass makes the key active. The alert clears then.
+3. If the old key must stop signing at once, and the bucket cannot be
+   written soon, treat it as a key leak: see
+   [Turning access off](https://microvm.aerol.ai/sandbox-cloud-identity/#turning-access-off).
 
 ### Token record refused
 

@@ -34,8 +34,8 @@ import (
 // CNAME points at the login it holds, whatever the cell says, and it never
 // drops a held login the CNAME may point at. The switch is one-way, so it
 // waits for nextLoginConfirmations OK answers in a row, each from its own
-// lookup: one answer from a resolver part-way through a change, or one
-// that was spoofed, moves nothing. Any holder of the enrollment
+// lookup: one answer from a resolver part-way through a change, or any
+// other one-off answer, moves nothing. Any holder of the enrollment
 // credential may ack, so a leaked one can ack "switched" before this
 // operator read the login. The cell then goes on serving it for
 // edgedns.NextLoginGrace, and this operator stores it and switches as
@@ -301,16 +301,21 @@ func (r *ClusterReconciler) holdNextLogin(ctx context.Context, c *v1.AerolCluste
 	return ""
 }
 
-// writeRefused says why a write of a login Secret failed, by the API
-// server's reason code only. The error's message is never put in an event:
-// an admission webhook's answer may quote the object it refused, and this
-// one holds a password.
+// writeRefused says why a write of a login Secret failed, by its reason
+// code only.
 func writeRefused(err error) string {
-	reason := apierrors.ReasonForError(err)
-	if reason == metav1.StatusReasonUnknown {
-		reason = "Unknown"
+	return fmt.Sprintf("the write failed (reason %s)", reasonCode(err))
+}
+
+// reasonCode is the API server's reason code for err, or "Unknown" for an
+// error with no API status (a connection that broke). The error's message
+// is never put in an event or a log line: an admission webhook's answer
+// may quote the object it refused, and a login Secret holds a password.
+func reasonCode(err error) string {
+	if reason := apierrors.ReasonForError(err); reason != metav1.StatusReasonUnknown {
+		return string(reason)
 	}
-	return fmt.Sprintf("the write failed (reason %s)", reason)
+	return "Unknown"
 }
 
 // switchACMEDNSLogin writes l into the login Secret, which syncEdgeACMEDNS
@@ -332,8 +337,8 @@ func (r *ClusterReconciler) switchACMEDNSLogin(ctx context.Context, c *v1.AerolC
 
 // deleteHeldNextLogin deletes the operator's own Secret, a copy of the
 // password, once it is not needed. A failure is tried again next pass. Its
-// log line names the reason code only, as writeRefused does: a webhook on
-// a delete is sent the Secret, and its answer may quote it.
+// log line names the reason code only (reasonCode): a webhook on a delete
+// is sent the Secret, and its answer may quote it.
 func (r *ClusterReconciler) deleteHeldNextLogin(ctx context.Context, c *v1.AerolCluster) {
 	var s corev1.Secret
 	err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: NextACMEDNSLoginSecret(c.Name)}, &s)
@@ -341,7 +346,7 @@ func (r *ClusterReconciler) deleteHeldNextLogin(ctx context.Context, c *v1.Aerol
 		return
 	}
 	if err := r.Delete(ctx, &s); err != nil && !apierrors.IsNotFound(err) {
-		log.FromContext(ctx).Info("cannot delete the held acme-dns login; trying again next pass", "secret", s.Name, "reason", string(apierrors.ReasonForError(err)))
+		log.FromContext(ctx).Info("cannot delete the held acme-dns login; trying again next pass", "secret", s.Name, "reason", reasonCode(err))
 	}
 }
 

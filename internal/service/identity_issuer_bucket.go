@@ -79,7 +79,8 @@ func noteIssuerBucketSeenLocked(b *issuerBucketState) {
 }
 
 // identityPromoteCheck is the signer's CheckIdentityPromote: whether kid,
-// the next key, may become active. With no issuer bucket the cloud reads
+// the next key, may become active, by the customer's rotation or by the
+// gateways' own promote after a ring promote or a restored Secret. With no issuer bucket the cloud reads
 // the JWKS the gateways serve, which lists a next key from the moment it
 // is in the Secret. With one, AWS STS reads the keys only in the bucket,
 // so a next key may sign only once this gateway has seen it in the

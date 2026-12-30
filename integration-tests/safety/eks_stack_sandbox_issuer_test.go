@@ -1,6 +1,7 @@
 package safety
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -433,6 +434,10 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 			// None.
 		default:
 			ev.ResponseURL = c.url
+			if c.status == "" {
+				// Presigned, as CloudFormation's are: the log must not show it.
+				ev.ResponseURL += "?X-Amz-Signature=presigned"
+			}
 		}
 		runEnv := maps.Clone(env)
 		maps.Copy(runEnv, c.env)
@@ -444,6 +449,7 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 		Slept   float64           `json:"slept"`
 		Puts    []put             `json:"puts"`
 		Objects map[string]string `json:"objects"`
+		Printed string            `json:"printed"`
 	}
 	runLambda(t, stack, "IssuerSeedFunction", "seed", runs, &got)
 	if len(got) != len(cases) {
@@ -456,6 +462,23 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 			t.Errorf("%s: answered %v, want no answer", c.name, g.Sent)
 		case c.status != "" && (len(g.Sent) != 1 || g.Sent[0][0] != c.status || !strings.Contains(g.Sent[0][1], c.reason)):
 			t.Errorf("%s: answered %v, want %s with %q", c.name, g.Sent, c.status, c.reason)
+		}
+		// A refusal logs the host alone: never the presigned rest, which
+		// lets whoever reads it answer for the stack.
+		host, _ := json.Marshal(urlsplitHost(c.url))
+		refused := "refused: the ResponseURL's host is not CloudFormation's response address in this region: " + string(host) + "\n"
+		switch {
+		case c.status == "" && !strings.Contains(g.Printed, refused):
+			t.Errorf("%s: logged %q, want the line %q", c.name, g.Printed, refused)
+		case c.status == "" && (strings.Contains(g.Printed, "/a") || strings.Contains(g.Printed, "someone@")):
+			t.Errorf("%s: logged more of the address than its host: %q", c.name, g.Printed)
+		case c.status != "" && strings.Contains(g.Printed, "refused"):
+			t.Errorf("%s: logged a refusal: %q", c.name, g.Printed)
+		}
+		// Every run's address is presigned: no run, answered or not, logs
+		// its signature.
+		if strings.Contains(g.Printed, "X-Amz-Signature") {
+			t.Errorf("%s: logged the presigned address: %q", c.name, g.Printed)
 		}
 		if !slices.Equal(g.Clients, c.clients) {
 			t.Errorf("%s: used AWS clients %v, want %v", c.name, g.Clients, c.clients)
@@ -487,6 +510,27 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 			t.Errorf("%s: slept %v s, want %v", c.name, g.Slept, c.slept)
 		}
 	}
+}
+
+// urlsplitHost is the host Python's urllib.parse.urlsplit reads from url,
+// or nil with none: tabs and line breaks dropped, no user, no port, in
+// lower case.
+func urlsplitHost(url string) any {
+	url = strings.NewReplacer("\t", "", "\r", "", "\n", "").Replace(url)
+	_, rest, ok := strings.Cut(url, "://")
+	if !ok {
+		return nil
+	}
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	if i := strings.LastIndex(rest, "@"); i >= 0 {
+		rest = rest[i+1:]
+	}
+	if i := strings.LastIndex(rest, ":"); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.ToLower(rest)
 }
 
 // issuerInstallerEnv is a managed stack's Install properties with the

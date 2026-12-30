@@ -405,6 +405,9 @@ func TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader(t *testing.T) {
 		marked   []int64 // places Unchecked
 		clean    []int64 // places not Unchecked
 		warn     string
+		// anchorAt: the retention anchor names own-1, stored then, in its
+		// own day.
+		anchorAt time.Time
 	}{
 		{name: "an honest move, pinned", pins: pinned(), clean: []int64{1, 2, 3, 4, 5}},
 		{name: "an honest move, not pinned", pins: &fakePins{}, unproven: []int64{5}, marked: []int64{3, 4}, clean: []int64{1, 2, 5}},
@@ -424,6 +427,15 @@ func TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader(t *testing.T) {
 		{name: "the head before the header came a day after the pin", pins: pinnedAt(headX.Add(-24 * time.Hour)), clean: []int64{1, 2, 3, 4, 5}},
 		{name: "the head before the header came a day and a minute after the pin", pins: pinnedAt(headX.Add(-24*time.Hour - time.Minute)),
 			unproven: []int64{5}, marked: []int64{3, 4}, clean: []int64{1, 2}},
+		// Only the retention anchor names own-1: its time counts as the
+		// head's (#2705 review P3-3, plant V4), within a day of the pin or
+		// not. The anchor is no head of the walk, so it ends no stretch:
+		// when the pin does not vouch, own-0 and own-1 are marked too, as
+		// with no head.
+		{name: "only the anchor names the record before the header", shape: shape{noX: true}, pins: pinned(), anchorAt: headX,
+			clean: []int64{1, 2, 3, 4, 5}},
+		{name: "only the anchor names it, a day and a minute after the pin", shape: shape{noX: true}, pins: pinnedAt(headX.Add(-24*time.Hour - time.Minute)), anchorAt: headX,
+			unproven: []int64{5}, marked: []int64{1, 2, 3, 4}},
 		// Whoever writes the export puts forged records, then a copy of a
 		// pinned move's header and handoff, in front of its first stub.
 		{name: "forged records and a copied header and handoff in front", shape: shape{forged: true}, pins: pinned(),
@@ -448,8 +460,12 @@ func TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader(t *testing.T) {
 				maxUncheckedRanges = tc.cap
 			}
 			chain, heads := build(tc.shape)
+			var anchor *RetentionAnchor
+			if !tc.anchorAt.IsZero() {
+				anchor = &RetentionAnchor{Head: WitnessedHead{HeadHex: chain[1].EventHash, At: tc.anchorAt, Ref: "anchor"}, Day: tc.anchorAt.UTC().Truncate(24 * time.Hour)}
+			}
 			rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: start.Add(-24 * time.Hour), Now: now, MaxLag: time.Hour,
-				Local: bytes.NewReader(ndjson(chain)), Heads: heads, Pins: tc.pins, Retention: 30 * 24 * time.Hour})
+				Local: bytes.NewReader(ndjson(chain)), Heads: heads, Pins: tc.pins, Retention: 30 * 24 * time.Hour, Anchor: anchor})
 			if err != nil {
 				t.Fatal(err)
 			}
