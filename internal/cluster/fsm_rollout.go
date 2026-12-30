@@ -426,6 +426,7 @@ func (f *placementFSM) applySetActiveVersionLocked(cmd command) (any, error) {
 	next := ActiveVersion{FV: in.FV, Release: strings.TrimSpace(in.Release), SetUnixNano: cmd.StampUnixNano, FromFV: curFV}
 	f.activeVersion = &next
 	f.publishActiveLocked()
+	f.storageCoverIndexRaisedLocked(curFV, next.FV)
 	return activeVersionApplyResult{Active: next, Changed: true}, nil
 }
 
@@ -563,6 +564,7 @@ func (f *placementFSM) applyRolloutCommandLocked(cmd command) (any, error) {
 					a.Scoped = false
 					f.activeVersion = &a
 					f.publishActiveLocked()
+					f.storageCoverIndexRaisedLocked(curFV, a.FV)
 				}
 			}
 			if next.Scope != upgradewire.ScopeAll && f.activeVersion != nil {

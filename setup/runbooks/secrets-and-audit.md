@@ -1835,7 +1835,10 @@ ciphertext.
 under `obligations` with `"no_job": true`. It shows the count, the owners
 that owe it, and which of them are stale. The gauge
 `aerolvm_storage_obligations_owed_no_job{key="<node id>"}` holds the
-same count. Every server holds the same value.
+same count. Every server holds the same value. An entry with
+`"pending_deletes": 0` and `"orphaned_copies"` lists only copies of
+deleted owners: see "Orphaned copies" below. This warning does not
+count those.
 
 **Why it happens.**
 
@@ -1856,18 +1859,24 @@ same count. Every server holds the same value.
    deliver, the entry and the alert go away by themselves.
 3. If the node is gone for good, treat its disk like any deleted node's:
    make sure it is wiped, then attest it. An attestation covers the
-   reports received before its time, so the entry goes, a dead owner's
-   too. A debt an owner reports after the attestation shows again.
-   Two reports from a dead owner stay listed after the attestation, and
-   the alert keeps firing:
-   - For an ID a new machine took after its delete, the attestation's
-     time is the delete's (step 4). A report received between the delete
-     and the attestation stays.
-   - A report received a moment before the attestation stays if the
-     clock of the server you attested on is behind the leader's.
+   reports received before it in the cluster's log, so the entry goes, a
+   dead owner's too. A debt an owner reports after the attestation shows
+   again. For an ID a new machine took after its delete, the attestation
+   covers only the reports received before the new machine joined: a
+   later report may count the new machine's copies.
+
+   That rule needs cluster version 56. An attestation taken before every
+   server ran version 56 keeps the old rule, which compares times from
+   two clocks. Under the old rule, two reports from a dead owner stay
+   listed after the attestation, and the alert keeps firing:
+   - For an ID a new machine took after its delete, a report received
+     between the delete and the attestation.
+   - A report received a moment before the attestation, if the clock of
+     the server you attested on is behind the leader's.
 
    A live owner's next report clears either one. For a dead owner,
-   silence the alert for that node only, as in step 5.
+   attest the node again once the cluster is on version 56, or silence
+   the alert for that node only, as in step 5.
 4. If a new machine now uses the node's ID, the debt may be the old
    machine's. Wipe the old disk, then attest the ID once, as in "A
    deleted node ID that a new machine reuses", step 2. The cluster sets
@@ -1879,10 +1888,48 @@ same count. Every server holds the same value.
    cluster: owners would drop their deletes for copies the new machine
    holds.
 5. If the only owner listed is stale and gone for good, and the node it
-   owes is alive, the entry stays. No command drops an owner's last
-   report yet (#2702), and a live node cannot be attested. The live
+   owes is alive, delete that owner (`aerolvm delete node <owner>`).
+   From cluster version 56, the delete takes the owner's last report out
+   of this list, and its counts show as orphaned copies instead, with no
+   alert (see "Orphaned copies" below). Before version 56 the entry
+   stays: silence the alert for that node only. Either way, the live
    node's own retirement scan still removes copies whose sandbox is
-   gone. Silence the alert for that node only.
+   gone.
+
+### Orphaned copies
+
+From cluster version 56, a delete of a node that owns sandboxes takes
+its last report out of the owners' reports. That node never reports
+again, so its counts would never go down. The cluster keeps the report
+as the record of those copies. `GET /v1/cluster/storage-retirements`
+lists each node the report names, with `"orphaned_copies"` (the count)
+and `"orphaned_owners"` (the deleted owners it comes from). The gauge
+`aerolvm_storage_orphaned_copies{key="<node id>"}` holds the same count.
+No alert fires on it, and `SandboxdStorageOwedNoJob` does not count it.
+
+**The count is an upper bound.** It is the count recorded when the owner
+was deleted, and it does not go down. A live node removes such a copy
+itself once the owner's sandbox is gone or recreated: its retirement
+scan runs every 10 minutes (`prepareSecretRefanoutRecord` in
+`internal/service/seal_distribute.go`). A live node still keeps a copy
+when:
+
+- the sandbox's placement is unbound or from an older release (no seal
+  generation, or no recipients);
+- the placement's secret reference differs from the copy's;
+- the sandbox is under a cell hold (the cell has not decided it yet);
+- a scan could not read the placements (it tries again in 10 minutes).
+
+**It matters for a node that is down or gone.** No owner is left to send
+it the deletes. Its storage job ends it: a drain or a delete of the node
+opens the job, also when orphaned copies are its only debts. Wipe the
+disk, then attest it. An attestation covers the orphaned copies as it
+covers the owners' reports, so the count goes.
+
+For a live node, an attestation is still the only thing that clears the
+count, and an attestation says the disk was destroyed. So either keep
+the count as a record (it raises no alert), or drain the node, wipe its
+disk, attest it, and join it again.
 
 ## Provider canary failure
 

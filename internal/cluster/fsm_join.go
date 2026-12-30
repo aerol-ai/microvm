@@ -224,6 +224,13 @@ type RevokedKey struct {
 	RevokedUnixNano      int64  `json:"revoked_unix_nano"`
 	ExpiresUnixNano      int64  `json:"expires_unix_nano"`
 	IssuedBeforeUnixNano int64  `json:"issued_before_unix_nano,omitempty"`
+	// RevokedIndex is the log index of the entry that wrote a by-identity
+	// tombstone, the fresh join that reused the ID, from
+	// storageCoverIndexFSMOpsVersion on (0 before, and on key tombstones).
+	// An attestation of the ID covers no report received after it
+	// (attestationCoverIndexLocked): such a report can count the new
+	// machine's copies.
+	RevokedIndex uint64 `json:"revoked_index,omitempty"`
 }
 
 // nodeCertsTombstoneKey is the table key of a by-identity tombstone. A key
@@ -462,7 +469,7 @@ func (f *placementFSM) applyAdmitNodeLocked(cmd command, index uint64) (any, err
 	case !tok.Reusable && len(tok.UsedBy) > 0:
 		return nil, ErrJoinTokenUsed
 	}
-	res, err := f.admitKeyLocked(nodeID, in, stamp, tok.ID)
+	res, err := f.admitKeyLocked(nodeID, in, stamp, tok.ID, index)
 	if err != nil {
 		return nil, err
 	}
@@ -518,7 +525,7 @@ func (f *placementFSM) applyAdmitNodeByCertLocked(cmd command, index uint64) (an
 		}
 		return JoinAdmitResult{Node: cur, Replay: true}, nil
 	}
-	res, err := f.admitKeyLocked(nodeID, in, stamp, "")
+	res, err := f.admitKeyLocked(nodeID, in, stamp, "", index)
 	if err != nil {
 		return nil, err
 	}
@@ -529,7 +536,7 @@ func (f *placementFSM) applyAdmitNodeByCertLocked(cmd command, index uint64) (an
 // admitKeyLocked is what both admits share once their own checks pass: the
 // key is neither revoked nor another node's, the ID holds no other key, and
 // a deny record for the ID gives way to the fresh admit (J7).
-func (f *placementFSM) admitKeyLocked(nodeID string, in *JoinAdmitCommand, stamp int64, tokenID string) (JoinAdmitResult, error) {
+func (f *placementFSM) admitKeyLocked(nodeID string, in *JoinAdmitCommand, stamp int64, tokenID string, index uint64) (JoinAdmitResult, error) {
 	if _, revoked := f.revokedKeys[in.KeyHash]; revoked {
 		return JoinAdmitResult{}, ErrJoinKeyRevoked
 	}
@@ -556,7 +563,7 @@ func (f *placementFSM) admitKeyLocked(nodeID string, in *JoinAdmitCommand, stamp
 		// node deleted before it was ever admitted had no key to
 		// tombstone, and workers check only tombstones.
 		delete(f.deniedNodes, nodeID)
-		f.tombstoneNodeCertsLocked(nodeID, deny.DeniedUnixNano, deny.expiresAt())
+		f.tombstoneNodeCertsLocked(nodeID, deny.DeniedUnixNano, deny.expiresAt(), index)
 		// The delete's cordon goes with its deny, so the new machine gets
 		// sandboxes (#2658, fsm_apply_fixes.go).
 		f.clearDrainMarkOfGoneNodeLocked(nodeID)
@@ -694,13 +701,17 @@ func certsGoneAt(notAfter, stamp int64) int64 {
 // cert for nodeID issued before the delete at stamp stays refused until
 // expires. A later delete and re-join of the same ID replaces it with a
 // later cutoff, which covers more.
-func (f *placementFSM) tombstoneNodeCertsLocked(nodeID string, stamp, expires int64) {
+func (f *placementFSM) tombstoneNodeCertsLocked(nodeID string, stamp, expires int64, index uint64) {
 	f.joinStateInitLocked()
 	key := nodeCertsTombstoneKey(nodeID)
-	f.revokedKeys[key] = RevokedKey{
+	rec := RevokedKey{
 		KeyHash: key, NodeID: nodeID, RevokedUnixNano: stamp, ExpiresUnixNano: expires,
 		IssuedBeforeUnixNano: stamp - int64(nodeCertBackdate) - int64(nodeCertCutoffSkew),
 	}
+	if f.storageCoverIndexOn() {
+		rec.RevokedIndex = index
+	}
+	f.revokedKeys[key] = rec
 	f.publishPeerTrustLocked()
 }
 

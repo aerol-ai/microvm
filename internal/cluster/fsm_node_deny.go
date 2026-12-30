@@ -106,6 +106,11 @@ func (f *placementFSM) applyDenyNodeLocked(cmd command, index uint64) (any, erro
 	// waits only once every server runs deleteProofAwaitFSMOpsVersion, so
 	// an older build never holds one this changes.
 	f.releaseAwaitsOfNodeLocked(id)
+	// A deleted owner never reports again, so its last report leaves the
+	// live ones for the orphaned reports, from storageCoverIndexFSMOpsVersion
+	// on (storage_cover_index.go). An older build keeps it live, and below
+	// that version so does this one.
+	f.orphanReportOfDeletedOwnerLocked(id, rec)
 	return nodeDenyApplyResult{Record: rec, Changed: true}, nil
 }
 
