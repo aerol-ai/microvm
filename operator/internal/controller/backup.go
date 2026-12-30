@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/pkg/backupwire"
 )
 
 // The cell's backup schedule (gap row R5, spec.backup). A CronJob in the
@@ -142,6 +143,11 @@ func (r *ClusterReconciler) syncBackup(ctx context.Context, c *v1.AerolCluster) 
 		forgetBackup(types.NamespacedName{Namespace: c.Namespace, Name: c.Name})
 		c.Status.Backup = nil
 		meta.RemoveStatusCondition(&c.Status.Conditions, CondBackup)
+		// A ConfigMap left from recipients the spec had is written empty:
+		// the servers back up plain again, as the spec now says.
+		if _, err := r.syncBackupRecipients(ctx, c); err != nil {
+			return err
+		}
 		return r.deleteBackupCronJob(ctx, &have, ours)
 	}
 	if found && !ours {
@@ -151,6 +157,12 @@ func (r *ClusterReconciler) syncBackup(ctx context.Context, c *v1.AerolCluster) 
 		return nil
 	}
 	why := backupHeld(c)
+	if why == "" {
+		var err error
+		if why, err = r.syncBackupRecipients(ctx, c); err != nil {
+			return err
+		}
+	}
 	var want *batchv1.CronJob
 	if why == "" {
 		var err error
@@ -255,6 +267,11 @@ func (r *ClusterReconciler) backupCronJob(ctx context.Context, c *v1.AerolCluste
 		"--kms-key-id", b.KMSKeyID,
 		"--timeout", backupPushTimeout.String(),
 		"--result", corev1.TerminationMessagePathDefault,
+	}
+	if rs := wireRecipients(b); len(rs) > 0 {
+		// From the spec, never from the ConfigMap the servers read: a
+		// changed or stale file makes a backup the job refuses (#2667).
+		args = append(args, "--require-format", backupwire.FormatEncrypted, "--expect-recipients", backupwire.DescribeRecipients(rs))
 	}
 	spec := corev1.PodSpec{
 		RestartPolicy:      corev1.RestartPolicyNever,
@@ -581,4 +598,5 @@ func forgetBackup(name types.NamespacedName) {
 	backupLastSuccess.DeleteLabelValues(name.Namespace, name.Name)
 	backupLastRunFailed.DeleteLabelValues(name.Namespace, name.Name)
 	backupNotSupported.DeleteLabelValues(name.Namespace, name.Name)
+	forgetBackupRecipients(name)
 }

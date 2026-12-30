@@ -1877,13 +1877,39 @@ every record made since the newest backup.
   `aerolvm_operator_backup_not_supported` metric is 1 meanwhile, and
   AerolVMBackupFailing stays quiet.
 - **`Held`.** The operator makes no CronJob. A remote cell gets none:
-  back up its servers in their own cell.
+  back up its servers in their own cell. Recipients the servers would
+  refuse (`spec.backup.recipients`), or a `<cluster>-backup-recipients`
+  ConfigMap that is not the cell's, hold it too; the message says which.
 - **`NameTaken`.** Another CronJob named `<cluster>-backup` exists in the
   namespace. Rename or delete it.
 - **`NoRunYet`, or `Stored` with an old time.** The CronJob does not
   start runs. Check `spec.backup.suspend` and
   `kubectl -n <namespace> get cronjob <cluster>-backup`. A run that cannot
   start within 5 minutes of its time is skipped.
+
+## AerolVMBackupCustomerKeyMissing
+
+*Cells with encrypted backups (`spec.backup.recipients`).*
+
+**What it means.** For an hour, the cell's backups have been encrypted
+only for the operator's AWS KMS key: `spec.backup.recipients` names no age
+key. Backups are still encrypted, never plain, but the customer cannot open
+them without the operator.
+
+**Check.** The `BackupCustomerKey` condition, and the recipients:
+`kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.spec.backup.recipients}'`.
+
+**Fix.** Add the customer's post-quantum age public key (`age1pq1...`,
+from `age-keygen` 1.4 or later) as a recipient, next to the KMS key. The
+operator writes it to the `<cluster>-backup-recipients` ConfigMap, and the
+servers use it at their next backup, within about a minute. Old backups
+keep the keys they were made with.
+
+**Also.** A Warning event `BackupRecipientsRewritten` and the counter
+`aerolvm_operator_backup_recipients_rewrites_total` mean someone edited that
+ConfigMap: the operator wrote it back from the spec. Find who changed it
+(the API server's audit log). The backup job compares what each server used
+with the spec, so a backup encrypted for the edited keys is never stored.
 
 ## SandboxdEdgeCertExpiring
 

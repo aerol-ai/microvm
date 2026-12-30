@@ -885,6 +885,19 @@ cluster:
       name: aerolvm-backup
     # Stop new runs; a running one finishes.
     suspend: false
+    # The keys every backup is encrypted for, as the servers write it
+    # (docs: Back up and recover, "Encrypt server backups"). Any one opens
+    # a backup alone. Use the customer's post-quantum age key (age1pq1...)
+    # and the operator's AWS KMS key (awskms:<key ARN>). The operator writes
+    # them to the <cell>-backup-recipients ConfigMap the servers read at
+    # each backup, and the job stores only backups encrypted for exactly
+    # these. Empty keeps backups plain. For example:
+    #   recipients:
+    #     - name: customer
+    #       key: age1pq1...
+    #     - name: operator
+    #       key: awskms:arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab
+    recipients: []
   # BYOC (docs: plans/managed-sandbox-plane.md): the orchestrator (this
   # cell's servers) in one cluster, its gateways and workers in another
   # that reaches it with outbound 443 only. Leave both off for a cell that

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"filippo.io/age"
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 
 	"github.com/aerol-ai/microvm/pkg/backupcrypt"
@@ -34,12 +35,16 @@ func (k *countingKMS) Encrypt(ctx context.Context, in *kms.EncryptInput, o ...fu
 	if k.encErr != nil {
 		return nil, k.encErr
 	}
-	return k.FakeAWSKMSAPI.Encrypt(ctx, in, o...)
+	asked := *in
+	asked.KeyId = aws.String(testBackupKeyID)
+	return k.FakeAWSKMSAPI.Encrypt(ctx, &asked, o...)
 }
 
 func (k *countingKMS) Decrypt(ctx context.Context, in *kms.DecryptInput, o ...func(*kms.Options)) (*kms.DecryptOutput, error) {
 	k.decrypts.Add(1)
-	return k.FakeAWSKMSAPI.Decrypt(ctx, in, o...)
+	asked := *in
+	asked.KeyId = aws.String(testBackupKeyID)
+	return k.FakeAWSKMSAPI.Decrypt(ctx, &asked, o...)
 }
 
 // backupKeys are the plan's two recipients (#2667): the customer's
@@ -58,7 +63,8 @@ func newBackupKeys(t *testing.T) backupKeys {
 		t.Fatal(err)
 	}
 	k := &countingKMS{FakeAWSKMSAPI: secrets.NewFakeAWSKMSAPI()}
-	arn := k.AddKey(testBackupKeyID)
+	k.AddKey(testBackupKeyID) // the offline KMS's own ARN for it; the cell names it as an operator does
+	arn := "arn:aws:kms:eu-west-1:111122223333:key/" + testBackupKeyID
 	t.Cleanup(backupcrypt.SetKMSForTest(k))
 	rs, err := backupcrypt.ParseRecipients("customer=" + cust.Recipient().String() + ",operator=awskms:" + arn)
 	if err != nil {

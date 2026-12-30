@@ -878,6 +878,13 @@ type Config struct {
 	// None keeps backups plain. SB_BACKUP_RECIPIENTS, name=key pairs
 	// (pkg/backupcrypt ParseRecipients).
 	BackupRecipients []backupcrypt.Recipient
+	// BackupRecipientsFile is where the recipients are read from at each
+	// backup instead: the same name=key line, written by the Kubernetes
+	// operator from the AerolCluster's spec.backup.recipients into a
+	// ConfigMap the server mounts, so a change reaches a running server
+	// with no restart. A missing or empty file is no recipient. One source
+	// only: setting both stops the server. SB_BACKUP_RECIPIENTS_FILE.
+	BackupRecipientsFile string
 	// CredentialKeyWrappedSource is the operator's copy of a remote node's
 	// wrapped data ring on Kubernetes (its Secret, mounted read-only), with
 	// the wrapping before the last rewrap next to it as <path>.prev. When
@@ -4295,6 +4302,15 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, fmt.Errorf("SB_BACKUP_RECIPIENTS: %w", err)
 	}
 	cfg.BackupRecipients = backupRecipients
+	cfg.BackupRecipientsFile = strings.TrimSpace(getEnv("SB_BACKUP_RECIPIENTS_FILE", ""))
+	switch {
+	case cfg.BackupRecipientsFile != "" && len(backupRecipients) > 0:
+		// Two sources would leave which keys a backup is for to the
+		// order they are read in.
+		return Config{}, errors.New("SB_BACKUP_RECIPIENTS and SB_BACKUP_RECIPIENTS_FILE are both set: set one (the env on a machine, the file on Kubernetes)")
+	case cfg.BackupRecipientsFile != "" && !filepath.IsAbs(cfg.BackupRecipientsFile):
+		return Config{}, fmt.Errorf("SB_BACKUP_RECIPIENTS_FILE must be an absolute path (got %q)", cfg.BackupRecipientsFile)
+	}
 	if cfg.SecretAuditRetentionDays < 0 {
 		return Config{}, errors.New("SB_SECRET_AUDIT_RETENTION_DAYS must be >= 0")
 	}

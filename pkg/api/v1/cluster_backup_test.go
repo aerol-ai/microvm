@@ -435,7 +435,8 @@ func TestClusterNodeBackupSendsTheFormat(t *testing.T) {
 			if hd.Get(backupwire.HeaderSHA256) != hex.EncodeToString(sum[:]) {
 				t.Fatal("the SHA-256 is not of the bytes sent")
 			}
-			if recs := backupLogs(logs); len(recs) != 2 || recs[0]["format"] != tc.format {
+			// The fingerprints, on every backup: what it was encrypted for.
+			if recs := backupLogs(logs); len(recs) != 2 || recs[0]["format"] != tc.format || recs[0]["recipients"] != tc.recipHeader {
 				t.Fatalf("log records %v", recs)
 			}
 			var ids []age.Identity

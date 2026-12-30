@@ -136,7 +136,11 @@ func (s *Service) writeOnlineBackup(ctx context.Context, run cluster.BackupRun) 
 		Name:   fmt.Sprintf("sandboxd-%s-%s.tar.gz", s.cfg.NodeID, start.UTC().Format("20060102T150405Z")),
 		Format: backupcrypt.FormatPlain,
 	}
-	if rs := s.cfg.BackupRecipients; len(rs) > 0 {
+	rs, err := s.backupRecipients()
+	if err != nil {
+		return nil, err
+	}
+	if len(rs) > 0 {
 		// Encrypted as nodeops writes it: the file in the folder is never
 		// the plain archive, and neither is what the route sends.
 		b.Name += ".age"
@@ -152,7 +156,7 @@ func (s *Service) writeOnlineBackup(ctx context.Context, run cluster.BackupRun) 
 		StateDB:    s.cfg.DBPath,
 		RaftDir:    s.cfg.RaftDataDir,
 		Version:    version.Version,
-		Recipients: s.cfg.BackupRecipients,
+		Recipients: rs,
 		RaftSnapshot: func(ctx context.Context, dir string) (nodeops.RaftSnapshotInfo, error) {
 			r, err := run.BackupRaft(ctx, dir)
 			return nodeops.RaftSnapshotInfo{Index: r.SnapshotIndex, Term: r.SnapshotTerm, RecoveryMissing: r.RecoveryMissing, Summary: r.Summary}, err
@@ -177,4 +181,41 @@ func (s *Service) writeOnlineBackup(ctx context.Context, run cluster.BackupRun) 
 	b.file, b.Bytes, b.SHA256 = f, n, hex.EncodeToString(h.Sum(nil))
 	b.Raft, b.Took = res.Raft, time.Since(start)
 	return b, nil
+}
+
+// maxRecipientsFile bounds the recipients file: four post-quantum keys
+// are about 8 KiB.
+const maxRecipientsFile = 64 << 10
+
+// backupRecipients are the keys this backup is encrypted for: the env's,
+// or the file's (SB_BACKUP_RECIPIENTS_FILE), read again for every backup
+// so a change reaches a running server. A file that cannot be read or
+// does not parse fails the backup: it never goes on plain, or for a part
+// of the keys. A missing file is no recipient; the backup job refuses a
+// plain backup when the cell's spec names keys (--require-format).
+func (s *Service) backupRecipients() ([]backupcrypt.Recipient, error) {
+	path := s.cfg.BackupRecipientsFile
+	if path == "" {
+		return s.cfg.BackupRecipients, nil
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("online backup: the recipients file: %w", err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxRecipientsFile+1))
+	if err == nil && len(raw) > maxRecipientsFile {
+		err = fmt.Errorf("over %d bytes", maxRecipientsFile)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("online backup: the recipients file %s: %w", path, err)
+	}
+	rs, err := backupcrypt.ParseRecipients(string(raw))
+	if err != nil {
+		return nil, fmt.Errorf("online backup: the recipients file %s: %w", path, err)
+	}
+	return rs, nil
 }

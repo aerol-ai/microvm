@@ -86,6 +86,42 @@ spec:
                     maxLength: 256
                     pattern: ^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$
                     type: string
+                  recipients:
+                    description: |-
+                      Recipients are the keys every backup of this cell is encrypted for,
+                      as its servers write it (#2667): any one of them opens a backup
+                      alone. The plan is the customer's age post-quantum key and the
+                      operator's AWS KMS key. The operator writes them to the
+                      <cell>-backup-recipients ConfigMap its servers read at each backup,
+                      and the backup job refuses a backup that is not encrypted for exactly
+                      these. Unset keeps backups plain. With only a KMS key the cell says
+                      so (condition BackupCustomerKey).
+                    items:
+                      description: BackupRecipient is one key a cell's backups are
+                        encrypted for.
+                      properties:
+                        key:
+                          description: |-
+                            Key is an age public key (age1pq1... post-quantum, recommended; or
+                            age1... X25519), or the operator's AWS KMS key by its ARN
+                            (awskms:arn:aws:kms:<region>:<account>:key/<key id>). A public key
+                            only: never a secret.
+                          maxLength: 4096
+                          pattern: ^(age1[02-9ac-hj-np-z]{50,4000}|age1pq1[02-9ac-hj-np-z]{50,4000}|awskms:arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+)$
+                          type: string
+                        name:
+                          description: 'Name says whose key it is: customer, operator.'
+                          pattern: ^[a-z][a-z0-9-]{0,31}$
+                          type: string
+                      required:
+                      - key
+                      - name
+                      type: object
+                    maxItems: 4
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
                   region:
                     description: Region is the bucket's AWS region, such as eu-west-1.
                     maxLength: 32

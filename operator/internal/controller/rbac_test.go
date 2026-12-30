@@ -66,7 +66,7 @@ const chartCluster = "aerolvm"
 func namedConfigMaps(cluster string, release, worker, podMode bool) []string {
 	var out []string
 	if release {
-		out = append(out, CAPinsConfigMap(cluster), OrchestratorConfigMap(cluster), EdgeReportConfigMap(cluster), CellLimitsConfigMap(cluster))
+		out = append(out, CAPinsConfigMap(cluster), OrchestratorConfigMap(cluster), EdgeReportConfigMap(cluster), CellLimitsConfigMap(cluster), BackupRecipientsConfigMap(cluster))
 		if podMode {
 			out = append(out, WorkerCAConfigMap(cluster))
 		}
@@ -595,13 +595,14 @@ func ruleNames(roles []rbacv1.ClusterRole, group, res, verb string) []string {
 // lets it update only namedConfigMaps (#2463), so a ConfigMap made under
 // any other name fails live, on its first update.
 var operatorConfigMaps = map[string]string{
-	"CAPinsConfigMap(c.Name)":       "the role pins, and their copy in the worker namespace",
-	"OrchestratorConfigMap(c.Name)": "a remote cell's orchestrator file",
-	"EdgeReportConfigMap(c.Name)":   "the edge report",
-	"CellLimitsConfigMap(c.Name)":   "a trial's caps, which its servers read live",
-	"EgressFloorConfigMap(c.Name)":  "the workers' egress floor",
-	"ref.Name":                      "the create policy's copy: spec.security.createPolicy, <cluster>-create-policy in the chart",
-	"name":                          "pod mode's worker CA (putWorkerCA: WorkerCAConfigMap)",
+	"CAPinsConfigMap(c.Name)":           "the role pins, and their copy in the worker namespace",
+	"OrchestratorConfigMap(c.Name)":     "a remote cell's orchestrator file",
+	"EdgeReportConfigMap(c.Name)":       "the edge report",
+	"CellLimitsConfigMap(c.Name)":       "a trial's caps, which its servers read live",
+	"BackupRecipientsConfigMap(c.Name)": "the keys backups are encrypted for, which servers read at each backup",
+	"EgressFloorConfigMap(c.Name)":      "the workers' egress floor",
+	"ref.Name":                          "the create policy's copy: spec.security.createPolicy, <cluster>-create-policy in the chart",
+	"name":                              "pod mode's worker CA (putWorkerCA: WorkerCAConfigMap)",
 }
 
 // Every ConfigMap the operator's code makes is one the chart names in the

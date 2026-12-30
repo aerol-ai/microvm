@@ -79,6 +79,7 @@ var k8sAlerts = map[string]string{
 	"AerolVMEnrollmentCredentialExpiring":    "critical",
 	"AerolVMBackupFailing":                   "warning",
 	"AerolVMBackupStale":                     "critical",
+	"AerolVMBackupCustomerKeyMissing":        "warning",
 }
 
 // chartSetupAlerts are the alerts the chart carries as copies of
@@ -176,6 +177,7 @@ var operatorMetrics = []string{
 	"aerolvm_operator_backup_since_timestamp_seconds",
 	"aerolvm_operator_backup_last_run_failed",
 	"aerolvm_operator_backup_not_supported",
+	"aerolvm_operator_backup_customer_key_missing",
 }
 
 // operatorHistograms are operator histograms: their _bucket, _count and

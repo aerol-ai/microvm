@@ -211,6 +211,30 @@ kubectl -n aerolvm-system get aerolcluster aerolvm -o jsonpath='{.status.backup.
 
 It gives the object's key and the backup's SHA-256. You need both to [restore](/kubernetes/values/#cluster) with `cluster.servers.restoreFrom`, and the object's `sha256` metadata holds the SHA-256 too. Two alerts watch the schedule. `AerolVMBackupFailing` fires when runs keep failing. `AerolVMBackupStale` fires when no backup was stored for 2 hours.
 
+#### Encrypt the backups
+
+SSE-KMS protects a backup in the bucket. To keep it encrypted from the moment the server writes it, list the keys that may open it in `cluster.backup.recipients`:
+
+```yaml title="values.yaml"
+cluster:
+  backup:
+    # ...as above, then:
+    recipients:
+      - name: customer
+        key: age1pq1...        # the customer's post-quantum age public key
+      - name: operator
+        key: awskms:arn:aws:kms:eu-west-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab
+```
+
+Any one key opens a backup alone. See [Encrypt server backups](/cluster/backup/#encrypt-server-backups) for the kinds of key and how to open a backup. On Kubernetes:
+
+- **The operator writes the keys to the ConfigMap `<cluster>-backup-recipients`.** Each server pod mounts it and reads it at every backup, so a change reaches the servers within about a minute, with no restart. The operator owns that ConfigMap. If someone else edits it, the operator writes it back from the spec, with a Warning event `BackupRecipientsRewritten`.
+- **The Job checks what each server used.** It takes the expected keys from the spec, not from the ConfigMap, and stores a backup only when the server encrypted it for exactly those keys. A plain backup, or one for other keys, is refused, so the run fails and `AerolVMBackupFailing` fires. Nothing is uploaded.
+- **Encrypted objects end in `.tar.gz.age`.** Their metadata adds `format` (`tar.gz+age`) and `recipients`: each name with its key's ID. A post-quantum key's ID is a short fingerprint, `age1pq-sha256:...`.
+- **With only the KMS key,** backups are still encrypted, but the customer cannot open them. The `BackupCustomerKey` condition is False, and `AerolVMBackupCustomerKeyMissing` fires after an hour.
+- **The KMS key.** Use a symmetric KMS key for the operator key, apart from `kmsKeyID`. In its key policy, give the servers' role `kms:Encrypt` only, with the condition `kms:EncryptionContext:aerolvm-cell` set to the cell's cluster id. Give `kms:Decrypt` only to the roles that may open backups (the restore drill, a break-glass role). Never give the servers `kms:Decrypt`.
+- **Upgrading.** Server pods get the ConfigMap's volume when they are made. On a cell whose server pods were made before this release, each pod reads the file once it is made again, for example at its next maintenance. Until then, a cell that names recipients stores no backup: the Job refuses the plain ones, and the alerts fire. A cell that names none keeps its plain backups.
+
 ## GitOps with Argo CD
 
 You can manage the release, or the `AerolCluster` object directly, from Argo CD. Three things to set:

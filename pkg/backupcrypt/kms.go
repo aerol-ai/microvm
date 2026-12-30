@@ -85,6 +85,8 @@ var (
 	keyIDShape = regexp.MustCompile(`^(mrk-[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$`)
 	// cellShape is a cluster id as a stanza carries it.
 	cellShape = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	// kmsARNShape is a KMS key ARN as a whole.
+	kmsARNShape = regexp.MustCompile(`^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/`)
 	// archiveShape is an archive id: 16 bytes in hex.
 	archiveShape = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
@@ -144,6 +146,11 @@ func parseKMSKey(arn string) (*kmsKey, error) {
 	id, ok := strings.CutPrefix(parts[5], "key/")
 	if !ok || !keyIDShape.MatchString(id) {
 		return nil, fmt.Errorf("%q is not a KMS key ARN: an alias may point at another key later, so name the key itself (key/<key id>)", arn)
+	}
+	// The rest as pkg/backupwire CheckRecipients reads it (the operator's
+	// check): a partition, a region and a 12-digit account.
+	if !kmsARNShape.MatchString(arn) {
+		return nil, fmt.Errorf("%q is not a KMS key ARN (arn:aws:kms:<region>:<12-digit account>:key/<key id>)", arn)
 	}
 	return &kmsKey{arn: arn, id: id, region: parts[3]}, nil
 }

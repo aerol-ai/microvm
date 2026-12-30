@@ -114,7 +114,7 @@ func (h *handlers) clusterNodeBackup(w http.ResponseWriter, r *http.Request) {
 	// Logged before the first byte goes: if the server stops or the send
 	// stalls part way, the log still says the keys began to leave, to whom.
 	h.logBackup(slog.LevelInfo, access, id, "started", "bytes", b.Bytes,
-		"sha256", b.SHA256, "format", b.Format, "raft_index", b.Raft.Index, "raft_term", b.Raft.Term, "took", b.Took)
+		"sha256", b.SHA256, "format", b.Format, "recipients", b.Recipients, "raft_index", b.Raft.Index, "raft_term", b.Raft.Term, "took", b.Took)
 	w.WriteHeader(http.StatusOK)
 	sent, err := sendBackup(w, b)
 	// Let go before the outcome is logged: a reader of the log may start

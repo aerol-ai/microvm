@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,6 +85,17 @@ type Options struct {
 	Bucket    string
 	// KMSKeyID is the region's backup key, set on every put.
 	KMSKeyID string
+	// RequireFormat, when set, is the only archive format this cell may
+	// store (backupwire.FormatEncrypted when its spec names recipients). A
+	// server that sends another is refused: a plain backup of a cell that
+	// asked for encrypted ones is never uploaded.
+	RequireFormat string
+	// ExpectRecipients, when set, is the recipients a server must name in
+	// HeaderRecipients, as backupwire.DescribeRecipients gives them from
+	// the cell's spec (never from the file the server reads). A server
+	// that names others, from a changed or stale recipients file, is
+	// refused, and nothing encrypted for an unexpected key is uploaded.
+	ExpectRecipients string
 	// PartSize is the memory one part takes; DefaultPartSize when zero.
 	PartSize int64
 
@@ -106,6 +118,10 @@ type Result struct {
 	Parts     int    `json:"parts"`
 	RaftIndex uint64 `json:"raft_index"`
 	RaftTerm  uint64 `json:"raft_term"`
+	// Format and Recipients are the archive's: backupwire.FormatEncrypted
+	// and the server's HeaderRecipients when it encrypted the backup.
+	Format     string `json:"format"`
+	Recipients string `json:"recipients,omitempty"`
 	// Took is in whole seconds.
 	Took int64 `json:"took_seconds"`
 }
@@ -155,6 +171,8 @@ func (o *Options) check() error {
 		return fmt.Errorf("%w: no KMS key id", ErrUsage)
 	case !kmsKeyARN.MatchString(o.KMSKeyID):
 		return fmt.Errorf("%w: the KMS key %q is not a key ARN (arn:aws:kms:<region>:<account>:key/<id>)", ErrUsage, o.KMSKeyID)
+	case o.RequireFormat != "" && o.RequireFormat != backupwire.FormatPlain && o.RequireFormat != backupwire.FormatEncrypted:
+		return fmt.Errorf("%w: --require-format %q is neither %s nor %s", ErrUsage, o.RequireFormat, backupwire.FormatPlain, backupwire.FormatEncrypted)
 	case o.PartSize != 0 && o.PartSize < MinPartSize:
 		return fmt.Errorf("%w: a part is at least %d bytes", ErrUsage, MinPartSize)
 	case o.S3 == nil:
@@ -228,7 +246,7 @@ func ask(ctx context.Context, o Options, s Server) (*http.Response, error) {
 			return nil, err
 		}
 		if resp.StatusCode == http.StatusOK {
-			if err := checkHeaders(resp, s.Node); err != nil {
+			if err := checkHeaders(resp, s.Node, o); err != nil {
 				resp.Body.Close()
 				return nil, err
 			}
@@ -253,14 +271,39 @@ func ask(ctx context.Context, o Options, s Server) (*http.Response, error) {
 	return nil, last
 }
 
-func checkHeaders(resp *http.Response, node string) error {
+func checkHeaders(resp *http.Response, node string, o Options) error {
 	if sum := resp.Header.Get(backupwire.HeaderSHA256); !backupwire.ValidSHA256(sum) {
 		return fmt.Errorf("the answer has no SHA-256 (%s: %q)", backupwire.HeaderSHA256, sum)
 	}
 	if got := resp.Header.Get(backupwire.HeaderNode); got != node {
 		return fmt.Errorf("node %q answered for %q", got, node)
 	}
+	format := backupwire.FormatOf(resp.Header)
+	if o.RequireFormat != "" && format != o.RequireFormat {
+		return fmt.Errorf("%w: node %s sent a %s backup, and this cell's backups are %s: its recipients file is missing or not read yet", ErrRefusedBackup, node, format, o.RequireFormat)
+	}
+	if got := resp.Header.Get(backupwire.HeaderRecipients); o.ExpectRecipients != "" && !sameRecipients(got, o.ExpectRecipients) {
+		return fmt.Errorf("%w: node %s encrypted the backup for %q, and the cell's spec names %q: its recipients file was changed, or is not the spec's yet", ErrRefusedBackup, node, got, o.ExpectRecipients)
+	}
 	return nil
+}
+
+// ErrRefusedBackup is a backup the job will not store: not the format, or
+// not for the recipients, the cell's spec names.
+var ErrRefusedBackup = errors.New("refused the backup")
+
+// sameRecipients compares two name=ID lists as sets: the order of the
+// entries is the file's, and does not matter.
+func sameRecipients(a, b string) bool {
+	split := func(s string) []string {
+		parts := strings.Split(s, ",")
+		for i := range parts {
+			parts[i] = strings.TrimSpace(parts[i])
+		}
+		slices.Sort(parts)
+		return parts
+	}
+	return slices.Equal(split(a), split(b))
 }
 
 // store streams resp's archive of s into the bucket.
@@ -269,7 +312,9 @@ func store(ctx context.Context, o Options, s Server, resp *http.Response) (Resul
 	res := Result{Node: s.Node, Bucket: o.Bucket, SHA256: resp.Header.Get(backupwire.HeaderSHA256)}
 	res.RaftIndex, _ = strconv.ParseUint(resp.Header.Get(backupwire.HeaderRaftIndex), 10, 64)
 	res.RaftTerm, _ = strconv.ParseUint(resp.Header.Get(backupwire.HeaderRaftTerm), 10, 64)
-	key, err := backupwire.S3Key(o.Namespace, s.Node, start)
+	format := backupwire.FormatOf(resp.Header)
+	res.Format, res.Recipients = format, resp.Header.Get(backupwire.HeaderRecipients)
+	key, err := backupwire.S3KeyFor(o.Namespace, s.Node, start, format)
 	if err != nil {
 		return res, err
 	}
@@ -279,8 +324,14 @@ func store(ctx context.Context, o Options, s Server, resp *http.Response) (Resul
 		backupwire.S3MetaNode:      s.Node,
 		backupwire.S3MetaRaftIndex: strconv.FormatUint(res.RaftIndex, 10),
 		backupwire.S3MetaRaftTerm:  strconv.FormatUint(res.RaftTerm, 10),
+		backupwire.S3MetaFormat:    format,
 	}
-	res.Bytes, res.Parts, err = upload(ctx, o, key, meta, resp.Body, resp.ContentLength, res.SHA256)
+	contentType := backupwire.ContentType
+	if format == backupwire.FormatEncrypted {
+		meta[backupwire.S3MetaRecipients] = res.Recipients
+		contentType = backupwire.ContentTypeEncrypted
+	}
+	res.Bytes, res.Parts, err = upload(ctx, o, key, contentType, meta, resp.Body, resp.ContentLength, res.SHA256)
 	if err != nil {
 		return res, fmt.Errorf("store the backup of %s as s3://%s/%s: %w", s.Node, o.Bucket, key, err)
 	}
@@ -292,11 +343,11 @@ func store(ctx context.Context, o Options, s Server, resp *http.Response) (Resul
 // upload is one multipart upload of body. It completes the upload only
 // when body ended with want's bytes (and size, when size >= 0), and aborts
 // it on every other way out.
-func upload(ctx context.Context, o Options, key string, meta map[string]string, body io.Reader, size int64, want string) (n int64, parts int, err error) {
+func upload(ctx context.Context, o Options, key, contentType string, meta map[string]string, body io.Reader, size int64, want string) (n int64, parts int, err error) {
 	created, err := o.S3.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket:               aws.String(o.Bucket),
 		Key:                  aws.String(key),
-		ContentType:          aws.String(backupwire.ContentType),
+		ContentType:          aws.String(contentType),
 		ServerSideEncryption: types.ServerSideEncryptionAwsKms,
 		SSEKMSKeyId:          aws.String(o.KMSKeyID),
 		ChecksumAlgorithm:    types.ChecksumAlgorithmSha256,

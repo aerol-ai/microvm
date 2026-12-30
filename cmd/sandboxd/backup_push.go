@@ -25,6 +25,7 @@ const backupPushUsage = `usage: sandboxd backup-push --server <node>=<url> [--se
                             --namespace <ns> --bucket <name> --region <region> --kms-key-id <key ARN>
                             [--part-size-mib <n>] [--timeout <d>] [--result <file>]
                             [--s3-endpoint <https url>] [--s3-path-style]
+                            [--require-format tar.gz+age] [--expect-recipients <list>]
 
 Asks the first server that answers for an online backup (POST
 /v1/cluster/nodes/{id}/backup) and streams it into
@@ -51,6 +52,14 @@ deletes: the bucket's lifecycle rule ends old backups.
                           {"error":...} when nothing was stored
   --s3-endpoint <url>     an S3 VPC endpoint (https)
   --s3-path-style         put the bucket in the path
+  --require-format <f>    store only an archive of this format (tar.gz+age): a
+                          server that sends another is refused
+  --expect-recipients <l> the name=ID list a server must name in
+                          X-Aerolvm-Backup-Recipients, from the cell's spec;
+                          a server that names others is refused, and nothing
+                          encrypted for another key is stored. An encrypted
+                          backup's object ends in .age, and its metadata has
+                          format and recipients
 
 Exit status: 0 on success, 1 when the push failed, 2 for a usage error,
 3 when every server answered 404 or 405 to the backup route: they run a
@@ -129,6 +138,8 @@ func runBackupPushCLI(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.Bucket, "bucket", "", "")
 	fs.StringVar(&cfg.Region, "region", "", "")
 	fs.StringVar(&o.KMSKeyID, "kms-key-id", "", "")
+	fs.StringVar(&o.RequireFormat, "require-format", "", "")
+	fs.StringVar(&o.ExpectRecipients, "expect-recipients", "", "")
 	fs.Int64Var(&partMiB, "part-size-mib", backuppush.DefaultPartSize>>20, "")
 	fs.DurationVar(&timeout, "timeout", 30*time.Minute, "")
 	fs.StringVar(&resultPath, "result", "", "")

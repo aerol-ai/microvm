@@ -46,24 +46,39 @@ func (k *testKMS) Encrypt(ctx context.Context, in *kms.EncryptInput, o ...func(*
 	if k.encErr != nil {
 		return nil, k.encErr
 	}
-	return k.FakeAWSKMSAPI.Encrypt(ctx, in, o...)
+	asked := *in
+	asked.KeyId = fakeKeyID(in.KeyId)
+	return k.FakeAWSKMSAPI.Encrypt(ctx, &asked, o...)
 }
 
 func (k *testKMS) Decrypt(ctx context.Context, in *kms.DecryptInput, o ...func(*kms.Options)) (*kms.DecryptOutput, error) {
 	k.decrypts.Add(1)
-	return k.FakeAWSKMSAPI.Decrypt(ctx, in, o...)
+	asked := *in
+	asked.KeyId = fakeKeyID(in.KeyId)
+	return k.FakeAWSKMSAPI.Decrypt(ctx, &asked, o...)
+}
+
+// fakeKeyID is the key id at the end of a key ARN: the offline KMS names
+// its keys with an ARN of its own (secrets.FakeAWSKeyARN), and takes the
+// bare id for it.
+func fakeKeyID(arn *string) *string {
+	s := aws.ToString(arn)
+	if i := strings.LastIndex(s, ":key/"); i >= 0 {
+		s = s[i+len(":key/"):]
+	}
+	return aws.String(s)
 }
 
 // newTestKMS is an offline KMS with the keys testKeyID and otherKeyID,
 // used by every KMS key made until the test ends. It returns the first
-// key's ARN.
+// key's ARN, as an operator names it.
 func newTestKMS(t testing.TB) (*testKMS, string) {
 	t.Helper()
 	k := &testKMS{FakeAWSKMSAPI: secrets.NewFakeAWSKMSAPI()}
-	arn := k.AddKey(testKeyID)
+	k.AddKey(testKeyID)
 	k.AddKey(otherKeyID)
 	t.Cleanup(SetKMSForTest(k))
-	return k, arn
+	return k, "arn:aws:kms:eu-west-1:111122223333:key/" + testKeyID
 }
 
 func newHybrid(t testing.TB) *age.HybridIdentity {

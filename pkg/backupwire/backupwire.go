@@ -106,6 +106,14 @@ const (
 	S3MetaNode      = "node"
 	S3MetaRaftIndex = "raft-index"
 	S3MetaRaftTerm  = "raft-term"
+	// S3MetaFormat is HeaderFormat: tar.gz, or tar.gz+age. An object with
+	// none is an older job's, and plain.
+	S3MetaFormat = "format"
+	// S3MetaRecipients is HeaderRecipients as the server sent it, on an
+	// encrypted backup: the recipients' names and IDs (fingerprints of
+	// post-quantum keys), never a secret. The restore drill compares them
+	// with the cell's expected set.
+	S3MetaRecipients = "recipients"
 )
 
 // S3CellPrefix is the prefix that holds the backups of the cell in
@@ -156,4 +164,19 @@ func nodeName(id string) bool {
 		}
 	}
 	return true
+}
+
+// S3EncryptedSuffix ends the key of an encrypted backup's object
+// (FormatEncrypted): S3Key's name, then .age, as the server names the
+// file.
+const S3EncryptedSuffix = ".age"
+
+// S3KeyFor is S3Key for an archive of format: an encrypted one ends in
+// S3EncryptedSuffix.
+func S3KeyFor(namespace, nodeID string, at time.Time, format string) (string, error) {
+	key, err := S3Key(namespace, nodeID, at)
+	if err != nil || format != FormatEncrypted {
+		return key, err
+	}
+	return key + S3EncryptedSuffix, nil
 }

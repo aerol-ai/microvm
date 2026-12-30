@@ -856,6 +856,33 @@ type BackupSpec struct {
 	// Suspend stops new runs; a running one finishes.
 	// +optional
 	Suspend bool `json:"suspend,omitempty"`
+	// Recipients are the keys every backup of this cell is encrypted for,
+	// as its servers write it (#2667): any one of them opens a backup
+	// alone. The plan is the customer's age post-quantum key and the
+	// operator's AWS KMS key. The operator writes them to the
+	// <cell>-backup-recipients ConfigMap its servers read at each backup,
+	// and the backup job refuses a backup that is not encrypted for exactly
+	// these. Unset keeps backups plain. With only a KMS key the cell says
+	// so (condition BackupCustomerKey).
+	// +kubebuilder:validation:MaxItems=4
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	Recipients []BackupRecipient `json:"recipients,omitempty"`
+}
+
+// BackupRecipient is one key a cell's backups are encrypted for.
+type BackupRecipient struct {
+	// Name says whose key it is: customer, operator.
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9-]{0,31}$`
+	Name string `json:"name"`
+	// Key is an age public key (age1pq1... post-quantum, recommended; or
+	// age1... X25519), or the operator's AWS KMS key by its ARN
+	// (awskms:arn:aws:kms:<region>:<account>:key/<key id>). A public key
+	// only: never a secret.
+	// +kubebuilder:validation:Pattern=`^(age1[02-9ac-hj-np-z]{50,4000}|age1pq1[02-9ac-hj-np-z]{50,4000}|awskms:arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+)$`
+	// +kubebuilder:validation:MaxLength=4096
+	Key string `json:"key"`
 }
 
 // BackupStatus is what the backup schedule last did.

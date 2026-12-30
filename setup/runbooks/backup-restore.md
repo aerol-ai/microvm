@@ -144,6 +144,42 @@ metadata): `decrypt` refuses any other file, as anyone with a recipient's
 public key can make one that opens. Then give `restoreFrom` the plain file,
 with the SHA-256 `decrypt` wrote to `<output>.sha256`.
 
+#### The operator KMS key's policy
+
+The servers only ever encrypt with the operator key, and only for their own
+cell; only the roles that may open backups decrypt. A key policy for one
+cell, next to the account's own administration statements:
+
+```json
+{
+  "Sid": "CellServersEncryptForTheirCell",
+  "Effect": "Allow",
+  "Principal": { "AWS": "arn:aws:iam::<account>:role/<cell servers role>" },
+  "Action": "kms:Encrypt",
+  "Resource": "*",
+  "Condition": {
+    "StringEquals": {
+      "kms:EncryptionContext:aerolvm-purpose": "backup-file-key",
+      "kms:EncryptionContext:aerolvm-cell": "sha256:<the cell's cluster id>"
+    }
+  }
+},
+{
+  "Sid": "DrillAndBreakGlassDecrypt",
+  "Effect": "Allow",
+  "Principal": { "AWS": ["arn:aws:iam::<account>:role/<drill role>", "arn:aws:iam::<account>:role/<break-glass role>"] },
+  "Action": "kms:Decrypt",
+  "Resource": "*",
+  "Condition": { "StringEquals": { "kms:EncryptionContext:aerolvm-purpose": "backup-file-key" } }
+}
+```
+
+The cell's cluster id is the `cluster_id` line of any backup's manifest, or
+`restoreFrom.clusterID`. With one statement per cell's role, a server of one
+cell cannot make a stanza another cell's restore would open. The servers'
+role comes from EKS Pod Identity on their ServiceAccount; never give it
+`kms:Decrypt`.
+
 ### Scheduled backups to S3 (Kubernetes)
 
 With `spec.backup` (the chart's `cluster.backup`), the operator runs the
@@ -151,10 +187,14 @@ CronJob `<cell>-backup`. Each run takes an online backup of server 0 as
 above and streams it to the bucket, with no copy on any disk:
 
 - The key is `cells/<namespace>/<UTC time>-<cell>-server-0.tar.gz`, for
-  example `cells/aerolvm-system/20261229T124054Z-aerolvm-server-0.tar.gz`.
+  example `cells/aerolvm-system/20261229T124054Z-aerolvm-server-0.tar.gz`,
+  and `.tar.gz.age` for an encrypted backup (`spec.backup.recipients`).
 - Every object is encrypted with SSE-KMS under `spec.backup.kmsKeyID`.
 - The object's metadata holds `sha256`, `node`, `raft-index` and
-  `raft-term`. The upload completes only when the archive's SHA-256
+  `raft-term`, and `format` (`tar.gz` or `tar.gz+age`). An encrypted one
+  adds `recipients`: each name with its key's ID (`age1pq-sha256:...` for a
+  post-quantum key), for the restore drill to compare with the cell's set.
+  The upload completes only when the archive's SHA-256
   matches the server's header. A run that fails aborts its upload.
 - The job never deletes. The bucket's lifecycle rules end old backups and
   unfinished uploads.
