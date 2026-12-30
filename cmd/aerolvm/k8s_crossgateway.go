@@ -347,6 +347,10 @@ func k8sCrossWorkerGateways(ctx context.Context, env k8sEnv, o k8sVerifyOptions,
 	notProven := func(why string) k8sCheck {
 		return k8sCheck{Name: name, Result: k8sSkip, Detail: "not proven: " + why}
 	}
+	if o.noProbes {
+		// The rule tries the gateways from probe sandboxes.
+		return k8sCheck{Name: name, Result: k8sSkip, Detail: k8sNoProbesSkip}
+	}
 	type worker struct {
 		node, addr, zone string
 		ports            []k8sGatewayPort

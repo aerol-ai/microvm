@@ -2323,6 +2323,55 @@ in `setup/prometheus/sandboxd-alerts.yml`:
 sandbox pods: `kubectl get pods -A -l aerolvm.io/node=<its node name>`.
 Follow the runbook above before you remove the worker.
 
+## SandboxdActionLogOutboxFilling
+
+**What it means.** On a remote cell, Aerol's action log is not reaching
+the customer's audit export: the cell's outbox has held half its cap for
+10 minutes. This alert and the five below are the same rules as in
+`setup/prometheus/sandboxd-alerts.yml`, so they keep those names and
+their runbook: [action-log.md](action-log.md#outbox-filling-sandboxdactionlogoutboxfilling).
+They only fire on a remote cell.
+
+**Check.** The alert's `aerolvm_cluster` is the cell. Look at the gateway
+pods' logs for "action-log export: pass failed", then follow the runbook
+above.
+
+## SandboxdActionLogGap
+
+The outbox dropped events before the export held them, or a gateway
+found a hole and stopped. See
+[the runbook](action-log.md#gap-sandboxdactionloggap).
+
+## SandboxdActionLogFork
+
+The cell's action log is not the history the export holds, most often
+after a restore. See [the runbook](action-log.md#fork-sandboxdactionlogfork).
+
+## SandboxdActionLogChainBreak
+
+An action-log event breaks the hash chain, and a gateway pod holds its
+confirm until a person releases it. See
+[the runbook](action-log.md#chain-break-sandboxdactionlogchainbreak).
+
+## SandboxdActionLogExportRewound
+
+The cell's action log went back under a gateway pod, most often after a
+restore. See
+[the runbook](action-log.md#export-rewound-sandboxdactionlogexportrewound).
+
+## SandboxdActionLogExportStalled
+
+A gateway pod has not copied the action log for 20 minutes. Its
+`instance` is the pod's address. See
+[the runbook](action-log.md#export-stalled-sandboxdactionlogexportstalled).
+
+## SandboxdActionLogExportCursorLost
+
+A gateway pod on a webhook or bus export started with no cursor while
+the cell already exports. A replaced pod loses its `emptyDir` state,
+and with it any hold. See
+[the runbook](action-log.md#export-cursor-lost-sandboxdactionlogexportcursorlost).
+
 ## Data plane (BYOC) runbooks
 
 This part is for an install with `cluster.orchestrator.remote`: your
@@ -2674,17 +2723,13 @@ The plan lists these alerts too. They wait on a metric or on a later phase.
 (The token and sign-in signature refusals, BYOC Phases 4b and 4i, are
 built: [SandboxdGatewayKeysRefused](#sandboxdgatewaykeysrefused),
 [SandboxdTokenRecordRefused](#sandboxdtokenrecordrefused) and
-[SandboxdIdentityApprovalRefused](secrets-and-audit.md#identity-approval-refused).)
+[SandboxdIdentityApprovalRefused](secrets-and-audit.md#identity-approval-refused).
+So are the action-log alerts, BYOC Phase 4g:
+[SandboxdActionLogOutboxFilling](#sandboxdactionlogoutboxfilling) and the
+four after it.)
 
 - **Cut-off mode on, and a cut-off budget under 20 %** (BYOC Phase 3
   item 6, cut-off creates): not built yet.
-- **The action-log outbox near its cap** (BYOC Phase 4g): the gauges are
-  there on each server of a remote cell (`aerolvm_action_log_outbox_events`,
-  `aerolvm_action_log_outbox_bytes`, and
-  `aerolvm_action_log_outbox_warning`), but no alert yet. The warning
-  means something only once the customer's gateways export the log, and
-  that part is not built yet
-  ([byoc-fleet-tickets.md](byoc-fleet-tickets.md#audit)).
 - **A version pin within 14 days of its end** (BYOC Phase 7 item 1): not
   built yet.
 - **The link's round trip** (issue #2050): the metric is there

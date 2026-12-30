@@ -38,7 +38,7 @@ Metadata:
       - Label: { default: Firecracker VMs with nested virtualization (optional) }
         Parameters: [NestedVirtSandboxes]
       - Label: { default: Managed by Aerol (only from the Aerol console) }
-        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken]
+        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken, Domain, AcmeDnsHost]
     ParameterLabels:
       Zones: { default: Three Availability Zones }
       AerolvmVersion: { default: AerolVM version }
@@ -58,6 +58,8 @@ Metadata:
       LinkEndpoints: { default: Orchestrator link addresses }
       EnrollUrl: { default: Enrollment address }
       EnrollmentToken: { default: Enrollment token (paste it from the Aerol console) }
+      Domain: { default: The cell's public name }
+      AcmeDnsHost: { default: The acme-dns server for its certificate }
 
 Parameters:
   Zones:
@@ -234,6 +236,35 @@ Parameters:
       Paste it from the Aerol console, which shows it once. The launch link
       does not carry it, so it never sits in a URL. It works until the cell
       first links, and is useless after that.
+  # The cell's public edge: the name its gateways serve (edge.domain, under
+  # a zone Aerol runs: edge.records aerol), and the acme-dns server that
+  # proves the name for its certificate (edge.acmeDNS.host). The launch
+  # link fills both in, and the enrollment trade must name the same domain
+  # (the operator refuses another). Without a Domain the cell has no public
+  # load balancer: its gateways then serve the API in plain HTTP, which
+  # must not face the internet. Both are fixed once the stack is made.
+  Domain:
+    Type: String
+    Default: ""
+    # A DNS name is at most 253 characters, and the certificate also names
+    # *.<Domain>, two more.
+    MaxLength: 251
+    AllowedPattern: '^$|^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$'
+    ConstraintDescription: must be a DNS name in lower case, at most 251 characters, such as cell-1.edge.example, or empty.
+    Description: >-
+      Managed by Aerol only. The cell's public name, such as
+      cell-1.edge.example. The launch link fills it in. With it, the cell
+      must link to Aerol within about 40 minutes of the start of its install,
+      so its certificate has time to arrive. Empty: the cell has
+      no public edge.
+  AcmeDnsHost:
+    Type: String
+    Default: ""
+    AllowedPattern: '^$|^https://[^/\s?#@]+/?$'
+    Description: >-
+      Managed by Aerol only. The acme-dns server that proves the cell's name
+      for its certificate, such as https://acme.edge.example. The launch
+      link fills it in with Domain.
 
 Rules:
   OneFirecrackerBackend:
@@ -251,7 +282,11 @@ Rules:
 Conditions:
   HasAdmin: !Not [!Equals [!Ref AdminPrincipalArn, ""]]
   Managed: !Not [!Equals [!Ref ApiUrl, ""]]
+  NotManaged: !Equals [!Ref ApiUrl, ""]
   HasEnrollmentToken: !Not [!Equals [!Ref EnrollmentToken, ""]]
+  # The public edge, and with it the load balancer.
+  HasEdge: !And [!Condition Managed, !Not [!Equals [!Ref Domain, ""]]]
+  ManagedWithoutEdge: !And [!Condition Managed, !Equals [!Ref Domain, ""]]
   NitroPoolForType: !Equals [!Ref NitroMemoryPoolGiB, "0"]
 
 # The worker pod is sized from the machine (operator/internal/controller
@@ -842,6 +877,34 @@ Resources:
                 ]
               }
           - !Ref AWS::NoValue
+        # The edge only: on delete, remove a load balancer and target group
+        # the controller left, and only one tagged for this cluster.
+        - !If
+          - HasEdge
+          - PolicyName: aerolvm-installer-edge
+            PolicyDocument: !Sub |
+              {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Sid": "FindTheEdgesLeftovers",
+                    "Effect": "Allow",
+                    "Action": ["tag:GetResources", "elasticloadbalancing:DescribeLoadBalancers"],
+                    "Resource": "*"
+                  },
+                  {
+                    "Sid": "RemoveOnlyThisClustersLoadBalancers",
+                    "Effect": "Allow",
+                    "Action": ["elasticloadbalancing:DeleteLoadBalancer", "elasticloadbalancing:DeleteTargetGroup"],
+                    "Resource": [
+                      "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/*",
+                      "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*"
+                    ],
+                    "Condition": { "StringEquals": { "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}" } }
+                  }
+                ]
+              }
+          - !Ref AWS::NoValue
 
   # The helper Lambda starts the installer and runs the network clean-up.
   HelperRole:
@@ -971,6 +1034,327 @@ Resources:
       Namespace: kube-system
       ServiceAccount: karpenter
       RoleArn: !GetAtt KarpenterRole.Arn
+
+  # The gateways' load balancer (lb_controller), only with the edge: the AWS
+  # Load Balancer Controller, through EKS Pod Identity. The policy is the
+  # controller's own at v3.8.0 (docs/install/iam_policy.json in
+  # kubernetes-sigs/aws-load-balancer-controller), narrowed
+  # (TestEKSStackLoadBalancerControllerPolicy):
+  #   - every write the controller limits to resources tagged for a cluster
+  #     is limited to this cluster's tag, and the ARNs are this partition's,
+  #     region's and account's;
+  #   - it changes security group rules only in this stack's VPC (ec2:Vpc);
+  #   - its listener and target group calls need this cluster's tag too
+  #     (lb_controller turns listener tagging on, so a listener it makes
+  #     carries the tag);
+  #   - it has none of the actions only an Application Load Balancer uses
+  #     (rules, WAF, Shield, Cognito, ACM and IAM certificates): the edge is
+  #     one Service with a TCP Network Load Balancer, and Caddy holds the
+  #     certificate. The reads stay: they change nothing.
+  # A listener's tags at its create cannot be told from a later AddTags here,
+  # so the role could still tag another listener in the account for this
+  # cluster and then change it. The upstream policy lets it change any
+  # listener outright.
+  LoadBalancerControllerRole:
+    Type: AWS::IAM::Role
+    Condition: HasEdge
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pods.eks.amazonaws.com }
+            Action: [sts:AssumeRole, sts:TagSession]
+      Policies:
+        - PolicyName: aws-load-balancer-controller
+          PolicyDocument: !Sub |
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "iam:CreateServiceLinkedRole"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "iam:AWSServiceName": "elasticloadbalancing.amazonaws.com"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "secretsmanager:CreateSecret"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:elasticloadbalancing-nlb*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:DescribeAccountAttributes",
+                    "ec2:DescribeAddresses",
+                    "ec2:DescribeAvailabilityZones",
+                    "ec2:DescribeInternetGateways",
+                    "ec2:DescribeVpcs",
+                    "ec2:DescribeVpcPeeringConnections",
+                    "ec2:DescribeSubnets",
+                    "ec2:DescribeSecurityGroups",
+                    "ec2:DescribeInstances",
+                    "ec2:DescribeNetworkInterfaces",
+                    "ec2:DescribeTags",
+                    "ec2:GetCoipPoolUsage",
+                    "ec2:DescribeCoipPools",
+                    "ec2:GetSecurityGroupsForVpc",
+                    "ec2:ValidateSecurityGroupQuotasForInterface",
+                    "ec2:DescribeIpamPools",
+                    "ec2:DescribeRouteTables",
+                    "elasticloadbalancing:DescribeLoadBalancers",
+                    "elasticloadbalancing:DescribeLoadBalancerAttributes",
+                    "elasticloadbalancing:DescribeListeners",
+                    "elasticloadbalancing:DescribeListenerCertificates",
+                    "elasticloadbalancing:DescribeSSLPolicies",
+                    "elasticloadbalancing:DescribeRules",
+                    "elasticloadbalancing:DescribeTargetGroups",
+                    "elasticloadbalancing:DescribeTargetGroupAttributes",
+                    "elasticloadbalancing:DescribeTargetHealth",
+                    "elasticloadbalancing:DescribeTags",
+                    "elasticloadbalancing:DescribeTrustStores",
+                    "elasticloadbalancing:DescribeListenerAttributes",
+                    "elasticloadbalancing:DescribeCapacityReservation"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:AuthorizeSecurityGroupIngress",
+                    "ec2:RevokeSecurityGroupIngress"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "ec2:Vpc": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${Vpc}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:CreateSecurityGroup"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:CreateTags"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "ec2:CreateAction": "CreateSecurityGroup",
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:CreateTags",
+                    "ec2:DeleteTags"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "Null": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "true"
+                    },
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:AuthorizeSecurityGroupIngress",
+                    "ec2:RevokeSecurityGroupIngress",
+                    "ec2:DeleteSecurityGroup"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}",
+                      "ec2:Vpc": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${Vpc}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:CreateLoadBalancer",
+                    "elasticloadbalancing:CreateTargetGroup"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:CreateListener"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:DeleteListener"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags",
+                    "elasticloadbalancing:RemoveTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/net/*/*"
+                  ],
+                  "Condition": {
+                    "Null": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "true"
+                    },
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags",
+                    "elasticloadbalancing:RemoveTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/net/*/*/*"
+                  ],
+                  "Condition": {
+                    "Null": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "true"
+                    },
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/net/*/*/*"
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:ModifyLoadBalancerAttributes",
+                    "elasticloadbalancing:SetIpAddressType",
+                    "elasticloadbalancing:SetSecurityGroups",
+                    "elasticloadbalancing:SetSubnets",
+                    "elasticloadbalancing:DeleteLoadBalancer",
+                    "elasticloadbalancing:ModifyTargetGroup",
+                    "elasticloadbalancing:ModifyTargetGroupAttributes",
+                    "elasticloadbalancing:DeleteTargetGroup",
+                    "elasticloadbalancing:ModifyListenerAttributes",
+                    "elasticloadbalancing:ModifyCapacityReservation"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:AddTags"
+                  ],
+                  "Resource": [
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*",
+                    "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/net/*/*"
+                  ],
+                  "Condition": {
+                    "StringEquals": {
+                      "elasticloadbalancing:CreateAction": [
+                        "CreateTargetGroup",
+                        "CreateLoadBalancer"
+                      ],
+                      "aws:RequestTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:RegisterTargets",
+                    "elasticloadbalancing:DeregisterTargets"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/*/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "elasticloadbalancing:ModifyListener"
+                  ],
+                  "Resource": "*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/elbv2.k8s.aws/cluster": "${AWS::StackName}"
+                    }
+                  }
+                }
+              ]
+            }
+
+  LoadBalancerControllerIdentity:
+    Type: AWS::EKS::PodIdentityAssociation
+    Condition: HasEdge
+    DependsOn: PodIdentityAddon
+    Properties:
+      ClusterName: !Ref Cluster
+      Namespace: kube-system
+      ServiceAccount: aws-load-balancer-controller
+      RoleArn: !GetAtt LoadBalancerControllerRole.Arn
 
   InstallerAccess:
     Type: AWS::EKS::AccessEntry
@@ -1313,6 +1697,18 @@ Resources:
               COSIGN_SHA256=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
               CERT_MANAGER_VERSION=v1.21.3
               CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
+              # Managed mode's issuer guard (approver_policy): the chart, and its
+              # image by digest.
+              APPROVER_POLICY_VERSION=v0.29.0
+              APPROVER_POLICY_SHA256=26ed4380e709a6e0ef87bd9a5e4633806f66bc39896977143be17e2e4aa9d766
+              APPROVER_POLICY_IMAGE_DIGEST=sha256:b516dba9e41d8e29957fa8f16479fb109741f7d3f418ef6aa2b47221dfdd5ef3
+              # Managed mode's load balancer (lb_controller): the AWS Load
+              # Balancer Controller's chart, and its image by digest. Its role's
+              # policy (LoadBalancerControllerRole) is this release's.
+              LB_CONTROLLER_VERSION=v3.8.0
+              LB_CONTROLLER_CHART_VERSION=3.8.0
+              LB_CONTROLLER_SHA256=a221ea52eecf64f9a9006b608c029fc8c263c2a289af035d267a9c57a116aa79
+              LB_CONTROLLER_IMAGE_DIGEST=sha256:60c0aa5c56bbe7b5120434443696001faf2dfb5346fde520fc0503fb2a8e53ad
               KARPENTER_VERSION=1.15.1
               # From ECR Public, not Docker Hub, which limits pulls per address.
               PROBE_IMAGE=public.ecr.aws/docker/library/alpine:3.20
@@ -1748,6 +2144,282 @@ Resources:
               # from the launch link can break the values file.
               yaml_str() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
 
+              # The gateways' load balancer. Users and Aerol reach a remote cell
+              # through its gateways, so their Service is an internet-facing
+              # Network Load Balancer (values-managed.yaml) that sends traffic
+              # straight to the gateway pods. The AWS Load Balancer Controller
+              # makes it: the cluster's built-in controller makes the older kind,
+              # which reaches pods through a port on every node, sandbox workers
+              # too. The controller's role may change only load balancers,
+              # listeners, target groups and security groups tagged for this
+              # cluster, and security group rules only in this VPC
+              # (LoadBalancerControllerRole). Its webhook's certificate is the
+              # chart's own, not cert-manager's, so the issuer guard needs no
+              # policy for it. Service mutation is off: the controller takes
+              # only a Service whose annotations ask for it.
+              lb_controller() {
+                STEP="installing the AWS Load Balancer Controller ${LB_CONTROLLER_VERSION}"
+                local chart="/tmp/aws-load-balancer-controller-${LB_CONTROLLER_CHART_VERSION}.tgz"
+                curl -fsSL --retry 5 -o "$chart" "https://aws.github.io/eks-charts/aws-load-balancer-controller-${LB_CONTROLLER_CHART_VERSION}.tgz"
+                checksum "$LB_CONTROLLER_SHA256" "$chart"
+                # The machines answer no metadata call from a pod (hop limit 1),
+                # so the region and VPC are given. Two features are on by
+                # default and set here so a new default cannot turn them off:
+                # listener tagging, which the role's listener calls need, and
+                # the load balancer's own security groups, which the gateways'
+                # rules name, so the clients' addresses can reach the pods.
+                cat > /tmp/values-lb-controller.yaml <<EOF
+              clusterName: "${CLUSTER_NAME}"
+              region: ${AWS_REGION}
+              vpcId: ${VPC_ID}
+              image:
+                tag: ${LB_CONTROLLER_VERSION}@${LB_CONTROLLER_IMAGE_DIGEST}
+              serviceAccount:
+                name: aws-load-balancer-controller
+              enableServiceMutatorWebhook: false
+              controllerConfig:
+                featureGates:
+                  ListenerRulesTagging: true
+                  NLBSecurityGroup: true
+              nodeSelector: { aerolvm.io/role: system }
+              EOF
+                helm upgrade --install aws-load-balancer-controller "$chart" --namespace kube-system \
+                  -f /tmp/values-lb-controller.yaml --wait --timeout 5m
+              }
+
+              # The issuer guard. The cell's root (aerolvm-root) signs the
+              # orchestrator's sub-CA, and a CA issuer signs any CA it is asked
+              # for. So only the operator may get a CA from it. cert-manager
+              # approves every request itself unless told not to (approval_off).
+              # With that off, approver-policy approves by policy
+              # (approval_policies): one policy lets a CA through aerolvm-root,
+              # and only the operator may use it. The other policies allow no
+              # CA, but for the operator webhook's own self-signed one. The two
+              # trial CAs' requests match no policy: the installer approves
+              # them, once (approve_trial_ca). So no standing right lets anyone
+              # else get a CA under the root. A trial CA's renewal, three years
+              # or more on, waits for a person (cmctl approve).
+
+              # The flag goes after the controller's last argument. The release's
+              # manifest has that line once, and the check refuses any other count.
+              approval_off() {
+                STEP="turning off cert-manager's own approval of certificate requests"
+                local flag='          - --controllers=*,-certificaterequests-approver'
+                awk -v flag="$flag" '{ print } $0 == "          - --max-concurrent-challenges=60" { print flag }' \
+                  /tmp/cert-manager.yaml >/tmp/cert-manager-approval-off.yaml
+                [ "$(grep -cxF -e "$flag" /tmp/cert-manager-approval-off.yaml)" = 1 ]
+                mv /tmp/cert-manager-approval-off.yaml /tmp/cert-manager.yaml
+              }
+
+              approver_policy() {
+                STEP="installing approver-policy ${APPROVER_POLICY_VERSION}"
+                local chart="/tmp/cert-manager-approver-policy-${APPROVER_POLICY_VERSION}.tgz"
+                helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version "$APPROVER_POLICY_VERSION" -d /tmp
+                checksum "$APPROVER_POLICY_SHA256" "$chart"
+                # It may approve for the cell's own issuers alone, so a policy
+                # written later for any other issuer approves nothing.
+                cat > /tmp/values-approver-policy.yaml <<EOF
+              image:
+                digest: ${APPROVER_POLICY_IMAGE_DIGEST}
+              app:
+                approveSignerNames:
+                  - clusterissuers.cert-manager.io/aerolvm-root
+                  - clusterissuers.cert-manager.io/aerolvm-data-plane-ca
+                  - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-selfsigned
+                  - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-ca
+              EOF
+                # With an edge, the Issuer of its certificate too
+                # (edge_approval_policy).
+                if [ -n "${DOMAIN:-}" ]; then
+                  cat >> /tmp/values-approver-policy.yaml <<'EOF'
+                  - issuers.cert-manager.io/aerolvm-system.aerolvm-edge
+              EOF
+                fi
+                helm upgrade --install cert-manager-approver-policy "$chart" --namespace cert-manager \
+                  -f /tmp/values-approver-policy.yaml --wait --timeout 5m
+                # Its webhook checks each policy, and may answer a little after
+                # its pod is ready.
+                STEP="writing the cell's certificate approval policies"
+                local i
+                for i in $(seq 1 12); do
+                  { approval_policies; edge_approval_policy; } | kubectl apply -f - >/dev/null && return 0
+                  sleep 5
+                done
+                return 1
+              }
+
+              approval_policies() {
+                cat <<'EOF'
+              # The orchestrator's sub-CA, as the operator asks for it: a CA with
+              # organization AerolVM, for at most the operator's sub-CA lifetime.
+              # Its path length and extended key usage are checked by the operator
+              # before it asks (pkg/enrollwire), and approver-policy has no field
+              # for them.
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-operator-sub-ca }
+              spec:
+                allowed:
+                  isCA: true
+                  commonName: { value: "*", required: true }
+                  subject:
+                    organizations: { values: [AerolVM], required: true }
+                  usages: ["cert sign", "crl sign", "digital signature", "server auth", "client auth"]
+                constraints:
+                  maxDuration: 8760h
+                selector:
+                  issuerRef: { name: aerolvm-root, kind: ClusterIssuer, group: cert-manager.io }
+                  namespace: { matchNames: [aerolvm-system] }
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: Role
+              metadata: { name: aerolvm-operator-sub-ca, namespace: aerolvm-system }
+              rules:
+                - apiGroups: [policy.cert-manager.io]
+                  resources: [certificaterequestpolicies]
+                  verbs: [use]
+                  resourceNames: [aerolvm-operator-sub-ca]
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: RoleBinding
+              metadata: { name: aerolvm-operator-sub-ca, namespace: aerolvm-system }
+              roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-operator-sub-ca }
+              subjects:
+                - { kind: ServiceAccount, name: aerolvm-operator, namespace: aerolvm-system }
+              ---
+              # The gateways' and workers' certificates, which the operator makes
+              # in the cell's two namespaces and cert-manager asks for
+              # (charts/aerolvm/examples/approver-policy-external-ca.yaml, less a
+              # server's names: a remote cell runs none).
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-nodes }
+              spec:
+                allowed:
+                  commonName: { value: "*", required: true }
+                  dnsNames: { values: [aerolvm-cluster-node], required: true }
+                  uris: { values: ["node:*", "aerolvm-role:ingress", "aerolvm-role:worker"], required: true }
+                  usages: ["digital signature", "server auth", "client auth"]
+                constraints:
+                  privateKey: { algorithm: ECDSA }
+                selector:
+                  issuerRef: { name: aerolvm-data-plane-ca, kind: ClusterIssuer, group: cert-manager.io }
+                  namespace: { matchNames: [aerolvm-system, aerolvm-workers] }
+              ---
+              # The operator webhook's CA, from its own self-signed Issuer (not
+              # under the cell's root), and the webhook's serving certificate.
+              # The chart's issuerRef names no group, and a request copies it,
+              # so these select by kind and name alone.
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-operator-webhook-ca }
+              spec:
+                allowed:
+                  isCA: true
+                  commonName: { value: aerolvm-operator-ca, required: true }
+                  usages: ["digital signature", "key encipherment", "cert sign"]
+                selector:
+                  issuerRef: { name: aerolvm-operator-selfsigned, kind: Issuer }
+                  namespace: { matchNames: [aerolvm-system] }
+              ---
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-operator-webhook }
+              spec:
+                allowed:
+                  dnsNames:
+                    values: [aerolvm-operator.aerolvm-system.svc, aerolvm-operator.aerolvm-system.svc.cluster.local]
+                    required: true
+                  usages: ["digital signature", "key encipherment"]
+                selector:
+                  issuerRef: { name: aerolvm-operator-ca, kind: Issuer }
+                  namespace: { matchNames: [aerolvm-system] }
+              ---
+              # cert-manager asks for the three above for the Certificates.
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: ClusterRole
+              metadata: { name: aerolvm-cert-manager-policies }
+              rules:
+                - apiGroups: [policy.cert-manager.io]
+                  resources: [certificaterequestpolicies]
+                  verbs: [use]
+                  resourceNames: [aerolvm-nodes, aerolvm-operator-webhook-ca, aerolvm-operator-webhook]
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: ClusterRoleBinding
+              metadata: { name: aerolvm-cert-manager-policies }
+              roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: aerolvm-cert-manager-policies }
+              subjects:
+                - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
+              EOF
+              }
+
+              # The edge's certificate (charts/aerolvm/templates/certificate.yaml)
+              # from its acme-dns Issuer: the cell's Domain and the names under
+              # it, for a server, and no CA. cert-manager asks for it. Nothing
+              # without a Domain.
+              edge_approval_policy() {
+                [ -n "${DOMAIN:-}" ] || return 0
+                cat <<EOF
+              ---
+              apiVersion: policy.cert-manager.io/v1alpha1
+              kind: CertificateRequestPolicy
+              metadata: { name: aerolvm-edge }
+              spec:
+                allowed:
+                  isCA: false
+                  dnsNames: { values: ["${DOMAIN}", "*.${DOMAIN}"], required: true }
+                  usages: ["digital signature", "key encipherment", "server auth"]
+                selector:
+                  issuerRef: { name: aerolvm-edge, kind: Issuer, group: cert-manager.io }
+                  namespace: { matchNames: [aerolvm-system] }
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: Role
+              metadata: { name: aerolvm-edge-policy, namespace: aerolvm-system }
+              rules:
+                - apiGroups: [policy.cert-manager.io]
+                  resources: [certificaterequestpolicies]
+                  verbs: [use]
+                  resourceNames: [aerolvm-edge]
+              ---
+              apiVersion: rbac.authorization.k8s.io/v1
+              kind: RoleBinding
+              metadata: { name: aerolvm-edge-policy, namespace: aerolvm-system }
+              roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-edge-policy }
+              subjects:
+                - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
+              EOF
+              }
+
+              approved_condition() {
+                printf '{"type":"Approved","status":"True","reason":"AerolvmStackInstaller","message":"The EKS stack installer approves this trial CA once","lastTransitionTime":"%s"}' \
+                  "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              }
+
+              # $1: a trial CA's Certificate, in cert-manager. Its request waits:
+              # no policy lets cert-manager's account get a CA. The installer
+              # approves it, once, and only while it has no verdict.
+              approve_trial_ca() {
+                local cert="$1" ready reqs cr i
+                for i in $(seq 1 60); do
+                  ready="$(kubectl -n cert-manager get certificate "$cert" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" || ready=""
+                  [ "$ready" = True ] && return 0
+                  reqs="$(kubectl -n cert-manager get certificaterequests -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}')" || reqs=""
+                  for cr in $(printf '%s\n' "$reqs" | awk -v c="$cert" '$2 == c && NF == 2 {print $1}'); do
+                    # Appended to its conditions; a request with none yet has no
+                    # list to append to. One that fails is tried again next round.
+                    kubectl -n cert-manager patch certificaterequest "$cr" --subresource=status --type=json \
+                      -p "[{\"op\":\"add\",\"path\":\"/status/conditions/-\",\"value\":$(approved_condition)}]" >/dev/null 2>&1 ||
+                      kubectl -n cert-manager patch certificaterequest "$cr" --subresource=status --type=json \
+                        -p "[{\"op\":\"add\",\"path\":\"/status/conditions\",\"value\":[$(approved_condition)]}]" >/dev/null ||
+                      echo "CertificateRequest ${cr} is not approved yet; trying again"
+                  done
+                  sleep 5
+                done
+                return 1
+              }
+
               # The cell's own root and data-plane CAs, a trial root through
               # cert-manager: a self-signed root that signs the data-plane CA (the
               # gateways' and workers' certificates) and, through the operator,
@@ -1844,8 +2516,22 @@ Resources:
               # Before helm: the CAs, the data-plane CA's chain and pin, the key
               # store's settings, the token, and the chart values of a remote cell.
               managed_setup() {
+                # A public load balancer only with the edge: without a Domain the
+                # gateways serve the API in plain HTTP, which must not face the
+                # internet.
+                if [ -n "${DOMAIN:-}" ]; then
+                  lb_controller
+                fi
+                approver_policy
+
                 STEP="making the cell's root and data-plane CAs"
                 trial_cas | kubectl apply -f -
+                local cert
+                for cert in aerolvm-root aerolvm-data-plane-ca; do
+                  STEP="approving the cell's trial CA ${cert} (its request waits in namespace cert-manager)"
+                  approve_trial_ca "$cert"
+                done
+                STEP="making the cell's root and data-plane CAs"
                 kubectl -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca \
                   --for=condition=Ready --timeout=5m
 
@@ -1910,6 +2596,46 @@ Resources:
                       keyStoreSecret: aerolvm-key-store
                       provider: awskms
                     subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
+              EOF
+                [ -n "${DOMAIN:-}" ] || return 0
+
+                # The edge: the gateways' Service becomes an internet-facing
+                # Network Load Balancer that the controller (lb_controller) points
+                # at the gateway pods' own addresses. The name is under Aerol's
+                # zone (records: aerol). The acme-dns login comes in the
+                # enrollment trade, which the operator writes to the Secret named
+                # here.
+                # The gateways see each client's own address
+                # (preserve_client_ip): a target group of pod addresses keeps it
+                # off by default. The controller's rule on the pods' security
+                # group names the load balancer's own group, so no client
+                # address range is opened on them. Kubernetes still gives the
+                # Service a port on every machine (a NodePort for 443 and 2220,
+                # and one for its health check): the load balancer never uses
+                # them, and they are open only inside the cluster's security
+                # group, on machines with no public address. Turning them off
+                # needs a field in the AerolCluster API (issue #2684).
+                STEP="writing the chart values of the cell's edge"
+                local q_domain q_acme
+                q_domain="$(yaml_str "$DOMAIN")"
+                q_acme="$(yaml_str "$ACME_DNS_HOST")"
+                cat > /tmp/values-edge.yaml <<EOF
+              edge:
+                enabled: true
+                domain: ${q_domain}
+                records: aerol
+                acmeDNS:
+                  host: ${q_acme}
+                  loginSecret: aerolvm-acme-dns-login
+              cluster:
+                gateways:
+                  service:
+                    type: LoadBalancer
+                    annotations:
+                      service.beta.kubernetes.io/aws-load-balancer-type: external
+                      service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+                      service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+                      service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: preserve_client_ip.enabled=true
               EOF
               }
 
@@ -2011,26 +2737,81 @@ Resources:
                 # At most 30 minutes, and never past 50 minutes into the build:
                 # CodeBuild stops it at 55 (TimeoutInMinutes), and a stopped build
                 # cannot say where the enrollment got to. CODEBUILD_START_TIME is
-                # the build's start, in milliseconds.
-                local wait_s=1800 now
+                # the build's start, in milliseconds. The steps before may have
+                # used up that time: with under a minute left, it looks once
+                # and answers, while the answer can still reach CloudFormation.
+                # A cell that has already linked (a slow update) still passes.
+                # That one look is bound too (--request-timeout), so a slow API
+                # server cannot use up the time the answer needs. With a Domain
+                # the wait ends at 40 minutes instead, so the edge's certificate
+                # always has about 10 more: a cell that links late would
+                # otherwise fail for want of time, and each retry would spend
+                # one of the five certificates a week Let's Encrypt gives a name.
+                local wait_s=1800 now waited="" end_min=50
+                [ -z "${DOMAIN:-}" ] || end_min=40
                 if [ -n "${CODEBUILD_START_TIME:-}" ]; then
                   now="$(date +%s)"
-                  wait_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
+                  wait_s=$((CODEBUILD_START_TIME / 1000 + end_min * 60 - now))
                   [ "$wait_s" -le 1800 ] || wait_s=1800
-                  [ "$wait_s" -ge 60 ] || wait_s=60
                 fi
-                if ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
+                if [ "$wait_s" -lt 60 ]; then
+                  kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=0s --request-timeout=20s ||
+                    waited="the build had no time left to wait, and"
+                elif ! kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout="${wait_s}s"; then
+                  waited="after ${wait_s} s"
+                fi
+                if [ -n "$waited" ]; then
                   local where
                   where="$(kubectl -n aerolvm-system get aerolcluster aerolvm \
                     -o jsonpath='{range .status.conditions[?(@.type=="Enrolled")]}{.reason}: {.message}{end}' 2>/dev/null)" || where=""
-                  echo "The cell did not link to Aerol in ${wait_s} s. Its Enrolled condition: ${where:-none yet}"
-                  STEP="waiting for the cell to link to Aerol: after ${wait_s} s its enrollment is at ${where:-no Enrolled condition yet}"
+                  echo "The cell has not linked to Aerol. Its Enrolled condition: ${where:-none yet}"
+                  STEP="waiting for the cell to link to Aerol: ${waited} its enrollment is at ${where:-no Enrolled condition yet}"
                   exit 1
                 fi
                 kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found >/dev/null
+
+                # The edge's certificate comes through acme-dns once the cell has
+                # linked: the trade carries the acme-dns login. Without it
+                # https://<Domain> serves nothing, so the stack fails. At most
+                # 10 minutes, and never past 50 minutes into the build; with
+                # under a minute left, one look, bound like the enrollment's.
+                if [ -n "${DOMAIN:-}" ]; then
+                  STEP="waiting for the edge's certificate"
+                  local edge_s=600 why rt=""
+                  if [ -n "${CODEBUILD_START_TIME:-}" ]; then
+                    now="$(date +%s)"
+                    edge_s=$((CODEBUILD_START_TIME / 1000 + 50 * 60 - now))
+                    [ "$edge_s" -le 600 ] || edge_s=600
+                    [ "$edge_s" -ge 60 ] || edge_s=0
+                  fi
+                  [ "$edge_s" -gt 0 ] || rt=--request-timeout=20s
+                  if ! kubectl -n aerolvm-system wait certificate/aerolvm-edge --for=condition=Ready --timeout="${edge_s}s" ${rt:+"$rt"}; then
+                    why="$(kubectl -n aerolvm-system get certificate aerolvm-edge \
+                      -o jsonpath='{range .status.conditions[?(@.type=="Ready")]}{.reason}: {.message}{end}' 2>/dev/null)" || why=""
+                    echo "The edge's certificate is not ready. Its Ready condition: ${why:-none yet}"
+                    STEP="waiting for the edge's certificate: after ${edge_s} s it is at ${why:-no Ready condition yet}"
+                    exit 1
+                  fi
+                fi
+
+                # The security checks, as on a stack that runs its own
+                # orchestrator, less the probe sandboxes: they need an API token,
+                # and a remote cell's come from Aerol's orchestrator. A CLI from
+                # before --no-probes would fail every probe row, so it is not run.
+                STEP="checking the cell with aerolvm k8s verify --no-probes"
+                local verify help
+                help="$(aerolvm k8s verify --help 2>&1)" || true
+                if [[ "$help" == *--no-probes* ]]; then
+                  verify="passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login to test the sandboxes' walls"
+                  cosign_tool || warn "cosign ${COSIGN_VERSION} could not be installed, so verify cannot check the images' signatures"
+                  if ! aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --no-probes; then
+                    verify="failed: read the installer log (log group ${LOG_GROUP})"
+                  fi
+                else
+                  verify="not run: the aerolvm CLI ${AEROLVM_VERSION} has no k8s verify --no-probes, and verify's sandbox probes need an API token from Aerol's orchestrator; run it after aerolvm login"
+                fi
                 trap - EXIT
-                respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running and linked to Aerol." \
-                  "not run: the cell is linked to Aerol (Enrolled), and aerolvm k8s verify needs an API token from Aerol's orchestrator for its sandbox probes; run it after aerolvm login"
+                respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running and linked to Aerol." "$verify"
               }
 
               install_aerolvm() {
@@ -2060,6 +2841,13 @@ Resources:
                 STEP="installing cert-manager ${CERT_MANAGER_VERSION}"
                 fetch /tmp/cert-manager.yaml "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
                 checksum "$CERT_MANAGER_SHA256" /tmp/cert-manager.yaml
+                # Managed mode: cert-manager's own approval off, in the manifest
+                # itself, so no apply ever turns it back on (the issuer guard,
+                # approval_off).
+                if [ -n "${API_URL:-}" ]; then
+                  approval_off
+                  STEP="installing cert-manager ${CERT_MANAGER_VERSION}"
+                fi
                 kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml >/dev/null
                 kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
 
@@ -2245,6 +3033,9 @@ Resources:
                 if [ -n "${API_URL:-}" ]; then
                   managed_setup
                   managed_args=(-f /tmp/values-managed.yaml)
+                  if [ -n "${DOMAIN:-}" ]; then
+                    managed_args+=(-f /tmp/values-edge.yaml)
+                  fi
                   STEP="installing AerolVM ${AEROLVM_VERSION}"
                 fi
                 # RaftLogDisk: a values file of its own, so a stack with it Disabled
@@ -2428,6 +3219,12 @@ Resources:
                     sleep 10
                   done
                   [ "$gone" = true ] || warn "some server disks may remain: EBS volumes tagged kubernetes.io/created-for/pvc/namespace=aerolvm-system"
+                  # The edge's load balancer went with the gateways' Service, which
+                  # the controller holds with a finalizer: so it goes only now.
+                  if [ -n "${DOMAIN:-}" ] && helm status aws-load-balancer-controller --namespace kube-system >/dev/null 2>&1; then
+                    helm uninstall aws-load-balancer-controller --namespace kube-system --wait --timeout 5m ||
+                      warn "helm uninstall aws-load-balancer-controller failed"
+                  fi
                   kubectl delete nodepools.karpenter.sh --all --timeout=10m || warn "the Karpenter NodePools were not deleted in time"
                   kubectl delete ec2nodeclasses.karpenter.k8s.aws --all --timeout=5m || warn "the EC2NodeClasses were not deleted in time"
                   helm uninstall karpenter --namespace kube-system --wait --timeout 5m || warn "helm uninstall karpenter failed"
@@ -2467,6 +3264,55 @@ Resources:
                       ;;
                   esac
                 done
+
+                if [ -n "${DOMAIN:-}" ]; then
+                  # Only when the controller could not remove them: the cluster
+                  # was unreachable, or the Service's finalizer did not run. A load
+                  # balancer holds its subnets. The controller's security groups
+                  # go after the cluster, which holds rules that name them
+                  # (NetworkCleanup).
+                  STEP="removing load balancers the edge left behind"
+                  local lbs lb tgs tg
+                  lbs="$(aws resourcegroupstaggingapi get-resources --region "$AWS_REGION" \
+                    --tag-filters "Key=elbv2.k8s.aws/cluster,Values=${CLUSTER_NAME}" \
+                    --resource-type-filters elasticloadbalancing:loadbalancer \
+                    --query 'ResourceTagMappingList[].ResourceARN' --output text)"
+                  # The tag lookup can still list one that is already gone, and
+                  # then the delete, allowed only on a resource tagged for this
+                  # cluster, is refused: a warning, not a failed delete.
+                  for lb in $lbs; do
+                    aws elbv2 delete-load-balancer --region "$AWS_REGION" --load-balancer-arn "$lb" ||
+                      warn "load balancer ${lb} was not deleted"
+                  done
+                  # Then each one is waited for and read alone: a read of several
+                  # answers LoadBalancerNotFound when any one is gone, and the
+                  # waiter takes that as all gone. One still there holds its
+                  # subnets, so the delete stops here and names it, not later at
+                  # the VPC with a reason that does not.
+                  local left="" out
+                  for lb in $lbs; do
+                    aws elbv2 wait load-balancers-deleted --region "$AWS_REGION" --load-balancer-arns "$lb" || :
+                    if out="$(aws elbv2 describe-load-balancers --region "$AWS_REGION" --load-balancer-arns "$lb" \
+                      --query 'LoadBalancers[].State.Code' --output text 2>&1)"; then
+                      left="${left}${left:+, }${lb} (${out%%$'\n'*})"
+                    elif [[ "$out" != *LoadBalancerNotFound* ]]; then
+                      left="${left}${left:+, }${lb} (it could not be read: ${out%%$'\n'*})"
+                    fi
+                  done
+                  if [ -n "$left" ]; then
+                    echo "The edge's load balancers are not all gone: ${left}"
+                    STEP="removing load balancers the edge left behind: still there after the wait: ${left}"
+                    exit 1
+                  fi
+                  tgs="$(aws resourcegroupstaggingapi get-resources --region "$AWS_REGION" \
+                    --tag-filters "Key=elbv2.k8s.aws/cluster,Values=${CLUSTER_NAME}" \
+                    --resource-type-filters elasticloadbalancing:targetgroup \
+                    --query 'ResourceTagMappingList[].ResourceARN' --output text)"
+                  for tg in $tgs; do
+                    aws elbv2 delete-target-group --region "$AWS_REGION" --target-group-arn "$tg" ||
+                      warn "target group ${tg} was not deleted"
+                  done
+                fi
 
                 trap - EXIT
                 respond SUCCESS "AerolVM is removed.${WARNINGS:+ Warnings: $WARNINGS}"
@@ -2604,14 +3450,20 @@ Resources:
                           print("could not delete", e["NetworkInterfaceId"], err)
                   quiet = quiet + 1 if not stale and not leaving else 0
                   time.sleep(20)
-              groups = ec2.describe_security_groups(Filters=[
-                  {"Name": "vpc-id", "Values": [vpc]},
-                  {"Name": "tag:aws:eks:cluster-name", "Values": [props["ClusterName"]]},
-              ])["SecurityGroups"]
+              # The cluster's security group, then the edge's: the AWS Load
+              # Balancer Controller's groups for its load balancer, which the
+              # cluster's group may name in its rules. Normally the controller
+              # removed them already.
+              groups = []
+              for tag in ("aws:eks:cluster-name", "elbv2.k8s.aws/cluster"):
+                  groups += ec2.describe_security_groups(Filters=[
+                      {"Name": "vpc-id", "Values": [vpc]},
+                      {"Name": "tag:" + tag, "Values": [props["ClusterName"]]},
+                  ])["SecurityGroups"]
               for g in groups:
                   try:
                       ec2.delete_security_group(GroupId=g["GroupId"])
-                      print("deleted the cluster security group", g["GroupId"])
+                      print("deleted the security group", g["GroupId"])
                   except ec2.exceptions.ClientError as err:
                       # EKS may delete it at the same moment.
                       if err.response["Error"]["Code"] != "InvalidGroup.NotFound":
@@ -2933,7 +3785,7 @@ Resources:
               # Checked on the first update from an older template too (no old
               # values): that update is most often an upgrade, a typo there is
               # likely, and a release does not leave GHCR.
-              keys = ("AerolvmVersion", "NitroSandboxes", "NestedVirtSandboxes")
+              keys = ("AerolvmVersion", "NitroSandboxes", "NestedVirtSandboxes", "ApiUrl")
               if old and unchanged(p, old, ctx, *keys):
                   return
               try:
@@ -2951,6 +3803,12 @@ Resources:
                   bad("AerolVM %s has no Nitro worker pools; NitroSandboxes needs a newer release." % version)
               if p["NestedVirtSandboxes"] == "Enabled" and not (re.search(r"(?m)^    warmPool:", values) and sized):
                   bad("AerolVM %s has no Firecracker with nested virtualization; NestedVirtSandboxes needs "
+                      "a newer release." % version)
+              # A remote cell made from Aerol's console starts with the one-time
+              # token, which the operator trades only from the release that has
+              # enrollmentTokenSecret.
+              if p.get("ApiUrl") and not re.search(r"(?m)^ +enrollmentTokenSecret:", values):
+                  bad("AerolVM %s cannot enroll a cell with the token from Aerol's console; managed mode needs "
                       "a newer release." % version)
 
 
@@ -3096,12 +3954,6 @@ Resources:
 
 
           MANAGED_INPUTS = ("ApiUrl", "JoinUrl", "LinkEndpoints", "EnrollUrl", "EnrollmentToken")
-          # The installer does not install a remote cell yet: until it does,
-          # a managed stack would make its AWS parts and then a cell that runs
-          # its own orchestrator, with the token unused. So it is refused.
-          MANAGED_NOT_READY = ("This template cannot install managed mode yet: it makes managed mode's AWS parts, "
-                               "and the install steps that use them come in a later release. Leave ApiUrl, JoinUrl, "
-                               "LinkEndpoints, EnrollUrl and EnrollmentToken empty.")
 
 
           def https_address(value):
@@ -3163,8 +4015,29 @@ Resources:
                       if not host or not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
                           bad("LinkEndpoints must be host:port addresses separated by commas, like "
                               "link.cell-1.example:443; %s is not one." % ep)
-              if ctx["running"] is None:
-                  bad(MANAGED_NOT_READY)
+
+
+          def check_edge(p, old, ctx, bad):
+              # The edge comes whole from the launch link, in managed mode only.
+              domain, acme = p.get("Domain", ""), p.get("AcmeDnsHost", "")
+              if (domain or acme) and not p.get("ApiUrl"):
+                  bad("Domain and AcmeDnsHost are for managed mode (ApiUrl set) only. Leave them empty for a "
+                      "stack that runs its own orchestrator.")
+                  return
+              if bool(domain) != bool(acme):
+                  bad("Domain and AcmeDnsHost come together from the Aerol console's launch link: set both, "
+                      "or leave both empty.")
+                  return
+              if ctx["running"] is not None and old:
+                  # The cell's certificate and its load balancer are for this
+                  # name; Aerol's side holds it too.
+                  for name in ("Domain", "AcmeDnsHost"):
+                      if p.get(name, "") != old.get(name, ""):
+                          bad("%s cannot change on a running stack: it is %s. Set it back, or make a new stack "
+                              "from the Aerol console's launch link." % (name, old.get(name) or "empty"))
+              if acme and not https_address(acme):
+                  bad("AcmeDnsHost must be an https address with nothing after the host but a port, like "
+                      "https://acme.edge.example, not %s." % acme)
 
 
           # Every template parameter and what checks it here. A parameter
@@ -3191,6 +4064,8 @@ Resources:
               "LinkEndpoints": check_managed,
               "EnrollUrl": check_managed,
               "EnrollmentToken": check_managed,
+              "Domain": check_edge,
+              "AcmeDnsHost": check_edge,
           }
           # Not parameters: the stack name, existing clusters and quotas.
           STACK_CHECKS = [check_cluster_name, check_vcpu_quota, check_public_access]
@@ -3317,6 +4192,8 @@ Resources:
       # Whether it is set, never the token itself: the check needs no more,
       # and the Lambda's event is not masked as a NoEcho parameter is.
       EnrollmentToken: !If [HasEnrollmentToken, set, ""]
+      Domain: !Ref Domain
+      AcmeDnsHost: !Ref AcmeDnsHost
       WorkerAllocMiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, AllocMiB]
       WorkerMemoryGiB: !FindInMap [WorkerMachine, !Ref WorkerInstanceType, MemoryGiB]
 
@@ -3371,6 +4248,14 @@ Resources:
       # token. The installer also checks that Secrets Manager hands it the
       # token with this fingerprint.
       ENROLLMENT_TOKEN_FINGERPRINT: !If [Managed, !GetAtt EnrollmentTokenFingerprint.Fingerprint, !Ref AWS::NoValue]
+      # The edge (HasEdge). The controller's identity is named so Install
+      # waits for it: a controller pod that starts before its Pod Identity
+      # association has no AWS credentials. The machines answer no metadata
+      # call from a pod, so the controller is given the VPC.
+      DOMAIN: !If [HasEdge, !Ref Domain, !Ref AWS::NoValue]
+      ACME_DNS_HOST: !If [HasEdge, !Ref AcmeDnsHost, !Ref AWS::NoValue]
+      VPC_ID: !If [HasEdge, !Ref Vpc, !Ref AWS::NoValue]
+      LB_CONTROLLER_IDENTITY: !If [HasEdge, !GetAtt LoadBalancerControllerIdentity.AssociationArn, !Ref AWS::NoValue]
       NITRO_MEMPOOL: !If [NitroPoolForType, !FindInMap [WorkerMachine, !Ref WorkerInstanceType, NitroPool], !Sub "${NitroMemoryPoolGiB}G@0"]
 
 Outputs:
@@ -3383,9 +4268,16 @@ Outputs:
   Step1Kubeconfig:
     Description: Point kubectl at the cluster.
     Value: !Sub aws eks update-kubeconfig --region ${AWS::Region} --name ${Cluster}
+  # A remote cell has no admin token: its API tokens are made on Aerol's
+  # orchestrator, and its gateways refuse the admin token from the network.
   Step2Token:
+    Condition: NotManaged
     Description: The admin API token (SB_PAT_TOKEN).
     Value: export SB_PAT_TOKEN="$(kubectl -n aerolvm-system get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)"
+  Step2Login:
+    Condition: Managed
+    Description: Log in to Aerol's orchestrator, which makes this cell's API tokens. Then run aerolvm k8s verify to test the sandboxes' walls.
+    Value: !Sub aerolvm login ${ApiUrl}
   Step3Api:
     Description: Reach the API from your machine (SB_API_URL=http://127.0.0.1:21212). Apps in the cluster use InClusterApiUrl.
     Value: kubectl -n aerolvm-system port-forward svc/aerolvm-gateway 21212:21212
@@ -3395,3 +4287,13 @@ Outputs:
   InstallerLog:
     Description: The installer's and the helper Lambda's log, for when something goes wrong.
     Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/${InstallerLogs}
+  # The edge, in managed mode. Without a Domain the cell has no public
+  # address: users reach its sandboxes only through Aerol's orchestrator.
+  Edge:
+    Condition: HasEdge
+    Description: The cell's public address. Its gateways serve the API and the sandboxes' links here, behind an internet-facing Network Load Balancer.
+    Value: !Sub https://${Domain}
+  NoEdge:
+    Condition: ManagedWithoutEdge
+    Description: This cell has no public edge (no Domain), so no load balancer faces the internet. Make a new stack from the Aerol console's launch link to add one.
+    Value: none

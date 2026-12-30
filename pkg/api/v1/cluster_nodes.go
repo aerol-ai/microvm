@@ -209,6 +209,48 @@ func (h *handlers) clusterInternalDeniedNodes(w http.ResponseWriter, r *http.Req
 	apihttp.WriteJSON(w, http.StatusOK, resp)
 }
 
+// deniedNodeView is one deleted node in GET /v1/cluster/denied-nodes.
+// ExpiresAt is when every certificate the node could hold has ended; a
+// record written before the field has none.
+type deniedNodeView struct {
+	NodeID    string     `json:"node_id"`
+	Role      string     `json:"role,omitempty"`
+	DeniedAt  time.Time  `json:"denied_at"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+}
+
+// clusterDeniedNodes lists the deleted nodes the cluster refuses, for
+// `aerolvm get deniednodes`: the admin's check after a restore that the
+// nodes deleted since the backup are denied again
+// (setup/runbooks/backup-restore.md). The peer route above serves the
+// same set to mirrors; this one is fleet.admin and reads the whole set.
+// A node with no deny set (single-node) has none to list.
+func (h *handlers) clusterDeniedNodes(w http.ResponseWriter, r *http.Request) {
+	var c cluster.Client
+	if h.deps.Service != nil {
+		c = h.deps.Service.Cluster()
+	}
+	out := struct {
+		Nodes   []deniedNodeView `json:"nodes"`
+		Version uint64           `json:"version"`
+	}{Nodes: []deniedNodeView{}}
+	if src, ok := c.(cluster.DeniedNodesSource); ok {
+		// since 0: the whole set. No news means a set never written.
+		if resp, changed := src.DeniedNodes(0); changed {
+			out.Version = resp.Version
+			for _, rec := range resp.Nodes {
+				v := deniedNodeView{NodeID: rec.NodeID, Role: rec.Role, DeniedAt: time.Unix(0, rec.DeniedUnixNano).UTC()}
+				if rec.ExpiresUnixNano != 0 {
+					at := time.Unix(0, rec.ExpiresUnixNano).UTC()
+					v.ExpiresAt = &at
+				}
+				out.Nodes = append(out.Nodes, v)
+			}
+		}
+	}
+	apihttp.WriteJSON(w, http.StatusOK, out)
+}
+
 // peerDenied reports a deleted peer on the public API's internal routes.
 func peerDenied(d Deps, peerID string) bool {
 	if d.Service == nil {

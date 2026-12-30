@@ -330,7 +330,11 @@ type k8sVerifyOptions struct {
 	// probeRuntimesSet is a --probe-runtimes given on purpose: without it,
 	// a pod-mode install is probed with the runtimes it offers.
 	probeRuntimesSet bool
-	skipSignatures   bool
+	// noProbes is --no-probes: verify makes no probe sandbox, so it needs
+	// no AerolVM API login. A remote cell's API tokens come from the
+	// orchestrator, which an installer has none of (packaging/eks).
+	noProbes       bool
+	skipSignatures bool
 	// sealedProbe runs the sealed probe (k8s_sealedprobe.go), opt-in: it
 	// makes a confidential sandbox from sealedProbeImage ("" for the
 	// release's), with the AWS role sealedProbeRoleTag and
@@ -1352,6 +1356,12 @@ func k8sOtherPodTargets(ctx context.Context, env k8sEnv) []string {
 // reach its egress gateway's ports by design, so those are left out here:
 // whose gateway a sandbox reaches is k8sCrossWorkerGateways's to try.
 func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions) []k8sCheck {
+	if o.noProbes {
+		// A skip, never a pass: the walls went untested, and the row says
+		// so where a probe's row would be.
+		return []k8sCheck{{Name: strings.Replace(k8sRuleProbe, "<runtime>", strings.Join(o.probeRuntimes, " or "), 1),
+			Result: k8sSkip, Detail: k8sNoProbesSkip}}
+	}
 	var targets []string
 	seen := map[string]bool{}
 	for _, p := range pods {
@@ -1438,6 +1448,21 @@ func k8sProbe(ctx context.Context, env k8sEnv, pods []k8sPod, o k8sVerifyOptions
 			Result: k8sFail, Detail: k8sNothingProbed})
 	}
 	return checks
+}
+
+// k8sNoProbesSkip is the probe row's detail with --no-probes.
+const k8sNoProbesSkip = "--no-probes: no probe sandbox was made, so no sandbox's walls were tested; run verify again without it once you can log in to the AerolVM API"
+
+// k8sNoProbesError is why --no-probes cannot go with other flags: each of
+// them asks for a probe it would leave out.
+func k8sNoProbesError(o k8sVerifyOptions) string {
+	switch {
+	case o.noProbes && o.sealedProbe:
+		return "--sealed-probe makes a probe sandbox: leave out --no-probes"
+	case o.noProbes && o.probeRuntimesSet:
+		return "--probe-runtimes names the runtimes to probe: leave it out with --no-probes"
+	}
+	return ""
 }
 
 // k8sNothingProbed is the probe rules' answer when every runtime was
@@ -1984,6 +2009,7 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&kubeContext, "kube-context", "", "")
 	fs.StringVar(&o.probeImage, "probe-image", "alpine:3.20", "")
 	fs.StringVar(&runtimes, "probe-runtimes", "", "")
+	fs.BoolVar(&o.noProbes, "no-probes", false, "")
 	fs.BoolVar(&o.skipSignatures, "skip-signatures", false, "")
 	fs.BoolVar(&o.sealedProbe, "sealed-probe", false, "")
 	fs.StringVar(&o.sealedProbeImage, "sealed-probe-image", "", "")
@@ -2007,6 +2033,9 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 		return a.usageError(c, "k8s", "%s", msg)
 	}
 	o.probeRuntimesSet = runtimes != ""
+	if msg := k8sNoProbesError(o); msg != "" {
+		return a.usageError(c, "k8s", "%s", msg)
+	}
 	if !o.probeRuntimesSet {
 		runtimes = "docker,gvisor"
 	}
@@ -2189,6 +2218,7 @@ Usage: aerolvm k8s verify [--namespace aerolvm] [--worker-namespace <ns>]
                           [--release aerolvm] [--cluster <name>]
                           [--kube-context <name>] [--skip-signatures]
                           [--probe-image alpine:3.20] [--probe-runtimes docker,gvisor]
+                          [--no-probes]
                           [--sealed-probe [--sealed-probe-image <image>]
                            [--role-tag <tag> --aws-role-arn <arn>]
                            [--sealed-probe-control <host:port>]
@@ -2272,7 +2302,10 @@ name, the release name by default.
 It reads the cluster with your kubectl, and creates the probe sandboxes
 through the AerolVM API you are logged in to (aerolvm login, or SB_API_URL
 and SB_PAT_TOKEN, for example through kubectl port-forward). The probe
-sandboxes are deleted afterwards. Ctrl-C stops the run and deletes them
+sandboxes are deleted afterwards. --no-probes leaves them out, and with
+them the login: each probe row is then a skip, never a pass. Use it where
+no API token exists yet, such as an installer of a remote cell, whose
+tokens come from the orchestrator. Ctrl-C stops the run and deletes them
 first (it then exits 130); a second Ctrl-C stops at once and names each
 probe sandbox that may be left. Each probe sandbox also has a 30-minute
 idle-destroy timer, so the server deletes one verify could not. It reads

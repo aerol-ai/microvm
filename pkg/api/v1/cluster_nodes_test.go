@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
@@ -251,6 +252,58 @@ func TestInternalDeniedNodesRoute(t *testing.T) {
 	if rr.Code != http.StatusNotFound {
 		t.Fatalf("no service = %d", rr.Code)
 	}
+}
+
+// TestClusterDeniedNodesRoute: the admin's list of deleted nodes, through
+// the real mux, reads the whole set (since 0) and turns its times into
+// RFC 3339. A record from before the expiry field has no expires_at. A set
+// never written, a node with no deny set (single-node) and no service all
+// answer an empty list, never 404 or 304.
+func TestClusterDeniedNodesRoute(t *testing.T) {
+	type view struct {
+		Nodes []struct {
+			NodeID    string     `json:"node_id"`
+			Role      string     `json:"role"`
+			DeniedAt  time.Time  `json:"denied_at"`
+			ExpiresAt *time.Time `json:"expires_at"`
+		} `json:"nodes"`
+		Version uint64 `json:"version"`
+	}
+	denied := time.Date(2026, 12, 28, 3, 10, 0, 0, time.UTC)
+	expires := denied.Add(90 * 24 * time.Hour)
+	stub := newNodeStub()
+	stub.deniedSince = 99
+	stub.denied, stub.deniedNews = cluster.DeniedNodesResponse{Version: 41, Nodes: []cluster.NodeDenyRecord{
+		{NodeID: "wkr-1", Role: config.NodeRoleWorker, DeniedUnixNano: denied.UnixNano(), ExpiresUnixNano: expires.UnixNano()},
+		{NodeID: "wkr-old", DeniedUnixNano: denied.UnixNano()},
+	}}, true
+	rr := serve(nodeRoutesMux(t, stub), http.MethodGet, "/v1/cluster/denied-nodes")
+	var got view
+	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &got) != nil {
+		t.Fatalf("GET denied-nodes = %d %s", rr.Code, rr.Body.String())
+	}
+	if stub.deniedSince != 0 || got.Version != 41 || len(got.Nodes) != 2 {
+		t.Fatalf("read since %d, answer %+v", stub.deniedSince, got)
+	}
+	if n := got.Nodes[0]; n.NodeID != "wkr-1" || n.Role != config.NodeRoleWorker || !n.DeniedAt.Equal(denied) || n.ExpiresAt == nil || !n.ExpiresAt.Equal(expires) {
+		t.Fatalf("first record = %+v", n)
+	}
+	if n := got.Nodes[1]; n.NodeID != "wkr-old" || n.Role != "" || n.ExpiresAt != nil || strings.Contains(rr.Body.String(), `"role":""`) {
+		t.Fatalf("record without an expiry = %+v in %s", n, rr.Body.String())
+	}
+
+	empty := func(name string, h *handlers) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		h.clusterDeniedNodes(rr, httptest.NewRequest(http.MethodGet, "/v1/cluster/denied-nodes", nil))
+		if rr.Code != http.StatusOK || strings.TrimSpace(rr.Body.String()) != `{"nodes":[],"version":0}` {
+			t.Fatalf("%s = %d %s", name, rr.Code, rr.Body.String())
+		}
+	}
+	stub.deniedNews = false
+	empty("a set never written", drainTestHandler(t, stub))
+	empty("single-node", drainTestHandler(t, cluster.NewNoop("solo", "http://solo", "")))
+	empty("no service", &handlers{})
 }
 
 // A deleted node's cert still verifies, but the public API's internal
