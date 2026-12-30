@@ -198,11 +198,12 @@ func (unavailableSecretAuditSink) Emit(SecretAuditEvent) {
 
 type auditWriteReq struct {
 	ev                    SecretAuditEvent
-	durable               chan error // when non-nil, report the fsynced event result
-	sync                  chan error // when non-nil, writer fsyncs after draining prior work
-	pruneCutoff           time.Time  // when non-zero, rewrite file dropping older events
-	pruneExportCursorPath string     // require cursor to cover the locked file generation/size
-	pruneWitnessedHead    string     // require the locked chain tip to equal this witnessed head
+	durable               chan error  // when non-nil, report the fsynced event result
+	sync                  chan error  // when non-nil, writer fsyncs after draining prior work
+	pruneCutoff           time.Time   // when non-zero, rewrite file dropping older events
+	pruneExportCursorPath string      // require cursor to cover the locked file generation/size
+	pruneWitnessedHead    string      // require the locked chain tip to equal this witnessed head
+	pruneAnchor           pruneAnchor // cut a stub only before the witness's retention anchor (#2666)
 	pruneDone             chan error
 	// batch, with batchDone, is one contiguous fsynced append of records as
 	// given (EmitDurableBatch).
@@ -974,7 +975,7 @@ func (s *fileAuditSink) loop() {
 			}
 			flushGap()
 			if next.pruneDone != nil {
-				next.pruneDone <- s.pruneLocked(next.pruneCutoff, next.pruneExportCursorPath, next.pruneWitnessedHead)
+				next.pruneDone <- s.pruneLockedAnchored(next.pruneCutoff, next.pruneExportCursorPath, next.pruneWitnessedHead, next.pruneAnchor)
 				continue
 			}
 			if next.batchDone != nil {
@@ -1027,7 +1028,7 @@ func (s *fileAuditSink) loop() {
 					case control.batchDone != nil:
 						control.batchDone <- s.appendBatchAsGiven(control.batch)
 					default:
-						control.pruneDone <- s.pruneLocked(control.pruneCutoff, control.pruneExportCursorPath, control.pruneWitnessedHead)
+						control.pruneDone <- s.pruneLockedAnchored(control.pruneCutoff, control.pruneExportCursorPath, control.pruneWitnessedHead, control.pruneAnchor)
 					}
 					continue
 				}
@@ -2196,6 +2197,12 @@ func (s *fileAuditSink) Prune(cutoff time.Time) error {
 // close the append-between-check-and-prune window without blocking audit writes
 // on an external service.
 func (s *fileAuditSink) pruneWithGuards(cutoff time.Time, exportCursorPath, witnessedHead string) error {
+	return s.pruneWithAnchor(cutoff, exportCursorPath, witnessedHead, pruneAnchor{})
+}
+
+// pruneWithAnchor is pruneWithGuards for a node with an external witness:
+// it cuts a stub only before anchor's record (#2666).
+func (s *fileAuditSink) pruneWithAnchor(cutoff time.Time, exportCursorPath, witnessedHead string, anchor pruneAnchor) error {
 	if s == nil {
 		return nil
 	}
@@ -2209,6 +2216,7 @@ func (s *fileAuditSink) pruneWithGuards(cutoff time.Time, exportCursorPath, witn
 		pruneCutoff:           cutoff,
 		pruneExportCursorPath: strings.TrimSpace(exportCursorPath),
 		pruneWitnessedHead:    strings.TrimSpace(witnessedHead),
+		pruneAnchor:           anchor,
 		pruneDone:             done,
 	}
 	s.sendMu.RUnlock()
@@ -2231,7 +2239,25 @@ func (s *fileAuditSink) withAuditFileLock(fn func() error) error {
 	return auditlog.WithFileLock(lockPath, fn)
 }
 
+// pruneAnchor is what a prune cuts stubs before (#2666). required is false
+// with no external witness: then nothing can prove a stub, and the prune
+// cuts every expired record behind a newer one, as before. With one, the
+// prune cuts a stub only at or before the record of head, the witness's
+// retention anchor (auditlog.RetentionAnchor), so the offline verifier can
+// prove it: a stub after it would stay unproven there. head is "" when the
+// witness has no anchor to give, and then the prune cuts no stub; an
+// expired record waits whole until a later prune can cut it, or drop it
+// with the start of the log.
+type pruneAnchor struct {
+	required bool
+	head     string
+}
+
 func (s *fileAuditSink) pruneLocked(cutoff time.Time, exportCursorPath, witnessedHead string) error {
+	return s.pruneLockedAnchored(cutoff, exportCursorPath, witnessedHead, pruneAnchor{})
+}
+
+func (s *fileAuditSink) pruneLockedAnchored(cutoff time.Time, exportCursorPath, witnessedHead string, anchor pruneAnchor) error {
 	if cutoff.IsZero() {
 		return nil
 	}
@@ -2294,6 +2320,11 @@ func (s *fileAuditSink) pruneLocked(cutoff time.Time, exportCursorPath, witnesse
 		droppedLines := 0   // lines pass 2 skips, the leading checkpoint included
 		droppedRecords := 0 // expired records among them
 		redactRecords := 0  // expired records behind a fresh one
+		// anchorEnd is where the anchor's record ends in the file, -1 until
+		// it is seen; stubs waits for it: the records pass 1 would cut
+		// before it (pruneAnchor).
+		anchorEnd := int64(-1)
+		stubs := 0
 		droppingPrefix := true
 		afterWitness := false
 		witnessedHeadFound := witnessedHead == ""
@@ -2327,6 +2358,9 @@ func (s *fileAuditSink) pruneLocked(cutoff time.Time, exportCursorPath, witnesse
 			if err := verifier.Add(ev); err != nil {
 				_ = src.Close()
 				return fmt.Errorf("secret audit retention encountered invalid chain: %w", err)
+			}
+			if anchor.head != "" && ev.EventHash == anchor.head && ev.Kind != secretAuditKindRetentionCheckpoint {
+				anchorEnd = pass1Pos
 			}
 			if ev.Kind == secretAuditKindRetentionCheckpoint {
 				// The leading checkpoint (the verifier guarantees it is first)
@@ -2370,7 +2404,11 @@ func (s *fileAuditSink) pruneLocked(cutoff time.Time, exportCursorPath, witnesse
 				afterWitness = true
 			}
 			if expired && exported && ev.Kind != secretAuditKindRetentionRedacted {
-				redactRecords++
+				stubs++
+			}
+			if !anchor.required || anchorEnd >= 0 && pass1Pos <= anchorEnd {
+				redactRecords += stubs
+				stubs = 0
 			}
 		}
 		if witnessedHead != "" && !witnessedHeadFound {
@@ -2514,7 +2552,8 @@ func (s *fileAuditSink) pruneLocked(cutoff time.Time, exportCursorPath, witnesse
 				firstUnexportedDst = dstPos
 				exportResumeHead = lastKeptHash
 			}
-			if exported && secretAuditExpired(ev, cutoff) && ev.Kind != secretAuditKindRetentionRedacted {
+			beforeAnchor := !anchor.required || anchorEnd >= 0 && srcPos <= anchorEnd
+			if exported && beforeAnchor && secretAuditExpired(ev, cutoff) && ev.Kind != secretAuditKindRetentionRedacted {
 				stub, err := json.Marshal(redactSecretAuditEvent(ev))
 				if err != nil {
 					_ = f.Close()
@@ -2608,6 +2647,15 @@ func (s *fileAuditSink) pruneLocked(cutoff time.Time, exportCursorPath, witnesse
 		}
 		auditRetentionDroppedTotal.Add(int64(droppedRecords))
 		auditRetentionRedactedTotal.Add(int64(redacted))
+		if anchor.required && redacted > 0 {
+			// Every record up to the anchor's was written before the
+			// witness stored the anchor, which is before the cutoff. So with
+			// a clock that never ran ahead they are all expired, the prefix
+			// drop takes them, and no stub is cut. A stub here means a
+			// record before the anchor is dated after the cutoff (#2666).
+			slog.Warn("audit retention cut stubs with an external witness: a record before the retention anchor is dated after the cutoff, so this node's clock ran ahead; audit verify may say INCOMPLETE until these records age out",
+				"stubs", redacted, "cutoff", cutoff.UTC().Format(time.RFC3339))
+		}
 		pruned = true
 		return nil
 	})
