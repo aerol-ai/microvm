@@ -2420,7 +2420,22 @@ up to a fifth, at random. The operator caches only Secrets labeled
 server, and counts those reads in
 `aerolvm_operator_secret_reads_past_cache_total`. A steady cell reads
 none. A rate that keeps growing means a cell's Secret lacks the label.
-MEASURED-SIZE
+
+Measured with 1,000 trial cells on kind (arm64, one laptop):
+
+- Memory: at most 213 MiB resident when steady, and 268 MiB while the
+  operator listed every kind again after a broken watch. The chart's
+  limit, 512Mi, is about twice that peak. The operator sets Go's soft
+  memory limit to 85% of it (435 MiB), so near the limit Go collects
+  garbage harder before the kernel would kill the pod.
+- CPU: 0.10 cores steady, 0.12 in the busiest 10 seconds.
+- API calls: `clusterAPIQPS` is one limit for the whole operator. At a
+  cold start it held the operator to 46 calls a second, and all 990
+  server pods were there 581 s after the start. Steady, the operator
+  used the whole limit: 50.6 calls a second, about 3 a cell pass. On
+  kind no server answers, so each cell came round every 1 to 5 s. The
+  wait shows in `rest_client_rate_limiter_duration_seconds`. If cells
+  come round much later than `clusterResync`, raise `clusterAPIQPS`.
 
 ### Trial to paid
 

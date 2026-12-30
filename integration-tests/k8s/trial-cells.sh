@@ -337,6 +337,10 @@ else
 fi
 
 # 6. Steady.
+# calls_by_method: the operator's calls to the API server so far, one line
+# a method and code.
+calls_by_method() { metrics | awk '$1 ~ /^rest_client_requests_total\{/ { k = $1; gsub(/.*method="|".*/, "", k); c = $1; gsub(/.*code="|".*/, "", c); s[k " " c] += $2 } END { for (x in s) print x, s[x] }' | sort; }
+calls_by_method > "$sd/calls-steady-start.txt"
 base_rec="$(metric controller_runtime_reconcile_total 'controller="aerolcluster"')"
 base_err="$(metric controller_runtime_reconcile_errors_total)"
 base_past="$(metric aerolvm_operator_secret_reads_past_cache_total)"
@@ -372,6 +376,8 @@ calls=$(( now_calls - base_calls ))
 note "steady $steady s: $(awk -v c="$cpu" -v s="$steady" 'BEGIN { printf "%.2f", c / 1000 / s }') CPU cores on average, $(awk -v n="$calls" -v s="$steady" 'BEGIN { printf "%.1f", n / s }') calls a second to the API server"
 note "busiest 10 s of the whole run: $(awk -F, 'NR > 1 && ($10 == "NA" || $11 == "NA") { t = ""; next } t != "" && $1 > t { c = ($10 - pc) / 1000 / ($1 - t); a = ($11 - pa) / ($1 - t); if (c > mc) mc = c; if (a > ma) ma = a } NR > 1 { t = $1; pc = $10; pa = $11 } END { printf "%.2f CPU cores, %.0f API calls a second", mc, ma }' "$sd/samples.csv")"
 note "cells: $cells ($(( cells / 10 )) from $previous's chart); --cluster-concurrency $concurrency; --kube-api-qps ${qps:-0}, --kube-api-burst ${burst:-0}"
+calls_by_method > "$sd/calls-steady-end.txt"
+note "steady calls by method and code: $(awk 'NR == FNR { a[$1 " " $2] = $3; next } { d = $3 - a[$1 " " $2]; if (d > 0) { printf "%s%s %s %.0f", sep, $1, $2, d; sep = ", " } }' "$sd/calls-steady-start.txt" "$sd/calls-steady-end.txt")"
 if (( past > cells / 10 )); then
   fail "steady passes read $past Secrets past the cache: more than one in ten cells"
 else
@@ -541,7 +547,7 @@ spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
 apiVersion: v1
 kind: Pod
 metadata: {name: fence-test, namespace: $1}
-spec: {containers: [{name: a, image: busybox}]}
+spec: {containers: [{name: a, image: "public.ecr.aws/docker/library/busybox:1.37"}]}
 ---
 apiVersion: aerolvm.io/v1alpha1
 kind: AerolNode
