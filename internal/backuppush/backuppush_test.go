@@ -43,6 +43,10 @@ type fakeS3 struct {
 	failPart int32
 	// onPart runs before each part is kept.
 	onPart func(num int32)
+	// endPush, when set, is called once the complete made the object, and
+	// the complete answers the context's error: the push's --timeout or a
+	// stop ran out during the complete.
+	endPush context.CancelFunc
 	// lostAnswer makes the object, then answers the complete with an
 	// error, as when the answer is lost on the way back.
 	lostAnswer  bool
@@ -150,6 +154,10 @@ func (f *fakeS3) CompleteMultipartUpload(ctx context.Context, in *s3.CompleteMul
 	}
 	f.objects[aws.ToString(in.Key)] = fakeObject{in: u.in, data: data, parts: len(u.parts), checksum: base64.StdEncoding.EncodeToString(composite.Sum(nil))}
 	delete(f.uploads, aws.ToString(in.UploadId))
+	if f.endPush != nil {
+		f.endPush()
+		return nil, ctx.Err()
+	}
 	if f.lostAnswer {
 		return nil, errors.New("connection reset")
 	}
@@ -525,10 +533,13 @@ func TestReadTokens(t *testing.T) {
 	}
 }
 
-func (f *fakeS3) GetObjectAttributes(_ context.Context, in *s3.GetObjectAttributesInput, _ ...func(*s3.Options)) (*s3.GetObjectAttributesOutput, error) {
+func (f *fakeS3) GetObjectAttributes(ctx context.Context, in *s3.GetObjectAttributesInput, _ ...func(*s3.Options)) (*s3.GetObjectAttributesOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.attrsAsked = append(f.attrsAsked, in.ObjectAttributes...)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if f.failAttrs != nil {
 		return nil, f.failAttrs
 	}
@@ -637,6 +648,40 @@ func TestPushCompleteAnswerLost(t *testing.T) {
 				t.Fatalf("aborted %v, want the upload", f.aborted)
 			}
 		})
+	}
+}
+
+// The push's --timeout (or a stop) ends during a complete that went
+// through: the check still runs, on a context of its own, and finds the
+// backup stored. With the push's context it would answer the context's
+// error, and a stored backup would count as failed.
+func TestPushCompleteCutByTheTimeout(t *testing.T) {
+	archive := randomBytes(t, MinPartSize+10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f := newFakeS3()
+	f.endPush = cancel
+	var log bytes.Buffer
+	o := options(f, start(t, &server{node: "aerolvm-server-0", archive: archive}))
+	o.Log = &log
+	res, err := Push(ctx, o)
+	if err != nil || res.Bytes != int64(len(archive)) || len(f.aborted) != 0 || !strings.Contains(log.String(), "context canceled, but s3://") {
+		t.Fatalf("%+v, %v, aborted %v; log %s", res, err, f.aborted, log.String())
+	}
+	// With no object there, the same cut is a failure, and the upload is
+	// aborted on a context of its own too.
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	f = newFakeS3()
+	o = options(f, start(t, &server{node: "aerolvm-server-0", archive: archive}))
+	f.endPush = func() {
+		cancel()
+		for k := range f.objects {
+			delete(f.objects, k)
+		}
+	}
+	if _, err := Push(ctx, o); err == nil || !strings.Contains(err.Error(), "the object is not there to check: NoSuchKey") || len(f.aborted) != 1 {
+		t.Fatalf("err %v, aborted %v", err, f.aborted)
 	}
 }
 
