@@ -798,6 +798,12 @@ type AerolClusterList struct {
 // one key per region, and one writer role per hosting cluster whose
 // session tags keep each cell to its own prefix. The writer never
 // deletes: the bucket's lifecycle rule ends a backup after its days.
+//
+// S3 takes a KMS key only from the bucket's own region, so a key in
+// another region is refused here, at the edit, not at the first run
+// (backup-push refuses it too). The size check keeps a value the Pattern
+// refuses from erring here as well.
+// +kubebuilder:validation:XValidation:rule="self.kmsKeyID.split(':').size() < 4 || self.kmsKeyID.split(':')[3] == self.region",message="kmsKeyID is a key in another region than region: S3 takes a KMS key only from the bucket's own region"
 type BackupSpec struct {
 	// Schedule is a cron schedule, in UTC: every 15 minutes for a paid
 	// cell ("*/15 * * * *"), every hour for a trial ("0 * * * *").

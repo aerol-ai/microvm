@@ -26,6 +26,13 @@ that works is this cell's admin token, which must never leave it. */}}
 {{- fail (printf "cluster.backup.enabled needs cluster.backup.%s: the bucket, region and key come from the region's backup setup" $k) }}
 {{- end }}
 {{- end }}
+{{- /* S3 takes a KMS key only from the bucket's own region. The CRD
+       refuses it too; this says so at the install, with the values'
+       names. */}}
+{{- $keyParts := splitList ":" (toString $backup.kmsKeyID) }}
+{{- if and (ge (len $keyParts) 4) (ne (index $keyParts 3) (toString $backup.region)) }}
+{{- fail (printf "cluster.backup.kmsKeyID is a key in %s, but cluster.backup.region is %s: S3 takes a KMS key only from the bucket's own region" (index $keyParts 3) $backup.region) }}
+{{- end }}
 {{- end }}
 {{- if and $controlOnly (not .Values.identity.enabled) }}
 {{- fail "cluster.orchestrator.controlOnly needs identity.enabled=true: each remote cell's operator signs in with an API token made on this cell, and with identity off no node takes one" }}
