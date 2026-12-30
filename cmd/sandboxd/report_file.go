@@ -22,9 +22,25 @@ const reportTruncated = "!truncated\n"
 
 // reportFile is one command's --report-file: a copy of its report, written
 // when the command ends, whatever its exit status.
+//
+// The copy is a value of its own, not a field beside path: a restore's
+// refusal line can name an archive entry, and a code scanner that sees it
+// written into the struct that holds path reads path as coming from the
+// archive too. path comes only from the command line.
 type reportFile struct {
 	path string
-	buf  bytes.Buffer
+	body *reportBody
+}
+
+// reportBody is the copy of a report.
+type reportBody struct{ buf bytes.Buffer }
+
+// kept is the report's copy, made at its first use.
+func (r *reportFile) kept() *reportBody {
+	if r.body == nil {
+		r.body = &reportBody{}
+	}
+	return r.body
 }
 
 // tee is the writer for the command's report: stdout, and the copy when
@@ -33,14 +49,14 @@ func (r *reportFile) tee(stdout io.Writer) io.Writer {
 	if r.path == "" {
 		return stdout
 	}
-	return io.MultiWriter(stdout, r)
+	return io.MultiWriter(stdout, r.kept())
 }
 
 // Write keeps the first bytes up to one past the cap: enough to cut the
 // report and to know it was cut.
-func (r *reportFile) Write(p []byte) (int, error) {
-	if room := reportFileMax + 1 - r.buf.Len(); room > 0 {
-		r.buf.Write(p[:min(len(p), room)])
+func (b *reportBody) Write(p []byte) (int, error) {
+	if room := reportFileMax + 1 - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(len(p), room)])
 	}
 	return len(p), nil
 }
@@ -49,7 +65,7 @@ func (r *reportFile) Write(p []byte) (int, error) {
 // wrote to stderr) to the report.
 func (r *reportFile) line(s string) {
 	if r.path != "" {
-		fmt.Fprintln(r, s)
+		fmt.Fprintln(r.kept(), s)
 	}
 }
 
@@ -59,7 +75,7 @@ func (r *reportFile) finish(code int, name string, stderr io.Writer) int {
 	if r.path == "" {
 		return code
 	}
-	if err := os.WriteFile(r.path, capReport(r.buf.Bytes()), 0o644); err != nil {
+	if err := os.WriteFile(r.path, capReport(r.kept().buf.Bytes()), 0o644); err != nil {
 		fmt.Fprintf(stderr, "%s: --report-file: %v\n", name, err)
 		if code == 0 {
 			return 1

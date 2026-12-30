@@ -47,8 +47,8 @@ func TestReportFileKeepsOnlyTheCap(t *testing.T) {
 	for range 100 {
 		fmt.Fprintln(w, strings.Repeat("y", 1000))
 	}
-	if rep.buf.Len() != reportFileMax+1 {
-		t.Fatalf("kept %d bytes", rep.buf.Len())
+	if rep.kept().buf.Len() != reportFileMax+1 {
+		t.Fatalf("kept %d bytes", rep.kept().buf.Len())
 	}
 	if code := rep.finish(0, "test", io.Discard); code != 0 {
 		t.Fatalf("exit %d", code)
@@ -62,7 +62,7 @@ func TestReportFileKeepsOnlyTheCap(t *testing.T) {
 	var out bytes.Buffer
 	fmt.Fprint(none.tee(&out), "a")
 	none.line("b")
-	if out.String() != "a" || none.buf.Len() != 0 || none.finish(3, "test", io.Discard) != 3 {
+	if out.String() != "a" || none.body != nil || none.finish(3, "test", io.Discard) != 3 {
 		t.Fatal("a command with no --report-file kept a report")
 	}
 }
