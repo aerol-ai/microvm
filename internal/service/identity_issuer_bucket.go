@@ -78,35 +78,41 @@ func noteIssuerBucketSeenLocked(b *issuerBucketState) {
 	b.seenMu.Unlock()
 }
 
-// issuerBucketRotationGate is a bucket issuer's rule for the rotate route:
-// the next key may sign only once this gateway has seen it in the
-// bucket's JWKS. AWS STS reads the keys there alone, so a next key whose
-// write S3 has not taken would make every token it signs fail. want is
-// the key the rotation replaces (empty: the active one); the answer is
-// the active key the rotation must still find, so a Secret another
-// gateway changed in between is not rotated past this check. The keys are
-// this gateway's last pass's read, at most a pass old; a next key added
-// since then is still in its lead, so the rotation refuses it anyway. A
-// next key still in its lead is refused here too when the bucket lacks
-// it: the answer is 409 either way, and this one names what is missing.
+// identityPromoteCheck is the signer's CheckIdentityPromote: whether kid,
+// the next key, may become active. With no issuer bucket the cloud reads
+// the JWKS the gateways serve, which lists a next key from the moment it
+// is in the Secret. With one, AWS STS reads the keys only in the bucket,
+// so a next key may sign only once this gateway has seen it in the
+// bucket's JWKS: a key whose write S3 has not taken would make every
+// token it signs fail. It takes only the bucket's seenMu: the signer
+// calls it under its own lock.
+func (s *Service) identityPromoteCheck(kid string) error {
+	if s.cfg.IdentityIssuerBucket == "" || s.issuerBucketHolds(kid) {
+		return nil
+	}
+	return fmt.Errorf("%w: key %s is not in the issuer bucket's JWKS yet, so AWS STS would refuse the tokens it signs; rotate again once the gateways have written it there (they try every 30 seconds)",
+		cloudidentity.ErrNextKeyNotReady, kid)
+}
+
+// issuerBucketRotationGate is a bucket issuer's rule for the rotate route.
+// The bucket check itself is identityPromoteCheck, which the rotation asks
+// after its own read of the Secret, on the key it is about to make active.
+// The gate fixes which key the rotation may replace: want, or with none,
+// the active key of this gateway's last pass. So a Secret another gateway
+// rotated since is answered as it is, not rotated again onto a next key
+// this gateway may not have seen in the bucket. A view the signer no
+// longer trusts (no pass yet, or none within gatewaysigner.FreshFor)
+// refuses (503): it cannot say which key the rotation would replace.
 func (s *Service) issuerBucketRotationGate(g *gatewaysigner.Signer, want string) (string, error) {
 	keys, err := g.IdentityKeys()
 	if err != nil {
-		// Not signing, or no keys: the rotation answers that itself.
+		return "", fmt.Errorf("%w: %v", ErrIdentityUnavailable, err)
+	}
+	if want = strings.TrimSpace(want); want != "" {
 		return want, nil
 	}
 	active, _ := keys.Active()
-	if want = strings.TrimSpace(want); want != "" && want != active.ID {
-		// Rotated already: the rotation answers with the set as it is.
-		return want, nil
-	}
-	next, ok := keys.Pending()
-	if !ok || s.issuerBucketHolds(next.ID) {
-		// No next key: the rotation adds one and answers 409.
-		return active.ID, nil
-	}
-	return "", fmt.Errorf("%w: key %s is not in the issuer bucket's JWKS yet, so AWS STS would refuse the tokens it signs; rotate again once the gateways have written it there (they try every 30 seconds)",
-		cloudidentity.ErrNextKeyNotReady, next.ID)
+	return active.ID, nil
 }
 
 // issuerBucketPass writes the issuer's documents to the bucket, on a
