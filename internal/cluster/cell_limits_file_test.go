@@ -34,6 +34,7 @@ func TestParseCellLimitsFile(t *testing.T) {
 		{name: "no generation", raw: `{"max_sandboxes": 5, "max_workers": 2}`, err: "must all be set"},
 		{name: "null", raw: `{"max_sandboxes": null, "max_workers": 2, "generation": 1}`, err: "must all be set"},
 		{name: "a negative cap", raw: `{"max_sandboxes": -1, "max_workers": 2, "generation": 1}`, err: "max_sandboxes -1 is not from 0"},
+		{name: "a negative worker cap", raw: `{"max_sandboxes": 5, "max_workers": -1, "generation": 1}`, err: "max_workers -1 is not from 0"},
 		{name: "too many sandboxes", raw: `{"max_sandboxes": 1000001, "max_workers": 2, "generation": 1}`, err: "max_sandboxes 1000001"},
 		{name: "too many workers", raw: `{"max_sandboxes": 5, "max_workers": 10001, "generation": 1}`, err: "max_workers 10001"},
 		{name: "a negative generation", raw: `{"max_sandboxes": 5, "max_workers": 1, "generation": -1}`, err: "generation -1"},
@@ -207,6 +208,43 @@ func TestCellLimitsWithoutAFile(t *testing.T) {
 	}
 }
 
+// A file past 64 KiB is refused whole: the read stops one byte past the
+// bound, so a larger file is never taken as its first 64 KiB.
+func TestReadCellLimitsFileBound(t *testing.T) {
+	dir := t.TempDir()
+	at := filepath.Join(dir, "at.json")
+	past := filepath.Join(dir, "past.json")
+	if err := os.WriteFile(at, []byte(limitsJSON(1, 1, 1)+strings.Repeat(" ", maxCellLimitsFileBytes-len(limitsJSON(1, 1, 1)))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(past, []byte(limitsJSON(1, 1, 1)+strings.Repeat(" ", maxCellLimitsFileBytes+1-len(limitsJSON(1, 1, 1)))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := readCellLimitsFile(at); err != nil || len(raw) != maxCellLimitsFileBytes {
+		t.Fatalf("a file of exactly %d bytes: %d bytes, %v", maxCellLimitsFileBytes, len(raw), err)
+	}
+	if _, err := readCellLimitsFile(past); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("a file one byte past the bound: %v, want refused", err)
+	}
+}
+
+// Close ends the file's poll: a change after it is not read.
+func TestCloseStopsTheCellLimitsFilePoll(t *testing.T) {
+	k := newKubeletDir(t)
+	k.write(limitsJSON(4, 1, 1))
+	c := &Cluster{fsm: newPlacementFSM(), logger: quietLogger(), cfg: config.Config{ClusterLimitsFile: k.path()}}
+	c.startCellLimitsFilePoll(c.readCellLimitsFileFirst(), 5*time.Millisecond)
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	k.write(limitsJSON(12, 1, 2))
+	time.Sleep(50 * time.Millisecond)
+	if c.sandboxCap() != 4 {
+		t.Fatalf("the poll ran after Close: cap %d", c.sandboxCap())
+	}
+}
+
 // The poll picks up a change on its own, and stops at Close.
 func TestCellLimitsFilePollFollowsAndStops(t *testing.T) {
 	k := newKubeletDir(t)
@@ -268,10 +306,14 @@ func TestCellSandboxCapFromTheFileChangesLive(t *testing.T) {
 	if _, err := l.admit(ledgerReserve("sb-c", "w1", "inc-c", 1)); err != nil {
 		t.Fatalf("a create with the file's cap off = %v", err)
 	}
-	// Turned on from none: takes every place through admission again.
+	// Turned on from none, with the setting off too: takes every place
+	// through admission again, an unmarked one included.
+	l.c.cfg.ClusterMaxSandboxes = 0
 	k.write(limitsJSON(2, 0, 5))
 	w.poll()
-	if !l.c.takesCellLimitAdmission(promoteCmd("sb-z", "w1")) || !l.c.cellLimitsOn() {
+	plain := promoteCmd("sb-z", "w1")
+	plain.QuotaAdmit = false
+	if !l.c.takesCellLimitAdmission(plain) || !l.c.cellLimitsOn() {
 		t.Fatal("a cap turned on in the file does not reach the admission path")
 	}
 }
