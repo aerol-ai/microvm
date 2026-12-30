@@ -76,6 +76,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aerol-ai/microvm/internal/cluster"
@@ -136,13 +137,19 @@ var (
 	// cell's own count alone.
 	gapEventsTotal = expvar.NewInt("aerolvm_action_log_export_gap_events_total")
 	// cursorMissingTotal counts starts with no cursor on a cell that
-	// already exports (#2652 review P3-4), by the export's kind (key: its
-	// backend's name): a new gateway, or one whose state was lost, as a
-	// pod replaced on an emptyDir loses it. A hold lives in the cursor
-	// file. On an export that reads back (s3, file) a lost hold forms
-	// again by itself; on a webhook or bus one it may not, so
-	// SandboxdActionLogExportCursorLost warns on those.
+	// already exports (#2652 review P3-4): a new gateway, or one whose
+	// state was lost, as a pod replaced on an emptyDir loses it. key is
+	// the export's kind (its backend's name); key2 is whether the export
+	// reads back ("yes" or "no", readsBack). A hold lives in the cursor
+	// file. On an export that reads back, a lost hold forms again by
+	// itself when the export still holds the events: an S3 bucket, or a
+	// file export whose disk outlived the pod (one on the lost disk has
+	// nothing to read). On one that cannot (a webhook, a bus, stdout, an
+	// S3 client with no read) it may not, so
+	// SandboxdActionLogExportCursorLost warns on key2="no".
 	cursorMissingTotal = expvar.NewMap("aerolvm_action_log_export_cursor_missing_total")
+	// cursorMissingMu makes the inner map's get-or-create one step.
+	cursorMissingMu sync.Mutex
 )
 
 // exportKind names stream's backend (auditexport Backend.Name), for the
@@ -152,6 +159,32 @@ func exportKind(stream auditexport.ActionLogStream) string {
 		return n.Name()
 	}
 	return "unknown"
+}
+
+// readsBack asks the export for the event at seq, as the chain check
+// does (hashAt), and reports "no" only when the backend cannot read back
+// at all (auditexport.ErrNotImplemented): a webhook, a bus, stdout, or an
+// S3 client with no read. Any other answer, a miss or a failed read
+// included, is "yes": the backend reads back, and a failed read is not
+// the alert's case.
+func readsBack(ctx context.Context, stream auditexport.ActionLogStream, cell string, seq uint64) string {
+	if _, _, err := stream.ActionLogHash(ctx, cell, max(seq, 1)); errors.Is(err, auditexport.ErrNotImplemented) {
+		return "no"
+	}
+	return "yes"
+}
+
+// countCursorMissing adds one start with no cursor under kind, then
+// readback.
+func countCursorMissing(kind, readback string) {
+	cursorMissingMu.Lock()
+	defer cursorMissingMu.Unlock()
+	inner, _ := cursorMissingTotal.Get(kind).(*expvar.Map)
+	if inner == nil {
+		inner = new(expvar.Map).Init()
+		cursorMissingTotal.Set(kind, inner)
+	}
+	inner.Add(readback, 1)
 }
 
 // errHeld is a pass that did its work under a hold: not a finished pass.
@@ -441,9 +474,10 @@ func (x *Exporter) Pass(ctx context.Context) (more bool, err error) {
 		x.noCursor = false
 		if page.Exporting {
 			kind := exportKind(x.stream)
-			cursorMissingTotal.Add(kind, 1)
+			readback := readsBack(ctx, x.stream, x.cur.Cell, page.Confirmed)
+			countCursorMissing(kind, readback)
 			x.logger.Warn("action-log export: this gateway starts with no cursor, and the cell already exports; a new gateway, or one whose state was lost (a pod replaced on an emptyDir). A hold it had is gone with its cursor: check the export for one",
-				"cell", x.cur.Cell, "cell_confirmed", page.Confirmed, "export", kind, "path", x.path)
+				"cell", x.cur.Cell, "cell_confirmed", page.Confirmed, "export", kind, "reads_back", readback, "path", x.path)
 		}
 	}
 	if x.conflict != 0 && page.Confirmed >= x.conflict {

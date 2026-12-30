@@ -83,6 +83,7 @@ only `ca.crt`, `node.crt`, and `node.key`.
 | `SandboxdSecretFanoutFailures` | Async sealed-blob peer push/delete failed | Check peer health, PAT, and `failover_ready` on recent HA creates |
 | `SandboxdSecretDeleteOutboxStalled` | A delete job is still unacknowledged after 15 minutes | Check recipient membership, internal API auth, and network reachability |
 | `SandboxdSecretDeleteOutboxBacklogHigh` | More than 10,000 durable deletes are queued | Restore recipients and verify the bounded reconciler is draining |
+| `SandboxdStorageOwedNoJob` | The owners have owed deletes to a node for 30 minutes, and no storage job is open for it | Find out where the node went: [deletes owed with no job](#deletes-owed-with-no-job-sandboxdstorageowednojob) |
 | `SandboxdSecretPutOutboxBacklogHigh` | Durable create-path peer PUTs are queued (`aerolvm_secret_put_outbox_pending`) | Check peer health/mTLS; put-outbox uses the same bounded worker pool as delete reconcile |
 | `SandboxdSecretPutOutboxFailures` | Put-outbox persist/reconcile failed (`aerolvm_secret_put_outbox_failures_total`) | Inspect disk/SQLite and peer reachability; creates retract when the initial journal fails |
 | `SandboxdSecretAuditExportFailing` | Off-node event batches are not being accepted | Restore receiver connectivity/auth before local disk loss exceeds the recovery objective |
@@ -1818,6 +1819,70 @@ clears when they are retired. If the node is going back into the cluster,
 restart it in cluster mode within the grace and it still owes and retries them.
 A node that was a cluster **server or ingress** never held secrets and has
 nothing to retire.
+
+## Deletes owed with no job (`SandboxdStorageOwedNoJob`)
+
+A node's storage job is the cluster's record that the node's disk still
+owes a wipe. A drain or a delete opens it. An attestation that the
+node's storage was destroyed closes it, and an uncordon withdraws it.
+The owners (the nodes that own sandboxes) also report, every 30 seconds,
+the deletes they still owe each node. This warning fires when the owners
+have owed deletes to a node for 30 minutes, and no job is open for it.
+The job list alone would not show that this disk may still hold
+ciphertext.
+
+**Where to see it.** `GET /v1/cluster/storage-retirements` lists the node
+under `obligations` with `"no_job": true`. It shows the count, the owners
+that owe it, and which of them are stale. The gauge
+`aerolvm_storage_obligations_owed_no_job{key="<node id>"}` holds the
+same count. Every server holds the same value.
+
+**Why it happens.**
+
+| Case | What it means |
+|---|---|
+| The node went away without a delete | The owners cannot reach it, so their deletes wait. No drain made a job. |
+| A new machine took a deleted node's ID before an owner reported | An owner's debt opens the old machine's job only in the first 15 minutes after the delete. A debt reported later shows here. |
+| A deleted node's deny was pruned before an owner reported | The prune runs once every old cert has expired. After that, nothing in the cluster recalls the delete. |
+| An uncordon withdrew the job | The node stays, so its owners deliver to it. That takes seconds. |
+| An owner is stale | A dead owner keeps its last count. The view marks it stale. |
+| A live node with a debt in flight | Its deletes arrive in seconds. That is why the alert waits 30 minutes. |
+
+**What to do.**
+
+1. Read the node's entry. Note the owners and whether they are stale.
+2. If the node is alive, find out why the owners cannot reach it: its
+   membership, the internal API's mTLS, the network. Once the owners
+   deliver, the entry and the alert go away by themselves.
+3. If the node is gone for good, treat its disk like any deleted node's:
+   make sure it is wiped, then attest it. An attestation covers the
+   reports received before its time, so the entry goes, a dead owner's
+   too. A debt an owner reports after the attestation shows again.
+   Two reports from a dead owner stay listed after the attestation, and
+   the alert keeps firing:
+   - For an ID a new machine took after its delete, the attestation's
+     time is the delete's (step 4). A report received between the delete
+     and the attestation stays.
+   - A report received a moment before the attestation stays if the
+     clock of the server you attested on is behind the leader's.
+
+   A live owner's next report clears either one. For a dead owner,
+   silence the alert for that node only, as in step 5.
+4. If a new machine now uses the node's ID, the debt may be the old
+   machine's. Wipe the old disk, then attest the ID once, as in "A
+   deleted node ID that a new machine reuses", step 2. The cluster sets
+   the attestation's time to the delete's, so owners keep their deletes
+   for the copies the new machine got after it joined. That holds only
+   while the entry shows `"reused_id": true` (about 90 days after the
+   delete), and only once every server runs a release with that rule.
+   Outside that, never attest the ID while the new machine is in the
+   cluster: owners would drop their deletes for copies the new machine
+   holds.
+5. If the only owner listed is stale and gone for good, and the node it
+   owes is alive, the entry stays. No command drops an owner's last
+   report yet (#2702), and a live node cannot be attested. The live
+   node's own retirement scan still removes copies whose sandbox is
+   gone. Silence the alert for that node only.
 
 ## Provider canary failure
 

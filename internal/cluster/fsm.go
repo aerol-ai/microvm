@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"expvar"
 	"fmt"
 	"io"
 	"sort"
@@ -771,6 +772,13 @@ type placementFSM struct {
 	// owes, REPLACED (never summed) on every newer report. Bounded by the
 	// number of sandbox-owning nodes; idle entries age out by log time.
 	obligationReports map[string]StorageObligationReport
+	// owedNoJobPublished is what publishOwedNoJobLocked last put in
+	// owedNoJobGauge (storageOwedNoJob on the FSM New gives Raft; nil, so
+	// no publish, on any other), so the next publish sets only what
+	// changed and deletes the series of a node no longer owed. Derived
+	// from the two maps above and the attestations; never in the snapshot.
+	owedNoJobPublished map[string]int
+	owedNoJobGauge     *expvar.Map
 	// restoreHoldReports is each node's latest held list after a restore
 	// (restore_hold_reports.go), REPLACED on every report. Bounded by the
 	// nodes times MaxRestoreHoldReportRows; a list under an older id or of
@@ -2744,6 +2752,8 @@ func (f *placementFSM) applyOpLocked(cmd command, log *raft.Log, now int64) inte
 			return fmt.Errorf("placementFSM: opRevokeNodeStorage requires node_id")
 		}
 		delete(f.storageRetirements, nodeID)
+		// Debts the attestation hid from the gauge count again.
+		f.publishOwedNoJobLocked()
 		return nil
 	case opUpsertVolume:
 		// Idempotent get-or-create. A duplicate create (same tenant+name)
@@ -5222,6 +5232,9 @@ func (f *placementFSM) restoreSnapshot(raw []byte) error {
 	if f.obligationReports == nil {
 		f.obligationReports = make(map[string]StorageObligationReport)
 	}
+	// The gauge follows the restored jobs, reports and attestations, and
+	// drops a node the snapshot no longer owes anything to.
+	f.publishOwedNoJobLocked()
 	f.artifactCatalog = make(map[string]*artifactCatalogKindState, len(payload.ArtifactCatalog))
 	for kind, state := range payload.ArtifactCatalog {
 		committed := state.Committed

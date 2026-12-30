@@ -41,7 +41,7 @@ func (s *Service) StartActionLogExport(ctx context.Context) {
 	if x == nil {
 		return
 	}
-	go x.Run(ctx)
+	s.actionLogExportLoop.Go(func() { x.Run(ctx) })
 }
 
 // actionLogExporter builds the exporter, or nil where none runs.

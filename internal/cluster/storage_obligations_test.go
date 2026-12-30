@@ -407,7 +407,4 @@ func TestAgentStorageObligationsSurfacesAFailedRead(t *testing.T) {
 	if _, err := agent.StorageObligations(context.Background()); err == nil {
 		t.Fatal("a failed control-plane read returned no error; the view would render as all-clear")
 	}
-	if !containsReporter([]StorageObligationReporter{{NodeID: "a"}}, "a") || containsReporter(nil, "a") {
-		t.Fatal("containsReporter")
-	}
 }

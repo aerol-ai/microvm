@@ -2572,9 +2572,11 @@ A gateway pod has not copied the action log for 20 minutes. Its
 
 ## SandboxdActionLogExportCursorLost
 
-A gateway pod on a webhook or bus export started with no cursor while
-the cell already exports. A replaced pod loses its `emptyDir` state,
-and with it any hold. See
+A gateway pod on an export that cannot be read back (a webhook, a bus
+or stdout) started with no cursor while the cell already exports. A
+replaced pod loses its `emptyDir` state, and with it any hold. Expected
+once per replaced gateway pod: nothing to do if the old pod shows no
+`SandboxdActionLogChainBreak` or `SandboxdActionLogExportRewound`. See
 [the runbook](action-log.md#export-cursor-lost-sandboxdactionlogexportcursorlost).
 
 ## SandboxdActionLogCommandUnlogged

@@ -896,6 +896,22 @@ groups:
           description: "At least one durable peer-delete job has remained pending for more than 15 minutes. Deleted credentials may still exist on an unavailable recipient."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md"
 
+      # The owners report deletes owed to a node that has no storage job
+      # (UC-160): no drain or delete turned the debt into a job, so the
+      # operator's job list would not show it. Every server sets the same
+      # value from its FSM; max drops the copies. A live node's debt is
+      # paid in seconds, so 30 minutes is a node the owners cannot reach.
+      - alert: SandboxdStorageOwedNoJob
+        expr: max by (aerolvm_cluster, key) (aerolvm_storage_obligations_owed_no_job) > 0
+        for: 30m
+        labels:
+          severity: warning
+          component: secrets-audit
+        annotations:
+          summary: "deletes owed to a node with no storage job"
+          description: "The owners have reported {{ $value }} deletes owed to node {{ $labels.key }} for 30 minutes, and no storage job is open for it. Its disk may still hold ciphertext, and the job list does not show it."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#deletes-owed-with-no-job-sandboxdstorageowednojob"
+
       - alert: SandboxdSecretDeleteOutboxBacklogHigh
         expr: aerolvm_secret_delete_outbox_pending > 10000
         for: 10m
@@ -3015,21 +3031,23 @@ groups:
           summary: "a gateway's index of action-log calls has a hole"
           description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}): another gateway confirmed events this one never pulled, and this one could not read them back from the audit export, so its index of calls started again. Commands whose calls were in those events are checked by the other gateways only. The gateway's log line 'the index starts again' says why."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#index-restarted-sandboxdactionlogindexrestarted"
-      # A gateway on a webhook or bus export started with no cursor while
-      # the cell already exports (#2652 review P3-4). A hold lives in the
-      # cursor file. On an S3 or file export a lost hold forms again by
-      # itself; these two cannot be read back, so a person checks. Per
-      # gateway: a pod replaced on an emptyDir is a new series, born at 1.
+      # A gateway on an export that cannot read back started with no cursor
+      # while the cell already exports (#2652 review P3-4). A hold lives
+      # in the cursor file. Where the export still holds the events (S3, a
+      # file whose disk outlived the pod) a lost hold forms again by
+      # itself; a webhook, a bus or stdout cannot be read back (key2="no",
+      # as the backend answers), so a person checks. Per gateway: a pod
+      # replaced on an emptyDir is a new series, born at 1.
       - alert: SandboxdActionLogExportCursorLost
         expr: |
-          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}[10m])) > 0
+          sum by (aerolvm_cluster, instance) (increase(aerolvm_action_log_export_cursor_missing_total{key2="no"}[10m])) > 0
           or
-          count by (aerolvm_cluster, instance) (aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"} > 0 unless max_over_time(aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}[10m] offset 10m))
+          count by (aerolvm_cluster, instance) (aerolvm_action_log_export_cursor_missing_total{key2="no"} > 0 unless max_over_time(aerolvm_action_log_export_cursor_missing_total{key2="no"}[10m] offset 10m))
         for: 0m
         labels:
           severity: warning
           component: action-log
         annotations:
-          summary: "a gateway on a webhook or bus export started with no cursor"
-          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) started with no action-log cursor while the cell already exports: a new gateway, or one whose state was lost (a pod replaced on an emptyDir). A hold it had is gone with its cursor, and a webhook or bus export cannot be read back, so it may not form again by itself. Check whether the old gateway held."
+          summary: "a gateway on an export that cannot be read back started with no cursor"
+          description: "{{ $labels.instance }} ({{ $labels.aerolvm_cluster }}) started with no action-log cursor while the cell already exports: a new gateway, or one whose state was lost (a pod replaced on an emptyDir). A hold it had is gone with its cursor, and its export (a webhook, a bus or stdout) cannot be read back, so it may not form again by itself. Expected once per replaced gateway pod: nothing to do if the old instance shows no SandboxdActionLogChainBreak or SandboxdActionLogExportRewound."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#export-cursor-lost-sandboxdactionlogexportcursorlost"

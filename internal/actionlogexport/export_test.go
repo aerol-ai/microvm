@@ -813,53 +813,72 @@ func TestExportChecksAJumpAgainstTheExport(t *testing.T) {
 	})
 }
 
+// missingCursors is the cursor-missing count under kind (key), then
+// readback (key2).
+func missingCursors(kind, readback string) int64 {
+	inner, _ := cursorMissingTotal.Get(kind).(*expvar.Map)
+	if inner == nil {
+		return 0
+	}
+	if v, ok := inner.Get(readback).(*expvar.Int); ok {
+		return v.Value()
+	}
+	return 0
+}
+
 // A gateway that starts with no cursor file on a cell that already
 // exports counts it once and says so (#2652 review P3-4): a hold it had is
-// gone with its cursor. On a cell that never exported, or with a cursor
-// file, it is quiet. A pull that fails says nothing yet.
+// gone with its cursor. The count says whether the export reads back,
+// which SandboxdActionLogExportCursorLost selects on. On a cell that never
+// exported, or with a cursor file, it is quiet. A pull that fails says
+// nothing yet.
 func TestExportCountsAMissingCursor(t *testing.T) {
 	events := chain("", 1, "e1", "e2", "e3")
 	exporting := func() *fakeCell { c := newFakeCell(events...); c.confirmed = 2; return c }
-	missing := func(kind string) int64 {
-		if v, ok := cursorMissingTotal.Get(kind).(*expvar.Int); ok {
-			return v.Value()
-		}
-		return 0
-	}
+	missing := func(kind string) int64 { return missingCursors(kind, "yes") }
 	for _, tc := range []struct {
-		name  string
-		cell  *fakeCell
-		kind  string
-		saved *cursor
-		want  int64
+		name     string
+		cell     *fakeCell
+		kind     string
+		noRead   bool
+		saved    *cursor
+		readback string
+		want     int64
 	}{
-		{"no cursor, the cell exports", exporting(), "", nil, 1},
-		{"no cursor on a webhook export", exporting(), auditexport.BackendWebhook, nil, 1},
-		{"no cursor, a new cell", newFakeCell(events...), "", nil, 0},
-		{"a cursor", exporting(), "", &cursor{Cell: "cell-a", Seq: 2, Hash: events[1].Hash}, 0},
+		{"no cursor, the cell exports", exporting(), "", false, nil, "yes", 1},
+		{"no cursor on a webhook export", exporting(), auditexport.BackendWebhook, true, nil, "no", 1},
+		{"no cursor on an export that reads back", exporting(), auditexport.BackendS3, false, nil, "yes", 1},
+		{"no cursor, a new cell", newFakeCell(events...), "", false, nil, "yes", 0},
+		{"a cursor", exporting(), "", false, &cursor{Cell: "cell-a", Seq: 2, Hash: events[1].Hash}, "yes", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			label := tc.kind
 			if label == "" {
 				label = "unknown"
 			}
-			before := missing(label)
+			other := map[string]string{"yes": "no", "no": "yes"}[tc.readback]
+			before, beforeOther := missingCursors(label, tc.readback), missingCursors(label, other)
 			tc.cell.pullErr = errors.New("link down")
-			h := newHarness(t, tc.cell, newFakeStream(), tc.saved)
+			st := newFakeStream()
+			st.noRead = tc.noRead
+			h := newHarness(t, tc.cell, st, tc.saved)
 			if tc.kind != "" {
 				h.kind = tc.kind
 				h.x = h.build(t)
 			}
-			if _, err := h.x.Pass(context.Background()); err == nil || missing(label) != before {
-				t.Fatalf("a failed pull = %v, counted %d", err, missing(label)-before)
+			if _, err := h.x.Pass(context.Background()); err == nil || missingCursors(label, tc.readback) != before {
+				t.Fatalf("a failed pull = %v, counted %d", err, missingCursors(label, tc.readback)-before)
 			}
 			tc.cell.mu.Lock()
 			tc.cell.pullErr = nil
 			tc.cell.mu.Unlock()
 			h.pass(t)
 			h.pass(t)
-			if got := missing(label) - before; got != tc.want {
-				t.Fatalf("counted %d under %q, want %d", got, label, tc.want)
+			if got := missingCursors(label, tc.readback) - before; got != tc.want {
+				t.Fatalf("counted %d under %q, %q, want %d", got, label, tc.readback, tc.want)
+			}
+			if got := missingCursors(label, other) - beforeOther; got != 0 {
+				t.Fatalf("counted %d under %q, %q, want 0", got, label, other)
 			}
 			if said := strings.Contains(h.logs.String(), "starts with no cursor"); said != (tc.want == 1) {
 				t.Fatalf("logged %v, logs:\n%s", said, h.logs.String())
@@ -897,9 +916,9 @@ func TestExportCountsAMissingCursor(t *testing.T) {
 	}
 }
 
-// The cursor-missing counter's key is the backend's own name, the one
-// SandboxdActionLogExportCursorLost selects (key=~"webhook|bus"): a
-// rename there would turn the alert off without a word.
+// The cursor-missing counter's key is the backend's own name, which an
+// operator reads to find the export (the alert selects on key2, the
+// readback, in TestExportReadsBack).
 func TestExportKindNamesTheBackend(t *testing.T) {
 	webhook, err := auditexport.Open(auditexport.Config{Backend: auditexport.BackendWebhook,
 		Webhook: auditexport.WebhookConfig{URL: "http://127.0.0.1:1/audit"}})
@@ -923,6 +942,44 @@ func TestExportKindNamesTheBackend(t *testing.T) {
 	} {
 		if got := exportKind(tc.stream); got != tc.want {
 			t.Errorf("exportKind(%T) = %q, want %q", tc.stream, got, tc.want)
+		}
+	}
+}
+
+// The cursor-missing counter's key2 says whether the export reads back,
+// as the backend itself answers: SandboxdActionLogExportCursorLost warns
+// on "no". stdout and a webhook cannot; a file on a disk can (a file on a
+// lost disk has nothing to read, which the runbook says); a failed read
+// is no "no".
+func TestExportReadsBack(t *testing.T) {
+	open := func(c auditexport.Config) auditexport.ActionLogStream {
+		t.Helper()
+		b, err := auditexport.Open(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.(auditexport.ActionLogStream)
+	}
+	failing := newFakeStream()
+	failing.readErr = errors.New("throttled")
+	noRead := newFakeStream()
+	noRead.noRead = true
+	for _, tc := range []struct {
+		name   string
+		stream auditexport.ActionLogStream
+		want   string
+	}{
+		{"webhook", open(auditexport.Config{Backend: auditexport.BackendWebhook,
+			Webhook: auditexport.WebhookConfig{URL: "http://127.0.0.1:1/audit"}}), "no"},
+		{"stdout", open(auditexport.Config{Backend: auditexport.BackendStdout}), "no"},
+		{"file", open(auditexport.Config{Backend: auditexport.BackendFile,
+			File: auditexport.FileConfig{Path: filepath.Join(t.TempDir(), "audit.jsonl")}}), "yes"},
+		{"a backend with no read", noRead, "no"},
+		{"a failed read", failing, "yes"},
+		{"a miss", newFakeStream(), "yes"},
+	} {
+		if got := readsBack(context.Background(), tc.stream, "cell-a", 0); got != tc.want {
+			t.Errorf("%s: readsBack = %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }

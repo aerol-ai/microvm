@@ -191,6 +191,10 @@ type reusedIDJob struct{ open, reused, drained, live bool }
 func reusedIDJobView(f *placementFSM) reusedIDJob {
 	var out reusedIDJob
 	for _, v := range f.storageObligationViews(nil, time.Unix(0, 0)) {
+		if v.NoJob {
+			// A debt with no job open is listed too; it is not a job.
+			continue
+		}
 		switch v.NodeID {
 		case "wkr-x":
 			out.open, out.reused, out.drained = true, v.ReusedID, v.Drained

@@ -456,6 +456,11 @@ type Service struct {
 	// left running read restoreReleaseJitterMax as the next test wrote it.
 	// The daemon does not wait: each loop ends with its context.
 	restoreHoldLoops sync.WaitGroup
+	// actionLogExportLoop tracks the action-log exporter StartActionLogExport
+	// runs, so a test can wait for it to end before its temp folder goes: a
+	// loop still writing its cursor there made the folder's removal fail.
+	// The daemon does not wait: the loop ends with its context.
+	actionLogExportLoop sync.WaitGroup
 	// snapshotPusher + snapshotPushReconciler are non-nil only when
 	// cfg.SnapshotPushEnabled is true. The snapshot-create path checks
 	// snapshotPusher for nil to decide whether to mark a new row as

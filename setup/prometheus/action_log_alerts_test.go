@@ -33,9 +33,10 @@ var actionLogGatewayCounters = []string{
 }
 
 // actionLogKindSelector is the one label selector the group may use: the
-// cursor-missing counter's export kind, for the two exports that cannot
-// be read back (#2652 review P3-4).
-const actionLogKindSelector = `aerolvm_action_log_export_cursor_missing_total{key=~"webhook|bus"}`
+// cursor-missing counter's readback (key2), "no" for an export that cannot
+// be read back, as its backend answers (#2652 review P3-4, #2687 review
+// P3-1).
+const actionLogKindSelector = `aerolvm_action_log_export_cursor_missing_total{key2="no"}`
 
 // TestActionLogAlertRules lints the action-log group (BYOC Phase 4g, gap
 // rows R3 and R2b): the twelve alerts exist with their severities, every rule is
@@ -78,7 +79,8 @@ func TestActionLogAlertRules(t *testing.T) {
 		"SandboxdActionLogChainBreak":    "critical",
 		"SandboxdActionLogExportRewound": "critical",
 		"SandboxdActionLogExportStalled": "warning",
-		// #2652 review P3-4: a webhook or bus gateway lost its cursor.
+		// #2652 review P3-4: a gateway on an export that cannot be read
+		// back lost its cursor.
 		"SandboxdActionLogExportCursorLost": "warning",
 		// R2b: a command the cell ran on a node that no event shows, and
 		// the ways the check fails open (#2671's review): a command
@@ -128,7 +130,7 @@ func TestActionLogAlertRules(t *testing.T) {
 				}
 			}
 			if strings.Contains(strings.ReplaceAll(expr, actionLogKindSelector, ""), "{") {
-				t.Errorf("%s selects by a label; these metrics carry none but the link gauge's key and the cursor-missing counter's kind", r.Alert)
+				t.Errorf("%s selects by a label; these metrics carry none but the link gauge's key and the cursor-missing counter's readback", r.Alert)
 			}
 			bys := byRE.FindAllStringSubmatch(expr, -1)
 			if len(bys) == 0 {

@@ -1,0 +1,69 @@
+# promtool unit tests for SandboxdStorageOwedNoJob (sandboxd-alerts.yml):
+# deletes owed to a node with no storage job for 30 minutes warn once per
+# node, though every server reports the same series; a debt paid in time
+# does not warn; the alert ends when the series goes (the FSM deletes it
+# once the node is owed nothing). storage_owed_alerts_test.go runs them
+# with promtool.
+rule_files:
+  - ../sandboxd-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # worker-gone: owed 3 from minute 0 on, by both servers. worker-live:
+  # owed for 10 minutes, then paid (its series goes). worker-late: owed
+  # from minute 20 to minute 45, then paid.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_storage_obligations_owed_no_job{instance="s1:8080",job="sandboxd",aerolvm_cluster="c1",key="worker-gone"}'
+        values: '3x60'
+      - series: 'aerolvm_storage_obligations_owed_no_job{instance="s2:8080",job="sandboxd",aerolvm_cluster="c1",key="worker-gone"}'
+        values: '3x60'
+      - series: 'aerolvm_storage_obligations_owed_no_job{instance="s1:8080",job="sandboxd",aerolvm_cluster="c1",key="worker-live"}'
+        values: '1x10 _x50'
+      - series: 'aerolvm_storage_obligations_owed_no_job{instance="s1:8080",job="sandboxd",aerolvm_cluster="c1",key="worker-late"}'
+        values: '_x20 2x25 _x15'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: SandboxdStorageOwedNoJob
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: SandboxdStorageOwedNoJob
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              aerolvm_cluster: c1
+              key: worker-gone
+            exp_annotations:
+              summary: "deletes owed to a node with no storage job"
+              description: "The owners have reported 3 deletes owed to node worker-gone for 30 minutes, and no storage job is open for it. Its disk may still hold ciphertext, and the job list does not show it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#deletes-owed-with-no-job-sandboxdstorageowednojob"
+      - eval_time: 44m
+        alertname: SandboxdStorageOwedNoJob
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              aerolvm_cluster: c1
+              key: worker-gone
+            exp_annotations:
+              summary: "deletes owed to a node with no storage job"
+              description: "The owners have reported 3 deletes owed to node worker-gone for 30 minutes, and no storage job is open for it. Its disk may still hold ciphertext, and the job list does not show it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#deletes-owed-with-no-job-sandboxdstorageowednojob"
+      - eval_time: 52m
+        alertname: SandboxdStorageOwedNoJob
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: secrets-audit
+              aerolvm_cluster: c1
+              key: worker-gone
+            exp_annotations:
+              summary: "deletes owed to a node with no storage job"
+              description: "The owners have reported 3 deletes owed to node worker-gone for 30 minutes, and no storage job is open for it. Its disk may still hold ciphertext, and the job list does not show it."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/secrets-and-audit.md#deletes-owed-with-no-job-sandboxdstorageowednojob"
+      # worker-gone's series ends at minute 60 (paid): the alert ends.
+      - eval_time: 75m
+        alertname: SandboxdStorageOwedNoJob
+        exp_alerts: []

@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"expvar"
 	"net/http"
 	"sort"
 	"strings"
@@ -101,17 +102,29 @@ type StorageObligationReporter struct {
 }
 
 // StorageObligationView is what GET /v1/cluster/storage-retirements shows for
-// an open job.
+// an open job, or (NoJob) for a node the owners owe deletes to while no job
+// is open for it.
 type StorageObligationView struct {
 	NodeID   string    `json:"node_id"`
 	OpenedAt time.Time `json:"opened_at,omitempty"`
-	// ReusedID marks the job of a deleted machine whose ID a new machine
-	// has joined as since (reusedIDLocked). The job is for the old disk:
-	// check that one. An attestation of the ID covers only copies sent
-	// before the delete (clampRetirementToReusedID), so it never drops
-	// the new machine's deletes. It stays set while the ID is cordoned
-	// again (Drained): a drain of the new machine does not make the old
-	// disk's job its own.
+	// NoJob marks a node that owners report owing deletes to, with no job
+	// open: "owed, no job". A live node shows here for a moment while its
+	// deletes are delivered. One that stays is a node the owners cannot
+	// reach, which no drain or delete turned into a job: a node that went
+	// away with no delete, a debt an owner reported only after a new
+	// machine took a deleted node's ID, or one reported after its job
+	// closed. The owners' deliveries end it, or an attestation of the
+	// node's storage, which covers the reports received before its time
+	// (attestationCoversLocked). It is never ready for attestation.
+	// SandboxdStorageOwedNoJob warns after 30 minutes.
+	NoJob bool `json:"no_job,omitempty"`
+	// ReusedID marks an ID that a new machine has joined as since its
+	// delete (reusedIDLocked). A job is then the old machine's: check
+	// that disk. A debt with no job may be either machine's. An
+	// attestation of the ID covers only copies sent before the delete
+	// (clampRetirementToReusedID), so it never drops the new machine's
+	// deletes. It stays set while the ID is cordoned again (Drained): a
+	// drain of the new machine does not make the old disk's job its own.
 	ReusedID bool `json:"reused_id,omitempty"`
 	// Drained says the ID is cordoned now: by its drain or delete, or, for
 	// a reused ID, by a drain of the new machine.
@@ -215,6 +228,7 @@ func (f *placementFSM) nodeOwedByReportsLocked(nodeID string) bool {
 // drained, and withdraws it when the node is uncordoned (it is staying, so
 // there is nothing to wipe). Idempotent on both edges.
 func (f *placementFSM) applyDrainObligationLocked(nodeID string, drained bool, stamp int64) {
+	defer f.publishOwedNoJobLocked()
 	if !drained {
 		delete(f.storageObligations, nodeID)
 		return
@@ -235,6 +249,84 @@ func (f *placementFSM) applyDrainObligationLocked(nodeID string, drained bool, s
 // storage destroyed. The attestation itself stays in storageRetirements.
 func (f *placementFSM) closeObligationLocked(nodeID string) {
 	delete(f.storageObligations, nodeID)
+	f.publishOwedNoJobLocked()
+}
+
+// storageOwedNoJob is the deletes the owners report owing each node that
+// has no open job, keyed by node ID: the "owed, no job" entries of the
+// operator's view, as a gauge (SandboxdStorageOwedNoJob). Every server
+// sets it from its own FSM, so each holds the same values; a node owed
+// nothing has no series. Only the FSM Raft applies to publishes it
+// (New): a throwaway FSM, such as the boot version guard's replay or
+// lost-quorum recovery's, would leave series no later apply deletes.
+var storageOwedNoJob = expvar.NewMap("aerolvm_storage_obligations_owed_no_job")
+
+// owedNoJobLocked sums, per node with no open job, the deletes the
+// owners' reports owe it. A report received no later than an
+// attestation of the node's storage does not count: the attestation
+// covers every copy distributed before it, and a live owner discharges
+// those deletes on its next outbox scan and then reports less. A dead
+// owner's last report never changes, so without this a node attested
+// after its job closed would be listed for good. The caller holds f.mu.
+func (f *placementFSM) owedNoJobLocked() map[string]int {
+	out := map[string]int{}
+	for _, r := range f.obligationReports {
+		for nodeID, n := range r.Owed {
+			if _, open := f.storageObligations[nodeID]; open || n <= 0 {
+				continue
+			}
+			if f.attestationCoversLocked(nodeID, r) {
+				continue
+			}
+			out[nodeID] += n
+		}
+	}
+	return out
+}
+
+// attestationCoversLocked reports whether the attestation of nodeID's
+// storage is fenced no earlier than report r was received, so it covers
+// every debt r names to the node. The two stamps come from different
+// clocks. r's is the log stamp of its entry. The fence is the wall clock
+// of the server that took the attestation, and for a reused ID the clamp
+// sets it back to the delete's stamp (clampRetirementToReusedID). So a
+// dead owner's report received after the fence stays listed: one received
+// between a reused ID's delete and its attestation, or one received just
+// before an attestation whose server's clock is behind the leader's. A
+// live owner's next report clears it. Comparing with the attestation
+// entry's own log stamp needs that stamp stored, an FSM change (#2702).
+// The caller holds f.mu.
+func (f *placementFSM) attestationCoversLocked(nodeID string, r StorageObligationReport) bool {
+	ret, attested := f.storageRetirements[nodeID]
+	return attested && ret.AttestedUnixNano >= r.ReceivedUnixNano
+}
+
+// publishOwedNoJobLocked brings owedNoJobGauge in line with the FSM:
+// in-memory Sets and Deletes only, of the series that changed since the
+// last publish, so a node no longer owed (paid, attested, or a job
+// opened) leaves no series behind. Every apply that changes a job, a
+// report or an attestation, and Restore, calls it. A nil gauge (every
+// FSM but the one New hands Raft) publishes nothing. The caller holds
+// f.mu.
+func (f *placementFSM) publishOwedNoJobLocked() {
+	gauge := f.owedNoJobGauge
+	if gauge == nil {
+		return
+	}
+	now := f.owedNoJobLocked()
+	for nodeID := range f.owedNoJobPublished {
+		if _, still := now[nodeID]; !still {
+			gauge.Delete(nodeID)
+		}
+	}
+	for nodeID, n := range now {
+		if was, ok := f.owedNoJobPublished[nodeID]; !ok || was != n {
+			v := new(expvar.Int)
+			v.Set(int64(n))
+			gauge.Set(nodeID, v)
+		}
+	}
+	f.owedNoJobPublished = now
 }
 
 // applyObligationReportsLocked replaces each reporter's snapshot with a newer
@@ -282,6 +374,7 @@ func (f *placementFSM) applyObligationReportsLocked(reports []StorageObligationR
 			}
 		}
 	}
+	f.publishOwedNoJobLocked()
 }
 
 // obligationReport returns the FSM's current report for one owner.
@@ -298,12 +391,22 @@ func (f *placementFSM) obligationReport(reporter string) (StorageObligationRepor
 func (f *placementFSM) storageObligationViews(expectedReporters []string, now time.Time) []StorageObligationView {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if len(f.storageObligations) == 0 {
-		return nil
-	}
 	fresh := func(r StorageObligationReport) bool {
 		return r.ReceivedUnixNano > 0 && now.Sub(time.Unix(0, r.ReceivedUnixNano)) <= obligationStaleAfter
 	}
+	// One pass over the reports' debts gives each node its reporters. The
+	// nodes to show are every open job, then every node the owners owe
+	// with no job (NoJob), so a debt is never out of sight. It runs under
+	// the FSM's read lock, which every apply waits on, so the work is the
+	// number of debts, not nodes times reports, and the stale check is a
+	// set lookup, not a scan of the list. The reporters are walked in ID
+	// order, so each node's lists come out sorted.
+	type owing struct {
+		reporters, stale []StorageObligationReporter
+		pending          int
+	}
+	byNode := make(map[string]*owing, len(f.storageObligations))
+	staleExpected := make(map[string]bool, len(expectedReporters))
 	var stale []StorageObligationReporter
 	for _, id := range expectedReporters {
 		r, ok := f.obligationReports[id]
@@ -315,55 +418,80 @@ func (f *placementFSM) storageObligationViews(expectedReporters []string, now ti
 			entry.ReportedAt = time.Unix(0, r.ReceivedUnixNano).UTC()
 		}
 		stale = append(stale, entry)
+		staleExpected[id] = true
 	}
-	holders := make(map[string]int, len(f.storageObligations))
+	ids := make([]string, 0, len(f.obligationReports))
+	for id := range f.obligationReports {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		r := f.obligationReports[id]
+		isFresh := fresh(r)
+		reportedAt := time.Unix(0, r.ReceivedUnixNano).UTC()
+		for nodeID, owed := range r.Owed {
+			if owed <= 0 {
+				continue
+			}
+			if _, open := f.storageObligations[nodeID]; !open && f.attestationCoversLocked(nodeID, r) {
+				continue
+			}
+			o := byNode[nodeID]
+			if o == nil {
+				o = &owing{}
+				byNode[nodeID] = o
+			}
+			entry := StorageObligationReporter{NodeID: id, Owed: owed, ReportedAt: reportedAt, Stale: !isFresh}
+			o.reporters = append(o.reporters, entry)
+			o.pending += owed
+			if !isFresh && !staleExpected[id] {
+				// A reporter that owes this node and has gone silent — dead
+				// or partitioned — keeps its last count AND is flagged.
+				o.stale = append(o.stale, entry)
+			}
+		}
+	}
+	for nodeID := range f.storageObligations {
+		if byNode[nodeID] == nil {
+			byNode[nodeID] = &owing{}
+		}
+	}
+	if len(byNode) == 0 {
+		return nil
+	}
+	holders := make(map[string]int, len(byNode))
 	for _, p := range f.placements {
 		for _, r := range p.SecretRecipients {
-			if _, open := f.storageObligations[r]; open {
+			if byNode[r] != nil {
 				holders[r]++
 			}
 		}
 	}
-	views := make([]StorageObligationView, 0, len(f.storageObligations))
-	for nodeID, job := range f.storageObligations {
-		v := StorageObligationView{NodeID: nodeID, Holders: holders[nodeID], ReusedID: f.reusedIDLocked(nodeID), Drained: f.drainedNodes[nodeID]}
+	views := make([]StorageObligationView, 0, len(byNode))
+	for nodeID, o := range byNode {
+		v := StorageObligationView{NodeID: nodeID, Holders: holders[nodeID], Reporters: o.reporters, PendingDeletes: o.pending,
+			ReusedID: f.reusedIDLocked(nodeID), Drained: f.drainedNodes[nodeID]}
+		job, open := f.storageObligations[nodeID]
+		v.NoJob = !open
 		if job.OpenedUnixNano > 0 {
 			v.OpenedAt = time.Unix(0, job.OpenedUnixNano).UTC()
 		}
-		staleForJob := append([]StorageObligationReporter(nil), stale...)
-		for id, r := range f.obligationReports {
-			owed := r.Owed[nodeID]
-			if owed <= 0 {
-				continue
-			}
-			isFresh := fresh(r)
-			entry := StorageObligationReporter{NodeID: id, Owed: owed, ReportedAt: time.Unix(0, r.ReceivedUnixNano).UTC(), Stale: !isFresh}
-			v.Reporters = append(v.Reporters, entry)
-			v.PendingDeletes += owed
-			if !isFresh && !containsReporter(staleForJob, id) {
-				// A reporter that owes this node and has gone silent — dead
-				// or partitioned — keeps its last count AND is flagged.
-				staleForJob = append(staleForJob, entry)
-			}
+		// Both lists are already in ID order; only the expected reporters
+		// that are stale, usually none, have to be sorted in.
+		staleForJob := o.stale
+		if len(stale) > 0 {
+			staleForJob = append(append(make([]StorageObligationReporter, 0, len(stale)+len(o.stale)), stale...), o.stale...)
+			sort.Slice(staleForJob, func(i, j int) bool { return staleForJob[i].NodeID < staleForJob[j].NodeID })
 		}
-		sort.Slice(v.Reporters, func(i, j int) bool { return v.Reporters[i].NodeID < v.Reporters[j].NodeID })
-		sort.Slice(staleForJob, func(i, j int) bool { return staleForJob[i].NodeID < staleForJob[j].NodeID })
 		v.StaleReporters = staleForJob
 		v.Complete = len(staleForJob) == 0
+		// A no-job entry is never ready: it is listed only while deletes
+		// are owed to it, so PendingDeletes is above 0.
 		v.ReadyForAttestation = v.Complete && v.Holders == 0 && v.PendingDeletes == 0
 		views = append(views, v)
 	}
 	sort.Slice(views, func(i, j int) bool { return views[i].NodeID < views[j].NodeID })
 	return views
-}
-
-func containsReporter(list []StorageObligationReporter, id string) bool {
-	for _, r := range list {
-		if r.NodeID == id {
-			return true
-		}
-	}
-	return false
 }
 
 // --- Leader batcher ---
