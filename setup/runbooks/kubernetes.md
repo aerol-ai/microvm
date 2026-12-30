@@ -3236,8 +3236,11 @@ To recover, set the record back to the custody the servers hold:
 2. Set `status.controlRing` back to it, with `kubectl edit aerolcluster
    <name> --subresource=status`: `custody: file`, or `custody: wrapped`
    with the `provider` and `awsKMSKeyID` the cell started with. The
-   wrapped file names them: `sandboxd key status` in the held pod shows
-   its provider and key.
+   wrapped file names them. In the held pod, run
+   `SB_CREDENTIAL_KEY_CUSTODY=file sandboxd key status`: it shows the
+   file's provider and key. The setting is needed because `cluster.env`
+   says wrapped and the held pod has no key store; the command reads
+   only the wrapped file's header and calls no key store.
 3. Put `keyStore` back to match, in the chart or the AerolCluster.
 4. Take that server out of maintenance mode (`kubectl annotate
    aerolnode <server> aerolvm.io/maintenance-`), and delete the other
