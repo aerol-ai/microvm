@@ -85,9 +85,11 @@ func TestTrialIdleReport(t *testing.T) {
 }
 
 // sampleStubs puts first on env's PATH a kubectl, docker and curl that
-// answer the sample step's reads. Their calls are counted, and the
-// docker read of the cgroup fails on its second call, and kubectl's
-// restart count on its third: a busy host's timeouts.
+// answer the sample step's reads, and a sleep that does not wait. Their
+// calls are counted: the docker read of the cgroup fails on its second
+// call, and kubectl's restart count on its third (a busy host's
+// timeouts). From the fourth cgroup read on, cell A's API is away, so
+// reach fails after its 30 tries.
 func sampleStubs(t *testing.T, env []string) []string {
 	t.Helper()
 	dir := t.TempDir()
@@ -103,14 +105,16 @@ exit 0`,
 		"docker": `case "$*" in
   *" find "*) echo /sys/fs/cgroup/kubepods.slice/kubepods-pod1234_5678.slice ;;
   *" uname -m") echo aarch64 ;;
-  *" sh -c "*) set -- cgroup; ` + count + `; [ "$n" -ne 2 ] || exit 1
+  *" sh -c "*) set -- cgroup; ` + count + `; [ "$n" -ne 2 ] || exit 1; [ "$n" -lt 4 ] || touch "$STUBS/down"
     printf 'usage_usec %d\nmemory_current 20971520\ninactive_file 1048576\nanon 1\n' $((n * 100000)) ;;
 esac
 exit 0`,
 		"curl": `case "$*" in
+  *"/ready"*) [ ! -e "$STUBS/down" ] || exit 7 ;;
   *"/debug/vars"*) echo '{"memstats": {"HeapInuse": 8388608, "HeapSys": 16777216}}' ;;
 esac
 exit 0`,
+		"sleep": `exit 0`,
 	} {
 		writeFile(t, filepath.Join(dir, name), "#!/bin/sh\n"+body+"\n")
 		if err := os.Chmod(filepath.Join(dir, name), 0o755); err != nil {
@@ -148,7 +152,7 @@ func TestTrialIdleSampleGoesOnAfterAFailedRead(t *testing.T) {
 		",100000,20971520,1048576,1,8388608,16777216,66000,0",
 		",,,,,8388608,16777216,66000,0",                      // the cgroup read failed
 		",300000,20971520,1048576,1,8388608,16777216,66000,", // the restart count failed
-		",400000,20971520,1048576,1,8388608,16777216,66000,0",
+		",400000,20971520,1048576,1,,,66000,0",               // the API was away
 	} {
 		if _, rest, _ := strings.Cut(rows[i+1], ","); ","+rest != want {
 			t.Errorf("row %d = %q, want …%q", i+1, rows[i+1], want)
