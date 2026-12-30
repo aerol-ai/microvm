@@ -400,7 +400,26 @@ func TestBackupPushCLIPanic(t *testing.T) {
 		t.Fatalf("the panic went on as %v", got)
 	}
 	raw, err := os.ReadFile(result)
-	if err != nil || string(raw) != `{"error":"panic: the S3 set-up broke"}` {
+	if err != nil || string(raw) != `{"error":"panic: string (the job's log has its value and stack)"}` {
 		t.Fatalf("result %q, %v", raw, err)
+	}
+
+	// A panic before the parse set --result: the path comes from the raw
+	// arguments, here in its --result=<path> form.
+	defer func(f func() (context.Context, context.CancelFunc)) { upgradeSignalContext = f }(upgradeSignalContext)
+	upgradeSignalContext = func() (context.Context, context.CancelFunc) { panic(errors.New("the signals broke: token=secret")) }
+	early := filepath.Join(dir, "early.json")
+	got = nil
+	func() {
+		defer func() { got = recover() }()
+		var stdout, stderr bytes.Buffer
+		runBackupPushCLI([]string{"--token-file", tok, "--result=" + early, "--region", "eu-west-1"}, &stdout, &stderr)
+	}()
+	if e, ok := got.(error); !ok || e.Error() != "the signals broke: token=secret" {
+		t.Fatalf("the early panic went on as %v", got)
+	}
+	raw, err = os.ReadFile(early)
+	if err != nil || string(raw) != `{"error":"panic: *errors.errorString (the job's log has its value and stack)"}` || strings.Contains(string(raw), "secret") {
+		t.Fatalf("early result %q, %v", raw, err)
 	}
 }

@@ -99,24 +99,29 @@ func runBackupPushCLI(args []string, stdout, stderr io.Writer) int {
 		timeout    time.Duration
 		resultPath string
 	)
-	// The signal context first: a SIGTERM (the Job deleted, or past its
-	// deadline) during the parse, the token read or the S3 set-up is then
-	// caught, not the process's end, and the run still writes its result.
-	ctx, cancel := upgradeSignalContext()
-	defer cancel()
 	// A panic writes the result too, then goes on as a panic: the operator
 	// reads why a run failed from the result, not from a log tail it would
-	// read as an image with no backup-push.
+	// read as an image with no backup-push. First, so a panic anywhere
+	// below is caught; before the parse sets --result, the path is found in
+	// the raw arguments. Only the value's type goes in: the result becomes
+	// the Job's termination message and the AerolCluster's status, and a
+	// panic's text may hold anything. The value and the stack go to the
+	// log with the panic.
 	defer func() {
 		if r := recover(); r != nil {
 			path := resultPath
 			if path == "" {
 				path = resultArg(args)
 			}
-			writeBackupPushResult(path, backupPushFailure{Error: fmt.Sprintf("panic: %v", r)}, stderr)
+			writeBackupPushResult(path, backupPushFailure{Error: fmt.Sprintf("panic: %T (the job's log has its value and stack)", r)}, stderr)
 			panic(r)
 		}
 	}()
+	// The signal context next: a SIGTERM (the Job deleted, or past its
+	// deadline) during the parse, the token read or the S3 set-up is then
+	// caught, not the process's end, and the run still writes its result.
+	ctx, cancel := upgradeSignalContext()
+	defer cancel()
 	fs := opsFlags("sandboxd " + backupPushSubcommand)
 	fs.Var(&servers, "server", "")
 	fs.Var(&tokenFiles, "token-file", "")
