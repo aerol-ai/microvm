@@ -86,8 +86,10 @@ namespaces come and go. So its rights over the cells are cluster-wide (the
 namespace, with ConfigMap updates not limited by name (each cell names its
 own), but for Secrets, which a RoleBinding in each trial namespace gives
 it (the -trial-secrets ClusterRole). Its own namespace holds only its
-leader lease. It has no worker namespace, no pod mode and no gateways. Run
-it only in a Kubernetes cluster that holds trial cells and nothing else. */}}
+leader lease. It has no worker namespace, no pod mode and no gateways.
+Outside the trial namespaces it can still read pods, Services, ConfigMaps,
+volume claims, AerolClusters, AerolNodes, namespaces and nodes, but no
+Secret: keep nothing secret in those kinds there. */}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:

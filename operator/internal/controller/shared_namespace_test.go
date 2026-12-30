@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,14 +14,18 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllertest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
@@ -338,7 +343,7 @@ func TestSharedOperatorRunsNoCellWithoutSecretAccess(t *testing.T) {
 func TestNamespaceLabelWakesItsCells(t *testing.T) {
 	const ns = "fence-wake"
 	r, _, cl := sharedClusterRig(t, trialIn(ns), trialNamespace(ns), templatesIn(t, ns), adminSecretIn(ns))
-	informers := &informertest.FakeInformers{Scheme: cl.Scheme()}
+	informers, lock := lockedFakeInformers(cl.Scheme())
 	skip := true
 	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
 		Scheme:                 cl.Scheme(),
@@ -363,10 +368,14 @@ func TestNamespaceLabelWakesItsCells(t *testing.T) {
 		cancel()
 		<-done
 	}()
-	nsInf, err := informers.FakeInformerFor(ctx, &corev1.Namespace{})
+	nsInf, err := informers.GetInformer(ctx, &corev1.Namespace{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	ns0 := nsInf.(*lockedInformer)
+	// The controller's watch adds its handler once the manager starts it:
+	// an event sent before then reaches no one.
+	eventually(t, func() bool { return ns0.handlers() > 0 })
 	setLabel := func(v string) *corev1.Namespace {
 		var n corev1.Namespace
 		if err := cl.Get(ctx, types.NamespacedName{Name: ns}, &n); err != nil {
@@ -379,9 +388,63 @@ func TestNamespaceLabelWakesItsCells(t *testing.T) {
 		return &n
 	}
 	// Lost: the cache drops the namespace, and the cell's pass refuses it.
-	nsInf.Delete(setLabel("handed-off"))
+	lock(func() { ns0.Delete(setLabel("handed-off")) })
 	eventually(t, func() bool { return withoutOperator(t)[ns+"/prod "+ReasonNotATrialNamespace] == 1 })
 	// Gained: the namespace comes into the cache, and the cell runs.
-	nsInf.Add(setLabel("true"))
+	lock(func() { ns0.Add(setLabel("true")) })
 	eventually(t, func() bool { return len(seriesOf(withoutOperator(t), ns)) == 0 })
+}
+
+// lockedFakeInformers is informertest.FakeInformers with an informer made
+// already for every kind in scheme, each behind one lock. The manager
+// starts each watch in a goroutine of its own, and FakeInformers makes an
+// informer on first ask into a map with no lock, and FakeInformer keeps
+// its handlers in a slice with no lock: the race detector catches both.
+// lock runs f under that lock, for a test's events.
+func lockedFakeInformers(scheme *runtime.Scheme) (*informertest.FakeInformers, func(f func())) {
+	mu := &sync.Mutex{}
+	byGVK := map[schema.GroupVersionKind]toolscache.SharedIndexInformer{}
+	for gvk := range scheme.AllKnownTypes() {
+		byGVK[gvk] = &lockedInformer{FakeInformer: controllertest.NewFakeInformer(controllertest.Synced), mu: mu}
+	}
+	return &informertest.FakeInformers{Scheme: scheme, InformersByGVK: byGVK}, func(f func()) {
+		mu.Lock()
+		defer mu.Unlock()
+		f()
+	}
+}
+
+// lockedInformer is a FakeInformer whose handlers are added under mu.
+type lockedInformer struct {
+	*controllertest.FakeInformer
+	mu *sync.Mutex
+	n  int
+}
+
+func (i *lockedInformer) AddEventHandler(h toolscache.ResourceEventHandler) (toolscache.ResourceEventHandlerRegistration, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.n++
+	return i.FakeInformer.AddEventHandler(h)
+}
+
+func (i *lockedInformer) AddEventHandlerWithResyncPeriod(h toolscache.ResourceEventHandler, d time.Duration) (toolscache.ResourceEventHandlerRegistration, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.n++
+	return i.FakeInformer.AddEventHandlerWithResyncPeriod(h, d)
+}
+
+func (i *lockedInformer) AddEventHandlerWithOptions(h toolscache.ResourceEventHandler, o toolscache.HandlerOptions) (toolscache.ResourceEventHandlerRegistration, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.n++
+	return i.FakeInformer.AddEventHandlerWithOptions(h, o)
+}
+
+// handlers is how many handlers were added.
+func (i *lockedInformer) handlers() int {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.n
 }

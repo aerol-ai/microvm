@@ -1297,11 +1297,15 @@ cluster:
     # An admission policy this release installs refuses its writes in any
     # namespace not labeled aerolvm.io/trial-cell=true, and its pod writes
     # where Pod Security restricted is not enforced (Kubernetes 1.30 or
-    # later). Still, run it only in a Kubernetes cluster that holds trial
-    # cells and nothing else. This release installs the operator alone,
-    # with no cell. Install each trial cell with enabled false, as release
-    # cellRelease, in a namespace of its own that has the RoleBinding, the
-    # label pod-security.kubernetes.io/enforce=restricted and, last,
+    # later). Outside the trial namespaces it can still read, in every
+    # namespace, pods, Services, ConfigMaps, volume claims, AerolClusters
+    # and AerolNodes, and the namespaces and nodes; no Secret. So keep
+    # nothing secret in those kinds there (a pod's env, a ConfigMap), or
+    # use a Kubernetes cluster that holds only trial cells. This release
+    # installs the operator alone, with no cell. Install each trial cell
+    # with enabled false, as release cellRelease, in a namespace of its own
+    # that has the RoleBinding, the label
+    # pod-security.kubernetes.io/enforce=restricted and, last,
     # aerolvm.io/trial-cell=true: the operator runs a cell only there, and
     # its webhook and the policy match that label.
     scope: namespace

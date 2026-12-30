@@ -2428,8 +2428,12 @@ Phase 6 item 6).
    pod writes in a namespace that does not enforce Pod Security
    `restricted`, a pod of its that runs as any account but `default` or
    `<cellRelease>-node`, and a Service of its with `spec.externalIPs`.
-   This needs Kubernetes 1.30 or later. **Still, that Kubernetes cluster
-   holds trial cells and nothing else.**
+   This needs Kubernetes 1.30 or later. **Outside the trial namespaces
+   the operator can still read, in every namespace, pods, Services,
+   ConfigMaps, volume claims, AerolClusters and AerolNodes, and the
+   namespaces and nodes, but no Secret.** So keep nothing secret in those
+   kinds there (a pod's env, a ConfigMap), or use a Kubernetes cluster
+   that holds only trial cells.
 2. Install each trial cell in a new namespace. Before the install, in
    this order:
    1. Give the operator the namespace's Secrets:
