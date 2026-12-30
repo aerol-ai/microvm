@@ -962,8 +962,9 @@ In a pod, as a restore drill runs them:
   restores.
 - `state-summary` holds one decoded snapshot in memory: about 80 MB, plus
   about 45 bytes for each byte of the snapshot's `state.bin`. 1 GiB fits a
-  `state.bin` of about 20 MB. sandboxd needs more than that to load the same
-  snapshot when it starts.
+  `state.bin` of about 20 MB, or about 25 MB with `GOMEMLIMIT=800MiB` set in
+  the pod. sandboxd needs more than that to load the same snapshot when it
+  starts.
 - A summary's report is at most about 2.1 KB, and `sealed-check`'s is under
   1 KB.
 
