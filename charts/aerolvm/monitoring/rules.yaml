@@ -635,7 +635,7 @@ groups:
           component: backup
         annotations:
           summary: "{{ $labels.aerolcluster }}'s scheduled backups are failing"
-          description: "The newest finished run of the backup CronJob of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} stored nothing, and no run has stored a backup in the 30 minutes since. status.backup.lastFailure and the BackupFailed event say why. A failed run aborts its upload, so the bucket holds no part of it."
+          description: "The newest finished run of the backup CronJob of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} stored nothing, and no run has stored a backup in the 30 minutes since. status.backup.lastFailure and the BackupFailed event say why. A failed run aborts its upload, so it stores no object. If the abort fails too, or the run is killed, the bucket's lifecycle rule for unfinished uploads ends its parts."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupfailing"
       # No backup stored for 2 hours: counted from the newest one, or from
       # when the schedule began or was held, until the first. That is two
