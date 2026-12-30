@@ -99,6 +99,24 @@ func runBackupPushCLI(args []string, stdout, stderr io.Writer) int {
 		timeout    time.Duration
 		resultPath string
 	)
+	// The signal context first: a SIGTERM (the Job deleted, or past its
+	// deadline) during the parse, the token read or the S3 set-up is then
+	// caught, not the process's end, and the run still writes its result.
+	ctx, cancel := upgradeSignalContext()
+	defer cancel()
+	// A panic writes the result too, then goes on as a panic: the operator
+	// reads why a run failed from the result, not from a log tail it would
+	// read as an image with no backup-push.
+	defer func() {
+		if r := recover(); r != nil {
+			path := resultPath
+			if path == "" {
+				path = resultArg(args)
+			}
+			writeBackupPushResult(path, backupPushFailure{Error: fmt.Sprintf("panic: %v", r)}, stderr)
+			panic(r)
+		}
+	}()
 	fs := opsFlags("sandboxd " + backupPushSubcommand)
 	fs.Var(&servers, "server", "")
 	fs.Var(&tokenFiles, "token-file", "")
@@ -165,8 +183,12 @@ func runBackupPushCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s: %v\n", name, err)
 		return fail(1, err.Error())
 	}
-	ctx, cancel := upgradeSignalContext()
-	defer cancel()
+	if ctx.Err() != nil {
+		// Stopped before the push began: nothing is in the bucket.
+		msg := "stopped before the push: " + context.Cause(ctx).Error()
+		fmt.Fprintf(stderr, "%s: %s\n", name, msg)
+		return fail(1, msg)
+	}
 	// The one limit on the whole push: the calls to the server and to S3
 	// are all made with ctx, so a server that stalls mid-archive ends here,
 	// and the upload is aborted. Only the abort runs past it.

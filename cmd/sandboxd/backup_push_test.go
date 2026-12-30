@@ -328,3 +328,79 @@ func TestBackupPushCLITimeout(t *testing.T) {
 		t.Fatalf("aborted %d, stored %d", mem.aborted, len(mem.objects))
 	}
 }
+
+// TestBackupPushCLIStop: a stop (SIGTERM, Ctrl-C) that came before the
+// push writes the result and reaches no server and no bucket. The signal
+// context is taken before anything else, so a stop during the parse, the
+// token read or the S3 set-up is caught too, not the process's end.
+func TestBackupPushCLIStop(t *testing.T) {
+	dir := t.TempDir()
+	tok := filepath.Join(dir, "token")
+	if err := os.WriteFile(tok, []byte("op-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	defer func(f func() (context.Context, context.CancelFunc)) { upgradeSignalContext = f }(upgradeSignalContext)
+	upgradeSignalContext = func() (context.Context, context.CancelFunc) {
+		order = append(order, "signals")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // the stop has come already
+		return ctx, cancel
+	}
+	mem := &memS3{objects: map[string][]byte{}}
+	defer func(f func(backuppush.S3Config) (backuppush.S3API, error)) { backupPushS3 = f }(backupPushS3)
+	backupPushS3 = func(backuppush.S3Config) (backuppush.S3API, error) {
+		order = append(order, "s3")
+		return mem, nil
+	}
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits++ }))
+	defer srv.Close()
+	result := filepath.Join(dir, "result.json")
+	args := []string{"--server", "cell-server-0=" + srv.URL, "--token-file", tok, "--namespace", "cell", "--bucket", "backups",
+		"--region", "eu-west-1", "--kms-key-id", euKey, "--result", result}
+	var stdout, stderr bytes.Buffer
+	if code := runBackupPushCLI(args, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "stopped before the push: context canceled") {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	raw, err := os.ReadFile(result)
+	if err != nil || string(raw) != `{"error":"stopped before the push: context canceled"}` {
+		t.Fatalf("result %q, %v", raw, err)
+	}
+	if hits != 0 || len(mem.parts) != 0 || mem.aborted != 0 || strings.Join(order, ",") != "signals,s3" {
+		t.Fatalf("server hits %d, parts %d, aborts %d, order %v", hits, len(mem.parts), mem.aborted, order)
+	}
+	// The signal context comes first on every path, a usage error's too.
+	order = nil
+	if code := runBackupPushCLI([]string{"--result", result, "--nope"}, &stdout, &stderr); code != 2 || strings.Join(order, ",") != "signals" {
+		t.Fatalf("a usage error: exit %d, order %v", code, order)
+	}
+}
+
+// TestBackupPushCLIPanic: a panic writes the result, then goes on as the
+// same panic.
+func TestBackupPushCLIPanic(t *testing.T) {
+	dir := t.TempDir()
+	tok := filepath.Join(dir, "token")
+	if err := os.WriteFile(tok, []byte("op-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer func(f func(backuppush.S3Config) (backuppush.S3API, error)) { backupPushS3 = f }(backupPushS3)
+	backupPushS3 = func(backuppush.S3Config) (backuppush.S3API, error) { panic("the S3 set-up broke") }
+	result := filepath.Join(dir, "result.json")
+	args := []string{"--server", "cell-server-0=http://127.0.0.1:1", "--token-file", tok, "--namespace", "cell", "--bucket", "backups",
+		"--region", "eu-west-1", "--kms-key-id", euKey, "--result", result}
+	var got any
+	func() {
+		defer func() { got = recover() }()
+		var stdout, stderr bytes.Buffer
+		runBackupPushCLI(args, &stdout, &stderr)
+	}()
+	if got != "the S3 set-up broke" {
+		t.Fatalf("the panic went on as %v", got)
+	}
+	raw, err := os.ReadFile(result)
+	if err != nil || string(raw) != `{"error":"panic: the S3 set-up broke"}` {
+		t.Fatalf("result %q, %v", raw, err)
+	}
+}
