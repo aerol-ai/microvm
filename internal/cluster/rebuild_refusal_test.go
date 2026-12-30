@@ -135,7 +135,7 @@ func TestDeadOwnerOrphansHostOnlySandbox(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	before := clusterFailoverRefused.Get(FailoverRefusalReasonHostOnly)
+	before := expvarCount(clusterFailoverRefused.Get(FailoverRefusalReasonHostOnly))
 	reassigned, orphaned, err := c.evictOwnerPlacements(context.Background(), "wkr-dead")
 	if err != nil || reassigned != 1 || orphaned != 1 {
 		t.Fatalf("evict = %d reassigned, %d orphaned, %v", reassigned, orphaned, err)
@@ -146,7 +146,7 @@ func TestDeadOwnerOrphansHostOnlySandbox(t *testing.T) {
 	if p, _ := c.fsm.get("sb-vol"); p.OwnerNodeID != "wkr-b" {
 		t.Fatalf("platform-volume sandbox = %+v, want moved to wkr-b", p)
 	}
-	if after := clusterFailoverRefused.Get(FailoverRefusalReasonHostOnly); after == nil || before != nil && after.String() == before.String() {
+	if after := expvarCount(clusterFailoverRefused.Get(FailoverRefusalReasonHostOnly)); after != before+1 {
 		t.Fatalf("refusal not counted: %v -> %v", before, after)
 	}
 	// Nor is the orphan moved later.
