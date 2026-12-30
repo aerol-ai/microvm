@@ -36,25 +36,34 @@ const (
 	// its index reaches back Slack before the call began, and it read the
 	// cell to its end Slack after the command came.
 	Slack = 2 * time.Minute
-	// callLookback is how far before the command its event can be when the
-	// call's id names no start time (an id made before this build). Every
-	// command but a rollout step names the call of the admin request that
-	// sends it, whose event is written just before. A rollout step's call
-	// can be days old, so a step whose id names no time is never missing.
+	// callLookback is how long before its command a call can begin, for
+	// every command but a rollout step. Each names the call of the admin
+	// request that sends it, while that request runs: an evacuate's moves
+	// end within its route's 5 minutes (evacuateMovesBudget), and a
+	// prepare or a keep or delete of a restore hold sends one command at
+	// once. A timed call that began earlier is one the cell made up:
+	// unlogged, before any gateway is asked (#2671 review P2-1). An id
+	// with no time (from before this build) is looked for this far back.
+	// A rollout step's call can be days old (MaxCallAge).
 	callLookback = time.Hour
-	// MaxCallAge bounds how long before its command a call can begin. A
-	// command names the admin call that sends it, and a rollout's step the
-	// call that last moved the rollout by hand (the start, stop, resume,
-	// rollback or finalize). Between those, the rollout moves on its own,
-	// a batch at a time, each node within its node timeout: with the
-	// defaults (batches of 10%, 10 minutes, upgradewire.DefaultNodeTimeout)
-	// that is under two hours, and even 2000 nodes one at a time at the
-	// default take 14 days. A call older than this is one the cell made
-	// up: unlogged. A rollout set to crawl longer than this with nobody
-	// touching it would page; a stop and resume gives it a new call. The
-	// bound is more than the gateway's indexKeep (40 days), so a call
-	// between the two is uncovered, never missing by the index.
-	MaxCallAge = 45 * 24 * time.Hour
+	// MaxCallAge bounds how long before a rollout step its call can
+	// begin: the call that last moved the rollout by hand (the start,
+	// stop, resume, rollback or finalize). Between those, the rollout
+	// moves on its own, a batch at a time, each node within its node
+	// timeout: with the defaults (batches of 10%, 10 minutes,
+	// upgradewire.DefaultNodeTimeout) that is under two hours, and even
+	// 2000 nodes one at a time at the default take 14 days. A call older
+	// than this is one the cell made up: unlogged. A rollout set to crawl
+	// longer than this with nobody touching it would page; a stop and
+	// resume gives it a new call.
+	//
+	// The bound is less than the gateway's indexKeep (40 days), so a
+	// gateway whose index began before the bound holds every call a step
+	// can name: a made-up call there is missing, which pages. The known
+	// limit: when every gateway's index is younger than the call (each
+	// gateway newer than the rollout's last hand move), the answer is
+	// uncovered, which only warns (unverified).
+	MaxCallAge = 30 * 24 * time.Hour
 	// GiveUp is when a command no gateway could answer for is unverified.
 	GiveUp = 30 * 24 * time.Hour
 )

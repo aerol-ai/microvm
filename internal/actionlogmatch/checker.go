@@ -52,9 +52,10 @@ func NewChecker(st CheckStore, ask Asker, logger *slog.Logger) *Checker {
 // Why a record is unlogged, in its log line.
 const (
 	whyNoCall      = "the command named no call, though every server sends one"
-	whyUntimedStep = "the rollout step's call names no start time, though every server makes timed calls"
+	whyUntimedCall = "the call names no start time, though every server makes timed calls"
 	whyCallLater   = "the call began after the command came"
-	whyCallTooOld  = "the call began longer before the command than any call can"
+	whyCallStale   = "the call began more than an hour before a command its request sends at once"
+	whyCallTooOld  = "the call began longer before the rollout step than any rollout runs on its own"
 	whyOtherRoute  = "the call is logged, but as a call that makes no such command"
 	whyNoEvent     = "a gateway that read every event from before the call to after the command found none for it"
 	whyLostByAll   = "every gateway lost the call from its index after it began, though one indexed the cell before it"
@@ -66,9 +67,10 @@ const (
 //
 // The node first checks what the cell sent against itself (precheck): a
 // command with no call is unlogged when every server sends one and
-// unverified when not; a rollout step whose call has no start time is
-// unlogged when every server makes timed calls; a call that began after
-// the command, or longer before it than MaxCallAge, is unlogged. The rest
+// unverified when not; a call with no start time is unlogged when every
+// server makes timed calls; a call that began after the command, more
+// than callLookback before a command that is not a rollout step, or more
+// than MaxCallAge before a rollout step, is unlogged. The rest
 // are asked about: found is matched and missing is unlogged. Uncovered,
 // from every gateway that answered, is unverified, unless one of their
 // indexes started before the call (IndexStartUnixMilli) and none holds it
@@ -167,12 +169,14 @@ func precheck(r store.CellCommandRecord) (string, string, bool) {
 	}
 	began, timed := cluster.ActionLogCallTime(r.CallID)
 	switch {
-	case !timed && r.Route == rolloutStepRoute && r.ExpectTimedCall:
-		return store.CellCommandUnlogged, whyUntimedStep, true
+	case !timed && r.ExpectTimedCall:
+		return store.CellCommandUnlogged, whyUntimedCall, true
 	case !timed:
 		return "", "", false
 	case began.After(r.ReceivedAt.Add(Slack)):
 		return store.CellCommandUnlogged, whyCallLater, true
+	case r.Route != rolloutStepRoute && began.Before(r.ReceivedAt.Add(-callLookback)):
+		return store.CellCommandUnlogged, whyCallStale, true
 	case began.Before(r.ReceivedAt.Add(-MaxCallAge)):
 		return store.CellCommandUnlogged, whyCallTooOld, true
 	}

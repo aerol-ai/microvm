@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -200,13 +201,14 @@ func TestMatchActionLogCallsAsksTheNextGateway(t *testing.T) {
 	}
 
 	// A gateway that fails otherwise is the answer when nobody answered
-	// yet; once one did, the answers so far stand.
+	// yet; once one did, the answers so far are partial: an undecided one
+	// is unknown, so the node asks again (#2671 review P2-2).
 	broken := matchPeer(t, ca, "gw-broken", http.StatusInternalServerError, nil, &asked)
 	if _, err := signingAgent(base, gw("gw-broken", broken)).MatchActionLogCalls(ctx, calls("found-1")); !isStatus(err, http.StatusInternalServerError) {
 		t.Fatalf("a broken gateway alone: %v", err)
 	}
 	got, err = signingAgent(base, gw("gw-broken", broken)).MatchActionLogCallsAfter(ctx, calls("y"), own[1:])
-	if err != nil || states(got) != "uncovered" {
+	if err != nil || states(got) != "unknown" || got[0].IndexStartUnixMilli != 0 {
 		t.Fatalf("a broken gateway after an answer: %+v %v", got, err)
 	}
 
@@ -223,6 +225,62 @@ func TestMatchActionLogCallsAsksTheNextGateway(t *testing.T) {
 	})).URL
 	if _, err := signingAgent(base, gw("gw-short", short)).MatchActionLogCalls(ctx, calls("found-1")); !errors.Is(err, errActionLogMatchMisfit) {
 		t.Fatalf("too few answers: %v", err)
+	}
+}
+
+// A gateway that could not be asked may hold a call the others call
+// uncovered (#2671 review P2-2). The probe: an old gateway that indexed
+// the call fails, and a newer one, whose index began before the call but
+// restarted since, says uncovered with that start. Taken as final, that
+// pages (every gateway lost it). So a failure that is not 503 or 404
+// leaves every undecided call unknown, to be asked again; a found or
+// missing stays. A 503 or a 404 cannot hold the call and leaves the
+// answer as it is.
+func TestMatchActionLogCallsPartialAnswerWaits(t *testing.T) {
+	ca, base := tokenForwardCA(t)
+	ctx := context.Background()
+	q := []ActionLogMatchQuery{
+		{CallID: "uncovered-1", Route: "POST /v1/cluster/nodes/{id}/move"},
+		{CallID: "found-2", Route: "POST /v1/cluster/nodes/{id}/move"},
+		{CallID: "unknown-3", Route: "POST /v1/cluster/nodes/{id}/move"},
+	}
+	var asked askedCalls
+	var hits atomic.Int32
+	newer := matchPeer(t, ca, "gw-new", 0, answerBy(1_000), &asked)
+	gone := httptest.NewTLSServer(http.NotFoundHandler())
+	goneURL := gone.URL
+	gone.Close()
+	odd := tokenForwardServer(t, ca, "gw-odd", JoinRoleIngress, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(ActionLogMatchResponse{})
+	})).URL
+	for _, tc := range []struct {
+		name string
+		old  string
+		want string
+	}{
+		{"fails (500)", matchPeer(t, ca, "gw-old", http.StatusInternalServerError, nil, &asked), "unknown,found,unknown"},
+		{"cannot be reached", goneURL, "unknown,found,unknown"},
+		{"does not prove its role", gatewayPeer(t, ca, "gw-old", JoinRoleWorker, 0, &hits), "unknown,found,unknown"},
+		{"answers wrong", odd, "unknown,found,unknown"},
+		{"holds no index (503)", matchPeer(t, ca, "gw-old", http.StatusServiceUnavailable, nil, &asked), "uncovered,found,unknown"},
+		{"has no match route (404)", matchPeer(t, ca, "gw-old", http.StatusNotFound, nil, &asked), "uncovered,found,unknown"},
+	} {
+		for range 4 {
+			got, err := signingAgent(base, gw("gw-old", tc.old), gw("gw-new", newer)).MatchActionLogCalls(ctx, q)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			var states []string
+			for _, a := range got {
+				states = append(states, a.State)
+			}
+			if s := strings.Join(states, ","); s != tc.want {
+				t.Fatalf("%s: %s, want %s", tc.name, s, tc.want)
+			}
+			if want := map[bool]int64{true: 1_000, false: 0}[got[0].State == ActionLogMatchUncovered]; got[0].IndexStartUnixMilli != want {
+				t.Fatalf("%s: index start %d, want %d", tc.name, got[0].IndexStartUnixMilli, want)
+			}
+		}
 	}
 }
 

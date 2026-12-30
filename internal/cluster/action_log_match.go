@@ -135,10 +135,15 @@ func (a *Agent) MatchActionLogCalls(ctx context.Context, calls []ActionLogMatchQ
 // it is a gateway itself, or nil. One gateway's index can start after a
 // call that another's still covers (a gateway replaced, or one coverage
 // restart), so an unknown or uncovered call is worth the next gateway's
-// look. A gateway that does not prove its role, cannot be reached, holds
-// no index (503) or runs a build with no match route (404) is passed
-// over. Once some gateway answered, a later one's failure keeps the
-// answers so far; with no answer at all, the first failure is returned.
+// look. A gateway that holds no index (503) or runs a build with no
+// match route (404) is passed over: it cannot hold the call. Any other
+// failure (one that cannot be reached, does not prove its role, or
+// answers wrong) is passed over too, but then the answers so far are
+// partial: the failed gateway may hold a call the others say is
+// uncovered, and the node would page on that (#2671 review P2-2). So
+// every call no gateway decided comes back unknown, and the node asks
+// again on its next pass; a gateway that stays broken shows as stuck
+// commands. With no answer at all, the first failure is returned.
 func (a *Agent) MatchActionLogCallsAfter(ctx context.Context, calls []ActionLogMatchQuery, have []ActionLogMatchAnswer) ([]ActionLogMatchAnswer, error) {
 	if len(calls) > ActionLogMatchMax {
 		return nil, ErrActionLogMatchTooMany
@@ -155,6 +160,7 @@ func (a *Agent) MatchActionLogCallsAfter(ctx context.Context, calls []ActionLogM
 		return nil, ErrNoGateway
 	}
 	var firstErr error
+	partial := false
 	for _, m := range members {
 		var open []int
 		for i := range calls {
@@ -174,11 +180,10 @@ func (a *Agent) MatchActionLogCallsAfter(ctx context.Context, calls []ActionLogM
 			if firstErr == nil || errors.Is(firstErr, ErrPeerCertNotGateway) {
 				firstErr = err
 			}
-			if errors.Is(err, ErrPeerCertNotGateway) || isStatus(err, http.StatusServiceUnavailable) ||
-				isStatus(err, http.StatusNotFound) || neverReachedPeer(err) || out != nil {
-				continue
+			if !isStatus(err, http.StatusServiceUnavailable) && !isStatus(err, http.StatusNotFound) {
+				partial = true
 			}
-			return nil, err
+			continue
 		}
 		if out == nil {
 			out = make([]ActionLogMatchAnswer, len(calls))
@@ -189,6 +194,13 @@ func (a *Agent) MatchActionLogCallsAfter(ctx context.Context, calls []ActionLogM
 	}
 	if out == nil {
 		return nil, firstErr
+	}
+	if partial {
+		for i := range out {
+			if !ActionLogMatchDecided(out[i].State) {
+				out[i].State, out[i].IndexStartUnixMilli = ActionLogMatchUnknown, 0
+			}
+		}
 	}
 	return out, nil
 }

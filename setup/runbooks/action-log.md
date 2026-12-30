@@ -335,9 +335,10 @@ minutes before that time.
 | a gateway that read every event from before the call to after the command found none for it | A gateway's index reaches back to 2 minutes before the call began, and the gateway read the cell to 2 minutes after the command came. No event carries the call id. For an id with no time, the index must reach back an hour before the command. |
 | the call is logged, but as a call that makes no such command | An event has the call id, from another kind of call. The line names `event_route`. |
 | the command named no call, though every server sends one | No call id, while every server of the cell sends one (the `CommandCallsStamped` gate). A server says "no call" on such a command, so the node knows even while it still sees an older server. |
-| the rollout step's call names no start time, though every server makes timed calls | An upgrade step whose call id has no time, while every server makes timed ids (the `CommandCallsTimed` gate). |
+| the call names no start time, though every server makes timed calls | A command whose call id has no time, while every server makes timed ids (the `CommandCallsTimed` gate). |
 | the call began after the command came | The id's time is more than 2 minutes after the node got the command. |
-| the call began longer before the command than any call can | The id's time is more than 45 days before the command. No rollout runs that long on its own. |
+| the call began more than an hour before a command its request sends at once | A move, an upgrade pre-step or a restore-hold command whose id's time is more than an hour before the command. The admin call sends these while it runs: an evacuate's moves end within its 5 minutes. |
+| the call began longer before the rollout step than any rollout runs on its own | An upgrade step whose id's time is more than 30 days before the command. No rollout runs that long on its own. |
 | every gateway lost the call from its index after it began, though one indexed the cell before it | Every gateway said "uncovered" (see below), and the oldest index started before the call. So a gateway held the call's event once, and every gateway lost it since. |
 
 A node takes the call id only from a command sent with a server's
@@ -370,8 +371,13 @@ out. This check is how you find out.
   time. If nobody paused, resumed or rolled it back since, each of its
   upgrade steps fires this alert. Pause and resume the rollout: from
   then on its steps carry the resume's call id, with its time.
-- A rollout left to run more than 45 days with nobody pausing or
+- A rollout left to run more than 30 days with nobody pausing or
   resuming it fires on each step after that. Pause and resume it.
+- While the last server of the cell upgrades to version 55, an admin
+  call that began on it just before can still send a command (a move)
+  with an id that has no time. That command fires once. Check the
+  call id in the export: an event of the right kind with it means no
+  harm.
 
 **What the check needs.** At least one gateway with an audit export. With
 none, no gateway can answer, and a command waits
@@ -397,6 +403,21 @@ the next one only about what is still open:
 When every gateway says "uncovered", the command is unverified
 (`SandboxdActionLogCommandUnverified`), unless the oldest index started
 before the call. Then it is unlogged: see the last row of the table.
+
+If a gateway could not be reached, or failed, the node does not decide
+from the others' answers. A gateway it could not ask may hold the call.
+Every command that no gateway found or called missing waits, as
+"unknown", and the node asks again on its next pass. A gateway that
+stays broken shows as `SandboxdActionLogCommandCheckStuck`. A gateway
+with no index yet (it answers 503) or with an older build (404) is
+passed over: it cannot hold the call.
+
+A gateway's index keeps 40 days. A rollout step's call can be up to 30
+days old, so a gateway whose index is older than that call can always
+check it. The known limit: when every gateway is newer than the call
+(all were added, or all lost their index, after the rollout's last
+pause, resume or start), they all say "uncovered". A made-up call there
+is only unverified, a warning, not this alert.
 
 ## Command unverified (`SandboxdActionLogCommandUnverified`)
 

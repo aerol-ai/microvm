@@ -265,10 +265,11 @@ func TestCheckerStoreFailures(t *testing.T) {
 }
 
 // The node checks what the cell sent against itself before it asks a
-// gateway: a rollout step whose call names no start time is unlogged once
-// the record says every server makes timed calls; a call that began more
-// than Slack after the command came, or more than MaxCallAge before it, is
-// unlogged. An uncovered answer from every gateway is unverified, unless
+// gateway: a call that names no start time is unlogged once the record
+// says every server makes timed calls; a call that began more than Slack
+// after the command came, more than callLookback before a command that
+// is not a rollout step, or more than MaxCallAge before a rollout step,
+// is unlogged. An uncovered answer from every gateway is unverified, unless
 // the oldest of their indexes started (restarts not counted) Slack or
 // more before the call began: every gateway lost it, which pages.
 func TestCheckerChecksTheCallsTime(t *testing.T) {
@@ -287,11 +288,19 @@ func TestCheckerChecksTheCallsTime(t *testing.T) {
 	began := recv.Add(-10 * 24 * time.Hour)
 	unk, unc := cluster.ActionLogMatchUnknown, cluster.ActionLogMatchUncovered
 	rows := []rec{
-		{"an untimed step, every server timed", "call-x", step, true, unk, time.Time{}, store.CellCommandUnlogged, whyUntimedStep},
+		{"an untimed step, every server timed", "call-x", step, true, unk, time.Time{}, store.CellCommandUnlogged, whyUntimedCall},
 		{"an untimed step, a server not timed yet", "call-x", step, false, unk, time.Time{}, store.CellCommandPending, ""},
-		{"an untimed move, every server timed", "call-x", move, true, unk, time.Time{}, store.CellCommandPending, ""},
+		// #2671 review P3-2: every route, not just a rollout step.
+		{"an untimed move, every server timed", "call-x", move, true, unk, time.Time{}, store.CellCommandUnlogged, whyUntimedCall},
+		{"an untimed move, a server not timed yet", "call-x", move, false, unk, time.Time{}, store.CellCommandPending, ""},
 		{"a call that began after the command", timedID(recv.Add(Slack + time.Millisecond)), move, true, unk, time.Time{}, store.CellCommandUnlogged, whyCallLater},
 		{"a call that began just inside Slack after it", timedID(recv.Add(Slack)), move, true, unk, time.Time{}, store.CellCommandPending, ""},
+		// #2671 review P2-1: only a rollout step may name an old call.
+		{"a move whose call began over an hour before it", timedID(recv.Add(-callLookback - time.Millisecond)), move, true, unk, time.Time{}, store.CellCommandUnlogged, whyCallStale},
+		{"a move whose call began an hour before it", timedID(recv.Add(-callLookback)), move, true, unk, time.Time{}, store.CellCommandPending, ""},
+		{"a prepare whose call began days before it", timedID(began), prepareRoute, true, unk, time.Time{}, store.CellCommandUnlogged, whyCallStale},
+		{"a restore-hold command whose call began days before it", timedID(began), restoreHoldRoute, false, unk, time.Time{}, store.CellCommandUnlogged, whyCallStale},
+		{"a step whose call began days before it", timedID(began), step, true, unk, time.Time{}, store.CellCommandPending, ""},
 		{"a call older than MaxCallAge", timedID(recv.Add(-MaxCallAge - time.Millisecond)), step, true, unk, time.Time{}, store.CellCommandUnlogged, whyCallTooOld},
 		{"a call MaxCallAge old", timedID(recv.Add(-MaxCallAge)), step, true, unk, time.Time{}, store.CellCommandPending, ""},
 		{"uncovered, the index started after the call", timedID(began), step, true, unc, began.Add(-Slack + time.Millisecond), store.CellCommandUnverified, ""},
@@ -356,6 +365,59 @@ func TestCheckerPagesPastUnknowns(t *testing.T) {
 	if len(asked) != 3 || len(asked[0]) != cluster.ActionLogMatchMax || len(asked[1]) != 1 || asked[1][0].CallID != "call-missing" ||
 		len(asked[2]) != cluster.ActionLogMatchMax || asked[2][0].CallID != "call-later" {
 		t.Fatalf("pages asked: %d, sizes %d %d %d", len(asked), len(asked[0]), len(asked[1]), len(asked[2]))
+	}
+}
+
+// A changed cell runs a command it never logs and puts a back-dated time
+// in the call id, so the call looks older than any gateway's index (the
+// #2671 r2 review's probe, probe_backdate_test.go). The gateway is
+// healthy and caught up. Every back-dated row pages: a command that is not
+// a rollout step on its hour (callLookback), a step older than MaxCallAge
+// on its own, and a younger step because the index, older than
+// MaxCallAge, covers it. The one that does not is the known limit:
+// every gateway's index younger than a step's call is only unverified.
+func TestCheckerPagesABackdatedCall(t *testing.T) {
+	day := 24 * time.Hour
+	received := t0.Add(-10 * time.Minute)
+	honest := timedID(received.Add(-time.Second))
+	for _, tc := range []struct {
+		name       string
+		call       string
+		route      string
+		indexStart time.Time
+		want, why  string
+	}{
+		{"honest recent id, restore-hold, gateway pruned to 40d", honest, restoreHoldRoute, t0.Add(-40 * day), store.CellCommandMatched, ""},
+		{"back-dated 42d, restore-hold, gateway pruned to 40d", timedID(received.Add(-42 * day)), restoreHoldRoute, t0.Add(-40 * day), store.CellCommandUnlogged, whyCallStale},
+		{"back-dated 42d, prepare, gateway pruned to 40d", timedID(received.Add(-42 * day)), prepareRoute, t0.Add(-40 * day), store.CellCommandUnlogged, whyCallStale},
+		{"back-dated 42d, move, gateway pruned to 40d", timedID(received.Add(-42 * day)), moveRoute, t0.Add(-40 * day), store.CellCommandUnlogged, whyCallStale},
+		{"back-dated 4d, restore-hold, gateway 3d old", timedID(received.Add(-4 * day)), restoreHoldRoute, t0.Add(-3 * day), store.CellCommandUnlogged, whyCallStale},
+		{"back-dated 42d, rollout step, gateway pruned to 40d", timedID(received.Add(-42 * day)), rolloutStepRoute, t0.Add(-40 * day), store.CellCommandUnlogged, whyCallTooOld},
+		{"back-dated 20d, rollout step, gateway pruned to 40d", timedID(received.Add(-20 * day)), rolloutStepRoute, t0.Add(-40 * day), store.CellCommandUnlogged, whyNoEvent},
+		// The known limit, warning only: no gateway's index reaches back
+		// to the step's call.
+		{"back-dated 4d, rollout step, gateway 3d old", timedID(received.Add(-4 * day)), rolloutStepRoute, t0.Add(-3 * day), store.CellCommandUnverified, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := &fakeIndexReader{ok: true, state: store.ActionLogIndexState{Cell: "cell-a",
+				CoveredSince: tc.indexStart, StartedAt: tc.indexStart, CaughtUpAt: t0},
+				found: map[string]store.ActionLogCallIndexEntry{honest: {CallID: honest, Route: "POST /v1/cluster/unplaced/keep", Seq: 5}}}
+			ask := func(ctx context.Context, calls []cluster.ActionLogMatchQuery) ([]cluster.ActionLogMatchAnswer, error) {
+				return Answer(ctx, idx, calls)
+			}
+			st := &fakeCheckStore{recs: []store.CellCommandRecord{{ID: 1, CallID: tc.call, Route: tc.route, Target: "/x",
+				ReceivedAt: received, ExpectCall: true, ExpectTimedCall: true, State: store.CellCommandPending}}}
+			var logs bytes.Buffer
+			if err := newTestChecker(st, ask, &logs).Pass(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := st.states()[0]; got != tc.want {
+				t.Fatalf("%s, want %s; log %q", got, tc.want, logs.String())
+			}
+			if tc.why != "" && !strings.Contains(logs.String(), `why="`+tc.why+`"`) {
+				t.Fatalf("the log does not say why %q: %q", tc.why, logs.String())
+			}
+		})
 	}
 }
 
