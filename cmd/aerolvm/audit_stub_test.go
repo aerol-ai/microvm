@@ -192,3 +192,76 @@ func TestAuditVerifyOnlyAFutureFolder(t *testing.T) {
 		})
 	}
 }
+
+// audit search marks the records that sit before a stub that follows a
+// record no witnessed head names: forged records rejoined to the chain by
+// a stub, here between records 13 and 14. The head on record 9 vouches for
+// what came before. Records 10 to 13 and the two forged ones are marked;
+// record 20, after the stub, is not.
+func TestAuditSearchMarksRecordsBeforeAnUnprovenStub(t *testing.T) {
+	start := time.Now().UTC().Add(-6 * time.Hour).Truncate(time.Minute)
+	recs := make([]auditlog.Event, 11)
+	for i := range recs {
+		recs[i] = auditlog.Event{SandboxID: "sb", Result: "success"}
+		if i < 4 || i == 10 {
+			recs[i] = apiRecord(start, "GET", "/v1/sandboxes", "", 200, revokeCaller)
+		}
+	}
+	fake := auditFake(t)
+	node := newAuditNodeWith("node-a", start, 30, recs)
+	node.publish(fake, 0)
+	// Batch 2 holds records 12-17; heads are on 9, 19 and 29.
+	b, at := node.batches[2], node.evs[13]
+	prev := at.EventHash
+	evil := []auditlog.Event{
+		apiRecord(at.Time.Add(time.Minute), "GET", "/v1/sandboxes", "", 200, revokeCaller),
+		apiRecord(at.Time.Add(2*time.Minute), "GET", "/v1/sandboxes", "", 200, revokeCaller),
+	}
+	for i := range evil {
+		evil[i].NodeID, evil[i].EventID = "node-a", fmt.Sprintf("node-a-evil-%d", i)
+		auditlog.LinkEvent(prev, &evil[i])
+		prev = evil[i].EventHash
+	}
+	stub := auditlog.Event{Time: at.Time.Add(3 * time.Minute), EventID: "node-a-stub", Result: "success", Reason: "prune",
+		Kind: auditlog.KindRetentionRedacted, PrevHash: prev, EventHash: at.EventHash}
+	var evs []auditlog.Event
+	for _, ev := range b.evs {
+		evs = append(evs, ev)
+		if ev.EventHash == at.EventHash {
+			evs = append(append(evs, evil...), stub)
+		}
+	}
+	fake.Put("audit", b.key, batchBody(evs))
+
+	args := []string{"audit", "search", "--witness", "s3://witness/witness/", "--export", "s3://audit/audit", "--endpoint", fake.URL,
+		"--region", "us-east-1", "--path-style", "--since", start.Format(time.RFC3339), "--node", "node-a", "--caller", revokeCaller}
+	h := newHarness(t)
+	code := h.run(append(args, "--json")...)
+	var rep auditSearchReport
+	h.jsonOut(&rep)
+	var marked []string
+	for _, m := range rep.Matches {
+		if m.Unchecked {
+			marked = append(marked, m.Record.EventID)
+		}
+	}
+	want := []string{"node-a-10", "node-a-11", "node-a-12", "node-a-13", "node-a-evil-0", "node-a-evil-1"}
+	if code != exitIncomplete || rep.Matched != 7 || rep.Unchecked != 6 || strings.Join(marked, " ") != strings.Join(want, " ") ||
+		len(rep.Nodes) != 1 || rep.Nodes[0].StubsAfterUnnamed != 1 {
+		t.Fatalf("exit %d, %d matched, %d unchecked %v\n%s", code, rep.Matched, rep.Unchecked, marked, h.stdout.String())
+	}
+
+	h = newHarness(t)
+	if code := h.run(args...); code != exitIncomplete {
+		t.Fatalf("text: exit %d\n%s", code, h.stdout.String())
+	}
+	out := h.stdout.String()
+	for _, line := range []string{
+		"node-a: 6 of the records above sit before a retention stub that follows a record no witnessed head names. No head checks them, so they may have been written in place of the real ones: node-a-10 (place 11), node-a-11 (place 12), node-a-12 (place 13), node-a-13 (place 14), node-a-evil-0 (place 15), ...",
+		"1 of these stub(s) follow a whole record no witnessed head names: node-a-stub at place 17",
+	} {
+		if !strings.Contains(out, line) {
+			t.Fatalf("output is missing\n  %s\nin:\n%s", line, out)
+		}
+	}
+}

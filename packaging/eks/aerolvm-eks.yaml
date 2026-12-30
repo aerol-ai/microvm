@@ -1680,9 +1680,13 @@ Resources:
   # TLS 1.2 or later. Whoever writes them can forge any sandbox's
   # identity, and within one account an identity policy alone grants a
   # write (any role with s3:PutObject on *). So the bucket policy denies
-  # every write and delete of an object to all but three roles: the
-  # gateways' (IssuerWriterRole), the seed's (IssuerSeedRole) and the
-  # installer's, which empties the bucket on delete. Only a principal that
+  # every write of an object to all but two roles, the gateways'
+  # (IssuerWriterRole) and the seed's (IssuerSeedRole), and every delete
+  # of one to all but the installer's, which empties the bucket on delete.
+  # No role holds both. Replication writes and deletes objects too
+  # (s3:ReplicateObject, s3:ReplicateDelete), as another bucket's
+  # replication role, so each deny names its replication action as well.
+  # Only a principal that
   # may change this bucket policy can change that; the account's root can
   # always remove it (break-glass). The installer's own policy on the
   # bucket names it from the stack id, not a reference, so the bucket
@@ -1749,12 +1753,22 @@ Resources:
               "Sid": "OnlyTheIssuerRolesWrite",
               "Effect": "Deny",
               "Principal": "*",
-              "Action": ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"],
+              "Action": ["s3:PutObject", "s3:ReplicateObject"],
               "Resource": "arn:${AWS::Partition}:s3:::${IssuerBucket}/*",
               "Condition": {
                 "ArnNotEquals": {
-                  "aws:PrincipalArn": ["${IssuerWriterRole.Arn}", "${IssuerSeedRole.Arn}", "${InstallerRole.Arn}"]
+                  "aws:PrincipalArn": ["${IssuerWriterRole.Arn}", "${IssuerSeedRole.Arn}"]
                 }
+              }
+            },
+            {
+              "Sid": "OnlyTheInstallerDeletes",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:ReplicateDelete"],
+              "Resource": "arn:${AWS::Partition}:s3:::${IssuerBucket}/*",
+              "Condition": {
+                "ArnNotEquals": { "aws:PrincipalArn": ["${InstallerRole.Arn}"] }
               }
             }
           ]
@@ -1813,10 +1827,20 @@ Resources:
       Timeout: 60
       Role: !GetAtt IssuerSeedRole.Arn
       LoggingConfig: { LogGroup: !Ref InstallerLogs, LogFormat: Text }
+      # The issuer comes from the stack, not from the event: whoever may
+      # invoke the function could send one, and IAM trusts the issuer the
+      # discovery document names. AWS_REGION is the function's own region.
+      Environment:
+        Variables:
+          BUCKET: !Ref IssuerBucket
+          URL_SUFFIX: !Ref AWS::URLSuffix
       Code:
         ZipFile: |
           import json
+          import os
+          import re
           import time
+          import urllib.parse
           import urllib.request
 
           import boto3
@@ -1825,6 +1849,26 @@ Resources:
           # The claims, in sandboxd's order: the bytes must be the ones
           # the gateways write (internal/cloudidentity Discovery).
           CLAIMS = ["iss", "sub", "aud", "exp", "iat", "nbf", "jti", "sandbox", "team", "role"]
+
+
+          def response_host():
+              # CloudFormation's pre-signed S3 address for answers in this
+              # region, in each form it has used. The region's own bucket
+              # is CloudFormation's; a name with more in it could be anyone's.
+              region = os.environ["AWS_REGION"]
+              return re.compile(r"cloudformation-custom-resource-response-%s\.s3(?:[.-]%s)?\.%s" % (
+                  re.escape(region.replace("-", "")), re.escape(region), re.escape(os.environ["URL_SUFFIX"])))
+
+
+          def response_url_ok(url):
+              try:
+                  u = urllib.parse.urlsplit(url)
+                  # urlsplit drops tabs and line breaks; the request would not.
+                  return (url.isprintable() and u.scheme == "https" and u.username is None and u.password is None and u.port is None
+                          and bool(response_host().fullmatch(u.hostname or "")))
+              except ValueError:
+                  # A port that is not a number.
+                  return False
 
 
           def discovery(issuer):
@@ -1854,14 +1898,16 @@ Resources:
               urllib.request.urlopen(req, timeout=30)
 
 
-          def seed(props):
+          def seed():
+              bucket = os.environ["BUCKET"]
+              issuer = "https://%s.s3.%s.%s" % (bucket, os.environ["AWS_REGION"], os.environ["URL_SUFFIX"])
               s3 = boto3.client("s3")
-              docs = [(".well-known/openid-configuration", discovery(props["Issuer"]), "max-age=300"),
+              docs = [(".well-known/openid-configuration", discovery(issuer), "max-age=300"),
                       (".well-known/jwks.json", b'{"keys":[]}', "no-store")]
               for key, body, cache in docs:
                   for attempt in range(3):
                       try:
-                          s3.put_object(Bucket=props["Bucket"], Key=key, Body=body, ContentType="application/json",
+                          s3.put_object(Bucket=bucket, Key=key, Body=body, ContentType="application/json",
                                         CacheControl=cache, IfNoneMatch="*")
                           print("put", key)
                       except ClientError as err:
@@ -1879,11 +1925,18 @@ Resources:
 
           def handler(event, context):
               print(json.dumps({k: event.get(k) for k in ("RequestType", "LogicalResourceId")}))
+              # Only CloudFormation's own address gets an answer. An event
+              # with any other address is not CloudFormation's: the function
+              # writes nothing and answers no one. A stack waits for the
+              # answer for ServiceTimeout, then fails.
+              if not response_url_ok(event.get("ResponseURL", "")):
+                  print("refused: the ResponseURL is not CloudFormation's response address in this region")
+                  return
               try:
                   # Only a new resource writes: an update or a delete
                   # leaves the bucket as it is.
                   if event["RequestType"] == "Create":
-                      seed(event["ResourceProperties"])
+                      seed()
                   respond(event, "SUCCESS")
               except Exception as err:
                   respond(event, "FAILED", "The sandboxes' issuer documents could not be put in the bucket: %s" % err)
@@ -1894,8 +1947,9 @@ Resources:
     Properties:
       ServiceToken: !GetAtt IssuerSeedFunction.Arn
       ServiceTimeout: 120
+      # For the record only: the function writes the bucket and the issuer
+      # of its own environment.
       Bucket: !Ref IssuerBucket
-      Issuer: !Sub https://${IssuerBucket}.s3.${AWS::Region}.${AWS::URLSuffix}
 
   # AWS STS takes a sandbox's token against the JWKS in IssuerBucket. IAM
   # checks the bucket's TLS certificate itself (no ThumbprintList), as for

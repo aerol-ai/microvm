@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aerol-ai/microvm/pkg/controlplane"
+	"github.com/aerol-ai/microvm/pkg/models"
 	"github.com/aerol-ai/microvm/pkg/upgradewire"
 )
 
@@ -25,6 +26,12 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 	_, joinTok := testJoinToken(t, JoinRoleWorker, stamp, time.Hour, false)
 	apiTok := newTokenRecord(t, "ci-deploy", "payments", controlplane.RoleRunner)
 	place := command{Op: opPlace, SandboxID: "sb-a", OwnerNodeID: "w1", IncarnationID: "inc-a"}
+	// The applier starts at the action-log gate; these rows need the apply
+	// fixes' version. A retry names the incarnation it placed.
+	toApplyFixes := activeCmd(applyFixesFSMOpsVersion, actionLogFSMOpsVersion, "v0.8.0", 100)
+	placeAgain := command{Op: opPlace, SandboxID: "sb-a", OwnerNodeID: "w1", OwnerAPIURL: "https://w1", IncarnationID: "inc-a", ExpectedIncarnationID: "inc-a",
+		Spec: &models.CreateSandboxRequest{Name: "app", CPU: 2}}
+	placeBare := command{Op: opPlace, SandboxID: "sb-a", OwnerNodeID: "w1", IncarnationID: "inc-a", ExpectedIncarnationID: "inc-a"}
 	rollout := applyCmd("r1", "v2", twoNodes()...)
 	stage := nodeCmd(RolloutNodeUpdate{RolloutID: "r1", NodeID: "s1", State: upgradewire.NodeStaged, ExpectState: upgradewire.NodePending,
 		Version: "v1", Arch: "amd64", PrevFiles: map[string]string{"sandboxd_linux_amd64": "old-s1"}}, 20)
@@ -142,6 +149,11 @@ func TestActionLogNoChangeWritesNoEvent(t *testing.T) {
 			first: uncarryCmd(genID('a'), true), retry: ptrCmd(uncarryCmd(genID('a'), false, "tok_1")), nilAnswer: true},
 		{name: "token uncarry in a new cell generation", setup: []command{genChangeCmd(genBoot(genID('a'))), uncarryCmd(genID('a'), false, "tok_1"),
 			genChangeCmd(genRestore(genID('b'), genID('a'), 1))}, first: uncarryCmd(genID('b'), false, "tok_1"), nilAnswer: true},
+		// From applyFixesFSMOpsVersion a place sent again after its answer
+		// was lost writes the row it finds, with its spec or without
+		// (#2608, fsm_apply_fixes.go).
+		{name: "place retry", setup: []command{toApplyFixes}, first: placeAgain, nilAnswer: true},
+		{name: "place retry with no spec", setup: []command{toApplyFixes}, first: placeAgain, retry: ptrCmd(placeBare), nilAnswer: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newALApplier(t)
