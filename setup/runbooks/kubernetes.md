@@ -1806,8 +1806,10 @@ and 10), so a refusal that clears does not page.
 
 **What it means.** The newest run of the cell's backup CronJob
 (`<cluster>-backup`) stored nothing, and no run has stored a backup in
-the 30 minutes since. A failed run aborts its upload, so the bucket holds
-no part of it. The older backups are still there.
+the 30 minutes since. A failed run aborts its upload, so it stores no
+object. If the abort fails too, or the run is killed, its parts stay in
+the bucket until the lifecycle rule for unfinished uploads ends them.
+They are never a backup. The older backups are still there.
 
 **Check.**
 
@@ -1836,11 +1838,20 @@ no part of it. The older backups are still there.
 - **`the archive's SHA-256 is`, or `got N of the archive's M bytes`.**
   The archive changed or was cut on its way. The upload was aborted. If
   it happens again, look at the network between the job and the servers.
-- **`the run wrote no result of backup-push's`.** The job's image is the
-  cell's target version. An image from before online backup has no
-  `backup-push`, and starts the daemon instead. The message ends with its
-  log. Upgrade the cell. A run that found servers with no backup route is
-  not a failure: see `BackupNotSupported` in
+- **`the object is not there to check`.** S3's answer to the end of the
+  upload was lost, so the job looked for the backup, and could not read
+  it. With `AccessDenied`, the writer role lacks `s3:GetObject` or
+  `s3:GetObjectAttributes` on `cells/<namespace>/*`: ask the hosting
+  side. Otherwise the next run tries again.
+- **`the run wrote no result`.** `backup-push` writes a result on every
+  exit, so the run either never reached its end or is not `backup-push`.
+  The brackets say how the container ended. `OOMKilled`, or exit code
+  137 with no reason, means it was killed: look for a lost node or an
+  eviction in `kubectl -n <namespace> get events`. Otherwise the job's
+  image is the cell's target version. An image from before online backup
+  has no `backup-push`, and starts the daemon instead. The message ends
+  with its log. Upgrade the cell. A run that found servers with no backup
+  route is not a failure: see `BackupNotSupported` in
   [AerolVMBackupStale](#aerolvmbackupstale).
 
 ## AerolVMBackupStale

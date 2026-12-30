@@ -98,6 +98,8 @@ func TestChartBackup(t *testing.T) {
 		{"no region", append(slices.Clone(chartClusterFlags), "--set", "cluster.backup.enabled=true", "--set", "cluster.backup.bucket=b", "--set", "cluster.backup.kmsKeyID=k"), "cluster.backup.enabled needs cluster.backup.region"},
 		{"no key", append(slices.Clone(chartClusterFlags), "--set", "cluster.backup.enabled=true", "--set", "cluster.backup.bucket=b", "--set", "cluster.backup.region=r"), "cluster.backup.enabled needs cluster.backup.kmsKeyID"},
 		{"no schedule", append(slices.Clone(chartClusterFlags), append(slices.Clone(backupFlags), "--set", "cluster.backup.schedule=")...), "cluster.backup.enabled needs cluster.backup.schedule"},
+		{"key in another region", append(slices.Clone(chartClusterFlags), append(slices.Clone(backupFlags), "--set", "cluster.backup.kmsKeyID=arn:aws:kms:us-east-1:111122223333:key/backup")...),
+			"cluster.backup.kmsKeyID is a key in us-east-1, but cluster.backup.region is eu-west-1"},
 	} {
 		if _, err := renderChart(helm, tc.flags...); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", tc.name, err, tc.want)

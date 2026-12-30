@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -46,7 +47,8 @@ deletes: the bucket's lifecycle rule ends old backups.
   --part-size-mib <n>     the memory one part takes (default 16, at least 5)
   --timeout <d>           the most the whole push takes (default 30m)
   --result <file>         also write the result as JSON there (the Job's
-                          termination message)
+                          termination message), on every exit but --help:
+                          {"error":...} when nothing was stored
   --s3-endpoint <url>     an S3 VPC endpoint (https)
   --s3-path-style         put the bucket in the path
 
@@ -109,13 +111,31 @@ func runBackupPushCLI(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&resultPath, "result", "", "")
 	fs.StringVar(&cfg.Endpoint, "s3-endpoint", "", "")
 	fs.BoolVar(&cfg.PathStyle, "s3-path-style", false, "")
-	if code, ok := parseOps(fs, args, backupPushUsage, stdout, stderr); !ok {
+	// Every way out but --help writes --result. The operator reads why a
+	// run failed from it; with none, all it has is the log's tail, which
+	// it cannot tell from an image without backup-push.
+	var parseErr bytes.Buffer
+	if code, ok := parseOps(fs, args, backupPushUsage, stdout, io.MultiWriter(stderr, &parseErr)); !ok {
+		if code != 0 {
+			// The parse stops at the first bad flag, which may come before
+			// --result (the operator passes it last), so it is looked for
+			// in args.
+			if resultPath == "" {
+				resultPath = resultArg(args)
+			}
+			msg, _, _ := strings.Cut(parseErr.String(), "\n")
+			writeBackupPushResult(resultPath, backupPushFailure{Error: "usage: " + strings.TrimPrefix(msg, fs.Name()+": ")}, stderr)
+		}
 		return code
 	}
 	name := fs.Name()
+	fail := func(code int, msg string) int {
+		writeBackupPushResult(resultPath, backupPushFailure{Error: msg}, stderr)
+		return code
+	}
 	usage := func(msg string) int {
 		fmt.Fprintf(stderr, "%s: %s\n%s", name, msg, backupPushUsage)
-		return 2
+		return fail(2, "usage: "+msg)
 	}
 	switch {
 	case len(tokenFiles) == 0:
@@ -133,15 +153,17 @@ func runBackupPushCLI(args []string, stdout, stderr io.Writer) int {
 	toks, err := backuppush.ReadTokens(tokenFiles)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", name, err)
-		return 1
+		return fail(1, err.Error())
 	}
 	o.Servers, o.Tokens, o.PartSize, o.Log = servers, toks, partMiB<<20, stderr
 	if o.S3, err = backupPushS3(cfg); err != nil {
 		if errors.Is(err, backuppush.ErrUsage) {
 			return usage(err.Error())
 		}
+		// No Pod Identity association, most often: the first run of a
+		// new cell.
 		fmt.Fprintf(stderr, "%s: %v\n", name, err)
-		return 1
+		return fail(1, err.Error())
 	}
 	ctx, cancel := upgradeSignalContext()
 	defer cancel()
@@ -189,6 +211,25 @@ type backupPushFailure struct {
 	// (backuppush.ErrNotSupported), and Servers are they.
 	NotSupported bool     `json:"not_supported,omitempty"`
 	Servers      []string `json:"servers,omitempty"`
+}
+
+// resultArg is the --result value in args, "" when there is none: for an
+// args list that did not parse.
+func resultArg(args []string) string {
+	for i, a := range args {
+		if a == "--" {
+			break
+		}
+		for _, f := range []string{"--result", "-result"} {
+			if a == f && i+1 < len(args) {
+				return args[i+1]
+			}
+			if v, ok := strings.CutPrefix(a, f+"="); ok {
+				return v
+			}
+		}
+	}
+	return ""
 }
 
 // kmsKeyRegion is the region in a KMS key ARN; "" for anything else, which

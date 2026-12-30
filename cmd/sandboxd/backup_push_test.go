@@ -184,9 +184,45 @@ func TestBackupPushCLIRefusals(t *testing.T) {
 	} {
 		var stdout, stderr bytes.Buffer
 		s3err = tc.s3err
-		code := runBackupPushCLI(tc.args, &stdout, &stderr)
+		// Every refusal writes its result, as the operator passes
+		// --result: last, so a flag that does not parse comes before it.
+		result := filepath.Join(dir, "result-"+strings.ReplaceAll(tc.name, " ", "-"))
+		code := runBackupPushCLI(append(append([]string{}, tc.args...), "--result", result), &stdout, &stderr)
 		if code != tc.code || !strings.Contains(stdout.String()+stderr.String(), tc.want) {
 			t.Errorf("%s: exit %d, want %d with %q:\n%s%s", tc.name, code, tc.code, tc.want, stdout.String(), stderr.String())
+		}
+		b, err := os.ReadFile(result)
+		if tc.code == 0 {
+			if err == nil {
+				t.Errorf("%s: wrote a result: %s", tc.name, b)
+			}
+			continue
+		}
+		var got backupPushFailure
+		if err != nil || json.Unmarshal(b, &got) != nil || !strings.Contains(got.Error, tc.want) || (tc.code == 2) != strings.HasPrefix(got.Error, "usage: ") {
+			t.Errorf("%s: result %q, %v; want an error with %q", tc.name, b, err, tc.want)
+		}
+	}
+	// --help writes none, wherever --result is.
+	result := filepath.Join(dir, "result-help")
+	if code := runBackupPushCLI([]string{"--result", result, "--help"}, io.Discard, io.Discard); code != 0 {
+		t.Fatalf("help: exit %d", code)
+	}
+	if _, err := os.Stat(result); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("help wrote a result: %v", err)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--result", "a"}, "a"},
+		{[]string{"--server", "x", "-result=b"}, "b"},
+		{[]string{"--result=c", "--result", "d"}, "c"},
+		{[]string{"--", "--result", "e"}, ""},
+		{[]string{"--result"}, ""},
+	} {
+		if got := resultArg(tc.args); got != tc.want {
+			t.Errorf("resultArg(%q) = %q, want %q", tc.args, got, tc.want)
 		}
 	}
 }

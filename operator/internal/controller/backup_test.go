@@ -483,7 +483,7 @@ func TestBackupNotSupported(t *testing.T) {
 	t1 := t0.Add(15 * time.Minute)
 	backupRun(t, cl, "prod-backup-2", false, t1, `{"level":"ERROR","msg":"open store: read-only file system"}`+"\n")
 	got = syncCell(t, r)
-	if cond := meta.FindStatusCondition(got.Status.Conditions, CondBackup); cond.Reason != "Failed" || !strings.Contains(cond.Message, "wrote no result of backup-push's") || !strings.Contains(cond.Message, "read-only file system") {
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondBackup); cond.Reason != "Failed" || !strings.Contains(cond.Message, "the run wrote no result (exit code 1): either its image has no backup-push") || !strings.Contains(cond.Message, "read-only file system") {
 		t.Fatalf("condition %+v", cond)
 	}
 	if gauge(backupNotSupported.WithLabelValues(testNS, "prod")) != 0 || gauge(backupLastRunFailed.WithLabelValues(testNS, "prod")) != 1 {

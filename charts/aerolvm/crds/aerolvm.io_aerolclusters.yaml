@@ -116,6 +116,11 @@ spec:
                 - region
                 - schedule
                 type: object
+                x-kubernetes-validations:
+                - message: 'kmsKeyID is a key in another region than region: S3 takes
+                    a KMS key only from the bucket''s own region'
+                  rule: self.kmsKeyID.split(':').size() < 4 || self.kmsKeyID.split(':')[3]
+                    == self.region
               cell:
                 default: 1
                 description: |-

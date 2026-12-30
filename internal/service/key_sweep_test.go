@@ -343,8 +343,12 @@ func TestSweepReadinessIsForItsVersion(t *testing.T) {
 	}
 }
 
+// testUnknownGauge registers its expvar once: a second registration of a
+// name panics, and -count=N runs the test N times in one process.
+var testUnknownGauge = sync.OnceValue(func() *expvar.Int { return unknownGauge("aerolvm_test_unknown_gauge") })
+
 func TestUnknownGaugeStartsUnknown(t *testing.T) {
-	if v := unknownGauge("aerolvm_test_unknown_gauge").Value(); v != -1 {
+	if v := testUnknownGauge().Value(); v != -1 {
 		t.Fatalf("a fresh readiness gauge = %d, want -1", v)
 	}
 }
