@@ -144,10 +144,17 @@ func (r *Reader) history(ctx context.Context, nodeID string, since time.Time, un
 		return h, err
 	}
 	h.BadDayKeys, h.FutureDayKeys = bad, future
-	if len(days) == 0 {
+	if len(days)+len(bad)+len(future) == 0 {
 		return h, nil
 	}
-	h.NewestDay = strings.TrimSuffix(strings.TrimPrefix(days[len(days)-1], "day="), "/")
+	// The listing below reads every folder from the day before since on,
+	// skipped ones too, as it does next to real days. A folder after
+	// tomorrow always sorts there, so a forged head in one is checked like
+	// any other head instead of going unseen. A folder that names no date
+	// is read only when it sorts there.
+	if len(days) > 0 {
+		h.NewestDay = strings.TrimSuffix(strings.TrimPrefix(days[len(days)-1], "day="), "/")
+	}
 
 	prefix := NodePrefix(w.prefix, nodeID)
 	in := &s3.ListObjectVersionsInput{Bucket: aws.String(w.bucket), Prefix: aws.String(prefix)}

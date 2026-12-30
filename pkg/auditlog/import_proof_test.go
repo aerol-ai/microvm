@@ -66,11 +66,13 @@ func TestVerifyPinnedMoveProbes(t *testing.T) {
 				s2.PrevHash, s2.EventHash = s1.EventHash, ev.EventHash
 				return append(whole, s1, s2)
 			},
-			// The pin proves the first stub: the second, of the same move,
-			// settled it, and a head names r-249, right before the move's
-			// header. The last needs a head after it, and no head the
-			// witness stored before the cutoff comes after it.
-			unproven: []string{"m-att-1 at place 254"},
+			// A head names r-249, right before the copy's header, but the
+			// witness stored it 62 hours after the move's pin, past
+			// pinnedHeaderWindow: a copy of an old move gets no help from
+			// its pin (#2685 review r2, P2-2), so the first stub follows a
+			// handoff no head names. The last needs a head after it, and
+			// no head the witness stored before the cutoff comes after it.
+			unproven: []string{"m-att-0 at place 253", "m-att-1 at place 254"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -388,6 +390,12 @@ func TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader(t *testing.T) {
 	pinned := func() PinLookup {
 		return (&fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: handoff.Time.Add(time.Second)}}}).noted(handoff, "node-b", 4)
 	}
+	// pinnedAt is pinned, with the old node's witness locking the handoff
+	// at at; headX is when the head on own-1 was stored.
+	pinnedAt := func(at time.Time) PinLookup {
+		return (&fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: at}}}).noted(handoff, "node-b", 4)
+	}
+	headX := start.Add(31*time.Minute + 20*time.Second)
 	for _, tc := range []struct {
 		name     string
 		shape    shape
@@ -410,6 +418,12 @@ func TestVerifyPinnedMoveNamesTheRecordBeforeItsHeader(t *testing.T) {
 		// hash, so it fixes nothing before the header.
 		{name: "the record before the header is a stub a head names", shape: shape{stubX: true}, pins: pinned(),
 			unproven: []int64{5}, marked: []int64{3, 4}, clean: []int64{1}},
+		// The head on the record before the header must come within a day
+		// of the pin (pinnedHeaderWindow): the new node ships it as it
+		// writes the move.
+		{name: "the head before the header came a day after the pin", pins: pinnedAt(headX.Add(-24 * time.Hour)), clean: []int64{1, 2, 3, 4, 5}},
+		{name: "the head before the header came a day and a minute after the pin", pins: pinnedAt(headX.Add(-24*time.Hour - time.Minute)),
+			unproven: []int64{5}, marked: []int64{3, 4}, clean: []int64{1, 2}},
 		// Whoever writes the export puts forged records, then a copy of a
 		// pinned move's header and handoff, in front of its first stub.
 		{name: "forged records and a copied header and handoff in front", shape: shape{forged: true}, pins: pinned(),
@@ -519,12 +533,19 @@ func testNestedPinnedMove(t *testing.T, now time.Time) {
 		pins     PinLookup
 		noX      bool
 		unproven []int64
+		// marked and clean are places audit search must and must not
+		// mark unchecked.
+		marked, clean []int64
 	}{
 		{name: "nested: both moves pinned", pins: pins("node-a", "node-b")},
 		// A's pin proves the stubs of B's frame of A, but not that C's
-		// header follows the real records: that takes C's pin.
-		{name: "nested: only the earlier move pinned", pins: pins("node-a"), unproven: []int64{7}},
-		{name: "nested: no head names the record before C's header", pins: pins("node-a", "node-b"), noX: true, unproven: []int64{7}},
+		// header follows the real records: that takes C's pin. So the
+		// records back to own-1, which a head names, stay marked, though
+		// A's pin proves the frame the stub sits in.
+		{name: "nested: only the earlier move pinned", pins: pins("node-a"), unproven: []int64{7},
+			marked: []int64{3, 4, 5, 6}, clean: []int64{1, 2, 7}},
+		{name: "nested: no head names the record before C's header", pins: pins("node-a", "node-b"), noX: true, unproven: []int64{7},
+			marked: []int64{1, 2, 3, 4, 5, 6}, clean: []int64{7}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			heads := []WitnessedHead{
@@ -557,6 +578,103 @@ func testNestedPinnedMove(t *testing.T, now time.Time) {
 						t.Errorf("place %d is marked unchecked", place)
 					}
 				}
+			}
+			for _, place := range tc.marked {
+				if !rep.Unchecked(place) {
+					t.Errorf("place %d is not marked unchecked", place)
+				}
+			}
+			for _, place := range tc.clean {
+				if rep.Unchecked(place) {
+					t.Errorf("place %d is marked unchecked", place)
+				}
+			}
+		})
+	}
+}
+
+// Review r2 of #2685, P2-2: a pinned move M onto node-b, copied into
+// node-b's chain long after, in place of records y-0..y-3 that no head
+// names. When the real M is older than the walk, the copy is the pin's
+// first use, and the head on x, the record before the copy's header,
+// proved it, though the witness stored that head fifty days after M's pin.
+func TestVerifyReplayedPinnedMoveProvesNothing(t *testing.T) {
+	now := t0.Add(48 * time.Hour)
+	mAt := now.Add(-100 * 24 * time.Hour)
+	var times []time.Time
+	for s := 1; s <= 3; s++ {
+		times = append(times, mAt.Add(time.Duration(s)*time.Second))
+	}
+	carried, handoff := carryAt("node-a", "node-b", GenesisPrevHash, times, "a", mAt.Add(time.Hour), 30)
+	pins := func() PinLookup {
+		return (&fakePins{heads: map[string]map[string]time.Time{"node-a": {handoff.EventHash: handoff.Time.Add(time.Second)}}}).noted(handoff, "node-b", 3)
+	}
+	base := now.Add(-50 * 24 * time.Hour)
+	evs := chainFrom(GenesisPrevHash, 2, base, time.Minute, "own")
+	evs = append(evs, chainFrom(GenesisPrevHash, 4, base.Add(10*time.Minute), time.Second, "y")...)
+	evs = append(evs, chainFrom(GenesisPrevHash, 2, base.Add(time.Hour), time.Minute, "z")...)
+	evs = append(evs, chainFrom(GenesisPrevHash, 1, now.Add(-2*time.Minute), time.Minute, "c")...)
+	honest := relink(GenesisPrevHash, evs)
+	x, y3, z1, last := honest[1], honest[5], honest[7], honest[len(honest)-1]
+	heads := []WitnessedHead{
+		headOn(x, x.Time.Add(20*time.Second)),
+		headOn(z1, z1.Time.Add(20*time.Second)),
+		{HeadHex: last.EventHash, At: now.Add(-time.Minute), Ref: "fresh head"},
+	}
+	// copyOf is M's frame after prev, its records cut to stubs, the last
+	// one carrying the hash of the record it stands in for.
+	copyOf := func(prev, rejoin string) []Event {
+		frame := relink(prev, frameFor("node-b", "node-a", handoff, carried))
+		for i := 2; i < len(frame); i++ {
+			frame[i] = stubAt(frame[i], frame[i].Time)
+		}
+		frame[len(frame)-1].EventHash = rejoin
+		return frame
+	}
+	// Places: 1-2 own, 3 the copy's header, 4 its handoff, 5-7 its stubs.
+	forged := append(append(append([]Event(nil), honest[:2]...), copyOf(x.EventHash, y3.EventHash)...), honest[6:]...)
+
+	// The same, with the real M in the walk, before the copy: the copy is
+	// the pin's second use.
+	realM := relink(GenesisPrevHash, append(chainFrom(GenesisPrevHash, 1, mAt, time.Minute, "m"), frameFor("node-b", "node-a", handoff, carried)...))
+	ctl := relink(GenesisPrevHash, append(append([]Event(nil), realM...), evs...))
+	n := len(realM)
+	cx, cy3 := ctl[n+1], ctl[n+5]
+	ctlForged := append(append(append([]Event(nil), ctl[:n+2]...), copyOf(cx.EventHash, cy3.EventHash)...), ctl[n+6:]...)
+	cheads := []WitnessedHead{headOn(cx, cx.Time.Add(20*time.Second)), headOn(ctl[n+7], ctl[n+7].Time.Add(20*time.Second)),
+		{HeadHex: ctl[len(ctl)-1].EventHash, At: now.Add(-time.Minute), Ref: "fresh head"}}
+
+	since := now.Add(-60 * 24 * time.Hour)
+	for _, tc := range []struct {
+		name  string
+		chain []Event
+		heads []WitnessedHead
+		since time.Time
+		stub  int64 // a place that must be listed unproven; 0 for PASS
+	}{
+		{"honest", honest, heads, since, 0},
+		{"a copy of a move older than the walk", forged, heads, since, 5},
+		{"a copy, with the move in the walk", ctlForged, cheads, now.Add(-200 * 24 * time.Hour), int64(n) + 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep, err := VerifyNode(context.Background(), NodeInput{NodeID: "node-b", Since: tc.since, Now: now, MaxLag: time.Hour,
+				Local: bytes.NewReader(ndjson(tc.chain)), Heads: tc.heads, Pins: pins(), Retention: 30 * 24 * time.Hour})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []int64
+			for _, st := range rep.UnprovenStubList {
+				got = append(got, st.Place)
+			}
+			if tc.stub == 0 {
+				if rep.Result != ResultPass {
+					t.Fatalf("result %s, unproven %v; problems %q warnings %q", rep.Result, got, rep.Problems, rep.Warnings)
+				}
+				return
+			}
+			if rep.Result != ResultIncomplete || !slices.Contains(got, tc.stub) || rep.StubsAfterUnnamed == 0 {
+				t.Fatalf("result %s, unproven %v (%d after an unnamed record), want INCOMPLETE with place %d; imports %+v; problems %q warnings %q",
+					rep.Result, got, rep.StubsAfterUnnamed, tc.stub, rep.Imports, rep.Problems, rep.Warnings)
 			}
 		})
 	}

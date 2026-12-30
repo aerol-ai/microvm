@@ -73,7 +73,7 @@ func TestRestoreRefusal(t *testing.T) {
 		{name: "NodeIDMismatch", exit: 3, out: line(restorewire.NodeID), reason: "NodeIDMismatch", has: []string{"server 0's backup", bootstrap}},
 		{name: "NotAServer", exit: 3, out: line(restorewire.NotAServer), reason: "NotAServer", has: []string{"gateway or a worker", bootstrap}},
 		{name: "BackupTooNew", exit: 3, out: line(restorewire.BackupTooNew), reason: "BackupTooNew", has: []string{"spec.version", bootstrap}},
-		{name: "NoNodeTLS", exit: 3, out: line(restorewire.NoNodeTLS), reason: "NoNodeTLS", has: []string{"--with-node-tls", bootstrap}},
+		{name: "NoNodeTLS", exit: 3, out: line(restorewire.NoNodeTLS), reason: "NoNodeTLS", has: []string{"restoreFrom.nodeCertSecret gave the restore none", bootstrap}},
 		{name: "NodeTLSMismatch", exit: 3, out: line(restorewire.NodeTLSMismatch), reason: "NodeTLSMismatch", has: []string{"restoreFrom.nodeCertSecret", bootstrap}},
 		{name: "LayoutMismatch", exit: 3, out: line(restorewire.Layout), reason: "LayoutMismatch", has: []string{"machine cell's backup", bootstrap}},
 		{name: "WALDirUnusable", exit: 3, out: line(restorewire.WALDirUnusable), reason: "WALDirUnusable", has: []string{"Raft log volume", logVolume}},

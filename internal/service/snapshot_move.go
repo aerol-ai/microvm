@@ -542,7 +542,7 @@ func (s *Service) ImportMove(ctx context.Context, id, source string, rc *cluster
 	if owner == "" {
 		owner = strings.TrimSpace(row.OwnerRef)
 	}
-	if err := s.importMoveAudit(id, strings.TrimSpace(p.IncarnationID), owner, source, audit); err != nil {
+	if err := s.importMoveAudit(ctx, id, strings.TrimSpace(p.IncarnationID), owner, source, audit, s.moveAuditPinLockWaitFor(&row.Sandbox)); err != nil {
 		return fmt.Errorf("import %s: audit records: %w", id, err)
 	}
 	if s.isCheckpointMovable(&row.Sandbox) {
