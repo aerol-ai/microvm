@@ -118,11 +118,11 @@ def bucket_policy(bucket, writer):
         {"Sid": "OnlyTls12OrLater", "Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": whole,
          "Condition": {"NumericLessThan": {"s3:TlsVersion": "1.2"}}},
         {"Sid": "OnlyTheIssuerRolesWrite", "Effect": "Deny", "Principal": "*",
-         "Action": ["s3:PutObject"],
+         "Action": ["s3:PutObject", "s3:ReplicateObject"],
          "Resource": "arn:aws:s3:::%s/*" % bucket,
          "Condition": {"ArnNotEquals": {"aws:PrincipalArn": [writer]}}},
         {"Sid": "OnlyTheInstallerDeletes", "Effect": "Deny", "Principal": "*",
-         "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+         "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:ReplicateDelete"],
          "Resource": "arn:aws:s3:::%s/*" % bucket,
          "Condition": {"ArnNotEquals": {"aws:PrincipalArn": [writer]}}}]}
 

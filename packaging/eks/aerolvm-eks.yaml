@@ -1683,7 +1683,10 @@ Resources:
   # every write of an object to all but two roles, the gateways'
   # (IssuerWriterRole) and the seed's (IssuerSeedRole), and every delete
   # of one to all but the installer's, which empties the bucket on delete.
-  # No role holds both. Only a principal that
+  # No role holds both. Replication writes and deletes objects too
+  # (s3:ReplicateObject, s3:ReplicateDelete), as another bucket's
+  # replication role, so each deny names its replication action as well.
+  # Only a principal that
   # may change this bucket policy can change that; the account's root can
   # always remove it (break-glass). The installer's own policy on the
   # bucket names it from the stack id, not a reference, so the bucket
@@ -1750,7 +1753,7 @@ Resources:
               "Sid": "OnlyTheIssuerRolesWrite",
               "Effect": "Deny",
               "Principal": "*",
-              "Action": ["s3:PutObject"],
+              "Action": ["s3:PutObject", "s3:ReplicateObject"],
               "Resource": "arn:${AWS::Partition}:s3:::${IssuerBucket}/*",
               "Condition": {
                 "ArnNotEquals": {
@@ -1762,7 +1765,7 @@ Resources:
               "Sid": "OnlyTheInstallerDeletes",
               "Effect": "Deny",
               "Principal": "*",
-              "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion"],
+              "Action": ["s3:DeleteObject", "s3:DeleteObjectVersion", "s3:ReplicateDelete"],
               "Resource": "arn:${AWS::Partition}:s3:::${IssuerBucket}/*",
               "Condition": {
                 "ArnNotEquals": { "aws:PrincipalArn": ["${InstallerRole.Arn}"] }
@@ -1835,7 +1838,9 @@ Resources:
         ZipFile: |
           import json
           import os
+          import re
           import time
+          import urllib.parse
           import urllib.request
 
           import boto3
@@ -1844,6 +1849,26 @@ Resources:
           # The claims, in sandboxd's order: the bytes must be the ones
           # the gateways write (internal/cloudidentity Discovery).
           CLAIMS = ["iss", "sub", "aud", "exp", "iat", "nbf", "jti", "sandbox", "team", "role"]
+
+
+          def response_host():
+              # CloudFormation's pre-signed S3 address for answers in this
+              # region, in each form it has used. The region's own bucket
+              # is CloudFormation's; a name with more in it could be anyone's.
+              region = os.environ["AWS_REGION"]
+              return re.compile(r"cloudformation-custom-resource-response-%s\.s3(?:[.-]%s)?\.%s" % (
+                  re.escape(region.replace("-", "")), re.escape(region), re.escape(os.environ["URL_SUFFIX"])))
+
+
+          def response_url_ok(url):
+              try:
+                  u = urllib.parse.urlsplit(url)
+                  # urlsplit drops tabs and line breaks; the request would not.
+                  return (url.isprintable() and u.scheme == "https" and u.username is None and u.password is None and u.port is None
+                          and bool(response_host().fullmatch(u.hostname or "")))
+              except ValueError:
+                  # A port that is not a number.
+                  return False
 
 
           def discovery(issuer):
@@ -1900,6 +1925,13 @@ Resources:
 
           def handler(event, context):
               print(json.dumps({k: event.get(k) for k in ("RequestType", "LogicalResourceId")}))
+              # Only CloudFormation's own address gets an answer. An event
+              # with any other address is not CloudFormation's: the function
+              # writes nothing and answers no one. A stack waits for the
+              # answer for ServiceTimeout, then fails.
+              if not response_url_ok(event.get("ResponseURL", "")):
+                  print("refused: the ResponseURL is not CloudFormation's response address in this region")
+                  return
               try:
                   # Only a new resource writes: an update or a delete
                   # leaves the bucket as it is.

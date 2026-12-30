@@ -2,6 +2,7 @@ package safety
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -145,8 +146,8 @@ func TestEKSStackIssuerBucket(t *testing.T) {
 	// every delete to all but the installer, matched by exact ARN: no role
 	// may both blank the JWKS and write its own.
 	for i, want := range []struct{ sid, actions, roles, what string }{
-		{"OnlyTheIssuerRolesWrite", "[s3:PutObject]", "[${IssuerWriterRole.Arn} ${IssuerSeedRole.Arn}]", "PutObject to all but IssuerWriterRole and IssuerSeedRole"},
-		{"OnlyTheInstallerDeletes", "[s3:DeleteObject s3:DeleteObjectVersion]", "[${InstallerRole.Arn}]", "DeleteObject and DeleteObjectVersion to all but InstallerRole"},
+		{"OnlyTheIssuerRolesWrite", "[s3:PutObject s3:ReplicateObject]", "[${IssuerWriterRole.Arn} ${IssuerSeedRole.Arn}]", "PutObject and ReplicateObject to all but IssuerWriterRole and IssuerSeedRole"},
+		{"OnlyTheInstallerDeletes", "[s3:DeleteObject s3:DeleteObjectVersion s3:ReplicateDelete]", "[${InstallerRole.Arn}]", "DeleteObject, DeleteObjectVersion and ReplicateDelete to all but InstallerRole"},
 	} {
 		d := stmts[3+i].(map[string]any)
 		if d["Sid"] != want.sid || d["Effect"] != "Deny" || d["Principal"] != "*" || len(d) != 6 ||
@@ -331,6 +332,7 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 		StackID            string            `json:"StackId"`
 		RequestID          string            `json:"RequestId"`
 		LogicalResourceID  string            `json:"LogicalResourceId"`
+		ResponseURL        string            `json:"ResponseURL"`
 		PhysicalResourceID string            `json:"PhysicalResourceId,omitempty"`
 		ResourceProperties map[string]string `json:"ResourceProperties"`
 	}
@@ -352,6 +354,8 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 		objects       map[string]string
 		slept         float64
 		props         map[string]string
+		url           string            // the answer's address; empty: CloudFormation's, in us-east-1
+		env           map[string]string // over env
 	}{
 		{name: "a new bucket", request: "Create", status: "SUCCESS", clients: []string{"s3"},
 			puts: []string{disc, keys}, objects: map[string]string{disc: string(want), keys: `{"keys":[]}`}},
@@ -373,6 +377,40 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 		{name: "an event that names another bucket and issuer", request: "Create", status: "SUCCESS", clients: []string{"s3"},
 			props: map[string]string{"Bucket": "someone-elses", "Issuer": "https://issuer.example"},
 			puts:  []string{disc, keys}, objects: map[string]string{disc: string(want), keys: `{"keys":[]}`}},
+		// CloudFormation answers at its own S3 address for the region, in
+		// any of the forms it has used, and in other partitions too.
+		{name: "an answer address with the region after s3.", request: "Delete", status: "SUCCESS",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.us-east-1.amazonaws.com/a?X-Amz-Signature=b"},
+		{name: "an answer address with the region after s3-", request: "Delete", status: "SUCCESS",
+			url: "https://cloudformation-custom-resource-response-useast1.s3-us-east-1.amazonaws.com/a?X-Amz-Signature=b"},
+		{name: "an answer address in another partition", request: "Delete", status: "SUCCESS",
+			env: map[string]string{"AWS_REGION": "cn-north-1", "URL_SUFFIX": "amazonaws.com.cn"},
+			url: "https://cloudformation-custom-resource-response-cnnorth1.s3.cn-north-1.amazonaws.com.cn/a?X-Amz-Signature=b"},
+		// Any other address is not CloudFormation's: no write, no answer.
+		{name: "an answer address that is not CloudFormation's", request: "Create", url: "https://responses.example/a"},
+		{name: "CloudFormation's answer address for another region", request: "Create",
+			url: "https://cloudformation-custom-resource-response-euwest1.s3.eu-west-1.amazonaws.com/a"},
+		{name: "CloudFormation's answer bucket for another region", request: "Create",
+			url: "https://cloudformation-custom-resource-response-euwest1.s3.amazonaws.com/a"},
+		{name: "this region's answer bucket at another region's address", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.eu-west-1.amazonaws.com/a"},
+		{name: "another partition's answer address", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com.cn/a"},
+		{name: "a bucket whose name starts with CloudFormation's", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1x.s3.amazonaws.com/a"},
+		{name: "CloudFormation's address inside another host", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com.responses.example/a"},
+		{name: "CloudFormation's address over http", request: "Create",
+			url: "http://cloudformation-custom-resource-response-useast1.s3.amazonaws.com/a"},
+		{name: "CloudFormation's address with a user", request: "Create",
+			url: "https://someone@cloudformation-custom-resource-response-useast1.s3.amazonaws.com/a"},
+		{name: "CloudFormation's address with a port", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com:8443/a"},
+		{name: "CloudFormation's address with a line break", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com\n/a"},
+		{name: "CloudFormation's address with a port that is not a number", request: "Create",
+			url: "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com:x/a"},
+		{name: "no answer address", request: "Create", url: "-"},
 	}
 	var runs []run
 	for _, c := range cases {
@@ -388,7 +426,17 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 		if c.request != "Create" {
 			ev.PhysicalResourceID = "IssuerSeed-0f1e2d3c"
 		}
-		runs = append(runs, run{Event: ev, AWS: aws, Env: env})
+		switch c.url {
+		case "":
+			ev.ResponseURL = "https://cloudformation-custom-resource-response-useast1.s3.amazonaws.com/a?X-Amz-Signature=b"
+		case "-":
+			// None.
+		default:
+			ev.ResponseURL = c.url
+		}
+		runEnv := maps.Clone(env)
+		maps.Copy(runEnv, c.env)
+		runs = append(runs, run{Event: ev, AWS: aws, Env: runEnv})
 	}
 	var got []struct {
 		Sent    [][]string        `json:"sent"`
@@ -403,7 +451,10 @@ func TestEKSStackIssuerSeed(t *testing.T) {
 	}
 	for i, c := range cases {
 		g := got[i]
-		if len(g.Sent) != 1 || g.Sent[0][0] != c.status || !strings.Contains(g.Sent[0][1], c.reason) {
+		switch {
+		case c.status == "" && len(g.Sent) != 0:
+			t.Errorf("%s: answered %v, want no answer", c.name, g.Sent)
+		case c.status != "" && (len(g.Sent) != 1 || g.Sent[0][0] != c.status || !strings.Contains(g.Sent[0][1], c.reason)):
 			t.Errorf("%s: answered %v, want %s with %q", c.name, g.Sent, c.status, c.reason)
 		}
 		if !slices.Equal(g.Clients, c.clients) {
