@@ -112,13 +112,14 @@ func TestStopWorkerExitStatus(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer pr.Close()
-				signalReady(pw)
+				if !signalReady(pw) {
+					t.Error("signalReady did not say stopped after the stop")
+				}
 				if workerReadyPipe.Load() != nil {
 					t.Fatal("the worker kept the pipe after its stop")
 				}
-				got, err := io.ReadAll(pr)
-				if err != nil || len(got) != 0 {
-					t.Fatalf("sandboxd read %q %v after the stop, want the end of the pipe", got, err)
+				if got := readReadyPipe(t, pr); len(got) != 0 {
+					t.Fatalf("sandboxd read %q after the stop, want the end of the pipe", got)
 				}
 			}
 		})
