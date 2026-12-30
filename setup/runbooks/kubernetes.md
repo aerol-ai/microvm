@@ -1036,7 +1036,9 @@ Its challenge record, `_acme-challenge.<domain>`, is a CNAME to an acme-dns
 login's `fulldomain`. For 15 minutes, as the operator's DNS resolver sees
 it, that CNAME has pointed at a login the operator does not hold: neither
 the one in use (the login Secret) nor a new one from Aerol
-(`<cluster>-edge-acme-dns-next`). Or it points nowhere.
+(`<cluster>-edge-acme-dns-next`). Or it points nowhere. Or it points at the new
+login, but the operator could not write that login into the login Secret,
+so cert-manager still has the old one.
 
 Two things follow. The next renewal of the certificate fails, since
 cert-manager answers challenges with a login the CNAME does not lead to.
@@ -1055,6 +1057,8 @@ So this alert means one of these:
   the new login was stored, before the operator read it. The cell keeps
   offering the login for 7 days, so the operator still reads it.
 - Someone changed the record by hand.
+- The operator could not switch to the new login the CNAME points at. An
+  `ACMEDNSLoginRefused` event says why.
 
 **Check.**
 
@@ -1076,6 +1080,11 @@ So this alert means one of these:
 - `ACMEDNSLoginRefused` with "not this cell's": the login Secret was made
   by hand. The operator never overwrites it. Ask Aerol to point the CNAME
   back at the `fulldomain` in that Secret.
+- `ACMEDNSLoginRefused` with "the write failed (reason ...)": the cluster
+  refused to write the Secret, for example an admission policy. The event
+  gives only the reason code, since the refusal's text can quote the
+  password. Find the full answer in the API server's audit log, fix the
+  cause, and the operator tries again on its next pass.
 - No event, and the CNAME points at a `fulldomain` you do not know: tell
   Aerol now, with the `fulldomain`. Aerol checks who holds that login, and
   points the CNAME back at a login the operator holds.
