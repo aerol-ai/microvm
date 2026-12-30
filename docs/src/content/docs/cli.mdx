@@ -884,6 +884,8 @@ Every command is an ordinary API call, so the SDKs do the same. This is [Your fi
 
 Three cluster steps have no SDK method and no `aerolvm` command: a remote cell's approval key rotation, the step that starts API token creates again after its signer Secret was restored, and the identity floor reset after a restore. You run `sandboxd gateway-signer rotate-approval-key`, `sandboxd gateway-signer ack-reset` or `sandboxd identity-floor reset` inside the pod, and they work only there. See [Rotate the approval key](/kubernetes/remote-cell-keys/#rotate-the-approval-key), [Start API token creates again](/kubernetes/remote-cell-keys/#start-api-token-creates-again) and [If the rotation is refused after a restore](/kubernetes/remote-cell-keys/#if-the-rotation-is-refused-after-a-restore).
 
+A remote cell's worker or gateway keeps each command-call gate on once it has seen it on for its cell, so a cell that reports an older version cannot make its commands checked less strictly. `sandboxd action-log-gate show` prints the gates, and `sandboxd action-log-gate lower` lowers one after a rollback of the cell on purpose. Both work only inside the pod, and a lowering is audited. See [Cell versions down](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/action-log.md#cell-versions-down-sandboxdactionlogcellversionsdown).
+
 ## Next steps
 
 - [SSO](/enterprise/sso/): company sign-in, roles, teams and API tokens.

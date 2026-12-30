@@ -433,6 +433,8 @@ func RegisterRoutes(mux apihttp.Mux, d Deps) {
 	// only the node's own operator, on the node that keeps it.
 	mux.Handle("GET "+PathPrefix+"/identity/floor", op(http.HandlerFunc(h.identityFloor)))
 	mux.Handle("POST "+PathPrefix+"/identity/floor/reset", op(http.HandlerFunc(h.resetIdentityFloor)))
+	mux.Handle("GET "+PathPrefix+"/action-log/command-gates", op(http.HandlerFunc(h.actionLogCommandGates)))
+	mux.Handle("POST "+PathPrefix+"/action-log/command-gates/lower", op(http.HandlerFunc(h.lowerActionLogCommandGate)))
 	// Single-node upgrade (plans/kubectl-style-cluster-ops.md §6.1): upload
 	// release files, start `sandboxd upgrade node`, read its progress. 409
 	// cluster_mode on a cluster; the rollout routes own upgrades there.

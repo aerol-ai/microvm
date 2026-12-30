@@ -29,7 +29,7 @@ var actionLogGatewayCounters = []string{
 	"aerolvm_action_log_export_cursor_missing_total",
 	"aerolvm_action_log_commands_unlogged_total", "aerolvm_action_log_commands_unverified_total",
 	"aerolvm_action_log_command_record_failures_total", "aerolvm_action_log_command_records_dropped_total",
-	"aerolvm_action_log_index_jump_restarts_total",
+	"aerolvm_action_log_index_jump_restarts_total", "aerolvm_action_log_command_gate_held_total",
 }
 
 // actionLogKindSelector is the one label selector the group may use: the
@@ -39,7 +39,7 @@ var actionLogGatewayCounters = []string{
 const actionLogKindSelector = `aerolvm_action_log_export_cursor_missing_total{key2="no"}`
 
 // TestActionLogAlertRules lints the action-log group (BYOC Phase 4g, gap
-// rows R3 and R2b): the twelve alerts exist with their severities, every rule is
+// rows R3 and R2b): the thirteen alerts exist with their severities, every rule is
 // complete, every metric it reads is registered in the Go tree, it groups
 // by the cell (aerolvm_cluster) so one Prometheus keeps many cells apart,
 // it reads the cell's replicated totals against their max over a day and
@@ -91,6 +91,9 @@ func TestActionLogAlertRules(t *testing.T) {
 		"SandboxdActionLogCommandCheckStuck":  "warning",
 		"SandboxdActionLogCommandNotRecorded": "warning",
 		"SandboxdActionLogIndexRestarted":     "warning",
+		// #2691: a node kept a command-call gate on that the cell now
+		// reports off.
+		"SandboxdActionLogCellVersionsDown": "warning",
 	}
 	seen := map[string]bool{}
 	for _, g := range rules.Groups {

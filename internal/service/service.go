@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/aerol-ai/microvm/internal/actionlogmatch"
 	"github.com/aerol-ai/microvm/internal/cluster"
 	"github.com/aerol-ai/microvm/internal/config"
 	"github.com/aerol-ai/microvm/internal/createpolicy"
@@ -256,6 +257,14 @@ type Service struct {
 	// secretAuditWitnessCancel cancels the witness loop's pass in flight
 	// when the loop stops.
 	secretAuditWitnessCancel context.CancelFunc
+
+	// actionLogGates is the command-call gates' latch on a remote cell's
+	// node (action_log_match.go, #2691), built on first use.
+	actionLogGates struct {
+		once  sync.Once
+		latch *actionlogmatch.GateLatch
+	}
+
 	// witnessBootPending is armed by SetWitness and cleared only when
 	// ValidateSecretAuditWitness passes; until then nothing ships to the
 	// external witness. witnessValidated is closed at that moment so the

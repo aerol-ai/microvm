@@ -769,6 +769,11 @@ var apiRows = map[string]Row{
 	// identity_floor_reset.go).
 	"GET /v1/identity/floor":        call,
 	"POST /v1/identity/floor/reset": admin,
+	// A remote cell node's command-call gates and the lowering of one's
+	// latch (#2691): the node's own operator only (internal/service
+	// action_log_match.go).
+	"GET /v1/action-log/command-gates":        call,
+	"POST /v1/action-log/command-gates/lower": admin,
 
 	// Cell-to-node commands (5.3): the only routes an orchestrator node
 	// may call on a remote-mode node. Each handler also checks that the

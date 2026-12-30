@@ -107,6 +107,7 @@ var enrollmentScopeRows = map[string]string{
 	"GET /v1/cluster/create-control":                           "---YY",
 	"GET /v1/cluster/gateway-signer/approval-key":              "---YY",
 	"GET /v1/identity/floor":                                   "---YY",
+	"GET /v1/action-log/command-gates":                         "---YY",
 	"GET /v1/cluster/ingress-route/{id}":                       "---YY",
 	"GET /v1/cluster/internal/action-log":                      "-YY--", // the handler refuses all but a gateway
 	"GET /v1/cluster/internal/active-version":                  "-YY--",
@@ -226,6 +227,7 @@ var enrollmentScopeRows = map[string]string{
 	"POST /v1/cluster/gateway-signer/approval-key/rotate":     "---YY",
 	"POST /v1/cluster/gateway-signer/reset/ack":               "---YY",
 	"POST /v1/identity/floor/reset":                           "---YY",
+	"POST /v1/action-log/command-gates/lower":                 "---YY",
 	"POST /v1/cluster/internal/apply":                         "-YY--",
 	"POST /v1/cluster/internal/action-log/confirm":            "-YY--", // the handler refuses all but a gateway
 	"POST /v1/cluster/internal/action-log/match":              "-YY--", // a gateway answers a worker or gateway only
