@@ -343,6 +343,18 @@ func k8sPreflight(ctx context.Context, env k8sEnv, o k8sPreflightOptions) []k8sC
 		checks = append(checks, c)
 	}
 	if r.cluster != nil {
+		// Every pod is pinned to its zone, and a worker pod asks for nearly
+		// its whole machine: a cluster not built for AerolVM most often
+		// fails one of these (k8s_nodes.go).
+		nodes, nodesErr := k8sReadNodes(ctx, env)
+		if zones := k8sRenderedZones(r); len(zones) > 0 {
+			checks = append(checks, k8sPreflightZones(nodes, nodesErr, zones))
+		}
+		if !r.podMode {
+			checks = append(checks, k8sPreflightWorkerMemory(nodes, nodesErr, k8sRenderedPools(r))...)
+		}
+	}
+	if r.cluster != nil {
 		checks = append(checks, k8sCheck{Name: k8sPreRegistry, Result: k8sInfo,
 			Detail: "none yet: a snapshot stays on the worker that made it, and an HA sandbox starts again from its image"})
 	}

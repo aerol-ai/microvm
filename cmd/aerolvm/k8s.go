@@ -173,6 +173,13 @@ type k8sEnv struct {
 	// helm runs helm with args; preflight renders the chart with it
 	// (k8s_preflight.go).
 	helm func(ctx context.Context, args ...string) ([]byte, error)
+	// fetch downloads a URL for k8s install (the cert-manager manifest,
+	// checked against its pinned checksum).
+	fetch func(ctx context.Context, url string) ([]byte, error)
+	// sleep waits between an install's looks; nil waits for real. now is
+	// the install's clock; nil is time.Now.
+	sleep func(ctx context.Context, d time.Duration) error
+	now   func() time.Time
 }
 
 // k8sHeld is a probe sandbox verify holds (k8sEnv.hold).
@@ -1935,6 +1942,7 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 		kubectl:    kubectlRunner(kubeContext),
 		kubectlIn:  kubectlInRunner(kubeContext),
 		helm:       helmRunner,
+		fetch:      k8sFetch,
 		cosign: func(ctx context.Context, image string) error {
 			cmd := exec.CommandContext(ctx, "cosign", "verify", image,
 				"--certificate-identity-regexp", k8sSignerIdentity,
@@ -1992,12 +2000,19 @@ var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {
 }
 
 func runK8s(ctx context.Context, a *app, args []string) int {
-	if len(args) > 0 && args[0] == "preflight" {
-		return runK8sPreflight(ctx, a, args[1:])
+	if len(args) > 0 {
+		switch args[0] {
+		case "preflight":
+			return runK8sPreflight(ctx, a, args[1:])
+		case "install":
+			return runK8sInstall(ctx, a, args[1:])
+		case "uninstall":
+			return runK8sUninstall(ctx, a, args[1:])
+		}
 	}
 	if len(args) == 0 || args[0] != "verify" {
 		_, c := a.newFlagSet("k8s")
-		return a.usageError(c, "k8s", "expected: aerolvm k8s verify, or aerolvm k8s preflight")
+		return a.usageError(c, "k8s", "expected: aerolvm k8s verify, aerolvm k8s preflight, aerolvm k8s install or aerolvm k8s uninstall")
 	}
 	fs, c := a.newFlagSet("k8s verify")
 	var o k8sVerifyOptions
@@ -2127,8 +2142,8 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 	return exitOK
 }
 
-const k8sHelp = `Check a Kubernetes cluster before you install AerolVM in it, and an install
-against its security rules.
+const k8sHelp = `Check a Kubernetes cluster before you install AerolVM in it, install a
+managed cell, and check an install against its security rules.
 
 Usage: aerolvm k8s preflight [-f values.yaml ...] [--chart <ref>] [--version <v>]
                              [--namespace aerolvm] [--release aerolvm]
@@ -2213,6 +2228,81 @@ Checks, and exits 1 if any fails:
     device may be ending TLS: the AerolVM name is a hint, not a trust
     check.
 INFO rows say what pod mode leaves out and what is not there yet.
+
+Usage: aerolvm k8s install --managed --kube-context <name>
+                           --api-url <url> --join-url <url> --endpoints <host:port,...>
+                           --enroll-url <url> --enrollment-token-file <file|->
+                           --key-store vault|openbao|awskms [key store flags]
+                           [-f values.yaml ...] [--chart <ref>] [--chart-version <v>]
+                           [--namespace aerolvm-system] [--worker-namespace aerolvm-workers]
+                           [--release aerolvm] [--cluster <name>] [--cell-name <name>]
+                           [--ca new | --ca existing --data-plane-issuer <Kind/name>
+                            --root-issuer <Kind/name> --ca-chain-file <pem>]
+                           [--domain <name> --acme-dns-host <host>]
+                           [--gateway-service clusterip|nodeport|loadbalancer]
+                           [--zones a,b,c] [--label-zone <zone> [--label-zone-nodes k=v]]
+                           [--worker-nodes k=v] [--approve-node-setup]
+                           [--cert-manager-manifest <file>] [--config <file>]
+                           [--enroll-timeout 30m] [--edge-timeout 10m]
+                           [--no-preflight] [--no-probes] [--no-verify] [--dry-run]
+       aerolvm k8s uninstall --managed --kube-context <name> [--namespace aerolvm-system]
+                             [--worker-namespace aerolvm-workers] [--release aerolvm]
+                             [--cluster aerolvm] [--force] [--node-check-image <image>]
+                             [--timeout 10m] [--dry-run]
+
+install puts a managed cell (a remote cell that Aerol runs the orchestrator
+for) on any Kubernetes 1.30 or later: k3s, kubeadm, AKS, GKE or EKS. The
+EKS stack runs this same command. It needs kubectl and helm, and the chart
+of v0.8.1 or later (the chart's release counts, not this CLI's). Each step
+is safe to run again; a re-run goes on from where a run stopped:
+  - cert-manager: uses the one in the cluster (v1.15 or later), or installs
+    the pinned one with its own approval of requests off;
+  - approver-policy: uses the one in the cluster, or installs the pinned
+    one, which may approve only for the cell's issuers; then the cell's
+    approval policies;
+  - the cell's root and data-plane CAs (--ca new), approved once; or your
+    issuers (--ca existing) and their chain, from --ca-chain-file;
+  - the chain Secret, and rolePins.dataPlane from the data-plane CA's key;
+  - the key store's settings, and with Vault or OpenBao its token in a
+    Secret of its own (--vault-addr, --vault-key, --vault-transit-mount,
+    --vault-namespace, --vault-token-file). AWS KMS needs --kms-key-arn,
+    --aws-region and --kms-role-arn, the IAM role (IRSA) the gateways and
+    workers use: no AWS key goes in the cluster;
+  - the enrollment token in a Secret, until the cell has linked;
+  - the values (your -f files first, the install's last), k8s preflight on
+    them, then helm upgrade --install;
+  - the data ring, once, wrapped by the key store in a pod: the plain ring
+    never leaves it;
+  - waits for the cell to link (condition Enrolled), deletes the spent
+    token, waits for the edge certificate with --domain, and runs
+    k8s verify --no-probes.
+Secrets come from files or stdin only, never from a flag's value: it
+refuses --enrollment-token and --vault-token. It refuses the lab
+switches (insecureAPI, insecureDataRing, insecureNoRolePins), pkcs11, a
+key store other than the one the cell's ring is wrapped with, and a chart
+older than v0.8.1. Without --label-zone it labels no node: every AerolVM
+pod is pinned to its node's topology.kubernetes.io/zone, and --label-zone
+labels the nodes that have none (--label-zone-nodes picks them). With no
+cluster.workerPools in your values it makes one pool of the nodes
+--worker-nodes picks, sized by the smallest node's allocatable memory.
+--approve-node-setup runs a privileged DaemonSet that loads br_netfilter
+on each node, now and at boot. The gateways' Service is ClusterIP unless
+--gateway-service or your values say otherwise. --dry-run reads the
+cluster and prints every change instead, with each Secret by name only.
+It records what it made in ConfigMap kube-system/aerolvm-install.<namespace>.<release>.
+Exit status: 0 when linked, 3 when the cell has not linked by the end of
+--enroll-timeout (run it again to keep waiting), 1 on a failure.
+
+uninstall takes off what install put on: the AerolCluster (while the
+operator still runs), the release, the cell's namespaces, the chart's
+cluster-wide objects and CRDs (unless another cell uses them), the CAs it
+made, and the approval policies. cert-manager, approver-policy and zone
+labels go only when install's record says it put them there; one that was
+there before stays. It refuses while sandboxes run, unless --force. Then a
+DaemonSet looks on every node for firewall chains, nft tables, folders and
+mounts named aerol*, and it lists anything named aerol* left in the API. It
+prints "nothing named aerol* left" and exits 0, or names what is left and
+exits 1. --dry-run prints each delete instead.
 
 Usage: aerolvm k8s verify [--namespace aerolvm] [--worker-namespace <ns>]
                           [--release aerolvm] [--cluster <name>]

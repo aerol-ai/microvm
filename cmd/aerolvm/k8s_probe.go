@@ -744,7 +744,7 @@ func k8sProbeRows(ctx context.Context, env k8sEnv, o k8sPreflightOptions, image 
 			target := strings.TrimPrefix(ch.Name, "dial ")
 			switch role {
 			case k8sProbeMachine:
-				rows = append(rows, k8sCheck{Name: p.what + ": " + ch.Name, Result: k8sProbeResult(ch.Status), Detail: k8sWithFix(ch.Detail, ch.Fix)})
+				rows = append(rows, k8sCheck{Name: p.what + ": " + ch.Name, Result: k8sProbeResult(ch.Status), Detail: k8sWithFix(ch.Detail, k8sMachineFix(ch.Name, ch.Fix))})
 			case k8sProbeAPI:
 				row := k8sCheck{Name: "the operator reaches the API URL (" + target + ")", Result: k8sProbeResult(ch.Status)}
 				// A certificate was shown and did not check: say what

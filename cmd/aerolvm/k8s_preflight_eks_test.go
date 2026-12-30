@@ -5,37 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
 )
 
-// eksStackApprovalPolicies is the one-click EKS stack's approval_policies
-// document (packaging/eks/aerolvm-eks.yaml): the CertificateRequestPolicies
-// and RBAC a managed stack writes, by kind, as kubectl get -o json lists
-// them.
+// eksStackApprovalPolicies is the approval policies k8s install --managed
+// writes (k8sApprovalPolicies), as the one-click EKS stack and every other
+// cluster get them: the CertificateRequestPolicies and RBAC, by kind, as
+// kubectl get -o json lists them.
 func eksStackApprovalPolicies(t *testing.T) map[string]string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "packaging", "eks", "aerolvm-eks.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The installer is a block scalar indented 14 spaces in the template.
-	const indent = "              "
-	start := indent + "approval_policies() {\n" + indent + "  cat <<'EOF'\n"
-	i := strings.Index(string(raw), start)
-	if i < 0 {
-		t.Fatal("the stack's installer writes no approval_policies")
-	}
-	body := string(raw)[i+len(start):]
-	body = body[:strings.Index(body, "\n"+indent+"EOF\n")+1]
 	var doc strings.Builder
-	for _, line := range strings.SplitAfter(body, "\n") {
-		doc.WriteString(strings.TrimPrefix(line, indent))
-	}
+	doc.WriteString(k8sApprovalPolicies("aerolvm-system", "aerolvm-workers", k8sIssuerRef{"ClusterIssuer", "aerolvm-root"}, k8sIssuerRef{"ClusterIssuer", "aerolvm-data-plane-ca"}))
 	lists := map[string][]any{}
 	dec := yaml.NewDecoder(strings.NewReader(doc.String()))
 	for {
@@ -66,7 +49,7 @@ func eksStackApprovalPolicies(t *testing.T) map[string]string {
 	return out
 }
 
-// A managed EKS stack's cell, read by preflight's row on who may get a CA
+// A managed cell (the EKS stack's, or any k8s install --managed), read by preflight's row on who may get a CA
 // from the sub-CA's issuer: the stack's root, ClusterIssuer aerolvm-root,
 // lets only the operator's request for a CA through, and the trial
 // data-plane CA lets none. So the policies the stack writes pass the same

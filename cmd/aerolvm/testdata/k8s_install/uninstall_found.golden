@@ -1,0 +1,72 @@
+kubectl -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
+kubectl get crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io --ignore-not-found -o name
+kubectl -n aerolvm-system get aerolnodes -o json
+kubectl -n aerolvm-system delete aerolcluster aerolvm --ignore-not-found --wait=true --timeout=600s
+helm status aerolvm --namespace aerolvm-system --kube-context k3s
+helm uninstall aerolvm --namespace aerolvm-system --wait --timeout 600s --kube-context k3s
+kubectl -n aerolvm-system get aerolclusters.aerolvm.io,aerolnodes.aerolvm.io -o name --ignore-not-found
+kubectl -n aerolvm-system patch aerolnode.aerolvm.io/worker-a --type=merge -p {"metadata":{"finalizers":null}}
+kubectl -n aerolvm-system delete aerolnode.aerolvm.io/worker-a --ignore-not-found --wait=false
+kubectl -n aerolvm-workers get aerolclusters.aerolvm.io,aerolnodes.aerolvm.io -o name --ignore-not-found
+kubectl delete namespace aerolvm-workers --ignore-not-found --wait=true --timeout=600s
+kubectl delete namespace aerolvm-system --ignore-not-found --wait=true --timeout=600s
+kubectl delete namespace aerolvm-node-setup --ignore-not-found --wait=true --timeout=600s
+kubectl delete clusterroles,clusterrolebindings,validatingwebhookconfigurations,mutatingwebhookconfigurations,validatingadmissionpolicies,validatingadmissionpolicybindings,priorityclasses,apiservices -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/instance=aerolvm --ignore-not-found
+kubectl get aerolclusters.aerolvm.io -A -o name
+kubectl delete crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io --ignore-not-found
+kubectl delete crd -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/instance=aerolvm --ignore-not-found
+kubectl get crd certificaterequestpolicies.policy.cert-manager.io --ignore-not-found -o name
+kubectl delete certificaterequestpolicies.policy.cert-manager.io aerolvm-operator-sub-ca aerolvm-nodes aerolvm-operator-webhook-ca aerolvm-operator-webhook aerolvm-edge --ignore-not-found
+kubectl delete clusterrole,clusterrolebinding aerolvm-cert-manager-policies --ignore-not-found
+kubectl apply -f -
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aerolvm-uninstall-check
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: aerolvm-uninstall-check, namespace: aerolvm-uninstall-check }
+spec:
+  selector: { matchLabels: { app.kubernetes.io/name: aerolvm-uninstall-check } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: aerolvm-uninstall-check } }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostNetwork: true
+      hostPID: true
+      tolerations: [{ operator: Exists }]
+      initContainers:
+        - name: check
+          image: ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa
+          command: [sh, -c, "left=\"\"\nfor t in iptables-legacy-save iptables-nft-save ip6tables-legacy-save ip6tables-nft-save; do\n  c=\"$($t 2>/dev/null | sed -n 's/^:\\([^ ]*[Aa][Ee][Rr][Oo][Ll][^ ]*\\) .*/\\1/p' | LC_ALL=C sort -u | tr '\\n' ' ')\"\n  [ -z \"$c\" ] || left=\"$left $t: $c;\"\ndone\nn=\"$(nft list tables 2>/dev/null | grep -i aerol | tr '\\n' ' ')\"\n[ -z \"$n\" ] || left=\"$left nft: $n;\"\nf=\"$(nsenter -t 1 -m -- sh -c 'for p in /var/lib/sandboxd /run/aerolvm /run/aerolvm-rootd /etc/modules-load.d/aerolvm-br_netfilter.conf /run/netns/*aerol*; do [ -e \"$p\" ] && printf \"%s \" \"$p\"; done; true')\"\n[ -z \"$f\" ] || left=\"$left files: $f;\"\nm=\"$(awk '$5 ~ /kubernetes.io~empty-dir\\/(netns|isolate-jail)\\// {print $5}' /proc/1/mountinfo | LC_ALL=C sort -u | tr '\\n' ' ')\"\n[ -z \"$m\" ] || left=\"$left mounts: $m;\"\necho \"${left:- clean}\" >/dev/termination-log\n"]
+          securityContext: { privileged: true }
+      containers:
+        - name: done
+          image: ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa
+          command: [sleep, infinity]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 1m, memory: 8Mi }
+            limits: { memory: 32Mi }
+---- end
+kubectl -n aerolvm-uninstall-check rollout status daemonset/aerolvm-uninstall-check --timeout=600s
+kubectl -n aerolvm-uninstall-check get pods -o jsonpath={range .items[*]}{.spec.nodeName}{"\t"}{.status.initContainerStatuses[0].state.terminated.message}{"\n"}{end}
+kubectl delete namespace aerolvm-uninstall-check --ignore-not-found --wait=true --timeout=600s
+kubectl -n kube-system delete configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found
+kubectl get crd clusterissuers.cert-manager.io --ignore-not-found -o name
+kubectl get crd issuers.cert-manager.io --ignore-not-found -o name
+kubectl get crd certificates.cert-manager.io --ignore-not-found -o name
+kubectl get crd certificaterequestpolicies.policy.cert-manager.io --ignore-not-found -o name
+kubectl get namespaces,crds,clusterroles,clusterrolebindings,validatingwebhookconfigurations,mutatingwebhookconfigurations,validatingadmissionpolicies,validatingadmissionpolicybindings,priorityclasses,apiservices,storageclasses,runtimeclasses -o name
+kubectl get configmaps,secrets,serviceaccounts,roles,rolebindings,services,deployments,daemonsets,statefulsets,jobs,pods -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name --no-headers
+kubectl get clusterissuers.cert-manager.io -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name --no-headers
+kubectl get certificaterequestpolicies.policy.cert-manager.io -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name --no-headers
