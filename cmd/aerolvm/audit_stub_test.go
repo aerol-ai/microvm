@@ -15,41 +15,84 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditwitness/s3fake"
 )
 
+// stubRetention is the --retention the stub tests give: the cutoff is now
+// minus 12h, so on the ten-minute records from now minus 48h, records 0 to
+// about 215 are older than it, and so are the heads on them.
+const stubRetention = 12 * time.Hour
+
+// stubTestNow is the stub tests' fixed clock: 06:30 UTC, inside the hours
+// (05:50 to 13:00) where a stub at record 100 sits after the anchor's
+// record (TestAuditVerifyStubVerdictAcrossTheDay). Before the clock was
+// fixed, the honest-stub case cut record 100 whatever the hour, and failed
+// as INCOMPLETE whenever the tests ran in those hours.
+var stubTestNow = time.Date(2026, 12, 20, 6, 30, 0, 0, time.UTC)
+
+// fixAuditVerifyClock makes audit verify read now as the time, until the
+// test ends.
+func fixAuditVerifyClock(t *testing.T, now time.Time) {
+	t.Helper()
+	was := auditVerifyNow
+	auditVerifyNow = func() time.Time { return now }
+	t.Cleanup(func() { auditVerifyNow = was })
+}
+
+// honestStub marks the case whose stub is the one this release cuts.
+const honestStub = -1
+
+// stubBeforeAnchor is the record a server of this release could cut to a
+// stub at now: one before the retention anchor's record (the server cuts
+// only there, internal/service secretAuditPruneAnchor), and right after a
+// record a witnessed head names, as a proven stub must be (stubProof). The
+// anchor is the last head the witness stored on
+// auditlog.AnchorDayFor(now - retention), and publish stores the head on
+// every tenth record 20 s after it. So the stub is the record after the
+// head before the anchor's.
+func stubBeforeAnchor(t *testing.T, n *auditNode, now time.Time, retention time.Duration) int {
+	t.Helper()
+	dayEnd := auditlog.AnchorDayFor(now.Add(-retention)).Add(24 * time.Hour)
+	anchor := -1
+	for i := 9; i < len(n.evs); i += 10 {
+		if n.evs[i].Time.Add(20 * time.Second).Before(dayEnd) {
+			anchor = i
+		}
+	}
+	if anchor < 19 {
+		t.Fatalf("no head before the anchor's on its day (ends %s)", dayEnd)
+	}
+	return anchor - 9
+}
+
 // audit verify proves each retention stub against the witness (#2666): a
 // head stored before the retention cutoff after it proves it, and nothing
 // else outside a pinned move does. It reads the retention anchor too, and
 // never trusts one stored after its day. A stub after a head the witness
 // stored after the cutoff is refuted: a FAIL.
 func TestAuditVerifyProvesStubs(t *testing.T) {
-	start := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Minute)
+	now := stubTestNow
+	fixAuditVerifyClock(t, now)
+	start := now.Add(-48 * time.Hour).Truncate(time.Minute)
 	since := start.Add(6 * time.Hour)
-	// With a retention of 12h the cutoff is now-12h: records 0 to about 215
-	// are older, and so are the heads on them.
-	const retention = "12h"
+	retention := stubRetention.String()
 	for _, tc := range []struct {
 		name   string
-		stub   int // the record cut to a stub; 0 for none
+		stub   int // the record cut to a stub; 0 for none, honestStub for one this release cuts
 		setup  func(fake *s3fake.Server, n *auditNode)
 		code   int
 		result auditlog.Result
 		want   string
 	}{
-		{name: "an honest stub that an old head proves", stub: 100, code: exitOK, result: auditlog.ResultPass},
+		{name: "an honest stub that an old head proves", stub: honestStub, code: exitOK, result: auditlog.ResultPass},
 		{name: "a stub after a head stored after the cutoff", stub: 250, code: exitError, result: auditlog.ResultFail,
 			want: "refuted by the witness: node-a-250 at place 251 (a head on a record before it was stored after the cutoff)"},
 		{
 			name: "the anchor's key was written again after its day",
 			setup: func(fake *s3fake.Server, n *auditNode) {
-				// The verifier's anchor day, and the next one in case the
-				// clock crosses midnight before the run reads it.
-				day := auditlog.AnchorDayFor(time.Now().UTC().Add(-12 * time.Hour))
-				for _, d := range []time.Time{day, day.AddDate(0, 0, 1)} {
-					late := time.Now().UTC().Add(-time.Hour)
-					fake.SetClock(func() time.Time { return late })
-					body, _ := json.Marshal(auditwitness.HeadRecord{NodeID: n.id, HeadHex: n.evs[9].EventHash, Observed: late})
-					fake.Put("witness", auditwitness.HeadKey("witness/", n.id, d), body)
-					fake.SetClock(nil)
-				}
+				day := auditlog.AnchorDayFor(now.Add(-stubRetention))
+				late := now.Add(-time.Hour)
+				fake.SetClock(func() time.Time { return late })
+				body, _ := json.Marshal(auditwitness.HeadRecord{NodeID: n.id, HeadHex: n.evs[9].EventHash, Observed: late})
+				fake.Put("witness", auditwitness.HeadKey("witness/", n.id, day), body)
+				fake.SetClock(nil)
 			},
 			want: "after that day ended",
 		},
@@ -57,6 +100,9 @@ func TestAuditVerifyProvesStubs(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := auditFake(t)
 			n := newAuditNode("node-a", start, 270)
+			if tc.stub == honestStub {
+				tc.stub = stubBeforeAnchor(t, n, now, stubRetention)
+			}
 			if tc.stub > 0 {
 				// The batches hold slices of evs, so they export the stub.
 				n.evs[tc.stub] = auditlog.RedactForRetention(n.evs[tc.stub])
@@ -77,6 +123,71 @@ func TestAuditVerifyProvesStubs(t *testing.T) {
 			}
 			if tc.want != "" && !strings.Contains(h.stdout.String(), tc.want) {
 				t.Fatalf("report does not say %q: %s", tc.want, h.stdout.String())
+			}
+		})
+	}
+}
+
+// The verdict on a stub depends on the hour audit verify runs, by design.
+// The cutoff is now minus --retention, and the anchor is the last head on
+// auditlog.AnchorDayFor(cutoff): the day that starts 25 h before the
+// cutoff, at midnight. With a 12h retention that day changes at 13:00 UTC.
+// Before 13:00 the anchor is the last head of the day before yesterday. On
+// records every ten minutes from now minus 48h, that head is on record 99
+// or earlier from 05:50 on: record 109's head, stored at now minus 29h49m40s,
+// falls after that day's midnight. A stub at record 100 then sits after the
+// anchor's record. This release never cuts one there, so it is INCOMPLETE
+// (an older release's stub, #2732), and PASS at any other hour. A stub
+// before the anchor's record, the one this release cuts, is PASS at every
+// hour. Each half hour of a day is checked, the window's edges to the
+// minute, and midnight.
+func TestAuditVerifyStubVerdictAcrossTheDay(t *testing.T) {
+	day := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	var times []time.Time
+	for m := 0; m < 24*60; m += 30 {
+		times = append(times, day.Add(time.Duration(m)*time.Minute))
+	}
+	// The window's edges, half a minute either side, and midnight.
+	for _, at := range []time.Duration{5*time.Hour + 49*time.Minute, 5*time.Hour + 50*time.Minute, 12*time.Hour + 59*time.Minute, 13 * time.Hour, 23*time.Hour + 59*time.Minute, 24 * time.Hour} {
+		times = append(times, day.Add(at+30*time.Second))
+	}
+	verdict := func(t *testing.T, now time.Time, stub int) (int, auditlog.NodeReport, auditReport) {
+		t.Helper()
+		fixAuditVerifyClock(t, now)
+		start := now.Add(-48 * time.Hour).Truncate(time.Minute)
+		fake := auditFake(t)
+		n := newAuditNode("node-a", start, 270)
+		if stub == honestStub {
+			stub = stubBeforeAnchor(t, n, now, stubRetention)
+		}
+		n.evs[stub] = auditlog.RedactForRetention(n.evs[stub])
+		n.publish(fake, 0)
+		h := newHarness(t)
+		code := h.run(verifyArgs(fake, start.Add(6*time.Hour), "--export", "s3://audit/audit", "--retention", stubRetention.String(), "--json")...)
+		var rep auditReport
+		h.jsonOut(&rep)
+		if len(rep.Nodes) != 1 {
+			t.Fatalf("at %s: %d node reports\nstdout: %s", now.Format(time.RFC3339), len(rep.Nodes), h.stdout.String())
+		}
+		return code, rep.Nodes[0], rep
+	}
+	for _, now := range times {
+		t.Run(now.Format("15:04:05"), func(t *testing.T) {
+			code, node, rep := verdict(t, now, honestStub)
+			if code != exitOK || rep.Result != auditlog.ResultPass || node.StubsAfterAnchor != 0 {
+				t.Fatalf("at %s, a stub before the anchor's record: exit %d %s, %d after the anchor; want PASS at every hour",
+					now.Format(time.RFC3339), code, rep.Result, node.StubsAfterAnchor)
+			}
+			tod := now.Sub(now.Truncate(24 * time.Hour))
+			after := tod >= 5*time.Hour+50*time.Minute && tod < 13*time.Hour
+			code, node, rep = verdict(t, now, 100)
+			want, wantCode, wantAfter := auditlog.ResultPass, exitOK, int64(0)
+			if after {
+				want, wantCode, wantAfter = auditlog.ResultIncomplete, exitIncomplete, 1
+			}
+			if code != wantCode || rep.Result != want || node.StubsAfterAnchor != wantAfter {
+				t.Fatalf("at %s, a stub at record 100: exit %d %s, %d after the anchor; want exit %d %s, %d",
+					now.Format(time.RFC3339), code, rep.Result, node.StubsAfterAnchor, wantCode, want, wantAfter)
 			}
 		})
 	}

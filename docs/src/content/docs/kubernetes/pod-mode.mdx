@@ -438,7 +438,7 @@ Nothing in Kubernetes stops a spot interruption: when AWS takes back a spot mach
 | Private addresses for sandboxes | Refused by the gateway, except hosts in an `internal_zone` with `pod_mode: true` ([above](#egress-through-the-gateway)) |
 | Spot machines | A spot interruption ends the sandboxes on that machine ([above](#where-sandbox-pods-run-and-what-can-end-them)) |
 
-`aerolvm k8s verify` checks a pod-mode install too: no privileged pod, the worker's Kubernetes rights, the sandbox namespace's Pod Security level and NetworkPolicy, each worker's gateway policy, and the RuntimeClasses. Then its test sandboxes, on the runtimes you offer, try to reach what they must not. See [Check a live install](/kubernetes/security/#check-a-live-install).
+`aerolvm k8s verify` checks a pod-mode install too: no privileged pod, the worker's Kubernetes rights, the sandbox namespace's Pod Security level and NetworkPolicy, each worker's gateway policy, and the RuntimeClasses. For the RuntimeClasses it dry-runs a pod with none in the sandbox namespace, and passes only if an admission policy that covers that namespace refuses it. Then its test sandboxes, on the runtimes you offer, try to reach what they must not. See [Check a live install](/kubernetes/security/#check-a-live-install).
 
 ## Upgrades
 

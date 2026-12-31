@@ -32,12 +32,16 @@ const (
 
 // testKMS is the repo's offline KMS (it checks the key and the encryption
 // context as AWS does), with call counts and an Encrypt that can fail.
+// It counts any call but Encrypt and Decrypt as other: the KMS contract
+// (TestKMSCallContract) allows none.
 type testKMS struct {
 	*secrets.FakeAWSKMSAPI
-	encErr   error
-	encrypts atomic.Int32
-	decrypts atomic.Int32
-	last     *kms.EncryptInput
+	encErr      error
+	encrypts    atomic.Int32
+	decrypts    atomic.Int32
+	others      atomic.Int32
+	last        *kms.EncryptInput
+	lastDecrypt atomic.Pointer[kms.DecryptInput]
 }
 
 func (k *testKMS) Encrypt(ctx context.Context, in *kms.EncryptInput, o ...func(*kms.Options)) (*kms.EncryptOutput, error) {
@@ -53,9 +57,19 @@ func (k *testKMS) Encrypt(ctx context.Context, in *kms.EncryptInput, o ...func(*
 
 func (k *testKMS) Decrypt(ctx context.Context, in *kms.DecryptInput, o ...func(*kms.Options)) (*kms.DecryptOutput, error) {
 	k.decrypts.Add(1)
+	k.lastDecrypt.Store(in)
 	asked := *in
 	asked.KeyId = fakeKeyID(in.KeyId)
 	return k.FakeAWSKMSAPI.Decrypt(ctx, &asked, o...)
+}
+
+// DescribeKey is the one other call the offline KMS answers. Without this
+// method the embedded fake would answer it unseen: code that reaches the
+// client through a wider interface than KMSAPI could call it, and the
+// contract test would pass. So it is counted, then answered.
+func (k *testKMS) DescribeKey(ctx context.Context, in *kms.DescribeKeyInput, o ...func(*kms.Options)) (*kms.DescribeKeyOutput, error) {
+	k.others.Add(1)
+	return k.FakeAWSKMSAPI.DescribeKey(ctx, in, o...)
 }
 
 // fakeKeyID is the key id at the end of a key ARN: the offline KMS names
@@ -211,8 +225,9 @@ func TestEachRecipientOpensAlone(t *testing.T) {
 			}
 		})
 	}
-	// What the server asked KMS: the key by its ARN, with the context.
-	if *k.last.KeyId != arn || k.last.EncryptionContext["aerolvm-cell"] != cellA || len(k.last.EncryptionContext["aerolvm-archive"]) != 32 ||
+	// What the server asked KMS: the key by its ARN, with the context and
+	// no other key in it (TestKMSCallContract).
+	if *k.last.KeyId != arn || len(k.last.EncryptionContext) != 3 || k.last.EncryptionContext["aerolvm-cell"] != cellA || len(k.last.EncryptionContext["aerolvm-archive"]) != 32 ||
 		k.last.EncryptionContext["aerolvm-purpose"] != "backup-file-key" || len(k.last.Plaintext) != fileKeySize {
 		t.Fatalf("KMS Encrypt with %s, context %v", *k.last.KeyId, k.last.EncryptionContext)
 	}

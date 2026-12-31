@@ -136,7 +136,7 @@ type k8sEnv struct {
 	// kubectl runs kubectl with args (the context flag already added).
 	kubectl func(ctx context.Context, args ...string) ([]byte, error)
 	// kubectlIn is kubectl with stdin, for the objects preflight's probes
-	// make (kubectl create -f -).
+	// make (kubectl create -f -) and for verify's RuntimeClass dry run.
 	kubectlIn func(ctx context.Context, stdin []byte, args ...string) ([]byte, error)
 	// cosign checks image's keyless signature against the release identity.
 	cosign func(ctx context.Context, image string) error
@@ -2409,8 +2409,16 @@ the worker egress policy it checks:
     worker (in another zone, when the workers span zones) and held
     through the probe. When it cannot be made (no room, a quota), the
     rule is "not proven" too;
-  - each RuntimeClass the workers name exists, and an admission policy
-    refuses a sandbox pod that names none.
+  - each RuntimeClass the workers name exists, and a ValidatingAdmissionPolicy
+    bound to Deny covers pod creates in the sandbox namespace. A server-side
+    dry run of a pod with no RuntimeClass there must be refused by that
+    policy, and a control pod that names one of those classes must be
+    admitted. The dry run makes nothing, so --no-probes still runs it, and
+    it needs no AerolVM login. If the dry run cannot answer (no right to
+    create pods, a quota, Pod Security, a webhook that does not support
+    dry run, a timeout, a refused control, a cluster that fills in the
+    class itself, or a policy with matchConditions), the rule is "not
+    proven" (a skip). It needs create on pods in the sandbox namespace.
 The probe then uses the runtimes the install offers, unless
 --probe-runtimes is given.
 
@@ -2423,8 +2431,9 @@ It reads the cluster with your kubectl, and creates the probe sandboxes
 through the AerolVM API you are logged in to (aerolvm login, or SB_API_URL
 and SB_PAT_TOKEN, for example through kubectl port-forward). The probe
 sandboxes are deleted afterwards. --no-probes leaves them out, and with
-them the login: each probe row is then a skip, never a pass. Use it where
-no API token exists yet, such as an installer of a remote cell, whose
+them the login: each probe row is then a skip, never a pass. In pod mode
+the RuntimeClass dry run still runs: it makes no sandbox. Use --no-probes
+where no API token exists yet, such as an installer of a remote cell, whose
 tokens come from the orchestrator. Ctrl-C stops the run and deletes them
 first (it then exits 130); a second Ctrl-C stops at once and names each
 probe sandbox that may be left. Each probe sandbox also has a 30-minute
