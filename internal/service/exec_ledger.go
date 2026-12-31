@@ -56,12 +56,15 @@ const (
 // an empty, successful-looking result. Lost marks an execution whose session
 // ended before any result was seen (its sandbox restarted, or its submission
 // failed): what the command did is unknown, so it is reported as gone, never as
-// an exit status.
+// an exit status. Reason, on a lost one, says why when it is not those, such as
+// a watcher that gave up on a toolbox that never answered. An older binary
+// ignores it and reports the execution as lost.
 type ExecOutcome struct {
-	Exit      int   `json:"exit"`
-	StdoutLen int64 `json:"stdout_len"`
-	StderrLen int64 `json:"stderr_len"`
-	Lost      bool  `json:"lost,omitempty"`
+	Exit      int    `json:"exit"`
+	StdoutLen int64  `json:"stdout_len"`
+	StderrLen int64  `json:"stderr_len"`
+	Lost      bool   `json:"lost,omitempty"`
+	Reason    string `json:"reason,omitempty"`
 }
 
 // Encode renders the outcome for storage in a row's target_id.

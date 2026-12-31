@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/aerol-ai/microvm/internal/service"
 	"github.com/aerol-ai/microvm/internal/store"
@@ -25,6 +27,9 @@ var maxToolboxResponse int64 = 64 << 20
 // errToolboxResponseTooLarge reports an answer past maxToolboxResponse.
 var errToolboxResponseTooLarge = errors.New("toolbox response exceeds the facade's read limit")
 
+// errToolboxUndecodable wraps a toolbox answer that is not the JSON asked for.
+var errToolboxUndecodable = errors.New("decode toolbox response")
+
 // toolboxError is a non-2xx answer from the in-sandbox toolbox.
 type toolboxError struct {
 	status  int
@@ -33,6 +38,73 @@ type toolboxError struct {
 
 func (e *toolboxError) Error() string {
 	return fmt.Sprintf("toolbox returned %d: %s", e.status, e.message)
+}
+
+// toolboxErrorKind is what a log line says of a toolbox call that failed: a
+// kind such as "status 503", "timeout" or "undecodable body", never the
+// error's text. The toolbox runs in the guest, so an error made of its
+// answer is the tenant's text, and a transport error is built from the
+// daemon's own request. Neither belongs in the node's log. Every kind is
+// one of this function's own strings, so nothing of err reaches the log.
+func toolboxErrorKind(err error) string {
+	var tbErr *toolboxError
+	var netErr net.Error
+	switch {
+	case err == nil:
+		return ""
+	case errors.As(err, &tbErr):
+		return toolboxStatusKind(tbErr.status)
+	case errors.Is(err, errToolboxResponseTooLarge):
+		return "body too large"
+	case errors.Is(err, errToolboxUndecodable):
+		return "undecodable body"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection refused"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, io.ErrUnexpectedEOF):
+		return "connection reset"
+	}
+	return "other"
+}
+
+// toolboxStatusKind names a toolbox status with a switch, not strconv, so
+// the kind stays a constant string. The common ones get their number; the
+// rest get their class.
+func toolboxStatusKind(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "status 400"
+	case http.StatusUnauthorized:
+		return "status 401"
+	case http.StatusForbidden:
+		return "status 403"
+	case http.StatusNotFound:
+		return "status 404"
+	case http.StatusRequestTimeout:
+		return "status 408"
+	case http.StatusConflict:
+		return "status 409"
+	case http.StatusTooManyRequests:
+		return "status 429"
+	case http.StatusInternalServerError:
+		return "status 500"
+	case http.StatusBadGateway:
+		return "status 502"
+	case http.StatusServiceUnavailable:
+		return "status 503"
+	case http.StatusGatewayTimeout:
+		return "status 504"
+	}
+	switch {
+	case status >= 500:
+		return "status 5xx"
+	case status >= 400:
+		return "status 4xx"
+	}
+	return "status 3xx"
 }
 
 func isToolboxNotFound(err error) bool {
@@ -91,7 +163,7 @@ func (h *handlers) toolboxCall(ctx context.Context, devboxID, method, path strin
 			if limited.N <= 0 {
 				return resp.StatusCode, errToolboxResponseTooLarge
 			}
-			return resp.StatusCode, fmt.Errorf("decode toolbox response: %w", err)
+			return resp.StatusCode, fmt.Errorf("%w: %w", errToolboxUndecodable, err)
 		}
 	} else {
 		_, _ = io.Copy(io.Discard, resp.Body)

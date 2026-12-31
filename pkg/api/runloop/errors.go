@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 
 	"github.com/aerol-ai/microvm/pkg/api/apihttp"
 )
@@ -22,9 +23,16 @@ type errorResponse struct {
 type requestError struct {
 	status  int
 	message string
+	// retryAfter, in seconds, goes in a Retry-After header when set.
+	retryAfter int
 }
 
 func (e requestError) Error() string { return e.message }
+
+// unavailable is a 503 the caller should retry after retryAfter seconds.
+func unavailable(message string, retryAfter int) error {
+	return requestError{status: http.StatusServiceUnavailable, message: message, retryAfter: retryAfter}
+}
 
 func badRequest(message string) error {
 	return requestError{status: http.StatusBadRequest, message: message}
@@ -85,6 +93,9 @@ func writeErrorCode(w http.ResponseWriter, status int, _, message string) {
 func writeKnownError(w http.ResponseWriter, err error) bool {
 	var reqErr requestError
 	if errors.As(err, &reqErr) {
+		if reqErr.retryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(reqErr.retryAfter))
+		}
 		WriteError(w, reqErr.status, reqErr.message)
 		return true
 	}
