@@ -24,6 +24,21 @@ func Path(nodeID string) string {
 // writes it and `sandboxd restore` reads it.
 const ContentType = "application/gzip"
 
+// ContentTypeEncrypted is the answer's type when the server encrypted the
+// archive (HeaderFormat FormatEncrypted): an age file, which has no
+// registered type.
+const ContentTypeEncrypted = "application/octet-stream"
+
+// The archive's formats, as HeaderFormat names them (pkg/backupcrypt).
+const (
+	// FormatPlain is a gzipped tar. A server older than #2667 sends no
+	// HeaderFormat, and its archive is this.
+	FormatPlain = "tar.gz"
+	// FormatEncrypted is a gzipped tar inside an age v1 file, encrypted
+	// for the server's SB_BACKUP_RECIPIENTS.
+	FormatEncrypted = "tar.gz+age"
+)
+
 // The headers of a 200 answer. They are sent before the body, with a
 // Content-Length: the server writes the whole archive before it answers.
 const (
@@ -36,7 +51,24 @@ const (
 	// holds: the cell's records up to that index.
 	HeaderRaftIndex = "X-Aerolvm-Backup-Raft-Index"
 	HeaderRaftTerm  = "X-Aerolvm-Backup-Raft-Term"
+	// HeaderFormat is FormatPlain or FormatEncrypted. The SHA-256 is of
+	// the bytes sent either way.
+	HeaderFormat = "X-Aerolvm-Backup-Format"
+	// HeaderRecipients names the keys an encrypted archive opens with:
+	// name=key pairs, separated by commas: an X25519 key (age1...), a
+	// post-quantum key's fingerprint (age1pq-sha256:...), or
+	// awskms:<key ARN>. No secret; absent when plain.
+	HeaderRecipients = "X-Aerolvm-Backup-Recipients"
 )
+
+// FormatOf is the format an answer's headers name: FormatPlain when the
+// server sent none.
+func FormatOf(h interface{ Get(string) string }) string {
+	if f := h.Get(HeaderFormat); f != "" {
+		return f
+	}
+	return FormatPlain
+}
 
 // ValidSHA256 reports whether s is a SHA-256 as HeaderSHA256 carries it.
 func ValidSHA256(s string) bool {
@@ -74,6 +106,14 @@ const (
 	S3MetaNode      = "node"
 	S3MetaRaftIndex = "raft-index"
 	S3MetaRaftTerm  = "raft-term"
+	// S3MetaFormat is HeaderFormat: tar.gz, or tar.gz+age. An object with
+	// none is an older job's, and plain.
+	S3MetaFormat = "format"
+	// S3MetaRecipients is HeaderRecipients as the server sent it, on an
+	// encrypted backup: the recipients' names and IDs (fingerprints of
+	// post-quantum keys), never a secret. The restore drill compares them
+	// with the cell's expected set.
+	S3MetaRecipients = "recipients"
 )
 
 // S3CellPrefix is the prefix that holds the backups of the cell in
@@ -124,4 +164,19 @@ func nodeName(id string) bool {
 		}
 	}
 	return true
+}
+
+// S3EncryptedSuffix ends the key of an encrypted backup's object
+// (FormatEncrypted): S3Key's name, then .age, as the server names the
+// file.
+const S3EncryptedSuffix = ".age"
+
+// S3KeyFor is S3Key for an archive of format: an encrypted one ends in
+// S3EncryptedSuffix.
+func S3KeyFor(namespace, nodeID string, at time.Time, format string) (string, error) {
+	key, err := S3Key(namespace, nodeID, at)
+	if err != nil || format != FormatEncrypted {
+		return key, err
+	}
+	return key + S3EncryptedSuffix, nil
 }

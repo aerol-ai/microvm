@@ -24,6 +24,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/auditexport"
 	"github.com/aerol-ai/microvm/pkg/auditlog"
 	"github.com/aerol-ai/microvm/pkg/auditwitness"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 	"github.com/aerol-ai/microvm/pkg/edgedns"
 	"github.com/aerol-ai/microvm/pkg/identitywire"
 
@@ -872,6 +873,20 @@ type Config struct {
 	// CredentialKeyWrappedPath is the wrapped server-key file used when
 	// CredentialKeyCustody=wrapped. SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH.
 	CredentialKeyWrappedPath string
+	// BackupRecipients are the keys a server encrypts its online backups
+	// for, as it writes them (#2667): any one of them opens a backup alone.
+	// None keeps backups plain. SB_BACKUP_RECIPIENTS, name=key pairs
+	// (pkg/backupcrypt ParseRecipients).
+	BackupRecipients []backupcrypt.Recipient
+	// BackupRecipientsFile is where the recipients are read from at each
+	// backup instead: the same name=key line, written by the Kubernetes
+	// operator from the AerolCluster's spec.backup.recipients into a
+	// ConfigMap the server mounts, so a change reaches a running server
+	// with no restart. Set, it means encrypt or fail: a backup fails unless
+	// the file names keys (a missing, unreadable or empty file fails it),
+	// so it never goes plain. One source only: setting both stops the
+	// server. SB_BACKUP_RECIPIENTS_FILE.
+	BackupRecipientsFile string
 	// CredentialKeyWrappedSource is the operator's copy of a remote node's
 	// wrapped data ring on Kubernetes (its Secret, mounted read-only), with
 	// the wrapping before the last rewrap next to it as <path>.prev. When
@@ -4281,6 +4296,22 @@ func load(keyTool bool) (Config, error) {
 		}
 	default:
 		return Config{}, fmt.Errorf("SB_CREDENTIAL_KEY_CUSTODY must be file or wrapped (got %q)", cfg.CredentialKeyCustody)
+	}
+	// A key that does not parse stops the server: started, it would write
+	// backups that recipient cannot open, or plain ones.
+	backupRecipients, err := backupcrypt.ParseRecipients(getEnv("SB_BACKUP_RECIPIENTS", ""))
+	if err != nil {
+		return Config{}, fmt.Errorf("SB_BACKUP_RECIPIENTS: %w", err)
+	}
+	cfg.BackupRecipients = backupRecipients
+	cfg.BackupRecipientsFile = strings.TrimSpace(getEnv("SB_BACKUP_RECIPIENTS_FILE", ""))
+	switch {
+	case cfg.BackupRecipientsFile != "" && len(backupRecipients) > 0:
+		// Two sources would leave which keys a backup is for to the
+		// order they are read in.
+		return Config{}, errors.New("SB_BACKUP_RECIPIENTS and SB_BACKUP_RECIPIENTS_FILE are both set: set one (the env on a machine, the file on Kubernetes)")
+	case cfg.BackupRecipientsFile != "" && !filepath.IsAbs(cfg.BackupRecipientsFile):
+		return Config{}, fmt.Errorf("SB_BACKUP_RECIPIENTS_FILE must be an absolute path (got %q)", cfg.BackupRecipientsFile)
 	}
 	if cfg.SecretAuditRetentionDays < 0 {
 		return Config{}, errors.New("SB_SECRET_AUDIT_RETENTION_DAYS must be >= 0")

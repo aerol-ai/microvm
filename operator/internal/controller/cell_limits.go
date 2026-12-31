@@ -129,7 +129,7 @@ const (
 // value is not read, so a cell without the new one keeps its digest, and
 // an operator upgrade restarts nothing.
 var serverSettingEnvNames = []string{envEdgeDomain, envEdgeDeny, envEdgeHostZones, envFleetCellID, envFleetTicketKey, envFleetTicketKeyNext, envLinkEndpoints,
-	envEdgeAllowSharedCloudZone}
+	envEdgeAllowSharedCloudZone, envBackupRecipients}
 
 // serverSettingsEnv is a control-only server's link endpoints, edge and
 // fleet settings. Each is set only when it has a value, so a cell without
@@ -158,6 +158,14 @@ func serverSettingsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 		add(envFleetCellID, f.CellID)
 		add(envFleetTicketKey, f.TicketKey)
 		add(envFleetTicketKeyNext, f.TicketKeyNext)
+	}
+	// The backup recipients file (backup_recipients.go): a server pod has
+	// it only when made while the cell names recipients, and sandboxd
+	// with it set never backs up plain. So naming keys makes each server
+	// made before again, once, as for any setting, and so does dropping
+	// them. A cell that never names keys keeps its digest (#2667).
+	if backupRecipientsNamed(c) {
+		add(envBackupRecipients, backupRecipientsFile)
 	}
 	return env
 }
@@ -342,7 +350,7 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		// Only a control-only cell's servers carry cell limits.
 		return nil
 	}
-	want := wantCellLimits(c)
+	want := joinWant(wantCellLimits(c), accountWant(c, r.TrialsOnly))
 	servers := liveServers(nodes)
 	type drift struct {
 		node       v1.AerolNode
@@ -366,6 +374,8 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 			return err
 		}
 		podWant, have := podWantAndHave(c, &n, &pod)
+		aw, ah := accountWantAndHave(c, r.TrialsOnly, &pod)
+		podWant, have = joinWant(podWant, aw), joinWant(have, ah)
 		if have == podWant {
 			continue
 		}
@@ -484,7 +494,11 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		return err
 	}
 	differ := ""
-	if names := changedSettings(target.pod, c); len(names) > 0 {
+	names := changedSettings(target.pod, c)
+	if _, ah := accountWantAndHave(c, r.TrialsOnly, target.pod); ah == accountDefault {
+		names = append(names, "the servers' account ("+ServerServiceAccount(c.Name)+")")
+	}
+	if len(names) > 0 {
 		differ = " (settings that differ: " + strings.Join(names, ", ") + ")"
 	}
 	msg := fmt.Sprintf("restarting %s: it runs %s and the spec asks for %s%s; its pod is made again from its volume", target.node.Name, limitsWords(target.have), limitsWords(target.want), differ)

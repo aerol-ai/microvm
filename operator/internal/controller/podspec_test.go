@@ -191,7 +191,7 @@ func TestServerPodNodeIDIsThePodName(t *testing.T) {
 
 	// The restore pod runs sandboxd restore for server 0 under its own
 	// name. It carries no server label, so no server EndpointSlice lists it.
-	restore, err := restorePod(restoreTemplate(t), restoreCluster(), "")
+	restore, err := restorePod(restoreTemplate(t), restoreCluster(), "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

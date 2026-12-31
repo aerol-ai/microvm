@@ -281,7 +281,7 @@ func TestPushStoresTheArchive(t *testing.T) {
 	}
 	key := "cells/aerolvm-cell-7/20261229T174054Z-aerolvm-server-0.tar.gz"
 	sum := sha256.Sum256(archive)
-	want := Result{Node: "aerolvm-server-0", Bucket: o.Bucket, Key: key, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(archive)), Parts: 3, RaftIndex: 42, RaftTerm: 3}
+	want := Result{Node: "aerolvm-server-0", Bucket: o.Bucket, Key: key, SHA256: hex.EncodeToString(sum[:]), Bytes: int64(len(archive)), Parts: 3, RaftIndex: 42, RaftTerm: 3, Format: backupwire.FormatPlain}
 	if res != want {
 		t.Fatalf("result %+v, want %+v", res, want)
 	}
@@ -296,7 +296,7 @@ func TestPushStoresTheArchive(t *testing.T) {
 	if in.ChecksumAlgorithm != types.ChecksumAlgorithmSha256 || aws.ToString(in.ContentType) != backupwire.ContentType {
 		t.Fatalf("checksum %q, type %q", in.ChecksumAlgorithm, aws.ToString(in.ContentType))
 	}
-	wantMeta := map[string]string{"sha256": want.SHA256, "node": "aerolvm-server-0", "raft-index": "42", "raft-term": "3"}
+	wantMeta := map[string]string{"sha256": want.SHA256, "node": "aerolvm-server-0", "raft-index": "42", "raft-term": "3", "format": "tar.gz"}
 	if fmt.Sprint(in.Metadata) != fmt.Sprint(wantMeta) {
 		t.Fatalf("metadata %v, want %v", in.Metadata, wantMeta)
 	}

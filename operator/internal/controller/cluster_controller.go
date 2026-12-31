@@ -1462,6 +1462,14 @@ func (r *ClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&v1.AerolCluster{}).
 		Owns(&v1.AerolNode{}).
 		Owns(&corev1.Service{})
+	if !r.TrialsOnly {
+		// The cell's own ConfigMaps: one changed or deleted by someone
+		// else, such as the backup recipients (backup_recipients.go), is
+		// written again at once, not at the next resync. The operator
+		// reads them through this cache already. A shared operator writes
+		// no such ConfigMap, and caches only labelled ones.
+		b = b.Owns(&corev1.ConfigMap{})
+	}
 	if r.TrialsOnly {
 		// A namespace that gains or loses aerolvm.io/trial-cell=true starts
 		// or stops its cells (sharedGate). The cache holds only labeled

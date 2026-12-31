@@ -138,8 +138,8 @@ func TestRestoreReportFile(t *testing.T) {
 	if !strings.HasPrefix(got, "sandboxd restore: ") || !strings.Contains(got, "backup archive") {
 		t.Fatalf("failed: report %q", got)
 	}
-	got, _ = report(t, []string{"--input", archive, "--force", "--sha256", sum}, 2)
-	if got != "sandboxd restore: --sha256, --cluster-id, --node-id, --advertise and --node-tls go with --bootstrap\n" {
+	got, _ = report(t, []string{"--input", archive, "--force", "--cluster-id", id}, 2)
+	if got != "sandboxd restore: --cluster-id, --node-id, --advertise and --node-tls go with --bootstrap\n" {
 		t.Fatalf("usage: report %q", got)
 	}
 	got, _ = report(t, append(args(rep), "--start"), 2)

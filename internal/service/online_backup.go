@@ -15,6 +15,7 @@ import (
 	"github.com/aerol-ai/microvm/internal/nodeops"
 	"github.com/aerol-ai/microvm/internal/privmode"
 	"github.com/aerol-ai/microvm/internal/version"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 )
 
 // ErrOnlineBackupSplit: in privilege mode split sandboxd runs as its own
@@ -52,8 +53,13 @@ type OnlineBackup struct {
 	Name   string
 	Bytes  int64
 	SHA256 string
-	Raft   nodeops.RaftSnapshotInfo
-	Took   time.Duration
+	// Format is backupcrypt.FormatAge when the server encrypted the
+	// archive for its SB_BACKUP_RECIPIENTS, and FormatPlain otherwise.
+	// Recipients names them (backupcrypt.Describe); empty when plain.
+	Format     string
+	Recipients string
+	Raft       nodeops.RaftSnapshotInfo
+	Took       time.Duration
 
 	file    *os.File
 	release func()
@@ -128,17 +134,29 @@ func (s *Service) writeOnlineBackup(ctx context.Context, run cluster.BackupRun) 
 	b := &OnlineBackup{
 		NodeID: s.cfg.NodeID,
 		Name:   fmt.Sprintf("sandboxd-%s-%s.tar.gz", s.cfg.NodeID, start.UTC().Format("20060102T150405Z")),
+		Format: backupcrypt.FormatPlain,
+	}
+	rs, err := s.backupRecipients()
+	if err != nil {
+		return nil, err
+	}
+	if len(rs) > 0 {
+		// Encrypted as nodeops writes it: the file in the folder is never
+		// the plain archive, and neither is what the route sends.
+		b.Name += ".age"
+		b.Format, b.Recipients = backupcrypt.FormatAge, backupcrypt.Describe(rs)
 	}
 	out := filepath.Join(dir, b.Name)
 	// Gone from the folder whatever happens below: the open file is all
 	// that is left of it.
 	defer os.Remove(out)
 	res, err := nodeops.Backup(ctx, nodeops.BackupOptions{
-		Output:    out,
-		ConfigDir: s.onlineBackupConfigDir,
-		StateDB:   s.cfg.DBPath,
-		RaftDir:   s.cfg.RaftDataDir,
-		Version:   version.Version,
+		Output:     out,
+		ConfigDir:  s.onlineBackupConfigDir,
+		StateDB:    s.cfg.DBPath,
+		RaftDir:    s.cfg.RaftDataDir,
+		Version:    version.Version,
+		Recipients: rs,
 		RaftSnapshot: func(ctx context.Context, dir string) (nodeops.RaftSnapshotInfo, error) {
 			r, err := run.BackupRaft(ctx, dir)
 			return nodeops.RaftSnapshotInfo{Index: r.SnapshotIndex, Term: r.SnapshotTerm, RecoveryMissing: r.RecoveryMissing, Summary: r.Summary}, err
@@ -163,4 +181,51 @@ func (s *Service) writeOnlineBackup(ctx context.Context, run cluster.BackupRun) 
 	b.file, b.Bytes, b.SHA256 = f, n, hex.EncodeToString(h.Sum(nil))
 	b.Raft, b.Took = res.Raft, time.Since(start)
 	return b, nil
+}
+
+// maxRecipientsFile bounds the recipients file: four post-quantum keys
+// are about 8 KiB.
+const maxRecipientsFile = 64 << 10
+
+// backupRecipients are the keys this backup is encrypted for: the env's,
+// or the file's (SB_BACKUP_RECIPIENTS_FILE), read again for every backup
+// so a change reaches a running server. With the file named, the backup
+// fails unless it reads keys from it: a missing, unreadable or empty
+// file, or one that does not parse, fails it, so it never goes on plain
+// or for a part of the keys. That holds for every online backup, not only
+// the scheduled job's, which checks the format again (--require-format):
+// `aerolvm backup` of a cell whose ConfigMap was deleted gets an error,
+// not a plain archive. Only a server with neither variable backs up
+// plain. The offline `sandboxd backup` reads neither (microvm #2738).
+func (s *Service) backupRecipients() ([]backupcrypt.Recipient, error) {
+	path := s.cfg.BackupRecipientsFile
+	if path == "" {
+		return s.cfg.BackupRecipients, nil
+	}
+	fail := func(err error) error {
+		return fmt.Errorf("online backup: the recipients file %s (SB_BACKUP_RECIPIENTS_FILE): %w; the server backs up plain only with no recipients setting at all", path, err)
+	}
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fail(errors.New("it is missing (on Kubernetes: the cell's backup-recipients ConfigMap is gone)"))
+	}
+	if err != nil {
+		return nil, fail(err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxRecipientsFile+1))
+	if err == nil && len(raw) > maxRecipientsFile {
+		err = fmt.Errorf("over %d bytes", maxRecipientsFile)
+	}
+	if err != nil {
+		return nil, fail(err)
+	}
+	rs, err := backupcrypt.ParseRecipients(string(raw))
+	if err == nil && len(rs) == 0 {
+		err = errors.New("it names no key")
+	}
+	if err != nil {
+		return nil, fail(err)
+	}
+	return rs, nil
 }

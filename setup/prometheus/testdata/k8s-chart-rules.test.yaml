@@ -1043,6 +1043,32 @@ tests:
               description: "The newest finished run of the backup CronJob of AerolCluster cells/failing stored nothing, and no run has stored a backup in the 30 minutes since. status.backup.lastFailure and the BackupFailed event say why. A failed run aborts its upload, so it stores no object. If the abort fails too, or the run is killed, the bucket's lifecycle rule for unfinished uploads ends its parts."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupfailing"
 
+  # A cell whose backups open only with the operator's KMS key, for an
+  # hour. One that gets its customer key back within the hour never fires.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_operator_backup_customer_key_missing{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="nokey",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '1x70'
+      - series: 'aerolvm_operator_backup_customer_key_missing{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="added",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '1x30 0x40'
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: AerolVMBackupCustomerKeyMissing
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: AerolVMBackupCustomerKeyMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: backup
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: nokey
+            exp_annotations:
+              summary: "nokey's backups have no customer key"
+              description: "AerolCluster cells/nokey encrypts its backups for the keys in spec.backup.recipients, and none is the customer's age key: only the operator's KMS key opens them. Add the customer's post-quantum age key (age1pq1...) to spec.backup.recipients. The BackupCustomerKey condition says the same."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupcustomerkeymissing"
+
   # Backups stale: no backup in 2 hours, counted from the newest stored
   # one. Before the first, from when the schedule began or was held. A
   # stored backup wins over an older start, and a recent one never pages.
