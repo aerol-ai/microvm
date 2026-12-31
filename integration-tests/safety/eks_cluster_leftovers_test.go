@@ -66,6 +66,8 @@ elif (svc, op) == ("ec2", "describe-volumes"):
     print("\t".join(t["id"] for t in tagged(visible(G("volumes")))) or "None")
 elif (svc, op) == ("elbv2", "describe-target-groups"):
     print("")
+elif (svc, op) == ("ec2", "describe-instances"):
+    print("\t".join(G("karpenter_machines")))
 elif (svc, op) == ("ec2", "describe-security-groups"):
     print("")
 elif (svc, op) == ("iam", "list-instance-profiles-for-role"):
@@ -76,6 +78,10 @@ elif op and op.startswith("describe-"):
 
 func clusterDownLeftovers(t *testing.T, world map[string]any, extra ...string) (string, string, error) {
 	t.Helper()
+	tfvars := `{"name": "m4t-1", "ttl": "2026-12-31T00:00:00Z", "karpenter": false, "auto_mode": true}`
+	if world["karpenter"] == true {
+		tfvars = `{"name": "m4t-1", "ttl": "2026-12-31T00:00:00Z", "karpenter": true, "auto_mode": false}`
+	}
 	needTools(t, "python3", "jq")
 	root := t.TempDir()
 	for _, f := range []string{"k8s/cluster.sh", "k8s/helm-fetch.sh", "lib/common.sh", "lib/stage.sh"} {
@@ -96,7 +102,7 @@ func clusterDownLeftovers(t *testing.T, world map[string]any, extra ...string) (
 	}
 	for f, body := range map[string]string{
 		"terraform.tfstate": "{}",
-		"run.tfvars.json":   `{"name": "m4t-1", "ttl": "2026-12-31T00:00:00Z", "karpenter": false, "auto_mode": true}`,
+		"run.tfvars.json":   tfvars,
 	} {
 		if err := os.WriteFile(filepath.Join(state, f), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
@@ -154,6 +160,8 @@ func leftoverWorld() map[string]any {
 				"tags": map[string]string{"eks:eks-cluster-name": "m4t-1"}},
 			{"id": "eni-keep-in-use", "status": "in-use",
 				"tags": map[string]string{"eks:eks-cluster-name": "m4t-1"}},
+			{"id": "eni-keep-other-cluster", "status": "available",
+				"tags": map[string]string{"eks:eks-cluster-name": "m4t-2"}},
 		},
 		"volumes": []thing{
 			{"id": "vol-managed", "managed": true, "status": "available",
@@ -165,6 +173,10 @@ func leftoverWorld() map[string]any {
 			// Another run of the same name: reap.sh's to judge.
 			{"id": "vol-keep-other-ttl", "status": "available",
 				"tags": map[string]string{"aerol:run": "m4t-1", "aerol:ttl": "2027-01-31T00:00:00Z", "aerol:purpose": "k8s-phase0"}},
+			{"id": "vol-keep-other-run", "status": "available",
+				"tags": map[string]string{"aerol:run": "m4t-2", "aerol:ttl": "2026-12-31T00:00:00Z", "aerol:purpose": "k8s-phase0"}},
+			{"id": "vol-keep-other-purpose", "status": "available",
+				"tags": map[string]string{"aerol:run": "m4t-1", "aerol:ttl": "2026-12-31T00:00:00Z", "aerol:purpose": "other"}},
 		},
 	}
 }
@@ -216,9 +228,10 @@ func TestClusterDownLeftoversSkipManagedEC2Resources(t *testing.T) {
 			t.Errorf("cluster.sh down did not call %q\n%s", want, calls)
 		}
 	}
-	for _, id := range []string{"eni-keep-in-use", "vol-keep-in-use", "vol-keep-other-ttl"} {
+	for _, id := range []string{"eni-keep-in-use", "eni-keep-other-cluster", "vol-keep-in-use",
+		"vol-keep-other-ttl", "vol-keep-other-run", "vol-keep-other-purpose"} {
 		if deletedManaged(calls, id) {
-			t.Errorf("cluster.sh down removed %s, which is in use or another run's:\n%s", id, calls)
+			t.Errorf("cluster.sh down removed %s, which is in use or not this run's:\n%s", id, calls)
 		}
 	}
 	if deletedManaged(calls, "eni-managed") {
@@ -300,5 +313,32 @@ func TestClusterDownRetriesTheDestroyPastAStuckProfile(t *testing.T) {
 	}
 	if n := strings.Count(calls, "terraform destroy"); n != 2 {
 		t.Errorf("down ran %d whole destroys, want 2:\n%s", n, calls)
+	}
+}
+
+// On a Karpenter run, down first ends the machines Karpenter left. When it
+// cannot list them, the destroy still runs, or the cluster keeps billing.
+func TestClusterDownGoesOnWhenKarpentersMachinesCannotBeListed(t *testing.T) {
+	world := leftoverWorld()
+	world["karpenter"] = true
+	world["karpenter_machines"] = []string{"i-left"}
+
+	out, calls, err := clusterDownLeftovers(t, world)
+	if err != nil || !strings.Contains(calls, "ec2 terminate-instances --region us-east-1 --instance-ids i-left") {
+		t.Fatalf("down did not end Karpenter's machine: %v\n%s\n%s", err, out, calls)
+	}
+
+	out, calls, err = clusterDownLeftovers(t, world, "FAKE_FAIL=describe-instances")
+	if err != nil {
+		t.Fatalf("a failed machine list stopped down: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "listing the machines Karpenter left failed") {
+		t.Errorf("the failed list was not reported:\n%s", out)
+	}
+	if strings.Contains(calls, "terminate-instances") {
+		t.Errorf("down ended machines it could not list:\n%s", calls)
+	}
+	if n := strings.Count(calls, "terraform destroy"); n != 1 {
+		t.Errorf("down ran %d whole destroys, want 1:\n%s", n, calls)
 	}
 }

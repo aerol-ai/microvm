@@ -613,7 +613,12 @@ cmd_down() {
       --filters "Name=tag:kubernetes.io/cluster/$name,Values=owned" "Name=tag-key,Values=karpenter.sh/nodepool" \
         "Name=tag:aerol:ttl,Values=$(jq -r .ttl "$sd/run.tfvars.json")" \
         Name=instance-state-name,Values=pending,running,stopping,stopped \
-      --query 'Reservations[].Instances[].InstanceId' --output text)"
+      --query 'Reservations[].Instances[].InstanceId' --output text)" || {
+      # One failed list must not end down (set -e) before the destroy: the
+      # cluster would bill until someone ran it again.
+      echo "down: listing the machines Karpenter left failed; going on, and reap.sh ends any by tag" >&2
+      left=""
+    }
     if [[ -n "$left" ]]; then
       echo "down: ending machines Karpenter left: $left"
       # shellcheck disable=SC2086
