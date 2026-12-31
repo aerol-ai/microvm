@@ -681,7 +681,7 @@ func TestEKSStackEdgeInstallCases(t *testing.T) {
 			}
 			var edgePolicy map[string]any
 			var applied []map[string]any
-			for _, body := range regexp.MustCompile(`(?ms)^kubectl apply -f -\n(.*?)^---- end$`).FindAllStringSubmatch(run.log, -1) {
+			for _, body := range regexp.MustCompile(`(?ms)^kubectl (?:--context \S+ )?apply -f -\n(.*?)^---- end$`).FindAllStringSubmatch(run.log, -1) {
 				applied = append(applied, yamlDocs(t, body[1])...)
 			}
 			for _, d := range guardKind(applied, "CertificateRequestPolicy") {

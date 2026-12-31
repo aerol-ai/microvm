@@ -195,6 +195,8 @@ func TestEKSStackInstallerInputsAreAllProvided(t *testing.T) {
 	have := map[string]bool{
 		// Set by CodeBuild in every build.
 		"AWS_REGION": true, "CODEBUILD_BUILD_ID": true, "CODEBUILD_START_TIME": true,
+		// Set by bash after each pipe.
+		"PIPESTATUS": true,
 	}
 	for _, k := range mappingKeys(node(stack, "Resources", "Install", "Properties")) {
 		have[k] = true

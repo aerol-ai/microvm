@@ -98,6 +98,9 @@ func TestEKSStackManagedInstallIsPinned(t *testing.T) {
 		t.Fatal("the install has no rolePins.dataPlane of the stub data-plane CA")
 	}
 	got = strings.ReplaceAll(got, pin, "sha256:<the data-plane CA's pin>")
+	// aerolvm k8s install stamps its one approval of each trial CA with the
+	// time it ran.
+	got = regexp.MustCompile(`"lastTransitionTime":"[0-9TZ:-]+"`).ReplaceAllString(got, `"lastTransitionTime":"<when it ran>"`)
 	golden := filepath.Join(repoRoot(t), "integration-tests", "safety", "testdata", "eks_stack", "managed_install.golden")
 	if os.Getenv("AEROLVM_UPDATE_GOLDEN") == "1" {
 		if err := os.WriteFile(golden, []byte(got), 0o644); err != nil {
