@@ -3,6 +3,7 @@ package runloop
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,11 +38,28 @@ var (
 // errExecutionLost answers a read of a lost execution.
 var errExecutionLost = errors.New("execution not found: its session ended before its result was recorded")
 
+// lostError answers a read of a lost execution, with why when its outcome
+// says (a watcher that gave up, watch_bounds.go).
+func lostError(outcome service.ExecOutcome) error {
+	if outcome.Reason == "" {
+		return errExecutionLost
+	}
+	return fmt.Errorf("%w: %s", errExecutionLost, outcome.Reason)
+}
+
 // lostConflict answers a retry of a lost execution's command id. The command
 // may have run, so running it again is the caller's decision.
-func lostConflict() error {
-	return conflict("this command id's execution was lost before its result was recorded (its devbox restarted or its submission failed); it may have run, so retry with a new command id")
+func lostConflict(outcome service.ExecOutcome) error {
+	why := "its devbox restarted or its submission failed"
+	if outcome.Reason != "" {
+		why = outcome.Reason
+	}
+	return conflict("this command id's execution was lost before its result was recorded (" + why + "); it may have run, so retry with a new command id")
 }
+
+// errRecoveryDeferred: a recovery pass met the watcher caps and left some
+// pending rows unwatched. The pass runs again after recoveryCapRetry.
+var errRecoveryDeferred = errors.New("runloop execution recovery: the watcher caps are full; some pending executions wait for a slot")
 
 func ledgerKey(devboxID string, ref execRef) string { return resultKey(devboxID, ref.id()) }
 
@@ -97,6 +115,8 @@ type execRecovery struct {
 	mu     sync.Mutex
 	after  string
 	cutoff time.Time
+	// deferred is how many pending rows the last pass left for the caps.
+	deferred atomic.Int64
 }
 
 // recoverExecutions starts a watcher for every pending plain execution in the
@@ -119,6 +139,7 @@ func (h *handlers) recoverExecutions(ctx context.Context) error {
 		// not created it yet.
 		h.recovery.cutoff = time.Now()
 	}
+	deferred := 0
 	for {
 		rows, err := h.deps.Service.ListPendingExecLedger(ctx, h.recovery.after, recoveryPageRows)
 		if err != nil {
@@ -137,12 +158,23 @@ func (h *handlers) recoverExecutions(ctx context.Context) error {
 			if !ok || ref.command != "" {
 				continue // named claims (rln-) are locks the shell owns
 			}
-			h.startWatcher(context.Background(), devboxID, ref, false)
+			if started, refused := h.startWatcherWith(context.Background(), devboxID, ref, false, true); !started && refused != "" {
+				deferred++
+			}
 		}
 		if len(rows) < recoveryPageRows {
 			break
 		}
 		time.Sleep(recoveryPagePause)
+	}
+	h.recovery.deferred.Store(int64(deferred))
+	recoveryDeferred.Set(int64(deferred))
+	if deferred > 0 {
+		// The caps were full. The rows stay pending in the ledger: the next
+		// pass walks them all again, and one that has a watcher by then, or
+		// has settled, is passed over.
+		h.recovery.after = ""
+		return fmt.Errorf("%w (%d deferred)", errRecoveryDeferred, deferred)
 	}
 	h.recovery.done.Store(true)
 	return nil
@@ -151,12 +183,25 @@ func (h *handlers) recoverExecutions(ctx context.Context) error {
 // recoverExecutionsInBackground runs the restart pass off the boot path,
 // retrying a failed store read a few times.
 func (h *handlers) recoverExecutionsInBackground() {
-	backoff := recoveryBackoff
+	backoff, retry := recoveryBackoff, recoveryCapRetry
 	go func() {
+		logged := int64(-1)
 		for attempt := 0; attempt < 5; attempt++ {
 			err := h.recoverExecutions(context.Background())
 			if err == nil {
 				return
+			}
+			if errors.Is(err, errRecoveryDeferred) {
+				// Not a failure: wait for slots, for as long as it takes.
+				// Logged when the number waiting changes, not every pass
+				// (aerolvm_runloop_exec_recovery_deferred has it always).
+				if n := h.recovery.deferred.Load(); n != logged && h.deps.Logger != nil {
+					h.deps.Logger.Warn("runloop execution recovery waits for watcher slots", "deferred", n, "retry_in", retry)
+					logged = n
+				}
+				time.Sleep(retry)
+				attempt--
+				continue
 			}
 			if h.deps.Logger != nil {
 				h.deps.Logger.Warn("runloop execution recovery failed", "attempt", attempt+1, "error", err)
