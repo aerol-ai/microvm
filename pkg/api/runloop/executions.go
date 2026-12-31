@@ -851,7 +851,7 @@ func (h *handlers) watchExecution(ctx context.Context, devboxID string, ref exec
 		default:
 			if failures++; failures == 1 || failures%100 == 0 {
 				if h.deps.Logger != nil {
-					h.deps.Logger.Warn("runloop execution watcher: toolbox read failed", "devbox_id", devboxID, "execution_id", ref.id(), "failures", failures, "error", err)
+					h.deps.Logger.Warn("runloop execution watcher: toolbox read failed", "devbox_id", devboxID, "execution_id", ref.id(), "failures", failures, "error", toolboxErrorKind(err))
 				}
 			}
 			if ref.command == "" && pace.errorLifetime > 0 {
@@ -957,7 +957,7 @@ func (h *handlers) finishPlain(ctx context.Context, devboxID string, ref execRef
 			break
 		}
 		if (failures == 0 || failures%100 == 0) && h.deps.Logger != nil {
-			h.deps.Logger.Warn("runloop execution session cleanup failed; retrying", "devbox_id", devboxID, "execution_id", ref.id(), "error", err)
+			h.deps.Logger.Warn("runloop execution session cleanup failed; retrying", "devbox_id", devboxID, "execution_id", ref.id(), "error", toolboxErrorKind(err))
 		}
 		time.Sleep(backoff)
 		backoff = pace.next(backoff)

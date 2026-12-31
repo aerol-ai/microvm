@@ -283,7 +283,7 @@ func (h *handlers) giveUp(ctx context.Context, devboxID string, ref execRef, pac
 	}
 	watchGiveUps.Add(1)
 	if h.deps.Logger != nil {
-		h.deps.Logger.Warn("runloop execution watcher gave up: the devbox's toolbox failed every read", "devbox_id", devboxID, "execution_id", ref.id(), "for", pace.errorLifetime, "last_error", last)
+		h.deps.Logger.Warn("runloop execution watcher gave up: the devbox's toolbox failed every read", "devbox_id", devboxID, "execution_id", ref.id(), "for", pace.errorLifetime, "last_error", toolboxErrorKind(last))
 	}
 	return true
 }

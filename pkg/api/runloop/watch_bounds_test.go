@@ -3,6 +3,7 @@ package runloop
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -36,6 +37,8 @@ func TestWatcherGivesUpOnAToolboxThatNeverAnswers(t *testing.T) {
 	env := newTestEnv(t)
 	shorten(t, &watchMinBackoff, time.Millisecond)
 	shorten(t, &watchMaxBackoff, 2*time.Millisecond)
+	logs := &lockedBuffer{}
+	env.h.deps.Logger = slog.New(slog.NewTextHandler(logs, nil))
 	devbox := env.mustCreate(t, "")
 	ctx := context.Background()
 	giveUps := watchGiveUps.Value()
@@ -66,6 +69,14 @@ func TestWatcherGivesUpOnAToolboxThatNeverAnswers(t *testing.T) {
 	expectStatus(t, rr, http.StatusConflict)
 	if !strings.Contains(rr.Body.String(), "did not answer for 24h0m0s") {
 		t.Fatalf("a retry of the given-up command id got %s; want the reason", rr.Body.String())
+	}
+	// The log names the kind of failure, never the guest's text.
+	text := logs.String()
+	if !strings.Contains(text, `last_error="status 500"`) || !strings.Contains(text, ` error="status 500"`) {
+		t.Fatalf("the watcher's log lines do not name the kind:\n%s", text)
+	}
+	if strings.Contains(text, "toolbox returned") || strings.Contains(text, "injected") {
+		t.Fatalf("the toolbox's error text reached the log:\n%s", text)
 	}
 }
 
@@ -298,6 +309,11 @@ func TestOwnerCapLeavesRoomForOtherOwners(t *testing.T) {
 		env.toolbox.unblock(c)
 	}
 	waitFor(t, "every slot back", func() bool { return env.h.execs.plainWatchers("") == 0 })
+	for _, owner := range []string{"acct-a", "acct-b"} {
+		if n := env.h.execs.ownerWatchers(owner); n != 0 {
+			t.Fatalf("%s still holds %d owner slots after its watchers ended", owner, n)
+		}
+	}
 }
 
 // The caps gate new submissions, never the watcher of a command that may
