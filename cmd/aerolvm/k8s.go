@@ -1926,10 +1926,21 @@ func kubectlRun(ctx context.Context, kubeContext string, stdin []byte, args []st
 	out, err := cmd.Output()
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
-		return nil, fmt.Errorf("kubectl %s: %s", strings.Join(args, " "), strings.TrimSpace(string(ee.Stderr)))
+		return nil, &kubectlError{msg: fmt.Sprintf("kubectl %s: %s", strings.Join(args, " "), strings.TrimSpace(string(ee.Stderr))), stdout: out}
 	}
 	return out, err
 }
+
+// kubectlError is a kubectl run that exited with an error, and what it
+// printed on stdout all the same: kubectl api-resources lists every kind
+// it could read and fails for the API groups it could not
+// (k8sPartialKinds). Its text is the one callers have always read.
+type kubectlError struct {
+	msg    string
+	stdout []byte
+}
+
+func (e *kubectlError) Error() string { return e.msg }
 
 // k8sEnvFor builds the real environment; tests replace it.
 var k8sEnvFor = func(a *app, c *commonFlags, kubeContext string) k8sEnv {

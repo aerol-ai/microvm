@@ -18,8 +18,10 @@ import (
 // instFake is a cluster for k8s install and uninstall. Each kubectl call
 // answers from answers, by its arguments joined by spaces; a list
 // answers in turn and its last answer repeats; an answer that starts
-// with "!" is that error. A call with no answer passes when it writes,
-// finds nothing with --ignore-not-found, and is otherwise not found.
+// with "!" is that error, and "out\x00!error" is that error with out on
+// stdout, as kubectl prints a partial list before it fails. A call with
+// no answer passes when it writes, finds nothing with --ignore-not-found,
+// and is otherwise not found.
 // calls is every call in order, with the manifest it was sent. A
 // Secret's value, sent on stdin, is kept only in secrets.
 type instFake struct {
@@ -121,6 +123,9 @@ func (f *instFake) kubectl(_ context.Context, stdin []byte, args ...string) ([]b
 		f.seen[key]++
 		if n >= len(ans) {
 			n = len(ans) - 1
+		}
+		if out, msg, partial := strings.Cut(ans[n], "\x00!"); partial {
+			return nil, &kubectlError{msg: msg, stdout: []byte(out)}
 		}
 		if a, bad := strings.CutPrefix(ans[n], "!"); bad {
 			return nil, errors.New(a)

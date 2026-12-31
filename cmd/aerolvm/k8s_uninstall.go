@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -46,6 +48,10 @@ type k8sUninstaller struct {
 	certSecrets map[string]map[string]bool
 	// nsKinds are the API's namespaced, listable kinds, read once per run.
 	nsKinds []string
+	// nsUnreadGroups are the API groups kubectl api-resources could not
+	// read (an aggregated API that is down), whose kinds keep every
+	// namespace the install made: their objects could not be listed.
+	nsUnreadGroups []string
 }
 
 func runK8sUninstall(ctx context.Context, a *app, args []string) int {
@@ -385,14 +391,23 @@ func (un *k8sUninstaller) readNSObjects(ctx context.Context, ns string) (objs []
 	if un.nsKinds == nil {
 		raw, err := un.env.kubectl(ctx, "api-resources", "--verbs=list", "--namespaced", "-o", "name")
 		if err != nil {
-			return nil, []string{"the API's kinds (kubectl api-resources: " + oneLine(err.Error()) + ")"}
+			// An aggregated API that is down (a sick metrics-server, say) fails
+			// the command, which still lists every other kind: judge those,
+			// and count only the groups it could not read as unread.
+			kinds, unreadGroups, ok := k8sPartialKinds(err)
+			if !ok {
+				return nil, []string{"the API's kinds (kubectl api-resources: " + oneLine(err.Error()) + ")"}
+			}
+			un.nsKinds, un.nsUnreadGroups = kinds, unreadGroups
+		} else {
+			un.nsKinds = strings.Fields(string(raw))
 		}
-		un.nsKinds = strings.Fields(string(raw))
 	}
 	kinds := un.nsKinds
 	if len(kinds) == 0 {
 		return nil, []string{"the API's kinds (kubectl api-resources listed none)"}
 	}
+	unread = append(unread, un.nsUnreadGroups...)
 	read := func(kinds ...string) ([]k8sNSObject, error) {
 		raw, err := un.env.kubectl(ctx, "-n", ns, "get", strings.Join(kinds, ","), "-o", "json", "--ignore-not-found")
 		if err != nil {
@@ -410,7 +425,7 @@ func (un *k8sUninstaller) readNSObjects(ctx context.Context, ns string) (objs []
 		return list.Items, nil
 	}
 	if objs, err := read(kinds...); err == nil {
-		return objs, nil
+		return objs, unread
 	}
 	for _, k := range kinds {
 		got, err := read(k)
@@ -902,4 +917,44 @@ func (un *k8sUninstaller) refuseForeignCM(ctx context.Context) error {
 		return nil
 	}
 	return fmt.Errorf("%s. Move them, or give --force-cert-manager to delete them with it", msg)
+}
+
+// k8sMetricsGroups serve metrics only: read-only figures about other
+// objects, never an object anyone can put in a namespace. One that is down
+// (a sick metrics-server is common) hides nothing that could keep a
+// namespace, so it is not unread.
+var k8sMetricsGroups = map[string]bool{"metrics.k8s.io": true, "custom.metrics.k8s.io": true, "external.metrics.k8s.io": true}
+
+// k8sDiscoveryFailed starts kubectl's error when some API groups could not
+// be read; the groups follow, each as "group/version: why", comma-separated.
+const k8sDiscoveryFailed = "unable to retrieve the complete list of server APIs:"
+
+// k8sFailedGroup is one "group/version: " in that list.
+var k8sFailedGroup = regexp.MustCompile(`(?:^|[\s,])([a-z0-9][a-z0-9.-]*\.[a-z0-9.-]+)/(v[0-9][a-z0-9]*):`)
+
+// k8sPartialKinds reads a failed kubectl api-resources: the kinds it
+// listed despite the error, and, as unread, the API groups it names as
+// failed (but the metrics groups). ok is false, so the caller keeps every
+// namespace as before, when the error is not that one, names no group, or
+// came with no kinds listed.
+func k8sPartialKinds(err error) (kinds, unread []string, ok bool) {
+	var kerr *kubectlError
+	if !errors.As(err, &kerr) {
+		return nil, nil, false
+	}
+	_, list, found := strings.Cut(kerr.msg, k8sDiscoveryFailed)
+	if !found {
+		return nil, nil, false
+	}
+	groups := k8sFailedGroup.FindAllStringSubmatch(list, -1)
+	kinds = strings.Fields(string(kerr.stdout))
+	if len(groups) == 0 || len(kinds) == 0 {
+		return nil, nil, false
+	}
+	for _, g := range groups {
+		if !k8sMetricsGroups[g[1]] {
+			unread = append(unread, "the kinds of API group "+g[1]+"/"+g[2]+" (kubectl api-resources could not read it)")
+		}
+	}
+	return kinds, unread, true
 }
