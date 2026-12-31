@@ -17,8 +17,8 @@ import (
 // aerolvm k8s uninstall --managed: takes off what k8s install put on,
 // and only that. cert-manager, approver-policy and zone labels go only
 // where the install's record (k8sMarker) says it made them; one that was
-// there before stays. It ends by looking for anything named aerol* in
-// the cluster's API and on every node.
+// there before stays. It ends by looking for anything it made that is
+// still in the cluster's API, and anything named aerol* on every node.
 
 const k8sCheckNS = "aerolvm-uninstall-check"
 
@@ -122,7 +122,7 @@ func runK8sUninstall(ctx context.Context, a *app, args []string) int {
 		a.note("aerolvm: still there after the uninstall:\n  - %s", strings.Join(left, "\n  - "))
 		return exitError
 	}
-	fmt.Fprintln(a.stdout, "nothing named aerol* left")
+	fmt.Fprintln(a.stdout, "nothing the install made is left")
 	return exitOK
 }
 
@@ -133,7 +133,7 @@ func newK8sUninstaller(env k8sEnv, u *k8sUninstallOptions, say func(string, ...a
 	return &k8sUninstaller{k8sInstaller: k8sInstaller{env: env, o: o, say: say, plan: plan}, u: u}
 }
 
-// uninstall removes the cell, then returns what is still named aerol*.
+// uninstall removes the cell, then returns what of it is still there.
 func (un *k8sUninstaller) uninstall(ctx context.Context) ([]string, error) {
 	u := un.u
 	var err error
@@ -854,17 +854,53 @@ func k8sNodeLeftovers(raw string) []string {
 	return left
 }
 
-// leftInAPI is every object whose name has aerol in it, among the kinds
-// AerolVM and this install make.
+// k8sOwnPrefix starts every name the install and the chart give their
+// fixed objects: the namespaces, the install's Secrets and ring pod, the
+// CAs and approval policies, the checks, the install record. Objects
+// named after the release carry the chart's labels instead.
+const k8sOwnPrefix = "aerolvm"
+
+// k8sLeftColumns prints, for each object, what leftInAPI judges it by:
+// its kind, namespace and name, the chart's two labels, the operator's
+// cell label, and helm's two release annotations. A label or annotation
+// an object lacks prints as nothing.
+const k8sLeftColumns = `jsonpath={range .items[*]}{.kind}{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}` +
+	`{"\t"}{.metadata.labels.app\.kubernetes\.io/name}{"\t"}{.metadata.labels.app\.kubernetes\.io/instance}` +
+	`{"\t"}{.metadata.labels.aerolvm\.io/cluster}` +
+	`{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}{"\n"}{end}`
+
+// k8sLeftObject is one line of k8sLeftColumns.
+type k8sLeftObject struct {
+	kind, ns, name             string
+	appName, instance, cell    string
+	helmRelease, helmReleaseNS string
+}
+
+func k8sParseLeft(line string) (k8sLeftObject, bool) {
+	f := strings.Split(strings.TrimRight(line, "\r"), "\t")
+	if len(f) != 8 || f[0] == "" || f[2] == "" {
+		return k8sLeftObject{}, false
+	}
+	return k8sLeftObject{kind: f[0], ns: f[1], name: f[2], appName: f[3], instance: f[4], cell: f[5], helmRelease: f[6], helmReleaseNS: f[7]}, true
+}
+
+// leftInAPI is what is left in the API of what this install made, among
+// the kinds AerolVM and this install make. Only what the install makes
+// counts: a name with its prefix (aerolvm), a CRD of its API groups, the
+// chart's labels for this release, the operator's label for this cell,
+// helm's annotations or records for this release, and the namespaces its
+// record says it made. Another team's objects whose names merely have
+// "aerol" in them are not this install's, and are never reported. Nor is
+// a namespace the record says the install found: it stays on purpose.
 func (un *k8sUninstaller) leftInAPI(ctx context.Context) ([]string, error) {
 	var left []string
 	queries := [][]string{
-		{"get", "namespaces,crds," + k8sChartClusterKinds + ",storageclasses,runtimeclasses", "-o", "name"},
-		{"get", "configmaps,secrets,serviceaccounts,roles,rolebindings,services,deployments,daemonsets,statefulsets,jobs,pods", "-A", "-o", "custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name", "--no-headers"},
+		{"get", "namespaces,crds," + k8sChartClusterKinds + ",storageclasses,runtimeclasses", "-o", k8sLeftColumns},
+		{"get", "configmaps,secrets,serviceaccounts,roles,rolebindings,services,deployments,daemonsets,statefulsets,jobs,pods", "-A", "-o", k8sLeftColumns},
 	}
 	for _, crd := range []string{"clusterissuers.cert-manager.io", "issuers.cert-manager.io", "certificates.cert-manager.io", "certificaterequestpolicies.policy.cert-manager.io"} {
 		if k8sHasCRD(ctx, un.env, crd) {
-			queries = append(queries, []string{"get", crd, "-A", "-o", "custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name", "--no-headers"})
+			queries = append(queries, []string{"get", crd, "-A", "-o", k8sLeftColumns})
 		}
 	}
 	for _, q := range queries {
@@ -873,12 +909,65 @@ func (un *k8sUninstaller) leftInAPI(ctx context.Context) ([]string, error) {
 			return nil, fmt.Errorf("listing what is left: %w", err)
 		}
 		for _, line := range strings.Split(string(raw), "\n") {
-			if f := strings.Fields(line); len(f) > 0 && strings.Contains(strings.ToLower(line), "aerol") {
-				left = append(left, strings.Join(f, " "))
+			o, ok := k8sParseLeft(line)
+			if !ok || !un.ownLeftover(o) {
+				continue
+			}
+			if o.ns == "" {
+				left = append(left, o.kind+" "+o.name)
+			} else {
+				left = append(left, o.kind+" "+o.ns+" "+o.name)
 			}
 		}
 	}
 	return left, nil
+}
+
+// ownLeftover reports whether the install made o, or the chart or the
+// operator did for this release and cell.
+func (un *k8sUninstaller) ownLeftover(o k8sLeftObject) bool {
+	u := un.u
+	if o.kind == "Namespace" {
+		// A namespace the install found stays on purpose; one it made is
+		// left if it is still here, whatever its name. With no record,
+		// the name decides, as for any other object.
+		switch state, ok := un.recordedNamespace(o.name); {
+		case ok && state == "found":
+			return false
+		case ok && state != "":
+			return true
+		}
+	}
+	switch {
+	case strings.HasPrefix(o.name, k8sOwnPrefix):
+		return true
+	case o.kind == "CustomResourceDefinition" && (strings.HasSuffix(o.name, ".aerolvm.io")):
+		return true
+	case o.appName == "aerolvm" && o.instance == u.release:
+		return true
+	case o.cell != "" && o.cell == u.cluster:
+		return true
+	case o.helmRelease == u.release && o.helmReleaseNS == u.namespace:
+		return true
+	case o.kind == "Secret" && o.ns == u.namespace && strings.HasPrefix(o.name, "sh.helm.release.v1."+u.release+".v"):
+		return true
+	}
+	return false
+}
+
+// recordedNamespace is what the install record says of namespace ns, when
+// ns is one the install puts the cell in: "found" (it was there), what
+// the install did when it made it, or "" with no record. ok is false for
+// any other namespace.
+func (un *k8sUninstaller) recordedNamespace(ns string) (state string, ok bool) {
+	u := un.u
+	switch ns {
+	case u.namespace:
+		return un.mark.data["namespace-made"], true
+	case u.workerNamespace:
+		return un.mark.data["worker-namespace-made"], true
+	}
+	return "", false
 }
 
 // refuseForeignCM stops the uninstall, before it deletes anything, when
