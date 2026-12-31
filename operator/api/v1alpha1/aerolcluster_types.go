@@ -880,7 +880,7 @@ type BackupRecipient struct {
 	// age1... X25519), or the operator's AWS KMS key by its ARN
 	// (awskms:arn:aws:kms:<region>:<account>:key/<key id>). A public key
 	// only: never a secret.
-	// +kubebuilder:validation:Pattern=`^(age1[02-9ac-hj-np-z]{50,4000}|age1pq1[02-9ac-hj-np-z]{50,4000}|awskms:arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+)$`
+	// +kubebuilder:validation:Pattern=`^(age1[02-9ac-hj-np-z]{50,}|age1pq1[02-9ac-hj-np-z]{50,}|awskms:arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+)$`
 	// +kubebuilder:validation:MaxLength=4096
 	Key string `json:"key"`
 }
