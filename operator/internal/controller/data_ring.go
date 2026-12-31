@@ -3,8 +3,10 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math"
@@ -52,6 +54,13 @@ const (
 	VaultTokenKey = "token"
 	// nodeVaultTokenKey is the token's key in <cell>-node-data-ring.
 	nodeVaultTokenKey = "vault-token"
+	// VaultCAKey is the key of dataRing.vaultCASecret: the CA bundle
+	// (PEM) sandboxd trusts the Vault server by.
+	VaultCAKey = "ca.crt"
+	// nodeVaultCAKey is the CA bundle's key in <cell>-node-data-ring.
+	nodeVaultCAKey = "vault-ca.crt"
+	// vaultCAFile is where setup copies it (SB_SECRET_VAULT_CACERT).
+	vaultCAFile = "/etc/sandboxd/vault-ca.crt"
 	// vaultTokenFile and labRingFile are where setup copies the token and
 	// a lab's plain ring, owner-only, next to dataRingFile.
 	vaultTokenFile = "/etc/sandboxd/vault.token"
@@ -126,6 +135,14 @@ func checkDataRingProvider(d *v1.DataRingSpec) string {
 			return "orchestrator.remote.dataRing.vaultTokenSecret is for provider vault only"
 		}
 	}
+	if s := d.VaultCASecret; s != nil {
+		if s.Name == "" {
+			return "orchestrator.remote.dataRing.vaultCASecret.name is empty"
+		}
+		if dataRingProvider(d) != providerVault {
+			return "orchestrator.remote.dataRing.vaultCASecret is for provider vault only"
+		}
+	}
 	return ""
 }
 
@@ -197,6 +214,17 @@ func (r *ClusterReconciler) readDataRing(ctx context.Context, c *v1.AerolCluster
 		}
 		ring[nodeVaultTokenKey] = tok[VaultTokenKey]
 	}
+	if s := d.VaultCASecret; s != nil {
+		ca, err := get(s.Name)
+		if err != nil {
+			return dataRingSource{}, err
+		}
+		bundle, why := vaultCABundle(ca[VaultCAKey])
+		if why != "" {
+			return dataRingSource{}, refuseRing("NoDataRing", "secret %s's %q %s: put only the CA bundle the gateways and workers trust the Vault server by there", s.Name, VaultCAKey, why)
+		}
+		ring[nodeVaultCAKey] = bundle
+	}
 	return dataRingSource{
 		id:              ringStatus(ringWrapped, id),
 		ring:            ring,
@@ -238,6 +266,34 @@ func (r *ClusterReconciler) readLabRing(ctx context.Context, c *v1.AerolCluster)
 	}, nil
 }
 
+// vaultCABundle is raw's CA certificates, written out again, or why raw
+// is refused: at least one certificate, and nothing but certificates. A
+// key put in the Secret by mistake would otherwise reach every gateway
+// and worker, and text pem.Decode skips (a broken block too) is left
+// out. A CA file sandboxd would refuse (pkg/secrets vaultHTTPClient) is
+// refused here, where the cell's status can say so. aerolvm k8s install
+// --vault-ca-file checks the same.
+func vaultCABundle(raw []byte) ([]byte, string) {
+	var out []byte
+	for rest := raw; ; {
+		var b *pem.Block
+		if b, rest = pem.Decode(rest); b == nil {
+			break
+		}
+		if b.Type != "CERTIFICATE" {
+			return nil, "holds a " + b.Type + ", not only certificates"
+		}
+		if _, err := x509.ParseCertificate(b.Bytes); err != nil {
+			return nil, fmt.Sprintf("holds a certificate that does not parse (%v)", err)
+		}
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b.Bytes})...)
+	}
+	if len(out) == 0 {
+		return nil, "holds no PEM certificate"
+	}
+	return out, ""
+}
+
 // keyStoreSettings is keyStoreSecret's content the nodes get, or why it
 // is refused. Settings only: whatever is here lands in the nodes'
 // environment and in sandboxd.env, so a credential is refused, not
@@ -275,6 +331,8 @@ func refusedSetting(d *v1.DataRingSpec, k string) string {
 		return "pkcs11 is not supported by the operator yet"
 	case k == "SB_SECRET_VAULT_TOKEN_FILE" && d.VaultTokenSecret != nil:
 		return "the operator sets it for dataRing.vaultTokenSecret; set one or the other"
+	case k == "SB_SECRET_VAULT_CACERT" && d.VaultCASecret != nil:
+		return "the operator sets it for dataRing.vaultCASecret; set one or the other"
 	case strings.HasPrefix(k, "SB_SECRET_") || strings.HasPrefix(k, "AWS_"):
 		return ""
 	}

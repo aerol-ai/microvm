@@ -237,6 +237,8 @@ A remote cell made before role pins joins its nodes with tokens. After you upgra
 
 When Aerol runs the orchestrator, Aerol's console gives you a one-time **enrollment token**, not a credential. The operator trades the token for the credential. On the way, your root signs the orchestrator's sub-CA, and the operator pins it. So you do not need the orchestrator's hash before you install.
 
+`aerolvm k8s install --managed` sets all of this up for you, on any Kubernetes: see [Managed cell on your own Kubernetes](/kubernetes/managed-cell/). This section says what it sets up.
+
 ```yaml title="aerolvm-cluster.yaml"
 cluster:
   externalCA:

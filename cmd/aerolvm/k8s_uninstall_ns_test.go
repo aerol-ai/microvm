@@ -1,0 +1,195 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+// unKinds is what the fake API lists as its namespaced, listable kinds:
+// core and apps kinds, RBAC, networking, cert-manager, a monitoring CR,
+// and events (whose objects are not judged).
+var unKinds = []string{"configmaps", "events", "pods", "secrets", "serviceaccounts", "services", "deployments.apps", "replicasets.apps",
+	"leases.coordination.k8s.io", "roles.rbac.authorization.k8s.io", "ingresses.networking.k8s.io",
+	"certificates.cert-manager.io", "servicemonitors.monitoring.coreos.com"}
+
+const unAPIResources = "api-resources --verbs=list --namespaced -o name"
+
+// unNSList is the one read of every kind in ns; unNSKind one kind's.
+func unNSList(ns string, kinds ...string) string {
+	if len(kinds) == 0 {
+		kinds = unKinds
+	}
+	return "-n " + ns + " get " + strings.Join(kinds, ",") + " -o json --ignore-not-found"
+}
+
+func unNSKind(ns, kind string) string {
+	return "-n " + ns + " get " + kind + " -o json --ignore-not-found"
+}
+
+// unWorkersOurs is what the worker namespace holds after the cell went:
+// this cell's and this release's objects, and what Kubernetes puts in
+// every namespace.
+const unWorkersOurs = `{"items":[
+ {"kind":"ConfigMap","metadata":{"name":"kube-root-ca.crt"}},
+ {"kind":"ServiceAccount","metadata":{"name":"default"}},
+ {"kind":"Secret","type":"kubernetes.io/service-account-token","metadata":{"name":"default-token-x","annotations":{"kubernetes.io/service-account.name":"default"}}},
+ {"kind":"Pod","metadata":{"name":"worker-general-0","labels":{"aerolvm.io/cluster":"aerolvm","app.kubernetes.io/managed-by":"aerolvm-operator"}}},
+ {"kind":"Deployment","metadata":{"name":"aerolvm-thing","labels":{"app.kubernetes.io/instance":"aerolvm"}}},
+ {"kind":"ReplicaSet","metadata":{"name":"aerolvm-thing-1","ownerReferences":[{"kind":"Deployment","name":"aerolvm-thing"}]}},
+ {"kind":"Pod","metadata":{"name":"aerolvm-thing-1-x","ownerReferences":[{"kind":"ReplicaSet","name":"aerolvm-thing-1"}]}},
+ {"kind":"Pod","metadata":{"name":"aerolvm-thing-1-y","ownerReferences":[{"kind":"ReplicaSet","name":"aerolvm-thing-1"}]}},
+ {"kind":"Secret","metadata":{"name":"node-identity","ownerReferences":[{"kind":"AerolCluster","name":"aerolvm"}]}},
+ {"kind":"Certificate","metadata":{"name":"aerolvm-node","labels":{"aerolvm.io/cluster":"aerolvm"}},"spec":{"secretName":"aerolvm-node-tls"}},
+ {"kind":"Secret","metadata":{"name":"aerolvm-node-tls","annotations":{"cert-manager.io/certificate-name":"aerolvm-node"}}},
+ {"kind":"Event","metadata":{"name":"shop-web.1789"}},
+ {"kind":"ConfigMap","metadata":{"name":"cm","annotations":{"meta.helm.sh/release-name":"aerolvm","meta.helm.sh/release-namespace":"aerolvm-system"}}}]}`
+
+// unSystemOurs is the release's namespace after the cell went: the
+// install's Secrets and ring pod, the operator's leader Lease, helm's
+// record of this release, and the Secret of a chart Certificate helm
+// already took.
+const unSystemOurs = `{"items":[
+ {"kind":"Secret","metadata":{"name":"aerolvm-enrollment-token"}},
+ {"kind":"Pod","metadata":{"name":"aerolvm-ring-wrap","labels":{"app.kubernetes.io/name":"aerolvm-ring-wrap"}}},
+ {"kind":"Lease","metadata":{"name":"aerolvm-operator.aerolvm.io"}},
+ {"kind":"Secret","type":"helm.sh/release.v1","metadata":{"name":"sh.helm.release.v1.aerolvm.v3","labels":{"owner":"helm","name":"aerolvm"}}},
+ {"kind":"Secret","metadata":{"name":"aerolvm-edge-tls","annotations":{"cert-manager.io/certificate-name":"aerolvm-edge"}}}]}`
+
+// with is list with more items.
+func with(list string, items ...string) string {
+	return strings.TrimSuffix(list, "]}") + ",\n " + strings.Join(items, ",\n ") + "]}"
+}
+
+// A namespace the install made is deleted only when nothing in it is
+// someone else's, read in every namespaced kind the API lists. Another
+// release's or another cell's objects keep it, and so does a kind that
+// could not be read; a note says which. AerolVM's own objects in a kept
+// namespace still go.
+func TestK8sUninstallKeepsANamespaceWithOthers(t *testing.T) {
+	instPinStubs(t)
+	for _, tc := range []struct {
+		name     string
+		workers  string
+		set      map[string]string
+		dry      bool
+		want     string // in the error
+		deleted  bool
+		notes    string
+		plan     string
+		noSystem bool // the release's namespace is kept too
+	}{
+		{name: "only this release's and this cell's", workers: unWorkersOurs, deleted: true},
+		{name: "nothing in it", workers: "", deleted: true},
+		{name: "another release's Deployment", workers: with(unWorkersOurs,
+			`{"kind":"Deployment","metadata":{"name":"web","labels":{"app.kubernetes.io/instance":"shop"}}}`,
+			`{"kind":"ReplicaSet","metadata":{"name":"web-1","ownerReferences":[{"kind":"Deployment","name":"web"}]}}`),
+			notes: "it now holds objects that are not this release's (Deployment web, ReplicaSet web-1)"},
+		// (a) kinds beyond pods and workloads.
+		{name: "a Role, an Ingress and a ServiceMonitor", workers: with(unWorkersOurs,
+			`{"kind":"Role","metadata":{"name":"shop-reader"}}`, `{"kind":"Ingress","metadata":{"name":"shop"}}`,
+			`{"kind":"ServiceMonitor","metadata":{"name":"shop"}}`),
+			notes: "(Ingress shop, Role shop-reader, ServiceMonitor shop)"},
+		// (b) another cell's operator objects.
+		{name: "another cell's objects", workers: with(unWorkersOurs,
+			`{"kind":"Pod","metadata":{"name":"cell-b-worker","labels":{"aerolvm.io/cluster":"cell-b","app.kubernetes.io/managed-by":"aerolvm-operator"}}}`,
+			`{"kind":"ConfigMap","metadata":{"name":"cell-b-thing","labels":{"app.kubernetes.io/managed-by":"aerolvm-operator"}}}`,
+			`{"kind":"Secret","metadata":{"name":"cell-b-identity","ownerReferences":[{"kind":"AerolCluster","name":"cell-b"}]}}`),
+			notes: "(ConfigMap cell-b-thing, Pod cell-b-worker, Secret cell-b-identity)"},
+		// (c) a cert-manager Secret of no Certificate of this release.
+		{name: "a TLS Secret of someone else's Certificate", workers: with(unWorkersOurs,
+			`{"kind":"Secret","metadata":{"name":"aerolvm-shop-tls","annotations":{"cert-manager.io/certificate-name":"aerolvm-shop"}}}`,
+			`{"kind":"Certificate","metadata":{"name":"shop","labels":{"app.kubernetes.io/instance":"shop"}},"spec":{"secretName":"shop-tls"}}`,
+			`{"kind":"Secret","metadata":{"name":"shop-tls","annotations":{"cert-manager.io/certificate-name":"shop"}}}`),
+			notes: "(Certificate shop, Secret aerolvm-shop-tls, Secret shop-tls)"},
+		// (d) helm's record of another release, in the release's namespace.
+		{name: "helm's record of another release", workers: unWorkersOurs, set: map[string]string{
+			unNSList("aerolvm-system"): with(unSystemOurs,
+				`{"kind":"Secret","type":"helm.sh/release.v1","metadata":{"name":"sh.helm.release.v1.shop.v1","labels":{"owner":"helm","name":"shop"}}}`,
+				`{"kind":"Secret","type":"helm.sh/release.v1","metadata":{"name":"sh.helm.release.v1.aerolvm-2.v1","labels":{"owner":"helm","name":"aerolvm"}}}`)},
+			deleted: true, noSystem: true},
+		// A kind that cannot be read keeps the namespace: never taken as empty.
+		{name: "a kind whose list fails", workers: unWorkersOurs, set: map[string]string{
+			unNSList("aerolvm-workers"): "!the server is currently unable to handle the request",
+			unNSKind("aerolvm-workers", "servicemonitors.monitoring.coreos.com"): "!the server could not find the requested resource",
+		}, notes: "these kinds in it could not be read (servicemonitors.monitoring.coreos.com (the server could not find the requested resource))"},
+		{name: "the API's kinds cannot be read", workers: unWorkersOurs, set: map[string]string{unAPIResources: "!error: unable to retrieve the complete list of server APIs: metrics.k8s.io/v1beta1"},
+			notes: "these kinds in it could not be read (the API's kinds (kubectl api-resources: error: unable to retrieve the complete list of server APIs: metrics.k8s.io/v1beta1))", noSystem: true},
+		{name: "the API lists no kinds", workers: unWorkersOurs, set: map[string]string{unAPIResources: ""},
+			notes: "kubectl api-resources listed none", noSystem: true},
+		{name: "a list that is not JSON", workers: "{", set: map[string]string{unNSKind("aerolvm-workers", "pods"): "{"},
+			notes: "pods ("},
+		{name: "someone else's, dry run", workers: with(unWorkersOurs, `{"kind":"Role","metadata":{"name":"shop-reader"}}`), dry: true,
+			plan: "would keep namespace aerolvm-workers: the install made it, but it now holds objects that are not this release's (Role shop-reader)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := unCell(t, unOwned)
+			f.set(unNSList("aerolvm-workers"), tc.workers)
+			f.set(unNSList("aerolvm-system"), unSystemOurs)
+			// The release's Certificate helm takes: its Secret stays, and is
+			// this release's.
+			f.set("get crd certificates.cert-manager.io --ignore-not-found -o name", "customresourcedefinition.apiextensions.k8s.io/certificates.cert-manager.io")
+			f.set("-n aerolvm-system get certificates.cert-manager.io -o json --ignore-not-found",
+				`{"items":[{"kind":"Certificate","metadata":{"name":"aerolvm-edge","labels":{"app.kubernetes.io/instance":"aerolvm"}},"spec":{"secretName":"aerolvm-edge-tls"}}]}`)
+			for k, v := range tc.set {
+				f.set(k, v)
+			}
+			u := unOptions(f)
+			u.dryRun = tc.dry
+			_, un, plan, _, err := unRun(t, f, u)
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatal(err)
+			case tc.want != "":
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("err %v, want %q", err, tc.want)
+				}
+				return
+			}
+			rec := f.record()
+			if got := strings.Contains(rec, "kubectl delete namespace aerolvm-workers"); got != tc.deleted && !tc.dry {
+				t.Errorf("namespace aerolvm-workers deleted: %v, want %v", got, tc.deleted)
+			}
+			notes := strings.Join(un.notes, "\n")
+			if tc.notes != "" {
+				if !strings.Contains(notes, tc.notes) {
+					t.Errorf("notes %q, want %q", notes, tc.notes)
+				}
+				if !strings.Contains(rec, "-n aerolvm-workers delete pods,services,secrets,configmaps") {
+					t.Error("AerolVM's own objects in the kept namespace were not deleted")
+				}
+			}
+			if tc.plan != "" && (!strings.Contains(plan, tc.plan) || strings.Contains(plan, "would run: kubectl delete namespace aerolvm-workers")) {
+				t.Errorf("plan:\n%s", plan)
+			}
+			if got := strings.Contains(rec, "kubectl delete namespace aerolvm-system"); !tc.dry && got == tc.noSystem {
+				t.Errorf("namespace aerolvm-system deleted: %v, want %v\n%s", got, !tc.noSystem, notes)
+			}
+		})
+	}
+	// The node-setup namespace: its own DaemonSet is AerolVM's; another
+	// DaemonSet keeps the namespace, and only the install's DaemonSet goes.
+	f := unCell(t, unOwned)
+	f.set(unNSList(k8sNodeSetupNS), `{"items":[{"kind":"DaemonSet","metadata":{"name":"aerolvm-node-setup"}},{"kind":"DaemonSet","metadata":{"name":"tuned"}}]}`)
+	_, un, _, _, err := unRun(t, f, unOptions(f))
+	rec := f.record()
+	if err != nil || strings.Contains(rec, "kubectl delete namespace aerolvm-node-setup") || !strings.Contains(rec, "-n aerolvm-node-setup delete daemonset aerolvm-node-setup") ||
+		!strings.Contains(strings.Join(un.notes, "\n"), "(DaemonSet tuned)") {
+		t.Fatalf("%v %v", err, un.notes)
+	}
+	// A kept namespace's own objects go by this cell's label, never by
+	// the operator's alone (another cell's), and the Secrets of this
+	// release's Certificates go by name.
+	f = unCell(t, unFound)
+	f.set("get crd certificates.cert-manager.io --ignore-not-found -o name", "customresourcedefinition.apiextensions.k8s.io/certificates.cert-manager.io")
+	f.set("-n aerolvm-system get certificates.cert-manager.io -o json --ignore-not-found",
+		`{"items":[{"kind":"Certificate","metadata":{"name":"aerolvm-edge","labels":{"app.kubernetes.io/instance":"aerolvm"}},"spec":{"secretName":"aerolvm-edge-tls"}},
+		{"kind":"Certificate","metadata":{"name":"shop","labels":{"app.kubernetes.io/instance":"shop"}},"spec":{"secretName":"shop-tls"}}]}`)
+	if _, _, _, _, err := unRun(t, f, unOptions(f)); err != nil {
+		t.Fatal(err)
+	}
+	rec = f.record()
+	if !strings.Contains(rec, "-l aerolvm.io/cluster=aerolvm") || strings.Contains(rec, "-l app.kubernetes.io/managed-by=aerolvm-operator") ||
+		!strings.Contains(rec, "-n aerolvm-system delete secret aerolvm-data-plane-ca-chain aerolvm-data-ring aerolvm-edge-tls") || strings.Contains(rec, "shop-tls") {
+		t.Fatalf("calls:\n%s", rec)
+	}
+}

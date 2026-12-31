@@ -236,6 +236,12 @@ func eksStackValuesFiles(t *testing.T) map[string]string {
 	for _, m := range regexp.MustCompile(`(?s)cat > /tmp/(values[a-z-]*\.yaml) <<EOF\n(.*?\n)EOF\n`).FindAllStringSubmatch(script, -1) {
 		files[m[1]] = vars.Replace(m[2])
 	}
+	// Managed mode's remote-cell values and the issuer guard's come from
+	// aerolvm k8s install, which the stack runs: the files its test pins
+	// for the stack's inputs (TestK8sInstallEKSShapedFiles).
+	for _, name := range []string{"values-managed.yaml", "values-approver-policy.yaml"} {
+		files[name] = eksInstallFile(t, name)
+	}
 	return files
 }
 
@@ -323,4 +329,15 @@ func TestChartNitroParkedPool(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "nitroParkedPool cannot work with nitroMode: confidential") {
 		t.Fatalf("a confidential pool with a parked pool: err = %v", err)
 	}
+}
+
+// eksInstallFile is a file aerolvm k8s install writes for the EKS stack's
+// managed mode, as cmd/aerolvm's TestK8sInstallEKSShapedFiles pins it.
+func eksInstallFile(t *testing.T, name string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "cmd", "aerolvm", "testdata", "k8s_install", "eks", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }

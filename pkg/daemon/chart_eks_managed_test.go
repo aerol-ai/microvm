@@ -18,7 +18,7 @@ import (
 
 // The one-click EKS stack's managed mode (packaging/eks/aerolvm-eks.yaml:
 // its installer's /tmp/values.yaml, then /tmp/values-raft-log.yaml, then
-// /tmp/values-managed.yaml) renders a remote cell the chart accepts: the
+// the values aerolvm k8s install --managed writes, last) renders a remote cell the chart accepts: the
 // enrollment token's Secret, the trial CAs, the data ring, and the IRSA
 // role on exactly the accounts DataRingRole trusts. The release is
 // aerolvm in aerolvm-system, as the installer installs it, so the
@@ -124,17 +124,17 @@ func eksManagedRender(t *testing.T) []map[string]any {
 // eksEdgeDomain is the Domain the edge's tests give the stack.
 const eksEdgeDomain = "cell-1.edge.example"
 
-// eksEdgeFiles is the installer's values files with /tmp/values-edge.yaml
-// filled in as the installer does it (yaml_str quotes each value: JSON).
+// eksEdgeFiles is the installer's values files with the edge: its own
+// /tmp/values-edge.yaml (the AWS load balancer's settings), and the
+// install's values for --domain (the edge's name and a LoadBalancer).
 func eksEdgeFiles(t *testing.T) map[string]string {
 	t.Helper()
 	files := eksStackValuesFiles(t)
-	body, ok := files["values-edge.yaml"]
-	if !ok {
+	if _, ok := files["values-edge.yaml"]; !ok {
 		t.Fatal("the stack's installer writes no /tmp/values-edge.yaml")
 	}
-	files["values-edge.yaml"] = strings.NewReplacer(`${q_domain}`, `"`+eksEdgeDomain+`"`,
-		`${q_acme}`, `"https://acme.edge.example"`).Replace(body)
+	files["values-managed.yaml"] = eksInstallFile(t, "values-managed-edge.yaml")
+	files["values-approver-policy.yaml"] = eksInstallFile(t, "values-approver-policy-edge.yaml")
 	if strings.Contains(files["values-edge.yaml"], "${") {
 		t.Fatalf("values-edge.yaml has a variable this test does not fill in:\n%s", files["values-edge.yaml"])
 	}
@@ -142,14 +142,14 @@ func eksEdgeFiles(t *testing.T) map[string]string {
 }
 
 // The same with the edge (Domain and AcmeDnsHost from the launch link):
-// the installer's /tmp/values-edge.yaml, given to helm last, renders a
+// the installer's /tmp/values-edge.yaml, then the install's values, renders a
 // remote cell whose gateways sit behind an internet-facing Network Load
 // Balancer that keeps the clients' addresses, with the edge's certificate
 // through acme-dns. The edge makes no sandbox token issuer: one at
 // https://<Domain> would be trusted through a certificate for a name in
 // Aerol's zone.
 func TestChartEKSStackEdgeValues(t *testing.T) {
-	docs := eksStackRender(t, eksEdgeFiles(t), "values.yaml", "values-raft-log.yaml", "values-managed.yaml", "values-edge.yaml")
+	docs := eksStackRender(t, eksEdgeFiles(t), "values.yaml", "values-raft-log.yaml", "values-edge.yaml", "values-managed.yaml")
 	var spec map[string]any
 	issuers := map[string]bool{}
 	for _, doc := range docs {
@@ -272,8 +272,8 @@ func yamlStream(t *testing.T, s string) []map[string]any {
 }
 
 // A managed stack turns cert-manager's own approval off, so a request is
-// signed only when one of the installer's CertificateRequestPolicies
-// (approval_policies, and edge_approval_policy with a Domain) lets it
+// signed only when one of the install's CertificateRequestPolicies
+// (k8sApprovalPolicies, and k8sEdgeApprovalPolicy with a Domain) lets it
 // through, cert-manager may use that policy, and approver-policy may
 // approve for the request's issuer (approveSignerNames). Each certificate
 // the chart makes must pass all three, or it waits unsigned: the
@@ -281,20 +281,6 @@ func yamlStream(t *testing.T, s string) []map[string]any {
 // https://<Domain>. The chart itself grants no one the right to use a
 // policy: who may is the installer's to say.
 func TestChartEKSStackApprovalPoliciesFitTheChart(t *testing.T) {
-	script := eksInstallerScript(t)
-	heredoc := func(start string) string {
-		t.Helper()
-		i := strings.Index(script, start)
-		if i < 0 {
-			t.Fatalf("the installer has no %q", start)
-		}
-		body := script[i+len(start):]
-		end := strings.Index(body, "\nEOF\n")
-		if end < 0 {
-			t.Fatalf("the here-document after %q has no EOF line", start)
-		}
-		return body[:end+1]
-	}
 	for _, tc := range []struct {
 		name string
 		edge bool
@@ -303,23 +289,21 @@ func TestChartEKSStackApprovalPoliciesFitTheChart(t *testing.T) {
 		{name: "a managed stack with the edge", edge: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			eksApprovalFits(t, tc.edge, heredoc)
+			eksApprovalFits(t, tc.edge)
 		})
 	}
 }
 
-func eksApprovalFits(t *testing.T, edge bool, heredoc func(string) string) {
+func eksApprovalFits(t *testing.T, edge bool) {
 	files := eksStackValuesFiles(t)
 	names := []string{"values.yaml", "values-raft-log.yaml", "values-managed.yaml"}
-	installed := heredoc("approval_policies() {\n  cat <<'EOF'\n")
-	signerValues := files["values-approver-policy.yaml"]
+	installed := eksInstallFile(t, "approval-policies.yaml")
 	if edge {
 		files = eksEdgeFiles(t)
-		names = append(names, "values-edge.yaml")
-		installed += strings.ReplaceAll(heredoc("edge_approval_policy() {\n  [ -n \"${DOMAIN:-}\" ] || return 0\n  cat <<EOF\n"),
-			"${DOMAIN}", eksEdgeDomain)
-		signerValues += heredoc("cat >> /tmp/values-approver-policy.yaml <<'EOF'\n")
+		names = []string{"values.yaml", "values-raft-log.yaml", "values-edge.yaml", "values-managed.yaml"}
+		installed = eksInstallFile(t, "approval-policies-edge.yaml")
 	}
+	signerValues := files["values-approver-policy.yaml"]
 	var policies, rbac []map[string]any
 	for _, d := range yamlStream(t, installed) {
 		switch d["kind"] {

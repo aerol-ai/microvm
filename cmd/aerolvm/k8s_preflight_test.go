@@ -89,6 +89,7 @@ metadata:
   name: cell-b
 spec:
   servers: {count: 0}
+  zones: [zone-a]
   orchestrator:
     remote:
       apiURL: https://api.a.example
@@ -173,8 +174,13 @@ func pfGood() preflightKube {
 			{"metadata":{"name":"nodes-use"},"roleRef":{"kind":"ClusterRole","name":"nodes-use"},"subjects":[{"kind":"ServiceAccount","name":"cert-manager","namespace":"cert-manager"}]},
 			{"metadata":{"name":"admins"},"roleRef":{"kind":"ClusterRole","name":"cluster-admin"},"subjects":[{"kind":"Group","name":"system:masters"}]}]}`,
 		"get rolebindings -A -o json": `{"items":[]}`,
+		"get nodes -o json":           pfNodes,
 	}
 }
+
+// pfNodes is one node in pfRemote's zone.
+const pfNodes = `{"items":[{"metadata":{"name":"node-a","labels":{"topology.kubernetes.io/zone":"zone-a"}},
+	"status":{"capacity":{"cpu":"8","memory":"32Gi"},"allocatable":{"memory":"31Gi"}}}]}`
 
 // pfPinDataPlane puts the CAs' keys on security.externalCA.rolePins.dataPlane.
 func pfPinDataPlane(f *pfFixture, cas ...*pfKeyedCA) {
@@ -425,7 +431,7 @@ func TestK8sPreflightRemoteCellPasses(t *testing.T) {
 	checks := f.run()
 	want := []string{
 		"pass " + k8sPreVersion, "pass " + k8sPreRender, "pass " + k8sPreCertManager, "pass " + k8sPreKeyStore, "pass " + k8sPreSecrets,
-		"pass " + k8sPreEdgeCert, "pass " + k8sPreDataPlaneCA, "warn " + k8sPreSubCA, "pass " + k8sPreSubCAUse, "info " + k8sPreRegistry,
+		"pass " + k8sPreEdgeCert, "pass " + k8sPreDataPlaneCA, "warn " + k8sPreSubCA, "pass " + k8sPreSubCAUse, "pass " + k8sPreZones, "info " + k8sPreRegistry,
 	}
 	if got := pfNames(checks); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("rows:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -1201,7 +1207,7 @@ func TestK8sPreflightCommand(t *testing.T) {
 		Checks []k8sCheck `json:"checks"`
 	}
 	h.jsonOut(&out)
-	if !out.OK || len(out.Checks) != 10 || pfRow(out.Checks, k8sPreSubCA).Result != k8sPass {
+	if !out.OK || len(out.Checks) != 11 || pfRow(out.Checks, k8sPreSubCA).Result != k8sPass {
 		t.Fatalf("%+v", out)
 	}
 	if got := strings.Join(f.helmArgs[:13], " "); got != "template cell-b ./charts/aerolvm --namespace aerolvm --version 0.8.0 -f a.yaml -f b.yaml --kube-version v1.31.2" {

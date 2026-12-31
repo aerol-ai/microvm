@@ -333,6 +333,13 @@ func TestEKSStackInputCheck(t *testing.T) {
 		{name: "managed mode on a release that cannot trade the token", props: managedInputs(map[string]string{"AerolvmVersion": "0.7.12"}),
 			want: []string{"AerolVM 0.7.12 cannot enroll a cell with the token from Aerol's console", "needs a newer release"}},
 		{name: "a release that cannot trade the token, without managed mode", props: map[string]string{"AerolvmVersion": "0.7.12"}},
+		// The build installs a managed cell with the release's own CLI, and
+		// only a release after 0.8.1 has k8s install --managed.
+		{name: "managed mode on a release whose CLI cannot install it", props: managedInputs(map[string]string{"AerolvmVersion": "0.8.1"}),
+			charts: map[string]any{"0.8.1": map[string]string{"values": "cluster:\n  orchestrator:\n    remote:\n      enrollmentTokenSecret: \"\"\n", "crds": ""}},
+			want:   []string{"AerolVM 0.8.1 cannot install a managed cell", "needs a release newer than 0.8.1"}},
+		{name: "a pre-release of the release after 0.8.1", props: managedInputs(map[string]string{"AerolvmVersion": "0.8.2-rc.1"}),
+			charts: map[string]any{"0.8.2-rc.1": map[string]string{"values": "cluster:\n  orchestrator:\n    remote:\n      enrollmentTokenSecret: \"\"\n", "crds": ""}}},
 		{name: "an update of a managed stack to a release that cannot trade the token", request: "Update",
 			props: managedInputs(map[string]string{"AerolvmVersion": "0.7.12"}), old: managedInputs(map[string]string{"AerolvmVersion": "0.8.0"}),
 			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
@@ -655,6 +662,8 @@ func managedInputs(changes map[string]string) map[string]string {
 		"ApiUrl": "https://api.cell-1.example", "JoinUrl": "https://join.cell-1.example:443",
 		"LinkEndpoints": "link.cell-1.example:443", "EnrollUrl": "https://enroll.link.example",
 		"EnrollmentToken": "set",
+		// A release whose CLI has k8s install --managed.
+		"AerolvmVersion": "0.8.2",
 	}
 	for k, v := range changes {
 		out[k] = v
@@ -726,6 +735,9 @@ func runInputCheck(t *testing.T, stack *yaml.Node, mode string, cases []inputCas
 			"0.7.12": map[string]string{"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n", "crds": "allocatableMemoryMiB:\n"},
 			"0.7.11": map[string]string{"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n", "crds": "allocatableMemoryMiB:\n"},
 			"0.7.7":  map[string]string{"values": "worker: {}\n", "crds": ""},
+			// The first release whose CLI installs a managed cell.
+			"0.8.2": map[string]string{"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n" +
+				"cluster:\n  orchestrator:\n    remote:\n      enrollmentTokenSecret: \"\"\n", "crds": "allocatableMemoryMiB:\n"},
 		}
 		// The template's default is the release being cut, and that
 		// release publishes its own chart. So GHCR has it, as the newest:

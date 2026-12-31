@@ -170,14 +170,14 @@ func TestSetupScriptCopiesTheDataRing(t *testing.T) {
 	// A node with no data ring volume (local, control-only).
 	bare := t.TempDir()
 	run(t, bare, filepath.Join(t.TempDir(), "none"))
-	for _, f := range []string{dataRingFile, labRingFile, vaultTokenFile} {
+	for _, f := range []string{dataRingFile, labRingFile, vaultTokenFile, vaultCAFile} {
 		if _, err := os.Stat(strings.ReplaceAll(f, "/etc/sandboxd", bare)); !os.IsNotExist(err) {
 			t.Fatalf("a node with no data ring volume got %s: %v", f, err)
 		}
 	}
 	// A Vault token next to the wrapped ring, and a lab's plain ring: each
 	// copied owner-only to the file sandboxd reads (review P2-3, P3-4).
-	for key, file := range map[string]string{nodeVaultTokenKey: vaultTokenFile, DataRingKey: labRingFile} {
+	for key, file := range map[string]string{nodeVaultTokenKey: vaultTokenFile, DataRingKey: labRingFile, nodeVaultCAKey: vaultCAFile} {
 		etc, ring := t.TempDir(), t.TempDir()
 		if err := os.WriteFile(filepath.Join(ring, key), []byte("secret-"+key), 0o440); err != nil {
 			t.Fatal(err)

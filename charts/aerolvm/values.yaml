@@ -1009,6 +1009,13 @@ cluster:
         # use a token that outlives the pods. Empty: SB_SECRET_VAULT_ADDR
         # points at a Vault Agent proxy that adds the token itself.
         vaultTokenSecret: ""
+        # For provider vault, when Vault's TLS certificate comes from a
+        # private or a dev CA: a Secret in this namespace whose key
+        # "ca.crt" is that CA (PEM). Setup copies it to the file sandboxd
+        # trusts Vault by (SB_SECRET_VAULT_CACERT) at each pod start; do
+        # not set SB_SECRET_VAULT_CACERT in keyStoreSecret too. Empty: the
+        # system roots.
+        vaultCASecret: ""
         # Raise it to rewrap the ring under the key store's newest key
         # version (after a Vault Transit rotate), or under the key the
         # key-store Secret names now. The operator runs one Job
@@ -1289,7 +1296,13 @@ cluster:
       requests: { cpu: 500m, memory: 512Mi }
       limits: { cpu: "1", memory: 1Gi }
     service:
-      type: LoadBalancer
+      # Empty: LoadBalancer for a cell that runs its own orchestrator, and
+      # ClusterIP for a remote cell (cluster.orchestrator.remote): its
+      # gateways serve the API in plain HTTP until it has an edge, which
+      # must not face the internet. Set LoadBalancer or NodePort to publish
+      # them. Up to chart 0.8.1 a remote cell got LoadBalancer here too; on an
+      # upgrade, a gateway Service that is a LoadBalancer already stays one.
+      type: ""
       annotations: {}
       # false: the load balancer Service gets no NodePort for 443 and 2220
       # on every machine. Use it when the load balancer sends traffic

@@ -150,6 +150,14 @@ type DataRingSpec struct {
 	// that adds the token itself.
 	// +optional
 	VaultTokenSecret *corev1.LocalObjectReference `json:"vaultTokenSecret,omitempty"`
+	// VaultCASecret names a Secret whose key "ca.crt" is the CA bundle
+	// (PEM) the gateways and workers trust the Vault server by, for
+	// provider vault: a Vault with a private or a dev CA. Setup copies it
+	// to the file sandboxd reads (SB_SECRET_VAULT_CACERT) at each pod
+	// start, so keyStoreSecret must not set SB_SECRET_VAULT_CACERT too.
+	// Without it, sandboxd trusts the Vault server by the system roots.
+	// +optional
+	VaultCASecret *corev1.LocalObjectReference `json:"vaultCASecret,omitempty"`
 	// RewrapGeneration, raised, rewraps the data ring under the key
 	// store's newest key version, or under the key keyStoreSecret names
 	// now (plans/managed-sandbox-plane.md 4a.1). A move to another AWS KMS

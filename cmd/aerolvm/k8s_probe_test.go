@@ -523,7 +523,7 @@ func TestK8sPreflightProbes(t *testing.T) {
 		{name: "the machine lacks a runtime", mod: func(f *probeFake) {
 			f.kube["logs -n "+pfProbeNS+" pool-general-1 -c machine"] = `{"ok":false,"checks":[{"name":"br_netfilter","status":"fail","detail":"not loaded","fix":"modprobe br_netfilter"}],"offers":["gvisor"],"not_offered":[{"runtime":"docker","why":"no br_netfilter"}]}`
 			f.pods["pool-general-1"] = pfProbePod{phase: "Failed", exit: map[string]int{"machine": 1, "join": 0}}
-		}, rows: []row{{"pool General_1: br_netfilter", k8sFail, "not loaded. Modprobe br_netfilter"}, {offers, k8sFail, "lack docker (no br_netfilter)"}}},
+		}, rows: []row{{"pool General_1: br_netfilter", k8sFail, "not loaded. Load it on each node of the pool, as root: echo br_netfilter > /etc/modules-load.d/br_netfilter.conf"}, {offers, k8sFail, "lack docker (no br_netfilter)"}}},
 		{name: "a report with no offers says nothing of runtimes", mod: func(f *probeFake) {
 			f.kube["logs -n "+pfProbeNS+" pool-general-1 -c machine"] = `{"ok":true,"checks":[{"name":"cgroup v2","status":"warn","detail":"v1"}]}`
 		}, rows: []row{{cgroup, k8sWarn, "v1"}, {offers, "", ""}}},
@@ -835,7 +835,7 @@ func TestK8sPreflightCommandInterruptedTwice(t *testing.T) {
 		at   func(args []string) bool // the kubectl call both Ctrl-Cs come in
 		want string
 	}{
-		{"while the probes run", func(args []string) bool { return args[0] == "get" && args[1] == "pods" },
+		{"while the probes run", func(args []string) bool { return args[0] == "get" && args[1] == "pods" && !slices.Contains(args, "-A") },
 			"aerolvm: k8s preflight stopped at once (interrupt); namespace " + pfProbeNS + " may be left: aerolvm k8s preflight --cleanup deletes it"},
 		{"before the probe namespace", func([]string) bool { return true },
 			"aerolvm: k8s preflight stopped at once (interrupt)\n"},

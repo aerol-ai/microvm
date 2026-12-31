@@ -215,6 +215,10 @@ func (r *ClusterReconciler) rewrapJob(ctx context.Context, c *v1.AerolCluster, d
 		items = append(items, corev1.KeyToPath{Key: nodeVaultTokenKey, Path: nodeVaultTokenKey})
 		env = append(env, corev1.EnvVar{Name: "SB_SECRET_VAULT_TOKEN_FILE", Value: dataRingDir + "/" + nodeVaultTokenKey})
 	}
+	if d.VaultCASecret != nil {
+		items = append(items, corev1.KeyToPath{Key: nodeVaultCAKey, Path: nodeVaultCAKey})
+		env = append(env, corev1.EnvVar{Name: "SB_SECRET_VAULT_CACERT", Value: dataRingDir + "/" + nodeVaultCAKey})
+	}
 	spec.Volumes = []corev1.Volume{{Name: DataRingVolume, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 		SecretName:  NodeDataRingSecret(c.Name),
 		Items:       items,

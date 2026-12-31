@@ -340,6 +340,8 @@ wrk-2        worker   Ready,SchedulingDisabled   v0.7.0    9
 | The leader, the members and the cluster version | `aerolvm cluster-info` |
 | Check a Kubernetes cluster before you install, with the values you will install with. It needs helm and kubectl. In cluster mode it runs probe pods on your nodes, in a namespace it deletes after; `--no-probes` keeps it to reads | `aerolvm k8s preflight -f values.yaml` |
 | Check a [Kubernetes](/kubernetes/security/#check-a-live-install) install against its security rules | `aerolvm k8s verify` |
+| Put a [managed cell](/kubernetes/managed-cell/) on any Kubernetes, linked to Aerol with the token from its console. `--dry-run` prints each change first | `aerolvm k8s install --managed --kube-context <name> ...` |
+| Take a managed cell off again, and check that nothing named `aerol*` is left | `aerolvm k8s uninstall --managed --kube-context <name>` |
 | Make one file with no secrets in it for a support ticket: see [Support bundle](/support-bundle/) | `aerolvm support bundle` |
 
 `aerolvm k8s preflight`'s probe pods are not privileged. Each runs as a non-root user with every capability dropped. To run them, your Kubernetes user needs these rights:

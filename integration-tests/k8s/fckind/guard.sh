@@ -1,12 +1,15 @@
 #!/bin/bash
-# guard.sh: a managed EKS stack's issuer guard, live on kind. userdata.sh
+# guard.sh: a managed cell's issuer guard, live on kind. userdata.sh
 # sources it for AEROL_FCKIND_PROOF=guard, before any image build: the
 # guard needs only cert-manager and approver-policy.
 #
-# proof_guard runs the stack's own installer functions (approval_off,
-# approver_policy, approval_policies, trial_cas, approve_trial_ca), cut
-# out of packaging/eks/aerolvm-eks.yaml, on a kind cluster with the
-# cert-manager release the stack pins. Then:
+# proof_guard takes every object of the guard from aerolvm k8s install
+# --managed (the command the EKS stack and every other Kubernetes run),
+# built from this tree: the cert-manager manifest with its own approval
+# off, approver-policy's values, the cell's approval policies and its
+# trial CAs, as the install's dry run on the kind cluster prints and
+# writes them. Then, on a kind cluster with the cert-manager release the
+# CLI pins:
 #   - the trial CAs wait until the installer approves them, once;
 #   - the operator's account gets a sub-CA from the cell's root;
 #   - another account's CA request to the root, and a Certificate for a
@@ -26,30 +29,39 @@ guard_installer() { # <stack template>
        { n = 0 }' "$1"
 }
 
-# guard_fn prints one function of the installer, from its "name() {" line
-# to the "}" that closes it at the line's start (or the line alone, when
-# the function is one line).
-guard_fn() { # <installer> <name>
-  awk -v f="$2" 'index($0, f "() {") == 1 { print; p = ($0 !~ /; }$/); next }
-                 p { print; if ($0 == "}") p = 0 }' "$1"
+# guard_pin prints a pin of the CLI's (cmd/aerolvm/k8s_install_manifests.go).
+guard_pin() { # <Go name>
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" cmd/aerolvm/k8s_install_manifests.go | head -n 1
 }
 
-# guard_load defines the stack's guard functions and pins in this shell.
-guard_load() { # <stack template>
-  local s=/root/installer.sh f
-  guard_installer "$1" >"$s"
-  {
-    grep -E '^(CERT_MANAGER_VERSION|CERT_MANAGER_SHA256|APPROVER_POLICY_[A-Z_]+)=' "$s"
-    for f in checksum approval_off approver_policy approval_policies approved_condition trial_cas approve_trial_ca; do
-      guard_fn "$s" "$f"
-    done
-  } >/root/guard-fns.sh
-  # shellcheck source=/dev/null
-  . /root/guard-fns.sh
-  for f in checksum approval_off approver_policy approval_policies approved_condition trial_cas approve_trial_ca; do
-    declare -F "$f" >/dev/null || { say "the stack's installer has no $f"; return 1; }
-  done
-  [ -n "${APPROVER_POLICY_VERSION:-}" ] && [ -n "${CERT_MANAGER_VERSION:-}" ]
+# guard_block prints the manifest of the plan's first "kubectl ... <<EOF"
+# write whose body has the line it is given, less its EOF line.
+guard_block() { # <plan> <line>
+  awk -v want="$2" '/^would run: kubectl .* <<EOF$/ { b = ""; p = 1; next }
+       p && $0 == "EOF" { if (has) { printf "%s", b; exit } p = 0; has = 0; next }
+       p { b = b $0 "\n"; if ($0 == want) has = 1 }' "$1"
+}
+
+# guard_file prints a file the plan says it would write, up to its next
+# "would" line.
+guard_file() { # <plan> <path>
+  awk -v f="would write $2:" '$0 == f { p = 1; next } p && /^would / { exit } p' "$1"
+}
+
+# guard_plan builds the CLI and has its install print, as a dry run on the
+# kind cluster, what it would make: the plan in /root/guard-plan.txt and
+# cert-manager with its approval off in /root/guard-install. The addresses
+# and the token are made up: a dry run sends nothing anywhere.
+guard_plan() {
+  go build -o /root/aerolvm ./cmd/aerolvm || return 1
+  printf 'aet_guard-proof-token\n' >/root/guard-token
+  /root/aerolvm k8s install --managed --dry-run --kube-context kind-guard --chart ./charts/aerolvm \
+    --api-url https://api.guard.example --join-url https://join.guard.example --endpoints link.guard.example:443 \
+    --enroll-url https://enroll.guard.example --enrollment-token-file /root/guard-token --cell-name guard \
+    --key-store awskms --kms-key-arn arn:aws:kms:us-east-1:111122223333:key/guard --aws-region us-east-1 \
+    --kms-role-arn arn:aws:iam::111122223333:role/guard --label-zone guard --work-dir /root/guard-install \
+    --no-preflight >/root/guard-plan.txt 2>/root/guard-plan.err || return 1
+  [ -s /root/guard-install/cert-manager.yaml ] && [ -n "$(guard_block /root/guard-plan.txt 'kind: CertificateRequestPolicy')" ]
 }
 
 # guard_verdict: the newest request's verdict for a Certificate, or for a
@@ -119,21 +131,44 @@ spec:
 YAML
 }
 
+# guard_approve approves a trial CA's request once, as the install does
+# (approveTrialCA): only while it has no verdict.
+guard_approve() { # <certificate>
+  local cr cond
+  cond='{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'"}'
+  for _ in $(seq 1 60); do
+    guard_ready cert-manager "$1" && return 0
+    for cr in $(kubectl -n cert-manager get certificaterequests -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}' |
+      awk -v c="$1" '$2 == c && NF == 2 {print $1}'); do
+      kubectl -n cert-manager patch certificaterequest "$cr" --subresource=status --type=json \
+        -p "[{\"op\":\"add\",\"path\":\"/status/conditions/-\",\"value\":$cond}]" >/dev/null 2>&1 ||
+        kubectl -n cert-manager patch certificaterequest "$cr" --subresource=status --type=json \
+          -p "[{\"op\":\"add\",\"path\":\"/status/conditions\",\"value\":[$cond]}]" >/dev/null || true
+    done
+    sleep 5
+  done
+  return 1
+}
+
 proof_guard() {
-  local pass=1 st rc
+  local pass=1 st rc plan=/root/guard-plan.txt
   ok() { say "OK $*"; }
   bad() { say "BAD $*"; pass=0; }
-  guard_load packaging/eks/aerolvm-eks.yaml || { say "RESULT FAIL: guard: the stack's guard functions"; return; }
-  say "the stack's guard: cert-manager $CERT_MANAGER_VERSION, approver-policy $APPROVER_POLICY_VERSION"
+  local CERT_MANAGER_VERSION APPROVER_POLICY_VERSION APPROVER_POLICY_SHA256 APPROVER_POLICY_IMAGE_DIGEST
+  CERT_MANAGER_VERSION=$(guard_pin k8sCertManagerVersion)
+  APPROVER_POLICY_VERSION=$(guard_pin k8sApproverPolicyVersion)
+  APPROVER_POLICY_SHA256=$(guard_pin k8sApproverPolicySHA256)
+  APPROVER_POLICY_IMAGE_DIGEST=$(guard_pin k8sApproverPolicyImageDigest)
+  [ -n "$CERT_MANAGER_VERSION" ] && [ -n "$APPROVER_POLICY_VERSION" ] && [ -n "$APPROVER_POLICY_SHA256" ] && [ -n "$APPROVER_POLICY_IMAGE_DIGEST" ] ||
+    { say "RESULT FAIL: guard: the CLI's pins"; return; }
+  say "the install's guard: cert-manager $CERT_MANAGER_VERSION, approver-policy $APPROVER_POLICY_VERSION"
   kind create cluster --name guard --wait 3m >/root/kind.log 2>&1 ||
     { say "RESULT FAIL: guard: kind did not start"; tail -5 /root/kind.log | sed 's/^/FCK   /'; return; }
-  # The stack's own steps run with errexit, as in the installer.
+  guard_plan || { say "RESULT FAIL: guard: aerolvm k8s install --dry-run"; tail -5 /root/guard-plan.err | sed 's/^/FCK   /'; return; }
+  # The install's own objects, applied as it applies them.
   (
     set -e
-    curl -fsSL --retry 5 -o /tmp/cert-manager.yaml "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
-    checksum "$CERT_MANAGER_SHA256" /tmp/cert-manager.yaml
-    approval_off
-    kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml >/dev/null
+    kubectl apply --server-side --force-conflicts -f /root/guard-install/cert-manager.yaml >/dev/null
     kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m >/dev/null
   ) >/root/guard-cm.log 2>&1
   rc=$?
@@ -141,7 +176,20 @@ proof_guard() {
   st=$(kubectl -n cert-manager get deployment cert-manager -o jsonpath='{.spec.template.spec.containers[0].args}')
   [[ "$st" == *'"--controllers=*,-certificaterequests-approver"'* ]] && ok "cert-manager runs with its own approval off" || bad "cert-manager's args: $st"
   for ns in aerolvm-system aerolvm-workers outside; do kubectl create namespace "$ns" >/dev/null; done
-  ( set -e; approver_policy ) >/root/guard-ap.log 2>&1
+  (
+    set -e
+    chart="/root/guard-install/cert-manager-approver-policy-${APPROVER_POLICY_VERSION}.tgz"
+    helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version "$APPROVER_POLICY_VERSION" -d /root/guard-install
+    echo "$APPROVER_POLICY_SHA256  $chart" | sha256sum --check --quiet --strict -
+    guard_file "$plan" /root/guard-install/values-approver-policy.yaml >/root/guard-install/values-approver-policy.yaml
+    helm upgrade --install cert-manager-approver-policy "$chart" --namespace cert-manager \
+      -f /root/guard-install/values-approver-policy.yaml --wait --timeout 5m
+    for _ in $(seq 1 12); do
+      guard_block "$plan" 'kind: CertificateRequestPolicy' | kubectl apply -f - >/dev/null && exit 0
+      sleep 5
+    done
+    exit 1
+  ) >/root/guard-ap.log 2>&1
   rc=$?
   [ "$rc" = 0 ] || { say "RESULT FAIL: guard: approver-policy"; tail -5 /root/guard-ap.log | sed 's/^/FCK   /'; return; }
   st=$(kubectl get certificaterequestpolicies -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Ready")].status} {end}')
@@ -151,13 +199,11 @@ proof_guard() {
 
   # The trial CAs: no policy lets cert-manager's account get a CA, so the
   # root's request waits until the installer approves it.
-  # shellcheck disable=SC2034 # trial_cas names the CAs after it
-  local CLUSTER_NAME=guard
-  trial_cas | kubectl apply -f - >/dev/null
+  guard_block "$plan" 'kind: ClusterIssuer' | kubectl apply -f - >/dev/null
   sleep 30
   st=$(guard_verdict cert-manager aerolvm-root)
   [ "$st" = pending ] && ok "the trial root's request waits for the installer" || bad "the trial root's request before the installer: $st"
-  ( set -e; approve_trial_ca aerolvm-root; approve_trial_ca aerolvm-data-plane-ca ) >/root/guard-trial.log 2>&1
+  ( set -e; guard_approve aerolvm-root; guard_approve aerolvm-data-plane-ca ) >/root/guard-trial.log 2>&1
   rc=$?
   if [ "$rc" = 0 ] && guard_ready cert-manager aerolvm-root && guard_ready cert-manager aerolvm-data-plane-ca; then
     ok "the trial CAs, after the installer's approval: root $(guard_verdict cert-manager aerolvm-root), data plane $(guard_verdict cert-manager aerolvm-data-plane-ca)"
@@ -258,5 +304,5 @@ YAML
   after=$(kubectl -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -serial)
   [ "$st" = pending ] && [ "$before" = "$after" ] && ok "a trial CA's renewal waits for a person ($st)" || bad "a trial CA's renewal: $st, serial $before -> $after"
 
-  [ "$pass" = 1 ] && say "RESULT PASS: the managed stack's issuer guard" || say "RESULT FAIL: the managed stack's issuer guard"
+  [ "$pass" = 1 ] && say "RESULT PASS: the managed cell's issuer guard (aerolvm k8s install)" || say "RESULT FAIL: the managed cell's issuer guard (aerolvm k8s install)"
 }

@@ -1,0 +1,905 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+// aerolvm k8s uninstall --managed: takes off what k8s install put on,
+// and only that. cert-manager, approver-policy and zone labels go only
+// where the install's record (k8sMarker) says it made them; one that was
+// there before stays. It ends by looking for anything named aerol* in
+// the cluster's API and on every node.
+
+const k8sCheckNS = "aerolvm-uninstall-check"
+
+type k8sUninstallOptions struct {
+	kubeContext     string
+	namespace       string
+	workerNamespace string
+	release         string
+	cluster         string
+	dryRun          bool
+	// The two refusals each have their own override: one never lets the
+	// other through.
+	forceSandboxes   bool
+	forceCertManager bool
+	certManagerFile  string
+	image            string
+	workDir          string
+	timeout          time.Duration
+}
+
+type k8sUninstaller struct {
+	k8sInstaller
+	u     *k8sUninstallOptions
+	notes []string // what stays, and why
+	// certSecrets are the Secrets of this release's Certificates, by
+	// namespace, read before the release goes (cellCertSecrets).
+	certSecrets map[string]map[string]bool
+	// nsKinds are the API's namespaced, listable kinds, read once per run.
+	nsKinds []string
+}
+
+func runK8sUninstall(ctx context.Context, a *app, args []string) int {
+	fs, c := a.newFlagSet("k8s uninstall")
+	u := &k8sUninstallOptions{}
+	var managed bool
+	fs.BoolVar(&managed, "managed", false, "")
+	fs.StringVar(&u.kubeContext, "kube-context", "", "")
+	fs.StringVar(&u.namespace, "namespace", "aerolvm-system", "")
+	fs.StringVar(&u.workerNamespace, "worker-namespace", "aerolvm-workers", "")
+	fs.StringVar(&u.release, "release", "aerolvm", "")
+	fs.StringVar(&u.cluster, "cluster", "aerolvm", "")
+	fs.BoolVar(&u.dryRun, "dry-run", false, "")
+	fs.BoolVar(&u.forceSandboxes, "force-sandboxes", false, "")
+	fs.BoolVar(&u.forceCertManager, "force-cert-manager", false, "")
+	var oldForce bool
+	fs.BoolVar(&oldForce, "force", false, "")
+	fs.StringVar(&u.certManagerFile, "cert-manager-manifest", "", "")
+	fs.StringVar(&u.image, "node-check-image", "", "")
+	fs.DurationVar(&u.timeout, "timeout", 10*time.Minute, "")
+	pos, _, err := parseArgs(fs, args)
+	if err != nil {
+		return a.flagError(c, "k8s", err)
+	}
+	if len(pos) > 0 {
+		return a.usageError(c, "k8s", "unexpected argument %q", pos[0])
+	}
+	switch {
+	case !managed:
+		return a.usageError(c, "k8s", "k8s uninstall takes off a managed cell that k8s install put on: add --managed")
+	case u.kubeContext == "" && !u.dryRun:
+		return a.usageError(c, "k8s", "--kube-context is required: name the cluster to uninstall from, as kubectl config get-contexts lists it")
+	case oldForce:
+		return a.usageError(c, "k8s", "--force is two flags now: --force-sandboxes deletes sandboxes that still run, and --force-cert-manager deletes cert-manager objects the install did not make. Give the one you mean")
+	case u.timeout <= 0:
+		return a.usageError(c, "k8s", "--timeout must be more than 0")
+	}
+	if err := k8sCheckNames(map[string]string{"--namespace": u.namespace, "--worker-namespace": u.workerNamespace, "--release": u.release, "--cluster": u.cluster},
+		k8sDNSLabel, "a Kubernetes name (lower case letters, digits and -, at most 63)"); err != nil {
+		return a.usageError(c, "k8s", "%v", err)
+	}
+	if u.workDir, err = os.MkdirTemp("", "aerolvm-uninstall-"); err != nil {
+		a.note("aerolvm: %v", err)
+		return exitError
+	}
+	defer os.RemoveAll(u.workDir)
+	env := k8sEnvFor(a, c, u.kubeContext)
+	ctx, received, stop := a.notifySignals(ctx)
+	defer stop()
+	un := newK8sUninstaller(env, u, a.note, a.stdout)
+	left, err := un.uninstall(ctx)
+	if sig := received(); sig != nil {
+		a.note("aerolvm: k8s uninstall stopped (%v); run it again to go on", sig)
+		return signalExit(sig)
+	}
+	if err != nil {
+		a.note("aerolvm: k8s uninstall: %v", err)
+		return exitError
+	}
+	for _, n := range un.notes {
+		a.note("aerolvm: %s", n)
+	}
+	if u.dryRun {
+		a.note("aerolvm: dry run: nothing was changed")
+		return exitOK
+	}
+	if len(left) > 0 {
+		a.note("aerolvm: still there after the uninstall:\n  - %s", strings.Join(left, "\n  - "))
+		return exitError
+	}
+	fmt.Fprintln(a.stdout, "nothing named aerol* left")
+	return exitOK
+}
+
+func newK8sUninstaller(env k8sEnv, u *k8sUninstallOptions, say func(string, ...any), plan io.Writer) *k8sUninstaller {
+	o := &k8sInstallOptions{kubeContext: u.kubeContext, namespace: u.namespace, workerNamespace: u.workerNamespace,
+		release: u.release, cluster: u.cluster, dryRun: u.dryRun, certManagerFile: u.certManagerFile, workDir: u.workDir,
+		fieldManager: "aerolvm-install"}
+	return &k8sUninstaller{k8sInstaller: k8sInstaller{env: env, o: o, say: say, plan: plan}, u: u}
+}
+
+// uninstall removes the cell, then returns what is still named aerol*.
+func (un *k8sUninstaller) uninstall(ctx context.Context) ([]string, error) {
+	u := un.u
+	var err error
+	if un.mark, err = k8sReadMarker(ctx, un.env, u.namespace, u.release); err != nil {
+		return nil, fmt.Errorf("reading ConfigMap %s/%s: %w", k8sMarkerNS, k8sMarkerName(u.namespace, u.release), err)
+	}
+	if len(un.mark.data) == 0 {
+		un.notes = append(un.notes, "no install record ("+k8sMarkerNS+"/"+un.mark.name+"): cert-manager, approver-policy and node labels stay, as nothing says this install put them in")
+	}
+	crds, err := un.env.kubectl(ctx, "get", "crd", "aerolclusters.aerolvm.io", "aerolnodes.aerolvm.io", "--ignore-not-found", "-o", "name")
+	if err != nil {
+		return nil, fmt.Errorf("reading the AerolVM CRDs: %w", err)
+	}
+	haveCRDs := strings.TrimSpace(string(crds)) != ""
+	if haveCRDs {
+		if err := un.refuseSandboxes(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if err := un.refuseForeignCM(ctx); err != nil {
+		return nil, err
+	}
+	un.findImage(ctx)
+	// Before helm takes the Certificates: their Secrets stay behind.
+	un.certSecrets = un.cellCertSecrets(ctx)
+	steps := []struct {
+		what string
+		run  func(context.Context) error
+	}{
+		{"the cell", func(ctx context.Context) error { return un.removeCell(ctx, haveCRDs) }},
+		{"the namespaces", un.removeNamespaces},
+		{"the chart's cluster objects", un.removeClusterObjects},
+		{"the CAs and approval policies", un.removeCAs},
+		{"approver-policy", un.removeApproverPolicy},
+		{"cert-manager", un.removeCertManager},
+		{"the zone labels", un.removeZoneLabels},
+	}
+	for _, s := range steps {
+		if err := s.run(ctx); err != nil {
+			return nil, fmt.Errorf("%s: %w", s.what, err)
+		}
+	}
+	nodeLeft, err := un.checkNodes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("the node check: %w", err)
+	}
+	if err := un.write(ctx, "-n", k8sMarkerNS, "delete", "configmap", un.mark.name, "--ignore-not-found"); err != nil {
+		return nil, err
+	}
+	if u.dryRun {
+		return nil, nil
+	}
+	apiLeft, err := un.leftInAPI(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append(apiLeft, nodeLeft...), nil
+}
+
+// refuseSandboxes stops the uninstall while sandboxes run, unless
+// --force-sandboxes: they would end with no word to their users.
+func (un *k8sUninstaller) refuseSandboxes(ctx context.Context) error {
+	raw, err := un.env.kubectl(ctx, "-n", un.u.namespace, "get", "aerolnodes", "-o", "json")
+	if err != nil {
+		return fmt.Errorf("counting the cell's sandboxes: %w", err)
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+			Status struct {
+				Sandboxes int `json:"sandboxes"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return fmt.Errorf("counting the cell's sandboxes: %v", err)
+	}
+	n, where := 0, []string{}
+	for _, it := range list.Items {
+		if it.Status.Sandboxes > 0 {
+			n += it.Status.Sandboxes
+			where = append(where, fmt.Sprintf("%s: %d", it.Metadata.Name, it.Status.Sandboxes))
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	if un.u.forceSandboxes {
+		un.step("warning: %d sandbox(es) still run (%s); --force-sandboxes deletes them with the cell", n, strings.Join(where, ", "))
+		return nil
+	}
+	return fmt.Errorf("%d sandbox(es) still run on the cell (%s): end them first, or give --force-sandboxes to delete them with the cell", n, strings.Join(where, ", "))
+}
+
+// findImage is the image the node check runs: the install's record,
+// the release's values, or --node-check-image.
+func (un *k8sUninstaller) findImage(ctx context.Context) {
+	if un.u.image != "" {
+		un.image = un.u.image
+		return
+	}
+	if img := un.mark.data["image"]; img != "" {
+		un.image = img
+		return
+	}
+	raw, err := un.helm(ctx, "get", "values", un.u.release, "--namespace", un.u.namespace, "--all", "-o", "json")
+	if err != nil {
+		return
+	}
+	var v struct {
+		Image map[string]any `json:"image"`
+	}
+	if json.Unmarshal(raw, &v) == nil && v.Image != nil {
+		meta, _ := un.helm(ctx, "get", "metadata", un.u.release, "--namespace", un.u.namespace, "-o", "json")
+		var m struct {
+			AppVersion string `json:"appVersion"`
+		}
+		_ = json.Unmarshal(meta, &m)
+		un.image = k8sImageFrom(v.Image, m.AppVersion)
+	}
+}
+
+// removeCell deletes the AerolCluster while the operator still runs, so
+// it takes down its workers and gateways in order, then the release.
+func (un *k8sUninstaller) removeCell(ctx context.Context, haveCRDs bool) error {
+	u := un.u
+	if haveCRDs {
+		un.step("deleting AerolCluster %s/%s", u.namespace, u.cluster)
+		if err := un.write(ctx, "-n", u.namespace, "delete", "aerolcluster", u.cluster, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(u.timeout)); err != nil {
+			un.step("warning: the AerolCluster did not go in time (%v); its finalizers are taken off below", err)
+		}
+	}
+	if _, err := un.helm(ctx, "status", u.release, "--namespace", u.namespace); err == nil {
+		un.step("helm uninstall %s", u.release)
+		if err := un.helmWrite(ctx, "uninstall", u.release, "--namespace", u.namespace, "--wait", "--timeout", k8sSeconds(u.timeout)); err != nil {
+			return err
+		}
+	}
+	if !haveCRDs {
+		return nil
+	}
+	// With the operator gone, nothing takes its finalizers off.
+	for _, ns := range []string{u.namespace, u.workerNamespace} {
+		raw, err := un.env.kubectl(ctx, "-n", ns, "get", "aerolclusters.aerolvm.io,aerolnodes.aerolvm.io", "-o", "name", "--ignore-not-found")
+		if err != nil {
+			continue
+		}
+		for _, obj := range strings.Fields(string(raw)) {
+			if err := un.write(ctx, "-n", ns, "patch", obj, "--type=merge", "-p", `{"metadata":{"finalizers":null}}`); err != nil {
+				return err
+			}
+			if err := un.write(ctx, "-n", ns, "delete", obj, "--ignore-not-found", "--wait=false"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func k8sSeconds(d time.Duration) string { return fmt.Sprintf("%ds", int(d.Seconds())) }
+
+// removeNamespaces deletes the cell's namespaces and waits for them: the
+// worker pods stop with their grace period, so each worker's supervisor
+// unmounts its sandboxes' mounts, and every firewall chain goes with the
+// pod's own network namespace.
+func (un *k8sUninstaller) removeNamespaces(ctx context.Context) error {
+	u := un.u
+	for _, n := range []struct{ ns, key string }{{u.workerNamespace, "worker-namespace-made"}, {u.namespace, "namespace-made"}, {k8sNodeSetupNS, "node-setup"}} {
+		if un.mark.data[n.key] == "" || un.mark.data[n.key] == "found" {
+			// Not made by the install (or no record says so): it stays,
+			// less AerolVM's own objects in it.
+			if n.ns == k8sNodeSetupNS {
+				continue
+			}
+			un.notes = append(un.notes, "namespace "+n.ns+" stays: the install did not make it (its record says "+cmpOrStr(un.mark.data[n.key], "nothing")+")")
+			if err := un.removeCellObjects(ctx, n.ns); err != nil {
+				return err
+			}
+			continue
+		}
+		// Made by the install, but someone may have put things there since:
+		// another release, another team. Those keep the namespace, and so
+		// does a kind that could not be read: unread is never empty.
+		others, unread, err := un.othersIn(ctx, n.ns)
+		if err != nil {
+			return fmt.Errorf("reading what is in namespace %s: %w", n.ns, err)
+		}
+		if len(others) > 0 || len(unread) > 0 {
+			why := "namespace " + n.ns + " stays: the install made it, but "
+			switch {
+			case len(others) > 0:
+				why += "it now holds objects that are not this release's (" + k8sNameList(others) + "). Move or delete them, then run uninstall again to delete the namespace"
+			default:
+				why += "these kinds in it could not be read (" + k8sNameList(unread) + "), so it is not known whether someone else's objects are there. Fix that, then run uninstall again to delete the namespace"
+			}
+			un.notes = append(un.notes, why)
+			if u.dryRun {
+				fmt.Fprintf(un.plan, "would keep namespace %s: %s\n", n.ns, strings.TrimPrefix(why, "namespace "+n.ns+" stays: "))
+			}
+			if n.ns != k8sNodeSetupNS {
+				if err := un.removeCellObjects(ctx, n.ns); err != nil {
+					return err
+				}
+			} else if err := un.write(ctx, "-n", n.ns, "delete", "daemonset", "aerolvm-node-setup", "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(u.timeout)); err != nil {
+				return err
+			}
+			continue
+		}
+		un.step("deleting namespace %s", n.ns)
+		if err := un.write(ctx, "delete", "namespace", n.ns, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(u.timeout)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// k8sMirrorKinds are kinds whose objects stand for other objects, and
+// come and go with them: events, a Service's endpoints, a pod's metrics.
+// Their objects are not judged (the objects they stand for are), but a
+// failed read of them still keeps the namespace.
+var k8sMirrorKinds = map[string]bool{"Event": true, "Endpoints": true, "EndpointSlice": true, "PodMetrics": true}
+
+// k8sOperatorLease is the operator's leader-election Lease, which it makes
+// in its own namespace and nothing removes (operator main.go).
+const k8sOperatorLease = "aerolvm-operator.aerolvm.io"
+
+// k8sNSObject is an object of a namespace, as othersIn judges it.
+type k8sNSObject struct {
+	Kind     string `json:"kind"`
+	Type     string `json:"type"`
+	Metadata struct {
+		Name            string            `json:"name"`
+		Labels          map[string]string `json:"labels"`
+		Annotations     map[string]string `json:"annotations"`
+		OwnerReferences []struct {
+			Kind string `json:"kind"`
+			Name string `json:"name"`
+		} `json:"ownerReferences"`
+	} `json:"metadata"`
+	Spec struct {
+		SecretName string `json:"secretName"`
+	} `json:"spec"`
+}
+
+// readNSObjects reads every object in ns of every namespaced kind the API
+// lists (kubectl api-resources): a Role, an Ingress or someone's custom
+// resource keeps a namespace as much as a pod does. unread names each kind
+// that could not be listed (an API that is down, a kind the uninstall may
+// not read) and, if the kinds themselves could not be read, says so: a
+// read that failed is never taken for an empty one. One call for all the
+// kinds; only when it fails, one per kind, to name the ones that failed.
+func (un *k8sUninstaller) readNSObjects(ctx context.Context, ns string) (objs []k8sNSObject, unread []string) {
+	if un.nsKinds == nil {
+		raw, err := un.env.kubectl(ctx, "api-resources", "--verbs=list", "--namespaced", "-o", "name")
+		if err != nil {
+			return nil, []string{"the API's kinds (kubectl api-resources: " + oneLine(err.Error()) + ")"}
+		}
+		un.nsKinds = strings.Fields(string(raw))
+	}
+	kinds := un.nsKinds
+	if len(kinds) == 0 {
+		return nil, []string{"the API's kinds (kubectl api-resources listed none)"}
+	}
+	read := func(kinds ...string) ([]k8sNSObject, error) {
+		raw, err := un.env.kubectl(ctx, "-n", ns, "get", strings.Join(kinds, ","), "-o", "json", "--ignore-not-found")
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(string(raw)) == "" {
+			return nil, nil
+		}
+		var list struct {
+			Items []k8sNSObject `json:"items"`
+		}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return nil, err
+		}
+		return list.Items, nil
+	}
+	if objs, err := read(kinds...); err == nil {
+		return objs, nil
+	}
+	for _, k := range kinds {
+		got, err := read(k)
+		if err != nil {
+			unread = append(unread, k+" ("+oneLine(err.Error())+")")
+			continue
+		}
+		objs = append(objs, got...)
+	}
+	return objs, unread
+}
+
+// oneLine is s on one line, cut short.
+func oneLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 160 {
+		s = s[:160] + "..."
+	}
+	return s
+}
+
+// othersIn lists the objects in ns that are not this release's, as
+// "Kind name", and the kinds that could not be read. This release's:
+//   - the chart's: its instance label, or helm's release annotations for
+//     this release in its namespace;
+//   - the operator's for this cell: aerolvm.io/cluster is this cluster
+//     (another cell's operator objects are someone else's);
+//   - the install's own: its Secrets and ring pod in the release's
+//     namespace, the operator's leader Lease there, and the node-setup
+//     DaemonSet;
+//   - helm's release records of this release only;
+//   - the Secrets of this release's Certificates (spec.secretName), read
+//     before the release went (cellCertSecrets) and from those still here;
+//   - what Kubernetes puts in every namespace: kube-root-ca.crt, the
+//     default ServiceAccount and its token.
+//
+// An object with none of these marks is this release's when its owner is:
+// an object listed here that is, or the AerolCluster of this cluster.
+func (un *k8sUninstaller) othersIn(ctx context.Context, ns string) (others, unread []string, err error) {
+	u := un.u
+	objs, unread := un.readNSObjects(ctx, ns)
+	installSecrets := []string{k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret}
+	byKey := map[string]int{}
+	certSecrets := map[string]bool{}
+	for name := range un.certSecrets[ns] {
+		certSecrets[name] = true
+	}
+	for i, it := range objs {
+		byKey[it.Kind+"/"+it.Metadata.Name] = i
+	}
+	releaseMarked := func(it k8sNSObject) bool {
+		l, a := it.Metadata.Labels, it.Metadata.Annotations
+		return l["app.kubernetes.io/instance"] == u.release ||
+			a["meta.helm.sh/release-name"] == u.release && a["meta.helm.sh/release-namespace"] == u.namespace ||
+			l["aerolvm.io/cluster"] == u.cluster
+	}
+	for _, it := range objs {
+		if it.Kind == "Certificate" && it.Spec.SecretName != "" && releaseMarked(it) {
+			certSecrets[it.Spec.SecretName] = true
+		}
+	}
+	marked := func(it k8sNSObject) bool {
+		l, a, name := it.Metadata.Labels, it.Metadata.Annotations, it.Metadata.Name
+		switch {
+		case releaseMarked(it):
+			return true
+		case ns == u.namespace && it.Kind == "Pod" && name == k8sRingPodName && l["app.kubernetes.io/name"] == "aerolvm-ring-wrap",
+			ns == u.namespace && it.Kind == "Secret" && slices.Contains(installSecrets, name),
+			ns == u.namespace && it.Kind == "Lease" && name == k8sOperatorLease:
+			return true
+		case ns == k8sNodeSetupNS && (it.Kind == "DaemonSet" && name == "aerolvm-node-setup" ||
+			it.Kind == "Pod" && l["app.kubernetes.io/name"] == "aerolvm-node-setup"):
+			return true
+		case ns == u.namespace && it.Kind == "Secret" && it.Type == "helm.sh/release.v1" && l["owner"] == "helm" && l["name"] == u.release &&
+			strings.HasPrefix(name, "sh.helm.release.v1."+u.release+".v"):
+			return true
+		case it.Kind == "Secret" && certSecrets[name]:
+			return true
+		case it.Kind == "ConfigMap" && name == "kube-root-ca.crt", it.Kind == "ServiceAccount" && name == "default",
+			it.Kind == "Secret" && it.Type == "kubernetes.io/service-account-token" && a["kubernetes.io/service-account.name"] == "default":
+			return true
+		}
+		return false
+	}
+	memo := map[int]bool{}
+	var ours func(i, depth int) bool
+	ours = func(i, depth int) bool {
+		if v, ok := memo[i]; ok {
+			return v
+		}
+		memo[i] = false // a loop of owners proves nothing
+		v := marked(objs[i])
+		for _, o := range objs[i].Metadata.OwnerReferences {
+			if v || depth > 8 {
+				break
+			}
+			switch j, ok := byKey[o.Kind+"/"+o.Name]; {
+			case o.Kind == "AerolCluster":
+				v = o.Name == u.cluster
+			case ok:
+				v = ours(j, depth+1)
+			}
+		}
+		memo[i] = v
+		return v
+	}
+	for i, it := range objs {
+		if !k8sMirrorKinds[it.Kind] && !ours(i, 0) {
+			others = append(others, it.Kind+" "+it.Metadata.Name)
+		}
+	}
+	sort.Strings(others)
+	sort.Strings(unread)
+	return others, unread, nil
+}
+
+// cellCertSecrets reads, before the release goes, the Secrets of its
+// Certificates in the cell's namespaces (spec.secretName of each that is
+// this release's or this cell's), by namespace. helm uninstall takes the
+// Certificates, and cert-manager leaves their Secrets: these names are
+// how the namespace check knows them as this release's. With no
+// cert-manager, or a read that fails, there are none, and such a Secret
+// keeps its namespace (never the other way).
+func (un *k8sUninstaller) cellCertSecrets(ctx context.Context) map[string]map[string]bool {
+	u := un.u
+	out := map[string]map[string]bool{}
+	if !k8sHasCRD(ctx, un.env, "certificates.cert-manager.io") {
+		return out
+	}
+	for _, ns := range []string{u.namespace, u.workerNamespace} {
+		raw, err := un.env.kubectl(ctx, "-n", ns, "get", "certificates.cert-manager.io", "-o", "json", "--ignore-not-found")
+		if err != nil || strings.TrimSpace(string(raw)) == "" {
+			continue
+		}
+		var list struct {
+			Items []k8sNSObject `json:"items"`
+		}
+		if json.Unmarshal(raw, &list) != nil {
+			continue
+		}
+		for _, it := range list.Items {
+			l, a := it.Metadata.Labels, it.Metadata.Annotations
+			if it.Spec.SecretName == "" || !(l["app.kubernetes.io/instance"] == u.release ||
+				a["meta.helm.sh/release-name"] == u.release && a["meta.helm.sh/release-namespace"] == u.namespace || l["aerolvm.io/cluster"] == u.cluster) {
+				continue
+			}
+			if out[ns] == nil {
+				out[ns] = map[string]bool{}
+			}
+			out[ns][it.Spec.SecretName] = true
+		}
+	}
+	return out
+}
+
+// removeCellObjects deletes AerolVM's objects in a namespace the install
+// did not make, or one it keeps: the chart's that helm keeps, this cell's
+// operator objects (aerolvm.io/cluster: never another cell's), the
+// install's own Secrets, and the Secrets of this release's Certificates.
+// The worker pods stop with their grace period.
+func (un *k8sUninstaller) removeCellObjects(ctx context.Context, ns string) error {
+	un.step("deleting AerolVM's objects in namespace %s", ns)
+	for _, sel := range []string{"app.kubernetes.io/instance=" + un.u.release, "aerolvm.io/cluster=" + un.u.cluster} {
+		if err := un.write(ctx, "-n", ns, "delete", "pods,services,secrets,configmaps,serviceaccounts,roles,rolebindings,networkpolicies,certificates.cert-manager.io,issuers.cert-manager.io",
+			"-l", sel, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(un.u.timeout)); err != nil {
+			return err
+		}
+	}
+	names := []string{k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret}
+	if ns != un.u.namespace {
+		names = nil
+	}
+	for name := range un.certSecrets[ns] {
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	return un.write(ctx, append(append([]string{"-n", ns, "delete", "secret"}, names...), "--ignore-not-found")...)
+}
+
+// k8sChartClusterKinds are the cluster-wide kinds the chart makes: helm
+// uninstall takes most, but not its pre-upgrade hooks' RBAC, and the
+// agent-sandbox CRDs are kept on purpose.
+const k8sChartClusterKinds = "clusterroles,clusterrolebindings,validatingwebhookconfigurations,mutatingwebhookconfigurations,validatingadmissionpolicies,validatingadmissionpolicybindings,priorityclasses,apiservices"
+
+func (un *k8sUninstaller) removeClusterObjects(ctx context.Context) error {
+	u := un.u
+	sel := "app.kubernetes.io/name=aerolvm,app.kubernetes.io/instance=" + u.release
+	un.step("deleting the chart's cluster-wide objects (%s)", sel)
+	if err := un.write(ctx, "delete", k8sChartClusterKinds, "-l", sel, "--ignore-not-found"); err != nil {
+		return err
+	}
+	// The CRDs, unless another cell in the cluster still uses them. Not
+	// this cell's own AerolCluster: a dry run deletes nothing, so it is
+	// still there, and the real run must say the same.
+	raw, err := un.env.kubectl(ctx, "get", "aerolclusters.aerolvm.io", "-A", "-o", `jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}`)
+	var others []string
+	for _, c := range strings.Fields(string(raw)) {
+		if c != u.namespace+"/"+u.cluster {
+			others = append(others, c)
+		}
+	}
+	if err == nil && len(others) > 0 {
+		un.notes = append(un.notes, "the AerolVM CRDs stay: another AerolCluster uses them ("+strings.Join(others, ", ")+")")
+		return nil
+	}
+	if err := un.write(ctx, "delete", "crd", "aerolclusters.aerolvm.io", "aerolnodes.aerolvm.io", "--ignore-not-found"); err != nil {
+		return err
+	}
+	return un.write(ctx, "delete", "crd", "-l", sel, "--ignore-not-found")
+}
+
+// removeCAs deletes the approval policies (always the install's own, by
+// name) and, when the install made them, the cell's CAs. CAs you brought
+// (--ca existing) stay.
+func (un *k8sUninstaller) removeCAs(ctx context.Context) error {
+	if k8sHasCRD(ctx, un.env, "certificaterequestpolicies.policy.cert-manager.io") {
+		if err := un.write(ctx, "delete", "certificaterequestpolicies.policy.cert-manager.io", "aerolvm-operator-sub-ca", "aerolvm-nodes",
+			"aerolvm-operator-webhook-ca", "aerolvm-operator-webhook", "aerolvm-edge", "--ignore-not-found"); err != nil {
+			return err
+		}
+	}
+	if err := un.write(ctx, "delete", "clusterrole,clusterrolebinding", "aerolvm-cert-manager-policies", "--ignore-not-found"); err != nil {
+		return err
+	}
+	if un.mark.data["cas"] != "new" {
+		if un.mark.data["cas"] == "existing" {
+			un.notes = append(un.notes, "your CA issuers stay: the install used them (--ca existing)")
+		}
+		return nil
+	}
+	if !k8sHasCRD(ctx, un.env, "clusterissuers.cert-manager.io") {
+		return nil
+	}
+	ns := cmpOrStr(un.mark.data["ca-namespace"], "cert-manager")
+	un.step("deleting the cell's root and data-plane CAs")
+	if err := un.write(ctx, "delete", "clusterissuers.cert-manager.io", "aerolvm-root", "aerolvm-data-plane-ca", "aerolvm-selfsigned", "--ignore-not-found"); err != nil {
+		return err
+	}
+	if err := un.write(ctx, "-n", ns, "delete", "certificates.cert-manager.io", "aerolvm-root", "aerolvm-data-plane-ca", "--ignore-not-found"); err != nil {
+		return err
+	}
+	return un.write(ctx, "-n", ns, "delete", "secret", "aerolvm-root-ca", "aerolvm-data-plane-ca", "--ignore-not-found")
+}
+
+func k8sHasCRD(ctx context.Context, env k8sEnv, name string) bool {
+	raw, err := env.kubectl(ctx, "get", "crd", name, "--ignore-not-found", "-o", "name")
+	return err == nil && strings.TrimSpace(string(raw)) != ""
+}
+
+func (un *k8sUninstaller) removeApproverPolicy(ctx context.Context) error {
+	switch un.mark.data["approver-policy"] {
+	case "installed":
+	case "found":
+		un.notes = append(un.notes, "approver-policy stays: it was there before the install")
+		return nil
+	default:
+		return nil
+	}
+	un.step("removing approver-policy (the install put it in)")
+	if _, err := un.helm(ctx, "status", k8sApproverRelease, "--namespace", "cert-manager"); err == nil {
+		if err := un.helmWrite(ctx, "uninstall", k8sApproverRelease, "--namespace", "cert-manager", "--wait", "--timeout", "5m"); err != nil {
+			return err
+		}
+	}
+	return un.write(ctx, "delete", "crd", "certificaterequestpolicies.policy.cert-manager.io", "--ignore-not-found")
+}
+
+// removeCertManager deletes the pinned cert-manager manifest's objects,
+// when the install put cert-manager in; one that was there stays, with
+// every certificate of yours.
+func (un *k8sUninstaller) removeCertManager(ctx context.Context) error {
+	switch un.mark.data["cert-manager"] {
+	case "installed":
+	case "found":
+		un.notes = append(un.notes, "cert-manager stays: it was there before the install")
+		return nil
+	default:
+		return nil
+	}
+	un.step("removing cert-manager %s (the install put it in)", k8sCertManagerVersion)
+	file, err := un.certManagerManifest(ctx)
+	if err != nil {
+		return err
+	}
+	return un.write(ctx, "delete", "-f", file, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(un.u.timeout))
+}
+
+// removeZoneLabels takes off each zone label the install set, while it
+// still says the zone the install gave it.
+func (un *k8sUninstaller) removeZoneLabels(ctx context.Context) error {
+	for _, n := range k8sSortedKeys(un.mark.zoneLabels) {
+		raw, err := un.env.kubectl(ctx, "get", "node", n, "--ignore-not-found", "-o", `jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(string(raw)) != un.mark.zoneLabels[n] {
+			continue
+		}
+		un.step("taking zone label %s off node %s", un.mark.zoneLabels[n], n)
+		if err := un.write(ctx, "label", "node", n, k8sZoneLabel+"-"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// k8sNodeCheckScript runs on every node, in the node's own network
+// namespace, and prints what AerolVM left there: firewall chains and nft
+// tables named aerol*, its folders, and sandbox mounts a worker that
+// was killed did not take off. With rmSetup it first deletes the
+// br_netfilter boot file --approve-node-setup wrote (the module stays
+// loaded: unloading it could cut other pods' traffic).
+func k8sNodeCheckScript(rmSetup bool) string {
+	s := ""
+	if rmSetup {
+		s = "nsenter -t 1 -m -- rm -f /etc/modules-load.d/aerolvm-br_netfilter.conf\n"
+	}
+	return s + `left=""
+for t in iptables-legacy-save iptables-nft-save ip6tables-legacy-save ip6tables-nft-save; do
+  c="$($t 2>/dev/null | sed -n 's/^:\([^ ]*[Aa][Ee][Rr][Oo][Ll][^ ]*\) .*/\1/p' | LC_ALL=C sort -u | tr '\n' ' ')"
+  [ -z "$c" ] || left="$left $t: $c;"
+done
+n="$(nft list tables 2>/dev/null | grep -i aerol | tr '\n' ' ')"
+[ -z "$n" ] || left="$left nft: $n;"
+f="$(nsenter -t 1 -m -- sh -c 'for p in /var/lib/sandboxd /run/aerolvm /run/aerolvm-rootd /etc/modules-load.d/aerolvm-br_netfilter.conf /run/netns/*aerol*; do [ -e "$p" ] && printf "%s " "$p"; done; true')"
+[ -z "$f" ] || left="$left files: $f;"
+m="$(awk '$5 ~ /kubernetes.io~empty-dir\/(netns|isolate-jail)\// {print $5}' /proc/1/mountinfo | LC_ALL=C sort -u | tr '\n' ' ')"
+[ -z "$m" ] || left="$left mounts: $m;"
+echo "${left:- clean}" >/dev/termination-log
+`
+}
+
+func k8sNodeCheckManifest(image string, rmSetup bool) string {
+	return fmt.Sprintf(`apiVersion: v1
+kind: Namespace
+metadata:
+  name: %[1]s
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: aerolvm-uninstall-check, namespace: %[1]s }
+spec:
+  selector: { matchLabels: { app.kubernetes.io/name: aerolvm-uninstall-check } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: aerolvm-uninstall-check } }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostNetwork: true
+      hostPID: true
+      tolerations: [{ operator: Exists }]
+      initContainers:
+        - name: check
+          image: %[2]s
+          command: [sh, -c, %[3]s]
+          securityContext: { privileged: true }
+      containers:
+        - name: done
+          image: %[2]s
+          command: [sleep, infinity]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 1m, memory: 8Mi }
+            limits: { memory: 32Mi }
+`, k8sCheckNS, image, k8sYAMLString(k8sNodeCheckScript(rmSetup)))
+}
+
+// checkNodes runs the node check on every node and returns what it
+// found, then deletes it. Without an image it cannot run, and says so.
+func (un *k8sUninstaller) checkNodes(ctx context.Context) ([]string, error) {
+	if un.image == "" {
+		un.notes = append(un.notes, "the nodes were not checked: no image to run the check with (give --node-check-image, the release's aerolvm image)")
+		return []string{"nodes: not checked (no --node-check-image)"}, nil
+	}
+	un.step("checking every node for chains, folders and mounts AerolVM left")
+	rm := un.mark.data["node-setup"] != ""
+	if err := un.apply(ctx, k8sNodeCheckManifest(un.image, rm), "apply", "-f", "-"); err != nil {
+		return nil, err
+	}
+	if err := un.write(ctx, "-n", k8sCheckNS, "rollout", "status", "daemonset/aerolvm-uninstall-check", "--timeout="+k8sSeconds(un.u.timeout)); err != nil {
+		return nil, err
+	}
+	var left []string
+	if !un.u.dryRun {
+		raw, err := un.env.kubectl(ctx, "-n", k8sCheckNS, "get", "pods", "-o",
+			`jsonpath={range .items[*]}{.spec.nodeName}{"\t"}{.status.initContainerStatuses[0].state.terminated.message}{"\n"}{end}`)
+		if err != nil {
+			return nil, err
+		}
+		left = k8sNodeLeftovers(string(raw))
+	}
+	if err := un.write(ctx, "delete", "namespace", k8sCheckNS, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(un.u.timeout)); err != nil {
+		return nil, err
+	}
+	return left, nil
+}
+
+// k8sNodeLeftovers is each node whose check found something.
+func k8sNodeLeftovers(raw string) []string {
+	var left []string
+	for _, line := range strings.Split(raw, "\n") {
+		node, msg, ok := strings.Cut(line, "\t")
+		if !ok || node == "" {
+			continue
+		}
+		msg = strings.TrimSpace(msg)
+		switch msg {
+		case "clean":
+		case "":
+			left = append(left, "node "+node+": the check printed nothing")
+		default:
+			left = append(left, "node "+node+": "+msg)
+		}
+	}
+	sort.Strings(left)
+	return left
+}
+
+// leftInAPI is every object whose name has aerol in it, among the kinds
+// AerolVM and this install make.
+func (un *k8sUninstaller) leftInAPI(ctx context.Context) ([]string, error) {
+	var left []string
+	queries := [][]string{
+		{"get", "namespaces,crds," + k8sChartClusterKinds + ",storageclasses,runtimeclasses", "-o", "name"},
+		{"get", "configmaps,secrets,serviceaccounts,roles,rolebindings,services,deployments,daemonsets,statefulsets,jobs,pods", "-A", "-o", "custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name", "--no-headers"},
+	}
+	for _, crd := range []string{"clusterissuers.cert-manager.io", "issuers.cert-manager.io", "certificates.cert-manager.io", "certificaterequestpolicies.policy.cert-manager.io"} {
+		if k8sHasCRD(ctx, un.env, crd) {
+			queries = append(queries, []string{"get", crd, "-A", "-o", "custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name", "--no-headers"})
+		}
+	}
+	for _, q := range queries {
+		raw, err := un.env.kubectl(ctx, q...)
+		if err != nil {
+			return nil, fmt.Errorf("listing what is left: %w", err)
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if f := strings.Fields(line); len(f) > 0 && strings.Contains(strings.ToLower(line), "aerol") {
+				left = append(left, strings.Join(f, " "))
+			}
+		}
+	}
+	return left, nil
+}
+
+// refuseForeignCM stops the uninstall, before it deletes anything, when
+// it would remove a cert-manager or approver-policy the install put in
+// that now holds objects someone else made: removing either deletes its
+// CRDs, and every Certificate, Issuer and policy in the cluster with
+// them. --force-cert-manager deletes them anyway. A dry run says what it
+// would refuse. Only the kinds whose CRDs go: cert-manager's own when it
+// goes, and approver-policy's CertificateRequestPolicies when it does.
+func (un *k8sUninstaller) refuseForeignCM(ctx context.Context) error {
+	var kinds []string
+	if un.mark.data["cert-manager"] == "installed" {
+		kinds = append(kinds, k8sCertManagerKinds...)
+	}
+	if un.mark.data["approver-policy"] == "installed" {
+		kinds = append(kinds, k8sApproverPolicyKind)
+	}
+	if len(kinds) == 0 {
+		return nil
+	}
+	foreign, err := un.foreignCMObjects(ctx, kinds)
+	if err != nil {
+		return err
+	}
+	if len(foreign) == 0 {
+		return nil
+	}
+	msg := fmt.Sprintf("the cert-manager or approver-policy the install put in holds objects it did not make (%s): removing it deletes them, with its CRDs",
+		k8sNameList(foreign))
+	switch {
+	case un.u.forceCertManager:
+		un.step("warning: %s; --force-cert-manager deletes them", msg)
+		return nil
+	case un.u.dryRun:
+		fmt.Fprintf(un.plan, "would refuse without --force-cert-manager: %s\n", msg)
+		return nil
+	}
+	return fmt.Errorf("%s. Move them, or give --force-cert-manager to delete them with it", msg)
+}

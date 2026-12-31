@@ -38,6 +38,12 @@ func TestMain(m *testing.M) {
 	if d := m2ePrebuiltOnce.dir; d != "" {
 		_ = os.RemoveAll(d)
 	}
+	if p := eksRealCLIOnce.path; p != "" {
+		_ = os.RemoveAll(filepath.Dir(p))
+	}
+	if d := eksTestKeyOnce.dir; d != "" {
+		_ = os.RemoveAll(d)
+	}
 	os.Exit(code)
 }
 
