@@ -467,7 +467,7 @@ var errK8sCARenewal = errors.New("renewal")
 // any later run a request of that CA (a renewal, a new key) is a
 // person's to approve; the install stops and says how.
 func (i *k8sInstaller) approveTrialCA(ctx context.Context, ns, cert string) error {
-	cmAccount := "system:serviceaccount:" + i.cmNamespace + ":cert-manager"
+	cmAccount := "system:serviceaccount:" + i.cmNamespace + ":" + i.cmAccount
 	cond := func() string {
 		return fmt.Sprintf(`{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":%q}`,
 			i.now().UTC().Format(time.RFC3339))

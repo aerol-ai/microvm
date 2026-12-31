@@ -234,7 +234,7 @@ func pfMoveCAs(old, new, to string) func(*testing.T, *pfFixture) {
 
 // pfCertManager is cert-manager's controller Deployment as its v1.21 chart
 // makes it, the part preflight reads.
-const pfCertManager = `{"items":[{"metadata":{"namespace":"cert-manager"},"spec":{"template":{"spec":{"containers":[{
+const pfCertManager = `{"items":[{"metadata":{"namespace":"cert-manager"},"spec":{"template":{"spec":{"serviceAccountName":"cert-manager","containers":[{
   "args":["--v=2","--cluster-resource-namespace=$(POD_NAMESPACE)","--leader-election-namespace=kube-system","--controllers=*,-certificaterequests-approver"],
   "env":[{"name":"POD_NAMESPACE","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"metadata.namespace"}}}]}]}}}}]}`
 

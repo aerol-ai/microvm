@@ -88,7 +88,11 @@ app:
 // runs none). The operator webhook's own CA and serving certificate: the
 // chart's issuerRef names no group, and a request copies it, so those
 // select by kind and name alone.
-func k8sApprovalPolicies(ns, workerNS string, root, dp k8sIssuerRef) string {
+// cert-manager makes the requests for the gateways', workers' and
+// webhook's Certificates, so its controller's account (cmNS/cmAccount,
+// where it runs) is the requester those policies are bound to: bound to
+// another account, approver-policy approves none of them.
+func k8sApprovalPolicies(ns, workerNS string, root, dp k8sIssuerRef, cmNS, cmAccount string) string {
 	return fmt.Sprintf(`apiVersion: policy.cert-manager.io/v1alpha1
 kind: CertificateRequestPolicy
 metadata: { name: aerolvm-operator-sub-ca }
@@ -175,14 +179,15 @@ kind: ClusterRoleBinding
 metadata: { name: aerolvm-cert-manager-policies }
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: aerolvm-cert-manager-policies }
 subjects:
-  - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
-`, ns, workerNS, root.name, dp.name, root.kind, dp.kind)
+  - { kind: ServiceAccount, name: %[8]s, namespace: %[7]s }
+`, ns, workerNS, root.name, dp.name, root.kind, dp.kind, cmNS, cmAccount)
 }
 
 // k8sEdgeApprovalPolicy is the edge certificate's policy
 // (charts/aerolvm/templates/certificate.yaml): the cell's domain and the
-// names under it, for a server, and no CA. cert-manager asks for it.
-func k8sEdgeApprovalPolicy(ns, domain string) string {
+// names under it, for a server, and no CA. cert-manager asks for it,
+// as cmNS/cmAccount.
+func k8sEdgeApprovalPolicy(ns, domain, cmNS, cmAccount string) string {
 	return fmt.Sprintf(`---
 apiVersion: policy.cert-manager.io/v1alpha1
 kind: CertificateRequestPolicy
@@ -210,8 +215,8 @@ kind: RoleBinding
 metadata: { name: aerolvm-edge-policy, namespace: %[1]s }
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-edge-policy }
 subjects:
-  - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
-`, ns, domain)
+  - { kind: ServiceAccount, name: %[4]s, namespace: %[3]s }
+`, ns, domain, cmNS, cmAccount)
 }
 
 // k8sNewCAs is the cell's own root and data-plane CAs, a trial root

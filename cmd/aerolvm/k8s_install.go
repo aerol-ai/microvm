@@ -186,10 +186,12 @@ type k8sInstaller struct {
 	pin         string
 	valuesFile  string
 	markShown   bool
-	// cmNamespace is cert-manager's controller's namespace; casApproved
+	// cmNamespace and cmAccount are cert-manager's controller's namespace
+	// and service account: the requester of the CertificateRequests it
+	// makes, so the account the approval policies are bound to. casApproved
 	// says an earlier run approved the new CAs, so this one approves none.
-	cmNamespace string
-	casApproved bool
+	cmNamespace, cmAccount string
+	casApproved            bool
 	// nsNew and workerNSNew: the namespace was not there when this run
 	// looked. The record says "created" only once this run made it.
 	nsNew, workerNSNew bool
@@ -1018,9 +1020,9 @@ func (i *k8sInstaller) certManager(ctx context.Context) error {
 		return err
 	}
 	ours := i.mark.data["cert-manager"] == "installed"
-	i.cmNamespace = "cert-manager"
+	i.cmNamespace, i.cmAccount = "cert-manager", "cert-manager"
 	if found != nil {
-		i.cmNamespace = found.namespace
+		i.cmNamespace, i.cmAccount = found.namespace, found.account
 	}
 	if found == nil && !ours && k8sHasCRD(ctx, i.env, "certificates.cert-manager.io") {
 		return errors.New("cert-manager's CRDs are here, but no controller with the labels app.kubernetes.io/name=cert-manager and app.kubernetes.io/component=controller: one installed another way, or half removed. The install takes no such cert-manager over: label its controller, or remove what is left of it, then run this again")
@@ -1055,7 +1057,7 @@ func (i *k8sInstaller) certManager(ctx context.Context) error {
 	return i.write(ctx, "-n", "cert-manager", "wait", "--for=condition=Available", "deployment", "--all", "--timeout=5m")
 }
 
-type k8sFoundCertManager struct{ namespace, version string }
+type k8sFoundCertManager struct{ namespace, version, account string }
 
 // k8sFindCertManager is the cert-manager controller in the cluster, nil
 // when there is none.
@@ -1073,7 +1075,8 @@ func k8sFindCertManager(ctx context.Context, env k8sEnv) (*k8sFoundCertManager, 
 			Spec struct {
 				Template struct {
 					Spec struct {
-						Containers []struct {
+						ServiceAccountName string `json:"serviceAccountName"`
+						Containers         []struct {
 							Image string `json:"image"`
 						} `json:"containers"`
 					} `json:"spec"`
@@ -1096,7 +1099,12 @@ func k8sFindCertManager(ctx context.Context, env k8sEnv) (*k8sFoundCertManager, 
 			v = img[j+1:]
 		}
 	}
-	return &k8sFoundCertManager{namespace: it.Metadata.Namespace, version: v}, nil
+	// A pod template that names no account runs as the namespace's default.
+	account := it.Spec.Template.Spec.ServiceAccountName
+	if account == "" {
+		account = "default"
+	}
+	return &k8sFoundCertManager{namespace: it.Metadata.Namespace, version: v, account: account}, nil
 }
 
 // certManagerManifest is the pinned manifest with approval off, in a
@@ -1180,9 +1188,9 @@ func (i *k8sInstaller) approverPolicy(ctx context.Context) error {
 		}
 	}
 	i.step("writing the cell's certificate approval policies")
-	policies := k8sApprovalPolicies(o.namespace, o.workerNamespace, root, dp)
+	policies := k8sApprovalPolicies(o.namespace, o.workerNamespace, root, dp, i.cmNamespace, i.cmAccount)
 	if o.domain != "" {
-		policies += k8sEdgeApprovalPolicy(o.namespace, o.domain)
+		policies += k8sEdgeApprovalPolicy(o.namespace, o.domain, i.cmNamespace, i.cmAccount)
 	}
 	var last error
 	for try := 0; try < 12; try++ {
@@ -1548,7 +1556,11 @@ func (i *k8sInstaller) ringWrap(ctx context.Context) error {
 		return nil
 	}
 	i.step("wrapping a new data ring with the cell's key store")
-	podNS, sa, tokenSecret, caSecret := o.workerNamespace, "aerolvm-node", "", ""
+	// AWS KMS: the pod runs as the nodes' account the chart made for this
+	// release (managedValues), which carries the KMS role. The account's
+	// name follows the release: another name would be no account, or
+	// another release's.
+	podNS, sa, tokenSecret, caSecret := o.workerNamespace, k8sNodeServiceAccount(o.release), "", ""
 	if o.provider() == "vault" {
 		// The pod reads the Vault token (and CA) from their Secrets, which
 		// a pod can mount only in its own namespace.

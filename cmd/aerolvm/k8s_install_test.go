@@ -376,18 +376,19 @@ func TestK8sInstallK3sVault(t *testing.T) {
 	}
 }
 
-// A cluster that has cert-manager and approver-policy: the install uses
-// them, records them as found, never installs over them, and with
-// --ca existing makes no CA. AWS KMS through IRSA; a load balancer on
-// request; your own worker pools.
-func TestK8sInstallFoundCertManager(t *testing.T) {
+// instFoundCertManager is a cluster with cert-manager and approver-policy
+// there already, cert-manager's controller in namespace cmNS as account
+// cmAccount: your own CAs (--ca existing), AWS KMS through IRSA, a load
+// balancer and an edge domain, and your own worker pools.
+func instFoundCertManager(t *testing.T, cmNS, cmAccount string) (*instFake, *k8sInstallOptions) {
+	t.Helper()
 	instPinStubs(t)
 	f := instK3s(t)
 	f.set("get nodes -o json", `{"items":[{"metadata":{"name":"ip-10-0-1-1","labels":{"topology.kubernetes.io/zone":"eu-west-1a","pool":"w"}},
 		"status":{"capacity":{"cpu":"8","memory":"32Gi"},"allocatable":{"memory":"30000Mi"}}}]}`)
 	f.set("get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json",
-		`{"items":[{"metadata":{"namespace":"cert-manager","labels":{"app.kubernetes.io/version":"v1.19.2"}},
-		"spec":{"template":{"spec":{"containers":[{"image":"quay.io/jetstack/cert-manager-controller:v1.19.2","args":["--controllers=*,-certificaterequests-approver"]}]}}}}]}`)
+		`{"items":[{"metadata":{"namespace":"`+cmNS+`","labels":{"app.kubernetes.io/version":"v1.19.2"}},
+		"spec":{"template":{"spec":{"serviceAccountName":"`+cmAccount+`","containers":[{"image":"quay.io/jetstack/cert-manager-controller:v1.19.2","args":["--controllers=*,-certificaterequests-approver"]}]}}}}]}`)
 	f.set("get deployments -A -l app.kubernetes.io/name=cert-manager-approver-policy -o name", "deployment.apps/cert-manager-approver-policy")
 	f.set(`get clusterissuers.cert-manager.io bank-data-plane -o jsonpath={.status.conditions[?(@.type=="Ready")].status}`, "True")
 	f.set(`-n aerolvm-system get issuers.cert-manager.io bank-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}`, "True")
@@ -406,6 +407,15 @@ func TestK8sInstallFoundCertManager(t *testing.T) {
 	o.caChain = append(o.caChain, pfCA("bank data plane", root, false).cert, root.cert)
 	f.pin = k8sSPKIPin(o.caChain[0])
 	o.gatewayService, o.domain, o.acmeDNSHost = "loadbalancer", "cell.bank.example", "acme.aerol.example"
+	return f, o
+}
+
+// A cluster that has cert-manager and approver-policy: the install uses
+// them, records them as found, never installs over them, and with
+// --ca existing makes no CA. AWS KMS through IRSA; a load balancer on
+// request; your own worker pools.
+func TestK8sInstallFoundCertManager(t *testing.T) {
+	f, o := instFoundCertManager(t, "cert-manager", "cert-manager")
 	_, notes, err := instRun(t, f, o)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, notes)
@@ -924,9 +934,9 @@ func TestK8sInstallEKSShapedFiles(t *testing.T) {
 		}
 		i := &k8sInstaller{o: o, custZones: true, pin: "sha256:" + strings.Repeat("0f", 32)}
 		dp, root := i.issuers()
-		policies := k8sApprovalPolicies(o.namespace, o.workerNamespace, root, dp)
+		policies := k8sApprovalPolicies(o.namespace, o.workerNamespace, root, dp, "cert-manager", "cert-manager")
 		if edge {
-			policies += k8sEdgeApprovalPolicy(o.namespace, o.domain)
+			policies += k8sEdgeApprovalPolicy(o.namespace, o.domain, "cert-manager", "cert-manager")
 		}
 		for name, body := range map[string]string{
 			"values-managed" + suffix + ".yaml":         i.managedValues(),
