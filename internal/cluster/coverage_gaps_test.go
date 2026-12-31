@@ -471,7 +471,7 @@ func TestFollowerForwardsRemoveMemberToLeader(t *testing.T) {
 	follower, cleanupFollower := newTestCluster(t, "follower-fwd-remove", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForLeader(t, leader, 10*time.Second)
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -762,7 +762,7 @@ func TestFollowerApplyEncodedReturnsNotLeader(t *testing.T) {
 	follower, cleanupFollower := newTestCluster(t, "follower-apply-encoded", false, []string{leader.gossip.selfGossipAddr})
 	defer cleanupFollower()
 	waitForLeader(t, leader, 10*time.Second)
-	waitForVoter(t, leader, follower.nodeID, 20*time.Second)
+	waitForSteadyVoter(t, leader, follower, 20*time.Second)
 
 	payload, err := encodeCommand(command{Op: opDelete, SandboxID: "sb-follower-apply"})
 	if err != nil {

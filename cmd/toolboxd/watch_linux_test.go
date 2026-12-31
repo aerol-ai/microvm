@@ -507,9 +507,12 @@ func TestInotifyCloseFreesTheKernelHandle(t *testing.T) {
 // close frees the inotify instance and the stream slot.
 func TestFileWatchRouteWithInotify(t *testing.T) {
 	oldRuntime, oldBudget := watchRuntimeFn, fileWatchBudget
-	t.Cleanup(func() { watchRuntimeFn, fileWatchBudget = oldRuntime, oldBudget })
-	watchRuntimeFn = func() string { return watchRuntimeGvisor }
 	budget := newWatchBudget(4, 64)
+	t.Cleanup(func() {
+		waitStreamsGone(t, budget, 0)
+		watchRuntimeFn, fileWatchBudget = oldRuntime, oldBudget
+	})
+	watchRuntimeFn = func() string { return watchRuntimeGvisor }
 	fileWatchBudget = budget
 
 	root := t.TempDir()

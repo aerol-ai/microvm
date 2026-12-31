@@ -1136,7 +1136,7 @@ func TestAdoptSeedThenFollower(t *testing.T) {
 	followerCA := filepath.Join(t.TempDir(), "follower-ca")
 	follower, cleanupF := newJoinTestCluster(t, "adopt-f", false, []string{leader.gossip.selfGossipAddr}, joinClusterOpts{caDir: followerCA})
 	defer cleanupF()
-	waitForVoter(t, leader, "adopt-f", 15*time.Second)
+	waitForSteadyVoter(t, leader, follower, 15*time.Second)
 	waitForFollowerToReachLeader(t, follower, "adopt-seed", 10*time.Second)
 	// #2473: each server says over gossip whether it holds the CA key, and
 	// says it again when adopt installs one.
