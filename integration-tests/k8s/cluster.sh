@@ -35,6 +35,13 @@
 # deletes the run's NodePools and NodeClasses first, so EKS ends their
 # machines and instance profiles before the cluster goes.
 #
+# EKS Auto Mode's disks and network interfaces are left out of a filtered
+# EC2 list unless the call asks for them (--include-managed-resources).
+# AWS CLI 2.34.35 is the first that can; the version check is the same
+# floor as leak-check.sh and reap.sh. An older or unreadable CLI keeps
+# today's unmanaged cleanup: the flag is omitted, never passed to a CLI
+# that would reject it and empty those lists.
+#
 # Once the cluster is made, `up` waits until every address its API name
 # resolves to has answered from this machine three rounds in a row
 # (wait_api_reachable) before the first kubectl or Helm call, and fails if
@@ -462,6 +469,21 @@ cmd_up() {
   echo "up: $name; kubeconfig $sd/kubeconfig"
 }
 
+# Same floor as m1/leak-check.sh and reap.sh: AWS CLI 2.34.35 first has
+# --include-managed-resources. On an older or unreadable CLI the volume
+# and network interface lists omit the flag so unmanaged cleanup still runs.
+need_cli=2.34.35
+cli_raw=""
+cli_ok() {
+  local v a b c x y z
+  cli_raw="$(aws --version 2>&1 || true)"
+  cli_raw="${cli_raw%%$'\n'*}"
+  v="$(sed -n 's|^aws-cli/\([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*|\1 \2 \3|p' <<<"$cli_raw")"
+  read -r a b c <<<"$v"
+  IFS=. read -r x y z <<<"$need_cli"
+  [[ -n "$v" ]] && (( a > x || (a == x && (b > y || (b == y && c >= z))) ))
+}
+
 # remove_leftovers deletes what the cluster's own add-ons made outside
 # Terraform and can leave behind: network interfaces the VPC CNI made for a
 # node ("aws-K8S-<instance>", tagged with the cluster's name), left
@@ -471,14 +493,33 @@ cmd_up() {
 # On an Auto Mode cluster (--auto-mode) EKS makes those interfaces itself
 # and tags them eks:eks-cluster-name instead.
 remove_leftovers() {
-  local name="$1" region="$2" id tag
+  local name="$1" region="$2" id tag m="" item listed
+  if cli_ok; then
+    m=--include-managed-resources
+  else
+    echo "down: needs AWS CLI $need_cli or newer to list everything (this is: ${cli_raw:0:80}), so EKS Auto Mode's volumes and network interfaces may be hidden; everything else is cleaned up as usual" >&2
+  fi
   for tag in cluster.k8s.amazonaws.com/name eks:eks-cluster-name; do
-    for id in $(aws ec2 describe-network-interfaces --region "$region" \
+    # EC2 manages a managed interface, so it is reported, not deleted.
+    # A failed list never stops down, but it is said.
+    if listed="$(aws ec2 describe-network-interfaces ${m:+"$m"} --region "$region" \
         --filters "Name=tag:$tag,Values=$name" Name=status,Values=available \
-        --query 'NetworkInterfaces[].NetworkInterfaceId' --output text); do
-      aws ec2 delete-network-interface --region "$region" --network-interface-id "$id" &&
-        echo "down: removed a network interface the cluster's network left behind ($tag): $id"
-    done
+        --query 'NetworkInterfaces[].{id: NetworkInterfaceId, managed: Operator.Managed}' --output json)"; then
+      [[ -n "$listed" && "$listed" != None ]] || listed='[]'
+      while read -r item; do
+        [[ -n "$item" ]] || continue
+        id="$(jq -r '.id? // empty' <<<"$item" 2>/dev/null || true)"
+        [[ -n "$id" ]] || continue
+        if [[ "$(jq -r '.managed // false' <<<"$item" 2>/dev/null || echo false)" == true ]]; then
+          echo "down: keeping network interface $id: EC2 manages it and removes it with the cluster"
+          continue
+        fi
+        aws ec2 delete-network-interface --region "$region" --network-interface-id "$id" </dev/null &&
+          echo "down: removed a network interface the cluster's network left behind ($tag): $id"
+      done < <(jq -c '.[]?' <<<"$listed")
+    else
+      echo "down: listing leftover network interfaces ($tag) failed; going on" >&2
+    fi
   done
   # The AWS Load Balancer Controller's security groups and target groups,
   # when its load balancer was deleted without it (the teardown Lambda,
@@ -500,11 +541,22 @@ remove_leftovers() {
   # went first. This run's TTL too: an older run's of the same name are
   # reap.sh's to judge.
   local ttl; ttl="$(jq -r '.ttl // ""' "$(state_dir "$name")/run.tfvars.json" 2>/dev/null || true)"
-  for id in $(aws ec2 describe-volumes --region "$region" --filters "Name=tag:aerol:run,Values=$name" "Name=tag:aerol:ttl,Values=$ttl" \
-      Name=tag:aerol:purpose,Values=k8s-phase0 Name=status,Values=available --query 'Volumes[].VolumeId' --output text 2>/dev/null); do
-    aws ec2 delete-volume --region "$region" --volume-id "$id" 2>/dev/null &&
-      echo "down: removed a volume the run's claims left: $id"
-  done
+  # A managed volume is tried too: EKS does not delete the volumes Auto Mode
+  # made for claims, so a skipped one could bill for good. EC2 may refuse.
+  # A failed list or delete never stops down, but it is said.
+  if listed="$(aws ec2 describe-volumes ${m:+"$m"} --region "$region" --filters "Name=tag:aerol:run,Values=$name" "Name=tag:aerol:ttl,Values=$ttl" \
+      Name=tag:aerol:purpose,Values=k8s-phase0 Name=status,Values=available --query 'Volumes[].VolumeId' --output text)"; then
+    [[ "$listed" != None ]] || listed=""
+    for id in $listed; do
+      if aws ec2 delete-volume --region "$region" --volume-id "$id"; then
+        echo "down: removed a volume the run's claims left: $id"
+      else
+        echo "down: could not remove volume $id, which the run's claims left; reap.sh tries again once its TTL has passed" >&2
+      fi
+    done
+  else
+    echo "down: listing leftover volumes failed; going on" >&2
+  fi
   [[ "${3:-}" == with-cluster-sg ]] || return 0
   for id in $(aws ec2 describe-security-groups --region "$region" \
       --filters "Name=tag:aws:eks:cluster-name,Values=$name" --query 'SecurityGroups[].GroupId' --output text); do

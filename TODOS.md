@@ -204,31 +204,6 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
-## cluster.sh down's leftover cleanup cannot see EKS Auto Mode's disks and network interfaces (integration harness, EKS)
-
-- **What:** `remove_leftovers` in `integration-tests/k8s/cluster.sh`
-  deletes the free network interfaces and unattached volumes a run left,
-  found with filtered `describe-network-interfaces` and
-  `describe-volumes` calls. Neither asks EC2 for managed resources
-  (`--include-managed-resources`), so it cannot see the disks and network
-  interfaces EC2 manages with EKS Auto Mode's machines.
-- **Why it is safe today:** `cluster.sh down` deletes the Auto Mode
-  NodePool and then the cluster, and EKS ends the managed machines when
-  they go. After the m4p-1205a run, EC2 no longer knew its machine's
-  network interface when asked by ID. The M4 leak check runs right
-  after `cluster.sh down`. It asks for managed resources and checks each
-  ID the run recorded, so anything left fails the run. A leftover network
-  interface would also stop Terraform from deleting the run's VPC, which
-  fails the destroy.
-- **Caveat:** adding the flag needs AWS CLI 2.34.35 or newer, and a
-  failed list in `remove_leftovers` is skipped without a word. Without a
-  version check first, an older CLI would quietly stop the cleanup it
-  does today for the M1 kit, whose network interfaces and volumes are
-  not managed.
-- **Effort:** human S / CC S. **Priority:** P3.
-
----
-
 ## `aerolvm k8s verify` reads two pod-mode rules by their text (CLI, Kubernetes)
 
 - **What:** two pod-mode checks in `cmd/aerolvm/k8s_podmode.go` stop short
