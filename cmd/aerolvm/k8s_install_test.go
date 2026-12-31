@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -61,7 +62,7 @@ func instPinStubs(t *testing.T) {
 }
 
 func newInstFake(t *testing.T) *instFake {
-	return &instFake{answers: map[string][]string{}, seen: map[string]int{}, secrets: map[string][]byte{}, helmOut: map[string]string{
+	return &instFake{answers: map[string][]string{"get pods -A -o json": {`{"items":[]}`}}, seen: map[string]int{}, secrets: map[string][]byte{}, helmOut: map[string]string{
 		"show chart":   "apiVersion: v2\nname: aerolvm\nversion: 0.8.1\nappVersion: v0.8.1\n",
 		"show values":  "image:\n  registry: ghcr.io/aerol-ai\n  tag: \"\"\n  digests: { aerolvm: \"sha256:aaaa\" }\n",
 		"get values":   `{"image":{"registry":"ghcr.io/aerol-ai","tag":"","digests":{"aerolvm":"sha256:aaaa"}}}`,
@@ -220,14 +221,17 @@ func (f *instFake) record() string {
 func instK3s(t *testing.T) *instFake {
 	f := newInstFake(t)
 	f.set("version -o json", `{"serverVersion":{"major":"1","minor":"31","gitVersion":"v1.31.4+k3s1"}}`)
-	f.set("get nodes -o json", `{"items":[{"metadata":{"name":"k3s-1","labels":{"kubernetes.io/hostname":"k3s-1"}},
-		"status":{"capacity":{"cpu":"8","memory":"32716400Ki"},"allocatable":{"memory":"32716400Ki"}}}]}`)
+	f.set("get nodes -o json", `{"items":[{"metadata":{"name":"k3s-1","labels":{"kubernetes.io/hostname":"k3s-1","aerolvm.io/pool":"workers"}},
+		"status":{"capacity":{"cpu":"8","memory":"32716400Ki"},"allocatable":{"cpu":"8","memory":"32716400Ki"}}}]}`)
+	// k3s's own pods: a DaemonSet's, which may stay, and coredns, which is
+	// on no worker node here.
+	f.set("get pods -A -o json", instPods)
 	// None at first; then the one the install put in.
 	f.set("get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json", `{"items":[]}`, pfCertManager)
 	f.set("-n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type==\"Ready\")].status}", "", "True")
 	f.set("-n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type==\"Ready\")].status}", "", "True")
-	f.set(`-n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}`,
-		"aerolvm-root-1 aerolvm-root \naerolvm-data-plane-ca-1 aerolvm-data-plane-ca \nother-1 other True\n")
+	f.set("-n cert-manager get certificaterequests -o json", instRequests(instRequest("aerolvm-root-1", "aerolvm-root", nil),
+		instRequest("aerolvm-data-plane-ca-1", "aerolvm-data-plane-ca", nil), instRequest("other-1", "other", nil)))
 	root := pfCA("AerolVM test root", nil, false)
 	dp := pfCA("AerolVM test data plane", root, false)
 	f.pin = k8sSPKIPin(dp.cert)
@@ -246,7 +250,7 @@ func instOptions(f *instFake) *k8sInstallOptions {
 		apiURL: "https://api.cell-1.aerol.example", joinURL: "https://join.cell-1.aerol.example", endpoints: []string{"link.cell-1.aerol.example:443"},
 		enrollURL: "https://enroll.aerol.example", token: []byte(instPlanted), cellName: "k3s-lab", ca: "new",
 		keyStore: "vault", vaultAddr: "https://vault.bank.example:8200", vaultMount: "transit", vaultKey: "aerolvm-ring", vaultToken: []byte(instVaultPlanted),
-		labelZone: "rack-1", labelZoneNodes: map[string]string{}, workerNodes: map[string]string{}, nodeSetup: true,
+		labelZone: "rack-1", labelZoneNodes: map[string]string{}, workerNodes: map[string]string{"aerolvm.io/pool": "workers"}, nodeSetup: true,
 		enrollTimeout: 30 * time.Minute, edgeTimeout: 10 * time.Minute, probeTimeout: time.Minute}
 }
 
@@ -431,7 +435,7 @@ func TestK8sInstallRerunLinked(t *testing.T) {
 	f := instK3s(t)
 	f.set("-n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json",
 		`{"data":{"cert-manager":"installed","approver-policy":"installed","cas":"new","zone-labels":"k3s-1=rack-1"}}`)
-	f.set("get nodes -o json", `{"items":[{"metadata":{"name":"k3s-1","labels":{"topology.kubernetes.io/zone":"rack-1"}},
+	f.set("get nodes -o json", `{"items":[{"metadata":{"name":"k3s-1","labels":{"topology.kubernetes.io/zone":"rack-1","aerolvm.io/pool":"workers"}},
 		"status":{"capacity":{"cpu":"8","memory":"32716400Ki"},"allocatable":{"memory":"32716400Ki"}}}]}`)
 	f.set("get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json", pfCertManager)
 	f.set("get deployments -A -l app.kubernetes.io/name=cert-manager-approver-policy -o name", "deployment.apps/cert-manager-approver-policy")
@@ -569,7 +573,7 @@ func TestK8sInstallCommand(t *testing.T) {
 	}
 	base := []string{"k8s", "install", "--managed", "--kube-context", "k3s", "--api-url", "https://api.x", "--join-url", "https://join.x",
 		"--endpoints", "link.x:443", "--enroll-url", "https://enroll.x", "--key-store", "openbao", "--vault-addr", "https://bao.x",
-		"--vault-key", "ring", "--vault-token-file", vault, "--label-zone", "rack-1", "--no-preflight", "--no-verify", "--work-dir", filepath.Join(dir, "w")}
+		"--vault-key", "ring", "--vault-token-file", vault, "--label-zone", "rack-1", "--worker-nodes", "aerolvm.io/pool=workers", "--no-preflight", "--no-verify", "--work-dir", filepath.Join(dir, "w")}
 	h.app.stdin = strings.NewReader(instPlanted)
 	if code := h.run(append(base, "--enrollment-token-file", "-")...); code != exitOK {
 		t.Fatalf("exit %d: %s", code, h.stderr.String())
@@ -678,7 +682,7 @@ func TestK8sInstallCommand(t *testing.T) {
 	// The dry run needs no context, and prints its plan on stdout.
 	if code := h.run("k8s", "install", "--managed", "--dry-run", "--api-url", "https://api.x", "--join-url", "https://join.x", "--endpoints", "l:1",
 		"--enroll-url", "https://e.x", "--key-store", "awskms", "--kms-key-arn", "k", "--aws-region", "r", "--kms-role-arn", "role",
-		"--enrollment-token-file", token, "--label-zone", "rack-1", "--gateway-service", "loadbalancer"); code != exitOK || !strings.Contains(h.stdout.String(), "would run: helm upgrade --install") ||
+		"--enrollment-token-file", token, "--label-zone", "rack-1", "--gateway-service", "loadbalancer", "--worker-nodes", "aerolvm.io/pool=workers"); code != exitOK || !strings.Contains(h.stdout.String(), "would run: helm upgrade --install") ||
 		!strings.Contains(h.stderr.String(), "plain HTTP") || !strings.Contains(h.stderr.String(), "nothing was changed") {
 		t.Fatalf("exit %d: %s %s", code, h.stdout.String(), h.stderr.String())
 	}
@@ -935,4 +939,39 @@ func TestK8sInstallK3sValuesFile(t *testing.T) {
 	i := &k8sInstaller{o: o, pin: "sha256:" + strings.Repeat("0f", 32),
 		pool: &k8sPool{name: "general", selector: map[string]string{}, provisioner: "none", cpu: 8, gib: 32, allocMiB: 31949}, poolSize: 1}
 	instGolden(t, filepath.Join("k3s", "values-managed.yaml"), i.managedValues())
+}
+
+// instPods is k3s's own pods: svclb, a DaemonSet's pod on the worker
+// node, which may stay there, and coredns on another node.
+const instPods = `{"items":[
+	{"metadata":{"namespace":"kube-system","name":"svclb-traefik-abcde","ownerReferences":[{"kind":"DaemonSet"}]},
+	 "spec":{"nodeName":"k3s-1","containers":[{"resources":{"requests":{"cpu":"100m","memory":"64Mi"}}}]},"status":{"phase":"Running"}},
+	{"metadata":{"namespace":"kube-system","name":"coredns-1","ownerReferences":[{"kind":"ReplicaSet"}]},
+	 "spec":{"nodeName":"k3s-0","containers":[{"resources":{"requests":{"cpu":"100m","memory":"70Mi"}}}]},"status":{"phase":"Running"}},
+	{"metadata":{"namespace":"kube-system","name":"helm-install-traefik-x","ownerReferences":[{"kind":"Job"}]},
+	 "spec":{"nodeName":"k3s-1"},"status":{"phase":"Succeeded"}}]}`
+
+// instRequest is a CertificateRequest cert-manager made for cert; change
+// edits it first.
+func instRequest(name, cert string, change func(r map[string]any)) map[string]any {
+	issuer := map[string]string{"aerolvm-root": "aerolvm-selfsigned", "aerolvm-data-plane-ca": "aerolvm-root"}[cert]
+	r := map[string]any{
+		"metadata": map[string]any{"name": name, "annotations": map[string]any{"cert-manager.io/certificate-name": cert},
+			"ownerReferences": []any{map[string]any{"kind": "Certificate", "name": cert}}},
+		"spec": map[string]any{"username": "system:serviceaccount:cert-manager:cert-manager", "isCA": true,
+			"issuerRef": map[string]any{"name": cmpOrStr(issuer, "other"), "kind": "ClusterIssuer"}},
+		"status": map[string]any{},
+	}
+	if change != nil {
+		change(r)
+	}
+	return r
+}
+
+func instRequests(rs ...map[string]any) string {
+	b, err := json.Marshal(map[string]any{"items": rs})
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
 }

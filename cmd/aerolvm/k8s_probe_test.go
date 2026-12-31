@@ -835,7 +835,7 @@ func TestK8sPreflightCommandInterruptedTwice(t *testing.T) {
 		at   func(args []string) bool // the kubectl call both Ctrl-Cs come in
 		want string
 	}{
-		{"while the probes run", func(args []string) bool { return args[0] == "get" && args[1] == "pods" },
+		{"while the probes run", func(args []string) bool { return args[0] == "get" && args[1] == "pods" && !slices.Contains(args, "-A") },
 			"aerolvm: k8s preflight stopped at once (interrupt); namespace " + pfProbeNS + " may be left: aerolvm k8s preflight --cleanup deletes it"},
 		{"before the probe namespace", func([]string) bool { return true },
 			"aerolvm: k8s preflight stopped at once (interrupt)\n"},

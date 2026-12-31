@@ -2202,11 +2202,47 @@ Resources:
               # The aerolvm CLI of the release being installed, checked against
               # that release's checksums.txt. GitHub first, then the download
               # mirror (GitHub release downloads failed for hours on 2026-11-08).
+              # The release public keys a managed stack checks the CLI's checksums.txt
+              # against (checksums.txt.sig): the ones every sandboxd has built in
+              # (internal/rootswap/release-keys.pub), which the stack tests keep equal.
+              # The CLI runs the whole managed install, so who made it is checked, not
+              # only that it is the file checksums.txt names. A change here is reviewed
+              # like a change to that file.
+              RELEASE_PUBLIC_KEYS='-----BEGIN PUBLIC KEY-----
+              MCowBQYDK2VwAyEAMgf89eeSq2QP6k8liLcrPQNQRaAXrQtHZ6zsOIayM2k=
+              -----END PUBLIC KEY-----'
+
+              # release_signed <checksums.txt> <checksums.txt.sig>: a release key made
+              # the signature. The check every node makes before an upgrade.
+              release_signed() {
+                local key ok=1
+                rm -rf /tmp/release-keys && mkdir -p /tmp/release-keys
+                tr -d '\r\n' <"$2" | openssl base64 -d -A -out /tmp/release-keys/signature || return 1
+                printf '%s\n' "$RELEASE_PUBLIC_KEYS" | awk '
+                  /-----BEGIN PUBLIC KEY-----/ { n++; f = "/tmp/release-keys/key" n ".pem" }
+                  f { print > f }
+                  /-----END PUBLIC KEY-----/ { close(f); f = "" }'
+                for key in /tmp/release-keys/key*.pem; do
+                  if [ -f "$key" ] && openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in "$1" \
+                    -sigfile /tmp/release-keys/signature >/dev/null 2>&1; then
+                    ok=0
+                    break
+                  fi
+                done
+                return "$ok"
+              }
+
               aerolvm_cli() {
                 local base
                 for base in "https://github.com/aerol-ai/microvm/releases/download/v${AEROLVM_VERSION}" \
                   "https://aerolvm-downloads.s3.us-east-1.amazonaws.com/aerolvm/v${AEROLVM_VERSION}"; do
                   if fetch /tmp/checksums.txt "$base/checksums.txt" && fetch /tmp/aerolvm_linux_amd64 "$base/aerolvm_linux_amd64"; then
+                    if [ -n "${API_URL:-}" ]; then
+                      STEP="checking that an AerolVM release key signed the CLI's checksums.txt (checksums.txt.sig of ${AEROLVM_VERSION})"
+                      fetch /tmp/checksums.txt.sig "$base/checksums.txt.sig"
+                      release_signed /tmp/checksums.txt /tmp/checksums.txt.sig
+                      STEP="downloading helm, kubectl and the aerolvm CLI"
+                    fi
                     (cd /tmp && grep ' aerolvm_linux_amd64$' checksums.txt | sha256sum --check --quiet --strict -)
                     install -m 0755 /tmp/aerolvm_linux_amd64 /usr/local/bin/aerolvm
                     return 0

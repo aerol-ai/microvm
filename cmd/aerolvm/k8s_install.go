@@ -121,6 +121,10 @@ type k8sInstallOptions struct {
 	workerNodes         map[string]string
 	nodeSetup           bool
 	certManagerFile     string
+	// adoptNamespace takes a --namespace that runs others' pods;
+	// allowSharedNodes takes worker nodes that do.
+	adoptNamespace   bool
+	allowSharedNodes bool
 
 	enrollTimeout, edgeTimeout time.Duration
 	enrollBy, finishBy         time.Time
@@ -171,6 +175,10 @@ type k8sInstaller struct {
 	pin         string
 	valuesFile  string
 	markShown   bool
+	// cmNamespace is cert-manager's controller's namespace; casApproved
+	// says an earlier run approved the new CAs, so this one approves none.
+	cmNamespace string
+	casApproved bool
 }
 
 func (i *k8sInstaller) step(format string, args ...any) {
@@ -355,7 +363,7 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 	if err := k8sRefuseLabValues(cust); err != nil {
 		return err
 	}
-	if err := i.planPool(cust, nodes); err != nil {
+	if err := i.planPool(ctx, cust, nodes); err != nil {
 		return err
 	}
 	i.custZones = k8sDig(cust, "cluster", "zones") != nil
@@ -368,6 +376,21 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 	}
 	if i.mark, err = k8sReadMarker(ctx, i.env, o.namespace, o.release); err != nil {
 		return fmt.Errorf("reading ConfigMap %s/%s: %w", k8sMarkerNS, k8sMarkerName(o.namespace, o.release), err)
+	}
+	if was := i.mark.data["cell-name"]; was != "" && o.ca == "new" && was != o.cellName {
+		return fmt.Errorf("the cell's CAs were made for cell name %s: keep --cell-name %s (their names cannot change)", was, was)
+	}
+	i.casApproved = i.mark.data["cas-approved"] != ""
+	if _, err := i.claimNamespace(ctx, o.namespace, "namespace-made"); err != nil {
+		return err
+	}
+	if err := i.checkWorkerNamespace(ctx); err != nil {
+		return err
+	}
+	// The release's image, recorded so uninstall's node check can run it
+	// even after the release is gone.
+	if _, err := i.chartImage(ctx); err != nil {
+		return err
 	}
 	// Linked: the token is spent and the operator never trades again,
 	// so it is not needed, and does not go back into the cluster. A
@@ -484,14 +507,18 @@ func (i *k8sInstaller) planZones(nodes []k8sNode) error {
 	return nil
 }
 
-// planPool works out one worker pool when the values name none: every
-// node --worker-nodes selects, sized by the smallest. Its
-// allocatableMemoryMiB is that node's allocatable memory, so the worker
-// pod fits; the operator's EKS guess would ask for more than a k3s node
-// may have, or give the worker less.
-func (i *k8sInstaller) planPool(cust map[string]any, nodes []k8sNode) error {
+// planPool works out one worker pool when the values name none: the
+// nodes --worker-nodes selects (kept for AerolVM: a worker pod takes its
+// whole node), sized by the tightest. Its allocatableMemoryMiB and cpu
+// fit what that node offers after its DaemonSets, so the worker pod
+// fits; the operator's EKS guess would ask for more than a k3s node may
+// have, or give the worker less.
+func (i *k8sInstaller) planPool(ctx context.Context, cust map[string]any, nodes []k8sNode) error {
 	if k8sDig(cust, "cluster", "workerPools") != nil {
 		return nil
+	}
+	if len(i.o.workerNodes) == 0 {
+		return errors.New("--worker-nodes is required when your values name no cluster.workerPools: label the nodes kept for AerolVM's workers (kubectl label node <node> aerolvm.io/pool=workers) and give --worker-nodes aerolvm.io/pool=workers. A worker pod takes its whole node")
 	}
 	var picked []k8sNode
 	for _, n := range nodes {
@@ -502,23 +529,55 @@ func (i *k8sInstaller) planPool(cust map[string]any, nodes []k8sNode) error {
 	if len(picked) == 0 {
 		return errors.New("no node can take a worker: --worker-nodes selects none that is schedulable. Give your own cluster.workerPools in a values file, or another --worker-nodes")
 	}
-	small := picked[0]
-	for _, n := range picked[1:] {
-		if n.allocMiB < small.allocMiB {
-			small = n
+	pods, err := k8sReadPods(ctx, i.env, "")
+	if err != nil {
+		return fmt.Errorf("reading the pods on the worker nodes: %w", err)
+	}
+	ds := k8sDaemonSetUse(pods)
+	var memNode, cpuNode k8sNode
+	var memFree, cpuFree int64 = -1, -1
+	for _, n := range picked {
+		if n.memMiB <= 0 || n.cpu <= 0 {
+			return fmt.Errorf("node %s shows no CPU or memory capacity: give your own cluster.workerPools in a values file", n.name)
+		}
+		if f := n.allocMiB - ds[n.name].mib; memFree < 0 || f < memFree {
+			memNode, memFree = n, f
+		}
+		alloc := n.allocMilli
+		if alloc <= 0 {
+			alloc = n.cpu * 1000
+		}
+		if f := alloc - ds[n.name].milli; cpuFree < 0 || f < cpuFree {
+			cpuNode, cpuFree = n, f
 		}
 	}
-	gib := (small.memMiB + 1023) / 1024
-	if small.memMiB <= 0 || small.cpu <= 0 {
-		return fmt.Errorf("node %s shows no CPU or memory capacity: give your own cluster.workerPools in a values file", small.name)
+	cpu := int64(0)
+	for c := cpuNode.cpu; c >= 1; c-- {
+		if k8sWorkerMilli(c) > 0 && k8sWorkerMilli(c) <= cpuFree {
+			cpu = c
+			break
+		}
 	}
-	i.pool = &k8sPool{name: "general", selector: i.o.workerNodes, provisioner: "none", cpu: small.cpu, gib: gib, allocMiB: small.allocMiB}
+	alloc := min(memNode.allocMiB, memFree+k8sAddOnMiB)
+	if cpu == 0 || alloc < 1025 {
+		return fmt.Errorf("the worker nodes are too small: node %s offers %dm CPU and node %s %d MiB after their DaemonSets. Give your own cluster.workerPools in a values file, or bigger nodes", cpuNode.name, cpuFree, memNode.name, memFree)
+	}
+	gib := (memNode.memMiB + 1023) / 1024
+	i.pool = &k8sPool{name: "general", selector: i.o.workerNodes, provisioner: "none", cpu: cpu, gib: gib, allocMiB: alloc}
 	i.poolSize = int64(len(picked))
-	return nil
+	names := make([]string, 0, len(picked))
+	for _, n := range picked {
+		names = append(names, n.name)
+	}
+	return i.checkSharedNodes(pods, names)
 }
 
 func (i *k8sInstaller) namespaces(ctx context.Context) error {
 	o := i.o
+	if i.mark.data["namespace-made"] != "created" {
+		i.step("namespace %s is there already: using it as it is", o.namespace)
+		return nil
+	}
 	i.step("namespace %s", o.namespace)
 	// Restricted: only the chart's own pods run here (the gateways and the
 	// operator); the privileged workers have a namespace of their own.
@@ -708,6 +767,13 @@ func (i *k8sInstaller) certManager(ctx context.Context) error {
 		return err
 	}
 	ours := i.mark.data["cert-manager"] == "installed"
+	i.cmNamespace = "cert-manager"
+	if found != nil {
+		i.cmNamespace = found.namespace
+	}
+	if found == nil && !ours && k8sHasCRD(ctx, i.env, "certificates.cert-manager.io") {
+		return errors.New("cert-manager's CRDs are here, but no controller with the labels app.kubernetes.io/name=cert-manager and app.kubernetes.io/component=controller: one installed another way, or half removed. The install takes no such cert-manager over: label its controller, or remove what is left of it, then run this again")
+	}
 	if found != nil && !ours {
 		if c, err := release.CompareVersions(found.version, k8sCertManagerMin); err == nil && c < 0 {
 			return fmt.Errorf("cert-manager %s in namespace %s is too old: the cell needs %s or later. Upgrade it, then run this again", found.version, found.namespace, k8sCertManagerMin)
@@ -823,6 +889,9 @@ func (i *k8sInstaller) approverPolicy(ctx context.Context) error {
 	}
 	ours := i.mark.data["approver-policy"] == "installed"
 	dp, root := i.issuers()
+	if strings.TrimSpace(string(raw)) == "" && !ours && k8sHasCRD(ctx, i.env, "certificaterequestpolicies.policy.cert-manager.io") {
+		return errors.New("approver-policy's CRD is here, but no deployment labelled app.kubernetes.io/name=cert-manager-approver-policy: one installed another way, or half removed. The install takes no such approver-policy over: label it, or remove what is left of it, then run this again")
+	}
 	if strings.TrimSpace(string(raw)) != "" && !ours {
 		if i.mark.data["approver-policy"] == "" {
 			i.mark.data["approver-policy"] = "found"
@@ -946,6 +1015,13 @@ func (i *k8sInstaller) cas(ctx context.Context) error {
 		if err := i.write(ctx, "-n", caNS, "wait", "certificate/aerolvm-root", "certificate/aerolvm-data-plane-ca", "--for=condition=Ready", "--timeout=5m"); err != nil {
 			return err
 		}
+		if !i.casApproved {
+			// The approval is this run's, once: a later run approves none.
+			i.mark.data["cas-approved"] = i.now().UTC().Format(time.RFC3339)
+			if err := i.writeMarker(ctx); err != nil {
+				return err
+			}
+		}
 		for _, s := range []string{"aerolvm-data-plane-ca", "aerolvm-root-ca"} {
 			raw, err := i.env.kubectl(ctx, "-n", caNS, "get", "secret", s, "-o", `jsonpath={.data.tls\.crt}`)
 			if err != nil {
@@ -998,44 +1074,6 @@ func k8sPEMCerts(raw []byte) ([]*x509.Certificate, error) {
 		}
 		out = append(out, c)
 	}
-}
-
-// approveTrialCA approves a new CA's request, once. No policy lets
-// cert-manager's account get a CA, so its request waits; this approves
-// it while it has no verdict, and never again: the CA's renewal, years
-// on, waits for a person (cmctl approve).
-func (i *k8sInstaller) approveTrialCA(ctx context.Context, ns, cert string) error {
-	cond := func() string {
-		return fmt.Sprintf(`{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":%q}`,
-			i.now().UTC().Format(time.RFC3339))
-	}
-	for try := 0; try < 60; try++ {
-		ready, _ := i.env.kubectl(ctx, "-n", ns, "get", "certificate", cert, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status}`)
-		if strings.TrimSpace(string(ready)) == "True" {
-			return nil
-		}
-		reqs, _ := i.env.kubectl(ctx, "-n", ns, "get", "certificaterequests", "-o",
-			`jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}`)
-		for _, line := range strings.Split(string(reqs), "\n") {
-			f := strings.Fields(line)
-			if len(f) != 2 || f[1] != cert {
-				continue
-			}
-			// Appended to its conditions; a request with none yet has no
-			// list to append to. One that fails is tried again next round.
-			if _, err := i.env.kubectl(ctx, "-n", ns, "patch", "certificaterequest", f[0], "--subresource=status", "--type=json",
-				"-p", `[{"op":"add","path":"/status/conditions/-","value":`+cond()+`}]`); err != nil {
-				if _, err := i.env.kubectl(ctx, "-n", ns, "patch", "certificaterequest", f[0], "--subresource=status", "--type=json",
-					"-p", `[{"op":"add","path":"/status/conditions","value":[`+cond()+`]}]`); err != nil {
-					i.step("CertificateRequest %s is not approved yet; trying again", f[0])
-				}
-			}
-		}
-		if err := i.sleep(ctx); err != nil {
-			return err
-		}
-	}
-	return fmt.Errorf("the CA %s in namespace %s did not become Ready", cert, ns)
 }
 
 func (i *k8sInstaller) keyStoreSecrets(ctx context.Context) error {

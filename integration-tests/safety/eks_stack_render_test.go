@@ -75,7 +75,7 @@ case " $* " in
   *" wait certificate/aerolvm-edge "*) [ -z "${STUB_EDGE_NOT_READY:-}" ] || exit 1 ;;
   *" get certificate aerolvm-edge "*) printf '%s' "${STUB_EDGE_CERT_AT-}" ;;
   *" get certificate "*) [ -f "$WORK/approved-$(after certificate "$@")" ] && printf True ;;
-  *" get certificaterequests "*) printf '%b' "${STUB_CERT_REQUESTS-aerolvm-root-1 aerolvm-root \naerolvm-data-plane-ca-1 aerolvm-data-plane-ca \n}" ;;
+  *" get certificaterequests "*) printf '%s' "${STUB_CERT_REQUESTS-$STUB_CERT_REQUESTS_DEFAULT}" ;;
   *" patch certificaterequest "*) [ -z "${STUB_PATCH_FAIL:-}" ] || exit 1; cr="$(after certificaterequest "$@")"; : >"$WORK/approved-${cr%-*}" ;;
   *" get secret aerolvm-key-store "*) printf 'YXdza21z' ;;
   *" get secret "*) printf 'dG9rZW4=' ;;
@@ -161,6 +161,10 @@ done
 case "$out" in
   "") ;;
   */cert-manager.yaml) cp "$STUB_CERT_MANAGER" "$out" ;;
+  # A managed stack checks the CLI's checksums.txt against the release
+  # key (the test's key, in the script): $STUB_CLI_SIG signs the stub
+  # checksums.txt. With $STUB_NO_CLI_SIG the release has none.
+  */checksums.txt.sig) [ -z "${STUB_NO_CLI_SIG:-}" ] || exit 22; cp "$STUB_CLI_SIG" "$out" ;;
   # The sandboxes' issuer serves $STUB_ISSUER_DISCOVERY and
   # $STUB_ISSUER_JWKS; with $STUB_ISSUER_DOWN S3 refuses both.
   */issuer-discovery.json|*/issuer-jwks.json)
@@ -223,6 +227,11 @@ func runEKSInstaller(t *testing.T, script string, env map[string]string, chartVa
 	}
 	// The script writes its files to /tmp, as CodeBuild gives it; here
 	// each run gets its own folder.
+	if env["API_URL"] != "" {
+		// A managed stack checks the CLI's release signature: here with
+		// the test's key in place of the release key.
+		script = eksTestReleaseKey(t, script)
+	}
 	path := filepath.Join(dir, "installer.sh")
 	if err := os.WriteFile(path, []byte(strings.ReplaceAll(script, "/tmp", work)), 0o600); err != nil {
 		t.Fatal(err)
@@ -234,7 +243,9 @@ func runEKSInstaller(t *testing.T, script string, env map[string]string, chartVa
 		"STUB_CHART_CRDS="+filepath.Join(repoRoot(t), "charts", "aerolvm", "crds", "aerolvm.io_aerolclusters.yaml"),
 		"STUB_CERT_MANAGER="+filepath.Join(repoRoot(t), "integration-tests", "safety", "testdata", "eks_stack", "cert-manager-controller.yaml"),
 		"STUB_SECRETS="+secrets, `STUB_HELM_VALUES={"image": {"registry": "ghcr.io/aerol-ai", "tag": ""}}`,
-		"STUB_CM_DEPLOY="+eksStubCertManagerDeploy)
+		"STUB_CM_DEPLOY="+eksStubCertManagerDeploy,
+		"STUB_CERT_REQUESTS_DEFAULT="+eksCertRequests([3]string{"aerolvm-root-1", "aerolvm-root", ""}, [3]string{"aerolvm-data-plane-ca-1", "aerolvm-data-plane-ca", ""}),
+		"STUB_CLI_SIG="+eksCLISignature(t, "0000 aerolvm_linux_amd64\n"))
 	if env["API_URL"] != "" {
 		cmd.Env = append(cmd.Env, "AEROLVM_REAL="+eksRealCLI(t))
 	}

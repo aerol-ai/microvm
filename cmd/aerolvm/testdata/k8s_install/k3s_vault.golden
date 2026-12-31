@@ -1,7 +1,11 @@
 kubectl version -o json
 helm show chart oci://ghcr.io/aerol-ai/charts/aerolvm
 kubectl get nodes -o json
+kubectl get pods -A -o json
 kubectl -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
+kubectl get namespace aerolvm-system --ignore-not-found -o name
+kubectl get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name} {.metadata.annotations.meta\.helm\.sh/release-name} {.metadata.annotations.meta\.helm\.sh/release-namespace}
+helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.1
 kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name
 kubectl -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name
 kubectl apply --server-side --field-manager=aerolvm-install -f -
@@ -12,10 +16,14 @@ metadata:
   namespace: kube-system
   labels: { app.kubernetes.io/managed-by: aerolvm-install }
 data:
+  cell-name: "k3s-lab"
   cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
 ---- end
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
@@ -33,14 +41,17 @@ metadata:
   namespace: kube-system
   labels: { app.kubernetes.io/managed-by: aerolvm-install }
 data:
+  cell-name: "k3s-lab"
   cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"
 ---- end
 kubectl label node k3s-1 topology.kubernetes.io/zone=rack-1
-helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.1
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
 kind: ConfigMap
@@ -49,12 +60,15 @@ metadata:
   namespace: kube-system
   labels: { app.kubernetes.io/managed-by: aerolvm-install }
 data:
+  cell-name: "k3s-lab"
   cluster: "aerolvm"
   image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"
 ---- end
 kubectl apply --server-side --field-manager=aerolvm-install -f -
@@ -77,6 +91,8 @@ spec:
       enableServiceLinks: false
       hostPID: true
       tolerations: [{ operator: Exists }]
+      nodeSelector:
+        "aerolvm.io/pool": "workers"
       initContainers:
         - name: br-netfilter
           image: ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa
@@ -98,6 +114,7 @@ spec:
 ---- end
 kubectl -n aerolvm-node-setup rollout status daemonset/aerolvm-node-setup --timeout=5m
 kubectl get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
+kubectl get crd certificates.cert-manager.io --ignore-not-found -o name
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
 kind: ConfigMap
@@ -106,18 +123,22 @@ metadata:
   namespace: kube-system
   labels: { app.kubernetes.io/managed-by: aerolvm-install }
 data:
+  cell-name: "k3s-lab"
   cert-manager: "installed"
   cluster: "aerolvm"
   image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"
 ---- end
 kubectl apply --server-side --force-conflicts -f <work>/cert-manager.yaml
 kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
 kubectl get deployments -A -l app.kubernetes.io/name=cert-manager-approver-policy -o name
+kubectl get crd certificaterequestpolicies.policy.cert-manager.io --ignore-not-found -o name
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
 kind: ConfigMap
@@ -127,13 +148,16 @@ metadata:
   labels: { app.kubernetes.io/managed-by: aerolvm-install }
 data:
   approver-policy: "installed"
+  cell-name: "k3s-lab"
   cert-manager: "installed"
   cluster: "aerolvm"
   image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"
 ---- end
 helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d <work>
@@ -249,13 +273,16 @@ data:
   approver-policy: "installed"
   ca-namespace: "cert-manager"
   cas: "new"
+  cell-name: "k3s-lab"
   cert-manager: "installed"
   cluster: "aerolvm"
   image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"
 ---- end
 kubectl apply -f -
@@ -297,14 +324,38 @@ metadata: { name: aerolvm-data-plane-ca }
 spec: { ca: { secretName: aerolvm-data-plane-ca } }
 ---- end
 kubectl -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
-kubectl -n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}
+kubectl -n cert-manager get certificaterequests -o json
 kubectl -n cert-manager patch certificaterequest aerolvm-root-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":"2026-12-31T00:00:00Z"}}]
 kubectl -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
 kubectl -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
-kubectl -n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}
+kubectl -n cert-manager get certificaterequests -o json
 kubectl -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":"2026-12-31T00:00:00Z"}}]
 kubectl -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
 kubectl -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca --for=condition=Ready --timeout=5m
+kubectl apply --server-side --field-manager=aerolvm-install -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerolvm-install.aerolvm-system.aerolvm
+  namespace: kube-system
+  labels: { app.kubernetes.io/managed-by: aerolvm-install }
+data:
+  approver-policy: "installed"
+  ca-namespace: "cert-manager"
+  cas: "new"
+  cas-approved: "2026-12-31T00:00:00Z"
+  cell-name: "k3s-lab"
+  cert-manager: "installed"
+  cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
+  namespace: "aerolvm-system"
+  namespace-made: "created"
+  node-setup: "br_netfilter"
+  release: "aerolvm"
+  worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
+  zone-labels: "k3s-1=rack-1"
+---- end
 kubectl -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}
 kubectl -n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}
 kubectl -n aerolvm-system create secret generic aerolvm-data-plane-ca-chain --from-file=ca.crt=/dev/stdin --dry-run=client -o yaml <<< (2 certificates)
@@ -350,6 +401,8 @@ cluster:
   workerPools:
     - name: general
       runtimes: [gvisor]
+      nodeSelector:
+        "aerolvm.io/pool": "workers"
       machine: { cpu: 8, memoryGiB: 32, allocatableMemoryMiB: 31949 }
       minWorkers: 1
       maxWorkers: 1

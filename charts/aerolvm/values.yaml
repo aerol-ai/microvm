@@ -1280,7 +1280,8 @@ cluster:
       # ClusterIP for a remote cell (cluster.orchestrator.remote): its
       # gateways serve the API in plain HTTP until it has an edge, which
       # must not face the internet. Set LoadBalancer or NodePort to publish
-      # them. Up to chart 0.8.1 a remote cell got LoadBalancer here too.
+      # them. Up to chart 0.8.1 a remote cell got LoadBalancer here too; on an
+      # upgrade, a gateway Service that is a LoadBalancer already stays one.
       type: ""
       annotations: {}
       # false: the load balancer Service gets no NodePort for 443 and 2220

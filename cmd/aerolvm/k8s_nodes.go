@@ -31,6 +31,7 @@ type k8sNode struct {
 	cpu        int64 // capacity, whole CPUs
 	memMiB     int64 // capacity
 	allocMiB   int64 // allocatable memory
+	allocMilli int64 // allocatable CPU, millicores
 }
 
 func (n k8sNode) matches(sel map[string]string) bool {
@@ -79,6 +80,7 @@ func k8sReadNodes(ctx context.Context, env k8sEnv) ([]k8sNode, error) {
 		n.cpu, _ = k8sQuantityCPU(it.Status.Capacity["cpu"])
 		n.memMiB, _ = k8sQuantityMiB(it.Status.Capacity["memory"])
 		n.allocMiB, _ = k8sQuantityMiB(it.Status.Allocatable["memory"])
+		n.allocMilli = k8sQuantityMilli(it.Status.Allocatable["cpu"])
 		out = append(out, n)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
@@ -150,7 +152,7 @@ const k8sAddOnMiB = 1024
 
 const (
 	k8sPreZones        = "node zones"
-	k8sPreWorkerMemory = "worker memory"
+	k8sPreWorkerMemory = "worker size"
 )
 
 func k8sRenderedZones(r *k8sRendered) []string {
@@ -267,15 +269,42 @@ func k8sNum(v any) int64 {
 	return 0
 }
 
+// k8sDSUse is what a node's DaemonSet pods ask for.
+type k8sDSUse struct{ milli, mib int64 }
+
+// k8sDaemonSetUse sums, per node, the requests of the DaemonSet pods that
+// run there: they keep their room when the worker pod comes.
+func k8sDaemonSetUse(pods []k8sNodePod) map[string]k8sDSUse {
+	use := map[string]k8sDSUse{}
+	for _, p := range pods {
+		if p.daemonSet() && !p.done() && p.node != "" {
+			u := use[p.node]
+			u.milli += p.cpuMilli
+			u.mib += p.memMiB
+			use[p.node] = u
+		}
+	}
+	return use
+}
+
+// k8sWorkerMilli is the CPU the worker pod asks for on a machine of cpu
+// CPUs (operator podspec.go workerPodSize; this copy must match it): 97%
+// of the machine, less 0.5 CPU, in whole tenths.
+func k8sWorkerMilli(cpu int64) int64 {
+	return max((cpu*970-500)/100*100, 0)
+}
+
 // k8sPreflightWorkerMemory checks, per worker pool, that the worker pod
-// fits the pool's nodes. The pod asks for nearly the whole machine: the
-// pool's allocatableMemoryMiB less 1 GiB, or, unset, the operator's EKS
-// guess. A node that offers less never takes it, and the pod waits in
-// Pending with no word why in AerolVM.
-func k8sPreflightWorkerMemory(nodes []k8sNode, nodesErr error, pools []k8sPool) []k8sCheck {
+// fits the pool's nodes, in memory and in CPU. The pod asks for nearly
+// the whole machine: the pool's allocatableMemoryMiB less 1 GiB (or,
+// unset, the operator's EKS guess), and 97% of its CPUs less 0.5. A node
+// offers its allocatable (the kubelet's reserve is out already) less
+// what its DaemonSet pods ask for. A node that offers less never takes
+// the pod, which waits in Pending with no word why in AerolVM.
+func k8sPreflightWorkerMemory(nodes []k8sNode, nodesErr error, pools []k8sPool, ds map[string]k8sDSUse) []k8sCheck {
 	const name = k8sPreWorkerMemory
 	if nodesErr != nil {
-		return []k8sCheck{{Name: name, Result: k8sWarn, Detail: "the nodes could not be read (" + nodesErr.Error() + "): check that each worker pool's machine.allocatableMemoryMiB is no more than its nodes' allocatable memory"}}
+		return []k8sCheck{{Name: name, Result: k8sWarn, Detail: "the nodes could not be read (" + nodesErr.Error() + "): check that each worker pool's machine fits its nodes"}}
 	}
 	var checks []k8sCheck
 	for _, p := range pools {
@@ -284,31 +313,57 @@ func k8sPreflightWorkerMemory(nodes []k8sNode, nodesErr error, pools []k8sPool) 
 		if want <= 0 {
 			want, from = k8sEKSAllocatableMiB(p.cpu, p.gib), fmt.Sprintf("the EKS figure for %d CPUs and %d GiB, as allocatableMemoryMiB is not set", p.cpu, p.gib)
 		}
-		var small *k8sNode
+		memAsk, cpuAsk := want-k8sAddOnMiB, k8sWorkerMilli(p.cpu)
+		var memNode, cpuNode *k8sNode
+		var memFree, cpuFree int64
 		for i := range nodes {
 			n := &nodes[i]
 			if !n.matches(p.selector) || n.allocMiB <= 0 {
 				continue
 			}
-			if small == nil || n.allocMiB < small.allocMiB {
-				small = n
+			if f := n.allocMiB - ds[n.name].mib; memNode == nil || f < memFree {
+				memNode, memFree = n, f
+			}
+			if n.allocMilli > 0 {
+				if f := n.allocMilli - ds[n.name].milli; cpuNode == nil || f < cpuFree {
+					cpuNode, cpuFree = n, f
+				}
 			}
 		}
-		if small == nil {
+		if memNode == nil {
 			if p.provisioner != "none" {
-				checks = append(checks, k8sCheck{Name: row, Result: k8sInfo, Detail: fmt.Sprintf("no node of the pool yet: %s makes them. The worker pod will ask for %d MiB (%s, less %d MiB)", p.provisioner, want-k8sAddOnMiB, from, k8sAddOnMiB)})
+				checks = append(checks, k8sCheck{Name: row, Result: k8sInfo, Detail: fmt.Sprintf("no node of the pool yet: %s makes them. The worker pod will ask for %d MiB (%s, less %d MiB) and %dm CPU", p.provisioner, memAsk, from, k8sAddOnMiB, cpuAsk)})
 				continue
 			}
 			checks = append(checks, k8sCheck{Name: row, Result: k8sWarn, Detail: "no node has the pool's nodeSelector labels, and its provisioner is none: no worker of the pool can start"})
 			continue
 		}
-		if want > small.allocMiB {
-			checks = append(checks, k8sCheck{Name: row, Result: k8sFail, Detail: fmt.Sprintf(
-				"the worker pod would ask for %d MiB (%d, %s, less %d MiB for DaemonSets), and node %s offers %d MiB: it would never start. Set machine.allocatableMemoryMiB: %d in the pool, the allocatable memory of its smallest node (kubectl get node %s -o jsonpath='{.status.allocatable.memory}', in MiB)",
-				want-k8sAddOnMiB, want, from, k8sAddOnMiB, small.name, small.allocMiB, small.allocMiB, small.name)})
+		var bad []string
+		if memAsk > memFree {
+			fit := min(memNode.allocMiB, memFree+k8sAddOnMiB)
+			bad = append(bad, fmt.Sprintf("the worker pod would ask for %d MiB (%d, %s, less %d MiB), and node %s offers %d MiB (%d allocatable, less %d MiB its DaemonSets ask for): set machine.allocatableMemoryMiB: %d in the pool (kubectl get node %s -o jsonpath='{.status.allocatable.memory}', in MiB, less what the DaemonSets ask beyond 1 GiB)",
+				memAsk, want, from, k8sAddOnMiB, memNode.name, memFree, memNode.allocMiB, ds[memNode.name].mib, fit, memNode.name))
+		}
+		if cpuNode != nil && cpuAsk > cpuFree {
+			fit := int64(0)
+			for c := p.cpu; c >= 1; c-- {
+				if k8sWorkerMilli(c) <= cpuFree {
+					fit = c
+					break
+				}
+			}
+			bad = append(bad, fmt.Sprintf("the worker pod would ask for %dm CPU (machine.cpu %d), and node %s offers %dm (%dm allocatable, less %dm its DaemonSets ask for): set machine.cpu: %d in the pool",
+				cpuAsk, p.cpu, cpuNode.name, cpuFree, cpuNode.allocMilli, ds[cpuNode.name].milli, fit))
+		}
+		if len(bad) > 0 {
+			checks = append(checks, k8sCheck{Name: row, Result: k8sFail, Detail: strings.Join(bad, "; ") + ". Until then it never starts"})
 			continue
 		}
-		checks = append(checks, k8sCheck{Name: row, Result: k8sPass, Detail: fmt.Sprintf("the worker pod asks for %d MiB; node %s, the smallest of the pool, offers %d MiB", want-k8sAddOnMiB, small.name, small.allocMiB)})
+		detail := fmt.Sprintf("the worker pod asks for %d MiB; node %s, the tightest of the pool, offers %d MiB after its DaemonSets", memAsk, memNode.name, memFree)
+		if cpuNode != nil {
+			detail += fmt.Sprintf("; %dm CPU, and node %s offers %dm", cpuAsk, cpuNode.name, cpuFree)
+		}
+		checks = append(checks, k8sCheck{Name: row, Result: k8sPass, Detail: detail})
 	}
 	return checks
 }

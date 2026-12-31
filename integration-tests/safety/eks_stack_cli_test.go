@@ -1,12 +1,21 @@
 package safety
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -67,4 +76,129 @@ func eksRealCLI(t *testing.T) string {
 		t.Fatal(eksRealCLIOnce.err)
 	}
 	return eksRealCLIOnce.path
+}
+
+// eksCertRequests is cert-manager's CertificateRequests as kubectl get -o
+// json lists them: each {name, the Certificate it is for, its verdict
+// (Approved, Denied, or "" for none)}, made by cert-manager's account for
+// a CA from the issuer the Certificate names.
+func eksCertRequests(reqs ...[3]string) string {
+	issuer := map[string]string{"aerolvm-root": "aerolvm-selfsigned", "aerolvm-data-plane-ca": "aerolvm-root"}
+	items := []any{}
+	for _, r := range reqs {
+		status := map[string]any{}
+		if r[2] != "" {
+			status["conditions"] = []any{map[string]any{"type": r[2], "status": "True"}}
+		}
+		items = append(items, map[string]any{
+			"metadata": map[string]any{"name": r[0], "annotations": map[string]any{"cert-manager.io/certificate-name": r[1]},
+				"ownerReferences": []any{map[string]any{"kind": "Certificate", "name": r[1]}}},
+			"spec": map[string]any{"username": "system:serviceaccount:cert-manager:cert-manager", "isCA": true,
+				"issuerRef": map[string]any{"name": issuer[r[1]], "kind": "ClusterIssuer"}},
+			"status": status,
+		})
+	}
+	b, _ := json.Marshal(map[string]any{"items": items})
+	return string(b)
+}
+
+var eksTestKeyOnce struct {
+	sync.Once
+	key ed25519.PrivateKey
+	pem string
+	dir string
+}
+
+func eksTestKey(t *testing.T) (ed25519.PrivateKey, string) {
+	t.Helper()
+	eksTestKeyOnce.Do(func() {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			panic(err)
+		}
+		der, err := x509.MarshalPKIXPublicKey(pub)
+		if err != nil {
+			panic(err)
+		}
+		eksTestKeyOnce.key = priv
+		eksTestKeyOnce.pem = strings.TrimSpace(string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})))
+		if eksTestKeyOnce.dir, err = os.MkdirTemp("", "eks-sig-"); err != nil {
+			panic(err)
+		}
+	})
+	return eksTestKeyOnce.key, eksTestKeyOnce.pem
+}
+
+// eksTestReleaseKey puts the test's key in the installer script in place
+// of the release keys, as a 14-space-indented block becomes in the
+// script CodeBuild gets.
+func eksTestReleaseKey(t *testing.T, script string) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?s)\nRELEASE_PUBLIC_KEYS='(.*?)'\n`).FindStringSubmatchIndex(script)
+	if m == nil {
+		t.Fatal("the installer has no RELEASE_PUBLIC_KEYS")
+	}
+	_, key := eksTestKey(t)
+	return script[:m[2]] + key + script[m[3]:]
+}
+
+// eksCLISignature is a file with the test key's signature over body, as a
+// release's checksums.txt.sig holds it (base64).
+func eksCLISignature(t *testing.T, body string) string {
+	t.Helper()
+	priv, _ := eksTestKey(t)
+	sum := sha256.Sum256([]byte(body))
+	p := filepath.Join(eksTestKeyOnce.dir, hex.EncodeToString(sum[:8])+".sig")
+	if err := os.WriteFile(p, []byte(base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(body)))+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// The keys a managed stack checks the CLI with are the ones every
+// sandboxd has built in: one release key, one list.
+func TestEKSStackReleaseKeysMatchTheNodes(t *testing.T) {
+	m := regexp.MustCompile(`(?s)\nRELEASE_PUBLIC_KEYS='(.*?)'\n`).FindStringSubmatch(eksInstallerScript(t, eksStack(t)))
+	if m == nil {
+		t.Fatal("the installer has no RELEASE_PUBLIC_KEYS")
+	}
+	raw, err := os.ReadFile(filepath.Join(repoRoot(t), "internal", "rootswap", "release-keys.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, want := publicKeyBlocks(t, []byte(m[1])), publicKeyBlocks(t, raw)
+	if len(want) == 0 || !slices.Equal(got, want) {
+		t.Fatalf("the stack's RELEASE_PUBLIC_KEYS = %q, internal/rootswap/release-keys.pub = %q", got, want)
+	}
+}
+
+// A managed stack runs the whole install with the CLI it downloads, so it
+// runs only a CLI whose checksums.txt a release key signed: a signature
+// over something else, or none, stops it before the cluster is touched.
+func TestEKSStackManagedChecksTheCLISignature(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]string
+	}{
+		{"a signature over another checksums.txt", map[string]string{"STUB_CLI_SIG": eksCLISignature(t, "0000 another\n")}},
+		{"no signature", map[string]string{"STUB_NO_CLI_SIG": "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run, _ := managedRun(t, eksManagedInstallerEnv(), tc.extra)
+			status, reason, _ := eksRunAnswer(run)
+			if status != "FAILED" || !strings.Contains(reason, "checking that an AerolVM release key signed the CLI's checksums.txt") {
+				t.Fatalf("the installer answered %s %q\n%s", status, reason, run.output)
+			}
+			for _, s := range []string{"aerolvm k8s", "aws eks update-kubeconfig", "kubectl "} {
+				if strings.Contains(run.log, s) {
+					t.Errorf("the installer ran %q with an unsigned CLI", s)
+				}
+			}
+		})
+	}
+	// A default stack is not changed: it checks checksums.txt, as before.
+	run := runEKSInstaller(t, eksInstallerScript(t, eksStack(t)), eksInstallerEnv(), eksChartValues(t), map[string]string{"STUB_NO_CLI_SIG": "1"})
+	if status, reason, _ := eksRunAnswer(run); status != "SUCCESS" {
+		t.Fatalf("a default stack answered %s %q", status, reason)
+	}
 }

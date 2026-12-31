@@ -1,6 +1,12 @@
 kubectl -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
 kubectl get crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io --ignore-not-found -o name
 kubectl -n aerolvm-system get aerolnodes -o json
+kubectl get crd certificates.cert-manager.io --ignore-not-found -o name
+kubectl get crd issuers.cert-manager.io --ignore-not-found -o name
+kubectl get crd clusterissuers.cert-manager.io --ignore-not-found -o name
+kubectl get clusterissuers.cert-manager.io -A -o json
+kubectl get crd certificaterequestpolicies.policy.cert-manager.io --ignore-not-found -o name
+kubectl get certificaterequestpolicies.policy.cert-manager.io -A -o json
 kubectl -n aerolvm-system delete aerolcluster aerolvm --ignore-not-found --wait=true --timeout=600s
 helm status aerolvm --namespace aerolvm-system --kube-context k3s
 helm uninstall aerolvm --namespace aerolvm-system --wait --timeout 600s --kube-context k3s

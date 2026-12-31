@@ -87,6 +87,9 @@ func (i *k8sInstaller) writeMarker(ctx context.Context) error {
 	i.mark.data["worker-namespace"] = o.workerNamespace
 	i.mark.data["release"] = o.release
 	i.mark.data["cluster"] = o.cluster
+	if o.ca == "new" && o.cellName != "" {
+		i.mark.data["cell-name"] = o.cellName
+	}
 	if i.image != "" {
 		i.mark.data["image"] = i.image
 	}
@@ -310,6 +313,8 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&labelNodes, "label-zone-nodes", "", "")
 	fs.StringVar(&workerNodes, "worker-nodes", "", "")
 	fs.BoolVar(&approval, "approve-node-setup", false, "")
+	fs.BoolVar(&o.adoptNamespace, "adopt-namespace", false, "")
+	fs.BoolVar(&o.allowSharedNodes, "allow-shared-nodes", false, "")
 	fs.StringVar(&o.certManagerFile, "cert-manager-manifest", "", "")
 	fs.DurationVar(&o.enrollTimeout, "enroll-timeout", 30*time.Minute, "")
 	fs.DurationVar(&o.edgeTimeout, "edge-timeout", 10*time.Minute, "")
@@ -369,6 +374,26 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	if len(o.labelZoneNodes) > 0 && o.labelZone == "" {
 		return usage("--label-zone-nodes needs --label-zone")
 	}
+	if err := k8sCheckNames(map[string]string{"--namespace": o.namespace, "--worker-namespace": o.workerNamespace, "--release": o.release,
+		"--cluster": o.cluster, "--cell-name": o.cellName}, k8sDNSLabel, "a Kubernetes name (lower case letters, digits and -, at most 63)"); err != nil {
+		return usage("%v", err)
+	}
+	if err := k8sCheckNames(map[string]string{"--label-zone": o.labelZone}, k8sLabelValue, "a label value"); err != nil {
+		return usage("%v", err)
+	}
+	if err := k8sCheckNames(map[string]string{"--domain": o.domain}, k8sDNSName, "a DNS name"); err != nil {
+		return usage("%v", err)
+	}
+	for flag, sel := range map[string]map[string]string{"--label-zone-nodes": o.labelZoneNodes, "--worker-nodes": o.workerNodes} {
+		if err := k8sSelectorOK(flag, sel); err != nil {
+			return usage("%v", err)
+		}
+	}
+	for _, ns := range []string{o.namespace, o.workerNamespace} {
+		if k8sSystemNamespace(ns) {
+			return usage("%s is a system namespace: the cell takes namespaces of its own", ns)
+		}
+	}
 	if o.enrollBy, err = k8sUnixTime(enrollBy); err != nil {
 		return usage("--enroll-by: %v", err)
 	}
@@ -392,6 +417,9 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 		}
 		if o.rootIssuer, err = k8sParseIssuerRef(rootIssuer); err != nil {
 			return usage("--root-issuer: %v", err)
+		}
+		if err := k8sCheckNames(map[string]string{"--data-plane-issuer": o.dataPlaneIssuer.name, "--root-issuer": o.rootIssuer.name}, k8sDNSSubdomain, "an issuer's name"); err != nil {
+			return usage("%v", err)
 		}
 		if o.dataPlaneIssuer == o.rootIssuer {
 			return usage("--data-plane-issuer and --root-issuer must differ: the root signs the orchestrator's sub-CA, and must not sign the gateways and workers too")

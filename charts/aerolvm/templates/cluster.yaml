@@ -468,8 +468,19 @@ spec:
       {{- toYaml .Values.cluster.gateways.resources | nindent 6 }}
     service:
       {{- /* Unset: ClusterIP on a remote cell, whose gateways serve plain
-      HTTP until it has an edge; a set type always wins. */}}
-      type: {{ .Values.cluster.gateways.service.type | default (ternary "ClusterIP" "LoadBalancer" $isRemote) }}
+      HTTP until it has an edge; a set type always wins. On an upgrade, a
+      gateway Service that is a LoadBalancer already (the default up to
+      chart 0.8.1) stays one, so its address is not lost. helm template has
+      no cluster to look in, so it renders ClusterIP. */}}
+      {{- $svcType := .Values.cluster.gateways.service.type }}
+      {{- if not $svcType }}
+      {{- $svcType = ternary "ClusterIP" "LoadBalancer" $isRemote }}
+      {{- $existing := lookup "v1" "Service" .Release.Namespace (printf "%s-gateway" .Values.cluster.name) | default dict }}
+      {{- if and $isRemote (eq (dig "spec" "type" "" $existing) "LoadBalancer") }}
+      {{- $svcType = "LoadBalancer" }}
+      {{- end }}
+      {{- end }}
+      type: {{ $svcType }}
       {{- /* edge.records: externalDNS adds ExternalDNS's hostname annotation;
       one set in cluster.gateways.service.annotations wins. Behind the
       bank's Gateway, ExternalDNS reads the routes' hostnames instead. */}}

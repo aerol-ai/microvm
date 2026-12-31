@@ -2242,6 +2242,7 @@ Usage: aerolvm k8s install --managed --kube-context <name>
                            [--gateway-service clusterip|nodeport|loadbalancer]
                            [--zones a,b,c] [--label-zone <zone> [--label-zone-nodes k=v]]
                            [--worker-nodes k=v] [--approve-node-setup]
+                           [--adopt-namespace] [--allow-shared-nodes]
                            [--cert-manager-manifest <file>] [--config <file>]
                            [--enroll-timeout 30m] [--edge-timeout 10m]
                            [--no-preflight] [--no-probes] [--no-verify] [--dry-run]
@@ -2283,22 +2284,34 @@ key store other than the one the cell's ring is wrapped with, and a chart
 older than v0.8.1. Without --label-zone it labels no node: every AerolVM
 pod is pinned to its node's topology.kubernetes.io/zone, and --label-zone
 labels the nodes that have none (--label-zone-nodes picks them). With no
-cluster.workerPools in your values it makes one pool of the nodes
---worker-nodes picks, sized by the smallest node's allocatable memory.
+cluster.workerPools in your values it needs --worker-nodes: nodes kept
+for AerolVM, as a worker pod takes its whole node at a high priority. It
+makes one pool of them, sized by what the tightest offers after its
+DaemonSets, and refuses nodes that run other workloads (DaemonSets
+aside) unless --allow-shared-nodes. It takes no system namespace
+(kube-*, default, cert-manager), and a namespace that is there and runs
+others' pods only with --adopt-namespace. It refuses cert-manager or
+approver-policy CRDs with no controller it can find. It approves the
+new CAs' first requests once, only those cert-manager made for them,
+and never on a later run: a renewal waits for a person (cmctl approve).
 --approve-node-setup runs a privileged DaemonSet that loads br_netfilter
 on each node, now and at boot. The gateways' Service is ClusterIP unless
 --gateway-service or your values say otherwise. --dry-run reads the
 cluster and prints every change instead, with each Secret by name only.
 It records what it made in ConfigMap kube-system/aerolvm-install.<namespace>.<release>.
 Exit status: 0 when linked, 3 when the cell has not linked by the end of
---enroll-timeout (run it again to keep waiting), 1 on a failure.
+--enroll-timeout, or its edge certificate is not ready by the end of
+--edge-timeout (run it again to keep waiting), 1 on a failure.
 
 uninstall takes off what install put on: the AerolCluster (while the
-operator still runs), the release, the cell's namespaces, the chart's
-cluster-wide objects and CRDs (unless another cell uses them), the CAs it
-made, and the approval policies. cert-manager, approver-policy and zone
-labels go only when install's record says it put them there; one that was
-there before stays. It refuses while sandboxes run, unless --force. Then a
+operator still runs), the release, the namespaces the install made (in
+one it found, AerolVM's objects only), the chart's cluster-wide objects
+and CRDs (unless another cell uses them), the CAs it made, and the
+approval policies. cert-manager, approver-policy and zone labels go only
+when install's record says it put them there; one that was there before
+stays. It refuses while sandboxes run, and when the cert-manager or
+approver-policy it would remove holds objects it did not make (they go
+with its CRDs), unless --force. Then a
 DaemonSet looks on every node for firewall chains, nft tables, folders and
 mounts named aerol*, and it lists anything named aerol* left in the API. It
 prints "nothing named aerol* left" and exits 0, or names what is left and

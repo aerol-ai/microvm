@@ -44,10 +44,10 @@ func unCell(t *testing.T, marker string) *instFake {
 	return f
 }
 
-const unOwned = `{"data":{"cert-manager":"installed","approver-policy":"installed","cas":"new","ca-namespace":"cert-manager",
+const unOwned = `{"data":{"cert-manager":"installed","approver-policy":"installed","cas":"new","ca-namespace":"cert-manager","namespace-made":"created","worker-namespace-made":"created",
 	"zone-labels":"k3s-1=rack-1 k3s-2=rack-2","node-setup":"br_netfilter","image":"ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"}}`
 
-const unFound = `{"data":{"cert-manager":"found","approver-policy":"found","cas":"existing","image":"ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"}}`
+const unFound = `{"data":{"cert-manager":"found","approver-policy":"found","cas":"existing","namespace-made":"found","worker-namespace-made":"created","image":"ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"}}`
 
 func unOptions(f *instFake) *k8sUninstallOptions {
 	return &k8sUninstallOptions{kubeContext: "k3s", namespace: "aerolvm-system", workerNamespace: "aerolvm-workers", release: "aerolvm",
@@ -410,4 +410,87 @@ func runNodeScript(t *testing.T, dir, script string) ([]byte, error) {
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return cmd.CombinedOutput()
+}
+
+// A shared cluster: namespaces the install found stay, with AerolVM's
+// objects taken out of them; with no record, every namespace stays; and a
+// cert-manager the install put in that now holds someone else's objects
+// is not removed without --force.
+func TestK8sUninstallSharedCluster(t *testing.T) {
+	instPinStubs(t)
+	foreignIssuer := `{"items":[{"kind":"ClusterIssuer","metadata":{"name":"letsencrypt"}},{"kind":"ClusterIssuer","metadata":{"name":"aerolvm-root"}}]}`
+	ours := `{"items":[{"kind":"Certificate","metadata":{"namespace":"aerolvm-system","name":"aerolvm-edge","labels":{"app.kubernetes.io/instance":"aerolvm"}}},
+		{"kind":"Certificate","metadata":{"namespace":"cert-manager","name":"aerolvm-root"}}]}`
+	for _, tc := range []struct {
+		name   string
+		marker string
+		set    map[string]string
+		u      func(*k8sUninstallOptions)
+		want   string // in the error; "" passes
+		has    []string
+		lacks  []string
+		notes  string
+	}{
+		{name: "found namespaces stay", marker: unFound,
+			has:   []string{"-n aerolvm-system delete pods,services,secrets,configmaps", "-l app.kubernetes.io/managed-by=aerolvm-operator", "delete namespace aerolvm-workers"},
+			lacks: []string{"delete namespace aerolvm-system", "delete namespace aerolvm-node-setup"}, notes: "namespace aerolvm-system stays"},
+		{name: "no record: every namespace stays", marker: "",
+			lacks: []string{"delete namespace aerolvm-system", "delete namespace aerolvm-workers"}, notes: "no install record"},
+		{name: "someone else's issuer", marker: unOwned, set: map[string]string{"get clusterissuers.cert-manager.io -A -o json": foreignIssuer},
+			want: "holds objects it did not make (ClusterIssuer letsencrypt)", lacks: []string{"delete"}},
+		{name: "someone else's issuer, forced", marker: unOwned, set: map[string]string{"get clusterissuers.cert-manager.io -A -o json": foreignIssuer},
+			u: func(u *k8sUninstallOptions) { u.force = true }, has: []string{"delete -f "}},
+		{name: "the cell's own objects only", marker: unOwned, set: map[string]string{"get certificates.cert-manager.io -A -o json": ours,
+			"get crd certificates.cert-manager.io --ignore-not-found -o name":                                                          "customresourcedefinition.apiextensions.k8s.io/certificates.cert-manager.io",
+			"get certificates.cert-manager.io -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name --no-headers": ""},
+			has: []string{"delete -f "}},
+		{name: "a list that is not JSON", marker: unOwned, set: map[string]string{"get clusterissuers.cert-manager.io -A -o json": "{"}, want: "listing clusterissuers"},
+		{name: "a list that cannot be read", marker: unOwned, set: map[string]string{"get clusterissuers.cert-manager.io -A -o json": "!forbidden"}, want: "listing clusterissuers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := unCell(t, tc.marker)
+			for k, v := range tc.set {
+				f.set(k, v)
+			}
+			u := unOptions(f)
+			if tc.u != nil {
+				tc.u(u)
+			}
+			_, un, _, notes, err := unRun(t, f, u)
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("%v\n%s", err, notes)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("err %v, want %q", err, tc.want)
+			}
+			rec := f.record()
+			for _, w := range tc.has {
+				if !strings.Contains(rec, w) {
+					t.Errorf("the calls lack %q", w)
+				}
+			}
+			for _, w := range tc.lacks {
+				for _, line := range strings.Split(rec, "\n") {
+					if strings.HasPrefix(line, "kubectl "+w) || strings.HasPrefix(line, "kubectl -n ") && strings.Contains(line, " "+w) {
+						t.Errorf("the calls have %q: %s", w, line)
+					}
+				}
+			}
+			if tc.notes != "" && (un == nil || !strings.Contains(strings.Join(un.notes, "\n"), tc.notes)) {
+				t.Errorf("notes lack %q", tc.notes)
+			}
+		})
+	}
+	// The dry run says what it would refuse, and keeps the CRDs another
+	// cell uses, as the real run does.
+	f := unCell(t, unOwned)
+	f.set("get clusterissuers.cert-manager.io -A -o json", foreignIssuer)
+	f.set("get aerolclusters.aerolvm.io -A -o name", "aerolcluster.aerolvm.io/other")
+	u := unOptions(f)
+	u.dryRun = true
+	_, _, plan, _, err := unRun(t, f, u)
+	if err != nil || !strings.Contains(plan, "would refuse without --force: the cert-manager or approver-policy the install put in holds objects it did not make (ClusterIssuer letsencrypt)") ||
+		strings.Contains(plan, "delete crd aerolclusters.aerolvm.io") {
+		t.Fatalf("%v\n%s", err, plan)
+	}
 }

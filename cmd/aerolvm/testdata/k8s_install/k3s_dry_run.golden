@@ -28,6 +28,8 @@ spec:
       enableServiceLinks: false
       hostPID: true
       tolerations: [{ operator: Exists }]
+      nodeSelector:
+        "aerolvm.io/pool": "workers"
       initContainers:
         - name: br-netfilter
           image: ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa
@@ -206,6 +208,8 @@ cluster:
   workerPools:
     - name: general
       runtimes: [gvisor]
+      nodeSelector:
+        "aerolvm.io/pool": "workers"
       machine: { cpu: 8, memoryGiB: 32, allocatableMemoryMiB: 31949 }
       minWorkers: 1
       maxWorkers: 1

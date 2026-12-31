@@ -85,9 +85,9 @@ has an edge they serve the API in plain HTTP, which must not face the
 internet. Reach them with kubectl port-forward, or set
 cluster.gateways.service.type to LoadBalancer or NodePort to publish them.
 {{- if .Release.IsUpgrade }}
-Up to chart 0.8.1 this default was LoadBalancer. If this cell's gateways had
-a load balancer you want to keep, set cluster.gateways.service.type:
-LoadBalancer and upgrade again.
+Up to chart 0.8.1 this default was LoadBalancer. A gateway Service that is a
+LoadBalancer already stays one, so its address does not change; set
+cluster.gateways.service.type: ClusterIP to make it private.
 {{- end }}
 {{- end }}
 {{- if eq (include "aerolvm.installMode" .) "pod" }}

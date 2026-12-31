@@ -351,7 +351,10 @@ func k8sPreflight(ctx context.Context, env k8sEnv, o k8sPreflightOptions) []k8sC
 			checks = append(checks, k8sPreflightZones(nodes, nodesErr, zones))
 		}
 		if !r.podMode {
-			checks = append(checks, k8sPreflightWorkerMemory(nodes, nodesErr, k8sRenderedPools(r))...)
+			// What the DaemonSets ask on each node; without it, the room is
+			// the allocatable alone.
+			pods, _ := k8sReadPods(ctx, env, "")
+			checks = append(checks, k8sPreflightWorkerMemory(nodes, nodesErr, k8sRenderedPools(r), k8sDaemonSetUse(pods))...)
 		}
 	}
 	if r.cluster != nil {

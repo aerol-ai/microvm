@@ -103,21 +103,27 @@ func TestK8sPreflightZones(t *testing.T) {
 func TestK8sPreflightWorkerMemory(t *testing.T) {
 	pools := []k8sPool{
 		{name: "eks-guess", provisioner: "none", cpu: 8, gib: 32, selector: map[string]string{}},
-		{name: "too-much", provisioner: "none", cpu: 8, gib: 32, allocMiB: 32000, selector: map[string]string{}},
+		{name: "too-much", provisioner: "none", cpu: 8, gib: 32, allocMiB: 32100, selector: map[string]string{}},
 		{name: "fits", provisioner: "none", cpu: 8, gib: 32, allocMiB: 30000, selector: map[string]string{}},
 		{name: "karpenter", provisioner: "karpenter", cpu: 8, gib: 32, selector: map[string]string{"pool": "gpu"}},
 		{name: "nobody", provisioner: "none", cpu: 8, gib: 32, selector: map[string]string{"pool": "gpu"}},
+		{name: "too-many-cpus", provisioner: "none", cpu: 16, gib: 32, allocMiB: 30000, selector: map[string]string{}},
 	}
-	rows := k8sPreflightWorkerMemory(k3sNodes(), nil, pools)
+	nodes := k3sNodes()
+	for i := range nodes {
+		nodes[i].allocMilli = 8000
+	}
+	rows := k8sPreflightWorkerMemory(nodes, nil, pools, nil)
 	want := map[string]struct {
 		result string
 		words  []string
 	}{
-		"eks-guess": {k8sPass, []string{"asks for 27134 MiB", "node k3s-2", "31000 MiB"}},
-		"too-much":  {k8sFail, []string{"would ask for 30976 MiB", "node k3s-2 offers 31000", "Set machine.allocatableMemoryMiB: 31000", "kubectl get node k3s-2"}},
-		"fits":      {k8sPass, []string{"asks for 28976 MiB"}},
-		"karpenter": {k8sInfo, []string{"karpenter makes them", "the EKS figure for 8 CPUs and 32 GiB"}},
-		"nobody":    {k8sWarn, []string{"no worker of the pool can start"}},
+		"eks-guess":     {k8sPass, []string{"asks for 27134 MiB", "node k3s-2, the tightest of the pool, offers 31000 MiB", "7200m CPU"}},
+		"too-much":      {k8sFail, []string{"would ask for 31076 MiB", "node k3s-2 offers 31000 MiB (31000 allocatable, less 0 MiB", "set machine.allocatableMemoryMiB: 31000", "kubectl get node k3s-2"}},
+		"fits":          {k8sPass, []string{"asks for 28976 MiB"}},
+		"karpenter":     {k8sInfo, []string{"karpenter makes them", "the EKS figure for 8 CPUs and 32 GiB", "7200m CPU"}},
+		"nobody":        {k8sWarn, []string{"no worker of the pool can start"}},
+		"too-many-cpus": {k8sFail, []string{"would ask for 15000m CPU (machine.cpu 16)", "offers 8000m", "set machine.cpu: 8"}},
 	}
 	if len(rows) != len(want) {
 		t.Fatalf("%d rows: %+v", len(rows), rows)
@@ -135,16 +141,38 @@ func TestK8sPreflightWorkerMemory(t *testing.T) {
 			}
 		}
 	}
+	// The DaemonSets' requests come off what a node offers: 2 GiB of them
+	// leave the fitting pool short, and 1.5 CPU leave 6500m.
+	ds := map[string]k8sDSUse{"k3s-2": {milli: 1500, mib: 2048}}
+	rows = k8sPreflightWorkerMemory(nodes, nil, []k8sPool{pools[2]}, ds)
+	if len(rows) != 1 || rows[0].Result != k8sFail || !strings.Contains(rows[0].Detail, "offers 28952 MiB (31000 allocatable, less 2048 MiB its DaemonSets ask for)") ||
+		!strings.Contains(rows[0].Detail, "allocatableMemoryMiB: 29976") || !strings.Contains(rows[0].Detail, "set machine.cpu: 7") {
+		t.Fatalf("%+v", rows)
+	}
 	// A small machine whose EKS guess is past what the node offers fails
 	// with the node's own figure.
 	small := []k8sNode{{name: "tiny", labels: map[string]string{}, allocMiB: 3000}}
-	rows = k8sPreflightWorkerMemory(small, nil, []k8sPool{{name: "p", provisioner: "none", cpu: 2, gib: 8, selector: map[string]string{}}})
+	rows = k8sPreflightWorkerMemory(small, nil, []k8sPool{{name: "p", provisioner: "none", cpu: 2, gib: 8, selector: map[string]string{}}}, nil)
 	if len(rows) != 1 || rows[0].Result != k8sFail || !strings.Contains(rows[0].Detail, "allocatableMemoryMiB: 3000") {
 		t.Fatalf("%+v", rows)
 	}
-	rows = k8sPreflightWorkerMemory(nil, errors.New("forbidden"), pools)
+	rows = k8sPreflightWorkerMemory(nil, errors.New("forbidden"), pools, nil)
 	if len(rows) != 1 || rows[0].Result != k8sWarn {
 		t.Fatalf("%+v", rows)
+	}
+	pods := []k8sNodePod{
+		{node: "a", ownerKinds: []string{"DaemonSet"}, cpuMilli: 100, memMiB: 64},
+		{node: "a", ownerKinds: []string{"DaemonSet"}, cpuMilli: 50, memMiB: 32},
+		{node: "a", ownerKinds: []string{"ReplicaSet"}, cpuMilli: 500, memMiB: 512},
+		{node: "a", ownerKinds: []string{"DaemonSet"}, phase: "Succeeded", cpuMilli: 500},
+	}
+	if u := k8sDaemonSetUse(pods)["a"]; u.milli != 150 || u.mib != 96 {
+		t.Errorf("DaemonSet use %+v", u)
+	}
+	for in, want := range map[string]int64{"250m": 250, "2": 2000, "0.5": 500, "x": 0, "-1": 0} {
+		if got := k8sQuantityMilli(in); got != want {
+			t.Errorf("k8sQuantityMilli(%q) = %d, want %d", in, got, want)
+		}
 	}
 }
 

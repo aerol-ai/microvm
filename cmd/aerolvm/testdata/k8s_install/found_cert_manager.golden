@@ -2,6 +2,9 @@ kubectl version -o json
 helm show chart oci://ghcr.io/aerol-ai/charts/aerolvm
 kubectl get nodes -o json
 kubectl -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
+kubectl get namespace aerolvm-system --ignore-not-found -o name
+kubectl get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name} {.metadata.annotations.meta\.helm\.sh/release-name} {.metadata.annotations.meta\.helm\.sh/release-namespace}
+helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.1
 kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name
 kubectl -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name
 kubectl apply --server-side --field-manager=aerolvm-install -f -
@@ -13,9 +16,12 @@ metadata:
   labels: { app.kubernetes.io/managed-by: aerolvm-install }
 data:
   cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
 ---- end
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
@@ -37,9 +43,12 @@ metadata:
 data:
   cert-manager: "found"
   cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
 ---- end
 kubectl get deployments -A -l app.kubernetes.io/name=cert-manager-approver-policy -o name
 kubectl apply --server-side --field-manager=aerolvm-install -f -
@@ -53,9 +62,12 @@ data:
   approver-policy: "found"
   cert-manager: "found"
   cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
 ---- end
 kubectl apply -f -
 apiVersion: policy.cert-manager.io/v1alpha1
@@ -188,9 +200,12 @@ data:
   cas: "existing"
   cert-manager: "found"
   cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
 ---- end
 kubectl -n aerolvm-system create secret generic aerolvm-data-plane-ca-chain --from-file=ca.crt=/dev/stdin --dry-run=client -o yaml <<< (2 certificates)
 kubectl apply --server-side --field-manager=aerolvm-install -f -

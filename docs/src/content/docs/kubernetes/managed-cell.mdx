@@ -21,7 +21,11 @@ The managed sandbox plane is a preview. It is not ready for production yet.
 - A key store for the cell's data ring. Pick one:
   - **Vault or OpenBao**: a Transit key, the server's `https://` address, and a token that may use the key.
   - **AWS KMS**: a key, its region, and an IAM role for service accounts (IRSA) that may use it. No AWS key ever goes in the cluster.
-- Nodes that can run the workers: cgroup v2, the `br_netfilter` kernel module, and privileged pods in the worker namespace.
+- Nodes kept for the workers, with a label of their own, such as `aerolvm.io/pool=workers`. A worker pod takes its whole node, at a high priority, so other pods on it would be pushed off over time. The nodes need cgroup v2, the `br_netfilter` kernel module, and privileged pods in the worker namespace. Label them first:
+
+  ```bash
+  kubectl label node <node> aerolvm.io/pool=workers
+  ```
 
 ## Step 1: Check the cluster
 
@@ -36,7 +40,7 @@ Three of its checks often fail on a cluster that was not built for AerolVM:
 | Check | What fails | The fix |
 |---|---|---|
 | `node zones` | Every AerolVM pod stays in its zone, which it reads from the node label `topology.kubernetes.io/zone`. k3s and kubeadm set no such label. | Label the nodes yourself: `kubectl label node <node> topology.kubernetes.io/zone=<zone>`. Or give the install `--label-zone <zone>`, which labels the nodes that have no zone. |
-| `worker memory` | A worker pod asks for nearly its whole node. With no `allocatableMemoryMiB`, the chart guesses the size from EKS machines, which may be more than your node offers. Then the pod never starts. | Set `machine.allocatableMemoryMiB` in the pool to the number the row gives. The install sets it for you when you give it no worker pools. |
+| `worker size` | A worker pod asks for nearly its whole node, in memory and in CPU. A node offers its allocatable less what its DaemonSets ask for. With no `allocatableMemoryMiB`, the chart guesses the memory from EKS machines, which may be more than your node offers. Then the pod never starts. | Set `machine.allocatableMemoryMiB` or `machine.cpu` in the pool to the number the row gives. The install sets both for you when you give it no worker pools. |
 | `br_netfilter` (a probe pod's row) | The module is not loaded, so the worker refuses to start. | On each worker node, as root: `echo br_netfilter > /etc/modules-load.d/br_netfilter.conf && modprobe br_netfilter`. Or give the install `--approve-node-setup`. |
 
 ## Step 2: Install
@@ -52,25 +56,28 @@ aerolvm k8s install --managed --dry-run --kube-context k3s-lab \
   --enrollment-token-file token.txt \
   --key-store vault --vault-addr https://vault.bank.example:8200 \
   --vault-key aerolvm-ring --vault-token-file vault-token.txt \
-  --label-zone rack-1 --approve-node-setup
+  --label-zone rack-1 --worker-nodes aerolvm.io/pool=workers \
+  --approve-node-setup
 ```
 
 Read the plan. Then run the same command without `--dry-run`. It takes about 10 minutes, most of it while the cell links to Aerol.
 
 These steps run in order. Each one is safe to run again:
 
-1. **cert-manager.** If your cluster has cert-manager v1.15 or later, the install uses it. If not, it installs the release it pins (v1.21.3), with cert-manager's own approval of certificate requests turned off.
-2. **approver-policy.** The same: it uses yours, or installs the pinned one. Then it adds the cell's approval policies. Only the AerolVM operator may get a CA from the cell's root.
-3. **The cell's CAs.** A root and a data-plane CA, through cert-manager. The install approves their first requests once. A renewal years later waits for a person. With `--ca existing`, it uses your issuers instead (see [Options](#options)).
+1. **cert-manager.** If your cluster has cert-manager v1.15 or later, the install uses it, and warns when cert-manager approves every request itself. If not, it installs the release it pins (v1.21.3), with cert-manager's own approval of certificate requests turned off. It refuses cert-manager's CRDs with no controller it can find.
+2. **approver-policy.** The same: it uses yours, or installs the pinned one. Then it adds the cell's approval policies. Only the AerolVM operator may get a CA from the cell's root. The pinned approver-policy may approve for the cell's issuers alone; yours approves for the issuers your own settings list, so check them.
+3. **The cell's CAs.** A root and a data-plane CA, through cert-manager. The install approves their first requests on the run that makes them: only requests cert-manager made for those two CAs, from the issuer each names. It records that it did, and never approves on a later run: a renewal, years later, waits for a person (`cmctl approve`). With `--ca existing`, it uses your issuers instead (see [Options](#options)).
 4. **Secrets.** The chain of your data-plane CA, the key store's settings, the Vault token, and the enrollment token.
 5. **The chart.** Your `-f` files first, then the install's own values last, then `helm upgrade --install`. Before helm, it runs `aerolvm k8s preflight` on those values and stops if a check fails.
 6. **The data ring.** A pod makes a new ring and wraps it with your key store. Only the wrapped ring leaves the pod. This runs once: a cell that has a ring keeps it.
 7. **The link.** It waits until the cell links to Aerol, then deletes the spent token. With `--domain`, it also waits for the edge's certificate.
 8. **The check.** It runs `aerolvm k8s verify --no-probes`.
 
-When the cell links, the install exits with `0`. If the cell has not linked by the end of `--enroll-timeout` (30 minutes by default), it exits with `3` and says how far the link got. Run it again to keep waiting. Any failure exits with `1`.
+When the cell links, the install exits with `0`. If the cell has not linked by the end of `--enroll-timeout` (30 minutes by default), or its edge certificate is not ready by the end of `--edge-timeout` (10 minutes), it exits with `3` and says where it got to. Run it again to keep waiting. Any failure exits with `1`.
 
 The install refuses some settings. It refuses the lab switches (`insecureAPI`, `insecureDataRing`, `insecureNoRolePins`), the `pkcs11` key store, a key store other than the one the cell's ring is wrapped with, and a chart older than v0.8.1. It also refuses a token given as a flag.
+
+It takes nothing of yours on a shared cluster. It takes no system namespace (`kube-*`, `default`, `cert-manager`). A `--namespace` that is there already and runs pods that are not AerolVM's is refused, unless you give `--adopt-namespace`; then the uninstall leaves that namespace and removes only AerolVM's objects in it. The worker namespace must be new: the chart makes it. Worker nodes that run other workloads (DaemonSets aside) are refused, unless you give `--allow-shared-nodes`.
 
 ## Step 3: Sign in and make a sandbox
 
@@ -185,7 +192,9 @@ To test the sandboxes' walls too, run `aerolvm k8s verify --namespace aerolvm-sy
 | `--key-store vault`, `openbao` or `awskms` | The key store that wraps the data ring. Vault and OpenBao need `--vault-addr`, `--vault-key` and `--vault-token-file`, and take `--vault-transit-mount` (default `transit`) and `--vault-namespace`. AWS KMS needs `--kms-key-arn`, `--aws-region` and `--kms-role-arn`. |
 | `-f <file>` | Your own chart values, such as worker pools. The install's own values go after yours, so it always sets the remote cell's settings. |
 | `--label-zone <zone>` | Labels every node that has no zone with this zone. Add `--label-zone-nodes key=value` to pick the nodes. It never moves a node that already has a zone. |
-| `--worker-nodes key=value` | When your values have no worker pools, the install makes one pool from these nodes. It sizes the pool by the smallest node, and sets `allocatableMemoryMiB` to that node's allocatable memory. |
+| `--worker-nodes key=value` | Required when your values have no worker pools: the nodes kept for AerolVM. The install makes one pool of them, sized by what the tightest offers after its DaemonSets (`machine.cpu` and `allocatableMemoryMiB`). |
+| `--allow-shared-nodes` | Lets the worker nodes run other workloads too. They would be pushed off over time. |
+| `--adopt-namespace` | Lets `--namespace` be a namespace that runs others' pods. The uninstall then leaves it. |
 | `--approve-node-setup` | Runs a privileged DaemonSet that loads `br_netfilter` on each node, now and at every boot. |
 | `--gateway-service clusterip`, `nodeport` or `loadbalancer` | The gateways' Service. `ClusterIP` by default. Without an edge, the gateways serve the API in plain HTTP, so publish them only with `--domain`. |
 | `--domain <name> --acme-dns-host <host>` | The cell's public name and its certificate, through acme-dns. The login for acme-dns comes with the link. |
@@ -203,10 +212,10 @@ aerolvm k8s uninstall --managed --kube-context k3s-lab --dry-run
 aerolvm k8s uninstall --managed --kube-context k3s-lab
 ```
 
-It refuses while sandboxes still run. End them first, or give `--force` to delete them with the cell. Then it removes:
+It refuses while sandboxes still run. End them first, or give `--force` to delete them with the cell. It also refuses when it would remove a cert-manager or approver-policy that the install put in and that now holds objects the install did not make, such as your own Certificates or Issuers: removing cert-manager deletes its CRDs, and every object of theirs with them. The dry run lists them. Move them, or give `--force`. Then it removes:
 
 - the cell, while its operator still runs, then the Helm release;
-- the namespaces `aerolvm-system` and `aerolvm-workers`, and the node-setup one;
+- the namespaces the install made (`aerolvm-system`, `aerolvm-workers`, and the node-setup one); in a namespace it found, only AerolVM's objects;
 - the chart's cluster-wide objects, and the AerolVM CRDs, unless another cell uses them;
 - the CAs the install made, and the approval policies;
 - cert-manager and approver-policy, but only if the install put them in;
@@ -224,3 +233,6 @@ Then a short DaemonSet looks on every node for firewall chains, nft tables, fold
 | `warning: cert-manager approves every certificate request itself` | Your cert-manager approves every request, so the policies cannot keep the cell's root for the operator alone. Turn its approver off (its Helm value `disableAutoApproval: true`), then run the install again. |
 | `the cell's data ring is wrapped with key store ...` | A ring cannot move to another key store this way. Keep `--key-store` as it was. |
 | `k8s preflight failed, so nothing was installed` | Fix each row it names. See [Step 1](#step-1-check-the-cluster). |
+| `the worker nodes run other workloads` | Label nodes kept for AerolVM and give them in `--worker-nodes`, or give `--allow-shared-nodes` to share them anyway. |
+| `namespace ... is there already and runs pods that are not AerolVM's` | Give another `--namespace`, or `--adopt-namespace` to share it. |
+| `the CA ... waits for a new certificate` | A renewal or a new key of the cell's CA. The install approves a CA only on the run that made it. Check the request, then approve it yourself with the `cmctl approve` line the message gives. |

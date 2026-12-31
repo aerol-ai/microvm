@@ -69,6 +69,10 @@ func runK8sUninstall(ctx context.Context, a *app, args []string) int {
 	case u.timeout <= 0:
 		return a.usageError(c, "k8s", "--timeout must be more than 0")
 	}
+	if err := k8sCheckNames(map[string]string{"--namespace": u.namespace, "--worker-namespace": u.workerNamespace, "--release": u.release, "--cluster": u.cluster},
+		k8sDNSLabel, "a Kubernetes name (lower case letters, digits and -, at most 63)"); err != nil {
+		return a.usageError(c, "k8s", "%v", err)
+	}
 	if u.workDir, err = os.MkdirTemp("", "aerolvm-uninstall-"); err != nil {
 		a.note("aerolvm: %v", err)
 		return exitError
@@ -128,6 +132,9 @@ func (un *k8sUninstaller) uninstall(ctx context.Context) ([]string, error) {
 		if err := un.refuseSandboxes(ctx); err != nil {
 			return nil, err
 		}
+	}
+	if err := un.refuseForeignCM(ctx); err != nil {
+		return nil, err
 	}
 	un.findImage(ctx)
 	steps := []struct {
@@ -274,13 +281,39 @@ func k8sSeconds(d time.Duration) string { return fmt.Sprintf("%ds", int(d.Second
 // pod's own network namespace.
 func (un *k8sUninstaller) removeNamespaces(ctx context.Context) error {
 	u := un.u
-	for _, ns := range []string{u.workerNamespace, u.namespace, k8sNodeSetupNS} {
-		un.step("deleting namespace %s", ns)
-		if err := un.write(ctx, "delete", "namespace", ns, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(u.timeout)); err != nil {
+	for _, n := range []struct{ ns, key string }{{u.workerNamespace, "worker-namespace-made"}, {u.namespace, "namespace-made"}, {k8sNodeSetupNS, "node-setup"}} {
+		if un.mark.data[n.key] == "" || un.mark.data[n.key] == "found" {
+			// Not made by the install (or no record says so): it stays,
+			// less AerolVM's own objects in it.
+			if n.ns == k8sNodeSetupNS {
+				continue
+			}
+			un.notes = append(un.notes, "namespace "+n.ns+" stays: the install did not make it (its record says "+cmpOrStr(un.mark.data[n.key], "nothing")+")")
+			if err := un.removeCellObjects(ctx, n.ns); err != nil {
+				return err
+			}
+			continue
+		}
+		un.step("deleting namespace %s", n.ns)
+		if err := un.write(ctx, "delete", "namespace", n.ns, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(u.timeout)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// removeCellObjects deletes AerolVM's objects in a namespace the install
+// did not make: the chart's that helm keeps, the operator's, and the
+// install's own Secrets. The worker pods stop with their grace period.
+func (un *k8sUninstaller) removeCellObjects(ctx context.Context, ns string) error {
+	un.step("deleting AerolVM's objects in namespace %s", ns)
+	for _, sel := range []string{"app.kubernetes.io/instance=" + un.u.release, "app.kubernetes.io/managed-by=aerolvm-operator"} {
+		if err := un.write(ctx, "-n", ns, "delete", "pods,services,secrets,configmaps,serviceaccounts,roles,rolebindings,networkpolicies,certificates.cert-manager.io,issuers.cert-manager.io",
+			"-l", sel, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(un.u.timeout)); err != nil {
+			return err
+		}
+	}
+	return un.write(ctx, "-n", ns, "delete", "secret", k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sRingSecret, "--ignore-not-found")
 }
 
 // k8sChartClusterKinds are the cluster-wide kinds the chart makes: helm
@@ -297,7 +330,7 @@ func (un *k8sUninstaller) removeClusterObjects(ctx context.Context) error {
 	}
 	// The CRDs, unless another cell in the cluster still uses them.
 	raw, err := un.env.kubectl(ctx, "get", "aerolclusters.aerolvm.io", "-A", "-o", "name")
-	if err == nil && strings.TrimSpace(string(raw)) != "" && !u.dryRun {
+	if err == nil && strings.TrimSpace(string(raw)) != "" {
 		un.notes = append(un.notes, "the AerolVM CRDs stay: another AerolCluster uses them ("+strings.Join(strings.Fields(string(raw)), ", ")+")")
 		return nil
 	}
@@ -546,4 +579,33 @@ func (un *k8sUninstaller) leftInAPI(ctx context.Context) ([]string, error) {
 		}
 	}
 	return left, nil
+}
+
+// refuseForeignCM stops the uninstall, before it deletes anything, when
+// it would remove a cert-manager or approver-policy the install put in
+// that now holds objects someone else made: removing either deletes its
+// CRDs, and every Certificate, Issuer and policy in the cluster with
+// them. --force deletes them anyway. A dry run says what it would refuse.
+func (un *k8sUninstaller) refuseForeignCM(ctx context.Context) error {
+	if un.mark.data["cert-manager"] != "installed" && un.mark.data["approver-policy"] != "installed" {
+		return nil
+	}
+	foreign, err := un.foreignCMObjects(ctx)
+	if err != nil {
+		return err
+	}
+	if len(foreign) == 0 {
+		return nil
+	}
+	msg := fmt.Sprintf("the cert-manager or approver-policy the install put in holds objects it did not make (%s): removing it deletes them, with its CRDs",
+		k8sNameList(foreign))
+	switch {
+	case un.u.force:
+		un.step("warning: %s; --force deletes them", msg)
+		return nil
+	case un.u.dryRun:
+		fmt.Fprintf(un.plan, "would refuse without --force: %s\n", msg)
+		return nil
+	}
+	return fmt.Errorf("%s. Move them, or give --force to delete them with it", msg)
 }

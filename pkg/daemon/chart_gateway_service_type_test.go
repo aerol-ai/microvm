@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -45,12 +47,37 @@ func TestChartGatewayServiceTypeDefault(t *testing.T) {
 	if n := renderNotes(t, helm, remoteCellFlags...); !strings.Contains(n, line) || strings.Contains(n, "Up to chart 0.8.1") {
 		t.Errorf("remote cell notes:\n%s", n)
 	}
-	if n := renderNotes(t, helm, append(slices.Clone(remoteCellFlags), "--is-upgrade")...); !strings.Contains(n, "Up to chart 0.8.1 this default was LoadBalancer") {
+	if n := renderNotes(t, helm, append(slices.Clone(remoteCellFlags), "--is-upgrade")...); !strings.Contains(n, "Up to chart 0.8.1 this default was LoadBalancer. A gateway Service that is a") {
 		t.Errorf("remote cell upgrade notes:\n%s", n)
 	}
 	for _, flags := range [][]string{chartClusterFlags, slices.Concat(remoteCellFlags, []string{"--set", "cluster.gateways.service.type=LoadBalancer"})} {
 		if n := renderNotes(t, helm, flags...); strings.Contains(n, line) {
 			t.Errorf("notes with no default to explain:\n%s", n)
 		}
+	}
+}
+
+// On an upgrade, a remote cell whose gateway Service is a LoadBalancer
+// already (the default up to chart 0.8.1) keeps it, so its address is
+// not lost: the chart looks the Service up by the name the operator
+// gives it. helm template has no cluster, so only the lookup itself can
+// be checked here, against the operator's name for the Service.
+func TestChartGatewayServiceKeepsAnExistingLoadBalancer(t *testing.T) {
+	tmpl, err := os.ReadFile(filepath.Join("..", "..", "charts", "aerolvm", "templates", "cluster.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{`lookup "v1" "Service" .Release.Namespace (printf "%s-gateway" .Values.cluster.name)`,
+		`if and $isRemote (eq (dig "spec" "type" "" $existing) "LoadBalancer")`} {
+		if !strings.Contains(string(tmpl), w) {
+			t.Errorf("cluster.yaml lacks %s", w)
+		}
+	}
+	op, err := os.ReadFile(filepath.Join("..", "..", "operator", "internal", "controller", "podspec.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(op), `func GatewayService(cluster string) string { return cluster + "-gateway" }`) {
+		t.Error("the operator no longer names the gateways' Service <cluster>-gateway: change the chart's lookup with it")
 	}
 }

@@ -80,6 +80,9 @@ kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm version -o json
 helm show chart oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.2
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get nodes -o json
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get namespace aerolvm-system --ignore-not-found -o name
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name} {.metadata.annotations.meta\.helm\.sh/release-name} {.metadata.annotations.meta\.helm\.sh/release-namespace}
+helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.2
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get crd aerolclusters.aerolvm.io --ignore-not-found -o name
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name
@@ -91,10 +94,14 @@ metadata:
   namespace: kube-system
   labels: { app.kubernetes.io/managed-by: aerolvm-install }
 data:
+  cell-name: "aerolvm"
   cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.2"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
 apiVersion: v1
@@ -105,6 +112,7 @@ metadata:
     pod-security.kubernetes.io/enforce: restricted
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get crd certificates.cert-manager.io --ignore-not-found -o name
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
 apiVersion: v1
 kind: ConfigMap
@@ -113,15 +121,20 @@ metadata:
   namespace: kube-system
   labels: { app.kubernetes.io/managed-by: aerolvm-install }
 data:
+  cell-name: "aerolvm"
   cert-manager: "installed"
   cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.2"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --force-conflicts -f /tmp/aerolvm-install/cert-manager.yaml
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get deployments -A -l app.kubernetes.io/name=cert-manager-approver-policy -o name
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get crd certificaterequestpolicies.policy.cert-manager.io --ignore-not-found -o name
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
 apiVersion: v1
 kind: ConfigMap
@@ -131,11 +144,15 @@ metadata:
   labels: { app.kubernetes.io/managed-by: aerolvm-install }
 data:
   approver-policy: "installed"
+  cell-name: "aerolvm"
   cert-manager: "installed"
   cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.2"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
 ---- end
 helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d /tmp/aerolvm-install
 helm upgrade --install cert-manager-approver-policy /tmp/aerolvm-install/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/aerolvm-install/values-approver-policy.yaml --wait --timeout 5m --kube-context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm
@@ -250,11 +267,15 @@ data:
   approver-policy: "installed"
   ca-namespace: "cert-manager"
   cas: "new"
+  cell-name: "aerolvm"
   cert-manager: "installed"
   cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.2"
   namespace: "aerolvm-system"
+  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply -f -
 apiVersion: cert-manager.io/v1
@@ -295,14 +316,36 @@ metadata: { name: aerolvm-data-plane-ca }
 spec: { ca: { secretName: aerolvm-data-plane-ca } }
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
-kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificaterequests -o json
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager patch certificaterequest aerolvm-root-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":"<when it ran>"}}]
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
-kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificaterequests -o json
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":"<when it ran>"}}]
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca --for=condition=Ready --timeout=5m
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerolvm-install.aerolvm-system.aerolvm
+  namespace: kube-system
+  labels: { app.kubernetes.io/managed-by: aerolvm-install }
+data:
+  approver-policy: "installed"
+  ca-namespace: "cert-manager"
+  cas: "new"
+  cas-approved: "<when it ran>"
+  cell-name: "aerolvm"
+  cert-manager: "installed"
+  cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.2"
+  namespace: "aerolvm-system"
+  namespace-made: "created"
+  release: "aerolvm"
+  worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
+---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system create secret generic aerolvm-data-plane-ca-chain --from-file=ca.crt=/dev/stdin --dry-run=client -o yaml

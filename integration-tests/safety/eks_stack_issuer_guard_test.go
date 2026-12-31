@@ -435,9 +435,10 @@ func TestEKSStackIssuerGuardCases(t *testing.T) {
 		patched []string
 	}{
 		{
-			name:     "only the trial CAs' undecided requests are approved",
-			requests: `aerolvm-root-0 aerolvm-root False\nother-1 other \naerolvm-root-1 aerolvm-root \naerolvm-data-plane-ca-2 aerolvm-data-plane-ca True\naerolvm-data-plane-ca-3 aerolvm-data-plane-ca \n`,
-			patched:  []string{"aerolvm-data-plane-ca-3", "aerolvm-root-1"},
+			name: "only the trial CAs' undecided requests are approved",
+			requests: eksCertRequests([3]string{"aerolvm-root-0", "aerolvm-root", "Denied"}, [3]string{"other-1", "other", ""}, [3]string{"aerolvm-root-1", "aerolvm-root", ""},
+				[3]string{"aerolvm-data-plane-ca-2", "aerolvm-data-plane-ca", "Approved"}, [3]string{"aerolvm-data-plane-ca-3", "aerolvm-data-plane-ca", ""}),
+			patched: []string{"aerolvm-data-plane-ca-3", "aerolvm-root-1"},
 		},
 		{
 			name: "the approval is refused", patch: true,

@@ -179,7 +179,7 @@ func TestK8sInstallCommandEdges(t *testing.T) {
 	}
 	base := []string{"k8s", "install", "--managed", "--kube-context", "k3s", "--api-url", "https://api.x", "--join-url", "https://join.x",
 		"--endpoints", "link.x:443", "--enroll-url", "https://enroll.x", "--key-store", "awskms", "--kms-key-arn", "k",
-		"--aws-region", "r", "--kms-role-arn", "role", "--enrollment-token-file", token, "--no-preflight", "--no-verify"}
+		"--aws-region", "r", "--kms-role-arn", "role", "--enrollment-token-file", token, "--no-preflight", "--no-verify", "--worker-nodes", "aerolvm.io/pool=workers"}
 
 	if code := h.run(append(base, "--label-zone", "rack-1", "--label-zone-nodes", "kubernetes.io/hostname=k3s-1", "--worker-nodes", "kubernetes.io/hostname=k3s-1",
 		"--work-dir", filepath.Join(dir, "w"))...); code != exitOK {
@@ -317,7 +317,7 @@ func TestK8sInstallBranches(t *testing.T) {
 			o.workerNodes, o.labelZoneNodes = map[string]string{"pool": "w"}, map[string]string{"pool": "w"}
 		}, has: "machine: { cpu: 8, memoryGiB: 32, allocatableMemoryMiB: 30720 }\n      minWorkers: 2"},
 		{name: "a node with no capacity", setup: func(t *testing.T, f *instFake, o *k8sInstallOptions) {
-			f.set("get nodes -o json", `{"items":[{"metadata":{"name":"bare"},"status":{"allocatable":{"memory":"8Gi"}}}]}`)
+			f.set("get nodes -o json", `{"items":[{"metadata":{"name":"bare","labels":{"aerolvm.io/pool":"workers"}},"status":{"allocatable":{"memory":"8Gi"}}}]}`)
 		}, want: "shows no CPU or memory capacity"},
 		{name: "your image registry", setup: func(t *testing.T, f *instFake, o *k8sInstallOptions) {
 			o.values = instValues(t, f, "image:\n  registry: registry.bank.example/mirror\n  tag: v0.8.1\n")
