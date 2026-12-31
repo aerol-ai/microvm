@@ -31,6 +31,28 @@ updates:
         patterns:
           - "k8s.io/*"
           - "sigs.k8s.io/*"
+  # The CRD validation test module (operator/crdvalidate): every dependency,
+  # since nothing else moves its gRPC, OpenTelemetry and golang.org/x
+  # versions (no replace line to the root). Its Kubernetes libraries must
+  # equal the operator's, and TestKubernetesVersionsMatchTheOperator fails
+  # while they differ: a Kubernetes bump comes as this folder's kubernetes
+  # group and the operator's above, on the same weekly run; land them
+  # together.
+  - package-ecosystem: "gomod"
+    directory: "/operator/crdvalidate"
+    schedule:
+      interval: "weekly"
+    groups:
+      kubernetes:
+        patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/*"
+      others:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "k8s.io/*"
+          - "sigs.k8s.io/*"
 
   - package-ecosystem: "github-actions"
     directory: "/"

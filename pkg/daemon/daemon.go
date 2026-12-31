@@ -39,6 +39,7 @@ import (
 	"github.com/aerol-ai/microvm/pkg/api/ingressproxy"
 	"github.com/aerol-ai/microvm/pkg/auditexport"
 	"github.com/aerol-ai/microvm/pkg/auditwitness"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 	"github.com/aerol-ai/microvm/pkg/caddy"
 	"github.com/aerol-ai/microvm/pkg/capacity"
 	"github.com/aerol-ai/microvm/pkg/confidential"
@@ -103,6 +104,13 @@ func Run(ctx context.Context, logger *slog.Logger, makeProvider ProviderFactory)
 		return fmt.Errorf("load config: %w", err)
 	}
 	dropAuditIngestKeysFromEnv()
+	// SB_BACKUP_RECIPIENTS with the operator's KMS key needs AWS credentials
+	// on every backup (#2667): checked here, so a server without them does
+	// not start and then fail each backup. One bounded check, only when a
+	// KMS key is named; nothing on the sandbox boot path.
+	if err := backupcrypt.CheckAWS(ctx, cfg.BackupRecipients); err != nil {
+		return fmt.Errorf("SB_BACKUP_RECIPIENTS: %w", err)
+	}
 	// Before the first line that may be DEBUG (log_level.go).
 	applyLogLevel(cfg.LogLevel, logger)
 	// Before the API serves (node_self_calls_wiring.go).

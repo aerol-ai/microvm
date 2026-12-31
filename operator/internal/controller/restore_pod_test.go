@@ -72,7 +72,7 @@ func TestRestorePod(t *testing.T) {
 				c.Spec.Security.ExternalCA = &v1.ExternalCASpec{IssuerRef: v1.IssuerRef{Kind: "ClusterIssuer", Name: "bank-ca"}}
 				c.Spec.Servers.RestoreFrom.NodeCertSecret = "server-0-tls"
 			}
-			pod, err := restorePod(restoreTemplate(t), c, tc.logPVC)
+			pod, err := restorePod(restoreTemplate(t), c, tc.logPVC, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -182,7 +182,7 @@ func TestRestorePod(t *testing.T) {
 	// A template with no agent.
 	tpl := restoreTemplate(t)
 	tpl.Spec.Containers[0].Name = "other"
-	if _, err := restorePod(tpl, restoreCluster(), ""); err == nil {
+	if _, err := restorePod(tpl, restoreCluster(), "", false); err == nil {
 		t.Fatal("a template with no agent made a pod")
 	}
 }

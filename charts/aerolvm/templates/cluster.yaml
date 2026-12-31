@@ -685,6 +685,13 @@ spec:
     region: {{ .region | quote }}
     kmsKeyID: {{ .kmsKeyID | quote }}
     serviceAccount: {{ (.serviceAccount | default dict).name | default "aerolvm-backup" | quote }}
+    {{- with .recipients }}
+    recipients:
+    {{- range . }}
+      - name: {{ .name | quote }}
+        key: {{ .key | quote }}
+    {{- end }}
+    {{- end }}
     {{- if .suspend }}
     suspend: true
     {{- end }}

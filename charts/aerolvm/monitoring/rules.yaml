@@ -687,6 +687,20 @@ groups:
           summary: "{{ $labels.aerolcluster }} has no backup from the last 2 hours"
           description: "AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} asks for scheduled backups (spec.backup), and none was stored in the last {{ $value | humanizeDuration }}. A restore now would lose every record made since. The BackupStored condition says why: Failed (status.backup.lastFailure), BackupNotSupported (servers on a release without online backup: upgrade them), Held (the schedule cannot run), NameTaken, or NoRunYet."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupstale"
+      # The cell's backups are encrypted (spec.backup.recipients), and no
+      # recipient is the customer's: they open only with the operator's KMS
+      # key (#2667). Encrypted, never plain, but the customer cannot open
+      # them alone. An hour, so a key change in two edits never pages.
+      - alert: AerolVMBackupCustomerKeyMissing
+        expr: max by (namespace, aerolcluster_namespace, aerolcluster) (aerolvm_operator_backup_customer_key_missing) == 1
+        for: 1h
+        labels:
+          severity: warning
+          component: backup
+        annotations:
+          summary: "{{ $labels.aerolcluster }}'s backups have no customer key"
+          description: "AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} encrypts its backups for the keys in spec.backup.recipients, and none is the customer's age key: only the operator's KMS key opens them. Add the customer's post-quantum age key (age1pq1...) to spec.backup.recipients. The BackupCustomerKey condition says the same."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmbackupcustomerkeymissing"
 
   # Per-team usage (C20).
   - name: aerolvm.kubernetes.usage
