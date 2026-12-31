@@ -17,8 +17,8 @@ const (
 	unCRDs          = "get crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io --ignore-not-found -o name"
 	unAerolNodes    = "-n aerolvm-system get aerolnodes -o json"
 	unAerolClusters = `get aerolclusters.aerolvm.io -A -o jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}`
-	unListAPI       = "get namespaces,crds," + k8sChartClusterKinds + ",storageclasses,runtimeclasses -o name"
-	unListNS        = "get configmaps,secrets,serviceaccounts,roles,rolebindings,services,deployments,daemonsets,statefulsets,jobs,pods -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name --no-headers"
+	unListAPI       = "get namespaces,crds," + k8sChartClusterKinds + ",storageclasses,runtimeclasses -o " + k8sLeftColumns
+	unListNS        = "get configmaps,secrets,serviceaccounts,roles,rolebindings,services,deployments,daemonsets,statefulsets,jobs,pods -A -o " + k8sLeftColumns
 )
 
 // unCell is a cell k8s install made on k3s: it put in cert-manager and
@@ -33,13 +33,17 @@ func unCell(t *testing.T, marker string) *instFake {
 	f.set("-n aerolvm-system get aerolclusters.aerolvm.io,aerolnodes.aerolvm.io -o name --ignore-not-found", "aerolnode.aerolvm.io/worker-a")
 	f.set(unAerolClusters, "")
 	f.set(unAPIResources, strings.Join(unKinds, "\n"))
+	// The release's namespace holds the install's own Roles and
+	// RoleBindings, which carry no label of the release's: still, they keep
+	// no namespace (#2777 review).
+	f.set(unNSList("aerolvm-system"), unSystemRBAC)
 	f.set(`get node k3s-1 --ignore-not-found -o jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`, "rack-1")
 	f.set(`get node k3s-2 --ignore-not-found -o jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`, "rack-7")
 	f.set(unNodeCheck, "k3s-1\tclean\nk3s-2\tclean\n")
-	f.set(unListAPI, "namespace/default\nnamespace/kube-system\ncustomresourcedefinition.apiextensions.k8s.io/addons.k3s.cattle.io\n")
-	f.set(unListNS, "ConfigMap kube-system coredns\n")
+	f.set(unListAPI, unRow("Namespace", "", "default")+unRow("Namespace", "", "kube-system")+unRow("CustomResourceDefinition", "", "addons.k3s.cattle.io"))
+	f.set(unListNS, unRow("ConfigMap", "kube-system", "coredns"))
 	for _, crd := range []string{"clusterissuers.cert-manager.io", "certificaterequestpolicies.policy.cert-manager.io"} {
-		f.set("get "+crd+" -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name --no-headers", "")
+		f.set("get "+crd+" -A -o "+k8sLeftColumns, "")
 	}
 	f.helmOut["status aerolvm"] = "STATUS: deployed"
 	f.helmOut["status cert-manager-approver-policy"] = "STATUS: deployed"
@@ -167,7 +171,7 @@ func TestK8sUninstallFindsLeftovers(t *testing.T) {
 	instPinStubs(t)
 	f := unCell(t, unOwned)
 	f.set(unNodeCheck, "k3s-1\t iptables-nft-save: AEROLVM-NODE AEROLVM-NODE-1a2b3c4d-A ;\nk3s-2\tclean\nk3s-3\t\n")
-	f.set(unListNS, "ConfigMap kube-system coredns\nSecret cert-manager aerolvm-root-ca\n")
+	f.set(unListNS, unRow("ConfigMap", "kube-system", "coredns")+unRow("Secret", "cert-manager", "aerolvm-root-ca"))
 	left, _, _, _, err := unRun(t, f, unOptions(f))
 	if err != nil {
 		t.Fatal(err)
@@ -377,12 +381,12 @@ func TestK8sUninstallCommand(t *testing.T) {
 	orig := k8sEnvFor
 	t.Cleanup(func() { k8sEnvFor = orig })
 	k8sEnvFor = func(*app, *commonFlags, string) k8sEnv { return f.env() }
-	if code := h.run("k8s", "uninstall", "--managed", "--kube-context", "k3s"); code != exitOK || strings.TrimSpace(h.stdout.String()) != "nothing named aerol* left" {
+	if code := h.run("k8s", "uninstall", "--managed", "--kube-context", "k3s"); code != exitOK || strings.TrimSpace(h.stdout.String()) != "nothing the install made is left" {
 		t.Fatalf("exit %d: %q %s", code, h.stdout.String(), h.stderr.String())
 	}
 	f.set(unNodeCheck, "k3s-1\tnft: table inet aerolvm_egress;\n")
 	if code := h.run("k8s", "uninstall", "--managed", "--kube-context", "k3s"); code != exitError || !strings.Contains(h.stderr.String(), "node k3s-1: nft: table inet aerolvm_egress") ||
-		strings.Contains(h.stdout.String(), "nothing named") {
+		strings.Contains(h.stdout.String(), "nothing the install made") {
 		t.Fatalf("exit %d: %q %s", code, h.stdout.String(), h.stderr.String())
 	}
 	if code := h.run("k8s", "uninstall", "--managed", "--dry-run"); code != exitOK || !strings.Contains(h.stderr.String(), "nothing was changed") {
@@ -463,8 +467,8 @@ func TestK8sUninstallSharedCluster(t *testing.T) {
 			"get certificaterequestpolicies.policy.cert-manager.io -A -o json": `{"items":[{"kind":"CertificateRequestPolicy","metadata":{"name":"shop-certs"}}]}`},
 			want: "(CertificateRequestPolicy shop-certs)"},
 		{name: "the cell's own objects only", marker: unOwned, set: map[string]string{"get certificates.cert-manager.io -A -o json": ours,
-			"get crd certificates.cert-manager.io --ignore-not-found -o name":                                                          "customresourcedefinition.apiextensions.k8s.io/certificates.cert-manager.io",
-			"get certificates.cert-manager.io -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name --no-headers": ""},
+			"get crd certificates.cert-manager.io --ignore-not-found -o name": "customresourcedefinition.apiextensions.k8s.io/certificates.cert-manager.io",
+			"get certificates.cert-manager.io -A -o " + k8sLeftColumns:        ""},
 			has: []string{"delete -f "}},
 		{name: "a list that is not JSON", marker: unOwned, set: map[string]string{"get clusterissuers.cert-manager.io -A -o json": "{"}, want: "listing clusterissuers"},
 		{name: "a list that cannot be read", marker: unOwned, set: map[string]string{"get clusterissuers.cert-manager.io -A -o json": "!forbidden"}, want: "listing clusterissuers"},
