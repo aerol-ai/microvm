@@ -162,8 +162,16 @@ func TestLinkCoverLoopMovesOnAfterAFailedDial(t *testing.T) {
 	tlsByID := linkTestTLS(t, map[string]string{"gw-1": JoinRoleIngress})
 	dialed := make(chan string, 8)
 	c, err := NewLinkClient(LinkClientConfig{TLS: tlsByID["gw-1"], Endpoints: []string{"127.0.0.1:1"},
+		// As a real dialer does, the fake returns when ctx ends. With the
+		// sleep below the loop dials without a pause, so it fills dialed
+		// once the test stops reading; a plain send then blocks for good,
+		// and cancel cannot reach it (go-race, run 52908589482).
 		Dial: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			dialed <- addr
+			select {
+			case dialed <- addr:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			return nil, errors.New("connection refused")
 		}})
 	if err != nil {
@@ -186,8 +194,20 @@ func TestLinkCoverLoopMovesOnAfterAFailedDial(t *testing.T) {
 			t.Fatalf("the cover loop stopped dialing after %v", got)
 		}
 	}
+	// The interleaving that hung CI, every run: the loop fills dialed and
+	// waits in the fake dial before the test cancels.
+	for deadline := time.Now().Add(5 * time.Second); len(dialed) < cap(dialed); {
+		if time.Now().After(deadline) {
+			t.Fatalf("the cover loop stopped dialing: %d of %d buffered", len(dialed), cap(dialed))
+		}
+		time.Sleep(time.Millisecond)
+	}
 	cancel()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cover loop did not end after cancel: it is blocked in a dial that ignores ctx")
+	}
 	_ = c.Close()
 	want := []string{"down.example:443", "up.example:443", "down.example:443", "up.example:443"}
 	if !slices.Equal(got, want) {
