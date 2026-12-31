@@ -52,6 +52,9 @@ type k8sUninstaller struct {
 	// read (an aggregated API that is down), whose kinds keep every
 	// namespace the install made: their objects could not be listed.
 	nsUnreadGroups []string
+	// keptCRDs is set when the AerolVM CRDs stay on purpose, as another
+	// cell uses them: the leftover check then does not count them.
+	keptCRDs bool
 }
 
 func runK8sUninstall(ctx context.Context, a *app, args []string) int {
@@ -306,11 +309,21 @@ func (un *k8sUninstaller) removeNamespaces(ctx context.Context) error {
 	for _, n := range []struct{ ns, key string }{{u.workerNamespace, "worker-namespace-made"}, {u.namespace, "namespace-made"}, {k8sNodeSetupNS, "node-setup"}} {
 		if un.mark.data[n.key] == "" || un.mark.data[n.key] == "found" {
 			// Not made by the install (or no record says so): it stays,
-			// less AerolVM's own objects in it.
+			// less AerolVM's own objects in it. With no record at all, it
+			// may be the install's: the note says so, and the leftover check
+			// does not count it.
+			noRecord := len(un.mark.data) == 0
 			if n.ns == k8sNodeSetupNS {
+				if noRecord {
+					un.notes = append(un.notes, "namespace "+n.ns+" stays, if it is there: there is no install record, so it may be the install's. Delete it yourself if it is")
+				}
 				continue
 			}
-			un.notes = append(un.notes, "namespace "+n.ns+" stays: the install did not make it (its record says "+cmpOrStr(un.mark.data[n.key], "nothing")+")")
+			if noRecord {
+				un.notes = append(un.notes, "namespace "+n.ns+" stays: there is no install record, so it may be the install's. Delete it yourself if it is")
+			} else {
+				un.notes = append(un.notes, "namespace "+n.ns+" stays: the install did not make it (its record says "+cmpOrStr(un.mark.data[n.key], "nothing")+")")
+			}
 			if err := un.removeCellObjects(ctx, n.ns); err != nil {
 				return err
 			}
@@ -357,6 +370,11 @@ func (un *k8sUninstaller) removeNamespaces(ctx context.Context) error {
 // Their objects are not judged (the objects they stand for are), but a
 // failed read of them still keeps the namespace.
 var k8sMirrorKinds = map[string]bool{"Event": true, "Endpoints": true, "EndpointSlice": true, "PodMetrics": true}
+
+// k8sInstallRBAC are the Roles and RoleBindings the install makes in the
+// release's namespace, each named for the approval policy it lets an
+// account use (k8sApprovalPolicies, k8sEdgeApprovalPolicy).
+var k8sInstallRBAC = []string{"aerolvm-operator-sub-ca", "aerolvm-edge-policy"}
 
 // k8sOperatorLease is the operator's leader-election Lease, which it makes
 // in its own namespace and nothing removes (operator main.go).
@@ -494,7 +512,8 @@ func (un *k8sUninstaller) othersIn(ctx context.Context, ns string) (others, unre
 			return true
 		case ns == u.namespace && it.Kind == "Pod" && name == k8sRingPodName && l["app.kubernetes.io/name"] == "aerolvm-ring-wrap",
 			ns == u.namespace && it.Kind == "Secret" && slices.Contains(installSecrets, name),
-			ns == u.namespace && it.Kind == "Lease" && name == k8sOperatorLease:
+			ns == u.namespace && it.Kind == "Lease" && name == k8sOperatorLease,
+			ns == u.namespace && (it.Kind == "Role" || it.Kind == "RoleBinding") && slices.Contains(k8sInstallRBAC, name):
 			return true
 		case ns == k8sNodeSetupNS && (it.Kind == "DaemonSet" && name == "aerolvm-node-setup" ||
 			it.Kind == "Pod" && l["app.kubernetes.io/name"] == "aerolvm-node-setup"):
@@ -594,6 +613,13 @@ func (un *k8sUninstaller) removeCellObjects(ctx context.Context, ns string) erro
 			return err
 		}
 	}
+	if ns == un.u.namespace {
+		// The install's own Role and RoleBinding (k8sApprovalPolicies,
+		// k8sEdgeApprovalPolicy), which carry no label of the release's.
+		if err := un.write(ctx, append(append([]string{"-n", ns, "delete", "role,rolebinding"}, k8sInstallRBAC...), "--ignore-not-found")...); err != nil {
+			return err
+		}
+	}
 	names := []string{k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret}
 	if ns != un.u.namespace {
 		names = nil
@@ -632,6 +658,7 @@ func (un *k8sUninstaller) removeClusterObjects(ctx context.Context) error {
 	}
 	if err == nil && len(others) > 0 {
 		un.notes = append(un.notes, "the AerolVM CRDs stay: another AerolCluster uses them ("+strings.Join(others, ", ")+")")
+		un.keptCRDs = true
 		return nil
 	}
 	if err := un.write(ctx, "delete", "crd", "aerolclusters.aerolvm.io", "aerolnodes.aerolvm.io", "--ignore-not-found"); err != nil {
@@ -888,10 +915,12 @@ func k8sParseLeft(line string) (k8sLeftObject, bool) {
 // the kinds AerolVM and this install make. Only what the install makes
 // counts: a name with its prefix (aerolvm), a CRD of its API groups, the
 // chart's labels for this release, the operator's label for this cell,
-// helm's annotations or records for this release, and the namespaces its
-// record says it made. Another team's objects whose names merely have
-// "aerol" in them are not this install's, and are never reported. Nor is
-// a namespace the record says the install found: it stays on purpose.
+// helm's annotations or records for this release, the Secrets of this
+// release's Certificates, and the namespaces its record says it made.
+// Another team's objects whose names merely have "aerol" in them are not
+// this install's, and are never reported. Nor is a namespace the record
+// says the install found, or one with no record, nor the AerolVM CRDs when
+// another cell keeps them: those stay on purpose, and the notes say so.
 func (un *k8sUninstaller) leftInAPI(ctx context.Context) ([]string, error) {
 	var left []string
 	queries := [][]string{
@@ -928,17 +957,21 @@ func (un *k8sUninstaller) leftInAPI(ctx context.Context) ([]string, error) {
 func (un *k8sUninstaller) ownLeftover(o k8sLeftObject) bool {
 	u := un.u
 	if o.kind == "Namespace" {
-		// A namespace the install found stays on purpose; one it made is
-		// left if it is still here, whatever its name. With no record,
-		// the name decides, as for any other object.
-		switch state, ok := un.recordedNamespace(o.name); {
-		case ok && state == "found":
-			return false
-		case ok && state != "":
-			return true
+		// A namespace the install made is left if it is still here,
+		// whatever its name. One it found stays on purpose, and so does
+		// one no record speaks for (the uninstall's notes say so).
+		if state, ok := un.recordedNamespace(o.name); ok {
+			return state != "" && state != "found"
 		}
 	}
 	switch {
+	case o.kind == "CustomResourceDefinition" && un.keptCRDs:
+		// Kept on purpose: another cell uses them.
+		return false
+	case o.kind == "Secret" && un.certSecrets[o.ns][o.name]:
+		// The Secret of one of this release's Certificates: cert-manager
+		// gives it no label of the release's.
+		return true
 	case strings.HasPrefix(o.name, k8sOwnPrefix):
 		return true
 	case o.kind == "CustomResourceDefinition" && (strings.HasSuffix(o.name, ".aerolvm.io")):
@@ -956,9 +989,9 @@ func (un *k8sUninstaller) ownLeftover(o k8sLeftObject) bool {
 }
 
 // recordedNamespace is what the install record says of namespace ns, when
-// ns is one the install puts the cell in: "found" (it was there), what
-// the install did when it made it, or "" with no record. ok is false for
-// any other namespace.
+// ns is one of the install's (the cell's two, and node setup's): "found"
+// (it was there), what the install did when it made it, or "" when it did
+// not make it or there is no record. ok is false for any other namespace.
 func (un *k8sUninstaller) recordedNamespace(ns string) (state string, ok bool) {
 	u := un.u
 	switch ns {
@@ -966,6 +999,8 @@ func (un *k8sUninstaller) recordedNamespace(ns string) (state string, ok bool) {
 		return un.mark.data["namespace-made"], true
 	case u.workerNamespace:
 		return un.mark.data["worker-namespace-made"], true
+	case k8sNodeSetupNS:
+		return un.mark.data["node-setup"], true
 	}
 	return "", false
 }

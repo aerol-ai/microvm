@@ -16,11 +16,11 @@ kubectl -n aerolvm-system patch aerolnode.aerolvm.io/worker-a --type=merge -p {"
 kubectl -n aerolvm-system delete aerolnode.aerolvm.io/worker-a --ignore-not-found --wait=false
 kubectl -n aerolvm-workers get aerolclusters.aerolvm.io,aerolnodes.aerolvm.io -o name --ignore-not-found
 kubectl api-resources --verbs=list --namespaced -o name
-kubectl -n aerolvm-workers get configmaps,events,pods,secrets,serviceaccounts,services,deployments.apps,replicasets.apps,leases.coordination.k8s.io,roles.rbac.authorization.k8s.io,ingresses.networking.k8s.io,certificates.cert-manager.io,servicemonitors.monitoring.coreos.com -o json --ignore-not-found
+kubectl -n aerolvm-workers get configmaps,events,pods,secrets,serviceaccounts,services,deployments.apps,replicasets.apps,leases.coordination.k8s.io,roles.rbac.authorization.k8s.io,rolebindings.rbac.authorization.k8s.io,ingresses.networking.k8s.io,certificates.cert-manager.io,servicemonitors.monitoring.coreos.com -o json --ignore-not-found
 kubectl delete namespace aerolvm-workers --ignore-not-found --wait=true --timeout=600s
-kubectl -n aerolvm-system get configmaps,events,pods,secrets,serviceaccounts,services,deployments.apps,replicasets.apps,leases.coordination.k8s.io,roles.rbac.authorization.k8s.io,ingresses.networking.k8s.io,certificates.cert-manager.io,servicemonitors.monitoring.coreos.com -o json --ignore-not-found
+kubectl -n aerolvm-system get configmaps,events,pods,secrets,serviceaccounts,services,deployments.apps,replicasets.apps,leases.coordination.k8s.io,roles.rbac.authorization.k8s.io,rolebindings.rbac.authorization.k8s.io,ingresses.networking.k8s.io,certificates.cert-manager.io,servicemonitors.monitoring.coreos.com -o json --ignore-not-found
 kubectl delete namespace aerolvm-system --ignore-not-found --wait=true --timeout=600s
-kubectl -n aerolvm-node-setup get configmaps,events,pods,secrets,serviceaccounts,services,deployments.apps,replicasets.apps,leases.coordination.k8s.io,roles.rbac.authorization.k8s.io,ingresses.networking.k8s.io,certificates.cert-manager.io,servicemonitors.monitoring.coreos.com -o json --ignore-not-found
+kubectl -n aerolvm-node-setup get configmaps,events,pods,secrets,serviceaccounts,services,deployments.apps,replicasets.apps,leases.coordination.k8s.io,roles.rbac.authorization.k8s.io,rolebindings.rbac.authorization.k8s.io,ingresses.networking.k8s.io,certificates.cert-manager.io,servicemonitors.monitoring.coreos.com -o json --ignore-not-found
 kubectl delete namespace aerolvm-node-setup --ignore-not-found --wait=true --timeout=600s
 kubectl delete clusterroles,clusterrolebindings,validatingwebhookconfigurations,mutatingwebhookconfigurations,validatingadmissionpolicies,validatingadmissionpolicybindings,priorityclasses,apiservices -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/instance=aerolvm --ignore-not-found
 kubectl get aerolclusters.aerolvm.io -A -o jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}

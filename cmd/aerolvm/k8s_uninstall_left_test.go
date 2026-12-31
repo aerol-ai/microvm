@@ -109,7 +109,11 @@ func TestK8sUninstallOwnLeftover(t *testing.T) {
 		{"another team's aerol namespace", made, row("Namespace", "", "aerol-system"), false},
 		{"a namespace it made", made, row("Namespace", "", "aerolvm-system"), true},
 		{"a namespace it found stays on purpose", found, row("Namespace", "", "aerolvm-system"), false},
-		{"with no record, the name decides", map[string]string{}, row("Namespace", "", "aerolvm-workers"), true},
+		{"with no record, a namespace stays, and is not counted", map[string]string{}, row("Namespace", "", "aerolvm-workers"), false},
+		{"with no record, an object is counted by its name", map[string]string{}, row("Deployment", "aerolvm-system", "aerolvm-operator"), true},
+		{"the node-setup namespace it made", map[string]string{"node-setup": "br_netfilter"}, row("Namespace", "", "aerolvm-node-setup"), true},
+		{"a node-setup namespace it did not make", made, row("Namespace", "", "aerolvm-node-setup"), false},
+		{"the install's own Role", made, row("Role", "aerolvm-system", "aerolvm-operator-sub-ca"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			un := unFor(tc.record, "aerolvm-system", "aerolvm-workers")
@@ -154,5 +158,70 @@ func TestK8sParseLeft(t *testing.T) {
 	o, ok := k8sParseLeft("Pod\tns\tp\tn\ti\tc\tr\trn\r")
 	if !ok || o != (k8sLeftObject{kind: "Pod", ns: "ns", name: "p", appName: "n", instance: "i", cell: "c", helmRelease: "r", helmReleaseNS: "rn"}) {
 		t.Errorf("%+v %v", o, ok)
+	}
+}
+
+// The AerolVM CRDs another cell still uses stay on purpose: the note says
+// so, and the leftover check does not count them (#2777 review).
+func TestK8sUninstallKeptCRDsAreNotLeft(t *testing.T) {
+	instPinStubs(t)
+	f := unCell(t, unOwned)
+	f.set(unAerolClusters, "cells-b/cell-b\n")
+	f.set(unListAPI, unRow("CustomResourceDefinition", "", "aerolclusters.aerolvm.io")+unRow("CustomResourceDefinition", "", "aerolnodes.aerolvm.io")+
+		unRow("CustomResourceDefinition", "", "sandboxtemplates.k8s.aerolvm.io", "aerolvm", "aerolvm"))
+	left, un, _, notes, err := unRun(t, f, unOptions(f))
+	if err != nil || len(left) != 0 {
+		t.Fatalf("%v %v\n%s", err, left, notes)
+	}
+	if !strings.Contains(strings.Join(un.notes, "\n"), "the AerolVM CRDs stay: another AerolCluster uses them (cells-b/cell-b)") {
+		t.Errorf("notes %v", un.notes)
+	}
+	if strings.Contains(f.record(), "delete crd aerolclusters.aerolvm.io") {
+		t.Error("a CRD another cell uses was deleted")
+	}
+	// With no other cell, a CRD still there is left over.
+	f = unCell(t, unOwned)
+	f.set(unListAPI, unRow("CustomResourceDefinition", "", "aerolclusters.aerolvm.io"))
+	if left, _, _, _, err := unRun(t, f, unOptions(f)); err != nil || strings.Join(left, "\n") != "CustomResourceDefinition aerolclusters.aerolvm.io" {
+		t.Fatalf("%v %v", err, left)
+	}
+}
+
+// With no install record, the namespaces stay, each with a note that it
+// may be the install's, and the leftover check does not also report them
+// (#2777 review).
+func TestK8sUninstallNoRecordNamespaces(t *testing.T) {
+	instPinStubs(t)
+	f := unCell(t, "")
+	f.set(unListAPI, unRow("Namespace", "", "aerolvm-system")+unRow("Namespace", "", "aerolvm-workers")+unRow("Namespace", "", "aerolvm-node-setup"))
+	left, un, _, notes, err := unRun(t, f, unOptions(f))
+	if err != nil || len(left) != 0 {
+		t.Fatalf("%v %v\n%s", err, left, notes)
+	}
+	joined := strings.Join(un.notes, "\n")
+	for _, ns := range []string{"aerolvm-system", "aerolvm-workers"} {
+		if !strings.Contains(joined, "namespace "+ns+" stays: there is no install record, so it may be the install's. Delete it yourself if it is") {
+			t.Errorf("no note for %s: %s", ns, joined)
+		}
+	}
+	if !strings.Contains(joined, "namespace aerolvm-node-setup stays, if it is there: there is no install record") {
+		t.Errorf("no note for the node-setup namespace: %s", joined)
+	}
+}
+
+// The Secrets of this release's Certificates carry no label of the
+// release's: under a release name of your own, in a namespace the install
+// found, they are still counted, by the Certificates' secretName read
+// before the release went (#2777 review).
+func TestK8sUninstallCertSecretsAreCounted(t *testing.T) {
+	u := &k8sUninstallOptions{namespace: "shop", workerNamespace: "shop-workers", release: "cells-a", cluster: "cells-a"}
+	un := newK8sUninstaller(k8sEnv{}, u, func(string, ...any) {}, io.Discard)
+	un.mark = k8sMarker{data: map[string]string{"namespace-made": "found"}}
+	un.certSecrets = map[string]map[string]bool{"shop": {"cells-a-edge-tls": true}}
+	if !un.ownLeftover(k8sLeftObject{kind: "Secret", ns: "shop", name: "cells-a-edge-tls"}) {
+		t.Error("the edge certificate's Secret was not counted")
+	}
+	if un.ownLeftover(k8sLeftObject{kind: "Secret", ns: "shop", name: "shop-tls"}) || un.ownLeftover(k8sLeftObject{kind: "Secret", ns: "other", name: "cells-a-edge-tls"}) {
+		t.Error("a Secret of someone else's was counted")
 	}
 }

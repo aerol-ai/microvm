@@ -33,6 +33,10 @@ func unCell(t *testing.T, marker string) *instFake {
 	f.set("-n aerolvm-system get aerolclusters.aerolvm.io,aerolnodes.aerolvm.io -o name --ignore-not-found", "aerolnode.aerolvm.io/worker-a")
 	f.set(unAerolClusters, "")
 	f.set(unAPIResources, strings.Join(unKinds, "\n"))
+	// The release's namespace holds the install's own Roles and
+	// RoleBindings, which carry no label of the release's: still, they keep
+	// no namespace (#2777 review).
+	f.set(unNSList("aerolvm-system"), unSystemRBAC)
 	f.set(`get node k3s-1 --ignore-not-found -o jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`, "rack-1")
 	f.set(`get node k3s-2 --ignore-not-found -o jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`, "rack-7")
 	f.set(unNodeCheck, "k3s-1\tclean\nk3s-2\tclean\n")

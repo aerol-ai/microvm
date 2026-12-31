@@ -13,7 +13,7 @@ import (
 // core and apps kinds, RBAC, networking, cert-manager, a monitoring CR,
 // and events (whose objects are not judged).
 var unKinds = []string{"configmaps", "events", "pods", "secrets", "serviceaccounts", "services", "deployments.apps", "replicasets.apps",
-	"leases.coordination.k8s.io", "roles.rbac.authorization.k8s.io", "ingresses.networking.k8s.io",
+	"leases.coordination.k8s.io", "roles.rbac.authorization.k8s.io", "rolebindings.rbac.authorization.k8s.io", "ingresses.networking.k8s.io",
 	"certificates.cert-manager.io", "servicemonitors.monitoring.coreos.com"}
 
 const unAPIResources = "api-resources --verbs=list --namespaced -o name"
@@ -50,14 +50,19 @@ const unWorkersOurs = `{"items":[
 
 // unSystemOurs is the release's namespace after the cell went: the
 // install's Secrets and ring pod, the operator's leader Lease, helm's
-// record of this release, and the Secret of a chart Certificate helm
-// already took.
+// record of this release, the Secret of a chart Certificate helm already
+// took, and the install's own Roles and RoleBindings (k8sInstallRBAC),
+// which carry no label of the release's.
 const unSystemOurs = `{"items":[
  {"kind":"Secret","metadata":{"name":"aerolvm-enrollment-token"}},
  {"kind":"Pod","metadata":{"name":"aerolvm-ring-wrap","labels":{"app.kubernetes.io/name":"aerolvm-ring-wrap"}}},
  {"kind":"Lease","metadata":{"name":"aerolvm-operator.aerolvm.io"}},
  {"kind":"Secret","type":"helm.sh/release.v1","metadata":{"name":"sh.helm.release.v1.aerolvm.v3","labels":{"owner":"helm","name":"aerolvm"}}},
- {"kind":"Secret","metadata":{"name":"aerolvm-edge-tls","annotations":{"cert-manager.io/certificate-name":"aerolvm-edge"}}}]}`
+ {"kind":"Secret","metadata":{"name":"aerolvm-edge-tls","annotations":{"cert-manager.io/certificate-name":"aerolvm-edge"}}},
+ {"kind":"Role","metadata":{"name":"aerolvm-operator-sub-ca"}},
+ {"kind":"RoleBinding","metadata":{"name":"aerolvm-operator-sub-ca"}},
+ {"kind":"Role","metadata":{"name":"aerolvm-edge-policy"}},
+ {"kind":"RoleBinding","metadata":{"name":"aerolvm-edge-policy"}}]}`
 
 // with is list with more items.
 func with(list string, items ...string) string {
@@ -335,3 +340,14 @@ func TestKubectlRunKeepsAPartialList(t *testing.T) {
 		t.Fatal("an error that is not kubectl's read as a partial list")
 	}
 }
+
+// unSystemRBAC is the install's own Roles and RoleBindings in the
+// release's namespace (k8sInstallRBAC), with what Kubernetes puts in every
+// namespace.
+const unSystemRBAC = `{"items":[
+ {"kind":"ConfigMap","metadata":{"name":"kube-root-ca.crt"}},
+ {"kind":"ServiceAccount","metadata":{"name":"default"}},
+ {"kind":"Role","metadata":{"name":"aerolvm-operator-sub-ca"}},
+ {"kind":"RoleBinding","metadata":{"name":"aerolvm-operator-sub-ca"}},
+ {"kind":"Role","metadata":{"name":"aerolvm-edge-policy"}},
+ {"kind":"RoleBinding","metadata":{"name":"aerolvm-edge-policy"}}]}`
