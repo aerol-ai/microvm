@@ -118,6 +118,9 @@ type k8sProbePod struct {
 	// labels go on the pod, besides the probe label: the NetworkPolicy
 	// probes' policies select their pods by them.
 	labels map[string]any
+	// affinity is the pod's affinity: the open NetworkPolicy probe shares
+	// the shut one's node.
+	affinity map[string]any
 	// netpol is a NetworkPolicy probe (k8sNetpolPods), read on its own.
 	netpol bool
 }
@@ -412,6 +415,9 @@ func k8sProbePodObject(ns string, p k8sProbePod, timeout time.Duration) map[stri
 	if p.place.tolerations != nil {
 		spec["tolerations"] = p.place.tolerations
 	}
+	if p.affinity != nil {
+		spec["affinity"] = p.affinity
+	}
 	if p.runtimeClass != "" {
 		spec["runtimeClassName"] = p.runtimeClass
 	}
@@ -464,12 +470,9 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 			pods[i].rootsWhy = rootsWhy
 		}
 	}
-	// In default mode, the NetworkPolicy probes dial the API's Service.
+	// In default mode, the NetworkPolicy probe (k8sNetpolStart).
 	netpol := !r.podMode
-	var netpolTarget, netpolWhy string
-	if netpol {
-		netpolTarget, netpolWhy = k8sAPIServiceTarget(ctx, env)
-	}
+	var np k8sNetpolRun
 	dry := !r.podMode && r.workerTemplate != nil
 	// The dry run goes in the worker namespace when it exists. Before the
 	// install it does not, so the probe namespace stands in for it, with
@@ -526,20 +529,17 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 	if dry {
 		checks = append(checks, k8sPrivilegedDryRun(ctx, env, r, dryNS, standIn))
 	}
-	if netpol && netpolTarget != "" {
-		raw, _ := json.Marshal(k8sNetpolPolicies(o.probeNS))
-		if _, err := env.kubectlIn(ctx, raw, "create", "-f", "-"); err != nil {
-			netpolWhy = "cannot make its NetworkPolicies in namespace " + o.probeNS + ": " + oneLine(err.Error()) + ". Preflight needs create on networkpolicies there"
-		} else {
-			pods = append(pods, k8sNetpolPods(image, netpolTarget)...)
-		}
+	if netpol {
+		np = k8sNetpolStart(ctx, env, o, image, k8sNetpolPlace(r))
+		pods = append(pods, np.pods...)
+		defer func() { checks = append(checks, np.remove(ctx, env)...) }()
 	}
 	var made []k8sProbePod
 	for _, p := range pods {
 		raw, _ := json.Marshal(k8sProbePodObject(o.probeNS, p, o.probeTimeout))
 		if _, err := env.kubectlIn(ctx, raw, "create", "-f", "-"); err != nil {
 			if p.netpol {
-				netpolWhy = "the cluster refused its pod " + p.name + ": " + oneLine(err.Error())
+				np.why = "the cluster refused its pod " + p.name + ": " + oneLine(err.Error())
 				continue
 			}
 			checks = append(checks, k8sCheck{Name: "the probe for " + p.what, Result: k8sFail,
@@ -554,7 +554,7 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 	var open, shut *k8sNetpolDial
 	for _, p := range made {
 		if p.netpol {
-			d := k8sNetpolRead(ctx, env, o, netpolTarget, p, list)
+			d := k8sNetpolRead(ctx, env, o, np.target, p, list)
 			if p.name == k8sNetpolOpen {
 				open = &d
 			} else {
@@ -573,7 +573,7 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 		checks = append(checks, k8sCellCheck(c, api, r.workerEgress))
 	}
 	if netpol {
-		checks = append(checks, k8sNetpolCheck(netpolTarget, netpolWhy, open, shut, o.acceptUnenforcedNP))
+		checks = append(checks, k8sNetpolCheck(np.target, np.why, open, shut, o.acceptUnenforcedNP))
 	}
 	return checks
 }
@@ -1021,26 +1021,42 @@ func k8sProbeCleanup(ctx context.Context, env k8sEnv) (string, error) {
 // network wall, after sandboxd's own firewall in each worker. A network
 // plugin that does not enforce NetworkPolicy ignores them without a word:
 // the Amazon VPC CNI on its defaults, flannel on its own, k3s started with
-// --disable-network-policy and no other enforcer. So two probe pods dial
-// the Kubernetes API at its Service address, which needs no DNS: one under
-// a deny-all egress policy, which must not get through, and one under an
-// allow-all egress policy, which must. The second shows the API answers at
-// all, and gets out on a plugin that shuts in a pod no policy lets out
-// (the VPC CNI in strict mode).
+// --disable-network-policy and no other enforcer.
+//
+// So two probe pods, on one node, dial a listener of the probe's own: one
+// under a deny-all egress policy, which must not get through, and one
+// under an allow-all egress policy, which must. The second shows the
+// listener answers at all, and gets out on a plugin that shuts in a pod no
+// policy lets out (the VPC CNI in strict mode). The listener is a target
+// no cluster-wide policy allows by name (a cluster's own policies often
+// let every pod reach the Kubernetes API): a pod in a second probe
+// namespace, on a random high port, behind a Service, with an allow-all
+// ingress policy for strict mode. Each dialer tries every 5 seconds for a
+// minute, as a plugin may put a new pod's policy in place late: the shut
+// pod fails the row only if its last try still connects.
 const (
 	k8sRuleNetpol   = "the network plugin enforces NetworkPolicy"
 	k8sNetpolLabel  = "aerolvm.io/netpol-probe"
 	k8sNetpolOpen   = "netpol-open"
 	k8sNetpolShut   = "netpol-shut"
+	k8sNetpolTarget = "netpol-target"
 	k8sNetpolRole   = "dial"
 	k8sNetpolAccept = "--accept-unenforced-network-policy"
-	// k8sNetpolDelay is how long, in seconds, each probe waits before it
-	// dials, so the plugin has put its policy in place: some let a new pod
-	// out until they do.
-	k8sNetpolDelay = 15
+	// k8sNetpolTries and k8sNetpolEvery: each dialer tries this many
+	// times, this many seconds apart.
+	k8sNetpolTries = 12
+	k8sNetpolEvery = 5
 	// k8sNetpolFix names the settings that turn enforcement on.
 	k8sNetpolFix = `Turn on a plugin that enforces it: the Amazon VPC CNI with its network policy agent on (enableNetworkPolicy: "true"), Calico, or Cilium. k3s started with --disable-network-policy needs another enforcer, and flannel on its own enforces nothing. Or give ` + k8sNetpolAccept + ` to install anyway: the install record notes it`
 )
+
+// k8sNetpolPort is the listener's port, a random high one: no policy of
+// the cluster's names it. Tests stand in for it.
+var k8sNetpolPort = func() int {
+	b := make([]byte, 2)
+	_, _ = rand.Read(b)
+	return 20000 + (int(b[0])<<8|int(b[1]))%40000
+}
 
 // What a NetworkPolicy probe's dial came to.
 const (
@@ -1052,21 +1068,99 @@ const (
 
 type k8sNetpolDial struct{ outcome, detail string }
 
-// k8sAPIServiceTarget is the Kubernetes API's Service address, ip:443,
-// which a pod reaches with no DNS. why says why there is none.
-func k8sAPIServiceTarget(ctx context.Context, env k8sEnv) (target, why string) {
-	raw, err := env.kubectl(ctx, "get", "service", "kubernetes", "-n", "default", "-o", "jsonpath={.spec.clusterIP}")
-	if err != nil {
-		return "", "cannot read the Kubernetes API's Service (default/kubernetes): " + oneLine(err.Error())
-	}
-	ip := strings.TrimSpace(string(raw))
-	if net.ParseIP(ip) == nil {
-		return "", fmt.Sprintf("the Kubernetes API's Service (default/kubernetes) has no cluster IP (%q)", ip)
-	}
-	return net.JoinHostPort(ip, "443"), ""
+// k8sNetpolRun is the probe's state: the address the dialers try, why it
+// cannot run (when it cannot), the target namespace it made, and the two
+// dialer pods to make with the other probes.
+type k8sNetpolRun struct {
+	target, why, ns string
+	pods            []k8sProbePod
 }
 
-// k8sNetpolPolicies are the two probes' policies: deny-all egress for the
+// k8sNetpolTargetNS is the listener's namespace, beside the probe one.
+func k8sNetpolTargetNS(probeNS string) string { return probeNS + "-target" }
+
+// k8sNetpolStart makes the target (its namespace, ingress policy, Service
+// and listener pod) and the dialers' egress policies, and plans the two
+// dialers on one node of place. A step that fails leaves why set, and the
+// row "not proven".
+func k8sNetpolStart(ctx context.Context, env k8sEnv, o k8sPreflightOptions, image string, place k8sPlace) k8sNetpolRun {
+	tns := k8sNetpolTargetNS(o.probeNS)
+	port := k8sNetpolPort()
+	run := k8sNetpolRun{ns: tns}
+	raw, _ := json.Marshal(k8sNetpolTargetObjects(tns, port))
+	if _, err := env.kubectlIn(ctx, raw, "create", "-f", "-"); err != nil {
+		run.why = "cannot make its target namespace " + tns + ", its Service and its ingress policy: " + oneLine(err.Error()) +
+			". Preflight needs create on namespaces, services and networkpolicies"
+		return run
+	}
+	if err := k8sWaitServiceAccount(ctx, env, tns); err != nil {
+		run.why = oneLine(err.Error())
+		return run
+	}
+	raw, _ = json.Marshal(k8sNetpolListener(tns, image, port, o.probeTimeout))
+	if _, err := env.kubectlIn(ctx, raw, "create", "-f", "-"); err != nil {
+		run.why = "the cluster refused its target pod: " + oneLine(err.Error())
+		return run
+	}
+	out, err := env.kubectl(ctx, "get", "service", k8sNetpolTarget, "-n", tns, "-o", "jsonpath={.spec.clusterIP}")
+	ip := strings.TrimSpace(string(out))
+	switch {
+	case err != nil:
+		run.why = "cannot read its target Service's address: " + oneLine(err.Error())
+		return run
+	case net.ParseIP(ip) == nil:
+		run.why = fmt.Sprintf("its target Service has no cluster IP (%q)", ip)
+		return run
+	}
+	run.target = net.JoinHostPort(ip, fmt.Sprint(port))
+	raw, _ = json.Marshal(k8sNetpolPolicies(o.probeNS))
+	if _, err := env.kubectlIn(ctx, raw, "create", "-f", "-"); err != nil {
+		run.why = "cannot make its NetworkPolicies in namespace " + o.probeNS + ": " + oneLine(err.Error()) + ". Preflight needs create on networkpolicies there"
+		return run
+	}
+	run.pods = k8sNetpolPods(image, run.target, place)
+	return run
+}
+
+// remove deletes the target namespace, on Ctrl-C too.
+func (run k8sNetpolRun) remove(ctx context.Context, env k8sEnv) []k8sCheck {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if _, err := env.kubectl(dctx, "delete", "namespace", run.ns, "--wait=false", "--ignore-not-found"); err != nil {
+		return []k8sCheck{{Name: k8sProbeLeft, Result: k8sWarn,
+			Detail: "namespace " + run.ns + " is left: " + err.Error() + ". aerolvm k8s preflight --cleanup deletes it"}}
+	}
+	return nil
+}
+
+// k8sNetpolTargetObjects are the target namespace (a probe namespace, so
+// --cleanup finds it), the listener's Service, and an allow-all ingress
+// policy for the listener.
+func k8sNetpolTargetObjects(ns string, port int) map[string]any {
+	sel := map[string]any{k8sNetpolLabel: "target"}
+	return map[string]any{"apiVersion": "v1", "kind": "List", "items": []any{
+		map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": ns, "labels": map[string]any{k8sProbeLabel: "true"}}},
+		map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"name": k8sNetpolTarget, "namespace": ns},
+			"spec": map[string]any{"selector": sel, "ports": []any{map[string]any{"port": port, "targetPort": port, "protocol": "TCP"}}}},
+		map[string]any{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": map[string]any{"name": "aerolvm-netpol-target", "namespace": ns},
+			"spec": map[string]any{"podSelector": map[string]any{"matchLabels": sel}, "policyTypes": []any{"Ingress"}, "ingress": []any{map[string]any{}}}},
+	}}
+}
+
+// k8sNetpolListener is the target: a restricted pod that accepts TCP on
+// port and closes each connection. The aerolvm image has no listener of
+// its own; Debian's perl-base, which every Debian image has, does.
+func k8sNetpolListener(ns, image string, port int, timeout time.Duration) map[string]any {
+	c := k8sProbeContainer("listen", image)
+	c["command"] = []any{"perl", "-MIO::Socket::INET", "-e",
+		fmt.Sprintf(`alarm %d; my $s = IO::Socket::INET->new(LocalPort => %d, Listen => 16, ReuseAddr => 1) or die "listen: $!"; while (1) { my $c = $s->accept or next; close $c }`,
+			int(timeout/time.Second)+60, port)}
+	c["ports"] = []any{map[string]any{"containerPort": port, "protocol": "TCP"}}
+	p := k8sProbePod{name: k8sNetpolTarget, labels: map[string]any{k8sNetpolLabel: "target"}, containers: []map[string]any{c}}
+	return k8sProbePodObject(ns, p, timeout)
+}
+
+// k8sNetpolPolicies are the two dialers' policies: deny-all egress for the
 // shut pod, allow-all egress for the open one.
 func k8sNetpolPolicies(ns string) map[string]any {
 	pol := func(name, sel string, egress []any) any {
@@ -1083,16 +1177,43 @@ func k8sNetpolPolicies(ns string) map[string]any {
 	}}
 }
 
-// k8sNetpolPods are the two probe pods. Each waits, then dials target
-// with sandboxd preflight, which says whether TCP connected, was refused,
-// or got no answer. --insecure: the dial only asks who answered.
-func k8sNetpolPods(image, target string) []k8sProbePod {
-	pod := func(name, sel, what string) k8sProbePod {
-		c := k8sProbeContainer(k8sNetpolRole, image)
-		c["command"] = []any{"sh", "-c", fmt.Sprintf("sleep %d; exec sandboxd preflight --dial %s --insecure -o json", k8sNetpolDelay, target)}
-		return k8sProbePod{name: name, what: what, labels: map[string]any{k8sNetpolLabel: sel}, netpol: true, containers: []map[string]any{c}}
+// k8sNetpolDialScript dials target with sandboxd preflight up to
+// k8sNetpolTries times, k8sNetpolEvery seconds apart, and prints the last
+// report: the shut pod stops once a try is held back at TCP, the open pod
+// once a try gets through (a TLS failure is a connection: the listener
+// speaks no TLS). --insecure: the dial only asks who answered.
+func k8sNetpolDialScript(target string, shut bool) string {
+	stop := `*'"tcp"'*) break ;;`
+	if !shut {
+		stop = `*'"tcp"'*|*'"dns"'*) ;; *) break ;;`
 	}
-	return []k8sProbePod{pod(k8sNetpolOpen, "open", "a pod allowed out"), pod(k8sNetpolShut, "shut", "a pod under a deny-all policy")}
+	return fmt.Sprintf(`i=0; while :; do sleep %d; i=$((i+1)); out=$(sandboxd preflight --dial %s --insecure -o json); case "$out" in %s esac; [ "$i" -ge %d ] && break; done; printf '%%s\n' "$out"`,
+		k8sNetpolEvery, target, stop, k8sNetpolTries)
+}
+
+// k8sNetpolPods are the two dialers, on one node: the shut pod goes where
+// place puts it (a worker pool's nodes, never a virtual node such as
+// Fargate's), and the open pod must share its node.
+func k8sNetpolPods(image, target string, place k8sPlace) []k8sProbePod {
+	pod := func(name, sel, what string, shut bool) k8sProbePod {
+		c := k8sProbeContainer(k8sNetpolRole, image)
+		c["command"] = []any{"sh", "-c", k8sNetpolDialScript(target, shut)}
+		return k8sProbePod{name: name, what: what, place: place, labels: map[string]any{k8sNetpolLabel: sel}, netpol: true, containers: []map[string]any{c}}
+	}
+	open := pod(k8sNetpolOpen, "open", "a pod allowed out", false)
+	open.affinity = map[string]any{"podAffinity": map[string]any{"requiredDuringSchedulingIgnoredDuringExecution": []any{map[string]any{
+		"labelSelector": map[string]any{"matchLabels": map[string]any{k8sNetpolLabel: "shut"}}, "topologyKey": "kubernetes.io/hostname"}}}}
+	return []k8sProbePod{pod(k8sNetpolShut, "shut", "a pod under a deny-all policy", true), open}
+}
+
+// k8sNetpolPlace is where the dialers go: the first worker pool's nodes,
+// as a worker's own traffic leaves from there.
+func k8sNetpolPlace(r *k8sRendered) k8sPlace {
+	pools, _ := k8sDig(r.cluster, "workerPools").([]any)
+	if len(pools) == 0 {
+		return k8sPlace{}
+	}
+	return k8sPlaceOf(pools[0])
 }
 
 // k8sNetpolRead is what probe p's dial of target came to.
@@ -1148,10 +1269,10 @@ func k8sNetpolRead(ctx context.Context, env k8sEnv, o k8sPreflightOptions, targe
 	return unknown(ch.Detail)
 }
 
-// k8sNetpolCheck is the row the two probes come to. A shut pod that got
-// through fails it, or warns with accept (--accept-unenforced-network-policy).
+// k8sNetpolCheck is the row the two dialers come to. A shut pod whose last
+// try got through fails it, or warns with accept (--accept-unenforced-network-policy).
 // A shut pod held back passes only when the open pod got through: else
-// nothing is proven, as the API may not answer pods at all.
+// nothing is proven, as the listener may not answer at all.
 func k8sNetpolCheck(target, why string, open, shut *k8sNetpolDial, accept bool) k8sCheck {
 	const name = k8sRuleNetpol
 	notProven := func(d string) k8sCheck { return k8sCheck{Name: name, Result: k8sSkip, Detail: "not proven: " + d} }
@@ -1159,9 +1280,9 @@ func k8sNetpolCheck(target, why string, open, shut *k8sNetpolDial, accept bool) 
 	case why != "":
 		return notProven(why)
 	case open == nil || shut == nil:
-		return notProven("its probe pods did not run")
+		return notProven("its dialer pods did not run")
 	case shut.outcome == k8sNetpolConnected:
-		detail := fmt.Sprintf("a pod under a deny-all egress NetworkPolicy still reached the Kubernetes API at %s: this cluster's network plugin does not enforce NetworkPolicy, so the chart's policies around the workers and the gateways would hold nothing, and sandboxd's own firewall in each worker would be the only network wall", target)
+		detail := fmt.Sprintf("a pod under a deny-all egress NetworkPolicy still reached the probe's listener at %s on its last try, a minute after its first: this cluster's network plugin does not enforce NetworkPolicy, so the chart's policies around the workers and the gateways would hold nothing, and sandboxd's own firewall in each worker would be the only network wall", target)
 		if accept {
 			return k8sCheck{Name: name, Result: k8sWarn, Detail: detail + ". Accepted with " + k8sNetpolAccept + ": the install record notes it"}
 		}
@@ -1169,11 +1290,11 @@ func k8sNetpolCheck(target, why string, open, shut *k8sNetpolDial, accept bool) 
 	case shut.outcome == k8sNetpolUnknown:
 		return notProven("the pod under a deny-all policy: " + shut.detail)
 	case open.outcome != k8sNetpolConnected:
-		return notProven(fmt.Sprintf("the pod allowed out did not reach the Kubernetes API at %s either (%s), so it is not known why the pod under a deny-all policy did not", target, open.detail))
+		return notProven(fmt.Sprintf("the pod allowed out did not reach the probe's listener at %s either (%s), so it is not known why the pod under a deny-all policy did not", target, open.detail))
 	}
 	how := "its traffic was dropped"
 	if shut.outcome == k8sNetpolRefused {
 		how = "it was refused at once: the plugin rejects rather than drops"
 	}
-	return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("a pod under a deny-all egress policy could not reach the Kubernetes API at %s (%s), and a pod allowed out could", target, how)}
+	return k8sCheck{Name: name, Result: k8sPass, Detail: fmt.Sprintf("a pod under a deny-all egress policy could not reach the probe's listener at %s (%s), and a pod allowed out could", target, how)}
 }

@@ -2180,9 +2180,11 @@ capability dropped, as the chart's own preflight container does.
 
 The probes need these rights: create and delete namespaces; create
 configmaps, networkpolicies and pods in the probe namespace, and get and
-list its pods, their logs (pods/log) and its serviceaccounts; get the
-kubernetes Service in default; and create pods in the worker namespace (a
-server-side dry run, which makes nothing).
+list its pods, their logs (pods/log) and its serviceaccounts; in the
+NetworkPolicy probe's target namespace (the probe namespace's name with
+-target), create services, networkpolicies and pods, and get services and
+serviceaccounts; and create pods in the worker namespace (a server-side
+dry run, which makes nothing).
 
 Checks, and exits 1 if any fails:
   - Kubernetes is 1.30 or later;
@@ -2241,13 +2243,16 @@ Checks, and exits 1 if any fails:
     device may be ending TLS: the AerolVM name is a hint, not a trust
     check.
   - in default mode, the network plugin enforces NetworkPolicy: two
-    probe pods dial the Kubernetes API's Service address, one under a
+    probe pods, on one node of the first worker pool, dial a listener the
+    probe runs in a second namespace, on a random high port: one under a
     deny-all egress policy, which must not get through, and one allowed
-    out, which must. The chart's NetworkPolicies around the workers and
-    the gateways need it. It fails when the shut pod gets through (the
-    Amazon VPC CNI on its defaults, flannel on its own, k3s with
-    --disable-network-policy and no other enforcer), or warns with
+    out, which must. Each tries every 5 seconds for a minute; the shut
+    pod fails the row only if its last try still connects. The chart's
+    NetworkPolicies around the workers and the gateways need it. It fails
+    on the Amazon VPC CNI on its defaults, flannel on its own, and k3s
+    with --disable-network-policy and no other enforcer, or warns with
     --accept-unenforced-network-policy. With --no-probes it is skipped.
+    It adds about a minute to preflight.
 INFO rows say what pod mode leaves out and what is not there yet.
 
 Usage: aerolvm k8s install --managed --kube-context <name>

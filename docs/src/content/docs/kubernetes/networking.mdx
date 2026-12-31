@@ -138,7 +138,7 @@ The first wall works on every cluster. The second needs a network plugin that en
 
 ### The install checks the second wall
 
-Some network plugins ignore NetworkPolicy and say nothing. So in the default mode, `aerolvm k8s preflight`, and the install that runs it, checks that your plugin enforces it. It starts two short pods in its probe namespace. Both try to reach the Kubernetes API. One is under a policy that denies all its traffic out, and must not get through. The other is allowed out, and must get through, which shows the API answers at all.
+Some network plugins ignore NetworkPolicy and say nothing. So in the default mode, `aerolvm k8s preflight`, and the install that runs it, checks that your plugin enforces it. It runs a small listener in a second namespace, on a random port, so that no policy of your cluster's allows it by name. Then it starts two short pods on one node of your first worker pool. Both try to reach the listener, every 5 seconds for a minute. One is under a policy that denies all its traffic out, and must not get through by its last try. The other is allowed out, and must get through, which shows the listener answers at all. The check adds about a minute to preflight.
 
 | Your network plugin | The check |
 |---|---|

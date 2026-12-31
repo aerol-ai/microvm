@@ -186,11 +186,14 @@ func newProbeFake() *probeFake {
 			"logs -n " + pfProbeNS + " operator -c api":                pfDial("api.a.example:443", "ok", "", "TCP and TLS: a certificate for api.a.example, issued by Bank Web CA, which checks against the CA bundle given", pfPeer("Bank Web CA", "Bank", "api")),
 			"logs -n " + pfProbeNS + " pool-general-1 -c machine":      pfMachineOK,
 			"logs -n " + pfProbeNS + " pool-general-1 -c join":         pfAt(pfDial("join.a.example:8443", "ok", "", "TCP and TLS", pfPeer("aerolvm-cluster-ca", "AerolVM", "cell")), "203.0.113.7:8443"),
-			// The NetworkPolicy probes: the API answers the pod allowed out, and
-			// the plugin drops the one under the deny-all policy.
-			pfAPIService: pfAPIIP,
-			"logs -n " + pfProbeNS + " " + k8sNetpolOpen + " -c dial": pfDial(pfAPITarget, "ok", "", "TCP and TLS: a certificate for kubernetes (not checked against a CA)", pfPeer("kubernetes", "k3s", "api")),
-			"logs -n " + pfProbeNS + " " + k8sNetpolShut + " -c dial": pfDial(pfAPITarget, "fail", "tcp", pfNetpolDropped, ""),
+			// The NetworkPolicy probe: its target namespace and Service, the
+			// pod allowed out reaches the listener, and the plugin drops the
+			// one under the deny-all policy.
+			"get serviceaccount default -n " + pfNetpolNS + " -o name":                                "serviceaccount/default",
+			"get service " + k8sNetpolTarget + " -n " + pfNetpolNS + " -o jsonpath={.spec.clusterIP}": pfNetpolIP,
+			"delete namespace " + pfNetpolNS + " --wait=false --ignore-not-found":                     "namespace deleted",
+			"logs -n " + pfProbeNS + " " + k8sNetpolOpen + " -c dial":                                 pfDial(pfNetpolTarget, "fail", "tls", pfNetpolNoTLS, ""),
+			"logs -n " + pfProbeNS + " " + k8sNetpolShut + " -c dial":                                 pfDial(pfNetpolTarget, "fail", "tcp", pfNetpolDropped, ""),
 		},
 		pods: map[string]pfProbePod{
 			"gateways":       {phase: "Succeeded", exit: ok("link", "join")},
@@ -280,6 +283,9 @@ func pfShortWaits(t *testing.T) {
 	poll, sa := k8sProbePoll, k8sProbeSAWait
 	t.Cleanup(func() { k8sProbePoll, k8sProbeSAWait = poll, sa })
 	k8sProbePoll, k8sProbeSAWait = time.Millisecond, 20*time.Millisecond
+	port := k8sNetpolPort
+	t.Cleanup(func() { k8sNetpolPort = port })
+	k8sNetpolPort = func() int { return pfNetpolPort }
 }
 
 // A remote cell's proxy (#2128): the chart gives the operator, the
@@ -618,7 +624,7 @@ func TestK8sPreflightProbes(t *testing.T) {
 			run := f.run
 			env := f.env()
 			env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) {
-				if args[0] == "delete" {
+				if args[0] == "delete" && len(args) > 2 && args[2] == pfProbeNS {
 					deleted = true
 				}
 				return run(ctx, args...)
@@ -718,7 +724,7 @@ func TestK8sPreflightProbesCancel(t *testing.T) {
 		if args[0] == "get" && args[1] == "pods" {
 			cancel()
 		}
-		if args[0] == "delete" {
+		if args[0] == "delete" && len(args) > 2 && args[2] == pfProbeNS {
 			delErr = c.Err()
 		}
 		return run(c, args...)
@@ -806,7 +812,7 @@ func TestK8sPreflightCommandInterrupt(t *testing.T) {
 				h.interrupt <- os.Interrupt
 				<-ctx.Done()
 			}
-			if args[0] == "delete" {
+			if args[0] == "delete" && len(args) > 2 && args[2] == pfProbeNS {
 				deleted <- struct{}{}
 			}
 			return f.run(ctx, args...)

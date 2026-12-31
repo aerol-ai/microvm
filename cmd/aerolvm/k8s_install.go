@@ -1505,8 +1505,9 @@ func (i *k8sInstaller) preflight(ctx context.Context) error {
 		values: append(slices.Clone(o.values), i.valuesFile), noProbes: o.noProbes, probeTimeout: o.probeTimeout,
 		probeNS: k8sProbeNamespace(), probeNSAsked: new(atomic.Bool), acceptUnenforcedNP: o.acceptUnenforcedNP}
 	var failed []string
-	unenforced := false
+	unenforced, enforced := false, false
 	for _, ch := range k8sInstallPreflight(ctx, i.env, po) {
+		enforced = enforced || ch.Name == k8sRuleNetpol && ch.Result == k8sPass
 		switch {
 		case ch.Name == k8sRuleNetpol && ch.Result == k8sWarn:
 			unenforced = true
@@ -1522,7 +1523,7 @@ func (i *k8sInstaller) preflight(ctx context.Context) error {
 	if len(failed) > 0 {
 		return fmt.Errorf("k8s preflight failed, so nothing was installed with helm:\n  - %s", strings.Join(failed, "\n  - "))
 	}
-	return i.recordNetpol(ctx, unenforced)
+	return i.recordNetpol(ctx, unenforced, enforced)
 }
 
 // k8sInstallPreflight is the preflight the install runs: k8sPreflight,
@@ -1543,13 +1544,14 @@ func k8sNetpolPlan(o *k8sInstallOptions) string {
 // recordNetpol notes in the install record that the network plugin does
 // not enforce NetworkPolicy and that this was accepted
 // (--accept-unenforced-network-policy), or takes the note off once a run
-// finds it enforced. Only that row's result: --no-probes changes nothing.
-func (i *k8sInstaller) recordNetpol(ctx context.Context, unenforced bool) error {
+// finds it enforced: only a PASS does, never a row that proved nothing (a
+// SKIP, --no-probes, pod mode).
+func (i *k8sInstaller) recordNetpol(ctx context.Context, unenforced, enforced bool) error {
 	const key = "network-policy"
 	switch {
 	case unenforced && i.mark.data[key] != k8sNetpolAccepted:
 		i.mark.data[key] = k8sNetpolAccepted
-	case !unenforced && !i.o.noProbes && i.mark.data[key] != "":
+	case enforced && i.mark.data[key] != "":
 		delete(i.mark.data, key)
 	default:
 		return nil
