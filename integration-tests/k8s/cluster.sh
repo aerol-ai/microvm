@@ -511,7 +511,7 @@ remove_leftovers() {
         id="$(jq -r '.id? // empty' <<<"$item" 2>/dev/null || true)"
         [[ -n "$id" ]] || continue
         if [[ "$(jq -r '.managed // false' <<<"$item" 2>/dev/null || echo false)" == true ]]; then
-          echo "down: keeping network interface $id: EC2 manages it and removes it with the cluster"
+          echo "down: keeping network interface $id: EC2 manages it, and it can hold the VPC until EC2 removes it"
           continue
         fi
         aws ec2 delete-network-interface --region "$region" --network-interface-id "$id" </dev/null &&
@@ -577,6 +577,9 @@ remove_leftovers() {
       aws iam delete-instance-profile --instance-profile-name "$p" &&
       echo "down: removed instance profile $p, which held the node role $role"
   done
+  # The loop's last delete can fail. That must not end down (set -e) before
+  # the destroy that follows.
+  return 0
 }
 
 # The bank drills' audit buckets are emptied with lib/common.sh's
