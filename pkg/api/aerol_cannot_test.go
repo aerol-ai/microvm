@@ -681,14 +681,31 @@ func (w cellWorker) call(c cellCall, peer *tls.ConnectionState) *httptest.Respon
 // call from the customer's own gateway passes the wall, and a toolbox call
 // reaches toolboxd at the path the row names: the refusal is the cell's,
 // and the path is live.
-func cellCannotReach(t *testing.T, item string) {
-	w := newCellWorker(t)
+func cellCannotReach(t *testing.T, item string) { cellCannotReachWith(t, item, nil) }
+
+// cellCannotReachWith is cellCannotReach. measure, when set, runs after
+// the cell's call and before toolboxd's calls are counted, with the
+// worker of the call before (nil for the first).
+//
+// Each call gets a worker, and a toolboxd, of its own. A call the
+// customer's gateway makes may leave a poller behind: Runloop's execute
+// starts a watcher that reads its session (GET /process/session/rlx-...)
+// every 100 ms to 2 s until the command ends, long after the call
+// returns. On a toolboxd the next call shared, that read could land
+// while the cell's call is counted, and look like the cell's (CI run
+// 52912811853, exec bytes, /mcp). The workers live until the item's test
+// ends, so an earlier poller keeps reading its own toolboxd.
+func cellCannotReachWith(t *testing.T, item string, measure func(t *testing.T, prev *cellWorker)) {
 	n := 0
+	var prev *cellWorker
 	for _, c := range cellCalls() {
 		if c.item != item {
 			continue
 		}
 		n++
+		w := newCellWorker(t)
+		last := prev
+		prev = &w
 		t.Run(c.method+" "+c.path, func(t *testing.T) {
 			seen, _ := w.up.seen()
 			before := orchestratorRefusalsOf("orchestrator", c.pattern)
@@ -698,6 +715,9 @@ func cellCannotReach(t *testing.T, item string) {
 			}
 			if got := orchestratorRefusalsOf("orchestrator", c.pattern) - before; got != 1 {
 				t.Fatalf("the wall counted %d refusals on %q, want 1", got, c.pattern)
+			}
+			if measure != nil {
+				measure(t, last)
 			}
 			if paths, _ := w.up.seen(); len(paths) != len(seen) {
 				t.Fatalf("toolboxd saw %v after the cell's call", paths[len(seen):])
@@ -729,5 +749,46 @@ func TestCellCannotReachSandboxData(t *testing.T) {
 			items[c.item] = true
 			t.Run(c.item, func(t *testing.T) { cellCannotReach(t, c.item) })
 		}
+	}
+}
+
+// TestCellCannotReachWhileAPollerRuns: the walk counts toolboxd's calls
+// for a cell call while an earlier call's poller is provably reading. In
+// "exec bytes", the call before /mcp is Runloop's execute, whose watcher
+// keeps reading its session from toolboxd. Before /mcp's count, this waits
+// for that watcher to read once more. On a toolboxd shared with the
+// earlier call, that read is in the count, and the cell's call fails as
+// it did in CI run 52912811853. On toolboxds of their own, it is not.
+func TestCellCannotReachWhileAPollerRuns(t *testing.T) {
+	waited := false
+	cellCannotReachWith(t, "exec bytes", func(t *testing.T, prev *cellWorker) {
+		if prev == nil {
+			return
+		}
+		reads := func() int {
+			paths, _ := prev.up.seen()
+			n := 0
+			for _, p := range paths {
+				if strings.HasPrefix(p, "GET /process/session/rlx-") {
+					n++
+				}
+			}
+			return n
+		}
+		start := reads()
+		if start == 0 {
+			return // the call before was not Runloop's execute
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for reads() == start {
+			if time.Now().After(deadline) {
+				t.Fatal("the Runloop watcher did not read its session again within 10 s: no poller to measure against")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		waited = true
+	})
+	if !waited {
+		t.Fatal("no call in exec bytes follows Runloop's execute any more: this test measures nothing; give it another poller")
 	}
 }
