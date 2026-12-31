@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -179,6 +180,35 @@ func k8sReadSecretFile(a *app, file string) ([]byte, error) {
 	return raw, nil
 }
 
+// k8sReadVaultCA reads a PEM CA bundle: at least one certificate, and
+// only certificates, so a key put there by mistake goes nowhere.
+func k8sReadVaultCA(file string) ([]byte, error) {
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 1<<20 {
+		return nil, errors.New("it is over 1 MiB: give the CA certificates only")
+	}
+	for rest := raw; ; {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("it holds a %s: give the CA certificates only", block.Type)
+		}
+	}
+	certs, err := k8sPEMCerts(raw)
+	if err != nil {
+		return nil, fmt.Errorf("a certificate there does not parse: %v", err)
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("it holds no PEM certificate")
+	}
+	return raw, nil
+}
+
 // k8sApplyConfig sets each flag --config names that the command line
 // does not set. The file is YAML, keyed by flag name.
 func k8sApplyConfig(fs *flag.FlagSet, file string, set map[string]bool) error {
@@ -266,6 +296,7 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	var configFile, tokenFile, vaultTokenFile, refusedToken, refusedVault string
 	var endpoints, zones, caChainFile, dpIssuer, rootIssuer, labelNodes, workerNodes string
 	var enrollBy, finishBy string
+	var workerMem, workerMinMem, vaultCAFile string
 	fs.BoolVar(&managed, "managed", false, "")
 	fs.StringVar(&configFile, "config", "", "")
 	fs.StringVar(&o.kubeContext, "kube-context", "", "")
@@ -302,6 +333,7 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&o.vaultNamespace, "vault-namespace", "", "")
 	fs.StringVar(&vaultTokenFile, "vault-token-file", "", "")
 	fs.StringVar(&refusedVault, "vault-token", "", "")
+	fs.StringVar(&vaultCAFile, "vault-ca-file", "", "")
 	fs.StringVar(&o.kmsKey, "kms-key-arn", "", "")
 	fs.StringVar(&o.awsRegion, "aws-region", "", "")
 	fs.StringVar(&o.kmsRole, "kms-role-arn", "", "")
@@ -315,6 +347,11 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	fs.BoolVar(&approval, "approve-node-setup", false, "")
 	fs.BoolVar(&o.adoptNamespace, "adopt-namespace", false, "")
 	fs.BoolVar(&o.allowSharedNodes, "allow-shared-nodes", false, "")
+	fs.Int64Var(&o.workerCPU, "worker-cpu", 0, "")
+	fs.StringVar(&workerMem, "worker-memory", "", "")
+	fs.Int64Var(&o.workerHeadroom, "worker-headroom", 20, "")
+	fs.Int64Var(&o.workerMinCPU, "worker-min-cpu", 2, "")
+	fs.StringVar(&workerMinMem, "worker-min-memory", "4Gi", "")
 	fs.StringVar(&o.certManagerFile, "cert-manager-manifest", "", "")
 	fs.DurationVar(&o.enrollTimeout, "enroll-timeout", 30*time.Minute, "")
 	fs.DurationVar(&o.edgeTimeout, "edge-timeout", 10*time.Minute, "")
@@ -373,6 +410,24 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	}
 	if len(o.labelZoneNodes) > 0 && o.labelZone == "" {
 		return usage("--label-zone-nodes needs --label-zone")
+	}
+	if workerMem != "" {
+		if o.workerMemMiB, err = k8sQuantityMiB(workerMem); err != nil || o.workerMemMiB <= 0 {
+			return usage("--worker-memory %q is not a memory size, such as 6Gi or 6144Mi", workerMem)
+		}
+	}
+	if o.workerMinMemMiB, err = k8sQuantityMiB(workerMinMem); err != nil {
+		return usage("--worker-min-memory %q is not a memory size, such as 4Gi", workerMinMem)
+	}
+	switch {
+	case o.workerCPU < 0 || o.workerMinCPU < 1:
+		return usage("--worker-cpu must be 1 or more, and --worker-min-cpu 1 or more")
+	case o.workerHeadroom < 0 || o.workerHeadroom > 90:
+		return usage("--worker-headroom is a per cent of each shared node left free, from 0 to 90")
+	case o.workerCPU > 0 && o.workerCPU < o.workerMinCPU:
+		return usage("--worker-cpu %d is under --worker-min-cpu %d", o.workerCPU, o.workerMinCPU)
+	case o.workerMemMiB > 0 && o.workerMemMiB < o.workerMinMemMiB:
+		return usage("--worker-memory %d MiB is under --worker-min-memory %d MiB", o.workerMemMiB, o.workerMinMemMiB)
 	}
 	if err := k8sCheckNames(map[string]string{"--namespace": o.namespace, "--worker-namespace": o.workerNamespace, "--release": o.release,
 		"--cluster": o.cluster, "--cell-name": o.cellName}, k8sDNSLabel, "a Kubernetes name (lower case letters, digits and -, at most 63)"); err != nil {
@@ -453,7 +508,15 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 		if o.vaultToken, err = k8sReadSecretFile(a, vaultTokenFile); err != nil {
 			return usage("--vault-token-file: %v", err)
 		}
+		if vaultCAFile != "" {
+			if o.vaultCA, err = k8sReadVaultCA(vaultCAFile); err != nil {
+				return usage("--vault-ca-file: %v", err)
+			}
+		}
 	case "awskms":
+		if vaultCAFile != "" {
+			return usage("--vault-ca-file is for --key-store vault or openbao")
+		}
 		if o.kmsKey == "" || o.awsRegion == "" {
 			return usage("--key-store awskms needs --kms-key-arn and --aws-region")
 		}

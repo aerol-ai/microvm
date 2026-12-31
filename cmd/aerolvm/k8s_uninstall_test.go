@@ -12,12 +12,13 @@ import (
 )
 
 const (
-	unMarkerGet  = "-n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json"
-	unNodeCheck  = `-n aerolvm-uninstall-check get pods -o jsonpath={range .items[*]}{.spec.nodeName}{"\t"}{.status.initContainerStatuses[0].state.terminated.message}{"\n"}{end}`
-	unCRDs       = "get crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io --ignore-not-found -o name"
-	unAerolNodes = "-n aerolvm-system get aerolnodes -o json"
-	unListAPI    = "get namespaces,crds," + k8sChartClusterKinds + ",storageclasses,runtimeclasses -o name"
-	unListNS     = "get configmaps,secrets,serviceaccounts,roles,rolebindings,services,deployments,daemonsets,statefulsets,jobs,pods -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name --no-headers"
+	unMarkerGet     = "-n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json"
+	unNodeCheck     = `-n aerolvm-uninstall-check get pods -o jsonpath={range .items[*]}{.spec.nodeName}{"\t"}{.status.initContainerStatuses[0].state.terminated.message}{"\n"}{end}`
+	unCRDs          = "get crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io --ignore-not-found -o name"
+	unAerolNodes    = "-n aerolvm-system get aerolnodes -o json"
+	unAerolClusters = `get aerolclusters.aerolvm.io -A -o jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}`
+	unListAPI       = "get namespaces,crds," + k8sChartClusterKinds + ",storageclasses,runtimeclasses -o name"
+	unListNS        = "get configmaps,secrets,serviceaccounts,roles,rolebindings,services,deployments,daemonsets,statefulsets,jobs,pods -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name --no-headers"
 )
 
 // unCell is a cell k8s install made on k3s: it put in cert-manager and
@@ -30,7 +31,7 @@ func unCell(t *testing.T, marker string) *instFake {
 	f.set("get crd certificaterequestpolicies.policy.cert-manager.io --ignore-not-found -o name", "customresourcedefinition.apiextensions.k8s.io/certificaterequestpolicies.policy.cert-manager.io")
 	f.set("get crd clusterissuers.cert-manager.io --ignore-not-found -o name", "customresourcedefinition.apiextensions.k8s.io/clusterissuers.cert-manager.io")
 	f.set("-n aerolvm-system get aerolclusters.aerolvm.io,aerolnodes.aerolvm.io -o name --ignore-not-found", "aerolnode.aerolvm.io/worker-a")
-	f.set("get aerolclusters.aerolvm.io -A -o name", "")
+	f.set(unAerolClusters, "")
 	f.set(`get node k3s-1 --ignore-not-found -o jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`, "rack-1")
 	f.set(`get node k3s-2 --ignore-not-found -o jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`, "rack-7")
 	f.set(unNodeCheck, "k3s-1\tclean\nk3s-2\tclean\n")
@@ -48,6 +49,9 @@ const unOwned = `{"data":{"cert-manager":"installed","approver-policy":"installe
 	"zone-labels":"k3s-1=rack-1 k3s-2=rack-2","node-setup":"br_netfilter","image":"ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"}}`
 
 const unFound = `{"data":{"cert-manager":"found","approver-policy":"found","cas":"existing","namespace-made":"found","worker-namespace-made":"created","image":"ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"}}`
+
+// unFoundCM: cert-manager was there, and the install put approver-policy in.
+const unFoundCM = `{"data":{"cert-manager":"found","approver-policy":"installed","cas":"existing","namespace-made":"created","worker-namespace-made":"created","image":"ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"}}`
 
 func unOptions(f *instFake) *k8sUninstallOptions {
 	return &k8sUninstallOptions{kubeContext: "k3s", namespace: "aerolvm-system", workerNamespace: "aerolvm-workers", release: "aerolvm",
@@ -255,21 +259,27 @@ func TestK8sNodeCheckScriptFindsAPlantedChain(t *testing.T) {
 	}
 }
 
-// Running sandboxes stop the uninstall, unless --force.
+// Running sandboxes stop the uninstall, unless --force-sandboxes; and
+// --force-cert-manager does not let them through.
 func TestK8sUninstallRefusesRunningSandboxes(t *testing.T) {
 	instPinStubs(t)
 	f := unCell(t, unOwned)
 	f.set(unAerolNodes, `{"items":[{"metadata":{"name":"worker-a"},"status":{"sandboxes":3}},{"metadata":{"name":"worker-b"},"status":{"sandboxes":1}}]}`)
 	_, _, _, _, err := unRun(t, f, unOptions(f))
-	if err == nil || !strings.Contains(err.Error(), "4 sandbox(es) still run on the cell (worker-a: 3, worker-b: 1)") || !strings.Contains(err.Error(), "--force") {
+	if err == nil || !strings.Contains(err.Error(), "4 sandbox(es) still run on the cell (worker-a: 3, worker-b: 1)") || !strings.Contains(err.Error(), "--force-sandboxes") {
 		t.Fatalf("err %v", err)
 	}
 	if strings.Contains(f.record(), "delete") {
 		t.Error("a refused uninstall deleted")
 	}
 	u := unOptions(f)
-	u.force = true
-	if _, _, _, notes, err := unRun(t, f, u); err != nil || !strings.Contains(notes, "--force deletes them") {
+	u.forceCertManager = true
+	if _, _, _, _, err := unRun(t, f, u); err == nil || !strings.Contains(err.Error(), "sandbox(es) still run") {
+		t.Fatalf("--force-cert-manager let running sandboxes through: %v", err)
+	}
+	u = unOptions(f)
+	u.forceSandboxes = true
+	if _, _, _, notes, err := unRun(t, f, u); err != nil || !strings.Contains(notes, "--force-sandboxes deletes them") {
 		t.Fatalf("%v %s", err, notes)
 	}
 	f.set(unAerolNodes, "!forbidden")
@@ -311,7 +321,7 @@ func TestK8sUninstallEdges(t *testing.T) {
 	instPinStubs(t)
 	// Another cell keeps the CRDs.
 	f := unCell(t, unOwned)
-	f.set("get aerolclusters.aerolvm.io -A -o name", "aerolcluster.aerolvm.io/other")
+	f.set(unAerolClusters, "shop/other\n")
 	_, un, _, _, err := unRun(t, f, unOptions(f))
 	if err != nil || strings.Contains(f.record(), "delete crd aerolclusters") || !strings.Contains(strings.Join(un.notes, " "), "another AerolCluster") {
 		t.Fatalf("%v %v", err, un.notes)
@@ -389,6 +399,7 @@ func TestK8sUninstallCommand(t *testing.T) {
 		{[]string{"k8s", "uninstall", "--managed"}, "--kube-context is required"},
 		{[]string{"k8s", "uninstall", "--managed", "--kube-context", "k", "--timeout", "0s"}, "more than 0"},
 		{[]string{"k8s", "uninstall", "--managed", "x"}, "unexpected argument"},
+		{[]string{"k8s", "uninstall", "--managed", "--kube-context", "k", "--force"}, "--force is two flags now: --force-sandboxes"},
 		{[]string{"k8s", "uninstall", "--nope"}, "nope"},
 	} {
 		if code := h.run(tc.args...); code != exitUsage || !strings.Contains(h.stderr.String(), tc.want) {
@@ -415,7 +426,8 @@ func runNodeScript(t *testing.T, dir, script string) ([]byte, error) {
 // A shared cluster: namespaces the install found stay, with AerolVM's
 // objects taken out of them; with no record, every namespace stays; and a
 // cert-manager the install put in that now holds someone else's objects
-// is not removed without --force.
+// is not removed without --force-cert-manager. Only the kinds whose CRDs
+// go count.
 func TestK8sUninstallSharedCluster(t *testing.T) {
 	instPinStubs(t)
 	foreignIssuer := `{"items":[{"kind":"ClusterIssuer","metadata":{"name":"letsencrypt"}},{"kind":"ClusterIssuer","metadata":{"name":"aerolvm-root"}}]}`
@@ -439,7 +451,16 @@ func TestK8sUninstallSharedCluster(t *testing.T) {
 		{name: "someone else's issuer", marker: unOwned, set: map[string]string{"get clusterissuers.cert-manager.io -A -o json": foreignIssuer},
 			want: "holds objects it did not make (ClusterIssuer letsencrypt)", lacks: []string{"delete"}},
 		{name: "someone else's issuer, forced", marker: unOwned, set: map[string]string{"get clusterissuers.cert-manager.io -A -o json": foreignIssuer},
-			u: func(u *k8sUninstallOptions) { u.force = true }, has: []string{"delete -f "}},
+			u: func(u *k8sUninstallOptions) { u.forceCertManager = true }, has: []string{"delete -f "}},
+		{name: "someone else's issuer, sandboxes forced", marker: unOwned, set: map[string]string{"get clusterissuers.cert-manager.io -A -o json": foreignIssuer},
+			u: func(u *k8sUninstallOptions) { u.forceSandboxes = true }, want: "--force-cert-manager", lacks: []string{"delete"}},
+		// cert-manager found, approver-policy put in: removing approver-policy
+		// takes only its policies, so someone else's issuer is no reason to stop.
+		{name: "found cert-manager: issuers are not approver-policy's", marker: unFoundCM, set: map[string]string{"get clusterissuers.cert-manager.io -A -o json": foreignIssuer,
+			"get certificaterequestpolicies.policy.cert-manager.io -A -o json": `{"items":[{"kind":"CertificateRequestPolicy","metadata":{"name":"aerolvm-nodes"}}]}`}},
+		{name: "found cert-manager: someone else's policy", marker: unFoundCM, set: map[string]string{
+			"get certificaterequestpolicies.policy.cert-manager.io -A -o json": `{"items":[{"kind":"CertificateRequestPolicy","metadata":{"name":"shop-certs"}}]}`},
+			want: "(CertificateRequestPolicy shop-certs)"},
 		{name: "the cell's own objects only", marker: unOwned, set: map[string]string{"get certificates.cert-manager.io -A -o json": ours,
 			"get crd certificates.cert-manager.io --ignore-not-found -o name":                                                          "customresourcedefinition.apiextensions.k8s.io/certificates.cert-manager.io",
 			"get certificates.cert-manager.io -A -o custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name --no-headers": ""},
@@ -485,12 +506,23 @@ func TestK8sUninstallSharedCluster(t *testing.T) {
 	// cell uses, as the real run does.
 	f := unCell(t, unOwned)
 	f.set("get clusterissuers.cert-manager.io -A -o json", foreignIssuer)
-	f.set("get aerolclusters.aerolvm.io -A -o name", "aerolcluster.aerolvm.io/other")
+	f.set(unAerolClusters, "aerolvm-system/aerolvm\nshop/other\n")
 	u := unOptions(f)
 	u.dryRun = true
-	_, _, plan, _, err := unRun(t, f, u)
-	if err != nil || !strings.Contains(plan, "would refuse without --force: the cert-manager or approver-policy the install put in holds objects it did not make (ClusterIssuer letsencrypt)") ||
+	_, un, plan, _, err := unRun(t, f, u)
+	if err != nil || !strings.Contains(plan, "would refuse without --force-cert-manager: the cert-manager or approver-policy the install put in holds objects it did not make (ClusterIssuer letsencrypt)") ||
 		strings.Contains(plan, "delete crd aerolclusters.aerolvm.io") {
 		t.Fatalf("%v\n%s", err, plan)
+	}
+	if notes := strings.Join(un.notes, "\n"); !strings.Contains(notes, "another AerolCluster uses them (shop/other)") {
+		t.Errorf("notes %q", notes)
+	}
+	// The cell's own AerolCluster alone: the CRDs go, in the dry run too.
+	f = unCell(t, unOwned)
+	f.set(unAerolClusters, "aerolvm-system/aerolvm\n")
+	u = unOptions(f)
+	u.dryRun = true
+	if _, _, plan, _, err := unRun(t, f, u); err != nil || !strings.Contains(plan, "delete crd aerolclusters.aerolvm.io") {
+		t.Fatalf("the dry run kept the CRDs for the cell's own AerolCluster: %v\n%s", err, plan)
 	}
 }

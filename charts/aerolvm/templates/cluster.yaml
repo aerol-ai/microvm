@@ -161,6 +161,9 @@ with the credential. */}}
 {{- if and $ring.vaultTokenSecret (ne $provider "vault") }}
 {{- fail "cluster.orchestrator.remote.dataRing.vaultTokenSecret is for provider vault only" }}
 {{- end }}
+{{- if and $ring.vaultCASecret (ne $provider "vault") }}
+{{- fail "cluster.orchestrator.remote.dataRing.vaultCASecret is for provider vault only" }}
+{{- end }}
 {{- /* Phase 4h: the orchestrator's CA is not the customer's, so a remote
 cell pins which CA signs which role; only a lab runs without. */}}
 {{- /* With an enrollment token the operator pins the sub-CA it has signed,
@@ -551,6 +554,10 @@ spec:
         provider: {{ $remote.dataRing.provider | default "awskms" | quote }}
         {{- with $remote.dataRing.vaultTokenSecret }}
         vaultTokenSecret:
+          name: {{ . | quote }}
+        {{- end }}
+        {{- with $remote.dataRing.vaultCASecret }}
+        vaultCASecret:
           name: {{ . | quote }}
         {{- end }}
         {{- with $remote.dataRing.rewrapGeneration }}

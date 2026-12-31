@@ -11,9 +11,9 @@ kubectl -n aerolvm-workers get aerolclusters.aerolvm.io,aerolnodes.aerolvm.io -o
 kubectl delete namespace aerolvm-workers --ignore-not-found --wait=true --timeout=600s
 kubectl -n aerolvm-system delete pods,services,secrets,configmaps,serviceaccounts,roles,rolebindings,networkpolicies,certificates.cert-manager.io,issuers.cert-manager.io -l app.kubernetes.io/instance=aerolvm --ignore-not-found --wait=true --timeout=600s
 kubectl -n aerolvm-system delete pods,services,secrets,configmaps,serviceaccounts,roles,rolebindings,networkpolicies,certificates.cert-manager.io,issuers.cert-manager.io -l app.kubernetes.io/managed-by=aerolvm-operator --ignore-not-found --wait=true --timeout=600s
-kubectl -n aerolvm-system delete secret aerolvm-enrollment-token aerolvm-data-plane-ca-chain aerolvm-key-store aerolvm-vault-token aerolvm-data-ring --ignore-not-found
+kubectl -n aerolvm-system delete secret aerolvm-enrollment-token aerolvm-data-plane-ca-chain aerolvm-key-store aerolvm-vault-token aerolvm-vault-ca aerolvm-data-ring --ignore-not-found
 kubectl delete clusterroles,clusterrolebindings,validatingwebhookconfigurations,mutatingwebhookconfigurations,validatingadmissionpolicies,validatingadmissionpolicybindings,priorityclasses,apiservices -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/instance=aerolvm --ignore-not-found
-kubectl get aerolclusters.aerolvm.io -A -o name
+kubectl get aerolclusters.aerolvm.io -A -o jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}
 kubectl delete crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io --ignore-not-found
 kubectl delete crd -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/instance=aerolvm --ignore-not-found
 kubectl get crd certificaterequestpolicies.policy.cert-manager.io --ignore-not-found -o name

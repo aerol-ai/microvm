@@ -996,6 +996,13 @@ cluster:
         # use a token that outlives the pods. Empty: SB_SECRET_VAULT_ADDR
         # points at a Vault Agent proxy that adds the token itself.
         vaultTokenSecret: ""
+        # For provider vault, when Vault's TLS certificate comes from a
+        # private or a dev CA: a Secret in this namespace whose key
+        # "ca.crt" is that CA (PEM). Setup copies it to the file sandboxd
+        # trusts Vault by (SB_SECRET_VAULT_CACERT) at each pod start; do
+        # not set SB_SECRET_VAULT_CACERT in keyStoreSecret too. Empty: the
+        # system roots.
+        vaultCASecret: ""
         # Raise it to rewrap the ring under the key store's newest key
         # version (after a Vault Transit rotate), or under the key the
         # key-store Secret names now. The operator runs one Job

@@ -2243,12 +2243,16 @@ Usage: aerolvm k8s install --managed --kube-context <name>
                            [--zones a,b,c] [--label-zone <zone> [--label-zone-nodes k=v]]
                            [--worker-nodes k=v] [--approve-node-setup]
                            [--adopt-namespace] [--allow-shared-nodes]
+                           [--worker-cpu <n>] [--worker-memory <size>] [--worker-headroom 20]
+                           [--worker-min-cpu 2] [--worker-min-memory 4Gi]
+                           [--vault-ca-file <pem>]
                            [--cert-manager-manifest <file>] [--config <file>]
                            [--enroll-timeout 30m] [--edge-timeout 10m]
                            [--no-preflight] [--no-probes] [--no-verify] [--dry-run]
        aerolvm k8s uninstall --managed --kube-context <name> [--namespace aerolvm-system]
                              [--worker-namespace aerolvm-workers] [--release aerolvm]
-                             [--cluster aerolvm] [--force] [--node-check-image <image>]
+                             [--cluster aerolvm] [--force-sandboxes] [--force-cert-manager]
+                             [--node-check-image <image>]
                              [--timeout 10m] [--dry-run]
 
 install puts a managed cell (a remote cell that Aerol runs the orchestrator
@@ -2266,7 +2270,9 @@ is safe to run again; a re-run goes on from where a run stopped:
   - the chain Secret, and rolePins.dataPlane from the data-plane CA's key;
   - the key store's settings, and with Vault or OpenBao its token in a
     Secret of its own (--vault-addr, --vault-key, --vault-transit-mount,
-    --vault-namespace, --vault-token-file). AWS KMS needs --kms-key-arn,
+    --vault-namespace, --vault-token-file; --vault-ca-file when the
+    server's certificate is from a private CA, which goes in a Secret of
+    its own and which every pod of the cell trusts). AWS KMS needs --kms-key-arn,
     --aws-region and --kms-role-arn, the IAM role (IRSA) the gateways and
     workers use: no AWS key goes in the cluster;
   - the enrollment token in a Secret, until the cell has linked;
@@ -2287,8 +2293,13 @@ labels the nodes that have none (--label-zone-nodes picks them). With no
 cluster.workerPools in your values it needs --worker-nodes: nodes kept
 for AerolVM, as a worker pod takes its whole node at a high priority. It
 makes one pool of them, sized by what the tightest offers after its
-DaemonSets, and refuses nodes that run other workloads (DaemonSets
-aside) unless --allow-shared-nodes. It takes no system namespace
+DaemonSets, and tolerates their taints whose key is the selector's
+(aerolvm.io/pool=workers:NoSchedule). It refuses nodes that run other
+workloads (DaemonSets aside) unless --allow-shared-nodes; then a worker
+takes only what the pods there leave, less --worker-headroom per cent of
+the node and what the cell's gateways and operator ask for. --worker-cpu and --worker-memory set the size, which must fit.
+It prints each node's worker size, and refuses one under --worker-min-cpu
+or --worker-min-memory. It takes no system namespace
 (kube-*, default, cert-manager), and a namespace that is there and runs
 others' pods only with --adopt-namespace. It refuses cert-manager or
 approver-policy CRDs with no controller it can find. It approves the
@@ -2311,7 +2322,8 @@ approval policies. cert-manager, approver-policy and zone labels go only
 when install's record says it put them there; one that was there before
 stays. It refuses while sandboxes run, and when the cert-manager or
 approver-policy it would remove holds objects it did not make (they go
-with its CRDs), unless --force. Then a
+with its CRDs). --force-sandboxes and --force-cert-manager each let one
+through. Then a
 DaemonSet looks on every node for firewall chains, nft tables, folders and
 mounts named aerol*, and it lists anything named aerol* left in the API. It
 prints "nothing named aerol* left" and exits 0, or names what is left and

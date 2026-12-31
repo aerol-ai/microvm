@@ -23,15 +23,39 @@ const k8sZoneLabel = "topology.kubernetes.io/zone"
 type k8sNode struct {
 	name   string
 	labels map[string]string
-	// noSchedule: cordoned, or a NoSchedule/NoExecute taint, as a
-	// control-plane node often has. The worker pools name their own
-	// tolerations; a node a pod cannot land on without one is left out
-	// of the sizes.
-	noSchedule bool
+	// cordoned: kubectl cordon. taints: its NoSchedule and NoExecute
+	// taints, as a control-plane node often has, or a node kept for
+	// AerolVM's workers. The worker pools name their own tolerations; a
+	// node a pod cannot land on without one is left out of the sizes.
+	cordoned   bool
+	taints     []k8sTaint
 	cpu        int64 // capacity, whole CPUs
 	memMiB     int64 // capacity
 	allocMiB   int64 // allocatable memory
 	allocMilli int64 // allocatable CPU, millicores
+}
+
+// k8sTaint is a node taint that keeps pods off.
+type k8sTaint struct {
+	Key    string `json:"key"`
+	Value  string `json:"value"`
+	Effect string `json:"effect"`
+}
+
+// takesWorkers says a worker pod can land on n with tolerations for the
+// taints whose key is one of the worker selector's: a node kept for
+// AerolVM is tainted with its own label (aerolvm.io/pool=workers), and
+// any other taint keeps the worker off.
+func (n k8sNode) takesWorkers(sel map[string]string) bool {
+	if n.cordoned || !n.matches(sel) {
+		return false
+	}
+	for _, t := range n.taints {
+		if _, ok := sel[t.Key]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (n k8sNode) matches(sel map[string]string) bool {
@@ -55,10 +79,8 @@ func k8sReadNodes(ctx context.Context, env k8sEnv) ([]k8sNode, error) {
 				Labels map[string]string `json:"labels"`
 			} `json:"metadata"`
 			Spec struct {
-				Unschedulable bool `json:"unschedulable"`
-				Taints        []struct {
-					Effect string `json:"effect"`
-				} `json:"taints"`
+				Unschedulable bool       `json:"unschedulable"`
+				Taints        []k8sTaint `json:"taints"`
 			} `json:"spec"`
 			Status struct {
 				Capacity    map[string]string `json:"capacity"`
@@ -71,10 +93,10 @@ func k8sReadNodes(ctx context.Context, env k8sEnv) ([]k8sNode, error) {
 	}
 	out := make([]k8sNode, 0, len(list.Items))
 	for _, it := range list.Items {
-		n := k8sNode{name: it.Metadata.Name, labels: it.Metadata.Labels, noSchedule: it.Spec.Unschedulable}
+		n := k8sNode{name: it.Metadata.Name, labels: it.Metadata.Labels, cordoned: it.Spec.Unschedulable}
 		for _, t := range it.Spec.Taints {
 			if t.Effect == "NoSchedule" || t.Effect == "NoExecute" {
-				n.noSchedule = true
+				n.taints = append(n.taints, t)
 			}
 		}
 		n.cpu, _ = k8sQuantityCPU(it.Status.Capacity["cpu"])
@@ -234,6 +256,8 @@ type k8sPool struct {
 	provisioner string
 	cpu, gib    int64
 	allocMiB    int64 // 0: not set
+	// tolerations: the install's own pool only, for its nodes' taints.
+	tolerations []k8sTaint
 }
 
 func k8sRenderedPools(r *k8sRendered) []k8sPool {

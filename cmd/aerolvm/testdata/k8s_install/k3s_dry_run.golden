@@ -1,3 +1,4 @@
+worker size on node k3s-1: 8 CPU(s) (the pod asks for 7200m) and 30925 MiB; the node offers 7900m CPU and 31885 MiB (8000m and 31949 MiB allocatable, less 100m and 64 MiB its DaemonSets ask for)
 would record what it makes in ConfigMap kube-system/aerolvm-install.aerolvm-system.aerolvm
 would run: kubectl apply --server-side --field-manager=aerolvm-install -f - <<EOF
 apiVersion: v1

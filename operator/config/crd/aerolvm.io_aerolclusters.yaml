@@ -756,6 +756,26 @@ spec:
                             format: int64
                             minimum: 0
                             type: integer
+                          vaultCASecret:
+                            description: |-
+                              VaultCASecret names a Secret whose key "ca.crt" is the CA bundle
+                              (PEM) the gateways and workers trust the Vault server by, for
+                              provider vault: a Vault with a private or a dev CA. Setup copies it
+                              to the file sandboxd reads (SB_SECRET_VAULT_CACERT) at each pod
+                              start, so keyStoreSecret must not set SB_SECRET_VAULT_CACERT too.
+                              Without it, sandboxd trusts the Vault server by the system roots.
+                            properties:
+                              name:
+                                default: ""
+                                description: |-
+                                  Name of the referent.
+                                  This field is effectively required, but due to backwards compatibility is
+                                  allowed to be empty. Instances of this type with an empty value here are
+                                  almost certainly wrong.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                type: string
+                            type: object
+                            x-kubernetes-map-type: atomic
                           vaultTokenSecret:
                             description: |-
                               VaultTokenSecret names a Secret whose key "token" is the Vault token,

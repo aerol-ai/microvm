@@ -63,6 +63,11 @@ esac
 case " $* " in
   *" create -f - "*) [ -z "${STUB_RING_CREATE_FAIL:-}" ] || [[ "$body" != *"name: aerolvm-data-ring"* ]] || { echo 'Error from server (AlreadyExists): secrets "aerolvm-data-ring" already exists' >&2; exit 1; } ;;
   *" create secret generic "*) printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n' "$name" ;;
+  # The gateways' Service type: $STUB_GATEWAY_TYPE (none: not there yet).
+  *" get service aerolvm-gateway "*) printf '%s' "${STUB_GATEWAY_TYPE-}" ;;
+  # The worker namespace, as helm makes it.
+  *" get namespace aerolvm-workers "*) [ ! -f "$WORK/helm-installed" ] || printf 'aerolvm-workers\taerolvm\taerolvm-system' ;;
+  *" -n aerolvm-workers get pods "*) echo '{"items":[]}' ;;
   *" get secret aerolvm-root-ca "*) base64 <"$STUB_ROOT_CA" | tr -d '\n' ;;
   *" get secret aerolvm-data-plane-ca "*) base64 <"$STUB_DATA_PLANE_CA" | tr -d '\n' ;;
   *" get secret aerolvm-data-ring "*) [ -z "${STUB_RING_GET_FAIL:-}" ] || exit 1; [ -z "${STUB_RING_EXISTS:-}" ] || echo secret/aerolvm-data-ring ;;
@@ -103,6 +108,7 @@ case " $* " in *" show values "*) cat "$STUB_CHART_VALUES" ;; *" show crds "*) [
 # file, whose checksum the test build of the CLI pins (eksRealCLI).
 ver="" dir="" prev=""
 for a in "$@"; do [ "$prev" = --version ] && ver="$a"; [ "$prev" = -d ] && dir="$a"; prev="$a"; done
+case " $* " in *" upgrade --install aerolvm "*) : >"$WORK/helm-installed" ;; esac
 case " $* " in
   *" show chart "*) printf 'apiVersion: v2\nname: aerolvm\nversion: %s\nappVersion: v%s\n' "$ver" "$ver" ;;
   *" pull "*) printf 'approver-policy stub chart\n' >"$dir/$(basename "$2")-$ver.tgz" ;;

@@ -26,11 +26,14 @@ type k8sUninstallOptions struct {
 	release         string
 	cluster         string
 	dryRun          bool
-	force           bool
-	certManagerFile string
-	image           string
-	workDir         string
-	timeout         time.Duration
+	// The two refusals each have their own override: one never lets the
+	// other through.
+	forceSandboxes   bool
+	forceCertManager bool
+	certManagerFile  string
+	image            string
+	workDir          string
+	timeout          time.Duration
 }
 
 type k8sUninstaller struct {
@@ -50,7 +53,10 @@ func runK8sUninstall(ctx context.Context, a *app, args []string) int {
 	fs.StringVar(&u.release, "release", "aerolvm", "")
 	fs.StringVar(&u.cluster, "cluster", "aerolvm", "")
 	fs.BoolVar(&u.dryRun, "dry-run", false, "")
-	fs.BoolVar(&u.force, "force", false, "")
+	fs.BoolVar(&u.forceSandboxes, "force-sandboxes", false, "")
+	fs.BoolVar(&u.forceCertManager, "force-cert-manager", false, "")
+	var oldForce bool
+	fs.BoolVar(&oldForce, "force", false, "")
 	fs.StringVar(&u.certManagerFile, "cert-manager-manifest", "", "")
 	fs.StringVar(&u.image, "node-check-image", "", "")
 	fs.DurationVar(&u.timeout, "timeout", 10*time.Minute, "")
@@ -66,6 +72,8 @@ func runK8sUninstall(ctx context.Context, a *app, args []string) int {
 		return a.usageError(c, "k8s", "k8s uninstall takes off a managed cell that k8s install put on: add --managed")
 	case u.kubeContext == "" && !u.dryRun:
 		return a.usageError(c, "k8s", "--kube-context is required: name the cluster to uninstall from, as kubectl config get-contexts lists it")
+	case oldForce:
+		return a.usageError(c, "k8s", "--force is two flags now: --force-sandboxes deletes sandboxes that still run, and --force-cert-manager deletes cert-manager objects the install did not make. Give the one you mean")
 	case u.timeout <= 0:
 		return a.usageError(c, "k8s", "--timeout must be more than 0")
 	}
@@ -172,7 +180,7 @@ func (un *k8sUninstaller) uninstall(ctx context.Context) ([]string, error) {
 }
 
 // refuseSandboxes stops the uninstall while sandboxes run, unless
-// --force: they would end with no word to their users.
+// --force-sandboxes: they would end with no word to their users.
 func (un *k8sUninstaller) refuseSandboxes(ctx context.Context) error {
 	raw, err := un.env.kubectl(ctx, "-n", un.u.namespace, "get", "aerolnodes", "-o", "json")
 	if err != nil {
@@ -201,11 +209,11 @@ func (un *k8sUninstaller) refuseSandboxes(ctx context.Context) error {
 	if n == 0 {
 		return nil
 	}
-	if un.u.force {
-		un.step("warning: %d sandbox(es) still run (%s); --force deletes them with the cell", n, strings.Join(where, ", "))
+	if un.u.forceSandboxes {
+		un.step("warning: %d sandbox(es) still run (%s); --force-sandboxes deletes them with the cell", n, strings.Join(where, ", "))
 		return nil
 	}
-	return fmt.Errorf("%d sandbox(es) still run on the cell (%s): end them first, or give --force to delete them with the cell", n, strings.Join(where, ", "))
+	return fmt.Errorf("%d sandbox(es) still run on the cell (%s): end them first, or give --force-sandboxes to delete them with the cell", n, strings.Join(where, ", "))
 }
 
 // findImage is the image the node check runs: the install's record,
@@ -313,7 +321,7 @@ func (un *k8sUninstaller) removeCellObjects(ctx context.Context, ns string) erro
 			return err
 		}
 	}
-	return un.write(ctx, "-n", ns, "delete", "secret", k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sRingSecret, "--ignore-not-found")
+	return un.write(ctx, "-n", ns, "delete", "secret", k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret, "--ignore-not-found")
 }
 
 // k8sChartClusterKinds are the cluster-wide kinds the chart makes: helm
@@ -328,10 +336,18 @@ func (un *k8sUninstaller) removeClusterObjects(ctx context.Context) error {
 	if err := un.write(ctx, "delete", k8sChartClusterKinds, "-l", sel, "--ignore-not-found"); err != nil {
 		return err
 	}
-	// The CRDs, unless another cell in the cluster still uses them.
-	raw, err := un.env.kubectl(ctx, "get", "aerolclusters.aerolvm.io", "-A", "-o", "name")
-	if err == nil && strings.TrimSpace(string(raw)) != "" {
-		un.notes = append(un.notes, "the AerolVM CRDs stay: another AerolCluster uses them ("+strings.Join(strings.Fields(string(raw)), ", ")+")")
+	// The CRDs, unless another cell in the cluster still uses them. Not
+	// this cell's own AerolCluster: a dry run deletes nothing, so it is
+	// still there, and the real run must say the same.
+	raw, err := un.env.kubectl(ctx, "get", "aerolclusters.aerolvm.io", "-A", "-o", `jsonpath={range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}`)
+	var others []string
+	for _, c := range strings.Fields(string(raw)) {
+		if c != u.namespace+"/"+u.cluster {
+			others = append(others, c)
+		}
+	}
+	if err == nil && len(others) > 0 {
+		un.notes = append(un.notes, "the AerolVM CRDs stay: another AerolCluster uses them ("+strings.Join(others, ", ")+")")
 		return nil
 	}
 	if err := un.write(ctx, "delete", "crd", "aerolclusters.aerolvm.io", "aerolnodes.aerolvm.io", "--ignore-not-found"); err != nil {
@@ -585,12 +601,21 @@ func (un *k8sUninstaller) leftInAPI(ctx context.Context) ([]string, error) {
 // it would remove a cert-manager or approver-policy the install put in
 // that now holds objects someone else made: removing either deletes its
 // CRDs, and every Certificate, Issuer and policy in the cluster with
-// them. --force deletes them anyway. A dry run says what it would refuse.
+// them. --force-cert-manager deletes them anyway. A dry run says what it
+// would refuse. Only the kinds whose CRDs go: cert-manager's own when it
+// goes, and approver-policy's CertificateRequestPolicies when it does.
 func (un *k8sUninstaller) refuseForeignCM(ctx context.Context) error {
-	if un.mark.data["cert-manager"] != "installed" && un.mark.data["approver-policy"] != "installed" {
+	var kinds []string
+	if un.mark.data["cert-manager"] == "installed" {
+		kinds = append(kinds, k8sCertManagerKinds...)
+	}
+	if un.mark.data["approver-policy"] == "installed" {
+		kinds = append(kinds, k8sApproverPolicyKind)
+	}
+	if len(kinds) == 0 {
 		return nil
 	}
-	foreign, err := un.foreignCMObjects(ctx)
+	foreign, err := un.foreignCMObjects(ctx, kinds)
 	if err != nil {
 		return err
 	}
@@ -600,12 +625,12 @@ func (un *k8sUninstaller) refuseForeignCM(ctx context.Context) error {
 	msg := fmt.Sprintf("the cert-manager or approver-policy the install put in holds objects it did not make (%s): removing it deletes them, with its CRDs",
 		k8sNameList(foreign))
 	switch {
-	case un.u.force:
-		un.step("warning: %s; --force deletes them", msg)
+	case un.u.forceCertManager:
+		un.step("warning: %s; --force-cert-manager deletes them", msg)
 		return nil
 	case un.u.dryRun:
-		fmt.Fprintf(un.plan, "would refuse without --force: %s\n", msg)
+		fmt.Fprintf(un.plan, "would refuse without --force-cert-manager: %s\n", msg)
 		return nil
 	}
-	return fmt.Errorf("%s. Move them, or give --force to delete them with it", msg)
+	return fmt.Errorf("%s. Move them, or give --force-cert-manager to delete them with it", msg)
 }

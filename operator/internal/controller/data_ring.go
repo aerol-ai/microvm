@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math"
@@ -52,6 +53,13 @@ const (
 	VaultTokenKey = "token"
 	// nodeVaultTokenKey is the token's key in <cell>-node-data-ring.
 	nodeVaultTokenKey = "vault-token"
+	// VaultCAKey is the key of dataRing.vaultCASecret: the CA bundle
+	// (PEM) sandboxd trusts the Vault server by.
+	VaultCAKey = "ca.crt"
+	// nodeVaultCAKey is the CA bundle's key in <cell>-node-data-ring.
+	nodeVaultCAKey = "vault-ca.crt"
+	// vaultCAFile is where setup copies it (SB_SECRET_VAULT_CACERT).
+	vaultCAFile = "/etc/sandboxd/vault-ca.crt"
 	// vaultTokenFile and labRingFile are where setup copies the token and
 	// a lab's plain ring, owner-only, next to dataRingFile.
 	vaultTokenFile = "/etc/sandboxd/vault.token"
@@ -126,6 +134,14 @@ func checkDataRingProvider(d *v1.DataRingSpec) string {
 			return "orchestrator.remote.dataRing.vaultTokenSecret is for provider vault only"
 		}
 	}
+	if s := d.VaultCASecret; s != nil {
+		if s.Name == "" {
+			return "orchestrator.remote.dataRing.vaultCASecret.name is empty"
+		}
+		if dataRingProvider(d) != providerVault {
+			return "orchestrator.remote.dataRing.vaultCASecret is for provider vault only"
+		}
+	}
 	return ""
 }
 
@@ -197,6 +213,16 @@ func (r *ClusterReconciler) readDataRing(ctx context.Context, c *v1.AerolCluster
 		}
 		ring[nodeVaultTokenKey] = tok[VaultTokenKey]
 	}
+	if s := d.VaultCASecret; s != nil {
+		ca, err := get(s.Name)
+		if err != nil {
+			return dataRingSource{}, err
+		}
+		if !holdsPEMCertificate(ca[VaultCAKey]) {
+			return dataRingSource{}, refuseRing("NoDataRing", "secret %s's %q holds no PEM certificate: put the CA bundle the gateways and workers trust the Vault server by there", s.Name, VaultCAKey)
+		}
+		ring[nodeVaultCAKey] = ca[VaultCAKey]
+	}
 	return dataRingSource{
 		id:              ringStatus(ringWrapped, id),
 		ring:            ring,
@@ -238,6 +264,22 @@ func (r *ClusterReconciler) readLabRing(ctx context.Context, c *v1.AerolCluster)
 	}, nil
 }
 
+// holdsPEMCertificate says whether raw has at least one PEM CERTIFICATE
+// block: a CA file sandboxd would refuse (pkg/secrets vaultHTTPClient)
+// is refused here, where the cell's status can say so.
+func holdsPEMCertificate(raw []byte) bool {
+	for len(raw) > 0 {
+		var b *pem.Block
+		if b, raw = pem.Decode(raw); b == nil {
+			return false
+		}
+		if b.Type == "CERTIFICATE" {
+			return true
+		}
+	}
+	return false
+}
+
 // keyStoreSettings is keyStoreSecret's content the nodes get, or why it
 // is refused. Settings only: whatever is here lands in the nodes'
 // environment and in sandboxd.env, so a credential is refused, not
@@ -275,6 +317,8 @@ func refusedSetting(d *v1.DataRingSpec, k string) string {
 		return "pkcs11 is not supported by the operator yet"
 	case k == "SB_SECRET_VAULT_TOKEN_FILE" && d.VaultTokenSecret != nil:
 		return "the operator sets it for dataRing.vaultTokenSecret; set one or the other"
+	case k == "SB_SECRET_VAULT_CACERT" && d.VaultCASecret != nil:
+		return "the operator sets it for dataRing.vaultCASecret; set one or the other"
 	case strings.HasPrefix(k, "SB_SECRET_") || strings.HasPrefix(k, "AWS_"):
 		return ""
 	}

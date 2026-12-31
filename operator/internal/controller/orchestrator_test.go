@@ -1034,6 +1034,19 @@ func TestOrchestratorPodSettings(t *testing.T) {
 	if m := mounts(vw, vw.Spec.Containers, AgentContainer); m != nil {
 		t.Fatal("a vault worker's sandboxd container mounts the token")
 	}
+	if has(vw, "SB_SECRET_VAULT_CACERT", vaultCAFile) {
+		t.Fatal("a vault worker with no CA Secret is told a CA file")
+	}
+	// And a CA Secret: its bundle in the same setup-only volume, and
+	// sandboxd told the file setup copies it to.
+	vc.Spec.Orchestrator.Remote.DataRing.VaultCASecret = &corev1.LocalObjectReference{Name: "vault-ca"}
+	vca := stamp(vc, node("prod-general-aaaaa", v1.RoleWorker, "general", "z-a"), TemplateWorker)
+	if !has(vca, "SB_SECRET_VAULT_CACERT", vaultCAFile) || !has(vca, "SB_SECRET_VAULT_TOKEN_FILE", vaultTokenFile) {
+		t.Fatal("a vault worker with a CA Secret is not told its CA file")
+	}
+	if v := volumeNamed(vca.Spec.Volumes, DataRingVolume); v == nil || len(v.Secret.Items) != 3 || v.Secret.Items[2].Key != nodeVaultCAKey || v.Secret.Items[2].Path != nodeVaultCAKey {
+		t.Fatalf("vault data ring volume with a CA = %+v", v)
+	}
 	// Route-wall review round 2 P3: a remote cell's gateway and worker take
 	// the admin token on a loopback listener of their own, never the API
 	// port (a mesh sidecar delivers outside callers there from loopback);
@@ -1123,6 +1136,22 @@ func TestReadDataRing(t *testing.T) {
 		s[1].Data = map[string][]byte{"SB_SECRET_PROVIDER": []byte("vault"), "SB_SECRET_VAULT_ADDR": []byte("https://vault.bank.example:8200"), "SB_SECRET_VAULT_KEY_NAME": []byte("data-ring")}
 		return append(s, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "vault-token", Namespace: testNS}, Data: map[string][]byte{VaultTokenKey: []byte("hvs.token")}})
 	}
+	// A Vault with a private CA (#2743 item 9): its bundle in a Secret of
+	// its own, the third after the ring's and the token's.
+	ca := caPEM(t)
+	vaultCA := func(c *v1.AerolCluster) {
+		vault(c)
+		c.Spec.Orchestrator.Remote.DataRing.VaultCASecret = &corev1.LocalObjectReference{Name: "vault-ca"}
+	}
+	vaultCASecrets := func(bundle []byte) func([]*corev1.Secret) []*corev1.Secret {
+		return func(s []*corev1.Secret) []*corev1.Secret {
+			data := map[string][]byte{}
+			if bundle != nil {
+				data[VaultCAKey] = bundle
+			}
+			return append(vaultSecrets(s), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "vault-ca", Namespace: testNS}, Data: data})
+		}
+	}
 	for _, tc := range []struct {
 		name    string
 		cluster func(*v1.AerolCluster)
@@ -1179,6 +1208,32 @@ func TestReadDataRing(t *testing.T) {
 			return s
 		}, want: `vault-token has no "token"`},
 		{name: "vault token Secret missing", cluster: vault, edit: func(s []*corev1.Secret) []*corev1.Secret { return vaultSecrets(s)[:2] }, want: `"vault-token" not found`},
+		{name: "vault with its CA", cluster: vaultCA, edit: vaultCASecrets(ca), check: func(t *testing.T, src dataRingSource) {
+			if !bytes.Equal(src.ring[nodeVaultCAKey], ca) || string(src.ring[nodeVaultTokenKey]) != "hvs.token" {
+				t.Fatalf("ring = %v", src.ring)
+			}
+			if _, ok := src.keyStore["SB_SECRET_VAULT_CACERT"]; ok || len(src.keyStore) != 3 {
+				t.Fatalf("settings = %v", src.keyStore)
+			}
+		}},
+		{name: "vault CA file set twice", cluster: vaultCA, edit: func(s []*corev1.Secret) []*corev1.Secret {
+			s = vaultCASecrets(ca)(s)
+			s[1].Data["SB_SECRET_VAULT_CACERT"] = []byte("/x")
+			return s
+		}, want: "the operator sets it for dataRing.vaultCASecret; set one or the other"},
+		{name: "vault CA Secret with no ca.crt", cluster: vaultCA, edit: vaultCASecrets(nil), want: `vault-ca's "ca.crt" holds no PEM certificate`},
+		{name: "vault CA that is not PEM", cluster: vaultCA, edit: vaultCASecrets([]byte("not a certificate")), want: "holds no PEM certificate"},
+		{name: "vault CA that is a key", cluster: vaultCA, edit: vaultCASecrets(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1}})), want: "holds no PEM certificate"},
+		{name: "vault CA Secret missing", cluster: vaultCA, edit: func(s []*corev1.Secret) []*corev1.Secret { return vaultCASecrets(ca)(s)[:3] }, want: `"vault-ca" not found`},
+		{name: "vault settings may name a CA file of their own", cluster: vault, edit: func(s []*corev1.Secret) []*corev1.Secret {
+			s = vaultSecrets(s)
+			s[1].Data["SB_SECRET_VAULT_CACERT"] = []byte("/etc/ssl/vault.pem")
+			return s
+		}, check: func(t *testing.T, src dataRingSource) {
+			if string(src.keyStore["SB_SECRET_VAULT_CACERT"]) != "/etc/ssl/vault.pem" || src.ring[nodeVaultCAKey] != nil {
+				t.Fatalf("source = %+v", src)
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := remoteCluster()

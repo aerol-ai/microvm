@@ -2741,7 +2741,18 @@ Resources:
                 else
                   # Private: reach the API with kubectl port-forward, or from inside
                   # the cluster, until you turn on HTTPS (docs: kubernetes/networking).
-                  args+=(--gateway-service clusterip)
+                  # But a gateway Service that is a load balancer already (a cell made
+                  # when the chart's default was one) stays one: the chart keeps it on
+                  # an update, so its address does not change under the people who use
+                  # it. Making it private is a change for a person to make.
+                  STEP="reading the type of the gateways' Service"
+                  local gw_type
+                  gw_type="$(kubectl -n aerolvm-system get service aerolvm-gateway --ignore-not-found -o jsonpath='{.spec.type}')"
+                  if [ "$gw_type" = LoadBalancer ]; then
+                    echo "The gateways' Service is a load balancer already: it stays one, with its address. To make it private, run aerolvm k8s install with --gateway-service clusterip (its address then goes)."
+                  else
+                    args+=(--gateway-service clusterip)
+                  fi
                 fi
                 # At most 30 minutes for the enrollment, and never past 50 minutes into
                 # the build: CodeBuild stops it at 55 (TimeoutInMinutes), and a stopped

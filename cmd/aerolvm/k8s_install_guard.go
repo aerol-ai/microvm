@@ -172,7 +172,7 @@ func (i *k8sInstaller) claimNamespace(ctx context.Context, ns, key string) (crea
 		return false, fmt.Errorf("reading namespace %s: %w", ns, err)
 	}
 	if strings.TrimSpace(string(raw)) == "" {
-		i.mark.data[key] = "created"
+		// Recorded once made (namespaces), not now.
 		return true, nil
 	}
 	pods, err := k8sReadPods(ctx, i.env, ns)
@@ -193,31 +193,89 @@ func (i *k8sInstaller) claimNamespace(ctx context.Context, ns, key string) (crea
 	return false, nil
 }
 
+// k8sNamespaceOwner is a namespace's name and the helm release that made
+// it: "" when it is not there, and an empty release when helm did not
+// make it.
+func (i *k8sInstaller) k8sNamespaceOwner(ctx context.Context, ns string) (name, release, releaseNS string, err error) {
+	raw, err := i.env.kubectl(ctx, "get", "namespace", ns, "--ignore-not-found", "-o", `jsonpath={.metadata.name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}`)
+	if err != nil {
+		return "", "", "", fmt.Errorf("reading namespace %s: %w", ns, err)
+	}
+	f := strings.Split(strings.TrimSpace(string(raw)), "\t")
+	for len(f) < 3 {
+		f = append(f, "")
+	}
+	return f[0], f[1], f[2], nil
+}
+
 // checkWorkerNamespace refuses a worker namespace that is there and is
-// not this release's: the chart makes it, and helm takes over no
-// namespace it did not make.
+// not this release's: the chart makes it (privileged pods run there),
+// and helm takes over no namespace another release, or no release,
+// made. One of this release's that runs someone else's pods is refused
+// too. A new one is recorded only once helm has made it
+// (recordWorkerNamespace): helm can still fail before then.
 func (i *k8sInstaller) checkWorkerNamespace(ctx context.Context) error {
 	ns := i.o.workerNamespace
 	if i.mark.data["worker-namespace-made"] == "created" {
 		return nil
 	}
-	raw, err := i.env.kubectl(ctx, "get", "namespace", ns, "--ignore-not-found", "-o", `jsonpath={.metadata.name} {.metadata.annotations.meta\.helm\.sh/release-name} {.metadata.annotations.meta\.helm\.sh/release-namespace}`)
+	name, rel, relNS, err := i.k8sNamespaceOwner(ctx, ns)
 	if err != nil {
-		return fmt.Errorf("reading namespace %s: %w", ns, err)
+		return err
 	}
-	f := strings.Fields(string(raw))
-	if len(f) > 0 && (len(f) != 3 || f[1] != i.o.release || f[2] != i.o.namespace) {
-		return fmt.Errorf("namespace %s is there already, and not this release's: the chart makes the worker namespace (privileged pods run there). Give another --worker-namespace", ns)
+	if name == "" {
+		i.workerNSNew = true
+		return nil
+	}
+	switch {
+	case rel == "":
+		return fmt.Errorf("namespace %s is there already, and no helm release made it: the chart makes the worker namespace (privileged pods run there). Give another --worker-namespace", ns)
+	case rel != i.o.release || relNS != i.o.namespace:
+		return fmt.Errorf("namespace %s is helm release %s's (in namespace %s): the chart makes the worker namespace (privileged pods run there), and takes none of another release's. Give another --worker-namespace", ns, rel, relNS)
+	}
+	pods, err := k8sReadPods(ctx, i.env, ns)
+	if err != nil {
+		return fmt.Errorf("reading namespace %s's pods: %w", ns, err)
+	}
+	var others []string
+	for _, p := range pods {
+		if !p.aerolvm() && !p.done() {
+			others = append(others, p.name)
+		}
+	}
+	if len(others) > 0 {
+		return fmt.Errorf("namespace %s runs pods that are not AerolVM's (%s): the worker namespace runs privileged pods, so it is AerolVM's alone. Move them, or give another --worker-namespace", ns, k8sNameList(others))
+	}
+	// This release's, from a helm run outside this command: kept by
+	// uninstall, as it does not know who made it.
+	if i.mark.data["worker-namespace-made"] == "" {
+		i.mark.data["worker-namespace-made"] = "found"
+	}
+	return nil
+}
+
+// recordWorkerNamespace records the worker namespace as made once helm
+// has made it for this release.
+func (i *k8sInstaller) recordWorkerNamespace(ctx context.Context) error {
+	if i.o.dryRun {
+		return nil
+	}
+	name, rel, relNS, err := i.k8sNamespaceOwner(ctx, i.o.workerNamespace)
+	if err != nil {
+		return err
+	}
+	if name == "" || rel != i.o.release || relNS != i.o.namespace {
+		return nil
 	}
 	i.mark.data["worker-namespace-made"] = "created"
-	return nil
+	return i.writeMarker(ctx)
 }
 
 // checkSharedNodes refuses worker nodes that run someone else's
 // workloads: a worker pod takes its whole node, at a high priority, so
 // the other pods there would be pushed off over time. DaemonSets stay;
 // they run on every node.
-func (i *k8sInstaller) checkSharedNodes(pods []k8sNodePod, nodes []string) error {
+func (i *k8sInstaller) checkSharedNodes(pods []k8sNodePod, nodes []string, all int) error {
 	if i.o.allowSharedNodes {
 		return nil
 	}
@@ -230,6 +288,10 @@ func (i *k8sInstaller) checkSharedNodes(pods []k8sNodePod, nodes []string) error
 	}
 	if len(others) > 0 {
 		sort.Strings(others)
+		if all == 1 {
+			return fmt.Errorf("this cluster has one node, and it runs other workloads (%s): give --allow-shared-nodes to run the worker beside them. The worker then takes only the room their requests leave, less --worker-headroom per cent; it still runs at a high priority, so a pod of theirs that grows may be the one pushed off. For production, keep nodes for AerolVM",
+				k8sNameList(others))
+		}
 		return fmt.Errorf("the worker nodes run other workloads (%s): a worker pod takes its whole node, at a high priority, so those pods would be pushed off. Label nodes kept for AerolVM and give them in --worker-nodes, or --allow-shared-nodes to share them anyway",
 			k8sNameList(others))
 	}
@@ -246,14 +308,16 @@ func (o k8sCMObject) String() string {
 	return o.kind + " " + o.ns + "/" + o.name
 }
 
-// k8sCMKinds are the kinds whose objects go with cert-manager's and
-// approver-policy's CRDs.
-var k8sCMKinds = []string{"certificates.cert-manager.io", "issuers.cert-manager.io", "clusterissuers.cert-manager.io", "certificaterequestpolicies.policy.cert-manager.io"}
+// k8sCertManagerKinds are the kinds whose objects go with cert-manager's
+// CRDs, and k8sApproverPolicyKind the one that goes with approver-policy's.
+var k8sCertManagerKinds = []string{"certificates.cert-manager.io", "issuers.cert-manager.io", "clusterissuers.cert-manager.io"}
 
-// foreignCMObjects lists the cert-manager and approver-policy objects
-// the install did not make. Deleting cert-manager (or approver-policy)
-// deletes its CRDs, and every object of theirs in the cluster with them.
-func (un *k8sUninstaller) foreignCMObjects(ctx context.Context) ([]string, error) {
+const k8sApproverPolicyKind = "certificaterequestpolicies.policy.cert-manager.io"
+
+// foreignCMObjects lists the objects of kinds the install did not make.
+// Deleting cert-manager (or approver-policy) deletes its CRDs, and every
+// object of theirs in the cluster with them.
+func (un *k8sUninstaller) foreignCMObjects(ctx context.Context, kinds []string) ([]string, error) {
 	u := un.u
 	caNS := cmpOrStr(un.mark.data["ca-namespace"], "cert-manager")
 	ours := map[string]bool{}
@@ -267,7 +331,7 @@ func (un *k8sUninstaller) foreignCMObjects(ctx context.Context) ([]string, error
 		ours["CertificateRequestPolicy "+n] = true
 	}
 	var foreign []string
-	for _, kind := range k8sCMKinds {
+	for _, kind := range kinds {
 		if !k8sHasCRD(ctx, un.env, kind) {
 			continue
 		}

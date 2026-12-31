@@ -484,6 +484,19 @@ func TestDataRingProviderSpec(t *testing.T) {
 			d.VaultTokenSecret = &corev1.LocalObjectReference{Name: NodeDataRingSecret("prod")}
 		}, "a Secret the operator makes"},
 		{"settings in the operator's Secret", func(d *v1.DataRingSpec) { d.KeyStoreSecret.Name = NodeKeyStoreSecret("prod") }, "a Secret the operator makes"},
+		{"vault with a CA", func(d *v1.DataRingSpec) {
+			d.Provider = "vault"
+			d.VaultCASecret = &corev1.LocalObjectReference{Name: "vault-ca"}
+		}, ""},
+		{"CA without vault", func(d *v1.DataRingSpec) { d.VaultCASecret = &corev1.LocalObjectReference{Name: "vault-ca"} }, "vaultCASecret is for provider vault only"},
+		{"CA without a name", func(d *v1.DataRingSpec) {
+			d.Provider = "vault"
+			d.VaultCASecret = &corev1.LocalObjectReference{}
+		}, "vaultCASecret.name is empty"},
+		{"CA in the operator's Secret", func(d *v1.DataRingSpec) {
+			d.Provider = "vault"
+			d.VaultCASecret = &corev1.LocalObjectReference{Name: NodeDataRingSecret("prod")}
+		}, "a Secret the operator makes"},
 	} {
 		c := remoteCluster()
 		tc.edit(c.Spec.Orchestrator.Remote.DataRing)

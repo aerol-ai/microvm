@@ -182,7 +182,7 @@ func TestK8sReadNodes(t *testing.T) {
 			t.Fatalf("args %v", args)
 		}
 		return []byte(`{"items":[
-{"metadata":{"name":"b","labels":{"x":"1"}},"spec":{"taints":[{"effect":"NoSchedule"}]},"status":{"capacity":{"cpu":"4","memory":"16Gi"},"allocatable":{"memory":"15Gi"}}},
+{"metadata":{"name":"b","labels":{"x":"1"}},"spec":{"taints":[{"key":"x","value":"1","effect":"NoSchedule"}]},"status":{"capacity":{"cpu":"4","memory":"16Gi"},"allocatable":{"memory":"15Gi"}}},
 {"metadata":{"name":"a"},"spec":{"unschedulable":true},"status":{"capacity":{"cpu":"2000m","memory":"8388608Ki"},"allocatable":{"memory":"7Gi"}}},
 {"metadata":{"name":"c"},"spec":{"taints":[{"effect":"PreferNoSchedule"}]},"status":{}}]}`), nil
 	}}
@@ -190,13 +190,15 @@ func TestK8sReadNodes(t *testing.T) {
 	if err != nil || len(nodes) != 3 {
 		t.Fatal(nodes, err)
 	}
-	if n := nodes[0]; n.name != "a" || !n.noSchedule || n.cpu != 2 || n.memMiB != 8192 || n.allocMiB != 7168 {
+	if n := nodes[0]; n.name != "a" || !n.cordoned || n.takesWorkers(nil) || n.cpu != 2 || n.memMiB != 8192 || n.allocMiB != 7168 {
 		t.Errorf("%+v", n)
 	}
-	if n := nodes[1]; n.name != "b" || !n.noSchedule || n.cpu != 4 || n.allocMiB != 15360 || !n.matches(map[string]string{"x": "1"}) || n.matches(map[string]string{"x": "2"}) {
+	// A node kept for the workers by a taint of the workers' own label
+	// takes them; with another selector it takes none.
+	if n := nodes[1]; n.name != "b" || n.cordoned || len(n.taints) != 1 || !n.takesWorkers(map[string]string{"x": "1"}) || n.takesWorkers(nil) || n.cpu != 4 || n.allocMiB != 15360 || !n.matches(map[string]string{"x": "1"}) || n.matches(map[string]string{"x": "2"}) {
 		t.Errorf("%+v", n)
 	}
-	if n := nodes[2]; n.noSchedule {
+	if n := nodes[2]; !n.takesWorkers(nil) {
 		t.Errorf("PreferNoSchedule is no bar: %+v", n)
 	}
 	for _, out := range []string{"not json", ""} {

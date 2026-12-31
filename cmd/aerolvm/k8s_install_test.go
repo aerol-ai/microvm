@@ -226,6 +226,9 @@ func instK3s(t *testing.T) *instFake {
 	// k3s's own pods: a DaemonSet's, which may stay, and coredns, which is
 	// on no worker node here.
 	f.set("get pods -A -o json", instPods)
+	// No worker namespace until helm makes it.
+	f.set(instWorkerNS, "", "aerolvm-workers\taerolvm\taerolvm-system")
+	f.set("-n aerolvm-workers get pods -o json", `{"items":[]}`)
 	// None at first; then the one the install put in.
 	f.set("get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json", `{"items":[]}`, pfCertManager)
 	f.set("-n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type==\"Ready\")].status}", "", "True")
@@ -251,6 +254,7 @@ func instOptions(f *instFake) *k8sInstallOptions {
 		enrollURL: "https://enroll.aerol.example", token: []byte(instPlanted), cellName: "k3s-lab", ca: "new",
 		keyStore: "vault", vaultAddr: "https://vault.bank.example:8200", vaultMount: "transit", vaultKey: "aerolvm-ring", vaultToken: []byte(instVaultPlanted),
 		labelZone: "rack-1", labelZoneNodes: map[string]string{}, workerNodes: map[string]string{"aerolvm.io/pool": "workers"}, nodeSetup: true,
+		workerHeadroom: 20, workerMinCPU: 2, workerMinMemMiB: 4096,
 		enrollTimeout: 30 * time.Minute, edgeTimeout: 10 * time.Minute, probeTimeout: time.Minute}
 }
 
@@ -644,6 +648,15 @@ func TestK8sInstallCommand(t *testing.T) {
 		{append(base, "--key-store", "awskms"), "--kms-key-arn and --aws-region"},
 		{append(base, "--key-store", "awskms", "--kms-key-arn", "k", "--aws-region", "r"), "--kms-role-arn"},
 		{append(base, "--vault-addr", "http://v"), "must be https://"},
+		{append(base, "--vault-ca-file", filepath.Join(dir, "none")), "--vault-ca-file"},
+		{append(base, "--vault-ca-file", vault), "no PEM certificate"},
+		{append(base, "--key-store", "awskms", "--kms-key-arn", "k", "--aws-region", "r", "--kms-role-arn", "x", "--vault-ca-file", vault), "--vault-ca-file is for --key-store vault or openbao"},
+		{append(base, "--worker-memory", "lots"), "--worker-memory \"lots\" is not a memory size"},
+		{append(base, "--worker-min-memory", "x"), "--worker-min-memory \"x\" is not a memory size"},
+		{append(base, "--worker-headroom", "95"), "from 0 to 90"},
+		{append(base, "--worker-min-cpu", "0"), "--worker-min-cpu 1 or more"},
+		{append(base, "--worker-cpu", "1"), "--worker-cpu 1 is under --worker-min-cpu 2"},
+		{append(base, "--worker-memory", "1Gi"), "--worker-memory 1024 MiB is under --worker-min-memory 4096 MiB"},
 		{append(base, "--vault-key", ""), "needs --vault-addr"},
 		{append(base, "--vault-token-file", "-", "--enrollment-token-file", "-"), "only one of"},
 		{append(base, "--vault-token-file", filepath.Join(dir, "none")), "--vault-token-file"},

@@ -411,6 +411,9 @@ func checkDataRing(c *v1.AerolCluster, d *v1.DataRingSpec) string {
 	if d.VaultTokenSecret != nil {
 		names = append(names, d.VaultTokenSecret.Name)
 	}
+	if d.VaultCASecret != nil {
+		names = append(names, d.VaultCASecret.Name)
+	}
 	for _, name := range names {
 		switch name {
 		case GossipSecret(c.Name), DataRingSecret(c.Name), NodeDataRingSecret(c.Name), NodeKeyStoreSecret(c.Name):
@@ -852,6 +855,10 @@ func addDataRing(spec *corev1.PodSpec, c *v1.AerolCluster) []corev1.EnvVar {
 		if d.VaultTokenSecret != nil {
 			items = append(items, corev1.KeyToPath{Key: nodeVaultTokenKey, Path: nodeVaultTokenKey})
 			env = append(env, corev1.EnvVar{Name: "SB_SECRET_VAULT_TOKEN_FILE", Value: vaultTokenFile})
+		}
+		if d.VaultCASecret != nil {
+			items = append(items, corev1.KeyToPath{Key: nodeVaultCAKey, Path: nodeVaultCAKey})
+			env = append(env, corev1.EnvVar{Name: "SB_SECRET_VAULT_CACERT", Value: vaultCAFile})
 		}
 		// The ring's two files again, live, for sandboxd itself (Phase
 		// 4a.1): it starts from them, the newest that opens, and takes a

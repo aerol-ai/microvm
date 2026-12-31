@@ -451,7 +451,7 @@ func advertise(in StampInput) string {
 // never prints the value.
 //
 // A remote gateway or worker (addDataRing) gets its data ring, wrapped or a
-// lab's plain one, and a Vault token, copied out of the operator's
+// lab's plain one, a Vault token and the Vault CA bundle, copied out of the operator's
 // <cell>-node-data-ring volume, owner-only (umask 077), at every start:
 // the kubelet gives a Secret's files group bits, which sandboxd refuses on
 // a key file, and the sandboxd container never mounts the volume. Before
@@ -471,6 +471,9 @@ if [ -r /etc/aerolvm/data-ring/key ]; then
 fi
 if [ -r /etc/aerolvm/data-ring/vault-token ]; then
   cat /etc/aerolvm/data-ring/vault-token > /etc/sandboxd/vault.token
+fi
+if [ -r /etc/aerolvm/data-ring/vault-ca.crt ]; then
+  cat /etc/aerolvm/data-ring/vault-ca.crt > /etc/sandboxd/vault-ca.crt
 fi
 if [ -s /etc/sandboxd/cluster.env ]; then
   echo "cluster files already here"; exit 0

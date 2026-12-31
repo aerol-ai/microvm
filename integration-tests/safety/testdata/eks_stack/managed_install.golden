@@ -74,6 +74,7 @@ kubectl label namespace aerolvm-system pod-security.kubernetes.io/enforce=restri
 kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name
 kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}
 kubectl config current-context
+kubectl -n aerolvm-system get service aerolvm-gateway --ignore-not-found -o jsonpath={.spec.type}
 aws secretsmanager get-secret-value --region us-east-1 --secret-id arn:aws:secretsmanager:us-east-1:ACCOUNT:secret:EnrollmentTokenSecret-AbCdEf --query SecretString --output text
 aerolvm k8s install --managed --kube-context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --chart oci://ghcr.io/aerol-ai/charts/aerolvm --chart-version 0.8.2 --api-url https://api.cell-1.example --join-url https://join.cell-1.example:443 --endpoints link-a.cell-1.example:443,link-b.cell-1.example:7443 --enroll-url https://enroll.link.example --cell-name aerolvm --key-store awskms --kms-key-arn arn:aws:kms:us-east-1:ACCOUNT:key/data-ring --aws-region us-east-1 --kms-role-arn arn:aws:iam::ACCOUNT:role/aerolvm-DataRingRole --cert-manager-manifest /tmp/cert-manager.yaml --field-manager aerolvm-stack --work-dir /tmp/aerolvm-install --no-preflight --no-verify -f /tmp/values.yaml -f /tmp/values-raft-log.yaml --gateway-service clusterip --enrollment-token-file -
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm version -o json
@@ -81,7 +82,7 @@ helm show chart oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.2
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get nodes -o json
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get namespace aerolvm-system --ignore-not-found -o name
-kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name} {.metadata.annotations.meta\.helm\.sh/release-name} {.metadata.annotations.meta\.helm\.sh/release-namespace}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}
 helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.2
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get crd aerolclusters.aerolvm.io --ignore-not-found -o name
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}
@@ -98,10 +99,8 @@ data:
   cluster: "aerolvm"
   image: "ghcr.io/aerol-ai/aerolvm:v0.8.2"
   namespace: "aerolvm-system"
-  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
 apiVersion: v1
@@ -110,6 +109,22 @@ metadata:
   name: aerolvm-system
   labels:
     pod-security.kubernetes.io/enforce: restricted
+---- end
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerolvm-install.aerolvm-system.aerolvm
+  namespace: kube-system
+  labels: { app.kubernetes.io/managed-by: aerolvm-install }
+data:
+  cell-name: "aerolvm"
+  cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.2"
+  namespace: "aerolvm-system"
+  namespace-made: "created"
+  release: "aerolvm"
+  worker-namespace: "aerolvm-workers"
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get crd certificates.cert-manager.io --ignore-not-found -o name
@@ -129,7 +144,6 @@ data:
   namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --force-conflicts -f /tmp/aerolvm-install/cert-manager.yaml
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
@@ -152,7 +166,6 @@ data:
   namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
 ---- end
 helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d /tmp/aerolvm-install
 helm upgrade --install cert-manager-approver-policy /tmp/aerolvm-install/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/aerolvm-install/values-approver-policy.yaml --wait --timeout 5m --kube-context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm
@@ -275,7 +288,6 @@ data:
   namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply -f -
 apiVersion: cert-manager.io/v1
@@ -344,7 +356,6 @@ data:
   namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}
@@ -431,6 +442,29 @@ cluster:
         keyStoreSecret: aerolvm-key-store
         provider: awskms
       subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
+---- end
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerolvm-install.aerolvm-system.aerolvm
+  namespace: kube-system
+  labels: { app.kubernetes.io/managed-by: aerolvm-install }
+data:
+  approver-policy: "installed"
+  ca-namespace: "cert-manager"
+  cas: "new"
+  cas-approved: "<when it ran>"
+  cell-name: "aerolvm"
+  cert-manager: "installed"
+  cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.2"
+  namespace: "aerolvm-system"
+  namespace-made: "created"
+  release: "aerolvm"
+  worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
 ---- end
 helm get values aerolvm --namespace aerolvm-system --all -o json --kube-context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found

@@ -269,7 +269,7 @@ const k8sRingPodName = "aerolvm-ring-wrap"
 // With AWS KMS it runs under the workers' account (the IRSA role the key
 // trusts); with Vault it reads the token from its Secret, which lives in
 // the cell's namespace, so it runs there. env is the key store's settings.
-func k8sRingWrapPod(ns, serviceAccount, image string, env [][2]string, tokenSecret string) string {
+func k8sRingWrapPod(ns, serviceAccount, image string, env [][2]string, tokenSecret, caSecret string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `apiVersion: v1
 kind: Pod
@@ -305,6 +305,9 @@ spec:
 	if tokenSecret != "" {
 		b.WriteString("        - { name: SB_SECRET_VAULT_TOKEN_FILE, value: /vault/token }\n")
 	}
+	if caSecret != "" {
+		b.WriteString("        - { name: SB_SECRET_VAULT_CACERT, value: /vault-ca/ca.crt }\n")
+	}
 	b.WriteString(`      securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -313,16 +316,17 @@ spec:
         requests: { cpu: 50m, memory: 64Mi }
         limits: { memory: 256Mi }
 `)
+	mounts, vols := []string{"{ name: ring, mountPath: /ring }"}, []string{"{ name: ring, emptyDir: { medium: Memory } }"}
 	if tokenSecret != "" {
-		b.WriteString("      volumeMounts: [{ name: ring, mountPath: /ring }, { name: vault-token, mountPath: /vault, readOnly: true }]\n")
-	} else {
-		b.WriteString("      volumeMounts: [{ name: ring, mountPath: /ring }]\n")
+		mounts = append(mounts, "{ name: vault-token, mountPath: /vault, readOnly: true }")
+		vols = append(vols, "{ name: vault-token, secret: { secretName: "+tokenSecret+" } }")
 	}
+	if caSecret != "" {
+		mounts = append(mounts, "{ name: vault-ca, mountPath: /vault-ca, readOnly: true }")
+		vols = append(vols, "{ name: vault-ca, secret: { secretName: "+caSecret+" } }")
+	}
+	fmt.Fprintf(&b, "      volumeMounts: [%s]\n", strings.Join(mounts, ", "))
 	b.WriteString("      terminationMessagePolicy: FallbackToLogsOnError\n")
-	if tokenSecret != "" {
-		fmt.Fprintf(&b, "  volumes: [{ name: ring, emptyDir: { medium: Memory } }, { name: vault-token, secret: { secretName: %s } }]\n", tokenSecret)
-	} else {
-		b.WriteString("  volumes: [{ name: ring, emptyDir: { medium: Memory } }]\n")
-	}
+	fmt.Fprintf(&b, "  volumes: [%s]\n", strings.Join(vols, ", "))
 	return b.String()
 }

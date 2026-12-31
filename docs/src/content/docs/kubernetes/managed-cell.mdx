@@ -19,13 +19,16 @@ The managed sandbox plane is a preview. It is not ready for production yet.
 - `kubectl`, `helm` 3, and the `aerolvm` CLI of a release newer than v0.8.1 on your machine. The chart it installs must be v0.8.1 or later. The chart's release counts, not the CLI's.
 - From Aerol's console: the API URL, the join URL, the link endpoints, the enrollment URL and the one-time **enrollment token**. The console shows the token once.
 - A key store for the cell's data ring. Pick one:
-  - **Vault or OpenBao**: a Transit key, the server's `https://` address, and a token that may use the key.
+  - **Vault or OpenBao**: a Transit key, the server's `https://` address, and a token that may use the key. If the server's certificate comes from a private CA (or a dev CA), its CA certificate in a PEM file too.
   - **AWS KMS**: a key, its region, and an IAM role for service accounts (IRSA) that may use it. No AWS key ever goes in the cluster.
-- Nodes kept for the workers, with a label of their own, such as `aerolvm.io/pool=workers`. A worker pod takes its whole node, at a high priority, so other pods on it would be pushed off over time. The nodes need cgroup v2, the `br_netfilter` kernel module, and privileged pods in the worker namespace. Label them first:
+- Nodes kept for the workers, with a label of their own, such as `aerolvm.io/pool=workers`. A worker pod takes its whole node, at a high priority, so other pods on it would be pushed off over time. The nodes need cgroup v2, the `br_netfilter` kernel module, and privileged pods in the worker namespace. Label them first, and taint them, so that new pods of other apps do not land there:
 
   ```bash
   kubectl label node <node> aerolvm.io/pool=workers
+  kubectl taint node <node> aerolvm.io/pool=workers:NoSchedule
   ```
+
+  The install gives its worker pool the toleration for that taint: a taint whose key is the `--worker-nodes` label's. With worker pools of your own, add it to each pool: `tolerations: [{ key: aerolvm.io/pool, operator: Equal, value: workers, effect: NoSchedule }]`.
 
 ## Step 1: Check the cluster
 
@@ -60,7 +63,7 @@ aerolvm k8s install --managed --dry-run --kube-context k3s-lab \
   --approve-node-setup
 ```
 
-Read the plan. Then run the same command without `--dry-run`. It takes about 10 minutes, most of it while the cell links to Aerol.
+The plan starts with the worker size on each node: the CPUs and memory each worker gets, and what the node offers. Read the plan. Then run the same command without `--dry-run`. It takes about 10 minutes, most of it while the cell links to Aerol.
 
 These steps run in order. Each one is safe to run again:
 
@@ -78,6 +81,27 @@ When the cell links, the install exits with `0`. If the cell has not linked by t
 The install refuses some settings. It refuses the lab switches (`insecureAPI`, `insecureDataRing`, `insecureNoRolePins`), the `pkcs11` key store, a key store other than the one the cell's ring is wrapped with, and a chart older than v0.8.1. It also refuses a token given as a flag.
 
 It takes nothing of yours on a shared cluster. It takes no system namespace (`kube-*`, `default`, `cert-manager`). A `--namespace` that is there already and runs pods that are not AerolVM's is refused, unless you give `--adopt-namespace`; then the uninstall leaves that namespace and removes only AerolVM's objects in it. The worker namespace must be new: the chart makes it. Worker nodes that run other workloads (DaemonSets aside) are refused, unless you give `--allow-shared-nodes`.
+
+### A one-node lab
+
+On a k3s with one node that already runs apps, give `--allow-shared-nodes`. Sharing means the worker runs beside the apps. It takes only the room their requests leave, less 20% of the node (`--worker-headroom`), so they keep room to grow, and less what the cell's own gateways and operator ask for, as they run on that node too. It still runs at a high priority, so if an app grows past that room, the app's pod may be the one pushed off. A worker under 2 CPUs or 4 GiB is refused (`--worker-min-cpu`, `--worker-min-memory`). Use this for a lab, not for production.
+
+```bash
+kubectl label node lab aerolvm.io/pool=workers
+aerolvm k8s install --managed --dry-run --kube-context k3s-lab \
+  --api-url https://api.cell-1.aerol.example \
+  --join-url https://join.cell-1.aerol.example \
+  --endpoints link.cell-1.aerol.example:443 \
+  --enroll-url https://enroll.aerol.example \
+  --enrollment-token-file token.txt \
+  --key-store vault --vault-addr https://vault.lab.example:8200 \
+  --vault-key aerolvm-ring --vault-token-file vault-token.txt \
+  --vault-ca-file vault-ca.pem \
+  --label-zone lab --worker-nodes aerolvm.io/pool=workers \
+  --allow-shared-nodes --approve-node-setup
+```
+
+Do not taint a node you share: the apps' new pods would no longer land on it.
 
 ## Step 3: Sign in and make a sandbox
 
@@ -189,11 +213,14 @@ To test the sandboxes' walls too, run `aerolvm k8s verify --namespace aerolvm-sy
 
 | Flag | What it does |
 |---|---|
-| `--key-store vault`, `openbao` or `awskms` | The key store that wraps the data ring. Vault and OpenBao need `--vault-addr`, `--vault-key` and `--vault-token-file`, and take `--vault-transit-mount` (default `transit`) and `--vault-namespace`. AWS KMS needs `--kms-key-arn`, `--aws-region` and `--kms-role-arn`. |
+| `--key-store vault`, `openbao` or `awskms` | The key store that wraps the data ring. Vault and OpenBao need `--vault-addr`, `--vault-key` and `--vault-token-file`, and take `--vault-transit-mount` (default `transit`), `--vault-namespace` and `--vault-ca-file`. AWS KMS needs `--kms-key-arn`, `--aws-region` and `--kms-role-arn`. |
 | `-f <file>` | Your own chart values, such as worker pools. The install's own values go after yours, so it always sets the remote cell's settings. |
 | `--label-zone <zone>` | Labels every node that has no zone with this zone. Add `--label-zone-nodes key=value` to pick the nodes. It never moves a node that already has a zone. |
 | `--worker-nodes key=value` | Required when your values have no worker pools: the nodes kept for AerolVM. The install makes one pool of them, sized by what the tightest offers after its DaemonSets (`machine.cpu` and `allocatableMemoryMiB`). |
-| `--allow-shared-nodes` | Lets the worker nodes run other workloads too. They would be pushed off over time. |
+| `--allow-shared-nodes` | Lets the worker nodes run other workloads too. Each worker then takes only what the pods there leave, less `--worker-headroom` per cent of the node (default 20). |
+| `--worker-cpu <n>`, `--worker-memory <size>` | The worker's size: its CPUs, and its pod's memory, such as `6Gi`. It must fit what the tightest node offers. By default, the install works it out. |
+| `--worker-min-cpu <n>`, `--worker-min-memory <size>` | The smallest worker the install makes: 2 CPUs and `4Gi` by default. A smaller one is refused, with the figures. |
+| `--vault-ca-file <pem>` | The CA certificate of a Vault or OpenBao server with a private or dev CA. It goes in the Secret `aerolvm-vault-ca`, and every pod of the cell trusts it for the key store only. It needs the chart of v0.8.2 or later. |
 | `--adopt-namespace` | Lets `--namespace` be a namespace that runs others' pods. The uninstall then leaves it. |
 | `--approve-node-setup` | Runs a privileged DaemonSet that loads `br_netfilter` on each node, now and at every boot. |
 | `--gateway-service clusterip`, `nodeport` or `loadbalancer` | The gateways' Service. `ClusterIP` by default. Without an edge, the gateways serve the API in plain HTTP, so publish them only with `--domain`. |
@@ -212,7 +239,7 @@ aerolvm k8s uninstall --managed --kube-context k3s-lab --dry-run
 aerolvm k8s uninstall --managed --kube-context k3s-lab
 ```
 
-It refuses while sandboxes still run. End them first, or give `--force` to delete them with the cell. It also refuses when it would remove a cert-manager or approver-policy that the install put in and that now holds objects the install did not make, such as your own Certificates or Issuers: removing cert-manager deletes its CRDs, and every object of theirs with them. The dry run lists them. Move them, or give `--force`. Then it removes:
+It refuses while sandboxes still run. End them first, or give `--force-sandboxes` to delete them with the cell. It also refuses when it would remove a cert-manager or approver-policy that the install put in and that now holds objects the install did not make: removing cert-manager deletes its CRDs, and every Certificate, Issuer and ClusterIssuer in the cluster with them; removing approver-policy deletes every CertificateRequestPolicy. The dry run lists them. Move them, or give `--force-cert-manager`. Each flag lets only its own refusal through. Then it removes:
 
 - the cell, while its operator still runs, then the Helm release;
 - the namespaces the install made (`aerolvm-system`, `aerolvm-workers`, and the node-setup one); in a namespace it found, only AerolVM's objects;
@@ -234,5 +261,9 @@ Then a short DaemonSet looks on every node for firewall chains, nft tables, fold
 | `the cell's data ring is wrapped with key store ...` | A ring cannot move to another key store this way. Keep `--key-store` as it was. |
 | `k8s preflight failed, so nothing was installed` | Fix each row it names. See [Step 1](#step-1-check-the-cluster). |
 | `the worker nodes run other workloads` | Label nodes kept for AerolVM and give them in `--worker-nodes`, or give `--allow-shared-nodes` to share them anyway. |
+| `this cluster has one node, and it runs other workloads` | Give `--allow-shared-nodes`. See [A one-node lab](#a-one-node-lab). |
+| `the worker nodes are too small` | The message gives what each node offers. Free room on the nodes, add nodes, or lower `--worker-headroom`. |
+| `namespace ... is helm release ...'s` | The worker namespace belongs to another release. Give another `--worker-namespace`. |
+| `x509: certificate signed by unknown authority` in the ring pod or a gateway's log | Your Vault's certificate is from a private CA. Give its CA with `--vault-ca-file`. |
 | `namespace ... is there already and runs pods that are not AerolVM's` | Give another `--namespace`, or `--adopt-namespace` to share it. |
 | `the CA ... waits for a new certificate` | A renewal or a new key of the cell's CA. The install approves a CA only on the run that made it. Check the request, then approve it yourself with the `cmctl approve` line the message gives. |

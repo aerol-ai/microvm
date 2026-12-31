@@ -36,6 +36,12 @@ import (
 // CLI's: a newer CLI installs this chart and its images.
 const k8sInstallMinApp = "v0.8.1"
 
+// k8sVaultCAMinApp is the oldest release whose operator gives the cell's
+// pods dataRing.vaultCASecret (--vault-ca-file). An older chart would
+// leave the value out, and every pod would fail on the Vault server's
+// certificate.
+const k8sVaultCAMinApp = "v0.8.2"
+
 // The Secrets and objects the install makes, by name.
 const (
 	k8sTokenSecret      = "aerolvm-enrollment-token"
@@ -43,6 +49,7 @@ const (
 	k8sKeyStoreSecret   = "aerolvm-key-store"
 	k8sRingSecret       = "aerolvm-data-ring"
 	k8sVaultTokenSecret = "aerolvm-vault-token"
+	k8sVaultCASecret    = "aerolvm-vault-ca"
 	k8sNodeSetupNS      = "aerolvm-node-setup"
 	k8sMarkerNS         = "kube-system"
 	k8sApproverRelease  = "cert-manager-approver-policy"
@@ -111,7 +118,10 @@ type k8sInstallOptions struct {
 	keyStore                                        string // vault, openbao or awskms
 	vaultAddr, vaultMount, vaultKey, vaultNamespace string
 	vaultToken                                      []byte
-	kmsKey, awsRegion, kmsRole                      string
+	// vaultCA: the PEM CA bundle the cell trusts the Vault server by
+	// (--vault-ca-file); empty: the system roots.
+	vaultCA                    []byte
+	kmsKey, awsRegion, kmsRole string
 
 	domain, acmeDNSHost string
 	gatewayService      string // "" keeps what the values say
@@ -125,6 +135,13 @@ type k8sInstallOptions struct {
 	// allowSharedNodes takes worker nodes that do.
 	adoptNamespace   bool
 	allowSharedNodes bool
+	// The worker's size: workerCPU (machine.cpu) and workerMemMiB (the
+	// pod's memory) when given; else worked out from the nodes, with
+	// workerHeadroom per cent of a shared node left free. A worker under
+	// workerMinCPU or workerMinMemMiB is refused.
+	workerCPU, workerMemMiB       int64
+	workerHeadroom                int64
+	workerMinCPU, workerMinMemMiB int64
 
 	enrollTimeout, edgeTimeout time.Duration
 	enrollBy, finishBy         time.Time
@@ -179,6 +196,10 @@ type k8sInstaller struct {
 	// says an earlier run approved the new CAs, so this one approves none.
 	cmNamespace string
 	casApproved bool
+	// nsNew and workerNSNew: the namespace was not there when this run
+	// looked. The record says "created" only once this run made it.
+	nsNew, workerNSNew bool
+	chartVals          map[string]any
 }
 
 func (i *k8sInstaller) step(format string, args ...any) {
@@ -381,7 +402,7 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 		return fmt.Errorf("the cell's CAs were made for cell name %s: keep --cell-name %s (their names cannot change)", was, was)
 	}
 	i.casApproved = i.mark.data["cas-approved"] != ""
-	if _, err := i.claimNamespace(ctx, o.namespace, "namespace-made"); err != nil {
+	if i.nsNew, err = i.claimNamespace(ctx, o.namespace, "namespace-made"); err != nil {
 		return err
 	}
 	if err := i.checkWorkerNamespace(ctx); err != nil {
@@ -465,6 +486,11 @@ func (i *k8sInstaller) checkChart(ctx context.Context) error {
 	if c < 0 {
 		return fmt.Errorf("the chart %s is release %s; a managed cell needs %s or later, whose chart has the values this install sets. Leave out --chart-version for the newest", o.chart, app, k8sInstallMinApp)
 	}
+	if len(o.vaultCA) > 0 {
+		if c, _ := release.CompareVersions(app, k8sVaultCAMinApp); c < 0 {
+			return fmt.Errorf("the chart %s is release %s; --vault-ca-file needs %s or later, whose operator gives the cell's pods the CA. Leave out --chart-version for the newest", o.chart, app, k8sVaultCAMinApp)
+		}
+	}
 	if o.chartVersion == "" && meta.Version != "" && !strings.HasPrefix(o.chart, ".") && !strings.HasPrefix(o.chart, "/") {
 		o.chartVersion = meta.Version
 	}
@@ -508,21 +534,26 @@ func (i *k8sInstaller) planZones(nodes []k8sNode) error {
 }
 
 // planPool works out one worker pool when the values name none: the
-// nodes --worker-nodes selects (kept for AerolVM: a worker pod takes its
-// whole node), sized by the tightest. Its allocatableMemoryMiB and cpu
-// fit what that node offers after its DaemonSets, so the worker pod
-// fits; the operator's EKS guess would ask for more than a k3s node may
-// have, or give the worker less.
+// nodes --worker-nodes selects, one worker each, all one size: what the
+// tightest node offers (workerOffers). It sets allocatableMemoryMiB and
+// cpu so the worker pod fits; the operator's EKS guess would ask for
+// more than a k3s node may have, or give the worker less. --worker-cpu
+// and --worker-memory set the size instead, and must fit. A worker under
+// --worker-min-cpu or --worker-min-memory is refused, with the figures.
 func (i *k8sInstaller) planPool(ctx context.Context, cust map[string]any, nodes []k8sNode) error {
+	o := i.o
 	if k8sDig(cust, "cluster", "workerPools") != nil {
+		if o.workerCPU > 0 || o.workerMemMiB > 0 {
+			return errors.New("--worker-cpu and --worker-memory size the pool the install makes, and your values name cluster.workerPools: set machine.cpu and machine.allocatableMemoryMiB there")
+		}
 		return nil
 	}
-	if len(i.o.workerNodes) == 0 {
+	if len(o.workerNodes) == 0 {
 		return errors.New("--worker-nodes is required when your values name no cluster.workerPools: label the nodes kept for AerolVM's workers (kubectl label node <node> aerolvm.io/pool=workers) and give --worker-nodes aerolvm.io/pool=workers. A worker pod takes its whole node")
 	}
 	var picked []k8sNode
 	for _, n := range nodes {
-		if n.matches(i.o.workerNodes) && !n.noSchedule && n.allocMiB > 0 {
+		if n.takesWorkers(o.workerNodes) && n.allocMiB > 0 {
 			picked = append(picked, n)
 		}
 	}
@@ -533,48 +564,169 @@ func (i *k8sInstaller) planPool(ctx context.Context, cust map[string]any, nodes 
 	if err != nil {
 		return fmt.Errorf("reading the pods on the worker nodes: %w", err)
 	}
-	ds := k8sDaemonSetUse(pods)
-	var memNode, cpuNode k8sNode
-	var memFree, cpuFree int64 = -1, -1
-	for _, n := range picked {
-		if n.memMiB <= 0 || n.cpu <= 0 {
-			return fmt.Errorf("node %s shows no CPU or memory capacity: give your own cluster.workerPools in a values file", n.name)
-		}
-		if f := n.allocMiB - ds[n.name].mib; memFree < 0 || f < memFree {
-			memNode, memFree = n, f
-		}
-		alloc := n.allocMilli
-		if alloc <= 0 {
-			alloc = n.cpu * 1000
-		}
-		if f := alloc - ds[n.name].milli; cpuFree < 0 || f < cpuFree {
-			cpuNode, cpuFree = n, f
-		}
-	}
-	cpu := int64(0)
-	for c := cpuNode.cpu; c >= 1; c-- {
-		if k8sWorkerMilli(c) > 0 && k8sWorkerMilli(c) <= cpuFree {
-			cpu = c
-			break
-		}
-	}
-	alloc := min(memNode.allocMiB, memFree+k8sAddOnMiB)
-	if cpu == 0 || alloc < 1025 {
-		return fmt.Errorf("the worker nodes are too small: node %s offers %dm CPU and node %s %d MiB after their DaemonSets. Give your own cluster.workerPools in a values file, or bigger nodes", cpuNode.name, cpuFree, memNode.name, memFree)
-	}
-	gib := (memNode.memMiB + 1023) / 1024
-	i.pool = &k8sPool{name: "general", selector: i.o.workerNodes, provisioner: "none", cpu: cpu, gib: gib, allocMiB: alloc}
-	i.poolSize = int64(len(picked))
 	names := make([]string, 0, len(picked))
 	for _, n := range picked {
 		names = append(names, n.name)
 	}
-	return i.checkSharedNodes(pods, names)
+	if err := i.checkSharedNodes(pods, names, len(nodes)); err != nil {
+		return err
+	}
+	var cell k8sDSUse
+	if o.allowSharedNodes {
+		if cell, err = i.cellControlUse(ctx, cust); err != nil {
+			return err
+		}
+	}
+	offers, err := i.workerOffers(picked, pods, cell)
+	if err != nil {
+		return err
+	}
+	cpuO, memO := offers[0], offers[0]
+	for _, of := range offers[1:] {
+		if of.milli < cpuO.milli {
+			cpuO = of
+		}
+		if of.mib < memO.mib {
+			memO = of
+		}
+	}
+	cpu := o.workerCPU
+	if cpu == 0 {
+		for c := cpuO.node.cpu; c >= 1; c-- {
+			if k8sWorkerMilli(c) > 0 && k8sWorkerMilli(c) <= cpuO.milli {
+				cpu = c
+				break
+			}
+		}
+	} else if k8sWorkerMilli(cpu) > cpuO.milli {
+		return fmt.Errorf("--worker-cpu %d: the worker pod would ask for %dm CPU, and node %s offers %dm (%s)", cpu, k8sWorkerMilli(cpu), cpuO.node.name, max(cpuO.milli, 0), cpuO.why)
+	}
+	podMiB, whole := o.workerMemMiB, o.workerMemMiB == 0 && !o.allowSharedNodes
+	switch {
+	case podMiB == 0 && whole:
+		podMiB = min(memO.mib, memO.node.allocMiB-k8sAddOnMiB)
+	case podMiB == 0:
+		podMiB = memO.mib
+	case podMiB > memO.mib:
+		return fmt.Errorf("--worker-memory %d MiB: node %s offers %d MiB (%s)", podMiB, memO.node.name, max(memO.mib, 0), memO.why)
+	}
+	if cpu < max(o.workerMinCPU, 1) || podMiB < max(o.workerMinMemMiB, 1) {
+		fix := "Give bigger nodes, or your own cluster.workerPools in a values file"
+		if o.allowSharedNodes {
+			fix = "Free room on the nodes, lower --worker-headroom, or keep nodes for AerolVM"
+		}
+		return fmt.Errorf("the worker nodes are too small: a worker would get %d CPU(s) and %d MiB, under the least of %d CPU(s) and %d MiB (--worker-min-cpu, --worker-min-memory). Node %s offers %dm CPU (%s); node %s offers %d MiB (%s). %s",
+			cpu, max(podMiB, 0), max(o.workerMinCPU, 1), max(o.workerMinMemMiB, 1), cpuO.node.name, max(cpuO.milli, 0), cpuO.why, memO.node.name, max(memO.mib, 0), memO.why, fix)
+	}
+	// machine.memoryGiB bounds allocatableMemoryMiB (the operator refuses
+	// more). A worker that takes the whole node gives the node's own; a
+	// smaller one gives its own size, which pod mode takes as its quota.
+	alloc := podMiB + k8sAddOnMiB
+	gib := (memO.node.memMiB + 1023) / 1024
+	if !whole {
+		gib = (alloc + 1023) / 1024
+	}
+	i.pool = &k8sPool{name: "general", selector: o.workerNodes, provisioner: "none", cpu: cpu, gib: gib, allocMiB: alloc, tolerations: k8sPoolTolerations(picked, o.workerNodes)}
+	i.poolSize = int64(len(picked))
+	for _, of := range offers {
+		line := fmt.Sprintf("worker size on node %s: %d CPU(s) (the pod asks for %dm) and %d MiB; the node offers %dm CPU and %d MiB (%s)",
+			of.node.name, cpu, k8sWorkerMilli(cpu), podMiB, max(of.milli, 0), max(of.mib, 0), of.why)
+		if o.dryRun {
+			fmt.Fprintln(i.plan, line)
+		} else {
+			i.step("%s", line)
+		}
+	}
+	return nil
+}
+
+// k8sOffer is what one node offers a worker pod, and why.
+type k8sOffer struct {
+	node       k8sNode
+	milli, mib int64
+	why        string
+}
+
+// workerOffers is what each worker node offers a worker pod. A node kept
+// for AerolVM offers its allocatable less what its DaemonSets ask for: a
+// worker takes the rest. A shared node (--allow-shared-nodes) offers
+// only what is free: its allocatable less what every pod on it asks for,
+// less --worker-headroom per cent of the node, so its own pods keep room
+// to grow and new ones still land. The cell's own pods are not counted,
+// so a run after the cell started sizes the worker the same. What its
+// gateways and operator ask for (cell) is set aside instead.
+func (i *k8sInstaller) workerOffers(picked []k8sNode, pods []k8sNodePod, cell k8sDSUse) ([]k8sOffer, error) {
+	o := i.o
+	shared := o.allowSharedNodes
+	use := map[string]k8sDSUse{}
+	for _, p := range pods {
+		switch {
+		case p.done() || p.node == "":
+			continue
+		case !shared && !p.daemonSet():
+			continue
+		case shared && (p.aerolvm() || p.ns == o.namespace || p.ns == o.workerNamespace || p.ns == k8sNodeSetupNS):
+			continue
+		}
+		u := use[p.node]
+		u.milli += p.cpuMilli
+		u.mib += p.memMiB
+		use[p.node] = u
+	}
+	what := "its DaemonSets"
+	if shared {
+		what = "the pods there"
+	}
+	offers := make([]k8sOffer, 0, len(picked))
+	for _, n := range picked {
+		if n.memMiB <= 0 || n.cpu <= 0 {
+			return nil, fmt.Errorf("node %s shows no CPU or memory capacity: give your own cluster.workerPools in a values file", n.name)
+		}
+		allocMilli := n.allocMilli
+		if allocMilli <= 0 {
+			allocMilli = n.cpu * 1000
+		}
+		u := use[n.name]
+		of := k8sOffer{node: n, milli: allocMilli - u.milli, mib: n.allocMiB - u.mib,
+			why: fmt.Sprintf("%dm and %d MiB allocatable, less %dm and %d MiB %s ask for", allocMilli, n.allocMiB, u.milli, u.mib, what)}
+		if shared {
+			of.milli -= allocMilli * o.workerHeadroom / 100
+			of.mib -= n.allocMiB * o.workerHeadroom / 100
+			of.why += fmt.Sprintf(", less %d%% headroom (--worker-headroom)", o.workerHeadroom)
+			if cell.milli > 0 || cell.mib > 0 {
+				of.milli -= cell.milli
+				of.mib -= cell.mib
+				of.why += fmt.Sprintf(", less %dm and %d MiB for the cell's gateways and operator", cell.milli, cell.mib)
+			}
+		}
+		offers = append(offers, of)
+	}
+	return offers, nil
+}
+
+// k8sPoolTolerations are the tolerations the install's pool needs for
+// the worker nodes' own taints: those whose key is the worker selector's
+// (takesWorkers), such as aerolvm.io/pool=workers:NoSchedule.
+func k8sPoolTolerations(picked []k8sNode, sel map[string]string) []k8sTaint {
+	seen := map[k8sTaint]bool{}
+	var out []k8sTaint
+	for _, n := range picked {
+		for _, t := range n.taints {
+			if _, ok := sel[t.Key]; ok && !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	sort.Slice(out, func(a, b int) bool {
+		return out[a].Key+"="+out[a].Value+":"+out[a].Effect < out[b].Key+"="+out[b].Value+":"+out[b].Effect
+	})
+	return out
 }
 
 func (i *k8sInstaller) namespaces(ctx context.Context) error {
 	o := i.o
-	if i.mark.data["namespace-made"] != "created" {
+	if !i.nsNew && i.mark.data["namespace-made"] != "created" {
 		i.step("namespace %s is there already: using it as it is", o.namespace)
 		return nil
 	}
@@ -582,7 +734,13 @@ func (i *k8sInstaller) namespaces(ctx context.Context) error {
 	// Restricted: only the chart's own pods run here (the gateways and the
 	// operator); the privileged workers have a namespace of their own.
 	ns := fmt.Sprintf("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n  labels:\n    pod-security.kubernetes.io/enforce: restricted\n", o.namespace)
-	return i.applySS(ctx, ns)
+	if err := i.applySS(ctx, ns); err != nil {
+		return err
+	}
+	// Only now: uninstall deletes a namespace the record says this
+	// install made, and never one it did not.
+	i.mark.data["namespace-made"] = "created"
+	return i.writeMarker(ctx)
 }
 
 func (i *k8sInstaller) labelZones(ctx context.Context) error {
@@ -697,12 +855,10 @@ func k8sYAMLString(s string) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-// chartImage is the release's aerolvm image as the chart names it, by
-// digest when the chart pins one: the chart's values, then the image
-// keys of the values files.
-func (i *k8sInstaller) chartImage(ctx context.Context) (string, error) {
-	if i.image != "" {
-		return i.image, nil
+// chartValues is the chart's own values (helm show values), read once.
+func (i *k8sInstaller) chartValues(ctx context.Context) (map[string]any, error) {
+	if i.chartVals != nil {
+		return i.chartVals, nil
 	}
 	args := []string{"show", "values", i.o.chart}
 	if i.o.chartVersion != "" {
@@ -710,13 +866,58 @@ func (i *k8sInstaller) chartImage(ctx context.Context) (string, error) {
 	}
 	raw, err := i.env.helm(ctx, args...)
 	if err != nil {
+		return nil, err
+	}
+	v := map[string]any{}
+	if err := yaml.Unmarshal(raw, &v); err != nil {
+		return nil, err
+	}
+	i.chartVals = v
+	return v, nil
+}
+
+// cellControlUse is what the cell's own gateways and operator ask for, by
+// the chart's values and yours: on shared nodes they may land beside a
+// worker, and on a one-node cluster they must. Not there yet on a first
+// run, so they are set aside here, the same on every run.
+func (i *k8sInstaller) cellControlUse(ctx context.Context, cust map[string]any) (k8sDSUse, error) {
+	def, err := i.chartValues(ctx)
+	if err != nil {
+		return k8sDSUse{}, fmt.Errorf("reading the chart's values: %w", err)
+	}
+	// Copies: a merge writes into the maps it merges into.
+	v := map[string]any{}
+	k8sMergeValues(v, k8sCopyValues(def))
+	k8sMergeValues(v, k8sCopyValues(cust))
+	var use k8sDSUse
+	add := func(n int64, req any) {
+		use.milli += n * k8sQuantityMilli(fmt.Sprint(k8sDig(req, "cpu")))
+		mib, _ := k8sQuantityMiB(fmt.Sprint(k8sDig(req, "memory")))
+		use.mib += n * mib
+	}
+	add(k8sNum(k8sDig(v, "cluster", "gateways", "minReplicas")), k8sDig(v, "cluster", "gateways", "resources", "requests"))
+	if on, ok := k8sDig(v, "cluster", "operator", "enabled").(bool); !ok || on {
+		req := k8sDig(v, "cluster", "operator", "resources", "requests")
+		if k8sDigStr(v, "cluster", "operator", "scope") == "cluster" && k8sDig(v, "cluster", "operator", "clusterResources", "requests") != nil {
+			req = k8sDig(v, "cluster", "operator", "clusterResources", "requests")
+		}
+		add(k8sNum(k8sDig(v, "cluster", "operator", "replicas")), req)
+	}
+	return use, nil
+}
+
+// chartImage is the release's aerolvm image as the chart names it, by
+// digest when the chart pins one: the chart's values, then the image
+// keys of the values files.
+func (i *k8sInstaller) chartImage(ctx context.Context) (string, error) {
+	if i.image != "" {
+		return i.image, nil
+	}
+	v, err := i.chartValues(ctx)
+	if err != nil {
 		return "", fmt.Errorf("reading the chart's image: %w", err)
 	}
-	var v map[string]any
-	if err := yaml.Unmarshal(raw, &v); err != nil {
-		return "", fmt.Errorf("reading the chart's image: %v", err)
-	}
-	img, _ := v["image"].(map[string]any)
+	img, _ := k8sCopyValues(v)["image"].(map[string]any)
 	if img == nil {
 		img = map[string]any{}
 	}
@@ -1082,10 +1283,15 @@ func (i *k8sInstaller) keyStoreSecrets(ctx context.Context) error {
 	if err := i.settings(ctx, o.namespace, k8sKeyStoreSecret, o.keyStoreSettings()); err != nil {
 		return err
 	}
-	if o.provider() == "vault" {
-		return i.secret(ctx, o.namespace, k8sVaultTokenSecret, "token", o.vaultToken, false)
+	if o.provider() != "vault" {
+		return nil
 	}
-	return nil
+	if len(o.vaultCA) > 0 {
+		if err := i.secret(ctx, o.namespace, k8sVaultCASecret, "ca.crt", o.vaultCA, false); err != nil {
+			return err
+		}
+	}
+	return i.secret(ctx, o.namespace, k8sVaultTokenSecret, "token", o.vaultToken, false)
 }
 
 func (i *k8sInstaller) enrollmentToken(ctx context.Context) error {
@@ -1135,6 +1341,12 @@ func (i *k8sInstaller) managedValues() string {
 				fmt.Fprintf(&b, "        %s: %s\n", q(k), q(p.selector[k]))
 			}
 		}
+		if len(p.tolerations) > 0 {
+			b.WriteString("      tolerations:\n")
+			for _, t := range p.tolerations {
+				fmt.Fprintf(&b, "        - { key: %s, operator: Equal, value: %s, effect: %s }\n", q(t.Key), q(t.Value), q(t.Effect))
+			}
+		}
 		fmt.Fprintf(&b, "      machine: { cpu: %d, memoryGiB: %d, allocatableMemoryMiB: %d }\n      minWorkers: %d\n      maxWorkers: %d\n      provisioner: none\n",
 			p.cpu, p.gib, p.allocMiB, i.poolSize, i.poolSize)
 	}
@@ -1159,6 +1371,9 @@ func (i *k8sInstaller) managedValues() string {
 		k8sChainSecret, k8sRingSecret, k8sKeyStoreSecret, o.provider())
 	if o.provider() == "vault" {
 		fmt.Fprintf(&b, "        vaultTokenSecret: %s\n", k8sVaultTokenSecret)
+		if len(o.vaultCA) > 0 {
+			fmt.Fprintf(&b, "        vaultCASecret: %s\n", k8sVaultCASecret)
+		}
 	}
 	fmt.Fprintf(&b, "      subCAIssuerRef: { kind: %s, name: %s }\n", root.kind, root.name)
 	if o.domain != "" {
@@ -1263,6 +1478,13 @@ func (i *k8sInstaller) helmInstall(ctx context.Context) error {
 		return nil
 	}
 	_, err := i.env.helm(ctx, args...)
+	// Whether helm ended well or not: once it has made the worker
+	// namespace, uninstall must delete it.
+	if i.workerNSNew {
+		if rerr := i.recordWorkerNamespace(ctx); rerr != nil && err == nil {
+			err = rerr
+		}
+	}
 	return err
 }
 
@@ -1276,11 +1498,14 @@ func (i *k8sInstaller) ringWrap(ctx context.Context) error {
 		return nil
 	}
 	i.step("wrapping a new data ring with the cell's key store")
-	podNS, sa, tokenSecret := o.workerNamespace, "aerolvm-node", ""
+	podNS, sa, tokenSecret, caSecret := o.workerNamespace, "aerolvm-node", "", ""
 	if o.provider() == "vault" {
-		// The pod reads the Vault token from its Secret, which a pod can
-		// mount only in its own namespace.
+		// The pod reads the Vault token (and CA) from their Secrets, which
+		// a pod can mount only in its own namespace.
 		podNS, sa, tokenSecret = o.namespace, "", k8sVaultTokenSecret
+		if len(o.vaultCA) > 0 {
+			caSecret = k8sVaultCASecret
+		}
 	}
 	image := "<the release's aerolvm image>"
 	if !o.dryRun {
@@ -1296,7 +1521,7 @@ func (i *k8sInstaller) ringWrap(ctx context.Context) error {
 		}
 		image = k8sImageFrom(v.Image, i.chartApp)
 	}
-	pod := k8sRingWrapPod(podNS, sa, image, o.keyStoreSettings(), tokenSecret)
+	pod := k8sRingWrapPod(podNS, sa, image, o.keyStoreSettings(), tokenSecret, caSecret)
 	if err := i.write(ctx, "-n", podNS, "delete", "pod", k8sRingPodName, "--ignore-not-found"); err != nil {
 		return err
 	}
@@ -1461,6 +1686,19 @@ func k8sReadValues(files []string) (map[string]any, error) {
 		k8sMergeValues(out, v)
 	}
 	return out, nil
+}
+
+// k8sCopyValues copies the maps of v, so a merge into the copy leaves v
+// as it was.
+func k8sCopyValues(v map[string]any) map[string]any {
+	out := make(map[string]any, len(v))
+	for k, x := range v {
+		if m, ok := x.(map[string]any); ok {
+			x = k8sCopyValues(m)
+		}
+		out[k] = x
+	}
+	return out
 }
 
 func k8sMergeValues(dst, src map[string]any) {

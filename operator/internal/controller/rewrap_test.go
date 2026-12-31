@@ -577,6 +577,25 @@ func TestRewrapJobSpec(t *testing.T) {
 	if items := vj.Spec.Template.Spec.Volumes[0].Secret.Items; len(items) != 2 || items[1].Key != nodeVaultTokenKey || !hasEnv(vj.Spec.Template.Spec.Containers[0].Env, "SB_SECRET_VAULT_TOKEN_FILE") {
 		t.Fatalf("vault items %+v", items)
 	}
+	if hasEnv(vj.Spec.Template.Spec.Containers[0].Env, "SB_SECRET_VAULT_CACERT") {
+		t.Fatal("a rewrap with no CA Secret is told a CA file")
+	}
+	// And a Vault CA: the Job trusts the Vault by it, read in place.
+	dca := &v1.DataRingSpec{VaultTokenSecret: d.VaultTokenSecret, VaultCASecret: &corev1.LocalObjectReference{Name: "ca"}}
+	cj, why, err := r.rewrapJob(context.Background(), &c, dca, 4)
+	if err != nil || why != "" {
+		t.Fatal(why, err)
+	}
+	items := cj.Spec.Template.Spec.Volumes[0].Secret.Items
+	var caFile string
+	for _, e := range cj.Spec.Template.Spec.Containers[0].Env {
+		if e.Name == "SB_SECRET_VAULT_CACERT" {
+			caFile = e.Value
+		}
+	}
+	if len(items) != 3 || items[2].Key != nodeVaultCAKey || caFile != dataRingDir+"/"+nodeVaultCAKey {
+		t.Fatalf("vault CA items %+v, SB_SECRET_VAULT_CACERT %q", items, caFile)
+	}
 
 	// A cell that pins its release images: the Job runs the workers'
 	// image by the same digest, never the tag alone.

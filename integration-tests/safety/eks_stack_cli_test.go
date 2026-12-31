@@ -202,3 +202,40 @@ func TestEKSStackManagedChecksTheCLISignature(t *testing.T) {
 		t.Fatalf("a default stack answered %s %q", status, reason)
 	}
 }
+
+// A cell with no edge gets a private gateway Service, but an update of a
+// cell whose Service is a load balancer already (made when the chart's
+// default was one) keeps it, and its address: the stack does not ask for
+// ClusterIP then, and the chart's lookup keeps the type.
+func TestEKSStackManagedKeepsAGatewayLoadBalancer(t *testing.T) {
+	for _, tc := range []struct {
+		name, gwType string
+		clusterIP    bool
+	}{
+		{"a first install", "", true},
+		{"a private Service", "ClusterIP", true},
+		{"a load balancer already", "LoadBalancer", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run, _ := managedRun(t, eksManagedInstallerEnv(), map[string]string{"STUB_GATEWAY_TYPE": tc.gwType})
+			if status, reason, _ := eksRunAnswer(run); status != "SUCCESS" {
+				t.Fatalf("the installer answered %s %q\n%s", status, reason, run.output)
+			}
+			var install string
+			for _, l := range strings.Split(run.log, "\n") {
+				if strings.HasPrefix(l, "aerolvm k8s install ") {
+					install = l
+				}
+			}
+			if install == "" {
+				t.Fatalf("no aerolvm k8s install in the log:\n%s", run.log)
+			}
+			if got := strings.Contains(install, "--gateway-service clusterip"); got != tc.clusterIP {
+				t.Errorf("--gateway-service clusterip passed: %v, want %v: %s", got, tc.clusterIP, install)
+			}
+			if !tc.clusterIP && !strings.Contains(run.output, "it stays one, with its address") {
+				t.Errorf("the build log does not say the load balancer stays:\n%s", run.output)
+			}
+		})
+	}
+}

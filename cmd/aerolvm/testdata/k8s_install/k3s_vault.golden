@@ -4,7 +4,7 @@ kubectl get nodes -o json
 kubectl get pods -A -o json
 kubectl -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
 kubectl get namespace aerolvm-system --ignore-not-found -o name
-kubectl get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name} {.metadata.annotations.meta\.helm\.sh/release-name} {.metadata.annotations.meta\.helm\.sh/release-namespace}
+kubectl get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}
 helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.1
 kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name
 kubectl -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name
@@ -20,10 +20,8 @@ data:
   cluster: "aerolvm"
   image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
-  namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
 ---- end
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
@@ -48,7 +46,22 @@ data:
   namespace-made: "created"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
+---- end
+kubectl apply --server-side --field-manager=aerolvm-install -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerolvm-install.aerolvm-system.aerolvm
+  namespace: kube-system
+  labels: { app.kubernetes.io/managed-by: aerolvm-install }
+data:
+  cell-name: "k3s-lab"
+  cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
+  namespace: "aerolvm-system"
+  namespace-made: "created"
+  release: "aerolvm"
+  worker-namespace: "aerolvm-workers"
   zone-labels: "k3s-1=rack-1"
 ---- end
 kubectl label node k3s-1 topology.kubernetes.io/zone=rack-1
@@ -68,7 +81,6 @@ data:
   node-setup: "br_netfilter"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"
 ---- end
 kubectl apply --server-side --field-manager=aerolvm-install -f -
@@ -132,7 +144,6 @@ data:
   node-setup: "br_netfilter"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"
 ---- end
 kubectl apply --server-side --force-conflicts -f <work>/cert-manager.yaml
@@ -157,7 +168,6 @@ data:
   node-setup: "br_netfilter"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"
 ---- end
 helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d <work>
@@ -282,7 +292,6 @@ data:
   node-setup: "br_netfilter"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"
 ---- end
 kubectl apply -f -
@@ -353,7 +362,6 @@ data:
   node-setup: "br_netfilter"
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
-  worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"
 ---- end
 kubectl -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}
@@ -425,6 +433,31 @@ cluster:
         provider: vault
         vaultTokenSecret: aerolvm-vault-token
       subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
+---- end
+kubectl get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}
+kubectl apply --server-side --field-manager=aerolvm-install -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerolvm-install.aerolvm-system.aerolvm
+  namespace: kube-system
+  labels: { app.kubernetes.io/managed-by: aerolvm-install }
+data:
+  approver-policy: "installed"
+  ca-namespace: "cert-manager"
+  cas: "new"
+  cas-approved: "2026-12-31T00:00:00Z"
+  cell-name: "k3s-lab"
+  cert-manager: "installed"
+  cluster: "aerolvm"
+  image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
+  namespace: "aerolvm-system"
+  namespace-made: "created"
+  node-setup: "br_netfilter"
+  release: "aerolvm"
+  worker-namespace: "aerolvm-workers"
+  worker-namespace-made: "created"
+  zone-labels: "k3s-1=rack-1"
 ---- end
 helm get values aerolvm --namespace aerolvm-system --all -o json --kube-context k3s
 kubectl -n aerolvm-system delete pod aerolvm-ring-wrap --ignore-not-found
