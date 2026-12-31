@@ -5,8 +5,10 @@
 // SDK and the konnectivity client: a module of its own keeps them out of
 // the operator's go.mod and its image. The operator's `go test ./...`
 // skips this folder, and no build reads it. The Kubernetes libraries are
-// pinned to the operator's version (operator/go.mod); Dependabot moves the
-// two together.
+// the operator's versions (operator/go.mod), and
+// TestKubernetesVersionsMatchTheOperator fails while they differ. Every
+// other dependency is at least the root module's and the operator's
+// version, and Dependabot bumps it here.
 module github.com/aerol-ai/microvm/operator/crdvalidate
 
 go 1.26.12
