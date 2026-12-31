@@ -115,6 +115,8 @@ type execRecovery struct {
 	mu     sync.Mutex
 	after  string
 	cutoff time.Time
+	// deferred is how many pending rows the last pass left for the caps.
+	deferred atomic.Int64
 }
 
 // recoverExecutions starts a watcher for every pending plain execution in the
@@ -156,7 +158,7 @@ func (h *handlers) recoverExecutions(ctx context.Context) error {
 			if !ok || ref.command != "" {
 				continue // named claims (rln-) are locks the shell owns
 			}
-			if started, refused := h.startWatcher(context.Background(), devboxID, ref, false); !started && refused != "" {
+			if started, refused := h.startWatcherWith(context.Background(), devboxID, ref, false, true); !started && refused != "" {
 				deferred++
 			}
 		}
@@ -165,6 +167,8 @@ func (h *handlers) recoverExecutions(ctx context.Context) error {
 		}
 		time.Sleep(recoveryPagePause)
 	}
+	h.recovery.deferred.Store(int64(deferred))
+	recoveryDeferred.Set(int64(deferred))
 	if deferred > 0 {
 		// The caps were full. The rows stay pending in the ledger: the next
 		// pass walks them all again, and one that has a watcher by then, or
@@ -179,8 +183,9 @@ func (h *handlers) recoverExecutions(ctx context.Context) error {
 // recoverExecutionsInBackground runs the restart pass off the boot path,
 // retrying a failed store read a few times.
 func (h *handlers) recoverExecutionsInBackground() {
-	backoff := recoveryBackoff
+	backoff, retry := recoveryBackoff, recoveryCapRetry
 	go func() {
+		logged := int64(-1)
 		for attempt := 0; attempt < 5; attempt++ {
 			err := h.recoverExecutions(context.Background())
 			if err == nil {
@@ -188,10 +193,13 @@ func (h *handlers) recoverExecutionsInBackground() {
 			}
 			if errors.Is(err, errRecoveryDeferred) {
 				// Not a failure: wait for slots, for as long as it takes.
-				if h.deps.Logger != nil {
-					h.deps.Logger.Warn("runloop execution recovery waits for watcher slots", "error", err, "retry_in", recoveryCapRetry)
+				// Logged when the number waiting changes, not every pass
+				// (aerolvm_runloop_exec_recovery_deferred has it always).
+				if n := h.recovery.deferred.Load(); n != logged && h.deps.Logger != nil {
+					h.deps.Logger.Warn("runloop execution recovery waits for watcher slots", "deferred", n, "retry_in", retry)
+					logged = n
 				}
-				time.Sleep(recoveryCapRetry)
+				time.Sleep(retry)
 				attempt--
 				continue
 			}

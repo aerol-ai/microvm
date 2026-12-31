@@ -164,12 +164,14 @@ type execTracker struct {
 	signals map[string]chan struct{}
 	// The plain-execution watchers counted against the caps
 	// (watch_bounds.go): live ones and reserved slots, each by its devbox.
-	plainLive     map[string]string
-	reserved      map[string]string
+	plainLive     map[string]watchSlot
+	reserved      map[string]watchSlot
 	plainByDevbox map[string]int
-	// perDevboxCap and nodeCap are the caps, from maxPlainWatchersPerDevbox
-	// and maxPlainWatchers when the tracker is made.
-	perDevboxCap, nodeCap int
+	plainByOwner  map[string]int
+	// perDevboxCap, ownerCap and nodeCap are the caps, from
+	// maxPlainWatchersPerDevbox, maxPlainWatchersPerOwner and
+	// maxPlainWatchers when the tracker is made.
+	perDevboxCap, ownerCap, nodeCap int
 }
 
 // watcherState is what a watcher last saw. "Watched" implies "running" —
@@ -188,10 +190,12 @@ func newExecTracker() *execTracker {
 		results:       make(map[string]*list.Element),
 		order:         list.New(),
 		watchers:      make(map[string]watcherState),
-		plainLive:     make(map[string]string),
-		reserved:      make(map[string]string),
+		plainLive:     make(map[string]watchSlot),
+		reserved:      make(map[string]watchSlot),
 		plainByDevbox: make(map[string]int),
+		plainByOwner:  make(map[string]int),
 		perDevboxCap:  maxPlainWatchersPerDevbox,
+		ownerCap:      maxPlainWatchersPerOwner,
 		nodeCap:       maxPlainWatchers,
 		signals:       make(map[string]chan struct{}),
 	}
@@ -280,9 +284,9 @@ func (t *execTracker) unwatch(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.watchers, key)
-	if devbox, ok := t.plainLive[key]; ok {
+	if s, ok := t.plainLive[key]; ok {
 		delete(t.plainLive, key)
-		t.releaseSlotLocked(devbox)
+		t.releaseSlotLocked(s)
 	}
 	t.wakeLocked(key)
 }
@@ -476,7 +480,8 @@ func (h *handlers) startExecution(ctx context.Context, devboxID, command, shellN
 	if strings.TrimSpace(command) == "" {
 		return execRef{}, badRequest("command is required")
 	}
-	if err := h.requireRunning(ctx, devboxID); err != nil {
+	owner, err := h.requireRunning(ctx, devboxID)
+	if err != nil {
 		return execRef{}, err
 	}
 	if key == "" {
@@ -490,17 +495,26 @@ func (h *handlers) startExecution(ctx context.Context, devboxID, command, shellN
 	if _, ok := h.execs.result(resultKey(devboxID, ref.id())); ok {
 		return ref, nil
 	}
-	// A slot under the watcher caps first (watch_bounds.go), so a request
-	// they refuse has claimed and submitted nothing. A retry of a key that
-	// has a watcher or a reservation already takes no second slot.
-	watchKey := resultKey(devboxID, ref.id())
-	added, refused := h.execs.reserve(devboxID, watchKey)
-	if refused != "" {
-		return execRef{}, h.capRefused(devboxID, refused)
-	}
-	if added {
-		// Given back on every way out but the one where a watcher took it.
-		defer h.execs.unreserve(watchKey)
+	// A new execution takes a slot under the watcher caps first
+	// (watch_bounds.go), so a request they refuse has claimed and submitted
+	// nothing. A key with a ledger row already is a retry: of one in flight,
+	// whose watcher has its slot, or of a settled one, which the claim below
+	// answers (200 or 409) whatever the caps say. A key that has a watcher or
+	// a reservation takes no second slot.
+	switch _, err := h.deps.Service.GetExecLedger(ctx, ledgerKey(devboxID, ref)); {
+	case errors.Is(err, store.ErrNotFound):
+		watchKey := resultKey(devboxID, ref.id())
+		added, refused := h.execs.reserve(devboxID, owner, watchKey)
+		if refused != "" {
+			return execRef{}, h.capRefused(devboxID, refused)
+		}
+		if added {
+			// Given back on every way out but the one where a watcher
+			// took it.
+			defer h.execs.unreserve(watchKey)
+		}
+	case err != nil:
+		return execRef{}, err
 	}
 	// The ledger claim, not the toolbox session create, decides which of
 	// several racing requests runs the command: it is one atomic write on
@@ -675,15 +689,15 @@ func (h *handlers) awaitNamedClaim(ctx context.Context, fingerprint string, rec 
 
 // requireRunning refuses to start work on a devbox that is not running
 // (a serverless one is woken by the toolbox call itself).
-func (h *handlers) requireRunning(ctx context.Context, devboxID string) error {
+func (h *handlers) requireRunning(ctx context.Context, devboxID string) (owner string, err error) {
 	sandbox, err := h.deps.Service.GetSandbox(ctx, devboxID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if sandbox.Status == models.SandboxStatusStarted || sandbox.Lifecycle.Serverless {
-		return nil
+		return sandbox.OwnerRef, nil
 	}
-	return conflict(fmt.Sprintf("devbox is %s, not running", devboxStatus(sandbox.Status)))
+	return "", conflict(fmt.Sprintf("devbox is %s, not running", devboxStatus(sandbox.Status)))
 }
 
 // awaitSubmitted waits for the request that claimed ref to submit its
@@ -737,14 +751,25 @@ func (p watchPace) next(backoff time.Duration) time.Duration { return min(backof
 // request but keeps its values, so its store and toolbox calls stay scoped
 // to the caller. At most one runs per execution. submitted says the caller
 // knows the command reached its session, so the watcher need not allow for
-// a claimer that has yet to open it. A plain execution's watcher
-// counts against the caps (watch_bounds.go): started is false when one runs
-// already, or when the caps leave no slot (refused names which cap).
-func (h *handlers) startWatcher(ctx context.Context, devboxID string, ref execRef, submitted bool) (started bool, refused string) {
+// a claimer that has yet to open it. A plain execution's watcher counts
+// toward the caps (watch_bounds.go) but always starts: its command may run
+// already, and the watcher is its only owner. started is false when one runs
+// already.
+func (h *handlers) startWatcher(ctx context.Context, devboxID string, ref execRef, submitted bool) (started bool) {
+	started, _ = h.startWatcherWith(ctx, devboxID, ref, submitted, false)
+	return started
+}
+
+// startWatcherWith is startWatcher. With capped, a plain watcher past a cap
+// does not start (refused names the cap): a restart's recovery, which
+// starts watchers in bulk and comes back for the rest.
+func (h *handlers) startWatcherWith(ctx context.Context, devboxID string, ref execRef, submitted, capped bool) (started bool, refused string) {
 	key := resultKey(devboxID, ref.id())
 	if ref.command == "" {
-		// A plain execution's watcher counts against the caps (watch_bounds.go).
-		if started, refused = h.execs.watchPlain(devboxID, key); !started {
+		if h.execs.watching(key) {
+			return false, ""
+		}
+		if started, refused = h.execs.watchPlain(devboxID, h.devboxOwner(ctx, devboxID), key, capped); !started {
 			return false, refused
 		}
 	} else if !h.execs.watch(key) {

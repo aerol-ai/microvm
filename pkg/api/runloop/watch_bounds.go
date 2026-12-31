@@ -24,16 +24,21 @@ import (
 //     a 404) from a running devbox's toolbox for that long gives up. It
 //     settles the execution as lost, with watchGiveUpReason, so a reader gets
 //     a terminal answer, and ends. The session, if any, stays in the guest.
-//   - maxPlainWatchersPerDevbox and maxPlainWatchers: how many plain
-//     watchers may be live at once, per devbox so one tenant cannot take
-//     everyone's share, and per node as a backstop. A watcher idling on a
-//     stopped devbox counts too. Past either, a new plain execution is
-//     refused with a 503 and Retry-After before anything is claimed or
-//     submitted, and a restart's recovery waits recoveryCapRetry and tries
-//     again: it never drops a pending row.
+//   - Caps on live plain watchers: per devbox (maxPlainWatchersPerDevbox),
+//     per owner (maxPlainWatchersPerOwner, so one tenant holds at most a
+//     quarter of a node even with commands that run for ever, as a dev
+//     server does), and per node (maxPlainWatchers). A watcher idling on a
+//     stopped devbox counts too. The caps gate new submissions only: past
+//     any, a new plain execution is refused with a 503 and Retry-After
+//     before anything is claimed or submitted (reserve). The watcher of a
+//     command that may already run always starts, and counts: it is that
+//     command's only owner. A restart's recovery, which starts watchers in
+//     bulk, waits for the caps instead (recoveryCapRetry); it never drops a
+//     pending row.
 var (
 	watchErrorLifetime        = 24 * time.Hour
 	maxPlainWatchersPerDevbox = 64
+	maxPlainWatchersPerOwner  = 1024
 	maxPlainWatchers          = 4096
 	capRetryAfter             = 30 // seconds
 	recoveryCapRetry          = time.Minute
@@ -50,29 +55,47 @@ func watchGiveUpReason(d time.Duration) string {
 var (
 	plainWatchersGauge = expvar.NewInt("aerolvm_runloop_exec_watchers")
 	watchGiveUps       = expvar.NewInt("aerolvm_runloop_exec_watch_giveups_total")
-	watchCapRefusals   = expvar.NewMap("aerolvm_runloop_exec_watch_cap_refusals_total")
+	// watchCapRefusals counts refusals by cap: devbox, owner or node.
+	watchCapRefusals = expvar.NewMap("aerolvm_runloop_exec_watch_cap_refusals_total")
+	// recoveryDeferred is how many pending rows a restart's recovery has
+	// left unwatched for the caps, as of its last pass.
+	recoveryDeferred = expvar.NewInt("aerolvm_runloop_exec_recovery_deferred")
 )
 
-// capRefusal says which cap refused a plain watcher: "devbox" or "node", or
-// "" when it fits.
-func (t *execTracker) capRefusalLocked(devbox string) string {
+// watchSlot is one plain watcher's place under the caps: its devbox, and the
+// devbox's owner ("" for an operator's devbox, which no owner cap holds).
+type watchSlot struct{ devbox, owner string }
+
+// capRefusalLocked says which cap a new slot s would pass, or "" when it
+// fits.
+func (t *execTracker) capRefusalLocked(s watchSlot) string {
 	switch {
-	case t.plainByDevbox[devbox] >= t.perDevboxCap:
+	case t.plainByDevbox[s.devbox] >= t.perDevboxCap:
 		return "devbox"
+	case s.owner != "" && t.plainByOwner[s.owner] >= t.ownerCap:
+		return "owner"
 	case len(t.plainLive)+len(t.reserved) >= t.nodeCap:
 		return "node"
 	}
 	return ""
 }
 
-func (t *execTracker) takeSlotLocked(devbox string) {
-	t.plainByDevbox[devbox]++
+func (t *execTracker) takeSlotLocked(s watchSlot) {
+	t.plainByDevbox[s.devbox]++
+	if s.owner != "" {
+		t.plainByOwner[s.owner]++
+	}
 	plainWatchersGauge.Set(int64(len(t.plainLive) + len(t.reserved)))
 }
 
-func (t *execTracker) releaseSlotLocked(devbox string) {
-	if t.plainByDevbox[devbox]--; t.plainByDevbox[devbox] <= 0 {
-		delete(t.plainByDevbox, devbox)
+func (t *execTracker) releaseSlotLocked(s watchSlot) {
+	if t.plainByDevbox[s.devbox]--; t.plainByDevbox[s.devbox] <= 0 {
+		delete(t.plainByDevbox, s.devbox)
+	}
+	if s.owner != "" {
+		if t.plainByOwner[s.owner]--; t.plainByOwner[s.owner] <= 0 {
+			delete(t.plainByOwner, s.owner)
+		}
 	}
 	plainWatchersGauge.Set(int64(len(t.plainLive) + len(t.reserved)))
 }
@@ -83,7 +106,7 @@ func (t *execTracker) releaseSlotLocked(devbox string) {
 // counts twice, and never starts a second watcher. added says whether this
 // call took the slot (release it with unreserve). refused is the cap that
 // refused it, or "".
-func (t *execTracker) reserve(devbox, key string) (added bool, refused string) {
+func (t *execTracker) reserve(devbox, owner, key string) (added bool, refused string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if _, ok := t.watchers[key]; ok {
@@ -92,12 +115,13 @@ func (t *execTracker) reserve(devbox, key string) (added bool, refused string) {
 	if _, ok := t.reserved[key]; ok {
 		return false, ""
 	}
-	if why := t.capRefusalLocked(devbox); why != "" {
+	s := watchSlot{devbox, owner}
+	if why := t.capRefusalLocked(s); why != "" {
 		watchCapRefusals.Add(why, 1)
 		return false, why
 	}
-	t.reserved[key] = devbox
-	t.takeSlotLocked(devbox)
+	t.reserved[key] = s
+	t.takeSlotLocked(s)
 	return true, ""
 }
 
@@ -105,31 +129,43 @@ func (t *execTracker) reserve(devbox, key string) (added bool, refused string) {
 func (t *execTracker) unreserve(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if devbox, ok := t.reserved[key]; ok {
+	if s, ok := t.reserved[key]; ok {
 		delete(t.reserved, key)
-		t.releaseSlotLocked(devbox)
+		t.releaseSlotLocked(s)
 	}
 }
 
+// watching reports whether key has a live watcher.
+func (t *execTracker) watching(key string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.watchers[key]
+	return ok
+}
+
 // watchPlain registers a plain execution's watcher for key. It takes key's
-// reserved slot, or a free one; started is false when key has a watcher
-// already, or when the caps leave no slot (refused names which).
-func (t *execTracker) watchPlain(devbox, key string) (started bool, refused string) {
+// reserved slot, or a new one. started is false when key has a watcher
+// already. With capped, a new slot past a cap is refused (refused names
+// which): a restart's recovery. Without, the watcher always starts and
+// counts: its command may already run, and it is the command's only owner.
+func (t *execTracker) watchPlain(devbox, owner, key string, capped bool) (started bool, refused string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if _, ok := t.watchers[key]; ok {
 		return false, ""
 	}
-	if _, ok := t.reserved[key]; ok {
+	s, ok := t.reserved[key]
+	if ok {
 		delete(t.reserved, key)
 	} else {
-		if why := t.capRefusalLocked(devbox); why != "" {
+		s = watchSlot{devbox, owner}
+		if why := t.capRefusalLocked(s); capped && why != "" {
 			watchCapRefusals.Add(why, 1)
 			return false, why
 		}
-		t.takeSlotLocked(devbox)
+		t.takeSlotLocked(s)
 	}
-	t.plainLive[key] = devbox
+	t.plainLive[key] = s
 	t.watchers[key] = watcherState{lastRead: time.Now()}
 	return true, ""
 }
@@ -143,6 +179,13 @@ func (t *execTracker) plainWatchers(devbox string) int {
 		return len(t.plainLive) + len(t.reserved)
 	}
 	return t.plainByDevbox[devbox]
+}
+
+// ownerWatchers is how many plain-watcher slots owner's devboxes hold.
+func (t *execTracker) ownerWatchers(owner string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.plainByOwner[owner]
 }
 
 // topDevboxes lists the n devboxes holding the most plain-watcher slots, for
@@ -171,20 +214,43 @@ func (t *execTracker) topDevboxes(n int) []string {
 	return out
 }
 
+// caps returns the tracker's per-devbox, per-owner and node caps.
+func (t *execTracker) caps() (perDevbox, perOwner, node int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.perDevboxCap, t.ownerCap, t.nodeCap
+}
+
 // capRefused is the answer to a plain execution the caps refuse.
 func (h *handlers) capRefused(devboxID, refused string) error {
-	perDevbox, node := h.execs.caps()
+	perDevbox, perOwner, node := h.execs.caps()
 	if h.deps.Logger != nil {
-		if refused == "node" {
+		switch refused {
+		case "node":
 			h.deps.Logger.Warn("runloop execution refused: this node's watchers are at their cap", "devbox_id", devboxID, "cap", node, "top_devboxes", h.execs.topDevboxes(5))
-		} else {
+		case "owner":
+			h.deps.Logger.Warn("runloop execution refused: the devbox owner's watchers on this node are at their cap", "devbox_id", devboxID, "cap", perOwner)
+		default:
 			h.deps.Logger.Warn("runloop execution refused: this devbox's watchers are at their cap", "devbox_id", devboxID, "cap", perDevbox)
 		}
 	}
-	if refused == "node" {
+	switch refused {
+	case "node":
 		return unavailable(fmt.Sprintf("this node follows %d executions already; retry later", node), capRetryAfter)
+	case "owner":
+		return unavailable(fmt.Sprintf("this account has %d executions running on this node already; retry once one ends", perOwner), capRetryAfter)
 	}
 	return unavailable(fmt.Sprintf("this devbox has %d executions running already; retry once one ends", perDevbox), capRetryAfter)
+}
+
+// devboxOwner is the owner the caps count devboxID's watchers under: its
+// row's OwnerRef, or "" when the row cannot be read (no owner cap then).
+func (h *handlers) devboxOwner(ctx context.Context, devboxID string) string {
+	sandbox, err := h.deps.Service.GetSandbox(ctx, devboxID)
+	if err != nil {
+		return ""
+	}
+	return sandbox.OwnerRef
 }
 
 // giveUp settles a plain execution whose devbox's toolbox failed every read
@@ -220,11 +286,4 @@ func (h *handlers) giveUp(ctx context.Context, devboxID string, ref execRef, pac
 		h.deps.Logger.Warn("runloop execution watcher gave up: the devbox's toolbox failed every read", "devbox_id", devboxID, "execution_id", ref.id(), "for", pace.errorLifetime, "last_error", last)
 	}
 	return true
-}
-
-// caps returns the tracker's per-devbox and node caps.
-func (t *execTracker) caps() (perDevbox, node int) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.perDevboxCap, t.nodeCap
 }
