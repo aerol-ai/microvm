@@ -633,6 +633,9 @@ type k8sAdmissionBindingList struct {
 // quotes the phrase does not count.
 var k8sVAPDenied = regexp.MustCompile(`^(?:Error from server \(Forbidden\): error when creating "STDIN": pods "[^"]*" is forbidden|The pods "[^"]*" is invalid: ): ValidatingAdmissionPolicy '([^']+)' with binding '[^']+' denied request`)
 
+// k8sErrorLines start the line kubectl prints for a failed create.
+var k8sErrorLines = []string{"Error from server", `The pods "`, "The request is invalid", "error: "}
+
 // k8sRuntimeClassDryImage is never pulled: the dry run stops at admission.
 const k8sRuntimeClassDryImage = "alpine:3.20"
 
@@ -822,7 +825,7 @@ func k8sVAPDeniedName(msg string) string {
 		msg = stderr
 	}
 	for line := range strings.Lines(msg) {
-		if !strings.HasPrefix(line, "Error from server") && !strings.HasPrefix(line, `The pods "`) && !strings.HasPrefix(line, "error: ") {
+		if !slices.ContainsFunc(k8sErrorLines, func(p string) bool { return strings.HasPrefix(line, p) }) {
 			continue
 		}
 		if m := k8sVAPDenied.FindStringSubmatch(line); m != nil {

@@ -518,6 +518,10 @@ func TestK8sRuntimeClassDryRun(t *testing.T) {
 			f.runtimeDry = refuseRuntimeDry(errors.New("kubectl create --dry-run=server -o json -f -: Error from server (Forbidden): error when creating \"STDIN\": admission webhook \"w\" denied the request: no\n" +
 				`The pods "x" is invalid: : ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'b' denied request: x`))
 		}, nil, k8sSkip, "not proven: ", true},
+		{"the same from a webhook with reason Invalid", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(errors.New("kubectl create --dry-run=server -o json -f -: The request is invalid: admission webhook \"w\" denied the request: no\n" +
+				`The pods "x" is invalid: : ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'b' denied request: x`))
+		}, nil, k8sSkip, "not proven: ", true},
 		{"a warning that quotes the refusal, then a timeout", func(f *fakeK8s) {
 			f.runtimeDry = refuseRuntimeDry(errors.New("kubectl create --dry-run=server -o json -f -: Warning: ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'b' denied request: x\nError from server (Timeout): timed out"))
 		}, nil, k8sSkip, "not proven: ", true},
