@@ -1,3 +1,4 @@
+aerolvm k8s --help
 aws eks update-kubeconfig --name aerolvm --region us-east-1
 kubectl wait --for=condition=Ready nodes --all --timeout=10m
 kubectl apply -f -
@@ -13,10 +14,8 @@ parameters:
   type: gp3
   encrypted: "true"
 ---- end
-kubectl apply --server-side --force-conflicts -f /tmp/cert-manager.yaml
-kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
 helm upgrade --install karpenter oci://public.ecr.aws/karpenter/karpenter --version 1.15.1 --namespace kube-system --set-string settings.clusterName=aerolvm --set settings.vmMemoryOverheadPercent=0.04 --wait --timeout 10m
-helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7
+helm show crds oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.2
 kubectl apply -f -
 apiVersion: karpenter.k8s.aws/v1
 kind: EC2NodeClass
@@ -72,9 +71,75 @@ metadata:
   name: aerolvm-system
 ---- end
 kubectl label namespace aerolvm-system pod-security.kubernetes.io/enforce=restricted --overwrite
-helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d /tmp
-helm upgrade --install cert-manager-approver-policy /tmp/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/values-approver-policy.yaml --wait --timeout 5m
----- values /tmp/values-approver-policy.yaml
+kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name
+kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}
+kubectl config current-context
+aws secretsmanager get-secret-value --region us-east-1 --secret-id arn:aws:secretsmanager:us-east-1:ACCOUNT:secret:EnrollmentTokenSecret-AbCdEf --query SecretString --output text
+aerolvm k8s install --managed --kube-context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --chart oci://ghcr.io/aerol-ai/charts/aerolvm --chart-version 0.8.2 --api-url https://api.cell-1.example --join-url https://join.cell-1.example:443 --endpoints link-a.cell-1.example:443,link-b.cell-1.example:7443 --enroll-url https://enroll.link.example --cell-name aerolvm --key-store awskms --kms-key-arn arn:aws:kms:us-east-1:ACCOUNT:key/data-ring --aws-region us-east-1 --kms-role-arn arn:aws:iam::ACCOUNT:role/aerolvm-DataRingRole --cert-manager-manifest /tmp/cert-manager.yaml --field-manager aerolvm-stack --work-dir /tmp/aerolvm-install --no-preflight --no-verify -f /tmp/values.yaml -f /tmp/values-raft-log.yaml --gateway-service clusterip --enrollment-token-file -
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm version -o json
+helm show chart oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.2
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get nodes -o json
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get crd aerolclusters.aerolvm.io --ignore-not-found -o name
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerolvm-install.aerolvm-system.aerolvm
+  namespace: kube-system
+  labels: { app.kubernetes.io/managed-by: aerolvm-install }
+data:
+  cluster: "aerolvm"
+  namespace: "aerolvm-system"
+  release: "aerolvm"
+  worker-namespace: "aerolvm-workers"
+---- end
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aerolvm-system
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---- end
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerolvm-install.aerolvm-system.aerolvm
+  namespace: kube-system
+  labels: { app.kubernetes.io/managed-by: aerolvm-install }
+data:
+  cert-manager: "installed"
+  cluster: "aerolvm"
+  namespace: "aerolvm-system"
+  release: "aerolvm"
+  worker-namespace: "aerolvm-workers"
+---- end
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --force-conflicts -f /tmp/aerolvm-install/cert-manager.yaml
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager wait --for=condition=Available deployment --all --timeout=5m
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get deployments -A -l app.kubernetes.io/name=cert-manager-approver-policy -o name
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerolvm-install.aerolvm-system.aerolvm
+  namespace: kube-system
+  labels: { app.kubernetes.io/managed-by: aerolvm-install }
+data:
+  approver-policy: "installed"
+  cert-manager: "installed"
+  cluster: "aerolvm"
+  namespace: "aerolvm-system"
+  release: "aerolvm"
+  worker-namespace: "aerolvm-workers"
+---- end
+helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d /tmp/aerolvm-install
+helm upgrade --install cert-manager-approver-policy /tmp/aerolvm-install/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/aerolvm-install/values-approver-policy.yaml --wait --timeout 5m --kube-context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm
+---- values /tmp/aerolvm-install/values-approver-policy.yaml
 image:
   digest: sha256:b516dba9e41d8e29957fa8f16479fb109741f7d3f418ef6aa2b47221dfdd5ef3
 app:
@@ -84,12 +149,7 @@ app:
     - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-selfsigned
     - issuers.cert-manager.io/aerolvm-system.aerolvm-operator-ca
 ---- end
-kubectl apply -f -
-# The orchestrator's sub-CA, as the operator asks for it: a CA with
-# organization AerolVM, for at most the operator's sub-CA lifetime.
-# Its path length and extended key usage are checked by the operator
-# before it asks (pkg/enrollwire), and approver-policy has no field
-# for them.
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply -f -
 apiVersion: policy.cert-manager.io/v1alpha1
 kind: CertificateRequestPolicy
 metadata: { name: aerolvm-operator-sub-ca }
@@ -122,10 +182,6 @@ roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: aerolvm-operat
 subjects:
   - { kind: ServiceAccount, name: aerolvm-operator, namespace: aerolvm-system }
 ---
-# The gateways' and workers' certificates, which the operator makes
-# in the cell's two namespaces and cert-manager asks for
-# (charts/aerolvm/examples/approver-policy-external-ca.yaml, less a
-# server's names: a remote cell runs none).
 apiVersion: policy.cert-manager.io/v1alpha1
 kind: CertificateRequestPolicy
 metadata: { name: aerolvm-nodes }
@@ -141,10 +197,6 @@ spec:
     issuerRef: { name: aerolvm-data-plane-ca, kind: ClusterIssuer, group: cert-manager.io }
     namespace: { matchNames: [aerolvm-system, aerolvm-workers] }
 ---
-# The operator webhook's CA, from its own self-signed Issuer (not
-# under the cell's root), and the webhook's serving certificate.
-# The chart's issuerRef names no group, and a request copies it,
-# so these select by kind and name alone.
 apiVersion: policy.cert-manager.io/v1alpha1
 kind: CertificateRequestPolicy
 metadata: { name: aerolvm-operator-webhook-ca }
@@ -170,7 +222,6 @@ spec:
     issuerRef: { name: aerolvm-operator-ca, kind: Issuer }
     namespace: { matchNames: [aerolvm-system] }
 ---
-# cert-manager asks for the three above for the Certificates.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: { name: aerolvm-cert-manager-policies }
@@ -187,7 +238,25 @@ roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: aerolvm
 subjects:
   - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
 ---- end
-kubectl apply -f -
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aerolvm-install.aerolvm-system.aerolvm
+  namespace: kube-system
+  labels: { app.kubernetes.io/managed-by: aerolvm-install }
+data:
+  approver-policy: "installed"
+  ca-namespace: "cert-manager"
+  cas: "new"
+  cert-manager: "installed"
+  cluster: "aerolvm"
+  namespace: "aerolvm-system"
+  release: "aerolvm"
+  worker-namespace: "aerolvm-workers"
+---- end
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply -f -
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata: { name: aerolvm-selfsigned }
@@ -225,42 +294,39 @@ kind: ClusterIssuer
 metadata: { name: aerolvm-data-plane-ca }
 spec: { ca: { secretName: aerolvm-data-plane-ca } }
 ---- end
-kubectl -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
-kubectl -n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}
-kubectl -n cert-manager patch certificaterequest aerolvm-root-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmStackInstaller","message":"The EKS stack installer approves this trial CA once","lastTransitionTime":"2026-12-29T00:00:00Z"}}]
-kubectl -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
-kubectl -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
-kubectl -n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}
-kubectl -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmStackInstaller","message":"The EKS stack installer approves this trial CA once","lastTransitionTime":"2026-12-29T00:00:00Z"}}]
-kubectl -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
-kubectl -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca --for=condition=Ready --timeout=5m
-kubectl -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}
-kubectl -n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}
-kubectl -n aerolvm-system create secret generic aerolvm-data-plane-ca-chain --from-file=ca.crt=/tmp/data-plane-chain.pem --dry-run=client -o yaml
-kubectl apply --server-side --field-manager=aerolvm-stack -f -
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager patch certificaterequest aerolvm-root-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":"<when it ran>"}}]
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificaterequests -o jsonpath={range .items[*]}{.metadata.name} {.metadata.annotations.cert-manager\.io/certificate-name} {.status.conditions[?(@.type=="Approved")].status}{.status.conditions[?(@.type=="Denied")].status}{"\n"}{end}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":"<when it ran>"}}]
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca --for=condition=Ready --timeout=5m
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system create secret generic aerolvm-data-plane-ca-chain --from-file=ca.crt=/dev/stdin --dry-run=client -o yaml
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
 apiVersion: v1
 kind: Secret
 metadata:
   name: aerolvm-data-plane-ca-chain
 ---- end
-kubectl -n aerolvm-system create secret generic aerolvm-key-store --from-literal=SB_SECRET_PROVIDER=awskms --from-literal=SB_SECRET_AWS_KMS_KEY_ID=arn:aws:kms:us-east-1:ACCOUNT:key/data-ring --from-literal=AWS_REGION=us-east-1 --dry-run=client -o yaml
-kubectl apply --server-side --field-manager=aerolvm-stack -f -
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system create secret generic aerolvm-key-store --from-literal=SB_SECRET_PROVIDER=awskms --from-literal=SB_SECRET_AWS_KMS_KEY_ID=arn:aws:kms:us-east-1:ACCOUNT:key/data-ring --from-literal=AWS_REGION=us-east-1 --dry-run=client -o yaml
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
 apiVersion: v1
 kind: Secret
 metadata:
   name: aerolvm-key-store
 ---- end
-kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name
-kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}
-aws secretsmanager get-secret-value --region us-east-1 --secret-id arn:aws:secretsmanager:us-east-1:ACCOUNT:secret:EnrollmentTokenSecret-AbCdEf --query SecretString --output text
-kubectl -n aerolvm-system create secret generic aerolvm-enrollment-token --from-file=token=/dev/stdin --dry-run=client -o yaml
-kubectl apply --server-side --field-manager=aerolvm-stack -f -
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system create secret generic aerolvm-enrollment-token --from-file=token=/dev/stdin --dry-run=client -o yaml
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
 apiVersion: v1
 kind: Secret
 metadata:
   name: aerolvm-enrollment-token
 ---- end
-helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.7.7 --namespace aerolvm-system -f /tmp/values.yaml -f /tmp/values-raft-log.yaml -f /tmp/values-managed.yaml --wait --timeout 10m
+helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.2 --namespace aerolvm-system -f /tmp/values.yaml -f /tmp/values-raft-log.yaml -f /tmp/aerolvm-install/values-managed.yaml --wait --timeout 10m --kube-context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm
 ---- values /tmp/values.yaml
 mode: cluster
 worker:
@@ -292,7 +358,8 @@ cluster:
   servers:
     logStorage: { size: 40Gi, storageClassName: aerolvm-gp3 }
 ---- end
----- values /tmp/values-managed.yaml
+---- values /tmp/aerolvm-install/values-managed.yaml
+mode: cluster
 identity:
   enabled: true
 audit:
@@ -301,6 +368,9 @@ audit:
       create: true
       annotations: { eks.amazonaws.com/role-arn: "arn:aws:iam::ACCOUNT:role/aerolvm-DataRingRole" }
 cluster:
+  gateways:
+    service:
+      type: ClusterIP
   externalCA:
     issuerRef: { kind: ClusterIssuer, name: aerolvm-data-plane-ca }
     rolePins:
@@ -319,10 +389,9 @@ cluster:
         provider: awskms
       subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
 ---- end
-kubectl -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name
-helm get values aerolvm --namespace aerolvm-system --all -o json
-kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found
-kubectl apply -f -
+helm get values aerolvm --namespace aerolvm-system --all -o json --kube-context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply -f -
 apiVersion: v1
 kind: Pod
 metadata:
@@ -342,12 +411,12 @@ spec:
     seccompProfile: { type: RuntimeDefault }
   containers:
     - name: wrap
-      image: ghcr.io/aerol-ai/aerolvm:v0.7.7
+      image: ghcr.io/aerol-ai/aerolvm:v0.8.2
       command: [sh, -c, 'sandboxd key wrap --generate && cat /ring/wrapped >/dev/termination-log']
       env:
         - { name: SB_CREDENTIAL_KEY_CUSTODY, value: wrapped }
         - { name: SB_CREDENTIAL_ENCRYPTION_KEY_WRAPPED_PATH, value: /ring/wrapped }
-        - { name: SB_SECRET_PROVIDER, value: awskms }
+        - { name: SB_SECRET_PROVIDER, value: "awskms" }
         - { name: SB_SECRET_AWS_KMS_KEY_ID, value: "arn:aws:kms:us-east-1:ACCOUNT:key/data-ring" }
         - { name: AWS_REGION, value: "us-east-1" }
       securityContext:
@@ -361,22 +430,21 @@ spec:
       terminationMessagePolicy: FallbackToLogsOnError
   volumes: [{ name: ring, emptyDir: { medium: Memory } }]
 ---- end
-kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.phase}
-kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.containerStatuses[0].state.terminated.message}
-kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.containerStatuses[0].state.terminated.message}
-kubectl -n aerolvm-system create secret generic aerolvm-data-ring --from-file=wrapped=/dev/stdin --dry-run=client -o yaml
-kubectl create -f -
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.phase}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.containerStatuses[0].state.terminated.message}
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system create secret generic aerolvm-data-ring --from-file=wrapped=/dev/stdin --dry-run=client -o yaml
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm create -f -
 apiVersion: v1
 kind: Secret
 metadata:
   name: aerolvm-data-ring
 ---- end
-kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found
-kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s
-kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found
 aerolvm k8s verify --help
 aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --no-probes
 ---- respond
 SUCCESS
-AerolVM 0.7.7 is running and linked to Aerol.
+AerolVM 0.8.2 is running and linked to Aerol.
 passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login to test the sandboxes' walls
