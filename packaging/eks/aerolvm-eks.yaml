@@ -2110,11 +2110,6 @@ Resources:
               COSIGN_SHA256=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
               CERT_MANAGER_VERSION=v1.21.3
               CERT_MANAGER_SHA256=c04a51295adda2b1a775146751f973e787190778c7f35180861d9678876e5c74
-              # Managed mode's issuer guard (approver_policy): the chart, and its
-              # image by digest.
-              APPROVER_POLICY_VERSION=v0.29.0
-              APPROVER_POLICY_SHA256=26ed4380e709a6e0ef87bd9a5e4633806f66bc39896977143be17e2e4aa9d766
-              APPROVER_POLICY_IMAGE_DIGEST=sha256:b516dba9e41d8e29957fa8f16479fb109741f7d3f418ef6aa2b47221dfdd5ef3
               # Managed mode's load balancer (lb_controller): the AWS Load
               # Balancer Controller's chart, and its image by digest. Its role's
               # policy (LoadBalancerControllerRole) is this release's.
