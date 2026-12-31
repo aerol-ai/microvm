@@ -32,6 +32,7 @@ func unCell(t *testing.T, marker string) *instFake {
 	f.set("get crd clusterissuers.cert-manager.io --ignore-not-found -o name", "customresourcedefinition.apiextensions.k8s.io/clusterissuers.cert-manager.io")
 	f.set("-n aerolvm-system get aerolclusters.aerolvm.io,aerolnodes.aerolvm.io -o name --ignore-not-found", "aerolnode.aerolvm.io/worker-a")
 	f.set(unAerolClusters, "")
+	f.set(unAPIResources, strings.Join(unKinds, "\n"))
 	f.set(`get node k3s-1 --ignore-not-found -o jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`, "rack-1")
 	f.set(`get node k3s-2 --ignore-not-found -o jsonpath={.metadata.labels.topology\.kubernetes\.io/zone}`, "rack-7")
 	f.set(unNodeCheck, "k3s-1\tclean\nk3s-2\tclean\n")
@@ -444,7 +445,7 @@ func TestK8sUninstallSharedCluster(t *testing.T) {
 		notes  string
 	}{
 		{name: "found namespaces stay", marker: unFound,
-			has:   []string{"-n aerolvm-system delete pods,services,secrets,configmaps", "-l app.kubernetes.io/managed-by=aerolvm-operator", "delete namespace aerolvm-workers"},
+			has:   []string{"-n aerolvm-system delete pods,services,secrets,configmaps", "-l aerolvm.io/cluster=aerolvm", "delete namespace aerolvm-workers"},
 			lacks: []string{"delete namespace aerolvm-system", "delete namespace aerolvm-node-setup"}, notes: "namespace aerolvm-system stays"},
 		{name: "no record: every namespace stays", marker: "",
 			lacks: []string{"delete namespace aerolvm-system", "delete namespace aerolvm-workers"}, notes: "no install record"},

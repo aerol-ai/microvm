@@ -41,6 +41,11 @@ type k8sUninstaller struct {
 	k8sInstaller
 	u     *k8sUninstallOptions
 	notes []string // what stays, and why
+	// certSecrets are the Secrets of this release's Certificates, by
+	// namespace, read before the release goes (cellCertSecrets).
+	certSecrets map[string]map[string]bool
+	// nsKinds are the API's namespaced, listable kinds, read once per run.
+	nsKinds []string
 }
 
 func runK8sUninstall(ctx context.Context, a *app, args []string) int {
@@ -146,6 +151,8 @@ func (un *k8sUninstaller) uninstall(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	un.findImage(ctx)
+	// Before helm takes the Certificates: their Secrets stay behind.
+	un.certSecrets = un.cellCertSecrets(ctx)
 	steps := []struct {
 		what string
 		run  func(context.Context) error
@@ -304,16 +311,23 @@ func (un *k8sUninstaller) removeNamespaces(ctx context.Context) error {
 			continue
 		}
 		// Made by the install, but someone may have put things there since:
-		// another release, another team. Those keep the namespace.
-		others, err := un.othersIn(ctx, n.ns)
+		// another release, another team. Those keep the namespace, and so
+		// does a kind that could not be read: unread is never empty.
+		others, unread, err := un.othersIn(ctx, n.ns)
 		if err != nil {
 			return fmt.Errorf("reading what is in namespace %s: %w", n.ns, err)
 		}
-		if len(others) > 0 {
-			why := "namespace " + n.ns + " stays: the install made it, but it now holds objects that are not this release's (" + k8sNameList(others) + "). Move or delete them, then run uninstall again to delete the namespace"
+		if len(others) > 0 || len(unread) > 0 {
+			why := "namespace " + n.ns + " stays: the install made it, but "
+			switch {
+			case len(others) > 0:
+				why += "it now holds objects that are not this release's (" + k8sNameList(others) + "). Move or delete them, then run uninstall again to delete the namespace"
+			default:
+				why += "these kinds in it could not be read (" + k8sNameList(unread) + "), so it is not known whether someone else's objects are there. Fix that, then run uninstall again to delete the namespace"
+			}
 			un.notes = append(un.notes, why)
 			if u.dryRun {
-				fmt.Fprintf(un.plan, "would keep namespace %s: it holds objects that are not this release's (%s)\n", n.ns, k8sNameList(others))
+				fmt.Fprintf(un.plan, "would keep namespace %s: %s\n", n.ns, strings.TrimPrefix(why, "namespace "+n.ns+" stays: "))
 			}
 			if n.ns != k8sNodeSetupNS {
 				if err := un.removeCellObjects(ctx, n.ns); err != nil {
@@ -332,66 +346,148 @@ func (un *k8sUninstaller) removeNamespaces(ctx context.Context) error {
 	return nil
 }
 
-// k8sNSKinds are what a namespace the install made is read for before it
-// is deleted: what someone else may have put there since.
-const k8sNSKinds = "pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,services,configmaps,secrets,persistentvolumeclaims,serviceaccounts"
+// k8sMirrorKinds are kinds whose objects stand for other objects, and
+// come and go with them: events, a Service's endpoints, a pod's metrics.
+// Their objects are not judged (the objects they stand for are), but a
+// failed read of them still keeps the namespace.
+var k8sMirrorKinds = map[string]bool{"Event": true, "Endpoints": true, "EndpointSlice": true, "PodMetrics": true}
+
+// k8sOperatorLease is the operator's leader-election Lease, which it makes
+// in its own namespace and nothing removes (operator main.go).
+const k8sOperatorLease = "aerolvm-operator.aerolvm.io"
+
+// k8sNSObject is an object of a namespace, as othersIn judges it.
+type k8sNSObject struct {
+	Kind     string `json:"kind"`
+	Type     string `json:"type"`
+	Metadata struct {
+		Name            string            `json:"name"`
+		Labels          map[string]string `json:"labels"`
+		Annotations     map[string]string `json:"annotations"`
+		OwnerReferences []struct {
+			Kind string `json:"kind"`
+			Name string `json:"name"`
+		} `json:"ownerReferences"`
+	} `json:"metadata"`
+	Spec struct {
+		SecretName string `json:"secretName"`
+	} `json:"spec"`
+}
+
+// readNSObjects reads every object in ns of every namespaced kind the API
+// lists (kubectl api-resources): a Role, an Ingress or someone's custom
+// resource keeps a namespace as much as a pod does. unread names each kind
+// that could not be listed (an API that is down, a kind the uninstall may
+// not read) and, if the kinds themselves could not be read, says so: a
+// read that failed is never taken for an empty one. One call for all the
+// kinds; only when it fails, one per kind, to name the ones that failed.
+func (un *k8sUninstaller) readNSObjects(ctx context.Context, ns string) (objs []k8sNSObject, unread []string) {
+	if un.nsKinds == nil {
+		raw, err := un.env.kubectl(ctx, "api-resources", "--verbs=list", "--namespaced", "-o", "name")
+		if err != nil {
+			return nil, []string{"the API's kinds (kubectl api-resources: " + oneLine(err.Error()) + ")"}
+		}
+		un.nsKinds = strings.Fields(string(raw))
+	}
+	kinds := un.nsKinds
+	if len(kinds) == 0 {
+		return nil, []string{"the API's kinds (kubectl api-resources listed none)"}
+	}
+	read := func(kinds ...string) ([]k8sNSObject, error) {
+		raw, err := un.env.kubectl(ctx, "-n", ns, "get", strings.Join(kinds, ","), "-o", "json", "--ignore-not-found")
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(string(raw)) == "" {
+			return nil, nil
+		}
+		var list struct {
+			Items []k8sNSObject `json:"items"`
+		}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return nil, err
+		}
+		return list.Items, nil
+	}
+	if objs, err := read(kinds...); err == nil {
+		return objs, nil
+	}
+	for _, k := range kinds {
+		got, err := read(k)
+		if err != nil {
+			unread = append(unread, k+" ("+oneLine(err.Error())+")")
+			continue
+		}
+		objs = append(objs, got...)
+	}
+	return objs, unread
+}
+
+// oneLine is s on one line, cut short.
+func oneLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 160 {
+		s = s[:160] + "..."
+	}
+	return s
+}
 
 // othersIn lists the objects in ns that are not this release's, as
-// "Kind name". This release's: the chart's (its instance label or helm's
-// release annotation), the operator's, the install's own (its Secrets,
-// the ring pod, the node-setup DaemonSet), helm's release records,
-// cert-manager's Secrets for this release's Certificates, and what
-// Kubernetes puts in every namespace (kube-root-ca.crt, the default
-// ServiceAccount and its token). An object with no such mark is this
-// release's when its owner is.
-func (un *k8sUninstaller) othersIn(ctx context.Context, ns string) ([]string, error) {
+// "Kind name", and the kinds that could not be read. This release's:
+//   - the chart's: its instance label, or helm's release annotations for
+//     this release in its namespace;
+//   - the operator's for this cell: aerolvm.io/cluster is this cluster
+//     (another cell's operator objects are someone else's);
+//   - the install's own: its Secrets and ring pod in the release's
+//     namespace, the operator's leader Lease there, and the node-setup
+//     DaemonSet;
+//   - helm's release records of this release only;
+//   - the Secrets of this release's Certificates (spec.secretName), read
+//     before the release went (cellCertSecrets) and from those still here;
+//   - what Kubernetes puts in every namespace: kube-root-ca.crt, the
+//     default ServiceAccount and its token.
+//
+// An object with none of these marks is this release's when its owner is:
+// an object listed here that is, or the AerolCluster of this cluster.
+func (un *k8sUninstaller) othersIn(ctx context.Context, ns string) (others, unread []string, err error) {
 	u := un.u
-	raw, err := un.env.kubectl(ctx, "-n", ns, "get", k8sNSKinds, "-o", "json", "--ignore-not-found")
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(string(raw)) == "" {
-		return nil, nil
-	}
-	var list struct {
-		Items []struct {
-			Kind     string `json:"kind"`
-			Type     string `json:"type"`
-			Metadata struct {
-				Name            string            `json:"name"`
-				Labels          map[string]string `json:"labels"`
-				Annotations     map[string]string `json:"annotations"`
-				OwnerReferences []struct {
-					Kind string `json:"kind"`
-					Name string `json:"name"`
-				} `json:"ownerReferences"`
-			} `json:"metadata"`
-		} `json:"items"`
-	}
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return nil, err
-	}
+	objs, unread := un.readNSObjects(ctx, ns)
 	installSecrets := []string{k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret}
 	byKey := map[string]int{}
-	for i, it := range list.Items {
+	certSecrets := map[string]bool{}
+	for name := range un.certSecrets[ns] {
+		certSecrets[name] = true
+	}
+	for i, it := range objs {
 		byKey[it.Kind+"/"+it.Metadata.Name] = i
 	}
-	marked := func(i int) bool {
-		it := list.Items[i]
+	releaseMarked := func(it k8sNSObject) bool {
+		l, a := it.Metadata.Labels, it.Metadata.Annotations
+		return l["app.kubernetes.io/instance"] == u.release ||
+			a["meta.helm.sh/release-name"] == u.release && a["meta.helm.sh/release-namespace"] == u.namespace ||
+			l["aerolvm.io/cluster"] == u.cluster
+	}
+	for _, it := range objs {
+		if it.Kind == "Certificate" && it.Spec.SecretName != "" && releaseMarked(it) {
+			certSecrets[it.Spec.SecretName] = true
+		}
+	}
+	marked := func(it k8sNSObject) bool {
 		l, a, name := it.Metadata.Labels, it.Metadata.Annotations, it.Metadata.Name
 		switch {
-		case l["app.kubernetes.io/instance"] == u.release, a["meta.helm.sh/release-name"] == u.release && a["meta.helm.sh/release-namespace"] == u.namespace,
-			l["app.kubernetes.io/managed-by"] == "aerolvm-operator", l["aerolvm.io/cluster"] != "",
-			l["app.kubernetes.io/name"] == "aerolvm-ring-wrap", l["app.kubernetes.io/name"] == "aerolvm-node-setup":
+		case releaseMarked(it):
 			return true
-		case ns == k8sNodeSetupNS && name == "aerolvm-node-setup":
+		case ns == u.namespace && it.Kind == "Pod" && name == k8sRingPodName && l["app.kubernetes.io/name"] == "aerolvm-ring-wrap",
+			ns == u.namespace && it.Kind == "Secret" && slices.Contains(installSecrets, name),
+			ns == u.namespace && it.Kind == "Lease" && name == k8sOperatorLease:
 			return true
-		case it.Kind == "Secret" && ns == u.namespace && slices.Contains(installSecrets, name):
+		case ns == k8sNodeSetupNS && (it.Kind == "DaemonSet" && name == "aerolvm-node-setup" ||
+			it.Kind == "Pod" && l["app.kubernetes.io/name"] == "aerolvm-node-setup"):
 			return true
-		case it.Kind == "Secret" && l["owner"] == "helm" && l["name"] == u.release:
+		case ns == u.namespace && it.Kind == "Secret" && it.Type == "helm.sh/release.v1" && l["owner"] == "helm" && l["name"] == u.release &&
+			strings.HasPrefix(name, "sh.helm.release.v1."+u.release+".v"):
 			return true
-		case it.Kind == "Secret" && strings.HasPrefix(a["cert-manager.io/certificate-name"], u.release+"-"),
-			it.Kind == "Secret" && strings.HasPrefix(a["cert-manager.io/certificate-name"], u.cluster+"-"):
+		case it.Kind == "Secret" && certSecrets[name]:
 			return true
 		case it.Kind == "ConfigMap" && name == "kube-root-ca.crt", it.Kind == "ServiceAccount" && name == "default",
 			it.Kind == "Secret" && it.Type == "kubernetes.io/service-account-token" && a["kubernetes.io/service-account.name"] == "default":
@@ -405,14 +501,15 @@ func (un *k8sUninstaller) othersIn(ctx context.Context, ns string) ([]string, er
 		if v, ok := memo[i]; ok {
 			return v
 		}
-		v := marked(i)
-		for _, o := range list.Items[i].Metadata.OwnerReferences {
+		memo[i] = false // a loop of owners proves nothing
+		v := marked(objs[i])
+		for _, o := range objs[i].Metadata.OwnerReferences {
 			if v || depth > 8 {
 				break
 			}
 			switch j, ok := byKey[o.Kind+"/"+o.Name]; {
-			case o.Kind == "AerolCluster" || o.Kind == "AerolNode":
-				v = true
+			case o.Kind == "AerolCluster":
+				v = o.Name == u.cluster
 			case ok:
 				v = ours(j, depth+1)
 			}
@@ -420,28 +517,80 @@ func (un *k8sUninstaller) othersIn(ctx context.Context, ns string) ([]string, er
 		memo[i] = v
 		return v
 	}
-	var others []string
-	for i, it := range list.Items {
-		if !ours(i, 0) {
+	for i, it := range objs {
+		if !k8sMirrorKinds[it.Kind] && !ours(i, 0) {
 			others = append(others, it.Kind+" "+it.Metadata.Name)
 		}
 	}
 	sort.Strings(others)
-	return others, nil
+	sort.Strings(unread)
+	return others, unread, nil
+}
+
+// cellCertSecrets reads, before the release goes, the Secrets of its
+// Certificates in the cell's namespaces (spec.secretName of each that is
+// this release's or this cell's), by namespace. helm uninstall takes the
+// Certificates, and cert-manager leaves their Secrets: these names are
+// how the namespace check knows them as this release's. With no
+// cert-manager, or a read that fails, there are none, and such a Secret
+// keeps its namespace (never the other way).
+func (un *k8sUninstaller) cellCertSecrets(ctx context.Context) map[string]map[string]bool {
+	u := un.u
+	out := map[string]map[string]bool{}
+	if !k8sHasCRD(ctx, un.env, "certificates.cert-manager.io") {
+		return out
+	}
+	for _, ns := range []string{u.namespace, u.workerNamespace} {
+		raw, err := un.env.kubectl(ctx, "-n", ns, "get", "certificates.cert-manager.io", "-o", "json", "--ignore-not-found")
+		if err != nil || strings.TrimSpace(string(raw)) == "" {
+			continue
+		}
+		var list struct {
+			Items []k8sNSObject `json:"items"`
+		}
+		if json.Unmarshal(raw, &list) != nil {
+			continue
+		}
+		for _, it := range list.Items {
+			l, a := it.Metadata.Labels, it.Metadata.Annotations
+			if it.Spec.SecretName == "" || !(l["app.kubernetes.io/instance"] == u.release ||
+				a["meta.helm.sh/release-name"] == u.release && a["meta.helm.sh/release-namespace"] == u.namespace || l["aerolvm.io/cluster"] == u.cluster) {
+				continue
+			}
+			if out[ns] == nil {
+				out[ns] = map[string]bool{}
+			}
+			out[ns][it.Spec.SecretName] = true
+		}
+	}
+	return out
 }
 
 // removeCellObjects deletes AerolVM's objects in a namespace the install
-// did not make: the chart's that helm keeps, the operator's, and the
-// install's own Secrets. The worker pods stop with their grace period.
+// did not make, or one it keeps: the chart's that helm keeps, this cell's
+// operator objects (aerolvm.io/cluster: never another cell's), the
+// install's own Secrets, and the Secrets of this release's Certificates.
+// The worker pods stop with their grace period.
 func (un *k8sUninstaller) removeCellObjects(ctx context.Context, ns string) error {
 	un.step("deleting AerolVM's objects in namespace %s", ns)
-	for _, sel := range []string{"app.kubernetes.io/instance=" + un.u.release, "app.kubernetes.io/managed-by=aerolvm-operator"} {
+	for _, sel := range []string{"app.kubernetes.io/instance=" + un.u.release, "aerolvm.io/cluster=" + un.u.cluster} {
 		if err := un.write(ctx, "-n", ns, "delete", "pods,services,secrets,configmaps,serviceaccounts,roles,rolebindings,networkpolicies,certificates.cert-manager.io,issuers.cert-manager.io",
 			"-l", sel, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(un.u.timeout)); err != nil {
 			return err
 		}
 	}
-	return un.write(ctx, "-n", ns, "delete", "secret", k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret, "--ignore-not-found")
+	names := []string{k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret}
+	if ns != un.u.namespace {
+		names = nil
+	}
+	for name := range un.certSecrets[ns] {
+		names = append(names, name)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	return un.write(ctx, append(append([]string{"-n", ns, "delete", "secret"}, names...), "--ignore-not-found")...)
 }
 
 // k8sChartClusterKinds are the cluster-wide kinds the chart makes: helm

@@ -2287,9 +2287,10 @@ Secrets come from files or stdin only, never from a flag's value: it
 refuses --enrollment-token and --vault-token. It refuses the lab
 switches (insecureAPI, insecureDataRing, insecureNoRolePins), pkcs11, a
 key store other than the one the cell's ring is wrapped with, and a chart
-older than v0.8.1. Without --label-zone it labels no node: every AerolVM
-pod is pinned to its node's topology.kubernetes.io/zone, and --label-zone
-labels the nodes that have none (--label-zone-nodes picks them). With no
+older than v0.8.1. Without --label-zone it labels no node: the operator
+pins every server, gateway and worker to its node's
+topology.kubernetes.io/zone, and --label-zone labels the nodes that have
+none (--label-zone-nodes picks them). With no
 cluster.workerPools in your values it needs --worker-nodes: nodes kept
 for AerolVM, as a worker pod takes its whole node at a high priority. It
 makes one pool of them, sized by what the tightest offers after its
@@ -2307,9 +2308,10 @@ others' pods only with --adopt-namespace. It refuses cert-manager or
 approver-policy CRDs with no controller it can find. It approves the
 new CAs' first requests once, only those cert-manager made for them,
 and never on a later run: a renewal waits for a person (cmctl approve).
---approve-node-setup runs a privileged DaemonSet that loads br_netfilter
-on each node, now and at boot. The gateways' Service is ClusterIP unless
---gateway-service or your values say otherwise. --dry-run reads the
+--approve-node-setup runs a privileged DaemonSet that loads br_netfilter,
+now and at boot, on the --worker-nodes nodes (on every node when your
+values bring their own worker pools). The gateways' Service is ClusterIP
+unless --gateway-service or your values say otherwise. --dry-run reads the
 cluster and prints every change instead, with each Secret by name only.
 It records what it made in ConfigMap kube-system/aerolvm-install.<namespace>.<release>.
 Exit status: 0 when linked, 3 when the cell has not linked by the end of
