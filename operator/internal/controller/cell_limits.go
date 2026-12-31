@@ -159,27 +159,15 @@ func serverSettingsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 		add(envFleetTicketKey, f.TicketKey)
 		add(envFleetTicketKeyNext, f.TicketKeyNext)
 	}
-	// The backup recipients file (backup_recipients.go), only when the
-	// cell names recipients: a server made before this release lacks the
-	// mount, and is made again once, as for any setting (#2667).
+	// The backup recipients file (backup_recipients.go): a server pod has
+	// it only when made while the cell names recipients, and sandboxd
+	// with it set never backs up plain. So naming keys makes each server
+	// made before again, once, as for any setting, and so does dropping
+	// them. A cell that never names keys keeps its digest (#2667).
 	if backupRecipientsNamed(c) {
 		add(envBackupRecipients, backupRecipientsFile)
 	}
 	return env
-}
-
-// settingNames are the serverSettingEnvNames the roll reads from a pod of
-// c. Every server pod made since #2667 carries the backup recipients
-// file's setting (useBackupRecipients), and a pod made before it does
-// not; it counts only while c names recipients. So a cell that names none
-// keeps its digest whatever its pods carry, and an operator upgrade
-// restarts nothing; a cell that names some makes each server made before
-// it again, once. c may be nil: no recipients.
-func settingNames(c *v1.AerolCluster) []string {
-	if backupRecipientsNamed(c) {
-		return serverSettingEnvNames
-	}
-	return slices.DeleteFunc(slices.Clone(serverSettingEnvNames), func(n string) bool { return n == envBackupRecipients })
 }
 
 // settingValue is a setting as sandboxd reads it: an empty or blank
@@ -219,10 +207,9 @@ func settingsDigest(m map[string]string) string {
 // changedSettings names the settings whose value differs between a pod and
 // the spec, for the restart's event; names only, never a value.
 func changedSettings(pod *corev1.Pod, c *v1.AerolCluster) []string {
-	names := settingNames(c)
-	have, want := podEnv(pod, names), envMap(serverSettingsEnv(c))
+	have, want := podEnv(pod, serverSettingEnvNames), envMap(serverSettingsEnv(c))
 	var out []string
-	for _, name := range names {
+	for _, name := range serverSettingEnvNames {
 		if settingValue(have[name]) != settingValue(want[name]) {
 			out = append(out, name)
 		}
@@ -256,13 +243,9 @@ func wantCellLimits(c *v1.AerolCluster) string {
 	return joinWant(cellLimitsString(envMap(cellLimitsEnv(c))), settingsDigest(envMap(serverSettingsEnv(c))))
 }
 
-// podCellLimits is what a server pod was made with, in the same form, for
-// a cell that names no backup recipients (podCellLimitsFor).
-func podCellLimits(pod *corev1.Pod) string { return podCellLimitsFor(nil, pod) }
-
-// podCellLimitsFor is podCellLimits for a pod of c (settingNames).
-func podCellLimitsFor(c *v1.AerolCluster, pod *corev1.Pod) string {
-	return joinWant(cellLimitsString(podEnv(pod, cellLimitEnvNames)), settingsDigest(podEnv(pod, settingNames(c))))
+// podCellLimits is what a server pod was made with, in the same form.
+func podCellLimits(pod *corev1.Pod) string {
+	return joinWant(cellLimitsString(podEnv(pod, cellLimitEnvNames)), settingsDigest(podEnv(pod, serverSettingEnvNames)))
 }
 
 // podWantAndHave are the want and the have the roll compares for one
@@ -271,14 +254,14 @@ func podCellLimitsFor(c *v1.AerolCluster, pod *corev1.Pod) string {
 // out of both: a change of the caps restarts no such server.
 func podWantAndHave(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod) (want, have string) {
 	if !serverReadsLimitsFile(n, pod) {
-		return wantCellLimits(c), podCellLimitsFor(c, pod)
+		return wantCellLimits(c), podCellLimits(pod)
 	}
 	trialOnly := map[string]string{}
 	if v, ok := envMap(cellLimitsEnv(c))[envClusterTrial]; ok {
 		trialOnly[envClusterTrial] = v
 	}
 	want = joinWant(cellLimitsString(trialOnly), settingsDigest(envMap(serverSettingsEnv(c))))
-	have = joinWant(cellLimitsString(podEnv(pod, []string{envClusterTrial})), settingsDigest(podEnv(pod, settingNames(c))))
+	have = joinWant(cellLimitsString(podEnv(pod, []string{envClusterTrial})), settingsDigest(podEnv(pod, serverSettingEnvNames)))
 	return want, have
 }
 
@@ -367,7 +350,7 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		// Only a control-only cell's servers carry cell limits.
 		return nil
 	}
-	want := wantCellLimits(c)
+	want := joinWant(wantCellLimits(c), accountWant(c, r.TrialsOnly))
 	servers := liveServers(nodes)
 	type drift struct {
 		node       v1.AerolNode
@@ -391,6 +374,8 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 			return err
 		}
 		podWant, have := podWantAndHave(c, &n, &pod)
+		aw, ah := accountWantAndHave(c, r.TrialsOnly, &pod)
+		podWant, have = joinWant(podWant, aw), joinWant(have, ah)
 		if have == podWant {
 			continue
 		}
@@ -509,7 +494,11 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		return err
 	}
 	differ := ""
-	if names := changedSettings(target.pod, c); len(names) > 0 {
+	names := changedSettings(target.pod, c)
+	if _, ah := accountWantAndHave(c, r.TrialsOnly, target.pod); ah == accountDefault {
+		names = append(names, "the servers' account ("+ServerServiceAccount(c.Name)+")")
+	}
+	if len(names) > 0 {
 		differ = " (settings that differ: " + strings.Join(names, ", ") + ")"
 	}
 	msg := fmt.Sprintf("restarting %s: it runs %s and the spec asks for %s%s; its pod is made again from its volume", target.node.Name, limitsWords(target.have), limitsWords(target.want), differ)

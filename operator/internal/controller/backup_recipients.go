@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
+	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
@@ -226,4 +228,68 @@ func describeOrPlain(rs []backupwire.Recipient) string {
 func forgetBackupRecipients(id types.NamespacedName) {
 	backupCustomerKeyMissing.DeleteLabelValues(id.Namespace, id.Name)
 	backupRecipientsRewrites.DeleteLabelValues(id.Namespace, id.Name)
+}
+
+// kmsRecipientPrefix starts a backup recipient that is an AWS KMS key
+// (pkg/backupcrypt KMSPrefix): the servers call kms:Encrypt with it at
+// every backup.
+const kmsRecipientPrefix = "awskms:"
+
+// The roll's part for the servers' account (cell_limits.go): a pod on the
+// namespace's default account reads as accountDefault, any other as
+// accountOwn.
+const (
+	accountOwn     = "account=own"
+	accountDefault = "account=default"
+)
+
+// backupKMSRecipient reports whether c's backup recipients name a KMS key.
+func backupKMSRecipient(c *v1.AerolCluster) bool {
+	if !backupRecipientsNamed(c) {
+		return false
+	}
+	return slices.ContainsFunc(c.Spec.Backup.Recipients, func(r v1.BackupRecipient) bool {
+		return strings.HasPrefix(r.Key, kmsRecipientPrefix)
+	})
+}
+
+// serverAccountForBackup: a control-only cell whose backup recipients name
+// a KMS key runs its servers on their own account, <cluster>-server, as a
+// wrapped ring does (useServerAccount), so the key's kms:Encrypt is given
+// to that account alone, not to the namespace's default account, which
+// any pod there may run as. Never on a shared operator: the trial-cells
+// fence lets its pods run as default or the node account only, so a pod
+// on <cluster>-server would be refused, and its server never made again.
+func serverAccountForBackup(c *v1.AerolCluster, shared bool) bool {
+	return !shared && controlOnly(c) && backupKMSRecipient(c)
+}
+
+// onDefaultAccount: the pod runs as its namespace's default account. A
+// pod whose template names an account (the audit store's node account)
+// runs on the servers' own account already, and keeps it.
+func onDefaultAccount(pod *corev1.Pod) bool {
+	return pod.Spec.ServiceAccountName == "" || pod.Spec.ServiceAccountName == "default"
+}
+
+// accountWant is the roll's want for the servers' account: accountOwn on
+// a cell whose servers take their own account for the backup key, "" on
+// any other, whose want is then as before.
+func accountWant(c *v1.AerolCluster, shared bool) string {
+	if !serverAccountForBackup(c, shared) {
+		return ""
+	}
+	return accountOwn
+}
+
+// accountWantAndHave are accountWant and pod's part: a server made before
+// the cell named a KMS key runs on the default account, and the roll
+// makes it again once, on its own.
+func accountWantAndHave(c *v1.AerolCluster, shared bool, pod *corev1.Pod) (want, have string) {
+	if want = accountWant(c, shared); want == "" {
+		return "", ""
+	}
+	if onDefaultAccount(pod) {
+		return want, accountDefault
+	}
+	return want, accountOwn
 }

@@ -733,7 +733,7 @@ func TestRestorePodOfAWrappedCell(t *testing.T) {
 		c.Spec.Orchestrator = controlOnlyCluster().Spec.Orchestrator
 		return withKeyStore(c, key)
 	}
-	pod, err := restorePod(restoreTemplate(t), cell(testKMSKey), "")
+	pod, err := restorePod(restoreTemplate(t), cell(testKMSKey), "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -749,7 +749,7 @@ func TestRestorePodOfAWrappedCell(t *testing.T) {
 		}
 	}
 
-	pod, err = restorePod(restoreTemplate(t), cell(""), "")
+	pod, err = restorePod(restoreTemplate(t), cell(""), "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

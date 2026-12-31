@@ -685,7 +685,7 @@ func TestSharedCacheSelectsWhatTheOperatorReads(t *testing.T) {
 	for _, p := range pods.Items {
 		podLabels["pod "+p.Name] = p.Labels
 	}
-	restore, err := restorePod(restoreTemplate(t), restoreCluster(), "")
+	restore, err := restorePod(restoreTemplate(t), restoreCluster(), "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
