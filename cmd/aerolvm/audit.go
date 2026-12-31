@@ -109,6 +109,13 @@ func parseRetention(raw string) (time.Duration, error) {
 	return 0, fmt.Errorf("--retention must be days such as 30d or a duration such as 720h, got %q", raw)
 }
 
+// auditVerifyNow is audit verify's clock. The verdict on a retention stub
+// depends on the hour: the cutoff (now minus --retention) picks the
+// anchor's day (auditlog.AnchorDayFor), and a stub after the anchor's
+// record is INCOMPLETE. Tests set it, so a case means the same at every
+// hour of the day.
+var auditVerifyNow = time.Now
+
 func runAuditVerify(ctx context.Context, a *app, args []string) int {
 	const verbName = "audit verify"
 	fs, c := a.newFlagSet(verbName)
@@ -140,7 +147,7 @@ func runAuditVerify(ctx context.Context, a *app, args []string) int {
 	if len(pos) > 0 {
 		return a.usageError(c, verbName, "unexpected argument %q", pos[0])
 	}
-	now := time.Now().UTC()
+	now := auditVerifyNow().UTC()
 	opts := auditVerifyOptions{nodes: nodes, maxLag: maxLag, exportDir: exportDir, fetchConcurrency: fetch}
 	switch {
 	case witnessURL == "":
