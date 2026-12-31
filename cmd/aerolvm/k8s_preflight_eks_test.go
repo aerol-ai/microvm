@@ -18,7 +18,7 @@ import (
 func eksStackApprovalPolicies(t *testing.T) map[string]string {
 	t.Helper()
 	var doc strings.Builder
-	doc.WriteString(k8sApprovalPolicies("aerolvm-system", "aerolvm-workers", k8sIssuerRef{"ClusterIssuer", "aerolvm-root"}, k8sIssuerRef{"ClusterIssuer", "aerolvm-data-plane-ca"}))
+	doc.WriteString(k8sApprovalPolicies("aerolvm-system", "aerolvm-workers", k8sIssuerRef{"ClusterIssuer", "aerolvm-root"}, k8sIssuerRef{"ClusterIssuer", "aerolvm-data-plane-ca"}, "cert-manager", "cert-manager"))
 	lists := map[string][]any{}
 	dec := yaml.NewDecoder(strings.NewReader(doc.String()))
 	for {

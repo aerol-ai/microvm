@@ -94,11 +94,24 @@ func k8sEdgeService(pods []k8sPod, o k8sVerifyOptions) string {
 	if k8sIsCluster(pods) {
 		return o.cluster + "-gateway"
 	}
-	name := o.release
-	if len(name) > 50 {
-		name = name[:50]
+	return k8sChartName(o.release) + "-edge"
+}
+
+// k8sChartName is the chart's aerolvm.name for a release
+// (charts/aerolvm/templates/_helpers.tpl): its first 50 characters, less
+// a trailing "-". The chart's own object names start with it.
+func k8sChartName(release string) string {
+	if len(release) > 50 {
+		release = release[:50]
 	}
-	return strings.TrimSuffix(name, "-") + "-edge"
+	return strings.TrimSuffix(release, "-")
+}
+
+// k8sNodeServiceAccount is the account the chart makes for the nodes, in
+// the release's namespace and the worker namespace, when
+// audit.credentials.serviceAccount.create is set (aerolvm.nodeServiceAccount).
+func k8sNodeServiceAccount(release string) string {
+	return k8sChartName(release) + "-node"
 }
 
 // k8sIsCluster reports a cluster-mode install: its pods carry the
