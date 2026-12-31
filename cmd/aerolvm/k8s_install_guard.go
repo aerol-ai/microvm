@@ -107,12 +107,10 @@ func k8sReadPods(ctx context.Context, env k8sEnv, ns string) ([]k8sNodePod, erro
 				} `json:"ownerReferences"`
 			} `json:"metadata"`
 			Spec struct {
-				NodeName   string `json:"nodeName"`
-				Containers []struct {
-					Resources struct {
-						Requests map[string]string `json:"requests"`
-					} `json:"resources"`
-				} `json:"containers"`
+				NodeName       string            `json:"nodeName"`
+				Containers     []k8sReqContainer `json:"containers"`
+				InitContainers []k8sReqContainer `json:"initContainers"`
+				Overhead       map[string]string `json:"overhead"`
 			} `json:"spec"`
 			Status struct {
 				Phase string `json:"phase"`
@@ -128,18 +126,61 @@ func k8sReadPods(ctx context.Context, env k8sEnv, ns string) ([]k8sNodePod, erro
 		for _, o := range it.Metadata.OwnerReferences {
 			p.ownerKinds = append(p.ownerKinds, o.Kind)
 		}
-		for _, c := range it.Spec.Containers {
-			if q, ok := c.Resources.Requests["cpu"]; ok {
-				p.cpuMilli += k8sQuantityMilli(q)
-			}
-			if q, ok := c.Resources.Requests["memory"]; ok {
-				m, _ := k8sQuantityMiB(q)
-				p.memMiB += m
-			}
-		}
+		p.cpuMilli, p.memMiB = k8sPodRequests(it.Spec.Containers, it.Spec.InitContainers, it.Spec.Overhead)
 		pods = append(pods, p)
 	}
 	return pods, nil
+}
+
+// k8sReqContainer is a container's requests, and an init container's
+// restartPolicy (Always: a sidecar).
+type k8sReqContainer struct {
+	RestartPolicy string `json:"restartPolicy"`
+	Resources     struct {
+		Requests map[string]string `json:"requests"`
+	} `json:"resources"`
+}
+
+func (c k8sReqContainer) requests() (milli, mib int64) {
+	if q, ok := c.Resources.Requests["cpu"]; ok {
+		milli = k8sQuantityMilli(q)
+	}
+	if q, ok := c.Resources.Requests["memory"]; ok {
+		mib, _ = k8sQuantityMiB(q)
+	}
+	return milli, mib
+}
+
+// k8sPodRequests is what the scheduler holds for a pod on its node, per
+// resource: the larger of its containers' sum (with its sidecars) and
+// each init container's own request (with the sidecars started before
+// it), plus the pod's overhead (its RuntimeClass's). Counting the
+// containers alone would miss an init container that asks for more.
+func k8sPodRequests(containers, inits []k8sReqContainer, overhead map[string]string) (milli, mib int64) {
+	var sideM, sideB, initM, initB int64
+	for _, c := range inits {
+		m, b := c.requests()
+		if c.RestartPolicy == "Always" {
+			sideM, sideB = sideM+m, sideB+b
+			initM, initB = max(initM, sideM), max(initB, sideB)
+			continue
+		}
+		initM, initB = max(initM, sideM+m), max(initB, sideB+b)
+	}
+	var appM, appB int64
+	for _, c := range containers {
+		m, b := c.requests()
+		appM, appB = appM+m, appB+b
+	}
+	milli, mib = max(initM, appM+sideM), max(initB, appB+sideB)
+	if q, ok := overhead["cpu"]; ok {
+		milli += k8sQuantityMilli(q)
+	}
+	if q, ok := overhead["memory"]; ok {
+		m, _ := k8sQuantityMiB(q)
+		mib += m
+	}
+	return milli, mib
 }
 
 // k8sQuantityMilli is a CPU quantity in millicores: "250m", "2", "0.5".

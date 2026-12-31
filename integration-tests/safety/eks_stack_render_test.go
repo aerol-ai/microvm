@@ -63,8 +63,6 @@ esac
 case " $* " in
   *" create -f - "*) [ -z "${STUB_RING_CREATE_FAIL:-}" ] || [[ "$body" != *"name: aerolvm-data-ring"* ]] || { echo 'Error from server (AlreadyExists): secrets "aerolvm-data-ring" already exists' >&2; exit 1; } ;;
   *" create secret generic "*) printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n' "$name" ;;
-  # The gateways' Service type: $STUB_GATEWAY_TYPE (none: not there yet).
-  *" get service aerolvm-gateway "*) printf '%s' "${STUB_GATEWAY_TYPE-}" ;;
   # The worker namespace, as helm makes it.
   *" get namespace aerolvm-workers "*) [ ! -f "$WORK/helm-installed" ] || printf 'aerolvm-workers\taerolvm\taerolvm-system' ;;
   *" -n aerolvm-workers get pods "*) echo '{"items":[]}' ;;

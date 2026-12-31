@@ -1223,7 +1223,20 @@ func TestReadDataRing(t *testing.T) {
 		}, want: "the operator sets it for dataRing.vaultCASecret; set one or the other"},
 		{name: "vault CA Secret with no ca.crt", cluster: vaultCA, edit: vaultCASecrets(nil), want: `vault-ca's "ca.crt" holds no PEM certificate`},
 		{name: "vault CA that is not PEM", cluster: vaultCA, edit: vaultCASecrets([]byte("not a certificate")), want: "holds no PEM certificate"},
-		{name: "vault CA that is a key", cluster: vaultCA, edit: vaultCASecrets(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1}})), want: "holds no PEM certificate"},
+		{name: "vault CA that is a key", cluster: vaultCA, edit: vaultCASecrets(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1}})), want: `"ca.crt" holds a PRIVATE KEY, not only certificates`},
+		// A key beside the certificate is refused too: it would reach
+		// every node with the CA.
+		{name: "vault CA with a key after it", cluster: vaultCA, edit: vaultCASecrets(append(append([]byte{}, ca...), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: []byte{1}})...)),
+			want: `holds a EC PRIVATE KEY, not only certificates`},
+		{name: "vault CA with a broken certificate", cluster: vaultCA, edit: vaultCASecrets(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1}})),
+			want: "holds a certificate that does not parse"},
+		// Text around the certificate does not reach the nodes: they get
+		// the certificate alone.
+		{name: "vault CA with text around it", cluster: vaultCA, edit: vaultCASecrets(append(append([]byte("Bank Vault CA, 2026\n"), ca...), []byte("end\n")...)), check: func(t *testing.T, src dataRingSource) {
+			if !bytes.Equal(src.ring[nodeVaultCAKey], ca) {
+				t.Fatalf("the nodes get %q, want the certificate alone", src.ring[nodeVaultCAKey])
+			}
+		}},
 		{name: "vault CA Secret missing", cluster: vaultCA, edit: func(s []*corev1.Secret) []*corev1.Secret { return vaultCASecrets(ca)(s)[:3] }, want: `"vault-ca" not found`},
 		{name: "vault settings may name a CA file of their own", cluster: vault, edit: func(s []*corev1.Secret) []*corev1.Secret {
 			s = vaultSecrets(s)

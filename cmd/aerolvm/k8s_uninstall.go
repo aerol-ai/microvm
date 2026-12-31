@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -302,12 +303,131 @@ func (un *k8sUninstaller) removeNamespaces(ctx context.Context) error {
 			}
 			continue
 		}
+		// Made by the install, but someone may have put things there since:
+		// another release, another team. Those keep the namespace.
+		others, err := un.othersIn(ctx, n.ns)
+		if err != nil {
+			return fmt.Errorf("reading what is in namespace %s: %w", n.ns, err)
+		}
+		if len(others) > 0 {
+			why := "namespace " + n.ns + " stays: the install made it, but it now holds objects that are not this release's (" + k8sNameList(others) + "). Move or delete them, then run uninstall again to delete the namespace"
+			un.notes = append(un.notes, why)
+			if u.dryRun {
+				fmt.Fprintf(un.plan, "would keep namespace %s: it holds objects that are not this release's (%s)\n", n.ns, k8sNameList(others))
+			}
+			if n.ns != k8sNodeSetupNS {
+				if err := un.removeCellObjects(ctx, n.ns); err != nil {
+					return err
+				}
+			} else if err := un.write(ctx, "-n", n.ns, "delete", "daemonset", "aerolvm-node-setup", "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(u.timeout)); err != nil {
+				return err
+			}
+			continue
+		}
 		un.step("deleting namespace %s", n.ns)
 		if err := un.write(ctx, "delete", "namespace", n.ns, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(u.timeout)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// k8sNSKinds are what a namespace the install made is read for before it
+// is deleted: what someone else may have put there since.
+const k8sNSKinds = "pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs,services,configmaps,secrets,persistentvolumeclaims,serviceaccounts"
+
+// othersIn lists the objects in ns that are not this release's, as
+// "Kind name". This release's: the chart's (its instance label or helm's
+// release annotation), the operator's, the install's own (its Secrets,
+// the ring pod, the node-setup DaemonSet), helm's release records,
+// cert-manager's Secrets for this release's Certificates, and what
+// Kubernetes puts in every namespace (kube-root-ca.crt, the default
+// ServiceAccount and its token). An object with no such mark is this
+// release's when its owner is.
+func (un *k8sUninstaller) othersIn(ctx context.Context, ns string) ([]string, error) {
+	u := un.u
+	raw, err := un.env.kubectl(ctx, "-n", ns, "get", k8sNSKinds, "-o", "json", "--ignore-not-found")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return nil, nil
+	}
+	var list struct {
+		Items []struct {
+			Kind     string `json:"kind"`
+			Type     string `json:"type"`
+			Metadata struct {
+				Name            string            `json:"name"`
+				Labels          map[string]string `json:"labels"`
+				Annotations     map[string]string `json:"annotations"`
+				OwnerReferences []struct {
+					Kind string `json:"kind"`
+					Name string `json:"name"`
+				} `json:"ownerReferences"`
+			} `json:"metadata"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, err
+	}
+	installSecrets := []string{k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret}
+	byKey := map[string]int{}
+	for i, it := range list.Items {
+		byKey[it.Kind+"/"+it.Metadata.Name] = i
+	}
+	marked := func(i int) bool {
+		it := list.Items[i]
+		l, a, name := it.Metadata.Labels, it.Metadata.Annotations, it.Metadata.Name
+		switch {
+		case l["app.kubernetes.io/instance"] == u.release, a["meta.helm.sh/release-name"] == u.release && a["meta.helm.sh/release-namespace"] == u.namespace,
+			l["app.kubernetes.io/managed-by"] == "aerolvm-operator", l["aerolvm.io/cluster"] != "",
+			l["app.kubernetes.io/name"] == "aerolvm-ring-wrap", l["app.kubernetes.io/name"] == "aerolvm-node-setup":
+			return true
+		case ns == k8sNodeSetupNS && name == "aerolvm-node-setup":
+			return true
+		case it.Kind == "Secret" && ns == u.namespace && slices.Contains(installSecrets, name):
+			return true
+		case it.Kind == "Secret" && l["owner"] == "helm" && l["name"] == u.release:
+			return true
+		case it.Kind == "Secret" && strings.HasPrefix(a["cert-manager.io/certificate-name"], u.release+"-"),
+			it.Kind == "Secret" && strings.HasPrefix(a["cert-manager.io/certificate-name"], u.cluster+"-"):
+			return true
+		case it.Kind == "ConfigMap" && name == "kube-root-ca.crt", it.Kind == "ServiceAccount" && name == "default",
+			it.Kind == "Secret" && it.Type == "kubernetes.io/service-account-token" && a["kubernetes.io/service-account.name"] == "default":
+			return true
+		}
+		return false
+	}
+	memo := map[int]bool{}
+	var ours func(i, depth int) bool
+	ours = func(i, depth int) bool {
+		if v, ok := memo[i]; ok {
+			return v
+		}
+		v := marked(i)
+		for _, o := range list.Items[i].Metadata.OwnerReferences {
+			if v || depth > 8 {
+				break
+			}
+			switch j, ok := byKey[o.Kind+"/"+o.Name]; {
+			case o.Kind == "AerolCluster" || o.Kind == "AerolNode":
+				v = true
+			case ok:
+				v = ours(j, depth+1)
+			}
+		}
+		memo[i] = v
+		return v
+	}
+	var others []string
+	for i, it := range list.Items {
+		if !ours(i, 0) {
+			others = append(others, it.Kind+" "+it.Metadata.Name)
+		}
+	}
+	sort.Strings(others)
+	return others, nil
 }
 
 // removeCellObjects deletes AerolVM's objects in a namespace the install

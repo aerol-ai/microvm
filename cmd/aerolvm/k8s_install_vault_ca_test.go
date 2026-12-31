@@ -10,34 +10,42 @@ import (
 // A Vault behind a private CA: --vault-ca-file puts the CA in its own
 // Secret, the values name it (dataRing.vaultCASecret), and the ring pod
 // trusts it; the dry run says so without the CA's bytes. A chart whose
-// operator cannot give the pods the CA is refused before anything is
-// written.
+// values have no dataRing.vaultCASecret (its operator cannot give the
+// pods the CA) is refused before anything is written; the chart's
+// values decide, not its appVersion, so a chart from main (v0.8.1 until
+// the bump) and a release candidate are taken.
 func TestK8sInstallVaultCA(t *testing.T) {
 	instPinStubs(t)
 	ca := pfB64Raw(pfCA("Bank Vault CA", nil, false).cert)
+	const hasValue = "cluster:\n  orchestrator:\n    remote:\n      dataRing:\n        vaultCASecret: \"\"\n"
 	for _, tc := range []struct {
-		name  string
-		app   string
-		dry   bool
-		want  string
-		has   []string
-		lacks []string
+		name   string
+		app    string
+		values string
+		dry    bool
+		want   string
+		has    []string
+		lacks  []string
 	}{
-		{name: "installed", app: "v0.8.2", has: []string{
+		{name: "installed, with a chart from main", app: "v0.8.1", values: hasValue, has: []string{
 			"create secret generic aerolvm-vault-ca --from-file=ca.crt=/dev/stdin",
 			"vaultTokenSecret: aerolvm-vault-token\n        vaultCASecret: aerolvm-vault-ca\n",
 			"- { name: SB_SECRET_VAULT_CACERT, value: /vault-ca/ca.crt }",
 			"{ name: vault-ca, mountPath: /vault-ca, readOnly: true }",
 			"{ name: vault-ca, secret: { secretName: aerolvm-vault-ca } }"}},
-		{name: "the dry run", app: "v0.8.2", dry: true, has: []string{
+		{name: "the dry run, with a release candidate", app: "v0.8.2-rc.1", values: hasValue, dry: true, has: []string{
 			"would write Secret aerolvm-system/aerolvm-vault-ca, key ca.crt (",
 			"vaultCASecret: aerolvm-vault-ca",
 			"SB_SECRET_VAULT_CACERT"}, lacks: []string{"BEGIN CERTIFICATE"}},
-		{name: "a chart before the operator takes it", app: "v0.8.1", want: "--vault-ca-file needs v0.8.2 or later", lacks: []string{"apply", "aerolvm-vault-ca"}},
+		{name: "a chart before the operator takes it", app: "v0.8.1",
+			want: "has no cluster.orchestrator.remote.dataRing.vaultCASecret", lacks: []string{"apply", "aerolvm-vault-ca"}},
+		{name: "a newer chart without the value", app: "v0.9.0",
+			want: "has no cluster.orchestrator.remote.dataRing.vaultCASecret", lacks: []string{"apply", "aerolvm-vault-ca"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := instK3s(t)
 			f.helmOut["show chart"] = "apiVersion: v2\nname: aerolvm\nversion: 0.8.2\nappVersion: " + tc.app + "\n"
+			f.helmOut["show values"] += tc.values
 			o := instOptions(f)
 			o.vaultCA, o.dryRun = ca, tc.dry
 			plan, notes, err := instRun(t, f, o)
@@ -58,7 +66,7 @@ func TestK8sInstallVaultCA(t *testing.T) {
 					t.Errorf("has %q", w)
 				}
 			}
-			if tc.name == "installed" && string(f.secrets[k8sVaultCASecret]) != string(ca) {
+			if tc.want == "" && !tc.dry && string(f.secrets[k8sVaultCASecret]) != string(ca) {
 				t.Errorf("Secret %s holds %q", k8sVaultCASecret, f.secrets[k8sVaultCASecret])
 			}
 		})
@@ -85,6 +93,9 @@ func TestK8sReadVaultCA(t *testing.T) {
 		name, file, want string
 	}{
 		{"a CA", write("ca.pem", string(ca)), ""},
+		// Text around the certificate is not kept: the Secret gets the
+		// certificate alone.
+		{"a CA with text around it", write("notes.pem", "Bank Vault CA, from the PKI team\n"+string(ca)+"-----END OF FILE\n"), ""},
 		{"none", filepath.Join(dir, "none"), "no such file"},
 		{"not PEM", write("text", "hello\n"), "no PEM certificate"},
 		{"a key in it", write("key.pem", string(ca)+"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"), "holds a PRIVATE KEY"},

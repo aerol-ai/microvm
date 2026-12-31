@@ -36,12 +36,6 @@ import (
 // CLI's: a newer CLI installs this chart and its images.
 const k8sInstallMinApp = "v0.8.1"
 
-// k8sVaultCAMinApp is the oldest release whose operator gives the cell's
-// pods dataRing.vaultCASecret (--vault-ca-file). An older chart would
-// leave the value out, and every pod would fail on the Vault server's
-// certificate.
-const k8sVaultCAMinApp = "v0.8.2"
-
 // The Secrets and objects the install makes, by name.
 const (
 	k8sTokenSecret      = "aerolvm-enrollment-token"
@@ -384,6 +378,10 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 	if err := k8sRefuseLabValues(cust); err != nil {
 		return err
 	}
+	// The record first: the worker size an earlier run chose is kept.
+	if i.mark, err = k8sReadMarker(ctx, i.env, o.namespace, o.release); err != nil {
+		return fmt.Errorf("reading ConfigMap %s/%s: %w", k8sMarkerNS, k8sMarkerName(o.namespace, o.release), err)
+	}
 	if err := i.planPool(ctx, cust, nodes); err != nil {
 		return err
 	}
@@ -394,9 +392,6 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 	}
 	if o.cluster == "" {
 		o.cluster = "aerolvm"
-	}
-	if i.mark, err = k8sReadMarker(ctx, i.env, o.namespace, o.release); err != nil {
-		return fmt.Errorf("reading ConfigMap %s/%s: %w", k8sMarkerNS, k8sMarkerName(o.namespace, o.release), err)
 	}
 	if was := i.mark.data["cell-name"]; was != "" && o.ca == "new" && was != o.cellName {
 		return fmt.Errorf("the cell's CAs were made for cell name %s: keep --cell-name %s (their names cannot change)", was, was)
@@ -411,6 +406,9 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 	// The release's image, recorded so uninstall's node check can run it
 	// even after the release is gone.
 	if _, err := i.chartImage(ctx); err != nil {
+		return err
+	}
+	if err := i.checkVaultCAValue(ctx); err != nil {
 		return err
 	}
 	// Linked: the token is spent and the operator never trades again,
@@ -485,11 +483,6 @@ func (i *k8sInstaller) checkChart(ctx context.Context) error {
 	}
 	if c < 0 {
 		return fmt.Errorf("the chart %s is release %s; a managed cell needs %s or later, whose chart has the values this install sets. Leave out --chart-version for the newest", o.chart, app, k8sInstallMinApp)
-	}
-	if len(o.vaultCA) > 0 {
-		if c, _ := release.CompareVersions(app, k8sVaultCAMinApp); c < 0 {
-			return fmt.Errorf("the chart %s is release %s; --vault-ca-file needs %s or later, whose operator gives the cell's pods the CA. Leave out --chart-version for the newest", o.chart, app, k8sVaultCAMinApp)
-		}
 	}
 	if o.chartVersion == "" && meta.Version != "" && !strings.HasPrefix(o.chart, ".") && !strings.HasPrefix(o.chart, "/") {
 		o.chartVersion = meta.Version
@@ -590,7 +583,54 @@ func (i *k8sInstaller) planPool(ctx context.Context, cust map[string]any, nodes 
 			memO = of
 		}
 	}
-	cpu := o.workerCPU
+	// The size the first run chose is kept: worked out again, it would
+	// follow the other pods' requests (a rollout, an autoscaler), and a
+	// new size makes the operator restart every worker. Only
+	// --worker-cpu and --worker-memory change it.
+	keptCPU, _ := strconv.ParseInt(i.mark.data["worker-cpu"], 10, 64)
+	keptMiB, _ := strconv.ParseInt(i.mark.data["worker-memory-mib"], 10, 64)
+	keptGiB, _ := strconv.ParseInt(i.mark.data["worker-memory-gib"], 10, 64)
+	kept := o.workerCPU == 0 && o.workerMemMiB == 0 && keptCPU > 0 && keptMiB > 0 && keptGiB > 0
+	var cpu, podMiB, gib int64
+	if kept {
+		cpu, podMiB, gib = keptCPU, keptMiB, keptGiB
+		if k8sWorkerMilli(cpu) > cpuO.milli || podMiB > memO.mib {
+			i.step("warning: the worker size kept from the first install (%d CPU(s), %d MiB) is more than the nodes offer now: node %s %dm CPU (%s), node %s %d MiB (%s). The workers keep running; a new one may wait for room. --worker-cpu and --worker-memory choose a new size, and the workers then restart",
+				cpu, podMiB, cpuO.node.name, max(cpuO.milli, 0), cpuO.why, memO.node.name, max(memO.mib, 0), memO.why)
+		}
+	} else {
+		if cpu, podMiB, gib, err = i.workerSize(cpuO, memO); err != nil {
+			return err
+		}
+	}
+	i.mark.data["worker-cpu"] = strconv.FormatInt(cpu, 10)
+	i.mark.data["worker-memory-mib"] = strconv.FormatInt(podMiB, 10)
+	i.mark.data["worker-memory-gib"] = strconv.FormatInt(gib, 10)
+	alloc := podMiB + k8sAddOnMiB
+	i.pool = &k8sPool{name: "general", selector: o.workerNodes, provisioner: "none", cpu: cpu, gib: gib, allocMiB: alloc, tolerations: k8sPoolTolerations(picked, o.workerNodes)}
+	i.poolSize = int64(len(picked))
+	how := ""
+	if kept {
+		how = " (kept from the first install)"
+	}
+	for _, of := range offers {
+		line := fmt.Sprintf("worker size on node %s: %d CPU(s) (the pod asks for %dm) and %d MiB%s; the node offers %dm CPU and %d MiB (%s)",
+			of.node.name, cpu, k8sWorkerMilli(cpu), podMiB, how, max(of.milli, 0), max(of.mib, 0), of.why)
+		if o.dryRun {
+			fmt.Fprintln(i.plan, line)
+		} else {
+			i.step("%s", line)
+		}
+	}
+	return nil
+}
+
+// workerSize works out the worker's size from the tightest nodes (cpuO
+// for CPU, memO for memory), or checks --worker-cpu and --worker-memory
+// against them: machine.cpu, the pod's memory and machine.memoryGiB.
+func (i *k8sInstaller) workerSize(cpuO, memO k8sOffer) (cpu, podMiB, gib int64, err error) {
+	o := i.o
+	cpu = o.workerCPU
 	if cpu == 0 {
 		for c := cpuO.node.cpu; c >= 1; c-- {
 			if k8sWorkerMilli(c) > 0 && k8sWorkerMilli(c) <= cpuO.milli {
@@ -599,45 +639,34 @@ func (i *k8sInstaller) planPool(ctx context.Context, cust map[string]any, nodes 
 			}
 		}
 	} else if k8sWorkerMilli(cpu) > cpuO.milli {
-		return fmt.Errorf("--worker-cpu %d: the worker pod would ask for %dm CPU, and node %s offers %dm (%s)", cpu, k8sWorkerMilli(cpu), cpuO.node.name, max(cpuO.milli, 0), cpuO.why)
+		return 0, 0, 0, fmt.Errorf("--worker-cpu %d: the worker pod would ask for %dm CPU, and node %s offers %dm (%s)", cpu, k8sWorkerMilli(cpu), cpuO.node.name, max(cpuO.milli, 0), cpuO.why)
 	}
-	podMiB, whole := o.workerMemMiB, o.workerMemMiB == 0 && !o.allowSharedNodes
+	podMiB = o.workerMemMiB
+	whole := o.workerMemMiB == 0 && !o.allowSharedNodes
 	switch {
 	case podMiB == 0 && whole:
 		podMiB = min(memO.mib, memO.node.allocMiB-k8sAddOnMiB)
 	case podMiB == 0:
 		podMiB = memO.mib
 	case podMiB > memO.mib:
-		return fmt.Errorf("--worker-memory %d MiB: node %s offers %d MiB (%s)", podMiB, memO.node.name, max(memO.mib, 0), memO.why)
+		return 0, 0, 0, fmt.Errorf("--worker-memory %d MiB: node %s offers %d MiB (%s)", podMiB, memO.node.name, max(memO.mib, 0), memO.why)
 	}
 	if cpu < max(o.workerMinCPU, 1) || podMiB < max(o.workerMinMemMiB, 1) {
 		fix := "Give bigger nodes, or your own cluster.workerPools in a values file"
 		if o.allowSharedNodes {
 			fix = "Free room on the nodes, lower --worker-headroom, or keep nodes for AerolVM"
 		}
-		return fmt.Errorf("the worker nodes are too small: a worker would get %d CPU(s) and %d MiB, under the least of %d CPU(s) and %d MiB (--worker-min-cpu, --worker-min-memory). Node %s offers %dm CPU (%s); node %s offers %d MiB (%s). %s",
+		return 0, 0, 0, fmt.Errorf("the worker nodes are too small: a worker would get %d CPU(s) and %d MiB, under the least of %d CPU(s) and %d MiB (--worker-min-cpu, --worker-min-memory). Node %s offers %dm CPU (%s); node %s offers %d MiB (%s). %s",
 			cpu, max(podMiB, 0), max(o.workerMinCPU, 1), max(o.workerMinMemMiB, 1), cpuO.node.name, max(cpuO.milli, 0), cpuO.why, memO.node.name, max(memO.mib, 0), memO.why, fix)
 	}
 	// machine.memoryGiB bounds allocatableMemoryMiB (the operator refuses
 	// more). A worker that takes the whole node gives the node's own; a
 	// smaller one gives its own size, which pod mode takes as its quota.
-	alloc := podMiB + k8sAddOnMiB
-	gib := (memO.node.memMiB + 1023) / 1024
+	gib = (memO.node.memMiB + 1023) / 1024
 	if !whole {
-		gib = (alloc + 1023) / 1024
+		gib = (podMiB + k8sAddOnMiB + 1023) / 1024
 	}
-	i.pool = &k8sPool{name: "general", selector: o.workerNodes, provisioner: "none", cpu: cpu, gib: gib, allocMiB: alloc, tolerations: k8sPoolTolerations(picked, o.workerNodes)}
-	i.poolSize = int64(len(picked))
-	for _, of := range offers {
-		line := fmt.Sprintf("worker size on node %s: %d CPU(s) (the pod asks for %dm) and %d MiB; the node offers %dm CPU and %d MiB (%s)",
-			of.node.name, cpu, k8sWorkerMilli(cpu), podMiB, max(of.milli, 0), max(of.mib, 0), of.why)
-		if o.dryRun {
-			fmt.Fprintln(i.plan, line)
-		} else {
-			i.step("%s", line)
-		}
-	}
-	return nil
+	return cpu, podMiB, gib, nil
 }
 
 // k8sOffer is what one node offers a worker pod, and why.
@@ -874,6 +903,27 @@ func (i *k8sInstaller) chartValues(ctx context.Context) (map[string]any, error) 
 	}
 	i.chartVals = v
 	return v, nil
+}
+
+// checkVaultCAValue refuses --vault-ca-file with a chart whose values
+// have no cluster.orchestrator.remote.dataRing.vaultCASecret: its
+// operator would leave the CA out, and every gateway and worker would
+// fail on the Vault server's certificate. It asks the chart what it
+// has, not its version: a chart from main, or a release candidate, has
+// the value before its appVersion says a newer release.
+func (i *k8sInstaller) checkVaultCAValue(ctx context.Context) error {
+	if len(i.o.vaultCA) == 0 {
+		return nil
+	}
+	v, err := i.chartValues(ctx)
+	if err != nil {
+		return fmt.Errorf("reading the chart's values: %w", err)
+	}
+	ring, _ := k8sDig(v, "cluster", "orchestrator", "remote", "dataRing").(map[string]any)
+	if _, ok := ring["vaultCASecret"]; !ok {
+		return fmt.Errorf("the chart %s (release %s) has no cluster.orchestrator.remote.dataRing.vaultCASecret, so its operator cannot give the cell's pods the CA --vault-ca-file names: use a chart that has it (after v0.8.1)", i.o.chart, i.chartApp)
+	}
+	return nil
 }
 
 // cellControlUse is what the cell's own gateways and operator ask for, by

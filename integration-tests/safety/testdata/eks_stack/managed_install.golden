@@ -74,7 +74,6 @@ kubectl label namespace aerolvm-system pod-security.kubernetes.io/enforce=restri
 kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name
 kubectl -n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}
 kubectl config current-context
-kubectl -n aerolvm-system get service aerolvm-gateway --ignore-not-found -o jsonpath={.spec.type}
 aws secretsmanager get-secret-value --region us-east-1 --secret-id arn:aws:secretsmanager:us-east-1:ACCOUNT:secret:EnrollmentTokenSecret-AbCdEf --query SecretString --output text
 aerolvm k8s install --managed --kube-context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm --namespace aerolvm-system --worker-namespace aerolvm-workers --release aerolvm --chart oci://ghcr.io/aerol-ai/charts/aerolvm --chart-version 0.8.2 --api-url https://api.cell-1.example --join-url https://join.cell-1.example:443 --endpoints link-a.cell-1.example:443,link-b.cell-1.example:7443 --enroll-url https://enroll.link.example --cell-name aerolvm --key-store awskms --kms-key-arn arn:aws:kms:us-east-1:ACCOUNT:key/data-ring --aws-region us-east-1 --kms-role-arn arn:aws:iam::ACCOUNT:role/aerolvm-DataRingRole --cert-manager-manifest /tmp/cert-manager.yaml --field-manager aerolvm-stack --work-dir /tmp/aerolvm-install --no-preflight --no-verify -f /tmp/values.yaml -f /tmp/values-raft-log.yaml --gateway-service clusterip --enrollment-token-file -
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm version -o json

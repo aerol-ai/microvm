@@ -86,6 +86,8 @@ It takes nothing of yours on a shared cluster. It takes no system namespace (`ku
 
 On a k3s with one node that already runs apps, give `--allow-shared-nodes`. Sharing means the worker runs beside the apps. It takes only the room their requests leave, less 20% of the node (`--worker-headroom`), so they keep room to grow, and less what the cell's own gateways and operator ask for, as they run on that node too. It still runs at a high priority, so if an app grows past that room, the app's pod may be the one pushed off. A worker under 2 CPUs or 4 GiB is refused (`--worker-min-cpu`, `--worker-min-memory`). Use this for a lab, not for production.
 
+The install chooses the size on its first run and writes it in its record. A later run keeps that size, even when the apps' requests have changed since, because a new size would restart every worker. The plan then says "kept from the first install". To choose a new size, give `--worker-cpu` and `--worker-memory`; the workers then restart.
+
 ```bash
 kubectl label node lab aerolvm.io/pool=workers
 aerolvm k8s install --managed --dry-run --kube-context k3s-lab \
@@ -218,9 +220,9 @@ To test the sandboxes' walls too, run `aerolvm k8s verify --namespace aerolvm-sy
 | `--label-zone <zone>` | Labels every node that has no zone with this zone. Add `--label-zone-nodes key=value` to pick the nodes. It never moves a node that already has a zone. |
 | `--worker-nodes key=value` | Required when your values have no worker pools: the nodes kept for AerolVM. The install makes one pool of them, sized by what the tightest offers after its DaemonSets (`machine.cpu` and `allocatableMemoryMiB`). |
 | `--allow-shared-nodes` | Lets the worker nodes run other workloads too. Each worker then takes only what the pods there leave, less `--worker-headroom` per cent of the node (default 20). |
-| `--worker-cpu <n>`, `--worker-memory <size>` | The worker's size: its CPUs, and its pod's memory, such as `6Gi`. It must fit what the tightest node offers. By default, the install works it out. |
+| `--worker-cpu <n>`, `--worker-memory <size>` | The worker's size: its CPUs, and its pod's memory, such as `6Gi`. It must fit what the tightest node offers. By default, the install works it out on its first run and keeps that size after. |
 | `--worker-min-cpu <n>`, `--worker-min-memory <size>` | The smallest worker the install makes: 2 CPUs and `4Gi` by default. A smaller one is refused, with the figures. |
-| `--vault-ca-file <pem>` | The CA certificate of a Vault or OpenBao server with a private or dev CA. It goes in the Secret `aerolvm-vault-ca`, and every pod of the cell trusts it for the key store only. It needs the chart of v0.8.2 or later. |
+| `--vault-ca-file <pem>` | The CA certificate of a Vault or OpenBao server with a private or dev CA. It goes in the Secret `aerolvm-vault-ca`, and every pod of the cell trusts it for the key store only. The file may hold only certificates; text around them is left out. It needs a chart that has the value `dataRing.vaultCASecret`, which charts after v0.8.1 have. |
 | `--adopt-namespace` | Lets `--namespace` be a namespace that runs others' pods. The uninstall then leaves it. |
 | `--approve-node-setup` | Runs a privileged DaemonSet that loads `br_netfilter` on each node, now and at every boot. |
 | `--gateway-service clusterip`, `nodeport` or `loadbalancer` | The gateways' Service. `ClusterIP` by default. Without an edge, the gateways serve the API in plain HTTP, so publish them only with `--domain`. |
@@ -242,7 +244,7 @@ aerolvm k8s uninstall --managed --kube-context k3s-lab
 It refuses while sandboxes still run. End them first, or give `--force-sandboxes` to delete them with the cell. It also refuses when it would remove a cert-manager or approver-policy that the install put in and that now holds objects the install did not make: removing cert-manager deletes its CRDs, and every Certificate, Issuer and ClusterIssuer in the cluster with them; removing approver-policy deletes every CertificateRequestPolicy. The dry run lists them. Move them, or give `--force-cert-manager`. Each flag lets only its own refusal through. Then it removes:
 
 - the cell, while its operator still runs, then the Helm release;
-- the namespaces the install made (`aerolvm-system`, `aerolvm-workers`, and the node-setup one); in a namespace it found, only AerolVM's objects;
+- the namespaces the install made (`aerolvm-system`, `aerolvm-workers`, and the node-setup one), but only when nothing in them is someone else's. If another release or another team put pods, workloads, Services, ConfigMaps, Secrets or volume claims there, the namespace stays, AerolVM's own objects in it go, and the uninstall names what kept it. In a namespace it found, it removes only AerolVM's objects;
 - the chart's cluster-wide objects, and the AerolVM CRDs, unless another cell uses them;
 - the CAs the install made, and the approval policies;
 - cert-manager and approver-policy, but only if the install put them in;

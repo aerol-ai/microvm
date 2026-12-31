@@ -1,8 +1,8 @@
 kubectl version -o json
 helm show chart oci://ghcr.io/aerol-ai/charts/aerolvm
 kubectl get nodes -o json
-kubectl get pods -A -o json
 kubectl -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
+kubectl get pods -A -o json
 kubectl get namespace aerolvm-system --ignore-not-found -o name
 kubectl get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}
 helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.1
@@ -21,6 +21,9 @@ data:
   image: "ghcr.io/aerol-ai/aerolvm:v0.8.1@sha256:aaaa"
   namespace: "aerolvm-system"
   release: "aerolvm"
+  worker-cpu: "8"
+  worker-memory-gib: "32"
+  worker-memory-mib: "30925"
   worker-namespace: "aerolvm-workers"
 ---- end
 kubectl apply --server-side --field-manager=aerolvm-install -f -
@@ -45,6 +48,9 @@ data:
   namespace: "aerolvm-system"
   namespace-made: "created"
   release: "aerolvm"
+  worker-cpu: "8"
+  worker-memory-gib: "32"
+  worker-memory-mib: "30925"
   worker-namespace: "aerolvm-workers"
 ---- end
 kubectl apply --server-side --field-manager=aerolvm-install -f -
@@ -61,6 +67,9 @@ data:
   namespace: "aerolvm-system"
   namespace-made: "created"
   release: "aerolvm"
+  worker-cpu: "8"
+  worker-memory-gib: "32"
+  worker-memory-mib: "30925"
   worker-namespace: "aerolvm-workers"
   zone-labels: "k3s-1=rack-1"
 ---- end
@@ -80,6 +89,9 @@ data:
   namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
+  worker-cpu: "8"
+  worker-memory-gib: "32"
+  worker-memory-mib: "30925"
   worker-namespace: "aerolvm-workers"
   zone-labels: "k3s-1=rack-1"
 ---- end
@@ -143,6 +155,9 @@ data:
   namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
+  worker-cpu: "8"
+  worker-memory-gib: "32"
+  worker-memory-mib: "30925"
   worker-namespace: "aerolvm-workers"
   zone-labels: "k3s-1=rack-1"
 ---- end
@@ -167,6 +182,9 @@ data:
   namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
+  worker-cpu: "8"
+  worker-memory-gib: "32"
+  worker-memory-mib: "30925"
   worker-namespace: "aerolvm-workers"
   zone-labels: "k3s-1=rack-1"
 ---- end
@@ -291,6 +309,9 @@ data:
   namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
+  worker-cpu: "8"
+  worker-memory-gib: "32"
+  worker-memory-mib: "30925"
   worker-namespace: "aerolvm-workers"
   zone-labels: "k3s-1=rack-1"
 ---- end
@@ -361,6 +382,9 @@ data:
   namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
+  worker-cpu: "8"
+  worker-memory-gib: "32"
+  worker-memory-mib: "30925"
   worker-namespace: "aerolvm-workers"
   zone-labels: "k3s-1=rack-1"
 ---- end
@@ -455,6 +479,9 @@ data:
   namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
+  worker-cpu: "8"
+  worker-memory-gib: "32"
+  worker-memory-mib: "30925"
   worker-namespace: "aerolvm-workers"
   worker-namespace-made: "created"
   zone-labels: "k3s-1=rack-1"

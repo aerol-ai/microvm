@@ -2297,8 +2297,10 @@ DaemonSets, and tolerates their taints whose key is the selector's
 (aerolvm.io/pool=workers:NoSchedule). It refuses nodes that run other
 workloads (DaemonSets aside) unless --allow-shared-nodes; then a worker
 takes only what the pods there leave, less --worker-headroom per cent of
-the node and what the cell's gateways and operator ask for. --worker-cpu and --worker-memory set the size, which must fit.
-It prints each node's worker size, and refuses one under --worker-min-cpu
+the node and what the cell's gateways and operator ask for. --worker-cpu
+and --worker-memory set the size, which must fit. The first run's size
+is recorded and kept by later runs, so the workers do not restart. It
+prints each node's worker size, and refuses one under --worker-min-cpu
 or --worker-min-memory. It takes no system namespace
 (kube-*, default, cert-manager), and a namespace that is there and runs
 others' pods only with --adopt-namespace. It refuses cert-manager or
@@ -2315,8 +2317,9 @@ Exit status: 0 when linked, 3 when the cell has not linked by the end of
 --edge-timeout (run it again to keep waiting), 1 on a failure.
 
 uninstall takes off what install put on: the AerolCluster (while the
-operator still runs), the release, the namespaces the install made (in
-one it found, AerolVM's objects only), the chart's cluster-wide objects
+operator still runs), the release, the namespaces the install made
+when nothing in them is someone else's (else, and in one it found,
+AerolVM's objects only), the chart's cluster-wide objects
 and CRDs (unless another cell uses them), the CAs it made, and the
 approval policies. cert-manager, approver-policy and zone labels go only
 when install's record says it put them there; one that was there before

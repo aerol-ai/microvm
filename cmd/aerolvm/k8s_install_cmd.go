@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -181,7 +182,10 @@ func k8sReadSecretFile(a *app, file string) ([]byte, error) {
 }
 
 // k8sReadVaultCA reads a PEM CA bundle: at least one certificate, and
-// only certificates, so a key put there by mistake goes nowhere.
+// only certificates, so a key put there by mistake goes nowhere. What it
+// returns is the certificates alone, written out again: pem.Decode skips
+// any text that is not a PEM block (a broken one too), and that text
+// must not reach the cluster either.
 func k8sReadVaultCA(file string) ([]byte, error) {
 	raw, err := os.ReadFile(file)
 	if err != nil {
@@ -190,6 +194,7 @@ func k8sReadVaultCA(file string) ([]byte, error) {
 	if len(raw) > 1<<20 {
 		return nil, errors.New("it is over 1 MiB: give the CA certificates only")
 	}
+	var out []byte
 	for rest := raw; ; {
 		var block *pem.Block
 		if block, rest = pem.Decode(rest); block == nil {
@@ -198,15 +203,15 @@ func k8sReadVaultCA(file string) ([]byte, error) {
 		if block.Type != "CERTIFICATE" {
 			return nil, fmt.Errorf("it holds a %s: give the CA certificates only", block.Type)
 		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return nil, fmt.Errorf("a certificate there does not parse: %v", err)
+		}
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: block.Bytes})...)
 	}
-	certs, err := k8sPEMCerts(raw)
-	if err != nil {
-		return nil, fmt.Errorf("a certificate there does not parse: %v", err)
-	}
-	if len(certs) == 0 {
+	if len(out) == 0 {
 		return nil, errors.New("it holds no PEM certificate")
 	}
-	return raw, nil
+	return out, nil
 }
 
 // k8sApplyConfig sets each flag --config names that the command line

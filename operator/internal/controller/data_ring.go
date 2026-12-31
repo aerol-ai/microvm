@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
@@ -218,10 +219,11 @@ func (r *ClusterReconciler) readDataRing(ctx context.Context, c *v1.AerolCluster
 		if err != nil {
 			return dataRingSource{}, err
 		}
-		if !holdsPEMCertificate(ca[VaultCAKey]) {
-			return dataRingSource{}, refuseRing("NoDataRing", "secret %s's %q holds no PEM certificate: put the CA bundle the gateways and workers trust the Vault server by there", s.Name, VaultCAKey)
+		bundle, why := vaultCABundle(ca[VaultCAKey])
+		if why != "" {
+			return dataRingSource{}, refuseRing("NoDataRing", "secret %s's %q %s: put only the CA bundle the gateways and workers trust the Vault server by there", s.Name, VaultCAKey, why)
 		}
-		ring[nodeVaultCAKey] = ca[VaultCAKey]
+		ring[nodeVaultCAKey] = bundle
 	}
 	return dataRingSource{
 		id:              ringStatus(ringWrapped, id),
@@ -264,20 +266,32 @@ func (r *ClusterReconciler) readLabRing(ctx context.Context, c *v1.AerolCluster)
 	}, nil
 }
 
-// holdsPEMCertificate says whether raw has at least one PEM CERTIFICATE
-// block: a CA file sandboxd would refuse (pkg/secrets vaultHTTPClient)
-// is refused here, where the cell's status can say so.
-func holdsPEMCertificate(raw []byte) bool {
-	for len(raw) > 0 {
+// vaultCABundle is raw's CA certificates, written out again, or why raw
+// is refused: at least one certificate, and nothing but certificates. A
+// key put in the Secret by mistake would otherwise reach every gateway
+// and worker, and text pem.Decode skips (a broken block too) is left
+// out. A CA file sandboxd would refuse (pkg/secrets vaultHTTPClient) is
+// refused here, where the cell's status can say so. aerolvm k8s install
+// --vault-ca-file checks the same.
+func vaultCABundle(raw []byte) ([]byte, string) {
+	var out []byte
+	for rest := raw; ; {
 		var b *pem.Block
-		if b, raw = pem.Decode(raw); b == nil {
-			return false
+		if b, rest = pem.Decode(rest); b == nil {
+			break
 		}
-		if b.Type == "CERTIFICATE" {
-			return true
+		if b.Type != "CERTIFICATE" {
+			return nil, "holds a " + b.Type + ", not only certificates"
 		}
+		if _, err := x509.ParseCertificate(b.Bytes); err != nil {
+			return nil, fmt.Sprintf("holds a certificate that does not parse (%v)", err)
+		}
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b.Bytes})...)
 	}
-	return false
+	if len(out) == 0 {
+		return nil, "holds no PEM certificate"
+	}
+	return out, ""
 }
 
 // keyStoreSettings is keyStoreSecret's content the nodes get, or why it
