@@ -192,10 +192,11 @@ const maxRecipientsFile = 64 << 10
 // so a change reaches a running server. With the file named, the backup
 // fails unless it reads keys from it: a missing, unreadable or empty
 // file, or one that does not parse, fails it, so it never goes on plain
-// or for a part of the keys. That holds for every caller, not only the
-// scheduled job, which checks the format again (--require-format): a
-// manual backup of a cell whose ConfigMap was deleted gets an error, not
-// a plain archive. Only a server with neither variable backs up plain.
+// or for a part of the keys. That holds for every online backup, not only
+// the scheduled job's, which checks the format again (--require-format):
+// `aerolvm backup` of a cell whose ConfigMap was deleted gets an error,
+// not a plain archive. Only a server with neither variable backs up
+// plain. The offline `sandboxd backup` reads neither (microvm #2738).
 func (s *Service) backupRecipients() ([]backupcrypt.Recipient, error) {
 	path := s.cfg.BackupRecipientsFile
 	if path == "" {

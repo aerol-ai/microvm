@@ -230,6 +230,31 @@ func TestBackupRecipients(t *testing.T) {
 	if args := strings.Join(backupCronJob(t, cl).Spec.JobTemplate.Spec.Template.Spec.Containers[0].Args, " "); strings.Contains(args, "--require-format") {
 		t.Fatalf("a plain cell's job requires a format: %s", args)
 	}
+
+	// Keys again, then spec.backup removed outright: the file is written
+	// empty too, so a server made while the cell named keys fails its
+	// online backups (aerolvm backup) instead of encrypting them for keys
+	// the spec dropped.
+	setRecipients(t, r, v1.BackupRecipient{Name: "customer", Key: customerPQ})
+	syncCell(t, r)
+	if got := recipientsMap(t, r).Data[backupRecipientsKey]; got == "" {
+		t.Fatal("keys named again, and the file is still empty")
+	}
+	var c2 v1.AerolCluster
+	if err := r.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "prod"}, &c2); err != nil {
+		t.Fatal(err)
+	}
+	c2.Spec.Backup = nil
+	if err := r.Update(context.Background(), &c2); err != nil {
+		t.Fatal(err)
+	}
+	cell = syncCell(t, r)
+	if got := recipientsMap(t, r); got == nil || got.Data[backupRecipientsKey] != "" || got.Annotations[annotationRecipientsSpec] != recipientsHash("") {
+		t.Fatalf("spec.backup removed: the ConfigMap is %+v, want an empty line with the hash of \"\"", got)
+	}
+	if meta.FindStatusCondition(cell.Status.Conditions, CondBackupCustomerKey) != nil {
+		t.Fatal("spec.backup removed: the condition stayed")
+	}
 }
 
 // A ConfigMap of that name that is not this cell's is never taken over:

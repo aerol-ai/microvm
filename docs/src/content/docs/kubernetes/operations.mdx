@@ -180,6 +180,8 @@ kubectl -n aerolvm-system annotate aerolnode aerolvm-server-0 aerolvm.io/mainten
 
 `sandboxd restore` and `sandboxd recover-quorum` run the same way. Leave out `--start` in a pod: taking the server out of maintenance mode starts it. Both commands refuse `--start` there before they change anything. To recover after losing most servers, put **every** surviving server in maintenance mode first. `recover-quorum` refuses while the AerolVM server runs on any of them. And the operator replaces no lost server while one is in maintenance. The [runbooks](/operational-runbooks/) walk through it.
 
+This backup is plain, even on a cell whose scheduled backups are encrypted ([Encrypt the backups](#encrypt-the-backups)): `sandboxd backup` does not read the cell's keys, and its archive holds the server's key. Keep the file encrypted yourself, and delete the copy in the pod. Encrypting it is tracked in [#2738](https://github.com/aerol-ai/microvm/issues/2738).
+
 ### Scheduled backups to S3
 
 The operator can back up the servers for you, on a schedule, without stopping anything. Set `cluster.backup`:
@@ -229,7 +231,7 @@ cluster:
 Any one key opens a backup alone. See [Encrypt server backups](/cluster/backup/#encrypt-server-backups) for the kinds of key and how to open a backup. On Kubernetes:
 
 - **The operator writes the keys to the ConfigMap `<cluster>-backup-recipients`.** Each server pod made while the cell names keys mounts it and reads it at every backup, so a change of the keys reaches the servers within about a minute, with no restart. The operator owns that ConfigMap. If someone else edits or deletes it, the operator writes it back from the spec at once, with a Warning event `BackupRecipientsRewritten`.
-- **A server never backs up plain once it has the file.** Its backups fail while the file is missing, unreadable or empty, the manual ones too (`aerolvm backup`). Only a server made while the cell named no keys backs up plain.
+- **An online backup never goes plain once a server has the file.** The scheduled Job's backups and `aerolvm backup`'s fail while the file is missing, unreadable or empty. Only a server made while the cell named no keys backs up plain online. `sandboxd backup` in maintenance mode is not an online backup, and stays plain (see [Back up and restore the servers](#back-up-and-restore-the-servers)).
 - **The Job checks what each server used.** It takes the expected keys from the spec, not from the ConfigMap, and stores a backup only when the server encrypted it for exactly those keys. A plain backup, or one for other keys, is refused. Nothing is uploaded. `AerolVMBackupFailing` (warning) fires after 30 minutes of failed runs. `AerolVMBackupStale` (critical) pages 2 hours after the last stored backup, so within about 2 hours of the first refused run.
 - **Encrypted objects end in `.tar.gz.age`.** Their metadata adds `format` (`tar.gz+age`) and `recipients`: each name with its key's ID. A post-quantum key's ID is a short fingerprint, `age1pq-sha256:...`.
 - **With only the KMS key,** backups are still encrypted, but the customer cannot open them. The `BackupCustomerKey` condition is False, and `AerolVMBackupCustomerKeyMissing` fires after an hour.
