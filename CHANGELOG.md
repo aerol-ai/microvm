@@ -15,12 +15,12 @@ timeline
     September 2026 : 3 releases : v0.5.6 to v0.6.0
     October 2026 : 8 releases : v0.6.1 to v0.6.8
     November 2026 : 13 releases : v0.6.9 to v0.7.7
-    December 2026 : 8 releases : v0.7.8 to v0.8.0
+    December 2026 : 9 releases : v0.7.8 to v0.8.1
 ```
 
 | Release line | Releases | Dates | Latest |
 |---|---|---|---|
-| [0.8](#08-release-line) | 1 | Dec 29, 2026 | [v0.8.0](#v080-managed-sandbox-plane-preview-signed-releases-and-restore-from-backup) |
+| [0.8](#08-release-line) | 2 | Dec 29, 2026 to Dec 30, 2026 | [v0.8.1](#v081-online-backups-scheduled-s3-backups-on-eks-stricter-audit-verify) |
 | [0.7](#07-release-line) | 15 | Nov 10, 2026 to Dec 25, 2026 | [v0.7.14](#v0714-security-release-for-v0713-and-earlier) |
 | [0.6](#06-release-line) | 14 | Sep 28, 2026 to Nov 9, 2026 | [v0.6.13](#v0613-cluster-writes-that-never-hang-creates-right-after-a-leader-change-and-a-mirror-fallback-for-terraform-nodes) |
 | [0.5](#05-release-line) | 7 | Jun 1, 2026 to Sep 28, 2026 | [v0.5.7](#v057-dependency-updates) |
@@ -30,6 +30,47 @@ timeline
 | [0.1](#01-release-line) | 8 | May 8, 2026 to May 16, 2026 | [v0.1.7](#v017-daytona-and-e2b-compatibility-snapshots-image-builds) |
 
 ## 0.8 release line
+
+### v0.8.1: online backups, scheduled S3 backups on EKS, stricter audit verify
+
+*December 30, 2026* · [Full notes](https://github.com/aerol-ai/microvm/releases/tag/v0.8.1)
+
+> **Read the upgrade notes before you upgrade.** Upgrade from v0.7.8 or later. `aerolvm audit verify --witness` is stricter now: it can fail a node that passed before. The new cluster rules turn on only once every node runs v0.8.1.
+
+v0.8.1 can back up a running cluster server with no stop, and on Amazon EKS it can store those backups in S3 on a schedule. After a restore, one command revokes again what the backup brought back. The audit check now proves each retention stub against the witness, so forged records hidden behind a stub no longer pass. Deletes that owners still owe to a node with no storage job now show up, with a warning. The managed sandbox plane is still a preview. In this release, the managed plane's log of its actions reaches your own audit export, and your nodes check the managed plane's commands against that log.
+
+- **Back up a running server.** `aerolvm backup --node <server> --output <file>` copies a cluster server's database, cluster records, settings and server key while the server runs. It keeps the file only when its SHA-256 matches the server's. The API route is `POST /v1/cluster/nodes/{id}/backup`. While a backup of that server runs, a second call gets `409` with `Retry-After: 30`. When the disk may not hold the backup, it gets `507`.
+- **Scheduled backups to S3 on Amazon EKS.** Set `cluster.backup` in the chart: a cron schedule (hourly by default), a bucket, its region and a KMS key. The operator runs a CronJob, `<cluster>-backup`. Each run streams server 0's backup into the bucket under `cells/<namespace>/`, encrypted with that KMS key. The job never writes it to a disk. The job gets its AWS rights from EKS Pod Identity only: it refuses static keys, so it runs on EKS only.
+- **Revoke again after a restore.** A restore brings back API tokens, nodes and join tokens that were revoked after the backup was taken. `aerolvm reapply-revocations` finds those revokes in the audit export and makes them again. `aerolvm get deniednodes` lists the node IDs the cluster refuses. `aerolvm delete node <id> --force` now also denies a node the cluster has no record of, such as one that joined after the backup.
+- **The audit check proves each retention stub.** Retention cuts an old record down to a stub, whose hash cannot be checked. `aerolvm audit verify --witness` now proves each stub with a head the witness stored before the retention cutoff. A stub the witness shows to be too new for retention is a FAIL. A stub nothing proves is INCOMPLETE, never a PASS.
+- **Deletes owed to a node with no storage job are listed.** `GET /v1/cluster/storage-retirements` now also lists a node that owners still owe secret deletes to while no storage job is open for it, marked `"no_job": true`. The alert `SandboxdStorageOwedNoJob` warns after 30 minutes.
+- **Turn off the gateways' NodePorts on Kubernetes.** Set `cluster.gateways.service.allocateLoadBalancerNodePorts: false` when your load balancer sends traffic straight to the gateway pods. It applies only to a `LoadBalancer` Service. The Service then opens no port for HTTPS and SSH on every machine. One health-check port stays, because the Service keeps `externalTrafficPolicy: Local`. Do not use it with a load balancer that sends to NodePorts.
+
+**Before you upgrade:**
+
+- **Upgrade from v0.7.8 or later.**
+- **Cluster versions 53 to 56.** v0.8.1 moves the cluster version from 52 to 56. The rules behind them turn on only after every node (servers, workers and ingress nodes) runs v0.8.1 and the cluster's active version moves up. It moves up at a rollout's finalize, or by itself when no rollout is running. Until then, a v0.8.1 server applies the cluster log exactly as v0.8.0 does. These are the rules:
+  - A sandbox's placement that is sent again, after its answer was lost, writes one action-log event, not two.
+  - A machine that joins with the ID of a deleted node is no longer left cordoned.
+  - A storage attestation covers the owners' reports that came before it in the cluster's log.
+  - A deleted owner's last report moves out of the "owed, no job" list, as orphaned copies.
+  - Two rules of the managed sandbox plane (preview): its commands name their admin call, and its call IDs carry their start time.
+- **Two new store migrations, 26 and 27.** They only add tables and an index, so a node can go back to v0.8.0.
+- **`aerolvm audit verify --witness` can now fail or hold back a node that passed on v0.8.0.** The same checks run in `aerolvm audit search` and `aerolvm access review`. If a cron job or a monitor reads the exit code, expect this.
+  - A retention stub the witness refutes is a FAIL, with exit code 1. A head the witness stored after the cutoff comes before the stub, so retention never cut it. The report names each such stub.
+  - A stub nothing proves is INCOMPLETE, with exit code 3. On v0.8.0 these passed with exit code 0. Stubs that v0.8.0 or an older release cut can show as INCOMPLETE for up to one retention period after the upgrade. Check the records the report lists against your own copy of the audit log, such as your SIEM.
+  - v0.8.0 and older also cut stubs past the point that v0.8.1 checks against (the retention anchor). Such a stub is listed under "come after the retention anchor's record" for about a day after that node's last prune on the old release.
+  - The check's cutoff is the current time minus `--retention`, by the clock of the host that runs the check. The report prints it. Run the check on a host whose clock is synced. A `--retention` longer than the servers' real retention can fail honest stubs.
+  - `aerolvm reapply-revocations` skips the revokes of a node that fails the check, unless you pass `--include-failed-nodes`. If any node fails the check, `aerolvm access review` fails and prints no report at all.
+- **Retention on a node with an external witness.** It now cuts a record down to a stub only at or before its retention anchor: its last witnessed head of the day that ends an hour before the cutoff. A later expired record stays whole until a later prune. With a correct clock, such a node cuts no stub at all, and it logs `audit retention cut stubs with an external witness` if it does.
+- **`aerolvm delete node <id> --force` on an unknown ID now denies it.** v0.8.0 answered `404` and wrote nothing. Now it writes a deny: the ID and its old certificates are refused for about 90 days, or until a node joins again with that ID. The line printed says "denied: the cluster had no record of it", so a typo shows.
+- **`POST /v1/cluster/nodes/{id}/storage-retired` may answer `503` with `Retry-After: 1`.** A server that has just restarted, or a new leader, takes no storage attestation until its copy of the cluster's records has caught up. Try again after a second.
+- **Managed sandbox plane (preview) only:**
+  - A remote gateway or worker (`SB_CLUSTER_ORCHESTRATOR=remote`) now refuses to start without role pins. It needs `SB_CLUSTER_EXTERNAL_CA=true` and `SB_CLUSTER_CA_PINS_FILE`, or, for a lab on one machine only, `SB_CLUSTER_INSECURE_NO_ROLE_PINS=true`. Enterprise mode refuses the lab switch.
+  - A node that joined with a join token has no pins and cannot get them, because the managed plane signed its certificate. Join it again by certificate from your own CA: `sandboxd join --by-certificate`, with `SB_CLUSTER_CA_PINS_FILE` in `sandboxd.env`. `sandboxd join` now refuses a token join of a remote node, before it spends the token, unless the lab switch is on.
+  - On a VM, check the node's `sandboxd.env` and `cluster.env` before `sandboxd upgrade`. The upgrade does not run this check, so a node without pins stops after the upgrade. On Kubernetes, the chart and the operator already required pins: upgrade the operator before the nodes.
+  - A remote gateway or worker keeps a command-call gate on once it has seen it on for its cell. If the cell's servers later report an older version, the node still checks the cell's commands as strictly as before, and `SandboxdActionLogCellVersionsDown` warns. Only the node's own operator can lower a gate, with `sandboxd action-log-gate lower --gate <name> --ticket <id> --yes`. Each lowering is audited. `sandboxd action-log-gate show` prints the gates.
+- **New alerts.** In `setup/prometheus/sandboxd-alerts.yml` and in the chart: thirteen action-log alerts for remote cells (`SandboxdActionLog*`), `SandboxdAuditMoveImportUnwitnessed`, `SandboxdIdentityAutoPromoteHeld` and `SandboxdIdentityIssuerBucketHeals`. In `setup/prometheus` only: `SandboxdStorageOwedNoJob`. In the chart only: `AerolVMBackupFailing`, `AerolVMBackupStale`, `AerolVMCellHasNoOperator`, `AerolVMCellLimitsBehind` and `AerolVMEdgeACMEDNSLoginNotHeld`.
 
 ### v0.8.0: managed sandbox plane preview, signed releases, and restore from backup
 
