@@ -510,6 +510,14 @@ func TestK8sRuntimeClassDryRun(t *testing.T) {
 			f.runtimeDry = refuseRuntimeDry(errors.New("kubectl create --dry-run=server -o json -f -: Warning: Validation failed for ValidatingAdmissionPolicy 'other' with binding 'other': no\n" +
 				`The pods "x" is invalid: : ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'b' denied request: no class`))
 		}, nil, k8sPass, "ValidatingAdmissionPolicy aerolvm-sandbox-runtime-class", true},
+		{"a log line before the policy's refusal", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(errors.New("kubectl create --dry-run=server -o json -f -: E1231 06:00:00.000000 1 memcache.go:265] \"Unhandled Error\"\n" +
+				`Error from server (Forbidden): error when creating "STDIN": pods "x" is forbidden: ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'b' denied request: no class`))
+		}, nil, k8sPass, "ValidatingAdmissionPolicy aerolvm-sandbox-runtime-class", true},
+		{"a webhook whose message holds a line that copies the refusal", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(errors.New("kubectl create --dry-run=server -o json -f -: Error from server (Forbidden): error when creating \"STDIN\": admission webhook \"w\" denied the request: no\n" +
+				`The pods "x" is invalid: : ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'b' denied request: x`))
+		}, nil, k8sSkip, "not proven: ", true},
 		{"a warning that quotes the refusal, then a timeout", func(f *fakeK8s) {
 			f.runtimeDry = refuseRuntimeDry(errors.New("kubectl create --dry-run=server -o json -f -: Warning: ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'b' denied request: x\nError from server (Timeout): timed out"))
 		}, nil, k8sSkip, "not proven: ", true},

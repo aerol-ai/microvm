@@ -812,21 +812,23 @@ func k8sDryRunClass(raw []byte) (string, error) {
 }
 
 // k8sVAPDeniedName is the ValidatingAdmissionPolicy named in a refusal, ""
-// when the refusal is not one. Only the API server's own error line is read:
-// kubectl prints warnings first, and those can carry any text.
+// when the refusal is not one. Warnings, kubectl's own log lines and a login
+// plugin's output can come first, with any text, so only the first line that
+// is an error is judged. No later line is: a webhook's message can hold line
+// breaks.
 func k8sVAPDeniedName(msg string) string {
 	// kubectlRun puts the command it ran before kubectl's stderr.
 	if _, stderr, ok := strings.Cut(msg, " -f -: "); ok {
 		msg = stderr
 	}
 	for line := range strings.Lines(msg) {
-		if strings.HasPrefix(line, "Warning: ") {
+		if !strings.HasPrefix(line, "Error from server") && !strings.HasPrefix(line, `The pods "`) && !strings.HasPrefix(line, "error: ") {
 			continue
 		}
 		if m := k8sVAPDenied.FindStringSubmatch(line); m != nil {
 			return m[1]
 		}
-		return ""
+		break
 	}
 	return ""
 }
