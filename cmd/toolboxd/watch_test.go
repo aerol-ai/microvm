@@ -57,6 +57,9 @@ type watchHarness struct {
 	interval chan time.Duration
 	budget   *watchBudget
 	openErr  error
+	// held is the stream slots the test took itself, with no handler
+	// behind them: they stay taken when the test ends.
+	held int
 }
 
 func newWatchHarness(t *testing.T, runtime string) *watchHarness {
@@ -70,6 +73,7 @@ func newWatchHarness(t *testing.T, runtime string) *watchHarness {
 	}
 	oldRuntime, oldFactory, oldTicker, oldBudget := watchRuntimeFn, newDirWatcherFn, watchTickerFn, fileWatchBudget
 	t.Cleanup(func() {
+		waitStreamsGone(t, h.budget, h.held)
 		watchRuntimeFn, newDirWatcherFn, watchTickerFn, fileWatchBudget = oldRuntime, oldFactory, oldTicker, oldBudget
 	})
 	watchRuntimeFn = func() string { return runtime }
@@ -112,23 +116,63 @@ func (h *watchHarness) flush() {
 // waitIdle waits until every stream slot is back.
 func (h *watchHarness) waitIdle() {
 	h.t.Helper()
+	h.waitStreams(0)
+}
+
+// waitStreams waits until n stream slots are in use. A stream closes its
+// watch first and gives its slot back after (fileWatch.close), so a test
+// that has just seen a watch close can still find its slot taken.
+func (h *watchHarness) waitStreams(n int) {
+	h.t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		streams, _ := h.budget.usage()
-		if streams == 0 {
+		if streams == n {
 			return
 		}
 		if time.Now().After(deadline) {
-			h.t.Fatalf("%d watch streams still open", streams)
+			h.t.Fatalf("%d watch streams open, want %d", streams, n)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 }
 
+// waitStreamsGone runs in a test's cleanup, before the watch seams are put
+// back. httptest.Server.Close does not wait for a hijacked connection, so a
+// websocket handler can outlive its test, and the seams are package
+// variables it reads (watchTickerFn after the start message, the others
+// when it opens). Each handler gives its stream slot back after its last
+// read of them, and the budget's lock orders that before this read, so
+// once only the held slots (taken by the test itself) are in use, no
+// handler can race the restore. dialWatch closes each client in its own
+// cleanup, which runs before this one, so a test that failed half-way does
+// not leave a stream waiting for its client.
+func waitStreamsGone(t *testing.T, b *watchBudget, held int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		streams, _ := b.usage()
+		if streams <= held {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("%d watch streams still open when the test ended (%d held by the test); the watch seams are put back under them", streams, held)
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// dialWatch opens a watch stream, and closes it when the test ends, so its
+// handler sees the client go even when the test stopped half-way.
 func dialWatch(t *testing.T, srv *httptest.Server, query string) (*websocket.Conn, *http.Response, error) {
 	t.Helper()
 	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/files/watch?" + query
-	return websocket.DefaultDialer.Dial(url, nil)
+	conn, resp, err := websocket.DefaultDialer.Dial(url, nil)
+	if conn != nil {
+		t.Cleanup(func() { _ = conn.Close() })
+	}
+	return conn, resp, err
 }
 
 func readWatchMessage(t *testing.T, conn *websocket.Conn) watchMessage {
@@ -386,6 +430,7 @@ func TestFileWatchRequestErrors(t *testing.T) {
 		{"a file", "path=" + file, nil, http.StatusConflict, "not a folder"},
 		{"all slots taken", "path=" + dir, func(h *watchHarness) {
 			for h.budget.openStream() {
+				h.held++
 			}
 		}, http.StatusTooManyRequests, "too many file watches"},
 		{"kernel refuses", "path=" + dir, func(h *watchHarness) { h.openErr = errWatchLimit }, http.StatusTooManyRequests, "too many folders"},
@@ -517,9 +562,8 @@ func TestFileWatchClientCloseCleansUp(t *testing.T) {
 	if fakes[2].closed.Load() {
 		t.Fatal("a live client's watch was closed")
 	}
-	if streams, _ := h.budget.usage(); streams != 1 {
-		t.Fatalf("open streams = %d after two clients left, want 1", streams)
-	}
+	// Each stream closes its watch before it gives its slot back.
+	h.waitStreams(1)
 	_ = conns[2].Close()
 	h.waitIdle()
 }
