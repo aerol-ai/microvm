@@ -904,7 +904,13 @@ it is not a failure.
 In pod mode (section 12), found from the worker pods' own settings, no pod
 may be privileged at all. The rules that start "in pod mode" run in place
 of the privileged worker namespace and the worker egress policy, and the
-gateway rule runs in cluster mode only. The probe then uses the runtimes
+gateway rule runs in cluster mode only. The RuntimeClass rule dry-runs a
+pod with no RuntimeClass in the sandbox namespace (`kubectl create
+--dry-run=server`), and passes only if a ValidatingAdmissionPolicy that
+covers that namespace refuses it, named in the refusal, and a control pod
+that names one of the install's classes is admitted. The dry run makes
+nothing, so `--no-probes` still runs it. If the dry run cannot answer, the
+rule is "not proven", a skip. The probe then uses the runtimes
 the install offers (`podMode.runtimeClasses`), and leaves out the egress
 gateway's ports, which sandbox pods reach by design. Whether the network
 plugin enforces NetworkPolicy at all is what the probe proves: with a
