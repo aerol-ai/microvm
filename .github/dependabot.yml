@@ -20,6 +20,7 @@ updates:
   - package-ecosystem: "gomod"
     directories:
       - "/operator"
+      - "/operator/crdvalidate"
       - "/internal/kubeapi/clientgo"
     schedule:
       interval: "weekly"

@@ -1655,6 +1655,17 @@ jobs:
           go vet ./...
           go test -race -count=1 -cover ./...
 
+      # Every CRD through kube-apiserver's own CRD validation (#2667): a
+      # test module of its own, so that validation's dependencies (gRPC,
+      # the OpenTelemetry SDK) stay out of the operator's go.mod. A pattern
+      # Go's regexp refuses fails here, not at the kind install.
+      - name: CRDs pass the API server's validation
+        working-directory: operator/crdvalidate
+        run: |
+          go mod tidy -diff
+          go vet ./...
+          go test -count=1 ./...
+
   # The Helm chart in single mode on kind (plans/kubernetes-v2-architecture.md,
   # Phase 1 exit): lint and render it, build the images from this checkout,
   # install it, use a runc and a gVisor sandbox through the API, and delete
