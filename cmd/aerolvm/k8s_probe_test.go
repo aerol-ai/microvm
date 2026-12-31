@@ -166,6 +166,52 @@ type probeFake struct {
 	render  string
 	// listErr is what kubectl get pods fails with, when set.
 	listErr error
+	// The NetworkPolicy probe's listener, once made: its pod (Running and
+	// Ready when unset), and the EndpointSlice read that first has a
+	// ready address (sliceReadyAt; 0 never). slices counts the reads.
+	listener             pfProbePod
+	listenerUnready      bool
+	sliceReadyAt, slices int
+	// onCreate runs on each kubectl create, with the object's Kind/name.
+	onCreate func(key string)
+}
+
+// targetReady says whether the listener's Service has had a ready address.
+func (f *probeFake) targetReady() bool { return f.sliceReadyAt > 0 && f.slices >= f.sliceReadyAt }
+
+// target answers the listener's pod list and its EndpointSlices, unless
+// f.kube has the call (an error).
+func (f *probeFake) target(ctx context.Context, args ...string) ([]byte, bool, error) {
+	call := strings.Join(args, " ")
+	if _, ok := f.kube[call]; ok {
+		return nil, false, nil
+	}
+	switch call {
+	case "get pods -n " + pfNetpolNS + " -o json":
+		if f.created["Pod/"+k8sNetpolTarget] == nil {
+			return []byte(`{"items":[]}`), true, nil
+		}
+		p := f.listener
+		var cs, conds []any
+		for c, reason := range p.wait {
+			cs = append(cs, map[string]any{"name": c, "state": map[string]any{"waiting": map[string]any{"reason": reason, "message": reason + " for the image"}}})
+		}
+		if p.unscheduled != "" {
+			conds = append(conds, map[string]any{"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": p.unscheduled})
+		}
+		if !f.listenerUnready && p.unscheduled == "" {
+			conds = append(conds, map[string]any{"type": "Ready", "status": "True"})
+		}
+		raw, err := json.Marshal(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": k8sNetpolTarget},
+			"status": map[string]any{"phase": k8sOr(p.phase, "Running"), "conditions": conds, "containerStatuses": cs}}}})
+		return raw, true, err
+	case "get endpointslices -n " + pfNetpolNS + " -l kubernetes.io/service-name=" + k8sNetpolTarget + " -o json":
+		f.slices++
+		raw, err := json.Marshal(map[string]any{"items": []any{map[string]any{"endpoints": []any{
+			map[string]any{"addresses": []any{"10.42.1.9"}, "conditions": map[string]any{"ready": f.targetReady()}}}}}})
+		return raw, true, err
+	}
+	return nil, false, nil
 }
 
 func newProbeFake() *probeFake {
@@ -202,9 +248,10 @@ func newProbeFake() *probeFake {
 			k8sNetpolOpen:    {phase: "Succeeded", exit: ok(k8sNetpolRole)},
 			k8sNetpolShut:    {phase: "Succeeded", exit: ok(k8sNetpolRole)},
 		},
-		refuse:  map[string]string{},
-		created: map[string]map[string]any{},
-		render:  pfProbeRender,
+		refuse:       map[string]string{},
+		created:      map[string]map[string]any{},
+		render:       pfProbeRender,
+		sliceReadyAt: 1,
 	}
 	return f
 }
@@ -229,10 +276,16 @@ func (f *probeFake) in(_ context.Context, stdin []byte, args ...string) ([]byte,
 	if e, ok := f.refuse[key]; ok {
 		return nil, errors.New(e)
 	}
+	if f.onCreate != nil {
+		f.onCreate(key)
+	}
 	return []byte("created"), nil
 }
 
 func (f *probeFake) run(ctx context.Context, args ...string) ([]byte, error) {
+	if raw, ok, err := f.target(ctx, args...); ok {
+		return raw, err
+	}
 	if strings.Join(args, " ") == "get pods -n "+pfProbeNS+" -o json" {
 		if f.listErr != nil {
 			return nil, f.listErr

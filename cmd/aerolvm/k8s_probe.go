@@ -531,22 +531,33 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 	}
 	if netpol {
 		np = k8sNetpolStart(ctx, env, o, image, k8sNetpolPlace(r))
-		pods = append(pods, np.pods...)
 		defer func() { checks = append(checks, np.remove(ctx, env)...) }()
 	}
 	var made []k8sProbePod
-	for _, p := range pods {
+	create := func(p k8sProbePod) {
 		raw, _ := json.Marshal(k8sProbePodObject(o.probeNS, p, o.probeTimeout))
 		if _, err := env.kubectlIn(ctx, raw, "create", "-f", "-"); err != nil {
 			if p.netpol {
 				np.why = "the cluster refused its pod " + p.name + ": " + oneLine(err.Error())
-				continue
+				return
 			}
 			checks = append(checks, k8sCheck{Name: "the probe for " + p.what, Result: k8sFail,
 				Detail: "the cluster refused its pod: " + err.Error() + ". A policy that refuses it may refuse the pods AerolVM makes there too"})
-			continue
+			return
 		}
 		made = append(made, p)
+	}
+	for _, p := range pods {
+		create(p)
+	}
+	// The dialers start only once the listener takes connections, and the
+	// other probes run meanwhile.
+	if np.pods != nil {
+		if np.why = k8sNetpolWaitTarget(ctx, env, o, np.ns); np.why == "" {
+			for _, p := range np.pods {
+				create(p)
+			}
+		}
 	}
 	list := k8sWaitProbes(ctx, env, o, len(made))
 	var api *k8sProbePeer
@@ -1122,6 +1133,95 @@ func k8sNetpolStart(ctx context.Context, env k8sEnv, o k8sPreflightOptions, imag
 	return run
 }
 
+// k8sNetpolWaitTarget waits, up to the probe timeout, until the listener
+// pod is Ready (its readiness probe connected to it) and its Service's
+// EndpointSlice has a ready address. Until then a dial to the Service is
+// refused whatever the policy, and the shut pod, which stops at the first
+// try held back, would pass a plugin that does not enforce. It is "" once
+// the target is ready, else why the probe is not proven.
+func k8sNetpolWaitTarget(ctx context.Context, env k8sEnv, o k8sPreflightOptions, ns string) string {
+	deadline := time.Now().Add(o.probeTimeout)
+	for {
+		state, why := k8sNetpolTargetState(ctx, env, ns)
+		if why != "" || state == "" {
+			return why
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Sprintf("its target pod did not take connections in %s (%s)", o.probeTimeout, state)
+		}
+		select {
+		case <-ctx.Done():
+			return "stopped before its target pod took connections: " + ctx.Err().Error()
+		case <-time.After(k8sProbePoll):
+		}
+	}
+}
+
+// k8sNetpolTargetState reads the listener once. state is "" when it is
+// ready, else what it is waiting on; why is set when it never will be,
+// or cannot be read.
+func k8sNetpolTargetState(ctx context.Context, env k8sEnv, ns string) (state, why string) {
+	var pods k8sProbePods
+	raw, err := env.kubectl(ctx, "get", "pods", "-n", ns, "-o", "json")
+	if err == nil {
+		err = json.Unmarshal(raw, &pods)
+	}
+	if err != nil {
+		return "", "cannot read its target pod: " + oneLine(err.Error()) + ". Preflight needs list on pods in namespace " + ns
+	}
+	var pod *k8sProbeItem
+	for i := range pods.Items {
+		if pods.Items[i].Metadata.Name == k8sNetpolTarget {
+			pod = &pods.Items[i]
+		}
+	}
+	if pod == nil {
+		return "pod not seen yet", ""
+	}
+	st := pod.Status
+	if msg := k8sPullFailure(st.ContainerStatuses); msg != "" {
+		return "", "its target pod's image cannot be pulled: " + oneLine(msg)
+	}
+	if st.Phase == "Succeeded" || st.Phase == "Failed" {
+		return "", "its target pod ended (" + st.Phase + ") before it took connections"
+	}
+	ready := false
+	for _, c := range st.Conditions {
+		if c.Type == "PodScheduled" && c.Status == "False" {
+			return "pod " + k8sOr(st.Phase, "Pending") + ": " + oneLine(k8sOr(c.Message, c.Reason)), ""
+		}
+		ready = ready || (c.Type == "Ready" && c.Status == "True")
+	}
+	if !ready {
+		return "pod " + k8sOr(st.Phase, "Pending") + ", not Ready", ""
+	}
+	raw, err = env.kubectl(ctx, "get", "endpointslices", "-n", ns, "-l", "kubernetes.io/service-name="+k8sNetpolTarget, "-o", "json")
+	var slices struct {
+		Items []struct {
+			Endpoints []struct {
+				Conditions struct {
+					Ready *bool `json:"ready"`
+				} `json:"conditions"`
+			} `json:"endpoints"`
+		} `json:"items"`
+	}
+	if err == nil {
+		err = json.Unmarshal(raw, &slices)
+	}
+	if err != nil {
+		return "", "cannot read its target Service's EndpointSlices: " + oneLine(err.Error()) + ". Preflight needs list on endpointslices in namespace " + ns
+	}
+	for _, s := range slices.Items {
+		for _, e := range s.Endpoints {
+			// No ready field is an unknown state, which Kubernetes reads as ready.
+			if e.Conditions.Ready == nil || *e.Conditions.Ready {
+				return "", ""
+			}
+		}
+	}
+	return "pod Ready, but its Service has no ready endpoint yet", ""
+}
+
 // remove deletes the target namespace, on Ctrl-C too.
 func (run k8sNetpolRun) remove(ctx context.Context, env k8sEnv) []k8sCheck {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -1156,6 +1256,8 @@ func k8sNetpolListener(ns, image string, port int, timeout time.Duration) map[st
 		fmt.Sprintf(`alarm %d; my $s = IO::Socket::INET->new(LocalPort => %d, Listen => 16, ReuseAddr => 1) or die "listen: $!"; while (1) { my $c = $s->accept or next; close $c }`,
 			int(timeout/time.Second)+60, port)}
 	c["ports"] = []any{map[string]any{"containerPort": port, "protocol": "TCP"}}
+	// Ready means it listens: the dialers wait for it (k8sNetpolWaitTarget).
+	c["readinessProbe"] = map[string]any{"tcpSocket": map[string]any{"port": port}, "periodSeconds": 1}
 	p := k8sProbePod{name: k8sNetpolTarget, labels: map[string]any{k8sNetpolLabel: "target"}, containers: []map[string]any{c}}
 	return k8sProbePodObject(ns, p, timeout)
 }

@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -101,6 +103,32 @@ func TestK8sPreflightNetpol(t *testing.T) {
 		{name: "the dialers' policies are refused", mod: func(f *probeFake) {
 			f.refuse["Namespace/aerolvm-netpol-deny"] = "networkpolicies.networking.k8s.io is forbidden"
 		}, result: k8sSkip, has: []string{"cannot make its NetworkPolicies in namespace " + pfProbeNS, "Preflight needs create on networkpolicies there"}, noPods: true},
+		{name: "the target is ready on the third read", mod: func(f *probeFake) { f.sliceReadyAt = 3 },
+			result: k8sPass, has: []string{"(its traffic was dropped)"}},
+		{name: "the target never gets a ready endpoint", mod: func(f *probeFake) { f.sliceReadyAt = 0 }, opts: short,
+			result: k8sSkip, has: []string{"not proven: its target pod did not take connections in 10ms (pod Ready, but its Service has no ready endpoint yet)"}, noPods: true},
+		{name: "the target pod is never Ready", mod: func(f *probeFake) { f.listenerUnready = true }, opts: short,
+			result: k8sSkip, has: []string{"its target pod did not take connections in 10ms (pod Running, not Ready)"}, noPods: true},
+		{name: "no node takes the target pod", mod: func(f *probeFake) {
+			f.listener = pfProbePod{phase: "Pending", unscheduled: "0/3 nodes are available"}
+		}, opts: short, result: k8sSkip, has: []string{"did not take connections in 10ms (pod Pending: 0/3 nodes are available)"}, noPods: true},
+		{name: "the target pod cannot pull its image", mod: func(f *probeFake) {
+			f.listener = pfProbePod{phase: "Pending", wait: map[string]string{"listen": "ImagePullBackOff"}}
+		}, result: k8sSkip, has: []string{"its target pod's image cannot be pulled: ImagePullBackOff for the image"}, noPods: true},
+		{name: "the target pod ended", mod: func(f *probeFake) { f.listener = pfProbePod{phase: "Failed"} },
+			result: k8sSkip, has: []string{"its target pod ended (Failed) before it took connections"}, noPods: true},
+		{name: "the target pod cannot be read", mod: func(f *probeFake) {
+			f.kube["get pods -n "+pfNetpolNS+" -o json"] = "!forbidden"
+		}, result: k8sSkip, has: []string{"cannot read its target pod: forbidden. Preflight needs list on pods in namespace " + pfNetpolNS}, noPods: true},
+		{name: "the target pod list is not JSON", mod: func(f *probeFake) {
+			f.kube["get pods -n "+pfNetpolNS+" -o json"] = "nope"
+		}, result: k8sSkip, has: []string{"cannot read its target pod: invalid character"}, noPods: true},
+		{name: "the target's EndpointSlices cannot be read", mod: func(f *probeFake) {
+			f.kube["get endpointslices -n "+pfNetpolNS+" -l kubernetes.io/service-name="+k8sNetpolTarget+" -o json"] = "!forbidden"
+		}, result: k8sSkip, has: []string{"cannot read its target Service's EndpointSlices: forbidden. Preflight needs list on endpointslices in namespace " + pfNetpolNS}, noPods: true},
+		{name: "an endpoint with no ready field is ready", mod: func(f *probeFake) {
+			f.kube["get endpointslices -n "+pfNetpolNS+" -l kubernetes.io/service-name="+k8sNetpolTarget+" -o json"] = `{"items":[{"endpoints":[{"addresses":["10.42.1.9"],"conditions":{}}]}]}`
+		}, result: k8sPass, has: []string{"(its traffic was dropped)"}},
 		{name: "a dialer pod is refused", mod: func(f *probeFake) {
 			f.refuse["Pod/"+k8sNetpolShut] = "admission webhook denied the request"
 		}, result: k8sSkip, has: []string{"the cluster refused its pod netpol-shut: admission webhook denied the request"}},
@@ -140,6 +168,44 @@ func TestK8sPreflightNetpol(t *testing.T) {
 	}
 }
 
+// A plugin that does not enforce, with a listener slow to start (an image
+// pull on another node). A shut pod that dials before the Service has a
+// ready endpoint is refused at TCP whatever the policy, and stops there;
+// the open pod keeps trying and gets through once the listener is up. So
+// a dialer made too soon passes a plugin that does not enforce. The fake
+// gives the shut pod that refusal when it is made before the Service's
+// first ready address. The dialers must wait for it, and the row fails.
+func TestK8sPreflightNetpolDialersWaitForTheTarget(t *testing.T) {
+	pfShortWaits(t)
+	f := newProbeFake()
+	f.sliceReadyAt = 3
+	var order []string
+	f.onCreate = func(key string) {
+		order = append(order, fmt.Sprintf("%s (slice reads %d)", key, f.slices))
+		if key != "Pod/"+k8sNetpolShut {
+			return
+		}
+		if f.targetReady() {
+			f.kube[pfNetpolLog(k8sNetpolShut)] = pfDial(pfNetpolTarget, "fail", "tls", pfNetpolNoTLS, "")
+		} else {
+			f.kube[pfNetpolLog(k8sNetpolShut)] = pfDial(pfNetpolTarget, "fail", "tcp", pfNetpolRefused, "")
+		}
+	}
+	checks := f.probe(t)
+	row := pfRow(checks, k8sRuleNetpol)
+	if row == nil || row.Result != k8sFail || !strings.Contains(row.Detail, "still reached the probe's listener at "+pfNetpolTarget+" on its last try") {
+		t.Fatalf("row %+v, made %v", row, order)
+	}
+	want := []string{"Pod/" + k8sNetpolShut + " (slice reads 3)", "Pod/" + k8sNetpolOpen + " (slice reads 3)"}
+	if got := order[len(order)-2:]; !slices.Equal(got, want) {
+		t.Errorf("made %v, want the dialers last, after the third read: %v", order, want)
+	}
+	// The other probes did not wait for the listener.
+	if !slices.Contains(order, "Pod/operator (slice reads 0)") {
+		t.Errorf("made %v", order)
+	}
+}
+
 // What the probe makes: the target (its namespace, Service, ingress policy
 // and listener), the dialers' two policies, and the two dialers, on one
 // node of the first worker pool.
@@ -165,7 +231,8 @@ func TestK8sPreflightNetpolObjects(t *testing.T) {
 	listener := f.created["Pod/"+k8sNetpolTarget]
 	lc := k8sTemplateContainer(listener, "containers", "listen")
 	if k8sDigStr(listener, "metadata", "namespace") != pfNetpolNS || k8sDigStr(listener, "metadata", "labels", k8sNetpolLabel) != "target" ||
-		!strings.Contains(strings.Join(k8sStrings(lc["command"]), " "), "LocalPort => 40123") || k8sDig(lc, "securityContext", "runAsNonRoot") != true {
+		!strings.Contains(strings.Join(k8sStrings(lc["command"]), " "), "LocalPort => 40123") || k8sDig(lc, "securityContext", "runAsNonRoot") != true ||
+		k8sDig(lc, "readinessProbe", "tcpSocket", "port") != float64(pfNetpolPort) {
 		t.Errorf("listener %v", listener)
 	}
 
@@ -363,5 +430,23 @@ func TestK8sInstallNetpol(t *testing.T) {
 	if err := i.preflight(context.Background()); err != nil || !strings.Contains(plan.String(), " --accept-unenforced-network-policy\n") ||
 		!strings.Contains(plan.String(), "would check, in the default mode, that the network plugin enforces NetworkPolicy") {
 		t.Fatalf("%v %q", err, plan.String())
+	}
+}
+
+// The wait for the listener reads nothing it has not made, and a Ctrl-C
+// ends it with no dialer made.
+func TestK8sNetpolWaitTarget(t *testing.T) {
+	pfShortWaits(t)
+	f := newProbeFake()
+	if state, why := k8sNetpolTargetState(context.Background(), f.env(), pfNetpolNS); state != "pod not seen yet" || why != "" {
+		t.Errorf("before the listener: %q %q", state, why)
+	}
+	f.created["Pod/"+k8sNetpolTarget] = map[string]any{}
+	f.listenerUnready = true
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	o := k8sPreflightOptions{probeNS: pfProbeNS, probeTimeout: time.Hour}
+	if why := k8sNetpolWaitTarget(ctx, f.env(), o, pfNetpolNS); why != "stopped before its target pod took connections: context canceled" {
+		t.Errorf("stopped: %q", why)
 	}
 }
