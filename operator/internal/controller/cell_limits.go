@@ -129,7 +129,7 @@ const (
 // value is not read, so a cell without the new one keeps its digest, and
 // an operator upgrade restarts nothing.
 var serverSettingEnvNames = []string{envEdgeDomain, envEdgeDeny, envEdgeHostZones, envFleetCellID, envFleetTicketKey, envFleetTicketKeyNext, envLinkEndpoints,
-	envEdgeAllowSharedCloudZone}
+	envEdgeAllowSharedCloudZone, envBackupRecipients}
 
 // serverSettingsEnv is a control-only server's link endpoints, edge and
 // fleet settings. Each is set only when it has a value, so a cell without
@@ -159,7 +159,27 @@ func serverSettingsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 		add(envFleetTicketKey, f.TicketKey)
 		add(envFleetTicketKeyNext, f.TicketKeyNext)
 	}
+	// The backup recipients file (backup_recipients.go), only when the
+	// cell names recipients: a server made before this release lacks the
+	// mount, and is made again once, as for any setting (#2667).
+	if backupRecipientsNamed(c) {
+		add(envBackupRecipients, backupRecipientsFile)
+	}
 	return env
+}
+
+// settingNames are the serverSettingEnvNames the roll reads from a pod of
+// c. Every server pod made since #2667 carries the backup recipients
+// file's setting (useBackupRecipients), and a pod made before it does
+// not; it counts only while c names recipients. So a cell that names none
+// keeps its digest whatever its pods carry, and an operator upgrade
+// restarts nothing; a cell that names some makes each server made before
+// it again, once. c may be nil: no recipients.
+func settingNames(c *v1.AerolCluster) []string {
+	if backupRecipientsNamed(c) {
+		return serverSettingEnvNames
+	}
+	return slices.DeleteFunc(slices.Clone(serverSettingEnvNames), func(n string) bool { return n == envBackupRecipients })
 }
 
 // settingValue is a setting as sandboxd reads it: an empty or blank
@@ -199,9 +219,10 @@ func settingsDigest(m map[string]string) string {
 // changedSettings names the settings whose value differs between a pod and
 // the spec, for the restart's event; names only, never a value.
 func changedSettings(pod *corev1.Pod, c *v1.AerolCluster) []string {
-	have, want := podEnv(pod, serverSettingEnvNames), envMap(serverSettingsEnv(c))
+	names := settingNames(c)
+	have, want := podEnv(pod, names), envMap(serverSettingsEnv(c))
 	var out []string
-	for _, name := range serverSettingEnvNames {
+	for _, name := range names {
 		if settingValue(have[name]) != settingValue(want[name]) {
 			out = append(out, name)
 		}
@@ -235,9 +256,13 @@ func wantCellLimits(c *v1.AerolCluster) string {
 	return joinWant(cellLimitsString(envMap(cellLimitsEnv(c))), settingsDigest(envMap(serverSettingsEnv(c))))
 }
 
-// podCellLimits is what a server pod was made with, in the same form.
-func podCellLimits(pod *corev1.Pod) string {
-	return joinWant(cellLimitsString(podEnv(pod, cellLimitEnvNames)), settingsDigest(podEnv(pod, serverSettingEnvNames)))
+// podCellLimits is what a server pod was made with, in the same form, for
+// a cell that names no backup recipients (podCellLimitsFor).
+func podCellLimits(pod *corev1.Pod) string { return podCellLimitsFor(nil, pod) }
+
+// podCellLimitsFor is podCellLimits for a pod of c (settingNames).
+func podCellLimitsFor(c *v1.AerolCluster, pod *corev1.Pod) string {
+	return joinWant(cellLimitsString(podEnv(pod, cellLimitEnvNames)), settingsDigest(podEnv(pod, settingNames(c))))
 }
 
 // podWantAndHave are the want and the have the roll compares for one
@@ -246,14 +271,14 @@ func podCellLimits(pod *corev1.Pod) string {
 // out of both: a change of the caps restarts no such server.
 func podWantAndHave(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod) (want, have string) {
 	if !serverReadsLimitsFile(n, pod) {
-		return wantCellLimits(c), podCellLimits(pod)
+		return wantCellLimits(c), podCellLimitsFor(c, pod)
 	}
 	trialOnly := map[string]string{}
 	if v, ok := envMap(cellLimitsEnv(c))[envClusterTrial]; ok {
 		trialOnly[envClusterTrial] = v
 	}
 	want = joinWant(cellLimitsString(trialOnly), settingsDigest(envMap(serverSettingsEnv(c))))
-	have = joinWant(cellLimitsString(podEnv(pod, []string{envClusterTrial})), settingsDigest(podEnv(pod, serverSettingEnvNames)))
+	have = joinWant(cellLimitsString(podEnv(pod, []string{envClusterTrial})), settingsDigest(podEnv(pod, settingNames(c))))
 	return want, have
 }
 
