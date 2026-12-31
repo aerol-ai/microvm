@@ -924,3 +924,15 @@ func (f *instFake) injected(key string) bool {
 	f.counts[key]++
 	return key == f.failKey && f.counts[key] == f.failN
 }
+
+// The values the install writes for the k3s test's cell (Vault, one
+// labelled zone, a worker pool from the node), as a file: the chart test
+// in pkg/daemon renders the chart with it (TestChartK8sInstallK3sValues).
+func TestK8sInstallK3sValuesFile(t *testing.T) {
+	f := newInstFake(t)
+	o := instOptions(f)
+	o.zones = []string{"rack-1"}
+	i := &k8sInstaller{o: o, pin: "sha256:" + strings.Repeat("0f", 32),
+		pool: &k8sPool{name: "general", selector: map[string]string{}, provisioner: "none", cpu: 8, gib: 32, allocMiB: 31949}, poolSize: 1}
+	instGolden(t, filepath.Join("k3s", "values-managed.yaml"), i.managedValues())
+}

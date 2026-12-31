@@ -1,0 +1,35 @@
+mode: cluster
+identity:
+  enabled: true
+worker:
+  defaultRuntime: gvisor
+cluster:
+  zones: ["rack-1"]
+  gateways:
+    service:
+      type: ClusterIP
+  workerPools:
+    - name: general
+      runtimes: [gvisor]
+      machine: { cpu: 8, memoryGiB: 32, allocatableMemoryMiB: 31949 }
+      minWorkers: 1
+      maxWorkers: 1
+      provisioner: none
+  externalCA:
+    issuerRef: { kind: ClusterIssuer, name: aerolvm-data-plane-ca }
+    rolePins:
+      dataPlane: ["sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"]
+  orchestrator:
+    remote:
+      apiURL: "https://api.cell-1.aerol.example"
+      joinURL: "https://join.cell-1.aerol.example"
+      endpoints: ["link.cell-1.aerol.example:443"]
+      enrollmentTokenSecret: aerolvm-enrollment-token
+      enrollURL: "https://enroll.aerol.example"
+      dataPlaneCASecret: aerolvm-data-plane-ca-chain
+      dataRing:
+        wrappedKeySecret: aerolvm-data-ring
+        keyStoreSecret: aerolvm-key-store
+        provider: vault
+        vaultTokenSecret: aerolvm-vault-token
+      subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
