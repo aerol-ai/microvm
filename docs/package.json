@@ -14,7 +14,7 @@
   "dependencies": {
     "@amplitude/analytics-browser": "2.55.3",
     "@astrojs/markdown-satteri": "0.4.10",
-    "@astrojs/react": "^7.1.10",
+    "@astrojs/react": "^7.1.11",
     "@astrojs/starlight": "^0.43.2",
     "@fontsource/ibm-plex-sans-condensed": "^5.3.0",
     "@fontsource/inter": "^5.1.1",
