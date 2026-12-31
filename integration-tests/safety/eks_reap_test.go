@@ -62,9 +62,9 @@ def tagged(things):
 G = lambda k: W.get(k, [])
 if svc == "configure": print("us-east-1")
 elif (svc, op) == ("ec2", "describe-instances"):
-    print(json.dumps([{"id": t["id"], "tags": kv(t["tags"]), "managed": bool(t.get("managed"))} for t in tagged(visible(G("instances")))]))
+    print(json.dumps([{"id": t["id"], "tags": kv(t["tags"]), "managed": t.get("managed")} for t in tagged(visible(G("instances")))]))
 elif (svc, op) == ("ec2", "describe-volumes"):
-    print(json.dumps([{"id": t["id"], "tags": kv(t["tags"]), "managed": bool(t.get("managed"))} for t in tagged(visible(G("volumes")))]))
+    print(json.dumps([{"id": t["id"], "tags": kv(t["tags"]), "managed": t.get("managed")} for t in tagged(visible(G("volumes")))]))
 elif (svc, op) == ("ec2", "describe-vpcs"): print(json.dumps([{"id": t["id"], "tags": kv(t["tags"])} for t in tagged(G("vpcs"))]))
 elif (svc, op) == ("ec2", "describe-vpc-endpoints"):
     v = filt["vpc-id"][0]
@@ -78,7 +78,7 @@ elif (svc, op) == ("ec2", "describe-security-groups"):
 elif (svc, op) == ("ec2", "describe-network-interfaces"):
     v = (filt.get("vpc-id") or [None])[0]
     enis = [t for t in visible(G("enis")) if v is None or t.get("vpc") == v]
-    print(json.dumps([{"id": t["id"], "managed": bool(t.get("managed"))} for t in enis]))
+    print(json.dumps([{"id": t["id"], "managed": t.get("managed")} for t in enis]))
 elif (svc, op) == ("elbv2", "describe-load-balancers"): text([t["arn"] for t in G("lbs")])
 elif (svc, op) == ("elbv2", "describe-tags"): print(json.dumps([{"ResourceArn": t["arn"], "Tags": kv(t["tags"])} for t in G("lbs") if t["arn"] in opts["--resource-arns"]]))
 elif (svc, op) == ("eks", "list-clusters"): text([c["name"] for c in G("clusters")])
@@ -303,8 +303,8 @@ func reapWorld(t *testing.T, world map[string]any, extra ...string) (string, str
 
 // EKS Auto Mode's machines (and their volumes and network interfaces) are
 // EC2-managed: the three lists ask for them on a new enough CLI, and a
-// managed one past its TTL is reported as ending with its cluster, never
-// terminated or deleted. An older CLI omits the flag so unmanaged cleanup
+// managed machine or interface is reported, never terminated or deleted. A
+// managed volume is still tried, because it can outlive its cluster. An older CLI omits the flag so unmanaged cleanup
 // still runs (a CLI that rejected the flag would empty those lists).
 func TestReapSkipsManagedEC2Resources(t *testing.T) {
 	const past = "2020-01-01T00:00:00Z"
@@ -340,8 +340,9 @@ func TestReapSkipsManagedEC2Resources(t *testing.T) {
 	out, calls := reapWorld(t, world)
 	for _, want := range []string{
 		"machine i-managed of run auto-1 ends with its cluster (EC2 manages it)",
-		"volume vol-managed of run auto-1 ends with its cluster (EC2 manages it)",
-		"network interface eni-managed of vpc-gone ends with its cluster (EC2 manages it)",
+		"keep network interface eni-managed of vpc-gone: EC2 manages it",
+		// EKS does not delete Auto Mode's volumes: a managed one is tried.
+		"removed volume vol-managed",
 		"removed machines i-plain",
 		"removed volume vol-plain",
 		"removed network interface eni-plain of vpc-gone",
@@ -356,13 +357,17 @@ func TestReapSkipsManagedEC2Resources(t *testing.T) {
 		"ec2 describe-network-interfaces --include-managed-resources --filters",
 		"ec2 terminate-instances --instance-ids i-plain",
 		"ec2 delete-volume --volume-id vol-plain",
+		"ec2 delete-volume --volume-id vol-managed",
 		"ec2 delete-network-interface --network-interface-id eni-plain",
+		// The fake does not run --query: the field asked for is checked here.
+		"{id: InstanceId, tags: Tags, managed: Operator.Managed}",
+		"{id: NetworkInterfaceId, managed: Operator.Managed}",
 	} {
 		if !strings.Contains(calls, want) {
 			t.Errorf("reap.sh did not call %q", want)
 		}
 	}
-	for _, never := range []string{"i-managed", "vol-managed", "eni-managed"} {
+	for _, never := range []string{"i-managed", "eni-managed"} {
 		for _, l := range strings.Split(calls, "\n") {
 			if strings.Contains(l, never) && (strings.Contains(l, "terminate-instances") ||
 				strings.Contains(l, "delete-volume") || strings.Contains(l, "delete-network-interface")) {
@@ -374,7 +379,7 @@ func TestReapSkipsManagedEC2Resources(t *testing.T) {
 	// An older CLI: no managed flag (would reject it and empty the lists),
 	// unmanaged cleanup unchanged; managed things stay hidden.
 	out, calls = reapWorld(t, world, "FAKE_CLI=aws-cli/2.34.34 Python/3.13.11 Linux/6.8 exe/x86_64")
-	if !strings.Contains(out, "older than 2.34.35") {
+	if !strings.Contains(out, "needs AWS CLI 2.34.35 or newer") {
 		t.Errorf("reap.sh did not say an older CLI may hide managed machines:\n%s", out)
 	}
 	if strings.Contains(calls, "--include-managed-resources") {

@@ -28,9 +28,8 @@
 #                                    then the cluster once none is left
 #   the teardown Lambdas, their log groups, ECR repositories (with their
 #   images), OIDC providers, IAM roles (their policies and instance
-#   profiles first), unattached volumes      deleted; a managed volume ends
-#                                    with its cluster, same as a managed
-#                                    network interface in a VPC
+#   profiles first), unattached volumes      deleted (a managed volume too:
+#                                    it can outlive its cluster)
 #   the audit buckets                emptied with the governance bypass (the
 #                                    witness is GOVERNANCE-locked for this),
 #                                    then deleted
@@ -67,11 +66,12 @@ now="$(date -u +%s)"
 # --include-managed-resources. On an older CLI the three lists below omit
 # the flag so unmanaged cleanup still runs.
 need_cli=2.34.35
+cli_raw=""
 cli_ok() {
-  local raw v a b c x y z
-  raw="$(aws --version 2>&1)"
-  raw="${raw%%$'\n'*}"
-  v="$(sed -n 's|^aws-cli/\([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*|\1 \2 \3|p' <<<"$raw")"
+  local v a b c x y z
+  cli_raw="$(aws --version 2>&1 || true)"
+  cli_raw="${cli_raw%%$'\n'*}"
+  v="$(sed -n 's|^aws-cli/\([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*|\1 \2 \3|p' <<<"$cli_raw")"
   read -r a b c <<<"$v"
   IFS=. read -r x y z <<<"$need_cli"
   [[ -n "$v" ]] && (( a > x || (a == x && (b > y || (b == y && c >= z))) ))
@@ -80,7 +80,7 @@ m=""
 if cli_ok; then
   m=--include-managed-resources
 else
-  echo "reap: this AWS CLI is older than $need_cli, so EKS Auto Mode's machines, volumes and network interfaces may be hidden; everything else is reaped as usual" >&2
+  echo "reap: needs AWS CLI $need_cli or newer to list everything (this is: ${cli_raw:0:80}), so EKS Auto Mode's machines, volumes and network interfaces may be hidden; everything else is reaped as usual" >&2
 fi
 
 epoch_of() {
@@ -97,7 +97,8 @@ act() {
     echo "would remove $what"
     return 0
   fi
-  if "$@" >/dev/null 2>"$tmp/err"; then
+  # No stdin: some callers run inside a loop that reads its list from it.
+  if "$@" </dev/null >/dev/null 2>"$tmp/err"; then
     echo "removed $what"
   else
     echo "could not remove $what: $(tr '\n' ' ' < "$tmp/err" | cut -c1-200)" >&2
@@ -140,13 +141,14 @@ reap_vpc() { # reap_vpc <vpc>
   for id in $(q ec2 describe-vpc-endpoints --filters "Name=vpc-id,Values=$vpc" --query 'VpcEndpoints[].VpcEndpointId' --output text); do
     act "VPC endpoint $id of $vpc" aws --region "$region" ec2 delete-vpc-endpoints --vpc-endpoint-ids "$id"
   done
-  # A managed interface ends with its cluster; EC2 will not let us delete it.
+  # EC2 manages a managed interface, so it is reported, not deleted. The VPC's
+  # cluster is already gone here: one still left can hold the VPC.
   while read -r eni; do
     [[ -n "$eni" ]] || continue
     id="$(jq -r '.id? // empty' <<<"$eni" 2>/dev/null || true)"
     [[ -n "$id" ]] || continue
     if [[ "$(jq -r '.managed // false' <<<"$eni" 2>/dev/null || echo false)" == true ]]; then
-      echo "network interface $id of $vpc ends with its cluster (EC2 manages it)"
+      echo "keep network interface $id of $vpc: EC2 manages it, and it can hold the VPC until EC2 removes it; a later reap tries the VPC again"
       continue
     fi
     act "network interface $id of $vpc" aws --region "$region" ec2 delete-network-interface --network-interface-id "$id"
@@ -288,14 +290,12 @@ while read -r item; do
   id="$(jq -r '.id? // empty' <<<"$item" 2>/dev/null || true)"
   [[ -n "$id" ]] || continue
   expired volume "$id" "$(jq -c '.tags? // []' <<<"$item" 2>/dev/null || echo '[]')" || continue
-  # Same as a managed machine: EC2 owns it with Auto Mode; the cluster delete ends it.
-  if [[ "$(jq -r '.managed // false' <<<"$item" 2>/dev/null || echo false)" == true ]]; then
-    echo "volume $id of run $run ends with its cluster (EC2 manages it)"
-    continue
-  fi
+  # A managed volume is tried too: EKS does not delete the volumes Auto Mode
+  # made for claims, so a skipped one could bill for good. EC2 may refuse;
+  # act reports that.
   act "volume $id" aws --region "$region" ec2 delete-volume --volume-id "$id"
 done < <(q ec2 describe-volumes ${m:+"$m"} --filters Name=tag:aerol:purpose,Values=k8s-phase0 Name=status,Values=available \
-  --query 'Volumes[].{id: VolumeId, tags: Tags, managed: Operator.Managed}' --output json | jq -c '.[]?')
+  --query 'Volumes[].{id: VolumeId, tags: Tags}' --output json | jq -c '.[]?')
 
 # --- the audit buckets -------------------------------------------------------------
 for b in $(q s3api list-buckets --query 'Buckets[].Name' --output text); do
