@@ -204,33 +204,6 @@ Every entry was re-verified against `main` at `704c9e74` on 2026-10-06.
 
 ---
 
-## reap.sh cannot see EKS Auto Mode's machines (integration harness, EKS)
-
-- **What:** `integration-tests/k8s/reap.sh` (the TTL reaper) finds
-  machines, unattached volumes and a VPC's free network interfaces with
-  filtered `describe-instances`, `describe-volumes` and
-  `describe-network-interfaces` calls. None asks EC2 for managed
-  resources (`--include-managed-resources`). So it cannot see EKS Auto
-  Mode's machines, which are EC2 managed instances, or the disks and
-  network interfaces EC2 manages with them. In accounts that had no
-  managed resources before AWS added the visibility setting, EC2 hides
-  them from filtered lists by default.
-- **Why it is safe today:** `reap.sh` could not end a managed machine
-  even if it saw one: EC2 does not let you terminate a managed instance.
-  EKS ends those machines when their cluster is deleted, and `reap.sh`
-  deletes an expired Auto Mode cluster (it has no node groups to wait
-  for). After the m4p-1205a run, EC2 no longer knew its machine's
-  network interface when asked by ID. The M4 leak check
-  (`integration-tests/k8s/m1/leak-check.sh`) does ask, and checks each ID
-  the run recorded, so a leftover fails the run.
-- **Fix sketch:** add the flag to the three lists, behind the same AWS
-  CLI 2.34.35 check (`leak-check.sh --cli-check`). Skip terminate for a
-  machine whose `Operator.Managed` is true, and report it as ending with
-  its cluster.
-- **Effort:** human S / CC S. **Priority:** P3.
-
----
-
 ## cluster.sh down's leftover cleanup cannot see EKS Auto Mode's disks and network interfaces (integration harness, EKS)
 
 - **What:** `remove_leftovers` in `integration-tests/k8s/cluster.sh`

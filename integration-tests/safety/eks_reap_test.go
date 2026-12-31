@@ -16,12 +16,14 @@ import (
 // fakeAWSAccount answers the reads reap.sh makes from FAKE_WORLD (things by
 // kind, each with its own tags), applies an EC2 tag filter the way EC2 does,
 // logs every call to FAKE_LOG, and fails the calls the world lists in
-// "fail".
+// "fail". A filtered EC2 list of machines, volumes or network interfaces
+// leaves out what is managed unless the call asks
+// (--include-managed-resources), matching accounts that hide managed
+// resources by default. FAKE_CLI sets aws --version (default 2.34.35).
 const fakeAWSAccount = `#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 open(os.environ["FAKE_LOG"], "a").write(" ".join(args) + "\n")
-W = json.load(open(os.environ["FAKE_WORLD"]))
 opts, pos, i = {}, [], 0
 while i < len(args):
     a = args[i]
@@ -33,6 +35,10 @@ while i < len(args):
         opts[a] = vals
     else:
         pos.append(a); i += 1
+if "--version" in opts:
+    print(os.environ.get("FAKE_CLI", "aws-cli/2.34.35 Python/3.13.11 Linux/6.8 exe/x86_64"))
+    sys.exit(0)
+W = json.load(open(os.environ["FAKE_WORLD"]))
 svc, op = (pos + ["", ""])[:2]
 def one(k): return (opts.get(k) or [""])[0]
 filt = {}
@@ -44,6 +50,9 @@ def text(xs): print("\t".join(xs))
 def fail(code): sys.stderr.write("An error occurred (%s)\n" % code); sys.exit(254)
 for f in W.get("fail", []):
     if f in " ".join(args) and op != "wait": fail("ResourceInUseException")
+asks = "--include-managed-resources" in opts
+def visible(things):
+    return [t for t in things if asks or not t.get("managed")]
 def tagged(things):
     out = []
     for t in things:
@@ -52,8 +61,10 @@ def tagged(things):
     return out
 G = lambda k: W.get(k, [])
 if svc == "configure": print("us-east-1")
-elif (svc, op) == ("ec2", "describe-instances"): print(json.dumps([{"id": t["id"], "tags": kv(t["tags"])} for t in tagged(G("instances"))]))
-elif (svc, op) == ("ec2", "describe-volumes"): print(json.dumps([{"id": t["id"], "tags": kv(t["tags"])} for t in tagged(G("volumes"))]))
+elif (svc, op) == ("ec2", "describe-instances"):
+    print(json.dumps([{"id": t["id"], "tags": kv(t["tags"]), "managed": bool(t.get("managed"))} for t in tagged(visible(G("instances")))]))
+elif (svc, op) == ("ec2", "describe-volumes"):
+    print(json.dumps([{"id": t["id"], "tags": kv(t["tags"]), "managed": bool(t.get("managed"))} for t in tagged(visible(G("volumes")))]))
 elif (svc, op) == ("ec2", "describe-vpcs"): print(json.dumps([{"id": t["id"], "tags": kv(t["tags"])} for t in tagged(G("vpcs"))]))
 elif (svc, op) == ("ec2", "describe-vpc-endpoints"):
     v = filt["vpc-id"][0]
@@ -64,7 +75,10 @@ elif (svc, op) == ("ec2", "describe-route-tables"): text(["rtb-" + filt["vpc-id"
 elif (svc, op) == ("ec2", "describe-security-groups"):
     if "--group-ids" in opts: print("[]")
     else: text(["sg-" + filt["vpc-id"][0]])
-elif (svc, op) == ("ec2", "describe-network-interfaces"): text([])
+elif (svc, op) == ("ec2", "describe-network-interfaces"):
+    v = (filt.get("vpc-id") or [None])[0]
+    enis = [t for t in visible(G("enis")) if v is None or t.get("vpc") == v]
+    print(json.dumps([{"id": t["id"], "managed": bool(t.get("managed"))} for t in enis]))
 elif (svc, op) == ("elbv2", "describe-load-balancers"): text([t["arn"] for t in G("lbs")])
 elif (svc, op) == ("elbv2", "describe-tags"): print(json.dumps([{"ResourceArn": t["arn"], "Tags": kv(t["tags"])} for t in G("lbs") if t["arn"] in opts["--resource-arns"]]))
 elif (svc, op) == ("eks", "list-clusters"): text([c["name"] for c in G("clusters")])
@@ -177,6 +191,9 @@ func TestReapJudgesEveryThingOnItsOwnTags(t *testing.T) {
 	}
 	out, calls := run()
 	for _, want := range []string{
+		// CLI new enough: the three EC2 lists ask for managed resources too.
+		"ec2 describe-instances --include-managed-resources --filters",
+		"ec2 describe-volumes --include-managed-resources --filters",
 		// The older run's VPC, its endpoint first: and nothing else of bank-1.
 		"ec2 delete-vpc-endpoints --vpc-endpoint-ids vpce-vpc-old",
 		"ec2 delete-vpc --vpc-id vpc-old",
@@ -250,5 +267,137 @@ func TestReapJudgesEveryThingOnItsOwnTags(t *testing.T) {
 	}
 	if !strings.Contains(out, "would remove machines i-dead i-gone") || !strings.Contains(out, "would remove VPC vpc-old") {
 		t.Errorf("a dry run did not say what would go:\n%s", out)
+	}
+}
+
+// reapWorld runs reap.sh against world with optional env (FAKE_CLI, DRY_RUN).
+// Returns stdout and the fake aws call log.
+func reapWorld(t *testing.T, world map[string]any, extra ...string) (string, string) {
+	t.Helper()
+	needTools(t, "python3", "jq")
+	dir := t.TempDir()
+	raw, err := json.Marshal(world)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worldFile, log := filepath.Join(dir, "world.json"), filepath.Join(dir, "calls.log")
+	if err := os.WriteFile(worldFile, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "aws"), []byte(fakeAWSAccount), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", k8sFile(t, "reap.sh"))
+	cmd.Env = append(append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"FAKE_WORLD="+worldFile, "FAKE_LOG="+log, "AWS_REGION=us-east-1"), extra...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("reap.sh: %v\n%s", err, out)
+	}
+	return string(out), readLog(t, log)
+}
+
+// EKS Auto Mode's machines (and their volumes and network interfaces) are
+// EC2-managed: the three lists ask for them on a new enough CLI, and a
+// managed one past its TTL is reported as ending with its cluster, never
+// terminated or deleted. An older CLI omits the flag so unmanaged cleanup
+// still runs (a CLI that rejected the flag would empty those lists).
+func TestReapSkipsManagedEC2Resources(t *testing.T) {
+	const past = "2020-01-01T00:00:00Z"
+	dead := harnessTags("auto-1", past)
+	type thing = map[string]any
+	world := map[string]any{
+		"instances": []thing{
+			{"id": "i-managed", "tags": dead, "managed": true},
+			{"id": "i-plain", "tags": dead},
+		},
+		"volumes": []thing{
+			{"id": "vol-managed", "tags": dead, "managed": true},
+			{"id": "vol-plain", "tags": dead},
+		},
+		"clusters": []thing{},
+		"vpcs": []thing{
+			{"id": "vpc-gone", "tags": dead},
+		},
+		"enis": []thing{
+			{"id": "eni-managed", "vpc": "vpc-gone", "managed": true},
+			{"id": "eni-plain", "vpc": "vpc-gone"},
+		},
+		"lbs":       []thing{},
+		"lambdas":   []thing{},
+		"loggroups": []thing{},
+		"repos":     []thing{},
+		"oidc":      []thing{},
+		"roles":     []thing{},
+		"buckets":   []thing{},
+		"schedules": []thing{},
+	}
+
+	out, calls := reapWorld(t, world)
+	for _, want := range []string{
+		"machine i-managed of run auto-1 ends with its cluster (EC2 manages it)",
+		"volume vol-managed of run auto-1 ends with its cluster (EC2 manages it)",
+		"network interface eni-managed of vpc-gone ends with its cluster (EC2 manages it)",
+		"removed machines i-plain",
+		"removed volume vol-plain",
+		"removed network interface eni-plain of vpc-gone",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("reap.sh did not say %q:\n%s", want, out)
+		}
+	}
+	for _, want := range []string{
+		"ec2 describe-instances --include-managed-resources --filters",
+		"ec2 describe-volumes --include-managed-resources --filters",
+		"ec2 describe-network-interfaces --include-managed-resources --filters",
+		"ec2 terminate-instances --instance-ids i-plain",
+		"ec2 delete-volume --volume-id vol-plain",
+		"ec2 delete-network-interface --network-interface-id eni-plain",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("reap.sh did not call %q", want)
+		}
+	}
+	for _, never := range []string{"i-managed", "vol-managed", "eni-managed"} {
+		for _, l := range strings.Split(calls, "\n") {
+			if strings.Contains(l, never) && (strings.Contains(l, "terminate-instances") ||
+				strings.Contains(l, "delete-volume") || strings.Contains(l, "delete-network-interface")) {
+				t.Errorf("reap.sh tried to remove managed %s: %s", never, l)
+			}
+		}
+	}
+
+	// An older CLI: no managed flag (would reject it and empty the lists),
+	// unmanaged cleanup unchanged; managed things stay hidden.
+	out, calls = reapWorld(t, world, "FAKE_CLI=aws-cli/2.34.34 Python/3.13.11 Linux/6.8 exe/x86_64")
+	if !strings.Contains(out, "older than 2.34.35") {
+		t.Errorf("reap.sh did not say an older CLI may hide managed machines:\n%s", out)
+	}
+	if strings.Contains(calls, "--include-managed-resources") {
+		t.Errorf("an older CLI must not get --include-managed-resources:\n%s", calls)
+	}
+	for _, want := range []string{
+		"ec2 terminate-instances --instance-ids i-plain",
+		"ec2 delete-volume --volume-id vol-plain",
+		"ec2 delete-network-interface --network-interface-id eni-plain",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("older CLI lost unmanaged cleanup %q", want)
+		}
+	}
+	for _, managed := range []string{"i-managed", "vol-managed", "eni-managed"} {
+		if strings.Contains(out, managed) {
+			t.Errorf("older CLI must not see managed %s:\n%s", managed, out)
+		}
+		for _, l := range strings.Split(calls, "\n") {
+			if strings.Contains(l, managed) && (strings.Contains(l, "terminate-instances") ||
+				strings.Contains(l, "delete-volume") || strings.Contains(l, "delete-network-interface")) {
+				t.Errorf("older CLI tried to remove managed %s: %s", managed, l)
+			}
+		}
 	}
 }

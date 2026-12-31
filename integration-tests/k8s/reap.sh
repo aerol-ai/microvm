@@ -20,13 +20,17 @@
 # can be used again: an older run's leftover past its TTL says nothing about
 # a live run of the same name, whose things carry their own, later TTL. A
 # thing of this harness with no TTL that parses is reported and kept.
-#   machines                         terminated
+#   machines                         terminated; a managed one (EKS Auto
+#                                    Mode) ends with its cluster: EC2 does
+#                                    not let us terminate it
 #   load balancers                   deleted (the controller's tags)
 #   clusters                         their node groups (each on its own tags),
 #                                    then the cluster once none is left
 #   the teardown Lambdas, their log groups, ECR repositories (with their
 #   images), OIDC providers, IAM roles (their policies and instance
-#   profiles first), unattached volumes      deleted
+#   profiles first), unattached volumes      deleted; a managed volume ends
+#                                    with its cluster, same as a managed
+#                                    network interface in a VPC
 #   the audit buckets                emptied with the governance bypass (the
 #                                    witness is GOVERNANCE-locked for this),
 #                                    then deleted
@@ -39,6 +43,13 @@
 # than an hour past has fired and does nothing more; that one is deleted.
 # A failure is reported and the reap goes on: one stuck thing never keeps
 # the rest running.
+#
+# EKS Auto Mode's machines (and the disks and network interfaces EC2 manages
+# with them) are left out of a filtered EC2 list unless the call asks for
+# them (--include-managed-resources). AWS CLI 2.34.35 is the first that can;
+# the version check is the same floor as leak-check.sh. An older CLI keeps
+# today's unmanaged cleanup: the flag is omitted, never passed to a CLI that
+# would reject it and empty the three lists.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # empty_versioned_bucket: run.sh's, tested in safety/empty_bucket_test.go.
@@ -51,6 +62,26 @@ case "${DRY_RUN:-0}" in
 esac
 region="${AWS_REGION:-$(aws configure get region 2>/dev/null || echo us-east-1)}"
 now="$(date -u +%s)"
+
+# Same floor as m1/leak-check.sh: AWS CLI 2.34.35 first has
+# --include-managed-resources. On an older CLI the three lists below omit
+# the flag so unmanaged cleanup still runs.
+need_cli=2.34.35
+cli_ok() {
+  local raw v a b c x y z
+  raw="$(aws --version 2>&1)"
+  raw="${raw%%$'\n'*}"
+  v="$(sed -n 's|^aws-cli/\([0-9][0-9]*\)\.\([0-9][0-9]*\)\.\([0-9][0-9]*\).*|\1 \2 \3|p' <<<"$raw")"
+  read -r a b c <<<"$v"
+  IFS=. read -r x y z <<<"$need_cli"
+  [[ -n "$v" ]] && (( a > x || (a == x && (b > y || (b == y && c >= z))) ))
+}
+m=""
+if cli_ok; then
+  m=--include-managed-resources
+else
+  echo "reap: this AWS CLI is older than $need_cli, so EKS Auto Mode's machines, volumes and network interfaces may be hidden; everything else is reaped as usual" >&2
+fi
 
 epoch_of() {
   date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null || date -u -d "$1" +%s
@@ -105,13 +136,22 @@ expired() {
 }
 
 reap_vpc() { # reap_vpc <vpc>
-  local vpc="$1" id sgs
+  local vpc="$1" id eni sgs
   for id in $(q ec2 describe-vpc-endpoints --filters "Name=vpc-id,Values=$vpc" --query 'VpcEndpoints[].VpcEndpointId' --output text); do
     act "VPC endpoint $id of $vpc" aws --region "$region" ec2 delete-vpc-endpoints --vpc-endpoint-ids "$id"
   done
-  for id in $(q ec2 describe-network-interfaces --filters "Name=vpc-id,Values=$vpc" Name=status,Values=available --query 'NetworkInterfaces[].NetworkInterfaceId' --output text); do
+  # A managed interface ends with its cluster; EC2 will not let us delete it.
+  while read -r eni; do
+    [[ -n "$eni" ]] || continue
+    id="$(jq -r '.id? // empty' <<<"$eni" 2>/dev/null || true)"
+    [[ -n "$id" ]] || continue
+    if [[ "$(jq -r '.managed // false' <<<"$eni" 2>/dev/null || echo false)" == true ]]; then
+      echo "network interface $id of $vpc ends with its cluster (EC2 manages it)"
+      continue
+    fi
     act "network interface $id of $vpc" aws --region "$region" ec2 delete-network-interface --network-interface-id "$id"
-  done
+  done < <(q ec2 describe-network-interfaces ${m:+"$m"} --filters "Name=vpc-id,Values=$vpc" Name=status,Values=available \
+    --query 'NetworkInterfaces[].{id: NetworkInterfaceId, managed: Operator.Managed}' --output json | jq -c '.[]?')
   for id in $(q ec2 describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$vpc" --query 'InternetGateways[].InternetGatewayId' --output text); do
     act "internet gateway $id from $vpc" aws --region "$region" ec2 detach-internet-gateway --internet-gateway-id "$id" --vpc-id "$vpc"
     act "internet gateway $id" aws --region "$region" ec2 delete-internet-gateway --internet-gateway-id "$id"
@@ -161,9 +201,15 @@ while read -r item; do
   # An answer of another shape is skipped, never a reason to stop.
   id="$(jq -r '.id? // empty' <<<"$item" 2>/dev/null || true)"
   [[ -n "$id" ]] || continue
-  if expired machine "$id" "$(jq -c '.tags? // []' <<<"$item" 2>/dev/null || echo '[]')"; then ids="$ids $id"; fi
-done < <(q ec2 describe-instances --filters Name=tag:aerol:purpose,Values=k8s-phase0 Name=instance-state-name,Values=pending,running,stopping,stopped \
-  --query 'Reservations[].Instances[].{id: InstanceId, tags: Tags}' --output json | jq -c '.[]?')
+  expired machine "$id" "$(jq -c '.tags? // []' <<<"$item" 2>/dev/null || echo '[]')" || continue
+  # Operator.Managed: EKS Auto Mode. EC2 refuses terminate; the cluster delete ends it.
+  if [[ "$(jq -r '.managed // false' <<<"$item" 2>/dev/null || echo false)" == true ]]; then
+    echo "machine $id of run $run ends with its cluster (EC2 manages it)"
+    continue
+  fi
+  ids="$ids $id"
+done < <(q ec2 describe-instances ${m:+"$m"} --filters Name=tag:aerol:purpose,Values=k8s-phase0 Name=instance-state-name,Values=pending,running,stopping,stopped \
+  --query 'Reservations[].Instances[].{id: InstanceId, tags: Tags, managed: Operator.Managed}' --output json | jq -c '.[]?')
 # shellcheck disable=SC2086
 [[ -z "$ids" ]] || act "machines$ids" aws --region "$region" ec2 terminate-instances --instance-ids $ids
 
@@ -241,9 +287,15 @@ while read -r item; do
   # An answer of another shape is skipped, never a reason to stop.
   id="$(jq -r '.id? // empty' <<<"$item" 2>/dev/null || true)"
   [[ -n "$id" ]] || continue
-  if expired volume "$id" "$(jq -c '.tags? // []' <<<"$item" 2>/dev/null || echo '[]')"; then act "volume $id" aws --region "$region" ec2 delete-volume --volume-id "$id"; fi
-done < <(q ec2 describe-volumes --filters Name=tag:aerol:purpose,Values=k8s-phase0 Name=status,Values=available \
-  --query 'Volumes[].{id: VolumeId, tags: Tags}' --output json | jq -c '.[]?')
+  expired volume "$id" "$(jq -c '.tags? // []' <<<"$item" 2>/dev/null || echo '[]')" || continue
+  # Same as a managed machine: EC2 owns it with Auto Mode; the cluster delete ends it.
+  if [[ "$(jq -r '.managed // false' <<<"$item" 2>/dev/null || echo false)" == true ]]; then
+    echo "volume $id of run $run ends with its cluster (EC2 manages it)"
+    continue
+  fi
+  act "volume $id" aws --region "$region" ec2 delete-volume --volume-id "$id"
+done < <(q ec2 describe-volumes ${m:+"$m"} --filters Name=tag:aerol:purpose,Values=k8s-phase0 Name=status,Values=available \
+  --query 'Volumes[].{id: VolumeId, tags: Tags, managed: Operator.Managed}' --output json | jq -c '.[]?')
 
 # --- the audit buckets -------------------------------------------------------------
 for b in $(q s3api list-buckets --query 'Buckets[].Name' --output text); do
