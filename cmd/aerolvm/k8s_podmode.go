@@ -564,6 +564,7 @@ type k8sAdmissionPolicyList struct {
 		Spec struct {
 			FailurePolicy    string            `json:"failurePolicy"`
 			MatchConstraints k8sAdmissionMatch `json:"matchConstraints"`
+			MatchConditions  []json.RawMessage `json:"matchConditions"`
 		} `json:"spec"`
 	} `json:"items"`
 }
@@ -625,10 +626,12 @@ type k8sAdmissionBindingList struct {
 	} `json:"items"`
 }
 
-// k8sVAPDenied is the API server's ValidatingAdmissionPolicy refusal, as
-// kubectl prints it. The policy name is in single quotes, so a name that
-// is a prefix of another does not match the longer one.
-var k8sVAPDenied = regexp.MustCompile(`ValidatingAdmissionPolicy '([^']+)' with binding '[^']+' denied request`)
+// k8sVAPDenied is the API server's ValidatingAdmissionPolicy refusal of a
+// pod, as kubectl prints it: the first form when the policy sets reason
+// Forbidden, the second when it sets none (both read off Kubernetes 1.37).
+// It is matched from the start of the line, so a webhook's message that
+// quotes the phrase does not count.
+var k8sVAPDenied = regexp.MustCompile(`^(?:Error from server \(Forbidden\): error when creating "STDIN": pods "[^"]*" is forbidden|The pods "[^"]*" is invalid: ): ValidatingAdmissionPolicy '([^']+)' with binding '[^']+' denied request`)
 
 // k8sRuntimeClassDryImage is never pulled: the dry run stops at admission.
 const k8sRuntimeClassDryImage = "alpine:3.20"
@@ -636,11 +639,12 @@ const k8sRuntimeClassDryImage = "alpine:3.20"
 // k8sRuntimeClasses checks the sandbox pods run where the install says.
 // Each RuntimeClass the workers name must exist, and an admission policy,
 // bound to deny, must refuse a pod in the sandbox namespace that names no
-// RuntimeClass, so no pod made there, by the worker or anyone, runs on the
-// cluster's default runtime by leaving the class out. The policy objects
-// show that a Deny binding covers the namespace; only a server-side dry
-// run shows that a pod with no class is refused. The dry run makes
-// nothing, so --no-probes still runs it, and it needs no AerolVM login.
+// RuntimeClass, so no pod made there runs on the cluster's default runtime
+// by leaving the class out. The policy objects show that a Deny binding
+// covers the namespace; only a server-side dry run shows that a pod with no
+// class is refused. The dry run is one pod made by the caller: a policy
+// whose expression lets another account or label through is not seen. It
+// makes nothing, so --no-probes still runs it, and it needs no AerolVM login.
 func k8sRuntimeClasses(ctx context.Context, env k8sEnv, pm *k8sPodModeInstall, nsLabels map[string]string) k8sCheck {
 	const name = k8sRuleRuntimeClasses
 	var bad []string
@@ -679,13 +683,15 @@ func k8sRuntimeClasses(ctx context.Context, env k8sEnv, pm *k8sPodModeInstall, n
 			denies[b.Spec.PolicyName] = true
 		}
 	}
+	// The policies that cover the namespace, each with whether it has
+	// matchConditions, which may leave some pods out.
 	scoped := map[string]bool{}
 	for _, p := range policies.Items {
 		s := p.Spec
 		if !denies[p.Metadata.Name] || s.FailurePolicy == "Ignore" || !s.MatchConstraints.coversPodCreates(nsLabels, false) {
 			continue
 		}
-		scoped[p.Metadata.Name] = true
+		scoped[p.Metadata.Name] = len(s.MatchConditions) > 0
 	}
 	if len(scoped) == 0 {
 		bad = append(bad, "no ValidatingAdmissionPolicy bound to Deny covers pod creates in "+pm.sandboxNS)
@@ -726,11 +732,9 @@ func k8sRuntimeClassDryRun(ctx context.Context, env k8sEnv, pm *k8sPodModeInstal
 			return k8sCheck{Name: k8sRuleRuntimeClasses, Result: k8sFail,
 				Detail: "a dry run of a pod with no RuntimeClass in " + pm.sandboxNS + " was admitted"}
 		case slices.Contains(pm.classes, class):
-			if controlErr != nil {
-				return unproven("the control pod with RuntimeClass " + pm.classes[0] + " was refused: " + controlErr.Error())
-			}
-			return k8sCheck{Name: k8sRuleRuntimeClasses, Result: k8sPass,
-				Detail: fmt.Sprintf("RuntimeClass %s; a dry run of a pod with no RuntimeClass was given %s by the cluster", strings.Join(pm.classes, ", "), class)}
+			// The pod reached the policies with a class, so none was tried,
+			// and what set it may not always run.
+			return unproven("the cluster gave a pod with no RuntimeClass the class " + class + ", so no admission policy was tested")
 		default:
 			return k8sCheck{Name: k8sRuleRuntimeClasses, Result: k8sFail,
 				Detail: fmt.Sprintf("a dry run of a pod with no RuntimeClass in %s was given RuntimeClass %s, which the workers do not name", pm.sandboxNS, class)}
@@ -740,12 +744,14 @@ func k8sRuntimeClassDryRun(ctx context.Context, env k8sEnv, pm *k8sPodModeInstal
 		return unproven("the control pod with RuntimeClass " + pm.classes[0] + " was refused: " + controlErr.Error())
 	}
 	by := k8sVAPDeniedName(noneErr.Error())
-	if by == "" || !scoped[by] {
-		why := noneErr.Error()
-		if by != "" {
-			why = "ValidatingAdmissionPolicy " + by + " refused a pod with no RuntimeClass, and that policy is not one this check holds to the sandbox namespace: " + noneErr.Error()
-		}
-		return unproven(why)
+	conditions, ok := scoped[by]
+	switch {
+	case by == "":
+		return unproven(noneErr.Error())
+	case !ok:
+		return unproven("ValidatingAdmissionPolicy " + by + " refused a pod with no RuntimeClass, and that policy is not one this check holds to the sandbox namespace: " + noneErr.Error())
+	case conditions:
+		return unproven("ValidatingAdmissionPolicy " + by + " refused a pod with no RuntimeClass, but its matchConditions may leave other pods out")
 	}
 	return k8sCheck{Name: k8sRuleRuntimeClasses, Result: k8sPass,
 		Detail: fmt.Sprintf("RuntimeClass %s; ValidatingAdmissionPolicy %s", strings.Join(pm.classes, ", "), by)}
@@ -806,11 +812,21 @@ func k8sDryRunClass(raw []byte) (string, error) {
 }
 
 // k8sVAPDeniedName is the ValidatingAdmissionPolicy named in a refusal, ""
-// when the refusal is not one.
+// when the refusal is not one. Only the API server's own error line is read:
+// kubectl prints warnings first, and those can carry any text.
 func k8sVAPDeniedName(msg string) string {
-	m := k8sVAPDenied.FindStringSubmatch(msg)
-	if m == nil {
+	// kubectlRun puts the command it ran before kubectl's stderr.
+	if _, stderr, ok := strings.Cut(msg, " -f -: "); ok {
+		msg = stderr
+	}
+	for line := range strings.Lines(msg) {
+		if strings.HasPrefix(line, "Warning: ") {
+			continue
+		}
+		if m := k8sVAPDenied.FindStringSubmatch(line); m != nil {
+			return m[1]
+		}
 		return ""
 	}
-	return m[1]
+	return ""
 }

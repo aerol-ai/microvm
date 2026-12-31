@@ -450,7 +450,7 @@ func refuseRuntimeDry(err error) func([]byte) ([]byte, error) {
 // dry run is a server-side create that makes nothing.
 func TestK8sRuntimeClassDryRun(t *testing.T) {
 	vap := func(policy string) error {
-		return errors.New(`Error from server (Forbidden): error when creating "STDIN": ValidatingAdmissionPolicy '` + policy + `' with binding '` + policy + `' denied request: sandbox pods must name a RuntimeClass`)
+		return errors.New(`kubectl create --dry-run=server -o json -f -: Error from server (Forbidden): error when creating "STDIN": pods "x" is forbidden: ValidatingAdmissionPolicy '` + policy + `' with binding '` + policy + `' denied request: sandbox pods must name a RuntimeClass`)
 	}
 	for _, tc := range []struct {
 		name   string
@@ -498,24 +498,30 @@ func TestK8sRuntimeClassDryRun(t *testing.T) {
 		}, nil, k8sSkip, "not proven: the control pod with RuntimeClass gvisor was refused", true},
 		{"mutation to an allowed class", func(f *fakeK8s) {
 			f.runtimeDry = admitRuntimeDry("runc")
-		}, nil, k8sPass, "was given runc by the cluster", true},
+		}, nil, k8sSkip, "not proven: the cluster gave a pod with no RuntimeClass the class runc, so no admission policy was tested", true},
+		{"mutation to an allowed class over a policy about something else", func(f *fakeK8s) {
+			f.admissionPolicies = strings.Replace(f.admissionPolicies, `has(object.spec.runtimeClassName) && object.spec.runtimeClassName in`, `object.spec.hostNetwork != true &&`, 1)
+			f.runtimeDry = admitRuntimeDry("runc")
+		}, nil, k8sSkip, "so no admission policy was tested", true},
+		{"the policy's refusal with no reason set", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(errors.New(`kubectl --context prod create --dry-run=server -o json -f -: The pods "x" is invalid: : ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'aerolvm-sandbox-runtime-class' denied request: no class`))
+		}, nil, k8sPass, "ValidatingAdmissionPolicy aerolvm-sandbox-runtime-class", true},
+		{"a warning before the policy's refusal", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(errors.New("kubectl create --dry-run=server -o json -f -: Warning: Validation failed for ValidatingAdmissionPolicy 'other' with binding 'other': no\n" +
+				`The pods "x" is invalid: : ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'b' denied request: no class`))
+		}, nil, k8sPass, "ValidatingAdmissionPolicy aerolvm-sandbox-runtime-class", true},
+		{"a warning that quotes the refusal, then a timeout", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(errors.New("kubectl create --dry-run=server -o json -f -: Warning: ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'b' denied request: x\nError from server (Timeout): timed out"))
+		}, nil, k8sSkip, "not proven: ", true},
+		{"a webhook whose message quotes the refusal", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(errors.New(`kubectl create --dry-run=server -o json -f -: Error from server (Forbidden): error when creating "STDIN": admission webhook "w" denied the request: ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'b' denied request: x`))
+		}, nil, k8sSkip, "not proven: ", true},
+		{"a refusal by a policy with matchConditions", func(f *fakeK8s) {
+			f.admissionPolicies = strings.Replace(f.admissionPolicies, `"failurePolicy":"Fail"`, `"failurePolicy":"Fail","matchConditions":[{"name":"not-the-worker","expression":"request.userInfo.username != 'worker'"}]`, 1)
+		}, nil, k8sSkip, "its matchConditions may leave other pods out", true},
 		{"mutation to another class", func(f *fakeK8s) {
 			f.runtimeDry = admitRuntimeDry("kata")
 		}, nil, k8sFail, "was given RuntimeClass kata", true},
-		{"mutation to an allowed class, control refused", func(f *fakeK8s) {
-			f.runtimeDry = func(stdin []byte) ([]byte, error) {
-				var pod struct {
-					Spec struct {
-						RuntimeClassName string `json:"runtimeClassName"`
-					} `json:"spec"`
-				}
-				_ = json.Unmarshal(stdin, &pod)
-				if pod.Spec.RuntimeClassName != "" {
-					return nil, errors.New("control refused")
-				}
-				return admitRuntimeDry("runc")(stdin)
-			}
-		}, nil, k8sSkip, "not proven: the control pod with RuntimeClass gvisor was refused", true},
 		{"the dry run of a pod with no class gave no JSON", func(f *fakeK8s) {
 			f.runtimeDry = func([]byte) ([]byte, error) { return []byte("pod created (server dry run)"), nil }
 		}, nil, k8sSkip, "not proven: the dry run of a pod with no RuntimeClass gave no pod", true},
@@ -614,8 +620,10 @@ func TestK8sRuntimeClassDryPods(t *testing.T) {
 		sc := c["securityContext"].(map[string]any)
 		caps, _ := sc["capabilities"].(map[string]any)
 		drop, _ := caps["drop"].([]any)
-		if sc["allowPrivilegeEscalation"] != false || len(drop) != 1 || drop[0] != "ALL" {
-			t.Fatalf("pod %d is not restricted: %v", i, sc)
+		psc, _ := spec["securityContext"].(map[string]any)
+		seccomp, _ := psc["seccompProfile"].(map[string]any)
+		if sc["runAsNonRoot"] != true || seccomp["type"] != "RuntimeDefault" || sc["allowPrivilegeEscalation"] != false || len(drop) != 1 || drop[0] != "ALL" {
+			t.Fatalf("pod %d is not restricted: %v %v", i, psc, sc)
 		}
 	}
 	var a, b map[string]any

@@ -2294,12 +2294,11 @@ the worker egress policy it checks:
     dry run of a pod with no RuntimeClass there must be refused by that
     policy, and a control pod that names one of those classes must be
     admitted. The dry run makes nothing, so --no-probes still runs it, and
-    it needs no AerolVM login. If the cluster's own mutation gives the pod
-    one of those classes, that is a pass that says so. If the dry run
-    cannot answer (no right to create pods, a quota, Pod Security, a
-    webhook that does not support dry run, a timeout, or a refused
-    control), the rule is "not proven" (a skip). It needs create on pods
-    in the sandbox namespace.
+    it needs no AerolVM login. If the dry run cannot answer (no right to
+    create pods, a quota, Pod Security, a webhook that does not support
+    dry run, a timeout, a refused control, a cluster that fills in the
+    class itself, or a policy with matchConditions), the rule is "not
+    proven" (a skip). It needs create on pods in the sandbox namespace.
 The probe then uses the runtimes the install offers, unless
 --probe-runtimes is given.
 

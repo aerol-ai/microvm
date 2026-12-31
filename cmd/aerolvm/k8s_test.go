@@ -366,7 +366,7 @@ func (f *fakeK8s) runtimeDryDefault(stdin []byte) ([]byte, error) {
 		return nil, err
 	}
 	if pod.Spec.RuntimeClassName == "" {
-		return nil, errors.New(`Error from server (Forbidden): error when creating "STDIN": ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'aerolvm-sandbox-runtime-class' denied request: AerolVM sandbox pods in aerolvm-sandboxes must name one of the RuntimeClasses gvisor, runc`)
+		return nil, errors.New(`kubectl create --dry-run=server -o json -f -: Error from server (Forbidden): error when creating "STDIN": pods "x" is forbidden: ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'aerolvm-sandbox-runtime-class' denied request: AerolVM sandbox pods in aerolvm-sandboxes must name one of the RuntimeClasses gvisor, runc`)
 	}
 	return stdin, nil
 }
