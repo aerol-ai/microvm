@@ -35,10 +35,10 @@ func settingsCluster(f *v1.FleetTicketSpec) *v1.AerolCluster {
 // from this code (sha256 of NAME=len:value lines, in the names' order).
 func TestSettingsDigest(t *testing.T) {
 	// The link endpoints were added last (#2199), then the shared-zone
-	// opt-in (#2207): a name is only ever added at the end, so the
-	// digests below did not move.
+	// opt-in (#2207), then the backup recipients file (#2667): a name
+	// is only ever added at the end, so the digests below did not move.
 	if want := []string{"SB_CLUSTER_EDGE_DOMAIN", "SB_CLUSTER_EDGE_DENY", "SB_CLUSTER_EDGE_HOST_ZONES", "SB_FLEET_CELL_ID", "SB_FLEET_TICKET_KEY", "SB_FLEET_TICKET_KEY_NEXT", "SB_CLUSTER_LINK_ENDPOINTS",
-		"SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE"}; !slices.Equal(serverSettingEnvNames, want) {
+		"SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE", "SB_BACKUP_RECIPIENTS_FILE"}; !slices.Equal(serverSettingEnvNames, want) {
 		t.Fatalf("names = %q, want %q", serverSettingEnvNames, want)
 	}
 	all := map[string]string{

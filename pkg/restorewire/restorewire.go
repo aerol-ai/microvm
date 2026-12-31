@@ -63,12 +63,16 @@ const (
 	// CopyNotPrivate: the target disk's file system cannot keep that copy
 	// private (no POSIX owners or modes).
 	CopyNotPrivate = "CopyNotPrivate"
+	// NoBackupKey: the backup is encrypted, and no --identity given opens
+	// it: none was given, it is not one of the backup's recipients, or its
+	// KMS key refused this machine.
+	NoBackupKey = "NoBackupKey"
 )
 
 // Codes are every code above.
 var Codes = []string{Checksum, TargetNotEmpty, BadArchive, NoClusterID, ClusterID, NodeID, NotAServer,
 	BackupTooNew, NoNodeTLS, NodeTLSMismatch, Layout, WALDirUnusable, WALDirNotEmpty, ArchiveChanged, NoSpace,
-	NoAdvertise, CopyNotPrivate}
+	NoAdvertise, CopyNotPrivate, NoBackupKey}
 
 const linePrefix = "sandboxd restore: refused ("
 

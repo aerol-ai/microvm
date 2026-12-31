@@ -484,6 +484,7 @@ var supportEventReasons = supportWords(
 	// The cell's backup schedule (backup.go). Why a run failed is in the
 	// message, not the reason.
 	"BackupScheduled", "BackupFailed", "BackupNotSupported",
+	"BackupRecipientsSet", "BackupRecipientsRewritten",
 	"Pending", "Joining", "Serving", "Restarting", "Draining", "Decommissioning", "Removed",
 	"Suspect", "Dead", "Maintenance",
 )

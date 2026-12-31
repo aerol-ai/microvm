@@ -16,11 +16,13 @@ import (
 	"syscall"
 	"time"
 
+	"filippo.io/age"
 	"golang.org/x/sys/unix"
 
 	"github.com/aerol-ai/microvm/internal/nodeupgrade"
 	"github.com/aerol-ai/microvm/internal/raftlogdir"
 	"github.com/aerol-ai/microvm/internal/rootfolder"
+	"github.com/aerol-ai/microvm/pkg/backupcrypt"
 )
 
 // RestoreOptions is one `sandboxd restore`.
@@ -32,6 +34,13 @@ type RestoreOptions struct {
 	// Force is the operator's acknowledgement that this is the node to
 	// overwrite.
 	Force bool
+	// Identities open an encrypted archive (pkg/backupcrypt ParseIdentity:
+	// an age key file, or a KMS key). A plain archive needs none.
+	Identities []age.Identity
+	// SHA256, when set, is the archive's SHA-256 (hex): the restore's copy
+	// must match it. A decrypted copy of an encrypted backup restores
+	// only with it (checkEncryptedFor).
+	SHA256 string
 	// Start starts sandboxd after a restore into / and waits for /health.
 	Start         bool
 	HealthTimeout time.Duration
@@ -99,6 +108,9 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 	if o.Input == "" {
 		return res, usageErr("--input is required")
 	}
+	if o.SHA256 != "" && !sha256Hex.MatchString(o.SHA256) {
+		return res, usageErr("--sha256 must be the archive's SHA-256, 64 hex characters")
+	}
 	if !o.Force {
 		return res, usageErr("refusing to restore without --force; stop sandboxd and confirm this is the intended target")
 	}
@@ -134,9 +146,22 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 			testHookRestore("copied", o.Input)
 		}
 	}
-	idx, err := scanArchive(in.reader())
+	if o.SHA256 != "" && !strings.EqualFold(in.sum, o.SHA256) {
+		return res, fmt.Errorf("%s: the archive's SHA-256 is %s, not %s: a damaged or wrong file", o.Input, in.sum, strings.ToLower(o.SHA256))
+	}
+	plain, format, err := in.open(o.Identities)
 	if err != nil {
 		return res, fmt.Errorf("%s: %w", o.Input, err)
+	}
+	idx, err := scanArchive(plain)
+	if err == nil {
+		err = checkEncryptedFor(idx, format, o.SHA256 != "")
+	}
+	if err != nil {
+		return res, fmt.Errorf("%s: %w", o.Input, err)
+	}
+	if to := idx.manifestValue(manifestEncryptedFor); to != "" && format == backupcrypt.FormatPlain {
+		fmt.Fprintf(o.Out, "note: %s is a decrypted copy of a backup encrypted for %s, with the SHA-256 given\n", o.Input, to)
 	}
 	// In privilege mode split, on this node or on the one backed up,
 	// sandboxd's user owns some of the folders the archive lands in
@@ -189,7 +214,11 @@ func Restore(ctx context.Context, o RestoreOptions) (RestoreResult, error) {
 		if testHookRestore != nil {
 			testHookRestore("scanned", o.Input)
 		}
-		r.err = r.extract(in.reader())
+		// The scan read to the end, so a key that opened the archive then
+		// opens it again.
+		if plain, _, r.err = in.open(o.Identities); r.err == nil {
+			r.err = r.extract(plain)
+		}
 	}
 	if r.err != nil {
 		r.putBack()
@@ -1239,3 +1268,28 @@ func removeNonDir(p string) error {
 	}
 	return os.Remove(p)
 }
+
+// manifestEncryptedFor is the manifest line that names the recipients of
+// an encrypted backup (Backup).
+const manifestEncryptedFor = "encrypted_for"
+
+// checkEncryptedFor holds an archive's format to its manifest. An age
+// file whose manifest names no recipients (encrypted_for) was not written
+// by a server: anyone with a recipient's public key can make one. A plain
+// archive that names them is a copy someone decrypted (aerolvm backup
+// decrypt). Anyone who can write the bucket could forge one of those too,
+// so it restores only with the SHA-256 the decrypt printed (shaChecked:
+// the copy matched --sha256).
+func checkEncryptedFor(idx *archiveIndex, format string, shaChecked bool) error {
+	to := idx.manifestValue(manifestEncryptedFor)
+	switch {
+	case format == backupcrypt.FormatAge && to == "":
+		return fmt.Errorf("an encrypted archive whose manifest names no recipients (%s): not one a server wrote", manifestEncryptedFor)
+	case format == backupcrypt.FormatPlain && to != "" && !shaChecked:
+		return fmt.Errorf("%w: it is a decrypted copy of a backup encrypted for %s. Restore it with --sha256 and the SHA-256 that aerolvm backup decrypt printed (and wrote to <output>.sha256)", ErrDecryptedCopyNeedsSHA256, to)
+	}
+	return nil
+}
+
+// ErrDecryptedCopyNeedsSHA256: a decrypted copy given with no --sha256.
+var ErrDecryptedCopyNeedsSHA256 = errors.New("a decrypted copy restores only with its SHA-256")

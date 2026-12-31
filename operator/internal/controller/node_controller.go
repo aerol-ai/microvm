@@ -441,7 +441,7 @@ func (r *NodeReconciler) createPod(ctx context.Context, c *v1.AerolCluster, n *v
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 	in := StampInput{Cluster: c, Node: n, Namespace: ns, Version: version, Bootstrap: bootstrap, Maintenance: maint,
-		JoinURL: r.JoinURL, JoinCA: joinCA}
+		JoinURL: r.JoinURL, JoinCA: joinCA, SharedOperator: r.TrialsOnly}
 	if n.Spec.Role == v1.RoleServer {
 		in.PVC = PVCName(n.Name)
 		// The data claim says whether this server has a log claim

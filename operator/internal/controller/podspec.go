@@ -252,6 +252,11 @@ type StampInput struct {
 	// JoinCA (PEM) the CA it trusts the answer by: a joining pod's only.
 	JoinURL string
 	JoinCA  []byte
+	// SharedOperator is set by a shared operator (TrialsOnly): its pods run
+	// as default or the node account only (the trial-cells fence), so a
+	// server never takes <cluster>-server for its backup key
+	// (serverAccountForBackup).
+	SharedOperator bool
 }
 
 // Stamp makes node's pod from its role's template.
@@ -311,6 +316,8 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 		if in.LogPVC != "" {
 			useLogPVC(&pod.Spec, in.LogPVC)
 		}
+		// The cell's backup recipients, read at each backup (#2667).
+		useBackupRecipients(&pod.Spec, c)
 	case v1.RoleGateway:
 		mergeSelector(&pod.Spec, c.Spec.Gateways.NodeSelector)
 		pod.Spec.Tolerations = append(pod.Spec.Tolerations, c.Spec.Gateways.Tolerations...)

@@ -66,8 +66,9 @@ var restoreKeep = map[string]bool{EtcVolume: true, StateVolume: true, "tmp": tru
 // sees the layout server 0's sandboxd will open), cut down to the restore:
 // one container with setup's rights (no privilege, a read-only root, no
 // capability), no Kubernetes API token, no Secret in its environment, and
-// only the claims, the backup and the certificate to compare.
-func restorePod(t corev1.PodTemplateSpec, c *v1.AerolCluster, logPVC string) (*corev1.Pod, error) {
+// only the claims, the backup and the certificate to compare. shared:
+// the operator is a shared one (StampInput.SharedOperator).
+func restorePod(t corev1.PodTemplateSpec, c *v1.AerolCluster, logPVC string, shared bool) (*corev1.Pod, error) {
 	rf := c.Spec.Servers.RestoreFrom
 	server0 := ServerName(c.Name, 0)
 	n := &v1.AerolNode{ObjectMeta: metav1.ObjectMeta{Name: server0, Namespace: c.Namespace},
@@ -78,7 +79,7 @@ func restorePod(t corev1.PodTemplateSpec, c *v1.AerolCluster, logPVC string) (*c
 		return nil, fmt.Errorf("the server template has no %s container", AgentContainer)
 	}
 	in := StampInput{Cluster: c, Node: n, Namespace: c.Namespace, Version: newNodeVersion(c), Maintenance: true,
-		PVC: PVCName(server0), LogPVC: logPVC}
+		PVC: PVCName(server0), LogPVC: logPVC, SharedOperator: shared}
 	pod, err := Stamp(t, in)
 	if err != nil {
 		return nil, err
@@ -275,7 +276,7 @@ func (r *ClusterReconciler) startRestorePod(ctx context.Context, c *v1.AerolClus
 			return nil
 		}
 	}
-	pod, err := restorePod(tpl, c, data.Annotations[AnnotationLogClaim])
+	pod, err := restorePod(tpl, c, data.Annotations[AnnotationLogClaim], r.TrialsOnly)
 	if err != nil {
 		r.setCondition(c, CondRestore, metav1.ConditionUnknown, ReasonNoTemplate, "the server pod template: "+err.Error())
 		return nil

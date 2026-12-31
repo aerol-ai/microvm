@@ -230,9 +230,20 @@ const skipContainers = "eks.amazonaws.com/skip-containers"
 // the chart sets for the audit store's role, which otherwise keeps every
 // container but the agent from it: with no role, setup fails and the
 // server never starts.
+//
+// A server of a cell whose backups name a KMS key runs as <cluster>-server
+// too (serverAccountForBackup), when it would run as the default account:
+// only the agent calls KMS for a backup, so the skip list stays.
 func useServerAccount(pod *corev1.Pod, in StampInput) {
 	c := in.Cluster
-	if !controlOnly(c) || in.Node.Spec.Role != v1.RoleServer || controlRing(c).Custody != custodyWrapped {
+	if !controlOnly(c) || in.Node.Spec.Role != v1.RoleServer {
+		return
+	}
+	if controlRing(c).Custody != custodyWrapped {
+		if serverAccountForBackup(c, in.SharedOperator) && onDefaultAccount(pod) {
+			pod.Spec.ServiceAccountName = ServerServiceAccount(c.Name)
+			pod.Spec.AutomountServiceAccountToken = ptr(false)
+		}
 		return
 	}
 	pod.Spec.ServiceAccountName = ServerServiceAccount(c.Name)
@@ -265,14 +276,20 @@ func useServerAccount(pod *corev1.Pod, in StampInput) {
 // for a shared operator, every namespace), where the operator has no
 // right to list ServiceAccounts and needs none. One of that name the cell
 // does not own is never taken over: its rights would reach the servers.
+//
+// A cell whose backups name a KMS key gets it too (serverAccountForBackup).
+// With no key store its annotations are not the spec's, which names none:
+// they are left as they are, so an IRSA role an admin put there stays.
 func (r *ClusterReconciler) ensureServerAccount(ctx context.Context, c *v1.AerolCluster) error {
-	if !controlOnly(c) || controlRing(c).Custody != custodyWrapped {
+	wrapped := controlOnly(c) && controlRing(c).Custody == custodyWrapped
+	if !wrapped && !serverAccountForBackup(c, r.TrialsOnly) {
 		return nil
 	}
 	var ann map[string]string
 	if ks := c.Spec.Orchestrator.ControlOnly.KeyStore; ks != nil {
 		ann = ks.ServiceAccountAnnotations
 	}
+	ownAnnotations := wrapped || c.Spec.Orchestrator.ControlOnly.KeyStore != nil
 	key := types.NamespacedName{Namespace: c.Namespace, Name: ServerServiceAccount(c.Name)}
 	var sa corev1.ServiceAccount
 	err := r.apiReader().Get(ctx, key, &sa)
@@ -291,6 +308,9 @@ func (r *ClusterReconciler) ensureServerAccount(ctx context.Context, c *v1.Aerol
 	}
 	if !metav1.IsControlledBy(&sa, c) {
 		return fmt.Errorf("ServiceAccount %s exists and is not this cell's: its servers would run as it, so the operator does not take it over. Delete or rename it", key.Name)
+	}
+	if !ownAnnotations {
+		ann = sa.Annotations
 	}
 	if maps.Equal(sa.Annotations, ann) && sa.AutomountServiceAccountToken != nil && !*sa.AutomountServiceAccountToken {
 		return nil
