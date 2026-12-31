@@ -467,7 +467,7 @@ To turn enterprise mode off, do the same after that upgrade: replace the gateway
 `aerolvm k8s verify` checks a running install against the rules above. It needs:
 
 - the [`aerolvm` CLI](/cli/#install), v0.7.1 or later;
-- a kubectl context that can read pods, NetworkPolicies, namespaces and nodes, and in cluster mode RoleBindings, ClusterRoleBindings, Roles and ClusterRoles;
+- a kubectl context that can read pods, NetworkPolicies, namespaces and nodes, and in cluster mode RoleBindings, ClusterRoleBindings, Roles and ClusterRoles. In pod mode it also needs to create pods in the sandbox namespace: that create is a server-side dry run, which makes nothing;
 - `SB_API_URL` and `SB_PAT_TOKEN` pointing at the install. It makes a few short-lived test sandboxes: one for each runtime it tests, and in cluster pod mode one or two more. It deletes them after. Ctrl-C stops it and deletes them first; a second Ctrl-C stops it at once and names any it leaves, to delete with `aerolvm destroy <name>`. Each test sandbox also deletes itself after 30 idle minutes, in case verify cannot. In enterprise mode, use an admin API token, or point it at a server through `kubectl port-forward`.
 
 ```bash title="Your machine, cluster mode"
@@ -539,11 +539,11 @@ It also prints the runtimes each pool's workers will offer, and whether Firecrac
 **In [pod mode](/kubernetes/pod-mode/)** it finds pod mode from the worker pods' own settings, and no pod may be privileged at all. In place of the privileged worker namespace and the worker egress policy, it checks:
 
 - the worker namespace enforces `restricted`, and the sandbox namespace `baseline` or `restricted`;
-- the worker's account may only create, delete, get, list and watch pods in the sandbox namespace, and read the cluster's OIDC keys. Your kubectl context also needs to read RoleBindings, ClusterRoleBindings, Roles, ClusterRoles, RuntimeClasses and ValidatingAdmissionPolicies;
+- the worker's account may only create, delete, get, list and watch pods in the sandbox namespace, and read the cluster's OIDC keys. Your kubectl context also needs to read RoleBindings, ClusterRoleBindings, Roles, ClusterRoles, RuntimeClasses and ValidatingAdmissionPolicies, and to create pods in the sandbox namespace (a server-side dry run, which makes nothing);
 - a NetworkPolicy limits every sandbox pod both ways, none lets one sandbox pod reach another, and the workers count on it (`podMode.networkPolicyEnforced`);
 - in cluster mode, each worker has its own gateway policy, and no policy lets sandbox pods reach another worker's gateway;
 - in cluster mode, a test sandbox reaches its own worker's gateway, and no other worker's gateway answers it on any port. A connection or a DNS reply fails the line. Only a try that times out counts as closed. A port that refuses at once gives "not proven", because some networks refuse blocked traffic instead of dropping it. The test needs another worker that runs a sandbox before and after it. When no other worker runs one, verify starts a second test sandbox on another worker for the test, in another zone when your workers span zones, and deletes it after. If it cannot (no room, a quota, or it keeps landing on the test's own worker), the line says "not proven" with the reason, and does not fail the run;
-- each RuntimeClass in `podMode.runtimeClasses` exists, and an admission policy refuses a sandbox pod that names none.
+- each RuntimeClass in `podMode.runtimeClasses` exists, and a ValidatingAdmissionPolicy bound to Deny covers pod creates in the sandbox namespace. Verify then dry-runs two pods there: one with no RuntimeClass, which that policy must refuse, and a control that names one of those classes, which must be admitted. The dry run makes nothing, so `--no-probes` still runs it. If the cluster's own mutation gives the first pod one of those classes, the line passes and says so. If the dry run cannot answer (no right to create pods, a quota, Pod Security, a webhook, a timeout, or a refused control), the line says "not proven" and does not fail the run.
 
 Its test sandboxes then use the runtimes the install offers, unless you pass `--probe-runtimes`. If your network plugin ignores NetworkPolicy, they reach the Kubernetes API, and the run fails.
 

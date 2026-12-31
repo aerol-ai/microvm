@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -287,7 +289,7 @@ func TestK8sVerifyPodModeFailures(t *testing.T) {
 		}, k8sRuleRuntimeClasses, "the workers name no RuntimeClass"},
 		{"the admission policy only warns", false, func(f *fakeK8s) {
 			f.admissionBindings = strings.Replace(f.admissionBindings, `"Deny"`, `"Warn","Audit"`, 1)
-		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny makes a pod in aerolvm-sandboxes name a RuntimeClass"},
+		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny covers pod creates in aerolvm-sandboxes"},
 		{"the admission policy lets a failure through", false, func(f *fakeK8s) {
 			f.admissionPolicies = strings.Replace(f.admissionPolicies, `"failurePolicy":"Fail"`, `"failurePolicy":"Ignore"`, 1)
 		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny"},
@@ -314,7 +316,10 @@ func TestK8sVerifyPodModeFailures(t *testing.T) {
 		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny"},
 		{"the admission policy checks something else", false, func(f *fakeK8s) {
 			f.admissionPolicies = strings.Replace(f.admissionPolicies, `has(object.spec.runtimeClassName) && object.spec.runtimeClassName in`, `object.spec.hostNetwork != true &&`, 1)
-		}, k8sRuleRuntimeClasses, "no ValidatingAdmissionPolicy bound to Deny"},
+			// The expression no longer refuses a pod with no class, so the
+			// dry run admits it: the text of the policy is not the check.
+			f.runtimeDry = func(stdin []byte) ([]byte, error) { return stdin, nil }
+		}, k8sRuleRuntimeClasses, "was admitted"},
 		{"admission policies that cannot be read", false, func(f *fakeK8s) { f.admissionPolicies = "" }, k8sRuleRuntimeClasses, "admission policies: forbidden"},
 		{"admission bindings kubectl cannot parse", false, func(f *fakeK8s) { f.admissionBindings = "nope" }, k8sRuleRuntimeClasses, "admission policies: "},
 
@@ -378,5 +383,316 @@ func TestK8sVerifyPodModeCommand(t *testing.T) {
 	// No pods, no pod mode.
 	if pm := k8sPodModeOf(nil); pm != nil {
 		t.Fatalf("no pods: %+v", pm)
+	}
+}
+
+// k8sDryPodClass is the RuntimeClass on a dry-run pod, "" when it names none.
+func k8sDryPodClass(t *testing.T, stdin []byte) string {
+	t.Helper()
+	var pod struct {
+		Metadata struct {
+			Namespace string `json:"namespace"`
+		} `json:"metadata"`
+		Spec struct {
+			RuntimeClassName             string `json:"runtimeClassName"`
+			AutomountServiceAccountToken *bool  `json:"automountServiceAccountToken"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(stdin, &pod); err != nil {
+		t.Fatal(err)
+	}
+	if pod.Metadata.Namespace != k8sSandboxNS {
+		t.Fatalf("dry-run pod namespace %q, want %s", pod.Metadata.Namespace, k8sSandboxNS)
+	}
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Fatal("dry-run pod mounts a service account token")
+	}
+	return pod.Spec.RuntimeClassName
+}
+
+// admitRuntimeDry admits every dry-run pod, with class as its RuntimeClass
+// ("" keeps what the pod named).
+func admitRuntimeDry(class string) func([]byte) ([]byte, error) {
+	return func(stdin []byte) ([]byte, error) {
+		if class == "" {
+			return stdin, nil
+		}
+		var pod map[string]any
+		if err := json.Unmarshal(stdin, &pod); err != nil {
+			return nil, err
+		}
+		spec, _ := pod["spec"].(map[string]any)
+		spec["runtimeClassName"] = class
+		return json.Marshal(pod)
+	}
+}
+
+// refuseRuntimeDry refuses a pod with no class with err, and admits the
+// control.
+func refuseRuntimeDry(err error) func([]byte) ([]byte, error) {
+	return func(stdin []byte) ([]byte, error) {
+		var pod struct {
+			Spec struct {
+				RuntimeClassName string `json:"runtimeClassName"`
+			} `json:"spec"`
+		}
+		if e := json.Unmarshal(stdin, &pod); e != nil {
+			return nil, e
+		}
+		if pod.Spec.RuntimeClassName == "" {
+			return nil, err
+		}
+		return stdin, nil
+	}
+}
+
+// The RuntimeClass rule asks the API server, not the policy text. Each
+// dry run is a server-side create that makes nothing.
+func TestK8sRuntimeClassDryRun(t *testing.T) {
+	vap := func(policy string) error {
+		return errors.New(`Error from server (Forbidden): error when creating "STDIN": ValidatingAdmissionPolicy '` + policy + `' with binding '` + policy + `' denied request: sandbox pods must name a RuntimeClass`)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(f *fakeK8s)
+		ctx    context.Context
+		result string
+		want   string
+		dry    bool
+	}{
+		{"the chart's policy refuses a pod with no class", nil, nil, k8sPass,
+			"ValidatingAdmissionPolicy aerolvm-sandbox-runtime-class", true},
+		{"a policy that only mentions the field and admits the pod", func(f *fakeK8s) {
+			f.admissionPolicies = strings.Replace(f.admissionPolicies,
+				`has(object.spec.runtimeClassName) && object.spec.runtimeClassName in [\"gvisor\",\"runc\"]`,
+				`has(object.spec.runtimeClassName) || true`, 1)
+			f.runtimeDry = admitRuntimeDry("")
+		}, nil, k8sFail, "was admitted", true},
+		{"a refusal by a different policy", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(vap("other-policy"))
+		}, nil, k8sSkip, "not proven: ValidatingAdmissionPolicy other-policy refused", true},
+		{"a policy name that is a prefix of the one that refused", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(vap("aerolvm-sandbox-runtime-class-extra"))
+		}, nil, k8sSkip, "not proven: ValidatingAdmissionPolicy aerolvm-sandbox-runtime-class-extra refused", true},
+		{"RBAC Forbidden", func(f *fakeK8s) {
+			f.runtimeDry = func([]byte) ([]byte, error) {
+				return nil, errors.New(`Error from server (Forbidden): pods is forbidden: User "ci" cannot create resource "pods" in API group "" in the namespace "aerolvm-sandboxes"`)
+			}
+		}, nil, k8sSkip, "not proven: the control pod with RuntimeClass gvisor was refused", true},
+		{"the policy's own reason Forbidden", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(vap("aerolvm-sandbox-runtime-class"))
+		}, nil, k8sPass, "ValidatingAdmissionPolicy aerolvm-sandbox-runtime-class", true},
+		{"a refused control", func(f *fakeK8s) {
+			f.runtimeDry = func(stdin []byte) ([]byte, error) {
+				var pod struct {
+					Spec struct {
+						RuntimeClassName string `json:"runtimeClassName"`
+					} `json:"spec"`
+				}
+				_ = json.Unmarshal(stdin, &pod)
+				if pod.Spec.RuntimeClassName == "" {
+					return nil, vap("aerolvm-sandbox-runtime-class")
+				}
+				return nil, errors.New(`Error from server (Forbidden): pods "x" is forbidden: exceeded quota`)
+			}
+		}, nil, k8sSkip, "not proven: the control pod with RuntimeClass gvisor was refused", true},
+		{"mutation to an allowed class", func(f *fakeK8s) {
+			f.runtimeDry = admitRuntimeDry("runc")
+		}, nil, k8sPass, "was given runc by the cluster", true},
+		{"mutation to another class", func(f *fakeK8s) {
+			f.runtimeDry = admitRuntimeDry("kata")
+		}, nil, k8sFail, "was given RuntimeClass kata", true},
+		{"mutation to an allowed class, control refused", func(f *fakeK8s) {
+			f.runtimeDry = func(stdin []byte) ([]byte, error) {
+				var pod struct {
+					Spec struct {
+						RuntimeClassName string `json:"runtimeClassName"`
+					} `json:"spec"`
+				}
+				_ = json.Unmarshal(stdin, &pod)
+				if pod.Spec.RuntimeClassName != "" {
+					return nil, errors.New("control refused")
+				}
+				return admitRuntimeDry("runc")(stdin)
+			}
+		}, nil, k8sSkip, "not proven: the control pod with RuntimeClass gvisor was refused", true},
+		{"the dry run of a pod with no class gave no JSON", func(f *fakeK8s) {
+			f.runtimeDry = func([]byte) ([]byte, error) { return []byte("pod created (server dry run)"), nil }
+		}, nil, k8sSkip, "not proven: the dry run of a pod with no RuntimeClass gave no pod", true},
+		{"a quota", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(errors.New(`Error from server (Forbidden): pods "x" is forbidden: exceeded quota: compute, requested: requests.cpu=10m`))
+		}, nil, k8sSkip, "not proven: Error from server (Forbidden): pods", true},
+		{"Pod Security", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(errors.New(`Error from server (Forbidden): pods "x" is forbidden: violates PodSecurity "restricted:latest"`))
+		}, nil, k8sSkip, "not proven: Error from server (Forbidden): pods", true},
+		{"a webhook that does not support dry run", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(errors.New(`Error from server (InternalError): failed calling webhook "pods.example.com": the webhook does not support dry run`))
+		}, nil, k8sSkip, "not proven: Error from server (InternalError): failed calling webhook", true},
+		{"a timeout", func(f *fakeK8s) {
+			f.runtimeDry = refuseRuntimeDry(context.DeadlineExceeded)
+		}, nil, k8sSkip, "not proven: context deadline exceeded", true},
+		{"Ctrl-C", nil, func() context.Context {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx
+		}(), k8sSkip, "not proven: context canceled", true},
+		{"a missing RuntimeClass needs no dry run", func(f *fakeK8s) { delete(f.runtimeClasses, "gvisor") },
+			nil, k8sFail, `RuntimeClass gvisor: Error from server (NotFound)`, false},
+		{"no policy in scope needs no dry run", func(f *fakeK8s) {
+			f.admissionBindings = strings.Replace(f.admissionBindings, `"Deny"`, `"Warn"`, 1)
+		}, nil, k8sFail, "no ValidatingAdmissionPolicy bound to Deny", false},
+		{"unreadable policies need no dry run", func(f *fakeK8s) { f.admissionPolicies = "" },
+			nil, k8sFail, "admission policies: forbidden", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := podModeK8s()
+			if tc.change != nil {
+				tc.change(f)
+			}
+			ctx := tc.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			pm := k8sPodModeOf([]k8sPod{mustPod(t, k8sPodWorkerJSON("aerolvm-0", k8sPodWorkerLabels, "53054", "10.244.0.20"))})
+			got := k8sRuntimeClasses(ctx, f.env(), pm, map[string]string{"kubernetes.io/metadata.name": k8sSandboxNS})
+			if got.Result != tc.result || !strings.Contains(got.Detail, tc.want) {
+				t.Fatalf("%s %q, want %s with %q", got.Result, got.Detail, tc.result, tc.want)
+			}
+			if !tc.dry {
+				if len(f.runtimeCreates) != 0 {
+					t.Fatalf("dry run on a definite failure: %v", f.runtimeCreates)
+				}
+				return
+			}
+			if len(f.runtimeCreates) == 0 && tc.ctx == nil {
+				t.Fatal("no dry run")
+			}
+			for _, c := range f.runtimeCreates {
+				if !strings.Contains(c, "--dry-run=server") || !strings.HasPrefix(c, "create ") {
+					t.Fatalf("create %q, want kubectl create --dry-run=server", c)
+				}
+			}
+		})
+	}
+}
+
+// The two dry-run pods are the same restricted pod, one with no class and
+// one with a class the workers name.
+func TestK8sRuntimeClassDryPods(t *testing.T) {
+	f := podModeK8s()
+	var pods [][]byte
+	f.runtimeDry = func(stdin []byte) ([]byte, error) {
+		pods = append(pods, append([]byte(nil), stdin...))
+		return f.runtimeDryDefault(stdin)
+	}
+	pm := k8sPodModeOf([]k8sPod{mustPod(t, k8sPodWorkerJSON("aerolvm-0", k8sPodWorkerLabels, "53054", "10.244.0.20"))})
+	got := k8sRuntimeClasses(context.Background(), f.env(), pm, nil)
+	if got.Result != k8sPass {
+		t.Fatalf("%s %s", got.Result, got.Detail)
+	}
+	if len(pods) != 2 {
+		t.Fatalf("%d dry-run pods, want 2", len(pods))
+	}
+	if k8sDryPodClass(t, pods[0]) != "" {
+		t.Fatal("the first pod names a RuntimeClass")
+	}
+	if class := k8sDryPodClass(t, pods[1]); class != "gvisor" && class != "runc" {
+		t.Fatalf("control class %q, want one of gvisor, runc", class)
+	}
+	for i, raw := range pods {
+		var pod map[string]any
+		if err := json.Unmarshal(raw, &pod); err != nil {
+			t.Fatal(err)
+		}
+		spec := pod["spec"].(map[string]any)
+		cs := spec["containers"].([]any)
+		c := cs[0].(map[string]any)
+		res := c["resources"].(map[string]any)
+		if res["requests"] == nil || res["limits"] == nil {
+			t.Fatalf("pod %d has no CPU and memory requests and limits", i)
+		}
+		sc := c["securityContext"].(map[string]any)
+		caps, _ := sc["capabilities"].(map[string]any)
+		drop, _ := caps["drop"].([]any)
+		if sc["allowPrivilegeEscalation"] != false || len(drop) != 1 || drop[0] != "ALL" {
+			t.Fatalf("pod %d is not restricted: %v", i, sc)
+		}
+	}
+	var a, b map[string]any
+	if err := json.Unmarshal(pods[0], &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(pods[1], &b); err != nil {
+		t.Fatal(err)
+	}
+	as, bs := a["spec"].(map[string]any), b["spec"].(map[string]any)
+	delete(bs, "runtimeClassName")
+	aj, _ := json.Marshal(as)
+	bj, _ := json.Marshal(bs)
+	if string(aj) != string(bj) {
+		t.Fatalf("pods differ by more than the class:\n%s\n%s", aj, bj)
+	}
+}
+
+// --no-probes makes no sandbox, and the RuntimeClass dry run still runs:
+// it makes nothing and needs no AerolVM login.
+func TestK8sRuntimeClassNoProbes(t *testing.T) {
+	f := podModeK8s()
+	o := k8sOpts
+	o.noProbes = true
+	got := k8sResults(k8sVerify(context.Background(), f.env(), o))[k8sRuleRuntimeClasses]
+	if !strings.HasPrefix(got, "pass: ") {
+		t.Fatalf("RuntimeClass rule %q, want a pass from the dry run", got)
+	}
+	if len(f.commands) != 0 || len(f.holds) != 0 {
+		t.Fatalf("--no-probes made probe sandboxes: commands %v, holds %v", f.commands, f.holds)
+	}
+	if len(f.runtimeCreates) != 2 {
+		t.Fatalf("dry runs %v, want two", f.runtimeCreates)
+	}
+	for _, c := range f.runtimeCreates {
+		if !strings.Contains(c, "--dry-run=server") {
+			t.Fatalf("create %q without --dry-run=server", c)
+		}
+	}
+}
+
+func mustPod(t *testing.T, raw string) k8sPod {
+	t.Helper()
+	var p k8sPod
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// Paths the dry run cannot answer: no kubectl create, and Ctrl-C after
+// the first create. Both are skips, never a pass.
+func TestK8sRuntimeClassDryRunStopped(t *testing.T) {
+	pm := k8sPodModeOf([]k8sPod{mustPod(t, k8sPodWorkerJSON("aerolvm-0", k8sPodWorkerLabels, "53054", "10.244.0.20"))})
+	ns := map[string]string{"kubernetes.io/metadata.name": k8sSandboxNS}
+
+	f := podModeK8s()
+	env := f.env()
+	env.kubectlIn = nil
+	got := k8sRuntimeClasses(context.Background(), env, pm, ns)
+	if got.Result != k8sSkip || !strings.Contains(got.Detail, "kubectl create is not available") {
+		t.Fatalf("%s %q, want not proven with no kubectl create", got.Result, got.Detail)
+	}
+
+	f = podModeK8s()
+	ctx, cancel := context.WithCancel(context.Background())
+	n := 0
+	f.runtimeDry = func(stdin []byte) ([]byte, error) {
+		n++
+		out, err := f.runtimeDryDefault(stdin)
+		if n == 2 {
+			cancel()
+		}
+		return out, err
+	}
+	got = k8sRuntimeClasses(ctx, f.env(), pm, ns)
+	if got.Result != k8sSkip || !strings.Contains(got.Detail, "context canceled") {
+		t.Fatalf("%s %q, want not proven after Ctrl-C", got.Result, got.Detail)
 	}
 }

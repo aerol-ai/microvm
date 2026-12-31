@@ -131,6 +131,11 @@ type fakeK8s struct {
 	runtimeClasses      map[string]bool
 	admissionPolicies   string
 	admissionBindings   string
+	// runtimeDry answers a RuntimeClass dry-run create (k8s_podmode.go).
+	// nil is the chart's policy: refuse a pod with no class, admit one
+	// that names a class. runtimeCreates records each create's args.
+	runtimeDry     func(stdin []byte) ([]byte, error)
+	runtimeCreates []string
 	// The cross-worker gateway probe (k8s_crossgateway_test.go): the
 	// AerolNodes, the sandbox pods each read returns, in order (the last one
 	// repeats), what the probe sandbox prints for the command that carries
@@ -198,6 +203,19 @@ func (f *fakeK8s) env() k8sEnv {
 		resolver:   f.resolver,
 		servedCert: f.servedCert(),
 		roots:      f.roots,
+		kubectlIn: func(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+			f.runtimeCreates = append(f.runtimeCreates, strings.Join(args, " "))
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !slices.Contains(args, "--dry-run=server") {
+				return nil, errors.New("create without --dry-run=server")
+			}
+			if f.runtimeDry != nil {
+				return f.runtimeDry(stdin)
+			}
+			return f.runtimeDryDefault(stdin)
+		},
 		kubectl: func(_ context.Context, args ...string) ([]byte, error) {
 			f.kubectlCalls = append(f.kubectlCalls, strings.Join(args, " "))
 			switch {
@@ -333,6 +351,24 @@ func (f *fakeK8s) env() k8sEnv {
 			}, nil
 		},
 	}
+}
+
+// runtimeDryDefault is the chart's RuntimeClass policy on a dry-run
+// create: a pod with no class is refused, and one that names a class is
+// admitted as written.
+func (f *fakeK8s) runtimeDryDefault(stdin []byte) ([]byte, error) {
+	var pod struct {
+		Spec struct {
+			RuntimeClassName string `json:"runtimeClassName"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(stdin, &pod); err != nil {
+		return nil, err
+	}
+	if pod.Spec.RuntimeClassName == "" {
+		return nil, errors.New(`Error from server (Forbidden): error when creating "STDIN": ValidatingAdmissionPolicy 'aerolvm-sandbox-runtime-class' with binding 'aerolvm-sandbox-runtime-class' denied request: AerolVM sandbox pods in aerolvm-sandboxes must name one of the RuntimeClasses gvisor, runc`)
+	}
+	return stdin, nil
 }
 
 // run is what a probe sandbox prints for command.
