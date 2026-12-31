@@ -462,7 +462,17 @@ func interruptsFrom(ctx context.Context, ch <-chan os.Signal, unhook func()) (co
 	var mu sync.Mutex
 	var got os.Signal
 	done := make(chan struct{})
+	// released closes once the watcher reads ch no more. stop waits for it:
+	// a watcher that had not reached its select when stop closed done sees
+	// done and a signal sent after stop both ready, and select may take the
+	// signal. That signal was the next reader's: the CLI's tests feed every
+	// run from one channel (newHarness), and a run whose Ctrl-C a stopped
+	// watcher took waited for it for good.
+	released := make(chan struct{})
+	var release sync.Once
+	letGo := func() { release.Do(func() { close(released) }) }
 	go func() {
+		defer letGo()
 		select {
 		case sig := <-ch:
 			mu.Lock()
@@ -480,6 +490,9 @@ func interruptsFrom(ctx context.Context, ch <-chan os.Signal, unhook func()) (co
 		}
 		select {
 		case sig := <-ch:
+			// Let go before the handler: it may never return (k8sExit),
+			// and stop must not wait for it.
+			letGo()
 			again(sig)
 		case <-done:
 		}
@@ -488,6 +501,7 @@ func interruptsFrom(ctx context.Context, ch <-chan os.Signal, unhook func()) (co
 		unhook()
 		close(done)
 		cancel()
+		<-released
 	}
 	return ctx, func() os.Signal { mu.Lock(); defer mu.Unlock(); return got }, stop
 }

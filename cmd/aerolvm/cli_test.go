@@ -699,6 +699,54 @@ type fakeSignal struct{}
 func (fakeSignal) String() string { return "fake" }
 func (fakeSignal) Signal()        {}
 
+// A stopped watcher reads its channel no more: a signal sent after stop is
+// left for the next reader. A watcher that had not reached its select when
+// stop closed done saw done and the signal both ready, and select took the
+// signal about half the time. The CLI's tests feed every run from one
+// channel, so the next run waited for good for its Ctrl-C
+// (TestK8sInstallCommandEdges hung, on a 32-CPU box, in 5 of 16 plain
+// runs). With one P the watcher runs only when the test yields, so here it
+// always meets both ready.
+func TestInterruptsFromStopLetsGoOfTheChannel(t *testing.T) {
+	defer goruntime.GOMAXPROCS(goruntime.GOMAXPROCS(1))
+	ch := make(chan os.Signal, 1)
+	for round := 0; round < 100; round++ {
+		_, _, stop := interruptsFrom(context.Background(), ch, func() {})
+		stop()
+		ch <- os.Interrupt
+		for i := 0; i < 3; i++ {
+			goruntime.Gosched()
+		}
+		if len(ch) != 1 {
+			t.Fatalf("round %d: the stopped watcher took the signal sent after its stop", round)
+		}
+		<-ch
+	}
+
+	// The second signal's handler may never return (k8sExit ends the
+	// process): stop does not wait for it.
+	entered, block := make(chan struct{}), make(chan struct{})
+	defer close(block)
+	ctx, _, stop := interruptsFrom(withSecondInterrupt(context.Background(), func(os.Signal) {
+		close(entered)
+		<-block
+	}), ch, func() {})
+	ch <- os.Interrupt
+	<-ctx.Done()
+	ch <- os.Interrupt
+	<-entered
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("stop waited for the second signal's handler")
+	}
+}
+
 func TestNotifyInterrupts(t *testing.T) {
 	ctx, received, stop := notifyInterrupts(context.Background())
 	if received() != nil {
