@@ -162,6 +162,14 @@ type execTracker struct {
 	// signals wake waiters on a watched execution: closed when its result
 	// is recorded or its watcher stops.
 	signals map[string]chan struct{}
+	// The plain-execution watchers counted against the caps
+	// (watch_bounds.go): live ones and reserved slots, each by its devbox.
+	plainLive     map[string]string
+	reserved      map[string]string
+	plainByDevbox map[string]int
+	// perDevboxCap and nodeCap are the caps, from maxPlainWatchersPerDevbox
+	// and maxPlainWatchers when the tracker is made.
+	perDevboxCap, nodeCap int
 }
 
 // watcherState is what a watcher last saw. "Watched" implies "running" —
@@ -177,10 +185,15 @@ type watcherState struct {
 
 func newExecTracker() *execTracker {
 	return &execTracker{
-		results:  make(map[string]*list.Element),
-		order:    list.New(),
-		watchers: make(map[string]watcherState),
-		signals:  make(map[string]chan struct{}),
+		results:       make(map[string]*list.Element),
+		order:         list.New(),
+		watchers:      make(map[string]watcherState),
+		plainLive:     make(map[string]string),
+		reserved:      make(map[string]string),
+		plainByDevbox: make(map[string]int),
+		perDevboxCap:  maxPlainWatchersPerDevbox,
+		nodeCap:       maxPlainWatchers,
+		signals:       make(map[string]chan struct{}),
 	}
 }
 
@@ -267,6 +280,10 @@ func (t *execTracker) unwatch(key string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.watchers, key)
+	if devbox, ok := t.plainLive[key]; ok {
+		delete(t.plainLive, key)
+		t.releaseSlotLocked(devbox)
+	}
 	t.wakeLocked(key)
 }
 
@@ -473,6 +490,18 @@ func (h *handlers) startExecution(ctx context.Context, devboxID, command, shellN
 	if _, ok := h.execs.result(resultKey(devboxID, ref.id())); ok {
 		return ref, nil
 	}
+	// A slot under the watcher caps first (watch_bounds.go), so a request
+	// they refuse has claimed and submitted nothing. A retry of a key that
+	// has a watcher or a reservation already takes no second slot.
+	watchKey := resultKey(devboxID, ref.id())
+	added, refused := h.execs.reserve(devboxID, watchKey)
+	if refused != "" {
+		return execRef{}, h.capRefused(devboxID, refused)
+	}
+	if added {
+		// Given back on every way out but the one where a watcher took it.
+		defer h.execs.unreserve(watchKey)
+	}
 	// The ledger claim, not the toolbox session create, decides which of
 	// several racing requests runs the command: it is one atomic write on
 	// this node's store, and it outlives this process.
@@ -483,7 +512,7 @@ func (h *handlers) startExecution(ctx context.Context, devboxID, command, shellN
 	if !acquired {
 		if rec.TargetID != "" {
 			if outcome, ok := service.DecodeExecOutcome(rec.TargetID); ok && outcome.Lost {
-				return execRef{}, lostConflict()
+				return execRef{}, lostConflict(outcome)
 			}
 			return ref, nil // finished; readers answer from the ledger
 		}
@@ -673,7 +702,7 @@ func (h *handlers) awaitSubmitted(ctx context.Context, devboxID string, ref exec
 			}
 			if outcome, _, ok := h.ledgerOutcome(ctx, devboxID, ref); ok {
 				if outcome.Lost {
-					return lostConflict()
+					return lostConflict(outcome)
 				}
 				return nil
 			}
@@ -696,6 +725,10 @@ func (h *handlers) awaitSubmitted(ctx context.Context, devboxID string, ref exec
 // when it starts: the goroutine outlives the call, and tests change them.
 type watchPace struct {
 	min, max, idle, namedIdle, grace time.Duration
+	// errorLifetime and now bound a plain watcher's run of toolbox errors
+	// (watchErrorLifetime).
+	errorLifetime time.Duration
+	now           func() time.Time
 }
 
 func (p watchPace) next(backoff time.Duration) time.Duration { return min(backoff*2, p.max) }
@@ -704,31 +737,48 @@ func (p watchPace) next(backoff time.Duration) time.Duration { return min(backof
 // request but keeps its values, so its store and toolbox calls stay scoped
 // to the caller. At most one runs per execution. submitted says the caller
 // knows the command reached its session, so the watcher need not allow for
-// a claimer that has yet to open it.
-func (h *handlers) startWatcher(ctx context.Context, devboxID string, ref execRef, submitted bool) {
+// a claimer that has yet to open it. A plain execution's watcher
+// counts against the caps (watch_bounds.go): started is false when one runs
+// already, or when the caps leave no slot (refused names which cap).
+func (h *handlers) startWatcher(ctx context.Context, devboxID string, ref execRef, submitted bool) (started bool, refused string) {
 	key := resultKey(devboxID, ref.id())
-	if !h.execs.watch(key) {
-		return
+	if ref.command == "" {
+		// A plain execution's watcher counts against the caps (watch_bounds.go).
+		if started, refused = h.execs.watchPlain(devboxID, key); !started {
+			return false, refused
+		}
+	} else if !h.execs.watch(key) {
+		return false, ""
 	}
 	ctx = context.WithoutCancel(ctx)
-	pace := watchPace{min: watchMinBackoff, max: watchMaxBackoff, idle: watchIdleBackoff, namedIdle: namedWatchIdle, grace: submitGrace}
+	pace := watchPace{min: watchMinBackoff, max: watchMaxBackoff, idle: watchIdleBackoff, namedIdle: namedWatchIdle, grace: submitGrace,
+		errorLifetime: watchErrorLifetime, now: watchNow}
 	go func() {
 		defer h.execs.unwatch(key)
 		h.watchExecution(ctx, devboxID, ref, pace, submitted)
 	}()
+	return true, ""
 }
 
 // watchExecution polls ref until it completes and then, for a plain
-// execution, finishes it. A plain execution's watcher ends only once its
-// session is confirmed gone and its ledger row settled — never on a timer
-// or a run of toolbox errors, because the session has no other owner to
-// clean it up, however long the command runs or its devbox sleeps. A named
+// execution, finishes it. A plain execution's watcher ends once its session
+// is confirmed gone and its ledger row settled. It never ends on a timer,
+// however long the command runs or its devbox sleeps, because the session
+// has no other owner to clean it up. One bound: the toolbox runs in the
+// guest, which the tenant controls, so a toolbox that fails every read
+// (other than with a 404) for pace.errorLifetime while the devbox runs makes
+// the watcher give up. It settles the execution as lost, with why, and ends;
+// the session, if any, stays in the guest (watch_bounds.go). A named
 // execution's watcher only coalesces readers, so it ends when they stop
 // asking (namedWatchIdle).
 func (h *handlers) watchExecution(ctx context.Context, devboxID string, ref execRef, pace watchPace, seen bool) {
 	key := resultKey(devboxID, ref.id())
 	backoff := pace.min
 	failures := 0
+	// failingSince starts a run of toolbox reads that all failed (not with a
+	// 404) while the devbox runs: a plain watcher gives up on it after
+	// pace.errorLifetime (watch_bounds.go).
+	var failingSince time.Time
 	// seen: the command reached its session, so the claiming request is
 	// past submitting and a missing session is gone for good.
 	for {
@@ -745,10 +795,14 @@ func (h *handlers) watchExecution(ctx context.Context, devboxID string, ref exec
 			continue
 		}
 		if !running {
+			failingSince = time.Time{}
 			time.Sleep(pace.idle)
 			continue
 		}
 		state, err := h.readLiveState(ctx, devboxID, ref)
+		if err == nil || isToolboxNotFound(err) {
+			failingSince = time.Time{}
+		}
 		h.execs.observed(key, err != nil && !isToolboxNotFound(err))
 		switch {
 		case err == nil && state.completed:
@@ -773,6 +827,19 @@ func (h *handlers) watchExecution(ctx context.Context, devboxID string, ref exec
 			if failures++; failures == 1 || failures%100 == 0 {
 				if h.deps.Logger != nil {
 					h.deps.Logger.Warn("runloop execution watcher: toolbox read failed", "devbox_id", devboxID, "execution_id", ref.id(), "failures", failures, "error", err)
+				}
+			}
+			if ref.command == "" && pace.errorLifetime > 0 {
+				if now := pace.now(); failingSince.IsZero() {
+					failingSince = now
+				} else if now.Sub(failingSince) >= pace.errorLifetime {
+					if h.giveUp(ctx, devboxID, ref, pace, err) {
+						return
+					}
+					// The row could not be settled: try again, without
+					// another toolbox read in the meantime.
+					time.Sleep(pace.idle)
+					continue
 				}
 			}
 		}
@@ -959,7 +1026,7 @@ func (h *handlers) executionState(ctx context.Context, devboxID string, ref exec
 	}
 	if outcome, owed, ok := h.ledgerOutcome(ctx, devboxID, ref); ok {
 		if outcome.Lost {
-			return execState{}, errExecutionLost
+			return execState{}, lostError(outcome)
 		}
 		if owed {
 			h.startWatcher(ctx, devboxID, ref, true)
@@ -976,7 +1043,7 @@ func (h *handlers) executionState(ctx context.Context, devboxID string, ref exec
 		}
 		if outcome, _, ok := h.ledgerOutcome(ctx, devboxID, ref); ok {
 			if outcome.Lost {
-				return execState{}, errExecutionLost
+				return execState{}, lostError(outcome)
 			}
 			return stateFromOutcome(ref, outcome), nil
 		}

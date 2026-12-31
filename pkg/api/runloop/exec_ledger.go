@@ -3,6 +3,7 @@ package runloop
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,11 +38,28 @@ var (
 // errExecutionLost answers a read of a lost execution.
 var errExecutionLost = errors.New("execution not found: its session ended before its result was recorded")
 
+// lostError answers a read of a lost execution, with why when its outcome
+// says (a watcher that gave up, watch_bounds.go).
+func lostError(outcome service.ExecOutcome) error {
+	if outcome.Reason == "" {
+		return errExecutionLost
+	}
+	return fmt.Errorf("%w: %s", errExecutionLost, outcome.Reason)
+}
+
 // lostConflict answers a retry of a lost execution's command id. The command
 // may have run, so running it again is the caller's decision.
-func lostConflict() error {
-	return conflict("this command id's execution was lost before its result was recorded (its devbox restarted or its submission failed); it may have run, so retry with a new command id")
+func lostConflict(outcome service.ExecOutcome) error {
+	why := "its devbox restarted or its submission failed"
+	if outcome.Reason != "" {
+		why = outcome.Reason
+	}
+	return conflict("this command id's execution was lost before its result was recorded (" + why + "); it may have run, so retry with a new command id")
 }
+
+// errRecoveryDeferred: a recovery pass met the watcher caps and left some
+// pending rows unwatched. The pass runs again after recoveryCapRetry.
+var errRecoveryDeferred = errors.New("runloop execution recovery: the watcher caps are full; some pending executions wait for a slot")
 
 func ledgerKey(devboxID string, ref execRef) string { return resultKey(devboxID, ref.id()) }
 
@@ -119,6 +137,7 @@ func (h *handlers) recoverExecutions(ctx context.Context) error {
 		// not created it yet.
 		h.recovery.cutoff = time.Now()
 	}
+	deferred := 0
 	for {
 		rows, err := h.deps.Service.ListPendingExecLedger(ctx, h.recovery.after, recoveryPageRows)
 		if err != nil {
@@ -137,12 +156,21 @@ func (h *handlers) recoverExecutions(ctx context.Context) error {
 			if !ok || ref.command != "" {
 				continue // named claims (rln-) are locks the shell owns
 			}
-			h.startWatcher(context.Background(), devboxID, ref, false)
+			if started, refused := h.startWatcher(context.Background(), devboxID, ref, false); !started && refused != "" {
+				deferred++
+			}
 		}
 		if len(rows) < recoveryPageRows {
 			break
 		}
 		time.Sleep(recoveryPagePause)
+	}
+	if deferred > 0 {
+		// The caps were full. The rows stay pending in the ledger: the next
+		// pass walks them all again, and one that has a watcher by then, or
+		// has settled, is passed over.
+		h.recovery.after = ""
+		return fmt.Errorf("%w (%d deferred)", errRecoveryDeferred, deferred)
 	}
 	h.recovery.done.Store(true)
 	return nil
@@ -157,6 +185,15 @@ func (h *handlers) recoverExecutionsInBackground() {
 			err := h.recoverExecutions(context.Background())
 			if err == nil {
 				return
+			}
+			if errors.Is(err, errRecoveryDeferred) {
+				// Not a failure: wait for slots, for as long as it takes.
+				if h.deps.Logger != nil {
+					h.deps.Logger.Warn("runloop execution recovery waits for watcher slots", "error", err, "retry_in", recoveryCapRetry)
+				}
+				time.Sleep(recoveryCapRetry)
+				attempt--
+				continue
 			}
 			if h.deps.Logger != nil {
 				h.deps.Logger.Warn("runloop execution recovery failed", "attempt", attempt+1, "error", err)
