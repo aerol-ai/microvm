@@ -929,31 +929,43 @@ var k8sMetricsGroups = map[string]bool{"metrics.k8s.io": true, "custom.metrics.k
 // be read; the groups follow, each as "group/version: why", comma-separated.
 const k8sDiscoveryFailed = "unable to retrieve the complete list of server APIs:"
 
-// k8sFailedGroup is one "group/version: " in that list.
-var k8sFailedGroup = regexp.MustCompile(`(?:^|[\s,])([a-z0-9][a-z0-9.-]*\.[a-z0-9.-]+)/(v[0-9][a-z0-9]*):`)
+// k8sFailedGroup is one entry of that list: "group/version: why", or
+// "version: why" for the core group. A group needs no dot (apps, batch).
+var k8sFailedGroup = regexp.MustCompile(`^(?:([a-z0-9][a-z0-9.-]*)/)?(v[0-9][a-z0-9]*):(?: |$)`)
 
 // k8sPartialKinds reads a failed kubectl api-resources: the kinds it
 // listed despite the error, and, as unread, the API groups it names as
 // failed (but the metrics groups). ok is false, so the caller keeps every
-// namespace as before, when the error is not that one, names no group, or
-// came with no kinds listed.
+// namespace as before, when the error is not that one, came with no kinds
+// listed, or holds anything this cannot read as that list: an entry it
+// skipped could be a failed group whose objects would then go unseen.
 func k8sPartialKinds(err error) (kinds, unread []string, ok bool) {
 	var kerr *kubectlError
 	if !errors.As(err, &kerr) {
 		return nil, nil, false
 	}
 	_, list, found := strings.Cut(kerr.msg, k8sDiscoveryFailed)
-	if !found {
+	list = strings.TrimSpace(list)
+	// kubectl prints the list last, on one line: text after it is not that
+	// list. An empty list fails below, as no entry parses.
+	if !found || strings.Contains(list, "\n") {
 		return nil, nil, false
 	}
-	groups := k8sFailedGroup.FindAllStringSubmatch(list, -1)
 	kinds = strings.Fields(string(kerr.stdout))
-	if len(groups) == 0 || len(kinds) == 0 {
+	if len(kinds) == 0 {
 		return nil, nil, false
 	}
-	for _, g := range groups {
-		if !k8sMetricsGroups[g[1]] {
-			unread = append(unread, "the kinds of API group "+g[1]+"/"+g[2]+" (kubectl api-resources could not read it)")
+	for _, entry := range strings.Split(list, ", ") {
+		m := k8sFailedGroup.FindStringSubmatch(entry)
+		if m == nil {
+			return nil, nil, false
+		}
+		switch group, version := m[1], m[2]; {
+		case k8sMetricsGroups[group]:
+		case group == "":
+			unread = append(unread, "the kinds of the core API "+version+" (kubectl api-resources could not read it)")
+		default:
+			unread = append(unread, "the kinds of API group "+group+"/"+version+" (kubectl api-resources could not read it)")
 		}
 	}
 	return kinds, unread, true

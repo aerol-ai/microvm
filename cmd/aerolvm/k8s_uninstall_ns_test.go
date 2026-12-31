@@ -135,6 +135,26 @@ func TestK8sUninstallKeepsANamespaceWithOthers(t *testing.T) {
 			notes: "the API's kinds (kubectl api-resources: error: unable to retrieve", noSystem: true},
 		{name: "a failure that names no group", workers: unWorkersOurs, set: map[string]string{unAPIResources: strings.Join(unKinds, "\n") + "\x00!error: the server has asked for the client to provide credentials"},
 			notes: "the API's kinds (kubectl api-resources: error: the server has asked", noSystem: true},
+		// A failed group with no dot (apps), or the core group, is still a
+		// failed group: the namespace stays, named.
+		{name: "a failed group with no dot beside metrics", workers: unWorkersOurs, set: map[string]string{unAPIResources: strings.Join(unKinds, "\n") +
+			"\x00!error: unable to retrieve the complete list of server APIs: apps/v1: boom, metrics.k8s.io/v1beta1: down"},
+			notes: "these kinds in it could not be read (the kinds of API group apps/v1 (kubectl api-resources could not read it))", noSystem: true},
+		{name: "the core group failed", workers: unWorkersOurs, set: map[string]string{unAPIResources: strings.Join(unKinds, "\n") +
+			"\x00!error: unable to retrieve the complete list of server APIs: v1: boom"},
+			notes: "these kinds in it could not be read (the kinds of the core API v1 (kubectl api-resources could not read it))", noSystem: true},
+		// A list it cannot read in full keeps the namespace, as before: a
+		// skipped entry could be a failed group.
+		{name: "the marker, then no group", workers: unWorkersOurs, set: map[string]string{unAPIResources: strings.Join(unKinds, "\n") +
+			"\x00!error: unable to retrieve the complete list of server APIs: oops"},
+			notes: "the API's kinds (kubectl api-resources: error: unable to retrieve", noSystem: true},
+		{name: "an entry it cannot read beside metrics", workers: unWorkersOurs, set: map[string]string{unAPIResources: strings.Join(unKinds, "\n") +
+			"\x00!error: unable to retrieve the complete list of server APIs: metrics.k8s.io/v1beta1: down, ???: boom"},
+			notes: "the API's kinds (kubectl api-resources: error: unable to retrieve", noSystem: true},
+		// A group named without kubectl's marker is no partial list.
+		{name: "a group named with no marker", workers: unWorkersOurs, set: map[string]string{unAPIResources: strings.Join(unKinds, "\n") +
+			"\x00!error: couldn't get resource list for metrics.k8s.io/v1beta1: the server is currently unable to handle the request"},
+			notes: "the API's kinds (kubectl api-resources: error: couldn't get resource list", noSystem: true},
 		{name: "a list that is not JSON", workers: "{", set: map[string]string{unNSKind("aerolvm-workers", "pods"): "{"},
 			notes: "pods ("},
 		{name: "someone else's, dry run", workers: with(unWorkersOurs, `{"kind":"Role","metadata":{"name":"shop-reader"}}`), dry: true,
@@ -242,6 +262,48 @@ func TestK8sUninstallKeepsANamespaceWithATeamsLease(t *testing.T) {
 // api-resources that lists kinds and fails for one API group is read as
 // that (k8sPartialKinds). One that prints nothing is read as a plain
 // failure.
+// k8sPartialKinds reads kubectl's list of failed groups in full, or not at
+// all: every entry must parse, so no failed group is skipped.
+func TestK8sPartialKinds(t *testing.T) {
+	const listed = "pods\nsecrets\n"
+	failed := func(list string) error {
+		return &kubectlError{msg: "kubectl api-resources --verbs=list --namespaced -o name: error: " + k8sDiscoveryFailed + " " + list, stdout: []byte(listed)}
+	}
+	apps := "the kinds of API group apps/v1 (kubectl api-resources could not read it)"
+	for _, tc := range []struct {
+		name   string
+		err    error
+		ok     bool
+		unread []string
+	}{
+		{"metrics alone", failed("metrics.k8s.io/v1beta1: the server is currently unable to handle the request"), true, nil},
+		{"metrics, stale", failed("metrics.k8s.io/v1beta1: stale GroupVersion discovery: metrics.k8s.io/v1beta1"), true, nil},
+		{"a group with no dot beside metrics", failed("apps/v1: boom, metrics.k8s.io/v1beta1: down"), true, []string{apps}},
+		{"metrics, then a group with no dot", failed("custom.metrics.k8s.io/v1beta2: down, apps/v1: boom"), true, []string{apps}},
+		{"the core group", failed("v1: boom"), true, []string{"the kinds of the core API v1 (kubectl api-resources could not read it)"}},
+		{"an entry it cannot read", failed("metrics.k8s.io/v1beta1: down, ???: boom"), false, nil},
+		{"a reason with a comma in it", failed("metrics.k8s.io/v1beta1: lookup x, no such host"), false, nil},
+		{"no list", failed(""), false, nil},
+		{"a line after the list", failed("metrics.k8s.io/v1beta1: down\nbatch/v1: boom"), false, nil},
+		{"no kinds listed", &kubectlError{msg: "error: " + k8sDiscoveryFailed + " metrics.k8s.io/v1beta1: down"}, false, nil},
+		{"a group named with no marker", &kubectlError{msg: "error: couldn't get resource list for metrics.k8s.io/v1beta1: down", stdout: []byte(listed)}, false, nil},
+		{"not kubectl's own error", errors.New("error: " + k8sDiscoveryFailed + " metrics.k8s.io/v1beta1: down"), false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kinds, unread, ok := k8sPartialKinds(tc.err)
+			if ok != tc.ok || strings.Join(unread, "|") != strings.Join(tc.unread, "|") {
+				t.Fatalf("ok %v unread %q, want %v %q", ok, unread, tc.ok, tc.unread)
+			}
+			if want := "pods secrets"; ok && strings.Join(kinds, " ") != want {
+				t.Fatalf("kinds %q, want %q", kinds, want)
+			}
+			if !ok && (kinds != nil || unread != nil) {
+				t.Fatalf("a list it did not read gave kinds %q, unread %q", kinds, unread)
+			}
+		})
+	}
+}
+
 func TestKubectlRunKeepsAPartialList(t *testing.T) {
 	dir := t.TempDir()
 	script := func(body string) {
