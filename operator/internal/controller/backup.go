@@ -144,7 +144,8 @@ func (r *ClusterReconciler) syncBackup(ctx context.Context, c *v1.AerolCluster) 
 		c.Status.Backup = nil
 		meta.RemoveStatusCondition(&c.Status.Conditions, CondBackup)
 		// A ConfigMap left from recipients the spec had is written empty:
-		// the servers back up plain again, as the spec now says.
+		// servers made while the cell named keys fail their backups until
+		// they are made again, never back up for keys the spec dropped.
 		if _, err := r.syncBackupRecipients(ctx, c); err != nil {
 			return err
 		}

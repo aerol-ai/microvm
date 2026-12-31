@@ -228,12 +228,20 @@ cluster:
 
 Any one key opens a backup alone. See [Encrypt server backups](/cluster/backup/#encrypt-server-backups) for the kinds of key and how to open a backup. On Kubernetes:
 
-- **The operator writes the keys to the ConfigMap `<cluster>-backup-recipients`.** Each server pod mounts it and reads it at every backup, so a change reaches the servers within about a minute, with no restart. The operator owns that ConfigMap. If someone else edits it, the operator writes it back from the spec, with a Warning event `BackupRecipientsRewritten`.
-- **The Job checks what each server used.** It takes the expected keys from the spec, not from the ConfigMap, and stores a backup only when the server encrypted it for exactly those keys. A plain backup, or one for other keys, is refused, so the run fails and `AerolVMBackupFailing` fires. Nothing is uploaded.
+- **The operator writes the keys to the ConfigMap `<cluster>-backup-recipients`.** Each server pod made while the cell names keys mounts it and reads it at every backup, so a change of the keys reaches the servers within about a minute, with no restart. The operator owns that ConfigMap. If someone else edits or deletes it, the operator writes it back from the spec at once, with a Warning event `BackupRecipientsRewritten`.
+- **A server never backs up plain once it has the file.** Its backups fail while the file is missing, unreadable or empty, the manual ones too (`aerolvm backup`). Only a server made while the cell named no keys backs up plain.
+- **The Job checks what each server used.** It takes the expected keys from the spec, not from the ConfigMap, and stores a backup only when the server encrypted it for exactly those keys. A plain backup, or one for other keys, is refused. Nothing is uploaded. `AerolVMBackupFailing` (warning) fires after 30 minutes of failed runs. `AerolVMBackupStale` (critical) pages 2 hours after the last stored backup, so within about 2 hours of the first refused run.
 - **Encrypted objects end in `.tar.gz.age`.** Their metadata adds `format` (`tar.gz+age`) and `recipients`: each name with its key's ID. A post-quantum key's ID is a short fingerprint, `age1pq-sha256:...`.
 - **With only the KMS key,** backups are still encrypted, but the customer cannot open them. The `BackupCustomerKey` condition is False, and `AerolVMBackupCustomerKeyMissing` fires after an hour.
-- **The KMS key.** Use a symmetric KMS key for the operator key, apart from `kmsKeyID`. In its key policy, give the servers' role `kms:Encrypt` only, with the condition `kms:EncryptionContext:aerolvm-cell` set to the cell's cluster id. Give `kms:Decrypt` only to the roles that may open backups (the restore drill, a break-glass role). Never give the servers `kms:Decrypt`.
-- **Upgrading.** Server pods get the ConfigMap's volume when they are made. On a cell whose server pods were made before this release, each pod reads the file once it is made again, for example at its next maintenance. Until then, a cell that names recipients stores no backup: the Job refuses the plain ones, and the alerts fire. A cell that names none keeps its plain backups.
+- **The KMS key.** Use a symmetric KMS key for the operator key, apart from `kmsKeyID`. In its key policy, give the servers' role `kms:Encrypt` only, with the condition `kms:EncryptionContext:aerolvm-purpose` = `backup-file-key`. Give `kms:Decrypt` only to the roles that may open backups (the restore drill, a break-glass role), with the same condition. Never give the servers `kms:Decrypt`. The policy cannot pin the cell: the cell's id is the hash of its CA, made when the cell first starts. The bucket's per-cell prefix and the restore's `--cluster-id` keep the cells apart (see [the key policy](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/backup-restore.md#the-operator-kms-keys-policy)).
+- **Adding or removing keys needs each server pod made again.** A pod gets the file, or loses it, only when it is made. Until then, a server made before the cell named keys backs up plain, and the Job refuses that. A server made while it named keys fails its backups once they are removed. Make each server's pod again, one at a time, followers first and the leader last (`aerolvm get nodes` marks it `Leader`). Delete the pod, then wait until its AerolNode shows `Serving` before you go on to the next one:
+
+  ```bash title="Your machine"
+  kubectl delete pod <cluster>-server-<n> -n <namespace>
+  kubectl get aerolnode <cluster>-server-<n> -n <namespace> -w
+  ```
+
+  Running sandboxes keep running. On a one-server cell, new sandboxes get `503` for a few seconds. A cell that never names keys needs none of this.
 
 ## GitOps with Argo CD
 

@@ -1906,8 +1906,10 @@ servers use it at their next backup, within about a minute. Old backups
 keep the keys they were made with.
 
 **Also.** A Warning event `BackupRecipientsRewritten` and the counter
-`aerolvm_operator_backup_recipients_rewrites_total` mean someone edited that
-ConfigMap: the operator wrote it back from the spec. Find who changed it
+`aerolvm_operator_backup_recipients_rewrites_total` mean someone edited or deleted that
+ConfigMap: the operator wrote it back from the spec at once. While it was
+gone, every backup failed: a server with the file never backs up plain, a
+manual `aerolvm backup` neither. Find who changed it
 (the API server's audit log). The backup job compares what each server used
 with the spec, so a backup encrypted for the edited keys is never stored.
 

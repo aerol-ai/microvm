@@ -21,24 +21,35 @@ import (
 // The keys a cell's backups are encrypted for (#2667) reach its servers as
 // a file, not as env: a pod's env is fixed when the pod is made, and only
 // a control-only cell's servers are made again when a setting changes
-// (cell_limits.go). Every server pod mounts the cell's ConfigMap, optional,
-// and sandboxd reads the file at each backup (SB_BACKUP_RECIPIENTS_FILE),
-// so a change of spec.backup.recipients reaches a running server once the
-// kubelet syncs the volume, within about a minute.
+// (cell_limits.go). A server pod made while the cell names recipients
+// mounts the cell's ConfigMap, optional, and sandboxd reads the file at
+// each backup (SB_BACKUP_RECIPIENTS_FILE), so a change of the keys
+// reaches a running server once the kubelet syncs the volume, within
+// about a minute. A pod made while the cell names none has neither, and
+// backs up plain.
+//
+// sandboxd fails closed: with the variable set, a backup fails unless the
+// file names keys. So a deleted ConfigMap stops every backup, manual ones
+// too, never makes a plain one, and the operator makes it again with a
+// Warning. A cell that stops naming keys gets an empty file: its servers
+// made before fail their backups until they are made again (the
+// control-only roll does that, cell_limits.go), never back up for keys
+// the spec no longer names.
 //
 // The ConfigMap is the operator's: it is made from the spec, owned by the
-// AerolCluster, and made again from the spec when anyone else changes it
-// (an event and a counter say so). The backup job takes the expected keys
-// from the spec, not from the ConfigMap (backupCronJob), so a file changed
-// between two passes makes a backup the job refuses, never one encrypted
-// for someone else's key.
+// AerolCluster, and made again from the spec when anyone else changes or
+// deletes it (an event and a counter say so). The backup job takes the
+// expected keys from the spec, not from the ConfigMap (backupCronJob), so
+// a file changed between two passes makes a backup the job refuses, never
+// one encrypted for someone else's key.
 const (
 	backupRecipientsKey    = "recipients"
 	backupRecipientsVolume = "backup-recipients"
 	backupRecipientsDir    = "/etc/aerolvm/backup-recipients"
 	envBackupRecipients    = "SB_BACKUP_RECIPIENTS_FILE"
+	backupRecipientsFile   = backupRecipientsDir + "/" + backupRecipientsKey
 	// annotationRecipientsSpec is the hash of the line the operator last
-	// wrote: data that differs while the hash is the spec's was changed by
+	// wrote, with that line: a line whose hash it is not was changed by
 	// someone else.
 	annotationRecipientsSpec = "aerolvm.io/backup-recipients-hash"
 	// CondBackupCustomerKey is False when spec.backup.recipients names no
@@ -83,18 +94,28 @@ func recipientsHash(line string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
+// backupRecipientsNamed reports whether c's spec names backup recipients.
+func backupRecipientsNamed(c *v1.AerolCluster) bool {
+	return c != nil && c.Spec.Backup != nil && len(c.Spec.Backup.Recipients) > 0
+}
+
 // useBackupRecipients mounts the cell's recipients ConfigMap into a server
-// pod and points sandboxd at the file. Optional: a cell that names no
-// recipients has no ConfigMap, and its servers back up plain.
-func useBackupRecipients(spec *corev1.PodSpec, cluster string) {
+// pod of a cell that names recipients, and points sandboxd at the file.
+// A cell that names none gets neither, and its servers back up plain: the
+// variable set means "encrypt or fail" to sandboxd. The volume is
+// optional, so a deleted ConfigMap stops the backups, not the server.
+func useBackupRecipients(spec *corev1.PodSpec, c *v1.AerolCluster) {
+	if !backupRecipientsNamed(c) {
+		return
+	}
 	spec.Volumes = append(spec.Volumes, corev1.Volume{Name: backupRecipientsVolume, VolumeSource: corev1.VolumeSource{
 		ConfigMap: &corev1.ConfigMapVolumeSource{
-			LocalObjectReference: corev1.LocalObjectReference{Name: BackupRecipientsConfigMap(cluster)},
+			LocalObjectReference: corev1.LocalObjectReference{Name: BackupRecipientsConfigMap(c.Name)},
 			Optional:             ptr(true),
 		}}})
 	agent := &spec.Containers[containerIndex(spec.Containers, AgentContainer)]
 	agent.VolumeMounts = append(agent.VolumeMounts, corev1.VolumeMount{Name: backupRecipientsVolume, MountPath: backupRecipientsDir, ReadOnly: true})
-	setEnv(spec, AgentContainer, []corev1.EnvVar{{Name: envBackupRecipients, Value: backupRecipientsDir + "/" + backupRecipientsKey}})
+	setEnv(spec, AgentContainer, []corev1.EnvVar{{Name: envBackupRecipients, Value: backupRecipientsFile}})
 }
 
 // syncBackupRecipients keeps the cell's recipients ConfigMap as
@@ -103,11 +124,19 @@ func useBackupRecipients(spec *corev1.PodSpec, cluster string) {
 // servers would refuse, or a ConfigMap of that name that is not this
 // cell's. With bad recipients the ConfigMap keeps the last good ones: the
 // servers go on encrypting for them, and the held schedule pages.
+//
+// The condition is set only once the ConfigMap holds the spec's keys, so
+// a cell that has it from an earlier pass had its ConfigMap made: one
+// gone now was deleted by someone else, and is made again with a Warning.
 func (r *ClusterReconciler) syncBackupRecipients(ctx context.Context, c *v1.AerolCluster) (why string, err error) {
 	id := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
 	rs := wireRecipients(c.Spec.Backup)
 	if err := backupwire.CheckRecipients(rs); err != nil {
 		return "spec.backup.recipients: " + err.Error(), nil
+	}
+	madeBefore := meta.FindStatusCondition(c.Status.Conditions, CondBackupCustomerKey) != nil
+	if why, err := r.writeBackupRecipients(ctx, c, rs, madeBefore); why != "" || err != nil {
+		return why, err
 	}
 	switch {
 	case len(rs) == 0:
@@ -121,7 +150,13 @@ func (r *ClusterReconciler) syncBackupRecipients(ctx context.Context, c *v1.Aero
 			"spec.backup.recipients names no customer key: backups are encrypted, and open only with the operator's KMS key. Add the customer's age key (age1pq1...)")
 		backupCustomerKeyMissing.WithLabelValues(id.Namespace, id.Name).Set(1)
 	}
+	return "", nil
+}
 
+// writeBackupRecipients makes the ConfigMap hold rs's line. madeBefore:
+// the operator made it in an earlier pass, so one not there was deleted.
+func (r *ClusterReconciler) writeBackupRecipients(ctx context.Context, c *v1.AerolCluster, rs []backupwire.Recipient, madeBefore bool) (why string, err error) {
+	id := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
 	line := backupwire.RecipientsLine(rs)
 	name := types.NamespacedName{Namespace: c.Namespace, Name: BackupRecipientsConfigMap(c.Name)}
 	var cm corev1.ConfigMap
@@ -141,6 +176,11 @@ func (r *ClusterReconciler) syncBackupRecipients(ctx context.Context, c *v1.Aero
 		if err := r.Create(ctx, &cm); err != nil {
 			return "", err
 		}
+		if madeBefore {
+			backupRecipientsRewrites.WithLabelValues(id.Namespace, id.Name).Inc()
+			r.event(c, corev1.EventTypeWarning, "BackupRecipientsRewritten", "the ConfigMap "+name.Name+" was deleted, so the servers' backups failed while it was gone; made again from spec.backup.recipients")
+			return "", nil
+		}
 		r.event(c, corev1.EventTypeNormal, "BackupRecipientsSet", "backups are encrypted for "+backupwire.DescribeRecipients(rs))
 		return "", nil
 	case err != nil:
@@ -149,13 +189,14 @@ func (r *ClusterReconciler) syncBackupRecipients(ctx context.Context, c *v1.Aero
 	if !metav1.IsControlledBy(&cm, c) {
 		return "the ConfigMap " + name.Name + " exists and is not this cell's: the servers would read someone else's recipients", nil
 	}
-	have := cm.Data[backupRecipientsKey]
-	if have == line && cm.Annotations[annotationRecipientsSpec] == recipientsHash(line) {
+	have, sealed := cm.Data[backupRecipientsKey], cm.Annotations[annotationRecipientsSpec]
+	if have == line && sealed == recipientsHash(line) {
 		return "", nil
 	}
-	// The data differs while the hash says the operator last wrote this
-	// spec's line: someone else changed it.
-	tampered := have != line && cm.Annotations[annotationRecipientsSpec] == recipientsHash(line)
+	// The operator writes the hash with every line it writes, so a line
+	// whose hash is not the annotation was changed by someone else,
+	// whatever else changed with it: the annotation too, or the spec.
+	tampered := sealed != recipientsHash(have)
 	if cm.Annotations == nil {
 		cm.Annotations = map[string]string{}
 	}
@@ -176,7 +217,7 @@ func (r *ClusterReconciler) syncBackupRecipients(ctx context.Context, c *v1.Aero
 
 func describeOrPlain(rs []backupwire.Recipient) string {
 	if len(rs) == 0 {
-		return "no one (plain)"
+		return "no one: servers made while the cell named keys fail their backups until they are made again; servers made after back up plain"
 	}
 	return backupwire.DescribeRecipients(rs)
 }

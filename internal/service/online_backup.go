@@ -189,21 +189,27 @@ const maxRecipientsFile = 64 << 10
 
 // backupRecipients are the keys this backup is encrypted for: the env's,
 // or the file's (SB_BACKUP_RECIPIENTS_FILE), read again for every backup
-// so a change reaches a running server. A file that cannot be read or
-// does not parse fails the backup: it never goes on plain, or for a part
-// of the keys. A missing file is no recipient; the backup job refuses a
-// plain backup when the cell's spec names keys (--require-format).
+// so a change reaches a running server. With the file named, the backup
+// fails unless it reads keys from it: a missing, unreadable or empty
+// file, or one that does not parse, fails it, so it never goes on plain
+// or for a part of the keys. That holds for every caller, not only the
+// scheduled job, which checks the format again (--require-format): a
+// manual backup of a cell whose ConfigMap was deleted gets an error, not
+// a plain archive. Only a server with neither variable backs up plain.
 func (s *Service) backupRecipients() ([]backupcrypt.Recipient, error) {
 	path := s.cfg.BackupRecipientsFile
 	if path == "" {
 		return s.cfg.BackupRecipients, nil
 	}
+	fail := func(err error) error {
+		return fmt.Errorf("online backup: the recipients file %s (SB_BACKUP_RECIPIENTS_FILE): %w; the server backs up plain only with no recipients setting at all", path, err)
+	}
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, fail(errors.New("it is missing (on Kubernetes: the cell's backup-recipients ConfigMap is gone)"))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("online backup: the recipients file: %w", err)
+		return nil, fail(err)
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, maxRecipientsFile+1))
@@ -211,11 +217,14 @@ func (s *Service) backupRecipients() ([]backupcrypt.Recipient, error) {
 		err = fmt.Errorf("over %d bytes", maxRecipientsFile)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("online backup: the recipients file %s: %w", path, err)
+		return nil, fail(err)
 	}
 	rs, err := backupcrypt.ParseRecipients(string(raw))
+	if err == nil && len(rs) == 0 {
+		err = errors.New("it names no key")
+	}
 	if err != nil {
-		return nil, fmt.Errorf("online backup: the recipients file %s: %w", path, err)
+		return nil, fail(err)
 	}
 	return rs, nil
 }

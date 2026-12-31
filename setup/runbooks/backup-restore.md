@@ -146,23 +146,18 @@ with the SHA-256 `decrypt` wrote to `<output>.sha256`.
 
 #### The operator KMS key's policy
 
-The servers only ever encrypt with the operator key, and only for their own
-cell; only the roles that may open backups decrypt. A key policy for one
-cell, next to the account's own administration statements:
+The servers only ever encrypt with the operator key; only the roles that
+may open backups decrypt. A key policy, next to the account's own
+administration statements:
 
 ```json
 {
-  "Sid": "CellServersEncryptForTheirCell",
+  "Sid": "CellServersEncryptBackupKeys",
   "Effect": "Allow",
   "Principal": { "AWS": "arn:aws:iam::<account>:role/<cell servers role>" },
   "Action": "kms:Encrypt",
   "Resource": "*",
-  "Condition": {
-    "StringEquals": {
-      "kms:EncryptionContext:aerolvm-purpose": "backup-file-key",
-      "kms:EncryptionContext:aerolvm-cell": "sha256:<the cell's cluster id>"
-    }
-  }
+  "Condition": { "StringEquals": { "kms:EncryptionContext:aerolvm-purpose": "backup-file-key" } }
 },
 {
   "Sid": "DrillAndBreakGlassDecrypt",
@@ -174,11 +169,22 @@ cell, next to the account's own administration statements:
 }
 ```
 
-The cell's cluster id is the `cluster_id` line of any backup's manifest, or
-`restoreFrom.clusterID`. With one statement per cell's role, a server of one
-cell cannot make a stanza another cell's restore would open. The servers'
-role comes from EKS Pod Identity on their ServiceAccount; never give it
-`kms:Decrypt`.
+The policy cannot pin the cell. The `aerolvm-cell` context is the cell's
+cluster id, the hash of its CA, made when the cell first starts, so a
+policy written before then cannot name it. Two other things keep one
+cell's backups apart from another's:
+
+- **The bucket.** Each cell's backup role writes only under
+  `cells/<its namespace>/`, so a cell cannot put a file among another
+  cell's backups.
+- **The restore.** `sandboxd restore --bootstrap --cluster-id` and
+  `aerolvm backup decrypt --cluster-id` open a KMS stanza only when its
+  `aerolvm-cell` is that cluster id, so a file made by another cell does
+  not open. The operator's `restoreFrom.clusterID` refuses a backup whose
+  manifest names another cell.
+
+The servers' role comes from EKS Pod Identity on their ServiceAccount;
+never give it `kms:Decrypt`.
 
 ### Scheduled backups to S3 (Kubernetes)
 

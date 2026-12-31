@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -583,6 +584,75 @@ func TestClusterControllerTakesItsConcurrency(t *testing.T) {
 			t.Fatalf("--cluster-concurrency %d: the controller runs %d at once, want %d", tc.set, got, tc.want)
 		}
 	}
+}
+
+// A cell operator watches the ConfigMaps its cells own, so a backup
+// recipients ConfigMap deleted or edited by someone else is written again
+// at once (#2667), not at the next resync. A shared operator writes no
+// such ConfigMap, and does not watch them.
+func TestClusterControllerWatchesItsConfigMaps(t *testing.T) {
+	s := testScheme(t)
+	mapper := meta.NewDefaultRESTMapper(nil)
+	for gvk := range s.AllKnownTypes() {
+		mapper.Add(gvk, meta.RESTScopeNamespace)
+	}
+	skip := true
+	for _, shared := range []bool{false, true} {
+		mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
+			Scheme:                 s,
+			MapperProvider:         func(*rest.Config, *http.Client) (meta.RESTMapper, error) { return mapper, nil },
+			Metrics:                metricsserver.Options{BindAddress: "0"},
+			HealthProbeBindAddress: "0",
+			Controller:             config.Controller{SkipNameValidation: &skip},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := &addRecorder{Manager: mgr}
+		if err := (&ClusterReconciler{Client: mgr.GetClient(), Scheme: s, TrialsOnly: shared}).SetupWithManager(rec); err != nil {
+			t.Fatal(err)
+		}
+		kinds := watchedKinds(rec.added)
+		if !slices.Contains(kinds, "*v1alpha1.AerolCluster") {
+			t.Fatalf("the watches read as %q: the test no longer finds them", kinds)
+		}
+		if got := slices.Contains(kinds, "*v1.ConfigMap"); got == shared {
+			t.Fatalf("shared %v: watches ConfigMaps %v (%q)", shared, got, kinds)
+		}
+	}
+}
+
+// watchedKinds are the object types the controllers among runs watch, as
+// controller-runtime keeps them until it starts (its sources' Type).
+func watchedKinds(runs []manager.Runnable) []string {
+	var out []string
+	for _, run := range runs {
+		v := reflect.ValueOf(run)
+		if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
+			continue
+		}
+		w := v.Elem().FieldByName("startWatches")
+		if !w.IsValid() || w.Kind() != reflect.Slice {
+			continue
+		}
+		for i := range w.Len() {
+			src := w.Index(i)
+			for src.Kind() == reflect.Interface || src.Kind() == reflect.Pointer {
+				src = src.Elem()
+			}
+			if src.Kind() != reflect.Struct {
+				continue
+			}
+			typ := src.FieldByName("Type")
+			if typ.IsValid() && typ.Kind() == reflect.Interface {
+				typ = typ.Elem()
+			}
+			if typ.IsValid() {
+				out = append(out, typ.Type().String())
+			}
+		}
+	}
+	return out
 }
 
 // A shared operator caches only the pods and ConfigMaps with AerolVM's

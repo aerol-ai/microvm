@@ -17,9 +17,9 @@ import (
 
 // With SB_BACKUP_RECIPIENTS_FILE the server reads its recipients again for
 // every backup (#2667), so the operator's change reaches it with no
-// restart. A file that does not parse fails the backup, and leaves
-// nothing; a missing one is no recipient (the backup job then refuses
-// the plain backup when the cell's spec names keys).
+// restart. With the file named, the backup fails and leaves nothing
+// unless the file gives keys: a missing, unreadable, empty or bad file
+// fails it, for every caller, so a manual backup is never plain.
 func TestOnlineBackupReadsTheRecipientsFile(t *testing.T) {
 	first, err := age.GenerateHybridIdentity()
 	if err != nil {
@@ -50,10 +50,34 @@ func TestOnlineBackupReadsTheRecipientsFile(t *testing.T) {
 		}
 	}
 
-	if b, _, err := backup(); err != nil || b.Format != backupcrypt.FormatPlain {
-		t.Fatalf("no file yet: %v, %+v", err, b)
+	refused := func(name, want string) {
+		t.Helper()
+		b, raw, err := backup()
+		if err == nil || !strings.Contains(err.Error(), "the recipients file") || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: %v (format %+v, %d bytes), want the backup to fail with %q", name, err, b, len(raw), want)
+		}
+		if left, _ := os.ReadDir(filepath.Join(lib, onlineBackupDirName)); len(left) != 0 {
+			t.Fatalf("%s: the staging folder holds %v", name, left)
+		}
+	}
+	// The file named and not there (its ConfigMap deleted): no plain
+	// backup, for any caller.
+	refused("no file", "it is missing")
+	for name, content := range map[string]string{"an empty file": "", "a blank file": " \n\t\n"} {
+		write(content)
+		refused(name, "it names no key")
 	}
 	write("customer=" + first.Recipient().String())
+	if os.Geteuid() != 0 {
+		// Root reads any file, so the open never fails there.
+		if err := os.Chmod(file, 0); err != nil {
+			t.Fatal(err)
+		}
+		refused("a file it may not read", "permission denied")
+		if err := os.Chmod(file, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	b, raw, err := backup()
 	if err != nil || b.Format != backupcrypt.FormatAge {
 		t.Fatalf("the file: %v, %+v", err, b)

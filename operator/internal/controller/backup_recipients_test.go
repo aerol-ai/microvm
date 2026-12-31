@@ -141,6 +141,49 @@ func TestBackupRecipients(t *testing.T) {
 	if ev := drainEvents(rec); !strings.Contains(ev, "Warning BackupRecipientsRewritten") {
 		t.Fatalf("events %q", ev)
 	}
+	// The line and its hash changed together, or the hash alone: the hash
+	// is not the line's, so someone else wrote it.
+	for name, edit := range map[string]func(cm *corev1.ConfigMap){
+		"the line and the hash": func(cm *corev1.ConfigMap) {
+			cm.Data[backupRecipientsKey] = "attacker=" + customerPQ2
+			cm.Annotations[annotationRecipientsSpec] = "0123456789abcdef0123456789abcdef"
+		},
+		"the hash alone": func(cm *corev1.ConfigMap) { delete(cm.Annotations, annotationRecipientsSpec) },
+	} {
+		cm := recipientsMap(t, r)
+		edit(cm)
+		if err := cl.Update(context.Background(), cm); err != nil {
+			t.Fatal(err)
+		}
+		rewrites = counter(backupRecipientsRewrites.WithLabelValues(testNS, "prod"))
+		syncCell(t, r)
+		got := recipientsMap(t, r)
+		if got.Data[backupRecipientsKey] != line || got.Annotations[annotationRecipientsSpec] != recipientsHash(line) {
+			t.Fatalf("%s: not written back: %+v", name, got)
+		}
+		if n := counter(backupRecipientsRewrites.WithLabelValues(testNS, "prod")); n != rewrites+1 {
+			t.Fatalf("%s: rewrites %v, want %v", name, n, rewrites+1)
+		}
+		if ev := drainEvents(rec); !strings.Contains(ev, "Warning BackupRecipientsRewritten") {
+			t.Fatalf("%s: events %q", name, ev)
+		}
+	}
+	// Deleted: the servers' backups fail while it is gone (sandboxd fails
+	// closed), and the operator makes it again, with a Warning and a count.
+	if err := cl.Delete(context.Background(), recipientsMap(t, r)); err != nil {
+		t.Fatal(err)
+	}
+	rewrites = counter(backupRecipientsRewrites.WithLabelValues(testNS, "prod"))
+	syncCell(t, r)
+	if got := recipientsMap(t, r); got == nil || got.Data[backupRecipientsKey] != line {
+		t.Fatalf("a deleted ConfigMap was not made again: %+v", got)
+	}
+	if n := counter(backupRecipientsRewrites.WithLabelValues(testNS, "prod")); n != rewrites+1 {
+		t.Fatalf("a delete: rewrites %v, want %v", n, rewrites+1)
+	}
+	if ev := drainEvents(rec); !strings.Contains(ev, "Warning BackupRecipientsRewritten") || !strings.Contains(ev, "was deleted") {
+		t.Fatalf("a delete: events %q", ev)
+	}
 
 	// The spec changes: a plain update, not counted as an edit.
 	setRecipients(t, r, v1.BackupRecipient{Name: "operator", Key: operatorKMS})
@@ -209,18 +252,26 @@ func TestBackupRecipientsNameTaken(t *testing.T) {
 	}
 }
 
-// Server pods mount the cell's recipients ConfigMap, optional, and point
-// sandboxd at the file; other pods do not.
+// A server pod of a cell that names recipients mounts the cell's
+// recipients ConfigMap, optional, and points sandboxd at the file. A
+// server of a cell that names none gets neither, and backs up plain:
+// sandboxd with the variable set fails a backup that has no keys. Other
+// pods never read it.
 func TestServerPodsReadTheRecipientsFile(t *testing.T) {
-	c := backupCell()
+	named := backupCell()
+	named.Spec.Backup.Recipients = []v1.BackupRecipient{{Name: "operator", Key: operatorKMS}}
 	for _, tc := range []struct {
-		role, template string
-		want           bool
+		name, role, template string
+		cell                 *v1.AerolCluster
+		want                 bool
 	}{
-		{role: v1.RoleServer, template: TemplateServer, want: true},
-		{role: v1.RoleGateway, template: TemplateGateway},
+		{name: "server, keys named", role: v1.RoleServer, template: TemplateServer, cell: named, want: true},
+		{name: "server, no keys", role: v1.RoleServer, template: TemplateServer, cell: backupCell()},
+		{name: "server, no backup", role: v1.RoleServer, template: TemplateServer, cell: testCluster()},
+		{name: "gateway, keys named", role: v1.RoleGateway, template: TemplateGateway, cell: named},
 	} {
-		t.Run(tc.role, func(t *testing.T) {
+		c := tc.cell
+		t.Run(tc.name, func(t *testing.T) {
 			tm, err := ParsePodTemplate(templates(t).Data[tc.template])
 			if err != nil {
 				t.Fatal(err)
@@ -239,14 +290,14 @@ func TestServerPodsReadTheRecipientsFile(t *testing.T) {
 			env := agentEnvValue(&pod.Spec, envBackupRecipients)
 			if !tc.want {
 				if vol != nil || env != "" {
-					t.Fatalf("a %s pod reads backup recipients", tc.role)
+					t.Fatalf("%s: the pod reads backup recipients", tc.name)
 				}
 				return
 			}
 			if vol == nil || vol.ConfigMap == nil || vol.ConfigMap.Name != "prod-backup-recipients" || vol.ConfigMap.Optional == nil || !*vol.ConfigMap.Optional {
 				t.Fatalf("volume %+v", vol)
 			}
-			if env != backupRecipientsDir+"/"+backupRecipientsKey {
+			if env != backupRecipientsFile {
 				t.Fatalf("%s=%q", envBackupRecipients, env)
 			}
 		})

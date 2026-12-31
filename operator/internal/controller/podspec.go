@@ -312,7 +312,7 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 			useLogPVC(&pod.Spec, in.LogPVC)
 		}
 		// The cell's backup recipients, read at each backup (#2667).
-		useBackupRecipients(&pod.Spec, c.Name)
+		useBackupRecipients(&pod.Spec, c)
 	case v1.RoleGateway:
 		mergeSelector(&pod.Spec, c.Spec.Gateways.NodeSelector)
 		pod.Spec.Tolerations = append(pod.Spec.Tolerations, c.Spec.Gateways.Tolerations...)

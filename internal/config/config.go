@@ -882,8 +882,10 @@ type Config struct {
 	// backup instead: the same name=key line, written by the Kubernetes
 	// operator from the AerolCluster's spec.backup.recipients into a
 	// ConfigMap the server mounts, so a change reaches a running server
-	// with no restart. A missing or empty file is no recipient. One source
-	// only: setting both stops the server. SB_BACKUP_RECIPIENTS_FILE.
+	// with no restart. Set, it means encrypt or fail: a backup fails unless
+	// the file names keys (a missing, unreadable or empty file fails it),
+	// so it never goes plain. One source only: setting both stops the
+	// server. SB_BACKUP_RECIPIENTS_FILE.
 	BackupRecipientsFile string
 	// CredentialKeyWrappedSource is the operator's copy of a remote node's
 	// wrapped data ring on Kubernetes (its Secret, mounted read-only), with
