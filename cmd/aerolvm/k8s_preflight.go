@@ -110,6 +110,9 @@ type k8sPreflightOptions struct {
 	noProbes     bool
 	probeNS      string
 	probeTimeout time.Duration
+	// acceptUnenforcedNP is --accept-unenforced-network-policy: a network
+	// plugin that does not enforce NetworkPolicy warns, and is no failure.
+	acceptUnenforcedNP bool
 	// probeNSAsked is set once the probe namespace's create starts, so
 	// the second Ctrl-C names it only when it may be there. Nil: not told.
 	probeNSAsked *atomic.Bool
@@ -367,6 +370,10 @@ func k8sPreflight(ctx context.Context, env k8sEnv, o k8sPreflightOptions) []k8sC
 			detail += ". A sandbox with failover.policy recreate ends when its worker cannot reach the orchestrator for longer than its lease (60 s on a remote cell), and starts again from its image once it can; a sandbox with no policy keeps running"
 		}
 		checks = append(checks, k8sCheck{Name: k8sPrePodMode, Result: k8sInfo, Detail: detail})
+	}
+	if r.cluster != nil && !r.podMode && o.noProbes {
+		checks = append(checks, k8sCheck{Name: k8sRuleNetpol, Result: k8sSkip,
+			Detail: "not checked: --no-probes. The chart's NetworkPolicies need a network plugin that enforces them"})
 	}
 	return append(checks, k8sPreflightProbes(ctx, env, o, r)...)
 }
@@ -1626,6 +1633,7 @@ func runK8sPreflight(ctx context.Context, a *app, args []string) int {
 	fs.BoolVar(&o.noProbes, "no-probes", false, "")
 	fs.DurationVar(&o.probeTimeout, "probe-timeout", 3*time.Minute, "")
 	cleanup := fs.Bool("cleanup", false, "")
+	fs.BoolVar(&o.acceptUnenforcedNP, "accept-unenforced-network-policy", false, "")
 	pos, _, err := parseArgs(fs, args)
 	if err != nil {
 		return a.flagError(c, "k8s", err)

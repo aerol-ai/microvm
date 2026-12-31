@@ -432,6 +432,8 @@ func TestK8sPreflightRemoteCellPasses(t *testing.T) {
 	want := []string{
 		"pass " + k8sPreVersion, "pass " + k8sPreRender, "pass " + k8sPreCertManager, "pass " + k8sPreKeyStore, "pass " + k8sPreSecrets,
 		"pass " + k8sPreEdgeCert, "pass " + k8sPreDataPlaneCA, "warn " + k8sPreSubCA, "pass " + k8sPreSubCAUse, "pass " + k8sPreZones, "info " + k8sPreRegistry,
+		// --no-probes: the NetworkPolicy probe does not run, and says so.
+		"skip " + k8sRuleNetpol,
 	}
 	if got := pfNames(checks); strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("rows:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -1207,7 +1209,7 @@ func TestK8sPreflightCommand(t *testing.T) {
 		Checks []k8sCheck `json:"checks"`
 	}
 	h.jsonOut(&out)
-	if !out.OK || len(out.Checks) != 11 || pfRow(out.Checks, k8sPreSubCA).Result != k8sPass {
+	if !out.OK || len(out.Checks) != 12 || pfRow(out.Checks, k8sPreSubCA).Result != k8sPass {
 		t.Fatalf("%+v", out)
 	}
 	if got := strings.Join(f.helmArgs[:13], " "); got != "template cell-b ./charts/aerolvm --namespace aerolvm --version 0.8.0 -f a.yaml -f b.yaml --kube-version v1.31.2" {

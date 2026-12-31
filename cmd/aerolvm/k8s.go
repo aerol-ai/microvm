@@ -2159,7 +2159,8 @@ managed cell, and check an install against its security rules.
 Usage: aerolvm k8s preflight [-f values.yaml ...] [--chart <ref>] [--version <v>]
                              [--namespace aerolvm] [--release aerolvm]
                              [--kube-context <name>] [--root-ca <file>]
-                             [--no-probes] [--probe-timeout 3m] [--json]
+                             [--no-probes] [--probe-timeout 3m]
+                             [--accept-unenforced-network-policy] [--json]
        aerolvm k8s preflight --cleanup [--kube-context <name>]
 
 preflight renders the chart with your values, as helm install would, and
@@ -2178,9 +2179,10 @@ on. No probe pod is privileged: each runs as a non-root user with every
 capability dropped, as the chart's own preflight container does.
 
 The probes need these rights: create and delete namespaces; create
-configmaps and pods in the probe namespace, and get and list its pods,
-their logs (pods/log) and its serviceaccounts; and create pods in the
-worker namespace (a server-side dry run, which makes nothing).
+configmaps, networkpolicies and pods in the probe namespace, and get and
+list its pods, their logs (pods/log) and its serviceaccounts; get the
+kubernetes Service in default; and create pods in the worker namespace (a
+server-side dry run, which makes nothing).
 
 Checks, and exits 1 if any fails:
   - Kubernetes is 1.30 or later;
@@ -2238,6 +2240,14 @@ Checks, and exits 1 if any fails:
     whose issuer is not AerolVM's, or matches the API URL's, warns that a
     device may be ending TLS: the AerolVM name is a hint, not a trust
     check.
+  - in default mode, the network plugin enforces NetworkPolicy: two
+    probe pods dial the Kubernetes API's Service address, one under a
+    deny-all egress policy, which must not get through, and one allowed
+    out, which must. The chart's NetworkPolicies around the workers and
+    the gateways need it. It fails when the shut pod gets through (the
+    Amazon VPC CNI on its defaults, flannel on its own, k3s with
+    --disable-network-policy and no other enforcer), or warns with
+    --accept-unenforced-network-policy. With --no-probes it is skipped.
 INFO rows say what pod mode leaves out and what is not there yet.
 
 Usage: aerolvm k8s install --managed --kube-context <name>
@@ -2260,6 +2270,7 @@ Usage: aerolvm k8s install --managed --kube-context <name>
                            [--cert-manager-manifest <file>] [--config <file>]
                            [--enroll-timeout 30m] [--edge-timeout 10m]
                            [--no-preflight] [--no-probes] [--no-verify] [--dry-run]
+                           [--accept-unenforced-network-policy]
        aerolvm k8s uninstall --managed --kube-context <name> [--namespace aerolvm-system]
                              [--worker-namespace aerolvm-workers] [--release aerolvm]
                              [--cluster aerolvm] [--force-sandboxes] [--force-cert-manager]
@@ -2288,7 +2299,9 @@ is safe to run again; a re-run goes on from where a run stopped:
     workers use: no AWS key goes in the cluster;
   - the enrollment token in a Secret, until the cell has linked;
   - the values (your -f files first, the install's last), k8s preflight on
-    them, then helm upgrade --install;
+    them, then helm upgrade --install; a network plugin that does not
+    enforce NetworkPolicy stops it, unless --accept-unenforced-network-policy,
+    which the install record notes;
   - the data ring, once, wrapped by the key store in a pod: the plain ring
     never leaves it;
   - waits for the cell to link (condition Enrolled), deletes the spent

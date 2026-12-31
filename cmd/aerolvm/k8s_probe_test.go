@@ -186,11 +186,18 @@ func newProbeFake() *probeFake {
 			"logs -n " + pfProbeNS + " operator -c api":                pfDial("api.a.example:443", "ok", "", "TCP and TLS: a certificate for api.a.example, issued by Bank Web CA, which checks against the CA bundle given", pfPeer("Bank Web CA", "Bank", "api")),
 			"logs -n " + pfProbeNS + " pool-general-1 -c machine":      pfMachineOK,
 			"logs -n " + pfProbeNS + " pool-general-1 -c join":         pfAt(pfDial("join.a.example:8443", "ok", "", "TCP and TLS", pfPeer("aerolvm-cluster-ca", "AerolVM", "cell")), "203.0.113.7:8443"),
+			// The NetworkPolicy probes: the API answers the pod allowed out, and
+			// the plugin drops the one under the deny-all policy.
+			pfAPIService: pfAPIIP,
+			"logs -n " + pfProbeNS + " " + k8sNetpolOpen + " -c dial": pfDial(pfAPITarget, "ok", "", "TCP and TLS: a certificate for kubernetes (not checked against a CA)", pfPeer("kubernetes", "k3s", "api")),
+			"logs -n " + pfProbeNS + " " + k8sNetpolShut + " -c dial": pfDial(pfAPITarget, "fail", "tcp", pfNetpolDropped, ""),
 		},
 		pods: map[string]pfProbePod{
 			"gateways":       {phase: "Succeeded", exit: ok("link", "join")},
 			"operator":       {phase: "Succeeded", exit: ok("api")},
 			"pool-general-1": {phase: "Succeeded", exit: ok("machine", "join")},
+			k8sNetpolOpen:    {phase: "Succeeded", exit: ok(k8sNetpolRole)},
+			k8sNetpolShut:    {phase: "Succeeded", exit: ok(k8sNetpolRole)},
 		},
 		refuse:  map[string]string{},
 		created: map[string]map[string]any{},

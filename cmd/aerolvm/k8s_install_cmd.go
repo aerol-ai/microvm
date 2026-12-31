@@ -319,6 +319,7 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	fs.BoolVar(&o.noPreflight, "no-preflight", false, "")
 	fs.BoolVar(&o.noProbes, "no-probes", false, "")
 	fs.BoolVar(&o.noVerify, "no-verify", false, "")
+	fs.BoolVar(&o.acceptUnenforcedNP, "accept-unenforced-network-policy", false, "")
 	fs.DurationVar(&o.probeTimeout, "probe-timeout", 3*time.Minute, "")
 	fs.StringVar(&o.apiURL, "api-url", "", "")
 	fs.StringVar(&o.joinURL, "join-url", "", "")
