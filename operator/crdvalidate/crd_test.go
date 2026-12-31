@@ -1,4 +1,4 @@
-package v1alpha1
+package crdvalidate
 
 import (
 	"context"
@@ -23,11 +23,11 @@ import (
 // pattern of {50,4000} passed controller-gen and every unit test, and
 // only the kind install refused it (#2667).
 func TestCRDsPassTheAPIServersValidation(t *testing.T) {
-	gen, err := filepath.Glob("../../config/crd/*.yaml")
+	gen, err := filepath.Glob("../config/crd/*.yaml")
 	if err != nil || len(gen) == 0 {
 		t.Fatalf("no generated CRDs: %v", err)
 	}
-	chart, _ := filepath.Glob("../../../charts/aerolvm/crds/*.yaml")
+	chart, _ := filepath.Glob("../../charts/aerolvm/crds/*.yaml")
 	if len(chart) == 0 {
 		t.Fatal("no chart CRDs")
 	}
@@ -63,7 +63,7 @@ func TestCRDsPassTheAPIServersValidation(t *testing.T) {
 // A pattern Go's regexp refuses is refused here, as the kind install
 // refused it.
 func TestCRDValidationRefusesABadPattern(t *testing.T) {
-	raw, err := os.ReadFile("../../config/crd/aerolvm.io_aerolclusters.yaml")
+	raw, err := os.ReadFile("../config/crd/aerolvm.io_aerolclusters.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +119,54 @@ func walkPatterns(v any, f func(string)) {
 	case []any:
 		for _, c := range x {
 			walkPatterns(c, f)
+		}
+	}
+}
+
+// The recipients key pattern has no upper bound ({50,}: Go's regexp
+// stops repeats at 1000, and a post-quantum key is about 1950
+// characters), so maxLength is what bounds the field. In both CRD copies.
+func TestRecipientKeyIsBounded(t *testing.T) {
+	for _, path := range []string{"../config/crd/aerolvm.io_aerolclusters.yaml", "../../charts/aerolvm/crds/aerolvm.io_aerolclusters.yaml"} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := yaml.Unmarshal(raw, &crd); err != nil || len(crd.Spec.Versions) != 1 || crd.Spec.Versions[0].Schema == nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		s := crd.Spec.Versions[0].Schema.OpenAPIV3Schema
+		for _, step := range []string{"spec", "backup", "recipients", "[]", "key"} {
+			if s == nil {
+				break
+			}
+			if step == "[]" {
+				if s.Items == nil {
+					s = nil
+					break
+				}
+				s = s.Items.Schema
+				continue
+			}
+			next, ok := s.Properties[step]
+			if !ok {
+				s = nil
+				break
+			}
+			s = &next
+		}
+		if s == nil {
+			t.Fatalf("%s: no spec.backup.recipients[].key", path)
+		}
+		if s.MaxLength == nil {
+			t.Fatalf("%s: spec.backup.recipients[].key has no maxLength, want 4096: the pattern sets no upper bound", path)
+		}
+		if *s.MaxLength != 4096 {
+			t.Fatalf("%s: spec.backup.recipients[].key maxLength = %d, want 4096: the pattern sets no upper bound", path, *s.MaxLength)
+		}
+		if s.Pattern == "" {
+			t.Fatalf("%s: spec.backup.recipients[].key has no pattern", path)
 		}
 	}
 }
