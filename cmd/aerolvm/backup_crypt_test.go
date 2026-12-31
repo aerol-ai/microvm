@@ -186,7 +186,7 @@ func TestBackupDecrypt(t *testing.T) {
 		code int
 		say  string
 	}{
-		{name: "a forged file", args: []string{"--input", forged, "--identity", eb.keyFile, "--sha256", recorded}, code: exitError, say: "not the backup the job stored; nothing was decrypted"},
+		{name: "a forged file", args: []string{"--input", forged, "--identity", eb.keyFile, "--sha256", recorded}, code: exitError, say: "not the backup the job stored; nothing was kept"},
 		{name: "no --sha256", args: []string{"--input", in, "--identity", eb.keyFile}, code: exitUsage, say: "--sha256 is required"},
 		{name: "a bad --sha256", args: []string{"--input", in, "--identity", eb.keyFile, "--sha256", "xyz"}, code: exitUsage, say: "--sha256 must be"},
 		{name: "another key", args: []string{"--input", in, "--identity", otherKey, "--sha256", recorded}, code: exitError, say: "none of the keys given opens it"},
@@ -283,5 +283,54 @@ func TestBackupVerify(t *testing.T) {
 				t.Fatalf("exit %d, want %d saying %q: %s", code, tc.code, tc.say, h.transcript(code))
 			}
 		})
+	}
+}
+
+// twoFaced is a file that someone writes in place while it is read: the
+// recorded backup's bytes at first, a forged file's after a seek back to
+// the start, as a second read would see them.
+type twoFaced struct {
+	r      *bytes.Reader
+	forged []byte
+}
+
+func (f *twoFaced) Read(p []byte) (int, error) { return f.r.Read(p) }
+
+func (f *twoFaced) Seek(off int64, whence int) (int64, error) {
+	f.r = bytes.NewReader(f.forged)
+	return f.r.Seek(off, whence)
+}
+
+// Decrypt reads its input once, and hashes the very bytes age decrypts: a
+// file that changes between two reads cannot pass the check with one
+// content and be decrypted with another. A forged file is decrypted in a
+// temp file and refused: nothing is kept.
+func TestDecryptHashesWhatItDecrypts(t *testing.T) {
+	dir := t.TempDir()
+	eb := newEncryptedBackup(t, dir)
+	forged := newEncryptedBackupFor(t, eb.recipientLine)
+	ids, err := backupIdentities(context.Background(), []string{eb.keyFile}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(eb.sealed)
+	recorded := hex.EncodeToString(sum[:])
+
+	out := filepath.Join(t.TempDir(), "b.tar.gz")
+	res, err := decryptFrom(&twoFaced{r: bytes.NewReader(eb.sealed), forged: forged.sealed}, "b.tar.gz.age", out, ids, recorded)
+	if err != nil || res.InputSHA256 != recorded {
+		t.Fatalf("the recorded file: %v, %+v", err, res)
+	}
+	if got, _ := os.ReadFile(out); !bytes.Equal(got, eb.plain) {
+		t.Fatal("decrypted bytes other than the ones it hashed")
+	}
+
+	out2 := filepath.Join(t.TempDir(), "b.tar.gz")
+	_, err = decryptFrom(bytes.NewReader(forged.sealed), "forged.age", out2, ids, recorded)
+	if err == nil || !strings.Contains(err.Error(), "not the backup the job stored; nothing was kept") {
+		t.Fatalf("a forged file: %v", err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(out2), "*")); len(left) != 0 {
+		t.Fatalf("a refused file left %v", left)
 	}
 }

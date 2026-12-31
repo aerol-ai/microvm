@@ -122,30 +122,29 @@ func runBackupDecrypt(ctx context.Context, a *app, args []string) int {
 }
 
 // decryptBackup writes the plain archive in input to output. The input's
-// SHA-256 must be wantSHA (the backup job's record) before anything is
-// decrypted; "" skips that (--insecure-no-input-sha256). Every chunk is
-// checked before output exists: a changed or cut file leaves nothing.
+// SHA-256 must be wantSHA (the backup job's record); "" skips that
+// (--insecure-no-input-sha256). Nothing is kept unless every chunk and
+// the SHA-256 checked out.
 func decryptBackup(input, output string, ids []agelib.Identity, wantSHA string) (backupDecryptResult, error) {
-	res := backupDecryptResult{Input: input, Output: output}
 	in, err := os.Open(input)
 	if err != nil {
-		return res, err
+		return backupDecryptResult{Input: input, Output: output}, err
 	}
 	defer in.Close()
+	return decryptFrom(in, input, output, ids, wantSHA)
+}
+
+// decryptFrom is decryptBackup on in. It reads in once: the bytes it
+// hashes are the bytes age decrypts (an io.TeeReader), so a file written
+// in place while it is read cannot pass the check with one content and be
+// decrypted with another. The plain archive waits in a temp file until
+// the read ends and the SHA-256 is checked; only then is it linked to
+// output.
+func decryptFrom(in io.Reader, input, output string, ids []agelib.Identity, wantSHA string) (backupDecryptResult, error) {
+	res := backupDecryptResult{Input: input, Output: output}
 	ih := sha256.New()
-	if _, err := io.Copy(ih, in); err != nil {
-		return res, fmt.Errorf("read %s: %w", input, err)
-	}
-	res.InputSHA256 = hex.EncodeToString(ih.Sum(nil))
-	if wantSHA != "" && res.InputSHA256 != wantSHA {
-		return res, fmt.Errorf("%s has SHA-256 %s, not %s: not the backup the job stored; nothing was decrypted", input, res.InputSHA256, wantSHA)
-	}
-	// The same open file, read again from its start: what was checked is
-	// what is decrypted.
-	if _, err := in.Seek(0, io.SeekStart); err != nil {
-		return res, err
-	}
-	plain, format, err := backupcrypt.Open(in, ids)
+	src := io.TeeReader(in, ih)
+	plain, format, err := backupcrypt.Open(src, ids)
 	if err != nil {
 		return res, err
 	}
@@ -161,6 +160,11 @@ func decryptBackup(input, output string, ids []agelib.Identity, wantSHA string) 
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(tmp, h), plain)
 	if err == nil {
+		// Whatever age left unread is hashed too: the check covers the
+		// whole file.
+		_, err = io.Copy(io.Discard, src)
+	}
+	if err == nil {
 		err = tmp.Sync()
 	}
 	if cerr := tmp.Close(); err == nil {
@@ -168,6 +172,10 @@ func decryptBackup(input, output string, ids []agelib.Identity, wantSHA string) 
 	}
 	if err != nil {
 		return res, fmt.Errorf("%s did not open to the end: %w; nothing was kept", input, err)
+	}
+	res.InputSHA256 = hex.EncodeToString(ih.Sum(nil))
+	if wantSHA != "" && res.InputSHA256 != wantSHA {
+		return res, fmt.Errorf("%s has SHA-256 %s, not %s: not the backup the job stored; nothing was kept", input, res.InputSHA256, wantSHA)
 	}
 	if err := os.Link(tmp.Name(), output); err != nil {
 		if errors.Is(err, os.ErrExist) {
