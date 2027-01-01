@@ -25,8 +25,9 @@ import (
 // files and proposals; only a gateway holds the approval key, so only a
 // gateway signs. Three kinds of approval, each the next version:
 //
-//	console  Aerol's console proposed a file; the customer's admin read it
-//	         here and approved it (ApproveSignInProposal)
+//	console  Aerol proposed a file (planned: Aerol sends none yet); the
+//	         customer's admin read it here and approved it
+//	         (ApproveSignInProposal)
 //	helm     the customer changed their Helm ConfigMap; a gateway signs the
 //	         new file on its next pass (helmPass)
 //	rekey    the approval key changed; the version in force is approved

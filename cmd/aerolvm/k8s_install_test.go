@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -45,6 +46,8 @@ type instFake struct {
 	failKey  string
 	failN    int
 	counts   map[string]int
+	// rootDocs are the root Secret documents sent on stdin (k8s_root.go).
+	rootDocs [][]byte
 }
 
 const instPlanted = "PLANTED-ENROLL-TOKEN-0123456789abcdef"
@@ -115,6 +118,11 @@ func (f *instFake) kubectl(_ context.Context, stdin []byte, args ...string) ([]b
 		} else {
 			line += fmt.Sprintf(" <<< (%d bytes)", len(stdin))
 		}
+	case stdin != nil && bytes.Contains(stdin, []byte(`"tls.key"`)):
+		// The root's Secret: its key never reaches a record. A copy is
+		// kept for the test to read (the caller clears its own).
+		f.rootDocs = append(f.rootDocs, bytes.Clone(stdin))
+		line += " <<< (a Secret with a private key, not shown)"
 	case stdin != nil:
 		line += "\n" + string(stdin) + "---- end"
 	}
@@ -127,6 +135,21 @@ func (f *instFake) kubectl(_ context.Context, stdin []byte, args ...string) ([]b
 		}
 		if out, msg, partial := strings.Cut(ans[n], "\x00!"); partial {
 			return nil, &kubectlError{msg: msg, stdout: []byte(out)}
+		}
+		if ans[n] == "!ECHO-STDIN" {
+			// The worst kubectl: its error quotes what it was sent.
+			return nil, &kubectlError{msg: "kubectl " + key + ": error: error parsing STDIN: " + string(stdin)}
+		}
+		if ans[n] == "!ECHO-KEY-PREFIX" {
+			// A webhook that quotes a cut piece of what it was sent: the
+			// first 40 characters of tls.key's base64, no whole form of it.
+			var d struct {
+				Data map[string]string `json:"data"`
+			}
+			_ = json.Unmarshal(stdin, &d)
+			piece := d.Data["tls.key"]
+			piece = piece[:min(40, len(piece))]
+			return nil, &kubectlError{code: 1, msg: "kubectl " + key + `: Error from server: admission webhook "check.example" denied the request: bad value "` + piece + `..."`}
 		}
 		if a, bad := strings.CutPrefix(ans[n], "!"); bad {
 			return nil, errors.New(a)
@@ -886,7 +909,7 @@ func TestK8sInstallFailures(t *testing.T) {
 		{"approver checksum", func(f *instFake, o *k8sInstallOptions) { k8sApproverPolicySHA256 = "00" }, "approver-policy"},
 		{"policies refused", func(f *instFake, o *k8sInstallOptions) { f.set("apply -f -", "!webhook not ready") }, "webhook not ready"},
 		{"CA not ready", func(f *instFake, o *k8sInstallOptions) {
-			f.set("-n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type==\"Ready\")].status}", "")
+			f.set("-n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type==\"Ready\")].status}", "")
 		}, "did not become Ready"},
 		{"CA secret", func(f *instFake, o *k8sInstallOptions) {
 			f.set(`-n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}`, "bm90IGEgY2VydA==")

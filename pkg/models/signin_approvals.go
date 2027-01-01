@@ -4,9 +4,10 @@ import "time"
 
 // The wire shapes of a remote cell's gateway routes for the customer's
 // approval of the cell's identity file (/v1/identity/signin/..., #2168).
-// Aerol's console proposes a file on the cell; the customer's admin lists,
-// reads and approves it at one of their own gateways, which signs the
-// approval with the customer's approval key. The CLI declares its own copy
+// Aerol proposes a file on the cell, and the customer's admin lists, reads
+// and approves it at one of their own gateways, which signs the approval
+// with the customer's approval key. Aerol proposing files is planned: the
+// routes are here, and Aerol sends no proposal yet. The CLI declares its own copy
 // (cmd/aerolvm keeps no server types).
 
 // The statuses of a proposal, as a gateway judges it.

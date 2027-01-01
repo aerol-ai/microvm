@@ -148,6 +148,16 @@ func auditRec(id, sandbox, inc, kind string) SecretAuditEvent {
 // readAuditChain is every record in the node's log, in chain order.
 func readAuditChain(t *testing.T, sink *fileAuditSink) []SecretAuditEvent {
 	t.Helper()
+	// Drain the sink first (#2802): Emit only queues a record, and the
+	// writer appends each batch of queued records with one write. A read
+	// that runs while a large batch is being written can see the file
+	// end mid-line (Linux grows a file page by page during a write), and
+	// the last record then fails to parse. Sync goes through the same
+	// queue, so it returns once every record accepted before it is
+	// written. A closed sink has written everything; Sync is then a no-op.
+	if err := sink.Sync(); err != nil {
+		t.Fatal(err)
+	}
 	raw, err := os.ReadFile(sink.path)
 	if err != nil {
 		t.Fatal(err)
@@ -409,6 +419,9 @@ func TestMoveCarriesAuditRecordsSetting(t *testing.T) {
 				t.Fatalf("import: %v", err)
 			}
 			handoffs := ofKind(readAuditChain(t, srcSink), auditlog.KindAuditHandoff)
+			if err := dstSink.Sync(); err != nil { // the import's records written (#2802)
+				t.Fatal(err)
+			}
 			raw, _ := os.ReadFile(dstSink.path)
 			if on != (len(handoffs) == 1) || on != bytes.Contains(raw, []byte(`"event_id":"open-1"`)) {
 				t.Fatalf("setting %v: %d handoffs, target holds the record: %v", on, len(handoffs), bytes.Contains(raw, []byte("open-1")))

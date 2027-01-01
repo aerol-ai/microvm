@@ -188,7 +188,16 @@ func (r *ClusterReconciler) reconcileEnrollment(ctx context.Context, c *v1.Aerol
 	}
 	if len(issued) > 0 {
 		c.Status.Enrollment.OrchestratorPin = subcawire.KeyHash(issued[0].RawSubjectPublicKeyInfo)
-		if note := pathLenNote(issued[0]); note != "" {
+		// The CAs above the sub-CA: those stored with it, and the anchor the
+		// data-plane chain ends in (the customer's root), which a manual
+		// sign-back may not repeat.
+		above := issued[1:]
+		if remoteOrchestrator(c) != nil {
+			if dp, why := r.dataPlaneCAs(ctx, c); why == "" && len(dp) > 0 {
+				above = append(slices.Clone(above), dp[len(dp)-1])
+			}
+		}
+		if note := pathLenNote(issued[0], above); note != "" {
 			if cond := meta.FindStatusCondition(c.Status.Conditions, CondEnrolled); cond != nil && !strings.HasSuffix(cond.Message, note) {
 				cond.Message += note
 			}
@@ -206,10 +215,13 @@ func (r *ClusterReconciler) reconcileEnrollment(ctx context.Context, c *v1.Aerol
 }
 
 // pathLenNote is said on the Enrolled condition for as long as the cell's
-// sub-CA has no path length: a cert-manager CA issuer cannot set one, so
-// it passes (enrollwire.SubCA.Warnings), but a person should know.
-func pathLenNote(sub *x509.Certificate) string {
-	if sub.MaxPathLen >= 0 || sub.MaxPathLenZero {
+// sub-CA has no path length and no CA above it limits it to 0: a
+// cert-manager CA issuer cannot set one, so it passes
+// (enrollwire.SubCA.Warnings), but a person should know. Under the root
+// a managed install makes since v0.8.3 (path length 1, #2783) there is
+// nothing to say; under an older root it stays a note, never a refusal.
+func pathLenNote(sub *x509.Certificate, above []*x509.Certificate) string {
+	if sub.MaxPathLen >= 0 || sub.MaxPathLenZero || enrollwire.PathLimited(sub, above) {
 		return ""
 	}
 	return ". Note: the orchestrator sub-CA has no path length limit (its issuer set none); the role pins still keep it from signing a gateway or a worker"

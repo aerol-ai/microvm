@@ -27,8 +27,8 @@ func TestK8sInstallSharedCluster(t *testing.T) {
 		{"metadata":{"name":"old-job","labels":{}},"status":{"phase":"Succeeded"}}]}`
 	notOurs := func(f func(r map[string]any)) func(*testing.T, *instFake, *k8sInstallOptions) {
 		return func(_ *testing.T, g *instFake, _ *k8sInstallOptions) {
-			g.set("-n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type==\"Ready\")].status}", "")
-			g.set("-n cert-manager get certificaterequests -o json", instRequests(instRequest("aerolvm-root-1", "aerolvm-root", f)))
+			g.set("-n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type==\"Ready\")].status}", "")
+			g.set("-n cert-manager get certificaterequests -o json", instRequests(instRequest("aerolvm-data-plane-ca-1", "aerolvm-data-plane-ca", f)))
 		}
 	}
 	for _, tc := range []struct {
@@ -181,8 +181,8 @@ func TestK8sInstallSharedCluster(t *testing.T) {
 		// key is a person's to check.
 		{name: "a CA request on a later run", setup: func(t *testing.T, f *instFake, o *k8sInstallOptions) {
 			f.set(unMarkerGet, `{"data":{"cas":"new","cas-approved":"2026-12-01T00:00:00Z","cell-name":"k3s-lab"}}`)
-			f.set("-n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type==\"Ready\")].status}", "")
-		}, want: "cmctl approve -n cert-manager aerolvm-root-1", lacks: []string{"patch certificaterequest"}},
+			f.set("-n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type==\"Ready\")].status}", "")
+		}, want: "cmctl approve -n cert-manager aerolvm-data-plane-ca-1", lacks: []string{"patch certificaterequest"}},
 		// I16: the lab switches, each.
 		{name: "insecureNoRolePins", setup: func(t *testing.T, f *instFake, o *k8sInstallOptions) {
 			o.values = instValues(t, f, "cluster:\n  orchestrator:\n    remote:\n      insecureNoRolePins: true\n")

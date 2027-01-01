@@ -85,6 +85,7 @@ spec:
             cidr: {{ include "aerolvm.cidr" . }}
         {{- end }}
     {{- end }}
+    {{- include "aerolvm.extraEgressPeers" . }}
 {{- end }}
 {{- if eq .Values.mode "cluster" }}
 {{- if not $shared }}

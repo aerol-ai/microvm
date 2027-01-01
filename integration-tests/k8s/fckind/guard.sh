@@ -131,6 +131,22 @@ spec:
 YAML
 }
 
+# guard_root makes the cell's root as aerolvm k8s install does (makeRoot,
+# #2783/#2799): an ECDSA P-384 self-signed CA with path length 1, for 10
+# years, created once as Secret cert-manager/aerolvm-root-ca (tls.crt,
+# tls.key, ca.crt). The install's dry run only says it would; the plan
+# holds no root Certificate for cert-manager to make.
+guard_root() {
+  local d=/root/guard-root
+  mkdir -p "$d" && chmod 700 "$d"
+  openssl ecparam -name secp384r1 -genkey -noout -out "$d/tls.key"
+  openssl req -x509 -new -key "$d/tls.key" -days 3650 -subj "/CN=AerolVM guard root" \
+    -addext "basicConstraints=critical,CA:TRUE,pathlen:1" -addext "keyUsage=critical,keyCertSign,cRLSign,digitalSignature" \
+    -out "$d/tls.crt"
+  kubectl -n cert-manager create secret generic aerolvm-root-ca --type=kubernetes.io/tls \
+    --from-file=tls.crt="$d/tls.crt" --from-file=tls.key="$d/tls.key" --from-file=ca.crt="$d/tls.crt" >/dev/null
+}
+
 # guard_approve approves a trial CA's request once, as the install does
 # (approveTrialCA): only while it has no verdict.
 guard_approve() { # <certificate>
@@ -197,18 +213,20 @@ proof_guard() {
   st=$(kubectl -n cert-manager get deployment cert-manager-approver-policy -o jsonpath='{.spec.template.spec.containers[0].image}')
   [[ "$st" == *"@$APPROVER_POLICY_IMAGE_DIGEST" ]] && ok "approver-policy's image by digest" || bad "approver-policy's image: $st"
 
-  # The trial CAs: no policy lets cert-manager's account get a CA, so the
-  # root's request waits until the installer approves it.
+  # The CAs: the root as the install makes it (guard_root), then the CA
+  # issuers. No policy lets cert-manager's account get a CA, so the
+  # data-plane CA's request waits until the installer approves it.
+  guard_root
   guard_block "$plan" 'kind: ClusterIssuer' | kubectl apply -f - >/dev/null
   sleep 30
-  st=$(guard_verdict cert-manager aerolvm-root)
-  [ "$st" = pending ] && ok "the trial root's request waits for the installer" || bad "the trial root's request before the installer: $st"
-  ( set -e; guard_approve aerolvm-root; guard_approve aerolvm-data-plane-ca ) >/root/guard-trial.log 2>&1
+  st=$(guard_verdict cert-manager aerolvm-data-plane-ca)
+  [ "$st" = pending ] && ok "the data-plane CA's request waits for the installer" || bad "the data-plane CA's request before the installer: $st"
+  ( set -e; guard_approve aerolvm-data-plane-ca ) >/root/guard-trial.log 2>&1
   rc=$?
-  if [ "$rc" = 0 ] && guard_ready cert-manager aerolvm-root && guard_ready cert-manager aerolvm-data-plane-ca; then
-    ok "the trial CAs, after the installer's approval: root $(guard_verdict cert-manager aerolvm-root), data plane $(guard_verdict cert-manager aerolvm-data-plane-ca)"
+  if [ "$rc" = 0 ] && guard_ready cert-manager aerolvm-data-plane-ca; then
+    ok "the data-plane CA, after the installer's approval: $(guard_verdict cert-manager aerolvm-data-plane-ca)"
   else
-    bad "the trial CAs were not issued"; tail -5 /root/guard-trial.log | sed 's/^/FCK   /'
+    bad "the data-plane CA was not issued"; tail -5 /root/guard-trial.log | sed 's/^/FCK   /'
   fi
 
   # The operator's sub-CA, and the same request from another account.

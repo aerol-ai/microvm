@@ -393,14 +393,19 @@ func testYMLFilter(t *testing.T, name string) []string {
 }
 
 // pathFilterMatch is the glob subset test.yml's filters use: a whole
-// path, a folder with /** after it, or a/**/b (any folders between,
-// none included).
+// path, a folder with /** after it, a/**/b (any folders between, none
+// included), or a path with * in one name (cmd/aerolvm/k8s_install*.go),
+// which, as in picomatch, never crosses a /.
 func pathFilterMatch(pattern, path string) bool {
 	if before, after, ok := strings.Cut(pattern, "/**/"); ok {
 		return strings.HasPrefix(path, before+"/") && (strings.TrimPrefix(path, before+"/") == after || strings.HasSuffix(path, "/"+after))
 	}
 	if folder, ok := strings.CutSuffix(pattern, "/**"); ok {
 		return strings.HasPrefix(path, folder+"/")
+	}
+	if strings.Contains(pattern, "*") {
+		ok, err := filepath.Match(pattern, path)
+		return err == nil && ok
 	}
 	return pattern == path
 }
@@ -431,6 +436,10 @@ func TestMDXMIMEPartLines(t *testing.T) {
 		{"docs/src/content/docs/**/hardware-isolation-on-eks.mdx", "docs/src/content/docs/a/other.mdx", false},
 		{"docs/src/content/docs/kubernetes/production.mdx", "docs/src/content/docs/kubernetes/production.mdx", true},
 		{"docs/src/content/docs/kubernetes/production.mdx", "docs/src/content/docs/kubernetes/values.mdx", false},
+		{"cmd/aerolvm/k8s_install*.go", "cmd/aerolvm/k8s_install.go", true},
+		{"cmd/aerolvm/k8s_install*.go", "cmd/aerolvm/k8s_install_guard.go", true},
+		{"cmd/aerolvm/k8s_install*.go", "cmd/aerolvm/k8s_installer/a.go", false},
+		{"cmd/aerolvm/k8s_install*.go", "cmd/aerolvm/k8s_root.go", false},
 	} {
 		if got := pathFilterMatch(tc.pattern, tc.path); got != tc.want {
 			t.Errorf("pathFilterMatch(%q, %q) = %v, want %v", tc.pattern, tc.path, got, tc.want)

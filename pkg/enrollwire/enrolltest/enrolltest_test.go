@@ -121,6 +121,28 @@ func TestPKI(t *testing.T) {
 	}
 }
 
+// TestNewPKIWithRoot: the edit reaches the root before it is signed (a
+// root with path length 1, as the managed install makes it), the data
+// plane CA still chains to it, and a sub-CA signed under it passes with
+// no path length warning.
+func TestNewPKIWithRoot(t *testing.T) {
+	p := NewPKIWithRoot(t, func(c *x509.Certificate) { c.MaxPathLen = 1 })
+	if p.Root.MaxPathLen != 1 || p.Root.MaxPathLenZero {
+		t.Fatalf("root path length %d", p.Root.MaxPathLen)
+	}
+	if err := p.DataPlane.CheckSignatureFrom(p.Root); err != nil {
+		t.Fatal(err)
+	}
+	loose := func(c *x509.Certificate) { c.MaxPathLen, c.MaxPathLenZero = -1, false }
+	sub, err := enrollwire.CheckSubCA(p.CSR, p.SignBack(t, loose), time.Now())
+	if err != nil || len(sub.Warnings) != 0 {
+		t.Fatalf("%v %q", err, sub.Warnings)
+	}
+	if NewPKI(t).Root.MaxPathLen != -1 {
+		t.Fatal("NewPKI's root has a path length")
+	}
+}
+
 // TestFakeAnswers: what each state hands out, and when to come back.
 func TestFakeAnswers(t *testing.T) {
 	ctx := context.Background()

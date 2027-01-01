@@ -334,7 +334,7 @@ func aerol(action string) Row {
 }
 
 // aerolRead is ticketRead, but on a remote cell the route is Aerol's
-// (AerolOnRemoteCell): what Aerol's console reads of its own work there,
+// (AerolOnRemoteCell): what Aerol's side reads of its own work there,
 // which the customer reads at their gateways instead.
 func aerolRead(action string) Row {
 	r := ticketRead(action)
@@ -608,8 +608,9 @@ var apiRows = map[string]Row{
 	"GET /v1/identity/signin/file":                    call,
 	"GET /v1/identity/signin/helm":                    call,
 	"POST /v1/identity/signin/helm/approve":           admin,
-	// The other side, on a remote cell's servers: Aerol's console proposes
-	// a file and withdraws it, and reads where its proposals stand. Each
+	// The other side, on a remote cell's servers: Aerol proposes a file
+	// and withdraws it, and reads where its proposals stand (Aerol's side
+	// that calls these is planned, Phase 4i). Each
 	// is Aerol's there (a ticket, the cell's PAT, the cell's operator
 	// token), never the customer's, who reads and approves at a gateway
 	// (pkg/api/v1 signin_console.go). One proposal is one raft write.
