@@ -407,17 +407,13 @@ func checkDataRing(c *v1.AerolCluster, d *v1.DataRingSpec) string {
 	if why := checkDataRingProvider(d); why != "" {
 		return why
 	}
-	names := []string{d.WrappedKeySecret.Name, d.KeyStoreSecret.Name}
-	if d.VaultTokenSecret != nil {
-		names = append(names, d.VaultTokenSecret.Name)
-	}
-	if d.VaultCASecret != nil {
-		names = append(names, d.VaultCASecret.Name)
-	}
-	for _, name := range names {
-		// Every Secret the operator makes for this cluster, not only the
-		// data ring's own (OperatorSecrets, #2788).
-		if operatorSecret(c.Name, name) {
+	for _, name := range dataRingSecretNames(d) {
+		// Always: the four the operator has refused from the start. The
+		// rest of the Secrets it writes are refused only before the cell's
+		// first node (refuseReservedRing, #2788), so an upgrade never sets
+		// a running cell Refused.
+		switch name {
+		case GossipSecret(c.Name), DataRingSecret(c.Name), NodeDataRingSecret(c.Name), NodeKeyStoreSecret(c.Name):
 			return fmt.Sprintf("orchestrator.remote.dataRing names %s, a Secret the operator makes: use another name", name)
 		}
 	}

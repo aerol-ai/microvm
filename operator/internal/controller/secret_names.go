@@ -1,8 +1,10 @@
 package controller
 
 import (
+	"fmt"
 	"slices"
 
+	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/pkg/enrollwire"
 )
 
@@ -11,8 +13,8 @@ import (
 // each name function. A field of the spec that names a Secret you bring
 // must name none of them. If it does, the operator overwrites what the
 // nodes read, or the nodes read one of the operator's credentials as a
-// key ring or a Vault token (checkDataRing; #2781 was the -data-ring
-// name, #2788 the rest).
+// key ring or a Vault token (#2781 was the -data-ring name, #2788 the
+// rest).
 //
 // TestOperatorSecretsNamesEveryOne reads this package's exported
 // XxxSecret(cluster string) string functions, and enrollwire's, and fails
@@ -42,8 +44,48 @@ func OperatorSecrets(cluster string) []string {
 	}
 }
 
-// operatorSecret reports whether name is one of the Secrets the operator
-// makes for cluster.
-func operatorSecret(cluster, name string) bool {
-	return slices.Contains(OperatorSecrets(cluster), name)
+// reservedSecrets are every Secret the operator writes for c: its
+// per-cluster Secrets, and the acme-dns login from the enrollment, which
+// goes to the Secret the annotation names or, with none, to
+// DefaultACMEDNSLoginSecret (storeEnrollment). TestOperatorSecretsNamesEveryOne
+// also checks that each exported const XxxSecret name is here.
+func reservedSecrets(c *v1.AerolCluster) []string {
+	out := append(OperatorSecrets(c.Name), DefaultACMEDNSLoginSecret)
+	if name := c.Annotations[AnnotationEdgeACMEDNSLogin]; name != "" && !slices.Contains(out, name) {
+		out = append(out, name)
+	}
+	return out
+}
+
+// dataRingSecretNames are the Secrets a dataRing names: the wrapped ring,
+// the key store's settings, and for Vault its token and its CA.
+func dataRingSecretNames(d *v1.DataRingSpec) []string {
+	names := []string{d.WrappedKeySecret.Name, d.KeyStoreSecret.Name}
+	if d.VaultTokenSecret != nil {
+		names = append(names, d.VaultTokenSecret.Name)
+	}
+	if d.VaultCASecret != nil {
+		names = append(names, d.VaultCASecret.Name)
+	}
+	return names
+}
+
+// refuseReservedRing says why c's dataRing names a Secret the operator
+// writes (reservedSecrets), or "". checkDataRing always refuses the four
+// the operator has refused from the start; this one holds the rest, and
+// the reconciler asks it only while the cell has no nodes, like
+// RefuseLongNames: a cell that started with such a name before this check
+// is never set Refused by an upgrade (#2788 review).
+func refuseReservedRing(c *v1.AerolCluster) string {
+	r := remoteOrchestrator(c)
+	if r == nil || r.DataRing == nil {
+		return ""
+	}
+	reserved := reservedSecrets(c)
+	for _, name := range dataRingSecretNames(r.DataRing) {
+		if slices.Contains(reserved, name) {
+			return fmt.Sprintf("orchestrator.remote.dataRing names %s, a Secret the operator makes: use another name", name)
+		}
+	}
+	return ""
 }

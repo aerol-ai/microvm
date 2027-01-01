@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 )
@@ -123,41 +124,144 @@ func TestOperatorSecretsNamesEveryOne(t *testing.T) {
 			t.Errorf("%s is not a name of cluster prod's", n)
 		}
 	}
+	// A Secret the operator writes under a fixed name, an exported const
+	// XxxSecret (the acme-dns login's default), is reserved too.
+	consts := append(secretNameConsts(t, "."), secretNameConsts(t, enrollwire)...)
+	if len(consts) == 0 {
+		t.Fatal("found no const Secret names: DefaultACMEDNSLoginSecret is one")
+	}
+	reserved := reservedSecrets(testCluster())
+	for _, v := range consts {
+		if !slices.Contains(reserved, v) {
+			t.Errorf("Secret %q is a const name the operator writes, and reservedSecrets does not hold it: add it there", v)
+		}
+	}
 }
 
-// A dataRing that names any Secret the operator makes for the cluster is
-// refused, in each of its four fields: not only the four names the check
-// used to know (#2788). Another cluster's names, and the install's, pass.
-func TestCheckDataRingRefusesEveryOperatorSecret(t *testing.T) {
-	fields := []struct {
-		name string
-		set  func(d *v1.DataRingSpec, name string)
-	}{
-		{"wrappedKeySecret", func(d *v1.DataRingSpec, n string) { d.WrappedKeySecret.Name = n }},
-		{"keyStoreSecret", func(d *v1.DataRingSpec, n string) { d.KeyStoreSecret.Name = n }},
-		{"vaultTokenSecret", func(d *v1.DataRingSpec, n string) {
-			d.Provider = "vault"
-			d.VaultTokenSecret = &corev1.LocalObjectReference{Name: n}
-		}},
-		{"vaultCASecret", func(d *v1.DataRingSpec, n string) {
-			d.Provider = "vault"
-			d.VaultCASecret = &corev1.LocalObjectReference{Name: n}
-		}},
+// secretNameConsts lists the values of the exported string consts named
+// XxxSecret in the non-test Go files of dir.
+func secretNameConsts(t *testing.T, dir string) []string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, f := range fields {
-		for _, name := range OperatorSecrets("prod") {
-			c := remoteCluster()
+	var out []string
+	for _, path := range files {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			g, ok := d.(*ast.GenDecl)
+			if !ok || g.Tok != token.CONST {
+				continue
+			}
+			for _, s := range g.Specs {
+				vs := s.(*ast.ValueSpec)
+				for i, n := range vs.Names {
+					if !n.IsExported() || !strings.HasSuffix(n.Name, "Secret") || i >= len(vs.Values) {
+						continue
+					}
+					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						out = append(out, strings.Trim(lit.Value, "\"`"))
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ringFields are the four dataRing fields that name a Secret.
+var ringFields = []struct {
+	name string
+	set  func(d *v1.DataRingSpec, name string)
+}{
+	{"wrappedKeySecret", func(d *v1.DataRingSpec, n string) { d.WrappedKeySecret.Name = n }},
+	{"keyStoreSecret", func(d *v1.DataRingSpec, n string) { d.KeyStoreSecret.Name = n }},
+	{"vaultTokenSecret", func(d *v1.DataRingSpec, n string) {
+		d.Provider = "vault"
+		d.VaultTokenSecret = &corev1.LocalObjectReference{Name: n}
+	}},
+	{"vaultCASecret", func(d *v1.DataRingSpec, n string) {
+		d.Provider = "vault"
+		d.VaultCASecret = &corev1.LocalObjectReference{Name: n}
+	}},
+}
+
+// A dataRing that names any Secret the operator writes for the cluster,
+// in any of its four fields, is refused by refuseReservedRing: every
+// per-cluster Secret and the acme-dns login (its default and the
+// annotation's name). checkDataRing, which runs on every pass, refuses
+// only the four it always has: the rest may already be in a running cell
+// (#2788 review). Another cluster's names, and the install's, pass both.
+func TestCheckDataRingRefusesEveryOperatorSecret(t *testing.T) {
+	always := []string{GossipSecret("prod"), DataRingSecret("prod"), NodeDataRingSecret("prod"), NodeKeyStoreSecret("prod")}
+	withLogin := func() *v1.AerolCluster {
+		c := remoteCluster()
+		c.Annotations[AnnotationEdgeACMEDNSLogin] = "cell-acme-login"
+		return c
+	}
+	for _, f := range ringFields {
+		for _, name := range append(reservedSecrets(testCluster()), "cell-acme-login") {
+			c := withLogin()
 			f.set(c.Spec.Orchestrator.Remote.DataRing, name)
-			if got := checkDataRing(c, c.Spec.Orchestrator.Remote.DataRing); !strings.Contains(got, "orchestrator.remote.dataRing names "+name+", a Secret the operator makes") {
-				t.Errorf("%s = %s: %q", f.name, name, got)
+			want := "orchestrator.remote.dataRing names " + name + ", a Secret the operator makes"
+			if got := refuseReservedRing(c); !strings.Contains(got, want) {
+				t.Errorf("refuseReservedRing, %s = %s: %q", f.name, name, got)
+			}
+			got := checkDataRing(c, c.Spec.Orchestrator.Remote.DataRing)
+			if slices.Contains(always, name) != strings.Contains(got, want) {
+				t.Errorf("checkDataRing, %s = %s: %q (refused always: %v)", f.name, name, got, slices.Contains(always, name))
 			}
 		}
 		for _, name := range []string{"other-credential", "other-sub-ca", "aerolvm-data-ring-wrapped", "aerolvm-key-store", "aerolvm-vault-token", "aerolvm-vault-ca", "prod-keys"} {
-			c := remoteCluster()
+			c := withLogin()
 			f.set(c.Spec.Orchestrator.Remote.DataRing, name)
-			if got := checkDataRing(c, c.Spec.Orchestrator.Remote.DataRing); got != "" {
+			if got := checkDataRing(c, c.Spec.Orchestrator.Remote.DataRing) + refuseReservedRing(c); got != "" {
 				t.Errorf("%s = %s: refused: %q", f.name, name, got)
 			}
 		}
+	}
+	// The acme-dns login's name is reserved only as the annotation names it.
+	c := remoteCluster()
+	c.Spec.Orchestrator.Remote.DataRing.WrappedKeySecret.Name = "cell-acme-login"
+	if got := refuseReservedRing(c); got != "" {
+		t.Errorf("with no annotation, cell-acme-login is refused: %q", got)
+	}
+	// A cell that is not remote has no dataRing to judge.
+	if got := refuseReservedRing(testCluster()); got != "" {
+		t.Errorf("a cell with its own servers: %q", got)
+	}
+}
+
+// The reconciler refuses the reserved names only while the cell has no
+// nodes: a new cell is Refused before anything starts, and one already
+// running (an upgrade of the operator) goes on (#2788 review).
+func TestReservedRingRefusedOnlyBeforeTheFirstNode(t *testing.T) {
+	named := func() *v1.AerolCluster {
+		c := remoteCluster()
+		c.Spec.Orchestrator.Remote.DataRing.WrappedKeySecret.Name = CredentialCopySecret("prod")
+		return c
+	}
+	r, _, _ := clusterRig(t, named())
+	r.WorkerNamespace = testWorkerNS
+	got := reconcileCluster(t, r)
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondRefused)
+	if got.Status.Phase != "Refused" || cond == nil || !strings.Contains(cond.Message, "names prod-credential, a Secret the operator makes") {
+		t.Fatalf("a new cell: %+v", got.Status)
+	}
+
+	gw := node(GatewayName("prod", "abcde"), v1.RoleGateway, "", "z-a")
+	gw.Labels = map[string]string{LabelCluster: "prod"}
+	r, _, _ = clusterRig(t, named(), gw)
+	r.WorkerNamespace = testWorkerNS
+	got = reconcileCluster(t, r)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, CondRefused); cond != nil || got.Status.Phase == "Refused" {
+		t.Fatalf("a running cell was refused for its ring's name: %+v", got.Status)
 	}
 }

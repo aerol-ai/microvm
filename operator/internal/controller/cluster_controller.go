@@ -406,6 +406,12 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		if len(nodes) == 0 {
 			why, reason = RefuseLongNames(&c, r.WorkerNamespace), "NamesTooLong"
+			if why == "" {
+				// The Secrets the operator writes, past the four checkDataRing
+				// always refuses (#2788): only before the first node, as for
+				// the names, so an upgrade never stops a running cell.
+				why, reason = refuseReservedRing(&c), "Unsupported"
+			}
 		}
 	}
 	if why != "" {
