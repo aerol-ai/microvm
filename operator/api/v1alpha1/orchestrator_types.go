@@ -380,10 +380,10 @@ type ControlOnlySpec struct {
 	// it. The operator labels the link Service (aerolvm.io/join-proxy-
 	// header) once every server takes the header, so the routers send it
 	// only then. A server goes to required only once the label has been
-	// on for 3 minutes (from no header, set optional first). To narrow
-	// the ranges it takes the label off first and waits 3 minutes before
-	// it restarts a server, and it refuses to narrow those of servers that
-	// run required (set optional first).
+	// on for 3 minutes (from no header, through optional on its own). To
+	// narrow the ranges, required servers go to optional first, the label
+	// comes off, and the servers trust fewer ranges 3 minutes later. The
+	// step the servers run is status.joinProxyTarget.
 	// +optional
 	Join *ControlOnlyJoinSpec `json:"join,omitempty"`
 	// KeyStore wraps the control ring the servers hold with a key store

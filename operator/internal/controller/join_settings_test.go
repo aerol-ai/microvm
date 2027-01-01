@@ -30,27 +30,38 @@ func envList(env []corev1.EnvVar) []string {
 	return out
 }
 
-// The servers get the join settings only with ranges, and then always
-// with the mode, required when unset: "" and "required" are one setting,
-// so writing the default out restarts nothing.
+// targetCell is a cell whose servers are to run t (status.joinProxyTarget),
+// as syncJoinProxy leaves it.
+func targetCell(j *v1.ControlOnlyJoinSpec, t *v1.JoinProxySettings) *v1.AerolCluster {
+	c := joinCell(j)
+	c.Status.JoinProxyTarget = t
+	return c
+}
+
+// The servers get the join settings from status.joinProxyTarget, not the
+// spec (a spec alone renders nothing until a pass sets the target), only
+// with ranges, and then always with the mode, required when unset: "" and
+// "required" are one setting, so writing the default out restarts
+// nothing.
 func TestJoinSettingsEnv(t *testing.T) {
+	spec := &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "required"}
 	for _, tc := range []struct {
-		name string
-		join *v1.ControlOnlyJoinSpec
-		want []string
+		name   string
+		target *v1.JoinProxySettings
+		want   []string
 	}{
-		{"unset", nil, nil},
-		{"no ranges", &v1.ControlOnlyJoinSpec{}, nil},
-		{"a mode with no ranges", &v1.ControlOnlyJoinSpec{ProxyHeader: "optional"}, nil},
-		{"ranges", &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}},
+		{"no target", nil, nil},
+		{"no ranges", &v1.JoinProxySettings{}, nil},
+		{"a mode with no ranges", &v1.JoinProxySettings{ProxyHeader: "optional"}, nil},
+		{"ranges", &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}},
 			[]string{"SB_CLUSTER_JOIN_TRUSTED_PROXIES=10.40.102.0/28,10.40.102.16/28", "SB_CLUSTER_JOIN_PROXY_HEADER=required"}},
-		{"ranges, required", &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.4"}, ProxyHeader: "required"},
+		{"ranges, required", &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.4"}, ProxyHeader: "required"},
 			[]string{"SB_CLUSTER_JOIN_TRUSTED_PROXIES=10.40.102.4", "SB_CLUSTER_JOIN_PROXY_HEADER=required"}},
-		{"ranges, optional", &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.4"}, ProxyHeader: "optional"},
+		{"ranges, optional: a step the spec's required waits for", &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.4"}, ProxyHeader: "optional"},
 			[]string{"SB_CLUSTER_JOIN_TRUSTED_PROXIES=10.40.102.4", "SB_CLUSTER_JOIN_PROXY_HEADER=optional"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := envList(serverSettingsEnv(joinCell(tc.join))); !slices.Equal(got, tc.want) {
+			if got := envList(serverSettingsEnv(targetCell(spec, tc.target))); !slices.Equal(got, tc.want) {
 				t.Fatalf("env = %q, want %q", got, tc.want)
 			}
 		})
@@ -59,19 +70,22 @@ func TestJoinSettingsEnv(t *testing.T) {
 	// behind the link routers.
 	c := testCluster()
 	c.Spec.Orchestrator = &v1.OrchestratorSpec{}
+	c.Status.JoinProxyTarget = &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.4"}}
 	if env := serverSettingsEnv(c); env != nil {
 		t.Fatalf("a cell of its own = %v", env)
 	}
 	unset := wantCellLimits(joinCell(nil))
-	if got := wantCellLimits(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.4"}})); got != wantCellLimits(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.4"}, ProxyHeader: "required"})) || got == unset {
+	if got := wantCellLimits(targetCell(nil, &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.4"}})); got != wantCellLimits(targetCell(nil, &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.4"}, ProxyHeader: "required"})) || got == unset {
 		t.Fatalf("the want with the default mode written out moved, or equals the unset want: %q", got)
 	}
 }
 
-// The pod the operator makes carries the settings on its agent, from
-// serverSettingsEnv, which the roll reads too.
+// The pod the operator makes carries the target on its agent, from
+// serverSettingsEnv, which the roll reads too: here optional, a step on
+// the way to the spec's required.
 func TestJoinSettingsReachThePod(t *testing.T) {
-	c := pinControlOnly(startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"})))
+	c := pinControlOnly(startedControlOnly(targetCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}},
+		&v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"})))
 	pod := stampedServer(t, c, "prod-server-0", "pod-0")
 	env := podEnv(pod, []string{envJoinTrustedProxies, envJoinProxyHeader})
 	if env[envJoinTrustedProxies] != "10.40.102.0/28" || env[envJoinProxyHeader] != "optional" {
@@ -166,9 +180,10 @@ func rollAll(t *testing.T, g *cellRig, names []string, round string, differ stri
 }
 
 // Setting the ranges restarts each server once, one at a time, the
-// leader last after it hands its leadership on; the CellLimitsInSync
-// condition says True once every server runs them. The next step, the
-// mode to required, waits here: this cell has no link Service.
+// leader last after it hands its leadership on, a pass after the target
+// changes; the CellLimitsInSync condition says True once every server
+// runs them. The next step, the mode to required, waits here: this cell
+// has no link Service, so the routers never send the header.
 func TestJoinSettingsRoll(t *testing.T) {
 	ctx := context.Background()
 	names := []string{"prod-server-0", "prod-server-1", "prod-server-2"}
@@ -188,6 +203,14 @@ func TestJoinSettingsRoll(t *testing.T) {
 	g.c.Spec.Orchestrator.ControlOnly.Join = &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}, ProxyHeader: "optional"}
 	if err := g.cl.Update(ctx, g.c); err != nil {
 		t.Fatal(err)
+	}
+	// The pass that sets the target restarts nothing: the node controller
+	// reads it first.
+	if err := g.sync(t); err != nil {
+		t.Fatal(err)
+	}
+	if st, msg := g.cond(t); st != "False/Waiting" || !strings.Contains(msg, "changed in this pass") || g.podUID(t, "prod-server-1") != "prod-server-1-a" {
+		t.Fatalf("the pass that set the target: condition %s %q", st, msg)
 	}
 	order := rollAll(t, g, names, "b", "SB_CLUSTER_JOIN_TRUSTED_PROXIES, SB_CLUSTER_JOIN_PROXY_HEADER")
 	if order[2] != "prod-server-0" || g.api.transfers != 1 {
@@ -220,8 +243,8 @@ func TestJoinSettingsRoll(t *testing.T) {
 			}
 		}
 	}
-	if st, msg := g.cond(t); st != "False/Waiting" || !strings.Contains(msg, joinProxyHoldToRequired) {
-		t.Fatalf("condition %s %q", st, msg)
+	if st, msg := g.cond(t); st != "False/Waiting" || !strings.Contains(msg, "the servers run proxyHeader optional until every server takes the PROXY header") || g.c.Status.JoinProxyTarget.ProxyHeader != "optional" {
+		t.Fatalf("condition %s %q, target %+v", st, msg, g.c.Status.JoinProxyTarget)
 	}
 }
 

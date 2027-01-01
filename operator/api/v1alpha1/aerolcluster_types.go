@@ -601,18 +601,26 @@ type AerolClusterStatus struct {
 	// drops it: absent means not ready.
 	// +optional
 	JoinProxy *JoinProxyStatus `json:"joinProxy,omitempty"`
+	// JoinProxyTarget is the join settings the operator gives the servers
+	// now: orchestrator.controlOnly.join, or a step on the way to it. A
+	// pod made again for any reason (the roll, an eviction, a drain, a
+	// person) and the roll's want both come from it, so no server runs a
+	// step early: required only once the link routers have sent the
+	// header for a grace, and fewer ranges only once they have stopped.
+	// CellLimitsInSync says Waiting, with why, while it is not the spec's.
+	// +optional
+	JoinProxyTarget *JoinProxySettings `json:"joinProxyTarget,omitempty"`
 	// JoinProxyHeaderOffAt is when the operator took the join proxy label
 	// off the link Service while servers still trusted the proxies: the
-	// routers stop sending the PROXY header, and a restart that narrows
-	// the servers' trust waits a grace after it. Cleared once no server
+	// routers stop sending the PROXY header, and joinProxyTarget narrows
+	// the servers' trust only a grace after it. Cleared once no server
 	// trusts more than the spec asks.
 	// +optional
 	JoinProxyHeaderOffAt *metav1.Time `json:"joinProxyHeaderOffAt,omitempty"`
 	// JoinProxyHeaderOnAt is when the operator put the join proxy label on
-	// the link Service (or first found it on). No server is restarted to
-	// run proxyHeader required until a grace after it: the routers must
-	// send the header before a server needs it. Cleared when the label
-	// comes off.
+	// the link Service (or first found it on). joinProxyTarget says
+	// required only a grace after it: the routers must send the header
+	// before a server needs it. Cleared when the label comes off.
 	// +optional
 	JoinProxyHeaderOnAt *metav1.Time `json:"joinProxyHeaderOnAt,omitempty"`
 	// Enrollment is where a remote cell's enrollment token trade stands
@@ -697,6 +705,16 @@ type CellLimitsRollStatus struct {
 	Want string `json:"want"`
 	// At is when.
 	At metav1.Time `json:"at"`
+}
+
+// JoinProxySettings is a set of join settings the servers run.
+type JoinProxySettings struct {
+	// TrustedProxies are the ranges.
+	// +optional
+	TrustedProxies []string `json:"trustedProxies,omitempty"`
+	// ProxyHeader is required or optional.
+	// +optional
+	ProxyHeader string `json:"proxyHeader,omitempty"`
 }
 
 // JoinProxyStatus is the join settings every live server runs.

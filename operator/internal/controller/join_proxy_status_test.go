@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -25,8 +26,10 @@ var joinServers = []string{"prod-server-0", "prod-server-1", "prod-server-2"}
 
 // joinWorld is a three-server control-only cell with its link Service,
 // whose servers the test restarts as the node controller would: a pod
-// ended by the roll is made again from the spec, and its server then
-// gossips the token of the settings it starts with.
+// ended by the roll is made again from status.joinProxyTarget
+// (serverSettingsEnv), and its server then gossips the token of the
+// settings it starts with. Each pass checks the orders the label and the
+// target keep (checkMade, pass).
 type joinWorld struct {
 	*cellRig
 	now time.Time
@@ -72,14 +75,109 @@ func (w *joinWorld) setJoin(t *testing.T, j *v1.ControlOnlyJoinSpec) {
 	}
 }
 
-// pass runs one pass of the roll, then makes again any server it ended.
-// It returns the server ended, or "".
+func (w *joinWorld) setLabel(t *testing.T, v string) {
+	t.Helper()
+	var svc corev1.Service
+	if err := w.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: LinkService("prod")}, &svc); err != nil {
+		t.Fatal(err)
+	}
+	if v == "" {
+		delete(svc.Labels, LabelJoinProxyHeader)
+	} else {
+		svc.Labels[LabelJoinProxyHeader] = v
+	}
+	if err := w.cl.Update(context.Background(), &svc); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (w *joinWorld) label(t *testing.T) (string, bool) {
+	t.Helper()
+	var svc corev1.Service
+	if err := w.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: LinkService("prod")}, &svc); err != nil {
+		t.Fatal(err)
+	}
+	v, ok := svc.Labels[LabelJoinProxyHeader]
+	return v, ok
+}
+
+// running is each server's pod settings (trusted ranges, required), for
+// the servers that have a pod.
+func (w *joinWorld) running(t *testing.T) map[string]serverJoin {
+	t.Helper()
+	out := map[string]serverJoin{}
+	for _, n := range joinServers {
+		var p corev1.Pod
+		if err := w.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: n}, &p); err != nil {
+			continue
+		}
+		env := podEnv(&p, []string{envJoinTrustedProxies, envJoinProxyHeader})
+		s := serverJoin{pod: &p, raw: env[envJoinTrustedProxies], token: joinproxy.EnvToken(env[envJoinTrustedProxies], env[envJoinProxyHeader])}
+		if s.token != "" {
+			s.trusted, _ = joinproxy.ParseTrusted(s.raw)
+			s.optional = joinproxy.TokenOptional(s.token)
+		}
+		out[n] = s
+	}
+	return out
+}
+
+// checkMade holds the two orders for a server made again with env, while
+// the others run as in others: a required server only once the label has
+// been on for the grace, so the routers send the header first; fewer
+// ranges than another server trusts only once the label has been off for
+// the grace, so the routers have stopped sending it.
+func (w *joinWorld) checkMade(t *testing.T, name string, env map[string]string, others map[string]serverJoin) {
+	t.Helper()
+	tok := joinproxy.EnvToken(env[envJoinTrustedProxies], env[envJoinProxyHeader])
+	label, on := w.label(t)
+	wasRequired := false
+	for _, s := range others {
+		wasRequired = wasRequired || (len(s.trusted) > 0 && !s.optional)
+	}
+	if tok != "" && !joinproxy.TokenOptional(tok) && !wasRequired {
+		at := w.c.Status.JoinProxyHeaderOnAt
+		if !on || at == nil || w.now.Before(at.Add(joinProxyLabelGrace)) {
+			t.Fatalf("%s made required at %s with the label %q (on at %v): the routers may not send the header yet", name, w.now, label, at)
+		}
+	}
+	made, _ := joinproxy.ParseTrusted(env[envJoinTrustedProxies])
+	for n, s := range others {
+		if n == name || len(s.trusted) == 0 || joinproxy.Covers(made, s.trusted) {
+			continue
+		}
+		off := w.c.Status.JoinProxyHeaderOffAt
+		if on || off == nil || w.now.Before(off.Add(joinProxyLabelGrace)) {
+			t.Fatalf("%s made trusting %q, fewer ranges than %s's %q, at %s with the label %q (off at %v)", name, env[envJoinTrustedProxies], n, s.raw, w.now, label, off)
+		}
+	}
+}
+
+// pass runs one pass of the roll, then makes again any server it ended,
+// checking the orders. It returns the server ended, or "".
 func (w *joinWorld) pass(t *testing.T) string {
 	t.Helper()
+	before := w.running(t)
+	labelBefore, _ := w.label(t)
 	if err := w.sync(t); err != nil {
 		t.Fatal(err)
 	}
+	// As the reconcile ends every pass: the status written, so a spec
+	// edit (setJoin) reads it back as the operator left it.
+	if err := w.cl.Status().Update(context.Background(), w.c); err != nil {
+		t.Fatal(err)
+	}
 	w.ev = w.events()
+	// A label that was on never comes off while a server runs required.
+	if labelBefore != "" {
+		for n, s := range before {
+			if len(s.trusted) > 0 && !s.optional {
+				if _, on := w.label(t); !on {
+					t.Fatalf("the label came off while %s runs required", n)
+				}
+			}
+		}
+	}
 	ended := ""
 	for _, n := range joinServers {
 		if w.podUID(t, n) != "" {
@@ -89,6 +187,7 @@ func (w *joinWorld) pass(t *testing.T) string {
 		w.made++
 		w.seq++
 		env := append([]corev1.EnvVar{{Name: "SB_CLUSTER_LINK_LISTEN", Value: "0.0.0.0:7443"}}, serverSettingsEnv(w.c)...)
+		w.checkMade(t, n, envMap(env), w.running(t))
 		if err := w.cl.Create(context.Background(), limitsPod(n, fmt.Sprintf("%s-%d", n, w.seq), env...)); err != nil {
 			t.Fatal(err)
 		}
@@ -102,57 +201,56 @@ func (w *joinWorld) pass(t *testing.T) string {
 	return ended
 }
 
-func (w *joinWorld) label(t *testing.T) (string, bool) {
+// settle runs passes, the clock moving step each, until every server was
+// made again (w.made reaching want) and the cell says it is in sync, then
+// one more pass for the label. It fails past max passes.
+func (w *joinWorld) settle(t *testing.T, name string, step time.Duration, want int) {
 	t.Helper()
-	var svc corev1.Service
-	if err := w.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: LinkService("prod")}, &svc); err != nil {
-		t.Fatal(err)
-	}
-	v, ok := svc.Labels[LabelJoinProxyHeader]
-	return v, ok
-}
-
-// rollAll runs passes until every server was made again in this step
-// (w.made, which the caller zeroes) and the cell is in sync, checking the
-// label after each pass against the servers made again before it (the
-// pass reads the pods before it ends one).
-func (w *joinWorld) rollAll(t *testing.T, step string, check func(pass, madeBefore int, label string, on bool)) {
-	t.Helper()
-	for i := range 12 {
-		before := w.made
+	for range 40 {
+		w.now = w.now.Add(step)
 		w.pass(t)
-		l, on := w.label(t)
-		check(i, before, l, on)
-		if st, _ := w.cond(t); w.made == len(joinServers) && (st == "True/InSync" || st == "") {
+		if st, _ := w.cond(t); w.made >= want && (st == "True/InSync" || st == "") {
+			w.pass(t)
 			return
 		}
 	}
 	st, msg := w.cond(t)
-	t.Fatalf("%s: %d servers made again and the cell says %s %q", step, w.made, st, msg)
+	t.Fatalf("%s: %d servers made again and the cell says %s %q", name, w.made, st, msg)
 }
 
-// The label's timing across the whole rollout and the way back: it comes
-// on only once every server takes the header, never goes off while the
-// mode moves between optional and required, and comes off before the
-// first server stops trusting the routers, which waits the grace.
+func (w *joinWorld) runs(t *testing.T, trusted, header string) {
+	t.Helper()
+	want := joinproxy.EnvToken(trusted, header)
+	for n, s := range w.running(t) {
+		if s.token != want {
+			t.Fatalf("%s runs %q %q, want %q %q", n, s.raw, s.token, trusted, header)
+		}
+	}
+}
+
+// The label's timing and the target's steps across the whole rollout and
+// the way back, the orders checked at every pod made again: the label
+// comes on only once every server takes the header, never goes off while
+// a server runs required; a server goes required only once the label has
+// been on for the grace, and trusts fewer ranges only once it has been
+// off for the grace.
 func TestJoinProxyLabelTiming(t *testing.T) {
 	a := []string{"10.40.102.0/28", "10.40.102.16/28"}
 	w := newJoinWorld(t, nil, nil, false)
 	if w.pass(t) != "" {
 		t.Fatal("a cell with no join settings restarted a server")
 	}
-	if _, on := w.label(t); on || w.c.Status.JoinProxy != nil {
-		t.Fatalf("no settings: label on %v, status %+v", on, w.c.Status.JoinProxy)
+	if _, on := w.label(t); on || w.c.Status.JoinProxy != nil || w.c.Status.JoinProxyTarget != nil {
+		t.Fatalf("no settings: label on %v, status %+v, target %+v", on, w.c.Status.JoinProxy, w.c.Status.JoinProxyTarget)
 	}
 
-	// unset → optional: off until the last server runs them.
+	// unset → optional.
 	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: a, ProxyHeader: "optional"})
-	w.rollAll(t, "unset → optional", func(pass, before int, l string, on bool) {
-		if on && before < len(joinServers) {
-			t.Fatalf("pass %d: label %q on with %d of 3 servers made again", pass, l, before)
-		}
-	})
-	w.pass(t)
+	if w.pass(t) != "" {
+		t.Fatal("the pass that set the target restarted a server")
+	}
+	w.settle(t, "unset → optional", time.Second, 3)
+	w.runs(t, "10.40.102.0/28,10.40.102.16/28", "optional")
 	if l, on := w.label(t); !on || l != "optional" {
 		t.Fatalf("every server runs optional: label %q, %v", l, on)
 	}
@@ -160,40 +258,32 @@ func TestJoinProxyLabelTiming(t *testing.T) {
 		t.Fatalf("status = %+v", s)
 	}
 
-	// optional → required: no server goes required until the label has
-	// been on for the grace; then on throughout, required once a server
-	// needs it, each restart naming only the mode.
+	// optional → required: the target stays optional until the label has
+	// been on for the grace, saying so; then each server goes required,
+	// each restart naming only the mode.
 	onAt := w.c.Status.JoinProxyHeaderOnAt
-	if onAt == nil {
-		t.Fatal("the label is on with no time recorded")
-	}
 	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: a, ProxyHeader: "required"})
-	if w.pass(t) != "" {
-		t.Fatal("a server went required in the pass the label came on")
-	}
-	if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, "a server goes to proxyHeader required from "+onAt.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339)) {
-		t.Fatalf("condition %s %q", st, msg)
-	}
 	w.now = onAt.Add(joinProxyLabelGrace - time.Second)
 	if w.pass(t) != "" {
 		t.Fatal("a server went required within the grace")
 	}
+	if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, "the servers run proxyHeader optional until "+onAt.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339)) {
+		t.Fatalf("within the grace: condition %s %q", st, msg)
+	}
+	w.made = 0
 	w.now = onAt.Add(joinProxyLabelGrace)
-	if ended := w.pass(t); ended == "" || len(w.ev) != 1 || !strings.Contains(w.ev[0], "(settings that differ: SB_CLUSTER_JOIN_PROXY_HEADER);") {
-		t.Fatalf("at the grace: %q restarted, events %q", ended, w.ev)
+	for i := 0; w.made == 0 && i < 4; i++ {
+		w.pass(t)
 	}
-	w.made = 1
-	w.rollAll(t, "optional → required", func(pass, before int, l string, on bool) {
-		if !on {
-			t.Fatalf("pass %d: the label came off during optional → required", pass)
-		}
-		if before > 0 && l != "required" {
-			t.Fatalf("pass %d: %d servers run required and the label says %q", pass, before, l)
-		}
-	})
-	if s := w.c.Status.JoinProxy; s == nil || s.ProxyHeader != "required" {
-		t.Fatalf("status = %+v", s)
+	if w.made != 1 || len(w.ev) != 1 || !strings.Contains(w.ev[0], "(settings that differ: SB_CLUSTER_JOIN_PROXY_HEADER);") {
+		t.Fatalf("the first restart to required: %d made, events %q", w.made, w.ev)
 	}
+	w.settle(t, "optional → required", time.Second, 3)
+	w.runs(t, "10.40.102.0/28,10.40.102.16/28", "required")
+	if l, _ := w.label(t); l != "required" || w.c.Status.JoinProxy == nil || w.c.Status.JoinProxy.ProxyHeader != "required" {
+		t.Fatalf("every server runs required: label %q, status %+v", l, w.c.Status.JoinProxy)
+	}
+
 	// The default written out: the same settings, no restart.
 	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: a})
 	for range 2 {
@@ -205,52 +295,148 @@ func TestJoinProxyLabelTiming(t *testing.T) {
 	// required → optional: on throughout, required until the last one.
 	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: a, ProxyHeader: "optional"})
 	w.made = 0
-	w.rollAll(t, "required → optional", func(pass, before int, l string, on bool) {
-		if !on {
-			t.Fatalf("pass %d: the label came off during required → optional", pass)
-		}
-		if before < len(joinServers) && l != "required" {
-			t.Fatalf("pass %d: a server still runs required and the label says %q", pass, l)
-		}
-	})
-	w.pass(t)
+	w.settle(t, "required → optional", time.Second, 3)
 	if l, _ := w.label(t); l != "optional" {
 		t.Fatalf("every server runs optional: label %q", l)
 	}
 
-	// optional → unset: off first; no server restarts until the grace.
+	// optional → unset: the label comes off first; the target keeps the
+	// ranges until the grace after it, saying so.
 	w.setJoin(t, nil)
 	if w.pass(t) != "" {
 		t.Fatal("a server restarted in the pass that took the label off")
 	}
-	if _, on := w.label(t); on {
-		t.Fatal("the label is still on")
-	}
 	off := w.c.Status.JoinProxyHeaderOffAt
-	if st, msg := w.cond(t); off == nil || !off.Time.Equal(w.now) || st != "False/Waiting" || !strings.Contains(msg, "the link routers stop sending the PROXY header first") {
-		t.Fatalf("off at %v, condition %s %q", off, st, msg)
+	if _, on := w.label(t); on || off == nil || !off.Time.Equal(w.now) {
+		t.Fatalf("label on %v, off at %v", on, off)
 	}
-	w.now = w.now.Add(joinProxyLabelGrace - time.Second)
-	if w.pass(t) != "" {
-		t.Fatal("a server restarted within the grace")
+	if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, "the servers trust fewer ranges from "+off.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339)) {
+		t.Fatalf("within the grace: condition %s %q", st, msg)
 	}
-	w.now = w.now.Add(time.Second)
 	w.made = 0
-	w.rollAll(t, "optional → unset", func(pass, _ int, _ string, on bool) {
-		if on {
-			t.Fatalf("pass %d: the label came back on the way back", pass)
-		}
-	})
-	if w.c.Status.JoinProxy != nil || w.c.Status.JoinProxyHeaderOffAt != nil {
-		t.Fatalf("after: status %+v, off at %v", w.c.Status.JoinProxy, w.c.Status.JoinProxyHeaderOffAt)
+	w.settle(t, "optional → unset", 30*time.Second, 3)
+	w.runs(t, "", "")
+	if w.c.Status.JoinProxy != nil || w.c.Status.JoinProxyHeaderOffAt != nil || w.c.Status.JoinProxyTarget != nil {
+		t.Fatalf("after: status %+v, off at %v, target %+v", w.c.Status.JoinProxy, w.c.Status.JoinProxyHeaderOffAt, w.c.Status.JoinProxyTarget)
+	}
+}
+
+// required straight from no header (the chart's default mode) goes
+// through optional on its own: no server is made required until every
+// server took the header as optional, the label came on, and the grace
+// passed.
+func TestJoinProxyStagesRequired(t *testing.T) {
+	w := newJoinWorld(t, nil, nil, false)
+	w.pass(t)
+	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})
+	w.settle(t, "none → required", 20*time.Second, 6)
+	w.runs(t, "10.40.102.0/28", "required")
+	if l, _ := w.label(t); l != "required" {
+		t.Fatalf("label %q", l)
+	}
+}
+
+// The way back from required, to fewer ranges or none, goes through
+// optional on its own, the label kept while a server runs required, then
+// off, then the grace, then the fewer ranges. Widening under required
+// keeps the label on and rolls.
+func TestJoinProxyNarrowFromRequired(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		to            *v1.ControlOnlyJoinSpec
+		trusted, mode string
+	}{
+		{"unset", nil, "", ""},
+		{"fewer ranges, optional", &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, "10.40.102.0/28", "optional"},
+		{"fewer ranges, required", &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, "10.40.102.0/28", "required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}}, joinEnv("10.40.102.0/28,10.40.102.16/28", "required"), true)
+			w.pass(t)
+			if l, _ := w.label(t); l != "required" {
+				t.Fatalf("before: label %q", l)
+			}
+			w.setJoin(t, tc.to)
+			if w.pass(t) != "" {
+				t.Fatal("a server restarted in the pass the target changed")
+			}
+			if tg := w.c.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "optional" || strings.Join(tg.TrustedProxies, ",") != "10.40.102.0/28,10.40.102.16/28" {
+				t.Fatalf("first step: target %+v, want the ranges the servers trust, optional", tg)
+			}
+			w.made = 0
+			w.settle(t, tc.name, 20*time.Second, 6)
+			w.runs(t, tc.trusted, tc.mode)
+		})
+	}
+
+	w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, joinEnv("10.40.102.0/28", "required"), true)
+	w.pass(t)
+	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}})
+	w.made = 0
+	w.settle(t, "widening under required", time.Second, 3)
+	w.runs(t, "10.40.102.0/28,10.40.102.16/28", "required")
+	if l, _ := w.label(t); l != "required" {
+		t.Fatalf("widening: label %q", l)
+	}
+}
+
+// Widening under optional takes the label off while any server does not
+// trust the new range yet, so no router sends a header a server would
+// refuse; it comes back on once every server does.
+func TestJoinProxyWideningUnderOptional(t *testing.T) {
+	w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, joinEnv("10.40.102.0/28", "optional"), true)
+	w.pass(t)
+	if l, _ := w.label(t); l != "optional" {
+		t.Fatalf("before: label %q", l)
+	}
+	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}, ProxyHeader: "optional"})
+	w.pass(t)
+	if _, on := w.label(t); on {
+		t.Fatal("the label stayed on while the servers do not trust the new range")
+	}
+	w.made = 0
+	w.settle(t, "widening", time.Second, 3)
+	if l, _ := w.label(t); l != "optional" {
+		t.Fatalf("after: label %q", l)
+	}
+}
+
+// A server made again by anything but the roll (an eviction, a drain, a
+// person) gets the target, not the spec: optional while the spec's
+// required waits for the grace, the wider ranges while the fewer wait for
+// theirs (P2-2). The node controller makes it through Stamp, which reads
+// serverSettingsEnv.
+func TestJoinProxyRemadeGetsTheTarget(t *testing.T) {
+	stamped := func(t *testing.T, w *joinWorld) map[string]string {
+		t.Helper()
+		c := pinControlOnly(startedControlOnly(w.c.DeepCopy()))
+		return podEnv(stampedServer(t, c, "prod-server-1", "evicted"), []string{envJoinTrustedProxies, envJoinProxyHeader})
+	}
+	// Staging: the label on for less than the grace, the spec required.
+	w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, joinEnv("10.40.102.0/28", "optional"), true)
+	w.pass(t)
+	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})
+	w.pass(t)
+	if env := stamped(t, w); env[envJoinProxyHeader] != "optional" {
+		t.Fatalf("a pod made mid-staging runs %v, want optional", env)
+	}
+	// The way back: the label off for less than the grace.
+	w = newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}, ProxyHeader: "optional"}, joinEnv("10.40.102.0/28,10.40.102.16/28", "optional"), true)
+	w.pass(t)
+	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"})
+	w.pass(t)
+	w.now = w.now.Add(joinProxyLabelGrace - time.Second)
+	w.pass(t)
+	if env := stamped(t, w); env[envJoinTrustedProxies] != "10.40.102.0/28,10.40.102.16/28" {
+		t.Fatalf("a pod made within the grace runs %v, want the wider ranges", env)
 	}
 }
 
 // A server whose running build says it takes no header keeps the label
-// off, whatever its pod's env says; the label goes on once it says so,
-// and off again if a server later says it takes none (an image rolled
-// back). The label is on the link Service only, and the operator's own
-// Service write keeps it.
+// off while the servers run optional, whatever its pod's env says; the
+// label goes on once it says so, and off again if a server later says it
+// takes none (an image rolled back). The label is on the link Service
+// only, and the operator's own Service write keeps it.
 func TestJoinProxyLabelNeedsEveryServer(t *testing.T) {
 	a := &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}
 	env := joinEnv("10.40.102.0/28", "optional")
@@ -294,250 +480,6 @@ func TestJoinProxyLabelNeedsEveryServer(t *testing.T) {
 	if _, on := w.label(t); on {
 		t.Fatal("servers that say they take no header left the label on")
 	}
-}
-
-// Narrowing the trust of servers that run required waits, with the label
-// as it is: the spec must say optional first.
-func TestJoinProxyNarrowFromRequiredWaits(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		to   *v1.ControlOnlyJoinSpec
-	}{
-		{"unset", nil},
-		{"narrower", &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}}, joinEnv("10.40.102.0/28,10.40.102.16/28", "required"), true)
-			w.pass(t)
-			if l, _ := w.label(t); l != "required" {
-				t.Fatalf("before: label %q", l)
-			}
-			w.setJoin(t, tc.to)
-			w.now = w.now.Add(time.Hour)
-			for range 3 {
-				if ended := w.pass(t); ended != "" {
-					t.Fatalf("%s restarted", ended)
-				}
-			}
-			if l, _ := w.label(t); l != "required" {
-				t.Fatalf("the label changed to %q: the routers must keep sending to required servers", l)
-			}
-			if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, "set proxyHeader to optional with the ranges the servers trust now") || w.c.Status.JoinProxyHeaderOffAt != nil {
-				t.Fatalf("condition %s %q, off at %v", st, msg, w.c.Status.JoinProxyHeaderOffAt)
-			}
-		})
-	}
-	// Widening is no narrowing: it rolls with the label on.
-	w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, joinEnv("10.40.102.0/28", "required"), true)
-	w.pass(t)
-	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}})
-	if w.pass(t) == "" {
-		t.Fatal("widening the ranges restarted nothing")
-	}
-	if l, _ := w.label(t); l != "required" {
-		t.Fatalf("widening: label %q", l)
-	}
-}
-
-// status.joinProxy is set only while every live server serves, runs its
-// pod's settings (its token says so) and all agree.
-func TestJoinProxyStatus(t *testing.T) {
-	env := joinEnv("10.40.102.0/28 10.40.102.16/28", "")
-	for _, tc := range []struct {
-		name string
-		edit func(w *joinWorld)
-		ok   bool
-	}{
-		{"all agree", func(*joinWorld) {}, true},
-		{"a server not serving", func(w *joinWorld) {
-			setNode(t, w.cellRig, "prod-server-2", func(n *v1.AerolNode) { n.Status.State = v1.StatePending })
-		}, false},
-		{"a server not alive", func(w *joinWorld) { w.api.members[2].Alive = false }, false},
-		{"a server not listed", func(w *joinWorld) { w.api.members = w.api.members[:2] }, false},
-		{"a server running other settings", func(w *joinWorld) { w.api.members[1].JoinProxy = "o:ef0c6a94f7e3c89b" }, false},
-		{"a pod with other settings", func(w *joinWorld) {
-			var p corev1.Pod
-			if err := w.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "prod-server-1"}, &p); err != nil {
-				t.Fatal(err)
-			}
-			p.Spec.Containers[0].Env = joinEnv("10.40.102.0/28", "")
-			if err := w.cl.Update(context.Background(), &p); err != nil {
-				t.Fatal(err)
-			}
-			w.api.members[1].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", "")
-		}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}}, env, true)
-			tc.edit(w)
-			if err := w.sync(t); err != nil {
-				t.Fatal(err)
-			}
-			s := w.c.Status.JoinProxy
-			if !tc.ok {
-				if s != nil {
-					t.Fatalf("status = %+v, want none", s)
-				}
-				return
-			}
-			if s == nil || s.ProxyHeader != "required" || strings.Join(s.TrustedProxies, ",") != "10.40.102.0/28,10.40.102.16/28" {
-				t.Fatalf("status = %+v", s)
-			}
-		})
-	}
-}
-
-// A cell that runs its own servers gets status.joinProxy from its pods
-// (the chart's template) and no label or hold: it has no link routers.
-func TestJoinProxyOwnServers(t *testing.T) {
-	c := testCluster()
-	c.Status.Version = c.Spec.Version
-	env := joinEnv("10.40.102.0/28", "optional")
-	var objs []client.Object
-	for _, n := range joinServers {
-		objs = append(objs, server(n, v1.StateServing), limitsPod(n, n+"-a", env...))
-	}
-	g := newCellRig(t, c, objs...)
-	g.api.members = voters("prod-server-0", joinServers...)
-	for i := range g.api.members {
-		g.api.members[i].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", "optional")
-	}
-	if err := g.sync(t); err != nil {
-		t.Fatal(err)
-	}
-	if s := g.c.Status.JoinProxy; s == nil || s.ProxyHeader != "optional" {
-		t.Fatalf("status = %+v", s)
-	}
-	if hold := g.r.syncJoinProxy(context.Background(), g.c, liveServers(nodesOf(t, g)), g.api.members, true); hold != "" {
-		t.Fatalf("hold %q on a cell with no link routers", hold)
-	}
-}
-
-func nodesOf(t *testing.T, g *cellRig) []v1.AerolNode {
-	t.Helper()
-	var list v1.AerolNodeList
-	if err := g.cl.List(context.Background(), &list); err != nil {
-		t.Fatal(err)
-	}
-	return list.Items
-}
-
-// NodeRecord counts a server's join proxy token at the length a server
-// sends, so the name check never measures less than a node gossips.
-func TestRecordJoinProxyLength(t *testing.T) {
-	if tok := joinproxy.EnvToken("10.40.102.0/28", "optional"); len(recordJoinProxy) != len(tok) {
-		t.Fatalf("recordJoinProxy is %d bytes, a token %d (%q)", len(recordJoinProxy), len(tok), tok)
-	}
-}
-
-// A label that cannot be taken off holds every restart and starts no
-// grace: the grace runs only from a pass where the label is off. A label
-// that cannot be put on, a link Service or pods that cannot be read, say
-// so and change nothing.
-func TestJoinProxyWriteFailures(t *testing.T) {
-	ctx := context.Background()
-	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
-	build := func(t *testing.T, j *v1.ControlOnlyJoinSpec, label string, funcs interceptor.Funcs) (*ClusterReconciler, *v1.AerolCluster, []v1.AerolNode) {
-		t.Helper()
-		c := bootstrapped(joinCell(j))
-		labels := map[string]string{LabelCluster: "prod"}
-		if label != "" {
-			labels[LabelJoinProxyHeader] = label
-		}
-		objs := []client.Object{c, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: LinkService("prod"), Namespace: testNS, Labels: labels}}}
-		var nodes []v1.AerolNode
-		for _, n := range joinServers {
-			s := server(n, v1.StateServing)
-			nodes = append(nodes, *s)
-			objs = append(objs, s, limitsPod(n, n+"-a", joinEnv("10.40.102.0/28", "optional")...))
-		}
-		cl := newFakeClientWith(t, funcs, objs...)
-		return &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10), Now: func() time.Time { return now }}, c, nodes
-	}
-	members := voters("prod-server-0", joinServers...)
-	for i := range members {
-		members[i].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", "optional")
-	}
-	failServices := interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-		if _, ok := obj.(*corev1.Service); ok {
-			return errors.New("denied")
-		}
-		return cl.Update(ctx, obj, opts...)
-	}}
-
-	r, c, nodes := build(t, nil, "optional", failServices)
-	if hold := r.syncJoinProxy(ctx, c, nodes, members, true); !strings.Contains(hold, "could not be taken off the link Service: denied") || c.Status.JoinProxyHeaderOffAt != nil {
-		t.Fatalf("a failed removal: hold %q, off at %v", hold, c.Status.JoinProxyHeaderOffAt)
-	}
-
-	r, c, nodes = build(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, "", failServices)
-	if hold := r.syncJoinProxy(ctx, c, nodes, members, true); hold != "" || c.Status.JoinProxy == nil {
-		t.Fatalf("a failed label: hold %q, status %+v", hold, c.Status.JoinProxy)
-	}
-
-	failGet := func(kind string) interceptor.Funcs {
-		return interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, svc := obj.(*corev1.Service); (kind == "service") == svc {
-				if _, pod := obj.(*corev1.Pod); svc || pod {
-					return errors.New("unreachable")
-				}
-			}
-			return cl.Get(ctx, key, obj, opts...)
-		}}
-	}
-	r, c, nodes = build(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, "", failGet("service"))
-	if hold := r.syncJoinProxy(ctx, c, nodes, members, true); !strings.Contains(hold, "the link Service could not be read: unreachable") {
-		t.Fatalf("the Service unread: hold %q", hold)
-	}
-	r, c, nodes = build(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, "", failGet("pod"))
-	c.Status.JoinProxy = &v1.JoinProxyStatus{ProxyHeader: "optional"}
-	if hold := r.syncJoinProxy(ctx, c, nodes, members, true); !strings.Contains(hold, "the servers' pods could not be read: unreachable") || c.Status.JoinProxy != nil {
-		t.Fatalf("the pods unread: hold %q, status %+v", hold, c.Status.JoinProxy)
-	}
-}
-
-func (w *joinWorld) setLabel(t *testing.T, v string) {
-	t.Helper()
-	var svc corev1.Service
-	if err := w.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: LinkService("prod")}, &svc); err != nil {
-		t.Fatal(err)
-	}
-	if v == "" {
-		delete(svc.Labels, LabelJoinProxyHeader)
-	} else {
-		svc.Labels[LabelJoinProxyHeader] = v
-	}
-	if err := w.cl.Update(context.Background(), &svc); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// required straight from no header (the chart's default mode) makes no
-// server required: the label cannot come on while no server takes the
-// header, so the roll waits for optional first, however long. Then the
-// rollout's own steps go through.
-func TestJoinProxyToRequiredWaits(t *testing.T) {
-	w := newJoinWorld(t, nil, nil, false)
-	w.pass(t)
-	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})
-	for range 3 {
-		w.now = w.now.Add(time.Hour)
-		if ended := w.pass(t); ended != "" {
-			t.Fatalf("%s was made required with no label on", ended)
-		}
-	}
-	if _, on := w.label(t); on {
-		t.Fatal("the label came on with no server taking the header")
-	}
-	if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, joinProxyHoldToRequired) {
-		t.Fatalf("condition %s %q", st, msg)
-	}
-	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"})
-	w.rollAll(t, "then optional", func(pass, before int, l string, on bool) {
-		if on && before < len(joinServers) {
-			t.Fatalf("pass %d: label %q with %d of 3 servers made again", pass, l, before)
-		}
-	})
 }
 
 // While servers run required, a server that says it takes no header does
@@ -613,5 +555,214 @@ func TestJoinProxyHandSetLabel(t *testing.T) {
 	w.pass(t)
 	if l, _ := w.label(t); l != "optional" {
 		t.Fatalf("a hand-set value stayed: %q", l)
+	}
+}
+
+// status.joinProxy is set only while every live server serves, runs its
+// pod's settings (its token says so) and all agree.
+func TestJoinProxyStatus(t *testing.T) {
+	env := joinEnv("10.40.102.0/28 10.40.102.16/28", "")
+	for _, tc := range []struct {
+		name string
+		edit func(w *joinWorld)
+		ok   bool
+	}{
+		{"all agree", func(*joinWorld) {}, true},
+		{"a server not serving", func(w *joinWorld) {
+			setNode(t, w.cellRig, "prod-server-2", func(n *v1.AerolNode) { n.Status.State = v1.StatePending })
+		}, false},
+		{"a server not alive", func(w *joinWorld) { w.api.members[2].Alive = false }, false},
+		{"a server not listed", func(w *joinWorld) { w.api.members = w.api.members[:2] }, false},
+		{"a server running other settings", func(w *joinWorld) { w.api.members[1].JoinProxy = "o:ef0c6a94f7e3c89b" }, false},
+		{"a pod with other settings", func(w *joinWorld) {
+			var p corev1.Pod
+			if err := w.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "prod-server-1"}, &p); err != nil {
+				t.Fatal(err)
+			}
+			p.Spec.Containers[0].Env = joinEnv("10.40.102.0/28", "")
+			if err := w.cl.Update(context.Background(), &p); err != nil {
+				t.Fatal(err)
+			}
+			w.api.members[1].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", "")
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}}, env, true)
+			tc.edit(w)
+			if err := w.sync(t); err != nil {
+				t.Fatal(err)
+			}
+			s := w.c.Status.JoinProxy
+			if !tc.ok {
+				if s != nil {
+					t.Fatalf("status = %+v, want none", s)
+				}
+				return
+			}
+			if s == nil || s.ProxyHeader != "required" || strings.Join(s.TrustedProxies, ",") != "10.40.102.0/28,10.40.102.16/28" {
+				t.Fatalf("status = %+v", s)
+			}
+		})
+	}
+}
+
+// A cell that runs its own servers gets status.joinProxy from its pods
+// (the chart's template) and no label, target or hold: it has no link
+// routers, and its servers take a change when their pods are made again.
+func TestJoinProxyOwnServers(t *testing.T) {
+	c := testCluster()
+	c.Status.Version = c.Spec.Version
+	env := joinEnv("10.40.102.0/28", "optional")
+	var objs []client.Object
+	for _, n := range joinServers {
+		objs = append(objs, server(n, v1.StateServing), limitsPod(n, n+"-a", env...))
+	}
+	g := newCellRig(t, c, objs...)
+	g.api.members = voters("prod-server-0", joinServers...)
+	for i := range g.api.members {
+		g.api.members[i].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", "optional")
+	}
+	if err := g.sync(t); err != nil {
+		t.Fatal(err)
+	}
+	if s := g.c.Status.JoinProxy; s == nil || s.ProxyHeader != "optional" {
+		t.Fatalf("status = %+v", s)
+	}
+	if p := g.r.syncJoinProxy(context.Background(), g.c, liveServers(nodesOf(t, g)), g.api.members, true); p != (joinProxyPass{}) || g.c.Status.JoinProxyTarget != nil {
+		t.Fatalf("pass %+v, target %+v on a cell with no link routers", p, g.c.Status.JoinProxyTarget)
+	}
+}
+
+func nodesOf(t *testing.T, g *cellRig) []v1.AerolNode {
+	t.Helper()
+	var list v1.AerolNodeList
+	if err := g.cl.List(context.Background(), &list); err != nil {
+		t.Fatal(err)
+	}
+	return list.Items
+}
+
+// NodeRecord counts a server's join proxy token at the length a server
+// sends, so the name check never measures less than a node gossips.
+func TestRecordJoinProxyLength(t *testing.T) {
+	if tok := joinproxy.EnvToken("10.40.102.0/28", "optional"); len(recordJoinProxy) != len(tok) {
+		t.Fatalf("recordJoinProxy is %d bytes, a token %d (%q)", len(recordJoinProxy), len(tok), tok)
+	}
+}
+
+// A cell whose servers' gossip records would lose the token says so
+// (NamesTooLong): no server could say it takes the header, so the label
+// would never come on, and no other reason would show.
+func TestJoinProxyNamesTooLong(t *testing.T) {
+	c := joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})
+	if joinProxyNamesTooLong(c) {
+		t.Fatal("the test cell's names are too long")
+	}
+	long := c.DeepCopy()
+	long.Name = strings.Repeat("n", 80)
+	if !joinProxyNamesTooLong(long) {
+		t.Fatal("an 80-character cell name keeps the token")
+	}
+	r := &ClusterReconciler{Recorder: record.NewFakeRecorder(4)}
+	r.joinProxyWarning(long, []string{"prod-server-1"}, true)
+	if cond := meta.FindStatusCondition(long.Status.Conditions, CondJoinProxyHeaderTaken); cond == nil || cond.Reason != "NamesTooLong" {
+		t.Fatalf("condition %+v", cond)
+	}
+	r.joinProxyWarning(long, nil, false)
+	if meta.FindStatusCondition(long.Status.Conditions, CondJoinProxyHeaderTaken) != nil {
+		t.Fatal("the warning stayed")
+	}
+}
+
+// A label that cannot be taken off starts no grace and keeps the target's
+// wider ranges; a label that cannot be put on starts no clock toward
+// required; a link Service or pods that cannot be read hold the roll.
+func TestJoinProxyWriteFailures(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	build := func(t *testing.T, j *v1.ControlOnlyJoinSpec, label string, funcs interceptor.Funcs) (*ClusterReconciler, *v1.AerolCluster, []v1.AerolNode) {
+		t.Helper()
+		c := bootstrapped(joinCell(j))
+		labels := map[string]string{LabelCluster: "prod"}
+		if label != "" {
+			labels[LabelJoinProxyHeader] = label
+		}
+		objs := []client.Object{c, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: LinkService("prod"), Namespace: testNS, Labels: labels}}}
+		var nodes []v1.AerolNode
+		for _, n := range joinServers {
+			s := server(n, v1.StateServing)
+			nodes = append(nodes, *s)
+			objs = append(objs, s, limitsPod(n, n+"-a", joinEnv("10.40.102.0/28", "optional")...))
+		}
+		cl := newFakeClientWith(t, funcs, objs...)
+		return &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10), Now: func() time.Time { return now }}, c, nodes
+	}
+	members := voters("prod-server-0", joinServers...)
+	for i := range members {
+		members[i].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", "optional")
+	}
+	failServices := interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		if _, ok := obj.(*corev1.Service); ok {
+			return errors.New("denied")
+		}
+		return cl.Update(ctx, obj, opts...)
+	}}
+
+	r, c, nodes := build(t, nil, "optional", failServices)
+	p := r.syncJoinProxy(ctx, c, nodes, members, true)
+	if tg := c.Status.JoinProxyTarget; c.Status.JoinProxyHeaderOffAt != nil || tg == nil || strings.Join(tg.TrustedProxies, ",") != "10.40.102.0/28" ||
+		!strings.Contains(p.why, "only once the join proxy label is off") {
+		t.Fatalf("a failed removal: off at %v, target %+v, pass %+v", c.Status.JoinProxyHeaderOffAt, tg, p)
+	}
+
+	r, c, nodes = build(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, "", failServices)
+	p = r.syncJoinProxy(ctx, c, nodes, members, true)
+	if tg := c.Status.JoinProxyTarget; c.Status.JoinProxyHeaderOnAt != nil || tg == nil || tg.ProxyHeader != "optional" || c.Status.JoinProxy == nil {
+		t.Fatalf("a failed label: on at %v, target %+v, status %+v", c.Status.JoinProxyHeaderOnAt, tg, c.Status.JoinProxy)
+	}
+
+	failGet := func(kind string) interceptor.Funcs {
+		return interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			_, svc := obj.(*corev1.Service)
+			_, pod := obj.(*corev1.Pod)
+			if (kind == "service" && svc) || (kind == "pod" && pod) {
+				return errors.New("unreachable")
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}}
+	}
+	r, c, nodes = build(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, "", failGet("service"))
+	if p := r.syncJoinProxy(ctx, c, nodes, members, true); !strings.Contains(p.hold, "the link Service could not be read: unreachable") {
+		t.Fatalf("the Service unread: %+v", p)
+	}
+	r, c, nodes = build(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, "", failGet("pod"))
+	c.Status.JoinProxy = &v1.JoinProxyStatus{ProxyHeader: "optional"}
+	if p := r.syncJoinProxy(ctx, c, nodes, members, true); !strings.Contains(p.hold, "the servers' pods could not be read: unreachable") || c.Status.JoinProxy != nil {
+		t.Fatalf("the pods unread: %+v, status %+v", p, c.Status.JoinProxy)
+	}
+}
+
+// canonicalRanges and sameTarget, at their edges.
+func TestJoinProxyTargetHelpers(t *testing.T) {
+	r := []netip.Prefix{netip.MustParsePrefix("10.40.102.16/28"), netip.MustParsePrefix("10.40.102.5/28"), netip.MustParsePrefix("10.40.102.0/28")}
+	if got := strings.Join(canonicalRanges(r), ","); got != "10.40.102.0/28,10.40.102.16/28" {
+		t.Fatalf("canonicalRanges = %q", got)
+	}
+	a := &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}
+	for _, tc := range []struct {
+		x, y *v1.JoinProxySettings
+		same bool
+	}{
+		{nil, nil, true},
+		{nil, &v1.JoinProxySettings{}, true},
+		{&v1.JoinProxySettings{ProxyHeader: "optional"}, nil, true},
+		{a, nil, false},
+		{nil, a, false},
+		{a, &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, true},
+		{a, &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "required"}, false},
+	} {
+		if sameTarget(tc.x, tc.y) != tc.same {
+			t.Errorf("sameTarget(%+v, %+v) != %v", tc.x, tc.y, tc.same)
+		}
 	}
 }

@@ -17,6 +17,7 @@ import (
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
 	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
+	"github.com/aerol-ai/microvm/pkg/gossipwire"
 	"github.com/aerol-ai/microvm/pkg/joinproxy"
 )
 
@@ -37,31 +38,37 @@ import (
 // and a server's record carries its token from its first gossip.
 //
 // Two orders hold, each way, because a required server refuses every
-// trusted join without the header:
-//   - Toward required: no restart makes a server required until the label
-//     has been on for joinProxyLabelGrace, so the routers send the header
-//     first. A spec that asks for required straight from no header waits
-//     for optional first (the label cannot come on while no server takes
-//     the header). Waiting, not staging through optional on its own: a
-//     pod's env stays the spec's alone, which the node controller makes
-//     it from, so the roll and the pod can never disagree.
-//   - The way back (the ranges removed or narrowed): the label comes off
-//     first, and the restarts wait joinProxyLabelGrace, so the routers
-//     stop sending the header before any server stops taking it. From
-//     required, the restarts wait for the spec to say optional first.
+// trusted join without the header. The servers run status.joinProxyTarget
+// (joinProxyTarget), not the spec: a pod made again for any reason, and
+// the roll's want, come from it, so no server runs a step early.
+//   - Toward required: the target says optional until the label has been
+//     on for joinProxyLabelGrace, so the routers send the header first. A
+//     spec that asks for required straight from no header goes through
+//     optional on its own.
+//   - The way back (the ranges removed or narrowed): required servers go
+//     to optional first, the label then comes off, and the target keeps
+//     the wider ranges until joinProxyLabelGrace after it, so the routers
+//     stop sending the header before any server stops taking it.
+//
+// The roll waits a pass whenever the target changes, so the node
+// controller has read it before the roll ends a pod.
 //
 // While any server runs required the label never comes off for a server
 // that says it takes no header (CondJoinProxyHeaderTaken warns instead):
-// off would make every required server refuse. A label this operator did
-// not put on (set by hand) is taken off in the next pass.
+// off would make every required server refuse. While servers widen their
+// ranges under optional it comes off, so no router sends the header to a
+// server that does not trust it yet; under required it stays, and a router
+// in the new range carries no join until its servers trust it. A label
+// this operator did not put on (set by hand) is taken off in the next pass.
 const LabelJoinProxyHeader = "aerolvm.io/join-proxy-header"
 
-// joinProxyLabelGrace is how long a restart that narrows the servers'
-// trust waits after the label comes off the link Service. The link agent
-// lists every 5 s (aws-region's interval), a list takes at most 15 s, and
-// a cell last seen as optional stops getting the header once its list is
-// 60 s stale: a removed label reaches every router within about 80 s,
-// list failures included. Twice that, rounded up.
+// joinProxyLabelGrace is how long the target waits after the label moves:
+// fewer ranges only this long after it came off, required only this long
+// after it came on. The link agent lists every 5 s, a list takes at
+// most 15 s, and a cell last seen as optional stops getting the header
+// once its list is 60 s stale: a label change reaches every router within
+// about 80 s, list failures included. Twice that, rounded up. The link
+// agent keeps its own worst case under half of this, and changes with it.
 const joinProxyLabelGrace = 3 * time.Minute
 
 // serverJoin is one live server's join settings.
@@ -160,56 +167,51 @@ func trustNarrows(c *v1.AerolCluster, joins []serverJoin) (narrows, required boo
 	return narrows, required
 }
 
-// joinProxyHoldRequired is the hold on a narrowing from required.
-const joinProxyHoldRequired = "a server runs proxyHeader required and the spec narrows its trusted proxies: set proxyHeader to optional with the ranges the servers trust now, wait for CellLimitsInSync, then narrow them (a required server refuses the routers' joins once they stop sending the header)"
-
-// joinProxyHoldToRequired is the hold on a roll to required while the
-// label is off: no server needs the header before the routers send it.
-const joinProxyHoldToRequired = "the servers go to proxyHeader required only once the link routers send the PROXY header, and they send it only once every server takes it: set proxyHeader to optional first, wait for status.joinProxy, then set required"
-
-// CondJoinProxyHeaderTaken warns that a running server says it takes no
-// join PROXY header while servers run proxyHeader required: its record
-// was cut to fit, its join listener did not start, or it runs a release
-// from before the header. The label stays on, since taking it off would
-// make every required server refuse the routers' joins; the joins that
-// reach that server fail until it is fixed.
+// CondJoinProxyHeaderTaken warns that the operator cannot turn the link
+// routers' header on, or must keep it on though a server cannot take it:
+//   - NamesTooLong: the servers' gossip records would lose their token
+//     (pkg/gossipwire Fit), so no server can say it takes the header, and
+//     the label never comes on. Shorten the cell's name or namespace.
+//   - ServerTakesNoHeader: a running server says it takes none (its
+//     record was cut, its join listener did not start, or it runs a
+//     release without the header) while servers run required. The label
+//     stays on, since off would make every required server refuse the
+//     routers' joins; the joins that reach that server fail until it is
+//     fixed.
 const CondJoinProxyHeaderTaken = "JoinProxyHeaderTaken"
 
 // joinProxyLabel is the label the link Service should carry, given the one
-// it has, the hold on the servers' restarts of a narrowing, if any, and
-// the servers that say they take no header while others need it.
-func joinProxyLabel(c *v1.AerolCluster, joins []serverJoin, byID map[string]aerolapi.Node, membersRead bool, have string, now time.Time) (want, hold string, untaken []string) {
+// it has, and the running servers that say they take no header while
+// servers run required.
+func joinProxyLabel(c *v1.AerolCluster, joins []serverJoin, byID map[string]aerolapi.Node, membersRead bool, have string) (want string, untaken []string) {
 	if narrows, required := trustNarrows(c, joins); narrows {
-		offAt := c.Status.JoinProxyHeaderOffAt
-		switch {
-		case required:
-			// The label stays: the routers must keep sending the header
-			// to a server that needs it.
-			return have, joinProxyHoldRequired, nil
-		case offAt == nil:
-			return "", fmt.Sprintf("the link routers stop sending the PROXY header first: the restart waits %s after the join proxy label comes off the link Service", joinProxyLabelGrace), nil
-		case now.Before(offAt.Add(joinProxyLabelGrace)):
-			return "", fmt.Sprintf("the link routers stop sending the PROXY header first: the restart waits until %s, %s after the join proxy label came off the link Service", offAt.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339), joinProxyLabelGrace), nil
+		if required {
+			// The routers must keep sending the header to a server that
+			// needs it: the target takes the servers to optional first.
+			return have, nil
 		}
-		return "", "", nil
+		return "", nil
 	}
 	spec := specTrusted(c)
 	if len(spec) == 0 {
-		return "", "", nil
+		return "", nil
 	}
-	// on: every live server takes the header from the spec's ranges.
-	// untaken: running servers that say they take none (their build, their
-	// listener, or their record cut). required: a running server needs the
-	// header now.
-	on, required := membersRead, false
+	// on: every live server says it takes the header. covers: every
+	// running server trusts the spec's ranges (not while they widen).
+	// required: a running server needs the header now.
+	on, covers, required := membersRead, true, false
 	mode := joinProxyHeaderOptional
+	var none []string
 	for _, s := range joins {
 		m, listed := byID[s.node.Name]
 		if listed && m.Alive && m.JoinProxy == "" {
-			untaken = append(untaken, s.node.Name)
+			none = append(none, s.node.Name)
 		}
-		if !listed || m.JoinProxy == "" || (s.pod != nil && !joinproxy.Covers(s.trusted, spec)) {
+		if !listed || m.JoinProxy == "" {
 			on = false
+		}
+		if s.pod != nil && !joinproxy.Covers(s.trusted, spec) {
+			covers = false
 		}
 		// required when any server needs the header: a stale list then
 		// keeps the routers sending it.
@@ -219,62 +221,144 @@ func joinProxyLabel(c *v1.AerolCluster, joins []serverJoin, byID map[string]aero
 		}
 	}
 	switch {
-	case len(untaken) > 0 && required:
+	case required && (len(none) > 0 || !covers):
 		// Off would make every required server refuse the routers' joins:
-		// the label stays, and the condition says which server is wrong.
+		// the label stays. A router in a range being added carries no
+		// join until its servers trust it (status.joinProxy lists it).
 		if have != "" {
-			return mode, "", untaken
+			return mode, none
 		}
-		return "", "", untaken
-	case len(untaken) > 0:
-		return "", "", nil
+		return "", none
+	case len(none) > 0 || !covers:
+		// Optional servers take a join without the header: off costs
+		// nothing, and no router sends it to a server that does not trust
+		// it yet (a range being added).
+		return "", nil
 	case on:
-		return mode, "", nil
+		return mode, nil
 	case have != "" && (c.Status.JoinProxyHeaderOnAt != nil || required):
 		// A server not listed yet, or the members unread: a label this
 		// operator put on stays, so a restart never takes it away. One it
 		// did not put on (set by hand) is taken off.
-		return mode, "", nil
+		return mode, nil
 	}
-	return "", "", nil
+	return "", nil
 }
 
-// joinProxyToRequired is the hold on a restart that would make a server
-// run proxyHeader required before the routers send the header: the label
-// must have been on for joinProxyLabelGrace. A spec that asks for
-// required straight from no header (the label cannot come on while no
-// server takes the header) waits for optional first. A server that runs
-// required already is no such restart.
-func joinProxyToRequired(c *v1.AerolCluster, joins []serverJoin, label string, onAt *metav1.Time, now time.Time) string {
-	if len(specTrusted(c)) == 0 || c.Spec.Orchestrator.ControlOnly.Join.ProxyHeader == joinProxyHeaderOptional {
-		return ""
-	}
-	if !slices.ContainsFunc(joins, func(s serverJoin) bool { return s.pod != nil && (len(s.trusted) == 0 || s.optional) }) {
-		return ""
-	}
-	switch {
-	case label == "":
-		return joinProxyHoldToRequired
-	case onAt == nil || now.Before(onAt.Add(joinProxyLabelGrace)):
-		at := now
-		if onAt != nil {
-			at = onAt.Time
+// joinProxyTarget is the join settings the servers are to run now
+// (status.joinProxyTarget), and why it is not the spec's yet, if it is
+// not. A pod made again for any reason, and the roll's want, come from
+// it (serverSettingsEnv), so two orders hold whatever makes a pod:
+//   - Fewer ranges (the way back) only after the routers stop sending the
+//     header: servers that run required go to optional first, with the
+//     ranges they trust; then the label comes off, and the target keeps
+//     those ranges until joinProxyLabelGrace after it did.
+//   - required only after the routers send the header: the target says
+//     optional until the label has been on for joinProxyLabelGrace. So a
+//     spec that asks for required straight from no header goes through
+//     optional on its own. A server that runs required already keeps it.
+func joinProxyTarget(c *v1.AerolCluster, joins []serverJoin, label string, now time.Time) (*v1.JoinProxySettings, string) {
+	spec := specTrusted(c)
+	var running []netip.Prefix
+	required := false
+	for _, s := range joins {
+		if s.pod == nil || len(s.trusted) == 0 {
+			continue
 		}
-		return fmt.Sprintf("the link routers pick up the join proxy label first: a server goes to proxyHeader required from %s, %s after the label came on", at.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339), joinProxyLabelGrace)
+		running = append(running, s.trusted...)
+		required = required || !s.optional
 	}
-	return ""
+	if !joinproxy.Covers(spec, running) {
+		// The ranges the servers trust now: the last target's text when it
+		// still covers them, so a hold restarts nothing.
+		wide := canonicalRanges(running)
+		if prev := c.Status.JoinProxyTarget; prev != nil {
+			if p, err := joinproxy.ParseTrusted(strings.Join(prev.TrustedProxies, ",")); err == nil && joinproxy.Covers(p, running) {
+				wide = prev.TrustedProxies
+			}
+		}
+		target := &v1.JoinProxySettings{TrustedProxies: wide, ProxyHeader: joinProxyHeaderOptional}
+		off := c.Status.JoinProxyHeaderOffAt
+		switch {
+		case required:
+			return target, "the servers go to proxyHeader optional before they trust fewer ranges: a required server refuses the routers' joins once they stop sending the header"
+		case off == nil:
+			return target, "the servers trust fewer ranges only once the join proxy label is off the link Service and the routers have stopped sending the header"
+		case now.Before(off.Add(joinProxyLabelGrace)):
+			return target, fmt.Sprintf("the servers trust fewer ranges from %s, %s after the join proxy label came off, once the link routers have stopped sending the header", off.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339), joinProxyLabelGrace)
+		}
+	}
+	if len(spec) == 0 {
+		return nil, ""
+	}
+	j := c.Spec.Orchestrator.ControlOnly.Join
+	target := &v1.JoinProxySettings{TrustedProxies: j.TrustedProxies, ProxyHeader: joinProxyHeaderOptional}
+	if j.ProxyHeader == joinProxyHeaderOptional {
+		return target, ""
+	}
+	onAt := c.Status.JoinProxyHeaderOnAt
+	if required || (label != "" && onAt != nil && !now.Before(onAt.Add(joinProxyLabelGrace))) {
+		target.ProxyHeader = joinProxyHeaderRequired
+		return target, ""
+	}
+	if label == "" || onAt == nil {
+		return target, "the servers run proxyHeader optional until every server takes the PROXY header and the link routers send it (the join proxy label), then required"
+	}
+	return target, fmt.Sprintf("the servers run proxyHeader optional until %s, %s after the join proxy label came on, then required", onAt.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339), joinProxyLabelGrace)
+}
+
+// canonicalRanges is ranges masked, sorted and without repeats.
+func canonicalRanges(ranges []netip.Prefix) []string {
+	out := make([]string, 0, len(ranges))
+	for _, p := range ranges {
+		out = append(out, p.Masked().String())
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// sameTarget reports whether two targets give the servers the same env.
+func sameTarget(a, b *v1.JoinProxySettings) bool {
+	switch {
+	case a == nil || len(a.TrustedProxies) == 0:
+		return b == nil || len(b.TrustedProxies) == 0
+	case b == nil:
+		return false
+	}
+	return slices.Equal(a.TrustedProxies, b.TrustedProxies) && a.ProxyHeader == b.ProxyHeader
+}
+
+// joinProxyNamesTooLong reports whether the cell's last server, the one
+// with the longest name, would gossip a record cut below its join proxy
+// token (NodeRecord's largest values, the real cut, gossipwire.Fit).
+func joinProxyNamesTooLong(c *v1.AerolCluster) bool {
+	last := ServerName(c.Name, max(int(c.Spec.Servers.Count)-1, 0))
+	_, dropped := gossipwire.Fit(NodeRecord(c, v1.RoleServer, last, c.Namespace), gossipwire.MaxSize)
+	return slices.Contains(dropped, "jp")
+}
+
+// joinProxyPass is what syncJoinProxy tells the roll.
+type joinProxyPass struct {
+	// hold: the roll waits (the pods or the link Service not read).
+	hold string
+	// why: the target is not the spec's yet; said while every server runs
+	// it.
+	why string
+	// changed: the target changed in this pass. The roll waits a pass, so
+	// the node controller, which makes a pod from the AerolCluster as it
+	// reads it, makes the pod the roll ends with the new target.
+	changed bool
 }
 
 // syncJoinProxy keeps status.joinProxy and, on a control-only cell, the
-// link Service's label, and returns why the servers' restarts must wait,
-// if they must. It runs before the roll (syncCellLimits), so a label that
-// must come off is off before any server is ended, and a server goes to
-// required only once the label has been on for the grace.
-func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluster, servers []v1.AerolNode, members []aerolapi.Node, membersRead bool) string {
+// link Service's label and status.joinProxyTarget. It runs before the
+// roll (syncCellLimits): the label comes off before the target narrows,
+// and the target says required only a grace after the label came on.
+func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluster, servers []v1.AerolNode, members []aerolapi.Node, membersRead bool) joinProxyPass {
 	joins, err := r.readServerJoins(ctx, c, servers)
 	if err != nil {
 		c.Status.JoinProxy = nil
-		return "the servers' pods could not be read: " + err.Error()
+		return joinProxyPass{hold: "the servers' pods could not be read: " + err.Error()}
 	}
 	// Members that were not read say nothing: no server listed.
 	byID := map[string]aerolapi.Node{}
@@ -287,8 +371,8 @@ func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluste
 	if !controlOnly(c) {
 		// No link routers: the chart's pod template carries the settings,
 		// and a server takes them when its pod is made again.
-		c.Status.JoinProxyHeaderOffAt, c.Status.JoinProxyHeaderOnAt = nil, nil
-		return ""
+		c.Status.JoinProxyHeaderOffAt, c.Status.JoinProxyHeaderOnAt, c.Status.JoinProxyTarget = nil, nil, nil
+		return joinProxyPass{}
 	}
 	var svc corev1.Service
 	found := true
@@ -296,7 +380,7 @@ func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluste
 	case apierrors.IsNotFound(err):
 		found = false
 	case err != nil:
-		return "the link Service could not be read: " + err.Error()
+		return joinProxyPass{hold: "the link Service could not be read: " + err.Error()}
 	}
 	have := svc.Labels[LabelJoinProxyHeader]
 	// The grace of a narrowing starts in the pass that takes the label
@@ -309,8 +393,8 @@ func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluste
 		now := metav1.NewTime(r.now())
 		c.Status.JoinProxyHeaderOffAt = &now
 	}
-	want, hold, untaken := joinProxyLabel(c, joins, byID, membersRead, have, r.now())
-	r.joinProxyWarning(c, untaken)
+	want, untaken := joinProxyLabel(c, joins, byID, membersRead, have)
+	r.joinProxyWarning(c, untaken, len(specTrusted(c)) > 0 && joinProxyNamesTooLong(c))
 	if want != have && found {
 		if svc.Labels == nil {
 			svc.Labels = map[string]string{}
@@ -321,12 +405,11 @@ func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluste
 			svc.Labels[LabelJoinProxyHeader] = want
 		}
 		if err := r.Update(ctx, &svc); err != nil {
+			log.FromContext(ctx).Info("setting the link Service's join proxy label failed; retrying", "err", err)
 			if want == "" {
 				// Not off yet: the grace starts when it is.
 				c.Status.JoinProxyHeaderOffAt = nil
-				return "the join proxy label could not be taken off the link Service: " + err.Error()
 			}
-			log.FromContext(ctx).Info("setting the link Service's join proxy label failed; retrying", "err", err)
 			want = have
 		} else {
 			r.event(c, corev1.EventTypeNormal, "JoinProxyHeader", joinProxyLabelWords(want))
@@ -344,25 +427,30 @@ func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluste
 		now := metav1.NewTime(r.now())
 		c.Status.JoinProxyHeaderOnAt = &now
 	}
-	if hold == "" {
-		hold = joinProxyToRequired(c, joins, want, c.Status.JoinProxyHeaderOnAt, r.now())
-	}
-	return hold
+	target, why := joinProxyTarget(c, joins, want, r.now())
+	changed := !sameTarget(c.Status.JoinProxyTarget, target)
+	c.Status.JoinProxyTarget = target
+	return joinProxyPass{why: why, changed: changed}
 }
 
-// joinProxyWarning sets CondJoinProxyHeaderTaken while untaken names
-// servers, with a Warning event when it starts or names others, and
-// takes it away when none.
-func (r *ClusterReconciler) joinProxyWarning(c *v1.AerolCluster, untaken []string) {
-	if len(untaken) == 0 {
+// joinProxyWarning sets CondJoinProxyHeaderTaken while the names are too
+// long or untaken names servers, with a Warning event when it starts or
+// says something else, and takes it away otherwise.
+func (r *ClusterReconciler) joinProxyWarning(c *v1.AerolCluster, untaken []string, tooLong bool) {
+	var reason, msg string
+	switch {
+	case tooLong:
+		reason, msg = "NamesTooLong", "the servers' names are too long for their gossip record to keep its join proxy token: no server can say it takes the PROXY header, so the link routers never send it. Shorten the AerolCluster's name or namespace"
+	case len(untaken) > 0:
+		reason, msg = "ServerTakesNoHeader", fmt.Sprintf("servers that say they take no join PROXY header while servers run proxyHeader required: %s. A server says so when its gossip record was cut to fit, its join listener did not start, or it runs a release without the header. The link routers keep sending the header (taking it away would make every required server refuse their joins), so the joins that reach these servers fail until they are fixed", strings.Join(untaken, ", "))
+	default:
 		meta.RemoveStatusCondition(&c.Status.Conditions, CondJoinProxyHeaderTaken)
 		return
 	}
-	msg := fmt.Sprintf("servers that say they take no join PROXY header while servers run proxyHeader required: %s. A server says so when its gossip record was cut to fit, its join listener did not start, or it runs a release without the header. The link routers keep sending the header (taking it away would make every required server refuse their joins), so the joins that reach these servers fail until they are fixed", strings.Join(untaken, ", "))
 	if cond := meta.FindStatusCondition(c.Status.Conditions, CondJoinProxyHeaderTaken); cond == nil || cond.Message != msg {
 		r.event(c, corev1.EventTypeWarning, "JoinProxyHeaderNotTaken", msg)
 	}
-	r.setCondition(c, CondJoinProxyHeaderTaken, metav1.ConditionFalse, "ServerTakesNoHeader", msg)
+	r.setCondition(c, CondJoinProxyHeaderTaken, metav1.ConditionFalse, reason, msg)
 }
 
 func joinProxyLabelWords(v string) string {

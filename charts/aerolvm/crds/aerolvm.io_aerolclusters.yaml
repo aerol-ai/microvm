@@ -556,9 +556,11 @@ spec:
                           CellLimitsInSync and status.joinProxy say when every server runs
                           it. The operator labels the link Service (aerolvm.io/join-proxy-
                           header) once every server takes the header, so the routers send it
-                          only then; to narrow the ranges it takes the label off first and
-                          waits 3 minutes before it restarts a server, and it refuses to
-                          narrow those of servers that run required (set optional first).
+                          only then. A server goes to required only once the label has been
+                          on for 3 minutes (from no header, through optional on its own). To
+                          narrow the ranges, required servers go to optional first, the label
+                          comes off, and the servers trust fewer ranges 3 minutes later. The
+                          step the servers run is status.joinProxyTarget.
                         properties:
                           proxyHeader:
                             description: |-
@@ -2003,11 +2005,38 @@ spec:
                 description: |-
                   JoinProxyHeaderOffAt is when the operator took the join proxy label
                   off the link Service while servers still trusted the proxies: the
-                  routers stop sending the PROXY header, and a restart that narrows
-                  the servers' trust waits a grace after it. Cleared once no server
+                  routers stop sending the PROXY header, and joinProxyTarget narrows
+                  the servers' trust only a grace after it. Cleared once no server
                   trusts more than the spec asks.
                 format: date-time
                 type: string
+              joinProxyHeaderOnAt:
+                description: |-
+                  JoinProxyHeaderOnAt is when the operator put the join proxy label on
+                  the link Service (or first found it on). joinProxyTarget says
+                  required only a grace after it: the routers must send the header
+                  before a server needs it. Cleared when the label comes off.
+                format: date-time
+                type: string
+              joinProxyTarget:
+                description: |-
+                  JoinProxyTarget is the join settings the operator gives the servers
+                  now: orchestrator.controlOnly.join, or a step on the way to it. A
+                  pod made again for any reason (the roll, an eviction, a drain, a
+                  person) and the roll's want both come from it, so no server runs a
+                  step early: required only once the link routers have sent the
+                  header for a grace, and fewer ranges only once they have stopped.
+                  CellLimitsInSync says Waiting, with why, while it is not the spec's.
+                properties:
+                  proxyHeader:
+                    description: ProxyHeader is required or optional.
+                    type: string
+                  trustedProxies:
+                    description: TrustedProxies are the ranges.
+                    items:
+                      type: string
+                    type: array
+                type: object
               observedGeneration:
                 format: int64
                 type: integer

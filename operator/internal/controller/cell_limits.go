@@ -171,13 +171,16 @@ func serverSettingsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 	if backupRecipientsNamed(c) {
 		add(envBackupRecipients, backupRecipientsFile)
 	}
-	// The join listener behind trusted proxies (#2785): only with ranges,
-	// so a cell that sets none keeps its digest, and an operator upgrade
-	// restarts nothing. The mode is always written with them, required
-	// when unset, so a switch either way is a change the roll sees.
-	if j := co.Join; j != nil && len(j.TrustedProxies) > 0 {
-		add(envJoinTrustedProxies, strings.Join(j.TrustedProxies, ","))
-		mode := j.ProxyHeader
+	// The join listener behind trusted proxies (#2785), from
+	// status.joinProxyTarget, not the spec: the step the servers are to
+	// run now (join_proxy_status.go), so a pod made again for any reason
+	// gets no step early. Only with ranges, so a cell that sets none keeps
+	// its digest, and an operator upgrade restarts nothing. The mode is
+	// always written with them, required when unset, so a switch either
+	// way is a change the roll sees.
+	if t := c.Status.JoinProxyTarget; t != nil && len(t.TrustedProxies) > 0 {
+		add(envJoinTrustedProxies, strings.Join(t.TrustedProxies, ","))
+		mode := t.ProxyHeader
 		if mode == "" {
 			mode = joinProxyHeaderRequired
 		}
@@ -363,9 +366,10 @@ func liveServers(nodes []v1.AerolNode) []v1.AerolNode {
 // (reconcileUpgrade returned no error), so c.Status.Rollout is current.
 func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolCluster, api AerolAPI, nodes []v1.AerolNode, members []aerolapi.Node, membersRead, rolloutRead bool) error {
 	servers := liveServers(nodes)
-	// First: status.joinProxy, and the link routers' label, which must be
-	// off before a restart narrows the servers' trust (join_proxy_status.go).
-	joinHold := r.syncJoinProxy(ctx, c, servers, members, membersRead)
+	// First: status.joinProxy, the link routers' label and the join
+	// settings the servers are to run now, which serverSettingsEnv reads
+	// (join_proxy_status.go).
+	join := r.syncJoinProxy(ctx, c, servers, members, membersRead)
 	if !controlOnly(c) {
 		// Only a control-only cell's servers carry cell limits.
 		return nil
@@ -422,6 +426,12 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	}
 	if len(drifted) == 0 {
 		c.Status.CellLimitsRoll = nil
+		if join.why != "" {
+			// Every server runs the join target, which is a step on the
+			// way to the spec's: not in sync with the spec yet.
+			r.setCondition(c, CondCellLimitsInSync, metav1.ConditionFalse, "Waiting", join.why)
+			return nil
+		}
 		if want == "" {
 			meta.RemoveStatusCondition(&c.Status.Conditions, CondCellLimitsInSync)
 			return nil
@@ -454,8 +464,8 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	}
 	ro := c.Status.Rollout
 	switch {
-	case joinHold != "":
-		return waiting(joinHold)
+	case join.hold != "":
+		return waiting(join.hold)
 	case !rolloutRead:
 		return waiting("the leader's rollout could not be read")
 	case ro != nil && rolloutActive(ro.State):
@@ -464,6 +474,8 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		return waiting(fmt.Sprintf("the cell runs %s and spec.version asks for %s", c.Status.Version, c.Spec.Version))
 	case anyMaintenance(nodes):
 		return waiting("a server is held for maintenance")
+	case join.changed:
+		return waiting("the join settings the servers are to run changed in this pass; the restart waits a pass, so a pod made again gets them too")
 	}
 
 	target := drifted[0]
