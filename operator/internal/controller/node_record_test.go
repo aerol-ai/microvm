@@ -83,7 +83,12 @@ func TestNodeRecordIsWhatTheStampedNodeSends(t *testing.T) {
 			if isServer := in.Node.Spec.Role == v1.RoleServer; (got.CAKeyHeld != nil) != isServer || (isServer && *got.CAKeyHeld) {
 				t.Fatalf("ck = %v for a %s", got.CAKeyHeld, in.Node.Spec.Role)
 			}
-			got.BuildVersion, got.PATScope, got.Restarting, got.FSMOpsVersion, got.Arch, got.CAKeyHeld = "", "", false, 0, "", nil
+			// Any server may run behind trusted join proxies (#2785): the
+			// room kept is a token's length.
+			if isServer := in.Node.Spec.Role == v1.RoleServer; (got.JoinProxy == recordJoinProxy) != isServer {
+				t.Fatalf("jp = %q for a %s", got.JoinProxy, in.Node.Spec.Role)
+			}
+			got.BuildVersion, got.PATScope, got.Restarting, got.FSMOpsVersion, got.Arch, got.CAKeyHeld, got.JoinProxy = "", "", false, 0, "", nil, ""
 			if got != want {
 				t.Fatalf("NodeRecord = %+v\n the pod sends %+v", got, want)
 			}
@@ -112,11 +117,11 @@ func TestNodeRecordCountsEveryField(t *testing.T) {
 		absent      []string
 	}{
 		{"flat", v1.RoleServer, []string{"cl", "lk"}},
-		{"flat", v1.RoleGateway, []string{"raft_addr", "cl", "lk", "ck"}},
-		{"flat", v1.RoleWorker, []string{"raft_addr", "cl", "lk", "ck"}},
+		{"flat", v1.RoleGateway, []string{"raft_addr", "cl", "lk", "ck", "jp"}},
+		{"flat", v1.RoleWorker, []string{"raft_addr", "cl", "lk", "ck", "jp"}},
 		{"control-only", v1.RoleServer, []string{"cl"}},
-		{"remote", v1.RoleGateway, []string{"raft_addr", "lk", "ck"}},
-		{"remote", v1.RoleWorker, []string{"raft_addr", "cl", "lk", "ck"}},
+		{"remote", v1.RoleGateway, []string{"raft_addr", "lk", "ck", "jp"}},
+		{"remote", v1.RoleWorker, []string{"raft_addr", "cl", "lk", "ck", "jp"}},
 		// The bank's issuer signs every certificate: no node holds a CA
 		// key, so none says "ck".
 		{"external-CA", v1.RoleServer, []string{"cl", "lk", "ck"}},
@@ -385,12 +390,12 @@ func TestRefuseLongServerNames(t *testing.T) {
 	}
 	// At the bound the whole record is cut, but what gossip sends keeps
 	// the internal URL, and nothing is refused. It goes without the
-	// display name and "ck" (#2473), which a cut drops first.
+	// display name, "ck" (#2473) and "jp" (#2785), which a cut drops first.
 	c := withNames(long, "a", "")
 	rec = NodeRecord(c, v1.RoleServer, ServerName(long, 2), testNS)
 	sent, dropped := gossipwire.Fit(rec, gossipwire.MaxSize)
 	t.Logf("at the bound: %d bytes whole, %d bytes sent without %v", len(gossipwire.Encode(rec)), len(sent), dropped)
-	if len(gossipwire.Encode(rec)) <= gossipwire.MaxSize || !slices.Equal(dropped, []string{"node_name", "ck"}) {
+	if len(gossipwire.Encode(rec)) <= gossipwire.MaxSize || !slices.Equal(dropped, []string{"node_name", "ck", "jp"}) {
 		t.Fatalf("at the bound: %d bytes, cut-down drops %v", len(gossipwire.Encode(rec)), dropped)
 	}
 	if why := RefuseLongNames(c, ""); why != "" {

@@ -67,6 +67,9 @@ type gossipDelegate struct {
 	// caKeyHeld is gossiped as "ck" on a server that signs with the
 	// cluster's own CA (setCAKeyHeld); nil everywhere else.
 	caKeyHeld *bool
+	// joinProxy is gossiped as "jp" on a server whose join listener runs
+	// behind trusted proxies (setJoinProxy); "" everywhere else.
+	joinProxy string
 	// logger, when set, warns when the record outgrows memberlist's limit;
 	// warnedCut is the dropped-field list it last warned about.
 	logger    *slog.Logger
@@ -109,13 +112,14 @@ func (d *gossipDelegate) refreshMeta() {
 	cellLinked := d.cellLinked
 	linkServer := d.linkServer
 	caKeyHeld := d.caKeyHeld
+	joinProxy := d.joinProxy
 	d.mu.RUnlock()
 	meta := nodeMeta{
 		NodeID: d.nodeID, NodeName: d.nodeName, APIURL: d.apiURL, DataPlaneHost: d.dataPlaneHost,
 		RaftAddr: d.raftAddr, InternalURL: d.internalURL, Role: d.role, PublicHost: d.publicHost,
 		FSMOpsVersion: fsmOpsVersion, PATScope: patScope, BuildVersion: d.buildVersion, Arch: d.arch,
 		Restarting: restarting, CellLinked: cellLinked,
-		LinkServer: linkServer, CAKeyHeld: caKeyHeld,
+		LinkServer: linkServer, CAKeyHeld: caKeyHeld, JoinProxy: joinProxy,
 	}
 	enc := gossipwire.Encode(meta)
 	var dropped []string
@@ -658,6 +662,10 @@ type gossipSetupConfig struct {
 	// refresh merges them into the index, and a gossip member with the
 	// same id wins.
 	LinkMembers func() []Member
+	// JoinProxy is the "jp" a server starts with (join_proxy_gossip.go):
+	// in the first record peers read, so a server just restarted never
+	// reads as one that takes no PROXY header.
+	JoinProxy string
 }
 
 // testTuneMemberlist is set only by this package's TestMain, to shorten
@@ -691,6 +699,7 @@ func setupGossip(cfg gossipSetupConfig, admitter *capacity.Admitter, logger *slo
 	// Set before setPATScope, whose rebuild warns if the record is cut.
 	delegate.logger = logger
 	delegate.linkServer = cfg.LinkMembers != nil
+	delegate.joinProxy = cfg.JoinProxy
 	delegate.setPATScope(cfg.PATScope)
 	memberIndex := newGossipMemberIndex()
 	memberIndex.selfPATScope = GossipPATScope(cfg.PATScope)
@@ -1121,6 +1130,7 @@ func memberFromMemberlistNode(n *memberlist.Node) Member {
 			m.CellLinked = meta.CellLinked
 			m.LinkServer = meta.LinkServer
 			m.CAKeyHeld = meta.CAKeyHeld
+			m.JoinProxy = meta.JoinProxy
 			// m.Capacity stays zero here — capacity no longer travels in
 			// nodeMeta (see the type comment). Cluster.Members and
 			// SelectPlacement overlay fresh capacity leases later.
@@ -1162,6 +1172,7 @@ func (g *gossipNode) selfMember() Member {
 		CellLinked:    meta.CellLinked,
 		LinkServer:    meta.LinkServer,
 		CAKeyHeld:     meta.CAKeyHeld,
+		JoinProxy:     meta.JoinProxy,
 		Alive:         true,
 		Capacity:      snap,
 	}

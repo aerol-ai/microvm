@@ -736,7 +736,12 @@ func (r *ClusterReconciler) ensureLinkService(ctx context.Context, c *v1.AerolCl
 	spec := c.Spec.Orchestrator.ControlOnly.LinkService
 	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: LinkService(c.Name), Namespace: c.Namespace}}
 	return r.apply(ctx, c, svc, func() {
+		// The join proxy label is syncJoinProxy's alone: kept as it is.
+		join, hasJoin := svc.Labels[LabelJoinProxyHeader]
 		svc.Labels = clusterLabels(c)
+		if hasJoin {
+			svc.Labels[LabelJoinProxyHeader] = join
+		}
 		svc.Annotations = spec.Annotations
 		typ := spec.Type
 		if typ == "" {

@@ -288,6 +288,10 @@ type Node struct {
 	// CreatesInFlight: creates reserved on the node and not yet placed
 	// or released. A server from before it sends none: 0.
 	CreatesInFlight int `json:"creates_in_flight"`
+	// JoinProxy is the join listener a server runs behind trusted
+	// proxies (pkg/joinproxy Token, gossiped as "jp", #2785). "" with no
+	// trusted range, and from a build that cannot take a PROXY header.
+	JoinProxy string `json:"join_proxy,omitempty"`
 }
 
 // Capacity is a node's room.

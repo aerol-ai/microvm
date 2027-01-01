@@ -592,6 +592,22 @@ type AerolClusterStatus struct {
 	// instead.
 	// +optional
 	CellLimitsRoll *CellLimitsRollStatus `json:"cellLimitsRoll,omitempty"`
+	// JoinProxy is the join settings every live server runs behind
+	// trusted proxies (orchestrator.controlOnly.join, #2785), read from the
+	// servers' pods and confirmed by each running server (its gossiped
+	// join listener). Set only while every live server serves, runs the
+	// same ranges and mode, and says its listener takes the PROXY header;
+	// empty otherwise, and on a cell with no trusted range. An older CRD
+	// drops it: absent means not ready.
+	// +optional
+	JoinProxy *JoinProxyStatus `json:"joinProxy,omitempty"`
+	// JoinProxyHeaderOffAt is when the operator took the join proxy label
+	// off the link Service while servers still trusted the proxies: the
+	// routers stop sending the PROXY header, and a restart that narrows
+	// the servers' trust waits a grace after it. Cleared once no server
+	// trusts more than the spec asks.
+	// +optional
+	JoinProxyHeaderOffAt *metav1.Time `json:"joinProxyHeaderOffAt,omitempty"`
 	// Enrollment is where a remote cell's enrollment token trade stands
 	// (orchestrator.remote.enrollmentTokenSecret).
 	// +optional
@@ -674,6 +690,16 @@ type CellLimitsRollStatus struct {
 	Want string `json:"want"`
 	// At is when.
 	At metav1.Time `json:"at"`
+}
+
+// JoinProxyStatus is the join settings every live server runs.
+type JoinProxyStatus struct {
+	// TrustedProxies are the ranges, as the servers' pods list them.
+	TrustedProxies []string `json:"trustedProxies"`
+	// ProxyHeader is required or optional.
+	ProxyHeader string `json:"proxyHeader"`
+	// ObservedGeneration is the cell's generation when this was read.
+	ObservedGeneration int64 `json:"observedGeneration"`
 }
 
 // PoolDecommission is one worker pool's decommission settings.

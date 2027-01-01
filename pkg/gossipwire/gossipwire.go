@@ -109,6 +109,18 @@ type NodeMeta struct {
 	// It goes first: the first cut-down copy is the whole record without
 	// it, so a record that fit before this field is sent as it was.
 	CAKeyHeld *bool `json:"ck,omitempty"`
+	// JoinProxy is the join listener this server runs behind trusted
+	// proxies (#2785): joinproxy.Token of its ranges and mode, such as
+	// "r:ef0c6a94f7e3c89b". Empty, so omitted, with no trusted range, on
+	// a gateway or worker, and on a build without the listener's PROXY
+	// layer, so every such record is byte for byte what it was. The
+	// Kubernetes operator reads it through the members API: it turns on
+	// the link routers' PROXY header only once every server reports one
+	// (status.joinProxy). Like "ck" it rides no cut-down copy: a record
+	// that must shrink loses it first, and a server without it reads as
+	// not ready for the header, which only keeps the routers from
+	// sending it.
+	JoinProxy string `json:"jp,omitempty"`
 }
 
 // cutDowns are the smaller copies Fit tries, in order. A truncated record
@@ -118,11 +130,13 @@ type NodeMeta struct {
 // (the node just doesn't show up as a target), whereas Raft or identity
 // loss breaks voter join and cross-node routing. PATScope rides the first
 // three copies: dropping it only raises a false drift alert, never widens
-// access. CAKeyHeld rides none: the first copy is the record without it,
-// so adding it moved no record that fit before onto a smaller copy.
+// access. CAKeyHeld and JoinProxy ride none: the first copy is the record
+// without them, so adding them moved no record that fit before onto a
+// smaller copy.
 func cutDowns(m NodeMeta) []NodeMeta {
 	whole := m
 	whole.CAKeyHeld = nil
+	whole.JoinProxy = ""
 	return []NodeMeta{
 		whole,
 		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},

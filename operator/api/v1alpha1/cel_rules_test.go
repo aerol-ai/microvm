@@ -67,8 +67,11 @@ func celRules(s *structuralschema.Structural) int {
 // in a marker fails here, not only in the chart's renders checksum.
 func TestCELRules(t *testing.T) {
 	s := specSchema(t)
-	if n := celRules(s); n != 4 {
-		t.Fatalf("the spec has %d CEL rules; this test covers 4: add the new one here", n)
+	if n := celRules(s); n != 5 {
+		t.Fatalf("the spec has %d CEL rules; this test covers 5: add the new one here", n)
+	}
+	join := func(ranges ...string) AerolClusterSpec {
+		return AerolClusterSpec{Orchestrator: &OrchestratorSpec{ControlOnly: &ControlOnlySpec{Join: &ControlOnlyJoinSpec{TrustedProxies: ranges}}}}
 	}
 	v := cel.NewValidator(s, false, celconfig.PerCallLimit)
 	if v == nil {
@@ -120,6 +123,12 @@ func TestCELRules(t *testing.T) {
 			want: "servers.restoreFrom is set only when the AerolCluster is made"},
 		{name: "a restore taken off", update: true, old: AerolClusterSpec{Servers: ServerSpec{RestoreFrom: restore(nil)}},
 			want: "servers.restoreFrom is set only when the AerolCluster is made"},
+
+		// orchestrator.controlOnly.join.trustedProxies: no IPv4-mapped
+		// range, in any spelling, which the pattern lets through.
+		{name: "join ranges", obj: join("10.40.102.0/28", "2001:db8::/48", "fd00::ffff:1/128")},
+		{name: "join: an IPv4-mapped range", obj: join("10.40.102.0/28", "::ffff:a28:6600/120"), want: "holds an IPv4-mapped range"},
+		{name: "join: an IPv4-mapped address, spelled out", obj: join("0:0:0:0:0:FFFF:a28:6604"), want: "holds an IPv4-mapped range"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := toUnstructured(t, tc.obj)

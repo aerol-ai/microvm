@@ -375,8 +375,13 @@ type ControlOnlySpec struct {
 	// before.
 	//
 	// A server reads it only when it starts, so a change restarts the
-	// servers one at a time, the leader last, never during a rollout (the
-	// CellLimitsInSync condition says when every server runs it).
+	// servers one at a time, the leader last, never during a rollout.
+	// CellLimitsInSync and status.joinProxy say when every server runs
+	// it. The operator labels the link Service (aerolvm.io/join-proxy-
+	// header) once every server takes the header, so the routers send it
+	// only then; to narrow the ranges it takes the label off first and
+	// waits 3 minutes before it restarts a server, and it refuses to
+	// narrow those of servers that run required (set optional first).
 	// +optional
 	Join *ControlOnlyJoinSpec `json:"join,omitempty"`
 	// KeyStore wraps the control ring the servers hold with a key store
@@ -404,10 +409,13 @@ type ControlOnlyJoinSpec struct {
 	// header, and the join rate limit and audit key on the caller it
 	// names; a header from any other peer is refused. Never name pod,
 	// node or client ranges: a trusted peer's header is believed entirely.
-	// IPv4 wider than /16 and IPv6 wider than /48 are refused. Empty: no
-	// header is read.
+	// IPv4 wider than /16 and IPv6 wider than /48 are refused, and so is
+	// an IPv4-mapped IPv6 range (write it as IPv4). Empty: no header is
+	// read.
 	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MaxLength=43
 	// +kubebuilder:validation:items:Pattern=`^(([0-9]{1,3}\.){3}[0-9]{1,3}(/(1[6-9]|2[0-9]|3[0-2]))?|[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(/(4[89]|[5-9][0-9]|1[01][0-9]|12[0-8]))?)$`
+	// +kubebuilder:validation:XValidation:rule="self.all(p, !p.matches('(?i)^[0:]*:ffff:'))",message="orchestrator.controlOnly.join.trustedProxies holds an IPv4-mapped range: write it as IPv4"
 	// +optional
 	TrustedProxies []string `json:"trustedProxies,omitempty"`
 	// ProxyHeader is required (the default: a trusted proxy's connection

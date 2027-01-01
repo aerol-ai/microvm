@@ -102,6 +102,47 @@ func TestCAKeyFlagNeverCostsAField(t *testing.T) {
 	}
 }
 
+// TestJoinProxyNeverCostsAField: "jp" (#2785) is new on a server behind
+// trusted proxies, so a record that fit whole before it must still go out
+// whole, at worst without it (and without "ck", which goes with it).
+// Under any limit between the record without both and the whole record,
+// Fit sends exactly the record without both. An empty token is not on
+// the wire, so every other record is byte for byte what it was.
+func TestJoinProxyNeverCostsAField(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ck      *bool
+		dropped []string
+	}{
+		{name: "with ck", ck: new(bool), dropped: []string{"ck", "jp"}},
+		{name: "alone", dropped: []string{"jp"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := full
+			m.CAKeyHeld, m.JoinProxy = tc.ck, "r:ef0c6a94f7e3c89b"
+			base := full
+			base.CAKeyHeld = nil
+			whole, without := Encode(m), Encode(base)
+			if !strings.Contains(string(whole), `"jp":"r:ef0c6a94f7e3c89b"`) {
+				t.Fatalf("whole record %s lacks jp", whole)
+			}
+			for limit := len(without); limit < len(whole); limit++ {
+				enc, dropped := Fit(m, limit)
+				if string(enc) != string(without) || !slices.Equal(dropped, tc.dropped) {
+					t.Fatalf("limit %d: sent %s, dropped %v; want the record without %v", limit, enc, dropped, tc.dropped)
+				}
+			}
+			var back NodeMeta
+			if err := json.Unmarshal(whole, &back); err != nil || back.JoinProxy != m.JoinProxy {
+				t.Fatalf("decoded %+v, %v", back, err)
+			}
+		})
+	}
+	if strings.Contains(string(Encode(full)), `"jp"`) {
+		t.Fatalf("an empty token is on the wire: %s", Encode(full))
+	}
+}
+
 func TestEncodeAndDroppedEdges(t *testing.T) {
 	if got := string(Encode(NodeMeta{NodeID: "a"})); got != `{"node_id":"a","api_url":""}` {
 		t.Fatalf("Encode = %s", got)

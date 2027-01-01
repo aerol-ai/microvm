@@ -63,12 +63,13 @@ The operator refuses the same; refused here at install. */}}
 {{- /* Fleet tickets: the servers refuse at start a cell name that is
 not one (fleetticket.ValidCell) and a cell with no key, so every server
 would crash-loop; the operator checks the keys themselves. */}}
-{{- /* The servers' join listener behind trusted proxies (#2785): a
-control-only cell's setting (Aerol's link routers front its servers), in
-the AerolCluster, so the operator restarts each server for a change, one
-at a time, as for the fleet and edge settings. */}}
-{{- if and (include "aerolvm.joinTrustedProxies" .) (not $controlOnly) }}
-{{- fail "cluster.join.trustedProxies is for a control-only cell (cluster.orchestrator.controlOnly.enabled), whose servers the link routers front: leave it empty" }}
+{{- /* The servers' join listener behind trusted proxies (#2785). A
+control-only cell's go in the AerolCluster (below), so the operator
+restarts each server for a change, one at a time, as for the fleet and
+edge settings. A cell that runs its own servers gets them in the server
+pod template (_controlpod.tpl). A remote cell runs no server. */}}
+{{- if and (include "aerolvm.joinTrustedProxies" .) $isRemote }}
+{{- fail "cluster.join.trustedProxies is for a cell that runs servers: a remote cell's join port is its orchestrator's" }}
 {{- end }}
 {{- $fleet := .Values.cluster.orchestrator.controlOnly.fleet | default dict }}
 {{- $fleetSet := or $fleet.cellID $fleet.ticketKey $fleet.ticketKeyNext }}

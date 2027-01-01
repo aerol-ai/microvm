@@ -680,6 +680,14 @@ type Member struct {
 	// #2473). Nil on a gateway or worker, in external-CA mode, on a peer
 	// on an older build, and when its record had to be cut to fit.
 	CAKeyHeld *bool `json:"ca_key_held,omitempty"`
+	// JoinProxy is the join listener a server runs behind trusted proxies
+	// ("jp", #2785): joinproxy.Token of its ranges and mode, such as
+	// "r:ef0c6a94f7e3c89b". Empty on a server with no trusted range, on a
+	// gateway or worker, on a peer on an older build, and when its record
+	// had to be cut to fit. The Kubernetes operator reads it to know every
+	// server takes the link routers' PROXY header before it asks them to
+	// send one.
+	JoinProxy string `json:"join_proxy,omitempty"`
 	// Voter and Leader come from the Raft configuration and leadership, not
 	// gossip, so only a Raft server can fill them in (AnnotateRaftRoles).
 	// Both stay false for workers, ingress nodes and any member listed

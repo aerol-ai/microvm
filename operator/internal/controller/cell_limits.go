@@ -362,12 +362,15 @@ func liveServers(nodes []v1.AerolNode) []v1.AerolNode {
 // rolloutRead is whether this pass read the leader's rollout
 // (reconcileUpgrade returned no error), so c.Status.Rollout is current.
 func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolCluster, api AerolAPI, nodes []v1.AerolNode, members []aerolapi.Node, membersRead, rolloutRead bool) error {
+	servers := liveServers(nodes)
+	// First: status.joinProxy, and the link routers' label, which must be
+	// off before a restart narrows the servers' trust (join_proxy_status.go).
+	joinHold := r.syncJoinProxy(ctx, c, servers, members, membersRead)
 	if !controlOnly(c) {
 		// Only a control-only cell's servers carry cell limits.
 		return nil
 	}
 	want := joinWant(wantCellLimits(c), accountWant(c, r.TrialsOnly))
-	servers := liveServers(nodes)
 	type drift struct {
 		node       v1.AerolNode
 		pod        *corev1.Pod
@@ -451,6 +454,8 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	}
 	ro := c.Status.Rollout
 	switch {
+	case joinHold != "":
+		return waiting(joinHold)
 	case !rolloutRead:
 		return waiting("the leader's rollout could not be read")
 	case ro != nil && rolloutActive(ro.State):
