@@ -9,6 +9,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -16,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/operator/internal/aerolapi"
 	"github.com/aerol-ai/microvm/pkg/joinproxy"
 )
 
@@ -31,6 +33,9 @@ type joinWorld struct {
 	// made counts the servers made again in a step; seq names each new
 	// pod, never twice.
 	made, seq int
+	// ev is the last pass's events (each pass drains them, so the fake
+	// recorder never fills).
+	ev []string
 }
 
 func newJoinWorld(t *testing.T, j *v1.ControlOnlyJoinSpec, podEnv []corev1.EnvVar, capable bool) *joinWorld {
@@ -74,6 +79,7 @@ func (w *joinWorld) pass(t *testing.T) string {
 	if err := w.sync(t); err != nil {
 		t.Fatal(err)
 	}
+	w.ev = w.events()
 	ended := ""
 	for _, n := range joinServers {
 		if w.podUID(t, n) != "" {
@@ -106,25 +112,23 @@ func (w *joinWorld) label(t *testing.T) (string, bool) {
 	return v, ok
 }
 
-// rollAll runs passes until every server was made again and the cell is
-// in sync, checking the label after each pass against the servers made
-// again before it (the pass reads the pods before it ends one).
+// rollAll runs passes until every server was made again in this step
+// (w.made, which the caller zeroes) and the cell is in sync, checking the
+// label after each pass against the servers made again before it (the
+// pass reads the pods before it ends one).
 func (w *joinWorld) rollAll(t *testing.T, step string, check func(pass, madeBefore int, label string, on bool)) {
 	t.Helper()
-	ended := 0
 	for i := range 12 {
 		before := w.made
-		if w.pass(t) != "" {
-			ended++
-		}
+		w.pass(t)
 		l, on := w.label(t)
 		check(i, before, l, on)
-		if st, _ := w.cond(t); ended == len(joinServers) && (st == "True/InSync" || st == "") {
+		if st, _ := w.cond(t); w.made == len(joinServers) && (st == "True/InSync" || st == "") {
 			return
 		}
 	}
 	st, msg := w.cond(t)
-	t.Fatalf("%s: %d servers made again and the cell says %s %q", step, ended, st, msg)
+	t.Fatalf("%s: %d servers made again and the cell says %s %q", step, w.made, st, msg)
 }
 
 // The label's timing across the whole rollout and the way back: it comes
@@ -156,9 +160,29 @@ func TestJoinProxyLabelTiming(t *testing.T) {
 		t.Fatalf("status = %+v", s)
 	}
 
-	// optional → required: on throughout, required once a server needs it.
+	// optional → required: no server goes required until the label has
+	// been on for the grace; then on throughout, required once a server
+	// needs it, each restart naming only the mode.
+	onAt := w.c.Status.JoinProxyHeaderOnAt
+	if onAt == nil {
+		t.Fatal("the label is on with no time recorded")
+	}
 	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: a, ProxyHeader: "required"})
-	w.made = 0
+	if w.pass(t) != "" {
+		t.Fatal("a server went required in the pass the label came on")
+	}
+	if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, "a server goes to proxyHeader required from "+onAt.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339)) {
+		t.Fatalf("condition %s %q", st, msg)
+	}
+	w.now = onAt.Add(joinProxyLabelGrace - time.Second)
+	if w.pass(t) != "" {
+		t.Fatal("a server went required within the grace")
+	}
+	w.now = onAt.Add(joinProxyLabelGrace)
+	if ended := w.pass(t); ended == "" || len(w.ev) != 1 || !strings.Contains(w.ev[0], "(settings that differ: SB_CLUSTER_JOIN_PROXY_HEADER);") {
+		t.Fatalf("at the grace: %q restarted, events %q", ended, w.ev)
+	}
+	w.made = 1
 	w.rollAll(t, "optional → required", func(pass, before int, l string, on bool) {
 		if !on {
 			t.Fatalf("pass %d: the label came off during optional → required", pass)
@@ -169,6 +193,13 @@ func TestJoinProxyLabelTiming(t *testing.T) {
 	})
 	if s := w.c.Status.JoinProxy; s == nil || s.ProxyHeader != "required" {
 		t.Fatalf("status = %+v", s)
+	}
+	// The default written out: the same settings, no restart.
+	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: a})
+	for range 2 {
+		if ended := w.pass(t); ended != "" {
+			t.Fatalf("%s restarted for the default written out", ended)
+		}
 	}
 
 	// required → optional: on throughout, required until the last one.
@@ -462,5 +493,125 @@ func TestJoinProxyWriteFailures(t *testing.T) {
 	c.Status.JoinProxy = &v1.JoinProxyStatus{ProxyHeader: "optional"}
 	if hold := r.syncJoinProxy(ctx, c, nodes, members, true); !strings.Contains(hold, "the servers' pods could not be read: unreachable") || c.Status.JoinProxy != nil {
 		t.Fatalf("the pods unread: hold %q, status %+v", hold, c.Status.JoinProxy)
+	}
+}
+
+func (w *joinWorld) setLabel(t *testing.T, v string) {
+	t.Helper()
+	var svc corev1.Service
+	if err := w.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: LinkService("prod")}, &svc); err != nil {
+		t.Fatal(err)
+	}
+	if v == "" {
+		delete(svc.Labels, LabelJoinProxyHeader)
+	} else {
+		svc.Labels[LabelJoinProxyHeader] = v
+	}
+	if err := w.cl.Update(context.Background(), &svc); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// required straight from no header (the chart's default mode) makes no
+// server required: the label cannot come on while no server takes the
+// header, so the roll waits for optional first, however long. Then the
+// rollout's own steps go through.
+func TestJoinProxyToRequiredWaits(t *testing.T) {
+	w := newJoinWorld(t, nil, nil, false)
+	w.pass(t)
+	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})
+	for range 3 {
+		w.now = w.now.Add(time.Hour)
+		if ended := w.pass(t); ended != "" {
+			t.Fatalf("%s was made required with no label on", ended)
+		}
+	}
+	if _, on := w.label(t); on {
+		t.Fatal("the label came on with no server taking the header")
+	}
+	if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, joinProxyHoldToRequired) {
+		t.Fatalf("condition %s %q", st, msg)
+	}
+	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"})
+	w.rollAll(t, "then optional", func(pass, before int, l string, on bool) {
+		if on && before < len(joinServers) {
+			t.Fatalf("pass %d: label %q with %d of 3 servers made again", pass, l, before)
+		}
+	})
+}
+
+// While servers run required, a server that says it takes no header does
+// not take the label off (that would make every required server refuse
+// the routers' joins): the label stays, and the cell warns, once, naming
+// the server, until it says it takes the header again. Each cause reaches
+// the operator as the same fact, a listed, alive server with no token:
+// its gossip record cut to fit, its join listener not started, or a
+// release from before the header. Under optional the same fact takes the
+// label off (TestJoinProxyLabelNeedsEveryServer).
+func TestJoinProxyRequiredKeepsTheLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(m *aerolapi.Node)
+	}{
+		{"its record cut to fit", func(m *aerolapi.Node) { m.JoinProxy = "" }},
+		{"its join listener not started", func(m *aerolapi.Node) { m.JoinProxy = "" }},
+		{"rolled back below this release", func(m *aerolapi.Node) { m.JoinProxy, m.Version = "", "v0.8.2" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, joinEnv("10.40.102.0/28", "required"), true)
+			w.pass(t)
+			if l, _ := w.label(t); l != "required" {
+				t.Fatalf("before: label %q", l)
+			}
+			tok := w.api.members[1].JoinProxy
+			tc.edit(&w.api.members[1])
+			var warnings int
+			for range 2 {
+				w.pass(t)
+				for _, e := range w.ev {
+					if strings.Contains(e, "JoinProxyHeaderNotTaken") {
+						warnings++
+					}
+				}
+				if l, _ := w.label(t); l != "required" {
+					t.Fatalf("the label is %q: the required servers would refuse the routers' joins", l)
+				}
+			}
+			cond := meta.FindStatusCondition(w.c.Status.Conditions, CondJoinProxyHeaderTaken)
+			if cond == nil || cond.Reason != "ServerTakesNoHeader" || !strings.Contains(cond.Message, "required: prod-server-1.") || warnings != 1 {
+				t.Fatalf("condition %+v, %d warnings", cond, warnings)
+			}
+			w.api.members[1].JoinProxy = tok
+			w.pass(t)
+			if meta.FindStatusCondition(w.c.Status.Conditions, CondJoinProxyHeaderTaken) != nil {
+				t.Fatal("the warning stayed after the server took the header again")
+			}
+		})
+	}
+}
+
+// A label someone sets by hand (anyone who may edit Services in the
+// cell's namespace) is put right in the next pass: taken off while the
+// servers do not all take the header, put back when taken off while they
+// do, and given the servers' mode.
+func TestJoinProxyHandSetLabel(t *testing.T) {
+	w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, nil, false)
+	w.setLabel(t, "required")
+	w.pass(t)
+	if l, on := w.label(t); on {
+		t.Fatalf("a hand-set label %q stayed while no server takes the header", l)
+	}
+
+	w = newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, joinEnv("10.40.102.0/28", "optional"), true)
+	w.pass(t)
+	w.setLabel(t, "")
+	w.pass(t)
+	if l, _ := w.label(t); l != "optional" {
+		t.Fatalf("a label taken off by hand is %q after a pass", l)
+	}
+	w.setLabel(t, "required")
+	w.pass(t)
+	if l, _ := w.label(t); l != "optional" {
+		t.Fatalf("a hand-set value stayed: %q", l)
 	}
 }

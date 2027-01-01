@@ -608,6 +608,13 @@ type AerolClusterStatus struct {
 	// trusts more than the spec asks.
 	// +optional
 	JoinProxyHeaderOffAt *metav1.Time `json:"joinProxyHeaderOffAt,omitempty"`
+	// JoinProxyHeaderOnAt is when the operator put the join proxy label on
+	// the link Service (or first found it on). No server is restarted to
+	// run proxyHeader required until a grace after it: the routers must
+	// send the header before a server needs it. Cleared when the label
+	// comes off.
+	// +optional
+	JoinProxyHeaderOnAt *metav1.Time `json:"joinProxyHeaderOnAt,omitempty"`
 	// Enrollment is where a remote cell's enrollment token trade stands
 	// (orchestrator.remote.enrollmentTokenSecret).
 	// +optional

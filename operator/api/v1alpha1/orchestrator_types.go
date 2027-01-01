@@ -379,9 +379,11 @@ type ControlOnlySpec struct {
 	// CellLimitsInSync and status.joinProxy say when every server runs
 	// it. The operator labels the link Service (aerolvm.io/join-proxy-
 	// header) once every server takes the header, so the routers send it
-	// only then; to narrow the ranges it takes the label off first and
-	// waits 3 minutes before it restarts a server, and it refuses to
-	// narrow those of servers that run required (set optional first).
+	// only then. A server goes to required only once the label has been
+	// on for 3 minutes (from no header, set optional first). To narrow
+	// the ranges it takes the label off first and waits 3 minutes before
+	// it restarts a server, and it refuses to narrow those of servers that
+	// run required (set optional first).
 	// +optional
 	Join *ControlOnlyJoinSpec `json:"join,omitempty"`
 	// KeyStore wraps the control ring the servers hold with a key store

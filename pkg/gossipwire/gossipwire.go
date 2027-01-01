@@ -116,10 +116,12 @@ type NodeMeta struct {
 	// layer, so every such record is byte for byte what it was. The
 	// Kubernetes operator reads it through the members API: it turns on
 	// the link routers' PROXY header only once every server reports one
-	// (status.joinProxy). Like "ck" it rides no cut-down copy: a record
-	// that must shrink loses it first, and a server without it reads as
-	// not ready for the header, which only keeps the routers from
-	// sending it.
+	// (status.joinProxy). A record that must shrink keeps it over the
+	// display fields (node_name, public_host), and loses it only where the
+	// cut without it would have gone anyway: so it never costs a record
+	// its internal URL, and a server near the limit still says which
+	// listener it runs. The operator never takes the routers' header away
+	// from servers that run required because one of them lost it.
 	JoinProxy string `json:"jp,omitempty"`
 }
 
@@ -130,22 +132,29 @@ type NodeMeta struct {
 // (the node just doesn't show up as a target), whereas Raft or identity
 // loss breaks voter join and cross-node routing. PATScope rides the first
 // three copies: dropping it only raises a false drift alert, never widens
-// access. CAKeyHeld and JoinProxy ride none: the first copy is the record
-// without them, so adding them moved no record that fit before onto a
-// smaller copy.
+// access. CAKeyHeld rides none: the first copy is the record without it,
+// so adding it moved no record that fit before onto a smaller copy.
+// JoinProxy rides the first copy, then one more copy that trades the
+// display fields for it, and none after: so a record that fit before it
+// keeps every field but node_name and public_host, and never its
+// internal URL.
 func cutDowns(m NodeMeta) []NodeMeta {
 	whole := m
 	whole.CAKeyHeld = nil
-	whole.JoinProxy = ""
-	return []NodeMeta{
-		whole,
-		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
-		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
-		{NodeID: m.NodeID, APIURL: m.APIURL, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
-		{NodeID: m.NodeID, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
-		{NodeID: m.NodeID, RaftAddr: m.RaftAddr, FSMOpsVersion: m.FSMOpsVersion},
-		{NodeID: m.NodeID},
+	copies := []NodeMeta{whole}
+	if m.JoinProxy != "" {
+		keep := whole
+		keep.NodeName, keep.PublicHost = "", ""
+		copies = append(copies, keep)
 	}
+	return append(copies,
+		NodeMeta{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
+		NodeMeta{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
+		NodeMeta{NodeID: m.NodeID, APIURL: m.APIURL, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
+		NodeMeta{NodeID: m.NodeID, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
+		NodeMeta{NodeID: m.NodeID, RaftAddr: m.RaftAddr, FSMOpsVersion: m.FSMOpsVersion},
+		NodeMeta{NodeID: m.NodeID},
+	)
 }
 
 // Encode is the record as peers get it whole.

@@ -89,8 +89,9 @@ func NodeRecord(c *v1.AerolCluster, role, name, namespace string) gossipwire.Nod
 			m.CAKeyHeld = new(bool)
 		}
 		// "jp" (#2785): any server behind trusted join proxies says which
-		// listener it runs, in a token of fixed length. The first cut
-		// drops it with "ck", so it never costs a server a field either.
+		// listener it runs, in a token of fixed length. A cut trades only
+		// the display fields for it and drops it before the internal URL,
+		// so it never moves the bound this check finds.
 		m.JoinProxy = recordJoinProxy
 	}
 	return m

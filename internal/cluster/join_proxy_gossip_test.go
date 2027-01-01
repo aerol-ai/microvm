@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/memberlist"
 
 	"github.com/aerol-ai/microvm/internal/config"
+	"github.com/aerol-ai/microvm/pkg/gossipwire"
 	"github.com/aerol-ai/microvm/pkg/joinproxy"
 )
 
@@ -133,8 +134,8 @@ func TestJoinProxyToken(t *testing.T) {
 // digest, never a range), so a server record stays under memberlist's
 // 512 bytes with it: a typical Kubernetes server's record goes out whole
 // with "jp", "ck" and "lk" beside everything else, and the largest
-// realistic record is cut, as before, with "jp" and "ck" the first to go
-// and the Raft identity kept.
+// realistic record is cut, as before, keeping "jp" over the display
+// fields, and the Raft identity always.
 func TestJoinProxyMetaFits(t *testing.T) {
 	sixteen := make([]netip.Prefix, 0, 16)
 	for i := range 16 {
@@ -169,8 +170,12 @@ func TestJoinProxyMetaFits(t *testing.T) {
 	if len(out) > memberlist.MetaMaxSize || json.Unmarshal(out, &meta) != nil || meta.RaftAddr == "" || meta.FSMOpsVersion != fsmOpsVersion {
 		t.Fatalf("largest record = %d bytes: %+v", len(out), meta)
 	}
-	if meta.JoinProxy != "" && meta.CAKeyHeld == nil {
-		t.Fatalf("the cut kept jp and dropped ck: %s", out)
+	// The cut trades the display fields for "jp" before it drops it.
+	keep := nodeMeta{NodeID: label, APIURL: "https://" + label + ".example.com:21212", DataPlaneHost: label + ".example.com",
+		RaftAddr: "10.255.255.255:7000", InternalURL: "https://" + label + ".example.com:7002", Role: config.NodeRoleServer,
+		FSMOpsVersion: fsmOpsVersion, BuildVersion: "v10.20.30-rc.10+g0123456789ab-dirty", Arch: "riscv64", LinkServer: true, JoinProxy: token}
+	if fits := len(gossipwire.Encode(keep)) <= memberlist.MetaMaxSize; fits != (meta.JoinProxy == token) {
+		t.Fatalf("the copy that keeps jp is %d bytes, and the record sent has jp %q: %s", len(gossipwire.Encode(keep)), meta.JoinProxy, out)
 	}
 }
 

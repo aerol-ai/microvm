@@ -173,8 +173,13 @@ The operator also tells the link routers when to send the header. It does this w
 
 - The label goes on, `optional` or `required`, once every server takes the header.
 - It stays on while the mode changes between `optional` and `required`.
+- The operator moves a server to `required` only once the label has been on for 3 minutes, so the routers send the header first. If you set the ranges with `required` straight away, the servers wait: `CellLimitsInSync` stays `False`, with the reason `Waiting`, until you set `optional` first.
 - For the way back, the operator takes the label off first. It then waits 3 minutes before it restarts any server with fewer ranges, so the routers stop sending the header first.
 - It refuses to narrow the ranges of servers that run `required`. The condition says to set `optional` first.
+- While any server runs `required`, the label stays on, even if a server says it takes no header (its release is older, or its join port did not start). The `JoinProxyHeaderTaken` condition names that server, with a Warning event. Joins that reach it fail until you fix it.
+- Anyone who can edit Services in the cell's namespace can add or remove the label. That can stop joins through the routers, but never let a caller in: the servers check every header against their own ranges. The operator puts the label right in its next pass.
+
+Before you roll the servers back to a release older than this one, take the settings off first (the way back above). An older release reads no header at all.
 
 #### On Kubernetes, a cell with its own servers
 
@@ -184,7 +189,7 @@ The chart puts the settings in the server pod template. A server takes them only
 kubectl -n <namespace> delete pod <cluster>-server-<n>
 ```
 
-The operator makes the pod again from its disk, with the new settings. Wait until `aerolvm get nodes` shows that server `Ready` again before the next one. `status.joinProxy` on the `AerolCluster` shows the settings once every server runs them.
+The operator makes the pod again from its disk, with the new settings. Wait until `aerolvm get nodes` shows that server `Ready` again before the next one. `status.joinProxy` on the `AerolCluster` shows the settings once every server runs them. An empty `status.joinProxy` means "not ready yet", never "off".
 
 ## The enrollment credential
 

@@ -167,9 +167,8 @@ func rollAll(t *testing.T, g *cellRig, names []string, round string, differ stri
 
 // Setting the ranges restarts each server once, one at a time, the
 // leader last after it hands its leadership on; the CellLimitsInSync
-// condition says True once every server runs them. The rollout's next
-// step, the mode from optional to required, restarts each once more,
-// naming only the mode; setting the same spec again restarts nothing.
+// condition says True once every server runs them. The next step, the
+// mode to required, waits here: this cell has no link Service.
 func TestJoinSettingsRoll(t *testing.T) {
 	ctx := context.Background()
 	names := []string{"prod-server-0", "prod-server-1", "prod-server-2"}
@@ -204,19 +203,10 @@ func TestJoinSettingsRoll(t *testing.T) {
 		}
 	}
 
+	// Then required: this cell has no link Service, so the routers send no
+	// header, and no server is made required (join_proxy_status_test.go
+	// walks the step with the label on).
 	g.c.Spec.Orchestrator.ControlOnly.Join.ProxyHeader = "required"
-	if err := g.cl.Update(ctx, g.c); err != nil {
-		t.Fatal(err)
-	}
-	// The leader is now prod-server-1 (the fake transfer's pick): it goes
-	// last this time.
-	g.api.members = voters("prod-server-1", names...)
-	if order := rollAll(t, g, names, "c", "SB_CLUSTER_JOIN_PROXY_HEADER"); order[2] != "prod-server-1" {
-		t.Fatalf("order %q: the leader goes last", order)
-	}
-
-	// The default written out, and the same ranges set again: no change.
-	g.c.Spec.Orchestrator.ControlOnly.Join = &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28", "10.40.102.16/28"}}
 	if err := g.cl.Update(ctx, g.c); err != nil {
 		t.Fatal(err)
 	}
@@ -225,13 +215,13 @@ func TestJoinSettingsRoll(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, n := range names {
-			if uid := g.podUID(t, n); uid != n+"-c" {
-				t.Fatalf("%s's pod is %q after a no-op edit", n, uid)
+			if uid := g.podUID(t, n); uid != n+"-b" {
+				t.Fatalf("%s's pod is %q: a server was made required with no routers sending the header", n, uid)
 			}
 		}
 	}
-	if ev := g.events(); len(ev) != 0 {
-		t.Fatalf("events after a no-op edit: %q", ev)
+	if st, msg := g.cond(t); st != "False/Waiting" || !strings.Contains(msg, joinProxyHoldToRequired) {
+		t.Fatalf("condition %s %q", st, msg)
 	}
 }
 
@@ -257,7 +247,7 @@ func TestJoinSettingsRollWaits(t *testing.T) {
 			for _, n := range names {
 				objs = append(objs, server(n, v1.StateServing), limitsPod(n, n+"-a"))
 			}
-			g := newCellRig(t, joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}), objs...)
+			g := newCellRig(t, joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}), objs...)
 			g.api.members = voters("prod-server-0", names...)
 			tc.edit(g)
 			for range 2 {
