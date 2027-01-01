@@ -564,6 +564,57 @@ func TestK8sInstallLegacyRing(t *testing.T) {
 	}
 }
 
+// A cell of another name with a ring under both names stays on the one
+// its live AerolCluster names; with no AerolCluster naming one, the
+// install refuses, and never picks for it (microvm#2781 review).
+func TestK8sInstallBothRings(t *testing.T) {
+	instPinStubs(t)
+	const named = `-n aerolvm-system get aerolcluster cell-a --ignore-not-found -o jsonpath={.spec.orchestrator.remote.dataRing.wrappedKeySecret.name}`
+	both := func(t *testing.T, crd bool, answer ...string) (*instFake, *k8sInstallOptions) {
+		f := instK3s(t)
+		f.set("-n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name", "secret/aerolvm-data-ring")
+		f.set("-n aerolvm-system get secret aerolvm-data-ring-wrapped --ignore-not-found -o name", "secret/aerolvm-data-ring-wrapped")
+		f.set("-n aerolvm-system get secret aerolvm-key-store --ignore-not-found -o jsonpath={.data.SB_SECRET_PROVIDER}", "dmF1bHQ=")
+		if crd {
+			f.set("get crd aerolclusters.aerolvm.io --ignore-not-found -o name", "customresourcedefinition.apiextensions.k8s.io/aerolclusters.aerolvm.io")
+		}
+		if len(answer) > 0 {
+			f.set(named, answer...)
+		}
+		o := instOptions(f)
+		o.values = instValues(t, f, "cluster:\n  name: cell-a\n")
+		return f, o
+	}
+	for _, name := range []string{"aerolvm-data-ring", "aerolvm-data-ring-wrapped"} {
+		f, o := both(t, true, name)
+		if _, notes, err := instRun(t, f, o); err != nil {
+			t.Fatalf("the AerolCluster names %s: %v\n%s", name, err, notes)
+		}
+		rec := f.record()
+		if !strings.Contains(rec, "wrappedKeySecret: "+name+"\n") || strings.Contains(rec, "aerolvm-ring-wrap") || len(f.secrets[name]) > 0 {
+			t.Errorf("the AerolCluster names %s: the cell did not stay on it", name)
+		}
+	}
+	for what, tc := range map[string]struct {
+		crd    bool
+		answer []string
+		want   string
+	}{
+		"no AerolCluster CRD":            {false, nil, "names neither"},
+		"an AerolCluster naming neither": {true, []string{""}, "names neither"},
+		"an AerolCluster naming another": {true, []string{"elsewhere"}, "names neither"},
+		"the read fails":                 {true, []string{"!forbidden"}, "reading which data ring the cell uses"},
+	} {
+		f, o := both(t, tc.crd, tc.answer...)
+		if _, _, err := instRun(t, f, o); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", what, err, tc.want)
+		}
+		if strings.Contains(f.record(), "upgrade --install aerolvm") {
+			t.Errorf("%s: the install went on", what)
+		}
+	}
+}
+
 // The chart's release decides, not this CLI's: a CLI built from main
 // installs the v0.8.1 chart, and refuses v0.8.0, whose chart lacks the
 // managed values.

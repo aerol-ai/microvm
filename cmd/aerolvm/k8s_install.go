@@ -462,15 +462,39 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 	if !i.enrolled && len(o.token) == 0 {
 		return errors.New("the cell has not linked to Aerol yet: give the one-time enrollment token from Aerol's console with --enrollment-token-file <file> (or - for stdin)")
 	}
+	var rings []string
 	for _, name := range k8sRingNames(o.cluster) {
 		ring, err := i.env.kubectl(ctx, "-n", o.namespace, "get", "secret", name, "--ignore-not-found", "-o", "name")
 		if err != nil {
 			return fmt.Errorf("checking for the cell's data ring: %w", err)
 		}
 		if strings.TrimSpace(string(ring)) != "" {
-			i.ringName, i.ringExists = name, true
-			break
+			rings = append(rings, name)
 		}
+	}
+	switch len(rings) {
+	case 0:
+	case 1:
+		i.ringName, i.ringExists = rings[0], true
+	default:
+		// Both names hold a ring. A live cell keeps the one its
+		// AerolCluster names: the other would not open what it sealed.
+		// With no AerolCluster naming one, which sealed the cell's data
+		// cannot be told here.
+		named := ""
+		if strings.TrimSpace(string(crd)) != "" {
+			out, err := i.env.kubectl(ctx, "-n", o.namespace, "get", "aerolcluster", o.cluster, "--ignore-not-found",
+				"-o", "jsonpath={.spec.orchestrator.remote.dataRing.wrappedKeySecret.name}")
+			if err != nil {
+				return fmt.Errorf("reading which data ring the cell uses: %w", err)
+			}
+			named = strings.TrimSpace(string(out))
+		}
+		if !slices.Contains(rings, named) {
+			return fmt.Errorf("the Secrets %s hold a wrapped data ring each, and AerolCluster %s/%s names neither. Which one the cell's data is sealed with cannot be told here: keep that one, move the other out of namespace %s, and run this again",
+				strings.Join(rings, " and "), o.namespace, o.cluster, o.namespace)
+		}
+		i.ringName, i.ringExists = named, true
 	}
 	if i.ringExists {
 		// The ring is wrapped by one key store; another cannot unwrap it.
