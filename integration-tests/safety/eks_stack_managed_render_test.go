@@ -262,9 +262,10 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 			lacks: []string{"helm upgrade --install aerolvm"}, secrets: []string{},
 		},
 		{
-			name: "an update after the cell linked", extra: map[string]string{"STUB_ENROLLED": "True", "STUB_RING_EXISTS": "1"},
+			// The cell keeps its root: an update makes no new one (#2799).
+			name: "an update after the cell linked", extra: map[string]string{"STUB_ENROLLED": "True", "STUB_RING_EXISTS": "1", "STUB_ROOT_EXISTS": "1"},
 			status: "SUCCESS", has: []string{"helm upgrade --install aerolvm", "delete secret aerolvm-enrollment-token"},
-			lacks: []string{"secretsmanager", "aerolvm-ring-wrap"}, secrets: []string{"aerolvm-data-plane-ca-chain"},
+			lacks: []string{"secretsmanager", "aerolvm-ring-wrap", "<a Secret with a private key, not shown>"}, secrets: []string{"aerolvm-data-plane-ca-chain"},
 		},
 		{
 			name: "a cell that has its ring", extra: map[string]string{"STUB_RING_EXISTS": "1"},

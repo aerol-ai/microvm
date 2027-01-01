@@ -2635,7 +2635,8 @@ Resources:
               # same command any other Kubernetes uses (cmd/aerolvm/k8s_install.go):
               # cert-manager with its own approval off, approver-policy and the cell's
               # approval policies (the issuer guard: only the operator may get a CA
-              # under the cell's root), the trial root and data-plane CAs, the chain and
+              # under the cell's root), the cell's root (made here, path length 1) and the
+              # data-plane CA under it, the chain and
               # its pin, the key store, the token, helm, the data ring, the enrollment,
               # the token's delete and the edge's certificate. The stack keeps what is
               # AWS's own: the load balancer controller and its Service annotations,

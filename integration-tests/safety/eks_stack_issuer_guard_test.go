@@ -178,6 +178,10 @@ func TestEKSStackIssuerGuardPolicies(t *testing.T) {
 		}
 		return out
 	}
+	// aerolvm-root is a CA issuer on the root Secret the CLI makes (#2799)
+	// and still signs the operator's sub-CA: that policy alone. A new
+	// install makes no aerolvm-selfsigned, but a cell installed before
+	// v0.8.3 keeps it, so no policy may let a CA through it either.
 	for issuer, want := range map[string][]string{
 		"aerolvm-root":          {guardSubCAPolicy},
 		"aerolvm-data-plane-ca": nil,
@@ -305,7 +309,8 @@ func TestEKSStackApproverPolicyPinMatchesTheLiveProof(t *testing.T) {
 	got := []string{"", guardPin(t, "k8sApproverPolicyVersion")}
 	harness := readRepoFile(t, "integration-tests", "k8s", "fckind", "userdata.sh")
 	want := regexp.MustCompile(`(?m)^\s*for v in (\S+) \S+; do\n[^\n]*cert-manager-approver-policy`).FindStringSubmatch(harness)
-	if got == nil || want == nil {
+	// got is a literal, never nil: only the live proof's pin can be missing.
+	if want == nil {
 		t.Fatalf("installer %v, live proof %v", got, want)
 	}
 	if got[1] != want[1] {
@@ -357,8 +362,14 @@ func guardControllerArgs(t *testing.T, run eksInstallerRun) []string {
 
 // A managed install turns cert-manager's own approval off in the manifest
 // before it is applied, installs approver-policy and its policies, then
-// makes the trial CAs and approves their requests, all before the chart.
-// A default install leaves cert-manager as released.
+// makes the cell's root on its own machine and creates it as Secret
+// cert-manager/aerolvm-root-ca, create only (#2783, #2799: cert-manager
+// cannot give a root the path length the cell needs). Then the CA
+// issuers: ClusterIssuer aerolvm-root on that Secret, and the data-plane
+// CA's Certificate under it, whose one request the installer approves,
+// all before the chart. No cert-manager Certificate or SelfSigned issuer
+// makes the root any more, so there is no root request to approve. A
+// default install leaves cert-manager as released.
 func TestEKSStackIssuerGuardInstall(t *testing.T) {
 	const flag = "--controllers=*,-certificaterequests-approver"
 	run := guardInstall(t)
@@ -373,8 +384,10 @@ func TestEKSStackIssuerGuardInstall(t *testing.T) {
 		"helm pull oci://quay.io/jetstack/charts/cert-manager-approver-policy --version v0.29.0 -d /tmp/aerolvm-install\n",
 		"helm upgrade --install cert-manager-approver-policy /tmp/aerolvm-install/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/aerolvm-install/values-approver-policy.yaml --wait --timeout 5m ",
 		"kind: CertificateRequestPolicy\n",
-		"metadata: { name: aerolvm-root, namespace: cert-manager }\n",
-		" -n cert-manager patch certificaterequest aerolvm-root-1 --subresource=status --type=json -p ",
+		" -n cert-manager get secret aerolvm-root-ca --ignore-not-found -o name\n",
+		" create -f -\n<a Secret with a private key, not shown>\n",
+		"kind: ClusterIssuer\nmetadata: { name: aerolvm-root }\nspec: { ca: { secretName: aerolvm-root-ca } }\n",
+		"metadata: { name: aerolvm-data-plane-ca, namespace: cert-manager }\n",
 		" -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p ",
 		"helm upgrade --install aerolvm ",
 	}
@@ -386,8 +399,18 @@ func TestEKSStackIssuerGuardInstall(t *testing.T) {
 		}
 		last = i
 	}
-	if n := strings.Count(run.log, "patch certificaterequest"); n != 2 {
-		t.Errorf("the installer approved %d requests, want the two trial CAs' once each", n)
+	if n := strings.Count(run.log, "patch certificaterequest"); n != 1 {
+		t.Errorf("the installer approved %d requests, want the data-plane CA's once", n)
+	}
+	// The root is made once and only created: nothing makes it through
+	// cert-manager, and its key is in no log line.
+	for _, no := range []string{"selfSigned", "name: aerolvm-selfsigned", "metadata: { name: aerolvm-root, namespace: cert-manager }", "PRIVATE KEY", "replace -f -"} {
+		if strings.Contains(run.log, no) {
+			t.Errorf("a managed install ran %q", no)
+		}
+	}
+	if n := strings.Count(run.log, "<a Secret with a private key, not shown>"); n != 1 {
+		t.Errorf("the installer sent %d Secrets with a private key, want the root once", n)
 	}
 	if !strings.Contains(run.log, `"type":"Approved","status":"True","reason":"AerolvmInstaller"`) {
 		t.Error("the installer's approval is not an Approved condition it names itself in")
@@ -435,14 +458,18 @@ func TestEKSStackIssuerGuardCases(t *testing.T) {
 		patched []string
 	}{
 		{
-			name: "only the trial CAs' undecided requests are approved",
+			// The data-plane CA's undecided request alone. An undecided
+			// request for a Certificate aerolvm-root (as cert-manager made
+			// the root before #2799) is not the new install's to approve:
+			// it made the root itself.
+			name: "only the data-plane CA's undecided request is approved",
 			requests: eksCertRequests([3]string{"aerolvm-root-0", "aerolvm-root", "Denied"}, [3]string{"other-1", "other", ""}, [3]string{"aerolvm-root-1", "aerolvm-root", ""},
 				[3]string{"aerolvm-data-plane-ca-2", "aerolvm-data-plane-ca", "Approved"}, [3]string{"aerolvm-data-plane-ca-3", "aerolvm-data-plane-ca", ""}),
-			patched: []string{"aerolvm-data-plane-ca-3", "aerolvm-root-1"},
+			patched: []string{"aerolvm-data-plane-ca-3"},
 		},
 		{
 			name: "the approval is refused", patch: true,
-			reason: "the CA aerolvm-root in namespace cert-manager did not become Ready",
+			reason: "the CA aerolvm-data-plane-ca in namespace cert-manager did not become Ready",
 		},
 		{
 			// Any other manifest is refused by its checksum before it is

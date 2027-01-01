@@ -216,6 +216,28 @@ jobs:
               # eks_stack*_test.go run the one-click EKS stack's installer
               # and its Nitro machines' node script against stubs.
               - 'packaging/eks/**'
+              # They also run the real aerolvm k8s install and uninstall
+              # against the stub kubectl, and managed_install.golden pins
+              # every call. So the CLI code those runs go through is here,
+              # not all of cmd/aerolvm (go-tests covers the rest): the
+              # install (its flags, the CAs and their approval, the
+              # approval policies, the pins), the root it makes (#2799
+              # changed it and skipped this job), the kubectl wrapper, the
+              # cert-manager checks it takes from preflight and uninstall,
+              # the nodes it sizes the pool from and the node account it
+              # names. TestInstallerHarnessRunsForTheCLIItTests checks it.
+              - 'cmd/aerolvm/k8s_install*.go'
+              - 'cmd/aerolvm/k8s_root.go'
+              - 'cmd/aerolvm/k8s.go'
+              - 'cmd/aerolvm/k8s_preflight.go'
+              - 'cmd/aerolvm/k8s_uninstall.go'
+              - 'cmd/aerolvm/k8s_nodes.go'
+              - 'cmd/aerolvm/k8s_edge.go'
+              # Read by name: the CLI's dry-run golden (fckind_guard_test)
+              # and the sealed probe's pins (m2_eks_conf_test,
+              # release_agent_pin_test).
+              - 'cmd/aerolvm/testdata/k8s_install/**'
+              - 'cmd/aerolvm/k8s_sealedprobe.go'
               # k8s_images_test.go checks the Kubernetes image pins and the
               # release job that builds them.
               - 'packaging/images/**'
