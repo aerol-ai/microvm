@@ -2247,14 +2247,16 @@ Checks, and exits 1 if any fails:
     probe runs in a second namespace, on a random high port, once it
     takes connections: one under a deny-all egress policy, which must not
     get through, and one allowed out, which must. Each tries every 5
-    seconds for a minute; the shut pod fails the row only if its last
-    try still connects. The chart's NetworkPolicies around the workers
-    and the gateways need it. It fails on the Amazon VPC CNI on its
-    defaults, flannel on its own, and k3s with --disable-network-policy
-    and no other enforcer, or warns with
-    --accept-unenforced-network-policy. With --no-probes it is skipped.
-    It adds about a minute to preflight, and the time the listener takes
-    to start (up to --probe-timeout).
+    seconds for a minute. The shut pod stops once two tries in a row are
+    held back, and fails the row only if its last try still connects; if
+    the listener did not stay up the whole time, nothing is proven. The
+    chart's NetworkPolicies around the workers and the gateways need
+    it. It fails on the Amazon VPC CNI on its defaults, flannel on its
+    own, and k3s with --disable-network-policy and no other enforcer, or
+    warns with --accept-unenforced-network-policy. With --no-probes it is
+    skipped. It adds about a minute to preflight, and the time the
+    listener takes to start (up to --probe-timeout), so preflight can
+    take about twice --probe-timeout before it gives up.
 INFO rows say what pod mode leaves out and what is not there yet.
 
 Usage: aerolvm k8s install --managed --kube-context <name>

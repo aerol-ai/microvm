@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -129,6 +132,20 @@ func TestK8sPreflightNetpol(t *testing.T) {
 		{name: "an endpoint with no ready field is ready", mod: func(f *probeFake) {
 			f.kube["get endpointslices -n "+pfNetpolNS+" -l kubernetes.io/service-name="+k8sNetpolTarget+" -o json"] = `{"items":[{"endpoints":[{"addresses":["10.42.1.9"],"conditions":{}}]}]}`
 		}, result: k8sPass, has: []string{"(its traffic was dropped)"}},
+		// The shut pod got through 3 times, then was refused twice: the
+		// listener had ended. Its refusal proves nothing.
+		{name: "the listener ended mid-run", mod: func(f *probeFake) {
+			f.kube[pfNetpolLog(k8sNetpolShut)] = pfDial(pfNetpolTarget, "fail", "tcp", pfNetpolRefused, "")
+			f.listenerAfter = &pfProbePod{phase: "Failed"}
+		}, result: k8sSkip, has: []string{"not proven: the probe's listener was not up for the whole run (it is Failed), so the pod under a deny-all policy being held back proves nothing"}},
+		{name: "the listener restarted mid-run", mod: func(f *probeFake) { f.listenerAfter = &pfProbePod{phase: "Running", restarts: 1} },
+			result: k8sSkip, has: []string{"(its container restarted (restart count 1))"}},
+		{name: "the listener is no longer Ready", mod: func(f *probeFake) { f.listenerAfter = &pfProbePod{phase: "Running", notReady: true} },
+			result: k8sSkip, has: []string{"(it is no longer Ready)"}},
+		{name: "the listener ended, but the shut pod got through: still a failure", mod: func(f *probeFake) {
+			f.kube[pfNetpolLog(k8sNetpolShut)] = pfDial(pfNetpolTarget, "fail", "tls", pfNetpolNoTLS, "")
+			f.listenerAfter = &pfProbePod{phase: "Failed"}
+		}, result: k8sFail, has: []string{"still reached the probe's listener"}},
 		{name: "a dialer pod is refused", mod: func(f *probeFake) {
 			f.refuse["Pod/"+k8sNetpolShut] = "admission webhook denied the request"
 		}, result: k8sSkip, has: []string{"the cluster refused its pod netpol-shut: admission webhook denied the request"}},
@@ -232,7 +249,9 @@ func TestK8sPreflightNetpolObjects(t *testing.T) {
 	lc := k8sTemplateContainer(listener, "containers", "listen")
 	if k8sDigStr(listener, "metadata", "namespace") != pfNetpolNS || k8sDigStr(listener, "metadata", "labels", k8sNetpolLabel) != "target" ||
 		!strings.Contains(strings.Join(k8sStrings(lc["command"]), " "), "LocalPort => 40123") || k8sDig(lc, "securityContext", "runAsNonRoot") != true ||
-		k8sDig(lc, "readinessProbe", "tcpSocket", "port") != float64(pfNetpolPort) {
+		k8sDig(lc, "readinessProbe", "tcpSocket", "port") != float64(pfNetpolPort) ||
+		// It outlives the wait for it and the dialers' run: 2×1m+60s+30s.
+		k8sDig(listener, "spec", "activeDeadlineSeconds") != float64(210) || !strings.Contains(strings.Join(k8sStrings(lc["command"]), " "), "alarm 210;") {
 		t.Errorf("listener %v", listener)
 	}
 
@@ -272,8 +291,9 @@ func TestK8sPreflightNetpolObjects(t *testing.T) {
 	}
 }
 
-// Each dialer retries: the shut pod until a try is held back at TCP, the
-// open one until a try gets through, every 5 seconds, 12 times at most.
+// Each dialer retries: the shut pod until two tries in a row are held
+// back at TCP, the open one until a try gets through, every 5 seconds, 12
+// times at most.
 func TestK8sNetpolDialScript(t *testing.T) {
 	shut, open := k8sNetpolDialScript("10.0.0.1:40000", true), k8sNetpolDialScript("10.0.0.1:40000", false)
 	for _, s := range []string{shut, open} {
@@ -282,7 +302,7 @@ func TestK8sNetpolDialScript(t *testing.T) {
 			t.Errorf("script %s", s)
 		}
 	}
-	if !strings.Contains(shut, `case "$out" in *'"tcp"'*) break ;; esac`) {
+	if !strings.Contains(shut, `case "$out" in *'"tcp"'*) h=$((h+1)); [ "$h" -ge 2 ] && break ;; *) h=0 ;; esac`) {
 		t.Errorf("shut %s", shut)
 	}
 	if !strings.Contains(open, `case "$out" in *'"tcp"'*|*'"dns"'*) ;; *) break ;; esac`) {
@@ -327,10 +347,10 @@ func TestK8sPreflightNetpolRemove(t *testing.T) {
 // The row's own cases that the probe fake does not reach.
 func TestK8sNetpolCheck(t *testing.T) {
 	ok := &k8sNetpolDial{outcome: k8sNetpolConnected}
-	if c := k8sNetpolCheck(pfNetpolTarget, "", nil, ok, false); c.Result != k8sSkip || !strings.Contains(c.Detail, "its dialer pods did not run") {
+	if c := k8sNetpolCheck(k8sNetpolRun{target: pfNetpolTarget}, nil, ok, false); c.Result != k8sSkip || !strings.Contains(c.Detail, "its dialer pods did not run") {
 		t.Errorf("%+v", c)
 	}
-	if c := k8sNetpolCheck(pfNetpolTarget, "", ok, nil, false); c.Result != k8sSkip {
+	if c := k8sNetpolCheck(k8sNetpolRun{target: pfNetpolTarget}, ok, nil, false); c.Result != k8sSkip {
 		t.Errorf("%+v", c)
 	}
 }
@@ -448,5 +468,78 @@ func TestK8sNetpolWaitTarget(t *testing.T) {
 	o := k8sPreflightOptions{probeNS: pfProbeNS, probeTimeout: time.Hour}
 	if why := k8sNetpolWaitTarget(ctx, f.env(), o, pfNetpolNS); why != "stopped before its target pod took connections: context canceled" {
 		t.Errorf("stopped: %q", why)
+	}
+}
+
+// The dial loops themselves, run by sh with a sandboxd that answers from a
+// list and a sleep that does not wait: how many tries each makes, and the
+// report it ends on. One held-back try does not stop the shut pod: a
+// listener or a Service not quite up yet refuses one too.
+func TestK8sNetpolDialLoops(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	const (
+		through = `{"checks":[{"stage":"tls"}]}`
+		held    = `{"checks":[{"stage":"tcp"}]}`
+		noDNS   = `{"checks":[{"stage":"dns"}]}`
+		ok      = `{"ok":true,"checks":[]}`
+	)
+	eleven := slices.Repeat([]string{through}, 11)
+	for _, tc := range []struct {
+		name  string
+		shut  bool
+		seq   []string
+		tries int
+		last  string
+	}{
+		{"shut: through 3 times, then held back twice", true, []string{through, through, through, held, held}, 5, held},
+		{"shut: a held-back try, then through, starts the count again", true, []string{held, through, held, held}, 4, held},
+		{"shut: through on every try", true, []string{through}, 12, through},
+		{"shut: held back on its last try only", true, append(eleven, held), 12, held},
+		{"open: through on its third try", false, []string{held, noDNS, through}, 3, through},
+		{"open: through at once", false, []string{ok}, 1, ok},
+		{"open: never through", false, []string{held}, 12, held},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			seq, count := filepath.Join(dir, "seq"), filepath.Join(dir, "count")
+			fake := fmt.Sprintf("#!/bin/sh\nn=$(cat %q 2>/dev/null || echo 0); n=$((n+1)); echo \"$n\" > %q\nline=$(sed -n \"${n}p\" %q); [ -n \"$line\" ] || line=$(tail -n 1 %q)\nprintf '%%s\\n' \"$line\"\n", count, count, seq, seq)
+			for name, body := range map[string]string{"sandboxd": fake, "sleep": "#!/bin/sh\nexit 0\n", "seq": strings.Join(tc.seq, "\n") + "\n"} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command("sh", "-c", k8sNetpolDialScript("10.0.0.1:40000", tc.shut))
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			n, _ := os.ReadFile(count)
+			if got := strings.TrimSpace(string(n)); got != fmt.Sprint(tc.tries) || strings.TrimSpace(string(out)) != tc.last {
+				t.Errorf("%s tries, last %s; want %d, %s", got, out, tc.tries, tc.last)
+			}
+		})
+	}
+}
+
+// The listener read after the run: gone, not Running, or not readable.
+func TestK8sNetpolListenerGone(t *testing.T) {
+	f := newProbeFake()
+	if got := k8sNetpolListenerGone(context.Background(), f.env(), pfNetpolNS); got != "it is gone" {
+		t.Errorf("not made: %q", got)
+	}
+	f.created["Pod/"+k8sNetpolTarget] = map[string]any{}
+	if got := k8sNetpolListenerGone(context.Background(), f.env(), pfNetpolNS); got != "" {
+		t.Errorf("up: %q", got)
+	}
+	f.listener = pfProbePod{phase: "Pending"}
+	if got := k8sNetpolListenerGone(context.Background(), f.env(), pfNetpolNS); got != "it is Pending" {
+		t.Errorf("pending: %q", got)
+	}
+	f.kube["get pods -n "+pfNetpolNS+" -o json"] = "!forbidden"
+	if got := k8sNetpolListenerGone(context.Background(), f.env(), pfNetpolNS); got != "cannot read it after the run: forbidden" {
+		t.Errorf("unreadable: %q", got)
 	}
 }

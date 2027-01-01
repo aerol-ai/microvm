@@ -196,6 +196,7 @@ type k8sProbeContainerStatus struct {
 			ExitCode int `json:"exitCode"`
 		} `json:"terminated"`
 	} `json:"state"`
+	RestartCount int `json:"restartCount"`
 }
 
 // k8sURLHostPort is an https URL's host:port, "" for any other value.
@@ -583,8 +584,11 @@ func k8sPreflightProbes(ctx context.Context, env k8sEnv, o k8sPreflightOptions, 
 	for _, c := range cells {
 		checks = append(checks, k8sCellCheck(c, api, r.workerEgress))
 	}
+	if shut != nil && (shut.outcome == k8sNetpolDropped || shut.outcome == k8sNetpolRefused) {
+		np.gone = k8sNetpolListenerGone(ctx, env, np.ns)
+	}
 	if netpol {
-		checks = append(checks, k8sNetpolCheck(np.target, np.why, open, shut, o.acceptUnenforcedNP))
+		checks = append(checks, k8sNetpolCheck(np, open, shut, o.acceptUnenforcedNP))
 	}
 	return checks
 }
@@ -1085,6 +1089,9 @@ type k8sNetpolDial struct{ outcome, detail string }
 type k8sNetpolRun struct {
 	target, why, ns string
 	pods            []k8sProbePod
+	// gone is why the listener was not up for the whole run, read after
+	// it: then a shut pod held back proves nothing.
+	gone string
 }
 
 // k8sNetpolTargetNS is the listener's namespace, beside the probe one.
@@ -1161,19 +1168,9 @@ func k8sNetpolWaitTarget(ctx context.Context, env k8sEnv, o k8sPreflightOptions,
 // ready, else what it is waiting on; why is set when it never will be,
 // or cannot be read.
 func k8sNetpolTargetState(ctx context.Context, env k8sEnv, ns string) (state, why string) {
-	var pods k8sProbePods
-	raw, err := env.kubectl(ctx, "get", "pods", "-n", ns, "-o", "json")
-	if err == nil {
-		err = json.Unmarshal(raw, &pods)
-	}
+	pod, err := k8sNetpolTargetPod(ctx, env, ns)
 	if err != nil {
 		return "", "cannot read its target pod: " + oneLine(err.Error()) + ". Preflight needs list on pods in namespace " + ns
-	}
-	var pod *k8sProbeItem
-	for i := range pods.Items {
-		if pods.Items[i].Metadata.Name == k8sNetpolTarget {
-			pod = &pods.Items[i]
-		}
 	}
 	if pod == nil {
 		return "pod not seen yet", ""
@@ -1195,7 +1192,7 @@ func k8sNetpolTargetState(ctx context.Context, env k8sEnv, ns string) (state, wh
 	if !ready {
 		return "pod " + k8sOr(st.Phase, "Pending") + ", not Ready", ""
 	}
-	raw, err = env.kubectl(ctx, "get", "endpointslices", "-n", ns, "-l", "kubernetes.io/service-name="+k8sNetpolTarget, "-o", "json")
+	raw, err := env.kubectl(ctx, "get", "endpointslices", "-n", ns, "-l", "kubernetes.io/service-name="+k8sNetpolTarget, "-o", "json")
 	var slices struct {
 		Items []struct {
 			Endpoints []struct {
@@ -1220,6 +1217,51 @@ func k8sNetpolTargetState(ctx context.Context, env k8sEnv, ns string) (state, wh
 		}
 	}
 	return "pod Ready, but its Service has no ready endpoint yet", ""
+}
+
+// k8sNetpolTargetPod is the listener pod, nil when it is not there.
+func k8sNetpolTargetPod(ctx context.Context, env k8sEnv, ns string) (*k8sProbeItem, error) {
+	var pods k8sProbePods
+	raw, err := env.kubectl(ctx, "get", "pods", "-n", ns, "-o", "json")
+	if err == nil {
+		err = json.Unmarshal(raw, &pods)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for i := range pods.Items {
+		if pods.Items[i].Metadata.Name == k8sNetpolTarget {
+			return &pods.Items[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// k8sNetpolListenerGone reads the listener after the dialers ended. It is
+// why the listener was not up for their whole run: not Running, not
+// Ready, or restarted. "" when it was. A listener that ended or restarted
+// mid-run refuses the shut pod's tries whatever the policy.
+func k8sNetpolListenerGone(ctx context.Context, env k8sEnv, ns string) string {
+	pod, err := k8sNetpolTargetPod(ctx, env, ns)
+	switch {
+	case err != nil:
+		return "cannot read it after the run: " + oneLine(err.Error())
+	case pod == nil:
+		return "it is gone"
+	case pod.Status.Phase != "Running":
+		return "it is " + k8sOr(pod.Status.Phase, "not running")
+	}
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.RestartCount > 0 {
+			return fmt.Sprintf("its container restarted (restart count %d)", c.RestartCount)
+		}
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == "Ready" && c.Status == "True" {
+			return ""
+		}
+	}
+	return "it is no longer Ready"
 }
 
 // remove deletes the target namespace, on Ctrl-C too.
@@ -1251,15 +1293,20 @@ func k8sNetpolTargetObjects(ns string, port int) map[string]any {
 // port and closes each connection. The aerolvm image has no listener of
 // its own; Debian's perl-base, which every Debian image has, does.
 func k8sNetpolListener(ns, image string, port int, timeout time.Duration) map[string]any {
+	// Its life covers the wait for it (up to timeout), then the dialers'
+	// run (up to timeout more), and their tries: 2×timeout+90s with the
+	// pod's own 30s. A listener that ended mid-run would refuse the shut
+	// pod's next try, whatever the policy.
+	life := 2*timeout + k8sNetpolTries*k8sNetpolEvery*time.Second
 	c := k8sProbeContainer("listen", image)
 	c["command"] = []any{"perl", "-MIO::Socket::INET", "-e",
 		fmt.Sprintf(`alarm %d; my $s = IO::Socket::INET->new(LocalPort => %d, Listen => 16, ReuseAddr => 1) or die "listen: $!"; while (1) { my $c = $s->accept or next; close $c }`,
-			int(timeout/time.Second)+60, port)}
+			int(life/time.Second)+30, port)}
 	c["ports"] = []any{map[string]any{"containerPort": port, "protocol": "TCP"}}
 	// Ready means it listens: the dialers wait for it (k8sNetpolWaitTarget).
 	c["readinessProbe"] = map[string]any{"tcpSocket": map[string]any{"port": port}, "periodSeconds": 1}
 	p := k8sProbePod{name: k8sNetpolTarget, labels: map[string]any{k8sNetpolLabel: "target"}, containers: []map[string]any{c}}
-	return k8sProbePodObject(ns, p, timeout)
+	return k8sProbePodObject(ns, p, life)
 }
 
 // k8sNetpolPolicies are the two dialers' policies: deny-all egress for the
@@ -1281,15 +1328,18 @@ func k8sNetpolPolicies(ns string) map[string]any {
 
 // k8sNetpolDialScript dials target with sandboxd preflight up to
 // k8sNetpolTries times, k8sNetpolEvery seconds apart, and prints the last
-// report: the shut pod stops once a try is held back at TCP, the open pod
-// once a try gets through (a TLS failure is a connection: the listener
-// speaks no TLS). --insecure: the dial only asks who answered.
+// report: the shut pod stops once two tries in a row are held back at
+// TCP, the open pod once a try gets through (a TLS failure is a
+// connection: the listener speaks no TLS). --insecure: the dial only asks
+// who answered.
 func k8sNetpolDialScript(target string, shut bool) string {
-	stop := `*'"tcp"'*) break ;;`
+	// Two in a row: kube-proxy's "no endpoints" reject can outlast the
+	// EndpointSlice's ready address for a moment.
+	stop := `*'"tcp"'*) h=$((h+1)); [ "$h" -ge 2 ] && break ;; *) h=0 ;;`
 	if !shut {
 		stop = `*'"tcp"'*|*'"dns"'*) ;; *) break ;;`
 	}
-	return fmt.Sprintf(`i=0; while :; do sleep %d; i=$((i+1)); out=$(sandboxd preflight --dial %s --insecure -o json); case "$out" in %s esac; [ "$i" -ge %d ] && break; done; printf '%%s\n' "$out"`,
+	return fmt.Sprintf(`i=0; h=0; while :; do sleep %d; i=$((i+1)); out=$(sandboxd preflight --dial %s --insecure -o json); case "$out" in %s esac; [ "$i" -ge %d ] && break; done; printf '%%s\n' "$out"`,
 		k8sNetpolEvery, target, stop, k8sNetpolTries)
 }
 
@@ -1375,8 +1425,9 @@ func k8sNetpolRead(ctx context.Context, env k8sEnv, o k8sPreflightOptions, targe
 // try got through fails it, or warns with accept (--accept-unenforced-network-policy).
 // A shut pod held back passes only when the open pod got through: else
 // nothing is proven, as the listener may not answer at all.
-func k8sNetpolCheck(target, why string, open, shut *k8sNetpolDial, accept bool) k8sCheck {
+func k8sNetpolCheck(np k8sNetpolRun, open, shut *k8sNetpolDial, accept bool) k8sCheck {
 	const name = k8sRuleNetpol
+	target, why := np.target, np.why
 	notProven := func(d string) k8sCheck { return k8sCheck{Name: name, Result: k8sSkip, Detail: "not proven: " + d} }
 	switch {
 	case why != "":
@@ -1393,6 +1444,8 @@ func k8sNetpolCheck(target, why string, open, shut *k8sNetpolDial, accept bool) 
 		return notProven("the pod under a deny-all policy: " + shut.detail)
 	case open.outcome != k8sNetpolConnected:
 		return notProven(fmt.Sprintf("the pod allowed out did not reach the probe's listener at %s either (%s), so it is not known why the pod under a deny-all policy did not", target, open.detail))
+	case np.gone != "":
+		return notProven(fmt.Sprintf("the probe's listener was not up for the whole run (%s), so the pod under a deny-all policy being held back proves nothing", np.gone))
 	}
 	how := "its traffic was dropped"
 	if shut.outcome == k8sNetpolRefused {

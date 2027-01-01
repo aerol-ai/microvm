@@ -153,6 +153,10 @@ type pfProbePod struct {
 	exit        map[string]int
 	wait        map[string]string
 	unscheduled string
+	// For the NetworkPolicy probe's listener: its restart count, and Ready
+	// taken away.
+	restarts int
+	notReady bool
 }
 
 type probeFake struct {
@@ -169,8 +173,10 @@ type probeFake struct {
 	// The NetworkPolicy probe's listener, once made: its pod (Running and
 	// Ready when unset), and the EndpointSlice read that first has a
 	// ready address (sliceReadyAt; 0 never). slices counts the reads.
-	listener             pfProbePod
-	listenerUnready      bool
+	listener        pfProbePod
+	listenerUnready bool
+	// listenerAfter, when set, is the listener once the dialers are made.
+	listenerAfter        *pfProbePod
 	sliceReadyAt, slices int
 	// onCreate runs on each kubectl create, with the object's Kind/name.
 	onCreate func(key string)
@@ -192,14 +198,20 @@ func (f *probeFake) target(ctx context.Context, args ...string) ([]byte, bool, e
 			return []byte(`{"items":[]}`), true, nil
 		}
 		p := f.listener
+		if f.listenerAfter != nil && f.created["Pod/"+k8sNetpolShut] != nil {
+			p = *f.listenerAfter
+		}
 		var cs, conds []any
 		for c, reason := range p.wait {
 			cs = append(cs, map[string]any{"name": c, "state": map[string]any{"waiting": map[string]any{"reason": reason, "message": reason + " for the image"}}})
 		}
+		if p.restarts > 0 {
+			cs = append(cs, map[string]any{"name": "listen", "restartCount": p.restarts, "state": map[string]any{}})
+		}
 		if p.unscheduled != "" {
 			conds = append(conds, map[string]any{"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": p.unscheduled})
 		}
-		if !f.listenerUnready && p.unscheduled == "" {
+		if !f.listenerUnready && !p.notReady && p.unscheduled == "" {
 			conds = append(conds, map[string]any{"type": "Ready", "status": "True"})
 		}
 		raw, err := json.Marshal(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": k8sNetpolTarget},
