@@ -2,10 +2,13 @@ package cluster
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/memberlist"
 
@@ -221,5 +224,39 @@ func TestJoinProxyMixedVersions(t *testing.T) {
 	m := memberFromMemberlistNode(&memberlist.Node{Name: "s1", Meta: oldRecord, State: memberlist.StateAlive})
 	if m.JoinProxy != "" || m.RaftAddr != "10.0.0.1:7000" {
 		t.Fatalf("an older record reads as %+v", m)
+	}
+}
+
+// Record changes and sends at once ("ck", "jp", "rs" and "cl" each send
+// from a goroutine of their own) run one at a time: memberlist does not
+// guard two UpdateNode calls at once (-race caught the two a server sends
+// at start when its join listener does not start), and two record
+// rebuilds at once could store the older one last, losing "jp" (this
+// test caught it under load).
+func TestRecordSendsRunOneAtATime(t *testing.T) {
+	g, err := setupGossip(gossipSetupConfig{NodeID: "s1", BindAddr: "127.0.0.1:0", APIURL: "http://s1:21212", Role: config.NodeRoleServer}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = g.Close() })
+	var wg sync.WaitGroup
+	for i := range 24 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			switch i % 3 {
+			case 0:
+				_ = g.announce(time.Second)
+			case 1:
+				_ = g.setCellLinked(i%2 == 0)
+			default:
+				g.setJoinProxy(fmt.Sprintf("r:%016x", i))
+				_ = g.announce(time.Second)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := g.selfMember().JoinProxy; !strings.HasPrefix(got, "r:") {
+		t.Fatalf("JoinProxy = %q after the sends", got)
 	}
 }

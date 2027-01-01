@@ -70,6 +70,12 @@ type gossipDelegate struct {
 	// joinProxy is gossiped as "jp" on a server whose join listener runs
 	// behind trusted proxies (setJoinProxy); "" everywhere else.
 	joinProxy string
+	// refreshMu lets one refreshMeta run at a time. It reads the fields,
+	// builds the record and stores it: two at once could store the one
+	// that read the older fields last, and the newer field ("ck", "jp",
+	// "rs", "cl") would stay out of the record, since nothing rebuilds it
+	// on a timer (#2801).
+	refreshMu sync.Mutex
 	// logger, when set, warns when the record outgrows memberlist's limit;
 	// warnedCut is the dropped-field list it last warned about.
 	logger    *slog.Logger
@@ -106,6 +112,8 @@ func (d *gossipDelegate) setPATScope(scope string) {
 // refreshMeta rebuilds the encoded metadata blob. memberlist's NodeMeta()
 // must return a stable byte slice, so we double-buffer.
 func (d *gossipDelegate) refreshMeta() {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
 	d.mu.RLock()
 	patScope := d.patScope
 	restarting := d.restarting
@@ -199,6 +207,10 @@ type gossipNode struct {
 	// rejoinInFlight keeps a slow rejoin (serial dials, TCP timeouts to a
 	// vanished host) off the refresh loop and stops attempts from stacking.
 	rejoinInFlight atomic.Bool
+	// updateMu lets one memberlist UpdateNode run at a time (updateNode):
+	// memberlist does not guard two at once, and "ck", "jp", "rs" and "cl"
+	// each send one from a goroutine of their own (#2801).
+	updateMu sync.Mutex
 	// linkMembers is gossipSetupConfig.LinkMembers.
 	linkMembers func() []Member
 	// refreshDone closes once the refresh loop has returned. Cancelling
@@ -1238,9 +1250,19 @@ func (g *gossipNode) announceRestart(timeout time.Duration) error {
 		return nil
 	}
 	g.delegate.refreshMeta()
-	if g.ml == nil {
+	return g.updateNode(timeout)
+}
+
+// updateNode sends this node's record to its peers, waiting at most
+// timeout, one send at a time: two UpdateNode calls at once race inside
+// memberlist. A send that waits for another still reads the record when
+// it runs, so it carries the newest one.
+func (g *gossipNode) updateNode(timeout time.Duration) error {
+	if g == nil || g.ml == nil {
 		return nil
 	}
+	g.updateMu.Lock()
+	defer g.updateMu.Unlock()
 	return g.ml.UpdateNode(timeout)
 }
 
@@ -1264,10 +1286,7 @@ func (g *gossipNode) setCellLinked(linked bool) error {
 		return nil
 	}
 	g.delegate.refreshMeta()
-	if g.ml == nil {
-		return nil
-	}
-	return g.ml.UpdateNode(cellLinkedAnnounceTimeout)
+	return g.updateNode(cellLinkedAnnounceTimeout)
 }
 
 // linkedPeers counts the live members other than self that gossip "cl":
