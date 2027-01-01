@@ -269,6 +269,28 @@ networkPolicy:
 
 Put private addresses the worker pod itself needs in the same list: a private registry for sandbox images, a VPC endpoint for object storage or KMS, or the NodeLocal DNSCache address (often `169.254.20.10`).
 
+## Reach a key store in this cluster
+
+A key store such as OpenBao or Vault may run as pods in the same Kubernetes cluster. Don't add its pod address to `extraEgressCIDRs`. Some network plugins never match an address rule to a pod they manage: Cilium, in its default mode, ignores a `/32` for a pod. The worker then can't reach the key store at all.
+
+Open the key store's pods by their labels instead, with `networkPolicy.extraEgressPeers`. Each entry is one rule: the pods (`to`) and the ports they listen on (`ports`). Every network plugin that enforces NetworkPolicy honours a rule like this, Cilium and Calico included.
+
+```yaml title="values.yaml"
+networkPolicy:
+  extraEgressPeers:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openbao
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openbao
+      ports:
+        - { protocol: TCP, port: 8200 }
+```
+
+This opens port 8200 of the OpenBao pods, and nothing else in the cluster. The chart refuses a rule that would open every pod, a rule with no ports, and an `ipBlock` (that goes in `extraEgressCIDRs`). Pod mode has no worker egress policy, so it refuses this setting too.
+
 ## Next steps
 
 - [Security](/kubernetes/security/): every right each pod has, and `aerolvm k8s verify`.

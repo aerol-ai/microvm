@@ -650,6 +650,21 @@ networkPolicy:
   #    sandbox images, VPC endpoints for object storage or KMS, or the
   #    NodeLocal DNSCache address (often 169.254.20.10/32).
   extraEgressCIDRs: []
+  # Pods the worker pod may reach on purpose, by label, on the ports given:
+  # a key store such as OpenBao or Vault that runs in this Kubernetes
+  # cluster. Use this, not extraEgressCIDRs, for a pod: some network
+  # plugins never match a CIDR rule to a pod they manage (Cilium by
+  # default), so a /32 of the pod's address does not open the way. Each
+  # entry is one egress rule: `to`, one or more peers, each a
+  # namespaceSelector and/or a podSelector, and `ports`, the ports to open.
+  # The chart refuses a peer that selects every pod, an ipBlock (that goes
+  # in extraEgressCIDRs) and an entry with no ports. Not in pod mode.
+  #   - to:
+  #       - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: openbao } }
+  #         podSelector: { matchLabels: { app.kubernetes.io/name: openbao } }
+  #     ports:
+  #       - { protocol: TCP, port: 8200 }
+  extraEgressPeers: []
   # Cluster mode only: who else may reach a worker pod, as NetworkPolicy
   # peers. The gateways, servers, other workers and (with monitoring on)
   # Prometheus are already allowed; nothing else needs to. Workers only:

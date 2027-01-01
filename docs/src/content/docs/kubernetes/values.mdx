@@ -132,7 +132,8 @@ Know this about warm sandboxes:
 |---|---|---|
 | `networkPolicy.enabled` | Put NetworkPolicies around the worker pods (and, in cluster mode, every AerolVM pod). See [Keep sandboxes off your network](/kubernetes/networking/#keep-sandboxes-off-your-network). | `true` |
 | `networkPolicy.dns` | Where your cluster DNS runs: `namespace` and `podLabels`. | `kube-system`, `k8s-app: kube-dns` |
-| `networkPolicy.extraEgressCIDRs` | Private ranges the worker pod may reach: a range you [open on purpose](/kubernetes/networking/#open-one-internal-range-on-purpose), or a registry or VPC endpoint the pod needs. Not in pod mode: open a range to a sandbox with its own egress rules. | none |
+| `networkPolicy.extraEgressCIDRs` | Private ranges the worker pod may reach: a range you [open on purpose](/kubernetes/networking/#open-one-internal-range-on-purpose), or a registry or VPC endpoint the pod needs. Not in pod mode: open a range to a sandbox with its own egress rules. For a pod in this cluster, use `extraEgressPeers`. | none |
+| `networkPolicy.extraEgressPeers` | Pods the worker pod may reach, by their labels, on the ports you name: a [key store in this cluster](/kubernetes/networking/#reach-a-key-store-in-this-cluster), such as OpenBao or Vault. Each entry: `to` (peers, each a `namespaceSelector` and/or a `podSelector`) and `ports`. A peer that selects every pod, an `ipBlock` and an entry with no ports are refused. Not in pod mode. | none |
 | `networkPolicy.extraIngressFrom` | Cluster mode: who else may reach a worker pod, as NetworkPolicy peers. Gateways, servers, other workers and Prometheus are already allowed. | none |
 
 ## HTTPS edge
