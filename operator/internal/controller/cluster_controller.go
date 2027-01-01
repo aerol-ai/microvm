@@ -717,7 +717,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.Info("keeping the backup schedule failed; retrying", "err", err.Error())
 	}
 	r.updateStatus(ctx, &c, nodes)
-	return ctrl.Result{RequeueAfter: r.resync()}, r.Status().Update(ctx, &c)
+	return r.writeStatusCheckingJoin(ctx, &c, ctrl.Result{RequeueAfter: r.resync()})
 }
 
 // DefaultClusterResync is a steady cell's wait for its next pass. The pass

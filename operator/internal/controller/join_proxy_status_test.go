@@ -648,11 +648,17 @@ func TestJoinProxyOwnServers(t *testing.T) {
 	for i := range g.api.members {
 		g.api.members[i].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", "optional")
 	}
+	// Times left from when it was control-only go (a28cba2, #2811).
+	at := metav1.Now()
+	g.c.Status.JoinProxyHeaderRequiredAt, g.c.Status.JoinProxyHeaderOnAt = &at, &at
 	if err := g.sync(t); err != nil {
 		t.Fatal(err)
 	}
 	if s := g.c.Status.JoinProxy; s == nil || s.ProxyHeader != "optional" {
 		t.Fatalf("status = %+v", s)
+	}
+	if g.c.Status.JoinProxyHeaderRequiredAt != nil || g.c.Status.JoinProxyHeaderOnAt != nil {
+		t.Fatalf("times kept on a cell of its own: required since %v, on at %v", g.c.Status.JoinProxyHeaderRequiredAt, g.c.Status.JoinProxyHeaderOnAt)
 	}
 	if p := g.r.syncJoinProxy(context.Background(), g.c, liveServers(nodesOf(t, g)), g.api.members, true); p != (joinProxyPass{}) || g.c.Status.JoinProxyTarget != nil {
 		t.Fatalf("pass %+v, target %+v on a cell with no link routers", p, g.c.Status.JoinProxyTarget)
@@ -1103,5 +1109,74 @@ func TestJoinProxyKeptLabelKeepsItsValue(t *testing.T) {
 	w.pass(t)
 	if l, _ := w.label(t); l != "required" {
 		t.Fatalf("a server runs required, a server unlisted: label %q", l)
+	}
+}
+
+// A CRD from between #2801 and this field keeps joinProxyTarget but drops
+// joinProxyHeaderRequiredAt: the pass's last write reads it back, says so
+// (JoinProxyTargetStored False, FieldDropped, naming the field, one
+// Warning) and retries each minute, where the clock would otherwise start
+// again at every pass with no word why. A write with no time sent checks
+// nothing, and the condition goes once the field is kept.
+func TestRequiredAtDroppedByAnOldCRD(t *testing.T) {
+	ctx := context.Background()
+	c := startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}))
+	c.Status.JoinProxyTarget = &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}
+	base := newFakeClient(t, c)
+	dropping := true
+	cl := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if ac, ok := obj.(*v1.AerolCluster); ok && dropping {
+				ac.Status.JoinProxyHeaderRequiredAt = nil
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	rec := record.NewFakeRecorder(10)
+	r := &ClusterReconciler{Client: cl, Scheme: base.Scheme(), Recorder: rec, Now: time.Now}
+	var cur v1.AerolCluster
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &cur); err != nil {
+		t.Fatal(err)
+	}
+	pass := ctrl.Result{RequeueAfter: 30 * time.Second}
+	for range 3 {
+		at := metav1.Now()
+		cur.Status.JoinProxyHeaderRequiredAt = &at
+		if res, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil || res.RequeueAfter != time.Minute {
+			t.Fatalf("a dropped time: %+v, %v, want a retry each minute", res, err)
+		}
+	}
+	cond := meta.FindStatusCondition(cur.Status.Conditions, CondJoinProxyTargetStored)
+	if cond == nil || cond.Reason != "FieldDropped" || !strings.Contains(cond.Message, "joinProxyHeaderRequiredAt") {
+		t.Fatalf("condition %+v", cond)
+	}
+	var warnings int
+	for len(rec.Events) > 0 {
+		if strings.Contains(<-rec.Events, "JoinProxyTargetDropped") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("%d warnings over three passes, want one", warnings)
+	}
+	// The field kept: the condition goes, and the pass keeps its wait.
+	dropping = false
+	at := metav1.Now()
+	cur.Status.JoinProxyHeaderRequiredAt = &at
+	if res, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil || res != pass {
+		t.Fatalf("the field kept: %+v, %v", res, err)
+	}
+	var got v1.AerolCluster
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.JoinProxyHeaderRequiredAt == nil || meta.FindStatusCondition(got.Status.Conditions, CondJoinProxyTargetStored) != nil {
+		t.Fatalf("stored time %v, conditions %+v", got.Status.JoinProxyHeaderRequiredAt, got.Status.Conditions)
+	}
+	// No time sent: nothing to read back.
+	dropping = true
+	cur.Status.JoinProxyHeaderRequiredAt = nil
+	if res, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil || res != pass {
+		t.Fatalf("no time: %+v, %v", res, err)
 	}
 }

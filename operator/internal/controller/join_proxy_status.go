@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
@@ -420,7 +421,7 @@ func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluste
 	if !controlOnly(c) {
 		// No link routers: the chart's pod template carries the settings,
 		// and a server takes them when its pod is made again.
-		c.Status.JoinProxyHeaderOffAt, c.Status.JoinProxyHeaderOnAt, c.Status.JoinProxyTarget = nil, nil, nil
+		c.Status.JoinProxyHeaderOffAt, c.Status.JoinProxyHeaderOnAt, c.Status.JoinProxyHeaderRequiredAt, c.Status.JoinProxyTarget = nil, nil, nil, nil
 		return joinProxyPass{}
 	}
 	var svc corev1.Service
@@ -543,14 +544,44 @@ func joinProxyLabelWords(v string) string {
 	return "every server takes the join PROXY header: the link routers send it (" + LabelJoinProxyHeader + "=" + v + " on the link Service)"
 }
 
-// CondJoinProxyTargetStored says the API server dropped
-// status.joinProxyTarget when the operator wrote it (reason FieldDropped):
-// the AerolCluster CRD is older than the operator. Every server pod waits
-// for the target, so none is made until the CRD is brought up. Absent
+// CondJoinProxyTargetStored says the API server dropped a join status
+// field when the operator wrote it (reason FieldDropped): the AerolCluster
+// CRD is older than the operator. status.joinProxyTarget dropped: every
+// server pod waits for it, so none is made. status.joinProxyHeaderRequiredAt
+// dropped: the grace toward required starts again at every pass, so the
+// servers never go required. The message names the field. Absent
 // otherwise.
 const CondJoinProxyTargetStored = "JoinProxyTargetStored"
 
 const joinProxyTargetDroppedWords = "the API server dropped status.joinProxyTarget when the operator wrote it: the AerolCluster CRD is older than this operator. No server pod is made without it. Apply the CRDs in charts/aerolvm/crds/ (or let the chart's CRD upgrade hook run, cluster.operator.upgradeCRDs)"
+
+const joinProxyRequiredAtDroppedWords = "the API server dropped status.joinProxyHeaderRequiredAt when the operator wrote it: the AerolCluster CRD is older than this operator. The grace toward proxyHeader required starts again at every pass, so the servers never go required. Apply the CRDs in charts/aerolvm/crds/ (or let the chart's CRD upgrade hook run, cluster.operator.upgradeCRDs)"
+
+// writeStatusCheckingJoin is the pass's last status write, read back for
+// status.joinProxyHeaderRequiredAt. A CRD from before the field (one that
+// keeps joinProxyTarget) drops it, and the clock toward required then
+// starts again at every pass: the target never goes required and
+// CellLimitsInSync's "until" keeps moving, with no word why. So a time
+// written and not read back says so (CondJoinProxyTargetStored False,
+// FieldDropped, one Warning) and the pass retries each minute. The
+// condition goes at the next write that keeps the field; a cell that got
+// here has its target (seedJoinTarget's own check held the pass before).
+func (r *ClusterReconciler) writeStatusCheckingJoin(ctx context.Context, c *v1.AerolCluster, res ctrl.Result) (ctrl.Result, error) {
+	sent := c.Status.JoinProxyHeaderRequiredAt != nil
+	had := meta.FindStatusCondition(c.Status.Conditions, CondJoinProxyTargetStored)
+	meta.RemoveStatusCondition(&c.Status.Conditions, CondJoinProxyTargetStored)
+	if err := r.Status().Update(ctx, c); err != nil {
+		return res, err
+	}
+	if !sent || c.Status.JoinProxyHeaderRequiredAt != nil {
+		return res, nil
+	}
+	if had == nil || had.Message != joinProxyRequiredAtDroppedWords {
+		r.event(c, corev1.EventTypeWarning, "JoinProxyTargetDropped", joinProxyRequiredAtDroppedWords)
+	}
+	r.setCondition(c, CondJoinProxyTargetStored, metav1.ConditionFalse, "FieldDropped", joinProxyRequiredAtDroppedWords)
+	return ctrl.Result{RequeueAfter: time.Minute}, r.Status().Update(ctx, c)
+}
 
 // joinTargetPending reports whether a server pod of c must wait for
 // status.joinProxyTarget: the spec asks for trusted proxies and no target
