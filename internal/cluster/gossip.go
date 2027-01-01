@@ -111,6 +111,11 @@ func (d *gossipDelegate) setPATScope(scope string) {
 
 // refreshMeta rebuilds the encoded metadata blob. memberlist's NodeMeta()
 // must return a stable byte slice, so we double-buffer.
+// refreshMetaBuilt, when set (tests only), runs in refreshMeta between
+// building the record and storing it, so a test can hold one rebuild
+// there while another runs (TestRefreshMetaStoresTheNewest).
+var refreshMetaBuilt atomic.Pointer[func(*gossipDelegate)]
+
 func (d *gossipDelegate) refreshMeta() {
 	d.refreshMu.Lock()
 	defer d.refreshMu.Unlock()
@@ -139,6 +144,9 @@ func (d *gossipDelegate) refreshMeta() {
 	// it is no warning, and setting it at start does not warn twice about
 	// a cut that was already logged.
 	cut := strings.Join(slices.DeleteFunc(slices.Clone(dropped), func(k string) bool { return k == "ck" }), ",")
+	if hook := refreshMetaBuilt.Load(); hook != nil {
+		(*hook)(d)
+	}
 	d.mu.Lock()
 	d.selfMeta = meta
 	d.encoded = enc

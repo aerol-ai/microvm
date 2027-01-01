@@ -183,7 +183,7 @@ The steps on the way (`optional` before `required`, the wider ranges before the 
 
 If a cell's name and namespace are so long that a server's gossip record cannot keep its token, the `JoinProxyHeaderTaken` condition says `NamesTooLong`, and the label never comes on. Use a shorter name.
 
-Before you roll the servers back to a release older than this one, take the settings off first (the way back above). An older release reads no header at all.
+Before you roll back to a release older than this one, the servers or the operator (a `helm rollback` too), take the settings off first (the way back above). Then wait until no server runs join settings: `status.joinProxy` and `status.joinProxyTarget` are empty and `CellLimitsInSync` is `True`. An older sandboxd reads no header at all. An older operator does not keep the label or the steps: it takes the label off, and a server it makes runs no join settings, so under `required` the routers' joins are refused.
 
 #### On Kubernetes, a cell with its own servers
 

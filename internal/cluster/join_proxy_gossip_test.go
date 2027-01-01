@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -259,5 +260,50 @@ func TestRecordSendsRunOneAtATime(t *testing.T) {
 	wg.Wait()
 	if got := g.selfMember().JoinProxy; !strings.HasPrefix(got, "r:") {
 		t.Fatalf("JoinProxy = %q after the sends", got)
+	}
+}
+
+// A rebuild of the record that read the fields before a change never
+// stores after the rebuild that read them after it: refreshMu runs one at
+// a time. The first rebuild is held between building and storing (with
+// "jp" still empty) while "jp" is set and a second rebuild starts. Without
+// refreshMu the second stores first and the held one overwrites it, so the
+// record lacks "jp" for good (nothing rebuilds it on a timer). The test
+// can only pass wrongly, never fail wrongly: if the second rebuild is slow
+// to start, the held one stores first.
+func TestRefreshMetaStoresTheNewest(t *testing.T) {
+	d := newGossipDelegate("s1", "", "http://s1", "", "10.0.0.1:7000", "https://s1:7002", config.NodeRoleServer, "", nil)
+	built, release := make(chan struct{}), make(chan struct{})
+	// The first rebuild of d is held; any other passes straight through
+	// (a sync.Once would hold the second until the first returns, and so
+	// order them itself).
+	var first atomic.Bool
+	hook := func(of *gossipDelegate) {
+		if of != d || !first.CompareAndSwap(false, true) {
+			return
+		}
+		close(built)
+		<-release
+	}
+	refreshMetaBuilt.Store(&hook)
+	t.Cleanup(func() { refreshMetaBuilt.Store(nil) })
+
+	held := make(chan struct{})
+	go func() { defer close(held); d.refreshMeta() }()
+	<-built
+	d.mu.Lock()
+	d.joinProxy = "r:ef0c6a94f7e3c89b"
+	d.mu.Unlock()
+	second := make(chan struct{})
+	go func() { defer close(second); d.refreshMeta() }()
+	select {
+	case <-second: // no refreshMu: it stored while the first was held
+	case <-time.After(200 * time.Millisecond): // refreshMu: it waits
+	}
+	close(release)
+	<-held
+	<-second
+	if got := (&gossipNode{delegate: d}).selfMember().JoinProxy; got != "r:ef0c6a94f7e3c89b" {
+		t.Fatalf("the record holds jp %q: an older rebuild stored last", got)
 	}
 }

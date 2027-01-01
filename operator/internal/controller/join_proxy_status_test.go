@@ -782,7 +782,9 @@ func TestJoinProxyTargetHelpers(t *testing.T) {
 // gets it (Fable's P2).
 func TestServerWaitsForTheJoinTarget(t *testing.T) {
 	ctx := context.Background()
-	c := pinControlOnly(startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})))
+	// The cluster's own CA: an external one makes the pod wait for its
+	// certificate first.
+	c := startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}))
 	srv := node("prod-server-1", v1.RoleServer, "", "z-b")
 	g := newNodeRig(t, c, srv, machine("m1"))
 	g.reconcile(srv.Name)
