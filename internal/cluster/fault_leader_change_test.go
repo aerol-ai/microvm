@@ -215,8 +215,18 @@ func runLeaderChangeReserves(t *testing.T, name string, change func(fc *faultClu
 	case <-time.After(leaderChangeDeadline):
 		t.Fatalf("only %d reserves granted before the deadline; the leader change never ran", granted.Load())
 	}
+	startTerm := old.cluster().raft.raft.CurrentTerm()
 	after := change(fc, old, target)
 	changeDone := time.Now()
+	// The change is checked here, right after it: a leader in a later term
+	// than the old leader's. Checked only after the reserves (up to
+	// leaderChangeDeadline later), a starved new leader could have missed
+	// heartbeats and the old one won the next election by then: a transfer
+	// hands leadership over, it does not pin it (#2809).
+	changeLeader, changeTerm := fc.leaderPast(startTerm)
+	if changeLeader == old {
+		t.Fatalf("%s still leads right after the change (term %d, was %d)", old.id, changeTerm, startTerm)
+	}
 	wg.Wait()
 	if after != nil {
 		after()
@@ -224,8 +234,11 @@ func runLeaderChangeReserves(t *testing.T, name string, change func(fc *faultClu
 	elapsed := time.Since(runStart)
 
 	newLeader := fc.leader()
-	if newLeader == old {
-		t.Fatalf("leader is still %s after the change", old.id)
+	if newLeader != changeLeader {
+		// Another election since the change, the old leader included: the
+		// checks below read whoever leads now.
+		t.Logf("leadership moved again after the change: %s in term %d, then %s in term %d",
+			changeLeader.id, changeTerm, newLeader.id, newLeader.cluster().raft.raft.CurrentTerm())
 	}
 	nl := newLeader.cluster()
 

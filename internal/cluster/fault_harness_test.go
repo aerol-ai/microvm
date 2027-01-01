@@ -315,6 +315,48 @@ func staticCapacity(cpu int) capacity.Snapshot {
 	}
 }
 
+// leaderPast waits until one server leads in a term after term and every
+// other server whose Raft still runs names it, and returns it with its
+// term. A server whose Raft was shut down but whose process is still up
+// (the kill in the leader-change test) is left out, where leader() would
+// wait for it.
+func (fc *faultCluster) leaderPast(term uint64) (*faultServer, uint64) {
+	fc.t.Helper()
+	deadline := time.Now().Add(faultWait)
+	for time.Now().Before(deadline) {
+		var running []*faultServer
+		var leader *faultServer
+		leaders := 0
+		for _, s := range fc.up() {
+			c := s.cluster()
+			if c == nil || c.raft.raft.State() == raft.Shutdown {
+				continue
+			}
+			running = append(running, s)
+			if c.raft.raft.State() == raft.Leader {
+				leader, leaders = s, leaders+1
+			}
+		}
+		if leaders == 1 {
+			if t := leader.cluster().raft.raft.CurrentTerm(); t > term {
+				agree := true
+				for _, s := range running {
+					if s.cluster().Leader() != leader.id {
+						agree = false
+						break
+					}
+				}
+				if agree {
+					return leader, t
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	fc.t.Fatalf("no agreed leader in a term after %d within %s", term, faultWait)
+	return nil, 0
+}
+
 // leader waits until exactly one live server is Raft leader and every live
 // server names it, and returns it.
 func (fc *faultCluster) leader() *faultServer {
