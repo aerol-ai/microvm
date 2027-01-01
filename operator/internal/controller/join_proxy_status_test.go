@@ -1180,3 +1180,56 @@ func TestRequiredAtDroppedByAnOldCRD(t *testing.T) {
 		t.Fatalf("no time: %+v, %v", res, err)
 	}
 }
+
+// The reconcile itself ends with writeStatusCheckingJoin, not a plain
+// status write: one full pass, on a cell whose label says required, with
+// a CRD that drops joinProxyHeaderRequiredAt, reports the drop
+// (JoinProxyTargetStored False, FieldDropped, one Warning) and retries in
+// a minute. a28cba2's plant k2 (the pass's last write back to a plain
+// update) passed every test before this one.
+func TestReconcileReadsBackRequiredAt(t *testing.T) {
+	ctx := context.Background()
+	c := pinControlOnly(startedControlOnly(trialCluster()))
+	c.Status.Version = c.Spec.Version
+	c.Spec.Orchestrator.ControlOnly.Join = &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}
+	c.Status.JoinProxyTarget = &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "required"}
+	pod := stampedServer(t, c, "prod-server-0", "pod-0")
+	link := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: LinkService("prod"), Namespace: testNS,
+		Labels: map[string]string{LabelCluster: "prod", LabelJoinProxyHeader: "required"}}}
+	r, api, cl := clusterRig(t, c, server("prod-server-0", v1.StateServing), pod, link)
+	api.members = voters("prod-server-0", "prod-server-0")
+	api.members[0].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", "required")
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if ac, ok := obj.(*v1.AerolCluster); ok {
+				ac.Status.JoinProxyHeaderRequiredAt = nil
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	rec, ok := r.Recorder.(*record.FakeRecorder)
+	if !ok {
+		t.Fatalf("recorder %T", r.Recorder)
+	}
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}})
+	if err != nil || res.RequeueAfter != time.Minute {
+		t.Fatalf("a pass whose RequiredAt is dropped: %+v, %v, want a retry in a minute", res, err)
+	}
+	var got v1.AerolCluster
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondJoinProxyTargetStored)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "FieldDropped" || !strings.Contains(cond.Message, "joinProxyHeaderRequiredAt") {
+		t.Fatalf("condition %+v", cond)
+	}
+	var warnings int
+	for len(rec.Events) > 0 {
+		if e := <-rec.Events; strings.Contains(e, "Warning") && strings.Contains(e, "JoinProxyTargetDropped") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("%d JoinProxyTargetDropped warnings, want one", warnings)
+	}
+}
