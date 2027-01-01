@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -188,7 +189,7 @@ func TestK8sFindCertManagerAccount(t *testing.T) {
 }
 
 // #2774: the install trusts one cert-manager controller's account, so two
-// controller-labelled Deployments are refused, before anything changes;
+// controller-labelled Deployments are refused, in check, before any write;
 // a controller that runs as its namespace's default account is used,
 // with a warning about the shared identity; and pod mode with AWS KMS,
 // whose ring-wrap pod names an account the chart makes only in the
@@ -198,6 +199,9 @@ func TestK8sInstallCertManagerAccountRules(t *testing.T) {
 	const warning = "warning: cert-manager runs as the default account of namespace security"
 	t.Run("two controllers", func(t *testing.T) {
 		f, o := instFoundCertManager(t, "security", "cm-cert-manager")
+		// Node setup approved: its privileged pods would be the first
+		// thing a late refusal lets through.
+		o.nodeSetup = true
 		f.set(deployments, `{"items":[
 			{"metadata":{"name":"cm-cert-manager","namespace":"security","labels":{"app.kubernetes.io/version":"v1.19.2"}},"spec":{"template":{"spec":{"serviceAccountName":"cm-cert-manager","containers":[{"image":"quay.io/jetstack/cert-manager-controller:v1.19.2"}]}}}},
 			{"metadata":{"name":"cert-manager","namespace":"other","labels":{"app.kubernetes.io/version":"v1.19.2"}},"spec":{"template":{"spec":{"containers":[{"image":"quay.io/jetstack/cert-manager-controller:v1.19.2"}]}}}}]}`)
@@ -206,10 +210,11 @@ func TestK8sInstallCertManagerAccountRules(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("err %v, want %q\n%s", err, want, notes)
 		}
-		for _, no := range []string{"aerolvm-cert-manager-policies", "helm upgrade --install"} {
-			if strings.Contains(f.record(), no) {
-				t.Errorf("the install went on to %q", no)
-			}
+		// Refused in check, before any write of any kind: no install
+		// record, no namespace, no zone label, no node-setup pod, no
+		// policy and no helm release (#2810 review).
+		if w := regexp.MustCompile(`(?m)^(kubectl( .*)? (apply|create|replace|patch|label|annotate|delete|taint|cordon|drain|scale)( .*)?|helm (upgrade|install|uninstall|rollback)( .*)?)$`).FindAllString(f.record(), -1); len(w) > 0 {
+			t.Errorf("the install wrote before it refused: %q", w)
 		}
 		if _, err := k8sFindCertManager(context.Background(), f.env()); err == nil {
 			t.Error("k8sFindCertManager took one of two controllers")

@@ -360,6 +360,11 @@ func guardControllerArgs(t *testing.T, run eksInstallerRun) []string {
 	return nil
 }
 
+// eksUpdateRecord is the install record of a cell installed before
+// v0.8.3, as the stub's STUB_RECORD: its CAs made ("cas": "new") and
+// approved once, on that first run.
+const eksUpdateRecord = `{"data":{"cas":"new","ca-namespace":"cert-manager","cas-approved":"2026-12-01T00:00:00Z","cell-name":"aerolvm"}}`
+
 // eksRootSecretMeta is the root Secret as the stub logs it: the document
 // up to its data. The install's own document (k8sRootSecretDoc), so a
 // root made in another namespace, of another type or without the label
@@ -391,7 +396,7 @@ func TestEKSStackIssuerGuardInstall(t *testing.T) {
 		"helm upgrade --install cert-manager-approver-policy /tmp/aerolvm-install/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/aerolvm-install/values-approver-policy.yaml --wait --timeout 5m ",
 		"kind: CertificateRequestPolicy\n",
 		" -n cert-manager get secret aerolvm-root-ca --ignore-not-found -o name\n",
-		" create -f -\n<a Secret with a private key; its data not shown>\n" + eksRootSecretMeta + "\n",
+		" create -f -\n<a Secret; its data not shown>\n" + eksRootSecretMeta + "\n",
 		"kind: ClusterIssuer\nmetadata: { name: aerolvm-root }\nspec: { ca: { secretName: aerolvm-root-ca } }\n",
 		"metadata: { name: aerolvm-data-plane-ca, namespace: cert-manager }\n",
 		" -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p ",
@@ -415,8 +420,8 @@ func TestEKSStackIssuerGuardInstall(t *testing.T) {
 			t.Errorf("a managed install ran %q", no)
 		}
 	}
-	if n := strings.Count(run.log, "<a Secret with a private key; its data not shown>"); n != 1 {
-		t.Errorf("the installer sent %d Secrets with a private key, want the root once", n)
+	if n := strings.Count(run.log, eksRootSecretMeta); n != 1 {
+		t.Errorf("the installer sent the root's Secret %d times, want once", n)
 	}
 	// Where the root goes and how it is marked, not its data (#2807): in
 	// cert-manager's namespace, where ClusterIssuer aerolvm-root reads it,
@@ -482,23 +487,48 @@ func TestEKSStackIssuerGuardCases(t *testing.T) {
 			// is not the install's to approve.
 			name: "only the data-plane CA's undecided request is approved", requests: requests,
 			patched: []string{"aerolvm-data-plane-ca-3"},
-			has:     []string{"<a Secret with a private key; its data not shown>"},
+			has:     []string{eksRootSecretMeta},
 		},
 		{
-			// A cell installed before v0.8.3: cert-manager made its root
-			// (Certificate aerolvm-root, from ClusterIssuer
-			// aerolvm-selfsigned), and the Secret is there. The install
-			// keeps that root as cert-manager's: it applies the same
-			// SelfSigned issuer and root Certificate, makes no root of its
-			// own, and approves the root's undecided request once, with
-			// the data-plane CA's.
-			name: "a cell whose root cert-manager made (before v0.8.3)", requests: requests,
+			// A first run of this CLI on a cluster where cert-manager made
+			// the root already (Certificate aerolvm-root, from ClusterIssuer
+			// aerolvm-selfsigned, and its Secret), with no install record:
+			// say the record was lost. The install keeps that root as
+			// cert-manager's: it applies the same SelfSigned issuer and
+			// root Certificate, makes no root of its own, and, as no record
+			// says it approved before, approves the root's undecided
+			// request once, with the data-plane CA's.
+			name: "a first run on a root cert-manager made", requests: requests,
 			extra:   map[string]string{"STUB_CM_ROOT": "1", "STUB_ROOT_EXISTS": "1"},
 			patched: []string{"aerolvm-data-plane-ca-3", "aerolvm-root-1"},
 			has: []string{"metadata: { name: aerolvm-selfsigned }\nspec: { selfSigned: {} }",
 				"metadata: { name: aerolvm-root, namespace: cert-manager }", "issuerRef: { kind: ClusterIssuer, name: aerolvm-selfsigned }",
 				"wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca "},
-			lacks: []string{"<a Secret with a private key", `"name":"aerolvm-root-ca"`},
+			lacks: []string{`"name":"aerolvm-root-ca"`},
+		},
+		{
+			// The real update of a cell installed before v0.8.3: its record
+			// says the install made the CAs and approved them once
+			// (cas-approved), and their Certificates are Ready. The install
+			// keeps cert-manager's root, applies its issuer and Certificate
+			// again, makes no root, and approves nothing (approveTrialCA:
+			// Ready, or a renewal for a person to approve).
+			name: "an update of a cell whose root cert-manager made (before v0.8.3)", requests: requests,
+			extra: map[string]string{"STUB_CM_ROOT": "1", "STUB_ROOT_EXISTS": "1", "STUB_CAS_READY": "1", "STUB_RECORD": eksUpdateRecord},
+			// The record's approval time is kept: this run approved none.
+			has: []string{"metadata: { name: aerolvm-selfsigned }\nspec: { selfSigned: {} }",
+				"metadata: { name: aerolvm-root, namespace: cert-manager }",
+				"wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca ", `cas-approved: "2026-12-01T00:00:00Z"`},
+			lacks: []string{`"name":"aerolvm-root-ca"`, "patch certificaterequest"},
+		},
+		{
+			// The same update while cert-manager renews the root: its new
+			// request waits, the record says the CAs were approved once,
+			// so the install approves nothing and stops, naming the request
+			// for a person to check and approve (I12).
+			name: "an update while cert-manager renews the root", requests: requests,
+			extra:  map[string]string{"STUB_CM_ROOT": "1", "STUB_ROOT_EXISTS": "1", "STUB_RECORD": eksUpdateRecord},
+			reason: "the CA aerolvm-root waits for a new certificate (CertificateRequest cert-manager/aerolvm-root-1)",
 		},
 		{
 			name: "the approval is refused", patch: true,

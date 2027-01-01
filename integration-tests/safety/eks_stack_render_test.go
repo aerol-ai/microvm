@@ -47,13 +47,17 @@ var stackInstallerStubs = map[string]string{
 	// $STUB_SECRETS, never in the log, and prints only its name. The
 	// cell's root, which aerolvm k8s install makes on its own machine and
 	// creates as Secret cert-manager/aerolvm-root-ca (#2783, #2799), comes
-	// as a JSON document with its private key, its data last: the log gets
-	// a line that says so, then the document up to its data (kind, name,
-	// namespace, labels, type), never the data (#2807). A document whose
-	// key comes before that point is not shown at all. The cluster has no
-	// root Secret until that create (or with STUB_ROOT_EXISTS, a run after
-	// the first). STUB_CM_ROOT: a cell installed before v0.8.3, whose root
-	// cert-manager made (Certificate aerolvm-root).
+	// as a JSON document with its private key, its data last. Any Secret
+	// sent as a document, JSON or YAML, gets a line that says its data is
+	// not shown, then the document up to its data or stringData (kind,
+	// name, namespace, labels, type), never the data (#2807). A JSON
+	// document whose data does not come last is not shown at all, and no
+	// line naming tls.key or PRIVATE is. The cluster has no root Secret
+	// until that create (or with STUB_ROOT_EXISTS, a run after the first).
+	// STUB_CM_ROOT: cert-manager made the root (Certificate aerolvm-root),
+	// as for a cell installed before v0.8.3. STUB_RECORD: the install
+	// record's ConfigMap, as a run after the first finds it.
+	// STUB_CAS_READY: the CAs' Certificates are Ready already.
 	// aerolvm k8s install (the real CLI, in managed mode) calls kubectl too,
 	// with --context first: names are found by the word before them. A
 	// cert-manager is there once its manifest is applied.
@@ -68,10 +72,14 @@ case " $* " in *"=/dev/stdin "*) cat >"$STUB_SECRETS/$name" ;; esac
 log "kubectl $*"
 case " $* " in
   *" -f - "*)
-    if [[ "$body" == *'"tls.key"'* ]]; then
+    if [[ "$body" == *'"kind":"Secret"'* ]]; then
       meta="${body%%,\"data\":*}"
-      echo "<a Secret with a private key; its data not shown>" >>"$STUB_LOG"
-      [[ "$meta" == "$body" || "$meta" == *'"tls.key"'* || "$meta" == *PRIVATE* ]] || printf '%s}\n' "$meta" >>"$STUB_LOG"
+      meta="${meta%%,\"stringData\":*}"
+      echo "<a Secret; its data not shown>" >>"$STUB_LOG"
+      [[ "$meta" == "$body" || "$meta" == *tls.key* || "$meta" == *PRIVATE* ]] || printf '%s}\n' "$meta" >>"$STUB_LOG"
+    elif [[ $'\n'"$body" == *$'\nkind: Secret'* ]]; then
+      echo "<a Secret; its data not shown>" >>"$STUB_LOG"
+      printf '%s\n' "$body" | awk '/^(data|stringData):/ { exit } /tls\.key|PRIVATE/ { next } { print }' | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"
     else printf '%s\n' "$body" | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"; fi
     echo "---- end" >>"$STUB_LOG" ;;
 esac
@@ -80,6 +88,7 @@ case " $* " in
     [[ "$body" != *'"name":"aerolvm-root-ca"'* ]] || : >"$WORK/root-created" ;;
   *" get secret aerolvm-root-ca "*"--ignore-not-found"*) [ ! -f "$WORK/root-created" ] && [ -z "${STUB_ROOT_EXISTS:-}" ] || echo secret/aerolvm-root-ca ;;
   *" get certificates.cert-manager.io aerolvm-root "*"--ignore-not-found"*) [ -z "${STUB_CM_ROOT:-}" ] || echo certificate.cert-manager.io/aerolvm-root ;;
+  *" get configmap aerolvm-install."*"--ignore-not-found"*) printf '%s' "${STUB_RECORD:-}" ;;
   *" create secret generic "*) printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n' "$name" ;;
   # The worker namespace, as helm makes it.
   *" get namespace aerolvm-workers "*) [ ! -f "$WORK/helm-installed" ] || printf 'aerolvm-workers\taerolvm\taerolvm-system' ;;
@@ -95,7 +104,7 @@ case " $* " in
   *" get pod aerolvm-ring-wrap "*) printf '%s' "${STUB_RING_MESSAGE-}" ;;
   *" wait certificate/aerolvm-edge "*) [ -z "${STUB_EDGE_NOT_READY:-}" ] || exit 1 ;;
   *" get certificate aerolvm-edge "*) printf '%s' "${STUB_EDGE_CERT_AT-}" ;;
-  *" get certificate "*) [ -f "$WORK/approved-$(after certificate "$@")" ] && printf True ;;
+  *" get certificate "*) { [ -n "${STUB_CAS_READY:-}" ] || [ -f "$WORK/approved-$(after certificate "$@")" ]; } && printf True ;;
   *" get certificaterequests "*) printf '%s' "${STUB_CERT_REQUESTS-$STUB_CERT_REQUESTS_DEFAULT}" ;;
   *" patch certificaterequest "*) [ -z "${STUB_PATCH_FAIL:-}" ] || exit 1; cr="$(after certificaterequest "$@")"; : >"$WORK/approved-${cr%-*}" ;;
   *" get secret aerolvm-key-store "*) printf 'YXdza21z' ;;
@@ -225,6 +234,78 @@ type eksInstallerRun struct {
 	work string
 }
 
+// eksStubPrelude starts each of stackInstallerStubs: its log function.
+const eksStubPrelude = "#!/usr/bin/env bash\n" +
+	`log() { printf '%s\n' "$*" | sed -e "s#$WORK#/tmp#g" -e 's/launch-check-\([a-z-]*\)[0-9][0-9]*/launch-check-\1N/g' >>"$STUB_LOG"; }` + "\n"
+
+// The stub kubectl never logs a Secret's data, in whatever form it comes:
+// JSON with its data last (the root, k8sRootSecretDoc), JSON with its
+// data first, YAML with data or stringData (a private key's base64, or
+// a key in plain text). Only the document before the data is logged,
+// and no line naming tls.key or a PEM key. Anything else is logged
+// whole (#2807, #2810 review).
+func TestEKSStubKubectlHidesSecretData(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "kubectl")
+	if err := os.WriteFile(stub, []byte(eksStubPrelude+stackInstallerStubs["kubectl"]+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const key = "LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0t"
+	for _, tc := range []struct {
+		name, body string
+		has, lacks []string
+	}{
+		{"JSON, data last",
+			`{"apiVersion":"v1","kind":"Secret","metadata":{"name":"aerolvm-root-ca","namespace":"cert-manager"},"type":"kubernetes.io/tls","data":{"tls.key":"` + key + `"}}`,
+			[]string{"<a Secret; its data not shown>", `{"apiVersion":"v1","kind":"Secret","metadata":{"name":"aerolvm-root-ca","namespace":"cert-manager"},"type":"kubernetes.io/tls"}`},
+			[]string{key, "tls.key"}},
+		{"JSON, data first",
+			`{"data":{"tls.key":"` + key + `"},"apiVersion":"v1","kind":"Secret","metadata":{"name":"x"}}`,
+			[]string{"<a Secret; its data not shown>"},
+			[]string{key, "tls.key", `"name":"x"`}},
+		{"JSON, stringData",
+			`{"apiVersion":"v1","kind":"Secret","metadata":{"name":"x"},"stringData":{"tls.key":"-----BEGIN EC PRIVATE KEY-----"}}`,
+			[]string{`{"apiVersion":"v1","kind":"Secret","metadata":{"name":"x"}}`},
+			[]string{"PRIVATE", "tls.key"}},
+		{"YAML, data",
+			"apiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-root-ca\n  namespace: cert-manager\n  labels: {app.kubernetes.io/managed-by: aerolvm-install}\ntype: kubernetes.io/tls\ndata:\n  tls.crt: LS0tY2VydA==\n  tls.key: " + key + "\n",
+			[]string{"<a Secret; its data not shown>", "kind: Secret\nmetadata:\n  name: aerolvm-root-ca\n  namespace: cert-manager\n  labels: {app.kubernetes.io/managed-by: aerolvm-install}\ntype: kubernetes.io/tls\n---- end"},
+			[]string{key, "tls.key", "tls.crt", "\ndata:"}},
+		{"YAML, stringData",
+			"apiVersion: v1\nkind: Secret\nmetadata:\n  name: x\nstringData:\n  tls.key: |\n    -----BEGIN EC PRIVATE KEY-----\n",
+			[]string{"metadata:\n  name: x\n---- end"},
+			[]string{"PRIVATE", "tls.key", "stringData"}},
+		{"YAML, a ConfigMap",
+			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  a: b\n",
+			[]string{"kind: ConfigMap", "data:\n  a: b"},
+			[]string{"its data not shown"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "log")
+			cmd := exec.Command("bash", stub, "create", "-f", "-")
+			cmd.Stdin = strings.NewReader(tc.body)
+			cmd.Env = append(os.Environ(), "STUB_LOG="+log, "WORK="+dir, "STUB_SECRETS="+dir)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			raw, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, w := range tc.has {
+				if !strings.Contains(string(raw), w) {
+					t.Errorf("the log lacks %q:\n%s", w, raw)
+				}
+			}
+			for _, w := range tc.lacks {
+				if strings.Contains(string(raw), w) {
+					t.Errorf("the log holds %q:\n%s", w, raw)
+				}
+			}
+		})
+	}
+}
+
 // runEKSInstaller runs the installer script with env and stub tools.
 // chartValues is what `helm show values` of the release prints.
 func runEKSInstaller(t *testing.T, script string, env map[string]string, chartValues string, extra map[string]string) eksInstallerRun {
@@ -236,10 +317,8 @@ func runEKSInstaller(t *testing.T, script string, env map[string]string, chartVa
 			t.Fatal(err)
 		}
 	}
-	const prelude = "#!/usr/bin/env bash\n" +
-		`log() { printf '%s\n' "$*" | sed -e "s#$WORK#/tmp#g" -e 's/launch-check-\([a-z-]*\)[0-9][0-9]*/launch-check-\1N/g' >>"$STUB_LOG"; }` + "\n"
 	for name, body := range stackInstallerStubs {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(prelude+body+"\n"), 0o755); err != nil {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(eksStubPrelude+body+"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -338,6 +338,12 @@ func TestK8sInstallOneNodeShared(t *testing.T) {
 	// The chart's own sizes for the cell's gateways and operator.
 	f.helmOut["show values"] += "cluster:\n  gateways:\n    minReplicas: 3\n    resources:\n      requests: { cpu: 500m, memory: 512Mi }\n" +
 		"  operator:\n    scope: namespace\n    replicas: 2\n    resources:\n      requests: { cpu: 100m, memory: 128Mi }\n    clusterResources:\n      requests: { cpu: 250m, memory: 256Mi }\n"
+	// The refused run installed nothing: cert-manager is still not there
+	// when the second run looks (its look, in check, took the fake's first
+	// answer). The answers start again from the first.
+	const cmLook = "get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json"
+	f.set(cmLook, `{"items":[]}`, pfCertManager)
+	f.seen[cmLook] = 0
 	o = instOptions(f)
 	o.dryRun, o.allowSharedNodes = true, true
 	plan, notes, err := instRun(t, f, o)

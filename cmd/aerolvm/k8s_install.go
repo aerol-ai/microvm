@@ -224,6 +224,9 @@ type k8sInstaller struct {
 	// says an earlier run approved the new CAs, so this one approves none.
 	cmNamespace, cmAccount string
 	casApproved            bool
+	// cmFound is the cert-manager controller check found (nil: none), so
+	// certManager goes on from the same look (#2774).
+	cmFound *k8sFoundCertManager
 	// nsNew and workerNSNew: the namespace was not there when this run
 	// looked. The record says "created" only once this run made it.
 	nsNew, workerNSNew bool
@@ -413,6 +416,13 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 		return err
 	}
 	if err := k8sRefuseKeyStoreValues(cust, o.keyStore); err != nil {
+		return err
+	}
+	// Two cert-manager controllers are refused here, before the record,
+	// the namespaces, the zone labels or node setup's privileged pods:
+	// the look only reads (#2774). certManager goes on from this look:
+	// nothing in between installs or moves cert-manager.
+	if i.cmFound, err = k8sFindCertManager(ctx, i.env); err != nil {
 		return err
 	}
 	// The record first: the worker size an earlier run chose is kept.
@@ -1079,10 +1089,7 @@ func k8sImageFrom(v map[string]any, app string) string {
 // one with its own approval of requests off, so approver-policy approves
 // by policy alone. One it installed it keeps up to date on a re-run.
 func (i *k8sInstaller) certManager(ctx context.Context) error {
-	found, err := k8sFindCertManager(ctx, i.env)
-	if err != nil {
-		return err
-	}
+	found := i.cmFound
 	ours := i.mark.data["cert-manager"] == "installed"
 	i.cmNamespace, i.cmAccount = "cert-manager", "cert-manager"
 	if found != nil {

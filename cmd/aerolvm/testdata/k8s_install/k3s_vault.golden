@@ -1,6 +1,7 @@
 kubectl version -o json
 helm show chart oci://ghcr.io/aerol-ai/charts/aerolvm
 kubectl get nodes -o json
+kubectl get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
 kubectl -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
 kubectl get pods -A -o json
 kubectl get namespace aerolvm-system --ignore-not-found -o name
@@ -137,7 +138,6 @@ spec:
             limits: { memory: 32Mi }
 ---- end
 kubectl -n aerolvm-node-setup rollout status daemonset/aerolvm-node-setup --timeout=5m
-kubectl get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
 kubectl get crd certificates.cert-manager.io --ignore-not-found -o name
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
