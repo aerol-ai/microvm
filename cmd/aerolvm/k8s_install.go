@@ -49,11 +49,13 @@ const (
 	k8sApproverRelease  = "cert-manager-approver-policy"
 )
 
-// The wrapped data ring's Secret. The operator keeps <cluster>-gossip,
-// <cluster>-data-ring, <cluster>-node-data-ring and <cluster>-node-key-store
-// for itself, and refuses a dataRing that names one (operator
-// checkDataRing). k8sRingSecret ends in none of those suffixes, so it is
-// never one of them, whatever the cluster's name (microvm#2781).
+// The wrapped data ring's Secret. The operator keeps every Secret it makes
+// for a cluster (<cluster>-gossip, <cluster>-data-ring, <cluster>-credential
+// and the rest: operator OperatorSecrets) for itself, and refuses a
+// dataRing that names one (operator checkDataRing, microvm#2788).
+// k8sRingSecret, and the install's other dataRing Secrets, end in none of
+// those suffixes, so they are never one of them, whatever the cluster's
+// name (microvm#2781).
 //
 // k8sLegacyRingSecret is the name installs gave the ring before. With the
 // chart's default cluster name it is the operator's own aerolvm-data-ring,
