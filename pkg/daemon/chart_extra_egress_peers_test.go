@@ -96,8 +96,9 @@ func TestChartExtraEgressPeers(t *testing.T) {
 // privileged and carries every sandbox's traffic, so a peer must name a
 // namespace and pods in it by label values it lists: a selector that is
 // empty or missing, or that uses Exists, DoesNotExist or NotIn, selects
-// (almost) everything (#2794 review). Nor may it name the cell's own
-// namespaces. Also refused: an address (that is extraEgressCIDRs), a rule
+// (almost) everything (#2794 review). A namespace is named by
+// kubernetes.io/metadata.name alone, since another label can pick the
+// cell's own, and the cell's own namespaces are refused. Also refused: an address (that is extraEgressCIDRs), a rule
 // with no ports, and a shape the chart does not know.
 func TestChartExtraEgressPeersRefusals(t *testing.T) {
 	helm := chartHelm(t)
@@ -139,6 +140,23 @@ func TestChartExtraEgressPeersRefusals(t *testing.T) {
 		{name: "an expression not a map", list: peer(ns + `, podSelector: {matchExpressions: [app]}`), want: "to[0].podSelector: each matchExpressions entry is a map"},
 		{name: "a field a selector has not", list: peer(ns + `, podSelector: {matchLabels: {app: bao}, matchFields: {}}`),
 			want: "to[0].podSelector: matchFields is not a field of a selector"},
+		// A namespace named by another label: it can pick the cell's own
+		// (#2794 review). The worker namespace carries
+		// pod-security.kubernetes.io/enforce: privileged, so this peer
+		// would open its workers' API on 21212; the release's namespace
+		// the same way by its labels.
+		{name: "the worker namespace by its pod-security label", cluster: true,
+			list: `[{to: [{namespaceSelector: {matchLabels: {pod-security.kubernetes.io/enforce: privileged}}, podSelector: {matchLabels: {app.kubernetes.io/name: aerolvm}}}], ports: [{protocol: TCP, port: 21212}]}]`,
+			want: "to[0].namespaceSelector may name namespaces by kubernetes.io/metadata.name alone"},
+		{name: "the release's namespace by an expression on another label",
+			list: peer(`namespaceSelector: {matchExpressions: [{key: pod-security.kubernetes.io/enforce, operator: In, values: [privileged, baseline]}]}, ` + pods),
+			want: "to[0].namespaceSelector may name namespaces by kubernetes.io/metadata.name alone"},
+		{name: "the name and another label", list: peer(`namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: openbao, team: platform}}, ` + pods),
+			want: "to[0].namespaceSelector may name namespaces by kubernetes.io/metadata.name alone"},
+		{name: "the name in both forms", list: peer(`namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: openbao}, matchExpressions: [{key: kubernetes.io/metadata.name, operator: In, values: [openbao]}]}, ` + pods),
+			want: "to[0].namespaceSelector may name namespaces by kubernetes.io/metadata.name alone"},
+		{name: "the name and an expression on another label", list: peer(`namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: In, values: [openbao]}, {key: team, operator: In, values: [platform]}]}, ` + pods),
+			want: "to[0].namespaceSelector may name namespaces by kubernetes.io/metadata.name alone"},
 		// The cell's own namespaces.
 		{name: "the release's namespace by label", list: peer(`namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aerolvm-system}}, ` + pods),
 			want: "to[0].namespaceSelector names namespace aerolvm-system, one of this cell's own"},

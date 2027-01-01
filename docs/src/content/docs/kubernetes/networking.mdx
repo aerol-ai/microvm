@@ -292,6 +292,7 @@ networkPolicy:
 A peer opens the pods its `podSelector` names, in the namespaces its `namespaceSelector` names, on the ports listed, and nothing else. This one opens port 8200 of the OpenBao pods in the `openbao` namespace. Every sandbox's traffic leaves through the worker pod, so whatever a peer opens, every sandbox can reach too. So the chart keeps each peer narrow:
 
 - Each peer needs both selectors. Each selector lists its label values, with `matchLabels` or with `matchExpressions` and the `In` operator.
+- The `namespaceSelector` names namespaces by their name, `kubernetes.io/metadata.name`, and by nothing else: that one key in `matchLabels`, or one `matchExpressions` entry with that key. Any other namespace label is refused. A label such as `pod-security.kubernetes.io/enforce: privileged` can also match the cell's own namespaces.
 - `Exists`, `DoesNotExist` and `NotIn` are refused. They select almost every namespace or pod.
 - The cell's own namespaces (the release's, and in cluster mode the worker namespace) are refused. The cell's servers and workers run there.
 - A rule with no ports is refused, and so is an `ipBlock` (that goes in `extraEgressCIDRs`).

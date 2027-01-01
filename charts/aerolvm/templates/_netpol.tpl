@@ -9,10 +9,14 @@ The checks keep the wall a wall. The worker pod is privileged and carries
 every sandbox's traffic, so a peer must name both a namespace and pods in
 it, each by a label value it lists: matchLabels, or matchExpressions with
 the In operator only. Exists, DoesNotExist and NotIn select every object
-but a few, so they are refused (#2794 review). And a peer may not name the
-cell's own namespaces (the release's and the worker namespace) by
-kubernetes.io/metadata.name: the cell's servers and workers are there.
-Every entry names its ports.
+but a few, so they are refused (#2794 review). A namespaceSelector names
+namespaces by kubernetes.io/metadata.name alone: matchLabels with that one
+key, or one matchExpressions entry with that key, operator In and the names
+listed. Any other label (pod-security.kubernetes.io/enforce, a team's) can
+pick the cell's own namespaces, and then so could a podSelector on the
+cell's pods. With names alone, the last check is complete: a peer may not
+name the cell's own namespaces (the release's and the worker namespace),
+where its servers and workers are. Every entry names its ports.
 */}}
 {{- define "aerolvm.extraEgressPeers" }}
 {{- $own := list .Release.Namespace }}
@@ -84,6 +88,21 @@ Every entry names its ports.
 {{- end }}
 {{- if not $listed }}
 {{- fail (printf "%s selects everything: name the key store's %s by a label value (matchLabels, or matchExpressions with In)" $sat (ternary "namespace" "pods" (eq $sel "namespaceSelector"))) }}
+{{- end }}
+{{- if eq $sel "namespaceSelector" }}
+{{- $ml := $s.matchLabels | default dict }}
+{{- $me := $s.matchExpressions | default list }}
+{{- $byName := false }}
+{{- if and (eq (len $ml) 1) (empty $me) (hasKey $ml "kubernetes.io/metadata.name") }}
+{{- $byName = true }}
+{{- else if and (empty $ml) (eq (len $me) 1) }}
+{{- if eq (toString (index $me 0).key) "kubernetes.io/metadata.name" }}
+{{- $byName = true }}
+{{- end }}
+{{- end }}
+{{- if not $byName }}
+{{- fail (printf "%s may name namespaces by kubernetes.io/metadata.name alone: matchLabels with that one key, or one matchExpressions entry with that key, operator In and the names listed. Another label (pod-security.kubernetes.io/enforce, say) can pick this cell's own namespaces (%s), where its servers and workers are" $sat (join ", " $own)) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

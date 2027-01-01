@@ -659,9 +659,12 @@ networkPolicy:
   # ports to open. A peer opens the pods its podSelector names, in the
   # namespaces its namespaceSelector names, on those ports only. Each peer
   # needs both selectors, each by label values it lists (matchLabels, or
-  # matchExpressions with In). The chart refuses Exists, DoesNotExist and
-  # NotIn (they select almost everything), this cell's own namespaces, an
-  # ipBlock (that goes in extraEgressCIDRs) and an entry with no ports.
+  # matchExpressions with In). The namespaceSelector names namespaces by
+  # kubernetes.io/metadata.name alone: that one key in matchLabels, or one
+  # matchExpressions entry with that key. The chart refuses any other
+  # namespace label (it could pick this cell's own), Exists, DoesNotExist
+  # and NotIn (they select almost everything), this cell's own namespaces,
+  # an ipBlock (that goes in extraEgressCIDRs) and an entry with no ports.
   # Not in pod mode.
   #   - to:
   #       - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: openbao } }
