@@ -1926,7 +1926,8 @@ func kubectlRun(ctx context.Context, kubeContext string, stdin []byte, args []st
 	out, err := cmd.Output()
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
-		return nil, &kubectlError{msg: fmt.Sprintf("kubectl %s: %s", strings.Join(args, " "), strings.TrimSpace(string(ee.Stderr))), stdout: out, code: ee.ExitCode()}
+		stderr := strings.TrimSpace(string(ee.Stderr))
+		return nil, &kubectlError{msg: fmt.Sprintf("kubectl %s: %s", strings.Join(args, " "), stderr), stdout: out, code: ee.ExitCode(), stderr: stderr}
 	}
 	return out, err
 }
@@ -1938,10 +1939,12 @@ func kubectlRun(ctx context.Context, kubeContext string, stdin []byte, args []st
 type kubectlError struct {
 	msg    string
 	stdout []byte
-	// code is kubectl's exit status. A caller that must not show kubectl's
-	// own words (the root's key went in on stdin: k8sKubectlReason) names
-	// the failure by its class and this code instead.
-	code int
+	// code is kubectl's exit status, and stderr what it printed there. A
+	// caller that must not show kubectl's own words (the root's key went
+	// in on stdin: k8sKubectlReason) names the failure by the class on
+	// stderr's first line, or by this code.
+	code   int
+	stderr string
 }
 
 func (e *kubectlError) Error() string { return e.msg }

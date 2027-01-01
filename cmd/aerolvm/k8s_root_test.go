@@ -240,7 +240,8 @@ func TestK8sInstallKeepsAnExistingRoot(t *testing.T) {
 func TestK8sInstallRootRace(t *testing.T) {
 	instPinStubs(t)
 	f := instK3s(t)
-	f.set("create -f -", `!Error from server (AlreadyExists): secrets "aerolvm-root-ca" already exists`, "")
+	f.set("create -f -", `!Error from server (AlreadyExists): error when creating "STDIN": secrets "aerolvm-root-ca" already exists`, "")
+	f.set(rootSecretLook, "", "secret/aerolvm-root-ca")
 	_, notes, err := instRun(t, f, instOptions(f))
 	if err != nil {
 		t.Fatalf("%v\n%s", err, notes)
@@ -251,6 +252,73 @@ func TestK8sInstallRootRace(t *testing.T) {
 	rec := f.record()
 	if strings.Count(rec, "<<< (a Secret with a private key, not shown)") != 1 || strings.Contains(rec, "replace -f -") {
 		t.Fatalf("the root was written again:\n%s", rec)
+	}
+	if strings.Count(rec, "get secret aerolvm-root-ca --ignore-not-found -o name") != 2 {
+		t.Fatalf("the Secret was not looked at again after AlreadyExists:\n%s", rec)
+	}
+}
+
+// rootSecretLook is the install's look for the root's Secret.
+const rootSecretLook = "-n cert-manager get secret aerolvm-root-ca --ignore-not-found -o name"
+
+// The class comes from kubectl's own prefix alone, never from the
+// server's message after it, which a webhook writes (#2799 review):
+//   - a denial whose text says "(AlreadyExists)" is Forbidden, and the
+//     install stops: it must not keep a root that is not there;
+//   - an AlreadyExists with no Secret there when looked at again stops
+//     the install too, with the reason, not a wait on a Certificate
+//     nothing can sign;
+//   - on renew, a denial whose text says "(Conflict)" is Forbidden, not
+//     "changed since it was read".
+func TestK8sRootClassFromKubectlsPrefixOnly(t *testing.T) {
+	webhook := func(inner string) string {
+		return `!Error from server (Forbidden): error when creating "STDIN": admission webhook "policy.example" denied the request: ` + inner
+	}
+	for _, tc := range []struct {
+		name, answer, look, want string
+	}{
+		{"a webhook's text says AlreadyExists", webhook(`Error from server (AlreadyExists): secrets "aerolvm-root-ca" already exists`), "",
+			"creating Secret cert-manager/aerolvm-root-ca, the cell's root CA: Forbidden"},
+		{"AlreadyExists, but no Secret", `!Error from server (AlreadyExists): error when creating "STDIN": secrets "aerolvm-root-ca" already exists`, "",
+			"the API server said AlreadyExists, but the Secret is not there: run the install again"},
+		{"AlreadyExists, and the second look fails", `!Error from server (AlreadyExists): error when creating "STDIN": secrets "aerolvm-root-ca" already exists`, "!forbidden",
+			"the API server said AlreadyExists, and looking again failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			instPinStubs(t)
+			f := instK3s(t)
+			f.set("create -f -", tc.answer)
+			f.set(rootSecretLook, "", tc.look)
+			_, notes, err := instRun(t, f, instOptions(f))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err %v, want %q\n%s", err, tc.want, notes)
+			}
+			if strings.Contains(notes, "made meanwhile") {
+				t.Errorf("kept a root: %s", notes)
+			}
+		})
+	}
+
+	f, _, _, keyPEM := rootRenewFake(t, 200*24*time.Hour)
+	f.set("replace -f -", `!Error from server (Forbidden): error when replacing "STDIN": admission webhook "policy.example" denied the request: Error from server (Conflict): the object has been modified`)
+	out, notes, err := rootRenew(t, f, false)
+	if err == nil || err.Error() != "writing Secret cert-manager/aerolvm-root-ca: Forbidden" {
+		t.Fatalf("renew: err %v", err)
+	}
+	noKey(t, keyPEM, err.Error(), out, notes, f.record())
+
+	// Warnings before the error line are passed over; a line that is not
+	// kubectl's prefix ends the search.
+	for _, tc := range []struct {
+		stderr, want string
+	}{
+		{"Warning: policy says (AlreadyExists)\nError from server (Conflict): error when replacing \"STDIN\": x", k8sFailConflict},
+		{"error: something else\nError from server (AlreadyExists): y", "kubectl failed (exit 1; its message is not shown, as the call carried the root's key)"},
+		{"Error from server: admission webhook denied: (NotFound)\nError from server (AlreadyExists): z", "kubectl failed (exit 1; its message is not shown, as the call carried the root's key)"},
+	} {
+		if got := k8sKubectlReason(&kubectlError{code: 1, stderr: tc.stderr, msg: "kubectl create -f -: " + tc.stderr}); got != tc.want {
+			t.Errorf("%q: %q, want %q", tc.stderr, got, tc.want)
+		}
 	}
 }
 
@@ -297,16 +365,21 @@ func noKeyPiece(t *testing.T, keyPEM []byte, outs ...string) {
 // k8sKubectlReason names each class, and the exit code of any other
 // failure, and never kubectl's words.
 func TestK8sKubectlReason(t *testing.T) {
+	kerr := func(code int, verb, stderr string) error {
+		return &kubectlError{code: code, stderr: stderr, msg: "kubectl " + verb + " -f -: " + stderr}
+	}
 	for _, tc := range []struct {
 		err  error
 		want string
 	}{
-		{&kubectlError{code: 1, msg: `kubectl create -f -: Error from server (AlreadyExists): secrets "aerolvm-root-ca" already exists`}, k8sFailAlreadyExists},
-		{&kubectlError{code: 1, msg: `kubectl replace -f -: Error from server (Conflict): Operation cannot be fulfilled on secrets "aerolvm-root-ca": the object has been modified`}, k8sFailConflict},
-		{&kubectlError{code: 1, msg: `kubectl create -f -: Error from server (Forbidden): secrets is forbidden: User "x" cannot create resource "secrets"`}, k8sFailForbidden},
-		{&kubectlError{code: 1, msg: `kubectl replace -f -: Error from server (NotFound): secrets "aerolvm-root-ca" not found`}, k8sFailNotFound},
-		{&kubectlError{code: 1, msg: `kubectl create -f -: Error from server (NotFound): namespaces "cert-manager" not found`}, k8sFailNotFound},
-		{&kubectlError{code: 7, msg: `kubectl create -f -: Error from server: admission webhook "w" denied the request: LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0t`}, "kubectl failed (exit 7; its message is not shown, as the call carried the root's key)"},
+		{kerr(1, "create", `Error from server (AlreadyExists): error when creating "STDIN": secrets "aerolvm-root-ca" already exists`), k8sFailAlreadyExists},
+		{kerr(1, "replace", `Error from server (Conflict): error when replacing "STDIN": Operation cannot be fulfilled on secrets "aerolvm-root-ca": the object has been modified`), k8sFailConflict},
+		{kerr(1, "create", `Error from server (Forbidden): error when creating "STDIN": secrets is forbidden: User "x" cannot create resource "secrets"`), k8sFailForbidden},
+		{kerr(1, "replace", `Error from server (NotFound): error when replacing "STDIN": secrets "aerolvm-root-ca" not found`), k8sFailNotFound},
+		{kerr(1, "create", `Error from server (NotFound): error when creating "STDIN": namespaces "cert-manager" not found`), k8sFailNotFound},
+		{kerr(7, "create", `Error from server: admission webhook "w" denied the request: LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0t`), "kubectl failed (exit 7; its message is not shown, as the call carried the root's key)"},
+		// The class is in the message, not in kubectl's prefix: none.
+		{kerr(1, "create", `Error from server: x (AlreadyExists): y`), "kubectl failed (exit 1; its message is not shown, as the call carried the root's key)"},
 		{errors.New("exec: kubectl: not found in PATH LS0tLS1CRUdJTiBF"), "kubectl did not run (its message is not shown, as the call carried the root's key)"},
 	} {
 		if got := k8sKubectlReason(tc.err); got != tc.want {

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -170,22 +171,37 @@ const (
 // find; the words are read here to pick the class, and dropped. Callers
 // still pass the result through k8sScrub, a second layer.
 //
-// The classes are read from the API server's status reason, as kubectl
-// prints it ("Error from server (Conflict): ..."), and from nothing
-// looser: "not found" is also how a missing kubectl binary reads.
+// The class is read from the API server's status reason, in kubectl's own
+// prefix on the first line of stderr that is not a warning ("Error from
+// server (Conflict): "), and from nothing after it. The rest of the line
+// is the server's message, which a webhook writes: a webhook that denies
+// with "(AlreadyExists)" in its text must read as Forbidden, not as a
+// root made meanwhile (#2799 review). Warnings come first, one a line,
+// from headers that hold no line break. "not found" alone is also how a
+// missing kubectl binary reads, so it counts for nothing.
 func k8sKubectlReason(err error) string {
-	msg := err.Error()
-	for _, class := range []string{k8sFailAlreadyExists, k8sFailConflict, k8sFailForbidden, k8sFailNotFound} {
-		if strings.Contains(msg, "("+class+")") {
-			return class
-		}
-	}
+	stderr := err.Error()
 	var kerr *kubectlError
 	if errors.As(err, &kerr) {
+		stderr = kerr.stderr
+	}
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.HasPrefix(line, "Warning: ") {
+			continue
+		}
+		if m := k8sStatusLine.FindStringSubmatch(line); m != nil {
+			return m[1]
+		}
+		break
+	}
+	if kerr != nil {
 		return fmt.Sprintf("kubectl failed (exit %d; its message is not shown, as the call carried the root's key)", kerr.code)
 	}
 	return "kubectl did not run (its message is not shown, as the call carried the root's key)"
 }
+
+// k8sStatusLine is kubectl's prefix for an API status error with a reason.
+var k8sStatusLine = regexp.MustCompile(`^Error from server \((AlreadyExists|Conflict|Forbidden|NotFound)\): `)
 
 // rootThere reads whether the cell has a root in caNS already: a
 // cert-manager Certificate aerolvm-root (an install from before #2783,
@@ -236,7 +252,16 @@ func (i *k8sInstaller) makeRoot(ctx context.Context, caNS string) error {
 	reason := k8sScrub(k8sKubectlReason(err), keyPEM, keyDER, doc)
 	if reason == k8sFailAlreadyExists {
 		// Made between the look and the create: that root stays, and this
-		// one goes nowhere.
+		// one goes nowhere. Looked at again first: kept on kubectl's word
+		// alone, a Secret that is not there would leave the install
+		// waiting on a Certificate nothing can sign, on every run.
+		_, there, lerr := i.rootThere(ctx, caNS)
+		if lerr != nil {
+			return fmt.Errorf("creating Secret %s/%s, the cell's root CA: the API server said AlreadyExists, and looking again failed: %w", caNS, k8sRootSecret, lerr)
+		}
+		if !there {
+			return fmt.Errorf("creating Secret %s/%s, the cell's root CA: the API server said AlreadyExists, but the Secret is not there: run the install again", caNS, k8sRootSecret)
+		}
 		i.step("Secret %s/%s was made meanwhile: the cell keeps that root", caNS, k8sRootSecret)
 		return nil
 	}
