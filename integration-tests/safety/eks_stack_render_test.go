@@ -47,9 +47,13 @@ var stackInstallerStubs = map[string]string{
 	// $STUB_SECRETS, never in the log, and prints only its name. The
 	// cell's root, which aerolvm k8s install makes on its own machine and
 	// creates as Secret cert-manager/aerolvm-root-ca (#2783, #2799), comes
-	// as a JSON document with its private key: the log gets a line that
-	// says so, never the document. The cluster has no root Secret until
-	// that create (or with STUB_ROOT_EXISTS, a run after the first).
+	// as a JSON document with its private key, its data last: the log gets
+	// a line that says so, then the document up to its data (kind, name,
+	// namespace, labels, type), never the data (#2807). A document whose
+	// key comes before that point is not shown at all. The cluster has no
+	// root Secret until that create (or with STUB_ROOT_EXISTS, a run after
+	// the first). STUB_CM_ROOT: a cell installed before v0.8.3, whose root
+	// cert-manager made (Certificate aerolvm-root).
 	// aerolvm k8s install (the real CLI, in managed mode) calls kubectl too,
 	// with --context first: names are found by the word before them. A
 	// cert-manager is there once its manifest is applied.
@@ -64,7 +68,10 @@ case " $* " in *"=/dev/stdin "*) cat >"$STUB_SECRETS/$name" ;; esac
 log "kubectl $*"
 case " $* " in
   *" -f - "*)
-    if [[ "$body" == *'"tls.key"'* ]]; then echo "<a Secret with a private key, not shown>" >>"$STUB_LOG"
+    if [[ "$body" == *'"tls.key"'* ]]; then
+      meta="${body%%,\"data\":*}"
+      echo "<a Secret with a private key; its data not shown>" >>"$STUB_LOG"
+      [[ "$meta" == "$body" || "$meta" == *'"tls.key"'* || "$meta" == *PRIVATE* ]] || printf '%s}\n' "$meta" >>"$STUB_LOG"
     else printf '%s\n' "$body" | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"; fi
     echo "---- end" >>"$STUB_LOG" ;;
 esac
@@ -72,6 +79,7 @@ case " $* " in
   *" create -f - "*) [ -z "${STUB_RING_CREATE_FAIL:-}" ] || [[ "$body" != *"name: aerolvm-data-ring-wrapped"* ]] || { echo 'Error from server (AlreadyExists): secrets "aerolvm-data-ring-wrapped" already exists' >&2; exit 1; }
     [[ "$body" != *'"name":"aerolvm-root-ca"'* ]] || : >"$WORK/root-created" ;;
   *" get secret aerolvm-root-ca "*"--ignore-not-found"*) [ ! -f "$WORK/root-created" ] && [ -z "${STUB_ROOT_EXISTS:-}" ] || echo secret/aerolvm-root-ca ;;
+  *" get certificates.cert-manager.io aerolvm-root "*"--ignore-not-found"*) [ -z "${STUB_CM_ROOT:-}" ] || echo certificate.cert-manager.io/aerolvm-root ;;
   *" create secret generic "*) printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n' "$name" ;;
   # The worker namespace, as helm makes it.
   *" get namespace aerolvm-workers "*) [ ! -f "$WORK/helm-installed" ] || printf 'aerolvm-workers\taerolvm\taerolvm-system' ;;
@@ -258,9 +266,12 @@ func runEKSInstaller(t *testing.T, script string, env map[string]string, chartVa
 		"STUB_CERT_MANAGER="+filepath.Join(repoRoot(t), "integration-tests", "safety", "testdata", "eks_stack", "cert-manager-controller.yaml"),
 		"STUB_SECRETS="+secrets, `STUB_HELM_VALUES={"image": {"registry": "ghcr.io/aerol-ai", "tag": ""}}`,
 		"STUB_CM_DEPLOY="+eksStubCertManagerDeploy,
-		// An undecided request for a cert-manager root (as a cell made
-		// before v0.8.3 has) is there too: a new install, which makes its
-		// root itself (#2799), must leave it alone.
+		// An undecided request named for aerolvm-root is there too, with no
+		// Certificate aerolvm-root behind it: a foreign request. A new
+		// install, which makes its root itself (#2799), must leave it
+		// alone. (A cell made before v0.8.3 does have that Certificate, and
+		// the install approves its request: STUB_CM_ROOT, in
+		// TestEKSStackIssuerGuardCases.)
 		"STUB_CERT_REQUESTS_DEFAULT="+eksCertRequests([3]string{"aerolvm-root-1", "aerolvm-root", ""}, [3]string{"aerolvm-data-plane-ca-1", "aerolvm-data-plane-ca", ""}),
 		"STUB_CLI_SIG="+eksCLISignature(t, "0000 aerolvm_linux_amd64\n"))
 	if env["API_URL"] != "" {

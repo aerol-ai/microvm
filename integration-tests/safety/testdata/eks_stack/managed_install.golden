@@ -292,7 +292,8 @@ data:
   worker-namespace: "aerolvm-workers"
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm create -f -
-<a Secret with a private key, not shown>
+<a Secret with a private key; its data not shown>
+{"apiVersion":"v1","kind":"Secret","metadata":{"labels":{"app.kubernetes.io/managed-by":"aerolvm-install"},"name":"aerolvm-root-ca","namespace":"cert-manager"},"type":"kubernetes.io/tls"}
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply -f -
 apiVersion: cert-manager.io/v1

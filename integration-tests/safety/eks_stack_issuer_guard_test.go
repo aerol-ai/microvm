@@ -360,6 +360,12 @@ func guardControllerArgs(t *testing.T, run eksInstallerRun) []string {
 	return nil
 }
 
+// eksRootSecretMeta is the root Secret as the stub logs it: the document
+// up to its data. The install's own document (k8sRootSecretDoc), so a
+// root made in another namespace, of another type or without the label
+// that aerolvm k8s root renew wants shows here.
+const eksRootSecretMeta = `{"apiVersion":"v1","kind":"Secret","metadata":{"labels":{"app.kubernetes.io/managed-by":"aerolvm-install"},"name":"aerolvm-root-ca","namespace":"cert-manager"},"type":"kubernetes.io/tls"}`
+
 // A managed install turns cert-manager's own approval off in the manifest
 // before it is applied, installs approver-policy and its policies, then
 // makes the cell's root on its own machine and creates it as Secret
@@ -385,7 +391,7 @@ func TestEKSStackIssuerGuardInstall(t *testing.T) {
 		"helm upgrade --install cert-manager-approver-policy /tmp/aerolvm-install/cert-manager-approver-policy-v0.29.0.tgz --namespace cert-manager -f /tmp/aerolvm-install/values-approver-policy.yaml --wait --timeout 5m ",
 		"kind: CertificateRequestPolicy\n",
 		" -n cert-manager get secret aerolvm-root-ca --ignore-not-found -o name\n",
-		" create -f -\n<a Secret with a private key, not shown>\n",
+		" create -f -\n<a Secret with a private key; its data not shown>\n" + eksRootSecretMeta + "\n",
 		"kind: ClusterIssuer\nmetadata: { name: aerolvm-root }\nspec: { ca: { secretName: aerolvm-root-ca } }\n",
 		"metadata: { name: aerolvm-data-plane-ca, namespace: cert-manager }\n",
 		" -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p ",
@@ -409,8 +415,14 @@ func TestEKSStackIssuerGuardInstall(t *testing.T) {
 			t.Errorf("a managed install ran %q", no)
 		}
 	}
-	if n := strings.Count(run.log, "<a Secret with a private key, not shown>"); n != 1 {
+	if n := strings.Count(run.log, "<a Secret with a private key; its data not shown>"); n != 1 {
 		t.Errorf("the installer sent %d Secrets with a private key, want the root once", n)
+	}
+	// Where the root goes and how it is marked, not its data (#2807): in
+	// cert-manager's namespace, where ClusterIssuer aerolvm-root reads it,
+	// as kubernetes.io/tls, with the label aerolvm k8s root renew wants.
+	if strings.Contains(run.log, `"tls.key":"`) || strings.Contains(run.log, `"tls.crt":"`) {
+		t.Error("the log holds the root Secret's data")
 	}
 	if !strings.Contains(run.log, `"type":"Approved","status":"True","reason":"AerolvmInstaller"`) {
 		t.Error("the installer's approval is not an Approved condition it names itself in")
@@ -448,24 +460,45 @@ func TestEKSStackIssuerGuardCases(t *testing.T) {
 		}
 		return p
 	}
+	requests := eksCertRequests([3]string{"aerolvm-root-0", "aerolvm-root", "Denied"}, [3]string{"other-1", "other", ""}, [3]string{"aerolvm-root-1", "aerolvm-root", ""},
+		[3]string{"aerolvm-data-plane-ca-2", "aerolvm-data-plane-ca", "Approved"}, [3]string{"aerolvm-data-plane-ca-3", "aerolvm-data-plane-ca", ""})
 	for _, tc := range []struct {
 		name     string
 		requests string
 		patch    bool
 		manifest string
 		reason   string
+		// extra is more of the stub's settings.
+		extra map[string]string
 		// patched are the requests the installer approved.
 		patched []string
+		// has and lacks are in and not in the call log.
+		has, lacks []string
 	}{
 		{
-			// The data-plane CA's undecided request alone. An undecided
-			// request for a Certificate aerolvm-root (as cert-manager made
-			// the root before #2799) is not the new install's to approve:
-			// it made the root itself.
-			name: "only the data-plane CA's undecided request is approved",
-			requests: eksCertRequests([3]string{"aerolvm-root-0", "aerolvm-root", "Denied"}, [3]string{"other-1", "other", ""}, [3]string{"aerolvm-root-1", "aerolvm-root", ""},
-				[3]string{"aerolvm-data-plane-ca-2", "aerolvm-data-plane-ca", "Approved"}, [3]string{"aerolvm-data-plane-ca-3", "aerolvm-data-plane-ca", ""}),
+			// The data-plane CA's undecided request alone. The undecided
+			// aerolvm-root-1 has no Certificate aerolvm-root behind it (a
+			// foreign request): a new install makes its root itself, so it
+			// is not the install's to approve.
+			name: "only the data-plane CA's undecided request is approved", requests: requests,
 			patched: []string{"aerolvm-data-plane-ca-3"},
+			has:     []string{"<a Secret with a private key; its data not shown>"},
+		},
+		{
+			// A cell installed before v0.8.3: cert-manager made its root
+			// (Certificate aerolvm-root, from ClusterIssuer
+			// aerolvm-selfsigned), and the Secret is there. The install
+			// keeps that root as cert-manager's: it applies the same
+			// SelfSigned issuer and root Certificate, makes no root of its
+			// own, and approves the root's undecided request once, with
+			// the data-plane CA's.
+			name: "a cell whose root cert-manager made (before v0.8.3)", requests: requests,
+			extra:   map[string]string{"STUB_CM_ROOT": "1", "STUB_ROOT_EXISTS": "1"},
+			patched: []string{"aerolvm-data-plane-ca-3", "aerolvm-root-1"},
+			has: []string{"metadata: { name: aerolvm-selfsigned }\nspec: { selfSigned: {} }",
+				"metadata: { name: aerolvm-root, namespace: cert-manager }", "issuerRef: { kind: ClusterIssuer, name: aerolvm-selfsigned }",
+				"wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca "},
+			lacks: []string{"<a Secret with a private key", `"name":"aerolvm-root-ca"`},
 		},
 		{
 			name: "the approval is refused", patch: true,
@@ -484,6 +517,9 @@ func TestEKSStackIssuerGuardCases(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			extra := map[string]string{}
+			for k, v := range tc.extra {
+				extra[k] = v
+			}
 			if tc.requests != "" {
 				extra["STUB_CERT_REQUESTS"] = tc.requests
 			}
@@ -515,6 +551,16 @@ func TestEKSStackIssuerGuardCases(t *testing.T) {
 			slices.Sort(patched)
 			if !slices.Equal(patched, tc.patched) {
 				t.Errorf("the installer approved %v, want %v", patched, tc.patched)
+			}
+			for _, w := range tc.has {
+				if !strings.Contains(run.log, w) {
+					t.Errorf("the install did not run %q", w)
+				}
+			}
+			for _, w := range tc.lacks {
+				if strings.Contains(run.log, w) {
+					t.Errorf("the install ran %q", w)
+				}
 			}
 		})
 	}
