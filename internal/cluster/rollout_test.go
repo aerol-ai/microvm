@@ -543,10 +543,12 @@ func (f *fakeTransferRaft) CurrentTerm() uint64 {
 
 // #2542: raft gives up on a transfer after one election timeout, but the
 // target can still win after it. The call waits for that, up to its
-// deadline, and fails only if this server still leads then. Any other
+// deadline, and fails only if this server still leads then. "In progress"
+// (another caller's transfer still runs) waits the same way. Any other
 // error answers at once, as before.
 func TestTransferLeadershipWaitsPastRaftsTimeout(t *testing.T) {
 	timeout := errors.New(raftTransferTimeout)
+	busy := raft.ErrLeadershipTransferInProgress
 	const grace = 300 * time.Millisecond
 	for _, tc := range []struct {
 		name       string
@@ -562,9 +564,13 @@ func TestTransferLeadershipWaitsPastRaftsTimeout(t *testing.T) {
 		{name: "the target never wins", raft: &fakeTransferRaft{err: timeout}, wantStatus: http.StatusConflict, wantReason: raftTransferTimeout, waits: true, reads: -1},
 		{name: "no leader at the deadline after raft's timeout", raft: &fakeTransferRaft{err: timeout, lost: true}, wantStatus: http.StatusServiceUnavailable, wantReason: "no new leader was elected in time", waits: true, reads: -1},
 		{name: "another error answers at once", raft: &fakeTransferRaft{err: errors.New("cannot find peer"), winner: "srv-b", won: 1}, wantStatus: http.StatusConflict, wantReason: "cannot find peer"},
+		// Before, "in progress" answered 409 at once although the transfer
+		// raft still ran then handed leadership over.
+		{name: "another transfer still runs, and its target wins", raft: &fakeTransferRaft{err: busy, winner: "srv-b", won: 3}, wantLeader: "srv-b", reads: 3},
+		{name: "another transfer still runs, and this server still leads at the deadline", raft: &fakeTransferRaft{err: busy}, wantStatus: http.StatusConflict, wantReason: busy.Error(), waits: true, reads: -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &Cluster{nodeID: "srv-a", transferRaftHook: tc.raft, transferGraceHook: grace}
+			c := &Cluster{nodeID: "srv-a", transferRaftHook: tc.raft, transferGraceHook: grace, logger: quietLogger()}
 			start := time.Now()
 			out, err := c.TransferLeadership(context.Background(), "")
 			took := time.Since(start)

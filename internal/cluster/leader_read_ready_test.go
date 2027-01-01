@@ -22,6 +22,14 @@ type gatedTransport struct {
 	// commitCap, when set, fails every AppendEntries that would tell the
 	// target an index at or past it committed.
 	commitCap atomic.Uint64
+	// timeoutNow holds a leadership transfer's TimeoutNow RPC while closed,
+	// as a target too busy to read it does.
+	timeoutNow stallGate
+}
+
+func (g *gatedTransport) TimeoutNow(id raft.ServerID, target raft.ServerAddress, args *raft.TimeoutNowRequest, resp *raft.TimeoutNowResponse) error {
+	g.timeoutNow.pass()
+	return g.InmemTransport.TimeoutNow(id, target, args, resp)
 }
 
 func (g *gatedTransport) AppendEntries(id raft.ServerID, target raft.ServerAddress, args *raft.AppendEntriesRequest, resp *raft.AppendEntriesResponse) error {
@@ -98,7 +106,7 @@ func newWindowClusterWith(t *testing.T, commitTimeout time.Duration) []*windowNo
 		n.r = r
 		t.Cleanup(func() { _ = r.Shutdown().Error() })
 		// Runs first: a node held at a gate could not shut down.
-		t.Cleanup(func() { n.applyGate.open(); n.logGate.open() })
+		t.Cleanup(func() { n.applyGate.open(); n.logGate.open(); n.trans.timeoutNow.open() })
 	}
 	return nodes
 }
