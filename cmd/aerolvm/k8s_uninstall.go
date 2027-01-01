@@ -623,7 +623,7 @@ func (un *k8sUninstaller) othersIn(ctx context.Context, ns string) (others, unre
 		l, a := it.Metadata.Labels, it.Metadata.Annotations
 		return l["app.kubernetes.io/instance"] == u.release ||
 			a["meta.helm.sh/release-name"] == u.release && a["meta.helm.sh/release-namespace"] == u.namespace ||
-			l["aerolvm.io/cluster"] == u.cluster
+			un.cellMarked(l)
 	}
 	for _, it := range objs {
 		if it.Kind == "Certificate" && it.Spec.SecretName != "" && releaseMarked(it) {
@@ -713,7 +713,7 @@ func (un *k8sUninstaller) cellCertSecrets(ctx context.Context) map[string]map[st
 		for _, it := range list.Items {
 			l, a := it.Metadata.Labels, it.Metadata.Annotations
 			if it.Spec.SecretName == "" || !(l["app.kubernetes.io/instance"] == u.release ||
-				a["meta.helm.sh/release-name"] == u.release && a["meta.helm.sh/release-namespace"] == u.namespace || l["aerolvm.io/cluster"] == u.cluster) {
+				a["meta.helm.sh/release-name"] == u.release && a["meta.helm.sh/release-namespace"] == u.namespace || un.cellMarked(l)) {
 				continue
 			}
 			if out[ns] == nil {
@@ -725,14 +725,43 @@ func (un *k8sUninstaller) cellCertSecrets(ctx context.Context) map[string]map[st
 	return out
 }
 
+// k8sClusterLabel and k8sClusterNSLabel are the operator's labels on every
+// object it makes for a cell: the AerolCluster's name and its namespace
+// (operator clusterLabels). An operator before the namespace label sets
+// the name alone.
+const (
+	k8sClusterLabel   = "aerolvm.io/cluster"
+	k8sClusterNSLabel = "aerolvm.io/cluster-namespace"
+)
+
+// cellMarked reports whether an object's labels make it this cell's
+// operator object: this cluster's name, and this cluster's namespace or,
+// from an older operator, none. A name is unique only in its namespace, so
+// a cell of the same name from another namespace that shares the worker
+// namespace is someone else's (#2792).
+func (un *k8sUninstaller) cellMarked(l map[string]string) bool {
+	if l[k8sClusterLabel] != un.u.cluster {
+		return false
+	}
+	ns, ok := l[k8sClusterNSLabel]
+	return !ok || ns == un.u.namespace
+}
+
+// k8sCellSelectors select this cell's operator objects, as cellMarked
+// judges them: one selector for those with the namespace label, one for an
+// older operator's, without it. kubectl takes no "or" in one selector.
+func k8sCellSelectors(cluster, ns string) []string {
+	return []string{k8sClusterLabel + "=" + cluster + "," + k8sClusterNSLabel + "=" + ns, k8sClusterLabel + "=" + cluster + ",!" + k8sClusterNSLabel}
+}
+
 // removeCellObjects deletes AerolVM's objects in a namespace the install
 // did not make, or one it keeps: the chart's that helm keeps, this cell's
-// operator objects (aerolvm.io/cluster: never another cell's), the
-// install's own Secrets, and the Secrets of this release's Certificates.
-// The worker pods stop with their grace period.
+// operator objects (its cluster's name and namespace: never another
+// cell's), the install's own Secrets, and the Secrets of this release's
+// Certificates. The worker pods stop with their grace period.
 func (un *k8sUninstaller) removeCellObjects(ctx context.Context, ns string) error {
 	un.step("deleting AerolVM's objects in namespace %s", ns)
-	for _, sel := range []string{"app.kubernetes.io/instance=" + un.u.release, "aerolvm.io/cluster=" + un.u.cluster} {
+	for _, sel := range append([]string{"app.kubernetes.io/instance=" + un.u.release}, k8sCellSelectors(un.u.cluster, un.u.namespace)...) {
 		if err := un.write(ctx, "-n", ns, "delete", "pods,services,secrets,configmaps,serviceaccounts,roles,rolebindings,networkpolicies,certificates.cert-manager.io,issuers.cert-manager.io",
 			"-l", sel, "--ignore-not-found", "--wait=true", "--timeout="+k8sSeconds(un.u.timeout)); err != nil {
 			return err
@@ -1014,26 +1043,32 @@ const k8sOwnPrefix = "aerolvm"
 
 // k8sLeftColumns prints, for each object, what leftInAPI judges it by:
 // its kind, namespace and name, the chart's two labels, the operator's
-// cell label, and helm's two release annotations. A label or annotation
-// an object lacks prints as nothing.
+// cell label, helm's two release annotations, and the operator's cell
+// namespace label. A label or annotation an object lacks prints as
+// nothing.
 const k8sLeftColumns = `jsonpath={range .items[*]}{.kind}{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}` +
 	`{"\t"}{.metadata.labels.app\.kubernetes\.io/name}{"\t"}{.metadata.labels.app\.kubernetes\.io/instance}` +
 	`{"\t"}{.metadata.labels.aerolvm\.io/cluster}` +
-	`{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}{"\n"}{end}`
+	`{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}` +
+	`{"\t"}{.metadata.labels.aerolvm\.io/cluster-namespace}{"\n"}{end}`
 
 // k8sLeftObject is one line of k8sLeftColumns.
 type k8sLeftObject struct {
 	kind, ns, name             string
 	appName, instance, cell    string
 	helmRelease, helmReleaseNS string
+	// cellNS is the operator's cell namespace label, "" when the object
+	// has none (an older operator's).
+	cellNS string
 }
 
+// k8sParseLeft reads one line of k8sLeftColumns.
 func k8sParseLeft(line string) (k8sLeftObject, bool) {
 	f := strings.Split(strings.TrimRight(line, "\r"), "\t")
-	if len(f) != 8 || f[0] == "" || f[2] == "" {
+	if len(f) != 9 || f[0] == "" || f[2] == "" {
 		return k8sLeftObject{}, false
 	}
-	return k8sLeftObject{kind: f[0], ns: f[1], name: f[2], appName: f[3], instance: f[4], cell: f[5], helmRelease: f[6], helmReleaseNS: f[7]}, true
+	return k8sLeftObject{kind: f[0], ns: f[1], name: f[2], appName: f[3], instance: f[4], cell: f[5], helmRelease: f[6], helmReleaseNS: f[7], cellNS: f[8]}, true
 }
 
 // leftInAPI is what is left in the API of what this install made, among
@@ -1102,13 +1137,21 @@ func (un *k8sUninstaller) ownLeftover(o k8sLeftObject) bool {
 		// The Secret of one of this release's Certificates: cert-manager
 		// gives it no label of the release's.
 		return true
+	case o.cell != "" && (o.cell != u.cluster || o.cellNS != "" && o.cellNS != u.namespace):
+		// The operator's object of another cell (another name, or this
+		// name from another namespace): never this install's, whatever its
+		// name says. A cell of the default name names its objects aerolvm-*
+		// too (#2792).
+		return false
 	case strings.HasPrefix(o.name, k8sOwnPrefix):
 		return true
 	case o.kind == "CustomResourceDefinition" && (strings.HasSuffix(o.name, ".aerolvm.io")):
 		return true
 	case o.appName == "aerolvm" && o.instance == u.release:
 		return true
-	case o.cell != "" && o.cell == u.cluster:
+	case o.cell != "":
+		// This cell's operator object: its name, and its namespace or (an
+		// older operator's) none.
 		return true
 	case o.helmRelease == u.release && o.helmReleaseNS == u.namespace:
 		return true

@@ -829,8 +829,12 @@ func randomToken(n int) (string, error) {
 	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(buf))[:n], nil
 }
 
+// clusterLabels are the labels of every object the operator makes for c
+// (its node pods get the same two cluster labels in Stamp). The cluster's
+// namespace rides with its name: copies in the worker namespace have no
+// owner reference to say whose they are (#2792).
 func clusterLabels(c *v1.AerolCluster) map[string]string {
-	return map[string]string{LabelName: "aerolvm", LabelCluster: c.Name, LabelManagedBy: "aerolvm-operator"}
+	return map[string]string{LabelName: "aerolvm", LabelCluster: c.Name, LabelClusterNamespace: c.Namespace, LabelManagedBy: "aerolvm-operator"}
 }
 
 // ensureServices makes the headless Services that give servers, gateways

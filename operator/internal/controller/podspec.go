@@ -95,8 +95,14 @@ const (
 	LabelComponent = "app.kubernetes.io/component"
 	LabelManagedBy = "app.kubernetes.io/managed-by"
 	LabelCluster   = "aerolvm.io/cluster"
-	LabelNode      = "aerolvm.io/node"
-	LabelPool      = "aerolvm.io/pool"
+	// LabelClusterNamespace is the AerolCluster's namespace, beside
+	// LabelCluster on every per-cluster object (clusterLabels). A name is
+	// unique only in its namespace: two cells of one name from two
+	// namespaces that share a worker namespace are told apart by this
+	// (aerolvm k8s uninstall; #2792).
+	LabelClusterNamespace = "aerolvm.io/cluster-namespace"
+	LabelNode             = "aerolvm.io/node"
+	LabelPool             = "aerolvm.io/pool"
 	// LabelZone is the well-known zone label every cloud sets on a Node.
 	LabelZone = "topology.kubernetes.io/zone"
 )
@@ -281,6 +287,9 @@ func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 	pod.Labels[LabelComponent] = n.Spec.Role
 	pod.Labels[LabelManagedBy] = "aerolvm-operator"
 	pod.Labels[LabelCluster] = c.Name
+	// A node pod is made once (createPod, when it is missing): a pod made
+	// by an older operator keeps its labels, and the next one gets this.
+	pod.Labels[LabelClusterNamespace] = c.Namespace
 	pod.Labels[LabelNode] = n.Name
 	if n.Spec.Pool != "" {
 		pod.Labels[LabelPool] = n.Spec.Pool

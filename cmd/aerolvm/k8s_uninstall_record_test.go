@@ -77,13 +77,14 @@ func TestK8sUninstallNamesFromTheRecord(t *testing.T) {
 	}
 
 	// A worker namespace the install found keeps, but the cell's objects
-	// in it go, by the cluster label of the record's name.
+	// in it go, by the cluster labels of the record's name (and this
+	// namespace: #2792).
 	f = unCell(t, strings.Replace(unCellRecord, `"worker-namespace-made":"created"`, `"worker-namespace-made":"found"`, 1))
 	f.set(unNSList("cell-workers"), unCellWorkers)
 	if _, _, _, notes, err := unRun(t, f, unset(f)); err != nil {
 		t.Fatalf("%v\n%s", err, notes)
 	}
-	if rec := f.record(); !strings.Contains(rec, "-n cell-workers delete pods,services,secrets,configmaps") || !strings.Contains(rec, "-l aerolvm.io/cluster=cell ") ||
+	if rec := f.record(); !strings.Contains(rec, "-n cell-workers delete pods,services,secrets,configmaps") || !strings.Contains(rec, "-l aerolvm.io/cluster=cell,aerolvm.io/cluster-namespace=aerolvm-system ") ||
 		strings.Contains(rec, "delete namespace cell-workers") {
 		t.Errorf("a found namespace:\n%s", rec)
 	}
