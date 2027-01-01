@@ -45,7 +45,21 @@ func externalCAIdentity(tlsDir string) (*x509.CertPool, tls.Certificate, string,
 	if err != nil {
 		return nil, tls.Certificate{}, "", "", err
 	}
-	if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+	// node.crt is the leaf and the chain its issuer gave with it. On a
+	// managed cell that is leaf <- the orchestrator's sub-CA, and ca.crt is
+	// the customer's root alone (the operator's installFirstSubCA): the
+	// sub-CA must be offered as an intermediate, as cluster/tls.go
+	// (verifyClusterNodeCertificate) offers it, or no chain is found. The
+	// chain's certificates are only candidates: the trust is still ca.crt.
+	intermediates := x509.NewCertPool()
+	for _, raw := range pair.Certificate[1:] {
+		c, err := x509.ParseCertificate(raw)
+		if err != nil {
+			return nil, tls.Certificate{}, "", "", fmt.Errorf("node.crt's chain: %w", err)
+		}
+		intermediates.AddCert(c)
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: pool, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 		return nil, tls.Certificate{}, "", "", fmt.Errorf("node.crt does not chain to ca.crt: %w", err)
 	}
 	nodeID := cluster.ExtractPeerNodeID(leaf)
