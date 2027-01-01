@@ -48,12 +48,14 @@ var stackInstallerStubs = map[string]string{
 	// cell's root, which aerolvm k8s install makes on its own machine and
 	// creates as Secret cert-manager/aerolvm-root-ca (#2783, #2799), comes
 	// as a JSON document with its private key, its data last. Any Secret
-	// sent as a document, JSON or YAML, gets a line that says its data is
-	// not shown, then the document up to its data or stringData (kind,
-	// name, namespace, labels, type), never the data (#2807). A JSON
-	// document whose data does not come last is not shown at all, and no
-	// line naming tls.key or PRIVATE is. The cluster has no root Secret
-	// until that create (or with STUB_ROOT_EXISTS, a run after the first).
+	// sent as a document, JSON (with spaces or without) or YAML (a List's
+	// items too), gets a line that says its data is not shown, then the
+	// document up to its data or stringData (kind, name, namespace,
+	// labels, type), never the data (#2807). A one-line JSON document
+	// whose data does not come last is not shown at all. Last, whatever
+	// the kind, no line naming tls.key or PRIVATE is logged (#2810
+	// review). The cluster has no root Secret until that create (or with
+	// STUB_ROOT_EXISTS, a run after the first).
 	// STUB_CM_ROOT: cert-manager made the root (Certificate aerolvm-root),
 	// as for a cell installed before v0.8.3. STUB_RECORD: the install
 	// record's ConfigMap, as a run after the first finds it.
@@ -72,15 +74,23 @@ case " $* " in *"=/dev/stdin "*) cat >"$STUB_SECRETS/$name" ;; esac
 log "kubectl $*"
 case " $* " in
   *" -f - "*)
-    if [[ "$body" == *'"kind":"Secret"'* ]]; then
-      meta="${body%%,\"data\":*}"
-      meta="${meta%%,\"stringData\":*}"
+    out="$body"
+    if printf '%s\n' "$body" | grep -Eq '"kind"[[:space:]]*:[[:space:]]*"Secret"|^[[:space:]-]*kind:[[:space:]]*Secret[[:space:]]*$'; then
       echo "<a Secret; its data not shown>" >>"$STUB_LOG"
-      [[ "$meta" == "$body" || "$meta" == *tls.key* || "$meta" == *PRIVATE* ]] || printf '%s}\n' "$meta" >>"$STUB_LOG"
-    elif [[ $'\n'"$body" == *$'\nkind: Secret'* ]]; then
-      echo "<a Secret; its data not shown>" >>"$STUB_LOG"
-      printf '%s\n' "$body" | awk '/^(data|stringData):/ { exit } /tls\.key|PRIVATE/ { next } { print }' | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"
-    else printf '%s\n' "$body" | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"; fi
+      if [[ "$body" != *$'\n'* ]]; then
+        # One line of JSON: up to its data, closed; nothing if the data
+        # comes first.
+        out="$(printf '%s' "$body" | sed -E 's/,[[:space:]]*"(data|stringData)"[[:space:]]*:.*$//')"
+        if [[ "$out" == "$body" ]]; then out=""; else out="$out}"; fi
+      else
+        # YAML, a List's items too, or JSON over lines: up to the first
+        # data or stringData key, at any depth.
+        out="$(printf '%s\n' "$body" | awk '/^[[:space:]-]*"?(data|stringData)"?[[:space:]]*:/ { exit } { print }')"
+      fi
+    fi
+    # Last, whatever the kind: no line that names a TLS key or holds a
+    # PEM private key.
+    [ -z "$out" ] || printf '%s\n' "$out" | grep -v -e 'tls\.key' -e PRIVATE | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"
     echo "---- end" >>"$STUB_LOG" ;;
 esac
 case " $* " in
@@ -240,10 +250,12 @@ const eksStubPrelude = "#!/usr/bin/env bash\n" +
 
 // The stub kubectl never logs a Secret's data, in whatever form it comes:
 // JSON with its data last (the root, k8sRootSecretDoc), JSON with its
-// data first, YAML with data or stringData (a private key's base64, or
-// a key in plain text). Only the document before the data is logged,
-// and no line naming tls.key or a PEM key. Anything else is logged
-// whole (#2807, #2810 review).
+// data first, JSON with spaces on one line or over many
+// (json.MarshalIndent), YAML with data or stringData (a private key's
+// base64, or a key in plain text), YAML after a "---", and a Secret in a
+// YAML List. Only the document before the data is logged. Any other
+// document is logged whole, but for any line naming tls.key or holding a
+// PEM private key, which no document's log keeps (#2807, #2810 review).
 func TestEKSStubKubectlHidesSecretData(t *testing.T) {
 	dir := t.TempDir()
 	stub := filepath.Join(dir, "kubectl")
@@ -279,6 +291,29 @@ func TestEKSStubKubectlHidesSecretData(t *testing.T) {
 			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  a: b\n",
 			[]string{"kind: ConfigMap", "data:\n  a: b"},
 			[]string{"its data not shown"}},
+		// The forms a28cba2's probe found logged whole.
+		{"JSON with spaces, over lines (MarshalIndent)",
+			"{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"Secret\",\n  \"metadata\": {\"name\": \"x\"},\n  \"data\": {\"tls.key\": \"" + key + "\"}\n}",
+			[]string{"<a Secret; its data not shown>", "  \"kind\": \"Secret\",\n  \"metadata\": {\"name\": \"x\"},\n---- end"},
+			[]string{key, "tls.key", "\"data\""}},
+		{"JSON with spaces, one line",
+			`{"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "x"}, "data": {"tls.key": "` + key + `"}}`,
+			[]string{"<a Secret; its data not shown>", `{"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "x"}}`},
+			[]string{key, "tls.key"}},
+		{"YAML, a Secret in a List",
+			"apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  metadata:\n    name: x\n  data:\n    tls.key: " + key + "\n",
+			[]string{"<a Secret; its data not shown>", "kind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  metadata:\n    name: x\n---- end"},
+			[]string{key, "tls.key", "  data:"}},
+		{"YAML after a document marker",
+			"---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: x\ndata:\n  tls.key: " + key + "\n",
+			[]string{"<a Secret; its data not shown>", "---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: x\n---- end"},
+			[]string{key, "tls.key"}},
+		// Not a Secret, but it names a TLS key and holds a PEM one: the
+		// last filter drops both lines, and the rest is logged.
+		{"a ConfigMap that holds a key",
+			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  tls.key: " + key + "\n  pem: -----BEGIN EC PRIVATE KEY-----\n  a: b\n",
+			[]string{"kind: ConfigMap", "data:\n  a: b"},
+			[]string{key, "tls.key", "PRIVATE", "its data not shown"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			log := filepath.Join(t.TempDir(), "log")
