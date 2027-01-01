@@ -42,18 +42,29 @@ const (
 	k8sRootSecret = "aerolvm-root-ca"
 	// k8sRootOwn is the install record's "root" value for a root this
 	// install made: only such a root is renewed by aerolvm k8s root renew.
-	k8sRootOwn        = "aerolvm-install"
+	k8sRootOwn = "aerolvm-install"
+	// k8sRootLabel is the label the install writes on the root's Secret,
+	// with value k8sRootOwn. renew wants it as well as the record's root
+	// key: the record says "ours" from before the create, so a create that
+	// failed, then a Secret of that name made by hand, would otherwise be
+	// re-signed as if this install had made it.
+	k8sRootLabel      = "app.kubernetes.io/managed-by"
 	k8sRootMaxPathLen = 1
 	k8sRootLife       = 87600 * time.Hour
 	// k8sRootRenewWithin is when renew --dry-run says to renew now.
 	k8sRootRenewWithin = 365 * 24 * time.Hour
 )
 
+// k8sSerialRand is where a root's serial number comes from. A test swaps
+// in a reader that fails, to take the paths a failed root takes: since Go
+// 1.26 the crypto calls themselves ignore the reader they are given.
+var k8sSerialRand io.Reader = rand.Reader
+
 // k8sRootCert self-signs a root CA on key: path length 1, ten years from
 // an hour ago. subject is the old root's raw subject on a renewal (so the
 // name stays byte for byte), or nil for a new root of cell.
 func k8sRootCert(key *ecdsa.PrivateKey, subject []byte, cell string, now time.Time) ([]byte, error) {
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
+	serial, err := rand.Int(k8sSerialRand, new(big.Int).Lsh(big.NewInt(1), 127))
 	if err != nil {
 		return nil, err
 	}
@@ -75,10 +86,10 @@ func k8sRootCert(key *ecdsa.PrivateKey, subject []byte, cell string, now time.Ti
 func k8sRootSecretDoc(ns, rv string, certPEM, keyPEM []byte) []byte {
 	var b bytes.Buffer
 	meta, _ := json.Marshal(map[string]any{"name": k8sRootSecret, "namespace": ns,
-		"labels": map[string]string{"app.kubernetes.io/managed-by": "aerolvm-install"}})
+		"labels": map[string]string{k8sRootLabel: k8sRootOwn}})
 	if rv != "" {
 		meta, _ = json.Marshal(map[string]any{"name": k8sRootSecret, "namespace": ns, "resourceVersion": rv,
-			"labels": map[string]string{"app.kubernetes.io/managed-by": "aerolvm-install"}})
+			"labels": map[string]string{k8sRootLabel: k8sRootOwn}})
 	}
 	b.WriteString(`{"apiVersion":"v1","kind":"Secret","metadata":`)
 	b.Write(meta)
@@ -133,9 +144,47 @@ func k8sScrub(msg string, secrets ...[]byte) string {
 	return msg
 }
 
-// k8sAlreadyExists reports a kubectl create that found the object there.
-func k8sAlreadyExists(msg string) bool {
-	return strings.Contains(msg, "AlreadyExists") || strings.Contains(msg, "already exists")
+// k8sRootMadeHere refuses a root Secret without the label the install
+// writes (k8sRootLabel=k8sRootOwn): by is the label's value.
+func k8sRootMadeHere(caNS, by string) error {
+	if strings.TrimSpace(by) == k8sRootOwn {
+		return nil
+	}
+	return fmt.Errorf("Secret %s/%s has no label %s=%s, which the install writes on the root it makes: this install did not make it, so it is not renewed here (the install record may say so only because a create failed)",
+		caNS, k8sRootSecret, k8sRootLabel, k8sRootOwn)
+}
+
+// The classes a failed write of the root's Secret is named by.
+const (
+	k8sFailAlreadyExists = "AlreadyExists"
+	k8sFailConflict      = "Conflict"
+	k8sFailForbidden     = "Forbidden"
+	k8sFailNotFound      = "NotFound"
+)
+
+// k8sKubectlReason names a failed kubectl call that carried the root's
+// key on its stdin by its class only: AlreadyExists, Conflict, Forbidden,
+// NotFound, or "failed (exit N)". kubectl's own words are never shown. An
+// admission webhook or an API error may quote a piece of what it was
+// sent, a part of the key's base64 that no scrub of whole forms would
+// find; the words are read here to pick the class, and dropped. Callers
+// still pass the result through k8sScrub, a second layer.
+//
+// The classes are read from the API server's status reason, as kubectl
+// prints it ("Error from server (Conflict): ..."), and from nothing
+// looser: "not found" is also how a missing kubectl binary reads.
+func k8sKubectlReason(err error) string {
+	msg := err.Error()
+	for _, class := range []string{k8sFailAlreadyExists, k8sFailConflict, k8sFailForbidden, k8sFailNotFound} {
+		if strings.Contains(msg, "("+class+")") {
+			return class
+		}
+	}
+	var kerr *kubectlError
+	if errors.As(err, &kerr) {
+		return fmt.Sprintf("kubectl failed (exit %d; its message is not shown, as the call carried the root's key)", kerr.code)
+	}
+	return "kubectl did not run (its message is not shown, as the call carried the root's key)"
 }
 
 // rootThere reads whether the cell has a root in caNS already: a
@@ -163,17 +212,18 @@ func (i *k8sInstaller) makeRoot(ctx context.Context, caNS string) error {
 			k8sRootMaxPathLen, "10 years", caNS, k8sRootSecret)
 		return nil
 	}
+	// One failure path for the three steps: none fails on a working
+	// machine, and none has anything to undo.
+	var der, keyDER []byte
 	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-	if err != nil {
-		return err
+	if err == nil {
+		der, err = k8sRootCert(key, nil, i.o.cellName, i.now())
 	}
-	der, err := k8sRootCert(key, nil, i.o.cellName, i.now())
-	if err != nil {
-		return err
+	if err == nil {
+		keyDER, err = x509.MarshalECPrivateKey(key)
 	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
 	if err != nil {
-		return err
+		return fmt.Errorf("making the cell's root CA: %v", err)
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	doc := k8sRootSecretDoc(caNS, "", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), keyPEM)
@@ -183,14 +233,14 @@ func (i *k8sInstaller) makeRoot(ctx context.Context, caNS string) error {
 	if err == nil {
 		return nil
 	}
-	msg := k8sScrub(err.Error(), keyPEM, keyDER, doc)
-	if k8sAlreadyExists(msg) {
+	reason := k8sScrub(k8sKubectlReason(err), keyPEM, keyDER, doc)
+	if reason == k8sFailAlreadyExists {
 		// Made between the look and the create: that root stays, and this
 		// one goes nowhere.
 		i.step("Secret %s/%s was made meanwhile: the cell keeps that root", caNS, k8sRootSecret)
 		return nil
 	}
-	return fmt.Errorf("creating Secret %s/%s, the cell's root CA: %s", caNS, k8sRootSecret, msg)
+	return fmt.Errorf("creating Secret %s/%s, the cell's root CA: %s", caNS, k8sRootSecret, reason)
 }
 
 // k8sRootOptions are aerolvm k8s root renew's flags.
@@ -261,6 +311,13 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 	if mark.data["root"] != k8sRootOwn {
 		return fmt.Errorf("the install record (%s/%s) does not say this install made Secret %s/%s: it is not renewed here", k8sMarkerNS, mark.name, caNS, k8sRootSecret)
 	}
+	by, err := env.kubectl(ctx, "-n", caNS, "get", "secret", k8sRootSecret, "-o", `jsonpath={.metadata.labels.app\.kubernetes\.io/managed-by}`)
+	if err != nil {
+		return fmt.Errorf("reading Secret %s/%s: %w", caNS, k8sRootSecret, err)
+	}
+	if err := k8sRootMadeHere(caNS, string(by)); err != nil {
+		return err
+	}
 	certB64, err := env.kubectl(ctx, "-n", caNS, "get", "secret", k8sRootSecret, "-o", `jsonpath={.data.tls\.crt}`)
 	if err != nil {
 		return fmt.Errorf("reading Secret %s/%s: %w", caNS, k8sRootSecret, err)
@@ -293,7 +350,8 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 	defer k8sWipe(doc)
 	var s struct {
 		Metadata struct {
-			ResourceVersion string `json:"resourceVersion"`
+			ResourceVersion string            `json:"resourceVersion"`
+			Labels          map[string]string `json:"labels"`
 		} `json:"metadata"`
 		Data map[string][]byte `json:"data"`
 	}
@@ -307,6 +365,11 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 	}()
 	if s.Metadata.ResourceVersion == "" {
 		return fmt.Errorf("Secret %s/%s has no resourceVersion: not written", caNS, k8sRootSecret)
+	}
+	// Again on the copy the write is fenced on: the label may have gone
+	// since the first read.
+	if err := k8sRootMadeHere(caNS, s.Metadata.Labels[k8sRootLabel]); err != nil {
+		return err
 	}
 	held, err := k8sPEMCerts(s.Data["tls.crt"])
 	if err != nil || len(held) == 0 || !held[0].Equal(old) {
@@ -322,13 +385,13 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 	if err != nil {
 		return fmt.Errorf("Secret %s/%s, tls.key: %v", caNS, k8sRootSecret, err)
 	}
+	var fresh *x509.Certificate
 	der, err := k8sRootCert(key, old.RawSubject, "", now)
-	if err != nil {
-		return err
+	if err == nil {
+		fresh, err = x509.ParseCertificate(der)
 	}
-	fresh, err := x509.ParseCertificate(der)
 	if err != nil {
-		return err
+		return fmt.Errorf("re-signing the root: %v: nothing was written", err)
 	}
 	// The cell's id is the root key's hash: a renewal that changed the key
 	// would be another cell.
@@ -339,11 +402,11 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 	next := k8sRootSecretDoc(caNS, s.Metadata.ResourceVersion, certPEM, keyPEM)
 	defer k8sWipe(next)
 	if _, err := env.kubectlIn(ctx, next, "replace", "-f", "-"); err != nil {
-		msg := k8sScrub(err.Error(), keyPEM, block.Bytes, doc, next)
-		if strings.Contains(msg, "Conflict") || strings.Contains(msg, "has been modified") {
+		reason := k8sScrub(k8sKubectlReason(err), keyPEM, block.Bytes, doc, next)
+		if reason == k8sFailConflict {
 			return fmt.Errorf("Secret %s/%s changed since it was read: nothing was written; run renew again", caNS, k8sRootSecret)
 		}
-		return fmt.Errorf("writing Secret %s/%s: %s", caNS, k8sRootSecret, msg)
+		return fmt.Errorf("writing Secret %s/%s: %s", caNS, k8sRootSecret, reason)
 	}
 	say("aerolvm: re-signed the root in Secret %s/%s: it now expires %s", caNS, k8sRootSecret, fresh.NotAfter.UTC().Format(time.RFC3339))
 
@@ -355,7 +418,7 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 	}
 	dp, err := k8sOneCert(dpB64)
 	if err != nil {
-		return fmt.Errorf("Secret %s/aerolvm-data-plane-ca, tls.crt: %v", caNS, err)
+		return fmt.Errorf("the root is renewed, but Secret %s/aerolvm-data-plane-ca, tls.crt, is not a certificate (%v): run renew again to update Secret %s/%s", caNS, err, o.namespace, k8sChainSecret)
 	}
 	var chain bytes.Buffer
 	_ = pem.Encode(&chain, &pem.Block{Type: "CERTIFICATE", Bytes: dp.Raw})

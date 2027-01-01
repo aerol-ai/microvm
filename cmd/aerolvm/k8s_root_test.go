@@ -12,12 +12,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -253,18 +255,64 @@ func TestK8sInstallRootRace(t *testing.T) {
 }
 
 // A create that fails, even through a kubectl that quotes what it was
-// sent, shows no trace of the key: not in the error, the notes or the
-// plan.
+// sent, whole or a cut piece of it, shows no trace of the key: not in the
+// error, the notes or the plan. The error names the failure's class, and
+// none of kubectl's words.
 func TestK8sInstallRootKeyNeverShown(t *testing.T) {
-	instPinStubs(t)
-	f := instK3s(t)
-	f.set("create -f -", "!ECHO-STDIN")
-	plan, notes, err := instRun(t, f, instOptions(f))
-	if err == nil || !strings.Contains(err.Error(), "creating Secret cert-manager/aerolvm-root-ca, the cell's root CA") || !strings.Contains(err.Error(), "[not shown]") {
-		t.Fatalf("err %v", err)
+	for _, tc := range []struct{ answer, want string }{
+		{"!ECHO-STDIN", "kubectl failed (exit 0; its message is not shown, as the call carried the root's key)"},
+		{"!ECHO-KEY-PREFIX", "kubectl failed (exit 1; its message is not shown, as the call carried the root's key)"},
+		{"!Error from server (Forbidden): secrets is forbidden: User \"ci\" cannot create resource", "the cell's root CA: Forbidden"},
+	} {
+		t.Run(tc.answer[:min(20, len(tc.answer))], func(t *testing.T) {
+			instPinStubs(t)
+			f := instK3s(t)
+			f.set("create -f -", tc.answer)
+			plan, notes, err := instRun(t, f, instOptions(f))
+			if err == nil || !strings.Contains(err.Error(), "creating Secret cert-manager/aerolvm-root-ca, the cell's root CA: ") || !strings.HasSuffix(err.Error(), tc.want) {
+				t.Fatalf("err %v, want it to end %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "webhook") || strings.Contains(err.Error(), "parsing STDIN") || strings.Contains(err.Error(), `User "ci"`) {
+				t.Errorf("kubectl's words are in the error: %v", err)
+			}
+			d := parseRootDoc(t, f)
+			noKey(t, d.Data["tls.key"], err.Error(), plan, notes, f.record())
+			noKeyPiece(t, d.Data["tls.key"], err.Error(), plan, notes, f.record())
+		})
 	}
-	d := parseRootDoc(t, f)
-	noKey(t, d.Data["tls.key"], err.Error(), plan, notes, f.record())
+}
+
+// noKeyPiece fails if any output holds the first 40 characters of the
+// key's base64: the piece a webhook may quote.
+func noKeyPiece(t *testing.T, keyPEM []byte, outs ...string) {
+	t.Helper()
+	piece := base64.StdEncoding.EncodeToString(keyPEM)[:40]
+	for _, out := range outs {
+		if strings.Contains(out, piece) {
+			t.Errorf("a piece of the key's base64 is in an output: %.200q", out)
+		}
+	}
+}
+
+// k8sKubectlReason names each class, and the exit code of any other
+// failure, and never kubectl's words.
+func TestK8sKubectlReason(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&kubectlError{code: 1, msg: `kubectl create -f -: Error from server (AlreadyExists): secrets "aerolvm-root-ca" already exists`}, k8sFailAlreadyExists},
+		{&kubectlError{code: 1, msg: `kubectl replace -f -: Error from server (Conflict): Operation cannot be fulfilled on secrets "aerolvm-root-ca": the object has been modified`}, k8sFailConflict},
+		{&kubectlError{code: 1, msg: `kubectl create -f -: Error from server (Forbidden): secrets is forbidden: User "x" cannot create resource "secrets"`}, k8sFailForbidden},
+		{&kubectlError{code: 1, msg: `kubectl replace -f -: Error from server (NotFound): secrets "aerolvm-root-ca" not found`}, k8sFailNotFound},
+		{&kubectlError{code: 1, msg: `kubectl create -f -: Error from server (NotFound): namespaces "cert-manager" not found`}, k8sFailNotFound},
+		{&kubectlError{code: 7, msg: `kubectl create -f -: Error from server: admission webhook "w" denied the request: LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0t`}, "kubectl failed (exit 7; its message is not shown, as the call carried the root's key)"},
+		{errors.New("exec: kubectl: not found in PATH LS0tLS1CRUdJTiBF"), "kubectl did not run (its message is not shown, as the call carried the root's key)"},
+	} {
+		if got := k8sKubectlReason(tc.err); got != tc.want {
+			t.Errorf("%v: %q, want %q", tc.err, got, tc.want)
+		}
+	}
 }
 
 // kubectlRun puts kubectl's stderr in its error, never what it sent on
@@ -311,6 +359,7 @@ func rootRenewFake(t *testing.T, notAfterIn time.Duration) (*instFake, *ecdsa.Pr
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	f.set(unMarkerGet, `{"data":{"cas":"new","ca-namespace":"cert-manager","root":"aerolvm-install","cell-name":"k3s-lab"}}`)
 	f.set("-n cert-manager get certificates.cert-manager.io aerolvm-root --ignore-not-found -o name", "")
+	f.set(rootLabelGet, "aerolvm-install")
 	f.set(`-n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}`, base64.StdEncoding.EncodeToString(certPEM))
 	doc := k8sRootSecretDoc("cert-manager", "", certPEM, keyPEM)
 	var m map[string]any
@@ -322,6 +371,48 @@ func rootRenewFake(t *testing.T, notAfterIn time.Duration) (*instFake, *ecdsa.Pr
 	f.set(`-n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}`, pfB64(dp))
 	f.set("replace -f -", "")
 	return f, key, old, keyPEM
+}
+
+// rootLabelGet is renew's read of the root Secret's managed-by label.
+const rootLabelGet = `-n cert-manager get secret aerolvm-root-ca -o jsonpath={.metadata.labels.app\.kubernetes\.io/managed-by}`
+
+// A root Secret without the install's label is not renewed, by a dry run
+// or a real one, though the record says the install made it: a create
+// that failed leaves that record, and a Secret of the name made by hand
+// then would be re-signed (#2799 review). Neither run reads the key. A
+// label gone between the two reads stops the real run before the write.
+func TestK8sRootRenewWantsTheLabel(t *testing.T) {
+	const want = "has no label app.kubernetes.io/managed-by=aerolvm-install, which the install writes on the root it makes"
+	for _, label := range []string{"", "someone-else"} {
+		for _, dry := range []bool{true, false} {
+			f, _, _, keyPEM := rootRenewFake(t, 200*24*time.Hour)
+			f.set(rootLabelGet, label)
+			out, notes, err := rootRenew(t, f, dry)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("label %q, dry run %v: err %v", label, dry, err)
+			}
+			rec := f.record()
+			if strings.Contains(rec, "get secret aerolvm-root-ca -o json\n") || strings.Contains(rec, "jsonpath={.data.tls") || strings.Contains(rec, "replace -f -") {
+				t.Errorf("label %q, dry run %v: read or wrote on:\n%s", label, dry, rec)
+			}
+			noKey(t, keyPEM, err.Error(), out, notes, rec)
+		}
+	}
+
+	f, _, _, keyPEM := rootRenewFake(t, 200*24*time.Hour)
+	whole := f.answers["-n cert-manager get secret aerolvm-root-ca -o json"][0]
+	f.set("-n cert-manager get secret aerolvm-root-ca -o json", strings.Replace(whole, `"labels":{"app.kubernetes.io/managed-by":"aerolvm-install"}`, `"labels":{}`, 1))
+	out, notes, err := rootRenew(t, f, false)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("the label gone between the reads: err %v", err)
+	}
+	if rec := f.record(); strings.Contains(rec, "replace -f -") {
+		t.Errorf("written:\n%s", rec)
+	}
+	if _, wrote := f.secrets[k8sChainSecret]; wrote {
+		t.Error("the chain Secret was written")
+	}
+	noKey(t, keyPEM, err.Error(), out, notes, f.record())
 }
 
 func rootRenew(t *testing.T, f *instFake, dryRun bool) (string, string, error) {
@@ -411,7 +502,11 @@ func TestK8sRootRenewRefusals(t *testing.T) {
 		{"a conflict", func(f *instFake) {
 			f.set("replace -f -", `!Error from server (Conflict): Operation cannot be fulfilled on secrets "aerolvm-root-ca": the object has been modified; please apply your changes to the latest version and try again`)
 		}, "changed since it was read: nothing was written", true},
-		{"a kubectl that quotes its stdin", func(f *instFake) { f.set("replace -f -", "!ECHO-STDIN") }, "[not shown]", true},
+		{"a kubectl that quotes its stdin", func(f *instFake) { f.set("replace -f -", "!ECHO-STDIN") }, "writing Secret cert-manager/aerolvm-root-ca: kubectl failed (exit 0; its message is not shown", true},
+		{"a webhook that quotes a piece of the key", func(f *instFake) { f.set("replace -f -", "!ECHO-KEY-PREFIX") }, "writing Secret cert-manager/aerolvm-root-ca: kubectl failed (exit 1; its message is not shown", true},
+		{"a forbidden write", func(f *instFake) {
+			f.set("replace -f -", `!Error from server (Forbidden): secrets "aerolvm-root-ca" is forbidden: User "ci" cannot update resource`)
+		}, "writing Secret cert-manager/aerolvm-root-ca: Forbidden", true},
 		{"a certificate that moved", func(f *instFake) {
 			other, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 			der, _ := k8sRootCert(other, nil, "other", time.Now())
@@ -433,6 +528,10 @@ func TestK8sRootRenewRefusals(t *testing.T) {
 				t.Error("the chain Secret was written after a failure")
 			}
 			noKey(t, keyPEM, err.Error(), out, notes, rec)
+			noKeyPiece(t, keyPEM, err.Error(), out, notes, rec)
+			if strings.Contains(err.Error(), "webhook") || strings.Contains(err.Error(), "parsing STDIN") || strings.Contains(err.Error(), `User "ci"`) {
+				t.Errorf("kubectl's words are in the error: %v", err)
+			}
 		})
 	}
 }
@@ -483,13 +582,11 @@ func TestK8sRootHelpers(t *testing.T) {
 			t.Errorf("%q: %v", der[:4], err)
 		}
 	}
-	for _, b64 := range []string{"%%%", base64.StdEncoding.EncodeToString([]byte("no PEM here"))} {
+	for _, b64 := range []string{"%%%", base64.StdEncoding.EncodeToString([]byte("no PEM here")),
+		base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not DER")}))} {
 		if _, err := k8sOneCert([]byte(b64)); err == nil {
 			t.Errorf("%q parsed", b64)
 		}
-	}
-	if !k8sAlreadyExists(`secrets "x" already exists`) || k8sAlreadyExists("forbidden") {
-		t.Error("k8sAlreadyExists")
 	}
 }
 
@@ -505,6 +602,7 @@ func TestK8sRootRenewFailures(t *testing.T) {
 		{"the Certificate cannot be read", func(f *instFake) {
 			f.set("-n cert-manager get certificates.cert-manager.io aerolvm-root --ignore-not-found -o name", "!forbidden")
 		}, "reading Certificate cert-manager/aerolvm-root"},
+		{"the label cannot be read", func(f *instFake) { f.set(rootLabelGet, "!forbidden") }, "reading Secret cert-manager/aerolvm-root-ca: forbidden"},
 		{"the certificate cannot be read", func(f *instFake) {
 			f.set(`-n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}`, "!forbidden")
 		}, "reading Secret cert-manager/aerolvm-root-ca"},
@@ -545,9 +643,9 @@ func TestK8sRootRenewFailures(t *testing.T) {
 		}, "the root is renewed, but reading Secret cert-manager/aerolvm-data-plane-ca failed"},
 		{"the data-plane CA is not one", func(f *instFake) {
 			f.set(`-n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}`, "bm90IGEgY2VydA==")
-		}, "Secret cert-manager/aerolvm-data-plane-ca, tls.crt"},
+		}, "the root is renewed, but Secret cert-manager/aerolvm-data-plane-ca, tls.crt, is not a certificate"},
 		{"the chain cannot be written", func(f *instFake) {
-			f.set("-n aerolvm-system create secret generic aerolvm-data-plane-ca-chain --from-file=ca.crt=/dev/stdin --dry-run=client -o yaml", "!forbidden")
+			f.set(rootChainMake, "!forbidden")
 		}, "the root is renewed, but writing Secret aerolvm-system/aerolvm-data-plane-ca-chain failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -558,6 +656,102 @@ func TestK8sRootRenewFailures(t *testing.T) {
 				t.Fatalf("err %v, want %q", err, tc.want)
 			}
 			noKey(t, keyPEM, err.Error(), out, notes, f.record())
+			noKeyPiece(t, keyPEM, err.Error(), out, notes, f.record())
+			// After the root's write, a failure says what is done and to
+			// run renew again; before it, nothing was written.
+			replaced := strings.Contains(notes, "re-signed the root")
+			partial := strings.HasPrefix(tc.want, "the root is renewed")
+			if replaced != partial || partial != strings.Contains(err.Error(), "run renew again") {
+				t.Errorf("root written %v, a partial renew %v: %v", replaced, partial, err)
+			}
+		})
+	}
+}
+
+// A root that cannot be made (here, no random serial) stops the install
+// before anything is sent, and a renewal before anything is written.
+func TestK8sRootCannotBeMade(t *testing.T) {
+	fail := func(t *testing.T) {
+		was := k8sSerialRand
+		k8sSerialRand = iotest.ErrReader(errors.New("no entropy"))
+		t.Cleanup(func() { k8sSerialRand = was })
+	}
+
+	t.Run("install", func(t *testing.T) {
+		instPinStubs(t)
+		f := instK3s(t)
+		fail(t)
+		_, notes, err := instRun(t, f, instOptions(f))
+		if err == nil || !strings.Contains(err.Error(), "making the cell's root CA: no entropy") {
+			t.Fatalf("err %v\n%s", err, notes)
+		}
+		if len(f.rootDocs) != 0 || strings.Contains(f.record(), "create -f -") {
+			t.Fatalf("a root was sent:\n%s", f.record())
+		}
+	})
+
+	t.Run("renew", func(t *testing.T) {
+		f, _, _, keyPEM := rootRenewFake(t, 200*24*time.Hour)
+		fail(t)
+		out, notes, err := rootRenew(t, f, false)
+		if err == nil || !strings.Contains(err.Error(), "re-signing the root: no entropy: nothing was written") {
+			t.Fatalf("err %v\n%s", err, notes)
+		}
+		if strings.Contains(f.record(), "replace -f -") {
+			t.Fatalf("written:\n%s", f.record())
+		}
+		noKey(t, keyPEM, err.Error(), out, notes, f.record())
+	})
+}
+
+// rootChainMake is renew's build of the chain Secret.
+const rootChainMake = "-n aerolvm-system create secret generic aerolvm-data-plane-ca-chain --from-file=ca.crt=/dev/stdin --dry-run=client -o yaml"
+
+// A renew that stops after the root's write (the chain Secret failed)
+// says to run renew again, and the run again ends with the chain Secret
+// holding the root the last run wrote: the two converge.
+func TestK8sRootRenewPartialThenAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  string
+		fail string
+	}{
+		{"the chain Secret's write", rootChainMake, "!forbidden"},
+		{"the data-plane CA's read", `-n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.tls\.crt}`, "!forbidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _, _, keyPEM := rootRenewFake(t, 200*24*time.Hour)
+			good, had := f.answers[tc.key]
+			f.set(tc.key, tc.fail)
+			_, notes, err := rootRenew(t, f, false)
+			if err == nil || !strings.Contains(err.Error(), "the root is renewed, but") || !strings.Contains(err.Error(), "run renew again") || !strings.Contains(notes, "re-signed the root") {
+				t.Fatalf("first run: %v\n%s", err, notes)
+			}
+			if had {
+				f.answers[tc.key] = good
+			} else {
+				delete(f.answers, tc.key)
+			}
+			out, notes, err := rootRenew(t, f, false)
+			if err != nil {
+				t.Fatalf("again: %v\n%s", err, notes)
+			}
+			last := f.rootDocs[len(f.rootDocs)-1]
+			var d struct {
+				Data map[string][]byte `json:"data"`
+			}
+			if err := json.Unmarshal(last, &d); err != nil {
+				t.Fatal(err)
+			}
+			root, _ := k8sPEMCerts(d.Data["tls.crt"])
+			chain, err := k8sPEMCerts(f.secrets[k8sChainSecret])
+			if err != nil || len(chain) != 2 || len(root) != 1 || !chain[1].Equal(root[0]) {
+				t.Fatalf("the chain Secret does not hold the root last written: %v %d", err, len(chain))
+			}
+			if !strings.Contains(notes, "updated Secret aerolvm-system/aerolvm-data-plane-ca-chain with the renewed root") {
+				t.Errorf("notes %s", notes)
+			}
+			noKey(t, keyPEM, out, notes, f.record())
 		})
 	}
 }

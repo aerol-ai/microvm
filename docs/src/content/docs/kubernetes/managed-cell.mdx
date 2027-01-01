@@ -253,7 +253,7 @@ The dry run reads the root's certificate only. When less than a year is left, it
 aerolvm k8s root renew --kube-context k3s-lab
 ```
 
-This signs the same key again for 10 more years. It updates the root's Secret and the chain Secret `aerolvm-data-plane-ca-chain`. The key stays the same, so the cell's pins don't change. If the Secret changes while the command runs, it stops and writes nothing.
+This signs the same key again for 10 more years. It updates the root's Secret and the chain Secret `aerolvm-data-plane-ca-chain`. The key stays the same, so the cell's pins don't change. If the Secret changes while the command runs, it stops and writes nothing. It renews only a root the install made: the install record must say so, and the Secret must carry the label `app.kubernetes.io/managed-by: aerolvm-install` that the install writes on it.
 
 **Cells installed before v0.8.3** keep the root cert-manager made for them. cert-manager renews that root, so the command above refuses it. Under such a root, the operator notes on the `Enrolled` condition that the sub-CA has no path length limit. The role pins still keep the sub-CA from signing a gateway or a worker.
 

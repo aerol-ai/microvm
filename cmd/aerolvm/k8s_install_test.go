@@ -140,6 +140,17 @@ func (f *instFake) kubectl(_ context.Context, stdin []byte, args ...string) ([]b
 			// The worst kubectl: its error quotes what it was sent.
 			return nil, &kubectlError{msg: "kubectl " + key + ": error: error parsing STDIN: " + string(stdin)}
 		}
+		if ans[n] == "!ECHO-KEY-PREFIX" {
+			// A webhook that quotes a cut piece of what it was sent: the
+			// first 40 characters of tls.key's base64, no whole form of it.
+			var d struct {
+				Data map[string]string `json:"data"`
+			}
+			_ = json.Unmarshal(stdin, &d)
+			piece := d.Data["tls.key"]
+			piece = piece[:min(40, len(piece))]
+			return nil, &kubectlError{code: 1, msg: "kubectl " + key + `: Error from server: admission webhook "check.example" denied the request: bad value "` + piece + `..."`}
+		}
 		if a, bad := strings.CutPrefix(ans[n], "!"); bad {
 			return nil, errors.New(a)
 		}

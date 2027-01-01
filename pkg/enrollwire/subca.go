@@ -296,30 +296,69 @@ func (s *SubCA) checkSigned(csr *x509.CertificateRequest, want *x509.Certificate
 // The managed install's root has path length 1 (#2783), so a sub-CA
 // signed directly under it is limited, whatever it says itself: a
 // cert-manager CA issuer writes no path length on the CAs it signs.
+//
+// Where more than one certificate in above could be the issuer (two
+// copies of one CA, the same name and key, one limited and one not), it
+// is limited only if every such path is: a verifier that trusts the open
+// copy takes a CA under the sub-CA. So the answer never depends on the
+// order of above, and a disagreement keeps the warning (#2799 review).
+//
+// above comes from a sign-back (up to subcawire.MaxPEMBytes of chain), so
+// the walk is bounded: each certificate's issuers are found once, and the
+// answer for a certificate at a distance is kept. That is O(n²) signature
+// checks, as a single walk up was. A path longer than above holds loops
+// (cross-signed CAs); it counts as not limited, which keeps the warning.
 func PathLimited(sub *x509.Certificate, above []*x509.Certificate) bool {
-	cur, used := sub, make([]bool, len(above))
-	for d := 1; d <= len(above); d++ {
-		next := -1
-		for i, c := range above {
-			if !used[i] && bytes.Equal(c.RawSubject, cur.RawIssuer) && cur.CheckSignatureFrom(c) == nil {
-				next = i
+	n := len(above)
+	cert := func(j int) *x509.Certificate {
+		if j == n {
+			return sub
+		}
+		return above[j]
+	}
+	issuers := make([][]int, n+1)
+	found := make([]bool, n+1)
+	issuersOf := func(j int) []int {
+		if !found[j] {
+			c := cert(j)
+			for i, p := range above {
+				if bytes.Equal(p.RawSubject, c.RawIssuer) && c.CheckSignatureFrom(p) == nil {
+					issuers[j] = append(issuers[j], i)
+				}
+			}
+			found[j] = true
+		}
+		return issuers[j]
+	}
+	memo := map[[2]int]bool{}
+	// limited: every issuer of cert(j) limits it at distance d, or leads
+	// up to one that does. With no issuer in above, nothing limits it.
+	var limited func(j, d int) bool
+	limited = func(j, d int) bool {
+		if d > n {
+			return false
+		}
+		key := [2]int{j, d}
+		if v, ok := memo[key]; ok {
+			return v
+		}
+		ps := issuersOf(j)
+		ok := len(ps) > 0
+		for _, i := range ps {
+			p := above[i]
+			if p.BasicConstraintsValid && (p.MaxPathLen > 0 || p.MaxPathLenZero) && p.MaxPathLen <= d {
+				continue // this path is limited here
+			}
+			if bytes.Equal(p.RawSubject, p.RawIssuer) || !limited(i, d+1) {
+				// A root with no limit for cert(j), or an open path above.
+				ok = false
 				break
 			}
 		}
-		if next < 0 {
-			return false
-		}
-		used[next] = true
-		p := above[next]
-		if p.BasicConstraintsValid && (p.MaxPathLen > 0 || p.MaxPathLenZero) && p.MaxPathLen <= d {
-			return true
-		}
-		if bytes.Equal(p.RawSubject, p.RawIssuer) {
-			return false
-		}
-		cur = p
+		memo[key] = ok
+		return ok
 	}
-	return false
+	return limited(n, 1)
 }
 
 // checkChains: both CAs chain to the anchor, apart.
