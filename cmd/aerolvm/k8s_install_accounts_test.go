@@ -186,3 +186,87 @@ func TestK8sFindCertManagerAccount(t *testing.T) {
 		}
 	}
 }
+
+// #2774: the install trusts one cert-manager controller's account, so two
+// controller-labelled Deployments are refused, before anything changes;
+// a controller that runs as its namespace's default account is used,
+// with a warning about the shared identity; and pod mode with AWS KMS,
+// whose ring-wrap pod names an account the chart makes only in the
+// default mode, is refused at the values check.
+func TestK8sInstallCertManagerAccountRules(t *testing.T) {
+	const deployments = "get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json"
+	const warning = "warning: cert-manager runs as the default account of namespace security"
+	t.Run("two controllers", func(t *testing.T) {
+		f, o := instFoundCertManager(t, "security", "cm-cert-manager")
+		f.set(deployments, `{"items":[
+			{"metadata":{"name":"cm-cert-manager","namespace":"security","labels":{"app.kubernetes.io/version":"v1.19.2"}},"spec":{"template":{"spec":{"serviceAccountName":"cm-cert-manager","containers":[{"image":"quay.io/jetstack/cert-manager-controller:v1.19.2"}]}}}},
+			{"metadata":{"name":"cert-manager","namespace":"other","labels":{"app.kubernetes.io/version":"v1.19.2"}},"spec":{"template":{"spec":{"containers":[{"image":"quay.io/jetstack/cert-manager-controller:v1.19.2"}]}}}}]}`)
+		_, notes, err := instRun(t, f, o)
+		want := "there are 2 cert-manager controllers (Deployments labelled app.kubernetes.io/name=cert-manager, app.kubernetes.io/component=controller: security/cm-cert-manager, other/cert-manager)"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err %v, want %q\n%s", err, want, notes)
+		}
+		for _, no := range []string{"aerolvm-cert-manager-policies", "helm upgrade --install"} {
+			if strings.Contains(f.record(), no) {
+				t.Errorf("the install went on to %q", no)
+			}
+		}
+		if _, err := k8sFindCertManager(context.Background(), f.env()); err == nil {
+			t.Error("k8sFindCertManager took one of two controllers")
+		}
+	})
+	t.Run("the default account", func(t *testing.T) {
+		f, o := instFoundCertManager(t, "security", "")
+		_, notes, err := instRun(t, f, o)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, notes)
+		}
+		if strings.Count(notes, warning) != 1 {
+			t.Errorf("no one warning %q:\n%s", warning, notes)
+		}
+		if !strings.Contains(f.record(), "- { kind: ServiceAccount, name: default, namespace: security }") {
+			t.Error("the policies are not bound to the controller's real account, security/default")
+		}
+	})
+	t.Run("an account of its own", func(t *testing.T) {
+		f, o := instFoundCertManager(t, "security", "cm-cert-manager")
+		_, notes, err := instRun(t, f, o)
+		if err != nil || strings.Contains(notes, "warning: cert-manager runs as the default account") {
+			t.Fatalf("%v\n%s", err, notes)
+		}
+	})
+	t.Run("pod mode with AWS KMS", func(t *testing.T) {
+		f, o := instFoundCertManager(t, "security", "cm-cert-manager")
+		pod := filepath.Join(f.work, "pod.yaml")
+		if err := os.WriteFile(pod, []byte("install:\n  mode: pod\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		o.values = append(o.values, pod)
+		_, notes, err := instRun(t, f, o)
+		want := "your values set install.mode pod, and --key-store awskms wraps the data ring as the nodes' account"
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err %v, want %q\n%s", err, want, notes)
+		}
+		if rec := f.record(); strings.Contains(rec, "helm upgrade --install") || strings.Contains(rec, "apply") {
+			t.Errorf("the install changed something before it refused:\n%s", rec)
+		}
+	})
+	for _, tc := range []struct {
+		keyStore, values string
+		refused          bool
+	}{
+		{"awskms", "install:\n  mode: pod\n", true},
+		{"awskms", "install:\n  mode: default\n", false},
+		{"awskms", "", false},
+		{"vault", "install:\n  mode: pod\n", false},
+		{"openbao", "install:\n  mode: pod\n", false},
+	} {
+		var v map[string]any
+		if err := yaml.Unmarshal([]byte(tc.values), &v); err != nil {
+			t.Fatal(err)
+		}
+		if err := k8sRefuseKeyStoreValues(v, tc.keyStore); (err != nil) != tc.refused {
+			t.Errorf("%s with %q: %v, refused want %v", tc.keyStore, tc.values, err, tc.refused)
+		}
+	}
+}
