@@ -250,8 +250,16 @@ func joinProxyLabel(c *v1.AerolCluster, joins []serverJoin, byID map[string]aero
 	case have != "" && (c.Status.JoinProxyHeaderOnAt != nil || required):
 		// A server not listed yet, or the members unread: a label this
 		// operator put on stays, so a restart never takes it away. One it
-		// did not put on (set by hand) is taken off.
-		return mode, nil
+		// did not put on (set by hand) is taken off. Its value stays too:
+		// turning it required from the spec alone would start the routers
+		// sending (a router sends to a required cell whatever its switch)
+		// with no proof, in this pass, that every server takes the header.
+		// Only a server that runs required already raises it: it needs the
+		// header either way.
+		if required {
+			return joinProxyHeaderRequired, nil
+		}
+		return have, nil
 	}
 	return "", nil
 }

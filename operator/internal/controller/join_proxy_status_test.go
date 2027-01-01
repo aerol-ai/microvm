@@ -1071,3 +1071,37 @@ func TestSeedTargetDroppedByAnOldCRD(t *testing.T) {
 		t.Fatalf("target %+v, conditions %+v", got.Status.JoinProxyTarget, got.Status.Conditions)
 	}
 }
+
+// A label kept while the members are unread (or a server unlisted) keeps
+// its value: the spec turning required does not raise it with no proof,
+// in that pass, that every server takes the header, and no clock starts.
+// The next pass with the members read raises it, and the clock starts
+// then (Fable, #2811).
+func TestJoinProxyKeptLabelKeepsItsValue(t *testing.T) {
+	w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, joinEnv("10.40.102.0/28", "optional"), true)
+	w.pass(t)
+	if l, _ := w.label(t); l != "optional" {
+		t.Fatalf("before: label %q", l)
+	}
+	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})
+	w.api.membersErr = errors.New("down")
+	w.pass(t)
+	if l, _ := w.label(t); l != "optional" || w.c.Status.JoinProxyHeaderRequiredAt != nil || w.c.Status.JoinProxyTarget.ProxyHeader != "optional" {
+		t.Fatalf("members unread: label %q, required since %v, target %+v", l, w.c.Status.JoinProxyHeaderRequiredAt, w.c.Status.JoinProxyTarget)
+	}
+	w.api.membersErr = nil
+	w.now = w.now.Add(time.Minute)
+	w.pass(t)
+	if l, _ := w.label(t); l != "required" || w.c.Status.JoinProxyHeaderRequiredAt == nil || !w.c.Status.JoinProxyHeaderRequiredAt.Time.Equal(w.now) {
+		t.Fatalf("members read: label %q, required since %v, want required from now", l, w.c.Status.JoinProxyHeaderRequiredAt)
+	}
+	// A server that runs required raises a kept label: it needs the header.
+	w = newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, joinEnv("10.40.102.0/28", "required"), true)
+	w.pass(t)
+	w.setLabel(t, "optional")
+	w.api.members = w.api.members[:2]
+	w.pass(t)
+	if l, _ := w.label(t); l != "required" {
+		t.Fatalf("a server runs required, a server unlisted: label %q", l)
+	}
+}
