@@ -71,7 +71,7 @@ These steps run in order. Each one is safe to run again:
 2. **approver-policy.** The same: it uses yours, or installs the pinned one. Then it adds the cell's approval policies. Only the AerolVM operator may get a CA from the cell's root. The pinned approver-policy may approve for the cell's issuers alone; yours approves for the issuers your own settings list, so check them.
 3. **The cell's CAs.** A root and a data-plane CA, through cert-manager. The install approves their first requests on the run that makes them: only requests cert-manager made for those two CAs, from the issuer each names. It records that it did, and never approves on a later run: a renewal, years later, waits for a person (`cmctl approve`). With `--ca existing`, it uses your issuers instead (see [Options](#options)).
 4. **Secrets.** The chain of your data-plane CA, the key store's settings, the Vault token, and the enrollment token.
-5. **The chart.** Your `-f` files first, then the install's own values last, then `helm upgrade --install`. Before helm, it runs `aerolvm k8s preflight` on those values and stops if a check fails.
+5. **The chart.** Your `-f` files first, then the install's own values last, then `helm upgrade --install`. Before helm, it runs `aerolvm k8s preflight` on those values and stops if a check fails. One of those checks is that your network plugin enforces NetworkPolicy.
 6. **The data ring.** A pod makes a new ring and wraps it with your key store. Only the wrapped ring leaves the pod. This runs once: a cell that has a ring keeps it.
 7. **The link.** It waits until the cell links to Aerol, then deletes the spent token. With `--domain`, it also waits for the edge's certificate.
 8. **The check.** It runs `aerolvm k8s verify --no-probes`.
@@ -231,6 +231,7 @@ To test the sandboxes' walls too, run `aerolvm k8s verify --namespace aerolvm-sy
 | `--config <file>` | Takes flags from a YAML file, keyed by flag name. A flag on the command line wins. Tokens cannot go in it. |
 | `--chart <ref> --chart-version <v>` | The chart. By default, the newest one at `oci://ghcr.io/aerol-ai/charts/aerolvm`. |
 | `--no-preflight`, `--no-probes`, `--no-verify` | Skip the preflight, its probe pods, or the check at the end. |
+| `--accept-unenforced-network-policy` | Install even when your network plugin does not enforce NetworkPolicy. Preflight then warns instead of failing, and the install record notes it. See [The install checks the second wall](/kubernetes/networking/#the-install-checks-the-second-wall). |
 
 The install writes down what it made in the ConfigMap `kube-system/aerolvm-install.<namespace>.<release>`. It notes whether it put in cert-manager and approver-policy, and which nodes it labelled. The uninstall reads this ConfigMap.
 

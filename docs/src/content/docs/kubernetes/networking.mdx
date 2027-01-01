@@ -136,6 +136,19 @@ On Kubernetes, a sandbox's traffic leaves with the worker pod's IP. So your clus
 
 The first wall works on every cluster. The second needs a network plugin that enforces NetworkPolicy, such as Calico, Cilium, or the Amazon VPC CNI with network policy turned on. A plugin that does not enforce it ignores the policy.
 
+### The install checks the second wall
+
+Some network plugins ignore NetworkPolicy and say nothing. So in the default mode, `aerolvm k8s preflight`, and the install that runs it, checks that your plugin enforces it. It runs a small listener in a second namespace, on a random port, so that no policy of your cluster's allows it by name. Once the listener takes connections, it starts two short pods on one node of your first worker pool. Both try to reach the listener, every 5 seconds for a minute. One is under a policy that denies all its traffic out, and must not get through by its last try; it stops early once two tries in a row are held back. The other is allowed out, and must get through, which shows the listener answers at all. If the listener stops or restarts during the run, the check proves nothing and says so. The check adds about a minute to preflight, plus the time the listener takes to start.
+
+| Your network plugin | The check |
+|---|---|
+| Calico, Cilium, or the Amazon VPC CNI with its network policy agent on (`enableNetworkPolicy: "true"`) | passes |
+| The Amazon VPC CNI on its defaults, flannel on its own, or k3s started with `--disable-network-policy` and no other enforcer | fails, and the install stops before helm |
+
+The failure names the setting to turn on. If you choose to run with the first wall only, add `--accept-unenforced-network-policy` to `aerolvm k8s install` or `aerolvm k8s preflight`. The check then warns instead of failing, and the install record (`kube-system/aerolvm-install.<namespace>.<release>`) notes `network-policy: not enforced; accepted with --accept-unenforced-network-policy`. A later install that finds the plugin enforcing takes the note off.
+
+With `--no-probes`, the check does not run, and preflight says so. In pod mode, the check does not run either: there, `aerolvm k8s verify` tests the sandbox pods' policies with a probe sandbox.
+
 ### Tell AerolVM your cluster's addresses
 
 AerolVM blocks two lists of addresses for sandboxes:

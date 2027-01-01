@@ -2159,7 +2159,8 @@ managed cell, and check an install against its security rules.
 Usage: aerolvm k8s preflight [-f values.yaml ...] [--chart <ref>] [--version <v>]
                              [--namespace aerolvm] [--release aerolvm]
                              [--kube-context <name>] [--root-ca <file>]
-                             [--no-probes] [--probe-timeout 3m] [--json]
+                             [--no-probes] [--probe-timeout 3m]
+                             [--accept-unenforced-network-policy] [--json]
        aerolvm k8s preflight --cleanup [--kube-context <name>]
 
 preflight renders the chart with your values, as helm install would, and
@@ -2178,8 +2179,11 @@ on. No probe pod is privileged: each runs as a non-root user with every
 capability dropped, as the chart's own preflight container does.
 
 The probes need these rights: create and delete namespaces; create
-configmaps and pods in the probe namespace, and get and list its pods,
-their logs (pods/log) and its serviceaccounts; and create pods in the
+configmaps, networkpolicies and pods in the probe namespace, and get and
+list its pods, their logs (pods/log) and its serviceaccounts; in the
+NetworkPolicy probe's target namespace (the probe namespace's name with
+-target), create services, networkpolicies and pods, get services and
+serviceaccounts, and list pods and endpointslices; and create pods in the
 worker namespace (a server-side dry run, which makes nothing).
 
 Checks, and exits 1 if any fails:
@@ -2238,6 +2242,21 @@ Checks, and exits 1 if any fails:
     whose issuer is not AerolVM's, or matches the API URL's, warns that a
     device may be ending TLS: the AerolVM name is a hint, not a trust
     check.
+  - in default mode, the network plugin enforces NetworkPolicy: two
+    probe pods, on one node of the first worker pool, dial a listener the
+    probe runs in a second namespace, on a random high port, once it
+    takes connections: one under a deny-all egress policy, which must not
+    get through, and one allowed out, which must. Each tries every 5
+    seconds for a minute. The shut pod stops once two tries in a row are
+    held back, and fails the row only if its last try still connects; if
+    the listener did not stay up the whole time, nothing is proven. The
+    chart's NetworkPolicies around the workers and the gateways need
+    it. It fails on the Amazon VPC CNI on its defaults, flannel on its
+    own, and k3s with --disable-network-policy and no other enforcer, or
+    warns with --accept-unenforced-network-policy. With --no-probes it is
+    skipped. It adds about a minute to preflight, and the time the
+    listener takes to start (up to --probe-timeout), so preflight can
+    take about twice --probe-timeout before it gives up.
 INFO rows say what pod mode leaves out and what is not there yet.
 
 Usage: aerolvm k8s install --managed --kube-context <name>
@@ -2260,6 +2279,7 @@ Usage: aerolvm k8s install --managed --kube-context <name>
                            [--cert-manager-manifest <file>] [--config <file>]
                            [--enroll-timeout 30m] [--edge-timeout 10m]
                            [--no-preflight] [--no-probes] [--no-verify] [--dry-run]
+                           [--accept-unenforced-network-policy]
        aerolvm k8s uninstall --managed --kube-context <name> [--namespace aerolvm-system]
                              [--worker-namespace aerolvm-workers] [--release aerolvm]
                              [--cluster aerolvm] [--force-sandboxes] [--force-cert-manager]
@@ -2288,7 +2308,9 @@ is safe to run again; a re-run goes on from where a run stopped:
     workers use: no AWS key goes in the cluster;
   - the enrollment token in a Secret, until the cell has linked;
   - the values (your -f files first, the install's last), k8s preflight on
-    them, then helm upgrade --install;
+    them, then helm upgrade --install; a network plugin that does not
+    enforce NetworkPolicy stops it, unless --accept-unenforced-network-policy,
+    which the install record notes;
   - the data ring, once, wrapped by the key store in a pod: the plain ring
     never leaves it;
   - waits for the cell to link (condition Enrolled), deletes the spent

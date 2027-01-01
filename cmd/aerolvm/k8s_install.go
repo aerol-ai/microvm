@@ -98,6 +98,10 @@ type k8sInstallOptions struct {
 	noProbes        bool
 	noVerify        bool
 	probeTimeout    time.Duration
+	// acceptUnenforcedNP is --accept-unenforced-network-policy: the install
+	// goes on when the network plugin does not enforce NetworkPolicy, and
+	// its record says so (preflight).
+	acceptUnenforcedNP bool
 
 	apiURL, joinURL, enrollURL string
 	endpoints                  []string
@@ -1487,17 +1491,27 @@ func (i *k8sInstaller) preflight(ctx context.Context) error {
 		return nil
 	}
 	if o.dryRun {
-		fmt.Fprintf(i.plan, "would run: aerolvm k8s preflight --namespace %s --release %s --chart %s --version %s %s\n",
-			o.namespace, o.release, o.chart, o.chartVersion, strings.Join(i.valueArgs(), " "))
+		accept := ""
+		if o.acceptUnenforcedNP {
+			accept = " " + k8sNetpolAccept
+		}
+		fmt.Fprintf(i.plan, "would run: aerolvm k8s preflight --namespace %s --release %s --chart %s --version %s %s%s\n",
+			o.namespace, o.release, o.chart, o.chartVersion, strings.Join(i.valueArgs(), " "), accept)
+		fmt.Fprintln(i.plan, k8sNetpolPlan(o))
 		return nil
 	}
 	i.step("running k8s preflight")
 	po := k8sPreflightOptions{namespace: o.namespace, release: o.release, chart: o.chart, version: o.chartVersion,
 		values: append(slices.Clone(o.values), i.valuesFile), noProbes: o.noProbes, probeTimeout: o.probeTimeout,
-		probeNS: k8sProbeNamespace(), probeNSAsked: new(atomic.Bool)}
+		probeNS: k8sProbeNamespace(), probeNSAsked: new(atomic.Bool), acceptUnenforcedNP: o.acceptUnenforcedNP}
 	var failed []string
-	for _, ch := range k8sPreflight(ctx, i.env, po) {
+	unenforced, enforced := false, false
+	for _, ch := range k8sInstallPreflight(ctx, i.env, po) {
+		enforced = enforced || ch.Name == k8sRuleNetpol && ch.Result == k8sPass
 		switch {
+		case ch.Name == k8sRuleNetpol && ch.Result == k8sWarn:
+			unenforced = true
+			i.step("warning: preflight: %s: %s", ch.Name, ch.Detail)
 		case ch.Result == k8sFail && i.ringPending(ch):
 			i.step("preflight: %s: the data ring comes after helm", ch.Name)
 		case ch.Result == k8sFail:
@@ -1509,8 +1523,45 @@ func (i *k8sInstaller) preflight(ctx context.Context) error {
 	if len(failed) > 0 {
 		return fmt.Errorf("k8s preflight failed, so nothing was installed with helm:\n  - %s", strings.Join(failed, "\n  - "))
 	}
-	return nil
+	return i.recordNetpol(ctx, unenforced, enforced)
 }
+
+// k8sInstallPreflight is the preflight the install runs: k8sPreflight,
+// which tests stand in for.
+var k8sInstallPreflight = k8sPreflight
+
+// k8sNetpolPlan is the dry run's line for the NetworkPolicy check.
+func k8sNetpolPlan(o *k8sInstallOptions) string {
+	switch {
+	case o.noProbes:
+		return "would not check, in the default mode, that the network plugin enforces NetworkPolicy: --no-probes"
+	case o.acceptUnenforcedNP:
+		return "would check, in the default mode, that the network plugin enforces NetworkPolicy (two probe pods, one under a deny-all policy), and go on if it does not (" + k8sNetpolAccept + "), noting that in the install record"
+	}
+	return "would check, in the default mode, that the network plugin enforces NetworkPolicy (two probe pods, one under a deny-all policy), and stop if it does not"
+}
+
+// recordNetpol notes in the install record that the network plugin does
+// not enforce NetworkPolicy and that this was accepted
+// (--accept-unenforced-network-policy), or takes the note off once a run
+// finds it enforced: only a PASS does, never a row that proved nothing (a
+// SKIP, --no-probes, pod mode).
+func (i *k8sInstaller) recordNetpol(ctx context.Context, unenforced, enforced bool) error {
+	const key = "network-policy"
+	switch {
+	case unenforced && i.mark.data[key] != k8sNetpolAccepted:
+		i.mark.data[key] = k8sNetpolAccepted
+	case enforced && i.mark.data[key] != "":
+		delete(i.mark.data, key)
+	default:
+		return nil
+	}
+	return i.writeMarker(ctx)
+}
+
+// k8sNetpolAccepted is the install record's note of an accepted network
+// plugin that does not enforce NetworkPolicy.
+const k8sNetpolAccepted = "not enforced; accepted with " + k8sNetpolAccept
 
 // ringPending is the one preflight failure expected before helm: the
 // wrapped data ring is not there yet, as the install makes it after helm.

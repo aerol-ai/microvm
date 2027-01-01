@@ -153,6 +153,10 @@ type pfProbePod struct {
 	exit        map[string]int
 	wait        map[string]string
 	unscheduled string
+	// For the NetworkPolicy probe's listener: its restart count, and Ready
+	// taken away.
+	restarts int
+	notReady bool
 }
 
 type probeFake struct {
@@ -166,6 +170,60 @@ type probeFake struct {
 	render  string
 	// listErr is what kubectl get pods fails with, when set.
 	listErr error
+	// The NetworkPolicy probe's listener, once made: its pod (Running and
+	// Ready when unset), and the EndpointSlice read that first has a
+	// ready address (sliceReadyAt; 0 never). slices counts the reads.
+	listener        pfProbePod
+	listenerUnready bool
+	// listenerAfter, when set, is the listener once the dialers are made.
+	listenerAfter        *pfProbePod
+	sliceReadyAt, slices int
+	// onCreate runs on each kubectl create, with the object's Kind/name.
+	onCreate func(key string)
+}
+
+// targetReady says whether the listener's Service has had a ready address.
+func (f *probeFake) targetReady() bool { return f.sliceReadyAt > 0 && f.slices >= f.sliceReadyAt }
+
+// target answers the listener's pod list and its EndpointSlices, unless
+// f.kube has the call (an error).
+func (f *probeFake) target(ctx context.Context, args ...string) ([]byte, bool, error) {
+	call := strings.Join(args, " ")
+	if _, ok := f.kube[call]; ok {
+		return nil, false, nil
+	}
+	switch call {
+	case "get pods -n " + pfNetpolNS + " -o json":
+		if f.created["Pod/"+k8sNetpolTarget] == nil {
+			return []byte(`{"items":[]}`), true, nil
+		}
+		p := f.listener
+		if f.listenerAfter != nil && f.created["Pod/"+k8sNetpolShut] != nil {
+			p = *f.listenerAfter
+		}
+		var cs, conds []any
+		for c, reason := range p.wait {
+			cs = append(cs, map[string]any{"name": c, "state": map[string]any{"waiting": map[string]any{"reason": reason, "message": reason + " for the image"}}})
+		}
+		if p.restarts > 0 {
+			cs = append(cs, map[string]any{"name": "listen", "restartCount": p.restarts, "state": map[string]any{}})
+		}
+		if p.unscheduled != "" {
+			conds = append(conds, map[string]any{"type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": p.unscheduled})
+		}
+		if !f.listenerUnready && !p.notReady && p.unscheduled == "" {
+			conds = append(conds, map[string]any{"type": "Ready", "status": "True"})
+		}
+		raw, err := json.Marshal(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": k8sNetpolTarget},
+			"status": map[string]any{"phase": k8sOr(p.phase, "Running"), "conditions": conds, "containerStatuses": cs}}}})
+		return raw, true, err
+	case "get endpointslices -n " + pfNetpolNS + " -l kubernetes.io/service-name=" + k8sNetpolTarget + " -o json":
+		f.slices++
+		raw, err := json.Marshal(map[string]any{"items": []any{map[string]any{"endpoints": []any{
+			map[string]any{"addresses": []any{"10.42.1.9"}, "conditions": map[string]any{"ready": f.targetReady()}}}}}})
+		return raw, true, err
+	}
+	return nil, false, nil
 }
 
 func newProbeFake() *probeFake {
@@ -186,15 +244,26 @@ func newProbeFake() *probeFake {
 			"logs -n " + pfProbeNS + " operator -c api":                pfDial("api.a.example:443", "ok", "", "TCP and TLS: a certificate for api.a.example, issued by Bank Web CA, which checks against the CA bundle given", pfPeer("Bank Web CA", "Bank", "api")),
 			"logs -n " + pfProbeNS + " pool-general-1 -c machine":      pfMachineOK,
 			"logs -n " + pfProbeNS + " pool-general-1 -c join":         pfAt(pfDial("join.a.example:8443", "ok", "", "TCP and TLS", pfPeer("aerolvm-cluster-ca", "AerolVM", "cell")), "203.0.113.7:8443"),
+			// The NetworkPolicy probe: its target namespace and Service, the
+			// pod allowed out reaches the listener, and the plugin drops the
+			// one under the deny-all policy.
+			"get serviceaccount default -n " + pfNetpolNS + " -o name":                                "serviceaccount/default",
+			"get service " + k8sNetpolTarget + " -n " + pfNetpolNS + " -o jsonpath={.spec.clusterIP}": pfNetpolIP,
+			"delete namespace " + pfNetpolNS + " --wait=false --ignore-not-found":                     "namespace deleted",
+			"logs -n " + pfProbeNS + " " + k8sNetpolOpen + " -c dial":                                 pfDial(pfNetpolTarget, "fail", "tls", pfNetpolNoTLS, ""),
+			"logs -n " + pfProbeNS + " " + k8sNetpolShut + " -c dial":                                 pfDial(pfNetpolTarget, "fail", "tcp", pfNetpolDropped, ""),
 		},
 		pods: map[string]pfProbePod{
 			"gateways":       {phase: "Succeeded", exit: ok("link", "join")},
 			"operator":       {phase: "Succeeded", exit: ok("api")},
 			"pool-general-1": {phase: "Succeeded", exit: ok("machine", "join")},
+			k8sNetpolOpen:    {phase: "Succeeded", exit: ok(k8sNetpolRole)},
+			k8sNetpolShut:    {phase: "Succeeded", exit: ok(k8sNetpolRole)},
 		},
-		refuse:  map[string]string{},
-		created: map[string]map[string]any{},
-		render:  pfProbeRender,
+		refuse:       map[string]string{},
+		created:      map[string]map[string]any{},
+		render:       pfProbeRender,
+		sliceReadyAt: 1,
 	}
 	return f
 }
@@ -219,10 +288,16 @@ func (f *probeFake) in(_ context.Context, stdin []byte, args ...string) ([]byte,
 	if e, ok := f.refuse[key]; ok {
 		return nil, errors.New(e)
 	}
+	if f.onCreate != nil {
+		f.onCreate(key)
+	}
 	return []byte("created"), nil
 }
 
 func (f *probeFake) run(ctx context.Context, args ...string) ([]byte, error) {
+	if raw, ok, err := f.target(ctx, args...); ok {
+		return raw, err
+	}
 	if strings.Join(args, " ") == "get pods -n "+pfProbeNS+" -o json" {
 		if f.listErr != nil {
 			return nil, f.listErr
@@ -273,6 +348,9 @@ func pfShortWaits(t *testing.T) {
 	poll, sa := k8sProbePoll, k8sProbeSAWait
 	t.Cleanup(func() { k8sProbePoll, k8sProbeSAWait = poll, sa })
 	k8sProbePoll, k8sProbeSAWait = time.Millisecond, 20*time.Millisecond
+	port := k8sNetpolPort
+	t.Cleanup(func() { k8sNetpolPort = port })
+	k8sNetpolPort = func() int { return pfNetpolPort }
 }
 
 // A remote cell's proxy (#2128): the chart gives the operator, the
@@ -611,7 +689,7 @@ func TestK8sPreflightProbes(t *testing.T) {
 			run := f.run
 			env := f.env()
 			env.kubectl = func(ctx context.Context, args ...string) ([]byte, error) {
-				if args[0] == "delete" {
+				if args[0] == "delete" && len(args) > 2 && args[2] == pfProbeNS {
 					deleted = true
 				}
 				return run(ctx, args...)
@@ -711,7 +789,7 @@ func TestK8sPreflightProbesCancel(t *testing.T) {
 		if args[0] == "get" && args[1] == "pods" {
 			cancel()
 		}
-		if args[0] == "delete" {
+		if args[0] == "delete" && len(args) > 2 && args[2] == pfProbeNS {
 			delErr = c.Err()
 		}
 		return run(c, args...)
@@ -799,7 +877,7 @@ func TestK8sPreflightCommandInterrupt(t *testing.T) {
 				h.interrupt <- os.Interrupt
 				<-ctx.Done()
 			}
-			if args[0] == "delete" {
+			if args[0] == "delete" && len(args) > 2 && args[2] == pfProbeNS {
 				deleted <- struct{}{}
 			}
 			return f.run(ctx, args...)

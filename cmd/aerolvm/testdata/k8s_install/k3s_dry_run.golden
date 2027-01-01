@@ -234,6 +234,7 @@ cluster:
         vaultTokenSecret: aerolvm-vault-token
       subCAIssuerRef: { kind: ClusterIssuer, name: aerolvm-root }
 would run: aerolvm k8s preflight --namespace aerolvm-system --release aerolvm --chart oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.1 -f <work>/values-managed.yaml
+would check, in the default mode, that the network plugin enforces NetworkPolicy (two probe pods, one under a deny-all policy), and stop if it does not
 would run: helm upgrade --install aerolvm oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.1 --namespace aerolvm-system -f <work>/values-managed.yaml --wait --timeout 10m --kube-context k3s
 would run: kubectl -n aerolvm-system delete pod aerolvm-ring-wrap --ignore-not-found
 would run: kubectl apply -f - <<EOF
