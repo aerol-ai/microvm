@@ -8,11 +8,12 @@ import (
 
 // unRow is one object as k8sLeftColumns prints it: kind, namespace, name,
 // then (optional, in order) the app.kubernetes.io/name and /instance
-// labels, the aerolvm.io/cluster label, and helm's release-name and
-// release-namespace annotations.
+// labels, the aerolvm.io/cluster label, helm's release-name and
+// release-namespace annotations, and the aerolvm.io/cluster-namespace
+// label.
 func unRow(kind, ns, name string, marks ...string) string {
 	cols := append([]string{kind, ns, name}, marks...)
-	for len(cols) < 8 {
+	for len(cols) < 9 {
 		cols = append(cols, "")
 	}
 	return strings.Join(cols, "\t") + "\n"
@@ -153,13 +154,15 @@ func unFor(record map[string]string, ns, workers string) *k8sUninstaller {
 
 // Lines that are not one object as k8sLeftColumns prints it are skipped.
 func TestK8sParseLeft(t *testing.T) {
-	for _, line := range []string{"", "Namespace\t\t", "a\tb\tc", "\tns\tname\t\t\t\t\t", "Pod\tns\t\t\t\t\t\t"} {
+	for _, line := range []string{"", "Namespace\t\t", "a\tb\tc", "\tns\tname\t\t\t\t\t\t", "Pod\tns\t\t\t\t\t\t\t",
+		// The eight columns from before the namespace label: not this format.
+		"Pod\tns\tp\tn\ti\tc\tr\trn"} {
 		if _, ok := k8sParseLeft(line); ok {
 			t.Errorf("%q parsed", line)
 		}
 	}
-	o, ok := k8sParseLeft("Pod\tns\tp\tn\ti\tc\tr\trn\r")
-	if !ok || o != (k8sLeftObject{kind: "Pod", ns: "ns", name: "p", appName: "n", instance: "i", cell: "c", helmRelease: "r", helmReleaseNS: "rn"}) {
+	o, ok := k8sParseLeft("Pod\tns\tp\tn\ti\tc\tr\trn\tcn\r")
+	if !ok || o != (k8sLeftObject{kind: "Pod", ns: "ns", name: "p", appName: "n", instance: "i", cell: "c", helmRelease: "r", helmReleaseNS: "rn", cellNS: "cn"}) {
 		t.Errorf("%+v %v", o, ok)
 	}
 }
