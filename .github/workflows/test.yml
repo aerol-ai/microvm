@@ -297,6 +297,9 @@ jobs:
             operator:
               - 'operator/**'
               - 'charts/**'
+              # The install's rendered values, which the operator's dataRing
+              # check reads (TestManagedInstallValuesPassDataRingCheck).
+              - 'cmd/aerolvm/testdata/k8s_install/**'
               - 'pkg/upgradewire/**'
               - '.github/workflows/test.yml'
             # The agent-sandbox API against a real client-go informer: its own

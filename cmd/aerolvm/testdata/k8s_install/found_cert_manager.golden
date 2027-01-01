@@ -6,7 +6,7 @@ kubectl get namespace aerolvm-system --ignore-not-found -o name
 kubectl get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}
 helm show values oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.1
 kubectl get crd aerolclusters.aerolvm.io --ignore-not-found -o name
-kubectl -n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name
+kubectl -n aerolvm-system get secret aerolvm-data-ring-wrapped --ignore-not-found -o name
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
 kind: ConfigMap
@@ -272,7 +272,7 @@ cluster:
       enrollURL: "https://enroll.aerol.example"
       dataPlaneCASecret: aerolvm-data-plane-ca-chain
       dataRing:
-        wrappedKeySecret: aerolvm-data-ring
+        wrappedKeySecret: aerolvm-data-ring-wrapped
         keyStoreSecret: aerolvm-key-store
         provider: awskms
       subCAIssuerRef: { kind: Issuer, name: bank-root }
@@ -348,12 +348,12 @@ spec:
 kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.phase}
 kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.phase}
 kubectl -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.containerStatuses[0].state.terminated.message}
-kubectl -n aerolvm-system create secret generic aerolvm-data-ring --from-file=wrapped=/dev/stdin --dry-run=client -o yaml <<< (26 bytes)
+kubectl -n aerolvm-system create secret generic aerolvm-data-ring-wrapped --from-file=wrapped=/dev/stdin --dry-run=client -o yaml <<< (26 bytes)
 kubectl create -f -
 apiVersion: v1
 kind: Secret
 metadata:
-  name: aerolvm-data-ring
+  name: aerolvm-data-ring-wrapped
 ---- end
 kubectl -n aerolvm-workers delete pod aerolvm-ring-wrap --ignore-not-found
 kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s

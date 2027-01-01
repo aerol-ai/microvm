@@ -485,7 +485,7 @@ func oneLine(s string) string {
 func (un *k8sUninstaller) othersIn(ctx context.Context, ns string) (others, unread []string, err error) {
 	u := un.u
 	objs, unread := un.readNSObjects(ctx, ns)
-	installSecrets := []string{k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret}
+	installSecrets := []string{k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret, k8sLegacyRingSecret}
 	byKey := map[string]int{}
 	certSecrets := map[string]bool{}
 	for name := range un.certSecrets[ns] {
@@ -620,7 +620,7 @@ func (un *k8sUninstaller) removeCellObjects(ctx context.Context, ns string) erro
 			return err
 		}
 	}
-	names := []string{k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret}
+	names := []string{k8sTokenSecret, k8sChainSecret, k8sKeyStoreSecret, k8sVaultTokenSecret, k8sVaultCASecret, k8sRingSecret, k8sLegacyRingSecret}
 	if ns != un.u.namespace {
 		names = nil
 	}

@@ -228,7 +228,7 @@ cluster:
       enrollURL: "https://enroll.aerol.example"
       dataPlaneCASecret: aerolvm-data-plane-ca-chain
       dataRing:
-        wrappedKeySecret: aerolvm-data-ring
+        wrappedKeySecret: aerolvm-data-ring-wrapped
         keyStoreSecret: aerolvm-key-store
         provider: vault
         vaultTokenSecret: aerolvm-vault-token
@@ -275,6 +275,6 @@ spec:
       terminationMessagePolicy: FallbackToLogsOnError
   volumes: [{ name: ring, emptyDir: { medium: Memory } }, { name: vault-token, secret: { secretName: aerolvm-vault-token } }]
 EOF
-would create Secret aerolvm-system/aerolvm-data-ring, key wrapped, from the pod's termination message (create only, never apply)
+would create Secret aerolvm-system/aerolvm-data-ring-wrapped, key wrapped, from the pod's termination message (create only, never apply)
 would run: kubectl -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s
 would run: kubectl -n aerolvm-system delete secret aerolvm-enrollment-token --ignore-not-found
