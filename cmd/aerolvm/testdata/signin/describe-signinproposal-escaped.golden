@@ -5,7 +5,7 @@ Status:           Pending
 Base version:     7
 Becomes version:  8
 SHA-256:          5feaf23ed0589d1eff9df0ba1dbad91605dea47705193e450605aa8d86c9aa53
-Proposer:         console:\u{202E}ops\u{1B}[2J (as Aerol's console names it; nothing on your side checks it)
+Proposer:         console:\u{202E}ops\u{1B}[2J (as Aerol names it; nothing on your side checks it)
 Created:          2026-12-26T10:00:00Z (120m ago)
 Expires:          2026-12-28T10:00:00Z (in 46h)
 Current version:  7 (console\u{1B}[31m, proposal p-0\u{202E})

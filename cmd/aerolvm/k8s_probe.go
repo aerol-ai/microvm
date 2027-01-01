@@ -27,7 +27,7 @@ import (
 //   - the gateways dial the link endpoints and the join URL;
 //   - the operator dials the API URL, checked against caBundleSecret or
 //     the system roots, as the operator checks it; and, on a cell
-//     installed from Aerol's console, the enrollment URL, against the
+//     that Aerol manages, the enrollment URL, against the
 //     system roots, as the operator's trade does (pkg/enrollwire);
 //   - each worker pool runs the worker pod's own preflight container (in
 //     default mode: cgroup v2, the kernel, br_netfilter, KVM or Nitro, and

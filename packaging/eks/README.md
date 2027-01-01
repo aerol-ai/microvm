@@ -271,16 +271,15 @@ In managed mode, Aerol runs the orchestrator, and this stack's cluster runs
 only the gateways and workers (`plans/managed-sandbox-plane.md`, Phase 6
 item 1). It takes five inputs, and either all five are set, or none:
 
-- The Aerol console's launch link fills in four addresses: the
+- Aerol gives you four addresses with the enrollment token: the
   orchestrator's three (`ApiUrl`, `JoinUrl`, `LinkEndpoints`), and the
   address where the cell trades its token for its link (`EnrollUrl`).
-- You paste the fifth, the one-time `EnrollmentToken`, from the Aerol
-  console, which shows it once. The launch link never carries the token: a
-  URL lands in browser history, proxy logs and screenshots, and NoEcho does
-  not hide it there.
+- You paste the fifth, the one-time `EnrollmentToken` Aerol gives you.
+  It is shown once. Never put it in a URL: a URL lands in browser
+  history, proxy logs and screenshots, and NoEcho does not hide it there.
 
 The input check takes a managed stack (`TestEKSStackInputCheck`, case
-"managed mode with a launch link and a token"). It refuses a new managed
+"managed mode with the four addresses and a token"). It refuses a new managed
 stack when:
 
 - some of the five inputs are set but not all (the template's rule
@@ -312,7 +311,7 @@ With the five inputs, the installer makes the cluster a remote cell:
 - It guards the cell's root CA. cert-manager's own approval is off, and
   approver-policy lets only the operator get a CA under the root
   (`TestEKSStackIssuerGuardPolicies`, `TestEKSStackIssuerGuardInstall`).
-- With a public name (`Domain` and `AcmeDnsHost`, from the launch link),
+- With a public name (`Domain` and `AcmeDnsHost`, which Aerol gives you),
   it installs the AWS Load Balancer Controller. The controller puts an
   internet-facing Network Load Balancer in front of the gateways. Then
   the installer waits for the edge's certificate
@@ -350,11 +349,12 @@ With the five inputs, the installer makes the cluster a remote cell:
 - **`EnrollUrl` stays as it was made.** A cell belongs to the Aerol
   service it enrolled with, so the input check refuses an update that
   changes `EnrollUrl` (a trailing slash does not count). To move a cell to
-  another Aerol service, make a new stack from the console's launch link.
+  another Aerol service, make a new stack with that service's addresses
+  and token.
 - **The public name stays as it was made.** The input check refuses an
   update that changes `Domain` or `AcmeDnsHost` on a running stack
   (`check_edge`): the cell's certificate and load balancer are for that
-  name. For another name, make a new stack from the launch link.
+  name. For another name, make a new stack.
 - **AWS roles for sandboxes stay on.** The input check refuses turning
   `SandboxCloudIdentity` off on a running stack (`check_issuer`): every
   role that trusts the sandboxes' issuer would stop working.

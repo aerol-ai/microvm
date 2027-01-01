@@ -389,7 +389,7 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	case o.kubeContext == "" && !o.dryRun:
 		return usage("--kube-context is required: name the cluster this installs into, as kubectl config get-contexts lists it, so a changed current context cannot send it elsewhere")
 	case o.apiURL == "" || o.joinURL == "" || endpoints == "" || o.enrollURL == "":
-		return usage("--api-url, --join-url, --endpoints and --enroll-url are required: Aerol's console shows them with the enrollment token")
+		return usage("--api-url, --join-url, --endpoints and --enroll-url are required: Aerol gives them with the enrollment token")
 	case !strings.HasPrefix(o.apiURL, "https://") || !strings.HasPrefix(o.joinURL, "https://") || !strings.HasPrefix(o.enrollURL, "https://"):
 		return usage("--api-url, --join-url and --enroll-url must be https://")
 	case o.domain != "" && o.acmeDNSHost == "":
@@ -571,7 +571,7 @@ func runK8sInstall(ctx context.Context, a *app, args []string) int {
 	case o.dryRun:
 		a.note("aerolvm: dry run: nothing was changed")
 	default:
-		a.note("aerolvm: the cell is installed and linked to Aerol. Sign in with aerolvm login (Aerol's console or your SSO) to make sandboxes, and run aerolvm k8s verify --namespace %s --worker-namespace %s to probe the sandboxes' walls", o.namespace, o.workerNamespace)
+		a.note("aerolvm: the cell is installed and linked to Aerol. Sign in with aerolvm login (your SSO or an API token) to make sandboxes, and run aerolvm k8s verify --namespace %s --worker-namespace %s to probe the sandboxes' walls", o.namespace, o.workerNamespace)
 	}
 	return exitOK
 }

@@ -141,7 +141,7 @@ func eksEdgeFiles(t *testing.T) map[string]string {
 	return files
 }
 
-// The same with the edge (Domain and AcmeDnsHost from the launch link):
+// The same with the edge (Domain and AcmeDnsHost, which Aerol gives):
 // the installer's /tmp/values-edge.yaml, then the install's values, renders a
 // remote cell whose gateways sit behind an internet-facing Network Load
 // Balancer that keeps the clients' addresses, with the edge's certificate

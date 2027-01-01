@@ -673,11 +673,11 @@ func k8sPreflightRemoteSecrets(ctx context.Context, env k8sEnv, ns string, remot
 	const name = k8sPreSecrets
 	var bad, ok []string
 	if token := k8sDigStr(remote, "enrollmentTokenSecret", "name"); token != "" {
-		// A cell installed from Aerol's console trades a one-time token
+		// A cell that Aerol manages trades a one-time token
 		// for its credential (operator enroll.go), and gets the root of
 		// its sign-back from dataPlaneCASecret.
 		if why := k8sSecretNeeds(ctx, env, ns, token, "token"); why != "" {
-			bad = append(bad, why+" (the one-time enrollment token from Aerol's console)")
+			bad = append(bad, why+" (the one-time enrollment token Aerol gave you)")
 		} else {
 			ok = append(ok, token)
 		}

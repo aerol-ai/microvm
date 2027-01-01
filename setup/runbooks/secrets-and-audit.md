@@ -2768,8 +2768,9 @@ needed.
 
 ### Approve a sign-in change
 
-No alert: this is the routine path. In a remote cell, Aerol's console
-proposes each change to the identity file, and the customer's admin
+No alert: this is the routine path. In a remote cell, Aerol proposes
+each change to the identity file (planned: it proposes none yet), and
+the customer's admin
 approves it at one of the customer's gateways. No node uses a proposal
 before then. The CLI steps are in the docs:
 [Approve a sign-in change on a remote cell](https://microvm.aerol.ai/cli/#approve-a-sign-in-change-on-a-remote-cell).
@@ -2783,7 +2784,7 @@ Before you approve:
    team asked Aerol for.
 2. Every check must PASS. A FAIL stops the approval, and nothing is
    approved.
-3. The proposer is what Aerol's console says; nothing on your side checks
+3. The proposer is the name Aerol gives it; nothing on your side checks
    it. When in doubt, confirm the change with Aerol through your own
    channel.
 

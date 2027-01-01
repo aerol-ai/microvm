@@ -277,7 +277,7 @@ workers and sandboxes, uses more.
   and renew it.
 - **The approved identity file (Phase 4i).** B's identity file comes from
   B's own Helm values (`identity.file.existingConfigMap`). In the design,
-  Aerol's console proposes it on A and B's admin approves it at a B
+  Aerol proposes it on A and B's admin approves it at a B
   gateway. That path is not built yet (#2168); the lab moves to it when it
   lands.
 - **Fetching the issuer's keys.** The identity file gives Dex's keys in a

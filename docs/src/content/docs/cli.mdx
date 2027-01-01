@@ -524,7 +524,7 @@ aerolvm get nodes --context prod
 
 ### Approve a sign-in change on a remote cell
 
-On a remote cell, where Aerol runs the servers and you run the gateways and workers, your identity file says which identity providers your people sign in with, and which groups get which role. Aerol's console can propose a change to it. No node uses a change until an admin of yours approves it at one of your gateways. The gateway signs your approval with your approval key, which only your gateways hold.
+On a remote cell, where Aerol runs the servers and you run the gateways and workers, your identity file says which identity providers your people sign in with, and which groups get which role. Aerol will be able to propose a change to it. That is planned, and Aerol proposes none yet: until then, you change the file in your Helm values. No node uses a proposed change until an admin of yours approves it at one of your gateways. The gateway signs your approval with your approval key, which only your gateways hold.
 
 This has no SDK method. Approving is a person's decision, made with the CLI. Aerol's own credentials cannot approve.
 
@@ -555,7 +555,7 @@ Each proposal has a status:
 - **Expired:** it waited more than 72 hours. Ask Aerol to propose it again if you still want it.
 - **ApprovedNotTaken:** you approved it, and the cell has not taken it yet. Your gateways send it to the cell again on every pass, so you need to do nothing. `aerolvm identity-file` shows when the cell takes it.
 
-The proposer is what Aerol's console says. Nothing on your side checks it, so judge the change by its file and its checks.
+The proposer is the name Aerol gives it. Nothing on your side checks it, so judge the change by its file and its checks.
 
 A proposed change may not add an issuer's `jwks_file` or change one: you cannot see which keys a file on your nodes holds. Set those in your Helm values. A change to the identity file in your Helm values needs no approval: a gateway signs it by itself as the next version. If a check refuses it, the `SandboxdIdentityHelmChangeRefused` alert fires, and `aerolvm identity-file helm` shows why.
 

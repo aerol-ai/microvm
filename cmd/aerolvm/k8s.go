@@ -2197,7 +2197,7 @@ Checks, and exits 1 if any fails:
   - on a remote cell, the Secrets the values name exist with their keys:
     the enrollment credential, the CA bundle, and the data ring's wrapped
     key and key store settings (which must hold no credential). On a cell
-    from Aerol's console, the one-time enrollment token in place of the
+    that Aerol manages, the one-time enrollment token in place of the
     credential (by key name; its value is never read), and the chain in
     dataPlaneCASecret: your data-plane CA first, on rolePins.dataPlane,
     your root last, and no CA in it with name limits;
@@ -2230,7 +2230,7 @@ Checks, and exits 1 if any fails:
     reach the link endpoints and the join URL, and each worker pool the
     join URL (DNS, TCP and TLS); the operator reaches the API URL, its
     certificate checked against caBundleSecret or the system roots, and,
-    on a cell from Aerol's console, the enrollment URL against the system
+    on a cell that Aerol manages, the enrollment URL against the system
     roots. With an enrollment token and no caBundleSecret, an API URL
     certificate from a root the system roots lack only warns, as the trade
     brings the CA bundle; a wrong name or a date out of range still fails;
@@ -2391,7 +2391,7 @@ Checks, and exits 1 if any fails:
   - on a remote cell, each gateway holds its link to the control cell
     (cluster_link on its /health, read through the API server's pod
     proxy; for a gateway whose link is down, the last failed dial in its
-    log), and a cell installed from Aerol's console is Enrolled (Linked).
+    log), and a cell that Aerol manages is Enrolled (Linked).
     A /health it cannot read is "not proven" (a skip). It needs get on
     pods/proxy and pods/log in the release namespace;
   - no pod holds a DNS provider token (Secret volumes may mount only

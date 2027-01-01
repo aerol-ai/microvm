@@ -7,7 +7,7 @@ import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
 
 A **managed cell** runs your gateways, your workers and every sandbox in your own Kubernetes cluster. Aerol runs the orchestrator, the servers that decide where sandboxes run. Your cluster dials out to Aerol on port 443. Nothing dials in.
 
-`aerolvm k8s install --managed` puts a managed cell on any Kubernetes 1.30 or later: k3s, kubeadm, AKS, GKE or EKS. It installs what the cell needs, links the cell to Aerol with the one-time token from Aerol's console, and checks the result. The [one-click EKS stack](/kubernetes/eks/) runs this same command for its managed mode. `aerolvm k8s uninstall --managed` takes the cell off again.
+`aerolvm k8s install --managed` puts a managed cell on any Kubernetes 1.30 or later: k3s, kubeadm, AKS, GKE or EKS. It installs what the cell needs, links the cell to Aerol with the one-time enrollment token Aerol gives you, and checks the result. The [one-click EKS stack](/kubernetes/eks/) runs this same command for its managed mode. `aerolvm k8s uninstall --managed` takes the cell off again.
 
 <Aside type="caution" title="Preview">
 The managed sandbox plane is a preview. It is not ready for production yet.
@@ -17,7 +17,7 @@ The managed sandbox plane is a preview. It is not ready for production yet.
 
 - A Kubernetes cluster, version 1.30 or later, and a kube context for it with cluster-admin rights.
 - `kubectl`, `helm` 3, and the `aerolvm` CLI of a release newer than v0.8.1 on your machine. The chart it installs must be v0.8.1 or later. The chart's release counts, not the CLI's.
-- From Aerol's console: the API URL, the join URL, the link endpoints, the enrollment URL and the one-time **enrollment token**. The console shows the token once.
+- From Aerol, with the one-time **enrollment token**: the API URL (the orchestrator's API, over HTTPS), the join URL (its join listener, with TLS passed through), the link endpoints and the enrollment URL. The token is shown once.
 - A key store for the cell's data ring. Pick one:
   - **Vault or OpenBao**: a Transit key, the server's `https://` address, and a token that may use the key. If the server's certificate comes from a private CA (or a dev CA), its CA certificate in a PEM file too.
   - **AWS KMS**: a key, its region, and an IAM role for service accounts (IRSA) that may use it. No AWS key ever goes in the cluster.
@@ -262,7 +262,7 @@ Then a short DaemonSet looks on every node for firewall chains, nft tables, fold
 | What you see | What to do |
 |---|---|
 | `the cell has not linked to Aerol yet: give the one-time enrollment token` | The cell has not linked, and the run had no token. Give `--enrollment-token-file`. After the first link, the token is spent, and a re-run needs none. |
-| Exit status `3`, and `its enrollment is at ...` | The cell did not link in time. The message gives the stage, as in [Enroll a cell from Aerol's console](/kubernetes/security/#enroll-a-cell-from-aerols-console). Check that the gateways can reach the link endpoints and the join URL, then run the install again. |
+| Exit status `3`, and `its enrollment is at ...` | The cell did not link in time. The message gives the stage, as in [Enroll a cell with Aerol's enrollment token](/kubernetes/security/#enroll-a-cell-with-aerols-enrollment-token). Check that the gateways can reach the link endpoints and the join URL, then run the install again. |
 | `cert-manager ... is too old` | Upgrade your cert-manager to v1.15 or later, then run the install again. |
 | `warning: cert-manager approves every certificate request itself` | Your cert-manager approves every request, so the policies cannot keep the cell's root for the operator alone. Turn its approver off (its Helm value `disableAutoApproval: true`), then run the install again. |
 | `the cell's data ring is wrapped with key store ...` | A ring cannot move to another key store this way. Keep `--key-store` as it was. |

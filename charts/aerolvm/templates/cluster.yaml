@@ -119,18 +119,18 @@ refused here instead. */}}
 {{- if not $remote.endpoints }}
 {{- fail "cluster.orchestrator.remote needs endpoints, the orchestrator's link addresses (host:port)" }}
 {{- end }}
-{{- /* Phase 5: a cell made from Aerol's console starts with a one-time
+{{- /* Phase 5: a cell that Aerol manages starts with a one-time
 token the operator trades for its credential; one made by hand starts
 with the credential. */}}
 {{- if and $remote.enrollmentSecret $remote.enrollmentTokenSecret }}
-{{- fail "cluster.orchestrator.remote.enrollmentSecret and enrollmentTokenSecret are both set: use the token from Aerol's console, or a credential, not both" }}
+{{- fail "cluster.orchestrator.remote.enrollmentSecret and enrollmentTokenSecret are both set: use the enrollment token Aerol gave you, or a credential, not both" }}
 {{- end }}
 {{- if not (or $remote.enrollmentSecret $remote.enrollmentTokenSecret) }}
-{{- fail "cluster.orchestrator.remote needs enrollmentTokenSecret (the Secret holding the one-time token from Aerol's console) or enrollmentSecret (the Secret holding this install's enrollment credential)" }}
+{{- fail "cluster.orchestrator.remote needs enrollmentTokenSecret (the Secret holding the one-time enrollment token Aerol gave you) or enrollmentSecret (the Secret holding this install's enrollment credential)" }}
 {{- end }}
 {{- if $remote.enrollmentTokenSecret }}
 {{- if not (regexMatch "^https://[^\\s/]+(/.*)?$" ($remote.enrollURL | default "")) }}
-{{- fail "cluster.orchestrator.remote.enrollmentTokenSecret needs enrollURL, the https:// enrollment service the token is traded at (Aerol's console gives it)" }}
+{{- fail "cluster.orchestrator.remote.enrollmentTokenSecret needs enrollURL, the https:// enrollment service the token is traded at (Aerol gives it with the token)" }}
 {{- end }}
 {{- if not $remote.dataPlaneCASecret }}
 {{- fail "cluster.orchestrator.remote.enrollmentTokenSecret needs dataPlaneCASecret: a Secret whose ca.crt is your data-plane CA, then any CA above it, your root last. The operator sends them with the signed sub-CA" }}

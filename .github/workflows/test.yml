@@ -1594,7 +1594,7 @@ jobs:
             --set "cluster.externalCA.rolePins.orchestrator={sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" \
             --set "cluster.externalCA.rolePins.dataPlane={sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}" \
             --show-only templates/cluster.yaml > "$RUNNER_TEMP/chart-cluster-remote.yaml"
-          # The same remote cell made from Aerol's console (Phase 5): an
+          # The same remote cell, enrolled with Aerol's token (Phase 5): an
           # enrollment token in place of the credential, and no
           # orchestrator pin until the operator has the sub-CA signed.
           helm template t charts/aerolvm --namespace aerolvm-system \
@@ -1829,7 +1829,7 @@ jobs:
           refused "lists $pina twice, or in both" $cluster $remote --set "cluster.externalCA.rolePins.dataPlane={$pina}"
           refused "lists $pind twice, or in both" $cluster $remote --set "cluster.externalCA.rolePins.dataPlane={$pind,$pind}"
           refused "is not sha256: and 64 lower-case hex digits" $cluster $remote --set "cluster.externalCA.rolePins.dataPlane={sha256:ABC}"
-          # Phase 5: a cell made from Aerol's console trades a one-time
+          # Phase 5: a cell that Aerol manages trades a one-time
           # token; the operator pins the sub-CA it has signed, so only the
           # orchestrator list may be empty.
           token="--set cluster.orchestrator.remote.enrollmentSecret= --set cluster.orchestrator.remote.enrollmentTokenSecret=aerolvm-enrollment-token --set cluster.orchestrator.remote.enrollURL=https://enroll.aerol.example --set cluster.orchestrator.remote.dataPlaneCASecret=data-plane-ca-chain --set cluster.externalCA.rolePins.orchestrator=null"
@@ -1839,7 +1839,7 @@ jobs:
             echo "::error::the token cell rendered an enrollmentSecret"
             exit 1
           fi
-          refused "are both set: use the token" $cluster $remote $token --set cluster.orchestrator.remote.enrollmentSecret=enroll
+          refused "are both set: use the enrollment token" $cluster $remote $token --set cluster.orchestrator.remote.enrollmentSecret=enroll
           refused "needs enrollmentTokenSecret (the Secret" $cluster $remote --set cluster.orchestrator.remote.enrollmentSecret=
           refused "needs enrollURL" $cluster $remote $token --set cluster.orchestrator.remote.enrollURL=
           refused "needs enrollURL" $cluster $remote $token --set cluster.orchestrator.remote.enrollURL=http://enroll.aerol.example

@@ -611,7 +611,7 @@ func TestK8sPreflightRows(t *testing.T) {
 	}
 }
 
-// pfToken turns f's cell into one installed from Aerol's console: a
+// pfToken turns f's cell into one that Aerol manages: a
 // one-time token, an enrollment URL, the data-plane CA's chain in a
 // Secret, and the data-plane pin only. It returns the chain.
 func pfToken(t *testing.T, f *pfFixture) (root, dp *pfKeyedCA) {
@@ -630,7 +630,7 @@ func pfToken(t *testing.T, f *pfFixture) (root, dp *pfKeyedCA) {
 	return root, dp
 }
 
-// A cell installed from Aerol's console: its Secrets are the token and
+// A cell that Aerol manages: its Secrets are the token and
 // the data-plane CA's chain, checked as the operator reads them before
 // the sign-back.
 func TestK8sPreflightTokenSecrets(t *testing.T) {
@@ -643,7 +643,7 @@ func TestK8sPreflightTokenSecrets(t *testing.T) {
 	}{
 		{"passes", func(*testing.T, *pfFixture, *pfKeyedCA, *pfKeyedCA) {}, k8sPass, "^enroll-token, data-plane-chain, bundle$"},
 		{"no token", func(_ *testing.T, f *pfFixture, _, _ *pfKeyedCA) { f.kube[pfSecret("enroll-token")] = "other\n" }, k8sFail,
-			"has no key token (the one-time enrollment token from Aerol's console)"},
+			"has no key token (the one-time enrollment token Aerol gave you)"},
 		{"no chain Secret", func(_ *testing.T, f *pfFixture, _, _ *pfKeyedCA) { delete(f.kube, chain) }, k8sFail,
 			"Secret data-plane-chain (orchestrator.remote.dataPlaneCASecret) is missing"},
 		{"chain unreadable", func(_ *testing.T, f *pfFixture, _, _ *pfKeyedCA) { f.kube[chain] = "!forbidden" }, k8sFail,

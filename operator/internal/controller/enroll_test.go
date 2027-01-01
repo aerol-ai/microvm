@@ -29,7 +29,7 @@ const (
 	enrollToken2 = "tok-console-2-for-tests-0123456789"
 )
 
-// tokenCluster is a remote cell installed from Aerol's console: a token,
+// tokenCluster is a remote cell that Aerol manages: a token,
 // the enrollment URL, the data-plane CA's chain, and only the data-plane
 // pin (the trade adds the orchestrator's).
 func tokenCluster(p *enrolltest.PKI) *v1.AerolCluster {
@@ -365,7 +365,7 @@ func TestEnrollmentRefusals(t *testing.T) {
 	}{
 		{name: "no token Secret", setup: func(t *testing.T, g *enrollRig) {
 			_ = g.cl.Delete(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "enroll-token", Namespace: testNS}})
-		}, reason: "NoToken", want: "Secret enroll-token, the enrollment token from Aerol's console, is missing"},
+		}, reason: "NoToken", want: "Secret enroll-token, the enrollment token Aerol gave you, is missing"},
 		{name: "an empty token", setup: func(t *testing.T, g *enrollRig) {
 			s, _ := getSecret(g.cl, "enroll-token")
 			s.Data[EnrollmentTokenKey] = []byte(" ")

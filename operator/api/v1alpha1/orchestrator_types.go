@@ -63,7 +63,7 @@ type RemoteOrchestratorSpec struct {
 	// +optional
 	EnrollmentSecret corev1.LocalObjectReference `json:"enrollmentSecret,omitempty"`
 	// EnrollmentTokenSecret names a Secret in this namespace whose key
-	// "token" is the one-time enrollment token from Aerol's console. The
+	// "token" is the one-time enrollment token Aerol gives you. The
 	// operator trades it at enrollURL (pkg/enrollwire): it has your root
 	// sign the orchestrator's sub-CA (through subCAIssuerRef, or a
 	// person), hands it back, and gets the enrollment credential, which

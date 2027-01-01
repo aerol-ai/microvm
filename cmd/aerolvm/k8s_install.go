@@ -460,7 +460,7 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 		i.enrolled = strings.TrimSpace(string(st)) == "True"
 	}
 	if !i.enrolled && len(o.token) == 0 {
-		return errors.New("the cell has not linked to Aerol yet: give the one-time enrollment token from Aerol's console with --enrollment-token-file <file> (or - for stdin)")
+		return errors.New("the cell has not linked to Aerol yet: give the one-time enrollment token Aerol gave you with --enrollment-token-file <file> (or - for stdin)")
 	}
 	var rings []string
 	for _, name := range k8sRingNames(o.cluster) {
@@ -1891,7 +1891,7 @@ func k8sRefuseLabValues(v map[string]any) error {
 		}
 	}
 	if k8sDigStr(remote, "enrollmentSecret") != "" {
-		return errors.New("your values set cluster.orchestrator.remote.enrollmentSecret: a cell from Aerol's console enrolls with its one-time token (--enrollment-token-file). Take it out")
+		return errors.New("your values set cluster.orchestrator.remote.enrollmentSecret: a cell that Aerol manages enrolls with its one-time enrollment token (--enrollment-token-file). Take it out")
 	}
 	if p := k8sDigStr(remote, "dataRing", "provider"); p == "pkcs11" {
 		return errors.New("your values set dataRing.provider pkcs11, which the operator does not support yet: use --key-store vault, openbao or awskms")
