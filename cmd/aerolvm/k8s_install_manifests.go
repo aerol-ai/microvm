@@ -219,12 +219,15 @@ subjects:
 `, ns, domain, cmNS, cmAccount)
 }
 
-// k8sNewCAs is the cell's own root and data-plane CAs, a trial root
-// through cert-manager: a self-signed root that signs the data-plane CA
-// (the gateways' and workers' certificates) and, through the operator,
-// the orchestrator's sub-CA. Neither key may change at a renewal
-// (rotationPolicy Never): the cell's id is the root key's hash, and
-// rolePins.dataPlane pins the data-plane CA's key.
+// k8sNewCAs is the cell's own root and data-plane CAs as installs before
+// v0.8.3 made them, the root through cert-manager: a self-signed root
+// that signs the data-plane CA (the gateways' and workers' certificates)
+// and, through the operator, the orchestrator's sub-CA. Neither key may
+// change at a renewal (rotationPolicy Never): the cell's id is the root
+// key's hash, and rolePins.dataPlane pins the data-plane CA's key. A cell
+// whose root cert-manager made keeps this, so cert-manager keeps
+// renewing it; a new cell's root the install makes itself, with a path
+// length (k8sRootCert, #2783), and gets only k8sCAIssuers.
 func k8sNewCAs(name, caNS string) string {
 	return fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
@@ -242,7 +245,13 @@ spec:
   privateKey: { algorithm: ECDSA, size: 384, rotationPolicy: Never }
   issuerRef: { kind: ClusterIssuer, name: aerolvm-selfsigned }
 ---
-apiVersion: cert-manager.io/v1
+`, name, caNS) + k8sCAIssuers(name, caNS)
+}
+
+// k8sCAIssuers is the ClusterIssuer on the root's Secret (aerolvm-root-ca),
+// and the data-plane CA it signs with its own ClusterIssuer.
+func k8sCAIssuers(name, caNS string) string {
+	return fmt.Sprintf(`apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata: { name: aerolvm-root }
 spec: { ca: { secretName: aerolvm-root-ca } }

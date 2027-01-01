@@ -267,7 +267,14 @@ func (s *SubCA) checkSigned(csr *x509.CertificateRequest, want *x509.Certificate
 		return errors.New("the signed certificate may not sign certificates")
 	}
 	if got.MaxPathLen <= 0 && !got.MaxPathLenZero {
-		s.Warnings = append(s.Warnings, "the signed sub-CA has no path length limit, so it could sign further CAs; the CSR asked for 0. The cell never asks it to, and the role pins still keep it from signing a gateway or a worker")
+		// Passes either way: a cert-manager CA issuer cannot set a path
+		// length (#2783). It warns only when no CA above limits the sub-CA
+		// to 0 itself, as the root the managed install makes does (path
+		// length 1): under that root, a CA the sub-CA signed would verify
+		// nowhere.
+		if !PathLimited(got, s.Chain) {
+			s.Warnings = append(s.Warnings, "the signed sub-CA has no path length limit, so it could sign further CAs; the CSR asked for 0. The cell never asks it to, and the role pins still keep it from signing a gateway or a worker")
+		}
 		loose := *want
 		loose.MaxPathLen, loose.MaxPathLenZero = -1, false
 		want = &loose
@@ -277,6 +284,42 @@ func (s *SubCA) checkSigned(csr *x509.CertificateRequest, want *x509.Certificate
 		return fmt.Errorf("compared with what the CSR asked for: %w", err)
 	}
 	return nil
+}
+
+// PathLimited reports whether a CA above sub keeps it from signing a CA
+// that any verifier accepts: a CA at distance d above sub (d is 1 for
+// sub's issuer) whose path length is d or less (RFC 5280 4.2.1.9: the
+// path length counts the CAs below it, sub and those between). above
+// holds the CAs above sub in any order; the path up is found by name and
+// signature, and stops at a self-signed CA or when no issuer is found.
+//
+// The managed install's root has path length 1 (#2783), so a sub-CA
+// signed directly under it is limited, whatever it says itself: a
+// cert-manager CA issuer writes no path length on the CAs it signs.
+func PathLimited(sub *x509.Certificate, above []*x509.Certificate) bool {
+	cur, used := sub, make([]bool, len(above))
+	for d := 1; d <= len(above); d++ {
+		next := -1
+		for i, c := range above {
+			if !used[i] && bytes.Equal(c.RawSubject, cur.RawIssuer) && cur.CheckSignatureFrom(c) == nil {
+				next = i
+				break
+			}
+		}
+		if next < 0 {
+			return false
+		}
+		used[next] = true
+		p := above[next]
+		if p.BasicConstraintsValid && (p.MaxPathLen > 0 || p.MaxPathLenZero) && p.MaxPathLen <= d {
+			return true
+		}
+		if bytes.Equal(p.RawSubject, p.RawIssuer) {
+			return false
+		}
+		cur = p
+	}
+	return false
 }
 
 // checkChains: both CAs chain to the anchor, apart.

@@ -72,7 +72,13 @@ type enrollRig struct {
 
 func newEnrollRig(t *testing.T, edit func(*v1.AerolCluster), objs ...client.Object) *enrollRig {
 	t.Helper()
-	g := &enrollRig{p: enrolltest.NewPKI(t), svc: &enrolltest.Fake{}, now: time.Now()}
+	return newEnrollRigPKI(t, enrolltest.NewPKI(t), edit, objs...)
+}
+
+// newEnrollRigPKI is newEnrollRig with the customer's PKI p.
+func newEnrollRigPKI(t *testing.T, p *enrolltest.PKI, edit func(*v1.AerolCluster), objs ...client.Object) *enrollRig {
+	t.Helper()
+	g := &enrollRig{p: p, svc: &enrolltest.Fake{}, now: time.Now()}
 	g.c = tokenCluster(g.p)
 	if edit != nil {
 		edit(g.c)
@@ -632,6 +638,36 @@ func TestEnrollmentWithNoPathLength(t *testing.T) {
 		g.pass(t)
 	}
 	if cond := g.enrolled(t); cond.Reason != "CellStarting" || strings.Count(cond.Message, "Note: the orchestrator sub-CA has no path length limit") != 1 {
+		t.Fatalf("condition = %+v", cond)
+	}
+}
+
+// The same sub-CA (no path length: cert-manager's CA issuer) under a root
+// with path length 1, as the managed install makes it since #2783: the
+// root keeps the sub-CA from signing any CA a verifier takes, so there is
+// no Warning and no note. It is handed back and the cell starts as above.
+func TestEnrollmentUnderARootWithAPathLength(t *testing.T) {
+	p := enrolltest.NewPKIWithRoot(t, func(c *x509.Certificate) { c.MaxPathLen = 1 })
+	if p.Root.MaxPathLen != 1 {
+		t.Fatalf("root path length = %d", p.Root.MaxPathLen)
+	}
+	g := newEnrollRigPKI(t, p, nil)
+	if err := g.cl.Create(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: SubCAEnrollmentSecret(g.c.Name), Namespace: testNS},
+		Data: map[string][]byte{subCAKeyCSR: []byte(g.p.CSR), subCAKeySigned: []byte(g.signed(t, func(c *x509.Certificate) { c.MaxPathLen, c.MaxPathLenZero = -1, false }))}}); err != nil {
+		t.Fatal(err)
+	}
+	g.pass(t)
+	if e, _ := g.svc.Get(enrollToken); e.State != enrollwire.StateSignedSubCABack {
+		t.Fatalf("state = %s", e.State)
+	}
+	if ev := g.events(t); len(ev) != 1 || !strings.HasPrefix(ev[0], "Normal SubCAEnrollmentSigned") || strings.Contains(ev[0], "path length") {
+		t.Fatalf("events = %v", ev)
+	}
+	g.svc.Start(enrollToken, "cred", "")
+	for range 2 {
+		g.pass(t)
+	}
+	if cond := g.enrolled(t); cond.Reason != "CellStarting" || strings.Contains(cond.Message, "path length") {
 		t.Fatalf("condition = %+v", cond)
 	}
 }

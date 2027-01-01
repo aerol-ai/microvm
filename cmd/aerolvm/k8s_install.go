@@ -1313,24 +1313,48 @@ func (i *k8sInstaller) cas(ctx context.Context) error {
 		i.step("making the cell's root and data-plane CAs (in namespace %s)", caNS)
 		i.mark.data["cas"] = "new"
 		i.mark.data["ca-namespace"] = caNS
+		// A root cert-manager made (an install before v0.8.3) stays
+		// cert-manager's, and it keeps renewing it. A root Secret that is
+		// there stays too, whoever made it. Else this install makes the
+		// root, with a path length (makeRoot, #2783); the record says so
+		// first, as it is written before each thing is made.
+		cmRoot, haveRoot, err := i.rootThere(ctx, caNS)
+		if err != nil {
+			return err
+		}
+		if !cmRoot && !haveRoot {
+			i.mark.data["root"] = k8sRootOwn
+		}
 		if err := i.writeMarker(ctx); err != nil {
 			return err
 		}
-		if err := i.apply(ctx, k8sNewCAs(o.cellName, caNS), "apply", "-f", "-"); err != nil {
+		certs := []string{"aerolvm-data-plane-ca"}
+		manifest := k8sCAIssuers(o.cellName, caNS)
+		if cmRoot {
+			certs = []string{"aerolvm-root", "aerolvm-data-plane-ca"}
+			manifest = k8sNewCAs(o.cellName, caNS)
+		} else if !haveRoot {
+			if err := i.makeRoot(ctx, caNS); err != nil {
+				return err
+			}
+		}
+		if err := i.apply(ctx, manifest, "apply", "-f", "-"); err != nil {
 			return err
 		}
 		if o.dryRun {
-			fmt.Fprintf(i.plan, "would approve the two CAs' certificate requests, once, and wait for them\n")
+			fmt.Fprintf(i.plan, "would approve the CAs' certificate requests (%s), once, and wait for them\n", strings.Join(certs, ", "))
 			fmt.Fprintf(i.plan, "would write Secret %s/%s, key ca.crt: the data-plane CA, then the root (certificates only)\n", o.namespace, k8sChainSecret)
 			i.pin = "sha256:<the new data-plane CA's key>"
 			return nil
 		}
-		for _, cert := range []string{"aerolvm-root", "aerolvm-data-plane-ca"} {
+		waits := []string{"-n", caNS, "wait"}
+		for _, cert := range certs {
 			if err := i.approveTrialCA(ctx, caNS, cert); err != nil {
 				return err
 			}
+			waits = append(waits, "certificate/"+cert)
 		}
-		if err := i.write(ctx, "-n", caNS, "wait", "certificate/aerolvm-root", "certificate/aerolvm-data-plane-ca", "--for=condition=Ready", "--timeout=5m"); err != nil {
+		if err := i.write(ctx, append(waits, "--for=condition=Ready", "--timeout=5m")...); err != nil {
 			return err
 		}
 		if !i.casApproved {

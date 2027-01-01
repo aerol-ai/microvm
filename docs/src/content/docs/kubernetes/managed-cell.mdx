@@ -69,7 +69,7 @@ These steps run in order. Each one is safe to run again:
 
 1. **cert-manager.** If your cluster has cert-manager v1.15 or later, the install uses it, and warns when cert-manager approves every request itself. If not, it installs the release it pins (v1.21.3), with cert-manager's own approval of certificate requests turned off. It refuses cert-manager's CRDs with no controller it can find.
 2. **approver-policy.** The same: it uses yours, or installs the pinned one. Then it adds the cell's approval policies. Only the AerolVM operator may get a CA from the cell's root. The pinned approver-policy may approve for the cell's issuers alone; yours approves for the issuers your own settings list, so check them.
-3. **The cell's CAs.** A root and a data-plane CA, through cert-manager. The install approves their first requests on the run that makes them: only requests cert-manager made for those two CAs, from the issuer each names. It records that it did, and never approves on a later run: a renewal, years later, waits for a person (`cmctl approve`). With `--ca existing`, it uses your issuers instead (see [Options](#options)).
+3. **The cell's CAs.** A root and a data-plane CA. The install makes the root itself, with a path length of 1 (see [The cell's root CA](#the-cells-root-ca)). cert-manager makes the data-plane CA under it. The install approves the data-plane CA's first request on the run that makes it: only the request cert-manager made for that CA, from the issuer it names. It records that it did, and never approves on a later run: a renewal, years later, waits for a person (`cmctl approve`). With `--ca existing`, it uses your issuers instead (see [Options](#options)).
 4. **Secrets.** The chain of your data-plane CA, the key store's settings, the Vault token, and the enrollment token.
 5. **The chart.** Your `-f` files first, then the install's own values last, then `helm upgrade --install`. Before helm, it runs `aerolvm k8s preflight` on those values and stops if a check fails. One of those checks is that your network plugin enforces NetworkPolicy.
 6. **The data ring.** A pod makes a new ring and wraps it with your key store. Only the wrapped ring leaves the pod. This runs once: a cell that has a ring keeps it.
@@ -234,6 +234,30 @@ To test the sandboxes' walls too, run `aerolvm k8s verify --namespace aerolvm-sy
 | `--accept-unenforced-network-policy` | Install even when your network plugin does not enforce NetworkPolicy. Preflight then warns instead of failing, and the install record notes it. See [The install checks the second wall](/kubernetes/networking/#the-install-checks-the-second-wall). |
 
 The install writes down what it made in the ConfigMap `kube-system/aerolvm-install.<namespace>.<release>`. It notes whether it put in cert-manager and approver-policy, and which nodes it labelled. The uninstall reads this ConfigMap.
+
+## The cell's root CA
+
+The cell's root signs two CAs: the orchestrator's sub-CA, which Aerol holds, and the cell's data-plane CA. The root has a path length of 1, so neither of those CAs can sign another CA that anything accepts. cert-manager can't set that limit on the CAs it signs, so the limit sits on the root.
+
+**Who holds the root key.** The install makes the root's key on the machine that runs it. It sends the key to the cluster once, in Secret `aerolvm-root-ca` in cert-manager's namespace, and keeps no copy. The key never goes in a file, a log or the command line. Anyone who can read Secrets in that namespace can read the key, as before. Renewal reads it back the same way.
+
+**Renew the root before it expires.** The root lasts 10 years. To see when it expires:
+
+```bash
+aerolvm k8s root renew --kube-context k3s-lab --dry-run
+```
+
+The dry run reads the root's certificate only. When less than a year is left, it says to renew. To renew:
+
+```bash
+aerolvm k8s root renew --kube-context k3s-lab
+```
+
+This signs the same key again for 10 more years. It updates the root's Secret and the chain Secret `aerolvm-data-plane-ca-chain`. The key stays the same, so the cell's pins don't change. If the Secret changes while the command runs, it stops and writes nothing.
+
+**Cells installed before v0.8.3** keep the root cert-manager made for them. cert-manager renews that root, so the command above refuses it. Under such a root, the operator notes on the `Enrolled` condition that the sub-CA has no path length limit. The role pins still keep the sub-CA from signing a gateway or a worker.
+
+**cert-manager's built-in approver.** If your cert-manager approves every certificate request itself, the install warns, and the cell still installs. For a stricter setup, turn the built-in approver off, so approver-policy decides every request: set the cert-manager Helm value `disableAutoApproval: true`. Don't set `approveSignerNames` to an empty list: cert-manager then approves requests for every issuer.
 
 ## Take the cell off
 

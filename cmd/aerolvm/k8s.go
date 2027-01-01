@@ -2019,11 +2019,13 @@ func runK8s(ctx context.Context, a *app, args []string) int {
 			return runK8sInstall(ctx, a, args[1:])
 		case "uninstall":
 			return runK8sUninstall(ctx, a, args[1:])
+		case "root":
+			return runK8sRoot(ctx, a, args[1:])
 		}
 	}
 	if len(args) == 0 || args[0] != "verify" {
 		_, c := a.newFlagSet("k8s")
-		return a.usageError(c, "k8s", "expected: aerolvm k8s verify, aerolvm k8s preflight, aerolvm k8s install or aerolvm k8s uninstall")
+		return a.usageError(c, "k8s", "expected: aerolvm k8s verify, aerolvm k8s preflight, aerolvm k8s install, aerolvm k8s uninstall or aerolvm k8s root renew")
 	}
 	fs, c := a.newFlagSet("k8s verify")
 	var o k8sVerifyOptions
@@ -2285,6 +2287,8 @@ Usage: aerolvm k8s install --managed --kube-context <name>
                              [--cluster <name>] [--force-sandboxes] [--force-cert-manager]
                              [--node-check-image <image>]
                              [--timeout 10m] [--dry-run]
+       aerolvm k8s root renew --kube-context <name> [--namespace aerolvm-system]
+                              [--release aerolvm] [--dry-run]
 
 install puts a managed cell (a remote cell that Aerol runs the orchestrator
 for) on any Kubernetes 1.30 or later: k3s, kubeadm, AKS, GKE or EKS. The
@@ -2371,6 +2375,14 @@ DaemonSet looks on every node for firewall chains, nft tables, folders and
 mounts named aerol*, and it lists anything named aerol* left in the API. It
 prints "nothing named aerol* left" and exits 0, or names what is left and
 exits 1. --dry-run prints each delete instead.
+
+install makes a new cell's root CA on this machine, with path length 1,
+and writes it to Secret aerolvm-root-ca in cert-manager's namespace
+(create only). A root cert-manager made for an older install stays, and
+cert-manager renews it. root renew re-signs a root the install made with
+its own key for 10 more years, and updates that Secret and the chain
+Secret aerolvm-data-plane-ca-chain. --dry-run reads the certificate only,
+prints when it expires, and says to renew when less than a year is left.
 
 Usage: aerolvm k8s verify [--namespace aerolvm] [--worker-namespace <ns>]
                           [--release aerolvm] [--cluster <name>]
