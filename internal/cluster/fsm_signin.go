@@ -17,7 +17,8 @@ import (
 // 4i, CEO-D9). The identity file there changes from two places, and the
 // customer approves each change:
 //
-//   - Aerol's console proposes a new file (opSignInProposal). A customer
+//   - Aerol proposes a new file (opSignInProposal; Aerol's side that
+//     sends proposals is planned, Phase 4i, and sends none yet). A customer
 //     admin approves it at one of their gateways, which signs the approval
 //     with the data plane's approval key, writes it to its own Secret
 //     first, and then sends it here (opApproveSignIn);
