@@ -1,91 +1,79 @@
 package daemon
 
 import (
-	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 )
 
-// cluster.join.trustedProxies (#2785) goes to the servers, which run the
-// join listener, as SB_CLUSTER_JOIN_TRUSTED_PROXIES, and sandboxd takes
-// it; never to the gateways. By default no server gets it, and the join
-// listener reads no PROXY header, as before.
+// cluster.join (#2785) reaches a control-only cell's AerolCluster, as
+// orchestrator.controlOnly.join, and not the server pod template: the
+// operator makes each server's env from the spec, and restarts each
+// server for a change (operator cell_limits.go serverSettingsEnv). With
+// nothing set, the AerolCluster and the pod templates render as before.
 func TestChartJoinTrustedProxies(t *testing.T) {
 	helm := chartHelm(t)
-	unset, err := renderChart(helm, chartClusterFlags...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, role := range []string{"server", "gateway"} {
-		if v, ok := controlEnv(t, unset, role)["SB_CLUSTER_JOIN_TRUSTED_PROXIES"]; ok {
-			t.Errorf("with no value the %s gets SB_CLUSTER_JOIN_TRUSTED_PROXIES=%q", role, v)
+	controlOnly := []string{"--set", "cluster.orchestrator.controlOnly.enabled=true", "--set", "identity.enabled=true"}
+	render := func(t *testing.T, flags ...string) string {
+		t.Helper()
+		// templates/cluster.yaml alone: the chart also carries the CRDs,
+		// whose schema names these fields, in the CRD upgrade hook.
+		out, err := renderChart(helm, append(slices.Concat(chartClusterFlags, controlOnly, flags), "--show-only", "templates/cluster.yaml")...)
+		if err != nil {
+			t.Fatal(err)
 		}
+		return out
 	}
-	// The widest ranges taken: /16 and /48.
-	if _, err := renderChart(helm, append(slices.Clone(chartClusterFlags), "--set", "cluster.join.trustedProxies={10.40.0.0/16,2001:db8:1::/48}")...); err != nil {
-		t.Errorf("a /16 and a /48: %v", err)
+	unset := render(t)
+	if strings.Contains(unset, "trustedProxies") || strings.Contains(unset, "proxyHeader") {
+		t.Errorf("with nothing set the cell renders join settings")
 	}
-	set, err := renderChart(helm, append(slices.Clone(chartClusterFlags),
-		"--set", "cluster.join.trustedProxies={10.40.102.0/28,10.40.102.16/28,2001:db8:1::/64}")...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if v := controlEnv(t, set, "server")["SB_CLUSTER_JOIN_TRUSTED_PROXIES"]; v != "10.40.102.0/28,10.40.102.16/28,2001:db8:1::/64" {
-		t.Errorf("the server gets %q", v)
-	}
-	if v := controlEnv(t, set, "server")["SB_CLUSTER_JOIN_PROXY_HEADER"]; v != "required" {
-		t.Errorf("the server's header mode is %q, want required by default", v)
+	out := render(t, "--set", "cluster.join.trustedProxies={10.40.102.0/28,10.40.102.16/28,2001:db8:1::/64}")
+	if want := "      join:\n        trustedProxies:\n          - \"10.40.102.0/28\"\n          - \"10.40.102.16/28\"\n          - \"2001:db8:1::/64\"\n        proxyHeader: \"required\""; !strings.Contains(out, want) {
+		t.Errorf("the AerolCluster lacks %q", want)
 	}
 	for _, k := range []string{"SB_CLUSTER_JOIN_TRUSTED_PROXIES", "SB_CLUSTER_JOIN_PROXY_HEADER"} {
-		if v, ok := controlEnv(t, set, "gateway")[k]; ok {
-			t.Errorf("the gateway gets %s=%q; it runs no join listener", k, v)
+		if v, ok := controlEnv(t, out, "server")[k]; ok {
+			t.Errorf("the server pod template sets %s=%q: the operator sets it, from the spec", k, v)
 		}
-		if v, ok := controlEnv(t, unset, "server")[k]; ok {
-			t.Errorf("with no ranges the server gets %s=%q", k, v)
-		}
-	}
-	cfg, err := controlEnvLoad(t, set, "server")
-	if err != nil {
-		t.Fatalf("sandboxd refuses the server's settings: %v", err)
-	}
-	want := []netip.Prefix{netip.MustParsePrefix("10.40.102.0/28"), netip.MustParsePrefix("10.40.102.16/28"), netip.MustParsePrefix("2001:db8:1::/64")}
-	if !slices.Equal(cfg.ClusterJoinTrustedProxies, want) {
-		t.Errorf("sandboxd reads %v", cfg.ClusterJoinTrustedProxies)
 	}
 	// The rollout's first step: single addresses, and the header optional.
-	optional, err := renderChart(helm, append(slices.Clone(chartClusterFlags),
-		"--set", "cluster.join.trustedProxies={10.40.102.4,10.40.102.5}", "--set", "cluster.join.proxyHeader=optional")...)
-	if err != nil {
-		t.Fatal(err)
+	optional := render(t, "--set", "cluster.join.trustedProxies={10.40.102.4,10.40.102.5}", "--set", "cluster.join.proxyHeader=optional")
+	if want := "        trustedProxies:\n          - \"10.40.102.4\"\n          - \"10.40.102.5\"\n        proxyHeader: \"optional\""; !strings.Contains(optional, want) {
+		t.Errorf("optional: the AerolCluster lacks %q", want)
 	}
-	if env := controlEnv(t, optional, "server"); env["SB_CLUSTER_JOIN_TRUSTED_PROXIES"] != "10.40.102.4,10.40.102.5" || env["SB_CLUSTER_JOIN_PROXY_HEADER"] != "optional" {
-		t.Errorf("optional: %q %q", env["SB_CLUSTER_JOIN_TRUSTED_PROXIES"], env["SB_CLUSTER_JOIN_PROXY_HEADER"])
-	}
-	cfg, err = controlEnvLoad(t, optional, "server")
-	if err != nil || cfg.ClusterJoinProxyHeader != "optional" ||
-		!slices.Equal(cfg.ClusterJoinTrustedProxies, []netip.Prefix{netip.MustParsePrefix("10.40.102.4/32"), netip.MustParsePrefix("10.40.102.5/32")}) {
-		t.Errorf("sandboxd reads %v %q %v", cfg.ClusterJoinTrustedProxies, cfg.ClusterJoinProxyHeader, err)
-	}
+	// The widest ranges taken: /16 and /48.
+	render(t, "--set", "cluster.join.trustedProxies={10.40.0.0/16,2001:db8:1::/48}")
 }
 
-// A range of every address, or an entry that is no CIDR range, is refused
-// at render.
+// A range of every address, one wider than /16 or /48, an entry that is
+// no address or range, a bad mode, or the setting on a cell that is not
+// control-only is refused at render.
 func TestChartJoinTrustedProxiesRefusals(t *testing.T) {
 	helm := chartHelm(t)
-	for _, tc := range []struct{ set, want string }{
-		{"cluster.join.trustedProxies={0.0.0.0/0}", `"0.0.0.0/0" trusts every address`},
-		{"cluster.join.trustedProxies={10.0.0.0/28,::/0}", `cluster.join.trustedProxies[1]: "::/0" trusts every address`},
-		{"cluster.join.trustedProxies={routers}", `"routers" is not an address or a CIDR range`},
-		{"cluster.join.trustedProxies={10.40.0.0/15}", `"10.40.0.0/15" is wider than /16`},
-		{"cluster.join.trustedProxies={2001:db8::/47}", `"2001:db8::/47" is wider than /48`},
-		{"cluster.join.trustedProxies={10.0.0.0/33}", `"10.0.0.0/33" is not an address or a CIDR range`},
-		{"cluster.join.trustedProxies=10.0.0.0/28", "cluster.join.trustedProxies is a list of CIDR ranges"},
-		{"cluster.join.trustedProxies={10.0.0.0/28},cluster.join.proxyHeader=sometimes", `cluster.join.proxyHeader is required or optional, got "sometimes"`},
+	controlOnly := []string{"--set", "cluster.orchestrator.controlOnly.enabled=true", "--set", "identity.enabled=true"}
+	for _, tc := range []struct {
+		set, want   string
+		controlOnly bool
+	}{
+		{"cluster.join.trustedProxies={0.0.0.0/0}", `"0.0.0.0/0" trusts every address`, true},
+		{"cluster.join.trustedProxies={10.0.0.0/28,::/0}", `cluster.join.trustedProxies[1]: "::/0" trusts every address`, true},
+		{"cluster.join.trustedProxies={routers}", `"routers" is not an address or a CIDR range`, true},
+		{"cluster.join.trustedProxies={10.40.0.0/15}", `"10.40.0.0/15" is wider than /16`, true},
+		{"cluster.join.trustedProxies={2001:db8::/47}", `"2001:db8::/47" is wider than /48`, true},
+		{"cluster.join.trustedProxies={10.0.0.0/33}", `"10.0.0.0/33" is not an address or a CIDR range`, true},
+		{"cluster.join.trustedProxies=10.0.0.0/28", "cluster.join.trustedProxies is a list of CIDR ranges", true},
+		{"cluster.join.trustedProxies={" + strings.Repeat("10.0.0.0/28,", 16) + "10.0.0.0/28}", "cluster.join.trustedProxies takes at most 16 ranges, got 17", true},
+		{"cluster.join.trustedProxies={10.0.0.0/28},cluster.join.proxyHeader=sometimes", `cluster.join.proxyHeader is required or optional, got "sometimes"`, true},
+		{"cluster.join.trustedProxies={10.0.0.0/28}", "cluster.join.trustedProxies is for a control-only cell", false},
 	} {
-		_, err := renderChart(helm, append(slices.Clone(chartClusterFlags), "--set", tc.set)...)
+		flags := slices.Clone(chartClusterFlags)
+		if tc.controlOnly {
+			flags = append(flags, controlOnly...)
+		}
+		_, err := renderChart(helm, append(flags, "--set", tc.set)...)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: %v, want %q", tc.set, err, tc.want)
+			t.Errorf("%s (control-only %v): %v, want %q", tc.set, tc.controlOnly, err, tc.want)
 		}
 	}
 }

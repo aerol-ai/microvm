@@ -122,6 +122,10 @@ const (
 	envFleetTicketKeyNext = "SB_FLEET_TICKET_KEY_NEXT"
 	// The opt-in for a shared cloud host zone (#2207): an edge setting.
 	envEdgeAllowSharedCloudZone = "SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE"
+	// The join listener behind trusted proxies (#2785): read only at
+	// start, as the settings above.
+	envJoinTrustedProxies = "SB_CLUSTER_JOIN_TRUSTED_PROXIES"
+	envJoinProxyHeader    = "SB_CLUSTER_JOIN_PROXY_HEADER"
 )
 
 // serverSettingEnvNames are those settings, in the one order the digest
@@ -129,7 +133,7 @@ const (
 // value is not read, so a cell without the new one keeps its digest, and
 // an operator upgrade restarts nothing.
 var serverSettingEnvNames = []string{envEdgeDomain, envEdgeDeny, envEdgeHostZones, envFleetCellID, envFleetTicketKey, envFleetTicketKeyNext, envLinkEndpoints,
-	envEdgeAllowSharedCloudZone, envBackupRecipients}
+	envEdgeAllowSharedCloudZone, envBackupRecipients, envJoinTrustedProxies, envJoinProxyHeader}
 
 // serverSettingsEnv is a control-only server's link endpoints, edge and
 // fleet settings. Each is set only when it has a value, so a cell without
@@ -166,6 +170,18 @@ func serverSettingsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 	// them. A cell that never names keys keeps its digest (#2667).
 	if backupRecipientsNamed(c) {
 		add(envBackupRecipients, backupRecipientsFile)
+	}
+	// The join listener behind trusted proxies (#2785): only with ranges,
+	// so a cell that sets none keeps its digest, and an operator upgrade
+	// restarts nothing. The mode is always written with them, required
+	// when unset, so a switch either way is a change the roll sees.
+	if j := co.Join; j != nil && len(j.TrustedProxies) > 0 {
+		add(envJoinTrustedProxies, strings.Join(j.TrustedProxies, ","))
+		mode := j.ProxyHeader
+		if mode == "" {
+			mode = joinProxyHeaderRequired
+		}
+		add(envJoinProxyHeader, mode)
 	}
 	return env
 }

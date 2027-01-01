@@ -356,6 +356,9 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 		if why := checkFleetSettings(o.ControlOnly.Fleet); why != "" {
 			return why
 		}
+		if why := checkJoinSettings(o.ControlOnly.Join); why != "" {
+			return why
+		}
 	}
 	if orchestratorShape(c) != shapeRemote && s.Servers.Count != 3 && s.Servers.Count != 5 && (s.Servers.Count != 1 || trialOf(c) == nil) {
 		if s.Servers.Count == 1 {

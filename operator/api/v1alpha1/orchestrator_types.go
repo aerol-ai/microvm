@@ -369,6 +369,16 @@ type ControlOnlySpec struct {
 	// caps (status.cellLimitsRoll and the CellLimitsInSync condition).
 	// +optional
 	Fleet *FleetTicketSpec `json:"fleet,omitempty"`
+	// Join is how the servers' join listener (7003) takes a caller's
+	// address from the TLS-passthrough proxies in front of it, Aerol's
+	// link routers (microvm #2785). Unset: no PROXY header is read, as
+	// before.
+	//
+	// A server reads it only when it starts, so a change restarts the
+	// servers one at a time, the leader last, never during a rollout (the
+	// CellLimitsInSync condition says when every server runs it).
+	// +optional
+	Join *ControlOnlyJoinSpec `json:"join,omitempty"`
 	// KeyStore wraps the control ring the servers hold with a key store
 	// (wrapped custody, SB_CREDENTIAL_KEY_CUSTODY=wrapped), so the ring is
 	// never a plain file on their volumes. The first server's init writes
@@ -384,6 +394,30 @@ type ControlOnlySpec struct {
 	// servers' account. Hand the cell to an operator of its own first.
 	// +optional
 	KeyStore *ControlRingKeyStore `json:"keyStore,omitempty"`
+}
+
+// ControlOnlyJoinSpec is the servers' join listener behind trusted proxies
+// (SB_CLUSTER_JOIN_TRUSTED_PROXIES and SB_CLUSTER_JOIN_PROXY_HEADER).
+type ControlOnlyJoinSpec struct {
+	// TrustedProxies are the proxies' own ranges, CIDRs or single
+	// addresses. A connection from them starts with a PROXY protocol v2
+	// header, and the join rate limit and audit key on the caller it
+	// names; a header from any other peer is refused. Never name pod,
+	// node or client ranges: a trusted peer's header is believed entirely.
+	// IPv4 wider than /16 and IPv6 wider than /48 are refused. Empty: no
+	// header is read.
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:Pattern=`^(([0-9]{1,3}\.){3}[0-9]{1,3}(/(1[6-9]|2[0-9]|3[0-2]))?|[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(/(4[89]|[5-9][0-9]|1[01][0-9]|12[0-8]))?)$`
+	// +optional
+	TrustedProxies []string `json:"trustedProxies,omitempty"`
+	// ProxyHeader is required (the default: a trusted proxy's connection
+	// without the header is refused) or optional (it is then its own
+	// address), for a rollout with no moment when joins are refused: set
+	// the ranges with optional, turn the proxies' header on, then set
+	// required. Each step restarts the servers once.
+	// +kubebuilder:validation:Enum=required;optional
+	// +optional
+	ProxyHeader string `json:"proxyHeader,omitempty"`
 }
 
 // ControlRingKeyStore is the key store a control-only cell's servers wrap

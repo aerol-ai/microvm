@@ -35,10 +35,11 @@ func settingsCluster(f *v1.FleetTicketSpec) *v1.AerolCluster {
 // from this code (sha256 of NAME=len:value lines, in the names' order).
 func TestSettingsDigest(t *testing.T) {
 	// The link endpoints were added last (#2199), then the shared-zone
-	// opt-in (#2207), then the backup recipients file (#2667): a name
-	// is only ever added at the end, so the digests below did not move.
+	// opt-in (#2207), then the backup recipients file (#2667), then the
+	// join settings (#2785): a name is only ever added at the end, so the
+	// digests below did not move.
 	if want := []string{"SB_CLUSTER_EDGE_DOMAIN", "SB_CLUSTER_EDGE_DENY", "SB_CLUSTER_EDGE_HOST_ZONES", "SB_FLEET_CELL_ID", "SB_FLEET_TICKET_KEY", "SB_FLEET_TICKET_KEY_NEXT", "SB_CLUSTER_LINK_ENDPOINTS",
-		"SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE", "SB_BACKUP_RECIPIENTS_FILE"}; !slices.Equal(serverSettingEnvNames, want) {
+		"SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE", "SB_BACKUP_RECIPIENTS_FILE", "SB_CLUSTER_JOIN_TRUSTED_PROXIES", "SB_CLUSTER_JOIN_PROXY_HEADER"}; !slices.Equal(serverSettingEnvNames, want) {
 		t.Fatalf("names = %q, want %q", serverSettingEnvNames, want)
 	}
 	all := map[string]string{
@@ -68,6 +69,12 @@ func TestSettingsDigest(t *testing.T) {
 	// Most control-only cells have link endpoints and nothing else.
 	if got := settingsDigest(map[string]string{envLinkEndpoints: "link.cell-1.example:443"}); got != "settings=sha256:1f1b662b2f32c6b2" {
 		t.Fatalf("the link endpoints alone = %q", got)
+	}
+	if got := settingsDigest(map[string]string{envJoinTrustedProxies: "10.40.102.0/28", envJoinProxyHeader: "required"}); got != "settings=sha256:b068a35c9226bb49" {
+		t.Fatalf("the join settings alone = %q", got)
+	}
+	if got := settingsDigest(map[string]string{envLinkEndpoints: "link.cell-1.example:443", envJoinTrustedProxies: "10.40.102.0/28", envJoinProxyHeader: "optional"}); got != "settings=sha256:f3d65953994cf287" {
+		t.Fatalf("the link endpoints and the join settings = %q", got)
 	}
 
 	with := func(edit func(m map[string]string)) map[string]string {

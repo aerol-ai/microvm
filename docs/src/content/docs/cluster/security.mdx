@@ -107,10 +107,24 @@ Every join, and every refused join, is written to the **audit log**: the cluster
 
 The servers' join port (7003) limits how often one address may call it, and the audit log names the address of each call. Behind a proxy that passes TLS through, such as the link routers of a managed cell, every call comes from the proxy's address. Then one busy caller uses up the limit for everyone, and the audit log names only the proxy.
 
-So name the proxies' ranges in `SB_CLUSTER_JOIN_TRUSTED_PROXIES` on the servers (CIDRs or single addresses, separated by commas), or `cluster.join.trustedProxies` in the Helm chart. Each connection from those ranges then starts with a [PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt) version 2 header that names the caller. The join port then limits and audits the caller's own address, and the audit log names the proxy beside it.
+So name the proxies' ranges in `SB_CLUSTER_JOIN_TRUSTED_PROXIES` on the servers (CIDRs or single addresses, separated by commas). Each connection from those ranges then starts with a [PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt) version 2 header that names the caller. The join port then limits and audits the caller's own address, and the audit log names the proxy beside it.
+
+On Kubernetes, this is for a control-only cell (its servers are behind the link routers). Set `cluster.join.trustedProxies` in the Helm chart, at most 16 ranges. The chart puts it in the `AerolCluster`, as `orchestrator.controlOnly.join`, and the operator gives it to the servers. A server reads it only when it starts. So each change restarts the servers once: one at a time, the leader last, and never while an upgrade runs. The change is on every server when the `AerolCluster`'s `CellLimitsInSync` condition is `True` and its `observedGeneration` equals the `AerolCluster`'s `metadata.generation`:
+
+```bash title="Wait until every server runs the join settings"
+kubectl -n <namespace> wait aerolcluster/<cluster> --for=condition=CellLimitsInSync --timeout=30m
+kubectl -n <namespace> get aerolcluster/<cluster> -o jsonpath='{.metadata.generation} {.status.conditions[?(@.type=="CellLimitsInSync")].observedGeneration}{"\n"}'
+```
+
+The two numbers must match. While a restart waits (an upgrade is running, a server is held for maintenance), the condition is `False` with the reason `Waiting` and says why.
 
 - A connection from those ranges without the header is refused. The proxies always send it, so a connection without it is a way around them.
-- To turn this on with no moment when joins are refused, set `SB_CLUSTER_JOIN_PROXY_HEADER=optional` (chart: `cluster.join.proxyHeader: optional`) with the ranges first. A connection from the proxies without the header is then served by the proxy's own address, as before. Then make the proxies send the header, and then set it back to `required`, the default.
+- To turn this on with no moment when joins are refused, take three steps. Wait for each one to be on every server before the next:
+  1. Set the ranges with `SB_CLUSTER_JOIN_PROXY_HEADER=optional` (chart: `cluster.join.proxyHeader: optional`). A connection from the proxies without the header is then served by the proxy's own address, as before.
+  2. Make the proxies send the header.
+  3. Set it back to `required`, the default.
+
+  On Kubernetes, steps 1 and 3 each restart the servers once.
 - A connection from anywhere else is served as before, by its own address. If it sends a header, it is refused: only a trusted proxy may say whose call it carries.
 - A version 1 header, or one that names no caller, is refused.
 - **The ranges must hold the proxies and nothing else.** Never name pod, node or client ranges: the join port believes a trusted peer's header entirely, so anything in those ranges could name any caller it likes. IPv4 ranges wider than `/16` and IPv6 ranges wider than `/48` are refused. With no ranges (the default), the join port reads no header.

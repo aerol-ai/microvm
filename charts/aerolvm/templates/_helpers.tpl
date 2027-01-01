@@ -949,15 +949,19 @@ ValidatingWebhookConfiguration) allows a dot in it. */ -}}
 
 {{- /*
 aerolvm.joinTrustedProxies is cluster.join.trustedProxies as one value,
-comma-separated, for the servers' SB_CLUSTER_JOIN_TRUSTED_PROXIES (#2785),
-after checking each entry: a CIDR range, never one of every address
-(0.0.0.0/0, ::/0), which would let any caller say whose join it carries.
-sandboxd checks the ranges again when it starts.
+comma-separated, for the AerolCluster's orchestrator.controlOnly.join
+(#2785), after checking each entry: a CIDR range, never one of every
+address (0.0.0.0/0, ::/0), which would let any caller say whose join it
+carries. The CRD's schema, the operator and sandboxd check the ranges
+again; a failure here names the value to fix.
 */}}
 {{- define "aerolvm.joinTrustedProxies" -}}
 {{- $list := dig "join" "trustedProxies" list (.Values.cluster | default dict) }}
 {{- if not (kindIs "slice" $list) }}
 {{- fail "cluster.join.trustedProxies is a list of CIDR ranges, such as [10.0.0.0/28]" }}
+{{- end }}
+{{- if gt (len $list) 16 }}
+{{- fail (printf "cluster.join.trustedProxies takes at most 16 ranges, got %d: name the proxies' subnets, one per zone" (len $list)) }}
 {{- end }}
 {{- $out := list }}
 {{- range $i, $c := $list }}
