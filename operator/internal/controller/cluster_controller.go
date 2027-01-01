@@ -310,7 +310,23 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 		r.updateStatus(ctx, &c, nodes)
-		return ctrl.Result{RequeueAfter: time.Second}, r.Status().Update(ctx, &c)
+		dropped := meta.FindStatusCondition(c.Status.Conditions, CondJoinProxyTargetStored)
+		meta.RemoveStatusCondition(&c.Status.Conditions, CondJoinProxyTargetStored)
+		if err := r.Status().Update(ctx, &c); err != nil {
+			return ctrl.Result{}, err
+		}
+		if c.Status.JoinProxyTarget == nil {
+			// The write went through and the target did not come back: the
+			// API server dropped it, as a CRD without the field does (one
+			// older than the operator). Every server pod waits for it, so
+			// say so, and try again each minute, not each second.
+			if dropped == nil {
+				r.event(&c, corev1.EventTypeWarning, "JoinProxyTargetDropped", joinProxyTargetDroppedWords)
+			}
+			r.setCondition(&c, CondJoinProxyTargetStored, metav1.ConditionFalse, "FieldDropped", joinProxyTargetDroppedWords)
+			return ctrl.Result{RequeueAfter: time.Minute}, r.Status().Update(ctx, &c)
+		}
+		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	// A started control-only cell with no shared-ring record takes it from
 	// its server pods (#2256), on every pass, refused or not, and before

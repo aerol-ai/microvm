@@ -518,6 +518,15 @@ func joinProxyLabelWords(v string) string {
 	return "every server takes the join PROXY header: the link routers send it (" + LabelJoinProxyHeader + "=" + v + " on the link Service)"
 }
 
+// CondJoinProxyTargetStored says the API server dropped
+// status.joinProxyTarget when the operator wrote it (reason FieldDropped):
+// the AerolCluster CRD is older than the operator. Every server pod waits
+// for the target, so none is made until the CRD is brought up. Absent
+// otherwise.
+const CondJoinProxyTargetStored = "JoinProxyTargetStored"
+
+const joinProxyTargetDroppedWords = "the API server dropped status.joinProxyTarget when the operator wrote it: the AerolCluster CRD is older than this operator. No server pod is made without it. Apply the CRDs in charts/aerolvm/crds/ (or let the chart's CRD upgrade hook run, cluster.operator.upgradeCRDs)"
+
 // joinTargetPending reports whether a server pod of c must wait for
 // status.joinProxyTarget: the spec asks for trusted proxies and no target
 // is set (a new cell, or its status wiped). A server pod made without it

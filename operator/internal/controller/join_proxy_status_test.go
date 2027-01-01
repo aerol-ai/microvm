@@ -996,3 +996,61 @@ func TestSeedKeepsThePodsOrder(t *testing.T) {
 		t.Fatal("no pod read as one list")
 	}
 }
+
+// A CRD older than the operator drops status.joinProxyTarget on every
+// write: the seed then says so (JoinProxyTargetStored False, FieldDropped,
+// one Warning) and tries again each minute, not each second, instead of
+// looping while every server pod waits with no word why. Once the field
+// is kept, the condition goes.
+func TestSeedTargetDroppedByAnOldCRD(t *testing.T) {
+	ctx := context.Background()
+	c := startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}))
+	r, _, cl := clusterRig(t, c)
+	dropping := true
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if ac, ok := obj.(*v1.AerolCluster); ok && dropping {
+				ac.Status.JoinProxyTarget = nil
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	rec := record.NewFakeRecorder(10)
+	r.Recorder = rec
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}}
+	for range 3 {
+		res, err := r.Reconcile(ctx, req)
+		if err != nil || res.RequeueAfter != time.Minute {
+			t.Fatalf("a dropped target: %+v, %v, want a retry each minute", res, err)
+		}
+	}
+	var got v1.AerolCluster
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondJoinProxyTargetStored)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "FieldDropped" || !strings.Contains(cond.Message, "CRD is older than this operator") {
+		t.Fatalf("condition %+v", cond)
+	}
+	var warnings int
+	for len(rec.Events) > 0 {
+		if strings.Contains(<-rec.Events, "JoinProxyTargetDropped") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("%d warnings over three passes, want one", warnings)
+	}
+
+	// The CRD brought up: the target is kept, the condition goes.
+	dropping = false
+	if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != time.Second {
+		t.Fatalf("the field kept: %+v, %v", res, err)
+	}
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.JoinProxyTarget == nil || meta.FindStatusCondition(got.Status.Conditions, CondJoinProxyTargetStored) != nil {
+		t.Fatalf("target %+v, conditions %+v", got.Status.JoinProxyTarget, got.Status.Conditions)
+	}
+}
