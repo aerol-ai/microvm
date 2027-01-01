@@ -21,6 +21,11 @@ func TestParseJoinTrustedProxies(t *testing.T) {
 		{raw: "10.0.0.1, 2001:db8::5", want: "10.0.0.1/32 2001:db8::5/128"},
 		{raw: "0.0.0.0/0", err: "trusts every address"},
 		{raw: "10.0.0.0/28,::/0", err: "trusts every address"},
+		// The widest ranges taken (#2801 review): /16 and /48.
+		{raw: "10.40.0.0/16, 2001:db8:1::/48", want: "10.40.0.0/16 2001:db8:1::/48"},
+		{raw: "10.40.0.0/15", err: `"10.40.0.0/15" is wider than /16`},
+		{raw: "2001:db8::/47", err: `"2001:db8::/47" is wider than /48`},
+		{raw: "10.0.0.0/8", err: "never pod, node or client ranges"},
 		{raw: "routers", err: "is not an address or a CIDR range"},
 		{raw: "fe80::1%eth0", err: "is not an address or a CIDR range"},
 		{raw: "::ffff:10.0.0.0/120", err: "IPv4-mapped"},

@@ -113,7 +113,8 @@ So name the proxies' ranges in `SB_CLUSTER_JOIN_TRUSTED_PROXIES` on the servers 
 - To turn this on with no moment when joins are refused, set `SB_CLUSTER_JOIN_PROXY_HEADER=optional` (chart: `cluster.join.proxyHeader: optional`) with the ranges first. A connection from the proxies without the header is then served by the proxy's own address, as before. Then make the proxies send the header, and then set it back to `required`, the default.
 - A connection from anywhere else is served as before, by its own address. If it sends a header, it is refused: only a trusted proxy may say whose call it carries.
 - A version 1 header, or one that names no caller, is refused.
-- `0.0.0.0/0` and `::/0` are refused. With no ranges (the default), the join port reads no header.
+- **The ranges must hold the proxies and nothing else.** Never name pod, node or client ranges: the join port believes a trusted peer's header entirely, so anything in those ranges could name any caller it likes. IPv4 ranges wider than `/16` and IPv6 ranges wider than `/48` are refused. With no ranges (the default), the join port reads no header.
+- Join audit records and the join port's log lines carry a `proxy` field beside `source`. It is empty for a call that came straight to the port. If you parse them strictly, allow for it.
 
 ## The enrollment credential
 

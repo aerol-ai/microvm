@@ -36,7 +36,11 @@ func parseJoinProxyHeader(raw string) (string, error) {
 // link routers). A single address is its /32 or /128; each range is
 // masked. A range of every address (0.0.0.0/0, ::/0) is refused: it
 // would let any caller say whose join it carries, and so pick its own
-// rate-limit bucket and audit source. Empty means none.
+// rate-limit bucket and audit source. So is any IPv4 range wider than
+// /16 or IPv6 wider than /48 (#2801 review): such a range would take in
+// pod, node or client addresses, whose headers would be believed, and
+// whose joins without one would be refused once the header is required.
+// Empty means none.
 func parseJoinTrustedProxies(raw string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for _, f := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }) {
@@ -51,6 +55,9 @@ func parseJoinTrustedProxies(raw string) ([]netip.Prefix, error) {
 		if p.Bits() == 0 {
 			return nil, fmt.Errorf("SB_CLUSTER_JOIN_TRUSTED_PROXIES: %q trusts every address; name the proxies' own ranges", f)
 		}
+		if floor := joinTrustedMinBits(p.Addr()); p.Bits() < floor {
+			return nil, fmt.Errorf("SB_CLUSTER_JOIN_TRUSTED_PROXIES: %q is wider than /%d; name the proxies' own subnets only, never pod, node or client ranges", f, floor)
+		}
 		p = p.Masked()
 		if p.Addr().Is4In6() {
 			return nil, fmt.Errorf("SB_CLUSTER_JOIN_TRUSTED_PROXIES: %q is an IPv4-mapped range; write it as IPv4", f)
@@ -58,4 +65,13 @@ func parseJoinTrustedProxies(raw string) ([]netip.Prefix, error) {
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// joinTrustedMinBits is the widest trusted range: /16 for IPv4, /48 for
+// IPv6.
+func joinTrustedMinBits(a netip.Addr) int {
+	if a.Is4() {
+		return 16
+	}
+	return 48
 }

@@ -1228,7 +1228,8 @@ cluster:
   # a PROXY protocol v2 header, and the servers' join rate limit and audit
   # then key on the caller's own address, with the proxy's beside it. A
   # caller anywhere else that sends such a header is refused. Empty: no
-  # header is read, as before. 0.0.0.0/0 and ::/0 are refused.
+  # header is read, as before. Name the proxies' own subnets only: IPv4
+  # wider than /16 and IPv6 wider than /48 are refused.
   # proxyHeader: required (a trusted proxy's connection without the header
   # is refused) or optional (it is then its own address). Roll out with
   # optional, turn the proxies' header on, then set required.

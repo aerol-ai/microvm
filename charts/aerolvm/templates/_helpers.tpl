@@ -970,6 +970,15 @@ sandboxd checks the ranges again when it starts.
 {{- if hasSuffix "/0" $s }}
 {{- fail (printf "cluster.join.trustedProxies[%d]: %q trusts every address; name the proxies' own ranges" $i $s) }}
 {{- end }}
+{{- /* The widest range is /16 for IPv4, /48 for IPv6: a wider one would
+take in pod, node or client addresses, whose headers would be believed. */}}
+{{- if contains "/" $s }}
+{{- $bits := atoi (last (splitList "/" $s)) }}
+{{- $min := ternary 16 48 $v4 }}
+{{- if lt $bits $min }}
+{{- fail (printf "cluster.join.trustedProxies[%d]: %q is wider than /%d; name the proxies' own subnets only, never pod, node or client ranges" $i $s $min) }}
+{{- end }}
+{{- end }}
 {{- $out = append $out $s }}
 {{- end }}
 {{- join "," $out }}

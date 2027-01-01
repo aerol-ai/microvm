@@ -22,6 +22,10 @@ func TestChartJoinTrustedProxies(t *testing.T) {
 			t.Errorf("with no value the %s gets SB_CLUSTER_JOIN_TRUSTED_PROXIES=%q", role, v)
 		}
 	}
+	// The widest ranges taken: /16 and /48.
+	if _, err := renderChart(helm, append(slices.Clone(chartClusterFlags), "--set", "cluster.join.trustedProxies={10.40.0.0/16,2001:db8:1::/48}")...); err != nil {
+		t.Errorf("a /16 and a /48: %v", err)
+	}
 	set, err := renderChart(helm, append(slices.Clone(chartClusterFlags),
 		"--set", "cluster.join.trustedProxies={10.40.102.0/28,10.40.102.16/28,2001:db8:1::/64}")...)
 	if err != nil {
@@ -73,6 +77,8 @@ func TestChartJoinTrustedProxiesRefusals(t *testing.T) {
 		{"cluster.join.trustedProxies={0.0.0.0/0}", `"0.0.0.0/0" trusts every address`},
 		{"cluster.join.trustedProxies={10.0.0.0/28,::/0}", `cluster.join.trustedProxies[1]: "::/0" trusts every address`},
 		{"cluster.join.trustedProxies={routers}", `"routers" is not an address or a CIDR range`},
+		{"cluster.join.trustedProxies={10.40.0.0/15}", `"10.40.0.0/15" is wider than /16`},
+		{"cluster.join.trustedProxies={2001:db8::/47}", `"2001:db8::/47" is wider than /48`},
 		{"cluster.join.trustedProxies={10.0.0.0/33}", `"10.0.0.0/33" is not an address or a CIDR range`},
 		{"cluster.join.trustedProxies=10.0.0.0/28", "cluster.join.trustedProxies is a list of CIDR ranges"},
 		{"cluster.join.trustedProxies={10.0.0.0/28},cluster.join.proxyHeader=sometimes", `cluster.join.proxyHeader is required or optional, got "sometimes"`},
