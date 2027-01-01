@@ -821,10 +821,20 @@ func (fc *faultCluster) requireInvariants(context string) {
 // a retry by real callers; the answer that ends the loop is what the test
 // judges.
 func retryLeaderChange(ctx context.Context, backoff time.Duration, op func(context.Context) error) error {
+	return retryFault(ctx, func(err error) (time.Duration, bool) { return backoff, faultRetryable(err) }, op)
+}
+
+// retryFault is retryLeaderChange with the caller's own answer to "is this
+// error retried, and after how long?".
+func retryFault(ctx context.Context, retry func(error) (time.Duration, bool), op func(context.Context) error) error {
 	var err error
 	for {
 		err = op(ctx)
-		if err == nil || !faultRetryable(err) {
+		if err == nil {
+			return nil
+		}
+		backoff, ok := retry(err)
+		if !ok {
 			return err
 		}
 		select {
