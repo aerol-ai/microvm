@@ -325,9 +325,9 @@ func TestEKSStackInputCheck(t *testing.T) {
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "stack_status": "error"}},
 
 		// Managed mode (ApiUrl, JoinUrl, LinkEndpoints and EnrollUrl from the
-		// Aerol's launch link; the EnrollmentToken the customer
+		// Aerol gives them with the token; the EnrollmentToken the customer
 		// pastes). The check gets "set" for the token, never the token.
-		{name: "managed mode with a launch link and a token", props: managedInputs(nil)},
+		{name: "managed mode with the four addresses and a token", props: managedInputs(nil)},
 		// The operator trades the token from the release whose chart has
 		// enrollmentTokenSecret.
 		{name: "managed mode on a release that cannot trade the token", props: managedInputs(map[string]string{"AerolvmVersion": "0.7.12"}),
@@ -347,7 +347,7 @@ func TestEKSStackInputCheck(t *testing.T) {
 		{name: "managed mode without a token", props: managedInputs(map[string]string{"EnrollmentToken": ""}),
 			want: []string{"needs ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken together; EnrollmentToken is empty"}, refuse: []string{"cannot enroll"}},
 		{name: "a token without managed mode", props: map[string]string{"EnrollmentToken": "set"},
-			want: []string{"ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl are empty", "launch link fills in the four addresses, and you paste the enrollment token"}},
+			want: []string{"ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl are empty", "Aerol gives you the four addresses with the enrollment token"}},
 		{name: "a join address alone", props: map[string]string{"JoinUrl": "https://join.cell-1.example:443"},
 			want: []string{"ApiUrl, LinkEndpoints, EnrollUrl, EnrollmentToken are empty"}},
 		{name: "managed mode without an enrollment address", props: managedInputs(map[string]string{"EnrollUrl": ""}),
@@ -407,8 +407,8 @@ func TestEKSStackInputCheck(t *testing.T) {
 		{name: "an update that keeps managed mode off", request: "Update", props: map[string]string{"MaxWorkers": "9"}, old: map[string]string{"MaxWorkers": "6"},
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
 		// The edge (check_edge): Domain and AcmeDnsHost come whole from the
-		// launch link, in managed mode only, and stay as they were made.
-		{name: "the edge with a launch link", props: edgeInputs(nil)},
+		// enrollment, in managed mode only, and stay as they were made.
+		{name: "the edge in managed mode", props: edgeInputs(nil)},
 		{name: "the edge without managed mode", props: map[string]string{"Domain": "cell-1.edge.example", "AcmeDnsHost": "https://acme.edge.example"},
 			want: []string{"Domain and AcmeDnsHost are for managed mode (ApiUrl set) only"}, refuse: []string{"come together"}},
 		{name: "a Domain without AcmeDnsHost", props: edgeInputs(map[string]string{"AcmeDnsHost": ""}),
@@ -671,7 +671,7 @@ func managedInputs(changes map[string]string) map[string]string {
 	return out
 }
 
-// edgeInputs is managedInputs with the edge the launch link fills in, with
+// edgeInputs is managedInputs with the edge Aerol gives, with
 // changes.
 func edgeInputs(changes map[string]string) map[string]string {
 	out := managedInputs(map[string]string{

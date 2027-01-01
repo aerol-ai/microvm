@@ -18,7 +18,7 @@ import (
 )
 
 // A managed stack's edge (packaging/eks/aerolvm-eks.yaml, Domain and
-// AcmeDnsHost from the launch link): the AWS Load Balancer Controller puts
+// AcmeDnsHost, which Aerol gives): the AWS Load Balancer Controller puts
 // an internet-facing Network Load Balancer in front of the gateways, and the
 // chart serves https://<Domain> behind it. Without a Domain none of it
 // exists.
@@ -152,7 +152,7 @@ func TestEKSStackEdgeInputsTheFormTakes(t *testing.T) {
 	}
 	for _, name := range []string{"Domain", "AcmeDnsHost"} {
 		if d := node(stack, "Parameters", name, "Description"); d == nil || !strings.HasPrefix(d.Value, "Managed by Aerol only.") {
-			t.Errorf(`%s's description must start "Managed by Aerol only.": the launch link fills it in`, name)
+			t.Errorf(`%s's description must start "Managed by Aerol only.": Aerol gives it`, name)
 		}
 	}
 }

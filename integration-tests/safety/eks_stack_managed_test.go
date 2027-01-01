@@ -750,7 +750,7 @@ func TestEKSStackAddressInputsTheFormTakes(t *testing.T) {
 
 // managedInputNames is managed mode's inputs in the form's order: the
 // chart's three remote addresses and the enrollment trade's address
-// (remote.enrollURL), which Aerol's launch link fills in, and
+// (remote.enrollURL), which Aerol gives with the token, and
 // the one-time token, which the customer pastes: it never rides in the
 // link, since a URL lands in browser history, proxy logs and screenshots.
 var managedInputNames = []string{"ApiUrl", "JoinUrl", "LinkEndpoints", "EnrollUrl", "EnrollmentToken"}
@@ -767,7 +767,7 @@ func TestEKSStackManagedInputsAgree(t *testing.T) {
 			group = scalars(node(g, "Parameters"))
 		}
 	}
-	// The edge's inputs come after: the launch link fills in Domain and
+	// The edge's inputs come after: Aerol gives Domain and
 	// AcmeDnsHost, or leaves both empty.
 	if want := slices.Concat(managedInputNames, edgeInputNames, issuerInputNames); !slices.Equal(group, want) {
 		t.Errorf(`the form's group "Managed by Aerol" is %v, want %v in that order`, group, want)

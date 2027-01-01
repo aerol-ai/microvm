@@ -1335,11 +1335,12 @@ b_identity() {
   done < <(b_nodes) | sort
 }
 
-# check_signin (#2168): a sign-in change on the console path. Aerol
-# proposes it on A with A's admin token, as Aerol's console does with a
-# fleet ticket; B's own people may not. Nothing uses it while it waits at
-# B's gateways. B's admin approves it at a B gateway with the SHA-256 of
-# the file they read; then A's cell holds it as the console's version, B's
+# check_signin (#2168): a sign-in change on Aerol's path (planned: Aerol
+# proposes none yet). The lab proposes it on A with A's admin token, as
+# Aerol will with a fleet ticket; B's own people may not. Nothing uses it
+# while it waits at B's gateways. B's admin approves it at a B gateway
+# with the SHA-256 of the file they read; then A's cell holds it as
+# Aerol's version, B's
 # gateways use it, and sign-in through Dex still works. B's Helm file
 # (identity_file) stays the install's: it names Dex, and the change keeps
 # its jwks_file, which a console change may keep but never add or change.
