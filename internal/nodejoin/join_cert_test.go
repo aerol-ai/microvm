@@ -438,3 +438,126 @@ func TestExternalClusterID(t *testing.T) {
 		t.Fatalf("id = %q %v", id, err)
 	}
 }
+
+// testCA is a CA's certificate and key, for chains of more than one level.
+type testCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+}
+
+// newTestCA is a CA signed by parent, or a self-signed root when parent
+// is nil.
+func newTestCA(t *testing.T, name string, parent *testCA) *testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, BasicConstraintsValid: true, IsCA: true,
+	}
+	signer, signerKey := tmpl, key
+	if parent != nil {
+		signer, signerKey = parent.cert, parent.key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, signer, &key.PublicKey, signerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testCA{cert: cert, key: key}
+}
+
+func certPEMOf(c *x509.Certificate) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw}))
+}
+
+// writeSubCAChainTLSDir puts in tlsDir what a managed cell's server gets
+// from cert-manager (microvm#2782): ca.crt the customer's root alone, and
+// node.crt the leaf the orchestrator's sub-CA signed, then the sub-CA.
+// chain is what follows the leaf in node.crt.
+func writeSubCAChainTLSDir(t *testing.T, tlsDir string, root, sub *testCA, nodeID, role string, chain ...string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: nodeID},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		URIs: []*url.URL{{Scheme: "node", Opaque: nodeID}, {Scheme: "aerolvm-role", Opaque: role}},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, sub.cert, &key.PublicKey, sub.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})) + strings.Join(chain, "")
+	mustWrite(t, filepath.Join(tlsDir, "ca.crt"), certPEMOf(root.cert))
+	mustWrite(t, filepath.Join(tlsDir, "node.crt"), node)
+	mustWrite(t, filepath.Join(tlsDir, "node.key"), string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})))
+}
+
+// A managed cell's server certificate chains to ca.crt, the customer's
+// root, through the orchestrator's sub-CA that node.crt carries after the
+// leaf (microvm#2782). The sub-CA is only a candidate: without it, or with
+// another root's sub-CA, there is no chain.
+func TestExternalCAIdentitySubCAChain(t *testing.T) {
+	root := newTestCA(t, "customer root", nil)
+	sub := newTestCA(t, "orchestrator sub-CA", root)
+	dir := t.TempDir()
+	writeSubCAChainTLSDir(t, dir, root, sub, "cell-server-0", cluster.JoinRoleServer, certPEMOf(sub.cert))
+	pool, pair, nodeID, role, err := externalCAIdentity(dir)
+	if err != nil {
+		t.Fatalf("leaf <- sub-CA <- root, ca.crt the root alone: %v", err)
+	}
+	if nodeID != "cell-server-0" || role != cluster.JoinRoleServer || pair.Leaf == nil || len(pair.Certificate) != 2 || pool == nil {
+		t.Fatalf("identity = %q %q, chain of %d", nodeID, role, len(pair.Certificate))
+	}
+
+	otherRoot := newTestCA(t, "another root", nil)
+	otherSub := newTestCA(t, "another sub-CA", otherRoot)
+	for name, tc := range map[string]struct {
+		chain []string
+		want  string
+	}{
+		"no sub-CA after the leaf":      {nil, "does not chain"},
+		"another root's sub-CA":         {[]string{certPEMOf(otherSub.cert)}, "does not chain"},
+		"the root itself as the chain":  {[]string{certPEMOf(root.cert)}, "does not chain"},
+		"a chain entry that is no cert": {[]string{string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("junk")}))}, "node.crt's chain"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeSubCAChainTLSDir(t, dir, root, sub, "cell-server-0", cluster.JoinRoleServer, tc.chain...)
+			if _, _, _, _, err := externalCAIdentity(dir); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// The seed of a managed cell starts with the certificate cert-manager
+// gives a server there: leaf <- sub-CA, ca.crt the root (microvm#2782).
+func TestInitExternalCASubCAChain(t *testing.T) {
+	r := newInitRig(t)
+	r.host.notRoot = true
+	root := newTestCA(t, "customer root", nil)
+	sub := newTestCA(t, "orchestrator sub-CA", root)
+	writeSubCAChainTLSDir(t, r.paths.TLSDir, root, sub, "srv-seed", cluster.JoinRoleServer, certPEMOf(sub.cert))
+	res, err := r.run(t, InitOptions{ExternalCA: true, FilesOnly: true})
+	if err != nil {
+		t.Fatalf("init --external-ca with a sub-CA chain: %v\n%s", err, r.out.String())
+	}
+	if res.NodeID != "srv-seed" || res.ClusterID != cluster.CACertHash(root.cert) {
+		t.Fatalf("result = %+v", res)
+	}
+}
