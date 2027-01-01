@@ -215,7 +215,7 @@ cluster:
 
 - `issuerRef` is your data-plane CA's issuer: it signs your gateways and workers.
 - `ca.crt` must be the root, not the data-plane CA. cert-manager's CA issuer writes the root as `ca.crt` when its Secret's `tls.crt` holds the data-plane CA followed by the root. A node refuses to start when a pin is the root in `ca.crt`.
-- Each list names at least one CA, and no CA is on both. The one exception: a cell [enrolled from Aerol's console](#enroll-a-cell-from-aerols-console) may leave `orchestrator` empty. To get a hash:
+- Each list names at least one CA, and no CA is on both. The one exception: a cell [enrolled with Aerol's enrollment token](#enroll-a-cell-with-aerols-enrollment-token) may leave `orchestrator` empty. To get a hash:
 
 ```bash
 openssl x509 -in data-plane-ca.crt -pubkey -noout | openssl pkey -pubin -outform der | sha256sum
@@ -233,9 +233,9 @@ Set `rolePins` before you install. Added to a running cell, they reach only the 
 A remote cell made before role pins joins its nodes with tokens. After you upgrade the operator to this release, the operator refuses that cell: its `AerolCluster` shows phase `Refused`, and the operator makes and changes no pods for it until you fix it. Pods that run keep running. You cannot move a running cell to `externalCA`, so a lab cell sets the lab switch: `cluster.orchestrator.remote.insecureNoRolePins: true` in the chart, or the annotation `aerolvm.io/insecure-no-role-pins: "true"` on the `AerolCluster`. Any other remote cell is made again, with `externalCA` and `rolePins`.
 :::
 
-### Enroll a cell from Aerol's console
+### Enroll a cell with Aerol's enrollment token
 
-When Aerol runs the orchestrator, Aerol's console gives you a one-time **enrollment token**, not a credential. The operator trades the token for the credential. On the way, your root signs the orchestrator's sub-CA, and the operator pins it. So you do not need the orchestrator's hash before you install.
+When Aerol runs the orchestrator, Aerol gives you a one-time **enrollment token**, not a credential. The operator trades the token for the credential. On the way, your root signs the orchestrator's sub-CA, and the operator pins it. So you do not need the orchestrator's hash before you install.
 
 `aerolvm k8s install --managed` sets all of this up for you, on any Kubernetes: see [Managed cell on your own Kubernetes](/kubernetes/managed-cell/). This section says what it sets up.
 
@@ -247,9 +247,9 @@ cluster:
       dataPlane: ["sha256:<hash of your data-plane CA>"]
   orchestrator:
     remote:
-      # apiURL, joinURL and endpoints: as the console gives them.
+      # apiURL, joinURL and endpoints: as Aerol gives them.
       enrollmentTokenSecret: aerolvm-enrollment-token
-      enrollURL: https://<the enrollment URL the console gives>
+      enrollURL: https://<the enrollment URL Aerol gives you>
       dataPlaneCASecret: data-plane-ca-chain
       subCAIssuerRef: { kind: ClusterIssuer, name: bank-root }
 ```
@@ -283,7 +283,7 @@ The operator makes no gateway or worker until it has the credential and the pin.
 
 **Keep the Secrets `<cluster>-enrollment` and `<cluster>-orchestrator-sub-ca`** with your other Secrets and backups. The enrollment credential ends: once two thirds of its life have gone, the operator renews it by itself and writes the new one in the same Secret (an `EnrollmentCredentialRenewed` event). After the new one's first call, the old one no longer works, so back the Secret up again after each renewal. If you gave the cell its credential in `cluster.orchestrator.remote.enrollmentSecret` instead, also keep `<cluster>-credential` with your backups, and back it up again after each renewal. The operator writes each new credential there first, and that Secret belongs to the `AerolCluster`, so deleting the `AerolCluster` deletes it too. A restore that brings back only your own Secret may bring back an old credential, which no longer works. The `EnrollmentCredential` condition says where the renewal stands, and `aerolvm_enrollment_credential_expires_seconds` is the end date. The chart's alert `AerolVMEnrollmentCredentialRenewalLate` fires when the renewal is more than an hour overdue, and `AerolVMEnrollmentCredentialExpiring` pages at 7 days; [the runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmenrollmentcredentialrenewallate) says what to do. The token cannot be traded twice. If the credential is lost after the first link, the `OrchestratorReachable` condition says `NoEnrollmentCredential`: restore the Secret from your backup, or ask Aerol for a new enrollment credential and put it there under the key `token`. If the sub-CA's Secret is lost, `Enrolled` says `NoOrchestratorPin` and no new gateway or worker starts: restore it, or put the sub-CA's hash in `rolePins.orchestrator`. To replace the token before then, put the new one in the Secret; Aerol stops the old one. After the first link the operator trades no token: a new one gets one `EnrollmentTokenIgnored` event and changes nothing.
 
-If the service refuses the token (it is wrong, replaced, or the reservation ran out), the condition says so, and an `EnrollmentRefused` event asks for a new token from the console.
+If the service refuses the token (it is wrong, replaced, or the reservation ran out), the condition says so, and an `EnrollmentRefused` event asks you to get a new token from Aerol.
 
 cert-manager's CA issuer cannot set a path length. The operator takes a sub-CA with none, with a Warning event and a note on the condition: the role pins still keep it from signing a gateway or a worker.
 
@@ -486,7 +486,7 @@ It exits 1 if any rule fails:
 - no pod mounts a folder from the node (except a split `agent`'s read-only `/sys/fs/cgroup`), or holds a DNS provider token;
 - only the operator holds a Kubernetes API credential, with two checked cases: in pod mode, a worker's rights stop at pods in the sandbox namespace, and a remote cell's gateways hold one in `agent` only, which may only read and update their signing Secret and their root ConfigMap (and read the identity file's ConfigMap, when one is set). With the [agent-sandbox API](/kubernetes/kubectl/) on, they may also hold the three bindings the chart makes for that API, each with its role's rules and no more: `<cluster>-gateway-auth-delegator` (Kubernetes' `system:auth-delegator`), `<cluster>-gateway-store` (the sandbox templates and warm pools), and `kube-system/<cluster>-gateway-auth-reader` (Kubernetes' `extension-apiserver-authentication-reader`);
 - in cluster mode, it lists the operator's rights, binding by binding. This row judges nothing and passes: it shows what the operator's token is worth on your install ([above](#what-the-operators-token-is-worth));
-- on a remote cell, each gateway holds its link to the control cell, and a cell made from Aerol's console is `Enrolled` with reason `Linked`. Verify reads each gateway's `/health` through the API server's pod proxy, and for a gateway whose link is down, its log. So it needs `get` on `pods/proxy` and `pods/log` in the release namespace. A `/health` it cannot read is a `SKIP`;
+- on a remote cell, each gateway holds its link to the control cell, and a cell enrolled with Aerol's enrollment token is `Enrolled` with reason `Linked`. Verify reads each gateway's `/health` through the API server's pod proxy, and for a gateway whose link is down, its log. So it needs `get` on `pods/proxy` and `pods/log` in the release namespace. A `/health` it cannot read is a `SKIP`;
 - only the worker pods' `runtime` and `agent` containers are privileged;
 - the worker namespace is labelled `privileged`, and the release namespace enforces `restricted` (cluster mode);
 - NetworkPolicies limit the workers' egress, and who reaches the workers and servers;

@@ -1040,7 +1040,7 @@ func TestKubectlInRunner(t *testing.T) {
 	}
 }
 
-// A cell installed from Aerol's console: the operator's probe also dials
+// A cell that Aerol manages: the operator's probe also dials
 // the enrollment URL, against the system roots as the trade does; and
 // with no caBundleSecret, an API URL certificate the system roots do not
 // check only warns, as the trade brings the CA bundle the operator uses.

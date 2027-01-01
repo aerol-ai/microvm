@@ -196,7 +196,7 @@ func TestRefuseOrchestrator(t *testing.T) {
 		{"remote endpoint twice", remoteCluster, func(c *v1.AerolCluster) {
 			c.Spec.Orchestrator.Remote.Endpoints = []string{"link.cell-1.example:443", " link.cell-1.example:443"}
 		}, "is listed twice"},
-		{"remote no enrollment", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.EnrollmentSecret.Name = "" }, "needs enrollmentTokenSecret (the one-time token from Aerol's console) or enrollmentSecret"},
+		{"remote no enrollment", remoteCluster, func(c *v1.AerolCluster) { c.Spec.Orchestrator.Remote.EnrollmentSecret.Name = "" }, "needs enrollmentTokenSecret (the one-time enrollment token Aerol gave you) or enrollmentSecret"},
 		{"remote empty CA name", remoteCluster, func(c *v1.AerolCluster) {
 			c.Spec.Orchestrator.Remote.CABundleSecret = &corev1.LocalObjectReference{}
 		}, "caBundleSecret.name is empty"},
@@ -1616,7 +1616,7 @@ func hasEnv(env []corev1.EnvVar, name string) bool {
 // The chart renders each BYOC shape as an AerolCluster the operator
 // takes: CI renders them, and a trial control-only cell (test.yml), and
 // this runs the operator's checks on them. The remote shape twice: with a
-// credential, and with an enrollment token from Aerol's console.
+// credential, and with an enrollment token from Aerol.
 func TestChartRendersBothShapes(t *testing.T) {
 	for env, want := range map[string]string{"AEROLVM_CHART_CLUSTER_REMOTE": shapeRemote, "AEROLVM_CHART_CLUSTER_REMOTE_TOKEN": shapeRemote,
 		"AEROLVM_CHART_CLUSTER_CONTROLONLY": shapeControlOnly, "AEROLVM_CHART_CLUSTER_TRIAL": shapeControlOnly} {

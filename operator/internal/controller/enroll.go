@@ -29,8 +29,8 @@ import (
 )
 
 // The enrollment token trade (plans/managed-sandbox-plane.md Phase 5 item
-// 3, ER20; the wire and its checks are pkg/enrollwire). A remote cell made
-// from Aerol's console starts with a one-time token, not a credential:
+// 3, ER20; the wire and its checks are pkg/enrollwire). A remote cell that
+// Aerol manages starts with a one-time token, not a credential:
 //
 //	operator ─► Trade(token)              ◄─ Reserved: wait
 //	                                      ◄─ CSRHandedOut: the sub-CA's CSR
@@ -131,9 +131,9 @@ func enrolledPin(c *v1.AerolCluster) string {
 func checkEnrollment(c *v1.AerolCluster, ro *v1.RemoteOrchestratorSpec) string {
 	switch {
 	case ro.EnrollmentSecret.Name != "" && ro.EnrollmentTokenSecret != nil:
-		return "orchestrator.remote.enrollmentSecret and enrollmentTokenSecret are both set: use the token from Aerol's console, or a credential, not both"
+		return "orchestrator.remote.enrollmentSecret and enrollmentTokenSecret are both set: use the enrollment token Aerol gave you, or a credential, not both"
 	case ro.EnrollmentSecret.Name == "" && ro.EnrollmentTokenSecret == nil:
-		return "orchestrator.remote needs enrollmentTokenSecret (the one-time token from Aerol's console) or enrollmentSecret (a credential)"
+		return "orchestrator.remote needs enrollmentTokenSecret (the one-time enrollment token Aerol gave you) or enrollmentSecret (a credential)"
 	case ro.EnrollmentTokenSecret == nil:
 		if ro.EnrollURL != "" || ro.DataPlaneCASecret != nil {
 			return "orchestrator.remote.enrollURL and dataPlaneCASecret are for enrollmentTokenSecret only"
@@ -304,7 +304,7 @@ func (r *ClusterReconciler) enrollCallFailed(c *v1.AerolCluster, what string, er
 	}
 	switch e.Code {
 	case enrollwire.CodeTokenInvalid, enrollwire.CodeTokenRevoked, enrollwire.CodeReservationExpired:
-		why := what + ": " + e.Error() + ". Get a new enrollment token from Aerol's console and put it in the token Secret"
+		why := what + ": " + e.Error() + ". Get a new enrollment token from Aerol and put it in the token Secret"
 		r.enrollEvent(c, "enroll-token/"+string(e.Code), corev1.EventTypeWarning, "EnrollmentRefused", why)
 		r.setCondition(c, CondEnrolled, metav1.ConditionFalse, "TokenRefused", why)
 		return enrollRefusedRetry
@@ -421,7 +421,7 @@ func (r *ClusterReconciler) enrollmentToken(ctx context.Context, c *v1.AerolClus
 	var s corev1.Secret
 	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, &s); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", fmt.Sprintf("Secret %s, the enrollment token from Aerol's console, is missing", name)
+			return "", fmt.Sprintf("Secret %s, the enrollment token Aerol gave you, is missing", name)
 		}
 		return "", fmt.Sprintf("cannot read Secret %s, the enrollment token: %v", name, err)
 	}
@@ -469,7 +469,7 @@ func (r *ClusterReconciler) enrolledSubCA(ctx context.Context, c *v1.AerolCluste
 func (r *ClusterReconciler) storeEnrollment(ctx context.Context, c *v1.AerolCluster, tok string, ans enrollwire.TradeAnswer) string {
 	own := strings.ToLower(strings.TrimSuffix(c.Spec.Edge.Domain, "."))
 	if ans.Domain != "" && ans.Domain != own {
-		return fmt.Sprintf("the enrollment service holds edge domain %s for this data plane, but edge.domain is %q: set edge.domain to the domain Aerol's console gave you", ans.Domain, own)
+		return fmt.Sprintf("the enrollment service holds edge domain %s for this data plane, but edge.domain is %q: set edge.domain to the domain Aerol gave you", ans.Domain, own)
 	}
 	// The login first: a refused one leaves no credential, so the next
 	// pass trades again and says the same.

@@ -750,7 +750,7 @@ func TestEKSStackAddressInputsTheFormTakes(t *testing.T) {
 
 // managedInputNames is managed mode's inputs in the form's order: the
 // chart's three remote addresses and the enrollment trade's address
-// (remote.enrollURL), which the Aerol console's launch link fills in, and
+// (remote.enrollURL), which Aerol's launch link fills in, and
 // the one-time token, which the customer pastes: it never rides in the
 // link, since a URL lands in browser history, proxy logs and screenshots.
 var managedInputNames = []string{"ApiUrl", "JoinUrl", "LinkEndpoints", "EnrollUrl", "EnrollmentToken"}

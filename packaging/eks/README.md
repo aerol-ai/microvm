@@ -271,11 +271,11 @@ In managed mode, Aerol runs the orchestrator, and this stack's cluster runs
 only the gateways and workers (`plans/managed-sandbox-plane.md`, Phase 6
 item 1). It takes five inputs, and either all five are set, or none:
 
-- The Aerol console's launch link fills in four addresses: the
+- Aerol's launch link fills in four addresses: the
   orchestrator's three (`ApiUrl`, `JoinUrl`, `LinkEndpoints`), and the
   address where the cell trades its token for its link (`EnrollUrl`).
-- You paste the fifth, the one-time `EnrollmentToken`, from the Aerol
-  console, which shows it once. The launch link never carries the token: a
+- You paste the fifth, the one-time `EnrollmentToken` Aerol gives you.
+  It is shown once. The launch link never carries the token: a
   URL lands in browser history, proxy logs and screenshots, and NoEcho does
   not hide it there.
 
@@ -350,7 +350,7 @@ With the five inputs, the installer makes the cluster a remote cell:
 - **`EnrollUrl` stays as it was made.** A cell belongs to the Aerol
   service it enrolled with, so the input check refuses an update that
   changes `EnrollUrl` (a trailing slash does not count). To move a cell to
-  another Aerol service, make a new stack from the console's launch link.
+  another Aerol service, make a new stack from that service's launch link.
 - **The public name stays as it was made.** The input check refuses an
   update that changes `Domain` or `AcmeDnsHost` on a running stack
   (`check_edge`): the cell's certificate and load balancer are for that

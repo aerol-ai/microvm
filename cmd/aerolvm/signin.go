@@ -21,7 +21,7 @@ import (
 )
 
 // The customer's approval of a remote cell's identity file (#2168), from
-// the laptop. Aerol's console proposes a new file on the cell; the
+// the laptop. Aerol proposes a new file on the cell (planned); the
 // customer's admin reads it and approves it at one of their gateways, which
 // signs the approval with the customer's approval key. The routes are the
 // gateway's /v1/identity/signin/... (pkg/api/v1/signin_approvals.go); every
@@ -45,9 +45,10 @@ const approveHelp = `Approve a change to a remote cell's identity file.
 
 Usage: aerolvm approve signinproposal <id> [--yes --sha256 <hash>]
 
-In a remote cell, Aerol's console proposes each change to the identity
-file: the identity providers and group bindings for sign-in. No node uses a
-proposed file until your admin approves it at one of your gateways. The
+In a remote cell, Aerol proposes each change to the identity file: the
+identity providers and group bindings for sign-in. That is planned, and
+Aerol proposes none yet. No node uses a proposed file until your admin
+approves it at one of your gateways. The
 gateway signs the approval with your approval key, which only your gateways
 hold. Point aerolvm at a gateway (aerolvm login <gateway URL>), and sign in
 as an admin of every team: through your identity provider, or with an API
@@ -509,7 +510,7 @@ func (a *app) writeSignInProposal(w io.Writer, d signInProposalDetail, file sign
 		{"Base version:", strconv.FormatUint(d.BaseVersion, 10)},
 		{"Becomes version:", strconv.FormatUint(d.BaseVersion+1, 10)},
 		{"SHA-256:", d.ContentSHA256},
-		{"Proposer:", dash(d.Proposer) + " (as Aerol's console names it; nothing on your side checks it)"},
+		{"Proposer:", dash(d.Proposer) + " (as Aerol names it; nothing on your side checks it)"},
 		{"Created:", whenAgo(now, d.CreatedAt)},
 		{"Expires:", whenUntil(now, d.ExpiresAt)},
 		{"Current version:", currentVersion(file)},

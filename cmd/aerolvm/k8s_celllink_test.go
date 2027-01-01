@@ -17,7 +17,7 @@ func k8sTokenCluster(conditions string) string {
 
 // The cell link rule: each remote-cell gateway's /health says its link is
 // up; one that is down is named with its last failed dial; a cell from
-// Aerol's console must also be Enrolled (Linked). What cannot be read
+// Aerol must also be Enrolled (Linked). What cannot be read
 // proves nothing, so it skips.
 func TestK8sVerifyCellLink(t *testing.T) {
 	down := `{"status":"ok","cluster_link":{"state":"down"}}`

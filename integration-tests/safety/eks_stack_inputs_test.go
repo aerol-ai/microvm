@@ -325,13 +325,13 @@ func TestEKSStackInputCheck(t *testing.T) {
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}, "stack_status": "error"}},
 
 		// Managed mode (ApiUrl, JoinUrl, LinkEndpoints and EnrollUrl from the
-		// Aerol console's launch link; the EnrollmentToken the customer
+		// Aerol's launch link; the EnrollmentToken the customer
 		// pastes). The check gets "set" for the token, never the token.
 		{name: "managed mode with a launch link and a token", props: managedInputs(nil)},
 		// The operator trades the token from the release whose chart has
 		// enrollmentTokenSecret.
 		{name: "managed mode on a release that cannot trade the token", props: managedInputs(map[string]string{"AerolvmVersion": "0.7.12"}),
-			want: []string{"AerolVM 0.7.12 cannot enroll a cell with the token from Aerol's console", "needs a newer release"}},
+			want: []string{"AerolVM 0.7.12 cannot enroll a cell with Aerol's enrollment token", "needs a newer release"}},
 		{name: "a release that cannot trade the token, without managed mode", props: map[string]string{"AerolvmVersion": "0.7.12"}},
 		// The build installs a managed cell with the release's own CLI, and
 		// only a release after 0.8.1 has k8s install --managed.

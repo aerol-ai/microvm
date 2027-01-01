@@ -948,9 +948,9 @@ cluster:
       # and gateway join tokens, read the members and the rollout, and run
       # node steps on this install's own nodes.
       enrollmentSecret: ""
-      # In place of enrollmentSecret, for a cell made from Aerol's console:
-      # a Secret in this namespace whose key "token" is the one-time
-      # enrollment token the console gave. The operator trades it at
+      # In place of enrollmentSecret, for a cell that Aerol manages: a
+      # Secret in this namespace whose key "token" is the one-time
+      # enrollment token Aerol gave you. The operator trades it at
       # enrollURL for the credential (kept in Secret
       # <cluster.name>-enrollment). On the way it has your root sign the
       # orchestrator's sub-CA, through subCAIssuerRef or a person, and pins
@@ -959,7 +959,7 @@ cluster:
       # Secret may be deleted.
       enrollmentTokenSecret: ""
       # With enrollmentTokenSecret: the enrollment service the token is
-      # traded at, https://. The console gives it. The operator trusts it
+      # traded at, https://, as Aerol gives it. The operator trusts it
       # by the system roots.
       enrollURL: ""
       # With enrollmentTokenSecret: a Secret in this namespace whose key

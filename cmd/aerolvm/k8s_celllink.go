@@ -19,7 +19,7 @@ import (
 // whose link is up has passed that check. The rule reads, for each
 // gateway, its /health (cluster_link: up or down, through the API
 // server's pod proxy) and, for one that is down, the last failed dial in
-// its log. On a cell installed from Aerol's console it also reads the
+// its log. On a cell that Aerol manages it also reads the
 // AerolCluster's Enrolled condition, which turns True (Linked) at the
 // first link and never before.
 //
@@ -151,8 +151,8 @@ func k8sLastDialError(ctx context.Context, env k8sEnv, p k8sPod) string {
 	return fmt.Sprintf("; its last failed dial, of %s: %s", k8sOr(fields["endpoint"], "a link endpoint"), k8sOr(fields["error"], "(no error logged)"))
 }
 
-// k8sEnrolled reads the AerolCluster: token is set on a cell installed from
-// Aerol's console (orchestrator.remote.enrollmentTokenSecret), and why
+// k8sEnrolled reads the AerolCluster: token is set on a cell that Aerol
+// manages (orchestrator.remote.enrollmentTokenSecret), and why
 // says why its Enrolled condition is not True (Linked), "" when it is.
 func k8sEnrolled(ctx context.Context, env k8sEnv, ns, cluster string) (token bool, why string, err error) {
 	raw, err := env.kubectl(ctx, "get", "aerolcluster", cluster, "-n", ns, "-o", "json")

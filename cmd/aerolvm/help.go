@@ -162,11 +162,12 @@ isolates with, what it can do, and AVAILABLE when a node offers it now.
 -o wide adds NODES (how many nodes offer it) for fleet admins only.
 
 Sign-in proposals are the changes to a remote cell's identity file that
-Aerol's console proposes, as one of your gateways sees them (see "aerolvm
-approve --help"). STATUS is Pending, Stale (made against another version:
-the console must propose it again), Expired, or ApprovedNotTaken (approved,
-not yet taken by the cell; the line under the table gives the time).
-PROPOSER is what Aerol's console says; nothing on your side checks it.
+Aerol proposes, as one of your gateways sees them (see "aerolvm approve
+--help"). Aerol proposing changes is planned: it proposes none yet. STATUS
+is Pending, Stale (made against another version: Aerol must propose it
+again), Expired, or ApprovedNotTaken (approved, not yet taken by the cell;
+the line under the table gives the time). PROPOSER is the name Aerol gives
+it; nothing on your side checks it.
 -o wide adds CREATED, SHA256 and APPROVED.
 
 Denied nodes are the nodes "aerolvm delete node" removed: the cluster

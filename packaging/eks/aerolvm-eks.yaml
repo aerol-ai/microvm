@@ -37,7 +37,7 @@ Metadata:
         Parameters: [ApiAccessCidr, AdminPrincipalArn]
       - Label: { default: Firecracker VMs with nested virtualization (optional) }
         Parameters: [NestedVirtSandboxes]
-      - Label: { default: Managed by Aerol (only from the Aerol console) }
+      - Label: { default: Managed by Aerol (only from Aerol's launch link) }
         Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken, Domain, AcmeDnsHost, SandboxCloudIdentity]
     ParameterLabels:
       Zones: { default: Three Availability Zones }
@@ -57,7 +57,7 @@ Metadata:
       JoinUrl: { default: Orchestrator join address }
       LinkEndpoints: { default: Orchestrator link addresses }
       EnrollUrl: { default: Enrollment address }
-      EnrollmentToken: { default: Enrollment token (paste it from the Aerol console) }
+      EnrollmentToken: { default: Enrollment token (paste the one Aerol gave you) }
       Domain: { default: The cell's public name }
       AcmeDnsHost: { default: The acme-dns server for its certificate }
       SandboxCloudIdentity: { default: "AWS roles for sandboxes, with no stored keys" }
@@ -179,8 +179,8 @@ Parameters:
       you create the stack: changing it later replaces every worker machine.
   # Managed mode (plans/managed-sandbox-plane.md Phase 6 item 1): the
   # gateways and workers run here, and Aerol runs the orchestrator. On when
-  # ApiUrl is set. The Aerol console's launch link fills in the four
-  # addresses; the customer pastes the token, which the console shows once.
+  # ApiUrl is set. Aerol's launch link fills in the four addresses; the
+  # customer pastes the token, which Aerol shows once.
   # The token never rides in the link: a URL lands in browser history, proxy
   # logs and screenshots, where NoEcho does not reach. Managed mode is
   # chosen when the stack is made: a cell keeps the shape it started in, and
@@ -196,7 +196,7 @@ Parameters:
     AllowedPattern: '^$|^https://[^/\s?#@]+/?$'
     Description: >-
       Managed by Aerol only. The orchestrator's API address, such as
-      https://api.cell-1.example. The Aerol console's launch link fills it in.
+      https://api.cell-1.example. Aerol's launch link fills it in.
       Leave it empty for a stack that runs its own orchestrator.
   JoinUrl:
     Type: String
@@ -231,10 +231,10 @@ Parameters:
     Default: ""
     NoEcho: true
     AllowedPattern: '^$|^[!-~]{32,512}$'
-    ConstraintDescription: must be the whole token as the console gave it, 32 to 512 characters with no spaces.
+    ConstraintDescription: must be the whole token as Aerol gave it, 32 to 512 characters with no spaces.
     Description: >-
       Managed by Aerol only. The one-time token that links this cell to Aerol.
-      Paste it from the Aerol console, which shows it once. The launch link
+      Paste the one Aerol gave you, which is shown once. The launch link
       does not carry it, so it never sits in a URL. It works until the cell
       first links, and is useless after that.
   # The cell's public edge: the name its gateways serve (edge.domain, under
@@ -296,7 +296,7 @@ Rules:
     RuleCondition: !Not [!Equals [!Ref ApiUrl, ""]]
     Assertions:
       - Assert: !Not [!Or [!Equals [!Ref JoinUrl, ""], !Equals [!Ref LinkEndpoints, ""], !Equals [!Ref EnrollUrl, ""], !Equals [!Ref EnrollmentToken, ""]]]
-        AssertDescription: Managed mode (ApiUrl set) needs JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken too. The Aerol console's launch link fills in the four addresses, and you paste the enrollment token the console showed you; leave all five empty for a stack that runs its own orchestrator.
+        AssertDescription: Managed mode (ApiUrl set) needs JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken too. Aerol's launch link fills in the four addresses, and you paste the enrollment token Aerol gave you; leave all five empty for a stack that runs its own orchestrator.
 
 Conditions:
   HasAdmin: !Not [!Equals [!Ref AdminPrincipalArn, ""]]
@@ -1462,7 +1462,7 @@ Resources:
           ]
         }
 
-  # The token the customer pasted from the Aerol console (never in the
+  # The token the customer pasted, as Aerol gave it (never in the
   # launch link), and the only place the EnrollmentToken parameter goes.
   # The installer reads it and hands it to the chart as a Kubernetes Secret
   # (cluster.orchestrator.remote.enrollmentTokenSecret); the operator trades
@@ -1478,7 +1478,7 @@ Resources:
     Metadata:
       cfn-lint: { config: { ignore_checks: [W1030] } }
     Properties:
-      Description: !Sub AerolVM ${AWS::StackName} - the one-time enrollment token, pasted from the Aerol console. Useless once the cell has linked.
+      Description: !Sub AerolVM ${AWS::StackName} - the one-time enrollment token Aerol gave. Useless once the cell has linked.
       KmsKeyId: !GetAtt SecretsKey.Arn
       SecretString: !Ref EnrollmentToken
 
@@ -3903,11 +3903,11 @@ Resources:
               if p["NestedVirtSandboxes"] == "Enabled" and not (re.search(r"(?m)^    warmPool:", values) and sized):
                   bad("AerolVM %s has no Firecracker with nested virtualization; NestedVirtSandboxes needs "
                       "a newer release." % version)
-              # A remote cell made from Aerol's console starts with the one-time
+              # A remote cell that Aerol manages starts with the one-time
               # token, which the operator trades only from the release that has
               # enrollmentTokenSecret.
               if p.get("ApiUrl") and not re.search(r"(?m)^ +enrollmentTokenSecret:", values):
-                  bad("AerolVM %s cannot enroll a cell with the token from Aerol's console; managed mode needs "
+                  bad("AerolVM %s cannot enroll a cell with Aerol's enrollment token; managed mode needs "
                       "a newer release." % version)
 
 
@@ -4082,7 +4082,7 @@ Resources:
                   # a fixed name, so the update fails and rolls back.
                   if on:
                       bad("Managed mode is chosen when the stack is made and cannot be turned on later; make a new "
-                          "stack from the Aerol console's launch link.")
+                          "stack from Aerol's launch link.")
                   else:
                       bad("Managed mode is chosen when the stack is made and cannot be turned off later; set "
                           "ApiUrl, JoinUrl, LinkEndpoints and EnrollUrl back as they were.")
@@ -4092,8 +4092,8 @@ Resources:
               missing = [k for k in MANAGED_INPUTS if not p.get(k)]
               if missing:
                   bad("Managed mode needs ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl and EnrollmentToken together; %s %s "
-                      "empty. The Aerol console's launch link fills in the four addresses, and you paste the enrollment "
-                      "token the console showed you. Leave all five empty for a stack that "
+                      "empty. Aerol's launch link fills in the four addresses, and you paste the enrollment "
+                      "token Aerol gave you. Leave all five empty for a stack that "
                       "runs its own orchestrator." % (", ".join(missing), "is" if len(missing) == 1 else "are"))
                   return
               was = (old.get("EnrollUrl") or "").rstrip("/")
@@ -4104,8 +4104,8 @@ Resources:
                   # another, or, once the cell is linked, point at a service it
                   # does not belong to (#2165). A trailing slash is no change.
                   bad("EnrollUrl cannot change on a running managed stack: the cell enrolls with %s. Set it "
-                      "back. To move the cell to another Aerol service, make a new stack from the Aerol "
-                      "console's launch link." % old["EnrollUrl"])
+                      "back. To move the cell to another Aerol service, make a new stack from that "
+                      "service's launch link." % old["EnrollUrl"])
               if not unchanged(p, old, ctx, "ApiUrl", "JoinUrl", "LinkEndpoints", "EnrollUrl"):
                   for name in ("ApiUrl", "JoinUrl", "EnrollUrl"):
                       if not https_address(p[name]):
@@ -4126,7 +4126,7 @@ Resources:
                       "stack that runs its own orchestrator.")
                   return
               if bool(domain) != bool(acme):
-                  bad("Domain and AcmeDnsHost come together from the Aerol console's launch link: set both, "
+                  bad("Domain and AcmeDnsHost come together from Aerol's launch link: set both, "
                       "or leave both empty.")
                   return
               if ctx["running"] is not None and old:
@@ -4135,7 +4135,7 @@ Resources:
                   for name in ("Domain", "AcmeDnsHost"):
                       if p.get(name, "") != old.get(name, ""):
                           bad("%s cannot change on a running stack: it is %s. Set it back, or make a new stack "
-                              "from the Aerol console's launch link." % (name, old.get(name) or "empty"))
+                              "from Aerol's launch link." % (name, old.get(name) or "empty"))
               if acme and not https_address(acme):
                   bad("AcmeDnsHost must be an https address with nothing after the host but a port, like "
                       "https://acme.edge.example, not %s." % acme)
@@ -4441,7 +4441,7 @@ Outputs:
     Value: !Sub https://${Domain}
   NoEdge:
     Condition: ManagedWithoutEdge
-    Description: This cell has no public edge (no Domain), so no load balancer faces the internet. Make a new stack from the Aerol console's launch link to add one.
+    Description: This cell has no public edge (no Domain), so no load balancer faces the internet. Make a new stack from Aerol's launch link to add one.
     Value: none
   # For a role that sandboxes may take: trust this provider, with
   # <SandboxIssuerUrl host>:aud = sts.amazonaws.com and a :sub condition
