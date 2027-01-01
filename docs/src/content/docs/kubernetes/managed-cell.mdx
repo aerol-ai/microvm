@@ -242,6 +242,10 @@ aerolvm k8s uninstall --managed --kube-context k3s-lab --dry-run
 aerolvm k8s uninstall --managed --kube-context k3s-lab
 ```
 
+The uninstall reads the cell's name and its worker namespace from that ConfigMap, so you don't need to repeat the names your values gave them. With no ConfigMap, it reads them from the Helm release's values. If you give `--cluster` or `--worker-namespace`, they must match the ConfigMap.
+
+Before it changes anything, it checks that every APIService in the cluster is available. A namespace can't finish deleting while one is down (a broken metrics-server, say), so the uninstall would hang. It stops and names the API group instead. Fix that API's service, or delete its APIService if nothing serves it any more, then run the uninstall again.
+
 It refuses while sandboxes still run. End them first, or give `--force-sandboxes` to delete them with the cell. It also refuses when it would remove a cert-manager or approver-policy that the install put in and that now holds objects the install did not make: removing cert-manager deletes its CRDs, and every Certificate, Issuer and ClusterIssuer in the cluster with them; removing approver-policy deletes every CertificateRequestPolicy. The dry run lists them. Move them, or give `--force-cert-manager`. Each flag lets only its own refusal through. Then it removes:
 
 - the cell, while its operator still runs, then the Helm release;
@@ -251,7 +255,7 @@ It refuses while sandboxes still run. End them first, or give `--force-sandboxes
 - cert-manager and approver-policy, but only if the install put them in;
 - the zone labels the install set, on the nodes it set them on, while they still say that zone.
 
-Then a short DaemonSet looks on every node for firewall chains, nft tables, folders and mounts named `aerol*`. A worker's firewall rules live in its pod's own network, so they go with the pod. The uninstall also lists what the install made that is still in the cluster's API: the objects it names `aerolvm*`, the AerolVM CRDs, the objects that carry this release's or this cell's labels, and the namespaces it made. Other teams' objects are never listed, even if `aerol` is in their names. A namespace the install found stays, and is not listed. Nor is one the uninstall finds no install record for: it says the namespace may be the install's, for you to check. Nor are the AerolVM CRDs while another cell uses them. It ends with `nothing the install made is left`, or it names what is left and exits with `1`. You can run it again at any time.
+Then a short DaemonSet looks on every node for firewall chains, nft tables, folders and mounts named `aerol*`. A worker's firewall rules live in its pod's own network, so they go with the pod. The uninstall also lists what the install made that is still in the cluster's API: the objects it names `aerolvm*`, the AerolVM CRDs, the objects that carry this release's or this cell's labels, and the namespaces it made. Other teams' objects are never listed, even if `aerol` is in their names. A namespace the install found stays, and is not listed. Nor is one the uninstall finds no install record for, or anything in the node-setup namespace when no record says the install set the nodes up: it says the namespace may be the install's, for you to check. Nor are the AerolVM CRDs while another cell uses them. It ends with `nothing the install made is left`, or it names what is left and exits with `1`. You can run it again at any time.
 
 ## If something goes wrong
 

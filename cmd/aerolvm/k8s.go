@@ -2281,8 +2281,8 @@ Usage: aerolvm k8s install --managed --kube-context <name>
                            [--no-preflight] [--no-probes] [--no-verify] [--dry-run]
                            [--accept-unenforced-network-policy]
        aerolvm k8s uninstall --managed --kube-context <name> [--namespace aerolvm-system]
-                             [--worker-namespace aerolvm-workers] [--release aerolvm]
-                             [--cluster aerolvm] [--force-sandboxes] [--force-cert-manager]
+                             [--worker-namespace <ns>] [--release aerolvm]
+                             [--cluster <name>] [--force-sandboxes] [--force-cert-manager]
                              [--node-check-image <image>]
                              [--timeout 10m] [--dry-run]
 
@@ -2358,7 +2358,12 @@ AerolVM's objects only), the chart's cluster-wide objects
 and CRDs (unless another cell uses them), the CAs it made, and the
 approval policies. cert-manager, approver-policy and zone labels go only
 when install's record says it put them there; one that was there before
-stays. It refuses while sandboxes run, and when the cert-manager or
+stays. It takes the AerolCluster's name and the worker namespace from
+install's record (else the release's values, else aerolvm and
+aerolvm-workers); --cluster and --worker-namespace must match the
+record. Before it changes anything, it refuses while an APIService is
+unavailable, and names its API group: no namespace can finish deleting
+until it is back. It refuses while sandboxes run, and when the cert-manager or
 approver-policy it would remove holds objects it did not make (they go
 with its CRDs). --force-sandboxes and --force-cert-manager each let one
 through. Then a
