@@ -152,23 +152,8 @@ roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: aerolvm
 subjects:
   - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
 EOF
+would make a new root CA on this machine (ECDSA P-384, path length 1, 10 years) and create Secret cert-manager/aerolvm-root-ca with it, create only (the key is not shown)
 would run: kubectl apply -f - <<EOF
-apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata: { name: aerolvm-selfsigned }
-spec: { selfSigned: {} }
----
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata: { name: aerolvm-root, namespace: cert-manager }
-spec:
-  isCA: true
-  commonName: AerolVM k3s-lab root
-  secretName: aerolvm-root-ca
-  duration: 87600h
-  privateKey: { algorithm: ECDSA, size: 384, rotationPolicy: Never }
-  issuerRef: { kind: ClusterIssuer, name: aerolvm-selfsigned }
----
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata: { name: aerolvm-root }
@@ -190,7 +175,7 @@ kind: ClusterIssuer
 metadata: { name: aerolvm-data-plane-ca }
 spec: { ca: { secretName: aerolvm-data-plane-ca } }
 EOF
-would approve the two CAs' certificate requests, once, and wait for them
+would approve the CAs' certificate requests (aerolvm-data-plane-ca), once, and wait for them
 would write Secret aerolvm-system/aerolvm-data-plane-ca-chain, key ca.crt: the data-plane CA, then the root (certificates only)
 would write Secret aerolvm-system/aerolvm-key-store, keys SB_SECRET_PROVIDER, SB_SECRET_VAULT_ADDR, SB_SECRET_VAULT_TRANSIT_MOUNT, SB_SECRET_VAULT_KEY_NAME (values not shown)
 would write Secret aerolvm-system/aerolvm-vault-token, key token (40 bytes, not shown)

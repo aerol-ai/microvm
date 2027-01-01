@@ -220,13 +220,24 @@ var SubCAName = pkix.Name{CommonName: "orchestrator sub-CA", Organization: []str
 // NewPKI makes a PKI.
 func NewPKI(tb testing.TB) *PKI {
 	tb.Helper()
+	return NewPKIWithRoot(tb, nil)
+}
+
+// NewPKIWithRoot makes a PKI whose root template edit changes first: a
+// root with a path length, as the managed install makes it.
+func NewPKIWithRoot(tb testing.TB, edit func(*x509.Certificate)) *PKI {
+	tb.Helper()
 	p := &PKI{RootKey: Key(tb), DataPlaneKey: Key(tb), SubKey: Key(tb)}
 	now := time.Now()
-	p.Root = Sign(tb, &x509.Certificate{
+	root := &x509.Certificate{
 		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "customer root"},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(10 * 365 * 24 * time.Hour),
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-	}, nil, p.RootKey.Public(), p.RootKey)
+	}
+	if edit != nil {
+		edit(root)
+	}
+	p.Root = Sign(tb, root, nil, p.RootKey.Public(), p.RootKey)
 	p.DataPlane = Sign(tb, &x509.Certificate{
 		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "customer data plane"},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(5 * 365 * 24 * time.Hour),
