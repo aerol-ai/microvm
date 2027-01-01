@@ -415,8 +415,9 @@ func checkDataRing(c *v1.AerolCluster, d *v1.DataRingSpec) string {
 		names = append(names, d.VaultCASecret.Name)
 	}
 	for _, name := range names {
-		switch name {
-		case GossipSecret(c.Name), DataRingSecret(c.Name), NodeDataRingSecret(c.Name), NodeKeyStoreSecret(c.Name):
+		// Every Secret the operator makes for this cluster, not only the
+		// data ring's own (OperatorSecrets, #2788).
+		if operatorSecret(c.Name, name) {
 			return fmt.Sprintf("orchestrator.remote.dataRing names %s, a Secret the operator makes: use another name", name)
 		}
 	}
