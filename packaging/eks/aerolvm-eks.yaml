@@ -4082,7 +4082,7 @@ Resources:
                   # a fixed name, so the update fails and rolls back.
                   if on:
                       bad("Managed mode is chosen when the stack is made and cannot be turned on later; make a new "
-                          "managed stack.")
+                          "stack in managed mode.")
                   else:
                       bad("Managed mode is chosen when the stack is made and cannot be turned off later; set "
                           "ApiUrl, JoinUrl, LinkEndpoints and EnrollUrl back as they were.")
