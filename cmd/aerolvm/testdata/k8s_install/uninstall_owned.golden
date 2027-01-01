@@ -1,4 +1,5 @@
 kubectl -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
+kubectl get apiservices -o json
 kubectl get crd aerolclusters.aerolvm.io aerolnodes.aerolvm.io --ignore-not-found -o name
 kubectl -n aerolvm-system get aerolnodes -o json
 kubectl get crd certificates.cert-manager.io --ignore-not-found -o name

@@ -64,9 +64,10 @@ func runK8sUninstall(ctx context.Context, a *app, args []string) int {
 	fs.BoolVar(&managed, "managed", false, "")
 	fs.StringVar(&u.kubeContext, "kube-context", "", "")
 	fs.StringVar(&u.namespace, "namespace", "aerolvm-system", "")
-	fs.StringVar(&u.workerNamespace, "worker-namespace", "aerolvm-workers", "")
+	// Empty unless given: the install's record names both (resolveNames).
+	fs.StringVar(&u.workerNamespace, "worker-namespace", "", "")
 	fs.StringVar(&u.release, "release", "aerolvm", "")
-	fs.StringVar(&u.cluster, "cluster", "aerolvm", "")
+	fs.StringVar(&u.cluster, "cluster", "", "")
 	fs.BoolVar(&u.dryRun, "dry-run", false, "")
 	fs.BoolVar(&u.forceSandboxes, "force-sandboxes", false, "")
 	fs.BoolVar(&u.forceCertManager, "force-cert-manager", false, "")
@@ -146,6 +147,12 @@ func (un *k8sUninstaller) uninstall(ctx context.Context) ([]string, error) {
 	if len(un.mark.data) == 0 {
 		un.notes = append(un.notes, "no install record ("+k8sMarkerNS+"/"+un.mark.name+"): cert-manager, approver-policy and node labels stay, as nothing says this install put them in")
 	}
+	if err := un.resolveNames(ctx); err != nil {
+		return nil, err
+	}
+	if err := un.refuseUnavailableAPIs(ctx); err != nil {
+		return nil, err
+	}
 	crds, err := un.env.kubectl(ctx, "get", "crd", "aerolclusters.aerolvm.io", "aerolnodes.aerolvm.io", "--ignore-not-found", "-o", "name")
 	if err != nil {
 		return nil, fmt.Errorf("reading the AerolVM CRDs: %w", err)
@@ -194,6 +201,124 @@ func (un *k8sUninstaller) uninstall(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	return append(apiLeft, nodeLeft...), nil
+}
+
+// resolveNames settles the cell's AerolCluster and worker namespace: each
+// flag when given, else the install's record, else the release's values
+// (cluster.name, cluster.workerNamespace), else the chart's defaults. The
+// record names what the install made, whatever the values called it, so
+// the uninstall no longer deletes the chart's default name while the cell
+// runs under another, and leaves the cell's objects behind as someone
+// else's (#2784). A flag that disagrees with the record is refused before
+// anything is deleted: it would be another cell's name.
+func (un *k8sUninstaller) resolveNames(ctx context.Context) error {
+	u := un.u
+	var vals any
+	values := func() any {
+		if vals == nil {
+			vals = map[string]any{}
+			if raw, err := un.helm(ctx, "get", "values", u.release, "--namespace", u.namespace, "--all", "-o", "json"); err == nil {
+				var v map[string]any
+				if json.Unmarshal(raw, &v) == nil && v != nil {
+					vals = v
+				}
+			}
+		}
+		return vals
+	}
+	for _, n := range []struct {
+		flag, key, def string
+		val            *string
+		path           []string
+	}{
+		{"--cluster", "cluster", "aerolvm", &u.cluster, []string{"cluster", "name"}},
+		{"--worker-namespace", "worker-namespace", "aerolvm-workers", &u.workerNamespace, []string{"cluster", "workerNamespace"}},
+	} {
+		rec := un.mark.data[n.key]
+		switch {
+		case *n.val != "" && rec != "" && rec != *n.val:
+			return fmt.Errorf("%s %s, but the install record (%s/%s) says the install used %s: give %s %s, or leave %s out",
+				n.flag, *n.val, k8sMarkerNS, un.mark.name, rec, n.flag, rec, n.flag)
+		case *n.val != "":
+		case rec != "":
+			*n.val = rec
+		default:
+			*n.val = cmpOrStr(k8sDigStr(values(), n.path...), n.def)
+		}
+		if err := k8sCheckNames(map[string]string{n.flag: *n.val}, k8sDNSLabel, "a Kubernetes name (lower case letters, digits and -, at most 63)"); err != nil {
+			return err
+		}
+	}
+	un.o.cluster, un.o.workerNamespace = u.cluster, u.workerNamespace
+	return nil
+}
+
+// refuseUnavailableAPIs stops the uninstall, before it changes anything,
+// while an aggregated API is unavailable: an APIService whose Available
+// condition is not True (a metrics-server that is down, say). Until API
+// discovery is whole again no namespace can finish deleting, as the
+// namespace controller cannot list every kind in it, and the uninstall
+// deletes namespaces (the cell's, and its own node check's): it would
+// wait out --timeout and fail half done (#2784). A dry run says what it
+// would refuse.
+func (un *k8sUninstaller) refuseUnavailableAPIs(ctx context.Context) error {
+	raw, err := un.env.kubectl(ctx, "get", "apiservices", "-o", "json")
+	if err != nil {
+		return fmt.Errorf("reading the cluster's APIServices: %w", err)
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+			Spec struct {
+				Group   string          `json:"group"`
+				Service json.RawMessage `json:"service"`
+			} `json:"spec"`
+			Status struct {
+				Conditions []struct {
+					Type    string `json:"type"`
+					Status  string `json:"status"`
+					Reason  string `json:"reason"`
+					Message string `json:"message"`
+				} `json:"conditions"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return fmt.Errorf("reading the cluster's APIServices: %v", err)
+	}
+	var down []string
+	for _, it := range list.Items {
+		status, why := "", "it reports no Available condition"
+		for _, c := range it.Status.Conditions {
+			if c.Type == "Available" {
+				status, why = c.Status, oneLine(cmpOrStr(c.Message, cmpOrStr(c.Reason, "Available is "+c.Status)))
+			}
+		}
+		// A built-in API (no service behind it) is served by the API server
+		// itself: with no condition yet, it is not down.
+		aggregated := len(it.Spec.Service) > 0 && string(it.Spec.Service) != "null"
+		if status == "True" || status == "" && !aggregated {
+			continue
+		}
+		group := it.Spec.Group
+		if group == "" {
+			group = "core"
+		}
+		down = append(down, fmt.Sprintf("API group %s (APIService %s: %s)", group, it.Metadata.Name, why))
+	}
+	if len(down) == 0 {
+		return nil
+	}
+	sort.Strings(down)
+	msg := "the cluster's API discovery is not whole: " + strings.Join(down, "; ") +
+		". No namespace can finish deleting until every APIService is available, so the uninstall would hang"
+	if un.u.dryRun {
+		fmt.Fprintf(un.plan, "would refuse: %s\n", msg)
+		return nil
+	}
+	return fmt.Errorf("%s. Nothing was changed. Fix that API's service, or delete its APIService if nothing serves it any more, then run uninstall again", msg)
 }
 
 // refuseSandboxes stops the uninstall while sandboxes run, unless
@@ -967,6 +1092,11 @@ func (un *k8sUninstaller) ownLeftover(o k8sLeftObject) bool {
 	switch {
 	case o.kind == "CustomResourceDefinition" && un.keptCRDs:
 		// Kept on purpose: another cell uses them.
+		return false
+	case o.ns == k8sNodeSetupNS && un.mark.data["node-setup"] == "":
+		// No record says this install set the nodes up, so the node-setup
+		// namespace stays with all in it (removeNamespaces, and its note),
+		// and its DaemonSet and pods are not counted either (#2779).
 		return false
 	case o.kind == "Secret" && un.certSecrets[o.ns][o.name]:
 		// The Secret of one of this release's Certificates: cert-manager

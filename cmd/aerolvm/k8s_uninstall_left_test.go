@@ -113,6 +113,9 @@ func TestK8sUninstallOwnLeftover(t *testing.T) {
 		{"with no record, an object is counted by its name", map[string]string{}, row("Deployment", "aerolvm-system", "aerolvm-operator"), true},
 		{"the node-setup namespace it made", map[string]string{"node-setup": "br_netfilter"}, row("Namespace", "", "aerolvm-node-setup"), true},
 		{"a node-setup namespace it did not make", made, row("Namespace", "", "aerolvm-node-setup"), false},
+		{"with no record, node setup's DaemonSet is not counted", map[string]string{}, row("DaemonSet", "aerolvm-node-setup", "aerolvm-node-setup"), false},
+		{"with no node setup recorded, its pod is not counted", made, row("Pod", "aerolvm-node-setup", "aerolvm-node-setup-x7k2p"), false},
+		{"node setup's DaemonSet, when the install set the nodes up", map[string]string{"node-setup": "br_netfilter"}, row("DaemonSet", "aerolvm-node-setup", "aerolvm-node-setup"), true},
 		{"the install's own Role", made, row("Role", "aerolvm-system", "aerolvm-operator-sub-ca"), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

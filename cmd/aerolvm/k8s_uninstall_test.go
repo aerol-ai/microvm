@@ -26,6 +26,7 @@ const (
 func unCell(t *testing.T, marker string) *instFake {
 	f := newInstFake(t)
 	f.set(unMarkerGet, marker)
+	f.set(unAPIServices, unAPIServicesUp)
 	f.set(unCRDs, "customresourcedefinition.apiextensions.k8s.io/aerolclusters.aerolvm.io\ncustomresourcedefinition.apiextensions.k8s.io/aerolnodes.aerolvm.io")
 	f.set(unAerolNodes, `{"items":[{"metadata":{"name":"worker-a"},"status":{"sandboxes":0}}]}`)
 	f.set("get crd certificaterequestpolicies.policy.cert-manager.io --ignore-not-found -o name", "customresourcedefinition.apiextensions.k8s.io/certificaterequestpolicies.policy.cert-manager.io")
