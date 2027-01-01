@@ -17,7 +17,8 @@ import (
 
 // The customer's approval of one identity-file version on a split cell
 // (plans/managed-sandbox-plane.md Phase 4i, CEO-D9). There the identity
-// file changes from two places: a proposal from Aerol's console, which the
+// file changes from two places: a proposal from Aerol (planned: Aerol's
+// side that sends proposals is not built yet), which the
 // customer's admin approves at one of their gateways, and the customer's
 // own Helm ConfigMap, whose change is the customer's own approval. Either
 // way a gateway signs an approval with the data plane's approval key
@@ -76,8 +77,9 @@ type SignInSource byte
 
 // The sources.
 const (
-	// SignInFromConsole: a proposal from Aerol's console that the
-	// customer's admin approved at a gateway.
+	// SignInFromConsole: a proposal from Aerol that the customer's admin
+	// approved at a gateway. The name is older than the design: Aerol's
+	// side that sends proposals is planned, not built.
 	SignInFromConsole SignInSource = 1
 	// SignInFromHelm: a change to the customer's own Helm ConfigMap, which
 	// a gateway signed as the next version.
@@ -292,7 +294,7 @@ func unprintableRune(s string) (rune, bool) {
 // approver, but a tab and a line end (LF, or CR LF) are the file's own
 // layout. It reports the rune (utf8.RuneError for bytes that are not
 // UTF-8) and its line, counted from 1. A gateway refuses to approve such a
-// file: Aerol's console wrote it, and a terminal escape in it could act on
+// file: Aerol's side wrote it, and a terminal escape in it could act on
 // the admin's terminal, or a bidi control show a line that reads otherwise
 // than its bytes.
 func HiddenRune(content []byte) (rune, int, bool) { return hiddenRune(content, false) }
