@@ -293,6 +293,25 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		nodesRead = err == nil
 		return err
 	}
+	// #2801: the node controller makes no server pod while the spec asks
+	// for trusted proxies and status.joinProxyTarget is unset (a new cell,
+	// or a status wiped): a pod made without it would take no header. The
+	// target is stored first, and the nodes wait for the next pass, which
+	// reads the informer cache the node controller reads too; so the roll
+	// never ends a pod in the pass that sets it either. Before every
+	// refusal and every other step: it reads only the pods and the link
+	// Service, and a pass that stops later (a refused spec) must not stop
+	// a lost server pod from being made again.
+	if joinTargetPending(&c) {
+		if err := readNodes(); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.seedJoinTarget(ctx, &c, nodes); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.updateStatus(ctx, &c, nodes)
+		return ctrl.Result{RequeueAfter: time.Second}, r.Status().Update(ctx, &c)
+	}
 	// A started control-only cell with no shared-ring record takes it from
 	// its server pods (#2256), on every pass, refused or not, and before
 	// refuseLabRingInEnterprise, which reads the record (ringFromPods).
@@ -439,23 +458,6 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		// with its Refused condition, in the same update, below. After
 		// syncEdgeHostZoneRisk, so this write carries its condition as
 		// the pass's last write would.
-		r.updateStatus(ctx, &c, nodes)
-		return ctrl.Result{RequeueAfter: time.Second}, r.Status().Update(ctx, &c)
-	}
-	// #2801: the node controller makes no server pod while the spec asks
-	// for trusted proxies and status.joinProxyTarget is unset (a new cell,
-	// or a status wiped): a pod made without it would take no header. The
-	// target is stored first, as the ring record above, and the nodes wait
-	// for the next pass, which reads the informer cache the node
-	// controller reads too. So the roll never ends a pod in the pass that
-	// sets it either.
-	if joinTargetPending(&c) {
-		if err := readNodes(); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.seedJoinTarget(ctx, &c, nodes); err != nil {
-			return ctrl.Result{}, err
-		}
 		r.updateStatus(ctx, &c, nodes)
 		return ctrl.Result{RequeueAfter: time.Second}, r.Status().Update(ctx, &c)
 	}

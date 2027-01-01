@@ -269,9 +269,15 @@ func joinProxyTarget(c *v1.AerolCluster, joins []serverJoin, label string, now t
 		required = required || !s.optional
 	}
 	if !joinproxy.Covers(spec, running) {
-		// The ranges the servers trust now: the last target's text when it
-		// still covers them, so a hold restarts nothing.
+		// The ranges the servers trust now, in text no server reads as a
+		// change, so a hold restarts nothing: the last target's when it
+		// still covers them, else the pods' own when they all hold one
+		// list (a status wiped mid-hold: the same ranges sorted would
+		// restart every server once), else all of them, sorted.
 		wide := canonicalRanges(running)
+		if list, ok := onePodList(joins); ok {
+			wide = list
+		}
 		if prev := c.Status.JoinProxyTarget; prev != nil {
 			if p, err := joinproxy.ParseTrusted(strings.Join(prev.TrustedProxies, ",")); err == nil && joinproxy.Covers(p, running) {
 				wide = prev.TrustedProxies
@@ -305,6 +311,33 @@ func joinProxyTarget(c *v1.AerolCluster, joins []serverJoin, label string, now t
 		return target, "the servers run proxyHeader optional until every server takes the PROXY header and the link routers send it (the join proxy label), then required"
 	}
 	return target, fmt.Sprintf("the servers run proxyHeader optional until %s, %s after the join proxy label came on, then required", onAt.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339), joinProxyLabelGrace)
+}
+
+// runsRequired reports whether a running server's pod runs proxyHeader
+// required with trusted ranges.
+func runsRequired(joins []serverJoin) bool {
+	return slices.ContainsFunc(joins, func(s serverJoin) bool { return s.pod != nil && len(s.trusted) > 0 && !s.optional })
+}
+
+// onePodList is the trusted ranges every running server's pod holds, in
+// its own text, when they all hold the same text; false when they differ
+// or none holds any.
+func onePodList(joins []serverJoin) ([]string, bool) {
+	raw := ""
+	for _, s := range joins {
+		switch {
+		case s.pod == nil || len(s.trusted) == 0:
+			continue
+		case raw == "":
+			raw = s.raw
+		case s.raw != raw:
+			return nil, false
+		}
+	}
+	if raw == "" {
+		return nil, false
+	}
+	return strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }), true
 }
 
 // canonicalRanges is ranges masked, sorted and without repeats.
@@ -422,11 +455,15 @@ func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluste
 				// Not off yet: the grace starts when it is.
 				c.Status.JoinProxyHeaderOffAt = nil
 			}
-			// The label stays as it was: the target follows it.
+			// The label stays as it was: the target follows it. A target
+			// not yet required waits at optional for the label to say
+			// required; one a server runs already stays, since demoting it
+			// would restart every required server twice for a write that
+			// the next pass retries.
 			want = have
 			c.Status.JoinProxyHeaderOnAt = nextJoinOnAt(prevOnAt, have, want, r.now())
 			target, why = joinProxyTarget(c, joins, want, r.now())
-			if target != nil && target.ProxyHeader == joinProxyHeaderRequired && want != joinProxyHeaderRequired {
+			if target != nil && target.ProxyHeader == joinProxyHeaderRequired && want != joinProxyHeaderRequired && !runsRequired(joins) {
 				target.ProxyHeader = joinProxyHeaderOptional
 				why = "the servers go to proxyHeader required once the join proxy label on the link Service says required"
 			}

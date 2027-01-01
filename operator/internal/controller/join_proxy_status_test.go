@@ -883,3 +883,116 @@ func TestReconcileSeedsTheJoinTarget(t *testing.T) {
 		t.Fatalf("the seeding pass made %d nodes (%v)", len(nodes.Items), err)
 	}
 }
+
+// A refused pass still seeds the target first (it reads only the pods and
+// the label), so a server pod lost while the spec is refused is made
+// again, with the target, not held back until someone fixes the spec.
+func TestRefusedCellStillSeedsTheJoinTarget(t *testing.T) {
+	ctx := context.Background()
+	c := startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}))
+	c.Spec.Servers.Count = 4 // refused: servers.count must be 3 or 5
+	r, _, cl := clusterRig(t, c)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}}
+	if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != time.Second {
+		t.Fatalf("the seeding pass: %+v, %v", res, err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	var got v1.AerolCluster
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.IsStatusConditionTrue(got.Status.Conditions, CondRefused) {
+		t.Fatalf("the cell is not refused: %+v", got.Status.Conditions)
+	}
+	if tg := got.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "optional" {
+		t.Fatalf("a refused cell's target: %+v", tg)
+	}
+	// Its lost server pod is made again, with the target.
+	srv := node("prod-server-1", v1.RoleServer, "", "z-b")
+	g := newNodeRig(t, &got, srv, machine("m1"))
+	g.reconcile(srv.Name)
+	p := g.pod(testNS, srv.Name)
+	if p == nil {
+		t.Fatal("no server pod for a refused cell with its target set")
+	}
+	if env := podEnv(p, []string{envJoinTrustedProxies, envJoinProxyHeader}); env[envJoinTrustedProxies] != "10.40.102.0/28" || env[envJoinProxyHeader] != "optional" {
+		t.Fatalf("the server pod runs %v", env)
+	}
+}
+
+// A label that cannot be set to required never takes servers that run
+// required down to optional: only a target no server runs yet waits at
+// optional for the label.
+func TestJoinProxyFailedLabelKeepsRequired(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	failServices := interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		if _, ok := obj.(*corev1.Service); ok {
+			return errors.New("denied")
+		}
+		return cl.Update(ctx, obj, opts...)
+	}}
+	build := func(t *testing.T, header string) (*ClusterReconciler, *v1.AerolCluster, []v1.AerolNode, []aerolapi.Node) {
+		t.Helper()
+		c := bootstrapped(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}))
+		// The label has been on for an hour, as optional: the target may
+		// say required, so the label must say it too.
+		at := metav1.NewTime(now.Add(-time.Hour))
+		c.Status.JoinProxyHeaderOnAt = &at
+		objs := []client.Object{c, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: LinkService("prod"), Namespace: testNS,
+			Labels: map[string]string{LabelCluster: "prod", LabelJoinProxyHeader: "optional"}}}}
+		var nodes []v1.AerolNode
+		for _, n := range joinServers {
+			s := server(n, v1.StateServing)
+			nodes = append(nodes, *s)
+			objs = append(objs, s, limitsPod(n, n+"-a", joinEnv("10.40.102.0/28", header)...))
+		}
+		cl := newFakeClientWith(t, failServices, objs...)
+		members := voters("prod-server-0", joinServers...)
+		for i := range members {
+			members[i].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", header)
+		}
+		return &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10), Now: func() time.Time { return now }}, c, nodes, members
+	}
+	// The servers run required, the label says optional (set by hand, or
+	// an older write), and putting it back fails: they stay required.
+	r, c, nodes, members := build(t, "required")
+	r.syncJoinProxy(ctx, c, nodes, members, true)
+	if tg := c.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "required" {
+		t.Fatalf("required servers, a failed label write: target %+v", tg)
+	}
+	// The servers run optional: the target waits at optional for the label.
+	r, c, nodes, members = build(t, "optional")
+	p := r.syncJoinProxy(ctx, c, nodes, members, true)
+	if tg := c.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "optional" || !strings.Contains(p.why, "once the join proxy label on the link Service says required") {
+		t.Fatalf("optional servers, a failed label write: target %+v, pass %+v", tg, p)
+	}
+}
+
+// A status wiped in the middle of a narrowing seeds the wider ranges in
+// the pods' own order, so no server restarts for the order alone.
+func TestSeedKeepsThePodsOrder(t *testing.T) {
+	ctx := context.Background()
+	w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, joinEnv("10.40.102.16/28,10.40.102.0/28", "optional"), true)
+	if err := w.r.seedJoinTarget(ctx, w.c, nodesOf(t, w.cellRig)); err != nil {
+		t.Fatal(err)
+	}
+	if tg := w.c.Status.JoinProxyTarget; tg == nil || strings.Join(tg.TrustedProxies, ",") != "10.40.102.16/28,10.40.102.0/28" {
+		t.Fatalf("seeded %+v, want the pods' own order", tg)
+	}
+	for range 3 {
+		if ended := w.pass(t); ended != "" {
+			t.Fatalf("%s restarted for the order of its ranges", ended)
+		}
+	}
+	// Pods that differ: all their ranges, sorted.
+	if list, ok := onePodList([]serverJoin{{pod: &corev1.Pod{}, raw: "10.40.102.0/28", trusted: []netip.Prefix{netip.MustParsePrefix("10.40.102.0/28")}},
+		{pod: &corev1.Pod{}, raw: "10.40.102.16/28", trusted: []netip.Prefix{netip.MustParsePrefix("10.40.102.16/28")}}}); ok {
+		t.Fatalf("two lists read as one: %q", list)
+	}
+	if _, ok := onePodList(nil); ok {
+		t.Fatal("no pod read as one list")
+	}
+}
