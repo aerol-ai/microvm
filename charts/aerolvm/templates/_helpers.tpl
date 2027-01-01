@@ -946,3 +946,31 @@ ValidatingWebhookConfiguration) allows a dot in it. */ -}}
 {{- index . 1 -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+aerolvm.joinTrustedProxies is cluster.join.trustedProxies as one value,
+comma-separated, for the servers' SB_CLUSTER_JOIN_TRUSTED_PROXIES (#2785),
+after checking each entry: a CIDR range, never one of every address
+(0.0.0.0/0, ::/0), which would let any caller say whose join it carries.
+sandboxd checks the ranges again when it starts.
+*/}}
+{{- define "aerolvm.joinTrustedProxies" -}}
+{{- $list := dig "join" "trustedProxies" list (.Values.cluster | default dict) }}
+{{- if not (kindIs "slice" $list) }}
+{{- fail "cluster.join.trustedProxies is a list of CIDR ranges, such as [10.0.0.0/28]" }}
+{{- end }}
+{{- $out := list }}
+{{- range $i, $c := $list }}
+{{- $s := toString $c }}
+{{- $v4 := regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$" $s }}
+{{- $v6 := regexMatch "^[0-9a-fA-F:]*:[0-9a-fA-F:]*/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$" $s }}
+{{- if not (or $v4 $v6) }}
+{{- fail (printf "cluster.join.trustedProxies[%d]: %q is not a CIDR range, such as 10.0.0.0/28" $i $s) }}
+{{- end }}
+{{- if hasSuffix "/0" $s }}
+{{- fail (printf "cluster.join.trustedProxies[%d]: %q trusts every address; name the proxies' own ranges" $i $s) }}
+{{- end }}
+{{- $out = append $out $s }}
+{{- end }}
+{{- join "," $out }}
+{{- end }}

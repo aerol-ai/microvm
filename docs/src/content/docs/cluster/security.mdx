@@ -103,6 +103,17 @@ A worker or ingress node cannot make a server token. It cannot get the key that 
 
 Every join, and every refused join, is written to the **audit log**: the cluster's record of who did what.
 
+### Joins through a proxy
+
+The servers' join port (7003) limits how often one address may call it, and the audit log names the address of each call. Behind a proxy that passes TLS through, such as the link routers of a managed cell, every call comes from the proxy's address. Then one busy caller uses up the limit for everyone, and the audit log names only the proxy.
+
+So name the proxies' ranges in `SB_CLUSTER_JOIN_TRUSTED_PROXIES` on the servers (CIDRs, separated by commas), or `cluster.join.trustedProxies` in the Helm chart. Each connection from those ranges must then start with a [PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt) version 2 header that names the caller. The join port then limits and audits the caller's own address, and the audit log names the proxy beside it.
+
+- A connection from those ranges without the header is refused. The proxies always send it, so a connection without it is a way around them.
+- A connection from anywhere else is served as before, by its own address. If it sends a header, it is refused: only a trusted proxy may say whose call it carries.
+- A version 1 header, or one that names no caller, is refused.
+- `0.0.0.0/0` and `::/0` are refused. With no ranges (the default), the join port reads no header.
+
 ## The enrollment credential
 
 In a [remote install](/kubernetes/values/), you run the gateways and workers in your own Kubernetes cluster, and the orchestrator runs somewhere else. Your cluster's operator calls the orchestrator with an **enrollment credential**. It is kept in your cluster as a Secret, so it can do very little.

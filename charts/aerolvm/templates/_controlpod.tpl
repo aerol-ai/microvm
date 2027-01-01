@@ -153,6 +153,9 @@ containers:
       # Asking a server for the owner on every routed request costs the
       # servers by traffic; the cache costs them by sandbox (E3).
       - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }
+      {{- if and (eq $role "server") (include "aerolvm.joinTrustedProxies" $root) }}
+      - { name: SB_CLUSTER_JOIN_TRUSTED_PROXIES, value: {{ include "aerolvm.joinTrustedProxies" $root | quote }} }
+      {{- end }}
       # As on the workers (edge.exposeTCP).
       - { name: SB_EXPOSE_TCP, value: {{ ternary "true" "false" (and $root.Values.edge.enabled $root.Values.edge.exposeTCP) | quote }} }
       {{- if and $root.Values.edge.enabled $root.Values.edge.exposeTCP }}

@@ -701,7 +701,8 @@ func (c *Cluster) startJoinService() {
 		return
 	}
 	if addr := c.cfg.ClusterJoinListenAddr; addr != "" {
-		js, err := startJoinServerMode(addr, c.tls, c, c.recordJoinAudit, c.logger, c.cfg.ClusterExternalCA)
+		js, err := startJoinServerWith(addr, c.tls, c, c.recordJoinAudit, c.logger,
+			joinServerOptions{externalCA: c.cfg.ClusterExternalCA, trustedProxies: c.cfg.ClusterJoinTrustedProxies})
 		if err != nil {
 			c.logger.Error("cluster: join listener did not start; one-line joins land on other servers only", "addr", addr, "err", err)
 		} else {
