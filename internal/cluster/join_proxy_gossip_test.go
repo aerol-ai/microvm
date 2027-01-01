@@ -138,7 +138,7 @@ func TestJoinProxyToken(t *testing.T) {
 // 512 bytes with it: a typical Kubernetes server's record goes out whole
 // with "jp", "ck" and "lk" beside everything else, and the largest
 // realistic record is cut, as before, keeping "jp" over the display
-// fields, and the Raft identity always.
+// name, and public_host and the Raft identity always.
 func TestJoinProxyMetaFits(t *testing.T) {
 	sixteen := make([]netip.Prefix, 0, 16)
 	for i := range 16 {
@@ -173,8 +173,9 @@ func TestJoinProxyMetaFits(t *testing.T) {
 	if len(out) > memberlist.MetaMaxSize || json.Unmarshal(out, &meta) != nil || meta.RaftAddr == "" || meta.FSMOpsVersion != fsmOpsVersion {
 		t.Fatalf("largest record = %d bytes: %+v", len(out), meta)
 	}
-	// The cut trades the display fields for "jp" before it drops it.
-	keep := nodeMeta{NodeID: label, APIURL: "https://" + label + ".example.com:21212", DataPlaneHost: label + ".example.com",
+	// The cut trades the display name for "jp" before it drops it, and
+	// keeps public_host.
+	keep := nodeMeta{NodeID: label, APIURL: "https://" + label + ".example.com:21212", DataPlaneHost: label + ".example.com", PublicHost: label + ".example.com",
 		RaftAddr: "10.255.255.255:7000", InternalURL: "https://" + label + ".example.com:7002", Role: config.NodeRoleServer,
 		FSMOpsVersion: fsmOpsVersion, BuildVersion: "v10.20.30-rc.10+g0123456789ab-dirty", Arch: "riscv64", LinkServer: true, JoinProxy: token}
 	if fits := len(gossipwire.Encode(keep)) <= memberlist.MetaMaxSize; fits != (meta.JoinProxy == token) {

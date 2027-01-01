@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -272,6 +273,14 @@ func TestJoinProxyLabelTiming(t *testing.T) {
 	}
 	w.made = 0
 	w.now = onAt.Add(joinProxyLabelGrace)
+	// The label says required in the pass the target does, before any
+	// server runs it (Fable P3-1).
+	if w.pass(t) != "" {
+		t.Fatal("a server went required in the pass the target did")
+	}
+	if l, _ := w.label(t); l != "required" || w.c.Status.JoinProxyTarget.ProxyHeader != "required" {
+		t.Fatalf("the target turned %q and the label says %q", w.c.Status.JoinProxyTarget.ProxyHeader, l)
+	}
 	for i := 0; w.made == 0 && i < 4; i++ {
 		w.pass(t)
 	}
@@ -764,5 +773,111 @@ func TestJoinProxyTargetHelpers(t *testing.T) {
 		if sameTarget(tc.x, tc.y) != tc.same {
 			t.Errorf("sameTarget(%+v, %+v) != %v", tc.x, tc.y, tc.same)
 		}
+	}
+}
+
+// No server pod is made without the join target while the spec asks for
+// trusted proxies (a new cell, or a status wiped): the node controller
+// waits, and says so; the cluster pass seeds the target, and the pod then
+// gets it (Fable's P2).
+func TestServerWaitsForTheJoinTarget(t *testing.T) {
+	ctx := context.Background()
+	c := pinControlOnly(startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})))
+	srv := node("prod-server-1", v1.RoleServer, "", "z-b")
+	g := newNodeRig(t, c, srv, machine("m1"))
+	g.reconcile(srv.Name)
+	if g.pod(testNS, srv.Name) != nil {
+		t.Fatal("a server pod was made with no join target")
+	}
+	var n v1.AerolNode
+	if err := g.cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: srv.Name}, &n); err != nil {
+		t.Fatal(err)
+	}
+	if n.Status.State != v1.StatePending || !strings.Contains(n.Status.Reason, "join target") {
+		t.Fatalf("the server says %s %q", n.Status.State, n.Status.Reason)
+	}
+
+	var cur v1.AerolCluster
+	if err := g.cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &cur); err != nil {
+		t.Fatal(err)
+	}
+	var nodes v1.AerolNodeList
+	if err := g.cl.List(ctx, &nodes); err != nil {
+		t.Fatal(err)
+	}
+	r := &ClusterReconciler{Client: g.cl, Scheme: g.cl.Scheme(), Now: time.Now}
+	if err := r.seedJoinTarget(ctx, &cur, nodes.Items); err != nil {
+		t.Fatal(err)
+	}
+	// No pod and no label yet: optional, the spec's required waiting for
+	// the label.
+	if tg := cur.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "optional" || strings.Join(tg.TrustedProxies, ",") != "10.40.102.0/28" {
+		t.Fatalf("seeded target %+v", tg)
+	}
+	if err := g.cl.Status().Update(ctx, &cur); err != nil {
+		t.Fatal(err)
+	}
+	g.reconcile(srv.Name)
+	p := g.pod(testNS, srv.Name)
+	if p == nil {
+		t.Fatal("no server pod once the target is set")
+	}
+	if env := podEnv(p, []string{envJoinTrustedProxies, envJoinProxyHeader}); env[envJoinTrustedProxies] != "10.40.102.0/28" || env[envJoinProxyHeader] != "optional" {
+		t.Fatalf("the server pod runs %v", env)
+	}
+}
+
+// After a status wipe the seed reads what the servers run: it demotes no
+// server that runs required, and narrows no trust, though the times the
+// steps wait on are gone.
+func TestSeedJoinTargetAfterAWipe(t *testing.T) {
+	ctx := context.Background()
+	w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, joinEnv("10.40.102.0/28", "required"), true)
+	w.setLabel(t, "required")
+	if err := w.r.seedJoinTarget(ctx, w.c, nodesOf(t, w.cellRig)); err != nil {
+		t.Fatal(err)
+	}
+	if tg := w.c.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "required" {
+		t.Fatalf("required servers, status wiped: seeded %+v", tg)
+	}
+	// Seeded once: a target already set is left alone.
+	w.c.Status.JoinProxyTarget.ProxyHeader = "optional"
+	if err := w.r.seedJoinTarget(ctx, w.c, nodesOf(t, w.cellRig)); err != nil || w.c.Status.JoinProxyTarget.ProxyHeader != "optional" {
+		t.Fatalf("a set target was seeded again: %+v, %v", w.c.Status.JoinProxyTarget, err)
+	}
+
+	w = newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, joinEnv("10.40.102.0/28,10.40.102.16/28", "optional"), true)
+	if err := w.r.seedJoinTarget(ctx, w.c, nodesOf(t, w.cellRig)); err != nil {
+		t.Fatal(err)
+	}
+	if tg := w.c.Status.JoinProxyTarget; tg == nil || strings.Join(tg.TrustedProxies, ",") != "10.40.102.0/28,10.40.102.16/28" {
+		t.Fatalf("a narrowing, status wiped: seeded %+v, want the wider ranges", tg)
+	}
+	// Nothing pending: nothing seeded.
+	if !joinTargetPending(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})) || joinTargetPending(joinCell(nil)) {
+		t.Fatal("joinTargetPending")
+	}
+}
+
+// The cluster pass seeds the target first, stores it and stops there: the
+// nodes wait for the next pass, which reads the cache the node controller
+// reads too.
+func TestReconcileSeedsTheJoinTarget(t *testing.T) {
+	c := pinControlOnly(startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})))
+	r, _, cl := clusterRig(t, c)
+	res, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}})
+	if err != nil || res.RequeueAfter != time.Second {
+		t.Fatalf("the seeding pass: %+v, %v", res, err)
+	}
+	var got v1.AerolCluster
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "prod"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if tg := got.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "optional" || strings.Join(tg.TrustedProxies, ",") != "10.40.102.0/28" {
+		t.Fatalf("stored target %+v", tg)
+	}
+	var nodes v1.AerolNodeList
+	if err := cl.List(context.Background(), &nodes); err != nil || len(nodes.Items) != 0 {
+		t.Fatalf("the seeding pass made %d nodes (%v)", len(nodes.Items), err)
 	}
 }

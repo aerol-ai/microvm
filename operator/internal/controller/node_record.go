@@ -90,8 +90,9 @@ func NodeRecord(c *v1.AerolCluster, role, name, namespace string) gossipwire.Nod
 		}
 		// "jp" (#2785): any server behind trusted join proxies says which
 		// listener it runs, in a token of fixed length. A cut trades only
-		// the display fields for it and drops it before the internal URL,
-		// so it never moves the bound this check finds.
+		// the display name for it and drops it before any other field, so
+		// it never moves the bound this check finds (joinProxyNamesTooLong
+		// says when a server would lose it).
 		m.JoinProxy = recordJoinProxy
 	}
 	return m

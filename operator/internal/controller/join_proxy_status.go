@@ -395,6 +395,18 @@ func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluste
 	}
 	want, untaken := joinProxyLabel(c, joins, byID, membersRead, have)
 	r.joinProxyWarning(c, untaken, len(specTrusted(c)) > 0 && joinProxyNamesTooLong(c))
+	if !found {
+		want = "" // no Service: no router reads a label
+	}
+	prevOnAt := c.Status.JoinProxyHeaderOnAt
+	c.Status.JoinProxyHeaderOnAt = nextJoinOnAt(prevOnAt, have, want, r.now())
+	target, why := joinProxyTarget(c, joins, want, r.now())
+	// The label says required as soon as the target does, before any
+	// server runs it, so a router whose list goes stale then keeps
+	// sending the header.
+	if want != "" && target != nil && target.ProxyHeader == joinProxyHeaderRequired {
+		want = joinProxyHeaderRequired
+	}
 	if want != have && found {
 		if svc.Labels == nil {
 			svc.Labels = map[string]string{}
@@ -410,27 +422,36 @@ func (r *ClusterReconciler) syncJoinProxy(ctx context.Context, c *v1.AerolCluste
 				// Not off yet: the grace starts when it is.
 				c.Status.JoinProxyHeaderOffAt = nil
 			}
+			// The label stays as it was: the target follows it.
 			want = have
+			c.Status.JoinProxyHeaderOnAt = nextJoinOnAt(prevOnAt, have, want, r.now())
+			target, why = joinProxyTarget(c, joins, want, r.now())
+			if target != nil && target.ProxyHeader == joinProxyHeaderRequired && want != joinProxyHeaderRequired {
+				target.ProxyHeader = joinProxyHeaderOptional
+				why = "the servers go to proxyHeader required once the join proxy label on the link Service says required"
+			}
 		} else {
 			r.event(c, corev1.EventTypeNormal, "JoinProxyHeader", joinProxyLabelWords(want))
 		}
 	}
-	if !found {
-		want = "" // no Service: no router reads a label
-	}
-	// The grace toward required starts in the pass that puts the label
-	// on, or finds it on with no time recorded: never earlier.
-	switch {
-	case want == "":
-		c.Status.JoinProxyHeaderOnAt = nil
-	case have == "" || c.Status.JoinProxyHeaderOnAt == nil:
-		now := metav1.NewTime(r.now())
-		c.Status.JoinProxyHeaderOnAt = &now
-	}
-	target, why := joinProxyTarget(c, joins, want, r.now())
 	changed := !sameTarget(c.Status.JoinProxyTarget, target)
 	c.Status.JoinProxyTarget = target
 	return joinProxyPass{why: why, changed: changed}
+}
+
+// nextJoinOnAt is status.joinProxyHeaderOnAt for a label going from have to
+// want: nil while off; now when it comes on, or is found on with no time
+// recorded (a pass whose status write failed), so the grace toward
+// required never starts earlier than the label really came on.
+func nextJoinOnAt(prev *metav1.Time, have, want string, now time.Time) *metav1.Time {
+	switch {
+	case want == "":
+		return nil
+	case have == "" || prev == nil:
+		t := metav1.NewTime(now)
+		return &t
+	}
+	return prev
 }
 
 // joinProxyWarning sets CondJoinProxyHeaderTaken while the names are too
@@ -458,4 +479,43 @@ func joinProxyLabelWords(v string) string {
 		return "the link routers stop sending the join PROXY header (" + LabelJoinProxyHeader + " taken off the link Service)"
 	}
 	return "every server takes the join PROXY header: the link routers send it (" + LabelJoinProxyHeader + "=" + v + " on the link Service)"
+}
+
+// joinTargetPending reports whether a server pod of c must wait for
+// status.joinProxyTarget: the spec asks for trusted proxies and no target
+// is set (a new cell, or its status wiped). A server pod made without it
+// would take no PROXY header, and with others running required the
+// routers' joins that reach it would fail until a roll made it again.
+// With ranges in the spec, joinProxyTarget is never nil, so a pass always
+// ends the wait.
+func joinTargetPending(c *v1.AerolCluster) bool {
+	return controlOnly(c) && len(specTrusted(c)) > 0 && c.Status.JoinProxyTarget == nil
+}
+
+// seedJoinTarget sets status.joinProxyTarget while it is pending, from
+// the servers' pods and the link Service's label, with the same
+// joinProxyTarget the roll keeps. It needs no members, so it runs before
+// a cell has any (a new cell's first server waits for it). After a wiped
+// status it reads what the servers run, so it demotes no server that runs
+// required and narrows no trust: the times it needs (joinProxyHeaderOnAt,
+// OffAt) are gone, so it holds each step where it is.
+func (r *ClusterReconciler) seedJoinTarget(ctx context.Context, c *v1.AerolCluster, nodes []v1.AerolNode) error {
+	if !joinTargetPending(c) {
+		return nil
+	}
+	joins, err := r.readServerJoins(ctx, c, liveServers(nodes))
+	if err != nil {
+		return err
+	}
+	label := ""
+	var svc corev1.Service
+	switch err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: LinkService(c.Name)}, &svc); {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return err
+	default:
+		label = svc.Labels[LabelJoinProxyHeader]
+	}
+	c.Status.JoinProxyTarget, _ = joinProxyTarget(c, joins, label, r.now())
+	return nil
 }

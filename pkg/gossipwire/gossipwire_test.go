@@ -104,15 +104,16 @@ func TestCAKeyFlagNeverCostsAField(t *testing.T) {
 
 // TestJoinProxyNeverCostsAField: "jp" (#2785) is new on a server behind
 // trusted proxies. Under every limit, the record with it loses no field
-// the record without it keeps, but the display fields (node_name,
-// public_host, ck), which it is traded for: never the internal URL or the
-// Raft identity. And it is kept whenever the copy that trades the display
-// fields for it fits, so a server near the limit still says which
+// the record without it keeps, but the display-only ones (node_name, ck),
+// which it is traded for: never public_host, which peers read (a mixed
+// node serves ingress and may run the join listener), the internal URL or
+// the Raft identity. And it is kept whenever the copy that trades
+// node_name for it fits, so a server near the limit still says which
 // listener it runs. An empty token is not on the wire, so every other
 // record is byte for byte what it was.
 func TestJoinProxyNeverCostsAField(t *testing.T) {
 	// "ck" is display only too (`aerolvm describe node`; nothing gates on it).
-	display := []string{"node_name", "public_host", "ck", "jp"}
+	display := []string{"node_name", "ck", "jp"}
 	for _, tc := range []struct {
 		name string
 		ck   *bool
@@ -125,7 +126,7 @@ func TestJoinProxyNeverCostsAField(t *testing.T) {
 			with.CAKeyHeld, without.CAKeyHeld = tc.ck, tc.ck
 			with.JoinProxy = "r:ef0c6a94f7e3c89b"
 			keep := with
-			keep.CAKeyHeld, keep.NodeName, keep.PublicHost = nil, "", ""
+			keep.CAKeyHeld, keep.NodeName = nil, ""
 			if !strings.Contains(string(Encode(with)), `"jp":"r:ef0c6a94f7e3c89b"`) {
 				t.Fatalf("whole record %s lacks jp", Encode(with))
 			}

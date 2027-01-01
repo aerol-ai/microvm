@@ -117,11 +117,13 @@ type NodeMeta struct {
 	// Kubernetes operator reads it through the members API: it turns on
 	// the link routers' PROXY header only once every server reports one
 	// (status.joinProxy). A record that must shrink keeps it over the
-	// display fields (node_name, public_host), and loses it only where the
-	// cut without it would have gone anyway: so it never costs a record
-	// its internal URL, and a server near the limit still says which
-	// listener it runs. The operator never takes the routers' header away
-	// from servers that run required because one of them lost it.
+	// display name (node_name), never over public_host, which peers read
+	// (a mixed node serves ingress and may run the join listener), and
+	// loses it before any field the cut without it would have kept: so it
+	// costs a record at most its display name. The operator says
+	// NamesTooLong for a server whose record would lose it, and never
+	// takes the routers' header away from servers that run required
+	// because one of them lost it.
 	JoinProxy string `json:"jp,omitempty"`
 }
 
@@ -134,18 +136,20 @@ type NodeMeta struct {
 // three copies: dropping it only raises a false drift alert, never widens
 // access. CAKeyHeld rides none: the first copy is the record without it,
 // so adding it moved no record that fit before onto a smaller copy.
-// JoinProxy rides the first copy, then one more copy that trades the
-// display fields for it, and none after: so a record that fit before it
-// keeps every field but node_name and public_host, and never its
-// internal URL.
+// JoinProxy rides the first copy, then one that trades node_name for it,
+// then goes in one more that keeps everything else, and rides none after:
+// so a record that fit before it keeps every field but node_name (and
+// "ck"), public_host and the internal URL included.
 func cutDowns(m NodeMeta) []NodeMeta {
 	whole := m
 	whole.CAKeyHeld = nil
 	copies := []NodeMeta{whole}
 	if m.JoinProxy != "" {
 		keep := whole
-		keep.NodeName, keep.PublicHost = "", ""
-		copies = append(copies, keep)
+		keep.NodeName = ""
+		without := keep
+		without.JoinProxy = ""
+		copies = append(copies, keep, without)
 	}
 	return append(copies,
 		NodeMeta{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
