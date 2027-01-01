@@ -289,7 +289,14 @@ networkPolicy:
         - { protocol: TCP, port: 8200 }
 ```
 
-This opens port 8200 of the OpenBao pods, and nothing else in the cluster. The chart refuses a rule that would open every pod, a rule with no ports, and an `ipBlock` (that goes in `extraEgressCIDRs`). Pod mode has no worker egress policy, so it refuses this setting too.
+A peer opens the pods its `podSelector` names, in the namespaces its `namespaceSelector` names, on the ports listed, and nothing else. This one opens port 8200 of the OpenBao pods in the `openbao` namespace. Every sandbox's traffic leaves through the worker pod, so whatever a peer opens, every sandbox can reach too. So the chart keeps each peer narrow:
+
+- Each peer needs both selectors. Each selector lists its label values, with `matchLabels` or with `matchExpressions` and the `In` operator.
+- `Exists`, `DoesNotExist` and `NotIn` are refused. They select almost every namespace or pod.
+- The cell's own namespaces (the release's, and in cluster mode the worker namespace) are refused. The cell's servers and workers run there.
+- A rule with no ports is refused, and so is an `ipBlock` (that goes in `extraEgressCIDRs`).
+
+Pod mode has no worker egress policy, so it refuses this setting too.
 
 ## Next steps
 

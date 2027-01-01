@@ -47,7 +47,9 @@ func TestChartExtraEgressPeers(t *testing.T) {
       ports:
         - { protocol: TCP, port: 8200 }
     - to:
-        - podSelector:
+        - namespaceSelector:
+            matchExpressions: [{ key: kubernetes.io/metadata.name, operator: In, values: [vault, vault-dr] }]
+          podSelector:
             matchExpressions: [{ key: app, operator: In, values: [vault] }]
       ports:
         - { port: 8201 }`
@@ -90,50 +92,102 @@ func TestChartExtraEgressPeers(t *testing.T) {
 	}
 }
 
-// What would undo the wall is refused, naming the entry: a peer that
-// selects every pod (what aerolvm k8s verify fails), an address (that is
-// extraEgressCIDRs), a rule with no ports, and a shape the chart does not
-// know.
+// What would undo the wall is refused, naming the entry. The worker pod is
+// privileged and carries every sandbox's traffic, so a peer must name a
+// namespace and pods in it by label values it lists: a selector that is
+// empty or missing, or that uses Exists, DoesNotExist or NotIn, selects
+// (almost) everything (#2794 review). Nor may it name the cell's own
+// namespaces. Also refused: an address (that is extraEgressCIDRs), a rule
+// with no ports, and a shape the chart does not know.
 func TestChartExtraEgressPeersRefusals(t *testing.T) {
 	helm := chartHelm(t)
-	const ok = `{to: [{podSelector: {matchLabels: {app: bao}}}], ports: [{port: 8200}]}`
+	const (
+		ns   = `namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: openbao}}`
+		pods = `podSelector: {matchLabels: {app: bao}}`
+		port = `ports: [{port: 8200}]`
+		ok   = `{to: [{` + ns + `, ` + pods + `}], ` + port + `}`
+	)
+	peer := func(p string) string { return `[{to: [{` + p + `}], ` + port + `}]` }
 	for _, tc := range []struct {
 		name, list, want string
+		cluster          bool
 	}{
-		{"an address", `[{to: [{ipBlock: {cidr: 10.1.2.3/32}}], ports: [{port: 8200}]}]`,
-			"networkPolicy.extraEgressPeers[0].to[0]: an ipBlock goes in networkPolicy.extraEgressCIDRs"},
-		{"every pod in every namespace", `[{to: [{namespaceSelector: {}}], ports: [{port: 8200}]}]`, "networkPolicy.extraEgressPeers[0].to[0] selects every pod"},
-		{"both selectors empty", `[{to: [{namespaceSelector: {}, podSelector: {}}], ports: [{port: 8200}]}]`, "networkPolicy.extraEgressPeers[0].to[0] selects every pod"},
-		{"empty labels", `[{to: [{namespaceSelector: {matchLabels: {}}, podSelector: {matchExpressions: []}}], ports: [{port: 8200}]}]`,
-			"networkPolicy.extraEgressPeers[0].to[0] selects every pod"},
-		{"an empty peer", `[{to: [{}], ports: [{port: 8200}]}]`, "networkPolicy.extraEgressPeers[0].to[0] selects every pod"},
-		{"no ports", `[{to: [{podSelector: {matchLabels: {app: bao}}}]}]`, "networkPolicy.extraEgressPeers[0].ports: list the ports to open"},
-		{"an empty port list", `[{to: [{podSelector: {matchLabels: {app: bao}}}], ports: []}]`, "networkPolicy.extraEgressPeers[0].ports: list the ports to open"},
-		{"no peers", `[{ports: [{port: 8200}]}]`, "networkPolicy.extraEgressPeers[0].to: list at least one peer"},
-		{"peers not a list", `[{to: {podSelector: {matchLabels: {app: bao}}}, ports: [{port: 8200}]}]`, "networkPolicy.extraEgressPeers[0].to: list at least one peer"},
-		{"a field of another kind of rule", `[{to: [{podSelector: {matchLabels: {app: bao}}}], ports: [{port: 8200}], from: []}]`,
-			"networkPolicy.extraEgressPeers[0]: from is not a field of an entry"},
-		{"a field a peer has not", `[{to: [{podSelector: {matchLabels: {app: bao}}, namespace: openbao}], ports: [{port: 8200}]}]`,
-			"networkPolicy.extraEgressPeers[0].to[0]: namespace is not a field of a peer"},
-		{"an entry not a map", `[openbao]`, "networkPolicy.extraEgressPeers[0]: each entry is a map"},
-		{"a peer not a map", `[{to: [openbao], ports: [{port: 8200}]}]`, "networkPolicy.extraEgressPeers[0].to[0]: each peer is a map"},
-		{"the second entry too", `[` + ok + `, {to: [{namespaceSelector: {}}], ports: [{port: 8200}]}]`, "networkPolicy.extraEgressPeers[1].to[0] selects every pod"},
+		{name: "an address", list: peer(`ipBlock: {cidr: 10.1.2.3/32}`),
+			want: "networkPolicy.extraEgressPeers[0].to[0]: an ipBlock goes in networkPolicy.extraEgressCIDRs"},
+		// Empty selectors.
+		{name: "every namespace", list: peer(`namespaceSelector: {}, ` + pods), want: "networkPolicy.extraEgressPeers[0].to[0].namespaceSelector selects everything"},
+		{name: "every pod", list: peer(ns + `, podSelector: {}`), want: "networkPolicy.extraEgressPeers[0].to[0].podSelector selects everything"},
+		{name: "empty labels and expressions", list: peer(`namespaceSelector: {matchLabels: {}, matchExpressions: []}, ` + pods),
+			want: "networkPolicy.extraEgressPeers[0].to[0].namespaceSelector selects everything"},
+		{name: "an empty peer", list: peer(``), want: "networkPolicy.extraEgressPeers[0].to[0].namespaceSelector: name the key store's namespace by a label"},
+		// A missing selector: the worker's own namespace, or every pod of one.
+		{name: "pods with no namespace", list: peer(pods), want: "to[0].namespaceSelector: name the key store's namespace by a label: a peer with no namespaceSelector opens the worker's own namespace"},
+		{name: "a namespace with no pods", list: peer(ns), want: "to[0].podSelector: name the key store's pods by a label: a peer with no podSelector opens every pod of the namespace"},
+		// Operators that select almost everything (the review's shapes).
+		{name: "Exists on the namespace", list: peer(`namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: Exists}]}, ` + pods),
+			want: "to[0].namespaceSelector: each matchExpressions entry must be operator In with its values listed"},
+		{name: "DoesNotExist on the namespace", list: peer(`namespaceSelector: {matchExpressions: [{key: team, operator: DoesNotExist}]}, ` + pods),
+			want: "to[0].namespaceSelector: each matchExpressions entry must be operator In"},
+		{name: "NotIn a namespace that is not there", list: peer(`namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: NotIn, values: [nonexistent]}]}, ` + pods),
+			want: "to[0].namespaceSelector: each matchExpressions entry must be operator In"},
+		{name: "Exists on the pods", list: peer(ns + `, podSelector: {matchExpressions: [{key: app, operator: Exists}]}`),
+			want: "to[0].podSelector: each matchExpressions entry must be operator In"},
+		{name: "In with no values", list: peer(ns + `, podSelector: {matchExpressions: [{key: app, operator: In, values: []}]}`),
+			want: "to[0].podSelector: each matchExpressions entry must be operator In with its values listed"},
+		{name: "a good label beside a bad expression", list: peer(`namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: openbao}, matchExpressions: [{key: x, operator: Exists}]}, ` + pods),
+			want: "to[0].namespaceSelector: each matchExpressions entry must be operator In"},
+		{name: "an expression not a map", list: peer(ns + `, podSelector: {matchExpressions: [app]}`), want: "to[0].podSelector: each matchExpressions entry is a map"},
+		{name: "a field a selector has not", list: peer(ns + `, podSelector: {matchLabels: {app: bao}, matchFields: {}}`),
+			want: "to[0].podSelector: matchFields is not a field of a selector"},
+		// The cell's own namespaces.
+		{name: "the release's namespace by label", list: peer(`namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aerolvm-system}}, ` + pods),
+			want: "to[0].namespaceSelector names namespace aerolvm-system, one of this cell's own"},
+		{name: "the release's namespace in a list", list: peer(`namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: In, values: [openbao, aerolvm-system]}]}, ` + pods),
+			want: "to[0].namespaceSelector names namespace aerolvm-system, one of this cell's own"},
+		{name: "the worker namespace", list: peer(`namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aerolvm-workers}}, ` + pods), cluster: true,
+			want: "to[0].namespaceSelector names namespace aerolvm-workers, one of this cell's own (aerolvm-system, aerolvm-workers)"},
+		// The entry's shape.
+		{name: "no ports", list: `[{to: [{` + ns + `, ` + pods + `}]}]`, want: "networkPolicy.extraEgressPeers[0].ports: list the ports to open"},
+		{name: "an empty port list", list: `[{to: [{` + ns + `, ` + pods + `}], ports: []}]`, want: "networkPolicy.extraEgressPeers[0].ports: list the ports to open"},
+		{name: "no peers", list: `[{` + port + `}]`, want: "networkPolicy.extraEgressPeers[0].to: list at least one peer"},
+		{name: "peers not a list", list: `[{to: {` + pods + `}, ` + port + `}]`, want: "networkPolicy.extraEgressPeers[0].to: list at least one peer"},
+		{name: "a field of another kind of rule", list: `[{to: [{` + ns + `, ` + pods + `}], ` + port + `, from: []}]`,
+			want: "networkPolicy.extraEgressPeers[0]: from is not a field of an entry"},
+		{name: "a field a peer has not", list: peer(pods + `, namespace: openbao`), want: "networkPolicy.extraEgressPeers[0].to[0]: namespace is not a field of a peer"},
+		{name: "an entry not a map", list: `[openbao]`, want: "networkPolicy.extraEgressPeers[0]: each entry is a map"},
+		{name: "a peer not a map", list: `[{to: [openbao], ` + port + `}]`, want: "networkPolicy.extraEgressPeers[0].to[0]: each peer is a map"},
+		{name: "the second entry too", list: `[` + ok + `, {to: [{namespaceSelector: {}, ` + pods + `}], ` + port + `}]`,
+			want: "networkPolicy.extraEgressPeers[1].to[0].namespaceSelector selects everything"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := renderChart(helm, "-f", peersValues(t, tc.list))
+			var flags []string
+			if tc.cluster {
+				flags = slices.Clone(chartClusterFlags)
+			}
+			_, err := renderChart(helm, append(flags, "-f", peersValues(t, tc.list))...)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
 	}
-	// A peer that names a namespace only, or pods in every namespace by
-	// their labels, is not every pod.
-	for _, list := range []string{
-		`[{to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: openbao}}}], ports: [{port: 8200}]}]`,
-		`[{to: [{namespaceSelector: {}, podSelector: {matchLabels: {app: bao}}}], ports: [{port: 8200}]}]`,
+	// What a key store needs passes: a namespace and its pods by listed
+	// label values, in single and cluster mode. The worker namespace's name
+	// is a cell's own only in cluster mode.
+	for _, tc := range []struct {
+		list    string
+		cluster bool
+	}{
+		{`[` + ok + `]`, false},
+		{`[` + ok + `]`, true},
+		{peer(`namespaceSelector: {matchExpressions: [{key: kubernetes.io/metadata.name, operator: In, values: [openbao]}]}, podSelector: {matchLabels: {app: bao}, matchExpressions: [{key: tier, operator: In, values: [a, b]}]}`), true},
+		{peer(`namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: aerolvm-workers}}, ` + pods), false},
 	} {
-		if _, err := renderChart(helm, "-f", peersValues(t, list)); err != nil {
-			t.Errorf("%s: %v", list, err)
+		var flags []string
+		if tc.cluster {
+			flags = slices.Clone(chartClusterFlags)
+		}
+		if _, err := renderChart(helm, append(flags, "-f", peersValues(t, tc.list))...); err != nil {
+			t.Errorf("%s (cluster %v): %v", tc.list, tc.cluster, err)
 		}
 	}
 }
