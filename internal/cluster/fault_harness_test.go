@@ -401,6 +401,14 @@ const faultTransferAttempts = 3
 // Counting it as an attempt failed 3 of 240 stress runs of the
 // leader-change fault test; waiting passed the 3 of 160 that met it.
 //
+// Raft's nil is not the move either: raft answers nil once the old leader
+// leaves its leader loop during the transfer ("lost leadership during
+// transfer (expected)"), which it does on the target's vote request,
+// before the target has won. If the target's election then fails, the
+// next one can go back to the old leader (the leader-change fault test
+// saw that under CPU starvation, #2809's load runs). So a nil, like a
+// timeout, counts only once moved() agrees, and is otherwise an attempt.
+//
 // Any other error fails at once, as does "in progress" before any try of
 // ours. moved reports whether leadership already left the old leader; then
 // the transfer's purpose is met and nothing is retried.
@@ -408,10 +416,8 @@ func transferWithRetry(attempts int, inFlightWait time.Duration, transfer func()
 	var err error
 	var busySince time.Time
 	for attempt := 1; attempt <= attempts; {
-		if err = transfer(); err == nil {
-			return nil
-		}
-		if attempt > 1 && errors.Is(err, raft.ErrLeadershipTransferInProgress) {
+		err = transfer()
+		if err != nil && attempt > 1 && errors.Is(err, raft.ErrLeadershipTransferInProgress) {
 			if moved() {
 				return nil
 			}
@@ -428,12 +434,14 @@ func transferWithRetry(attempts int, inFlightWait time.Duration, transfer func()
 			logf("leadership transfer: raft's timed-out try ended %s later", time.Since(busySince).Round(time.Millisecond))
 			busySince = time.Time{}
 		}
-		retryable := err.Error() == "leadership transfer timeout" || errors.Is(err, raft.ErrNotLeader)
-		if !retryable {
+		if err != nil && err.Error() != "leadership transfer timeout" && !errors.Is(err, raft.ErrNotLeader) {
 			return err
 		}
 		if moved() {
 			return nil
+		}
+		if err == nil {
+			err = errTransferDidNotMove
 		}
 		if attempt < attempts {
 			logf("leadership transfer attempt %d of %d: %v; retrying", attempt, attempts, err)
@@ -443,6 +451,10 @@ func transferWithRetry(attempts int, inFlightWait time.Duration, transfer func()
 	}
 	return err
 }
+
+// errTransferDidNotMove is transferWithRetry's answer for a try raft
+// answered nil while leadership did not leave the old leader.
+var errTransferDidNotMove = errors.New("raft answered the transfer nil, but the old leader leads again")
 
 // transferInFlightWait bounds how long transferWithRetry waits out a try
 // raft timed out but still runs. That try ends when its TimeoutNow RPC

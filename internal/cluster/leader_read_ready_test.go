@@ -25,6 +25,55 @@ type gatedTransport struct {
 	// timeoutNow holds a leadership transfer's TimeoutNow RPC while closed,
 	// as a target too busy to read it does.
 	timeoutNow stallGate
+	// voteMu guards the two vote rules below. With deafVotes set, this
+	// server's vote and pre-vote requests fail without reaching anyone, so
+	// it cannot win an election. answerLostTo names one server whose next
+	// vote request from here is delivered but whose answer is lost: the
+	// receiver sees the new term (a leader steps down), yet the vote is
+	// never counted.
+	voteMu       sync.Mutex
+	deafVotes    bool
+	answerLostTo raft.ServerAddress
+}
+
+// voteRule reports whether a vote request to target is delivered and
+// whether its answer is kept.
+func (g *gatedTransport) voteRule(target raft.ServerAddress) (deliver, answer bool) {
+	g.voteMu.Lock()
+	defer g.voteMu.Unlock()
+	if g.answerLostTo != "" && g.answerLostTo == target {
+		g.answerLostTo = ""
+		return true, false
+	}
+	return !g.deafVotes, !g.deafVotes
+}
+
+func (g *gatedTransport) RequestVote(id raft.ServerID, target raft.ServerAddress, args *raft.RequestVoteRequest, resp *raft.RequestVoteResponse) error {
+	deliver, answer := g.voteRule(target)
+	if !deliver {
+		return errors.New("test: vote request lost")
+	}
+	if err := g.InmemTransport.RequestVote(id, target, args, resp); err != nil || answer {
+		return err
+	}
+	return errors.New("test: vote answer lost")
+}
+
+func (g *gatedTransport) RequestPreVote(id raft.ServerID, target raft.ServerAddress, args *raft.RequestPreVoteRequest, resp *raft.RequestPreVoteResponse) error {
+	g.voteMu.Lock()
+	deaf := g.deafVotes
+	g.voteMu.Unlock()
+	if deaf {
+		return errors.New("test: pre-vote request lost")
+	}
+	return g.InmemTransport.RequestPreVote(id, target, args, resp)
+}
+
+// setVotes sets the vote rules (see deafVotes and answerLostTo).
+func (g *gatedTransport) setVotes(deaf bool, answerLostTo raft.ServerAddress) {
+	g.voteMu.Lock()
+	defer g.voteMu.Unlock()
+	g.deafVotes, g.answerLostTo = deaf, answerLostTo
 }
 
 func (g *gatedTransport) TimeoutNow(id raft.ServerID, target raft.ServerAddress, args *raft.TimeoutNowRequest, resp *raft.TimeoutNowResponse) error {
