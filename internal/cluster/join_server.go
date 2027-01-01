@@ -146,6 +146,10 @@ type joinServerOptions struct {
 	// PROXY protocol v2 header (config ClusterJoinTrustedProxies). Empty:
 	// no header is read.
 	trustedProxies []netip.Prefix
+	// proxyHeaderOptional lets a trusted peer connect without the header,
+	// as its own address (config ClusterJoinProxyHeader optional): for the
+	// rollout, before the proxies send it.
+	proxyHeaderOptional bool
 }
 
 // startJoinServerWith binds addr and serves the join paths with opts.
@@ -160,7 +164,7 @@ func startJoinServerWith(addr string, ct *ClusterTLS, svc joinService, audit fun
 	}
 	inner := tcp
 	if len(opts.trustedProxies) > 0 {
-		inner = joinProxyListener(tcp, opts.trustedProxies)
+		inner = joinProxyListener(tcp, opts.trustedProxies, opts.proxyHeaderOptional)
 	}
 	ln := tls.NewListener(inner, joinTLSConfig(ct, opts.externalCA))
 	s.listener = ln
@@ -180,7 +184,7 @@ func startJoinServerWith(addr string, ct *ClusterTLS, svc joinService, audit fun
 	}()
 	if logger != nil {
 		logger.Info("cluster join listener up (TLS, no client cert, join paths only)", "addr", ln.Addr().String(),
-			"trusted_proxies", len(opts.trustedProxies))
+			"trusted_proxies", len(opts.trustedProxies), "proxy_header_optional", opts.proxyHeaderOptional)
 	}
 	return s, nil
 }
@@ -188,15 +192,22 @@ func startJoinServerWith(addr string, ct *ClusterTLS, svc joinService, audit fun
 // joinProxyListener reads a PROXY protocol v2 header on every connection
 // from a trusted proxy, and refuses a connection that comes without one:
 // the routers always send it, so a trusted peer without it is a path
-// around them, whose calls would all share the router's bucket. Any other
-// peer connects as before, and is refused if it sends a header: only a
-// trusted proxy may say whose call it carries.
-func joinProxyListener(ln net.Listener, trusted []netip.Prefix) net.Listener {
+// around them, whose calls would all share the router's bucket. With
+// optional, a trusted peer may leave it out, and is then its own address,
+// as before: the rollout sets the ranges first, then turns the proxies'
+// header on, then makes it required, and no join is refused on the way.
+// Any other peer connects as before, and is refused if it sends a header,
+// in both modes: only a trusted proxy may say whose call it carries.
+func joinProxyListener(ln net.Listener, trusted []netip.Prefix, optional bool) net.Listener {
+	trustedPolicy := proxyproto.REQUIRE
+	if optional {
+		trustedPolicy = proxyproto.USE
+	}
 	return &proxyproto.Listener{
 		Listener: ln,
 		ConnPolicy: func(o proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
 			if joinPeerTrusted(o.Upstream, trusted) {
-				return proxyproto.REQUIRE, nil
+				return trustedPolicy, nil
 			}
 			return proxyproto.REJECT, nil
 		},
@@ -225,7 +236,8 @@ func joinPeerTrusted(peer net.Addr, trusted []netip.Prefix) bool {
 
 // validJoinProxyHeader takes a version 2 PROXY header for a TCP
 // connection only. A v1 header is refused (the routers send v2), and so is
-// LOCAL, which names no caller: every call would be the proxy's own.
+// LOCAL, which names no caller: every call would be the proxy's own. TLVs
+// are ignored: only the addresses are read (Caddy-l4's v2 sends none).
 func validJoinProxyHeader(h *proxyproto.Header) error {
 	switch {
 	case h == nil:

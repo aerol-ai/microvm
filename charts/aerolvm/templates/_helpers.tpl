@@ -962,10 +962,10 @@ sandboxd checks the ranges again when it starts.
 {{- $out := list }}
 {{- range $i, $c := $list }}
 {{- $s := toString $c }}
-{{- $v4 := regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$" $s }}
-{{- $v6 := regexMatch "^[0-9a-fA-F:]*:[0-9a-fA-F:]*/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$" $s }}
+{{- $v4 := regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$" $s }}
+{{- $v6 := regexMatch "^[0-9a-fA-F:]*:[0-9a-fA-F:]*(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$" $s }}
 {{- if not (or $v4 $v6) }}
-{{- fail (printf "cluster.join.trustedProxies[%d]: %q is not a CIDR range, such as 10.0.0.0/28" $i $s) }}
+{{- fail (printf "cluster.join.trustedProxies[%d]: %q is not an address or a CIDR range, such as 10.0.0.0/28" $i $s) }}
 {{- end }}
 {{- if hasSuffix "/0" $s }}
 {{- fail (printf "cluster.join.trustedProxies[%d]: %q trusts every address; name the proxies' own ranges" $i $s) }}
@@ -973,4 +973,16 @@ sandboxd checks the ranges again when it starts.
 {{- $out = append $out $s }}
 {{- end }}
 {{- join "," $out }}
+{{- end }}
+
+{{- /*
+aerolvm.joinProxyHeader is cluster.join.proxyHeader, checked: required
+(the default) or optional, the servers' SB_CLUSTER_JOIN_PROXY_HEADER.
+*/}}
+{{- define "aerolvm.joinProxyHeader" -}}
+{{- $v := dig "join" "proxyHeader" "required" (.Values.cluster | default dict) | toString }}
+{{- if not (has $v (list "required" "optional")) }}
+{{- fail (printf "cluster.join.proxyHeader is required or optional, got %q" $v) }}
+{{- end }}
+{{- $v }}
 {{- end }}

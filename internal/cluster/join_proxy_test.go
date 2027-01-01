@@ -59,8 +59,15 @@ func (a *proxyAudit) all() []JoinAuditEvent {
 	return append([]JoinAuditEvent(nil), a.events...)
 }
 
-// startProxyJoin is a join listener on loopback that trusts trusted.
+// startProxyJoin is a join listener on loopback that trusts trusted, and
+// requires their header.
 func startProxyJoin(t *testing.T, trusted ...string) (*joinServer, *proxyAudit) {
+	t.Helper()
+	return startProxyJoinMode(t, false, trusted...)
+}
+
+// startProxyJoinMode is startProxyJoin, with the header optional or not.
+func startProxyJoinMode(t *testing.T, optional bool, trusted ...string) (*joinServer, *proxyAudit) {
 	t.Helper()
 	var ps []netip.Prefix
 	for _, s := range trusted {
@@ -69,7 +76,7 @@ func startProxyJoin(t *testing.T, trusted ...string) (*joinServer, *proxyAudit) 
 	audit := &proxyAudit{}
 	w := newPinWorld(t)
 	js, err := startJoinServerWith("127.0.0.1:0", w.load(t, w.aerol, "srv-0", JoinRoleServer), proxyTestJoin{}, audit.record,
-		slog.New(slog.NewTextHandler(io.Discard, nil)), joinServerOptions{trustedProxies: ps})
+		slog.New(slog.NewTextHandler(io.Discard, nil)), joinServerOptions{trustedProxies: ps, proxyHeaderOptional: optional})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,6 +238,48 @@ func TestJoinProxyDirectCallers(t *testing.T) {
 	}
 	if evs := audit.all(); len(evs) != 1 || evs[0].Source != "127.0.0.1" || evs[0].Proxy != "" {
 		t.Fatalf("audited %+v", evs)
+	}
+}
+
+// With the header optional, a trusted proxy may send it (its caller is the
+// source) or not (it is its own address, as before); any other peer is
+// still refused if it sends one. The rollout: the ranges with optional
+// while the proxies send no header, then the header, then required; no
+// join is refused on the way.
+func TestJoinProxyOptionalAndTheFlip(t *testing.T) {
+	// Step 1: optional, and the proxy sends no header yet.
+	js, audit := startProxyJoinMode(t, true, "127.0.0.0/8")
+	if code, err := joinVia(t, js, nil, 0); err != nil || code != http.StatusForbidden {
+		t.Fatalf("optional, no header: %d %v", code, err)
+	}
+	// Step 2: the proxy turns its header on.
+	if code, err := joinVia(t, js, proxyHeader(t, 2, "203.0.113.7:1"), 0); err != nil || code != http.StatusForbidden {
+		t.Fatalf("optional, a header: %d %v", code, err)
+	}
+	evs := audit.all()
+	if len(evs) != 2 || evs[0].Source != "127.0.0.1" || evs[0].Proxy != "" || evs[1].Source != "203.0.113.7" || evs[1].Proxy != "127.0.0.1" {
+		t.Fatalf("optional: audited %+v", evs)
+	}
+	// Still refused in optional mode: a v1 header, and a header from a
+	// peer that is not trusted.
+	if _, err := joinVia(t, js, proxyHeader(t, 1, "203.0.113.7:1"), 0); err == nil {
+		t.Error("optional: a v1 header was taken")
+	}
+	other, _ := startProxyJoinMode(t, true, "10.9.9.0/28")
+	if _, err := joinVia(t, other, proxyHeader(t, 2, "203.0.113.7:1"), 0); err == nil {
+		t.Error("optional: a header from a peer not trusted was taken")
+	}
+	// Step 3: the flip to required. The header is still taken; a trusted
+	// peer without it is now refused.
+	req, audit := startProxyJoinMode(t, false, "127.0.0.0/8")
+	if code, err := joinVia(t, req, proxyHeader(t, 2, "203.0.113.7:1"), 0); err != nil || code != http.StatusForbidden {
+		t.Fatalf("required, a header: %d %v", code, err)
+	}
+	if _, err := joinVia(t, req, nil, 0); err == nil {
+		t.Fatal("required, no header: served")
+	}
+	if evs := audit.all(); len(evs) != 1 || evs[0].Source != "203.0.113.7" {
+		t.Fatalf("required: audited %+v", evs)
 	}
 }
 

@@ -2644,6 +2644,12 @@ type Config struct {
 	// before. SB_CLUSTER_JOIN_TRUSTED_PROXIES; 0.0.0.0/0 and ::/0 are
 	// refused.
 	ClusterJoinTrustedProxies []netip.Prefix
+	// ClusterJoinProxyHeader is whether a trusted proxy must send the
+	// header (JoinProxyHeaderRequired, the default) or may
+	// (JoinProxyHeaderOptional: without it, its own address is the
+	// source), for a rollout with no moment when joins are refused.
+	// SB_CLUSTER_JOIN_PROXY_HEADER.
+	ClusterJoinProxyHeader string
 	// ClusterCADir is the CA store on server nodes: ca.crt and ca.key, the
 	// signer for joins and cert renewal (D5). Never SB_CLUSTER_TLS_DIR,
 	// which enterprise mode keeps free of ca.key. A server without ca.key
@@ -4161,6 +4167,9 @@ func load(keyTool bool) (Config, error) {
 		// Only a node with a join listener reads them; elsewhere they
 		// would be a setting that does nothing.
 		cfg.ClusterJoinTrustedProxies = proxies
+	}
+	if cfg.ClusterJoinProxyHeader, err = parseJoinProxyHeader(os.Getenv("SB_CLUSTER_JOIN_PROXY_HEADER")); err != nil {
+		return Config{}, err
 	}
 
 	// Cluster-mode invariants. Single-node mode (EnableCluster=false) skips

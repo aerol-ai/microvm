@@ -155,6 +155,7 @@ containers:
       - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }
       {{- if and (eq $role "server") (include "aerolvm.joinTrustedProxies" $root) }}
       - { name: SB_CLUSTER_JOIN_TRUSTED_PROXIES, value: {{ include "aerolvm.joinTrustedProxies" $root | quote }} }
+      - { name: SB_CLUSTER_JOIN_PROXY_HEADER, value: {{ include "aerolvm.joinProxyHeader" $root | quote }} }
       {{- end }}
       # As on the workers (edge.exposeTCP).
       - { name: SB_EXPOSE_TCP, value: {{ ternary "true" "false" (and $root.Values.edge.enabled $root.Values.edge.exposeTCP) | quote }} }
