@@ -473,6 +473,32 @@ func newTestCA(t *testing.T, name string, parent *testCA) *testCA {
 	return &testCA{cert: cert, key: key}
 }
 
+// shapedCA is a near miss of a sub-CA that parent signs: isCA false is
+// no CA at all, eku limits what it may sign for, and pathZero lets no CA
+// sit under it.
+func shapedCA(t *testing.T, name string, parent *testCA, isCA bool, eku []x509.ExtKeyUsage, pathZero bool) *testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, BasicConstraintsValid: true, IsCA: isCA,
+		ExtKeyUsage: eku, MaxPathLenZero: pathZero,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent.cert, &key.PublicKey, parent.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testCA{cert: cert, key: key}
+}
+
 func certPEMOf(c *x509.Certificate) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw}))
 }
@@ -509,8 +535,10 @@ func writeSubCAChainTLSDir(t *testing.T, tlsDir string, root, sub *testCA, nodeI
 
 // A managed cell's server certificate chains to ca.crt, the customer's
 // root, through the orchestrator's sub-CA that node.crt carries after the
-// leaf (microvm#2782). The sub-CA is only a candidate: without it, or with
-// another root's sub-CA, there is no chain.
+// leaf (microvm#2782). What node.crt carries is only a candidate, never
+// trust: without the sub-CA, with another root's, with a CA of the node's
+// own, or with one the root signed that may not sign this leaf, there is
+// no chain.
 func TestExternalCAIdentitySubCAChain(t *testing.T) {
 	root := newTestCA(t, "customer root", nil)
 	sub := newTestCA(t, "orchestrator sub-CA", root)
@@ -526,22 +554,44 @@ func TestExternalCAIdentitySubCAChain(t *testing.T) {
 
 	otherRoot := newTestCA(t, "another root", nil)
 	otherSub := newTestCA(t, "another sub-CA", otherRoot)
+	own := newTestCA(t, "the node's own self-signed CA", nil)
+	notCA := shapedCA(t, "signed by the root, no CA", root, false, nil, false)
+	serverOnly := shapedCA(t, "sub-CA for server auth only", root, true, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, false)
+	pathZero := shapedCA(t, "sub-CA of path length 0", root, true, nil, true)
+	underPathZero := newTestCA(t, "a CA under the path-0 sub-CA", pathZero)
 	for name, tc := range map[string]struct {
-		chain []string
-		want  string
+		signer *testCA // the leaf's issuer; sub when nil
+		chain  []string
+		want   string
 	}{
-		"no sub-CA after the leaf":      {nil, "does not chain"},
-		"another root's sub-CA":         {[]string{certPEMOf(otherSub.cert)}, "does not chain"},
-		"the root itself as the chain":  {[]string{certPEMOf(root.cert)}, "does not chain"},
-		"a chain entry that is no cert": {[]string{string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("junk")}))}, "node.crt's chain"},
+		"no sub-CA after the leaf":                                 {nil, nil, "does not chain"},
+		"another root's sub-CA":                                    {nil, []string{certPEMOf(otherSub.cert)}, "does not chain"},
+		"the root itself as the chain":                             {nil, []string{certPEMOf(root.cert)}, "does not chain"},
+		"a chain entry that is no cert":                            {nil, []string{string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("junk")}))}, "node.crt's chain"},
+		"a self-signed CA of the node's own signs the leaf":        {own, []string{certPEMOf(own.cert)}, "does not chain"},
+		"the same, with the real root after it":                    {own, []string{certPEMOf(own.cert), certPEMOf(root.cert)}, "does not chain"},
+		"an intermediate the root signed that is no CA":            {notCA, []string{certPEMOf(notCA.cert)}, "does not chain"},
+		"an intermediate for server auth only (the leaf's client)": {serverOnly, []string{certPEMOf(serverOnly.cert)}, "does not chain"},
+		"a CA under a path-length-0 sub-CA":                        {underPathZero, []string{certPEMOf(underPathZero.cert), certPEMOf(pathZero.cert)}, "does not chain"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			signer := tc.signer
+			if signer == nil {
+				signer = sub
+			}
 			dir := t.TempDir()
-			writeSubCAChainTLSDir(t, dir, root, sub, "cell-server-0", cluster.JoinRoleServer, tc.chain...)
+			writeSubCAChainTLSDir(t, dir, root, signer, "cell-server-0", cluster.JoinRoleServer, tc.chain...)
 			if _, _, _, _, err := externalCAIdentity(dir); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %q", err, tc.want)
 			}
 		})
+	}
+
+	// The control for the last: the path-0 sub-CA may sign the leaf itself.
+	dir = t.TempDir()
+	writeSubCAChainTLSDir(t, dir, root, pathZero, "cell-server-0", cluster.JoinRoleServer, certPEMOf(pathZero.cert))
+	if _, _, id, _, err := externalCAIdentity(dir); err != nil || id != "cell-server-0" {
+		t.Fatalf("a leaf the path-0 sub-CA signed: %q %v", id, err)
 	}
 }
 
