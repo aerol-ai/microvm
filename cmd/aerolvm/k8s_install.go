@@ -41,13 +41,35 @@ const (
 	k8sTokenSecret      = "aerolvm-enrollment-token"
 	k8sChainSecret      = "aerolvm-data-plane-ca-chain"
 	k8sKeyStoreSecret   = "aerolvm-key-store"
-	k8sRingSecret       = "aerolvm-data-ring"
+	k8sRingSecret       = "aerolvm-data-ring-wrapped"
 	k8sVaultTokenSecret = "aerolvm-vault-token"
 	k8sVaultCASecret    = "aerolvm-vault-ca"
 	k8sNodeSetupNS      = "aerolvm-node-setup"
 	k8sMarkerNS         = "kube-system"
 	k8sApproverRelease  = "cert-manager-approver-policy"
 )
+
+// The wrapped data ring's Secret. The operator keeps <cluster>-gossip,
+// <cluster>-data-ring, <cluster>-node-data-ring and <cluster>-node-key-store
+// for itself, and refuses a dataRing that names one (operator
+// checkDataRing). k8sRingSecret ends in none of those suffixes, so it is
+// never one of them, whatever the cluster's name (microvm#2781).
+//
+// k8sLegacyRingSecret is the name installs gave the ring before. With the
+// chart's default cluster name it is the operator's own aerolvm-data-ring,
+// and such an install was refused before it started. A cell of another
+// name that holds its ring there keeps it there: a new ring would not
+// open what the old one sealed.
+const k8sLegacyRingSecret = "aerolvm-data-ring"
+
+// k8sRingNames are the Secrets, in order, that may already hold cluster's
+// wrapped ring.
+func k8sRingNames(cluster string) []string {
+	if k8sLegacyRingSecret == cluster+"-data-ring" {
+		return []string{k8sRingSecret}
+	}
+	return []string{k8sRingSecret, k8sLegacyRingSecret}
+}
 
 // k8sInstallPoll is how long the install waits between looks at a
 // request or pod. A string, so a test build of the CLI can shorten it
@@ -179,8 +201,12 @@ type k8sInstaller struct {
 	// What the cluster already has.
 	enrolled   bool
 	ringExists bool
-	image      string
-	chartApp   string
+	// ringName is the Secret that holds the wrapped ring: k8sRingSecret,
+	// or k8sLegacyRingSecret for a cell that already holds it there
+	// (k8sRingNames). Empty until preflight: ring() is k8sRingSecret then.
+	ringName string
+	image    string
+	chartApp string
 	// What this run works out.
 	custZones   bool // your values set cluster.zones
 	custGateway bool // your values set the gateways' Service type
@@ -436,11 +462,40 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 	if !i.enrolled && len(o.token) == 0 {
 		return errors.New("the cell has not linked to Aerol yet: give the one-time enrollment token from Aerol's console with --enrollment-token-file <file> (or - for stdin)")
 	}
-	ring, err := i.env.kubectl(ctx, "-n", o.namespace, "get", "secret", k8sRingSecret, "--ignore-not-found", "-o", "name")
-	if err != nil {
-		return fmt.Errorf("checking for the cell's data ring: %w", err)
+	var rings []string
+	for _, name := range k8sRingNames(o.cluster) {
+		ring, err := i.env.kubectl(ctx, "-n", o.namespace, "get", "secret", name, "--ignore-not-found", "-o", "name")
+		if err != nil {
+			return fmt.Errorf("checking for the cell's data ring: %w", err)
+		}
+		if strings.TrimSpace(string(ring)) != "" {
+			rings = append(rings, name)
+		}
 	}
-	i.ringExists = strings.TrimSpace(string(ring)) != ""
+	switch len(rings) {
+	case 0:
+	case 1:
+		i.ringName, i.ringExists = rings[0], true
+	default:
+		// Both names hold a ring. A live cell keeps the one its
+		// AerolCluster names: the other would not open what it sealed.
+		// With no AerolCluster naming one, which sealed the cell's data
+		// cannot be told here.
+		named := ""
+		if strings.TrimSpace(string(crd)) != "" {
+			out, err := i.env.kubectl(ctx, "-n", o.namespace, "get", "aerolcluster", o.cluster, "--ignore-not-found",
+				"-o", "jsonpath={.spec.orchestrator.remote.dataRing.wrappedKeySecret.name}")
+			if err != nil {
+				return fmt.Errorf("reading which data ring the cell uses: %w", err)
+			}
+			named = strings.TrimSpace(string(out))
+		}
+		if !slices.Contains(rings, named) {
+			return fmt.Errorf("the Secrets %s hold a wrapped data ring each, and AerolCluster %s/%s names neither. Which one the cell's data is sealed with cannot be told here: keep that one, move the other out of namespace %s, and run this again",
+				strings.Join(rings, " and "), o.namespace, o.cluster, o.namespace)
+		}
+		i.ringName, i.ringExists = named, true
+	}
 	if i.ringExists {
 		// The ring is wrapped by one key store; another cannot unwrap it.
 		raw, err := i.env.kubectl(ctx, "-n", o.namespace, "get", "secret", k8sKeyStoreSecret, "--ignore-not-found",
@@ -1430,7 +1485,7 @@ func (i *k8sInstaller) managedValues() string {
         keyStoreSecret: %s
         provider: %s
 `, dp.kind, dp.name, q(i.pin), q(o.apiURL), q(o.joinURL), k8sQuotedList(o.endpoints), k8sTokenSecret, q(o.enrollURL),
-		k8sChainSecret, k8sRingSecret, k8sKeyStoreSecret, o.provider())
+		k8sChainSecret, i.ring(), k8sKeyStoreSecret, o.provider())
 	if o.provider() == "vault" {
 		fmt.Fprintf(&b, "        vaultTokenSecret: %s\n", k8sVaultTokenSecret)
 		if len(o.vaultCA) > 0 {
@@ -1566,7 +1621,7 @@ const k8sNetpolAccepted = "not enforced; accepted with " + k8sNetpolAccept
 // ringPending is the one preflight failure expected before helm: the
 // wrapped data ring is not there yet, as the install makes it after helm.
 func (i *k8sInstaller) ringPending(ch k8sCheck) bool {
-	return !i.ringExists && strings.Contains(ch.Detail, k8sRingSecret) && strings.Contains(ch.Detail, "not")
+	return !i.ringExists && strings.Contains(ch.Detail, i.ring()) && strings.Contains(ch.Detail, "not")
 }
 
 func (i *k8sInstaller) helmInstall(ctx context.Context) error {
@@ -1642,7 +1697,7 @@ func (i *k8sInstaller) ringWrap(ctx context.Context) error {
 		return err
 	}
 	if o.dryRun {
-		fmt.Fprintf(i.plan, "would create Secret %s/%s, key wrapped, from the pod's termination message (create only, never apply)\n", o.namespace, k8sRingSecret)
+		fmt.Fprintf(i.plan, "would create Secret %s/%s, key wrapped, from the pod's termination message (create only, never apply)\n", o.namespace, i.ring())
 		return nil
 	}
 	phase := ""
@@ -1668,7 +1723,7 @@ func (i *k8sInstaller) ringWrap(ctx context.Context) error {
 	}
 	// Create only, never apply: if a ring appeared meanwhile, the create
 	// fails and the cell keeps that ring.
-	if err := i.secret(ctx, o.namespace, k8sRingSecret, "wrapped", msg, true); err != nil {
+	if err := i.secret(ctx, o.namespace, i.ring(), "wrapped", msg, true); err != nil {
 		return err
 	}
 	i.ringExists = true
@@ -1842,4 +1897,13 @@ func k8sRefuseLabValues(v map[string]any) error {
 		return errors.New("your values set dataRing.provider pkcs11, which the operator does not support yet: use --key-store vault, openbao or awskms")
 	}
 	return nil
+}
+
+// ring is the Secret that holds, or will hold, the cell's wrapped data
+// ring (ringName, or k8sRingSecret before preflight has looked).
+func (i *k8sInstaller) ring() string {
+	if i.ringName != "" {
+		return i.ringName
+	}
+	return k8sRingSecret
 }

@@ -28,7 +28,7 @@ cluster:
       enrollURL: "https://enroll.aerol.example"
       dataPlaneCASecret: aerolvm-data-plane-ca-chain
       dataRing:
-        wrappedKeySecret: aerolvm-data-ring
+        wrappedKeySecret: aerolvm-data-ring-wrapped
         keyStoreSecret: aerolvm-key-store
         provider: vault
         vaultTokenSecret: aerolvm-vault-token

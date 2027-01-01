@@ -233,7 +233,7 @@ func TestK8sUninstallKeepsANamespaceWithOthers(t *testing.T) {
 	}
 	rec = f.record()
 	if !strings.Contains(rec, "-l aerolvm.io/cluster=aerolvm") || strings.Contains(rec, "-l app.kubernetes.io/managed-by=aerolvm-operator") ||
-		!strings.Contains(rec, "-n aerolvm-system delete secret aerolvm-data-plane-ca-chain aerolvm-data-ring aerolvm-edge-tls") || strings.Contains(rec, "shop-tls") {
+		!strings.Contains(rec, "-n aerolvm-system delete secret aerolvm-data-plane-ca-chain aerolvm-data-ring aerolvm-data-ring-wrapped aerolvm-edge-tls") || strings.Contains(rec, "shop-tls") {
 		t.Fatalf("calls:\n%s", rec)
 	}
 }

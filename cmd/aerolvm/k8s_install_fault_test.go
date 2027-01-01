@@ -77,7 +77,7 @@ var instVariants = []struct {
 	{"a linked cell, run again", func(f *instFake, o *k8sInstallOptions) {
 		f.set("get crd aerolclusters.aerolvm.io --ignore-not-found -o name", "customresourcedefinition.apiextensions.k8s.io/aerolclusters.aerolvm.io")
 		f.set(`-n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}`, "True")
-		f.set("-n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name", "secret/aerolvm-data-ring")
+		f.set("-n aerolvm-system get secret aerolvm-data-ring-wrapped --ignore-not-found -o name", "secret/aerolvm-data-ring-wrapped")
 		f.set("-n aerolvm-system get secret aerolvm-key-store --ignore-not-found -o jsonpath={.data.SB_SECRET_PROVIDER}", "dmF1bHQ=")
 		o.token = nil
 	}},

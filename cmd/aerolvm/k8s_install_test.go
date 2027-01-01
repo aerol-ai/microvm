@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -460,7 +461,7 @@ func TestK8sInstallRerunLinked(t *testing.T) {
 	f.set("get deployments -A -l app.kubernetes.io/name=cert-manager-approver-policy -o name", "deployment.apps/cert-manager-approver-policy")
 	f.set("get crd aerolclusters.aerolvm.io --ignore-not-found -o name", "customresourcedefinition.apiextensions.k8s.io/aerolclusters.aerolvm.io")
 	f.set(`-n aerolvm-system get aerolcluster aerolvm --ignore-not-found -o jsonpath={.status.conditions[?(@.type=="Enrolled")].status}`, "True")
-	f.set("-n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name", "secret/aerolvm-data-ring")
+	f.set("-n aerolvm-system get secret aerolvm-data-ring-wrapped --ignore-not-found -o name", "secret/aerolvm-data-ring-wrapped")
 	f.set("-n aerolvm-system get secret aerolvm-key-store --ignore-not-found -o jsonpath={.data.SB_SECRET_PROVIDER}", "dmF1bHQ=")
 	o := instOptions(f)
 	o.token = nil
@@ -486,12 +487,131 @@ func TestK8sInstallRerunLinked(t *testing.T) {
 
 	// The ring wrapped with Vault cannot move to AWS KMS.
 	f = instK3s(t)
-	f.set("-n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name", "secret/aerolvm-data-ring")
+	f.set("-n aerolvm-system get secret aerolvm-data-ring-wrapped --ignore-not-found -o name", "secret/aerolvm-data-ring-wrapped")
 	f.set("-n aerolvm-system get secret aerolvm-key-store --ignore-not-found -o jsonpath={.data.SB_SECRET_PROVIDER}", "dmF1bHQ=")
 	o = instOptions(f)
 	o.keyStore, o.kmsKey, o.awsRegion, o.kmsRole = "awskms", "k", "r", "role"
 	if _, _, err := instRun(t, f, o); err == nil || !strings.Contains(err.Error(), "wrapped with key store vault") {
 		t.Fatalf("err %v", err)
+	}
+}
+
+// The wrapped ring's Secret is never one the operator keeps for itself,
+// whatever the cluster's name (microvm#2781): the operator refuses a
+// dataRing that names <cluster>-gossip, -data-ring, -node-data-ring or
+// -node-key-store. The old name is looked at only where it is no such
+// Secret.
+func TestK8sRingNames(t *testing.T) {
+	for _, suffix := range []string{"-gossip", "-data-ring", "-node-data-ring", "-node-key-store"} {
+		if strings.HasSuffix(k8sRingSecret, suffix) {
+			t.Errorf("%s ends in the operator's %s", k8sRingSecret, suffix)
+		}
+	}
+	for _, tc := range []struct {
+		cluster string
+		want    []string
+	}{
+		{"aerolvm", []string{"aerolvm-data-ring-wrapped"}},
+		{"cell-a", []string{"aerolvm-data-ring-wrapped", "aerolvm-data-ring"}},
+		{"aerolvm-data", []string{"aerolvm-data-ring-wrapped", "aerolvm-data-ring"}},
+	} {
+		if got := k8sRingNames(tc.cluster); !slices.Equal(got, tc.want) {
+			t.Errorf("cluster %s: %v, want %v", tc.cluster, got, tc.want)
+		}
+	}
+}
+
+// A cell of another name that holds its ring under the old name keeps
+// it there: a second ring would not open what the first sealed. With the
+// chart's default name, aerolvm-data-ring is the operator's own Secret
+// and never read as the wrapped ring: the install makes the ring under
+// the new name.
+func TestK8sInstallLegacyRing(t *testing.T) {
+	instPinStubs(t)
+	const legacy = "-n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name"
+	f := instK3s(t)
+	f.set(legacy, "secret/aerolvm-data-ring")
+	f.set("-n aerolvm-system get secret aerolvm-key-store --ignore-not-found -o jsonpath={.data.SB_SECRET_PROVIDER}", "dmF1bHQ=")
+	o := instOptions(f)
+	o.values = instValues(t, f, "cluster:\n  name: cell-a\n")
+	if _, notes, err := instRun(t, f, o); err != nil {
+		t.Fatalf("%v\n%s", err, notes)
+	}
+	rec := f.record()
+	if _, ok := f.secrets[k8sRingSecret]; ok || strings.Contains(rec, "aerolvm-ring-wrap") {
+		t.Error("a second ring was made")
+	}
+	if _, ok := f.secrets[k8sLegacyRingSecret]; ok {
+		t.Error("the old ring was written over")
+	}
+	for _, w := range []string{"get secret aerolvm-data-ring-wrapped --ignore-not-found -o name\n", "wrappedKeySecret: aerolvm-data-ring\n"} {
+		if !strings.Contains(rec, w) {
+			t.Errorf("the calls lack %q", w)
+		}
+	}
+
+	f = instK3s(t)
+	f.set(legacy, "secret/aerolvm-data-ring")
+	if _, notes, err := instRun(t, f, instOptions(f)); err != nil {
+		t.Fatalf("%v\n%s", err, notes)
+	}
+	rec = f.record()
+	if string(f.secrets[k8sRingSecret]) != instRingPlanted {
+		t.Errorf("the new ring's Secret got %q", f.secrets[k8sRingSecret])
+	}
+	if strings.Contains(rec, legacy) || !strings.Contains(rec, "wrappedKeySecret: aerolvm-data-ring-wrapped\n") {
+		t.Error("the operator's own Secret was taken for the wrapped ring")
+	}
+}
+
+// A cell of another name with a ring under both names stays on the one
+// its live AerolCluster names; with no AerolCluster naming one, the
+// install refuses, and never picks for it (microvm#2781 review).
+func TestK8sInstallBothRings(t *testing.T) {
+	instPinStubs(t)
+	const named = `-n aerolvm-system get aerolcluster cell-a --ignore-not-found -o jsonpath={.spec.orchestrator.remote.dataRing.wrappedKeySecret.name}`
+	both := func(t *testing.T, crd bool, answer ...string) (*instFake, *k8sInstallOptions) {
+		f := instK3s(t)
+		f.set("-n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name", "secret/aerolvm-data-ring")
+		f.set("-n aerolvm-system get secret aerolvm-data-ring-wrapped --ignore-not-found -o name", "secret/aerolvm-data-ring-wrapped")
+		f.set("-n aerolvm-system get secret aerolvm-key-store --ignore-not-found -o jsonpath={.data.SB_SECRET_PROVIDER}", "dmF1bHQ=")
+		if crd {
+			f.set("get crd aerolclusters.aerolvm.io --ignore-not-found -o name", "customresourcedefinition.apiextensions.k8s.io/aerolclusters.aerolvm.io")
+		}
+		if len(answer) > 0 {
+			f.set(named, answer...)
+		}
+		o := instOptions(f)
+		o.values = instValues(t, f, "cluster:\n  name: cell-a\n")
+		return f, o
+	}
+	for _, name := range []string{"aerolvm-data-ring", "aerolvm-data-ring-wrapped"} {
+		f, o := both(t, true, name)
+		if _, notes, err := instRun(t, f, o); err != nil {
+			t.Fatalf("the AerolCluster names %s: %v\n%s", name, err, notes)
+		}
+		rec := f.record()
+		if !strings.Contains(rec, "wrappedKeySecret: "+name+"\n") || strings.Contains(rec, "aerolvm-ring-wrap") || len(f.secrets[name]) > 0 {
+			t.Errorf("the AerolCluster names %s: the cell did not stay on it", name)
+		}
+	}
+	for what, tc := range map[string]struct {
+		crd    bool
+		answer []string
+		want   string
+	}{
+		"no AerolCluster CRD":            {false, nil, "names neither"},
+		"an AerolCluster naming neither": {true, []string{""}, "names neither"},
+		"an AerolCluster naming another": {true, []string{"elsewhere"}, "names neither"},
+		"the read fails":                 {true, []string{"!forbidden"}, "reading which data ring the cell uses"},
+	} {
+		f, o := both(t, tc.crd, tc.answer...)
+		if _, _, err := instRun(t, f, o); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", what, err, tc.want)
+		}
+		if strings.Contains(f.record(), "upgrade --install aerolvm") {
+			t.Errorf("%s: the install went on", what)
+		}
 	}
 }
 
@@ -751,7 +871,7 @@ func TestK8sInstallFailures(t *testing.T) {
 			f.set("get crd aerolclusters.aerolvm.io --ignore-not-found -o name", "!forbidden")
 		}, "whether the cell has linked"},
 		{"ring read", func(f *instFake, o *k8sInstallOptions) {
-			f.set("-n aerolvm-system get secret aerolvm-data-ring --ignore-not-found -o name", "!forbidden")
+			f.set("-n aerolvm-system get secret aerolvm-data-ring-wrapped --ignore-not-found -o name", "!forbidden")
 		}, "checking for the cell's data ring"},
 		{"old cert-manager", func(f *instFake, o *k8sInstallOptions) {
 			f.set("get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json", `{"items":[{"metadata":{"namespace":"cm","labels":{"app.kubernetes.io/version":"v1.12.0"}}}]}`)
@@ -785,7 +905,7 @@ func TestK8sInstallFailures(t *testing.T) {
 			f.set("-n aerolvm-system get pod aerolvm-ring-wrap -o jsonpath={.status.containerStatuses[0].state.terminated.message}", "")
 		}, "handed back nothing"},
 		{"ring appeared", func(f *instFake, o *k8sInstallOptions) {
-			f.set("create -f -", `!Error from server (AlreadyExists): secrets "aerolvm-data-ring" already exists`)
+			f.set("create -f -", `!Error from server (AlreadyExists): secrets "aerolvm-data-ring-wrapped" already exists`)
 		}, "AlreadyExists"},
 		{"helm values", func(f *instFake, o *k8sInstallOptions) { f.helmOut["get values"] = "{" }, "the release's image"},
 		{"edge not ready", func(f *instFake, o *k8sInstallOptions) {
@@ -833,11 +953,11 @@ func TestK8sInstallPreflightGate(t *testing.T) {
 		t.Error("helm ran after a failed preflight")
 	}
 	i := &k8sInstaller{}
-	if !i.ringPending(k8sCheck{Result: k8sFail, Detail: "secret aerolvm-data-ring not found"}) {
+	if !i.ringPending(k8sCheck{Result: k8sFail, Detail: "secret aerolvm-data-ring-wrapped not found"}) {
 		t.Error("the ring's row before helm stops the install")
 	}
 	i.ringExists = true
-	if i.ringPending(k8sCheck{Result: k8sFail, Detail: "secret aerolvm-data-ring not found"}) {
+	if i.ringPending(k8sCheck{Result: k8sFail, Detail: "secret aerolvm-data-ring-wrapped not found"}) {
 		t.Error("a ring that is there and fails passes")
 	}
 }

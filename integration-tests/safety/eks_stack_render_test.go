@@ -61,14 +61,14 @@ case " $* " in
   *" -f - "*) printf '%s\n' "$body" | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"; echo "---- end" >>"$STUB_LOG" ;;
 esac
 case " $* " in
-  *" create -f - "*) [ -z "${STUB_RING_CREATE_FAIL:-}" ] || [[ "$body" != *"name: aerolvm-data-ring"* ]] || { echo 'Error from server (AlreadyExists): secrets "aerolvm-data-ring" already exists' >&2; exit 1; } ;;
+  *" create -f - "*) [ -z "${STUB_RING_CREATE_FAIL:-}" ] || [[ "$body" != *"name: aerolvm-data-ring-wrapped"* ]] || { echo 'Error from server (AlreadyExists): secrets "aerolvm-data-ring-wrapped" already exists' >&2; exit 1; } ;;
   *" create secret generic "*) printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\n' "$name" ;;
   # The worker namespace, as helm makes it.
   *" get namespace aerolvm-workers "*) [ ! -f "$WORK/helm-installed" ] || printf 'aerolvm-workers\taerolvm\taerolvm-system' ;;
   *" -n aerolvm-workers get pods "*) echo '{"items":[]}' ;;
   *" get secret aerolvm-root-ca "*) base64 <"$STUB_ROOT_CA" | tr -d '\n' ;;
   *" get secret aerolvm-data-plane-ca "*) base64 <"$STUB_DATA_PLANE_CA" | tr -d '\n' ;;
-  *" get secret aerolvm-data-ring "*) [ -z "${STUB_RING_GET_FAIL:-}" ] || exit 1; [ -z "${STUB_RING_EXISTS:-}" ] || echo secret/aerolvm-data-ring ;;
+  *" get secret aerolvm-data-ring-wrapped "*) [ -z "${STUB_RING_GET_FAIL:-}" ] || exit 1; [ -z "${STUB_RING_EXISTS:-}" ] || echo secret/aerolvm-data-ring-wrapped ;;
   *" get crd aerolclusters.aerolvm.io "*) [ -z "${STUB_CRD_GET_FAIL:-}" ] || exit 1; [ -n "${STUB_NO_CRD:-}" ] || echo customresourcedefinition.apiextensions.k8s.io/aerolclusters.aerolvm.io ;;
   *" get aerolcluster aerolvm "*"{.reason}"*) printf '%s' "${STUB_ENROLLED_AT:-}" ;;
   *" get aerolcluster aerolvm "*) [ -z "${STUB_ENROLL_GET_FAIL:-}" ] || exit 1; printf '%s' "${STUB_ENROLLED:-}" ;;

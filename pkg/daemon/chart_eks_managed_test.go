@@ -50,7 +50,7 @@ func TestChartEKSStackManagedValues(t *testing.T) {
 	}
 	for path, want := range map[string]string{
 		"enrollmentTokenSecret.name": "aerolvm-enrollment-token", "dataPlaneCASecret.name": "aerolvm-data-plane-ca-chain",
-		"dataRing.wrappedKeySecret.name": "aerolvm-data-ring", "dataRing.keyStoreSecret.name": "aerolvm-key-store",
+		"dataRing.wrappedKeySecret.name": "aerolvm-data-ring-wrapped", "dataRing.keyStoreSecret.name": "aerolvm-key-store",
 		"dataRing.provider": "awskms", "subCAIssuerRef.kind": "ClusterIssuer", "subCAIssuerRef.name": "aerolvm-root",
 	} {
 		keys := strings.Split(path, ".")
