@@ -122,6 +122,9 @@ and the operator publishes the cell's CA in the sandbox namespace. */}}
 {{- with .Values.networkPolicy.extraEgressCIDRs }}
 {{- fail (printf "networkPolicy.extraEgressCIDRs cannot be set %s: sandbox pods reach only the egress gateway, which applies each sandbox's own rules. Open a range to a sandbox with its network_allow_out (or an egress profile); the worker pod has no egress NetworkPolicy in pod mode." $in) }}
 {{- end }}
+{{- with .Values.networkPolicy.extraEgressPeers }}
+{{- fail (printf "networkPolicy.extraEgressPeers cannot be set %s: the worker pod has no egress NetworkPolicy in pod mode, so there is nothing to open; sandbox pods reach only the egress gateway." $in) }}
+{{- end }}
 {{- if eq (toString .Values.worker.externalStorage.enabled) "true" }}
 {{- fail (printf "worker.externalStorage.enabled cannot run %s: each mount needs rights on the worker's machine, and sandboxd answers every create with mounts 501 in pod mode. Leave it empty or false." $in) }}
 {{- end }}

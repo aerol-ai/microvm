@@ -55,7 +55,8 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
-        "extraEgressCIDRs": { "type": "array", "items": { "type": "string" } }
+        "extraEgressCIDRs": { "type": "array", "items": { "type": "string" } },
+        "extraEgressPeers": { "type": "array", "items": { "type": "object" } }
       }
     },
     "monitoring": {
