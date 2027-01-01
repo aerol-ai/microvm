@@ -72,8 +72,9 @@ func TestClusterFaultLeaderChangeDuringConcurrentReserves(t *testing.T) {
 					// server. On a busy runner it can take longer: CI saw the
 					// timeout with leadership then moving to the target
 					// anyway, and once with the old leader still leading.
-					// Both are safe to retry (transferWithRetry).
-					err := transferWithRetry(faultTransferAttempts, func() error {
+					// Both are safe to retry, and a timed-out try that raft
+					// still runs is waited out (transferWithRetry).
+					err := transferWithRetry(faultTransferAttempts, transferInFlightWait, func() error {
 						return old.cluster().raft.raft.LeadershipTransferToServer(raftServerID(s), raftServerAddress(s)).Error()
 					}, func() bool { return fc.leader() != old }, t.Logf)
 					if err != nil {
