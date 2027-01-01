@@ -2635,6 +2635,21 @@ type Config struct {
 	// "off" turns it off on a server. 7002 keeps requiring a client cert.
 	// SB_CLUSTER_JOIN_LISTEN_ADDR.
 	ClusterJoinListenAddr string
+	// ClusterJoinTrustedProxies are the ranges of the TLS-passthrough
+	// proxies in front of the join listener (#2785), such as a managed
+	// cell's link routers. A connection from them must start with a PROXY
+	// protocol v2 header, whose source the listener's rate limit and audit
+	// then key on; any other peer that sends one is refused. Empty (the
+	// default): no header is read, and the TCP peer is the source, as
+	// before. SB_CLUSTER_JOIN_TRUSTED_PROXIES; 0.0.0.0/0 and ::/0 are
+	// refused.
+	ClusterJoinTrustedProxies []netip.Prefix
+	// ClusterJoinProxyHeader is whether a trusted proxy must send the
+	// header (JoinProxyHeaderRequired, the default) or may
+	// (JoinProxyHeaderOptional: without it, its own address is the
+	// source), for a rollout with no moment when joins are refused.
+	// SB_CLUSTER_JOIN_PROXY_HEADER.
+	ClusterJoinProxyHeader string
 	// ClusterCADir is the CA store on server nodes: ca.crt and ca.key, the
 	// signer for joins and cert renewal (D5). Never SB_CLUSTER_TLS_DIR,
 	// which enterprise mode keeps free of ca.key. A server without ca.key
@@ -4146,6 +4161,16 @@ func load(keyTool bool) (Config, error) {
 		return Config{}, fmt.Errorf("SB_NODE_ROLE=%q requires SB_ENABLE_CLUSTER=true (single-node mode is implicitly %q)", cfg.NodeRole, NodeRoleMixed)
 	}
 	cfg.ClusterJoinListenAddr = resolveJoinListenAddr(cfg.ClusterJoinListenAddr, cfg.EnableCluster && cfg.IsServer())
+	if proxies, perr := parseJoinTrustedProxies(os.Getenv("SB_CLUSTER_JOIN_TRUSTED_PROXIES")); perr != nil {
+		return Config{}, perr
+	} else if cfg.ClusterJoinListenAddr != "" {
+		// Only a node with a join listener reads them; elsewhere they
+		// would be a setting that does nothing.
+		cfg.ClusterJoinTrustedProxies = proxies
+	}
+	if cfg.ClusterJoinProxyHeader, err = parseJoinProxyHeader(os.Getenv("SB_CLUSTER_JOIN_PROXY_HEADER")); err != nil {
+		return Config{}, err
+	}
 
 	// Cluster-mode invariants. Single-node mode (EnableCluster=false) skips
 	// all of this — defaults are non-load-bearing in that case.

@@ -103,6 +103,98 @@ A worker or ingress node cannot make a server token. It cannot get the key that 
 
 Every join, and every refused join, is written to the **audit log**: the cluster's record of who did what.
 
+### Joins through a proxy
+
+The servers' join port (7003) limits how often one address may call it, and the audit log names the address of each call. Behind a proxy that passes TLS through, such as the link routers of a managed cell, every call comes from the proxy's address. Then one busy caller uses up the limit for everyone, and the audit log names only the proxy.
+
+So name the proxies' ranges in `SB_CLUSTER_JOIN_TRUSTED_PROXIES` on the servers (CIDRs or single addresses, separated by commas). Each connection from those ranges then starts with a [PROXY protocol](https://www.haproxy.org/download/2.9/doc/proxy-protocol.txt) version 2 header that names the caller. The join port then limits and audits the caller's own address, and the audit log names the proxy beside it.
+
+- A connection from those ranges without the header is refused. The proxies always send it, so a connection without it is a way around them.
+- A connection from anywhere else is served as before, by its own address. If it sends a header, it is refused: only a trusted proxy may say whose call it carries.
+- A version 1 header, or one that names no caller, is refused.
+- **The ranges must hold the proxies and nothing else.** Never name pod, node or client ranges: the join port believes a trusted peer's header entirely, so anything in those ranges could name any caller it likes. IPv4 ranges wider than `/16` and IPv6 ranges wider than `/48` are refused. With no ranges (the default), the join port reads no header.
+- Join audit records and the join port's log lines carry a `proxy` field beside `source`. It is empty for a call that came straight to the port. If you parse them strictly, allow for it.
+
+A server reads these settings only when it starts. Where you set them, and how they reach each server, depends on how you run the servers.
+
+| You run the servers | Set | A change reaches a server when |
+|---|---|---|
+| On machines (systemd) | `SB_CLUSTER_JOIN_TRUSTED_PROXIES` and `SB_CLUSTER_JOIN_PROXY_HEADER` in `/etc/sandboxd/sandboxd.env` on each server | you restart `sandboxd` there |
+| On Kubernetes, a control-only cell | `cluster.join.trustedProxies` and `cluster.join.proxyHeader` in the Helm chart (at most 16 ranges) | the operator restarts it for you |
+| On Kubernetes, a cell with its own servers, gateways and workers | the same two Helm values | its pod is made again |
+
+#### Turn it on with no refused join
+
+Take three steps. Finish each step on every server before the next one:
+
+1. Set the ranges, with `SB_CLUSTER_JOIN_PROXY_HEADER=optional` (chart: `cluster.join.proxyHeader: optional`). A connection from the proxies without the header is then served by the proxy's own address, as before.
+2. Make the proxies send the header.
+3. Set the mode back to `required`, the default.
+
+Steps 1 and 3 restart every server once.
+
+#### Turn it off, or trust fewer ranges
+
+Go the same way back:
+
+1. Set the mode to `optional`, with the ranges the servers trust now.
+2. Make the proxies stop sending the header.
+3. Remove the ranges, or narrow them.
+
+A `required` server refuses a trusted proxy's call without the header. So the proxies must keep sending it until every server is `optional`.
+
+#### On machines
+
+Restart the servers one at a time, and the leader last. `aerolvm get nodes` shows which server leads (`Leader`). After each restart, wait until that server shows `Ready` again before you go on:
+
+```bash title="On each server, one at a time, the leader last"
+sudo systemctl restart sandboxd
+```
+
+#### On Kubernetes, a control-only cell
+
+The chart puts the settings in the `AerolCluster`, as `orchestrator.controlOnly.join`, and the operator gives them to the servers. For each change, the operator restarts the servers one at a time, the leader last. It never restarts them while an upgrade runs.
+
+A change is on every server when:
+
+- the `AerolCluster`'s `CellLimitsInSync` condition is `True`, and its `observedGeneration` equals the `AerolCluster`'s `metadata.generation`;
+- and `status.joinProxy` shows the ranges and the mode you set.
+
+`status.joinProxy` is set only while every server is up and says it runs those settings. Its absence means "not ready".
+
+```bash title="Wait until every server runs the join settings"
+kubectl -n <namespace> wait aerolcluster/<cluster> --for=condition=CellLimitsInSync --timeout=30m
+kubectl -n <namespace> get aerolcluster/<cluster> -o jsonpath='{.metadata.generation} {.status.conditions[?(@.type=="CellLimitsInSync")].observedGeneration} {.status.joinProxy}{"\n"}'
+```
+
+The two numbers must match. While a restart waits (an upgrade is running, or a server is held for maintenance), the condition is `False` with the reason `Waiting` and says why.
+
+The operator also tells the link routers when to send the header. It does this with the label `aerolvm.io/join-proxy-header` on the cell's link Service (`<cluster>-link`):
+
+- The label goes on, `optional` or `required`, once every server takes the header.
+- It stays on while the mode changes between `optional` and `required`.
+- A server goes to `required` only once the label has been on for 3 minutes, so the routers send the header first. If you set the ranges with `required` straight away, the operator takes the servers through `optional` first, on its own.
+- For the way back, servers that run `required` go to `optional` first. Then the operator takes the label off, and only 3 minutes later do the servers trust fewer ranges, so the routers stop sending the header first.
+- While any server runs `required`, the label stays on, even if a server says it takes no header (its release is older, or its join port did not start). The `JoinProxyHeaderTaken` condition names that server, with a Warning event. Joins that reach it fail until you fix it.
+- When you add a range under `optional`, the label comes off until every server trusts it, so no router sends a header a server would refuse. Under `required` it stays on: a router in the new range carries no join until `status.joinProxy` lists the range.
+- Anyone who can edit Services in the cell's namespace can add or remove the label. That can stop joins through the routers, but never let a caller in: the servers check every header against their own ranges. The operator puts the label right in its next pass.
+
+The steps on the way (`optional` before `required`, the wider ranges before the fewer) are in `status.joinProxyTarget`. A server made again for any reason, an eviction or a drain too, gets them, never a step early. A new server waits a few seconds for the operator to set the target, and so does any server made while it is missing (a status that was wiped). The label says `required` as soon as the target does, before any server runs it. Until the servers run what you set, `CellLimitsInSync` is `False` with the reason `Waiting`, and says which step it waits for.
+
+If a cell's name and namespace are so long that a server's gossip record cannot keep its token, the `JoinProxyHeaderTaken` condition says `NamesTooLong`, and the label never comes on. Use a shorter name.
+
+Before you roll back to a release older than this one, the servers or the operator (a `helm rollback` too), take the settings off first (the way back above). Then wait until no server runs join settings: `status.joinProxy` and `status.joinProxyTarget` are empty and `CellLimitsInSync` is `True`. An older sandboxd reads no header at all. An older operator does not keep the label or the steps: it takes the label off, and a server it makes runs no join settings, so under `required` the routers' joins are refused.
+
+#### On Kubernetes, a cell with its own servers
+
+The chart puts the settings in the server pod template. A server takes them only when its pod is made again. Make each server's pod again, one at a time, and the leader last:
+
+```bash title="For each server pod, one at a time, the leader last"
+kubectl -n <namespace> delete pod <cluster>-server-<n>
+```
+
+The operator makes the pod again from its disk, with the new settings. Wait until `aerolvm get nodes` shows that server `Ready` again before the next one. `status.joinProxy` on the `AerolCluster` shows the settings once every server runs them. An empty `status.joinProxy` means "not ready yet", never "off".
+
 ## The enrollment credential
 
 In a [remote install](/kubernetes/values/), you run the gateways and workers in your own Kubernetes cluster, and the orchestrator runs somewhere else. Your cluster's operator calls the orchestrator with an **enrollment credential**. It is kept in your cluster as a Secret, so it can do very little.

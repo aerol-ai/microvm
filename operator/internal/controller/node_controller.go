@@ -418,6 +418,15 @@ func (r *NodeReconciler) createPod(ctx context.Context, c *v1.AerolCluster, n *v
 		}
 		joinCA = ca
 	}
+	if n.Spec.Role == v1.RoleServer && !maint && joinTargetPending(c) {
+		// A server takes the join settings the cluster pass says it is to
+		// run now (status.joinProxyTarget), never the spec's: without a
+		// target it would take no PROXY header. The pass sets it first
+		// (seedJoinTarget), so this waits seconds. A maintenance pod runs
+		// no sandboxd and serves no join.
+		r.setState(n, v1.StatePending, "waiting for the AerolCluster's join target (status.joinProxyTarget), which its next pass sets: a server made without it would take no join PROXY header")
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
 	t, err := r.template(ctx, r.cellNamespace(n.Namespace), n.Spec.Role)
 	if err != nil {
 		r.setState(n, v1.StateFailed, err.Error())

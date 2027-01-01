@@ -558,6 +558,7 @@ func New(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitter, op
 		Denied:         fsm.isNodeDenied,
 		DenyHits:       c.denyHits,
 		LinkMembers:    linkMembers,
+		JoinProxy:      joinProxyToken(cfg),
 	}, admitter, logger)
 	if err != nil {
 		if c.internalServer != nil {
@@ -698,12 +699,19 @@ func (c *Cluster) startJoinService() {
 	// Held or not, every server says so (#2473): the alert counts holders.
 	c.publishCAKeyHeld()
 	if c.tls == nil {
+		// No listener: the record must not say it takes a header.
+		c.publishJoinProxy("")
 		return
 	}
 	if addr := c.cfg.ClusterJoinListenAddr; addr != "" {
-		js, err := startJoinServerMode(addr, c.tls, c, c.recordJoinAudit, c.logger, c.cfg.ClusterExternalCA)
+		js, err := startJoinServerWith(addr, c.tls, c, c.recordJoinAudit, c.logger,
+			joinServerOptions{externalCA: c.cfg.ClusterExternalCA, trustedProxies: c.cfg.ClusterJoinTrustedProxies,
+				proxyHeaderOptional: c.cfg.ClusterJoinProxyHeader == config.JoinProxyHeaderOptional})
 		if err != nil {
 			c.logger.Error("cluster: join listener did not start; one-line joins land on other servers only", "addr", addr, "err", err)
+			// The record said so from the start (joinProxyToken); a
+			// server whose listener did not start takes no header.
+			c.publishJoinProxy("")
 		} else {
 			c.joinServer = js
 			if tcp, ok := js.listener.Addr().(*net.TCPAddr); ok {

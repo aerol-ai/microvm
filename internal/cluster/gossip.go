@@ -67,6 +67,15 @@ type gossipDelegate struct {
 	// caKeyHeld is gossiped as "ck" on a server that signs with the
 	// cluster's own CA (setCAKeyHeld); nil everywhere else.
 	caKeyHeld *bool
+	// joinProxy is gossiped as "jp" on a server whose join listener runs
+	// behind trusted proxies (setJoinProxy); "" everywhere else.
+	joinProxy string
+	// refreshMu lets one refreshMeta run at a time. It reads the fields,
+	// builds the record and stores it: two at once could store the one
+	// that read the older fields last, and the newer field ("ck", "jp",
+	// "rs", "cl") would stay out of the record, since nothing rebuilds it
+	// on a timer (#2801).
+	refreshMu sync.Mutex
 	// logger, when set, warns when the record outgrows memberlist's limit;
 	// warnedCut is the dropped-field list it last warned about.
 	logger    *slog.Logger
@@ -102,20 +111,28 @@ func (d *gossipDelegate) setPATScope(scope string) {
 
 // refreshMeta rebuilds the encoded metadata blob. memberlist's NodeMeta()
 // must return a stable byte slice, so we double-buffer.
+// refreshMetaBuilt, when set (tests only), runs in refreshMeta between
+// building the record and storing it, so a test can hold one rebuild
+// there while another runs (TestRefreshMetaStoresTheNewest).
+var refreshMetaBuilt atomic.Pointer[func(*gossipDelegate)]
+
 func (d *gossipDelegate) refreshMeta() {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
 	d.mu.RLock()
 	patScope := d.patScope
 	restarting := d.restarting
 	cellLinked := d.cellLinked
 	linkServer := d.linkServer
 	caKeyHeld := d.caKeyHeld
+	joinProxy := d.joinProxy
 	d.mu.RUnlock()
 	meta := nodeMeta{
 		NodeID: d.nodeID, NodeName: d.nodeName, APIURL: d.apiURL, DataPlaneHost: d.dataPlaneHost,
 		RaftAddr: d.raftAddr, InternalURL: d.internalURL, Role: d.role, PublicHost: d.publicHost,
 		FSMOpsVersion: fsmOpsVersion, PATScope: patScope, BuildVersion: d.buildVersion, Arch: d.arch,
 		Restarting: restarting, CellLinked: cellLinked,
-		LinkServer: linkServer, CAKeyHeld: caKeyHeld,
+		LinkServer: linkServer, CAKeyHeld: caKeyHeld, JoinProxy: joinProxy,
 	}
 	enc := gossipwire.Encode(meta)
 	var dropped []string
@@ -127,6 +144,9 @@ func (d *gossipDelegate) refreshMeta() {
 	// it is no warning, and setting it at start does not warn twice about
 	// a cut that was already logged.
 	cut := strings.Join(slices.DeleteFunc(slices.Clone(dropped), func(k string) bool { return k == "ck" }), ",")
+	if hook := refreshMetaBuilt.Load(); hook != nil {
+		(*hook)(d)
+	}
 	d.mu.Lock()
 	d.selfMeta = meta
 	d.encoded = enc
@@ -195,6 +215,10 @@ type gossipNode struct {
 	// rejoinInFlight keeps a slow rejoin (serial dials, TCP timeouts to a
 	// vanished host) off the refresh loop and stops attempts from stacking.
 	rejoinInFlight atomic.Bool
+	// updateMu lets one memberlist UpdateNode run at a time (updateNode):
+	// memberlist does not guard two at once, and "ck", "jp", "rs" and "cl"
+	// each send one from a goroutine of their own (#2801).
+	updateMu sync.Mutex
 	// linkMembers is gossipSetupConfig.LinkMembers.
 	linkMembers func() []Member
 	// refreshDone closes once the refresh loop has returned. Cancelling
@@ -658,6 +682,10 @@ type gossipSetupConfig struct {
 	// refresh merges them into the index, and a gossip member with the
 	// same id wins.
 	LinkMembers func() []Member
+	// JoinProxy is the "jp" a server starts with (join_proxy_gossip.go):
+	// in the first record peers read, so a server just restarted never
+	// reads as one that takes no PROXY header.
+	JoinProxy string
 }
 
 // testTuneMemberlist is set only by this package's TestMain, to shorten
@@ -691,6 +719,7 @@ func setupGossip(cfg gossipSetupConfig, admitter *capacity.Admitter, logger *slo
 	// Set before setPATScope, whose rebuild warns if the record is cut.
 	delegate.logger = logger
 	delegate.linkServer = cfg.LinkMembers != nil
+	delegate.joinProxy = cfg.JoinProxy
 	delegate.setPATScope(cfg.PATScope)
 	memberIndex := newGossipMemberIndex()
 	memberIndex.selfPATScope = GossipPATScope(cfg.PATScope)
@@ -1121,6 +1150,7 @@ func memberFromMemberlistNode(n *memberlist.Node) Member {
 			m.CellLinked = meta.CellLinked
 			m.LinkServer = meta.LinkServer
 			m.CAKeyHeld = meta.CAKeyHeld
+			m.JoinProxy = meta.JoinProxy
 			// m.Capacity stays zero here — capacity no longer travels in
 			// nodeMeta (see the type comment). Cluster.Members and
 			// SelectPlacement overlay fresh capacity leases later.
@@ -1162,6 +1192,7 @@ func (g *gossipNode) selfMember() Member {
 		CellLinked:    meta.CellLinked,
 		LinkServer:    meta.LinkServer,
 		CAKeyHeld:     meta.CAKeyHeld,
+		JoinProxy:     meta.JoinProxy,
 		Alive:         true,
 		Capacity:      snap,
 	}
@@ -1227,9 +1258,19 @@ func (g *gossipNode) announceRestart(timeout time.Duration) error {
 		return nil
 	}
 	g.delegate.refreshMeta()
-	if g.ml == nil {
+	return g.updateNode(timeout)
+}
+
+// updateNode sends this node's record to its peers, waiting at most
+// timeout, one send at a time: two UpdateNode calls at once race inside
+// memberlist. A send that waits for another still reads the record when
+// it runs, so it carries the newest one.
+func (g *gossipNode) updateNode(timeout time.Duration) error {
+	if g == nil || g.ml == nil {
 		return nil
 	}
+	g.updateMu.Lock()
+	defer g.updateMu.Unlock()
 	return g.ml.UpdateNode(timeout)
 }
 
@@ -1253,10 +1294,7 @@ func (g *gossipNode) setCellLinked(linked bool) error {
 		return nil
 	}
 	g.delegate.refreshMeta()
-	if g.ml == nil {
-		return nil
-	}
-	return g.ml.UpdateNode(cellLinkedAnnounceTimeout)
+	return g.updateNode(cellLinkedAnnounceTimeout)
 }
 
 // linkedPeers counts the live members other than self that gossip "cl":

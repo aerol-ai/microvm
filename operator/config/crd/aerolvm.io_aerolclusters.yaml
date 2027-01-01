@@ -544,6 +544,56 @@ spec:
                         required:
                         - cellID
                         type: object
+                      join:
+                        description: |-
+                          Join is how the servers' join listener (7003) takes a caller's
+                          address from the TLS-passthrough proxies in front of it, Aerol's
+                          link routers (microvm #2785). Unset: no PROXY header is read, as
+                          before.
+
+                          A server reads it only when it starts, so a change restarts the
+                          servers one at a time, the leader last, never during a rollout.
+                          CellLimitsInSync and status.joinProxy say when every server runs
+                          it. The operator labels the link Service (aerolvm.io/join-proxy-
+                          header) once every server takes the header, so the routers send it
+                          only then. A server goes to required only once the label has been
+                          on for 3 minutes (from no header, through optional on its own). To
+                          narrow the ranges, required servers go to optional first, the label
+                          comes off, and the servers trust fewer ranges 3 minutes later. The
+                          step the servers run is status.joinProxyTarget.
+                        properties:
+                          proxyHeader:
+                            description: |-
+                              ProxyHeader is required (the default: a trusted proxy's connection
+                              without the header is refused) or optional (it is then its own
+                              address), for a rollout with no moment when joins are refused: set
+                              the ranges with optional, turn the proxies' header on, then set
+                              required. Each step restarts the servers once.
+                            enum:
+                            - required
+                            - optional
+                            type: string
+                          trustedProxies:
+                            description: |-
+                              TrustedProxies are the proxies' own ranges, CIDRs or single
+                              addresses. A connection from them starts with a PROXY protocol v2
+                              header, and the join rate limit and audit key on the caller it
+                              names; a header from any other peer is refused. Never name pod,
+                              node or client ranges: a trusted peer's header is believed entirely.
+                              IPv4 wider than /16 and IPv6 wider than /48 are refused, and so is
+                              an IPv4-mapped IPv6 range (write it as IPv4). Empty: no header is
+                              read.
+                            items:
+                              maxLength: 43
+                              pattern: ^(([0-9]{1,3}\.){3}[0-9]{1,3}(/(1[6-9]|2[0-9]|3[0-2]))?|[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(/(4[89]|[5-9][0-9]|1[01][0-9]|12[0-8]))?)$
+                              type: string
+                            maxItems: 16
+                            type: array
+                            x-kubernetes-validations:
+                            - message: 'orchestrator.controlOnly.join.trustedProxies
+                                holds an IPv4-mapped range: write it as IPv4'
+                              rule: self.all(p, !p.matches('(?i)^[0:]*:ffff:'))
+                        type: object
                       keyStore:
                         description: |-
                           KeyStore wraps the control ring the servers hold with a key store
@@ -1922,6 +1972,71 @@ spec:
                   restarted one at a time, would hold different key rings. A server
                   pod is made with the ring recorded here.
                 type: boolean
+              joinProxy:
+                description: |-
+                  JoinProxy is the join settings every live server runs behind
+                  trusted proxies (orchestrator.controlOnly.join, #2785), read from the
+                  servers' pods and confirmed by each running server (its gossiped
+                  join listener). Set only while every live server serves, runs the
+                  same ranges and mode, and says its listener takes the PROXY header;
+                  empty otherwise, and on a cell with no trusted range. An older CRD
+                  drops it: absent means not ready.
+                properties:
+                  observedGeneration:
+                    description: ObservedGeneration is the cell's generation when
+                      this was read.
+                    format: int64
+                    type: integer
+                  proxyHeader:
+                    description: ProxyHeader is required or optional.
+                    type: string
+                  trustedProxies:
+                    description: TrustedProxies are the ranges, as the servers' pods
+                      list them.
+                    items:
+                      type: string
+                    type: array
+                required:
+                - observedGeneration
+                - proxyHeader
+                - trustedProxies
+                type: object
+              joinProxyHeaderOffAt:
+                description: |-
+                  JoinProxyHeaderOffAt is when the operator took the join proxy label
+                  off the link Service while servers still trusted the proxies: the
+                  routers stop sending the PROXY header, and joinProxyTarget narrows
+                  the servers' trust only a grace after it. Cleared once no server
+                  trusts more than the spec asks.
+                format: date-time
+                type: string
+              joinProxyHeaderOnAt:
+                description: |-
+                  JoinProxyHeaderOnAt is when the operator put the join proxy label on
+                  the link Service (or first found it on). joinProxyTarget says
+                  required only a grace after it: the routers must send the header
+                  before a server needs it. Cleared when the label comes off.
+                format: date-time
+                type: string
+              joinProxyTarget:
+                description: |-
+                  JoinProxyTarget is the join settings the operator gives the servers
+                  now: orchestrator.controlOnly.join, or a step on the way to it. A
+                  pod made again for any reason (the roll, an eviction, a drain, a
+                  person) and the roll's want both come from it, so no server runs a
+                  step early: required only once the link routers have sent the
+                  header for a grace, and fewer ranges only once they have stopped.
+                  CellLimitsInSync says Waiting, with why, while it is not the spec's.
+                properties:
+                  proxyHeader:
+                    description: ProxyHeader is required or optional.
+                    type: string
+                  trustedProxies:
+                    description: TrustedProxies are the ranges.
+                    items:
+                      type: string
+                    type: array
+                type: object
               observedGeneration:
                 format: int64
                 type: integer

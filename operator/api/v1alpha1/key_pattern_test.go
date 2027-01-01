@@ -16,6 +16,13 @@ import (
 // spec.orchestrator.controlOnly.keyStore, as the API server converts it.
 func keyStoreSchema(t *testing.T) *apiextensions.JSONSchemaProps {
 	t.Helper()
+	return controlOnlyFieldSchema(t, "keyStore")
+}
+
+// controlOnlyFieldSchema is the generated CRD's schema for
+// spec.orchestrator.controlOnly.<name>, as the API server converts it.
+func controlOnlyFieldSchema(t *testing.T, name string) *apiextensions.JSONSchemaProps {
+	t.Helper()
 	raw, err := os.ReadFile("../../config/crd/aerolvm.io_aerolclusters.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +35,7 @@ func keyStoreSchema(t *testing.T) *apiextensions.JSONSchemaProps {
 	if err := apiextensionsv1.Convert_v1_JSONSchemaProps_To_apiextensions_JSONSchemaProps(crd.Spec.Versions[0].Schema.OpenAPIV3Schema, &s, nil); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"spec", "orchestrator", "controlOnly", "keyStore"} {
+	for _, name := range []string{"spec", "orchestrator", "controlOnly", name} {
 		next, ok := s.Properties[name]
 		if !ok {
 			t.Fatalf("the CRD has no %s", name)

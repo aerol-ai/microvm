@@ -356,6 +356,9 @@ func refuseOrchestrator(c *v1.AerolCluster) string {
 		if why := checkFleetSettings(o.ControlOnly.Fleet); why != "" {
 			return why
 		}
+		if why := checkJoinSettings(o.ControlOnly.Join); why != "" {
+			return why
+		}
 	}
 	if orchestratorShape(c) != shapeRemote && s.Servers.Count != 3 && s.Servers.Count != 5 && (s.Servers.Count != 1 || trialOf(c) == nil) {
 		if s.Servers.Count == 1 {
@@ -733,7 +736,12 @@ func (r *ClusterReconciler) ensureLinkService(ctx context.Context, c *v1.AerolCl
 	spec := c.Spec.Orchestrator.ControlOnly.LinkService
 	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: LinkService(c.Name), Namespace: c.Namespace}}
 	return r.apply(ctx, c, svc, func() {
+		// The join proxy label is syncJoinProxy's alone: kept as it is.
+		join, hasJoin := svc.Labels[LabelJoinProxyHeader]
 		svc.Labels = clusterLabels(c)
+		if hasJoin {
+			svc.Labels[LabelJoinProxyHeader] = join
+		}
 		svc.Annotations = spec.Annotations
 		typ := spec.Type
 		if typ == "" {

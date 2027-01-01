@@ -109,6 +109,22 @@ type NodeMeta struct {
 	// It goes first: the first cut-down copy is the whole record without
 	// it, so a record that fit before this field is sent as it was.
 	CAKeyHeld *bool `json:"ck,omitempty"`
+	// JoinProxy is the join listener this server runs behind trusted
+	// proxies (#2785): joinproxy.Token of its ranges and mode, such as
+	// "r:ef0c6a94f7e3c89b". Empty, so omitted, with no trusted range, on
+	// a gateway or worker, and on a build without the listener's PROXY
+	// layer, so every such record is byte for byte what it was. The
+	// Kubernetes operator reads it through the members API: it turns on
+	// the link routers' PROXY header only once every server reports one
+	// (status.joinProxy). A record that must shrink keeps it over the
+	// display name (node_name), never over public_host, which peers read
+	// (a mixed node serves ingress and may run the join listener), and
+	// loses it before any field the cut without it would have kept: so it
+	// costs a record at most its display name. The operator says
+	// NamesTooLong for a server whose record would lose it, and never
+	// takes the routers' header away from servers that run required
+	// because one of them lost it.
+	JoinProxy string `json:"jp,omitempty"`
 }
 
 // cutDowns are the smaller copies Fit tries, in order. A truncated record
@@ -120,18 +136,29 @@ type NodeMeta struct {
 // three copies: dropping it only raises a false drift alert, never widens
 // access. CAKeyHeld rides none: the first copy is the record without it,
 // so adding it moved no record that fit before onto a smaller copy.
+// JoinProxy rides the first copy, then one that trades node_name for it,
+// then goes in one more that keeps everything else, and rides none after:
+// so a record that fit before it keeps every field but node_name (and
+// "ck"), public_host and the internal URL included.
 func cutDowns(m NodeMeta) []NodeMeta {
 	whole := m
 	whole.CAKeyHeld = nil
-	return []NodeMeta{
-		whole,
-		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
-		{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
-		{NodeID: m.NodeID, APIURL: m.APIURL, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
-		{NodeID: m.NodeID, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
-		{NodeID: m.NodeID, RaftAddr: m.RaftAddr, FSMOpsVersion: m.FSMOpsVersion},
-		{NodeID: m.NodeID},
+	copies := []NodeMeta{whole}
+	if m.JoinProxy != "" {
+		keep := whole
+		keep.NodeName = ""
+		without := keep
+		without.JoinProxy = ""
+		copies = append(copies, keep, without)
 	}
+	return append(copies,
+		NodeMeta{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
+		NodeMeta{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},
+		NodeMeta{NodeID: m.NodeID, APIURL: m.APIURL, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
+		NodeMeta{NodeID: m.NodeID, RaftAddr: m.RaftAddr, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion},
+		NodeMeta{NodeID: m.NodeID, RaftAddr: m.RaftAddr, FSMOpsVersion: m.FSMOpsVersion},
+		NodeMeta{NodeID: m.NodeID},
+	)
 }
 
 // Encode is the record as peers get it whole.

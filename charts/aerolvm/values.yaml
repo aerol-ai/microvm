@@ -1244,6 +1244,27 @@ cluster:
   # The zones to spread over, such as [eu-west-1a, eu-west-1b, eu-west-1c].
   # Servers go one per zone; gateways and workers spread across them.
   zones: []
+  # The servers' join listener (7003), behind TLS-passthrough proxies such
+  # as a managed cell's link routers. On a control-only cell it goes in
+  # the AerolCluster (orchestrator.controlOnly.join), and the operator
+  # restarts each server once for a change, one at a time, the leader
+  # last (CellLimitsInSync and status.joinProxy say when every server
+  # runs it). On a cell with its own servers it goes in the server pod
+  # template: a server takes a change when its pod is made again. Not
+  # for a remote cell, which runs no server.
+  # trustedProxies: the proxies' ranges (CIDRs or single addresses), at
+  # most 16. A connection from them starts with a PROXY protocol v2
+  # header, and the servers' join rate limit and audit then key on the
+  # caller's own address, with the proxy's beside it. A caller anywhere
+  # else that sends such a header is refused. Empty: no header is read,
+  # as before. Name the proxies' own subnets only: IPv4 wider than /16
+  # and IPv6 wider than /48 are refused.
+  # proxyHeader: required (a trusted proxy's connection without the header
+  # is refused) or optional (it is then its own address). Roll out with
+  # optional, turn the proxies' header on, then set required.
+  join:
+    trustedProxies: []
+    proxyHeader: required
   servers:
     count: 3
     storage:
