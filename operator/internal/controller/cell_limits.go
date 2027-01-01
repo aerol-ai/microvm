@@ -122,6 +122,10 @@ const (
 	envFleetTicketKeyNext = "SB_FLEET_TICKET_KEY_NEXT"
 	// The opt-in for a shared cloud host zone (#2207): an edge setting.
 	envEdgeAllowSharedCloudZone = "SB_CLUSTER_EDGE_ALLOW_SHARED_CLOUD_ZONE"
+	// The join listener behind trusted proxies (#2785): read only at
+	// start, as the settings above.
+	envJoinTrustedProxies = "SB_CLUSTER_JOIN_TRUSTED_PROXIES"
+	envJoinProxyHeader    = "SB_CLUSTER_JOIN_PROXY_HEADER"
 )
 
 // serverSettingEnvNames are those settings, in the one order the digest
@@ -129,7 +133,7 @@ const (
 // value is not read, so a cell without the new one keeps its digest, and
 // an operator upgrade restarts nothing.
 var serverSettingEnvNames = []string{envEdgeDomain, envEdgeDeny, envEdgeHostZones, envFleetCellID, envFleetTicketKey, envFleetTicketKeyNext, envLinkEndpoints,
-	envEdgeAllowSharedCloudZone, envBackupRecipients}
+	envEdgeAllowSharedCloudZone, envBackupRecipients, envJoinTrustedProxies, envJoinProxyHeader}
 
 // serverSettingsEnv is a control-only server's link endpoints, edge and
 // fleet settings. Each is set only when it has a value, so a cell without
@@ -166,6 +170,21 @@ func serverSettingsEnv(c *v1.AerolCluster) []corev1.EnvVar {
 	// them. A cell that never names keys keeps its digest (#2667).
 	if backupRecipientsNamed(c) {
 		add(envBackupRecipients, backupRecipientsFile)
+	}
+	// The join listener behind trusted proxies (#2785), from
+	// status.joinProxyTarget, not the spec: the step the servers are to
+	// run now (join_proxy_status.go), so a pod made again for any reason
+	// gets no step early. Only with ranges, so a cell that sets none keeps
+	// its digest, and an operator upgrade restarts nothing. The mode is
+	// always written with them, required when unset, so a switch either
+	// way is a change the roll sees.
+	if t := c.Status.JoinProxyTarget; t != nil && len(t.TrustedProxies) > 0 {
+		add(envJoinTrustedProxies, strings.Join(t.TrustedProxies, ","))
+		mode := t.ProxyHeader
+		if mode == "" {
+			mode = joinProxyHeaderRequired
+		}
+		add(envJoinProxyHeader, mode)
 	}
 	return env
 }
@@ -346,12 +365,16 @@ func liveServers(nodes []v1.AerolNode) []v1.AerolNode {
 // rolloutRead is whether this pass read the leader's rollout
 // (reconcileUpgrade returned no error), so c.Status.Rollout is current.
 func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolCluster, api AerolAPI, nodes []v1.AerolNode, members []aerolapi.Node, membersRead, rolloutRead bool) error {
+	servers := liveServers(nodes)
+	// First: status.joinProxy, the link routers' label and the join
+	// settings the servers are to run now, which serverSettingsEnv reads
+	// (join_proxy_status.go).
+	join := r.syncJoinProxy(ctx, c, servers, members, membersRead)
 	if !controlOnly(c) {
 		// Only a control-only cell's servers carry cell limits.
 		return nil
 	}
 	want := joinWant(wantCellLimits(c), accountWant(c, r.TrialsOnly))
-	servers := liveServers(nodes)
 	type drift struct {
 		node       v1.AerolNode
 		pod        *corev1.Pod
@@ -403,6 +426,12 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	}
 	if len(drifted) == 0 {
 		c.Status.CellLimitsRoll = nil
+		if join.why != "" {
+			// Every server runs the join target, which is a step on the
+			// way to the spec's: not in sync with the spec yet.
+			r.setCondition(c, CondCellLimitsInSync, metav1.ConditionFalse, "Waiting", join.why)
+			return nil
+		}
 		if want == "" {
 			meta.RemoveStatusCondition(&c.Status.Conditions, CondCellLimitsInSync)
 			return nil
@@ -435,6 +464,8 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 	}
 	ro := c.Status.Rollout
 	switch {
+	case join.hold != "":
+		return waiting(join.hold)
 	case !rolloutRead:
 		return waiting("the leader's rollout could not be read")
 	case ro != nil && rolloutActive(ro.State):
@@ -443,6 +474,8 @@ func (r *ClusterReconciler) syncCellLimits(ctx context.Context, c *v1.AerolClust
 		return waiting(fmt.Sprintf("the cell runs %s and spec.version asks for %s", c.Status.Version, c.Spec.Version))
 	case anyMaintenance(nodes):
 		return waiting("a server is held for maintenance")
+	case join.changed:
+		return waiting("the join settings the servers are to run changed in this pass; the restart waits a pass, so a pod made again gets them too")
 	}
 
 	target := drifted[0]

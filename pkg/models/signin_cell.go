@@ -3,8 +3,9 @@ package models
 import "time"
 
 // The wire shapes of a remote cell's own sign-in routes
-// (/v1/cluster/signin/..., #2168 part 1): Aerol's console proposes a new
-// identity file there, withdraws it, and reads where its proposals stand.
+// (/v1/cluster/signin/..., #2168 part 1): Aerol proposes a new identity
+// file there, withdraws it, and reads where its proposals stand. This is
+// planned: the routes are here, and Aerol sends no proposal yet.
 // The customer reads and approves them at a gateway
 // (/v1/identity/signin/..., signin_approvals.go).
 

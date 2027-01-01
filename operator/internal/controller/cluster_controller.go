@@ -442,6 +442,23 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.updateStatus(ctx, &c, nodes)
 		return ctrl.Result{RequeueAfter: time.Second}, r.Status().Update(ctx, &c)
 	}
+	// #2801: the node controller makes no server pod while the spec asks
+	// for trusted proxies and status.joinProxyTarget is unset (a new cell,
+	// or a status wiped): a pod made without it would take no header. The
+	// target is stored first, as the ring record above, and the nodes wait
+	// for the next pass, which reads the informer cache the node
+	// controller reads too. So the roll never ends a pod in the pass that
+	// sets it either.
+	if joinTargetPending(&c) {
+		if err := readNodes(); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.seedJoinTarget(ctx, &c, nodes); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.updateStatus(ctx, &c, nodes)
+		return ctrl.Result{RequeueAfter: time.Second}, r.Status().Update(ctx, &c)
+	}
 	remote := remoteOrchestrator(&c) != nil
 	if !remote {
 		// A cell that is not remote (or no longer) has no enrollment

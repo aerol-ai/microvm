@@ -446,6 +446,9 @@ var supportEventReasons = supportWords(
 	"DataRingReplaced", "DataRingRewrapFailed", "DataRingRewrapStarted", "DataRingRewrapped",
 	"DataRingRotated", "SecretNotOurs", "GatewayLeaving",
 	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "OperatorVersionNotReported", "PodEnded",
+	// The join proxy label on the link Service, and its warning
+	// (join_proxy_status.go).
+	"JoinProxyHeader", "JoinProxyHeaderNotTaken",
 	// A shared-ring or control ring record taken from the server pods
 	// (shared_ring.go, control_ring.go).
 	"SharedRingFromPods", "ControlRingFromPods",

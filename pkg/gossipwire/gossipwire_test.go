@@ -102,6 +102,57 @@ func TestCAKeyFlagNeverCostsAField(t *testing.T) {
 	}
 }
 
+// TestJoinProxyNeverCostsAField: "jp" (#2785) is new on a server behind
+// trusted proxies. Under every limit, the record with it loses no field
+// the record without it keeps, but the display-only ones (node_name, ck),
+// which it is traded for: never public_host, which peers read (a mixed
+// node serves ingress and may run the join listener), the internal URL or
+// the Raft identity. And it is kept whenever the copy that trades
+// node_name for it fits, so a server near the limit still says which
+// listener it runs. An empty token is not on the wire, so every other
+// record is byte for byte what it was.
+func TestJoinProxyNeverCostsAField(t *testing.T) {
+	// "ck" is display only too (`aerolvm describe node`; nothing gates on it).
+	display := []string{"node_name", "ck", "jp"}
+	for _, tc := range []struct {
+		name string
+		ck   *bool
+	}{
+		{name: "with ck", ck: new(bool)},
+		{name: "alone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			with, without := full, full
+			with.CAKeyHeld, without.CAKeyHeld = tc.ck, tc.ck
+			with.JoinProxy = "r:ef0c6a94f7e3c89b"
+			keep := with
+			keep.CAKeyHeld, keep.NodeName = nil, ""
+			if !strings.Contains(string(Encode(with)), `"jp":"r:ef0c6a94f7e3c89b"`) {
+				t.Fatalf("whole record %s lacks jp", Encode(with))
+			}
+			for limit := 2; limit <= len(Encode(with)); limit++ {
+				_, a := Fit(with, limit)
+				_, b := Fit(without, limit)
+				for _, k := range a {
+					if !slices.Contains(display, k) && !slices.Contains(b, k) {
+						t.Fatalf("limit %d: jp cost %q (dropped %v, without jp %v)", limit, k, a, b)
+					}
+				}
+				if limit >= len(Encode(keep)) && slices.Contains(a, "jp") {
+					t.Fatalf("limit %d: jp dropped though the copy that keeps it fits (%d bytes)", limit, len(Encode(keep)))
+				}
+			}
+			var back NodeMeta
+			if err := json.Unmarshal(Encode(with), &back); err != nil || back.JoinProxy != with.JoinProxy {
+				t.Fatalf("decoded %+v, %v", back, err)
+			}
+		})
+	}
+	if strings.Contains(string(Encode(full)), `"jp"`) {
+		t.Fatalf("an empty token is on the wire: %s", Encode(full))
+	}
+}
+
 func TestEncodeAndDroppedEdges(t *testing.T) {
 	if got := string(Encode(NodeMeta{NodeID: "a"})); got != `{"node_id":"a","api_url":""}` {
 		t.Fatalf("Encode = %s", got)

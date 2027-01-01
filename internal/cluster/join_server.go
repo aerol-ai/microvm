@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pires/go-proxyproto"
 	"golang.org/x/time/rate"
 )
 
@@ -30,6 +31,13 @@ import (
 // the limiter is audited, success or failure. A refused-by-limit call is
 // counted (aerolvm_join_attempts_total{reason="rate_limited"}) but not
 // audited, so a spray cannot fill the audit log.
+//
+// The source is the TCP peer, unless the peer is one of the trusted proxies
+// (SB_CLUSTER_JOIN_TRUSTED_PROXIES, #2785): a TLS-passthrough proxy, such as
+// a managed cell's link routers, whose every connection must start with a
+// PROXY protocol v2 header. The source is then the header's, and the audit
+// names the proxy beside it. With no trusted proxy, no header is read at
+// all: the listener is the same as before.
 
 // joinService is what the listener calls; *Cluster implements it.
 type joinService interface {
@@ -61,13 +69,23 @@ const (
 	joinRequestTimeout = 30 * time.Second
 )
 
+// joinProxyHeaderTimeout bounds the read of a trusted proxy's PROXY
+// header. The routers send it first and at once; a header that comes
+// slowly holds only its own connection, for this long, and never the
+// accept loop (the header is read on the connection's own goroutine). A
+// variable for the test that shows it.
+var joinProxyHeaderTimeout = 5 * time.Second
+
 // JoinAuditEvent is one join call for the audit log. It never carries the
 // token's secret: only its public id.
 type JoinAuditEvent struct {
-	Route   string
-	Result  string // "success" or "failure"
-	Reason  string
-	Source  string
+	Route  string
+	Result string // "success" or "failure"
+	Reason string
+	Source string
+	// Proxy is the trusted proxy the call came through (its own address),
+	// or empty for a call straight to the listener (#2785).
+	Proxy   string
 	TokenID string
 	NodeID  string
 	Role    string
@@ -118,14 +136,37 @@ func startJoinServer(addr string, ct *ClusterTLS, svc joinService, audit func(Jo
 
 // startJoinServerMode is startJoinServer, in external-CA mode or not.
 func startJoinServerMode(addr string, ct *ClusterTLS, svc joinService, audit func(JoinAuditEvent), logger *slog.Logger, externalCA bool) (*joinServer, error) {
+	return startJoinServerWith(addr, ct, svc, audit, logger, joinServerOptions{externalCA: externalCA})
+}
+
+// joinServerOptions are the join listener's settings.
+type joinServerOptions struct {
+	externalCA bool
+	// trustedProxies are the peers whose connections must start with a
+	// PROXY protocol v2 header (config ClusterJoinTrustedProxies). Empty:
+	// no header is read.
+	trustedProxies []netip.Prefix
+	// proxyHeaderOptional lets a trusted peer connect without the header,
+	// as its own address (config ClusterJoinProxyHeader optional): for the
+	// rollout, before the proxies send it.
+	proxyHeaderOptional bool
+}
+
+// startJoinServerWith binds addr and serves the join paths with opts.
+func startJoinServerWith(addr string, ct *ClusterTLS, svc joinService, audit func(JoinAuditEvent), logger *slog.Logger, opts joinServerOptions) (*joinServer, error) {
 	if ct == nil {
 		return nil, errors.New("cluster join server: TLS material required")
 	}
 	s := &joinServer{svc: svc, limiter: newJoinRateLimiter(), audit: audit, logger: logger, pins: ct.checkPeerChains}
-	ln, err := tls.Listen("tcp", addr, joinTLSConfig(ct, externalCA))
+	tcp, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("cluster join server: listen on %q: %w", addr, err)
 	}
+	inner := tcp
+	if len(opts.trustedProxies) > 0 {
+		inner = joinProxyListener(tcp, opts.trustedProxies, opts.proxyHeaderOptional)
+	}
+	ln := tls.NewListener(inner, joinTLSConfig(ct, opts.externalCA))
 	s.listener = ln
 	s.srv = &http.Server{
 		Handler:           s.handler(),
@@ -134,6 +175,7 @@ func startJoinServerMode(addr string, ct *ClusterTLS, svc joinService, audit fun
 		WriteTimeout:      joinRequestTimeout + 10*time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
+		ConnContext:       joinConnContext,
 	}
 	go func() {
 		if err := s.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && logger != nil {
@@ -141,9 +183,104 @@ func startJoinServerMode(addr string, ct *ClusterTLS, svc joinService, audit fun
 		}
 	}()
 	if logger != nil {
-		logger.Info("cluster join listener up (TLS, no client cert, join paths only)", "addr", ln.Addr().String())
+		logger.Info("cluster join listener up (TLS, no client cert, join paths only)", "addr", ln.Addr().String(),
+			"trusted_proxies", len(opts.trustedProxies), "proxy_header_optional", opts.proxyHeaderOptional)
 	}
 	return s, nil
+}
+
+// joinProxyListener reads a PROXY protocol v2 header on every connection
+// from a trusted proxy, and refuses a connection that comes without one:
+// the routers always send it, so a trusted peer without it is a path
+// around them, whose calls would all share the router's bucket. With
+// optional, a trusted peer may leave it out, and is then its own address,
+// as before: the rollout sets the ranges first, then turns the proxies'
+// header on, then makes it required, and no join is refused on the way.
+// Any other peer connects as before, and is refused if it sends a header,
+// in both modes: only a trusted proxy may say whose call it carries.
+func joinProxyListener(ln net.Listener, trusted []netip.Prefix, optional bool) net.Listener {
+	trustedPolicy := proxyproto.REQUIRE
+	if optional {
+		trustedPolicy = proxyproto.USE
+	}
+	return &proxyproto.Listener{
+		Listener: ln,
+		ConnPolicy: func(o proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
+			if joinPeerTrusted(o.Upstream, trusted) {
+				return trustedPolicy, nil
+			}
+			return proxyproto.REJECT, nil
+		},
+		ValidateHeader:    validJoinProxyHeader,
+		ReadHeaderTimeout: joinProxyHeaderTimeout,
+	}
+}
+
+// joinPeerTrusted is whether a connection's TCP peer is a trusted proxy.
+func joinPeerTrusted(peer net.Addr, trusted []netip.Prefix) bool {
+	if peer == nil {
+		return false
+	}
+	ap, err := netip.ParseAddrPort(peer.String())
+	if err != nil {
+		return false
+	}
+	ip := ap.Addr().Unmap()
+	for _, p := range trusted {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// validJoinProxyHeader takes a version 2 PROXY header for a TCP
+// connection only. A v1 header is refused (the routers send v2), and so is
+// LOCAL, which names no caller: every call would be the proxy's own. TLVs
+// are ignored: only the addresses are read (Caddy-l4's v2 sends none).
+func validJoinProxyHeader(h *proxyproto.Header) error {
+	switch {
+	case h == nil:
+		return errors.New("join listener: no PROXY header")
+	case h.Version != 2:
+		return fmt.Errorf("join listener: a PROXY protocol v%d header; only v2 is taken", h.Version)
+	case !h.Command.IsProxy():
+		return errors.New("join listener: a PROXY header with no caller (LOCAL)")
+	case !h.TransportProtocol.IsStream():
+		return errors.New("join listener: a PROXY header for a connection that is not TCP")
+	}
+	return nil
+}
+
+// joinConnKey keys a connection's PROXY-aware layer in its context.
+type joinConnKey struct{}
+
+// joinConnContext keeps the connection under TLS in the request context,
+// so a handler can name the proxy (joinProxyAddr). It reads nothing:
+// http.Server calls it on its accept loop, and a header read there would
+// let one slow sender hold every other connection.
+func joinConnContext(ctx context.Context, c net.Conn) context.Context {
+	if tc, ok := c.(*tls.Conn); ok {
+		if pc, ok := tc.NetConn().(*proxyproto.Conn); ok {
+			return context.WithValue(ctx, joinConnKey{}, pc)
+		}
+	}
+	return ctx
+}
+
+// joinProxyAddr is the address of the trusted proxy r came through, or the
+// zero Addr for a call straight to the listener. By the time a handler
+// runs, the header has been read (the TLS handshake came after it).
+func joinProxyAddr(r *http.Request) netip.Addr {
+	pc, ok := r.Context().Value(joinConnKey{}).(*proxyproto.Conn)
+	if !ok || pc.ProxyHeader() == nil {
+		return netip.Addr{}
+	}
+	ap, err := netip.ParseAddrPort(pc.Raw().RemoteAddr().String())
+	if err != nil {
+		return netip.Addr{}
+	}
+	return ap.Addr().Unmap()
 }
 
 // handler is the whole surface: four paths, everything else 404.
@@ -177,8 +314,9 @@ func (s *joinServer) Close() error {
 	return s.srv.Shutdown(ctx)
 }
 
-// sourceAddr is the TCP peer, the only address the join path trusts: no
-// proxy sits in front of 7003, so no forwarded header is read.
+// sourceAddr is the caller's address: the TCP peer, or, through a trusted
+// proxy, the PROXY header's source (the connection's RemoteAddr is that
+// already). No HTTP forwarded header is ever read.
 func sourceAddr(r *http.Request) netip.Addr {
 	ap, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil {
@@ -205,7 +343,8 @@ func (s *joinServer) limited(next func(http.ResponseWriter, *http.Request, netip
 
 func (s *joinServer) clusterInfo(w http.ResponseWriter, r *http.Request, src netip.Addr) {
 	tokenID := strings.TrimSpace(r.URL.Query().Get("token_id"))
-	ev := JoinAuditEvent{Route: JoinClusterInfoPath, Source: src.String(), TokenID: tokenID}
+	ev := joinEvent(JoinClusterInfoPath, r, src)
+	ev.TokenID = tokenID
 	if !ValidJoinTokenID(tokenID) {
 		s.fail(w, ev, fmt.Errorf("%w: token_id must be the 6-character id before the dot", ErrJoinBadRequest), nil)
 		return
@@ -219,7 +358,7 @@ func (s *joinServer) clusterInfo(w http.ResponseWriter, r *http.Request, src net
 }
 
 func (s *joinServer) join(w http.ResponseWriter, r *http.Request, src netip.Addr) {
-	ev := JoinAuditEvent{Route: JoinPath, Source: src.String()}
+	ev := joinEvent(JoinPath, r, src)
 	var req JoinRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.fail(w, ev, fmt.Errorf("%w: invalid JSON body", ErrJoinBadRequest), nil)
@@ -248,7 +387,7 @@ func (s *joinServer) join(w http.ResponseWriter, r *http.Request, src netip.Addr
 // joinByCert is a join by certificate: the client certificate, verified by
 // the handshake against the bank's CA, is the credential.
 func (s *joinServer) joinByCert(w http.ResponseWriter, r *http.Request, src netip.Addr) {
-	ev := JoinAuditEvent{Route: JoinByCertPath, Source: src.String()}
+	ev := joinEvent(JoinByCertPath, r, src)
 	if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.PeerCertificates) == 0 {
 		s.fail(w, ev, ErrJoinCertRequired, nil)
 		return
@@ -286,7 +425,7 @@ func (s *joinServer) joinByCert(w http.ResponseWriter, r *http.Request, src neti
 }
 
 func (s *joinServer) preflight(w http.ResponseWriter, r *http.Request, src netip.Addr) {
-	ev := JoinAuditEvent{Route: JoinPreflightPath, Source: src.String()}
+	ev := joinEvent(JoinPreflightPath, r, src)
 	var req PreflightRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.fail(w, ev, fmt.Errorf("%w: invalid JSON body", ErrJoinBadRequest), nil)
@@ -322,6 +461,16 @@ func publicTokenID(token string) string {
 	return ""
 }
 
+// joinEvent starts the audit event of a call on route: its source, and
+// the trusted proxy it came through, if any.
+func joinEvent(route string, r *http.Request, src netip.Addr) JoinAuditEvent {
+	ev := JoinAuditEvent{Route: route, Source: src.String()}
+	if p := joinProxyAddr(r); p.IsValid() {
+		ev.Proxy = p.String()
+	}
+	return ev
+}
+
 func (s *joinServer) succeed(w http.ResponseWriter, ev JoinAuditEvent, body any) {
 	if ev.Reason == "" {
 		ev.Reason = "ok"
@@ -351,7 +500,7 @@ func (s *joinServer) record(ev JoinAuditEvent, result string) {
 	}
 	if s.logger != nil {
 		s.logger.Info("cluster: join call", "route", ev.Route, "result", result, "reason", ev.Reason,
-			"source", ev.Source, "token_id", ev.TokenID, "node_id", ev.NodeID, "role", ev.Role)
+			"source", ev.Source, "proxy", ev.Proxy, "token_id", ev.TokenID, "node_id", ev.NodeID, "role", ev.Role)
 	}
 	if s.audit != nil {
 		s.audit(ev)

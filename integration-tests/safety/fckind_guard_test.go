@@ -41,10 +41,26 @@ func TestFCKindGuardCutsTheInstallsObjects(t *testing.T) {
 	if strings.Join(names, ",") != "aerolvm-operator-sub-ca,aerolvm-nodes,aerolvm-operator-webhook-ca,aerolvm-operator-webhook" {
 		t.Errorf("guard_block cut the policies %v", names)
 	}
+	// The CA issuers (#2799): ClusterIssuer aerolvm-root on the Secret the
+	// CLI makes, and the data-plane CA under it. No SelfSigned issuer and
+	// no root Certificate: the CLI makes the root itself, so the guard
+	// proof makes one as it does (guard_root).
 	cas := run(`guard_block "$1" 'kind: ClusterIssuer'`, plan)
-	for _, w := range []string{"metadata: { name: aerolvm-selfsigned }", "metadata: { name: aerolvm-root, namespace: cert-manager }", "metadata: { name: aerolvm-data-plane-ca }"} {
+	for _, w := range []string{"metadata: { name: aerolvm-root }\nspec: { ca: { secretName: aerolvm-root-ca } }", "metadata: { name: aerolvm-data-plane-ca, namespace: cert-manager }", "metadata: { name: aerolvm-data-plane-ca }"} {
 		if !strings.Contains(cas, w) {
 			t.Errorf("guard_block cut CAs without %q:\n%s", w, cas)
+		}
+	}
+	for _, no := range []string{"aerolvm-selfsigned", "selfSigned", "metadata: { name: aerolvm-root, namespace: cert-manager }"} {
+		if strings.Contains(cas, no) {
+			t.Errorf("guard_block cut CAs with %q, which the install no longer makes:\n%s", no, cas)
+		}
+	}
+	// guard_root makes the root as the CLI does: P-384, path length 1.
+	src0 := readRepoFile(t, "integration-tests", "k8s", "fckind", "guard.sh")
+	for _, w := range []string{"secp384r1", "pathlen:1", "create secret generic aerolvm-root-ca", "--type=kubernetes.io/tls"} {
+		if !strings.Contains(src0, w) {
+			t.Errorf("guard.sh does not make the root as the CLI does: no %q", w)
 		}
 	}
 	if strings.Contains(cas, "CertificateRequestPolicy") || strings.Contains(cas, "EOF") {

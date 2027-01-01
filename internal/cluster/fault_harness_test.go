@@ -358,7 +358,7 @@ func (fc *faultCluster) leader() *faultServer {
 func (fc *faultCluster) transferLeadership(to *faultServer) *faultServer {
 	fc.t.Helper()
 	old := fc.leader()
-	err := transferWithRetry(faultTransferAttempts, func() error {
+	err := transferWithRetry(faultTransferAttempts, transferInFlightWait, func() error {
 		if to != nil {
 			return old.cluster().raft.raft.LeadershipTransferToServer(raft.ServerID(to.id), raft.ServerAddress(to.raftAddr)).Error()
 		}
@@ -389,22 +389,46 @@ const faultTransferAttempts = 3
 //     election timeout (7 of 160 stress runs failed that way); the old leader
 //     keeps leading, so trying again is safe;
 //   - ErrNotLeader: leadership moved between reading the leader and asking it
-//     to transfer (3 of 80 stress runs);
-//   - ErrLeadershipTransferInProgress right after a timeout: raft reports it
-//     for a moment after one (its own comment in raft.go says so).
+//     to transfer (3 of 80 stress runs).
 //
-// Any other error fails at once. moved reports whether leadership already
-// left the old leader; then the transfer's purpose is met and nothing is
-// retried.
-func transferWithRetry(attempts int, transfer func() error, moved func() bool, logf func(string, ...any)) error {
+// Raft answers its timeout without ending the transfer: it clears the
+// in-progress flag only once its TimeoutNow RPC to the target returns
+// (raft.go leaderLoop). A busy target can leave that RPC unread far longer
+// than the timeout, and once it reads it, it can still take over. Until
+// then every try gets ErrLeadershipTransferInProgress. After a try of
+// ours, that answer means ours still runs, so it is waited out for up to
+// inFlightWait, asking again every 20 ms, and it spends no attempt.
+// Counting it as an attempt failed 3 of 240 stress runs of the
+// leader-change fault test; waiting passed the 3 of 160 that met it.
+//
+// Any other error fails at once, as does "in progress" before any try of
+// ours. moved reports whether leadership already left the old leader; then
+// the transfer's purpose is met and nothing is retried.
+func transferWithRetry(attempts int, inFlightWait time.Duration, transfer func() error, moved func() bool, logf func(string, ...any)) error {
 	var err error
-	for attempt := 1; attempt <= attempts; attempt++ {
+	var busySince time.Time
+	for attempt := 1; attempt <= attempts; {
 		if err = transfer(); err == nil {
 			return nil
 		}
-		retryable := err.Error() == "leadership transfer timeout" ||
-			errors.Is(err, raft.ErrNotLeader) ||
-			(attempt > 1 && errors.Is(err, raft.ErrLeadershipTransferInProgress))
+		if attempt > 1 && errors.Is(err, raft.ErrLeadershipTransferInProgress) {
+			if moved() {
+				return nil
+			}
+			if busySince.IsZero() {
+				busySince = time.Now()
+				logf("leadership transfer: raft still runs the try it timed out; waiting for it to end")
+			} else if time.Since(busySince) > inFlightWait {
+				return err
+			}
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		if !busySince.IsZero() {
+			logf("leadership transfer: raft's timed-out try ended %s later", time.Since(busySince).Round(time.Millisecond))
+			busySince = time.Time{}
+		}
+		retryable := err.Error() == "leadership transfer timeout" || errors.Is(err, raft.ErrNotLeader)
 		if !retryable {
 			return err
 		}
@@ -415,9 +439,16 @@ func transferWithRetry(attempts int, transfer func() error, moved func() bool, l
 			logf("leadership transfer attempt %d of %d: %v; retrying", attempt, attempts, err)
 			time.Sleep(50 * time.Millisecond)
 		}
+		attempt++
 	}
 	return err
 }
+
+// transferInFlightWait bounds how long transferWithRetry waits out a try
+// raft timed out but still runs. That try ends when its TimeoutNow RPC
+// does, and the transport bounds the dial and the exchange by
+// raftTransportTimeout each.
+const transferInFlightWait = 2 * raftTransportTimeout
 
 // transferLateWinWait bounds how long transferAwaitingWin gives the target
 // of a timed-out transfer to win before it tries again. Raft answers
@@ -438,7 +469,7 @@ const transferLateWinWait = 2 * time.Second
 // already waits for an agreed leader). won() must say whether leadership
 // reached where the test wants it.
 func transferAwaitingWin(wait time.Duration, transfer func() error, won func() bool, logf func(string, ...any)) error {
-	return transferWithRetry(faultTransferAttempts, transfer, func() bool {
+	return transferWithRetry(faultTransferAttempts, transferInFlightWait, transfer, func() bool {
 		start := time.Now()
 		for !won() {
 			if time.Since(start) > wait {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -407,12 +408,18 @@ func (c *Cluster) TransferLeadership(ctx context.Context, to string) (upgradewir
 	// target can still win a moment later: its election syncs several
 	// BoltDB writes, which are slow on a busy disk (#2542). Answering
 	// transfer_failed then told a rollout, the operator or `sandboxd
-	// upgrade` that leadership stayed while it moved. So that one error
-	// waits for a new leader like a transfer that worked, and fails only if
-	// this server still leads at the deadline. Every other error answers
-	// at once, as before.
+	// upgrade` that leadership stayed while it moved. So that error waits
+	// for a new leader like a transfer that worked, and fails only if this
+	// server still leads at the deadline.
+	//
+	// "In progress" waits the same way: another caller's transfer is still
+	// running (a rollout hand-off and a shutdown hand-off at once, or a
+	// retry). raft answers it until that transfer's TimeoutNow RPC returns,
+	// even after it timed the transfer out (raft.go leaderLoop), and the
+	// target can still take over once it reads the RPC. Every other error
+	// answers at once, as before.
 	futureErr := f.Error()
-	if futureErr != nil && futureErr.Error() != raftTransferTimeout {
+	if futureErr != nil && futureErr.Error() != raftTransferTimeout && !errors.Is(futureErr, raft.ErrLeadershipTransferInProgress) {
 		return upgradewire.LeaderTransferResponse{}, rolloutErr(http.StatusConflict, "transfer_failed", futureErr.Error(), "")
 	}
 	grace := leaderTransferGrace
@@ -424,7 +431,11 @@ func (c *Cluster) TransferLeadership(ctx context.Context, to string) (upgradewir
 		_, id := r.LeaderWithID()
 		if leader := string(id); leader != "" && leader != c.nodeID {
 			if c.logger != nil {
-				c.logger.Info("cluster: leadership transferred", "from", c.nodeID, "to", leader, "after_raft_timeout", futureErr != nil)
+				answer := "ok"
+				if futureErr != nil {
+					answer = futureErr.Error()
+				}
+				c.logger.Info("cluster: leadership transferred", "from", c.nodeID, "to", leader, "raft_answer", answer)
 			}
 			return upgradewire.LeaderTransferResponse{Leader: leader, Term: r.CurrentTerm()}, nil
 		}

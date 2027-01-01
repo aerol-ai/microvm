@@ -946,3 +946,56 @@ ValidatingWebhookConfiguration) allows a dot in it. */ -}}
 {{- index . 1 -}}
 {{- end -}}
 {{- end -}}
+
+{{- /*
+aerolvm.joinTrustedProxies is cluster.join.trustedProxies as one value,
+comma-separated, for the AerolCluster's orchestrator.controlOnly.join
+(#2785), after checking each entry: a CIDR range, never one of every
+address (0.0.0.0/0, ::/0), which would let any caller say whose join it
+carries. The CRD's schema, the operator and sandboxd check the ranges
+again; a failure here names the value to fix.
+*/}}
+{{- define "aerolvm.joinTrustedProxies" -}}
+{{- $list := dig "join" "trustedProxies" list (.Values.cluster | default dict) }}
+{{- if not (kindIs "slice" $list) }}
+{{- fail "cluster.join.trustedProxies is a list of CIDR ranges, such as [10.0.0.0/28]" }}
+{{- end }}
+{{- if gt (len $list) 16 }}
+{{- fail (printf "cluster.join.trustedProxies takes at most 16 ranges, got %d: name the proxies' subnets, one per zone" (len $list)) }}
+{{- end }}
+{{- $out := list }}
+{{- range $i, $c := $list }}
+{{- $s := toString $c }}
+{{- $v4 := regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$" $s }}
+{{- $v6 := regexMatch "^[0-9a-fA-F:]*:[0-9a-fA-F:]*(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$" $s }}
+{{- if not (or $v4 $v6) }}
+{{- fail (printf "cluster.join.trustedProxies[%d]: %q is not an address or a CIDR range, such as 10.0.0.0/28" $i $s) }}
+{{- end }}
+{{- if hasSuffix "/0" $s }}
+{{- fail (printf "cluster.join.trustedProxies[%d]: %q trusts every address; name the proxies' own ranges" $i $s) }}
+{{- end }}
+{{- /* The widest range is /16 for IPv4, /48 for IPv6: a wider one would
+take in pod, node or client addresses, whose headers would be believed. */}}
+{{- if contains "/" $s }}
+{{- $bits := atoi (last (splitList "/" $s)) }}
+{{- $min := ternary 16 48 $v4 }}
+{{- if lt $bits $min }}
+{{- fail (printf "cluster.join.trustedProxies[%d]: %q is wider than /%d; name the proxies' own subnets only, never pod, node or client ranges" $i $s $min) }}
+{{- end }}
+{{- end }}
+{{- $out = append $out $s }}
+{{- end }}
+{{- join "," $out }}
+{{- end }}
+
+{{- /*
+aerolvm.joinProxyHeader is cluster.join.proxyHeader, checked: required
+(the default) or optional, the servers' SB_CLUSTER_JOIN_PROXY_HEADER.
+*/}}
+{{- define "aerolvm.joinProxyHeader" -}}
+{{- $v := dig "join" "proxyHeader" "required" (.Values.cluster | default dict) | toString }}
+{{- if not (has $v (list "required" "optional")) }}
+{{- fail (printf "cluster.join.proxyHeader is required or optional, got %q" $v) }}
+{{- end }}
+{{- $v }}
+{{- end }}

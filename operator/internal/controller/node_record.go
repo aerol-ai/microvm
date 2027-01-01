@@ -45,6 +45,9 @@ const (
 	// recordArch: release images are built for amd64 and arm64, both five
 	// characters.
 	recordArch = "arm64"
+	// recordJoinProxy: a join proxy token (pkg/joinproxy Token) is always
+	// this long.
+	recordJoinProxy = "r:0123456789abcdef"
 )
 
 // NodeRecord is the largest record a node named name sends from a pod in
@@ -85,6 +88,12 @@ func NodeRecord(c *v1.AerolCluster, role, name, namespace string) gossipwire.Nod
 		if !externalCA(c) {
 			m.CAKeyHeld = new(bool)
 		}
+		// "jp" (#2785): any server behind trusted join proxies says which
+		// listener it runs, in a token of fixed length. A cut trades only
+		// the display name for it and drops it before any other field, so
+		// it never moves the bound this check finds (joinProxyNamesTooLong
+		// says when a server would lose it).
+		m.JoinProxy = recordJoinProxy
 	}
 	return m
 }

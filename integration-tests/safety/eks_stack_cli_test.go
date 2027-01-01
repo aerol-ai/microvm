@@ -78,6 +78,105 @@ func eksRealCLI(t *testing.T) string {
 	return eksRealCLIOnce.path
 }
 
+// #2799 changed how the managed install makes its root, in cmd/aerolvm,
+// and broke four tests here unseen: installer_harness did not run for
+// cmd/aerolvm. The CLI code these tests run or read must start the job:
+// every file a test here reads by name, the install itself
+// (k8s_install*.go), and each file it calls for the root, the cert-manager
+// checks, and what managed_install.golden pins. The rest of cmd/aerolvm
+// must not: go-tests covers it, and this job takes minutes.
+func TestInstallerHarnessRunsForTheCLIItTests(t *testing.T) {
+	root := repoRoot(t)
+	filter := installerHarnessFilter(t)
+	runs := func(p string) bool {
+		return slices.ContainsFunc(filter, func(f string) bool { return pathFilterMatch(f, p) })
+	}
+	// What the tests read by name: filepath.Join or readRepoFile's
+	// segments in Go, and the paths guard.sh's helpers (run by
+	// fckind_guard_test) read.
+	read := map[string]bool{}
+	segs := regexp.MustCompile(`"cmd", "aerolvm"((?:, "[^"]+")+)`)
+	quoted := regexp.MustCompile(`"([^"]+)"`)
+	tests, err := filepath.Glob(filepath.Join(root, "integration-tests", "safety", "*_test.go"))
+	if err != nil || len(tests) == 0 {
+		t.Fatalf("no safety tests found: %v", err)
+	}
+	for _, f := range tests {
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range segs.FindAllStringSubmatch(string(src), -1) {
+			p := "cmd/aerolvm"
+			for _, q := range quoted.FindAllStringSubmatch(m[1], -1) {
+				p += "/" + q[1]
+			}
+			if !strings.Contains(p, "*") { // this test's own glob below
+				read[p] = true
+			}
+		}
+	}
+	for _, l := range strings.Split(readRepoFile(t, "integration-tests", "k8s", "fckind", "guard.sh"), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "#") {
+			continue
+		}
+		for _, p := range regexp.MustCompile(`cmd/aerolvm/[A-Za-z0-9_./-]+`).FindAllString(l, -1) {
+			read[p] = true
+		}
+	}
+	for _, want := range []string{"cmd/aerolvm/k8s_install_manifests.go", "cmd/aerolvm/testdata/k8s_install/k3s_dry_run.golden"} {
+		if !read[want] {
+			t.Errorf("the scan did not find %s, which the tests read", want)
+		}
+	}
+	// The install itself, every file of it.
+	install, err := filepath.Glob(filepath.Join(root, "cmd", "aerolvm", "k8s_install*.go"))
+	if err != nil || len(install) < 4 {
+		t.Fatalf("the install's files: %v %v", install, err)
+	}
+	var installSrc strings.Builder
+	for _, f := range install {
+		if !strings.HasSuffix(f, "_test.go") {
+			read["cmd/aerolvm/"+filepath.Base(f)] = true
+			installSrc.WriteString(readRepoFile(t, "cmd", "aerolvm", filepath.Base(f)))
+		}
+	}
+	// The files the install calls into, each for one thing the stub runs
+	// go through: the install must still call it (so a file that no longer
+	// matters can leave the filter) and the file must declare it.
+	for file, fn := range map[string]string{
+		"k8s_root.go":      "makeRoot",                  // the root, created once (#2799)
+		"k8s.go":           "k8sEnvFor",                 // the kubectl every call in the golden goes through
+		"k8s_preflight.go": "k8sCertManagerApprovesAll", // cert-manager's own approval is off
+		"k8s_uninstall.go": "k8sHasCRD",                 // the cert-manager and approver-policy CRDs
+		"k8s_nodes.go":     "k8sReadNodes",              // the pool the values size
+		"k8s_edge.go":      "k8sNodeServiceAccount",     // the node account the ring pod runs as
+	} {
+		if !regexp.MustCompile(`(?m)^(func (\([^)]*\) )?` + fn + `[\[(]|var ` + fn + ` =)`).MatchString(readRepoFile(t, "cmd", "aerolvm", file)) {
+			t.Errorf("cmd/aerolvm/%s no longer declares %s: find where it went, and put that file in the filter", file, fn)
+		}
+		if !regexp.MustCompile(`\b` + fn + `\(`).MatchString(installSrc.String()) {
+			t.Errorf("the install (k8s_install*.go) no longer calls %s: if cmd/aerolvm/%s no longer matters to it, take it out of the filter", fn, file)
+		}
+		read["cmd/aerolvm/"+file] = true
+	}
+	for p := range read {
+		if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(p))); err != nil {
+			t.Errorf("%s: %v", p, err)
+		}
+		if !runs(p) {
+			t.Errorf("%s is not in test.yml's installer_harness filter: a change to it alone would not run the tests that use it", p)
+		}
+	}
+	// k8s_install*.go matches the install's own _test.go files too: cheap,
+	// and they change with the code.
+	for _, p := range []string{"cmd/aerolvm/shell.go", "cmd/aerolvm/upgrade.go", "cmd/aerolvm/k8s_probe.go"} {
+		if runs(p) {
+			t.Errorf("%s starts installer_harness, which does not test it: keep the filter to the CLI code it runs", p)
+		}
+	}
+}
+
 // eksCertRequests is cert-manager's CertificateRequests as kubectl get -o
 // json lists them: each {name, the Certificate it is for, its verdict
 // (Approved, Denied, or "" for none)}, made by cert-manager's account for

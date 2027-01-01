@@ -290,6 +290,8 @@ subjects:
   - { kind: ServiceAccount, name: cert-manager, namespace: cert-manager }
 ---- end
 kubectl get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
+kubectl -n cert-manager get certificates.cert-manager.io aerolvm-root --ignore-not-found -o name
+kubectl -n cert-manager get secret aerolvm-root-ca --ignore-not-found -o name
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
 kind: ConfigMap
@@ -309,29 +311,15 @@ data:
   namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
+  root: "aerolvm-install"
   worker-cpu: "8"
   worker-memory-gib: "32"
   worker-memory-mib: "30925"
   worker-namespace: "aerolvm-workers"
   zone-labels: "k3s-1=rack-1"
 ---- end
+kubectl create -f - <<< (a Secret with a private key, not shown)
 kubectl apply -f -
-apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata: { name: aerolvm-selfsigned }
-spec: { selfSigned: {} }
----
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata: { name: aerolvm-root, namespace: cert-manager }
-spec:
-  isCA: true
-  commonName: AerolVM k3s-lab root
-  secretName: aerolvm-root-ca
-  duration: 87600h
-  privateKey: { algorithm: ECDSA, size: 384, rotationPolicy: Never }
-  issuerRef: { kind: ClusterIssuer, name: aerolvm-selfsigned }
----
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
 metadata: { name: aerolvm-root }
@@ -353,15 +341,11 @@ kind: ClusterIssuer
 metadata: { name: aerolvm-data-plane-ca }
 spec: { ca: { secretName: aerolvm-data-plane-ca } }
 ---- end
-kubectl -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
-kubectl -n cert-manager get certificaterequests -o json
-kubectl -n cert-manager patch certificaterequest aerolvm-root-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":"2026-12-31T00:00:00Z"}}]
-kubectl -n cert-manager get certificate aerolvm-root -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
 kubectl -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
 kubectl -n cert-manager get certificaterequests -o json
 kubectl -n cert-manager patch certificaterequest aerolvm-data-plane-ca-1 --subresource=status --type=json -p [{"op":"add","path":"/status/conditions/-","value":{"type":"Approved","status":"True","reason":"AerolvmInstaller","message":"aerolvm k8s install approves this CA once","lastTransitionTime":"2026-12-31T00:00:00Z"}}]
 kubectl -n cert-manager get certificate aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Ready")].status}
-kubectl -n cert-manager wait certificate/aerolvm-root certificate/aerolvm-data-plane-ca --for=condition=Ready --timeout=5m
+kubectl -n cert-manager wait certificate/aerolvm-data-plane-ca --for=condition=Ready --timeout=5m
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
 kind: ConfigMap
@@ -382,6 +366,7 @@ data:
   namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
+  root: "aerolvm-install"
   worker-cpu: "8"
   worker-memory-gib: "32"
   worker-memory-mib: "30925"
@@ -479,6 +464,7 @@ data:
   namespace-made: "created"
   node-setup: "br_netfilter"
   release: "aerolvm"
+  root: "aerolvm-install"
   worker-cpu: "8"
   worker-memory-gib: "32"
   worker-memory-mib: "30925"

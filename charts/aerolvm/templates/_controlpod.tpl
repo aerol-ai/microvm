@@ -153,6 +153,15 @@ containers:
       # Asking a server for the owner on every routed request costs the
       # servers by traffic; the cache costs them by sandbox (E3).
       - { name: SB_CLUSTER_OWNER_CACHE, value: "true" }
+      {{- /* The join listener behind trusted proxies (#2785), on a cell
+      that runs its own servers. A control-only cell's go in its
+      AerolCluster (orchestrator.controlOnly.join) instead, where the
+      operator restarts each server for a change; here a server takes a
+      change when its pod is made again (docs: cluster/security). */}}
+      {{- if and (eq $role "server") (not $root.Values.cluster.orchestrator.controlOnly.enabled) (include "aerolvm.joinTrustedProxies" $root) }}
+      - { name: SB_CLUSTER_JOIN_TRUSTED_PROXIES, value: {{ include "aerolvm.joinTrustedProxies" $root | quote }} }
+      - { name: SB_CLUSTER_JOIN_PROXY_HEADER, value: {{ include "aerolvm.joinProxyHeader" $root | quote }} }
+      {{- end }}
       # As on the workers (edge.exposeTCP).
       - { name: SB_EXPOSE_TCP, value: {{ ternary "true" "false" (and $root.Values.edge.enabled $root.Values.edge.exposeTCP) | quote }} }
       {{- if and $root.Values.edge.enabled $root.Values.edge.exposeTCP }}

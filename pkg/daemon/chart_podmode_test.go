@@ -608,6 +608,9 @@ func podRefusals() []podRefusal {
 		// Sandbox pods reach only the egress gateway: a range opened to all
 		// of them would go around each sandbox's own rules.
 		{name: "ranges opened to every sandbox", flags: []string{"--set", "networkPolicy.extraEgressCIDRs={10.50.0.0/16}"}, names: "networkPolicy.extraEgressCIDRs"},
+		// The worker has no egress policy in pod mode: nothing to open pods on.
+		{name: "pods opened on a policy pod mode has not", flags: []string{"--set", "networkPolicy.extraEgressPeers[0].to[0].podSelector.matchLabels.app=bao",
+			"--set", "networkPolicy.extraEgressPeers[0].ports[0].port=8200"}, names: "networkPolicy.extraEgressPeers"},
 		// The warm pool's settings, as sandboxd reads them (loadKubepodPool).
 		{name: "warm pool on is not a yes or no", flags: []string{"--set-string", "podMode.warmPool.enabled=yes"}, names: "podMode.warmPool.enabled"},
 		{name: "warm pool depth 0", flags: []string{"--set", "podMode.warmPool.enabled=true", "--set", "podMode.warmPool.depth=0"}, names: "podMode.warmPool.depth"},

@@ -37,7 +37,7 @@ func (s *Service) RecordClusterJoin(ev cluster.JoinAuditEvent) {
 		result = secretAuditResultSuccess
 	}
 	fields := []string{"route=" + ev.Route, "source=" + ev.Source}
-	for _, kv := range [][2]string{{"token", ev.TokenID}, {"node", ev.NodeID}, {"role", ev.Role}} {
+	for _, kv := range [][2]string{{"proxy", ev.Proxy}, {"token", ev.TokenID}, {"node", ev.NodeID}, {"role", ev.Role}} {
 		if strings.TrimSpace(kv[1]) != "" {
 			fields = append(fields, kv[0]+"="+strings.TrimSpace(kv[1]))
 		}

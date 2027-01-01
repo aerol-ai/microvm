@@ -124,8 +124,5 @@ func (g *gossipNode) setCAKeyHeld(held *bool) bool {
 // timeout. It reads the record when it runs, so a late send carries the
 // newest one.
 func (g *gossipNode) announce(timeout time.Duration) error {
-	if g == nil || g.ml == nil {
-		return nil
-	}
-	return g.ml.UpdateNode(timeout)
+	return g.updateNode(timeout)
 }
