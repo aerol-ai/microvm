@@ -293,6 +293,41 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		nodesRead = err == nil
 		return err
 	}
+	// #2801: the node controller makes no server pod while the spec asks
+	// for trusted proxies and status.joinProxyTarget is unset (a new cell,
+	// or a status wiped): a pod made without it would take no header. The
+	// target is stored first, and the nodes wait for the next pass, which
+	// reads the informer cache the node controller reads too; so the roll
+	// never ends a pod in the pass that sets it either. Before every
+	// refusal and every other step: it reads only the pods and the link
+	// Service, and a pass that stops later (a refused spec) must not stop
+	// a lost server pod from being made again.
+	if joinTargetPending(&c) {
+		if err := readNodes(); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.seedJoinTarget(ctx, &c, nodes); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.updateStatus(ctx, &c, nodes)
+		dropped := meta.FindStatusCondition(c.Status.Conditions, CondJoinProxyTargetStored)
+		meta.RemoveStatusCondition(&c.Status.Conditions, CondJoinProxyTargetStored)
+		if err := r.Status().Update(ctx, &c); err != nil {
+			return ctrl.Result{}, err
+		}
+		if c.Status.JoinProxyTarget == nil {
+			// The write went through and the target did not come back: the
+			// API server dropped it, as a CRD without the field does (one
+			// older than the operator). Every server pod waits for it, so
+			// say so, and try again each minute, not each second.
+			if dropped == nil {
+				r.event(&c, corev1.EventTypeWarning, "JoinProxyTargetDropped", joinProxyTargetDroppedWords)
+			}
+			r.setCondition(&c, CondJoinProxyTargetStored, metav1.ConditionFalse, "FieldDropped", joinProxyTargetDroppedWords)
+			return ctrl.Result{RequeueAfter: time.Minute}, r.Status().Update(ctx, &c)
+		}
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
 	// A started control-only cell with no shared-ring record takes it from
 	// its server pods (#2256), on every pass, refused or not, and before
 	// refuseLabRingInEnterprise, which reads the record (ringFromPods).
@@ -439,23 +474,6 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		// with its Refused condition, in the same update, below. After
 		// syncEdgeHostZoneRisk, so this write carries its condition as
 		// the pass's last write would.
-		r.updateStatus(ctx, &c, nodes)
-		return ctrl.Result{RequeueAfter: time.Second}, r.Status().Update(ctx, &c)
-	}
-	// #2801: the node controller makes no server pod while the spec asks
-	// for trusted proxies and status.joinProxyTarget is unset (a new cell,
-	// or a status wiped): a pod made without it would take no header. The
-	// target is stored first, as the ring record above, and the nodes wait
-	// for the next pass, which reads the informer cache the node
-	// controller reads too. So the roll never ends a pod in the pass that
-	// sets it either.
-	if joinTargetPending(&c) {
-		if err := readNodes(); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.seedJoinTarget(ctx, &c, nodes); err != nil {
-			return ctrl.Result{}, err
-		}
 		r.updateStatus(ctx, &c, nodes)
 		return ctrl.Result{RequeueAfter: time.Second}, r.Status().Update(ctx, &c)
 	}
@@ -699,7 +717,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		logger.Info("keeping the backup schedule failed; retrying", "err", err.Error())
 	}
 	r.updateStatus(ctx, &c, nodes)
-	return ctrl.Result{RequeueAfter: r.resync()}, r.Status().Update(ctx, &c)
+	return r.writeStatusCheckingJoin(ctx, &c, ctrl.Result{RequeueAfter: r.resync()})
 }
 
 // DefaultClusterResync is a steady cell's wait for its next pass. The pass

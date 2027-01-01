@@ -127,6 +127,11 @@ func TestJoinProxyNeverCostsAField(t *testing.T) {
 			with.JoinProxy = "r:ef0c6a94f7e3c89b"
 			keep := with
 			keep.CAKeyHeld, keep.NodeName = nil, ""
+			named := with
+			named.CAKeyHeld, named.JoinProxy = nil, ""
+			if len(Encode(named)) >= len(Encode(keep)) {
+				t.Fatalf("the test record's node_name is no shorter than jp: the copy that keeps it is never tried alone")
+			}
 			if !strings.Contains(string(Encode(with)), `"jp":"r:ef0c6a94f7e3c89b"`) {
 				t.Fatalf("whole record %s lacks jp", Encode(with))
 			}
@@ -140,6 +145,10 @@ func TestJoinProxyNeverCostsAField(t *testing.T) {
 				}
 				if limit >= len(Encode(keep)) && slices.Contains(a, "jp") {
 					t.Fatalf("limit %d: jp dropped though the copy that keeps it fits (%d bytes)", limit, len(Encode(keep)))
+				}
+				// Where jp cannot stay, node_name does if it fits.
+				if limit < len(Encode(keep)) && limit >= len(Encode(named)) && slices.Contains(a, "node_name") {
+					t.Fatalf("limit %d: node_name dropped though the copy that keeps it without jp fits (%d bytes)", limit, len(Encode(named)))
 				}
 			}
 			var back NodeMeta
