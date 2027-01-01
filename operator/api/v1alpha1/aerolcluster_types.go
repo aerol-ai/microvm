@@ -618,11 +618,19 @@ type AerolClusterStatus struct {
 	// +optional
 	JoinProxyHeaderOffAt *metav1.Time `json:"joinProxyHeaderOffAt,omitempty"`
 	// JoinProxyHeaderOnAt is when the operator put the join proxy label on
-	// the link Service (or first found it on). joinProxyTarget says
-	// required only a grace after it: the routers must send the header
-	// before a server needs it. Cleared when the label comes off.
+	// the link Service (or first found it on). Cleared when the label
+	// comes off.
 	// +optional
 	JoinProxyHeaderOnAt *metav1.Time `json:"joinProxyHeaderOnAt,omitempty"`
+	// JoinProxyHeaderRequiredAt is when the join proxy label's value became
+	// required (or was first found so). joinProxyTarget says required only
+	// a grace after it, or while a server runs required already: a router
+	// may send the header to an optional cell only while its own switch is
+	// on, but always to a required one, so the grace counts from the value,
+	// not from when the label came on. Cleared when the value leaves
+	// required.
+	// +optional
+	JoinProxyHeaderRequiredAt *metav1.Time `json:"joinProxyHeaderRequiredAt,omitempty"`
 	// Enrollment is where a remote cell's enrollment token trade stands
 	// (orchestrator.remote.enrollmentTokenSecret).
 	// +optional

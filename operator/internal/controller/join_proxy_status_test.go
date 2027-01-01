@@ -125,7 +125,7 @@ func (w *joinWorld) running(t *testing.T) map[string]serverJoin {
 
 // checkMade holds the two orders for a server made again with env, while
 // the others run as in others: a required server only once the label has
-// been on for the grace, so the routers send the header first; fewer
+// said required for the grace, so the routers send the header first; fewer
 // ranges than another server trusts only once the label has been off for
 // the grace, so the routers have stopped sending it.
 func (w *joinWorld) checkMade(t *testing.T, name string, env map[string]string, others map[string]serverJoin) {
@@ -137,9 +137,11 @@ func (w *joinWorld) checkMade(t *testing.T, name string, env map[string]string, 
 		wasRequired = wasRequired || (len(s.trusted) > 0 && !s.optional)
 	}
 	if tok != "" && !joinproxy.TokenOptional(tok) && !wasRequired {
-		at := w.c.Status.JoinProxyHeaderOnAt
-		if !on || at == nil || w.now.Before(at.Add(joinProxyLabelGrace)) {
-			t.Fatalf("%s made required at %s with the label %q (on at %v): the routers may not send the header yet", name, w.now, label, at)
+		// A router sends to an optional cell only with its switch on, so
+		// only the label saying required, for the grace, proves it sends.
+		at := w.c.Status.JoinProxyHeaderRequiredAt
+		if !on || label != "required" || at == nil || w.now.Before(at.Add(joinProxyLabelGrace)) {
+			t.Fatalf("%s made required at %s with the label %q (required since %v): the routers may not send the header yet", name, w.now, label, at)
 		}
 	}
 	made, _ := joinproxy.ParseTrusted(env[envJoinTrustedProxies])
@@ -259,27 +261,31 @@ func TestJoinProxyLabelTiming(t *testing.T) {
 		t.Fatalf("status = %+v", s)
 	}
 
-	// optional → required: the target stays optional until the label has
-	// been on for the grace, saying so; then each server goes required,
-	// each restart naming only the mode.
-	onAt := w.c.Status.JoinProxyHeaderOnAt
+	// optional → required, after hours of optional (a28cba2): the label
+	// says required in the pass the spec does, and the target waits the
+	// grace from then, not from when the label came on hours ago; then
+	// each server goes required, each restart naming only the mode.
+	w.now = w.now.Add(5 * time.Hour)
+	w.pass(t)
 	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: a, ProxyHeader: "required"})
-	w.now = onAt.Add(joinProxyLabelGrace - time.Second)
+	t0 := w.now
 	if w.pass(t) != "" {
-		t.Fatal("a server went required within the grace")
+		t.Fatal("a server went required in the pass the spec asked for it")
 	}
-	if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, "the servers run proxyHeader optional until "+onAt.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339)) {
+	if l, _ := w.label(t); l != "required" || w.c.Status.JoinProxyHeaderRequiredAt == nil || !w.c.Status.JoinProxyHeaderRequiredAt.Time.Equal(t0) {
+		t.Fatalf("the spec asks for required: label %q, required since %v, want now", l, w.c.Status.JoinProxyHeaderRequiredAt)
+	}
+	if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, "the servers run proxyHeader optional until "+t0.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339)) {
 		t.Fatalf("within the grace: condition %s %q", st, msg)
 	}
-	w.made = 0
-	w.now = onAt.Add(joinProxyLabelGrace)
-	// The label says required in the pass the target does, before any
-	// server runs it (Fable P3-1).
-	if w.pass(t) != "" {
-		t.Fatal("a server went required in the pass the target did")
+	w.now = t0.Add(joinProxyLabelGrace - time.Second)
+	if w.pass(t) != "" || w.c.Status.JoinProxyTarget.ProxyHeader != "optional" {
+		t.Fatalf("within the grace: target %+v", w.c.Status.JoinProxyTarget)
 	}
-	if l, _ := w.label(t); l != "required" || w.c.Status.JoinProxyTarget.ProxyHeader != "required" {
-		t.Fatalf("the target turned %q and the label says %q", w.c.Status.JoinProxyTarget.ProxyHeader, l)
+	w.made = 0
+	w.now = t0.Add(joinProxyLabelGrace)
+	if w.pass(t) != "" || w.c.Status.JoinProxyTarget.ProxyHeader != "required" {
+		t.Fatalf("at the grace: target %+v, and no restart in the pass it changes", w.c.Status.JoinProxyTarget)
 	}
 	for i := 0; w.made == 0 && i < 4; i++ {
 		w.pass(t)
@@ -332,12 +338,23 @@ func TestJoinProxyLabelTiming(t *testing.T) {
 
 // required straight from no header (the chart's default mode) goes
 // through optional on its own: no server is made required until every
-// server took the header as optional, the label came on, and the grace
-// passed.
+// server took the header as optional, the label came on saying required,
+// and the grace passed from then.
 func TestJoinProxyStagesRequired(t *testing.T) {
 	w := newJoinWorld(t, nil, nil, false)
 	w.pass(t)
 	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})
+	// The label comes on already saying required (a28cba2): the grace
+	// counts from that pass.
+	first := ""
+	for i := 0; first == "" && i < 20; i++ {
+		w.now = w.now.Add(20 * time.Second)
+		w.pass(t)
+		first, _ = w.label(t)
+	}
+	if at := w.c.Status.JoinProxyHeaderRequiredAt; first != "required" || at == nil || !at.Time.Equal(w.now) {
+		t.Fatalf("the label came on as %q, required since %v, want required from now", first, at)
+	}
 	w.settle(t, "none → required", 20*time.Second, 6)
 	w.runs(t, "10.40.102.0/28", "required")
 	if l, _ := w.label(t); l != "required" {
@@ -922,9 +939,9 @@ func TestRefusedCellStillSeedsTheJoinTarget(t *testing.T) {
 	}
 }
 
-// A label that cannot be set to required never takes servers that run
-// required down to optional: only a target no server runs yet waits at
-// optional for the label.
+// A label that cannot be set to required starts no clock toward required:
+// a target no server runs yet waits at optional for the label, and servers
+// that run required already stay required (no roll down and back up).
 func TestJoinProxyFailedLabelKeepsRequired(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -937,8 +954,8 @@ func TestJoinProxyFailedLabelKeepsRequired(t *testing.T) {
 	build := func(t *testing.T, header string) (*ClusterReconciler, *v1.AerolCluster, []v1.AerolNode, []aerolapi.Node) {
 		t.Helper()
 		c := bootstrapped(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}))
-		// The label has been on for an hour, as optional: the target may
-		// say required, so the label must say it too.
+		// The label has been on for an hour, as optional: the spec asks
+		// for required, so the label must say it, and the write fails.
 		at := metav1.NewTime(now.Add(-time.Hour))
 		c.Status.JoinProxyHeaderOnAt = &at
 		objs := []client.Object{c, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: LinkService("prod"), Namespace: testNS,
@@ -966,7 +983,7 @@ func TestJoinProxyFailedLabelKeepsRequired(t *testing.T) {
 	// The servers run optional: the target waits at optional for the label.
 	r, c, nodes, members = build(t, "optional")
 	p := r.syncJoinProxy(ctx, c, nodes, members, true)
-	if tg := c.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "optional" || !strings.Contains(p.why, "once the join proxy label on the link Service says required") {
+	if tg := c.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "optional" || !strings.Contains(p.why, "the join proxy label says required, then for") {
 		t.Fatalf("optional servers, a failed label write: target %+v, pass %+v", tg, p)
 	}
 }
