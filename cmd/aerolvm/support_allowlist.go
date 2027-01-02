@@ -444,7 +444,7 @@ var supportEventReasons = supportWords(
 	"AuditExportBehind", "Bootstrapped", "CellLimitsFileNotWritten", "CellLimitsRestart", "CellLimitsStuck", "Decommission", "EvacuateRefused", "FailoverIncomplete",
 	"DataRingKeyRetired", "DataRingOverride", "DataRingRecordRebuilt", "DataRingRefused",
 	"DataRingReplaced", "DataRingRewrapFailed", "DataRingRewrapStarted", "DataRingRewrapped",
-	"DataRingRotated", "SecretNotOurs", "GatewayLeaving",
+	"DataRingRotated", "SecretNotOurs", "GatewayLeaving", "GatewaySettingsReplace", "GatewaySettingsStuck",
 	"ImagesNotPinned", "ImagesPinned", "ImagesUnchecked", "NodeAdded", "OperatorVersionNotReported", "PodEnded",
 	// The join proxy label on the link Service, and its warning
 	// (join_proxy_status.go).

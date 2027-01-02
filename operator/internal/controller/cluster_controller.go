@@ -699,6 +699,11 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.syncCellLimits(ctx, &c, api, nodes, members, merr == nil, upErr == nil); err != nil {
 		logger.Info("keeping the servers' cell limits failed; retrying", "err", err)
 	}
+	// The gateways' chart settings (#2803): reported, and replaced one at
+	// a time in roll mode, after the upgrade step, whose rollout it reads.
+	if err := r.syncGatewaySettings(ctx, &c, nodes, upErr == nil); err != nil {
+		logger.Info("keeping the gateways' chart settings failed; retrying", "err", err)
+	}
 	if limitsErr != nil && trialOf(&c) != nil {
 		// Last: the pods may all match, but a server that reads the file
 		// runs the file's caps, and the file is not the spec's.
@@ -1268,7 +1273,10 @@ func (r *ClusterReconciler) ensureGateways(ctx context.Context, c *v1.AerolClust
 	perZone := map[string]int{}
 	var live []v1.AerolNode
 	for _, n := range nodes {
-		if n.Spec.Role == v1.RoleGateway && !ended(n) && n.Annotations[v1.AnnotationDecommission] != "true" {
+		// A gateway the chart-settings roll replaces (AnnotationReplace)
+		// is not live: its replacement is made first, and it is never a
+		// surplus to retire (gateway_settings.go retires it).
+		if n.Spec.Role == v1.RoleGateway && !ended(n) && n.Annotations[v1.AnnotationDecommission] != "true" && n.Annotations[AnnotationReplace] == "" {
 			perZone[n.Spec.Zone]++
 			live = append(live, n)
 		}

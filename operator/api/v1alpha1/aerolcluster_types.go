@@ -123,6 +123,19 @@ type ChartSettingsRollSpec struct {
 	// +kubebuilder:validation:Enum=report;roll
 	// +optional
 	Servers string `json:"servers,omitempty"`
+	// Gateways: report (empty too) only says which gateways differ, in
+	// the GatewayPodsCurrent condition. roll also replaces each such
+	// gateway, one at a time: a new one first, then the old one goes, its
+	// open connections cut after 45 s.
+	// +kubebuilder:validation:Enum=report;roll
+	// +optional
+	Gateways string `json:"gateways,omitempty"`
+	// GatewayReplaceEvery is the least time between two gateway
+	// replaces: 72h when unset, and never under 1h. A new gateway issues
+	// again, on first use, the certificate of each custom domain it
+	// serves, and the ACME CA limits how often one name gets one.
+	// +optional
+	GatewayReplaceEvery *metav1.Duration `json:"gatewayReplaceEvery,omitempty"`
 }
 
 // The values of ChartSettingsRollSpec's fields.

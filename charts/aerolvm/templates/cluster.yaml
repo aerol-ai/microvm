@@ -407,8 +407,16 @@ spec:
   {{- if not (has $settingsRoll (list "report" "roll")) }}
   {{- fail (printf "cluster.chartSettingsRoll.servers is report or roll, got %q" $settingsRoll) }}
   {{- end }}
+  {{- $gatewaysRoll := (dig "chartSettingsRoll" "gateways" "report" .Values.cluster) | toString }}
+  {{- if not (has $gatewaysRoll (list "report" "roll")) }}
+  {{- fail (printf "cluster.chartSettingsRoll.gateways is report or roll, got %q" $gatewaysRoll) }}
+  {{- end }}
   chartSettingsRoll:
     servers: {{ $settingsRoll }}
+    gateways: {{ $gatewaysRoll }}
+    {{- with dig "chartSettingsRoll" "gatewayReplaceEvery" "" .Values.cluster }}
+    gatewayReplaceEvery: {{ . | quote }}
+    {{- end }}
   {{- /* dig: values kept from an older release (--reuse-values) have no
   cluster.upgrade, and unset is true. */}}
   upgrade:

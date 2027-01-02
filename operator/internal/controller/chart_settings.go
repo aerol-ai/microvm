@@ -72,6 +72,13 @@ type chartSetting struct {
 	// want names. A limit a LimitRange or a webhook adds is not drift; a
 	// limit taken out of the values reaches servers on their next make.
 	resources bool
+	// containers are more containers whose resources it sets, compared
+	// the same way ("edge": edge.resources).
+	containers []string
+	// structural: a difference changes what the pod is (the edge
+	// container there or not), not a value in it. It is reported, and no
+	// roll acts on it: such a pod changes on its next make.
+	structural bool
 	// account: the pod's service account.
 	account bool
 	// extraEnv: the keys in AnnotationExtraEnvKeys, the template's and
@@ -111,9 +118,11 @@ var missingNotes = map[string]string{
 	"SB_CONTAINER_RUNTIME": "SB_CONTAINER_RUNTIME missing: a create that names no runtime is placed with sandboxd's own default, whatever worker.defaultRuntime says",
 }
 
-// serverChart is one pass's read of the chart's server template.
-type serverChart struct {
-	tpl corev1.PodTemplateSpec
+// roleChart is one pass's read of the chart's template for one role.
+type roleChart struct {
+	// role is TemplateServer ("" too) or TemplateGateway.
+	role string
+	tpl  corev1.PodTemplateSpec
 	// ok: tpl was read and parsed. Without it nothing is compared, and
 	// nothing reads as drift.
 	ok bool
@@ -122,17 +131,21 @@ type serverChart struct {
 	// held is why every roll waits (the ConfigMap is not the spec's
 	// digest), or "".
 	held string
-	// roll: the cell asks for the roll (spec.chartSettingsRoll.servers).
+	// roll: the cell asks for the role's roll (spec.chartSettingsRoll).
 	roll bool
 	// want is the chart part of the roll's want, cell-wide, set by the
 	// first pod compared; "" until then.
 	want string
 }
 
-// readServerChart reads the chart's server template for c, and whether it
-// is the one spec.podTemplatesDigest names.
-func (r *ClusterReconciler) readServerChart(ctx context.Context, c *v1.AerolCluster) *serverChart {
-	sc := &serverChart{roll: c.Spec.ChartSettingsRoll.Servers == v1.ChartSettingsRoll}
+// readRoleChart reads the chart's template for role in c, and whether the
+// ConfigMap is the one spec.podTemplatesDigest names.
+func (r *ClusterReconciler) readRoleChart(ctx context.Context, c *v1.AerolCluster, role string) *roleChart {
+	mode := c.Spec.ChartSettingsRoll.Servers
+	if role == TemplateGateway {
+		mode = c.Spec.ChartSettingsRoll.Gateways
+	}
+	sc := &roleChart{role: role, roll: mode == v1.ChartSettingsRoll}
 	cm, name, err := r.podTemplates(ctx, c.Namespace)
 	switch {
 	case err != nil:
@@ -143,15 +156,54 @@ func (r *ClusterReconciler) readServerChart(ctx context.Context, c *v1.AerolClus
 		return sc
 	}
 	if d := c.Spec.PodTemplatesDigest; d != "" && d != podTemplatesDigest(cm) {
-		sc.held = fmt.Sprintf("the pod templates the operator reads (ConfigMap %s) are not the ones spec.podTemplatesDigest names: a helm upgrade still being applied, or the ConfigMap edited by hand. No server is made again until they match", name)
+		sc.held = fmt.Sprintf("the pod templates the operator reads (ConfigMap %s) are not the ones spec.podTemplatesDigest names: a helm upgrade still being applied, or the ConfigMap edited by hand. No %s is made again until they match", name, sc.noun(false))
 	}
-	tpl, err := ParsePodTemplate(cm.Data[TemplateServer])
+	tpl, err := ParsePodTemplate(cm.Data[sc.template()])
 	if err != nil {
-		sc.why = fmt.Sprintf("the server template in %s does not parse: %v", name, err)
+		sc.why = fmt.Sprintf("the %s template in %s does not parse: %v", sc.template(), name, err)
 		return sc
 	}
 	sc.tpl, sc.ok = tpl, true
 	return sc
+}
+
+func (sc *roleChart) template() string {
+	if sc.role == "" {
+		return TemplateServer
+	}
+	return sc.role
+}
+
+// noun is the role's pods' word, one or many.
+func (sc *roleChart) noun(many bool) string {
+	switch {
+	case sc.template() == TemplateGateway && many:
+		return "gateways"
+	case sc.template() == TemplateGateway:
+		return "gateway"
+	case many:
+		return "servers"
+	}
+	return "server"
+}
+
+// settings is the role's list.
+func (sc *roleChart) settings() []chartSetting {
+	if sc.template() == TemplateGateway {
+		return gatewayChartSettings
+	}
+	return serverChartSettings
+}
+
+// podDrift is how one pod differs from the chart, by setting.
+type podDrift struct {
+	// settings are the listed settings that differ, in list order.
+	settings []string
+	// notes say plainly what the pod runs without (missingNotes).
+	notes []string
+	// structural are the settings whose difference is structural: no
+	// roll acts on the pod for them.
+	structural []string
 }
 
 // podTemplatesDigest is the chart's spec.podTemplatesDigest of cm: the
@@ -168,13 +220,14 @@ func podTemplatesDigest(cm *corev1.ConfigMap) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// drift names, in list order, the settings on which server n's pod differs
-// from what a pod made now would get, with a plain note for each variable
-// in missingNotes the pod has none of. It also sets sc.want, the first
-// time. nil, nil, "" when they match; why when it cannot tell.
-func (sc *serverChart) drift(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod, shared bool) ([]string, []string, string) {
+// drift says, by setting, how node n's pod differs from what a pod made
+// now would get, with a plain note for each variable in missingNotes the
+// pod has none of. It also sets sc.want, the first time. A zero podDrift
+// and "" when they match; why when it cannot tell.
+func (sc *roleChart) drift(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod, shared bool) (podDrift, string) {
+	var d podDrift
 	if !sc.ok {
-		return nil, nil, sc.why
+		return d, sc.why
 	}
 	version := newNodeVersion(c)
 	if v := n.Annotations[AnnotationAgentVersion]; v != "" {
@@ -185,17 +238,18 @@ func (sc *serverChart) drift(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Po
 	// A joining pod's setup container gets a join URL and CA, which the
 	// cluster controller does not hold: placeholders, as only that
 	// container reads them, and it is never compared.
-	in := StampInput{Cluster: c, Node: n, Namespace: pod.Namespace, Version: version, PVC: PVCName(n.Name),
-		LogPVC: podClaim(pod, RaftLogVolume), SharedOperator: shared,
+	in := StampInput{Cluster: c, Node: n, Namespace: pod.Namespace, Version: version, SharedOperator: shared,
 		JoinURL: "https://join.compare.invalid", JoinCA: []byte("compare")}
+	if sc.template() == TemplateServer {
+		in.PVC, in.LogPVC = PVCName(n.Name), podClaim(pod, RaftLogVolume)
+	}
 	made, err := Stamp(*sc.tpl.DeepCopy(), in)
 	if err != nil {
-		return nil, nil, "a pod made now would not stamp: " + err.Error()
+		return d, "a pod made now would not stamp: " + err.Error()
 	}
 	keys := extraEnvKeys(sc.tpl.Annotations, pod.Annotations)
-	var out, notes []string
 	wantAll := map[string]string{}
-	for _, s := range serverChartSettings {
+	for _, s := range sc.settings() {
 		if s.specOwnedOnControlOnly && controlOnly(c) {
 			continue
 		}
@@ -217,18 +271,22 @@ func (sc *serverChart) drift(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Po
 			if want[k] != have[k] {
 				differs = true
 				if note, ok := missingNotes[strings.TrimPrefix(k, "env:")]; ok && have[k] == "" {
-					notes = append(notes, note)
+					d.notes = append(d.notes, note)
 				}
 			}
 		}
-		if differs {
-			out = append(out, s.values)
+		switch {
+		case differs && s.structural:
+			d.structural = append(d.structural, s.values)
+			d.settings = append(d.settings, s.values)
+		case differs:
+			d.settings = append(d.settings, s.values)
 		}
 	}
 	if sc.want == "" {
 		sc.want = chartWant(wantAll)
 	}
-	return out, notes, ""
+	return d, ""
 }
 
 // ownedByOperator reports a field Stamp sets over the template's value:
@@ -283,12 +341,11 @@ func settingFields(s chartSetting, spec *corev1.PodSpec, extraKeys []string) map
 		}
 	}
 	if s.resources && agent >= 0 {
-		res := spec.Containers[agent].Resources
-		for name, q := range res.Requests {
-			out["res:requests."+string(name)] = strconv.FormatInt(q.MilliValue(), 10)
-		}
-		for name, q := range res.Limits {
-			out["res:limits."+string(name)] = strconv.FormatInt(q.MilliValue(), 10)
+		addResources(out, "res:", spec.Containers[agent].Resources)
+	}
+	for _, name := range s.containers {
+		if i := containerIndex(spec.Containers, name); i >= 0 {
+			addResources(out, "res:"+name+":", spec.Containers[i].Resources)
 		}
 	}
 	if s.account {
@@ -296,6 +353,16 @@ func settingFields(s chartSetting, spec *corev1.PodSpec, extraKeys []string) map
 		out["sa"] = cmpOr(spec.ServiceAccountName, "default")
 	}
 	return out
+}
+
+// addResources puts res's requests and limits in out, in thousandths.
+func addResources(out map[string]string, prefix string, res corev1.ResourceRequirements) {
+	for name, q := range res.Requests {
+		out[prefix+"requests."+string(name)] = strconv.FormatInt(q.MilliValue(), 10)
+	}
+	for name, q := range res.Limits {
+		out[prefix+"limits."+string(name)] = strconv.FormatInt(q.MilliValue(), 10)
+	}
 }
 
 func envFieldValue(e corev1.EnvVar) string {
@@ -379,7 +446,7 @@ type serverDrift struct {
 
 // reportServerChart sets ServerPodsCurrent from one pass's comparison.
 // compared counts the servers compared; unknown is why some could not be.
-func (r *ClusterReconciler) reportServerChart(c *v1.AerolCluster, sc *serverChart, servers, compared int, drifted []serverDrift, unknown string) {
+func (r *ClusterReconciler) reportServerChart(c *v1.AerolCluster, sc *roleChart, servers, compared int, drifted []serverDrift, unknown string) {
 	switch {
 	case servers == 0:
 		meta.RemoveStatusCondition(&c.Status.Conditions, CondServerPodsCurrent)

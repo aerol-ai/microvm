@@ -1275,8 +1275,14 @@ cluster:
   #   roll:   the operator also makes each such server again, one at a
   #           time, the leader last, as for the AerolCluster's own server
   #           settings (condition CellLimitsInSync).
+  #   A gateway is not made again in place: roll makes a new gateway
+  #   first, then the old one goes, its open connections cut after 45 s.
+  #   A new gateway issues again the certificate of each custom domain it
+  #   serves, so at most one gateway is replaced per gatewayReplaceEvery.
   chartSettingsRoll:
     servers: report
+    gateways: report
+    gatewayReplaceEvery: 72h
   servers:
     count: 3
     storage:
