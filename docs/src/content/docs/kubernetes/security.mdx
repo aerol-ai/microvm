@@ -507,7 +507,7 @@ The network test runs a command inside each test sandbox. It skips a runtime, wi
 
 A skip does not fail the run, and the other runtimes are still tested. So on a confidential pool, keep `gvisor` in `--probe-runtimes`. If no runtime could be tested at all, the run fails.
 
-The test sandboxes need an AerolVM login. A remote cell gets its API tokens from Aerol's orchestrator, so its installer has none yet. For that case, `--no-probes` leaves the test sandboxes out. Every other rule runs as usual. Each line that needs a test sandbox is then a `SKIP` that says `--no-probes`, so the run does not claim the walls were tested. Run verify again without it once you can log in.
+The test sandboxes need an AerolVM login. On a remote cell, your gateways make the API tokens, for someone who signed in at a gateway with your identity provider. Right after the install, nobody has signed in yet, so the installer has no token. For that case, `--no-probes` leaves the test sandboxes out. Every other rule runs as usual. Each line that needs a test sandbox is then a `SKIP` that says `--no-probes`, so the run does not claim the walls were tested. Run verify again without it once you have a token from a gateway: see [Sign in and make a sandbox](/kubernetes/managed-cell/#step-3-sign-in-and-make-a-sandbox).
 
 If you run a plain Nitro pool beside a confidential one, for example while you roll out a change, the `firecracker-nitro` test sandbox always lands on the plain pool, so only the plain pool's walls are tested.
 
