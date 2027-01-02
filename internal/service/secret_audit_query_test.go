@@ -347,6 +347,28 @@ func TestListSecretAuditFanoutHasBoundedWorkersAndCompleteCoverage(t *testing.T)
 	}
 }
 
+// cancelingAuditFetcher ends the caller's context at its first call, so
+// the context ends during the peer fan-out and never before it. Every
+// call then returns the context's error.
+type cancelingAuditFetcher struct {
+	cancel context.CancelFunc
+	calls  atomic.Int32
+}
+
+func (f *cancelingAuditFetcher) FetchSandboxAuditFromPeer(ctx context.Context, _ string, _ string, _ int, _, _, _, _ string) (cluster.AuditPeerPage, error) {
+	f.calls.Add(1)
+	f.cancel()
+	<-ctx.Done()
+	return cluster.AuditPeerPage{}, ctx.Err()
+}
+
+// The caller's context ending during the peer fan-out marks every peer
+// that did not answer, and every peer not yet asked, as missing, and the
+// query still answers with its local rows. The context ends at the fan-out's
+// first peer call, not after a wall-clock 10 ms: that deadline also covered
+// the local read, which runs first with the same context and took up to
+// about 6 ms under -race on an idle machine, so a busy CI runner failed
+// the query itself with "context deadline exceeded" (#2838).
 func TestListSecretAuditDeadlineMarksUnscheduledPeersMissing(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "state.db")
@@ -370,6 +392,9 @@ func TestListSecretAuditDeadlineMarksUnscheduledPeersMissing(t *testing.T) {
 	for i := range peerCount {
 		auditNodes = append(auditNodes, fmt.Sprintf("worker-%03d", i))
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fetcher := &cancelingAuditFetcher{cancel: cancel}
 	s := &Service{
 		cfg:   config.Config{DBPath: dbPath},
 		store: st,
@@ -377,18 +402,22 @@ func TestListSecretAuditDeadlineMarksUnscheduledPeersMissing(t *testing.T) {
 			Noop: cluster.NewNoop("self", "http://self", ""), members: members,
 			acl: cluster.AuditACL{SandboxID: "sb-timeout", AuditNodeIDs: auditNodes}, aclExists: true,
 		},
-		testAuditFetcher: &boundedAuditFetcher{delay: time.Second},
+		testAuditFetcher: fetcher,
 	}
 	t.Cleanup(s.CloseSecretAuditSink)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
 
 	page, err := s.ListSecretAudit(ctx, "sb-timeout", SecretAuditQuery{})
 	if err != nil {
 		t.Fatalf("ListSecretAudit: %v", err)
 	}
+	if fetcher.calls.Load() == 0 {
+		t.Fatal("no peer was asked: the context must end during the fan-out")
+	}
 	if !page.Coverage.Partial || len(page.Coverage.Missing) != peerCount {
 		t.Fatalf("coverage = %+v, every unanswered peer must be explicit", page.Coverage)
+	}
+	if !slices.Equal(page.Coverage.Answered, []string{"self"}) {
+		t.Fatalf("answered = %v, want only this node", page.Coverage.Answered)
 	}
 }
 
