@@ -170,3 +170,65 @@ func TestRecipientKeyIsBounded(t *testing.T) {
 		}
 	}
 }
+
+// The AerolCluster's durations take Go durations only (#2825), in both CRD
+// copies: 3d and 72 (no unit) are refused, as the API server's pattern
+// check (Go's regexp) refuses them, and the usual forms pass.
+func TestDurationFieldsTakeGoDurationsOnly(t *testing.T) {
+	paths := [][]string{
+		{"spec", "workerPools", "[]", "maxMachineAge"},
+		{"spec", "workerPools", "[]", "decommission", "drainWindow"},
+		{"spec", "workerPools", "[]", "decommission", "deadline"},
+	}
+	for _, file := range []string{"../config/crd/aerolvm.io_aerolclusters.yaml", "../../charts/aerolvm/crds/aerolvm.io_aerolclusters.yaml"} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := yaml.Unmarshal(raw, &crd); err != nil || len(crd.Spec.Versions) != 1 || crd.Spec.Versions[0].Schema == nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		for _, path := range paths {
+			s := crd.Spec.Versions[0].Schema.OpenAPIV3Schema
+			for _, step := range path {
+				if s == nil {
+					break
+				}
+				if step == "[]" {
+					if s.Items == nil {
+						s = nil
+						break
+					}
+					s = s.Items.Schema
+					continue
+				}
+				next, ok := s.Properties[step]
+				if !ok {
+					s = nil
+					break
+				}
+				s = &next
+			}
+			if s == nil || s.Pattern == "" || s.MaxLength == nil || *s.MaxLength != 64 || s.MinLength == nil || *s.MinLength != 1 || len(s.XValidations) != 1 {
+				t.Fatalf("%s: %v has no pattern, maxLength 64, minLength 1 and one CEL rule", file, path)
+			}
+			re := regexp.MustCompile(s.Pattern)
+			takes := func(v string) bool {
+				return re.MatchString(v) && int64(len(v)) >= *s.MinLength && int64(len(v)) <= *s.MaxLength
+			}
+			for _, v := range []string{"720h", "15m", "90s", "1h30m", "1.5h", "500ms", "0"} {
+				if !takes(v) {
+					t.Errorf("%s %v: %q refused", file, path, v)
+				}
+			}
+			// 100000000000h and 2562048h overflow Go's duration, and so does
+			// the sum of three parts each in bounds.
+			for _, v := range []string{"3d", "72", "", "00", "1w", "-5m", "15 m", "h", "100000000000h", "2562048h", "999999h999999h999999h"} {
+				if takes(v) {
+					t.Errorf("%s %v: %q passed", file, path, v)
+				}
+			}
+		}
+	}
+}

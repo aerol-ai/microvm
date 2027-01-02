@@ -98,6 +98,24 @@ Watch it: `kubectl -n aerolvm-system get aerolcluster` shows `VERSION` (wanted) 
 
 **Privilege mode, from v0.7.9.** The chart's default `privilegeMode` changes from `single` to `auto`. With `helm upgrade`, `auto` reads the workers the cluster has and keeps their mode. So an install made before v0.7.9 stays `single`, new workers included. A new install gets `split`. It gets `single` with Firecracker on. It also gets `single` over a state volume that may hold an earlier install's database. That is a claim that exists before the install, or a kind such as `hostPath`. If that volume is new and empty, or one a split worker used, set `privilegeMode: split`. `helm template` cannot read the cluster, so there `auto` renders `single`. An install that Argo CD renders keeps `single`. A new one needs `privilegeMode: split` set (see [GitOps with Argo CD](#gitops-with-argo-cd)). Flux runs `helm install` and `helm upgrade`, so `auto` works there. In split, gVisor moves with memory are off unless you set `worker.gvisor.checkpointMoves: true`. An S3 mount needs its own keys. See [Switch the privilege mode](#switch-the-privilege-mode) to move it later.
 
+**A duration the operator cannot read.** Older CRDs took any text for a worker pool's `maxMachineAge`, `decommission.drainWindow` and `decommission.deadline`. A value such as `3d` was stored. The operator then cannot read the list of AerolClusters: it logs a decode error for the list (such as `time: unknown unit "d" in duration "3d"`), and every cell it watches stops reconciling, not only the one with the bad value. The new CRD refuses such a value, but one already stored stays until you change it.
+
+To find it, list the cells and look at those three fields in each worker pool:
+
+```bash title="Your machine"
+kubectl get aerolclusters -A -o yaml
+```
+
+To fix it, set the value in your Helm values to a Go duration (`72h`, not `3d`) and run `helm upgrade`. To fix it first, or on a cell that Helm does not manage, patch the one field. Use a JSON patch: a merge patch would replace the whole `workerPools` list.
+
+```bash title="Your machine"
+kubectl -n aerolvm-system patch aerolcluster <name> --type=json -p '[{"op": "replace", "path": "/spec/workerPools/0/maxMachineAge", "value": "72h"}]'
+```
+
+In the path, the `0` after `workerPools` is the pool's place in the list, counting from 0. The other two fields are at `/spec/workerPools/<i>/decommission/drainWindow` and `/spec/workerPools/<i>/decommission/deadline`, where `<i>` is that place.
+
+On Kubernetes 1.30 and later, a value already stored does not block a change to the other fields, so each patch goes through while another field is still bad. Fix each bad field the same way.
+
 **Pod mode:** a sandbox pod keeps the name it was made with. So after the upgrade to pod names of the form `<sandbox-id>-0`, pods made before keep their old names until the sandbox is deleted, and on EKS they share one network policy group. Finish the upgrade on every worker, then make those sandboxes again. See [Pod mode upgrades](/kubernetes/pod-mode/#upgrades).
 
 **To roll back**, run `helm upgrade` again with the old `--version`, or set `cluster.version` back. A `helm rollback` works too, and keeps the newer CRDs: their new fields do no harm to an older operator. The operator checks the old version's signed image list before it rolls back. A release made before signed image lists has none. Rolling back to it still works if your cluster ran it when the operator first checked (see [Signed images](/kubernetes/security/#signed-images)). Any other such release waits, and the `ImagesPinned` condition says why.
