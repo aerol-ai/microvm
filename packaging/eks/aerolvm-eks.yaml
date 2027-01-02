@@ -2962,14 +2962,19 @@ Resources:
                   # update that gives a cell made with no identity file one,
                   # verify names the gateways made before the file and the
                   # step that makes them read it (#2819); NoSignIn is gone by
-                  # then. At most three, cut to fit CloudFormation's answer.
-                  local vst=() warned
+                  # then. At most three, cut to fit CloudFormation's answer,
+                  # the sign-in rule's first: verify lists it sixth, and it
+                  # holds the step this output is for. Its name is the CLI's
+                  # k8sRuleIdentity (TestEKSStackIdentityFileParts).
+                  local vst=() warned signin="a remote cell's gateways have an identity file"
                   { aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --no-probes 2>&1 >&3 3>&- |
                     tee /tmp/aerolvm-verify.err >&2 3>&-; vst=("${PIPESTATUS[@]}"); } 3>&1 || true
                   if [ "${vst[0]:-1}" -ne 0 ]; then
                     verify="failed: read the installer log (log group ${LOG_GROUP})"
                   fi
-                  warned="$(sed -n 's/^aerolvm: warning: //p' /tmp/aerolvm-verify.err | head -n 3 | tr '\n' ' ')"
+                  warned="$(sed -n 's/^aerolvm: warning: //p' /tmp/aerolvm-verify.err |
+                    awk -v k="$signin" 'index($0, k) == 1 { print; next } { rest[++n] = $0 } END { for (i = 1; i <= n; i++) print rest[i] }' |
+                    awk 'NR <= 3' | tr '\n' ' ')" || true
                   [ -z "$warned" ] || verify="${verify}. Warnings: ${warned:0:1500}"
                 else
                   verify="not run: the aerolvm CLI ${AEROLVM_VERSION} has no k8s verify --no-probes, and verify's sandbox probes need an API token from one of the cell's gateways; run it after aerolvm login at a gateway"

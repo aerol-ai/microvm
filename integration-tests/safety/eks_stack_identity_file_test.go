@@ -122,6 +122,15 @@ func TestEKSStackIdentityFileParts(t *testing.T) {
 			t.Errorf("the installer does not run %s", s)
 		}
 	}
+	// The installer puts verify's sign-in warning first in InstallCheck by
+	// the start of its rule's name, which is the CLI's k8sRuleIdentity.
+	const signin = "a remote cell's gateways have an identity file"
+	if !strings.Contains(script, `signin="`+signin+`"`) {
+		t.Errorf("the installer no longer picks out verify's warning %q", signin)
+	}
+	if !strings.Contains(readRepoFile(t, "cmd", "aerolvm", "k8s_identity.go"), `k8sRuleIdentity = "`+signin) {
+		t.Errorf("the CLI's k8sRuleIdentity no longer starts %q: the installer would not put its warning first", signin)
+	}
 
 	// The outputs: sign in at your own gateway, never at Aerol's side.
 	outs := node(stack, "Outputs")
@@ -275,6 +284,25 @@ func TestEKSStackIdentityFileInstallCases(t *testing.T) {
 			status: "SUCCESS",
 			verify: "passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login at a gateway to test the sandboxes' walls. " +
 				"Warnings: a remote cell's gateways have an identity file, so people can sign in: aerolvm-gateway-abc: made before the identity file",
+		},
+		{
+			// Verify lists the sign-in rule after others. InstallCheck keeps
+			// three warnings, the sign-in one first, then the others in order.
+			name: "verify warns more than three times: the sign-in warning first", env: map[string]string{"IDENTITY_FILE_S3_URI": uri},
+			extra: map[string]string{"STUB_IDENTITY_FILE": stackIdentityFile,
+				"STUB_VERIFY_WARN": "rule one: a|rule two: b|rule three: c|rule four: d|rule five: e|" +
+					"a remote cell's gateways have an identity file, so people can sign in: gw-1: made before the identity file"},
+			status: "SUCCESS",
+			verify: "passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login at a gateway to test the sandboxes' walls. " +
+				"Warnings: a remote cell's gateways have an identity file, so people can sign in: gw-1: made before the identity file rule one: a rule two: b",
+		},
+		{
+			name: "verify warns more than three times, none of sign-in", env: map[string]string{"IDENTITY_FILE_S3_URI": uri},
+			extra: map[string]string{"STUB_IDENTITY_FILE": stackIdentityFile,
+				"STUB_VERIFY_WARN": "rule one: a|rule two: b|rule three: c|rule four: d"},
+			status: "SUCCESS",
+			verify: "passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login at a gateway to test the sandboxes' walls. " +
+				"Warnings: rule one: a rule two: b rule three: c",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

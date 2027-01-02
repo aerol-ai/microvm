@@ -309,8 +309,9 @@ stack when:
   update, before anything paid is made). Its role may read that one
   object (`aerolvm-input-check-identity`). Without `s3:ListBucket`, S3
   answers a missing key 403, like a refused one; the message says both.
-  A 403 is tried again a few times first, while a new role's policy
-  takes hold;
+  A 403 is tried again for about 15 seconds first, while a new role's
+  policy takes hold. A policy slower than that gets a file that is there
+  refused; nothing is made or paid yet, so trying again is enough;
 - only one of `Domain` and `AcmeDnsHost` is set (`check_edge`);
 - with AWS roles for sandboxes on, this account's S3 Block Public Access
   has `BlockPublicPolicy` or `RestrictPublicBuckets` on (`check_issuer`).
