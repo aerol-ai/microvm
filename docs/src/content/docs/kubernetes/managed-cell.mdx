@@ -247,7 +247,7 @@ The cell's root signs two CAs: the orchestrator's sub-CA, which Aerol holds, and
 aerolvm k8s root renew --kube-context k3s-lab --dry-run
 ```
 
-The dry run reads the root's certificate only. When less than 2 years are left, it says to renew. The chart's alert `AerolVMCellRootRenewSoon` fires then too. To renew:
+The dry run reads the root's certificate only. When less than 2 years are left, it says to renew. The chart's alert `AerolVMCellRootRenewSoon` fires then too, if your Prometheus scrapes your operator (`monitoring.enabled`): its metric `aerolvm_cell_root_not_after_seconds` is for your own monitoring, and Aerol does not see it. Aerol watches the cell's copy on its side. To renew:
 
 ```bash
 aerolvm k8s root renew --kube-context k3s-lab

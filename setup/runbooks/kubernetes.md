@@ -1731,6 +1731,18 @@ Only its dates change. The copies then move on their own:
 | `TrustAnchorUnknown` | cell | The CA issuer's Secret has no `ca.crt`, so the cell cannot see the root's end and asks for no renewal of it. Put the root in its `ca.crt`. |
 | `TrustAnchorMoved` | either | A copy moved: the record is in `status.trustAnchor`. |
 
+**Who sees which date.** The cell's end is in
+`aerolvm_cell_anchor_not_after_seconds`, and in the AerolCluster's
+`status.anchorNotAfter` too, for a fleet that lists the AerolClusters and
+scrapes no operator:
+`kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.anchorNotAfter}'`.
+The operator writes that field only when the end changes. A CRD older than
+the operator drops it, and the condition `TrustAnchorStored` says so: bring
+the CRDs up to the operator's release. The customer's end,
+`aerolvm_cell_root_not_after_seconds`, is for the customer's own
+monitoring: it is in the customer's cluster, and only the customer scrapes
+it.
+
 `aerolvm_cluster_mtls_ca_reloads_total` counts the nodes' reloads of
 `ca.crt`. A node that refuses a copy keeps the old one and counts a reload
 failure (`aerolvm_cluster_mtls_reload_failures_total`). A copy with other

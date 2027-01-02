@@ -350,7 +350,7 @@ You renew the root; the operators move every copy:
 
 If the cell does not take your root, your operator does not send it again, and a `RootRefusedByCell` event says so. Aerol can put a root in by hand.
 
-Both operators show the root's end date: `aerolvm_cell_root_not_after_seconds` on your side, `aerolvm_cell_anchor_not_after_seconds` on the cell. The chart's alert `AerolVMCellRootRenewSoon` fires at 2 years left; [its runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellrootrenewsoon) lists each event and what to do.
+Both operators show the root's end date: `aerolvm_cell_root_not_after_seconds` on your side, `aerolvm_cell_anchor_not_after_seconds` on the cell. Yours is for your own monitoring: Aerol does not scrape your cluster, so turn on the chart's monitoring (`monitoring.enabled`) or scrape your operator yourself. Aerol watches the cell's copy on its side. The chart's alert `AerolVMCellRootRenewSoon` fires at 2 years left; [its runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellrootrenewsoon) lists each event and what to do.
 
 ## Go out through a proxy
 
