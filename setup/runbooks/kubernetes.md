@@ -488,8 +488,9 @@ go on.
 - Set the field to a value that fits, in your Helm values or with a JSON
   patch of that one field (see [Upgrade](https://microvm.aerol.ai/kubernetes/operations/#upgrade)
   in the docs). The cell goes on at the next change. No restart is needed.
-- A held cell being deleted stays: its finalizer comes off only when the
-  operator can read it. Fix the value, or remove the finalizer by hand.
+- A held cell can be deleted at once: the operator puts no finalizer on an
+  AerolCluster, and the cell's nodes, pods and Secrets go with it (owner
+  references).
 - After a downgrade to an operator older than this check, a
   `SpecReadable=False` condition can stay on a cell that was held: the
   older operator does not know the condition. It changes nothing; remove it

@@ -448,3 +448,152 @@ func TestHoldsSayItOnce(t *testing.T) {
 		t.Fatal("another error read as a node's")
 	}
 }
+
+// badCellAt is a cell the Go types cannot read, in ns, with annotations
+// (JSON members, or "").
+func badCellAt(name, ns, annotations string) []byte {
+	return []byte(`{"apiVersion":"aerolvm.io/v1alpha1","kind":"AerolCluster","metadata":{"name":"` + name + `","namespace":"` + ns +
+		`","resourceVersion":"7","uid":"uid-` + name + `","annotations":{` + annotations + `}},"spec":{"workerPools":[{"name":"general","maxMachineAge":"3d"}]},"status":{}}`)
+}
+
+// A shared operator holds only the stub cells it runs (review of #2841,
+// P2): a cell handed to an operator of its own, or outside a trial
+// namespace, gets no write (the trial fence would refuse it, and the pass
+// would retry for good), no count in the gauge (the alert would page for
+// another operator's cell), no Event and no requeue.
+func TestSharedOperatorHoldsOnlyItsOwnStubs(t *testing.T) {
+	ctx := context.Background()
+	handed := `"` + v1.AnnotationOperator + `":"` + v1.OperatorNamespaced + `"`
+	for _, tc := range []struct {
+		name, ns, annotations string
+		held                  bool
+	}{
+		{name: "handed off", ns: testNS, annotations: handed},
+		{name: "outside a trial namespace", ns: "not-a-trial"},
+		{name: "its own", ns: testNS, held: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := &writeLog{}
+			base := newFakeClient(t, testCluster())
+			// The gauge is the whole process's: this test's own count from 0.
+			undecodableObjects.WithLabelValues("AerolCluster").Set(0)
+			rec := record.NewFakeRecorder(20)
+			r := &ClusterReconciler{Client: TolerantClient(served(base, map[string][]byte{"bad": badCellAt("bad", tc.ns, tc.annotations)}, nil, log)),
+				Scheme: base.Scheme(), Recorder: rec, API: newFakeAPI().factory, Now: time.Now, TrialsOnly: true}
+			res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: tc.ns, Name: "bad"}})
+			ev := recordedEvents(rec)
+			gauge := gaugeOf(undecodableObjects.WithLabelValues("AerolCluster"))
+			if err != nil || !res.IsZero() || len(log.writes) != 0 {
+				t.Fatalf("%+v %v, writes %v", res, err, log.writes)
+			}
+			if tc.held != (len(log.applies) == 1) || tc.held != (len(ev) == 1) || tc.held != (gauge == 1) {
+				t.Fatalf("held %v: %d applies, events %q, gauge %v", tc.held, len(log.applies), ev, gauge)
+			}
+		})
+	}
+}
+
+// The node controller of a shared operator the same way: a stub node of a
+// cell it does not run is left alone (no Event, no count), and a node
+// whose stub cell it does not run gets no minute's requeue. A stub node of
+// its own cell is held.
+func TestSharedOperatorLeavesOtherCellsNodes(t *testing.T) {
+	ctx := context.Background()
+	c := testCluster()
+	c.Annotations = map[string]string{v1.AnnotationOperator: v1.OperatorNamespaced}
+	g := newNodeRig(t, c, node("prod-general-aaaaa", v1.RoleWorker, "general", "z-a"), machine("m1"))
+	g.r.TrialsOnly = true
+	undecodableObjects.WithLabelValues("AerolNode").Set(0)
+	rec := record.NewFakeRecorder(20)
+	g.r.Recorder = rec
+	log := &writeLog{}
+	run := func(stubs map[string][]byte, name string) (ctrl.Result, error) {
+		g.r.Client = TolerantClient(served(g.cl, stubs, nil, log))
+		return g.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: name}})
+	}
+	// A stub node of a handed-off cell.
+	if res, err := run(map[string][]byte{"prod-worker-bad": badNodeJSON("prod-worker-bad", v1.RoleWorker)}, "prod-worker-bad"); err != nil || !res.IsZero() ||
+		len(recordedEvents(rec)) != 0 || gaugeOf(undecodableObjects.WithLabelValues("AerolNode")) != 0 {
+		t.Fatalf("a node of a handed-off cell: %+v %v", res, err)
+	}
+	// A node whose stub cell is outside a trial namespace.
+	if res, err := run(map[string][]byte{"prod": badCellAt("prod", "not-a-trial", "")}, "prod-general-aaaaa"); err != nil || !res.IsZero() {
+		t.Fatalf("a node of another operator's stub cell: %+v %v", res, err)
+	}
+	// Its own: a stub node whose cell is a stub in a trial namespace.
+	if res, err := run(map[string][]byte{"prod-worker-bad": badNodeJSON("prod-worker-bad", v1.RoleWorker), "prod": badCellAt("prod", testNS, "")}, "prod-worker-bad"); err != nil || !res.IsZero() ||
+		len(recordedEvents(rec)) != 1 || gaugeOf(undecodableObjects.WithLabelValues("AerolNode")) != 1 {
+		t.Fatalf("its own node: %+v %v", res, err)
+	}
+	if len(log.writes) != 0 {
+		t.Fatalf("writes %v", log.writes)
+	}
+}
+
+// A held cell, once its value reads again, is not held: SpecReadable goes
+// at the pass's status write, and the gauge drops (review of #2841, C2
+// and C6). The alert stops with it.
+func TestHeldCellClearsWhenFixed(t *testing.T) {
+	ctx := context.Background()
+	held := testCluster()
+	held.Name = "held"
+	held.Status.Conditions = []metav1.Condition{{Type: CondSpecReadable, Status: metav1.ConditionFalse, Reason: "Undecodable", Message: "was held",
+		LastTransitionTime: metav1.Now()}}
+	base := newFakeClient(t, held)
+	stubs := map[string][]byte{"held": badCellJSON("held")}
+	api := newFakeAPI()
+	api.ready = false
+	r := &ClusterReconciler{Client: TolerantClient(served(base, stubs, nil, &writeLog{})), Scheme: base.Scheme(), Recorder: record.NewFakeRecorder(20),
+		API: api.factory, Now: time.Now}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "held"}}
+	if _, err := r.Reconcile(ctx, req); err != nil || gaugeOf(undecodableObjects.WithLabelValues("AerolCluster")) != 1 {
+		t.Fatalf("held: %v", err)
+	}
+	delete(stubs, "held")
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if got := gaugeOf(undecodableObjects.WithLabelValues("AerolCluster")); got != 0 {
+		t.Fatalf("gauge after the fix: %v", got)
+	}
+	var c v1.AerolCluster
+	if err := base.Get(ctx, req.NamespacedName, &c); err != nil || meta.FindStatusCondition(c.Status.Conditions, CondSpecReadable) != nil {
+		t.Fatalf("SpecReadable after the fix: %+v %v", c.Status.Conditions, err)
+	}
+}
+
+// A held AerolNode, once it reads again or is gone, is not counted (review
+// of #2841, N4 and N5).
+func TestHeldNodeClearsWhenFixedOrGone(t *testing.T) {
+	ctx := context.Background()
+	g := newNodeRig(t, testCluster(), node("prod-general-aaaaa", v1.RoleWorker, "general", "z-a"), machine("m1"))
+	stubs := map[string][]byte{}
+	g.r.Client = TolerantClient(served(g.cl, stubs, nil, &writeLog{}))
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod-general-aaaaa"}}
+	count := func() float64 { return gaugeOf(undecodableObjects.WithLabelValues("AerolNode")) }
+	hold := func() {
+		t.Helper()
+		stubs["prod-general-aaaaa"] = badNodeJSON("prod-general-aaaaa", v1.RoleWorker)
+		if _, err := g.r.Reconcile(ctx, req); err != nil || count() != 1 {
+			t.Fatalf("held: %v, gauge %v", err, count())
+		}
+		delete(stubs, "prod-general-aaaaa")
+	}
+	hold()
+	_, _ = g.r.Reconcile(ctx, req) // fixed: it reads; the pass's own result is not this test's
+	if count() != 0 {
+		t.Fatalf("gauge after the fix: %v", count())
+	}
+	hold()
+	var n v1.AerolNode
+	if err := g.cl.Get(ctx, req.NamespacedName, &n); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.cl.Delete(ctx, &n); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = g.r.Reconcile(ctx, req) // gone
+	if count() != 0 {
+		t.Fatalf("gauge after the delete: %v", count())
+	}
+}

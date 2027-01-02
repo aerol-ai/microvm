@@ -262,7 +262,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 		if v1.IsUndecodable(err) {
 			// Its stored value does not decode: this cell holds, the
 			// others go on. Not forgotten: it still runs (#2833).
-			return r.holdUnreadable(ctx, &c, err)
+			return r.holdIfRunHere(ctx, &c, err)
 		}
 		if apierrors.IsNotFound(err) {
 			r.forgetCell(req.NamespacedName)
@@ -273,7 +273,7 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	if err := c.Undecodable(); err != nil {
 		// A stub that came past the read seam: held the same way.
-		return r.holdUnreadable(ctx, &c, err)
+		return r.holdIfRunHere(ctx, &c, err)
 	}
 	r.unreadableCells.drop("AerolCluster", req.NamespacedName)
 	// Read again: the pass's status write clears a condition a held pass

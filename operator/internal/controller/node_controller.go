@@ -200,7 +200,7 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 	if err := r.Get(ctx, req.NamespacedName, &n); err != nil {
 		if v1.IsUndecodable(err) {
 			// Its stored value does not decode: held (#2833).
-			return r.holdUnreadableNode(&n, err)
+			return r.holdUnreadableNode(ctx, &n, err)
 		}
 		if apierrors.IsNotFound(err) {
 			r.unreadableNodes.drop("AerolNode", req.NamespacedName)
@@ -210,7 +210,7 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 	}
 	if err := n.Undecodable(); err != nil {
 		// A stub that came past the read seam: held the same way.
-		return r.holdUnreadableNode(&n, err)
+		return r.holdUnreadableNode(ctx, &n, err)
 	}
 	r.unreadableNodes.drop("AerolNode", req.NamespacedName)
 	if n.DeletionTimestamp != nil {
@@ -219,14 +219,12 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 	var c v1.AerolCluster
 	if err := r.Get(ctx, types.NamespacedName{Namespace: n.Namespace, Name: n.Spec.Cluster}, &c); err != nil {
 		if v1.IsUndecodable(err) {
-			// Its cell is held; this controller does not watch
-			// AerolClusters, so it looks again in a minute.
-			return ctrl.Result{RequeueAfter: time.Minute}, nil
+			return r.waitForHeldCell(ctx, &c)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if c.Undecodable() != nil {
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		return r.waitForHeldCell(ctx, &c)
 	}
 	if r.TrialsOnly {
 		// A shared operator holds rights over every namespace, so it runs

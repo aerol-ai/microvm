@@ -98,6 +98,38 @@ func (s *unreadableSet) drop(kind string, key types.NamespacedName) {
 	undecodableObjects.WithLabelValues(kind).Set(float64(len(s.names)))
 }
 
+// stubNotRunHere reports a stub cell a shared operator does not run: one
+// handed to an operator of its own, or outside a trial namespace. Only
+// what a stub has is read, its metadata and its namespace; the other
+// reasons (sharedRefusal) need its spec. An operator of one cell runs
+// every cell it sees.
+func stubNotRunHere(ctx context.Context, trialsOnly bool, rd client.Reader, c *v1.AerolCluster) (bool, error) {
+	if !trialsOnly {
+		return false, nil
+	}
+	if handedOff(c) {
+		return true, nil
+	}
+	ok, err := inTrialNamespace(ctx, rd, c.Namespace)
+	return !ok, err
+}
+
+// holdIfRunHere holds c unless it is a cell this (shared) operator does
+// not run: such a cell gets no write (the trial fence would refuse it, and
+// the pass would retry for good), no count in the gauge (the alert would
+// page for another operator's cell) and no Event.
+func (r *ClusterReconciler) holdIfRunHere(ctx context.Context, c *v1.AerolCluster, cause error) (ctrl.Result, error) {
+	no, err := stubNotRunHere(ctx, r.TrialsOnly, r.Client, c)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if no {
+		r.unreadableCells.drop("AerolCluster", types.NamespacedName{Namespace: c.Namespace, Name: c.Name})
+		return ctrl.Result{}, nil
+	}
+	return r.holdUnreadable(ctx, c, cause)
+}
+
 // holdUnreadable holds a cell whose own stored value does not decode: no
 // node made, rolled or removed, no other write but the condition. Other
 // cells go on. The condition goes by server-side apply with its own field
@@ -186,11 +218,51 @@ func asNodeUndecodable(err error) (*v1.UndecodableError, bool) {
 	return nil, false
 }
 
+// cellNotRunHere reports, on a shared operator, that the cell named
+// cluster in ns is not run here: gone, handed off, outside a trial
+// namespace, or any other refusal of a cell that reads (runsNoPart).
+func (r *NodeReconciler) cellNotRunHere(ctx context.Context, ns, cluster string) (bool, error) {
+	if !r.TrialsOnly {
+		return false, nil
+	}
+	var c v1.AerolCluster
+	err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: cluster}, &c)
+	switch {
+	case apierrors.IsNotFound(err):
+		return true, nil
+	case v1.IsUndecodable(err) || (err == nil && c.Undecodable() != nil):
+		return stubNotRunHere(ctx, true, r.Client, &c)
+	case err != nil:
+		return false, err
+	}
+	return runsNoPart(ctx, r.Client, &c)
+}
+
+// waitForHeldCell is a node's wait while its cell does not decode: this
+// controller does not watch AerolClusters, so it looks again in a minute.
+// Not on a shared operator for a cell it does not run: no requeue.
+func (r *NodeReconciler) waitForHeldCell(ctx context.Context, c *v1.AerolCluster) (ctrl.Result, error) {
+	no, err := stubNotRunHere(ctx, r.TrialsOnly, r.Client, c)
+	if err != nil || no {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: time.Minute}, nil
+}
+
 // holdUnreadableNode holds an AerolNode that does not decode: its pod is
 // neither made nor ended by the node controller until it is fixed. Its
-// cell holds too (listNodes).
-func (r *NodeReconciler) holdUnreadableNode(n *v1.AerolNode, cause error) (ctrl.Result, error) {
-	if r.unreadableNodes.add("AerolNode", types.NamespacedName{Namespace: n.Namespace, Name: n.Name}) && r.Recorder != nil {
+// cell holds too (listNodes). On a shared operator, a node of a cell it
+// does not run is left alone: no count, no Event. A stub has no spec, so
+// its cell is read from its label.
+func (r *NodeReconciler) holdUnreadableNode(ctx context.Context, n *v1.AerolNode, cause error) (ctrl.Result, error) {
+	key := types.NamespacedName{Namespace: n.Namespace, Name: n.Name}
+	if no, err := r.cellNotRunHere(ctx, n.Namespace, n.Labels[LabelCluster]); err != nil {
+		return ctrl.Result{}, err
+	} else if no {
+		r.unreadableNodes.drop("AerolNode", key)
+		return ctrl.Result{}, nil
+	}
+	if r.unreadableNodes.add("AerolNode", key) && r.Recorder != nil {
 		r.Recorder.Event(n, corev1.EventTypeWarning, "SpecUnreadable", cause.Error()+". The operator holds this node until the value is fixed.")
 	}
 	return ctrl.Result{}, nil
