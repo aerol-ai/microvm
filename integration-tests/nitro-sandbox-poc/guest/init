@@ -1,0 +1,13 @@
+#!/bin/sh
+# init: PID 1 inside the Nitro Sandbox (boot arg init=/init). It mounts the
+# basic file systems and hands over to the code runner. If the runner ever
+# exits, PID 1 exits, the guest kernel panics, and panic=1 stops the VM.
+export PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin HOME=/root
+# The kernel may have mounted some of these already; that is fine.
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs tmpfs /tmp 2>/dev/null
+hostname nitro-sandbox
+echo "init: sandbox is up; kernel $(uname -r); $(grep -c ^processor /proc/cpuinfo) vCPU; $(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo) MiB"
+exec python3 /agent.py
