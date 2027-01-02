@@ -121,7 +121,7 @@ func (r *certRenewer) install(certPEM []byte, pub crypto.PublicKey) (*x509.Certi
 		return nil, errors.New("renewed cert carries another key")
 	}
 	pair := tlsPair(leaf)
-	if nodeID, _, err := validateClusterNodeCertificate(&pair, r.tls.caPool); err != nil {
+	if nodeID, _, err := validateClusterNodeCertificate(&pair, r.tls.roots()); err != nil {
 		return nil, err
 	} else if nodeID != r.nodeID {
 		return nil, fmt.Errorf("renewed cert names %q, not %q", nodeID, r.nodeID)

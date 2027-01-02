@@ -218,6 +218,9 @@ type UpgradeAuditEvent struct {
 	NodeID string
 	Result string
 	Reason string
+	// Detail is more of the record, as key=value: a trust anchor's move
+	// (tls_reload.go) names the certificate and both ends.
+	Detail []string
 }
 
 // UpgradeAuditRecorder is the optional half of SandboxRecreator that writes

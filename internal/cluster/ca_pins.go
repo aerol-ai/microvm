@@ -226,7 +226,7 @@ func (t *ClusterTLS) loadPins(raw []byte) (*caPins, error) {
 	if cert == nil {
 		cert = &t.nodeCert
 	}
-	if _, _, chains, err := verifyClusterNodeCertificate(cert, t.caPool); err != nil {
+	if _, _, chains, err := verifyClusterNodeCertificate(cert, t.roots()); err != nil {
 		return nil, err
 	} else if err := p.check(chains); err != nil {
 		return nil, fmt.Errorf("cluster tls: this node's own certificate fails the ca pins file: %w", err)
@@ -238,7 +238,7 @@ func (t *ClusterTLS) loadPins(raw []byte) (*caPins, error) {
 // certificate (the cluster id) and every self-signed one.
 func (t *ClusterTLS) trustAnchors() []string {
 	var out []string
-	raw := t.caPEM
+	raw := t.bundle()
 	for first := true; len(raw) > 0; {
 		block, rest := pem.Decode(raw)
 		if block == nil {
@@ -261,9 +261,10 @@ func (t *ClusterTLS) trustAnchors() []string {
 }
 
 // fileMark tells one version of the pins file from another. Not the
-// inode's whole stat, as the certificate's mark (tls.go) is: reading the
-// file moves its access time, so a refused file would be read, counted
-// and logged again. A Secret or ConfigMap update writes a new file, with a
+// inode's whole stat, which the certificate's mark held before #2797
+// (internal/filemark now leaves the access time out there too): reading
+// the file moves its access time, so a refused file would be read,
+// counted and logged again. A Secret or ConfigMap update writes a new file, with a
 // new modification time.
 func fileMark(info os.FileInfo) string {
 	return fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
@@ -490,6 +491,7 @@ func recordChains(cfg *tls.Config, c *pinnedConn) *tls.Config {
 
 // serverConn is tls.Server for a cluster peer's connection.
 func (t *ClusterTLS) serverConn(raw net.Conn, cfg *tls.Config) *tls.Conn {
+	cfg = t.withRoots(cfg)
 	if !t.pinned() {
 		return tls.Server(raw, cfg)
 	}
@@ -499,6 +501,7 @@ func (t *ClusterTLS) serverConn(raw net.Conn, cfg *tls.Config) *tls.Conn {
 
 // clientConn is tls.Client for a connection to a cluster peer.
 func (t *ClusterTLS) clientConn(raw net.Conn, cfg *tls.Config) *tls.Conn {
+	cfg = t.withRoots(cfg)
 	if !t.pinned() {
 		return tls.Client(raw, cfg)
 	}
@@ -510,6 +513,7 @@ func (t *ClusterTLS) clientConn(raw net.Conn, cfg *tls.Config) *tls.Conn {
 // name as SNI (EndpointSNI). The name check goes around the tracked
 // config, so the chains it finds are the ones recorded for a pins change.
 func (t *ClusterTLS) clientConnTo(raw net.Conn, cfg *tls.Config, addr string) *tls.Conn {
+	cfg = t.withRoots(cfg)
 	if !t.pinned() {
 		return tls.Client(raw, EndpointSNI(cfg, addr))
 	}
@@ -517,9 +521,11 @@ func (t *ClusterTLS) clientConnTo(raw net.Conn, cfg *tls.Config, addr string) *t
 	return tls.Client(c, EndpointSNI(recordChains(cfg, c), addr))
 }
 
-// listen is tls.Listen for a cluster listener.
+// listen is tls.Listen for a cluster listener. A node with pins, or one
+// that reads ca.crt again, takes each connection through serverConn, so
+// each gets the pool in force then.
 func (t *ClusterTLS) listen(network, addr string, cfg *tls.Config) (net.Listener, error) {
-	if !t.pinned() {
+	if !t.pinned() && !t.reloads() {
 		return tls.Listen(network, addr, cfg)
 	}
 	ln, err := net.Listen(network, addr)
@@ -545,6 +551,7 @@ func (l *pinnedListener) Accept() (net.Conn, error) {
 
 // dial is tls.DialWithDialer to a cluster peer.
 func (t *ClusterTLS) dial(dialer *net.Dialer, network, addr string, cfg *tls.Config) (net.Conn, error) {
+	cfg = t.withRoots(cfg)
 	if !t.pinned() {
 		conn, err := tls.DialWithDialer(dialer, network, addr, cfg)
 		if err != nil {
@@ -596,9 +603,13 @@ var pinnedTransports sync.Map // weak.Pointer[http.Transport] -> *ClusterTLS
 
 // trackTransport makes tr's TLS connections tracked (dialTransport): the
 // stdlib's own TLS dial gives no hold on the connection, so a pins change
-// could not close a pooled one. A no-op without pins.
+// could not close a pooled one. A no-op without pins, unless the node
+// reads ca.crt again.
 func (t *ClusterTLS) trackTransport(tr *http.Transport) {
-	if !t.pinned() || tr == nil {
+	// A node that reads ca.crt again dials through clientConn as well, so
+	// a pooled transport built at boot verifies its next peer under the
+	// pool in force (withRoots); clones follow it (trackClone).
+	if (!t.pinned() && !t.reloads()) || tr == nil {
 		return
 	}
 	key := weak.Make(tr)
