@@ -96,7 +96,40 @@ type AerolClusterSpec struct {
 	// servers' own cell backs them up.
 	// +optional
 	Backup *BackupSpec `json:"backup,omitempty"`
+
+	// PodTemplatesDigest is the chart's digest of its pod templates (the
+	// <release>-pod-templates ConfigMap), so a template change bumps
+	// metadata.generation. While it is set and differs from the
+	// ConfigMap the operator reads, no roll makes a server again (#2803):
+	// a half-applied upgrade, or a hand edit of the ConfigMap, then
+	// reaches no running pod. It never starts a roll: the chart's image
+	// is in it. Empty: no check.
+	// +optional
+	PodTemplatesDigest string `json:"podTemplatesDigest,omitempty"`
+
+	// ChartSettingsRoll says, per role, what the operator does when a
+	// running pod's chart settings differ from the chart's (#2803). Only
+	// the settings on the role's list count.
+	// +optional
+	ChartSettingsRoll ChartSettingsRollSpec `json:"chartSettingsRoll,omitempty"`
 }
+
+// ChartSettingsRollSpec is, per role, report or roll (#2803).
+type ChartSettingsRollSpec struct {
+	// Servers: report (empty too) only says which servers differ, in the
+	// ServerPodsCurrent condition. roll also makes each such server again,
+	// one at a time, the leader last, in the servers' one roll
+	// (CellLimitsInSync).
+	// +kubebuilder:validation:Enum=report;roll
+	// +optional
+	Servers string `json:"servers,omitempty"`
+}
+
+// The values of ChartSettingsRollSpec's fields.
+const (
+	ChartSettingsReport = "report"
+	ChartSettingsRoll   = "roll"
+)
 
 // UpgradeSpec is how the operator treats its own rollout that ended
 // before its target (issue #2385).

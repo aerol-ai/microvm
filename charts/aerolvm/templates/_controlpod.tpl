@@ -237,7 +237,7 @@ containers:
       every node too: a node's own call can land on a node of any role,
       so its observe mode must reach them all
       (setup/runbooks/node-self-calls.md). */}}
-      {{- if or (hasPrefix "SB_CLUSTER_" $k) (eq $k "SB_DEAD_OWNER_GRACE") (eq $k "SB_LOG_LEVEL") (eq $k "SB_NODE_SELF_CALLS") (hasPrefix "SB_CONFIDENTIAL_" $k) (and (not $gateway) (hasPrefix "SB_PLATFORM_VOLUMES_" $k)) }}
+      {{- if include "aerolvm.controlPassesExtraEnv" (dict "k" $k "gateway" $gateway) }}
       - { name: {{ $k }}, value: {{ $v | quote }} }
       {{- end }}
       {{- end }}

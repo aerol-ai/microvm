@@ -1,0 +1,420 @@
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+)
+
+// The chart's server settings that must reach running servers (#2803).
+//
+// The operator reads the chart's pod templates only when it makes a pod,
+// and an upgrade swaps only a pod's image (swapAgent). So a chart value
+// changed on a running cell, such as the servers' resources or their audit
+// target, reached a server only when its pod happened to be made again.
+//
+// Only the settings on serverChartSettings count, never the whole
+// template: the template holds the image, and a hash of it would make
+// every server again on every chart bump, against swapAgent's in-place
+// design. Each setting is compared between what a pod made now would get
+// (Stamp, from the current template and spec) and what the live pod runs,
+// on its own fields, normalized. A pod an older operator made carries no
+// record and needs none: it is judged by the values it really runs.
+//
+// The comparison is always reported (ServerPodsCurrent). The servers' one
+// roll (syncCellLimits) acts on it only when the cell asks for it
+// (spec.chartSettingsRoll.servers: roll). The default only reports: drift
+// built up before this release would otherwise start a roll in every cell
+// at the operator upgrade.
+
+const (
+	// CondServerPodsCurrent says whether every server runs the chart's
+	// settings on serverChartSettings.
+	CondServerPodsCurrent = "ServerPodsCurrent"
+	// ReasonSettingsDrift: some servers run other values.
+	ReasonSettingsDrift = "Drift"
+	// ReasonTemplatesNotCurrent: the ConfigMap the operator reads is not
+	// the one spec.podTemplatesDigest names, and every roll waits.
+	ReasonTemplatesNotCurrent = "TemplatesNotCurrent"
+	// ReasonTemplatesNotRead: there is no server template to compare with.
+	ReasonTemplatesNotRead = "TemplatesNotRead"
+
+	// AnnotationExtraEnvKeys is the chart's list of the worker.extraEnv
+	// keys a control role's agent takes (aerolvm.controlPassesExtraEnv).
+	// Stamp copies it to the pod, so each pod keeps the list it was made
+	// with, and a key taken out of the values is seen too.
+	AnnotationExtraEnvKeys = "aerolvm.io/extra-env-keys"
+)
+
+// chartSetting is one chart value, or group of values, whose change must
+// reach running pods, and the pod fields it shows in.
+type chartSetting struct {
+	// values names it for the condition and events: the chart's values
+	// key, never a value.
+	values string
+	// env are the agent's env names it sets.
+	env []string
+	// volumes are the volumes it sets, compared by kind and the object
+	// they name.
+	volumes []string
+	// resources: the agent's resources, only the requests and limits the
+	// want names. A limit a LimitRange or a webhook adds is not drift; a
+	// limit taken out of the values reaches servers on their next make.
+	resources bool
+	// account: the pod's service account.
+	account bool
+	// extraEnv: the keys in AnnotationExtraEnvKeys, the template's and
+	// the pod's.
+	extraEnv bool
+	// specOwnedOnControlOnly: on a control-only cell the AerolCluster spec
+	// sets it (serverSettingsEnv), and the roll's spec part compares it.
+	specOwnedOnControlOnly bool
+}
+
+// serverChartSettings is list S (#2803 design, 2.2 and 12). A setting goes
+// on it when someone changes it on a running cell to change behavior, and
+// old values left on some servers are wrong, not only untidy. Images,
+// constants, scheduling and structural switches never do.
+var serverChartSettings = []chartSetting{
+	{values: "cluster.servers.resources", resources: true},
+	{values: "worker.extraEnv", extraEnv: true},
+	{values: "cluster.join", env: []string{envJoinTrustedProxies, envJoinProxyHeader}, specOwnedOnControlOnly: true},
+	{values: "identity", env: []string{"SB_IDENTITY_ENABLED", "SB_TOKEN_MAX_TTL", "SB_IDENTITY_FILE"}, volumes: []string{"identity-file"}},
+	{values: "cloudIdentity", env: []string{"SB_IDENTITY_ISSUER_URL", "SB_IDENTITY_ISSUER_BUCKET", "SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN"}},
+	{values: "audit", env: []string{
+		"SB_AUDIT_WITNESS_BACKEND", "SB_AUDIT_WITNESS_S3_BUCKET", "SB_AUDIT_WITNESS_S3_PREFIX", "SB_AUDIT_WITNESS_S3_REGION",
+		"SB_AUDIT_WITNESS_S3_ENDPOINT", "SB_AUDIT_WITNESS_S3_PATH_STYLE",
+		"SB_AUDIT_EXPORT_BACKEND", "SB_AUDIT_EXPORT_S3_BUCKET", "SB_AUDIT_EXPORT_S3_PREFIX", "SB_AUDIT_EXPORT_S3_REGION",
+		"SB_AUDIT_EXPORT_S3_ENDPOINT", "SB_AUDIT_EXPORT_S3_PATH_STYLE", "SB_SECRET_AUDIT_EXPORT_URL", "SB_SECRET_AUDIT_EXPORT_BEARER_TOKEN",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_CA_BUNDLE", "SB_MOVE_CARRIES_AUDIT_RECORDS",
+	}, volumes: []string{"aws-ca"}, account: true},
+	{values: "cluster.agentSandboxAPI", env: []string{"SB_AGENT_SANDBOX_API", "SB_AGENT_SANDBOX_API_NAMESPACES"}},
+	{values: "worker.defaultRuntime", env: []string{"SB_CONTAINER_RUNTIME"}},
+	{values: "edge.exposeTCP", env: []string{"SB_EXPOSE_TCP", "SB_TCP_PUBLIC_URL"}},
+}
+
+// missingNotes say plainly what a server runs when its pod has none of the
+// variable at all, for the Drift message. A pod made before the chart gave
+// servers the variable has none (TestOldServerPodsShowNoDrift).
+var missingNotes = map[string]string{
+	"SB_CONTAINER_RUNTIME": "SB_CONTAINER_RUNTIME missing: a create that names no runtime is placed with sandboxd's own default, whatever worker.defaultRuntime says",
+}
+
+// serverChart is one pass's read of the chart's server template.
+type serverChart struct {
+	tpl corev1.PodTemplateSpec
+	// ok: tpl was read and parsed. Without it nothing is compared, and
+	// nothing reads as drift.
+	ok bool
+	// why says why not, for the condition.
+	why string
+	// held is why every roll waits (the ConfigMap is not the spec's
+	// digest), or "".
+	held string
+	// roll: the cell asks for the roll (spec.chartSettingsRoll.servers).
+	roll bool
+	// want is the chart part of the roll's want, cell-wide, set by the
+	// first pod compared; "" until then.
+	want string
+}
+
+// readServerChart reads the chart's server template for c, and whether it
+// is the one spec.podTemplatesDigest names.
+func (r *ClusterReconciler) readServerChart(ctx context.Context, c *v1.AerolCluster) *serverChart {
+	sc := &serverChart{roll: c.Spec.ChartSettingsRoll.Servers == v1.ChartSettingsRoll}
+	cm, name, err := r.podTemplates(ctx, c.Namespace)
+	switch {
+	case err != nil:
+		sc.why = fmt.Sprintf("the pod templates %s could not be read: %v", orNone(name), err)
+		return sc
+	case cm == nil:
+		sc.why = "this operator reads no pod templates"
+		return sc
+	}
+	if d := c.Spec.PodTemplatesDigest; d != "" && d != podTemplatesDigest(cm) {
+		sc.held = fmt.Sprintf("the pod templates the operator reads (ConfigMap %s) are not the ones spec.podTemplatesDigest names: a helm upgrade still being applied, or the ConfigMap edited by hand. No server is made again until they match", name)
+	}
+	tpl, err := ParsePodTemplate(cm.Data[TemplateServer])
+	if err != nil {
+		sc.why = fmt.Sprintf("the server template in %s does not parse: %v", name, err)
+		return sc
+	}
+	sc.tpl, sc.ok = tpl, true
+	return sc
+}
+
+// podTemplatesDigest is the chart's spec.podTemplatesDigest of cm: the
+// sha256 of "server:<h>\ngateway:<h>\nworker:<h>\n", each <h> the sha256 of
+// that role's string as the ConfigMap stores it (aerolvm.podTemplatesDigest
+// in the chart's _helpers.tpl).
+func podTemplatesDigest(cm *corev1.ConfigMap) string {
+	var b strings.Builder
+	for _, role := range []string{TemplateServer, TemplateGateway, TemplateWorker} {
+		sum := sha256.Sum256([]byte(cm.Data[role]))
+		fmt.Fprintf(&b, "%s:%s\n", role, hex.EncodeToString(sum[:]))
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// drift names, in list order, the settings on which server n's pod differs
+// from what a pod made now would get, with a plain note for each variable
+// in missingNotes the pod has none of. It also sets sc.want, the first
+// time. nil, nil, "" when they match; why when it cannot tell.
+func (sc *serverChart) drift(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod, shared bool) ([]string, []string, string) {
+	if !sc.ok {
+		return nil, nil, sc.why
+	}
+	version := newNodeVersion(c)
+	if v := n.Annotations[AnnotationAgentVersion]; v != "" {
+		version = v
+	}
+	// The inputs a make would use. None of the listed fields depends on
+	// Version, Bootstrap, JoinCA or the claims (TestChartSettingsStampInputs).
+	// A joining pod's setup container gets a join URL and CA, which the
+	// cluster controller does not hold: placeholders, as only that
+	// container reads them, and it is never compared.
+	in := StampInput{Cluster: c, Node: n, Namespace: pod.Namespace, Version: version, PVC: PVCName(n.Name),
+		LogPVC: podClaim(pod, RaftLogVolume), SharedOperator: shared,
+		JoinURL: "https://join.compare.invalid", JoinCA: []byte("compare")}
+	made, err := Stamp(*sc.tpl.DeepCopy(), in)
+	if err != nil {
+		return nil, nil, "a pod made now would not stamp: " + err.Error()
+	}
+	keys := extraEnvKeys(sc.tpl.Annotations, pod.Annotations)
+	var out, notes []string
+	wantAll := map[string]string{}
+	for _, s := range serverChartSettings {
+		if s.specOwnedOnControlOnly && controlOnly(c) {
+			continue
+		}
+		want, have := settingFields(s, &made.Spec, keys), settingFields(s, &pod.Spec, keys)
+		tpl := settingFields(s, &sc.tpl.Spec, keys)
+		differs := false
+		for _, k := range unionKeys(want, have) {
+			if ownedByOperator(k, want, tpl) {
+				// Stamp sets it from the spec or the node (setEnv,
+				// useServerAccount): not the chart's value to compare.
+				continue
+			}
+			if strings.HasPrefix(k, "res:") && want[k] == "" {
+				continue
+			}
+			if want[k] != "" {
+				wantAll[k] = want[k]
+			}
+			if want[k] != have[k] {
+				differs = true
+				if note, ok := missingNotes[strings.TrimPrefix(k, "env:")]; ok && have[k] == "" {
+					notes = append(notes, note)
+				}
+			}
+		}
+		if differs {
+			out = append(out, s.values)
+		}
+	}
+	if sc.want == "" {
+		sc.want = chartWant(wantAll)
+	}
+	return out, notes, ""
+}
+
+// ownedByOperator reports a field Stamp sets over the template's value:
+// an env or the account whose stamped value is not the template's.
+func ownedByOperator(k string, made, tpl map[string]string) bool {
+	return (strings.HasPrefix(k, "env:") || k == "sa") && made[k] != tpl[k]
+}
+
+// chartWant is the chart part of the roll's want: a digest of the compared
+// fields' values, never the values.
+func chartWant(m map[string]string) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		fmt.Fprintf(h, "%s=%d:%s\n", k, len(m[k]), m[k])
+	}
+	return "chart=sha256:" + hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// settingFields are setting s's fields in spec, normalized: "env:NAME" →
+// the value (a reference as its kind, name and key), "vol:NAME" → its
+// source's kind and object, "res:requests.cpu" → the quantity in
+// thousandths, "sa" → the account. An empty value is left out: sandboxd
+// reads an empty variable as an unset one.
+func settingFields(s chartSetting, spec *corev1.PodSpec, extraKeys []string) map[string]string {
+	out := map[string]string{}
+	agent := containerIndex(spec.Containers, AgentContainer)
+	names := s.env
+	if s.extraEnv {
+		names = extraKeys
+	}
+	if agent >= 0 && len(names) > 0 {
+		for _, e := range spec.Containers[agent].Env {
+			if !slices.Contains(names, e.Name) {
+				continue
+			}
+			// The last one wins, as in the kubelet.
+			if v := envFieldValue(e); v != "" {
+				out["env:"+e.Name] = v
+			} else {
+				delete(out, "env:"+e.Name)
+			}
+		}
+	}
+	for _, v := range spec.Volumes {
+		if slices.Contains(s.volumes, v.Name) {
+			out["vol:"+v.Name] = volumeSourceOf(v)
+		}
+	}
+	if s.resources && agent >= 0 {
+		res := spec.Containers[agent].Resources
+		for name, q := range res.Requests {
+			out["res:requests."+string(name)] = strconv.FormatInt(q.MilliValue(), 10)
+		}
+		for name, q := range res.Limits {
+			out["res:limits."+string(name)] = strconv.FormatInt(q.MilliValue(), 10)
+		}
+	}
+	if s.account {
+		// The API server names no account "default".
+		out["sa"] = cmpOr(spec.ServiceAccountName, "default")
+	}
+	return out
+}
+
+func envFieldValue(e corev1.EnvVar) string {
+	switch f := e.ValueFrom; {
+	case f == nil:
+		return e.Value
+	case f.SecretKeyRef != nil:
+		return "secret:" + f.SecretKeyRef.Name + "/" + f.SecretKeyRef.Key
+	case f.ConfigMapKeyRef != nil:
+		return "configmap:" + f.ConfigMapKeyRef.Name + "/" + f.ConfigMapKeyRef.Key
+	case f.FieldRef != nil:
+		return "field:" + f.FieldRef.FieldPath
+	case f.ResourceFieldRef != nil:
+		return "resource:" + f.ResourceFieldRef.ContainerName + "/" + f.ResourceFieldRef.Resource
+	}
+	return "(from a reference)"
+}
+
+func volumeSourceOf(v corev1.Volume) string {
+	switch s := v.VolumeSource; {
+	case s.ConfigMap != nil:
+		return "configMap:" + s.ConfigMap.Name
+	case s.Secret != nil:
+		return "secret:" + s.Secret.SecretName
+	case s.PersistentVolumeClaim != nil:
+		return "pvc:" + s.PersistentVolumeClaim.ClaimName
+	case s.HostPath != nil:
+		return "hostPath:" + s.HostPath.Path
+	case s.EmptyDir != nil:
+		return "emptyDir"
+	case s.Projected != nil:
+		return "projected"
+	}
+	return "other"
+}
+
+// extraEnvKeys is the union of the key lists in the annotations given.
+func extraEnvKeys(annotations ...map[string]string) []string {
+	var out []string
+	for _, a := range annotations {
+		for _, k := range strings.Split(a[AnnotationExtraEnvKeys], ",") {
+			if k = strings.TrimSpace(k); k != "" && !slices.Contains(out, k) {
+				out = append(out, k)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func unionKeys(a, b map[string]string) []string {
+	var out []string
+	for k := range a {
+		out = append(out, k)
+	}
+	for k := range b {
+		if _, ok := a[k]; !ok {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// podClaim is the claim pod mounts as volume name, or "".
+func podClaim(pod *corev1.Pod, name string) string {
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == name && v.PersistentVolumeClaim != nil {
+			return v.PersistentVolumeClaim.ClaimName
+		}
+	}
+	return ""
+}
+
+// serverDrift is one server whose pod runs other chart settings.
+type serverDrift struct {
+	node     string
+	settings []string
+	notes    []string
+}
+
+// reportServerChart sets ServerPodsCurrent from one pass's comparison.
+// compared counts the servers compared; unknown is why some could not be.
+func (r *ClusterReconciler) reportServerChart(c *v1.AerolCluster, sc *serverChart, servers, compared int, drifted []serverDrift, unknown string) {
+	switch {
+	case servers == 0:
+		meta.RemoveStatusCondition(&c.Status.Conditions, CondServerPodsCurrent)
+	case sc.held != "":
+		r.setCondition(c, CondServerPodsCurrent, metav1.ConditionFalse, ReasonTemplatesNotCurrent, sc.held)
+	case !sc.ok:
+		r.setCondition(c, CondServerPodsCurrent, metav1.ConditionUnknown, ReasonTemplatesNotRead, sc.why)
+	case len(drifted) > 0:
+		var names, settings, notes []string
+		for _, d := range drifted {
+			names = append(names, d.node)
+			for _, s := range d.settings {
+				if !slices.Contains(settings, s) {
+					settings = append(settings, s)
+				}
+			}
+			for _, s := range d.notes {
+				if !slices.Contains(notes, s) {
+					notes = append(notes, s)
+				}
+			}
+		}
+		msg := fmt.Sprintf("%d of %d servers (%s) run other values than the chart's for %s", len(drifted), servers, strings.Join(names, ", "), strings.Join(settings, ", "))
+		if len(notes) > 0 {
+			msg += " (" + strings.Join(notes, "; ") + ")"
+		}
+		if sc.roll {
+			msg += ". The servers' roll makes them again, one at a time, the leader last: see CellLimitsInSync"
+		} else {
+			msg += ". The operator only reports it (cluster.chartSettingsRoll.servers: report). Set it to roll, or make each such server's pod again yourself, one at a time, the leader last"
+		}
+		r.setCondition(c, CondServerPodsCurrent, metav1.ConditionFalse, ReasonSettingsDrift, msg)
+	case unknown != "":
+		r.setCondition(c, CondServerPodsCurrent, metav1.ConditionUnknown, ReasonTemplatesNotRead, unknown)
+	default:
+		r.setCondition(c, CondServerPodsCurrent, metav1.ConditionTrue, "Current", fmt.Sprintf("every server runs the chart's values for the settings that reach running servers (%d compared)", compared))
+	}
+}

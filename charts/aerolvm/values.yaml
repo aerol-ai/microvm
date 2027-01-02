@@ -1265,6 +1265,18 @@ cluster:
   join:
     trustedProxies: []
     proxyHeader: required
+  # What the operator does when a running pod's chart settings differ from
+  # the chart's (#2803). Only the settings on each role's list count, such
+  # as the servers' resources, identity, audit and the agent-sandbox API;
+  # the images follow spec.version in place, and the rest reach new pods
+  # only (docs: kubernetes/values, "When a value reaches running pods").
+  #   report: the AerolCluster's ServerPodsCurrent condition says which
+  #           servers differ, and in which settings. Nothing restarts.
+  #   roll:   the operator also makes each such server again, one at a
+  #           time, the leader last, as for the AerolCluster's own server
+  #           settings (condition CellLimitsInSync).
+  chartSettingsRoll:
+    servers: report
   servers:
     count: 3
     storage:
