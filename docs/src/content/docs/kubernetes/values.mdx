@@ -262,5 +262,5 @@ Each entry in `cluster.workerPools`:
 | `zoneLossReservePercent` | Extra room per zone, so a lost zone's sandboxes come back quickly. | `0` |
 | `images` | Images a new worker pulls before it takes sandboxes. | none |
 | `provisioner` | Who brings machines: `karpenter`, `nap`, `eks-managed`, `aks-pool` or `none`. `eks-managed` caps a decommission at 14 minutes. | `none` |
-| `decommission` | `drainWindow` (time for sandboxes to end by themselves) and `deadline` (when what could not move stops). Each a Go duration: hours, minutes or seconds, such as `15m`; no `d`. | `15m`, `45m` |
-| `maxMachineAge` | Replace a worker whose machine is older, one per zone at a time. A Go duration: hours, minutes or seconds, such as `720h` for 30 days; no `d`. Set it on Karpenter pools, whose NodePool has `expireAfter: Never`. | never |
+| `decommission` | `drainWindow` (time for sandboxes to end by themselves) and `deadline` (when what could not move stops). Each a Go duration: hours, minutes or seconds, largest unit first, such as `15m` or `1h30m`; no `d`. | `15m`, `45m` |
+| `maxMachineAge` | Replace a worker whose machine is older, one per zone at a time. A Go duration: hours, minutes or seconds, largest unit first, such as `720h` for 30 days; no `d`, and at most 6 digits a unit. Set it on Karpenter pools, whose NodePool has `expireAfter: Never`. | never |

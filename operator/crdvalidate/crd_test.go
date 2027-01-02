@@ -210,17 +210,22 @@ func TestDurationFieldsTakeGoDurationsOnly(t *testing.T) {
 				}
 				s = &next
 			}
-			if s == nil || s.Pattern == "" {
-				t.Fatalf("%s: %v has no pattern", file, path)
+			if s == nil || s.Pattern == "" || s.MaxLength == nil || *s.MaxLength != 64 || s.MinLength == nil || *s.MinLength != 2 || len(s.XValidations) != 1 {
+				t.Fatalf("%s: %v has no pattern, maxLength 64, minLength 2 and one CEL rule", file, path)
 			}
 			re := regexp.MustCompile(s.Pattern)
+			takes := func(v string) bool {
+				return re.MatchString(v) && int64(len(v)) >= *s.MinLength && int64(len(v)) <= *s.MaxLength
+			}
 			for _, v := range []string{"720h", "15m", "90s", "1h30m", "1.5h", "500ms"} {
-				if !re.MatchString(v) {
+				if !takes(v) {
 					t.Errorf("%s %v: %q refused", file, path, v)
 				}
 			}
-			for _, v := range []string{"3d", "72", "", "1w", "-5m", "15 m", "h"} {
-				if re.MatchString(v) {
+			// 100000000000h and 2562048h overflow Go's duration, and so does
+			// the sum of three parts each in bounds.
+			for _, v := range []string{"3d", "72", "", "1w", "-5m", "15 m", "h", "100000000000h", "2562048h", "999999h999999h999999h"} {
+				if takes(v) {
 					t.Errorf("%s %v: %q passed", file, path, v)
 				}
 			}

@@ -1001,13 +1001,14 @@ aerolvm.joinProxyHeader is cluster.join.proxyHeader, checked: required
 {{- end }}
 
 {{- /* aerolvm.checkDuration fails the render when .value is set and is not
-a Go duration (hours, minutes or seconds; no d), the AerolCluster CRD's
-own pattern (#2825). .name is the value's name, for the message. */ -}}
+a Go duration (hours, minutes or seconds, largest unit first, each once,
+up to 6 digits: never past Go's limit, about 2,562,047h; no d), the
+AerolCluster CRD's own pattern (#2825). .name is the value's name, for the message. */ -}}
 {{- define "aerolvm.checkDuration" -}}
 {{- if not (kindIs "invalid" .value) }}
 {{- $v := toString .value }}
-{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" $v) }}
-{{- fail (printf "%s is a Go duration in hours, minutes or seconds, such as 720h or 15m, got %q (no d: write 72h for 3 days)" .name $v) }}
+{{- if or (lt (len $v) 2) (gt (len $v) 64) (not (regexMatch "^([0-9]{1,6}(\\.[0-9]{1,9})?h)?([0-9]{1,6}(\\.[0-9]{1,9})?m)?([0-9]{1,6}(\\.[0-9]{1,9})?s)?([0-9]{1,6}(\\.[0-9]{1,9})?ms)?([0-9]{1,6}(\\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\\.[0-9]{1,9})?ns)?$" $v)) }}
+{{- fail (printf "%s is a Go duration in hours, minutes or seconds, largest unit first, each unit once, up to 6 digits, such as 720h, 1h30m or 15m, got %q (no d: write 72h for 3 days)" .name $v) }}
 {{- end }}
 {{- end }}
 {{- end -}}

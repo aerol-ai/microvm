@@ -67,9 +67,22 @@ func celRules(s *structuralschema.Structural) int {
 // in a marker fails here, not only in the chart's renders checksum.
 func TestCELRules(t *testing.T) {
 	s := specSchema(t)
-	if n := celRules(s); n != 5 {
-		t.Fatalf("the spec has %d CEL rules; this test covers 5: add the new one here", n)
+	if n := celRules(s); n != 8 {
+		t.Fatalf("the spec has %d CEL rules; this test covers 8: add the new one here", n)
 	}
+	// A worker pool with durations set as the API server decodes them: a
+	// string the Go types cannot hold, such as one past Go's limit.
+	pool := func(field, value string) func(u map[string]any) {
+		return func(u map[string]any) {
+			p := u["workerPools"].([]any)[0].(map[string]any)
+			if field == "maxMachineAge" {
+				p[field] = value
+				return
+			}
+			p["decommission"] = map[string]any{field: value}
+		}
+	}
+	pools := AerolClusterSpec{WorkerPools: []WorkerPoolSpec{{Name: "general"}}}
 	join := func(ranges ...string) AerolClusterSpec {
 		return AerolClusterSpec{Orchestrator: &OrchestratorSpec{ControlOnly: &ControlOnlySpec{Join: &ControlOnlyJoinSpec{TrustedProxies: ranges}}}}
 	}
@@ -129,6 +142,15 @@ func TestCELRules(t *testing.T) {
 		{name: "join ranges", obj: join("10.40.102.0/28", "2001:db8::/48", "fd00::ffff:1/128")},
 		{name: "join: an IPv4-mapped range", obj: join("10.40.102.0/28", "::ffff:a28:6600/120"), want: "holds an IPv4-mapped range"},
 		{name: "join: an IPv4-mapped address, spelled out", obj: join("0:0:0:0:0:FFFF:a28:6604"), want: "holds an IPv4-mapped range"},
+		// A duration CEL parses (#2825): past Go's limit, or not a duration, the
+		// here even without the pattern.
+		{name: "maxMachineAge 720h", obj: pools, edit: pool("maxMachineAge", "720h")},
+		{name: "drainWindow 1h30m", obj: pools, edit: pool("drainWindow", "1h30m")},
+		{name: "deadline 45m", obj: pools, edit: pool("deadline", "45m")},
+		{name: "maxMachineAge 100000000000h", obj: pools, edit: pool("maxMachineAge", "100000000000h"), want: "workerPools[0].maxMachineAge"},
+		{name: "drainWindow 2562048h", obj: pools, edit: pool("drainWindow", "2562048h"), want: "workerPools[0].decommission.drainWindow"},
+		{name: "deadline three parts past the limit", obj: pools, edit: pool("deadline", "999999h999999h999999h"), want: "workerPools[0].decommission.deadline"},
+		{name: "maxMachineAge 3d", obj: pools, edit: pool("maxMachineAge", "3d"), want: "workerPools[0].maxMachineAge"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := toUnstructured(t, tc.obj)
