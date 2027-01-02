@@ -136,9 +136,12 @@ func TestChartChecksClusterNamesOnCreate(t *testing.T) {
 		t.Fatalf("the chart sends AerolClusters to %d webhook rules, want 1", len(found))
 	}
 	h := found[0]
-	if r := h.Rules[0]; len(h.Rules) != 1 || !slices.Equal(r.Operations, []admissionregistrationv1.OperationType{admissionregistrationv1.Create}) ||
-		!slices.Equal(r.APIGroups, []string{v1.GroupVersion.Group}) || !slices.Equal(r.APIVersions, []string{v1.GroupVersion.Version}) {
-		t.Errorf("the rule must be AerolCluster CREATE only: %+v", h.Rules)
+	// CREATE for the names; CREATE and UPDATE for what the operator
+	// cannot read (#2833).
+	if r := h.Rules[0]; len(h.Rules) != 1 || !slices.Equal(r.Operations, []admissionregistrationv1.OperationType{admissionregistrationv1.Create, admissionregistrationv1.Update}) ||
+		!slices.Equal(r.APIGroups, []string{v1.GroupVersion.Group}) || !slices.Equal(r.APIVersions, []string{v1.GroupVersion.Version}) ||
+		!slices.Equal(r.Resources, []string{"aerolclusters"}) {
+		t.Errorf("the rule must be AerolCluster CREATE and UPDATE, and not its status: %+v", h.Rules)
 	}
 	if h.ClientConfig.Service == nil || h.ClientConfig.Service.Path == nil || *h.ClientConfig.Service.Path != ClusterNamesPath {
 		t.Errorf("the rule must call %s", ClusterNamesPath)

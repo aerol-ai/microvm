@@ -846,8 +846,11 @@ webhooks:
 ---
 # A new AerolCluster whose names would give a gateway or a worker a gossip
 # record over its 512-byte limit, or a server one whose first cut-down copy
-# is over it too, is refused, with what to shorten. Creates only: an
-# update, an upgrade among them, is never refused for names.
+# is over it too, is refused, with what to shorten. Creates only for names:
+# an update, an upgrade among them, is never refused for them. A create or
+# an update the operator could not read is refused, with the field (#2833);
+# an update that leaves the spec of a cell already held as it was (a
+# finalizer, a label) goes through.
 # failurePolicy Ignore: on a first install the operator is not up yet, and
 # the cluster controller then refuses the same names on the cluster's
 # status while the cluster has no nodes.
@@ -874,7 +877,7 @@ webhooks:
     rules:
       - apiGroups: [aerolvm.io]
         apiVersions: [v1alpha1]
-        operations: [CREATE]
+        operations: [CREATE, UPDATE]
         resources: [aerolclusters]
         scope: Namespaced
     namespaceSelector:
