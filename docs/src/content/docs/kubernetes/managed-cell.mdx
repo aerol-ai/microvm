@@ -289,21 +289,55 @@ The cell's root signs two CAs: the orchestrator's sub-CA, which Aerol holds, and
 
 **Who holds the root key.** The install makes the root's key on the machine that runs it. It sends the key to the cluster once, in Secret `aerolvm-root-ca` in cert-manager's namespace, and keeps no copy. The key never goes in a file, a log or the command line. Anyone who can read Secrets in that namespace can read the key, as before. Renewal reads it back the same way.
 
-**Renew the root before it expires.** The root lasts 10 years. To see when it expires:
+**Renew the root before it expires.** The root lasts 10 years. Renew it when **less than 2 years** are left. To see when it expires:
 
 ```bash
 aerolvm k8s root renew --kube-context k3s-lab --dry-run
 ```
 
-The dry run reads the root's certificate only. When less than a year is left, it says to renew. To renew:
+The dry run reads the root's certificate only. When less than 2 years are left, it says to renew. The chart's alert `AerolVMCellRootRenewSoon` fires then too, if your Prometheus scrapes your operator (`monitoring.enabled`): its metric `aerolvm_cell_root_not_after_seconds` is for your own monitoring, and Aerol does not see it. Aerol watches the cell's copy on its side. To renew:
 
 ```bash
 aerolvm k8s root renew --kube-context k3s-lab
 ```
 
-This signs the same key again for 10 more years. It updates the root's Secret and the chain Secret `aerolvm-data-plane-ca-chain`. The key stays the same, so the cell's pins don't change. If the Secret changes while the command runs, it stops and writes nothing. It renews only a root the install made: the install record must say so, and the Secret must carry the label `app.kubernetes.io/managed-by: aerolvm-install` that the install writes on it.
+A renewal keeps the root's key, so the cell's id and its pins don't change. Only the dates change. The command does four steps, in order:
 
-**Cells installed before v0.8.3** keep the root cert-manager made for them. cert-manager renews that root, so the command above refuses it. Under such a root, the operator notes on the `Enrolled` condition that the sub-CA has no path length limit. The role pins still keep the sub-CA from signing a gateway or a worker.
+1. **The root.** For a root the install made, it signs the same key again for 10 more years. The new certificate keeps the old one's name, key id and limits (path length, key usages, name limits). For a root cert-manager made (cells installed before v0.8.3), it asks cert-manager to issue the root again.
+2. **The data-plane CA.** It asks cert-manager to issue this CA again under the renewed root, and waits until it is there. The gateways and workers get their `ca.crt` from this CA's Secret.
+3. **The chain Secret** `aerolvm-data-plane-ca-chain`, with the renewed root at the end.
+4. **The install record**: how and when the root moved, and both end dates.
+
+Then the operator does the rest on its own. It has cert-manager issue each node certificate again, the gateways' and the workers' (at most 20 at a time), and it moves the CA copy that pod-mode sandboxes trust. It hands the renewed root to the cell with the cell's next sub-CA renewal. Running nodes and sandboxes take the renewed root without a restart.
+
+**Restart pod-mode sandboxes started before the upgrade.** A pod-mode sandbox started before you upgraded to the release that brought this renewal runs an older `toolboxd`, which never reads the root again. Restart each one (stop and start it, or make it again) before the old root's end date. Nothing counts them yet ([#2840](https://github.com/aerol-ai/microvm/issues/2840)). To find them, list the sandbox pods made before your upgrade, as in [Pod mode's upgrade notes](/kubernetes/pod-mode/#upgrades):
+
+```bash
+kubectl -n aerolvm-sandboxes get pods -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/component=sandbox --sort-by=.metadata.creationTimestamp -o jsonpath='{range .items[*]}{.metadata.creationTimestamp}{"\t"}{.metadata.name}{"\t"}{.metadata.annotations.aerolvm\.io/sandbox-id}{"\n"}{end}'
+```
+
+Each step looks first, so you can run the command again after any stop. It stops and writes nothing more when:
+- a Secret changed while it ran;
+- a Certificate it would ask for again does not keep its key (`rotationPolicy: Never`): issued again, it would get a new key;
+- the renewed root would not keep the old one's limits;
+- a certificate request fails its checks (see below).
+
+**Certificate requests.** The cert-manager the install puts in approves no request itself. So the command approves the one request it caused, for each CA it asked for. It checks that cert-manager's controller made the request, for a CA, from the right issuer, owned by the Certificate, on the CA's own key, for the CA's own name, for the next revision. It prints what it approved. If a request fails a check, or the command did not cause it, the command stops and prints the request and `cmctl approve -n <namespace> <request>`. Check the request, approve it yourself, and run the command again.
+
+**The rights your kubeconfig needs:**
+
+| Namespace | Rights |
+|---|---|
+| `kube-system` | configmaps: get, patch |
+| cert-manager's namespace | certificates: get; certificates/status: patch; secrets: get, update; certificaterequests: list; certificaterequests/status: patch; `approve` on the signers `clusterissuers.cert-manager.io/aerolvm-root` and `clusterissuers.cert-manager.io/aerolvm-selfsigned` |
+| the operator's namespace | secrets: patch |
+| all namespaces | deployments: list (to find cert-manager's controller) |
+
+It renews only a root the install made: the install record must say so. For a root the install made itself, the Secret must carry the label `app.kubernetes.io/managed-by: aerolvm-install`.
+
+**Cells installed before v0.8.3** keep the root cert-manager made for them. The command asks cert-manager to issue that root again, as in step 1. If cert-manager already renewed the root by itself more than a day ago, it is issued once more; that is harmless. Under such a root, the operator notes on the `Enrolled` condition that the sub-CA has no path length limit. The role pins still keep the sub-CA from signing a gateway or a worker.
+
+**If the root already ran out**, the cell's nodes can't reach each other or the customer's side. See [the runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellrootrenewsoon) for how a person gives the cell the renewed root by hand.
 
 **cert-manager's built-in approver.** If your cert-manager approves every certificate request itself, the install warns, and the cell still installs. For a stricter setup, turn the built-in approver off, so approver-policy decides every request: set the cert-manager Helm value `disableAutoApproval: true`. Don't set `approveSignerNames` to an empty list: cert-manager then approves requests for every issuer.
 

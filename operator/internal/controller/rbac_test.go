@@ -37,20 +37,23 @@ var workerOnly = map[string][]string{"batch/jobs": {"create", "delete"}}
 // workerRights are all the rights the operator has in the worker namespace
 // (#2463), by group/resource: what it makes there (worker pods, their
 // Secrets, the ConfigMap and Service copies, the rewrap Job, the workers'
-// Certificates in external-CA mode), and get, list and watch on every kind
+// Certificates in external-CA mode, and their Issuing condition, which a
+// remote cell sets to have them signed again once the root is renewed on
+// its own key, #2797), and get, list and watch on every kind
 // its cache reads there. Its cache watches the AerolCluster and AerolNodes
 // in both namespaces, but they live in the release namespace, so only the
 // reads are here. Volume claims, Events, leases and the status writes are
 // the release namespace's alone. The chart grants exactly these there.
 var workerRights = map[string][]string{
-	"/pods":                        {"get", "list", "watch", "create", "patch", "delete"},
-	"/secrets":                     {"get", "list", "watch", "create", "update", "patch", "delete"},
-	"/services":                    {"get", "list", "watch", "create", "update"},
-	"/configmaps":                  {"get", "list", "watch", "create", "update"},
-	"batch/jobs":                   {"get", "list", "watch", "create", "delete"},
-	"aerolvm.io/aerolclusters":     {"get", "list", "watch"},
-	"aerolvm.io/aerolnodes":        {"get", "list", "watch"},
-	"cert-manager.io/certificates": {"get", "list", "watch", "create", "delete"},
+	"/pods":                               {"get", "list", "watch", "create", "patch", "delete"},
+	"/secrets":                            {"get", "list", "watch", "create", "update", "patch", "delete"},
+	"/services":                           {"get", "list", "watch", "create", "update"},
+	"/configmaps":                         {"get", "list", "watch", "create", "update"},
+	"batch/jobs":                          {"get", "list", "watch", "create", "delete"},
+	"aerolvm.io/aerolclusters":            {"get", "list", "watch"},
+	"aerolvm.io/aerolnodes":               {"get", "list", "watch"},
+	"cert-manager.io/certificates":        {"get", "list", "watch", "create", "delete"},
+	"cert-manager.io/certificates/status": {"update"},
 }
 
 // chartCluster is the AerolCluster's name in CI's render: the chart's

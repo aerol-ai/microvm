@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 )
 
 // Pod-mode workers in a cluster (install mode pod, plans/security-gaps-m1-m4.md
@@ -304,6 +305,9 @@ func putWorkerCA(ctx context.Context, w client.Client, r client.Reader, ns, clus
 	if cm.Annotations[AnnotationCAHash] == hash && cm.Data[workerCAKey] == string(ca) {
 		return false, nil
 	}
+	if heldNewerCopy(cm.Data[workerCAKey], ca) {
+		return false, nil
+	}
 	if cm.Annotations == nil {
 		cm.Annotations = map[string]string{}
 	}
@@ -313,6 +317,23 @@ func putWorkerCA(ctx context.Context, w client.Client, r client.Reader, ns, clus
 		return false, fmt.Errorf("update ConfigMap %s/%s: %w", ns, name, err)
 	}
 	return true, nil
+}
+
+// heldNewerCopy says whether held, the CA a ConfigMap holds, is a newer
+// copy of ca: the same name and key, running later (#2797). While the
+// node certificates are issued again under a root renewed on its key,
+// each worker publishes its own Secret's copy; one not issued again yet
+// must not take every sandbox pod back to the copy that runs out first.
+func heldNewerCopy(held string, ca []byte) bool {
+	h, err := subcawire.ParseChain(held)
+	if err != nil {
+		return false
+	}
+	n, err := subcawire.ParseChain(string(ca))
+	if err != nil {
+		return false
+	}
+	return carriesOlderCopy(n[:1], h[0])
 }
 
 // workerCAPublished reports whether the sandbox namespace already holds the

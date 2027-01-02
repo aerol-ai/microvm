@@ -218,7 +218,10 @@ func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reade
 // in, subca_issue.go), and once the sub-CA is renewed asks cert-manager to
 // sign its servers' certificates again (the Issuing condition, as cmctl
 // renew sets it); a remote cell asks its sub-CA issuer for one certificate
-// per renewal.
+// per renewal. Once the root is renewed on its own key (#2797), a remote
+// cell asks the same of its node certificates: the gateways' in its own
+// namespace and the workers' in the worker namespace (nodeCertSecrets), so
+// certificates/status update is used in both.
 // +kubebuilder:rbac:groups=cert-manager.io,resources=issuers,verbs=get
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates/status,verbs=update
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificaterequests,verbs=list;create

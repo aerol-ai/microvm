@@ -247,7 +247,10 @@ type Agent struct {
 	certRenewStop context.CancelFunc
 	// caPinsStop ends the role-pins file poll (ca_pins.go), nil without it.
 	caPinsStop context.CancelFunc
-	denyHits   *denyHitRecorder
+	// tlsReloadStop ends the TLS files' poll (tls_reload.go), nil without
+	// files.
+	tlsReloadStop context.CancelFunc
+	denyHits      *denyHitRecorder
 	// lastControlPlaneTLSLogUnix is when this agent last logged a
 	// control-plane call that failed in TLS (peer_tls_error.go).
 	lastControlPlaneTLSLogUnix atomic.Int64
@@ -516,6 +519,14 @@ func NewAgent(cfg config.Config, logger *slog.Logger, admitter *capacity.Admitte
 		a.certRenewStop = startCertRenewer(&certRenewer{tls: clusterTLS, nodeID: nodeID, logger: logger, renew: a.renewViaServers})
 	}
 	a.caPinsStop = clusterTLS.startPinsWatch()
+	// ca.crt is read again as it moves to a renewed root (#2797); each
+	// move is an audit record.
+	clusterTLS.setAnchorAudit(func(ev AnchorReload) {
+		if rec, ok := a.currentRecreator().(UpgradeAuditRecorder); ok {
+			rec.RecordClusterUpgrade(anchorAuditEvent(nodeID, ev))
+		}
+	})
+	a.tlsReloadStop = clusterTLS.startReloadWatch()
 	a.startUpgradeNode()
 	useAgentGateSource(a)
 	return a, nil
@@ -1922,6 +1933,9 @@ func (a *Agent) Close() error {
 	}
 	if a.caPinsStop != nil {
 		a.caPinsStop()
+	}
+	if a.tlsReloadStop != nil {
+		a.tlsReloadStop()
 	}
 	if a.denyMirrorStop != nil {
 		a.denyMirrorStop()

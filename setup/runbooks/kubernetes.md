@@ -1688,6 +1688,90 @@ cert-manager to sign each server's certificate again, on the same key (a
 check that each server's certificate Secret holds the new one; to move one
 by hand: `cmctl renew -n <namespace> <server>-cert`.
 
+## AerolVMCellRootRenewSoon
+
+*BYOC with an external CA (`cluster.orchestrator.remote` or
+`cluster.orchestrator.controlOnly`, with `cluster.externalCA`).*
+
+**What it means.** The customer's root, the CA both sides trust, has less
+than 2 years left. On the cell, the series is the copy in its CA issuer's
+`ca.crt`. On the customer's side, it is the newest copy its own Secrets
+hold. When the root runs out, every node refuses its peers.
+
+A root renewed **on the same key** keeps the cell's ID and the role pins.
+Only its dates change. The copies then move on their own:
+
+1. **The customer renews the root.** For a root `aerolvm k8s root renew`
+   made, run it again (see the managed cell docs). For your own CA, renew
+   the root with the same key, name and limits.
+2. **The customer's operator** reads the newest copy from its own Secrets
+   (never from the cell). It has cert-manager issue each node certificate
+   again, the gateways' and the workers' (in the worker namespace), at
+   most 20 at a time, and moves the CA copy pod-mode sandboxes trust.
+3. **The cell.** Two years before its copy ends, the cell asks for one
+   sub-CA renewal. The customer's operator signs it once it has a newer
+   root, and hands the root in with it. The cell checks the root and
+   proves it works with its servers' own certificates, then moves its
+   issuer's `ca.crt`, and its servers are issued again.
+4. **Each running node and sandbox** reads `ca.crt` again and takes the
+   renewed copy, with no restart. It takes only a copy on the same key,
+   with the same name and the same limits.
+   **Except pod-mode sandboxes started before the upgrade that brought
+   this renewal.** They run an older `toolboxd`, which never reads the
+   root again. Restart each one (stop and start it, or make it again)
+   before the old copy's end date. Nothing counts them yet (issue #2840):
+   `aerolvm_kubepod_toolbox_version_mismatch_total` counts only pods a
+   worker takes over, not ones that kept running. To find them, list the
+   sandbox pods, oldest first, in the sandbox namespace
+   (`podMode.sandboxNamespace`, by default `aerolvm-sandboxes`):
+   `kubectl -n aerolvm-sandboxes get pods -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/component=sandbox --sort-by=.metadata.creationTimestamp -o jsonpath='{range .items[*]}{.metadata.creationTimestamp}{"\t"}{.metadata.name}{"\t"}{.metadata.annotations.aerolvm\.io/sandbox-id}{"\n"}{end}'`.
+   Each line is when the pod was made, its name, and its sandbox's ID. A
+   pod made before the upgrade (`helm -n <namespace> history <release>`)
+   runs the older `toolboxd`. A warm-pool pod shows no sandbox ID, even
+   once a sandbox took it: that sandbox's container ID is the pod's name.
+
+**Check.** The AerolCluster's events say where it stands:
+`kubectl -n <namespace> get events --field-selector involvedObject.name=<cluster>`.
+
+| Event | Where | What it means and what to do |
+|---|---|---|
+| `RootRenewSoon` | customer | The newest copy has less than 2 years left. Renew the root. |
+| `SubCARenewalHeld` | customer | The cell asked for the renewed root, and there is none yet. Renew the root; the renewal is then signed. When the message names a root the cell refused, your newest copy is that one, and it is not handed in again: renew the root again (a new copy is handed in), or give it to Aerol by hand (below). |
+| `SubCARenewalPaused` | cell | The cell installed a sub-CA renewal less than 30 days ago, so it opens none for the root alone yet (the brake). The message says when the next one opens. Nothing to do, unless the root ends before then: then give it by hand (below). |
+| `RootNotSelfSigned` | customer | Your root is not self-signed (for one, an intermediate under your own root). Its copies are still followed and warned about, but the cell takes a renewed copy only by hand: when you renew it, give it to Aerol (below). |
+| `TrustAnchorDropped` | either | The API server dropped `status.trustAnchor` or `status.anchorNotAfter` (the message names it): the AerolCluster CRD is older than the operator. The record is in the events only, and a fleet that reads the field sees no end date. Bring the CRDs up to the operator's release. |
+| `RootKeyChanged` | customer | A Secret holds a root with your root's name on **another key**. That is another cell, not a renewal: nothing moves. Renew the root on its own key. |
+| `RootReissueBehind` | either | Node certificates still carry the old copy an hour after cert-manager was asked to issue them again. cert-manager copies `ca.crt` from its issuer's CA Secret, so that Secret is behind: issue its CA again under the renewed root. They are asked again once a day. |
+| `RootRefusedByCell` | customer | The cell did not take the root handed in. It is not sent again. Give it to Aerol by hand (below), or renew the root again. |
+| `TrustAnchorRefused` | cell | The cell refused a root: it is not a copy on the same key, or the servers' chains do not verify under it (for one, narrower limits). The sub-CA renewal still goes in, with the old root. |
+| `TrustAnchorUnknown` | cell | The CA issuer's Secret has no `ca.crt`, so the cell cannot see the root's end and asks for no renewal of it. Put the root in its `ca.crt`. |
+| `TrustAnchorMoved` | either | A copy moved: the record is in `status.trustAnchor`. |
+
+**Who sees which date.** The cell's end is in
+`aerolvm_cell_anchor_not_after_seconds`, and in the AerolCluster's
+`status.anchorNotAfter` too, for a fleet that lists the AerolClusters and
+scrapes no operator:
+`kubectl -n <namespace> get aerolcluster <cluster> -o jsonpath='{.status.anchorNotAfter}'`.
+The operator writes that field only when the end changes. A CRD older than
+the operator drops it, and the condition `TrustAnchorStored` says so: bring
+the CRDs up to the operator's release. The customer's end,
+`aerolvm_cell_root_not_after_seconds`, is for the customer's own
+monitoring: it is in the customer's cluster, and only the customer scrapes
+it.
+
+`aerolvm_cluster_mtls_ca_reloads_total` counts the nodes' reloads of
+`ca.crt`. A node that refuses a copy keeps the old one and counts a reload
+failure (`aerolvm_cluster_mtls_reload_failures_total`). A copy with other
+limits needs a restart of that node.
+
+**Give the cell a root by hand** (the cell's API is down, the date was
+missed, or the root is not self-signed). An Aerol operator puts the
+customer's renewed root, as PEM, in key `anchor.pem` of the cell's Secret
+`<cluster>-sub-ca-issue`. The cell's operator checks that it is a renewal
+of the copy it has (the same key, name and key id, no wider, a later end),
+proves it, and moves its issuer's `ca.crt`. The record names the Secret
+and who wrote the key.
+
 ## AerolVMEnrollmentCredentialRenewalLate
 
 *BYOC remote cells (`cluster.orchestrator.remote`).*

@@ -68,7 +68,7 @@ The chart's `templates/operator.yaml` names every one:
 - **Cluster-wide, read only:** Nodes, ServiceCIDRs, Karpenter NodeClaims (and delete one, to hand back a machine it emptied).
 - **Cluster-wide:** create TokenReviews, to check which pod is asking to join.
 - **In `default`:** read the `kubernetes` Service and its EndpointSlice, to keep sandboxes away from the API server.
-- **In external-CA mode only:** create and delete cert-manager `Certificate` objects in its two namespaces, one per node. On a control-only cell, also read its node `Issuer` in its own namespace to find the Secret it signs with, where the operator makes the orchestrator sub-CA's first key ([below](#the-sub-cas-first-key)), and update a `Certificate`'s status to have it signed again once the orchestrator's sub-CA is renewed ([below](#renew-the-orchestrators-sub-ca)).
+- **In external-CA mode only:** create and delete cert-manager `Certificate` objects in its two namespaces, one per node. On a control-only cell, also read its node `Issuer` in its own namespace to find the Secret it signs with, where the operator makes the orchestrator sub-CA's first key ([below](#the-sub-cas-first-key)). On a control-only cell or a remote cell, also update a `Certificate`'s status in its two namespaces, to have it signed again once the orchestrator's sub-CA ([below](#renew-the-orchestrators-sub-ca)) or the root ([below](#renew-your-root)) is renewed. No other shape gets that right.
 - **With `cluster.orchestrator.remote.subCAIssuerRef` only:** list and create cert-manager `CertificateRequest` objects in its own namespace, one per sub-CA renewal.
 - **In enterprise mode only:** open a port-forward to a pod in its own namespace, to make its own API token on a server ([below](#turn-on-enterprise-mode)).
 - **In [pod mode](/kubernetes/pod-mode/) only, in the sandbox namespace:** get, list and delete pods (to remove a lost worker's sandbox pods); create ConfigMaps, and get and update the one that holds the cell's CA; with NetworkPolicy on, manage NetworkPolicies (one gateway policy per worker).
@@ -338,6 +338,20 @@ The operator runs the same checks on it. If one fails, a `SubCARenewalRefused` e
 **On the orchestrator's side,** the operator renews only a CA it can reach: the cell's node issuer must be a cert-manager CA `Issuer` in the cell's namespace. With a `ClusterIssuer`, its Secret is in cert-manager's own namespace, so a `SubCARenewalByHand` event asks a person to renew it.
 
 Both operators show the end date as `aerolvm_sub_ca_not_after_seconds`. On the orchestrator's side, the operator reads it from the copy each server sends, so it shows even where the operator cannot renew the sub-CA, such as with a `ClusterIssuer`. The chart's alert `AerolVMSubCAExpiresSoon` fires at 30 days left; [its runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsubcaexpiressoon) lists each event and what to do.
+
+### Renew your root
+
+Your root ends too. Renew it **on the same key**, with the same name and limits: then the cell's ID and the role pins stay, and only the dates change. Renew it when less than 2 years are left.
+
+You renew the root; the operators move every copy:
+- **Your side.** Your operator reads the newest copy from your own Secrets: the chain Secret, and each node certificate Secret's `ca.crt`. It has cert-manager issue each node certificate again, your gateways' and your workers' (at most 20 at a time), and moves the CA copy pod-mode sandboxes trust. It never takes a root from the cell.
+- **The cell.** Two years before its copy ends, the cell asks for one sub-CA renewal. Your operator signs it once you have a renewed root, and hands the root in with it. The cell checks it, proves it works with its servers' own certificates, and moves its copy. Its operator then waits 30 days before it asks again for the root alone.
+- **Running nodes and sandboxes** take the renewed copy without a restart. They take only a copy on the same key, with the same name and limits. A root on a new key is another cell.
+- **Except pod-mode sandboxes started before the upgrade** that brought this renewal. They run an older `toolboxd`, which never reads the root again. Restart each one (stop and start it, or make it again) before the old root's end date. Nothing counts them yet ([#2840](https://github.com/aerol-ai/microvm/issues/2840)). To find them, list the sandbox pods, oldest first, and take those made before your upgrade: `kubectl -n aerolvm-sandboxes get pods -l app.kubernetes.io/name=aerolvm,app.kubernetes.io/component=sandbox --sort-by=.metadata.creationTimestamp -o jsonpath='{range .items[*]}{.metadata.creationTimestamp}{"\t"}{.metadata.name}{"\t"}{.metadata.annotations.aerolvm\.io/sandbox-id}{"\n"}{end}'` ([Pod mode's upgrade notes](/kubernetes/pod-mode/#upgrades) say more).
+
+If the cell does not take your root, your operator does not send it again, and a `RootRefusedByCell` event says so. Aerol can put a root in by hand.
+
+Both operators show the root's end date: `aerolvm_cell_root_not_after_seconds` on your side, `aerolvm_cell_anchor_not_after_seconds` on the cell. Yours is for your own monitoring: Aerol does not scrape your cluster, so turn on the chart's monitoring (`monitoring.enabled`) or scrape your operator yourself. Aerol watches the cell's copy on its side. The chart's alert `AerolVMCellRootRenewSoon` fires at 2 years left; [its runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellrootrenewsoon) lists each event and what to do.
 
 ## Go out through a proxy
 

@@ -464,6 +464,11 @@ var supportEventReasons = supportWords(
 	// The orchestrator sub-CA's renewal (subca_renewal.go).
 	"SubCANodeCertsReissued", "SubCARenewalByHand", "SubCARenewalMoved", "SubCARenewalNeedsSigning", "SubCARenewalOvertaken",
 	"SubCARenewalRefused", "SubCARenewalRequested", "SubCARenewalSigned", "SubCARenewalWaits", "SubCARenewed",
+	// The customer's root renewed on its own key, the cell's side
+	// (trust_anchor.go, #2797).
+	"SubCARenewalPaused", "TrustAnchorDropped", "TrustAnchorMoved", "TrustAnchorRefused", "TrustAnchorUnknown",
+	// ... and the customer's side (trust_anchor_customer.go).
+	"RootKeyChanged", "RootNotSelfSigned", "RootRefusedByCell", "RootReissueBehind", "RootRenewSoon", "SubCARenewalHeld",
 	// The sub-CA's first issue on a control-only cell (subca_issue.go).
 	"SubCAIssueByHand", "SubCAIssueCSRPublished", "SubCAIssueKeyMade", "SubCAIssueRefused", "SubCAIssueWaits", "SubCAIssued",
 	// The enrollment credential's renewal (credential_renewal.go), and the
