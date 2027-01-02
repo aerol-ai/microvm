@@ -281,13 +281,43 @@ func (t *ClusterTLS) reloadPass(retry bool) (*tls.Certificate, error) {
 			}
 		}
 	}
+	// A refused node.crt or node.key does not hold a good ca.crt back
+	// either (the other half of the rule above): the renewed pool goes in
+	// under the proof of the certificate in force, which stays. So a node
+	// whose new certificate stays refused still moves off a root copy that
+	// runs out.
+	keyRefused := func(err error) (*tls.Certificate, error) {
+		if len(moved) == 0 {
+			return t.refuse(mark, err)
+		}
+		cur := t.inForce()
+		_, _, chains, verr := verifyClusterNodeCertificate(cur, pool)
+		if verr == nil {
+			if p := t.pins.Load(); p != nil {
+				verr = p.check(chains)
+			}
+		}
+		if verr != nil {
+			return t.refuse(mark, err)
+		}
+		var kept [sha256.Size]byte
+		if l := t.live.Load(); l != nil {
+			kept = l.pairSum
+		}
+		t.ourPools.Store(pool, struct{}{})
+		t.certMu.Lock()
+		t.live.Store(&liveTLS{pool: pool, pem: caPEM, cas: cas, cert: cur, pairSum: kept, mark: mark})
+		t.certMu.Unlock()
+		t.reportCAMoves(moved, caPEM)
+		return t.refuse(mark, err)
+	}
 	certPEM, err := t.read(t.certPath)
 	if err != nil {
-		return t.refuse(mark, fmt.Errorf("cluster tls: reload node keypair: %w", err))
+		return keyRefused(fmt.Errorf("cluster tls: reload node keypair: %w", err))
 	}
 	keyPEM, err := t.read(t.keyPath)
 	if err != nil {
-		return t.refuse(mark, fmt.Errorf("cluster tls: reload node keypair: %w", err))
+		return keyRefused(fmt.Errorf("cluster tls: reload node keypair: %w", err))
 	}
 	sum := pairSum(certPEM, keyPEM)
 	if l := t.live.Load(); l != nil && len(moved) == 0 && bytes.Equal(caPEM, l.pem) && sum == l.pairSum {
@@ -309,24 +339,24 @@ func (t *ClusterTLS) reloadPass(retry bool) (*tls.Certificate, error) {
 	}
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return t.refuse(mark, fmt.Errorf("cluster tls: reload node keypair: %w", err))
+		return keyRefused(fmt.Errorf("cluster tls: reload node keypair: %w", err))
 	}
 	// The proof before the swap: this node's own certificate verifies
 	// under the pool it is about to trust.
 	nodeID, expiry, chains, err := verifyClusterNodeCertificate(&cert, pool)
 	if err != nil {
-		return t.refuse(mark, err)
+		return keyRefused(err)
 	}
 	// A renewed certificate the pins refuse would be refused by every
 	// peer: keep the last good one, which still works until it expires,
 	// and let the reload counter page.
 	if p := t.pins.Load(); p != nil {
 		if err := p.check(chains); err != nil {
-			return t.refuse(mark, fmt.Errorf("cluster tls: rotated certificate fails the ca pins file: %w", err))
+			return keyRefused(fmt.Errorf("cluster tls: rotated certificate fails the ca pins file: %w", err))
 		}
 	}
 	if nodeID != t.nodeID {
-		return t.refuse(mark, fmt.Errorf("cluster tls: rotated certificate identity %q does not match node id %q", nodeID, t.nodeID))
+		return keyRefused(fmt.Errorf("cluster tls: rotated certificate identity %q does not match node id %q", nodeID, t.nodeID))
 	}
 	t.ourPools.Store(pool, struct{}{})
 	t.certMu.Lock()
@@ -341,22 +371,42 @@ func (t *ClusterTLS) reloadPass(retry bool) (*tls.Certificate, error) {
 		// and the timer reads it again.
 		_, _ = t.refuse(mark, caErr)
 	}
-	if len(moved) > 0 {
-		if at, err := earliestPEMCertificateExpiry(caPEM); err == nil {
-			clusterMTLSCANotAfterUnix.Set(at.Unix())
+	t.reportCAMoves(moved, caPEM)
+	return &cert, nil
+}
+
+// reportCAMoves tells each CA certificate ca.crt moved to a renewed copy:
+// the CA-expiry metric, the reload counter, a log line and the audit
+// record. Nothing when none moved.
+func (t *ClusterTLS) reportCAMoves(moved []AnchorReload, caPEM []byte) {
+	if len(moved) == 0 {
+		return
+	}
+	if at, err := earliestPEMCertificateExpiry(caPEM); err == nil {
+		clusterMTLSCANotAfterUnix.Set(at.Unix())
+	}
+	clusterTLSCAReloads.Add(1)
+	for _, ev := range moved {
+		if t.logger != nil {
+			t.logger.Info("cluster tls: took a renewed CA certificate from ca.crt",
+				"subject", ev.Subject, "key", ev.Key, "old_not_after", ev.OldNotAfter, "new_not_after", ev.NewNotAfter, "sha256", ev.SHA256)
 		}
-		clusterTLSCAReloads.Add(1)
-		for _, ev := range moved {
-			if t.logger != nil {
-				t.logger.Info("cluster tls: took a renewed CA certificate from ca.crt",
-					"subject", ev.Subject, "key", ev.Key, "old_not_after", ev.OldNotAfter, "new_not_after", ev.NewNotAfter, "sha256", ev.SHA256)
-			}
-			if f := t.anchorAudit.Load(); f != nil {
-				(*f)(ev)
-			}
+		if f := t.anchorAudit.Load(); f != nil {
+			(*f)(ev)
 		}
 	}
-	return &cert, nil
+}
+
+// inForce is the certificate the node serves now: the last good pass's,
+// else the one rotated in, else the boot one.
+func (t *ClusterTLS) inForce() *tls.Certificate {
+	if l := t.live.Load(); l != nil {
+		return l.cert
+	}
+	if cert := t.current.Load(); cert != nil {
+		return cert
+	}
+	return &t.nodeCert
 }
 
 // settled is the certificate in force when a pass at mark has nothing to
@@ -372,13 +422,7 @@ func (t *ClusterTLS) settled(mark string, retry bool) (*tls.Certificate, bool) {
 	if retry {
 		return nil, false
 	}
-	if l := t.live.Load(); l != nil {
-		return l.cert, true
-	}
-	if cert := t.current.Load(); cert != nil {
-		return cert, true
-	}
-	return &t.nodeCert, true
+	return t.inForce(), true
 }
 
 // refuse keeps what is in force for a pass at mark that refused err: the

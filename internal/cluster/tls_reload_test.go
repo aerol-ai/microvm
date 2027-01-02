@@ -263,9 +263,10 @@ func TestClusterTLSReloadRefusesOtherCAFiles(t *testing.T) {
 	})
 }
 
-// ca.crt and node.crt move in one pass: a good ca.crt with a node
-// certificate that does not verify under it swaps neither, and a good
-// pair swaps both at once.
+// ca.crt and node.crt move in one pass, and neither holds the other back:
+// a good ca.crt with a node certificate that does not verify under it
+// moves the pool under the certificate in force, which stays, and a good
+// pair then swaps the certificate too.
 func TestClusterTLSReloadIsOnePass(t *testing.T) {
 	p := newAnchorPKI(t)
 	old := p.root(time.Now().Add(time.Hour), nil, nil)
@@ -280,8 +281,8 @@ func TestClusterTLSReloadIsOnePass(t *testing.T) {
 	foreignCA := stranger.root(time.Now().Add(100*time.Hour), nil, nil)
 	badCert, badKey := stranger.node("node-a", foreignCA, stranger.key)
 	writeTLSFiles(t, dir, map[string][]byte{tlsCAFile: certsPEMOf(renewed), tlsNodeCertFile: badCert, tlsNodeKeyFile: badKey})
-	if got, _ := ct.certificateForHandshake(); got != bootCert || ct.roots() != boot {
-		t.Fatal("a pass whose node certificate fails must swap neither the pool nor the certificate")
+	if got, _ := ct.certificateForHandshake(); got != bootCert || ct.roots() == boot || !slices.Equal(ct.bundle(), certsPEMOf(renewed)) {
+		t.Fatal("a pass whose node certificate fails must move the pool and keep the certificate in force")
 	}
 	goodCert, goodKey := p.node("node-a", renewed, p.key)
 	writeTLSFiles(t, dir, map[string][]byte{tlsNodeCertFile: goodCert, tlsNodeKeyFile: goodKey})
@@ -292,6 +293,58 @@ func TestClusterTLSReloadIsOnePass(t *testing.T) {
 	l := ct.live.Load()
 	if got == bootCert || l.cert != got || l.pool == boot || ct.roots() != l.pool {
 		t.Fatal("a good pass must swap the pool and the certificate together")
+	}
+}
+
+// The other half: a refused node.crt or node.key does not hold a good
+// ca.crt back. The renewed pool goes in under the proof of the
+// certificate in force, which stays; the move is counted and audited, the
+// refusal is counted, and a good pair later swaps the certificate. A node
+// whose new certificate stays refused still moves off a copy that ends.
+func TestClusterTLSReloadMovesTheCAWhileTheNodeCertificateIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files func(p *anchorPKI, root *x509.Certificate) map[string][]byte
+	}{
+		{"a node key that does not load", func(*anchorPKI, *x509.Certificate) map[string][]byte {
+			return map[string][]byte{tlsNodeKeyFile: []byte("not a key")}
+		}},
+		{"a node certificate for another node", func(p *anchorPKI, root *x509.Certificate) map[string][]byte {
+			cert, key := p.node("node-b", root, p.key)
+			return map[string][]byte{tlsNodeCertFile: cert, tlsNodeKeyFile: key}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newAnchorPKI(t)
+			dir := p.anchorNode("node-a", p.root(time.Now().Add(time.Hour), nil, nil))
+			ct, err := loadClusterTLS(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var audited []AnchorReload
+			ct.setAnchorAudit(func(ev AnchorReload) { audited = append(audited, ev) })
+			boot, bootCert := ct.roots(), ct.live.Load().cert
+			failures, reloads := clusterTLSReloadFailures.Value(), clusterTLSCAReloads.Value()
+			renewed := p.root(time.Now().Add(100*time.Hour), nil, nil)
+			files := tc.files(p, renewed)
+			files[tlsCAFile] = certsPEMOf(renewed)
+			writeTLSFiles(t, dir, files)
+			got, err := ct.certificateForHandshake()
+			if err != nil || got != bootCert {
+				t.Fatalf("the certificate in force must stay: %v", err)
+			}
+			if ct.roots() == boot || !slices.Equal(ct.bundle(), certsPEMOf(renewed)) {
+				t.Fatal("the renewed ca.crt was held back by a refused node certificate")
+			}
+			if clusterTLSCAReloads.Value() != reloads+1 || len(audited) != 1 || clusterTLSReloadFailures.Value() != failures+1 {
+				t.Fatalf("reloads %d→%d, audited %d, failures %d→%d", reloads, clusterTLSCAReloads.Value(), len(audited), failures, clusterTLSReloadFailures.Value())
+			}
+			goodCert, goodKey := p.node("node-a", renewed, p.key)
+			writeTLSFiles(t, dir, map[string][]byte{tlsNodeCertFile: goodCert, tlsNodeKeyFile: goodKey})
+			if got, err := ct.certificateForHandshake(); err != nil || got == bootCert || len(audited) != 1 {
+				t.Fatalf("a good pair after it: %v, audited %d", err, len(audited))
+			}
+		})
 	}
 }
 
@@ -379,14 +432,14 @@ func TestClusterTLSReloadTimerRetriesARefusedMark(t *testing.T) {
 	var fail atomic.Bool
 	fail.Store(true)
 	ct.readFile = func(path string) ([]byte, error) {
-		if fail.Load() && path == ct.certPath {
+		if fail.Load() && path == ct.caPath {
 			return nil, os.ErrPermission
 		}
 		return os.ReadFile(path)
 	}
 	writeTLSFiles(t, dir, map[string][]byte{tlsCAFile: certsPEMOf(p.root(time.Now().Add(100*time.Hour), nil, nil))})
 	if _, err := ct.certificateForHandshake(); err != nil || ct.roots() != boot {
-		t.Fatalf("a pass that could not read node.crt must keep the pool: %v", err)
+		t.Fatalf("a pass that could not read ca.crt must keep the pool: %v", err)
 	}
 	fail.Store(false)
 	if _, err := ct.certificateForHandshake(); err != nil || ct.roots() != boot {
