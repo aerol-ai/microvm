@@ -202,6 +202,27 @@ func TestCellTakesAPersonsAnchor(t *testing.T) {
 	}
 }
 
+// A refused anchor.pem and a renewal that waits hold at once. Each is told
+// once, however many passes: the root's states keep slots of their own
+// (anchorEvent), so the two do not take turns in subCAEvent's one slot.
+func TestRefusedAnchorAndAWaitingRenewalAreEachToldOnce(t *testing.T) {
+	ctx := context.Background()
+	p := newSubCAPKI(t, 30*24*time.Hour)
+	c := cellCluster()
+	other := p.renewedRoot(p.root.NotAfter.Add(365*24*time.Hour), newECKey(t))
+	mailbox := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: enrollwire.SubCAIssueSecret(c.Name), Namespace: testNS},
+		Data: map[string][]byte{anchorPEMKey: []byte(certPEM(other))}}
+	r, api, _ := clusterRig(t, c, caIssuer(subCASecretName), p.caSecret(), mailbox)
+	api.subCA = p.pending()
+	for range 4 {
+		r.reconcileSubCARenewal(ctx, c, api)
+	}
+	evs := subCAEvents(r)
+	if len(evs) != 2 || !hasEvent(evs, "TrustAnchorRefused", "on another key") || !hasEvent(evs, "SubCARenewalWaits") {
+		t.Fatalf("events = %v", evs)
+	}
+}
+
 // A server certificate with an older copy of the anchor is issued again,
 // at most nodeReissueAtOnce at a time, counting the ones issuing already.
 func TestReissueForTheAnchorIsPaced(t *testing.T) {

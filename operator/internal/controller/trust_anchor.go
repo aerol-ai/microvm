@@ -180,6 +180,25 @@ func setAnchorNotAfter(c *v1.AerolCluster, t time.Time) {
 	cellAnchorNotAfter.WithLabelValues(c.Namespace, c.Name).Set(float64(t.Unix()))
 }
 
+// anchorEvent sends an event once for each state of one topic, as
+// subCAEvent does, but in a slot of the topic's own. The root's states (a
+// file refused, a renewal held, a date near, a node behind) hold alongside
+// a renewal's; in subCAEvent's one slot the two would take turns, and each
+// pass would send both again.
+func (r *ClusterReconciler) anchorEvent(c *v1.AerolCluster, topic, key, typ, reason, msg string) {
+	r.subCAMu.Lock()
+	m := r.subCAMemoryLocked(c)
+	same := m.anchorEvents[topic] == key
+	if m.anchorEvents == nil {
+		m.anchorEvents = map[string]string{}
+	}
+	m.anchorEvents[topic] = key
+	r.subCAMu.Unlock()
+	if !same {
+		r.event(c, typ, reason, msg)
+	}
+}
+
 // personAnchor installs a renewed root a person put in the mailbox Secret
 // (key anchor.pem) into the Issuer Secret s: a copy of s's anchor on the
 // same key, newer, passing subcawire.CheckAnchorCopy (a person is the
@@ -205,7 +224,7 @@ func (r *ClusterReconciler) personAnchor(ctx context.Context, c *v1.AerolCluster
 	}
 	refuse := func(why error) (bool, error) {
 		sum := sha256.Sum256(raw)
-		r.subCAEvent(c, "anchor-pem-refused/"+hex.EncodeToString(sum[:8]), corev1.EventTypeWarning, "TrustAnchorRefused", fmt.Sprintf(
+		r.anchorEvent(c, "anchor-pem", "refused/"+hex.EncodeToString(sum[:8]), corev1.EventTypeWarning, "TrustAnchorRefused", fmt.Sprintf(
 			"the root in Secret %s, key %s, is not taken: %v. Put there the customer's root renewed on the same key", m.Name, anchorPEMKey, why))
 		return false, nil
 	}

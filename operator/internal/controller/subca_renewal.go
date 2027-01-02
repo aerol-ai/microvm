@@ -184,6 +184,10 @@ type subCAMemory struct {
 	// again for a renewed sub-CA. An entry older than subCAReissue
 	// throttles nothing, so each pass drops those (a node that left).
 	reissued map[string]time.Time
+	// anchorEvents is, for each topic, the state the last root event told
+	// (anchorEvent). The root's states hold alongside a renewal's, so they
+	// keep slots of their own.
+	anchorEvents map[string]string
 }
 
 // subCAMemoryLocked is c's memory, made or started again as needed;
