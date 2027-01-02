@@ -74,7 +74,7 @@ func TestK8sReadIdentityFile(t *testing.T) {
 	if err != nil || string(raw) != instIdentityFile || summary != "1 issuer(s), 2 binding(s), 1 of them admin" {
 		t.Fatalf("good file: %q %q %v", raw, summary, err)
 	}
-	for path, want := range map[string]string{bad: bad + ": no issuers", filepath.Join(dir, "none"): "no such file"} {
+	for path, want := range map[string]string{bad: bad + ": no issuers", filepath.Join(dir, "none"): "no such file", dir: "is a directory"} {
 		if _, _, err := k8sReadIdentityFile(path); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", path, err, want)
 		}

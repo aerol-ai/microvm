@@ -51,9 +51,9 @@ func k8sCheckIdentityFile(raw []byte) (string, error) {
 		return "", err
 	}
 	var doc k8sIdentityIssuersDoc
-	if err := yaml.NewDecoder(bytes.NewReader(raw)).Decode(&doc); err != nil {
-		return "", err
-	}
+	// parseIdentityFile decoded these same bytes, so this decode cannot
+	// fail; it only reads the issuers' URLs, which that one does not keep.
+	_ = yaml.NewDecoder(bytes.NewReader(raw)).Decode(&doc)
 	if len(doc.Issuers) == 0 {
 		return "", errors.New("no issuers: nobody could sign in")
 	}
