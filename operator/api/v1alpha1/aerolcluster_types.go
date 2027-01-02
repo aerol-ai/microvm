@@ -425,9 +425,12 @@ type WorkerPoolSpec struct {
 	// can run short of CPU at 500m (docs: kubernetes/node-pools). At least
 	// 100m. Ignored in pod mode, which has no sandbox share to give up.
 	// Empty: the chart's value.
-	// The rule: see StorageSpec.Size.
+	// No isQuantity rule, unlike StorageSpec.Size: checked once per pool
+	// (workerPools has no length limit) on a value with no length limit
+	// (controller-gen takes no maxLength on a quantity), its cost is over
+	// the API server's budget. The operator's tolerant read (#2833) holds
+	// a bad one to its cell.
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="isQuantity(string(self))",message="a quantity, such as 500m"
 	AgentCPU *resource.Quantity `json:"agentCPU,omitempty"`
 	// MinWorkers is the floor, spread across the zones.
 	// +kubebuilder:validation:Minimum=0
