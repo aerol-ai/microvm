@@ -190,10 +190,17 @@ func TestEKSStackIdentityFileTheFormTakes(t *testing.T) {
 		{`s3://my-bucket/a\b.yaml`, false},
 		{"s3://my-bucket/my identity.yaml", false},
 		{" s3://my-bucket/identity.yaml", false},
+		// A second s3:// would cut the policy's !Split in the wrong place.
+		{"s3://my-bucket/a/s3://other/identity.yaml", false},
+		{"s3://my-bucket/a:b.yaml", false},
 	} {
 		if got := re.MatchString(tc.value); got != tc.ok {
 			t.Errorf("IdentityFileS3Uri %q: the form takes it: %v, want %v", tc.value, got, tc.ok)
 		}
+	}
+	// The key goes into two roles' policies, which IAM caps in size.
+	if m := node(stack, "Parameters", "IdentityFileS3Uri", "MaxLength"); m == nil || m.Value != "512" {
+		t.Errorf("IdentityFileS3Uri's MaxLength is %s, want 512", shown(m))
 	}
 }
 
@@ -222,6 +229,9 @@ func TestEKSStackIdentityFileInstallCases(t *testing.T) {
 		reason        string
 		has, lacks    []string
 		copiedFirstOf string
+		// verify is InstallCheck's answer, or the part of it that must be
+		// there; "" takes the plain one.
+		verify string
 	}{
 		{
 			name: "an identity file", env: map[string]string{"IDENTITY_FILE_S3_URI": uri},
@@ -255,6 +265,17 @@ func TestEKSStackIdentityFileInstallCases(t *testing.T) {
 			has:   []string{"aws s3 cp --only-show-errors " + uri},
 			lacks: []string{"helm upgrade --install aerolvm"},
 		},
+		{
+			// An update that gives a cell made with no file one: NoSignIn
+			// is gone, and verify's warning, naming the gateways made
+			// before the file and the step, is in InstallCheck instead.
+			name: "verify warns: InstallCheck says so", env: map[string]string{"IDENTITY_FILE_S3_URI": uri},
+			extra: map[string]string{"STUB_IDENTITY_FILE": stackIdentityFile,
+				"STUB_VERIFY_WARN": "a remote cell's gateways have an identity file, so people can sign in: aerolvm-gateway-abc: made before the identity file"},
+			status: "SUCCESS",
+			verify: "passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login at a gateway to test the sandboxes' walls. " +
+				"Warnings: a remote cell's gateways have an identity file, so people can sign in: aerolvm-gateway-abc: made before the identity file",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := eksManagedInstallerEnv()
@@ -262,11 +283,20 @@ func TestEKSStackIdentityFileInstallCases(t *testing.T) {
 				env[k] = v
 			}
 			run, _ := managedRun(t, env, tc.extra)
-			status, reason, _ := eksRunAnswer(run)
+			status, reason, verify := eksRunAnswer(run)
 			// The run's folder stands for the build's /tmp.
 			reason = strings.ReplaceAll(reason, run.work, "/tmp")
 			if status != tc.status || !strings.Contains(reason, tc.reason) {
 				t.Fatalf("the installer answered %s %q, want %s with %q\n%s", status, reason, tc.status, tc.reason, run.output)
+			}
+			if tc.status == "SUCCESS" {
+				want := tc.verify
+				if want == "" {
+					want = "passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login at a gateway to test the sandboxes' walls"
+				}
+				if strings.TrimSpace(verify) != want {
+					t.Errorf("InstallCheck says %q, want %q", verify, want)
+				}
 			}
 			for _, s := range tc.has {
 				if !strings.Contains(run.log, s) {

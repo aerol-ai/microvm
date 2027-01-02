@@ -252,12 +252,16 @@ Parameters:
     Type: String
     Default: ""
     # One object: no wildcard (* or ?), which InstallerRole's policy would
-    # read as one, and no $, " or \, which would break or change it.
-    AllowedPattern: '^$|^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/[^\s*?$"\\]+$'
+    # read as one, and no $, " or \, which would break or change it. No :
+    # either, so no second s3:// inside the key, which the policy's
+    # !Split on "s3://" would cut at. At most 512 characters: the key goes
+    # into the roles' policies, which IAM caps in size.
+    AllowedPattern: '^$|^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/[^\s*?$"\\:]+$'
+    MaxLength: 512
     ConstraintDescription: >-
       must be the s3:// URI of one object, such as
-      s3://my-bucket/aerolvm/identity.yaml, with no space, *, ?, $, " or \
-      in its key; or empty.
+      s3://my-bucket/aerolvm/identity.yaml, at most 512 characters, with
+      no space, *, ?, $, ", \ or : in its key; or empty.
     Description: >-
       Managed by Aerol only. Your identity file, as an S3 object in this
       account, such as s3://my-bucket/aerolvm/identity.yaml: the identity
@@ -2954,9 +2958,19 @@ Resources:
                 if [[ "$help" == *--no-probes* ]]; then
                   verify="passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login at a gateway to test the sandboxes' walls"
                   cosign_tool || warn "cosign ${COSIGN_VERSION} could not be installed, so verify cannot check the images' signatures"
-                  if ! aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --no-probes; then
+                  # Its warnings reach InstallCheck, not only the log. After an
+                  # update that gives a cell made with no identity file one,
+                  # verify names the gateways made before the file and the
+                  # step that makes them read it (#2819); NoSignIn is gone by
+                  # then. At most three, cut to fit CloudFormation's answer.
+                  local vst=() warned
+                  { aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --no-probes 2>&1 >&3 3>&- |
+                    tee /tmp/aerolvm-verify.err >&2 3>&-; vst=("${PIPESTATUS[@]}"); } 3>&1 || true
+                  if [ "${vst[0]:-1}" -ne 0 ]; then
                     verify="failed: read the installer log (log group ${LOG_GROUP})"
                   fi
+                  warned="$(sed -n 's/^aerolvm: warning: //p' /tmp/aerolvm-verify.err | head -n 3 | tr '\n' ' ')"
+                  [ -z "$warned" ] || verify="${verify}. Warnings: ${warned:0:1500}"
                 else
                   verify="not run: the aerolvm CLI ${AEROLVM_VERSION} has no k8s verify --no-probes, and verify's sandbox probes need an API token from one of the cell's gateways; run it after aerolvm login at a gateway"
                 fi
@@ -3730,6 +3744,26 @@ Resources:
                 }
               ]
             }
+        # The identity file only (check_identity_file): look at that one
+        # object, as InstallerRole may read it, and at nothing else.
+        - !If
+          - HasIdentityFile
+          - PolicyName: aerolvm-input-check-identity
+            PolicyDocument: !Sub
+              - |
+                {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Sid": "SeeTheIdentityFile",
+                      "Effect": "Allow",
+                      "Action": "s3:GetObject",
+                      "Resource": "arn:${AWS::Partition}:s3:::${Object}"
+                    }
+                  ]
+                }
+              - Object: !Select [1, !Split ["s3://", !Ref IdentityFileS3Uri]]
+          - !Ref AWS::NoValue
 
   InputCheckFunction:
     Type: AWS::Lambda::Function
@@ -4215,15 +4249,14 @@ Resources:
 
           # The newest release whose CLI has no k8s install --identity-file.
           IDENTITY_FILE_CLI_AFTER = (0, 8, 3)
+          # sandboxd reads no identity file over 1 MiB.
+          IDENTITY_FILE_MAX_BYTES = 1 << 20
 
 
           def check_identity_file(p, old, ctx, bad):
               # The identity file (IdentityFileS3Uri) is a managed cell's, and
               # goes to aerolvm k8s install --identity-file, which only releases
-              # after 0.8.3 have. Whether the object is there is the installer's
-              # to find, before it touches the cluster: this role could not tell
-              # a missing key from one it may not read (S3 answers both with 403
-              # without s3:ListBucket, which a policy cannot give for one key).
+              # after 0.8.3 have.
               uri = p.get("IdentityFileS3Uri", "")
               if not uri:
                   return
@@ -4231,14 +4264,46 @@ Resources:
                   bad("IdentityFileS3Uri is for managed mode (ApiUrl set) only. A stack that runs its own "
                       "orchestrator has its own admin token; leave it empty.")
                   return
-              if unchanged(p, old, ctx, "IdentityFileS3Uri", "AerolvmVersion"):
-                  return
-              version = p["AerolvmVersion"]
-              core = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
-              if core and tuple(int(x) for x in core.groups()) <= IDENTITY_FILE_CLI_AFTER:
-                  bad("AerolVM %s cannot take an identity file: its aerolvm CLI has no k8s install --identity-file. "
-                      "IdentityFileS3Uri needs a release newer than %s; or leave it empty, and nobody can sign in "
-                      "to the cell." % (version, ".".join(map(str, IDENTITY_FILE_CLI_AFTER))))
+              if not unchanged(p, old, ctx, "IdentityFileS3Uri", "AerolvmVersion"):
+                  version = p["AerolvmVersion"]
+                  core = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+                  if core and tuple(int(x) for x in core.groups()) <= IDENTITY_FILE_CLI_AFTER:
+                      bad("AerolVM %s cannot take an identity file: its aerolvm CLI has no k8s install "
+                          "--identity-file. IdentityFileS3Uri needs a release newer than %s; or leave it empty, "
+                          "and nobody can sign in to the cell." % (version, ".".join(map(str, IDENTITY_FILE_CLI_AFTER))))
+                      return
+              # The object, on every create and update: the installer reads it at
+              # each run, after the VPC and the cluster are made, so a wrong key
+              # found here costs nothing. This role may read that object alone
+              # (aerolvm-input-check-identity), as InstallerRole may. Without
+              # s3:ListBucket S3 answers a missing key 403, like a refused one;
+              # either way the installer could not read it. A 403 is tried again
+              # a few times first: a new role's policy takes seconds to hold.
+              bucket, _, key = uri[len("s3://"):].partition("/")
+              s3 = client("s3")
+              for attempt in range(4):
+                  try:
+                      head = s3.head_object(Bucket=bucket, Key=key)
+                      break
+                  except ClientError as err:
+                      code = code_of(err)
+                      if code in ("404", "NoSuchKey", "NoSuchBucket", "NotFound"):
+                          bad("IdentityFileS3Uri %s does not exist: no such bucket or object. Upload your identity "
+                              "file there, or fix the address." % uri)
+                          return
+                      if code not in ("403", "AccessDenied", "Forbidden"):
+                          print("could not look at", uri, err)
+                          return
+                      if attempt == 3 or time.time() + 10 > ctx["deadline"]:
+                          bad("IdentityFileS3Uri %s is missing, or this account may not read it (S3 answers both "
+                              "alike): check the address, which is case-sensitive, and that the bucket lets this "
+                              "account read the object." % uri)
+                          return
+                      time.sleep(5)
+              size = head.get("ContentLength", 0)
+              if size > IDENTITY_FILE_MAX_BYTES:
+                  bad("IdentityFileS3Uri %s is %d bytes; sandboxd reads no identity file over %d." % (
+                      uri, size, IDENTITY_FILE_MAX_BYTES))
 
 
           def check_edge(p, old, ctx, bad):
@@ -4356,7 +4421,7 @@ Resources:
               stack_id = event["StackId"]
               deadline = time.time() + 30
               ctx = {"stack": stack_id.split("/")[1], "account": stack_id.split(":")[4],
-                     "partition": stack_id.split(":")[1],
+                     "partition": stack_id.split(":")[1], "deadline": deadline,
                      "running": when_allowed(lambda: running_zones(stack_id), deadline)}
               done = set()
               for check in list(INPUT_CHECKS.values()) + STACK_CHECKS:

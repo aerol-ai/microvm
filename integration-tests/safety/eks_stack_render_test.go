@@ -147,10 +147,11 @@ case "$1" in
   create) [ -n "${STUB_FAIL_RUNTIME:-}" ] && [[ " $* " == *" --runtime $STUB_FAIL_RUNTIME "* ]] && exit 1; echo sb-1 ;;
   exec) while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done; shift; "$@" ;;
   # A CLI with verify --no-probes when $STUB_NO_PROBES is set; that verify
-  # fails when $STUB_VERIFY_FAIL is.
+  # fails when $STUB_VERIFY_FAIL is, and warns $STUB_VERIFY_WARN.
   k8s) case " $* " in
     *" --help "*) [ -z "${STUB_NO_PROBES:-}" ] || echo "  [--no-probes]" ;;
-    *" --no-probes "*) [ -z "${STUB_VERIFY_FAIL:-}" ] || exit 1 ;;
+    *" --no-probes "*) [ -z "${STUB_VERIFY_WARN:-}" ] || echo "aerolvm: warning: $STUB_VERIFY_WARN" >&2
+      [ -z "${STUB_VERIFY_FAIL:-}" ] || exit 1 ;;
   esac ;;
 esac`,
 	// The enrollment token's secret answers $STUB_TOKEN, as the CLI's

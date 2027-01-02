@@ -378,8 +378,10 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 			}
 			// The installer's identity policy, the Policies list's fifth item,
 			// which TestEKSStackIdentityFileParts pins as
-			// !If [HasIdentityFile, ..., !Ref AWS::NoValue].
-			if slices.Contains(identityInputNames, p) && strings.HasPrefix(at, "Resources.InstallerRole.Properties.Policies.[4].[1].") {
+			// !If [HasIdentityFile, ..., !Ref AWS::NoValue], and the input
+			// check's, its second (TestEKSStackInputCheckMayCallWhatItCalls).
+			if slices.Contains(identityInputNames, p) && (strings.HasPrefix(at, "Resources.InstallerRole.Properties.Policies.[4].[1].") ||
+				strings.HasPrefix(at, "Resources.InputCheckRole.Properties.Policies.[1].[1].")) {
 				continue
 			}
 			t.Errorf("%s reads %s at %s; only managed mode's resources, InputCheck and Install's managed properties may", name, p, at)

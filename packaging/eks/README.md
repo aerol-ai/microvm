@@ -303,9 +303,14 @@ stack when:
   (`check_release`);
 - `IdentityFileS3Uri` is set without managed mode, or with a release
   whose CLI has no `k8s install --identity-file`, 0.8.3 or older
-  (`check_identity_file`). The check does not look for the object: with
-  no `s3:ListBucket`, which a policy cannot give for one key, S3 answers a
-  missing key and a refused one alike. The installer reads it first;
+  (`check_identity_file`);
+- the identity file's object is not there, or this account may not read
+  it, or it is over 1 MiB (`check_identity_file`, on every create and
+  update, before anything paid is made). Its role may read that one
+  object (`aerolvm-input-check-identity`). Without `s3:ListBucket`, S3
+  answers a missing key 403, like a refused one; the message says both.
+  A 403 is tried again a few times first, while a new role's policy
+  takes hold;
 - only one of `Domain` and `AcmeDnsHost` is set (`check_edge`);
 - with AWS roles for sandboxes on, this account's S3 Block Public Access
   has `BlockPublicPolicy` or `RestrictPublicBuckets` on (`check_issuer`).
