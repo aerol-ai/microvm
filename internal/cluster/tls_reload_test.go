@@ -366,7 +366,8 @@ func TestClusterTLSReloadReadsARefusedMarkOnce(t *testing.T) {
 }
 
 // The timer takes what a handshake would not read again: a pass refused
-// for a moment (here a read that failed once) is retried at the same mark.
+// for a moment (here a read that failed once) is retried at the same mark
+// by the reload watch.
 func TestClusterTLSReloadTimerRetriesARefusedMark(t *testing.T) {
 	p := newAnchorPKI(t)
 	dir := p.anchorNode("node-a", p.root(time.Now().Add(time.Hour), nil, nil))
@@ -375,9 +376,10 @@ func TestClusterTLSReloadTimerRetriesARefusedMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	boot := ct.roots()
-	fail := true
+	var fail atomic.Bool
+	fail.Store(true)
 	ct.readFile = func(path string) ([]byte, error) {
-		if fail && path == ct.certPath {
+		if fail.Load() && path == ct.certPath {
 			return nil, os.ErrPermission
 		}
 		return os.ReadFile(path)
@@ -386,12 +388,21 @@ func TestClusterTLSReloadTimerRetriesARefusedMark(t *testing.T) {
 	if _, err := ct.certificateForHandshake(); err != nil || ct.roots() != boot {
 		t.Fatalf("a pass that could not read node.crt must keep the pool: %v", err)
 	}
-	fail = false
+	fail.Store(false)
 	if _, err := ct.certificateForHandshake(); err != nil || ct.roots() != boot {
 		t.Fatalf("a handshake must not read a refused mark again: %v", err)
 	}
-	if _, err := ct.reloadPass(true); err != nil || ct.roots() == boot {
-		t.Fatalf("the timer must read the refused mark again and take it: %v", err)
+	prev := tlsReloadEvery
+	tlsReloadEvery = 10 * time.Millisecond
+	stop := ct.startReloadWatch()
+	tlsReloadEvery = prev
+	defer stop()
+	deadline := time.Now().Add(5 * time.Second)
+	for ct.roots() == boot {
+		if time.Now().After(deadline) {
+			t.Fatal("the reload watch did not read the refused mark again")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
