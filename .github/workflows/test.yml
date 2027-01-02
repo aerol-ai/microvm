@@ -224,8 +224,12 @@ jobs:
               # approval policies, the pins), the root it makes (#2799
               # changed it and skipped this job), the kubectl wrapper, the
               # cert-manager checks it takes from preflight and uninstall,
-              # the nodes it sizes the pool from and the node account it
-              # names. TestInstallerHarnessRunsForTheCLIItTests checks it.
+              # the nodes it sizes the pool from, the node account it
+              # names, and the identity file check (--identity-file: its
+              # plan and warnings, and the copy of sandboxd's parser, which
+              # the EKS stack's identity file cases run and
+              # managed_install_identity.golden pins).
+              # TestInstallerHarnessRunsForTheCLIItTests checks it.
               - 'cmd/aerolvm/k8s_install*.go'
               - 'cmd/aerolvm/k8s_root.go'
               - 'cmd/aerolvm/k8s.go'
@@ -233,6 +237,7 @@ jobs:
               - 'cmd/aerolvm/k8s_uninstall.go'
               - 'cmd/aerolvm/k8s_nodes.go'
               - 'cmd/aerolvm/k8s_edge.go'
+              - 'cmd/aerolvm/k8s_identity*.go'
               # Read by name: the CLI's dry-run golden (fckind_guard_test)
               # and the sealed probe's pins (m2_eks_conf_test,
               # release_agent_pin_test).
