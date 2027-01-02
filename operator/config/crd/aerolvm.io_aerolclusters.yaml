@@ -1381,14 +1381,28 @@ spec:
                             start. Default 45m. On eks-managed pools the deadline and the drain
                             window are at most 14m: a managed node group gives up evicting after
                             15 minutes.
-                          pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                          maxLength: 64
+                          minLength: 2
+                          pattern: ^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$
                           type: string
+                          x-kubernetes-validations:
+                          - message: 'a Go duration that fits: hours, minutes, seconds,
+                              largest unit first, each once, up to 6 digits, such
+                              as 720h or 1h30m'
+                            rule: duration(self) >= duration('0s')
                         drainWindow:
                           description: |-
                             DrainWindow is the time sandboxes get to end by themselves before
                             the moves start. Default 15m (5m on eks-managed pools, §10.6).
-                          pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                          maxLength: 64
+                          minLength: 2
+                          pattern: ^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$
                           type: string
+                          x-kubernetes-validations:
+                          - message: 'a Go duration that fits: hours, minutes, seconds,
+                              largest unit first, each once, up to 6 digits, such
+                              as 720h or 1h30m'
+                            rule: duration(self) >= duration('0s')
                       type: object
                     headroomPercent:
                       description: |-
@@ -1445,8 +1459,15 @@ spec:
                         short of room. Worker NodePools set Karpenter's expireAfter to Never
                         (§10.6), so this is how their machines still get patched. Empty:
                         never. A Go duration, such as 720h: hours, minutes or seconds, no d.
-                      pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                      maxLength: 64
+                      minLength: 2
+                      pattern: ^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$
                       type: string
+                      x-kubernetes-validations:
+                      - message: 'a Go duration that fits: hours, minutes, seconds,
+                          largest unit first, each once, up to 6 digits, such as 720h
+                          or 1h30m'
+                        rule: duration(self) >= duration('0s')
                     maxWorkers:
                       format: int32
                       minimum: 0
@@ -2078,14 +2099,28 @@ spec:
                             start. Default 45m. On eks-managed pools the deadline and the drain
                             window are at most 14m: a managed node group gives up evicting after
                             15 minutes.
-                          pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                          maxLength: 64
+                          minLength: 2
+                          pattern: ^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$
                           type: string
+                          x-kubernetes-validations:
+                          - message: 'a Go duration that fits: hours, minutes, seconds,
+                              largest unit first, each once, up to 6 digits, such
+                              as 720h or 1h30m'
+                            rule: duration(self) >= duration('0s')
                         drainWindow:
                           description: |-
                             DrainWindow is the time sandboxes get to end by themselves before
                             the moves start. Default 15m (5m on eks-managed pools, §10.6).
-                          pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                          maxLength: 64
+                          minLength: 2
+                          pattern: ^([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?$
                           type: string
+                          x-kubernetes-validations:
+                          - message: 'a Go duration that fits: hours, minutes, seconds,
+                              largest unit first, each once, up to 6 digits, such
+                              as 720h or 1h30m'
+                            rule: duration(self) >= duration('0s')
                       type: object
                     name:
                       type: string
