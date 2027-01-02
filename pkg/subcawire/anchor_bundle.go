@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -16,8 +18,9 @@ import (
 // exactly what the loaded one did (#2797): the same CAs by name and key,
 // none added and none taken away, and each certificate that changed a
 // renewal of the one it replaces (CheckAnchorCopy: the file is the
-// process's own source). So a renewed root reaches it without a restart,
-// and nothing else does: another CA still needs one.
+// process's own source) that sets the same limits (SameLimits). So a
+// renewed root reaches it without a restart, and nothing else does:
+// another CA, or other limits, still need one.
 
 // AnchorMove is one certificate of a bundle moved to a renewed copy.
 type AnchorMove struct {
@@ -29,6 +32,54 @@ type AnchorMove struct {
 func (m AnchorMove) SHA256() string {
 	sum := sha256.Sum256(m.New.Raw)
 	return hex.EncodeToString(sum[:])
+}
+
+// ErrAnchorLimits is a renewed copy that sets other limits than the copy it
+// replaces.
+var ErrAnchorLimits = errors.New("the renewed copy sets other limits than the loaded one")
+
+// limitExtensions are the extensions that set what a CA may sign, with
+// the names an error gives them.
+var limitExtensions = []struct {
+	id   asn1.ObjectIdentifier
+	name string
+}{
+	{asn1.ObjectIdentifier{2, 5, 29, 19}, "basic constraints (the path length)"},
+	{asn1.ObjectIdentifier{2, 5, 29, 15}, "key usage"},
+	{asn1.ObjectIdentifier{2, 5, 29, 37}, "extended key usage"},
+	{asn1.ObjectIdentifier{2, 5, 29, 30}, "name constraints"},
+}
+
+// SameLimits checks that b sets exactly a's limits: its basic constraints,
+// key usage, extended key usage and name constraints each in both, with
+// the same criticality and the same value, or in neither.
+//
+// CheckAnchorCopy refuses a copy that signs more (no wider); a running
+// process needs the same, not just no more. Its proof before the swap is
+// its own chain only, and a narrower copy could refuse a peer of another
+// role that this node never checks: tighter name constraints, or an
+// extended key usage a role's certificates need. A copy with other limits
+// is taken at a restart, where a person is at hand.
+func SameLimits(a, b *x509.Certificate) error {
+	for _, l := range limitExtensions {
+		ea, eb := extensionOf(a, l.id), extensionOf(b, l.id)
+		if ea == nil && eb == nil {
+			continue
+		}
+		if ea == nil || eb == nil || ea.Critical != eb.Critical || !bytes.Equal(ea.Value, eb.Value) {
+			return fmt.Errorf("%w: its %s differ", ErrAnchorLimits, l.name)
+		}
+	}
+	return nil
+}
+
+func extensionOf(c *x509.Certificate, id asn1.ObjectIdentifier) *pkix.Extension {
+	for i := range c.Extensions {
+		if c.Extensions[i].Id.Equal(id) {
+			return &c.Extensions[i]
+		}
+	}
+	return nil
 }
 
 // ParseCABundle reads a CA bundle: every certificate in it must be a CA.
@@ -93,6 +144,9 @@ func CheckAnchorBundle(cur, next []*x509.Certificate, now time.Time) ([]AnchorMo
 			continue
 		}
 		if err := CheckAnchorCopy(newest, n, now); err != nil {
+			return nil, fmt.Errorf("%q (%s): %w", n.Subject, KeyHash(n.RawSubjectPublicKeyInfo), err)
+		}
+		if err := SameLimits(newest, n); err != nil {
 			return nil, fmt.Errorf("%q (%s): %w", n.Subject, KeyHash(n.RawSubjectPublicKeyInfo), err)
 		}
 		out = append(out, AnchorMove{Old: newest, New: n})

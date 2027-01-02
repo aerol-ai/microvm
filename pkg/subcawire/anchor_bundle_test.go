@@ -4,6 +4,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"math/big"
 	"strings"
 	"testing"
 	"time"
@@ -77,9 +79,60 @@ func TestCheckAnchorBundle(t *testing.T) {
 		{"a CA taken away", []*x509.Certificate{old, other}, []*x509.Certificate{old}, "no longer holds"},
 		{"another key under the same name", []*x509.Certificate{old}, []*x509.Certificate{rootCopy(t, otherKey, 6, now.Add(100*time.Hour), nil, nil, nil)}, "it adds"},
 		{"an older copy", []*x509.Certificate{old}, []*x509.Certificate{older}, "not after the current one"},
+		{"a narrower copy", []*x509.Certificate{old}, []*x509.Certificate{rootCopy(t, key, 7, now.Add(100*time.Hour), func(c *x509.Certificate) { c.MaxPathLen, c.MaxPathLenZero = 0, true }, nil, nil)}, "basic constraints (the path length) differ"},
 	} {
 		if _, err := CheckAnchorBundle(tc.cur, tc.next, now); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v; want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// A running process takes a renewed copy only with its old limits: each
+// narrower copy here passes CheckAnchorCopy (it signs no more) and is
+// still refused, as are limits that differ only in criticality. A copy
+// that sets the same limits passes, whatever else changed.
+func TestSameLimits(t *testing.T) {
+	now := time.Now()
+	key := newKey(t)
+	constrained := func(c *x509.Certificate) { c.PermittedDNSDomains = []string{"cell.example"} }
+	old := rootCopy(t, key, 1, now.Add(time.Hour), nil, nil, nil)
+	oldNC := rootCopy(t, key, 2, now.Add(time.Hour), constrained, nil, nil)
+	if err := SameLimits(old, rootCopy(t, key, 3, now.Add(100*time.Hour), func(c *x509.Certificate) { c.SerialNumber = big.NewInt(99) }, nil, nil)); err != nil {
+		t.Fatalf("the same limits, another serial and end: %v", err)
+	}
+	if err := SameLimits(oldNC, rootCopy(t, key, 4, now.Add(100*time.Hour), constrained, nil, nil)); err != nil {
+		t.Fatalf("the same name constraints: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		old  *x509.Certificate
+		edit func(*x509.Certificate)
+		want string
+		// copyTakes: narrower, so CheckAnchorCopy (no wider) lets it by,
+		// and only SameLimits refuses it.
+		copyTakes bool
+	}{
+		{"a shorter path", old, func(c *x509.Certificate) { c.MaxPathLen, c.MaxPathLenZero = 0, true }, "basic constraints (the path length)", true},
+		{"fewer key usages", old, func(c *x509.Certificate) { c.KeyUsage = x509.KeyUsageCertSign }, "key usage", true},
+		{"an extended key usage added", old, func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth} }, "extended key usage", true},
+		{"name constraints added", old, constrained, "name constraints", false},
+		{"tighter name constraints", oldNC, func(c *x509.Certificate) { c.PermittedDNSDomains = []string{"a.cell.example"} }, "name constraints", false},
+		{"name constraints made critical", oldNC, func(c *x509.Certificate) { constrained(c); c.PermittedDNSDomainsCritical = true }, "name constraints", false},
+	} {
+		next := rootCopy(t, key, 5, now.Add(100*time.Hour), tc.edit, nil, nil)
+		if tc.copyTakes {
+			if err := CheckAnchorCopy(tc.old, next, now); err != nil {
+				t.Fatalf("%s: CheckAnchorCopy = %v; the case needs a copy it takes", tc.name, err)
+			}
+		}
+		err := SameLimits(tc.old, next)
+		if !errors.Is(err, ErrAnchorLimits) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v; want %q", tc.name, err, tc.want)
+		}
+		// The bundle refuses each; by SameLimits where CheckAnchorCopy
+		// took it, by CheckAnchorCopy (equal name limits) otherwise.
+		if _, err := CheckAnchorBundle([]*x509.Certificate{tc.old}, []*x509.Certificate{next}, now); err == nil || tc.copyTakes != errors.Is(err, ErrAnchorLimits) {
+			t.Errorf("%s: CheckAnchorBundle = %v; want a refusal, ErrAnchorLimits %v", tc.name, err, tc.copyTakes)
 		}
 	}
 }
