@@ -339,6 +339,19 @@ The operator runs the same checks on it. If one fails, a `SubCARenewalRefused` e
 
 Both operators show the end date as `aerolvm_sub_ca_not_after_seconds`. On the orchestrator's side, the operator reads it from the copy each server sends, so it shows even where the operator cannot renew the sub-CA, such as with a `ClusterIssuer`. The chart's alert `AerolVMSubCAExpiresSoon` fires at 30 days left; [its runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsubcaexpiressoon) lists each event and what to do.
 
+### Renew your root
+
+Your root ends too. Renew it **on the same key**, with the same name and limits: then the cell's ID and the role pins stay, and only the dates change. Renew it when less than 2 years are left.
+
+You renew the root; the operators move every copy:
+- **Your side.** Your operator reads the newest copy from your own Secrets: the chain Secret, and each node certificate Secret's `ca.crt`. It has cert-manager issue your node certificates again (at most 20 at a time) and moves the CA copy pod-mode sandboxes trust. It never takes a root from the cell.
+- **The cell.** Two years before its copy ends, the cell asks for one sub-CA renewal. Your operator signs it once you have a renewed root, and hands the root in with it. The cell checks it, proves it works with its servers' own certificates, and moves its copy. Its operator then waits 30 days before it asks again for the root alone.
+- **Running nodes and sandboxes** take the renewed copy without a restart. They take only a copy on the same key, with the same name and limits. A root on a new key is another cell.
+
+If the cell does not take your root, your operator does not send it again, and a `RootRefusedByCell` event says so. Aerol can put a root in by hand.
+
+Both operators show the root's end date: `aerolvm_cell_root_not_after_seconds` on your side, `aerolvm_cell_anchor_not_after_seconds` on the cell. The chart's alert `AerolVMCellRootRenewSoon` fires at 2 years left; [its runbook](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellrootrenewsoon) lists each event and what to do.
+
 ## Go out through a proxy
 
 Many networks let traffic out only through an HTTP proxy. A remote cell can use one. Set `cluster.orchestrator.remote.proxy.url` to the proxy's address:

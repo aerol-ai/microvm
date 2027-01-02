@@ -1688,6 +1688,62 @@ cert-manager to sign each server's certificate again, on the same key (a
 check that each server's certificate Secret holds the new one; to move one
 by hand: `cmctl renew -n <namespace> <server>-cert`.
 
+## AerolVMCellRootRenewSoon
+
+*BYOC with an external CA (`cluster.orchestrator.remote` or
+`cluster.orchestrator.controlOnly`, with `cluster.externalCA`).*
+
+**What it means.** The customer's root, the CA both sides trust, has less
+than 2 years left. On the cell, the series is the copy in its CA issuer's
+`ca.crt`. On the customer's side, it is the newest copy its own Secrets
+hold. When the root runs out, every node refuses its peers.
+
+A root renewed **on the same key** keeps the cell's ID and the role pins.
+Only its dates change. The copies then move on their own:
+
+1. **The customer renews the root.** For a root `aerolvm k8s root renew`
+   made, run it again (see the managed cell docs). For your own CA, renew
+   the root with the same key, name and limits.
+2. **The customer's operator** reads the newest copy from its own Secrets
+   (never from the cell). It has cert-manager issue each node certificate
+   again, at most 20 at a time, and moves the CA copy pod-mode sandboxes
+   trust.
+3. **The cell.** Two years before its copy ends, the cell asks for one
+   sub-CA renewal. The customer's operator signs it once it has a newer
+   root, and hands the root in with it. The cell checks the root and
+   proves it works with its servers' own certificates, then moves its
+   issuer's `ca.crt`, and its servers are issued again.
+4. **Each running node and sandbox** reads `ca.crt` again and takes the
+   renewed copy, with no restart. It takes only a copy on the same key,
+   with the same name and the same limits.
+
+**Check.** The AerolCluster's events say where it stands:
+`kubectl -n <namespace> get events --field-selector involvedObject.name=<cluster>`.
+
+| Event | Where | What it means and what to do |
+|---|---|---|
+| `RootRenewSoon` | customer | The newest copy has less than 2 years left. Renew the root. |
+| `SubCARenewalHeld` | customer | The cell asked for the renewed root, and there is none yet. Renew the root; the renewal is then signed. |
+| `RootKeyChanged` | customer | A Secret holds a root with your root's name on **another key**. That is another cell, not a renewal: nothing moves. Renew the root on its own key. |
+| `RootReissueBehind` | either | Node certificates still carry the old copy an hour after cert-manager was asked to issue them again. cert-manager copies `ca.crt` from its issuer's CA Secret, so that Secret is behind: issue its CA again under the renewed root. They are asked again once a day. |
+| `RootRefusedByCell` | customer | The cell did not take the root handed in. It is not sent again. Give it to Aerol by hand (below), or renew the root again. |
+| `TrustAnchorRefused` | cell | The cell refused a root: it is not a copy on the same key, or the servers' chains do not verify under it (for one, narrower limits). The sub-CA renewal still goes in, with the old root. |
+| `TrustAnchorUnknown` | cell | The CA issuer's Secret has no `ca.crt`, so the cell cannot see the root's end and asks for no renewal of it. Put the root in its `ca.crt`. |
+| `TrustAnchorMoved` | either | A copy moved: the record is in `status.trustAnchor`. |
+
+`aerolvm_cluster_mtls_ca_reloads_total` counts the nodes' reloads of
+`ca.crt`. A node that refuses a copy keeps the old one and counts a reload
+failure (`aerolvm_cluster_mtls_reload_failures_total`). A copy with other
+limits needs a restart of that node.
+
+**Give the cell a root by hand** (the cell's API is down, the date was
+missed, or the root is not self-signed). An Aerol operator puts the
+customer's renewed root, as PEM, in key `anchor.pem` of the cell's Secret
+`<cluster>-sub-ca-issue`. The cell's operator checks that it is a renewal
+of the copy it has (the same key, name and key id, no wider, a later end),
+proves it, and moves its issuer's `ca.crt`. The record names the Secret
+and who wrote the key.
+
 ## AerolVMEnrollmentCredentialRenewalLate
 
 *BYOC remote cells (`cluster.orchestrator.remote`).*

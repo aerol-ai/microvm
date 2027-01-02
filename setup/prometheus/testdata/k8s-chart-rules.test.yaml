@@ -359,6 +359,50 @@ tests:
               description: "The CA your root signed for the orchestrator of AerolCluster cells/prod runs out in 24d 22h 59m 0s (a negative time has run out). When it does, every node refuses the orchestrator's servers, and the gateways and workers lose the cell. The AerolCluster's events say where the renewal stands: SubCARenewalWaits (an approval), SubCARenewalNeedsSigning (a person must sign), SubCARenewalRefused or SubCARenewalByHand (why the operator cannot finish it)."
               runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsubcaexpiressoon"
 
+  # The customer's root (#2797): the cell's copy with about 1.5 years left
+  # fires after an hour, once though two operator pods report it; the
+  # customer's side with 1.9 years left fires on its own AerolCluster; 3
+  # years left and 0 (not read) do not.
+  - interval: 1m
+    input_series:
+      - series: 'aerolvm_cell_anchor_not_after_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="prod",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '47304000x70'
+      - series: 'aerolvm_cell_anchor_not_after_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="prod",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-1"}'
+        values: '47304000x70'
+      - series: 'aerolvm_cell_root_not_after_seconds{namespace="bank",aerolcluster_namespace="bank",aerolcluster="edge",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '59918400x70'
+      - series: 'aerolvm_cell_anchor_not_after_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="later",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '94608000x70'
+      - series: 'aerolvm_cell_root_not_after_seconds{namespace="aerolvm",aerolcluster_namespace="cells",aerolcluster="unread",aerolvm_cluster="aerolvm",aerolvm_component="operator",pod="op-0"}'
+        values: '0x70'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: AerolVMCellRootRenewSoon
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: AerolVMCellRootRenewSoon
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: byoc
+              namespace: aerolvm
+              aerolcluster_namespace: cells
+              aerolcluster: prod
+            exp_annotations:
+              summary: "prod's root runs out within 2 years"
+              description: "The root certificate AerolCluster cells/prod trusts runs out in 547d 10h 59m 0s (a negative time has run out). When it does, every node refuses its peers. Renew the root on the same key: aerolvm k8s root renew for a root the install made, or your own CA's renewal. The operators then move every copy. The AerolCluster's events say where it stands: RootRenewSoon, SubCARenewalHeld, RootReissueBehind, RootRefusedByCell, TrustAnchorRefused, TrustAnchorUnknown."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellrootrenewsoon"
+          - exp_labels:
+              severity: warning
+              component: byoc
+              namespace: bank
+              aerolcluster_namespace: bank
+              aerolcluster: edge
+            exp_annotations:
+              summary: "edge's root runs out within 2 years"
+              description: "The root certificate AerolCluster bank/edge trusts runs out in 693d 10h 59m 0s (a negative time has run out). When it does, every node refuses its peers. Renew the root on the same key: aerolvm k8s root renew for a root the install made, or your own CA's renewal. The operators then move every copy. The AerolCluster's events say where it stands: RootRenewSoon, SubCARenewalHeld, RootReissueBehind, RootRefusedByCell, TrustAnchorRefused, TrustAnchorUnknown."
+              runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellrootrenewsoon"
+
   # The enrollment credential (#2300). Late: the renewal over an hour
   # overdue fires, once per cluster; of two operator pods with different
   # values (an old leader's still in the window) the later one counts. An

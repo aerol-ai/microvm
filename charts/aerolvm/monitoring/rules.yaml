@@ -605,6 +605,24 @@ groups:
           summary: "{{ $labels.aerolcluster }}'s orchestrator sub-CA runs out within 30 days"
           description: "The CA your root signed for the orchestrator of AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} runs out in {{ $value | humanizeDuration }} (a negative time has run out). When it does, every node refuses the orchestrator's servers, and the gateways and workers lose the cell. The AerolCluster's events say where the renewal stands: SubCARenewalWaits (an approval), SubCARenewalNeedsSigning (a person must sign), SubCARenewalRefused or SubCARenewalByHand (why the operator cannot finish it)."
           runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmsubcaexpiressoon"
+      # The customer's root, the anchor both sides trust (#2797). It is
+      # renewed on its own key, and every copy then moves: on the cell
+      # (aerolvm_cell_anchor_not_after_seconds, its CA issuer's ca.crt) and
+      # on the customer's side (aerolvm_cell_root_not_after_seconds, the
+      # newest copy its own Secrets hold). Each side's operator sets its
+      # own series, on its own AerolCluster, so the two never share labels.
+      # Two years ahead is when the cell asks for the renewed root; the
+      # alert stays until a renewal moves the copy. 0 or absent: not read.
+      - alert: AerolVMCellRootRenewSoon
+        expr: min by (namespace, aerolcluster_namespace, aerolcluster) ((aerolvm_cell_anchor_not_after_seconds > 0) or (aerolvm_cell_root_not_after_seconds > 0)) - time() < 63072000
+        for: 1h
+        labels:
+          severity: warning
+          component: byoc
+        annotations:
+          summary: "{{ $labels.aerolcluster }}'s root runs out within 2 years"
+          description: "The root certificate AerolCluster {{ $labels.aerolcluster_namespace }}/{{ $labels.aerolcluster }} trusts runs out in {{ $value | humanizeDuration }} (a negative time has run out). When it does, every node refuses its peers. Renew the root on the same key: aerolvm k8s root renew for a root the install made, or your own CA's renewal. The operators then move every copy. The AerolCluster's events say where it stands: RootRenewSoon, SubCARenewalHeld, RootReissueBehind, RootRefusedByCell, TrustAnchorRefused, TrustAnchorUnknown."
+          runbook_url: "https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#aerolvmcellrootrenewsoon"
       # The remote cell's enrollment credential (#2300): the API token its
       # operator calls the control cell with, which ends. The operator
       # renews it once 2/3 of its life has gone, from the times the cell
