@@ -67,14 +67,27 @@ func celRules(s *structuralschema.Structural) int {
 // in a marker fails here, not only in the chart's renders checksum.
 func TestCELRules(t *testing.T) {
 	s := specSchema(t)
-	if n := celRules(s); n != 7 {
-		t.Fatalf("the spec has %d CEL rules; this test covers 7: add the new one here", n)
+	if n := celRules(s); n != 10 {
+		t.Fatalf("the spec has %d CEL rules; this test covers 10: add the new one here", n)
 	}
 	// chartSettingsRoll's durations as the API server decodes them: a
 	// string the Go types cannot hold, such as one past Go's limit.
 	roll := func(field, value string) func(u map[string]any) {
 		return func(u map[string]any) { u["chartSettingsRoll"] = map[string]any{field: value} }
 	}
+	// A worker pool with durations set as the API server decodes them: a
+	// string the Go types cannot hold, such as one past Go's limit.
+	pool := func(field, value string) func(u map[string]any) {
+		return func(u map[string]any) {
+			p := u["workerPools"].([]any)[0].(map[string]any)
+			if field == "maxMachineAge" {
+				p[field] = value
+				return
+			}
+			p["decommission"] = map[string]any{field: value}
+		}
+	}
+	pools := AerolClusterSpec{WorkerPools: []WorkerPoolSpec{{Name: "general"}}}
 	join := func(ranges ...string) AerolClusterSpec {
 		return AerolClusterSpec{Orchestrator: &OrchestratorSpec{ControlOnly: &ControlOnlySpec{Join: &ControlOnlyJoinSpec{TrustedProxies: ranges}}}}
 	}
@@ -142,6 +155,17 @@ func TestCELRules(t *testing.T) {
 		{name: "gatewayReplaceEvery 100000000000h", edit: roll("gatewayReplaceEvery", "100000000000h"), want: "chartSettingsRoll.gatewayReplaceEvery"},
 		{name: "gatewaySettle 2562048h", edit: roll("gatewaySettle", "2562048h"), want: "chartSettingsRoll.gatewaySettle"},
 		{name: "gatewayReplaceEvery three parts past the limit", edit: roll("gatewayReplaceEvery", "999999h999999h999999h"), want: "chartSettingsRoll.gatewayReplaceEvery"},
+		// The worker pools' durations (#2825): CEL parses them, so one past
+		// Go's limit, or not a duration, is refused, here even without the
+		// pattern.
+		{name: "maxMachineAge 720h", obj: pools, edit: pool("maxMachineAge", "720h")},
+		{name: "drainWindow 1h30m", obj: pools, edit: pool("drainWindow", "1h30m")},
+		{name: "deadline 45m", obj: pools, edit: pool("deadline", "45m")},
+		{name: "drainWindow 0", obj: pools, edit: pool("drainWindow", "0")},
+		{name: "maxMachineAge 100000000000h", obj: pools, edit: pool("maxMachineAge", "100000000000h"), want: "workerPools[0].maxMachineAge"},
+		{name: "drainWindow 2562048h", obj: pools, edit: pool("drainWindow", "2562048h"), want: "workerPools[0].decommission.drainWindow"},
+		{name: "deadline three parts past the limit", obj: pools, edit: pool("deadline", "999999h999999h999999h"), want: "workerPools[0].decommission.deadline"},
+		{name: "maxMachineAge 3d", obj: pools, edit: pool("maxMachineAge", "3d"), want: "workerPools[0].maxMachineAge"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obj := toUnstructured(t, tc.obj)

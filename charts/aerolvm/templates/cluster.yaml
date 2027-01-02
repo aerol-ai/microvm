@@ -535,6 +535,16 @@ spec:
   {{- if $controlOnly }}
   workerPools: []
   {{- else }}
+  {{- /* The AerolCluster's durations are Go durations (#2825): a value
+  such as 3d would be stored, and then no AerolCluster in the operator's
+  scope would decode. Refused here, with the value's name. */}}
+  {{- range $i, $p := .Values.cluster.workerPools }}
+  {{- include "aerolvm.checkDuration" (dict "name" (printf "cluster.workerPools[%d].maxMachineAge" $i) "value" $p.maxMachineAge) }}
+  {{- with $p.decommission }}
+  {{- include "aerolvm.checkDuration" (dict "name" (printf "cluster.workerPools[%d].decommission.drainWindow" $i) "value" .drainWindow) }}
+  {{- include "aerolvm.checkDuration" (dict "name" (printf "cluster.workerPools[%d].decommission.deadline" $i) "value" .deadline) }}
+  {{- end }}
+  {{- end }}
   workerPools:
     {{- toYaml .Values.cluster.workerPools | nindent 4 }}
   {{- end }}
