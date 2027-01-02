@@ -72,14 +72,16 @@
 #              gets 401 at
 #              a B gateway while one through Dex gets 200; then it is
 #              withdrawn
-#   cli-signin the managed-cell guide's sign-in with the aerolvm CLI
-#              (#2819): B's admin signs in with B's identity provider,
-#              `aerolvm login` at a B gateway takes that sign-in,
-#              `aerolvm token create` makes an API token there, and that
-#              token alone makes a sandbox that runs a command. Dex's
-#              password grant stands in for the CLI's browser sign-in: it
-#              gives the same ID token. Builds the CLI from this checkout
-#              (needs go)
+#   cli-signin the managed-cell guide's token path with the aerolvm CLI
+#              (#2819): a B gateway's discovery offers the guide's
+#              sign-in (an issuer with a CLI client); B's admin signs in
+#              with B's identity provider, `aerolvm login --token-stdin`
+#              at a B gateway takes that sign-in, `aerolvm token create`
+#              makes an API token there, and that token alone makes a
+#              sandbox that runs a command. The guide's browser or
+#              device sign-in cannot be automated: Dex's password grant
+#              gives the same ID token. Builds the CLI from this
+#              checkout (needs go)
 #   upgrade    a second build; A's spec.version raised alone: the cell rolls
 #              B's nodes too, B follows with its spec.version still on the
 #              old one and rolls nothing back
@@ -911,6 +913,7 @@ issuers:
     url: $dex_issuer
     jwks_file: /etc/aerolvm/identity/jwks.json
     audiences: [byoc-lab]
+    clients: { cli: byoc-lab }
     claims: { username: email }
 bindings:
   - issuer: byoc-lab-dex
@@ -1343,18 +1346,22 @@ b_identity() {
   done < <(b_nodes) | sort
 }
 
-# check_cli_signin (#2819): the managed-cell guide's Step 3, with the
-# aerolvm CLI a customer runs. B's admin signs in with B's own identity
-# provider: Dex's password grant gives the ID token the CLI's browser
-# sign-in would, and no browser runs here. `aerolvm login` at a B gateway
-# takes that token (stdin, never the command line), and `aerolvm token
-# create` makes an API token there, which the gateway signs. Then that
-# token alone makes a sandbox through a B gateway and runs a command in
-# it. The CLI keeps its login in a config folder of its own under the
-# state folder, and none of SB_API_URL, SB_PAT_TOKEN or SB_API_TOKEN from
-# the caller's shell reaches it.
+# check_cli_signin (#2819): the managed-cell guide's Step 3 by the guide's
+# token path, with the aerolvm CLI a customer runs. The guide's own
+# `aerolvm login` signs in through a browser or a device code, which
+# cannot run here. So the step checks that a B gateway offers that
+# sign-in (its discovery document lists an issuer with a CLI client,
+# without which login offers none), then takes the token path: Dex's
+# password grant gives the ID token that sign-in would, and `aerolvm login
+# --token-stdin` at a B gateway takes it (stdin, never the command line).
+# `aerolvm token create` makes an API token there, which the gateway
+# signs. Then that token alone makes a sandbox through a B gateway and
+# runs a command in it. The CLI runs with PATH and HOME only (env -i), and
+# keeps its login in a config folder of its own under the state folder:
+# no AEROLVM_* or SB_* setting of the caller's shell reaches it.
 check_cli_signin() {
   local cli="$sd/aerolvm-cli" cfg="$sd/cli-config" port out rc id tok key
+  local -a clean=(env -i PATH="$PATH" HOME="${HOME:-$sd}" XDG_CONFIG_HOME="$cfg")
   if ! command -v go >/dev/null 2>&1; then
     step 1 "cli-signin: build the aerolvm CLI" "needs go on PATH"
     return
@@ -1364,19 +1371,26 @@ check_cli_signin() {
     return
   fi
   port="$(reach b)" || { step 1 "cli-signin: reach a B gateway" "no port-forward"; return; }
+  # What the guide's `aerolvm login` reads first: it offers a sign-in only
+  # for an issuer with a CLI client (cmd/aerolvm cliIssuers). B's file
+  # names one (identity_file). Not needed by the token path below, so a
+  # miss is reported and the step goes on.
+  out="$(curl -s --max-time 30 "http://127.0.0.1:$port/.well-known/aerolvm-auth" || true)"
+  rc=0
+  [[ "$(j "[i.get('name') for i in (d.get('issuers') or []) if d.get('identity_enabled') and (i.get('clients') or {}).get('cli') == 'byoc-lab']" <<<"$out" 2>/dev/null)" == "['byoc-lab-dex']" ]] || rc=1
+  step "$rc" "cli-signin: a B gateway offers the guide's sign-in (an issuer with a CLI client)" "$(cut -c1-200 <<<"$out")"
   dex_login || { step 1 "cli-signin: sign in with B's identity provider" "no ID token from Dex"; return; }
   mkdir -p "$cfg"
   rc=0
   out="$(sed -n 's/^Authorization: Bearer //p' "$sd/auth-dex" |
-    env -u SB_API_URL -u SB_PAT_TOKEN -u SB_API_TOKEN XDG_CONFIG_HOME="$cfg" \
-      "$cli" login "http://127.0.0.1:$port" --name byoc-b --token-stdin 2>&1)" || rc=1
+    "${clean[@]}" "$cli" login "http://127.0.0.1:$port" --name byoc-b --token-stdin 2>&1)" || rc=1
   rm -f "$sd/auth-dex"
   step "$rc" "cli-signin: aerolvm login at a B gateway takes B's identity provider's sign-in" "$(tail -2 <<<"$out")"
   ((rc)) && return
   # The token is stdout's only line; the notes go to stderr.
   rc=0
-  tok="$(env -u SB_API_URL -u SB_PAT_TOKEN -u SB_API_TOKEN XDG_CONFIG_HOME="$cfg" \
-    "$cli" token create --name "byoc-lab-cli-$(date +%s)" --role runner --team byoc --expires-in 1h 2>"$sd/cli-token-err")" || rc=1
+  tok="$("${clean[@]}" "$cli" token create --name "byoc-lab-cli-$(date +%s)" \
+    --role runner --team byoc --expires-in 1h 2>"$sd/cli-token-err")" || rc=1
   [[ "$tok" == avm_* ]] || rc=1
   step "$rc" "cli-signin: aerolvm token create makes an API token at the B gateway" "$(tail -2 "$sd/cli-token-err" 2>/dev/null)"
   ((rc)) && return
