@@ -184,7 +184,13 @@ func refuseRestore(c *v1.AerolCluster) string {
 	case !externalCA(c) && rf.NodeCertSecret != "":
 		return "servers.restoreFrom.nodeCertSecret is only for security.externalCA: without it, server 0's key is in the backup"
 	}
-	if n := volumeSources(rf.Volume); n != 1 {
+	vol, err := rf.VolumeSource()
+	if err != nil {
+		// The CRD keeps no schema for it, so any object is stored; the
+		// restore pod could not take this one (#2833).
+		return fmt.Sprintf("servers.restoreFrom.volume is not a volume source a pod takes: %v", err)
+	}
+	if n := volumeSources(vol); n != 1 {
 		return fmt.Sprintf("servers.restoreFrom.volume names %d volume sources; name one", n)
 	}
 	return ""

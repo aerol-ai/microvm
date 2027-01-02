@@ -85,17 +85,17 @@ func TestDeepCopies(t *testing.T) {
 		t.Fatal("a nil copy is not nil")
 	}
 	// The restore's: the volume and the old-server lists are the copy's own.
-	c.Spec.Servers.RestoreFrom = &RestoreSpec{ID: "r1", File: "f", Volume: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "b"}}}
+	c.Spec.Servers.RestoreFrom = &RestoreSpec{ID: "r1", File: "f", Volume: RawVolume(corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "b"}})}
 	now := metav1.Now()
 	c.Status.Restore = &RestoreStatus{ID: "r1", OldServers: []string{"s1"}, Deleted: []string{"s1"}, StartedAt: &now, FinishedAt: &now}
 	cp = c.DeepCopy()
 	if !reflect.DeepEqual(c, cp) {
 		t.Fatal("restore copy differs")
 	}
-	cp.Spec.Servers.RestoreFrom.Volume.PersistentVolumeClaim.ClaimName = "changed"
+	cp.Spec.Servers.RestoreFrom.Volume.Raw[0] = ' '
 	cp.Status.Restore.OldServers[0], cp.Status.Restore.Deleted[0] = "changed", "changed"
 	cp.Status.Restore.StartedAt.Time = now.Add(time.Hour)
-	if c.Spec.Servers.RestoreFrom.Volume.PersistentVolumeClaim.ClaimName != "b" || c.Status.Restore.OldServers[0] != "s1" ||
+	if v, err := c.Spec.Servers.RestoreFrom.VolumeSource(); err != nil || v.PersistentVolumeClaim.ClaimName != "b" || c.Status.Restore.OldServers[0] != "s1" ||
 		c.Status.Restore.Deleted[0] != "s1" || !c.Status.Restore.StartedAt.Equal(&now) {
 		t.Fatal("the restore copy shares memory with the original")
 	}
