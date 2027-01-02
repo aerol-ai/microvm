@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -54,9 +55,10 @@ const CondRootCopies = "RootCopies"
 
 const (
 	// annotationRootAppended, on the AerolCluster, names the renewal this
-	// operator last handed a root in with, and that root's SHA-256:
-	// "<renewal id> <sha256>". It goes once a later renewal shows what
-	// the cell runs (settleAppendedRoot).
+	// operator last handed a root in with, that root's SHA-256, and the
+	// SHA-256 of the sub-CA it signed with it: "<renewal id> <root sha256>
+	// <sub-CA sha256>". It goes once a later renewal shows what the cell
+	// runs (settleAppendedRoot).
 	annotationRootAppended = "aerolvm.io/root-appended"
 	// annotationRootRefused, on the AerolCluster, is the SHA-256 of a
 	// root the cell did not take: it is never handed in again, and only a
@@ -101,13 +103,29 @@ func (r *ClusterReconciler) customerRootCopies(ctx context.Context, c *v1.AerolC
 	if len(copies) == 0 {
 		// A cell enrolled with a credential has no chain Secret: its root
 		// is the one its node Secrets hold, the oldest self-signed copy.
-		for i := range list {
-			certs, _ := subcawire.ParseChain(string(list[i].Data["ca.crt"]))
-			for _, cp := range certs {
-				if subcawire.SelfSigned(cp) && (len(copies) == 0 || cp.NotAfter.Before(copies[0].cert.NotAfter)) {
-					copies = []found{{cp, "node-secret " + list[i].Name}}
+		// With none self-signed (a brought anchor that is an
+		// intermediate), the oldest of the last certificates of each
+		// ca.crt, the top of what the customer's issuer wrote: its copies
+		// are still followed and warned about (RootNotSelfSigned), though
+		// the cell takes a renewed one only by hand. A CA on a pinned key
+		// is never the root: it is the cell's sub-CA or the data-plane CA
+		// (ca.crt holds one of them when the issuer's Secret has no root).
+		pinned := pinnedKeys(c)
+		pick := func(selfSigned bool) {
+			for i := range list {
+				certs, _ := subcawire.ParseChain(string(list[i].Data["ca.crt"]))
+				for j, cp := range certs {
+					if selfSigned && !subcawire.SelfSigned(cp) || !selfSigned && (j != len(certs)-1 || !cp.IsCA || pinned[subcawire.KeyHash(cp.RawSubjectPublicKeyInfo)]) {
+						continue
+					}
+					if len(copies) == 0 || cp.NotAfter.Before(copies[0].cert.NotAfter) {
+						copies = []found{{cp, "node-secret " + list[i].Name}}
+					}
 				}
 			}
+		}
+		if pick(true); len(copies) == 0 {
+			pick(false)
 		}
 		if len(copies) == 0 {
 			return nil, nil
@@ -151,6 +169,21 @@ func (r *ClusterReconciler) customerRootCopies(ctx context.Context, c *v1.AerolC
 	return out, nil
 }
 
+// pinnedKeys is the key hashes in c's role pins: the CAs that sign its
+// nodes (the cell's sub-CA, the data-plane CA), never its root.
+func pinnedKeys(c *v1.AerolCluster) map[string]bool {
+	out := map[string]bool{}
+	if ca := c.Spec.Security.ExternalCA; ca != nil && ca.RolePins != nil {
+		for _, k := range append(slices.Clone(ca.RolePins.Orchestrator), ca.RolePins.DataPlane...) {
+			out[k] = true
+		}
+	}
+	if e := c.Status.Enrollment; e != nil && e.OrchestratorPin != "" {
+		out[e.OrchestratorPin] = true
+	}
+	return out
+}
+
 // moveCustomerRoot brings every copy this operator keeps to the newest
 // copy of the customer's root, each pass, and records a move once.
 func (r *ClusterReconciler) moveCustomerRoot(ctx context.Context, c *v1.AerolCluster) error {
@@ -166,6 +199,13 @@ func (r *ClusterReconciler) moveCustomerRoot(ctx context.Context, c *v1.AerolClu
 	}
 	newest := rc.newest
 	cellRootNotAfter.WithLabelValues(c.Namespace, c.Name).Set(float64(newest.NotAfter.Unix()))
+	if !subcawire.SelfSigned(rc.oldest) {
+		// Design 8.3, "warn instead": the cell takes a root over the wire
+		// only when it is self-signed. Once for each root.
+		r.anchorEvent(c, "root-not-self-signed", sha256Hex(rc.oldest), corev1.EventTypeWarning, "RootNotSelfSigned", fmt.Sprintf(
+			"your root (SHA-256 %s, to %s) is not self-signed. This operator follows its copies and warns before it runs out, but the cell takes a renewed copy only by hand: when you renew it, give its certificate to Aerol, who puts it in the cell (key %s of the cell's sub-CA mailbox Secret)",
+			sha256Hex(rc.oldest), day(rc.oldest.NotAfter), anchorPEMKey))
+	}
 	if newest.NotAfter.Sub(r.now()) < anchorRenewBefore {
 		msg := fmt.Sprintf("your root runs out %s: renew it on the same key before then, so the copies here and the cell's move in time", day(newest.NotAfter))
 		r.setCondition(c, CondRootCopies, metav1.ConditionFalse, "RenewSoon", msg)
@@ -255,10 +295,12 @@ func (r *ClusterReconciler) moveSubCATail(ctx context.Context, c *v1.AerolCluste
 	return r.Update(ctx, &s)
 }
 
-// cellRootOf is the cell's copy of the root: the self-signed certificate
-// at the end of a renewal's current chain. nil when there is none.
+// cellRootOf is the cell's copy of the root: the certificate at the end of
+// a renewal's current chain, the anchor it runs, self-signed or not (a
+// brought anchor may be an intermediate; rootToAppend hands in only a
+// self-signed one, and warns for another). nil when there is none.
 func cellRootOf(current []*x509.Certificate) *x509.Certificate {
-	if len(current) < 2 || !subcawire.SelfSigned(current[len(current)-1]) {
+	if len(current) < 2 {
 		return nil
 	}
 	return current[len(current)-1]
@@ -268,20 +310,27 @@ func cellRootOf(current []*x509.Certificate) *x509.Certificate {
 // on the key of the cell's copy, runs later, and is not one the cell
 // refused (annotationRootRefused); nil otherwise.
 func (r *ClusterReconciler) newerRootThanCell(ctx context.Context, c *v1.AerolCluster, cellRoot *x509.Certificate) *x509.Certificate {
+	root, _ := r.rootForCell(ctx, c, cellRoot)
+	return root
+}
+
+// rootForCell is newerRootThanCell, and, when it is nil only because the
+// cell refused the newest copy, that copy's SHA-256 ("" otherwise).
+func (r *ClusterReconciler) rootForCell(ctx context.Context, c *v1.AerolCluster, cellRoot *x509.Certificate) (*x509.Certificate, string) {
 	if cellRoot == nil {
-		return nil
+		return nil, ""
 	}
 	rc, err := r.customerRootCopies(ctx, c)
 	if err != nil || rc == nil || rc.other != "" {
-		return nil
+		return nil, ""
 	}
 	if !bytes.Equal(rc.newest.RawSubjectPublicKeyInfo, cellRoot.RawSubjectPublicKeyInfo) || !rc.newest.NotAfter.After(cellRoot.NotAfter) {
-		return nil
+		return nil, ""
 	}
-	if sum := sha256.Sum256(rc.newest.Raw); c.Annotations[annotationRootRefused] == hex.EncodeToString(sum[:]) {
-		return nil
+	if sha := sha256Hex(rc.newest); c.Annotations[annotationRootRefused] == sha {
+		return nil, sha
 	}
-	return rc.newest
+	return rc.newest, ""
 }
 
 // settleAppendedRoot learns whether the cell took the root this operator
@@ -290,29 +339,40 @@ func (r *ClusterReconciler) newerRootThanCell(ctx context.Context, c *v1.AerolCl
 // root the cell took is there; one it refused is not. A refused root is
 // never handed in again, or each renewal would carry it back and be
 // refused again; a Warning says so once, and how a person gives it.
+//
+// Only a cell that installed the renewal the root came with can have
+// refused it: it then runs the sub-CA signed with it. A cell that runs
+// another sub-CA never installed that renewal (it was replaced, or ran
+// out): the root is stranded, not refused, and goes with the next one.
 func (r *ClusterReconciler) settleAppendedRoot(ctx context.Context, c *v1.AerolCluster, rec *subcawire.Renewal) error {
-	id, sha, ok := strings.Cut(c.Annotations[annotationRootAppended], " ")
-	if !ok || rec == nil || rec.ID == id {
-		return nil // nothing handed in, or no later renewal yet
+	raw := c.Annotations[annotationRootAppended]
+	if raw == "" || rec == nil {
+		return nil // nothing handed in, or no renewal to read
+	}
+	f := strings.Fields(raw)
+	if len(f) == 3 && rec.ID == f[0] {
+		return nil // no later renewal yet
 	}
 	current, err := subcawire.ParseChain(rec.Current)
 	if err != nil {
 		return nil
 	}
+	installed := len(f) == 3 && sha256Hex(current[0]) == f[2]
 	took := false
-	if root := cellRootOf(current); root != nil {
-		sum := sha256.Sum256(root.Raw)
-		took = hex.EncodeToString(sum[:]) == sha
+	if root := cellRootOf(current); root != nil && len(f) == 3 {
+		took = sha256Hex(root) == f[1]
 	}
-	orig := c.DeepCopy()
-	delete(c.Annotations, annotationRootAppended)
-	if !took {
-		c.Annotations[annotationRootRefused] = sha
-	}
-	if err := r.Patch(ctx, c, client.MergeFrom(orig)); err != nil {
+	refused := installed && !took
+	if err := r.patchAnnotations(ctx, c, func(a map[string]string) {
+		delete(a, annotationRootAppended)
+		if refused {
+			a[annotationRootRefused] = f[1]
+		}
+	}); err != nil {
 		return err
 	}
-	if !took {
+	if refused {
+		id, sha := f[0], f[1]
 		r.anchorEvent(c, "root-refused", sha, corev1.EventTypeWarning, "RootRefusedByCell", fmt.Sprintf(
 			"the cell did not take your renewed root (SHA-256 %s) handed in with renewal %s: it still runs its older copy. It is not handed in again; a root renewed again (another SHA-256) is. Or give this one to Aerol by hand (key %s of the cell's sub-CA mailbox Secret), for a person to check and install",
 			sha, short(id), anchorPEMKey))
@@ -320,16 +380,45 @@ func (r *ClusterReconciler) settleAppendedRoot(ctx context.Context, c *v1.AerolC
 	return nil
 }
 
-// noteAppendedRoot records the root handed in with renewal id, for
+// noteAppendedRoot records the root handed in with renewal id, and the
+// sub-CA signed with it (signed's first certificate), for
 // settleAppendedRoot.
-func (r *ClusterReconciler) noteAppendedRoot(ctx context.Context, c *v1.AerolCluster, id string, root *x509.Certificate) error {
-	sum := sha256.Sum256(root.Raw)
-	orig := c.DeepCopy()
-	if c.Annotations == nil {
-		c.Annotations = map[string]string{}
+func (r *ClusterReconciler) noteAppendedRoot(ctx context.Context, c *v1.AerolCluster, id string, root *x509.Certificate, signed string) error {
+	chain, err := subcawire.ParseChain(signed)
+	if err != nil {
+		return err
 	}
-	c.Annotations[annotationRootAppended] = id + " " + hex.EncodeToString(sum[:])
-	return r.Patch(ctx, c, client.MergeFrom(orig))
+	return r.patchAnnotations(ctx, c, func(a map[string]string) {
+		a[annotationRootAppended] = id + " " + sha256Hex(root) + " " + sha256Hex(chain[0])
+	})
+}
+
+// sha256Hex is a certificate's SHA-256, in hex.
+func sha256Hex(c *x509.Certificate) string {
+	sum := sha256.Sum256(c.Raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// patchAnnotations changes c's annotations with a merge patch, in the
+// middle of a pass. It patches a copy: a Patch decodes the server's reply
+// into the object it is given, and on c that would put the stored status
+// back over the status this pass has built (its record, conditions and
+// times), which the pass's status write would then send. Only the
+// annotations and the resourceVersion come back to c; the new
+// resourceVersion keeps that status write from conflicting with this
+// patch (as dropRestart does).
+func (r *ClusterReconciler) patchAnnotations(ctx context.Context, c *v1.AerolCluster, edit func(map[string]string)) error {
+	orig := c.DeepCopy()
+	next := c.DeepCopy()
+	if next.Annotations == nil {
+		next.Annotations = map[string]string{}
+	}
+	edit(next.Annotations)
+	if err := r.Patch(ctx, next, client.MergeFrom(orig)); err != nil {
+		return err
+	}
+	c.Annotations, c.ResourceVersion = next.Annotations, next.ResourceVersion
+	return nil
 }
 
 // holdRenewal reports whether an open renewal waits (design 8.4): the cell
@@ -341,12 +430,22 @@ func (r *ClusterReconciler) holdRenewal(ctx context.Context, c *v1.AerolCluster,
 		return false
 	}
 	cellRoot := cellRootOf(current)
-	if cellRoot == nil || r.newerRootThanCell(ctx, c, cellRoot) != nil {
+	if cellRoot == nil {
 		return false
 	}
-	r.anchorEvent(c, "held", rec.ID, corev1.EventTypeWarning, "SubCARenewalHeld", fmt.Sprintf(
-		"renewal %s of the cell's sub-CA waits: the cell asks because its copy of your root runs out %s, and its sub-CA runs to %s. Renew your root on the same key; this renewal is then signed, and the renewed root goes to the cell with it",
-		short(rec.ID), day(cellRoot.NotAfter), day(current[0].NotAfter)))
+	root, refused := r.rootForCell(ctx, c, cellRoot)
+	if root != nil {
+		return false
+	}
+	why := fmt.Sprintf("renewal %s of the cell's sub-CA waits: the cell asks because its copy of your root runs out %s, and its sub-CA runs to %s. ",
+		short(rec.ID), day(cellRoot.NotAfter), day(current[0].NotAfter))
+	if refused != "" {
+		why += fmt.Sprintf("The cell refused root %s, your newest copy, so it is not handed in again. Renew your root again (a copy with another SHA-256 is handed in), or give this one to Aerol by hand (key %s of the cell's sub-CA mailbox Secret); this renewal is then signed",
+			refused, anchorPEMKey)
+	} else {
+		why += "Renew your root on the same key; this renewal is then signed, and the renewed root goes to the cell with it"
+	}
+	r.anchorEvent(c, "held", rec.ID+"/"+refused, corev1.EventTypeWarning, "SubCARenewalHeld", why)
 	return true
 }
 
@@ -364,7 +463,7 @@ func (r *ClusterReconciler) rootToAppend(ctx context.Context, c *v1.AerolCluster
 		return nil
 	}
 	if !subcawire.SelfSigned(root) {
-		r.anchorEvent(c, "root-not-self-signed", rec.ID, corev1.EventTypeWarning, "RootNotSelfSigned", fmt.Sprintf(
+		r.anchorEvent(c, "root-not-self-signed-renewal", rec.ID, corev1.EventTypeWarning, "RootNotSelfSigned", fmt.Sprintf(
 			"your renewed root (to %s) is not self-signed, so the cell does not take it with renewal %s: give its certificate to Aerol, who puts it in the cell by hand (key %s of the cell's sub-CA mailbox Secret)",
 			day(root.NotAfter), short(rec.ID), anchorPEMKey))
 		return nil

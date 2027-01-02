@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
 	"math/big"
 	"strings"
@@ -179,6 +180,100 @@ func TestCustomerMovesItsRoot(t *testing.T) {
 	}
 }
 
+// noteAppendedRoot and settleAppendedRoot patch the AerolCluster's
+// annotations in the middle of a pass. The status the pass has built so
+// far (here the move record, the RootCopies condition and a field an
+// earlier step set) stays in c, and the pass-end status write sends it
+// with no conflict: the patch's resourceVersion comes back, and nothing
+// else does.
+func TestCustomerAnnotationPatchKeepsThePassStatus(t *testing.T) {
+	ctx := context.Background()
+	p := newSubCAPKI(t, 200*24*time.Hour)
+	c := customerCluster(p)
+	renewed := p.renewedRoot(p.root.NotAfter.Add(365*24*time.Hour), p.rootKey)
+	r, _, cl := customerRootRig(t, c, rootCopyNode(t, p, c, "gw-0", p.root), rootCopyNode(t, p, c, "gw-1", renewed))
+	if err := r.Get(ctx, client.ObjectKeyFromObject(c), c); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.moveCustomerRoot(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	c.Status.Version = "v-this-pass" // set by an earlier step of the pass
+	kept := func(when string) {
+		t.Helper()
+		if c.Status.TrustAnchor == nil || c.Status.TrustAnchor.SHA256 != sha(renewed) ||
+			meta.FindStatusCondition(c.Status.Conditions, CondRootCopies) == nil || c.Status.Version != "v-this-pass" {
+			t.Fatalf("%s: the pass's status is gone: %+v", when, c.Status)
+		}
+	}
+	if err := r.noteAppendedRoot(ctx, c, "rid", renewed, certPEM(p.sub, renewed)); err != nil {
+		t.Fatal(err)
+	}
+	kept("after noteAppendedRoot")
+	rec := p.pending()
+	rec.Current = certPEM(p.sub, p.root) // the renewal installed, the old copy kept
+	if err := r.settleAppendedRoot(ctx, c, rec); err != nil {
+		t.Fatal(err)
+	}
+	kept("after settleAppendedRoot")
+	if c.Annotations[annotationRootRefused] != sha(renewed) || c.Annotations[annotationRootAppended] != "" {
+		t.Fatalf("annotations = %v", c.Annotations)
+	}
+	if err := r.Status().Update(ctx, c); err != nil {
+		t.Fatalf("the pass-end status write: %v", err)
+	}
+	var stored v1.AerolCluster
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(c), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.TrustAnchor == nil || stored.Status.Version != "v-this-pass" || stored.Annotations[annotationRootRefused] != sha(renewed) {
+		t.Fatalf("stored: status %+v, annotations %v", stored.Status, stored.Annotations)
+	}
+}
+
+// A remote cell's workers run in the worker namespace, with their node
+// Certificates and Secrets there. Their copies of the root count (here the
+// renewed copy is only in a worker's Secret), and a worker still on the
+// old copy is asked again in its own namespace, as a gateway is in the
+// cell's.
+func TestCustomerMovesItsRootInTheWorkerNamespace(t *testing.T) {
+	ctx := context.Background()
+	p := newSubCAPKI(t, 200*24*time.Hour)
+	c := customerCluster(p)
+	renewed := p.renewedRoot(p.root.NotAfter.Add(365*24*time.Hour), p.rootKey)
+	const workers = "workers"
+	inWorkers := func(o client.Object) client.Object { o.SetNamespace(workers); return o }
+	r, _, cl := customerRootRig(t, c,
+		rootCopyNode(t, p, c, "gw-0", p.root), nodeCertObject("gw-0"),
+		inWorkers(rootCopyNode(t, p, c, "wk-0", renewed)), inWorkers(nodeCertObject("wk-0")),
+		inWorkers(rootCopyNode(t, p, c, "wk-1", p.root)), inWorkers(nodeCertObject("wk-1")))
+	r.WorkerNamespace = workers
+	if err := r.moveCustomerRoot(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.Status.TrustAnchor; st == nil || st.SHA256 != sha(renewed) || st.Source != "node-secret "+NodeCert("wk-0") {
+		t.Fatalf("status.trustAnchor = %+v; want the worker's renewed copy", st)
+	}
+	issuingIn := func(ns, node string) string {
+		u := &unstructured.Unstructured{}
+		u.SetGroupVersionKind(certificateGVK)
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: ns, Name: NodeCert(node)}, u); err != nil {
+			t.Fatal(err)
+		}
+		st, _, _ := crCondition(u, "Issuing")
+		return st
+	}
+	if issuingIn(testNS, "gw-0") != "True" || issuingIn(workers, "wk-1") != "True" {
+		t.Fatal("a node on the old copy was not asked again in its own namespace")
+	}
+	if issuingIn(workers, "wk-0") == "True" {
+		t.Fatal("the worker on the renewed copy was asked again")
+	}
+	if evs := subCAEvents(r); !hasEvent(evs, "SubCANodeCertsReissued", NodeCert("wk-1")) {
+		t.Fatalf("events = %v", evs)
+	}
+}
+
 // A root with its name on another key is another cell: nothing moves, and
 // a RootKeyChanged Warning says so, once. A root near its end is a
 // RootRenewSoon Warning, once, and the condition False.
@@ -267,7 +362,7 @@ func TestCustomerHoldsOrSignsARootRenewal(t *testing.T) {
 			t.Fatalf("the signed certificate does not end in the renewed root: %v, %d certificates", err, len(issued))
 		}
 		var cur v1.AerolCluster
-		if err := cl.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, &cur); err != nil || cur.Annotations[annotationRootAppended] != api.subCA.ID+" "+sha(renewed) {
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, &cur); err != nil || cur.Annotations[annotationRootAppended] != api.subCA.ID+" "+sha(renewed)+" "+sha(issued[0]) {
 			t.Fatalf("the root handed in is not recorded: %v, %v", err, cur.Annotations)
 		}
 	})
@@ -302,7 +397,9 @@ func TestCustomerDoesNotHandInARefusedRootAgain(t *testing.T) {
 	api.subCA = p.pending()
 	r.reconcileSubCARenewal(ctx, c, api)
 	s := readSecret(t, cl, SubCARenewalSecret(c.Name))
-	s.Data[subCAKeySigned] = []byte(certPEM(p.renew(nil)))
+	// Shorter than a year, so the next renewal's certificate ends later.
+	installed := p.renew(func(c *x509.Certificate) { c.NotAfter = time.Now().Add(300 * 24 * time.Hour) })
+	s.Data[subCAKeySigned] = []byte(certPEM(installed))
 	if err := cl.Update(ctx, s); err != nil {
 		t.Fatal(err)
 	}
@@ -313,11 +410,12 @@ func TestCustomerDoesNotHandInARefusedRootAgain(t *testing.T) {
 	}
 	first := api.subCA.ID
 	// The cell installs the sub-CA but refuses the root, and later opens a
-	// renewal for its copy again: its current chain still ends in p.root.
+	// renewal for its copy again: its current chain starts with the
+	// sub-CA signed with the root, and still ends in p.root.
 	api.subCA.InstalledAt = time.Now().UnixNano()
 	next := newSubCAPKI(t, 200*24*time.Hour)
 	next.rootKey, next.root, next.subKey = p.rootKey, p.root, p.subKey
-	next.sub = signCert(t, subCATmpl(8, 190*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey)
+	next.sub = installed
 	api.subCA = next.pending()
 	if api.subCA.ID == first {
 		t.Fatal("the test needs a second renewal")
@@ -333,8 +431,11 @@ func TestCustomerDoesNotHandInARefusedRootAgain(t *testing.T) {
 		t.Fatalf("the refused root is not recorded: %v, %v", err, cur.Annotations)
 	}
 	evs := subCAEvents(r)
-	if n := strings.Count(strings.Join(evs, "\n"), "RootRefusedByCell"); n != 1 || !hasEvent(evs, "SubCARenewalHeld") {
-		t.Fatalf("events = %v; want one RootRefusedByCell and the renewal held", evs)
+	// The renewal waits, and says the cell refused the newest root: "renew
+	// on the same key" alone would send the customer to renew a root that
+	// is renewed already.
+	if n := strings.Count(strings.Join(evs, "\n"), "RootRefusedByCell"); n != 1 || !hasEvent(evs, "SubCARenewalHeld", "The cell refused root "+sha(renewed)) {
+		t.Fatalf("events = %v; want one RootRefusedByCell and the renewal held, naming the refused root", evs)
 	}
 	if strings.Count(strings.Join(api.subCACalls, ","), "sign") != 1 {
 		t.Fatal("the refused root was handed in again")
@@ -363,6 +464,147 @@ func TestCustomerDoesNotHandInARefusedRootAgain(t *testing.T) {
 	issued, err := subcawire.ParseChain(api.subCA.Certificate)
 	if err != nil || api.subCA.State() != subcawire.StateSigned || !issued[len(issued)-1].Equal(again) {
 		t.Fatalf("the root renewed again was not handed in: %v, %v", err, subCAEvents(r))
+	}
+}
+
+// A root handed in with a renewal the cell never installed (it opened
+// another first, or that one ran out) is stranded, not refused: the cell
+// never had it. Its next renewal runs a sub-CA other than the one signed
+// with the root, so nothing is marked refused and no Warning is sent; the
+// renewal is not held, and the root goes with it.
+func TestCustomerStrandedRootIsNotRefused(t *testing.T) {
+	ctx := context.Background()
+	p := newSubCAPKI(t, 200*24*time.Hour)
+	c := customerCluster(p)
+	renewed := p.renewedRoot(p.root.NotAfter.Add(365*24*time.Hour), p.rootKey)
+	r, api, cl := customerRootRig(t, c, rootCopyNode(t, p, c, "gw-0", renewed))
+	signAs := func(q *subCAPKI) {
+		t.Helper()
+		s := readSecret(t, cl, SubCARenewalSecret(c.Name))
+		s.Data[subCAKeySigned] = []byte(certPEM(q.renew(nil)))
+		if err := cl.Update(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		dropSubCAFetch(r)
+		r.reconcileSubCARenewal(ctx, c, api)
+	}
+	api.subCA = p.pending()
+	r.reconcileSubCARenewal(ctx, c, api)
+	signAs(p)
+	if api.subCA.State() != subcawire.StateSigned {
+		t.Fatalf("not signed: %v", subCAEvents(r))
+	}
+	// The cell never installs it: its next renewal still runs a sub-CA
+	// that is not the one signed with the root.
+	next := newSubCAPKI(t, 200*24*time.Hour)
+	next.rootKey, next.root, next.subKey = p.rootKey, p.root, p.subKey
+	next.sub = signCert(t, subCATmpl(8, 190*24*time.Hour, nil), p.root, &p.subKey.PublicKey, p.rootKey)
+	api.subCA = next.pending()
+	subCAEvents(r)
+	dropSubCAFetch(r)
+	r.reconcileSubCARenewal(ctx, c, api)
+	var cur v1.AerolCluster
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, &cur); err != nil ||
+		cur.Annotations[annotationRootRefused] != "" || cur.Annotations[annotationRootAppended] != "" {
+		t.Fatalf("a stranded root was marked refused, or kept as handed in: %v, %v", err, cur.Annotations)
+	}
+	if evs := subCAEvents(r); hasEvent(evs, "RootRefusedByCell") || hasEvent(evs, "SubCARenewalHeld") {
+		t.Fatalf("events = %v; want no refusal and no hold", evs)
+	}
+	signAs(next)
+	issued, err := subcawire.ParseChain(api.subCA.Certificate)
+	if err != nil || api.subCA.State() != subcawire.StateSigned || !issued[len(issued)-1].Equal(renewed) {
+		t.Fatalf("the stranded root did not go with the next renewal: %v, %v", err, subCAEvents(r))
+	}
+}
+
+// K1, design 8.3 "warn instead": a cell enrolled with a credential whose
+// root is not self-signed (an intermediate under the customer's corporate
+// root). Its copies are still followed: the gauge reads the newest, and
+// one RootNotSelfSigned Warning says the cell takes a renewed copy only by
+// hand. With a renewal open, the newer copy is not appended (the cell
+// takes only a self-signed root over the wire), and the renewal says so.
+func TestCustomerRootNotSelfSigned(t *testing.T) {
+	ctx := context.Background()
+	p := newSubCAPKI(t, 200*24*time.Hour)
+	corpKey := newECKey(t)
+	corp := signCert(t, &x509.Certificate{SerialNumber: big.NewInt(500), Subject: pkix.Name{CommonName: "corp root"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(20 * 365 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}, nil, &corpKey.PublicKey, corpKey)
+	anchor := func(serial int64, end time.Time) *x509.Certificate {
+		return signCert(t, &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: p.root.Subject,
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: end,
+			IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}, corp, &p.rootKey.PublicKey, corpKey)
+	}
+	a1, a2 := anchor(501, p.root.NotAfter), anchor(502, p.root.NotAfter.Add(365*24*time.Hour))
+	c := customerCluster(p)
+	r, _, _ := customerRootRig(t, c, rootCopyNode(t, p, c, "gw-0", a1), rootCopyNode(t, p, c, "gw-1", a2))
+	for range 2 {
+		if err := r.moveCustomerRoot(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rootGauge(t, c) != float64(a2.NotAfter.Unix()) {
+		t.Fatalf("gauge %v; want the newest copy's end", rootGauge(t, c))
+	}
+	evs := subCAEvents(r)
+	if n := strings.Count(strings.Join(evs, "\n"), "RootNotSelfSigned"); n != 1 || !hasEvent(evs, "RootNotSelfSigned", "SHA-256 "+sha(a1)) {
+		t.Fatalf("events = %v; want one RootNotSelfSigned for the enrolled root", evs)
+	}
+	rec := p.pending()
+	rec.Current = certPEM(p.sub, a1)
+	if got := r.rootToAppend(ctx, c, rec); got != nil {
+		t.Fatal("a root that is not self-signed was appended")
+	}
+	if evs := subCAEvents(r); !hasEvent(evs, "RootNotSelfSigned", "renewal "+short(rec.ID)) {
+		t.Fatalf("events = %v; want the renewal's RootNotSelfSigned", evs)
+	}
+}
+
+// K2: the root handed in is always the customer's own, on the key of the
+// cell's copy. A cell whose current chain ends in a root with the same
+// name on another key gets none.
+func TestCustomerAppendsNoRootForACellOnAnotherKey(t *testing.T) {
+	ctx := context.Background()
+	p := newSubCAPKI(t, 200*24*time.Hour)
+	c := customerCluster(p)
+	renewed := p.renewedRoot(p.root.NotAfter.Add(365*24*time.Hour), p.rootKey)
+	r, _, _ := customerRootRig(t, c, rootCopyNode(t, p, c, "gw-0", renewed))
+	rec := p.pending()
+	rec.Current = certPEM(p.sub, p.renewedRoot(p.root.NotAfter.Add(-24*time.Hour), newECKey(t)))
+	if got := r.rootToAppend(ctx, c, rec); got != nil {
+		t.Fatalf("a root was chosen for a cell whose root is on another key: %v", got.Subject)
+	}
+}
+
+// K9: a copy on the root's key that fails CheckAnchorCopy against the
+// oldest (here wider key usages, and a later end) is never the newest: it
+// moves nothing, and never reaches the worker CA ConfigMap.
+func TestCustomerIgnoresAWiderCopy(t *testing.T) {
+	ctx := context.Background()
+	p := newSubCAPKI(t, 200*24*time.Hour)
+	c := customerCluster(p)
+	wider := signCert(t, &x509.Certificate{SerialNumber: big.NewInt(78), Subject: p.root.Subject,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: p.root.NotAfter.Add(365 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature | x509.KeyUsageCRLSign,
+	}, nil, &p.rootKey.PublicKey, p.rootKey)
+	workerCA := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: WorkerCAConfigMap(c.Name), Namespace: testNS,
+		Annotations: map[string]string{AnnotationCAHash: caHash(p.root)}}, Data: map[string]string{workerCAKey: certPEM(p.root)}}
+	r, _, cl := customerRootRig(t, c, rootCopyNode(t, p, c, "gw-0", p.root), rootCopyNode(t, p, c, "gw-1", wider), workerCA)
+	r.SandboxNamespace = "sandboxes"
+	rc, err := r.customerRootCopies(ctx, c)
+	if err != nil || rc == nil || !rc.newest.Equal(p.root) {
+		t.Fatalf("copies = %+v, %v; want the oldest, not the wider copy, as the newest", rc, err)
+	}
+	if err := r.moveCustomerRoot(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	var cm corev1.ConfigMap
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: WorkerCAConfigMap(c.Name)}, &cm); err != nil || cm.Data[workerCAKey] != certPEM(p.root) {
+		t.Fatalf("the worker CA moved to the wider copy: %v", err)
+	}
+	if c.Status.TrustAnchor != nil || hasEvent(subCAEvents(r), "TrustAnchorMoved") {
+		t.Fatal("a wider copy was recorded as a move")
 	}
 }
 

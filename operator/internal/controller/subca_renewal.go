@@ -629,7 +629,7 @@ func (r *ClusterReconciler) reissueNodeCerts(ctx context.Context, c *v1.AerolClu
 		if budget <= 0 {
 			continue // the rest wait for a later pass; those behind are still told
 		}
-		ok, err := r.reissue(ctx, c, name)
+		ok, err := r.reissue(ctx, c, s.Namespace, name)
 		if err != nil {
 			log.FromContext(ctx).Info("ask cert-manager to sign a node certificate again failed; retrying", "certificate", name, "err", err.Error())
 			continue
@@ -671,9 +671,18 @@ const anchorReissueRetry = 24 * time.Hour
 // nodeCertSecrets is the cluster's node certificate Secrets, as cert-
 // manager writes them from the operator's Certificates (externalca.go).
 func (r *ClusterReconciler) nodeCertSecrets(ctx context.Context, c *v1.AerolCluster) ([]corev1.Secret, error) {
-	var list corev1.SecretList
-	err := r.List(ctx, &list, client.InNamespace(c.Namespace), client.MatchingLabels{LabelCluster: c.Name, LabelManagedBy: "aerolvm-operator"}, client.HasLabels{LabelNode})
-	return list.Items, err
+	// A node's Certificate and Secret are in the namespace its pod runs
+	// in (nodeCertificate): the cell's, and the worker namespace for a
+	// remote cell's workers (#2797: their copies of the root move too).
+	var out []corev1.Secret
+	for _, ns := range r.nodeNamespaces(c) {
+		var list corev1.SecretList
+		if err := r.List(ctx, &list, client.InNamespace(ns), client.MatchingLabels{LabelCluster: c.Name, LabelManagedBy: "aerolvm-operator"}, client.HasLabels{LabelNode}); err != nil {
+			return nil, err
+		}
+		out = append(out, list.Items...)
+	}
+	return out, nil
 }
 
 // nodeSubCAEnds is when the sub-CA copy the cell's servers send runs out:
@@ -717,10 +726,11 @@ func carriesOlderCopy(chain []*x509.Certificate, sub *x509.Certificate) bool {
 	return false
 }
 
-// reissue sets the Issuing condition of c's node Certificate name, as
-// cmctl renew does, unless it is issuing already or was asked within
-// subCAReissue.
-func (r *ClusterReconciler) reissue(ctx context.Context, c *v1.AerolCluster, name string) (bool, error) {
+// reissue sets the Issuing condition of c's node Certificate name, in ns
+// (where its node's pod runs), as cmctl renew does, unless it is issuing
+// already or was asked within subCAReissue. Node names are one cluster's,
+// so the memory keys by name alone.
+func (r *ClusterReconciler) reissue(ctx context.Context, c *v1.AerolCluster, ns, name string) (bool, error) {
 	r.subCAMu.Lock()
 	last, ok := r.subCAMemoryLocked(c).reissued[name]
 	r.subCAMu.Unlock()
@@ -729,7 +739,7 @@ func (r *ClusterReconciler) reissue(ctx context.Context, c *v1.AerolCluster, nam
 	}
 	cert := &unstructured.Unstructured{}
 	cert.SetGroupVersionKind(certificateGVK)
-	if err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: name}, cert); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, cert); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil // the node is going; its Secret goes with it
 		}
@@ -1245,7 +1255,7 @@ func (r *ClusterReconciler) postSubCA(ctx context.Context, c *v1.AerolCluster, a
 	}
 	r.rememberSubCA(c, &out)
 	if root != nil {
-		if err := r.noteAppendedRoot(ctx, c, rec.ID, root); err != nil {
+		if err := r.noteAppendedRoot(ctx, c, rec.ID, root, cert); err != nil {
 			log.FromContext(ctx).Info("recording the root handed in failed; it may be handed in once more", "err", err.Error())
 		}
 	}
