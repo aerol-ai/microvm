@@ -368,8 +368,10 @@ type WorkerPoolSpec struct {
 	// decommission: one per zone at a time, and only while no zone is
 	// short of room. Worker NodePools set Karpenter's expireAfter to Never
 	// (§10.6), so this is how their machines still get patched. Empty:
-	// never.
+	// never. A Go duration, such as 720h: hours, minutes or seconds, no d.
 	// +optional
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
 	MaxMachineAge *metav1.Duration `json:"maxMachineAge,omitempty"`
 }
 
@@ -414,12 +416,16 @@ type DecommissionSpec struct {
 	// DrainWindow is the time sandboxes get to end by themselves before
 	// the moves start. Default 15m (5m on eks-managed pools, §10.6).
 	// +optional
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
 	DrainWindow *metav1.Duration `json:"drainWindow,omitempty"`
 	// Deadline is when what could not move is stopped, counted from the
 	// start. Default 45m. On eks-managed pools the deadline and the drain
 	// window are at most 14m: a managed node group gives up evicting after
 	// 15 minutes.
 	// +optional
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
 	Deadline *metav1.Duration `json:"deadline,omitempty"`
 }
 

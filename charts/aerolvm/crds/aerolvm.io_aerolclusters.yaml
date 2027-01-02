@@ -1381,11 +1381,13 @@ spec:
                             start. Default 45m. On eks-managed pools the deadline and the drain
                             window are at most 14m: a managed node group gives up evicting after
                             15 minutes.
+                          pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                           type: string
                         drainWindow:
                           description: |-
                             DrainWindow is the time sandboxes get to end by themselves before
                             the moves start. Default 15m (5m on eks-managed pools, §10.6).
+                          pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                           type: string
                       type: object
                     headroomPercent:
@@ -1442,7 +1444,8 @@ spec:
                         decommission: one per zone at a time, and only while no zone is
                         short of room. Worker NodePools set Karpenter's expireAfter to Never
                         (§10.6), so this is how their machines still get patched. Empty:
-                        never.
+                        never. A Go duration, such as 720h: hours, minutes or seconds, no d.
+                      pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                       type: string
                     maxWorkers:
                       format: int32
@@ -2075,11 +2078,13 @@ spec:
                             start. Default 45m. On eks-managed pools the deadline and the drain
                             window are at most 14m: a managed node group gives up evicting after
                             15 minutes.
+                          pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                           type: string
                         drainWindow:
                           description: |-
                             DrainWindow is the time sandboxes get to end by themselves before
                             the moves start. Default 15m (5m on eks-managed pools, §10.6).
+                          pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                           type: string
                       type: object
                     name:

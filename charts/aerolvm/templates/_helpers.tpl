@@ -999,3 +999,15 @@ aerolvm.joinProxyHeader is cluster.join.proxyHeader, checked: required
 {{- end }}
 {{- $v }}
 {{- end }}
+
+{{- /* aerolvm.checkDuration fails the render when .value is set and is not
+a Go duration (hours, minutes or seconds; no d), the AerolCluster CRD's
+own pattern (#2825). .name is the value's name, for the message. */ -}}
+{{- define "aerolvm.checkDuration" -}}
+{{- if not (kindIs "invalid" .value) }}
+{{- $v := toString .value }}
+{{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" $v) }}
+{{- fail (printf "%s is a Go duration in hours, minutes or seconds, such as 720h or 15m, got %q (no d: write 72h for 3 days)" .name $v) }}
+{{- end }}
+{{- end }}
+{{- end -}}
