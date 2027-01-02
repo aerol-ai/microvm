@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -148,8 +150,11 @@ type roleChart struct {
 	// roll: the cell asks for the role's roll (spec.chartSettingsRoll).
 	roll bool
 	// want is the chart part of the roll's want, cell-wide, set by the
-	// first pod compared; "" until then.
+	// first pod compared; "" until then. Only in roll mode: nothing reads
+	// it in report mode.
 	want string
+	// key is the want's HMAC key (settingsWantKey), read in roll mode.
+	key []byte
 }
 
 // readRoleChart reads the chart's template for role in c, and whether the
@@ -180,8 +185,52 @@ func (r *ClusterReconciler) readRoleChart(ctx context.Context, c *v1.AerolCluste
 		sc.why = fmt.Sprintf("the %s template in %s does not parse: %v", sc.template(), name, err)
 		return sc
 	}
+	if sc.roll {
+		if sc.key, err = r.settingsWantKey(ctx, c); err != nil {
+			sc.why = fmt.Sprintf("the chart settings' key (Secret %s) could not be read: %v", SettingsKeySecret(c.Name), err)
+			return sc
+		}
+	}
 	sc.tpl, sc.ok = tpl, true
 	return sc
+}
+
+// SettingsKeySecret names the Secret that holds a cell's key for the
+// chart settings' want: 32 random bytes the operator makes once
+// (ensureMadeKey) and never changes. Every cell mode has one when a role
+// rolls: the admin token is not there on a remote cell, and the data
+// ring's key is rewrapped.
+func SettingsKeySecret(cluster string) string { return cluster + "-settings-key" }
+
+const (
+	settingsKeyKey = "key"
+	// wantKeyLabel keeps the want's key apart from any other use of the
+	// Secret's bytes (HKDF's info).
+	wantKeyLabel = "aerolvm chart-settings want v1"
+)
+
+// settingsWantKey is the cell's HMAC key for chartWant, derived with HKDF
+// from its settings key Secret (made if missing). It is the same after an
+// operator restart, as the Secret is. If the Secret is deleted, a new one
+// gives every want a new value: that rolls nothing (a pod rolls for its
+// own fields, never for the want), but the roll's loop guard and the
+// workers' first-retirement time start again once, as for new settings.
+func (r *ClusterReconciler) settingsWantKey(ctx context.Context, c *v1.AerolCluster) ([]byte, error) {
+	if k, ok := r.wantKeys.Load(c.UID); ok {
+		return k.([]byte), nil
+	}
+	secret, err := r.ensureMadeKey(ctx, c, SettingsKeySecret(c.Name), settingsKeyKey)
+	if err != nil {
+		return nil, err
+	}
+	k, err := hkdf.Key(sha256.New, secret, nil, wantKeyLabel, sha256.Size)
+	if err != nil {
+		return nil, err
+	}
+	if c.UID != "" {
+		r.wantKeys.Store(c.UID, k)
+	}
+	return k, nil
 }
 
 func (sc *roleChart) template() string {
@@ -318,8 +367,8 @@ func (sc *roleChart) drift(c *v1.AerolCluster, n *v1.AerolNode, pod *corev1.Pod,
 			d.settings = append(d.settings, s.values)
 		}
 	}
-	if sc.want == "" {
-		sc.want = chartWant(wantAll)
+	if sc.want == "" && sc.roll {
+		sc.want = chartWant(sc.key, wantAll)
 	}
 	return d, ""
 }
@@ -363,19 +412,23 @@ func ownedByOperator(k string, made, tpl map[string]string) bool {
 	return (strings.HasPrefix(k, "env:") || k == "sa") && made[k] != tpl[k]
 }
 
-// chartWant is the chart part of the roll's want: a digest of the compared
-// fields' values, never the values.
-func chartWant(m map[string]string) string {
+// chartWant is the chart part of the roll's want: an HMAC-SHA256 of the
+// compared fields' values with the cell's key, never the values. Keyed:
+// the fields hold env values a user sets in the chart, and the want is
+// stored where anyone who reads the AerolCluster or the roll's ConfigMaps
+// sees it (status.cellLimitsRoll, the gateway and worker roll records);
+// an unkeyed digest of a short value could be matched by trying values.
+func chartWant(key []byte, m map[string]string) string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	h := sha256.New()
+	mac := hmac.New(sha256.New, key)
 	for _, k := range keys {
-		fmt.Fprintf(h, "%s=%d:%s\n", k, len(m[k]), m[k])
+		fmt.Fprintf(mac, "%s=%d:%s\n", k, len(m[k]), m[k])
 	}
-	return "chart=sha256:" + hex.EncodeToString(h.Sum(nil))[:16]
+	return "chart=hmac:" + hex.EncodeToString(mac.Sum(nil))[:16]
 }
 
 // settingFields are setting s's fields in spec, normalized: "env:NAME" →

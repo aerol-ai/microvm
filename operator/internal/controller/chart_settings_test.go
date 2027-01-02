@@ -236,7 +236,7 @@ func TestChartSettingsEachSetting(t *testing.T) {
 					if got := g.ended(t); !slices.Equal(got, []string{"prod-server-1"}) {
 						t.Fatalf("roll mode ended %v, want one follower", got)
 					}
-					if ro := g.c.Status.CellLimitsRoll; ro == nil || ro.Node != "prod-server-1" || !strings.Contains(ro.Want, "chart=sha256:") {
+					if ro := g.c.Status.CellLimitsRoll; ro == nil || ro.Node != "prod-server-1" || !strings.Contains(ro.Want, "chart=hmac:") {
 						t.Fatalf("record %+v", ro)
 					}
 					if len(ev) != 1 || !strings.Contains(ev[0], "CellLimitsRestart") || !strings.Contains(ev[0], "the chart's "+tc.values) ||
@@ -727,7 +727,7 @@ func TestSettingFieldsForms(t *testing.T) {
 	if got := extraEnvKeys(map[string]string{AnnotationExtraEnvKeys: "B, A,,B"}, nil, map[string]string{AnnotationExtraEnvKeys: "C"}); !slices.Equal(got, []string{"A", "B", "C"}) {
 		t.Fatalf("keys %v", got)
 	}
-	if got := limitsWords("SB_CLUSTER_TRIAL=true,chart=sha256:ab"); got != "SB_CLUSTER_TRIAL=true,the chart's settings sha256:ab" {
+	if got := limitsWords("SB_CLUSTER_TRIAL=true,chart=hmac:ab"); got != "SB_CLUSTER_TRIAL=true,the chart's settings ab" {
 		t.Fatalf("words %q", got)
 	}
 	if got := limitsWords("chart=differs"); got != "other chart settings" {

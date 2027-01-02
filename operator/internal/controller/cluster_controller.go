@@ -178,6 +178,11 @@ type ClusterReconciler struct {
 	// (edge_acme_dns_next.go), dropped with the cluster (forgetNextLogin).
 	nextLoginMu      sync.Mutex
 	nextLoginRefused map[types.NamespacedName]string
+
+	// wantKeys holds each cell's key for the chart settings' want, by
+	// the cell's UID (settingsWantKey): read from its Secret once per
+	// operator run.
+	wantKeys sync.Map
 }
 
 func (r *ClusterReconciler) now() time.Time {

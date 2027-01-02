@@ -323,7 +323,7 @@ func limitsWords(s string) string {
 	}
 	// The chart's part (#2803) in words; a digest, never a value.
 	s = strings.ReplaceAll(s, "chart=differs", "other chart settings")
-	return strings.ReplaceAll(s, "chart=sha256:", "the chart's settings sha256:")
+	return strings.ReplaceAll(s, "chart=hmac:", "the chart's settings ")
 }
 
 // liveServers is the cell's server AerolNodes that have not ended, by name.
