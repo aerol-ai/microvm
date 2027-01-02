@@ -74,15 +74,19 @@ type AnchorReload struct {
 	SHA256 string
 }
 
-// Detail is the record's fields, as the audit log keeps them.
+// Detail is the record's fields, as the audit log keeps them. A move
+// that came in a sub-CA renewal names no file.
 func (e AnchorReload) Detail() []string {
-	return []string{
-		"file=" + e.File,
-		"anchor_key=" + e.Key,
-		"anchor_sha256=" + e.SHA256,
-		"anchor_old_not_after=" + e.OldNotAfter.UTC().Format(time.RFC3339),
-		"anchor_new_not_after=" + e.NewNotAfter.UTC().Format(time.RFC3339),
+	var out []string
+	if e.File != "" {
+		out = append(out, "file="+e.File)
 	}
+	return append(out,
+		"anchor_key="+e.Key,
+		"anchor_sha256="+e.SHA256,
+		"anchor_old_not_after="+e.OldNotAfter.UTC().Format(time.RFC3339),
+		"anchor_new_not_after="+e.NewNotAfter.UTC().Format(time.RFC3339),
+	)
 }
 
 var (
