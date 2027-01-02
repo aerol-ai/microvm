@@ -742,7 +742,17 @@ func TestGatewaySettle(t *testing.T) {
 // is Stuck, with one Warning, and replaces nothing more (review of #2824:
 // the guard counted from the replacement's Serving, after its birth, and
 // never fired; the roll only waited the cap, then replaced again).
-func TestGatewayReplaceFullFlowEndsStuck(t *testing.T) {
+func TestGatewayReplaceFullFlowEndsStuck(t *testing.T) { gatewayFullFlowToStuck(t, false) }
+
+// The same, with the record lost after the mark: it is rebuilt from the
+// mark, and keeps the mark's time, so the guard still fires (review of
+// #2824, H8).
+func TestGatewayReplaceLostRecordFullFlowEndsStuck(t *testing.T) { gatewayFullFlowToStuck(t, true) }
+
+// gatewayFullFlowToStuck runs the flow; lose deletes the record right
+// after the mark.
+func gatewayFullFlowToStuck(t *testing.T, lose bool) {
+	t.Helper()
 	ctx := context.Background()
 	c := testCluster()
 	c.Spec.ChartSettingsRoll.Gateways = v1.ChartSettingsRoll
@@ -756,6 +766,12 @@ func TestGatewayReplaceFullFlowEndsStuck(t *testing.T) {
 	old := g.marked(t, AnnotationReplace)
 	if len(old) != 1 {
 		t.Fatalf("marked %v", old)
+	}
+	if lose {
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: GatewayRollConfigMap(g.c.Name), Namespace: g.c.Namespace}}
+		if err := g.cl.Delete(ctx, cm); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Make: ensureGateways makes the replacement; its pod, as a webhook
 	// leaves it, still runs the old value.
@@ -850,14 +866,22 @@ func TestGatewayReplaceStaleRecordMarksNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Another pass writes the record after this one read it: this pass
-	// holds a version from before.
+	// holds a version from before. Only after the first read (the one the
+	// pass decides on): a write that reads the record again, as
+	// CreateOrUpdate does, sees the other pass's version and would go
+	// through, and mark (review of #2824, H1).
 	var stale string
+	reads := 0
 	g.r.Client = interceptor.NewClient(g.cl.(client.WithWatch), interceptor.Funcs{
 		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if err := cl.Get(ctx, key, obj, opts...); err != nil {
 				return err
 			}
 			if cm, ok := obj.(*corev1.ConfigMap); ok && key.Name == GatewayRollConfigMap("prod") {
+				reads++
+				if reads > 1 {
+					return nil
+				}
 				stale = cm.ResourceVersion
 				cm.Data[gatewayRollAt] = gatewayBorn.Format(time.RFC3339)
 				// The other pass's write lands now.
@@ -874,8 +898,8 @@ func TestGatewayReplaceStaleRecordMarksNothing(t *testing.T) {
 	if err := g.cl.List(ctx, &list); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.r.syncGatewaySettings(ctx, g.c, list.Items, true); !apierrors.IsConflict(err) {
-		t.Fatalf("err %v, want a conflict over version %s", err, stale)
+	if err := g.r.syncGatewaySettings(ctx, g.c, list.Items, true); !apierrors.IsConflict(err) || reads == 0 {
+		t.Fatalf("err %v after %d reads, want a conflict over version %s", err, reads, stale)
 	}
 	if got := g.marked(t, AnnotationReplace); len(got) != 0 {
 		t.Fatalf("marked %v over a stale record", got)
