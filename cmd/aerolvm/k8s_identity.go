@@ -25,9 +25,21 @@ import (
 // your values, checks it the way sandboxd would refuse it, and warns when
 // there is none; k8s verify says the same of a running cell.
 
-// k8sNoIdentityWarning is what the install and verify say about a cell with
-// no identity file.
-const k8sNoIdentityWarning = "nobody can sign in to this cell: it has no identity file, so it has no identity provider to sign in with, and no gateway will make its first API token (a gateway makes tokens only for someone who signed in, or who has a token already). Give one: aerolvm k8s install --managed --identity-file <file>, or identity.file in your values"
+// k8sNoSignIn is what a cell with no identity file lacks.
+const k8sNoSignIn = "nobody can sign in to this cell: it has no identity provider to sign in with, and no gateway will make its first API token (a gateway makes tokens only for someone who signed in, or who has a token already)"
+
+// k8sIdentityRemake is the step after a running cell is given an identity
+// file: a gateway reads the Helm file only if its pod was made with it
+// (the chart's SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP), and the operator
+// does not make running pods again for a settings change (#2803). The
+// first gateway made again signs the file; the other gateways and the
+// workers then take that version as they are, so they need nothing
+// (service TestHelmFileAddedAfterAnInstallWithNone).
+const k8sIdentityRemake = "delete the gateway pods one at a time, each after the last one's replacement says Serving in kubectl get aerolnodes: a gateway reads the identity file only when its pod is made"
+
+// k8sNoIdentityWarning is what the install says about a cell it installs
+// with no identity file.
+const k8sNoIdentityWarning = k8sNoSignIn + ". Give it an identity file: aerolvm k8s install --managed --identity-file <file>, or identity.file in your values. On a running cell, then " + k8sIdentityRemake
 
 // k8sRuleIdentity is verify's rule for a remote cell's sign-in.
 const k8sRuleIdentity = "a remote cell's gateways have an identity file, so people can sign in"
@@ -148,7 +160,8 @@ func (i *k8sInstaller) planIdentity(cust map[string]any) error {
 // k8sIdentitySignIn is verify's check of a remote cell's sign-in: each of
 // its gateways that has API tokens on (SB_IDENTITY_ENABLED) must read an
 // identity file (SB_IDENTITY_FILE). A cell that is not remote, or whose
-// gateways have tokens off, is not checked.
+// gateways have tokens off, is not checked. Gateways made before a file was
+// added say how to make them read it (k8sIdentityRemake).
 func k8sIdentitySignIn(pods []k8sPod) []k8sCheck {
 	var with, without, unknown []string
 	for _, p := range pods {
@@ -166,8 +179,15 @@ func k8sIdentitySignIn(pods []k8sPod) []k8sCheck {
 		}
 	}
 	switch {
+	case len(without) > 0 && len(with) > 0:
+		// Made before the file was added: a gateway made with it signs it,
+		// and these take that version, so people sign in through them too.
+		// Only a gateway made with the file signs a change to it.
+		return []k8sCheck{{Name: k8sRuleIdentity, Result: k8sWarn, Detail: strings.Join(without, ", ") +
+			": made before the identity file, so they cannot sign a change to it (the other gateways can). To make them read it, " + k8sIdentityRemake}}
 	case len(without) > 0:
-		return []k8sCheck{{Name: k8sRuleIdentity, Result: k8sWarn, Detail: strings.Join(without, ", ") + ": " + k8sNoIdentityWarning}}
+		return []k8sCheck{{Name: k8sRuleIdentity, Result: k8sWarn, Detail: strings.Join(without, ", ") +
+			": made with no identity file, so " + k8sNoSignIn + ". If your values have none, give one: aerolvm k8s install --managed --identity-file <file>. Then " + k8sIdentityRemake}}
 	case len(unknown) > 0:
 		return []k8sCheck{{Name: k8sRuleIdentity, Result: k8sSkip, Detail: "not proven: " + strings.Join(unknown, ", ") + " take SB_IDENTITY_FILE from a Secret, a ConfigMap or envFrom, which verify cannot read"}}
 	case len(with) > 0:

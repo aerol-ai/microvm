@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -203,7 +204,7 @@ func TestK8sVerifyIdentitySignIn(t *testing.T) {
 		setup func(f *fakeK8s)
 		want  string // "" = no rule
 	}{
-		{"tokens on, no file", with(`,{"name":"SB_IDENTITY_ENABLED","value":"true"}`), "warn: prod-gateway-abc: " + k8sNoIdentityWarning},
+		{"tokens on, no file", with(`,{"name":"SB_IDENTITY_ENABLED","value":"true"}`), "warn: prod-gateway-abc: made with no identity file, so " + k8sNoSignIn},
 		{"tokens on, a file", with(`,{"name":"SB_IDENTITY_ENABLED","value":"true"},{"name":"SB_IDENTITY_FILE","value":"/etc/aerolvm/identity/identity.yaml"}`), "pass: prod-gateway-abc"},
 		{"the file from a Secret", with(`,{"name":"SB_IDENTITY_ENABLED","value":"true"},{"name":"SB_IDENTITY_FILE","valueFrom":{"configMapKeyRef":{"name":"x","key":"y"}}}`), "skip: not proven: prod-gateway-abc"},
 		{"tokens off", with(`,{"name":"SB_IDENTITY_ENABLED","value":"false"}`), ""},
@@ -224,5 +225,54 @@ func TestK8sVerifyIdentitySignIn(t *testing.T) {
 	// A cell with no remote-cell gateway has no such rule.
 	if _, ok := k8sResults(k8sVerify(context.Background(), clusterK8s().env(), k8sClusterOpts))[k8sRuleIdentity]; ok {
 		t.Fatal("a cell that is not remote reports the sign-in rule")
+	}
+}
+
+// Gateways made before the identity file was added, beside one made with
+// it: people sign in through all of them (the new one signs the file, and
+// the old ones take that version), but only the new one signs a change,
+// so the old ones are named with the step that makes them read it. With
+// no gateway made with the file, the same step follows the "nobody can
+// sign in" warning.
+func TestK8sIdentitySignInGatewaysMadeBeforeTheFile(t *testing.T) {
+	gateway := func(name string, file bool) k8sPod {
+		env := `{"name":"SB_CLUSTER_GATEWAY_SIGNER_SECRET","value":"prod-gateway-signer"},{"name":"SB_IDENTITY_ENABLED","value":"true"}`
+		if file {
+			env += `,{"name":"SB_IDENTITY_FILE","value":"/etc/aerolvm/identity/identity.yaml"}`
+		}
+		var p k8sPod
+		raw := `{"metadata":{"name":"` + name + `","labels":{"` + k8sComponent + `":"gateway"}},"spec":{"containers":[{"name":"agent","env":[` + env + `]}]}}`
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, tc := range []struct {
+		name string
+		pods []k8sPod
+		want []string
+	}{
+		{"one made again, two not yet", []k8sPod{gateway("gw-old-1", false), gateway("gw-new", true), gateway("gw-old-2", false)},
+			[]string{"gw-old-1, gw-old-2: made before the identity file", "(the other gateways can)", k8sIdentityRemake}},
+		{"none made with it", []k8sPod{gateway("gw-old-1", false), gateway("gw-old-2", false)},
+			[]string{"gw-old-1, gw-old-2: made with no identity file, so " + k8sNoSignIn, "--identity-file <file>. Then " + k8sIdentityRemake}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := k8sIdentitySignIn(tc.pods)
+			if len(got) != 1 || got[0].Name != k8sRuleIdentity || got[0].Result != k8sWarn {
+				t.Fatalf("got %+v, want one warning", got)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(got[0].Detail, w) {
+					t.Errorf("detail %q\nlacks %q", got[0].Detail, w)
+				}
+			}
+			if strings.Contains(got[0].Detail, "gw-new") {
+				t.Errorf("the gateway made with the file is named: %q", got[0].Detail)
+			}
+		})
+	}
+	if got := k8sIdentitySignIn([]k8sPod{gateway("gw-new-1", true), gateway("gw-new-2", true)}); len(got) != 1 || got[0].Result != k8sPass {
+		t.Fatalf("every gateway made with the file: %+v, want a pass", got)
 	}
 }
