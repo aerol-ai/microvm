@@ -202,9 +202,24 @@ type workerRollRecord struct {
 	at   time.Time
 }
 
+// noteWorkerRetirement records a retirement for the settings want. The time
+// is the FIRST retirement for them, moved only when they change: a later
+// zone's retirement must not move it past a replacement made in between,
+// which the loop guard (made after the time?) would then never see.
+func (r *ClusterReconciler) noteWorkerRetirement(ctx context.Context, c *v1.AerolCluster, want string) error {
+	rec, err := r.workerRollRecord(ctx, c)
+	if err != nil {
+		return err
+	}
+	if rec.want == want && !rec.at.IsZero() {
+		return nil
+	}
+	return r.writeWorkerRollRecord(ctx, c, workerRollRecord{want: want, at: r.now()})
+}
+
 func (r *ClusterReconciler) workerRollRecord(ctx context.Context, c *v1.AerolCluster) (workerRollRecord, error) {
 	var cm corev1.ConfigMap
-	err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: WorkerRollConfigMap(c.Name)}, &cm)
+	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: WorkerRollConfigMap(c.Name)}, &cm)
 	if apierrors.IsNotFound(err) {
 		return workerRollRecord{}, nil
 	}

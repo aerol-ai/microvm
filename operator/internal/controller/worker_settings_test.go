@@ -376,12 +376,15 @@ func TestWorkerRetirements(t *testing.T) {
 		"z-c": {live: []v1.AerolNode{serving("c-drift")}, leaving: 1},
 		"z-d": {live: []v1.AerolNode{serving("d-drift")}, pending: 1},
 		"z-e": {live: []v1.AerolNode{serving("e-drift")}},
+		// A drifted worker that does not serve is never picked (review
+		// of #2831, P3-2): its sandboxes could not move off it.
+		"z-f": {live: []v1.AerolNode{*node("f-drift", v1.RoleWorker, "general", "z-f")}},
 	}
-	order := []string{"z-a", "z-b", "z-c", "z-d", "z-e"}
+	order := []string{"z-a", "z-b", "z-c", "z-d", "z-e", "z-f"}
 	t0 := time.Unix(1_900_000_000, 0)
 	born := map[string]time.Time{"a-old": t0, "b-old": t0, "a-drift": t0.Add(time.Hour)}
 	cutoff := t0.Add(time.Minute)
-	wd := workerDrift{act: true, drifted: map[string][]string{"a-drift": {"identity"}, "c-drift": {"audit"}, "d-drift": {"audit"}, "e-drift": {"audit"}}}
+	wd := workerDrift{act: true, drifted: map[string][]string{"a-drift": {"identity"}, "c-drift": {"audit"}, "d-drift": {"audit"}, "e-drift": {"audit"}, "f-drift": {"audit"}}}
 	names := func(rs []retirement) []string {
 		var out []string
 		for _, r := range rs {
@@ -439,5 +442,157 @@ func TestEgressFloorCarriesTheChartsFloor(t *testing.T) {
 	got := floorConfigMap(t, g.cl)
 	if !strings.Contains(got, "203.0.113.0/24\n") || strings.Contains(got, "10.88.0.0") || !strings.Contains(got, "10.96.0.1/32") {
 		t.Fatalf("floor = %q", got)
+	}
+}
+
+// On a worker that reads the floor file, the chart's deny floor is not
+// compared: the file carries it live. Without that, a range added to the
+// values would read as drift on every worker, and roll mode would retire
+// them all (review of #2831, P3-3). On a worker whose pod reads no file,
+// it is compared.
+func TestWorkerDenyFloorNotComparedWithTheFile(t *testing.T) {
+	ctx := context.Background()
+	w := newWorkerWorld(t, v1.ChartSettingsRoll, time.Unix(1_900_000_000, 0), nil)
+	if p := w.pod(testWorkerNS, w.name); agentEnvValue(&p.Spec, envFloorFile) == "" {
+		t.Fatal("the worker's pod reads no floor file: this test needs one")
+	}
+	setWorkerTemplate(t, w.cl, func(tpl *corev1.PodTemplateSpec) { setAgentEnv(tpl, envDenyFloor, "203.0.113.0/24") })
+	c := w.ensure(t)
+	if got := workerCond(c); !strings.HasPrefix(got, "True/Current") {
+		t.Fatalf("a floor range added, with the file: %s", got)
+	}
+	if w.node(w.name).Annotations[v1.AnnotationDecommission] == "true" {
+		t.Fatal("retired for a floor the file carries")
+	}
+	// The same pod with no file: the floor is its own, and is compared.
+	p := w.pod(testWorkerNS, w.name)
+	a := &p.Spec.Containers[containerIndex(p.Spec.Containers, AgentContainer)]
+	a.Env = slices.DeleteFunc(a.Env, func(e corev1.EnvVar) bool { return e.Name == envFloorFile })
+	if err := w.cl.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if got := workerCond(w.ensure(t)); !strings.Contains(got, "worker.egressDenyFloor") {
+		t.Fatalf("a floor range added, with no file: %s", got)
+	}
+}
+
+// A record for other settings does not stop the roll: a worker made after
+// it that differs from the chart is retired, not Stuck (review of #2831,
+// P3-4).
+func TestWorkerSettingsOtherSettingsRecordRetires(t *testing.T) {
+	ctx := context.Background()
+	born := time.Unix(1_900_000_000, 0)
+	w := newWorkerWorld(t, v1.ChartSettingsRoll, born, nil)
+	setWorkerTemplate(t, w.cl, tokenTTL2h)
+	c := w.cluster(t)
+	if err := w.cr.writeWorkerRollRecord(ctx, c, workerRollRecord{want: "chart=sha256:other", at: born.Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	c = w.ensure(t)
+	if got := workerCond(c); !strings.HasPrefix(got, "False/Retiring") {
+		t.Fatalf("condition %s", got)
+	}
+	if w.node(w.name).Annotations[v1.AnnotationDecommission] != "true" {
+		t.Fatal("not retired for a record of other settings")
+	}
+}
+
+// Two zones (review of #2831, P3-1). The record's time is the first
+// retirement for the same settings: zone b's retirement later must not
+// move it past zone a's replacement, made in between, whose pod still
+// runs the old value (a webhook writes it back). That replacement is then
+// seen, and the roll is Stuck, instead of draining it, and the next.
+func TestWorkerSettingsRecordKeepsTheFirstRetirement(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Unix(1_900_000_000, 0)
+	c := bootstrapped(testCluster())
+	c.Spec.Zones = []string{"z-a", "z-b"}
+	c.Spec.WorkerPools[0].MinWorkers = 2
+	c.Spec.ChartSettingsRoll.Workers = v1.ChartSettingsRoll
+	short := metav1.Duration{Duration: time.Minute}
+	c.Spec.WorkerPools[0].Decommission = v1.DecommissionSpec{DrainWindow: &short}
+	worker := func(name, zone string, born time.Time) *v1.AerolNode {
+		n := node(name, v1.RoleWorker, "general", zone)
+		n.Labels = map[string]string{LabelCluster: "prod", LabelComponent: v1.RoleWorker, LabelPool: "general"}
+		n.CreationTimestamp = metav1.NewTime(born)
+		return n
+	}
+	// Zone a: the replacement for a worker retired at t0, made an hour
+	// later, not serving yet. Zone b: an old worker.
+	a2, b1 := worker("prod-general-aaaa2", "z-a", t0.Add(time.Hour)), worker("prod-general-bbbb1", "z-b", t0.Add(-24*time.Hour))
+	mb := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "m2", Labels: map[string]string{LabelZone: "z-b"}}}
+	g := newNodeRig(t, c, a2, b1, machine("m1"), mb)
+	serve := func(name, m string) {
+		g.reconcile(name)
+		p := g.pod(testWorkerNS, name)
+		if p == nil {
+			t.Fatalf("no pod for %s", name)
+		}
+		g.running(p, m, true)
+		n := g.node(name)
+		n.Status.State, n.Status.NodeName = v1.StateServing, m
+		if err := g.cl.Status().Update(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	serve(b1.Name, "m2")
+	clock := t0.Add(2 * time.Hour)
+	rec := record.NewFakeRecorder(50)
+	r := &ClusterReconciler{Client: g.cl, Scheme: g.cl.Scheme(), Recorder: rec, API: g.api.factory, WorkerNamespace: testWorkerNS,
+		Templates: "aerolvm-pod-templates", Now: func() time.Time { return clock }}
+	capacity := aerolapi.Capacity{CPUBudget: 30, ReservedCPU: 20, MemoryBudgetMB: 1000, ReservedMemoryMB: 600}
+	members := []aerolapi.Node{{NodeID: a2.Name, Alive: true, Capacity: capacity}, {NodeID: b1.Name, Alive: true, Capacity: capacity}}
+	setWorkerTemplate(t, g.cl, tokenTTL2h)
+	cell := func() *v1.AerolCluster {
+		var got v1.AerolCluster
+		if err := g.cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &got); err != nil {
+			t.Fatal(err)
+		}
+		return &got
+	}
+	nodes := func() []v1.AerolNode {
+		var list v1.AerolNodeList
+		if err := g.cl.List(ctx, &list); err != nil {
+			t.Fatal(err)
+		}
+		return list.Items
+	}
+	wd, err := r.workerSettings(ctx, cell(), nodes())
+	if err != nil || !wd.act || wd.sc.want == "" {
+		t.Fatalf("drift %+v %v", wd, err)
+	}
+	if err := r.writeWorkerRollRecord(ctx, cell(), workerRollRecord{want: wd.sc.want, at: t0}); err != nil {
+		t.Fatal(err)
+	}
+	// Zone b's old worker is retired; the record keeps t0.
+	cur := cell()
+	if err := r.ensureWorkers(ctx, cur, nodes(), members, true); err != nil {
+		t.Fatal(err)
+	}
+	if g.node(b1.Name).Annotations[v1.AnnotationDecommission] != "true" {
+		t.Fatalf("zone b's worker not retired: %s", workerCond(cur))
+	}
+	if got, err := r.workerRollRecord(ctx, cur); err != nil || !got.at.Equal(t0) || got.want != wd.sc.want {
+		t.Fatalf("record %+v %v, want the first retirement's time %s", got, err, t0)
+	}
+	// Zone a's replacement serves, with the old value written back.
+	serve(a2.Name, "m1")
+	p := g.pod(testWorkerNS, a2.Name)
+	back := &corev1.PodTemplateSpec{Spec: p.Spec}
+	setAgentEnv(back, "SB_TOKEN_MAX_TTL", "1h")
+	p.Spec = back.Spec
+	if err := g.cl.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	clock = t0.Add(3 * time.Hour)
+	cur = cell()
+	if err := r.ensureWorkers(ctx, cur, nodes(), members, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := workerCond(cur); !strings.HasPrefix(got, "False/Stuck") || !strings.Contains(got, a2.Name) {
+		t.Fatalf("condition %s", got)
+	}
+	if g.node(a2.Name).Annotations[v1.AnnotationDecommission] == "true" {
+		t.Fatal("zone a's replacement, which still runs the old value, was retired")
 	}
 }

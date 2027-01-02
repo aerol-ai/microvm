@@ -193,7 +193,7 @@ func (r *ClusterReconciler) ensureWorkers(ctx context.Context, c *v1.AerolCluste
 				if p.chart {
 					// The record first, so the loop guard holds even if
 					// this pass ends after the mark.
-					if err := r.writeWorkerRollRecord(ctx, c, workerRollRecord{want: wd.sc.want, at: r.now()}); err != nil {
+					if err := r.noteWorkerRetirement(ctx, c, wd.sc.want); err != nil {
 						return err
 					}
 				}
