@@ -693,7 +693,7 @@ func TestSubCAMemoryGoesWithTheCluster(t *testing.T) {
 	r.subCAMu.Lock()
 	r.subCAMemoryLocked(c).reissued = map[string]time.Time{"gone": r.now().Add(-subCAReissue), "recent": r.now().Add(-time.Minute)}
 	r.subCAMu.Unlock()
-	r.reissueNodeCerts(ctx, c, p.sub)
+	r.reissueNodeCerts(ctx, c, p.sub, nil)
 	r.subCAMu.Lock()
 	left := r.subCAMemoryLocked(c).reissued
 	r.subCAMu.Unlock()
@@ -810,7 +810,7 @@ func TestReissueFailures(t *testing.T) {
 	r := &ClusterReconciler{Client: newFakeClientWith(t, interceptor.Funcs{
 		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return listErr },
 	}), Recorder: record.NewFakeRecorder(10), Now: time.Now}
-	r.reissueNodeCerts(ctx, c, issued)
+	r.reissueNodeCerts(ctx, c, issued, nil)
 	// The same list refused: no date for the gauge, and the customer's
 	// side signs nothing, with no root to check against.
 	if _, ok := r.nodeSubCAEnds(ctx, c); ok {
@@ -827,7 +827,7 @@ func TestReissueFailures(t *testing.T) {
 		},
 	}, nodeCertSecret(t, "prod-server-0", p.sub, p.subKey), nodeCertObject("prod-server-0"))
 	r = &ClusterReconciler{Client: cl, Recorder: record.NewFakeRecorder(10), Now: time.Now}
-	r.reissueNodeCerts(ctx, c, issued)
+	r.reissueNodeCerts(ctx, c, issued, nil)
 	if len(subCAEvents(r)) != 0 || reissuedCount(r) != 0 {
 		t.Fatal("a refused status update counted as asked")
 	}
