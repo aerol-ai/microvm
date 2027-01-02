@@ -452,6 +452,64 @@ func TestK8sRootRenewCertManagerRoot(t *testing.T) {
 	}
 }
 
+// A root cert-manager made: renew approves the root's own
+// CertificateRequest (revision 4, from ClusterIssuer aerolvm-selfsigned,
+// on the root's key) only when it asks for the root's own name. One for
+// another name, on the same key, stops renew with the command that
+// approves it, and nothing is approved.
+func TestK8sRootRenewApprovesTheRootsRequest(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	_, oldB64 := cmRoot(t, key, 1, instNow.Add(-7*365*24*time.Hour), 10*365*24*time.Hour)
+	_, renewedB64 := cmRoot(t, key, 2, instNow.Add(-time.Minute), 10*365*24*time.Hour)
+	rootReq := func(cn string) string {
+		return cmRequestNamed(t, key, cn, func(m map[string]any) {
+			md := m["metadata"].(map[string]any)
+			md["name"] = "aerolvm-root-4"
+			md["annotations"] = map[string]any{"cert-manager.io/certificate-name": k8sRootCertificate, "cert-manager.io/certificate-revision": "4"}
+			md["ownerReferences"] = []any{map[string]any{"kind": "Certificate", "name": k8sRootCertificate}}
+			m["spec"].(map[string]any)["issuerRef"] = map[string]any{"name": "aerolvm-selfsigned", "kind": "ClusterIssuer"}
+		})
+	}
+	const approve = "-n cert-manager patch certificaterequest aerolvm-root-4 --subresource=status --type=merge -p "
+	for _, tc := range []struct {
+		name, cn, want string
+	}{
+		{name: "the root's own name", cn: "AerolVM k3s-lab root"},
+		{name: "another name", cn: "someone else's root", want: `asks for another name ("CN=someone else's root") than the CA's`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _, _, _ := rootRenewFake(t, 200*24*time.Hour)
+			f.set(unMarkerGet, `{"data":{"cas":"new","ca-namespace":"cert-manager","cell-name":"k3s-lab"}}`)
+			f.set("-n cert-manager get certificates.cert-manager.io aerolvm-root --ignore-not-found -o name", "certificate.cert-manager.io/aerolvm-root")
+			f.set("-n cert-manager get certificates.cert-manager.io aerolvm-root -o json", cmCertJSON("Never", "Ready=True"))
+			f.set(rootCrtGet, oldB64, oldB64, renewedB64)
+			f.set(dpCAGet, oldB64, renewedB64)
+			f.set(crListGet, rootReq(tc.cn))
+			f.set(cmDeployGet, `{"items":[]}`)
+			_, notes, err := rootRenew(t, f, false)
+			approvals := callsWith(f.record(), approve)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("%v\n%s", err, notes)
+				}
+				if len(approvals) != 1 || !strings.Contains(approvals[0], `"resourceVersion":"55"`) || !strings.Contains(notes, "approved CertificateRequest cert-manager/aerolvm-root-4") {
+					t.Fatalf("the root's request was not approved once:\n%s\nnotes:\n%s", strings.Join(approvals, "\n"), notes)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "cmctl approve -n cert-manager aerolvm-root-4") {
+				t.Fatalf("err %v, want %q and the command", err, tc.want)
+			}
+			if len(approvals) != 0 {
+				t.Fatalf("approved a request for another name:\n%s", strings.Join(approvals, "\n"))
+			}
+			if _, wrote := f.secrets[k8sChainSecret]; wrote {
+				t.Fatal("the chain Secret was written")
+			}
+		})
+	}
+}
+
 // Run again after it finished (or stopped after the root): a root signed
 // within the day is not signed again, a data-plane CA that carries it is
 // not issued again, and the chain Secret and the record are written as
