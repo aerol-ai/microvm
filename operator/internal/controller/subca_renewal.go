@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -191,6 +192,18 @@ type subCAMemory struct {
 	// (anchorEvent). The root's states hold alongside a renewal's, so they
 	// keep slots of their own.
 	anchorEvents map[string]string
+	// anchorAsked is, for each node Certificate asked to be signed again
+	// because it carries an older copy of the root, which copy it was
+	// asked for and when. One still old after that is behind, and is said,
+	// not asked again, until anchorReissueRetry.
+	anchorAsked map[string]anchorAsk
+}
+
+// anchorAsk is one node Certificate asked to move to the root copy target
+// (its SHA-256, hex) at at.
+type anchorAsk struct {
+	target string
+	at     time.Time
 }
 
 // subCAMemoryLocked is c's memory, made or started again as needed;
@@ -219,6 +232,12 @@ func (r *ClusterReconciler) reconcileSubCARenewal(ctx context.Context, c *v1.Aer
 	case controlOnly(c):
 		err = r.renewOwnSubCA(ctx, c, api)
 	case remoteOrchestrator(c) != nil && rolePins(c) != nil:
+		// The customer's root first (trust_anchor_customer.go): its own
+		// copies move whatever the cell does, and a renewal signed below
+		// takes the newest one to the cell.
+		if err := r.moveCustomerRoot(ctx, c); err != nil {
+			log.FromContext(ctx).Info("moving the copies of the customer's root failed; retrying", "err", err.Error())
+		}
 		err = r.signRemoteSubCA(ctx, c, api)
 	}
 	if err != nil {
@@ -250,6 +269,7 @@ func setSubCANotAfter(c *v1.AerolCluster, t time.Time) {
 func (r *ClusterReconciler) forgetSubCA(name types.NamespacedName) {
 	subCANotAfter.DeleteLabelValues(name.Namespace, name.Name)
 	cellAnchorNotAfter.DeleteLabelValues(name.Namespace, name.Name)
+	cellRootNotAfter.DeleteLabelValues(name.Namespace, name.Name)
 	r.subCAMu.Lock()
 	delete(r.subCAMem, name)
 	r.subCAMu.Unlock()
@@ -552,6 +572,11 @@ func (r *ClusterReconciler) reissueNodeCerts(ctx context.Context, c *v1.AerolClu
 		log.FromContext(ctx).Info("read the node certificates for the renewed sub-CA failed; retrying", "err", err.Error())
 		return
 	}
+	target := ""
+	if anchor != nil {
+		sum := sha256.Sum256(anchor.Raw)
+		target = hex.EncodeToString(sum[:])
+	}
 	r.subCAMu.Lock()
 	m := r.subCAMemoryLocked(c)
 	for name, at := range m.reissued {
@@ -559,14 +584,39 @@ func (r *ClusterReconciler) reissueNodeCerts(ctx context.Context, c *v1.AerolClu
 			delete(m.reissued, name)
 		}
 	}
+	for name, a := range m.anchorAsked {
+		if a.target != target || r.now().Sub(a.at) >= anchorReissueRetry {
+			delete(m.anchorAsked, name)
+		}
+	}
 	r.subCAMu.Unlock()
 	budget := -1 // counted once something needs asking
-	var asked []string
+	var asked, behind []string
 	for i := range list {
 		s := &list[i]
 		chain, err := subcawire.ParseChain(string(s.Data[corev1.TLSCertKey]))
-		if err != nil || (!carriesOlderCopy(chain[1:], sub) && !olderAnchorCopy(s, anchor)) {
+		if err != nil {
 			continue
+		}
+		forSub := sub != nil && carriesOlderCopy(chain[1:], sub)
+		forAnchor := olderAnchorCopy(s, anchor)
+		if !forSub && !forAnchor {
+			continue
+		}
+		name := NodeCert(s.Labels[LabelNode])
+		if !forSub {
+			// Asked once for this copy already: cert-manager copies ca.crt
+			// from its issuer's CA Secret, so one still old is that
+			// Secret's doing, and asking again changes nothing.
+			r.subCAMu.Lock()
+			a, was := m.anchorAsked[name]
+			r.subCAMu.Unlock()
+			if was {
+				if r.now().Sub(a.at) >= subCAReissue {
+					behind = append(behind, name)
+				}
+				continue
+			}
 		}
 		if budget < 0 {
 			issuing, err := r.issuingNow(ctx, c)
@@ -577,9 +627,8 @@ func (r *ClusterReconciler) reissueNodeCerts(ctx context.Context, c *v1.AerolClu
 			budget = nodeReissueAtOnce - issuing
 		}
 		if budget <= 0 {
-			break
+			continue // the rest wait for a later pass; those behind are still told
 		}
-		name := NodeCert(s.Labels[LabelNode])
 		ok, err := r.reissue(ctx, c, name)
 		if err != nil {
 			log.FromContext(ctx).Info("ask cert-manager to sign a node certificate again failed; retrying", "certificate", name, "err", err.Error())
@@ -588,14 +637,36 @@ func (r *ClusterReconciler) reissueNodeCerts(ctx context.Context, c *v1.AerolClu
 		if ok {
 			asked = append(asked, name)
 			budget--
+			if forAnchor {
+				r.subCAMu.Lock()
+				if m.anchorAsked == nil {
+					m.anchorAsked = map[string]anchorAsk{}
+				}
+				m.anchorAsked[name] = anchorAsk{target: target, at: r.now()}
+				r.subCAMu.Unlock()
+			}
 		}
 	}
 	if len(asked) > 0 {
+		what := fmt.Sprintf("the root was renewed on the same key (the newest copy runs to %s)", day(anchor.NotAfter))
+		if sub != nil {
+			what = fmt.Sprintf("the orchestrator sub-CA or the root was renewed (the sub-CA now to %s)", day(sub.NotAfter))
+		}
 		r.event(c, corev1.EventTypeNormal, "SubCANodeCertsReissued", fmt.Sprintf(
-			"the orchestrator sub-CA or the root was renewed (the sub-CA now to %s); asked cert-manager to sign these again on the same key, so none carries an old copy when it runs out: %s",
-			day(sub.NotAfter), strings.Join(asked, ", ")))
+			"%s; asked cert-manager to sign these again on the same key, so none carries an old copy when it runs out: %s", what, strings.Join(asked, ", ")))
+	}
+	if len(behind) > 0 {
+		slices.Sort(behind)
+		r.anchorEvent(c, "behind", "behind/"+target+"/"+strings.Join(behind, ","), corev1.EventTypeWarning, "RootReissueBehind", fmt.Sprintf(
+			"these node certificates still carry an older copy of the root than the one that runs to %s, an hour after cert-manager was asked to sign them again: %s. cert-manager copies ca.crt from its issuer's CA Secret, so that Secret is behind: issue its CA again under the renewed root (aerolvm k8s root renew does it for the install's own root). They are asked again once a day",
+			day(anchor.NotAfter), strings.Join(behind, ", ")))
 	}
 }
+
+// anchorReissueRetry is how long a node Certificate that is behind the root
+// (asked once, still old) waits before it is asked again: its issuer's CA
+// Secret may have been put right by then, and nothing else asks.
+const anchorReissueRetry = 24 * time.Hour
 
 // nodeCertSecrets is the cluster's node certificate Secrets, as cert-
 // manager writes them from the operator's Certificates (externalca.go).
@@ -676,7 +747,7 @@ func (r *ClusterReconciler) reissue(ctx context.Context, c *v1.AerolCluster, nam
 	}
 	kept = append(kept, map[string]any{
 		"type": "Issuing", "status": "True", "reason": "ManuallyTriggered",
-		"message":            "the orchestrator sub-CA was renewed: sign again on the same key",
+		"message":            "the orchestrator sub-CA or the root was renewed: sign again on the same key",
 		"lastTransitionTime": r.now().UTC().Format(time.RFC3339),
 		"observedGeneration": cert.GetGeneration(),
 	})
@@ -777,6 +848,12 @@ func (r *ClusterReconciler) signRemoteSubCA(ctx context.Context, c *v1.AerolClus
 	if err != nil || rec == nil {
 		return err
 	}
+	// Whether the cell took the root handed in last (trust_anchor_customer.go).
+	// It is the cell's word too, but it only decides whether that root is
+	// handed in again: no trust moves on it.
+	if err := r.settleAppendedRoot(ctx, c, rec); err != nil {
+		return err
+	}
 	// Everything below is the cell's word. Each certificate is checked
 	// against the root this cluster's own nodes trust before it counts,
 	// the gauge included.
@@ -826,6 +903,9 @@ func (r *ClusterReconciler) signRemoteSubCA(ctx context.Context, c *v1.AerolClus
 	if !pinned(rolePins(c).Orchestrator, subcawire.KeyHash(csr.RawSubjectPublicKeyInfo)) {
 		r.subCAEvent(c, "refused-pin/"+rec.ID, corev1.EventTypeWarning, "SubCARenewalRefused", fmt.Sprintf(
 			"renewal %s asks to renew a CA whose key (%s) is not on security.externalCA.rolePins.orchestrator, so it is not signed", short(rec.ID), subcawire.KeyHash(csr.RawSubjectPublicKeyInfo)))
+		return nil
+	}
+	if r.holdRenewal(ctx, c, rec, current) {
 		return nil
 	}
 	check := func(issued []*x509.Certificate) error {
@@ -1136,8 +1216,24 @@ func subCASecretData(rec *subcawire.Renewal) map[string][]byte {
 	return map[string][]byte{subCAKeyID: []byte(rec.ID), subCAKeyCSR: []byte(rec.CSR), subCAKeyCurrent: []byte(rec.Current)}
 }
 
-// postSubCA hands the checked certificate to the cell.
+// postSubCA hands the checked certificate to the cell, with the customer's
+// newest root after it when the cell's copy is older (#2797).
+//
+// It reads the renewal again first (design 8.5): one signed or replaced
+// since the pass read it (another replica, a person) is not posted to,
+// so the post never meets a conflict it could have seen.
 func (r *ClusterReconciler) postSubCA(ctx context.Context, c *v1.AerolCluster, api AerolAPI, rec *subcawire.Renewal, cert, from string) error {
+	latest, err := r.readSubCARenewal(ctx, c, api, 0)
+	if err != nil {
+		return err
+	}
+	if latest == nil || latest.ID != rec.ID || latest.State() != subcawire.StatePending {
+		return nil // the next pass follows the record as it is now
+	}
+	root := r.rootToAppend(ctx, c, rec)
+	if root != nil {
+		cert = withRoot(cert, root)
+	}
 	out, err := api.SignSubCARenewal(ctx, subcawire.CertificateBody{ID: rec.ID, Certificate: cert})
 	if err != nil {
 		if aerolapi.IsCode(err, subcawire.ErrCodeRefused) {
@@ -1148,6 +1244,11 @@ func (r *ClusterReconciler) postSubCA(ctx context.Context, c *v1.AerolCluster, a
 		return quietOldCell(err)
 	}
 	r.rememberSubCA(c, &out)
+	if root != nil {
+		if err := r.noteAppendedRoot(ctx, c, rec.ID, root); err != nil {
+			log.FromContext(ctx).Info("recording the root handed in failed; it may be handed in once more", "err", err.Error())
+		}
+	}
 	r.subCAEvent(c, "signed/"+rec.ID, corev1.EventTypeNormal, "SubCARenewalSigned", fmt.Sprintf(
 		"handed the cell the renewed orchestrator sub-CA (renewal %s) from %s; the cell installs it", short(rec.ID), from))
 	return nil

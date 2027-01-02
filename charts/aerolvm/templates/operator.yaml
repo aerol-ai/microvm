@@ -473,18 +473,22 @@ rules:
   - apiGroups: [cert-manager.io]
     resources: [certificates]
     verbs: [get, list, watch, create, delete]
+  # Asking cert-manager to sign a node certificate again (the Issuing
+  # condition, as cmctl renew sets it), on the same key: once the
+  # orchestrator sub-CA is renewed (ER20, a control-only cell), and once
+  # the customer's root is renewed on its own key (#2797, any cell with
+  # an external CA), so no node keeps a copy that runs out. It sets a
+  # condition on Certificates this operator made; it signs nothing.
+  - apiGroups: [cert-manager.io]
+    resources: [certificates/status]
+    verbs: [update]
   {{- if and $release (($.Values.cluster.orchestrator.controlOnly | default dict).enabled) }}
   # The orchestrator sub-CA's renewal (ER20): a control-only cell reads
-  # its node Issuer for the CA Secret it signs with, and once that CA is
-  # renewed asks cert-manager to sign its servers' certificates again
-  # (the Issuing condition, as cmctl renew sets it). Only there: no other
+  # its node Issuer for the CA Secret it signs with. Only there: no other
   # shape renews a CA of its own.
   - apiGroups: [cert-manager.io]
     resources: [issuers]
     verbs: [get]
-  - apiGroups: [cert-manager.io]
-    resources: [certificates/status]
-    verbs: [update]
   {{- end }}
   {{- end }}
   {{- if and $release ((($.Values.cluster.orchestrator.remote | default dict).subCAIssuerRef | default dict).name) }}
