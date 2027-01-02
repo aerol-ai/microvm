@@ -445,16 +445,16 @@ func rootRenewFake(t *testing.T, notAfterIn time.Duration) (*instFake, *ecdsa.Pr
 	// The data-plane CA carries the old root until cert-manager issues it
 	// again; then the root renew just wrote (#2797).
 	f.set(dpCAGet, base64.StdEncoding.EncodeToString(certPEM), "!ROOT-CA-B64")
-	f.set(dpIssuingGet, "False")
+	f.set(dpIssuingGet, cmCertJSON("Never", "Ready=True", "Issuing=False"))
 	f.set("replace -f -", "")
 	return f, key, old, keyPEM
 }
 
 // dpCAGet and dpIssuingGet are renew's reads of the data-plane CA's
-// Secret (ca.crt) and of its Certificate's Issuing condition.
+// Secret (ca.crt) and of its Certificate.
 const (
 	dpCAGet      = `-n cert-manager get secret aerolvm-data-plane-ca -o jsonpath={.data.ca\.crt}`
-	dpIssuingGet = `-n cert-manager get certificates.cert-manager.io aerolvm-data-plane-ca -o jsonpath={.status.conditions[?(@.type=="Issuing")].status}`
+	dpIssuingGet = `-n cert-manager get certificates.cert-manager.io aerolvm-data-plane-ca -o json`
 )
 
 // rootLabelGet is renew's read of the root Secret's managed-by label.

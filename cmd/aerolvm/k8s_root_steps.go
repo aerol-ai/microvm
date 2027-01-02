@@ -41,8 +41,9 @@ var k8sRenewWait = 10 * time.Minute
 // (rotationPolicy Never: the same key) and waits for the renewed copy in
 // the root's Secret. It must be a renewal of the old one
 // (subcawire.CheckAnchorCopy): the same key, name and key id, no wider,
-// ending later. A root on another key would be another cell; cert-manager
-// never makes one here, and renew stops if it did.
+// ending later. A root on another key would be another cell: k8sReissue
+// refuses a Certificate that does not keep its key, and renew stops if
+// one came anyway.
 func k8sRootByCertManager(ctx context.Context, env k8sEnv, caNS string, old *x509.Certificate, now time.Time, say func(string, ...any)) (*x509.Certificate, error) {
 	if err := k8sReissue(ctx, env, caNS, k8sRootCertificate, "aerolvm root renew: the root's certificate, on the same key"); err != nil {
 		return nil, err
@@ -114,19 +115,61 @@ func k8sDataPlaneCAUnder(ctx context.Context, env k8sEnv, caNS string, root *x50
 // k8sReissue asks cert-manager to issue Certificate ns/name again, as
 // cmctl renew does: the Issuing condition, True, ManuallyTriggered. One
 // already issuing is left to finish.
+//
+// It refuses a Certificate that does not keep its key (rotationPolicy
+// Never): issued again, it would get a new one, and a root or CA on a new
+// key is another cell to everything pinned to the old one.
+//
+// The conditions are a list keyed by type, and cert-manager keeps an
+// Issuing False after an issuance that failed: an appended Issuing would
+// be a second entry of that type, which the API server refuses. So the
+// whole list is written, without the old Issuing, as the operator does
+// (operator/internal/controller/subca_renewal.go, reissue). The read's
+// resourceVersion goes with it, so a status cert-manager wrote in between
+// is not lost: the write fails instead, and renew is run again.
 func k8sReissue(ctx context.Context, env k8sEnv, ns, name, why string) error {
-	st, err := env.kubectl(ctx, "-n", ns, "get", "certificates.cert-manager.io", name, "-o", `jsonpath={.status.conditions[?(@.type=="Issuing")].status}`)
+	raw, err := env.kubectl(ctx, "-n", ns, "get", "certificates.cert-manager.io", name, "-o", "json")
 	if err != nil {
 		return fmt.Errorf("reading Certificate %s/%s: %v", ns, name, err)
 	}
-	if strings.TrimSpace(string(st)) == "True" {
-		return nil
+	var cert struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+		Spec struct {
+			PrivateKey struct {
+				RotationPolicy string `json:"rotationPolicy"`
+			} `json:"privateKey"`
+		} `json:"spec"`
+		Status struct {
+			Conditions []map[string]any `json:"conditions"`
+		} `json:"status"`
 	}
-	cond, _ := json.Marshal([]map[string]any{{"op": "add", "path": "/status/conditions/-", "value": map[string]string{
+	if err := json.Unmarshal(raw, &cert); err != nil {
+		return fmt.Errorf("reading Certificate %s/%s: %v", ns, name, err)
+	}
+	if p := cert.Spec.PrivateKey.RotationPolicy; p != "Never" {
+		return fmt.Errorf("the Certificate %s/%s does not keep its key (spec.privateKey.rotationPolicy is %q, not Never): issued again, it would get a new key, and a CA on a new key is another cell to everything pinned to the old one. Set rotationPolicy Never on it", ns, name, p)
+	}
+	conds := make([]map[string]any, 0, len(cert.Status.Conditions)+1)
+	for _, c := range cert.Status.Conditions {
+		if c["type"] != "Issuing" {
+			conds = append(conds, c)
+			continue
+		}
+		if c["status"] == "True" {
+			return nil
+		}
+	}
+	conds = append(conds, map[string]any{
 		"type": "Issuing", "status": "True", "reason": "ManuallyTriggered", "message": why,
 		"lastTransitionTime": time.Now().UTC().Format(time.RFC3339),
-	}}})
-	if _, err := env.kubectl(ctx, "-n", ns, "patch", "certificates.cert-manager.io", name, "--subresource=status", "--type=json", "-p", string(cond)); err != nil {
+	})
+	patch, _ := json.Marshal(map[string]any{
+		"metadata": map[string]any{"resourceVersion": cert.Metadata.ResourceVersion},
+		"status":   map[string]any{"conditions": conds},
+	})
+	if _, err := env.kubectl(ctx, "-n", ns, "patch", "certificates.cert-manager.io", name, "--subresource=status", "--type=merge", "-p", string(patch)); err != nil {
 		return fmt.Errorf("asking cert-manager to issue Certificate %s/%s again: %v", ns, name, err)
 	}
 	return nil
