@@ -179,6 +179,10 @@ func TestDurationFieldsTakeGoDurationsOnly(t *testing.T) {
 		{"spec", "workerPools", "[]", "maxMachineAge"},
 		{"spec", "workerPools", "[]", "decommission", "drainWindow"},
 		{"spec", "workerPools", "[]", "decommission", "deadline"},
+		// The gateway roll's two (#2803): the same pattern, length and
+		// CEL rule as the pools'.
+		{"spec", "chartSettingsRoll", "gatewayReplaceEvery"},
+		{"spec", "chartSettingsRoll", "gatewaySettle"},
 	}
 	for _, file := range []string{"../config/crd/aerolvm.io_aerolclusters.yaml", "../../charts/aerolvm/crds/aerolvm.io_aerolclusters.yaml"} {
 		raw, err := os.ReadFile(file)
