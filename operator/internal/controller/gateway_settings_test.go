@@ -264,6 +264,11 @@ func TestGatewayReplaceMakesTheNewOneFirst(t *testing.T) {
 	if len(old) != 1 {
 		t.Fatalf("marked %v", old)
 	}
+	markedAt := g.r.now()
+	// The replacement takes ten minutes to serve: the cap must count from
+	// then, not from the mark.
+	moved := markedAt.Add(10 * time.Minute)
+	g.r.Now = func() time.Time { return moved }
 	for range 2 {
 		if err := g.r.ensureGateways(ctx, g.c, g.gatewayNodes(t)); err != nil {
 			t.Fatal(err)
@@ -313,9 +318,10 @@ func TestGatewayReplaceMakesTheNewOneFirst(t *testing.T) {
 	if got := g.marked(t, v1.AnnotationDecommission); !slices.Equal(got, old) {
 		t.Fatalf("leaving %v, want the replaced %v", got, old)
 	}
-	// The cap counts from when the replacement served, not from the mark.
-	if rec, err := g.r.gatewayRollRecord(ctx, g.c); err != nil || !rec.at.Equal(servedAt) || !rec.serving.Equal(servedAt) {
-		t.Fatalf("record %+v %v, want at and serving %s", rec, err, servedAt)
+	// The cap counts from when the replacement served, not from the mark;
+	// the loop guard counts from the mark.
+	if rec, err := g.r.gatewayRollRecord(ctx, g.c); err != nil || !rec.at.Equal(servedAt) || !rec.serving.Equal(servedAt) || !rec.marked.Equal(markedAt) || servedAt.Equal(markedAt) {
+		t.Fatalf("record %+v %v, want at and serving %s, marked %s", rec, err, servedAt, markedAt)
 	}
 	if err := g.r.ensureGateways(ctx, g.c, g.gatewayNodes(t)); err != nil {
 		t.Fatal(err)
@@ -727,5 +733,154 @@ func TestGatewaySettle(t *testing.T) {
 	c.Spec.ChartSettingsRoll.GatewaySettle = &metav1.Duration{Duration: 2 * time.Minute}
 	if got := gatewaySettle(c); got != 2*time.Minute {
 		t.Fatalf("2m: %s", got)
+	}
+}
+
+// The whole flow, in order, with a replacement that still runs the old
+// value (a webhook writes it back): mark, make, serve, settle, finish;
+// the cap then counts from when the replacement served; and once the cap
+// allows, the replacement, made after the mark, still differs, so the
+// roll is Stuck, with one Warning, and replaces nothing more (review of
+// #2824: the guard counted from the replacement's Serving, after its
+// birth, and never fired).
+func TestGatewayReplaceFullFlowEndsStuck(t *testing.T) {
+	ctx := context.Background()
+	c := testCluster()
+	c.Spec.ChartSettingsRoll.Gateways = v1.ChartSettingsRoll
+	made := gatewayTemplates(t)
+	g := settingsGatewayRig(t, c, made, gatewayTemplates(t, func(tpl *corev1.PodTemplateSpec) { setAgentEnv(tpl, "SB_TOKEN_MAX_TTL", "2h") }))
+	g.events()
+	markedAt := g.r.now()
+	clock := markedAt
+	g.r.Now = func() time.Time { return clock }
+	g.syncGateways(t) // mark
+	old := g.marked(t, AnnotationReplace)
+	if len(old) != 1 {
+		t.Fatalf("marked %v", old)
+	}
+	// Make: ensureGateways makes the replacement; its pod, as a webhook
+	// leaves it, still runs the old value.
+	clock = markedAt.Add(time.Minute)
+	if err := g.r.ensureGateways(ctx, g.c, g.gatewayNodes(t)); err != nil {
+		t.Fatal(err)
+	}
+	var fresh v1.AerolNode
+	for _, n := range g.gatewayNodes(t) {
+		if !slices.Contains(chartGateways, n.Name) {
+			fresh = n
+		}
+	}
+	if fresh.Name == "" {
+		t.Fatal("no replacement made")
+	}
+	// The fake client keeps no birth time: the API server's would be now.
+	if err := g.cl.Delete(ctx, &fresh); err != nil {
+		t.Fatal(err)
+	}
+	reborn := gatewayNode(fresh.Name, v1.StateServing, clock)
+	if err := g.cl.Create(ctx, reborn); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.nodeBorn(t, fresh.Name); !got.Equal(clock) {
+		t.Skipf("the fake client does not keep a birth time (%s): the guard needs one", got)
+	}
+	reborn.Status.State = v1.StateServing
+	if err := g.cl.Status().Update(ctx, reborn); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.cl.Create(ctx, gatewayPod(t, c, made, fresh.Name, "gw-new")); err != nil {
+		t.Fatal(err)
+	}
+	// Serve, then settle (60 s), then finish.
+	clock = markedAt.Add(10 * time.Minute)
+	servedAt := clock
+	g.syncGateways(t)
+	clock = servedAt.Add(61 * time.Second)
+	g.syncGateways(t)
+	if got := g.marked(t, v1.AnnotationDecommission); !slices.Equal(got, old) {
+		t.Fatalf("leaving %v, want %v", got, old)
+	}
+	// retireGateway removes the old one.
+	var gone v1.AerolNode
+	if err := g.cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: old[0]}, &gone); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.cl.Delete(ctx, &gone); err != nil {
+		t.Fatal(err)
+	}
+	// 72 h after the mark, but not after the replacement served: the cap
+	// still waits.
+	clock = markedAt.Add(72*time.Hour + 5*time.Minute)
+	g.syncGateways(t)
+	if st, msg := g.gatewayCond(t); st != "False/Waiting" || !strings.Contains(msg, "at most one replace") {
+		t.Fatalf("cap from the mark, not the serving: %s %q", st, msg)
+	}
+	// Past the cap: the replacement still differs, so Stuck.
+	clock = servedAt.Add(73 * time.Hour)
+	g.events()
+	for range 3 {
+		g.syncGateways(t)
+	}
+	if st, msg := g.gatewayCond(t); st != "False/Stuck" || !strings.Contains(msg, fresh.Name) {
+		t.Fatalf("condition %s %q", st, msg)
+	}
+	if got := g.marked(t, AnnotationReplace); len(got) != 0 {
+		t.Fatalf("a Stuck roll marked %v", got)
+	}
+	if ev := g.events(); len(ev) != 1 || !strings.Contains(ev[0], "GatewaySettingsStuck") {
+		t.Fatalf("events %q", ev)
+	}
+}
+
+func (g *cellRig) nodeBorn(t *testing.T, name string) time.Time {
+	t.Helper()
+	var n v1.AerolNode
+	if err := g.cl.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: name}, &n); err != nil {
+		t.Fatal(err)
+	}
+	return n.CreationTimestamp.Time
+}
+
+// An existing record read at a version another pass has moved past: the
+// write over it conflicts, and no gateway is marked (review of #2824,
+// P3-1: the old unconditional write would mark a second gateway here).
+func TestGatewayReplaceStaleRecordMarksNothing(t *testing.T) {
+	ctx := context.Background()
+	c := testCluster()
+	c.Spec.ChartSettingsRoll.Gateways = v1.ChartSettingsRoll
+	g := settingsGatewayRig(t, c, gatewayTemplates(t), gatewayTemplates(t, func(tpl *corev1.PodTemplateSpec) { setAgentEnv(tpl, "SB_TOKEN_MAX_TTL", "2h") }))
+	if err := g.r.writeGatewayRollRecord(ctx, g.c, gatewayRollRecord{node: "prod-gateway-x", at: gatewayBorn, marked: gatewayBorn, want: "chart=sha256:other"}); err != nil {
+		t.Fatal(err)
+	}
+	// Another pass writes the record after this one read it: this pass
+	// holds a version from before.
+	var stale string
+	g.r.Client = interceptor.NewClient(g.cl.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := cl.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if cm, ok := obj.(*corev1.ConfigMap); ok && key.Name == GatewayRollConfigMap("prod") {
+				stale = cm.ResourceVersion
+				cm.Data[gatewayRollAt] = gatewayBorn.Format(time.RFC3339)
+				// The other pass's write lands now.
+				other := cm.DeepCopy()
+				other.Data[gatewayRollWant] = "chart=sha256:another"
+				if err := cl.Update(ctx, other); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	var list v1.AerolNodeList
+	if err := g.cl.List(ctx, &list); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.r.syncGatewaySettings(ctx, g.c, list.Items, true); !apierrors.IsConflict(err) {
+		t.Fatalf("err %v, want a conflict over version %s", err, stale)
+	}
+	if got := g.marked(t, AnnotationReplace); len(got) != 0 {
+		t.Fatalf("marked %v over a stale record", got)
 	}
 }

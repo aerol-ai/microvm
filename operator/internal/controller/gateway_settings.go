@@ -57,6 +57,7 @@ const (
 	gatewayRollAt      = "at"
 	gatewayRollWant    = "want"
 	gatewayRollServing = "serving"
+	gatewayRollMarked  = "marked"
 
 	// DefaultGatewaySettle is how long a replacement serves before the
 	// gateway it replaces goes, when the spec sets none: a cloud load
@@ -127,7 +128,11 @@ type gatewayRollRecord struct {
 	node, want string
 	at         time.Time
 	serving    time.Time
-	rv         string
+	// marked is when the replaced gateway was marked: its replacement is
+	// made after it, so the loop guard counts from it (at moves to the
+	// replacement's first Serving, which is after the replacement's birth).
+	marked time.Time
+	rv     string
 }
 
 // gatewayRollRecord reads the record past the cache: a pass whose cache is
@@ -143,13 +148,17 @@ func (r *ClusterReconciler) gatewayRollRecord(ctx context.Context, c *v1.AerolCl
 	}
 	at, _ := time.Parse(time.RFC3339, cm.Data[gatewayRollAt])
 	serving, _ := time.Parse(time.RFC3339, cm.Data[gatewayRollServing])
-	return gatewayRollRecord{node: cm.Data[gatewayRollNode], want: cm.Data[gatewayRollWant], at: at, serving: serving, rv: cm.ResourceVersion}, nil
+	marked, _ := time.Parse(time.RFC3339, cm.Data[gatewayRollMarked])
+	return gatewayRollRecord{node: cm.Data[gatewayRollNode], want: cm.Data[gatewayRollWant], at: at, serving: serving, marked: marked, rv: cm.ResourceVersion}, nil
 }
 
 func gatewayRollData(rec gatewayRollRecord) map[string]string {
 	m := map[string]string{gatewayRollNode: rec.node, gatewayRollAt: rec.at.UTC().Format(time.RFC3339), gatewayRollWant: rec.want}
 	if !rec.serving.IsZero() {
 		m[gatewayRollServing] = rec.serving.UTC().Format(time.RFC3339)
+	}
+	if !rec.marked.IsZero() {
+		m[gatewayRollMarked] = rec.marked.UTC().Format(time.RFC3339)
 	}
 	return m
 }
@@ -339,7 +348,7 @@ func (r *ClusterReconciler) finishGatewayReplace(ctx context.Context, c *v1.Aero
 		return err
 	}
 	if rec.node != old.Name {
-		rec = gatewayRollRecord{node: old.Name, at: at, want: sc.want}
+		rec = gatewayRollRecord{node: old.Name, at: at, marked: at, want: sc.want}
 		if err := r.writeGatewayRollRecord(ctx, c, rec); err != nil {
 			return err
 		}
@@ -398,12 +407,17 @@ func (r *ClusterReconciler) startGatewayReplace(ctx context.Context, c *v1.Aerol
 	if err != nil {
 		return err
 	}
-	// The loop guard: a gateway made after the last replace for these
-	// settings that still differs (a webhook writes the old value back)
-	// is not replaced again for them.
+	// The loop guard: a gateway made after the last replace's mark for
+	// these settings that still differs (a webhook writes the old value
+	// back) is not replaced again for them. From the mark, not from at:
+	// at is the replacement's first Serving, after it was made.
+	since := rec.marked
+	if since.IsZero() {
+		since = rec.at
+	}
 	if rec.want != "" && rec.want == sc.want {
 		for _, d := range drifted {
-			if d.node.CreationTimestamp.After(rec.at) && len(d.drift.structural) == 0 {
+			if d.node.CreationTimestamp.After(since) && len(d.drift.structural) == 0 {
 				why := fmt.Sprintf("%s was made after the last replace for these settings and still runs other values than the chart's: the operator does not replace a gateway again for them. Check what changes its pod (a mutating webhook, the pod template)", d.node.Name)
 				if cond := meta.FindStatusCondition(c.Status.Conditions, CondGatewayPodsCurrent); cond == nil || cond.Reason != "Stuck" {
 					r.event(c, corev1.EventTypeWarning, "GatewaySettingsStuck", why)
@@ -470,7 +484,7 @@ func (r *ClusterReconciler) startGatewayReplace(ctx context.Context, c *v1.Aerol
 	// The record first, over the one this pass read: a pass whose lists
 	// are behind, racing one that just marked, gets a conflict here and
 	// marks nothing. A mark lost after this waits the cap, never doubles.
-	if _, err := r.putGatewayRollRecord(ctx, c, gatewayRollRecord{node: n.Name, at: now, want: sc.want}, rec.rv); err != nil {
+	if _, err := r.putGatewayRollRecord(ctx, c, gatewayRollRecord{node: n.Name, at: now, marked: now, want: sc.want}, rec.rv); err != nil {
 		return err
 	}
 	patch := client.MergeFrom(n.DeepCopy())
