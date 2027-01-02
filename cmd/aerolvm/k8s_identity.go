@@ -29,12 +29,14 @@ const k8sNoSignIn = "nobody can sign in to this cell: it has no identity provide
 
 // k8sIdentityRemake is the step after a running cell is given an identity
 // file: a gateway reads the Helm file only if its pod was made with it
-// (the chart's SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP), and the operator
-// does not make running pods again for a settings change (#2803). The
+// (the chart's SB_CLUSTER_GATEWAY_IDENTITY_CONFIGMAP). The operator
+// compares each gateway with the chart (#2803), names those that differ in
+// GatewayPodsCurrent, and replaces them only with
+// cluster.chartSettingsRoll.gateways: roll; the default only reports. The
 // first gateway made again signs the file; the other gateways and the
 // workers then take that version as they are, so they need nothing
 // (service TestHelmFileAddedAfterAnInstallWithNone).
-const k8sIdentityRemake = "delete the gateway pods one at a time, each after the last one's replacement says Serving in kubectl get aerolnodes: a gateway reads the identity file only when its pod is made"
+const k8sIdentityRemake = "delete the gateway pods one at a time, each after the last one's replacement says Serving in kubectl get aerolnodes, or set cluster.chartSettingsRoll.gateways: roll and the operator replaces them: a gateway reads the identity file only when its pod is made, and the AerolCluster's GatewayPodsCurrent condition names those made before it"
 
 // k8sNoIdentityWarning is what the install says about a cell it installs
 // with no identity file.
