@@ -122,6 +122,8 @@ On Kubernetes 1.30 and later, a value already stored does not block a change to 
 - a number too big for its field (over 2147483647), such as a pool's `maxWorkers`;
 - a quantity such as `1e1.5`, in `storage.size`, `logStorage.size`, or the cpu, memory and ephemeral-storage of the servers' and gateways' `resources`.
 
+An operator from this release holds only the cell with such a value, whatever the field: the AerolCluster's `SpecReadable` condition is `False` and names the field, the `AerolVMObjectUnreadable` alert fires, and the other cells go on. The same holds for an AerolNode the operator cannot read. Fix the value as above.
+
 Now the operator reads a bad `restoreFrom.volume` and refuses only that cell: its AerolCluster says `Refused`, with the reason. The CRD refuses the other two. A value already stored stays until you change it: find and fix it as above.
 
 **Pod mode:** a sandbox pod keeps the name it was made with. So after the upgrade to pod names of the form `<sandbox-id>-0`, pods made before keep their old names until the sandbox is deleted, and on EKS they share one network policy group. Finish the upgrade on every worker, then make those sandboxes again. See [Pod mode upgrades](/kubernetes/pod-mode/#upgrades).

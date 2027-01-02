@@ -152,6 +152,11 @@ type AerolNode struct {
 
 	Spec   AerolNodeSpec   `json:"spec,omitempty"`
 	Status AerolNodeStatus `json:"status,omitempty"`
+
+	// A stub's decode error and the field it names (UnmarshalJSON,
+	// tolerant_decode.go). Never on the wire.
+	decodeErr   string `json:"-"`
+	decodeField string `json:"-"`
 }
 
 // AerolNodeList is a list of AerolNodes.

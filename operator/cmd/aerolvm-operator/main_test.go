@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -285,8 +286,14 @@ func TestManagerOptions(t *testing.T) {
 	scheme := newScheme()
 	o, _ := parse([]string{"--namespace", "aerolvm-system", "--worker-namespace", "aerolvm-workers"})
 	one := managerOptions(o, scheme, nil)
-	if len(one.Cache.DefaultNamespaces) != 2 || one.Cache.ByObject != nil || one.NewClient != nil || one.LeaderElectionConfig != nil {
+	if len(one.Cache.DefaultNamespaces) != 2 || one.Cache.ByObject != nil || one.NewClient == nil || one.LeaderElectionConfig != nil {
 		t.Fatalf("one install: namespaces %v, by object %v, own client %v", one.Cache.DefaultNamespaces, one.Cache.ByObject, one.NewClient != nil)
+	}
+	// Its own client is the read seam (#2833): a Get of an object that
+	// does not decode gives the error, not a stub.
+	cl, err := one.NewClient(&rest.Config{Host: "https://api.example"}, client.Options{Scheme: scheme, Mapper: meta.NewDefaultRESTMapper(nil)})
+	if err != nil || fmt.Sprintf("%T", cl) != "controller.tolerantClient" {
+		t.Fatalf("one install's client %T, %v", cl, err)
 	}
 	o, _ = parse([]string{"--namespace", "aerolvm-trials", "--watch-all-namespaces"})
 	// The leader election's own config, with no client limit (limitAPI).

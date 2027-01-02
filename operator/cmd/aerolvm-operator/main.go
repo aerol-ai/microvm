@@ -245,6 +245,15 @@ func managerOptions(o options, scheme *runtime.Scheme, leader *rest.Config) ctrl
 		// here); cached like everything else, so a worker pass reads the
 		// informer, not the API server.
 		Client: client.Options{Cache: &client.CacheOptions{Unstructured: true}},
+		// The read seam (#2833): a Get of an AerolCluster or AerolNode whose
+		// stored value does not decode gives its error, not a stub.
+		NewClient: func(cfg *rest.Config, co client.Options) (client.Client, error) {
+			c, err := client.New(cfg, co)
+			if err != nil {
+				return nil, err
+			}
+			return controller.TolerantClient(c), nil
+		},
 	}
 	if !o.watchAll {
 		return opts
@@ -277,7 +286,7 @@ func managerOptions(o options, scheme *runtime.Scheme, leader *rest.Config) ctrl
 		if err != nil {
 			return nil, err
 		}
-		return controller.SecretsByNamespace(cached, api, controller.NewNamespaceSecrets(cs, controller.SharedSecretSelector())), nil
+		return controller.SecretsByNamespace(controller.TolerantClient(cached), api, controller.NewNamespaceSecrets(cs, controller.SharedSecretSelector())), nil
 	}
 	return opts
 }
@@ -321,6 +330,9 @@ func imagePins(o options) *controller.ImagePins {
 // wire adds the controllers, the delete guard and the health checks to mgr.
 // Apart from run so a test can wire a manager that never starts.
 func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
+	// Reads past the cache, with the same read seam as the manager's
+	// client (#2833).
+	apiReader := controller.TolerantReader(mgr.GetAPIReader())
 	// The node controller finds the pods on a Kubernetes Node that changed.
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.Pod{}, "spec.nodeName", func(o client.Object) []string {
 		return []string{o.(*corev1.Pod).Spec.NodeName}
@@ -342,14 +354,14 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 	}
 	if err := (&controller.ClusterReconciler{Client: mgr.GetClient(), Scheme: scheme, Recorder: rec, WorkerNamespace: o.workerNamespace,
 		SandboxNamespace: o.sandboxNamespace, GatewayPolicies: o.gatewayPolicies,
-		Templates: o.templates, Reader: mgr.GetAPIReader(), Forward: forward, Pins: pins,
+		Templates: o.templates, Reader: apiReader, Forward: forward, Pins: pins,
 		TrialsOnly: o.watchAll, MaxConcurrentReconciles: o.clusterConcurrency, Resync: o.clusterResync}).SetupWithManager(mgr); err != nil {
 		return err
 	}
 	if err := (&controller.NodeReconciler{
 		Client: mgr.GetClient(), Scheme: scheme, Recorder: rec,
 		Namespace: cellNS, TrialsOnly: o.watchAll, WorkerNamespace: o.workerNamespace, SandboxNamespace: o.sandboxNamespace, Templates: o.templates,
-		Reader: mgr.GetAPIReader(), MaxConcurrentReconciles: o.nodeConcurrency, GatewayPolicies: o.gatewayPolicies,
+		Reader: apiReader, MaxConcurrentReconciles: o.nodeConcurrency, GatewayPolicies: o.gatewayPolicies,
 		JoinURL: o.joinURL, JoinCA: func() ([]byte, error) { return os.ReadFile(o.joinCAFile) },
 		Pins: pins,
 	}).SetupWithManager(mgr); err != nil {
@@ -367,20 +379,20 @@ func wire(mgr ctrl.Manager, o options, scheme *runtime.Scheme) error {
 	// would get a 404, which the guard's failurePolicy Ignore lets through.
 	if !o.watchAll {
 		mgr.GetWebhookServer().Register(guard.Path, &webhook.Admission{Handler: &guard.PodGuard{
-			Client: mgr.GetAPIReader(), OperatorUser: user, Namespace: o.namespace,
+			Client: apiReader, OperatorUser: user, Namespace: o.namespace,
 		}})
 	}
 	var _ admission.Handler = (*guard.PodGuard)(nil)
 	mgr.GetWebhookServer().Register(guard.ClusterNamesPath, &webhook.Admission{Handler: &guard.ClusterNames{WorkerNamespace: o.workerNamespace}})
 	// Node identity (§15.2): every replica answers a joining pod.
 	mgr.GetWebhookServer().Register(controller.JoinIssuePath, &controller.JoinIssuer{
-		Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Reviewer: controller.ClientTokenReviewer{Client: mgr.GetClient()},
+		Client: mgr.GetClient(), Reader: apiReader, Reviewer: controller.ClientTokenReviewer{Client: mgr.GetClient()},
 		API: controller.DefaultAPIFactory, Namespace: cellNS, WorkerNamespace: o.workerNamespace,
 		SandboxNamespace: o.sandboxNamespace, TrialsOnly: o.watchAll,
 	})
 	// Whether the shared CRDs are older than this operator (Phase 5 item 2,
 	// ER20): the chart alert AerolVMCRDsBehind reads it.
-	if err := mgr.Add(&controller.CRDReleaseCheck{Reader: mgr.GetAPIReader(), Release: version.Version}); err != nil {
+	if err := mgr.Add(&controller.CRDReleaseCheck{Reader: apiReader, Release: version.Version}); err != nil {
 		return err
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {

@@ -268,6 +268,18 @@ type StampInput struct {
 // Stamp makes node's pod from its role's template.
 func Stamp(t corev1.PodTemplateSpec, in StampInput) (*corev1.Pod, error) {
 	c, n := in.Cluster, in.Node
+	// A stub (#2833) has no spec: a pod made from it would lack every
+	// setting the cell asks for.
+	if c != nil {
+		if err := c.Undecodable(); err != nil {
+			return nil, err
+		}
+	}
+	if n != nil {
+		if err := n.Undecodable(); err != nil {
+			return nil, err
+		}
+	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        n.Name,

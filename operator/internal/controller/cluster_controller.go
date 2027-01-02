@@ -179,6 +179,10 @@ type ClusterReconciler struct {
 	nextLoginMu      sync.Mutex
 	nextLoginRefused map[types.NamespacedName]string
 
+	// unreadableCells are the cells held because their stored value does
+	// not decode (holdUnreadable).
+	unreadableCells unreadableSet
+
 	// wantKeys holds each cell's key for the chart settings' want, by
 	// the cell's UID (settingsWantKey): read from its Secret once per
 	// operator run.
@@ -239,6 +243,11 @@ func (r *ClusterReconciler) apiReader() client.Reader { return pastCache(r.Reade
 // the queue reads the priority only when it adds the cell again.
 func (r *ClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	res, err := r.reconcile(ctx, req)
+	if u, ok := asNodeUndecodable(err); ok {
+		// One of the cell's AerolNodes does not decode (listNodes): the
+		// cell holds, with the condition; it is not an error to retry.
+		res, err = r.holdForNode(ctx, req.NamespacedName, u)
+	}
 	if r.TrialsOnly && (err != nil || !res.IsZero()) {
 		low := handler.LowPriority
 		res.Priority = &low
@@ -250,12 +259,26 @@ func (r *ClusterReconciler) reconcile(ctx context.Context, req ctrl.Request) (ct
 	logger := log.FromContext(ctx)
 	var c v1.AerolCluster
 	if err := r.Get(ctx, req.NamespacedName, &c); err != nil {
+		if v1.IsUndecodable(err) {
+			// Its stored value does not decode: this cell holds, the
+			// others go on. Not forgotten: it still runs (#2833).
+			return r.holdUnreadable(ctx, &c, err)
+		}
 		if apierrors.IsNotFound(err) {
 			r.forgetCell(req.NamespacedName)
 			r.forgetSharedRefusal(req.NamespacedName)
+			r.unreadableCells.drop("AerolCluster", req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	if err := c.Undecodable(); err != nil {
+		// A stub that came past the read seam: held the same way.
+		return r.holdUnreadable(ctx, &c, err)
+	}
+	r.unreadableCells.drop("AerolCluster", req.NamespacedName)
+	// Read again: the pass's status write clears a condition a held pass
+	// (or one of its AerolNodes, holdForNode) left.
+	meta.RemoveStatusCondition(&c.Status.Conditions, CondSpecReadable)
 	if c.DeletionTimestamp != nil {
 		r.forgetCell(req.NamespacedName)
 		r.forgetSharedRefusal(req.NamespacedName)
@@ -1058,6 +1081,16 @@ func listNodes(ctx context.Context, cl client.Reader, c *v1.AerolCluster) ([]v1.
 	var list v1.AerolNodeList
 	if err := cl.List(ctx, &list, client.InNamespace(c.Namespace), client.MatchingLabels{LabelCluster: c.Name}); err != nil {
 		return nil, err
+	}
+	// Fail closed on a node that does not decode (#2833): every count
+	// and the servers' roll read this list. A gateway or worker left out
+	// would read as missing, and the cell would add one; a server left out
+	// would drop out of "every other server serves", and the roll could
+	// end a server while that one is down.
+	for i := range list.Items {
+		if err := list.Items[i].Undecodable(); err != nil {
+			return nil, err
+		}
 	}
 	sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Name < list.Items[j].Name })
 	return list.Items, nil

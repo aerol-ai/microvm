@@ -148,6 +148,10 @@ type NodeReconciler struct {
 	// deletedReads spaces observe's reads of nodes not ready for a while
 	// (deletedReadDue).
 	deletedReads deletedReads
+
+	// unreadableNodes are the AerolNodes held because their stored value
+	// does not decode (holdUnreadableNode).
+	unreadableNodes unreadableSet
 }
 
 // DefaultNodeConcurrency is the node controller's workers. Each pass makes
@@ -194,17 +198,35 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (res c
 	}()
 	var n v1.AerolNode
 	if err := r.Get(ctx, req.NamespacedName, &n); err != nil {
+		if v1.IsUndecodable(err) {
+			// Its stored value does not decode: held (#2833).
+			return r.holdUnreadableNode(&n, err)
+		}
 		if apierrors.IsNotFound(err) {
+			r.unreadableNodes.drop("AerolNode", req.NamespacedName)
 			return ctrl.Result{}, r.sweepGone(ctx, req.NamespacedName)
 		}
 		return ctrl.Result{}, err
 	}
+	if err := n.Undecodable(); err != nil {
+		// A stub that came past the read seam: held the same way.
+		return r.holdUnreadableNode(&n, err)
+	}
+	r.unreadableNodes.drop("AerolNode", req.NamespacedName)
 	if n.DeletionTimestamp != nil {
 		return ctrl.Result{}, r.cleanup(ctx, &n)
 	}
 	var c v1.AerolCluster
 	if err := r.Get(ctx, types.NamespacedName{Namespace: n.Namespace, Name: n.Spec.Cluster}, &c); err != nil {
+		if v1.IsUndecodable(err) {
+			// Its cell is held; this controller does not watch
+			// AerolClusters, so it looks again in a minute.
+			return ctrl.Result{RequeueAfter: time.Minute}, nil
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if c.Undecodable() != nil {
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
 	if r.TrialsOnly {
 		// A shared operator holds rights over every namespace, so it runs

@@ -47,6 +47,7 @@ var k8sAlerts = map[string]string{
 	"AerolVMNodeJoinSlow":                    "warning",
 	"AerolVMNodeLost":                        "warning",
 	"AerolVMOperatorReconcileErrors":         "warning",
+	"AerolVMObjectUnreadable":                "critical",
 	"AerolVMServerMaintenanceTooLong":        "warning",
 	"AerolVMCRDsBehind":                      "warning",
 	"AerolVMCellHasNoOperator":               "critical",
@@ -157,6 +158,7 @@ var chartSetupAlerts = map[string]bool{
 // each one is, so a renamed metric cannot leave an alert that never fires.
 var operatorMetrics = []string{
 	"aerolvm_operator_reconcile_errors_total",
+	"aerolvm_operator_undecodable_objects",
 	"aerolvm_operator_nodes",
 	"aerolvm_operator_worker_pods_lost_total",
 	"aerolvm_operator_upgrade_step_failures_total",

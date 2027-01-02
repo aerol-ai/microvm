@@ -152,6 +152,12 @@ var (
 	// Not a failure: the servers run a release without online backup, and
 	// the next run asks again. AerolVMBackupStale still pages once no
 	// backup is stored for too long.
+	// One per kind (tolerant_client.go, #2833): a cell held for it makes,
+	// rolls and removes no node, so a lost server pod is not made again.
+	undecodableObjects = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "aerolvm_operator_undecodable_objects",
+		Help: "AerolClusters and AerolNodes whose stored value the operator cannot read, by kind. Each holds its cell (condition SpecReadable=False).",
+	}, []string{"kind"})
 	backupNotSupported = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "aerolvm_operator_backup_not_supported",
 		Help: "1 when the newest finished backup run stored nothing because servers answered 404 to the backup route (condition BackupNotSupported names them), else 0. Absent when spec.backup is unset.",
@@ -167,5 +173,6 @@ func init() {
 	metrics.Registry.MustRegister(reconcileErrors, nodeStates, workerPodsLost, decommissionSeconds,
 		upgradeStepFailures, joinTokenErrors, joinRequests, maintenanceServers, nodeCertsPending, certRenewalFailures, egressFloorReadErrors, sandboxPodsSwept,
 		workerCARestored, gatewayPoliciesRestored, edgeDNSOK, edgeACMEDNSChallengeHeld, subCANotAfter, crdsBehind, credentialExpires, credentialCreated, rolloutRetries,
-		secretReadsPastCache, cellsWithoutOperator, cellLimitsGeneration, backupLastSuccess, backupSince, backupLastRunFailed, backupNotSupported)
+		secretReadsPastCache, cellsWithoutOperator, cellLimitsGeneration, backupLastSuccess, backupSince, backupLastRunFailed, backupNotSupported,
+		undecodableObjects)
 }

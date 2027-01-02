@@ -1,6 +1,8 @@
 package v1alpha1
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -56,5 +58,28 @@ func TestRestoreVolumeDoesNotFailTheDecode(t *testing.T) {
 	back, err := (&RestoreSpec{Volume: RawVolume(corev1.VolumeSource{NFS: &corev1.NFSVolumeSource{Server: "nfs", Path: "/b"}})}).VolumeSource()
 	if err != nil || back.NFS == nil || back.NFS.Server != "nfs" {
 		t.Fatalf("round trip: %+v %v", back, err)
+	}
+}
+
+// The restore volume goes back as it came: an AerolCluster the operator
+// read and writes again (its metadata, say) sends the volume's JSON
+// unchanged. A RestoreSpec with no volume would send null, but nothing
+// makes one: the operator and the chart never build a RestoreSpec in Go
+// (the chart writes it from the values), and the CRD requires the field,
+// so a stored one always has it.
+func TestRestoreVolumeRoundTrips(t *testing.T) {
+	in := `{"id":"r1","file":"f","sha256":"` + strings.Repeat("a", 64) + `","clusterID":"sha256:` + strings.Repeat("b", 64) +
+		`","volume":{"persistentVolumeClaim":{"claimName":"backup"},"x-unknown":{"kept":true}}}`
+	var r RestoreSpec
+	if err := json.Unmarshal([]byte(in), &r); err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var a, b map[string]any
+	if json.Unmarshal([]byte(in), &a) != nil || json.Unmarshal(out, &b) != nil || !reflect.DeepEqual(a["volume"], b["volume"]) {
+		t.Fatalf("the volume changed: %s", out)
 	}
 }
