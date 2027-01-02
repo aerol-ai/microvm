@@ -348,6 +348,26 @@ func TestClusterTLSReloadHandshakeAfterTheOldCopyEnds(t *testing.T) {
 	}
 }
 
+// A node that missed the date recovers with no restart: its root's old
+// copy has already run out when the renewed one arrives, and the pass
+// checks the node's certificate under the new copy, the one it is about
+// to trust (under the old one it would refuse).
+func TestClusterTLSReloadRecoversAfterTheOldCopyEnded(t *testing.T) {
+	p := newAnchorPKI(t)
+	old := p.root(time.Now().Add(2*time.Second), nil, nil)
+	dir := p.anchorNode("node-a", old)
+	ct, err := loadClusterTLS(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := ct.roots()
+	time.Sleep(time.Until(old.NotAfter) + 1500*time.Millisecond)
+	writeTLSFiles(t, dir, map[string][]byte{tlsCAFile: certsPEMOf(p.root(time.Now().Add(100*time.Hour), nil, nil))})
+	if _, err := ct.certificateForHandshake(); err != nil || ct.roots() == boot {
+		t.Fatalf("a node past its old copy's end must take the renewed one: %v, moved %v", err, ct.roots() != boot)
+	}
+}
+
 // Every way a pass can fail keeps the last good state; a node built
 // without a boot pass takes its first pass from the files; a boot ca.crt
 // that is not all CAs is trusted as read and never read again.
