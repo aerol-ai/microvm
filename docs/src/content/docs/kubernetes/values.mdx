@@ -191,6 +191,7 @@ Everything under `cluster` applies when `mode: cluster`.
 | `cluster.chartSettingsRoll.servers` | What the operator does when a running server's [chart settings](#when-a-value-reaches-running-pods) differ from the chart's. `report`: the `AerolCluster`'s `ServerPodsCurrent` condition names those servers and settings, and nothing restarts. `roll`: the operator also makes each such server again, one at a time, the leader last. | `report` |
 | `cluster.chartSettingsRoll.gateways` | The same for gateways, with `GatewayPodsCurrent`. `roll` replaces each such gateway, one at a time: a new gateway first, then the old one goes. | `report` |
 | `cluster.chartSettingsRoll.gatewayReplaceEvery` | With `gateways: roll`, the least time between two replaces, at least `1h`, counted from when the last replacement began to serve. A new gateway issues again the certificate of each custom domain it serves, and the ACME CA limits how often one name gets one. A Go duration: hours, minutes or seconds; no `d`. | `72h` |
+| `cluster.chartSettingsRoll.workers` | The same for workers, with `WorkerPodsCurrent`. `roll` retires each such worker by a decommission (a drain window, then its sandboxes move), one per zone at a time and only while no zone is short of room, as `maxMachineAge` does. | `report` |
 | `cluster.chartSettingsRoll.gatewaySettle` | How long a new gateway serves before the one it replaces goes, so a cloud load balancer's health check sends to it first. A Go duration. | `60s` |
 | `cluster.servers.count` | 3 or 5. 1 only for a trial (`cluster.orchestrator.controlOnly.trial`). | `3` |
 | `cluster.servers.storage` | Each server's disk: `size` and `storageClassName` (`WaitForFirstConsumer`). For a busy cluster (about 1,000 creates a second), use a fast class: on EKS, gp3 with 16,000 IOPS and 1,000 MB/s. | `20Gi`, the default class |
@@ -278,6 +279,8 @@ The operator makes each node's pod from the chart's pod templates. A pod's setti
 | `image.*`, `cluster.version` | Each pod's images are swapped in place, in the [upgrade](/kubernetes/operations/#upgrade)'s order. |
 | The servers' settings listed below | The operator compares each running server with the chart. `ServerPodsCurrent` on the `AerolCluster` says which servers differ, and in which settings. With `cluster.chartSettingsRoll.servers: roll`, the operator also makes each such server again, one at a time, the leader last (`CellLimitsInSync` follows the roll). With `report`, the default, you make each such server's pod again yourself, the same way. |
 | The gateways' settings listed below | `GatewayPodsCurrent` says which gateways differ, and in which settings. With `cluster.chartSettingsRoll.gateways: roll`, the operator replaces each such gateway, one at a time: a new gateway first, then the old one goes. At most one per `gatewayReplaceEvery`. |
+| The workers' settings listed below | `WorkerPodsCurrent` says which workers differ, and in which settings. With `cluster.chartSettingsRoll.workers: roll`, the operator retires each such worker by a decommission, one per zone at a time, only while no zone is short of room, a worker that differs before an old machine. |
+| `worker.egressDenyFloor` | Live, with no restart: the operator puts the chart's deny floor in the floor file every worker watches. A range taken out of the values stays on a worker made before, until it is made again. |
 | Everything else | New pods only: a server made again for any reason, and new or replaced gateways and workers. To apply one now, make the pods again yourself. On workers, `maxMachineAge` in a pool replaces old workers one per zone at a time. |
 
 The servers' settings the operator compares:
@@ -301,6 +304,18 @@ The gateways' settings the operator compares:
 - `cluster.agentSandboxAPI.enabled` and `cluster.agentSandboxAPI.namespaces`
 - `cluster.orchestrator.remote.proxy` and `cluster.orchestrator.remote.gatewayRootPin`
 - `worker.defaultRuntime`
+
+The workers' settings the operator compares (security and compliance only: a worker is replaced only by a decommission, which moves its sandboxes):
+
+- `identity`, `cloudIdentity` and `audit`, as for servers
+- `cluster.agentSandboxAPI.enabled` and `cluster.agentSandboxAPI.namespaces`
+- `worker.blockPrivateByDefault` and `worker.egressPrivateRanges` (a range of the values the worker's list does not cover)
+- `worker.egressDenyFloor`, in pod mode only (elsewhere the floor file carries it live)
+- `cluster.orchestrator.remote.proxy` and `cluster.orchestrator.remote.gatewayRootPin`
+- `podMode.networkPolicyEnforced` and `podMode.egressOperatorFile`
+- `edge.exposeTCP`
+
+The workers' roll pauses while an upgrade runs, and stops (`Stuck`, a `WorkerSettingsStuck` event) if a worker made after its last retirement still runs other values. While the pod templates are not the chart's (`TemplatesNotCurrent`), no worker is retired, an old machine's included.
 
 `edge.enabled` is compared too, but it changes what a gateway is (its edge container), so it reaches new gateways only: the operator never replaces a gateway for it.
 
