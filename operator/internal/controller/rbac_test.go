@@ -67,7 +67,7 @@ func namedConfigMaps(cluster string, release, worker, podMode bool) []string {
 	var out []string
 	if release {
 		out = append(out, CAPinsConfigMap(cluster), OrchestratorConfigMap(cluster), EdgeReportConfigMap(cluster), CellLimitsConfigMap(cluster), BackupRecipientsConfigMap(cluster),
-			GatewayRollConfigMap(cluster))
+			GatewayRollConfigMap(cluster), WorkerRollConfigMap(cluster))
 		if podMode {
 			out = append(out, WorkerCAConfigMap(cluster))
 		}
@@ -603,6 +603,7 @@ var operatorConfigMaps = map[string]string{
 	"BackupRecipientsConfigMap(c.Name)": "the keys backups are encrypted for, which servers read at each backup",
 	"EgressFloorConfigMap(c.Name)":      "the workers' egress floor",
 	"GatewayRollConfigMap(c.Name)":      "the gateways' chart-settings roll record",
+	"WorkerRollConfigMap(c.Name)":       "the workers' chart-settings roll record",
 	"ref.Name":                          "the create policy's copy: spec.security.createPolicy, <cluster>-create-policy in the chart",
 	"name":                              "pod mode's worker CA (putWorkerCA: WorkerCAConfigMap)",
 }
