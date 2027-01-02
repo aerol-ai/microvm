@@ -68,6 +68,9 @@ var (
 type podModeConfig struct {
 	worker string
 	cas    *x509.CertPool
+	// caFile is the worker CA read again when it changes; nil in a test
+	// that sets cas alone.
+	caFile *podtrust.CAFile
 	port   int
 	// sandboxID is the pod's own sandbox (SB_SANDBOX_ID); an adopt must
 	// name it. Empty for a pod parked with no sandbox yet.
@@ -104,9 +107,12 @@ func loadPodMode(getenv func(string) string, readFile func(string) ([]byte, erro
 	if err != nil {
 		return nil, fmt.Errorf("pod mode: worker CA %s: %w", path, err)
 	}
-	if cfg.cas, err = podtrust.LoadCAs(pemBytes); err != nil {
+	// Read again when the mounted file changes (#2797): the cell's root
+	// renewed on its own key reaches a running sandbox.
+	if cfg.caFile, err = podtrust.NewCAFile(path, pemBytes); err != nil {
 		return nil, fmt.Errorf("pod mode: worker CA %s: %w", path, err)
 	}
+	cfg.cas = cfg.caFile.Pool()
 	if p := strings.TrimSpace(getenv("SB_POD_ADOPT_PORT")); p != "" {
 		n, err := strconv.Atoi(p)
 		if err != nil || n < 1 || n > 65535 {
@@ -348,6 +354,9 @@ var endPodSandboxFn = endPodSandbox
 // background. It returns the address it listens on.
 func startPodAdopt(logger *slog.Logger, srv *server, cfg *podModeConfig, api http.Handler) (net.Addr, error) {
 	tlsCfg, err := podtrust.ServerConfig(cfg.cas, cfg.worker)
+	if cfg.caFile != nil {
+		tlsCfg, err = podtrust.ServerConfigFile(cfg.caFile, cfg.worker)
+	}
 	if err != nil {
 		return nil, err
 	}

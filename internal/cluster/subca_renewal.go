@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/pem"
@@ -41,18 +42,24 @@ var _ SubCARenewals = (*Cluster)(nil)
 // (nil when the cell has none).
 type subCATrust struct {
 	roots *x509.CertPool
-	self  *x509.Certificate
-	pins  map[string]bool
+	// anchors are ca.crt's certificates: a root the customer's operator
+	// appends to a signed renewal must be a copy of one of them (#2797).
+	anchors []*x509.Certificate
+	self    *x509.Certificate
+	pins    map[string]bool
 }
 
 func (c *Cluster) subCATrust() (subCATrust, error) {
 	if c.subCATrustHook != nil {
 		return c.subCATrustHook(), nil
 	}
-	if c.tls == nil || c.tls.caPool == nil {
+	if c.tls == nil || c.tls.roots() == nil {
 		return subCATrust{}, errors.New("cluster: no cluster TLS to check a sub-CA against")
 	}
-	tr := subCATrust{roots: c.tls.caPool, self: c.tls.selfLeaf()}
+	// A ca.crt that is not all CAs leaves no anchors: an appended root is
+	// then refused as another key, and the renewal waits for a person.
+	anchors, _ := parseCAs(c.tls.bundle())
+	tr := subCATrust{roots: c.tls.roots(), anchors: anchors, self: c.tls.selfLeaf()}
 	if p := c.tls.currentPins(); p != nil {
 		tr.pins = p.orchestrator
 	}
@@ -242,7 +249,88 @@ func (c *Cluster) SignSubCARenewal(ctx context.Context, caller string, req subca
 	if err := verifyCAChain(tr.roots, issued, at); err != nil {
 		return subcawire.Renewal{}, false, subCARefused(fmt.Errorf("the signed certificate does not chain to the cluster's root: %w", err))
 	}
-	return c.proposeSubCARenewal(ctx, caller, SubCARenewalStep{Step: subCAStepSign, ID: cur.ID, Certificate: cert})
+	moved, err := appendedRoot(tr.anchors, issued, now)
+	if err != nil {
+		return subcawire.Renewal{}, false, subCARefused(err)
+	}
+	if moved != nil {
+		// The working proof before the record is stored, as the cell's
+		// operator makes it before it installs: the renewed sub-CA, and
+		// this server's own certificate under it, each verify with the
+		// appended root as the only anchor. The sub-CA's own chain is not
+		// enough: with no CA between it and the root, a root narrowed to
+		// path length 0 still lets it through, and only a certificate the
+		// sub-CA signed shows it. A root the operator would refuse at
+		// install is refused here, so it never comes back to the cell.
+		chain := issued[:len(issued)-1]
+		proof := [][]*x509.Certificate{chain}
+		if tr.self != nil {
+			proof = append(proof, append([]*x509.Certificate{tr.self}, chain...))
+		}
+		if err := subcawire.VerifyUnderAnchor(issued[len(issued)-1], at, proof...); err != nil {
+			return subcawire.Renewal{}, false, subCARefused(fmt.Errorf("the root appended to the signed certificate: %w", err))
+		}
+	}
+	if c.subCABeforeSignHook != nil {
+		c.subCABeforeSignHook()
+	}
+	out, changed, err := c.proposeSubCARenewal(ctx, caller, SubCARenewalStep{Step: subCAStepSign, ID: cur.ID, Certificate: cert})
+	if err == nil && changed && moved != nil {
+		// The record of a change of trust on whose word: the customer's
+		// credential, this renewal, the root's key and both ends. The
+		// cell's operator installs it (and each server writes its own
+		// record as it reloads ca.crt). Only when this post changed the
+		// renewal: the same post again, or two at once, write one record.
+		c.recordUpgradeAudit(UpgradeAuditEvent{Route: "sub-ca-renewal-anchor", RolloutID: cur.ID, Caller: caller, Result: "success", Detail: moved.Detail()})
+	}
+	return out, changed, err
+}
+
+// appendedRoot is the customer's root at the end of a signed renewal, when
+// the customer's operator appended one (#2797): a self-signed certificate
+// after the sub-CA. It must be a copy of this cell's root (the same key),
+// or the renewal is refused. A newer copy must pass
+// subcawire.CheckAnchorRenewal (it came over the wire, so both must be
+// self-signed) and is returned for the audit record; the same copy, or an
+// older one, moves nothing and refuses nothing. nil when the chain ends in
+// no root.
+func appendedRoot(anchors, issued []*x509.Certificate, now time.Time) (*AnchorReload, error) {
+	if len(issued) < 2 {
+		return nil, nil
+	}
+	last := issued[len(issued)-1]
+	if !subcawire.SelfSigned(last) {
+		return nil, nil
+	}
+	var cur *x509.Certificate
+	for _, a := range anchors {
+		if bytes.Equal(a.RawSubjectPublicKeyInfo, last.RawSubjectPublicKeyInfo) && (cur == nil || a.NotAfter.After(cur.NotAfter)) {
+			cur = a
+		}
+	}
+	if cur == nil {
+		// A cell whose anchors are CAs below a root (a person brought them:
+		// none is self-signed) trusts no root at all, so a root the chain
+		// ends in is the customer's own, above those anchors: it moves
+		// nothing here. With a root as anchor, or with no anchors known, a
+		// root on another key is refused: another cell, or a person's call.
+		brought := len(anchors) > 0
+		for _, a := range anchors {
+			brought = brought && !subcawire.SelfSigned(a)
+		}
+		if !brought {
+			return nil, fmt.Errorf("the root appended to the signed certificate: %w", subcawire.ErrAnchorKey)
+		}
+		return nil, nil
+	}
+	if !last.NotAfter.After(cur.NotAfter) {
+		return nil, nil
+	}
+	if err := subcawire.CheckAnchorRenewal(cur, last, now); err != nil {
+		return nil, fmt.Errorf("the root appended to the signed certificate: %w", err)
+	}
+	m := subcawire.AnchorMove{Old: cur, New: last}
+	return &AnchorReload{Key: CACertHash(last), Subject: last.Subject.String(), OldNotAfter: cur.NotAfter, NewNotAfter: last.NotAfter, SHA256: m.SHA256()}, nil
 }
 
 // SubCARenewalInstalled closes a signed renewal: the cell's issuer signs

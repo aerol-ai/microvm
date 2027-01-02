@@ -128,7 +128,7 @@ func (c *Cluster) externalCAClusterID() string {
 	if c.tls == nil {
 		return ""
 	}
-	block, _ := pem.Decode(c.tls.caPEM)
+	block, _ := pem.Decode(c.tls.bundle())
 	if block == nil {
 		return ""
 	}

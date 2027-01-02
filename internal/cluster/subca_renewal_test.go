@@ -114,7 +114,9 @@ func subCAPEM(certs ...*x509.Certificate) string {
 func (p *subCAPKI) trust(pins map[string]bool) func() subCATrust {
 	roots := x509.NewCertPool()
 	roots.AddCert(p.root)
-	return func() subCATrust { return subCATrust{roots: roots, self: p.server, pins: pins} }
+	return func() subCATrust {
+		return subCATrust{roots: roots, anchors: []*x509.Certificate{p.root}, self: p.server, pins: pins}
+	}
 }
 
 // The key hash a role pin names is the one the operators compute.

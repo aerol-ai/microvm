@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"expvar"
-	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -526,19 +525,13 @@ func TestCov98MoveBundleAndTLS(t *testing.T) {
 	if ct.SelfRole() != "" {
 		t.Fatal("unreadable keypair")
 	}
-	certInfo, err := os.Stat(certPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyInfo, err := os.Stat(keyPath)
-	if err != nil {
-		t.Fatal(err)
-	}
 	// The mark matches and nothing has been loaded, so the handshake
 	// answers the cert we booted with. That cert has no leaf.
-	ct.certMark = fmt.Sprintf("%d:%d:%v:%d:%d:%v",
-		certInfo.ModTime().UnixNano(), certInfo.Size(), certInfo.Sys(),
-		keyInfo.ModTime().UnixNano(), keyInfo.Size(), keyInfo.Sys())
+	mark, err := ct.filesMark()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct.certMark = mark
 	if role := ct.SelfRole(); role != "" {
 		t.Fatalf("empty leaf role %q", role)
 	}

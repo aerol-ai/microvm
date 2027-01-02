@@ -40,6 +40,14 @@ func (s *Service) RecordClusterUpgrade(ev cluster.UpgradeAuditEvent) {
 			fields = append(fields, kv[0]+"="+v)
 		}
 	}
+	// The rest of the record, key=value, as the cluster wrote it (a trust
+	// anchor's move: internal/cluster tls_reload.go). No field holds a
+	// secret: certificates, hashes and times.
+	for _, d := range ev.Detail {
+		if d = strings.TrimSpace(d); d != "" {
+			fields = append(fields, d)
+		}
+	}
 	rec := SecretAuditEvent{
 		Time:        time.Now().UTC(),
 		Actor:       actor,

@@ -124,7 +124,7 @@ func joinTLSConfig(ct *ClusterTLS, externalCA bool) *tls.Config {
 		MinVersion: tls.VersionTLS12,
 	}
 	if externalCA {
-		cfg.ClientAuth, cfg.ClientCAs = tls.VerifyClientCertIfGiven, ct.caPool
+		cfg.ClientAuth, cfg.ClientCAs = tls.VerifyClientCertIfGiven, ct.roots()
 	}
 	return cfg
 }
@@ -166,7 +166,7 @@ func startJoinServerWith(addr string, ct *ClusterTLS, svc joinService, audit fun
 	if len(opts.trustedProxies) > 0 {
 		inner = joinProxyListener(tcp, opts.trustedProxies, opts.proxyHeaderOptional)
 	}
-	ln := tls.NewListener(inner, joinTLSConfig(ct, opts.externalCA))
+	ln := ct.tlsListener(inner, joinTLSConfig(ct, opts.externalCA))
 	s.listener = ln
 	s.srv = &http.Server{
 		Handler:           s.handler(),
