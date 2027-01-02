@@ -15,8 +15,12 @@ func TestChartRefusesNonGoDurations(t *testing.T) {
 		"--set", "cluster.workerPools[0].name=general", "--set", "cluster.workerPools[0].machine.cpu=8",
 		"--set", "cluster.workerPools[0].machine.memoryGiB=32", "--set", "cluster.workerPools[0].minWorkers=3",
 		"--set", "cluster.workerPools[0].maxWorkers=9", "--show-only", "templates/cluster.yaml"}
-	for _, tc := range []struct{ set, fail string }{
+	for _, tc := range []struct{ flag, set, fail, want string }{
 		{set: "cluster.workerPools[0].maxMachineAge=720h"},
+		// A plain 0 is a Go duration: a drainWindow of 0 starts the moves
+		// at once. As a string, as an AerolCluster stores it.
+		{flag: "--set-string", set: "cluster.workerPools[0].decommission.drainWindow=0", want: `drainWindow: "0"`},
+		{flag: "--set-string", set: "cluster.workerPools[0].decommission.drainWindow=00", fail: `got "00"`},
 		{set: "cluster.workerPools[0].decommission.drainWindow=15m"},
 		{set: "cluster.workerPools[0].decommission.deadline=1h30m"},
 		{set: "cluster.workerPools[0].maxMachineAge=30d", fail: `cluster.workerPools[0].maxMachineAge is a Go duration in hours, minutes or seconds, largest unit first, each unit once, up to 6 digits, such as 720h, 1h30m or 15m, got "30d"`},
@@ -27,10 +31,16 @@ func TestChartRefusesNonGoDurations(t *testing.T) {
 		{set: "cluster.workerPools[0].decommission.drainWindow=1d", fail: `cluster.workerPools[0].decommission.drainWindow is a Go duration`},
 		{set: "cluster.workerPools[0].decommission.deadline=45 m", fail: `cluster.workerPools[0].decommission.deadline is a Go duration`},
 	} {
-		_, err := renderChart(helm, append(append([]string{}, base...), "--set", tc.set)...)
+		flag := tc.flag
+		if flag == "" {
+			flag = "--set"
+		}
+		out, err := renderChart(helm, append(append([]string{}, base...), flag, tc.set)...)
 		switch {
 		case tc.fail == "" && err != nil:
 			t.Errorf("%s: %v", tc.set, err)
+		case tc.want != "" && !strings.Contains(out, tc.want):
+			t.Errorf("%s: the render has no %q", tc.set, tc.want)
 		case tc.fail != "" && (err == nil || !strings.Contains(err.Error(), tc.fail)):
 			t.Errorf("%s: err %v, want %q", tc.set, err, tc.fail)
 		}

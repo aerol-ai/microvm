@@ -147,6 +147,7 @@ func TestCELRules(t *testing.T) {
 		{name: "maxMachineAge 720h", obj: pools, edit: pool("maxMachineAge", "720h")},
 		{name: "drainWindow 1h30m", obj: pools, edit: pool("drainWindow", "1h30m")},
 		{name: "deadline 45m", obj: pools, edit: pool("deadline", "45m")},
+		{name: "drainWindow 0", obj: pools, edit: pool("drainWindow", "0")},
 		{name: "maxMachineAge 100000000000h", obj: pools, edit: pool("maxMachineAge", "100000000000h"), want: "workerPools[0].maxMachineAge"},
 		{name: "drainWindow 2562048h", obj: pools, edit: pool("drainWindow", "2562048h"), want: "workerPools[0].decommission.drainWindow"},
 		{name: "deadline three parts past the limit", obj: pools, edit: pool("deadline", "999999h999999h999999h"), want: "workerPools[0].decommission.deadline"},
