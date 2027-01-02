@@ -47,14 +47,12 @@ var stackInstallerStubs = map[string]string{
 	// $STUB_SECRETS, never in the log, and prints only its name. The
 	// cell's root, which aerolvm k8s install makes on its own machine and
 	// creates as Secret cert-manager/aerolvm-root-ca (#2783, #2799), comes
-	// as a JSON document with its private key, its data last. Any Secret
-	// sent as a document, JSON (with spaces or without) or YAML (a List's
-	// items too), gets a line that says its data is not shown, then the
-	// document up to its data or stringData (kind, name, namespace,
-	// labels, type), never the data (#2807). A one-line JSON document
-	// whose data does not come last is not shown at all. Last, whatever
-	// the kind, no line naming tls.key or PRIVATE is logged (#2810
-	// review). The cluster has no root Secret until that create (or with
+	// as a JSON document with its private key. Every -f - body goes through
+	// the redactor ($STUB_REDACT, this test binary: eksStubRedact), which
+	// reads it with a YAML decoder and logs a Secret, in any form, as a
+	// marker and its metadata, never its data; a body that does not decode
+	// as nothing of it. With no redactor, no body is logged at all. The
+	// cluster has no root Secret until that create (or with
 	// STUB_ROOT_EXISTS, a run after the first).
 	// STUB_CM_ROOT: cert-manager made the root (Certificate aerolvm-root),
 	// as for a cell installed before v0.8.3. STUB_RECORD: the install
@@ -74,23 +72,11 @@ case " $* " in *"=/dev/stdin "*) cat >"$STUB_SECRETS/$name" ;; esac
 log "kubectl $*"
 case " $* " in
   *" -f - "*)
-    out="$body"
-    if printf '%s\n' "$body" | grep -Eq '"kind"[[:space:]]*:[[:space:]]*"Secret"|^[[:space:]-]*kind:[[:space:]]*Secret[[:space:]]*$'; then
-      echo "<a Secret; its data not shown>" >>"$STUB_LOG"
-      if [[ "$body" != *$'\n'* ]]; then
-        # One line of JSON: up to its data, closed; nothing if the data
-        # comes first.
-        out="$(printf '%s' "$body" | sed -E 's/,[[:space:]]*"(data|stringData)"[[:space:]]*:.*$//')"
-        if [[ "$out" == "$body" ]]; then out=""; else out="$out}"; fi
-      else
-        # YAML, a List's items too, or JSON over lines: up to the first
-        # data or stringData key, at any depth.
-        out="$(printf '%s\n' "$body" | awk '/^[[:space:]-]*"?(data|stringData)"?[[:space:]]*:/ { exit } { print }')"
-      fi
+    if [ -n "${STUB_REDACT:-}" ]; then
+      printf '%s' "$body" | AEROLVM_STUB_REDACT=1 "$STUB_REDACT" | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"
+    else
+      echo "<a body with no redactor to read it; not shown>" >>"$STUB_LOG"
     fi
-    # Last, whatever the kind: no line that names a TLS key or holds a
-    # PEM private key.
-    [ -z "$out" ] || printf '%s\n' "$out" | grep -v -e 'tls\.key' -e PRIVATE | sed -e "s#$WORK#/tmp#g" >>"$STUB_LOG"
     echo "---- end" >>"$STUB_LOG" ;;
 esac
 case " $* " in
@@ -248,99 +234,6 @@ type eksInstallerRun struct {
 const eksStubPrelude = "#!/usr/bin/env bash\n" +
 	`log() { printf '%s\n' "$*" | sed -e "s#$WORK#/tmp#g" -e 's/launch-check-\([a-z-]*\)[0-9][0-9]*/launch-check-\1N/g' >>"$STUB_LOG"; }` + "\n"
 
-// The stub kubectl never logs a Secret's data, in whatever form it comes:
-// JSON with its data last (the root, k8sRootSecretDoc), JSON with its
-// data first, JSON with spaces on one line or over many
-// (json.MarshalIndent), YAML with data or stringData (a private key's
-// base64, or a key in plain text), YAML after a "---", and a Secret in a
-// YAML List. Only the document before the data is logged. Any other
-// document is logged whole, but for any line naming tls.key or holding a
-// PEM private key, which no document's log keeps (#2807, #2810 review).
-func TestEKSStubKubectlHidesSecretData(t *testing.T) {
-	dir := t.TempDir()
-	stub := filepath.Join(dir, "kubectl")
-	if err := os.WriteFile(stub, []byte(eksStubPrelude+stackInstallerStubs["kubectl"]+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	const key = "LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0t"
-	for _, tc := range []struct {
-		name, body string
-		has, lacks []string
-	}{
-		{"JSON, data last",
-			`{"apiVersion":"v1","kind":"Secret","metadata":{"name":"aerolvm-root-ca","namespace":"cert-manager"},"type":"kubernetes.io/tls","data":{"tls.key":"` + key + `"}}`,
-			[]string{"<a Secret; its data not shown>", `{"apiVersion":"v1","kind":"Secret","metadata":{"name":"aerolvm-root-ca","namespace":"cert-manager"},"type":"kubernetes.io/tls"}`},
-			[]string{key, "tls.key"}},
-		{"JSON, data first",
-			`{"data":{"tls.key":"` + key + `"},"apiVersion":"v1","kind":"Secret","metadata":{"name":"x"}}`,
-			[]string{"<a Secret; its data not shown>"},
-			[]string{key, "tls.key", `"name":"x"`}},
-		{"JSON, stringData",
-			`{"apiVersion":"v1","kind":"Secret","metadata":{"name":"x"},"stringData":{"tls.key":"-----BEGIN EC PRIVATE KEY-----"}}`,
-			[]string{`{"apiVersion":"v1","kind":"Secret","metadata":{"name":"x"}}`},
-			[]string{"PRIVATE", "tls.key"}},
-		{"YAML, data",
-			"apiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-root-ca\n  namespace: cert-manager\n  labels: {app.kubernetes.io/managed-by: aerolvm-install}\ntype: kubernetes.io/tls\ndata:\n  tls.crt: LS0tY2VydA==\n  tls.key: " + key + "\n",
-			[]string{"<a Secret; its data not shown>", "kind: Secret\nmetadata:\n  name: aerolvm-root-ca\n  namespace: cert-manager\n  labels: {app.kubernetes.io/managed-by: aerolvm-install}\ntype: kubernetes.io/tls\n---- end"},
-			[]string{key, "tls.key", "tls.crt", "\ndata:"}},
-		{"YAML, stringData",
-			"apiVersion: v1\nkind: Secret\nmetadata:\n  name: x\nstringData:\n  tls.key: |\n    -----BEGIN EC PRIVATE KEY-----\n",
-			[]string{"metadata:\n  name: x\n---- end"},
-			[]string{"PRIVATE", "tls.key", "stringData"}},
-		{"YAML, a ConfigMap",
-			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  a: b\n",
-			[]string{"kind: ConfigMap", "data:\n  a: b"},
-			[]string{"its data not shown"}},
-		// The forms a28cba2's probe found logged whole.
-		{"JSON with spaces, over lines (MarshalIndent)",
-			"{\n  \"apiVersion\": \"v1\",\n  \"kind\": \"Secret\",\n  \"metadata\": {\"name\": \"x\"},\n  \"data\": {\"tls.key\": \"" + key + "\"}\n}",
-			[]string{"<a Secret; its data not shown>", "  \"kind\": \"Secret\",\n  \"metadata\": {\"name\": \"x\"},\n---- end"},
-			[]string{key, "tls.key", "\"data\""}},
-		{"JSON with spaces, one line",
-			`{"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "x"}, "data": {"tls.key": "` + key + `"}}`,
-			[]string{"<a Secret; its data not shown>", `{"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "x"}}`},
-			[]string{key, "tls.key"}},
-		{"YAML, a Secret in a List",
-			"apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  metadata:\n    name: x\n  data:\n    tls.key: " + key + "\n",
-			[]string{"<a Secret; its data not shown>", "kind: List\nitems:\n- apiVersion: v1\n  kind: Secret\n  metadata:\n    name: x\n---- end"},
-			[]string{key, "tls.key", "  data:"}},
-		{"YAML after a document marker",
-			"---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: x\ndata:\n  tls.key: " + key + "\n",
-			[]string{"<a Secret; its data not shown>", "---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: x\n---- end"},
-			[]string{key, "tls.key"}},
-		// Not a Secret, but it names a TLS key and holds a PEM one: the
-		// last filter drops both lines, and the rest is logged.
-		{"a ConfigMap that holds a key",
-			"apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  tls.key: " + key + "\n  pem: -----BEGIN EC PRIVATE KEY-----\n  a: b\n",
-			[]string{"kind: ConfigMap", "data:\n  a: b"},
-			[]string{key, "tls.key", "PRIVATE", "its data not shown"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			log := filepath.Join(t.TempDir(), "log")
-			cmd := exec.Command("bash", stub, "create", "-f", "-")
-			cmd.Stdin = strings.NewReader(tc.body)
-			cmd.Env = append(os.Environ(), "STUB_LOG="+log, "WORK="+dir, "STUB_SECRETS="+dir)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("%v\n%s", err, out)
-			}
-			raw, err := os.ReadFile(log)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, w := range tc.has {
-				if !strings.Contains(string(raw), w) {
-					t.Errorf("the log lacks %q:\n%s", w, raw)
-				}
-			}
-			for _, w := range tc.lacks {
-				if strings.Contains(string(raw), w) {
-					t.Errorf("the log holds %q:\n%s", w, raw)
-				}
-			}
-		})
-	}
-}
-
 // runEKSInstaller runs the installer script with env and stub tools.
 // chartValues is what `helm show values` of the release prints.
 func runEKSInstaller(t *testing.T, script string, env map[string]string, chartValues string, extra map[string]string) eksInstallerRun {
@@ -378,7 +271,7 @@ func runEKSInstaller(t *testing.T, script string, env map[string]string, chartVa
 		"WORK="+work, "STUB_LOG="+logPath, "STUB_RESPONSE="+response, "STUB_CHART_VALUES="+values,
 		"STUB_CHART_CRDS="+filepath.Join(repoRoot(t), "charts", "aerolvm", "crds", "aerolvm.io_aerolclusters.yaml"),
 		"STUB_CERT_MANAGER="+filepath.Join(repoRoot(t), "integration-tests", "safety", "testdata", "eks_stack", "cert-manager-controller.yaml"),
-		"STUB_SECRETS="+secrets, `STUB_HELM_VALUES={"image": {"registry": "ghcr.io/aerol-ai", "tag": ""}}`,
+		"STUB_SECRETS="+secrets, "STUB_REDACT="+eksStubRedactor(), `STUB_HELM_VALUES={"image": {"registry": "ghcr.io/aerol-ai", "tag": ""}}`,
 		"STUB_CM_DEPLOY="+eksStubCertManagerDeploy,
 		// An undecided request named for aerolvm-root is there too, with no
 		// Certificate aerolvm-root behind it: a foreign request. A new

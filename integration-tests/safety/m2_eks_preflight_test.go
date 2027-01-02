@@ -34,6 +34,10 @@ var m2ePrebuiltOnce struct {
 }
 
 func TestMain(m *testing.M) {
+	// The stub kubectl runs this binary as its redactor (eksStubRedact).
+	if os.Getenv(eksStubRedactEnv) == "1" {
+		os.Exit(eksStubRedactMain(os.Stdin, os.Stdout))
+	}
 	code := m.Run()
 	if d := m2ePrebuiltOnce.dir; d != "" {
 		_ = os.RemoveAll(d)
