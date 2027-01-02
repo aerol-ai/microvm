@@ -38,7 +38,7 @@ Metadata:
       - Label: { default: Firecracker VMs with nested virtualization (optional) }
         Parameters: [NestedVirtSandboxes]
       - Label: { default: Managed by Aerol (the addresses and the token Aerol gives you) }
-        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken, Domain, AcmeDnsHost, SandboxCloudIdentity]
+        Parameters: [ApiUrl, JoinUrl, LinkEndpoints, EnrollUrl, EnrollmentToken, IdentityFileS3Uri, Domain, AcmeDnsHost, SandboxCloudIdentity]
     ParameterLabels:
       Zones: { default: Three Availability Zones }
       AerolvmVersion: { default: AerolVM version }
@@ -58,6 +58,7 @@ Metadata:
       LinkEndpoints: { default: Orchestrator link addresses }
       EnrollUrl: { default: Enrollment address }
       EnrollmentToken: { default: Enrollment token (paste the one Aerol gave you) }
+      IdentityFileS3Uri: { default: "Your identity file in S3 (who may sign in)" }
       Domain: { default: The cell's public name }
       AcmeDnsHost: { default: The acme-dns server for its certificate }
       SandboxCloudIdentity: { default: "AWS roles for sandboxes, with no stored keys" }
@@ -237,6 +238,34 @@ Parameters:
       Paste the one Aerol gave you, which is shown once. Never put it in
       a URL. It works until the cell
       first links, and is useless after that.
+  # The identity file (#2819): the issuers the cell's people sign in with,
+  # and which of their groups get which role. On a remote cell only the
+  # customer's gateways make API tokens, and only for someone who signed in
+  # or has a token already, so a cell with no identity file has nobody who
+  # can sign in or make its first token. The installer reads the file and
+  # gives it to aerolvm k8s install --identity-file, which checks it first.
+  # From S3, not a parameter: a file may be up to 1 MiB, a parameter 4096
+  # characters, and an SSM parameter 4 KB (8 KB advanced). It holds no
+  # secret, so not Secrets Manager either. InstallerRole may read this one
+  # object and nothing else of the bucket (aerolvm-installer-identity).
+  IdentityFileS3Uri:
+    Type: String
+    Default: ""
+    # One object: no wildcard (* or ?), which InstallerRole's policy would
+    # read as one, and no $, " or \, which would break or change it.
+    AllowedPattern: '^$|^s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]/[^\s*?$"\\]+$'
+    ConstraintDescription: >-
+      must be the s3:// URI of one object, such as
+      s3://my-bucket/aerolvm/identity.yaml, with no space, *, ?, $, " or \
+      in its key; or empty.
+    Description: >-
+      Managed by Aerol only. Your identity file, as an S3 object in this
+      account, such as s3://my-bucket/aerolvm/identity.yaml: the identity
+      providers your people sign in with, and which groups get which role,
+      with at least one admin. Empty: nobody can sign in to the cell, and
+      nobody can make its first API token. The stack reads it at each
+      install, so to change it, upload it under a new key and update the
+      stack with that key.
   # The cell's public edge: the name its gateways serve (edge.domain, under
   # a zone Aerol runs: edge.records aerol), and the acme-dns server that
   # proves the name for its certificate (edge.acmeDNS.host). The launch
@@ -303,6 +332,10 @@ Conditions:
   Managed: !Not [!Equals [!Ref ApiUrl, ""]]
   NotManaged: !Equals [!Ref ApiUrl, ""]
   HasEnrollmentToken: !Not [!Equals [!Ref EnrollmentToken, ""]]
+  # The identity file (IdentityFileS3Uri), in managed mode only; without
+  # it nobody can sign in to the cell.
+  HasIdentityFile: !And [!Condition Managed, !Not [!Equals [!Ref IdentityFileS3Uri, ""]]]
+  ManagedWithoutIdentityFile: !And [!Condition Managed, !Equals [!Ref IdentityFileS3Uri, ""]]
   # The public edge, and with it the load balancer.
   HasEdge: !And [!Condition Managed, !Not [!Equals [!Ref Domain, ""]]]
   ManagedWithoutEdge: !And [!Condition Managed, !Equals [!Ref Domain, ""]]
@@ -950,6 +983,48 @@ Resources:
                   ]
                 }
               - Id: !Select [2, !Split ["/", !Ref AWS::StackId]]
+          - !Ref AWS::NoValue
+        # The identity file only (IdentityFileS3Uri): read that one object
+        # and nothing else of its bucket. A bucket that encrypts with a KMS
+        # key of the customer's: open it only through S3, and only for this
+        # object (or its bucket, whose key S3 uses with S3 Bucket Keys on).
+        # The key is not known here, so any key, under those two conditions:
+        # S3 serves this role no other object to open. The key's policy
+        # must still let the account's IAM policies use it, as a key's
+        # default policy does.
+        - !If
+          - HasIdentityFile
+          - PolicyName: aerolvm-installer-identity
+            PolicyDocument: !Sub
+              - |
+                {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                    {
+                      "Sid": "ReadTheIdentityFile",
+                      "Effect": "Allow",
+                      "Action": "s3:GetObject",
+                      "Resource": "arn:${AWS::Partition}:s3:::${Object}"
+                    },
+                    {
+                      "Sid": "OpenItThroughS3",
+                      "Effect": "Allow",
+                      "Action": "kms:Decrypt",
+                      "Resource": "*",
+                      "Condition": {
+                        "StringLike": { "kms:ViaService": "s3.*.${AWS::URLSuffix}" },
+                        "StringEquals": {
+                          "kms:EncryptionContext:aws:s3:arn": [
+                            "arn:${AWS::Partition}:s3:::${Object}",
+                            "arn:${AWS::Partition}:s3:::${Bucket}"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              - Object: !Select [1, !Split ["s3://", !Ref IdentityFileS3Uri]]
+                Bucket: !Select [0, !Split ["/", !Select [1, !Split ["s3://", !Ref IdentityFileS3Uri]]]]
           - !Ref AWS::NoValue
 
   # The helper Lambda starts the installer and runs the network clean-up.
@@ -2737,6 +2812,12 @@ Resources:
                   --aws-region "$AWS_REGION" --kms-role-arn "$DATA_RING_ROLE_ARN"
                   --cert-manager-manifest /tmp/cert-manager.yaml --field-manager aerolvm-stack
                   --work-dir /tmp/aerolvm-install --no-preflight --no-verify "$@")
+                # The identity file, read before the cluster was touched
+                # (install_aerolvm). Without one the install warns: nobody can
+                # sign in to the cell (the stack's NoSignIn output says so too).
+                if [ -n "${IDENTITY_FILE_S3_URI:-}" ]; then
+                  args+=(--identity-file /tmp/identity.yaml)
+                fi
                 if [ -n "${DOMAIN:-}" ]; then
                   args+=(--domain "$DOMAIN" --acme-dns-host "$ACME_DNS_HOST" --gateway-service loadbalancer)
                 else
@@ -2789,7 +2870,9 @@ Resources:
                   token=""
                 fi
                 [ "$rc" -eq 0 ] && return 0
-                why="$(sed -n 's/^aerolvm: //p' /tmp/aerolvm-install.err | tail -n 1)"
+                # Its last error, or the input it refused (a usage error, such
+                # as an identity file it does not take, exit 2).
+                why="$(sed -n -e 's/^aerolvm: //p' -e 's/^aerolvm k8s: //p' /tmp/aerolvm-install.err | tail -n 1)"
                 case "$rc" in
                   3) STEP="waiting for the managed cell: ${why:-the install did not say where it got to}" ;;
                   *) STEP="installing AerolVM ${AEROLVM_VERSION} as a managed cell: ${why:-aerolvm k8s install exited ${rc}}" ;;
@@ -2862,19 +2945,20 @@ Resources:
 
                 # The security checks, as on a stack that runs its own
                 # orchestrator, less the probe sandboxes: they need an API token,
-                # and a remote cell's come from Aerol's orchestrator. A CLI from
-                # before --no-probes would fail every probe row, so it is not run.
+                # and a remote cell's gateways make those only for someone who
+                # signed in there, which nobody has yet. A CLI from before
+                # --no-probes would fail every probe row, so it is not run.
                 STEP="checking the cell with aerolvm k8s verify --no-probes"
                 local verify help
                 help="$(aerolvm k8s verify --help 2>&1)" || true
                 if [[ "$help" == *--no-probes* ]]; then
-                  verify="passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login to test the sandboxes' walls"
+                  verify="passed, without probe sandboxes: run aerolvm k8s verify after aerolvm login at a gateway to test the sandboxes' walls"
                   cosign_tool || warn "cosign ${COSIGN_VERSION} could not be installed, so verify cannot check the images' signatures"
                   if ! aerolvm k8s verify --namespace aerolvm-system --worker-namespace aerolvm-workers --no-probes; then
                     verify="failed: read the installer log (log group ${LOG_GROUP})"
                   fi
                 else
-                  verify="not run: the aerolvm CLI ${AEROLVM_VERSION} has no k8s verify --no-probes, and verify's sandbox probes need an API token from Aerol's orchestrator; run it after aerolvm login"
+                  verify="not run: the aerolvm CLI ${AEROLVM_VERSION} has no k8s verify --no-probes, and verify's sandbox probes need an API token from one of the cell's gateways; run it after aerolvm login at a gateway"
                 fi
                 trap - EXIT
                 respond SUCCESS "AerolVM ${AEROLVM_VERSION} is running and linked to Aerol." "$verify"
@@ -2893,6 +2977,16 @@ Resources:
                   local k8s_help
                   k8s_help="$(aerolvm k8s --help 2>&1)" || true
                   [[ "$k8s_help" == *"aerolvm k8s install --managed"* ]]
+                  # The identity file goes to the install's --identity-file, which
+                  # checks it; a release without the flag could not. Read now,
+                  # before the cluster is touched, so a wrong URI or a missing
+                  # object stops the stack in minutes.
+                  if [ -n "${IDENTITY_FILE_S3_URI:-}" ]; then
+                    STEP="checking that the aerolvm CLI ${AEROLVM_VERSION} has k8s install --identity-file (IdentityFileS3Uri needs a release that has it)"
+                    [[ "$k8s_help" == *"--identity-file"* ]]
+                    STEP="reading the identity file ${IDENTITY_FILE_S3_URI} (IdentityFileS3Uri)"
+                    aws s3 cp --only-show-errors "$IDENTITY_FILE_S3_URI" /tmp/identity.yaml
+                  fi
                 fi
 
                 STEP="connecting to the EKS cluster"
@@ -4119,6 +4213,34 @@ Resources:
                               "link.cell-1.example:443; %s is not one." % ep)
 
 
+          # The newest release whose CLI has no k8s install --identity-file.
+          IDENTITY_FILE_CLI_AFTER = (0, 8, 3)
+
+
+          def check_identity_file(p, old, ctx, bad):
+              # The identity file (IdentityFileS3Uri) is a managed cell's, and
+              # goes to aerolvm k8s install --identity-file, which only releases
+              # after 0.8.3 have. Whether the object is there is the installer's
+              # to find, before it touches the cluster: this role could not tell
+              # a missing key from one it may not read (S3 answers both with 403
+              # without s3:ListBucket, which a policy cannot give for one key).
+              uri = p.get("IdentityFileS3Uri", "")
+              if not uri:
+                  return
+              if not p.get("ApiUrl"):
+                  bad("IdentityFileS3Uri is for managed mode (ApiUrl set) only. A stack that runs its own "
+                      "orchestrator has its own admin token; leave it empty.")
+                  return
+              if unchanged(p, old, ctx, "IdentityFileS3Uri", "AerolvmVersion"):
+                  return
+              version = p["AerolvmVersion"]
+              core = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+              if core and tuple(int(x) for x in core.groups()) <= IDENTITY_FILE_CLI_AFTER:
+                  bad("AerolVM %s cannot take an identity file: its aerolvm CLI has no k8s install --identity-file. "
+                      "IdentityFileS3Uri needs a release newer than %s; or leave it empty, and nobody can sign in "
+                      "to the cell." % (version, ".".join(map(str, IDENTITY_FILE_CLI_AFTER))))
+
+
           def check_edge(p, old, ctx, bad):
               # The edge comes whole from Aerol, in managed mode only.
               domain, acme = p.get("Domain", ""), p.get("AcmeDnsHost", "")
@@ -4200,6 +4322,7 @@ Resources:
               "LinkEndpoints": check_managed,
               "EnrollUrl": check_managed,
               "EnrollmentToken": check_managed,
+              "IdentityFileS3Uri": check_identity_file,
               "Domain": check_edge,
               "AcmeDnsHost": check_edge,
               "SandboxCloudIdentity": check_issuer,
@@ -4329,6 +4452,7 @@ Resources:
       # Whether it is set, never the token itself: the check needs no more,
       # and the Lambda's event is not masked as a NoEcho parameter is.
       EnrollmentToken: !If [HasEnrollmentToken, set, ""]
+      IdentityFileS3Uri: !Ref IdentityFileS3Uri
       Domain: !Ref Domain
       AcmeDnsHost: !Ref AcmeDnsHost
       SandboxCloudIdentity: !Ref SandboxCloudIdentity
@@ -4386,6 +4510,10 @@ Resources:
       # token. The installer also checks that Secrets Manager hands it the
       # token with this fingerprint.
       ENROLLMENT_TOKEN_FINGERPRINT: !If [Managed, !GetAtt EnrollmentTokenFingerprint.Fingerprint, !Ref AWS::NoValue]
+      # The identity file's S3 object (HasIdentityFile), which the installer
+      # reads and gives to aerolvm k8s install --identity-file. A new key
+      # runs the installer again; a new object under the same key does not.
+      IDENTITY_FILE_S3_URI: !If [HasIdentityFile, !Ref IdentityFileS3Uri, !Ref AWS::NoValue]
       # The edge (HasEdge). The controller's identity is named so Install
       # waits for it: a controller pod that starts before its Pod Identity
       # association has no AWS credentials. The machines answer no metadata
@@ -4415,16 +4543,22 @@ Outputs:
   Step1Kubeconfig:
     Description: Point kubectl at the cluster.
     Value: !Sub aws eks update-kubeconfig --region ${AWS::Region} --name ${Cluster}
-  # A remote cell has no admin token: its API tokens are made on Aerol's
-  # orchestrator, and its gateways refuse the admin token from the network.
+  # A remote cell has no admin token: its own gateways make its API tokens,
+  # for someone who signed in at one with the identity file's provider
+  # (#2819), and refuse the admin token from the network. Aerol's
+  # orchestrator makes none.
   Step2Token:
     Condition: NotManaged
     Description: The admin API token (SB_PAT_TOKEN).
     Value: export SB_PAT_TOKEN="$(kubectl -n aerolvm-system get secret aerolvm-admin -o jsonpath='{.data.token}' | base64 -d)"
   Step2Login:
     Condition: Managed
-    Description: Log in to Aerol's orchestrator, which makes this cell's API tokens. Then run aerolvm k8s verify to test the sandboxes' walls.
-    Value: !Sub aerolvm login ${ApiUrl}
+    Description: >-
+      Sign in at one of your gateways, through Step3Api's port-forward: run
+      that first, in another terminal. Your identity provider signs you in,
+      and the gateway makes your API tokens (aerolvm token create). Then run
+      aerolvm k8s verify to test the sandboxes' walls.
+    Value: !Sub aerolvm login http://127.0.0.1:21212 --name ${AWS::StackName}
   Step3Api:
     Description: Reach the API from your machine (SB_API_URL=http://127.0.0.1:21212). Apps in the cluster use InClusterApiUrl.
     Value: kubectl -n aerolvm-system port-forward svc/aerolvm-gateway 21212:21212
@@ -4434,8 +4568,23 @@ Outputs:
   InstallerLog:
     Description: The installer's and the helper Lambda's log, for when something goes wrong.
     Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#logsV2:log-groups/log-group/${InstallerLogs}
+  # A managed stack with no identity file: the same warning the install
+  # gives (aerolvm k8s install --managed, k8sNoIdentityWarning).
+  NoSignIn:
+    Condition: ManagedWithoutIdentityFile
+    Description: >-
+      This cell has no identity file (IdentityFileS3Uri), so it has no
+      identity provider to sign in with, and no gateway will make its first
+      API token. To add one, upload your identity file to S3 and update the
+      stack with IdentityFileS3Uri set to it. Then delete the gateway pods
+      one at a time, each after the last one's replacement says Serving in
+      kubectl -n aerolvm-system get aerolnodes: a gateway reads the identity
+      file only when its pod is made.
+    Value: nobody can sign in to this cell
   # The edge, in managed mode. Without a Domain the cell has no public
-  # address: users reach its sandboxes only through Aerol's orchestrator.
+  # address: its gateways' Service is ClusterIP (managed_install), so the
+  # API is reached through a port-forward (Step3Api) or from inside the
+  # cluster (InClusterApiUrl).
   Edge:
     Condition: HasEdge
     Description: The cell's public address. Its gateways serve the API and the sandboxes' links here, behind an internet-facing Network Load Balancer.

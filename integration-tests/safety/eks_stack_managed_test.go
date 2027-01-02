@@ -361,18 +361,25 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 		_, issuer := issuerParts[name]
 		return managed || edge || issuer || name == "InputCheck"
 	}
-	for _, p := range slices.Concat(managedInputNames, edgeInputNames, issuerInputNames) {
+	for _, p := range slices.Concat(managedInputNames, identityInputNames, edgeInputNames, issuerInputNames) {
 		for _, at := range refsTo(stack, p) {
 			name, _, _ := strings.Cut(strings.TrimPrefix(at, "Resources."), ".")
 			if !strings.HasPrefix(at, "Resources.") || skip(name) {
 				continue
 			}
 			// Install's !If [Managed, !Ref <input>, !Ref AWS::NoValue] (or an
-			// edge property's, on HasEdge): the read's path is
-			// that property's, then [1].
+			// edge property's, on HasEdge, or the identity file's, on
+			// HasIdentityFile): the read's path is that property's, then [1].
 			prop, isInstall := strings.CutPrefix(at, "Resources.Install.Properties.")
 			prop, inIf := strings.CutSuffix(prop, ".[1]")
-			if isInstall && inIf && (installManagedProps[prop] == "!Ref "+p || strings.Contains(installEdgeProps[prop][1], p)) {
+			if isInstall && inIf && (installManagedProps[prop] == "!Ref "+p || strings.Contains(installEdgeProps[prop][1], p) ||
+				installIdentityProps[prop][1] == "!Ref "+p) {
+				continue
+			}
+			// The installer's identity policy, the Policies list's fifth item,
+			// which TestEKSStackIdentityFileParts pins as
+			// !If [HasIdentityFile, ..., !Ref AWS::NoValue].
+			if slices.Contains(identityInputNames, p) && strings.HasPrefix(at, "Resources.InstallerRole.Properties.Policies.[4].[1].") {
 				continue
 			}
 			t.Errorf("%s reads %s at %s; only managed mode's resources, InputCheck and Install's managed properties may", name, p, at)
@@ -386,7 +393,7 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 		for _, c := range mappingKeys(node(stack, "Conditions")) {
 			def := node(stack, "Conditions", c)
 			uses := slices.ContainsFunc(refNames(def), func(r string) bool {
-				return slices.Contains(managedInputNames, r) || slices.Contains(edgeInputNames, r) || slices.Contains(issuerInputNames, r)
+				return slices.Contains(managedInputNames, r) || slices.Contains(identityInputNames, r) || slices.Contains(edgeInputNames, r) || slices.Contains(issuerInputNames, r)
 			})
 			if !conds[c] && (uses || slices.ContainsFunc(conditionNames(def), func(o string) bool { return conds[o] })) {
 				conds[c], grew = true, true
@@ -446,13 +453,14 @@ func TestEKSStackManagedModeLeavesADefaultStackAsItWas(t *testing.T) {
 	}
 	// The installer's role, too: its managed policy is the list's second
 	// item, as !If [Managed, ..., !Ref AWS::NoValue], and its edge policy
-	// the third, as !If [HasEdge, ..., !Ref AWS::NoValue], and its issuer
-	// policy the fourth, as !If [CloudIdentity, ..., !Ref AWS::NoValue].
+	// the third, as !If [HasEdge, ..., !Ref AWS::NoValue], its issuer
+	// policy the fourth, as !If [CloudIdentity, ..., !Ref AWS::NoValue], and
+	// its identity file policy the fifth, as !If [HasIdentityFile, ...].
 	pols := node(res, "InstallerRole", "Properties", "Policies")
-	if pols == nil || len(pols.Content) != 4 {
-		t.Fatalf("InstallerRole's Policies must be its own policy, the managed one, the edge one and the issuer one: %s", shown(pols))
+	if pols == nil || len(pols.Content) != 5 {
+		t.Fatalf("InstallerRole's Policies must be its own policy, the managed one, the edge one, the issuer one and the identity file one: %s", shown(pols))
 	}
-	for i, c := range map[int]string{1: "Managed", 2: "HasEdge", 3: "CloudIdentity"} {
+	for i, c := range map[int]string{1: "Managed", 2: "HasEdge", 3: "CloudIdentity", 4: "HasIdentityFile"} {
 		p := pols.Content[i]
 		if p.Tag != "!If" || len(p.Content) != 3 || p.Content[0].Value != c || p.Content[2].Value != "AWS::NoValue" {
 			t.Errorf("InstallerRole's Policies item %d must be !If [%s, <its policy>, !Ref AWS::NoValue]: %s", i, c, shown(p))
@@ -767,16 +775,16 @@ func TestEKSStackManagedInputsAgree(t *testing.T) {
 			group = scalars(node(g, "Parameters"))
 		}
 	}
-	// The edge's inputs come after: Aerol gives Domain and
-	// AcmeDnsHost, or leaves both empty.
-	if want := slices.Concat(managedInputNames, edgeInputNames, issuerInputNames); !slices.Equal(group, want) {
+	// The customer's identity file comes next, then the edge's inputs:
+	// Aerol gives Domain and AcmeDnsHost, or leaves both empty.
+	if want := slices.Concat(managedInputNames, identityInputNames, edgeInputNames, issuerInputNames); !slices.Equal(group, want) {
 		t.Errorf(`the form's group "Managed by Aerol" is %v, want %v in that order`, group, want)
 	}
 	var said []string
 	params := node(stack, "Parameters")
 	for _, p := range mappingKeys(params) {
 		if d := node(params, p, "Description"); d != nil && strings.HasPrefix(d.Value, "Managed by Aerol only.") &&
-			!slices.Contains(edgeInputNames, p) && !slices.Contains(issuerInputNames, p) {
+			!slices.Contains(identityInputNames, p) && !slices.Contains(edgeInputNames, p) && !slices.Contains(issuerInputNames, p) {
 			said = append(said, p)
 		}
 	}

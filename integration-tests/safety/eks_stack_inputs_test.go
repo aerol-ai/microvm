@@ -406,6 +406,23 @@ func TestEKSStackInputCheck(t *testing.T) {
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
 		{name: "an update that keeps managed mode off", request: "Update", props: map[string]string{"MaxWorkers": "9"}, old: map[string]string{"MaxWorkers": "6"},
 			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		// The identity file (check_identity_file, #2819): managed mode only,
+		// on a release whose CLI has k8s install --identity-file.
+		{name: "an identity file in managed mode", props: identityInputs(nil)},
+		{name: "an identity file without managed mode", props: map[string]string{"IdentityFileS3Uri": "s3://my-bucket/aerolvm/identity.yaml", "AerolvmVersion": "0.8.4"},
+			want: []string{"IdentityFileS3Uri is for managed mode (ApiUrl set) only"}, refuse: []string{"cannot take an identity file"}},
+		{name: "an identity file on a release without --identity-file", props: identityInputs(map[string]string{"AerolvmVersion": "0.8.2"}),
+			want: []string{"AerolVM 0.8.2 cannot take an identity file", "needs a release newer than 0.8.3"}},
+		{name: "an identity file on the last release without it", props: identityInputs(map[string]string{"AerolvmVersion": "0.8.3"}),
+			want: []string{"AerolVM 0.8.3 cannot take an identity file"}},
+		{name: "managed mode with no identity file passes", props: managedInputs(nil), refuse: []string{"IdentityFileS3Uri"}},
+		{name: "an update that adds an identity file", request: "Update",
+			props: identityInputs(nil), old: identityInputs(map[string]string{"IdentityFileS3Uri": ""}),
+			aws: map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}}},
+		{name: "an update that adds an identity file on an old release", request: "Update",
+			props: identityInputs(map[string]string{"AerolvmVersion": "0.8.2"}), old: managedInputs(map[string]string{"IdentityFileS3Uri": ""}),
+			aws:  map[string]any{"stack_subnets": []string{"us-east-1a", "us-east-1b", "us-east-1c"}},
+			want: []string{"AerolVM 0.8.2 cannot take an identity file"}},
 		// The edge (check_edge): Domain and AcmeDnsHost come whole from the
 		// enrollment, in managed mode only, and stay as they were made.
 		{name: "the edge in managed mode", props: edgeInputs(nil)},
@@ -671,6 +688,18 @@ func managedInputs(changes map[string]string) map[string]string {
 	return out
 }
 
+// identityInputs is managedInputs with an identity file, on a release
+// whose CLI takes one, with changes.
+func identityInputs(changes map[string]string) map[string]string {
+	out := managedInputs(map[string]string{
+		"IdentityFileS3Uri": "s3://my-bucket/aerolvm/identity.yaml", "AerolvmVersion": "0.8.4",
+	})
+	for k, v := range changes {
+		out[k] = v
+	}
+	return out
+}
+
 // edgeInputs is managedInputs with the edge Aerol gives, with
 // changes.
 func edgeInputs(changes map[string]string) map[string]string {
@@ -737,6 +766,9 @@ func runInputCheck(t *testing.T, stack *yaml.Node, mode string, cases []inputCas
 			"0.7.7":  map[string]string{"values": "worker: {}\n", "crds": ""},
 			// The first release whose CLI installs a managed cell.
 			"0.8.2": map[string]string{"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n" +
+				"cluster:\n  orchestrator:\n    remote:\n      enrollmentTokenSecret: \"\"\n", "crds": "allocatableMemoryMiB:\n"},
+			// A release whose CLI takes an identity file (after 0.8.3).
+			"0.8.4": map[string]string{"values": "worker:\n  firecracker:\n    warmPool:\n      size: 0\n  nitroMode: false\n" +
 				"cluster:\n  orchestrator:\n    remote:\n      enrollmentTokenSecret: \"\"\n", "crds": "allocatableMemoryMiB:\n"},
 		}
 		// The template's default is the release being cut, and that
