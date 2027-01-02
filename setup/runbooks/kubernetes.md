@@ -3124,7 +3124,14 @@ while any of these is true. The condition's message says which.
 - The pod templates the operator reads are not the ones
   `spec.podTemplatesDigest` names (#2803): a `helm upgrade` still being
   applied, or the ConfigMap edited by hand. `ServerPodsCurrent` says
-  `TemplatesNotCurrent`. Apply the chart again to clear it.
+  `TemplatesNotCurrent`. Apply the chart again to clear it. A Helm
+  post-renderer or kustomize step that edits the templates' text holds
+  it for good: install with plain helm, or set the digest to "".
+
+A server that does not serve and runs other settings is made again
+first (#2803): the others must all serve, so quorum holds. After the
+operator upgrade, a restart that was waiting on such a server (one
+whose pod could not start) goes on, and that server is made again.
 
 Reason `Stuck`, with a `CellLimitsStuck` Warning event: the operator
 restarted the server, and its new pod still runs the old caps. Something

@@ -296,6 +296,11 @@ Check the servers after a change:
 kubectl -n <namespace> get aerolcluster/<cluster> -o jsonpath='{.status.conditions[?(@.type=="ServerPodsCurrent")].reason}{": "}{.status.conditions[?(@.type=="ServerPodsCurrent")].message}{"\n"}'
 ```
 
+Good to know, in either mode:
+
+- `report` restarts nothing for the chart's settings. But a control-only cell keeps the roll for the `AerolCluster`'s own server settings (trial caps, fleet keys, join steps), and that roll now makes a drifted server that does not serve again first. So after the operator upgrade, a roll that was waiting on such a server (one whose pod could not start) goes on, and that server is made again. Every other server must still serve, so quorum holds.
+- The digest is of the chart's own render. A Helm post-renderer, kustomize or any step that edits the pod templates' text after Helm makes the ConfigMap differ from it. Then every server restart waits for good, a fleet key rotation and a trial's caps included, and `ServerPodsCurrent` says `TemplatesNotCurrent`. Install with plain `helm`; if you must edit the templates, also set `spec.podTemplatesDigest` to `""` (no check).
+
 Some rules for `roll`:
 
 - A template change alone bumps the `AerolCluster`'s `metadata.generation`: the chart writes a digest of the pod templates into `spec.podTemplatesDigest`. So after a `helm upgrade`, wait for `CellLimitsInSync` to be `True` at the cell's generation, as for any server setting.

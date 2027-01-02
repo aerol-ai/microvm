@@ -787,3 +787,146 @@ func TestChartSettingsMissingVariableIsSaid(t *testing.T) {
 		t.Fatalf("another value: ServerPodsCurrent %s %q", st, msg)
 	}
 }
+
+// serverFieldTable is every field each setting on list S compares, written
+// out here on purpose, not read from the list: a field dropped from the
+// list is still here, changes alone, and fails TestChartSettingsEveryFieldCounts
+// (review of #2821, P3-1). "env:NAME", "vol:NAME", "sa" (the account),
+// "res:requests.cpu" (the role's spec resources), "extraEnv" (a key the
+// chart lists).
+var serverFieldTable = map[string][]string{
+	"cluster.servers.resources": {"res:requests.cpu", "res:requests.memory", "res:limits.cpu", "res:limits.memory"},
+	"worker.extraEnv":           {"extraEnv"},
+	"cluster.join":              {"env:SB_CLUSTER_JOIN_TRUSTED_PROXIES", "env:SB_CLUSTER_JOIN_PROXY_HEADER"},
+	"identity":                  {"env:SB_IDENTITY_ENABLED", "env:SB_TOKEN_MAX_TTL", "env:SB_IDENTITY_FILE", "vol:identity-file"},
+	"cloudIdentity":             {"env:SB_IDENTITY_ISSUER_URL", "env:SB_IDENTITY_ISSUER_BUCKET", "env:SB_IDENTITY_ISSUER_BUCKET_ROLE_ARN"},
+	"audit": {"env:SB_AUDIT_WITNESS_BACKEND", "env:SB_AUDIT_WITNESS_S3_BUCKET", "env:SB_AUDIT_WITNESS_S3_PREFIX", "env:SB_AUDIT_WITNESS_S3_REGION",
+		"env:SB_AUDIT_WITNESS_S3_ENDPOINT", "env:SB_AUDIT_WITNESS_S3_PATH_STYLE", "env:SB_AUDIT_EXPORT_BACKEND", "env:SB_AUDIT_EXPORT_S3_BUCKET",
+		"env:SB_AUDIT_EXPORT_S3_PREFIX", "env:SB_AUDIT_EXPORT_S3_REGION", "env:SB_AUDIT_EXPORT_S3_ENDPOINT", "env:SB_AUDIT_EXPORT_S3_PATH_STYLE",
+		"env:SB_SECRET_AUDIT_EXPORT_URL", "env:SB_SECRET_AUDIT_EXPORT_BEARER_TOKEN", "env:AWS_ACCESS_KEY_ID", "env:AWS_SECRET_ACCESS_KEY",
+		"env:AWS_CA_BUNDLE", "env:SB_MOVE_CARRIES_AUDIT_RECORDS", "vol:aws-ca", "sa"},
+	"cluster.agentSandboxAPI": {"env:SB_AGENT_SANDBOX_API", "env:SB_AGENT_SANDBOX_API_NAMESPACES"},
+	"worker.defaultRuntime":   {"env:SB_CONTAINER_RUNTIME"},
+	"edge.exposeTCP":          {"env:SB_EXPOSE_TCP", "env:SB_TCP_PUBLIC_URL"},
+}
+
+// listFields are the fields setting s names, in the table's form.
+func listFields(s chartSetting) []string {
+	var out []string
+	for _, e := range s.env {
+		out = append(out, "env:"+e)
+	}
+	for _, v := range s.volumes {
+		out = append(out, "vol:"+v)
+	}
+	if s.account {
+		out = append(out, "sa")
+	}
+	if s.resources {
+		out = append(out, "res:requests.cpu", "res:requests.memory", "res:limits.cpu", "res:limits.memory")
+	}
+	if s.extraEnv {
+		out = append(out, "extraEnv")
+	}
+	return out
+}
+
+// setField sets one table field to value v (1 or 2) in a template, or in
+// the spec resources res points at.
+func setField(t *testing.T, field string, tpl *corev1.PodTemplateSpec, res *corev1.ResourceRequirements, v int) {
+	t.Helper()
+	kind, name, _ := strings.Cut(field, ":")
+	switch kind {
+	case "env":
+		setAgentEnv(tpl, name, fmt.Sprintf("10.%d.0.0/24", v))
+	case "extraEnv":
+		tpl.Annotations = map[string]string{AnnotationExtraEnvKeys: "SB_LOG_LEVEL"}
+		setAgentEnv(tpl, "SB_LOG_LEVEL", fmt.Sprint(v))
+	case "vol":
+		tpl.Spec.Volumes = append(tpl.Spec.Volumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{
+			ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: fmt.Sprint("cm-", v)}}}})
+	case "sa":
+		tpl.Spec.ServiceAccountName = fmt.Sprint("account-", v)
+	case "res":
+		which, rname, _ := strings.Cut(name, ".")
+		list := &res.Requests
+		if which == "limits" {
+			list = &res.Limits
+		}
+		if *list == nil {
+			*list = corev1.ResourceList{}
+		}
+		(*list)[corev1.ResourceName(rname)] = resource.MustParse(fmt.Sprint(v))
+	default:
+		t.Fatalf("field %q", field)
+	}
+}
+
+// Every field of every setting on list S counts: each one in the table,
+// changed alone, is drift on its setting and no other; and every field the
+// list names has its row, so a field added to the list needs one (review
+// of #2821, P3-1).
+func TestChartSettingsEveryFieldCounts(t *testing.T) {
+	base, err := ParsePodTemplate(serverTemplates(t).Data[TemplateServer])
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := server("prod-server-0", v1.StateServing)
+	if len(serverFieldTable) != len(serverChartSettings) {
+		t.Fatalf("the table has %d settings, the list %d", len(serverFieldTable), len(serverChartSettings))
+	}
+	for _, s := range serverChartSettings {
+		fields, ok := serverFieldTable[s.values]
+		if !ok {
+			t.Fatalf("%s: no row in the table", s.values)
+		}
+		for _, f := range listFields(s) {
+			if !slices.Contains(fields, f) {
+				t.Errorf("%s: the list compares %s, which the table does not name", s.values, f)
+			}
+		}
+		for _, f := range fields {
+			made, now := base.DeepCopy(), base.DeepCopy()
+			c0, c1 := localChartCell(), localChartCell()
+			setField(t, f, made, &c0.Spec.Servers.Resources, 1)
+			setField(t, f, now, &c1.Spec.Servers.Resources, 2)
+			pod, err := Stamp(*made, StampInput{Cluster: c0, Node: n, Namespace: testNS, Version: c0.Spec.Version, PVC: PVCName(n.Name),
+				JoinURL: testJoinURL, JoinCA: testJoinCA})
+			if err != nil {
+				t.Fatal(err)
+			}
+			settings, _, why := (&serverChart{tpl: *now, ok: true}).drift(c1, n, pod, false)
+			if why != "" || !slices.Equal(settings, []string{s.values}) {
+				t.Errorf("%s, %s changed alone: drift %v %q", s.values, f, settings, why)
+			}
+		}
+	}
+}
+
+// A key the operator sets from the spec is the spec's to roll, not the
+// chart's, even when worker.extraEnv lists it: a pod made under the old
+// spec value really differs from one made now, and still no chart setting
+// drifts (review of #2821, P3-2: ownedByOperator).
+func TestChartSettingsOperatorSetKeyFromAnOldSpec(t *testing.T) {
+	keyed := func(tpl *corev1.PodTemplateSpec) {
+		tpl.Annotations = map[string]string{AnnotationExtraEnvKeys: envLinkEndpoints}
+		setAgentEnv(tpl, envLinkEndpoints, "from-the-values.example:443")
+	}
+	cm := serverTemplates(t, keyed)
+	tpl, err := ParsePodTemplate(cm.Data[TemplateServer])
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := controlOnlyChartCell()
+	old.Spec.Orchestrator.ControlOnly.LinkEndpoints = []string{"link-a.cell-1.example:443"}
+	pod := chartPod(t, old, cm, "prod-server-1", "pod-1")
+	now := controlOnlyChartCell()
+	now.Spec.Orchestrator.ControlOnly.LinkEndpoints = []string{"link-b.cell-1.example:443"}
+	if podEnv(pod, []string{envLinkEndpoints})[envLinkEndpoints] != "link-a.cell-1.example:443" {
+		t.Fatalf("the pod was not made with the old spec's value: %v", podEnv(pod, []string{envLinkEndpoints}))
+	}
+	settings, _, why := (&serverChart{tpl: tpl, ok: true}).drift(now, server("prod-server-1", v1.StateServing), pod, false)
+	if why != "" || len(settings) != 0 {
+		t.Fatalf("an operator-set key read as the chart's: drift %v %q", settings, why)
+	}
+}
