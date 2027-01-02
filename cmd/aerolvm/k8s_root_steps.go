@@ -51,7 +51,7 @@ func k8sRootByCertManager(ctx context.Context, env k8sEnv, caNS string, old *x50
 	if err != nil {
 		return nil, err
 	}
-	asked.key = old.RawSubjectPublicKeyInfo
+	asked.key, asked.subject = old.RawSubjectPublicKeyInfo, old.RawSubject
 	say("aerolvm: asked cert-manager to issue Certificate %s/%s again; waiting for Secret %s/%s", caNS, k8sRootCertificate, caNS, k8sRootSecret)
 	certs, err := k8sWaitCerts(ctx, env, caNS, k8sRootSecret, "tls.crt", func(c []*x509.Certificate) bool {
 		return len(c) > 0 && c[0].NotAfter.After(old.NotAfter)
@@ -104,7 +104,7 @@ func k8sDataPlaneCAUnder(ctx context.Context, env k8sEnv, caNS string, root *x50
 	if err != nil {
 		return nil, err
 	}
-	asked.key = dpKey
+	asked.key, asked.subject = dpKey, tls[0].RawSubject
 	say("aerolvm: asked cert-manager to issue Certificate %s/%s again under the renewed root; waiting", caNS, k8sDataPlaneCA)
 	if _, err := k8sWaitCerts(ctx, env, caNS, k8sDataPlaneCA, "ca.crt", func(c []*x509.Certificate) bool {
 		return len(c) > 0 && bytes.Equal(c[0].Raw, root.Raw)
@@ -207,9 +207,12 @@ type k8sAsked struct {
 	rev int
 	// ours: the Issuing condition is renew's, so that request is too.
 	ours bool
-	// key is the CA's key (DER SubjectPublicKeyInfo): the request must be
-	// on it.
-	key []byte
+	// key is the CA's key (DER SubjectPublicKeyInfo) and subject its name
+	// (DER): the request must be on that key, for that name. A request
+	// for another name would be an edit of the Certificate made between
+	// renew's ask and cert-manager's request; for the data-plane CA no
+	// later check would see it.
+	key, subject []byte
 }
 
 // k8sApprover approves the CertificateRequest a renew's ask made, and no
@@ -277,7 +280,7 @@ func (a *k8sApprover) round(ctx context.Context) error {
 				a.account = "system:serviceaccount:" + found.namespace + ":" + found.account
 			}
 		}
-		if why := r.check(name, a.account, a.asked.key); why != "" {
+		if why := r.check(name, a.account, a.asked.key, a.asked.subject); why != "" {
 			return stop(why)
 		}
 		conds := append(r.Status.Conditions, map[string]any{
@@ -336,7 +339,7 @@ func (r k8sRenewRequest) verdict() string {
 }
 
 // check says what makes r not the request renew caused for cert, or "".
-func (r k8sRenewRequest) check(cert, account string, key []byte) string {
+func (r k8sRenewRequest) check(cert, account string, key, subject []byte) string {
 	owned := false
 	for _, o := range r.Metadata.OwnerReferences {
 		owned = owned || o.Kind == "Certificate" && o.Name == cert
@@ -361,6 +364,9 @@ func (r k8sRenewRequest) check(cert, account string, key []byte) string {
 	}
 	if !bytes.Equal(csr.RawSubjectPublicKeyInfo, key) {
 		return "asks for another key than the CA's"
+	}
+	if !bytes.Equal(csr.RawSubject, subject) {
+		return fmt.Sprintf("asks for another name (%q) than the CA's", csr.Subject)
 	}
 	return ""
 }

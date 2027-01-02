@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -66,7 +67,13 @@ func cmCertJSON(policy string, conds ...string) string {
 // data-plane CA (revision 4, on key).
 func cmRequest(t *testing.T, key *ecdsa.PrivateKey, edit func(m map[string]any)) string {
 	t.Helper()
-	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "AerolVM test data plane"}}, key)
+	return cmRequestNamed(t, key, "AerolVM test data plane", edit)
+}
+
+// cmRequestNamed is cmRequest with its CSR for the name cn.
+func cmRequestNamed(t *testing.T, key *ecdsa.PrivateKey, cn string, edit func(m map[string]any)) string {
+	t.Helper()
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: cn}}, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,6 +147,9 @@ func TestK8sRootRenewApprovesItsOwnRequest(t *testing.T) {
 		}), want: `names issuer ClusterIssuer "someone-elses"`},
 		{name: "not owned by the Certificate", req: cmRequest(t, dpKey, func(m map[string]any) { m["metadata"].(map[string]any)["ownerReferences"] = []any{} }), want: "is not owned by the Certificate"},
 		{name: "on another key", req: cmRequest(t, other, nil), want: "asks for another key than the CA's"},
+		// The Certificate edited between renew's ask and cert-manager's
+		// request: on the CA's key, for another name.
+		{name: "for another name", req: cmRequestNamed(t, dpKey, "someone else's CA", nil), want: `asks for another name ("CN=someone else's CA") than the CA's`},
 		{name: "denied", req: cmRequest(t, dpKey, func(m map[string]any) {
 			m["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Denied", "status": "True"}}}
 		}), want: "was denied"},
@@ -191,6 +201,7 @@ func TestK8sApproverStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	spki, _ := x509.MarshalPKIXPublicKey(&dpKey.PublicKey)
+	subject, _ := asn1.Marshal(pkix.Name{CommonName: "AerolVM test data plane"}.ToRDNSequence())
 	for _, tc := range []struct {
 		name, fail, list, want string
 		command                bool
@@ -216,7 +227,7 @@ func TestK8sApproverStops(t *testing.T) {
 				}
 				return inner(ctx, args...)
 			}
-			a := &k8sApprover{env: env, asked: &k8sAsked{ns: "cert-manager", name: k8sDataPlaneCA, rev: 4, ours: true, key: spki}, say: func(string, ...any) {}}
+			a := &k8sApprover{env: env, asked: &k8sAsked{ns: "cert-manager", name: k8sDataPlaneCA, rev: 4, ours: true, key: spki, subject: subject}, say: func(string, ...any) {}}
 			err := a.round(context.Background())
 			if err == nil || !strings.Contains(err.Error(), tc.want) || tc.command != strings.Contains(err.Error(), "cmctl approve -n cert-manager aerolvm-data-plane-ca-4") {
 				t.Fatalf("err %v; want %q, the command %v", err, tc.want, tc.command)
@@ -630,7 +641,9 @@ func TestK8sRootRenewDataPlaneCAFailures(t *testing.T) {
 	// copy of the root on the same key is not the one renew wrote.
 	t.Run("a ca.crt that moves to another copy on the same key", func(t *testing.T) {
 		f, key, _, _ := rootRenewFake(t, 200*24*time.Hour)
-		der, err := k8sRootCert(key, nil, "k3s-lab", instNow.Add(-48*time.Hour))
+		// It ends later than the renewed one: a wait by date, or by key,
+		// would take it.
+		der, err := k8sRootCert(key, nil, "k3s-lab", instNow.Add(48*time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}
