@@ -436,7 +436,9 @@ func TestClusterTLSReloadFailsClosed(t *testing.T) {
 		if err != nil || ct.live.Load() == nil {
 			t.Fatalf("the first pass reads the files: %v", err)
 		}
-		if again, err := ct.certificateForHandshake(); err != nil || again != first {
+		// The same certificate; maybe read again, as the stat mark holds the
+		// file's access time on Linux and the first read moved it.
+		if again, err := ct.certificateForHandshake(); err != nil || !slices.Equal(again.Certificate[0], first.Certificate[0]) {
 			t.Fatalf("an unchanged second pass: %v", err)
 		}
 		// A loaded ca.crt that is not a CA bundle: the pass cannot compare,
