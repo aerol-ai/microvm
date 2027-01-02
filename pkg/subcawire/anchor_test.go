@@ -144,6 +144,14 @@ func TestSelfSigned(t *testing.T) {
 	if SelfSigned(rootCopy(t, key, 1, at, nil, nil, other)) {
 		t.Error("a certificate naming itself but signed by another key is not self-signed")
 	}
+	// Signed by its own key, but naming another issuer: the signature half
+	// alone would pass it (#2818 review). A template as the parent, so the
+	// issuer's name is another while the signing key is the certificate's
+	// own.
+	otherIssuer := &x509.Certificate{Subject: pkix.Name{CommonName: "another issuer"}}
+	if SelfSigned(rootCopy(t, key, 1, at, nil, otherIssuer, key)) {
+		t.Error("a certificate signed by its own key but naming another issuer is not self-signed")
+	}
 	if SelfSigned(nil) {
 		t.Error("nil is not self-signed")
 	}
