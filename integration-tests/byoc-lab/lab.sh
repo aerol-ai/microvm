@@ -27,7 +27,7 @@
 #              it (root_wait: it pins the gateways' root and has its
 #              identity file answer), and prints how long that took
 #   check      only443, members, create-exec, tokens, failover, drain, previews,
-#              abandoned, signin and signin-pending
+#              abandoned, signin, signin-pending and cli-signin
 #   only443    a pod in B reaches A through the forwarders on 443, and none
 #              of A's own ports: B's nodes carry a firewall (chain BYOC-LAB,
 #              the customer's) that lets out only 443 and DNS, and nothing
@@ -72,6 +72,16 @@
 #              gets 401 at
 #              a B gateway while one through Dex gets 200; then it is
 #              withdrawn
+#   cli-signin the managed-cell guide's token path with the aerolvm CLI
+#              (#2819): a B gateway's discovery offers the guide's
+#              sign-in (an issuer with a CLI client); B's admin signs in
+#              with B's identity provider, `aerolvm login --token-stdin`
+#              at a B gateway takes that sign-in, `aerolvm token create`
+#              makes an API token there, and that token alone makes a
+#              sandbox that runs a command. The guide's browser or
+#              device sign-in cannot be automated: Dex's password grant
+#              gives the same ID token. Builds the CLI from this
+#              checkout (needs go)
 #   upgrade    a second build; A's spec.version raised alone: the cell rolls
 #              B's nodes too, B follows with its spec.version still on the
 #              old one and rolls nothing back
@@ -903,6 +913,7 @@ issuers:
     url: $dex_issuer
     jwks_file: /etc/aerolvm/identity/jwks.json
     audiences: [byoc-lab]
+    clients: { cli: byoc-lab }
     claims: { username: email }
 bindings:
   - issuer: byoc-lab-dex
@@ -1333,6 +1344,76 @@ b_identity() {
       j "str(d['aerolvm_identity_file_approved_version']) + ' ' + ','.join(sorted(d['aerolvm_identity_file_info']))" 2>/dev/null)" || out=unread
     printf '%s %s\n' "$node" "${out:-unread}"
   done < <(b_nodes) | sort
+}
+
+# check_cli_signin (#2819): the managed-cell guide's Step 3 by the guide's
+# token path, with the aerolvm CLI a customer runs. The guide's own
+# `aerolvm login` signs in through a browser or a device code, which
+# cannot run here. So the step checks that a B gateway offers that
+# sign-in (its discovery document lists an issuer with a CLI client,
+# without which login offers none), then takes the token path: Dex's
+# password grant gives the ID token that sign-in would, and `aerolvm login
+# --token-stdin` at a B gateway takes it (stdin, never the command line).
+# `aerolvm token create` makes an API token there, which the gateway
+# signs. Then that token alone makes a sandbox through a B gateway and
+# runs a command in it. The CLI runs with PATH and HOME only (env -i), and
+# keeps its login in a config folder of its own under the state folder:
+# no AEROLVM_* or SB_* setting of the caller's shell reaches it.
+check_cli_signin() {
+  local cli="$sd/aerolvm-cli" cfg="$sd/cli-config" port out rc id tok key
+  local -a clean=(env -i PATH="$PATH" HOME="${HOME:-$sd}" XDG_CONFIG_HOME="$cfg")
+  if ! command -v go >/dev/null 2>&1; then
+    step 1 "cli-signin: build the aerolvm CLI" "needs go on PATH"
+    return
+  fi
+  if ! out="$(cd "$ROOT" && go build -o "$cli" ./cmd/aerolvm 2>&1)"; then
+    step 1 "cli-signin: build the aerolvm CLI" "$(tail -3 <<<"$out")"
+    return
+  fi
+  port="$(reach b)" || { step 1 "cli-signin: reach a B gateway" "no port-forward"; return; }
+  # What the guide's `aerolvm login` reads first: it offers a sign-in only
+  # for an issuer with a CLI client (cmd/aerolvm cliIssuers). B's file
+  # names one (identity_file). Not needed by the token path below, so a
+  # miss is reported and the step goes on.
+  out="$(curl -s --max-time 30 "http://127.0.0.1:$port/.well-known/aerolvm-auth" || true)"
+  rc=0
+  [[ "$(j "[i.get('name') for i in (d.get('issuers') or []) if d.get('identity_enabled') and (i.get('clients') or {}).get('cli') == 'byoc-lab']" <<<"$out" 2>/dev/null)" == "['byoc-lab-dex']" ]] || rc=1
+  step "$rc" "cli-signin: a B gateway offers the guide's sign-in (an issuer with a CLI client)" "$(cut -c1-200 <<<"$out")"
+  dex_login || { step 1 "cli-signin: sign in with B's identity provider" "no ID token from Dex"; return; }
+  mkdir -p "$cfg"
+  rc=0
+  out="$(sed -n 's/^Authorization: Bearer //p' "$sd/auth-dex" |
+    "${clean[@]}" "$cli" login "http://127.0.0.1:$port" --name byoc-b --token-stdin 2>&1)" || rc=1
+  rm -f "$sd/auth-dex"
+  step "$rc" "cli-signin: aerolvm login at a B gateway takes B's identity provider's sign-in" "$(tail -2 <<<"$out")"
+  ((rc)) && return
+  # The token is stdout's only line; the notes go to stderr.
+  rc=0
+  tok="$("${clean[@]}" "$cli" token create --name "byoc-lab-cli-$(date +%s)" \
+    --role runner --team byoc --expires-in 1h 2>"$sd/cli-token-err")" || rc=1
+  [[ "$tok" == avm_* ]] || rc=1
+  step "$rc" "cli-signin: aerolvm token create makes an API token at the B gateway" "$(tail -2 "$sd/cli-token-err" 2>/dev/null)"
+  ((rc)) && return
+  token_file cli-token "$tok"
+  tok=""
+  key="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  out="$(curl -s --max-time 120 -H "@$sd/cli-token" -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
+    -X POST "http://127.0.0.1:$port/v1/sandboxes" -d '{"image":"'"$sandbox_image"'","runtime":"docker","container_command":["sleep","36000"]}' || true)"
+  rc=0
+  id="$(j "d['id']" <<<"$out" 2>/dev/null)" || rc=1
+  step "$rc" "cli-signin: that token makes a sandbox through a B gateway" "$(cut -c1-200 <<<"$out")"
+  if ((rc == 0)); then
+    # The sandbox's shell works the sum out: the answer is not the command.
+    # shellcheck disable=SC2016
+    out="$(curl -s --max-time 120 -H "@$sd/cli-token" -H 'Content-Type: application/json' \
+      -X POST "http://127.0.0.1:$port/v1/sandboxes/$id/toolbox/process/execute" -d '{"command":"echo byoc-$((40+2))"}' || true)"
+    rc=0
+    grep -q byoc-42 <<<"$out" || rc=1
+    step "$rc" "cli-signin: the sandbox runs a command with that token" "$(cut -c1-200 <<<"$out")"
+    curl -s -o /dev/null --max-time 60 -H "@$sd/cli-token" -X DELETE "http://127.0.0.1:$port/v1/sandboxes/$id" || true
+  fi
+  # The token ends within the hour it was made for; the folder goes with down.
+  rm -f "$sd/cli-token"
 }
 
 # check_signin (#2168): a sign-in change on Aerol's path (planned: Aerol
@@ -3372,7 +3453,7 @@ if [[ $# -eq 0 ]] && (return 0 2>/dev/null); then return 0; fi
 for s in "$@"; do
   case "$s" in
     up) up ;;
-    check) check_only443; check_members; check_create_exec; check_tokens; check_failover; check_drain; check_previews; check_abandoned; check_signin; check_signin_pending ;;
+    check) check_only443; check_members; check_create_exec; check_tokens; check_failover; check_drain; check_previews; check_abandoned; check_signin; check_signin_pending; check_cli_signin ;;
     only443) check_only443 ;;
     onlyproxy) check_onlyproxy ;;
     members) check_members ;;
@@ -3384,6 +3465,7 @@ for s in "$@"; do
     abandoned) check_abandoned ;;
     signin) check_signin ;;
     signin-pending) check_signin_pending ;;
+    cli-signin) check_cli_signin ;;
     logs) logs ;;
     upgrade) check_upgrade ;;
     netem) netem ;;
