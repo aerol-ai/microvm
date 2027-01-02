@@ -2392,11 +2392,16 @@ exits 1. --dry-run prints each delete instead.
 
 install makes a new cell's root CA on this machine, with path length 1,
 and writes it to Secret aerolvm-root-ca in cert-manager's namespace
-(create only). A root cert-manager made for an older install stays, and
-cert-manager renews it. root renew re-signs a root the install made with
-its own key for 10 more years, and updates that Secret and the chain
-Secret aerolvm-data-plane-ca-chain. --dry-run reads the certificate only,
-prints when it expires, and says to renew when less than a year is left.
+(create only). A root cert-manager made for an older install stays.
+root renew renews the root on its own key: a root the install made is
+re-signed here for 10 more years; one cert-manager made is issued again
+by cert-manager, on the same key. Then it has cert-manager issue the
+data-plane CA again under the renewed root and waits for it, so new
+gateway and worker certificates carry the renewed root, updates the
+chain Secret aerolvm-data-plane-ca-chain, and notes the renewal on the
+install record. Each step looks first: run it again after any stop.
+--dry-run reads the certificate only, prints when it expires, and says
+to renew when less than 2 years are left.
 
 Usage: aerolvm k8s verify [--namespace aerolvm] [--worker-namespace <ns>]
                           [--release aerolvm] [--cluster <name>]

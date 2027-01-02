@@ -136,6 +136,19 @@ func (f *instFake) kubectl(_ context.Context, stdin []byte, args ...string) ([]b
 		if out, msg, partial := strings.Cut(ans[n], "\x00!"); partial {
 			return nil, &kubectlError{msg: msg, stdout: []byte(out)}
 		}
+		if ans[n] == "!ROOT-CA-B64" {
+			// The root's certificate as the run last wrote it (root renew,
+			// #2797): what cert-manager puts in a CA's ca.crt once it issued
+			// it again under that root.
+			if len(f.rootDocs) == 0 {
+				return nil, errors.New("no root written yet")
+			}
+			var d struct {
+				Data map[string]string `json:"data"`
+			}
+			_ = json.Unmarshal(f.rootDocs[len(f.rootDocs)-1], &d)
+			return []byte(d.Data["tls.crt"]), nil
+		}
 		if ans[n] == "!ECHO-STDIN" {
 			// The worst kubectl: its error quotes what it was sent.
 			return nil, &kubectlError{msg: "kubectl " + key + ": error: error parsing STDIN: " + string(stdin)}

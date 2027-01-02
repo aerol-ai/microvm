@@ -368,7 +368,10 @@ func TestCAPinsAtBoot(t *testing.T) {
 	}
 	// Its own certificate no longer chaining to ca.crt fails too.
 	broken := w.load(t, w.data, "wkr-broken", JoinRoleWorker)
+	// The boot read is also the first reload pass (tls_reload.go), so the
+	// pool in force is its copy: take both away.
 	broken.caPool = x509.NewCertPool()
+	broken.live.Store(nil)
 	if _, err := broken.loadPins([]byte(`{"orchestrator":["` + w.aerol.pin() + `"],"data_plane":["` + w.data.pin() + `"]}`)); err == nil {
 		t.Fatal("pins taken for a certificate that does not verify")
 	}
@@ -535,16 +538,31 @@ func TestCAPinsOff(t *testing.T) {
 	}
 	tr := newInternalTransport(cli)
 	ct.trackTransport(tr)
-	if tr.DialTLSContext != nil {
-		t.Fatal("a transport tracked with no pins")
+	// A node loaded from files reads ca.crt again (#2797), so its
+	// transports dial through clientConn for the pool in force, pins or
+	// not; one that reads no files is not tracked without pins.
+	if tracked := tr.DialTLSContext != nil; tracked != ct.reloads() {
+		t.Fatalf("a transport with no pins tracked = %v, want %v (reads ca.crt again)", tracked, ct.reloads())
+	}
+	bare := &ClusterTLS{caPool: ct.caPool}
+	tr2 := newInternalTransport(cli)
+	bare.trackTransport(tr2)
+	if tr2.DialTLSContext != nil {
+		t.Fatal("a transport tracked with no pins and no files")
 	}
 	ln, err := ct.listen("tcp", "127.0.0.1:0", srv)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	if _, ok := ln.(*pinnedListener); ok {
-		t.Fatal("a tracked listener with no pins")
+	// Its connections go through serverConn for the pool in force when the
+	// node reads ca.crt again (#2797); serverConn tracks nothing without
+	// pins (conns stays nil).
+	if _, ok := ln.(*pinnedListener); ok != ct.reloads() {
+		t.Fatalf("a wrapped listener with no pins = %v, want %v (reads ca.crt again)", ok, ct.reloads())
+	}
+	if ct.conns != nil {
+		t.Fatal("connections tracked with no pins")
 	}
 	go func() {
 		c, err := ln.Accept()

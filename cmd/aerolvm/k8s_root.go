@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -18,6 +19,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/aerol-ai/microvm/pkg/subcawire"
 )
 
 // The cell's root CA, as the managed install makes it (#2783).
@@ -52,8 +55,13 @@ const (
 	k8sRootLabel      = "app.kubernetes.io/managed-by"
 	k8sRootMaxPathLen = 1
 	k8sRootLife       = 87600 * time.Hour
-	// k8sRootRenewWithin is when renew --dry-run says to renew now.
-	k8sRootRenewWithin = 365 * 24 * time.Hour
+	// k8sRootRenewWithin is when renew --dry-run says to renew now: two
+	// years, so the cell's copies (the orchestrator side's on its next
+	// sub-CA renewal, #2797) move long before the old root ends.
+	k8sRootRenewWithin = 2 * 365 * 24 * time.Hour
+	// k8sRootFresh: a root signed this recently is not signed again, so a
+	// renew that stopped after the root goes on at the data-plane CA.
+	k8sRootFresh = 24 * time.Hour
 )
 
 // k8sSerialRand is where a root's serial number comes from. A test swaps
@@ -61,9 +69,9 @@ const (
 // 1.26 the crypto calls themselves ignore the reader they are given.
 var k8sSerialRand io.Reader = rand.Reader
 
-// k8sRootCert self-signs a root CA on key: path length 1, ten years from
-// an hour ago. subject is the old root's raw subject on a renewal (so the
-// name stays byte for byte), or nil for a new root of cell.
+// k8sRootCert self-signs a new root CA for cell on key: path length 1,
+// ten years from an hour ago. subject, when set, is a raw subject to use
+// as is. A renewal is k8sRootRenewal: the old root's own limits.
 func k8sRootCert(key *ecdsa.PrivateKey, subject []byte, cell string, now time.Time) ([]byte, error) {
 	serial, err := rand.Int(k8sSerialRand, new(big.Int).Lsh(big.NewInt(1), 127))
 	if err != nil {
@@ -80,6 +88,45 @@ func k8sRootCert(key *ecdsa.PrivateKey, subject []byte, cell string, now time.Ti
 	}
 	return x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 }
+
+// k8sRootRenewal self-signs old again on key, ten years from an hour ago:
+// the same name, key id and limits, with a new serial and new dates. A
+// renewal is the same root with new dates, so the limits come from old,
+// not from today's k8sRootCert: a root an older install made keeps its
+// own, and every running process that trusts old takes the renewal
+// (subcawire.SameLimits). The limit extensions (basic constraints, key
+// usage, extended key usage, name constraints) are copied byte for byte:
+// the fields alone, encoded again, need not give the same bytes.
+func k8sRootRenewal(old *x509.Certificate, key *ecdsa.PrivateKey, now time.Time) ([]byte, error) {
+	serial, err := rand.Int(k8sSerialRand, new(big.Int).Lsh(big.NewInt(1), 127))
+	if err != nil {
+		return nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		RawSubject:   old.RawSubject,
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(k8sRootLife),
+		SubjectKeyId: old.SubjectKeyId,
+		// As old has them, for crypto/x509's own checks; the extensions
+		// below are what the certificate carries.
+		IsCA: old.IsCA, BasicConstraintsValid: old.BasicConstraintsValid,
+		MaxPathLen: old.MaxPathLen, MaxPathLenZero: old.MaxPathLenZero,
+		KeyUsage: old.KeyUsage, ExtKeyUsage: old.ExtKeyUsage, UnknownExtKeyUsage: old.UnknownExtKeyUsage,
+	}
+	for _, e := range old.Extensions {
+		for _, id := range k8sRootLimitExtensions {
+			if e.Id.Equal(id) {
+				tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, e)
+			}
+		}
+	}
+	return x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+}
+
+// k8sRootLimitExtensions are the extensions that set what a root may sign
+// (as subcawire.SameLimits compares them).
+var k8sRootLimitExtensions = []asn1.ObjectIdentifier{{2, 5, 29, 19}, {2, 5, 29, 15}, {2, 5, 29, 37}, {2, 5, 29, 30}}
 
 // k8sRootSecretDoc is the root's Secret as JSON, for kubectl create (or,
 // with rv, replace) -f -. It is built in a byte buffer, not from strings,
@@ -330,18 +377,22 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 	if err != nil {
 		return fmt.Errorf("reading Certificate %s/aerolvm-root: %w", caNS, err)
 	}
-	if strings.TrimSpace(string(raw)) != "" {
-		return fmt.Errorf("cert-manager renews this cell's root (Certificate %s/aerolvm-root, made by an install from before v0.8.3): there is nothing to renew by hand", caNS)
-	}
-	if mark.data["root"] != k8sRootOwn {
-		return fmt.Errorf("the install record (%s/%s) does not say this install made Secret %s/%s: it is not renewed here", k8sMarkerNS, mark.name, caNS, k8sRootSecret)
-	}
-	by, err := env.kubectl(ctx, "-n", caNS, "get", "secret", k8sRootSecret, "-o", `jsonpath={.metadata.labels.app\.kubernetes\.io/managed-by}`)
-	if err != nil {
-		return fmt.Errorf("reading Secret %s/%s: %w", caNS, k8sRootSecret, err)
-	}
-	if err := k8sRootMadeHere(caNS, string(by)); err != nil {
-		return err
+	// A root cert-manager made (installs before v0.8.3) is renewed by
+	// cert-manager, at two thirds of its life or when renew asks; either
+	// way the data-plane CA and the chain Secret keep the old copy until
+	// renew moves them (#2797).
+	managed := strings.TrimSpace(string(raw)) != ""
+	if !managed {
+		if mark.data["root"] != k8sRootOwn {
+			return fmt.Errorf("the install record (%s/%s) does not say this install made Secret %s/%s: it is not renewed here", k8sMarkerNS, mark.name, caNS, k8sRootSecret)
+		}
+		by, err := env.kubectl(ctx, "-n", caNS, "get", "secret", k8sRootSecret, "-o", `jsonpath={.metadata.labels.app\.kubernetes\.io/managed-by}`)
+		if err != nil {
+			return fmt.Errorf("reading Secret %s/%s: %w", caNS, k8sRootSecret, err)
+		}
+		if err := k8sRootMadeHere(caNS, string(by)); err != nil {
+			return err
+		}
 	}
 	certB64, err := env.kubectl(ctx, "-n", caNS, "get", "secret", k8sRootSecret, "-o", `jsonpath={.data.tls\.crt}`)
 	if err != nil {
@@ -360,17 +411,81 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 		old.NotAfter.UTC().Format(time.RFC3339), int(left.Hours()/24))
 	if o.dryRun {
 		if left < k8sRootRenewWithin {
-			fmt.Fprintln(out, "less than a year left: renew it now")
+			fmt.Fprintln(out, "less than 2 years left: renew it now")
 		}
-		fmt.Fprintf(out, "would re-sign it with its own key for 10 more years, and update Secret %s/%s (tls.crt, ca.crt) and Secret %s/%s (ca.crt)\n",
-			caNS, k8sRootSecret, o.namespace, k8sChainSecret)
+		switch {
+		case now.Sub(old.NotBefore) < k8sRootFresh:
+			fmt.Fprintf(out, "it was signed within the last day: would not sign it again\n")
+		case managed:
+			fmt.Fprintf(out, "would ask cert-manager to issue Certificate %s/aerolvm-root again, on the same key, and update Secret %s/%s\n", caNS, caNS, k8sRootSecret)
+		default:
+			fmt.Fprintf(out, "would re-sign it with its own key for 10 more years, and update Secret %s/%s (tls.crt, ca.crt)\n", caNS, k8sRootSecret)
+		}
+		fmt.Fprintf(out, "would then ask cert-manager to issue Certificate %s/aerolvm-data-plane-ca again under it, wait for it, and update Secret %s/%s (ca.crt)\n",
+			caNS, o.namespace, k8sChainSecret)
 		return nil
 	}
 
+	// 1. The root, on its own key. One signed within the last day is not
+	// signed again: a renew that stopped after this step goes on.
+	fresh, how := old, "unchanged"
+	switch {
+	case now.Sub(old.NotBefore) < k8sRootFresh:
+		say("aerolvm: the root in Secret %s/%s was signed %s: not signed again", caNS, k8sRootSecret, old.NotBefore.UTC().Format(time.RFC3339))
+	case managed:
+		if fresh, err = k8sRootByCertManager(ctx, env, caNS, old, now, say); err != nil {
+			return err
+		}
+		how = "cert-manager"
+	default:
+		if fresh, err = k8sRootResign(ctx, env, caNS, old, now, say); err != nil {
+			return err
+		}
+		how = "re-signed"
+	}
+
+	// 2. The data-plane CA, signed again under the renewed root: the
+	// gateways' and workers' certificates take their ca.crt from its
+	// Secret, so until it moves, a node issued after the renewal still
+	// gets the old copy.
+	dp, err := k8sDataPlaneCAUnder(ctx, env, caNS, fresh, now, say)
+	if err != nil {
+		return fmt.Errorf("the root is renewed, but %v: run renew again", err)
+	}
+
+	// 3. The chain Secret: the data-plane CA, then the root (certificates
+	// only), as the install wrote it. Last, so the operator, which has the
+	// nodes' certificates issued again once it sees a newer root here, never
+	// asks before the data-plane CA carries it.
+	var chain bytes.Buffer
+	_ = pem.Encode(&chain, &pem.Block{Type: "CERTIFICATE", Bytes: dp.Raw})
+	_ = pem.Encode(&chain, &pem.Block{Type: "CERTIFICATE", Bytes: fresh.Raw})
+	i := &k8sInstaller{env: env, o: &k8sInstallOptions{kubeContext: o.kubeContext, namespace: o.namespace, release: o.release, fieldManager: "aerolvm-install"},
+		say: say, plan: out}
+	if err := i.secret(ctx, o.namespace, k8sChainSecret, "ca.crt", chain.Bytes(), false); err != nil {
+		return fmt.Errorf("the root is renewed, but writing Secret %s/%s failed (%v): run renew again", o.namespace, k8sChainSecret, err)
+	}
+	say("aerolvm: updated Secret %s/%s with the renewed root", o.namespace, k8sChainSecret)
+
+	// 4. The record: on the install record, what moved and when.
+	if err := k8sRecordRootRenewal(ctx, env, mark.name, mark.data, old, fresh, how, now); err != nil {
+		return fmt.Errorf("every copy moved, but writing the record on ConfigMap %s/%s failed (%v): run renew again", k8sMarkerNS, mark.name, err)
+	}
+	return nil
+}
+
+// k8sRootResign re-signs the root this install made with its own key, for
+// ten more years, and writes it to the root's Secret (tls.crt and ca.crt)
+// with the resourceVersion it read, so a Secret changed in between stops
+// it. The key is read over kubectl's stdout and goes back on its stdin.
+// The new certificate must be a renewal of the old one
+// (subcawire.CheckAnchorCopy: the same key, name and key id, no wider, so
+// the path length 1 is never lifted) before anything is written.
+func k8sRootResign(ctx context.Context, env k8sEnv, caNS string, old *x509.Certificate, now time.Time, say func(string, ...any)) (*x509.Certificate, error) {
 	// The key, over stdout only: cleared (best effort) once used.
 	doc, err := env.kubectl(ctx, "-n", caNS, "get", "secret", k8sRootSecret, "-o", "json")
 	if err != nil {
-		return fmt.Errorf("reading Secret %s/%s: %s", caNS, k8sRootSecret, k8sScrub(err.Error(), doc))
+		return nil, fmt.Errorf("reading Secret %s/%s: %s", caNS, k8sRootSecret, k8sScrub(err.Error(), doc))
 	}
 	defer k8sWipe(doc)
 	var s struct {
@@ -381,7 +496,7 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 		Data map[string][]byte `json:"data"`
 	}
 	if err := json.Unmarshal(doc, &s); err != nil {
-		return fmt.Errorf("reading Secret %s/%s: not a Secret", caNS, k8sRootSecret)
+		return nil, fmt.Errorf("reading Secret %s/%s: not a Secret", caNS, k8sRootSecret)
 	}
 	defer func() {
 		for _, v := range s.Data {
@@ -389,39 +504,48 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 		}
 	}()
 	if s.Metadata.ResourceVersion == "" {
-		return fmt.Errorf("Secret %s/%s has no resourceVersion: not written", caNS, k8sRootSecret)
+		return nil, fmt.Errorf("the Secret %s/%s has no resourceVersion: not written", caNS, k8sRootSecret)
 	}
 	// Again on the copy the write is fenced on: the label may have gone
 	// since the first read.
 	if err := k8sRootMadeHere(caNS, s.Metadata.Labels[k8sRootLabel]); err != nil {
-		return err
+		return nil, err
 	}
 	held, err := k8sPEMCerts(s.Data["tls.crt"])
 	if err != nil || len(held) == 0 || !held[0].Equal(old) {
-		return fmt.Errorf("Secret %s/%s changed while it was read: nothing was written; run renew again", caNS, k8sRootSecret)
+		return nil, fmt.Errorf("the Secret %s/%s changed while it was read: nothing was written; run renew again", caNS, k8sRootSecret)
 	}
 	keyPEM := s.Data["tls.key"]
 	block, _ := pem.Decode(keyPEM)
 	if block == nil {
-		return fmt.Errorf("Secret %s/%s, tls.key: not a PEM key", caNS, k8sRootSecret)
+		return nil, fmt.Errorf("the Secret %s/%s, tls.key: not a PEM key", caNS, k8sRootSecret)
 	}
 	defer k8sWipe(block.Bytes)
 	key, err := k8sParseECKey(block.Bytes)
 	if err != nil {
-		return fmt.Errorf("Secret %s/%s, tls.key: %v", caNS, k8sRootSecret, err)
+		return nil, fmt.Errorf("the Secret %s/%s, tls.key: %v", caNS, k8sRootSecret, err)
 	}
 	var fresh *x509.Certificate
-	der, err := k8sRootCert(key, old.RawSubject, "", now)
+	der, err := k8sRootRenewal(old, key, now)
 	if err == nil {
 		fresh, err = x509.ParseCertificate(der)
 	}
 	if err != nil {
-		return fmt.Errorf("re-signing the root: %v: nothing was written", err)
+		return nil, fmt.Errorf("re-signing the root: %v: nothing was written", err)
 	}
 	// The cell's id is the root key's hash: a renewal that changed the key
 	// would be another cell.
 	if !bytes.Equal(fresh.RawSubjectPublicKeyInfo, old.RawSubjectPublicKeyInfo) || !key.PublicKey.Equal(old.PublicKey) {
-		return fmt.Errorf("the re-signed root is not on the old root's key: nothing was written")
+		return nil, fmt.Errorf("the re-signed root is not on the old root's key: nothing was written")
+	}
+	if err := subcawire.CheckAnchorCopy(old, fresh, now); err != nil {
+		return nil, fmt.Errorf("the re-signed root is not a renewal of the old one (%v): nothing was written", err)
+	}
+	// The rule each running node and sandbox takes a renewed root by
+	// (subcawire.CheckAnchorBundle): k8sRootRenewal keeps the limits, so
+	// this only stops a root it could not copy them for.
+	if err := subcawire.SameLimits(old, fresh); err != nil {
+		return nil, fmt.Errorf("the re-signed root does not keep the old one's limits (%v): nothing was written. Running nodes would refuse it until a restart", err)
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	next := k8sRootSecretDoc(caNS, s.Metadata.ResourceVersion, certPEM, keyPEM)
@@ -429,32 +553,12 @@ func k8sRootRenew(ctx context.Context, env k8sEnv, o k8sRootOptions, say func(st
 	if _, err := env.kubectlIn(ctx, next, "replace", "-f", "-"); err != nil {
 		reason := k8sScrub(k8sKubectlReason(err), keyPEM, block.Bytes, doc, next)
 		if reason == k8sFailConflict {
-			return fmt.Errorf("Secret %s/%s changed since it was read: nothing was written; run renew again", caNS, k8sRootSecret)
+			return nil, fmt.Errorf("the Secret %s/%s changed since it was read: nothing was written; run renew again", caNS, k8sRootSecret)
 		}
-		return fmt.Errorf("writing Secret %s/%s: %s", caNS, k8sRootSecret, reason)
+		return nil, fmt.Errorf("writing Secret %s/%s: %s", caNS, k8sRootSecret, reason)
 	}
 	say("aerolvm: re-signed the root in Secret %s/%s: it now expires %s", caNS, k8sRootSecret, fresh.NotAfter.UTC().Format(time.RFC3339))
-
-	// The chain Secret: the data-plane CA, then the root (certificates
-	// only), as the install wrote it.
-	dpB64, err := env.kubectl(ctx, "-n", caNS, "get", "secret", "aerolvm-data-plane-ca", "-o", `jsonpath={.data.tls\.crt}`)
-	if err != nil {
-		return fmt.Errorf("the root is renewed, but reading Secret %s/aerolvm-data-plane-ca failed (%v): run renew again to update Secret %s/%s", caNS, err, o.namespace, k8sChainSecret)
-	}
-	dp, err := k8sOneCert(dpB64)
-	if err != nil {
-		return fmt.Errorf("the root is renewed, but Secret %s/aerolvm-data-plane-ca, tls.crt, is not a certificate (%v): run renew again to update Secret %s/%s", caNS, err, o.namespace, k8sChainSecret)
-	}
-	var chain bytes.Buffer
-	_ = pem.Encode(&chain, &pem.Block{Type: "CERTIFICATE", Bytes: dp.Raw})
-	chain.Write(certPEM)
-	i := &k8sInstaller{env: env, o: &k8sInstallOptions{kubeContext: o.kubeContext, namespace: o.namespace, release: o.release, fieldManager: "aerolvm-install"},
-		say: say, plan: out}
-	if err := i.secret(ctx, o.namespace, k8sChainSecret, "ca.crt", chain.Bytes(), false); err != nil {
-		return fmt.Errorf("the root is renewed, but writing Secret %s/%s failed (%v): run renew again", o.namespace, k8sChainSecret, err)
-	}
-	say("aerolvm: updated Secret %s/%s with the renewed root", o.namespace, k8sChainSecret)
-	return nil
+	return fresh, nil
 }
 
 // k8sOneCert is the first certificate of a base64 PEM field.

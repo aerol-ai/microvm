@@ -39,7 +39,8 @@ func TestServerClientForPeerUnderPins(t *testing.T) {
 			t.Fatalf("pinned=%v: a server call to a server = %v", pinned, err)
 		}
 		client := ServerClientForPeer(base, "orch-1")
-		if tracked := client.Transport.(*http.Transport).DialTLSContext != nil; tracked != pinned {
+		// Tracked with pins, and by a node that reads ca.crt again (#2797).
+		if tracked := client.Transport.(*http.Transport).DialTLSContext != nil; tracked != (pinned || gw.reloads()) {
 			t.Fatalf("pinned=%v: the server client's transport is tracked = %v", pinned, tracked)
 		}
 	}

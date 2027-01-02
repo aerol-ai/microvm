@@ -732,16 +732,20 @@ func (c *Cluster) RevokeJoinToken(ctx context.Context, id string) error {
 }
 
 // clusterCACert returns the cluster CA this node trusts (its TLS ca.crt,
-// read at boot) and its PEM.
+// as in force: a renewed copy once the node took it) and its PEM.
 func (c *Cluster) clusterCACert() (*x509.Certificate, []byte, error) {
-	if c == nil || c.tls == nil || len(c.tls.caPEM) == 0 {
+	if c == nil || c.tls == nil {
 		return nil, nil, errors.New("cluster: no cluster TLS material")
 	}
-	cert, err := firstPEMCertificate(c.tls.caPEM)
+	caPEM := c.tls.bundle()
+	if len(caPEM) == 0 {
+		return nil, nil, errors.New("cluster: no cluster TLS material")
+	}
+	cert, err := firstPEMCertificate(caPEM)
 	if err != nil {
 		return nil, nil, fmt.Errorf("cluster: parse ca.crt: %w", err)
 	}
-	return cert, c.tls.caPEM, nil
+	return cert, caPEM, nil
 }
 
 // clusterID is the CA pin, or "" before TLS is loaded.

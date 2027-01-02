@@ -49,3 +49,19 @@ func TestRecordClusterUpgradeWritesAuditRecord(t *testing.T) {
 	nilSvc.RecordClusterUpgrade(cluster.UpgradeAuditEvent{})
 	(&Service{logger: svc.logger}).RecordClusterUpgrade(cluster.UpgradeAuditEvent{})
 }
+
+// A trust anchor's move (#2797) keeps its detail in the record: the
+// certificate's key and hash, and both ends. Blank detail adds nothing.
+func TestRecordClusterUpgradeKeepsDetail(t *testing.T) {
+	audit := &memSecretAuditSink{}
+	svc := &Service{logger: slog.New(slog.NewTextHandler(io.Discard, nil)), cluster: cluster.NewNoop("srv-1", "", ""), secretAudit: audit}
+	svc.RecordClusterUpgrade(cluster.UpgradeAuditEvent{Route: "trust-anchor-reload", NodeID: "srv-1", Result: "success",
+		Detail: []string{"anchor_key=sha256:ab", " ", "anchor_new_not_after=2037-01-02T00:00:00Z"}})
+	events := audit.Events()
+	if len(events) != 1 {
+		t.Fatalf("records = %d, want 1", len(events))
+	}
+	if want := "route=trust-anchor-reload node=srv-1 anchor_key=sha256:ab anchor_new_not_after=2037-01-02T00:00:00Z"; events[0].Destination != want {
+		t.Fatalf("destination = %q, want %q", events[0].Destination, want)
+	}
+}
