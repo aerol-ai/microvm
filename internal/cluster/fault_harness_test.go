@@ -315,6 +315,48 @@ func staticCapacity(cpu int) capacity.Snapshot {
 	}
 }
 
+// leaderPast waits until one server leads in a term after term and every
+// other server whose Raft still runs names it, and returns it with its
+// term. A server whose Raft was shut down but whose process is still up
+// (the kill in the leader-change test) is left out, where leader() would
+// wait for it.
+func (fc *faultCluster) leaderPast(term uint64) (*faultServer, uint64) {
+	fc.t.Helper()
+	deadline := time.Now().Add(faultWait)
+	for time.Now().Before(deadline) {
+		var running []*faultServer
+		var leader *faultServer
+		leaders := 0
+		for _, s := range fc.up() {
+			c := s.cluster()
+			if c == nil || c.raft.raft.State() == raft.Shutdown {
+				continue
+			}
+			running = append(running, s)
+			if c.raft.raft.State() == raft.Leader {
+				leader, leaders = s, leaders+1
+			}
+		}
+		if leaders == 1 {
+			if t := leader.cluster().raft.raft.CurrentTerm(); t > term {
+				agree := true
+				for _, s := range running {
+					if s.cluster().Leader() != leader.id {
+						agree = false
+						break
+					}
+				}
+				if agree {
+					return leader, t
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	fc.t.Fatalf("no agreed leader in a term after %d within %s", term, faultWait)
+	return nil, 0
+}
+
 // leader waits until exactly one live server is Raft leader and every live
 // server names it, and returns it.
 func (fc *faultCluster) leader() *faultServer {
@@ -401,6 +443,14 @@ const faultTransferAttempts = 3
 // Counting it as an attempt failed 3 of 240 stress runs of the
 // leader-change fault test; waiting passed the 3 of 160 that met it.
 //
+// Raft's nil is not the move either: raft answers nil once the old leader
+// leaves its leader loop during the transfer ("lost leadership during
+// transfer (expected)"), which it does on the target's vote request,
+// before the target has won. If the target's election then fails, the
+// next one can go back to the old leader (the leader-change fault test
+// saw that under CPU starvation, #2809's load runs). So a nil, like a
+// timeout, counts only once moved() agrees, and is otherwise an attempt.
+//
 // Any other error fails at once, as does "in progress" before any try of
 // ours. moved reports whether leadership already left the old leader; then
 // the transfer's purpose is met and nothing is retried.
@@ -408,10 +458,8 @@ func transferWithRetry(attempts int, inFlightWait time.Duration, transfer func()
 	var err error
 	var busySince time.Time
 	for attempt := 1; attempt <= attempts; {
-		if err = transfer(); err == nil {
-			return nil
-		}
-		if attempt > 1 && errors.Is(err, raft.ErrLeadershipTransferInProgress) {
+		err = transfer()
+		if err != nil && attempt > 1 && errors.Is(err, raft.ErrLeadershipTransferInProgress) {
 			if moved() {
 				return nil
 			}
@@ -428,12 +476,14 @@ func transferWithRetry(attempts int, inFlightWait time.Duration, transfer func()
 			logf("leadership transfer: raft's timed-out try ended %s later", time.Since(busySince).Round(time.Millisecond))
 			busySince = time.Time{}
 		}
-		retryable := err.Error() == "leadership transfer timeout" || errors.Is(err, raft.ErrNotLeader)
-		if !retryable {
+		if err != nil && err.Error() != "leadership transfer timeout" && !errors.Is(err, raft.ErrNotLeader) {
 			return err
 		}
 		if moved() {
 			return nil
+		}
+		if err == nil {
+			err = errTransferDidNotMove
 		}
 		if attempt < attempts {
 			logf("leadership transfer attempt %d of %d: %v; retrying", attempt, attempts, err)
@@ -443,6 +493,10 @@ func transferWithRetry(attempts int, inFlightWait time.Duration, transfer func()
 	}
 	return err
 }
+
+// errTransferDidNotMove is transferWithRetry's answer for a try raft
+// answered nil while leadership did not leave the old leader.
+var errTransferDidNotMove = errors.New("raft answered the transfer nil, but the old leader leads again")
 
 // transferInFlightWait bounds how long transferWithRetry waits out a try
 // raft timed out but still runs. That try ends when its TimeoutNow RPC
@@ -821,10 +875,20 @@ func (fc *faultCluster) requireInvariants(context string) {
 // a retry by real callers; the answer that ends the loop is what the test
 // judges.
 func retryLeaderChange(ctx context.Context, backoff time.Duration, op func(context.Context) error) error {
+	return retryFault(ctx, func(err error) (time.Duration, bool) { return backoff, faultRetryable(err) }, op)
+}
+
+// retryFault is retryLeaderChange with the caller's own answer to "is this
+// error retried, and after how long?".
+func retryFault(ctx context.Context, retry func(error) (time.Duration, bool), op func(context.Context) error) error {
 	var err error
 	for {
 		err = op(ctx)
-		if err == nil || !faultRetryable(err) {
+		if err == nil {
+			return nil
+		}
+		backoff, ok := retry(err)
+		if !ok {
 			return err
 		}
 		select {

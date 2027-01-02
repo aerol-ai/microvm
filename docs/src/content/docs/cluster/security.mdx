@@ -173,13 +173,13 @@ The operator also tells the link routers when to send the header. It does this w
 
 - The label goes on, `optional` or `required`, once every server takes the header.
 - It stays on while the mode changes between `optional` and `required`.
-- A server goes to `required` only once the label has been on for 3 minutes, so the routers send the header first. If you set the ranges with `required` straight away, the operator takes the servers through `optional` first, on its own.
+- The label says `required` as soon as you set `required` and every server takes the header. A server goes to `required` only once the label has said `required` for 3 minutes, so the routers send the header first. The 3 minutes count from when the label says `required`, not from when it came on. If you set the ranges with `required` straight away, the operator takes the servers through `optional` first, on its own.
 - For the way back, servers that run `required` go to `optional` first. Then the operator takes the label off, and only 3 minutes later do the servers trust fewer ranges, so the routers stop sending the header first.
 - While any server runs `required`, the label stays on, even if a server says it takes no header (its release is older, or its join port did not start). The `JoinProxyHeaderTaken` condition names that server, with a Warning event. Joins that reach it fail until you fix it.
 - When you add a range under `optional`, the label comes off until every server trusts it, so no router sends a header a server would refuse. Under `required` it stays on: a router in the new range carries no join until `status.joinProxy` lists the range.
 - Anyone who can edit Services in the cell's namespace can add or remove the label. That can stop joins through the routers, but never let a caller in: the servers check every header against their own ranges. The operator puts the label right in its next pass.
 
-The steps on the way (`optional` before `required`, the wider ranges before the fewer) are in `status.joinProxyTarget`. A server made again for any reason, an eviction or a drain too, gets them, never a step early. A new server waits a few seconds for the operator to set the target, and so does any server made while it is missing (a status that was wiped). The label says `required` as soon as the target does, before any server runs it. Until the servers run what you set, `CellLimitsInSync` is `False` with the reason `Waiting`, and says which step it waits for.
+The steps on the way (`optional` before `required`, the wider ranges before the fewer) are in `status.joinProxyTarget`. A server made again for any reason, an eviction or a drain too, gets them, never a step early. A new server waits a few seconds for the operator to set the target, and so does any server made while it is missing (a status that was wiped). Until the servers run what you set, `CellLimitsInSync` is `False` with the reason `Waiting`, and says which step it waits for.
 
 If a cell's name and namespace are so long that a server's gossip record cannot keep its token, the `JoinProxyHeaderTaken` condition says `NamesTooLong`, and the label never comes on. Use a shorter name.
 

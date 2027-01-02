@@ -136,10 +136,11 @@ type NodeMeta struct {
 // three copies: dropping it only raises a false drift alert, never widens
 // access. CAKeyHeld rides none: the first copy is the record without it,
 // so adding it moved no record that fit before onto a smaller copy.
-// JoinProxy rides the first copy, then one that trades node_name for it,
-// then goes in one more that keeps everything else, and rides none after:
-// so a record that fit before it keeps every field but node_name (and
-// "ck"), public_host and the internal URL included.
+// JoinProxy rides the first copy, then one that trades node_name for it;
+// then one keeps node_name without it, one keeps everything else without
+// either, and none after carries it: so a record that fit before it
+// keeps every field but node_name (and "ck"), public_host and the
+// internal URL included, and keeps node_name where the room allows.
 func cutDowns(m NodeMeta) []NodeMeta {
 	whole := m
 	whole.CAKeyHeld = nil
@@ -147,9 +148,11 @@ func cutDowns(m NodeMeta) []NodeMeta {
 	if m.JoinProxy != "" {
 		keep := whole
 		keep.NodeName = ""
+		named := whole
+		named.JoinProxy = ""
 		without := keep
 		without.JoinProxy = ""
-		copies = append(copies, keep, without)
+		copies = append(copies, keep, named, without)
 	}
 	return append(copies,
 		NodeMeta{NodeID: m.NodeID, APIURL: m.APIURL, DataPlaneHost: m.DataPlaneHost, RaftAddr: m.RaftAddr, InternalURL: m.InternalURL, Role: m.Role, FSMOpsVersion: m.FSMOpsVersion, PATScope: m.PATScope, BuildVersion: m.BuildVersion, Arch: m.Arch, Restarting: m.Restarting, CellLinked: m.CellLinked, LinkServer: m.LinkServer},

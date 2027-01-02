@@ -143,8 +143,12 @@ guard_root() {
   openssl req -x509 -new -key "$d/tls.key" -days 3650 -subj "/CN=AerolVM guard root" \
     -addext "basicConstraints=critical,CA:TRUE,pathlen:1" -addext "keyUsage=critical,keyCertSign,cRLSign,digitalSignature" \
     -out "$d/tls.crt"
+  # With the label the install writes (k8sRootLabel), which aerolvm k8s
+  # root renew wants: the live object is the install's own (#2807).
   kubectl -n cert-manager create secret generic aerolvm-root-ca --type=kubernetes.io/tls \
-    --from-file=tls.crt="$d/tls.crt" --from-file=tls.key="$d/tls.key" --from-file=ca.crt="$d/tls.crt" >/dev/null
+    --from-file=tls.crt="$d/tls.crt" --from-file=tls.key="$d/tls.key" --from-file=ca.crt="$d/tls.crt" --dry-run=client -o yaml |
+    kubectl label --local -f - app.kubernetes.io/managed-by=aerolvm-install -o yaml |
+    kubectl create -f - >/dev/null
 }
 
 # guard_approve approves a trial CA's request once, as the install does

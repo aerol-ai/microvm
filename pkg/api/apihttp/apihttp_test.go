@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -285,10 +286,30 @@ func TestWriteStoreAwareError_CreateBackpressure(t *testing.T) {
 	}
 }
 
+// No target is retryable: 503 with the capacity Retry-After the create
+// path sends, except a node-bound artifact whose node is gone.
 func TestWriteStoreAwareError_NoPlacementTarget(t *testing.T) {
-	code, _ := storeAwareErr(t, cluster.ErrNoPlacementTarget)
-	if code != http.StatusServiceUnavailable {
-		t.Errorf("status = %d, want 503", code)
+	want := strconv.Itoa(cluster.CapacityRetryAfterSeconds)
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantRetry string
+	}{
+		{"no target", cluster.ErrNoPlacementTarget, want},
+		{"not alive, across the forward hop", fmt.Errorf("%w: the chosen worker is not an alive placement target", cluster.ErrNoPlacementTarget), want},
+		{"every worker full", cluster.ErrClusterAtCapacity, want},
+		{"artifact node gone", cluster.ErrArtifactNodeUnavailable, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			WriteStoreAwareError(discardLogger(), rr, tc.err)
+			if rr.Code != http.StatusServiceUnavailable {
+				t.Errorf("status = %d, want 503", rr.Code)
+			}
+			if got := rr.Header().Get("Retry-After"); got != tc.wantRetry {
+				t.Errorf("Retry-After = %q, want %q", got, tc.wantRetry)
+			}
+		})
 	}
 }
 

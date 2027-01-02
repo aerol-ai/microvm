@@ -3,6 +3,7 @@ package safety
 import (
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -56,9 +57,18 @@ func TestFCKindGuardCutsTheInstallsObjects(t *testing.T) {
 			t.Errorf("guard_block cut CAs with %q, which the install no longer makes:\n%s", no, cas)
 		}
 	}
-	// guard_root makes the root as the CLI does: P-384, path length 1.
+	// guard_root makes the root as the CLI does: P-384, path length 1, and
+	// the label the install writes, whose name and value are the CLI's own
+	// (k8sRootLabel, k8sRootOwn), which root renew wants (#2807).
 	src0 := readRepoFile(t, "integration-tests", "k8s", "fckind", "guard.sh")
-	for _, w := range []string{"secp384r1", "pathlen:1", "create secret generic aerolvm-root-ca", "--type=kubernetes.io/tls"} {
+	rootSrc := readRepoFile(t, "cmd", "aerolvm", "k8s_root.go")
+	label := regexp.MustCompile(`(?m)^\s*k8sRootLabel\s*=\s*"([^"]+)"`).FindStringSubmatch(rootSrc)
+	own := regexp.MustCompile(`(?m)^\s*k8sRootOwn\s*=\s*"([^"]+)"`).FindStringSubmatch(rootSrc)
+	if label == nil || own == nil {
+		t.Fatalf("k8s_root.go has no k8sRootLabel (%v) or k8sRootOwn (%v)", label, own)
+	}
+	for _, w := range []string{"secp384r1", "pathlen:1", "create secret generic aerolvm-root-ca", "--type=kubernetes.io/tls",
+		"kubectl label --local -f - " + label[1] + "=" + own[1] + " ", "kubectl create -f -"} {
 		if !strings.Contains(src0, w) {
 			t.Errorf("guard.sh does not make the root as the CLI does: no %q", w)
 		}

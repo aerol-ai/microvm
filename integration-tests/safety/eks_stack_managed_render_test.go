@@ -152,10 +152,11 @@ func TestEKSStackManagedInstallKeepsTheTokenOut(t *testing.T) {
 		t.Error("the token Secret is not made from stdin")
 	}
 	// A client-side apply keeps a copy of a Secret's data in an annotation.
-	if !strings.Contains(run.log, " apply --server-side --field-manager=aerolvm-stack -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-enrollment-token\n") {
+	// The stub logs a Secret's document up to its data (#2807).
+	if !strings.Contains(run.log, " apply --server-side --field-manager=aerolvm-stack -f -\n<a Secret; its data not shown>\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-enrollment-token\n") {
 		t.Error("the token Secret is not applied server-side")
 	}
-	if strings.Contains(run.log, " apply -f -\napiVersion: v1\nkind: Secret\n") {
+	if strings.Contains(run.log, " apply -f -\n<a Secret; its data not shown>\n") {
 		t.Error("a Secret is applied client-side")
 	}
 	enrolled := strings.Index(run.log, " -n aerolvm-system wait aerolcluster/aerolvm --for=condition=Enrolled --timeout=1800s")
@@ -265,7 +266,7 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 			// The cell keeps its root: an update makes no new one (#2799).
 			name: "an update after the cell linked", extra: map[string]string{"STUB_ENROLLED": "True", "STUB_RING_EXISTS": "1", "STUB_ROOT_EXISTS": "1"},
 			status: "SUCCESS", has: []string{"helm upgrade --install aerolvm", "delete secret aerolvm-enrollment-token"},
-			lacks: []string{"secretsmanager", "aerolvm-ring-wrap", "<a Secret with a private key, not shown>"}, secrets: []string{"aerolvm-data-plane-ca-chain"},
+			lacks: []string{"secretsmanager", "aerolvm-ring-wrap", `"name":"aerolvm-root-ca"`}, secrets: []string{"aerolvm-data-plane-ca-chain"},
 		},
 		{
 			name: "a cell that has its ring", extra: map[string]string{"STUB_RING_EXISTS": "1"},
@@ -342,8 +343,8 @@ func TestEKSStackManagedInstallCases(t *testing.T) {
 		{
 			name: "the ring appears before it is written", extra: map[string]string{"STUB_RING_CREATE_FAIL": "1"},
 			status: "FAILED", reason: "AlreadyExists",
-			has:     []string{" create -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring-wrapped\n"},
-			lacks:   []string{"--field-manager=aerolvm-stack -f -\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring-wrapped\n", "condition=Enrolled"},
+			has:     []string{" create -f -\n<a Secret; its data not shown>\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring-wrapped\n"},
+			lacks:   []string{"--field-manager=aerolvm-stack -f -\n<a Secret; its data not shown>\napiVersion: v1\nkind: Secret\nmetadata:\n  name: aerolvm-data-ring-wrapped\n", "condition=Enrolled"},
 			secrets: []string{"aerolvm-data-plane-ca-chain", "aerolvm-data-ring-wrapped", "aerolvm-enrollment-token"},
 		},
 		{

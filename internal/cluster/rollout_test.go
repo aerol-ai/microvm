@@ -568,6 +568,10 @@ func TestTransferLeadershipWaitsPastRaftsTimeout(t *testing.T) {
 		// raft still ran then handed leadership over.
 		{name: "another transfer still runs, and its target wins", raft: &fakeTransferRaft{err: busy, winner: "srv-b", won: 3}, wantLeader: "srv-b", reads: 3},
 		{name: "another transfer still runs, and this server still leads at the deadline", raft: &fakeTransferRaft{err: busy}, wantStatus: http.StatusConflict, wantReason: busy.Error(), waits: true, reads: -1},
+		// Raft's nil, and this server leads again at the deadline: 409, as for
+		// its other answers, not "no new leader was elected".
+		{name: "raft answers nil, and this server leads at the deadline", raft: &fakeTransferRaft{}, wantStatus: http.StatusConflict, wantReason: "leadership came back to this server", waits: true, reads: -1},
+		{name: "raft answers nil, and no leader at the deadline", raft: &fakeTransferRaft{lost: true}, wantStatus: http.StatusServiceUnavailable, wantReason: "no new leader was elected in time", waits: true, reads: -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &Cluster{nodeID: "srv-a", transferRaftHook: tc.raft, transferGraceHook: grace, logger: quietLogger()}
@@ -603,6 +607,46 @@ func TestTransferLeadershipWaitsPastRaftsTimeout(t *testing.T) {
 	c := &Cluster{nodeID: "srv-a", transferRaftHook: &fakeTransferRaft{err: timeout}, transferGraceHook: time.Hour}
 	if _, err := c.TransferLeadership(ctx, ""); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a cancelled wait after raft's timeout = %v", err)
+	}
+}
+
+// Raft answers a transfer nil once the old leader leaves its leader loop
+// on the target's vote request, before the target has won ("lost
+// leadership during transfer (expected)", raft.go leaderLoop). If the
+// target's election then fails and this server wins again, the call
+// waited out its deadline and answered 503 "no new leader was elected in
+// time" though this server led. It answers 409: this server still leads.
+//
+// On real in-memory raft: the target's vote request reaches this server,
+// which steps down, but its answer is lost, and the third server cannot
+// win, so this server wins the next term (as in
+// TestTransferWithRetryChecksRaftsNilMovedLeadership).
+func TestTransferLeadershipAnswers409WhenLeadershipComesBack(t *testing.T) {
+	nodes := newWindowClusterWith(t, 20*time.Millisecond)
+	old := agreedWindowLeader(t, nodes)
+	var target, third *windowNode
+	for _, n := range nodes {
+		switch {
+		case n == old:
+		case target == nil:
+			target = n
+		default:
+			third = n
+		}
+	}
+	startTerm := old.r.CurrentTerm()
+	target.trans.setVotes(true, raft.ServerAddress(old.id))
+	third.trans.setVotes(true, "")
+	// The grace covers this server's new election many times over (150 ms
+	// timers, newWindowClusterWith), so it leads again by the deadline.
+	c := &Cluster{nodeID: old.id, raft: &raftNode{raft: old.r}, transferGraceHook: 5 * time.Second, logger: quietLogger()}
+	out, err := c.TransferLeadership(context.Background(), target.id)
+	var re *RolloutError
+	if !errors.As(err, &re) || re.Status != http.StatusConflict || re.Body.Error != "transfer_failed" || re.Body.Reason != "leadership came back to this server" {
+		t.Fatalf("transfer = %+v %v, want 409 transfer_failed %q", out, err, "leadership came back to this server")
+	}
+	if old.r.State() != raft.Leader || old.r.CurrentTerm() <= startTerm {
+		t.Fatalf("%s is %s in term %d; the test wants it leading again after term %d", old.id, old.r.State(), old.r.CurrentTerm(), startTerm)
 	}
 }
 

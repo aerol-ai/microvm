@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -117,6 +118,9 @@ func TestWriteWakeErrorBranches(t *testing.T) {
 		{"circuit_open", service.ErrWakeCircuitOpen, http.StatusServiceUnavailable, "60"},
 		{"capacity", capacity.ErrCapacityExceeded, http.StatusServiceUnavailable, ""},
 		{"cluster_capacity", cluster.ErrCapacityExceeded, http.StatusServiceUnavailable, ""},
+		// No worker can take the wake now: retryable, with the capacity
+		// Retry-After the create path sends.
+		{"no_target", cluster.ErrNoPlacementTarget, http.StatusServiceUnavailable, strconv.Itoa(cluster.CapacityRetryAfterSeconds)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

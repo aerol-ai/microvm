@@ -125,7 +125,7 @@ func (w *joinWorld) running(t *testing.T) map[string]serverJoin {
 
 // checkMade holds the two orders for a server made again with env, while
 // the others run as in others: a required server only once the label has
-// been on for the grace, so the routers send the header first; fewer
+// said required for the grace, so the routers send the header first; fewer
 // ranges than another server trusts only once the label has been off for
 // the grace, so the routers have stopped sending it.
 func (w *joinWorld) checkMade(t *testing.T, name string, env map[string]string, others map[string]serverJoin) {
@@ -137,9 +137,11 @@ func (w *joinWorld) checkMade(t *testing.T, name string, env map[string]string, 
 		wasRequired = wasRequired || (len(s.trusted) > 0 && !s.optional)
 	}
 	if tok != "" && !joinproxy.TokenOptional(tok) && !wasRequired {
-		at := w.c.Status.JoinProxyHeaderOnAt
-		if !on || at == nil || w.now.Before(at.Add(joinProxyLabelGrace)) {
-			t.Fatalf("%s made required at %s with the label %q (on at %v): the routers may not send the header yet", name, w.now, label, at)
+		// A router sends to an optional cell only with its switch on, so
+		// only the label saying required, for the grace, proves it sends.
+		at := w.c.Status.JoinProxyHeaderRequiredAt
+		if !on || label != "required" || at == nil || w.now.Before(at.Add(joinProxyLabelGrace)) {
+			t.Fatalf("%s made required at %s with the label %q (required since %v): the routers may not send the header yet", name, w.now, label, at)
 		}
 	}
 	made, _ := joinproxy.ParseTrusted(env[envJoinTrustedProxies])
@@ -259,27 +261,31 @@ func TestJoinProxyLabelTiming(t *testing.T) {
 		t.Fatalf("status = %+v", s)
 	}
 
-	// optional → required: the target stays optional until the label has
-	// been on for the grace, saying so; then each server goes required,
-	// each restart naming only the mode.
-	onAt := w.c.Status.JoinProxyHeaderOnAt
+	// optional → required, after hours of optional (a28cba2): the label
+	// says required in the pass the spec does, and the target waits the
+	// grace from then, not from when the label came on hours ago; then
+	// each server goes required, each restart naming only the mode.
+	w.now = w.now.Add(5 * time.Hour)
+	w.pass(t)
 	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: a, ProxyHeader: "required"})
-	w.now = onAt.Add(joinProxyLabelGrace - time.Second)
+	t0 := w.now
 	if w.pass(t) != "" {
-		t.Fatal("a server went required within the grace")
+		t.Fatal("a server went required in the pass the spec asked for it")
 	}
-	if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, "the servers run proxyHeader optional until "+onAt.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339)) {
+	if l, _ := w.label(t); l != "required" || w.c.Status.JoinProxyHeaderRequiredAt == nil || !w.c.Status.JoinProxyHeaderRequiredAt.Time.Equal(t0) {
+		t.Fatalf("the spec asks for required: label %q, required since %v, want now", l, w.c.Status.JoinProxyHeaderRequiredAt)
+	}
+	if st, msg := w.cond(t); st != "False/Waiting" || !strings.Contains(msg, "the servers run proxyHeader optional until "+t0.Add(joinProxyLabelGrace).UTC().Format(time.RFC3339)) {
 		t.Fatalf("within the grace: condition %s %q", st, msg)
 	}
-	w.made = 0
-	w.now = onAt.Add(joinProxyLabelGrace)
-	// The label says required in the pass the target does, before any
-	// server runs it (Fable P3-1).
-	if w.pass(t) != "" {
-		t.Fatal("a server went required in the pass the target did")
+	w.now = t0.Add(joinProxyLabelGrace - time.Second)
+	if w.pass(t) != "" || w.c.Status.JoinProxyTarget.ProxyHeader != "optional" {
+		t.Fatalf("within the grace: target %+v", w.c.Status.JoinProxyTarget)
 	}
-	if l, _ := w.label(t); l != "required" || w.c.Status.JoinProxyTarget.ProxyHeader != "required" {
-		t.Fatalf("the target turned %q and the label says %q", w.c.Status.JoinProxyTarget.ProxyHeader, l)
+	w.made = 0
+	w.now = t0.Add(joinProxyLabelGrace)
+	if w.pass(t) != "" || w.c.Status.JoinProxyTarget.ProxyHeader != "required" {
+		t.Fatalf("at the grace: target %+v, and no restart in the pass it changes", w.c.Status.JoinProxyTarget)
 	}
 	for i := 0; w.made == 0 && i < 4; i++ {
 		w.pass(t)
@@ -332,12 +338,23 @@ func TestJoinProxyLabelTiming(t *testing.T) {
 
 // required straight from no header (the chart's default mode) goes
 // through optional on its own: no server is made required until every
-// server took the header as optional, the label came on, and the grace
-// passed.
+// server took the header as optional, the label came on saying required,
+// and the grace passed from then.
 func TestJoinProxyStagesRequired(t *testing.T) {
 	w := newJoinWorld(t, nil, nil, false)
 	w.pass(t)
 	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})
+	// The label comes on already saying required (a28cba2): the grace
+	// counts from that pass.
+	first := ""
+	for i := 0; first == "" && i < 20; i++ {
+		w.now = w.now.Add(20 * time.Second)
+		w.pass(t)
+		first, _ = w.label(t)
+	}
+	if at := w.c.Status.JoinProxyHeaderRequiredAt; first != "required" || at == nil || !at.Time.Equal(w.now) {
+		t.Fatalf("the label came on as %q, required since %v, want required from now", first, at)
+	}
 	w.settle(t, "none → required", 20*time.Second, 6)
 	w.runs(t, "10.40.102.0/28", "required")
 	if l, _ := w.label(t); l != "required" {
@@ -631,11 +648,17 @@ func TestJoinProxyOwnServers(t *testing.T) {
 	for i := range g.api.members {
 		g.api.members[i].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", "optional")
 	}
+	// Times left from when it was control-only go (a28cba2, #2811).
+	at := metav1.Now()
+	g.c.Status.JoinProxyHeaderRequiredAt, g.c.Status.JoinProxyHeaderOnAt = &at, &at
 	if err := g.sync(t); err != nil {
 		t.Fatal(err)
 	}
 	if s := g.c.Status.JoinProxy; s == nil || s.ProxyHeader != "optional" {
 		t.Fatalf("status = %+v", s)
+	}
+	if g.c.Status.JoinProxyHeaderRequiredAt != nil || g.c.Status.JoinProxyHeaderOnAt != nil {
+		t.Fatalf("times kept on a cell of its own: required since %v, on at %v", g.c.Status.JoinProxyHeaderRequiredAt, g.c.Status.JoinProxyHeaderOnAt)
 	}
 	if p := g.r.syncJoinProxy(context.Background(), g.c, liveServers(nodesOf(t, g)), g.api.members, true); p != (joinProxyPass{}) || g.c.Status.JoinProxyTarget != nil {
 		t.Fatalf("pass %+v, target %+v on a cell with no link routers", p, g.c.Status.JoinProxyTarget)
@@ -881,5 +904,332 @@ func TestReconcileSeedsTheJoinTarget(t *testing.T) {
 	var nodes v1.AerolNodeList
 	if err := cl.List(context.Background(), &nodes); err != nil || len(nodes.Items) != 0 {
 		t.Fatalf("the seeding pass made %d nodes (%v)", len(nodes.Items), err)
+	}
+}
+
+// A refused pass still seeds the target first (it reads only the pods and
+// the label), so a server pod lost while the spec is refused is made
+// again, with the target, not held back until someone fixes the spec.
+func TestRefusedCellStillSeedsTheJoinTarget(t *testing.T) {
+	ctx := context.Background()
+	c := startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}))
+	c.Spec.Servers.Count = 4 // refused: servers.count must be 3 or 5
+	r, _, cl := clusterRig(t, c)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}}
+	if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != time.Second {
+		t.Fatalf("the seeding pass: %+v, %v", res, err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	var got v1.AerolCluster
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.IsStatusConditionTrue(got.Status.Conditions, CondRefused) {
+		t.Fatalf("the cell is not refused: %+v", got.Status.Conditions)
+	}
+	if tg := got.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "optional" {
+		t.Fatalf("a refused cell's target: %+v", tg)
+	}
+	// Its lost server pod is made again, with the target.
+	srv := node("prod-server-1", v1.RoleServer, "", "z-b")
+	g := newNodeRig(t, &got, srv, machine("m1"))
+	g.reconcile(srv.Name)
+	p := g.pod(testNS, srv.Name)
+	if p == nil {
+		t.Fatal("no server pod for a refused cell with its target set")
+	}
+	if env := podEnv(p, []string{envJoinTrustedProxies, envJoinProxyHeader}); env[envJoinTrustedProxies] != "10.40.102.0/28" || env[envJoinProxyHeader] != "optional" {
+		t.Fatalf("the server pod runs %v", env)
+	}
+}
+
+// A label that cannot be set to required starts no clock toward required:
+// a target no server runs yet waits at optional for the label, and servers
+// that run required already stay required (no roll down and back up).
+func TestJoinProxyFailedLabelKeepsRequired(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	failServices := interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		if _, ok := obj.(*corev1.Service); ok {
+			return errors.New("denied")
+		}
+		return cl.Update(ctx, obj, opts...)
+	}}
+	build := func(t *testing.T, header string) (*ClusterReconciler, *v1.AerolCluster, []v1.AerolNode, []aerolapi.Node) {
+		t.Helper()
+		c := bootstrapped(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}))
+		// The label has been on for an hour, as optional: the spec asks
+		// for required, so the label must say it, and the write fails.
+		at := metav1.NewTime(now.Add(-time.Hour))
+		c.Status.JoinProxyHeaderOnAt = &at
+		objs := []client.Object{c, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: LinkService("prod"), Namespace: testNS,
+			Labels: map[string]string{LabelCluster: "prod", LabelJoinProxyHeader: "optional"}}}}
+		var nodes []v1.AerolNode
+		for _, n := range joinServers {
+			s := server(n, v1.StateServing)
+			nodes = append(nodes, *s)
+			objs = append(objs, s, limitsPod(n, n+"-a", joinEnv("10.40.102.0/28", header)...))
+		}
+		cl := newFakeClientWith(t, failServices, objs...)
+		members := voters("prod-server-0", joinServers...)
+		for i := range members {
+			members[i].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", header)
+		}
+		return &ClusterReconciler{Client: cl, Scheme: cl.Scheme(), Recorder: record.NewFakeRecorder(10), Now: func() time.Time { return now }}, c, nodes, members
+	}
+	// The servers run required, the label says optional (set by hand, or
+	// an older write), and putting it back fails: they stay required.
+	r, c, nodes, members := build(t, "required")
+	r.syncJoinProxy(ctx, c, nodes, members, true)
+	if tg := c.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "required" {
+		t.Fatalf("required servers, a failed label write: target %+v", tg)
+	}
+	// The servers run optional: the target waits at optional for the label.
+	r, c, nodes, members = build(t, "optional")
+	p := r.syncJoinProxy(ctx, c, nodes, members, true)
+	if tg := c.Status.JoinProxyTarget; tg == nil || tg.ProxyHeader != "optional" || !strings.Contains(p.why, "the join proxy label says required, then for") {
+		t.Fatalf("optional servers, a failed label write: target %+v, pass %+v", tg, p)
+	}
+}
+
+// A status wiped in the middle of a narrowing seeds the wider ranges in
+// the pods' own order, so no server restarts for the order alone.
+func TestSeedKeepsThePodsOrder(t *testing.T) {
+	ctx := context.Background()
+	w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, joinEnv("10.40.102.16/28,10.40.102.0/28", "optional"), true)
+	if err := w.r.seedJoinTarget(ctx, w.c, nodesOf(t, w.cellRig)); err != nil {
+		t.Fatal(err)
+	}
+	if tg := w.c.Status.JoinProxyTarget; tg == nil || strings.Join(tg.TrustedProxies, ",") != "10.40.102.16/28,10.40.102.0/28" {
+		t.Fatalf("seeded %+v, want the pods' own order", tg)
+	}
+	for range 3 {
+		if ended := w.pass(t); ended != "" {
+			t.Fatalf("%s restarted for the order of its ranges", ended)
+		}
+	}
+	// Pods that differ: all their ranges, sorted.
+	if list, ok := onePodList([]serverJoin{{pod: &corev1.Pod{}, raw: "10.40.102.0/28", trusted: []netip.Prefix{netip.MustParsePrefix("10.40.102.0/28")}},
+		{pod: &corev1.Pod{}, raw: "10.40.102.16/28", trusted: []netip.Prefix{netip.MustParsePrefix("10.40.102.16/28")}}}); ok {
+		t.Fatalf("two lists read as one: %q", list)
+	}
+	if _, ok := onePodList(nil); ok {
+		t.Fatal("no pod read as one list")
+	}
+}
+
+// A CRD older than the operator drops status.joinProxyTarget on every
+// write: the seed then says so (JoinProxyTargetStored False, FieldDropped,
+// one Warning) and tries again each minute, not each second, instead of
+// looping while every server pod waits with no word why. Once the field
+// is kept, the condition goes.
+func TestSeedTargetDroppedByAnOldCRD(t *testing.T) {
+	ctx := context.Background()
+	c := startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}))
+	r, _, cl := clusterRig(t, c)
+	dropping := true
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if ac, ok := obj.(*v1.AerolCluster); ok && dropping {
+				ac.Status.JoinProxyTarget = nil
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	rec := record.NewFakeRecorder(10)
+	r.Recorder = rec
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}}
+	for range 3 {
+		res, err := r.Reconcile(ctx, req)
+		if err != nil || res.RequeueAfter != time.Minute {
+			t.Fatalf("a dropped target: %+v, %v, want a retry each minute", res, err)
+		}
+	}
+	var got v1.AerolCluster
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondJoinProxyTargetStored)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "FieldDropped" || !strings.Contains(cond.Message, "CRD is older than this operator") {
+		t.Fatalf("condition %+v", cond)
+	}
+	var warnings int
+	for len(rec.Events) > 0 {
+		if strings.Contains(<-rec.Events, "JoinProxyTargetDropped") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("%d warnings over three passes, want one", warnings)
+	}
+
+	// The CRD brought up: the target is kept, the condition goes.
+	dropping = false
+	if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != time.Second {
+		t.Fatalf("the field kept: %+v, %v", res, err)
+	}
+	if err := cl.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.JoinProxyTarget == nil || meta.FindStatusCondition(got.Status.Conditions, CondJoinProxyTargetStored) != nil {
+		t.Fatalf("target %+v, conditions %+v", got.Status.JoinProxyTarget, got.Status.Conditions)
+	}
+}
+
+// A label kept while the members are unread (or a server unlisted) keeps
+// its value: the spec turning required does not raise it with no proof,
+// in that pass, that every server takes the header, and no clock starts.
+// The next pass with the members read raises it, and the clock starts
+// then (Fable, #2811).
+func TestJoinProxyKeptLabelKeepsItsValue(t *testing.T) {
+	w := newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}, joinEnv("10.40.102.0/28", "optional"), true)
+	w.pass(t)
+	if l, _ := w.label(t); l != "optional" {
+		t.Fatalf("before: label %q", l)
+	}
+	w.setJoin(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}})
+	w.api.membersErr = errors.New("down")
+	w.pass(t)
+	if l, _ := w.label(t); l != "optional" || w.c.Status.JoinProxyHeaderRequiredAt != nil || w.c.Status.JoinProxyTarget.ProxyHeader != "optional" {
+		t.Fatalf("members unread: label %q, required since %v, target %+v", l, w.c.Status.JoinProxyHeaderRequiredAt, w.c.Status.JoinProxyTarget)
+	}
+	w.api.membersErr = nil
+	w.now = w.now.Add(time.Minute)
+	w.pass(t)
+	if l, _ := w.label(t); l != "required" || w.c.Status.JoinProxyHeaderRequiredAt == nil || !w.c.Status.JoinProxyHeaderRequiredAt.Time.Equal(w.now) {
+		t.Fatalf("members read: label %q, required since %v, want required from now", l, w.c.Status.JoinProxyHeaderRequiredAt)
+	}
+	// A server that runs required raises a kept label: it needs the header.
+	w = newJoinWorld(t, &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}, joinEnv("10.40.102.0/28", "required"), true)
+	w.pass(t)
+	w.setLabel(t, "optional")
+	w.api.members = w.api.members[:2]
+	w.pass(t)
+	if l, _ := w.label(t); l != "required" {
+		t.Fatalf("a server runs required, a server unlisted: label %q", l)
+	}
+}
+
+// A CRD from between #2801 and this field keeps joinProxyTarget but drops
+// joinProxyHeaderRequiredAt: the pass's last write reads it back, says so
+// (JoinProxyTargetStored False, FieldDropped, naming the field, one
+// Warning) and retries each minute, where the clock would otherwise start
+// again at every pass with no word why. A write with no time sent checks
+// nothing, and the condition goes once the field is kept.
+func TestRequiredAtDroppedByAnOldCRD(t *testing.T) {
+	ctx := context.Background()
+	c := startedControlOnly(joinCell(&v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}))
+	c.Status.JoinProxyTarget = &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "optional"}
+	base := newFakeClient(t, c)
+	dropping := true
+	cl := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if ac, ok := obj.(*v1.AerolCluster); ok && dropping {
+				ac.Status.JoinProxyHeaderRequiredAt = nil
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	rec := record.NewFakeRecorder(10)
+	r := &ClusterReconciler{Client: cl, Scheme: base.Scheme(), Recorder: rec, Now: time.Now}
+	var cur v1.AerolCluster
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &cur); err != nil {
+		t.Fatal(err)
+	}
+	pass := ctrl.Result{RequeueAfter: 30 * time.Second}
+	for range 3 {
+		at := metav1.Now()
+		cur.Status.JoinProxyHeaderRequiredAt = &at
+		if res, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil || res.RequeueAfter != time.Minute {
+			t.Fatalf("a dropped time: %+v, %v, want a retry each minute", res, err)
+		}
+	}
+	cond := meta.FindStatusCondition(cur.Status.Conditions, CondJoinProxyTargetStored)
+	if cond == nil || cond.Reason != "FieldDropped" || !strings.Contains(cond.Message, "joinProxyHeaderRequiredAt") {
+		t.Fatalf("condition %+v", cond)
+	}
+	var warnings int
+	for len(rec.Events) > 0 {
+		if strings.Contains(<-rec.Events, "JoinProxyTargetDropped") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("%d warnings over three passes, want one", warnings)
+	}
+	// The field kept: the condition goes, and the pass keeps its wait.
+	dropping = false
+	at := metav1.Now()
+	cur.Status.JoinProxyHeaderRequiredAt = &at
+	if res, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil || res != pass {
+		t.Fatalf("the field kept: %+v, %v", res, err)
+	}
+	var got v1.AerolCluster
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.JoinProxyHeaderRequiredAt == nil || meta.FindStatusCondition(got.Status.Conditions, CondJoinProxyTargetStored) != nil {
+		t.Fatalf("stored time %v, conditions %+v", got.Status.JoinProxyHeaderRequiredAt, got.Status.Conditions)
+	}
+	// No time sent: nothing to read back.
+	dropping = true
+	cur.Status.JoinProxyHeaderRequiredAt = nil
+	if res, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil || res != pass {
+		t.Fatalf("no time: %+v, %v", res, err)
+	}
+}
+
+// The reconcile itself ends with writeStatusCheckingJoin, not a plain
+// status write: one full pass, on a cell whose label says required, with
+// a CRD that drops joinProxyHeaderRequiredAt, reports the drop
+// (JoinProxyTargetStored False, FieldDropped, one Warning) and retries in
+// a minute. a28cba2's plant k2 (the pass's last write back to a plain
+// update) passed every test before this one.
+func TestReconcileReadsBackRequiredAt(t *testing.T) {
+	ctx := context.Background()
+	c := pinControlOnly(startedControlOnly(trialCluster()))
+	c.Status.Version = c.Spec.Version
+	c.Spec.Orchestrator.ControlOnly.Join = &v1.ControlOnlyJoinSpec{TrustedProxies: []string{"10.40.102.0/28"}}
+	c.Status.JoinProxyTarget = &v1.JoinProxySettings{TrustedProxies: []string{"10.40.102.0/28"}, ProxyHeader: "required"}
+	pod := stampedServer(t, c, "prod-server-0", "pod-0")
+	link := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: LinkService("prod"), Namespace: testNS,
+		Labels: map[string]string{LabelCluster: "prod", LabelJoinProxyHeader: "required"}}}
+	r, api, cl := clusterRig(t, c, server("prod-server-0", v1.StateServing), pod, link)
+	api.members = voters("prod-server-0", "prod-server-0")
+	api.members[0].JoinProxy = joinproxy.EnvToken("10.40.102.0/28", "required")
+	r.Client = interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if ac, ok := obj.(*v1.AerolCluster); ok {
+				ac.Status.JoinProxyHeaderRequiredAt = nil
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	rec, ok := r.Recorder.(*record.FakeRecorder)
+	if !ok {
+		t.Fatalf("recorder %T", r.Recorder)
+	}
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "prod"}})
+	if err != nil || res.RequeueAfter != time.Minute {
+		t.Fatalf("a pass whose RequiredAt is dropped: %+v, %v, want a retry in a minute", res, err)
+	}
+	var got v1.AerolCluster
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	cond := meta.FindStatusCondition(got.Status.Conditions, CondJoinProxyTargetStored)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "FieldDropped" || !strings.Contains(cond.Message, "joinProxyHeaderRequiredAt") {
+		t.Fatalf("condition %+v", cond)
+	}
+	var warnings int
+	for len(rec.Events) > 0 {
+		if e := <-rec.Events; strings.Contains(e, "Warning") && strings.Contains(e, "JoinProxyTargetDropped") {
+			warnings++
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("%d JoinProxyTargetDropped warnings, want one", warnings)
 	}
 }

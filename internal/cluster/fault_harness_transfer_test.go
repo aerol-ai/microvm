@@ -11,8 +11,8 @@ import (
 
 // transferWithRetry retries raft's transfer timeout and ErrNotLeader, waits
 // out the "in progress" that follows a try of its own without spending an
-// attempt on it, stops when leadership moved anyway, and still fails a
-// transfer that never works.
+// attempt on it, counts raft's nil only when leadership moved, stops when
+// leadership moved anyway, and still fails a transfer that never works.
 func TestTransferWithRetry(t *testing.T) {
 	timeout := fmt.Errorf("leadership transfer timeout")
 	busy := raft.ErrLeadershipTransferInProgress
@@ -25,13 +25,16 @@ func TestTransferWithRetry(t *testing.T) {
 		wantMsg   string // when the error is not a sentinel
 		wantCalls int    // -1 skips the check
 	}{
-		{name: "works first time", results: []error{nil}, wantCalls: 1},
-		{name: "timeout, then works", results: []error{timeout, nil}, wantCalls: 2},
-		{name: "timeout, in progress, then works", results: []error{timeout, busy, nil}, wantCalls: 3},
+		{name: "works first time", results: []error{nil}, movedAt: 1, wantCalls: 1},
+		{name: "timeout, then works", results: []error{timeout, nil}, movedAt: 2, wantCalls: 2},
+		{name: "timeout, in progress, then works", results: []error{timeout, busy, nil}, movedAt: 3, wantCalls: 3},
+		// Raft's nil while the old leader won the next election: not the move.
+		{name: "nil, but the old leader leads again, then works", results: []error{nil, nil}, movedAt: 2, wantCalls: 2},
+		{name: "nil every time, leadership never moves: fails after the bound", results: []error{nil}, wantErr: errTransferDidNotMove, wantCalls: 3},
 		{name: "timeout every time: fails after the bound", results: []error{timeout, timeout, timeout}, wantErr: timeout, wantCalls: 3},
 		{name: "timeout but leadership moved anyway", results: []error{timeout}, movedAt: 1, wantCalls: 1},
 		{name: "not the leader, leadership already moved", results: []error{raft.ErrNotLeader}, movedAt: 1, wantCalls: 1},
-		{name: "not the leader, then works", results: []error{raft.ErrNotLeader, nil}, wantCalls: 2},
+		{name: "not the leader, then works", results: []error{raft.ErrNotLeader, nil}, movedAt: 2, wantCalls: 2},
 		{name: "transfer to itself: no retry", results: []error{fmt.Errorf("cannot transfer leadership to itself")}, wantErr: nil, wantCalls: 1, wantMsg: "cannot transfer leadership to itself"},
 		{name: "in progress on the first try: no retry", results: []error{busy}, wantErr: busy, wantCalls: 1},
 		// CI run 53170853810: the timed-out try still ran for the next two
@@ -83,14 +86,16 @@ func TestTransferAwaitingWin(t *testing.T) {
 		name      string
 		results   []error       // one per attempt
 		winAfter  time.Duration // since the first call; never = no win
+		winAtCall int           // or won once this many calls were made (0 = no)
 		wait      time.Duration
 		wantErr   error
 		wantCalls int
 	}{
-		{name: "works first time", results: []error{nil}, winAfter: never, wait: time.Second, wantCalls: 1},
+		{name: "works first time", results: []error{nil}, winAfter: never, winAtCall: 1, wait: time.Second, wantCalls: 1},
 		{name: "timeout, the target wins late", results: []error{timeout}, winAfter: 300 * time.Millisecond, wait: time.Second, wantCalls: 1},
 		{name: "old leader stepped down, the target wins late", results: []error{raft.ErrNotLeader}, winAfter: 300 * time.Millisecond, wait: time.Second, wantCalls: 1},
-		{name: "timeout, no win, the second try works", results: []error{timeout, nil}, winAfter: never, wait: 50 * time.Millisecond, wantCalls: 2},
+		{name: "timeout, no win, the second try works", results: []error{timeout, nil}, winAfter: never, winAtCall: 2, wait: 50 * time.Millisecond, wantCalls: 2},
+		{name: "nil, no win, the second try works", results: []error{nil, nil}, winAfter: never, winAtCall: 2, wait: 50 * time.Millisecond, wantCalls: 2},
 		{name: "never wins: fails after the bound", results: []error{timeout, timeout, timeout}, winAfter: never, wait: 50 * time.Millisecond, wantErr: timeout, wantCalls: 3},
 		{name: "another error: no wait, no retry", results: []error{raft.ErrLeadershipTransferInProgress}, winAfter: 0, wait: time.Second, wantErr: raft.ErrLeadershipTransferInProgress, wantCalls: 1},
 	}
@@ -99,6 +104,9 @@ func TestTransferAwaitingWin(t *testing.T) {
 			calls := 0
 			var start time.Time
 			won := func() bool {
+				if tc.winAtCall > 0 && calls >= tc.winAtCall {
+					return true
+				}
 				return tc.winAfter != never && !start.IsZero() && time.Since(start) >= tc.winAfter
 			}
 			err := transferAwaitingWin(tc.wait, func() error {
@@ -184,4 +192,95 @@ func TestTransferWithRetryWaitsForRaftsTimedOutTry(t *testing.T) {
 	// RPC it waited on.
 	gate.waitEntered(t)
 	waitWindow(t, "the target to lead", func() bool { return windowLeader(nodes) == target })
+}
+
+// agreedWindowLeader waits until exactly one window node leads and every
+// node names it, and returns it.
+func agreedWindowLeader(t *testing.T, nodes []*windowNode) *windowNode {
+	t.Helper()
+	var leader *windowNode
+	waitWindow(t, "an agreed leader", func() bool {
+		leader = nil
+		for _, n := range nodes {
+			if n.r.State() == raft.Leader {
+				if leader != nil {
+					return false
+				}
+				leader = n
+			}
+		}
+		if leader == nil {
+			return false
+		}
+		for _, n := range nodes {
+			if _, id := n.r.LeaderWithID(); string(id) != leader.id {
+				return false
+			}
+		}
+		return true
+	})
+	return leader
+}
+
+// Raft answers a transfer nil when the old leader leaves its leader loop
+// during it ("lost leadership during transfer (expected)", raft.go
+// leaderLoop), not when the target has won. The old leader steps down on
+// the target's vote request; if the target's election then fails, the
+// next election can go back to the old leader. Under CPU starvation the
+// leader-change fault test saw that: no transfer error, and the old
+// leader leading after the reserves.
+//
+// Here the target's vote request reaches the old leader, but its answer is
+// lost, and the third server cannot win: only the old leader can, and it
+// does, in a later term. transferWithRetry must not count raft's nil as
+// the move; it tries again, and the second try moves leadership.
+func TestTransferWithRetryChecksRaftsNilMovedLeadership(t *testing.T) {
+	nodes := newWindowClusterWith(t, 20*time.Millisecond)
+	old := agreedWindowLeader(t, nodes)
+	var target, third *windowNode
+	for _, n := range nodes {
+		switch {
+		case n == old:
+		case target == nil:
+			target = n
+		default:
+			third = n
+		}
+	}
+	startTerm := old.r.CurrentTerm()
+	target.trans.setVotes(true, raft.ServerAddress(old.id))
+	third.trans.setVotes(true, "")
+
+	var answers []error
+	var backAfterNil bool
+	err := transferWithRetry(faultTransferAttempts, transferInFlightWait, func() error {
+		err := old.r.LeadershipTransferToServer(raft.ServerID(target.id), raft.ServerAddress(target.id)).Error()
+		answers = append(answers, err)
+		if len(answers) == 1 && err == nil {
+			// Raft said nil; wait for the old leader to win the next
+			// election, then let every server vote again.
+			waitWindow(t, "the old leader to lead again", func() bool {
+				return old.r.State() == raft.Leader && old.r.CurrentTerm() > startTerm
+			})
+			backAfterNil = true
+			target.trans.setVotes(false, "")
+			third.trans.setVotes(false, "")
+		}
+		return err
+	}, func() bool { return agreedWindowLeader(t, nodes) != old }, t.Logf)
+	if len(answers) == 0 || answers[0] != nil {
+		t.Fatalf("raft's first answer = %v, want nil: the old leader stepped down on the target's vote request", answers)
+	}
+	if !backAfterNil {
+		t.Fatal("the old leader never led again after raft's nil")
+	}
+	if err != nil {
+		t.Fatalf("transferWithRetry = %v after raft's answers %v", err, answers)
+	}
+	if got := agreedWindowLeader(t, nodes); got == old {
+		t.Fatalf("transferWithRetry returned nil with %s still leading (raft's answers %v)", old.id, answers)
+	}
+	if len(answers) < 2 {
+		t.Fatalf("raft's answers = %v: transferWithRetry took raft's nil as the move and never tried again", answers)
+	}
 }

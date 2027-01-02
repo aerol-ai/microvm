@@ -190,6 +190,10 @@ func (in *AerolClusterStatus) DeepCopyInto(out *AerolClusterStatus) {
 		in, out := &in.JoinProxyHeaderOnAt, &out.JoinProxyHeaderOnAt
 		*out = (*in).DeepCopy()
 	}
+	if in.JoinProxyHeaderRequiredAt != nil {
+		in, out := &in.JoinProxyHeaderRequiredAt, &out.JoinProxyHeaderRequiredAt
+		*out = (*in).DeepCopy()
+	}
 	if in.Enrollment != nil {
 		in, out := &in.Enrollment, &out.Enrollment
 		*out = new(EnrollmentStatus)

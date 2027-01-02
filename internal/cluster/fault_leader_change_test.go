@@ -57,7 +57,35 @@ const (
 	// new leader are the ones that can read an FSM still missing the old
 	// leader's last grants, and a slow retry would always miss them.
 	leaderChangeRetryBackoff = 5 * time.Millisecond
+	// leaderChangeNotAliveBackoff is the pause before retrying a reserve the
+	// leader refused because its gossip lists the target as not alive. The
+	// target never stops in this test, so that refusal means the target
+	// missed its gossip probes (100 ms apart, with a 50 ms timeout and a
+	// 200 ms suspicion here: main_test.go) while starved of CPU, and is
+	// listed dead until it is seen alive again (#2809). A real client gets
+	// a 503 with Retry-After for that refusal (clustercreate) and tries
+	// again; this one tries again one probe interval later, as its gossip
+	// runs ten times faster than production's.
+	leaderChangeNotAliveBackoff = 100 * time.Millisecond
 )
+
+// leaderChangeRetry is the reserves' retry rule: retryLeaderChange's, plus
+// the leader's refusal of a target its gossip marked dead, which this
+// test's target is only ever for a moment (leaderChangeNotAliveBackoff).
+func leaderChangeRetry(err error) (time.Duration, bool) {
+	if refusedAsNotAlive(err) {
+		return leaderChangeNotAliveBackoff, true
+	}
+	return leaderChangeRetryBackoff, faultRetryable(err)
+}
+
+// refusedAsNotAlive reports the leader's refusal of a reservation onto a
+// worker its gossip lists as not alive (admitReservationCommands). Across
+// the forward hop only the sentinel is restored, with the leader's text
+// after it, so the reason is read from the text.
+func refusedAsNotAlive(err error) bool {
+	return errors.Is(err, ErrNoPlacementTarget) && strings.Contains(err.Error(), "the chosen worker is not an alive placement target")
+}
 
 func TestClusterFaultLeaderChangeDuringConcurrentReserves(t *testing.T) {
 	t.Run("transfer", func(t *testing.T) {
@@ -134,7 +162,13 @@ func runLeaderChangeReserves(t *testing.T, name string, change func(fc *faultClu
 	placementTarget := PlacementTarget{NodeID: tc.nodeID, APIURL: tc.apiURL, DataPlaneHost: tc.dataPlaneHost}
 	spec := &models.CreateSandboxRequest{Image: "alpine", CPU: 1, MemoryMB: 64, DiskGB: 1}
 
-	var granted atomic.Int32
+	var granted, notAlive atomic.Int32
+	retry := func(err error) (time.Duration, bool) {
+		if refusedAsNotAlive(err) {
+			notAlive.Add(1)
+		}
+		return leaderChangeRetry(err)
+	}
 	changed := make(chan struct{})
 	var changeOnce sync.Once
 	results := make([]leaderChangeResult, leaderChangeConcurrency)
@@ -155,7 +189,7 @@ func runLeaderChangeReserves(t *testing.T, name string, change func(fc *faultClu
 			ctx, cancel := context.WithTimeout(context.Background(), leaderChangeDeadline)
 			defer cancel()
 			attempt := 0
-			r.err = retryLeaderChange(ctx, leaderChangeRetryBackoff, func(ctx context.Context) error {
+			r.err = retryFault(ctx, retry, func(ctx context.Context) error {
 				// Every attempt goes through whichever server is up, the way a
 				// router on any node forwards to the leader. Same id and
 				// incarnation each time, so a retry of a write that did commit
@@ -181,8 +215,18 @@ func runLeaderChangeReserves(t *testing.T, name string, change func(fc *faultClu
 	case <-time.After(leaderChangeDeadline):
 		t.Fatalf("only %d reserves granted before the deadline; the leader change never ran", granted.Load())
 	}
+	startTerm := old.cluster().raft.raft.CurrentTerm()
 	after := change(fc, old, target)
 	changeDone := time.Now()
+	// The change is checked here, right after it: a leader in a later term
+	// than the old leader's. Checked only after the reserves (up to
+	// leaderChangeDeadline later), a starved new leader could have missed
+	// heartbeats and the old one won the next election by then: a transfer
+	// hands leadership over, it does not pin it (#2809).
+	changeLeader, changeTerm := fc.leaderPast(startTerm)
+	if changeLeader == old {
+		t.Fatalf("%s still leads right after the change (term %d, was %d)", old.id, changeTerm, startTerm)
+	}
 	wg.Wait()
 	if after != nil {
 		after()
@@ -190,8 +234,11 @@ func runLeaderChangeReserves(t *testing.T, name string, change func(fc *faultClu
 	elapsed := time.Since(runStart)
 
 	newLeader := fc.leader()
-	if newLeader == old {
-		t.Fatalf("leader is still %s after the change", old.id)
+	if newLeader != changeLeader {
+		// Another election since the change, the old leader included: the
+		// checks below read whoever leads now.
+		t.Logf("leadership moved again after the change: %s in term %d, then %s in term %d",
+			changeLeader.id, changeTerm, newLeader.id, newLeader.cluster().raft.raft.CurrentTerm())
 	}
 	nl := newLeader.cluster()
 
@@ -210,8 +257,8 @@ func runLeaderChangeReserves(t *testing.T, name string, change func(fc *faultClu
 			other = append(other, fmt.Sprintf("%s: %v", r.id, r.err))
 		}
 	}
-	t.Logf("capacity %d, %d reserves: %d granted (%d of them after the change), %d refused for capacity, %d other; leader %s -> %s; reserves took %s",
-		leaderChangeCapacity, leaderChangeConcurrency, ok, okAfter, refused, len(other), old.id, newLeader.id, elapsed.Round(time.Millisecond))
+	t.Logf("capacity %d, %d reserves: %d granted (%d of them after the change), %d refused for capacity, %d other; leader %s -> %s; reserves took %s; %d tries refused while gossip listed %s dead, retried",
+		leaderChangeCapacity, leaderChangeConcurrency, ok, okAfter, refused, len(other), old.id, newLeader.id, elapsed.Round(time.Millisecond), notAlive.Load(), target.id)
 	if len(other) > 0 {
 		t.Errorf("reserves ended without a verdict (neither granted nor refused for capacity):\n  %s", strings.Join(other, "\n  "))
 	}

@@ -224,6 +224,9 @@ type k8sInstaller struct {
 	// says an earlier run approved the new CAs, so this one approves none.
 	cmNamespace, cmAccount string
 	casApproved            bool
+	// cmFound is the cert-manager controller check found (nil: none), so
+	// certManager goes on from the same look (#2774).
+	cmFound *k8sFoundCertManager
 	// nsNew and workerNSNew: the namespace was not there when this run
 	// looked. The record says "created" only once this run made it.
 	nsNew, workerNSNew bool
@@ -410,6 +413,16 @@ func (i *k8sInstaller) check(ctx context.Context) error {
 		return err
 	}
 	if err := k8sRefuseLabValues(cust); err != nil {
+		return err
+	}
+	if err := k8sRefuseKeyStoreValues(cust, o.keyStore); err != nil {
+		return err
+	}
+	// Two cert-manager controllers are refused here, before the record,
+	// the namespaces, the zone labels or node setup's privileged pods:
+	// the look only reads (#2774). certManager goes on from this look:
+	// nothing in between installs or moves cert-manager.
+	if i.cmFound, err = k8sFindCertManager(ctx, i.env); err != nil {
 		return err
 	}
 	// The record first: the worker size an earlier run chose is kept.
@@ -1076,14 +1089,18 @@ func k8sImageFrom(v map[string]any, app string) string {
 // one with its own approval of requests off, so approver-policy approves
 // by policy alone. One it installed it keeps up to date on a re-run.
 func (i *k8sInstaller) certManager(ctx context.Context) error {
-	found, err := k8sFindCertManager(ctx, i.env)
-	if err != nil {
-		return err
-	}
+	found := i.cmFound
 	ours := i.mark.data["cert-manager"] == "installed"
 	i.cmNamespace, i.cmAccount = "cert-manager", "cert-manager"
 	if found != nil {
 		i.cmNamespace, i.cmAccount = found.namespace, found.account
+		// The policies and the CAs' approval trust the controller's
+		// account. As default, that is every pod in its namespace that
+		// names no account: its real identity, so no wider, but shared
+		// (#2774).
+		if found.account == "default" {
+			i.step("warning: cert-manager runs as the default account of namespace %s, so the cell's approval policies also accept requests from any other pod there that runs as default: give its controller an account of its own", found.namespace)
+		}
 	}
 	if found == nil && !ours && k8sHasCRD(ctx, i.env, "certificates.cert-manager.io") {
 		return errors.New("cert-manager's CRDs are here, but no controller with the labels app.kubernetes.io/name=cert-manager and app.kubernetes.io/component=controller: one installed another way, or half removed. The install takes no such cert-manager over: label its controller, or remove what is left of it, then run this again")
@@ -1130,6 +1147,7 @@ func k8sFindCertManager(ctx context.Context, env k8sEnv) (*k8sFoundCertManager, 
 	var list struct {
 		Items []struct {
 			Metadata struct {
+				Name      string            `json:"name"`
 				Namespace string            `json:"namespace"`
 				Labels    map[string]string `json:"labels"`
 			} `json:"metadata"`
@@ -1150,6 +1168,19 @@ func k8sFindCertManager(ctx context.Context, env k8sEnv) (*k8sFoundCertManager, 
 	}
 	if len(list.Items) == 0 {
 		return nil, nil
+	}
+	// One controller only. The bindings, the approval policies and the
+	// CAs' one-time approval follow this controller's namespace and
+	// account, while the CA namespace (k8sCertManagerArgs) merges the
+	// flags of every controller-labelled Deployment: with two, a second
+	// one could steer what the first is trusted for (#2774).
+	if len(list.Items) > 1 {
+		var names []string
+		for _, it := range list.Items {
+			names = append(names, it.Metadata.Namespace+"/"+it.Metadata.Name)
+		}
+		return nil, fmt.Errorf("there are %d cert-manager controllers (Deployments labelled app.kubernetes.io/name=cert-manager, app.kubernetes.io/component=controller: %s). The install trusts one controller's account for the cell's CAs: keep one, or take the labels off the others, then run this again",
+			len(list.Items), strings.Join(names, ", "))
 	}
 	it := list.Items[0]
 	v := it.Metadata.Labels["app.kubernetes.io/version"]
@@ -1921,6 +1952,19 @@ func k8sRefuseLabValues(v map[string]any) error {
 	}
 	if p := k8sDigStr(remote, "dataRing", "provider"); p == "pkcs11" {
 		return errors.New("your values set dataRing.provider pkcs11, which the operator does not support yet: use --key-store vault, openbao or awskms")
+	}
+	return nil
+}
+
+// k8sRefuseKeyStoreValues refuses values the key store cannot work
+// with. AWS KMS: the pod that wraps the data ring runs as the nodes'
+// account (k8sNodeServiceAccount), which carries the KMS role, and the
+// chart makes that account only in the default install mode
+// (node-serviceaccount.yaml). With install.mode pod there is none, and
+// the install would stop at the data ring, after the chart is in (#2774).
+func k8sRefuseKeyStoreValues(v map[string]any, keyStore string) error {
+	if keyStore == "awskms" && k8sDigStr(v, "install", "mode") == "pod" {
+		return errors.New("your values set install.mode pod, and --key-store awskms wraps the data ring as the nodes' account, which the chart makes only in the default install mode: leave install.mode at default, or use --key-store vault or openbao")
 	}
 	return nil
 }
