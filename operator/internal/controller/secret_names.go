@@ -41,6 +41,7 @@ func OperatorSecrets(cluster string) []string {
 		AdminSecret(cluster),
 		EdgeACMEDNSAccountSecret(cluster),
 		NextACMEDNSLoginSecret(cluster),
+		SettingsKeySecret(cluster),
 	}
 }
 

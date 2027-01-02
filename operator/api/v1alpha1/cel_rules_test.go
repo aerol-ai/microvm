@@ -67,8 +67,13 @@ func celRules(s *structuralschema.Structural) int {
 // in a marker fails here, not only in the chart's renders checksum.
 func TestCELRules(t *testing.T) {
 	s := specSchema(t)
-	if n := celRules(s); n != 8 {
-		t.Fatalf("the spec has %d CEL rules; this test covers 8: add the new one here", n)
+	if n := celRules(s); n != 10 {
+		t.Fatalf("the spec has %d CEL rules; this test covers 10: add the new one here", n)
+	}
+	// chartSettingsRoll's durations as the API server decodes them: a
+	// string the Go types cannot hold, such as one past Go's limit.
+	roll := func(field, value string) func(u map[string]any) {
+		return func(u map[string]any) { u["chartSettingsRoll"] = map[string]any{field: value} }
 	}
 	// A worker pool with durations set as the API server decodes them: a
 	// string the Go types cannot hold, such as one past Go's limit.
@@ -142,8 +147,17 @@ func TestCELRules(t *testing.T) {
 		{name: "join ranges", obj: join("10.40.102.0/28", "2001:db8::/48", "fd00::ffff:1/128")},
 		{name: "join: an IPv4-mapped range", obj: join("10.40.102.0/28", "::ffff:a28:6600/120"), want: "holds an IPv4-mapped range"},
 		{name: "join: an IPv4-mapped address, spelled out", obj: join("0:0:0:0:0:FFFF:a28:6604"), want: "holds an IPv4-mapped range"},
-		// A duration CEL parses (#2825): past Go's limit, or not a duration, the
-		// here even without the pattern.
+		// chartSettingsRoll's durations (#2803, #2825): CEL parses them, so
+		// one past Go's limit is refused, here even without the pattern.
+		{name: "gatewayReplaceEvery 72h", edit: roll("gatewayReplaceEvery", "72h")},
+		{name: "gatewaySettle 1h30m", edit: roll("gatewaySettle", "1h30m")},
+		{name: "gatewaySettle 0", edit: roll("gatewaySettle", "0")},
+		{name: "gatewayReplaceEvery 100000000000h", edit: roll("gatewayReplaceEvery", "100000000000h"), want: "chartSettingsRoll.gatewayReplaceEvery"},
+		{name: "gatewaySettle 2562048h", edit: roll("gatewaySettle", "2562048h"), want: "chartSettingsRoll.gatewaySettle"},
+		{name: "gatewayReplaceEvery three parts past the limit", edit: roll("gatewayReplaceEvery", "999999h999999h999999h"), want: "chartSettingsRoll.gatewayReplaceEvery"},
+		// The worker pools' durations (#2825): CEL parses them, so one past
+		// Go's limit, or not a duration, is refused, here even without the
+		// pattern.
 		{name: "maxMachineAge 720h", obj: pools, edit: pool("maxMachineAge", "720h")},
 		{name: "drainWindow 1h30m", obj: pools, edit: pool("drainWindow", "1h30m")},
 		{name: "deadline 45m", obj: pools, edit: pool("deadline", "45m")},

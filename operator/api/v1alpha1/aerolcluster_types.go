@@ -96,7 +96,77 @@ type AerolClusterSpec struct {
 	// servers' own cell backs them up.
 	// +optional
 	Backup *BackupSpec `json:"backup,omitempty"`
+
+	// PodTemplatesDigest is the chart's digest of its pod templates (the
+	// <release>-pod-templates ConfigMap), so a template change bumps
+	// metadata.generation. While it is set and differs from the
+	// ConfigMap the operator reads, no roll makes a server again (#2803):
+	// a half-applied upgrade, or a hand edit of the ConfigMap, then
+	// reaches no running pod. It never starts a roll: the chart's image
+	// is in it. Empty: no check.
+	// +optional
+	PodTemplatesDigest string `json:"podTemplatesDigest,omitempty"`
+
+	// ChartSettingsRoll says, per role, what the operator does when a
+	// running pod's chart settings differ from the chart's (#2803). Only
+	// the settings on the role's list count.
+	// +optional
+	ChartSettingsRoll ChartSettingsRollSpec `json:"chartSettingsRoll,omitempty"`
 }
+
+// ChartSettingsRollSpec is, per role, report or roll (#2803).
+type ChartSettingsRollSpec struct {
+	// Servers: report (empty too) only says which servers differ, in the
+	// ServerPodsCurrent condition. roll also makes each such server again,
+	// one at a time, the leader last, in the servers' one roll
+	// (CellLimitsInSync).
+	// +kubebuilder:validation:Enum=report;roll
+	// +optional
+	Servers string `json:"servers,omitempty"`
+	// Gateways: report (empty too) only says which gateways differ, in
+	// the GatewayPodsCurrent condition. roll also replaces each such
+	// gateway, one at a time: a new one first, then the old one goes, its
+	// open connections cut after 45 s.
+	// +kubebuilder:validation:Enum=report;roll
+	// +optional
+	Gateways string `json:"gateways,omitempty"`
+	// Workers: report (empty too) only says which workers differ, in the
+	// WorkerPodsCurrent condition. roll also retires each such worker by
+	// a decommission (a drain window, then its sandboxes move), one per
+	// zone at a time and only while no zone is short of room, as
+	// maxMachineAge retires old machines.
+	// +kubebuilder:validation:Enum=report;roll
+	// +optional
+	Workers string `json:"workers,omitempty"`
+	// GatewayReplaceEvery is the least time between two gateway
+	// replaces: 72h when unset, and never under 1h. A new gateway issues
+	// again, on first use, the certificate of each custom domain it
+	// serves, and the ACME CA limits how often one name gets one. A Go
+	// duration: hours, minutes or seconds, such as 72h; no d.
+	// +optional
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="a Go duration that fits: hours, minutes, seconds, largest unit first, each once, up to 6 digits, such as 720h or 1h30m"
+	GatewayReplaceEvery *metav1.Duration `json:"gatewayReplaceEvery,omitempty"`
+	// GatewaySettle is how long a replacement serves before the gateway
+	// it replaces goes: 60s when unset. A cloud load balancer's health
+	// check takes 10 to 30 s to send to a new node. A Go duration.
+	// +optional
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^(0|([0-9]{1,6}(\.[0-9]{1,9})?h)?([0-9]{1,6}(\.[0-9]{1,9})?m)?([0-9]{1,6}(\.[0-9]{1,9})?s)?([0-9]{1,6}(\.[0-9]{1,9})?ms)?([0-9]{1,6}(\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\.[0-9]{1,9})?ns)?)$`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="duration(self) >= duration('0s')",message="a Go duration that fits: hours, minutes, seconds, largest unit first, each once, up to 6 digits, such as 720h or 1h30m"
+	GatewaySettle *metav1.Duration `json:"gatewaySettle,omitempty"`
+}
+
+// The values of ChartSettingsRollSpec's fields.
+const (
+	ChartSettingsReport = "report"
+	ChartSettingsRoll   = "roll"
+)
 
 // UpgradeSpec is how the operator treats its own rollout that ended
 // before its target (issue #2385).

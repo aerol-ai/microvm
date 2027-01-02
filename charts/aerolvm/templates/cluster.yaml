@@ -331,43 +331,19 @@ metadata:
   name: {{ $name }}-pod-templates
   labels:
     {{- include "aerolvm.labels" . | nindent 4 }}
+{{- /* Each role's template is made by one helper (aerolvm.podTemplate), so
+the digest in the AerolCluster (spec.podTemplatesDigest) hashes exactly the
+strings stored here. |- (strip): each string ends with no newline, wherever
+its block sits. With |, the last block, the one before the document's
+---, was stored with none and the others with one, since Helm's split at
+--- takes the line break before it. */}}
 data:
-  server: |
-    metadata:
-      labels:
-        app.kubernetes.io/instance: {{ .Release.Name }}
-      {{- with include "aerolvm.nodePodAnnotations" (dict "root" . "role" "server") | trim }}
-      annotations:
-        {{- . | nindent 8 }}
-      {{- end }}
-    spec:
-      {{- include "aerolvm.controlPodSpec" (dict "root" . "role" "server") | nindent 6 }}
-  gateway: |
-    metadata:
-      labels:
-        app.kubernetes.io/instance: {{ .Release.Name }}
-      {{- with include "aerolvm.nodePodAnnotations" (dict "root" . "role" "gateway") | trim }}
-      annotations:
-        {{- . | nindent 8 }}
-      {{- end }}
-    spec:
-      {{- include "aerolvm.controlPodSpec" (dict "root" . "role" "gateway") | nindent 6 }}
-  worker: |
-    metadata:
-      labels:
-        app.kubernetes.io/instance: {{ .Release.Name }}
-      {{- with include "aerolvm.nodePodAnnotations" (dict "root" . "role" "worker") | trim }}
-      annotations:
-        {{- . | nindent 8 }}
-      {{- end }}
-    spec:
-      {{- if $podMode }}
-      {{- /* Pod mode: sandboxd and its egress gateway, each sandbox a pod of
-      its own (_podmode.tpl). The operator stamps one per worker. */}}
-      {{- include "aerolvm.podWorkerPodSpec" (dict "root" . "cluster" true) | nindent 6 }}
-      {{- else }}
-      {{- include "aerolvm.workerPodSpec" (dict "root" . "cluster" true) | nindent 6 }}
-      {{- end }}
+  server: |-
+    {{- include "aerolvm.podTemplate" (dict "root" . "role" "server") | nindent 4 }}
+  gateway: |-
+    {{- include "aerolvm.podTemplate" (dict "root" . "role" "gateway") | nindent 4 }}
+  worker: |-
+    {{- include "aerolvm.podTemplate" (dict "root" . "role" "worker") | nindent 4 }}
 ---
 # The cell (plans/kubernetes-v2-architecture.md §10.1). The operator owns
 # everything it describes; change it here, or edit the object itself, and
@@ -423,6 +399,39 @@ metadata:
   {{- end }}
 spec:
   version: {{ .Values.cluster.version | default .Chart.AppVersion | quote }}
+  {{- /* The pod templates' digest (#2803): a template change bumps the
+  cell's generation, and the operator holds every roll while the
+  ConfigMap it reads is not this one. Never a roll's trigger. */}}
+  podTemplatesDigest: {{ include "aerolvm.podTemplatesDigest" . | quote }}
+  {{- $settingsRoll := (dig "chartSettingsRoll" "servers" "report" .Values.cluster) | toString }}
+  {{- if not (has $settingsRoll (list "report" "roll")) }}
+  {{- fail (printf "cluster.chartSettingsRoll.servers is report or roll, got %q" $settingsRoll) }}
+  {{- end }}
+  {{- $gatewaysRoll := (dig "chartSettingsRoll" "gateways" "report" .Values.cluster) | toString }}
+  {{- if not (has $gatewaysRoll (list "report" "roll")) }}
+  {{- fail (printf "cluster.chartSettingsRoll.gateways is report or roll, got %q" $gatewaysRoll) }}
+  {{- end }}
+  {{- $workersRoll := (dig "chartSettingsRoll" "workers" "report" .Values.cluster) | toString }}
+  {{- if not (has $workersRoll (list "report" "roll")) }}
+  {{- fail (printf "cluster.chartSettingsRoll.workers is report or roll, got %q" $workersRoll) }}
+  {{- end }}
+  chartSettingsRoll:
+    servers: {{ $settingsRoll }}
+    gateways: {{ $gatewaysRoll }}
+    workers: {{ $workersRoll }}
+    {{- /* Go durations only, the CRD's own pattern (#2825): hours, minutes
+    or seconds, no d. */}}
+    {{- range $k := list "gatewayReplaceEvery" "gatewaySettle" }}
+    {{- /* toString, not with: a 0 from the values is a number, and with
+    would drop it. */}}
+    {{- $v := toString (dig "chartSettingsRoll" $k "" $.Values.cluster) }}
+    {{- if ne $v "" }}
+    {{- if or (gt (len $v) 64) (not (regexMatch "^(0|([0-9]{1,6}(\\.[0-9]{1,9})?h)?([0-9]{1,6}(\\.[0-9]{1,9})?m)?([0-9]{1,6}(\\.[0-9]{1,9})?s)?([0-9]{1,6}(\\.[0-9]{1,9})?ms)?([0-9]{1,6}(\\.[0-9]{1,9})?(us|µs))?([0-9]{1,6}(\\.[0-9]{1,9})?ns)?)$" $v)) }}
+    {{- fail (printf "cluster.chartSettingsRoll.%s is a Go duration in hours, minutes or seconds, largest unit first, each unit once, up to 6 digits, such as 72h or 60s, got %q (no d: write 72h for 3 days)" $k $v) }}
+    {{- end }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+    {{- end }}
   {{- /* dig: values kept from an older release (--reuse-values) have no
   cluster.upgrade, and unset is true. */}}
   upgrade:

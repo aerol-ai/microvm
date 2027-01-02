@@ -1,0 +1,447 @@
+{
+  "metadata": {
+    "name": "aerolvm-server-1",
+    "namespace": "aerolvm-system",
+    "labels": {
+      "aerolvm.io/cluster": "aerolvm",
+      "aerolvm.io/node": "aerolvm-server-1",
+      "app.kubernetes.io/component": "server",
+      "app.kubernetes.io/instance": "t",
+      "app.kubernetes.io/managed-by": "aerolvm-operator",
+      "app.kubernetes.io/name": "aerolvm",
+      "topology.kubernetes.io/zone": "z-a"
+    }
+  },
+  "spec": {
+    "volumes": [
+      {
+        "name": "etc",
+        "persistentVolumeClaim": {
+          "claimName": "data-aerolvm-server-1"
+        }
+      },
+      {
+        "name": "state",
+        "persistentVolumeClaim": {
+          "claimName": "data-aerolvm-server-1"
+        }
+      },
+      {
+        "name": "run",
+        "emptyDir": {}
+      },
+      {
+        "name": "tmp",
+        "emptyDir": {}
+      },
+      {
+        "name": "create-policy",
+        "configMap": {
+          "name": "aerolvm-create-policy",
+          "items": [
+            {
+              "key": "policy.yaml",
+              "path": "policy.yaml"
+            }
+          ],
+          "optional": true
+        }
+      },
+      {
+        "name": "join-identity",
+        "projected": {
+          "sources": [
+            {
+              "serviceAccountToken": {
+                "audience": "aerolvm.io/join",
+                "expirationSeconds": 600,
+                "path": "token"
+              }
+            }
+          ],
+          "defaultMode": 288
+        }
+      }
+    ],
+    "initContainers": [
+      {
+        "name": "setup",
+        "image": "ghcr.io/aerol-ai/aerolvm:v0.7.7",
+        "command": [
+          "/bin/sh",
+          "-c",
+          "set -eu\numask 077\nenv | grep '^SB_' | grep -v '^SB_JOIN_' \u003e /etc/sandboxd/sandboxd.env\nif [ -s /etc/sandboxd/cluster.env ]; then\n  echo \"cluster files already here\"; exit 0\nfi\nexec sandboxd join --from-operator https://join.example --operator-ca \"$SB_JOIN_OPERATOR_CA\" --identity-token /var/run/aerolvm-identity/token --role server --node-id aerolvm-server-1 --advertise \"aerolvm-server-1.aerolvm-servers.aerolvm-system.svc\" --files-only"
+        ],
+        "env": [
+          {
+            "name": "POD_IP",
+            "valueFrom": {
+              "fieldRef": {
+                "fieldPath": "status.podIP"
+              }
+            }
+          },
+          {
+            "name": "SB_PAT_TOKEN",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "aerolvm-admin",
+                "key": "token"
+              }
+            }
+          },
+          {
+            "name": "SB_API_HOST",
+            "value": "0.0.0.0"
+          },
+          {
+            "name": "SB_API_PORT",
+            "value": "21212"
+          },
+          {
+            "name": "SB_DB_PATH",
+            "value": "/var/lib/sandboxd/db/state.db"
+          },
+          {
+            "name": "SB_CREDENTIAL_ENCRYPTION_KEY_PATH",
+            "value": "/var/lib/sandboxd/credential_encryption.key"
+          },
+          {
+            "name": "SB_TOOLBOX_BINARY_PATH",
+            "value": "/usr/local/bin/toolboxd"
+          },
+          {
+            "name": "SB_MOUNTS_ROOT",
+            "value": "/var/lib/sandboxd/mounts"
+          },
+          {
+            "name": "SB_MOUNTS_CRED_DIR",
+            "value": "/run/sandboxd"
+          },
+          {
+            "name": "SB_CONTAINER_ENGINE",
+            "value": "containerd"
+          },
+          {
+            "name": "SB_DOCKER_ENABLED",
+            "value": "false"
+          },
+          {
+            "name": "SB_ENABLE_NETWORK_RULES",
+            "value": "false"
+          },
+          {
+            "name": "SB_CLUSTER_OWNER_CACHE",
+            "value": "true"
+          },
+          {
+            "name": "SB_ENABLE_CADDY",
+            "value": "false"
+          },
+          {
+            "name": "SB_IDENTITY_ENABLED",
+            "value": "true"
+          },
+          {
+            "name": "SB_NODE_ID",
+            "value": "aerolvm-server-1"
+          },
+          {
+            "name": "SB_NODE_NAME",
+            "value": "aerolvm-server-1"
+          },
+          {
+            "name": "SB_NODE_ROLE",
+            "value": "server"
+          },
+          {
+            "name": "SB_NODE_ZONE",
+            "value": "z-a"
+          },
+          {
+            "name": "SB_CELL_ID",
+            "value": "1"
+          },
+          {
+            "name": "SB_UPGRADE_DRIVER",
+            "value": "operator"
+          },
+          {
+            "name": "SB_GOSSIP_ADVERTISE_ADDR",
+            "value": "$(POD_IP):7001"
+          },
+          {
+            "name": "SB_CREATE_POLICY_FILE",
+            "value": "/etc/aerolvm/create-policy/policy.yaml"
+          },
+          {
+            "name": "SB_JOIN_OPERATOR_CA",
+            "value": "Y2E="
+          }
+        ],
+        "resources": {},
+        "volumeMounts": [
+          {
+            "name": "etc",
+            "mountPath": "/etc/sandboxd",
+            "subPath": "etc"
+          },
+          {
+            "name": "state",
+            "mountPath": "/var/lib/sandboxd",
+            "subPath": "state"
+          },
+          {
+            "name": "tmp",
+            "mountPath": "/tmp"
+          },
+          {
+            "name": "join-identity",
+            "readOnly": true,
+            "mountPath": "/var/run/aerolvm-identity"
+          }
+        ],
+        "imagePullPolicy": "IfNotPresent",
+        "securityContext": {
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "privileged": false,
+          "readOnlyRootFilesystem": true,
+          "allowPrivilegeEscalation": false
+        }
+      }
+    ],
+    "containers": [
+      {
+        "name": "agent",
+        "image": "ghcr.io/aerol-ai/aerolvm:v0.7.7",
+        "command": [
+          "/bin/bash",
+          "-c"
+        ],
+        "args": [
+          "set -eu\n# This node's settings and the cluster files its setup container\n# wrote, loaded as systemd loads them on a VM.\n# The pod's own settings beat both files, as sandboxd's own loader\n# has it: the operator sets some per start (a server's gossip\n# address is its pod IP now, where cluster.env keeps its DNS name).\npod_env=\"$(export -p)\"\nset -a\n. /etc/sandboxd/sandboxd.env\n[ -s /etc/sandboxd/cluster.env ] \u0026\u0026 . /etc/sandboxd/cluster.env\nset +a\neval \"$pod_env\"\n# sandboxd cannot change the mode of a volume's own root (C5), so\n# its database lives one folder down.\nmkdir -p /var/lib/sandboxd/db\nexec sandboxd\n"
+        ],
+        "ports": [
+          {
+            "name": "api",
+            "containerPort": 21212
+          },
+          {
+            "name": "raft",
+            "containerPort": 7000
+          },
+          {
+            "name": "gossip",
+            "containerPort": 7001
+          },
+          {
+            "name": "gossip-udp",
+            "containerPort": 7001,
+            "protocol": "UDP"
+          },
+          {
+            "name": "internal",
+            "containerPort": 7002
+          },
+          {
+            "name": "join",
+            "containerPort": 7003
+          }
+        ],
+        "env": [
+          {
+            "name": "SB_PAT_TOKEN",
+            "valueFrom": {
+              "secretKeyRef": {
+                "name": "aerolvm-admin",
+                "key": "token"
+              }
+            }
+          },
+          {
+            "name": "SB_API_HOST",
+            "value": "0.0.0.0"
+          },
+          {
+            "name": "SB_API_PORT",
+            "value": "21212"
+          },
+          {
+            "name": "SB_DB_PATH",
+            "value": "/var/lib/sandboxd/db/state.db"
+          },
+          {
+            "name": "SB_CREDENTIAL_ENCRYPTION_KEY_PATH",
+            "value": "/var/lib/sandboxd/credential_encryption.key"
+          },
+          {
+            "name": "SB_TOOLBOX_BINARY_PATH",
+            "value": "/usr/local/bin/toolboxd"
+          },
+          {
+            "name": "SB_MOUNTS_ROOT",
+            "value": "/var/lib/sandboxd/mounts"
+          },
+          {
+            "name": "SB_MOUNTS_CRED_DIR",
+            "value": "/run/sandboxd"
+          },
+          {
+            "name": "SB_CONTAINER_ENGINE",
+            "value": "containerd"
+          },
+          {
+            "name": "SB_DOCKER_ENABLED",
+            "value": "false"
+          },
+          {
+            "name": "SB_ENABLE_NETWORK_RULES",
+            "value": "false"
+          },
+          {
+            "name": "SB_CLUSTER_OWNER_CACHE",
+            "value": "true"
+          },
+          {
+            "name": "SB_ENABLE_CADDY",
+            "value": "false"
+          },
+          {
+            "name": "SB_IDENTITY_ENABLED",
+            "value": "true"
+          },
+          {
+            "name": "SB_NODE_ID",
+            "value": "aerolvm-server-1"
+          },
+          {
+            "name": "SB_NODE_NAME",
+            "value": "aerolvm-server-1"
+          },
+          {
+            "name": "SB_NODE_ROLE",
+            "value": "server"
+          },
+          {
+            "name": "SB_NODE_ZONE",
+            "value": "z-a"
+          },
+          {
+            "name": "SB_CELL_ID",
+            "value": "1"
+          },
+          {
+            "name": "SB_UPGRADE_DRIVER",
+            "value": "operator"
+          },
+          {
+            "name": "POD_IP",
+            "valueFrom": {
+              "fieldRef": {
+                "fieldPath": "status.podIP"
+              }
+            }
+          },
+          {
+            "name": "SB_GOSSIP_ADVERTISE_ADDR",
+            "value": "$(POD_IP):7001"
+          },
+          {
+            "name": "SB_CREATE_POLICY_FILE",
+            "value": "/etc/aerolvm/create-policy/policy.yaml"
+          }
+        ],
+        "resources": {
+          "limits": {
+            "cpu": "2",
+            "memory": "4Gi"
+          },
+          "requests": {
+            "cpu": "1",
+            "memory": "2Gi"
+          }
+        },
+        "volumeMounts": [
+          {
+            "name": "etc",
+            "mountPath": "/etc/sandboxd",
+            "subPath": "etc"
+          },
+          {
+            "name": "state",
+            "mountPath": "/var/lib/sandboxd",
+            "subPath": "state"
+          },
+          {
+            "name": "run",
+            "mountPath": "/run/sandboxd"
+          },
+          {
+            "name": "tmp",
+            "mountPath": "/tmp"
+          },
+          {
+            "name": "create-policy",
+            "readOnly": true,
+            "mountPath": "/etc/aerolvm/create-policy"
+          }
+        ],
+        "readinessProbe": {
+          "httpGet": {
+            "path": "/ready",
+            "port": "api"
+          },
+          "periodSeconds": 5
+        },
+        "imagePullPolicy": "IfNotPresent",
+        "securityContext": {
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "readOnlyRootFilesystem": true,
+          "allowPrivilegeEscalation": false
+        }
+      }
+    ],
+    "terminationGracePeriodSeconds": 45,
+    "automountServiceAccountToken": false,
+    "securityContext": {
+      "runAsUser": 65532,
+      "runAsGroup": 65532,
+      "runAsNonRoot": true,
+      "fsGroup": 65532,
+      "seccompProfile": {
+        "type": "RuntimeDefault"
+      }
+    },
+    "hostname": "aerolvm-server-1",
+    "subdomain": "aerolvm-servers",
+    "affinity": {
+      "nodeAffinity": {
+        "requiredDuringSchedulingIgnoredDuringExecution": {
+          "nodeSelectorTerms": [
+            {
+              "matchExpressions": [
+                {
+                  "key": "topology.kubernetes.io/zone",
+                  "operator": "In",
+                  "values": [
+                    "z-a"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "enableServiceLinks": false
+  },
+  "status": {}
+}

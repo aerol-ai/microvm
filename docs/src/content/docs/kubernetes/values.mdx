@@ -186,13 +186,18 @@ Everything under `cluster` applies when `mode: cluster`.
 | `cluster.version` | The AerolVM release every node runs. Change it to [upgrade](/kubernetes/operations/#upgrade); set it back to roll back. Keep it equal to `image.tag` if you pin either. | The chart's `appVersion` |
 | `cluster.upgrade.retryFailed` | What the operator does when its upgrade fails. `true`: it tries again after 1 minute, then 2, 4 and so on, up to 30 minutes between tries. `false`: the upgrade stays failed until you [restart it](/kubernetes/operations/#stop-retry-and-restart-an-upgrade) or set `cluster.version` back. An upgrade you stopped with `aerolvm upgrade stop` always stays stopped. | `true` |
 | `cluster.zones` | The zones to spread over. Servers go one per zone. | none (required) |
-| `cluster.join.trustedProxies` | The ranges (CIDRs, or single addresses; at most 16) of TLS-passthrough proxies in front of the servers' join port (7003), such as a managed cell's link routers. Their connections start with a PROXY protocol v2 header, so the join port's rate limit and audit log use the caller's own address. Name the proxies' own subnets only: IPv4 ranges wider than `/16` and IPv6 wider than `/48` are refused. On a control-only cell it goes in the `AerolCluster` (`orchestrator.controlOnly.join`), and the operator restarts each server once for a change. On a cell with its own servers it goes in the server pod template, and a server takes it when its pod is made again. Not for a remote cell. See [Joins through a proxy](/cluster/security/#joins-through-a-proxy). | none |
+| `cluster.join.trustedProxies` | The ranges (CIDRs, or single addresses; at most 16) of TLS-passthrough proxies in front of the servers' join port (7003), such as a managed cell's link routers. Their connections start with a PROXY protocol v2 header, so the join port's rate limit and audit log use the caller's own address. Name the proxies' own subnets only: IPv4 ranges wider than `/16` and IPv6 wider than `/48` are refused. On a control-only cell it goes in the `AerolCluster` (`orchestrator.controlOnly.join`), and the operator restarts each server once for a change. On a cell with its own servers it goes in the server pod template, and it reaches running servers as the chart's other server settings do ([when a value reaches running pods](#when-a-value-reaches-running-pods)). Not for a remote cell. See [Joins through a proxy](/cluster/security/#joins-through-a-proxy). | none |
 | `cluster.join.proxyHeader` | `required`: a connection from `trustedProxies` without the header is refused. `optional`: it is served by its own address. Use `optional` only while the proxies start or stop sending the header. It is set only with `trustedProxies`. | `required` |
+| `cluster.chartSettingsRoll.servers` | What the operator does when a running server's [chart settings](#when-a-value-reaches-running-pods) differ from the chart's. `report`: the `AerolCluster`'s `ServerPodsCurrent` condition names those servers and settings, and nothing restarts. `roll`: the operator also makes each such server again, one at a time, the leader last. | `report` |
+| `cluster.chartSettingsRoll.gateways` | The same for gateways, with `GatewayPodsCurrent`. `roll` replaces each such gateway, one at a time: a new gateway first, then the old one goes. | `report` |
+| `cluster.chartSettingsRoll.gatewayReplaceEvery` | With `gateways: roll`, the least time between two replaces, at least `1h`, counted from when the last replacement began to serve. A new gateway issues again the certificate of each custom domain it serves, and the ACME CA limits how often one name gets one. A Go duration: hours, minutes or seconds; no `d`. | `72h` |
+| `cluster.chartSettingsRoll.workers` | The same for workers, with `WorkerPodsCurrent`. `roll` retires each such worker by a decommission (a drain window, then its sandboxes move), one per zone at a time and only while no zone is short of room, as `maxMachineAge` does. | `report` |
+| `cluster.chartSettingsRoll.gatewaySettle` | How long a new gateway serves before the one it replaces goes, so a cloud load balancer's health check sends to it first. A Go duration. | `60s` |
 | `cluster.servers.count` | 3 or 5. 1 only for a trial (`cluster.orchestrator.controlOnly.trial`). | `3` |
 | `cluster.servers.storage` | Each server's disk: `size` and `storageClassName` (`WaitForFirstConsumer`). For a busy cluster (about 1,000 creates a second), use a fast class: on EKS, gp3 with 16,000 IOPS and 1,000 MB/s. | `20Gi`, the default class |
 | `cluster.servers.logStorage` | A second disk per server for its Raft log only: `size` and `storageClassName`. A busy cluster needs it fast: on EKS, io2 (see [an io2 class for the Raft log](/kubernetes/production/#an-io2-class-for-the-raft-log)); gp3 is no faster than sharing the server's disk. The [one-click EKS](/kubernetes/eks/#the-raft-log-disk) stack sets it to 40 GiB of gp3 by default, or io2 with 6,000 IOPS as an option. Set it before the servers are made; each server keeps the layout it was made with. | off |
 | `cluster.servers.restoreFrom` | Start this new cluster from a backup of its server 0, taken with `sandboxd backup`. `id` names the restore. `volume` is any pod volume that holds the file, and `file` is its path there. `sha256` is the file's SHA-256, and `clusterID` the old cluster's ID. `nodeCertSecret`, with `cluster.externalCA` only, is a Secret that holds server 0's certificate and key from the backup. Give the cluster the old one's name and namespace. Set it only at install: the AerolCluster refuses it later, and refuses any change to it. The operator checks it all before it writes anything. See the backup and restore runbook, "Start a New Cell From Server 0's Backup". | none |
-| `cluster.servers.resources` | Each server pod. A cluster near 1,000 creates a second needs 4 CPUs. A trial's one server needs far less: idle, it used 0.04 CPU (p95: 95 in 100 samples were at or under it) and 19 MiB of memory [measured on kind, arm64]. For a trial, request `cpu: 70m` with a limit of `cpu: 1`, and set memory to `256Mi` for both the request and the limit. Equal, they keep the kubelet from evicting the trial's only server first when its machine runs short of memory. They do not stop the kernel's OOM killer from picking it early: the pod is Burstable, ranked by its small memory request. A Guaranteed pod would hold a whole CPU for each trial. That measured an idle server only, so watch the first trials' memory, and raise the memory request and limit together if one comes near it. A new size reaches the server when its pod is made again. Give the servers a paid size when the trial becomes paid ([why](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#a-trials-size)). | 1 CPU, 2 GiB request |
+| `cluster.servers.resources` | Each server pod. A cluster near 1,000 creates a second needs 4 CPUs. A trial's one server needs far less: idle, it used 0.04 CPU (p95: 95 in 100 samples were at or under it) and 19 MiB of memory [measured on kind, arm64]. For a trial, request `cpu: 70m` with a limit of `cpu: 1`, and set memory to `256Mi` for both the request and the limit. Equal, they keep the kubelet from evicting the trial's only server first when its machine runs short of memory. They do not stop the kernel's OOM killer from picking it early: the pod is Burstable, ranked by its small memory request. A Guaranteed pod would hold a whole CPU for each trial. That measured an idle server only, so watch the first trials' memory, and raise the memory request and limit together if one comes near it. A new size reaches running servers as the chart's other server settings do ([when a value reaches running pods](#when-a-value-reaches-running-pods)). Give the servers a paid size when the trial becomes paid ([why](https://github.com/aerol-ai/microvm/blob/main/setup/runbooks/kubernetes.md#a-trials-size)). | 1 CPU, 2 GiB request |
 | `cluster.servers.nodeSelector`, `cluster.servers.tolerations` | Where servers run. | none |
 | `cluster.gateways.minReplicas` | Gateways to keep, at least one per zone. Lower it and the extra ones retire. | `3` |
 | `cluster.gateways.maxReplicas` | A cap. The operator refuses a value below `minReplicas` or below one per zone. | `30` |
@@ -264,3 +269,81 @@ Each entry in `cluster.workerPools`:
 | `provisioner` | Who brings machines: `karpenter`, `nap`, `eks-managed`, `aks-pool` or `none`. `eks-managed` caps a decommission at 14 minutes. | `none` |
 | `decommission` | `drainWindow` (time for sandboxes to end by themselves) and `deadline` (when what could not move stops). Each a Go duration: hours, minutes or seconds, largest unit first, such as `15m` or `1h30m`; no `d`. | `15m`, `45m` |
 | `maxMachineAge` | Replace a worker whose machine is older, one per zone at a time. A Go duration: hours, minutes or seconds, largest unit first, such as `720h` for 30 days; no `d`, and at most 6 digits a unit. Set it on Karpenter pools, whose NodePool has `expireAfter: Never`. | never |
+
+## When a value reaches running pods
+
+The operator makes each node's pod from the chart's pod templates. A pod's settings are fixed when the pod is made. So a value you change on a running cell reaches a running pod in one of these ways:
+
+| Values | How they reach running pods |
+|---|---|
+| `image.*`, `cluster.version` | Each pod's images are swapped in place, in the [upgrade](/kubernetes/operations/#upgrade)'s order. |
+| The servers' settings listed below | The operator compares each running server with the chart. `ServerPodsCurrent` on the `AerolCluster` says which servers differ, and in which settings. With `cluster.chartSettingsRoll.servers: roll`, the operator also makes each such server again, one at a time, the leader last (`CellLimitsInSync` follows the roll). With `report`, the default, you make each such server's pod again yourself, the same way. |
+| The gateways' settings listed below | `GatewayPodsCurrent` says which gateways differ, and in which settings. With `cluster.chartSettingsRoll.gateways: roll`, the operator replaces each such gateway, one at a time: a new gateway first, then the old one goes. At most one per `gatewayReplaceEvery`. |
+| The workers' settings listed below | `WorkerPodsCurrent` says which workers differ, and in which settings. With `cluster.chartSettingsRoll.workers: roll`, the operator retires each such worker by a decommission, one per zone at a time, only while no zone is short of room, a worker that differs before an old machine. |
+| `worker.egressDenyFloor` | Live, with no restart: the operator puts the chart's deny floor in the floor file every worker watches. A range taken out of the values stays on a worker made before, until it is made again. |
+| Everything else | New pods only: a server made again for any reason, and new or replaced gateways and workers. To apply one now, make the pods again yourself. On workers, `maxMachineAge` in a pool replaces old workers one per zone at a time. |
+
+The servers' settings the operator compares:
+
+- `cluster.servers.resources`
+- the `worker.extraEnv` keys the servers take (`SB_CLUSTER_*`, `SB_CONFIDENTIAL_*`, `SB_DEAD_OWNER_GRACE`, `SB_LOG_LEVEL`, `SB_NODE_SELF_CALLS`, `SB_PLATFORM_VOLUMES_*`)
+- `cluster.join.trustedProxies` and `cluster.join.proxyHeader`, on a cell with its own servers (a control-only cell keeps them in the `AerolCluster`, and the operator restarts each server for a change)
+- `identity.enabled`, `identity.tokenMaxTTL` and `identity.file`
+- `cloudIdentity.issuerURL`, `cloudIdentity.issuerBucket` and `cloudIdentity.issuerBucketRoleARN`
+- `audit.witness`, `audit.export`, `audit.credentials` and `audit.moveCarriesRecords`
+- `cluster.agentSandboxAPI.enabled` and `cluster.agentSandboxAPI.namespaces`
+- `worker.defaultRuntime` (in pod mode, `podMode.runtimeClasses`)
+- `edge.exposeTCP`
+
+The gateways' settings the operator compares:
+
+- `cluster.gateways.resources` and `edge.resources`
+- `edge.domain`, `edge.exposeTCP` and `edge.existingTLSSecret`
+- the `worker.extraEnv` keys the gateways take (as the servers', without `SB_PLATFORM_VOLUMES_*`)
+- `identity`, `cloudIdentity` and `audit`, as for servers
+- `cluster.agentSandboxAPI.enabled` and `cluster.agentSandboxAPI.namespaces`
+- `cluster.orchestrator.remote.proxy` and `cluster.orchestrator.remote.gatewayRootPin`
+- `worker.defaultRuntime`
+
+The workers' settings the operator compares (security and compliance only: a worker is replaced only by a decommission, which moves its sandboxes):
+
+- `identity`, `cloudIdentity` and `audit`, as for servers
+- `cluster.agentSandboxAPI.enabled` and `cluster.agentSandboxAPI.namespaces`
+- `worker.blockPrivateByDefault` and `worker.egressPrivateRanges` (a range of the values the worker's list does not cover)
+- `worker.egressDenyFloor`, in pod mode only (elsewhere the floor file carries it live)
+- `cluster.orchestrator.remote.proxy` and `cluster.orchestrator.remote.gatewayRootPin`
+- `podMode.networkPolicyEnforced` and `podMode.egressOperatorFile`
+- `edge.exposeTCP`
+
+The workers' roll pauses while an upgrade runs, and stops (`Stuck`, a `WorkerSettingsStuck` event) if a worker made after its last retirement still runs other values. While the pod templates are not the chart's (`TemplatesNotCurrent`), no worker is retired, an old machine's included.
+
+`edge.enabled` is compared too, but it changes what a gateway is (its edge container), so it reaches new gateways only: the operator never replaces a gateway for it.
+
+Pods made before v0.8.0 also run without some settings the chart gives pods today, because their chart did not give them yet: `SB_EXPOSE_TCP` on every role, `SB_LOG_LEVEL` on servers and gateways, and before v0.7.14 `SB_CONTAINER_RUNTIME` on servers and gateways. An upgrade swaps only images, so those pods still lack them. If a cell's pods were made before v0.8.0, make its servers again one at a time, the leader last, its gateways one at a time, and [replace its workers](/kubernetes/operations/#replace-a-machine) one at a time. `ServerPodsCurrent` names the servers that still lack them.
+
+Check the servers after a change:
+
+```bash title="Which servers run other chart settings"
+kubectl -n <namespace> get aerolcluster/<cluster> -o jsonpath='{.status.conditions[?(@.type=="ServerPodsCurrent")].reason}{": "}{.status.conditions[?(@.type=="ServerPodsCurrent")].message}{"\n"}'
+```
+
+Good to know, in either mode:
+
+- `report` restarts nothing for the chart's settings. But a control-only cell keeps the roll for the `AerolCluster`'s own server settings (trial caps, fleet keys, join steps), and that roll now makes a drifted server that does not serve again first. So after the operator upgrade, a roll that was waiting on such a server (one whose pod could not start) goes on, and that server is made again. Every other server must still serve, so quorum holds.
+- The digest is of the chart's own render. A Helm post-renderer, kustomize or any step that edits the pod templates' text after Helm makes the ConfigMap differ from it. Then every server restart waits for good, a fleet key rotation and a trial's caps included, and `ServerPodsCurrent` says `TemplatesNotCurrent`. Install with plain `helm`; if you must edit the templates, also set `spec.podTemplatesDigest` to `""` (no check).
+
+Some rules for `roll`:
+
+- A template change alone bumps the `AerolCluster`'s `metadata.generation`: the chart writes a digest of the pod templates into `spec.podTemplatesDigest`. So after a `helm upgrade`, wait for `CellLimitsInSync` to be `True` at the cell's generation, as for any server setting.
+- The operator restarts no server while the pod templates it reads are not the ones that digest names: a `helm upgrade` still being applied, or the ConfigMap edited by hand. `ServerPodsCurrent` then says `TemplatesNotCurrent`, and every restart of the operator's waits, for the `AerolCluster`'s own server settings too (such as a fleet key rotation, or a join step on a control-only cell). A pod that ends for another reason is still made again.
+- A server that cannot start with the new values (say, a resource request no machine can hold) stops the roll there: no other server is ended until it serves again. Fix the value; the operator makes that server again first.
+- Do not resize a server pod in place or give it a Vertical Pod Autoscaler: its resources would differ from `cluster.servers.resources`, and the roll would make it again.
+- Each join step rolls by itself. Finish each of [the three steps](/cluster/security/#joins-through-a-proxy) on every server before the next.
+- A cell turned to `roll` while its roll was stuck (`CellLimitsInSync` says `Stuck`) restarts that server once more.
+
+Some rules for `gateways: roll`:
+
+- A gateway is not made again in place. The operator makes a new gateway first, waits until it serves and then `gatewaySettle` more (60 seconds), so a load balancer's health check sends to it, then the old one goes. The old one's open connections, long-lived ones too, are cut after 45 seconds.
+- A new gateway keeps none of the certificates the old one issued for custom domains: it issues each again when a request for it first comes. The ACME CA limits how often one name gets a certificate (at Let's Encrypt, five a week for the same names, and 50 a week for one registered domain). So the operator replaces at most one gateway per `gatewayReplaceEvery`, 72 hours unless you set it, counted from when the last replacement began to serve (the certificates are issued from then). It keeps that time in the ConfigMap `<cluster>-gateway-roll`; without it, it counts from the newest gateway's start, so the first replace on a new cell waits too. A cell with many custom domains under one registered domain may need a longer time, or `report` and replaces of your own.
+- The next replace waits while a gateway is leaving, any gateway does not serve (the one being replaced aside), an upgrade runs, or the pod templates are not the chart's (`GatewayPodsCurrent` says why). A replace under way finishes even if you set `report`.
+- A new gateway that still runs other values (a webhook writes the old one back) is not replaced again for them: `GatewayPodsCurrent` says `Stuck`, with a `GatewaySettingsStuck` event.

@@ -1,6 +1,9 @@
 package daemon
 
 import (
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -48,6 +51,43 @@ func TestChartRefusesNonGoDurations(t *testing.T) {
 			t.Errorf("%s: the render has no %q", tc.set, tc.want)
 		case tc.fail != "" && (err == nil || !strings.Contains(err.Error(), tc.fail)):
 			t.Errorf("%s: err %v, want %q", tc.set, err, tc.fail)
+		}
+	}
+}
+
+// The chart checks a duration in two places: aerolvm.checkDuration (the
+// worker pools', #2825) and the gateway roll's own check in cluster.yaml
+// (#2803). Both must take exactly what the CRD's pattern takes: one
+// regex, the CRD's, in both, so neither lets through a value the API
+// server would refuse, nor refuses one it would take.
+func TestChartDurationChecksMatchTheCRD(t *testing.T) {
+	read := func(parts ...string) string {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(append([]string{"..", "..", "charts", "aerolvm"}, parts...)...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	crd := regexp.MustCompile(`(?m)^\s+pattern: (\^\(0\|.*)$`).FindAllStringSubmatch(read("crds", "aerolvm.io_aerolclusters.yaml"), -1)
+	// 3 worker pool, 2 gateway roll, and the status copy of the pools'
+	// decommission (2 more).
+	if len(crd) < 5 {
+		t.Fatalf("the CRD has %d duration patterns, want at least 5 (3 worker pool, 2 gateway roll)", len(crd))
+	}
+	want := crd[0][1]
+	for _, m := range crd {
+		if m[1] != want {
+			t.Fatalf("the CRD's duration patterns differ: %q, %q", m[1], want)
+		}
+	}
+	for _, file := range []string{"_helpers.tpl", "cluster.yaml"} {
+		found := regexp.MustCompile(`regexMatch "(\^\(0\|[^"]*)"`).FindAllStringSubmatch(read("templates", file), -1)
+		if len(found) != 1 {
+			t.Fatalf("%s: %d duration checks, want 1", file, len(found))
+		}
+		if got := strings.ReplaceAll(found[0][1], `\\`, `\`); got != want {
+			t.Errorf("%s checks %q; the CRD's pattern is %q", file, got, want)
 		}
 	}
 }

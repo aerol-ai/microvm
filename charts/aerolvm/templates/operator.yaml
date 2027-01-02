@@ -354,8 +354,10 @@ subjects:
 {{- /* <cluster>-cell-limits: a trial's caps, which its servers read live
      (operator cell_limits_file.go). <cluster>-backup-recipients: the keys
      backups are encrypted for, which servers read at each backup
-     (operator backup_recipients.go). */}}
-{{- $configMaps = list (printf "%s-ca-pins" $cl) (printf "%s-orchestrator" $cl) (printf "%s-edge-report" $cl) (printf "%s-cell-limits" $cl) (printf "%s-backup-recipients" $cl) }}
+     (operator backup_recipients.go). <cluster>-gateway-roll: the
+     gateways' chart-settings roll record (operator gateway_settings.go),
+     <cluster>-worker-roll the workers' (worker_settings.go). */}}
+{{- $configMaps = list (printf "%s-ca-pins" $cl) (printf "%s-orchestrator" $cl) (printf "%s-edge-report" $cl) (printf "%s-cell-limits" $cl) (printf "%s-backup-recipients" $cl) (printf "%s-gateway-roll" $cl) (printf "%s-worker-roll" $cl) }}
 {{- if eq (include "aerolvm.installMode" $) "pod" }}
 {{- $configMaps = append $configMaps (printf "%s-worker-ca" $cl) }}
 {{- end }}
