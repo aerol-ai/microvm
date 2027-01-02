@@ -189,6 +189,8 @@ Everything under `cluster` applies when `mode: cluster`.
 | `cluster.join.trustedProxies` | The ranges (CIDRs, or single addresses; at most 16) of TLS-passthrough proxies in front of the servers' join port (7003), such as a managed cell's link routers. Their connections start with a PROXY protocol v2 header, so the join port's rate limit and audit log use the caller's own address. Name the proxies' own subnets only: IPv4 ranges wider than `/16` and IPv6 wider than `/48` are refused. On a control-only cell it goes in the `AerolCluster` (`orchestrator.controlOnly.join`), and the operator restarts each server once for a change. On a cell with its own servers it goes in the server pod template, and it reaches running servers as the chart's other server settings do ([when a value reaches running pods](#when-a-value-reaches-running-pods)). Not for a remote cell. See [Joins through a proxy](/cluster/security/#joins-through-a-proxy). | none |
 | `cluster.join.proxyHeader` | `required`: a connection from `trustedProxies` without the header is refused. `optional`: it is served by its own address. Use `optional` only while the proxies start or stop sending the header. It is set only with `trustedProxies`. | `required` |
 | `cluster.chartSettingsRoll.servers` | What the operator does when a running server's [chart settings](#when-a-value-reaches-running-pods) differ from the chart's. `report`: the `AerolCluster`'s `ServerPodsCurrent` condition names those servers and settings, and nothing restarts. `roll`: the operator also makes each such server again, one at a time, the leader last. | `report` |
+| `cluster.chartSettingsRoll.gateways` | The same for gateways, with `GatewayPodsCurrent`. `roll` replaces each such gateway, one at a time: a new gateway first, then the old one goes. | `report` |
+| `cluster.chartSettingsRoll.gatewayReplaceEvery` | With `gateways: roll`, the least time between two replaces, at least `1h`. A new gateway issues again the certificate of each custom domain it serves, and the ACME CA limits how often one name gets one. | `72h` |
 | `cluster.servers.count` | 3 or 5. 1 only for a trial (`cluster.orchestrator.controlOnly.trial`). | `3` |
 | `cluster.servers.storage` | Each server's disk: `size` and `storageClassName` (`WaitForFirstConsumer`). For a busy cluster (about 1,000 creates a second), use a fast class: on EKS, gp3 with 16,000 IOPS and 1,000 MB/s. | `20Gi`, the default class |
 | `cluster.servers.logStorage` | A second disk per server for its Raft log only: `size` and `storageClassName`. A busy cluster needs it fast: on EKS, io2 (see [an io2 class for the Raft log](/kubernetes/production/#an-io2-class-for-the-raft-log)); gp3 is no faster than sharing the server's disk. The [one-click EKS](/kubernetes/eks/#the-raft-log-disk) stack sets it to 40 GiB of gp3 by default, or io2 with 6,000 IOPS as an option. Set it before the servers are made; each server keeps the layout it was made with. | off |
@@ -274,6 +276,7 @@ The operator makes each node's pod from the chart's pod templates. A pod's setti
 |---|---|
 | `image.*`, `cluster.version` | Each pod's images are swapped in place, in the [upgrade](/kubernetes/operations/#upgrade)'s order. |
 | The servers' settings listed below | The operator compares each running server with the chart. `ServerPodsCurrent` on the `AerolCluster` says which servers differ, and in which settings. With `cluster.chartSettingsRoll.servers: roll`, the operator also makes each such server again, one at a time, the leader last (`CellLimitsInSync` follows the roll). With `report`, the default, you make each such server's pod again yourself, the same way. |
+| The gateways' settings listed below | `GatewayPodsCurrent` says which gateways differ, and in which settings. With `cluster.chartSettingsRoll.gateways: roll`, the operator replaces each such gateway, one at a time: a new gateway first, then the old one goes. At most one per `gatewayReplaceEvery`. |
 | Everything else | New pods only: a server made again for any reason, and new or replaced gateways and workers. To apply one now, make the pods again yourself. On workers, `maxMachineAge` in a pool replaces old workers one per zone at a time. |
 
 The servers' settings the operator compares:
@@ -287,6 +290,18 @@ The servers' settings the operator compares:
 - `cluster.agentSandboxAPI.enabled` and `cluster.agentSandboxAPI.namespaces`
 - `worker.defaultRuntime` (in pod mode, `podMode.runtimeClasses`)
 - `edge.exposeTCP`
+
+The gateways' settings the operator compares:
+
+- `cluster.gateways.resources` and `edge.resources`
+- `edge.domain`, `edge.exposeTCP` and `edge.existingTLSSecret`
+- the `worker.extraEnv` keys the gateways take (as the servers', without `SB_PLATFORM_VOLUMES_*`)
+- `identity`, `cloudIdentity` and `audit`, as for servers
+- `cluster.agentSandboxAPI.enabled` and `cluster.agentSandboxAPI.namespaces`
+- `cluster.orchestrator.remote.proxy` and `cluster.orchestrator.remote.gatewayRootPin`
+- `worker.defaultRuntime`
+
+`edge.enabled` is compared too, but it changes what a gateway is (its edge container), so it reaches new gateways only: the operator never replaces a gateway for it.
 
 Pods made before v0.8.0 also run without some settings the chart gives pods today, because their chart did not give them yet: `SB_EXPOSE_TCP` on every role, `SB_LOG_LEVEL` on servers and gateways, and before v0.7.14 `SB_CONTAINER_RUNTIME` on servers and gateways. An upgrade swaps only images, so those pods still lack them. If a cell's pods were made before v0.8.0, make its servers again one at a time, the leader last, its gateways one at a time, and [replace its workers](/kubernetes/operations/#replace-a-machine) one at a time. `ServerPodsCurrent` names the servers that still lack them.
 
@@ -309,3 +324,10 @@ Some rules for `roll`:
 - Do not resize a server pod in place or give it a Vertical Pod Autoscaler: its resources would differ from `cluster.servers.resources`, and the roll would make it again.
 - Each join step rolls by itself. Finish each of [the three steps](/cluster/security/#joins-through-a-proxy) on every server before the next.
 - A cell turned to `roll` while its roll was stuck (`CellLimitsInSync` says `Stuck`) restarts that server once more.
+
+Some rules for `gateways: roll`:
+
+- A gateway is not made again in place. The operator makes a new gateway first, waits until it serves, then the old one goes. The old one's open connections, long-lived ones too, are cut after 45 seconds.
+- A new gateway keeps none of the certificates the old one issued for custom domains: it issues each again when a request for it first comes. The ACME CA limits how often one name gets a certificate (at Let's Encrypt, five a week for the same names, and 50 a week for one registered domain). So the operator replaces at most one gateway per `gatewayReplaceEvery`, 72 hours unless you set it. A cell with many custom domains under one registered domain may need a longer time, or `report` and replaces of your own.
+- The next replace waits while a gateway is leaving, any gateway does not serve (the one being replaced aside), an upgrade runs, or the pod templates are not the chart's (`GatewayPodsCurrent` says why). A replace under way finishes even if you set `report`.
+- A new gateway that still runs other values (a webhook writes the old one back) is not replaced again for them: `GatewayPodsCurrent` says `Stuck`, with a `GatewaySettingsStuck` event.
