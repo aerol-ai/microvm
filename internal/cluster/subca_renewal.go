@@ -253,12 +253,16 @@ func (c *Cluster) SignSubCARenewal(ctx context.Context, caller string, req subca
 	if err != nil {
 		return subcawire.Renewal{}, false, subCARefused(err)
 	}
+	if c.subCABeforeSignHook != nil {
+		c.subCABeforeSignHook()
+	}
 	out, changed, err := c.proposeSubCARenewal(ctx, caller, SubCARenewalStep{Step: subCAStepSign, ID: cur.ID, Certificate: cert})
-	if err == nil && moved != nil {
+	if err == nil && changed && moved != nil {
 		// The record of a change of trust on whose word: the customer's
 		// credential, this renewal, the root's key and both ends. The
 		// cell's operator installs it (and each server writes its own
-		// record as it reloads ca.crt).
+		// record as it reloads ca.crt). Only when this post changed the
+		// renewal: the same post again, or two at once, write one record.
 		c.recordUpgradeAudit(UpgradeAuditEvent{Route: "sub-ca-renewal-anchor", RolloutID: cur.ID, Caller: caller, Result: "success", Detail: moved.Detail()})
 	}
 	return out, changed, err

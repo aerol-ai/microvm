@@ -120,6 +120,9 @@ type Cluster struct {
 	// subCATrustHook replaces what a sub-CA renewal is checked against
 	// (subca_renewal.go) in tests; nil in production.
 	subCATrustHook func() subCATrust
+	// subCABeforeSignHook runs just before SignSubCARenewal proposes its
+	// step, so a test can put a second post in between; nil in production.
+	subCABeforeSignHook func()
 	// peerCertRoleHook replaces the handshake that reads a Raft server's
 	// certificate role in tests; nil in production.
 	peerCertRoleHook func(Member) (string, error)

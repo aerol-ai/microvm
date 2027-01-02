@@ -121,9 +121,20 @@ func TestSignSubCARenewalWithAppendedRoot(t *testing.T) {
 		t.Fatalf("a root on another key = %v, want sub_ca_refused", err)
 	}
 	renewed := p.rootCopyOf(t, 30, p.root.NotAfter.Add(365*24*time.Hour), nil)
-	got, changed, err := c.SignSubCARenewal(ctx, "enroll:cell-1", subcawire.CertificateBody{ID: open.ID, Certificate: signed + subCAPEM(renewed)})
-	if err != nil || !changed || !strings.HasSuffix(got.Certificate, subCAPEM(renewed)) {
-		t.Fatalf("sign with the renewed root = %v, changed %v, certificate ends in the root %v", err, changed, strings.HasSuffix(got.Certificate, subCAPEM(renewed)))
+	// Two posts of the same certificate at once: both pass the checks, and
+	// the first to reach the log signs it. The second, in between here, is
+	// that first one; the outer post then changes nothing, and writes no
+	// record of its own.
+	body := subcawire.CertificateBody{ID: open.ID, Certificate: signed + subCAPEM(renewed)}
+	c.subCABeforeSignHook = func() {
+		c.subCABeforeSignHook = nil
+		got, changed, err := c.SignSubCARenewal(ctx, "enroll:cell-1", body)
+		if err != nil || !changed || !strings.HasSuffix(got.Certificate, subCAPEM(renewed)) {
+			t.Errorf("sign with the renewed root = %v, changed %v, certificate ends in the root %v", err, changed, strings.HasSuffix(got.Certificate, subCAPEM(renewed)))
+		}
+	}
+	if _, changed, err := c.SignSubCARenewal(ctx, "enroll:cell-1", body); err != nil || changed {
+		t.Fatalf("the post that lost the race = %v, changed %v; want no error and no change", err, changed)
 	}
 	var anchorEvs []UpgradeAuditEvent
 	for _, ev := range audit.events() {
