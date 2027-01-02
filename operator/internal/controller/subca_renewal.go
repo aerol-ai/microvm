@@ -71,6 +71,9 @@ const (
 	// subCARead is how often the customer's operator reads the renewal
 	// from the cell while nothing is open.
 	subCARead = 10 * time.Minute
+	// subCAReadNear is how often a cell near an end (the sub-CA's, or
+	// its root's) reads its renewal (readSubCARenewal).
+	subCAReadNear = 5 * time.Minute
 	// LabelSubCARenewal marks the CertificateRequest of one renewal: the
 	// first 32 hex digits of its ID (a label holds 63).
 	LabelSubCARenewal = "aerolvm.io/sub-ca-renewal"
@@ -317,7 +320,12 @@ func (r *ClusterReconciler) renewOwnSubCA(ctx context.Context, c *v1.AerolCluste
 	// The root the servers trust (#2797, trust_anchor.go): its end as a
 	// metric, a renewed copy a person put in the mailbox, and the server
 	// certificates that still carry an older copy.
-	anchor, _ := issuerAnchor(&s)
+	anchor, aerr := issuerAnchor(&s)
+	if anchor == nil && aerr == nil {
+		aerr = errNoCACrt
+	}
+	r.noAnchor(c, secretName, aerr)
+	r.restoreAnchorMove(c, &s)
 	if anchor != nil {
 		setAnchorNotAfter(c, anchor.NotAfter)
 	}
@@ -331,7 +339,11 @@ func (r *ClusterReconciler) renewOwnSubCA(ctx context.Context, c *v1.AerolCluste
 	// customer's renewed root has a way in; it waits open until then.
 	subNear := sub.NotAfter.Sub(r.now()) <= subCARenewBefore
 	near := subNear || (anchor != nil && anchor.NotAfter.Sub(r.now()) <= anchorRenewBefore)
-	rec, err := r.readSubCARenewal(ctx, c, api, near)
+	maxAge := subCARead
+	if near {
+		maxAge = subCAReadNear
+	}
+	rec, err := r.readSubCARenewal(ctx, c, api, maxAge)
 	if err != nil {
 		return err
 	}
@@ -352,6 +364,18 @@ func (r *ClusterReconciler) renewOwnSubCA(ctx context.Context, c *v1.AerolCluste
 	case rec != nil && rec.State() == subcawire.StatePending:
 		r.subCAEvent(c, "waits/"+rec.ID, corev1.EventTypeNormal, "SubCARenewalWaits", fmt.Sprintf(
 			"renewal %s of the orchestrator sub-CA (runs out %s) waits for the customer's operator to have its root sign it", short(rec.ID), day(sub.NotAfter)))
+		return nil
+	case !subNear && rec != nil && rec.State() == subcawire.StateInstalled && r.now().Sub(time.Unix(0, rec.InstalledAt)) < anchorRenewalGap:
+		// Only the root is near: no new renewal within anchorRenewalGap of
+		// the last install, whatever it moved. A customer's operator from
+		// before #2797 signs each one and hands in no root, and one whose
+		// root the cell refused would hand in the same root: each would
+		// be a new sub-CA, a CertificateRequest and a re-issue of every
+		// server, back to back. The sub-CA's own end is not held back.
+		at := time.Unix(0, rec.InstalledAt)
+		r.anchorEvent(c, "anchor-renewal-paused", rec.ID, corev1.EventTypeNormal, "SubCARenewalPaused", fmt.Sprintf(
+			"the copy of the customer's root this cell trusts runs out %s, and renewal %s was installed %s: the next renewal for the root opens from %s, unless the sub-CA (runs out %s) nears its own end first",
+			day(anchor.NotAfter), short(rec.ID), day(at), day(at.Add(anchorRenewalGap)), day(sub.NotAfter)))
 		return nil
 	}
 	key, err := parsePrivateKey(s.Data[corev1.TLSPrivateKeyKey])
@@ -464,9 +488,12 @@ func (r *ClusterReconciler) installSubCA(ctx context.Context, c *v1.AerolCluster
 				short(rec.ID), aerr, enrollwire.SubCAIssueSecret(c.Name), anchorPEMKey))
 			root = nil
 		}
+		var moveRec *v1.TrustAnchorStatus
 		if root != nil {
 			s.Data[corev1.TLSCertKey] = anchoredChain(issued[0], chain[1:], root)
 			s.Data["ca.crt"] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
+			moveRec = r.anchorMove(cur, root, "renewal/"+rec.ID)
+			stampAnchorMove(s, moveRec)
 		} else {
 			var crt bytes.Buffer
 			crt.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issued[0].Raw}))
@@ -481,8 +508,8 @@ func (r *ClusterReconciler) installSubCA(ctx context.Context, c *v1.AerolCluster
 			return err
 		}
 		gauge(issued[0].NotAfter)
-		if root != nil {
-			r.recordAnchorMove(c, cur, root, "renewal/"+rec.ID)
+		if moveRec != nil {
+			r.recordAnchorMove(c, moveRec)
 		}
 		r.subCAEvent(c, "installed/"+rec.ID, corev1.EventTypeNormal, "SubCARenewed", fmt.Sprintf(
 			"the orchestrator sub-CA now runs to %s (renewal %s); the issuer signs with the same key", day(issued[0].NotAfter), short(rec.ID)))
@@ -738,7 +765,7 @@ func short(id string) string {
 
 // signRemoteSubCA has the customer's root sign the cell's open renewal.
 func (r *ClusterReconciler) signRemoteSubCA(ctx context.Context, c *v1.AerolCluster, api AerolAPI) error {
-	rec, err := r.readSubCARenewal(ctx, c, api, false)
+	rec, err := r.readSubCARenewal(ctx, c, api, subCARead)
 	if err != nil || rec == nil {
 		return err
 	}
@@ -882,15 +909,18 @@ func verifyUnderRoots(roots *x509.CertPool, chain []*x509.Certificate, now time.
 	return errors.New("it chains only to a CA on its own key")
 }
 
-// readSubCARenewal reads the renewal from the cell, or, unless fresh, what
-// it read in the last subCARead: the customer's side waits on things in
-// its own cluster (an approval, a person), and a cell far from the end
-// only looks for a renewal it installed but could not close.
-func (r *ClusterReconciler) readSubCARenewal(ctx context.Context, c *v1.AerolCluster, api AerolAPI, fresh bool) (*subcawire.Renewal, error) {
+// readSubCARenewal reads the renewal from the cell, or what it read in the
+// last maxAge: the customer's side waits on things in its own cluster (an
+// approval, a person), and a cell far from the end only looks for a
+// renewal it installed but could not close. A cell near an end reads at
+// most every subCAReadNear: a renewal signed for it is installed within
+// minutes, and a root with two years left does not call the cell API at
+// every pass for those two years. 0 reads now.
+func (r *ClusterReconciler) readSubCARenewal(ctx context.Context, c *v1.AerolCluster, api AerolAPI, maxAge time.Duration) (*subcawire.Renewal, error) {
 	r.subCAMu.Lock()
 	last := r.subCAMemoryLocked(c).fetched
 	r.subCAMu.Unlock()
-	if !fresh && last != nil && r.now().Sub(last.at) < subCARead {
+	if last != nil && r.now().Sub(last.at) < maxAge {
 		return last.rec, nil
 	}
 	rec, err := api.SubCARenewal(ctx)

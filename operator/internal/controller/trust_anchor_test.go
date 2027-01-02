@@ -99,6 +99,7 @@ func TestCellTakesTheCustomersRenewedRoot(t *testing.T) {
 			issued := p.renew(nil)
 			api.subCA.Certificate = certPEM(issued, renewed)
 			subCAEvents(r)
+			dropSubCAFetch(r) // subCAReadNear has passed
 			r.reconcileSubCARenewal(ctx, c, api)
 			s := readSecret(t, cl, subCASecretName)
 			chain, err := subcawire.ParseChain(string(s.Data[corev1.TLSCertKey]))
@@ -171,11 +172,20 @@ func TestCellTakesAPersonsAnchor(t *testing.T) {
 	if st := c.Status.TrustAnchor; st == nil || !strings.HasPrefix(st.Source, "person: Secret "+enrollwire.SubCAIssueSecret(c.Name)+" rv ") || !strings.Contains(st.Source, ", manager ") {
 		t.Fatalf("status.trustAnchor = %+v", st)
 	}
-	// Again: it is in, so nothing more.
+	// Again: it is in, so nothing moves. A status that lost the record
+	// (the status write after the move failed) gets it back from the
+	// Secret, as it was: the same copy, source and time.
+	moved := c.Status.TrustAnchor
+	rv := readSecret(t, cl, subCASecretName).ResourceVersion
 	c.Status.TrustAnchor = nil
 	r.reconcileSubCARenewal(ctx, c, api)
-	if c.Status.TrustAnchor != nil {
+	got := c.Status.TrustAnchor
+	if readSecret(t, cl, subCASecretName).ResourceVersion != rv {
 		t.Fatal("the same root moved again")
+	}
+	// metav1.Time keeps whole seconds in JSON, as the API server does.
+	if got == nil || got.SHA256 != moved.SHA256 || got.Source != moved.Source || got.MovedAt.Unix() != moved.MovedAt.Unix() {
+		t.Fatalf("status.trustAnchor after a lost write = %+v; want the move's record %+v", got, moved)
 	}
 
 	for name, make := range map[string]func(p *subCAPKI) *x509.Certificate{
@@ -199,6 +209,201 @@ func TestCellTakesAPersonsAnchor(t *testing.T) {
 				t.Fatalf("events = %v", evs)
 			}
 		})
+	}
+}
+
+// narrowRoot is p's root signed again on its key with path length 0: it
+// passes CheckAnchorRenewal (a narrower copy signs no more), but a server
+// certificate under the sub-CA does not verify under it. Only the proof
+// refuses it.
+func (p *subCAPKI) narrowRoot(t *testing.T) *x509.Certificate {
+	return signCert(t, &x509.Certificate{
+		SerialNumber: big.NewInt(88), Subject: p.root.Subject,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: p.root.NotAfter.Add(365 * 24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, MaxPathLenZero: true,
+	}, nil, &p.rootKey.PublicKey, p.rootKey)
+}
+
+// No root is installed without the working proof, on either path: a root
+// renewed on the same key that the servers' own chain fails under (path
+// length 0) is refused with TrustAnchorRefused, and the anchor stays.
+func TestCellRefusesARootThatFailsTheProof(t *testing.T) {
+	ctx := context.Background()
+	t.Run("a renewal", func(t *testing.T) {
+		p := newSubCAPKI(t, 30*24*time.Hour)
+		c := cellCluster()
+		r, api, cl := clusterRig(t, c, caIssuer(subCASecretName), p.caSecret(), nodeCertSecret(t, "prod-server-0", p.sub, p.subKey))
+		r.reconcileSubCARenewal(ctx, c, api)
+		narrow := p.narrowRoot(t)
+		if err := subcawire.CheckAnchorRenewal(p.root, narrow, time.Now()); err != nil {
+			t.Fatalf("the case needs a root CheckAnchorRenewal takes: %v", err)
+		}
+		api.subCA.Certificate = certPEM(p.renew(nil), narrow)
+		subCAEvents(r)
+		dropSubCAFetch(r)
+		r.reconcileSubCARenewal(ctx, c, api)
+		if s := readSecret(t, cl, subCASecretName); string(s.Data["ca.crt"]) != certPEM(p.root) || c.Status.TrustAnchor != nil {
+			t.Fatal("a root the servers' chain fails under was installed with a renewal")
+		}
+		if !hasEvent(subCAEvents(r), "TrustAnchorRefused") {
+			t.Fatal("no TrustAnchorRefused")
+		}
+	})
+	t.Run("a person's anchor.pem", func(t *testing.T) {
+		p := newSubCAPKI(t, 200*24*time.Hour)
+		c := cellCluster()
+		m := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: enrollwire.SubCAIssueSecret(c.Name), Namespace: testNS},
+			Data: map[string][]byte{anchorPEMKey: []byte(certPEM(p.narrowRoot(t)))}}
+		r, api, cl := clusterRig(t, c, caIssuer(subCASecretName), p.caSecret(), m, nodeCertSecret(t, "prod-server-0", p.sub, p.subKey))
+		r.reconcileSubCARenewal(ctx, c, api)
+		if s := readSecret(t, cl, subCASecretName); string(s.Data["ca.crt"]) != certPEM(p.root) || c.Status.TrustAnchor != nil {
+			t.Fatal("a root the servers' chain fails under was installed from anchor.pem")
+		}
+		if !hasEvent(subCAEvents(r), "TrustAnchorRefused") {
+			t.Fatal("no TrustAnchorRefused")
+		}
+	})
+}
+
+// The brake (Fable, #2830 review): while only the root is near its end, a
+// customer's operator that signs every renewal and hands in no root (any
+// build before #2797) gets one renewal, not one after each install. Five
+// cycles give one request and one install; none opens for 30 days after
+// the install, and one opens after.
+func TestAnchorOnlyRenewalWaitsThirtyDaysAfterAnInstall(t *testing.T) {
+	ctx := context.Background()
+	p := shortRootPKI(t)
+	c := cellCluster()
+	r, api, _ := clusterRig(t, c, caIssuer(subCASecretName), p.caSecret())
+	for range 5 {
+		r.reconcileSubCARenewal(ctx, c, api)
+		if api.subCA != nil && api.subCA.State() == subcawire.StatePending {
+			api.subCA.Certificate = certPEM(p.renew(nil))
+			dropSubCAFetch(r)
+			r.reconcileSubCARenewal(ctx, c, api)
+		}
+		dropSubCAFetch(r)
+	}
+	count := func(what string) int { return strings.Count(strings.Join(api.subCACalls, ","), what) }
+	if count("request") != 1 || count("installed") != 1 {
+		t.Fatalf("five cycles: %d requests, %d installs; want 1 and 1 (calls %v)", count("request"), count("installed"), api.subCACalls)
+	}
+	if !hasEvent(subCAEvents(r), "SubCARenewalPaused") {
+		t.Fatal("the pause is not told")
+	}
+	base := time.Now()
+	r.Now = func() time.Time { return base.Add(29 * 24 * time.Hour) }
+	dropSubCAFetch(r)
+	r.reconcileSubCARenewal(ctx, c, api)
+	if count("request") != 1 {
+		t.Fatal("a renewal for the root opened within 30 days of an install")
+	}
+	r.Now = func() time.Time { return base.Add(31 * 24 * time.Hour) }
+	dropSubCAFetch(r)
+	r.reconcileSubCARenewal(ctx, c, api)
+	if count("request") != 2 {
+		t.Fatalf("no renewal for the root 31 days after the install (calls %v)", api.subCACalls)
+	}
+}
+
+// An open renewal for the root alone does not stand in the way of the
+// sub-CA's own: the customer holds it while it has no newer root, and once
+// the sub-CA nears its end the same renewal is signed and installed. No
+// second one is asked for.
+func TestPendingAnchorRenewalServesTheSubCAsEnd(t *testing.T) {
+	ctx := context.Background()
+	p := shortRootPKI(t) // the sub-CA ends in 200 days, the root in 365
+	c := cellCluster()
+	r, api, cl := clusterRig(t, c, caIssuer(subCASecretName), p.caSecret())
+	r.reconcileSubCARenewal(ctx, c, api)
+	if api.subCA == nil || api.subCA.State() != subcawire.StatePending {
+		t.Fatalf("no renewal for the root: %v", api.subCACalls)
+	}
+	id := api.subCA.ID
+	base := time.Now()
+	r.Now = func() time.Time { return base.Add(150 * 24 * time.Hour) }
+	dropSubCAFetch(r)
+	r.reconcileSubCARenewal(ctx, c, api)
+	if n := strings.Count(strings.Join(api.subCACalls, ","), "request"); n != 1 || api.subCA.ID != id {
+		t.Fatalf("the sub-CA near its end asked again: %d requests", n)
+	}
+	issued := p.renew(nil)
+	api.subCA.Certificate = certPEM(issued)
+	dropSubCAFetch(r)
+	r.reconcileSubCARenewal(ctx, c, api)
+	chain, err := subcawire.ParseChain(string(readSecret(t, cl, subCASecretName).Data[corev1.TLSCertKey]))
+	if err != nil || !chain[0].Equal(issued) || api.subCA.State() != subcawire.StateInstalled || api.subCA.ID != id {
+		t.Fatalf("the held renewal was not installed: %v, %v", err, api.subCACalls)
+	}
+}
+
+// With no ca.crt, the cell knows no root: it opens no renewal for one,
+// even when tls.crt ends in a root near its end, or holds only the sub-CA
+// (which is always within two years of its end), and says so with an event
+// and a condition. A ca.crt clears it.
+func TestNoCACrtOpensNoAnchorRenewal(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		tls  func(p *subCAPKI) string
+	}{
+		{"tls.crt ends in the root", func(p *subCAPKI) string { return certPEM(p.sub, p.root) }},
+		{"tls.crt is the sub-CA alone", func(p *subCAPKI) string { return certPEM(p.sub) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := shortRootPKI(t)
+			c := cellCluster()
+			s := p.caSecret()
+			s.Data = map[string][]byte{corev1.TLSCertKey: []byte(tc.tls(p)), corev1.TLSPrivateKeyKey: p.keyPEM()}
+			r, api, cl := clusterRig(t, c, caIssuer(subCASecretName), s)
+			for range 3 {
+				r.reconcileSubCARenewal(ctx, c, api)
+				dropSubCAFetch(r)
+			}
+			if n := strings.Count(strings.Join(api.subCACalls, ","), "request"); n != 0 {
+				t.Fatalf("%d renewals opened with no ca.crt", n)
+			}
+			cond := meta.FindStatusCondition(c.Status.Conditions, CondTrustAnchorKnown)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "NoCACrt" {
+				t.Fatalf("condition = %+v", cond)
+			}
+			if evs := subCAEvents(r); len(evs) != 1 || !hasEvent(evs, "TrustAnchorUnknown", "has no ca.crt") {
+				t.Fatalf("events = %v; want one TrustAnchorUnknown", evs)
+			}
+			cur := readSecret(t, cl, subCASecretName)
+			cur.Data["ca.crt"] = []byte(certPEM(p.root))
+			if err := cl.Update(ctx, cur); err != nil {
+				t.Fatal(err)
+			}
+			r.reconcileSubCARenewal(ctx, c, api)
+			if meta.FindStatusCondition(c.Status.Conditions, CondTrustAnchorKnown) != nil {
+				t.Fatal("a ca.crt did not clear the condition")
+			}
+		})
+	}
+}
+
+// Near an end, the cell reads its renewal at most every subCAReadNear, not
+// at every pass for the two years a root is near.
+func TestNearCellReadsItsRenewalAtMostEveryFewMinutes(t *testing.T) {
+	ctx := context.Background()
+	p := shortRootPKI(t)
+	c := cellCluster()
+	r, api, _ := clusterRig(t, c, caIssuer(subCASecretName), p.caSecret())
+	reads := func() int { return strings.Count(strings.Join(api.subCACalls, ","), "read") }
+	r.reconcileSubCARenewal(ctx, c, api)
+	first := reads()
+	for range 5 {
+		r.reconcileSubCARenewal(ctx, c, api)
+	}
+	if reads() != first {
+		t.Fatalf("passes within subCAReadNear read %d more times", reads()-first)
+	}
+	base := time.Now()
+	r.Now = func() time.Time { return base.Add(subCAReadNear + time.Second) }
+	r.reconcileSubCARenewal(ctx, c, api)
+	if reads() != first+1 {
+		t.Fatalf("a pass after subCAReadNear read %d times; want 1", reads()-first)
 	}
 }
 
@@ -336,16 +541,16 @@ func TestTrustAnchorDroppedByAnOldCRD(t *testing.T) {
 // The helpers' edges.
 func TestTrustAnchorHelpers(t *testing.T) {
 	p := newSubCAPKI(t, 200*24*time.Hour)
-	if a, err := issuerAnchor(&corev1.Secret{Data: map[string][]byte{corev1.TLSCertKey: []byte(certPEM(p.sub, p.root))}}); err != nil || !a.Equal(p.root) {
-		t.Fatalf("no ca.crt: the tail of tls.crt: %v", err)
+	// No ca.crt: no anchor, never a place in tls.crt (its tail may be the
+	// sub-CA itself).
+	if a, err := issuerAnchor(&corev1.Secret{Data: map[string][]byte{corev1.TLSCertKey: []byte(certPEM(p.sub))}}); err != nil || a != nil {
+		t.Fatalf("no ca.crt: %v, %v; want no anchor", a, err)
 	}
-	for _, s := range []*corev1.Secret{
-		{Data: map[string][]byte{"ca.crt": []byte("junk")}},
-		{Data: map[string][]byte{corev1.TLSCertKey: []byte("junk")}},
-	} {
-		if _, err := issuerAnchor(s); err == nil {
-			t.Fatal("junk: want an error")
-		}
+	if _, err := issuerAnchor(&corev1.Secret{Data: map[string][]byte{"ca.crt": []byte("junk")}}); err == nil {
+		t.Fatal("a ca.crt that does not parse: want an error")
+	}
+	if a, err := issuerAnchor(&corev1.Secret{Data: map[string][]byte{corev1.TLSCertKey: []byte("junk")}}); a != nil || err != nil {
+		t.Fatalf("tls.crt is not read: %v, %v", a, err)
 	}
 	if a, err := appendedAnchor(nil, []*x509.Certificate{p.sub, p.root}, time.Now()); a != nil || err != nil {
 		t.Fatal("no current anchor: nothing")

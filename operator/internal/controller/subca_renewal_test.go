@@ -280,6 +280,13 @@ func TestCellRenewsItsSubCA(t *testing.T) {
 
 	issued := p.renew(nil)
 	api.subCA.Certificate = certPEM(issued)
+	// Near its end, the cell reads the renewal at most every
+	// subCAReadNear: a pass within it still sees it pending.
+	r.reconcileSubCARenewal(ctx, c, api)
+	if api.subCA.State() != subcawire.StateSigned {
+		t.Fatal("installed before the cell read the renewal again")
+	}
+	dropSubCAFetch(r)
 	r.reconcileSubCARenewal(ctx, c, api)
 	s := readSecret(t, cl, subCASecretName)
 	chain, err := subcawire.ParseChain(string(s.Data[corev1.TLSCertKey]))
@@ -1544,6 +1551,7 @@ func TestSubCATwoYearsInARow(t *testing.T) {
 				if api.subCA.State() != subcawire.StateSigned {
 					t.Fatalf("year %d: not signed: %v", year, subCAEvents(custR))
 				}
+				dropSubCAFetch(cellR) // subCAReadNear has passed
 				cellR.reconcileSubCARenewal(ctx, cell, api)
 				chain, err := subcawire.ParseChain(string(readSecret(t, cellCl, subCASecretName).Data[corev1.TLSCertKey]))
 				if err != nil || !chain[0].Equal(signed) || api.subCA.State() != subcawire.StateInstalled {

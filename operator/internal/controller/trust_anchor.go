@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -72,27 +74,56 @@ const (
 	// It stays until a write keeps the field: the next move, once the
 	// CRDs are brought up.
 	CondTrustAnchorStored = "TrustAnchorStored"
+	// CondTrustAnchorKnown is False when the CA issuer's Secret names no
+	// root (no ca.crt, or one that does not parse). Absent otherwise.
+	CondTrustAnchorKnown = "TrustAnchorKnown"
+	// anchorRenewalGap is how long after any installed renewal no
+	// renewal for the root alone opens (the sub-CA far from its end). A
+	// customer's operator from before #2797 signs every open renewal and
+	// hands in no root, so without it the cell would ask again after each
+	// install, for ever.
+	anchorRenewalGap = 30 * 24 * time.Hour
+	// annotationAnchorMove is the record of the Issuer Secret's last
+	// anchor move (status.trustAnchor as JSON), written in the same
+	// Update as the move: the next pass puts it back in status when the
+	// status write after the move was lost.
+	annotationAnchorMove = "aerolvm.io/trust-anchor-move"
 )
 
 // trustAnchorDroppedWords is TrustAnchorStored's message when dropped.
 const trustAnchorDroppedWords = "the API server dropped status.trustAnchor (the AerolCluster CRD is older than this operator): the record of the root's last move is in the TrustAnchorMoved event and the servers' audit records only; bring the cluster's AerolVM CRDs up to the operator's release"
 
 // issuerAnchor is the anchor an Issuer Secret holds: ca.crt's first
-// certificate, or tls.crt's last when ca.crt is empty.
+// certificate. nil with no ca.crt: the anchor is never guessed from a
+// place in tls.crt, whose last certificate can be the sub-CA itself, and
+// that one is always within anchorRenewBefore of its end.
 func issuerAnchor(s *corev1.Secret) (*x509.Certificate, error) {
-	if raw := bytes.TrimSpace(s.Data["ca.crt"]); len(raw) > 0 {
-		certs, err := subcawire.ParseChain(string(raw))
-		if err != nil {
-			return nil, fmt.Errorf("the ca.crt of Secret %s: %w", s.Name, err)
-		}
-		return certs[0], nil
+	raw := bytes.TrimSpace(s.Data["ca.crt"])
+	if len(raw) == 0 {
+		return nil, nil
 	}
-	certs, err := subcawire.ParseChain(string(s.Data[corev1.TLSCertKey]))
+	certs, err := subcawire.ParseChain(string(raw))
 	if err != nil {
-		return nil, fmt.Errorf("the tls.crt of Secret %s: %w", s.Name, err)
+		return nil, fmt.Errorf("the ca.crt of Secret %s: %w", s.Name, err)
 	}
-	return certs[len(certs)-1], nil
+	return certs[0], nil
 }
+
+// noAnchor warns, once for the Secret, that its ca.crt names no anchor:
+// the cell then watches no root's end and opens no renewal for one
+// (CondTrustAnchorKnown False). It clears the condition otherwise.
+func (r *ClusterReconciler) noAnchor(c *v1.AerolCluster, secret string, err error) {
+	if err == nil {
+		meta.RemoveStatusCondition(&c.Status.Conditions, CondTrustAnchorKnown)
+		return
+	}
+	msg := fmt.Sprintf("the CA issuer's Secret %s names no root this cell's servers trust (%v): the cell cannot see when that root runs out, and asks for no renewal of it. Put the root in its ca.crt", secret, err)
+	r.setCondition(c, CondTrustAnchorKnown, metav1.ConditionFalse, "NoCACrt", msg)
+	r.anchorEvent(c, "no-anchor", secret+"/"+err.Error(), corev1.EventTypeWarning, "TrustAnchorUnknown", msg)
+}
+
+// errNoCACrt is an Issuer Secret with no ca.crt.
+var errNoCACrt = errors.New("it has no ca.crt")
 
 // appendedAnchor is the root a signed renewal carries after the sub-CA,
 // when it is a renewal of cur: a self-signed last certificate on cur's
@@ -155,7 +186,21 @@ func (r *ClusterReconciler) anchorProof(ctx context.Context, c *v1.AerolCluster,
 // recordAnchorMove is the record of a move: status.trustAnchor (written
 // with the rest of the status; writeStatusCheckingJoin reports a CRD that
 // drops it), a TrustAnchorMoved event, and the anchor's end as a metric.
-func (r *ClusterReconciler) recordAnchorMove(c *v1.AerolCluster, old, root *x509.Certificate, source string) {
+func (r *ClusterReconciler) recordAnchorMove(c *v1.AerolCluster, st *v1.TrustAnchorStatus) {
+	c.Status.TrustAnchor = st
+	setAnchorNotAfter(c, st.NotAfter.Time)
+	prev := "none"
+	if st.PreviousNotAfter != nil {
+		prev = day(st.PreviousNotAfter.Time)
+	}
+	r.anchorEvent(c, "moved", st.SHA256, corev1.EventTypeNormal, "TrustAnchorMoved", fmt.Sprintf(
+		"the cell's root certificate moved to a copy renewed on the same key (%s): it now runs to %s (was %s), SHA-256 %s; on the word of %s. Each server takes it from its re-issued certificate without a restart",
+		st.Key, day(st.NotAfter.Time), prev, st.SHA256, st.Source))
+}
+
+// anchorMove is the record of a move of the Issuer Secret's anchor from
+// old to root, on source's word.
+func (r *ClusterReconciler) anchorMove(old, root *x509.Certificate, source string) *v1.TrustAnchorStatus {
 	sum := sha256.Sum256(root.Raw)
 	st := &v1.TrustAnchorStatus{
 		NotAfter: metav1.NewTime(root.NotAfter), SHA256: hex.EncodeToString(sum[:]),
@@ -165,15 +210,36 @@ func (r *ClusterReconciler) recordAnchorMove(c *v1.AerolCluster, old, root *x509
 		prev := metav1.NewTime(old.NotAfter)
 		st.PreviousNotAfter = &prev
 	}
-	c.Status.TrustAnchor = st
-	setAnchorNotAfter(c, root.NotAfter)
-	prev := "none"
-	if old != nil {
-		prev = day(old.NotAfter)
+	return st
+}
+
+// stampAnchorMove puts st on s, to go in the same Update as the move:
+// the move and its record are written together or not at all.
+func stampAnchorMove(s *corev1.Secret, st *v1.TrustAnchorStatus) {
+	raw, _ := json.Marshal(st)
+	if s.Annotations == nil {
+		s.Annotations = map[string]string{}
 	}
-	r.event(c, corev1.EventTypeNormal, "TrustAnchorMoved", fmt.Sprintf(
-		"the cell's root certificate moved to a copy renewed on the same key (%s): it now runs to %s (was %s), SHA-256 %s; on the word of %s. Each server takes it from its re-issued certificate without a restart",
-		st.Key, day(root.NotAfter), prev, st.SHA256, source))
+	s.Annotations[annotationAnchorMove] = string(raw)
+}
+
+// restoreAnchorMove puts the Issuer Secret's last move back in status when
+// status does not hold it: the operator stopped between the Secret's
+// Update and the pass's status write, which would otherwise lose the
+// record for good (the next pass finds nothing left to move).
+func (r *ClusterReconciler) restoreAnchorMove(c *v1.AerolCluster, s *corev1.Secret) {
+	raw := s.Annotations[annotationAnchorMove]
+	if raw == "" {
+		return
+	}
+	var st v1.TrustAnchorStatus
+	if err := json.Unmarshal([]byte(raw), &st); err != nil || st.SHA256 == "" {
+		return
+	}
+	if cur := c.Status.TrustAnchor; cur != nil && cur.SHA256 == st.SHA256 {
+		return
+	}
+	r.recordAnchorMove(c, &st)
 }
 
 func setAnchorNotAfter(c *v1.AerolCluster, t time.Time) {
@@ -219,8 +285,8 @@ func (r *ClusterReconciler) personAnchor(ctx context.Context, c *v1.AerolCluster
 		return false, nil
 	}
 	cur, err := issuerAnchor(s)
-	if err != nil {
-		return false, nil
+	if err != nil || cur == nil {
+		return false, nil // renewOwnSubCA says the Secret names no root
 	}
 	refuse := func(why error) (bool, error) {
 		sum := sha256.Sum256(raw)
@@ -249,11 +315,13 @@ func (r *ClusterReconciler) personAnchor(ctx context.Context, c *v1.AerolCluster
 	s = s.DeepCopy()
 	s.Data[corev1.TLSCertKey] = anchoredChain(chain[0], chain[1:], next)
 	s.Data["ca.crt"] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: next.Raw})
+	st := r.anchorMove(cur, next, fmt.Sprintf("person: Secret %s rv %s, manager %s", m.Name, m.ResourceVersion, anchorPEMManager(&m)))
+	stampAnchorMove(s, st)
 	// Update, not patch: a change by anyone else since the read fails it.
 	if err := r.Update(ctx, s); err != nil {
 		return false, err
 	}
-	r.recordAnchorMove(c, cur, next, fmt.Sprintf("person: Secret %s rv %s, manager %s", m.Name, m.ResourceVersion, anchorPEMManager(&m)))
+	r.recordAnchorMove(c, st)
 	return true, nil
 }
 

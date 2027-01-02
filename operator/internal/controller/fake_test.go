@@ -474,7 +474,11 @@ func (f *fakeAPI) SubCARenewalInstalled(_ context.Context, id string) (subcawire
 	if f.subCA == nil || f.subCA.ID != id {
 		return subcawire.Renewal{}, &aerolapi.Error{Status: http.StatusNotFound}
 	}
-	f.subCA.InstalledAt = 3
+	// Stamped by the leader's clock, as the FSM does (unix nanoseconds):
+	// a cell reads it to hold a renewal for the root alone back.
+	if f.subCA.InstalledAt == 0 {
+		f.subCA.InstalledAt = time.Now().UnixNano()
+	}
 	return *f.subCA, nil
 }
 func (f *fakeAPI) Rollback(context.Context) error {
