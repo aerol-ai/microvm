@@ -572,10 +572,14 @@ func (r *ClusterReconciler) writeStatusCheckingJoin(ctx context.Context, c *v1.A
 	meta.RemoveStatusCondition(&c.Status.Conditions, CondJoinProxyTargetStored)
 	// status.trustAnchor (#2797, trust_anchor.go) the same way: a CRD older
 	// than the operator drops it, and the record of the root's move is then
-	// in its event only. Said, not silent.
+	// in its event only. Said, not silent. Only a write that sends the
+	// record settles the condition: the passes after a dropped one read no
+	// record back and send none, and the record is still missing then.
 	anchorSent := c.Status.TrustAnchor != nil
 	anchorHad := meta.FindStatusCondition(c.Status.Conditions, CondTrustAnchorStored)
-	meta.RemoveStatusCondition(&c.Status.Conditions, CondTrustAnchorStored)
+	if anchorSent {
+		meta.RemoveStatusCondition(&c.Status.Conditions, CondTrustAnchorStored)
+	}
 	if err := r.Status().Update(ctx, c); err != nil {
 		return res, err
 	}

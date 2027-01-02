@@ -254,7 +254,8 @@ func TestReissueForTheAnchorIsPaced(t *testing.T) {
 
 // A CRD that drops status.trustAnchor is said, as #2811's field is: the
 // condition TrustAnchorStored False (FieldDropped), one Warning, and a
-// retry each minute; a write that keeps it clears the condition.
+// retry each minute. The condition stays through the passes that send no
+// record; a write that keeps one clears it.
 func TestTrustAnchorDroppedByAnOldCRD(t *testing.T) {
 	ctx := context.Background()
 	c := cellCluster()
@@ -284,6 +285,22 @@ func TestTrustAnchorDroppedByAnOldCRD(t *testing.T) {
 	cond := meta.FindStatusCondition(cur.Status.Conditions, CondTrustAnchorStored)
 	if cond == nil || cond.Reason != "FieldDropped" || !strings.Contains(cond.Message, "status.trustAnchor") {
 		t.Fatalf("condition = %+v", cond)
+	}
+	if n := len(rec.Events); n != 1 {
+		t.Fatalf("%d events, want one Warning", n)
+	}
+	// The passes after it send no record (the status read back has none):
+	// the condition stays, with no second Warning, until a write keeps one.
+	for range 2 {
+		if cur.Status.TrustAnchor != nil {
+			t.Fatal("the dropped record is back")
+		}
+		if res, err := r.writeStatusCheckingJoin(ctx, &cur, pass); err != nil || res != pass {
+			t.Fatalf("a pass without a record: %+v, %v", res, err)
+		}
+		if cond := meta.FindStatusCondition(cur.Status.Conditions, CondTrustAnchorStored); cond == nil || cond.Status != metav1.ConditionFalse {
+			t.Fatalf("a pass without a record took the condition away: %+v", cond)
+		}
 	}
 	if n := len(rec.Events); n != 1 {
 		t.Fatalf("%d events, want one Warning", n)

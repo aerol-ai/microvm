@@ -69,6 +69,8 @@ const (
 	// CondTrustAnchorStored is False when the API server dropped
 	// status.trustAnchor (a CRD older than the operator): the move's
 	// record is then in its event and the servers' audit records only.
+	// It stays until a write keeps the field: the next move, once the
+	// CRDs are brought up.
 	CondTrustAnchorStored = "TrustAnchorStored"
 )
 
