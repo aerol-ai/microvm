@@ -79,6 +79,7 @@ aerolvm k8s install --managed --kube-context arn:aws:eks:us-east-1:ACCOUNT:clust
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm version -o json
 helm show chart oci://ghcr.io/aerol-ai/charts/aerolvm --version 0.8.2
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get nodes -o json
+kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get namespace aerolvm-system --ignore-not-found -o name
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}
@@ -125,7 +126,6 @@ data:
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
 ---- end
-kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm get crd certificates.cert-manager.io --ignore-not-found -o name
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
 apiVersion: v1
@@ -292,7 +292,8 @@ data:
   worker-namespace: "aerolvm-workers"
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm create -f -
-<a Secret with a private key, not shown>
+<a Secret; its data not shown>
+{"apiVersion":"v1","kind":"Secret","metadata":{"labels":{"app.kubernetes.io/managed-by":"aerolvm-install"},"name":"aerolvm-root-ca","namespace":"cert-manager"},"type":"kubernetes.io/tls"}
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply -f -
 apiVersion: cert-manager.io/v1
@@ -347,6 +348,7 @@ kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager 
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n cert-manager get secret aerolvm-root-ca -o jsonpath={.data.tls\.crt}
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system create secret generic aerolvm-data-plane-ca-chain --from-file=ca.crt=/dev/stdin --dry-run=client -o yaml
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+<a Secret; its data not shown>
 apiVersion: v1
 kind: Secret
 metadata:
@@ -354,6 +356,7 @@ metadata:
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system create secret generic aerolvm-key-store --from-literal=SB_SECRET_PROVIDER=awskms --from-literal=SB_SECRET_AWS_KMS_KEY_ID=arn:aws:kms:us-east-1:ACCOUNT:key/data-ring --from-literal=AWS_REGION=us-east-1 --dry-run=client -o yaml
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+<a Secret; its data not shown>
 apiVersion: v1
 kind: Secret
 metadata:
@@ -361,6 +364,7 @@ metadata:
 ---- end
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system create secret generic aerolvm-enrollment-token --from-file=token=/dev/stdin --dry-run=client -o yaml
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm apply --server-side --field-manager=aerolvm-stack -f -
+<a Secret; its data not shown>
 apiVersion: v1
 kind: Secret
 metadata:
@@ -498,6 +502,7 @@ kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-worke
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-workers get pod aerolvm-ring-wrap -o jsonpath={.status.containerStatuses[0].state.terminated.message}
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm -n aerolvm-system create secret generic aerolvm-data-ring-wrapped --from-file=wrapped=/dev/stdin --dry-run=client -o yaml
 kubectl --context arn:aws:eks:us-east-1:ACCOUNT:cluster/aerolvm create -f -
+<a Secret; its data not shown>
 apiVersion: v1
 kind: Secret
 metadata:

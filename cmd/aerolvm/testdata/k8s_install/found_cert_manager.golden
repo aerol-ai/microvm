@@ -1,6 +1,7 @@
 kubectl version -o json
 helm show chart oci://ghcr.io/aerol-ai/charts/aerolvm
 kubectl get nodes -o json
+kubectl get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
 kubectl -n kube-system get configmap aerolvm-install.aerolvm-system.aerolvm --ignore-not-found -o json
 kubectl get namespace aerolvm-system --ignore-not-found -o name
 kubectl get namespace aerolvm-workers --ignore-not-found -o jsonpath={.metadata.name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-name}{"\t"}{.metadata.annotations.meta\.helm\.sh/release-namespace}
@@ -44,7 +45,6 @@ data:
   release: "aerolvm"
   worker-namespace: "aerolvm-workers"
 ---- end
-kubectl get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
 kubectl get deployments -A -l app.kubernetes.io/name=cert-manager,app.kubernetes.io/component=controller -o json
 kubectl apply --server-side --field-manager=aerolvm-install -f -
 apiVersion: v1
