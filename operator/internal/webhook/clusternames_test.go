@@ -121,6 +121,7 @@ func TestClusterNamesRefusesWhatTheOperatorCannotRead(t *testing.T) {
 	good := `{"version":"v0.8.3","workerPools":[{"name":"general","maxMachineAge":"720h"}]}`
 	bad := `{"version":"v0.8.3","workerPools":[{"name":"general","maxMachineAge":"3d"}]}`
 	worse := `{"version":"v0.8.4","workerPools":[{"name":"general","maxMachineAge":"3d"}]}`
+	good2 := `{"version":"v0.8.4","workerPools":[{"name":"general","maxMachineAge":"720h"}]}`
 	fin := `"aerolvm.io/cleanup"`
 	req := func(op admissionv1.Operation, obj, old []byte) admission.Request {
 		r := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{Operation: op, Namespace: ns, Object: runtime.RawExtension{Raw: obj}}}
@@ -146,6 +147,20 @@ func TestClusterNamesRefusesWhatTheOperatorCannotRead(t *testing.T) {
 		{name: "an update that reads", req: req(admissionv1.Update, cellJSON(fin, good), cellJSON(fin, good))},
 		{name: "a delete", req: req(admissionv1.Delete, cellJSON(fin, bad), nil)},
 		{name: "metadata that does not read: the API server's", req: req(admissionv1.Update, []byte(`{"metadata":"x"}`), cellJSON(fin, bad))},
+		// A status the operator cannot read comes with every update of
+		// the main resource: not this change's to fix (review of #2842).
+		{name: "a spec change with a status that does not read", req: req(admissionv1.Update, withStatus(cellJSON(fin, good2), badStatus), withStatus(cellJSON(fin, good), badStatus))},
+		{name: "a create with a status that does not read", req: req(admissionv1.Create, withStatus(cellJSON("", good), badStatus), nil)},
+		{name: "a bad spec and a bad status: the spec is named", req: req(admissionv1.Create, withStatus(cellJSON("", bad), badStatus), nil),
+			want: "spec.workerPools[0].maxMachineAge"},
+		// An old object that does not parse at all reads as held: a spec
+		// change that leaves a bad value is refused.
+		{name: "an old object that does not parse", req: req(admissionv1.Update, cellJSON(fin, bad), []byte("{")),
+			want: "fix every such value in the same change"},
+		// The old cell's spec read (its status did not): breaking the spec
+		// is refused as for any cell that read.
+		{name: "an update that breaks the spec of a cell whose status did not read", req: req(admissionv1.Update, withStatus(cellJSON(fin, bad), badStatus), withStatus(cellJSON(fin, good), badStatus)),
+			want: "spec.workerPools[0].maxMachineAge"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := (&ClusterNames{}).Handle(context.Background(), tc.req)
@@ -157,8 +172,19 @@ func TestClusterNamesRefusesWhatTheOperatorCannotRead(t *testing.T) {
 			}
 		})
 	}
-	// The specs compare as JSON, not as text.
-	if !sameSpec([]byte(`{"spec":{"a":1,"b":[2]}}`), []byte(`{"spec": {"b": [2], "a": 1}}`)) || sameSpec([]byte(`{"spec":{"a":1}}`), []byte(`x`)) {
+	// The specs compare as JSON, not as text; integers exactly, past 2^53
+	// too (review of #2842).
+	if !sameSpec([]byte(`{"spec":{"a":1,"b":[2]}}`), []byte(`{"spec": {"b": [2], "a": 1}}`)) || sameSpec([]byte(`{"spec":{"a":1}}`), []byte(`x`)) ||
+		sameSpec([]byte(`{"spec":{"n":9007199254740993}}`), []byte(`{"spec":{"n":9007199254740992}}`)) {
 		t.Fatal("sameSpec")
 	}
+}
+
+// badStatus is a status the Go types cannot read (a time Go's RFC 3339
+// parse refuses).
+const badStatus = `{"restore":{"id":"r1","startedAt":"2026-01-02t15:04:05z"}}`
+
+// withStatus is an AerolCluster's JSON with status added.
+func withStatus(obj []byte, status string) []byte {
+	return []byte(strings.TrimSuffix(string(obj), "}") + `,"status":` + status + `}`)
 }

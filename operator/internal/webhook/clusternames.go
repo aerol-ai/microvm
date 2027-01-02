@@ -3,10 +3,13 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	utiljson "k8s.io/apimachinery/pkg/util/json"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
@@ -53,6 +56,14 @@ func (h *ClusterNames) Handle(_ context.Context, req admission.Request) admissio
 	// A value the operator cannot read decodes as a stub with its error
 	// (#2833).
 	if uerr := c.Undecodable(); uerr != nil {
+		// Only the spec is this change's to fix: a status that does not
+		// read comes with every update of the main resource (the API
+		// server keeps the stored one), and only a write of the status
+		// subresource changes it. The spec comes first in the field
+		// search, so a field under status means the spec reads.
+		if statusFault(uerr) {
+			return admission.Allowed(fmt.Sprintf("the spec reads; %v: fix it with kubectl edit --subresource=status", uerr))
+		}
 		held := req.Operation == admissionv1.Update && !readBefore(req.OldObject.Raw)
 		if held && sameSpec(req.OldObject.Raw, req.Object.Raw) {
 			return admission.Allowed("the operator cannot read this AerolCluster, and could not before: a change that leaves its spec as it was goes through")
@@ -77,19 +88,32 @@ func (h *ClusterNames) Handle(_ context.Context, req admission.Request) admissio
 
 var _ admission.Handler = (*ClusterNames)(nil)
 
-// readBefore reports whether the old AerolCluster read: its spec was one
-// the operator could run.
+// readBefore reports whether the old AerolCluster's spec read: one the
+// operator could run (a status that did not read aside).
 func readBefore(raw []byte) bool {
 	var old v1.AerolCluster
-	return json.Unmarshal(raw, &old) == nil && old.Undecodable() == nil
+	if json.Unmarshal(raw, &old) != nil {
+		return false
+	}
+	err := old.Undecodable()
+	return err == nil || statusFault(err)
+}
+
+// statusFault reports an UndecodableError whose field is under status:
+// the spec reads (the field search takes spec before status).
+func statusFault(err error) bool {
+	var u *v1.UndecodableError
+	return errors.As(err, &u) && (u.Field == "status" || strings.HasPrefix(u.Field, "status."))
 }
 
 // sameSpec reports whether two AerolClusters' specs are the same JSON.
+// Integers decode as int64 (utiljson), so two that differ above 2^53 do
+// not compare equal as float64s would.
 func sameSpec(a, b []byte) bool {
 	var x, y struct {
 		Spec any `json:"spec"`
 	}
-	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+	if utiljson.Unmarshal(a, &x) != nil || utiljson.Unmarshal(b, &y) != nil {
 		return false
 	}
 	return reflect.DeepEqual(x.Spec, y.Spec)
