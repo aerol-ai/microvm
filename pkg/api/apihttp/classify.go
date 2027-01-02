@@ -718,8 +718,14 @@ func Classify(err error) Classification {
 		return Classification{Status: http.StatusConflict, Message: err.Error()}
 	case errors.Is(err, cluster.ErrInvalidTopology):
 		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.InvalidTopologyRetryAfterSeconds, Message: err.Error()}
-	case errors.Is(err, cluster.ErrNoPlacementTarget):
+	// No worker can take it now: 503 with the capacity Retry-After, as the
+	// create path sends (clustercreate). The wake route reaches it here
+	// (ingressproxy writeWakeError). A node-bound artifact whose node is
+	// gone stays without one: waiting does not bring the node back.
+	case errors.Is(err, cluster.ErrArtifactNodeUnavailable):
 		return Classification{Status: http.StatusServiceUnavailable, Message: err.Error()}
+	case errors.Is(err, cluster.ErrNoPlacementTarget):
+		return Classification{Status: http.StatusServiceUnavailable, RetryAfter: cluster.CapacityRetryAfterSeconds, Message: err.Error()}
 	// This node's TLS to another node failed (a certificate that does not
 	// verify, or one the peer refused): a misconfiguration, not an
 	// election, so no Retry-After. A 500 worded without the error, which can

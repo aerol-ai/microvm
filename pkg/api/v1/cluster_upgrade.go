@@ -233,6 +233,11 @@ func (h *handlers) clusterUpgradeCommand(command string) http.HandlerFunc {
 	}
 }
 
+// clusterLeaderTransfer hands Raft leadership off the leader. The body's
+// `to` is a request: a transfer Raft timed out, or one another caller
+// started first, can still hand leadership to another voter, and the
+// call then answers 200 with that voter. `leader` in the reply is who
+// leads now; a caller that needs a given node checks it.
 func (h *handlers) clusterLeaderTransfer(w http.ResponseWriter, r *http.Request) {
 	ro, ok := h.onLeader(w, r)
 	if !ok {

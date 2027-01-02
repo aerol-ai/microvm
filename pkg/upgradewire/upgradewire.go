@@ -469,12 +469,15 @@ type RolloutNode struct {
 }
 
 // LeaderTransferRequest is the body of POST ClusterLeaderTransferPath.
-// An empty To lets Raft pick the most up-to-date voter.
+// An empty To lets Raft pick the most up-to-date voter. To is a request,
+// not a promise: when Raft times the transfer out, or another caller's
+// transfer is still running, the call waits for whichever voter wins.
 type LeaderTransferRequest struct {
 	To string `json:"to,omitempty"`
 }
 
-// LeaderTransferResponse names the leader after the transfer.
+// LeaderTransferResponse names the leader after the transfer: who leads
+// now, which need not be the request's To.
 type LeaderTransferResponse struct {
 	Leader string `json:"leader"`
 	Term   uint64 `json:"term"`
