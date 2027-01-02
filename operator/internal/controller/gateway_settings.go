@@ -167,18 +167,22 @@ func (r *ClusterReconciler) writeGatewayRollRecord(ctx context.Context, c *v1.Ae
 }
 
 // putGatewayRollRecord writes rec only over the record read at rv (none:
-// only if there is none yet). Two passes that both read the same record
-// cannot both write it: the second gets a conflict, and marks nothing.
-func (r *ClusterReconciler) putGatewayRollRecord(ctx context.Context, c *v1.AerolCluster, rec gatewayRollRecord, rv string) error {
+// only if there is none yet), and returns the new resourceVersion for
+// the next write. Two passes that both read the same record cannot both
+// write it: the second gets a conflict, and marks nothing.
+func (r *ClusterReconciler) putGatewayRollRecord(ctx context.Context, c *v1.AerolCluster, rec gatewayRollRecord, rv string) (string, error) {
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: GatewayRollConfigMap(c.Name), Namespace: c.Namespace,
 		Labels: clusterLabels(c), ResourceVersion: rv}, Data: gatewayRollData(rec)}
 	if err := controllerutil.SetControllerReference(c, cm, r.Scheme); err != nil {
-		return err
+		return "", err
 	}
+	var err error
 	if rv == "" {
-		return r.Create(ctx, cm)
+		err = r.Create(ctx, cm)
+	} else {
+		err = r.Update(ctx, cm)
 	}
-	return r.Update(ctx, cm)
+	return cm.ResourceVersion, err
 }
 
 // gatewaySeen is one gateway and how its pod differs from the chart.
@@ -360,10 +364,11 @@ func (r *ClusterReconciler) finishGatewayReplace(ctx context.Context, c *v1.Aero
 	if rec.serving.IsZero() {
 		next := rec
 		next.serving = now
-		if err := r.putGatewayRollRecord(ctx, c, next, rec.rv); err != nil {
+		rv, err := r.putGatewayRollRecord(ctx, c, next, rec.rv)
+		if err != nil {
 			return err
 		}
-		rec = next
+		rec, rec.rv = next, rv
 	}
 	if now.Before(rec.serving.Add(settle)) {
 		report(metav1.ConditionFalse, "Replacing", fmt.Sprintf("replacing %s: its replacement serves; %s goes at %s, after %s for load balancers to send to the new one", old.Name, old.Name, rec.serving.Add(settle).UTC().Format(time.RFC3339), settle))
@@ -371,7 +376,7 @@ func (r *ClusterReconciler) finishGatewayReplace(ctx context.Context, c *v1.Aero
 	}
 	next := rec
 	next.at = rec.serving
-	if err := r.putGatewayRollRecord(ctx, c, next, rec.rv); err != nil {
+	if _, err := r.putGatewayRollRecord(ctx, c, next, rec.rv); err != nil {
 		return err
 	}
 	if err := r.markDecommission(ctx, c, old.Name, "replaced: its pod ran other chart settings, and its replacement serves"); err != nil {
@@ -465,7 +470,7 @@ func (r *ClusterReconciler) startGatewayReplace(ctx context.Context, c *v1.Aerol
 	// The record first, over the one this pass read: a pass whose lists
 	// are behind, racing one that just marked, gets a conflict here and
 	// marks nothing. A mark lost after this waits the cap, never doubles.
-	if err := r.putGatewayRollRecord(ctx, c, gatewayRollRecord{node: n.Name, at: now, want: sc.want}, rec.rv); err != nil {
+	if _, err := r.putGatewayRollRecord(ctx, c, gatewayRollRecord{node: n.Name, at: now, want: sc.want}, rec.rv); err != nil {
 		return err
 	}
 	patch := client.MergeFrom(n.DeepCopy())

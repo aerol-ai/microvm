@@ -177,7 +177,16 @@ spec:
                       GatewayReplaceEvery is the least time between two gateway
                       replaces: 72h when unset, and never under 1h. A new gateway issues
                       again, on first use, the certificate of each custom domain it
-                      serves, and the ACME CA limits how often one name gets one.
+                      serves, and the ACME CA limits how often one name gets one. A Go
+                      duration: hours, minutes or seconds, such as 72h; no d.
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
+                    type: string
+                  gatewaySettle:
+                    description: |-
+                      GatewaySettle is how long a replacement serves before the gateway
+                      it replaces goes: 60s when unset. A cloud load balancer's health
+                      check takes 10 to 30 s to send to a new node. A Go duration.
+                    pattern: ^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$
                     type: string
                   gateways:
                     description: |-
