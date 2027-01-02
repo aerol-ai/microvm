@@ -1282,7 +1282,11 @@ cluster:
   chartSettingsRoll:
     servers: report
     gateways: report
+    # Go durations: hours, minutes or seconds, no d.
     gatewayReplaceEvery: 72h
+    # How long a new gateway serves before the one it replaces goes, so a
+    # cloud load balancer's health check sends to it first.
+    gatewaySettle: 60s
   servers:
     count: 3
     storage:

@@ -27,6 +27,9 @@ func TestChartSettingsRollValue(t *testing.T) {
 		{set: "cluster.chartSettingsRoll.gateways=roll", want: "gateways: roll"},
 		{set: "cluster.chartSettingsRoll.gatewayReplaceEvery=168h", want: `gatewayReplaceEvery: "168h"`},
 		{set: "cluster.chartSettingsRoll.gateways=always", fail: `cluster.chartSettingsRoll.gateways is report or roll, got "always"`},
+		{want: `gatewaySettle: "60s"`},
+		{set: "cluster.chartSettingsRoll.gatewayReplaceEvery=3d", fail: `cluster.chartSettingsRoll.gatewayReplaceEvery is a Go duration in hours, minutes or seconds, such as 72h or 60s, got "3d"`},
+		{set: "cluster.chartSettingsRoll.gatewaySettle=90", fail: `cluster.chartSettingsRoll.gatewaySettle is a Go duration`},
 	} {
 		args := base
 		if tc.set != "" {

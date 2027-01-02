@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -9,11 +10,14 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/yaml"
 
 	v1 "github.com/aerol-ai/microvm/operator/api/v1alpha1"
@@ -291,9 +295,27 @@ func TestGatewayReplaceMakesTheNewOneFirst(t *testing.T) {
 	if err := g.cl.Create(ctx, gatewayPod(t, c, now, fresh, "gw-new")); err != nil {
 		t.Fatal(err)
 	}
+	// It serves: the old one waits gatewaySettle (60 s) first, for load
+	// balancers to send to the new one.
+	g.syncGateways(t)
+	servedAt := g.r.now()
+	if st, msg := g.gatewayCond(t); st != "False/Replacing" || !strings.Contains(msg, "after 1m0s for load balancers") || len(g.marked(t, v1.AnnotationDecommission)) != 0 {
+		t.Fatalf("settling: %s %q, leaving %v", st, msg, g.marked(t, v1.AnnotationDecommission))
+	}
+	later := servedAt.Add(30 * time.Second)
+	g.r.Now = func() time.Time { return later }
+	g.syncGateways(t)
+	if len(g.marked(t, v1.AnnotationDecommission)) != 0 {
+		t.Fatal("the old gateway went before the settle time")
+	}
+	later = servedAt.Add(61 * time.Second)
 	g.syncGateways(t)
 	if got := g.marked(t, v1.AnnotationDecommission); !slices.Equal(got, old) {
 		t.Fatalf("leaving %v, want the replaced %v", got, old)
+	}
+	// The cap counts from when the replacement served, not from the mark.
+	if rec, err := g.r.gatewayRollRecord(ctx, g.c); err != nil || !rec.at.Equal(servedAt) || !rec.serving.Equal(servedAt) {
+		t.Fatalf("record %+v %v, want at and serving %s", rec, err, servedAt)
 	}
 	if err := g.r.ensureGateways(ctx, g.c, g.gatewayNodes(t)); err != nil {
 		t.Fatal(err)
@@ -454,6 +476,9 @@ func TestGatewayReplaceHolds(t *testing.T) {
 func TestGatewayReplaceFinishesAndRebuildsItsRecord(t *testing.T) {
 	ctx := context.Background()
 	c := testCluster()
+	// A settle time of 0: the old one goes in the pass that sees its
+	// replacement serve.
+	c.Spec.ChartSettingsRoll.GatewaySettle = &metav1.Duration{}
 	g := settingsGatewayRig(t, c, gatewayTemplates(t), gatewayTemplates(t))
 	var n v1.AerolNode
 	if err := g.cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod-gateway-a"}, &n); err != nil {
@@ -618,5 +643,89 @@ func TestGatewaySettingsEveryFieldCounts(t *testing.T) {
 				t.Errorf("%s, %s changed alone: drift %v %q, want %v", s.values, f, d.settings, why, want)
 			}
 		}
+	}
+}
+
+// With no record (deleted after a replace), the cap counts from the newest
+// gateway's start, which a replace would have made (review of #2824, P3-1).
+func TestGatewayReplaceCapWithoutARecord(t *testing.T) {
+	ctx := context.Background()
+	change := func(tpl *corev1.PodTemplateSpec) { setAgentEnv(tpl, "SB_TOKEN_MAX_TTL", "2h") }
+	for _, tc := range []struct {
+		name  string
+		since time.Duration
+		acts  bool
+	}{{"a gateway an hour old", time.Hour, false}, {"every gateway older than the cap", 73 * time.Hour, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testCluster()
+			c.Spec.ChartSettingsRoll.Gateways = v1.ChartSettingsRoll
+			made, now := gatewayTemplates(t), gatewayTemplates(t, change)
+			clock := gatewayBorn.Add(7 * 24 * time.Hour)
+			objs := []client.Object{now}
+			for i, name := range chartGateways {
+				born := gatewayBorn
+				if name == "prod-gateway-c" {
+					born = clock.Add(-tc.since)
+				}
+				objs = append(objs, gatewayNode(name, v1.StateServing, born), gatewayPod(t, c, made, name, fmt.Sprintf("gw-%d", i)))
+			}
+			g := newCellRig(t, c, objs...)
+			g.r.Templates = now.Name
+			g.r.Now = func() time.Time { return clock }
+			var n v1.AerolNode
+			if err := g.cl.Get(ctx, types.NamespacedName{Namespace: testNS, Name: "prod-gateway-c"}, &n); err != nil || !n.CreationTimestamp.Time.Equal(clock.Add(-tc.since)) {
+				t.Fatalf("the rig did not keep the birth time: %v %v", n.CreationTimestamp, err)
+			}
+			g.syncGateways(t)
+			st, msg := g.gatewayCond(t)
+			if acts := len(g.marked(t, AnnotationReplace)) == 1; acts != tc.acts {
+				t.Fatalf("replaced %v, want %v: %s %q", acts, tc.acts, st, msg)
+			}
+		})
+	}
+}
+
+// A pass that read the record before another pass wrote it gets a conflict
+// on its own write, and marks no gateway: no double mark (review of #2824,
+// P3-4).
+func TestGatewayReplaceRecordConflictMarksNothing(t *testing.T) {
+	c := testCluster()
+	c.Spec.ChartSettingsRoll.Gateways = v1.ChartSettingsRoll
+	g := settingsGatewayRig(t, c, gatewayTemplates(t), gatewayTemplates(t, func(tpl *corev1.PodTemplateSpec) { setAgentEnv(tpl, "SB_TOKEN_MAX_TTL", "2h") }))
+	conflict := func(obj client.Object) error {
+		if _, ok := obj.(*corev1.ConfigMap); ok {
+			return apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, obj.GetName(), errors.New("written by another pass"))
+		}
+		return nil
+	}
+	g.r.Client = interceptor.NewClient(g.cl.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := conflict(obj); err != nil {
+				return err
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+	})
+	var list v1.AerolNodeList
+	if err := g.cl.List(context.Background(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.r.syncGatewaySettings(context.Background(), g.c, list.Items, true); !apierrors.IsConflict(err) {
+		t.Fatalf("err %v, want the record's conflict", err)
+	}
+	if got := g.marked(t, AnnotationReplace); len(got) != 0 {
+		t.Fatalf("marked %v after a conflict", got)
+	}
+}
+
+// The settle time's default and setting.
+func TestGatewaySettle(t *testing.T) {
+	c := testCluster()
+	if got := gatewaySettle(c); got != DefaultGatewaySettle {
+		t.Fatalf("unset: %s", got)
+	}
+	c.Spec.ChartSettingsRoll.GatewaySettle = &metav1.Duration{Duration: 2 * time.Minute}
+	if got := gatewaySettle(c); got != 2*time.Minute {
+		t.Fatalf("2m: %s", got)
 	}
 }

@@ -133,9 +133,19 @@ type ChartSettingsRollSpec struct {
 	// GatewayReplaceEvery is the least time between two gateway
 	// replaces: 72h when unset, and never under 1h. A new gateway issues
 	// again, on first use, the certificate of each custom domain it
-	// serves, and the ACME CA limits how often one name gets one.
+	// serves, and the ACME CA limits how often one name gets one. A Go
+	// duration: hours, minutes or seconds, such as 72h; no d.
 	// +optional
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
 	GatewayReplaceEvery *metav1.Duration `json:"gatewayReplaceEvery,omitempty"`
+	// GatewaySettle is how long a replacement serves before the gateway
+	// it replaces goes: 60s when unset. A cloud load balancer's health
+	// check takes 10 to 30 s to send to a new node. A Go duration.
+	// +optional
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern=`^([0-9]+(\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$`
+	GatewaySettle *metav1.Duration `json:"gatewaySettle,omitempty"`
 }
 
 // The values of ChartSettingsRollSpec's fields.

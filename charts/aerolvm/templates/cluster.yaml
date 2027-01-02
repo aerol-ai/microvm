@@ -414,8 +414,15 @@ spec:
   chartSettingsRoll:
     servers: {{ $settingsRoll }}
     gateways: {{ $gatewaysRoll }}
-    {{- with dig "chartSettingsRoll" "gatewayReplaceEvery" "" .Values.cluster }}
-    gatewayReplaceEvery: {{ . | quote }}
+    {{- /* Go durations only, the CRD's own pattern (#2825): hours, minutes
+    or seconds, no d. */}}
+    {{- range $k := list "gatewayReplaceEvery" "gatewaySettle" }}
+    {{- with dig "chartSettingsRoll" $k "" $.Values.cluster }}
+    {{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" (toString .)) }}
+    {{- fail (printf "cluster.chartSettingsRoll.%s is a Go duration in hours, minutes or seconds, such as 72h or 60s, got %q (no d: write 72h for 3 days)" $k (toString .)) }}
+    {{- end }}
+    {{ $k }}: {{ toString . | quote }}
+    {{- end }}
     {{- end }}
   {{- /* dig: values kept from an older release (--reuse-values) have no
   cluster.upgrade, and unset is true. */}}

@@ -53,9 +53,17 @@ const (
 	DefaultGatewayReplaceEvery = 72 * time.Hour
 	minGatewayReplaceEvery     = time.Hour
 
-	gatewayRollNode = "node"
-	gatewayRollAt   = "at"
-	gatewayRollWant = "want"
+	gatewayRollNode    = "node"
+	gatewayRollAt      = "at"
+	gatewayRollWant    = "want"
+	gatewayRollServing = "serving"
+
+	// DefaultGatewaySettle is how long a replacement serves before the
+	// gateway it replaces goes, when the spec sets none: a cloud load
+	// balancer's health check (externalTrafficPolicy Local) takes 10 to
+	// 30 s to send to a new node, and on a one-gateway cell the old one
+	// going sooner would leave none.
+	DefaultGatewaySettle = time.Minute
 )
 
 // GatewayRollConfigMap is the gateways' roll record: the last gateway it
@@ -102,15 +110,31 @@ func gatewayReplaceEvery(c *v1.AerolCluster) time.Duration {
 	return max(d.Duration, minGatewayReplaceEvery)
 }
 
-// gatewayRollRecord is GatewayRollConfigMap's content.
+// gatewaySettle is the cell's settle time (spec.chartSettingsRoll.gatewaySettle).
+func gatewaySettle(c *v1.AerolCluster) time.Duration {
+	if d := c.Spec.ChartSettingsRoll.GatewaySettle; d != nil && d.Duration >= 0 {
+		return d.Duration
+	}
+	return DefaultGatewaySettle
+}
+
+// gatewayRollRecord is GatewayRollConfigMap's content: the last replace's
+// gateway, its time (the replacement's first Serving once it finished; the
+// mark's before), the settings digest, and when the replacement was first
+// seen serving. rv is the ConfigMap's resourceVersion ("" when none), the
+// precondition of the next write.
 type gatewayRollRecord struct {
 	node, want string
 	at         time.Time
+	serving    time.Time
+	rv         string
 }
 
+// gatewayRollRecord reads the record past the cache: a pass whose cache is
+// behind must see the last replace, or it could start a second.
 func (r *ClusterReconciler) gatewayRollRecord(ctx context.Context, c *v1.AerolCluster) (gatewayRollRecord, error) {
 	var cm corev1.ConfigMap
-	err := r.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: GatewayRollConfigMap(c.Name)}, &cm)
+	err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: GatewayRollConfigMap(c.Name)}, &cm)
 	if apierrors.IsNotFound(err) {
 		return gatewayRollRecord{}, nil
 	}
@@ -118,17 +142,43 @@ func (r *ClusterReconciler) gatewayRollRecord(ctx context.Context, c *v1.AerolCl
 		return gatewayRollRecord{}, err
 	}
 	at, _ := time.Parse(time.RFC3339, cm.Data[gatewayRollAt])
-	return gatewayRollRecord{node: cm.Data[gatewayRollNode], want: cm.Data[gatewayRollWant], at: at}, nil
+	serving, _ := time.Parse(time.RFC3339, cm.Data[gatewayRollServing])
+	return gatewayRollRecord{node: cm.Data[gatewayRollNode], want: cm.Data[gatewayRollWant], at: at, serving: serving, rv: cm.ResourceVersion}, nil
 }
 
+func gatewayRollData(rec gatewayRollRecord) map[string]string {
+	m := map[string]string{gatewayRollNode: rec.node, gatewayRollAt: rec.at.UTC().Format(time.RFC3339), gatewayRollWant: rec.want}
+	if !rec.serving.IsZero() {
+		m[gatewayRollServing] = rec.serving.UTC().Format(time.RFC3339)
+	}
+	return m
+}
+
+// writeGatewayRollRecord writes the record whatever is there: for a
+// record rebuilt from a mark, which only that mark's replace writes.
 func (r *ClusterReconciler) writeGatewayRollRecord(ctx context.Context, c *v1.AerolCluster, rec gatewayRollRecord) error {
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: GatewayRollConfigMap(c.Name), Namespace: c.Namespace}}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
 		cm.Labels = clusterLabels(c)
-		cm.Data = map[string]string{gatewayRollNode: rec.node, gatewayRollAt: rec.at.UTC().Format(time.RFC3339), gatewayRollWant: rec.want}
+		cm.Data = gatewayRollData(rec)
 		return controllerutil.SetControllerReference(c, cm, r.Scheme)
 	})
 	return err
+}
+
+// putGatewayRollRecord writes rec only over the record read at rv (none:
+// only if there is none yet). Two passes that both read the same record
+// cannot both write it: the second gets a conflict, and marks nothing.
+func (r *ClusterReconciler) putGatewayRollRecord(ctx context.Context, c *v1.AerolCluster, rec gatewayRollRecord, rv string) error {
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: GatewayRollConfigMap(c.Name), Namespace: c.Namespace,
+		Labels: clusterLabels(c), ResourceVersion: rv}, Data: gatewayRollData(rec)}
+	if err := controllerutil.SetControllerReference(c, cm, r.Scheme); err != nil {
+		return err
+	}
+	if rv == "" {
+		return r.Create(ctx, cm)
+	}
+	return r.Update(ctx, cm)
 }
 
 // gatewaySeen is one gateway and how its pod differs from the chart.
@@ -285,7 +335,11 @@ func (r *ClusterReconciler) finishGatewayReplace(ctx context.Context, c *v1.Aero
 		return err
 	}
 	if rec.node != old.Name {
-		if err := r.writeGatewayRollRecord(ctx, c, gatewayRollRecord{node: old.Name, at: at, want: sc.want}); err != nil {
+		rec = gatewayRollRecord{node: old.Name, at: at, want: sc.want}
+		if err := r.writeGatewayRollRecord(ctx, c, rec); err != nil {
+			return err
+		}
+		if rec, err = r.gatewayRollRecord(ctx, c); err != nil {
 			return err
 		}
 	}
@@ -298,6 +352,27 @@ func (r *ClusterReconciler) finishGatewayReplace(ctx context.Context, c *v1.Aero
 	if live < wantedGateways(c) {
 		report(metav1.ConditionFalse, "Replacing", fmt.Sprintf("replacing %s: waiting for its replacement to be made", old.Name))
 		return nil
+	}
+	// Every gateway serves: the replacement's certificates are issued
+	// from now, so the cap counts from now; and load balancers get
+	// gatewaySettle to send to it before the old one goes.
+	now, settle := r.now(), gatewaySettle(c)
+	if rec.serving.IsZero() {
+		next := rec
+		next.serving = now
+		if err := r.putGatewayRollRecord(ctx, c, next, rec.rv); err != nil {
+			return err
+		}
+		rec = next
+	}
+	if now.Before(rec.serving.Add(settle)) {
+		report(metav1.ConditionFalse, "Replacing", fmt.Sprintf("replacing %s: its replacement serves; %s goes at %s, after %s for load balancers to send to the new one", old.Name, old.Name, rec.serving.Add(settle).UTC().Format(time.RFC3339), settle))
+		return nil
+	}
+	next := rec
+	next.at = rec.serving
+	if err := r.putGatewayRollRecord(ctx, c, next, rec.rv); err != nil {
+		return err
 	}
 	if err := r.markDecommission(ctx, c, old.Name, "replaced: its pod ran other chart settings, and its replacement serves"); err != nil {
 		return err
@@ -340,6 +415,17 @@ func (r *ClusterReconciler) startGatewayReplace(ctx context.Context, c *v1.Aerol
 		}
 	}
 	every := gatewayReplaceEvery(c)
+	// No record (it was deleted, or there never was a replace): the cap
+	// counts from the newest gateway's start, which a replace would have
+	// made. The first replace on a new cell waits the same.
+	from := rec.at
+	if from.IsZero() {
+		for _, s := range seen {
+			if t := s.node.CreationTimestamp.Time; t.After(from) {
+				from = t
+			}
+		}
+	}
 	ro := c.Status.Rollout
 	switch {
 	case len(candidates) == 0:
@@ -355,8 +441,8 @@ func (r *ClusterReconciler) startGatewayReplace(ctx context.Context, c *v1.Aerol
 		return waiting(fmt.Sprintf("the cell runs %s and spec.version asks for %s", c.Status.Version, c.Spec.Version))
 	case live != wantedGateways(c):
 		return waiting(fmt.Sprintf("the cell has %d gateways and keeps %d", live, wantedGateways(c)))
-	case !rec.at.IsZero() && r.now().Before(rec.at.Add(every)):
-		return waiting(fmt.Sprintf("at most one replace per %s, as a new gateway issues each custom domain's certificate again; the next one after %s", every, rec.at.Add(every).UTC().Format(time.RFC3339)))
+	case !from.IsZero() && r.now().Before(from.Add(every)):
+		return waiting(fmt.Sprintf("at most one replace per %s, as a new gateway issues each custom domain's certificate again; the next one after %s", every, from.Add(every).UTC().Format(time.RFC3339)))
 	}
 	// A gateway that does not serve first: the others must all serve.
 	target := candidates[0]
@@ -376,15 +462,18 @@ func (r *ClusterReconciler) startGatewayReplace(ctx context.Context, c *v1.Aerol
 	if err := r.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: target.node.Name}, &n); err != nil {
 		return client.IgnoreNotFound(err)
 	}
+	// The record first, over the one this pass read: a pass whose lists
+	// are behind, racing one that just marked, gets a conflict here and
+	// marks nothing. A mark lost after this waits the cap, never doubles.
+	if err := r.putGatewayRollRecord(ctx, c, gatewayRollRecord{node: n.Name, at: now, want: sc.want}, rec.rv); err != nil {
+		return err
+	}
 	patch := client.MergeFrom(n.DeepCopy())
 	if n.Annotations == nil {
 		n.Annotations = map[string]string{}
 	}
 	n.Annotations[AnnotationReplace] = now.UTC().Format(time.RFC3339)
 	if err := r.Patch(ctx, &n, patch); err != nil {
-		return err
-	}
-	if err := r.writeGatewayRollRecord(ctx, c, gatewayRollRecord{node: n.Name, at: now, want: sc.want}); err != nil {
 		return err
 	}
 	why := fmt.Sprintf("replacing %s: it runs other values than the chart's for %s. A new gateway is made first, then %s goes, its open connections cut after 45 s", n.Name, strings.Join(target.drift.settings, ", "), n.Name)
